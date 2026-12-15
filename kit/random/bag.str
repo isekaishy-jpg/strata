@@ -1,0 +1,97 @@
+//! Stateless keyed marble bags (Hoang-Morris-Rogaway 24-round Swap-or-Not shuffle).
+//! Draws without replacement in O(1) space per entity: the caller stores only `draw_count: u64`,
+//! enabling millions of independent bags, trivial save/rollback, and nested bags.
+use kit.random.key as rk
+use std.mem
+use std.vec
+
+up type BagErr =
+    | Empty
+    | Overflow
+
+// Exact high 64 bits of `a * b` (128-bit product) without requiring a built-in u128 multiply.
+fn mul_hi_u64(a: u64, b: u64) -> u64 {
+    let a_lo = a & 0xffffffff
+    let a_hi = a >> 32
+    let b_lo = b & 0xffffffff
+    let b_hi = b >> 32
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32) +% (p1 & 0xffffffff) +% (p2 & 0xffffffff)
+    return p3 +% (p1 >> 32) +% (p2 >> 32) +% (mid >> 32)
+}
+
+/// Exact keyed permutation of `0..len` at `index` (Swap-or-Not, 24 rounds).
+/// Every round is an involution on `0..len`, so `perm(key, len, 0..len)` is always a bijection.
+up fn perm(k: rk.Key, len: u64, index: u64) -> u64 {
+    if len <= 1 || index >= len { return if index < len { index } else { 0 } }
+    var x = index
+    loop r in 1..25 {
+        let round_key = rk.mix64(k.value +% (r as u64 *% rk.GOLDEN))
+        let offset = mul_hi_u64(round_key, len)
+        let partner = if offset >= x { offset - x } else { len - (x - offset) }
+        let hi_val = if x >= partner { x } else { partner }
+        if (rk.mix64(hi_val ^ round_key) >> 63) == 1 {
+            x = partner
+        }
+    }
+    return x
+}
+
+/// Stateless marble bag: item `i` owns `counts[i]` marbles per cycle.
+/// Every cycle of `marbles()` draws hands out every marble exactly once in keyed order.
+up type Bag = {
+    k: rk.Key,
+    ends: vec.Vec[u64],
+}
+
+up fn Bag.new(k: rk.Key, counts: []u32, alloc: mem.Allocator) -> Bag ! BagErr {
+    var ends = vec.Vec.new[u64](alloc)
+    ends.reserve(counts.len)
+    var sum: u64 = 0
+    loop i in 0..counts.len {
+        let c = counts[i] as u64
+        if sum > 0xffffffffffffffff - c {
+            ends.free()
+            return err(BagErr.Overflow)
+        }
+        sum += c
+        ends.push(sum)
+    }
+    if sum == 0 {
+        ends.free()
+        return err(BagErr.Empty)
+    }
+    return ok(Bag { k: k, ends: ends })
+}
+
+up fn Bag.free(b: *Bag) {
+    b.ends.free()
+}
+
+up fn Bag.marbles(b: *Bag) -> u64 {
+    if b.ends.len == 0 { return 0 }
+    return b.ends.ptr[b.ends.len - 1]
+}
+
+/// Raw marble index in `0..marbles()` for `draw_count` (`0` for the first draw).
+up fn Bag.marble(b: *Bag, draw_count: u64) -> u64 {
+    let m = b.marbles()
+    if m == 0 { return 0 }
+    return perm(b.k.derive(draw_count / m), m, draw_count % m)
+}
+
+/// Item index for `draw_count`. Zero-count items are never returned.
+/// For nested bags, when an item points to a child bag, draw from the child using its own count.
+up fn Bag.draw(b: *Bag, draw_count: u64) -> i64 {
+    let marble = b.marble(draw_count)
+    var lo: i64 = 0
+    var hi: i64 = b.ends.len - 1
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if b.ends.ptr[mid] <= marble { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}

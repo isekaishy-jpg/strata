@@ -1,0 +1,403 @@
+use kit.ui.textfield
+use kit.ui.textinput
+use kit.ui.workbench as ui
+use kit.text.edit
+use kit.text.blocks
+use kit.text.lines
+use kit.text.font
+use kit.window.event
+use kit.window.app
+use kit.window.clipboard
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.System.Memory as global
+use std.str as strings
+use std.fmt
+use std.mem
+use std.testing
+
+// The value of a `?T` the test expects to be there.
+fn some(v: ?i64) -> i64 {
+    assert(v != null)
+    return v
+}
+fn some32(v: ?i32) -> i32 {
+    assert(v != null)
+    return v
+}
+// Whether two `?T`s are both null or hold the same value.
+fn same(a: ?i64, b: ?i64) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+fn same32(a: ?i32, b: ?i32) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+
+
+fn send(f: *textfield.TextField, p: *ui.Painter, bounds: ui.Rect, kind: event.EventKind, mods: event.Mods) -> textfield.Response {
+    return f.handle(p, bounds, event.Event { window: 1, mods: mods, kind: kind }, null)
+}
+
+test "single-line paste respects all hard breaks and leaves the clipboard input unchanged" {
+    var field = edit.Editor.new(&testing.alloc, false)
+    defer field.free()
+    let samples: [5]str = ["a\tb\r\nend", "a\tb\nend", "a\tbend", "a\tb end", "a\tb end"]
+    loop i in 0..samples.len {
+        var clip = clipboard.Text { value: samples[i], alloc: &testing.alloc }
+        assert(field.load("old"))
+        field.select_all()
+        assert(textinput.paste(&field, &clip) && strings.eq(field.value.text, "a b"))
+        assert(clip.value[1] == 9 && field.undo() && strings.eq(field.value.text, "old"))
+        let second: str = samples[i].ptr[3..samples[i].len]
+        assert(!field.load(second) && !field.insert(second) && !field.preedit(second, 0))
+        assert(strings.eq(field.value.text, "old"))
+    }
+}
+
+test "IME cursor offsets cannot split UTF-8 scalars, CRLF or a break formed at an edit edge" {
+    var e = edit.Editor.new(&testing.alloc, true)
+    defer e.free()
+    loop mode in 0..2 {
+        if mode == 0 { assert(e.load("A\rB")) } else { assert(e.load_buffered("A\rB")) }
+        e.value.anchor = 2
+        e.value.caret = 2
+        assert(e.preedit("😀Z", 1) && e.display().caret == 6 && e.display().anchor == 6)
+        assert(e.preedit("a\r\nb", 2) && e.display().caret == 5)
+        assert(e.preedit("\nC", 0) && e.display().caret == 3)
+        e.cancel_composition()
+        assert(e.value.caret == 2 && strings.eq(e.value.contents(), "A\rB"))
+    }
+}
+
+test "replacement owns its bytes and failed input preserves history and selection" {
+    var e = edit.Editor.new(&testing.alloc, false)
+    defer e.free()
+    assert(e.insert("café"))
+    e.value.anchor = 3
+    assert(e.insert(e.value.selection()))
+    assert(strings.eq(e.value.text, "café") && e.value.caret == 5)
+    assert(e.undo() && e.value.anchor == 3 && e.value.caret == 5)
+    var invalid: [1]u8 = [255]
+    assert(!e.insert(invalid[0..1]) && !e.insert("bad\nline"))
+    assert(e.redo() && e.value.anchor == e.value.caret)
+    assert(e.undo() && e.insert("o") && !e.redo())
+    assert(strings.eq(e.value.text, "cafo"))
+    e.select_all()
+    assert(e.insert("") && e.value.text.len == 0)
+    assert(e.undo() && e.value.selection().len == 4)
+}
+
+test "long fields retain the last 32 edits and survive repeated resets" {
+    var e = edit.Editor.new(&testing.alloc, false)
+    defer e.free()
+    loop i in 0..80 { assert(e.insert("é")) }
+    assert(e.value.caret == 160)
+    loop i in 0..32 { assert(e.undo()) }
+    assert(!e.undo() && e.value.text.len == 96)
+    loop i in 0..32 { assert(e.redo()) }
+    assert(e.value.text.len == 160 && !e.redo())
+    e.free()
+    assert(!e.undo() && !e.redo() && e.value.text.len == 0)
+}
+
+test "small edits retain only changed bytes and round-trip a large document" {
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    doc.push_repeat(97, 65536)
+    var e = edit.Editor.new(&testing.alloc, false)
+    defer e.free()
+    assert(e.load(doc.as_str()))
+    e.value.caret = 32768
+    e.value.anchor = e.value.caret
+    assert(e.insert("x"))
+    let buffer = e.value.text.ptr
+    loop i in 1..32 { assert(e.insert("x")) }
+    assert(e.value.text.ptr == buffer && e.past.count == 32)
+    loop i in 0..32 {
+        assert(e.past.entries[i].removed == 0 && e.past.entries[i].inserted == 1)
+        assert(edit.data_of(&e.past.entries[i])[0] == 120)
+    }
+    loop i in 0..32 { assert(e.undo()) }
+    assert(!e.undo() && strings.eq(e.value.text, doc.as_str()) && e.value.caret == 32768)
+    loop i in 0..32 { assert(e.redo()) }
+    assert(!e.redo() && e.value.text.len == 65568 && e.value.caret == 32800)
+    loop i in 32768..32800 { assert(e.value.text[i] == 120) }
+    assert(strings.eq(e.value.text.ptr[32800..65568], doc.as_str().ptr[32768..65536]))
+}
+
+test "history replays exact CRLF bytes and selections including wrap affinity" {
+    var e = edit.Editor.new(&testing.alloc, true)
+    defer e.free()
+    assert(e.load("a\rX\nb"))
+    e.value.caret = 2
+    e.value.anchor = 3
+    e.value.upstream = true
+    assert(e.insert("") && strings.eq(e.value.text, "a\r\nb") && e.value.caret == 3)
+    // Navigation made after the edit is part of the state restored by redo.
+    e.value.caret = 1
+    e.value.anchor = 4
+    e.value.upstream = true
+    assert(e.undo() && strings.eq(e.value.text, "a\rX\nb"))
+    assert(e.value.caret == 2 && e.value.anchor == 3 && e.value.upstream)
+    assert(e.redo() && strings.eq(e.value.text, "a\r\nb"))
+    assert(e.value.caret == 1 && e.value.anchor == 4 && e.value.upstream)
+    assert(e.load("a\rb") && e.replace_range(2, 2, "\n") && e.undo())
+    assert(strings.eq(e.value.text, "a\rb") && e.redo() && strings.eq(e.value.text, "a\r\nb"))
+}
+
+test "borrowed input survives buffer growth and IME commit" {
+    var e = edit.Editor.new(&testing.alloc, false)
+    defer e.free()
+    assert(e.load("café"))
+    assert(e.replace_range(0, 0, e.value.text) && strings.eq(e.value.text, "cafécafé"))
+    assert(e.undo() && strings.eq(e.value.text, "café"))
+    e.select_all()
+    assert(e.preedit("かな", 3))
+    assert(e.insert(e.preview.text) && strings.eq(e.value.text, "かな") && !e.has_preview)
+    assert(e.undo() && strings.eq(e.value.selection(), "café") && e.redo())
+    assert(strings.eq(e.value.text, "かな"))
+}
+
+test "selection, cluster deletion, and horizontal scrolling use the rendered line" {
+    var f = textfield.TextField.new(&testing.alloc)
+    defer f.free()
+    var p = ui.Painter.new(&testing.alloc)
+    defer p.free()
+    assert(p.begin(app.PaintCanvas { dc: null, width: 320, height: 60, scale: 1.0, maximized: false }))
+    let b = ui.rect(0, 0, 90, 30)
+    assert(f.editor.insert("é😀x"))
+    send(&f, &p, b, event.EventKind.KeyDown(event.HOME, 0, false), 0)
+    send(&f, &p, b, event.EventKind.KeyDown(event.ARROW_RIGHT, 0, false), event.MOD_SHIFT)
+    assert(strings.eq(f.editor.value.selection(), "é"))
+    assert(send(&f, &p, b, event.EventKind.KeyDown(event.DELETE, 0, false), 0).changed)
+    assert(strings.eq(f.editor.value.text, "😀x"))
+    send(&f, &p, b, event.EventKind.KeyDown(event.ARROW_RIGHT, 0, false), 0)
+    assert(f.editor.value.caret == 4)
+    send(&f, &p, b, event.EventKind.KeyDown(event.BACKSPACE, 0, false), 0)
+    assert(strings.eq(f.editor.value.text, "x"))
+    f.editor.select_all()
+    assert(f.editor.insert("abcdefghijklmnopqrstuvwxyz0123456789"))
+    let rect = f.caret_rect(&p, b)
+    assert(f.scroll > 0 && rect.left >= 12 && rect.right <= 78)
+    send(&f, &p, b, event.EventKind.KeyDown(event.HOME, 0, false), 0)
+    assert(f.caret_rect(&p, b).left == 12 && f.scroll == 0)
+    send(&f, &p, b, event.EventKind.MouseDown(event.MouseButton.Left, 12, 15), 0)
+    send(&f, &p, b, event.EventKind.MouseMoved(45, 15), 0)
+    send(&f, &p, b, event.EventKind.MouseUp(event.MouseButton.Left, 45, 15), 0)
+    assert(!f.dragging && f.editor.value.selection().len > 0 && f.editor.value.anchor == 0)
+}
+
+test "command arrows select a word and the clipboard format round-trips Unicode" {
+    var f = textfield.TextField.new(&testing.alloc)
+    defer f.free()
+    var p = ui.Painter.new(&testing.alloc)
+    defer p.free()
+    assert(p.begin(app.PaintCanvas { dc: null, width: 320, height: 60, scale: 1.25, maximized: false }))
+    let b = ui.rect(0, 0, 180, 30)
+    assert(f.editor.insert("one café"))
+    send(&f, &p, b, event.EventKind.KeyDown(event.ARROW_LEFT, 0, false), event.MOD_CTRL | event.MOD_SHIFT)
+    assert(strings.eq(f.editor.value.selection(), "café"))
+    let sample = "café 😀 日本語"
+    let block = clipboard.encode_block(sample)
+    assert(block != null)
+    defer fnd.GlobalFree(block)
+    var text = clipboard.Text.new(&testing.alloc)
+    defer text.free()
+    assert(clipboard.decode_block(block, &text) && strings.eq(text.value, sample))
+    assert(f.editor.insert(text.value) && strings.eq(f.editor.value.text, "one café 😀 日本語"))
+    let invalid = global.GlobalAlloc(global.GMEM_MOVEABLE, 8)
+    assert(invalid != null)
+    defer fnd.GlobalFree(invalid)
+    let wide = global.GlobalLock(invalid) as ?*u16
+    assert(wide != null)
+    wide[0] = 55296
+    wide[1] = 0
+    global.GlobalUnlock(invalid)
+    assert(!clipboard.decode_block(invalid, &text) && strings.eq(text.value, sample))
+}
+
+test "single-line double-click selection survives release and capture loss" {
+    var f = textfield.TextField.new(&testing.alloc)
+    defer f.free()
+    var p = ui.Painter.new(&testing.alloc)
+    defer p.free()
+    assert(p.begin(app.PaintCanvas { dc: null, width: 320, height: 60, scale: 1.0, maximized: false }))
+    let b = ui.rect(0, 0, 190, 30)
+    assert(f.editor.load("one two three"))
+    var line = font.Line.new(&testing.alloc)
+    defer line.free()
+    assert(line.shape(p.surface.dc, &p.small, f.editor.value.text, font.Direction.LeftToRight))
+    let x = 12 + some32(line.caret_x(7)) as i64 - 1
+    let mouse = event.MouseButton.Left
+    let press = event.Event { window: 1, mods: 0, kind: event.EventKind.MouseDown(mouse, x, 15), double_click: true }
+    assert(f.handle(&p, b, press, null).handled && strings.eq(f.editor.value.selection(), "two"))
+    send(&f, &p, b, event.EventKind.MouseUp(mouse, x, 15), 0)
+    assert(strings.eq(f.editor.value.selection(), "two"))
+    f.handle(&p, b, press, null)
+    send(&f, &p, b, event.EventKind.MouseMoved(12, 15), 0)
+    send(&f, &p, b, event.EventKind.MouseCaptureLost, 0)
+    assert(!send(&f, &p, b, event.EventKind.MouseUp(mouse, x, 15), 0).handled)
+    assert(strings.eq(f.editor.value.selection(), "one two") && f.editor.value.caret == 0)
+    send(&f, &p, b, event.EventKind.MouseDown(mouse, x, 15), 0)
+    assert(f.editor.value.selection().len == 0)
+}
+
+test "IME preedit is temporary, commits once, and restores selection on undo" {
+    var f = textfield.TextField.new(&testing.alloc)
+    defer f.free()
+    var p = ui.Painter.new(&testing.alloc)
+    let b = ui.rect(0, 0, 200, 32)
+    assert(f.editor.insert("ab"))
+    f.editor.value.anchor = 1
+    send(&f, &p, b, event.EventKind.ImeStarted, 0)
+    send(&f, &p, b, event.EventKind.ImePreedit("かな", 3), 0)
+    assert(strings.eq(f.editor.display().text, "aかな") && f.editor.display().caret == 4)
+    assert(strings.eq(f.editor.value.text, "ab"))
+    send(&f, &p, b, event.EventKind.Char(65), 0)
+    send(&f, &p, b, event.EventKind.ImeEnded, 0)
+    assert(strings.eq(f.editor.display().selection(), "b"))
+    send(&f, &p, b, event.EventKind.ImePreedit("かな", 6), 0)
+    assert(send(&f, &p, b, event.EventKind.ImeCommit("仮名"), 0).changed)
+    send(&f, &p, b, event.EventKind.ImeEnded, 0)
+    assert(strings.eq(f.editor.value.text, "a仮名"))
+    assert(f.editor.undo() && strings.eq(f.editor.value.selection(), "b"))
+}
+
+test "indexed loads validate every byte lane and track mixed hard breaks after edits" {
+    var e = edit.Editor.new(&testing.alloc, true)
+    defer e.free()
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    let separators: [8]u8 = [194, 133, 226, 128, 168, 226, 128, 169]
+    loop i in 0..1200 {
+        doc.push_str("abc\r\nx\ny\rz")
+        doc.push_str(separators[0..8])
+    }
+    assert(e.load(doc.as_str()) && e.index.count > 2)
+    assert(e.line_count() == 7201 && some(e.line_start(7200)) == doc.len())
+    assert(some(e.line_start(6)) == 18 && e.line_start(-1) == null)
+    let boundary = e.index.marks_of()[1].byte
+    assert(e.replace_range(boundary, boundary, "A\r\nB\n"))
+    var at: i64 = 0
+    var number: i64 = 0
+    loop i in 0..e.index.count {
+        let mark = e.index.marks_of()[i]
+        loop at < mark.byte {
+            let skip = lines.hard_break_bytes(e.value.text, at)
+            if skip > 0 {
+                number += 1
+                at += skip
+            } else { at += 1 }
+        }
+        assert(mark.byte == at && mark.number == number)
+    }
+    var data: [24]u8 = [65; 24]
+    loop i in 0..24 {
+        data[i] = 127
+        assert(!e.load(data[0..24]))
+        data[i] = 1
+        assert(!e.load(data[0..24]))
+        data[i] = 255
+        assert(!e.load(data[0..24]))
+        data[i] = 65
+    }
+    assert(e.undo() && strings.eq(e.value.text, doc.as_str()))
+    assert(e.load(data[1..24]) && e.value.text.len == 23)
+}
+
+fn compare_buffers(flat: *edit.Editor, buffered: *edit.Editor) {
+    let v = &buffered.value
+    assert(v.buffered && v.length() == flat.value.text.len)
+    assert(v.anchor == flat.value.anchor && v.caret == flat.value.caret && v.upstream == flat.value.upstream)
+    assert(strings.eq(v.contents(), flat.value.text))
+    let source = v.source()
+    var number: i64 = 0
+    var at: i64 = 0
+    loop i in 0..source.count {
+        let b = source.of()[i]
+        assert(b.start == at && b.number == number && b.data.len > 0)
+        assert(some(flat.line_start(number)) == at && some(buffered.line_start(number)) == at)
+        var skip: i64 = 0
+        loop at < b.start + b.data.len {
+            skip = lines.hard_break_bytes(flat.value.text, at)
+            if skip != 0 { number += 1
+                at += skip } else { at += 1 }
+        }
+        assert(at == source.len || skip > 0)
+    }
+    assert(at == source.len)
+    assert(flat.line_count() == number + 1 && buffered.line_count() == number + 1)
+    assert(same(flat.line_start(number), buffered.line_start(number)))
+    assert(flat.line_start(number + 1) == null && buffered.line_start(number + 1) == null)
+}
+
+test "buffered changes across block seams agree with flat text, history and borrowed slices" {
+    var flat = edit.Editor.new(&testing.alloc, true)
+    var e = edit.Editor.new(&testing.alloc, true)
+    defer flat.free()
+    defer e.free()
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    loop i in 0..2200 { doc.push_str("hello world\r\n") }
+    assert(flat.load(doc.as_str()) && e.load_buffered(doc.as_str()))
+    compare_buffers(&flat, &e)
+    assert(e.value.storage.source.count > 4)
+    let seam = e.value.storage.source.of()[2].start
+    assert(!e.replace_range(seam - 1, seam, "x"))
+    let keep = e.value.storage.source.of()[0].data.ptr
+    let injected = "日😀\nnext\r"
+    assert(e.replace_range(seam - 2, seam + 11, injected))
+    assert(flat.replace_range(seam - 2, seam + 11, injected))
+    assert(e.value.storage.source.of()[0].data.ptr == keep)
+    assert(!e.replace_range(seam, seam + 1, ""))
+    compare_buffers(&flat, &e)
+    assert(e.undo() && flat.undo())
+    compare_buffers(&flat, &e)
+    assert(e.redo() && flat.redo())
+    compare_buffers(&flat, &e)
+    let stop = seam + 8000
+    assert(e.replace_range(1, 5, e.value.read(10, stop)))
+    assert(flat.replace_range(1, 5, flat.value.read(10, stop)))
+    compare_buffers(&flat, &e)
+    var invalid: [2]u8 = [65, 255]
+    assert(!e.load_buffered(invalid[0..2]))
+    assert(e.undo() && flat.undo())
+    compare_buffers(&flat, &e)
+    e.select_all()
+    flat.select_all()
+    assert(strings.eq(e.value.selection(), flat.value.text))
+    assert(e.insert("") && flat.insert(""))
+    compare_buffers(&flat, &e)
+    assert(e.undo() && flat.undo())
+    compare_buffers(&flat, &e)
+    assert(e.load(e.value.contents()) && !e.value.buffered && strings.eq(e.value.text, flat.value.text))
+}
+
+test "many dispersed block edits keep all suffix positions and undo entries consistent" {
+    var a = edit.Editor.new(&testing.alloc, true)
+    var b = edit.Editor.new(&testing.alloc, true)
+    defer a.free()
+    defer b.free()
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    loop i in 0..2600 { doc.push_str("0123456789\n") }
+    assert(a.load(doc.as_str()) && b.load_buffered(doc.as_str()))
+    let changes: [5]str = ["abc", "\n", "", "new line\nextra", "x"]
+    loop i in 0..90 {
+        let src = b.value.source()
+        let seam = src.of()[(i * 13) % src.count].start
+        let at = if i % 3 == 0 { seam } else { i * 1709 % src.len }
+        let end = if at + i % 21 < src.len { at + i % 21 } else { src.len }
+        assert(a.replace_range(at, end, changes[i % 5]) == b.replace_range(at, end, changes[i % 5]))
+        compare_buffers(&a, &b)
+    }
+    loop i in 0..32 {
+        assert(a.undo() && b.undo())
+        compare_buffers(&a, &b)
+    }
+    loop i in 0..32 {
+        assert(a.redo() && b.redo())
+        compare_buffers(&a, &b)
+    }
+}

@@ -1,0 +1,269 @@
+//! kit.jobs.parallel: typed data-parallel algorithms on a `kit.jobs.runtime.Runtime`.
+//!
+//! - `map`: `output[i] = f(input[i])`, into preallocated output.
+//! - `reduce`: fold fixed partitions in parallel, then combine the partials in index order.
+//! - `scan`: inclusive or exclusive prefix, two passes over fixed partitions.
+//! - `filter`: stable compaction into preallocated output; returns how many were kept.
+//!
+//! **Reproducibility.** `reduce`, `scan` and `filter` split the input into partitions of
+//! `partition` elements (default 4096), a size that never depends on the worker count. Each
+//! partition is folded left to right, and partials are combined serially in index order. So for a
+//! given `partition` the result is bit-identical across runs, worker budgets and classes, even
+//! for non-associative operations such as floating-point addition.
+//!
+//! It equals a plain serial left fold whenever the operation is associative (integers, min/max,
+//! bitwise). For floats it can differ from the serial fold in the last bits, because the grouping
+//! differs at partition boundaries. With `partition >= n` it *is* the serial fold. `map` and
+//! `filter` results never depend on grouping.
+//!
+//! **Callbacks.** Callbacks are plain functions. `ctx` is passed through untouched; with `null`
+//! the callback receives an unspecified non-null pointer it must not use. They run on the class's
+//! workers and on the calling thread at once, so they must only write their own output element (or
+//! accumulator). `filter`'s `keep` runs exactly once per element.
+//!
+//! **Borrowing.** Every function is synchronous: the input and output slices and `ctx` are
+//! borrowed only for the call (see `Runtime.parallel_ranges`).
+//!
+//! **Typed throughout.** Each algorithm passes a generic kernel instantiated for its element types
+//! (`map_k[T, U]`, `fold_k[T, A]`, …) to the runtime's scope as a plain function value (Strata
+//! M323). The only conversion left is the scope's own `*u8` context, which the matching kernel
+//! instantiation turns back into the record it was made from.
+use kit.jobs.runtime as rtm
+use std.mem
+
+up let DEFAULT_PARTITION: i64 = 4096
+
+up type AlgoError: u8 =
+    | UnsupportedLane = 0  // the class has no workers and the options forbid running on the caller
+    | WrongContext = 1     // WorkerOnly, called from a worker of another class of the same runtime
+    | Full = 2             // nobody could run the work (WorkerOnly with no records free)
+    | OutputTooSmall = 3   // the output slice cannot hold the result
+
+fn check(s: rtm.ScopeStatus) -> ?AlgoError {
+    if s == rtm.ScopeStatus.Done { return null }
+    if s == rtm.ScopeStatus.UnsupportedLane { return AlgoError.UnsupportedLane }
+    if s == rtm.ScopeStatus.WrongContext { return AlgoError.WrongContext }
+    return AlgoError.Full
+}
+
+fn parts(n: i64, partition: i64) -> (i64, i64) {
+    let g = if partition > 0 { partition } else { DEFAULT_PARTITION }
+    return ((n + g - 1) / g, g)
+}
+
+// ---------------------------------------------------------------------------
+// Typed kernels (generic functions passed as values to the runtime's scopes)
+// ---------------------------------------------------------------------------
+
+type MapK[T, U] = { inp: []T, out: []U, f: fn(*T, *U, *u8), ctx: *u8 }
+
+fn map_k[T, U](lo: i64, hi: i64, c: *u8) {
+    let k = c as *MapK[T, U]
+    loop i in lo..hi { k.f(&k.inp[i], &k.out[i], k.ctx) }
+}
+
+// One partition per item: fold `acc[p]` over the partition
+type FoldK[T, A] = { inp: []T, g: i64, acc: *A, f: fn(*A, *T, *u8), ctx: *u8 }
+
+fn fold_k[T, A](p: i64, c: *u8) {
+    let k = c as *FoldK[T, A]
+    let n = k.inp.len as i64
+    let lo = p * k.g
+    let hi = if lo + k.g < n { lo + k.g } else { n }
+    let a = &k.acc[p]
+    loop i in lo..hi { k.f(a, &k.inp[i], k.ctx) }
+}
+
+// One partition per item, folded a whole range at a time
+type RFoldK[A] = { n: i64, g: i64, acc: *A, f: fn(*A, i64, i64, *u8), ctx: *u8 }
+
+fn rfold_k[A](p: i64, c: *u8) {
+    let k = c as *RFoldK[A]
+    let lo = p * k.g
+    let hi = if lo + k.g < k.n { lo + k.g } else { k.n }
+    k.f(&k.acc[p], lo, hi, k.ctx)
+}
+
+// Scan pass 2: `carry[p]` starts as the partition's offset
+type ScanK[T] = { inp: []T, out: []T, g: i64, carry: *T, f: fn(*T, *T, *u8), ctx: *u8, inclusive: bool }
+
+fn scan_k[T](p: i64, c: *u8) {
+    let k = c as *ScanK[T]
+    let n = k.inp.len as i64
+    let lo = p * k.g
+    let hi = if lo + k.g < n { lo + k.g } else { n }
+    let a = &k.carry[p]
+    loop i in lo..hi {
+        var x = k.inp[i] // a copy: the input may alias the output
+        if k.inclusive {
+            k.f(a, &x, k.ctx)
+            k.out[i] = a.*
+        } else {
+            k.out[i] = a.*
+            k.f(a, &x, k.ctx)
+        }
+    }
+}
+
+// Filter pass 1: flags and per-partition counts
+type MarkK[T] = { inp: []T, g: i64, flags: *u8, counts: *i64, keep: fn(*T, *u8) -> bool, ctx: *u8 }
+
+fn mark_k[T](p: i64, c: *u8) {
+    let k = c as *MarkK[T]
+    let n = k.inp.len as i64
+    let lo = p * k.g
+    let hi = if lo + k.g < n { lo + k.g } else { n }
+    var kept: i64 = 0
+    loop i in lo..hi {
+        if k.keep(&k.inp[i], k.ctx) { k.flags[i] = 1; kept += 1 } else { k.flags[i] = 0 }
+    }
+    k.counts[p] = kept
+}
+
+// Filter pass 2: copy kept elements to their offsets
+type PackK[T] = { inp: []T, out: []T, g: i64, flags: *u8, offs: *i64 }
+
+fn pack_k[T](p: i64, c: *u8) {
+    let k = c as *PackK[T]
+    let n = k.inp.len as i64
+    let lo = p * k.g
+    let hi = if lo + k.g < n { lo + k.g } else { n }
+    var o = k.offs[p]
+    loop i in lo..hi {
+        if k.flags[i] != 0 {
+            k.out[o] = k.inp[i]
+            o += 1
+        }
+    }
+}
+
+fn one_per_item(opts: rtm.ScopeOpts) -> rtm.ScopeOpts {
+    var o = opts
+    o.grain = 1          // each item is already a whole partition
+    o.serial_below = 2
+    return o
+}
+
+// ---------------------------------------------------------------------------
+// Typed API
+// ---------------------------------------------------------------------------
+
+/// `f(&input[i], &output[i], ctx)` for every i, in parallel ranges of the class. `output` must be
+/// at least as long as `input`. Disjoint writes only; the order of calls is unspecified.
+up fn map[T, U](rt: *rtm.Runtime, class: rtm.Class, input: []T, output: []U, f: fn(*T, *U, *u8), ctx: ?*u8, opts: rtm.ScopeOpts) -> void ! AlgoError {
+    let n = input.len as i64
+    if (output.len as i64) < n { return err(AlgoError.OutputTooSmall) }
+    if n == 0 { return ok() }
+    var k = MapK[T, U] { inp: input, out: output, f: f, ctx: (&input[0]) as *u8 }
+    let c = ctx
+    if c != null { k.ctx = c }
+    let e = check(rt.parallel_ranges(class, n, map_k[T, U], (&k) as *u8, opts))
+    if e != null { return err(e) }
+    return ok()
+}
+
+/// Folds `input` with `fold(&acc, &x, ctx)` per partition, each partition starting from `init`,
+/// then combines the partials left to right with `combine(&into, &from, ctx)`. `init` must be an
+/// identity of `fold`. An empty input gives `init`.
+up fn reduce[T, A](rt: *rtm.Runtime, class: rtm.Class, input: []T, init: A, fold: fn(*A, *T, *u8), combine: fn(*A, *A, *u8), ctx: ?*u8, partition: i64, opts: rtm.ScopeOpts) -> A ! AlgoError {
+    let n = input.len as i64
+    if n == 0 { return ok(init) }
+    let (np, g) = parts(n, partition)
+    let alloc = rt.allocator()
+    let acc = mem.alloc_array[A](alloc, np)
+    loop p in 0..np { acc[p] = init }
+    let c = ctx
+    let cx = if c != null { c } else { (&input[0]) as *u8 }
+    var k = FoldK[T, A] { inp: input, g: g, acc: acc, f: fold, ctx: cx }
+    let e = check(rt.parallel_for(class, np, fold_k[T, A], (&k) as *u8, one_per_item(opts)))
+    if e != null { mem.free_array[A](alloc, acc, np); return err(e) }
+    var result = acc[0]
+    loop p in 1..np { combine(&result, &acc[p], cx) }
+    mem.free_array[A](alloc, acc, np)
+    return ok(result)
+}
+
+/// `reduce` for a fold written over a whole range: `fold(&acc, lo, hi, ctx)` folds items `lo..hi`
+/// into `acc`, so there is no call per element. The partitions, and so the grouping of a
+/// floating-point sum, are exactly `reduce`'s for the same `partition`.
+up fn reduce_ranges[A](rt: *rtm.Runtime, class: rtm.Class, n: i64, init: A, fold: fn(*A, i64, i64, *u8), combine: fn(*A, *A, *u8), ctx: *u8, partition: i64, opts: rtm.ScopeOpts) -> A ! AlgoError {
+    if n <= 0 { return ok(init) }
+    let (np, g) = parts(n, partition)
+    let alloc = rt.allocator()
+    let acc = mem.alloc_array[A](alloc, np)
+    loop p in 0..np { acc[p] = init }
+    var k = RFoldK[A] { n: n, g: g, acc: acc, f: fold, ctx: ctx }
+    let e = check(rt.parallel_for(class, np, rfold_k[A], (&k) as *u8, one_per_item(opts)))
+    if e != null { mem.free_array[A](alloc, acc, np); return err(e) }
+    var result = acc[0]
+    loop p in 1..np { combine(&result, &acc[p], ctx) }
+    mem.free_array[A](alloc, acc, np)
+    return ok(result)
+}
+
+/// Prefix scan with `op(&acc, &x, ctx)` (acc = acc ⊕ x) from `identity`. Inclusive:
+/// `output[i] = x0 ⊕ … ⊕ xi`; exclusive: `output[i] = x0 ⊕ … ⊕ x(i-1)`, and `output[0]` is the
+/// identity. `output` may be `input`. `op` is called twice per element (one count pass, one
+/// write pass), plus once per partition.
+up fn scan[T](rt: *rtm.Runtime, class: rtm.Class, input: []T, output: []T, identity: T, op: fn(*T, *T, *u8), ctx: ?*u8, inclusive: bool, partition: i64, opts: rtm.ScopeOpts) -> void ! AlgoError {
+    let n = input.len as i64
+    if (output.len as i64) < n { return err(AlgoError.OutputTooSmall) }
+    if n == 0 { return ok() }
+    let (np, g) = parts(n, partition)
+    let alloc = rt.allocator()
+    let carry = mem.alloc_array[T](alloc, np)
+    loop p in 0..np { carry[p] = identity }
+    let c = ctx
+    let cx = if c != null { c } else { (&input[0]) as *u8 }
+    // pass 1: partition totals
+    var fk = FoldK[T, T] { inp: input, g: g, acc: carry, f: op, ctx: cx }
+    var e = check(rt.parallel_for(class, np, fold_k[T, T], (&fk) as *u8, one_per_item(opts)))
+    if e == null {
+        // serial exclusive prefix of the totals: carry[p] becomes partition p's starting value
+        var running = identity
+        loop p in 0..np {
+            let t = carry[p]
+            carry[p] = running
+            op(&running, &t, cx)
+        }
+        // pass 2
+        var sk = ScanK[T] { inp: input, out: output, g: g, carry: carry, f: op, ctx: cx, inclusive: inclusive }
+        e = check(rt.parallel_for(class, np, scan_k[T], (&sk) as *u8, one_per_item(opts)))
+    }
+    mem.free_array[T](alloc, carry, np)
+    if e != null { return err(e) }
+    return ok()
+}
+
+/// Stable compaction: copies every element for which `keep(&x, ctx)` is true to the front of
+/// `output`, in input order, and returns how many. `keep` runs exactly once per element. When
+/// they do not fit, returns `OutputTooSmall` (and `output` is unspecified).
+up fn filter[T](rt: *rtm.Runtime, class: rtm.Class, input: []T, output: []T, keep: fn(*T, *u8) -> bool, ctx: ?*u8, partition: i64, opts: rtm.ScopeOpts) -> i64 ! AlgoError {
+    let n = input.len as i64
+    if n == 0 { return ok(0) }
+    let (np, g) = parts(n, partition)
+    let alloc = rt.allocator()
+    let flags = mem.alloc_array[u8](alloc, n)
+    let counts = mem.alloc_array[i64](alloc, np)
+    let c = ctx
+    var mk = MarkK[T] { inp: input, g: g, flags: flags, counts: counts, keep: keep, ctx: if c != null { c } else { (&input[0]) as *u8 } }
+    var e = check(rt.parallel_for(class, np, mark_k[T], (&mk) as *u8, one_per_item(opts)))
+    var total: i64 = 0
+    if e == null {
+        loop p in 0..np {
+            let k = counts[p]
+            counts[p] = total
+            total += k
+        }
+        if total > (output.len as i64) {
+            e = AlgoError.OutputTooSmall
+        } else if total > 0 {
+            var pk = PackK[T] { inp: input, out: output, g: g, flags: flags, offs: counts }
+            e = check(rt.parallel_for(class, np, pack_k[T], (&pk) as *u8, one_per_item(opts)))
+        }
+    }
+    mem.free_array[u8](alloc, flags, n)
+    mem.free_array[i64](alloc, counts, np)
+    if e != null { return err(e) }
+    return ok(total)
+}

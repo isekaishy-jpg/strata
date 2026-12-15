@@ -1,0 +1,237 @@
+// examples/self_eval.str — Self-Hosting Milestone II:
+// A tokenizer + Pratt parser + Arena-allocated AST + tree-walking interpreter written in Strata!
+
+use std.io
+use std.mem
+use std.vec
+use std.map
+use std.str as sutil
+
+type TokKind =
+    | KwLet
+    | Ident
+    | Int(i64)
+    | Plus
+    | Minus
+    | Star
+    | Slash
+    | Eq
+    | LParen
+    | RParen
+    | Semi
+    | Eof
+
+type Tok = {
+    kind: TokKind,
+    text: str,
+}
+
+type Expr =
+    | Num(i64)
+    | Var(str)
+    | Neg(*Expr)
+    | Bin(u8, *Expr, *Expr)
+
+type Parser = {
+    toks: []Tok,
+    pos: i64,
+    arena: *mem.Arena,
+}
+
+fn is_alpha(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn tokenize(src: str) -> vec.Vec[Tok] {
+    var out = vec.Vec.new[Tok](&mem.heap)
+    var i: i64 = 0
+    loop i < src.len {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '\n' || c == ';' {
+            out.push(Tok { kind: TokKind.Semi, text: ";" })
+            i += 1
+            continue
+        }
+        if is_digit(c) {
+            let start = i
+            var val: i64 = 0
+            loop i < src.len && is_digit(src[i]) {
+                val = val * 10 + ((src[i] - '0') as i64)
+                i += 1
+            }
+            out.push(Tok { kind: TokKind.Int(val), text: src[start..i] })
+            continue
+        }
+        if is_alpha(c) {
+            let start = i
+            loop i < src.len && (is_alpha(src[i]) || is_digit(src[i])) {
+                i += 1
+            }
+            let w = src[start..i]
+            let kind = if sutil.eq(w, "let") { TokKind.KwLet } else { TokKind.Ident }
+            out.push(Tok { kind: kind, text: w })
+            continue
+        }
+        let kind = match c {
+            '+' => TokKind.Plus
+            '-' => TokKind.Minus
+            '*' => TokKind.Star
+            '/' => TokKind.Slash
+            '=' => TokKind.Eq
+            '(' => TokKind.LParen
+            ')' => TokKind.RParen
+            _ => TokKind.Eof
+        }
+        out.push(Tok { kind: kind, text: src[i..(i + 1)] })
+        i += 1
+    }
+    out.push(Tok { kind: TokKind.Eof, text: "" })
+    return out
+}
+
+fn alloc_expr(arena: *mem.Arena, e: Expr) -> *Expr {
+    let p = mem.alloc_bytes(arena, sizeof(Expr)) as *Expr
+    p.* = e
+    return p
+}
+
+fn peek(p: *Parser) -> Tok {
+    return p.toks[p.pos]
+}
+
+fn advance(p: *Parser) -> Tok {
+    let t = p.toks[p.pos]
+    if p.pos + 1 < p.toks.len {
+        p.pos += 1
+    }
+    return t
+}
+
+fn bin_prec(k: TokKind) -> i64 {
+    return match k {
+        TokKind.Plus | TokKind.Minus => 1
+        TokKind.Star | TokKind.Slash => 2
+        _ => 0
+    }
+}
+
+fn bin_char(k: TokKind) -> u8 {
+    return match k {
+        TokKind.Plus => '+'
+        TokKind.Minus => '-'
+        TokKind.Star => '*'
+        TokKind.Slash => '/'
+        _ => '?'
+    }
+}
+
+// Single-function Pratt precedence-climbing parser (self-recursive, zero forward decls!)
+fn parse_expr(p: *Parser, min_prec: i64) -> *Expr {
+    let t = p.advance()
+    var prefix: ?*Expr = null
+    match t.kind {
+        TokKind.Int(v) => prefix = alloc_expr(p.arena, Expr.Num(v))
+        TokKind.Ident => prefix = alloc_expr(p.arena, Expr.Var(t.text))
+        TokKind.Minus => {
+            let inner = p.parse_expr(3)
+            prefix = alloc_expr(p.arena, Expr.Neg(inner))
+        }
+        TokKind.LParen => {
+            prefix = p.parse_expr(0)
+            p.advance() // ')'
+        }
+        _ => prefix = alloc_expr(p.arena, Expr.Num(0))
+    }
+    // Every prefix form above sets it.
+    if prefix == null { unreachable() }
+    var left: *Expr = prefix
+
+    loop {
+        let next = p.peek()
+        let prec = bin_prec(next.kind)
+        if prec == 0 || prec < min_prec {
+            break
+        }
+        p.advance()
+        let right = p.parse_expr(prec + 1)
+        left = alloc_expr(p.arena, Expr.Bin(bin_char(next.kind), left, right))
+    }
+    return left
+}
+
+// A variable's value; one never set is 0.
+fn lookup(env: *map.StrMap[i64], name: str) -> i64 {
+    let v = env.get(name)
+    if v == null { return 0 }
+    return v
+}
+
+fn eval_expr(node: *Expr, env: *map.StrMap[i64]) -> i64 {
+    return match node.* {
+        Expr.Num(v) => v
+        Expr.Var(name) => lookup(env, name)
+        Expr.Neg(inner) => -eval_expr(inner, env)
+        Expr.Bin(op, lhs, rhs) => match op {
+            '+' => eval_expr(lhs, env) + eval_expr(rhs, env)
+            '-' => eval_expr(lhs, env) - eval_expr(rhs, env)
+            '*' => eval_expr(lhs, env) * eval_expr(rhs, env)
+            '/' => eval_expr(lhs, env) / eval_expr(rhs, env)
+            _ => 0
+        }
+    }
+}
+
+fn run_script(src: str) -> i64 {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+
+    var toks = tokenize(src)
+    defer toks.free()
+
+    var env = map.StrMap.new[i64](&mem.heap, 16)
+    defer env.free()
+
+    var p = Parser { toks: toks.slice(), pos: 0, arena: &arena }
+    var last_val: i64 = 0
+
+    loop {
+        let cur = p.peek()
+        match cur.kind {
+            TokKind.Eof => break
+            TokKind.Semi => {
+                p.advance()
+                continue
+            }
+            TokKind.KwLet => {
+                p.advance() // 'let'
+                let name_tok = p.advance()
+                p.advance() // '='
+                let rhs = p.parse_expr(0)
+                let v = eval_expr(rhs, &env)
+                env.insert(name_tok.text, v)
+                last_val = v
+            }
+            _ => {
+                let e = p.parse_expr(0)
+                last_val = eval_expr(e, &env)
+            }
+        }
+    }
+    return last_val
+}
+
+up fn main() -> i64 {
+    let prog = "let a = 10 + 2 * 5; let b = (a - 4) * 3; let c = -b + 100; c / 2"
+    let result = run_script(prog)
+    io.print("eval result = ")
+    io.println_i64(result)
+    return 0
+}

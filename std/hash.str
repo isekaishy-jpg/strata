@@ -1,0 +1,624 @@
+//! The hashes a hash table needs: FNV-1a 64-bit, CRC32, xxHash64, MurmurHash3_x64_128,
+//! and keyed SipHash-2-4 against chosen keys. Cryptographic hashes are in `kit/crypto`.
+//!
+//! FNV-1a, CRC32 and xxHash64 can also be fed in pieces (`Fnv1a64`, `Crc32`, `XxHash64`): `new`,
+//! `update` with each piece, `finish`. The pieces give the hash of them all together, however the
+//! input was cut, so a checksum can skip a field or cover data from several buffers without a copy.
+
+use std.bits
+use std.u128
+
+up fn fnv1a_64_raw(ptr: *u8, len: i64) -> u64 {
+    var h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x00000100000001b3
+    var i: i64 = 0
+    loop i < len {
+        let b = ptr[i] as u64
+        h = (h ^ b) *% prime
+        i += 1
+    }
+    return h
+}
+
+up fn fnv1a_64_bytes(data: []u8) -> u64 {
+    return fnv1a_64_raw(data.ptr, data.len)
+}
+
+up fn fnv1a_64(s: str) -> u64 {
+    return fnv1a_64_raw(s.ptr, s.len)
+}
+
+/// FNV-1a 64-bit fed in pieces: `finish` gives `fnv1a_64_bytes` of them all together.
+up type Fnv1a64 = {
+    h: u64 = 0xcbf29ce484222325,
+}
+
+up fn Fnv1a64.new() -> Fnv1a64 {
+    return Fnv1a64 {}
+}
+
+up fn Fnv1a64.update(f: *Fnv1a64, data: []u8) {
+    var h = f.h
+    loop i in 0..data.len {
+        h = (h ^ (data[i] as u64)) *% 0x00000100000001b3
+    }
+    f.h = h
+}
+
+/// The hash of everything given so far; more may be given after.
+up fn Fnv1a64.finish(f: *Fnv1a64) -> u64 {
+    return f.h
+}
+
+// The CRC of each byte value (polynomial 0xEDB88320, reflected), so a byte takes one lookup
+// instead of eight shifts. Worked out when compiling.
+fn crc32_table() -> [256]u32 {
+    var t: [256]u32 = [0; 256]
+    loop i in 0..256 {
+        var c = i as u32
+        loop k in 0..8 {
+            if (c & 1) != 0 {
+                c = 0xEDB88320 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+        }
+        t[i] = c
+    }
+    return t
+}
+
+let CRC32_TABLE: [256]u32 = crc32_table()
+assert(CRC32_TABLE[1] == 0x77073096 && CRC32_TABLE[128] == 0xEDB88320 && CRC32_TABLE[255] == 0x2D02EF8D)
+
+up fn crc32_raw(ptr: *u8, len: i64) -> u32 {
+    var crc: u32 = 0xffffffff
+    loop i in 0..len {
+        crc = CRC32_TABLE[((crc ^ (ptr[i] as u32)) & 0xff) as i64] ^ (crc >> 8)
+    }
+    return crc ^ 0xffffffff
+}
+
+up fn crc32_bytes(data: []u8) -> u32 {
+    return crc32_raw(data.ptr, data.len)
+}
+
+up fn crc32(s: str) -> u32 {
+    return crc32_raw(s.ptr, s.len)
+}
+
+/// CRC32 fed in pieces: `finish` gives `crc32_bytes` of them all together.
+up type Crc32 = {
+    crc: u32 = 0xffffffff,
+}
+
+up fn Crc32.new() -> Crc32 {
+    return Crc32 {}
+}
+
+up fn Crc32.update(c: *Crc32, data: []u8) {
+    var crc = c.crc
+    loop i in 0..data.len {
+        crc = CRC32_TABLE[((crc ^ (data[i] as u32)) & 0xff) as i64] ^ (crc >> 8)
+    }
+    c.crc = crc
+}
+
+/// The CRC of everything given so far; more may be given after.
+up fn Crc32.finish(c: *Crc32) -> u32 {
+    return c.crc ^ 0xffffffff
+}
+
+// ---------------------------------------------------------------------------
+// xxHash64 (XXH64 — high-speed 64-bit non-cryptographic hash)
+// ---------------------------------------------------------------------------
+
+let XXH64_P1: u64 = 0x9e3779b185ebca87
+let XXH64_P2: u64 = 0xc2b2ae3d27d4eb4f
+let XXH64_P3: u64 = 0x165667b19e3779f9
+let XXH64_P4: u64 = 0x85ebca77c2b2ae63
+let XXH64_P5: u64 = 0x27d4eb2f165667c5
+
+fn rotl64(x: u64, n: u64) -> u64 {
+    return bits.rotl(x, n)
+}
+
+fn read_u32_le(p: *u8) -> u64 {
+    return (p[0] as u64) | ((p[1] as u64) << 8) | ((p[2] as u64) << 16) | ((p[3] as u64) << 24)
+}
+
+fn read_u64_le(p: *u8) -> u64 {
+    let lo = read_u32_le(p)
+    let hi = read_u32_le(&p[4])
+    return lo | (hi << 32)
+}
+
+fn xxh64_round(acc: u64, input: u64) -> u64 {
+    return rotl64(acc +% input *% XXH64_P2, 31) *% XXH64_P1
+}
+
+fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
+    let v = xxh64_round(0, val)
+    return (acc ^ v) *% XXH64_P1 +% XXH64_P4
+}
+
+// The four lanes, once every 32-byte stripe has gone through them, made one.
+fn xxh64_converge(v1: u64, v2: u64, v3: u64, v4: u64) -> u64 {
+    var h64 = rotl64(v1, 1) +% rotl64(v2, 7) +% rotl64(v3, 12) +% rotl64(v4, 18)
+    h64 = xxh64_merge_round(h64, v1)
+    h64 = xxh64_merge_round(h64, v2)
+    h64 = xxh64_merge_round(h64, v3)
+    h64 = xxh64_merge_round(h64, v4)
+    return h64
+}
+
+// The end of XXH64: the bytes from `pos` to `len` at `ptr` that fill no stripe, taken into `h64`,
+// then the final mix. The whole input's length is in `h64` already.
+fn xxh64_finish(h: u64, ptr: *u8, start: i64, len: i64) -> u64 {
+    var h64 = h
+    var pos = start
+    loop pos + 8 <= len {
+        let k1 = xxh64_round(0, read_u64_le(&ptr[pos]))
+        h64 ^= k1
+        h64 = rotl64(h64, 27) *% XXH64_P1 +% XXH64_P4
+        pos += 8
+    }
+    if pos + 4 <= len {
+        h64 ^= read_u32_le(&ptr[pos]) *% XXH64_P1
+        h64 = rotl64(h64, 23) *% XXH64_P2 +% XXH64_P3
+        pos += 4
+    }
+    loop pos < len {
+        h64 ^= (ptr[pos] as u64) *% XXH64_P5
+        h64 = rotl64(h64, 11) *% XXH64_P1
+        pos += 1
+    }
+    h64 ^= h64 >> 33
+    h64 *%= XXH64_P2
+    h64 ^= h64 >> 29
+    h64 *%= XXH64_P3
+    h64 ^= h64 >> 32
+    return h64
+}
+
+/// Compute official XXH64 over raw memory `(ptr, len)` with 64-bit `seed`.
+up fn xxhash64_raw(ptr: *u8, len: i64, seed: u64) -> u64 {
+    var h64: u64 = 0
+    var pos: i64 = 0
+
+    if len >= 32 {
+        var v1 = seed +% XXH64_P1 +% XXH64_P2
+        var v2 = seed +% XXH64_P2
+        var v3 = seed
+        var v4 = seed -% XXH64_P1
+
+        loop pos + 32 <= len {
+            v1 = xxh64_round(v1, read_u64_le(&ptr[pos + 0]))
+            v2 = xxh64_round(v2, read_u64_le(&ptr[pos + 8]))
+            v3 = xxh64_round(v3, read_u64_le(&ptr[pos + 16]))
+            v4 = xxh64_round(v4, read_u64_le(&ptr[pos + 24]))
+            pos += 32
+        }
+
+        h64 = xxh64_converge(v1, v2, v3, v4)
+    } else {
+        h64 = seed +% XXH64_P5
+    }
+
+    h64 +%= len as u64
+    return xxh64_finish(h64, ptr, pos, len)
+}
+
+up fn xxhash64_bytes(data: []u8, seed: u64) -> u64 {
+    return xxhash64_raw(data.ptr, data.len, seed)
+}
+
+up fn xxhash64(s: str, seed: u64) -> u64 {
+    return xxhash64_raw(s.ptr, s.len, seed)
+}
+
+/// XXH64 fed in pieces (its reference streaming form): `finish` gives `xxhash64_bytes` of them all
+/// together with the same seed. Bytes that do not fill a 32-byte stripe wait in it until they do.
+up type XxHash64 = {
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    seed: u64,
+    total: u64,
+    buf: [32]u8,
+    buffered: i64,
+}
+
+up fn XxHash64.new(seed: u64) -> XxHash64 {
+    return XxHash64 {
+        v1: seed +% XXH64_P1 +% XXH64_P2,
+        v2: seed +% XXH64_P2,
+        v3: seed,
+        v4: seed -% XXH64_P1,
+        seed: seed,
+        total: 0,
+        buf: [0; 32],
+        buffered: 0,
+    }
+}
+
+// One 32-byte stripe at `p` through the four lanes.
+fn XxHash64.stripe(x: *XxHash64, p: *u8) {
+    x.v1 = xxh64_round(x.v1, read_u64_le(&p[0]))
+    x.v2 = xxh64_round(x.v2, read_u64_le(&p[8]))
+    x.v3 = xxh64_round(x.v3, read_u64_le(&p[16]))
+    x.v4 = xxh64_round(x.v4, read_u64_le(&p[24]))
+}
+
+up fn XxHash64.update(x: *XxHash64, data: []u8) {
+    x.total +%= data.len as u64
+    var pos: i64 = 0
+    if x.buffered > 0 {
+        let room = 32 - x.buffered
+        let take = if data.len < room { data.len } else { room }
+        loop i in 0..take {
+            x.buf[x.buffered + i] = data[i]
+        }
+        x.buffered += take
+        pos = take
+        if x.buffered < 32 { return }
+        x.stripe(&x.buf[0])
+        x.buffered = 0
+    }
+    loop pos + 32 <= data.len {
+        x.stripe(&data[pos])
+        pos += 32
+    }
+    loop pos < data.len {
+        x.buf[x.buffered] = data[pos]
+        x.buffered += 1
+        pos += 1
+    }
+}
+
+/// The hash of everything given so far; more may be given after.
+up fn XxHash64.finish(x: *XxHash64) -> u64 {
+    var h64 = if x.total >= 32 { xxh64_converge(x.v1, x.v2, x.v3, x.v4) } else { x.seed +% XXH64_P5 }
+    h64 +%= x.total
+    return xxh64_finish(h64, &x.buf[0], 0, x.buffered)
+}
+
+// ---------------------------------------------------------------------------
+// MurmurHash3_x64_128 (Austin Appleby — 128-bit non-cryptographic hash)
+// ---------------------------------------------------------------------------
+
+fn fmix64(k: u64) -> u64 {
+    var x = k
+    x ^= x >> 33
+    x *%= 0xff51afd7ed558ccd
+    x ^= x >> 33
+    x *%= 0xc4ceb9fe1a85ec53
+    x ^= x >> 33
+    return x
+}
+
+/// Compute official MurmurHash3_x64_128 over raw memory `(ptr, len)` with 32-bit `seed`.
+/// Returns `U128 { lo: h1, hi: h2 }`.
+up fn murmur3_128_raw(ptr: *u8, len: i64, seed: u32) -> u128.U128 {
+    let c1: u64 = 0x87c37b91114253d5
+    let c2: u64 = 0x4cf5ad432745937f
+    var h1: u64 = seed as u64
+    var h2: u64 = seed as u64
+
+    let nblocks = len / 16
+    var i: i64 = 0
+    loop i < nblocks {
+        var k1 = read_u64_le(&ptr[i * 16])
+        var k2 = read_u64_le(&ptr[i * 16 + 8])
+
+        k1 *%= c1
+        k1 = rotl64(k1, 31)
+        k1 *%= c2
+        h1 ^= k1
+        h1 = rotl64(h1, 27)
+        h1 +%= h2
+        h1 = h1 *% 5 +% 0x52dce729
+
+        k2 *%= c2
+        k2 = rotl64(k2, 33)
+        k2 *%= c1
+        h2 ^= k2
+        h2 = rotl64(h2, 31)
+        h2 +%= h1
+        h2 = h2 *% 5 +% 0x38495ab5
+
+        i += 1
+    }
+
+    let tail_off = nblocks * 16
+    let rem = len - tail_off
+    var k1: u64 = 0
+    var k2: u64 = 0
+    var t: i64 = 0
+    loop t < rem {
+        let b = ptr[tail_off + t] as u64
+        if t < 8 {
+            k1 = k1 | (b << (t * 8))
+        } else {
+            k2 = k2 | (b << (((t - 8) * 8) as u64))
+        }
+        t += 1
+    }
+    if rem > 8 {
+        k2 *%= c2
+        k2 = rotl64(k2, 33)
+        k2 *%= c1
+        h2 ^= k2
+    }
+    if rem > 0 {
+        k1 *%= c1
+        k1 = rotl64(k1, 31)
+        k1 *%= c2
+        h1 ^= k1
+    }
+
+    h1 ^= len as u64
+    h2 ^= len as u64
+    h1 +%= h2
+    h2 +%= h1
+    h1 = fmix64(h1)
+    h2 = fmix64(h2)
+    h1 +%= h2
+    h2 +%= h1
+    return u128.U128 { lo: h1, hi: h2 }
+}
+
+up fn murmur3_128_bytes(data: []u8, seed: u32) -> u128.U128 {
+    return murmur3_128_raw(data.ptr, data.len, seed)
+}
+
+up fn murmur3_128(s: str, seed: u32) -> u128.U128 {
+    return murmur3_128_raw(s.ptr, s.len, seed)
+}
+
+// ---------------------------------------------------------------------------
+// Keyed SipHash-2-4 (Aumasson & Bernstein)
+// ---------------------------------------------------------------------------
+
+type SipState = {
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+}
+
+fn sip_round(s: *SipState) {
+    s.v0 = s.v0 +% s.v1
+    s.v1 = rotl64(s.v1, 13)
+    s.v1 = s.v1 ^ s.v0
+    s.v0 = rotl64(s.v0, 32)
+    s.v2 = s.v2 +% s.v3
+    s.v3 = rotl64(s.v3, 16)
+    s.v3 = s.v3 ^ s.v2
+    s.v0 = s.v0 +% s.v3
+    s.v3 = rotl64(s.v3, 21)
+    s.v3 = s.v3 ^ s.v0
+    s.v2 = s.v2 +% s.v1
+    s.v1 = rotl64(s.v1, 17)
+    s.v1 = s.v1 ^ s.v2
+    s.v2 = rotl64(s.v2, 32)
+}
+
+/// Compute keyed SipHash-2-4 over raw bytes with 128-bit key `(k0, k1)`.
+up fn siphash24(k0: u64, k1: u64, msg: []u8) -> u64 {
+    var s = SipState {
+        v0: 0x736f6d6570736575 ^ k0,
+        v1: 0x646f72616e646f6d ^ k1,
+        v2: 0x6c7967656e657261 ^ k0,
+        v3: 0x7465646279746573 ^ k1,
+    }
+
+    let blocks = msg.len / 8
+    var bi: i64 = 0
+    loop bi < blocks {
+        let m = read_u64_le(&msg[bi * 8])
+        s.v3 = s.v3 ^ m
+        sip_round(&s)
+        sip_round(&s)
+        s.v0 = s.v0 ^ m
+        bi += 1
+    }
+
+    var b: u64 = ((msg.len as u64) & 0xff) << 56
+    let rem_base = blocks * 8
+    let rem = msg.len - rem_base
+    var ri: i64 = 0
+    loop ri < rem {
+        b = b | ((msg[rem_base + ri] as u64) << (ri * 8))
+        ri += 1
+    }
+
+    s.v3 = s.v3 ^ b
+    sip_round(&s)
+    sip_round(&s)
+    s.v0 = s.v0 ^ b
+
+    s.v2 = s.v2 ^ 0xff
+    sip_round(&s)
+    sip_round(&s)
+    sip_round(&s)
+    sip_round(&s)
+    return s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+}
+
+/// Compute keyed SipHash-2-4 over a `str` with 128-bit key `(k0, k1)`.
+up fn siphash24_str(k0: u64, k1: u64, msg: str) -> u64 {
+    return siphash24(k0, k1, msg.ptr[0..msg.len])
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "hash xxhash64" {
+    // Official XXH64 test vectors (seed = 0)
+    assert(xxhash64("", 0) == 0xef46db3751d8e999)
+    assert(xxhash64("a", 0) == 0xd24ec4f1a98c6e5b)
+    assert(xxhash64("abc", 0) == 0x44bc2cf5ad770999)
+
+    // 43-byte string exercises 32-byte stripe loop + 8-byte chunk + 3 tail bytes
+    let fox = "The quick brown fox jumps over the lazy dog"
+    assert(xxhash64(fox, 0) == 0x0b242d361fda71bc)
+    assert(xxhash64_bytes(fox.ptr[0..fox.len], 0) == 0x0b242d361fda71bc)
+
+    // 39-byte string exercises 32-byte stripe loop + 4-byte chunk + 3 tail bytes
+    assert(xxhash64("Nobody inspects the spammish repetition", 0) == 0xfbcea83c8a378bf1)
+
+    // Seed sensitivity
+    assert(xxhash64(fox, 1) != xxhash64(fox, 0))
+    assert(xxhash64("", 0x9e3779b185ebca87) != xxhash64("", 0))
+
+    outln("xxh64_ok")
+    assert(same_text(printed(), "xxh64_ok\n"))
+}
+
+test "hash murmur3 128" {
+    let z = murmur3_128("", 0)
+    assert(z.is_zero())
+
+    // Official MurmurHash3_x64_128 vectors (seed = 0, 43 bytes -> 2 blocks + 11-byte tail)
+    let fox = "The quick brown fox jumps over the lazy dog"
+    let h1 = murmur3_128(fox, 0)
+    assert(h1.lo == 0xe34bbc7bbc071b6c && h1.hi == 0x7a433ca9c49a9347)
+
+    let h1b = murmur3_128_bytes(fox.ptr[0..fox.len], 0)
+    assert(h1.eq(h1b))
+
+    let cog = "The quick brown fox jumps over the lazy cog"
+    let h2 = murmur3_128(cog, 0)
+    assert(h2.lo == 0x658ca970ff85269a && h2.hi == 0x43fee3eaa68e5c3e)
+
+    // Seed sensitivity
+    let h3 = murmur3_128(fox, 42)
+    assert(!h1.eq(h3))
+
+    outln("murmur3_ok")
+    assert(same_text(printed(), "murmur3_ok\n"))
+}
+
+test "crc32 table matches reference" {
+    // CRC-32 worked out a byte at a time from a table, against zlib's answers.
+    assert(crc32("") == 0)
+    assert(crc32("a") == 3904355907)
+    assert(crc32("123456789") == 3421780262)
+    assert(crc32("The quick brown fox jumps over the lazy dog") == 1095738169)
+    var bytes: [1000]u8 = [0; 1000]
+    loop i in 0..1000 { bytes[i] = (i * 7) as u8 }
+    // zlib.crc32 of the same bytes.
+    assert(crc32(bytes[0..1000]) == 290117119)
+}
+
+test "hashes fed in pieces are the hash of the whole, however it is cut" {
+    var data: [160]u8 = [0; 160]
+    loop i in 0..160 {
+        data[i] = ((i * 131 + 7) % 251) as u8
+    }
+    loop n in 0..161 {
+        let whole = data[0..n]
+        let fnv = fnv1a_64_bytes(whole)
+        let crc = crc32_bytes(whole)
+        let xxh = xxhash64_bytes(whole, 99)
+        // In two pieces, cut at every place.
+        loop cut in 0..n + 1 {
+            var f = Fnv1a64.new()
+            f.update(data[0..cut])
+            f.update(data[cut..n])
+            assert(f.finish() == fnv)
+            var c = Crc32.new()
+            c.update(data[0..cut])
+            c.update(data[cut..n])
+            assert(c.finish() == crc)
+            var x = XxHash64.new(99)
+            x.update(data[0..cut])
+            x.update(data[cut..n])
+            assert(x.finish() == xxh)
+        }
+        // A byte at a time, and in pieces of 13, an empty one among them.
+        var x1 = XxHash64.new(99)
+        loop i in 0..n {
+            x1.update(data[i..i + 1])
+        }
+        assert(x1.finish() == xxh)
+        var x13 = XxHash64.new(99)
+        x13.update(data[0..0])
+        var at: i64 = 0
+        loop at < n {
+            let end = if at + 13 < n { at + 13 } else { n }
+            x13.update(data[at..end])
+            at = end
+        }
+        assert(x13.finish() == xxh)
+    }
+    // The reference vectors, fed in pieces; `finish` leaves the hasher to be fed more.
+    let fox = "The quick brown fox jumps over the lazy dog"
+    var x = XxHash64.new(0)
+    assert(x.finish() == 0xef46db3751d8e999)
+    x.update(fox[0..16])
+    x.update(fox[16..fox.len])
+    assert(x.finish() == 0x0b242d361fda71bc)
+    var c = Crc32.new()
+    c.update(fox[0..10])
+    assert(c.finish() == crc32(fox[0..10]))
+    c.update(fox[10..fox.len])
+    assert(c.finish() == 0x414fa339)
+    var f = Fnv1a64.new()
+    f.update("a")
+    assert(f.finish() == fnv1a_64("a"))
+}

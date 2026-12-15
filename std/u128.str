@@ -1,0 +1,342 @@
+//! Pure-Strata 128-bit unsigned integer arithmetic (`U128 { lo: u64, hi: u64 }`).
+//! Provides exact 64x64->128 multiplication, 128-bit add/sub/mul/divmod/shifts,
+//! comparisons, and decimal/hexadecimal formatting.
+
+use std.mem
+test use std.str as sutil
+
+up type U128 = {
+    lo: u64,
+    hi: u64,
+}
+
+up fn U128.zero() -> U128 {
+    return U128 { lo: 0, hi: 0 }
+}
+
+up fn U128.from_u64(v: u64) -> U128 {
+    return U128 { lo: v, hi: 0 }
+}
+
+up fn U128.from_parts(hi: u64, lo: u64) -> U128 {
+    return U128 { lo: lo, hi: hi }
+}
+
+up fn U128.is_zero(a: U128) -> bool {
+    return a.lo == 0 && a.hi == 0
+}
+
+up fn U128.eq(a: U128, b: U128) -> bool {
+    return a.lo == b.lo && a.hi == b.hi
+}
+
+/// Compare two `U128` values, returning `-1` (`a < b`), `0` (`a == b`), or `1` (`a > b`).
+up fn U128.cmp(a: U128, b: U128) -> i64 {
+    if a.hi < b.hi {
+        return -1
+    }
+    if a.hi > b.hi {
+        return 1
+    }
+    if a.lo < b.lo {
+        return -1
+    }
+    if a.lo > b.lo {
+        return 1
+    }
+    return 0
+}
+
+up fn U128.and(a: U128, b: U128) -> U128 {
+    return U128 { lo: a.lo & b.lo, hi: a.hi & b.hi }
+}
+
+up fn U128.or(a: U128, b: U128) -> U128 {
+    return U128 { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+
+up fn U128.xor(a: U128, b: U128) -> U128 {
+    return U128 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi }
+}
+
+up fn U128.shl(a: U128, bits: u64) -> U128 {
+    if bits == 0 {
+        return a
+    }
+    if bits >= 128 {
+        return U128.zero()
+    }
+    if bits >= 64 {
+        return U128 { lo: 0, hi: a.lo << (bits - 64) }
+    }
+    return U128 {
+        lo: a.lo << bits,
+        hi: (a.hi << bits) | (a.lo >> (64 - bits)),
+    }
+}
+
+up fn U128.shr(a: U128, bits: u64) -> U128 {
+    if bits == 0 {
+        return a
+    }
+    if bits >= 128 {
+        return U128.zero()
+    }
+    if bits >= 64 {
+        return U128 { lo: a.hi >> (bits - 64), hi: 0 }
+    }
+    return U128 {
+        lo: (a.lo >> bits) | (a.hi << (64 - bits)),
+        hi: a.hi >> bits,
+    }
+}
+
+/// Add two `U128` values, returning `(sum, carry_out)` where `carry_out` is `0` or `1`.
+up fn U128.add_carry(a: U128, b: U128) -> (U128, u64) {
+    let lo = a.lo +% b.lo
+    let c0: u64 = if lo < a.lo { 1 } else { 0 }
+    let hi1 = a.hi +% b.hi
+    let c1: u64 = if hi1 < a.hi { 1 } else { 0 }
+    let hi = hi1 +% c0
+    let c2: u64 = if hi < hi1 { 1 } else { 0 }
+    return (U128 { lo: lo, hi: hi }, c1 + c2)
+}
+
+up fn U128.add(a: U128, b: U128) -> U128 {
+    let (s, _) = a.add_carry(b)
+    return s
+}
+
+up fn U128.sub(a: U128, b: U128) -> U128 {
+    let lo = a.lo -% b.lo
+    let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+    let hi = a.hi -% b.hi -% borrow
+    return U128 { lo: lo, hi: hi }
+}
+
+/// Exact 64-bit x 64-bit -> 128-bit unsigned multiplication.
+up fn U128.mul_u64(a: u64, b: u64) -> U128 {
+    let a0 = a & 0xffffffff
+    let a1 = a >> 32
+    let b0 = b & 0xffffffff
+    let b1 = b >> 32
+
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+
+    let mid1 = (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff)
+    let lo = (p00 & 0xffffffff) | (mid1 << 32)
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid1 >> 32)
+    return U128 { lo: lo, hi: hi }
+}
+
+/// Wrapping 128-bit x 128-bit -> 128-bit unsigned multiplication.
+up fn U128.mul(a: U128, b: U128) -> U128 {
+    let base = U128.mul_u64(a.lo, b.lo)
+    // Only the low 64 bits of the cross terms reach the result: they are meant to wrap.
+    let cross = (a.lo *% b.hi) +% (a.hi *% b.lo)
+    return U128 { lo: base.lo, hi: base.hi +% cross }
+}
+
+/// 128-bit unsigned division and remainder: returns `(quotient, remainder)`.
+/// Returns `(0, 0)` if `d == 0`.
+up fn U128.divmod(n: U128, d: U128) -> (U128, U128) {
+    if d.is_zero() {
+        return (U128.zero(), U128.zero())
+    }
+    let c = n.cmp(d)
+    if c < 0 {
+        return (U128.zero(), n)
+    }
+    if c == 0 {
+        return (U128.from_u64(1), U128.zero())
+    }
+
+    var q = U128.zero()
+    var r = U128.zero()
+    var bit: i64 = 127
+    loop bit >= 0 {
+        r = r.shl(1)
+        let nb = n.shr(bit as u64).lo & 1
+        r.lo = r.lo | nb
+        if r.cmp(d) >= 0 {
+            r = r.sub(d)
+            if bit >= 64 {
+                q.hi = q.hi | (1 << (bit - 64))
+            } else {
+                q.lo = q.lo | (1 << bit)
+            }
+        }
+        bit -= 1
+    }
+    return (q, r)
+}
+
+fn hex_digit(v: u64) -> u8 {
+    let d = (v & 0x0f) as u8
+    return if d < 10 { '0' + d } else { 'a' + (d - 10) }
+}
+
+/// Format `v` as minimal lowercase hexadecimal (e.g. `"0"`, `"ff"`, `"10000000000000000"`).
+up fn U128.to_hex(v: U128, arena: mem.Allocator) -> str {
+    if v.is_zero() {
+        let z = mem.alloc_bytes(arena, 2)
+        z[0] = '0'
+        z[1] = 0
+        return z[0..1]
+    }
+    var tmp: [32]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    var n: i64 = 0
+    var cur = v
+    loop !cur.is_zero() {
+        tmp[n] = hex_digit(cur.lo)
+        n += 1
+        cur = cur.shr(4)
+    }
+    let out = mem.alloc_bytes(arena, n + 1)
+    var i: i64 = 0
+    loop i < n {
+        out[i] = tmp[n - 1 - i]
+        i += 1
+    }
+    out[n] = 0
+    return out[0..n]
+}
+
+/// Format `v` as unsigned base-10 decimal (up to 39 digits) allocated in `arena`.
+up fn U128.to_dec(v: U128, arena: mem.Allocator) -> str {
+    if v.is_zero() {
+        let z = mem.alloc_bytes(arena, 2)
+        z[0] = '0'
+        z[1] = 0
+        return z[0..1]
+    }
+    var tmp: [40]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let ten = U128.from_u64(10)
+    var n: i64 = 0
+    var cur = v
+    loop !cur.is_zero() {
+        let (q, r) = cur.divmod(ten)
+        tmp[n] = '0' + (r.lo as u8)
+        n += 1
+        cur = q
+    }
+    let out = mem.alloc_bytes(arena, n + 1)
+    var i: i64 = 0
+    loop i < n {
+        out[i] = tmp[n - 1 - i]
+        i += 1
+    }
+    out[n] = 0
+    return out[0..n]
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "u128" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    let max64: u64 = 0xffffffffffffffff
+    let one = U128.from_u64(1)
+    let max128 = U128.from_parts(max64, max64)
+
+    // 1. Add / sub across 64-bit & 128-bit boundaries
+    let (s1, c1) = (U128.from_u64(max64)).add_carry(one)
+    assert(c1 == 0 && s1.hi == 1 && s1.lo == 0)
+    let (s2, c2) = max128.add_carry(one)
+    assert(c2 == 1 && s2.is_zero())
+    let sub1 = s1.sub(one)
+    assert(sub1.hi == 0 && sub1.lo == max64)
+
+    // 2. Exact 64x64 -> 128-bit multiply & 39-digit decimal formatting of 2^128 - 1
+    let sq = U128.mul_u64(max64, max64)
+    assert(sq.hi == 0xfffffffffffffffe && sq.lo == 1)
+    assert(sutil.eq(
+        max128.to_dec(&arena),
+        "340282366920938463463374607431768211455"
+    ))
+    assert(sutil.eq(
+        max128.to_hex(&arena),
+        "ffffffffffffffffffffffffffffffff"
+    ))
+    assert(sutil.eq((U128.zero()).to_dec(&arena), "0"))
+    assert(sutil.eq(s1.to_hex(&arena), "10000000000000000"))
+
+    // 3. 128-bit divmod identity: q * d + r == n
+    let d = U128.from_u64(1000000007)
+    let (q, r) = max128.divmod(d)
+    assert(r.cmp(d) < 0)
+    let check = (q.mul(d)).add(r)
+    assert(check.eq(max128))
+
+    // 4. Shifts across 64-bit boundary
+    let sh = one.shl(100)
+    assert(sh.lo == 0 && sh.hi == (1 << 36))
+    let back = sh.shr(100)
+    assert(back.eq(one))
+
+    outln("u128_ok")
+    assert(same_text(printed(), "u128_ok\n"))
+}

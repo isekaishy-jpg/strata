@@ -1,0 +1,111 @@
+//! Stage 12: Deterministic Renderer Handoff Fixture for Codex / Strata3D.
+//!
+//! Demonstrates two independent `Session`s sharing one `atlas.Atlas` and appending into one
+//! `DrawList`, covering: nine-slice panel, adjacent projected vector icons, glyph scissoring,
+//! nested opacity (~64/255 pixel probe), popup above text, and exact PNG export.
+use kit.text.atlas
+use kit.text.label
+use kit.ui.controls
+use kit.ui.draw
+use kit.ui.layout as lo
+use kit.ui.replay
+use kit.ui.runtime
+use kit.ui.template
+use kit.vector.cache
+use kit.vector.fixtures
+use kit.vector.path
+use kit.vector.raster
+use std.fmt
+use std.fs
+use std.mem
+use std.str as strings
+
+fn resolve_codex_img(ctx: ?*u8, name: str) -> ?template.ImageRef {
+    let _ = ctx
+    if strings.eq(name, "bolt") {
+        return template.ImageRef {
+            spec: draw.ImageSpec { id: 1 as draw.ImageId, width: 128, height: 64 },
+            src: draw.tex_rect(2, 2, 24, 24),
+        }
+    }
+    if strings.eq(name, "waypoint") {
+        return template.ImageRef {
+            spec: draw.ImageSpec { id: 1 as draw.ImageId, width: 128, height: 64 },
+            src: draw.tex_rect(28, 2, 24, 24),
+        }
+    }
+    return null
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    _ = fs.mkdir_all("examples/out/game_ui_3")
+
+    // 1. Deterministic padded sprite sheet (ID 1): bolt (2,2,24,24) + waypoint (28,2,24,24)
+    var rast = raster.Rasterizer.new(alloc)
+    defer rast.free()
+    var ic = cache.IconCache.new(alloc, 262144)
+    defer ic.free()
+    var sheet_opt = cache.SpriteSheet.new(alloc, 128, 64, 2)
+    assert(sheet_opt != null)
+    var sheet = sheet_opt
+    defer sheet.free()
+    var vp = path.Path.new(alloc)
+    defer vp.free()
+    loop k in 0..2 {
+        let def = fixtures.build_fixture(k, &vp)
+        let key = cache.IconKey { geom_id: k as u64, geom_rev: 1, style_hash: 1, width_px: 24, height_px: 24, scale_q: 100 }
+        let e = ic.get_or_rasterize(&rast, key, &vp, fixtures.VIEWBOX, def.fill, def.rule, def.stroke, def.stroke_style)
+        assert(e != null && sheet.pack_mask(&e.mask) != null)
+    }
+    var imgs = replay.ImageTable.new(alloc)
+    defer imgs.free()
+    imgs.bind(1 as draw.ImageId, &sheet.surface)
+
+    // 2. Shared text context, glyph atlas, and DrawList across two Sessions (HUD + Popup)
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(512, 512, 2))
+    var mirror = replay.AtlasMirror.new(alloc)
+    defer mirror.free()
+    var dl = draw.DrawList.new(alloc)
+    defer dl.free()
+
+    var data = template.DataStore.new(alloc)
+    defer data.free()
+    let hr = template.HostResolver { resolve_image: resolve_codex_img }
+
+    let base_xml = "<Panel class=\"base\"><Row class=\"r\"><Icon source=\"bolt\"/><Icon source=\"waypoint\"/><Label class=\"clip_lbl\" text=\"Scissored long label text inside narrow clip box\"/></Row><Panel class=\"op1\"><Panel class=\"op2\"><Panel class=\"white\"/></Panel></Panel></Panel>"
+    let pop_xml = "<Panel class=\"popup\"><Label class=\"pop_t\" text=\"POPUP OVERLAY ABOVE TEXT\"/></Panel>"
+    let css = ".base { display: flex; flex-direction: column; width: 420px; padding: 14px; gap: 12px; background: #161e2a; } .r { display: flex; flex-direction: row; gap: 8px; align-items: center; overflow: clip; width: 220px; } .clip_lbl { color: #e6edf3; font-size: 14px; } .op1 { opacity: 0.502; width: 80px; height: 40px; } .op2 { opacity: 0.502; width: 80px; height: 40px; } .white { width: 80px; height: 40px; background: #ffffff; } .popup { width: 260px; padding: 12px; background: #1d6f8a; } .pop_t { color: #ffffff; font-size: 14px; font-weight: 700; }"
+
+    var s_base = runtime.Session.new(alloc, 1)
+    var s_pop = runtime.Session.new(alloc, 2)
+    defer s_base.free(); defer s_pop.free()
+    s_base.load(base_xml, css, hr, &data) catch { return 1 }
+    s_pop.load(pop_xml, css, hr, &data) catch { return 2 }
+    s_base.set_viewport(480, 240, 1.0, lo.edges_all(12.0))
+    s_pop.set_viewport(480, 240, 1.0, lo.Edges { left: 140.0, top: 70.0, right: 0.0, bottom: 0.0 })
+
+    assert(s_base.prepare_layout(&lctx) && s_pop.prepare_layout(&lctx))
+    assert(pages.begin_frame())
+    assert(dl.begin(480, 240, 1.0))
+    dl.push_solid_px(draw.px_rect(0, 0, 480, 240), draw.color(0x000000, 255))
+    s_base.paint(&lctx, &pages, &dl)
+    s_pop.paint(&lctx, &pages, &dl)
+    _ = mirror.sync(&pages, true)
+
+    var surf = raster.Surface.new(alloc)
+    defer surf.free()
+    assert(surf.resize(480, 240, 480 * 4))
+    replay.replay(&dl, &imgs, &mirror, &surf)
+    pages.end_frame()
+
+    assert(replay.save_png(&surf, "examples/out/game_ui_3/codex_handoff_fixture.png", alloc))
+    fmt.println("Stage 12 Codex Handoff Fixture OK: cmds={}, text_quads={}, atlas_dirty_B={}, saved codex_handoff_fixture.png",
+        dl.commands().len, dl.text_quads.len, mirror.total_dirty_bytes)
+    return 0
+}

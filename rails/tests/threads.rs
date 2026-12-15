@@ -1,0 +1,89 @@
+//! `threads` (RAILS.md, R2; M325): races found by happens-before, cycles in the order locks are
+//! taken, atomics in the order they ask for, and thread orders by seed or every one.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const RAILS: &str = env!("CARGO_BIN_EXE_strata-rails");
+
+fn home() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+/// Run `SOURCE`'s tests under `strata-rails` with `args`: exit code, output, errors.
+fn rails(name: &str, args: &[&str]) -> (i32, String, String) {
+    let dir = std::env::temp_dir().join(format!("strata_rails_threads_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("t.str"), SOURCE).unwrap();
+    let out = Command::new(RAILS)
+        .args(args)
+        .arg("t.str")
+        .current_dir(&dir)
+        .env("STRATA_HOME", home())
+        .env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).replace("\r\n", "\n");
+    (out.status.code().unwrap_or(-1), text(&out.stdout), text(&out.stderr))
+}
+
+const SOURCE: &str = "use std.sync\nuse std.atomic\n\n\
+    type Shared = {\n    count: i64 = 0,\n    m: sync.Mutex = sync.Mutex {},\n    a: sync.Mutex = sync.Mutex {},\n    b: sync.Mutex = sync.Mutex {},\n    data: i64 = 0,\n    flag: u32 = 0,\n}\n\n\
+    fn bump(p: *u8) -> u32 {\n    let s = p as *Shared\n    loop i in 0..3 {\n        s.count += 1\n    }\n    return 0\n}\n\n\
+    fn bump_locked(p: *u8) -> u32 {\n    let s = p as *Shared\n    loop i in 0..3 {\n        s.m.lock()\n        s.count += 1\n        s.m.unlock()\n    }\n    return 0\n}\n\n\
+    fn a_then_b(p: *u8) -> u32 {\n    let s = p as *Shared\n    s.a.lock()\n    s.b.lock()\n    s.b.unlock()\n    s.a.unlock()\n    return 0\n}\n\n\
+    fn b_then_a(p: *u8) -> u32 {\n    let s = p as *Shared\n    s.b.lock()\n    s.a.lock()\n    s.a.unlock()\n    s.b.unlock()\n    return 0\n}\n\n\
+    fn publish_relaxed(p: *u8) -> u32 {\n    let s = p as *Shared\n    s.data = 42\n    atomic.store(&s.flag, 1 as u32, atomic.Order.Relaxed)\n    return 0\n}\n\n\
+    fn publish_release(p: *u8) -> u32 {\n    let s = p as *Shared\n    s.data = 42\n    atomic.store(&s.flag, 1 as u32, atomic.Order.Release)\n    return 0\n}\n\n\
+    test \"unlocked\" {\n    var s = Shared {}\n    let t1 = sync.spawn(bump, &s as *u8)\n    let t2 = sync.spawn(bump, &s as *u8)\n    t1.join()\n    t2.join()\n}\n\n\
+    test \"locked\" {\n    var s = Shared {}\n    s.m.init()\n    let t1 = sync.spawn(bump_locked, &s as *u8)\n    let t2 = sync.spawn(bump_locked, &s as *u8)\n    t1.join()\n    t2.join()\n    assert(s.count == 6)\n}\n\n\
+    test \"both orders\" {\n    var s = Shared {}\n    s.a.init()\n    s.b.init()\n    let t1 = sync.spawn(a_then_b, &s as *u8)\n    t1.join()\n    let t2 = sync.spawn(b_then_a, &s as *u8)\n    t2.join()\n}\n\n\
+    test \"relaxed\" {\n    var s = Shared {}\n    let t = sync.spawn(publish_relaxed, &s as *u8)\n    loop atomic.load(&s.flag, atomic.Order.Relaxed) == 0 {\n        atomic.spin_hint()\n    }\n    assert(s.data == 42)\n    t.join()\n}\n\n\
+    test \"acquire\" {\n    var s = Shared {}\n    let t = sync.spawn(publish_release, &s as *u8)\n    loop atomic.load(&s.flag, atomic.Order.Acquire) == 0 {\n        atomic.spin_hint()\n    }\n    assert(s.data == 42)\n    t.join()\n}\n";
+
+#[test]
+fn races_lock_order_cycles_and_atomics_are_found_and_sound_code_is_clean() {
+    let (code, _, err) = rails("all", &["--threads", "--test"]);
+    assert_eq!(code, 0, "{err}");
+    // Two threads add to one count with nothing ordering them.
+    assert!(err.contains("rails threads: test \"unlocked\" ... finding: the program races with thread 8: it reads byte 0 of the stack slot of `s`, which thread 8 wrote in bump (t.str:16), with nothing ordering the two (no lock, wait or atomic between them) (on thread 12)"), "{err}");
+    assert!(err.contains("    replay: strata rails --threads --seed 0 --test unlocked t.str"), "{err}");
+    // Under a lock, in turn and in every seed's order.
+    assert!(err.contains("rails threads: test \"locked\" ... ok\n    thread orders: in turn and seeds 1 to 8, all clean"), "{err}");
+    // Locks taken in both orders, by threads that never ran at once: no deadlock in this run, but
+    // there would be if they did.
+    assert!(err.contains("rails threads: test \"both orders\" ... finding: the program takes the lock at byte 16 of the stack slot of `s` while holding the lock at byte 24 of the stack slot of `s`, but thread 8 took them the other way round, byte 24 of the stack slot of `s` while holding byte 16 of the stack slot of `s`, in a_then_b (t.str:34): threads taking them in both orders at once wait for each other forever"), "{err}");
+    // A relaxed flag orders nothing, though x86 would have: the read of the data races with its
+    // write. A release and an acquire publish it.
+    assert!(err.contains("rails threads: test \"relaxed\" ... finding: the program races with thread 8: it reads byte 32 of the stack slot of `s`, which thread 8 wrote in publish_relaxed (t.str:51)"), "{err}");
+    assert!(err.contains("rails threads: test \"acquire\" ... ok"), "{err}");
+    assert!(err.contains("rails threads: 5 tests: 2 clean, 3 with findings, 0 failed on their own, 0 not checked to the end"), "{err}");
+}
+
+#[test]
+fn an_order_is_replayed_by_its_seed_and_every_order_can_be_tried() {
+    let (code, _, err) = rails("seed", &["--threads", "--seed", "5", "--test", "locked"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("rails threads: test \"locked\" ... ok\n    thread orders: seed 5"), "{err}");
+    let (code, _, err) = rails("every", &["--threads", "--exhaustive", "--test", "acquire"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("thread orders: every order, 8 of them, all clean"), "{err}");
+    let (_, out, _) = rails("json", &["--threads", "--json", "--test", "unlocked"]);
+    assert!(out.contains("\"replay\":\"strata rails --threads --seed 0 --test unlocked t.str\",\"orders\":\"seed 0, in turn, the first tried\""), "{out}");
+}
+
+#[test]
+fn std_sync_is_clean_in_every_order_tried() {
+    let out = Command::new(RAILS)
+        .args(["--threads", "--seeds", "3", "--test", "sync.str"])
+        .current_dir(home().join("std"))
+        .env("STRATA_HOME", home())
+        .env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    assert!(err.contains("rails threads: 6 tests: 6 clean, 0 with findings"), "{err}");
+}

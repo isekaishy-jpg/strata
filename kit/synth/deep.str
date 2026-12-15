@@ -1,0 +1,240 @@
+//! Deep bass voices for kit.synth.club. Times are sixteenths.
+//! Adapted from the patch concepts at https://www.soundbridge.io/dark-dubstep-synths
+//! Independent clean sub, stereo high-passed movement and a filtered delay throw.
+use kit.synth.club as c
+use kit.synth.core as dsp
+use std.math as m
+use std.mem
+
+up type Voice = | Warp | Throat | Iron | Rip | Rasp | Chomp
+type Filter = { low: f64 = 0.0, band: f64 = 0.0 }
+
+fn Filter.run(self: *Filter, x: f64, f: f64, q: f64) -> f64 {
+    self.low += f*self.band
+    self.band += f*(x-self.low-q*self.band)
+    return self.band
+}
+
+// Distortion runs at 96 kHz. The sub bypasses both the fold and the
+// moving notches. Keep stereo movement above the second harmonic.
+fn growl(a: *c.Session, pos: f64, note: i64, len: f64, v: f64, voice: Voice, cycles: f64, bend: f64) {
+    let f = dsp.pitch_to_hz(note as f64)
+    let n = c.frame(a,len)
+    let start = c.frame(a,pos)
+    let chop = voice==Voice.Chomp
+    let rasp = voice==Voice.Rasp
+    var p = 0.0
+    var punch = 1.0
+    var throat = Filter {}
+    var nose = Filter {}
+    var teeth = Filter {}
+    var notch = Filter {}
+    var hp = 0.0
+    var hp2 = 0.0
+    var side_lp = 0.0
+    var lpf = 0.0
+    var lpf2 = 0.0
+    var high = 0.0
+    var grit = 0.0
+    var rng = dsp.NoiseGen.init((start+521) as u64)
+    loop i in 0..n {
+        let u = (i as f64)/(n as f64)
+        let t = (i as f64)/48000.0
+        let attack = dsp.smoothstep(t*295.0)
+        let env = v*attack*dsp.smoothstep(((n-i) as f64)/590.0)
+        let slide = dsp.smoothstep((u-0.56)/0.44)
+        let dt = f*(1.0+bend*slide+0.115*punch*punch)/96000.0
+        let phase = u*m.abs_f64(cycles)
+        let q = phase-m.floor(phase)
+        let start_open = cycles<0.0
+        let sweep = 0.5+0.5*c.s(phase-0.25+0.086*c.s(phase))
+        var w = if start_open { 1.0-sweep } else { sweep }
+        if chop { w = dsp.smoothstep((1.0-q)*1.55)*dsp.smoothstep(q*8.0) }
+        let gate = if chop { 0.065+0.935*w } else { 0.50+0.50*dsp.smoothstep(w*1.73+0.18*punch) }
+        let rate = if rasp { 3.0 } else { 2.0 }
+        let idx = if rasp { 0.30+0.32*w } else { 0.13+0.33*w }
+        let motion = if chop { 1.0-q } else { w }
+        var mid = 0.0
+        var wide = 0.0
+        loop j in 0..2 {
+            p += dt
+            let mod1 = c.s(rate*p+0.142*c.s(5.0*p)+0.082*c.s(7.007*p))
+            let mod2 = c.s((rate+0.009)*p+0.16*c.s(4.978*p))
+            let carrier = c.s(2.0*p+idx*mod1)
+            let detuned = c.s(2.013*p+idx*mod2)
+            let teeth_wave = c.s(5.0*p+0.39*mod1+0.18*c.s(11.0*p))
+            let buzz = 0.56*c.s(3.0*p)+0.44*teeth_wave
+            let stack = carrier+0.54*detuned+buzz+0.46*c.s(p)
+            let fold = c.s(stack*(0.39+0.17*motion))
+            let source = c.sat(1.66*stack+0.94*fold)
+            let notch_bp = notch.run(source,0.036+0.115*(1.0-motion),0.83)
+            let x = source-0.81*notch_bp
+            let low = if rasp { 0.014+0.019*motion } else { 0.016+0.042*motion }
+            let formant = if rasp { 0.053+0.074*motion } else { 0.109-0.057*motion }
+            let a1 = throat.run(x,low,0.18)
+            let a2 = nose.run(x,formant,0.20)
+            let a3 = teeth.run(x,0.129+0.099*motion,0.24)
+            let vocal = c.sat(1.36*a1+0.95*a2+0.46*x)
+            let hiss = (rng.unit()-0.5)*0.14
+            let rip = c.sat(2.03*a3+0.82*fold+0.53*teeth_wave+hiss)
+            let bite = if rasp { 0.68 } else { 0.32+0.21*motion }
+            var drive = c.sat(1.48*vocal+bite*rip+0.22*buzz)
+            if rasp {
+                let snarl = c.s(2.0*p+0.23*c.s(3.0*p)+0.13*c.s(7.0*p))
+                drive = c.sat(1.42*snarl+1.24*a1+0.79*a2+0.81*x+0.55*rip)
+            }
+            hp += 0.0082*(drive-hp)
+            hp2 += 0.0082*(drive-hp-hp2)
+            high += 0.129*(rip-high)
+            let raw = drive-hp-hp2+bite*0.57*(rip-high)
+            let cut = 0.29+0.22*w
+            lpf += cut*(raw-lpf)
+            lpf2 += cut*(lpf-lpf2)
+            mid += lpf2*0.5
+            let sd = carrier-detuned+0.32*(c.s(6.95*p)-c.s(7.05*p))
+            side_lp += 0.018*(sd-side_lp)
+            grit += 0.30*(sd-side_lp-grit)
+            wide += 0.112*grit
+        }
+        let sub = 0.51*env*c.sat(1.31*c.s(p)+0.20*c.s(2.0*p)+0.11*c.s(3.0*p))
+        c.put(a.sub,start+i,sub,sub)
+        let gain = 0.416*env*gate
+        c.put(a.growl,start+i,gain*(mid+wide),gain*(mid-wide))
+        punch *= 0.9973
+    }
+}
+
+// cycles can be fractional. Negative values reverse the motion.
+// bend is the fractional change of frequency at the end of the note.
+up fn play(a: *c.Session, pos: f64, note: i64, len: f64, v: f64, voice: Voice, cycles: f64, bend: f64) {
+    if voice==Voice.Rip || voice==Voice.Rasp || voice==Voice.Chomp {
+        growl(a,pos,note,len,v,voice,cycles,bend)
+        return
+    }
+    let f = dsp.pitch_to_hz(note as f64)
+    let n = c.frame(a,len)
+    let start = c.frame(a,pos)
+    let period = (48000.0/dsp.clamp(f,24.0,9500.0)+0.5) as i64
+    let line = mem.alloc_array[f32](&mem.heap,period)
+    defer mem.free_array[f32](&mem.heap,line,period)
+    loop j in 0..period { line[j] = 0.0 }
+    var p = 0.0
+    var ring = 0.0
+    var snap = 1.0
+    var damp = 0.0
+    var bass = Filter {}
+    var form = Filter {}
+    var fizz = Filter {}
+    var hp = 0.0
+    var hp_side = 0.0
+    var lp = 0.0
+    var lp2 = 0.0
+    var dl = 0.0
+    var dr = 0.0
+    let quarter = c.frame(a,4.0)
+    loop i in 0..n {
+        let u = (i as f64)/(n as f64)
+        let t = (i as f64)/48000.0
+        let glide = dsp.smoothstep((u-0.58)/0.42)
+        let dt = f*(1.0+bend*glide+0.05*snap*snap)/48000.0
+        p += dt
+        let env = v*dsp.smoothstep(t*210.0)*dsp.smoothstep(((n-i) as f64)/920.0)
+        let phase = u*cycles
+        let sine = 0.5+0.5*c.s(phase-0.25)
+        let triangle = m.abs_f64(2.0*(m.abs_f64(phase)-m.floor(m.abs_f64(phase)))-1.0)
+        let w = if cycles<0.0 { 1.0-sine } else { sine }
+        let sub = c.sat(1.29*c.s(p)+0.21*c.s(p*2.0)+0.085*c.s(p*3.0))
+        let foundation = env*0.515*sub
+        c.put(a.sub,start+i,foundation,foundation)
+
+        var src = 0.0
+        var side = 0.0
+        var gate = 1.0
+        var cutoff = 0.0
+        if voice==Voice.Warp {
+            let q = p*0.99884
+            let harmonic = c.s(3.0*q)+0.71*c.s(5.0*q)+0.43*c.s(7.0*q)+0.32*c.s(11.0*q)
+            let add = c.s(2.0*p*1.00116)+(0.21+0.84*w)*harmonic
+            let bp = bass.run(add,0.016+0.082*w,0.88-0.48*w)
+            src = c.sat(1.33*bass.low+0.68*bp)+0.27*c.s(4.0*p-0.25*w*c.s(2.0*p))
+            side = 0.27*(c.s(3.016*p)-c.s(2.987*p))
+            cutoff = 0.057+0.17*w
+            gate = 0.71+0.29*w
+        } else if voice==Voice.Throat {
+            let rate = if cycles<0.0 { triangle } else { 1.0-triangle }
+            let index = 0.075+0.43*rate
+            let depth = 0.064+0.11*u+0.057*snap
+            let e = index*c.s(1.477*p+depth*c.s(4.45*p))
+            let l = c.s(2.002*p+e)
+            let r = c.s(1.998*p+index*c.s(1.473*p+depth*c.s(4.46*p)))
+            src = c.sat(1.53*(l+r)+0.48*c.s(p*3.0))
+            side = 0.30*(l-r)
+            cutoff = 0.11+0.49*w
+            gate = 0.34+0.66*w
+        } else {
+            ring += dt*(1.0+3.0*dsp.smoothstep(u*1.5))
+            let buzz = c.s(2.0*p-0.19*c.s(2.0*p))+0.46*c.s(3.014*p-0.135*c.s(3.014*p))+0.37*c.s(7.0*p+0.36*c.s(9.0*p))
+            let raw = buzz*c.s(ring+0.17*c.s(5.0*p))
+            let j = i%period
+            damp += 0.51*((line[j] as f64)-damp)
+            line[j] = c.sat(raw+0.77*damp) as f32
+            src = c.sat(1.24*raw+1.43*damp+0.43*c.s(2.0*p))
+            side = 0.41*(raw-damp)+0.18*(c.s(6.978*p)-c.s(7.022*p))
+            cutoff = 0.24+0.43*w
+            gate = 0.33+0.67*dsp.smoothstep(w*1.55)
+        }
+        let vowel = form.run(src,0.037+0.136*w,0.28)
+        let grit = fizz.run(src,0.28-0.12*w,0.36)
+        var x = c.sat(0.95*src+0.97*vowel+0.53*grit)
+        if voice==Voice.Warp { x = c.sat(1.14*src+0.38*vowel+0.17*grit) }
+        if voice==Voice.Iron {
+            let tear = c.sat(src*2.66+grit*1.57)
+            x = 0.67*tear+0.41*c.sat(0.75*vowel+1.5*grit)
+        }
+        hp += 0.016*(x-hp)
+        hp_side += 0.032*(side-hp_side)
+        lp += cutoff*(x-hp-lp)
+        lp2 += cutoff*(lp-lp2)
+        let gain = 0.46*gate*env
+        let left = gain*(lp2+side-hp_side)
+        let right = gain*(lp2-side+hp_side)
+        c.put(a.growl,start+i,left,right)
+        dl += 0.045*(left-dl)
+        dr += 0.045*(right-dr)
+        let send = 0.19*dsp.smoothstep((u-0.55)*2.3)
+        c.put(a.sky,start+i+quarter,(right-dr)*send,(left-dl)*send)
+        snap *= 0.99885
+    }
+}
+
+// A distant, breath-driven horn. Two moving resonances open from oo to ah.
+up fn horn(a: *c.Session, pos: f64, note: i64, length: f64, v: f64, scoop: f64) {
+    let f = dsp.pitch_to_hz(note as f64)
+    let n = c.frame(a,length)
+    let start = c.frame(a,pos)
+    var rand = dsp.NoiseGen.init((start+2013) as u64)
+    var low = Filter {}
+    var high = Filter {}
+    var wind = Filter {}
+    var p = 0.0
+    var lp = 0.0
+    var bend = 1.0
+    loop i in 0..(n+15840) {
+        let t = (i as f64)/48000.0
+        let u = (i as f64)/(n as f64)
+        let open = dsp.smoothstep(t*4.9)*(0.70+0.23*c.s(0.83*u))
+        let wobble = 0.006*c.s(5.08*t)*dsp.smoothstep((t-0.17)*4.0)
+        p += f*(1.0+scoop*bend+wobble-0.028*dsp.smoothstep((u-0.91)*5.0))/48000.0
+        let breath = wind.run(rand.unit()*2.0-1.0,0.24,0.45)
+        let x = c.s(p-0.15*c.s(p))+0.47*c.s(p*2.0)+0.20*c.s(p*5.0)+0.22*breath
+        let one = low.run(x,0.043+0.063*open,0.31)
+        let two = high.run(x,0.19-0.055*open,0.37)
+        let y = c.sat(0.63*x+0.65*one+0.46*two)
+        lp += 0.27*(y-lp)
+        let amp = v*dsp.smoothstep(t*22.0)*dsp.smoothstep(((n+15840-i) as f64)/15840.0)
+        let side = 0.25*(c.s(1.005*p)-c.s(0.995*p))
+        let center = lp+0.26*c.s(p*0.5)
+        c.put(a.hook,start+i,amp*(center+side),amp*(center-side))
+        bend *= 0.99956
+    }
+}

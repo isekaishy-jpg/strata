@@ -1,0 +1,424 @@
+//! Interactive Instrument & Performance Lab for `kit.synth` (Phase 2E).
+//!
+//! Modes:
+//! - Default (no args): Live Win32 window with real-time WASAPI audio (`kit.audio.engine`),
+//!   QWERTY piano (Z..M = C4..B4), Left/Right preset switcher (28 presets), Up/Down cutoff,
+//!   [ / ] reverb mix, Space sustain, Esc quit.
+//! - `--smoke`: Unattended live Win32 window smoke test; exercises real event loop,
+//!   renders live oscilloscope/meters/controls, saves `examples/out/synth_music/synth_lab_screenshot.png`,
+//!   and closes cleanly.
+//! - `--headless`: 60-second deterministic scripted performance replay through the same
+//!   `LabState` + `PolySynth`, writes `examples/out/synth_music/synth_lab_60s.wav`.
+
+use std.mem
+use std.math as m
+use std.fmt
+use std.fs
+use std.env
+use std.str as sstr
+use kit.window.run
+use kit.pixelbuffer.buffer as pb
+use kit.pixelbuffer.presenter as pres
+use kit.media.png
+use kit.audio.core as acore
+use kit.audio.source_base as sb
+use kit.audio.engine as eng
+use kit.synth.core as sc
+use kit.synth.source as ssrc
+use kit.synth.engines as seng
+
+let LAB_W: i32 = 800
+let LAB_H: i32 = 420
+
+fn put_px(buf: *pb.PixelBuffer, x: i32, y: i32, r: u8, g: u8, b: u8) {
+    if x < 0 || y < 0 || x >= buf.pixels.width || y >= buf.pixels.height { return }
+    let d = buf.pixels.data
+    if d == null { return }
+    let idx = (y * buf.pixels.stride + x) as i64
+    let bgra: u32 = (b as u32) | ((g as u32) << 8) | ((r as u32) << 16) | (0xFF000000 as u32)
+    d[idx] = bgra
+}
+
+fn fill_rect(buf: *pb.PixelBuffer, x0: i32, y0: i32, w: i32, h: i32, r: u8, g: u8, b: u8) {
+    loop dy in 0..(h as i64) {
+        let y = y0 + (dy as i32)
+        loop dx in 0..(w as i64) {
+            put_px(buf, x0 + (dx as i32), y, r, g, b)
+        }
+    }
+}
+
+fn save_screenshot_png(buf: *pb.PixelBuffer, path: str) {
+    let d = buf.pixels.data
+    if d == null { return }
+    let w = buf.pixels.width as i64
+    let h = buf.pixels.height as i64
+    let rgba = mem.alloc_array[u8](&mem.heap, w * h * 4)
+    defer mem.free_array[u8](&mem.heap, rgba, w * h * 4)
+    loop y in 0..h {
+        loop x in 0..w {
+            let px = d[y * (buf.pixels.stride as i64) + x]
+            let o = (y * w + x) * 4
+            rgba[o]     = ((px >> 16) & 0xFF) as u8 // R
+            rgba[o + 1] = ((px >> 8) & 0xFF) as u8  // G
+            rgba[o + 2] = (px & 0xFF) as u8         // B
+            rgba[o + 3] = 255
+        }
+    }
+    let bytes = png.encode_rgba(w, h, rgba[0..(w * h * 4)], &mem.heap) catch { return }
+    defer mem.heap.free(bytes.ptr, bytes.len as u64, 8)
+    let _ = fs.write_file(path, bytes) catch { 0 }
+}
+
+type LabState = {
+    window: run.WindowId = 0,
+    smoke: bool = false,
+    frame_idx: i64 = 0,
+    preset_idx: i64 = 0,
+    cutoff_norm: f64 = 0.55,
+    reverb_norm: f64 = 0.25,
+    delay_norm: f64 = 0.15,
+    sustain: bool = false,
+    key_down: [12]bool = [false; 12],
+    scope: [512]f32 = [0.0; 512],
+    peak_l: f64 = 0.0,
+    peak_r: f64 = 0.0,
+    synth: *seng.PolySynth,
+    pix: pb.PixelBuffer,
+    has_pix: bool = false,
+    saved_shot: bool = false,
+}
+
+fn core_cmd_param(id: i64, val: f64) -> sc.SynthCmd {
+    return sc.SynthCmd { kind: sc.CmdKind.SetParam, a: id, x: val }
+}
+
+fn LabState.apply_controls(self: *LabState) {
+    // Thread-safe: NEVER write self.synth.active_patch directly while WASAPI audio thread reads it!
+    let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.SetPatch, a: self.preset_idx })
+    let cut = 180.0 * m.pow_f64(80.0, sc.clamp(self.cutoff_norm, 0.0, 1.0))
+    let _ = self.synth.cmd_ring.push(core_cmd_param(2, cut))
+    let _ = self.synth.cmd_ring.push(core_cmd_param(3, self.reverb_norm))
+    let _ = self.synth.cmd_ring.push(core_cmd_param(4, self.delay_norm))
+}
+
+fn LabState.draw_ui(self: *LabState) {
+    if !self.has_pix { return }
+    let b = &self.pix
+    // Dark studio slate background
+    fill_rect(b, 0, 0, LAB_W, LAB_H, 18, 22, 30)
+    // Header bar
+    fill_rect(b, 0, 0, LAB_W, 44, 28, 36, 52)
+    // Preset indicator strip (28 segments)
+    loop i in 0..seng.PRESET_COUNT {
+        let x = 20 + (i as i32) * 27
+        if i == self.preset_idx {
+            fill_rect(b, x, 12, 22, 20, 64, 208, 240)
+        } else {
+            fill_rect(b, x, 14, 22, 16, 46, 58, 78)
+        }
+    }
+
+    // Oscilloscope panel
+    fill_rect(b, 20, 60, 560, 170, 12, 16, 22)
+    fill_rect(b, 20, 145, 560, 1, 36, 48, 66)
+    loop i in 0..512 {
+        let s = sc.clamp(self.scope[i] as f64, -1.0, 1.0)
+        let x = 36 + (i as i32)
+        let y = 145 - (s * 74.0) as i32
+        fill_rect(b, x, y - 1, 2, 3, 72, 232, 186)
+    }
+
+    // Stereo level meters (right side of scope)
+    fill_rect(b, 600, 60, 180, 170, 12, 16, 22)
+    let ml = (sc.clamp(self.peak_l, 0.0, 1.0) * 140.0) as i32
+    let mr = (sc.clamp(self.peak_r, 0.0, 1.0) * 140.0) as i32
+    fill_rect(b, 630, 210 - ml, 45, ml, 64, 220, 130)
+    fill_rect(b, 705, 210 - mr, 45, mr, 64, 220, 130)
+
+    // Parameter sliders: Cutoff, Reverb, Delay, Sustain
+    let bars = [self.cutoff_norm, self.reverb_norm, self.delay_norm, if self.sustain { 1.0 } else { 0.0 }]
+    loop k in 0..4 {
+        let y = 248 + (k as i32) * 24
+        fill_rect(b, 20, y, 260, 16, 28, 34, 46)
+        let w = (sc.clamp(bars[k], 0.0, 1.0) * 256.0) as i32
+        fill_rect(b, 22, y + 2, w, 12, 236, 156, 62)
+    }
+
+    // Interactive 12-key piano keyboard (bottom right)
+    let is_black = [false, true, false, true, false, false, true, false, true, false, true, false]
+    var wx: i32 = 310
+    loop k in 0..12 {
+        if !is_black[k] {
+            let col_r: u8 = if self.key_down[k] { 86 } else { 228 }
+            let col_g: u8 = if self.key_down[k] { 210 } else { 232 }
+            let col_b: u8 = if self.key_down[k] { 242 } else { 240 }
+            fill_rect(b, wx, 248, 62, 148, col_r, col_g, col_b)
+            wx += 66
+        }
+    }
+    let black_x = [0, 354, 0, 420, 0, 0, 552, 0, 618, 0, 684, 0]
+    loop k in 0..12 {
+        if is_black[k] {
+            let col_r: u8 = if self.key_down[k] { 245 } else { 24 }
+            let col_g: u8 = if self.key_down[k] { 150 } else { 28 }
+            let col_b: u8 = if self.key_down[k] { 60 } else { 36 }
+            fill_rect(b, black_x[k] as i32, 248, 38, 92, col_r, col_g, col_b)
+        }
+    }
+}
+
+fn LabState.ready(self: *LabState, cx: *run.Context) {
+    self.pix = pb.PixelBuffer.new(&mem.heap)
+    if !self.pix.resize(LAB_W, LAB_H) {
+        cx.quit()
+        return
+    }
+    self.has_pix = true
+    self.window = cx.app.create_window(run.WindowConfig {
+        title: "Strata Synth Instrument & Performance Lab — Z..M play, Left/Right preset, Esc quit",
+        width: LAB_W as i64,
+        height: LAB_H as i64,
+    }) catch {
+        cx.quit()
+        return
+    }
+    let _ = pres.attach(cx.app, self.window, &self.pix)
+    self.apply_controls()
+    self.draw_ui()
+    cx.app.request_redraw(self.window)
+}
+
+fn key_to_semi(key: u32) -> i64 {
+    if key == 90 { return 0 }  // Z = C4
+    if key == 83 { return 1 }  // S = C#4
+    if key == 88 { return 2 }  // X = D4
+    if key == 68 { return 3 }  // D = D#4
+    if key == 67 { return 4 }  // C = E4
+    if key == 86 { return 5 }  // V = F4
+    if key == 71 { return 6 }  // G = F#4
+    if key == 66 { return 7 }  // B = G4
+    if key == 72 { return 8 }  // H = G#4
+    if key == 78 { return 9 }  // N = A4
+    if key == 74 { return 10 } // J = A#4
+    if key == 77 { return 11 } // M = B4
+    return -1
+}
+
+fn LabState.event(self: *LabState, cx: *run.Context, ev: run.Event) {
+    match ev.kind {
+        run.EventKind.KeyDown(key, scan, repeat) => {
+            if repeat { return }
+            if key == run.ESCAPE {
+                cx.app.close_window(self.window)
+                return
+            }
+            let k = key as u32
+            if key == run.SPACE {
+                self.sustain = !self.sustain
+                let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.Sustain, a: if self.sustain { 1 } else { 0 } })
+            } else if k == 37 { // Left
+                self.preset_idx = (self.preset_idx + seng.PRESET_COUNT - 1) % seng.PRESET_COUNT
+                self.apply_controls()
+            } else if k == 39 { // Right
+                self.preset_idx = (self.preset_idx + 1) % seng.PRESET_COUNT
+                self.apply_controls()
+            } else if k == 38 { // Up
+                self.cutoff_norm = sc.clamp(self.cutoff_norm + 0.08, 0.0, 1.0)
+                self.apply_controls()
+            } else if k == 40 { // Down
+                self.cutoff_norm = sc.clamp(self.cutoff_norm - 0.08, 0.0, 1.0)
+                self.apply_controls()
+            } else if k == 219 { // [
+                self.reverb_norm = sc.clamp(self.reverb_norm - 0.08, 0.0, 1.0)
+                self.apply_controls()
+            } else if k == 221 { // ]
+                self.reverb_norm = sc.clamp(self.reverb_norm + 0.08, 0.0, 1.0)
+                self.apply_controls()
+            } else {
+                let s = key_to_semi(k)
+                if s >= 0 {
+                    self.key_down[s] = true
+                    let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.NoteOn, a: 60 + s, x: 0.85, y: 0.0 })
+                }
+            }
+            self.draw_ui()
+            cx.app.request_redraw(self.window)
+        }
+        run.EventKind.KeyUp(key, scan) => {
+            let s = key_to_semi(key as u32)
+            if s >= 0 {
+                self.key_down[s] = false
+                let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.NoteOff, a: 60 + s })
+                self.draw_ui()
+                cx.app.request_redraw(self.window)
+            }
+        }
+        run.EventKind.Focused(focused) => {
+            if !focused {
+                // Release held keys & sustain on focus loss so notes never stick!
+                loop k in 0..12 { self.key_down[k] = false }
+                self.sustain = false
+                let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.Sustain, a: 0 })
+                let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.AllNotesOff })
+                self.draw_ui()
+                cx.app.request_redraw(self.window)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn LabState.frame(self: *LabState, cx: *run.Context) {
+    self.frame_idx += 1
+    // Render a small preview block for the oscilloscope when in smoke mode
+    if self.smoke {
+        if self.frame_idx == 2 {
+            self.preset_idx = 6 // PwmLead
+            self.apply_controls()
+            self.key_down[2] = true
+            self.key_down[5] = true
+            self.key_down[9] = true
+            self.synth.note_on(62, 0.85, -0.2)
+            self.synth.note_on(65, 0.80, 0.0)
+            self.synth.note_on(69, 0.90, 0.2)
+        }
+        var tmp: [1024]f32 = [0.0; 1024]
+        self.synth.render_frames(&tmp[0], 512, self.frame_idx * 512)
+        var pl = 0.0
+        var pr = 0.0
+        loop i in 0..512 {
+            self.scope[i] = tmp[i * 2]
+            let al = m.abs_f64(tmp[i * 2] as f64)
+            let ar = m.abs_f64(tmp[i * 2 + 1] as f64)
+            if al > pl { pl = al }
+            if ar > pr { pr = ar }
+        }
+        self.peak_l = pl
+        self.peak_r = pr
+        self.draw_ui()
+        cx.app.request_redraw(self.window)
+        if self.frame_idx == 10 && !self.saved_shot {
+            save_screenshot_png(&self.pix, "examples/out/synth_music/synth_lab_screenshot.png")
+            self.saved_shot = true
+        }
+        if self.frame_idx >= 16 {
+            cx.app.close_window(self.window)
+        }
+    } else {
+        // Live WASAPI mode: pull real callback telemetry into oscilloscope & peak meters!
+        loop i in 0..512 { self.scope[i] = self.synth.scope_buf[i] }
+        self.peak_l = self.synth.meter_peak_l as f64
+        self.peak_r = self.synth.meter_peak_r as f64
+        self.draw_ui()
+        cx.app.request_redraw(self.window)
+    }
+}
+
+/// Deterministic 60-second scripted headless performance replay through `PolySynth`.
+fn run_headless_60s() -> i64 {
+    let sr: i64 = 48000
+    let total = sr * 60
+    let out = mem.alloc_array[f32](&mem.heap, total * 2)
+    defer mem.free_array[f32](&mem.heap, out, total * 2)
+
+    var synth = seng.PolySynth.init(&mem.heap, sr, 24)
+    defer synth.free()
+    synth.rack.reverb.mix = 0.24
+    synth.rack.delay.mix = 0.16
+    synth.rack.delay.time_l_s = 0.375
+    synth.rack.delay.time_r_s = 0.25
+
+    let presets = [0, 1, 4, 6, 12, 15, 17, 19]
+    let notes = [62, 65, 69, 72, 74, 72, 69, 65]
+    let block: i64 = 256
+    var pos: i64 = 0
+    var step_idx: i64 = 0
+    let step_frames: i64 = 12000 // 0.25s per gesture (240 steps = 60s)
+    var next_step: i64 = 0
+
+    loop pos < total {
+        if pos >= next_step {
+            let p_idx = presets[(step_idx / 30) % 8]
+            synth.active_patch = seng.preset_by_index(p_idx)
+            let note = notes[step_idx % 8] + (if (step_idx % 16) >= 8 { 12 } else { 0 })
+            let pan = -0.4 + 0.8 * ((step_idx % 5) as f64 / 4.0)
+            synth.note_on(note, 0.78, pan)
+            if (step_idx % 4) == 0 {
+                synth.note_on(note - 12, 0.65, 0.0)
+            }
+            if step_idx > 0 {
+                synth.note_off(notes[(step_idx - 1) % 8])
+            }
+            step_idx += 1
+            next_step += step_frames
+        }
+        var n = block
+        if pos + n > total { n = total - pos }
+        synth.render_frames(&out[pos * 2], n, pos)
+        pos += n
+    }
+
+    let st = ssrc.write_wav_f32(&mem.heap, "examples/out/synth_music/synth_lab_60s.wav", out, total, 2, sr, -1.2) catch { return 1 }
+    fmt.println("synth_lab_60s.wav (headless 60s replay): frames={} peak_dbfs={} rms_dbfs={} nans={}",
+        st.frames, st.peak_dbfs, st.rms_dbfs, st.nan_count)
+    return 0
+}
+
+up fn main() -> i64 {
+    fs.mkdir_all("examples/out/synth_music") catch {}
+    var args = env.args(&mem.heap)
+    defer args.free()
+    var is_headless = false
+    var is_smoke = false
+    loop i in 1..args.len {
+        let a = args.ptr[i]
+        if sstr.eq(a, "--headless") { is_headless = true }
+        if sstr.eq(a, "--smoke") { is_smoke = true }
+    }
+    if is_headless {
+        return run_headless_60s()
+    }
+
+    var synth = seng.PolySynth.init(&mem.heap, 48000, 24)
+    defer synth.free()
+    synth.rack.reverb.mix = 0.25
+    synth.rack.delay.mix = 0.15
+
+    // In live interactive mode, connect to real WASAPI device via kit.audio.engine
+    var audio_eng: ?*eng.Engine = null
+    var synth_src = ssrc.SynthSource.init(&synth) catch { return 2 }
+    var base = sb.new(&mem.heap, &synth_src) catch { return 3 }
+    defer base.free()
+    var snd: ?*eng.Sound = null
+
+    if !is_smoke {
+        var ecfg = eng.EngineConfig.init()
+        ecfg.channels = 2
+        ecfg.sample_rate = 48000
+        let maybe_eng: ?*eng.Engine = eng.engine_init(&mem.heap, ecfg) catch { null }
+        if maybe_eng != null {
+            audio_eng = maybe_eng
+            let maybe_snd: ?*eng.Sound = eng.sound_init_from_data_source(maybe_eng, &base, eng.SOUND_FLAG_NO_SPATIALIZATION, null) catch { null }
+            if maybe_snd != null {
+                snd = maybe_snd
+                maybe_snd.start() catch {}
+            }
+        }
+    }
+
+    let app = run.App.new(&mem.heap) catch { return 4 }
+    defer app.free()
+    var lab = LabState { synth: &synth, smoke: is_smoke, pix: pb.PixelBuffer.new(&mem.heap) }
+    let flow = if is_smoke { run.ControlFlow.Poll } else { run.ControlFlow.Wait }
+    run.run(app, &lab, flow)
+    if lab.has_pix { lab.pix.free() }
+    let s_ptr = snd
+    if s_ptr != null { s_ptr.uninit() catch {} }
+    let e_ptr = audio_eng
+    if e_ptr != null { e_ptr.uninit() catch {} }
+    if is_smoke {
+        fmt.println("synth_lab --smoke: frames={} screenshot_saved={}", lab.frame_idx, lab.saved_shot)
+    }
+    return 0
+}

@@ -1,0 +1,308 @@
+//! A regular expression engine that allocates nothing, by backtracking.
+//! Supports: `.`, `^`, `$`, `*`, `+`, `?`, `[a-z]`, `[^...]`, `\d`, `\w`, `\s`, and `\.` escapes.
+
+test use std.str as s
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_word(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_'
+}
+
+fn is_space(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+// Returns the byte index immediately following the atom starting at `pi`.
+fn atom_end_idx(pat: str, pi: i64) -> i64 {
+    let c = pat[pi]
+    if c == '\\' && pi + 1 < pat.len {
+        return pi + 2
+    }
+    if c == '[' {
+        var i = pi + 1
+        if i < pat.len && pat[i] == '^' {
+            i += 1
+        }
+        if i < pat.len && pat[i] == ']' {
+            i += 1
+        }
+        loop i < pat.len {
+            if pat[i] == ']' {
+                return i + 1
+            }
+            if pat[i] == '\\' && i + 1 < pat.len {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        return pat.len
+    }
+    return pi + 1
+}
+
+fn match_char_class(pat: str, pi: i64, end: i64, ch: u8) -> bool {
+    var i = pi + 1
+    var neg = false
+    if i < end && pat[i] == '^' {
+        neg = true
+        i += 1
+    }
+    let limit = if end > pi + 1 && pat[end - 1] == ']' { end - 1 } else { end }
+    var matched = false
+    loop i < limit {
+        var lo = pat[i]
+        if lo == '\\' && i + 1 < limit {
+            let esc = pat[i + 1]
+            i += 2
+            if esc == 'd' {
+                if is_digit(ch) {
+                    matched = true
+                }
+                continue
+            }
+            if esc == 'w' {
+                if is_word(ch) {
+                    matched = true
+                }
+                continue
+            }
+            if esc == 's' {
+                if is_space(ch) {
+                    matched = true
+                }
+                continue
+            }
+            lo = esc
+        } else {
+            i += 1
+        }
+        if i + 1 < limit && pat[i] == '-' {
+            i += 1 // skip '-'
+            var hi = pat[i]
+            if hi == '\\' && i + 1 < limit {
+                hi = pat[i + 1]
+                i += 2
+            } else {
+                i += 1
+            }
+            if ch >= lo && ch <= hi {
+                matched = true
+            }
+        } else if ch == lo {
+            matched = true
+        }
+    }
+    return if neg { !matched } else { matched }
+}
+
+fn atom_matches(pat: str, pi: i64, end: i64, ch: u8) -> bool {
+    let c = pat[pi]
+    if c == '.' {
+        return ch != '\n'
+    }
+    if c == '\\' && pi + 1 < end {
+        let esc = pat[pi + 1]
+        if esc == 'd' {
+            return is_digit(ch)
+        }
+        if esc == 'w' {
+            return is_word(ch)
+        }
+        if esc == 's' {
+            return is_space(ch)
+        }
+        return ch == esc
+    }
+    if c == '[' {
+        return match_char_class(pat, pi, end, ch)
+    }
+    return ch == c
+}
+
+// Where a match of `pat` from `pi` at `ti` in `text` ends, or null when there is none.
+fn match_here(pat: str, pi: i64, text: str, ti: i64) -> ?i64 {
+    if pi >= pat.len {
+        return ti
+    }
+    if pat[pi] == '$' && pi + 1 == pat.len {
+        if ti == text.len { return ti }
+        return null
+    }
+
+    let aend = atom_end_idx(pat, pi)
+    let quant: u8 = if aend < pat.len { pat[aend] } else { 0 }
+
+    if quant == '*' || quant == '+' {
+        let next_pi = aend + 1
+        let min_rep: i64 = if quant == '+' { 1 } else { 0 }
+        // Advance greedily as far as the atom matches
+        var max_ti = ti
+        loop max_ti < text.len && atom_matches(pat, pi, aend, text[max_ti]) {
+            max_ti += 1
+        }
+        // Backtrack from longest match down to `ti + min_rep`
+        var cur = max_ti
+        loop cur >= ti + min_rep {
+            let res = match_here(pat, next_pi, text, cur)
+            if res != null {
+                return res
+            }
+            cur -= 1
+        }
+        return null
+    }
+
+    if quant == '?' {
+        let next_pi = aend + 1
+        if ti < text.len && atom_matches(pat, pi, aend, text[ti]) {
+            let res = match_here(pat, next_pi, text, ti + 1)
+            if res != null {
+                return res
+            }
+        }
+        return match_here(pat, next_pi, text, ti)
+    }
+
+    if ti < text.len && atom_matches(pat, pi, aend, text[ti]) {
+        return match_here(pat, aend, text, ti + 1)
+    }
+    return null
+}
+
+// Finds the first match of `pat` in `text`: its `(start, end)`, or null when there is none.
+up fn find(pat: str, text: str) -> ?(i64, i64) {
+    if pat.len > 0 && pat[0] == '^' {
+        let end = match_here(pat, 1, text, 0)
+        if end != null {
+            return (0, end)
+        }
+        return null
+    }
+    var i: i64 = 0
+    loop i <= text.len {
+        let end = match_here(pat, 0, text, i)
+        if end != null {
+            return (i, end)
+        }
+        i += 1
+    }
+    return null
+}
+
+up fn is_match(pat: str, text: str) -> bool {
+    return find(pat, text) != null
+}
+
+up fn match_full(pat: str, text: str) -> bool {
+    let start_pi: i64 = if pat.len > 0 && pat[0] == '^' { 1 } else { 0 }
+    let end = match_here(pat, start_pi, text, 0)
+    return end != null && end == text.len
+}
+
+up fn find_str(pat: str, text: str) -> ?str {
+    let found = find(pat, text)
+    if found == null {
+        return null
+    }
+    let (s, e) = found
+    return text[s..e]
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "regex pattern matcher" {
+    assert(match_full("^[a-z]+_\\d+\\.str$", "strata_42.str"))
+    assert(!match_full("^[a-z]+_\\d+\\.str$", "Strata_42.str"))
+
+    let m = find_str("\\d+\\.\\d+\\.\\d+", "Strata version 1.2.30 ready")
+    assert(m != null && s.eq(m, "1.2.30"))
+
+    // Optional `?`, greedy `*` backtracking, negated char class `[^0-9]+`
+    assert(match_full("colou?r", "color"))
+    assert(match_full("colou?r", "colour"))
+    assert(is_match("a.*b", "axxxbyyyb"))
+    let word = find_str("[^0-9\\s]+", "  12345  hello99")
+    assert(word != null && s.eq(word, "hello"))
+
+    out(m)
+    out(" ")
+    outln(word)
+    assert(same_text(printed(), "1.2.30 hello\n"))
+}
+
+test "regex pattern matcher" {
+    assert(match_full("^[a-z]+_\\d+\\.str$", "strata_42.str"))
+    assert(!match_full("^[a-z]+_\\d+\\.str$", "Strata_42.str"))
+
+    let m = find_str("\\d+\\.\\d+\\.\\d+", "Strata version 1.2.30 ready")
+    assert(m != null && s.eq(m, "1.2.30"))
+
+    // Optional `?`, greedy `*` backtracking, negated char class `[^0-9]+`
+    assert(match_full("colou?r", "color"))
+    assert(match_full("colou?r", "colour"))
+    assert(is_match("a.*b", "axxxbyyyb"))
+    let word = find_str("[^0-9\\s]+", "  12345  hello99")
+    assert(word != null && s.eq(word, "hello"))
+
+    out(m)
+    out(" ")
+    outln(word)
+    assert(same_text(printed(), "1.2.30 hello\n"))
+}

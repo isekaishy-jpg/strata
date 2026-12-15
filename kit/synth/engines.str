@@ -1,0 +1,1708 @@
+//! Multi-engine polyphonic synthesizer and 28-patch instrument library for `kit.synth`
+//! (Phases 2, 2B, 2D).
+//!
+//! Synthesis families implemented natively in pure Strata:
+//! 1. Subtractive (dual PolyBLEP oscs + sub + noise + ZDF SVF / 4-pole ladder + filter env)
+//! 2. Additive (12 partials with harmonic/inharmonic ratios, tilt, per-partial decay)
+//! 3. 4-Op FM / PM (4 operators, 6 algorithms, per-op decay, op4 feedback)
+//! 4. Phase Distortion (CZ-style resonant saw / square / double-sine + DCW env)
+//! 5. Band-Limited Mip-Mapped Wavetable (2 morphable frames driven by env/LFO)
+//! 6. Physical Modelling — Karplus-Strong plucked string + 8-mode damped modal bank
+//! 7. Sampler (multi-region velocity/round-robin/loop/slice via `sampler.SampleBank`)
+//! 8. Hybrid (transient modal/noise strike + subtractive/FM/wavetable body)
+//! + Synthesized percussion/drum voice (kick, snare, brush, hi-hat, rim, tom, clap)
+//!
+//! Zero heap allocations during audio rendering (`render_frames`).
+
+use std.math as m
+use std.mem
+use std.str as sstr
+use std.fmt
+use kit.audio.core as acore
+use core
+use fx
+use sampler
+
+up type EngineKind =
+    | Subtractive
+    | Additive
+    | Fm4Op
+    | PhaseDist
+    | Wavetable
+    | PluckString
+    | Modal
+    | Sampler
+    | Hybrid
+    | Drum
+    | GrandPiano
+    | BowedEnsemble
+    | Supersaw
+
+up type PlayMode = | Poly | Mono | Legato
+
+up type Patch = {
+    name: str = "Init",
+    engine: EngineKind = EngineKind.Subtractive,
+    play_mode: PlayMode = PlayMode.Poly,
+    glide_s: f64 = 0.0,
+    gain: f64 = 0.25,
+    pan: f64 = 0.0,
+    vel_curve: f64 = 1.2,      // >1 softer low-vel, <1 punchier
+    key_track: f64 = 0.5,      // filter cutoff key tracking [0..1]
+    choke_group: i64 = 0,      // >0 chokes other voices in same group
+
+    // Subtractive / PhaseDist / Hybrid oscillators
+    osc1: core.OscShape = core.OscShape.Saw,
+    osc2: core.OscShape = core.OscShape.Saw,
+    osc2_semi: f64 = 0.0,
+    osc2_detune_cents: f64 = 7.0,
+    osc2_mix: f64 = 0.4,
+    sub_mix: f64 = 0.0,
+    noise_mix: f64 = 0.0,
+    pw: f64 = 0.5,
+
+    // Filter
+    filter_mode: core.FilterMode = core.FilterMode.Lowpass,
+    cutoff_hz: f64 = 4200.0,
+    resonance: f64 = 1.2,
+    filter_env_amt: f64 = 1800.0,
+    vel_to_cutoff: f64 = 1200.0,
+
+    // Envelopes
+    amp_env: core.EnvParams = core.EnvParams { attack_s: 0.006, decay_s: 0.25, sustain: 0.7, release_s: 0.22, curve: 1.5 },
+    mod_env: core.EnvParams = core.EnvParams { attack_s: 0.005, decay_s: 0.35, sustain: 0.25, release_s: 0.25, curve: 1.8 },
+
+    // LFO
+    lfo_shape: core.LfoShape = core.LfoShape.Sine,
+    lfo_rate_hz: f64 = 4.5,
+    lfo_to_pitch_cents: f64 = 0.0,
+    lfo_to_cutoff: f64 = 0.0,
+    lfo_to_morph: f64 = 0.0,
+
+    // 4-Op FM / PM parameters
+    fm_algo: i64 = 0, // 0=stack, 1=dual-pair, 2=epiano, 3=bell, 4=organ, 5=bass
+    fm_ratios: [4]f64 = [1.0, 2.0, 3.0, 1.0],
+    fm_levels: [4]f64 = [1.0, 1.5, 0.8, 0.5],
+    fm_decays: [4]f64 = [1.2, 6.0, 4.0, 8.0],
+    fm_feedback: f64 = 0.15,
+
+    // Additive parameters
+    add_tilt: f64 = 1.3,       // harmonic rolloff exponent
+    add_odd_only: bool = false,
+    add_inharm: f64 = 0.001,   // slight stiff-string inharmonicity
+    add_decay_slope: f64 = 0.6,
+
+    // Physical Modelling (PluckString / Modal / Hybrid)
+    pluck_damp: f64 = 0.28,    // loop LP damping [0.02..0.9]
+    pluck_bright: f64 = 0.75,  // exciter brightness
+    pluck_pick: f64 = 0.22,    // pick position [0.05..0.5]
+    modal_spread: f64 = 1.0,   // 1.0=harmonic, >1=metallic/bell, <1=wood
+    modal_decay_s: f64 = 0.9,
+
+    // Wavetable
+    wt_morph: f64 = 0.3,
+    wt_env_morph: f64 = 0.4,
+
+    // Drum kind: 0=kick, 1=snare, 2=brush, 3=closed_hat, 4=open_hat, 5=rim, 6=tom, 7=clap
+    drum_kind: i64 = 0,
+    drum_tone: f64 = 0.5,
+    drum_decay: f64 = 0.25,
+}
+
+// -----------------------------------------------------------------------------
+// Voice State (pre-allocated, zero heap allocations on trigger/render)
+
+let KS_MAX: i64 = 2048 // supports down to ~23 Hz at 48 kHz
+
+type Voice = {
+    active: bool = false,
+    releasing: bool = false,
+    sustained: bool = false,
+    stolen_fade: f64 = 0.0,
+    stolen_step: f64 = 0.0,
+    age: i64 = 0,
+    track_id: i64 = 0,
+    note_id: i64 = 0,
+    generation: u64 = 0,
+    note: i64 = 60,
+    vel: f64 = 0.8,
+    vel_gain: f64 = 0.8,
+    pan: f64 = 0.0,
+    pan_l: f64 = 0.7071,
+    pan_r: f64 = 0.7071,
+    osc2_ratio: f64 = 1.0,
+    target_hz: f64 = 261.63,
+    cur_hz: f64 = 261.63,
+    patch: Patch = Patch {},
+
+    amp_env: core.Env = core.Env {},
+    mod_env: core.Env = core.Env {},
+    lfo: core.Lfo = core.Lfo {},
+    osc1: core.Osc = core.Osc {},
+    osc2: core.Osc = core.Osc {},
+    sub_osc: core.Osc = core.Osc {},
+    rng: core.NoiseGen = core.NoiseGen {},
+    svf: core.Svf = core.Svf {},
+    svf_r: core.Svf = core.Svf {},
+    ladder: core.LadderFilter = core.LadderFilter {},
+
+    // FM / Additive / Modal phases & states
+    op_phase: [4]f64 = [0.0; 4],
+    op_env: [4]f64 = [0.0; 4],
+    op_mul: [4]f64 = [1.0; 4],
+    op4_prev: f64 = 0.0,
+    part_phase: [12]f64 = [0.0; 12],
+    part_env: [12]f64 = [0.0; 12],
+    part_mul: [12]f64 = [1.0; 12],
+    part_ratio: [12]f64 = [1.0; 12],
+    time_s: f64 = 0.0,
+
+    // Karplus-Strong circular delay line
+    ks_buf: [2048]f32 = [0.0; 2048],
+    ks_wr: i64 = 0,
+    ks_len: i64 = 128,
+    ks_lp: f64 = 0.0,
+
+    // Sampler cursor
+    samp_cur: sampler.SamplerCursor = sampler.SamplerCursor {},
+
+    // Drum filter state
+    drum_lp: f64 = 0.0,
+}
+
+fn Voice.trigger(self: *Voice, patch: Patch, note: i64, hz: f64, vel: f64, pan: f64, sr: f64, seed: u64, bank: ?*sampler.SampleBank, legato_from_active: bool) {
+    self.patch = patch
+    self.active = true
+    self.releasing = false
+    self.sustained = false
+    self.stolen_fade = 0.0
+    self.age = 0
+    self.note = note
+    self.vel = core.clamp(vel, 0.01, 1.0)
+    self.vel_gain = m.pow_f64(self.vel, patch.vel_curve)
+    self.pan = core.clamp(pan + patch.pan, -1.0, 1.0)
+    let pg = core.pan_gains(self.pan)
+    self.pan_l = pg.l
+    self.pan_r = pg.r
+    self.osc2_ratio = m.pow_f64(2.0, patch.osc2_semi / 12.0) * core.cents_to_ratio(patch.osc2_detune_cents)
+    self.target_hz = hz
+    if !legato_from_active || patch.glide_s <= 0.0001 {
+        self.cur_hz = hz
+    }
+    if !legato_from_active {
+        self.time_s = 0.0
+        self.rng = core.NoiseGen.init(seed)
+        self.lfo = core.Lfo.init(seed +% 1337, 0.0)
+        self.osc1.reset(0.0)
+        self.osc2.reset(0.17)
+        self.sub_osc.reset(0.0)
+        self.svf.reset()
+        self.svf_r.reset()
+        self.ladder.reset()
+        loop k in 0..4 {
+            self.op_phase[k] = 0.0
+            self.op_env[k] = patch.fm_levels[k]
+            self.op_mul[k] = m.exp(-patch.fm_decays[k] / sr)
+        }
+        self.op4_prev = 0.0
+        let modal_base_ratios = [1.0, 2.0, 2.756, 3.98, 5.404, 6.95, 8.93, 11.2]
+        let modal_base_amps   = [1.0, 0.55, 0.36, 0.24, 0.16, 0.11, 0.07, 0.04]
+        loop k in 0..12 {
+            self.part_phase[k] = 0.0
+            if patch.engine == EngineKind.Additive {
+                let harm = if patch.add_odd_only { (k * 2 + 1) as f64 } else { (k + 1) as f64 }
+                self.part_ratio[k] = harm * m.sqrt(1.0 + patch.add_inharm * harm * harm)
+                self.part_env[k] = 1.0 / m.pow_f64(harm, patch.add_tilt)
+                self.part_mul[k] = m.exp(-patch.add_decay_slope * (k as f64) / sr)
+            } else if patch.engine == EngineKind.Modal && k < 8 {
+                self.part_ratio[k] = 1.0 + (modal_base_ratios[k] - 1.0) * patch.modal_spread
+                self.part_env[k] = modal_base_amps[k]
+                let dec = (1.0 + (k as f64) * 0.65) / core.clamp(patch.modal_decay_s, 0.05, 8.0)
+                self.part_mul[k] = m.exp(-dec / sr)
+            } else if patch.engine == EngineKind.GrandPiano {
+                // Stiff-string inharmonic piano partials: f(n) = n * f0 * sqrt((1 + B*n^2)/(1 + B))
+                let n = (k + 1) as f64
+                let b_stiff = 0.00018 + 0.000012 * core.clamp((note - 36) as f64, 0.0, 60.0)
+                self.part_ratio[k] = n * m.sqrt((1.0 + b_stiff * n * n) / (1.0 + b_stiff))
+                let vel_tilt = core.lerp(2.1, 1.05, self.vel)
+                self.part_env[k] = 1.0 / m.pow_f64(n, vel_tilt)
+                let reg_scale = 0.65 + 0.025 * core.clamp((note - 36) as f64, 0.0, 54.0)
+                let dec = (0.42 + 0.45 * n * n * 0.14) * reg_scale
+                self.part_mul[k] = m.exp(-dec / sr)
+            } else if patch.engine == EngineKind.BowedEnsemble && k < 6 {
+                // 6-voice/harmonic bowed/breath ensemble with scattered initial phases (no attack spike!)
+                let dets = [-9.0, -3.5, 0.0, 3.8, 9.5, 1200.0]
+                self.part_phase[k] = self.rng.unit()
+                self.part_ratio[k] = core.cents_to_ratio(dets[k] * (0.4 + 0.6 * patch.add_tilt))
+                self.part_env[k] = if k == 5 { 0.12 } else { 0.28 }
+                self.part_mul[k] = 1.0
+            } else if patch.engine == EngineKind.Supersaw && k < 7 {
+                // 7-voice stereo supersaw with scattered phases (silky unison spread, no t=0 peak spike!)
+                let dets = [-22.0, -13.0, -5.5, 0.0, 5.5, 13.0, 22.0]
+                self.part_phase[k] = self.rng.unit()
+                self.part_ratio[k] = core.cents_to_ratio(dets[k] * (0.4 + 0.6 * patch.osc2_detune_cents / 12.0))
+                self.part_env[k] = if k == 3 { 0.34 } else { 0.22 }
+                self.part_mul[k] = 1.0
+            } else {
+                self.part_ratio[k] = 1.0
+                self.part_env[k] = 0.0
+                self.part_mul[k] = 1.0
+            }
+        }
+        self.drum_lp = 0.0
+        self.amp_env.trigger(patch.amp_env, true)
+        self.mod_env.trigger(patch.mod_env, true)
+
+        // Initialize Karplus-Strong string excitation (band-limited noise burst + pick comb)
+        if patch.engine == EngineKind.PluckString {
+            var dlen = (sr / core.clamp(hz, 26.0, sr * 0.25)) as i64
+            if dlen < 8 { dlen = 8 }
+            if dlen >= KS_MAX { dlen = KS_MAX - 1 }
+            self.ks_len = dlen
+            self.ks_wr = dlen
+            self.ks_lp = 0.0
+            let pick_off = core.clamp(patch.pluck_pick, 0.05, 0.5)
+            let comb_d = ((dlen as f64) * pick_off) as i64
+            var prev = 0.0
+            let bright = core.clamp(patch.pluck_bright, 0.1, 0.99)
+            loop i in 0..dlen {
+                let n = self.rng.white()
+                prev = prev + bright * (n - prev)
+                self.ks_buf[i] = prev as f32
+            }
+            if comb_d > 0 && comb_d < dlen {
+                loop i in 0..dlen {
+                    let j = (i + dlen - comb_d) % dlen
+                    self.ks_buf[i] = ((self.ks_buf[i] as f64) - 0.6 * (self.ks_buf[j] as f64)) as f32
+                }
+            }
+        }
+
+        // Initialize Sampler cursor
+        if patch.engine == EngineKind.Sampler && bank != null {
+            let ridx = bank.select_region(note, self.vel)
+            self.samp_cur.start(bank, ridx, note, sr)
+        }
+    }
+}
+
+fn Voice.render_sample(self: *Voice, sr: f64, pitch_bend_ratio: f64, mod_wheel: f64, wt_a: *core.WaveFrame, wt_b: *core.WaveFrame, bank: ?*sampler.SampleBank) -> core.Stereo {
+    let dt = 1.0 / sr
+    self.age += 1
+    self.time_s += dt
+
+    // Portamento glide
+    if self.patch.glide_s > 0.0005 && m.abs_f64(self.cur_hz - self.target_hz) > 0.01 {
+        let g = 1.0 - m.exp(-dt / self.patch.glide_s)
+        self.cur_hz += (self.target_hz - self.cur_hz) * g
+    } else {
+        self.cur_hz = self.target_hz
+    }
+
+    let lfo_val = if self.patch.lfo_to_pitch_cents != 0.0 || self.patch.lfo_to_cutoff != 0.0 || self.patch.lfo_to_morph != 0.0 || mod_wheel > 0.001 {
+        self.lfo.next(self.patch.lfo_shape, self.patch.lfo_rate_hz, dt)
+    } else {
+        0.0
+    }
+    let vib_cents = self.patch.lfo_to_pitch_cents + mod_wheel * 35.0
+    let vib_ratio = if vib_cents != 0.0 { 1.0 + lfo_val * vib_cents * 0.0005777895 } else { 1.0 }
+    let hz = self.cur_hz * pitch_bend_ratio * vib_ratio
+    let env = self.amp_env.next(self.patch.amp_env, dt)
+    let menv = self.mod_env.next(self.patch.mod_env, dt)
+    let vel_gain = self.vel_gain
+
+    var sig_l = 0.0
+    var sig_r = 0.0
+
+    let eng = self.patch.engine
+    if eng == EngineKind.Subtractive || eng == EngineKind.PhaseDist {
+        let pw = if eng == EngineKind.PhaseDist {
+            core.clamp(self.patch.pw * (0.25 + 0.75 * menv), 0.02, 0.98)
+        } else {
+            core.clamp(self.patch.pw + lfo_val * self.patch.lfo_to_morph * 0.3, 0.08, 0.92)
+        }
+        let s1 = self.osc1.next(self.patch.osc1, hz, sr, pw)
+        let hz2 = hz * self.osc2_ratio
+        let s2 = if self.patch.osc2_mix > 0.001 { self.osc2.next(self.patch.osc2, hz2, sr, pw) } else { 0.0 }
+        let sub = if self.patch.sub_mix > 0.001 { self.sub_osc.next(core.OscShape.Sine, hz * 0.5, sr, 0.5) * self.patch.sub_mix } else { 0.0 }
+        let nz = if self.patch.noise_mix > 0.001 { self.rng.pink() * self.patch.noise_mix } else { 0.0 }
+        let raw = s1 * (1.0 - self.patch.osc2_mix * 0.5) + s2 * self.patch.osc2_mix + sub + nz
+        let track_hz = hz * self.patch.key_track * 2.0
+        let cut = core.clamp(self.patch.cutoff_hz + track_hz + menv * self.patch.filter_env_amt + self.vel * self.patch.vel_to_cutoff + lfo_val * self.patch.lfo_to_cutoff, 40.0, sr * 0.44)
+        var flt = raw
+        if self.patch.filter_mode == core.FilterMode.LadderLP {
+            flt = self.ladder.process(raw, cut, self.patch.resonance, sr)
+        } else {
+            flt = self.svf.process(raw, cut, self.patch.resonance, sr, self.patch.filter_mode)
+        }
+        sig_l = flt * env
+        sig_r = sig_l
+    } else if eng == EngineKind.Additive {
+        var sum = 0.0
+        loop k in 0..12 {
+            let p_hz = hz * self.part_ratio[k]
+            if p_hz >= sr * 0.45 { break }
+            self.part_phase[k] += p_hz * dt
+            if self.part_phase[k] >= 1.0 { self.part_phase[k] -= 1.0 }
+            let amp = self.part_env[k]
+            self.part_env[k] = amp * self.part_mul[k]
+            sum += amp * m.sin(core.TAU * self.part_phase[k])
+        }
+        sig_l = sum * env * 0.75
+        sig_r = sig_l
+    } else if eng == EngineKind.Fm4Op {
+        var e: [4]f64 = [0.0; 4]
+        loop k in 0..4 {
+            self.op_phase[k] += (hz * self.patch.fm_ratios[k]) * dt
+            if self.op_phase[k] >= 1.0 { self.op_phase[k] -= m.floor(self.op_phase[k]) }
+            e[k] = self.op_env[k]
+            self.op_env[k] = e[k] * self.op_mul[k]
+        }
+        let op4 = m.sin(core.TAU * self.op_phase[3] + self.patch.fm_feedback * self.op4_prev) * e[3]
+        self.op4_prev = op4
+        let algo = self.patch.fm_algo
+        var out = 0.0
+        if algo == 0 {
+            // Stack: 4 -> 3 -> 2 -> 1
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1] + op3) * e[1]
+            out = m.sin(core.TAU * self.op_phase[0] + op2) * e[0]
+        } else if algo == 1 {
+            // Dual-pair: (4 -> 3) + (2 -> 1)
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1]) * e[1]
+            let op1 = m.sin(core.TAU * self.op_phase[0] + op2) * e[0]
+            out = (op1 + op3) * 0.65
+        } else if algo == 2 {
+            // E-Piano: (4 -> 3) + (2 -> 1) with warm blend
+            let op2 = m.sin(core.TAU * self.op_phase[1]) * e[1]
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4) * e[2]
+            out = m.sin(core.TAU * self.op_phase[0] + op2 + op3) * e[0]
+        } else if algo == 3 {
+            // Bell: (4 -> 2) + (3 -> 1)
+            let op2 = m.sin(core.TAU * self.op_phase[1] + op4) * e[1]
+            let op3 = m.sin(core.TAU * self.op_phase[2]) * e[2]
+            let op1 = m.sin(core.TAU * self.op_phase[0] + op3) * e[0]
+            out = (op1 + op2 * 0.6) * 0.7
+        } else if algo == 4 {
+            // Organ: all parallel
+            let op3 = m.sin(core.TAU * self.op_phase[2]) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1]) * e[1]
+            let op1 = m.sin(core.TAU * self.op_phase[0]) * e[0]
+            out = (op1 + op2 + op3 + op4) * 0.35
+        } else {
+            // Bass: 4 -> 3 -> 2 -> 1 with lowpass warmth
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4 * 1.4) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1] + op3) * e[1]
+            out = self.svf.process(m.sin(core.TAU * self.op_phase[0] + op2) * e[0], self.patch.cutoff_hz, 0.9, sr, core.FilterMode.Lowpass)
+        }
+        sig_l = out * env
+        sig_r = sig_l
+    } else if eng == EngineKind.Wavetable {
+        let dt_p = core.clamp(hz * dt, 0.0, 0.45)
+        let p1 = self.osc1.phase
+        self.osc1.phase += dt_p
+        if self.osc1.phase >= 1.0 { self.osc1.phase -= 1.0 }
+        let p2 = self.osc2.phase
+        self.osc2.phase += dt_p * core.cents_to_ratio(self.patch.osc2_detune_cents)
+        if self.osc2.phase >= 1.0 { self.osc2.phase -= 1.0 }
+        let morph = core.clamp(self.patch.wt_morph + menv * self.patch.wt_env_morph + lfo_val * self.patch.lfo_to_morph, 0.0, 1.0)
+        let a1 = wt_a.sample(p1, hz, sr)
+        let b1 = wt_b.sample(p1, hz, sr)
+        let a2 = wt_a.sample(p2, hz, sr)
+        let b2 = wt_b.sample(p2, hz, sr)
+        let w1 = core.lerp(a1, b1, morph)
+        let w2 = core.lerp(a2, b2, morph)
+        let cut = core.clamp(self.patch.cutoff_hz + menv * self.patch.filter_env_amt, 60.0, sr * 0.44)
+        let f1 = self.svf.process(w1 * 0.65 + w2 * 0.35, cut, self.patch.resonance, sr, self.patch.filter_mode)
+        sig_l = f1 * env
+        sig_r = (f1 * 0.85 + w2 * 0.15 * env)
+    } else if eng == EngineKind.PluckString {
+        // Karplus-Strong fractional delay line with LP damping
+        let exact_len = core.clamp(sr / core.clamp(hz, 26.0, sr * 0.25), 4.0, (KS_MAX - 2) as f64)
+        let d_int = exact_len as i64
+        let frac = exact_len - (d_int as f64)
+        var i0 = self.ks_wr - d_int
+        if i0 < 0 { i0 += KS_MAX }
+        var i1 = i0 - 1
+        if i1 < 0 { i1 += KS_MAX }
+        let raw = (self.ks_buf[i0] as f64) + ((self.ks_buf[i1] as f64) - (self.ks_buf[i0] as f64)) * frac
+        let damp = core.clamp(self.patch.pluck_damp, 0.02, 0.90)
+        self.ks_lp = core.sanitize(self.ks_lp + (1.0 - damp) * (raw - self.ks_lp))
+        let fb = if self.releasing { 0.975 } else { 0.9965 }
+        self.ks_buf[self.ks_wr] = (self.ks_lp * fb) as f32
+        self.ks_wr += 1
+        if self.ks_wr >= KS_MAX { self.ks_wr = 0 }
+        sig_l = self.ks_lp * env * 1.4
+        sig_r = sig_l
+        if self.time_s > 4.5 && m.abs_f64(self.ks_lp) < 1.0e-5 { self.active = false }
+    } else if eng == EngineKind.Modal {
+        // 8-mode damped resonator bank (glass, marimba, metal, bell, wood)
+        let t = self.time_s
+        var sum = 0.0
+        loop k in 0..8 {
+            let mhz = hz * self.part_ratio[k]
+            if mhz >= sr * 0.45 { break }
+            self.part_phase[k] += mhz * dt
+            if self.part_phase[k] >= 1.0 { self.part_phase[k] -= 1.0 }
+            let amp = self.part_env[k]
+            self.part_env[k] = amp * self.part_mul[k]
+            sum += amp * m.sin(core.TAU * self.part_phase[k])
+        }
+        // Short mallet transient click
+        let click = if t < 0.006 { self.rng.white() * (1.0 - t * 166.0) * 0.35 } else { 0.0 }
+        sig_l = (sum * 0.6 + click) * env
+        sig_r = sig_l
+    } else if eng == EngineKind.Sampler {
+        if bank != null && !self.samp_cur.done {
+            let st = self.samp_cur.next(bank)
+            sig_l = st.l * env
+            sig_r = st.r * env
+        } else {
+            self.active = false
+        }
+    } else if eng == EngineKind.Hybrid {
+        // Hybrid: modal/noise strike transient + warm subtractive/wavetable body
+        let t = self.time_s
+        let strike = (m.sin(core.TAU * hz * 3.01 * t) * 0.4 + self.rng.pink() * 0.35) * m.exp(-32.0 * t)
+        let s1 = self.osc1.next(self.patch.osc1, hz, sr, self.patch.pw)
+        let s2 = wt_b.sample(self.osc2.phase, hz, sr)
+        self.osc2.phase += hz * core.cents_to_ratio(self.patch.osc2_detune_cents) * dt
+        if self.osc2.phase >= 1.0 { self.osc2.phase -= 1.0 }
+        let cut = core.clamp(self.patch.cutoff_hz + menv * self.patch.filter_env_amt, 60.0, sr * 0.44)
+        let body = self.svf.process(s1 * 0.55 + s2 * 0.45, cut, self.patch.resonance, sr, core.FilterMode.Lowpass)
+        sig_l = (body + strike * 0.6) * env
+        sig_r = (body * 0.92 + s2 * 0.08 * env + strike * 0.6)
+    } else if eng == EngineKind.GrandPiano {
+        // Concert Grand Piano: 12 stiff-string inharmonic partials + second detuned unison string
+        // + velocity-dependent felt hammer thump + soundboard resonance filter
+        let t = self.time_s
+        var sum_l = 0.0
+        var sum_r = 0.0
+        loop k in 0..12 {
+            let p_hz = hz * self.part_ratio[k]
+            if p_hz >= sr * 0.44 { break }
+            self.part_phase[k] += p_hz * dt
+            if self.part_phase[k] >= 1.0 { self.part_phase[k] -= 1.0 }
+            let amp = self.part_env[k]
+            self.part_env[k] = amp * self.part_mul[k]
+            let s1 = m.sin(core.TAU * self.part_phase[k])
+            // Subtle second detuned string beating (0.9 cents) on lower 6 partials
+            let beat = if k < 6 { m.sin(core.TAU * (self.part_phase[k] + 0.00052 * (k + 1) as f64 * t)) } else { s1 }
+            sum_l += amp * (s1 * 0.65 + beat * 0.35)
+            sum_r += amp * (s1 * 0.35 + beat * 0.65)
+        }
+        // Felt hammer transient (velocity-brightened short lowpass noise + woody knock)
+        let hammer = if t < 0.018 {
+            let hn = self.rng.pink() * (0.18 + 0.55 * self.vel) * m.exp(-t * 240.0)
+            let knock = m.sin(core.TAU * (180.0 + self.vel * 260.0) * t) * 0.16 * m.exp(-t * 180.0)
+            hn + knock
+        } else { 0.0 }
+        let sb_cut = core.clamp(1400.0 + self.vel * 5200.0 + hz * 1.4, 400.0, sr * 0.44)
+        let flt_l = self.svf.process(sum_l * 0.85 + hammer, sb_cut, 0.78, sr, core.FilterMode.Lowpass)
+        let flt_r = self.svf_r.process(sum_r * 0.85 + hammer, sb_cut, 0.78, sr, core.FilterMode.Lowpass)
+        sig_l = flt_l * env
+        sig_r = flt_r * env
+    } else if eng == EngineKind.BowedEnsemble {
+        // Expressive bowed string / solo woodwind / French horn ensemble
+        let t = self.time_s
+        let vib_ramp = core.smoothstep((t - 0.22) / 0.45)
+        let vib = m.sin(core.TAU * self.patch.lfo_rate_hz * t) * self.patch.lfo_to_pitch_cents * vib_ramp
+        let bhz = hz * (1.0 + vib * 0.0005777895)
+        var bl = 0.0
+        var br = 0.0
+        loop k in 0..5 {
+            let ph_hz = bhz * self.part_ratio[k]
+            self.part_phase[k] += ph_hz * dt
+            if self.part_phase[k] >= 1.0 { self.part_phase[k] -= 1.0 }
+            let p = self.part_phase[k]
+            // Warm bowed saw/odd-harmonic blend (odd_only => hollow reed/woodwind!)
+            let w = if self.patch.add_odd_only {
+                m.sin(core.TAU * p) + 0.34 * m.sin(core.TAU * 3.0 * p) + 0.14 * m.sin(core.TAU * 5.0 * p)
+            } else {
+                (2.0 * p - 1.0) * 0.55 + m.sin(core.TAU * p) * 0.55 + 0.22 * m.sin(core.TAU * 2.0 * p)
+            }
+            let a = self.part_env[k]
+            if (k % 2) == 0 { bl += w * a } else { br += w * a }
+        }
+        // Subtle bow-hair / breath chiff noise
+        let breath = self.rng.pink() * self.patch.noise_mix * (0.45 + 0.55 * m.exp(-t * 6.0))
+        let cut = core.clamp(self.patch.cutoff_hz + self.vel * self.patch.vel_to_cutoff + menv * self.patch.filter_env_amt, 180.0, sr * 0.42)
+        let fl = self.svf.process(bl + br * 0.45 + breath, cut, self.patch.resonance, sr, core.FilterMode.Lowpass)
+        let fr = self.svf_r.process(br + bl * 0.45 + breath, cut, self.patch.resonance, sr, core.FilterMode.Lowpass)
+        sig_l = fl * env
+        sig_r = fr * env
+    } else if eng == EngineKind.Supersaw {
+        // 7-voice stereo unison supersaw with mono center retention + ZDF filter
+        var sl = 0.0
+        var sr_v = 0.0
+        loop k in 0..7 {
+            let uhz = hz * self.part_ratio[k]
+            let dt_u = core.clamp(uhz * dt, 0.0, 0.45)
+            let p = self.part_phase[k]
+            self.part_phase[k] += dt_u
+            if self.part_phase[k] >= 1.0 { self.part_phase[k] -= 1.0 }
+            var saw = 2.0 * p - 1.0 - core.poly_blep(p, dt_u)
+            let a = self.part_env[k]
+            if k == 3 {
+                sl += saw * a; sr_v += saw * a
+            } else if k < 3 {
+                sl += saw * a * 1.15; sr_v += saw * a * 0.55
+            } else {
+                sl += saw * a * 0.55; sr_v += saw * a * 1.15
+            }
+        }
+        let sub = if self.patch.sub_mix > 0.001 { self.sub_osc.next(core.OscShape.Sine, hz * 0.5, sr, 0.5) * self.patch.sub_mix } else { 0.0 }
+        let cut = core.clamp(self.patch.cutoff_hz + menv * self.patch.filter_env_amt + self.vel * self.patch.vel_to_cutoff, 120.0, sr * 0.44)
+        let fl = self.svf.process(sl + sub, cut, self.patch.resonance, sr, core.FilterMode.Lowpass)
+        let fr = self.svf_r.process(sr_v + sub, cut, self.patch.resonance, sr, core.FilterMode.Lowpass)
+        sig_l = fl * env
+        sig_r = fr * env
+    } else {
+        // Drum synthesis
+        let t = self.time_s
+        let dk = self.patch.drum_kind
+        let dec = core.clamp(self.patch.drum_decay, 0.03, 2.5)
+        let nz = self.rng.white()
+        self.drum_lp += (nz - self.drum_lp) * (0.15 + 0.6 * self.patch.drum_tone)
+        var d = 0.0
+        if dk == 0 {
+            // Kick: tuned sub body + tight 28ms pitch drop + crisp 2.5ms transient click + soft-clip punch
+            let f_base = 44.0 + self.patch.drum_tone * 22.0
+            let sweep = 1.0 + 3.6 * m.exp(-52.0 * t) + 1.2 * m.exp(-160.0 * t)
+            self.op_phase[0] += (f_base * sweep) * dt
+            let body = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t / dec) * 1.25
+            let click_nz = self.svf.process(nz, 3400.0 + self.patch.drum_tone * 1800.0, 1.1, sr, core.FilterMode.Bandpass)
+            let click = (click_nz * 0.55 + m.sin(core.TAU * 1850.0 * t) * 0.25) * m.exp(-t * 420.0)
+            d = core.soft_clip((body + click) * 1.12)
+        } else if dk == 1 {
+            // Snare: tuned 190 Hz body + 2.2 kHz band-passed crack + tight gated snap
+            self.op_phase[0] += (185.0 + 75.0 * m.exp(-55.0 * t)) * dt
+            let body = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t * 24.0) * 0.62
+            let crack = self.svf.process(nz, 2200.0 + self.patch.drum_tone * 1200.0, 1.35, sr, core.FilterMode.Bandpass) * m.exp(-t / (dec * 0.85)) * 0.95
+            let air = (nz - self.drum_lp * 0.65) * m.exp(-t / dec) * 0.42
+            d = core.soft_clip((body + crack + air) * 1.08)
+        } else if dk == 2 {
+            // Brush snare
+            self.op_phase[0] += 190.0 * dt
+            d = (self.drum_lp * 1.1 + 0.3 * nz) * m.exp(-t / dec) + 0.32 * m.sin(core.TAU * self.op_phase[0]) * m.exp(-24.0 * t)
+        } else if dk == 3 || dk == 4 {
+            // Closed (3) / Open (4) Hi-Hat: 6-ratio metallic cymbal shimmer + 7 kHz HPF crisp noise
+            let hp = self.svf.process(nz, 6800.0 + self.patch.drum_tone * 1800.0, 0.85, sr, core.FilterMode.Highpass)
+            let metal = (m.sin(core.TAU * 800.0 * t) + m.sin(core.TAU * 1180.0 * t) + m.sin(core.TAU * 1690.0 * t) + m.sin(core.TAU * 2340.0 * t) + m.sin(core.TAU * 3190.0 * t) + m.sin(core.TAU * 4410.0 * t)) * 0.085
+            d = (hp * 0.78 + metal * 0.72) * m.exp(-t / dec)
+        } else if dk == 5 {
+            // Rimshot / Woodblock
+            d = (m.sin(core.TAU * 780.0 * t) * 0.6 + m.sin(core.TAU * 1580.0 * t) * 0.4 + nz * 0.25) * m.exp(-t / (dec * 0.4))
+        } else if dk == 6 {
+            // Tom
+            let f_tom = hz * (1.0 + 0.85 * m.exp(-26.0 * t))
+            self.op_phase[0] += f_tom * dt
+            d = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t / dec)
+        } else if dk == 8 {
+            // Transition FX: drum_tone >= 0.5 => Riser sweep; drum_tone < 0.5 => Cinematic SubDrop
+            if self.patch.drum_tone >= 0.5 {
+                let p = core.clamp(t / dec, 0.0, 1.0)
+                let sweep_hz = 260.0 + p * p * 5400.0
+                let env_r = (0.12 + 0.88 * p * p) * core.clamp(t / 0.015, 0.0, 1.0) * (1.0 - core.clamp((t - dec) / 0.03, 0.0, 1.0))
+                let bp = self.svf.process(nz, sweep_hz, 2.6, sr, core.FilterMode.Bandpass)
+                self.op_phase[0] += (180.0 + p * p * 920.0) * dt
+                let shimmer = m.sin(core.TAU * self.op_phase[0]) * 0.18
+                d = core.soft_clip((bp * 0.92 + shimmer) * env_r)
+                if t > dec + 0.035 { self.active = false }
+            } else {
+                let p = core.clamp(t / dec, 0.0, 1.0)
+                let f_drop = 26.0 + 52.0 * m.exp(-t * 3.8)
+                self.op_phase[0] += f_drop * dt
+                let sub = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t / (dec * 0.72)) * 1.15
+                let impact = self.svf.process(nz, 1200.0, 0.9, sr, core.FilterMode.Lowpass) * m.exp(-t * 28.0) * 0.45
+                d = core.soft_clip(sub + impact) * (1.0 - 0.1 * p)
+            }
+        } else {
+            // Clap: multi-tap burst noise
+            let burst = if t < 0.012 { 1.0 } else if t < 0.024 { 0.85 } else if t < 0.036 { 0.95 } else { m.exp(-(t - 0.036) / dec) }
+            d = (nz - self.drum_lp * 0.4) * burst * 0.85
+        }
+        sig_l = d * core.clamp(t / 0.0008, 0.0, 1.0)
+        sig_r = sig_l
+        if t > dec * 6.5 { self.active = false }
+    }
+
+    // Apply de-click steal fade if voice is being stolen
+    var fade = 1.0
+    if self.stolen_fade > 0.0 {
+        fade = self.stolen_fade
+        self.stolen_fade -= self.stolen_step
+        if self.stolen_fade <= 0.0 {
+            self.active = false
+            return core.Stereo {}
+        }
+    }
+    if !self.amp_env.is_active() && eng != EngineKind.Drum {
+        self.active = false
+    }
+
+    let g = self.patch.gain * vel_gain * fade
+    return core.Stereo { l: sig_l * g * self.pan_l, r: sig_r * g * self.pan_r }
+}
+
+// -----------------------------------------------------------------------------
+// 28+ Named Instrument & Percussion Presets (covering all 8 synthesis families)
+
+up let PRESET_COUNT: i64 = 50
+
+up fn preset_by_index(idx: i64) -> Patch {
+    let i = idx % PRESET_COUNT
+    if i == 0 {
+        // Warm FM Electric Piano (Soundings KEYS inspired)
+        return Patch {
+            name: "WarmRhodes", engine: EngineKind.Fm4Op, gain: 0.24,
+            fm_algo: 2, fm_ratios: [1.0, 2.005, 1.003, 3.0], fm_levels: [1.0, 1.45, 0.3, 0.2],
+            fm_decays: [1.1, 7.5, 1.5, 9.0], fm_feedback: 0.08,
+            amp_env: core.EnvParams { attack_s: 0.004, decay_s: 1.4, sustain: 0.18, release_s: 0.35, curve: 1.8 },
+        }
+    } else if i == 1 {
+        // Glass Bell Lead (Soundings GLASS inspired)
+        return Patch {
+            name: "GlassLead", engine: EngineKind.Fm4Op, gain: 0.22,
+            fm_algo: 3, fm_ratios: [1.0, 1.998, 3.02, 5.09], fm_levels: [1.0, 0.55, 0.35, 0.25],
+            fm_decays: [1.5, 2.0, 6.5, 8.5], fm_feedback: 0.05,
+            lfo_rate_hz: 4.9, lfo_to_pitch_cents: 8.0,
+            amp_env: core.EnvParams { attack_s: 0.005, decay_s: 1.1, sustain: 0.25, release_s: 0.3, curve: 1.6 },
+        }
+    } else if i == 2 {
+        // Air Pad (Wavetable morph)
+        return Patch {
+            name: "AirPad", engine: EngineKind.Wavetable, gain: 0.18,
+            osc2_detune_cents: 9.0, cutoff_hz: 2400.0, resonance: 0.8, filter_env_amt: 1200.0,
+            wt_morph: 0.2, wt_env_morph: 0.5, lfo_rate_hz: 0.45, lfo_to_morph: 0.25,
+            amp_env: core.EnvParams { attack_s: 0.45, decay_s: 0.8, sustain: 0.8, release_s: 0.95, curve: 1.2 },
+        }
+    } else if i == 3 {
+        // Deep Subtractive Bass
+        return Patch {
+            name: "WarmBass", engine: EngineKind.Subtractive, play_mode: PlayMode.Mono, glide_s: 0.03, gain: 0.30,
+            osc1: core.OscShape.Saw, osc2: core.OscShape.Triangle, osc2_semi: -12.0, osc2_detune_cents: 3.0, osc2_mix: 0.45, sub_mix: 0.35,
+            filter_mode: core.FilterMode.LadderLP, cutoff_hz: 480.0, resonance: 1.1, filter_env_amt: 1400.0, vel_to_cutoff: 600.0,
+            amp_env: core.EnvParams { attack_s: 0.01, decay_s: 0.28, sustain: 0.65, release_s: 0.14, curve: 1.5 },
+            mod_env: core.EnvParams { attack_s: 0.005, decay_s: 0.22, sustain: 0.15, release_s: 0.12, curve: 2.0 },
+        }
+    } else if i == 4 {
+        // Analog Polysynth Brass
+        return Patch {
+            name: "PolyBrass", engine: EngineKind.Subtractive, gain: 0.22,
+            osc1: core.OscShape.Saw, osc2: core.OscShape.Saw, osc2_detune_cents: 11.0, osc2_mix: 0.5,
+            filter_mode: core.FilterMode.Lowpass, cutoff_hz: 900.0, resonance: 1.4, filter_env_amt: 3200.0,
+            amp_env: core.EnvParams { attack_s: 0.045, decay_s: 0.35, sustain: 0.72, release_s: 0.28, curve: 1.3 },
+            mod_env: core.EnvParams { attack_s: 0.055, decay_s: 0.45, sustain: 0.4, release_s: 0.25, curve: 1.5 },
+        }
+    } else if i == 5 {
+        // Acid 303 Squelch Bass
+        return Patch {
+            name: "AcidBass", engine: EngineKind.Subtractive, play_mode: PlayMode.Legato, glide_s: 0.055, gain: 0.28,
+            osc1: core.OscShape.Saw, osc2: core.OscShape.Square, osc2_mix: 0.15,
+            filter_mode: core.FilterMode.LadderLP, cutoff_hz: 320.0, resonance: 2.8, filter_env_amt: 3600.0,
+            amp_env: core.EnvParams { attack_s: 0.003, decay_s: 0.22, sustain: 0.45, release_s: 0.08, curve: 2.0 },
+            mod_env: core.EnvParams { attack_s: 0.002, decay_s: 0.18, sustain: 0.05, release_s: 0.08, curve: 2.5 },
+        }
+    } else if i == 6 {
+        // PWM Synthwave Lead
+        return Patch {
+            name: "PwmLead", engine: EngineKind.Subtractive, gain: 0.23,
+            osc1: core.OscShape.Pulse, osc2: core.OscShape.Saw, osc2_detune_cents: 8.0, osc2_mix: 0.35, pw: 0.35,
+            cutoff_hz: 3600.0, resonance: 1.3, filter_env_amt: 2200.0,
+            lfo_rate_hz: 1.8, lfo_to_morph: 0.65, lfo_to_pitch_cents: 5.0,
+            amp_env: core.EnvParams { attack_s: 0.008, decay_s: 0.25, sustain: 0.75, release_s: 0.22, curve: 1.4 },
+        }
+    } else if i == 7 {
+        // Additive Pipe Organ
+        return Patch {
+            name: "PipeOrgan", engine: EngineKind.Additive, gain: 0.22,
+            add_tilt: 1.15, add_odd_only: false, add_inharm: 0.0002, add_decay_slope: 0.05,
+            amp_env: core.EnvParams { attack_s: 0.02, decay_s: 0.1, sustain: 0.92, release_s: 0.18, curve: 1.0 },
+        }
+    } else if i == 8 {
+        // Additive Hollow Clarinet / Reed
+        return Patch {
+            name: "HollowReed", engine: EngineKind.Additive, gain: 0.24,
+            add_tilt: 1.4, add_odd_only: true, add_inharm: 0.0004, add_decay_slope: 0.15,
+            lfo_rate_hz: 5.2, lfo_to_pitch_cents: 9.0,
+            amp_env: core.EnvParams { attack_s: 0.035, decay_s: 0.2, sustain: 0.85, release_s: 0.18, curve: 1.2 },
+        }
+    } else if i == 9 {
+        // Additive Crystalline Choir
+        return Patch {
+            name: "CrystalChoir", engine: EngineKind.Additive, gain: 0.20,
+            add_tilt: 1.6, add_odd_only: false, add_inharm: 0.0015, add_decay_slope: 0.35,
+            amp_env: core.EnvParams { attack_s: 0.32, decay_s: 0.6, sustain: 0.75, release_s: 0.75, curve: 1.2 },
+        }
+    } else if i == 10 {
+        // 4-Op FM Tubular Bell
+        return Patch {
+            name: "FmBell", engine: EngineKind.Fm4Op, gain: 0.22,
+            fm_algo: 3, fm_ratios: [1.0, 3.5, 2.0, 5.5], fm_levels: [1.0, 1.8, 0.9, 1.1],
+            fm_decays: [0.65, 2.2, 1.4, 3.8], fm_feedback: 0.12,
+            amp_env: core.EnvParams { attack_s: 0.002, decay_s: 2.2, sustain: 0.0, release_s: 0.8, curve: 2.0 },
+        }
+    } else if i == 11 {
+        // 4-Op FM Punch Bass (DX-style)
+        return Patch {
+            name: "FmBass", engine: EngineKind.Fm4Op, play_mode: PlayMode.Mono, gain: 0.28,
+            fm_algo: 5, fm_ratios: [1.0, 1.0, 2.0, 1.0], fm_levels: [1.0, 2.4, 1.1, 0.9],
+            fm_decays: [1.5, 8.5, 11.0, 14.0], fm_feedback: 0.35, cutoff_hz: 2800.0,
+            amp_env: core.EnvParams { attack_s: 0.003, decay_s: 0.35, sustain: 0.45, release_s: 0.1, curve: 1.8 },
+        }
+    } else if i == 12 {
+        // Phase Distortion CZ Resonant Lead
+        return Patch {
+            name: "CzResLead", engine: EngineKind.PhaseDist, gain: 0.23,
+            osc1: core.OscShape.PdResSaw, osc2: core.OscShape.PdDoubleSine, osc2_detune_cents: 6.0, osc2_mix: 0.3, pw: 0.82,
+            cutoff_hz: 5200.0, resonance: 1.0, filter_env_amt: 1500.0,
+            amp_env: core.EnvParams { attack_s: 0.006, decay_s: 0.35, sustain: 0.6, release_s: 0.22, curve: 1.5 },
+            mod_env: core.EnvParams { attack_s: 0.004, decay_s: 0.4, sustain: 0.2, release_s: 0.2, curve: 2.0 },
+        }
+    } else if i == 13 {
+        // Phase Distortion Crisp Pluck
+        return Patch {
+            name: "CzPluck", engine: EngineKind.PhaseDist, gain: 0.25,
+            osc1: core.OscShape.PdSquare, osc2: core.OscShape.PdDoubleSine, osc2_semi: 12.0, osc2_mix: 0.22, pw: 0.9,
+            cutoff_hz: 4500.0, resonance: 0.9,
+            amp_env: core.EnvParams { attack_s: 0.002, decay_s: 0.38, sustain: 0.05, release_s: 0.18, curve: 2.2 },
+            mod_env: core.EnvParams { attack_s: 0.001, decay_s: 0.22, sustain: 0.05, release_s: 0.12, curve: 2.4 },
+        }
+    } else if i == 14 {
+        // Wavetable Shimmer Keys
+        return Patch {
+            name: "WaveKeys", engine: EngineKind.Wavetable, gain: 0.23,
+            osc2_detune_cents: 5.0, cutoff_hz: 3200.0, resonance: 1.1, filter_env_amt: 2000.0,
+            wt_morph: 0.15, wt_env_morph: 0.75, lfo_rate_hz: 0.8, lfo_to_morph: 0.15,
+            amp_env: core.EnvParams { attack_s: 0.006, decay_s: 0.9, sustain: 0.32, release_s: 0.38, curve: 1.7 },
+        }
+    } else if i == 15 {
+        // Karplus-Strong Acoustic Harp / Nylon Pluck
+        return Patch {
+            name: "NylonHarp", engine: EngineKind.PluckString, gain: 0.28,
+            pluck_damp: 0.32, pluck_bright: 0.65, pluck_pick: 0.24,
+            amp_env: core.EnvParams { attack_s: 0.001, decay_s: 2.4, sustain: 0.1, release_s: 0.45, curve: 1.2 },
+        }
+    } else if i == 16 {
+        // Karplus-Strong Bright Steel Guitar
+        return Patch {
+            name: "SteelPluck", engine: EngineKind.PluckString, gain: 0.26,
+            pluck_damp: 0.14, pluck_bright: 0.92, pluck_pick: 0.13,
+            amp_env: core.EnvParams { attack_s: 0.001, decay_s: 2.8, sustain: 0.15, release_s: 0.38, curve: 1.2 },
+        }
+    } else if i == 17 {
+        // Modal Glass Marimba
+        return Patch {
+            name: "GlassMarimba", engine: EngineKind.Modal, gain: 0.26,
+            modal_spread: 1.04, modal_decay_s: 0.75,
+            amp_env: core.EnvParams { attack_s: 0.002, decay_s: 1.2, sustain: 0.0, release_s: 0.35, curve: 1.6 },
+        }
+    } else if i == 18 {
+        // Modal Wooden Kalimbaphone
+        return Patch {
+            name: "WoodKalimba", engine: EngineKind.Modal, gain: 0.28,
+            modal_spread: 0.82, modal_decay_s: 0.38,
+            amp_env: core.EnvParams { attack_s: 0.001, decay_s: 0.6, sustain: 0.0, release_s: 0.2, curve: 1.8 },
+        }
+    } else if i == 19 {
+        // Hybrid Bowed Glass / Metallic Pad
+        return Patch {
+            name: "HybridGlass", engine: EngineKind.Hybrid, gain: 0.22,
+            osc1: core.OscShape.Triangle, osc2_detune_cents: 6.0, cutoff_hz: 2600.0, resonance: 1.2, filter_env_amt: 1800.0,
+            amp_env: core.EnvParams { attack_s: 0.012, decay_s: 1.2, sustain: 0.45, release_s: 0.55, curve: 1.5 },
+        }
+    } else if i == 20 {
+        // Sampler Instrument
+        return Patch {
+            name: "SamplerVoice", engine: EngineKind.Sampler, gain: 0.35,
+            amp_env: core.EnvParams { attack_s: 0.003, decay_s: 0.5, sustain: 0.9, release_s: 0.25, curve: 1.2 },
+        }
+    } else if i == 21 {
+        // Drum: Kick
+        return Patch { name: "DrumKick", engine: EngineKind.Drum, gain: 0.42, drum_kind: 0, drum_tone: 0.35, drum_decay: 0.14 }
+    } else if i == 22 {
+        // Drum: Snare
+        return Patch { name: "DrumSnare", engine: EngineKind.Drum, gain: 0.30, drum_kind: 1, drum_tone: 0.55, drum_decay: 0.12 }
+    } else if i == 23 {
+        // Drum: Brush
+        return Patch { name: "DrumBrush", engine: EngineKind.Drum, gain: 0.24, drum_kind: 2, drum_tone: 0.45, drum_decay: 0.09 }
+    } else if i == 24 {
+        // Drum: Closed Hi-Hat (choke group 1)
+        return Patch { name: "DrumHatClosed", engine: EngineKind.Drum, gain: 0.18, choke_group: 1, drum_kind: 3, drum_tone: 0.72, drum_decay: 0.032 }
+    } else if i == 25 {
+        // Drum: Open Hi-Hat (choke group 1)
+        return Patch { name: "DrumHatOpen", engine: EngineKind.Drum, gain: 0.18, choke_group: 1, drum_kind: 4, drum_tone: 0.72, drum_decay: 0.22 }
+    } else if i == 26 {
+        // Drum: Rimshot / Tick
+        return Patch { name: "DrumRim", engine: EngineKind.Drum, gain: 0.22, drum_kind: 5, drum_tone: 0.6, drum_decay: 0.045 }
+    } else if i == 27 {
+        // Drum: Clap
+        return Patch { name: "DrumClap", engine: EngineKind.Drum, gain: 0.26, drum_kind: 7, drum_tone: 0.65, drum_decay: 0.14 }
+    } else if i == 28 {
+        // Production 28: RelaySub (centered F1 club sub, clean mono, legato glide)
+        return Patch {
+            name: "RelaySub", engine: EngineKind.Subtractive, play_mode: PlayMode.Legato, glide_s: 0.045, gain: 0.36,
+            osc1: core.OscShape.Sine, osc2: core.OscShape.Triangle, osc2_detune_cents: 0.0, osc2_mix: 0.18,
+            cutoff_hz: 260.0, resonance: 0.72, filter_env_amt: 140.0,
+            amp_env: core.EnvParams { attack_s: 0.006, decay_s: 0.18, sustain: 0.88, release_s: 0.08, curve: 1.4 },
+        }
+    } else if i == 29 {
+        // Production 29: RelayTeeth (menacing midtempo growl/vowel bass — pair with 105 Hz strip HPF!)
+        return Patch {
+            name: "RelayTeeth", engine: EngineKind.PhaseDist, play_mode: PlayMode.Mono, glide_s: 0.03, gain: 0.32,
+            osc1: core.OscShape.PdResSaw, osc2: core.OscShape.Saw, osc2_detune_cents: 14.0, osc2_mix: 0.55, pw: 0.84,
+            filter_mode: core.FilterMode.Lowpass, cutoff_hz: 520.0, resonance: 2.2, filter_env_amt: 2200.0, vel_to_cutoff: 650.0,
+            lfo_rate_hz: 2.2, lfo_to_cutoff: 240.0,
+            amp_env: core.EnvParams { attack_s: 0.004, decay_s: 0.28, sustain: 0.74, release_s: 0.12, curve: 1.6 },
+            mod_env: core.EnvParams { attack_s: 0.005, decay_s: 0.32, sustain: 0.30, release_s: 0.15, curve: 2.0 },
+        }
+    } else if i == 30 {
+        // Production 30: SwitchyardKick (punchy club kick with tight 32ms sweep)
+        return Patch { name: "SwitchyardKick", engine: EngineKind.Drum, gain: 0.48, drum_kind: 0, drum_tone: 0.42, drum_decay: 0.16 }
+    } else if i == 31 {
+        // Production 31: SwitchyardSnare (heavy half-time club snare)
+        return Patch { name: "SwitchyardSnare", engine: EngineKind.Drum, gain: 0.38, drum_kind: 1, drum_tone: 0.62, drum_decay: 0.16 }
+    } else if i == 32 {
+        // Production 32: FerryGrand (dedicated concert grand piano with stiff-string inharmonicity & felt hammer)
+        return Patch {
+            name: "FerryGrand", engine: EngineKind.GrandPiano, gain: 0.32, vel_curve: 1.30,
+            amp_env: core.EnvParams { attack_s: 0.003, decay_s: 3.6, sustain: 0.26, release_s: 0.52, curve: 1.5 },
+        }
+    } else if i == 33 {
+        // Production 33: FerryStringsHigh (expressive violin section)
+        return Patch {
+            name: "FerryStringsHigh", engine: EngineKind.BowedEnsemble, gain: 0.22,
+            add_tilt: 1.0, add_odd_only: false, noise_mix: 0.05,
+            cutoff_hz: 2800.0, resonance: 0.85, vel_to_cutoff: 1200.0, filter_env_amt: 600.0,
+            lfo_rate_hz: 5.2, lfo_to_pitch_cents: 11.0,
+            amp_env: core.EnvParams { attack_s: 0.24, decay_s: 0.4, sustain: 0.86, release_s: 0.55, curve: 1.2 },
+        }
+    } else if i == 34 {
+        // Production 34: FerryViola (warm inner strings)
+        return Patch {
+            name: "FerryViola", engine: EngineKind.BowedEnsemble, gain: 0.22,
+            add_tilt: 0.8, add_odd_only: false, noise_mix: 0.04,
+            cutoff_hz: 1950.0, resonance: 0.82, vel_to_cutoff: 900.0,
+            lfo_rate_hz: 4.8, lfo_to_pitch_cents: 8.0,
+            amp_env: core.EnvParams { attack_s: 0.28, decay_s: 0.4, sustain: 0.84, release_s: 0.58, curve: 1.2 },
+        }
+    } else if i == 35 {
+        // Production 35: FerryCello (deep lyrical solo/section cello)
+        return Patch {
+            name: "FerryCello", engine: EngineKind.BowedEnsemble, gain: 0.26,
+            add_tilt: 0.65, add_odd_only: false, noise_mix: 0.06,
+            cutoff_hz: 1550.0, resonance: 0.95, vel_to_cutoff: 1100.0,
+            lfo_rate_hz: 4.6, lfo_to_pitch_cents: 12.0,
+            amp_env: core.EnvParams { attack_s: 0.18, decay_s: 0.4, sustain: 0.88, release_s: 0.45, curve: 1.2 },
+        }
+    } else if i == 36 {
+        // Production 36: FerryReed (solo breathy woodwind / oboe-flute lead)
+        return Patch {
+            name: "FerryReed", engine: EngineKind.BowedEnsemble, gain: 0.25,
+            add_tilt: 0.35, add_odd_only: true, noise_mix: 0.09,
+            cutoff_hz: 2400.0, resonance: 1.15, vel_to_cutoff: 1300.0,
+            lfo_rate_hz: 5.4, lfo_to_pitch_cents: 10.0,
+            amp_env: core.EnvParams { attack_s: 0.085, decay_s: 0.25, sustain: 0.85, release_s: 0.26, curve: 1.2 },
+        }
+    } else if i == 37 {
+        // Production 37: FerryHorn (warm orchestral French horn)
+        return Patch {
+            name: "FerryHorn", engine: EngineKind.BowedEnsemble, gain: 0.24,
+            add_tilt: 0.5, add_odd_only: false, noise_mix: 0.02,
+            cutoff_hz: 1150.0, resonance: 0.9, filter_env_amt: 1400.0, vel_to_cutoff: 900.0,
+            lfo_rate_hz: 4.2, lfo_to_pitch_cents: 5.0,
+            amp_env: core.EnvParams { attack_s: 0.14, decay_s: 0.4, sustain: 0.82, release_s: 0.42, curve: 1.3 },
+            mod_env: core.EnvParams { attack_s: 0.16, decay_s: 0.6, sustain: 0.5, release_s: 0.35, curve: 1.4 },
+        }
+    } else if i == 38 {
+        // Production 38: FerryTimpani (orchestral kettle drum)
+        return Patch { name: "FerryTimpani", engine: EngineKind.Drum, gain: 0.38, drum_kind: 6, drum_tone: 0.35, drum_decay: 0.55 }
+    } else if i == 39 {
+        // Production 39: SunshowerKeys (bright soulful Rhodes with velocity bell tines)
+        return Patch {
+            name: "SunshowerKeys", engine: EngineKind.Fm4Op, gain: 0.25,
+            fm_algo: 2, fm_ratios: [1.0, 2.002, 7.0, 3.0], fm_levels: [1.0, 1.35, 0.42, 0.28],
+            fm_decays: [1.0, 6.5, 11.0, 8.5], fm_feedback: 0.06,
+            amp_env: core.EnvParams { attack_s: 0.003, decay_s: 1.6, sustain: 0.22, release_s: 0.38, curve: 1.7 },
+        }
+    } else if i == 40 {
+        // Production 40: SunshowerMallet (woody struck liquid DnB lead)
+        return Patch {
+            name: "SunshowerMallet", engine: EngineKind.Modal, gain: 0.28,
+            modal_spread: 0.96, modal_decay_s: 0.62,
+            amp_env: core.EnvParams { attack_s: 0.001, decay_s: 0.95, sustain: 0.0, release_s: 0.28, curve: 1.7 },
+        }
+    } else if i == 41 {
+        // Production 41: StarlightSuper (7-voice stereo unison supersaw anthem synth)
+        return Patch {
+            name: "StarlightSuper", engine: EngineKind.Supersaw, gain: 0.24,
+            osc2_detune_cents: 12.0, sub_mix: 0.22,
+            cutoff_hz: 2200.0, resonance: 1.15, filter_env_amt: 3400.0, vel_to_cutoff: 1200.0,
+            amp_env: core.EnvParams { attack_s: 0.012, decay_s: 0.35, sustain: 0.78, release_s: 0.32, curve: 1.4 },
+            mod_env: core.EnvParams { attack_s: 0.015, decay_s: 0.45, sustain: 0.42, release_s: 0.28, curve: 1.5 },
+        }
+    } else if i == 42 {
+        // Cyberpunk 42: CyberSawBass (Polarity-style thick dark mono saw+sub bass -> LP2 -> diode clip!)
+        return Patch {
+            name: "CyberSawBass", engine: EngineKind.Subtractive, play_mode: PlayMode.Mono, glide_s: 0.025, gain: 0.42,
+            osc1: core.OscShape.Saw, osc2: core.OscShape.Square, osc2_semi: 0.0, osc2_detune_cents: 5.0, osc2_mix: 0.28, sub_mix: 0.55,
+            filter_mode: core.FilterMode.Lowpass, cutoff_hz: 260.0, resonance: 1.75, filter_env_amt: 1350.0, vel_to_cutoff: 450.0,
+            amp_env: core.EnvParams { attack_s: 0.002, decay_s: 0.22, sustain: 0.72, release_s: 0.07, curve: 1.8 },
+            mod_env: core.EnvParams { attack_s: 0.001, decay_s: 0.13, sustain: 0.12, release_s: 0.05, curve: 2.5 },
+        }
+    } else if i == 43 {
+        // Cyberpunk 43: CyberReese (massive subterranean detuned Reese bass with dark menacing movement)
+        return Patch {
+            name: "CyberReese", engine: EngineKind.Supersaw, play_mode: PlayMode.Legato, glide_s: 0.085, gain: 0.36,
+            osc2_detune_cents: 18.0, sub_mix: 0.60,
+            cutoff_hz: 280.0, resonance: 1.45, filter_env_amt: 650.0, vel_to_cutoff: 300.0,
+            lfo_rate_hz: 0.55, lfo_to_cutoff: 160.0,
+            amp_env: core.EnvParams { attack_s: 0.04, decay_s: 0.6, sustain: 0.90, release_s: 0.35, curve: 1.3 },
+            mod_env: core.EnvParams { attack_s: 0.06, decay_s: 0.8, sustain: 0.30, release_s: 0.3, curve: 1.5 },
+        }
+    } else if i == 44 {
+        // Cyberpunk 44: CyberAcid303 (screaming resonant 4-pole ladder TB-303 with legato slides!)
+        return Patch {
+            name: "CyberAcid303", engine: EngineKind.Subtractive, play_mode: PlayMode.Legato, glide_s: 0.06, gain: 0.32,
+            osc1: core.OscShape.Saw, osc2: core.OscShape.Square, osc2_mix: 0.12,
+            filter_mode: core.FilterMode.LadderLP, cutoff_hz: 260.0, resonance: 3.35, filter_env_amt: 4400.0, vel_to_cutoff: 1200.0,
+            amp_env: core.EnvParams { attack_s: 0.002, decay_s: 0.20, sustain: 0.42, release_s: 0.06, curve: 2.2 },
+            mod_env: core.EnvParams { attack_s: 0.001, decay_s: 0.15, sustain: 0.04, release_s: 0.05, curve: 2.8 },
+        }
+    } else if i == 45 {
+        // Cyberpunk 45: CyberHoover (classic dark-techno detuned PWM rave stab)
+        return Patch {
+            name: "CyberHoover", engine: EngineKind.Subtractive, gain: 0.26,
+            osc1: core.OscShape.Pulse, osc2: core.OscShape.Saw, osc2_semi: 12.0, osc2_detune_cents: 18.0, osc2_mix: 0.48, pw: 0.28,
+            filter_mode: core.FilterMode.Lowpass, cutoff_hz: 1650.0, resonance: 1.4, filter_env_amt: 2800.0,
+            lfo_rate_hz: 6.2, lfo_to_pitch_cents: 16.0, lfo_to_morph: 0.55,
+            amp_env: core.EnvParams { attack_s: 0.018, decay_s: 0.45, sustain: 0.72, release_s: 0.28, curve: 1.4 },
+        }
+    } else if i == 46 {
+        // Cyberpunk 46: CyberLead (searing distorted darksynth / cyberpunk lead)
+        return Patch {
+            name: "CyberLead", engine: EngineKind.PhaseDist, play_mode: PlayMode.Legato, glide_s: 0.045, gain: 0.28,
+            osc1: core.OscShape.PdResSaw, osc2: core.OscShape.Saw, osc2_semi: 0.0, osc2_detune_cents: 10.0, osc2_mix: 0.42, pw: 0.78,
+            filter_mode: core.FilterMode.Lowpass, cutoff_hz: 1900.0, resonance: 1.8, filter_env_amt: 3200.0,
+            lfo_rate_hz: 5.4, lfo_to_pitch_cents: 12.0,
+            amp_env: core.EnvParams { attack_s: 0.005, decay_s: 0.30, sustain: 0.76, release_s: 0.22, curve: 1.5 },
+        }
+    } else if i == 47 {
+        // Cyberpunk 47: CyberRumbleKick (heavy industrial warehouse kick with punchy sub tail)
+        return Patch { name: "CyberRumbleKick", engine: EngineKind.Drum, gain: 0.52, drum_kind: 0, drum_tone: 0.48, drum_decay: 0.22 }
+    } else if i == 48 {
+        // Cyberpunk 48: CyberRiser (sweeping filtered noise + harmonic tension riser)
+        return Patch { name: "CyberRiser", engine: EngineKind.Drum, gain: 0.34, drum_kind: 8, drum_tone: 0.85, drum_decay: 1.85 }
+    } else {
+        // Cyberpunk 49: CyberSubDrop (cinematic low-end impact sub-drop)
+        return Patch { name: "CyberSubDrop", engine: EngineKind.Drum, gain: 0.50, drum_kind: 8, drum_tone: 0.25, drum_decay: 0.95 }
+    }
+}
+
+up fn preset_by_name(name: str) -> ?Patch {
+    loop i in 0..PRESET_COUNT {
+        let p = preset_by_index(i)
+        if sstr.eq(p.name, name) { return p }
+    }
+    return null
+}
+
+// -----------------------------------------------------------------------------
+// Data-Driven Patch Serialization (compact key=value text format)
+
+up fn engine_kind_name(k: EngineKind) -> str {
+    return match k {
+        EngineKind.Subtractive => "subtractive",
+        EngineKind.Additive => "additive",
+        EngineKind.Fm4Op => "fm4op",
+        EngineKind.PhaseDist => "phasedist",
+        EngineKind.Wavetable => "wavetable",
+        EngineKind.PluckString => "pluck",
+        EngineKind.Modal => "modal",
+        EngineKind.Sampler => "sampler",
+        EngineKind.Hybrid => "hybrid",
+        EngineKind.Drum => "drum",
+        EngineKind.GrandPiano => "grand_piano",
+        EngineKind.BowedEnsemble => "bowed_ensemble",
+        EngineKind.Supersaw => "supersaw",
+    }
+}
+
+up fn parse_engine_kind(s: str) -> EngineKind {
+    if sstr.eq(s, "additive") { return EngineKind.Additive }
+    if sstr.eq(s, "fm4op") { return EngineKind.Fm4Op }
+    if sstr.eq(s, "phasedist") { return EngineKind.PhaseDist }
+    if sstr.eq(s, "wavetable") { return EngineKind.Wavetable }
+    if sstr.eq(s, "pluck") { return EngineKind.PluckString }
+    if sstr.eq(s, "modal") { return EngineKind.Modal }
+    if sstr.eq(s, "sampler") { return EngineKind.Sampler }
+    if sstr.eq(s, "hybrid") { return EngineKind.Hybrid }
+    if sstr.eq(s, "drum") { return EngineKind.Drum }
+    if sstr.eq(s, "grand_piano") { return EngineKind.GrandPiano }
+    if sstr.eq(s, "bowed_ensemble") { return EngineKind.BowedEnsemble }
+    if sstr.eq(s, "supersaw") { return EngineKind.Supersaw }
+    return EngineKind.Subtractive
+}
+
+fn play_mode_name(m_in: PlayMode) -> str {
+    return match m_in {
+        PlayMode.Poly => "poly",
+        PlayMode.Mono => "mono",
+        PlayMode.Legato => "legato",
+    }
+}
+
+fn parse_play_mode(s: str) -> PlayMode {
+    if sstr.eq(s, "mono") { return PlayMode.Mono }
+    if sstr.eq(s, "legato") { return PlayMode.Legato }
+    return PlayMode.Poly
+}
+
+fn osc_shape_name(s: core.OscShape) -> str {
+    return match s {
+        core.OscShape.Sine => "sine",
+        core.OscShape.Saw => "saw",
+        core.OscShape.Square => "square",
+        core.OscShape.Pulse => "pulse",
+        core.OscShape.Triangle => "triangle",
+        core.OscShape.PdResSaw => "pd_res_saw",
+        core.OscShape.PdSquare => "pd_square",
+        core.OscShape.PdDoubleSine => "pd_double_sine",
+    }
+}
+
+fn parse_osc_shape(s: str) -> core.OscShape {
+    if sstr.eq(s, "sine") { return core.OscShape.Sine }
+    if sstr.eq(s, "square") { return core.OscShape.Square }
+    if sstr.eq(s, "pulse") { return core.OscShape.Pulse }
+    if sstr.eq(s, "triangle") { return core.OscShape.Triangle }
+    if sstr.eq(s, "pd_res_saw") { return core.OscShape.PdResSaw }
+    if sstr.eq(s, "pd_square") { return core.OscShape.PdSquare }
+    if sstr.eq(s, "pd_double_sine") { return core.OscShape.PdDoubleSine }
+    return core.OscShape.Saw
+}
+
+fn filter_mode_name(fm: core.FilterMode) -> str {
+    return match fm {
+        core.FilterMode.Lowpass => "lp",
+        core.FilterMode.Highpass => "hp",
+        core.FilterMode.Bandpass => "bp",
+        core.FilterMode.Notch => "notch",
+        core.FilterMode.Peak => "peak",
+        core.FilterMode.LadderLP => "ladder_lp",
+    }
+}
+
+fn parse_filter_mode(s: str) -> core.FilterMode {
+    if sstr.eq(s, "hp") { return core.FilterMode.Highpass }
+    if sstr.eq(s, "bp") { return core.FilterMode.Bandpass }
+    if sstr.eq(s, "notch") { return core.FilterMode.Notch }
+    if sstr.eq(s, "peak") { return core.FilterMode.Peak }
+    if sstr.eq(s, "ladder_lp") { return core.FilterMode.LadderLP }
+    return core.FilterMode.Lowpass
+}
+
+fn lfo_shape_name(ls: core.LfoShape) -> str {
+    return match ls {
+        core.LfoShape.Sine => "sine",
+        core.LfoShape.Triangle => "triangle",
+        core.LfoShape.Saw => "saw",
+        core.LfoShape.Square => "square",
+        core.LfoShape.SampleHold => "sh",
+        core.LfoShape.SmoothRand => "smooth_rand",
+    }
+}
+
+fn parse_lfo_shape(s: str) -> core.LfoShape {
+    if sstr.eq(s, "triangle") { return core.LfoShape.Triangle }
+    if sstr.eq(s, "saw") { return core.LfoShape.Saw }
+    if sstr.eq(s, "square") { return core.LfoShape.Square }
+    if sstr.eq(s, "sh") { return core.LfoShape.SampleHold }
+    if sstr.eq(s, "smooth_rand") { return core.LfoShape.SmoothRand }
+    return core.LfoShape.Sine
+}
+
+fn parse_i64_simple(s: str, fallback: i64) -> i64 {
+    if s.len == 0 { return fallback }
+    var i: i64 = 0
+    var neg = false
+    if s[0] == 45 { neg = true; i = 1 }
+    var v: i64 = 0
+    var digits: i64 = 0
+    loop i < s.len {
+        let c = s[i]
+        if c >= 48 && c <= 57 {
+            v = v * 10 + ((c - 48) as i64)
+            digits += 1
+        } else {
+            break
+        }
+        i += 1
+    }
+    if digits == 0 { return fallback }
+    return if neg { -v } else { v }
+}
+
+up fn Patch.to_text(self: *Patch, alloc: mem.Allocator) -> str {
+    let a = fmt.format(alloc,
+        "SPATCH=2\npatch={}\nengine={}\nplay_mode={}\nglide={}\ngain={}\npan={}\nvel_curve={}\nkey_track={}\nchoke_group={}\nosc1={}\nosc2={}\nosc2_semi={}\nosc2_detune={}\nosc2_mix={}\nsub_mix={}\nnoise_mix={}\npw={}\n",
+        self.name, engine_kind_name(self.engine), play_mode_name(self.play_mode), self.glide_s, self.gain, self.pan,
+        self.vel_curve, self.key_track, self.choke_group, osc_shape_name(self.osc1), osc_shape_name(self.osc2),
+        self.osc2_semi, self.osc2_detune_cents, self.osc2_mix, self.sub_mix, self.noise_mix, self.pw)
+    defer alloc.free(a.ptr, a.len as u64, 8)
+    let b = fmt.format(alloc,
+        "filter_mode={}\ncutoff={}\nresonance={}\nfilter_env_amt={}\nvel_to_cutoff={}\nattack={}\ndecay={}\nsustain={}\nrelease={}\namp_curve={}\nmod_attack={}\nmod_decay={}\nmod_sustain={}\nmod_release={}\nmod_curve={}\n",
+        filter_mode_name(self.filter_mode), self.cutoff_hz, self.resonance, self.filter_env_amt, self.vel_to_cutoff,
+        self.amp_env.attack_s, self.amp_env.decay_s, self.amp_env.sustain, self.amp_env.release_s, self.amp_env.curve,
+        self.mod_env.attack_s, self.mod_env.decay_s, self.mod_env.sustain, self.mod_env.release_s, self.mod_env.curve)
+    defer alloc.free(b.ptr, b.len as u64, 8)
+    let c = fmt.format(alloc,
+        "lfo_shape={}\nlfo_rate={}\nlfo_pitch={}\nlfo_cutoff={}\nlfo_morph={}\nfm_algo={}\nfm_r0={}\nfm_r1={}\nfm_r2={}\nfm_r3={}\nfm_l0={}\nfm_l1={}\nfm_l2={}\nfm_l3={}\nfm_d0={}\nfm_d1={}\nfm_d2={}\nfm_d3={}\nfm_fb={}\n",
+        lfo_shape_name(self.lfo_shape), self.lfo_rate_hz, self.lfo_to_pitch_cents, self.lfo_to_cutoff, self.lfo_to_morph,
+        self.fm_algo, self.fm_ratios[0], self.fm_ratios[1], self.fm_ratios[2], self.fm_ratios[3],
+        self.fm_levels[0], self.fm_levels[1], self.fm_levels[2], self.fm_levels[3],
+        self.fm_decays[0], self.fm_decays[1], self.fm_decays[2], self.fm_decays[3], self.fm_feedback)
+    defer alloc.free(c.ptr, c.len as u64, 8)
+    let d = fmt.format(alloc,
+        "add_tilt={}\nadd_odd={}\nadd_inharm={}\nadd_decay={}\npluck_damp={}\npluck_bright={}\npluck_pick={}\nmodal_spread={}\nmodal_decay={}\nwt_morph={}\nwt_env_morph={}\ndrum_kind={}\ndrum_tone={}\ndrum_decay={}\n",
+        self.add_tilt, if self.add_odd_only { 1 } else { 0 }, self.add_inharm, self.add_decay_slope,
+        self.pluck_damp, self.pluck_bright, self.pluck_pick, self.modal_spread, self.modal_decay_s,
+        self.wt_morph, self.wt_env_morph, self.drum_kind, self.drum_tone, self.drum_decay)
+    defer alloc.free(d.ptr, d.len as u64, 8)
+    return fmt.format(alloc, "{}{}{}{}", a, b, c, d)
+}
+
+fn parse_f64_simple(s: str, fallback: f64) -> f64 {
+    if s.len == 0 { return fallback }
+    var i: i64 = 0
+    var neg = false
+    if s[0] == 45 { neg = true; i = 1 }
+    var val = 0.0
+    var frac = 0.0
+    var div = 1.0
+    var in_frac = false
+    var digits: i64 = 0
+    loop i < s.len {
+        let c = s[i]
+        if c == 46 {
+            in_frac = true
+        } else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if !in_frac {
+                val = val * 10.0 + d
+            } else {
+                div *= 10.0
+                frac += d / div
+            }
+            digits += 1
+        } else {
+            break
+        }
+        i += 1
+    }
+    if digits == 0 { return fallback }
+    let r = val + frac
+    return if neg { -r } else { r }
+}
+
+/// Parse a patch from `key=value` lines (full lossless SPATCH=2 + legacy v1).
+up fn Patch.from_text(text: str) -> Patch {
+    var p = Patch {}
+    var start: i64 = 0
+    loop start < text.len {
+        var end = start
+        loop end < text.len && text[end] != 10 { end += 1 }
+        var line_end = end
+        if line_end > start && text[line_end - 1] == 13 { line_end -= 1 }
+        var eq: i64 = -1
+        loop j in start..line_end {
+            if text[j] == 61 { eq = j; break }
+        }
+        if eq > start {
+            let k = text[start..eq]
+            let v = text[(eq + 1)..line_end]
+            if sstr.eq(k, "patch") {
+                let maybe = preset_by_name(v)
+                if maybe != null { p = maybe }
+                p.name = v
+            } else if sstr.eq(k, "engine") {
+                p.engine = parse_engine_kind(v)
+            } else if sstr.eq(k, "play_mode") {
+                p.play_mode = parse_play_mode(v)
+            } else if sstr.eq(k, "glide") {
+                p.glide_s = parse_f64_simple(v, p.glide_s)
+            } else if sstr.eq(k, "gain") {
+                p.gain = parse_f64_simple(v, p.gain)
+            } else if sstr.eq(k, "pan") {
+                p.pan = parse_f64_simple(v, p.pan)
+            } else if sstr.eq(k, "vel_curve") {
+                p.vel_curve = parse_f64_simple(v, p.vel_curve)
+            } else if sstr.eq(k, "key_track") {
+                p.key_track = parse_f64_simple(v, p.key_track)
+            } else if sstr.eq(k, "choke_group") {
+                p.choke_group = parse_i64_simple(v, p.choke_group)
+            } else if sstr.eq(k, "osc1") {
+                p.osc1 = parse_osc_shape(v)
+            } else if sstr.eq(k, "osc2") {
+                p.osc2 = parse_osc_shape(v)
+            } else if sstr.eq(k, "osc2_semi") {
+                p.osc2_semi = parse_f64_simple(v, p.osc2_semi)
+            } else if sstr.eq(k, "osc2_detune") {
+                p.osc2_detune_cents = parse_f64_simple(v, p.osc2_detune_cents)
+            } else if sstr.eq(k, "osc2_mix") {
+                p.osc2_mix = parse_f64_simple(v, p.osc2_mix)
+            } else if sstr.eq(k, "sub_mix") {
+                p.sub_mix = parse_f64_simple(v, p.sub_mix)
+            } else if sstr.eq(k, "noise_mix") {
+                p.noise_mix = parse_f64_simple(v, p.noise_mix)
+            } else if sstr.eq(k, "pw") {
+                p.pw = parse_f64_simple(v, p.pw)
+            } else if sstr.eq(k, "filter_mode") {
+                p.filter_mode = parse_filter_mode(v)
+            } else if sstr.eq(k, "cutoff") {
+                p.cutoff_hz = parse_f64_simple(v, p.cutoff_hz)
+            } else if sstr.eq(k, "resonance") {
+                p.resonance = parse_f64_simple(v, p.resonance)
+            } else if sstr.eq(k, "filter_env_amt") {
+                p.filter_env_amt = parse_f64_simple(v, p.filter_env_amt)
+            } else if sstr.eq(k, "vel_to_cutoff") {
+                p.vel_to_cutoff = parse_f64_simple(v, p.vel_to_cutoff)
+            } else if sstr.eq(k, "attack") {
+                p.amp_env.attack_s = parse_f64_simple(v, p.amp_env.attack_s)
+            } else if sstr.eq(k, "decay") {
+                p.amp_env.decay_s = parse_f64_simple(v, p.amp_env.decay_s)
+            } else if sstr.eq(k, "sustain") {
+                p.amp_env.sustain = parse_f64_simple(v, p.amp_env.sustain)
+            } else if sstr.eq(k, "release") {
+                p.amp_env.release_s = parse_f64_simple(v, p.amp_env.release_s)
+            } else if sstr.eq(k, "amp_curve") {
+                p.amp_env.curve = parse_f64_simple(v, p.amp_env.curve)
+            } else if sstr.eq(k, "mod_attack") {
+                p.mod_env.attack_s = parse_f64_simple(v, p.mod_env.attack_s)
+            } else if sstr.eq(k, "mod_decay") {
+                p.mod_env.decay_s = parse_f64_simple(v, p.mod_env.decay_s)
+            } else if sstr.eq(k, "mod_sustain") {
+                p.mod_env.sustain = parse_f64_simple(v, p.mod_env.sustain)
+            } else if sstr.eq(k, "mod_release") {
+                p.mod_env.release_s = parse_f64_simple(v, p.mod_env.release_s)
+            } else if sstr.eq(k, "mod_curve") {
+                p.mod_env.curve = parse_f64_simple(v, p.mod_env.curve)
+            } else if sstr.eq(k, "lfo_shape") {
+                p.lfo_shape = parse_lfo_shape(v)
+            } else if sstr.eq(k, "lfo_rate") {
+                p.lfo_rate_hz = parse_f64_simple(v, p.lfo_rate_hz)
+            } else if sstr.eq(k, "lfo_pitch") {
+                p.lfo_to_pitch_cents = parse_f64_simple(v, p.lfo_to_pitch_cents)
+            } else if sstr.eq(k, "lfo_cutoff") {
+                p.lfo_to_cutoff = parse_f64_simple(v, p.lfo_to_cutoff)
+            } else if sstr.eq(k, "lfo_morph") {
+                p.lfo_to_morph = parse_f64_simple(v, p.lfo_to_morph)
+            } else if sstr.eq(k, "fm_algo") {
+                p.fm_algo = parse_i64_simple(v, p.fm_algo)
+            } else if sstr.eq(k, "fm_r0") {
+                p.fm_ratios[0] = parse_f64_simple(v, p.fm_ratios[0])
+            } else if sstr.eq(k, "fm_r1") {
+                p.fm_ratios[1] = parse_f64_simple(v, p.fm_ratios[1])
+            } else if sstr.eq(k, "fm_r2") {
+                p.fm_ratios[2] = parse_f64_simple(v, p.fm_ratios[2])
+            } else if sstr.eq(k, "fm_r3") {
+                p.fm_ratios[3] = parse_f64_simple(v, p.fm_ratios[3])
+            } else if sstr.eq(k, "fm_l0") {
+                p.fm_levels[0] = parse_f64_simple(v, p.fm_levels[0])
+            } else if sstr.eq(k, "fm_l1") {
+                p.fm_levels[1] = parse_f64_simple(v, p.fm_levels[1])
+            } else if sstr.eq(k, "fm_l2") {
+                p.fm_levels[2] = parse_f64_simple(v, p.fm_levels[2])
+            } else if sstr.eq(k, "fm_l3") {
+                p.fm_levels[3] = parse_f64_simple(v, p.fm_levels[3])
+            } else if sstr.eq(k, "fm_d0") {
+                p.fm_decays[0] = parse_f64_simple(v, p.fm_decays[0])
+            } else if sstr.eq(k, "fm_d1") {
+                p.fm_decays[1] = parse_f64_simple(v, p.fm_decays[1])
+            } else if sstr.eq(k, "fm_d2") {
+                p.fm_decays[2] = parse_f64_simple(v, p.fm_decays[2])
+            } else if sstr.eq(k, "fm_d3") {
+                p.fm_decays[3] = parse_f64_simple(v, p.fm_decays[3])
+            } else if sstr.eq(k, "fm_fb") {
+                p.fm_feedback = parse_f64_simple(v, p.fm_feedback)
+            } else if sstr.eq(k, "add_tilt") {
+                p.add_tilt = parse_f64_simple(v, p.add_tilt)
+            } else if sstr.eq(k, "add_odd") {
+                p.add_odd_only = parse_i64_simple(v, 0) != 0
+            } else if sstr.eq(k, "add_inharm") {
+                p.add_inharm = parse_f64_simple(v, p.add_inharm)
+            } else if sstr.eq(k, "add_decay") {
+                p.add_decay_slope = parse_f64_simple(v, p.add_decay_slope)
+            } else if sstr.eq(k, "pluck_damp") {
+                p.pluck_damp = parse_f64_simple(v, p.pluck_damp)
+            } else if sstr.eq(k, "pluck_bright") {
+                p.pluck_bright = parse_f64_simple(v, p.pluck_bright)
+            } else if sstr.eq(k, "pluck_pick") {
+                p.pluck_pick = parse_f64_simple(v, p.pluck_pick)
+            } else if sstr.eq(k, "modal_spread") {
+                p.modal_spread = parse_f64_simple(v, p.modal_spread)
+            } else if sstr.eq(k, "modal_decay") {
+                p.modal_decay_s = parse_f64_simple(v, p.modal_decay_s)
+            } else if sstr.eq(k, "wt_morph") {
+                p.wt_morph = parse_f64_simple(v, p.wt_morph)
+            } else if sstr.eq(k, "wt_env_morph") {
+                p.wt_env_morph = parse_f64_simple(v, p.wt_env_morph)
+            } else if sstr.eq(k, "drum_kind") {
+                p.drum_kind = parse_i64_simple(v, p.drum_kind)
+            } else if sstr.eq(k, "drum_tone") {
+                p.drum_tone = parse_f64_simple(v, p.drum_tone)
+            } else if sstr.eq(k, "drum_decay") {
+                p.drum_decay = parse_f64_simple(v, p.drum_decay)
+            }
+        }
+        start = end + 1
+    }
+    return p
+}
+
+// -----------------------------------------------------------------------------
+// PolySynth (up to 64 pre-allocated voices, zero render-time heap allocations)
+
+up let MAX_VOICES: i64 = 64
+
+up type PolySynth = {
+    sr: i64 = 48000,
+    ch: i64 = 2,
+    max_voices: i64 = 32,
+    voices: ?*Voice = null,
+    active_patch: Patch = Patch {},
+    tuning: core.Tuning = core.Tuning {},
+    pitch_bend_semi: f64 = 0.0,
+    pitch_bend_range: f64 = 2.0,
+    mod_wheel: f64 = 0.0,
+    sustain_down: bool = false,
+    master_gain: f64 = 1.0,
+    fx_enabled: bool = true,
+    rack: fx.FxRack,
+    wt_a: core.WaveFrame,
+    wt_b: core.WaveFrame,
+    sample_bank: ?*sampler.SampleBank = null,
+    cmd_ring: core.CmdRing,
+    pending_cmds: [256]core.SynthCmd = [core.SynthCmd {}; 256],
+    pending_count: i64 = 0,
+    note_counter: u64 = 1,
+    active_voice_count: i64 = 0,
+    stolen_count: i64 = 0,
+    // Lock-free callback telemetry for UI oscilloscope & peak meters
+    meter_peak_l: f32 = 0.0,
+    meter_peak_r: f32 = 0.0,
+    scope_buf: [512]f32 = [0.0; 512],
+    scope_wr: i64 = 0,
+    total_len: i64 = -1,
+    alloc: mem.Allocator,
+}
+
+up fn PolySynth.init(alloc: mem.Allocator, sample_rate: i64, max_voices: i64) -> PolySynth {
+    var mv = max_voices
+    if mv < 1 { mv = 1 }
+    if mv > MAX_VOICES { mv = MAX_VOICES }
+    let vbuf = mem.alloc_array[Voice](alloc, mv)
+    loop i in 0..mv { vbuf[i] = Voice {} }
+
+    // Build two rich band-limited wavetable frames (warm mellow <-> bright harmonic)
+    var wta = core.WaveFrame.init(alloc)
+    var wtb = core.WaveFrame.init(alloc)
+    let amps_a = [1.0, 0.25, 0.10, 0.04, 0.02, 0.01]
+    let amps_b = [0.85, 0.52, 0.38, 0.25, 0.20, 0.14, 0.11, 0.08, 0.06, 0.05, 0.04, 0.03]
+    let ph0 = [0.0; 12]
+    wta.build_harmonics(amps_a[0..6], ph0[0..6])
+    wtb.build_harmonics(amps_b[0..12], ph0[0..12])
+
+    return PolySynth {
+        sr: sample_rate,
+        ch: 2,
+        max_voices: mv,
+        voices: vbuf,
+        active_patch: preset_by_index(0),
+        tuning: core.Tuning.equal(12, 440.0),
+        rack: fx.FxRack.init(alloc, sample_rate),
+        wt_a: wta,
+        wt_b: wtb,
+        cmd_ring: core.CmdRing.init(alloc),
+        alloc: alloc,
+    }
+}
+
+up fn PolySynth.free(self: *PolySynth) {
+    let v = self.voices
+    if v != null {
+        mem.free_array[Voice](self.alloc, v, self.max_voices)
+        self.voices = null
+    }
+    self.rack.free()
+    self.wt_a.free()
+    self.wt_b.free()
+    self.cmd_ring.free()
+}
+
+up fn PolySynth.reset(self: *PolySynth) {
+    let v = self.voices
+    if v != null {
+        loop i in 0..self.max_voices { v[i].active = false }
+    }
+    self.rack.clear()
+    self.sustain_down = false
+    self.pitch_bend_semi = 0.0
+    self.mod_wheel = 0.0
+    self.active_voice_count = 0
+}
+
+up fn PolySynth.note_on_id(self: *PolySynth, patch: Patch, track_id: i64, note_id: i64, note: i64, vel: f64, pan: f64) -> i64 {
+    let v = self.voices
+    if v == null { return 0 }
+    let hz = self.tuning.hz(note)
+    let sr_f = self.sr as f64
+
+    // Choke group enforcement (scoped to same track or global choke)
+    if patch.choke_group > 0 {
+        loop i in 0..self.max_voices {
+            if v[i].active && v[i].patch.choke_group == patch.choke_group && v[i].track_id == track_id {
+                v[i].stolen_fade = 1.0
+                v[i].stolen_step = 1.0 / (0.004 * sr_f)
+            }
+        }
+    }
+
+    // Mono / Legato reuse (strictly scoped by track_id so independent tracks never hijack each other!)
+    if patch.play_mode == PlayMode.Mono || patch.play_mode == PlayMode.Legato {
+        loop i in 0..self.max_voices {
+            if v[i].active && !v[i].releasing && v[i].track_id == track_id && v[i].patch.play_mode == patch.play_mode {
+                let leg = patch.play_mode == PlayMode.Legato
+                self.note_counter += 1
+                let nid = if note_id > 0 { note_id } else { self.note_counter as i64 }
+                v[i].track_id = track_id
+                v[i].note_id = nid
+                v[i].generation = self.note_counter
+                v[i].trigger(patch, note, hz, vel, pan, sr_f, self.note_counter *% 0x9E3779B97F4A7C15, self.sample_bank, leg)
+                return nid
+            }
+        }
+    }
+
+    // Find free slot, else steal oldest releasing or oldest active voice with de-click
+    var slot: i64 = -1
+    loop i in 0..self.max_voices {
+        if !v[i].active { slot = i; break }
+    }
+    if slot < 0 {
+        var best_age: i64 = -1
+        var best_rel = false
+        loop i in 0..self.max_voices {
+            let is_rel = v[i].releasing
+            if (is_rel && !best_rel) || (is_rel == best_rel && v[i].age > best_age) {
+                best_rel = is_rel
+                best_age = v[i].age
+                slot = i
+            }
+        }
+        self.stolen_count += 1
+    }
+    self.note_counter += 1
+    let nid = if note_id > 0 { note_id } else { self.note_counter as i64 }
+    let was_active = v[slot].active
+    v[slot].track_id = track_id
+    v[slot].note_id = nid
+    v[slot].generation = self.note_counter
+    v[slot].trigger(patch, note, hz, vel, pan, sr_f, self.note_counter *% 0x9E3779B97F4A7C15, self.sample_bank, false)
+    if !was_active { self.active_voice_count += 1 }
+    return nid
+}
+
+up fn PolySynth.note_on_patch(self: *PolySynth, patch: Patch, note: i64, vel: f64, pan: f64) {
+    let _ = self.note_on_id(patch, 0, 0, note, vel, pan)
+}
+
+up fn PolySynth.note_on(self: *PolySynth, note: i64, vel: f64, pan: f64) {
+    let _ = self.note_on_id(self.active_patch, 0, 0, note, vel, pan)
+}
+
+/// Release ONLY the specific note instance matching `note_id` (prevents cross-track unison choking!).
+up fn PolySynth.note_off_id(self: *PolySynth, note_id: i64) {
+    let v = self.voices
+    if v == null || note_id <= 0 { return }
+    loop i in 0..self.max_voices {
+        if v[i].active && !v[i].releasing && v[i].note_id == note_id {
+            if self.sustain_down {
+                v[i].sustained = true
+            } else {
+                v[i].releasing = true
+                v[i].amp_env.release(v[i].patch.amp_env)
+                v[i].mod_env.release(v[i].patch.mod_env)
+            }
+        }
+    }
+}
+
+up fn PolySynth.note_off(self: *PolySynth, note: i64) {
+    let v = self.voices
+    if v == null { return }
+    loop i in 0..self.max_voices {
+        if v[i].active && !v[i].releasing && v[i].note == note {
+            if self.sustain_down {
+                v[i].sustained = true
+            } else {
+                v[i].releasing = true
+                v[i].amp_env.release(v[i].patch.amp_env)
+                v[i].mod_env.release(v[i].patch.mod_env)
+            }
+        }
+    }
+}
+
+up fn PolySynth.set_sustain(self: *PolySynth, down: bool) {
+    self.sustain_down = down
+    if !down {
+        let v = self.voices
+        if v == null { return }
+        loop i in 0..self.max_voices {
+            if v[i].active && v[i].sustained {
+                v[i].sustained = false
+                v[i].releasing = true
+                v[i].amp_env.release(v[i].patch.amp_env)
+                v[i].mod_env.release(v[i].patch.mod_env)
+            }
+        }
+    }
+}
+
+up fn PolySynth.all_notes_off(self: *PolySynth) {
+    let v = self.voices
+    if v == null { return }
+    loop i in 0..self.max_voices {
+        if v[i].active {
+            v[i].sustained = false
+            v[i].releasing = true
+            v[i].amp_env.release(v[i].patch.amp_env)
+            v[i].mod_env.release(v[i].patch.mod_env)
+        }
+    }
+}
+
+fn PolySynth.apply_cmd(self: *PolySynth, cmd: core.SynthCmd) {
+    if cmd.kind == core.CmdKind.NoteOn {
+        let _ = self.note_on_id(self.active_patch, cmd.channel, cmd.b, cmd.a, cmd.x, cmd.y)
+    } else if cmd.kind == core.CmdKind.NoteOff {
+        if cmd.b > 0 {
+            self.note_off_id(cmd.b)
+        } else {
+            self.note_off(cmd.a)
+        }
+    } else if cmd.kind == core.CmdKind.AllNotesOff {
+        self.all_notes_off()
+    } else if cmd.kind == core.CmdKind.Sustain {
+        self.set_sustain(cmd.a != 0)
+    } else if cmd.kind == core.CmdKind.PitchBend {
+        self.pitch_bend_semi = core.clamp(cmd.x, -1.0, 1.0) * self.pitch_bend_range
+    } else if cmd.kind == core.CmdKind.SetPatch {
+        self.active_patch = preset_by_index(cmd.a)
+    } else if cmd.kind == core.CmdKind.SetParam {
+        if cmd.a == 0 {
+            self.mod_wheel = core.clamp(cmd.x, 0.0, 1.0)
+        } else if cmd.a == 1 {
+            self.master_gain = core.clamp(cmd.x, 0.0, 4.0)
+        } else if cmd.a == 2 {
+            self.active_patch.cutoff_hz = core.clamp(cmd.x, 40.0, 18000.0)
+        } else if cmd.a == 3 {
+            self.rack.reverb.mix = core.clamp(cmd.x, 0.0, 1.0)
+        } else if cmd.a == 4 {
+            self.rack.delay.mix = core.clamp(cmd.x, 0.0, 1.0)
+        }
+    } else if cmd.kind == core.CmdKind.Reset {
+        self.reset()
+    }
+}
+
+fn PolySynth.pull_commands(self: *PolySynth, cur_frame: i64) {
+    var cmd = core.SynthCmd {}
+    var budget: i64 = 512
+    loop budget > 0 && self.cmd_ring.pop(&cmd) {
+        budget -= 1
+        if cmd.frame_offset <= cur_frame {
+            self.apply_cmd(cmd)
+        } else if self.pending_count < 256 {
+            self.pending_cmds[self.pending_count] = cmd
+            self.pending_count += 1
+        }
+    }
+}
+
+fn PolySynth.dispatch_due_pending(self: *PolySynth, cur_frame: i64) {
+    if self.pending_count == 0 { return }
+    var write: i64 = 0
+    loop i in 0..self.pending_count {
+        let cmd = self.pending_cmds[i]
+        if cmd.frame_offset <= cur_frame {
+            self.apply_cmd(cmd)
+        } else {
+            self.pending_cmds[write] = cmd
+            write += 1
+        }
+    }
+    self.pending_count = write
+}
+
+// `source.Renderer` implementation for direct `kit.audio.engine` playback!
+
+up fn PolySynth.channels(self: *PolySynth) -> i64 { return self.ch }
+up fn PolySynth.sample_rate(self: *PolySynth) -> i64 { return self.sr }
+up fn PolySynth.total_frames(self: *PolySynth) -> i64 { return self.total_len }
+
+up fn PolySynth.reset_to(self: *PolySynth, frame: i64) -> void ! acore.AudioErr {
+    if frame != 0 { return err(acore.AudioErr.NotImplemented) }
+    self.pending_count = 0
+    self.reset()
+    return ok()
+}
+
+up fn PolySynth.render_frames(self: *PolySynth, out: ?*f32, frames: i64, start_frame: i64) {
+    self.pull_commands(start_frame)
+    let v = self.voices
+    if v == null { return }
+    let sr_f = self.sr as f64
+    var pb_ratio = if self.pitch_bend_semi == 0.0 { 1.0 } else { m.pow_f64(2.0, self.pitch_bend_semi / 12.0) }
+    var blk_pl = 0.0
+    var blk_pr = 0.0
+
+    loop i in 0..frames {
+        let cur_f = start_frame + i
+        if self.pending_count > 0 {
+            self.dispatch_due_pending(cur_f)
+            pb_ratio = if self.pitch_bend_semi == 0.0 { 1.0 } else { m.pow_f64(2.0, self.pitch_bend_semi / 12.0) }
+        }
+        var mix_l = 0.0
+        var mix_r = 0.0
+        var act: i64 = 0
+        loop vi in 0..self.max_voices {
+            if v[vi].active {
+                act += 1
+                let s = v[vi].render_sample(sr_f, pb_ratio, self.mod_wheel, &self.wt_a, &self.wt_b, self.sample_bank)
+                mix_l += s.l
+                mix_r += s.r
+            }
+        }
+        self.active_voice_count = act
+        var st = core.Stereo { l: mix_l * self.master_gain, r: mix_r * self.master_gain }
+        if self.fx_enabled {
+            st = self.rack.process(st, -1.0)
+        }
+        let al = m.abs_f64(st.l)
+        let ar = m.abs_f64(st.r)
+        if al > blk_pl { blk_pl = al }
+        if ar > blk_pr { blk_pr = ar }
+        self.scope_buf[self.scope_wr & 511] = st.l as f32
+        self.scope_wr += 1
+        if out != null {
+            out[i * 2] = st.l as f32
+            out[i * 2 + 1] = st.r as f32
+        }
+    }
+    self.meter_peak_l = blk_pl as f32
+    self.meter_peak_r = blk_pr as f32
+}

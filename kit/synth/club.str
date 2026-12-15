@@ -1,0 +1,631 @@
+//! Offline stereo instruments at 48 kHz. Times are sixteenths at the session BPM.
+//! Session owns its buses. Call free once after rendering.
+use std.mem
+use std.math as m
+use kit.synth.core as dsp
+
+let SR = 48000.0
+up fn s(x: f64) -> f64 {
+    // Parabolic sine with curvature correction. Input in cycles.
+    let u = x + 1024.5
+    let p = u - ((u as i64) as f64) - 0.5
+    let y = 8.0 * p * (1.0 - 2.0 * m.abs_f64(p))
+    return y * (0.775 + 0.225 * m.abs_f64(y))
+}
+
+up fn sat(x: f64) -> f64 {
+    return dsp.soft_clip(x)
+}
+
+fn ramp(x: f64) -> f64 {
+    return dsp.clamp(x, 0.0, 1.0)
+}
+
+fn noise(r: *dsp.NoiseGen) -> f64 {
+    return r.unit() * 2.0 - 1.0
+}
+
+up type Bus = { a: *f32, n: i64 }
+
+up fn bus(n: i64) -> Bus {
+    let a = mem.alloc_array[f32](&mem.heap, n * 2)
+    loop i in 0..(n * 2) { a[i] = 0.0 }
+    return Bus { a: a, n: n }
+}
+
+up fn free_bus(b: Bus) {
+    mem.free_array[f32](&mem.heap, b.a, b.n * 2)
+}
+
+up fn put(b: Bus, i: i64, l: f64, r: f64) {
+    if i < 0 || i >= b.n { return }
+    let buf = b.a
+    buf[2*i] += l as f32
+    buf[2*i+1] += r as f32
+}
+
+
+up type Lead = | Wire | Smoke | Arc
+up type Accent = | Relay | Damped | Piston
+up type Session = {
+    step: f64,
+    lead: Lead = Lead.Wire,
+    accent: Accent = Accent.Piston,
+    muted_pluck: bool = false,
+    halo_gain: f64 = 1.0,
+    drums: Bus, tops: Bus, sub: Bus, growl: Bus, sky: Bus, hook: Bus,
+    air: Bus, tape: Bus, key: *f32,
+}
+
+
+up fn Session.init(frames: i64, bpm: f64, tape_steps: f64) -> Session {
+    let step = 720000.0 / dsp.clamp(bpm,1.0,1000.0)
+    let key = mem.alloc_array[f32](&mem.heap,frames)
+    loop i in 0..frames { key[i] = 0.0 }
+    return Session {
+        step:step, key:key, drums:bus(frames), tops:bus(frames), sub:bus(frames),
+        growl:bus(frames),sky:bus(frames),hook:bus(frames),air:bus(frames),
+        tape:bus(1+((step*m.max_f64(tape_steps,0.0)) as i64))
+    }
+}
+
+up fn Session.free(self: *Session) {
+    mem.free_array[f32](&mem.heap,self.key,self.drums.n)
+    free_bus(self.drums)
+    free_bus(self.tops)
+    free_bus(self.sub)
+    free_bus(self.growl)
+    free_bus(self.sky)
+    free_bus(self.hook)
+    free_bus(self.air)
+    free_bus(self.tape)
+}
+
+up fn frame(a: *Session, pos: f64) -> i64 {
+    return (pos*a.step+0.5) as i64
+}
+
+// A damped state-variable resonator. g is approximately 2*pi*Hz/sr.
+type Pole = { lo: f64 = 0.0, bp: f64 = 0.0 }
+
+fn Pole.tick(self: *Pole, x: f64, g: f64, damp: f64) -> f64 {
+    self.lo += g * self.bp
+    self.bp += g * (x - self.lo - damp * self.bp)
+    return self.bp
+}
+
+// Drums printed from separate transient, shell and noise components.
+up fn kick(a: *Session, pos: f64, v: f64) {
+    let start = frame(a,pos)
+    let key = a.key
+    // Short anticipatory fade, then a curved recovery independent of the
+    // oscillating kick waveform. Overlapping triggers take the deeper cut.
+    loop j in 0..14200 {
+        let i = start + j - 240
+        if i >= 0 && i < a.drums.n {
+            let g = ramp((j as f64)/240.0) * dsp.smoothstep(((14200-j) as f64)/10800.0) * v
+            if g > (key[i] as f64) { key[i] = g as f32 }
+        }
+    }
+    var rand = dsp.NoiseGen.init(349)
+    var p = 0.0
+    var snap = 1.0
+    var punch = 1.0
+    var body = 1.0
+    var lp = 0.0
+    loop i in 0..20400 {
+        let t = (i as f64)/SR
+        p += (46.2 + 88.0*punch + 520.0*snap)/SR
+        let n = noise(&rand)
+        lp += 0.46 * (n - lp)
+        let hit = 1.6*lp*snap + 0.31*s(p*3.0)*punch
+        let x = sat(1.85*body*(s(p)+0.13*s(2.0*p)) + hit)
+        let y = v*0.76*x*ramp(t*4400.0)*dsp.smoothstep((0.42-t)*5.3)
+        put(a.drums, start+i, y, y)
+        punch *= 0.99908
+        snap *= 0.992
+        body *= 0.999872
+    }
+}
+
+// Two slightly offset claps around a pitched membrane. Short reflections
+// are written wide while the shell stays centre.
+up fn snare(a: *Session, pos: f64, v: f64, tune: f64) {
+    let start = frame(a,pos)
+    var rand = dsp.NoiseGen.init((start+791) as u64)
+    var p = 0.0
+    var snap = 1.0
+    var body = 1.0
+    var tail = 1.0
+    var burst = 0.0
+    var band = Pole {}
+    var lp = 0.0
+    var hp = 0.0
+    loop i in 0..20640 {
+        if i == 0 || i == 467 || i == 1014 || i == 1415 { burst = 1.0 }
+        p += tune*(178.0 + 156.0*snap)/SR
+        let n = noise(&rand)
+        lp += 0.61*(n-lp)
+        hp += 0.105*(lp-hp)
+        let hiss = (lp-hp)*0.60 + band.tick(n,0.213,0.54)*0.85
+        let clap = hiss*(0.92*tail + 0.61*burst)
+        let skin = (s(p)+0.40*s(1.49*p)+0.24*s(2.23*p))*body
+        let edge = ramp((i as f64)/40.0)*ramp(((20640-i) as f64)/1600.0)
+        let y = v*edge*0.67*sat(1.55*skin+1.25*clap)
+        put(a.drums,start+i,y,y)
+        put(a.tops,start+i+308,0.36*clap*v,0.0)
+        put(a.tops,start+i+659,0.0,0.36*clap*v)
+        snap *= 0.9979
+        body *= 0.99961
+        burst *= 0.9963
+        tail *= 0.999792
+    }
+}
+
+up fn hat(a: *Session, pos: f64, v: f64, pan: f64, length: f64) {
+    let start = frame(a,pos)
+    var rand = dsp.NoiseGen.init((start+223) as u64)
+    var amp = 1.0
+    var lp = 0.0
+    var smooth = 0.0
+    var bright = Pole {}
+    let fall = m.exp(-1.0/(SR*length))
+    let n = (SR*length*6.0) as i64
+    loop i in 0..n {
+        let t = (i as f64)/SR
+        let x = noise(&rand)
+        smooth += 0.79*(x-smooth)
+        lp += 0.60*(smooth-lp)
+        let wire = s(6131.0*t+0.46*s(3212.0*t)) + s(8427.0*t+0.25*s(3707.0*t))
+        let y = (smooth-lp+0.084*bright.tick(x,0.91,0.43)+0.040*wire)*amp*v*ramp(t*2500.0)
+        put(a.tops,start+i,y*(1.0-pan),y*(1.0+pan))
+        amp *= fall
+    }
+}
+
+// Pneumatic accent. A short intake folds into a descending thump and a
+// burst of escaping air. No sustained resonant modes or pitched contact.
+up fn piston(a: *Session, pos: f64, v: f64, pan: f64) {
+    let start = frame(a,pos)
+    var rng = dsp.NoiseGen.init((start+521) as u64)
+    var body = Pole {}
+    var valve = Pole {}
+    var p = 0.0
+    var snap = 1.0
+    var weight = 1.0
+    var pressure = 1.0
+    loop i in 0..11280 {
+        let n = noise(&rng)
+        let frame = i-1680
+        let air = valve.tick(n,0.12+0.24*pressure,1.05)
+        if frame<0 {
+            let u = (i as f64)/1680.0
+            let inhale = 0.51*v*u*u*air
+            put(a.tops,start+frame,inhale*(1.0+pan),inhale*(1.0-pan))
+            continue
+        }
+        let shell = body.tick(n,0.051+0.042*snap,0.83)
+        p += (92.0+172.0*weight*weight+216.0*snap)/SR
+        let impact = (0.73*s(p)+2.36*shell)*weight
+        let vent = air*(0.91*pressure+1.43*snap)
+        let edge = ramp((frame as f64)/36.0)*ramp(((9600-frame) as f64)/960.0)
+        let y = v*1.24*edge*sat(impact+vent)
+        put(a.tops,start+frame,y*(1.0-pan),y*(1.0+pan))
+        snap *= 0.994
+        weight *= 0.99876
+        pressure *= 0.99953
+    }
+}
+
+// The original circuit breaker and Smoke's damped housing.
+up fn latch(a: *Session, pos: f64, v: f64, pan: f64, pitch: f64) {
+    if a.accent==Accent.Piston {
+        piston(a,pos,v,pan)
+        return
+    }
+    let start = frame(a,pos)
+    var rand = dsp.NoiseGen.init(7021)
+    var ring = 1.0
+    var tick = 1.0
+    let damped = a.accent==Accent.Damped
+    let mode = if damped { pitch*0.56 } else { pitch }
+    let sustain = if damped { 0.99808 } else { 0.99936 }
+    let resonance = if damped { 0.73 } else { 1.0 }
+    loop i in 0..9500 {
+        if i == 1323 { tick = 0.46 }
+        let p = (i as f64)*mode/SR
+        let y = v*0.69*(ring*resonance*(s(p)+0.54*s(2.692*p)+0.34*s(4.32*p))+tick*noise(&rand)*1.63)
+        put(a.tops,start+i,y*(1.0-pan),y*(1.0+pan))
+        tick *= 0.992
+        ring *= sustain
+    }
+}
+
+// A locked fundamental under a separately articulated stereo reed. The
+// FM index and two moving formants trace different vowels on each stroke.
+fn blade(p: f64, dt: f64) -> f64 {
+    let phase = p - ((p as i64) as f64)
+    return phase*2.0-1.0-dsp.poly_blep(phase,dt)
+}
+
+up fn grow(a: *Session, b: Bus, pos: f64, note: i64, length: f64, v: f64, shape: i64, bend: f64) {
+    let start = frame(a,pos)
+    let f = dsp.pitch_to_hz(note as f64)
+    let n = frame(a,length)
+    var p = 0.0
+    var pl = 0.0
+    var pr = 0.0
+    var env = 1.0
+    var vowel = Pole {}
+    var edge = Pole {}
+    var hp = 0.0
+    var side_low = 0.0
+    var lp = 0.0
+    var lp2 = 0.0
+    var grit = Pole {}
+    var fizz = Pole {}
+    var l_cut = 0.0
+    var r_cut = 0.0
+    var rasp_l = 0.0
+    var rasp_r = 0.0
+    var seed = dsp.NoiseGen.init((start+751) as u64)
+    let ratio = if shape == 2 { 3.0 } else { 2.0 }
+    loop i in 0..n {
+        let t = (i as f64)/SR
+        let u = (i as f64)/(n as f64)
+        let slide = dsp.smoothstep((u-0.56)/0.44)
+        let hz = f*(1.0 + bend*slide + 0.024*env*env)
+        p += hz/SR
+        pl += hz*1.985/SR
+        pr += hz*2.016/SR
+        var w = 0.15+0.84*env
+        if shape == 1 { w = 0.10+0.88*dsp.smoothstep(u*1.35) }
+        if shape == 2 { w = 0.53+0.46*s(u*1.60+0.10) }
+        if shape == 3 { w = 0.18+0.13*s(1.3*t) }
+        if shape == 4 { w = 0.51+0.49*s(u*3.0-0.23) }
+        let idx = 0.125 + 0.40*w
+        let modulator = idx*s(p*ratio + 0.061*s(6.0*p))
+        let saw = s(2.0*p + modulator) + 0.54*s(3.0*p-0.14*s(p*2.0))
+        let wide_l = s(pl+0.10*s(pl)+modulator*0.84)
+        let wide_r = s(pr+0.10*s(pr)+modulator*0.84)
+        let x = sat(2.4*(saw + 0.41*(wide_l+wide_r) + 0.34*s(p)))
+        let mouth = vowel.tick(x,0.036+0.089*w,0.26)
+        let bite = edge.tick(x,0.256-0.132*w,0.31)
+        let y = sat(x*0.83 + 1.12*mouth + 0.76*bite + 0.29*s(4.0*p))
+        hp += 0.018*(y-hp)
+        let cut = 0.11+0.52*w
+        lp += cut*(y-hp-lp)
+        lp2 += cut*(lp-lp2)
+        let sd = wide_l-wide_r
+        side_low += 0.023*(sd-side_low)
+        let side = 0.26*(sd-side_low)
+        let amp = v*ramp(t*240.0)*ramp(((n-i) as f64)/710.0)*(0.78+0.22*env)
+        // Fuzz sits above the reed. Slow beating between the two saw
+        // pairs moves the notches without detuning the bottom octave.
+        let step = hz*2.0/SR
+        let buzz_l = blade(pl*1.006,step)+0.67*blade(2.0*pr*1.008+0.36,step*2.0)
+        let buzz_r = blade(pr*0.995,step)+0.67*blade(2.0*pl*0.993+0.36,step*2.0)
+        let grain = noise(&seed)*0.15*(0.4+w)
+        let raw = sat(2.8*(wide_l+wide_r)+1.8*s(3.0*p)+1.5*mouth)
+        let comb = grit.tick(raw+grain,0.13+0.25*w,0.31)
+        let top = fizz.tick(raw+grain,0.46-0.21*w,0.42)
+        let core = 0.39*sat(comb+top)+0.4*raw
+        let wide = 0.28+0.30*w
+        let xl = sat(core*2.0+buzz_l*wide+grain)
+        let xr = sat(core*2.0+buzz_r*wide+grain)
+        l_cut += 0.069*(xl-l_cut)
+        r_cut += 0.069*(xr-r_cut)
+        rasp_l += 0.55*(xl-l_cut-rasp_l)
+        rasp_r += 0.55*(xr-r_cut-rasp_r)
+        let bite_gain = if shape==3 { 0.25 } else { 0.49+0.34*w }
+        put(b,start+i,amp*(lp2+side+bite_gain*rasp_l),amp*(lp2-side+bite_gain*rasp_r))
+        env *= 0.999772
+    }
+}
+
+up fn bass(a: *Session, pos: f64, note: i64, length: f64, v: f64, shape: i64, bend: f64) {
+    let f = dsp.pitch_to_hz(note as f64)
+    let n = frame(a,length)
+    let start = frame(a,pos)
+    var phase = 0.0
+    loop i in 0..n {
+        let u = (i as f64)/(n as f64)
+        phase += f*(1.0+bend*dsp.smoothstep((u-0.56)/0.44))/SR
+        let env = ramp((i as f64)/300.0)*ramp(((n-i) as f64)/960.0)
+        let x = sat(1.30*s(phase)+0.23*s(phase*2.0)+0.10*s(phase*3.0))
+        let y = 0.443*v*env*x
+        put(a.sub,start+i,y,y)
+    }
+    if shape >= 0 { grow(a,a.growl,pos,note,length,v*0.35,shape,bend) }
+}
+
+// Re-cut an actual pitched growl print. Interpolation, reverse transport,
+// edge fades and speed ramps let the fill turn into the next downbeat.
+up fn cut(a: *Session, pos: f64, off: f64, length: f64, speed: f64, end_speed: f64, v: f64) {
+    let start = frame(a,pos)
+    let n = frame(a,length)
+    let src = a.tape.a
+    var read = off*a.step
+    loop i in 0..n {
+        let u = (i as f64)/(n as f64)
+        let j = read as i64
+        if j < 0 || j+1 >= a.tape.n { break }
+        let frac = read - (j as f64)
+        let gain = v*ramp((i as f64)/130.0)*ramp(((n-i) as f64)/380.0)
+        let l = dsp.lerp(src[2*j] as f64,src[2*j+2] as f64,frac)
+        let r = dsp.lerp(src[2*j+1] as f64,src[2*j+3] as f64,frac)
+        put(a.growl,start+i,gain*l,gain*r)
+        read += dsp.lerp(speed,end_speed,u*u)
+    }
+}
+
+// A bowed, slowly opening stereo chord, slightly different tuning and
+// bow speed on either side. Voicings are shared by the plucked ostinato.
+up fn bow(a: *Session, pos: f64, notes: [5]i64, length: f64, vol: f64, attack: f64) {
+    let start = frame(a,pos)
+    let n = frame(a,length)
+    loop j in 0..5 {
+        let f = dsp.pitch_to_hz(notes[j] as f64)
+        let seed = (j as f64)*0.23+pos*0.11
+        var l = 0.0
+        var r = 0.0
+        var p = seed
+        let v = if j == 0 { vol*0.60 } else { vol }
+        loop i in 0..(n+49200) {
+            let t = (i as f64)/SR
+            p += f*(1.0+0.0015*s(t*0.6+seed))/SR
+            let u = (i as f64)/(n as f64)
+            let amp = v*dsp.smoothstep(t/attack)*dsp.smoothstep(((n+49200-i) as f64)/49200.0)
+            let open = 0.036+0.16*ramp(u)+0.020*s(0.37*t+seed)
+            let vl = p*0.994 + 0.19*s(t*0.44+seed)
+            let vr = p*1.005 + 0.18*s(t*0.52-seed)
+            let mid = 0.60*s(p+0.125*s(p))+0.20*s(2.0*p)
+            let left = s(vl-0.15*s(vl))+0.29*s(vl*3.0)+0.19*s(p*4.01)
+            let right = s(vr-0.15*s(vr))+0.29*s(vr*3.0)+0.19*s(p*3.99)
+            l += open*(mid+left-l)
+            r += open*(mid+right-r)
+            put(a.sky,start+i,l*amp,r*amp)
+        }
+    }
+}
+
+// Optional "Smoke" voicing. Both parts still print to the hook bus, so
+// the same notes also feed the original delay and pitched reverse edits.
+fn smoke(a: *Session, pos: f64, note: i64, len: f64, v: f64, glide: f64, pan: f64, pluck: bool) {
+    let start = frame(a,pos)
+    let f = dsp.pitch_to_hz(note as f64)
+    let n = frame(a,len)
+    let rel: i64 = if pluck { 9700 } else { 9400 }
+    var rng = dsp.NoiseGen.init((start+1381) as u64)
+    var p = 0.0
+    var air = Pole {}
+    var throat = Pole {}
+    var focus = Pole {}
+    var lp = 0.0
+    var lp2 = 0.0
+    var transient = 1.0
+    var bend = 1.0
+    var decay = 1.0
+    let long_note = ramp((len-1.9)*0.42)
+    let seed = rng.unit()
+    let fall = if pluck { 0.999855 } else { 0.999925 }
+    loop i in 0..(n+rel) {
+        let t = (i as f64)/SR
+        let release = dsp.smoothstep(((n+rel-i) as f64)/(rel as f64))
+        let late = dsp.smoothstep((t-0.165)*3.8)
+        let vibrato = 0.0042*s(t*5.12+seed)*late
+        let dt = f*(1.0+0.85*glide*bend+vibrato)/SR
+        p += dt
+        let breath = air.tick(noise(&rng),0.33,0.58)
+        if pluck {
+            // Muted octave pair. A short brush of noise replaces the bright
+            // inharmonic strike, then the filter closes ahead of the tail.
+            let body = s(p*0.5-0.075*s(p*0.5))+0.63*s(p+0.063*transient*s(p))
+            let tap = 0.20*s(1.5*p)+0.24*breath
+            let cut = 0.068+0.24*transient
+            lp += cut*(sat(body+transient*tap)-lp)
+            lp2 += cut*(lp-lp2)
+            let y = v*1.12*release*decay*ramp(t*155.0)*lp2
+            put(a.hook,start+i,y*(1.0-pan),y*(1.0+pan))
+        } else {
+            // Late bloom on held notes. Keep the fundamental centred,
+            // with a detuned pair opening out around the dry voice.
+            let bloom = long_note*dsp.smoothstep(t*3.0)
+            let motion = 0.16*s(1.7*t+seed)+0.50*decay+0.31*bloom
+            let spread = 0.14+0.095*bloom
+            let l = blade(p*0.993+0.25,dt*0.993)
+            let r = blade(p*1.008+0.25,dt*1.008)
+            let grain = breath*(0.10+0.33*transient)
+            let osc = s(p+0.062*decay*s(2.0*p))+0.27*s(p*0.5)+0.29*s(2.0*p)
+            let x = osc-0.33*blade(p,dt)-0.16*(l+r)+grain
+            let low = throat.tick(x,0.062+0.052*motion,0.67)
+            let high = focus.tick(x,0.251-0.088*motion,0.50)
+            let raw = sat(0.92*x+0.30*low+0.42*high)
+            let cut = 0.17+0.21*motion+0.11*transient
+            lp += cut*(raw-lp)
+            lp2 += cut*(lp-lp2)
+            let y = v*release*dsp.smoothstep(t*82.0)*(0.78+0.20*decay+0.09*bloom)
+            let side = (l-r)*spread
+            put(a.hook,start+i,y*(lp2*(1.0-pan)+side),y*(lp2*(1.0+pan)-side))
+        }
+        transient *= 0.99913
+        bend *= 0.99932
+        decay *= fall
+    }
+}
+
+// Arc. Restart the upper oscillator on each period of the fundamental.
+// The raised cosine closes both edges so the moving sync ratio can sweep
+// through partials without a hard jump at the reset.
+fn arc_lead(a: *Session, pos: f64, note: i64, len: f64, v: f64, glide: f64, pan: f64) {
+    let start = frame(a,pos)
+    let f = dsp.pitch_to_hz(note as f64)
+    let n = frame(a,len)
+    let rel: i64 = 7152
+    var p = 0.0
+    var pick = 1.0
+    var bend = 1.0
+    var decay = 1.0
+    var mouth = Pole {}
+    var edge = Pole {}
+    var lp = 0.0
+    var lp2 = 0.0
+    let hold = ramp((len-1.7)*0.55)
+    loop i in 0..(n+rel) {
+        let t = (i as f64)/SR
+        let bloom = hold*dsp.smoothstep((t-0.08)*3.3)
+        let vibrato = (0.003+0.005*bloom)*s(5.45*t)*dsp.smoothstep((t-0.12)*4.5)
+        let dt = f*(1.0+glide*bend+vibrato)/SR
+        p += dt
+        let cycle = p-((p as i64) as f64)
+        let sweep = 0.43*decay+0.38*pick+0.32*bloom+0.12*s(2.45*t)
+        let sync = (0.5-0.5*s(cycle+0.25))*s(cycle*(2.28+4.36*sweep))
+        let l = blade(p*0.9935+0.18,dt*0.9935)
+        let r = blade(p*1.0065+0.18,dt*1.0065)
+        let reed = s(p-0.13*s(p))+0.29*s(2.0*p)+0.18*s(3.0*p)
+        let tone = reed+0.84*sync-0.34*blade(p,dt)-0.24*(l+r)
+        let vowel = mouth.tick(tone,0.093+0.073*sweep,0.57)
+        let bite = edge.tick(tone,0.214+0.17*sweep,0.48)
+        let driven = sat(1.17*tone+0.47*vowel+0.56*bite)
+        let cut = 0.37+0.26*sweep
+        lp += cut*(driven-lp)
+        lp2 += cut*(lp-lp2)
+        let mid = lp2+0.18*sync+0.097*s(2.0*p+0.088*s(3.0*p))
+        let side = 0.18*(l-r)+0.095*(s(2.017*p)-s(1.983*p))
+        let env = dsp.smoothstep(t*370.0)*dsp.smoothstep(((n+rel-i) as f64)/(rel as f64))
+        let y = v*env*(0.57+0.17*decay+0.07*bloom)
+        put(a.hook,start+i,y*(mid*(1.0-pan)+side),y*(mid*(1.0+pan)-side))
+        pick *= 0.99928
+        decay *= 0.99986
+        bend *= 0.99923
+    }
+}
+
+// Glass attack and a low, pitched breath. The longer answering phrase
+// opens into a pair of sliding vocal formants and late vibrato.
+up fn sing(a: *Session, pos: f64, note: i64, len: f64, v: f64, glide: f64, pan: f64, glass: bool) {
+    if a.lead==Lead.Arc && !glass {
+        arc_lead(a,pos,note,len,v,glide,pan)
+        return
+    }
+    if (glass && a.muted_pluck) || (!glass && a.lead==Lead.Smoke) {
+        smoke(a,pos,note,len,v,glide,pan,glass)
+        return
+    }
+    let start = frame(a,pos)
+    let f = dsp.pitch_to_hz(note as f64)
+    let n = frame(a,len)
+    let rel: i64 = if glass { 17400 } else { 8100 }
+    var rand = dsp.NoiseGen.init((start+1381) as u64)
+    var p = 0.0
+    var air = Pole {}
+    var low = Pole {}
+    var high = Pole {}
+    var env = 1.0
+    var strike = 1.0
+    var bend = 1.0
+    var lp = 0.0
+    let d = if glass { 0.999906 } else { 0.999947 }
+    loop i in 0..(n+rel) {
+        let t = (i as f64)/SR
+        let vibrato = 0.005*s(t*5.35)*dsp.smoothstep((t-0.13)*4.2)
+        p += f*(1.0 + glide*bend+vibrato)/SR
+        let amp = v*ramp(t*420.0)*dsp.smoothstep(((n+rel-i) as f64)/(rel as f64))
+        let hiss = air.tick(noise(&rand),0.29,0.57)
+        if glass {
+            let bell = s(p+0.19*strike*s(p*2.005)) + 0.23*env*s(p*1.995) + 0.31*strike*s(p*4.013)
+            let y = amp*env*(bell+0.24*hiss*strike)
+            put(a.hook,start+i,y*(1.0-pan),y*(1.0+pan))
+        } else {
+            let w = 0.6*env + 0.17*s(t*1.9)
+            let x = s(p-0.15*s(p)) + 0.56*s(2.0*p-0.13*s(2.0*p)) + 0.24*s(p*3.0)+0.13*hiss
+            let aa = low.tick(x,0.071+0.04*w,0.44)
+            let ee = high.tick(x,0.177+0.122*w,0.42)
+            let tone = sat(0.8*x+0.60*aa+0.59*ee)
+            lp += 0.36*(tone-lp)
+            let y = amp*(0.63+0.21*env)
+            let spread = 0.24*(s(p*1.007)-s(p*0.994))+0.086*(s(2.02*p)-s(1.98*p))
+            let shine = 0.126*s(2.0*p+0.086*s(3.0*p))+0.068*s(4.01*p+0.13*s(2.0*p))
+            let vocal = lp+shine
+            put(a.hook,start+i,y*(vocal*(1.0-pan)+spread),y*(vocal*(1.0+pan)-spread))
+        }
+        strike *= 0.99954
+        bend *= 0.99929
+        env *= d
+    }
+}
+
+up fn bell(a: *Session, pos: f64, note: i64, v: f64, pan: f64) {
+    sing(a,pos,note,1.8,v,0.008,pan,true)
+}
+
+// Filtered steam and a rising motor whine. Reverse the envelope for a
+// cymbal wash, with a separate descending sine impact on large landings.
+up fn sweep(a: *Session, pos: f64, len: f64, v: f64, rise: bool) {
+    let start = frame(a,pos)
+    let n = frame(a,len)
+    var rng = dsp.NoiseGen.init((start+23) as u64)
+    var l = Pole {}
+    var r = Pole {}
+    var hl = 0.0
+    var hr = 0.0
+    var ph = 0.0
+    loop i in 0..n {
+        let u = (i as f64)/(n as f64)
+        let w = if rise { u } else { 1.0-u }
+        let edge = ramp((i as f64)/420.0)*ramp(((n-i) as f64)/960.0)
+        let g = 0.04+0.72*w*w
+        let x = l.tick(noise(&rng),g,0.78)
+        let y = r.tick(noise(&rng),g*1.03,0.78)
+        hl += 0.15*(x-hl)
+        hr += 0.15*(y-hr)
+        ph += (86.0+620.0*w*w*w)/SR
+        let whine = if rise { 0.38*s(ph+0.22*s(2.0*ph))*(1.0-u) } else { 0.0 }
+        let amp = v*edge*w*w
+        put(a.air,start+i,amp*(x-hl+whine),amp*(y-hr+whine))
+    }
+}
+
+up fn impact(a: *Session, pos: f64, v: f64) {
+    sweep(a,pos,16.0,0.145*v,false)
+    var p = 0.0
+    var env = 1.0
+    loop i in 0..96000 {
+        p += (33.0+49.0*env*env)/SR
+        let x = 0.35*v*ramp((i as f64)/600.0)*env*s(p+0.13*s(p))
+        put(a.sub,frame(a,pos)+i,x,x)
+        env *= 0.999927
+    }
+}
+
+// Cut a halo out of the lead print. Overlapping, windowed fragments
+// play back one and two octaves up, alternating direction across the field.
+// The source is dry and immutable, so these edits never feed themselves.
+up fn halo(a: *Session, dest: f64, source: f64, len: f64, v: f64) {
+    let src = a.hook.a
+    // Retain the reverse trail without magnifying the new lead's upper partials.
+    let level = v*a.halo_gain
+    let span = frame(a,len)
+    let start = frame(a,dest)
+    var rng = dsp.NoiseGen.init((start+101) as u64)
+    loop j in 0..(span/1160) {
+        let offset = j*1160
+        let count = 3900 + (rng.unit()*3600.0) as i64
+        let origin = frame(a,source+0.35+rng.unit()*1.21)
+        let pan = noise(&rng)*0.85
+        let speed: i64 = if j%5==0 { 4 } else { 2 }
+        let dir = if j%3==0 { -speed } else { speed }
+        var lp = 0.0
+        loop i in 0..count {
+            let k = origin + (i-count/2)*dir
+            if k<0 || k>=a.hook.n { continue }
+            let x = 0.5*((src[2*k] as f64)+(src[2*k+1] as f64))
+            let u = ((offset+i) as f64)/(span as f64)
+            lp += 0.104*(x-lp)
+            let window = 0.5-0.5*s((i as f64)/(count as f64)+0.25)
+            let env = dsp.smoothstep(u*1.24)*ramp((1.0-u)*7.0)
+            let y = level*(x-lp)*window*env
+            put(a.sky,start+offset+i,y*(1.0-pan),y*(1.0+pan))
+        }
+    }
+}

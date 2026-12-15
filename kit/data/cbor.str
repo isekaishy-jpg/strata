@@ -1,0 +1,416 @@
+//! CBOR (RFC 8949): unsigned and negative integers, byte and text strings, arrays, maps with text
+//! keys, booleans and null, written with the shortest headers and read without copying: strings
+//! are views into the input, arrays and maps come from the allocator given to `decode`.
+
+use std.bin
+use std.mem
+use std.str
+test use std.testing
+
+up type CborErr =
+    | UnexpectedEof
+    | InvalidAdditionalInfo
+    | UnsupportedIndefinite
+    | NestingTooDeep
+    | NonTextKey
+    | OutOfMemory
+
+up type CborKind =
+    | Uint
+    | NegInt
+    | Bytes
+    | Text
+    | Array
+    | Map
+    | Bool
+    | Null
+
+up type CborEntry = {
+    key: str,
+    val: *CborVal,
+}
+
+/// A decoded value: `kind` says which fields hold it. An integer is `uval` for `Uint` and the
+/// argument n of the value -1 - n for `NegInt`; `ival` is the integer itself when an `i64` holds
+/// it, null when not (CBOR's integers run from -2^64 to 2^64 - 1).
+up type CborVal = {
+    kind: CborKind,
+    uval: u64,
+    ival: ?i64,
+    bval: bool,
+    sval: str,
+    bytes: []u8,
+    items: []CborVal,
+    entries: []CborEntry,
+}
+
+fn write_head(w: *bin.Writer, major: u8, val: u64) {
+    let hi: u8 = major << 5
+    if val < 24 {
+        w.write_u8(hi | (val as u8))
+    } else if val <= 0xFF {
+        w.write_u8(hi | 24)
+        w.write_u8(val as u8)
+    } else if val <= 0xFFFF {
+        w.write_u8(hi | 25)
+        w.write_u16_be(val as u16)
+    } else if val <= 0xFFFFFFFF {
+        w.write_u8(hi | 26)
+        w.write_u32_be(val as u32)
+    } else {
+        w.write_u8(hi | 27)
+        w.write_u64_be(val)
+    }
+}
+
+up fn cbor_write_u64(w: *bin.Writer, val: u64) {
+    write_head(w, 0, val)
+}
+
+up fn cbor_write_i64(w: *bin.Writer, val: i64) {
+    if val >= 0 {
+        write_head(w, 0, val as u64)
+    } else {
+        let encoded: u64 = (-1 - val) as u64
+        write_head(w, 1, encoded)
+    }
+}
+
+up fn cbor_write_bytes(w: *bin.Writer, data: []u8) {
+    write_head(w, 2, data.len as u64)
+    w.write_bytes(data)
+}
+
+up fn cbor_write_str(w: *bin.Writer, s: str) {
+    write_head(w, 3, s.len as u64)
+    w.write_str(s)
+}
+
+up fn cbor_write_array_hdr(w: *bin.Writer, len: i64) {
+    write_head(w, 4, len as u64)
+}
+
+up fn cbor_write_map_hdr(w: *bin.Writer, len: i64) {
+    write_head(w, 5, len as u64)
+}
+
+up fn cbor_write_bool(w: *bin.Writer, b: bool) {
+    if b {
+        w.write_u8(0xf5)
+    } else {
+        w.write_u8(0xf4)
+    }
+}
+
+up fn cbor_write_null(w: *bin.Writer) {
+    w.write_u8(0xf6)
+}
+
+type Decoder = {
+    data: []u8,
+    pos: i64,
+    arena: mem.Allocator,
+}
+
+fn read_u8(d: *Decoder) -> u8 ! CborErr {
+    if d.pos >= d.data.len {
+        return err(CborErr.UnexpectedEof)
+    }
+    let b = d.data[d.pos]
+    d.pos += 1
+    return ok(b)
+}
+
+fn read_arg(d: *Decoder, ai: u8) -> u64 ! CborErr {
+    if ai < 24 {
+        return ok(ai as u64)
+    }
+    if ai == 24 {
+        let b = try read_u8(d)
+        return ok(b as u64)
+    }
+    if ai == 25 {
+        let b0 = try read_u8(d)
+        let b1 = try read_u8(d)
+        return ok(((b0 as u64) << 8) | (b1 as u64))
+    }
+    if ai == 26 {
+        let b0 = try read_u8(d)
+        let b1 = try read_u8(d)
+        let b2 = try read_u8(d)
+        let b3 = try read_u8(d)
+        let v: u64 = ((b0 as u64) << 24) | ((b1 as u64) << 16)
+        let v2: u64 = ((b2 as u64) << 8) | (b3 as u64)
+        return ok(v | v2)
+    }
+    if ai == 27 {
+        var acc: u64 = 0
+        var i: i64 = 0
+        loop i < 8 {
+            let b = try read_u8(d)
+            acc = (acc << 8) | (b as u64)
+            i += 1
+        }
+        return ok(acc)
+    }
+    if ai == 31 {
+        return err(CborErr.UnsupportedIndefinite)
+    }
+    return err(CborErr.InvalidAdditionalInfo)
+}
+
+fn zero_val(kind: CborKind) -> CborVal {
+    let no_bytes: ?*u8 = null
+    let no_items: ?*CborVal = null
+    let no_entries: ?*CborEntry = null
+    return CborVal {
+        kind: kind,
+        uval: 0,
+        ival: null,
+        bval: false,
+        sval: "",
+        bytes: mem.view(no_bytes, 0),
+        items: mem.view(no_items, 0),
+        entries: mem.view(no_entries, 0),
+    }
+}
+
+// Room for `n` values of `T` from `a`, aligned for them, or null when it cannot be had.
+fn try_array[T](a: mem.Allocator, n: i64) -> ?*T {
+    let p = a.alloc((n * sizeof(T)) as u64, alignof(T) as u64)
+    if p == null { return null }
+    return p as *T
+}
+
+fn decode_val(d: *Decoder, depth: i64) -> CborVal ! CborErr {
+    if depth > 64 {
+        return err(CborErr.NestingTooDeep)
+    }
+    let ib = try read_u8(d)
+    let major: u8 = ib >> 5
+    let ai: u8 = ib & 0x1f
+
+    if major == 0 {
+        let v = try read_arg(d, ai)
+        var res = zero_val(CborKind.Uint)
+        res.uval = v
+        if v <= 0x7fffffffffffffff { res.ival = v as i64 }
+        return ok(res)
+    }
+    if major == 1 {
+        let v = try read_arg(d, ai)
+        var res = zero_val(CborKind.NegInt)
+        res.uval = v
+        // -1 - n fits an i64 while n does.
+        if v <= 0x7fffffffffffffff { res.ival = -1 - (v as i64) }
+        return ok(res)
+    }
+    if major == 2 {
+        let n = (try read_arg(d, ai)) as i64
+        // Against what is left, never `d.pos + n`, which a huge `n` wraps round.
+        if n < 0 || n > d.data.len - d.pos {
+            return err(CborErr.UnexpectedEof)
+        }
+        var res = zero_val(CborKind.Bytes)
+        res.bytes = d.data[d.pos..d.pos + n]
+        d.pos += n
+        return ok(res)
+    }
+    if major == 3 {
+        let n = (try read_arg(d, ai)) as i64
+        if n < 0 || n > d.data.len - d.pos {
+            return err(CborErr.UnexpectedEof)
+        }
+        var res = zero_val(CborKind.Text)
+        res.sval = d.data[d.pos..d.pos + n]
+        d.pos += n
+        return ok(res)
+    }
+    if major == 4 {
+        let n = (try read_arg(d, ai)) as i64
+        // Each item takes at least one byte, so a count larger than what is left cannot
+        // be true, and is refused before room is made for it.
+        if n < 0 || n > d.data.len - d.pos {
+            return err(CborErr.UnexpectedEof)
+        }
+        var res = zero_val(CborKind.Array)
+        if n > 0 {
+            let arr = try_array[CborVal](d.arena, n)
+            if arr == null {
+                return err(CborErr.OutOfMemory)
+            }
+            loop i in 0..n { arr[i] = try decode_val(d, depth + 1) }
+            res.items = mem.view(arr, n)
+        }
+        return ok(res)
+    }
+    if major == 5 {
+        let n = (try read_arg(d, ai)) as i64
+        // Each entry takes at least two bytes, a key and a value.
+        if n < 0 || n > (d.data.len - d.pos) / 2 {
+            return err(CborErr.UnexpectedEof)
+        }
+        var res = zero_val(CborKind.Map)
+        if n > 0 {
+            let entries = try_array[CborEntry](d.arena, n)
+            if entries == null {
+                return err(CborErr.OutOfMemory)
+            }
+            loop i in 0..n {
+                let k = try decode_val(d, depth + 1)
+                // Entries are looked up by text key; any other key would have no name.
+                if k.kind != CborKind.Text {
+                    return err(CborErr.NonTextKey)
+                }
+                let v = try decode_val(d, depth + 1)
+                let vp = try_array[CborVal](d.arena, 1)
+                if vp == null {
+                    return err(CborErr.OutOfMemory)
+                }
+                vp.* = v
+                entries[i] = CborEntry { key: k.sval, val: vp }
+            }
+            res.entries = mem.view(entries, n)
+        }
+        return ok(res)
+    }
+    if major == 7 {
+        if ai == 20 {
+            var res = zero_val(CborKind.Bool)
+            res.bval = false
+            return ok(res)
+        }
+        if ai == 21 {
+            var res = zero_val(CborKind.Bool)
+            res.bval = true
+            return ok(res)
+        }
+        if ai == 22 {
+            return ok(zero_val(CborKind.Null))
+        }
+        return err(CborErr.InvalidAdditionalInfo)
+    }
+    return err(CborErr.InvalidAdditionalInfo)
+}
+
+up fn CborVal.decode(data: []u8, arena: mem.Allocator) -> CborVal ! CborErr {
+    var dec = Decoder { data: data, pos: 0, arena: arena }
+    return decode_val(&dec, 0)
+}
+
+/// How many items an array or entries a map holds; 0 for anything else.
+up fn CborVal.count(v: *CborVal) -> i64 {
+    return if v.kind == CborKind.Array { v.items.len } else if v.kind == CborKind.Map { v.entries.len } else { 0 }
+}
+
+/// Item `idx` of an array, or null when `v` is not one or has no such item.
+up fn CborVal.array_get(v: *CborVal, idx: i64) -> ?*CborVal {
+    if v.kind != CborKind.Array || idx < 0 || idx >= v.items.len {
+        return null
+    }
+    return &v.items[idx]
+}
+
+/// The value under `key` in a map, or null when `v` is not one or has no such key.
+up fn CborVal.map_get(v: *CborVal, key: str) -> ?*CborVal {
+    if v.kind != CborKind.Map {
+        return null
+    }
+    loop e in v.entries {
+        if str.eq(e.key, key) {
+            return e.val
+        }
+    }
+    return null
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn got(v: ?*CborVal) -> *CborVal {
+    assert(v != null)
+    return v
+}
+
+test fn is(v: ?i64, want: i64) -> bool {
+    return v != null && v == want
+}
+
+test "cbor" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    // 1. RFC 8949 Appendix A exact wire vectors:
+    //    100 -> 0x18 0x64, -100 -> 0x38 0x63, "IETF" -> 0x64 "IETF"
+    var w1 = bin.Writer.new(&testing.alloc, 32)
+    defer w1.free()
+    cbor_write_u64(&w1, 100)
+    let b1 = w1.bytes()
+    assert(b1.len == 2 && b1[0] == 0x18 && b1[1] == 0x64)
+
+    var w2 = bin.Writer.new(&testing.alloc, 32)
+    defer w2.free()
+    cbor_write_i64(&w2, -100)
+    let b2 = w2.bytes()
+    assert(b2.len == 2 && b2[0] == 0x38 && b2[1] == 0x63)
+
+    // 2. Encode & decode a nested CBOR map:
+    //    { "lang": "Strata", "nums": [100, -100, 100000], "ok": true, "nil": null, "raw": h'cafe' }
+    var w = bin.Writer.new(&testing.alloc, 256)
+    defer w.free()
+    cbor_write_map_hdr(&w, 5)
+
+    cbor_write_str(&w, "lang")
+    cbor_write_str(&w, "Strata")
+
+    cbor_write_str(&w, "nums")
+    cbor_write_array_hdr(&w, 3)
+    cbor_write_u64(&w, 100)
+    cbor_write_i64(&w, -100)
+    cbor_write_u64(&w, 100000)
+
+    cbor_write_str(&w, "ok")
+    cbor_write_bool(&w, true)
+
+    cbor_write_str(&w, "nil")
+    cbor_write_null(&w)
+
+    cbor_write_str(&w, "raw")
+    var raw_b: [2]u8 = [0xca, 0xfe]
+    cbor_write_bytes(&w, raw_b[0..2])
+
+    let root = CborVal.decode(w.bytes(), &arena) catch { assert(false)
+    return }
+    var top = root
+    assert(root.kind == CborKind.Map && top.count() == 5)
+
+    let v_lang = got(top.map_get("lang"))
+    assert(v_lang.kind == CborKind.Text && str.eq(v_lang.sval, "Strata"))
+
+    let v_nums = got(top.map_get("nums"))
+    assert(v_nums.kind == CborKind.Array && v_nums.count() == 3)
+    assert(got(v_nums.array_get(0)).uval == 100)
+    assert(is(got(v_nums.array_get(1)).ival, -100))
+    assert(got(v_nums.array_get(2)).uval == 100000)
+    assert(v_nums.array_get(3) == null && top.map_get("absent") == null)
+
+    let v_ok = got(top.map_get("ok"))
+    assert(v_ok.kind == CborKind.Bool && v_ok.bval)
+
+    let v_nil = got(top.map_get("nil"))
+    assert(v_nil.kind == CborKind.Null)
+
+    let v_raw = got(top.map_get("raw"))
+    assert(v_raw.kind == CborKind.Bytes && v_raw.bytes.len == 2)
+    assert(v_raw.bytes[0] == 0xca && v_raw.bytes[1] == 0xfe)
+
+    // 3. Truncated input returns UnexpectedEof
+    var trunc: [2]u8 = [0x65, 0x41]
+    var got_eof = false
+    let _ = CborVal.decode(trunc[0..2], &arena) catch |e| {
+        if e == CborErr.UnexpectedEof { got_eof = true }
+        root
+    }
+    assert(got_eof)
+}

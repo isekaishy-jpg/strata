@@ -1,0 +1,149 @@
+//! Stage 5 tests: CPU linear-blend skinning, pre-skin morph deltas, top-4 weight normalization,
+//! cofactor normal transform (zero translation leakage), bind-pose recovery, rigid parity,
+//! hand-computed 50/50 blended elbow sleeve, and exact/conservative deformed bounds.
+use kit.anim.math as am
+use kit.anim.rig as ar
+use kit.anim.skin as ask
+use kit.math.linalg as la
+use std.math
+use std.mem
+use std.vec
+
+fn near(a: f64, b: f64, eps: f64) -> bool { return math.abs_f64(a - b) <= eps }
+fn near_v3(a: la.Vec3, b: la.Vec3, eps: f64) -> bool {
+    return near(a.x, b.x, eps) && near(a.y, b.y, eps) && near(a.z, b.z, eps)
+}
+
+test "top-4 weight normalization and strict validation" {
+    let raw_j = [0 as u16, 1 as u16, 2 as u16, 3 as u16, 4 as u16]
+    let raw_w = [0.1 as f32, 0.5 as f32, 0.05 as f32, 0.25 as f32, 0.1 as f32]
+    var out_j = [0 as u16; 4]
+    var out_w = [0.0 as f32; 4]
+    assert(ask.normalize_weights_top4(raw_j[0..5], raw_w[0..5], &out_j, &out_w))
+    // Top 4 should drop joint 2 (weight 0.05), keeping 1(0.5), 3(0.25), 0(0.1), 4(0.1), sum=0.95
+    assert(out_j[0] == 1 as u16)
+    assert(out_j[1] == 3 as u16)
+    let sum = (out_w[0] + out_w[1] + out_w[2] + out_w[3]) as f64
+    assert(near(sum, 1.0, 1e-5))
+
+    // Reject negative weight
+    let bad_w = [0.5 as f32, -0.1 as f32]
+    assert(!ask.normalize_weights_top4(raw_j[0..2], bad_w[0..2], &out_j, &out_w))
+}
+
+test "corrugated elbow sleeve: bind recovery, rigid parity, 50/50 blend, pre-skin morph, bounds" {
+    let alloc = &mem.heap
+
+    // 2-joint elbow rig: upper at (0,0,0), forearm at (0, 1, 0)
+    var rb = ar.RigBuilder.new(alloc)
+    defer rb.destroy()
+    let j_upper = rb.add_joint("upper", -1, am.Trs.identity())
+    let j_fore = rb.add_joint("forearm", j_upper, am.Trs {
+        t: la.vec3(0.0, 1.0, 0.0),
+        r: am.Quat.identity(),
+        s: la.vec3(1.0, 1.0, 1.0),
+    })
+    var rig = rb.build(alloc) catch { assert(false); return }
+    defer rig.destroy()
+
+    // Procedural corrugated sleeve: 3 rings (y = 0.0 upper rigid, y = 1.0 elbow 50/50, y = 2.0 forearm rigid)
+    // 8 vertices around radius 0.2 -> 24 vertices total
+    var src = vec.Vec.new[ask.SkinVertex](alloc)
+    defer src.free()
+    var deltas = vec.Vec.new[ask.MorphDelta](alloc)
+    defer deltas.free()
+    var out = vec.Vec.new[ask.DeformedVertex](alloc)
+    defer out.free()
+
+    let ys = [0.0, 1.0, 2.0]
+    let w0s = [1.0 as f32, 0.5 as f32, 0.0 as f32]
+    let w1s = [0.0 as f32, 0.5 as f32, 1.0 as f32]
+    loop ring in 0..3 {
+        loop seg in 0..8 {
+            let ang = (seg as f64) * (am.PI * 0.25)
+            let nx = math.cos(ang)
+            let nz = math.sin(ang)
+            let tx = -nz
+            let tz = nx
+            let r = 0.2
+            src.push(ask.SkinVertex {
+                pos: la.vec3(nx * r, ys[ring], nz * r),
+                normal: la.vec3(nx, 0.0, nz),
+                tangent: la.vec3(tx, 0.0, tz),
+                tangent_sign: 1.0,
+                joints: [0 as u16, 1 as u16, 0 as u16, 0 as u16],
+                weights: [w0s[ring], w1s[ring], 0.0 as f32, 0.0 as f32],
+            })
+            // Radial inflation morph target (+0.1m outward along normal)
+            deltas.push(ask.MorphDelta {
+                pos: la.vec3(nx * 0.1, 0.0, nz * 0.1),
+                normal: la.vec3(0.0, 0.0, 0.0),
+                tangent: la.vec3(0.0, 0.0, 0.0),
+            })
+            out.push(ask.DeformedVertex {})
+        }
+    }
+
+    assert(ask.validate_skin_vertices(src.ptr[0..src.len], rig.skin_count()))
+
+    var pose = ar.Pose.new(alloc, &rig)
+    defer pose.destroy()
+    var pal = [la.Mat4.identity(); 2]
+    let zero_mw = [0.0]
+
+    // 1. Bind-pose recovery: rest pose palette = identity -> exact src recovery
+    _ = pose.compute_skin_palette(&rig, la.Mat4.identity(), pal[0..2])
+    let b_rest = ask.deform_mesh(src.ptr[0..src.len], deltas.ptr[0..deltas.len], zero_mw[0..1], pal[0..2], out.ptr[0..out.len])
+    loop i in 0..src.len {
+        assert(near_v3(out.ptr[i].pos, src.ptr[i].pos, 1e-9))
+        assert(near_v3(out.ptr[i].normal, src.ptr[i].normal, 1e-9))
+        assert(b_rest.contains(out.ptr[i].pos, 1e-9))
+    }
+
+    // 2. Translate upper by (5, 0, 0) AND bend forearm +90 deg around Z (so +Y -> -X, +X -> +Y).
+    let e_upper = rig.eval_index(j_upper)
+    let e_fore = rig.eval_index(j_fore)
+    pose.set_local(e_upper, am.Trs { t: la.vec3(5.0, 0.0, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    pose.set_local(e_fore, am.Trs {
+        t: la.vec3(0.0, 1.0, 0.0),
+        r: am.Quat.from_axis_angle(la.vec3(0.0, 0.0, 1.0), am.PI * 0.5),
+        s: la.vec3(1.0, 1.0, 1.0),
+    })
+    pose.eval_globals(&rig)
+    _ = pose.compute_skin_palette(&rig, la.Mat4.identity(), pal[0..2])
+
+    // Apply with morph weight 1.0 (radius 0.2 + 0.1 = 0.3 BEFORE skinning)
+    let full_mw = [1.0]
+    let b_bent = ask.deform_mesh(src.ptr[0..src.len], deltas.ptr[0..deltas.len], full_mw[0..1], pal[0..2], out.ptr[0..out.len])
+
+    // Check vertex 0 (ring 0, seg 0: pos=(0.2,0,0), morph=(0.1,0,0) -> (0.3,0,0), rigid upper -> (5.3, 0, 0), normal=(1,0,0))
+    // Translation (5,0,0) MUST NOT leak into normal!
+    assert(near_v3(out.ptr[0].pos, la.vec3(5.3, 0.0, 0.0), 1e-6))
+    assert(near_v3(out.ptr[0].normal, la.vec3(1.0, 0.0, 0.0), 1e-6))
+
+    // Check vertex 16 (ring 2, seg 0: pos=(0.2,2,0) + morph (0.1,0,0) = (0.3,2,0), rigid forearm):
+    // inv_bind translates by (0,-1,0) -> (0.3, 1.0, 0.0)
+    // rotZ(+90): (x,y,z) -> (-y, x, z) = (-1.0, 0.3, 0.0)
+    // forearm world origin is (5, 1, 0) -> (4.0, 1.3, 0.0); normal (+1,0,0) -> (0, +1, 0)
+    assert(near_v3(out.ptr[16].pos, la.vec3(4.0, 1.3, 0.0), 1e-6))
+    assert(near_v3(out.ptr[16].normal, la.vec3(0.0, 1.0, 0.0), 1e-6))
+
+    // Check vertex 8 (ring 1, seg 0: pos=(0.2,1,0) + morph (0.1,0,0) = (0.3,1,0), 50/50 blend):
+    // Under joint 0: (5.3, 1.0, 0.0)
+    // Under joint 1: inv_bind -> (0.3, 0, 0) -> rotZ(+90) -> (0, 0.3, 0) -> + (5,1,0) = (5.0, 1.3, 0.0)
+    // 50/50 LBS average: (5.15, 1.15, 0.0); normal = normalize((1,0,0) + (0,1,0)) = (0.7071, 0.7071, 0)
+    assert(near_v3(out.ptr[8].pos, la.vec3(5.15, 1.15, 0.0), 1e-6))
+    let inv_s2 = 1.0 / math.sqrt(2.0)
+    assert(near_v3(out.ptr[8].normal, la.vec3(inv_s2, inv_s2, 0.0), 1e-5))
+    // Tangent must remain orthogonal to normal
+    assert(near(out.ptr[8].normal.dot(out.ptr[8].tangent), 0.0, 1e-6))
+
+    // 3. Conservative animated bound encloses all deformed + morphed vertices
+    var multi_pal = [la.Mat4.identity(), la.Mat4.identity(), pal[0], pal[1]]
+    let max_mw = [1.0]
+    let cons = ask.compute_conservative_bounds(src.ptr[0..src.len], deltas.ptr[0..deltas.len], max_mw[0..1], multi_pal[0..4], 2, 2, 0.01)
+    loop i in 0..out.len {
+        assert(b_bent.contains(out.ptr[i].pos, 1e-9))
+        assert(cons.contains(out.ptr[i].pos, 1e-6))
+    }
+}

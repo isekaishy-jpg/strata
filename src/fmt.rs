@@ -1,0 +1,1500 @@
+//! Canonical AST-based formatter for Strata source files (`strata fmt`).
+
+use crate::ast::*;
+use crate::diag::Diagnostic;
+use crate::lexer::{Comment, Lexer};
+use crate::parser::Parser;
+
+pub fn format_source(src: &str, file_name: &str) -> Result<String, Diagnostic> {
+    // Parsing recurses once per level of nesting; it gets the stack a build gets.
+    crate::stack::with_room(|| format_source_here(src, file_name))
+}
+
+fn format_source_here(src: &str, file_name: &str) -> Result<String, Diagnostic> {
+    let (tokens, comments) = Lexer::new(src, 0, file_name).tokenize_with_comments()?;
+    let ast = Parser::new(tokens, file_name).parse_module()?;
+    let mut line_starts = vec![0usize];
+    line_starts.extend(src.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(i, _)| i + 1));
+    let mut f = Formatter {
+        out: String::new(),
+        indent: 0,
+        comments,
+        next_comment: 0,
+        line_starts,
+        src: src.to_string(),
+    };
+    f.fmt_module(&ast);
+    Ok(f.out)
+}
+
+/// A type as the formatter writes it, for tools that show signatures (`strata doc`).
+pub fn format_type(ty: &TypeExpr) -> String {
+    let mut f = Formatter {
+        out: String::new(),
+        indent: 0,
+        comments: Vec::new(),
+        next_comment: 0,
+        line_starts: vec![0],
+        src: String::new(),
+    };
+    f.fmt_type(ty);
+    f.out
+}
+
+/// The text of a string literal as the formatter writes it, quotes included.
+pub fn string_literal(s: &str) -> String {
+    let mut out = String::new();
+    push_string_literal(&mut out, s);
+    out
+}
+
+/// Write a string literal. It is a sequence of bytes, held one byte to a `char`. Text that
+/// was written as UTF-8 goes back out as it was; a byte that is not part of valid text, or
+/// is a control code, goes out as an escape.
+fn push_string_literal(out: &mut String, s: &str) {
+    let bytes: Vec<u8> = s.chars().map(|c| c as u32 as u8).collect();
+    out.push('"');
+    let mut rest = &bytes[..];
+    while !rest.is_empty() {
+        let good = match std::str::from_utf8(rest) {
+            Ok(_) => rest.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        let text = std::str::from_utf8(&rest[..good]).expect("checked just above");
+        for ch in text.chars() {
+            match ch {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\0' => out.push_str("\\0"),
+                c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                    out.push_str(&format!("\\x{:02X}", c as u32));
+                }
+                other => out.push(other),
+            }
+        }
+        rest = &rest[good..];
+        if let Some((&byte, after)) = rest.split_first() {
+            out.push_str(&format!("\\x{byte:02X}"));
+            rest = after;
+        }
+    }
+    out.push('"');
+}
+
+struct Formatter {
+    out: String,
+    indent: usize,
+    /// The source's comments, in order. The syntax tree does not hold them, so they are
+    /// written back by position: each goes out just before the first declaration,
+    /// statement, field or arm that follows it in the source.
+    comments: Vec<Comment>,
+    /// The first comment not yet written.
+    next_comment: usize,
+    /// Where each source line begins, for telling which line a position is on.
+    line_starts: Vec<usize>,
+    /// The source, for writing literals as they were spelled. Empty when formatting a lone
+    /// type, which is then written from its value.
+    src: String,
+}
+
+/// How tightly an expression holds together, from 0 (loosest) to 13. An operand that is
+/// looser than its place allows is printed in parentheses. The numbers for binary
+/// operators are the parser's.
+fn rank(e: &Expr) -> u8 {
+    match &e.kind {
+        // `if`, `match` and function literals end in a block and start with a keyword;
+        // as an operand they are clearest, and always safe, in parentheses.
+        ExprKind::Catch { .. }
+        | ExprKind::IfExpr { .. }
+        | ExprKind::MatchExpr { .. }
+        | ExprKind::Block { .. }
+        | ExprKind::FnLit { .. } => 0,
+        ExprKind::Binary { op, .. } => match op {
+            BinaryOp::Or => 1,
+            BinaryOp::And => 2,
+            BinaryOp::BitOr => 3,
+            BinaryOp::BitXor => 4,
+            BinaryOp::BitAnd => 5,
+            BinaryOp::Eq | BinaryOp::Ne => 6,
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => 7,
+            BinaryOp::Shl | BinaryOp::Shr => 8,
+            BinaryOp::Add | BinaryOp::Sub => 9,
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 10,
+            BinaryOp::Rotl64 | BinaryOp::Rotr64 | BinaryOp::Rotl32 | BinaryOp::Rotr32 => unreachable!("rotations have no syntax"),
+        },
+        ExprKind::Cast { .. } => CAST,
+        ExprKind::Unary { .. } | ExprKind::AddrOf(_) | ExprKind::Try(_) => PREFIX,
+        _ => POSTFIX,
+    }
+}
+const CAST: u8 = 11;
+const PREFIX: u8 = 12;
+const POSTFIX: u8 = 13;
+
+/// True if a struct literal would be the first thing the parser meets where it is looking
+/// for the `{` that opens a block, as after `if` or `loop`.
+fn exposes_struct_lit(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::StructLit { .. } => true,
+        ExprKind::Binary { left, right, .. } => exposes_struct_lit(left) || exposes_struct_lit(right),
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => exposes_struct_lit(expr),
+        // A fallback written without braces is as bare as what `catch` applies to.
+        ExprKind::Catch { expr, handler, .. } => {
+            exposes_struct_lit(expr) || catch_fallback(handler).is_some_and(exposes_struct_lit)
+        }
+        ExprKind::AddrOf(inner) | ExprKind::Deref(inner) | ExprKind::Try(inner) => exposes_struct_lit(inner),
+        ExprKind::Field { base, .. } | ExprKind::Index { base, .. } | ExprKind::SliceExpr { base, .. } => {
+            exposes_struct_lit(base)
+        }
+        ExprKind::Call { callee, .. } => exposes_struct_lit(callee),
+        _ => false,
+    }
+}
+
+/// The handler of a `catch` when it is one expression, which is written without braces.
+fn catch_fallback(handler: &Block) -> Option<&Expr> {
+    match handler.stmts.as_slice() {
+        [Stmt { kind: StmtKind::Expr(e), .. }] => Some(e),
+        _ => None,
+    }
+}
+
+/// True if `e` could be read as a type. In `a[i](x)` the parser tries `[i]` as a type
+/// argument first, so an index like that is not safe as the thing being called.
+fn reads_as_type(e: &Expr) -> bool {
+    let is_name = |s: &str| !s.starts_with(|c: char| c.is_ascii_digit());
+    let is_path = |e: &Expr| match &e.kind {
+        ExprKind::Ident(_) => true,
+        ExprKind::Field { base, name } => matches!(base.kind, ExprKind::Ident(_)) && is_name(name),
+        _ => false,
+    };
+    match &e.kind {
+        // A value for a value generic parameter: `4`, `-1`, `true`.
+        ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Bool(_) => true,
+        ExprKind::Unary { op: UnaryOp::Neg, expr } => matches!(expr.kind, ExprKind::Int(_) | ExprKind::UInt(_)),
+        // `T`, `mod.T`, `T[U]` and `(T, U)`.
+        ExprKind::Index { base, index } => is_path(base) && reads_as_type(index),
+        ExprKind::TupleLit(elems) => elems.iter().all(reads_as_type),
+        _ => is_path(e),
+    }
+}
+
+/// True if a `!` written after `ty` would be taken into it: a function type's return type
+/// runs on as far as it can.
+fn ends_in_return_type(ty: &TypeExpr) -> bool {
+    match &ty.kind {
+        TypeExprKind::Fn { ret, .. } => ret.is_some(),
+        TypeExprKind::Ptr(inner) | TypeExprKind::Optional(inner) | TypeExprKind::Slice(inner) => ends_in_return_type(inner),
+        TypeExprKind::Array { elem, .. } => ends_in_return_type(elem),
+        _ => false,
+    }
+}
+
+/// A tuple field, `.0`. After a number or another such field its dot and digits would be
+/// read as part of a decimal number.
+fn is_tuple_index(name: &str) -> bool {
+    name.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl Formatter {
+    /// The line a source position is on, counting from zero.
+    fn line_of(&self, pos: usize) -> usize {
+        self.line_starts.partition_point(|&s| s <= pos).saturating_sub(1)
+    }
+
+    /// A comment as it is written out. The output's lines end in `\n` whatever the source's
+    /// end in, and that holds inside a block comment too.
+    fn comment_text(c: &Comment) -> String {
+        c.text.trim_end().replace("\r\n", "\n")
+    }
+
+    /// Write the comments that come before `pos` in the source, each on a line of its own
+    /// at the current indent. Called at the start of an output line.
+    fn comments_before(&mut self, pos: usize) {
+        while let Some(c) = self.comments.get(self.next_comment) {
+            if c.start >= pos {
+                break;
+            }
+            let text = Self::comment_text(c);
+            self.next_comment += 1;
+            self.push_indent();
+            self.out.push_str(&text);
+            self.out.push('\n');
+        }
+    }
+
+    /// The same for comments between declarations, where a blank line after a comment
+    /// separates it from what follows and is kept.
+    fn item_comments(&mut self, pos: usize) {
+        while let Some(c) = self.comments.get(self.next_comment) {
+            if c.start >= pos {
+                break;
+            }
+            let (text, end) = (Self::comment_text(c), c.end);
+            self.next_comment += 1;
+            self.push_indent();
+            self.out.push_str(&text);
+            self.out.push('\n');
+            let next_start = match self.comments.get(self.next_comment) {
+                Some(n) if n.start < pos => n.start,
+                _ => pos,
+            };
+            if pos != usize::MAX && self.line_of(next_start) > self.line_of(end.saturating_sub(1)) + 1 {
+                self.out.push('\n');
+            }
+        }
+    }
+
+    /// If the next comment sits on the same source line as the end of what was just
+    /// written, keep it on this output line. Called just before the line's newline.
+    fn comment_after(&mut self, end: usize) {
+        if let Some(c) = self.comments.get(self.next_comment) {
+            let same_line = self.line_of(c.start) == self.line_of(end.saturating_sub(1));
+            if c.start >= end && same_line && !c.text.contains('\n') {
+                let text = Self::comment_text(c);
+                self.next_comment += 1;
+                self.out.push(' ');
+                self.out.push_str(&text);
+            }
+        }
+    }
+
+    /// Print `e` where only an expression of rank `at_least` or tighter can stand bare.
+    fn fmt_operand(&mut self, e: &Expr, at_least: u8) {
+        if rank(e) < at_least {
+            self.out.push('(');
+            self.fmt_expr(e);
+            self.out.push(')');
+        } else {
+            self.fmt_expr(e);
+        }
+    }
+
+    /// Print `e` in parentheses.
+    fn fmt_parens(&mut self, e: &Expr) {
+        self.out.push('(');
+        self.fmt_expr(e);
+        self.out.push(')');
+    }
+
+    /// Print `e` where a `{` right after it opens a block. A struct literal there would be
+    /// taken for the block, so the whole expression goes in parentheses.
+    fn fmt_cond(&mut self, e: &Expr) {
+        if exposes_struct_lit(e) {
+            self.fmt_parens(e);
+        } else {
+            self.fmt_expr(e);
+        }
+    }
+
+    /// Print `e` at the start of a statement, where `if` and `match` begin the statement of
+    /// that name: the expression forms keep their parentheses there.
+    fn fmt_stmt_start(&mut self, e: &Expr) {
+        if matches!(e.kind, ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. }) {
+            self.fmt_parens(e);
+        } else {
+            self.fmt_expr(e);
+        }
+    }
+
+    /// Print the body of a `match` statement's arm. A lone statement goes straight after
+    /// the `=>`, unless it would not read back as written: a block there would be taken for
+    /// the arm's own braces, and a comment inside those braces needs them to stay in.
+    fn fmt_arm_body(&mut self, arm: &MatchArm) {
+        if let [only] = arm.body.stmts.as_slice() {
+            let pending = self.comments.get(self.next_comment..).unwrap_or_default();
+            let commented = pending
+                .iter()
+                .take_while(|c| c.start < arm.span.end)
+                .any(|c| c.start < only.span.start || c.start >= only.span.end);
+            if !commented && !matches!(only.kind, StmtKind::Block(_)) {
+                self.fmt_stmt(only);
+                return;
+            }
+        }
+        self.fmt_block(&arm.body);
+    }
+
+    /// Print a type where only a single type can stand: after `*`, `[]` or `[n]`, and on
+    /// the error side of `!`. A `T ! E` there goes in parentheses.
+    fn fmt_type_atom(&mut self, ty: &TypeExpr) {
+        if matches!(ty.kind, TypeExprKind::ErrorUnion { .. }) {
+            self.out.push('(');
+            self.fmt_type(ty);
+            self.out.push(')');
+        } else {
+            self.fmt_type(ty);
+        }
+    }
+
+    /// `fn name(params, ...) -> ret` of a foreign declaration.
+    /// `var name: T` of imported data.
+    fn fmt_extern_var(&mut self, name: &str, ty: &TypeExpr) {
+        self.out.push_str("var ");
+        self.out.push_str(name);
+        self.out.push_str(": ");
+        self.fmt_type(ty);
+    }
+
+    fn fmt_extern_signature(&mut self, name: &str, params: &[Param], variadic: bool, ret: Option<&TypeExpr>) {
+        self.out.push_str(&format!("fn {name}("));
+        self.fmt_params(params);
+        if variadic {
+            if !params.is_empty() {
+                self.out.push_str(", ");
+            }
+            self.out.push_str("...");
+        }
+        self.out.push(')');
+        if let Some(r) = ret {
+            self.out.push_str(" -> ");
+            self.fmt_type(r);
+        }
+    }
+
+    fn push_indent(&mut self) {
+        for _ in 0..self.indent {
+            self.out.push_str("    ");
+        }
+    }
+
+    fn fmt_module(&mut self, m: &ModuleAst) {
+        let mut groups = m.snodes.iter().peekable();
+        let mut externs = m.extern_blocks.iter().peekable();
+        let mut i = 0;
+        let mut previous: Option<&ItemKind> = None;
+        while i < m.items.len() || groups.peek().is_some() || externs.peek().is_some() {
+            if let Some(block) = externs.next_if(|b| b.members.start == i) {
+                if !self.out.is_empty() {
+                    self.out.push('\n');
+                }
+                self.item_comments(block.span.start);
+                self.out.push_str("extern ");
+                push_string_literal(&mut self.out, &block.dll);
+                if !block.conv.name().is_empty() {
+                    self.out.push(' ');
+                    self.out.push_str(block.conv.name());
+                }
+                self.out.push_str(" {\n");
+                self.indent += 1;
+                for member in &m.items[block.members.clone()] {
+                    self.comments_before(member.span.start);
+                    self.push_indent();
+                    if member.vis == Visibility::Up {
+                        self.out.push_str("up ");
+                    }
+                    match &member.kind {
+                        ItemKind::ExternFn { name, params, variadic, ret, .. } => {
+                            self.fmt_extern_signature(name, params, *variadic, ret.as_ref());
+                        }
+                        ItemKind::ExternVar { name, ty, .. } => self.fmt_extern_var(name, ty),
+                        _ => {}
+                    }
+                    self.comment_after(member.span.end);
+                    self.out.push('\n');
+                }
+                self.comments_before(block.span.end);
+                self.indent -= 1;
+                self.out.push_str("}\n");
+                i = block.members.end;
+                previous = None;
+                continue;
+            }
+            if let Some(group) = groups.next_if(|g| g.members.start == i) {
+                if !self.out.is_empty() {
+                    self.out.push('\n');
+                }
+                self.item_comments(group.span.start);
+                self.out.push_str(&format!("snode {} {{\n", group.name));
+                self.indent += 1;
+                for (index, member) in m.items[group.members.clone()].iter().enumerate() {
+                    if index > 0 {
+                        self.out.push('\n');
+                    }
+                    self.comments_before(member.span.start);
+                    self.push_indent();
+                    self.fmt_item(member);
+                    self.comment_after(member.span.end);
+                    self.out.push('\n');
+                }
+                self.comments_before(group.span.end);
+                self.indent -= 1;
+                self.out.push_str("}\n");
+                i = group.members.end;
+                previous = None;
+                continue;
+            }
+            let item = &m.items[i];
+            let has_comments =
+                self.comments.get(self.next_comment).is_some_and(|c| c.start < item.span.start);
+            let compact = !has_comments
+                && matches!((previous, &item.kind),
+                    (Some(ItemKind::Use { .. }), ItemKind::Use { .. }) |
+                    (Some(ItemKind::ExternFn { .. } | ItemKind::ExternVar { .. }),
+                     ItemKind::ExternFn { .. } | ItemKind::ExternVar { .. }));
+            if !self.out.is_empty() && !compact {
+                self.out.push('\n');
+            }
+            self.item_comments(item.span.start);
+            self.fmt_item(item);
+            self.comment_after(item.span.end);
+            self.out.push('\n');
+            previous = Some(&item.kind);
+            i += 1;
+        }
+        // Comments after the last declaration.
+        if self.next_comment < self.comments.len() {
+            if !self.out.is_empty() {
+                self.out.push('\n');
+            }
+            self.item_comments(usize::MAX);
+        }
+    }
+
+    fn fmt_item(&mut self, item: &Item) {
+        if item.test_only {
+            self.out.push_str("test ");
+        }
+        if item.vis == Visibility::Up {
+            self.out.push_str("up ");
+        }
+        match &item.kind {
+            ItemKind::Use { path, alias } => {
+                self.out.push_str("use ");
+                self.out.push_str(&path.join("."));
+                if let Some(a) = alias {
+                    self.out.push_str(" as ");
+                    self.out.push_str(a);
+                }
+            }
+            ItemKind::ExternFn {
+                dll,
+                name,
+                params,
+                variadic,
+                ret,
+                conv,
+            } => {
+                self.out.push_str("extern ");
+                push_string_literal(&mut self.out, dll);
+                self.out.push(' ');
+                if !conv.name().is_empty() {
+                    self.out.push_str(conv.name());
+                    self.out.push(' ');
+                }
+                self.fmt_extern_signature(name, params, *variadic, ret.as_ref());
+            }
+            ItemKind::ExternVar { dll, name, ty } => {
+                self.out.push_str("extern ");
+                push_string_literal(&mut self.out, dll);
+                self.out.push(' ');
+                self.fmt_extern_var(name, ty);
+            }
+            ItemKind::TypeDef {
+                name,
+                type_params,
+                body,
+            } => {
+                self.out.push_str("type ");
+                self.out.push_str(name);
+                if !type_params.is_empty() {
+                    self.out.push('[');
+                    for (idx, tp) in type_params.iter().enumerate() {
+                        if idx > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str(&tp.name);
+                        if !tp.bounds.is_empty() {
+                            self.out.push_str(": ");
+                            for (bi, b) in tp.bounds.iter().enumerate() {
+                                if bi > 0 {
+                                    self.out.push_str(" + ");
+                                }
+                                self.fmt_type(b);
+                            }
+                        }
+                    }
+                    self.out.push(']');
+                }
+                if let TypeDefBody::Union(_, Some(tag)) = body {
+                    self.out.push_str(": ");
+                    self.fmt_type(tag);
+                }
+                // A union's variants start on the next line, so nothing follows the `=`.
+                self.out.push_str(if matches!(body, TypeDefBody::Union(..)) { " =" } else { " = " });
+                match body {
+                    TypeDefBody::Alias(t) => self.fmt_type(t),
+                    TypeDefBody::Distinct(t) => {
+                        self.out.push_str("distinct ");
+                        self.fmt_type(t);
+                    }
+                    TypeDefBody::Interface(methods) => {
+                        self.out.push_str("interface {\n");
+                        self.indent += 1;
+                        for m in methods {
+                            self.comments_before(m.span.start);
+                            self.push_indent();
+                            self.out.push_str("fn ");
+                            self.out.push_str(&m.name);
+                            self.out.push('(');
+                            for (pi, p) in m.params.iter().enumerate() {
+                                if pi > 0 {
+                                    self.out.push_str(", ");
+                                }
+                                self.out.push_str(&p.name);
+                                self.out.push_str(": ");
+                                self.fmt_type(&p.ty);
+                            }
+                            self.out.push(')');
+                            if let Some(rt) = &m.ret {
+                                self.out.push_str(" -> ");
+                                self.fmt_type(rt);
+                            }
+                            // Comments stay where they were, as in a struct's body.
+                            self.comment_after(m.span.end);
+                            self.out.push('\n');
+                        }
+                        self.comments_before(item.span.end);
+                        self.indent -= 1;
+                        self.out.push('}');
+                    }
+                    TypeDefBody::Struct { layout, fields } => {
+                        self.out.push_str(&layout.prefix());
+                        self.out.push_str("{\n");
+                        self.indent += 1;
+                        for fd in fields {
+                            self.comments_before(fd.span.start);
+                            self.push_indent();
+                            self.out.push_str(&fd.name);
+                            self.out.push_str(": ");
+                            self.fmt_type(&fd.ty);
+                            if let Some(bits) = fd.bits {
+                                self.out.push_str(&format!(":{bits}"));
+                            }
+                            if let Some(def) = &fd.default {
+                                self.out.push_str(" = ");
+                                self.fmt_expr(def);
+                            }
+                            self.out.push(',');
+                            self.comment_after(fd.span.end);
+                            self.out.push('\n');
+                        }
+                        self.comments_before(item.span.end);
+                        self.indent -= 1;
+                        self.out.push('}');
+                    }
+                    TypeDefBody::Union(vars, _) => {
+                        self.out.push('\n');
+                        self.indent += 1;
+                        for (idx, v) in vars.iter().enumerate() {
+                            if idx > 0 {
+                                self.out.push('\n');
+                            }
+                            self.comments_before(v.span.start);
+                            self.push_indent();
+                            self.out.push_str("| ");
+                            self.out.push_str(&v.name);
+                            if !v.payload.is_empty() {
+                                self.out.push('(');
+                                for (pi, pt) in v.payload.iter().enumerate() {
+                                    if pi > 0 {
+                                        self.out.push_str(", ");
+                                    }
+                                    self.fmt_type(pt);
+                                }
+                                self.out.push(')');
+                            }
+                            if let (Some(value), Some(at)) = (v.value, v.value_span) {
+                                self.out.push_str(" = ");
+                                match self.src.get(at.start..at.end) {
+                                    Some(text) => self.out.push_str(text.trim()),
+                                    None => self.out.push_str(&value.to_string()),
+                                }
+                            }
+                            self.comment_after(v.span.end);
+                        }
+                        self.indent -= 1;
+                    }
+                }
+            }
+            ItemKind::Global {
+                mutable,
+                thread_local,
+                name,
+                ty,
+                init,
+            } => {
+                if *thread_local {
+                    self.out.push_str("threadlocal ");
+                }
+                self.out.push_str(if *mutable { "var " } else { "let " });
+                self.out.push_str(name);
+                if let Some(t) = ty {
+                    self.out.push_str(": ");
+                    self.fmt_type(t);
+                }
+                self.out.push_str(" = ");
+                self.fmt_expr(init);
+            }
+            ItemKind::FnDef {
+                name,
+                type_params,
+                params,
+                ret,
+                body,
+                conv,
+            } => {
+                self.out.push_str(conv.prefix());
+                self.out.push_str("fn ");
+                self.out.push_str(name);
+                if !type_params.is_empty() {
+                    self.out.push('[');
+                    for (idx, tp) in type_params.iter().enumerate() {
+                        if idx > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str(&tp.name);
+                        if !tp.bounds.is_empty() {
+                            self.out.push_str(": ");
+                            for (bi, b) in tp.bounds.iter().enumerate() {
+                                if bi > 0 {
+                                    self.out.push_str(" + ");
+                                }
+                                self.fmt_type(b);
+                            }
+                        }
+                    }
+                    self.out.push(']');
+                }
+                self.out.push('(');
+                self.fmt_params(params);
+                self.out.push(')');
+                if let Some(r) = ret {
+                    self.out.push_str(" -> ");
+                    self.fmt_type(r);
+                }
+                self.out.push(' ');
+                self.fmt_block(body);
+            }
+            ItemKind::Assert { cond } => {
+                self.out.push_str("assert(");
+                self.fmt_expr(cond);
+                self.out.push(')');
+            }
+            ItemKind::TestDef { name, expects, body } => {
+                self.out.push_str("test ");
+                push_string_literal(&mut self.out, name);
+                if let Some(text) = expects {
+                    self.out.push_str(" expects panic(");
+                    push_string_literal(&mut self.out, text);
+                    self.out.push(')');
+                }
+                self.out.push(' ');
+                self.fmt_block(body);
+            }
+        }
+    }
+
+    fn fmt_params(&mut self, params: &[Param]) {
+        for (i, p) in params.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.out.push_str(&p.name);
+            self.out.push_str(": ");
+            self.fmt_type(&p.ty);
+        }
+    }
+
+    fn fmt_type(&mut self, ty: &TypeExpr) {
+        match &ty.kind {
+            TypeExprKind::Value(e) => self.fmt_expr(e),
+            TypeExprKind::Named { module, name, args } => {
+                if let Some(m) = module {
+                    self.out.push_str(m);
+                    self.out.push('.');
+                }
+                self.out.push_str(name);
+                if !args.is_empty() {
+                    self.out.push('[');
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.fmt_type(a);
+                    }
+                    self.out.push(']');
+                }
+            }
+            TypeExprKind::Ptr(inner) => {
+                self.out.push('*');
+                self.fmt_type_atom(inner);
+            }
+            TypeExprKind::Optional(inner) => {
+                self.out.push('?');
+                self.fmt_type_atom(inner);
+            }
+            TypeExprKind::Slice(inner) => {
+                self.out.push_str("[]");
+                self.fmt_type_atom(inner);
+            }
+            TypeExprKind::Array { len, elem } => {
+                match len {
+                    ArrayLen::Lit(n) => {
+                        let len = self.array_len_as_written(ty).unwrap_or_else(|| n.to_string());
+                        self.out.push_str(&format!("[{len}]"));
+                    }
+                    ArrayLen::Const { module, name } => {
+                        self.out.push('[');
+                        if let Some(m) = module {
+                            self.out.push_str(m);
+                            self.out.push('.');
+                        }
+                        self.out.push_str(name);
+                        self.out.push(']');
+                    }
+                    // A length is read as a condition is: a `{` after it is not its own.
+                    ArrayLen::Expr(e) => {
+                        self.out.push('[');
+                        self.fmt_cond(e);
+                        self.out.push(']');
+                    }
+                }
+                self.fmt_type_atom(elem);
+            }
+            TypeExprKind::ErrorUnion { ok, err } => {
+                // `!` joins two single types and does not chain, and a function type on
+                // its left would take the `!` for its own return type.
+                if matches!(ok.kind, TypeExprKind::ErrorUnion { .. }) || ends_in_return_type(ok) {
+                    self.out.push('(');
+                    self.fmt_type(ok);
+                    self.out.push(')');
+                } else {
+                    self.fmt_type(ok);
+                }
+                self.out.push_str(" ! ");
+                self.fmt_type_atom(err);
+            }
+            TypeExprKind::Fn { params, ret, conv, variadic } => {
+                self.out.push_str(conv.prefix());
+                self.out.push_str("fn(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_type(p);
+                }
+                if *variadic {
+                    if !params.is_empty() {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str("...");
+                }
+                self.out.push(')');
+                if let Some(r) = ret {
+                    self.out.push_str(" -> ");
+                    self.fmt_type(r);
+                }
+            }
+            TypeExprKind::Tuple(elems) => {
+                self.out.push('(');
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_type(e);
+                }
+                // Without its comma a one-element tuple is the element in parentheses.
+                if elems.len() == 1 {
+                    self.out.push(',');
+                }
+                self.out.push(')');
+            }
+        }
+    }
+
+    /// Print a branch of an `if` expression: a block as written, a lone value between braces,
+    /// on lines of its own when the other branch is a block (`blocks`), else on one line.
+    fn fmt_branch(&mut self, e: &Expr, blocks: bool) {
+        if matches!(e.kind, ExprKind::Block { .. }) {
+            self.fmt_expr(e);
+        } else if blocks {
+            self.out.push_str("{\n");
+            self.indent += 1;
+            self.comments_before(e.span.start);
+            self.push_indent();
+            self.fmt_expr(e);
+            self.comment_after(e.span.end);
+            self.out.push('\n');
+            self.indent -= 1;
+            self.push_indent();
+            self.out.push('}');
+        } else {
+            self.out.push_str("{ ");
+            self.fmt_expr(e);
+            self.out.push_str(" }");
+        }
+    }
+
+    /// Before the statement starting at `pos`: one blank line if the source left at least one
+    /// after the statement ending at `prev_end`, then the comments in between, each followed
+    /// by a blank line if one followed it in the source.
+    fn stmt_gap(&mut self, prev_end: Option<usize>, pos: usize) {
+        if let Some(end) = prev_end {
+            let next = match self.comments.get(self.next_comment) {
+                Some(c) if c.start < pos => c.start,
+                _ => pos,
+            };
+            if self.line_of(next) > self.line_of(end.saturating_sub(1)) + 1 {
+                self.out.push('\n');
+            }
+        }
+        self.item_comments(pos);
+    }
+
+    fn fmt_block(&mut self, b: &Block) {
+        self.out.push_str("{\n");
+        self.indent += 1;
+        let mut prev_end = None;
+        for st in &b.stmts {
+            self.stmt_gap(prev_end, st.span.start);
+            self.push_indent();
+            self.fmt_stmt(st);
+            self.comment_after(st.span.end);
+            self.out.push('\n');
+            prev_end = Some(st.span.end);
+        }
+        // Comments before the closing brace.
+        self.comments_before(b.span.end.saturating_sub(1));
+        self.indent -= 1;
+        self.push_indent();
+        self.out.push('}');
+    }
+
+    fn fmt_stmt(&mut self, st: &Stmt) {
+        match &st.kind {
+            StmtKind::Let {
+                mutable,
+                name,
+                ty,
+                init,
+            } => {
+                self.out.push_str(if *mutable { "var " } else { "let " });
+                self.out.push_str(name);
+                if let Some(t) = ty {
+                    self.out.push_str(": ");
+                    self.fmt_type(t);
+                }
+                self.out.push_str(" = ");
+                self.fmt_expr(init);
+            }
+            StmtKind::LetTuple {
+                mutable,
+                names,
+                init,
+            } => {
+                self.out.push_str(if *mutable { "var (" } else { "let (" });
+                self.out.push_str(&names.join(", "));
+                self.out.push_str(") = ");
+                self.fmt_expr(init);
+            }
+            StmtKind::Assign { target, op, value } => {
+                self.fmt_stmt_start(target);
+                let sym = match op {
+                    AssignOp::Assign => " = ",
+                    AssignOp::AddAssign => " += ",
+                    AssignOp::SubAssign => " -= ",
+                    AssignOp::MulAssign => " *= ",
+                    AssignOp::AddWrapAssign => " +%= ",
+                    AssignOp::SubWrapAssign => " -%= ",
+                    AssignOp::MulWrapAssign => " *%= ",
+                    AssignOp::DivAssign => " /= ",
+                    AssignOp::ModAssign => " %= ",
+                    AssignOp::BitAndAssign => " &= ",
+                    AssignOp::BitOrAssign => " |= ",
+                    AssignOp::BitXorAssign => " ^= ",
+                    AssignOp::ShlAssign => " <<= ",
+                    AssignOp::ShrAssign => " >>= ",
+                };
+                self.out.push_str(sym);
+                self.fmt_expr(value);
+            }
+            StmtKind::Expr(e) => self.fmt_stmt_start(e),
+            StmtKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                self.out.push_str("if ");
+                self.fmt_cond(cond);
+                self.out.push(' ');
+                self.fmt_block(then_block);
+                if let Some(eb) = else_branch {
+                    self.out.push_str(" else ");
+                    match eb.as_ref() {
+                        ElseBranch::Block(b) => self.fmt_block(b),
+                        ElseBranch::ElseIf(elif) => self.fmt_stmt(elif),
+                    }
+                }
+            }
+            StmtKind::Loop { label, kind, body } => {
+                if let Some(lbl) = label {
+                    self.out.push('\'');
+                    self.out.push_str(lbl);
+                    self.out.push_str(": ");
+                }
+                self.out.push_str("loop ");
+                match kind {
+                    LoopKind::Infinite => {}
+                    LoopKind::While(c) => {
+                        self.fmt_cond(c);
+                        self.out.push(' ');
+                    }
+                    LoopKind::Range { var, start, end } => {
+                        self.out.push_str(var);
+                        self.out.push_str(" in ");
+                        self.fmt_cond(start);
+                        self.out.push_str("..");
+                        self.fmt_cond(end);
+                        self.out.push(' ');
+                    }
+                    LoopKind::Each {
+                        index_var,
+                        var,
+                        iterable,
+                    } => {
+                        if let Some(iv) = index_var {
+                            self.out.push_str(iv);
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str(var);
+                        self.out.push_str(" in ");
+                        self.fmt_cond(iterable);
+                        self.out.push(' ');
+                    }
+                }
+                self.fmt_block(body);
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                self.out.push_str("match ");
+                self.fmt_cond(scrutinee);
+                self.out.push_str(" {\n");
+                self.indent += 1;
+                for arm in arms {
+                    self.comments_before(arm.span.start);
+                    self.push_indent();
+                    self.fmt_pattern(&arm.pattern);
+                    if let Some(g) = &arm.guard {
+                        self.out.push_str(" if ");
+                        self.fmt_cond(g);
+                    }
+                    self.out.push_str(" => ");
+                    self.fmt_arm_body(arm);
+                    self.comment_after(arm.span.end);
+                    self.out.push('\n');
+                }
+                self.comments_before(st.span.end.saturating_sub(1));
+                self.indent -= 1;
+                self.push_indent();
+                self.out.push('}');
+            }
+            StmtKind::Defer(inner) => {
+                self.out.push_str("defer ");
+                self.fmt_stmt(inner);
+            }
+            StmtKind::ErrDefer(inner) => {
+                self.out.push_str("errdefer ");
+                self.fmt_stmt(inner);
+            }
+            StmtKind::Return(opt) => {
+                self.out.push_str("return");
+                if let Some(e) = opt {
+                    self.out.push(' ');
+                    self.fmt_expr(e);
+                }
+            }
+            StmtKind::Break(lbl) => {
+                self.out.push_str("break");
+                if let Some(l) = lbl {
+                    self.out.push_str(" '");
+                    self.out.push_str(l);
+                }
+            }
+            StmtKind::Continue(lbl) => {
+                self.out.push_str("continue");
+                if let Some(l) = lbl {
+                    self.out.push_str(" '");
+                    self.out.push_str(l);
+                }
+            }
+            StmtKind::Block(b) => self.fmt_block(b),
+            StmtKind::Assert { cond, message, .. } => {
+                self.out.push_str("assert(");
+                self.fmt_expr(cond);
+                for part in message {
+                    self.out.push_str(", ");
+                    self.fmt_expr(part);
+                }
+                self.out.push(')');
+            }
+            StmtKind::Panic { msg: Some(m) } => {
+                self.out.push_str("panic(");
+                self.fmt_expr(m);
+                self.out.push(')');
+            }
+            StmtKind::Panic { msg: None } => self.out.push_str("unreachable()"),
+        }
+    }
+
+    fn fmt_pattern(&mut self, p: &Pattern) {
+        match p {
+            Pattern::Wildcard => self.out.push('_'),
+            Pattern::Null => self.out.push_str("null"),
+            Pattern::Int(v) => self.out.push_str(&v.to_string()),
+            Pattern::Range { start, end } => {
+                self.out.push_str(&start.to_string());
+                self.out.push_str("..=");
+                self.out.push_str(&end.to_string());
+            }
+            Pattern::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
+            Pattern::Variant { ty_path, args } => {
+                self.out.push_str(&ty_path.join("."));
+                if !args.is_empty() {
+                    self.out.push('(');
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.fmt_pattern(a);
+                    }
+                    self.out.push(')');
+                }
+            }
+            Pattern::Or(pats) => {
+                for (i, sub) in pats.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(" | ");
+                    }
+                    self.fmt_pattern(sub);
+                }
+            }
+        }
+    }
+
+    /// A number as the source spells it (`0xFF`, `0b1010`, `1_000_000`, `1.5e-9`): its span is
+    /// its own token, so the text reads back as the same value. Strings and characters are
+    /// written from their bytes instead, so that a control code never stays in the source.
+    fn number_as_written(&self, e: &Expr) -> Option<String> {
+        let text = self.src.get(e.span.start..e.span.end)?;
+        let number = !text.is_empty()
+            && text.as_bytes()[0].is_ascii_digit()
+            && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'));
+        number.then(|| text.to_string())
+    }
+
+    /// An array length written as a number (`[0x100]u8`) as the source spells it. The length
+    /// keeps only its value, so the text is read between the type's brackets.
+    fn array_len_as_written(&self, ty: &TypeExpr) -> Option<String> {
+        let text = self.src.get(ty.span.start..ty.span.end)?;
+        let inner = text.strip_prefix('[')?.split(']').next()?.trim();
+        let number = !inner.is_empty()
+            && inner.as_bytes()[0].is_ascii_digit()
+            && inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        number.then(|| inner.to_string())
+    }
+
+    fn fmt_expr(&mut self, e: &Expr) {
+        if matches!(e.kind, ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_))
+            && let Some(text) = self.number_as_written(e)
+        {
+            self.out.push_str(&text);
+            return;
+        }
+        match &e.kind {
+            ExprKind::Int(v) => self.out.push_str(&v.to_string()),
+            ExprKind::UInt(v) => self.out.push_str(&v.to_string()),
+            // A literal too large for an `f64` is infinity, which has no spelling of its
+            // own: it is written as such a literal again.
+            ExprKind::Float(v) if *v == f64::INFINITY => self.out.push_str("1e999"),
+            ExprKind::Float(v) => {
+                let s = v.to_string();
+                self.out.push_str(&s);
+                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                    self.out.push_str(".0");
+                }
+            }
+            ExprKind::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
+            ExprKind::Null => self.out.push_str("null"),
+            ExprKind::Ident(n) => self.out.push_str(n),
+            ExprKind::Char(c) => match *c {
+                b'\n' => self.out.push_str("'\\n'"),
+                b'\r' => self.out.push_str("'\\r'"),
+                b'\t' => self.out.push_str("'\\t'"),
+                b'\\' => self.out.push_str("'\\\\'"),
+                b'\'' => self.out.push_str("'\\''"),
+                b'\0' => self.out.push_str("'\\0'"),
+                // A printable character is written as itself; any other byte as an escape,
+                // so that a control code never sits invisibly in the source.
+                other if (0x20..0x7f).contains(&other) => self.out.push_str(&format!("'{}'", other as char)),
+                other => self.out.push_str(&format!("'\\x{other:02X}'")),
+            },
+            ExprKind::Str(s) => push_string_literal(&mut self.out, s),
+            ExprKind::Unary { op, expr } => {
+                let sym = match op {
+                    UnaryOp::Neg => "-",
+                    UnaryOp::Not => "!",
+                    UnaryOp::BitNot => "~",
+                    // Written as built-ins, `sqrt_f64(x)`, which the parser makes `Builtin`.
+                    UnaryOp::Sqrt | UnaryOp::SqrtF32 | UnaryOp::Popcnt | UnaryOp::Ctz | UnaryOp::Clz => {
+                        unreachable!("the parser makes these built-in calls")
+                    }
+                };
+                self.out.push_str(sym);
+                self.fmt_operand(expr, PREFIX);
+            }
+            ExprKind::Binary { op, wrapping, left, right } => {
+                // Operators of one rank group from the left, so the right operand has to
+                // be tighter than this operator and the left one only as tight.
+                self.fmt_operand(left, rank(e));
+                let sym = match op {
+                    BinaryOp::Add => " + ",
+                    BinaryOp::Sub => " - ",
+                    BinaryOp::Mul => " * ",
+                    BinaryOp::Div => " / ",
+                    BinaryOp::Mod => " % ",
+                    BinaryOp::BitAnd => " & ",
+                    BinaryOp::BitOr => " | ",
+                    BinaryOp::BitXor => " ^ ",
+                    BinaryOp::Shl => " << ",
+                    BinaryOp::Shr => " >> ",
+                    BinaryOp::Eq => " == ",
+                    BinaryOp::Ne => " != ",
+                    BinaryOp::Lt => " < ",
+                    BinaryOp::Le => " <= ",
+                    BinaryOp::Gt => " > ",
+                    BinaryOp::Ge => " >= ",
+                    BinaryOp::And => " && ",
+                    BinaryOp::Or => " || ",
+                    BinaryOp::Rotl64 | BinaryOp::Rotr64 | BinaryOp::Rotl32 | BinaryOp::Rotr32 => unreachable!("rotations have no syntax"),
+                };
+                let sym = match (wrapping, op) {
+                    (true, BinaryOp::Add) => " +% ",
+                    (true, BinaryOp::Sub) => " -% ",
+                    (true, BinaryOp::Mul) => " *% ",
+                    _ => sym,
+                };
+                self.out.push_str(sym);
+                self.fmt_operand(right, rank(e) + 1);
+            }
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
+                // `a[i](x)` is a call of `a` with the type argument `i` when `i` could be
+                // a type, so an index that is called keeps its parentheses then.
+                let generic_call = type_args.is_empty()
+                    && (matches!(&callee.kind, ExprKind::Index { index, .. } if reads_as_type(index))
+                        || matches!(&callee.kind, ExprKind::Instantiate { .. }));
+                // A name the parser reads as a built-in when a `(` follows it (`assert`,
+                // `popcnt_u64`, ...) is a call of the user's own function only in
+                // parentheses, so those stay.
+                let reserved_callee = matches!(&callee.kind, ExprKind::Ident(name) if crate::builtins::parser_reserves(name));
+                if generic_call || reserved_callee {
+                    self.fmt_parens(callee);
+                } else {
+                    self.fmt_operand(callee, POSTFIX);
+                }
+                if !type_args.is_empty() {
+                    self.out.push('[');
+                    for (i, t) in type_args.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.fmt_type(t);
+                    }
+                    self.out.push(']');
+                }
+                self.out.push('(');
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_expr(a);
+                }
+                self.out.push(')');
+            }
+            ExprKind::Field { base, name } => {
+                // `t.0.1` is `t` and the number `0.1`, so `(t.0).1` keeps its parentheses.
+                let decimal = is_tuple_index(name)
+                    && match &base.kind {
+                        ExprKind::Field { name: inner, .. } => is_tuple_index(inner),
+                        ExprKind::Int(_) | ExprKind::UInt(_) => true,
+                        _ => false,
+                    };
+                if decimal {
+                    self.fmt_parens(base);
+                } else {
+                    self.fmt_operand(base, POSTFIX);
+                }
+                self.out.push('.');
+                self.out.push_str(name);
+            }
+            ExprKind::Index { base, index } => {
+                self.fmt_operand(base, POSTFIX);
+                self.out.push('[');
+                self.fmt_expr(index);
+                self.out.push(']');
+            }
+            ExprKind::Instantiate { base, type_args } => {
+                self.fmt_operand(base, POSTFIX);
+                self.out.push('[');
+                for (i, t) in type_args.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_type(t);
+                }
+                self.out.push(']');
+            }
+            ExprKind::SliceExpr { base, start, end } => {
+                self.fmt_operand(base, POSTFIX);
+                self.out.push('[');
+                if let Some(s) = start {
+                    self.fmt_expr(s);
+                }
+                self.out.push_str("..");
+                if let Some(en) = end {
+                    self.fmt_expr(en);
+                }
+                self.out.push(']');
+            }
+            ExprKind::Deref(inner) => {
+                self.fmt_operand(inner, POSTFIX);
+                self.out.push_str(".*");
+            }
+            ExprKind::AddrOf(inner) => {
+                self.out.push('&');
+                // `&&x` is the operator `&&`, so the address of an address is `&(&x)`.
+                if matches!(inner.kind, ExprKind::AddrOf(_)) {
+                    self.fmt_parens(inner);
+                } else {
+                    self.fmt_operand(inner, PREFIX);
+                }
+            }
+            ExprKind::Cast { expr, ty } => {
+                self.fmt_operand(expr, CAST);
+                self.out.push_str(" as ");
+                self.fmt_type(ty);
+            }
+            ExprKind::Builtin { op, ty, field, args } => {
+                // Written as its table entry's name with its arguments: the type first for
+                // one that takes a type, then the field name or the values.
+                self.out.push_str(crate::builtins::def_of(*op).name);
+                self.out.push('(');
+                let mut first = true;
+                if let Some(ty) = ty {
+                    self.fmt_type(ty);
+                    first = false;
+                }
+                if let Some(field) = field {
+                    self.out.push_str(", ");
+                    self.out.push_str(field);
+                }
+                for a in args {
+                    if !first {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_expr(a);
+                    first = false;
+                }
+                self.out.push(')');
+            }
+            ExprKind::StructLit {
+                module,
+                name,
+                type_args,
+                fields,
+            } => {
+                if let Some(m) = module {
+                    self.out.push_str(m);
+                    self.out.push('.');
+                }
+                self.out.push_str(name);
+                if !type_args.is_empty() {
+                    self.out.push('[');
+                    for (i, t) in type_args.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.fmt_type(t);
+                    }
+                    self.out.push(']');
+                }
+                self.out.push_str(" { ");
+                for (i, (fnm, fv)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(fnm);
+                    self.out.push_str(": ");
+                    self.fmt_expr(fv);
+                }
+                self.out.push_str(" }");
+            }
+            ExprKind::ArrayLit(elems) => {
+                self.out.push('[');
+                for (i, el) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_expr(el);
+                }
+                self.out.push(']');
+            }
+            ExprKind::ArrayRepeat { val, count } => {
+                self.out.push('[');
+                self.fmt_expr(val);
+                self.out.push_str("; ");
+                self.fmt_expr(count);
+                self.out.push(']');
+            }
+            ExprKind::TupleLit(elems) => {
+                self.out.push('(');
+                for (i, el) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_expr(el);
+                }
+                // Without its comma a one-element tuple is the element in parentheses.
+                if elems.len() == 1 {
+                    self.out.push(',');
+                }
+                self.out.push(')');
+            }
+            ExprKind::Ok(inner) => {
+                self.out.push_str("ok(");
+                if let Some(inner) = inner {
+                    self.fmt_expr(inner);
+                }
+                self.out.push(')');
+            }
+            ExprKind::Err(inner) => {
+                self.out.push_str("err(");
+                self.fmt_expr(inner);
+                self.out.push(')');
+            }
+            ExprKind::Try(inner) => {
+                self.out.push_str("try ");
+                self.fmt_operand(inner, PREFIX);
+            }
+            ExprKind::Catch {
+                expr,
+                err_binding,
+                handler,
+            } => {
+                // What `catch` applies to is an operand like any other. One more `catch`
+                // may stand there bare only if its handler is a block: a fallback written
+                // without braces runs on and would take the second `catch` for itself.
+                let chained = matches!(&expr.kind,
+                    ExprKind::Catch { handler: inner, .. } if catch_fallback(inner).is_none());
+                if chained {
+                    self.fmt_expr(expr);
+                } else {
+                    self.fmt_operand(expr, 1);
+                }
+                self.out.push_str(" catch ");
+                if let Some(eb) = err_binding {
+                    self.out.push('|');
+                    self.out.push_str(eb);
+                    self.out.push_str("| ");
+                }
+                match catch_fallback(handler) {
+                    Some(fallback) => self.fmt_expr(fallback),
+                    None => self.fmt_block(handler),
+                }
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                // Once one branch is a block, both are written as blocks. `else if` reads
+                // back as the `if` expression it is.
+                let blocks = [then_expr, else_expr].iter().any(|b| matches!(b.kind, ExprKind::Block { .. }));
+                self.out.push_str("if ");
+                self.fmt_cond(cond);
+                self.out.push(' ');
+                self.fmt_branch(then_expr, blocks);
+                self.out.push_str(" else ");
+                if matches!(else_expr.kind, ExprKind::IfExpr { .. }) {
+                    self.fmt_expr(else_expr);
+                } else {
+                    self.fmt_branch(else_expr, blocks);
+                }
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.out.push_str("match ");
+                self.fmt_cond(scrutinee);
+                self.out.push_str(" {\n");
+                self.indent += 1;
+                for arm in arms {
+                    self.comments_before(arm.span.start);
+                    self.push_indent();
+                    self.fmt_pattern(&arm.pattern);
+                    if let Some(g) = &arm.guard {
+                        self.out.push_str(" if ");
+                        self.fmt_cond(g);
+                    }
+                    self.out.push_str(" => ");
+                    self.fmt_expr(&arm.value);
+                    self.comment_after(arm.span.end);
+                    self.out.push('\n');
+                }
+                self.comments_before(e.span.end.saturating_sub(1));
+                self.indent -= 1;
+                self.push_indent();
+                self.out.push('}');
+            }
+            ExprKind::Block { stmts, value } => {
+                self.out.push_str("{\n");
+                self.indent += 1;
+                let mut prev_end = None;
+                for st in stmts {
+                    self.stmt_gap(prev_end, st.span.start);
+                    self.push_indent();
+                    self.fmt_stmt(st);
+                    self.comment_after(st.span.end);
+                    self.out.push('\n');
+                    prev_end = Some(st.span.end);
+                }
+                // The value is the last line. An `if` or `match` there reads back as the
+                // expression it is, since the block's last line is its value.
+                self.stmt_gap(prev_end, value.span.start);
+                self.push_indent();
+                self.fmt_expr(value);
+                self.comment_after(value.span.end);
+                self.out.push('\n');
+                self.comments_before(e.span.end.saturating_sub(1));
+                self.indent -= 1;
+                self.push_indent();
+                self.out.push('}');
+            }
+            ExprKind::FnLit { params, ret, body } => {
+                self.out.push_str("fn(");
+                self.fmt_params(params);
+                self.out.push(')');
+                if let Some(r) = ret {
+                    self.out.push_str(" -> ");
+                    self.fmt_type(r);
+                }
+                self.out.push(' ');
+                self.fmt_block(body);
+            }
+        }
+    }
+}

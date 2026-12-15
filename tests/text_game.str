@@ -1,0 +1,153 @@
+//! Verification tests for Checkpoint C: T2 (`kit.text.game`).
+use kit.text.atlas
+use kit.text.font
+use kit.text.game
+use kit.text.label
+use kit.text.typography
+use std.mem
+use std.vec
+
+fn drain_uploads(pages: *atlas.Atlas) -> i64 {
+    var bytes: i64 = 0
+    loop i in 0..pages.count as i64 {
+        var u = atlas.Upload {}
+        if !pages.pending(i as i32, &u) { continue }
+        bytes += (u.bounds.right - u.bounds.left) as i64 * (u.bounds.bottom - u.bounds.top) as i64
+        assert(pages.ack(u))
+    }
+    return bytes
+}
+
+test "t2_prewarm_digits_and_zero_upload_changing_timer" {
+    let alloc = &mem.heap
+    var ctx = label.Context.new(alloc)
+    defer ctx.free()
+    assert(ctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(256, 256, 2))
+
+    let st = label.Style { font: font.Spec { family: "Consolas", size: 15.0 }, scale: 1.0 }
+    let nm = game.measure_numeric_cells(&ctx, st, alloc)
+    assert(nm.max_digit_w > 4.0 && nm.line_height > 8.0)
+
+    assert(pages.begin_frame())
+    let pre = game.prewarm_chars(&ctx, &pages, st, "0123456789:.-", alloc)
+    assert(pre >= 13)
+    let warm_bytes = drain_uploads(&pages)
+    pages.end_frame()
+    assert(warm_bytes > 0)
+
+    // Changing timer across 10 distinct values after prewarming must upload 0 new dirty bytes!
+    var timer = label.Label.new(alloc)
+    defer timer.free()
+    timer.set_style(st)
+    let clip = atlas.Rect { right: 400, bottom: 100 }
+    let samples = ["00:00.1", "00:01.2", "00:02.3", "00:03.4", "00:04.5", "00:05.6", "00:06.7", "00:07.8", "00:08.9", "01:23.4"]
+    var extra_bytes: i64 = 0
+    loop s in samples[0..samples.len] {
+        timer.set_text(s)
+        assert(pages.begin_frame())
+        assert(timer.prepare(&ctx, &pages, label.Constraints {}, 10, 10, clip, 0xFFFFFF, 255))
+        extra_bytes += drain_uploads(&pages)
+        pages.end_frame()
+    }
+    assert(extra_bytes == 0)
+}
+
+test "t2_dialogue_reveal_clusters_single_shape_and_utf8_offsets" {
+    let alloc = &mem.heap
+    // Combining mark (e + U+0301 = 1 cluster, 3 UTF-8 bytes), emoji ZWJ (1 cluster), and mixed RTL
+    var ends = vec.Vec.new[i64](alloc)
+    defer ends.free()
+    let combo = "Cafe\xCC\x81!"
+    game.collect_clusters(combo, &ends)
+    // C, a, f, (e + combining acute), ! => 5 clusters, final offset == combo.len
+    assert(ends.len == 5)
+    assert(ends.ptr[3] == 6)
+    assert(ends.ptr[4] == combo.len)
+
+    // Mixed RTL UTF-8 ("Hi שלום")
+    let rtl = "Hi \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D"
+    game.collect_clusters(rtl, &ends)
+    assert(ends.len == 7)
+    assert(ends.ptr[ends.len - 1] == rtl.len)
+
+    // Single-shape dialogue reveal across incremental ticks, pause, tint/pos change, and skip
+    var ctx = label.Context.new(alloc)
+    defer ctx.free()
+    assert(ctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(256, 256, 2))
+
+    var dlg = game.DialogueReveal.new(alloc)
+    defer dlg.free()
+    dlg.set_style(label.Style { font: font.Spec { family: "Segoe UI", size: 15.0 }, scale: 1.0, wrap: true })
+    dlg.set_text("Relay 07 online: check cooling valve.", 20.0)
+    assert(dlg.total_clusters() == 37)
+
+    let clip = atlas.Rect { right: 640, bottom: 200 }
+    let cons = label.Constraints { max_width: 180 }
+
+    // Frame 0: 0 clusters revealed
+    assert(pages.begin_frame())
+    assert(dlg.prepare(&ctx, &pages, cons, 20, 20, clip, 0xFFFFFF, 255))
+    assert(dlg.quads().len == 0)
+    let shapes_after_first = dlg.lbl.shape_count
+    assert(shapes_after_first == 1)
+    _ = drain_uploads(&pages)
+    pages.end_frame()
+
+    // Advance 0.5s => 10 clusters; pause blocks further advance; tint/move does not reshape!
+    assert(dlg.advance(0.5))
+    assert(dlg.revealed_clusters == 10)
+    dlg.set_paused(true)
+    assert(!dlg.advance(1.0))
+    assert(dlg.revealed_clusters == 10)
+
+    assert(pages.begin_frame())
+    assert(dlg.prepare(&ctx, &pages, cons, 40, 28, clip, 0xFFC258, 220))
+    let mid_quads = dlg.quads().len
+    assert(mid_quads > 0)
+    assert(dlg.lbl.shape_count == shapes_after_first)
+    pages.end_frame()
+
+    // Skip to end reveals all quads without reshaping
+    dlg.skip_to_end()
+    assert(dlg.is_complete())
+    assert(pages.begin_frame())
+    assert(dlg.prepare(&ctx, &pages, cons, 40, 28, clip, 0xFFFFFF, 255))
+    assert(dlg.quads().len >= mid_quads)
+    assert(dlg.lbl.shape_count == shapes_after_first)
+    pages.end_frame()
+
+    // Regression: revealing 1 cluster of "ABCDE" must emit exactly 1 quad (not bleed ahead!)
+    dlg.set_text("ABCDE", 20.0)
+    dlg.set_revealed_clusters(1)
+    assert(pages.begin_frame())
+    assert(dlg.prepare(&ctx, &pages, cons, 20, 20, clip, 0xFFFFFF, 255))
+    assert(dlg.quads().len == 1)
+    dlg.set_revealed_clusters(3)
+    assert(dlg.prepare(&ctx, &pages, cons, 20, 20, clip, 0xFFFFFF, 255))
+    assert(dlg.quads().len == 3)
+    pages.end_frame()
+}
+
+test "t2_inline_icon_keycap_placement_and_wrapping" {
+    let alloc = &mem.heap
+    let items = [
+        game.InlineItem { kind: game.InlineKind.Text, text: "Press ", width: 42.0, height: 16.0, baseline: 13.0 },
+        game.InlineItem { kind: game.InlineKind.Icon, icon_id: 7, width: 20.0, height: 20.0, baseline: 15.0, allow_break_before: false },
+        game.InlineItem { kind: game.InlineKind.Text, text: " to override bulkhead lock", width: 160.0, height: 16.0, baseline: 13.0, allow_break_before: true },
+    ]
+    var lay = game.InlineLayout.new(alloc)
+    defer lay.free()
+    game.layout_inline_runs(items[0..3], 120.0, 4.0, &lay)
+    // First two items stay together (42 + 20 = 62 <= 120); third wraps to line 1
+    assert(lay.line_count == 2)
+    assert(lay.placements.len == 3)
+    assert(lay.placements.ptr[0].line == 0 && lay.placements.ptr[1].line == 0 && lay.placements.ptr[2].line == 1)
+    // Baseline alignment on line 0: icon baseline=15, text baseline=13 => text y = 2.0, icon y = 0.0
+    assert(lay.placements.ptr[0].y == 2.0 && lay.placements.ptr[1].y == 0.0)
+}

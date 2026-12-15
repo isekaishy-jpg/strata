@@ -1,0 +1,5628 @@
+//! Strata IR Optimization Pass:
+//! 1. Constant folding & algebraic simplification (single-assignment vregs)
+//! 2. Constant branch folding
+//! 3. Iterative Dead Code Elimination (DCE)
+//! 4. Unreachable basic block pruning
+//! 5. Whole-program pruning of dead functions, unused extern imports and unreferenced
+//!    module-level data (tree shaking)
+//! 6. Tail calls: self tail calls become loops; other calls in tail position become `jmp`
+//! 7. Constant-offset reads of module-level `let` globals become constants
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use crate::ast::{BinaryOp, UnaryOp};
+use crate::ir::*;
+use crate::types::{ExternId, FnId, GlobalId};
+
+pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
+    let read_only: HashMap<GlobalId, &IrGlobal> = prog
+        .globals
+        .iter()
+        .filter(|g| g.read_only)
+        .map(|g| (g.id, g))
+        .collect();
+    for f in &mut prog.functions {
+        use_callers_copy(f);
+        fold_read_only_global_loads(f, &read_only);
+        optimize_fn(f);
+        // Optimization turns constant indexing (`T[2]`) into constant offsets; fold those too.
+        if fold_read_only_global_loads(f, &read_only) {
+            optimize_fn(f);
+        }
+    }
+    if inline_small_functions(prog) {
+        // Inlining can bring an interface value's making and its use into one function, where
+        // the method it calls becomes known.
+        let read_only: HashMap<GlobalId, &IrGlobal> = prog.globals.iter().filter(|g| g.read_only).map(|g| (g.id, g)).collect();
+        for f in &mut prog.functions {
+            fold_read_only_global_loads(f, &read_only);
+            optimize_fn(f);
+        }
+    }
+    if !keep_all_fns {
+        prune_unreachable(prog);
+    }
+    form_tail_calls(prog);
+    form_switches(prog);
+}
+
+/// Records and arrays above this size passed by value are used where the caller put them.
+/// Smaller ones are still copied: the copy is cheap, and in a slot of the function's own the
+/// optimizer can split them into registers.
+const CALLERS_COPY_MIN: usize = 65;
+
+/// A record or array passed by value arrives as the address of a copy the caller made for
+/// this one call (or, from foreign code, the copy the Windows x64 convention has the caller
+/// make), which the function may change as its own. A large one is used there, instead of
+/// being copied a second time into a slot of this frame: every `SlotAddr` of that slot becomes
+/// the parameter's address, and the opening copy goes.
+///
+/// A function that calls itself keeps its copies. A call to itself in tail position becomes a
+/// jump back to the start that reuses the frame, and it may hand over temporaries of that very
+/// frame; the opening copies are what move them out of the way (see `slots_handed_to_self`).
+fn use_callers_copy(f: &mut IrFn) {
+    if f.blocks.is_empty() {
+        return;
+    }
+    let calls_itself = f
+        .blocks
+        .iter()
+        .any(|bb| bb.instrs.iter().any(|ins| matches!(ins, Instr::Call { fn_id, .. } if *fn_id == f.id)));
+    if calls_itself {
+        return;
+    }
+    let params: HashSet<VReg> = f.params.iter().map(|&(p, _)| p).collect();
+    let mut defs = vec![0u32; f.vreg_types.len()];
+    let mut slot_of: Vec<Option<SlotId>> = vec![None; f.vreg_types.len()];
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                defs[d] += 1;
+                if let Instr::SlotAddr { slot, .. } = ins {
+                    slot_of[d] = Some(*slot);
+                }
+            }
+        }
+    }
+    // Each opening copy of a large parameter into a slot that nothing before it touches.
+    let mut moved: Vec<(usize, SlotId, VReg)> = Vec::new();
+    for (k, ins) in f.blocks[0].instrs.iter().enumerate() {
+        let Instr::MemCopy { dst, src, size } = *ins else { continue };
+        if !params.contains(&src) || size < CALLERS_COPY_MIN || defs[dst] != 1 || defs[src] != 0 {
+            continue;
+        }
+        let Some(slot) = slot_of[dst] else { continue };
+        if f.slots[slot].size != size || moved.iter().any(|&(_, s, p)| s == slot || p == src) {
+            continue;
+        }
+        let touched_before = f.blocks[0].instrs[..k].iter().any(|i| match i {
+            Instr::SlotAddr { dst: d, slot: s } => *s == slot && *d != dst,
+            _ => false,
+        });
+        if !touched_before {
+            moved.push((k, slot, src));
+        }
+    }
+    if moved.is_empty() {
+        return;
+    }
+    for &(k, _, _) in moved.iter().rev() {
+        f.blocks[0].instrs.remove(k);
+    }
+    for bb in &mut f.blocks {
+        for ins in &mut bb.instrs {
+            if let Instr::SlotAddr { dst, slot } = *ins
+                && let Some(&(_, _, param)) = moved.iter().find(|&&(_, s, _)| s == slot)
+            {
+                *ins = Instr::Copy { dst, src: param };
+            }
+        }
+    }
+}
+
+/// Replace loads at a constant offset into a module-level `let` with the initializer's value;
+/// returns whether anything changed.
+/// Those globals live in read-only memory, so their bytes never change after linking. The
+/// relocated `str` pointer at offset 0 of a string global is left as a load; a word holding a
+/// function's address becomes that address, and a call through it a direct call.
+fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGlobal>) -> bool {
+    if read_only.is_empty() {
+        return false;
+    }
+    let mut def_count = vec![0usize; f.vreg_types.len()];
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                def_count[d] += 1;
+            }
+        }
+    }
+    for &(p, _) in &f.params {
+        def_count[p] += 1;
+    }
+
+    // Single-definition vregs holding `&global + constant offset`.
+    let mut addr_of: HashMap<VReg, (GlobalId, i64)> = HashMap::new();
+    loop {
+        let before = addr_of.len();
+        for bb in &f.blocks {
+            for ins in &bb.instrs {
+                match *ins {
+                    Instr::GlobalAddr { dst, global_id }
+                        if def_count[dst] == 1 && read_only.contains_key(&global_id) =>
+                    {
+                        addr_of.insert(dst, (global_id, 0));
+                    }
+                    Instr::AddImm { dst, src, imm } if def_count[dst] == 1 => {
+                        if let Some(&(gid, off)) = addr_of.get(&src) {
+                            addr_of.insert(dst, (gid, off + imm));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if addr_of.len() == before {
+            break;
+        }
+    }
+    if addr_of.is_empty() {
+        return false;
+    }
+
+    let mut folded = false;
+    for bb in &mut f.blocks {
+        for ins in &mut bb.instrs {
+            let Instr::Load {
+                dst,
+                addr,
+                size,
+                signed,
+            } = *ins
+            else {
+                continue;
+            };
+            let Some(&(gid, off)) = addr_of.get(&addr) else {
+                continue;
+            };
+            let g = read_only[&gid];
+            let width = mem_size_bytes(size);
+            if off < 0 || off + width > g.init_bytes.len() as i64 {
+                continue;
+            }
+            if g.init_str.is_some() && off < 8 {
+                continue; // pointer filled in by the linker
+            }
+            if let Some(&(_, fn_id)) = g.init_fns.iter().find(|&&(at, _)| at as i64 == off) {
+                if size == MemSize::B8 {
+                    *ins = Instr::FnAddr { dst, fn_id };
+                    folded = true;
+                }
+                continue;
+            }
+            if g.init_fns.iter().map(|&(at, _)| at).chain(g.init_self.iter().map(|&(at, _)| at)).any(|at| (at as i64) < off + width && off < at as i64 + 8) {
+                continue; // part of an address filled in by the linker
+            }
+            let bytes = &g.init_bytes[off as usize..(off + width) as usize];
+            let mut raw = [0u8; 8];
+            raw[..bytes.len()].copy_from_slice(bytes);
+            let word = u64::from_le_bytes(raw);
+            *ins = match size {
+                MemSize::F64 => Instr::ConstFloat {
+                    dst,
+                    val: f64::from_bits(word),
+                },
+                MemSize::F32 => Instr::ConstFloat {
+                    dst,
+                    val: f32::from_bits(word as u32) as f64,
+                },
+                _ => {
+                    let bits = (width * 8) as u32;
+                    let val = if bits == 64 {
+                        word as i64
+                    } else if signed {
+                        ((word << (64 - bits)) as i64) >> (64 - bits)
+                    } else {
+                        word as i64
+                    };
+                    Instr::ConstInt { dst, val }
+                }
+            };
+            folded = true;
+        }
+    }
+    folded
+}
+
+fn optimize_fn(f: &mut IrFn) {
+    // Pass -1: Tail-Call Optimization — turn direct self-tail-recursion into a loop
+    tco_fn(f);
+
+    // Split aggregates whose address never escapes into their fields, so that Mem2Reg can
+    // keep the fields in registers. It runs first: lowering forms field addresses with
+    // `AddImm`, which is all it needs, and one optimizer run then covers everything.
+    while sroa_fn(f) {}
+
+    // Pass 0: Mem2Reg — promote non-address-taken scalar stack slots to VRegs
+    mem2reg_fn(f);
+    remove_dead_redefinitions(f);
+
+    optimize_fn_inner(f, true);
+}
+
+/// Scalar replacement of aggregates. A slot of up to 64 bytes whose address is only used to
+/// load or store its fields at constant offsets, to zero whole fields, or to copy the whole
+/// slot becomes one slot per field, which Mem2Reg can then promote. Copies and zeroing become
+/// field-by-field loads and stores. A slot whose address goes anywhere else (a call, a store,
+/// a return) is left alone. Returns whether anything changed.
+///
+/// The fields are the ranges the function loads and stores, which must not overlap; the bytes
+/// between them become filler pieces, so a copy still moves every byte of the slot.
+fn sroa_fn(f: &mut IrFn) -> bool {
+    let n = f.vreg_types.len();
+    let mut defs = vec![0usize; n];
+    for &(p, _) in &f.params {
+        defs[p] += 1;
+    }
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                defs[d] += 1;
+            }
+        }
+    }
+    // Each vreg that is an address inside a slot: which slot, and at what offset.
+    let mut at: HashMap<VReg, (SlotId, i64)> = HashMap::new();
+    loop {
+        let mut changed = false;
+        for bb in &f.blocks {
+            for ins in &bb.instrs {
+                match *ins {
+                    Instr::SlotAddr { dst, slot } if defs[dst] == 1 && !at.contains_key(&dst) => {
+                        at.insert(dst, (slot, 0));
+                        changed = true;
+                    }
+                    Instr::AddImm { dst, src, imm } if defs[dst] == 1 && !at.contains_key(&dst) => {
+                        if let Some(&(s, o)) = at.get(&src) {
+                            at.insert(dst, (s, o + imm));
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let ns = f.slots.len();
+    // A named local of a `--debug` build stays whole in its slot, where a debugger reads it.
+    let mut ok: Vec<bool> = f.slots.iter().map(|s| (2..=64).contains(&s.size) && s.align <= 8 && s.local.is_none()).collect();
+    // The ranges each slot is loaded and stored in, with the access kind of each.
+    let mut access: Vec<Vec<(usize, MemSize)>> = vec![Vec::new(); ns];
+    // Zeroing inside each slot: (start, length).
+    let mut zeroed: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ns];
+    let mut used = HashSet::new();
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            used.clear();
+            collect_used_vregs(ins, &mut used);
+            for &u in &used {
+                let Some(&(s, o)) = at.get(&u) else { continue };
+                let in_slot = |len: usize| o >= 0 && (o as usize) + len <= f.slots[s].size;
+                let allowed = match *ins {
+                    Instr::Load { addr, size, .. } if addr == u => {
+                        let len = mem_size_bytes(size) as usize;
+                        let good = in_slot(len) && (o as usize).is_multiple_of(len);
+                        if good {
+                            access[s].push((o as usize, size));
+                        }
+                        good
+                    }
+                    Instr::Store { addr, val, size } if addr == u && val != u => {
+                        let len = mem_size_bytes(size) as usize;
+                        let good = in_slot(len) && (o as usize).is_multiple_of(len);
+                        if good {
+                            access[s].push((o as usize, size));
+                        }
+                        good
+                    }
+                    Instr::AddImm { dst, src, .. } if src == u => at.contains_key(&dst),
+                    Instr::MemZero { dst, size } if dst == u => {
+                        let good = in_slot(size);
+                        if good {
+                            zeroed[s].push((o as usize, size));
+                        }
+                        good
+                    }
+                    Instr::MemCopy { dst, src, size } => {
+                        (dst == u) != (src == u) && o == 0 && size == f.slots[s].size
+                    }
+                    _ => false,
+                };
+                if !allowed {
+                    ok[s] = false;
+                }
+            }
+        }
+        let mut escape = |v: VReg| {
+            if let Some(&(s, _)) = at.get(&v) {
+                ok[s] = false;
+            }
+        };
+        match &bb.term {
+            Terminator::Branch { cond, .. } => escape(*cond),
+            Terminator::Ret(Some((v, _))) => escape(*v),
+            Terminator::TailCall { target, args } => {
+                for &(v, _) in args {
+                    escape(v);
+                }
+                if let TailTarget::Indirect(v) = target {
+                    escape(*v);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Each slot's pieces, in order: (offset, kind). Accesses that overlap without being the
+    // same range, or the same range read as two kinds, leave the slot whole.
+    let mut pieces: Vec<Vec<(usize, MemSize)>> = vec![Vec::new(); ns];
+    for s in 0..ns {
+        if !ok[s] {
+            continue;
+        }
+        let mut acc = std::mem::take(&mut access[s]);
+        acc.sort_by_key(|&(o, k)| (o, mem_size_bytes(k)));
+        acc.dedup();
+        let size = f.slots[s].size;
+        let mut out: Vec<(usize, MemSize)> = Vec::new();
+        let mut pos = 0usize;
+        let fill = |from: usize, to: usize, out: &mut Vec<(usize, MemSize)>| {
+            let mut p = from;
+            while p < to {
+                let kind = [MemSize::B8, MemSize::B4, MemSize::B2, MemSize::B1]
+                    .into_iter()
+                    .find(|&k| {
+                        let len = mem_size_bytes(k) as usize;
+                        p.is_multiple_of(len) && p + len <= to
+                    })
+                    .unwrap();
+                out.push((p, kind));
+                p += mem_size_bytes(kind) as usize;
+            }
+        };
+        for (o, k) in acc {
+            if o < pos {
+                // Overlaps the piece before: the same range read as another kind, or a
+                // different range.
+                ok[s] = false;
+                break;
+            }
+            fill(pos, o, &mut out);
+            out.push((o, k));
+            pos = o + mem_size_bytes(k) as usize;
+        }
+        if !ok[s] {
+            continue;
+        }
+        fill(pos, size, &mut out);
+        // Zeroing must cover whole pieces.
+        for &(zo, zl) in &zeroed[s] {
+            let starts = out.iter().any(|&(o, _)| o == zo);
+            let ends = zo + zl == size || out.iter().any(|&(o, _)| o == zo + zl);
+            if !starts || !ends {
+                ok[s] = false;
+            }
+        }
+        // A slot that would stay one piece gains nothing.
+        if out.len() < 2 {
+            ok[s] = false;
+        }
+        pieces[s] = out;
+    }
+    // A copy between two slots that are both split needs the same pieces on both sides.
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Instr::MemCopy { dst, src, .. } = *ins
+                && let (Some(&(a, _)), Some(&(b, _))) = (at.get(&dst), at.get(&src))
+                && (a == b || (ok[a] && ok[b] && pieces[a] != pieces[b]))
+            {
+                ok[a] = false;
+                ok[b] = false;
+            }
+        }
+    }
+    // Clearing `ok` above can leave the other side of a copy split while this one is not;
+    // that is fine, the copy is then done piece by piece against plain memory.
+    if !ok.iter().any(|&x| x) {
+        return false;
+    }
+    // One new slot per piece.
+    let mut fields: Vec<Vec<SlotId>> = vec![Vec::new(); ns];
+    for s in 0..ns {
+        if ok[s] {
+            for &(_, k) in &pieces[s] {
+                let len = mem_size_bytes(k) as usize;
+                let id = f.slots.len();
+                f.slots.push(StackSlot { id, size: len, align: len, name: None, local: None });
+                fields[s].push(id);
+            }
+            // The whole slot is no longer used; it is not split again.
+            f.slots[s].size = 0;
+        }
+    }
+    let piece_at = |s: SlotId, o: i64| pieces[s].iter().position(|&(po, _)| po as i64 == o).unwrap();
+    let split_at = |v: VReg| at.get(&v).copied().filter(|&(s, _)| ok[s]);
+    let ty_of = |k: MemSize| match k {
+        MemSize::F64 => IrTy::F64,
+        MemSize::F32 => IrTy::F32,
+        _ => IrTy::I64,
+    };
+    let mut vreg_types = std::mem::take(&mut f.vreg_types);
+    let mut fresh = |ty: IrTy| {
+        vreg_types.push(ty);
+        vreg_types.len() - 1
+    };
+    for bb in &mut f.blocks {
+        let old = std::mem::take(&mut bb.instrs);
+        let mut out = Vec::with_capacity(old.len());
+        for ins in old {
+            match ins {
+                Instr::Load { dst, addr, size, signed } if split_at(addr).is_some() => {
+                    let (s, o) = split_at(addr).unwrap();
+                    let a = fresh(IrTy::I64);
+                    out.push(Instr::SlotAddr { dst: a, slot: fields[s][piece_at(s, o)] });
+                    out.push(Instr::Load { dst, addr: a, size, signed });
+                }
+                Instr::Store { addr, val, size } if split_at(addr).is_some() => {
+                    let (s, o) = split_at(addr).unwrap();
+                    let a = fresh(IrTy::I64);
+                    out.push(Instr::SlotAddr { dst: a, slot: fields[s][piece_at(s, o)] });
+                    out.push(Instr::Store { addr: a, val, size });
+                }
+                Instr::MemZero { dst, size } if split_at(dst).is_some() => {
+                    let (s, o) = split_at(dst).unwrap();
+                    for (k, &(po, kind)) in pieces[s].iter().enumerate() {
+                        if (po as i64) < o || po as i64 >= o + size as i64 {
+                            continue;
+                        }
+                        let a = fresh(IrTy::I64);
+                        out.push(Instr::SlotAddr { dst: a, slot: fields[s][k] });
+                        let z = fresh(ty_of(kind));
+                        out.push(match kind {
+                            MemSize::F64 | MemSize::F32 => Instr::ConstFloat { dst: z, val: 0.0 },
+                            _ => Instr::ConstInt { dst: z, val: 0 },
+                        });
+                        out.push(Instr::Store { addr: a, val: z, size: kind });
+                    }
+                }
+                Instr::MemCopy { dst, src, size } if split_at(dst).is_some() || split_at(src).is_some() => {
+                    let ds = split_at(dst).map(|(s, _)| s);
+                    let ss = split_at(src).map(|(s, _)| s);
+                    let list = pieces[ss.or(ds).unwrap()].clone();
+                    debug_assert_eq!(list.iter().map(|&(_, k)| mem_size_bytes(k) as usize).sum::<usize>(), size);
+                    for (k, &(po, kind)) in list.iter().enumerate() {
+                        let mut addr_of = |v: VReg, s: Option<SlotId>, out: &mut Vec<Instr>| -> VReg {
+                            let a = fresh(IrTy::I64);
+                            match s {
+                                Some(s) => out.push(Instr::SlotAddr { dst: a, slot: fields[s][k] }),
+                                None => out.push(Instr::AddImm { dst: a, src: v, imm: po as i64 }),
+                            }
+                            a
+                        };
+                        let sa = addr_of(src, ss, &mut out);
+                        let da = addr_of(dst, ds, &mut out);
+                        let t = fresh(ty_of(kind));
+                        out.push(Instr::Load { dst: t, addr: sa, size: kind, signed: false });
+                        out.push(Instr::Store { addr: da, val: t, size: kind });
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        bb.instrs = out;
+    }
+    f.vreg_types = vreg_types;
+    true
+}
+
+fn optimize_fn_inner(f: &mut IrFn, allow_unroll: bool) {
+
+    // Count definitions per vreg so constant folding only folds single-def (SSA) vregs
+    let mut def_count = vec![0usize; f.vreg_types.len()];
+    for &(p, _) in &f.params {
+        def_count[p] += 1;
+    }
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                def_count[d] += 1;
+            }
+        }
+    }
+
+    // Pass 1: Constant folding & algebraic simplification
+    let mut const_ints: HashMap<VReg, i64> = HashMap::new();
+    let mut const_floats: HashMap<VReg, f64> = HashMap::new();
+    // Values that are one function's address: a call through one is a call of that function,
+    // such as a method read from an interface's method table (`fold_read_only_global_loads`).
+    let mut fn_addrs: HashMap<VReg, FnId> = HashMap::new();
+
+    for bb in &mut f.blocks {
+        for ins in &mut bb.instrs {
+            match ins {
+                Instr::FnAddr { dst, fn_id } if def_count[*dst] == 1 => {
+                    fn_addrs.insert(*dst, *fn_id);
+                }
+                Instr::Copy { dst, src } if def_count[*dst] == 1 && fn_addrs.contains_key(src) => {
+                    let fn_id = fn_addrs[src];
+                    let d = *dst;
+                    *ins = Instr::FnAddr { dst: d, fn_id };
+                    fn_addrs.insert(d, fn_id);
+                }
+                Instr::CallIndirect { dst, callee, args, ret_ty } if fn_addrs.contains_key(callee) => {
+                    let fn_id = fn_addrs[callee];
+                    *ins = Instr::Call { dst: *dst, fn_id, args: std::mem::take(args), ret_ty: *ret_ty };
+                }
+                Instr::ConstInt { dst, val } if def_count[*dst] == 1 => {
+                    const_ints.insert(*dst, *val);
+                }
+                Instr::ConstFloat { dst, val } if def_count[*dst] == 1 => {
+                    const_floats.insert(*dst, *val);
+                }
+                Instr::Copy { dst, src } if def_count[*dst] == 1 => {
+                    if let Some(&v) = const_ints.get(src) {
+                        let d = *dst;
+                        *ins = Instr::ConstInt { dst: d, val: v };
+                        const_ints.insert(d, v);
+                    } else if let Some(&v) = const_floats.get(src) {
+                        let d = *dst;
+                        *ins = Instr::ConstFloat { dst: d, val: v };
+                        const_floats.insert(d, v);
+                    }
+                }
+                Instr::AddImm { dst, src, imm } => {
+                    if *imm == 0 {
+                        *ins = Instr::Copy { dst: *dst, src: *src };
+                    } else if let Some(&v) = const_ints.get(src) {
+                        let res = v.wrapping_add(*imm);
+                        let d = *dst;
+                        *ins = Instr::ConstInt { dst: d, val: res };
+                        if def_count[d] == 1 {
+                            const_ints.insert(d, res);
+                        }
+                    }
+                }
+                Instr::DivImm { dst, src, divisor, signed, rem } => {
+                    if let Some(res) = const_ints.get(src).and_then(|&v| fold_div_imm(v, *divisor, *signed, *rem)) {
+                        let d = *dst;
+                        *ins = Instr::ConstInt { dst: d, val: res };
+                        if def_count[d] == 1 {
+                            const_ints.insert(d, res);
+                        }
+                    }
+                }
+                Instr::MulImm { dst, src, imm } => {
+                    if *imm == 0 {
+                        let d = *dst;
+                        *ins = Instr::ConstInt { dst: d, val: 0 };
+                        if def_count[d] == 1 {
+                            const_ints.insert(d, 0);
+                        }
+                    } else if *imm == 1 {
+                        *ins = Instr::Copy { dst: *dst, src: *src };
+                    }
+                }
+                Instr::ShlImm { dst, src, shift } | Instr::ShrImm { dst, src, shift, .. }
+                    if *shift == 0 =>
+                {
+                    *ins = Instr::Copy { dst: *dst, src: *src };
+                }
+                Instr::UnOp { dst, op, src, ty } => match ty {
+                    IrTy::I64 => {
+                        if let Some(&v) = const_ints.get(src) {
+                            let res = match op {
+                                UnaryOp::Neg => v.wrapping_neg(),
+                                UnaryOp::BitNot => !v,
+                                UnaryOp::Not => if v == 0 { 1 } else { 0 },
+                                UnaryOp::Popcnt => (v as u64).count_ones() as i64,
+                                UnaryOp::Ctz => (v as u64).trailing_zeros() as i64,
+                                UnaryOp::Clz => (v as u64).leading_zeros() as i64,
+                                UnaryOp::Sqrt | UnaryOp::SqrtF32 => continue,
+                            };
+                            let d = *dst;
+                            *ins = Instr::ConstInt { dst: d, val: res };
+                            const_ints.insert(d, res);
+                        }
+                    }
+                    IrTy::F32 | IrTy::F64 => {
+                        if let Some(&v) = const_floats.get(src) {
+                            let d = *dst;
+                            let is_f32 = *ty == IrTy::F32;
+                            match op {
+                                UnaryOp::Neg => {
+                                    let r = if is_f32 { (-(v as f32)) as f64 } else { -v };
+                                    *ins = Instr::ConstFloat { dst: d, val: r };
+                                    const_floats.insert(d, r);
+                                }
+                                UnaryOp::Sqrt if v >= 0.0 => {
+                                    let r = if is_f32 { (v as f32).sqrt() as f64 } else { v.sqrt() };
+                                    *ins = Instr::ConstFloat { dst: d, val: r };
+                                    const_floats.insert(d, r);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                },
+                Instr::BinOp {
+                    dst,
+                    op,
+                    lhs,
+                    rhs,
+                    ty,
+                    signed,
+                } => match ty {
+                    IrTy::I64 => {
+                        let lv = const_ints.get(lhs).copied();
+                        let rv = const_ints.get(rhs).copied();
+                        if let (Some(a), Some(b)) = (lv, rv) {
+                            if let Some(res) = fold_int_binop(*op, a, b, *signed) {
+                                let d = *dst;
+                                *ins = Instr::ConstInt { dst: d, val: res };
+                                const_ints.insert(d, res);
+                            }
+                        } else if let Some(b) = rv {
+                            // Algebraic & strength-reduction simplifications with constant RHS
+                            match op {
+                                BinaryOp::Add if b == 0 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *lhs };
+                                }
+                                BinaryOp::Sub if b == 0 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *lhs };
+                                }
+                                BinaryOp::Add if i32::try_from(b).is_ok() => {
+                                    *ins = Instr::AddImm {
+                                        dst: *dst,
+                                        src: *lhs,
+                                        imm: b,
+                                    };
+                                }
+                                // The minimum `i64` has no negative; it is left as a subtraction.
+                                BinaryOp::Sub if b.checked_neg().is_some_and(|n| i32::try_from(n).is_ok()) => {
+                                    *ins = Instr::AddImm {
+                                        dst: *dst,
+                                        src: *lhs,
+                                        imm: -b,
+                                    };
+                                }
+                                BinaryOp::Mul if b == 0 => {
+                                    let d = *dst;
+                                    *ins = Instr::ConstInt { dst: d, val: 0 };
+                                    if def_count[d] == 1 {
+                                        const_ints.insert(d, 0);
+                                    }
+                                }
+                                BinaryOp::Mul if b == 1 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *lhs };
+                                }
+                                BinaryOp::Mul if b > 0 && (b as u64).is_power_of_two() => {
+                                    let shift = (b as u64).trailing_zeros() as u8;
+                                    *ins = Instr::ShlImm {
+                                        dst: *dst,
+                                        src: *lhs,
+                                        shift,
+                                    };
+                                }
+                                BinaryOp::Mul if i32::try_from(b).is_ok() => {
+                                    *ins = Instr::MulImm {
+                                        dst: *dst,
+                                        src: *lhs,
+                                        imm: b as i32,
+                                    };
+                                }
+                                BinaryOp::Div if b == 1 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *lhs };
+                                }
+                                BinaryOp::Div if !*signed && b > 0 && (b as u64).is_power_of_two() => {
+                                    let shift = (b as u64).trailing_zeros() as u8;
+                                    *ins = Instr::ShrImm {
+                                        dst: *dst,
+                                        src: *lhs,
+                                        shift,
+                                        signed: false,
+                                    };
+                                }
+                                BinaryOp::Mod if b == 1 => {
+                                    let d = *dst;
+                                    *ins = Instr::ConstInt { dst: d, val: 0 };
+                                    if def_count[d] == 1 {
+                                        const_ints.insert(d, 0);
+                                    }
+                                }
+                                BinaryOp::Div | BinaryOp::Mod if divides_by_reciprocal(b, *signed) => {
+                                    *ins = Instr::DivImm {
+                                        dst: *dst,
+                                        src: *lhs,
+                                        divisor: b,
+                                        signed: *signed,
+                                        rem: *op == BinaryOp::Mod,
+                                    };
+                                }
+                                BinaryOp::Shl | BinaryOp::Shr if b == 0 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *lhs };
+                                }
+                                BinaryOp::Shl if (1..64).contains(&b) => {
+                                    *ins = Instr::ShlImm {
+                                        dst: *dst,
+                                        src: *lhs,
+                                        shift: b as u8,
+                                    };
+                                }
+                                BinaryOp::Shr if (1..64).contains(&b) => {
+                                    *ins = Instr::ShrImm {
+                                        dst: *dst,
+                                        src: *lhs,
+                                        shift: b as u8,
+                                        signed: *signed,
+                                    };
+                                }
+                                BinaryOp::BitAnd if b == 0 => {
+                                    let d = *dst;
+                                    *ins = Instr::ConstInt { dst: d, val: 0 };
+                                    if def_count[d] == 1 {
+                                        const_ints.insert(d, 0);
+                                    }
+                                }
+                                BinaryOp::BitAnd if b == -1 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *lhs };
+                                }
+                                BinaryOp::BitOr if b == -1 => {
+                                    let d = *dst;
+                                    *ins = Instr::ConstInt { dst: d, val: -1 };
+                                    if def_count[d] == 1 {
+                                        const_ints.insert(d, -1);
+                                    }
+                                }
+                                BinaryOp::BitOr | BinaryOp::BitXor if b == 0 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *lhs };
+                                }
+                                _ => {}
+                            }
+                        } else if let Some(a) = lv {
+                            // Algebraic & strength-reduction simplifications with constant LHS
+                            match op {
+                                BinaryOp::Add if a == 0 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *rhs };
+                                }
+                                BinaryOp::Add if i32::try_from(a).is_ok() => {
+                                    *ins = Instr::AddImm {
+                                        dst: *dst,
+                                        src: *rhs,
+                                        imm: a,
+                                    };
+                                }
+                                BinaryOp::Mul if a == 0 => {
+                                    let d = *dst;
+                                    *ins = Instr::ConstInt { dst: d, val: 0 };
+                                    if def_count[d] == 1 {
+                                        const_ints.insert(d, 0);
+                                    }
+                                }
+                                BinaryOp::Mul if a == 1 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *rhs };
+                                }
+                                BinaryOp::Mul if a > 0 && (a as u64).is_power_of_two() => {
+                                    let shift = (a as u64).trailing_zeros() as u8;
+                                    *ins = Instr::ShlImm {
+                                        dst: *dst,
+                                        src: *rhs,
+                                        shift,
+                                    };
+                                }
+                                BinaryOp::Mul if i32::try_from(a).is_ok() => {
+                                    *ins = Instr::MulImm {
+                                        dst: *dst,
+                                        src: *rhs,
+                                        imm: a as i32,
+                                    };
+                                }
+                                BinaryOp::BitAnd if a == 0 => {
+                                    let d = *dst;
+                                    *ins = Instr::ConstInt { dst: d, val: 0 };
+                                    if def_count[d] == 1 {
+                                        const_ints.insert(d, 0);
+                                    }
+                                }
+                                BinaryOp::BitAnd if a == -1 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *rhs };
+                                }
+                                BinaryOp::BitOr if a == -1 => {
+                                    let d = *dst;
+                                    *ins = Instr::ConstInt { dst: d, val: -1 };
+                                    if def_count[d] == 1 {
+                                        const_ints.insert(d, -1);
+                                    }
+                                }
+                                BinaryOp::BitOr | BinaryOp::BitXor if a == 0 => {
+                                    *ins = Instr::Copy { dst: *dst, src: *rhs };
+                                }
+                                _ => {}
+                            }
+                        } else if lhs == rhs {
+                            // Self-operand algebraic & comparison identities (`x op x`)
+                            let d = *dst;
+                            match op {
+                                BinaryOp::Sub | BinaryOp::BitXor | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Gt => {
+                                    *ins = Instr::ConstInt { dst: d, val: 0 };
+                                    if def_count[d] == 1 {
+                                        const_ints.insert(d, 0);
+                                    }
+                                }
+                                BinaryOp::Eq | BinaryOp::Le | BinaryOp::Ge => {
+                                    *ins = Instr::ConstInt { dst: d, val: 1 };
+                                    if def_count[d] == 1 {
+                                        const_ints.insert(d, 1);
+                                    }
+                                }
+                                BinaryOp::BitAnd | BinaryOp::BitOr => {
+                                    *ins = Instr::Copy { dst: d, src: *lhs };
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    IrTy::F32 | IrTy::F64 => {
+                        if let (Some(&a_raw), Some(&b_raw)) =
+                            (const_floats.get(lhs), const_floats.get(rhs))
+                        {
+                            let d = *dst;
+                            let is_f32 = *ty == IrTy::F32;
+                            let a = if is_f32 { (a_raw as f32) as f64 } else { a_raw };
+                            let b = if is_f32 { (b_raw as f32) as f64 } else { b_raw };
+                            match op {
+                                BinaryOp::Add => {
+                                    let r = if is_f32 { ((a as f32) + (b as f32)) as f64 } else { a + b };
+                                    *ins = Instr::ConstFloat { dst: d, val: r };
+                                    const_floats.insert(d, r);
+                                }
+                                BinaryOp::Sub => {
+                                    let r = if is_f32 { ((a as f32) - (b as f32)) as f64 } else { a - b };
+                                    *ins = Instr::ConstFloat { dst: d, val: r };
+                                    const_floats.insert(d, r);
+                                }
+                                BinaryOp::Mul => {
+                                    let r = if is_f32 { ((a as f32) * (b as f32)) as f64 } else { a * b };
+                                    *ins = Instr::ConstFloat { dst: d, val: r };
+                                    const_floats.insert(d, r);
+                                }
+                                BinaryOp::Div if b != 0.0 => {
+                                    let r = if is_f32 { ((a as f32) / (b as f32)) as f64 } else { a / b };
+                                    *ins = Instr::ConstFloat { dst: d, val: r };
+                                    const_floats.insert(d, r);
+                                }
+                                BinaryOp::Eq => {
+                                    let r = if a == b { 1 } else { 0 };
+                                    *ins = Instr::ConstInt { dst: d, val: r };
+                                    const_ints.insert(d, r);
+                                }
+                                BinaryOp::Ne => {
+                                    let r = if a != b { 1 } else { 0 };
+                                    *ins = Instr::ConstInt { dst: d, val: r };
+                                    const_ints.insert(d, r);
+                                }
+                                BinaryOp::Lt => {
+                                    let r = if a < b { 1 } else { 0 };
+                                    *ins = Instr::ConstInt { dst: d, val: r };
+                                    const_ints.insert(d, r);
+                                }
+                                BinaryOp::Le => {
+                                    let r = if a <= b { 1 } else { 0 };
+                                    *ins = Instr::ConstInt { dst: d, val: r };
+                                    const_ints.insert(d, r);
+                                }
+                                BinaryOp::Gt => {
+                                    let r = if a > b { 1 } else { 0 };
+                                    *ins = Instr::ConstInt { dst: d, val: r };
+                                    const_ints.insert(d, r);
+                                }
+                                BinaryOp::Ge => {
+                                    let r = if a >= b { 1 } else { 0 };
+                                    *ins = Instr::ConstInt { dst: d, val: r };
+                                    const_ints.insert(d, r);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                },
+                Instr::Trunc { dst, src, size, signed } => {
+                    if let Some(&v) = const_ints.get(src) {
+                        let bits = (mem_size_bytes(*size) * 8) as u32;
+                        let res = if bits >= 64 {
+                            v
+                        } else if *signed {
+                            (v << (64 - bits)) >> (64 - bits)
+                        } else {
+                            v & ((1i64 << bits) - 1)
+                        };
+                        let d = *dst;
+                        *ins = Instr::ConstInt { dst: d, val: res };
+                        if def_count[d] == 1 {
+                            const_ints.insert(d, res);
+                        }
+                    }
+                }
+                Instr::IntToFloat { dst, src, signed } => {
+                    if let Some(&v) = const_ints.get(src) {
+                        let d = *dst;
+                        let fv = match (*signed, f.vreg_types[d] == IrTy::F32) {
+                            (true, true) => (v as f32) as f64,
+                            (true, false) => v as f64,
+                            (false, true) => (v as u64 as f32) as f64,
+                            (false, false) => v as u64 as f64,
+                        };
+                        *ins = Instr::ConstFloat { dst: d, val: fv };
+                        const_floats.insert(d, fv);
+                    }
+                }
+                Instr::FloatToInt { dst, src, size, signed } => {
+                    if let Some(&v) = const_floats.get(src) {
+                        let d = *dst;
+                        // Rust's `as` follows the same rule as the emitted code: truncate,
+                        // saturate at the type's limits, and turn NaN into zero. An `f32`
+                        // value is held here exactly, so converting from `f64` agrees.
+                        let iv = match (size, *signed) {
+                            (MemSize::B1, true) => v as i8 as i64,
+                            (MemSize::B1, false) => v as u8 as i64,
+                            (MemSize::B2, true) => v as i16 as i64,
+                            (MemSize::B2, false) => v as u16 as i64,
+                            (MemSize::B4, true) => v as i32 as i64,
+                            (MemSize::B4, false) => v as u32 as i64,
+                            (_, true) => v as i64,
+                            (_, false) => v as u64 as i64,
+                        };
+                        *ins = Instr::ConstInt { dst: d, val: iv };
+                        const_ints.insert(d, iv);
+                    }
+                }
+                Instr::FloatCast { dst, src, to_f32 } => {
+                    if let Some(&v) = const_floats.get(src) {
+                        let d = *dst;
+                        let fv = if *to_f32 { (v as f32) as f64 } else { v };
+                        *ins = Instr::ConstFloat { dst: d, val: fv };
+                        const_floats.insert(d, fv);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Fold constant branches
+        if let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = bb.term
+            && let Some(&c) = const_ints.get(&cond) {
+                bb.term = Terminator::Jump(if c != 0 { then_bb } else { else_bb });
+            }
+    }
+
+    // Pass 2: Unreachable basic block pruning
+    let mut reachable = vec![false; f.blocks.len()];
+    let mut queue = VecDeque::new();
+    if !f.blocks.is_empty() {
+        reachable[0] = true;
+        queue.push_back(0usize);
+    }
+    while let Some(bid) = queue.pop_front() {
+        match f.blocks[bid].term {
+            Terminator::Jump(t) => {
+                if !reachable[t] {
+                    reachable[t] = true;
+                    queue.push_back(t);
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if !reachable[then_bb] {
+                    reachable[then_bb] = true;
+                    queue.push_back(then_bb);
+                }
+                if !reachable[else_bb] {
+                    reachable[else_bb] = true;
+                    queue.push_back(else_bb);
+                }
+            }
+            Terminator::Ret(_) | Terminator::None | Terminator::TailCall { .. } => {}
+            Terminator::Switch { .. } => unreachable!("switches are formed after every other pass"),
+        }
+    }
+    for (idx, bb) in f.blocks.iter_mut().enumerate() {
+        if !reachable[idx] {
+            bb.instrs.clear();
+            bb.term = Terminator::None;
+        }
+    }
+
+    // Pass 2.4: Same-block Store-to-Load Forwarding, Redundant-Load & Dead-Store Elimination
+    redundant_load_and_dead_store_elim(f, &def_count);
+    remove_overwritten_zeroing(f, &def_count);
+
+    // Pass 2.5: Local Value Numbering (CSE) & Copy Propagation within each basic block
+    lvn_cse_and_copy_prop(f, &def_count);
+
+    // Pass 2.55: Cross-Block Single-Def Copy & Fixed-Point Constant Propagation
+    global_copy_and_const_prop(f, &def_count);
+
+    // Pass 2.57: Dominator-Tree Branch Condition & Constant-Compare Propagation
+    propagate_branch_conditions_fn(f);
+
+    // Pass 2.6: Loop-Invariant Code Motion (hoist pure invariant computations to loop preheaders)
+    licm_fn(f);
+
+    // Pass 3: Iterative Dead Code Elimination (pure instructions with unused dst)
+    dce_fn(f);
+
+    // Pass 4: CFG Jump Threading, Empty-Trampoline Folding, Block Merging & Compaction
+    if cfg_simplify_and_jump_thread(f) {
+        dce_fn(f);
+    }
+
+    // Pass 5: Constant-Bound Small Loop Unrolling (<= 8 trips, single-block leaf body)
+    if allow_unroll && unroll_small_loops_fn(f) {
+        optimize_fn_inner(f, false);
+    }
+}
+
+/// The dominator tree of the blocks reachable from block 0.
+///
+/// Built by the Cooper-Harvey-Kennedy method: blocks are visited in reverse postorder and
+/// each one's immediate dominator is the meeting point, in the tree so far, of its
+/// predecessors. That takes time close to the size of the graph. Keeping a full set of
+/// dominators per block instead costs the square of the block count in memory and, on a
+/// long chain of branches, its cube in time.
+struct DomTree {
+    /// Immediate dominator of each block; `NONE` for block 0 and for unreachable blocks.
+    idom: Vec<BlockId>,
+    /// Entry and exit times of a walk over the tree: `a` dominates `b` exactly when `b`'s
+    /// span lies inside `a`'s. Both are zero for unreachable blocks.
+    enter: Vec<usize>,
+    leave: Vec<usize>,
+}
+
+impl DomTree {
+    const NONE: BlockId = usize::MAX;
+
+    /// `preds[b]` lists the reachable predecessors of `b`; an edge may be listed twice.
+    fn build(n: usize, preds: &[Vec<BlockId>]) -> DomTree {
+        let mut succs: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for (b, ps) in preds.iter().enumerate() {
+            for &p in ps {
+                succs[p].push(b);
+            }
+        }
+        // Postorder from block 0, without recursion: a function can be one long chain.
+        let mut order_no = vec![Self::NONE; n];
+        let mut postorder: Vec<BlockId> = Vec::with_capacity(n);
+        let mut seen = vec![false; n];
+        let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
+        seen[0] = true;
+        while let Some(&mut (b, ref mut next)) = stack.last_mut() {
+            if let Some(&s) = succs[b].get(*next) {
+                *next += 1;
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                order_no[b] = postorder.len();
+                postorder.push(b);
+                stack.pop();
+            }
+        }
+        let mut idom = vec![Self::NONE; n];
+        idom[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in postorder.iter().rev() {
+                if b == 0 {
+                    continue;
+                }
+                let mut meet = Self::NONE;
+                for &p in &preds[b] {
+                    if idom[p] == Self::NONE {
+                        continue;
+                    }
+                    if meet == Self::NONE {
+                        meet = p;
+                        continue;
+                    }
+                    // Walk both up the tree, deeper one first, until they meet.
+                    let (mut x, mut y) = (p, meet);
+                    while x != y {
+                        while order_no[x] < order_no[y] {
+                            x = idom[x];
+                        }
+                        while order_no[y] < order_no[x] {
+                            y = idom[y];
+                        }
+                    }
+                    meet = x;
+                }
+                if meet != Self::NONE && idom[b] != meet {
+                    idom[b] = meet;
+                    changed = true;
+                }
+            }
+        }
+        idom[0] = Self::NONE;
+
+        let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for b in 1..n {
+            if idom[b] != Self::NONE {
+                children[idom[b]].push(b);
+            }
+        }
+        let mut enter = vec![0usize; n];
+        let mut leave = vec![0usize; n];
+        let mut clock = 1;
+        let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
+        enter[0] = clock;
+        while let Some(&mut (b, ref mut next)) = stack.last_mut() {
+            if let Some(&c) = children[b].get(*next) {
+                *next += 1;
+                clock += 1;
+                enter[c] = clock;
+                stack.push((c, 0));
+            } else {
+                clock += 1;
+                leave[b] = clock;
+                stack.pop();
+            }
+        }
+        DomTree { idom, enter, leave }
+    }
+
+    fn idom(&self, b: BlockId) -> Option<BlockId> {
+        (self.idom[b] != Self::NONE).then_some(self.idom[b])
+    }
+
+    /// Whether every path from block 0 to `b` passes through `a`. A block dominates itself;
+    /// an unreachable block dominates nothing and is dominated by nothing.
+    fn reachable(&self, b: BlockId) -> bool {
+        self.enter[b] != 0
+    }
+
+    fn dominates(&self, a: BlockId, b: BlockId) -> bool {
+        self.enter[a] != 0 && self.enter[b] != 0 && self.enter[a] <= self.enter[b] && self.leave[b] <= self.leave[a]
+    }
+}
+
+/// Dominator-tree correlated branch & constant-compare propagation:
+/// When a branch edge `bb -> succ` is the sole predecessor of `succ`, propagates
+/// the known truth value of `cond` (and any `v == const` / `v != const` equality
+/// implied by `cond` for single-def SSA vregs) down the dominator subtree of `succ`,
+/// folding redundant dominated branches and dependent scalar expressions.
+fn propagate_branch_conditions_fn(f: &mut IrFn) -> bool {
+    let n = f.blocks.len();
+    if n < 2 {
+        return false;
+    }
+
+    // 1. Count definitions per vreg (only single-def SSA vregs are safe to constrain)
+    let mut def_count = vec![0usize; f.vreg_types.len()];
+    for &(p, _) in &f.params {
+        def_count[p] += 1;
+    }
+    let mut def_instr: HashMap<VReg, Instr> = HashMap::new();
+    let mut base_consts: HashMap<VReg, i64> = HashMap::new();
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                def_count[d] += 1;
+                def_instr.insert(d, ins.clone());
+            }
+        }
+    }
+    for (&v, ins) in &def_instr {
+        if def_count[v] == 1
+            && let Instr::ConstInt { val, .. } = ins {
+                base_consts.insert(v, *val);
+            }
+    }
+
+    // 2. Build predecessor lists & reachability from block 0
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    let mut reachable = vec![false; n];
+    let mut q = VecDeque::new();
+    reachable[0] = true;
+    q.push_back(0);
+    while let Some(b) = q.pop_front() {
+        match f.blocks[b].term {
+            Terminator::Jump(t) if t < n => {
+                preds[t].push(b);
+                if !reachable[t] {
+                    reachable[t] = true;
+                    q.push_back(t);
+                }
+            }
+            Terminator::Branch { then_bb, else_bb, .. } => {
+                if then_bb < n {
+                    preds[then_bb].push(b);
+                    if !reachable[then_bb] {
+                        reachable[then_bb] = true;
+                        q.push_back(then_bb);
+                    }
+                }
+                if else_bb < n && else_bb != then_bb {
+                    preds[else_bb].push(b);
+                    if !reachable[else_bb] {
+                        reachable[else_bb] = true;
+                        q.push_back(else_bb);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Immediate dominators, and from them the dominator tree's children
+    let doms = DomTree::build(n, &preds);
+    let mut dom_children: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    for b in 1..n {
+        if let Some(idom) = doms.idom(b) {
+            dom_children[idom].push(b);
+        }
+    }
+
+    // Helper: derive facts `(vreg, known_val)` implied by `cond == truthy`
+    let derive_facts = |cond: VReg, truthy: bool, known: &HashMap<VReg, i64>| -> Vec<(VReg, i64)> {
+        let mut facts = Vec::new();
+        if def_count.get(cond).copied() == Some(1) {
+            facts.push((cond, if truthy { 1 } else { 0 }));
+            if let Some(ins) = def_instr.get(&cond) {
+                match ins {
+                    Instr::UnOp { op: UnaryOp::Not, src, .. } if def_count.get(*src).copied() == Some(1) => {
+                        facts.push((*src, if truthy { 0 } else { 1 }));
+                    }
+                    Instr::BinOp { op, lhs, rhs, ty: IrTy::I64, .. } => {
+                        let implies_eq = (*op == BinaryOp::Eq && truthy) || (*op == BinaryOp::Ne && !truthy);
+                        if implies_eq {
+                            if let Some(&k) = known.get(rhs) {
+                                if def_count.get(*lhs).copied() == Some(1) {
+                                    facts.push((*lhs, k));
+                                }
+                            } else if let Some(&k) = known.get(lhs)
+                                && def_count.get(*rhs).copied() == Some(1) {
+                                    facts.push((*rhs, k));
+                                }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        facts
+    };
+
+    // 5. DFS walk over the dominator tree propagating known constants
+    let mut changed = false;
+    /// Given a branch condition and which way the branch went, the constants that follow.
+    type DeriveFacts<'a> = dyn Fn(VReg, bool, &HashMap<VReg, i64>) -> Vec<(VReg, i64)> + 'a;
+    fn dfs(
+        b: BlockId,
+        f: &mut IrFn,
+        preds: &[Vec<BlockId>],
+        dom_children: &[Vec<BlockId>],
+        def_count: &[usize],
+        derive_facts: &DeriveFacts<'_>,
+        known: &mut HashMap<VReg, i64>,
+        changed: &mut bool,
+    ) {
+        let mut local_added: Vec<(VReg, Option<i64>)> = Vec::new();
+
+        // Fold instructions in block `b` using `known`
+        for ins in &mut f.blocks[b].instrs {
+            let folded: Option<(VReg, i64)> = match ins {
+                Instr::ConstInt { dst, val } if def_count[*dst] == 1 => {
+                    let prev = known.insert(*dst, *val);
+                    local_added.push((*dst, prev));
+                    None
+                }
+                Instr::Copy { dst, src } => known.get(src).copied().map(|v| (*dst, v)),
+                Instr::AddImm { dst, src, imm } => {
+                    known.get(src).copied().map(|v| (*dst, v.wrapping_add(*imm)))
+                }
+                Instr::MulImm { dst, src, imm } => {
+                    known.get(src).copied().map(|v| (*dst, v.wrapping_mul(*imm as i64)))
+                }
+                Instr::DivImm { dst, src, divisor, signed, rem } => known
+                    .get(src)
+                    .and_then(|&v| fold_div_imm(v, *divisor, *signed, *rem))
+                    .map(|r| (*dst, r)),
+                Instr::ShlImm { dst, src, shift } => {
+                    known.get(src).copied().map(|v| (*dst, v.wrapping_shl(*shift as u32)))
+                }
+                Instr::ShrImm { dst, src, shift, signed } => known.get(src).copied().map(|v| {
+                    let r = if *signed {
+                        v.wrapping_shr(*shift as u32)
+                    } else {
+                        ((v as u64).wrapping_shr(*shift as u32)) as i64
+                    };
+                    (*dst, r)
+                }),
+                Instr::UnOp { dst, op, src, ty: IrTy::I64 } => {
+                    known.get(src).copied().and_then(|v| match op {
+                        UnaryOp::Neg => Some((*dst, v.wrapping_neg())),
+                        UnaryOp::Not => Some((*dst, if v == 0 { 1 } else { 0 })),
+                        UnaryOp::BitNot => Some((*dst, !v)),
+                        _ => None,
+                    })
+                }
+                Instr::BinOp { dst, op, lhs, rhs, ty: IrTy::I64, signed } => {
+                    if let (Some(&a), Some(&c)) = (known.get(lhs), known.get(rhs)) {
+                        fold_int_binop(*op, a, c, *signed).map(|r| (*dst, r))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((d, val)) = folded {
+                *ins = Instr::ConstInt { dst: d, val };
+                *changed = true;
+                if def_count[d] == 1 {
+                    let prev = known.insert(d, val);
+                    local_added.push((d, prev));
+                }
+            }
+        }
+
+        // Fold terminator branch if its condition is known
+        let mut edge_facts: Vec<(BlockId, Vec<(VReg, i64)>)> = Vec::new();
+        if let Terminator::Branch { cond, then_bb, else_bb } = f.blocks[b].term {
+            if let Some(&v) = known.get(&cond) {
+                f.blocks[b].term = Terminator::Jump(if v != 0 { then_bb } else { else_bb });
+                *changed = true;
+            } else {
+                if then_bb != else_bb {
+                    if then_bb < preds.len() && preds[then_bb].len() == 1 && preds[then_bb][0] == b {
+                        edge_facts.push((then_bb, derive_facts(cond, true, known)));
+                    }
+                    if else_bb < preds.len() && preds[else_bb].len() == 1 && preds[else_bb][0] == b {
+                        edge_facts.push((else_bb, derive_facts(cond, false, known)));
+                    }
+                }
+            }
+        }
+
+        for &child in &dom_children[b] {
+            let mut edge_saved: Vec<(VReg, Option<i64>)> = Vec::new();
+            if let Some((_, facts)) = edge_facts.iter().find(|(t, _)| *t == child) {
+                for &(vr, val) in facts {
+                    let prev = known.insert(vr, val);
+                    edge_saved.push((vr, prev));
+                }
+            }
+            dfs(child, f, preds, dom_children, def_count, derive_facts, known, changed);
+            for (vr, prev) in edge_saved.into_iter().rev() {
+                match prev {
+                    Some(v) => { known.insert(vr, v); }
+                    None => { known.remove(&vr); }
+                }
+            }
+        }
+
+        for (vr, prev) in local_added.into_iter().rev() {
+            match prev {
+                Some(v) => { known.insert(vr, v); }
+                None => { known.remove(&vr); }
+            }
+        }
+    }
+
+    let mut known = base_consts;
+    dfs(0, f, &preds, &dom_children, &def_count, &derive_facts, &mut known, &mut changed);
+    changed
+}
+
+/// Unroll small single-block constant-trip-count leaf loops (`<= 8` iterations)
+/// into straight-line SSA-renamed code, unlocking constant folding, LVN, and
+/// complete branch elimination.
+fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
+    const MAX_TRIPS: i64 = 8;
+    const MAX_BODY_INSTRS: usize = 24;
+    const MAX_UNROLLED_INSTRS: usize = 96;
+
+    let n = f.blocks.len();
+    if n < 3 {
+        return false;
+    }
+
+    // Build predecessor lists
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    for (bid, bb) in f.blocks.iter().enumerate() {
+        match bb.term {
+            Terminator::Jump(t) if t < n => preds[t].push(bid),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if then_bb < n {
+                    preds[then_bb].push(bid);
+                }
+                if else_bb < n && else_bb != then_bb {
+                    preds[else_bb].push(bid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Global single-def integer constants (for bounds defined in entry/preheader)
+    let mut def_count = vec![0usize; f.vreg_types.len()];
+    for &(p, _) in &f.params {
+        def_count[p] += 1;
+    }
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                def_count[d] += 1;
+            }
+        }
+    }
+    let mut global_consts: HashMap<VReg, i64> = HashMap::new();
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Instr::ConstInt { dst, val } = *ins
+                && def_count[dst] == 1 {
+                    global_consts.insert(dst, val);
+                }
+        }
+    }
+
+    // Which blocks use each value: up to three distinct blocks, or "many". Computed once,
+    // so that looking at each loop costs time for that loop only, not for the function.
+    let nv0 = f.vreg_types.len();
+    let mut use_blocks: Vec<[usize; 3]> = vec![[usize::MAX; 3]; nv0];
+    let mut use_count: Vec<u8> = vec![0; nv0];
+    {
+        let mut note = |v: VReg, bid: usize| {
+            if v >= nv0 || use_count[v] == 4 || use_blocks[v][..use_count[v] as usize].contains(&bid) {
+                return;
+            }
+            if use_count[v] < 3 {
+                use_blocks[v][use_count[v] as usize] = bid;
+                use_count[v] += 1;
+            } else {
+                use_count[v] = 4;
+            }
+        };
+        let mut used = HashSet::new();
+        for (bid, bb) in f.blocks.iter().enumerate() {
+            for ins in &bb.instrs {
+                used.clear();
+                collect_used_vregs(ins, &mut used);
+                for &u in &used {
+                    note(u, bid);
+                }
+            }
+            match bb.term {
+                Terminator::Branch { cond: c, .. } => note(c, bid),
+                Terminator::Ret(Some((r, _))) => note(r, bid),
+                _ => {}
+            }
+        }
+    }
+    let used_outside = |v: VReg, a: usize, b: usize| -> bool {
+        v < nv0
+            && (use_count[v] == 4 || use_blocks[v][..use_count[v] as usize].iter().any(|&x| x != a && x != b))
+    };
+
+    let mut changed = false;
+
+    for header in 0..n {
+        if preds[header].len() != 2 {
+            continue;
+        }
+        let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = f.blocks[header].term
+        else {
+            continue;
+        };
+
+        // Identify single-block body whose only predecessor is `header` and that jumps back to `header`
+        let (body, exit) = if then_bb != header
+            && preds[then_bb].len() == 1
+            && preds[then_bb][0] == header
+            && matches!(f.blocks[then_bb].term, Terminator::Jump(t) if t == header)
+        {
+            (then_bb, else_bb)
+        } else {
+            continue;
+        };
+
+        let pre = if preds[header][0] == body {
+            preds[header][1]
+        } else if preds[header][1] == body {
+            preds[header][0]
+        } else {
+            continue;
+        };
+
+        if !matches!(f.blocks[pre].term, Terminator::Jump(t) if t == header) {
+            continue;
+        }
+
+        // Body must be small and contain no calls
+        let body_len = code_len(&f.blocks[body].instrs);
+        if body_len == 0 || body_len > MAX_BODY_INSTRS {
+            continue;
+        }
+        let has_call = f.blocks[body].instrs.iter().any(|ins| {
+            matches!(
+                ins,
+                Instr::Call { .. } | Instr::CallExtern { .. } | Instr::CallIndirect { .. }
+            )
+        });
+        if has_call {
+            continue;
+        }
+
+        // Header must be pure and none of its defined vregs may be used outside `header`
+        if f.blocks[header]
+            .instrs
+            .iter()
+            .any(|ins| pure_dst(ins).is_none())
+        {
+            continue;
+        }
+        let mut header_defs: HashSet<VReg> = HashSet::new();
+        for ins in &f.blocks[header].instrs {
+            if let Some(d) = instr_def_any(ins) {
+                header_defs.insert(d);
+            }
+        }
+        let header_def_escapes = header_defs.iter().any(|&d| used_outside(d, header, header));
+        if header_def_escapes {
+            continue;
+        }
+
+        // Find comparison in header: `cond = BinOp { op: Lt | Le, lhs: iv, rhs: bound_reg, ty: I64 }`
+        let mut header_consts = HashMap::new();
+        let mut cmp_info: Option<(BinaryOp, VReg, VReg)> = None;
+        for ins in &f.blocks[header].instrs {
+            match *ins {
+                Instr::ConstInt { dst, val } => {
+                    header_consts.insert(dst, val);
+                }
+                Instr::BinOp {
+                    dst,
+                    op,
+                    lhs,
+                    rhs,
+                    ty: IrTy::I64,
+                    signed: true,
+                } if dst == cond && matches!(op, BinaryOp::Lt | BinaryOp::Le) => {
+                    cmp_info = Some((op, lhs, rhs));
+                }
+                _ => {}
+            }
+        }
+        let Some((cmp_op, iv, bound_reg)) = cmp_info else {
+            continue;
+        };
+        if header_defs.contains(&iv) {
+            continue;
+        }
+        let Some(&bound_val) = header_consts.get(&bound_reg).or_else(|| global_consts.get(&bound_reg)) else {
+            continue;
+        };
+
+        // Find constant start value of `iv` in `pre` (must be last write to `iv` in `pre`)
+        let mut start_val: Option<i64> = None;
+        let mut pre_consts = HashMap::new();
+        for ins in &f.blocks[pre].instrs {
+            match *ins {
+                Instr::ConstInt { dst, val } => {
+                    pre_consts.insert(dst, val);
+                    if dst == iv {
+                        start_val = Some(val);
+                    }
+                }
+                Instr::Copy { dst, src } if dst == iv => {
+                    start_val = pre_consts.get(&src).or_else(|| global_consts.get(&src)).copied();
+                }
+                _ => {
+                    if instr_def_any(ins) == Some(iv) {
+                        start_val = None;
+                    }
+                }
+            }
+        }
+        let Some(start_val) = start_val else {
+            continue;
+        };
+
+        // Find constant positive step update of `iv` in `body` (must be the ONLY write to `iv` in `body`)
+        let mut body_consts = HashMap::new();
+        let mut add_results: HashMap<VReg, (VReg, i64)> = HashMap::new();
+        let mut iv_writes = 0usize;
+        let mut step_val: Option<i64> = None;
+        for ins in &f.blocks[body].instrs {
+            match *ins {
+                Instr::ConstInt { dst, val } => {
+                    body_consts.insert(dst, val);
+                }
+                Instr::AddImm { dst, src, imm } => {
+                    if dst == iv {
+                        iv_writes += 1;
+                        if src == iv {
+                            step_val = Some(imm);
+                        }
+                    } else if src == iv {
+                        add_results.insert(dst, (iv, imm));
+                    }
+                }
+                Instr::BinOp {
+                    dst,
+                    op: BinaryOp::Add,
+                    lhs,
+                    rhs,
+                    ty: IrTy::I64,
+                    signed: _,
+                } => {
+                    let s = if lhs == iv {
+                        body_consts.get(&rhs).or_else(|| global_consts.get(&rhs)).copied()
+                    } else if rhs == iv {
+                        body_consts.get(&lhs).or_else(|| global_consts.get(&lhs)).copied()
+                    } else {
+                        None
+                    };
+                    if dst == iv {
+                        iv_writes += 1;
+                        step_val = s;
+                    } else if let Some(sv) = s {
+                        add_results.insert(dst, (iv, sv));
+                    }
+                }
+                Instr::Copy { dst, src } if dst == iv => {
+                    iv_writes += 1;
+                    if let Some(&(base, sv)) = add_results.get(&src)
+                        && base == iv {
+                            step_val = Some(sv);
+                        }
+                }
+                _ => {
+                    if instr_def_any(ins) == Some(iv) {
+                        iv_writes += 1;
+                        step_val = None;
+                    }
+                }
+            }
+        }
+        if iv_writes != 1 {
+            continue;
+        }
+        let Some(step) = step_val else {
+            continue;
+        };
+        if step <= 0 {
+            continue;
+        }
+
+        // Compute exact trip count safely
+        let trips = match cmp_op {
+            BinaryOp::Lt => {
+                if start_val >= bound_val {
+                    0
+                } else {
+                    let Some(diff) = bound_val.checked_sub(start_val) else {
+                        continue;
+                    };
+                    let Some(num) = diff.checked_add(step - 1) else {
+                        continue;
+                    };
+                    num / step
+                }
+            }
+            BinaryOp::Le => {
+                if start_val > bound_val {
+                    0
+                } else {
+                    let Some(diff) = bound_val.checked_sub(start_val) else {
+                        continue;
+                    };
+                    (diff / step) + 1
+                }
+            }
+            _ => continue,
+        };
+
+        if trips > MAX_TRIPS || (trips as usize) * body_len > MAX_UNROLLED_INSTRS {
+            continue;
+        }
+
+        // Collect all vregs used outside `{header, body}` so we write back their final values
+        let live_out = |v: VReg| used_outside(v, header, body);
+
+        // Unroll `body` `trips` times with fresh SSA vreg renaming per iteration
+        let body_instrs = f.blocks[body].instrs.clone();
+        let mut unrolled: Vec<Instr> = Vec::with_capacity((trips as usize) * body_len + 4);
+        let mut remap: HashMap<VReg, VReg> = HashMap::new();
+
+        for _ in 0..trips {
+            for orig_ins in &body_instrs {
+                let mut ins = orig_ins.clone();
+                remap_uses(&mut ins, &|v| remap.get(&v).copied().unwrap_or(v));
+                if let Some(orig_dst) = instr_def_any(&ins) {
+                    let new_dst = f.vreg_types.len();
+                    let ty = f.vreg_types[orig_dst];
+                    f.vreg_types.push(ty);
+                    remap_def_and_slot(&mut ins, &|_| new_dst, 0);
+                    remap.insert(orig_dst, new_dst);
+                }
+                unrolled.push(ins);
+            }
+        }
+
+        // Write back final values of any vregs live after the loop
+        let mut writebacks: Vec<(VReg, VReg)> = remap
+            .into_iter()
+            .filter(|(orig, _)| live_out(*orig))
+            .collect();
+        writebacks.sort_by_key(|(orig, _)| *orig);
+        for (orig, final_v) in writebacks {
+            unrolled.push(Instr::Copy {
+                dst: orig,
+                src: final_v,
+            });
+        }
+
+        f.blocks[header].instrs = unrolled;
+        f.blocks[header].term = Terminator::Jump(exit);
+        f.blocks[body].instrs.clear();
+        f.blocks[body].term = Terminator::None;
+        // Every eligible loop is unrolled in this round: the loops found are separate blocks,
+        // and unrolling one leaves the others' blocks, edges and uses as they were.
+        changed = true;
+    }
+
+    changed
+}
+
+/// Remove a pure definition of a value that the same block writes again before anything
+/// reads it. A record literal is zeroed and then has its fields set; once the fields are
+/// promoted to values, a field the zeroing did not get removed for (a record with padding
+/// keeps it) is written twice in a row. With two definitions it is no constant to the passes
+/// that follow, and in a long function thousands of such fields stay live from where their
+/// records are made to where they are read.
+fn remove_dead_redefinitions(f: &mut IrFn) {
+    let mut used = HashSet::new();
+    let mut overwritten: HashSet<VReg> = HashSet::new();
+    for bb in &mut f.blocks {
+        // Walking backwards: the values written further on with nothing reading them in
+        // between. Nothing is written after the block's last instruction.
+        overwritten.clear();
+        let mut dead = vec![false; bb.instrs.len()];
+        for (k, ins) in bb.instrs.iter().enumerate().rev() {
+            if let Some(d) = pure_dst(ins)
+                && overwritten.contains(&d)
+            {
+                dead[k] = true;
+                continue;
+            }
+            if let Some(d) = instr_def_any(ins) {
+                overwritten.insert(d);
+            }
+            used.clear();
+            collect_used_vregs(ins, &mut used);
+            for u in &used {
+                overwritten.remove(u);
+            }
+        }
+        if dead.contains(&true) {
+            let mut k = 0;
+            bb.instrs.retain(|_| {
+                k += 1;
+                !dead[k - 1]
+            });
+        }
+    }
+}
+
+fn dce_fn(f: &mut IrFn) {
+    loop {
+        let mut used: HashSet<VReg> = HashSet::new();
+        for bb in &f.blocks {
+            for ins in &bb.instrs {
+                collect_used_vregs(ins, &mut used);
+            }
+            match bb.term {
+                Terminator::Branch { cond, .. } => {
+                    used.insert(cond);
+                }
+                Terminator::Ret(Some((r, _))) => {
+                    used.insert(r);
+                }
+                _ => {}
+            }
+        }
+        let mut removed = 0usize;
+        for bb in &mut f.blocks {
+            let before = bb.instrs.len();
+            bb.instrs.retain(|ins| match pure_dst(ins) {
+                Some(d) => used.contains(&d),
+                None => true,
+            });
+            removed += before - bb.instrs.len();
+        }
+        if removed == 0 {
+            break;
+        }
+    }
+}
+
+/// Resolve a chain of empty trampoline blocks (`instrs.is_empty()` + `Terminator::Jump(next)`),
+/// stopping safely if a self-loop or empty cycle is encountered.
+fn resolve_trampoline(blocks: &[BasicBlock], mut cur: BlockId) -> BlockId {
+    let limit = blocks.len();
+    for _ in 0..limit {
+        let bb = &blocks[cur];
+        if !bb.instrs.is_empty() {
+            break;
+        }
+        match bb.term {
+            Terminator::Jump(next) if next != cur => cur = next,
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// A block that ends `Jump(b)`, where `b` is at most four pure instructions and a branch whose
+/// condition the constants the block has just set decide, does `b`'s instructions itself and
+/// jumps to the side taken (BUGS 192). An iterator's `next` sets its optional's flag to a
+/// constant on each way out, and the loop tests it straight after: threaded, the loop is the
+/// one written by hand. The copies keep every value `b` would have made,
+/// so this is right whatever else reads them; dead-code elimination removes the rest. One sweep
+/// a call, so a loop that constants decide for ever cannot grow a block without end. A loop's
+/// header is left alone: entering a loop whose first test constants decide would turn it into
+/// one tested at the bottom, which the unrolling of small loops does not recognise.
+fn thread_known_branches(f: &mut IrFn) -> bool {
+    const MAX_COPIED: usize = 4;
+    let mut changed = false;
+    let mut doms: Option<(Vec<Vec<BlockId>>, DomTree)> = None;
+    for p in 0..f.blocks.len() {
+        let Terminator::Jump(b) = f.blocks[p].term else { continue };
+        if b == p || f.blocks[b].instrs.len() > MAX_COPIED {
+            continue;
+        }
+        let Terminator::Branch { cond, then_bb, else_bb } = f.blocks[b].term else { continue };
+        // A loop's header dominates a block that jumps back to it.
+        let (preds, tree) = doms.get_or_insert_with(|| reachable_preds_and_doms(f));
+        if preds[b].iter().any(|&q| tree.dominates(b, q)) {
+            continue;
+        }
+        // The constants in registers where `p` ends.
+        let mut known: HashMap<VReg, i64> = HashMap::new();
+        for ins in &f.blocks[p].instrs {
+            match ins {
+                Instr::ConstInt { dst, val } => {
+                    known.insert(*dst, *val);
+                }
+                Instr::Copy { dst, src } if known.contains_key(src) => {
+                    let v = known[src];
+                    known.insert(*dst, v);
+                }
+                other => {
+                    if let Some(d) = instr_def_any(other) {
+                        known.remove(&d);
+                    }
+                }
+            }
+        }
+        if known.is_empty() {
+            continue;
+        }
+        // `b`'s instructions with those constants: all must be pure.
+        let mut pure = true;
+        for ins in &f.blocks[b].instrs {
+            let Some(d) = pure_dst(ins) else {
+                pure = false;
+                break;
+            };
+            let value = match ins {
+                Instr::ConstInt { val, .. } => Some(*val),
+                Instr::Copy { src, .. } => known.get(src).copied(),
+                Instr::UnOp { op: UnaryOp::Not, src, ty: IrTy::I64, .. } => known.get(src).map(|&v| i64::from(v == 0)),
+                Instr::BinOp { op, lhs, rhs, ty: IrTy::I64, signed, .. }
+                    if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) =>
+                {
+                    match (known.get(lhs), known.get(rhs)) {
+                        (Some(&a), Some(&c)) => fold_int_binop(*op, a, c, *signed),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match value {
+                Some(v) => {
+                    known.insert(d, v);
+                }
+                None => {
+                    known.remove(&d);
+                }
+            }
+        }
+        if !pure {
+            continue;
+        }
+        let Some(&c) = known.get(&cond) else { continue };
+        let target = if c != 0 { then_bb } else { else_bb };
+        if target == b {
+            continue;
+        }
+        let copies = f.blocks[b].instrs.clone();
+        f.blocks[p].instrs.extend(copies);
+        f.blocks[p].term = Terminator::Jump(target);
+        changed = true;
+        // The new edge may close a loop: work out the headers again before the next.
+        doms = None;
+    }
+    changed
+}
+
+/// The predecessors of each block reachable from block 0 (by edges from reachable blocks), and
+/// the dominator tree.
+fn reachable_preds_and_doms(f: &IrFn) -> (Vec<Vec<BlockId>>, DomTree) {
+    let n = f.blocks.len();
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    let mut seen = vec![false; n];
+    let mut queue = VecDeque::from([0usize]);
+    seen[0] = true;
+    while let Some(b) = queue.pop_front() {
+        for t in block_successors(&f.blocks[b].term) {
+            if t < n {
+                preds[t].push(b);
+                if !seen[t] {
+                    seen[t] = true;
+                    queue.push_back(t);
+                }
+            }
+        }
+    }
+    let tree = DomTree::build(n, &preds);
+    (preds, tree)
+}
+
+/// Simplify the CFG by:
+/// 0. Threading jumps through branches that the jumping block's constants decide
+///    (`thread_known_branches`).
+/// 1. Folding degenerate branches (`then_bb == else_bb`) into unconditional `Jump`s.
+/// 2. Threading `Jump` and `Branch` targets through empty trampoline blocks.
+/// 3. Folding `Jump(empty_ret_block)` directly into `Ret(...)`.
+/// 4. Merging straight-line `a -> b` edges when `b` has a single predecessor (`b != 0`, `b != a`).
+/// 5. Compacting & renumbering `f.blocks` to remove unreachable and absorbed blocks.
+fn cfg_simplify_and_jump_thread(f: &mut IrFn) -> bool {
+    if f.blocks.is_empty() {
+        return false;
+    }
+    let mut any_changed = thread_known_branches(f);
+
+    loop {
+        let mut changed = false;
+
+        // 1 & 2: Thread jumps/branches through empty trampolines & fold degenerate branches
+        let n = f.blocks.len();
+        let mut new_terms: Vec<Terminator> = Vec::with_capacity(n);
+        for bid in 0..n {
+            let term = f.blocks[bid].term.clone();
+            let updated = match term {
+                Terminator::Jump(t) => {
+                    let resolved = resolve_trampoline(&f.blocks, t);
+                    if resolved != t {
+                        changed = true;
+                    }
+                    // If the resolved target is an empty `Ret` block, inline the `Ret` directly
+                    if f.blocks[resolved].instrs.is_empty() {
+                        if let Terminator::Ret(rv) = f.blocks[resolved].term {
+                            changed = true;
+                            Terminator::Ret(rv)
+                        } else {
+                            Terminator::Jump(resolved)
+                        }
+                    } else {
+                        Terminator::Jump(resolved)
+                    }
+                }
+                Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let rt = resolve_trampoline(&f.blocks, then_bb);
+                    let re = resolve_trampoline(&f.blocks, else_bb);
+                    if rt != then_bb || re != else_bb {
+                        changed = true;
+                    }
+                    if rt == re {
+                        changed = true;
+                        Terminator::Jump(rt)
+                    } else {
+                        Terminator::Branch {
+                            cond,
+                            then_bb: rt,
+                            else_bb: re,
+                        }
+                    }
+                }
+                other => other,
+            };
+            new_terms.push(updated);
+        }
+        for (bb, t) in f.blocks.iter_mut().zip(new_terms) {
+            bb.term = t;
+        }
+
+        // 3: Compute reachability and predecessor counts for straight-line block merging
+        let mut reachable = vec![false; n];
+        let mut queue = VecDeque::new();
+        reachable[0] = true;
+        queue.push_back(0usize);
+        let mut pred_count = vec![0usize; n];
+        pred_count[0] = 1; // Entry block is never absorbed as a successor
+
+        while let Some(bid) = queue.pop_front() {
+            match f.blocks[bid].term {
+                Terminator::Jump(t) => {
+                    pred_count[t] += 1;
+                    if !reachable[t] {
+                        reachable[t] = true;
+                        queue.push_back(t);
+                    }
+                }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    pred_count[then_bb] += 1;
+                    pred_count[else_bb] += 1;
+                    if !reachable[then_bb] {
+                        reachable[then_bb] = true;
+                        queue.push_back(then_bb);
+                    }
+                    if !reachable[else_bb] {
+                        reachable[else_bb] = true;
+                        queue.push_back(else_bb);
+                    }
+                }
+                Terminator::Ret(_) | Terminator::None | Terminator::TailCall { .. } => {}
+                Terminator::Switch { .. } => unreachable!("switches are formed after every other pass"),
+            }
+        }
+
+        // 4: Merge straight-line chains `a -> b` where `b` has exactly 1 predecessor, every
+        // chain in one sweep. Absorbing `b` into `a` moves `b`'s outgoing edges to `a` without
+        // changing how many predecessors any block has, so the counts stay correct.
+        for a in 0..n {
+            if !reachable[a] {
+                continue;
+            }
+            while let Terminator::Jump(b) = f.blocks[a].term {
+                if !(b != a && b != 0 && pred_count[b] == 1 && reachable[b]) {
+                    break;
+                }
+                let mut b_instrs = std::mem::take(&mut f.blocks[b].instrs);
+                let b_term = std::mem::replace(&mut f.blocks[b].term, Terminator::None);
+                f.blocks[a].instrs.append(&mut b_instrs);
+                f.blocks[a].term = b_term;
+                reachable[b] = false;
+                changed = true;
+            }
+        }
+
+        if changed {
+            any_changed = true;
+        } else {
+            break;
+        }
+    }
+
+    // 5: Compact and renumber reachable blocks (preserving block order, keeping entry = 0)
+    let n = f.blocks.len();
+    let mut reachable = vec![false; n];
+    let mut queue = VecDeque::new();
+    reachable[0] = true;
+    queue.push_back(0usize);
+    while let Some(bid) = queue.pop_front() {
+        match f.blocks[bid].term {
+            Terminator::Jump(t) => {
+                if !reachable[t] {
+                    reachable[t] = true;
+                    queue.push_back(t);
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if !reachable[then_bb] {
+                    reachable[then_bb] = true;
+                    queue.push_back(then_bb);
+                }
+                if !reachable[else_bb] {
+                    reachable[else_bb] = true;
+                    queue.push_back(else_bb);
+                }
+            }
+            Terminator::Ret(_) | Terminator::None | Terminator::TailCall { .. } => {}
+            Terminator::Switch { .. } => unreachable!("switches are formed after every other pass"),
+        }
+    }
+
+    let reachable_count = reachable.iter().filter(|&&r| r).count();
+    if reachable_count < n {
+        let mut old_to_new: Vec<Option<BlockId>> = vec![None; n];
+        let mut new_blocks: Vec<BasicBlock> = Vec::with_capacity(reachable_count);
+        for (old_id, bb) in f.blocks.drain(..).enumerate() {
+            if reachable[old_id] {
+                let new_id = new_blocks.len();
+                old_to_new[old_id] = Some(new_id);
+                new_blocks.push(BasicBlock {
+                    id: new_id,
+                    instrs: bb.instrs,
+                    term: bb.term,
+                });
+            }
+        }
+        for bb in &mut new_blocks {
+            match &mut bb.term {
+                Terminator::Jump(t) => {
+                    *t = old_to_new[*t].expect("reachable jump target");
+                }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    *then_bb = old_to_new[*then_bb].expect("reachable then_bb");
+                    *else_bb = old_to_new[*else_bb].expect("reachable else_bb");
+                }
+                Terminator::Ret(_) | Terminator::None | Terminator::TailCall { .. } => {}
+                Terminator::Switch { .. } => unreachable!("switches are formed after every other pass"),
+            }
+        }
+        f.blocks = new_blocks;
+        any_changed = true;
+    }
+
+    any_changed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ExprKey {
+    ConstInt(i64),
+    StringAddr(StringId),
+    GlobalAddr(usize),
+    FnAddr(FnId),
+    SlotAddr(SlotId),
+    AddImm(VReg, i64),
+    MulImm(VReg, i32),
+    DivImm(VReg, i64, bool, bool),
+    ShlImm(VReg, u8),
+    ShrImm(VReg, u8, bool),
+    UnOp(u8, VReg, u8),
+    BinOp(u8, VReg, VReg, u8, bool),
+    FloatToInt(VReg, MemSize, bool),
+    Trunc(VReg, u8, bool),
+}
+
+impl ExprKey {
+    /// The vregs the expression reads (a vreg read twice is listed twice).
+    fn operands(self) -> impl Iterator<Item = VReg> {
+        let (a, b) = match self {
+            ExprKey::ConstInt(_)
+            | ExprKey::StringAddr(_)
+            | ExprKey::GlobalAddr(_)
+            | ExprKey::FnAddr(_)
+            | ExprKey::SlotAddr(_) => (None, None),
+            ExprKey::AddImm(a, _)
+            | ExprKey::MulImm(a, _)
+            | ExprKey::DivImm(a, _, _, _)
+            | ExprKey::ShlImm(a, _)
+            | ExprKey::ShrImm(a, _, _)
+            | ExprKey::UnOp(_, a, _)
+            | ExprKey::FloatToInt(a, _, _)
+            | ExprKey::Trunc(a, _, _) => (Some(a), None),
+            ExprKey::BinOp(_, a, b, _, _) => (Some(a), Some(b)),
+        };
+        a.into_iter().chain(b)
+    }
+}
+
+fn expr_key_of(ins: &Instr) -> Option<(VReg, ExprKey)> {
+    let ir_ty_tag = |t: IrTy| match t {
+        IrTy::I64 => 0u8,
+        IrTy::F32 => 1u8,
+        IrTy::F64 => 2u8,
+    };
+    match ins {
+        Instr::ConstInt { dst, val } => Some((*dst, ExprKey::ConstInt(*val))),
+        Instr::ConstFloat { .. } => None,
+        Instr::StringAddr { dst, str_id } => Some((*dst, ExprKey::StringAddr(*str_id))),
+        Instr::GlobalAddr { dst, global_id } => Some((*dst, ExprKey::GlobalAddr(*global_id))),
+        Instr::FnAddr { dst, fn_id } => Some((*dst, ExprKey::FnAddr(*fn_id))),
+        Instr::SlotAddr { dst, slot } => Some((*dst, ExprKey::SlotAddr(*slot))),
+        Instr::AddImm { dst, src, imm } => Some((*dst, ExprKey::AddImm(*src, *imm))),
+        Instr::MulImm { dst, src, imm } => Some((*dst, ExprKey::MulImm(*src, *imm))),
+        Instr::DivImm { dst, src, divisor, signed, rem } => {
+            Some((*dst, ExprKey::DivImm(*src, *divisor, *signed, *rem)))
+        }
+        Instr::ShlImm { dst, src, shift } => Some((*dst, ExprKey::ShlImm(*src, *shift))),
+        Instr::ShrImm {
+            dst,
+            src,
+            shift,
+            signed,
+        } => Some((*dst, ExprKey::ShrImm(*src, *shift, *signed))),
+        Instr::UnOp { dst, op, src, ty } => {
+            Some((*dst, ExprKey::UnOp(*op as u8, *src, ir_ty_tag(*ty))))
+        }
+        Instr::BinOp {
+            dst,
+            op,
+            lhs,
+            rhs,
+            ty,
+            signed,
+        } => {
+            if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                return None;
+            }
+            let commutative = matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Mul
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+            );
+            let (a, b) = if commutative && *lhs > *rhs {
+                (*rhs, *lhs)
+            } else {
+                (*lhs, *rhs)
+            };
+            Some((
+                *dst,
+                ExprKey::BinOp(*op as u8, a, b, ir_ty_tag(*ty), *signed),
+            ))
+        }
+        Instr::IntToFloat { .. } => None,
+        Instr::FloatToInt { dst, src, size, signed } => Some((*dst, ExprKey::FloatToInt(*src, *size, *signed))),
+        Instr::Trunc {
+            dst,
+            src,
+            size,
+            signed,
+        } => {
+            let sz_tag = match size {
+                MemSize::B1 => 1,
+                MemSize::B2 => 2,
+                MemSize::B4 => 4,
+                MemSize::B8 => 8,
+                MemSize::F32 => 5,
+                MemSize::F64 => 9,
+            };
+            Some((*dst, ExprKey::Trunc(*src, sz_tag, *signed)))
+        }
+        _ => None,
+    }
+}
+
+/// Local Value Numbering (CSE) & Copy Propagation within each basic block.
+/// Respects non-SSA (multi-def) promoted vregs by invalidating affected table entries on redefinition.
+fn lvn_cse_and_copy_prop(f: &mut IrFn, def_count: &[usize]) {
+    for bb in &mut f.blocks {
+        if bb.instrs.is_empty() {
+            continue;
+        }
+        let mut copies: HashMap<VReg, VReg> = HashMap::new();
+        let mut exprs: HashMap<ExprKey, VReg> = HashMap::new();
+        // Who reads each vreg: the copies made from it and the expressions that use it, so a
+        // redefinition forgets just those. Scanning both tables on every redefinition costs
+        // the square of the block's length.
+        let mut copied_from: HashMap<VReg, Vec<VReg>> = HashMap::new();
+        let mut used_by: HashMap<VReg, Vec<ExprKey>> = HashMap::new();
+
+        for ins in &mut bb.instrs {
+            // 1. Rewrite all operand uses through local copy table
+            if !copies.is_empty() {
+                let resolve = |mut v: VReg| -> VReg {
+                    for _ in 0..16 {
+                        if let Some(&next) = copies.get(&v) {
+                            if next == v {
+                                break;
+                            }
+                            v = next;
+                        } else {
+                            break;
+                        }
+                    }
+                    v
+                };
+                remap_uses(ins, &resolve);
+            }
+
+            // 2. If this instruction redefines a multi-def vreg, invalidate stale copies & CSE entries
+            if let Some(d) = instr_def_any(ins)
+                && def_count.get(d).copied().unwrap_or(2) > 1 {
+                    // Only single-def vregs are recorded as a copy or an expression's value,
+                    // so `d` can only be read by entries, never be one.
+                    for dst in copied_from.remove(&d).unwrap_or_default() {
+                        if copies.get(&dst) == Some(&d) {
+                            copies.remove(&dst);
+                        }
+                    }
+                    for key in used_by.remove(&d).unwrap_or_default() {
+                        exprs.remove(&key);
+                    }
+                }
+
+            // 3. Record copies or deduplicate pure expressions (only for single-def SSA destinations)
+            if let Instr::Copy { dst, src } = *ins {
+                if dst != src && def_count.get(dst).copied().unwrap_or(2) == 1 {
+                    copies.insert(dst, src);
+                    copied_from.entry(src).or_default().push(dst);
+                }
+                continue;
+            }
+            if let Some((dst, key)) = expr_key_of(ins)
+                && def_count.get(dst).copied().unwrap_or(2) == 1 {
+                    if let Some(&existing) = exprs.get(&key) {
+                        if existing != dst {
+                            *ins = Instr::Copy { dst, src: existing };
+                            copies.insert(dst, existing);
+                            copied_from.entry(existing).or_default().push(dst);
+                            continue;
+                        }
+                    } else {
+                        exprs.insert(key, dst);
+                        for v in key.operands() {
+                            used_by.entry(v).or_default().push(key);
+                        }
+                    }
+                }
+        }
+
+        // Rewrite terminator uses through local copy table
+        if !copies.is_empty() {
+            let resolve = |mut v: VReg| -> VReg {
+                for _ in 0..16 {
+                    if let Some(&next) = copies.get(&v) {
+                        if next == v {
+                            break;
+                        }
+                        v = next;
+                    } else {
+                        break;
+                    }
+                }
+                v
+            };
+            match &mut bb.term {
+                Terminator::Branch { cond, .. } => *cond = resolve(*cond),
+                Terminator::Ret(Some((r, _))) => *r = resolve(*r),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// True if dividing by the constant `b` can be done by multiplying by its reciprocal.
+/// A signed division by -1 or by the lowest value is left to the general path, which
+/// already handles -1 without dividing; dividing by 0 is left to fault.
+fn divides_by_reciprocal(b: i64, signed: bool) -> bool {
+    b != 0 && !(signed && (b == -1 || b == i64::MIN))
+}
+
+fn fold_div_imm(v: i64, divisor: i64, signed: bool, rem: bool) -> Option<i64> {
+    fold_int_binop(if rem { BinaryOp::Mod } else { BinaryOp::Div }, v, divisor, signed)
+}
+
+/// A 64-bit operation on two constants, from the arithmetic core compile-time evaluation
+/// uses too, so the two agree.
+fn fold_int_binop(op: BinaryOp, a: i64, b: i64, signed: bool) -> Option<i64> {
+    crate::comptime::arith::int_binop(op, a, b, signed)
+}
+
+fn pure_dst(ins: &Instr) -> Option<VReg> {
+    match ins {
+        Instr::ConstInt { dst, .. }
+        | Instr::ConstFloat { dst, .. }
+        | Instr::Copy { dst, .. }
+        | Instr::StringAddr { dst, .. }
+        | Instr::GlobalAddr { dst, .. }
+        | Instr::FnAddr { dst, .. }
+        | Instr::ExternAddr { dst, .. }
+        | Instr::SlotAddr { dst, .. }
+        | Instr::AddImm { dst, .. }
+        | Instr::MulImm { dst, .. }
+        | Instr::DivImm { dst, .. }
+        | Instr::ShlImm { dst, .. }
+        | Instr::ShrImm { dst, .. }
+        | Instr::UnOp { dst, .. }
+        | Instr::IntToFloat { dst, .. }
+        | Instr::FloatToInt { dst, .. }
+        | Instr::FloatCast { dst, .. }
+        | Instr::Trunc { dst, .. } => Some(*dst),
+        Instr::BinOp { dst, op, .. } if !matches!(op, BinaryOp::Div | BinaryOp::Mod) => Some(*dst),
+        _ => None,
+    }
+}
+
+fn collect_used_vregs(ins: &Instr, used: &mut HashSet<VReg>) {
+    match ins {
+        Instr::Pos { .. }
+        | Instr::ConstInt { .. }
+        | Instr::ConstFloat { .. }
+        | Instr::StringAddr { .. }
+        | Instr::GlobalAddr { .. }
+        | Instr::FnAddr { .. }
+        | Instr::ExternAddr { .. }
+        | Instr::SlotAddr { .. } => {}
+        Instr::Load { addr, .. } => {
+            used.insert(*addr);
+        }
+        Instr::Store { addr, val, .. } => {
+            used.insert(*addr);
+            used.insert(*val);
+        }
+        Instr::MemCopy { dst, src, .. } => {
+            used.insert(*dst);
+            used.insert(*src);
+        }
+        Instr::MemZero { dst, .. } => {
+            used.insert(*dst);
+        }
+        Instr::Copy { src, .. }
+        | Instr::AddImm { src, .. }
+        | Instr::MulImm { src, .. }
+        | Instr::DivImm { src, .. }
+        | Instr::ShlImm { src, .. }
+        | Instr::ShrImm { src, .. }
+        | Instr::UnOp { src, .. }
+        | Instr::IntToFloat { src, .. }
+        | Instr::FloatToInt { src, .. }
+        | Instr::FloatCast { src, .. }
+        | Instr::Trunc { src, .. } => {
+            used.insert(*src);
+        }
+        Instr::BinOp { lhs, rhs, .. } => {
+            used.insert(*lhs);
+            used.insert(*rhs);
+        }
+        Instr::Call { args, .. } | Instr::CallExtern { args, .. } => {
+            for &(r, _) in args {
+                used.insert(r);
+            }
+        }
+        Instr::CallIndirect { callee, args, .. } => {
+            used.insert(*callee);
+            for &(r, _) in args {
+                used.insert(r);
+            }
+        }
+        Instr::Intrinsic { args, .. } => used.extend(args.iter().copied()),
+    }
+}
+
+/// Tree shaking: keep the functions reachable from the entry point and the exports, and
+/// the extern imports and module-level data those functions refer to.
+///
+/// Data matters most. Importing a module brings in every constant it declares, and reads
+/// of a `let` have already been folded into the code by now, so nearly all of it is no
+/// longer referenced by anything. Initializers hold numbers, nested records and the
+/// addresses of functions (an interface's method table), never the address of other data, so
+/// a global is live exactly when some kept function names it, and keeps the functions it names.
+fn prune_unreachable(prog: &mut IrProgram) {
+    let mut reachable_fns: HashSet<FnId> = HashSet::new();
+    let mut reachable_exts: HashSet<ExternId> = HashSet::new();
+    let mut reachable_globals: HashSet<GlobalId> = HashSet::new();
+    let mut worklist = VecDeque::new();
+
+    if let Some(entry) = prog.entry_fn {
+        reachable_fns.insert(entry);
+        worklist.push_back(entry);
+    }
+    for &(_, fid) in &prog.dll_exports {
+        if reachable_fns.insert(fid) {
+            worklist.push_back(fid);
+        }
+    }
+
+    while let Some(fid) = worklist.pop_front() {
+        let f = &prog.functions[fid];
+        for bb in &f.blocks {
+            for ins in &bb.instrs {
+                match ins {
+                    // Keep the insert out of the guard: a guard with side effects is easy to misread.
+                    #[allow(clippy::collapsible_match)]
+                    Instr::Call { fn_id, .. } | Instr::FnAddr { fn_id, .. } => {
+                        if reachable_fns.insert(*fn_id) {
+                            worklist.push_back(*fn_id);
+                        }
+                    }
+                    Instr::CallExtern { extern_id, .. } | Instr::ExternAddr { extern_id, .. } => {
+                        reachable_exts.insert(*extern_id);
+                    }
+                    #[allow(clippy::collapsible_match)]
+                    Instr::GlobalAddr { global_id, .. } => {
+                        if reachable_globals.insert(*global_id) {
+                            for &(_, named) in &prog.globals[*global_id].init_fns {
+                                if reachable_fns.insert(named) {
+                                    worklist.push_back(named);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Re-index reachable functions
+    let mut fn_remap: HashMap<FnId, FnId> = HashMap::new();
+    let mut new_fns = Vec::new();
+    for f in prog.functions.drain(..) {
+        if reachable_fns.contains(&f.id) {
+            let new_id = new_fns.len();
+            fn_remap.insert(f.id, new_id);
+            let mut f2 = f;
+            f2.id = new_id;
+            new_fns.push(f2);
+        }
+    }
+
+    // Re-index reachable externs
+    let mut ext_remap: HashMap<ExternId, ExternId> = HashMap::new();
+    let mut new_exts = Vec::new();
+    for e in prog.externs.drain(..) {
+        if reachable_exts.contains(&e.id) {
+            let new_id = new_exts.len();
+            ext_remap.insert(e.id, new_id);
+            let mut e2 = e;
+            e2.id = new_id;
+            new_exts.push(e2);
+        }
+    }
+
+    // Re-index referenced module-level data
+    let mut global_remap: HashMap<GlobalId, GlobalId> = HashMap::new();
+    let mut new_globals = Vec::new();
+    for g in prog.globals.drain(..) {
+        if reachable_globals.contains(&g.id) {
+            let new_id = new_globals.len();
+            global_remap.insert(g.id, new_id);
+            let mut g2 = g;
+            g2.id = new_id;
+            for (_, named) in &mut g2.init_fns {
+                *named = fn_remap[named];
+            }
+            new_globals.push(g2);
+        }
+    }
+
+    // Patch fn_id, extern_id and global_id references
+    for f in &mut new_fns {
+        for bb in &mut f.blocks {
+            for ins in &mut bb.instrs {
+                match ins {
+                    Instr::Call { fn_id, .. } | Instr::FnAddr { fn_id, .. } => {
+                        *fn_id = fn_remap[fn_id];
+                    }
+                    Instr::CallExtern { extern_id, .. } | Instr::ExternAddr { extern_id, .. } => {
+                        *extern_id = ext_remap[extern_id];
+                    }
+                    Instr::GlobalAddr { global_id, .. } => {
+                        *global_id = global_remap[global_id];
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    prog.entry_fn = prog.entry_fn.map(|e| fn_remap[&e]);
+    for (_, fid) in &mut prog.dll_exports {
+        *fid = fn_remap[fid];
+    }
+    // `std.trace.stop`, which the line table is filled for (BUG 241); gone when nothing stops.
+    prog.trace_stop = prog.trace_stop.and_then(|s| fn_remap.get(&s).copied());
+    prog.functions = new_fns;
+    prog.externs = new_exts;
+    prog.globals = new_globals;
+}
+
+fn instr_def_any(ins: &Instr) -> Option<VReg> {
+    match ins {
+        Instr::ConstInt { dst, .. }
+        | Instr::ConstFloat { dst, .. }
+        | Instr::Copy { dst, .. }
+        | Instr::StringAddr { dst, .. }
+        | Instr::GlobalAddr { dst, .. }
+        | Instr::FnAddr { dst, .. }
+        | Instr::ExternAddr { dst, .. }
+        | Instr::SlotAddr { dst, .. }
+        | Instr::Load { dst, .. }
+        | Instr::AddImm { dst, .. }
+        | Instr::MulImm { dst, .. }
+        | Instr::DivImm { dst, .. }
+        | Instr::ShlImm { dst, .. }
+        | Instr::ShrImm { dst, .. }
+        | Instr::BinOp { dst, .. }
+        | Instr::UnOp { dst, .. }
+        | Instr::IntToFloat { dst, .. }
+        | Instr::FloatToInt { dst, .. }
+        | Instr::FloatCast { dst, .. }
+        | Instr::Trunc { dst, .. } => Some(*dst),
+        Instr::Call { dst, .. }
+        | Instr::CallExtern { dst, .. }
+        | Instr::CallIndirect { dst, .. }
+        | Instr::Intrinsic { dst, .. } => *dst,
+        Instr::Store { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } => None,
+    }
+}
+
+/// Early self tail calls: turns `Call { fn_id: self } ; Ret` into parameter copies plus a
+/// jump to the entry block, so later loop passes see a loop. `form_tail_calls` handles the
+/// remaining shapes after optimization.
+fn tco_fn(f: &mut IrFn) {
+    if f.blocks.is_empty() || frame_address_escapes(f) {
+        return;
+    }
+
+    let self_id = f.id;
+    let n_params = f.params.len();
+    let entry = f.blocks[0].id;
+
+    for bi in 0..f.blocks.len() {
+        let is_self_tail = match (f.blocks[bi].instrs.last(), &f.blocks[bi].term) {
+            (
+                Some(Instr::Call {
+                    dst, fn_id, args, ..
+                }),
+                Terminator::Ret(ret_opt),
+            ) if *fn_id == self_id && args.len() == n_params => match (dst, ret_opt) {
+                (None, None) => true,
+                (Some(d), Some((r, _))) => d == r,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !is_self_tail {
+            continue;
+        }
+        let Some(Instr::Call { args, .. }) = f.blocks[bi].instrs.pop() else {
+            unreachable!()
+        };
+        jump_to_entry_with_args(f, bi, &args, entry);
+    }
+}
+
+/// Replace block `bi`'s ending with "set the parameters to `args`, then jump to the entry block".
+/// Copies go through fresh temporaries so swapped arguments (`gcd(b, a % b)`) stay correct.
+fn jump_to_entry_with_args(f: &mut IrFn, bi: usize, args: &[(VReg, IrTy)], entry: BlockId) {
+    let params = f.params.clone();
+    let mut temps = Vec::with_capacity(args.len());
+    for &(arg_v, arg_ty) in args {
+        let tmp = f.vreg_types.len();
+        f.vreg_types.push(arg_ty);
+        f.blocks[bi].instrs.push(Instr::Copy {
+            dst: tmp,
+            src: arg_v,
+        });
+        temps.push(tmp);
+    }
+    for (idx, &(param_v, _)) in params.iter().enumerate() {
+        f.blocks[bi].instrs.push(Instr::Copy {
+            dst: param_v,
+            src: temps[idx],
+        });
+    }
+    f.blocks[bi].term = Terminator::Jump(entry);
+}
+
+/// For each call `f` makes to itself, the arguments that hand over one of the frame's own
+/// slots harmlessly. Keyed by (block index, instruction index); one flag per argument.
+///
+/// A slice, string or struct is passed as the address of a copy. The receiving function
+/// copies it into a slot of its own before doing anything else, and never looks at the
+/// address again. When the receiver is this same function, nothing outside the frame ever
+/// holds that address, so it is not an escape. And if the call becomes a jump to the top
+/// of the function, the frame is reused, so the address is still good when the copy runs.
+fn slots_handed_to_self(f: &IrFn) -> HashMap<(usize, usize), Vec<bool>> {
+    let n = f.vreg_types.len();
+    let mut defs = vec![0u32; n];
+    let mut slot_addr: Vec<Option<SlotId>> = vec![None; n];
+    for &(p, _) in &f.params {
+        defs[p] += 1;
+    }
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                defs[d] += 1;
+                if let Instr::SlotAddr { slot, .. } = ins {
+                    slot_addr[d] = Some(*slot);
+                }
+            }
+        }
+    }
+    // A value that is the address of one slot and nothing else.
+    let plain_slot = |v: VReg| if defs[v] == 1 { slot_addr[v] } else { None };
+
+    // A parameter qualifies if its only use anywhere is as the source of a block copy
+    // among the copies that open the function. `own_slot` is where that copy puts it.
+    let opening = f.blocks[0]
+        .instrs
+        .iter()
+        .take_while(|ins| matches!(ins, Instr::SlotAddr { .. } | Instr::MemCopy { .. }))
+        .count();
+    let mut own_slot: Vec<Option<SlotId>> = vec![None; f.params.len()];
+    for (i, &(p, _)) in f.params.iter().enumerate() {
+        let mut uses = 0usize;
+        let mut copied_to: Option<VReg> = None;
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            for (k, ins) in bb.instrs.iter().enumerate() {
+                let mut used = HashSet::new();
+                collect_used_vregs(ins, &mut used);
+                if !used.contains(&p) {
+                    continue;
+                }
+                uses += 1;
+                if let Instr::MemCopy { dst, src, .. } = ins
+                    && bi == 0 && k < opening && *src == p && *dst != p {
+                        copied_to = Some(*dst);
+                    }
+            }
+            let in_ending = match &bb.term {
+                Terminator::Branch { cond, .. } => *cond == p,
+                Terminator::Ret(Some((r, _))) => *r == p,
+                Terminator::TailCall { target, args } => {
+                    matches!(target, TailTarget::Indirect(c) if *c == p) || args.iter().any(|a| a.0 == p)
+                }
+                _ => false,
+            };
+            if in_ending {
+                uses += 1;
+            }
+        }
+        if uses == 1 {
+            own_slot[i] = copied_to.and_then(plain_slot);
+        }
+    }
+
+    let mut handed = HashMap::new();
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for (ci, ins) in bb.instrs.iter().enumerate() {
+            let Instr::Call { fn_id, args, .. } = ins else {
+                continue;
+            };
+            if *fn_id != f.id {
+                continue;
+            }
+            let ok: Vec<bool> = args
+                .iter()
+                .enumerate()
+                .map(|(i, &(a, _))| {
+                    let (Some(given), Some(Some(_))) = (plain_slot(a), own_slot.get(i).copied()) else {
+                        return false;
+                    };
+                    // The opening copies run one after another. The slot handed over must
+                    // not be one that another parameter's copy writes, or it could be
+                    // overwritten before it is read.
+                    !own_slot.iter().enumerate().any(|(j, o)| j != i && *o == Some(given))
+                })
+                .collect();
+            if ok.iter().any(|&b| b) {
+                handed.insert((bi, ci), ok);
+            }
+        }
+    }
+    handed
+}
+
+/// True if the address of one of `f`'s stack slots can still be reached after `f` stops
+/// using its frame: passed to a call, stored outside the frame, returned, or handed to an
+/// atomic. Tail calls reuse or release the frame, so they are only sound when this is false.
+///
+/// Addresses are tracked through arithmetic and copies. A pointer stored inside the frame
+/// does not escape by itself, but it makes every load from the frame a possible address.
+fn frame_address_escapes(f: &IrFn) -> bool {
+    let n = f.vreg_types.len();
+    let mut derived = vec![false; n];
+    let mut frame_holds_ptr = false;
+    let handed = slots_handed_to_self(f);
+
+    loop {
+        let mut changed = false;
+        for bb in &f.blocks {
+            for ins in &bb.instrs {
+                let from_derived = match ins {
+                    Instr::SlotAddr { dst, .. } => Some((*dst, true)),
+                    Instr::Load { dst, addr, .. } => {
+                        Some((*dst, frame_holds_ptr && derived[*addr]))
+                    }
+                    Instr::Store { addr, val, .. } => {
+                        if derived[*val] && derived[*addr] && !frame_holds_ptr {
+                            frame_holds_ptr = true;
+                            changed = true;
+                        }
+                        None
+                    }
+                    Instr::Copy { dst, src }
+                    | Instr::AddImm { dst, src, .. }
+                    | Instr::MulImm { dst, src, .. }
+                    | Instr::DivImm { dst, src, .. }
+                    | Instr::ShlImm { dst, src, .. }
+                    | Instr::ShrImm { dst, src, .. }
+                    | Instr::UnOp { dst, src, .. }
+                    | Instr::IntToFloat { dst, src, .. }
+                    | Instr::FloatToInt { dst, src, .. }
+                    | Instr::FloatCast { dst, src, .. }
+                    | Instr::Trunc { dst, src, .. } => Some((*dst, derived[*src])),
+                    Instr::BinOp { dst, lhs, rhs, .. } => {
+                        Some((*dst, derived[*lhs] || derived[*rhs]))
+                    }
+                    _ => None,
+                };
+                if let Some((dst, true)) = from_derived
+                    && !derived[dst] {
+                        derived[dst] = true;
+                        changed = true;
+                    }
+            }
+        }
+        // A slot handed to this function itself arrives in the matching parameter.
+        for (&(bi, ci), ok) in &handed {
+            if let Instr::Call { args, .. } = &f.blocks[bi].instrs[ci] {
+                for (i, &(a, _)) in args.iter().enumerate() {
+                    let p = f.params[i].0;
+                    if ok[i] && derived[a] && !derived[p] {
+                        derived[p] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let any = |args: &[(VReg, IrTy)]| args.iter().any(|&(v, _)| derived[v]);
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for (ci, ins) in bb.instrs.iter().enumerate() {
+            let escapes = match ins {
+                Instr::Store { addr, val, .. } => derived[*val] && !derived[*addr],
+                Instr::MemCopy { dst, src, .. } => {
+                    frame_holds_ptr && derived[*src] && !derived[*dst]
+                }
+                Instr::Call { args, .. } => {
+                    let ok = handed.get(&(bi, ci));
+                    args.iter()
+                        .enumerate()
+                        .any(|(i, &(v, _))| derived[v] && !ok.is_some_and(|ok| ok[i]))
+                }
+                Instr::CallExtern { args, .. } => any(args),
+                Instr::CallIndirect { callee, args, .. } => derived[*callee] || any(args),
+                // A frame address stored as a value escapes; one worked through does not.
+                Instr::Intrinsic { op, args, .. } => {
+                    args.iter().enumerate().any(|(i, &a)| derived[a] && !op.is_address(i))
+                }
+                _ => false,
+            };
+            if escapes {
+                return true;
+            }
+        }
+        let escapes = match &bb.term {
+            Terminator::Ret(Some((r, _))) => derived[*r],
+            Terminator::TailCall { target, args } => {
+                matches!(target, TailTarget::Indirect(c) if derived[*c]) || any(args)
+            }
+            _ => false,
+        };
+        if escapes {
+            return true;
+        }
+    }
+    false
+}
+
+/// Final pass: turn every eligible call in tail position into a jump.
+///
+/// A call to the function itself becomes parameter copies plus a jump to the entry block.
+/// Any other call becomes `Terminator::TailCall`, which codegen lowers to the epilogue followed
+/// by `jmp`. Runs after every other pass, so no other pass has to understand `TailCall`.
+///
+/// A call is eligible when nothing but copies of its result separates it from the return,
+/// it returns the same kind of value as the caller, no address of the caller's frame can
+/// still be in use, and its stack arguments fit in the caller's own incoming argument area.
+fn form_tail_calls(prog: &mut IrProgram) {
+    let sigs: HashMap<FnId, (Option<IrTy>, bool)> = prog
+        .functions
+        .iter()
+        .map(|f| (f.id, (f.ret_ty, f.has_sret)))
+        .collect();
+
+    for f in &mut prog.functions {
+        if f.blocks.is_empty() || frame_address_escapes(f) {
+            continue;
+        }
+        let entry = f.blocks[0].id;
+        let index_of: HashMap<BlockId, usize> =
+            f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+
+        for bi in 0..f.blocks.len() {
+            let Some((ci, target, args)) = tail_call_site(f, bi, &index_of, &sigs) else {
+                continue;
+            };
+            f.blocks[bi].instrs.truncate(ci);
+            if target == TailTarget::Direct(f.id) {
+                jump_to_entry_with_args(f, bi, &args, entry);
+            } else {
+                f.blocks[bi].term = Terminator::TailCall { target, args };
+            }
+        }
+    }
+}
+
+/// A call that can become a tail call: its index in the block, its target and its arguments.
+type TailSite = (usize, TailTarget, Vec<(VReg, IrTy)>);
+
+/// If block `bi` ends in a call whose result is returned unchanged, return the call's index,
+/// target and arguments. The return may sit in this block or in a block reached by `Jump`s
+/// through blocks that only copy values (the shape `if` and `match` expressions leave behind).
+fn tail_call_site(
+    f: &IrFn,
+    bi: usize,
+    index_of: &HashMap<BlockId, usize>,
+    sigs: &HashMap<FnId, (Option<IrTy>, bool)>,
+) -> Option<TailSite> {
+    let bb = &f.blocks[bi];
+    let mut ci = bb.instrs.len();
+    while ci > 0 && matches!(bb.instrs[ci - 1], Instr::Copy { .. }) {
+        ci -= 1;
+    }
+    let call = bb.instrs.get(ci.checked_sub(1)?)?;
+    let ci = ci - 1;
+    let (target, args, dst, call_ret) = match call {
+        Instr::Call {
+            dst,
+            fn_id,
+            args,
+            ret_ty,
+        } => (TailTarget::Direct(*fn_id), args, *dst, *ret_ty),
+        Instr::CallExtern {
+            dst,
+            extern_id,
+            args,
+            ret_ty,
+        } => (TailTarget::Extern(*extern_id), args, *dst, *ret_ty),
+        Instr::CallIndirect {
+            dst,
+            callee,
+            args,
+            ret_ty,
+        } => (TailTarget::Indirect(*callee), args, *dst, *ret_ty),
+        _ => return None,
+    };
+
+    // Follow the copies after the call, then any jumps through copy-only blocks, to the return.
+    let mut alias: HashSet<VReg> = dst.into_iter().collect();
+    let mut follow = |instrs: &[Instr]| -> bool {
+        for ins in instrs {
+            let Instr::Copy { dst, src } = ins else {
+                return false;
+            };
+            if alias.contains(src) {
+                alias.insert(*dst);
+            } else {
+                alias.remove(dst);
+            }
+        }
+        true
+    };
+    follow(&bb.instrs[ci + 1..]);
+    let mut term = &bb.term;
+    let mut hops = 0;
+    while let Terminator::Jump(t) = term {
+        let next = &f.blocks[*index_of.get(t)?];
+        hops += 1;
+        if hops > 4 || !follow(&next.instrs) {
+            return None;
+        }
+        term = &next.term;
+    }
+    let Terminator::Ret(ret) = term else {
+        return None;
+    };
+
+    let returns_result = match (f.ret_ty, ret) {
+        (Some(ty), Some((r, _))) => call_ret == Some(ty) && alias.contains(r),
+        (None, None) if f.has_sret => match target {
+            // The callee must write its result straight into this function's result memory.
+            TailTarget::Direct(fid) => {
+                sigs.get(&fid).is_some_and(|&(_, sret)| sret)
+                    && args.first().map(|a| a.0) == f.params.first().map(|p| p.0)
+            }
+            _ => false,
+        },
+        (None, None) => true,
+        _ => false,
+    };
+    // Arguments past the fourth are written into this function's incoming argument area.
+    let fits = args.len() <= f.params.len().max(4);
+    (returns_result && fits).then(|| (ci, target, args.clone()))
+}
+
+/// Mem2Reg: promotes scalar `StackSlot`s whose address is never taken to `VReg`s. Every
+/// access to a promoted slot has one width, and a narrow slot keeps its value narrowed.
+fn mem2reg_fn(f: &mut IrFn) {
+    let num_slots = f.slots.len();
+    if num_slots == 0 {
+        return;
+    }
+
+    // 1. Map every VReg defined by `SlotAddr` -> SlotId
+    let mut addr_to_slot: HashMap<VReg, SlotId> = HashMap::new();
+    let mut promotable = vec![true; num_slots];
+    for s in &f.slots {
+        // A named local of a `--debug` build stays in its slot, where a debugger reads it.
+        if s.size > 8 || s.local.is_some() {
+            promotable[s.id] = false;
+        }
+    }
+
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Instr::SlotAddr { dst, slot } = ins {
+                addr_to_slot.insert(*dst, *slot);
+            }
+        }
+    }
+
+    // 2. Check all uses of every SlotAddr vreg: must ONLY be Load/Store(B8 or F64) with consistent type!
+    let mut store_count = vec![0usize; num_slots];
+    let mut single_store_info: Vec<Option<(BlockId, VReg)>> = vec![None; num_slots];
+    let mut slot_ty: Vec<Option<IrTy>> = vec![None; num_slots];
+    // Every access to a promoted slot has one width; narrow loads also agree on sign.
+    let mut slot_size: Vec<Option<MemSize>> = vec![None; num_slots];
+    let mut slot_signed: Vec<Option<bool>> = vec![None; num_slots];
+    let ty_of = |size: &MemSize| match size {
+        MemSize::F32 => IrTy::F32,
+        MemSize::F64 => IrTy::F64,
+        _ => IrTy::I64,
+    };
+
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            match ins {
+                Instr::Load { addr, size, signed, .. } => {
+                    if let Some(&s) = addr_to_slot.get(addr) {
+                        match slot_size[s] {
+                            None => slot_size[s] = Some(*size),
+                            Some(prev) if prev == *size => {}
+                            _ => promotable[s] = false,
+                        }
+                        match slot_signed[s] {
+                            None => slot_signed[s] = Some(*signed),
+                            Some(prev) if prev == *signed => {}
+                            _ if matches!(size, MemSize::B1 | MemSize::B2 | MemSize::B4) => {
+                                promotable[s] = false
+                            }
+                            _ => {}
+                        }
+                        let req_ty = Some(ty_of(size));
+                        match (req_ty, slot_ty[s]) {
+                            (Some(t), None) => slot_ty[s] = Some(t),
+                            (Some(t), Some(prev)) if t == prev => {}
+                            _ => promotable[s] = false,
+                        }
+                    }
+                }
+                Instr::Store { addr, val, size } => {
+                    if let Some(&s) = addr_to_slot.get(addr) {
+                        match slot_size[s] {
+                            None => slot_size[s] = Some(*size),
+                            Some(prev) if prev == *size => {}
+                            _ => promotable[s] = false,
+                        }
+                        let req_ty = Some(ty_of(size));
+                        match (req_ty, slot_ty[s]) {
+                            (Some(t), None) => {
+                                slot_ty[s] = Some(t);
+                                store_count[s] += 1;
+                                if store_count[s] == 1 {
+                                    single_store_info[s] = Some((bb.id, *val));
+                                } else {
+                                    single_store_info[s] = None;
+                                }
+                            }
+                            (Some(t), Some(prev)) if t == prev => {
+                                store_count[s] += 1;
+                                if store_count[s] == 1 {
+                                    single_store_info[s] = Some((bb.id, *val));
+                                } else {
+                                    single_store_info[s] = None;
+                                }
+                            }
+                            _ => promotable[s] = false,
+                        }
+                    }
+                    // If a slot's address is stored as a value, it escapes!
+                    if let Some(&s) = addr_to_slot.get(val) {
+                        promotable[s] = false;
+                    }
+                }
+                _ => {
+                    // Any other use of a SlotAddr vreg means the address escapes!
+                    let mut used = HashSet::new();
+                    collect_used_vregs(ins, &mut used);
+                    for u in used {
+                        if let Some(&s) = addr_to_slot.get(&u) {
+                            promotable[s] = false;
+                        }
+                    }
+                }
+            }
+        }
+        match bb.term {
+            Terminator::Branch { cond, .. } => {
+                if let Some(&s) = addr_to_slot.get(&cond) {
+                    promotable[s] = false;
+                }
+            }
+            Terminator::Ret(Some((r, _))) => {
+                if let Some(&s) = addr_to_slot.get(&r) {
+                    promotable[s] = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Allocate a promoted VReg for each promotable slot that has at least 1 store
+    // A value written once stands for itself everywhere; one written more than once (a
+    // variable) may hold something else by the time a load reads the slot.
+    let mut val_defs = vec![0usize; f.vreg_types.len()];
+    for &(p, _) in &f.params {
+        val_defs[p] += 1;
+    }
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                val_defs[d] += 1;
+            }
+        }
+    }
+    let mut slot_vreg: Vec<Option<VReg>> = vec![None; num_slots];
+    let mut slot_single_val: Vec<Option<VReg>> = vec![None; num_slots];
+    for s in 0..num_slots {
+        if !promotable[s] || store_count[s] == 0 {
+            continue;
+        }
+        let narrow = matches!(slot_size[s], Some(MemSize::B1 | MemSize::B2 | MemSize::B4));
+        let single = single_store_info[s].filter(|&(b, val)| b == 0 && val_defs.get(val) == Some(&1));
+        if let (Some((_, val)), false) = (single, narrow) {
+            // Single store in entry block bb0 of a value written once -> immutable after init,
+            // direct substitution!
+            slot_single_val[s] = Some(val);
+        } else {
+            // Mutable scalar slot -> promote to a dedicated I64 or F64 VReg
+            let v = f.vreg_types.len();
+            f.vreg_types.push(slot_ty[s].unwrap_or(IrTy::I64));
+            slot_vreg[s] = Some(v);
+        }
+    }
+
+    // 4. Rewrite Load/Store on promoted slots
+    let mut vreg_subst: HashMap<VReg, VReg> = HashMap::new();
+    for bb in &mut f.blocks {
+        let mut new_instrs = Vec::with_capacity(bb.instrs.len());
+        for ins in bb.instrs.drain(..) {
+            match ins {
+                Instr::Store { addr, val, .. } => {
+                    if let Some(&s) = addr_to_slot.get(&addr) {
+                        if slot_single_val[s].is_some() {
+                            // Eliminated single-store in bb0!
+                            continue;
+                        }
+                        if let Some(reg_s) = slot_vreg[s] {
+                            let src = match slot_size[s] {
+                                Some(size @ (MemSize::B1 | MemSize::B2 | MemSize::B4)) => {
+                                    // What a load of this width would read back.
+                                    let narrowed = f.vreg_types.len();
+                                    f.vreg_types.push(IrTy::I64);
+                                    new_instrs.push(Instr::Trunc {
+                                        dst: narrowed,
+                                        src: val,
+                                        size,
+                                        signed: slot_signed[s].unwrap_or(false),
+                                    });
+                                    narrowed
+                                }
+                                _ => val,
+                            };
+                            new_instrs.push(Instr::Copy { dst: reg_s, src });
+                            continue;
+                        }
+                    }
+                    new_instrs.push(ins);
+                }
+                Instr::Load { dst, addr, .. } => {
+                    if let Some(&s) = addr_to_slot.get(&addr) {
+                        if let Some(val) = slot_single_val[s] {
+                            vreg_subst.insert(dst, val);
+                            continue;
+                        }
+                        if let Some(reg_s) = slot_vreg[s] {
+                            new_instrs.push(Instr::Copy {
+                                dst,
+                                src: reg_s,
+                            });
+                            continue;
+                        }
+                    }
+                    new_instrs.push(ins);
+                }
+                other => new_instrs.push(other),
+            }
+        }
+        bb.instrs = new_instrs;
+    }
+
+    // 5. Apply transitive vreg substitutions for single-store promoted slots
+    if !vreg_subst.is_empty() {
+        let resolve = |mut v: VReg| -> VReg {
+            while let Some(&next) = vreg_subst.get(&v) {
+                if next == v {
+                    break;
+                }
+                v = next;
+            }
+            v
+        };
+        for bb in &mut f.blocks {
+            for ins in &mut bb.instrs {
+                remap_uses(ins, &resolve);
+            }
+            match &mut bb.term {
+                Terminator::Branch { cond, .. } => *cond = resolve(*cond),
+                Terminator::Ret(Some((r, _))) => *r = resolve(*r),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
+    match ins {
+        Instr::Pos { .. }
+        | Instr::ConstInt { .. }
+        | Instr::ConstFloat { .. }
+        | Instr::StringAddr { .. }
+        | Instr::GlobalAddr { .. }
+        | Instr::FnAddr { .. }
+        | Instr::ExternAddr { .. }
+        | Instr::SlotAddr { .. } => {}
+        Instr::Copy { src, .. }
+        | Instr::AddImm { src, .. }
+        | Instr::MulImm { src, .. }
+        | Instr::DivImm { src, .. }
+        | Instr::ShlImm { src, .. }
+        | Instr::ShrImm { src, .. }
+        | Instr::UnOp { src, .. }
+        | Instr::IntToFloat { src, .. }
+        | Instr::FloatToInt { src, .. }
+        | Instr::FloatCast { src, .. }
+        | Instr::Trunc { src, .. } => {
+            *src = resolve(*src);
+        }
+        Instr::Load { addr, .. } => *addr = resolve(*addr),
+        Instr::Store { addr, val, .. } => {
+            *addr = resolve(*addr);
+            *val = resolve(*val);
+        }
+        Instr::MemCopy { dst, src, .. } => {
+            *dst = resolve(*dst);
+            *src = resolve(*src);
+        }
+        Instr::MemZero { dst, .. } => *dst = resolve(*dst),
+        Instr::BinOp { lhs, rhs, .. } => {
+            *lhs = resolve(*lhs);
+            *rhs = resolve(*rhs);
+        }
+        Instr::Call { args, .. } | Instr::CallExtern { args, .. } => {
+            for (r, _) in args {
+                *r = resolve(*r);
+            }
+        }
+        Instr::CallIndirect { callee, args, .. } => {
+            *callee = resolve(*callee);
+            for (r, _) in args {
+                *r = resolve(*r);
+            }
+        }
+        Instr::Intrinsic { args, .. } => {
+            for r in args {
+                *r = resolve(*r);
+            }
+        }
+    }
+}
+
+/// The number of instructions in `instrs` that are code: a statement's position mark
+/// (`Instr::Pos`) is not, so a `--debug` build makes the same size decisions as a release one.
+fn code_len(instrs: &[Instr]) -> usize {
+    instrs.iter().filter(|i| !matches!(i, Instr::Pos { .. })).count()
+}
+
+fn is_inline_candidate(f: &IrFn, exit_process: Option<ExternId>, trace_stop: Option<FnId>) -> bool {
+    // Eligible if:
+    // - 1..=6 basic blocks, not main, non-recursive
+    // - Single-block: <= 24 instructions
+    // - Multi-block: <= 20 total instructions, strictly acyclic (no loops / back-edges), no calls
+    // A block that stops the program (`panic`, `unreachable`, a failed check: it ends by
+    // calling ExitProcess) is cold: its calls are allowed and its size counts only toward a
+    // larger limit, so a checked accessor (load, test, return) inlines like a plain one.
+    if f.blocks.is_empty() || f.blocks.len() > 6 || f.name == "main" {
+        return false;
+    }
+    let multi = f.blocks.len() > 1;
+    let max_instrs = if multi { 20 } else { 24 };
+    let mut total_instrs = 0usize;
+    let mut cold_instrs = 0usize;
+    let mut has_ret = false;
+    for bb in &f.blocks {
+        // A `--debug` program stops through `std.trace.stop`, which ends with ExitProcess.
+        let stops = match bb.instrs.last() {
+            Some(Instr::CallExtern { extern_id, .. }) => exit_process.is_some() && Some(*extern_id) == exit_process,
+            Some(Instr::Call { fn_id, .. }) => trace_stop.is_some() && Some(*fn_id) == trace_stop,
+            _ => false,
+        };
+        if stops && multi {
+            cold_instrs += code_len(&bb.instrs);
+            if cold_instrs > 40 {
+                return false;
+            }
+            if matches!(bb.term, Terminator::Ret(_)) {
+                has_ret = true;
+            }
+            continue;
+        }
+        total_instrs += code_len(&bb.instrs);
+        if total_instrs > max_instrs {
+            return false;
+        }
+        match bb.term {
+            Terminator::Ret(_) => has_ret = true,
+            Terminator::TailCall { .. } | Terminator::Switch { .. } => return false,
+            Terminator::Jump(t) => {
+                if t <= bb.id {
+                    return false; // disallow loops (back-edges)
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if then_bb <= bb.id || else_bb <= bb.id {
+                    return false; // disallow loops (back-edges)
+                }
+            }
+            Terminator::None => {
+                if !bb.instrs.is_empty() {
+                    return false;
+                }
+            }
+        }
+        for ins in &bb.instrs {
+            match ins {
+                Instr::Call { fn_id, .. } if (*fn_id == f.id || multi) => {
+                    return false;
+                }
+                Instr::CallExtern { .. } | Instr::CallIndirect { .. } if multi => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    has_ret
+}
+
+fn inline_small_functions(prog: &mut IrProgram) -> bool {
+    let exit_process = prog.externs.iter().find(|e| e.name == "ExitProcess").map(|e| e.id);
+    let candidates: HashMap<FnId, IrFn> = prog
+        .functions
+        .iter()
+        .filter(|f| is_inline_candidate(f, exit_process, prog.trace_stop))
+        .map(|f| (f.id, f.clone()))
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let mut any_inlined = false;
+    for caller in &mut prog.functions {
+        // The position of the caller's statement being read, for the code inlined into it.
+        let mut here: Option<(u32, u32)> = None;
+        let mut bi = 0;
+        while bi < caller.blocks.len() {
+            if caller.blocks.len() >= 256 {
+                break;
+            }
+            let mut did_split = false;
+
+            // Fast path: scan block for either single-block inline (in-place) or first multi-block inline
+            let mut new_instrs = Vec::with_capacity(caller.blocks[bi].instrs.len());
+            let old_instrs = std::mem::take(&mut caller.blocks[bi].instrs);
+            let mut iter = old_instrs.into_iter();
+            while let Some(ins) = iter.next() {
+                if let Instr::Pos { file, line, called_from, .. } = ins {
+                    here = Some(called_from.unwrap_or((file, line)));
+                }
+                if let Instr::Call {
+                    dst: call_dst,
+                    fn_id,
+                    ref args,
+                    ..
+                } = ins
+                    && fn_id != caller.id
+                        && let Some(callee) = candidates.get(&fn_id)
+                            && args.len() == callee.params.len() {
+                                if callee.blocks.len() == 1
+                                    && matches!(callee.blocks[0].term, Terminator::Ret(_))
+                                {
+                                    any_inlined = true;
+                                    let slot_base = caller.slots.len();
+                                    for s in &callee.slots {
+                                        let new_id = caller.slots.len();
+                                        caller.slots.push(StackSlot {
+                                            id: new_id,
+                                            size: s.size,
+                                            align: s.align,
+                                            name: s.name.clone(),
+                                            // An inlined function's locals stay visible.
+                                            local: s.local.clone(),
+                                        });
+                                    }
+                                    let mut vmap = vec![0usize; callee.vreg_types.len()];
+                                    let mut is_param = vec![false; callee.vreg_types.len()];
+                                    for ((pv, _), (av, _)) in callee.params.iter().zip(args.iter())
+                                    {
+                                        vmap[*pv] = *av;
+                                        is_param[*pv] = true;
+                                    }
+                                    for (cv, &ty) in callee.vreg_types.iter().enumerate() {
+                                        if !is_param[cv] {
+                                            let nv = caller.vreg_types.len();
+                                            caller.vreg_types.push(ty);
+                                            vmap[cv] = nv;
+                                        }
+                                    }
+                                    let map_v = |v: VReg| vmap[v];
+                                    for cins in &callee.blocks[0].instrs {
+                                        let mut cloned = cins.clone();
+                                        remap_uses(&mut cloned, &map_v);
+                                        remap_def_and_slot(&mut cloned, &map_v, slot_base);
+                                        if let Instr::Pos { called_from, .. } = &mut cloned {
+                                            *called_from = here;
+                                        }
+                                        new_instrs.push(cloned);
+                                    }
+                                    if let (Some(cd), Terminator::Ret(Some((rv, _)))) =
+                                        (call_dst, &callee.blocks[0].term)
+                                    {
+                                        new_instrs.push(Instr::Copy {
+                                            dst: cd,
+                                            src: map_v(*rv),
+                                        });
+                                    }
+                                    continue;
+                                } else {
+                                    // Multi-block inline: split caller block and remap callee CFG
+                                    did_split = true;
+                                    let suffix: Vec<Instr> = iter.collect();
+                                    caller.blocks[bi].instrs = std::mem::take(&mut new_instrs);
+                                    let orig_term = std::mem::replace(
+                                        &mut caller.blocks[bi].term,
+                                        Terminator::None,
+                                    );
+
+                                    any_inlined = true;
+                                    let slot_base = caller.slots.len();
+                                    for s in &callee.slots {
+                                        let new_id = caller.slots.len();
+                                        caller.slots.push(StackSlot {
+                                            id: new_id,
+                                            size: s.size,
+                                            align: s.align,
+                                            name: s.name.clone(),
+                                            // An inlined function's locals stay visible.
+                                            local: s.local.clone(),
+                                        });
+                                    }
+                                    let mut vmap = vec![0usize; callee.vreg_types.len()];
+                                    let mut is_param = vec![false; callee.vreg_types.len()];
+                                    for ((pv, _), (av, _)) in callee.params.iter().zip(args.iter())
+                                    {
+                                        vmap[*pv] = *av;
+                                        is_param[*pv] = true;
+                                    }
+                                    for (cv, &ty) in callee.vreg_types.iter().enumerate() {
+                                        if !is_param[cv] {
+                                            let nv = caller.vreg_types.len();
+                                            caller.vreg_types.push(ty);
+                                            vmap[cv] = nv;
+                                        }
+                                    }
+                                    let map_v = |v: VReg| vmap[v];
+
+                                    let block_base = caller.blocks.len();
+                                    let cont_bb = block_base + callee.blocks.len();
+                                    caller.blocks[bi].term = Terminator::Jump(block_base);
+
+                                    for (ci, cbb) in callee.blocks.iter().enumerate() {
+                                        let mut cloned_instrs =
+                                            Vec::with_capacity(cbb.instrs.len() + 1);
+                                        for cins in &cbb.instrs {
+                                            let mut cloned = cins.clone();
+                                            remap_uses(&mut cloned, &map_v);
+                                            remap_def_and_slot(&mut cloned, &map_v, slot_base);
+                                        if let Instr::Pos { called_from, .. } = &mut cloned {
+                                            *called_from = here;
+                                        }
+                                            cloned_instrs.push(cloned);
+                                        }
+                                        let new_term = match &cbb.term {
+                                            Terminator::None => Terminator::None,
+                                            Terminator::Jump(t) => Terminator::Jump(block_base + *t),
+                                            Terminator::Branch {
+                                                cond,
+                                                then_bb,
+                                                else_bb,
+                                            } => Terminator::Branch {
+                                                cond: map_v(*cond),
+                                                then_bb: block_base + *then_bb,
+                                                else_bb: block_base + *else_bb,
+                                            },
+                                            Terminator::Ret(opt_v) => {
+                                                if let (Some(cd), Some((rv, _))) = (call_dst, opt_v)
+                                                {
+                                                    cloned_instrs.push(Instr::Copy {
+                                                        dst: cd,
+                                                        src: map_v(*rv),
+                                                    });
+                                                }
+                                                Terminator::Jump(cont_bb)
+                                            }
+                                            Terminator::TailCall { .. } | Terminator::Switch { .. } => unreachable!(
+                                                "is_inline_candidate rejects functions ending in a tail call or a switch"
+                                            ),
+                                        };
+                                        caller.blocks.push(BasicBlock {
+                                            id: block_base + ci,
+                                            instrs: cloned_instrs,
+                                            term: new_term,
+                                        });
+                                    }
+
+                                    caller.blocks.push(BasicBlock {
+                                        id: cont_bb,
+                                        instrs: suffix,
+                                        term: orig_term,
+                                    });
+                                    break;
+                                }
+                            }
+                new_instrs.push(ins);
+            }
+            if !did_split {
+                caller.blocks[bi].instrs = new_instrs;
+            }
+            bi += 1;
+        }
+    }
+    any_inlined
+}
+
+fn remap_def_and_slot(ins: &mut Instr, map_v: &impl Fn(VReg) -> VReg, slot_base: usize) {
+    match ins {
+        Instr::SlotAddr { dst, slot } => {
+            *dst = map_v(*dst);
+            *slot += slot_base;
+        }
+        Instr::ConstInt { dst, .. }
+        | Instr::ConstFloat { dst, .. }
+        | Instr::Copy { dst, .. }
+        | Instr::StringAddr { dst, .. }
+        | Instr::GlobalAddr { dst, .. }
+        | Instr::FnAddr { dst, .. }
+        | Instr::ExternAddr { dst, .. }
+        | Instr::Load { dst, .. }
+        | Instr::AddImm { dst, .. }
+        | Instr::MulImm { dst, .. }
+        | Instr::DivImm { dst, .. }
+        | Instr::ShlImm { dst, .. }
+        | Instr::ShrImm { dst, .. }
+        | Instr::BinOp { dst, .. }
+        | Instr::UnOp { dst, .. }
+        | Instr::IntToFloat { dst, .. }
+        | Instr::FloatToInt { dst, .. }
+        | Instr::FloatCast { dst, .. }
+        | Instr::Trunc { dst, .. } => {
+            *dst = map_v(*dst);
+        }
+        Instr::Call { dst, .. }
+        | Instr::CallExtern { dst, .. }
+        | Instr::CallIndirect { dst, .. }
+        | Instr::Intrinsic { dst, .. } => {
+            if let Some(d) = dst {
+                *d = map_v(*d);
+            }
+        }
+        Instr::Store { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } => {}
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MemKey {
+    Slot(SlotId, i64),
+    Ptr(VReg),
+}
+
+fn mem_size_tag(size: MemSize) -> u8 {
+    match size {
+        MemSize::B1 => 1,
+        MemSize::B2 => 2,
+        MemSize::B4 => 4,
+        MemSize::B8 => 8,
+        MemSize::F32 => 5,
+        MemSize::F64 => 9,
+    }
+}
+
+fn mem_size_bytes(size: MemSize) -> i64 {
+    match size {
+        MemSize::B1 => 1,
+        MemSize::B2 => 2,
+        MemSize::B4 | MemSize::F32 => 4,
+        MemSize::B8 | MemSize::F64 => 8,
+    }
+}
+
+fn tag_bytes(tag: u8) -> i64 {
+    match tag {
+        1 => 1,
+        2 => 2,
+        4 | 5 => 4,
+        _ => 8,
+    }
+}
+
+fn ranges_overlap(a_off: i64, a_sz: i64, b_off: i64, b_sz: i64) -> bool {
+    a_off < b_off + b_sz && b_off < a_off + a_sz
+}
+
+fn resolve_mem_key(v: VReg, slot_loc: &HashMap<VReg, (SlotId, i64)>) -> MemKey {
+    if let Some(&(slot, off)) = slot_loc.get(&v) {
+        MemKey::Slot(slot, off)
+    } else {
+        MemKey::Ptr(v)
+    }
+}
+
+fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
+    // 1. Resolve single-def VRegs that point to exact (SlotId, offset)
+    let mut slot_loc: HashMap<VReg, (SlotId, i64)> = HashMap::new();
+    loop {
+        let mut changed = false;
+        for bb in &f.blocks {
+            for ins in &bb.instrs {
+                match *ins {
+                    // Keep the insert out of the guard: a guard with side effects is easy to misread.
+                    #[allow(clippy::collapsible_match)]
+                    Instr::SlotAddr { dst, slot } if def_count[dst] == 1 => {
+                        if slot_loc.insert(dst, (slot, 0)).is_none() {
+                            changed = true;
+                        }
+                    }
+                    Instr::AddImm { dst, src, imm } if def_count[dst] == 1 => {
+                        if let Some(&(slot, off)) = slot_loc.get(&src)
+                            && slot_loc.insert(dst, (slot, off.wrapping_add(imm))).is_none() {
+                                changed = true;
+                            }
+                    }
+                    Instr::Copy { dst, src } if def_count[dst] == 1 => {
+                        if let Some(&loc) = slot_loc.get(&src)
+                            && slot_loc.insert(dst, loc).is_none() {
+                                changed = true;
+                            }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 2. Determine which slots have their address escape to pointers, calls, or dynamic indexing
+    // A named local of a `--debug` build is read by a debugger at any moment, as if it had
+    // escaped: every store to it is kept.
+    let mut escaped_slots: HashSet<SlotId> = f.slots.iter().filter(|s| s.local.is_some()).map(|s| s.id).collect();
+    let mark_if_slot = |v: VReg, slot_loc: &HashMap<VReg, (SlotId, i64)>, escaped: &mut HashSet<SlotId>| {
+        if let Some(&(slot, _)) = slot_loc.get(&v) {
+            escaped.insert(slot);
+        }
+    };
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            match ins {
+                Instr::Load { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } => {}
+                Instr::Store { val, .. } => {
+                    mark_if_slot(*val, &slot_loc, &mut escaped_slots);
+                }
+                Instr::AddImm { dst, src, .. } | Instr::Copy { dst, src } => {
+                    if def_count[*dst] != 1 {
+                        mark_if_slot(*src, &slot_loc, &mut escaped_slots);
+                    }
+                }
+                Instr::Call { args, .. } | Instr::CallExtern { args, .. } => {
+                    for &(a, _) in args {
+                        mark_if_slot(a, &slot_loc, &mut escaped_slots);
+                    }
+                }
+                Instr::CallIndirect { callee, args, .. } => {
+                    mark_if_slot(*callee, &slot_loc, &mut escaped_slots);
+                    for &(a, _) in args {
+                        mark_if_slot(a, &slot_loc, &mut escaped_slots);
+                    }
+                }
+                Instr::Intrinsic { args, .. } => {
+                    for &a in args {
+                        mark_if_slot(a, &slot_loc, &mut escaped_slots);
+                    }
+                }
+                Instr::BinOp { lhs, rhs, .. } => {
+                    mark_if_slot(*lhs, &slot_loc, &mut escaped_slots);
+                    mark_if_slot(*rhs, &slot_loc, &mut escaped_slots);
+                }
+                Instr::UnOp { src, .. }
+                | Instr::MulImm { src, .. }
+                | Instr::DivImm { src, .. }
+                | Instr::ShlImm { src, .. }
+                | Instr::ShrImm { src, .. }
+                | Instr::IntToFloat { src, .. }
+                | Instr::FloatToInt { src, .. }
+                | Instr::FloatCast { src, .. }
+                | Instr::Trunc { src, .. } => {
+                    mark_if_slot(*src, &slot_loc, &mut escaped_slots);
+                }
+                Instr::ConstInt { .. }
+                | Instr::ConstFloat { .. }
+                | Instr::StringAddr { .. }
+                | Instr::GlobalAddr { .. }
+                | Instr::FnAddr { .. }
+                | Instr::ExternAddr { .. }
+                | Instr::SlotAddr { .. } => {}
+            }
+        }
+        match bb.term {
+            Terminator::Branch { cond, .. } => mark_if_slot(cond, &slot_loc, &mut escaped_slots),
+            Terminator::Ret(Some((r, _))) => mark_if_slot(r, &slot_loc, &mut escaped_slots),
+            _ => {}
+        }
+    }
+
+    // 3. Per-basic-block Store-to-Load Forwarding, Redundant-Load Elimination, and Dead-Store Elimination
+    for bb in &mut f.blocks {
+        let mut known_store: MemCache<(), (VReg, IrTy)> = MemCache::default();
+        let mut known_load: MemCache<bool, VReg> = MemCache::default();
+        // Stores to slots that do not escape, not yet read: (slot, offset, tag) -> index.
+        let mut pending_store: MemCache<(), usize> = MemCache::default();
+        let mut dead_indices: HashSet<usize> = HashSet::new();
+
+        for (idx, ins) in bb.instrs.iter_mut().enumerate() {
+            // A promoted pointer variable is a multi-def vreg. Once it is redefined, anything
+            // cached under it as an address describes the memory the old pointer named.
+            if let Some(d) = instr_def_any(ins)
+                && def_count[d] != 1 {
+                    known_store.forget_ptr(d);
+                    known_load.forget_ptr(d);
+                }
+            match *ins {
+                Instr::Load {
+                    dst,
+                    addr,
+                    size,
+                    signed,
+                } => {
+                    let key = resolve_mem_key(addr, &slot_loc);
+                    let sz_tag = mem_size_tag(size);
+                    let sz_bytes = mem_size_bytes(size);
+
+                    // Reading a slot makes any overlapping pending stores live
+                    if let MemKey::Slot(s, off) = key {
+                        pending_store.forget_range(s, off, sz_bytes);
+                    }
+
+                    // Store-to-load forwarding
+                    if let Some((val, val_ty)) = known_store.get(&(key, sz_tag, ()))
+                        && f.vreg_types[dst] == val_ty {
+                            *ins = match size {
+                                MemSize::B8 | MemSize::F32 | MemSize::F64 => {
+                                    Instr::Copy { dst, src: val }
+                                }
+                                MemSize::B1 | MemSize::B2 | MemSize::B4 => Instr::Trunc {
+                                    dst,
+                                    src: val,
+                                    size,
+                                    signed,
+                                },
+                            };
+                            if def_count[dst] == 1 {
+                                known_load.insert((key, sz_tag, signed), dst, &escaped_slots);
+                            }
+                            continue;
+                        }
+
+                    // Redundant-load elimination
+                    if let Some(prev_dst) = known_load.get(&(key, sz_tag, signed))
+                        && f.vreg_types[dst] == f.vreg_types[prev_dst] {
+                            *ins = Instr::Copy { dst, src: prev_dst };
+                            continue;
+                        }
+
+                    if def_count[dst] == 1 {
+                        known_load.insert((key, sz_tag, signed), dst, &escaped_slots);
+                    }
+                }
+                Instr::Store { addr, val, size } => {
+                    let key = resolve_mem_key(addr, &slot_loc);
+                    let sz_tag = mem_size_tag(size);
+                    let sz_bytes = mem_size_bytes(size);
+
+                    match key {
+                        MemKey::Slot(s, off) if !escaped_slots.contains(&s) => {
+                            // Dead-store elimination: overwriting exact same unread non-escaped slot
+                            if let Some(prev_idx) = pending_store.take(&(key, sz_tag, ())) {
+                                dead_indices.insert(prev_idx);
+                            }
+                            // Remove any overlapping pending stores on this slot
+                            pending_store.forget_range(s, off, sz_bytes);
+                            pending_store.insert((key, sz_tag, ()), idx, &escaped_slots);
+
+                            // Invalidate overlapping cached loads/stores on this slot
+                            known_store.forget_range(s, off, sz_bytes);
+                            known_load.forget_range(s, off, sz_bytes);
+                        }
+                        // An escaped slot may alias pointers, and a pointer store may write
+                        // any memory but a slot that does not escape.
+                        _ => {
+                            known_store.forget_volatile();
+                            known_load.forget_volatile();
+                        }
+                    }
+
+                    if def_count[val] == 1 {
+                        known_store.insert((key, sz_tag, ()), (val, f.vreg_types[val]), &escaped_slots);
+                    }
+                }
+                Instr::MemCopy { dst, src, size } => {
+                    let sz_bytes = size as i64;
+                    if let MemKey::Slot(s, off) = resolve_mem_key(src, &slot_loc) {
+                        pending_store.forget_range(s, off, sz_bytes);
+                    }
+                    match resolve_mem_key(dst, &slot_loc) {
+                        MemKey::Slot(s, off) if !escaped_slots.contains(&s) => {
+                            pending_store.forget_range(s, off, sz_bytes);
+                            known_store.forget_range(s, off, sz_bytes);
+                            known_load.forget_range(s, off, sz_bytes);
+                        }
+                        _ => {
+                            known_store.forget_volatile();
+                            known_load.forget_volatile();
+                        }
+                    }
+                }
+                Instr::MemZero { dst, size } => {
+                    let sz_bytes = size as i64;
+                    match resolve_mem_key(dst, &slot_loc) {
+                        MemKey::Slot(s, off) if !escaped_slots.contains(&s) => {
+                            pending_store.forget_range(s, off, sz_bytes);
+                            known_store.forget_range(s, off, sz_bytes);
+                            known_load.forget_range(s, off, sz_bytes);
+                        }
+                        _ => {
+                            known_store.forget_volatile();
+                            known_load.forget_volatile();
+                        }
+                    }
+                }
+                // A prefetch changes nothing a program can see.
+                Instr::Intrinsic { op: crate::builtins::Intrinsic::Prefetch, .. } => {}
+                Instr::Call { .. }
+                | Instr::CallExtern { .. }
+                | Instr::CallIndirect { .. }
+                | Instr::Intrinsic { .. } => {
+                    // Calls/atomics may mutate pointers and escaped slots, but not non-escaped locals
+                    known_store.forget_volatile();
+                    known_load.forget_volatile();
+                }
+                _ => {}
+            }
+        }
+
+        // Non-escaped local stores that are never read before `ret` are dead
+        if matches!(bb.term, Terminator::Ret(_)) {
+            for &prev_idx in pending_store.map.values() {
+                dead_indices.insert(prev_idx);
+            }
+        }
+
+        if !dead_indices.is_empty() {
+            let mut cur = 0usize;
+            bb.instrs.retain(|_| {
+                let keep = !dead_indices.contains(&cur);
+                cur += 1;
+                keep
+            });
+        }
+    }
+}
+
+/// What one block knows is in memory: the value a store left or a load read, under its
+/// address, size tag and one more part `X` of the key. Each entry is also listed where it can
+/// be forgotten from, so that forgetting touches only the entries it can affect: under its
+/// slot and offset for a slot that does not escape (only a write to that slot changes it),
+/// and otherwise in `volatile` (a call or a store through a pointer may change it), and under
+/// its vreg for a pointer address (redefining the vreg changes what it names). Scanning every
+/// entry on each store or call costs the square of the block's length.
+struct MemCache<X, V> {
+    map: HashMap<MemCacheKey<X>, V>,
+    by_slot: HashMap<SlotId, BTreeMap<i64, Vec<MemCacheKey<X>>>>,
+    by_ptr: HashMap<VReg, Vec<MemCacheKey<X>>>,
+    volatile: Vec<MemCacheKey<X>>,
+}
+
+/// An address, a size tag and the rest of a `MemCache` key.
+type MemCacheKey<X> = (MemKey, u8, X);
+
+impl<X, V> Default for MemCache<X, V> {
+    fn default() -> Self {
+        MemCache { map: HashMap::new(), by_slot: HashMap::new(), by_ptr: HashMap::new(), volatile: Vec::new() }
+    }
+}
+
+impl<X: Copy + Eq + std::hash::Hash, V: Copy> MemCache<X, V> {
+    fn get(&self, k: &MemCacheKey<X>) -> Option<V> {
+        self.map.get(k).copied()
+    }
+
+    fn insert(&mut self, k: MemCacheKey<X>, v: V, escaped: &HashSet<SlotId>) {
+        // An entry already there is already listed.
+        if self.map.insert(k, v).is_some() {
+            return;
+        }
+        match k.0 {
+            MemKey::Slot(s, off) if !escaped.contains(&s) => {
+                self.by_slot.entry(s).or_default().entry(off).or_default().push(k)
+            }
+            MemKey::Slot(..) => self.volatile.push(k),
+            MemKey::Ptr(p) => {
+                self.volatile.push(k);
+                self.by_ptr.entry(p).or_default().push(k);
+            }
+        }
+    }
+
+    /// Remove and return the entry under `k`, of a slot that does not escape.
+    fn take(&mut self, k: &MemCacheKey<X>) -> Option<V> {
+        let v = self.map.remove(k)?;
+        if let MemKey::Slot(s, off) = k.0
+            && let Some(at) = self.by_slot.get_mut(&s)
+            && let Some(list) = at.get_mut(&off)
+        {
+            list.retain(|e| e != k);
+            if list.is_empty() {
+                at.remove(&off);
+            }
+        }
+        Some(v)
+    }
+
+    /// Forget the entries of the slot `s`, which does not escape, that overlap `len` bytes at
+    /// `off`.
+    fn forget_range(&mut self, s: SlotId, off: i64, len: i64) {
+        let MemCache { map, by_slot, .. } = self;
+        let Some(at) = by_slot.get_mut(&s) else { return };
+        // An entry is at most 8 bytes long, so one that overlaps starts after `off - 8`.
+        let hit: Vec<i64> = at.range(off.saturating_sub(7)..off.saturating_add(len)).map(|(&o, _)| o).collect();
+        for o in hit {
+            let list = at.get_mut(&o).unwrap();
+            list.retain(|k| {
+                let overlaps = ranges_overlap(o, tag_bytes(k.1), off, len);
+                if overlaps {
+                    map.remove(k);
+                }
+                !overlaps
+            });
+            if list.is_empty() {
+                at.remove(&o);
+            }
+        }
+    }
+
+    /// Forget everything a call or a store through a pointer may change: entries under a
+    /// pointer and in slots that escape.
+    fn forget_volatile(&mut self) {
+        for k in self.volatile.drain(..) {
+            self.map.remove(&k);
+        }
+        self.by_ptr.clear();
+    }
+
+    /// Forget the entries addressed through the vreg `p`, which is being redefined.
+    fn forget_ptr(&mut self, p: VReg) {
+        // Their places in `volatile` stay; removing an absent key there later does nothing.
+        for k in self.by_ptr.remove(&p).unwrap_or_default() {
+            self.map.remove(&k);
+        }
+    }
+}
+
+/// Remove a `MemZero` whose every byte is stored again later in the same block before
+/// anything could read it. A result built in memory is zeroed first and then has every field
+/// written (an error union's tag and payload, a struct literal), so the zeroing is dead.
+/// Addresses are compared as a base value written once plus a constant offset; any load,
+/// copy, call or other instruction that might read memory ends the search, so the zeroing is
+/// kept unless it is certainly overwritten.
+fn remove_overwritten_zeroing(f: &mut IrFn, def_count: &[usize]) {
+    // Each single-definition `AddImm` address as (base, offset).
+    let mut base: HashMap<VReg, (VReg, i64)> = HashMap::new();
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Instr::AddImm { dst, src, imm } = *ins
+                && def_count.get(dst) == Some(&1) {
+                    let (b, o) = base.get(&src).copied().unwrap_or((src, 0));
+                    base.insert(dst, (b, o + imm));
+                }
+        }
+    }
+    let resolve = |v: VReg| base.get(&v).copied().unwrap_or((v, 0));
+    for bb in &mut f.blocks {
+        let mut dead: Vec<usize> = Vec::new();
+        for (k, ins) in bb.instrs.iter().enumerate() {
+            let Instr::MemZero { dst, size } = *ins else { continue };
+            if size == 0 || size > 64 {
+                continue;
+            }
+            let (zb, zo) = resolve(dst);
+            // A variable may be assigned more than once, and an address worked out from an
+            // earlier value of it names other memory; only a base written once is the same
+            // address wherever it is used.
+            if def_count.get(zb) != Some(&1) {
+                continue;
+            }
+            let full: u64 = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
+            let mut covered = 0u64;
+            // The stores that fill a value follow its zeroing closely: 64 one-byte fields take
+            // about 200 instructions. Looking further would cost the square of the block's
+            // length when padding is never written, and keeping a zeroing is always safe.
+            let window = (k + 1 + 256).min(bb.instrs.len());
+            for later in &bb.instrs[k + 1..window] {
+                // The base must still hold the same address.
+                if instr_def_any(later) == Some(zb) {
+                    break;
+                }
+                match *later {
+                    Instr::Store { addr, size: s, .. } => {
+                        let (b, o) = resolve(addr);
+                        if b != zb {
+                            continue;
+                        }
+                        let len = match s {
+                            MemSize::B1 => 1,
+                            MemSize::B2 => 2,
+                            MemSize::B4 | MemSize::F32 => 4,
+                            MemSize::B8 | MemSize::F64 => 8,
+                        };
+                        for byte in o..o + len {
+                            let rel = byte - zo;
+                            if (0..size as i64).contains(&rel) {
+                                covered |= 1u64 << rel;
+                            }
+                        }
+                        if covered == full {
+                            dead.push(k);
+                            break;
+                        }
+                    }
+                    Instr::MemZero { dst: d2, size: s2 } => {
+                        let (b, o) = resolve(d2);
+                        if b != zb {
+                            continue;
+                        }
+                        for byte in o..o + s2 as i64 {
+                            let rel = byte - zo;
+                            if (0..size as i64).contains(&rel) {
+                                covered |= 1u64 << rel;
+                            }
+                        }
+                        if covered == full {
+                            dead.push(k);
+                            break;
+                        }
+                    }
+                    // Instructions that read no memory.
+                    Instr::ConstInt { .. }
+                    | Instr::ConstFloat { .. }
+                    | Instr::Copy { .. }
+                    | Instr::StringAddr { .. }
+                    | Instr::GlobalAddr { .. }
+                    | Instr::FnAddr { .. }
+                    | Instr::ExternAddr { .. }
+                    | Instr::SlotAddr { .. }
+                    | Instr::AddImm { .. }
+                    | Instr::MulImm { .. }
+                    | Instr::DivImm { .. }
+                    | Instr::ShlImm { .. }
+                    | Instr::ShrImm { .. }
+                    | Instr::UnOp { .. }
+                    | Instr::BinOp { .. }
+                    | Instr::IntToFloat { .. }
+                    | Instr::FloatToInt { .. }
+                    | Instr::FloatCast { .. }
+                    | Instr::Trunc { .. } => {}
+                    _ => break,
+                }
+            }
+        }
+        // One pass: removing them one at a time moves the rest of the block each time.
+        if !dead.is_empty() {
+            let mut k = 0;
+            let mut next = dead.iter().peekable();
+            bb.instrs.retain(|_| {
+                let drop = next.peek() == Some(&&k);
+                if drop {
+                    next.next();
+                }
+                k += 1;
+                !drop
+            });
+        }
+    }
+}
+
+fn is_worth_hoisting(ins: &Instr) -> bool {
+    matches!(
+        ins,
+        Instr::BinOp { op, .. } if !matches!(op, BinaryOp::Div | BinaryOp::Mod)
+    ) || matches!(
+        ins,
+        Instr::UnOp { .. }
+            | Instr::AddImm { .. }
+            | Instr::MulImm { .. }
+            | Instr::DivImm { .. }
+            | Instr::ShlImm { .. }
+            | Instr::ShrImm { .. }
+            | Instr::IntToFloat { .. }
+            | Instr::FloatToInt { .. }
+            | Instr::FloatCast { .. }
+            | Instr::Trunc { .. }
+            | Instr::StringAddr { .. }
+            | Instr::GlobalAddr { .. }
+            | Instr::FnAddr { .. }
+            | Instr::ExternAddr { .. }
+    )
+}
+
+/// Pass 2.6: Loop-Invariant Code Motion (LICM).
+/// Finds natural loops via dominators + back-edges, identifies single-def pure
+/// instructions whose operands are loop-invariant and dominate the loop header,
+/// and hoists non-trivial computations (plus their invariant operand defs) into
+/// a dedicated or existing preheader block.
+fn licm_fn(f: &mut IrFn) {
+    let n = f.blocks.len();
+    if n < 2 {
+        return;
+    }
+
+    // 1. Reachability & predecessor lists
+    let mut reachable = vec![false; n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut q = VecDeque::new();
+    reachable[0] = true;
+    q.push_back(0);
+    while let Some(u) = q.pop_front() {
+        let mut add_edge = |v: usize| {
+            if v < n {
+                preds[v].push(u);
+                if !reachable[v] {
+                    reachable[v] = true;
+                    q.push_back(v);
+                }
+            }
+        };
+        match f.blocks[u].term {
+            Terminator::Jump(t) => add_edge(t),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                add_edge(then_bb);
+                add_edge(else_bb);
+            }
+            Terminator::Ret(_) | Terminator::None | Terminator::TailCall { .. } => {}
+            Terminator::Switch { .. } => unreachable!("switches are formed after every other pass"),
+        }
+    }
+
+    // 2. Dominators of the reachable blocks
+    let doms = DomTree::build(n, &preds);
+
+    // 3. Collect natural loops grouped by header `h` (back-edge u -> h where h dominates u)
+    let mut loops_by_header: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for u in 0..n {
+        if !reachable[u] {
+            continue;
+        }
+        let mut succs = Vec::new();
+        match f.blocks[u].term {
+            Terminator::Jump(t) => succs.push(t),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                succs.push(then_bb);
+                succs.push(else_bb);
+            }
+            Terminator::Ret(_) | Terminator::None | Terminator::TailCall { .. } => {}
+            Terminator::Switch { .. } => unreachable!("switches are formed after every other pass"),
+        }
+        for h in succs {
+            if h < n && reachable[h] && doms.dominates(h, u) {
+                let body = loops_by_header.entry(h).or_default();
+                body.insert(h);
+                if body.insert(u) {
+                    let mut work = VecDeque::new();
+                    work.push_back(u);
+                    while let Some(cur) = work.pop_front() {
+                        for &p in &preds[cur] {
+                            if reachable[p] && body.insert(p) {
+                                work.push_back(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if loops_by_header.is_empty() {
+        return;
+    }
+
+    // Process innermost (smallest) loops first
+    let mut loops: Vec<(usize, HashSet<usize>)> = loops_by_header.into_iter().collect();
+    loops.sort_by_key(|(h, body)| (body.len(), *h));
+
+    // Global VReg def counts and defining block (params defined in entry block 0)
+    let mut def_count = vec![0usize; f.vreg_types.len()];
+    let mut def_block: Vec<Option<usize>> = vec![None; f.vreg_types.len()];
+    for &(p, _) in &f.params {
+        def_count[p] += 1;
+        def_block[p] = Some(0);
+    }
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                def_count[d] += 1;
+                def_block[d] = Some(bi);
+            }
+        }
+    }
+
+    for (header, body) in loops {
+        if header == 0 {
+            continue;
+        }
+        // Outside predecessors of the loop header
+        let outside_preds: Vec<usize> = preds[header]
+            .iter()
+            .copied()
+            .filter(|p| reachable[*p] && !body.contains(p))
+            .collect();
+        if outside_preds.is_empty() {
+            continue;
+        }
+
+        // All VRegs defined anywhere inside this loop
+        let mut loop_defs: HashSet<VReg> = HashSet::new();
+        for &bi in &body {
+            for ins in &f.blocks[bi].instrs {
+                if let Some(d) = instr_def_any(ins) {
+                    loop_defs.insert(d);
+                }
+            }
+        }
+
+        // Phase A: fixed-point discovery of loop-invariant pure single-def instructions
+        let mut invariant_vregs: HashSet<VReg> = HashSet::new();
+        let mut invariant_order: Vec<(usize, usize, VReg)> = Vec::new();
+        let mut invariant_loc: HashMap<VReg, (usize, usize)> = HashMap::new();
+        let mut body_sorted: Vec<usize> = body.iter().copied().collect();
+        body_sorted.sort_unstable();
+
+        loop {
+            let mut progress = false;
+            for &bi in &body_sorted {
+                for (ii, ins) in f.blocks[bi].instrs.iter().enumerate() {
+                    let Some(dst) = pure_dst(ins) else {
+                        continue;
+                    };
+                    if def_count[dst] != 1 || invariant_vregs.contains(&dst) {
+                        continue;
+                    }
+                    let mut uses = HashSet::new();
+                    collect_used_vregs(ins, &mut uses);
+                    let all_ok = uses.iter().all(|&u| {
+                        if loop_defs.contains(&u) {
+                            invariant_vregs.contains(&u)
+                        } else {
+                            // Operand defined outside loop: verify its def block dominates header
+                            def_block[u].map(|db| db < n && doms.dominates(db, header)).unwrap_or(false)
+                        }
+                    });
+                    if all_ok {
+                        invariant_vregs.insert(dst);
+                        invariant_order.push((bi, ii, dst));
+                        invariant_loc.insert(dst, (bi, ii));
+                        progress = true;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        // Phase B: select non-trivial invariant computations + their invariant dependencies
+        let mut hoist_vregs: HashSet<VReg> = HashSet::new();
+        let mut work = VecDeque::new();
+        for &(bi, ii, dst) in &invariant_order {
+            if is_worth_hoisting(&f.blocks[bi].instrs[ii]) && hoist_vregs.insert(dst) {
+                work.push_back(dst);
+            }
+        }
+        while let Some(v) = work.pop_front() {
+            let (bi, ii) = invariant_loc[&v];
+            let mut uses = HashSet::new();
+            collect_used_vregs(&f.blocks[bi].instrs[ii], &mut uses);
+            for u in uses {
+                if invariant_vregs.contains(&u) && hoist_vregs.insert(u) {
+                    work.push_back(u);
+                }
+            }
+        }
+        if hoist_vregs.is_empty() {
+            continue;
+        }
+
+        // Collect hoisted instructions in dependency-safe discovery order
+        let mut hoisted_instrs: Vec<Instr> = Vec::new();
+        let mut to_remove: HashMap<usize, HashSet<usize>> = HashMap::new();
+        for &(bi, ii, dst) in &invariant_order {
+            if hoist_vregs.contains(&dst) {
+                hoisted_instrs.push(f.blocks[bi].instrs[ii].clone());
+                to_remove.entry(bi).or_default().insert(ii);
+            }
+        }
+
+        // Determine or create preheader block
+        let preheader = if outside_preds.len() == 1
+            && matches!(f.blocks[outside_preds[0]].term, Terminator::Jump(t) if t == header)
+        {
+            outside_preds[0]
+        } else {
+            let new_id = f.blocks.len();
+            f.blocks.push(BasicBlock {
+                id: new_id,
+                instrs: Vec::new(),
+                term: Terminator::Jump(header),
+            });
+            for &op in &outside_preds {
+                match &mut f.blocks[op].term {
+                    Terminator::Jump(t) if *t == header => *t = new_id,
+                    Terminator::Branch {
+                        then_bb, else_bb, ..
+                    } => {
+                        if *then_bb == header {
+                            *then_bb = new_id;
+                        }
+                        if *else_bb == header {
+                            *else_bb = new_id;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            new_id
+        };
+
+        // Remove hoisted instructions from loop blocks and append to preheader
+        for (bi, idxs) in to_remove {
+            let mut cur = 0usize;
+            f.blocks[bi].instrs.retain(|_| {
+                let keep = !idxs.contains(&cur);
+                cur += 1;
+                keep
+            });
+        }
+        for ins in &hoisted_instrs {
+            if let Some(d) = instr_def_any(ins) {
+                def_block[d] = Some(preheader);
+            }
+        }
+        f.blocks[preheader].instrs.extend(hoisted_instrs);
+    }
+}
+
+/// Whether a path goes from just after the copy at `copy`, through the definition of its source
+/// at `def`, to one of the copy's `uses`, without the copy running again: there the use would
+/// read the source's new value in place of the copied one.
+fn copy_may_read_stale(
+    f: &IrFn,
+    succs: &[Vec<BlockId>],
+    copy: (BlockId, usize),
+    def: (BlockId, usize),
+    uses: &[(BlockId, usize)],
+) -> bool {
+    // (block, first position to look at, whether the source has been defined again)
+    let mut stack = vec![(copy.0, copy.1 + 1, false)];
+    let mut seen: HashSet<(BlockId, bool)> = HashSet::new();
+    while let Some((b, from, mut redefined)) = stack.pop() {
+        let end = f.blocks[b].instrs.len();
+        let mut stopped = false;
+        for pos in from..=end {
+            // An instruction reads before it writes.
+            if redefined && uses.contains(&(b, pos)) {
+                return true;
+            }
+            if (b, pos) == copy {
+                stopped = true;
+                break;
+            }
+            if (b, pos) == def {
+                redefined = true;
+            }
+        }
+        if stopped {
+            continue;
+        }
+        for &s in &succs[b] {
+            if seen.insert((s, redefined)) {
+                stack.push((s, 0, redefined));
+            }
+        }
+    }
+    false
+}
+
+/// Pass 2.55: Cross-Block Single-Def Copy Propagation & Fixed-Point Constant Propagation.
+/// Eliminates redundant SSA `Copy` chains spanning multiple basic blocks and folds
+/// multi-block constant expressions & constant branches to a fixed point.
+fn global_copy_and_const_prop(f: &mut IrFn, def_count: &[usize]) {
+    // 1. Collect all single-def -> single-def copies across the entire function
+    let mut global_copies: HashMap<VReg, VReg> = HashMap::new();
+    // Where each copy is: its block and place in it.
+    let mut copy_at: HashMap<VReg, (BlockId, usize)> = HashMap::new();
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for (ii, ins) in bb.instrs.iter().enumerate() {
+            if let Instr::Copy { dst, src } = *ins
+                && dst != src
+                    && def_count.get(dst).copied().unwrap_or(2) == 1
+                    && def_count.get(src).copied().unwrap_or(2) == 1
+                    && f.vreg_types.get(dst) == f.vreg_types.get(src)
+                {
+                    global_copies.insert(dst, src);
+                    copy_at.insert(dst, (bi, ii));
+                }
+        }
+    }
+    // The IR is not in SSA form: a variable assigned once may be read on a path its one
+    // assignment is not on, as a loop's next turn reads what an earlier turn kept, by when the
+    // copy's source may have been defined again (BUG 206: a `?str` kept from a loop's first
+    // turn was read as the current turn's). A copy is propagated only when no path goes from
+    // it through a new definition of its source to a use without passing the copy again.
+    if !global_copies.is_empty() {
+        let (preds, doms) = reachable_preds_and_doms(f);
+        let mut succs: Vec<Vec<BlockId>> = vec![Vec::new(); f.blocks.len()];
+        for (b, ps) in preds.iter().enumerate() {
+            for &p in ps {
+                succs[p].push(b);
+            }
+        }
+        // Where each copied value and each copy's source is defined, and where each is read.
+        let mut def_at: HashMap<VReg, (BlockId, usize)> = HashMap::new();
+        let mut uses_at: HashMap<VReg, Vec<(BlockId, usize)>> = HashMap::new();
+        let wanted: HashSet<VReg> = global_copies.keys().chain(global_copies.values()).copied().collect();
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            if !doms.reachable(bi) {
+                continue;
+            }
+            let mut used = HashSet::new();
+            for (ii, ins) in bb.instrs.iter().enumerate() {
+                if let Some(d) = instr_def_any(ins)
+                    && wanted.contains(&d)
+                {
+                    def_at.insert(d, (bi, ii));
+                }
+                used.clear();
+                collect_used_vregs(ins, &mut used);
+                for &v in &used {
+                    if copy_at.contains_key(&v) {
+                        uses_at.entry(v).or_default().push((bi, ii));
+                    }
+                }
+            }
+            if let Terminator::Branch { cond: v, .. } | Terminator::Ret(Some((v, _))) | Terminator::Switch { val: v, .. } = bb.term
+                && copy_at.contains_key(&v)
+            {
+                uses_at.entry(v).or_default().push((bi, bb.instrs.len()));
+            }
+        }
+        let before = |a: (BlockId, usize), b: (BlockId, usize)| if a.0 == b.0 { a.1 < b.1 } else { doms.dominates(a.0, b.0) };
+        let mut stale: Vec<VReg> = Vec::new();
+        for (&dst, &src) in &global_copies {
+            let copy = copy_at[&dst];
+            let uses = uses_at.get(&dst).map(Vec::as_slice).unwrap_or(&[]);
+            let Some(&def) = def_at.get(&src) else {
+                // A parameter: defined once, before everything.
+                continue;
+            };
+            // SSA's case: the source is defined before the copy, and the copy before every use.
+            if before(def, copy) && uses.iter().all(|&u| before(copy, u)) {
+                continue;
+            }
+            if copy_may_read_stale(f, &succs, copy, def, uses) {
+                stale.push(dst);
+            }
+        }
+        for v in stale {
+            global_copies.remove(&v);
+        }
+    }
+
+    if !global_copies.is_empty() {
+        let resolve = |mut v: VReg| -> VReg {
+            for _ in 0..32 {
+                if let Some(&next) = global_copies.get(&v) {
+                    if next == v {
+                        break;
+                    }
+                    v = next;
+                } else {
+                    break;
+                }
+            }
+            v
+        };
+        for bb in &mut f.blocks {
+            for ins in &mut bb.instrs {
+                remap_uses(ins, &resolve);
+            }
+            match &mut bb.term {
+                Terminator::Branch { cond, .. } => *cond = resolve(*cond),
+                Terminator::Ret(Some((r, _))) => *r = resolve(*r),
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Fixed-point cross-block constant folding for single-def VRegs
+    let mut const_ints: HashMap<VReg, i64> = HashMap::new();
+    let mut const_floats: HashMap<VReg, f64> = HashMap::new();
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            match *ins {
+                Instr::ConstInt { dst, val }
+                    if def_count.get(dst).copied().unwrap_or(2) == 1 =>
+                {
+                    const_ints.insert(dst, val);
+                }
+                Instr::ConstFloat { dst, val }
+                    if def_count.get(dst).copied().unwrap_or(2) == 1 =>
+                {
+                    const_floats.insert(dst, val);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    loop {
+        let mut progress = false;
+        for bb in &mut f.blocks {
+            for ins in &mut bb.instrs {
+                let Some(d) = pure_dst(ins) else {
+                    continue;
+                };
+                if def_count.get(d).copied().unwrap_or(2) != 1
+                    || const_ints.contains_key(&d)
+                    || const_floats.contains_key(&d)
+                {
+                    continue;
+                }
+                match *ins {
+                    Instr::Copy { src, .. } => {
+                        if let Some(&v) = const_ints.get(&src) {
+                            *ins = Instr::ConstInt { dst: d, val: v };
+                            const_ints.insert(d, v);
+                            progress = true;
+                        } else if let Some(&v) = const_floats.get(&src) {
+                            *ins = Instr::ConstFloat { dst: d, val: v };
+                            const_floats.insert(d, v);
+                            progress = true;
+                        }
+                    }
+                    Instr::AddImm { src, imm, .. } => {
+                        if let Some(&v) = const_ints.get(&src) {
+                            let r = v.wrapping_add(imm);
+                            *ins = Instr::ConstInt { dst: d, val: r };
+                            const_ints.insert(d, r);
+                            progress = true;
+                        }
+                    }
+                    Instr::MulImm { src, imm, .. } => {
+                        if let Some(&v) = const_ints.get(&src) {
+                            let r = v.wrapping_mul(imm as i64);
+                            *ins = Instr::ConstInt { dst: d, val: r };
+                            const_ints.insert(d, r);
+                            progress = true;
+                        }
+                    }
+                    Instr::DivImm { src, divisor, signed, rem, .. } => {
+                        if let Some(r) = const_ints.get(&src).and_then(|&v| fold_div_imm(v, divisor, signed, rem)) {
+                            *ins = Instr::ConstInt { dst: d, val: r };
+                            const_ints.insert(d, r);
+                            progress = true;
+                        }
+                    }
+                    Instr::ShlImm { src, shift, .. } => {
+                        if let Some(&v) = const_ints.get(&src) {
+                            let r = v.wrapping_shl(shift as u32);
+                            *ins = Instr::ConstInt { dst: d, val: r };
+                            const_ints.insert(d, r);
+                            progress = true;
+                        }
+                    }
+                    Instr::ShrImm {
+                        src, shift, signed, ..
+                    } => {
+                        if let Some(&v) = const_ints.get(&src) {
+                            let r = if signed {
+                                v.wrapping_shr(shift as u32)
+                            } else {
+                                ((v as u64).wrapping_shr(shift as u32)) as i64
+                            };
+                            *ins = Instr::ConstInt { dst: d, val: r };
+                            const_ints.insert(d, r);
+                            progress = true;
+                        }
+                    }
+                    Instr::BinOp {
+                        op,
+                        lhs,
+                        rhs,
+                        ty: IrTy::I64,
+                        signed,
+                        ..
+                    } => {
+                        if let (Some(&a), Some(&b)) = (const_ints.get(&lhs), const_ints.get(&rhs))
+                            && let Some(r) = fold_int_binop(op, a, b, signed) {
+                                *ins = Instr::ConstInt { dst: d, val: r };
+                                const_ints.insert(d, r);
+                                progress = true;
+                            }
+                    }
+                    Instr::UnOp {
+                        op,
+                        src,
+                        ty: IrTy::I64,
+                        ..
+                    } => {
+                        if let Some(&v) = const_ints.get(&src) {
+                            let folded = match op {
+                                UnaryOp::Neg => Some(v.wrapping_neg()),
+                                UnaryOp::BitNot => Some(!v),
+                                UnaryOp::Not => Some(if v == 0 { 1 } else { 0 }),
+                                UnaryOp::Popcnt => Some((v as u64).count_ones() as i64),
+                                UnaryOp::Ctz => Some((v as u64).trailing_zeros() as i64),
+                                UnaryOp::Clz => Some((v as u64).leading_zeros() as i64),
+                                UnaryOp::Sqrt | UnaryOp::SqrtF32 => None,
+                            };
+                            if let Some(r) = folded {
+                                *ins = Instr::ConstInt { dst: d, val: r };
+                                const_ints.insert(d, r);
+                                progress = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    // 3. Fold any newly-constant branches
+    for bb in &mut f.blocks {
+        if let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = bb.term
+            && let Some(&c) = const_ints.get(&cond) {
+                bb.term = Terminator::Jump(if c != 0 { then_bb } else { else_bb });
+            }
+    }
+}
+
+// ------------------------------------------------------------------ switches
+
+/// A set of `i64` values: sorted, disjoint, inclusive ranges.
+type ValueSet = Vec<(i64, i64)>;
+
+/// The values `lo..=hi` and the block they go to.
+type Segment = (i64, i64, BlockId);
+
+fn set_intersect(a: &[(i64, i64)], b: &[(i64, i64)]) -> ValueSet {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let lo = a[i].0.max(b[j].0);
+        let hi = a[i].1.min(b[j].1);
+        if lo <= hi {
+            out.push((lo, hi));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+fn set_complement(a: &[(i64, i64)]) -> ValueSet {
+    let mut out = Vec::new();
+    let mut next = Some(i64::MIN);
+    for &(lo, hi) in a {
+        if let Some(n) = next
+            && n < lo
+        {
+            out.push((n, lo - 1));
+        }
+        next = hi.checked_add(1);
+    }
+    if let Some(n) = next {
+        out.push((n, i64::MAX));
+    }
+    out
+}
+
+/// The values from `a` to `b` in unsigned order, as signed values.
+fn unsigned_range(a: u64, b: u64) -> ValueSet {
+    const TOP: u64 = i64::MAX as u64;
+    if b <= TOP || a > TOP {
+        vec![(a as i64, b as i64)]
+    } else {
+        vec![(i64::MIN, b as i64), (a as i64, i64::MAX)]
+    }
+}
+
+/// The values `x` for which `x op c` holds, compared as 64-bit integers.
+fn compare_set(op: BinaryOp, c: i64, signed: bool) -> Option<ValueSet> {
+    use BinaryOp::*;
+    let u = c as u64;
+    Some(match (op, signed) {
+        (Eq, _) => vec![(c, c)],
+        (Ne, _) => set_complement(&[(c, c)]),
+        (Lt, true) => c.checked_sub(1).map_or(Vec::new(), |h| vec![(i64::MIN, h)]),
+        (Le, true) => vec![(i64::MIN, c)],
+        (Gt, true) => c.checked_add(1).map_or(Vec::new(), |l| vec![(l, i64::MAX)]),
+        (Ge, true) => vec![(c, i64::MAX)],
+        (Lt, false) => u.checked_sub(1).map_or(Vec::new(), |h| unsigned_range(0, h)),
+        (Le, false) => unsigned_range(0, u),
+        (Gt, false) => u.checked_add(1).map_or(Vec::new(), |l| unsigned_range(l, u64::MAX)),
+        (Ge, false) => unsigned_range(u, u64::MAX),
+        _ => return None,
+    })
+}
+
+/// A block that ends by comparing a value with a constant and branching on the result.
+struct ChainTest {
+    x: VReg,
+    /// The values of `x` that go to `then_bb`.
+    set: ValueSet,
+    then_bb: BlockId,
+    else_bb: BlockId,
+}
+
+/// Where a value is read: nowhere, in one block only, or in more than one.
+#[derive(Clone, Copy, PartialEq)]
+enum UseSite {
+    Unused,
+    One(BlockId),
+    Many,
+}
+
+/// What `form_switches` knows about a function's values.
+struct SwitchFacts {
+    use_site: Vec<UseSite>,
+    /// Values written once in the function, by a constant.
+    single_const: HashMap<VReg, i64>,
+}
+
+impl SwitchFacts {
+    fn of(f: &IrFn) -> Self {
+        let n = f.vreg_types.len();
+        let mut use_site = vec![UseSite::Unused; n];
+        let mut def_count = vec![0usize; n];
+        let mut const_val: HashMap<VReg, i64> = HashMap::new();
+        for &(p, _) in &f.params {
+            def_count[p] += 1;
+        }
+        let mut used = HashSet::new();
+        for bb in &f.blocks {
+            used.clear();
+            for ins in &bb.instrs {
+                collect_used_vregs(ins, &mut used);
+                if let Some(d) = instr_def_any(ins) {
+                    def_count[d] += 1;
+                    if let Instr::ConstInt { val, .. } = ins {
+                        const_val.insert(d, *val);
+                    }
+                }
+            }
+            match &bb.term {
+                Terminator::Branch { cond, .. } => {
+                    used.insert(*cond);
+                }
+                Terminator::Ret(Some((v, _))) => {
+                    used.insert(*v);
+                }
+                Terminator::TailCall { target, args } => {
+                    if let TailTarget::Indirect(c) = target {
+                        used.insert(*c);
+                    }
+                    used.extend(args.iter().map(|&(a, _)| a));
+                }
+                Terminator::Switch { val, .. } => {
+                    used.insert(*val);
+                }
+                Terminator::Jump(_) | Terminator::Ret(None) | Terminator::None => {}
+            }
+            for &v in &used {
+                use_site[v] = match use_site[v] {
+                    UseSite::Unused => UseSite::One(bb.id),
+                    UseSite::One(b) if b == bb.id => UseSite::One(b),
+                    _ => UseSite::Many,
+                };
+            }
+        }
+        let single_const = const_val.into_iter().filter(|&(v, _)| def_count[v] == 1).collect();
+        SwitchFacts { use_site, single_const }
+    }
+
+    /// Read block `bb`'s ending as a `ChainTest`. Any block may be the head of a chain:
+    /// only its last instruction and its ending are looked at. A block further along has
+    /// to hold nothing but the test, so that going around it changes nothing else.
+    fn test(&self, bb: &BasicBlock, head: bool) -> Option<ChainTest> {
+        let Terminator::Branch { cond, then_bb, else_bb } = bb.term else {
+            return None;
+        };
+        let (last, before) = bb.instrs.split_last()?;
+        let Instr::BinOp { dst, op, lhs, rhs, ty: IrTy::I64, signed } = *last else {
+            return None;
+        };
+        if dst != cond {
+            return None;
+        }
+        if !head {
+            let only_constants = before.iter().all(|i| matches!(i, Instr::ConstInt { .. }));
+            let all_local = bb.instrs.iter().filter_map(instr_def_any).all(|d| {
+                matches!(self.use_site[d], UseSite::Unused) || self.use_site[d] == UseSite::One(bb.id)
+            });
+            if !only_constants || !all_local {
+                return None;
+            }
+        }
+        let constant = |v: VReg| -> Option<i64> {
+            match before.iter().rev().find(|i| instr_def_any(i) == Some(v)) {
+                Some(Instr::ConstInt { val, .. }) => Some(*val),
+                Some(_) => None,
+                None => self.single_const.get(&v).copied(),
+            }
+        };
+        let defined_here = |v: VReg| before.iter().any(|i| instr_def_any(i) == Some(v));
+        let (x, c, op) = match (constant(lhs), constant(rhs)) {
+            (None, Some(c)) => (lhs, c, op),
+            (Some(c), None) => {
+                let flipped = match op {
+                    BinaryOp::Lt => BinaryOp::Gt,
+                    BinaryOp::Le => BinaryOp::Ge,
+                    BinaryOp::Gt => BinaryOp::Lt,
+                    BinaryOp::Ge => BinaryOp::Le,
+                    other => other,
+                };
+                (rhs, c, flipped)
+            }
+            _ => return None,
+        };
+        if !head && defined_here(x) {
+            return None;
+        }
+        Some(ChainTest { x, set: compare_set(op, c, signed)?, then_bb, else_bb })
+    }
+}
+
+/// The fewest blocks of compares worth turning into a switch.
+const SWITCH_MIN_TESTS: usize = 4;
+/// The most entries a jump table may have.
+const SWITCH_MAX_TABLE: i128 = 1 << 16;
+
+/// A run of blocks that compare one value with constants and branch on the results (what a
+/// `match` on an integer, a `bool` or a union tag lowers to) becomes a jump table, or a
+/// binary search where the values are too spread out for one, or both.
+///
+/// The run is read as a map from values to the blocks it ends in: following it from its
+/// first block with every value at once, each test splits the values between its two
+/// targets, until they reach a block that is not one more test of the same value. The
+/// map is exact whatever order the tests come in and however they overlap, so ranges, `|`
+/// patterns and unsigned compares need no special care. Blocks of the run that nothing
+/// else reaches are emptied. Runs after every other pass, so no other pass sees `Switch`.
+///
+/// Where every block a table would jump to only writes constants and then ends the same
+/// way (a `match` whose arms are all values), the table holds the values instead: see
+/// `value_lookup`. Those tables are added to the program's read-only data.
+fn form_switches(prog: &mut IrProgram) {
+    let IrProgram { functions, globals, .. } = prog;
+    for f in functions {
+        form_switches_fn(f, globals);
+    }
+}
+
+fn form_switches_fn(f: &mut IrFn, globals: &mut Vec<IrGlobal>) {
+    if f.blocks.len() < SWITCH_MIN_TESTS {
+        return;
+    }
+    let facts = SwitchFacts::of(f);
+    let mut vt = ValueTables { use_site: &facts.use_site, globals };
+    let mut tests: Vec<Option<ChainTest>> = f.blocks.iter().map(|bb| facts.test(bb, false)).collect();
+    let mut absorbed = vec![false; f.blocks.len()];
+    // The blocks each new dispatch added, in the order they were made.
+    let mut added: Vec<(BlockId, std::ops::Range<BlockId>)> = Vec::new();
+    for head in reverse_postorder(f) {
+        if absorbed[head] {
+            continue;
+        }
+        let Some(first) = facts.test(&f.blocks[head], true) else {
+            continue;
+        };
+        let Some((segs, run)) = map_chain(&tests, head, &first) else {
+            continue;
+        };
+        if run.len() < SWITCH_MIN_TESTS {
+            continue;
+        }
+        for &b in &run {
+            absorbed[b] = true;
+        }
+        // The head's compare goes when its ending was its only reader.
+        if facts.use_site[first_cond(&f.blocks[head])] == UseSite::One(head) {
+            f.blocks[head].instrs.pop();
+        }
+        let before = f.blocks.len();
+        let (instrs, term) = build_dispatch(f, &mut vt, first.x, &segs);
+        added.push((head, before..f.blocks.len()));
+        f.blocks[head].instrs.extend(instrs);
+        f.blocks[head].term = term;
+        // Its ending is no longer the test it was; a later run must not follow it.
+        tests[head] = None;
+    }
+    if added.is_empty() {
+        return;
+    }
+    empty_unreachable_blocks(f);
+    // Lay each dispatch's blocks out right after its head, each before the blocks it
+    // passes to (they were made the other way round), so that none of its jumps goes
+    // backwards: codegen reads a backward jump as a loop. Codegen finds blocks by id, so
+    // ids need not follow the layout from here on.
+    let mut after: HashMap<BlockId, std::ops::Range<BlockId>> = added.into_iter().collect();
+    let original = f.blocks.len() - after.values().map(|r| r.len()).sum::<usize>();
+    let mut by_id: Vec<Option<BasicBlock>> = std::mem::take(&mut f.blocks).into_iter().map(Some).collect();
+    for id in 0..original {
+        f.blocks.push(by_id[id].take().expect("each block is laid out once"));
+        if let Some(range) = after.remove(&id) {
+            f.blocks.extend(range.rev().map(|b| by_id[b].take().expect("each block is laid out once")));
+        }
+    }
+}
+
+fn first_cond(bb: &BasicBlock) -> VReg {
+    match bb.term {
+        Terminator::Branch { cond, .. } => cond,
+        _ => unreachable!("a chain starts at a branch"),
+    }
+}
+
+/// Follow the tests of `first.x` from block `head`. Returns the map from values to the
+/// blocks they end in, as sorted ranges covering every `i64` with neighbours merged, and
+/// the blocks whose tests were followed.
+///
+/// Two tests where the first passes to the second and both fail to the same place are one
+/// test of both sets (`a..=b` is `x >= a` then `x <= b`); two where the first fails to
+/// the second and both pass to the same place are one test of either set (`1 | 2`). What
+/// is left is a list read in order, the first test that holds deciding, so painting the
+/// tests' sets onto the map from last to first gives the map. A test met again, or one
+/// that fits neither shape, is where its values go, like any other block: that is what it
+/// does, so the map stays exact, and its blocks stay in place.
+fn map_chain(
+    tests: &[Option<ChainTest>],
+    head: BlockId,
+    first: &ChainTest,
+) -> Option<(Vec<Segment>, Vec<BlockId>)> {
+    struct Walk<'a> {
+        tests: &'a [Option<ChainTest>],
+        x: VReg,
+        run: Vec<BlockId>,
+        in_run: HashSet<BlockId>,
+    }
+    impl<'a> Walk<'a> {
+        /// The test at `b`, when it is one more test of `x` not yet in the run.
+        fn fresh(&self, b: BlockId) -> Option<&'a ChainTest> {
+            let tests: &'a [Option<ChainTest>] = self.tests;
+            tests.get(b)?.as_ref().filter(|t| t.x == self.x && !self.in_run.contains(&b))
+        }
+        /// Take the test `t` at `b` into the run, with the tests it passes to that fail
+        /// where it does: their sets, where they pass to, and where they fail to.
+        fn node(&mut self, b: BlockId, t: &ChainTest) -> (ValueSet, BlockId, BlockId) {
+            if self.in_run.insert(b) {
+                self.run.push(b);
+            }
+            let mut set = t.set.clone();
+            let mut then_bb = t.then_bb;
+            while let Some(u) = self.fresh(then_bb).filter(|u| u.else_bb == t.else_bb) {
+                set = set_intersect(&set, &u.set);
+                let next = u.then_bb;
+                self.in_run.insert(then_bb);
+                self.run.push(then_bb);
+                then_bb = next;
+            }
+            (set, then_bb, t.else_bb)
+        }
+    }
+
+    let mut walk = Walk { tests, x: first.x, run: Vec::new(), in_run: HashSet::new() };
+    let mut list: Vec<(ValueSet, BlockId)> = Vec::new();
+    let (mut set, mut then_bb, mut else_bb) = walk.node(head, first);
+    loop {
+        let next = walk.fresh(else_bb).map(|t| (else_bb, t));
+        let Some((b, t)) = next else {
+            list.push((set, then_bb));
+            break;
+        };
+        let (n_set, n_then, n_else) = walk.node(b, t);
+        if n_then == then_bb {
+            set = set_union(&set, &n_set);
+        } else {
+            list.push((std::mem::replace(&mut set, n_set), then_bb));
+            then_bb = n_then;
+        }
+        else_bb = n_else;
+    }
+
+    // Paint from the last test to the first over the block the last one fails to.
+    let mut canvas: BTreeMap<i64, (i64, BlockId)> = BTreeMap::from([(i64::MIN, (i64::MAX, else_bb))]);
+    for (set, target) in list.iter().rev() {
+        for &(lo, hi) in set {
+            paint(&mut canvas, lo, hi, *target);
+        }
+    }
+    let mut segs: Vec<Segment> = Vec::with_capacity(canvas.len());
+    for (lo, (hi, t)) in canvas {
+        match segs.last_mut() {
+            Some(last) if last.2 == t => last.1 = hi,
+            _ => segs.push((lo, hi, t)),
+        }
+    }
+    let covers = segs.first().is_some_and(|s| s.0 == i64::MIN)
+        && segs.last().is_some_and(|s| s.1 == i64::MAX)
+        && segs.windows(2).all(|w| w[0].1.checked_add(1) == Some(w[1].0));
+    debug_assert!(covers, "a compare chain's values must cover every i64 once");
+    covers.then_some((segs, walk.run))
+}
+
+fn set_union(a: &[(i64, i64)], b: &[(i64, i64)]) -> ValueSet {
+    let mut all: Vec<(i64, i64)> = a.iter().chain(b).copied().collect();
+    all.sort_unstable();
+    let mut out: ValueSet = Vec::with_capacity(all.len());
+    for (lo, hi) in all {
+        match out.last_mut() {
+            Some(last) if last.1.checked_add(1).is_none_or(|n| n >= lo) => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+/// Send the values `lo..=hi` to `target` in a map of disjoint ranges keyed by their start.
+fn paint(canvas: &mut BTreeMap<i64, (i64, BlockId)>, lo: i64, hi: i64, target: BlockId) {
+    if let Some((&s, &(e, t))) = canvas.range(..=lo).next_back()
+        && s < lo
+        && e >= lo
+    {
+        canvas.insert(s, (lo - 1, t));
+        canvas.insert(lo, (e, t));
+    }
+    if let Some((&s, &(e, t))) = canvas.range(..=hi).next_back()
+        && e > hi
+    {
+        canvas.insert(s, (hi, t));
+        canvas.insert(hi + 1, (e, t));
+    }
+    let inside: Vec<i64> = canvas.range(lo..=hi).map(|(&k, _)| k).collect();
+    for k in inside {
+        canvas.remove(&k);
+    }
+    canvas.insert(lo, (hi, target));
+}
+
+/// Code for block-ending dispatch on `x`, whose value lies in the ranges `segs` cover:
+/// instructions to add to the block, and its new ending. Blocks it needs are added to `f`.
+fn build_dispatch(f: &mut IrFn, vt: &mut ValueTables, x: VReg, segs: &[Segment]) -> (Vec<Instr>, Terminator) {
+    if segs.len() == 1 {
+        return (Vec::new(), Terminator::Jump(segs[0].2));
+    }
+    if let Some((i, j, default)) = choose_table(segs) {
+        let lo = segs[i].0;
+        let mut targets = Vec::new();
+        for &(a, b, t) in &segs[i..=j] {
+            let count = (b as i128 - a as i128 + 1) as usize;
+            targets.extend(std::iter::repeat_n(t, count));
+        }
+        if let Some(lookup) = value_lookup(f, vt, x, lo, &targets, default) {
+            return lookup;
+        }
+        return (Vec::new(), Terminator::Switch { val: x, lo, targets, default });
+    }
+    // Split off what lies below or above the densest cluster, so that it gets a table of
+    // its own; with no cluster worth a table, halve.
+    let cut = match densest_cluster(segs) {
+        Some((i, _)) if i > 0 => i,
+        Some((_, j)) if j + 1 < segs.len() => j + 1,
+        _ => segs.len() / 2,
+    };
+    let below = dispatch_block(f, vt, x, &segs[..cut]);
+    let above = dispatch_block(f, vt, x, &segs[cut..]);
+    let c = new_i64_vreg(f);
+    let lt = new_i64_vreg(f);
+    let instrs = vec![
+        Instr::ConstInt { dst: c, val: segs[cut].0 },
+        Instr::BinOp { dst: lt, op: BinaryOp::Lt, lhs: x, rhs: c, ty: IrTy::I64, signed: true },
+    ];
+    (instrs, Terminator::Branch { cond: lt, then_bb: below, else_bb: above })
+}
+
+/// The run `segs[i..=j]` with the most ranges whose values fit one jump table, if it has
+/// enough ranges to be worth one.
+fn densest_cluster(segs: &[Segment]) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0;
+    for j in 0..segs.len() {
+        while i < j && segs[j].1 as i128 - segs[i].0 as i128 + 1 > 1024 {
+            i += 1;
+        }
+        if i < j && best.is_none_or(|(bi, bj)| j - i > bj - bi) {
+            best = Some((i, j));
+        }
+    }
+    best.filter(|&(i, j)| j - i + 1 >= SWITCH_MIN_TESTS)
+}
+
+/// A block that dispatches on `x` over `segs`, or the only target when there is one.
+fn dispatch_block(f: &mut IrFn, vt: &mut ValueTables, x: VReg, segs: &[Segment]) -> BlockId {
+    if segs.len() == 1 {
+        return segs[0].2;
+    }
+    let (instrs, term) = build_dispatch(f, vt, x, segs);
+    let id = f.blocks.len();
+    f.blocks.push(BasicBlock { id, instrs, term });
+    id
+}
+
+fn new_i64_vreg(f: &mut IrFn) -> VReg {
+    f.vreg_types.push(IrTy::I64);
+    f.vreg_types.len() - 1
+}
+
+/// The ranges `segs[i..=j]` a jump table should cover, and where values outside it go:
+/// the narrowest choice that leaves only one target outside and is dense enough.
+fn choose_table(segs: &[Segment]) -> Option<(usize, usize, BlockId)> {
+    let n = segs.len();
+    let mut options = vec![(0, n - 1, segs[0].2), (0, n - 2, segs[n - 1].2), (1, n - 1, segs[0].2)];
+    if n >= 3 && segs[0].2 == segs[n - 1].2 {
+        options.push((1, n - 2, segs[0].2));
+    }
+    options
+        .into_iter()
+        .filter(|&(i, j, _)| i <= j)
+        .map(|(i, j, d)| (segs[j].1 as i128 - segs[i].0 as i128 + 1, i, j, d))
+        .filter(|&(width, i, j, _)| {
+            let ranges = (j - i + 1) as i128;
+            ranges >= SWITCH_MIN_TESTS as i128 && width <= SWITCH_MAX_TABLE && width <= 1024.max(16 * ranges)
+        })
+        .min_by_key(|o| o.0)
+        .map(|(_, i, j, d)| (i, j, d))
+}
+
+/// The most values one lookup may write: each is one more table and one more load.
+const VALUE_TABLE_MAX_OUTPUTS: usize = 4;
+/// The most bytes the tables of one lookup may take, as much as the largest jump table.
+const VALUE_TABLE_MAX_BYTES: usize = 4 << 16;
+
+/// What `value_lookup` needs beyond the function: where values are read, and the
+/// program's module-level data, which its tables join.
+struct ValueTables<'a> {
+    use_site: &'a [UseSite],
+    globals: &'a mut Vec<IrGlobal>,
+}
+
+/// A constant a block writes; a float as its `f64` bits.
+#[derive(Clone, Copy)]
+enum Konst {
+    Int(i64),
+    Float(u64),
+}
+
+/// How a block that only writes constants ends.
+#[derive(Clone, Copy, PartialEq)]
+enum Ending {
+    Jump(BlockId),
+    /// Returns nothing, or a value: one the block does not write, or one it writes that
+    /// later code also reads (and so is one of its `outs`).
+    Ret(Option<(VReg, IrTy)>),
+    /// Returns a constant the block writes that nothing else reads (`ConstBlock::ret`):
+    /// blocks returning different constants from different registers end alike.
+    RetConst(IrTy),
+}
+
+/// What a block that only writes constants does.
+struct ConstBlock {
+    /// The values it leaves for later code, by register, in register order.
+    outs: Vec<(VReg, Konst)>,
+    ending: Ending,
+    /// The constant it returns, for `Ending::RetConst`.
+    ret: Option<Konst>,
+}
+
+/// When `bb` does nothing but write constants (directly, or by copying ones it wrote) and
+/// then returns or jumps on, what it does. A value nothing outside `bb` reads is left out
+/// of its `outs`: only `bb` sees it, and going around `bb` loses nothing.
+fn constant_block(bb: &BasicBlock, use_site: &[UseSite]) -> Option<ConstBlock> {
+    // A value made since `use_site` was taken counts as read elsewhere.
+    let read_outside = |v: VReg| match use_site.get(v) {
+        Some(UseSite::Unused) => false,
+        Some(&UseSite::One(b)) => b != bb.id,
+        _ => true,
+    };
+    let mut env: Vec<(VReg, Konst)> = Vec::new();
+    for ins in &bb.instrs {
+        let (dst, k) = match *ins {
+            Instr::ConstInt { dst, val } => (dst, Konst::Int(val)),
+            Instr::ConstFloat { dst, val } => (dst, Konst::Float(val.to_bits())),
+            Instr::Copy { dst, src } => (dst, env.iter().find(|e| e.0 == src)?.1),
+            _ => return None,
+        };
+        match env.iter_mut().find(|e| e.0 == dst) {
+            Some(e) => e.1 = k,
+            None => env.push((dst, k)),
+        }
+    }
+    let mut ret = None;
+    let ending = match bb.term {
+        Terminator::Jump(t) => Ending::Jump(t),
+        Terminator::Ret(Some((v, ty))) if !read_outside(v) && env.iter().any(|e| e.0 == v) => {
+            ret = env.iter().find(|e| e.0 == v).map(|e| e.1);
+            Ending::RetConst(ty)
+        }
+        Terminator::Ret(r) => Ending::Ret(r),
+        _ => return None,
+    };
+    env.retain(|&(v, _)| read_outside(v));
+    env.sort_unstable_by_key(|e| e.0);
+    Some(ConstBlock { outs: env, ending, ret })
+}
+
+/// How to store one value of each entry: its load, whether the load sign-extends, and its
+/// width in bytes.
+fn entry_layout(ty: IrTy, vals: &[Konst]) -> Option<(MemSize, bool, usize, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    match ty {
+        IrTy::I64 => {
+            let ints: Vec<i64> =
+                vals.iter().map(|k| if let Konst::Int(v) = *k { Some(v) } else { None }).collect::<Option<_>>()?;
+            let (lo, hi) = (*ints.iter().min()?, *ints.iter().max()?);
+            let fits = |bits: u32, signed: bool| {
+                if signed {
+                    lo >= -(1i64 << (bits - 1)) && hi < 1i64 << (bits - 1)
+                } else {
+                    lo >= 0 && hi < 1i64 << bits
+                }
+            };
+            let (size, signed, width) = [(MemSize::B1, 8), (MemSize::B2, 16), (MemSize::B4, 32)]
+                .into_iter()
+                .flat_map(|(size, bits)| [(size, bits, true), (size, bits, false)])
+                .find(|&(_, bits, signed)| fits(bits, signed))
+                .map(|(size, bits, signed)| (size, signed, bits as usize / 8))
+                .unwrap_or((MemSize::B8, false, 8));
+            for v in ints {
+                bytes.extend_from_slice(&v.to_le_bytes()[..width]);
+            }
+            Some((size, signed, width, bytes))
+        }
+        IrTy::F64 | IrTy::F32 => {
+            for k in vals {
+                let Konst::Float(b) = *k else { return None };
+                if ty == IrTy::F64 {
+                    bytes.extend_from_slice(&b.to_le_bytes());
+                } else {
+                    // As `ConstFloat` writes an `f32`.
+                    bytes.extend_from_slice(&(f64::from_bits(b) as f32).to_bits().to_le_bytes());
+                }
+            }
+            let (size, width) = if ty == IrTy::F64 { (MemSize::F64, 8) } else { (MemSize::F32, 4) };
+            Some((size, false, width, bytes))
+        }
+    }
+}
+
+/// A jump table on `x` (`targets[x - lo]`, else `default`) whose targets all only write
+/// constants to the same values and then end the same way becomes a lookup: when
+/// `x - lo`, taken as unsigned, is in range, a new block reads each value from a read-only
+/// table indexed by it and ends as the targets did; otherwise control goes to `default`
+/// as before. No jump per entry, and no indirect jump to mispredict. Returns the
+/// instructions to add to the dispatching block and its new ending.
+fn value_lookup(
+    f: &mut IrFn,
+    vt: &mut ValueTables,
+    x: VReg,
+    lo: i64,
+    targets: &[BlockId],
+    default: BlockId,
+) -> Option<(Vec<Instr>, Terminator)> {
+    let mut blocks: HashMap<BlockId, ConstBlock> = HashMap::new();
+    for &t in targets {
+        if let std::collections::hash_map::Entry::Vacant(e) = blocks.entry(t) {
+            e.insert(constant_block(&f.blocks[t], vt.use_site)?);
+        }
+    }
+    let first = &blocks[&targets[0]];
+    let (ending, regs): (Ending, Vec<VReg>) = (first.ending, first.outs.iter().map(|e| e.0).collect());
+    let alike = |b: &ConstBlock| b.ending == ending && b.outs.iter().map(|e| e.0).eq(regs.iter().copied());
+    let columns = regs.len() + usize::from(matches!(ending, Ending::RetConst(_)));
+    if columns > VALUE_TABLE_MAX_OUTPUTS || !blocks.values().all(alike) {
+        return None;
+    }
+    // One table per value written, and one for the value returned: (where it goes, layout).
+    let mut tables = Vec::with_capacity(columns);
+    for (k, &r) in regs.iter().enumerate() {
+        let vals: Vec<Konst> = targets.iter().map(|t| blocks[t].outs[k].1).collect();
+        tables.push((r, entry_layout(f.vreg_types[r], &vals)?));
+    }
+    let returned = match ending {
+        Ending::RetConst(ty) => {
+            let vals: Vec<Konst> = targets.iter().map(|t| blocks[t].ret.expect("a constant is returned")).collect();
+            Some((ty, entry_layout(ty, &vals)?))
+        }
+        _ => None,
+    };
+    let bytes = tables.iter().map(|(_, t)| t.3.len()).chain(returned.iter().map(|(_, t)| t.3.len())).sum::<usize>();
+    if bytes > VALUE_TABLE_MAX_BYTES {
+        return None;
+    }
+    let term = match (ending, returned) {
+        (Ending::RetConst(_), Some((ty, layout))) => {
+            f.vreg_types.push(ty);
+            let r = f.vreg_types.len() - 1;
+            tables.push((r, layout));
+            Terminator::Ret(Some((r, ty)))
+        }
+        (Ending::Jump(t), _) => Terminator::Jump(t),
+        (Ending::Ret(r), _) => Terminator::Ret(r),
+        (Ending::RetConst(_), None) => unreachable!("a returned constant has a table"),
+    };
+
+    // The index, `x - lo`, and the range check. The index has a register of its own when
+    // `x` is one of the values written, so that writing it does not move later reads.
+    let mut instrs = Vec::new();
+    let index = if lo == 0 && !regs.contains(&x) {
+        x
+    } else if lo == 0 {
+        let d = new_i64_vreg(f);
+        instrs.push(Instr::Copy { dst: d, src: x });
+        d
+    } else {
+        let d = new_i64_vreg(f);
+        if i32::try_from(lo.wrapping_neg()).is_ok() {
+            instrs.push(Instr::AddImm { dst: d, src: x, imm: lo.wrapping_neg() });
+        } else {
+            let c = new_i64_vreg(f);
+            instrs.push(Instr::ConstInt { dst: c, val: lo });
+            instrs.push(Instr::BinOp { dst: d, op: BinaryOp::Sub, lhs: x, rhs: c, ty: IrTy::I64, signed: false });
+        }
+        d
+    };
+    let len = new_i64_vreg(f);
+    let in_range = new_i64_vreg(f);
+    instrs.push(Instr::ConstInt { dst: len, val: targets.len() as i64 });
+    instrs.push(Instr::BinOp { dst: in_range, op: BinaryOp::Lt, lhs: index, rhs: len, ty: IrTy::I64, signed: false });
+
+    // The lookup: per value, its table's address plus the scaled index, then the load
+    // (in this order, which codegen folds into one indexed load).
+    let mut body = Vec::new();
+    for (r, (size, signed, width, bytes)) in tables {
+        let global_id = vt.globals.len();
+        vt.globals.push(IrGlobal {
+            id: global_id,
+            name: format!("__{}_values_{global_id}", f.name),
+            size: bytes.len(),
+            init_bytes: bytes,
+            init_str: None,
+            init_fns: Vec::new(),
+            init_self: Vec::new(),
+            read_only: true,
+            align: 8,
+            thread_local: false,
+        });
+        let base = new_i64_vreg(f);
+        body.push(Instr::GlobalAddr { dst: base, global_id });
+        let scaled = if width == 1 {
+            index
+        } else {
+            let s = new_i64_vreg(f);
+            body.push(Instr::ShlImm { dst: s, src: index, shift: width.trailing_zeros() as u8 });
+            s
+        };
+        let addr = new_i64_vreg(f);
+        body.push(Instr::BinOp { dst: addr, op: BinaryOp::Add, lhs: base, rhs: scaled, ty: IrTy::I64, signed: false });
+        body.push(Instr::Load { dst: r, addr, size, signed });
+    }
+    let id = f.blocks.len();
+    f.blocks.push(BasicBlock { id, instrs: body, term });
+    Some((instrs, Terminator::Branch { cond: in_range, then_bb: id, else_bb: default }))
+}
+
+/// The blocks control can reach, in reverse postorder.
+fn reverse_postorder(f: &IrFn) -> Vec<BlockId> {
+    let n = f.blocks.len();
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
+    seen[0] = true;
+    while let Some(&mut (b, ref mut k)) = stack.last_mut() {
+        let succs = block_successors(&f.blocks[b].term);
+        if let Some(&s) = succs.get(*k) {
+            *k += 1;
+            if !seen[s] {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            order.push(b);
+            stack.pop();
+        }
+    }
+    order.reverse();
+    order
+}
+
+fn block_successors(term: &Terminator) -> Vec<BlockId> {
+    match term {
+        Terminator::Jump(t) => vec![*t],
+        Terminator::Branch { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
+        Terminator::Switch { targets, default, .. } => targets.iter().chain([default]).copied().collect(),
+        Terminator::Ret(_) | Terminator::None | Terminator::TailCall { .. } => Vec::new(),
+    }
+}
+
+/// Leave blocks nothing reaches any more empty, which codegen skips.
+fn empty_unreachable_blocks(f: &mut IrFn) {
+    let mut reached = vec![false; f.blocks.len()];
+    for b in reverse_postorder(f) {
+        reached[b] = true;
+    }
+    for (bb, r) in f.blocks.iter_mut().zip(reached) {
+        if !r {
+            bb.instrs.clear();
+            bb.term = Terminator::None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Blocks 1..=4 each write `x` (v0) and v1 and go to block 5, which reads both.
+    fn writes_its_own_scrutinee() -> IrFn {
+        let mut blocks = vec![BasicBlock { id: 0, instrs: Vec::new(), term: Terminator::None }];
+        for k in 0..4 {
+            blocks.push(BasicBlock {
+                id: k + 1,
+                instrs: vec![
+                    Instr::ConstInt { dst: 0, val: 50 + k as i64 },
+                    Instr::ConstInt { dst: 1, val: 60 + k as i64 },
+                ],
+                term: Terminator::Jump(5),
+            });
+        }
+        blocks.push(BasicBlock {
+            id: 5,
+            instrs: vec![Instr::BinOp { dst: 2, op: BinaryOp::Add, lhs: 0, rhs: 1, ty: IrTy::I64, signed: true }],
+            term: Terminator::Ret(Some((2, IrTy::I64))),
+        });
+        IrFn {
+            id: 0,
+            name: "f".into(),
+            params: vec![(0, IrTy::I64)],
+            ret_ty: Some(IrTy::I64),
+            has_sret: false,
+            slots: Vec::new(),
+            blocks,
+            vreg_types: vec![IrTy::I64; 3],
+        }
+    }
+
+    #[test]
+    fn value_lookup_keeps_its_index_when_the_scrutinee_is_written() {
+        let mut f = writes_its_own_scrutinee();
+        let facts = SwitchFacts::of(&f);
+        let mut globals = Vec::new();
+        let mut vt = ValueTables { use_site: &facts.use_site, globals: &mut globals };
+        let (instrs, term) = value_lookup(&mut f, &mut vt, 0, 0, &[1, 2, 3, 4], 5).expect("a lookup");
+        assert_eq!(globals.len(), 2, "one table per value written");
+        let Terminator::Branch { then_bb, else_bb: 5, .. } = term else { panic!("{term:?}") };
+        // The index is a copy of `x` made before any load, and no address reads `x`.
+        let Some(Instr::Copy { dst: index, src: 0 }) = instrs.first() else { panic!("{instrs:?}") };
+        let body = &f.blocks[then_bb].instrs;
+        assert!(body.iter().all(|i| !matches!(i, Instr::BinOp { lhs: 0, .. } | Instr::BinOp { rhs: 0, .. })), "{body:?}");
+        assert!(body.iter().any(|i| matches!(i, Instr::BinOp { rhs, .. } if rhs == index)), "{body:?}");
+        let loads: Vec<VReg> =
+            body.iter().filter_map(|i| if let Instr::Load { dst, .. } = i { Some(*dst) } else { None }).collect();
+        assert_eq!(loads, [0, 1]);
+        assert_eq!(globals[0].init_bytes, [50, 51, 52, 53]);
+        assert_eq!(globals[1].init_bytes, [60, 61, 62, 63]);
+        assert!(globals.iter().all(|g| g.read_only));
+    }
+}

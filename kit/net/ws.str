@@ -1,0 +1,522 @@
+//! Pure-Strata RFC 6455 WebSocket frame encoder and decoder built on `std.bin`.
+
+use std.bin
+use std.mem
+test use std.str
+test use std.testing
+
+/// WebSocket framing errors per RFC 6455 Section 5.
+up type WsErr =
+    | Incomplete
+    | InvalidOpcode
+    | ReservedBitsSet
+    | ControlFrameTooLarge
+    | FragmentedControlFrame
+    | PayloadTooLarge
+
+/// RFC 6455 Section 5.2 frame opcodes, with their 4-bit values on the wire: `op as u8` gives
+/// one, and `OpCode.from(b)` the opcode of one (null for a value RFC 6455 does not define).
+up type OpCode: u8 =
+    | Continuation = 0x0
+    | Text = 0x1
+    | Binary = 0x2
+    | Close = 0x8
+    | Ping = 0x9
+    | Pong = 0xa
+
+/// A decoded or outbound WebSocket frame.
+up type Frame = {
+    fin: bool,
+    opcode: OpCode,
+    masked: bool,
+    mask_key: [4]u8,
+    payload: []u8,
+}
+
+/// Returns true for RFC 6455 control opcodes (`Close`, `Ping`, `Pong`).
+up fn is_control(op: OpCode) -> bool {
+    return ((op as u8) & 0x08) != 0
+}
+
+/// Construct an unmasked final text frame.
+up fn text_frame(text: str) -> Frame {
+    return Frame {
+        fin: true,
+        opcode: OpCode.Text,
+        masked: false,
+        mask_key: [0, 0, 0, 0],
+        payload: text.ptr[0..text.len],
+    }
+}
+
+/// Construct a masked final text frame (required for client-to-server frames).
+up fn text_frame_masked(text: str, mask_key: [4]u8) -> Frame {
+    return Frame {
+        fin: true,
+        opcode: OpCode.Text,
+        masked: true,
+        mask_key: mask_key,
+        payload: text.ptr[0..text.len],
+    }
+}
+
+/// Construct an unmasked final binary frame.
+up fn binary_frame(data: []u8) -> Frame {
+    return Frame {
+        fin: true,
+        opcode: OpCode.Binary,
+        masked: false,
+        mask_key: [0, 0, 0, 0],
+        payload: data,
+    }
+}
+
+/// Construct an unmasked Ping control frame.
+up fn ping_frame(data: []u8) -> Frame {
+    return Frame {
+        fin: true,
+        opcode: OpCode.Ping,
+        masked: false,
+        mask_key: [0, 0, 0, 0],
+        payload: data,
+    }
+}
+
+/// Construct an unmasked Pong control frame.
+up fn pong_frame(data: []u8) -> Frame {
+    return Frame {
+        fin: true,
+        opcode: OpCode.Pong,
+        masked: false,
+        mask_key: [0, 0, 0, 0],
+        payload: data,
+    }
+}
+
+/// Construct a Close payload: 2-byte big-endian status code + optional UTF-8 reason.
+up fn encode_close_payload(code: u16, reason: str, arena: mem.Allocator) -> []u8 {
+    let total = 2 + reason.len
+    let buf = mem.alloc_bytes(arena, total + 1)
+    let c = code as u64
+    buf[0] = ((c >> 8) & 0xff) as u8
+    buf[1] = (c & 0xff) as u8
+    var i: i64 = 0
+    loop i < reason.len {
+        buf[2 + i] = reason[i]
+        i += 1
+    }
+    buf[total] = 0
+    return buf[0..total]
+}
+
+/// Extract the 2-byte big-endian close status code from a Close frame payload.
+up fn decode_close_code(payload: []u8) -> u16 ! WsErr {
+    if payload.len < 2 {
+        return err(WsErr.Incomplete)
+    }
+    let hi = payload[0] as u64
+    let lo = payload[1] as u64
+    return ok(((hi << 8) | lo) as u16)
+}
+
+/// Apply RFC 6455 XOR masking/unmasking in place.
+up fn apply_mask_inplace(buf: []u8, mask_key: [4]u8) {
+    loop i in 0..buf.len {
+        buf[i] = buf[i] ^ mask_key[i & 3]
+    }
+}
+
+/// Return an Arena-allocated copy of `data` with RFC 6455 XOR mask applied.
+up fn apply_mask(data: []u8, mask_key: [4]u8, arena: mem.Allocator) -> []u8 {
+    let out = mem.alloc_bytes(arena, data.len + 1)
+    loop i, b in data {
+        out[i] = b ^ mask_key[i & 3]
+    }
+    out[data.len] = 0
+    return out[0..data.len]
+}
+
+/// Encode `f` into `w` per RFC 6455 Section 5.2. Returns total bytes written.
+up fn encode_frame(w: *bin.Writer, f: Frame) -> i64 ! WsErr {
+    if is_control(f.opcode) {
+        if !f.fin {
+            return err(WsErr.FragmentedControlFrame)
+        }
+        if f.payload.len > 125 {
+            return err(WsErr.ControlFrameTooLarge)
+        }
+    }
+
+    let start_len = w.len()
+    let fin_bit: u8 = if f.fin { 0x80 } else { 0x00 }
+    let b0: u8 = fin_bit | (f.opcode as u8)
+    w.write_u8(b0)
+
+    let mask_bit: u8 = if f.masked { 0x80 } else { 0x00 }
+    let plen = f.payload.len
+    if plen <= 125 {
+        w.write_u8(mask_bit | (plen as u8))
+    } else if plen <= 65535 {
+        w.write_u8(mask_bit | 126)
+        w.write_u16_be(plen as u16)
+    } else {
+        w.write_u8(mask_bit | 127)
+        w.write_u64_be(plen as u64)
+    }
+
+    if f.masked {
+        w.write_bytes(f.mask_key[0..4])
+    }
+    // The payload copied in one go, then masked where it lies.
+    let at = w.len()
+    w.write_bytes(f.payload)
+    if f.masked {
+        let written = w.bytes()
+        apply_mask_inplace(written[at..written.len], f.mask_key)
+    }
+
+    return ok(w.len() - start_len)
+}
+
+/// Encode `f` into a block of its own size from `arena`.
+up fn Frame.encode_to_bytes(f: Frame, arena: mem.Allocator) -> []u8 ! WsErr {
+    // At most 14 bytes of header: two, eight of length and four of mask.
+    var w = bin.Writer.new(arena, f.payload.len + 14)
+    defer w.free()
+    let _ = try encode_frame(&w, f)
+    let raw = w.bytes()
+    let out = mem.alloc_bytes(arena, raw.len + 1)
+    mem.copy_bytes(out, raw.ptr, raw.len)
+    out[raw.len] = 0
+    return ok(out[0..raw.len])
+}
+
+/// Decode one RFC 6455 WebSocket frame from `r`.
+/// Unmasked payloads are zero-copy slices into `r`; masked payloads are unmasked into `arena`.
+up fn decode_frame(r: *bin.Reader, arena: mem.Allocator) -> Frame ! WsErr {
+    let b0 = r.read_u8() catch { return err(WsErr.Incomplete) }
+    let b1 = r.read_u8() catch { return err(WsErr.Incomplete) }
+
+    if (b0 & 0x70) != 0 {
+        return err(WsErr.ReservedBitsSet)
+    }
+
+    let fin = (b0 & 0x80) != 0
+    let opcode = OpCode.from(b0 & 0x0f)
+    if opcode == null {
+        return err(WsErr.InvalidOpcode)
+    }
+    let masked = (b1 & 0x80) != 0
+    let len7 = (b1 & 0x7f) as i64
+
+    var payload_len: i64 = len7
+    if len7 == 126 {
+        let ext16 = r.read_u16_be() catch { return err(WsErr.Incomplete) }
+        payload_len = ext16 as i64
+    } else if len7 == 127 {
+        let ext64 = r.read_u64_be() catch { return err(WsErr.Incomplete) }
+        if (ext64 & 0x8000000000000000) != 0 {
+            return err(WsErr.PayloadTooLarge)
+        }
+        payload_len = ext64 as i64
+    }
+
+    if is_control(opcode) {
+        if !fin {
+            return err(WsErr.FragmentedControlFrame)
+        }
+        if payload_len > 125 {
+            return err(WsErr.ControlFrameTooLarge)
+        }
+    }
+
+    var mask_key: [4]u8 = [0, 0, 0, 0]
+    if masked {
+        mask_key[0] = r.read_u8() catch { return err(WsErr.Incomplete) }
+        mask_key[1] = r.read_u8() catch { return err(WsErr.Incomplete) }
+        mask_key[2] = r.read_u8() catch { return err(WsErr.Incomplete) }
+        mask_key[3] = r.read_u8() catch { return err(WsErr.Incomplete) }
+    }
+
+    let raw_payload = r.read_bytes(payload_len) catch { return err(WsErr.Incomplete) }
+    let payload = if masked {
+        apply_mask(raw_payload, mask_key, arena)
+    } else {
+        raw_payload
+    }
+
+    return ok(Frame {
+        fin: fin,
+        opcode: opcode,
+        masked: masked,
+        mask_key: mask_key,
+        payload: payload,
+    })
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "ws" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+
+    // 1. RFC 6455 Section 5.7 unmasked "Hello" text frame
+    let f1 = text_frame("Hello")
+    let raw1 = f1.encode_to_bytes(&arena) catch { assert(false)
+    return }
+    assert(raw1.len == 7)
+    assert(raw1[0] == 0x81 && raw1[1] == 0x05 && raw1[2] == 0x48 && raw1[6] == 0x6f)
+
+    var r1 = bin.Reader.new(raw1)
+    let dec1 = decode_frame(&r1, &arena) catch { assert(false)
+    return }
+    assert(dec1.fin && !dec1.masked && dec1.opcode == OpCode.Text)
+    assert(str.eq(dec1.payload, "Hello"))
+
+    // 2. RFC 6455 Section 5.7 masked "Hello" text frame
+    let key: [4]u8 = [0x37, 0xfa, 0x21, 0x3d]
+    let f2 = text_frame_masked("Hello", key)
+    let raw2 = f2.encode_to_bytes(&arena) catch { assert(false)
+    return }
+    assert(raw2.len == 11)
+    assert(raw2[0] == 0x81 && raw2[1] == 0x85)
+    assert(raw2[6] == 0x7f && raw2[7] == 0x9f && raw2[8] == 0x4d && raw2[9] == 0x51 && raw2[10] == 0x58)
+
+    var r2 = bin.Reader.new(raw2)
+    let dec2 = decode_frame(&r2, &arena) catch { assert(false)
+    return }
+    assert(dec2.fin && dec2.masked && dec2.opcode == OpCode.Text)
+    assert(str.eq(dec2.payload, "Hello"))
+
+    // 3. 16-bit extended payload length (300 bytes) + multi-frame stream
+    let big_ptr = mem.alloc_bytes(&arena, 300)
+    var i: i64 = 0
+    loop i < 300 {
+        big_ptr[i] = ((i * 7) & 0xff) as u8
+        i += 1
+    }
+    let big_frame = binary_frame(big_ptr[0..300])
+    let close_payload = encode_close_payload(1000, "bye", &arena)
+    let close_frame = Frame {
+        fin: true,
+        opcode: OpCode.Close,
+        masked: false,
+        mask_key: [0, 0, 0, 0],
+        payload: close_payload,
+    }
+
+    var w = bin.Writer.new(&testing.alloc, 400)
+    defer w.free()
+    let n1 = encode_frame(&w, big_frame) catch { assert(false)
+    return }
+    let n2 = encode_frame(&w, close_frame) catch { assert(false)
+    return }
+    assert(n1 == 304 && n2 == 7)
+
+    var sr = bin.Reader.new(w.bytes())
+    let s1 = decode_frame(&sr, &arena) catch { assert(false)
+    return }
+    assert(s1.opcode == OpCode.Binary && s1.payload.len == 300)
+    assert(s1.payload[0] == 0 && s1.payload[1] == 7 && s1.payload[299] == ((299 * 7) & 0xff) as u8)
+
+    let s2 = decode_frame(&sr, &arena) catch { assert(false)
+    return }
+    assert(s2.opcode == OpCode.Close && is_control(s2.opcode))
+    let close_code = decode_close_code(s2.payload) catch { assert(false)
+    return }
+    assert(close_code == 1000)
+    assert(str.eq(s2.payload[2..s2.payload.len], "bye"))
+    assert(sr.remaining() == 0)
+
+    // 4. Error checks: reserved bit, invalid opcode, fragmented control frame
+    let bad_rsv: [2]u8 = [0xc1, 0x00]
+    var rb1 = bin.Reader.new(bad_rsv[0..2])
+    var err_count: i64 = 0
+    let _ = decode_frame(&rb1, &arena) catch |e| {
+        if e == WsErr.ReservedBitsSet {
+            err_count += 1
+        }
+        text_frame("")
+    }
+
+    let bad_op: [2]u8 = [0x85, 0x00]
+    var rb2 = bin.Reader.new(bad_op[0..2])
+    let _ = decode_frame(&rb2, &arena) catch |e| {
+        if e == WsErr.InvalidOpcode {
+            err_count += 1
+        }
+        text_frame("")
+    }
+
+    let bad_frag_ping: [2]u8 = [0x09, 0x00]
+    var rb3 = bin.Reader.new(bad_frag_ping[0..2])
+    let _ = decode_frame(&rb3, &arena) catch |e| {
+        if e == WsErr.FragmentedControlFrame {
+            err_count += 1
+        }
+        text_frame("")
+    }
+
+    assert(err_count == 3)
+    outln("ws_ok")
+    assert(same_text(printed(), "ws_ok\n"))
+}
+
+test "ws" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+
+    // 1. RFC 6455 Section 5.7 unmasked "Hello" text frame
+    let f1 = text_frame("Hello")
+    let raw1 = f1.encode_to_bytes(&arena) catch { assert(false)
+    return }
+    assert(raw1.len == 7)
+    assert(raw1[0] == 0x81 && raw1[1] == 0x05 && raw1[2] == 0x48 && raw1[6] == 0x6f)
+
+    var r1 = bin.Reader.new(raw1)
+    let dec1 = decode_frame(&r1, &arena) catch { assert(false)
+    return }
+    assert(dec1.fin && !dec1.masked && dec1.opcode == OpCode.Text)
+    assert(str.eq(dec1.payload, "Hello"))
+
+    // 2. RFC 6455 Section 5.7 masked "Hello" text frame
+    let key: [4]u8 = [0x37, 0xfa, 0x21, 0x3d]
+    let f2 = text_frame_masked("Hello", key)
+    let raw2 = f2.encode_to_bytes(&arena) catch { assert(false)
+    return }
+    assert(raw2.len == 11)
+    assert(raw2[0] == 0x81 && raw2[1] == 0x85)
+    assert(raw2[6] == 0x7f && raw2[7] == 0x9f && raw2[8] == 0x4d && raw2[9] == 0x51 && raw2[10] == 0x58)
+
+    var r2 = bin.Reader.new(raw2)
+    let dec2 = decode_frame(&r2, &arena) catch { assert(false)
+    return }
+    assert(dec2.fin && dec2.masked && dec2.opcode == OpCode.Text)
+    assert(str.eq(dec2.payload, "Hello"))
+
+    // 3. 16-bit extended payload length (300 bytes) + multi-frame stream
+    let big_ptr = mem.alloc_bytes(&arena, 300)
+    var i: i64 = 0
+    loop i < 300 {
+        big_ptr[i] = ((i * 7) & 0xff) as u8
+        i += 1
+    }
+    let big_frame = binary_frame(big_ptr[0..300])
+    let close_payload = encode_close_payload(1000, "bye", &arena)
+    let close_frame = Frame {
+        fin: true,
+        opcode: OpCode.Close,
+        masked: false,
+        mask_key: [0, 0, 0, 0],
+        payload: close_payload,
+    }
+
+    var w = bin.Writer.new(&testing.alloc, 400)
+    defer w.free()
+    let n1 = encode_frame(&w, big_frame) catch { assert(false)
+    return }
+    let n2 = encode_frame(&w, close_frame) catch { assert(false)
+    return }
+    assert(n1 == 304 && n2 == 7)
+
+    var sr = bin.Reader.new(w.bytes())
+    let s1 = decode_frame(&sr, &arena) catch { assert(false)
+    return }
+    assert(s1.opcode == OpCode.Binary && s1.payload.len == 300)
+    assert(s1.payload[0] == 0 && s1.payload[1] == 7 && s1.payload[299] == ((299 * 7) & 0xff) as u8)
+
+    let s2 = decode_frame(&sr, &arena) catch { assert(false)
+    return }
+    assert(s2.opcode == OpCode.Close && is_control(s2.opcode))
+    let close_code = decode_close_code(s2.payload) catch { assert(false)
+    return }
+    assert(close_code == 1000)
+    assert(str.eq(s2.payload[2..s2.payload.len], "bye"))
+    assert(sr.remaining() == 0)
+
+    // 4. Error checks: reserved bit, invalid opcode, fragmented control frame
+    let bad_rsv: [2]u8 = [0xc1, 0x00]
+    var rb1 = bin.Reader.new(bad_rsv[0..2])
+    var err_count: i64 = 0
+    let _ = decode_frame(&rb1, &arena) catch |e| {
+        if e == WsErr.ReservedBitsSet {
+            err_count += 1
+        }
+        text_frame("")
+    }
+
+    let bad_op: [2]u8 = [0x85, 0x00]
+    var rb2 = bin.Reader.new(bad_op[0..2])
+    let _ = decode_frame(&rb2, &arena) catch |e| {
+        if e == WsErr.InvalidOpcode {
+            err_count += 1
+        }
+        text_frame("")
+    }
+
+    let bad_frag_ping: [2]u8 = [0x09, 0x00]
+    var rb3 = bin.Reader.new(bad_frag_ping[0..2])
+    let _ = decode_frame(&rb3, &arena) catch |e| {
+        if e == WsErr.FragmentedControlFrame {
+            err_count += 1
+        }
+        text_frame("")
+    }
+
+    assert(err_count == 3)
+    outln("ws_ok")
+    assert(same_text(printed(), "ws_ok\n"))
+}

@@ -1,0 +1,149 @@
+//! Native TextArea timings in microseconds. Run with strata run examples/text_layout_bench.str.
+use kit.ui.textarea
+use kit.text.font
+use kit.window.sys
+use kit.window.event
+use std.fmt
+use std.io
+use std.vec
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.mem
+
+fn median(samples: *i64) -> i64 {
+    loop i in 1..9 {
+        let value = samples[i]
+        var j = i
+        loop j > 0 && samples[j - 1] > value {
+            samples[j] = samples[j - 1]
+            j -= 1
+        }
+        samples[j] = value
+    }
+    return samples[4]
+}
+type Document = | Repeated | Mixed | Numbered | Styled | Buffered
+
+fn measure(dc: *u8, face: *font.Face, count: i64, kind: Document) -> bool {
+    let buffered = kind == Document.Buffered
+    let varied = kind != Document.Repeated
+    let row = "let label = \"Strata café — 日本語\"  // workspace text"
+    let samples: [6]str = ["", "}", "return value", row, "let x = editor.selection().start",
+        "if area.prepare(dc, face, clip, line_gap, direction) { area.draw(theme.text) }"]
+    var doc = fmt.StringBuilder.new(&mem.heap)
+    defer doc.free()
+    var bold = font.Face.new(&mem.heap)
+    defer bold.free()
+    if kind == Document.Styled && !bold.load(dc, font.Spec { family: "Consolas", size: 16.0, weight: 700 }, 1.0) { return false }
+    var spans = vec.Vec.new[font.FaceSpan](&mem.heap)
+    defer spans.free()
+    var first_shift: i64 = 0
+    var middle: i64 = 0
+    loop i in 0..count {
+        if i != 0 { doc.push_byte(10) }
+        if i == count / 2 {
+            middle = doc.len()
+            first_shift = spans.len
+        }
+        if varied {
+            doc.push_repeat(32, i * 7 % 23)
+            if kind == Document.Styled && i % 6 >= 2 {
+                let length: i64 = if i % 6 == 2 { 6 } else if i % 6 == 5 { 2 } else { 3 }
+                spans.push(font.FaceSpan { start: doc.len(), end: doc.len() + length, face: &bold })
+            }
+            doc.push_str(samples[i % 6])
+            if kind == Document.Numbered || kind == Document.Styled || buffered {
+                doc.push_str("  // ")
+                doc.push_i64(i)
+            }
+        } else { doc.push_str(row) }
+    }
+    var area = textarea.TextArea.new(&mem.heap)
+    defer area.free()
+    let load_start = sys.now_micros()
+    let loaded_text = if buffered { area.editor.load_buffered(doc.as_str()) } else { area.editor.load(doc.as_str()) }
+    if !loaded_text { return false }
+    let loaded = sys.now_micros() - load_start
+    var clip = fnd.RECT { right: 320, bottom: 360 }
+    let begin = sys.now_micros()
+    if !area.prepare_faces(dc, face, clip, 2, font.Direction.LeftToRight, spans.slice()) { return false }
+    let initial = sys.now_micros() - begin
+    let rows = area.layout.count
+    area.focus()
+    let jump_start = sys.now_micros()
+    if !area.go_to_line(count / 2, false) { return false }
+    let jump = sys.now_micros() - jump_start
+    if area.editor.value.caret != middle || !area.layout.contains(middle) { return false }
+    if !varied {
+        area.editor.value.anchor = middle + 4
+        area.editor.value.caret = middle + 4
+    }
+    var edits: [9]i64 = [0; 9]
+    var layouts: [9]i64 = [0; 9]
+    loop i in 0..9 {
+        let t = sys.now_micros()
+        let response = area.handle(event.Event { window: 1, mods: 0, kind: event.EventKind.Char(120) }, null)
+        let after = sys.now_micros()
+        loop j in first_shift..spans.len {
+            spans.ptr[j].start += 1
+            spans.ptr[j].end += 1
+        }
+        if !response.changed || !area.prepare_faces(dc, face, clip, 2, font.Direction.LeftToRight, spans.slice()) { return false }
+        layouts[i] = sys.now_micros() - after
+        edits[i] = after - t
+    }
+    clip.right = 480
+    let resize = sys.now_micros()
+    if !area.prepare_faces(dc, face, clip, 2, font.Direction.LeftToRight, spans.slice()) { return false }
+    let resized = sys.now_micros() - resize
+    let widths: [9]i32 = [476, 472, 464, 456, 448, 440, 432, 424, 416]
+    var drag: [9]i64 = [0; 9]
+    var slowest: i64 = 0
+    loop i in 0..9 {
+        clip.right = widths[i]
+        let t = sys.now_micros()
+        if !area.prepare_faces(dc, face, clip, 2, font.Direction.LeftToRight, spans.slice()) { return false }
+        drag[i] = sys.now_micros() - t
+        if drag[i] > slowest { slowest = drag[i] }
+    }
+    io.print(match kind { Document.Repeated => "repeated  ", Document.Mixed => "mixed     ", Document.Numbered => "numbered  ",
+        Document.Styled => "styled    ", Document.Buffered => "buffered  " })
+    io.print_i64(count)
+    io.print("  ")
+    io.print_i64(loaded)
+    io.print("  ")
+    io.print_i64(rows)
+    io.print("  ")
+    io.print_i64(initial)
+    io.print("  ")
+    io.print_i64(jump)
+    io.print("  ")
+    io.print_i64(median(&edits[0]))
+    io.print("  ")
+    io.print_i64(median(&layouts[0]))
+    io.print("  ")
+    io.print_i64(resized)
+    io.print("  ")
+    io.print_i64(median(&drag[0]))
+    io.print("  ")
+    io.print_i64(slowest)
+    io.println("")
+    return true
+}
+up fn main() -> i64 {
+    let dc = gdi.CreateCompatibleDC(null)
+    if dc == null { return 1 }
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&mem.heap)
+    defer face.free()
+    if !face.load(dc, font.Spec { family: "Consolas", size: 16.0 }, 1.0) { return 1 }
+    io.println("document  lines  load_us  rows  initial_us  jump_us  edit_us  edit_layout_us  widen_us  drag_median_us  drag_max_us")
+    if !measure(dc, &face, 100, Document.Repeated) || !measure(dc, &face, 1000, Document.Repeated) { return 1 }
+    if !measure(dc, &face, 5000, Document.Repeated) || !measure(dc, &face, 5000, Document.Mixed) { return 1 }
+    if !measure(dc, &face, 5000, Document.Numbered) { return 1 }
+    if !measure(dc, &face, 5000, Document.Styled) { return 1 }
+    if !measure(dc, &face, 10000, Document.Styled) || !measure(dc, &face, 100000, Document.Styled) { return 1 }
+    if !measure(dc, &face, 1000000, Document.Numbered) { return 1 }
+    if !measure(dc, &face, 1000000, Document.Buffered) { return 1 }
+    return 0
+}

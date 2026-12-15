@@ -1,0 +1,592 @@
+//! Allocator-owned 2D vector paths, affine transforms, adaptive curve flattening, bounds,
+//! and fill containment (V1).
+//!
+//! Conventions:
+//! - Coordinate system: top-left origin `(0, 0)`, `+x` right, `+y` down.
+//! - Angles: radians for `Affine.rotate` / `rotate_around` (clockwise in Y-down screen space);
+//!   degrees for SVG-compatible `Path.arc_to` `x_rot_deg`.
+//! - Transform composition: `Affine.mul(a, b)` applies `b` first, then `a`: `mul(a, b).apply(p) == a.apply(b.apply(p))`.
+//! - Singular transforms: `Affine.invert()` returns `null` when `|det| <= 1e-12` or non-finite.
+//! - Fill rules: `FillRule.NonZero` (winding != 0) and `FillRule.EvenOdd` (parity != 0). Open
+//!   contours are implicitly closed by a segment from their last point to their contour start
+//!   for fill containment and rasterization.
+//! - Ownership: `Path` owns its verb/point storage from `alloc`; call `free()` when finished.
+use kit.math.geom
+use std.math
+use std.mem
+use std.vec
+
+let PI: f64 = 3.14159265358979323846
+let TWO_PI: f64 = 6.28318530717958647692
+let KAPPA: f64 = 0.55228474983079339840
+
+/// Maximum recursive subdivision depth and emitted point cap during adaptive flattening.
+up let MAX_SUBDIV_DEPTH: i64 = 10
+up let MAX_FLAT_POINTS: i64 = 65536
+
+fn is_finite(x: f64) -> bool {
+    return x == x && x > -1e15 && x < 1e15
+}
+
+fn atan_unit(z: f64) -> f64 {
+    let z2 = z * z
+    return z * (0.9998660 + z2 * (-0.3302995 + z2 * (0.1801410 + z2 * (-0.0851330 + z2 * 0.0208351))))
+}
+
+fn atan2_f64(y: f64, x: f64) -> f64 {
+    let half_pi = PI * 0.5
+    let ax = math.abs_f64(x)
+    let ay = math.abs_f64(y)
+    if ax < 1e-15 && ay < 1e-15 { return 0.0 }
+    if ax >= ay {
+        var a = atan_unit(y / x)
+        if x < 0.0 { a = if y >= 0.0 { a + PI } else { a - PI } }
+        return a
+    }
+    return (if y >= 0.0 { half_pi } else { -half_pi }) - atan_unit(x / y)
+}
+
+fn acos_f64(x: f64) -> f64 {
+    let c = math.clamp_f64(x, -1.0, 1.0)
+    return atan2_f64(math.sqrt(math.max_f64(0.0, 1.0 - c * c)), c)
+}
+
+/// 2D affine matrix `[a c e; b d f; 0 0 1]`.
+up type Affine = {
+    a: f64 = 1.0, b: f64 = 0.0,
+    c: f64 = 0.0, d: f64 = 1.0,
+    e: f64 = 0.0, f: f64 = 0.0,
+}
+
+up fn Affine.identity() -> Affine { return Affine {} }
+
+up fn Affine.translate(dx: f64, dy: f64) -> Affine {
+    return Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: dx, f: dy }
+}
+
+up fn Affine.scale(sx: f64, sy: f64) -> Affine {
+    return Affine { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }
+}
+
+up fn Affine.rotate(rad: f64) -> Affine {
+    let cs = math.cos(rad)
+    let sn = math.sin(rad)
+    return Affine { a: cs, b: sn, c: -sn, d: cs, e: 0.0, f: 0.0 }
+}
+
+/// Matrix product `a * b` (applies `b` first, then `a`).
+up fn Affine.mul(a: Affine, b: Affine) -> Affine {
+    return Affine {
+        a: a.a * b.a + a.c * b.b,
+        b: a.b * b.a + a.d * b.b,
+        c: a.a * b.c + a.c * b.d,
+        d: a.b * b.c + a.d * b.d,
+        e: a.a * b.e + a.c * b.f + a.e,
+        f: a.b * b.e + a.d * b.f + a.f,
+    }
+}
+
+up fn Affine.rotate_around(rad: f64, px: f64, py: f64) -> Affine {
+    let t1 = Affine.translate(-px, -py)
+    let r = Affine.rotate(rad)
+    let t2 = Affine.translate(px, py)
+    return Affine.mul(t2, Affine.mul(r, t1))
+}
+
+up fn Affine.apply(m: Affine, p: geom.Point2) -> geom.Point2 {
+    return geom.Point2 {
+        x: m.a * p.x + m.c * p.y + m.e,
+        y: m.b * p.x + m.d * p.y + m.f,
+    }
+}
+
+up fn Affine.det(m: Affine) -> f64 {
+    return m.a * m.d - m.b * m.c
+}
+
+/// Returns the inverse transform, or `null` if singular or non-finite.
+up fn Affine.invert(m: Affine) -> ?Affine {
+    let det = m.det()
+    if !is_finite(det) || math.abs_f64(det) <= 1e-12 { return null }
+    let inv = 1.0 / det
+    let r = Affine {
+        a: m.d * inv,
+        b: -m.b * inv,
+        c: -m.c * inv,
+        d: m.a * inv,
+        e: (m.c * m.f - m.d * m.e) * inv,
+        f: (m.b * m.e - m.a * m.f) * inv,
+    }
+    if !is_finite(r.a) || !is_finite(r.b) || !is_finite(r.c) || !is_finite(r.d) || !is_finite(r.e) || !is_finite(r.f) {
+        return null
+    }
+    return r
+}
+
+up type Verb: u8 =
+    | Move = 0
+    | Line = 1
+    | Quad = 2
+    | Cubic = 3
+    | Close = 4
+
+up type FillRule: u8 =
+    | NonZero = 0
+    | EvenOdd = 1
+
+/// One flattened contour slice inside an external point buffer.
+up type Contour = {
+    start: i64 = 0,
+    count: i64 = 0,
+    closed: bool = false,
+}
+
+/// Reusable, allocator-owned 2D vector path.
+up type Path = {
+    verbs: vec.Vec[Verb],
+    pts: vec.Vec[geom.Point2],
+    has_current: bool = false,
+    cur: geom.Point2 = geom.Point2 { x: 0.0, y: 0.0 },
+    contour_start: geom.Point2 = geom.Point2 { x: 0.0, y: 0.0 },
+    revision: u64 = 1,
+}
+
+up fn Path.new(alloc: mem.Allocator) -> Path {
+    return Path {
+        verbs: vec.Vec.new[Verb](alloc),
+        pts: vec.Vec.new[geom.Point2](alloc),
+    }
+}
+
+up fn Path.free(p: *Path) {
+    p.verbs.free()
+    p.pts.free()
+    p.has_current = false
+}
+
+up fn Path.clear(p: *Path) {
+    p.verbs.len = 0
+    p.pts.len = 0
+    p.has_current = false
+    p.cur = geom.Point2 { x: 0.0, y: 0.0 }
+    p.contour_start = geom.Point2 { x: 0.0, y: 0.0 }
+    p.revision += 1
+}
+
+up fn Path.empty(p: *Path) -> bool {
+    return p.verbs.len == 0
+}
+
+up fn Path.move_to(p: *Path, x: f64, y: f64) -> bool {
+    if !is_finite(x) || !is_finite(y) { return false }
+    let pt = geom.pt(x, y)
+    p.verbs.push(Verb.Move)
+    p.pts.push(pt)
+    p.cur = pt
+    p.contour_start = pt
+    p.has_current = true
+    p.revision += 1
+    return true
+}
+
+up fn Path.line_to(p: *Path, x: f64, y: f64) -> bool {
+    if !is_finite(x) || !is_finite(y) { return false }
+    if !p.has_current { return p.move_to(x, y) }
+    let pt = geom.pt(x, y)
+    p.verbs.push(Verb.Line)
+    p.pts.push(pt)
+    p.cur = pt
+    p.revision += 1
+    return true
+}
+
+up fn Path.quad_to(p: *Path, cx: f64, cy: f64, x: f64, y: f64) -> bool {
+    if !is_finite(cx) || !is_finite(cy) || !is_finite(x) || !is_finite(y) { return false }
+    if !p.has_current {
+        if !p.move_to(0.0, 0.0) { return false }
+    }
+    p.verbs.push(Verb.Quad)
+    p.pts.push(geom.pt(cx, cy))
+    p.pts.push(geom.pt(x, y))
+    p.cur = geom.pt(x, y)
+    p.revision += 1
+    return true
+}
+
+up fn Path.cubic_to(p: *Path, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) -> bool {
+    if !is_finite(c1x) || !is_finite(c1y) || !is_finite(c2x) || !is_finite(c2y) || !is_finite(x) || !is_finite(y) {
+        return false
+    }
+    if !p.has_current {
+        if !p.move_to(0.0, 0.0) { return false }
+    }
+    p.verbs.push(Verb.Cubic)
+    p.pts.push(geom.pt(c1x, c1y))
+    p.pts.push(geom.pt(c2x, c2y))
+    p.pts.push(geom.pt(x, y))
+    p.cur = geom.pt(x, y)
+    p.revision += 1
+    return true
+}
+
+up fn Path.close(p: *Path) {
+    if !p.has_current { return }
+    p.verbs.push(Verb.Close)
+    p.cur = p.contour_start
+    p.revision += 1
+}
+
+/// Appends an axis-aligned rectangle contour (CW in Y-down).
+up fn Path.rect(p: *Path, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if !is_finite(x) || !is_finite(y) || !is_finite(w) || !is_finite(h) || w < 0.0 || h < 0.0 { return false }
+    if w == 0.0 || h == 0.0 { return true }
+    if !p.move_to(x, y) { return false }
+    if !p.line_to(x + w, y) { return false }
+    if !p.line_to(x + w, y + h) { return false }
+    if !p.line_to(x, y + h) { return false }
+    p.close()
+    return true
+}
+
+/// Appends a rounded rectangle contour, clamping radii to half the width/height.
+up fn Path.rounded_rect(p: *Path, x: f64, y: f64, w: f64, h: f64, rx_in: f64, ry_in: f64) -> bool {
+    if !is_finite(x) || !is_finite(y) || !is_finite(w) || !is_finite(h) || !is_finite(rx_in) || !is_finite(ry_in) {
+        return false
+    }
+    if w < 0.0 || h < 0.0 { return false }
+    if w == 0.0 || h == 0.0 { return true }
+    let rx = math.clamp_f64(rx_in, 0.0, w * 0.5)
+    let ry = math.clamp_f64(ry_in, 0.0, h * 0.5)
+    if rx <= 1e-9 || ry <= 1e-9 { return p.rect(x, y, w, h) }
+    let kx = rx * KAPPA
+    let ky = ry * KAPPA
+    let x1 = x + w
+    let y1 = y + h
+    _ = p.move_to(x + rx, y)
+    _ = p.line_to(x1 - rx, y)
+    _ = p.cubic_to(x1 - rx + kx, y, x1, y + ry - ky, x1, y + ry)
+    _ = p.line_to(x1, y1 - ry)
+    _ = p.cubic_to(x1, y1 - ry + ky, x1 - rx + kx, y1, x1 - rx, y1)
+    _ = p.line_to(x + rx, y1)
+    _ = p.cubic_to(x + rx - kx, y1, x, y1 - ry + ky, x, y1 - ry)
+    _ = p.line_to(x, y + ry)
+    _ = p.cubic_to(x, y + ry - ky, x + rx - kx, y, x + rx, y)
+    p.close()
+    return true
+}
+
+/// Appends an ellipse centered at `(cx, cy)` with radii `(rx, ry)` (4 cubic segments).
+up fn Path.ellipse(p: *Path, cx: f64, cy: f64, rx: f64, ry: f64) -> bool {
+    if !is_finite(cx) || !is_finite(cy) || !is_finite(rx) || !is_finite(ry) || rx < 0.0 || ry < 0.0 { return false }
+    if rx == 0.0 || ry == 0.0 { return true }
+    let kx = rx * KAPPA
+    let ky = ry * KAPPA
+    _ = p.move_to(cx + rx, cy)
+    _ = p.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+    _ = p.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+    _ = p.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+    _ = p.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+    p.close()
+    return true
+}
+
+up fn Path.circle(p: *Path, cx: f64, cy: f64, r: f64) -> bool {
+    return p.ellipse(cx, cy, r, r)
+}
+
+up fn Path.polyline(p: *Path, pts: []geom.Point2) -> bool {
+    if pts.len == 0 { return true }
+    if !p.move_to(pts[0].x, pts[0].y) { return false }
+    loop i in 1..pts.len {
+        if !p.line_to(pts[i].x, pts[i].y) { return false }
+    }
+    return true
+}
+
+up fn Path.polygon(p: *Path, pts: []geom.Point2) -> bool {
+    if !p.polyline(pts) { return false }
+    if pts.len > 0 { p.close() }
+    return true
+}
+
+/// SVG-standard elliptical arc from current point to `(x, y)` converted to cubic Béziers.
+up fn Path.arc_to(
+    p: *Path,
+    rx_in: f64,
+    ry_in: f64,
+    x_rot_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+    x: f64,
+    y: f64,
+) -> bool {
+    if !is_finite(rx_in) || !is_finite(ry_in) || !is_finite(x_rot_deg) || !is_finite(x) || !is_finite(y) {
+        return false
+    }
+    if !p.has_current { return p.move_to(x, y) }
+    let x1 = p.cur.x
+    let y1 = p.cur.y
+    if math.abs_f64(x - x1) <= 1e-12 && math.abs_f64(y - y1) <= 1e-12 { return true }
+    var rx = math.abs_f64(rx_in)
+    var ry = math.abs_f64(ry_in)
+    if rx <= 1e-12 || ry <= 1e-12 { return p.line_to(x, y) }
+
+    let phi = x_rot_deg * (PI / 180.0)
+    let cphi = math.cos(phi)
+    let sphi = math.sin(phi)
+    let dx2 = (x1 - x) * 0.5
+    let dy2 = (y1 - y) * 0.5
+    let x1p = cphi * dx2 + sphi * dy2
+    let y1p = -sphi * dx2 + cphi * dy2
+
+    // Scale up radii if too small to bridge the endpoints
+    let lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0 {
+        let s = math.sqrt(lam)
+        rx *= s
+        ry *= s
+    }
+
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let x1p2 = x1p * x1p
+    let y1p2 = y1p * y1p
+    let num = math.max_f64(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2)
+    let den = rx2 * y1p2 + ry2 * x1p2
+    let coef = if den > 1e-18 { math.sqrt(num / den) } else { 0.0 }
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 }
+    let cxp = sign * coef * (rx * y1p / ry)
+    let cyp = sign * coef * (-ry * x1p / rx)
+
+    let cx = cphi * cxp - sphi * cyp + (x1 + x) * 0.5
+    let cy = sphi * cxp + cphi * cyp + (y1 + y) * 0.5
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+
+    let n1 = math.sqrt(ux * ux + uy * uy)
+    let theta1 = (if uy < 0.0 { -1.0 } else { 1.0 }) * acos_f64(ux / math.max_f64(n1, 1e-12))
+    let dot = ux * vx + uy * vy
+    let n12 = math.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+    var dtheta = (if ux * vy - uy * vx < 0.0 { -1.0 } else { 1.0 }) * acos_f64(dot / math.max_f64(n12, 1e-12))
+    if !sweep && dtheta > 0.0 { dtheta -= TWO_PI }
+    if sweep && dtheta < 0.0 { dtheta += TWO_PI }
+
+    var segs = (math.ceil(math.abs_f64(dtheta) / (PI * 0.5))) as i64
+    if segs < 1 { segs = 1 }
+    if segs > 16 { segs = 16 }
+    let delta = dtheta / (segs as f64)
+    let alpha = (4.0 / 3.0) * math.tan(delta * 0.25)
+
+    loop s in 0..segs {
+        let t0 = theta1 + (s as f64) * delta
+        let t1 = t0 + delta
+        let ct0 = math.cos(t0)
+        let st0 = math.sin(t0)
+        let ct1 = math.cos(t1)
+        let st1 = math.sin(t1)
+
+        let p1x = ct0 - alpha * st0
+        let p1y = st0 + alpha * ct0
+        let p2x = ct1 + alpha * st1
+        let p2y = st1 - alpha * ct1
+
+        let c1x = cx + cphi * rx * p1x - sphi * ry * p1y
+        let c1y = cy + sphi * rx * p1x + cphi * ry * p1y
+        let c2x = cx + cphi * rx * p2x - sphi * ry * p2y
+        let c2y = cy + sphi * rx * p2x + cphi * ry * p2y
+        let ex = if s == segs - 1 { x } else { cx + cphi * rx * ct1 - sphi * ry * st1 }
+        let ey = if s == segs - 1 { y } else { cy + sphi * rx * ct1 + cphi * ry * st1 }
+        if !p.cubic_to(c1x, c1y, c2x, c2y, ex, ey) { return false }
+    }
+    return true
+}
+
+fn push_flat_pt(out: *vec.Vec[geom.Point2], p: geom.Point2) {
+    if out.len >= MAX_FLAT_POINTS { return }
+    if out.len > 0 {
+        let prev = out.ptr[out.len - 1]
+        if geom.Point2.dist2(prev, p) <= 1e-12 { return }
+    }
+    out.push(p)
+}
+
+fn flatten_quad(
+    p0: geom.Point2,
+    p1: geom.Point2,
+    p2: geom.Point2,
+    tol2: f64,
+    depth: i64,
+    out: *vec.Vec[geom.Point2],
+) {
+    if out.len >= MAX_FLAT_POINTS { return }
+    // Midpoint deviation from chord p0..p2
+    let mx = 0.5 * (p0.x + p2.x) - p1.x
+    let my = 0.5 * (p0.y + p2.y) - p1.y
+    if depth >= MAX_SUBDIV_DEPTH || (mx * mx + my * my) <= 4.0 * tol2 {
+        push_flat_pt(out, p2)
+        return
+    }
+    let q0 = geom.pt(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y))
+    let q1 = geom.pt(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y))
+    let r = geom.pt(0.5 * (q0.x + q1.x), 0.5 * (q0.y + q1.y))
+    flatten_quad(p0, q0, r, tol2, depth + 1, out)
+    flatten_quad(r, q1, p2, tol2, depth + 1, out)
+}
+
+fn flatten_cubic(
+    p0: geom.Point2,
+    p1: geom.Point2,
+    p2: geom.Point2,
+    p3: geom.Point2,
+    tol2: f64,
+    depth: i64,
+    out: *vec.Vec[geom.Point2],
+) {
+    if out.len >= MAX_FLAT_POINTS { return }
+    // Wang/de Casteljau flatness bound: max deviation of control points from baseline
+    let ux = 3.0 * p1.x - 2.0 * p0.x - p3.x
+    let uy = 3.0 * p1.y - 2.0 * p0.y - p3.y
+    let vx = 3.0 * p2.x - 2.0 * p3.x - p0.x
+    let vy = 3.0 * p2.y - 2.0 * p3.y - p0.y
+    let d1 = ux * ux + uy * uy
+    let d2 = vx * vx + vy * vy
+    let err2 = if d1 > d2 { d1 } else { d2 }
+    if depth >= MAX_SUBDIV_DEPTH || err2 <= 16.0 * tol2 {
+        push_flat_pt(out, p3)
+        return
+    }
+    let q0 = geom.pt(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y))
+    let q1 = geom.pt(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y))
+    let q2 = geom.pt(0.5 * (p2.x + p3.x), 0.5 * (p2.y + p3.y))
+    let r0 = geom.pt(0.5 * (q0.x + q1.x), 0.5 * (q0.y + q1.y))
+    let r1 = geom.pt(0.5 * (q1.x + q2.x), 0.5 * (q1.y + q2.y))
+    let s = geom.pt(0.5 * (r0.x + r1.x), 0.5 * (r0.y + r1.y))
+    flatten_cubic(p0, q0, r0, s, tol2, depth + 1, out)
+    flatten_cubic(s, r1, q2, p3, tol2, depth + 1, out)
+}
+
+/// Adaptively flattens `p` under `xf` with flatness tolerance `tol_px` (device pixels).
+/// Emits points into `out_pts` and contour descriptors into `out_contours` (caller-owned).
+up fn Path.flatten(
+    p: *Path,
+    xf: Affine,
+    tol_px: f64,
+    out_pts: *vec.Vec[geom.Point2],
+    out_contours: *vec.Vec[Contour],
+) {
+    out_pts.len = 0
+    out_contours.len = 0
+    let tol = math.max_f64(tol_px, 0.01)
+    let tol2 = tol * tol
+    var pi: i64 = 0
+    var cur = geom.Point2 { x: 0.0, y: 0.0 }
+    var c_start: i64 = -1
+
+    loop vi in 0..p.verbs.len {
+        let vb = p.verbs.ptr[vi]
+        match vb {
+            Verb.Move => {
+                if c_start >= 0 && out_pts.len > c_start {
+                    out_contours.push(Contour { start: c_start, count: out_pts.len - c_start, closed: false })
+                }
+                cur = xf.apply(p.pts.ptr[pi])
+                pi += 1
+                c_start = out_pts.len
+                if out_pts.len < MAX_FLAT_POINTS { out_pts.push(cur) }
+            }
+            Verb.Line => {
+                let np = xf.apply(p.pts.ptr[pi])
+                pi += 1
+                push_flat_pt(out_pts, np)
+                cur = np
+            }
+            Verb.Quad => {
+                let c1 = xf.apply(p.pts.ptr[pi])
+                let np = xf.apply(p.pts.ptr[pi + 1])
+                pi += 2
+                flatten_quad(cur, c1, np, tol2, 0, out_pts)
+                cur = np
+            }
+            Verb.Cubic => {
+                let c1 = xf.apply(p.pts.ptr[pi])
+                let c2 = xf.apply(p.pts.ptr[pi + 1])
+                let np = xf.apply(p.pts.ptr[pi + 2])
+                pi += 3
+                flatten_cubic(cur, c1, c2, np, tol2, 0, out_pts)
+                cur = np
+            }
+            Verb.Close => {
+                if c_start >= 0 && out_pts.len > c_start {
+                    // Drop duplicate closing point equal to contour start
+                    if out_pts.len > c_start + 1 && geom.Point2.dist2(out_pts.ptr[out_pts.len - 1], out_pts.ptr[c_start]) <= 1e-12 {
+                        out_pts.len -= 1
+                    }
+                    out_contours.push(Contour { start: c_start, count: out_pts.len - c_start, closed: true })
+                    cur = out_pts.ptr[c_start]
+                }
+                c_start = -1
+            }
+        }
+    }
+    if c_start >= 0 && out_pts.len > c_start {
+        out_contours.push(Contour { start: c_start, count: out_pts.len - c_start, closed: false })
+    }
+}
+
+/// Computes tight flattened bounding box of `p` under `xf`. Returns empty rect if path has no points.
+up fn Path.bounds(p: *Path, xf: Affine, tol_px: f64, alloc: mem.Allocator) -> geom.Rect {
+    if p.verbs.len == 0 { return geom.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    var pts = vec.Vec.new[geom.Point2](alloc)
+    var cons = vec.Vec.new[Contour](alloc)
+    defer pts.free()
+    defer cons.free()
+    p.flatten(xf, tol_px, &pts, &cons)
+    if pts.len == 0 { return geom.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    var min_x = pts.ptr[0].x
+    var min_y = pts.ptr[0].y
+    var max_x = min_x
+    var max_y = min_y
+    loop i in 1..pts.len {
+        let pt = pts.ptr[i]
+        if pt.x < min_x { min_x = pt.x }
+        if pt.y < min_y { min_y = pt.y }
+        if pt.x > max_x { max_x = pt.x }
+        if pt.y > max_y { max_y = pt.y }
+    }
+    return geom.Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+/// Tests whether point `pt` (in target space) lies inside the filled path under `xf` and `rule`.
+/// Open contours are implicitly closed.
+up fn Path.contains(p: *Path, pt: geom.Point2, xf: Affine, rule: FillRule, tol_px: f64, alloc: mem.Allocator) -> bool {
+    if p.verbs.len == 0 { return false }
+    var pts = vec.Vec.new[geom.Point2](alloc)
+    var cons = vec.Vec.new[Contour](alloc)
+    defer pts.free()
+    defer cons.free()
+    p.flatten(xf, tol_px, &pts, &cons)
+
+    var winding: i64 = 0
+    loop ci in 0..cons.len {
+        let c = cons.ptr[ci]
+        if c.count < 2 { continue }
+        loop k in 0..c.count {
+            let a = pts.ptr[c.start + k]
+            let b = pts.ptr[c.start + ((k + 1) % c.count)]
+            if a.y <= pt.y {
+                if b.y > pt.y && ((b.x - a.x) * (pt.y - a.y) - (pt.x - a.x) * (b.y - a.y)) > 0.0 {
+                    winding += 1
+                }
+            } else {
+                if b.y <= pt.y && ((b.x - a.x) * (pt.y - a.y) - (pt.x - a.x) * (b.y - a.y)) < 0.0 {
+                    winding -= 1
+                }
+            }
+        }
+    }
+    if rule == FillRule.EvenOdd { return (winding & 1) != 0 }
+    return winding != 0
+}

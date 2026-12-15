@@ -1,0 +1,289 @@
+//! Real pooled virtualization (`RealizedList`, `VirtualTree`) over 10k-100k+ keyed host records (Stage 7).
+//!
+//! Unlike range-only math, `RealizedList` maintains a bounded pool of live `RealizedSlot`s —
+//! each owning a real `kit.text.label.Label`, snapped physical bounds, router registration,
+//! and DrawList emission. Live nodes and labels stay strictly bounded by
+//! `visible_rows + 2 * overscan` regardless of whether the host has 100 or 100,000 records.
+use kit.text.atlas
+use kit.text.font
+use kit.text.label
+use kit.text.typography
+use kit.ui.controls_rt as crt
+use kit.ui.draw
+use kit.ui.input
+use kit.ui.widgets
+use std.math
+use std.mem
+use std.str as strings
+use std.vec
+
+/// Host-supplied row data for one visible or overscan record.
+up type RowData = {
+    key: u64 = 0,
+    text: str = "",
+    disabled: bool = false,
+    depth: i32 = 0,
+    has_children: bool = false,
+    expanded: bool = false,
+}
+
+/// Host data provider callback interface (keeps 100k-record model outside UI memory).
+up type RowProvider = {
+    ctx: ?*u8 = null,
+    count: i64 = 0,
+    fetch: ?fn(?*u8, i64, *RowData) -> bool = null,
+}
+
+/// One live, recyclable presentation slot owning a real `label.Label`.
+up type RealizedSlot = {
+    in_use: bool = false,
+    row_index: i64 = -1,
+    key: u64 = 0,
+    disabled: bool = false,
+    depth: i32 = 0,
+    bounds_px: draw.PxRect = draw.PxRect {},
+    lbl: label.Label,
+}
+
+/// Real pooled virtualized list: owns only `O(viewport_rows + 2*overscan)` labels & slots,
+/// supports 100k+ records with O(1) index-to-offset (fixed height) or O(log N) binary search
+/// (variable-height prefix sums), recycles cleanly with zero stale state, and paints to `DrawList`.
+up type RealizedList = {
+    vlist: widgets.VirtualList,
+    pool: vec.Vec[RealizedSlot],
+    selected_key: u64 = 0,
+    focused_key: u64 = 0,
+    scale: f64 = 1.0,
+    font_size: f64 = 14.0,
+    widget_id_base: u64 = 0x40000000,
+    // Real measured counters (never derived constants)
+    rows_bound_frame: i64 = 0,
+    rows_painted_frame: i64 = 0,
+    recycles_total: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn RealizedList.new(alloc: mem.Allocator, row_height: f64, overscan: i64) -> RealizedList {
+    return RealizedList {
+        vlist: widgets.VirtualList { row_height: row_height, overscan: overscan },
+        pool: vec.Vec.new[RealizedSlot](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn RealizedList.free(rl: *RealizedList) {
+    loop i in 0..rl.pool.len { rl.pool.ptr[i].lbl.free() }
+    rl.pool.free()
+}
+
+up fn RealizedList.live_slots(rl: *RealizedList) -> i64 {
+    return rl.pool.len
+}
+
+up fn RealizedList.active_slots(rl: *RealizedList) -> i64 {
+    var c: i64 = 0
+    loop i in 0..rl.pool.len { if rl.pool.ptr[i].in_use { c += 1 } }
+    return c
+}
+
+fn find_slot_by_key(rl: *RealizedList, key: u64) -> i64 {
+    loop i in 0..rl.pool.len {
+        if rl.pool.ptr[i].in_use && rl.pool.ptr[i].key == key { return i }
+    }
+    return -1
+}
+
+/// Realizes visible + overscan rows from `prov`, recycles offscreen slots cleanly (clearing
+/// stale state), registers realized rows into `router` (optional), and paints real `Solid`
+/// and `Text` commands into `dl` clipped to `viewport_px`.
+up fn RealizedList.sync_and_paint(
+    rl: *RealizedList,
+    prov: RowProvider,
+    lctx: *label.Context,
+    pages: *atlas.Atlas,
+    dl: *draw.DrawList,
+    router: ?*input.Router,
+    viewport_px: draw.PxRect,
+    th: *crt.Theme,
+) {
+    rl.rows_bound_frame = 0
+    rl.rows_painted_frame = 0
+    let vp_h_px = viewport_px.bottom - viewport_px.top
+    let vp_w_px = viewport_px.right - viewport_px.left
+    if vp_h_px <= 0 || vp_w_px <= 0 { return }
+
+    rl.vlist.set_count(prov.count)
+    rl.vlist.set_viewport(vp_h_px as f64 / rl.scale)
+    let vr = rl.vlist.visible_range()
+
+    // 1. Mark slots outside [vr.first, vr.last) as free for recycling (clearing stale state!)
+    loop i in 0..rl.pool.len {
+        let sl = &rl.pool.ptr[i]
+        if sl.in_use && (sl.row_index < vr.first || sl.row_index >= vr.last) {
+            sl.in_use = false
+            sl.row_index = -1
+            sl.key = 0
+            sl.disabled = false
+        }
+    }
+
+    let fetch = prov.fetch
+    if fetch == null || vr.first >= vr.last { return }
+
+    let clip = dl.push_clip_px(viewport_px)
+    let a_clip = atlas.Rect { left: clip.left, top: clip.top, right: clip.right, bottom: clip.bottom }
+    let row_h_px = math.round(rl.vlist.row_height * rl.scale) as i32
+    let lbl_st = label.Style {
+        font: font.Spec { family: "Segoe UI", size: rl.font_size },
+        scale: rl.scale,
+        overflow: typography.Overflow.Ellipsis,
+    }
+
+    // 2. Bind each row in [vr.first, vr.last) into an existing or recycled slot
+    loop row_i in vr.first..vr.last {
+        var rd = RowData {}
+        if !fetch(prov.ctx, row_i, &rd) { continue }
+        rl.rows_bound_frame += 1
+
+        var slot_idx = find_slot_by_key(rl, rd.key)
+        if slot_idx < 0 {
+            // Find an unused slot to recycle
+            loop s in 0..rl.pool.len {
+                if !rl.pool.ptr[s].in_use { slot_idx = s; rl.recycles_total += 1; break }
+            }
+            if slot_idx < 0 {
+                // Allocate new slot (bounded by visible + 2*overscan)
+                var fresh = label.Label.new(rl.alloc)
+                fresh.set_style(lbl_st)
+                rl.pool.push(RealizedSlot { lbl: fresh })
+                slot_idx = rl.pool.len - 1
+            }
+        }
+
+        let ry = viewport_px.top + math.round(rl.vlist.row_y(row_i) * rl.scale) as i32
+        let r_px = draw.px_rect(viewport_px.left, ry, viewport_px.right, ry + row_h_px)
+        let sl = &rl.pool.ptr[slot_idx]
+        sl.in_use = true
+        sl.row_index = row_i
+        sl.key = rd.key
+        sl.disabled = rd.disabled
+        sl.depth = rd.depth
+        sl.bounds_px = r_px
+        sl.lbl.set_style(lbl_st)
+        sl.lbl.set_text(rd.text)
+
+        let wid = (rl.widget_id_base ^ rd.key) as input.WidgetId
+        if router != null {
+            router.push_item(input.Item {
+                id: wid,
+                bounds_px: r_px,
+                clip_px: clip,
+                visible: true,
+                disabled: rd.disabled,
+                focusable: true,
+                clickable: true,
+                action: "select_row",
+            })
+        }
+
+        // Paint row background + selection/focus highlight + real text quads
+        let is_sel = rd.key != 0 && rd.key == rl.selected_key
+        let is_foc = rd.key != 0 && rd.key == rl.focused_key
+        let bg = if is_sel { th.selection_bg } else if (row_i % 2) == 0 { th.bg_control } else { th.bg_panel }
+        dl.push_solid_px(r_px, bg)
+        if is_foc && !rd.disabled { crt.paint_border_px(dl, r_px, 1, th.focus_ring) }
+
+        let indent_px = rd.depth * 16
+        let fg = if rd.disabled { th.text_disabled } else { th.text_primary }
+        if sl.lbl.prepare(lctx, pages, label.Constraints { max_width: vp_w_px - indent_px - 16 }, r_px.left + 8 + indent_px, r_px.top + 5, a_clip, fg.rgb, fg.a) {
+            dl.push_text_quads_px(0, 0, sl.lbl.quads())
+        }
+        rl.rows_painted_frame += 1
+    }
+
+    _ = dl.pop_clip()
+}
+
+// ===========================================================================
+// VirtualTree: flat visible outline index with cycle detection & expansion
+// ===========================================================================
+
+up type TreeEntry = {
+    key: u64 = 0,
+    parent_idx: i32 = -1, // -1 for root items
+    label: str = "",
+    has_children: bool = false,
+    expanded: bool = false,
+}
+
+up type FlatRow = {
+    entry_idx: i32 = 0,
+    depth: i32 = 0,
+}
+
+/// Flattened visible-row index over a hierarchical catalog (20,000+ nodes) with cycle protection.
+up type VirtualTree = {
+    entries: vec.Vec[TreeEntry],
+    flat: vec.Vec[FlatRow],
+    cycles_rejected: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn VirtualTree.new(alloc: mem.Allocator) -> VirtualTree {
+    return VirtualTree {
+        entries: vec.Vec.new[TreeEntry](alloc),
+        flat: vec.Vec.new[FlatRow](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn VirtualTree.free(vt: *VirtualTree) {
+    vt.flat.free()
+    vt.entries.free()
+}
+
+up fn VirtualTree.add(vt: *VirtualTree, key: u64, parent_idx: i32, text: str, expanded: bool) -> i32 {
+    let idx = vt.entries.len as i32
+    if parent_idx >= 0 && (parent_idx as i64) < vt.entries.len {
+        vt.entries.ptr[parent_idx as i64].has_children = true
+    }
+    vt.entries.push(TreeEntry { key: key, parent_idx: parent_idx, label: text, expanded: expanded })
+    return idx
+}
+
+/// Rebuilds the flat visible row list, trapping any invalid parent cycles safely.
+up fn VirtualTree.rebuild_flat(vt: *VirtualTree) {
+    vt.flat.len = 0
+    vt.cycles_rejected = 0
+    loop i in 0..vt.entries.len {
+        // Walk ancestors to verify all ancestors are expanded and no cycle exists
+        var depth: i32 = 0
+        var visible = true
+        var cur = vt.entries.ptr[i].parent_idx
+        var steps: i32 = 0
+        loop cur >= 0 {
+            if steps > 64 || cur == i as i32 || (cur as i64) >= vt.entries.len {
+                vt.cycles_rejected += 1
+                visible = false
+                break
+            }
+            let p = &vt.entries.ptr[cur as i64]
+            if !p.expanded {
+                visible = false
+                break
+            }
+            depth += 1
+            cur = p.parent_idx
+            steps += 1
+        }
+        if visible {
+            vt.flat.push(FlatRow { entry_idx: i as i32, depth: depth })
+        }
+    }
+}
+
+up fn VirtualTree.toggle_expand(vt: *VirtualTree, entry_idx: i32) {
+    if entry_idx < 0 || (entry_idx as i64) >= vt.entries.len { return }
+    vt.entries.ptr[entry_idx as i64].expanded = !vt.entries.ptr[entry_idx as i64].expanded
+    vt.rebuild_flat()
+}

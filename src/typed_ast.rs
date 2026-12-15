@@ -1,0 +1,865 @@
+use crate::ast::{AssignOp, BinaryOp, UnaryOp};
+use crate::diag::{Diagnostic, Span};
+use crate::types::{ExternId, FnId, GlobalId, InterfaceId, StructId, Ty, TypeTable, UnionId};
+
+#[derive(Debug, Clone)]
+pub struct TypedProgram {
+    pub types: TypeTable,
+    pub externs: Vec<ExternFnSig>,
+    pub globals: Vec<TypedGlobal>,
+    pub functions: Vec<TypedFn>,
+    pub entry_fn: Option<FnId>,
+    /// Functions marked `up` in the entry module (exported when building a Windows `.dll`)
+    pub dll_exports: Vec<(String, FnId)>,
+    /// Non-fatal compiler warnings (e.g. unused local bindings)
+    pub warnings: Vec<Diagnostic>,
+    /// The file each module was read from, by module number, which is the `file_id` of the
+    /// spans in it.
+    pub files: Vec<String>,
+    /// The file of each module, by module number: the number in a global's name (`m3_count`),
+    /// which is not the order `files` has, the order the files were read in.
+    pub module_files: Vec<String>,
+    /// A test program's tests, in the order they are numbered.
+    pub tests: Vec<TestDecl>,
+    /// `std.trace`'s `stop`, through which a `--debug` program stops, when it was loaded.
+    pub trace_stop: Option<FnId>,
+    /// `std.reflect`'s types, when `type_info` is used: what its descriptions are made of.
+    pub reflect: Option<ReflectTypes>,
+}
+
+/// The `std.reflect` types a `type_info` description is built from.
+/// The compiler writes them as their own layouts say, found by field and variant name.
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectTypes {
+    pub type_info: StructId,
+    pub field: StructId,
+    pub variant: StructId,
+    pub kind: UnionId,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternFnSig {
+    pub id: ExternId,
+    pub dll: String,
+    pub name: String,
+    pub params: Vec<Ty>,
+    pub variadic: bool,
+    pub ret: Ty,
+    /// How it is called: the platform C convention, `win64` or `com`.
+    pub conv: crate::ast::CallConv,
+    /// Imported data (`extern "dll" var name: T`), not a function: `ret` is its type and its
+    /// address is the import's.
+    pub data: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedGlobal {
+    pub id: GlobalId,
+    pub name: String,
+    pub mutable: bool,
+    /// `threadlocal var`: each thread has its own copy (Windows static TLS).
+    pub thread_local: bool,
+    pub ty: Ty,
+    pub init_int: Option<i64>,
+    pub init_float: Option<f64>,
+    pub init_str: Option<String>,
+    pub init_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedFn {
+    pub id: FnId,
+    pub name: String,
+    /// The source file the function was written in; empty for one the compiler made.
+    pub file: String,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub body: TypedBlock,
+    /// Its calling convention: Strata's, or a foreign one for `extern fn` definitions and the
+    /// wrappers the compiler makes to hand a function to foreign code.
+    pub conv: crate::ast::CallConv,
+}
+
+/// What a std.bits call does. See `std/bits.str` for each one's meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitsOp {
+    Shl,
+    Shr,
+    Rotl,
+    Rotr,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedBlock {
+    pub stmts: Vec<TypedStmt>,
+    /// Where each statement starts in the source, one to a statement; empty for a block the
+    /// compiler made itself.
+    pub positions: Vec<Span>,
+}
+
+impl TypedBlock {
+    /// A block the compiler made, with no source positions.
+    pub fn made(stmts: Vec<TypedStmt>) -> Self {
+        TypedBlock { stmts, positions: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TypedStmt {
+    Let {
+        name: String,
+        ty: Ty,
+        init: TypedExpr,
+    },
+    LetTuple {
+        bindings: Vec<(String, Ty, usize)>, // (name, elem_ty, byte_offset)
+        init: TypedExpr,
+    },
+    Assign {
+        target: TypedExpr,
+        op: AssignOp,
+        value: TypedExpr,
+        /// The source line, for messages about this operation at run time.
+        line: usize,
+    },
+    Expr(TypedExpr),
+    If {
+        cond: TypedExpr,
+        then_block: TypedBlock,
+        else_block: Option<TypedBlock>,
+    },
+    Loop {
+        label: Option<String>,
+        kind: TypedLoopKind,
+        body: TypedBlock,
+    },
+    Match {
+        scrutinee: TypedExpr,
+        arms: Vec<TypedMatchArm>,
+    },
+    Defer(Box<TypedStmt>),
+    ErrDefer(Box<TypedStmt>),
+    Return(Option<TypedExpr>),
+    Break(Option<String>),
+    Continue(Option<String>),
+    Block(TypedBlock),
+    Assert {
+        cond: TypedExpr,
+        fail_msg: String,
+        /// What a compiled program does when `cond` is false, in place of writing `fail_msg`:
+        /// calls that say what was compared, ending in one that stops the program. Empty for the
+        /// plain message. Code run while compiling always uses `fail_msg`, since these calls are
+        /// foreign code there.
+        explain: Vec<TypedStmt>,
+    },
+    /// `panic(msg)` or `unreachable()`: write `text`, then the message and a line end if
+    /// there is one, and stop.
+    Panic {
+        msg: Option<TypedExpr>,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum TypedLoopKind {
+    Infinite,
+    While(TypedExpr),
+    Range {
+        var: String,
+        start: TypedExpr,
+        end: TypedExpr,
+    },
+    Each {
+        index_var: Option<String>,
+        var: String,
+        elem_ty: Ty,
+        iterable: TypedExpr,
+    },
+}
+
+/// One arm of a `match`: its pattern, its guard, and its body, a block for a statement
+/// `match` and a value for an expression.
+#[derive(Debug, Clone)]
+pub struct TypedArm<B> {
+    pub pattern: TypedPattern,
+    pub guard: Option<TypedExpr>,
+    pub body: B,
+}
+
+/// An arm of a statement `match`.
+pub type TypedMatchArm = TypedArm<TypedBlock>;
+/// An arm of a `match` expression.
+pub type TypedMatchExprArm = TypedArm<TypedExpr>;
+
+#[derive(Debug, Clone)]
+pub enum TypedPattern {
+    Wildcard,
+    Int(i64),
+    Range {
+        start: i64,
+        end: i64,
+        /// The bounds are a `u64`'s bits and are compared as unsigned numbers.
+        unsigned: bool,
+    },
+    Bool(bool),
+    /// `null`, matching a `?T` that holds nothing.
+    Null,
+    /// A name, matching a `?T` that holds a value, bound to it: `v => ...`.
+    Value(String, Ty),
+    Variant {
+        union_id: UnionId,
+        tag: i64,
+        bindings: Vec<(String, Ty, usize)>, // (name, ty, payload_offset)
+        /// Patterns inside this one (`Wrap(Inner(v))`): for a value of the variant, its place
+        /// among them, its offset, its type and the pattern it must match.
+        nested: Vec<(usize, usize, Ty, TypedPattern)>,
+    },
+    Or(Vec<TypedPattern>),
+}
+
+
+/// One test of a test program: its name, its function, and the text it expects the program to
+/// stop with, if it is declared `expects panic("text")`.
+#[derive(Debug, Clone)]
+pub struct TestDecl {
+    pub name: String,
+    pub fn_id: FnId,
+    pub expects: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedExpr {
+    pub ty: Ty,
+    pub kind: TypedExprKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypedExprKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    /// `type_info(T)`: the address of `T`'s read-only description (`std.reflect.TypeInfo`).
+    TypeInfo(Ty),
+    Char(u8),
+    /// `null`: a null pointer, or the empty value of the `?T` that is its type.
+    Null,
+    /// A `T` where a `?T` is expected: the `?T` holding it.
+    OptWrap(Box<TypedExpr>),
+    /// Whether a `?T` holds a value: `x != null`.
+    OptHas(Box<TypedExpr>),
+    /// The value of a `?T` the checker knows holds one (narrowed after a null check).
+    OptValue(Box<TypedExpr>),
+    Local(String),
+    Global(GlobalId),
+    FnRef(FnId),
+    /// The address of a foreign function, as a value of its `extern fn` type.
+    ExternRef(ExternId),
+    Unary {
+        op: UnaryOp,
+        expr: Box<TypedExpr>,
+    },
+    Binary {
+        op: BinaryOp,
+        /// The operator was written in its wrapping form (`+%`, `-%`, `*%`).
+        wrapping: bool,
+        /// The source line, for messages about this operation at run time.
+        line: usize,
+        left: Box<TypedExpr>,
+        right: Box<TypedExpr>,
+    },
+    Call {
+        fn_id: FnId,
+        args: Vec<TypedExpr>,
+    },
+    CallExtern {
+        extern_id: ExternId,
+        args: Vec<TypedExpr>,
+    },
+    CallIndirect {
+        callee: Box<TypedExpr>,
+        args: Vec<TypedExpr>,
+    },
+    MakeInterface {
+        data_ptr: Box<TypedExpr>,
+        iface_id: InterfaceId,
+        method_fn_ids: Vec<FnId>,
+    },
+    InterfaceCall {
+        receiver: Box<TypedExpr>,
+        is_ptr_recv: bool,
+        iface_id: InterfaceId,
+        method_idx: usize,
+        args: Vec<TypedExpr>,
+    },
+    Field {
+        base: Box<TypedExpr>,
+        offset: usize,
+        is_ptr_auto_deref: bool,
+    },
+    /// A bit field (`r.flags` of `flags: u32:3`), seen only by the checker: an assignment to
+    /// one becomes a read, change and write of its unit, and a read becomes shifts of its unit
+    /// (`TypedExpr::lower_bit_fields`) before anything is lowered.
+    BitField {
+        base: Box<TypedExpr>,
+        offset: usize,
+        is_ptr_auto_deref: bool,
+        shift: u8,
+        width: u8,
+    },
+    SlicePtr(Box<TypedExpr>),
+    SliceLen(Box<TypedExpr>),
+    Index {
+        base: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+    },
+    SliceExpr {
+        base: Box<TypedExpr>,
+        start: Option<Box<TypedExpr>>,
+        end: Option<Box<TypedExpr>>,
+    },
+    Deref(Box<TypedExpr>),
+    AddrOf(Box<TypedExpr>),
+    Cast {
+        expr: Box<TypedExpr>,
+        target_ty: Ty,
+    },
+    StructLit {
+        struct_id: StructId,
+        fields: Vec<(usize, TypedExpr)>, // (offset, expr)
+    },
+    ArrayLit(Vec<TypedExpr>),
+    ArrayRepeat {
+        val: Box<TypedExpr>,
+        len: usize,
+    },
+    UnionLit {
+        union_id: UnionId,
+        tag: i64,
+        payloads: Vec<(usize, TypedExpr)>, // (offset, expr)
+    },
+    /// `None` is `ok()`: the success of a `void ! E`, which carries no value.
+    Ok(Option<Box<TypedExpr>>),
+    Err(Box<TypedExpr>),
+    Try(Box<TypedExpr>),
+    Catch {
+        expr: Box<TypedExpr>,
+        err_binding: Option<(String, Ty)>,
+        handler: TypedBlock,
+    },
+    IfExpr {
+        cond: Box<TypedExpr>,
+        then_expr: Box<TypedExpr>,
+        else_expr: Box<TypedExpr>,
+    },
+    MatchExpr {
+        scrutinee: Box<TypedExpr>,
+        arms: Vec<TypedMatchExprArm>,
+    },
+    /// A call to `shl`, `shr`, `rotl` or `rotr` in std.bits, which the compiler provides.
+    Bits {
+        op: BitsOp,
+        x: Box<TypedExpr>,
+        n: Box<TypedExpr>,
+    },
+    /// Statements in a scope of their own, then `value`; the block's `defer`s run after
+    /// `value` is worked out.
+    Block {
+        body: TypedBlock,
+        value: Box<TypedExpr>,
+    },
+    /// An operation carried by `Instr::Intrinsic` (`crate::builtins::Intrinsic`).
+    Intrinsic {
+        op: crate::builtins::Intrinsic,
+        args: Vec<TypedExpr>,
+    },
+}
+
+// ---------------------------------------------------------------- distinct types erased
+//
+// A distinct type (`type Meters = distinct f64`) matters only to the checker. Before anything is
+// lowered, every one is replaced by its base, so lowering, the optimizer and the compile-time
+// interpreter see only the types they always have.
+
+fn erase_ty(ty: &mut Ty) {
+    if ty.has_distinct() {
+        *ty = ty.erased();
+    }
+}
+
+impl TypedFn {
+    /// Replace every distinct type in the function by its base.
+    pub fn erase_distinct(&mut self) {
+        for (_, t) in &mut self.params {
+            erase_ty(t);
+        }
+        erase_ty(&mut self.ret);
+        self.body.erase_distinct();
+    }
+}
+
+impl TypedBlock {
+    pub fn erase_distinct(&mut self) {
+        for s in &mut self.stmts {
+            s.erase_distinct();
+        }
+    }
+}
+
+impl TypedStmt {
+    pub fn erase_distinct(&mut self) {
+        match self {
+            TypedStmt::Let { ty, init, .. } => {
+                erase_ty(ty);
+                init.erase_distinct();
+            }
+            TypedStmt::LetTuple { bindings, init } => {
+                for (_, t, _) in bindings {
+                    erase_ty(t);
+                }
+                init.erase_distinct();
+            }
+            TypedStmt::Assign { target, value, .. } => {
+                target.erase_distinct();
+                value.erase_distinct();
+            }
+            TypedStmt::Expr(e) => e.erase_distinct(),
+            TypedStmt::Assert { cond, explain, .. } => {
+                cond.erase_distinct();
+                for s in explain {
+                    s.erase_distinct();
+                }
+            }
+            TypedStmt::If { cond, then_block, else_block } => {
+                cond.erase_distinct();
+                then_block.erase_distinct();
+                if let Some(b) = else_block {
+                    b.erase_distinct();
+                }
+            }
+            TypedStmt::Loop { kind, body, .. } => {
+                match kind {
+                    TypedLoopKind::Infinite => {}
+                    TypedLoopKind::While(c) => c.erase_distinct(),
+                    TypedLoopKind::Range { start, end, .. } => {
+                        start.erase_distinct();
+                        end.erase_distinct();
+                    }
+                    TypedLoopKind::Each { elem_ty, iterable, .. } => {
+                        erase_ty(elem_ty);
+                        iterable.erase_distinct();
+                    }
+                }
+                body.erase_distinct();
+            }
+            TypedStmt::Match { scrutinee, arms } => {
+                scrutinee.erase_distinct();
+                for arm in arms {
+                    arm.pattern.erase_distinct();
+                    if let Some(g) = &mut arm.guard {
+                        g.erase_distinct();
+                    }
+                    arm.body.erase_distinct();
+                }
+            }
+            TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => s.erase_distinct(),
+            TypedStmt::Return(e) => {
+                if let Some(e) = e {
+                    e.erase_distinct();
+                }
+            }
+            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+            TypedStmt::Block(b) => b.erase_distinct(),
+            TypedStmt::Panic { msg, .. } => {
+                if let Some(m) = msg {
+                    m.erase_distinct();
+                }
+            }
+        }
+    }
+}
+
+impl TypedPattern {
+    /// Every name the pattern binds, those inside nested patterns too.
+    pub fn bound_names(&self) -> Vec<String> {
+        match self {
+            TypedPattern::Value(name, _) => vec![name.clone()],
+            TypedPattern::Variant { bindings, nested, .. } => {
+                let mut out: Vec<String> = bindings.iter().map(|(n, _, _)| n.clone()).collect();
+                for (_, _, _, p) in nested {
+                    out.extend(p.bound_names());
+                }
+                out
+            }
+            TypedPattern::Or(ps) => ps.iter().flat_map(|p| p.bound_names()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the pattern matches every value of its type: `_` (a binding is checked as one).
+    pub fn is_wildcard(&self) -> bool {
+        matches!(self, TypedPattern::Wildcard)
+    }
+
+    pub fn erase_distinct(&mut self) {
+        match self {
+            TypedPattern::Value(_, t) => erase_ty(t),
+            TypedPattern::Variant { bindings, nested, .. } => {
+                for (_, t, _) in bindings {
+                    erase_ty(t);
+                }
+                for (_, _, t, p) in nested {
+                    erase_ty(t);
+                    p.erase_distinct();
+                }
+            }
+            TypedPattern::Or(ps) => {
+                for p in ps {
+                    p.erase_distinct();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl TypedExpr {
+    pub fn erase_distinct(&mut self) {
+        erase_ty(&mut self.ty);
+        use TypedExprKind as K;
+        match &mut self.kind {
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Local(_) | K::Global(_)
+            | K::FnRef(_) | K::ExternRef(_) => {}
+            K::OptWrap(e) | K::OptHas(e) | K::OptValue(e) | K::SlicePtr(e) | K::SliceLen(e) | K::Deref(e)
+            | K::AddrOf(e) | K::Err(e) | K::Try(e) => e.erase_distinct(),
+            K::Unary { expr, .. } => expr.erase_distinct(),
+            K::Binary { left, right, .. } => {
+                left.erase_distinct();
+                right.erase_distinct();
+            }
+            K::Call { args, .. } | K::CallExtern { args, .. } | K::Intrinsic { args, .. } | K::ArrayLit(args) => {
+                for a in args {
+                    a.erase_distinct();
+                }
+            }
+            K::CallIndirect { callee, args } => {
+                callee.erase_distinct();
+                for a in args {
+                    a.erase_distinct();
+                }
+            }
+            K::MakeInterface { data_ptr, .. } => data_ptr.erase_distinct(),
+            K::InterfaceCall { receiver, args, .. } => {
+                receiver.erase_distinct();
+                for a in args {
+                    a.erase_distinct();
+                }
+            }
+            K::Field { base, .. } | K::BitField { base, .. } => base.erase_distinct(),
+            K::Index { base, index } => {
+                base.erase_distinct();
+                index.erase_distinct();
+            }
+            K::SliceExpr { base, start, end } => {
+                base.erase_distinct();
+                if let Some(s) = start {
+                    s.erase_distinct();
+                }
+                if let Some(e) = end {
+                    e.erase_distinct();
+                }
+            }
+            K::Cast { expr, target_ty } => {
+                expr.erase_distinct();
+                erase_ty(target_ty);
+            }
+            K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => {
+                for (_, e) in fields {
+                    e.erase_distinct();
+                }
+            }
+            K::ArrayRepeat { val, .. } => val.erase_distinct(),
+            K::Ok(e) => {
+                if let Some(e) = e {
+                    e.erase_distinct();
+                }
+            }
+            K::Catch { expr, err_binding, handler } => {
+                expr.erase_distinct();
+                if let Some((_, t)) = err_binding {
+                    erase_ty(t);
+                }
+                handler.erase_distinct();
+            }
+            K::IfExpr { cond, then_expr, else_expr } => {
+                cond.erase_distinct();
+                then_expr.erase_distinct();
+                else_expr.erase_distinct();
+            }
+            K::MatchExpr { scrutinee, arms } => {
+                scrutinee.erase_distinct();
+                for arm in arms {
+                    arm.pattern.erase_distinct();
+                    if let Some(g) = &mut arm.guard {
+                        g.erase_distinct();
+                    }
+                    arm.body.erase_distinct();
+                }
+            }
+            K::Bits { x, n, .. } => {
+                x.erase_distinct();
+                n.erase_distinct();
+            }
+            K::Block { body, value } => {
+                body.erase_distinct();
+                value.erase_distinct();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- every expression, mutably
+
+impl TypedBlock {
+    /// Call `f` on every expression in the block, inner ones before the ones holding them.
+    pub fn exprs_mut(&mut self, f: &mut dyn FnMut(&mut TypedExpr)) {
+        for s in &mut self.stmts {
+            s.exprs_mut(f);
+        }
+    }
+}
+
+impl TypedStmt {
+    pub fn exprs_mut(&mut self, f: &mut dyn FnMut(&mut TypedExpr)) {
+        match self {
+            TypedStmt::Let { init, .. } | TypedStmt::LetTuple { init, .. } => init.exprs_mut(f),
+            TypedStmt::Assign { target, value, .. } => {
+                target.exprs_mut(f);
+                value.exprs_mut(f);
+            }
+            TypedStmt::Expr(e) => e.exprs_mut(f),
+            TypedStmt::Assert { cond, explain, .. } => {
+                cond.exprs_mut(f);
+                for s in explain {
+                    s.exprs_mut(f);
+                }
+            }
+            TypedStmt::If { cond, then_block, else_block } => {
+                cond.exprs_mut(f);
+                then_block.exprs_mut(f);
+                if let Some(b) = else_block {
+                    b.exprs_mut(f);
+                }
+            }
+            TypedStmt::Loop { kind, body, .. } => {
+                match kind {
+                    TypedLoopKind::Infinite => {}
+                    TypedLoopKind::While(c) => c.exprs_mut(f),
+                    TypedLoopKind::Range { start, end, .. } => {
+                        start.exprs_mut(f);
+                        end.exprs_mut(f);
+                    }
+                    TypedLoopKind::Each { iterable, .. } => iterable.exprs_mut(f),
+                }
+                body.exprs_mut(f);
+            }
+            TypedStmt::Match { scrutinee, arms } => {
+                scrutinee.exprs_mut(f);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        g.exprs_mut(f);
+                    }
+                    arm.body.exprs_mut(f);
+                }
+            }
+            TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => s.exprs_mut(f),
+            TypedStmt::Return(Some(e)) => e.exprs_mut(f),
+            TypedStmt::Panic { msg: Some(m), .. } => m.exprs_mut(f),
+            TypedStmt::Block(b) => b.exprs_mut(f),
+            TypedStmt::Return(None) | TypedStmt::Panic { msg: None, .. } | TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+        }
+    }
+}
+
+impl TypedExpr {
+    pub fn exprs_mut(&mut self, f: &mut dyn FnMut(&mut TypedExpr)) {
+        use TypedExprKind as K;
+        match &mut self.kind {
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Local(_) | K::Global(_)
+            | K::FnRef(_) | K::ExternRef(_) => {}
+            K::OptWrap(e) | K::OptHas(e) | K::OptValue(e) | K::SlicePtr(e) | K::SliceLen(e) | K::Deref(e)
+            | K::AddrOf(e) | K::Err(e) | K::Try(e) => e.exprs_mut(f),
+            K::Unary { expr, .. } | K::Cast { expr, .. } => expr.exprs_mut(f),
+            K::Binary { left, right, .. } => {
+                left.exprs_mut(f);
+                right.exprs_mut(f);
+            }
+            K::Call { args, .. } | K::CallExtern { args, .. } | K::Intrinsic { args, .. } | K::ArrayLit(args) => {
+                for a in args {
+                    a.exprs_mut(f);
+                }
+            }
+            K::CallIndirect { callee, args } => {
+                callee.exprs_mut(f);
+                for a in args {
+                    a.exprs_mut(f);
+                }
+            }
+            K::MakeInterface { data_ptr, .. } => data_ptr.exprs_mut(f),
+            K::InterfaceCall { receiver, args, .. } => {
+                receiver.exprs_mut(f);
+                for a in args {
+                    a.exprs_mut(f);
+                }
+            }
+            K::Field { base, .. } | K::BitField { base, .. } => base.exprs_mut(f),
+            K::Index { base, index } => {
+                base.exprs_mut(f);
+                index.exprs_mut(f);
+            }
+            K::SliceExpr { base, start, end } => {
+                base.exprs_mut(f);
+                if let Some(s) = start {
+                    s.exprs_mut(f);
+                }
+                if let Some(e) = end {
+                    e.exprs_mut(f);
+                }
+            }
+            K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => {
+                for (_, e) in fields {
+                    e.exprs_mut(f);
+                }
+            }
+            K::ArrayRepeat { val, .. } => val.exprs_mut(f),
+            K::Ok(Some(e)) => e.exprs_mut(f),
+            K::Ok(None) => {}
+            K::Catch { expr, handler, .. } => {
+                expr.exprs_mut(f);
+                handler.exprs_mut(f);
+            }
+            K::IfExpr { cond, then_expr, else_expr } => {
+                cond.exprs_mut(f);
+                then_expr.exprs_mut(f);
+                else_expr.exprs_mut(f);
+            }
+            K::MatchExpr { scrutinee, arms } => {
+                scrutinee.exprs_mut(f);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        g.exprs_mut(f);
+                    }
+                    arm.body.exprs_mut(f);
+                }
+            }
+            K::Bits { x, n, .. } => {
+                x.exprs_mut(f);
+                n.exprs_mut(f);
+            }
+            K::Block { body, value } => {
+                body.exprs_mut(f);
+                value.exprs_mut(f);
+            }
+        }
+        f(self);
+    }
+}
+
+// ---------------------------------------------------------------- bit fields
+
+/// The width in bits of the unit a bit field of type `ty` is held in (a `bool` in a byte).
+pub fn bit_unit_bits(ty: &Ty) -> u32 {
+    match ty.base() {
+        Ty::Bool | Ty::I8 | Ty::U8 => 8,
+        Ty::I16 | Ty::U16 => 16,
+        Ty::I32 | Ty::U32 => 32,
+        _ => 64,
+    }
+}
+
+/// The type of the unit a bit field of type `ty` is held in.
+pub fn bit_unit_ty(ty: &Ty) -> Ty {
+    if *ty.base() == Ty::Bool { Ty::U8 } else { ty.clone() }
+}
+
+/// An integer of type `ty` with the given bits, sign-extended from the type's width when the
+/// type is signed, as an `Int` holds it.
+pub fn bit_literal(ty: &Ty, bits: u64) -> TypedExpr {
+    let width = bit_unit_bits(ty);
+    let v = if width == 64 {
+        bits as i64
+    } else if ty.is_signed() {
+        ((bits << (64 - width)) as i64) >> (64 - width)
+    } else {
+        (bits & ((1u64 << width) - 1)) as i64
+    };
+    TypedExpr { ty: ty.clone(), kind: TypedExprKind::Int(v) }
+}
+
+pub fn bit_binary(op: BinaryOp, left: TypedExpr, right: TypedExpr) -> TypedExpr {
+    let ty = if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::And | BinaryOp::Or) {
+        Ty::Bool
+    } else {
+        left.ty.clone()
+    };
+    TypedExpr {
+        ty,
+        kind: TypedExprKind::Binary { op, wrapping: false, line: 0, left: Box::new(left), right: Box::new(right) },
+    }
+}
+
+/// The value of a bit field whose unit is `unit` (of the unit type): shifted down and masked,
+/// or, for a signed type, shifted to the top and back down so that its sign spreads.
+pub fn bit_field_value(unit: TypedExpr, ty: &Ty, shift: u8, width: u8) -> TypedExpr {
+    let total = bit_unit_bits(ty);
+    let unit_ty = unit.ty.clone();
+    let (shift, width) = (shift as u32, width as u32);
+    let amount = |n: u32| bit_literal(&unit_ty, n as u64);
+    let value = if ty.is_signed() {
+        let up = total - shift - width;
+        let raised = if up > 0 { bit_binary(BinaryOp::Shl, unit, amount(up)) } else { unit };
+        if total - width > 0 { bit_binary(BinaryOp::Shr, raised, amount(total - width)) } else { raised }
+    } else {
+        let lowered = if shift > 0 { bit_binary(BinaryOp::Shr, unit, amount(shift)) } else { unit };
+        if width < total {
+            bit_binary(BinaryOp::BitAnd, lowered, bit_literal(&unit_ty, (1u64 << width) - 1))
+        } else {
+            lowered
+        }
+    };
+    if *ty.base() == Ty::Bool {
+        bit_binary(BinaryOp::Ne, value, bit_literal(&unit_ty, 0))
+    } else {
+        value
+    }
+}
+
+impl TypedExpr {
+    /// Rewrite every bit field read into shifts of its unit.
+    pub fn lower_bit_fields(&mut self) {
+        self.exprs_mut(&mut |e| {
+            if let TypedExprKind::BitField { .. } = e.kind {
+                let TypedExprKind::BitField { base, offset, is_ptr_auto_deref, shift, width } =
+                    std::mem::replace(&mut e.kind, TypedExprKind::Null)
+                else {
+                    unreachable!()
+                };
+                let unit = TypedExpr {
+                    ty: bit_unit_ty(&e.ty),
+                    kind: TypedExprKind::Field { base, offset, is_ptr_auto_deref },
+                };
+                *e = bit_field_value(unit, &e.ty, shift, width);
+            }
+        });
+    }
+}
+
+impl TypedFn {
+    pub fn lower_bit_fields(&mut self) {
+        self.body.exprs_mut(&mut |e| {
+            if matches!(e.kind, TypedExprKind::BitField { .. }) {
+                e.lower_bit_fields();
+            }
+        });
+    }
+}

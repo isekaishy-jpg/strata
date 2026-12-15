@@ -1,0 +1,256 @@
+//! Generic O(1) generational handle pool (`Pool[T]`) for ECS, scene graphs, and GUI widgets.
+//! Freed slots are recycled in O(1) via an internal free-list while bumping per-slot
+//! generations so stale `Handle`s are deterministically rejected.
+
+use std.vec
+use std.mem
+test use std.testing
+
+up type PoolErr =
+    | InvalidHandle
+
+up type Handle = {
+    idx: i64,
+    gen: u64,
+}
+
+up type Pool[T] = {
+    values: vec.Vec[T],
+    gens: vec.Vec[u64],
+    alive: vec.Vec[u8],
+    free_list: vec.Vec[i64],
+    len: i64,
+}
+
+/// An empty generational `Pool[T]` allocating from `alloc`, which must outlive it.
+up fn Pool.new[T](alloc: mem.Allocator) -> Pool[T] {
+    return Pool[T] {
+        values: vec.Vec.new[T](alloc),
+        gens: vec.Vec.new[u64](alloc),
+        alive: vec.Vec.new[u8](alloc),
+        free_list: vec.Vec.new[i64](alloc),
+        len: 0,
+    }
+}
+
+/// Release all backing memory owned by `p`.
+up fn Pool.free[T](p: *Pool[T]) {
+    p.values.free()
+    p.gens.free()
+    p.alive.free()
+    p.free_list.free()
+    p.len = 0
+}
+
+/// Return the number of currently live elements in `p`.
+up fn Pool.len[T](p: *Pool[T]) -> i64 {
+    return p.len
+}
+
+/// Return true if `p` contains no live elements.
+up fn Pool.is_empty[T](p: *Pool[T]) -> bool {
+    return p.len == 0
+}
+
+/// Return the total number of slots allocated in `p` (live + recycled).
+up fn Pool.slot_count[T](p: *Pool[T]) -> i64 {
+    return p.values.len
+}
+
+/// Return true if `h` points to a currently live slot with matching generation.
+up fn Pool.contains[T](p: *Pool[T], h: Handle) -> bool {
+    if h.idx < 0 || h.idx >= p.values.len {
+        return false
+    }
+    return p.alive.ptr[h.idx] != 0 && p.gens.ptr[h.idx] == h.gen
+}
+
+/// Insert `val` into `p` in O(1), reusing a freed slot if available, and return its `Handle`.
+up fn Pool.insert[T](p: *Pool[T], val: T) -> Handle {
+    let free = p.free_list.pop()
+    if free != null {
+        let idx = free
+        p.values.ptr[idx] = val
+        p.alive.ptr[idx] = 1
+        p.len += 1
+        return Handle { idx: idx, gen: p.gens.ptr[idx] }
+    }
+    let idx = p.values.len
+    p.values.push(val)
+    p.gens.push(1)
+    p.alive.push(1)
+    p.len += 1
+    return Handle { idx: idx, gen: 1 }
+}
+
+/// A copy of the live value referenced by `h`, or null for a stale handle.
+up fn Pool.get[T](p: *Pool[T], h: Handle) -> ?T {
+    if !p.contains(h) {
+        return null
+    }
+    return p.values.ptr[h.idx]
+}
+
+/// A pointer to the live value referenced by `h`, or null for a stale handle. It ends when the
+/// pool grows.
+up fn Pool.get_ptr[T](p: *Pool[T], h: Handle) -> ?*T {
+    if !p.contains(h) {
+        return null
+    }
+    return &p.values.ptr[h.idx]
+}
+
+/// Overwrite the live value referenced by `h`, or return `PoolErr.InvalidHandle` if stale.
+up fn Pool.set[T](p: *Pool[T], h: Handle, val: T) -> void ! PoolErr {
+    if !p.contains(h) {
+        return err(PoolErr.InvalidHandle)
+    }
+    p.values.ptr[h.idx] = val
+    return ok()
+}
+
+/// Take out the live value referenced by `h`, bumping the slot's generation so `h` becomes stale; null for a stale handle.
+up fn Pool.remove[T](p: *Pool[T], h: Handle) -> ?T {
+    if !p.contains(h) {
+        return null
+    }
+    let val = p.values.ptr[h.idx]
+    p.alive.ptr[h.idx] = 0
+    p.gens.ptr[h.idx] += 1
+    p.free_list.push(h.idx)
+    p.len -= 1
+    return val
+}
+
+/// Remove all live elements and invalidate all outstanding handles in O(slots).
+up fn Pool.clear[T](p: *Pool[T]) {
+    var i: i64 = 0
+    loop i < p.values.len {
+        if p.alive.ptr[i] != 0 {
+            p.alive.ptr[i] = 0
+            p.gens.ptr[i] += 1
+            p.free_list.push(i)
+        }
+        i += 1
+    }
+    p.len = 0
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test type Entity = {
+    hp: i64,
+    x: i64,
+}
+
+test "pool" {
+    // 1. Scalar Pool[i64] insert, get, remove, ABA generation check
+    var p = Pool.new[i64](&testing.alloc)
+    defer p.free()
+    assert(p.is_empty() && p.len() == 0)
+
+    let h0 = p.insert(100)
+    let h1 = p.insert(200)
+    let h2 = p.insert(300)
+    assert(p.len() == 3 && p.slot_count() == 3)
+    assert(p.contains(h0) && p.contains(h1) && p.contains(h2))
+
+    let v1 = p.get(h1)
+    assert(v1 != null && v1 == 200)
+
+    // Remove h1 -> frees slot 1 and bumps its generation from 1 to 2
+    let removed = p.remove(h1)
+    assert(removed != null && removed == 200)
+    assert(p.len() == 2 && !p.contains(h1))
+
+    // Insert new item -> must recycle slot 1 with generation 2!
+    let h1_new = p.insert(999)
+    assert(h1_new.idx == h1.idx && h1_new.gen == h1.gen + 1)
+    assert(p.slot_count() == 3 && p.len() == 3)
+    assert(!p.contains(h1) && p.contains(h1_new))
+
+    let v1_new = p.get(h1_new)
+    assert(v1_new != null && v1_new == 999)
+
+    // A stale handle h1 finds nothing, and cannot be set
+    assert(p.get(h1) == null && p.get_ptr(h1) == null && p.remove(h1) == null)
+    var errs: i64 = 0
+    let _ = p.set(h1, 42) catch |e| {
+        if e == PoolErr.InvalidHandle { errs += 1 }
+        0
+    }
+    assert(errs == 1)
+
+    // 2. Monomorphized struct Pool[Entity] with in-place get_ptr mutation & clear
+    var ep = Pool.new[Entity](&testing.alloc)
+    defer ep.free()
+    let e0 = ep.insert(Entity { hp: 50, x: 10 })
+    let ptr = ep.get_ptr(e0)
+    assert(ptr != null)
+    ptr.hp += 25
+    ptr.x = 99
+    let updated = ep.get(e0)
+    assert(updated != null)
+    assert(updated.hp == 75 && updated.x == 99)
+
+    ep.clear()
+    assert(ep.is_empty() && !ep.contains(e0))
+    let e1 = ep.insert(Entity { hp: 10, x: 1 })
+    assert(e1.idx == e0.idx && e1.gen == e0.gen + 1)
+
+    outln("pool_ok")
+    assert(same_text(printed(), "pool_ok\n"))
+}

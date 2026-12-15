@@ -1,0 +1,477 @@
+use std::fmt;
+
+pub type StructId = usize;
+/// A distinct type (`type Meters = distinct f64`): its number in `TypeTable::distincts`.
+pub type DistinctId = usize;
+pub type UnionId = usize;
+pub type InterfaceId = usize;
+pub type FnId = usize;
+pub type ExternId = usize;
+pub type GlobalId = usize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Ty {
+    Void,
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+    Ptr(Box<Ty>),
+    /// `?T`: a `T` or nothing. `?*T` and `?fn` are the pointer, with null for nothing; any
+    /// other is the value and then a byte that is 1 when there is one (`TypeTable::size_of`).
+    Optional(Box<Ty>),
+    Slice(Box<Ty>),
+    Array { elem: Box<Ty>, len: usize },
+    Struct(StructId),
+    Union(UnionId),
+    Interface(InterfaceId),
+    ErrorUnion { ok: Box<Ty>, err: Box<Ty> },
+    /// A function pointer: its parameters, result, calling convention, and whether it takes
+    /// C variadic arguments after the listed ones (foreign conventions only).
+    Fn { params: Vec<Ty>, ret: Box<Ty>, conv: crate::ast::CallConv, variadic: bool },
+    /// A value given for a value generic parameter (`N` in `Ring[T, N: i64]`), held as its
+    /// parameter's integer or `bool` type holds it. It appears only among type arguments and
+    /// in the substitution that makes an instance; it is never the type of a value.
+    Value(i64, Box<Ty>),
+    /// `type Meters = distinct f64`: the base type's representation and operators, but not
+    /// interchangeable with it or with another distinct type. Only the checker sees one: it is
+    /// replaced by its base (`Ty::erased`) before anything is lowered.
+    Distinct(DistinctId, Box<Ty>),
+}
+
+impl Ty {
+    /// The type itself, or a distinct type's base: what decides how a value is held.
+    pub fn base(&self) -> &Ty {
+        match self {
+            Ty::Distinct(_, base) => base.base(),
+            other => other,
+        }
+    }
+
+    /// The type with every distinct type in it replaced by its base.
+    pub fn erased(&self) -> Ty {
+        match self {
+            Ty::Distinct(_, base) => base.erased(),
+            Ty::Ptr(t) => Ty::Ptr(Box::new(t.erased())),
+            Ty::Optional(t) => Ty::Optional(Box::new(t.erased())),
+            Ty::Slice(t) => Ty::Slice(Box::new(t.erased())),
+            Ty::Array { elem, len } => Ty::Array { elem: Box::new(elem.erased()), len: *len },
+            Ty::ErrorUnion { ok, err } => Ty::ErrorUnion { ok: Box::new(ok.erased()), err: Box::new(err.erased()) },
+            Ty::Fn { params, ret, conv, variadic } => Ty::Fn {
+                params: params.iter().map(Ty::erased).collect(),
+                ret: Box::new(ret.erased()),
+                conv: *conv,
+                variadic: *variadic,
+            },
+            Ty::Value(v, t) => Ty::Value(*v, Box::new(t.erased())),
+            other => other.clone(),
+        }
+    }
+
+    /// Whether a distinct type appears anywhere in the type.
+    pub fn has_distinct(&self) -> bool {
+        match self {
+            Ty::Distinct(..) => true,
+            Ty::Ptr(t) | Ty::Optional(t) | Ty::Slice(t) | Ty::Value(_, t) => t.has_distinct(),
+            Ty::Array { elem, .. } => elem.has_distinct(),
+            Ty::ErrorUnion { ok, err } => ok.has_distinct() || err.has_distinct(),
+            Ty::Fn { params, ret, .. } => ret.has_distinct() || params.iter().any(Ty::has_distinct),
+            _ => false,
+        }
+    }
+
+    pub fn str_ty() -> Ty {
+        Ty::Slice(Box::new(Ty::U8))
+    }
+
+    pub fn is_int(&self) -> bool {
+        matches!(
+            self.base(),
+            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64
+        )
+    }
+
+    pub fn is_signed(&self) -> bool {
+        matches!(self.base(), Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self.base(), Ty::F32 | Ty::F64)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.is_int() || self.is_float()
+    }
+
+    pub fn is_ptr(&self) -> bool {
+        matches!(self.base(), Ty::Ptr(_))
+    }
+
+    /// A `?T` held as the pointer it may be, with null for nothing: `?*T` and `?fn`.
+    pub fn is_optional_pointer(&self) -> bool {
+        matches!(self.base(), Ty::Optional(inner) if matches!(inner.base(), Ty::Ptr(_) | Ty::Fn { .. }))
+    }
+
+    pub fn is_scalar(&self) -> bool {
+        matches!(
+            self.base(),
+            Ty::Bool
+                | Ty::I8
+                | Ty::I16
+                | Ty::I32
+                | Ty::I64
+                | Ty::U8
+                | Ty::U16
+                | Ty::U32
+                | Ty::U64
+                | Ty::F32
+                | Ty::F64
+                | Ty::Ptr(_)
+                | Ty::Fn { .. }
+        ) || self.is_optional_pointer()
+    }
+
+    pub fn is_aggregate(&self) -> bool {
+        (matches!(self.base(), Ty::Optional(_)) && !self.is_optional_pointer())
+            || matches!(
+            self.base(),
+            Ty::Slice(_)
+                | Ty::Array { .. }
+                | Ty::Struct(_)
+                | Ty::Union(_)
+                | Ty::Interface(_)
+                | Ty::ErrorUnion { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StructField {
+    pub name: String,
+    pub ty: Ty,
+    pub offset: usize,
+    /// A bit field (`flags: u32:3`): its lowest bit within the unit of its type at `offset`,
+    /// and its width.
+    pub bits: Option<(u8, u8)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDef {
+    pub id: StructId,
+    pub overlay: bool,
+    pub name: String,
+    pub fields: Vec<StructField>,
+    pub size: usize,
+    pub align: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnionVariant {
+    pub name: String,
+    pub tag: i64,
+    pub payload_tys: Vec<Ty>,
+    pub payload_offsets: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnionDef {
+    pub id: UnionId,
+    pub name: String,
+    pub variants: Vec<UnionVariant>,
+    pub size: usize,
+    pub align: usize,
+    /// The bytes of the tag, at the start, and whether it is read as a signed number (a
+    /// choice whose written type is signed, or with a negative value).
+    pub tag_bytes: usize,
+    pub tag_signed: bool,
+    /// Whether the integer type the values are held in is written (`type Kind: u32`), as a
+    /// choice must be to cross into foreign code.
+    pub tag_written: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InterfaceMethodSig {
+    pub name: String,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+}
+
+#[derive(Debug, Clone)]
+pub struct InterfaceDef {
+    pub id: InterfaceId,
+    pub name: String,
+    pub methods: Vec<InterfaceMethodSig>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TypeTable {
+    pub structs: Vec<StructDef>,
+    pub unions: Vec<UnionDef>,
+    pub interfaces: Vec<InterfaceDef>,
+    /// The name of the module that defines each record, by record number, as code imports it
+    /// (`kit.ds.mpmc`); empty for a record no module names, such as a tuple's. Filled once
+    /// checking is done.
+    pub struct_modules: Vec<String>,
+    /// The name of each distinct type, by its number.
+    pub distincts: Vec<String>,
+}
+
+/// The size of the tag that says which of `count` variants a tagged union holds: the
+/// smallest of 1, 2 and 4 bytes that numbers them all. It sits at offset 0, before the payload.
+pub fn tag_bytes_for(count: usize) -> usize {
+    if count <= 1 << 8 {
+        1
+    } else if count <= 1 << 16 {
+        2
+    } else {
+        4
+    }
+}
+
+/// The tag of an error union says only whether it holds the `ok` value or the error.
+const ERROR_TAG_BYTES: usize = 1;
+
+pub fn align_up(offset: usize, align: usize) -> usize {
+    if align <= 1 {
+        return offset;
+    }
+    (offset + align - 1) & !(align - 1)
+}
+
+impl TypeTable {
+    pub fn size_of(&self, ty: &Ty) -> usize {
+        match ty {
+            Ty::Void => 0,
+            Ty::Bool | Ty::I8 | Ty::U8 => 1,
+            Ty::I16 | Ty::U16 => 2,
+            Ty::I32 | Ty::U32 | Ty::F32 => 4,
+            Ty::I64 | Ty::U64 | Ty::F64 | Ty::Ptr(_) | Ty::Fn { .. } => 8,
+            // The value, then a byte that says whether there is one.
+            Ty::Optional(_) if ty.is_optional_pointer() => 8,
+            Ty::Optional(inner) => align_up(self.size_of(inner) + 1, self.align_of(inner)),
+            Ty::Slice(_) | Ty::Interface(_) => 16, // { ptr/data (8), len/vtable (8) }
+            Ty::Array { elem, len } => self.size_of(elem) * len,
+            // Never the type of a value.
+            Ty::Value(..) => 0,
+            Ty::Distinct(_, base) => self.size_of(base),
+            Ty::Struct(id) => self.structs[*id].size,
+            Ty::Union(id) => self.unions[*id].size,
+            Ty::ErrorUnion { ok, err } => {
+                // { tag at offset 0, then the payload, the larger of `ok` and `err` }
+                let payload = self.size_of(ok).max(self.size_of(err));
+                align_up(self.error_payload_offset(ty) + payload, self.align_of(ty))
+            }
+        }
+    }
+
+    /// The size in bytes of the tag of a tagged union or error union, at offset 0.
+    pub fn tag_size(&self, ty: &Ty) -> usize {
+        match ty {
+            Ty::Union(id) => self.unions[*id].tag_bytes,
+            Ty::ErrorUnion { .. } => ERROR_TAG_BYTES,
+            other => unreachable!("{other:?} has no tag"),
+        }
+    }
+
+    /// Where the byte saying whether a `?T` that is not a pointer holds a value sits: right
+    /// after the value.
+    pub fn opt_flag_offset(&self, ty: &Ty) -> usize {
+        match ty {
+            Ty::Optional(inner) if !ty.is_optional_pointer() => self.size_of(inner),
+            other => unreachable!("{other:?} has no flag"),
+        }
+    }
+
+    /// The offset of an error union's payload, its `ok` value or its error.
+    pub fn error_payload_offset(&self, ty: &Ty) -> usize {
+        match ty {
+            // The payload follows the tag, aligned as the larger of its two kinds needs.
+            Ty::ErrorUnion { ok, err } => align_up(ERROR_TAG_BYTES, self.align_of(ok).max(self.align_of(err))),
+            other => unreachable!("{other:?} is not an error union"),
+        }
+    }
+
+    pub fn align_of(&self, ty: &Ty) -> usize {
+        match ty {
+            Ty::Void | Ty::Bool | Ty::I8 | Ty::U8 => 1,
+            Ty::I16 | Ty::U16 => 2,
+            Ty::I32 | Ty::U32 | Ty::F32 => 4,
+            Ty::I64
+            | Ty::U64
+            | Ty::F64
+            | Ty::Ptr(_)
+            | Ty::Fn { .. }
+            | Ty::Slice(_)
+            | Ty::Interface(_) => 8,
+            Ty::ErrorUnion { ok, err } => self.align_of(ok).max(self.align_of(err)).max(ERROR_TAG_BYTES),
+            Ty::Optional(inner) => self.align_of(inner),
+            Ty::Array { elem, .. } => self.align_of(elem),
+            Ty::Value(..) => 1,
+            Ty::Distinct(_, base) => self.align_of(base),
+            Ty::Struct(id) => self.structs[*id].align,
+            Ty::Union(id) => self.unions[*id].align,
+        }
+    }
+
+    pub fn compute_struct_layout(
+        &self,
+        fields: &[(String, Ty)],
+        packed: bool,
+    ) -> (Vec<StructField>, usize, usize) {
+        self.compute_record_layout(fields, crate::ast::RecordLayout { pack: packed.then_some(1), overlay: false, align: None })
+    }
+
+    pub fn compute_record_layout(
+        &self,
+        fields: &[(String, Ty)],
+        layout: crate::ast::RecordLayout,
+    ) -> (Vec<StructField>, usize, usize) {
+        let with_bits: Vec<(String, Ty, Option<u32>)> = fields.iter().map(|(n, t)| (n.clone(), t.clone(), None)).collect();
+        self.compute_record_layout_bits(&with_bits, layout)
+    }
+
+    /// A record's layout, its bit fields placed as Microsoft's C compiler places them: a bit
+    /// field shares the unit the previous one is in while their types have the same size and
+    /// its bits fit, filling it from the lowest bit; otherwise it starts a new unit of its
+    /// type, aligned as that type is (at most to `pack`). Any other field ends the unit.
+    pub fn compute_record_layout_bits(
+        &self,
+        fields: &[(String, Ty, Option<u32>)],
+        layout: crate::ast::RecordLayout,
+    ) -> (Vec<StructField>, usize, usize) {
+        let mut extent = 0usize;
+        let mut max_align = 1usize;
+        let mut out = Vec::with_capacity(fields.len());
+        // The unit being filled: its offset, its size in bytes and the bits used.
+        let mut unit: Option<(usize, usize, u32)> = None;
+        for (name, ty, bits) in fields {
+            let a = self.align_of(ty).min(layout.pack.unwrap_or(usize::MAX));
+            let s = self.size_of(ty);
+            max_align = max_align.max(a);
+            let (offset, field_bits) = match *bits {
+                Some(w) if layout.overlay => (0, Some((0u8, w as u8))),
+                Some(w) => match unit {
+                    Some((at, size, used)) if size == s && used + w <= 8 * s as u32 => {
+                        unit = Some((at, size, used + w));
+                        (at, Some((used as u8, w as u8)))
+                    }
+                    _ => {
+                        let at = align_up(extent, a);
+                        unit = Some((at, s, w));
+                        (at, Some((0u8, w as u8)))
+                    }
+                },
+                None => {
+                    unit = None;
+                    (if layout.overlay { 0 } else { align_up(extent, a) }, None)
+                }
+            };
+            out.push(StructField {
+                name: name.clone(),
+                ty: ty.clone(),
+                offset,
+                bits: field_bits,
+            });
+            extent = extent.max(offset + s);
+        }
+        // `align(N)` raises the record's alignment, and so its size, to at least N.
+        let max_align = max_align.max(layout.align.unwrap_or(1));
+        let total = align_up(extent, max_align).max(1);
+        (out, total, max_align)
+    }
+
+    /// Whether the tag of the choice `ty` is read as a signed number.
+    pub fn tag_signed(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Union(id) if self.unions[*id].tag_signed)
+    }
+
+    /// A choice's variants laid out after a tag of `tag_bytes`, variant `i` taking the value
+    /// `tags[i]`.
+    pub fn compute_union_layout(
+        &self,
+        variants: &[(String, Vec<Ty>)],
+        tags: &[i64],
+        tag_bytes: usize,
+    ) -> (Vec<UnionVariant>, usize, usize) {
+        let mut max_payload = 0usize;
+        let mut max_align = tag_bytes;
+        let mut out = Vec::with_capacity(variants.len());
+        for (idx, (name, tys)) in variants.iter().enumerate() {
+            let mut off = tag_bytes; // the tag is first
+            let mut offsets = Vec::with_capacity(tys.len());
+            for ty in tys {
+                let a = self.align_of(ty);
+                let s = self.size_of(ty);
+                max_align = max_align.max(a);
+                off = align_up(off, a);
+                offsets.push(off);
+                off += s;
+            }
+            max_payload = max_payload.max(off - tag_bytes);
+            out.push(UnionVariant {
+                name: name.clone(),
+                tag: tags[idx],
+                payload_tys: tys.clone(),
+                payload_offsets: offsets,
+            });
+        }
+        let total = align_up(tag_bytes + max_payload, max_align);
+        (out, total, max_align)
+    }
+
+    pub fn display_ty(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::Void => "void".to_string(),
+            Ty::Bool => "bool".to_string(),
+            Ty::I8 => "i8".to_string(),
+            Ty::I16 => "i16".to_string(),
+            Ty::I32 => "i32".to_string(),
+            Ty::I64 => "i64".to_string(),
+            Ty::U8 => "u8".to_string(),
+            Ty::U16 => "u16".to_string(),
+            Ty::U32 => "u32".to_string(),
+            Ty::U64 => "u64".to_string(),
+            Ty::F32 => "f32".to_string(),
+            Ty::F64 => "f64".to_string(),
+            Ty::Ptr(inner) => format!("*{}", self.display_ty(inner)),
+            Ty::Optional(inner) => format!("?{}", self.display_ty(inner)),
+            Ty::Distinct(id, _) => self.distincts.get(*id).cloned().unwrap_or_else(|| "distinct".to_string()),
+            Ty::Value(v, ty) if **ty == Ty::Bool => (*v != 0).to_string(),
+            Ty::Value(v, ty) if **ty == Ty::U64 => (*v as u64).to_string(),
+            Ty::Value(v, _) => v.to_string(),
+            Ty::Slice(inner) if **inner == Ty::U8 => "str".to_string(),
+            Ty::Slice(inner) => format!("[]{}", self.display_ty(inner)),
+            Ty::Array { elem, len } => format!("[{len}]{}", self.display_ty(elem)),
+            Ty::Struct(id) => self.structs[*id].name.clone(),
+            Ty::Union(id) => self.unions[*id].name.clone(),
+            Ty::Interface(id) => self.interfaces[*id].name.clone(),
+            Ty::ErrorUnion { ok, err } => {
+                format!("{} ! {}", self.display_ty(ok), self.display_ty(err))
+            }
+            Ty::Fn { params, ret, conv, variadic } => {
+                let mut ps: Vec<String> = params.iter().map(|p| self.display_ty(p)).collect();
+                if *variadic {
+                    ps.push("...".to_string());
+                }
+                if **ret == Ty::Void {
+                    format!("{}fn({})", conv.prefix(), ps.join(", "))
+                } else {
+                    format!("{}fn({}) -> {}", conv.prefix(), ps.join(", "), self.display_ty(ret))
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}

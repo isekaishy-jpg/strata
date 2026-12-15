@@ -1,0 +1,311 @@
+//! RFC 3629 strict UTF-8 validation, decoding, and encoding.
+//! Rejects overlong sequences, UTF-16 surrogates (U+D800..U+DFFF), and codepoints > U+10FFFF.
+
+use std.mem
+test use std.str
+
+up type Utf8Err =
+    | InvalidByte
+    | Truncated
+    | Overlong
+    | Surrogate
+    | OutOfRange
+
+fn is_cont(b: u8) -> bool {
+    return (b & 0xc0) == 0x80
+}
+
+// Decodes one UTF-8 codepoint starting at `pos`, returning `(codepoint, byte_len)`.
+up fn decode_at(s: str, pos: i64) -> (u32, i64) ! Utf8Err {
+    if pos < 0 || pos >= s.len {
+        return err(Utf8Err.Truncated)
+    }
+    let b0 = s[pos]
+    if b0 < 0x80 {
+        return ok((b0 as u32, 1))
+    }
+    if (b0 & 0xe0) == 0xc0 {
+        if pos + 2 > s.len {
+            return err(Utf8Err.Truncated)
+        }
+        let b1 = s[pos + 1]
+        if !is_cont(b1) {
+            return err(Utf8Err.InvalidByte)
+        }
+        let cp = (((b0 & 0x1f) as u32) << 6) | ((b1 & 0x3f) as u32)
+        if cp < 0x80 {
+            return err(Utf8Err.Overlong)
+        }
+        return ok((cp, 2))
+    }
+    if (b0 & 0xf0) == 0xe0 {
+        if pos + 3 > s.len {
+            return err(Utf8Err.Truncated)
+        }
+        let b1 = s[pos + 1]
+        let b2 = s[pos + 2]
+        if !is_cont(b1) || !is_cont(b2) {
+            return err(Utf8Err.InvalidByte)
+        }
+        let cp = (((b0 & 0x0f) as u32) << 12) | (((b1 & 0x3f) as u32) << 6) | ((b2 & 0x3f) as u32)
+        if cp < 0x800 {
+            return err(Utf8Err.Overlong)
+        }
+        if cp >= 0xd800 && cp <= 0xdfff {
+            return err(Utf8Err.Surrogate)
+        }
+        return ok((cp, 3))
+    }
+    if (b0 & 0xf8) == 0xf0 {
+        if pos + 4 > s.len {
+            return err(Utf8Err.Truncated)
+        }
+        let b1 = s[pos + 1]
+        let b2 = s[pos + 2]
+        let b3 = s[pos + 3]
+        if !is_cont(b1) || !is_cont(b2) || !is_cont(b3) {
+            return err(Utf8Err.InvalidByte)
+        }
+        let cp = (((b0 & 0x07) as u32) << 18) |
+            (((b1 & 0x3f) as u32) << 12) |
+            (((b2 & 0x3f) as u32) << 6) |
+            ((b3 & 0x3f) as u32)
+        if cp < 0x10000 {
+            return err(Utf8Err.Overlong)
+        }
+        if cp > 0x10ffff {
+            return err(Utf8Err.OutOfRange)
+        }
+        return ok((cp, 4))
+    }
+    return err(Utf8Err.InvalidByte)
+}
+
+up fn is_valid(s: str) -> bool {
+    var pos: i64 = 0
+    loop pos < s.len {
+        let (_, n) = decode_at(s, pos) catch { return false }
+        pos += n
+    }
+    return true
+}
+
+up fn codepoint_count(s: str) -> i64 ! Utf8Err {
+    var pos: i64 = 0
+    var count: i64 = 0
+    loop pos < s.len {
+        let (_, n) = try decode_at(s, pos)
+        pos += n
+        count += 1
+    }
+    return ok(count)
+}
+
+/// The code points of a UTF-8 string: `utf8.code_points(s)`.
+up type CodePoints = {
+    s: str,
+    pos: i64,
+}
+
+/// The next code point, or `null` at the end. A byte that does not begin a valid sequence
+/// gives U+FFFD and the walk goes on at the next byte, so bad input never stops it.
+up fn CodePoints.next(self: *CodePoints) -> ?u32 {
+    if self.pos >= self.s.len {
+        return null
+    }
+    let (cp, n) = decode_at(self.s, self.pos) catch {
+        self.pos += 1
+        return 0xfffd
+    }
+    self.pos += n
+    return cp
+}
+
+/// Walk the code points of `s`, allocating nothing.
+up fn code_points(s: str) -> CodePoints {
+    return CodePoints { s: s, pos: 0 }
+}
+
+up fn encode_len(cp: u32) -> i64 {
+    if cp >= 0xd800 && cp <= 0xdfff {
+        return 0
+    }
+    if cp <= 0x7f {
+        return 1
+    }
+    if cp <= 0x7ff {
+        return 2
+    }
+    if cp <= 0xffff {
+        return 3
+    }
+    if cp <= 0x10ffff {
+        return 4
+    }
+    return 0
+}
+
+up fn encode_cp(cp: u32, buf: *u8) -> i64 ! Utf8Err {
+    if cp >= 0xd800 && cp <= 0xdfff {
+        return err(Utf8Err.Surrogate)
+    }
+    if cp > 0x10ffff {
+        return err(Utf8Err.OutOfRange)
+    }
+    if cp <= 0x7f {
+        buf[0] = cp as u8
+        return ok(1)
+    }
+    if cp <= 0x7ff {
+        buf[0] = (0xc0 | (cp >> 6)) as u8
+        buf[1] = (0x80 | (cp & 0x3f)) as u8
+        return ok(2)
+    }
+    if cp <= 0xffff {
+        buf[0] = (0xe0 | (cp >> 12)) as u8
+        buf[1] = (0x80 | ((cp >> 6) & 0x3f)) as u8
+        buf[2] = (0x80 | (cp & 0x3f)) as u8
+        return ok(3)
+    }
+    buf[0] = (0xf0 | (cp >> 18)) as u8
+    buf[1] = (0x80 | ((cp >> 12) & 0x3f)) as u8
+    buf[2] = (0x80 | ((cp >> 6) & 0x3f)) as u8
+    buf[3] = (0x80 | (cp & 0x3f)) as u8
+    return ok(4)
+}
+
+up fn encode_to_str(cp: u32, arena: mem.Allocator) -> str ! Utf8Err {
+    let buf = mem.alloc_bytes(arena, 5)
+    let n = try encode_cp(cp, buf)
+    buf[n] = 0
+    return ok(buf[0..n])
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+// The error `r` ended with, or null when it succeeded.
+test fn error_of[T](r: void ! T) -> ?T {
+    r catch |e| { return e }
+    return null
+}
+
+test fn run_utf8(arena: *mem.Arena) -> void ! Utf8Err {
+    // 1-byte ('A'), 2-byte (U+00E9 'é'), 3-byte (U+20AC '€'), 4-byte (U+1F680 '🚀')
+    let raw: [10]u8 = [0x41, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x9a, 0x80]
+    let s: str = (&raw[0])[0..10]
+    assert(is_valid(s))
+    assert((try codepoint_count(s)) == 4)
+
+    let (cp0, n0) = try decode_at(s, 0)
+    let (cp1, n1) = try decode_at(s, n0)
+    let (cp2, n2) = try decode_at(s, n0 + n1)
+    let (cp3, n3) = try decode_at(s, n0 + n1 + n2)
+    assert(cp0 == 0x41 && n0 == 1)
+    assert(cp1 == 0xe9 && n1 == 2)
+    assert(cp2 == 0x20ac && n2 == 3)
+    assert(cp3 == 0x1f680 && n3 == 4)
+
+    // Encode roundtrip for 4-byte codepoint U+1F680
+    let enc = try encode_to_str(0x1f680, arena)
+    assert(enc.len == 4)
+    let (dec_cp, dec_n) = try decode_at(enc, 0)
+    assert(dec_cp == 0x1f680 && dec_n == 4)
+
+    // Strict rejection: overlong 2-byte NUL (C0 80), UTF-16 surrogate (ED A0 80), truncated
+    let overlong: [2]u8 = [0xc0, 0x80]
+    let surrogate: [3]u8 = [0xed, 0xa0, 0x80]
+    let trunc: [3]u8 = [0xf0, 0x9f, 0x9a]
+    assert(!is_valid((&overlong[0])[0..2]))
+    assert(!is_valid((&surrogate[0])[0..3]))
+    assert(!is_valid((&trunc[0])[0..3]))
+
+    out("cps=")
+    out_i64(try codepoint_count(s))
+    out(" rocket=")
+    outln_i64(dec_cp as i64)
+    return ok()
+}
+
+test "utf8 rfc3629 codec" {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    assert(error_of(run_utf8(&arena)) == null)
+    assert(same_text(printed(), "cps=4 rocket=128640\n"))
+}
+
+test fn show(s: str) { out("[") out(s) out("]") }
+
+test "str and utf8 iterators walk text in place" {
+    loop i, p in str.split("a,,b", ",") { out_i64(i) show(p) }
+    outln("")
+    loop p in str.split("", ",") { show(p) }
+    loop p in str.split("abc", "") { show(p) }
+    loop p in str.split("x::y::", "::") { show(p) }
+    outln("")
+    loop l in str.lines("one\r\ntwo\n\nfour\n") { show(l) }
+    loop l in str.lines("") { assert(false)
+    return }
+    loop l in str.lines("last") { show(l) }
+    outln("")
+    loop c in code_points("aé€😀\xff!") { out_i64(c as i64) out(" ") }
+    outln("")
+    // A variable is advanced in place: the second loop goes on where the first stopped.
+    var parts = str.split("1 2 3 4", " ")
+    loop p in parts { if str.eq(p, "2") { break } }
+    loop p in parts { show(p) }
+    outln("")
+    assert(same_text(printed(), "0[a]1[]2[b]\n[][abc][x][y][]\n[one][two][][four][last]\n97 233 8364 128512 65533 33 \n[3][4]\n"))
+}

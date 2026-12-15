@@ -1,0 +1,117 @@
+//! Real-time throughput benchmark for `kit.synth` at 48 kHz / 256-frame blocks (5,333 us budget).
+//! Reports p50, p95, p99, worst block time (us), missed deadlines, and checksum for
+//! 8, 32, and 64 active voices (FX on) plus 64 concurrent grains.
+
+use std.mem
+use std.time
+use std.fmt
+use std.math as m
+use kit.synth.core as sc
+use kit.synth.engines as seng
+use kit.synth.sampler as ssamp
+
+fn sort_i64(a: *i64, n: i64) {
+    var gap = n / 2
+    loop gap > 0 {
+        loop i in gap..n {
+            let tmp = a[i]
+            var j = i
+            loop j >= gap && a[j - gap] > tmp {
+                a[j] = a[j - gap]
+                j -= gap
+            }
+            a[j] = tmp
+        }
+        gap /= 2
+    }
+}
+
+fn bench_voices(nv: i64, fx_on: bool) {
+    let sr: i64 = 48000
+    let block: i64 = 256
+    let blocks: i64 = 200 // ~1.07s of audio
+    let budget_us: i64 = 5333
+    var times: [200]i64 = [0; 200]
+    var buf: [512]f32 = [0.0; 512]
+
+    var synth = seng.PolySynth.init(&mem.heap, sr, 64)
+    defer synth.free()
+    synth.fx_enabled = fx_on
+    synth.rack.reverb.mix = 0.24
+    synth.rack.delay.mix = 0.14
+    loop v in 0..nv {
+        let p = seng.preset_by_index(v % 20)
+        synth.note_on_patch(p, 48 + (v % 36), 0.72, -0.5 + ((v % 5) as f64) * 0.25)
+    }
+
+    var checksum = 0.0
+    var missed: i64 = 0
+    loop b in 0..blocks {
+        let t0 = time.now_ns()
+        synth.render_frames(&buf[0], block, b * block)
+        let us = (time.now_ns() - t0) / 1000
+        times[b] = us
+        if us > budget_us { missed += 1 }
+        checksum += (buf[0] as f64) + (buf[block] as f64)
+    }
+    sort_i64(&times[0], blocks)
+    let p50 = times[blocks / 2]
+    let p95 = times[(blocks * 95) / 100]
+    let p99 = times[(blocks * 99) / 100]
+    let worst = times[blocks - 1]
+    fmt.println("voices={:2} fx={} | p50={}us p95={}us p99={}us worst={}us (budget 5333us, missed={}) chk={}",
+        nv, fx_on, p50, p95, p99, worst, missed, checksum)
+}
+
+fn bench_grains(ng: i64) {
+    let sr: i64 = 48000
+    let block: i64 = 256
+    let blocks: i64 = 200
+    let budget_us: i64 = 5333
+    var times: [200]i64 = [0; 200]
+
+    var gr = ssamp.GranularEngine.init(&mem.heap, sr, 48000, 42)
+    defer gr.free()
+    var sd = ssamp.SampleData.init_zeros(&mem.heap, 48000, 1, sr)
+    let sp = sd.samples
+    if sp != null {
+        loop i in 0..48000 { sp[i] = (0.5 * m.sin(sc.TAU * 293.66 * (i as f64) / 48000.0)) as f32 }
+    }
+    gr.load_sample(&sd)
+    sd.free()
+    gr.params.max_grains = ng
+    gr.params.density_hz = (ng as f64) * 8.0
+    gr.params.grain_size_s = 0.25
+
+    // Warm up grain pool
+    loop i in 0..16384 { let _ = gr.process() }
+
+    var checksum = 0.0
+    var missed: i64 = 0
+    loop b in 0..blocks {
+        let t0 = time.now_ns()
+        loop i in 0..block {
+            let s = gr.process()
+            checksum += s.l + s.r
+        }
+        let us = (time.now_ns() - t0) / 1000
+        times[b] = us
+        if us > budget_us { missed += 1 }
+    }
+    sort_i64(&times[0], blocks)
+    fmt.println("grains={:3}        | p50={}us p95={}us p99={}us worst={}us (budget 5333us, missed={}) chk={}",
+        ng, times[blocks / 2], times[(blocks * 95) / 100], times[(blocks * 99) / 100], times[blocks - 1], missed, checksum)
+}
+
+up fn main() -> i64 {
+    fmt.println("=== kit.synth Throughput Benchmark (48 kHz, 256-frame blocks, 5333 us budget) ===")
+    bench_voices(8, false)
+    bench_voices(8, true)
+    bench_voices(32, false)
+    bench_voices(32, true)
+    bench_voices(64, true)
+    bench_grains(16)
+    bench_grains(64)
+    bench_grains(128)
+    return 0
+}

@@ -1,0 +1,578 @@
+//! Compact CSS-like style sheet compiler and cascade resolver for Strata Game UI (U4a).
+//!
+//! ## Grammar (Supported Subset)
+//! ```css
+//! :root {
+//!     --accent: #ffc258;
+//!     --pad: 16px;
+//! }
+//! .mission {
+//!     display: flex;
+//!     flex-direction: row;
+//!     gap: 12px;
+//!     padding: var(--pad);
+//!     background: nine-slice(panel, 10);
+//! }
+//! .mission Label.eyebrow:hover { color: var(--accent); font-weight: 700; }
+//! ```
+//!
+//! ## Supported Features
+//! - Tokens (`--name: value` inside `:root`, referenced via `var(--name)` with cycle detection).
+//! - Selectors: element (`Panel`, `Label`), `.class`, `#id`, compound (`Label.eyebrow:hover`),
+//!   descendant combinator (`.mission Label`), comma-separated selector lists.
+//! - States: `:hover`, `:focus`, `:pressed`, `:checked`, `:disabled`.
+//! - Specificity: `(id_count, class_count + state_count, elem_count)` with source order tie-break.
+//! - Inherited properties: `color`, `font-size`, `font-weight`.
+//! - Properties: `display` (`flex`/`overlay`/`grid`/`none`), `flex-direction` (`row`/`column`/`row-reverse`/`column-reverse`),
+//!   `gap`, `row-gap`, `col-gap`, `padding`, `margin`, `width`, `height`, `min-width`, `max-width`,
+//!   `min-height`, `max-height`, `flex-grow`, `flex-shrink`, `align-items`, `justify-content`,
+//!   `color`, `font-size`, `font-weight`, `opacity`, `visibility` (`visible`/`hidden`/`collapsed`),
+//!   `overflow` (`visible`/`clip`/`scroll`), `background` (`#rgb`/`#rrggbb`/`#rrggbbaa`,
+//!   `nine-slice(name, border)`, `image(name)`).
+//!
+//! ## Unsupported Browser CSS Features
+//! - Media queries, `@keyframes`, `calc()`, CSS variables scoped to arbitrary elements,
+//!   child/sibling combinators (`>`, `+`, `~`), attribute selectors, `!important`, shorthand
+//!   4-value `padding`/`margin` (use single value or `padding-x`/`padding-y`), box-shadow, gradients.
+use kit.ui.draw
+use kit.ui.layout as lo
+use std.math
+use std.mem
+use std.str as strings
+use std.vec
+
+up let STATE_HOVER: u8 = 1
+up let STATE_FOCUS: u8 = 2
+up let STATE_PRESSED: u8 = 4
+up let STATE_CHECKED: u8 = 8
+up let STATE_DISABLED: u8 = 16
+
+up type StyleError = {
+    line: i64 = 1,
+    col: i64 = 1,
+    reason: str = "",
+}
+
+up type BgKind: u8 =
+    | None = 0
+    | Solid = 1
+    | Image = 2
+    | NineSlice = 3
+
+up type Background = {
+    kind: BgKind = BgKind.None,
+    color: draw.Color = draw.Color { rgb: 0, a: 0 },
+    resource: str = "",
+    border: i32 = 0,
+}
+
+up type InheritedText = {
+    color: draw.Color = draw.Color { rgb: 0xE6EDF3, a: 255 },
+    font_size: f64 = 15.0,
+    font_weight: i32 = 400,
+}
+
+up type ResolvedStyle = {
+    layout: lo.LayoutStyle = lo.LayoutStyle {},
+    bg: Background = Background {},
+    text: InheritedText = InheritedText {},
+    opacity: f64 = 1.0,
+}
+
+/// Checks whether two resolved styles differ in layout-affecting geometry or text metrics.
+up fn affects_layout(a: *ResolvedStyle, b: *ResolvedStyle) -> bool {
+    if a.layout.display != b.layout.display || a.layout.visibility != b.layout.visibility || a.layout.overflow != b.layout.overflow { return true }
+    if a.layout.width.unit != b.layout.width.unit || math.abs_f64(a.layout.width.value - b.layout.width.value) > 1e-6 { return true }
+    if a.layout.height.unit != b.layout.height.unit || math.abs_f64(a.layout.height.value - b.layout.height.value) > 1e-6 { return true }
+    if math.abs_f64(a.layout.padding.left - b.layout.padding.left) > 1e-6 || math.abs_f64(a.layout.padding.top - b.layout.padding.top) > 1e-6 { return true }
+    if math.abs_f64(a.layout.col_gap - b.layout.col_gap) > 1e-6 || math.abs_f64(a.layout.row_gap - b.layout.row_gap) > 1e-6 { return true }
+    if math.abs_f64(a.layout.flex_grow - b.layout.flex_grow) > 1e-6 { return true }
+    if math.abs_f64(a.text.font_size - b.text.font_size) > 1e-6 || a.text.font_weight != b.text.font_weight { return true }
+    return false
+}
+
+type TokenDef = {
+    name: str,
+    val: str,
+}
+
+type SimpleSel = {
+    elem: str = "",
+    class_name: str = "",
+    id_name: str = "",
+    states: u8 = 0,
+}
+
+type Selector = {
+    has_ancestor: bool = false,
+    ancestor: SimpleSel = SimpleSel {},
+    target: SimpleSel = SimpleSel {},
+    spec_id: i32 = 0,
+    spec_cls: i32 = 0,
+    spec_elem: i32 = 0,
+}
+
+type Decl = {
+    prop: str,
+    val: str,
+}
+
+type Rule = {
+    sel: Selector,
+    first_decl: i64,
+    decl_count: i64,
+    order: i64,
+}
+
+/// Compiled stylesheet owning a copy of its source UTF-8 bytes so all parsed slices remain valid.
+up type StyleSheet = {
+    src: vec.Vec[u8],
+    tokens: vec.Vec[TokenDef],
+    rules: vec.Vec[Rule],
+    decls: vec.Vec[Decl],
+    alloc: mem.Allocator,
+}
+
+up fn StyleSheet.new(alloc: mem.Allocator) -> StyleSheet {
+    return StyleSheet {
+        src: vec.Vec.new[u8](alloc),
+        tokens: vec.Vec.new[TokenDef](alloc),
+        rules: vec.Vec.new[Rule](alloc),
+        decls: vec.Vec.new[Decl](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn StyleSheet.free(s: *StyleSheet) {
+    s.decls.free()
+    s.rules.free()
+    s.tokens.free()
+    s.src.free()
+}
+
+fn hex_nib(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0') as i32 }
+    if b >= 'a' && b <= 'f' { return (b - 'a') as i32 + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A') as i32 + 10 }
+    return -1
+}
+
+fn parse_hex_color(s: str) -> ?draw.Color {
+    if s.len < 4 || s[0] != '#' { return null }
+    if s.len == 4 {
+        let r = hex_nib(s[1]); let g = hex_nib(s[2]); let b = hex_nib(s[3])
+        if r < 0 || g < 0 || b < 0 { return null }
+        let rgb = (((r * 17) << 16) | ((g * 17) << 8) | (b * 17)) as u32
+        return draw.color(rgb, 255)
+    }
+    if s.len == 7 || s.len == 9 {
+        var vals = [0 as i32; 8]
+        let n = s.len - 1
+        loop i in 0..n {
+            let v = hex_nib(s[i + 1])
+            if v < 0 { return null }
+            vals[i] = v
+        }
+        let r = (vals[0] << 4) | vals[1]
+        let g = (vals[2] << 4) | vals[3]
+        let b = (vals[4] << 4) | vals[5]
+        let a = if s.len == 9 { ((vals[6] << 4) | vals[7]) as u8 } else { 255 as u8 }
+        return draw.color(((r << 16) | (g << 8) | b) as u32, a)
+    }
+    return null
+}
+
+fn parse_num(raw: str) -> ?f64 {
+    let s = strings.trim(raw)
+    if s.len == 0 { return null }
+    var i: i64 = 0
+    var sign = 1.0
+    if s[i] == '-' { sign = -1.0; i += 1 } else if s[i] == '+' { i += 1 }
+    var ip = 0.0
+    var digs: i64 = 0
+    loop i < s.len && s[i] >= '0' && s[i] <= '9' {
+        ip = ip * 10.0 + (s[i] - '0') as f64
+        digs += 1
+        i += 1
+    }
+    var fp = 0.0
+    var fs = 0.1
+    if i < s.len && s[i] == '.' {
+        i += 1
+        loop i < s.len && s[i] >= '0' && s[i] <= '9' {
+            fp += (s[i] - '0') as f64 * fs
+            fs *= 0.1
+            digs += 1
+            i += 1
+        }
+    }
+    if digs == 0 { return null }
+    return sign * (ip + fp)
+}
+
+fn parse_size_spec(raw: str) -> ?lo.SizeSpec {
+    let s = strings.trim(raw)
+    if strings.eq(s, "auto") { return lo.sz_auto() }
+    let v = parse_num(s)
+    if v == null { return null }
+    if s.len > 0 && s[s.len - 1] == '%' { return lo.sz_pct(v) }
+    return lo.sz_px(v)
+}
+
+fn is_known_prop(p: str) -> bool {
+    return strings.eq(p, "display") || strings.eq(p, "flex-direction") ||
+           strings.eq(p, "gap") || strings.eq(p, "row-gap") || strings.eq(p, "col-gap") ||
+           strings.eq(p, "padding") || strings.eq(p, "margin") ||
+           strings.eq(p, "width") || strings.eq(p, "height") ||
+           strings.eq(p, "min-width") || strings.eq(p, "max-width") ||
+           strings.eq(p, "min-height") || strings.eq(p, "max-height") ||
+           strings.eq(p, "flex-grow") || strings.eq(p, "flex-shrink") ||
+           strings.eq(p, "align-items") || strings.eq(p, "justify-content") ||
+           strings.eq(p, "color") || strings.eq(p, "font-size") || strings.eq(p, "font-weight") ||
+           strings.eq(p, "opacity") || strings.eq(p, "visibility") ||
+           strings.eq(p, "overflow") || strings.eq(p, "background")
+}
+
+fn parse_simple_sel(raw: str) -> SimpleSel {
+    let s = strings.trim(raw)
+    var out = SimpleSel {}
+    var i: i64 = 0
+    loop i < s.len {
+        let ch = s[i]
+        if ch == '.' || ch == '#' || ch == ':' {
+            let start = i + 1
+            i += 1
+            loop i < s.len && s[i] != '.' && s[i] != '#' && s[i] != ':' { i += 1 }
+            let part = s[start..i]
+            if ch == '.' { out.class_name = part } else if ch == '#' { out.id_name = part } else {
+                if strings.eq(part, "hover") { out.states = out.states | STATE_HOVER } else if strings.eq(part, "focus") { out.states = out.states | STATE_FOCUS } else if strings.eq(part, "pressed") { out.states = out.states | STATE_PRESSED } else if strings.eq(part, "checked") { out.states = out.states | STATE_CHECKED } else if strings.eq(part, "disabled") { out.states = out.states | STATE_DISABLED }
+            }
+        } else {
+            let start = i
+            loop i < s.len && s[i] != '.' && s[i] != '#' && s[i] != ':' { i += 1 }
+            out.elem = s[start..i]
+        }
+    }
+    return out
+}
+
+fn add_spec(sel: *Selector, ss: SimpleSel) {
+    if ss.id_name.len > 0 { sel.spec_id += 1 }
+    if ss.class_name.len > 0 { sel.spec_cls += 1 }
+    if ss.states != 0 {
+        var b = ss.states
+        loop b != 0 {
+            if (b & 1) != 0 { sel.spec_cls += 1 }
+            b = b >> 1
+        }
+    }
+    if ss.elem.len > 0 && !strings.eq(ss.elem, "*") { sel.spec_elem += 1 }
+}
+
+fn parse_selector(raw: str) -> Selector {
+    let s = strings.trim(raw)
+    var sp: i64 = -1
+    loop i in 0..s.len {
+        if s[i] == ' ' || s[i] == '\t' { sp = i; break }
+    }
+    var out = Selector {}
+    if sp > 0 {
+        out.has_ancestor = true
+        out.ancestor = parse_simple_sel(s[0..sp])
+        out.target = parse_simple_sel(s[(sp + 1)..s.len])
+        add_spec(&out, out.ancestor)
+        add_spec(&out, out.target)
+    } else {
+        out.target = parse_simple_sel(s)
+        add_spec(&out, out.target)
+    }
+    return out
+}
+
+fn resolve_token(sheet: *StyleSheet, raw: str, depth: i64) -> ?str {
+    let s = strings.trim(raw)
+    if s.len >= 6 && s[0] == 'v' && s[1] == 'a' && s[2] == 'r' && s[3] == '(' && s[s.len - 1] == ')' {
+        if depth > 8 { return null } // token cycle!
+        let name = strings.trim(s[4..(s.len - 1)])
+        loop i in 0..sheet.tokens.len {
+            if strings.eq(sheet.tokens.ptr[i].name, name) {
+                return resolve_token(sheet, sheet.tokens.ptr[i].val, depth + 1)
+            }
+        }
+        return null
+    }
+    return s
+}
+
+/// Parses and compiles a CSS-like stylesheet from UTF-8 bytes. Validates unknown properties and token cycles.
+up fn parse(css_src: str, alloc: mem.Allocator) -> StyleSheet ! StyleError {
+    var sheet = StyleSheet.new(alloc)
+    sheet.src.reserve(css_src.len)
+    loop i in 0..css_src.len { sheet.src.push(css_src[i]) }
+    let src = sheet.src.ptr[0..sheet.src.len] as str
+
+    var pos: i64 = 0
+    var line: i64 = 1
+    var col: i64 = 1
+    var order: i64 = 0
+
+    loop pos < src.len {
+        // Skip whitespace and /* ... */ comments
+        loop pos < src.len {
+            let b = src[pos]
+            if b == '\n' { line += 1; col = 1; pos += 1 } else if b == ' ' || b == '\t' || b == '\r' { col += 1; pos += 1 } else if b == '/' && pos + 1 < src.len && src[pos + 1] == '*' {
+                pos += 2; col += 2
+                loop pos + 1 < src.len && !(src[pos] == '*' && src[pos + 1] == '/') {
+                    if src[pos] == '\n' { line += 1; col = 1 } else { col += 1 }
+                    pos += 1
+                }
+                if pos + 1 < src.len { pos += 2; col += 2 }
+            } else { break }
+        }
+        if pos >= src.len { break }
+
+        let sel_start = pos
+        let sel_line = line
+        let sel_col = col
+        loop pos < src.len && src[pos] != '{' {
+            if src[pos] == '\n' { line += 1; col = 1 } else { col += 1 }
+            pos += 1
+        }
+        if pos >= src.len {
+            sheet.free()
+            return err(StyleError { line: sel_line, col: sel_col, reason: "expected '{' after selector" })
+        }
+        let sel_raw = strings.trim(src[sel_start..pos])
+        pos += 1; col += 1 // consume '{'
+
+        let body_start = pos
+        loop pos < src.len && src[pos] != '}' {
+            if src[pos] == '\n' { line += 1; col = 1 } else { col += 1 }
+            pos += 1
+        }
+        if pos >= src.len {
+            sheet.free()
+            return err(StyleError { line: sel_line, col: sel_col, reason: "unterminated rule block (missing '}')" })
+        }
+        let body = src[body_start..pos]
+        pos += 1; col += 1 // consume '}'
+
+        let is_root = strings.eq(sel_raw, ":root")
+        let first_decl = sheet.decls.len
+        var decl_count: i64 = 0
+
+        // Parse declarations separated by ';'
+        var bi: i64 = 0
+        loop bi < body.len {
+            let ds = bi
+            loop bi < body.len && body[bi] != ';' { bi += 1 }
+            let item = strings.trim(body[ds..bi])
+            if bi < body.len { bi += 1 }
+            if item.len == 0 { continue }
+            var colon: i64 = -1
+            loop k in 0..item.len { if item[k] == ':' { colon = k; break } }
+            if colon <= 0 {
+                sheet.free()
+                return err(StyleError { line: sel_line, col: sel_col, reason: "malformed declaration (expected 'prop: value')" })
+            }
+            let prop = strings.trim(item[0..colon])
+            let val = strings.trim(item[(colon + 1)..item.len])
+            if is_root {
+                if prop.len < 3 || prop[0] != '-' || prop[1] != '-' {
+                    sheet.free()
+                    return err(StyleError { line: sel_line, col: sel_col, reason: ":root tokens must start with '--'" })
+                }
+                sheet.tokens.push(TokenDef { name: prop, val: val })
+            } else {
+                if !is_known_prop(prop) {
+                    sheet.free()
+                    return err(StyleError { line: sel_line, col: sel_col, reason: "unknown CSS property" })
+                }
+                sheet.decls.push(Decl { prop: prop, val: val })
+                decl_count += 1
+            }
+        }
+
+        if !is_root && decl_count > 0 {
+            // Split comma-separated selectors
+            var si: i64 = 0
+            loop si < sel_raw.len {
+                let s0 = si
+                loop si < sel_raw.len && sel_raw[si] != ',' { si += 1 }
+                let one = strings.trim(sel_raw[s0..si])
+                if si < sel_raw.len { si += 1 }
+                if one.len > 0 {
+                    sheet.rules.push(Rule {
+                        sel: parse_selector(one),
+                        first_decl: first_decl,
+                        decl_count: decl_count,
+                        order: order,
+                    })
+                    order += 1
+                }
+            }
+        }
+    }
+
+    // Validate all tokens resolve without cycles
+    loop i in 0..sheet.tokens.len {
+        let r = resolve_token(&sheet, sheet.tokens.ptr[i].val, 0)
+        if r == null {
+            sheet.free()
+            return err(StyleError { line: 1, col: 1, reason: "cyclic or unresolved token reference" })
+        }
+    }
+    return ok(sheet)
+}
+
+/// Element query descriptor passed to `StyleSheet.resolve`.
+up type NodeQuery = {
+    elem: str = "",
+    class_name: str = "",
+    id_name: str = "",
+    states: u8 = 0,
+    parent_elem: str = "",
+    parent_class: str = "",
+    parent_id: str = "",
+    parent_states: u8 = 0,
+}
+
+fn class_list_contains(cls_list: str, target: str) -> bool {
+    if target.len == 0 { return true }
+    var i: i64 = 0
+    loop i < cls_list.len {
+        loop i < cls_list.len && (cls_list[i] == ' ' || cls_list[i] == '\t') { i += 1 }
+        let start = i
+        loop i < cls_list.len && cls_list[i] != ' ' && cls_list[i] != '\t' { i += 1 }
+        if i > start && strings.eq(cls_list[start..i], target) { return true }
+    }
+    return false
+}
+
+fn matches_simple(ss: SimpleSel, elem: str, cls: str, id: str, st: u8) -> bool {
+    if ss.elem.len > 0 && !strings.eq(ss.elem, "*") && !strings.eq(ss.elem, elem) { return false }
+    if ss.class_name.len > 0 && !class_list_contains(cls, ss.class_name) { return false }
+    if ss.id_name.len > 0 && !strings.eq(ss.id_name, id) { return false }
+    if (st & ss.states) != ss.states { return false }
+    return true
+}
+
+fn rule_higher_prio(a: *Rule, b: *Rule) -> bool {
+    if a.sel.spec_id != b.sel.spec_id { return a.sel.spec_id > b.sel.spec_id }
+    if a.sel.spec_cls != b.sel.spec_cls { return a.sel.spec_cls > b.sel.spec_cls }
+    if a.sel.spec_elem != b.sel.spec_elem { return a.sel.spec_elem > b.sel.spec_elem }
+    return a.order > b.order
+}
+
+fn apply_decl(sheet: *StyleSheet, out: *ResolvedStyle, prop: str, raw_val: str) {
+    let val_opt = resolve_token(sheet, raw_val, 0)
+    if val_opt == null { return }
+    let val = val_opt
+
+    if strings.eq(prop, "display") {
+        if strings.eq(val, "none") { out.layout.visibility = lo.Visibility.Collapsed } else if strings.eq(val, "grid") { out.layout.display = lo.Display.Grid } else if strings.eq(val, "overlay") { out.layout.display = lo.Display.Overlay } else if strings.eq(val, "flex") {
+            if out.layout.display == lo.Display.Overlay { out.layout.display = lo.Display.Row }
+        }
+    } else if strings.eq(prop, "flex-direction") {
+        if strings.eq(val, "column") { out.layout.display = lo.Display.Column } else if strings.eq(val, "row-reverse") { out.layout.display = lo.Display.RowReverse } else if strings.eq(val, "column-reverse") { out.layout.display = lo.Display.ColumnReverse } else { out.layout.display = lo.Display.Row }
+    } else if strings.eq(prop, "gap") {
+        let v = parse_num(val); if v != null { out.layout.row_gap = v; out.layout.col_gap = v }
+    } else if strings.eq(prop, "row-gap") {
+        let v = parse_num(val); if v != null { out.layout.row_gap = v }
+    } else if strings.eq(prop, "col-gap") {
+        let v = parse_num(val); if v != null { out.layout.col_gap = v }
+    } else if strings.eq(prop, "padding") {
+        let v = parse_num(val); if v != null { out.layout.padding = lo.edges_all(v) }
+    } else if strings.eq(prop, "margin") {
+        let v = parse_num(val); if v != null { out.layout.margin = lo.edges_all(v) }
+    } else if strings.eq(prop, "width") {
+        let sz = parse_size_spec(val); if sz != null { out.layout.width = sz }
+    } else if strings.eq(prop, "height") {
+        let sz = parse_size_spec(val); if sz != null { out.layout.height = sz }
+    } else if strings.eq(prop, "min-width") {
+        let v = parse_num(val); if v != null { out.layout.min_width = v }
+    } else if strings.eq(prop, "max-width") {
+        let v = parse_num(val); if v != null { out.layout.max_width = v }
+    } else if strings.eq(prop, "min-height") {
+        let v = parse_num(val); if v != null { out.layout.min_height = v }
+    } else if strings.eq(prop, "max-height") {
+        let v = parse_num(val); if v != null { out.layout.max_height = v }
+    } else if strings.eq(prop, "flex-grow") {
+        let v = parse_num(val); if v != null { out.layout.flex_grow = v }
+    } else if strings.eq(prop, "flex-shrink") {
+        let v = parse_num(val); if v != null { out.layout.flex_shrink = v }
+    } else if strings.eq(prop, "align-items") {
+        if strings.eq(val, "center") { out.layout.align_items = lo.Align.Center } else if strings.eq(val, "end") { out.layout.align_items = lo.Align.End } else if strings.eq(val, "start") { out.layout.align_items = lo.Align.Start } else if strings.eq(val, "baseline") { out.layout.align_items = lo.Align.Baseline } else { out.layout.align_items = lo.Align.Stretch }
+    } else if strings.eq(prop, "justify-content") {
+        if strings.eq(val, "center") { out.layout.justify_content = lo.Justify.Center } else if strings.eq(val, "end") { out.layout.justify_content = lo.Justify.End } else if strings.eq(val, "space-between") { out.layout.justify_content = lo.Justify.SpaceBetween } else { out.layout.justify_content = lo.Justify.Start }
+    } else if strings.eq(prop, "color") {
+        let c = parse_hex_color(val); if c != null { out.text.color = c }
+    } else if strings.eq(prop, "font-size") {
+        let v = parse_num(val); if v != null && v > 0.0 { out.text.font_size = v }
+    } else if strings.eq(prop, "font-weight") {
+        let v = parse_num(val); if v != null { out.text.font_weight = v as i32 }
+    } else if strings.eq(prop, "opacity") {
+        let v = parse_num(val); if v != null { out.opacity = math.clamp_f64(v, 0.0, 1.0) }
+    } else if strings.eq(prop, "visibility") {
+        if strings.eq(val, "hidden") { out.layout.visibility = lo.Visibility.Hidden } else if strings.eq(val, "collapsed") { out.layout.visibility = lo.Visibility.Collapsed } else { out.layout.visibility = lo.Visibility.Visible }
+    } else if strings.eq(prop, "overflow") {
+        if strings.eq(val, "clip") { out.layout.overflow = lo.Overflow.Clip } else if strings.eq(val, "scroll") { out.layout.overflow = lo.Overflow.Scroll } else { out.layout.overflow = lo.Overflow.Visible }
+    } else if strings.eq(prop, "background") {
+        if val.len > 0 && val[0] == '#' {
+            let c = parse_hex_color(val)
+            if c != null { out.bg = Background { kind: BgKind.Solid, color: c } }
+        } else if val.len > 12 && strings.starts_with(val, "nine-slice(") && val[val.len - 1] == ')' {
+            let inner = val[11..(val.len - 1)]
+            var comma: i64 = -1
+            loop k in 0..inner.len { if inner[k] == ',' { comma = k; break } }
+            if comma > 0 {
+                let res_name = strings.trim(inner[0..comma])
+                let bv = parse_num(inner[(comma + 1)..inner.len])
+                let b = if bv != null { bv as i32 } else { 0 as i32 }
+                out.bg = Background { kind: BgKind.NineSlice, color: draw.color(0xFFFFFF, 255), resource: res_name, border: b }
+            }
+        } else if val.len > 7 && strings.starts_with(val, "image(") && val[val.len - 1] == ')' {
+            out.bg = Background { kind: BgKind.Image, color: draw.color(0xFFFFFF, 255), resource: strings.trim(val[6..(val.len - 1)]) }
+        }
+    }
+}
+
+/// Resolves all matching rules for `q` sorted by specificity + source order, starting from `inherited`.
+/// Uses a 64-entry stack buffer for zero-allocation resolution in the common case.
+up fn StyleSheet.resolve(sheet: *StyleSheet, q: NodeQuery, inherited: InheritedText) -> ResolvedStyle {
+    var out = ResolvedStyle { text: inherited }
+    var stack_buf = [0 as i64; 64]
+    var count: i64 = 0
+
+    loop i in 0..sheet.rules.len {
+        let r = &sheet.rules.ptr[i]
+        if !matches_simple(r.sel.target, q.elem, q.class_name, q.id_name, q.states) { continue }
+        if r.sel.has_ancestor {
+            if !matches_simple(r.sel.ancestor, q.parent_elem, q.parent_class, q.parent_id, q.parent_states) { continue }
+        }
+        if count < 64 {
+            stack_buf[count] = i
+            count += 1
+        }
+    }
+
+    // Insertion sort matched rules by ascending (specificity, order)
+    loop i in 1..count {
+        let key = stack_buf[i]
+        var j = i - 1
+        loop j >= 0 && rule_higher_prio(&sheet.rules.ptr[stack_buf[j]], &sheet.rules.ptr[key]) {
+            stack_buf[j + 1] = stack_buf[j]
+            j -= 1
+        }
+        stack_buf[j + 1] = key
+    }
+
+    loop i in 0..count {
+        let r = &sheet.rules.ptr[stack_buf[i]]
+        loop k in 0..r.decl_count {
+            let d = &sheet.decls.ptr[r.first_decl + k]
+            apply_decl(sheet, &out, d.prop, d.val)
+        }
+    }
+    return out
+}

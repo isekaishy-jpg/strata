@@ -1,0 +1,763 @@
+//! A balanced rope for editing large text: inserting, deleting and finding lines take time
+//! that grows with the logarithm of the text's length, not with the length itself.
+//!
+//! The text is held in pieces of at most `CHUNK` bytes, kept in order in an AVL tree. Each
+//! node knows how many bytes and line breaks its subtree holds, so a byte offset or a line
+//! number leads straight down to its piece. Offsets count bytes; a line ends at `\n` (a `\r`
+//! before it stays in the line). The pieces live in one `Vec` from the allocator the rope is
+//! made with, and removed pieces are reused.
+
+use std.mem
+use std.vec
+test use std.env
+test use std.testing
+
+/// The most bytes a piece holds.
+let CHUNK: i64 = 1024
+/// A piece left smaller than this by a delete joins its neighbour when they fit in one.
+let MERGE: i64 = 256
+/// The deepest the tree can be: an AVL tree of 2^40 pieces is less than 60 levels deep.
+let MAX_DEPTH: i64 = 64
+
+type Piece = {
+    data: [CHUNK]u8,
+    len: i64,
+    breaks: i64,
+    // This piece and everything below it.
+    total: i64,
+    total_breaks: i64,
+    height: i64,
+    left: i64,
+    right: i64,
+}
+
+/// Text in a balanced tree of pieces.
+up type Rope = {
+    pieces: vec.Vec[Piece],
+    free_pieces: vec.Vec[i64],
+    root: i64,
+    // `--debug` builds only: the changes that ended views.
+    changes: u32,
+    // The way down to the piece the last lookup found, for updating the counts above it.
+    path: [MAX_DEPTH]i64,
+    depth: i64,
+}
+
+fn count_breaks(p: *u8, n: i64) -> i64 {
+    var count: i64 = 0
+    loop i in 0..n {
+        if p[i] == '\n' { count += 1 }
+    }
+    return count
+}
+
+/// An empty rope whose pieces come from `alloc`. It allocates nothing until it holds text.
+up fn Rope.new(alloc: mem.Allocator) -> Rope {
+    return Rope {
+        pieces: vec.Vec.new[Piece](alloc),
+        free_pieces: vec.Vec.new[i64](alloc),
+        root: -1,
+        changes: 0,
+        path: [0; MAX_DEPTH],
+        depth: 0,
+    }
+}
+
+/// Give back the rope's memory. The rope is empty afterwards and may be used again.
+up fn Rope.free(self: *Rope) {
+    self.pieces.free()
+    self.free_pieces.free()
+    self.root = -1
+    if debug_build() { self.changes +%= 1 }
+}
+
+fn Rope.total_of(self: *Rope, n: i64) -> i64 {
+    return if n < 0 { 0 } else { self.pieces.ptr[n].total }
+}
+
+fn Rope.breaks_of(self: *Rope, n: i64) -> i64 {
+    return if n < 0 { 0 } else { self.pieces.ptr[n].total_breaks }
+}
+
+fn Rope.height_of(self: *Rope, n: i64) -> i64 {
+    return if n < 0 { 0 } else { self.pieces.ptr[n].height }
+}
+
+/// The number of bytes.
+up fn Rope.len(self: *Rope) -> i64 {
+    return self.total_of(self.root)
+}
+
+up fn Rope.is_empty(self: *Rope) -> bool {
+    return self.root < 0
+}
+
+/// The number of lines: one more than the number of line breaks, so empty text has one line.
+up fn Rope.line_count(self: *Rope) -> i64 {
+    return self.breaks_of(self.root) + 1
+}
+
+// Recompute a node's counts and height from its own piece and its children.
+fn Rope.fix(self: *Rope, n: i64) {
+    let l = self.pieces.ptr[n].left
+    let r = self.pieces.ptr[n].right
+    let total = self.total_of(l) + self.pieces.ptr[n].len + self.total_of(r)
+    let breaks = self.breaks_of(l) + self.pieces.ptr[n].breaks + self.breaks_of(r)
+    let hl = self.height_of(l)
+    let hr = self.height_of(r)
+    let p = &self.pieces.ptr[n]
+    p.total = total
+    p.total_breaks = breaks
+    p.height = 1 + (if hl > hr { hl } else { hr })
+}
+
+fn Rope.rotate_right(self: *Rope, n: i64) -> i64 {
+    let l = self.pieces.ptr[n].left
+    self.pieces.ptr[n].left = self.pieces.ptr[l].right
+    self.pieces.ptr[l].right = n
+    self.fix(n)
+    self.fix(l)
+    return l
+}
+
+fn Rope.rotate_left(self: *Rope, n: i64) -> i64 {
+    let r = self.pieces.ptr[n].right
+    self.pieces.ptr[n].right = self.pieces.ptr[r].left
+    self.pieces.ptr[r].left = n
+    self.fix(n)
+    self.fix(r)
+    return r
+}
+
+// Fix `n` and restore the AVL balance under it; returns the subtree's new top.
+fn Rope.balance(self: *Rope, n: i64) -> i64 {
+    self.fix(n)
+    let l = self.pieces.ptr[n].left
+    let r = self.pieces.ptr[n].right
+    let lean = self.height_of(l) - self.height_of(r)
+    if lean > 1 {
+        if self.height_of(self.pieces.ptr[l].left) < self.height_of(self.pieces.ptr[l].right) {
+            self.pieces.ptr[n].left = self.rotate_left(l)
+        }
+        return self.rotate_right(n)
+    }
+    if lean < -1 {
+        if self.height_of(self.pieces.ptr[r].right) < self.height_of(self.pieces.ptr[r].left) {
+            self.pieces.ptr[n].right = self.rotate_right(r)
+        }
+        return self.rotate_left(n)
+    }
+    return n
+}
+
+// A new piece holding `n` bytes from `src`, not yet in the tree. Adding a piece may move
+// every piece, so `src` must not point into the rope.
+fn Rope.new_piece(self: *Rope, src: *u8, n: i64) -> i64 {
+    var idx: i64 = 0
+    let reused = self.free_pieces.pop()
+    if reused != null {
+        idx = reused
+    } else {
+        idx = self.pieces.len
+        self.pieces.push(Piece {
+            data: [0; CHUNK], len: 0, breaks: 0, total: 0, total_breaks: 0, height: 1, left: -1, right: -1,
+        })
+    }
+    let p = &self.pieces.ptr[idx]
+    mem.copy_bytes(&p.data[0], src, n)
+    p.len = n
+    p.breaks = count_breaks(src, n)
+    p.left = -1
+    p.right = -1
+    self.fix(idx)
+    return idx
+}
+
+// Put piece `q` into the subtree `n` so that it starts at byte `at` of the subtree, which must
+// be a boundary between pieces.
+fn Rope.insert_piece(self: *Rope, n: i64, at: i64, q: i64) -> i64 {
+    if n < 0 {
+        return q
+    }
+    let lt = self.total_of(self.pieces.ptr[n].left)
+    if at <= lt {
+        let l = self.insert_piece(self.pieces.ptr[n].left, at, q)
+        self.pieces.ptr[n].left = l
+    } else {
+        let rest = at - lt - self.pieces.ptr[n].len
+        assert(rest >= 0)
+        let r = self.insert_piece(self.pieces.ptr[n].right, rest, q)
+        self.pieces.ptr[n].right = r
+    }
+    return self.balance(n)
+}
+
+// Take the first piece out of the subtree `n`: (the subtree's new top, the piece).
+fn Rope.take_first(self: *Rope, n: i64) -> (i64, i64) {
+    let l = self.pieces.ptr[n].left
+    if l < 0 {
+        return (self.pieces.ptr[n].right, n)
+    }
+    let (rest, first) = self.take_first(l)
+    self.pieces.ptr[n].left = rest
+    return (self.balance(n), first)
+}
+
+// Remove the piece that starts at byte `at` of the subtree `n`; its slot is kept for reuse.
+fn Rope.remove_piece(self: *Rope, n: i64, at: i64) -> i64 {
+    let lt = self.total_of(self.pieces.ptr[n].left)
+    if at < lt {
+        let l = self.remove_piece(self.pieces.ptr[n].left, at)
+        self.pieces.ptr[n].left = l
+        return self.balance(n)
+    }
+    if at > lt {
+        let r = self.remove_piece(self.pieces.ptr[n].right, at - lt - self.pieces.ptr[n].len)
+        self.pieces.ptr[n].right = r
+        return self.balance(n)
+    }
+    let l = self.pieces.ptr[n].left
+    let r = self.pieces.ptr[n].right
+    self.free_pieces.push(n)
+    if l < 0 { return r }
+    if r < 0 { return l }
+    let (rest, first) = self.take_first(r)
+    self.pieces.ptr[first].left = l
+    self.pieces.ptr[first].right = rest
+    return self.balance(first)
+}
+
+// The piece holding byte `at` and the offset in it, remembering the way down. With `ending`,
+// a byte offset between two pieces finds the one that ends there; otherwise the one that
+// starts there. Null when there is no such piece.
+fn Rope.locate(self: *Rope, at: i64, ending: bool) -> ?(i64, i64) {
+    var n = self.root
+    var base: i64 = 0
+    self.depth = 0
+    loop n >= 0 {
+        assert(self.depth < MAX_DEPTH)
+        self.path[self.depth] = n
+        self.depth += 1
+        let start = base + self.total_of(self.pieces.ptr[n].left)
+        let end = start + self.pieces.ptr[n].len
+        let before = if ending { at <= start } else { at < start }
+        if before {
+            n = self.pieces.ptr[n].left
+        } else if (ending && at <= end) || (!ending && at < end) {
+            return (n, at - start)
+        } else {
+            base = end
+            n = self.pieces.ptr[n].right
+        }
+    }
+    return null
+}
+
+// `locate` for an offset the rope is known to hold.
+fn Rope.piece_at(self: *Rope, at: i64, ending: bool) -> (i64, i64) {
+    let found = self.locate(at, ending)
+    if found == null { unreachable() }
+    return found
+}
+
+// Update the counts on the way down the last lookup took, after its piece changed size.
+fn Rope.fix_path(self: *Rope) {
+    var i = self.depth - 1
+    loop i >= 0 {
+        self.fix(self.path[i])
+        i -= 1
+    }
+}
+
+// Split piece `p` at `off` (byte `at` of the text) so that `at` is a boundary; then, when `s`
+// fits in what is left of `p`, put it there. True when `s` went in.
+fn Rope.split_and_fill(self: *Rope, p: i64, off: i64, at: i64, s: str) -> bool {
+    let tail = self.pieces.ptr[p].len - off
+    let q = self.new_piece(s.ptr, 0)
+    let src = &self.pieces.ptr[p]
+    let dst = &self.pieces.ptr[q]
+    mem.copy_bytes(&dst.data[0], &src.data[off], tail)
+    dst.len = tail
+    dst.breaks = count_breaks(&dst.data[0], tail)
+    src.len = off
+    src.breaks -= dst.breaks
+    self.fix(q)
+    // The lookup's path still leads to `p`: nothing has moved in the tree yet.
+    self.fix_path()
+    self.root = self.insert_piece(self.root, at, q)
+    // The piece now ends at `at` with room to spare: a short insert goes there.
+    if off + s.len <= CHUNK {
+        let (p2, end) = self.piece_at(at, true)
+        assert(p2 == p && end == off)
+        let piece = &self.pieces.ptr[p]
+        mem.copy_bytes(&piece.data[off], s.ptr, s.len)
+        piece.len += s.len
+        piece.breaks += count_breaks(s.ptr, s.len)
+        self.fix_path()
+        return true
+    }
+    return false
+}
+
+/// Insert `s` at byte `at`, from 0 to `len()`. Ends the rope's views.
+up fn Rope.insert(self: *Rope, at: i64, s: str) {
+    assert(at >= 0 && at <= self.len())
+    if s.len == 0 {
+        return
+    }
+    if debug_build() { self.changes +%= 1 }
+    // Into the piece that ends at `at` (or holds it), when it has room: typing stays in one piece.
+    // Empty, the rope has no piece to find.
+    let found = if at == 0 { self.locate(0, false) } else { self.locate(at, true) }
+    if found != null {
+        let (p, off) = found
+        if self.pieces.ptr[p].len + s.len <= CHUNK {
+            let piece = &self.pieces.ptr[p]
+            if off < piece.len {
+                mem.move_bytes(&piece.data[off + s.len], &piece.data[off], piece.len - off)
+            }
+            mem.copy_bytes(&piece.data[off], s.ptr, s.len)
+            piece.len += s.len
+            piece.breaks += count_breaks(s.ptr, s.len)
+            self.fix_path()
+            return
+        }
+        // Otherwise split that piece at `at`, so that `at` is a boundary, and add `s` as new
+        // pieces.
+        if off > 0 && off < self.pieces.ptr[p].len {
+            if self.split_and_fill(p, off, at, s) { return }
+        }
+    }
+    var done: i64 = 0
+    loop done < s.len {
+        let n = if s.len - done < CHUNK { s.len - done } else { CHUNK }
+        let q = self.new_piece(&s.ptr[done], n)
+        self.root = self.insert_piece(self.root, at + done, q)
+        done += n
+    }
+}
+
+// Join the pieces either side of byte `at` when one is small and both fit in one piece, so
+// that many small deletes do not leave the text in many small pieces.
+fn Rope.join_at(self: *Rope, at: i64) {
+    if at <= 0 || at >= self.len() {
+        return
+    }
+    let (a, _) = self.piece_at(at, true)
+    let (b, b_off) = self.piece_at(at, false)
+    if a == b || b_off != 0 {
+        return
+    }
+    let a_len = self.pieces.ptr[a].len
+    let b_len = self.pieces.ptr[b].len
+    if a_len + b_len > CHUNK || (a_len >= MERGE && b_len >= MERGE) {
+        return
+    }
+    // Take `b` out of the tree (its slot, and so its bytes, stay as they are until a piece is
+    // added), then append its bytes to `a`, found again with the tree as it now is.
+    self.root = self.remove_piece(self.root, at)
+    let (a2, end) = self.piece_at(at, true)
+    assert(a2 == a && end == a_len)
+    let dst = &self.pieces.ptr[a]
+    let src = &self.pieces.ptr[b]
+    mem.copy_bytes(&dst.data[a_len], &src.data[0], b_len)
+    dst.len += b_len
+    dst.breaks += src.breaks
+    self.fix_path()
+}
+
+/// A rope holding a copy of `s`.
+up fn Rope.from_str(alloc: mem.Allocator, s: str) -> Rope {
+    var r = Rope.new(alloc)
+    r.insert(0, s)
+    return r
+}
+
+/// Remove the bytes from `start` to `end` (not including `end`). Ends the rope's views.
+up fn Rope.delete(self: *Rope, start: i64, end: i64) {
+    assert(start >= 0 && start <= end && end <= self.len())
+    if start == end {
+        return
+    }
+    if debug_build() { self.changes +%= 1 }
+    var left = end - start
+    loop left > 0 {
+        let (p, off) = self.piece_at(start, false)
+        let piece_len = self.pieces.ptr[p].len
+        let n = if piece_len - off < left { piece_len - off } else { left }
+        if n == piece_len {
+            self.root = self.remove_piece(self.root, start)
+        } else {
+            let piece = &self.pieces.ptr[p]
+            piece.breaks -= count_breaks(&piece.data[off], n)
+            if off + n < piece.len {
+                mem.move_bytes(&piece.data[off], &piece.data[off + n], piece.len - off - n)
+            }
+            piece.len -= n
+            self.fix_path()
+        }
+        left -= n
+    }
+    self.join_at(start)
+}
+
+/// The byte at `i`, or `null` past the end.
+up fn Rope.get(self: *Rope, i: i64) -> ?u8 {
+    if i < 0 || i >= self.len() {
+        return null
+    }
+    let (p, off) = self.piece_at(i, false)
+    return self.pieces.ptr[p].data[off]
+}
+
+/// The line holding byte `at`, counted from 0: the number of line breaks before it.
+up fn Rope.line_of(self: *Rope, at: i64) -> i64 {
+    assert(at >= 0 && at <= self.len())
+    var n = self.root
+    var base: i64 = 0
+    var count: i64 = 0
+    loop n >= 0 {
+        let l = self.pieces.ptr[n].left
+        let start = base + self.total_of(l)
+        if at <= start {
+            n = l
+            continue
+        }
+        count += self.breaks_of(l)
+        let piece = &self.pieces.ptr[n]
+        if at <= start + piece.len {
+            return count + count_breaks(&piece.data[0], at - start)
+        }
+        count += piece.breaks
+        base = start + piece.len
+        n = piece.right
+    }
+    return count
+}
+
+/// The byte where line `line` starts (counted from 0), or `null` when there is no such line.
+up fn Rope.line_start(self: *Rope, line: i64) -> ?i64 {
+    if line < 0 || line >= self.line_count() {
+        return null
+    }
+    if line == 0 {
+        return 0
+    }
+    // The byte after the `line`-th line break.
+    var want = line
+    var n = self.root
+    var base: i64 = 0
+    loop n >= 0 {
+        let l = self.pieces.ptr[n].left
+        let left_breaks = self.breaks_of(l)
+        if want <= left_breaks {
+            n = l
+            continue
+        }
+        want -= left_breaks
+        let start = base + self.total_of(l)
+        let piece = &self.pieces.ptr[n]
+        if want <= piece.breaks {
+            loop i in 0..piece.len {
+                if piece.data[i] == '\n' {
+                    want -= 1
+                    if want == 0 { return start + i + 1 }
+                }
+            }
+        }
+        want -= piece.breaks
+        base = start + piece.len
+        n = piece.right
+    }
+    unreachable()
+}
+
+/// The text from one offset to another as views of the rope's pieces: `r.chunks(start, end)`.
+up type Chunks = {
+    rope: *Rope,
+    at: i64,
+    end: i64,
+    changes: u32,
+}
+
+/// The next stretch of text, or `null` at the end. Each is a view into the rope, good until
+/// the rope next changes.
+up fn Chunks.next(self: *Chunks) -> ?str {
+    if debug_build() && self.changes != self.rope.changes {
+        panic("a Rope changed while it was being walked")
+    }
+    if self.at >= self.end {
+        return null
+    }
+    let (p, off) = self.rope.piece_at(self.at, false)
+    let piece = &self.rope.pieces.ptr[p]
+    let n = if piece.len - off < self.end - self.at { piece.len - off } else { self.end - self.at }
+    self.at += n
+    let bytes = &piece.data[0]
+    return bytes[off..(off + n)]
+}
+
+/// Walk the text from `start` to `end` a piece at a time, copying nothing. Inserting or
+/// deleting ends the walk; `--debug` builds stop the program if it goes on.
+up fn Rope.chunks(self: *Rope, start: i64, end: i64) -> Chunks {
+    assert(start >= 0 && start <= end && end <= self.len())
+    return Chunks { rope: self, at: start, end: end, changes: self.changes }
+}
+
+/// The text from `start` to `end` as one string in memory from `alloc`.
+up fn Rope.copy(self: *Rope, start: i64, end: i64, alloc: mem.Allocator) -> str {
+    assert(start >= 0 && start <= end && end <= self.len())
+    let out = mem.alloc_bytes(alloc, end - start)
+    var at: i64 = 0
+    loop part in self.chunks(start, end) {
+        mem.copy_bytes(&out[at], part.ptr, part.len)
+        at += part.len
+    }
+    return out[0..at]
+}
+
+/// All the text as one string in memory from `alloc`.
+up fn Rope.to_str(self: *Rope, alloc: mem.Allocator) -> str {
+    return self.copy(0, self.len(), alloc)
+}
+
+/// How many pieces hold the text: for measuring how well the pieces stay full.
+up fn Rope.piece_count(self: *Rope) -> i64 {
+    return self.pieces.len - self.free_pieces.len
+}
+
+// The tree's own promises, for the tests: every piece holds 1 to CHUNK bytes, each node's
+// counts are its subtree's, and no node's subtrees differ in height by more than one.
+// Returns the subtree's height.
+fn Rope.check_node(self: *Rope, n: i64) -> i64 {
+    if n < 0 {
+        return 0
+    }
+    let p = &self.pieces.ptr[n]
+    assert(p.len >= 1 && p.len <= CHUNK)
+    assert(p.breaks == count_breaks(&p.data[0], p.len))
+    let hl = self.check_node(p.left)
+    let hr = self.check_node(p.right)
+    assert(hl - hr <= 1 && hr - hl <= 1)
+    assert(p.total == self.total_of(p.left) + p.len + self.total_of(p.right))
+    assert(p.total_breaks == self.breaks_of(p.left) + p.breaks + self.breaks_of(p.right))
+    let h = 1 + (if hl > hr { hl } else { hr })
+    assert(p.height == h)
+    return h
+}
+
+// A small generator for the tests, so the module needs no other import for them.
+fn lcg(state: *u64, bound: i64) -> i64 {
+    state.* = state.* *% 6364136223846793005 +% 1442695040888963407
+    return ((state.* >> 33) % (bound as u64)) as i64
+}
+
+test "a rope agrees with a plain string through random edits" {
+    var r = Rope.new(&testing.alloc)
+    defer r.free()
+    var model = vec.Vec.new[u8](&testing.alloc)
+    defer model.free()
+    var scratch = mem.Arena.pages(65536)
+    defer scratch.destroy()
+    var seed: u64 = 12345
+    var text: [3000]u8 = [0; 3000]
+    loop step in 0..4000 {
+        let len = model.len
+        if lcg(&seed, 3) != 0 || len == 0 {
+            // Mostly short inserts, sometimes longer than a piece.
+            let n = if lcg(&seed, 20) == 0 { 1 + lcg(&seed, 3000) } else { 1 + lcg(&seed, 12) }
+            loop i in 0..n {
+                text[i] = if lcg(&seed, 8) == 0 { '\n' } else { ('a' as i64 + lcg(&seed, 5)) as u8 }
+            }
+            let at = lcg(&seed, len + 1)
+            let s = (&text[0])[0..n]
+            r.insert(at, s)
+            loop i in 0..n { model.push(0) }
+            if at < len { mem.move_bytes(&model.ptr[at + n], &model.ptr[at], len - at) }
+            mem.copy_bytes(&model.ptr[at], &text[0], n)
+        } else {
+            let start = lcg(&seed, len)
+            let most = if lcg(&seed, 10) == 0 { len - start } else { 40 }
+            let end = start + 1 + lcg(&seed, if most < len - start { most } else { len - start })
+            r.delete(start, end)
+            if end < len { mem.move_bytes(&model.ptr[start], &model.ptr[end], len - end) }
+            model.len = len - (end - start)
+        }
+        assert(r.len() == model.len)
+        if step % 25 != 0 {
+            continue
+        }
+        let _ = r.check_node(r.root)
+        let want = model.ptr[0..model.len]
+        scratch.reset()
+        let got = r.to_str(&scratch)
+        assert(got.len == want.len)
+        loop i in 0..want.len { assert(got[i] == want[i]) }
+        var breaks: i64 = 0
+        loop i in 0..want.len { if want[i] == '\n' { breaks += 1 } }
+        assert(r.line_count() == breaks + 1)
+        // Line lookups both ways, at random places.
+        loop k in 0..8 {
+            let line = lcg(&seed, breaks + 1)
+            var start: i64 = 0
+            var seen: i64 = 0
+            loop start < want.len && seen < line {
+                if want[start] == '\n' { seen += 1 }
+                start += 1
+            }
+            let found = r.line_start(line)
+            if found == null { assert(false) } else { assert(found == start) }
+            let at = lcg(&seed, want.len + 1)
+            var before: i64 = 0
+            loop i in 0..at { if want[i] == '\n' { before += 1 } }
+            assert(r.line_of(at) == before)
+            if want.len > 0 {
+                let i = lcg(&seed, want.len)
+                let b = r.get(i)
+                if b == null { assert(false) } else { assert(b == want[i]) }
+            }
+        }
+        assert(r.line_start(breaks + 1) == null && r.get(want.len) == null)
+        // The views of a range, joined, are that range.
+        let a = lcg(&seed, want.len + 1)
+        let b = a + lcg(&seed, want.len - a + 1)
+        var at = a
+        loop part in r.chunks(a, b) {
+            assert(part.len > 0)
+            loop i in 0..part.len { assert(part[i] == want[at + i]) }
+            at += part.len
+        }
+        assert(at == b)
+    }
+}
+
+test "lines of a large text are found by number" {
+    var model = vec.Vec.new[u8](&testing.alloc)
+    defer model.free()
+    let lines: i64 = 20000
+    var starts = vec.Vec.new[i64](&testing.alloc)
+    defer starts.free()
+    loop i in 0..lines {
+        starts.push(model.len)
+        // Lines of different lengths: 0 to 60 bytes before the break.
+        loop k in 0..((i * 7) % 61) { model.push(('a' as i64 + k % 26) as u8) }
+        model.push('\n')
+    }
+    var r = Rope.from_str(&testing.alloc, model.ptr[0..model.len])
+    defer r.free()
+    let _ = r.check_node(r.root)
+    assert(r.len() == model.len && r.line_count() == lines + 1)
+    loop i in 0..lines {
+        let s = r.line_start(i)
+        if s == null { assert(false) } else { assert(s == starts.ptr[i]) }
+        assert(r.line_of(starts.ptr[i]) == i)
+    }
+    // Delete every other line from the end back, then check what is left.
+    var i = lines - 2
+    loop i >= 0 {
+        r.delete(starts.ptr[i], starts.ptr[i + 1])
+        i -= 2
+    }
+    let _ = r.check_node(r.root)
+    assert(r.line_count() == lines / 2 + 1)
+    var at: i64 = 0
+    loop j in 0..(lines / 2) {
+        let s = r.line_start(j)
+        if s == null { assert(false) } else { assert(s == at) }
+        let original = 2 * j + 1
+        if original + 1 < lines { at += starts.ptr[original + 1] - starts.ptr[original] }
+    }
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "rope edits large text and finds lines" {
+    var r = Rope.from_str(&testing.alloc, "one\ntwo\nthree")
+    defer r.free()
+    r.insert(4, "and a half\n")
+    r.delete(0, 4)
+    r.insert(r.len(), "\nfour")
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    outln(r.to_str(&arena))
+    out_i64(r.line_count()) out(" ")
+    let third = r.line_start(2)
+    assert(third != null)
+    out_i64(third) out(" ")
+    out_i64(r.line_of(r.len())) out(" ")
+    outln(r.copy(third, third + 5, &arena))
+    assert(r.line_start(9) == null && r.get(r.len()) == null)
+
+    // A text of many pieces, walked a piece at a time.
+    var big = Rope.new(&testing.alloc)
+    defer big.free()
+    loop i in 0..5000 { big.insert(big.len(), "0123456789abcdef\n") }
+    var bytes: i64 = 0
+    var parts: i64 = 0
+    loop part in big.chunks(0, big.len()) {
+        bytes += part.len
+        parts += 1
+    }
+    assert(bytes == 85000 && parts >= 80 && big.line_count() == 5001)
+
+    let args = env.args(&arena)
+    if args.len > 1 {
+        loop part in big.chunks(0, 100) {
+            big.insert(0, "x")
+        }
+    }
+    assert(same_text(printed(), "and a half\ntwo\nthree\nfour\n4 15 3 three\n"))
+}

@@ -1,0 +1,96 @@
+// examples/http_server.str — Native Windows multi-threaded HTTP/1.1 server & client demo.
+// Built on std.net (ws2_32.dll), std.sync (Win32 threads), std.fmt (StringBuilder), and std.str.
+
+use std.io
+use std.mem
+use std.net
+use std.sync
+use std.fmt
+use std.str as sutil
+
+type ServerCtx = {
+    listener: net.Socket,
+}
+
+fn build_http_response(status: str, content_type: str, body: str, sb: *fmt.StringBuilder) {
+    sb.clear()
+    sb.push_str("HTTP/1.1 ")
+    sb.push_str(status)
+    sb.push_str("\r\nContent-Type: ")
+    sb.push_str(content_type)
+    sb.push_str("\r\nContent-Length: ")
+    sb.push_i64(body.len)
+    sb.push_str("\r\nConnection: close\r\n\r\n")
+    sb.push_str(body)
+}
+
+fn handle_one_client(conn: net.Socket) {
+    defer conn.close()
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    let buf = mem.alloc_bytes(&arena, 2048)
+    let req = conn.recv(buf, 2048) catch ""
+
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+
+    if sutil.starts_with(req, "GET /api/status ") {
+        build_http_response(
+            "200 OK",
+            "application/json",
+            "{\"status\":\"ok\",\"engine\":\"Strata\"}",
+            &sb,
+        )
+    } else if sutil.starts_with(req, "GET / ") {
+        build_http_response("200 OK", "text/plain", "Hello from Strata HTTP/1.1", &sb)
+    } else {
+        build_http_response("404 Not Found", "text/plain", "not found", &sb)
+    }
+    conn.send(sb.as_str()) catch 0
+}
+
+fn server_thread(arg: *u8) -> u32 {
+    let ctx = arg as *ServerCtx
+    let conn = ctx.listener.accept() catch net.Socket { fd: 0 }
+    if conn.fd != 0 {
+        handle_one_client(conn)
+    }
+    return 0
+}
+
+fn run_demo() -> i64 ! net.NetErr {
+    try net.init()
+    defer net.cleanup()
+
+    let listener = try net.tcp_listen(0)
+    defer listener.close()
+    let port = listener.local_port()
+
+    var ctx = ServerCtx { listener: listener }
+    let srv = sync.spawn(server_thread, (&ctx) as *u8)
+
+    let client = try net.tcp_connect_loopback(port)
+    defer client.close()
+
+    try client.send("GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let rbuf = mem.alloc_bytes(&arena, 2048)
+    let resp = try client.recv(rbuf, 2048)
+
+    srv.join()
+
+    if sutil.starts_with(resp, "HTTP/1.1 200 OK") && sutil.contains(resp, "\"engine\":\"Strata\"") {
+        io.println("HTTP 200 OK: {\"status\":\"ok\",\"engine\":\"Strata\"}")
+    } else {
+        io.println("HTTP unexpected response")
+        return ok(1)
+    }
+    return ok(0)
+}
+
+up fn main() -> i64 {
+    return run_demo() catch 1
+}

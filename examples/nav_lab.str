@@ -1,0 +1,635 @@
+//! Milestone 13 — Strata Navigation Lab (`NavLab.exe`).
+//! Real standalone Win32 app visualizing the Freight Exchange acceptance scene with
+//! isometric/orbit & plan views, cutaway floor filter, live dynamic blockers, shutter & bridge
+//! toggles, multi-agent corridor planning + RVO crowd avoidance, `--headless` deterministic PNG
+//! captures, and `--smoke` real-window verification.
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use kit.nav.plan as np
+use kit.nav.dynamic as nd
+use kit.nav.crowd as nc
+use kit.nav.freight_scene as fxs
+use kit.math.linalg as la
+use kit.media.png
+use kit.pixelbuffer.buffer as pb
+use kit.pixelbuffer.presenter
+use kit.window.run
+use std.env
+use std.fs
+use std.io
+use std.math
+use std.mem
+use std.vec
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn pack_rgb(r: i32, g: i32, b: i32) -> u32 {
+    let cr = if r < 0 { 0 as i32 } else if r > 255 { 255 as i32 } else { r }
+    let cg = if g < 0 { 0 as i32 } else if g > 255 { 255 as i32 } else { g }
+    let cb = if b < 0 { 0 as i32 } else if b > 255 { 255 as i32 } else { b }
+    return ((cr as u32) << 16) | ((cg as u32) << 8) | (cb as u32)
+}
+
+fn fnv1a_pixels(p: pb.Pixels) -> u64 {
+    let d = p.data
+    if d == null { return 0 }
+    var h = nt.fnv1a_init()
+    let n = (p.width as i64) * (p.height as i64)
+    loop i in 0..n { h = (h ^ (d[i] as u64)) *% 1099511628211 }
+    return h
+}
+
+fn save_png(alloc: mem.Allocator, p: pb.Pixels, path: str) -> bool {
+    let d = p.data
+    if d == null { return false }
+    let w = p.width as i64; let h = p.height as i64
+    var rgba = vec.Vec.new[u8](alloc); defer rgba.free()
+    loop y in 0..h {
+        loop x in 0..w {
+            let c = d[y * (p.stride as i64) + x]
+            rgba.push(((c >> 16) & 255) as u8)
+            rgba.push(((c >> 8) & 255) as u8)
+            rgba.push((c & 255) as u8)
+            rgba.push(255)
+        }
+    }
+    let enc = png.encode_rgba(w, h, rgba.ptr[0..rgba.len], alloc) catch { return false }
+    defer alloc.free(enc.ptr, enc.len as u64, 1)
+    fs.write_file(path, enc) catch { return false }
+    return true
+}
+
+// ===========================================================================
+// Camera & 3D Software Projection (Isometric Orbit + Top-Down Plan View)
+// ===========================================================================
+
+type NavCam = {
+    plan_view: bool = false,
+    yaw: f64 = 0.62,
+    pitch: f64 = 0.62,
+    dist: f64 = 24.0,
+    target: la.Vec3 = la.Vec3 { x: 3.5, y: 1.0, z: 3.5 },
+    eye: la.Vec3 = la.Vec3 {},
+    right: la.Vec3 = la.Vec3 {},
+    cam_up: la.Vec3 = la.Vec3 {},
+    fwd: la.Vec3 = la.Vec3 {},
+    focal: f64 = 620.0,
+    cx: f64 = 400.0,
+    cy: f64 = 260.0,
+}
+
+fn NavCam.update(cam: *NavCam, w: i32, h: i32) {
+    let pitch = if cam.plan_view { 1.48 } else { cam.pitch }
+    let yaw = if cam.plan_view { 0.0 } else { cam.yaw }
+    let cp = math.cos(pitch); let sp = math.sin(pitch)
+    let cy = math.cos(yaw); let sy = math.sin(yaw)
+    cam.eye = cam.target.add(la.vec3(sy * cp * cam.dist, sp * cam.dist, cy * cp * cam.dist))
+    cam.fwd = cam.target.sub(cam.eye).normalize()
+    cam.right = cam.fwd.cross(la.vec3(0.0, 1.0, 0.0)).normalize()
+    cam.cam_up = cam.right.cross(cam.fwd).normalize()
+    cam.cx = (w as f64) * 0.5
+    cam.cy = ((h - 36) as f64) * 0.5
+    cam.focal = (h as f64) * 1.15
+}
+
+type Pt2 = { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, vis: bool = false }
+
+fn proj(cam: *NavCam, p: la.Vec3) -> Pt2 {
+    let d = p.sub(cam.eye)
+    let z = d.dot(cam.fwd)
+    if z <= 0.2 { return Pt2 { vis: false } }
+    return Pt2 {
+        x: cam.cx + (d.dot(cam.right) / z) * cam.focal,
+        y: cam.cy - (d.dot(cam.cam_up) / z) * cam.focal,
+        z: z,
+        vis: true,
+    }
+}
+
+fn put_px(pix: pb.Pixels, zbuf: *vec.Vec[f32], x: i32, y: i32, z: f32, col: u32) {
+    let d = pix.data
+    if d == null || x < 0 || y < 0 || x >= pix.width || y >= pix.height { return }
+    let idx = (y as i64) * (pix.width as i64) + (x as i64)
+    if z < zbuf.ptr[idx] {
+        zbuf.ptr[idx] = z
+        d[(y as i64) * (pix.stride as i64) + (x as i64)] = col
+    }
+}
+
+fn draw_line(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *NavCam, a: la.Vec3, b: la.Vec3, col: u32, thick: bool) {
+    let pa = proj(cam, a); let pb_p = proj(cam, b)
+    if !pa.vis || !pb_p.vis { return }
+    let dx = pb_p.x - pa.x; let dy = pb_p.y - pa.y
+    let sf = math.max_f64(math.abs_f64(dx), math.abs_f64(dy))
+    let steps = if sf < 1.0 { 1 as i64 } else if sf > 1600.0 { 1600 as i64 } else { sf as i64 }
+    let inv = 1.0 / (steps as f64)
+    loop i in 0..(steps + 1) {
+        let u = (i as f64) * inv
+        let px = (pa.x + dx * u) as i32
+        let py = (pa.y + dy * u) as i32
+        let pz = (pa.z + (pb_p.z - pa.z) * u - 0.03) as f32
+        put_px(pix, zbuf, px, py, pz, col)
+        if thick {
+            put_px(pix, zbuf, px + 1, py, pz, col)
+            put_px(pix, zbuf, px, py + 1, pz, col)
+        }
+    }
+}
+
+fn draw_tri(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *NavCam, a: la.Vec3, b: la.Vec3, c: la.Vec3, col: u32) {
+    let pa = proj(cam, a); let pb_p = proj(cam, b); let pc = proj(cam, c)
+    if !pa.vis || !pb_p.vis || !pc.vis { return }
+    let min_x = math.max_f64(0.0, math.floor(math.min_f64(pa.x, math.min_f64(pb_p.x, pc.x)))) as i32
+    let max_x = math.min_f64((pix.width - 1) as f64, math.ceil(math.max_f64(pa.x, math.max_f64(pb_p.x, pc.x)))) as i32
+    let min_y = math.max_f64(0.0, math.floor(math.min_f64(pa.y, math.min_f64(pb_p.y, pc.y)))) as i32
+    let max_y = math.min_f64((pix.height - 38) as f64, math.ceil(math.max_f64(pa.y, math.max_f64(pb_p.y, pc.y)))) as i32
+    if min_x > max_x || min_y > max_y { return }
+    let area = (pb_p.x - pa.x) * (pc.y - pa.y) - (pb_p.y - pa.y) * (pc.x - pa.x)
+    if math.abs_f64(area) < 1e-4 { return }
+    let inv = 1.0 / area
+    var y = min_y
+    loop y <= max_y {
+        var x = min_x
+        loop x <= max_x {
+            let px = (x as f64) + 0.5; let py = (y as f64) + 0.5
+            let w0 = ((pb_p.x - px) * (pc.y - py) - (pb_p.y - py) * (pc.x - px)) * inv
+            let w1 = ((pc.x - px) * (pa.y - py) - (pc.y - py) * (pa.x - px)) * inv
+            let w2 = 1.0 - w0 - w1
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let z = (w0 * pa.z + w1 * pb_p.z + w2 * pc.z) as f32
+                put_px(pix, zbuf, x, y, z, col)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn fill_rect(pix: pb.Pixels, x0: i32, y0: i32, w: i32, h: i32, col: u32) {
+    let d = pix.data
+    if d == null { return }
+    let sx = if x0 < 0 { 0 as i32 } else { x0 }
+    let sy = if y0 < 0 { 0 as i32 } else { y0 }
+    let ex = if x0 + w > pix.width { pix.width } else { x0 + w }
+    let ey = if y0 + h > pix.height { pix.height } else { y0 + h }
+    var y = sy
+    loop y < ey {
+        var x = sx
+        loop x < ex { d[(y as i64) * (pix.stride as i64) + (x as i64)] = col; x += 1 }
+        y += 1
+    }
+}
+
+fn draw_box_top(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *NavCam, lo: la.Vec3, hi: la.Vec3, col: u32, edge_col: u32) {
+    let a = la.vec3(lo.x, hi.y, lo.z)
+    let b = la.vec3(lo.x, hi.y, hi.z)
+    let c = la.vec3(hi.x, hi.y, hi.z)
+    let d = la.vec3(hi.x, hi.y, lo.z)
+    draw_tri(pix, zbuf, cam, a, b, c, col)
+    draw_tri(pix, zbuf, cam, a, c, d, col)
+    draw_line(pix, zbuf, cam, a, b, edge_col, false)
+    draw_line(pix, zbuf, cam, b, c, edge_col, false)
+    draw_line(pix, zbuf, cam, c, d, edge_col, false)
+    draw_line(pix, zbuf, cam, d, a, edge_col, false)
+}
+
+// ===========================================================================
+// Shared NavLab Controller (Live Win32, --headless, and --smoke)
+// ===========================================================================
+
+type LabAgent = {
+    crowd: nc.CrowdAgent,
+    goal: la.Vec3,
+    wps: [32]np.WayPoint,
+    wp_count: i64 = 0,
+    wp_idx: i64 = 0,
+    color: u32 = 0,
+}
+
+type NavLabApp = {
+    alloc: mem.Allocator,
+    win: run.WindowId = 0,
+    buf: pb.PixelBuffer,
+    zbuf: vec.Vec[f32],
+    cam: NavCam,
+    dragging: bool = false,
+    last_mx: f64 = 0.0,
+    last_my: f64 = 0.0,
+
+    fx: fxs.FreightExchange,
+    world: nd.NavWorld,
+    scratch: np.PlannerScratch,
+    crowd_solver: nc.CrowdSolver,
+    agents: [6]LabAgent,
+    selected_agent: i32 = 0,
+
+    // Toggles
+    paused: bool = false,
+    level_filter: i32 = 0, // 0=all, 1=lower(y<1.5), 2=upper(y>=1.5)
+    show_mesh: bool = true,
+    show_portals: bool = false,
+    show_paths: bool = true,
+    show_grid: bool = false,
+    blocker_id: u32 = 0,
+    shutter_open: bool = true,
+    bridge_locked: bool = true,
+    sim_ticks: i64 = 0,
+
+    // Smoke mode
+    smoke_mode: bool = false,
+    smoke_step: i32 = 0,
+    smoke_hashes: [8]u64 = [0 as u64; 8],
+    smoke_distinct: i32 = 0,
+}
+
+fn replan_agent(app: *NavLabApp, idx: i64) {
+    let flt = nt.QueryFilter.default_for(app.world.mesh.cfg.profile)
+    let s = nq.find_nearest(&app.world.mesh, app.agents[idx].crowd.pos, 2.5, 1.0, flt)
+    let g = nq.find_nearest(&app.world.mesh, app.agents[idx].goal, 2.5, 1.0, flt)
+    if s.status != nt.NavStatus.Ok || g.status != nt.NavStatus.Ok {
+        app.agents[idx].wp_count = 0
+        return
+    }
+    var cor = [np.PlanStep {}; 64]
+    let r = np.plan_path(&app.scratch, &app.world.mesh, s.poly, g.poly, flt, cor[0..64])
+    if r.status == nt.NavStatus.Ok || r.status == nt.NavStatus.Partial {
+        let sm = np.smooth_corridor(&app.world.mesh, cor[0..r.corridor_len], s.point, g.point, flt, app.agents[idx].wps[0..32])
+        app.agents[idx].wp_count = sm.count
+        app.agents[idx].wp_idx = 0
+    } else {
+        app.agents[idx].wp_count = 0
+    }
+}
+
+fn NavLabApp.reset_agents(self: *NavLabApp) {
+    let starts = [
+        la.vec3(-6.0, 0.0, 3.0),   // 0: West -> East through tunnel (reroutes when blocked!)
+        la.vec3(12.0, 0.0, 3.0),   // 1: East -> West opposing stream through tunnel
+        la.vec3(-5.0, 3.0, 3.0),   // 2: Upper West -> Upper East across retractable bridge
+        la.vec3(-6.5, 0.0, 9.5),   // 3: Cargo route along wide detour
+        la.vec3(11.0, 0.0, -2.4),  // 4: Pedestrian narrow shortcut East -> West
+        la.vec3(-6.0, 0.0, 1.5),   // 5: Lift delivery West y=0 -> Upper East y=3
+    ]
+    let goals = [
+        la.vec3(12.5, 0.0, 3.0),
+        la.vec3(-6.0, 0.0, 3.0),
+        la.vec3(12.0, 3.0, 3.0),
+        la.vec3(12.0, 0.0, 9.5),
+        la.vec3(-6.0, 0.0, -2.4),
+        la.vec3(11.5, 3.0, 3.0),
+    ]
+    let cols = [
+        pack_rgb(255, 210, 60),
+        pack_rgb(255, 110, 90),
+        pack_rgb(90, 235, 160),
+        pack_rgb(100, 185, 255),
+        pack_rgb(220, 130, 255),
+        pack_rgb(255, 165, 65),
+    ]
+    loop i in 0..6 {
+        self.agents[i] = LabAgent {
+            crowd: nc.CrowdAgent { id: (i + 1) as u32, pos: starts[i], radius: 0.35, max_speed: 3.2 },
+            goal: goals[i],
+            wps: [np.WayPoint {}; 32],
+            wp_count: 0,
+            wp_idx: 0,
+            color: cols[i],
+        }
+        replan_agent(self, i)
+    }
+    self.sim_ticks = 0
+}
+
+fn NavLabApp.init(alloc: mem.Allocator, w: i32, h: i32, smoke: bool) -> NavLabApp {
+    var fx = fxs.FreightExchange.new(alloc)
+    var sc = fx.to_input_scene(alloc)
+    var cfg = nt.BuildConfig.pedestrian()
+    var world = nd.NavWorld.build(alloc, &sc, cfg) catch {
+        var empty_sc = nr.InputScene.new(alloc)
+        let fb = nd.NavWorld.build(alloc, &empty_sc, cfg) catch { panic("nav world init failed") }
+        empty_sc.destroy()
+        fb
+    }
+    sc.destroy()
+    fx.attach_links(&world.mesh)
+
+    var pbuf = pb.PixelBuffer.new(alloc); _ = pbuf.resize(w, h)
+    var zb = vec.Vec.new[f32](alloc)
+    loop _ in 0..((w as i64) * (h as i64)) { zb.push(1e9 as f32) }
+
+    var app = NavLabApp {
+        alloc: alloc,
+        buf: pbuf,
+        zbuf: zb,
+        cam: NavCam {},
+        fx: fx,
+        world: world,
+        scratch: np.PlannerScratch.new(alloc),
+        crowd_solver: nc.CrowdSolver.new(alloc),
+        agents: [LabAgent { crowd: nc.CrowdAgent {}, goal: la.Vec3 {}, wps: [np.WayPoint {}; 32] }; 6],
+        smoke_mode: smoke,
+    }
+    app.reset_agents()
+    return app
+}
+
+fn NavLabApp.destroy(self: *NavLabApp) {
+    self.buf.free(); self.zbuf.free()
+    self.fx.destroy(); self.world.destroy()
+    self.scratch.destroy(); self.crowd_solver.destroy()
+}
+
+fn NavLabApp.ensure_size(self: *NavLabApp, w: i32, h: i32) {
+    if w < 64 || h < 64 { return }
+    if w == self.buf.pixels.width && h == self.buf.pixels.height { return }
+    _ = self.buf.resize(w, h)
+    self.zbuf.len = 0
+    loop _ in 0..((w as i64) * (h as i64)) { self.zbuf.push(1e9 as f32) }
+}
+
+fn NavLabApp.toggle_blocker(self: *NavLabApp) {
+    if self.blocker_id == 0 {
+        self.blocker_id = self.world.add_blocker(la.vec3(2.0, 0.0, 0.5), la.vec3(3.5, 2.2, 5.5), 0.25)
+    } else {
+        _ = self.world.remove_blocker(self.blocker_id)
+        self.blocker_id = 0
+    }
+    _ = self.world.commit_dirty()
+    loop i in 0..6 { replan_agent(self, i) }
+}
+
+fn NavLabApp.step_sim(self: *NavLabApp, dt: f64) {
+    let flt = nt.QueryFilter.default_for(self.world.mesh.cfg.profile)
+    var c_arr = [nc.CrowdAgent {}; 6]
+    loop i in 0..6 {
+        var ag = &self.agents[i]
+        var pref = la.Vec3 {}
+        if ag.wp_count > 0 && ag.wp_idx < ag.wp_count {
+            let tgt = ag.wps[ag.wp_idx].pos
+            let d = la.vec3(tgt.x - ag.crowd.pos.x, 0.0, tgt.z - ag.crowd.pos.z)
+            if d.length() < 0.45 && ag.wp_idx + 1 < ag.wp_count {
+                // Step vertically if crossing lift/drop link
+                if ag.wps[ag.wp_idx + 1].link_idx >= 0 {
+                    ag.crowd.pos.y = ag.wps[ag.wp_idx + 1].pos.y
+                }
+                ag.wp_idx += 1
+            } else if d.length() > 0.2 {
+                pref = d.normalize().scale(2.8)
+            }
+        }
+        ag.crowd.pref_vel = pref
+        c_arr[i] = ag.crowd
+    }
+    _ = self.crowd_solver.step(c_arr[0..6], &self.world.mesh, flt, dt, nc.CrowdConfig {})
+    loop i in 0..6 { self.agents[i].crowd = c_arr[i] }
+    self.sim_ticks += 1
+}
+
+fn NavLabApp.render(self: *NavLabApp) {
+    let pix = self.buf.pixels
+    let pd = pix.data
+    if pd == null { return }
+    let w = pix.width; let h = pix.height
+    self.cam.update(w, h)
+
+    // Clear dark slate background & zbuf
+    loop y in 0..(h as i64) {
+        let g = (20 + (y * 16) / (h as i64)) as i32
+        let bg = pack_rgb(15, g, g + 14)
+        let rb = y * (pix.stride as i64); let zb = y * (w as i64)
+        loop x in 0..(w as i64) { pd[rb + x] = bg; self.zbuf.ptr[zb + x] = 1e9 as f32 }
+    }
+
+    // 1. Draw Freight Exchange geometry (filtered by level_filter)
+    loop i in 0..self.fx.boxes.len {
+        let b = self.fx.boxes.ptr[i]
+        let is_upper = b.hi.y >= 2.2 && b.area != nt.AreaId.Blocked
+        if self.level_filter == 1 && is_upper { continue }
+        if self.level_filter == 2 && !is_upper { continue }
+        let col = if b.area == nt.AreaId.Blocked { pack_rgb(135, 58, 52) } else if b.area == nt.AreaId.Bridge { pack_rgb(56, 98, 128) } else if b.area == nt.AreaId.Tunnel { pack_rgb(48, 72, 68) } else if b.area == nt.AreaId.Road { pack_rgb(66, 76, 86) } else { pack_rgb(46, 56, 68) }
+        draw_box_top(pix, &self.zbuf, &self.cam, b.lo, b.hi, col, pack_rgb(82, 98, 114))
+    }
+
+    // Draw active dynamic blocker in bright amber-red
+    if self.blocker_id != 0 {
+        draw_box_top(pix, &self.zbuf, &self.cam, la.vec3(2.0, 0.0, 0.5), la.vec3(3.5, 2.2, 5.5), pack_rgb(210, 65, 45), pack_rgb(255, 160, 80))
+    }
+
+    // 2. NavMesh polygon overlay
+    if self.show_mesh {
+        loop ti in 0..self.world.mesh.tiles.len {
+            let t = &self.world.mesh.tiles.ptr[ti]
+            if !t.active { continue }
+            loop pi in 0..t.polys.len {
+                let p = &t.polys.ptr[pi]
+                if self.level_filter == 1 && p.min_y >= 1.5 { continue }
+                if self.level_filter == 2 && p.min_y < 1.5 { continue }
+                let y = p.min_y + 0.04
+                let col = if p.area == nt.AreaId.HighCost { pack_rgb(210, 140, 45) } else { pack_rgb(65, 190, 215) }
+                loop v in 0..4 {
+                    let a = la.vec3(p.verts[v].x, y, p.verts[v].z)
+                    let b = la.vec3(p.verts[(v + 1) % 4].x, y, p.verts[(v + 1) % 4].z)
+                    draw_line(pix, &self.zbuf, &self.cam, a, b, col, false)
+                }
+                if self.show_portals {
+                    loop k in 0..(p.portal_count as i64) {
+                        let prt = t.portals.ptr[(p.portal_start as i64) + k]
+                        let pcol = if prt.is_cross_tile { pack_rgb(255, 220, 70) } else { pack_rgb(90, 240, 130) }
+                        draw_line(pix, &self.zbuf, &self.cam, prt.left.add(la.vec3(0.0, 0.06, 0.0)), prt.right.add(la.vec3(0.0, 0.06, 0.0)), pcol, true)
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Draw Traversal Links (magenta arcs)
+    loop li in 0..self.world.mesh.links.len {
+        let lk = self.world.mesh.links.ptr[li]
+        let lcol = if lk.enabled { pack_rgb(230, 110, 245) } else { pack_rgb(130, 50, 60) }
+        draw_line(pix, &self.zbuf, &self.cam, lk.start_pos.add(la.vec3(0.0, 0.2, 0.0)), lk.end_pos.add(la.vec3(0.0, 0.2, 0.0)), lcol, true)
+    }
+
+    // 4. Draw Agents, Smoothed Paths & Velocity Vectors
+    loop i in 0..6 {
+        let ag = &self.agents[i]
+        if self.level_filter == 1 && ag.crowd.pos.y >= 1.5 { continue }
+        if self.level_filter == 2 && ag.crowd.pos.y < 1.5 { continue }
+        if self.show_paths && ag.wp_count > 1 {
+            loop w_i in 0..(ag.wp_count - 1) {
+                let a = ag.wps[w_i].pos.add(la.vec3(0.0, 0.14, 0.0))
+                let b = ag.wps[w_i + 1].pos.add(la.vec3(0.0, 0.14, 0.0))
+                draw_line(pix, &self.zbuf, &self.cam, a, b, ag.color, i as i32 == self.selected_agent)
+            }
+        }
+        // Agent cylinder/marker + velocity arrow
+        let p = ag.crowd.pos
+        draw_line(pix, &self.zbuf, &self.cam, p, p.add(la.vec3(0.0, 1.35, 0.0)), ag.color, true)
+        draw_line(pix, &self.zbuf, &self.cam, p.add(la.vec3(-0.35, 0.6, 0.0)), p.add(la.vec3(0.35, 0.6, 0.0)), ag.color, true)
+        draw_line(pix, &self.zbuf, &self.cam, p.add(la.vec3(0.0, 0.6, -0.35)), p.add(la.vec3(0.0, 0.6, 0.35)), ag.color, true)
+        draw_line(pix, &self.zbuf, &self.cam, p.add(la.vec3(0.0, 0.9, 0.0)), p.add(la.vec3(0.0, 0.9, 0.0)).add(ag.crowd.vel.scale(0.5)), pack_rgb(255, 255, 255), false)
+    }
+
+    // 5. Status Bar & Legend Pills
+    fill_rect(pix, 0, h - 36, w, 36, pack_rgb(18, 22, 28))
+    // View pill, Level filter pill, Blocker pill, Shutter pill
+    fill_rect(pix, 12, h - 26, 28, 16, if self.cam.plan_view { pack_rgb(90, 220, 140) } else { pack_rgb(76, 175, 245) })
+    fill_rect(pix, 48, h - 26, 28, 16, if self.level_filter == 0 { pack_rgb(76, 175, 245) } else if self.level_filter == 1 { pack_rgb(90, 220, 140) } else { pack_rgb(255, 200, 70) })
+    fill_rect(pix, 84, h - 26, 28, 16, if self.blocker_id != 0 { pack_rgb(235, 75, 55) } else { pack_rgb(52, 60, 72) })
+    fill_rect(pix, 120, h - 26, 28, 16, if self.shutter_open { pack_rgb(90, 220, 140) } else { pack_rgb(235, 75, 55) })
+}
+
+// ===========================================================================
+// kit.window.run Handler (Live & --smoke)
+// ===========================================================================
+
+fn NavLabApp.ready(self: *NavLabApp, cx: *run.Context) {
+    self.win = cx.app.create_window(run.WindowConfig {
+        title: "Strata Navigation Lab — [V] Plan/3D  [F] Floor  [O] Blocker  [D] Shutter  [M/T/C] Layers  [Space] Pause  [Esc] Quit",
+        width: self.buf.pixels.width as i64,
+        height: self.buf.pixels.height as i64,
+    }) catch { cx.quit(); return }
+    _ = presenter.attach(cx.app, self.win, &self.buf)
+    self.render()
+    cx.app.request_redraw(self.win)
+}
+
+fn NavLabApp.event(self: *NavLabApp, cx: *run.Context, ev: run.Event) {
+    match ev.kind {
+        run.EventKind.Resized(w, h) => { self.ensure_size(w as i32, h as i32); self.render(); cx.app.request_redraw(self.win) }
+        run.EventKind.KeyDown(key, _s, _r) => {
+            if key == run.ESCAPE { cx.app.close_window(self.win) }
+            if key == run.SPACE { self.paused = !self.paused }
+            if key == 39 { self.step_sim(1.0 / 60.0) } // Right single-step
+            if key == 86 { self.cam.plan_view = !self.cam.plan_view } // V
+            if key == 70 { self.level_filter = (self.level_filter + 1) % 3 } // F
+            if key == 79 { self.toggle_blocker() } // O
+            if key == 68 { self.shutter_open = !self.shutter_open; _ = self.world.set_link_enabled(0, self.shutter_open); loop i in 0..6 { replan_agent(self, i) } } // D
+            if key == 77 { self.show_mesh = !self.show_mesh } // M
+            if key == 84 { self.show_portals = !self.show_portals } // T
+            if key == 67 { self.show_paths = !self.show_paths } // C
+            if key == 82 { self.reset_agents() } // R
+        }
+        run.EventKind.MouseDown(btn, x, y) => {
+            if btn == run.MouseButton.Left { self.dragging = true; self.last_mx = x as f64; self.last_my = y as f64 }
+        }
+        run.EventKind.MouseUp(_btn, _x, _y) => { self.dragging = false }
+        run.EventKind.MouseMoved(x, y) => {
+            if self.dragging {
+                self.cam.yaw -= ((x as f64) - self.last_mx) * 0.008
+                self.cam.pitch = math.clamp_f64(self.cam.pitch + ((y as f64) - self.last_my) * 0.008, 0.15, 1.48)
+                self.last_mx = x as f64; self.last_my = y as f64
+            }
+        }
+        run.EventKind.Wheel(_hx, vy) => { self.cam.dist = math.clamp_f64(self.cam.dist - vy * 1.2, 8.0, 48.0) }
+        _ => {}
+    }
+}
+
+fn NavLabApp.frame(self: *NavLabApp, cx: *run.Context) {
+    if self.smoke_mode {
+        if self.smoke_step == 1 { self.level_filter = 1 }
+        if self.smoke_step == 2 { self.level_filter = 0; self.toggle_blocker() }
+        if self.smoke_step == 3 { self.cam.plan_view = true; self.ensure_size(640, 420) }
+        if self.smoke_step == 4 { self.paused = true; self.step_sim(1.0 / 60.0) }
+        if self.smoke_step == 5 { self.reset_agents(); self.cam.plan_view = false }
+        if !self.paused { loop _ in 0..8 { self.step_sim(1.0 / 60.0) } }
+        self.render()
+        cx.app.request_redraw(self.win)
+        let h = fnv1a_pixels(self.buf.pixels)
+        var seen = false
+        loop i in 0..(self.smoke_step as i64) { if self.smoke_hashes[i] == h { seen = true } }
+        if self.smoke_step < 8 {
+            self.smoke_hashes[self.smoke_step as i64] = h
+            if !seen { self.smoke_distinct += 1 }
+        }
+        self.smoke_step += 1
+        if self.smoke_step >= 6 {
+            io.print("NAV_SMOKE_OK frames=6 distinct="); io.print_i64(self.smoke_distinct as i64)
+            io.print(" sim_ticks="); io.println_i64(self.sim_ticks)
+            cx.app.close_window(self.win)
+        }
+        return
+    }
+    if !self.paused { self.step_sim(1.0 / 60.0) }
+    self.render()
+    cx.app.request_redraw(self.win)
+}
+
+fn blit_quad(dst: *pb.PixelBuffer, src: *pb.PixelBuffer, ox: i32, oy: i32) {
+    let dd = dst.pixels.data; let sd = src.pixels.data
+    if dd == null || sd == null { return }
+    loop y in 0..(src.pixels.height as i64) {
+        loop x in 0..(src.pixels.width as i64) {
+            dd[(y + (oy as i64)) * (dst.pixels.stride as i64) + (x + (ox as i64))] =
+                sd[y * (src.pixels.stride as i64) + x]
+        }
+    }
+}
+
+fn run_headless(alloc: mem.Allocator) -> i64 {
+    _ = fs.mkdir_all("examples/out/nav")
+    let w: i32 = 420; let h: i32 = 300
+    var app = NavLabApp.init(alloc, w, h, false)
+    defer app.destroy()
+
+    var sheet = pb.PixelBuffer.new(alloc); defer sheet.free()
+    _ = sheet.resize(w * 2, h * 2)
+
+    // 0: Overview (3D isometric, deliveries in flight)
+    loop _ in 0..45 { app.step_sim(1.0 / 60.0) }
+    app.render()
+    if !save_png(alloc, app.buf.pixels, "examples/out/nav/nav_overview.png") { return 2 }
+    blit_quad(&sheet, &app.buf, 0, 0)
+
+    // 1: Underpass cutaway (lower floor only, plan view)
+    app.level_filter = 1; app.cam.plan_view = true; app.show_portals = true
+    app.render()
+    if !save_png(alloc, app.buf.pixels, "examples/out/nav/nav_underpass.png") { return 2 }
+    blit_quad(&sheet, &app.buf, w, 0)
+
+    // 2: Blocked tunnel + dynamic reroute around cargo detour
+    app.level_filter = 0; app.cam.plan_view = false; app.show_portals = false
+    app.toggle_blocker()
+    loop _ in 0..30 { app.step_sim(1.0 / 60.0) }
+    app.render()
+    if !save_png(alloc, app.buf.pixels, "examples/out/nav/nav_blocked.png") { return 2 }
+    blit_quad(&sheet, &app.buf, 0, h)
+
+    // 3: Upper catwalk & lift view
+    app.toggle_blocker()
+    app.level_filter = 2; app.cam.yaw = 0.85
+    loop _ in 0..30 { app.step_sim(1.0 / 60.0) }
+    app.render()
+    if !save_png(alloc, app.buf.pixels, "examples/out/nav/nav_lift.png") { return 2 }
+    blit_quad(&sheet, &app.buf, w, h)
+
+    if !save_png(alloc, sheet.pixels, "examples/out/nav/nav_contact_sheet.png") { return 3 }
+    io.print("NAV_HEADLESS_OK ticks="); io.print_i64(app.sim_ticks)
+    io.println(" contact_sheet=examples/out/nav/nav_contact_sheet.png")
+    return 0
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    var argv = env.args(alloc); defer env.free_args(&argv, alloc)
+    var smoke = false; var headless = false
+    loop i in 1..argv.len {
+        if str_eq(argv.ptr[i], "--smoke") { smoke = true }
+        if str_eq(argv.ptr[i], "--headless") { headless = true }
+    }
+    if headless { return run_headless(alloc) }
+
+    var a = run.App.new(alloc) catch { return 1 }
+    defer a.free()
+    var app = NavLabApp.init(alloc, 840, 560, smoke)
+    defer app.destroy()
+    run.run(a, &app, run.ControlFlow.Poll)
+    if smoke && app.smoke_distinct < 4 { return 4 }
+    return 0
+}

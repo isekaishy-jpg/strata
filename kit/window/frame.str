@@ -1,0 +1,126 @@
+// Windows hit testing for a frame whose entire surface belongs to the application.
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.windows.Win32.UI.HiDpi as dpi
+use std.windows.Win32.UI.WindowsAndMessaging as wm
+
+up type DragArea = {
+    height: i64 = 0, left: i64 = 0, right: i64 = 0,
+    gap_start: i64 = 0, gap_end: i64 = 0, gap_top: i64 = 0, gap_bottom: i64 = 0,
+}
+
+up fn DragArea.contains(self: *DragArea, x: i64, y: i64, width: i64) -> bool {
+    return y >= 0 && y < self.height && x >= self.left && x < width - self.right &&
+        (x < self.gap_start || x >= self.gap_end || y < self.gap_top || y >= self.gap_bottom)
+}
+
+/// Switch before first show. Creating with the normal top-level style first lets
+/// Windows choose the default placement. WS_POPUP prevents an implicit caption.
+up fn remove_caption(hwnd: *u8) -> bool {
+    let old = wm.GetWindowLongPtrW(hwnd, wm.GWL_STYLE) as u32
+    let style = (old & ~wm.WS_CAPTION) | wm.WS_POPUP
+    if wm.SetWindowLongPtrW(hwnd, wm.GWL_STYLE, style as i64) == 0 { return false }
+    return wm.SetWindowPos(hwnd, null, 0, 0, 0, 0, wm.SWP_NOMOVE | wm.SWP_NOSIZE |
+        wm.SWP_NOZORDER | wm.SWP_NOACTIVATE | wm.SWP_FRAMECHANGED) != 0
+}
+
+up type CornerStyle = | SystemDefault | Square | Rounded
+
+up type Corners = {
+    style: CornerStyle = CornerStyle.SystemDefault,
+    has_region: bool = false,
+    applying: bool = false,
+}
+
+/// Explicit regions also work on Windows 10. SetWindowRgn can synchronously
+/// dispatch window-position messages. Windows takes ownership only on success.
+up fn apply_corners(hwnd: *u8, state: *Corners, style: CornerStyle, fullscreen: bool) -> bool {
+    if state.applying { return false }
+    let clip = style != CornerStyle.SystemDefault && !fullscreen && wm.IsZoomed(hwnd) == 0 && wm.IsIconic(hwnd) == 0
+    if !clip && !state.has_region {
+        state.style = style
+        return true
+    }
+    var region: ?*u8 = null
+    if clip {
+        var rect = fnd.RECT {}
+        if wm.GetWindowRect(hwnd, &rect) == 0 { return false }
+        let w = rect.right - rect.left
+        let h = rect.bottom - rect.top
+        if style == CornerStyle.Rounded {
+            let diameter = ((16 * dpi.GetDpiForWindow(hwnd) + 48) / 96) as i32
+            // GDI's round-rect region omits the final scan line and column.
+            region = gdi.CreateRoundRectRgn(0, 0, w + 1, h + 1, diameter, diameter)
+        } else { region = gdi.CreateRectRgn(0, 0, w, h) }
+        if region == null { return false }
+    }
+    state.applying = true
+    let applied = gdi.SetWindowRgn(hwnd, region, wm.IsWindowVisible(hwnd)) != 0
+    state.applying = false
+    if !applied {
+        if region != null { gdi.DeleteObject(region) }
+        return false
+    }
+    state.has_region = clip
+    state.style = style
+    return true
+}
+
+up fn hit_test(hwnd: *u8, screen_x: i64, screen_y: i64, resizable: bool, area: DragArea) -> i64 {
+    var pos = fnd.POINT { x: screen_x as i32, y: screen_y as i32 }
+    var rect = fnd.RECT {}
+    if gdi.ScreenToClient(hwnd, &pos) == 0 || wm.GetClientRect(hwnd, &rect) == 0 { return wm.HTNOWHERE as i64 }
+    if pos.x < 0 || pos.y < 0 || pos.x >= rect.right || pos.y >= rect.bottom { return wm.HTNOWHERE as i64 }
+    if resizable && wm.IsZoomed(hwnd) == 0 {
+        let scale = dpi.GetDpiForWindow(hwnd)
+        let padding = dpi.GetSystemMetricsForDpi(wm.SM_CXPADDEDBORDER, scale)
+        let bx = dpi.GetSystemMetricsForDpi(wm.SM_CXSIZEFRAME, scale) + padding
+        let by = dpi.GetSystemMetricsForDpi(wm.SM_CYSIZEFRAME, scale) + padding
+        let left = pos.x < bx
+        let right = pos.x >= rect.right - bx
+        if pos.y < by {
+            if left { return wm.HTTOPLEFT as i64 }
+            if right { return wm.HTTOPRIGHT as i64 }
+            return wm.HTTOP as i64
+        }
+        if pos.y >= rect.bottom - by {
+            if left { return wm.HTBOTTOMLEFT as i64 }
+            if right { return wm.HTBOTTOMRIGHT as i64 }
+            return wm.HTBOTTOM as i64
+        }
+        if left { return wm.HTLEFT as i64 }
+        if right { return wm.HTRIGHT as i64 }
+    }
+    if area.contains(pos.x as i64, pos.y as i64, rect.right as i64) {
+        return wm.HTCAPTION as i64
+    }
+    return wm.HTCLIENT as i64
+}
+
+// A maximized thick-frame window may overhang the work area by its resize
+// border. Keep the app's controls inside the visible part of its target monitor.
+up fn maximized_client(lp: i64) {
+    // Both WM_NCCALCSIZE parameter forms begin with the proposed window RECT.
+    let rect = lp as *fnd.RECT
+    var monitor = gdi.MONITORINFO {}
+    monitor.cbSize = sizeof(gdi.MONITORINFO) as u32
+    if gdi.GetMonitorInfoW(gdi.MonitorFromRect(rect, gdi.MONITOR_DEFAULTTONEAREST), &monitor) == 0 { return }
+    if rect.left < monitor.rcWork.left { rect.left = monitor.rcWork.left }
+    if rect.top < monitor.rcWork.top { rect.top = monitor.rcWork.top }
+    if rect.right > monitor.rcWork.right { rect.right = monitor.rcWork.right }
+    if rect.bottom > monitor.rcWork.bottom { rect.bottom = monitor.rcWork.bottom }
+}
+
+up fn track_bounds(hwnd: *u8, lp: i64, min_w: i64, min_h: i64) {
+    let bounds = lp as *wm.MINMAXINFO
+    var monitor = gdi.MONITORINFO {}
+    monitor.cbSize = sizeof(gdi.MONITORINFO) as u32
+    if gdi.GetMonitorInfoW(gdi.MonitorFromWindow(hwnd, gdi.MONITOR_DEFAULTTONEAREST), &monitor) != 0 {
+        bounds.ptMaxPosition.x = monitor.rcWork.left - monitor.rcMonitor.left
+        bounds.ptMaxPosition.y = monitor.rcWork.top - monitor.rcMonitor.top
+        bounds.ptMaxSize.x = monitor.rcWork.right - monitor.rcWork.left
+        bounds.ptMaxSize.y = monitor.rcWork.bottom - monitor.rcWork.top
+    }
+    if min_w > 0 { bounds.ptMinTrackSize.x = min_w as i32 }
+    if min_h > 0 { bounds.ptMinTrackSize.y = min_h as i32 }
+}

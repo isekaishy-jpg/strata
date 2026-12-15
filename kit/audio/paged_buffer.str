@@ -1,0 +1,265 @@
+//! Paged audio buffers: `PagedData` (`ma_paged_audio_buffer_data`), a list of pages one
+//! thread appends to, and `PagedBuffer` (`ma_paged_audio_buffer`), a cursor that reads it
+//! and is a data source. The resource manager decodes a sound of unknown length into one.
+//!
+//! Ported from miniaudio 0.11.26 (header 5971, implementation 60719).
+//!
+//! The list is lock-free: one thread appends pages while another reads and seeks. A page
+//! is fully written before `append_page` links it, and the link is a single atomic word,
+//! so a reader sees a page whole or not at all. Appending from two threads at once is
+//! tolerated by the tail compare-and-swap but a reader can then see a gap, as in
+//! miniaudio; keep it to one appender.
+//!
+//! Differences from miniaudio:
+//! - `PagedData` points at its own dummy head, so it must not move once initialised.
+//!   `paged_data_init` fills one in place (it is not returned by value), and
+//!   `paged_data_new` allocates one, which `paged_data_free` gives back. Pages come from the
+//!   allocator the list is made with.
+//! - A page's audio follows its three-word header in the same allocation, as in C. `Page.data`
+//!   gives the pointer; pages are plain pointers, not slices.
+//! - `PagedBuffer.read` follows the `DataSource` contract: it returns the frames read,
+//!   and `AtEnd` only when none could be read, where miniaudio reports `MA_AT_END`
+//!   together with the frames of the read that reached the end. Reading exactly up to
+//!   the end therefore succeeds and the next read reports `AtEnd`.
+//! - The sample rate is 0, as in miniaudio, and counts are `i64`.
+
+use std.mem
+use core
+use util
+use std.atomic
+
+/// The header of a page; its `frames` of audio follow it in memory.
+up type Page = {
+    /// The next page, as a pointer word. Atomic.
+    next: i64,
+    /// The frames the page holds, at most `cap`: a page may be filled short.
+    frames: i64,
+    /// The frames there is room for, which sizes the page's memory.
+    cap: i64,
+}
+
+let PAGE_HEADER: i64 = 24
+
+/// The audio in a page.
+up fn Page.data(self: *Page) -> *u8 {
+    return ((self as i64) + PAGE_HEADER) as *u8
+}
+
+/// The page after this one, or null (an atomic read).
+up fn Page.next_page(self: *Page) -> ?*Page {
+    return atomic.fetch_add(&self.next, 0, atomic.Order.SeqCst) as ?*Page
+}
+
+/// The list of pages. Must not be copied or moved once initialised.
+up type PagedData = {
+    fmt: core.Format,
+    ch: i64,
+    /// Where the pages come from; it must be usable from the threads that add and read them.
+    alloc: mem.Allocator,
+    /// A dummy first page with no frames: readers start from it.
+    head: Page,
+    /// The last page, as a pointer word. Never null. Atomic.
+    tail: i64,
+}
+
+/// `ma_paged_audio_buffer_data_init`: set `d` up as an empty list in place.
+up fn paged_data_init(d: ?*PagedData, alloc: mem.Allocator, format: core.Format, channels: i64) -> void ! core.AudioErr {
+    if d == null || channels <= 0 { return err(core.AudioErr.InvalidArgs) }
+    d.alloc = alloc
+    d.fmt = format
+    d.ch = channels
+    d.head.next = 0
+    d.head.frames = 0
+    d.head.cap = 0
+    d.tail = (&d.head) as i64
+    return ok()
+}
+
+/// An empty list from `alloc`. Release it with `paged_data_free`.
+up fn paged_data_new(alloc: mem.Allocator, format: core.Format, channels: i64) -> *PagedData ! core.AudioErr {
+    let d = mem.alloc_array[PagedData](alloc, 1)
+    paged_data_init(d, alloc, format, channels) catch |e| {
+        mem.free_array[PagedData](alloc, d, 1)
+        return err(e)
+    }
+    return ok(d)
+}
+
+// The bytes a page of `frames` frames takes.
+fn page_bytes(d: *PagedData, frames: i64) -> i64 {
+    return PAGE_HEADER + frames * core.bytes_per_frame(d.fmt, d.ch)
+}
+
+/// `ma_paged_audio_buffer_data_uninit`: free every page. Nothing may be reading.
+up fn PagedData.uninit(self: *PagedData) {
+    var p = self.head.next_page()
+    loop p != null {
+        let next = p.next_page()
+        self.alloc.free(p as *u8, page_bytes(self, p.cap) as u64, 8)
+        p = next
+    }
+    self.head.next = 0
+    self.tail = (&self.head) as i64
+}
+
+/// Free the pages of a list from `paged_data_new`, then the list itself. Nothing may be reading.
+up fn paged_data_free(d: *PagedData) {
+    d.uninit()
+    mem.free_array[PagedData](d.alloc, d, 1)
+}
+
+up fn PagedData.head_page(self: *PagedData) -> *Page {
+    return &self.head
+}
+
+up fn PagedData.tail_page(self: *PagedData) -> *Page {
+    return atomic.load(&self.tail, atomic.Order.SeqCst) as *Page
+}
+
+/// The frames in every page (`ma_paged_audio_buffer_data_get_length_in_pcm_frames`).
+up fn PagedData.length(self: *PagedData) -> i64 {
+    var total: i64 = 0
+    var p = self.head.next_page()
+    loop p != null {
+        total += p.frames
+        p = p.next_page()
+    }
+    return total
+}
+
+/// A page of `frames` frames, not yet in the list. `initial` is copied in if not null;
+/// otherwise the audio starts as zeros (`ma_paged_audio_buffer_data_allocate_page`).
+up fn PagedData.allocate_page(self: *PagedData, frames: i64, initial: ?*u8) -> *Page ! core.AudioErr {
+    if frames < 0 { return err(core.AudioErr.InvalidArgs) }
+    // Zeroed: a page without `initial` starts as silence for every format but `U8`.
+    let raw = mem.alloc_zeroed(self.alloc, page_bytes(self, frames) as u64, 8)
+    if raw == null { return err(core.AudioErr.OutOfMemory) }
+    let p = raw as *Page
+    p.next = 0
+    p.frames = frames
+    p.cap = frames
+    if initial != null {
+        util.copy_frames(p.data(), initial, frames, self.fmt, self.ch)
+    }
+    return ok(p)
+}
+
+/// Free a page that is not in the list.
+up fn PagedData.free_page(self: *PagedData, page: *Page) {
+    self.alloc.free(page as *u8, page_bytes(self, page.cap) as u64, 8)
+}
+
+/// Link a finished page onto the end; readers can see it from then on
+/// (`ma_paged_audio_buffer_data_append_page`).
+up fn PagedData.append_page(self: *PagedData, page: ?*Page) -> void ! core.AudioErr {
+    if page == null { return err(core.AudioErr.InvalidArgs) }
+    loop {
+        let old = atomic.fetch_add(&self.tail, 0, atomic.Order.SeqCst)
+        if atomic.compare_exchange(&self.tail, old, page as i64, atomic.Order.SeqCst) == old {
+            // The page is attached, and readable, once the old tail points at it.
+            let prev = old as *Page
+            loop {
+                let cur = atomic.fetch_add(&prev.next, 0, atomic.Order.SeqCst)
+                if atomic.compare_exchange(&prev.next, cur, page as i64, atomic.Order.SeqCst) == cur { break }
+            }
+            return ok()
+        }
+    }
+    return ok()
+}
+
+up fn PagedData.allocate_and_append_page(self: *PagedData, frames: i64, initial: *u8) -> void ! core.AudioErr {
+    let p = try self.allocate_page(frames, initial)
+    return self.append_page(p)
+}
+
+// ---------------------------------------------------------------------------------
+
+/// A cursor over a `PagedData`, and a `DataSource`. One thread at a time reads or seeks.
+up type PagedBuffer = {
+    data: *PagedData,
+    current: *Page,
+    /// Relative to the current page.
+    relative: i64,
+    absolute: i64,
+}
+
+/// `ma_paged_audio_buffer_init`. The data stays owned by the caller and must outlive
+/// the buffer.
+up fn PagedBuffer.init(data: ?*PagedData) -> PagedBuffer ! core.AudioErr {
+    if data == null { return err(core.AudioErr.InvalidArgs) }
+    return ok(PagedBuffer { data: data, current: &data.head, relative: 0, absolute: 0 })
+}
+
+/// Copy up to `frames` frames to `out` (null skips) and advance, crossing pages. Fewer
+/// than asked means the last page ran out. `ma_paged_audio_buffer_read_pcm_frames`.
+up fn PagedBuffer.read_frames(self: *PagedBuffer, out: ?*u8, frames: i64) -> i64 {
+    let fmt = self.data.fmt
+    let ch = self.data.ch
+    var total: i64 = 0
+    loop total < frames {
+        let remaining_in_page = self.current.frames - self.relative
+        var n = frames - total
+        if n > remaining_in_page { n = remaining_in_page }
+        if out != null && n > 0 {
+            util.copy_frames(util.offset_frames(out, total, fmt, ch), util.offset_frames(self.current.data(), self.relative, fmt, ch), n, fmt, ch)
+        }
+        total += n
+        self.absolute += n
+        self.relative += n
+        if self.relative == self.current.frames {
+            // The page is used up: on to the next, or that is all there is.
+            let next = self.current.next_page()
+            if next == null { break }
+            self.current = next
+            self.relative = 0
+        }
+    }
+    return total
+}
+
+up fn PagedBuffer.read(self: *PagedBuffer, out: ?*u8, frames: i64) -> i64 ! core.AudioErr {
+    if frames <= 0 { return err(core.AudioErr.InvalidArgs) }
+    let n = self.read_frames(out, frames)
+    if n == 0 { return err(core.AudioErr.AtEnd) }
+    return ok(n)
+}
+
+/// `ma_paged_audio_buffer_seek_to_pcm_frame`. Seeking past the pages loaded so far is
+/// `BadSeek` and changes nothing.
+up fn PagedBuffer.seek(self: *PagedBuffer, frame: i64) -> void ! core.AudioErr {
+    if frame < 0 { return err(core.AudioErr.InvalidArgs) }
+    if frame == self.absolute { return ok() }
+    if frame < self.absolute {
+        // Backwards: start over from the top and go forward.
+        self.current = self.data.head_page()
+        self.absolute = 0
+        self.relative = 0
+        if frame == 0 { return ok() }
+    }
+    var running: i64 = 0
+    var p = self.data.head.next_page()
+    loop p != null {
+        let beg = running
+        let end = beg + p.frames
+        if frame >= beg {
+            // Landing exactly on the end of the last page is allowed.
+            if frame < end || (frame == end && p == self.data.tail_page()) {
+                self.current = p
+                self.absolute = frame
+                self.relative = frame - beg
+                return ok()
+            }
+        }
+        running = end
+        p = p.next_page()
+    }
+    return err(core.AudioErr.BadSeek)
+}
+
+up fn PagedBuffer.format(self: *PagedBuffer) -> core.Format { return self.data.fmt }
+up fn PagedBuffer.channels(self: *PagedBuffer) -> i64 { return self.data.ch }
+up fn PagedBuffer.sample_rate(self: *PagedBuffer) -> i64 { return 0 }
+up fn PagedBuffer.cursor(self: *PagedBuffer) -> i64 ! core.AudioErr { return ok(self.absolute) }
+up fn PagedBuffer.length(self: *PagedBuffer) -> i64 ! core.AudioErr { return ok(self.data.length()) }
+up fn PagedBuffer.set_looping(self: *PagedBuffer, looping: bool) -> void ! core.AudioErr { return ok() }

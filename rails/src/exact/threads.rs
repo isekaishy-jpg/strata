@@ -1,0 +1,576 @@
+//! Threads on the exact engine (RAILS.md, R1: one thread at a time). Each thread has its own
+//! stack of calls; one runs until it waits for something another must do, ends, sleeps, spins
+//! (`std.atomic.spin_hint`) or has run a slice of instructions, and then the next that can go on
+//! runs, in turn, so a run is the same every time. A thread's slim reader/writer locks, condition
+//! variables, events and waits for other threads are kept by rails, which checks how each is used:
+//! a lock released by a thread that does not hold it, or taken again by the one that does.
+//!
+//! When no thread can go on, the one whose wait has the nearest time limit has it run out, as if
+//! that much time had passed; with no time limit anywhere, every thread waits for another, and that
+//! is a deadlock, reported with what each waits for and where.
+
+use std::collections::HashMap;
+
+use strata::ir::VReg;
+
+use super::host::err;
+use super::machine::{End, Finding, Machine, Stop};
+use super::memory::HANDLE_TAG;
+use super::race::{Order, Sync};
+
+/// Instructions a thread runs before the next thread that can go on runs.
+pub const QUANTUM: u64 = 20_000;
+/// `WaitForSingleObject`'s answers.
+const WAIT_OBJECT_0: u64 = 0;
+const WAIT_TIMEOUT: u64 = 0x102;
+const INFINITE: u64 = 0xFFFF_FFFF;
+
+/// What a waiting thread waits for.
+#[derive(Debug, Clone)]
+pub enum Wait {
+    /// Thread `n` to end.
+    Thread(usize),
+    /// An event (by its handle) to be set.
+    Event(u64),
+    /// A semaphore (by its handle) to have a count to take.
+    Semaphore(u64),
+    /// The lock at this address to be free, to take it.
+    Lock(u64),
+    /// To be woken on the condition variable at `cv`, then to take the lock at `srw` again.
+    Cond { cv: u64, srw: u64 },
+    /// Its sleep to be over: ready once its deadline has passed.
+    Sleep,
+}
+
+/// A thread stopped in a call it cannot finish yet.
+#[derive(Debug, Clone)]
+pub struct Blocked {
+    pub wait: Wait,
+    /// When its time runs out (in `Host::millis`), if it can.
+    pub deadline: Option<u64>,
+    /// Where the call's result goes, and what it is when the wait ends as it hoped and when its
+    /// time runs out.
+    pub dst: Option<VReg>,
+    pub done: u64,
+    pub timed_out: u64,
+    /// The call was the last thing its function did: once it ends, the function returns its
+    /// result, or nothing (`Some(false)`).
+    pub tail: Option<bool>,
+}
+
+pub enum State {
+    Running,
+    Blocked(Blocked),
+    Done(i64),
+}
+
+pub struct Thread {
+    pub id: u32,
+    pub frames: Vec<super::machine::Frame>,
+    pub state: State,
+    pub last_error: u32,
+    /// Its copies of the program's `threadlocal var`s, by global.
+    pub locals: HashMap<usize, u64>,
+}
+
+impl Thread {
+    pub fn new(index: usize, frames: Vec<super::machine::Frame>) -> Thread {
+        // Windows numbers threads by fours; rails' start where a small program's would.
+        Thread { id: 4 + 4 * index as u32, frames, state: State::Running, last_error: 0, locals: HashMap::new() }
+    }
+}
+
+/// An event made with `CreateEventW`.
+pub struct Event {
+    pub manual: bool,
+    pub set: bool,
+}
+
+impl Machine<'_> {
+    /// Stop this thread in the call it is making, until `wait` is over.
+    pub(super) fn block(&mut self, wait: Wait, ms: u64, dst: Option<VReg>, done: u64, timed_out: u64) -> Stop {
+        let deadline = (ms != INFINITE).then(|| self.host.millis(self.steps) + ms);
+        Stop::Block(Box::new(Blocked { wait, deadline, dst, done, timed_out, tail: self.in_tail.take() }))
+    }
+
+    /// Whether the waiting thread `t` can go on, and with what result: taking the lock it waited
+    /// for, if it was one.
+    fn ready(&mut self, t: usize) -> Option<u64> {
+        let State::Blocked(b) = &self.threads[t].state else { return None };
+        match &b.wait {
+            Wait::Thread(other) => {
+                let (other, done) = (*other, b.done);
+                if !matches!(self.threads[other].state, State::Done(_)) {
+                    return None;
+                }
+                if let Some(r) = &mut self.race {
+                    r.acquire(t, Sync::End(other));
+                }
+                Some(done)
+            }
+            Wait::Event(h) => {
+                let done = b.done;
+                let e = self.events.get_mut(h)?;
+                if !e.set {
+                    return None;
+                }
+                if !e.manual {
+                    e.set = false;
+                }
+                let h = *h;
+                if let Some(r) = &mut self.race {
+                    r.acquire(t, Sync::Handle(h));
+                }
+                Some(done)
+            }
+            Wait::Semaphore(h) => {
+                let done = b.done;
+                let (count, _) = self.semaphores.get_mut(h)?;
+                if *count <= 0 {
+                    return None;
+                }
+                *count -= 1;
+                let h = *h;
+                if let Some(r) = &mut self.race {
+                    r.acquire(t, Sync::Handle(h));
+                }
+                Some(done)
+            }
+            Wait::Lock(srw) => {
+                if self.locks.contains_key(srw) {
+                    return None;
+                }
+                let (srw, done) = (*srw, b.done);
+                self.locks.insert(srw, t);
+                // Found here, it is reported once the thread runs.
+                if let Err(Stop::Finding(m)) = self.lock_taken(t, srw) {
+                    self.pending = Some(m);
+                }
+                Some(done)
+            }
+            Wait::Cond { .. } => None,
+            // An endless sleep (`INFINITE`, no deadline) never ends (BUG 258).
+            Wait::Sleep => {
+                let (deadline, done) = (b.deadline, b.done);
+                (deadline.is_some_and(|d| self.host.millis(self.steps) >= d)).then_some(done)
+            }
+        }
+    }
+
+    /// Whether thread `t` could run now, changing nothing: running, or its wait over.
+    pub(super) fn can_go(&self, t: usize) -> bool {
+        match &self.threads[t].state {
+            State::Running => true,
+            State::Done(_) => false,
+            State::Blocked(b) => match &b.wait {
+                Wait::Thread(o) => matches!(self.threads[*o].state, State::Done(_)),
+                Wait::Event(h) => self.events.get(h).is_some_and(|e| e.set),
+                Wait::Semaphore(h) => self.semaphores.get(h).is_some_and(|(c, _)| *c > 0),
+                Wait::Lock(srw) => !self.locks.contains_key(srw),
+                Wait::Cond { .. } => false,
+                Wait::Sleep => b.deadline.is_some_and(|d| self.host.millis(self.steps) >= d),
+            },
+        }
+    }
+
+    /// Thread `t` has taken the lock at `srw`: it sees what the last holder did, and the locks it
+    /// holds besides are checked for a cycle in the order locks are taken.
+    fn lock_taken(&mut self, t: usize, srw: u64) -> Result<(), Stop> {
+        if self.race.is_none() {
+            return Ok(());
+        }
+        let held: Vec<u64> = self.locks.iter().filter(|&(l, &h)| h == t && *l != srw).map(|(l, _)| *l).collect();
+        let at = if t == self.cur { self.at_now_pub() } else { self.program_at(&self.threads[t].frames) };
+        let r = self.race.as_mut().unwrap();
+        r.acquire(t, Sync::Lock(srw));
+        let Some(c) = r.lock_taken(t, srw, &held, at) else { return Ok(()) };
+        let (other_thread, other_at) = c.other;
+        let (taken, held) = (self.describe_addr(c.taken), self.describe_addr(c.held));
+        let then = if c.through == 0 {
+            format!("but thread {} took them the other way round, {held} while holding {taken}, in {}", self.threads[other_thread].id, self.place_at(other_at))
+        } else {
+            format!(
+                "but locks are also taken in an order that leads from it back to {held} through {} more, starting with thread {} in {}",
+                c.through,
+                self.threads[other_thread].id,
+                self.place_at(other_at)
+            )
+        };
+        Err(Stop::Finding(format!(
+            "takes the lock at {taken} while holding the lock at {held}, {then}: threads taking them in both orders at once wait for each other forever"
+        )))
+    }
+
+    /// Wake the threads waiting on the condition variable at `cv`: the first, or all of them.
+    pub(super) fn wake(&mut self, cv: u64, all: bool) {
+        let Some(waiting) = self.conds.get_mut(&cv) else { return };
+        let woken: Vec<usize> = if all { std::mem::take(waiting) } else if waiting.is_empty() { Vec::new() } else { vec![waiting.remove(0)] };
+        for t in woken {
+            if let State::Blocked(b) = &mut self.threads[t].state
+                && let Wait::Cond { srw, .. } = b.wait
+            {
+                // Woken, it takes the lock again before its wait returns, with 1.
+                b.wait = Wait::Lock(srw);
+                b.done = 1;
+                b.deadline = None;
+            }
+        }
+    }
+
+    /// Run thread `t` from now on, keeping the running one's calls with it.
+    fn switch_to(&mut self, t: usize) {
+        if t == self.cur {
+            return;
+        }
+        let frames = std::mem::take(&mut self.frames);
+        self.threads[self.cur].frames = frames;
+        self.frames = std::mem::take(&mut self.threads[t].frames);
+        self.cur = t;
+    }
+
+    /// Choose the next thread to run and give it what its wait ended with; the end of the run when
+    /// none can.
+    pub(super) fn schedule(&mut self) -> Result<(), Stop> {
+        let n = self.threads.len();
+        let chosen = self.race.as_ref().is_some_and(|r| !matches!(r.scheduler.order, Order::Turns));
+        if chosen {
+            // The running thread first, unless it gave way of itself; then the others in order.
+            let preempted = std::mem::take(&mut self.preempted);
+            let cur = self.cur;
+            if !preempted && matches!(self.threads[cur].state, State::Running) {
+                self.race.as_mut().unwrap().scheduler.gave_way(cur);
+            }
+            let mut candidates: Vec<usize> = Vec::new();
+            if preempted && self.can_go(cur) {
+                candidates.push(cur);
+            }
+            candidates.extend((0..n).filter(|&t| t != cur && self.can_go(t)));
+            if candidates.is_empty() && self.can_go(cur) {
+                candidates.push(cur);
+            }
+            if !candidates.is_empty() {
+                let t = self.race.as_mut().unwrap().scheduler.pick(&candidates);
+                if matches!(self.threads[t].state, State::Running) {
+                    self.switch_to(t);
+                    return Ok(());
+                }
+                let result = self.ready(t).expect("a thread that can go is ready");
+                return self.resume(t, result);
+            }
+        }
+        // In turn from the one after this; this one last.
+        for k in 1..=n {
+            let t = (self.cur + k) % n;
+            match self.threads[t].state {
+                State::Running => {
+                    self.switch_to(t);
+                    return Ok(());
+                }
+                State::Blocked(_) => {
+                    if let Some(result) = self.ready(t) {
+                        return self.resume(t, result);
+                    }
+                }
+                State::Done(_) => {}
+            }
+        }
+        // None can go on: the nearest time limit runs out.
+        let next = (0..n)
+            .filter_map(|t| match &self.threads[t].state {
+                State::Blocked(b) => b.deadline.map(|d| (d, t)),
+                _ => None,
+            })
+            .min();
+        if let Some((deadline, t)) = next {
+            // As much time as the wait asked passes: on an isolated clock, and on the host for real.
+            let now = self.host.millis(self.steps);
+            if deadline > now {
+                self.host.wait(deadline - now);
+            }
+            let State::Blocked(b) = &mut self.threads[t].state else { unreachable!() };
+            let timed_out = b.timed_out;
+            b.deadline = None;
+            if let Wait::Cond { cv, srw } = b.wait {
+                // Its time out, it still takes the lock again before its wait returns 0.
+                if let Some(list) = self.conds.get_mut(&cv) {
+                    list.retain(|w| *w != t);
+                }
+                b.wait = Wait::Lock(srw);
+                b.done = timed_out;
+                self.threads[t].last_error = err::TIMEOUT;
+                return self.schedule();
+            }
+            return self.resume(t, timed_out);
+        }
+        Err(Stop::End(Box::new(End::Finding(self.deadlock()))))
+    }
+
+    /// Thread `t`, whose wait is over with `result`, running again.
+    fn resume(&mut self, t: usize, result: u64) -> Result<(), Stop> {
+        let State::Blocked(b) = std::mem::replace(&mut self.threads[t].state, State::Running) else { unreachable!() };
+        self.switch_to(t);
+        if let Some(m) = self.pending.take() {
+            return Err(Stop::Finding(m));
+        }
+        if let Some(d) = b.dst {
+            self.put_reg(d, result);
+        }
+        if let Some(returns) = b.tail {
+            self.finish_call(returns.then_some((result, 0xFF)))?;
+        }
+        Ok(())
+    }
+
+    /// Every thread waits for another: what each waits for, and where.
+    fn deadlock(&mut self) -> Finding {
+        let mut parts = Vec::new();
+        let cur = self.cur;
+        for t in 0..self.threads.len() {
+            let State::Blocked(b) = &self.threads[t].state else { continue };
+            let what = match &b.wait {
+                Wait::Thread(o) => format!("waits for thread {} to end", self.threads[*o].id),
+                Wait::Event(_) => "waits for an event no thread will set".to_string(),
+                Wait::Semaphore(_) => "waits for a semaphore no thread will release".to_string(),
+                Wait::Lock(srw) => match self.locks.get(srw) {
+                    Some(&o) => format!("waits for a lock thread {} holds", self.threads[o].id),
+                    None => "waits for a lock".to_string(),
+                },
+                Wait::Cond { .. } => "waits on a condition variable no thread will wake".to_string(),
+                Wait::Sleep => "sleeps".to_string(),
+            };
+            self.switch_to(t);
+            let at = self.place();
+            parts.push(format!("thread {} {what}, in {at}", self.threads[t].id));
+        }
+        self.switch_to(cur);
+        Finding { message: format!("deadlocks: every thread waits for another, and none can go on: {}", parts.join("; ")), stack: Vec::new() }
+    }
+
+    /// Whether another thread may still run: then this one gives way at the end of its slice.
+    pub(super) fn others_alive(&self) -> bool {
+        self.threads.iter().enumerate().any(|(t, th)| t != self.cur && !matches!(th.state, State::Done(_)))
+    }
+
+    // ------------------------------------------------------------------ the shims
+
+    /// The thread and synchronisation calls (`kernel32.dll`): their result, `Some(None)` for one
+    /// with none, or `None` when this is not one of them.
+    pub(super) fn thread_shim(&mut self, name: &str, args: &[(u64, u8)], dst: Option<VReg>) -> Result<Option<Option<u64>>, Stop> {
+        let arg = |i: usize| args.get(i).map_or(0, |a| a.0);
+        let r = match name {
+            "CreateThread" => {
+                let (start, param, flags, id_at) = (arg(2), arg(3), arg(4) as u32, arg(5));
+                if flags & 0x4 != 0 {
+                    return Ok(None);
+                }
+                let t = self.start_thread(start, param)?;
+                if id_at != 0 {
+                    self.mem.store(id_at, 4, self.threads[t].id as u64, 0xFF)?;
+                }
+                if let Some(r) = &mut self.race {
+                    r.started(self.cur, t);
+                }
+                let h = self.new_handle(super::shims::Handle::Thread(t));
+                self.choice_point();
+                Some(h)
+            }
+            "GetCurrentThreadId" => Some(self.threads[self.cur].id as u64),
+            "GetExitCodeThread" => match self.handles.get(&arg(0)) {
+                Some(super::shims::Handle::Thread(t)) => {
+                    // STILL_ACTIVE while it runs.
+                    let t = *t;
+                    let code = match self.threads[t].state {
+                        State::Done(code) => {
+                            if let Some(r) = &mut self.race {
+                                r.acquire(self.cur, Sync::End(t));
+                            }
+                            code as u64
+                        }
+                        _ => 259,
+                    };
+                    self.mem.store(arg(1), 4, code, 0xFF)?;
+                    Some(1)
+                }
+                _ => Some(0),
+            },
+            "GetThreadId" => match self.handles.get(&arg(0)) {
+                Some(super::shims::Handle::Thread(t)) => Some(self.threads[*t].id as u64),
+                _ => Some(0),
+            },
+            "WaitForSingleObject" => {
+                let (h, ms) = (arg(0), arg(1) & 0xFFFF_FFFF);
+                let wait = match self.handles.get(&h) {
+                    Some(super::shims::Handle::Thread(t)) => Wait::Thread(*t),
+                    Some(super::shims::Handle::Event) => Wait::Event(h),
+                    Some(super::shims::Handle::Semaphore) => Wait::Semaphore(h),
+                    _ => return Err(Stop::Finding(format!("waits on handle {h:#x}, which is neither a thread nor an event"))),
+                };
+                let blocked = Blocked { wait: wait.clone(), deadline: None, dst, done: WAIT_OBJECT_0, timed_out: WAIT_TIMEOUT, tail: None };
+                self.threads[self.cur].state = State::Blocked(blocked);
+                let now = self.ready(self.cur);
+                self.threads[self.cur].state = State::Running;
+                match now {
+                    Some(r) => Some(r),
+                    None if ms == 0 => Some(WAIT_TIMEOUT),
+                    None => return Err(self.block(wait, ms, dst, WAIT_OBJECT_0, WAIT_TIMEOUT)),
+                }
+            }
+            "Sleep" => {
+                // With other threads, it waits as they run, ready once its time has passed
+                // (BUG 256): it never wakes early, so time a program measures across it is there.
+                let ms = arg(0) & 0xFFFF_FFFF;
+                if self.others_alive() && ms > 0 {
+                    return Err(self.block(Wait::Sleep, ms, None, 0, 0));
+                }
+                if ms == 0 && self.others_alive() {
+                    self.in_tail = None;
+                    return Err(Stop::Yield);
+                }
+                self.host.wait(ms);
+                None
+            }
+            "CreateEventW" | "CreateEventA" => {
+                let h = self.new_handle(super::shims::Handle::Event);
+                self.events.insert(h, Event { manual: arg(1) != 0, set: arg(2) != 0 });
+                Some(h)
+            }
+            "SwitchToThread" => {
+                if self.others_alive() {
+                    self.in_tail = None;
+                    return Err(Stop::Yield);
+                }
+                Some(0)
+            }
+            "CreateSemaphoreA" | "CreateSemaphoreW" => {
+                let (initial, max) = (arg(1) as u32 as i32 as i64, arg(2) as u32 as i32 as i64);
+                if max <= 0 || initial < 0 || initial > max {
+                    return Ok(Some(Some(0)));
+                }
+                let h = self.new_handle(super::shims::Handle::Semaphore);
+                self.semaphores.insert(h, (initial, max));
+                Some(h)
+            }
+            "ReleaseSemaphore" => {
+                let (h, n, prev_at) = (arg(0), arg(1) as u32 as i32 as i64, arg(2));
+                let Some((count, max)) = self.semaphores.get_mut(&h) else {
+                    return Err(Stop::Finding(format!("releases handle {h:#x} with ReleaseSemaphore, which is not a semaphore")));
+                };
+                if n <= 0 || *count + n > *max {
+                    // More than its most: Windows refuses it, and the count stays.
+                    self.threads[self.cur].last_error = 298;
+                    Some(0)
+                } else {
+                    let prev = *count;
+                    *count += n;
+                    if prev_at != 0 {
+                        self.mem.store(prev_at, 4, prev as u64, 0xFF)?;
+                    }
+                    if let Some(r) = &mut self.race {
+                        r.release(self.cur, Sync::Handle(h));
+                    }
+                    self.choice_point();
+                    Some(1)
+                }
+            }
+            "SetEvent" | "ResetEvent" => match self.events.get_mut(&arg(0)) {
+                Some(e) => {
+                    e.set = name == "SetEvent";
+                    if e.set
+                        && let Some(r) = &mut self.race
+                    {
+                        r.release(self.cur, Sync::Handle(arg(0)));
+                    }
+                    self.choice_point();
+                    Some(1)
+                }
+                None => Some(0),
+            },
+            "InitializeSRWLock" => {
+                let srw = arg(0);
+                if let Some(&owner) = self.locks.get(&srw) {
+                    return Err(Stop::Finding(format!("initializes a lock thread {} holds", self.threads[owner].id)));
+                }
+                self.mem.store(srw, 8, 0, 0xFF)?;
+                None
+            }
+            "AcquireSRWLockExclusive" | "TryAcquireSRWLockExclusive" => {
+                let srw = arg(0);
+                self.mem.load(srw, 8)?;
+                match self.locks.get(&srw) {
+                    None => {
+                        self.locks.insert(srw, self.cur);
+                        self.lock_taken(self.cur, srw)?;
+                        self.choice_point();
+                        (name == "TryAcquireSRWLockExclusive").then_some(1)
+                    }
+                    Some(&owner) if owner == self.cur => {
+                        if name == "TryAcquireSRWLockExclusive" {
+                            Some(0)
+                        } else {
+                            return Err(Stop::Finding("takes a lock it already holds, which it would wait for forever".to_string()));
+                        }
+                    }
+                    Some(_) if name == "TryAcquireSRWLockExclusive" => Some(0),
+                    Some(_) => return Err(self.block(Wait::Lock(srw), INFINITE, None, 0, 0)),
+                }
+            }
+            "ReleaseSRWLockExclusive" => {
+                let srw = arg(0);
+                match self.locks.get(&srw) {
+                    Some(&owner) if owner == self.cur => {
+                        self.locks.remove(&srw);
+                        if let Some(r) = &mut self.race {
+                            r.release(self.cur, Sync::Lock(srw));
+                        }
+                        self.choice_point();
+                    }
+                    Some(&owner) => return Err(Stop::Finding(format!("releases a lock thread {} holds, not this one", self.threads[owner].id))),
+                    None => return Err(Stop::Finding("releases a lock no thread holds".to_string())),
+                }
+                None
+            }
+            "SleepConditionVariableSRW" => {
+                let (cv, srw, ms) = (arg(0), arg(1), arg(2) & 0xFFFF_FFFF);
+                if self.locks.get(&srw) != Some(&self.cur) {
+                    return Err(Stop::Finding("waits on a condition variable without holding the lock it names".to_string()));
+                }
+                self.mem.load(cv, 8)?;
+                self.locks.remove(&srw);
+                if let Some(r) = &mut self.race {
+                    r.release(self.cur, Sync::Lock(srw));
+                }
+                self.conds.entry(cv).or_default().push(self.cur);
+                return Err(self.block(Wait::Cond { cv, srw }, ms, dst, 1, 0));
+            }
+            "WakeConditionVariable" | "WakeAllConditionVariable" => {
+                self.wake(arg(0), name == "WakeAllConditionVariable");
+                None
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(r))
+    }
+
+    /// A new thread, running the function at `start` with `param`.
+    fn start_thread(&mut self, start: u64, param: u64) -> Result<usize, Stop> {
+        let Some(code) = self.code_of(start) else {
+            return Err(Stop::Finding(format!("starts a thread at address {start:#x}, which is no function of the program")));
+        };
+        let t = self.threads.len();
+        let frame = self.new_frame(code, &[(param, 0xFF)], None);
+        self.threads.push(Thread::new(t, vec![frame]));
+        Ok(t)
+    }
+
+    pub(super) fn new_handle(&mut self, h: super::shims::Handle) -> u64 {
+        self.next_handle += 4;
+        let id = HANDLE_TAG | self.next_handle;
+        self.handles.insert(id, h);
+        id
+    }
+
+    /// A finding's message on another thread than the program's first says which.
+    pub(super) fn on_thread(&self, message: String) -> String {
+        if self.cur == 0 { message } else { format!("{message} (on thread {})", self.threads[self.cur].id) }
+    }
+}

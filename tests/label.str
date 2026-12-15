@@ -1,0 +1,327 @@
+//! Acceptance tests for `kit.text.label` (Text 1).
+//! Platform font assumption: Windows standard fonts (`Segoe UI`, `Consolas`).
+use kit.text.atlas
+use kit.text.font
+use kit.text.label
+use kit.text.typography
+use std.math
+use std.mem
+use std.time
+
+type CountingAlloc = {
+    backing: mem.Allocator,
+    allocs: i64 = 0,
+}
+
+fn CountingAlloc.alloc(self: *CountingAlloc, size: u64, align: u64) -> ?*u8 {
+    self.allocs += 1
+    return self.backing.alloc(size, align)
+}
+
+fn CountingAlloc.resize(self: *CountingAlloc, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    return self.backing.resize(ptr, old_size, new_size, align)
+}
+
+fn CountingAlloc.free(self: *CountingAlloc, ptr: *u8, size: u64, align: u64) {
+    self.backing.free(ptr, size, align)
+}
+
+/// Fake uploader draining pending atlas uploads and returning total simulated dirty bytes.
+fn fake_upload_all(pages: *atlas.Atlas, ack_transfers: bool, out_uploads: *i64) -> i64 {
+    var total_bytes: i64 = 0
+    loop i in 0..pages.count as i64 {
+        var u = atlas.Upload {}
+        if !pages.pending(i as i32, &u) { continue }
+        let w = u.bounds.right - u.bounds.left
+        let h = u.bounds.bottom - u.bounds.top
+        assert(w > 0 && h > 0 && u.stride == pages.width && u.data != null)
+        total_bytes += w as i64 * h as i64
+        out_uploads.* += 1
+        if ack_transfers {
+            assert(pages.ack(u))
+        }
+    }
+    return total_bytes
+}
+
+test "measure and draw across widths, scales, empty, UTF-8, combining, RTL, fallback, ellipsis and overlong word" {
+    var ctx = label.Context.new(&mem.heap)
+    defer ctx.free()
+    assert(ctx.init())
+
+    var pages = atlas.Atlas.new(&mem.heap)
+    defer pages.free()
+    assert(pages.init(256, 256, 4))
+
+    var lbl = label.Label.new(&mem.heap)
+    defer lbl.free()
+
+    let base_style = label.Style {
+        font: font.Spec { family: "Segoe UI", size: 16.0 },
+        scale: 1.0,
+        wrap: true,
+        overflow: typography.Overflow.Clip,
+    }
+    lbl.set_style(base_style)
+
+    // 1. Empty text: zero width, positive line height & baseline, empty ink, 0 quads
+    lbl.set_text("")
+    let m_empty = lbl.measure(&ctx, label.Constraints {})
+    assert(m_empty != null && m_empty.width_px == 0 && m_empty.height_px > 0 && m_empty.baseline_px > 0)
+    assert(m_empty.ink.left == 0 && m_empty.ink.right == 0)
+    assert(pages.begin_frame())
+    assert(lbl.prepare(&ctx, &pages, label.Constraints {}, 10, 10, atlas.Rect { right: 400, bottom: 200 }, 0xFFFFFF, 255))
+    assert(lbl.quads().len == 0)
+    pages.end_frame()
+
+    // 2. Same label at multiple widths & scales: metrics match layout and scale up monotonically
+    lbl.set_text("Reach the airlock bulkhead before pressure drops")
+    let m_wide = lbl.measure(&ctx, label.Constraints { max_width: 400 })
+    let m_narrow = lbl.measure(&ctx, label.Constraints { max_width: 110 })
+    assert(m_wide != null && m_narrow != null)
+    assert(m_narrow.lines > m_wide.lines && m_narrow.height_px > m_wide.height_px)
+    assert(m_narrow.width_px <= 115)
+
+    var s15 = base_style
+    s15.scale = 1.5
+    lbl.set_style(s15)
+    let m_scaled = lbl.measure(&ctx, label.Constraints { max_width: 400 })
+    assert(m_scaled != null && m_scaled.height_px > m_wide.height_px && m_scaled.width_px > m_wide.width_px)
+
+    // 3. Ellipsis on single line (max_lines = 1, Overflow.Ellipsis)
+    var s_ell = base_style
+    s_ell.wrap = false
+    s_ell.max_lines = 1
+    s_ell.overflow = typography.Overflow.Ellipsis
+    lbl.set_style(s_ell)
+    let m_ell = lbl.measure(&ctx, label.Constraints { max_width: 90 })
+    assert(m_ell != null && m_ell.lines == 1 && m_ell.truncated)
+
+    // 4. Overlong unbreakable word wraps across multiple lines without failing
+    lbl.set_style(base_style)
+    lbl.set_text("SUPERLONGUNBREAKABLEIDENTIFIERTESTSTRING")
+    let m_over = lbl.measure(&ctx, label.Constraints { max_width: 80 })
+    assert(m_over != null && m_over.lines >= 2)
+
+    // 5. UTF-8 combining marks (Cafe + combining acute U+0301) and RTL (Hebrew) + fallback chain
+    let fb_face = ctx.face(font.Spec { family: "Segoe UI", size: 16.0 }, 1.0)
+    assert(fb_face != null)
+    var chain: [1]*font.Face = [fb_face]
+    var s_mono = base_style
+    s_mono.font = font.Spec { family: "Consolas", size: 16.0 }
+    lbl.set_style(s_mono)
+    lbl.set_fallback(chain[0..1])
+    lbl.set_text("Cafe\xCC\x81 \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D")
+    let m_utf = lbl.measure(&ctx, label.Constraints { max_width: 300 })
+    assert(m_utf != null && m_utf.width_px > 0 && m_utf.ink.right > m_utf.ink.left)
+    assert(pages.begin_frame())
+    assert(lbl.prepare(&ctx, &pages, label.Constraints { max_width: 300 }, 10, 10, atlas.Rect { right: 400, bottom: 200 }, 0xFFFFFF, 255))
+    assert(lbl.quads().len > 0)
+    pages.end_frame()
+}
+
+test "1000 unchanged warm frames, translation and tint have zero shaping, builds, uploads and allocs" {
+    var ca = CountingAlloc { backing: &mem.heap }
+    var ctx = label.Context.new(&ca)
+    defer ctx.free()
+    assert(ctx.init())
+
+    var pages = atlas.Atlas.new(&ca)
+    defer pages.free()
+    assert(pages.init(256, 256, 2))
+
+    var lbl = label.Label.new(&ca)
+    defer lbl.free()
+    lbl.set_style(label.Style { font: font.Spec { family: "Consolas", size: 18.0 }, scale: 1.0 })
+    lbl.set_text("OBJECTIVE: SECURE BAY 04")
+
+    let cons = label.Constraints { max_width: 320 }
+    let clip = atlas.Rect { right: 640, bottom: 360 }
+
+    // Warm-up frame
+    assert(pages.begin_frame())
+    assert(lbl.prepare(&ctx, &pages, cons, 20, 20, clip, 0xE8F0FF, 255))
+    var warm_uploads: i64 = 0
+    let warm_bytes = fake_upload_all(&pages, true, &warm_uploads)
+    pages.end_frame()
+    assert(warm_bytes > 0 && warm_uploads > 0 && lbl.shape_count == 1 && lbl.build_count == 1)
+
+    let allocs_0 = ca.allocs
+    let shapes_0 = lbl.shape_count
+    let builds_0 = lbl.build_count
+    var steady_uploads: i64 = 0
+    var steady_bytes: i64 = 0
+
+    // 1,000 unchanged frames
+    loop _ in 0..1000 {
+        assert(pages.begin_frame())
+        assert(lbl.prepare(&ctx, &pages, cons, 20, 20, clip, 0xE8F0FF, 255))
+        steady_bytes += fake_upload_all(&pages, true, &steady_uploads)
+        pages.end_frame()
+    }
+    assert(lbl.shape_count == shapes_0)
+    assert(lbl.build_count == builds_0)
+    assert(lbl.retain_count == 1000)
+    assert(steady_uploads == 0 && steady_bytes == 0)
+    assert(ca.allocs == allocs_0)
+
+    // Translation + tint + opacity within clip reuse retained batch in-place (zero shaping/builds/allocs/uploads)
+    let first_left_before = lbl.quads()[0].left
+    assert(pages.begin_frame())
+    assert(lbl.prepare(&ctx, &pages, cons, 80, 45, clip, 0xFFAA44, 180))
+    steady_bytes += fake_upload_all(&pages, true, &steady_uploads)
+    pages.end_frame()
+    assert(lbl.shape_count == shapes_0 && lbl.build_count == builds_0)
+    assert(steady_uploads == 0 && steady_bytes == 0 && ca.allocs == allocs_0)
+    assert(lbl.quads()[0].left == first_left_before + 60)
+    assert(lbl.quads()[0].rgb == 0xFFAA44 && lbl.quads()[0].opacity == 180)
+}
+
+test "numeric readout edits in same buffer, partial dirty region, failed transfer retry and stale ack" {
+    var ctx = label.Context.new(&mem.heap)
+    defer ctx.free()
+    assert(ctx.init())
+
+    var pages = atlas.Atlas.new(&mem.heap)
+    defer pages.free()
+    assert(pages.init(256, 256, 2))
+
+    var lbl = label.Label.new(&mem.heap)
+    defer lbl.free()
+    lbl.set_style(label.Style { font: font.Spec { family: "Consolas", size: 20.0 }, scale: 1.0 })
+    let cons = label.Constraints {}
+    let clip = atlas.Rect { right: 400, bottom: 100 }
+
+    // Mutate the SAME stack buffer address to verify set_text compares content bytes
+    var buf: [8]u8 = ['A', 'M', 'M', 'O', ' ', '0', '1', 0]
+    lbl.set_text(buf[0..7])
+    assert(pages.begin_frame())
+    assert(lbl.prepare(&ctx, &pages, cons, 10, 10, clip, 0xFFFFFF, 255))
+    var u_cnt: i64 = 0
+    let init_bytes = fake_upload_all(&pages, true, &u_cnt)
+    pages.end_frame()
+    assert(init_bytes > 0)
+
+    // Change '1' -> '2' at the same buffer address: only '2' is new, so dirty region is much smaller than initial
+    buf[6] = '2'
+    lbl.set_text(buf[0..7])
+    assert(pages.begin_frame())
+    assert(lbl.prepare(&ctx, &pages, cons, 10, 10, clip, 0xFFFFFF, 255))
+    // Capture upload but simulate FAILED transfer (do NOT ack!)
+    var failed_u = atlas.Upload {}
+    assert(pages.pending(0, &failed_u))
+    let edit_bytes = (failed_u.bounds.right - failed_u.bounds.left) as i64 * (failed_u.bounds.bottom - failed_u.bounds.top) as i64
+    assert(edit_bytes > 0 && edit_bytes < init_bytes && failed_u.stride == 256)
+    pages.end_frame()
+
+    // Retry next frame: pending upload is STILL present until acknowledged
+    assert(pages.begin_frame())
+    assert(lbl.prepare(&ctx, &pages, cons, 10, 10, clip, 0xFFFFFF, 255))
+    var retry_u = atlas.Upload {}
+    assert(pages.pending(0, &retry_u))
+    assert(pages.ack(retry_u))
+    pages.end_frame()
+
+    // Add '3', creating a newer revision; then verify stale ack (retry_u) fails and does NOT clear the new dirty region
+    buf[6] = '3'
+    lbl.set_text(buf[0..7])
+    assert(pages.begin_frame())
+    assert(lbl.prepare(&ctx, &pages, cons, 10, 10, clip, 0xFFFFFF, 255))
+    assert(!pages.ack(retry_u))
+    var newer_u = atlas.Upload {}
+    assert(pages.pending(0, &newer_u) && newer_u.revision > retry_u.revision)
+    assert(pages.ack(newer_u))
+    pages.end_frame()
+}
+
+test "eviction recovery, moving clipped label into view, scale change and undersized atlas" {
+    var ctx = label.Context.new(&mem.heap)
+    defer ctx.free()
+    assert(ctx.init())
+
+    var pages = atlas.Atlas.new(&mem.heap)
+    defer pages.free()
+    // Tiny 1-page atlas (48x48) to force eviction across frames
+    assert(pages.init(48, 48, 1))
+
+    var a = label.Label.new(&mem.heap)
+    defer a.free()
+    var b = label.Label.new(&mem.heap)
+    defer b.free()
+    let st = label.Style { font: font.Spec { family: "Consolas", size: 16.0 }, scale: 1.0 }
+    a.set_style(st)
+    b.set_style(st)
+    a.set_text("ALPHA")
+
+    let clip = atlas.Rect { right: 500, bottom: 100 }
+    assert(pages.begin_frame())
+    assert(a.prepare(&ctx, &pages, label.Constraints {}, 10, 10, clip, 0xFFFFFF, 255))
+    let shapes_a = a.shape_count
+    pages.end_frame()
+
+    // Force page eviction across several frames of distinct glyphs
+    let fillers: [4]str = ["BCDEF", "GHIJK", "LMNOP", "QRSTU"]
+    loop fi in 0..4 {
+        b.set_text(fillers[fi])
+        assert(pages.begin_frame())
+        assert(b.prepare(&ctx, &pages, label.Constraints {}, 10, 40, clip, 0xFFFFFF, 255))
+        pages.end_frame()
+    }
+    assert(pages.evictions > 0)
+
+    // Unchanged `a` detects stale generation, rebuilds from cached runs WITHOUT re-shaping
+    assert(pages.begin_frame())
+    assert(a.prepare(&ctx, &pages, label.Constraints {}, 10, 10, clip, 0xFFFFFF, 255))
+    assert(a.shape_count == shapes_a && a.build_count == 2 && a.quads().len > 0)
+    pages.end_frame()
+
+    // Clipped label moved into view reveals previously hidden glyphs with valid UVs
+    var normal = atlas.Atlas.new(&mem.heap)
+    defer normal.free()
+    assert(normal.init(256, 256, 2))
+    let tight_clip = atlas.Rect { left: 100, top: 0, right: 300, bottom: 100 }
+    assert(normal.begin_frame())
+    assert(a.prepare(&ctx, &normal, label.Constraints {}, 0, 10, tight_clip, 0xFFFFFF, 255))
+    assert(a.quads().len == 0) // completely left of clip
+    assert(a.prepare(&ctx, &normal, label.Constraints {}, 110, 10, tight_clip, 0xFFFFFF, 255))
+    assert(a.quads().len > 0)
+    let q0 = a.quads()[0]
+    assert(q0.u0 >= 0.0 as f32 && q0.u1 <= 1.0 as f32 && q0.u1 > q0.u0)
+    normal.end_frame()
+
+    // Undersized atlas (8x8 cannot fit 24px glyphs): returns false with 0 quads (no partial label, no trap)
+    var tiny = atlas.Atlas.new(&mem.heap)
+    defer tiny.free()
+    assert(tiny.init(8, 8, 1))
+    a.set_style(label.Style { font: font.Spec { family: "Segoe UI", size: 24.0 }, scale: 1.0 })
+    assert(tiny.begin_frame())
+    assert(!a.prepare(&ctx, &tiny, label.Constraints {}, 0, 0, clip, 0xFFFFFF, 255))
+    assert(a.quads().len == 0)
+    tiny.end_frame()
+
+    // Recovers cleanly on normal atlas after undersized failure
+    assert(normal.begin_frame())
+    assert(a.prepare(&ctx, &normal, label.Constraints {}, 10, 10, clip, 0x80FF80, 220))
+    assert(a.quads().len > 0 && a.quads()[0].rgb == 0x80FF80 && a.quads()[0].opacity == 220)
+    normal.end_frame()
+}
+
+test "a hidden label can fade back in at the same position without reshaping" {
+    var ctx = label.Context.new(&mem.heap)
+    defer ctx.free()
+    var pages = atlas.Atlas.new(&mem.heap)
+    defer pages.free()
+    var item = label.Label.new(&mem.heap)
+    defer item.free()
+    assert(ctx.init() && pages.init(256,256,1))
+    item.set_text("Restore power")
+    let clip = atlas.Rect { right:256,bottom:64 }
+    loop i in 0..3 {
+        assert(pages.begin_frame())
+        let opacity: u8 = if i == 1 { 0 } else { 255 }
+        assert(item.prepare(&ctx,&pages,label.Constraints {},0,0,clip,0xffffff,opacity))
+        assert((item.quads().len > 0) == (opacity != 0))
+        pages.end_frame()
+    }
+    assert(item.shape_count == 1)
+}

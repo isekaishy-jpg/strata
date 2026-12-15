@@ -1,0 +1,279 @@
+//! Controllable deterministic musical generator for `kit.music` (Phase 5).
+//!
+//! Uses `kit.random.key` (Philox4x32 keyed streams) so each part (harmony, bass, melody,
+//! counter-melody, percussion) derives an isolated deterministic key:
+//! - Changing `melody_seed` or regenerating the melody track leaves harmony, bass, and
+//!   percussion bit-for-bit identical!
+//! - Supports arbitrary meters (4/4, 3/4, 6/8, 5/4), modes (Ionian, Dorian, Lydian,
+//!   Aeolian, Mixolydian, etc.), and structured multi-section forms (Intro - A - B - A' - Outro).
+
+use std.mem
+use kit.random.key as rkey
+use kit.random.stream as rstream
+use score
+
+up type MusicBrief = {
+    title: str = "GeneratedPiece",
+    seed: u64 = 1001,
+    // Independent per-part seeds (0 = derive from master `seed`)
+    harmony_seed: u64 = 0,
+    bass_seed: u64 = 0,
+    melody_seed: u64 = 0,
+    counter_seed: u64 = 0,
+    drums_seed: u64 = 0,
+    root_midi: i64 = 62, // D4
+    mode: score.Mode = score.Mode.Dorian,
+    bpm: f64 = 108.0,    // quarter-note BPM (for 6/8 @ 80 dotted-quarter, use 120.0!)
+    meter_num: i64 = 4,
+    meter_den: i64 = 4,
+    bars: i64 = 48,
+    density: f64 = 0.65,
+    swing: f64 = 0.0,
+    // Patch indices from `kit.synth.engines`
+    patch_harmony: i64 = 15, // NylonHarp
+    patch_bass: i64 = 3,     // WarmBass
+    patch_melody: i64 = 17,  // GlassMarimba
+    patch_counter: i64 = 2,  // AirPad
+    patch_kick: i64 = 21,
+    patch_snare: i64 = 23,
+    patch_hat: i64 = 24,
+}
+
+fn part_key(master: u64, override_seed: u64, label: str) -> rkey.Key {
+    if override_seed != 0 {
+        return rkey.Key.derive_name(rkey.Key.from_seed(override_seed), label)
+    }
+    return rkey.Key.derive_name(rkey.Key.from_seed(master), label)
+}
+
+/// Generate a complete, multi-section, deterministic `score.Score` from `brief`.
+/// Track layout:
+/// 0 = Harmony, 1 = Bass, 2 = Melody, 3 = Counter/Pad, 4 = Kick, 5 = Brush/Snare, 6 = Hat/Tick
+up fn generate(alloc: mem.Allocator, brief: MusicBrief) -> score.Score {
+    var sc = score.Score.init(alloc, brief.title, brief.bpm, brief.meter_num, brief.meter_den)
+    let t_harm  = sc.add_track("Harmony", brief.patch_harmony, 0, 0.80, -0.10)
+    let t_bass  = sc.add_track("Bass",    brief.patch_bass,    1, 0.90,  0.00)
+    let t_mel   = sc.add_track("Melody",  brief.patch_melody,  2, 0.95,  0.12)
+    let t_pad   = sc.add_track("Counter", brief.patch_counter, 3, 0.65, -0.18)
+    let t_kick  = sc.add_track("Kick",    brief.patch_kick,    9, 0.85,  0.00)
+    let t_snare = sc.add_track("Snare",   brief.patch_snare,   9, 0.72, -0.12)
+    let t_hat   = sc.add_track("Hat",     brief.patch_hat,     9, 0.55,  0.22)
+
+    let bt = score.bar_ticks(brief.meter_num, brief.meter_den)
+    let is_68 = (brief.meter_num == 6 && brief.meter_den == 8)
+    let k_harm = part_key(brief.seed, brief.harmony_seed, "harmony")
+    let k_bass = part_key(brief.seed, brief.bass_seed, "bass")
+    let k_mel  = part_key(brief.seed, brief.melody_seed, "melody")
+    let k_cnt  = part_key(brief.seed, brief.counter_seed, "counter")
+    let k_drm  = part_key(brief.seed, brief.drums_seed, "drums")
+
+    // Choose 8-bar A-section and B-section harmonic progressions (scale degrees 0..6)
+    let prog_bank_a = [
+        [0, 3, 5, 4, 0, 5, 3, 4],
+        [0, 5, 3, 4, 2, 5, 1, 4],
+        [0, 2, 3, 0, 5, 3, 4, 0],
+        [0, 6, 5, 3, 0, 4, 5, 0],
+    ]
+    let prog_bank_b = [
+        [3, 4, 2, 5, 3, 1, 4, 4],
+        [5, 3, 0, 4, 5, 2, 3, 4],
+        [3, 0, 5, 4, 2, 5, 3, 4],
+        [5, 4, 3, 2, 1, 3, 4, 0],
+    ]
+    var st_h = rstream.Stream.new(k_harm)
+    let pa_idx = st_h.below(4) as i64
+    let pb_idx = st_h.below(4) as i64
+
+    // Generate a 4-bar melodic motif (degrees) that recurs and varies across the form
+    var motif_deg: [8]i64 = [0; 8]
+    loop i in 0..8 {
+        var st_m = rstream.Stream.at(k_mel, i as u64)
+        motif_deg[i] = st_m.below(7) as i64
+    }
+
+    // Form over bars: Intro(0..7), A(8..15), B(16..23), A'(24..31), Bridge(32..39), Outro(40..47)
+    loop bar in 0..brief.bars {
+        let bar_start = bar * bt
+        let sec_idx = (bar / 8) % 6
+        let in_b = (sec_idx == 2 || sec_idx == 4)
+        let is_intro = (bar < 4)
+        let is_outro = (bar >= brief.bars - 4)
+        let energy = if is_intro { 0.45 } else if is_outro { 0.50 } else if sec_idx == 3 { 1.0 } else if in_b { 0.85 } else { 0.72 }
+
+        if (bar % 8) == 0 {
+            var sname = "Outro"
+            if sec_idx == 0 {
+                sname = "Intro"
+            } else if sec_idx == 1 {
+                sname = "A"
+            } else if sec_idx == 2 {
+                sname = "B"
+            } else if sec_idx == 3 {
+                sname = "A_Peak"
+            } else if sec_idx == 4 {
+                sname = "Bridge"
+            }
+            sc.add_marker(bar_start, sname)
+        }
+
+        let deg = if in_b { prog_bank_b[pb_idx][bar % 8] } else { prog_bank_a[pa_idx][bar % 8] }
+        let c0 = score.scale_note(brief.root_midi, brief.mode, deg)
+        let c1 = score.scale_note(brief.root_midi, brief.mode, deg + 2)
+        let c2 = score.scale_note(brief.root_midi, brief.mode, deg + 4)
+        let c3 = score.scale_note(brief.root_midi, brief.mode, deg + 6)
+        let chord = [c0, c1, c2, c3]
+
+        // 1. Harmony (arpeggiated harp/keys in 6/8 or rhythmic voicing in 4/4)
+        var bk_h = rstream.Stream.at(k_harm, bar as u64)
+        if is_68 {
+            // Flowing 6/8 compound eighth-note arpeggio (6 eighth notes = 480 ticks each)
+            let order = [0, 1, 2, 3, 2, 1]
+            loop s in 0..6 {
+                let p = chord[order[s]]
+                let vel = (if s == 0 || s == 3 { 0.68 } else { 0.48 }) * energy
+                sc.add_note(score.NoteEvent {
+                    track: t_harm,
+                    start_tick: bar_start + s * 480,
+                    dur_tick: if s == 5 { 460 } else { 700 },
+                    pitch: p,
+                    velocity: vel,
+                    pan: -0.30 + (s as f64) * 0.12,
+                })
+            }
+        } else {
+            // Rolled warm chord + gentle mid-bar comping
+            loop k in 0..4 {
+                sc.add_note(score.NoteEvent {
+                    track: t_harm,
+                    start_tick: bar_start + k * 24,
+                    dur_tick: bt - 80,
+                    pitch: chord[k],
+                    velocity: (0.58 - (k as f64) * 0.04) * energy,
+                    pan: -0.35 + (k as f64) * 0.24,
+                })
+            }
+            if energy > 0.65 && bk_h.unit_f64() < brief.density {
+                sc.add_note(score.NoteEvent {
+                    track: t_harm,
+                    start_tick: bar_start + bt / 2,
+                    dur_tick: bt / 3,
+                    pitch: chord[2] + 12,
+                    velocity: 0.42 * energy,
+                    pan: 0.35,
+                })
+            }
+        }
+
+        // 2. Bass (root + fifth / octave movement)
+        var bk_b = rstream.Stream.at(k_bass, bar as u64)
+        let bass_root = c0 - 24
+        if is_68 {
+            sc.add_note(score.NoteEvent {
+                track: t_bass, start_tick: bar_start, dur_tick: 1380,
+                pitch: bass_root, velocity: 0.80 * energy,
+            })
+            if !is_outro {
+                let p2 = if bk_b.unit_f64() < 0.55 { bass_root + 7 } else { bass_root + 12 }
+                sc.add_note(score.NoteEvent {
+                    track: t_bass, start_tick: bar_start + 1440, dur_tick: 1200,
+                    pitch: p2, velocity: 0.66 * energy,
+                })
+            }
+        } else {
+            sc.add_note(score.NoteEvent {
+                track: t_bass, start_tick: bar_start, dur_tick: bt / 2 + 240,
+                pitch: bass_root, velocity: 0.84 * energy,
+            })
+            if !is_outro && energy > 0.5 {
+                let p2 = if bk_b.unit_f64() < 0.5 { bass_root + 12 } else { bass_root + 7 }
+                sc.add_note(score.NoteEvent {
+                    track: t_bass, start_tick: bar_start + (bt * 5) / 8, dur_tick: bt / 3,
+                    pitch: p2, velocity: 0.68 * energy,
+                })
+            }
+        }
+
+        // 3. Counter / Air Pad (sustained upper harmony from bar 4 onward)
+        var bk_c = rstream.Stream.at(k_cnt, bar as u64)
+        if !is_intro && ((bar % 2) == 0) {
+            let p_hi = if bk_c.unit_f64() < 0.5 { c2 + 12 } else { c3 }
+            sc.add_note(score.NoteEvent {
+                track: t_pad,
+                start_tick: bar_start,
+                dur_tick: bt * 2 - 120,
+                pitch: p_hi,
+                velocity: 0.42 * energy,
+                pan: -0.22,
+            })
+        }
+
+        // 4. Melody (phrased motif with breathing rests and cadence on bar 7 of each 8-bar phrase)
+        let bk_m = rkey.Key.derive(k_mel, bar as u64)
+        let phrase_bar = bar % 8
+        if bar >= 2 && (!is_outro || phrase_bar < 6) {
+            let slots: i64 = if is_68 { 6 } else { 8 }
+            let slot_ticks = bt / slots
+            var s: i64 = 0
+            loop s < slots {
+                var sk = rstream.Stream.at(bk_m, s as u64)
+                let prob = if s == 0 { 0.82 } else if is_68 && s == 3 { 0.78 } else { 0.42 * brief.density }
+                if sk.unit_f64() < prob {
+                    var mdeg = motif_deg[(bar + s) % 8]
+                    if in_b { mdeg += 2 }
+                    if phrase_bar == 7 && s >= slots - 2 { mdeg = 0 } // resolve to tonic at phrase end
+                    let oct_shift: i64 = if sec_idx == 3 && sk.unit_f64() < 0.35 { 12 } else { 0 }
+                    let pitch = score.scale_note(brief.root_midi + 12, brief.mode, mdeg) + oct_shift
+                    let dur_slots: i64 = if sk.unit_f64() < 0.45 { 2 } else { 1 }
+                    var dur = slot_ticks * dur_slots - 30
+                    if bar_start + s * slot_ticks + dur > bar_start + bt { dur = (bar_start + bt) - (bar_start + s * slot_ticks) - 20 }
+                    if dur > 60 {
+                        sc.add_note(score.NoteEvent {
+                            track: t_mel,
+                            start_tick: bar_start + s * slot_ticks,
+                            dur_tick: dur,
+                            pitch: pitch,
+                            velocity: (0.70 + 0.22 * sk.unit_f64()) * energy,
+                            pan: 0.14,
+                        })
+                    }
+                    s += dur_slots
+                } else {
+                    s += 1
+                }
+            }
+        }
+
+        // 5. Percussion (enters after intro, pulls back on outro)
+        var bk_d = rstream.Stream.at(k_drm, bar as u64)
+        if !is_intro && !is_outro {
+            if is_68 {
+                // Gentle 6/8 pulse: kick on 1, brush on 4, ticks on 1..6
+                sc.add_note(score.NoteEvent { track: t_kick, start_tick: bar_start, dur_tick: 360, pitch: 36, velocity: 0.78 * energy })
+                sc.add_note(score.NoteEvent { track: t_snare, start_tick: bar_start + 1440, dur_tick: 360, pitch: 38, velocity: 0.62 * energy })
+                if bk_d.unit_f64() < 0.4 {
+                    sc.add_note(score.NoteEvent { track: t_kick, start_tick: bar_start + 2400, dur_tick: 300, pitch: 36, velocity: 0.48 * energy })
+                }
+                loop s in 0..6 {
+                    let v = if s == 0 || s == 3 { 0.45 } else { 0.28 }
+                    sc.add_note(score.NoteEvent { track: t_hat, start_tick: bar_start + s * 480, dur_tick: 200, pitch: 42, velocity: v * energy })
+                }
+            } else {
+                // 4/4 groove
+                sc.add_note(score.NoteEvent { track: t_kick, start_tick: bar_start, dur_tick: 400, pitch: 36, velocity: 0.85 * energy })
+                sc.add_note(score.NoteEvent { track: t_kick, start_tick: bar_start + 2400, dur_tick: 360, pitch: 36, velocity: 0.62 * energy })
+                sc.add_note(score.NoteEvent { track: t_snare, start_tick: bar_start + 960, dur_tick: 400, pitch: 38, velocity: 0.66 * energy })
+                sc.add_note(score.NoteEvent { track: t_snare, start_tick: bar_start + 2880, dur_tick: 400, pitch: 38, velocity: 0.72 * energy })
+                loop s in 0..8 {
+                    let v = if (s % 2) == 0 { 0.42 } else { 0.25 }
+                    sc.add_note(score.NoteEvent { track: t_hat, start_tick: bar_start + s * 480, dur_tick: 220, pitch: 42, velocity: v * energy })
+                }
+            }
+        }
+    }
+
+    if brief.swing > 0.001 {
+        sc.apply_swing(-1, 480, brief.swing)
+    }
+    sc.sort_notes()
+    return sc
+}

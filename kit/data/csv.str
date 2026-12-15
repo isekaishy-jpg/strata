@@ -1,0 +1,278 @@
+//! CSV (RFC 4180). Unquoted fields, and quoted ones without `""` in them, are views into the
+//! input; a quoted field with `""` is unescaped into memory from the allocator given, as are the
+//! table's arrays of rows and fields. Text after a closing quote is an error, as RFC 4180 has it.
+
+use std.mem
+use std.vec
+use std.str as s
+test use std.str
+
+up type CsvErr =
+    | UnterminatedQuote
+    | TextAfterQuote
+
+up type CsvRow = {
+    fields: []str,
+}
+
+up type CsvTable = {
+    rows: []CsvRow,
+}
+
+// A row's fields, copied out of the reused row being read into an array of exactly their size.
+fn finish_row(v: *vec.Vec[str], arena: mem.Allocator) -> []str {
+    let fields = mem.alloc_array[str](arena, v.len)
+    loop i in 0..v.len { fields[i] = v.ptr[i] }
+    return fields[0..v.len]
+}
+
+/// The rows of `input`, in memory from `arena`.
+up fn parse(input: str, arena: mem.Allocator) -> CsvTable ! CsvErr {
+    // The rows and the row being read grow as they must; the table gets an exact copy of the rows.
+    var rows = vec.Vec.new[CsvRow](arena)
+    defer rows.free()
+    var cur_row = vec.Vec.new[str](arena)
+    defer cur_row.free()
+
+    var i: i64 = 0
+    let n = input.len
+
+    loop i < n {
+        // Parse one field
+        if input[i] == '"' {
+            i += 1 // skip opening quote
+            let start = i
+            var has_escaped = false
+            var closed = false
+            var out_len: i64 = 0
+
+            // Scan to closing quote
+            loop i < n {
+                if input[i] == '"' {
+                    if i + 1 < n && input[i + 1] == '"' {
+                        has_escaped = true
+                        out_len += 1
+                        i += 2
+                        continue
+                    }
+                    closed = true
+                    break
+                }
+                out_len += 1
+                i += 1
+            }
+            if !closed {
+                return err(CsvErr.UnterminatedQuote)
+            }
+            let end = i
+            i += 1 // skip closing quote
+            // A quoted field ends at its closing quote: only a comma or the end of the line
+            // may come next (RFC 4180).
+            if i < n && input[i] != ',' && input[i] != '\r' && input[i] != '\n' {
+                return err(CsvErr.TextAfterQuote)
+            }
+
+            if !has_escaped {
+                cur_row.push(input[start..end])
+            } else {
+                let buf = mem.alloc_bytes(arena, out_len + 1)
+                var k = start
+                var o: i64 = 0
+                loop k < end {
+                    if input[k] == '"' && k + 1 < end && input[k + 1] == '"' {
+                        buf[o] = '"'
+                        o += 1
+                        k += 2
+                    } else {
+                        buf[o] = input[k]
+                        o += 1
+                        k += 1
+                    }
+                }
+                buf[o] = 0
+                cur_row.push(buf[0..o])
+            }
+        } else {
+            let start = i
+            loop i < n && input[i] != ',' && input[i] != '\n' && input[i] != '\r' {
+                i += 1
+            }
+            cur_row.push(input[start..i])
+        }
+
+        // Field delimiter or end-of-line
+        if i < n && input[i] == ',' {
+            i += 1
+            // A comma at the very end leaves an empty last field, which no later pass of the
+            // loop reads. At the end of a line the next pass reads that empty field itself.
+            if i == n {
+                cur_row.push("")
+            }
+            continue
+        }
+        if i < n && input[i] == '\r' {
+            i += 1
+        }
+        if i < n && input[i] == '\n' {
+            i += 1
+        }
+
+        rows.push(CsvRow { fields: finish_row(&cur_row, arena) })
+        cur_row.len = 0
+    }
+
+    if cur_row.len > 0 {
+        rows.push(CsvRow { fields: finish_row(&cur_row, arena) })
+    }
+
+    let out = mem.alloc_array[CsvRow](arena, rows.len)
+    loop i in 0..rows.len { out[i] = rows.ptr[i] }
+    return ok(CsvTable { rows: out[0..rows.len] })
+}
+
+up fn CsvTable.row_count(t: *CsvTable) -> i64 {
+    return t.rows.len
+}
+
+up fn CsvRow.col_count(r: *CsvRow) -> i64 {
+    return r.fields.len
+}
+
+/// The field at `row` and `col`, or null when the table has no such cell (an empty field is "").
+up fn CsvTable.cell(t: *CsvTable, row: i64, col: i64) -> ?str {
+    if row < 0 || row >= t.rows.len {
+        return null
+    }
+    let r = t.rows[row]
+    if col < 0 || col >= r.fields.len {
+        return null
+    }
+    return r.fields[col]
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn text(v: ?str) -> str {
+    assert(v != null)
+    return v
+}
+
+test fn run_csv(arena: *mem.Arena) -> i64 ! CsvErr {
+    let doc = "name,role,note\r\nAlice,Engineer,\"likes, commas\"\r\nBob,\"Lead \"\"Dev\"\"\",42\n"
+    var table = try parse(doc, arena)
+
+    assert(table.row_count() == 3)
+    assert(s.eq(text(table.cell(0, 0)), "name"))
+    assert(s.eq(text(table.cell(0, 2)), "note"))
+    assert(s.eq(text(table.cell(1, 0)), "Alice"))
+    assert(s.eq(text(table.cell(1, 2)), "likes, commas"))
+    assert(s.eq(text(table.cell(2, 1)), "Lead \"Dev\""))
+    assert(s.eq(text(table.cell(2, 2)), "42"))
+    assert(table.cell(3, 0) == null && table.cell(0, 3) == null)
+
+    // Unterminated quote produces CsvErr
+    let _ = parse("a,\"unclosed", arena) catch {
+        return ok(0)
+    }
+    return ok(1)
+}
+
+test "csv rfc4180 parser" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+    let result = run_csv(&arena) catch { 1 }
+    assert(result == 0)
+}
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test fn show(label: str, doc: str, arena: *mem.Arena) {
+    out(label)
+    out(" -> ")
+    var t = parse(doc, arena) catch {
+        outln("error")
+        return
+    }
+    loop r in 0..t.row_count() {
+        var row = t.rows[r]
+        out("[")
+        loop c in 0..row.col_count() {
+            if c > 0 { out("|") }
+            out("'")
+            out(row.fields[c])
+            out("'")
+        }
+        out("] ")
+    }
+    outln("")
+}
+
+test "bug115 csv trailing comma and text after a quote" {
+    var arena = mem.Arena.pages(1 << 20)
+    defer arena.destroy()
+    show("a,<LF>b      ", "a,\nb", &arena)
+    outln("     expected  ['a'|''] ['b']          (Python csv: [['a', ''], ['b']])")
+    show("a,b,<CRLF>c  ", "a,b,\r\nc", &arena)
+    outln("     expected  ['a'|'b'|''] ['c']")
+    show("a, (at EOF)  ", "a,", &arena)
+    outln("     expected  ['a'|'']                (this one is right)")
+    show("\"a\"b,c<LF>   ", "\"a\"b,c\n", &arena)
+    outln("     expected  an error, or one record (Python csv strict: error; lenient: [['ab', 'c']])")
+    show("\"x\" ,y<LF>   ", "\"x\" ,y\n", &arena)
+    outln("     expected  an error, or one record of two fields")
+    let shown = printed()
+    assert(str.contains(shown, "a,<LF>b       -> ['a'|''] ['b']"))
+    assert(str.contains(shown, "a,b,<CRLF>c   -> ['a'|'b'|''] ['c']"))
+    assert(str.contains(shown, "\"a\"b,c<LF>    -> error"))
+}

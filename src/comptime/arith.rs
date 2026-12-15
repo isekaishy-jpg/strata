@@ -1,0 +1,221 @@
+//! The arithmetic core: what an operation on numbers gives, shared by compile-time
+//! evaluation and the optimizer's constant folding, so that both agree with each other and
+//! with a running program.
+//!
+//! An integer is held as a running program holds it: in 64 bits, cut to its type's width and
+//! extended by its sign, so an unsigned type narrower than 64 bits is zero-extended and a
+//! `u64` keeps its top bit in the sign bit.
+
+use crate::ast::BinaryOp;
+use crate::types::Ty;
+
+/// A 64-bit operation as the machine does it: `+`, `-` and `*` wrap, a division or remainder
+/// by zero has no value, a shift takes its amount modulo 64. `None` for an operation with no
+/// value here. This is the optimizer's folding.
+pub fn int_binop(op: BinaryOp, a: i64, b: i64, signed: bool) -> Option<i64> {
+    match op {
+        BinaryOp::Add => Some(a.wrapping_add(b)),
+        BinaryOp::Sub => Some(a.wrapping_sub(b)),
+        BinaryOp::Mul => Some(a.wrapping_mul(b)),
+        BinaryOp::Div if b != 0 => {
+            if signed {
+                Some(a.wrapping_div(b))
+            } else {
+                Some(((a as u64) / (b as u64)) as i64)
+            }
+        }
+        BinaryOp::Mod if b != 0 => {
+            if signed {
+                Some(a.wrapping_rem(b))
+            } else {
+                Some(((a as u64) % (b as u64)) as i64)
+            }
+        }
+        BinaryOp::BitAnd => Some(a & b),
+        BinaryOp::BitOr => Some(a | b),
+        BinaryOp::BitXor => Some(a ^ b),
+        BinaryOp::Shl => Some(a.wrapping_shl(b as u32)),
+        BinaryOp::Shr => {
+            if signed {
+                Some(a.wrapping_shr(b as u32))
+            } else {
+                Some(((a as u64).wrapping_shr(b as u32)) as i64)
+            }
+        }
+        BinaryOp::Rotl64 => Some((a as u64).rotate_left((b & 63) as u32) as i64),
+        BinaryOp::Rotr64 => Some((a as u64).rotate_right((b & 63) as u32) as i64),
+        BinaryOp::Rotl32 => Some((a as u32).rotate_left((b & 31) as u32) as i64),
+        BinaryOp::Rotr32 => Some((a as u32).rotate_right((b & 31) as u32) as i64),
+        BinaryOp::Eq => Some((a == b) as i64),
+        BinaryOp::Ne => Some((a != b) as i64),
+        BinaryOp::Lt => Some(if signed { a < b } else { (a as u64) < (b as u64) } as i64),
+        BinaryOp::Le => Some(if signed { a <= b } else { (a as u64) <= (b as u64) } as i64),
+        BinaryOp::Gt => Some(if signed { a > b } else { (a as u64) > (b as u64) } as i64),
+        BinaryOp::Ge => Some(if signed { a >= b } else { (a as u64) >= (b as u64) } as i64),
+        _ => None,
+    }
+}
+
+/// Why an operation has no value at compile time: each is a check a `--debug` build makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArithError {
+    /// The exact result does not fit the type.
+    Overflow,
+    /// Division or remainder by zero.
+    DivByZero,
+    /// A shift by an amount outside 0 to one less than the width.
+    ShiftRange { amount: i64, width: u32 },
+}
+
+/// The width in bits of an integer type, and whether it is signed. `bool` and `char` are
+/// unsigned bytes; a pointer is a `u64`.
+pub fn int_shape(ty: &Ty) -> Option<(u32, bool)> {
+    Some(match ty {
+        Ty::I8 => (8, true),
+        Ty::I16 => (16, true),
+        Ty::I32 => (32, true),
+        Ty::I64 => (64, true),
+        Ty::U8 | Ty::Bool => (8, false),
+        Ty::U16 => (16, false),
+        Ty::U32 => (32, false),
+        Ty::U64 | Ty::Ptr(_) | Ty::Fn { .. } => (64, false),
+        _ => return None,
+    })
+}
+
+/// `v` held as a value of `bits` bits: cut to the width, then extended by the sign for a
+/// signed type and by zeros for an unsigned one (a `u64` keeps all 64 bits).
+pub fn hold(v: i64, bits: u32, signed: bool) -> i64 {
+    match (bits, signed) {
+        (8, true) => v as i8 as i64,
+        (16, true) => v as i16 as i64,
+        (32, true) => v as i32 as i64,
+        (8, false) => v as u8 as i64,
+        (16, false) => v as u16 as i64,
+        (32, false) => v as u32 as i64,
+        _ => v,
+    }
+}
+
+/// The number a held value stands for.
+pub fn exact(v: i64, bits: u32, signed: bool) -> i128 {
+    if bits == 64 && !signed { v as u64 as i128 } else { v as i128 }
+}
+
+/// True if `v` is in the range of the integer type of `bits` bits.
+pub fn fits(v: i128, bits: u32, signed: bool) -> bool {
+    if signed {
+        let half = 1i128 << (bits - 1);
+        (-half..half).contains(&v)
+    } else {
+        (0..(1i128 << bits)).contains(&v)
+    }
+}
+
+/// An integer operation as `--debug` runs it, on operands of the type `bits`/`signed`: an
+/// exact result that does not fit is an error unless `wrapping` (`+%`, `-%`, `*%`), as are a
+/// division by zero and a shift outside the width. Comparisons give 0 or 1.
+pub fn checked_int_binop(op: BinaryOp, a: i64, b: i64, bits: u32, signed: bool, wrapping: bool) -> Result<i64, ArithError> {
+    let (x, y) = (exact(a, bits, signed), exact(b, bits, signed));
+    let checked = |r: i128| {
+        if wrapping || fits(r, bits, signed) { Ok(hold(r as i64, bits, signed)) } else { Err(ArithError::Overflow) }
+    };
+    match op {
+        BinaryOp::Add => checked(x + y),
+        BinaryOp::Sub => checked(x - y),
+        // Two u64s can multiply past even 128 bits.
+        BinaryOp::Mul => match x.checked_mul(y) {
+            Some(r) => checked(r),
+            None if wrapping => Ok(hold(a.wrapping_mul(b), bits, signed)),
+            None => Err(ArithError::Overflow),
+        },
+        BinaryOp::Div | BinaryOp::Mod if y == 0 => Err(ArithError::DivByZero),
+        // Only the lowest value divided by -1 leaves the range.
+        BinaryOp::Div => checked(x / y),
+        BinaryOp::Mod => Ok(hold((x % y) as i64, bits, signed)),
+        // `b` is read as the amount's own bits: a huge `u64` amount is out of range too.
+        BinaryOp::Shl | BinaryOp::Shr if !(0..bits as i64).contains(&b) => {
+            Err(ArithError::ShiftRange { amount: b, width: bits })
+        }
+        // Bits shifted past the top are gone, as at run time.
+        BinaryOp::Shl => Ok(hold(a.wrapping_shl(b as u32), bits, signed)),
+        BinaryOp::Shr => Ok(hold((x >> b) as i64, bits, signed)),
+        _ => int_binop(op, a, b, signed).map(|v| hold(v, bits, signed)).ok_or(ArithError::Overflow),
+    }
+}
+
+/// A floating-point operation, with an `f32` rounded to single precision at every step.
+/// Comparisons give 0.0 or 1.0; `None` for an operation floats do not have.
+pub fn float_binop(op: BinaryOp, a: f64, b: f64, is_f32: bool) -> Option<f64> {
+    let v = match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        BinaryOp::Div => a / b,
+        BinaryOp::Eq => return Some((a == b) as i64 as f64),
+        BinaryOp::Ne => return Some((a != b) as i64 as f64),
+        BinaryOp::Lt => return Some((a < b) as i64 as f64),
+        BinaryOp::Le => return Some((a <= b) as i64 as f64),
+        BinaryOp::Gt => return Some((a > b) as i64 as f64),
+        BinaryOp::Ge => return Some((a >= b) as i64 as f64),
+        _ => return None,
+    };
+    Some(round(v, is_f32))
+}
+
+/// `v` as held: an `f32` is rounded to single precision.
+pub fn round(v: f64, is_f32: bool) -> f64 {
+    if is_f32 { v as f32 as f64 } else { v }
+}
+
+/// A float converted to an integer of `bits` bits as `as` does at run time: toward zero, a
+/// value outside the range becoming its nearest limit, NaN becoming 0.
+pub fn float_to_int(v: f64, bits: u32, signed: bool) -> i64 {
+    match (bits, signed) {
+        (8, true) => v as i8 as i64,
+        (16, true) => v as i16 as i64,
+        (32, true) => v as i32 as i64,
+        (64, true) => v as i64,
+        (8, false) => v as u8 as i64,
+        (16, false) => v as u16 as i64,
+        (32, false) => v as u32 as i64,
+        _ => v as u64 as i64,
+    }
+}
+
+/// An integer of `bits` bits converted to a float as `as` does at run time.
+pub fn int_to_float(v: i64, bits: u32, signed: bool, is_f32: bool) -> f64 {
+    round(exact(v, bits, signed) as f64, is_f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_is_by_the_type() {
+        assert_eq!(checked_int_binop(BinaryOp::Add, 200, 55, 8, false, false), Ok(255));
+        assert_eq!(checked_int_binop(BinaryOp::Add, 200, 56, 8, false, false), Err(ArithError::Overflow));
+        assert_eq!(checked_int_binop(BinaryOp::Add, 200, 56, 8, false, true), Ok(0));
+        assert_eq!(checked_int_binop(BinaryOp::Mul, -1, i64::MIN, 64, true, false), Err(ArithError::Overflow));
+        assert_eq!(checked_int_binop(BinaryOp::Mul, -1, -1, 64, false, false), Err(ArithError::Overflow));
+        assert_eq!(checked_int_binop(BinaryOp::Mul, -1, -1, 64, false, true), Ok(1));
+        assert_eq!(checked_int_binop(BinaryOp::Div, i64::MIN, -1, 64, true, false), Err(ArithError::Overflow));
+        // A u64 with its top bit set is a large number, not a negative one.
+        assert_eq!(checked_int_binop(BinaryOp::Sub, -1, 1, 64, false, false), Ok(-2));
+        assert_eq!(checked_int_binop(BinaryOp::Div, -2, 2, 64, false, false), Ok(i64::MAX));
+        assert_eq!(checked_int_binop(BinaryOp::Shl, 1, 64, 64, true, false), Err(ArithError::ShiftRange { amount: 64, width: 64 }));
+        assert_eq!(checked_int_binop(BinaryOp::Shl, 0x81, 1, 8, false, false), Ok(2));
+        assert_eq!(checked_int_binop(BinaryOp::Shr, -16, 2, 32, true, false), Ok(-4));
+        assert_eq!(checked_int_binop(BinaryOp::Mod, 7, 0, 32, true, false), Err(ArithError::DivByZero));
+    }
+
+    #[test]
+    fn conversions_match_the_machine() {
+        assert_eq!(float_to_int(f64::NAN, 32, true), 0);
+        assert_eq!(float_to_int(1e20, 32, true), i32::MAX as i64);
+        assert_eq!(float_to_int(-3.9, 64, true), -3);
+        assert_eq!(int_to_float(-1, 64, false, false), u64::MAX as f64);
+        assert_eq!(round(0.1, true), 0.1f32 as f64);
+    }
+}

@@ -1,0 +1,77 @@
+// Foreground generic desktop mouse. Registration is process-wide in Win32.
+use std.windows.Win32.UI.Input as raw
+use kit.window.event
+use std.mem
+use std.sync
+
+var lock: sync.Mutex = sync.Mutex {}
+var users: i64 = 0
+
+/// How the process's generic mouse is registered for raw input.
+type Registration =
+    | Available
+    /// As this kit registers it: the foreground mouse.
+    | Ours
+    /// Some other way, or the query failed.
+    | Conflict
+
+fn registration() -> Registration {
+    var count: u32 = 0
+    let size = sizeof(raw.RAWINPUTDEVICE) as u32
+    if raw.GetRegisteredRawInputDevices(null, &count, size) != 0 { return Registration.Conflict }
+    if count == 0 { return Registration.Available }
+    let list = mem.alloc_temp(count as i64 * size as i64) as *raw.RAWINPUTDEVICE
+    defer mem.free_temp(list as ?*u8)
+    let got = raw.GetRegisteredRawInputDevices(list, &count, size)
+    if got == 0xFFFFFFFF { return Registration.Conflict }
+    loop dev in list[0..got as i64] {
+        if dev.usUsagePage == 1 {
+            if dev.usUsage == 0 { return Registration.Conflict }
+            if dev.usUsage == 2 {
+                if dev.dwFlags == 0 && dev.hwndTarget == null { return Registration.Ours }
+                return Registration.Conflict
+            }
+        }
+    }
+    return Registration.Available
+}
+
+fn register(flags: raw.RAWINPUTDEVICE_FLAGS) -> bool {
+    var dev = raw.RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: flags }
+    return raw.RegisterRawInputDevices(&dev, 1, sizeof(raw.RAWINPUTDEVICE) as u32) != 0
+}
+
+up fn acquire() -> bool {
+    lock.lock()
+    defer lock.unlock()
+    if users == 0 {
+        if registration() != Registration.Available { return false }
+        if !register(0) { return false }
+    }
+    users += 1
+    return true
+}
+
+up fn release() {
+    lock.lock()
+    defer lock.unlock()
+    users -= 1
+    if users == 0 && registration() == Registration.Ours { register(raw.RIDEV_REMOVE) }
+}
+
+up fn relative(packet: *raw.RAWINPUT, delta: *event.Point) -> bool {
+    if packet.header.dwType != raw.RIM_TYPEMOUSE as u32 { return false }
+    let mouse = packet.data.mouse
+    if (mouse.usFlags & raw.MOUSE_MOVE_ABSOLUTE) != 0 { return false }
+    delta.x = mouse.lLastX as i64
+    delta.y = mouse.lLastY as i64
+    return delta.x != 0 || delta.y != 0
+}
+
+up fn read_delta(handle: *u8, delta: *event.Point) -> bool {
+    var packet = raw.RAWINPUT {}
+    var size = sizeof(raw.RAWINPUT) as u32
+    let got = raw.GetRawInputData(handle, raw.RID_INPUT, &packet as *u8, &size, sizeof(raw.RAWINPUTHEADER) as u32)
+    if got != sizeof(raw.RAWINPUT) as u32 { return false }
+    return relative(&packet, delta)
+}

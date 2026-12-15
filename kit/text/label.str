@@ -1,0 +1,468 @@
+//! Reusable HUD/game label built on `kit.text.{font,fontbook,typography,paragraph,runs,atlas}`.
+//!
+//! Ownership & Lifetimes:
+//! - `Context` owns one shared Windows memory DC, a `fontbook.Cache` of loaded faces, and a
+//!   reusable `fontbook.Fallback` resolver. No per-label DC or atlas is created.
+//! - `Label` owns a copy of its UTF-8 text bytes, its shaped `paragraph.Layout`, its visual
+//!   `runs.Paragraph`, its `atlas.Batch`, and its optional fallback face pointer list. Editing a
+//!   caller buffer at the same memory address is always detected because `set_text` compares bytes.
+//! - `Label` borrows `*font.Face` pointers from `Context` (or caller-managed fallback faces);
+//!   those faces must outlive any `Label` referencing them. Free all `Label`s before `Context.free()`.
+//! - `Label.quads()` borrows `self.batch`'s quad slice, valid until the next `prepare()` or `free()`.
+//! - `Label` never owns or acknowledges `atlas.Atlas` uploads.
+//!
+//! Frame Sequence (host / renderer responsibility):
+//! 1. `pages.begin_frame()`
+//! 2. For each visible label: `label.prepare(&ctx, &pages, constraints, x_px, y_px, clip, rgb, opacity)`
+//! 3. Loop `i in 0..pages.count`: `pages.pending(i, &u)` -> upload `u.bounds` using full row `u.stride`
+//!    -> call `pages.ack(u)` ONLY after the device transfer is accepted/completed.
+//!    Never retain `u.data` past the frame.
+//! 4. Submit `label.quads()` in order.
+//! 5. `pages.end_frame()`
+//!
+//! Units & Edge Cases:
+//! - `Style` and `Constraints` sizes are in logical pixels; DPI conversion (`scale`) happens once.
+//! - `Metrics` exposes both physical pixels (`width_px`, `height_px`, `baseline_px`, `ink`) and
+//!   logical units (`width`, `height`, `baseline`).
+//! - Empty strings return `width_px == 0`, `height_px == face.metrics.height`, `baseline_px == face.metrics.ascent`,
+//!   empty `ink`, and 0 emitted quads.
+//! - Trailing spaces contribute to layout advance (`width_px`) but not to `ink`. Negative bearings
+//!   can produce `ink.left < 0` or `ink.top < 0` relative to the label origin.
+use kit.text.atlas
+use kit.text.font
+use kit.text.fontbook
+use kit.text.paragraph
+use kit.text.runs
+use kit.text.typography
+use std.mem
+use std.vec
+use std.windows.Win32.Graphics.Gdi as gdi
+
+/// Shared text shaping context (one memory DC + cached faces + fallback scratch).
+/// Caller owns `Context` and must free all `Label`s before calling `Context.free()`.
+up type Context = {
+    dc: ?*u8 = null,
+    faces: fontbook.Cache,
+    fallback: fontbook.Fallback,
+    alloc: mem.Allocator,
+}
+
+up fn Context.new(alloc: mem.Allocator) -> Context {
+    return Context {
+        faces: fontbook.Cache.new(alloc),
+        fallback: fontbook.Fallback.new(alloc),
+        alloc: alloc,
+    }
+}
+
+up fn Context.init(ctx: *Context) -> bool {
+    if ctx.dc != null { return true }
+    let dc = gdi.CreateCompatibleDC(null)
+    if dc == null { return false }
+    ctx.dc = dc
+    return true
+}
+
+up fn Context.free(ctx: *Context) {
+    ctx.fallback.free()
+    ctx.faces.free()
+    if ctx.dc != null {
+        gdi.DeleteDC(ctx.dc)
+        ctx.dc = null
+    }
+}
+
+/// Resolves and caches a native face for `(spec, scale)` on this context's shared DC.
+up fn Context.face(ctx: *Context, spec: font.Spec, scale: f64) -> ?*font.Face {
+    if ctx.dc == null { return null }
+    return ctx.faces.get(ctx.dc, spec, scale)
+}
+
+/// Typography and font styling for a `Label` (sizes in logical pixels).
+up type Style = {
+    font: font.Spec = font.Spec {},
+    scale: f64 = 1.0,
+    align: typography.Align = typography.Align.Start,
+    vertical: typography.Vertical = typography.Vertical.Top,
+    overflow: typography.Overflow = typography.Overflow.Clip,
+    direction: font.Direction = font.Direction.LeftToRight,
+    auto_direction: bool = true,
+    wrap: bool = false,
+    max_lines: i64 = 0,
+    line_height: i32 = 0,
+    gap: i32 = 0,
+}
+
+/// Logical layout constraints (`0` means unconstrained on that axis).
+up type Constraints = {
+    max_width: i32 = 0,
+    max_height: i32 = 0,
+}
+
+/// Measured layout metrics returned by `Label.measure()` and `Label.metrics()`.
+up type Metrics = {
+    width_px: i32 = 0,
+    height_px: i32 = 0,
+    baseline_px: i32 = 0,
+    width: f64 = 0.0,
+    height: f64 = 0.0,
+    baseline: f64 = 0.0,
+    ink: atlas.Rect = atlas.Rect {},
+    lines: i64 = 0,
+    truncated: bool = false,
+}
+
+fn px_size(logical: i32, scale: f64) -> i32 {
+    if logical <= 0 { return 0 }
+    let v = logical as f64 * scale
+    return (v + 0.5) as i32
+}
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn style_same(a: *Style, b: *Style) -> bool {
+    return a.scale == b.scale &&
+           a.font.size == b.font.size &&
+           a.font.weight == b.font.weight &&
+           a.font.italic == b.font.italic &&
+           str_eq(a.font.family, b.font.family) &&
+           a.align == b.align &&
+           a.vertical == b.vertical &&
+           a.overflow == b.overflow &&
+           a.direction == b.direction &&
+           a.auto_direction == b.auto_direction &&
+           a.wrap == b.wrap &&
+           a.max_lines == b.max_lines &&
+           a.line_height == b.line_height &&
+           a.gap == b.gap
+}
+
+fn rect_eq(a: atlas.Rect, b: atlas.Rect) -> bool {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+/// Reusable HUD/game text label with separated shaping and batch invalidation.
+up type Label = {
+    text: vec.Vec[u8],
+    style: Style = Style {},
+    fallback_faces: vec.Vec[*font.Face],
+
+    layout: paragraph.Layout,
+    ink: runs.Paragraph,
+    batch: atlas.Batch,
+    cached_metrics: Metrics = Metrics {},
+
+    // Shaping invalidation state
+    shaped: bool = false,
+    shaped_face_handle: ?*u8 = null,
+    shaped_max_w_px: i32 = -1,
+    shaped_max_h_px: i32 = -1,
+
+    // Batch invalidation state
+    batch_valid: bool = false,
+    batch_x: i32 = 0,
+    batch_y: i32 = 0,
+    batch_clip: atlas.Rect = atlas.Rect {},
+    batch_rgb: u32 = 0xFFFFFF,
+    batch_opacity: u8 = 255,
+    batch_unclipped: bool = false,
+
+    // Profiling / test counters
+    shape_count: i64 = 0,
+    build_count: i64 = 0,
+    retain_count: i64 = 0,
+
+    alloc: mem.Allocator,
+}
+
+up fn Label.new(alloc: mem.Allocator) -> Label {
+    return Label {
+        text: vec.Vec.new[u8](alloc),
+        fallback_faces: vec.Vec.new[*font.Face](alloc),
+        layout: paragraph.Layout.new(alloc),
+        ink: runs.Paragraph.new(alloc),
+        batch: atlas.Batch.new(alloc),
+        alloc: alloc,
+    }
+}
+
+up fn Label.free(self: *Label) {
+    self.text.free()
+    self.fallback_faces.free()
+    self.layout.free()
+    self.ink.free()
+    self.batch.free()
+    self.shaped = false
+    self.batch_valid = false
+}
+
+/// Copies `text` bytes into the label. Marks shaping dirty only if the UTF-8 content changed
+/// (safe even if the caller mutates and re-passes the same buffer address).
+up fn Label.set_text(self: *Label, text: str) {
+    if self.text.len == text.len {
+        var same = true
+        loop i in 0..text.len {
+            if self.text.ptr[i] != text[i] {
+                same = false
+                break
+            }
+        }
+        if same { return }
+    }
+    self.text.len = 0
+    if text.len > 0 {
+        self.text.reserve(text.len)
+        loop i in 0..text.len { self.text.push(text[i]) }
+    }
+    self.shaped = false
+    self.batch_valid = false
+}
+
+up fn Label.text_str(self: *Label) -> str {
+    if self.text.len == 0 { return "" }
+    return self.text.ptr[0..self.text.len]
+}
+
+/// Sets typography and font styling. Marks shaping dirty only if any style field changed.
+up fn Label.set_style(self: *Label, style: Style) {
+    if style_same(&self.style, &style) { return }
+    self.style = style
+    self.shaped = false
+    self.batch_valid = false
+}
+
+/// Sets an optional fallback face chain borrowed from `Context` or the caller.
+up fn Label.set_fallback(self: *Label, faces: []*font.Face) {
+    var same = self.fallback_faces.len == faces.len
+    if same {
+        loop i in 0..faces.len {
+            if self.fallback_faces.ptr[i] != faces[i] || self.fallback_faces.ptr[i].handle != faces[i].handle {
+                same = false
+                break
+            }
+        }
+    }
+    if same { return }
+    self.fallback_faces.len = 0
+    loop i in 0..faces.len { self.fallback_faces.push(faces[i]) }
+    self.shaped = false
+    self.batch_valid = false
+}
+
+fn compute_ink_bounds(dc: ?*u8, p: *runs.Paragraph) -> atlas.Rect {
+    var min_l: i32 = 2147483647
+    var min_t: i32 = 2147483647
+    var max_r: i32 = -2147483647
+    var max_b: i32 = -2147483647
+    var any = false
+
+    loop ri in 0..p.count {
+        let row = &p.rows_of()[ri]
+        let line = &row.line
+        loop rj in 0..line.count as i64 {
+            let run = &line.of()[rj]
+            let f = run.face
+            if f == null { continue }
+            loop gk in 0..run.count as i64 {
+                let g = &run.glyphs_of()[gk]
+                let m = f.rasterize(dc, g.index)
+                if m == null || m.width <= 0 || m.height <= 0 { continue }
+                let l = row.x + g.x + m.left
+                let t = row.y + g.baseline - m.top
+                let r = l + m.width
+                let b = t + m.height
+                if l < min_l { min_l = l }
+                if t < min_t { min_t = t }
+                if r > max_r { max_r = r }
+                if b > max_b { max_b = b }
+                any = true
+            }
+        }
+    }
+    if !any { return atlas.Rect {} }
+    return atlas.Rect { left: min_l, top: min_t, right: max_r, bottom: max_b }
+}
+
+fn Label.ensure_shaped(self: *Label, ctx: *Context, constraints: Constraints) -> bool {
+    if ctx.dc == null || !(self.style.scale > 0.0) { return false }
+    let face = ctx.face(self.style.font, self.style.scale)
+    if face == null || face.handle == null { return false }
+
+    let max_w_px = px_size(constraints.max_width, self.style.scale)
+    let max_h_px = px_size(constraints.max_height, self.style.scale)
+
+    if self.shaped &&
+       self.shaped_face_handle == face.handle &&
+       self.shaped_max_w_px == max_w_px &&
+       self.shaped_max_h_px == max_h_px {
+        return true
+    }
+
+    let fmt = typography.Format {
+        width: max_w_px,
+        height: max_h_px,
+        wrap: self.style.wrap,
+        max_lines: if !self.style.wrap && self.style.max_lines == 0 { 1 as i64 } else { self.style.max_lines },
+        align: self.style.align,
+        vertical: self.style.vertical,
+        overflow: self.style.overflow,
+        direction: self.style.direction,
+        auto_direction: self.style.auto_direction,
+        line_height: px_size(self.style.line_height, self.style.scale),
+        gap: px_size(self.style.gap, self.style.scale),
+    }
+    if !fmt.valid() { return false }
+
+    let txt = self.text_str()
+    var formatted = false
+    if self.fallback_faces.len > 0 && txt.len > 0 {
+        if !ctx.fallback.resolve(ctx.dc, face, txt, self.fallback_faces.ptr[0..self.fallback_faces.len]) {
+            return false
+        }
+        formatted = self.layout.format_faces(ctx.dc, face, txt, fmt, ctx.fallback.spans())
+    } else {
+        formatted = self.layout.format(ctx.dc, face, txt, fmt)
+    }
+    if !formatted || !self.ink.update(&self.layout) { return false }
+
+    let base_px = if self.layout.count > 0 {
+        self.layout.rows_of()[0].y + self.layout.rows_of()[0].line.ascent
+    } else {
+        face.metrics.ascent
+    }
+    let ink_rect = compute_ink_bounds(ctx.dc, &self.ink)
+    let inv_scale = 1.0 / self.style.scale
+
+    self.cached_metrics = Metrics {
+        width_px: self.layout.width,
+        height_px: self.layout.height,
+        baseline_px: base_px,
+        width: self.layout.width as f64 * inv_scale,
+        height: self.layout.height as f64 * inv_scale,
+        baseline: base_px as f64 * inv_scale,
+        ink: ink_rect,
+        lines: self.layout.count,
+        truncated: self.layout.truncated,
+    }
+    self.shaped = true
+    self.shaped_face_handle = face.handle
+    self.shaped_max_w_px = max_w_px
+    self.shaped_max_h_px = max_h_px
+    self.batch_valid = false
+    self.shape_count += 1
+    return true
+}
+
+/// Shapes (if dirty) and returns metrics for `constraints` from the same layout `prepare()` draws.
+up fn Label.measure(self: *Label, ctx: *Context, constraints: Constraints) -> ?Metrics {
+    if !self.ensure_shaped(ctx, constraints) { return null }
+    return self.cached_metrics
+}
+
+/// Returns the most recently measured metrics.
+up fn Label.metrics(self: *Label) -> Metrics {
+    return self.cached_metrics
+}
+
+fn ink_inside_clip(ink: atlas.Rect, x: i32, y: i32, clip: atlas.Rect) -> bool {
+    if ink.left >= ink.right || ink.top >= ink.bottom { return true }
+    return (x + ink.left) >= clip.left &&
+           (y + ink.top) >= clip.top &&
+           (x + ink.right) <= clip.right &&
+           (y + ink.bottom) <= clip.bottom
+}
+
+/// Prepares the label's `atlas.Batch` inside an active `pages.begin_frame()` .. `end_frame()`.
+/// Reuses retained quads on unchanged frames, in-place tint/opacity changes, and unclipped
+/// translations; rebuilds from cached `runs.Paragraph` on clip changes or atlas eviction.
+/// On failure (e.g. undersized atlas), empties the batch (0 quads) and returns false.
+up fn Label.prepare(
+    self: *Label,
+    ctx: *Context,
+    pages: *atlas.Atlas,
+    constraints: Constraints,
+    x_px: i32,
+    y_px: i32,
+    clip: atlas.Rect,
+    rgb: u32,
+    opacity: u8,
+) -> bool {
+    if !pages.in_frame { return false }
+    if !self.ensure_shaped(ctx, constraints) { return false }
+
+    // Empty text or zero opacity or empty clip -> 0 quads without touching atlas pages
+    if self.text.len == 0 || opacity == 0 || clip.left >= clip.right || clip.top >= clip.bottom {
+        self.batch.count = 0
+        // No geometry was built. A later fade-in can reuse shaping, but must emit the glyphs.
+        self.batch_valid = false
+        self.batch_x = x_px
+        self.batch_y = y_px
+        self.batch_clip = clip
+        self.batch_rgb = rgb & 0xFFFFFF
+        self.batch_opacity = opacity
+        self.batch_unclipped = false
+        return true
+    }
+
+    let clean_rgb = rgb & 0xFFFFFF
+    let now_unclipped = ink_inside_clip(self.cached_metrics.ink, x_px, y_px, clip)
+    let same_geom = self.batch_x == x_px && self.batch_y == y_px && rect_eq(self.batch_clip, clip)
+    let can_translate_inplace = self.batch_unclipped && now_unclipped
+
+    if self.batch_valid && (same_geom || can_translate_inplace) && self.batch.retain(pages) {
+        let dx = x_px - self.batch_x
+        let dy = y_px - self.batch_y
+        let color_changed = self.batch_rgb != clean_rgb || self.batch_opacity != opacity
+        if dx != 0 || dy != 0 || color_changed {
+            loop i in 0..self.batch.count {
+                let q = &self.batch.quads_of()[i]
+                q.left += dx
+                q.top += dy
+                q.right += dx
+                q.bottom += dy
+                q.rgb = clean_rgb
+                q.opacity = opacity
+            }
+            self.batch_x = x_px
+            self.batch_y = y_px
+            self.batch_rgb = clean_rgb
+            self.batch_opacity = opacity
+        }
+        self.batch_clip = clip
+        self.batch_unclipped = now_unclipped
+        self.retain_count += 1
+        return true
+    }
+
+    // Rebuild quads from cached shaped runs (zero re-shaping)
+    let none: ?*font.PaintSpan = null
+    let paint = runs.Paint { rgb: clean_rgb, opacity: opacity }
+    if !self.batch.build_spans(pages, &self.ink, x_px, y_px, clip, paint, mem.view(none, 0)) {
+        self.batch_valid = false
+        return false
+    }
+    self.batch_valid = true
+    self.batch_x = x_px
+    self.batch_y = y_px
+    self.batch_clip = clip
+    self.batch_rgb = clean_rgb
+    self.batch_opacity = opacity
+    self.batch_unclipped = now_unclipped
+    self.build_count += 1
+    return true
+}
+
+/// Ordered quads produced by the last successful `prepare()` call.
+up fn Label.quads(self: *Label) -> []atlas.Quad {
+    if self.batch.count <= 0 || self.batch.quads == null {
+        let none: ?*atlas.Quad = null
+        return mem.view(none, 0)
+    }
+    return self.batch.quads_of()[0..self.batch.count]
+}

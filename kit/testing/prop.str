@@ -1,0 +1,456 @@
+//! Property-based testing: a property checked on many generated values, and a value it fails
+//! on shrunk to a smallest one.
+//!
+//! A property is a function that takes a `Source` and returns whether it holds. It makes the
+//! values it is tried on from the source (`src.int(0, 100)`, `src.text("abc", 8)`,
+//! `src.ints(0, 50, 10)`), and every value a source gives is made from a list of choices, each
+//! a number from 0 to a bound. `check` tries the property on sources making random choices
+//! from a seed; when it fails, the list of choices it failed on is shrunk, as Hypothesis does:
+//! runs of choices are taken out or set to zero, each choice made as small as it can be, and
+//! part of a choice moved to one a little after it (so that a list keeps its total as its first
+//! numbers shrink), for as long as the property still fails. One list is smaller than another if it is shorter,
+//! or as long and smaller at its first difference. The generators make a smaller choice give a
+//! simpler value (a number nearer zero, a shorter list, an earlier letter), so the value the
+//! property fails on is shrunk with it, whatever its type, with no shrinking code of its own.
+//! `Found.source` gives the shrunk choices back, to make the failing value again.
+
+use std.mem
+use std.vec
+test use std.testing
+
+// The most choices a source makes before the run is given up as too big.
+let MAX_CHOICES: i64 = 10000
+
+/// Where a property's values come from: choices replayed from a list, then random ones (while
+/// searching) or zeros (while shrinking).
+up type Source = {
+    made: vec.Vec[u64],
+    prefix: []u64,
+    rng: u64,
+    random: bool,
+    // Asked for more than `MAX_CHOICES`: the run does not count.
+    over: bool,
+    arena: mem.Arena,
+}
+
+fn Source.make(prefix: []u64, rng: u64, random: bool, alloc: mem.Allocator) -> Source {
+    return Source { made: vec.Vec.new[u64](alloc), prefix: prefix, rng: rng, random: random, over: false, arena: mem.Arena.new(alloc) }
+}
+
+/// Free what the source made, the values it gave included.
+up fn Source.free(self: *Source) {
+    self.made.free()
+    self.arena.destroy()
+}
+
+fn next_random(state: *u64) -> u64 {
+    state.* = state.* +% 0x9E37_79B9_7F4A_7C15
+    var z = state.*
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB
+    return z ^ (z >> 31)
+}
+
+/// A choice from 0 to `bound`, both included: the one primitive every value is made from.
+up fn Source.choice(self: *Source, bound: u64) -> u64 {
+    let i = self.made.len
+    if i >= MAX_CHOICES {
+        self.over = true
+        return 0
+    }
+    var v: u64 = 0
+    if i < self.prefix.len {
+        v = self.prefix[i]
+        if v > bound { v = bound }
+    } else if self.random {
+        let r = next_random(&self.rng)
+        v = if bound == 0xFFFF_FFFF_FFFF_FFFF { r } else { r % (bound + 1) }
+    }
+    self.made.push(v)
+    return v
+}
+
+/// A number from `lo` to `hi`, both included, nearer zero for smaller choices.
+up fn Source.int(self: *Source, lo: i64, hi: i64) -> i64 {
+    if lo >= 0 {
+        return lo +% (self.choice((hi as u64) -% (lo as u64)) as i64)
+    }
+    if hi <= 0 {
+        return hi -% (self.choice((hi as u64) -% (lo as u64)) as i64)
+    }
+    if self.choice(1) == 1 {
+        return 0 -% (self.choice((0 -% lo) as u64) as i64)
+    }
+    return self.choice(hi as u64) as i64
+}
+
+up fn Source.boolean(self: *Source) -> bool {
+    return self.choice(1) == 1
+}
+
+/// Whether a collection being made takes one more element: smaller choices end it sooner, and
+/// random ones go on seven times in eight, so about seven elements on average.
+up fn Source.more(self: *Source) -> bool {
+    return self.choice(7) != 0
+}
+
+/// Up to `max_len` bytes from `alphabet`, earlier bytes for smaller choices; none from an empty
+/// alphabet.
+up fn Source.text(self: *Source, alphabet: str, max_len: i64) -> str {
+    if alphabet.len == 0 { return "" }
+    let buf = mem.alloc_bytes(&self.arena, max_len + 1)
+    var n: i64 = 0
+    loop n < max_len && self.more() {
+        buf[n] = alphabet[self.choice((alphabet.len - 1) as u64) as i64]
+        n += 1
+    }
+    return buf[0..n]
+}
+
+/// Up to `max_len` numbers from `lo` to `hi`.
+up fn Source.ints(self: *Source, lo: i64, hi: i64, max_len: i64) -> []i64 {
+    let buf = mem.alloc_array[i64](&self.arena, max_len + 1)
+    var n: i64 = 0
+    loop n < max_len && self.more() {
+        buf[n] = self.int(lo, hi)
+        n += 1
+    }
+    return buf[0..n]
+}
+
+/// A property: whether it holds for the values it makes from the source.
+up type Property = fn(*Source) -> bool
+
+/// What `check` found: the shrunk choices the property fails on, how many runs it took to find
+/// a failure, and how many smaller failures shrinking found on the way.
+up type Found = { choices: vec.Vec[u64], runs: i64, shrinks: i64 }
+
+/// A source replaying the shrunk choices, to make the failing value again; free it.
+up fn Found.source(self: *Found, alloc: mem.Allocator) -> Source {
+    return Source.make(self.choices.slice(), 0, false, alloc)
+}
+
+up fn Found.free(self: *Found) {
+    self.choices.free()
+}
+
+// Whether `a` comes before `b`: shorter, or as long and smaller at the first difference.
+fn smaller(a: []u64, b: []u64) -> bool {
+    if a.len != b.len { return a.len < b.len }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    return false
+}
+
+// The choices `prop` fails on when replaying `cand` (as many as it used, which may be fewer),
+// or null when it holds or runs over.
+fn fails(prop: Property, cand: []u64, alloc: mem.Allocator) -> ?vec.Vec[u64] {
+    var s = Source.make(cand, 0, false, alloc)
+    let held = prop(&s)
+    s.arena.destroy()
+    if held || s.over {
+        s.made.free()
+        return null
+    }
+    return s.made
+}
+
+// Try `cand` as the new best: kept, and `best` freed, when the property fails on it and what it
+// used is smaller than `best`.
+fn try_shrink(prop: Property, best: *vec.Vec[u64], cand: []u64, alloc: mem.Allocator) -> bool {
+    let got = fails(prop, cand, alloc)
+    if got == null { return false }
+    var used = got
+    if smaller(used.slice(), best.slice()) {
+        best.free()
+        best.* = used
+        return true
+    }
+    used.free()
+    return false
+}
+
+// `best` with `[at, at + n)` taken out (or with `zero`, set to 0), in a list of its own.
+fn edited(best: []u64, at: i64, n: i64, zero: bool, alloc: mem.Allocator) -> vec.Vec[u64] {
+    var out = vec.Vec.new[u64](alloc)
+    loop i in 0..best.len {
+        if i >= at && i < at + n {
+            if zero { out.push(0) }
+        } else {
+            out.push(best[i])
+        }
+    }
+    return out
+}
+
+// Shrink `best` while the property fails; returns how many smaller failures were found.
+fn shrink(prop: Property, best: *vec.Vec[u64], alloc: mem.Allocator) -> i64 {
+    var shrinks: i64 = 0
+    var tries: i64 = 0
+    var improved = true
+    loop improved && tries < 100000 {
+        improved = false
+        var sizes: [4]i64 = [8, 4, 2, 1]
+        // Runs taken out, from the end.
+        loop size in sizes[0..4] {
+            var at = best.len - size
+            loop at >= 0 {
+                var cand = edited(best.slice(), at, size, false, alloc)
+                tries += 1
+                if try_shrink(prop, best, cand.slice(), alloc) {
+                    shrinks += 1
+                    improved = true
+                }
+                cand.free()
+                at -= 1
+                if at > best.len - size { at = best.len - size }
+            }
+        }
+        // Runs set to zero.
+        loop size in sizes[0..4] {
+            var at = best.len - size
+            loop at >= 0 {
+                var nonzero = false
+                loop i in at..at + size {
+                    if best.slice()[i] != 0 { nonzero = true }
+                }
+                if nonzero {
+                    var cand = edited(best.slice(), at, size, true, alloc)
+                    tries += 1
+                    if try_shrink(prop, best, cand.slice(), alloc) {
+                        shrinks += 1
+                        improved = true
+                    }
+                    cand.free()
+                }
+                at -= 1
+                if at > best.len - size { at = best.len - size }
+            }
+        }
+        // Part of a choice moved to one up to four after it: as much as will go, by halves.
+        var from: i64 = 0
+        loop from < best.len {
+            var to = from + 1
+            loop to < best.len && to <= from + 4 {
+                let a = best.slice()[from]
+                let b = best.slice()[to]
+                var lo: u64 = 0
+                var hi = a
+                loop lo < hi {
+                    let d = lo + (hi - lo + 1) / 2
+                    var cand = edited(best.slice(), 0, 0, false, alloc)
+                    if from >= cand.len || to >= cand.len {
+                        cand.free()
+                        break
+                    }
+                    cand.slice()[from] = a - d
+                    cand.slice()[to] = b +% d
+                    tries += 1
+                    if try_shrink(prop, best, cand.slice(), alloc) {
+                        shrinks += 1
+                        improved = true
+                        lo = d
+                    } else {
+                        hi = d - 1
+                    }
+                    cand.free()
+                }
+                to += 1
+            }
+            from += 1
+        }
+        // Each choice as small as it will go, by halves.
+        var i: i64 = 0
+        loop i < best.len {
+            var lo: u64 = 0
+            var hi = best.slice()[i]
+            loop lo < hi {
+                let mid = lo + (hi - lo) / 2
+                var cand = edited(best.slice(), 0, 0, false, alloc)
+                cand.slice()[i] = mid
+                tries += 1
+                if try_shrink(prop, best, cand.slice(), alloc) {
+                    shrinks += 1
+                    improved = true
+                    cand.free()
+                    // `best` may have become shorter: stop with this choice.
+                    if i >= best.len { break }
+                    hi = best.slice()[i]
+                } else {
+                    cand.free()
+                    lo = mid + 1
+                }
+            }
+            i += 1
+        }
+    }
+    return shrinks
+}
+
+/// Try `prop` on up to `runs` random sources from `seed`. Null if it held on all of them, or
+/// what it failed on, shrunk; free the `Found`.
+up fn check(prop: Property, runs: i64, seed: u64, alloc: mem.Allocator) -> ?Found {
+    var rng = seed
+    loop run in 0..runs {
+        let start = next_random(&rng)
+        var s = Source.make(mem.view[u64](null, 0), start, true, alloc)
+        let held = prop(&s)
+        s.arena.destroy()
+        if held || s.over {
+            s.made.free()
+            continue
+        }
+        var best = s.made
+        let shrinks = shrink(prop, &best, alloc)
+        return Found { choices: best, runs: run + 1, shrinks: shrinks }
+    }
+    return null
+}
+
+// =================================================================================
+// Tests: deliberately wrong properties whose smallest failing values are known.
+// =================================================================================
+
+fn below_1000(s: *Source) -> bool {
+    return s.int(0, 10000) < 1000
+}
+
+fn sum_below_100(s: *Source) -> bool {
+    let xs = s.ints(0, 50, 20)
+    var sum: i64 = 0
+    loop x in xs { sum += x }
+    return sum < 100
+}
+
+fn has_no_ab(s: *Source) -> bool {
+    let t = s.text("abc", 12)
+    loop i in 1..t.len {
+        if t[i - 1] == 'a' && t[i] == 'b' { return false }
+    }
+    return true
+}
+
+// Wrong for lists of two or fewer: takes the first as the largest.
+fn buggy_max(xs: []i64) -> i64 {
+    if xs.len <= 2 { return xs[0] }
+    var m = xs[0]
+    loop x in xs {
+        if x > m { m = x }
+    }
+    return m
+}
+
+fn max_is_largest(s: *Source) -> bool {
+    let xs = s.ints(0, 100, 10)
+    if xs.len == 0 { return true }
+    let m = buggy_max(xs)
+    loop x in xs {
+        if x > m { return false }
+    }
+    return true
+}
+
+// Wrong for negative numbers below -9: the sign is lost.
+fn buggy_abs(x: i64) -> i64 {
+    if x < -9 { return x }
+    return if x < 0 { 0 - x } else { x }
+}
+
+fn abs_not_negative(s: *Source) -> bool {
+    return buggy_abs(s.int(-1000, 1000)) >= 0
+}
+
+fn reverse_twice(s: *Source) -> bool {
+    let xs = s.ints(-5, 5, 10)
+    let n = xs.len
+    let ys = mem.alloc_array[i64](&s.arena, n + 1)
+    loop i in 0..n { ys[i] = xs[n - 1 - i] }
+    loop i in 0..n {
+        if ys[n - 1 - i] != xs[i] { return false }
+    }
+    return true
+}
+
+test "a number is shrunk to the smallest it fails on" {
+    let f = check(below_1000, 200, 1, &testing.alloc)
+    assert(f != null)
+    var found = f
+    defer found.free()
+    var s = found.source(&testing.alloc)
+    defer s.free()
+    let x = s.int(0, 10000)
+    assert(x == 1000)
+}
+
+test "a list is shrunk to the shortest with the smallest values" {
+    let f = check(sum_below_100, 500, 2, &testing.alloc)
+    assert(f != null)
+    var found = f
+    defer found.free()
+    var s = found.source(&testing.alloc)
+    defer s.free()
+    let xs = s.ints(0, 50, 20)
+    assert(xs.len == 2 && xs[0] == 50 && xs[1] == 50)
+}
+
+test "a string is shrunk to the shortest that fails" {
+    let f = check(has_no_ab, 500, 3, &testing.alloc)
+    assert(f != null)
+    var found = f
+    defer found.free()
+    var s = found.source(&testing.alloc)
+    defer s.free()
+    let t = s.text("abc", 12)
+    assert(t.len == 2 && t[0] == 'a' && t[1] == 'b')
+}
+
+test "a wrong function is caught on its smallest case" {
+    let f = check(max_is_largest, 500, 4, &testing.alloc)
+    assert(f != null)
+    var found = f
+    defer found.free()
+    var s = found.source(&testing.alloc)
+    defer s.free()
+    let xs = s.ints(0, 100, 10)
+    // Two elements, the second larger: the smallest is 0 then 1.
+    assert(xs.len == 2 && xs[0] == 0 && xs[1] == 1)
+}
+
+test "a negative number is shrunk towards zero" {
+    let f = check(abs_not_negative, 500, 5, &testing.alloc)
+    assert(f != null)
+    var found = f
+    defer found.free()
+    var s = found.source(&testing.alloc)
+    defer s.free()
+    let x = s.int(-1000, 1000)
+    assert(x == -10)
+}
+
+test "a property that holds is not found to fail" {
+    let f = check(reverse_twice, 300, 6, &testing.alloc)
+    assert(f == null)
+}
+
+fn from_no_letters(s: *Source) -> bool {
+    return s.text("", 5).len == 0
+}
+
+test "text from no letters is empty and makes no choices" {
+    assert(check(from_no_letters, 20, 1, &testing.alloc) == null)
+    var s = Source.make(mem.view[u64](null, 0), 1, true, &testing.alloc)
+    defer s.free()
+    assert(s.text("", 5).len == 0 && s.made.len == 0)
+}
+
+test "a run is the same for a seed" {
+    var a = check(below_1000, 200, 9, &testing.alloc)
+    var b = check(below_1000, 200, 9, &testing.alloc)
+    assert(a != null && b != null)
+    var fa = a
+    var fb = b
+    defer fa.free()
+    defer fb.free()
+    assert(fa.runs == fb.runs && fa.shrinks == fb.shrinks)
+}

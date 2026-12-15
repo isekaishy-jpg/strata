@@ -1,0 +1,807 @@
+//! Compressed bitmaps ("Roaring"): a set of `u32` values split into chunks by each value's high 16
+//! bits, each chunk held as whichever of three forms fits it best:
+//!
+//! - an **array** of the low halves, sorted: 2 bytes a value, for up to 4096 values;
+//! - a **bitmap** of 65536 bits: 8 KB, for more;
+//! - **runs** of consecutive values, each a start and a length: 4 bytes a run.
+//!
+//! Adding and removing keep a chunk an array or a bitmap, changing form at 4096 values;
+//! `optimize` gives each chunk the smallest of the three, runs included, and a run chunk that is
+//! changed afterwards goes back to an array or a bitmap first. Union and intersection go chunk by
+//! chunk, matching chunks through a bitmap of their own, and give each resulting chunk the form its
+//! count calls for. Every block comes from the allocator the set is made with.
+
+use std.mem
+test use std.rand
+test use std.vec
+test use std.sort
+test use std.testing
+
+// The most values an array chunk holds; more make a bitmap.
+let ARRAY_MAX: i64 = 4096
+
+// A bitmap's 65536 bits, as words.
+let WORDS: i64 = 1024
+
+/// The form a chunk is held in.
+up type ChunkKind =
+    | Array
+    | Bitmap
+    | Runs
+
+// One chunk: the values whose high 16 bits are `key`.
+type Chunk = {
+    key: u32,
+    kind: ChunkKind,
+    // The values it holds.
+    count: i64,
+    // An array's values or a run chunk's runs, and the room for them; a bitmap's are `WORDS`.
+    len: i64,
+    cap: i64,
+    // An array: `cap` low halves (`*u16`); a bitmap: `WORDS` words (`*u64`); runs: `cap` pairs of
+    // a start and a length less one (`*u16`, two a run).
+    data: *u8,
+}
+
+/// A set of `u32` values.
+up type Roaring = {
+    alloc: mem.Allocator,
+    chunks: *Chunk,
+    len: i64,
+    cap: i64,
+}
+
+// ---------------------------------------------------------------- chunks
+
+fn chunk_free(alloc: mem.Allocator, c: *Chunk) {
+    match c.kind {
+        ChunkKind.Array => mem.free_array[u16](alloc, c.data as *u16, c.cap)
+        ChunkKind.Bitmap => mem.free_array[u64](alloc, c.data as *u64, WORDS)
+        ChunkKind.Runs => mem.free_array[u16](alloc, c.data as *u16, 2 * c.cap)
+    }
+}
+
+// Index of `v` in the `n` sorted values at `a`, or -1 less the place it would go.
+fn search16(a: *u16, n: i64, v: u16) -> i64 {
+    var lo: i64 = 0
+    var hi = n - 1
+    loop lo <= hi {
+        let mid = (lo + hi) / 2
+        let m = a[mid]
+        if m < v {
+            lo = mid + 1
+        } else if m > v {
+            hi = mid - 1
+        } else {
+            return mid
+        }
+    }
+    return -1 - lo
+}
+
+// Whether one of the `n` runs at `r` holds `v`.
+fn runs_contain(r: *u16, n: i64, v: u16) -> bool {
+    var lo: i64 = 0
+    var hi = n - 1
+    // The last run that starts at or before `v`.
+    var found: i64 = -1
+    loop lo <= hi {
+        let mid = (lo + hi) / 2
+        if r[2 * mid] <= v {
+            found = mid
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return found >= 0 && v - r[2 * found] <= r[2 * found + 1]
+}
+
+// The chunk's values as bits, into `words` (cleared first).
+fn chunk_bits(c: *Chunk, words: *u64) {
+    mem.zero_bytes(words as *u8, WORDS * 8)
+    match c.kind {
+        ChunkKind.Array => {
+            let a = c.data as *u16
+            loop i in 0..c.len {
+                let v = a[i] as i64
+                words[v >> 6] |= 1 as u64 << (v & 63) as u64
+            }
+        }
+        ChunkKind.Bitmap => mem.copy_bytes(words as *u8, c.data, WORDS * 8)
+        ChunkKind.Runs => {
+            let r = c.data as *u16
+            loop i in 0..c.len {
+                let start = r[2 * i] as i64
+                let last = start + r[2 * i + 1] as i64
+                loop v in start..last + 1 {
+                    words[v >> 6] |= 1 as u64 << (v & 63) as u64
+                }
+            }
+        }
+    }
+}
+
+// How many values the bits hold.
+fn bits_count(words: *u64) -> i64 {
+    var n: i64 = 0
+    loop i in 0..WORDS {
+        n += popcnt_u64(words[i]) as i64
+    }
+    return n
+}
+
+// How many runs of consecutive values the bits hold: the set bits whose lower neighbour is clear,
+// a word at a time, the word below's top bit carried in.
+fn bits_runs(words: *u64) -> i64 {
+    var runs: i64 = 0
+    var carry: u64 = 0
+    loop i in 0..WORDS {
+        let w = words[i]
+        runs += popcnt_u64(w & ~(w << 1 | carry)) as i64
+        carry = w >> 63
+    }
+    return runs
+}
+
+// The first value at or after `v` whose bit is `on`, or 65536 when there is none.
+fn next_bit(words: *u64, v: i64, on: bool) -> i64 {
+    var at = v
+    loop at < 65536 {
+        let w = at >> 6
+        let word = if on { words[w] } else { ~words[w] }
+        let rest = word >> (at & 63) as u64
+        if rest != 0 {
+            return at + ctz_u64(rest) as i64
+        }
+        at = (w + 1) * 64
+    }
+    return 65536
+}
+
+// An array chunk of the `count` values the bits hold.
+fn array_from_bits(alloc: mem.Allocator, key: u32, words: *u64, count: i64) -> Chunk {
+    let a = mem.alloc_array[u16](alloc, count)
+    var n: i64 = 0
+    loop w in 0..WORDS {
+        var bits = words[w]
+        loop bits != 0 {
+            let b = ctz_u64(bits) as i64
+            a[n] = (w * 64 + b) as u16
+            n += 1
+            bits &= bits - 1
+        }
+    }
+    return Chunk { key: key, kind: ChunkKind.Array, count: count, len: count, cap: count, data: a as *u8 }
+}
+
+// A bitmap chunk of the bits.
+fn bitmap_from_bits(alloc: mem.Allocator, key: u32, words: *u64, count: i64) -> Chunk {
+    let b = mem.alloc_array[u64](alloc, WORDS)
+    mem.copy_bytes(b as *u8, words as *u8, WORDS * 8)
+    return Chunk { key: key, kind: ChunkKind.Bitmap, count: count, len: 0, cap: 0, data: b as *u8 }
+}
+
+// A run chunk of the `runs` runs the bits hold.
+fn runs_from_bits(alloc: mem.Allocator, key: u32, words: *u64, count: i64, runs: i64) -> Chunk {
+    let r = mem.alloc_array[u16](alloc, 2 * runs)
+    var n: i64 = 0
+    var v = next_bit(words, 0, true)
+    loop v < 65536 {
+        let end = next_bit(words, v, false)
+        r[2 * n] = v as u16
+        r[2 * n + 1] = (end - 1 - v) as u16
+        n += 1
+        v = next_bit(words, end, true)
+    }
+    return Chunk { key: key, kind: ChunkKind.Runs, count: count, len: runs, cap: runs, data: r as *u8 }
+}
+
+// A chunk holding the bits, in the form `kind`; `count` and `runs` are the bits' own.
+fn chunk_as(alloc: mem.Allocator, key: u32, words: *u64, kind: ChunkKind, count: i64, runs: i64) -> Chunk {
+    return match kind {
+        ChunkKind.Array => array_from_bits(alloc, key, words, count)
+        ChunkKind.Bitmap => bitmap_from_bits(alloc, key, words, count)
+        ChunkKind.Runs => runs_from_bits(alloc, key, words, count, runs)
+    }
+}
+
+// The form a chunk of `count` values takes when it is made or changed: runs only by `optimize`.
+fn plain_kind(count: i64) -> ChunkKind {
+    return if count <= ARRAY_MAX { ChunkKind.Array } else { ChunkKind.Bitmap }
+}
+
+// Hold `c` in the form `kind` instead, through its bits.
+fn chunk_convert(alloc: mem.Allocator, c: *Chunk, kind: ChunkKind) {
+    var words: [1024]u64 = [0; 1024]
+    chunk_bits(c, &words[0])
+    let runs = if kind == ChunkKind.Runs { bits_runs(&words[0]) } else { 0 }
+    let made = chunk_as(alloc, c.key, &words[0], kind, c.count, runs)
+    chunk_free(alloc, c)
+    c.* = made
+}
+
+// ---------------------------------------------------------------- the set
+
+/// An empty set whose blocks come from `alloc`.
+up fn Roaring.new(alloc: mem.Allocator) -> Roaring {
+    return Roaring { alloc: alloc, chunks: mem.alloc_array[Chunk](alloc, 4), len: 0, cap: 4 }
+}
+
+/// Give back every block.
+up fn Roaring.free(r: *Roaring) {
+    loop i in 0..r.len {
+        chunk_free(r.alloc, &r.chunks[i])
+    }
+    mem.free_array[Chunk](r.alloc, r.chunks, r.cap)
+    r.len = 0
+    r.cap = 0
+}
+
+// Index of the chunk of `key`, or -1 less the place it would go.
+fn Roaring.find(r: *Roaring, key: u32) -> i64 {
+    var lo: i64 = 0
+    var hi = r.len - 1
+    loop lo <= hi {
+        let mid = (lo + hi) / 2
+        let k = r.chunks[mid].key
+        if k < key {
+            lo = mid + 1
+        } else if k > key {
+            hi = mid - 1
+        } else {
+            return mid
+        }
+    }
+    return -1 - lo
+}
+
+// Put `c` in at `at`, the chunks after it moving up.
+fn Roaring.insert_chunk(r: *Roaring, at: i64, c: Chunk) {
+    if r.len == r.cap {
+        let bigger = mem.alloc_array[Chunk](r.alloc, 2 * r.cap)
+        mem.copy_bytes(bigger as *u8, r.chunks as *u8, r.len * sizeof(Chunk))
+        mem.free_array[Chunk](r.alloc, r.chunks, r.cap)
+        r.chunks = bigger
+        r.cap = 2 * r.cap
+    }
+    var i = r.len
+    loop i > at {
+        r.chunks[i] = r.chunks[i - 1]
+        i -= 1
+    }
+    r.chunks[at] = c
+    r.len += 1
+}
+
+// Take out the chunk at `at`, which holds nothing.
+fn Roaring.remove_chunk(r: *Roaring, at: i64) {
+    chunk_free(r.alloc, &r.chunks[at])
+    loop i in at..r.len - 1 {
+        r.chunks[i] = r.chunks[i + 1]
+    }
+    r.len -= 1
+}
+
+/// Whether `x` is in the set.
+up fn Roaring.contains(r: *Roaring, x: u32) -> bool {
+    let at = r.find(x >> 16)
+    if at < 0 {
+        return false
+    }
+    let c = &r.chunks[at]
+    let low = (x & 0xFFFF) as u16
+    return match c.kind {
+        ChunkKind.Array => search16(c.data as *u16, c.len, low) >= 0
+        ChunkKind.Bitmap => ((c.data as *u64)[(low >> 6) as i64] >> (low & 63) as u64 & 1) == 1
+        ChunkKind.Runs => runs_contain(c.data as *u16, c.len, low)
+    }
+}
+
+/// Put `x` in the set; whether it was not there before.
+up fn Roaring.add(r: *Roaring, x: u32) -> bool {
+    let key = x >> 16
+    let low = (x & 0xFFFF) as u16
+    var at = r.find(key)
+    if at < 0 {
+        at = -1 - at
+        let a = mem.alloc_array[u16](r.alloc, 4)
+        r.insert_chunk(at, Chunk { key: key, kind: ChunkKind.Array, count: 0, len: 0, cap: 4, data: a as *u8 })
+    }
+    let c = &r.chunks[at]
+    if c.kind == ChunkKind.Runs {
+        if runs_contain(c.data as *u16, c.len, low) {
+            return false
+        }
+        chunk_convert(r.alloc, c, plain_kind(c.count))
+    }
+    if c.kind == ChunkKind.Array {
+        let a = c.data as *u16
+        let place = search16(a, c.len, low)
+        if place >= 0 {
+            return false
+        }
+        if c.len == ARRAY_MAX {
+            chunk_convert(r.alloc, c, ChunkKind.Bitmap)
+        } else {
+            let p = -1 - place
+            if c.len == c.cap {
+                let room = if 2 * c.cap > ARRAY_MAX { ARRAY_MAX } else { 2 * c.cap }
+                let bigger = mem.alloc_array[u16](r.alloc, room)
+                mem.copy_bytes(bigger as *u8, c.data, c.len * 2)
+                mem.free_array[u16](r.alloc, a, c.cap)
+                c.data = bigger as *u8
+                c.cap = room
+            }
+            let b = c.data as *u16
+            var i = c.len
+            loop i > p {
+                b[i] = b[i - 1]
+                i -= 1
+            }
+            b[p] = low
+            c.len += 1
+            c.count += 1
+            return true
+        }
+    }
+    let words = c.data as *u64
+    let w = (low >> 6) as i64
+    let bit = 1 as u64 << (low & 63) as u64
+    if (words[w] & bit) != 0 {
+        return false
+    }
+    words[w] |= bit
+    c.count += 1
+    return true
+}
+
+/// Take `x` out of the set; whether it was there.
+up fn Roaring.remove(r: *Roaring, x: u32) -> bool {
+    let at = r.find(x >> 16)
+    if at < 0 {
+        return false
+    }
+    let c = &r.chunks[at]
+    let low = (x & 0xFFFF) as u16
+    if c.kind == ChunkKind.Runs {
+        if !runs_contain(c.data as *u16, c.len, low) {
+            return false
+        }
+        chunk_convert(r.alloc, c, plain_kind(c.count))
+    }
+    if c.kind == ChunkKind.Array {
+        let a = c.data as *u16
+        let place = search16(a, c.len, low)
+        if place < 0 {
+            return false
+        }
+        loop i in place..c.len - 1 {
+            a[i] = a[i + 1]
+        }
+        c.len -= 1
+        c.count -= 1
+    } else {
+        let words = c.data as *u64
+        let w = (low >> 6) as i64
+        let bit = 1 as u64 << (low & 63) as u64
+        if (words[w] & bit) == 0 {
+            return false
+        }
+        words[w] &= ~bit
+        c.count -= 1
+        if c.count <= ARRAY_MAX {
+            chunk_convert(r.alloc, c, ChunkKind.Array)
+        }
+    }
+    if c.count == 0 {
+        r.remove_chunk(at)
+    }
+    return true
+}
+
+/// How many values the set holds.
+up fn Roaring.count(r: *Roaring) -> i64 {
+    var n: i64 = 0
+    loop i in 0..r.len {
+        n += r.chunks[i].count
+    }
+    return n
+}
+
+/// How many chunks the set has: one for each distinct high 16 bits among its values.
+up fn Roaring.chunk_count(r: *Roaring) -> i64 {
+    return r.len
+}
+
+/// The form of the chunk that holds `x`'s high 16 bits, or null when there is none.
+up fn Roaring.kind_at(r: *Roaring, x: u32) -> ?ChunkKind {
+    let at = r.find(x >> 16)
+    if at < 0 {
+        return null
+    }
+    return r.chunks[at].kind
+}
+
+/// The bytes the chunks' values take: 2 a value in an array, 8192 a bitmap, 4 a run.
+up fn Roaring.bytes(r: *Roaring) -> i64 {
+    var n: i64 = 0
+    loop i in 0..r.len {
+        let c = &r.chunks[i]
+        n += match c.kind {
+            ChunkKind.Array => 2 * c.count
+            ChunkKind.Bitmap => 8 * WORDS
+            ChunkKind.Runs => 4 * c.len
+        }
+    }
+    return n
+}
+
+/// Hold each chunk in the smallest of its three forms: runs where long stretches of consecutive
+/// values make them smaller than an array or a bitmap.
+up fn Roaring.optimize(r: *Roaring) {
+    loop i in 0..r.len {
+        let c = &r.chunks[i]
+        var words: [1024]u64 = [0; 1024]
+        chunk_bits(c, &words[0])
+        let runs = bits_runs(&words[0])
+        let as_array = if c.count <= ARRAY_MAX { 2 * c.count } else { 0x7FFFFFFFFFFFFFFF }
+        let as_runs = 4 * runs
+        let as_bitmap = 8 * WORDS
+        var best = ChunkKind.Bitmap
+        if as_array <= as_bitmap && as_array <= as_runs {
+            best = ChunkKind.Array
+        }
+        if as_runs < as_array && as_runs < as_bitmap {
+            best = ChunkKind.Runs
+        }
+        if best != c.kind {
+            let made = chunk_as(r.alloc, c.key, &words[0], best, c.count, runs)
+            chunk_free(r.alloc, c)
+            c.* = made
+        }
+    }
+}
+
+// Copy of `c`, in its own form.
+fn chunk_copy(alloc: mem.Allocator, c: *Chunk) -> Chunk {
+    var words: [1024]u64 = [0; 1024]
+    chunk_bits(c, &words[0])
+    let runs = if c.kind == ChunkKind.Runs { c.len } else { 0 }
+    return chunk_as(alloc, c.key, &words[0], c.kind, c.count, runs)
+}
+
+// The chunk for `key` made from both sets' chunks of it, joined (`both` false) or met (`both` true);
+// null when it holds nothing.
+fn chunk_join(alloc: mem.Allocator, x: *Chunk, y: *Chunk, both: bool) -> ?Chunk {
+    var a: [1024]u64 = [0; 1024]
+    var b: [1024]u64 = [0; 1024]
+    chunk_bits(x, &a[0])
+    chunk_bits(y, &b[0])
+    loop w in 0..WORDS {
+        a[w] = if both { a[w] & b[w] } else { a[w] | b[w] }
+    }
+    let n = bits_count(&a[0])
+    if n == 0 {
+        return null
+    }
+    return chunk_as(alloc, x.key, &a[0], plain_kind(n), n, 0)
+}
+
+/// The values in `a` or `b` (or both), as a new set from `alloc`.
+up fn union(a: *Roaring, b: *Roaring, alloc: mem.Allocator) -> Roaring {
+    var out = Roaring.new(alloc)
+    var i: i64 = 0
+    var j: i64 = 0
+    loop i < a.len || j < b.len {
+        if j >= b.len || i < a.len && a.chunks[i].key < b.chunks[j].key {
+            out.insert_chunk(out.len, chunk_copy(alloc, &a.chunks[i]))
+            i += 1
+        } else if i >= a.len || b.chunks[j].key < a.chunks[i].key {
+            out.insert_chunk(out.len, chunk_copy(alloc, &b.chunks[j]))
+            j += 1
+        } else {
+            let c = chunk_join(alloc, &a.chunks[i], &b.chunks[j], false)
+            if c != null {
+                out.insert_chunk(out.len, c)
+            }
+            i += 1
+            j += 1
+        }
+    }
+    return out
+}
+
+/// The values in both `a` and `b`, as a new set from `alloc`.
+up fn intersection(a: *Roaring, b: *Roaring, alloc: mem.Allocator) -> Roaring {
+    var out = Roaring.new(alloc)
+    var i: i64 = 0
+    var j: i64 = 0
+    loop i < a.len && j < b.len {
+        let ka = a.chunks[i].key
+        let kb = b.chunks[j].key
+        if ka < kb {
+            i += 1
+        } else if kb < ka {
+            j += 1
+        } else {
+            let c = chunk_join(alloc, &a.chunks[i], &b.chunks[j], true)
+            if c != null {
+                out.insert_chunk(out.len, c)
+            }
+            i += 1
+            j += 1
+        }
+    }
+    return out
+}
+
+/// The set's values, smallest first: `loop v in r.values() { }`.
+up type RoaringValues = {
+    r: *Roaring,
+    chunk: i64,
+    at: i64,
+    run: i64,
+}
+
+up fn Roaring.values(r: *Roaring) -> RoaringValues {
+    return RoaringValues { r: r, chunk: 0, at: 0, run: 0 }
+}
+
+/// The next value, or null after the last.
+up fn RoaringValues.next(it: *RoaringValues) -> ?u32 {
+    loop it.chunk < it.r.len {
+        let c = &it.r.chunks[it.chunk]
+        let high = c.key << 16
+        match c.kind {
+            ChunkKind.Array => if it.at < c.len {
+                let v = (c.data as *u16)[it.at]
+                it.at += 1
+                return high | v as u32
+            }
+            ChunkKind.Bitmap => {
+                let words = c.data as *u64
+                loop it.at < 65536 {
+                    let w = it.at >> 6
+                    let rest = words[w] >> (it.at & 63) as u64
+                    if rest == 0 {
+                        it.at = (w + 1) * 64
+                        continue
+                    }
+                    let v = it.at + ctz_u64(rest) as i64
+                    it.at = v + 1
+                    return high | v as u32
+                }
+            }
+            ChunkKind.Runs => {
+                // `run` is the run, and `at` the place in it.
+                let r = c.data as *u16
+                loop it.run < c.len {
+                    if it.at <= r[2 * it.run + 1] as i64 {
+                        let v = r[2 * it.run] as i64 + it.at
+                        it.at += 1
+                        return high | v as u32
+                    }
+                    it.run += 1
+                    it.at = 0
+                }
+            }
+        }
+        it.chunk += 1
+        it.at = 0
+        it.run = 0
+    }
+    return null
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// The form of the chunk holding `x`; stops the test when there is none.
+test fn form(r: *Roaring, x: u32) -> ChunkKind {
+    let k = r.kind_at(x)
+    if k == null {
+        panic("no chunk holds it")
+    }
+    return k
+}
+
+test fn cmp_u32(a: u32, b: u32) -> i64 {
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+// The values sorted, each once: the plain sorted set the bitmaps are checked against.
+test fn sorted_set(v: *vec.Vec[u32]) {
+    sort.quicksort(v.slice(), cmp_u32)
+    var n: i64 = 0
+    loop i in 0..v.len {
+        if n == 0 || v.ptr[n - 1] != v.ptr[i] {
+            v.ptr[n] = v.ptr[i]
+            n += 1
+        }
+    }
+    v.len = n
+}
+
+// Whether the sorted set holds `x`.
+test fn sorted_has(v: *vec.Vec[u32], x: u32) -> bool {
+    var lo: i64 = 0
+    var hi = v.len - 1
+    loop lo <= hi {
+        let mid = (lo + hi) / 2
+        if v.ptr[mid] < x {
+            lo = mid + 1
+        } else if v.ptr[mid] > x {
+            hi = mid - 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the bitmap holds exactly the sorted set, in order, and counts it.
+test fn same_as(r: *Roaring, v: *vec.Vec[u32]) -> bool {
+    if r.count() != v.len {
+        return false
+    }
+    var it = r.values()
+    var i: i64 = 0
+    loop x in it {
+        if i >= v.len || v.ptr[i] != x {
+            return false
+        }
+        i += 1
+    }
+    return i == v.len
+}
+
+// Values of every shape into both: a sparse chunk, a dense one, a long run and scattered ones.
+test fn fill(r: *Roaring, v: *vec.Vec[u32], g: *rand.Rng, scatter: i64) {
+    loop i in 0..1000 {
+        let x = g.next_range(0, 65536) as u32
+        let _ = r.add(x)
+        v.push(x)
+    }
+    loop i in 0..40000 {
+        let x = (3 << 16) as u32 | g.next_range(0, 65536) as u32
+        let _ = r.add(x)
+        v.push(x)
+    }
+    loop x in (7 << 16) + 1000..(7 << 16) + 31000 {
+        let _ = r.add(x as u32)
+        v.push(x as u32)
+    }
+    loop i in 0..scatter {
+        let x = g.next_range(0, 40 << 16) as u32
+        let _ = r.add(x)
+        v.push(x)
+    }
+    sorted_set(v)
+}
+
+test "a set of every shape holds what a plain sorted set holds" {
+    var g = rand.Rng.new(1729)
+    var r = Roaring.new(&testing.alloc)
+    defer r.free()
+    var v = vec.Vec.new[u32](&testing.alloc)
+    defer v.free()
+    fill(&r, &v, &g, 20000)
+    assert(same_as(&r, &v))
+    // The sparse chunk is an array, the dense one a bitmap, the run an array or bitmap until optimized.
+    assert(form(&r, 5) == ChunkKind.Array)
+    assert(form(&r, (3 << 16) as u32) == ChunkKind.Bitmap)
+    // Probes, in and out.
+    loop i in 0..200000 {
+        let x = g.next_range(0, 41 << 16) as u32
+        assert(r.contains(x) == sorted_has(&v, x))
+    }
+    // Adding what is there and removing what is not change nothing.
+    assert(!r.add(v.ptr[0]) && !r.remove(0xFFFFFFFF))
+    let before = r.bytes()
+    r.optimize()
+    assert(form(&r, ((7 << 16) + 1000) as u32) == ChunkKind.Runs)
+    assert(r.bytes() < before)
+    assert(same_as(&r, &v))
+    loop i in 0..200000 {
+        let x = g.next_range(0, 41 << 16) as u32
+        assert(r.contains(x) == sorted_has(&v, x))
+    }
+}
+
+test "union and intersection give what the sorted sets give" {
+    var g = rand.Rng.new(31)
+    var a = Roaring.new(&testing.alloc)
+    defer a.free()
+    var b = Roaring.new(&testing.alloc)
+    defer b.free()
+    var va = vec.Vec.new[u32](&testing.alloc)
+    defer va.free()
+    var vb = vec.Vec.new[u32](&testing.alloc)
+    defer vb.free()
+    fill(&a, &va, &g, 30000)
+    fill(&b, &vb, &g, 30000)
+    b.optimize()
+    var u = union(&a, &b, &testing.alloc)
+    defer u.free()
+    var both = intersection(&a, &b, &testing.alloc)
+    defer both.free()
+    var vu = vec.Vec.new[u32](&testing.alloc)
+    defer vu.free()
+    var vi = vec.Vec.new[u32](&testing.alloc)
+    defer vi.free()
+    loop x in va.slice() {
+        vu.push(x)
+        if sorted_has(&vb, x) {
+            vi.push(x)
+        }
+    }
+    loop x in vb.slice() {
+        vu.push(x)
+    }
+    sorted_set(&vu)
+    assert(same_as(&u, &vu))
+    assert(same_as(&both, &vi))
+    assert(u.count() + both.count() == a.count() + b.count())
+}
+
+test "removing changes a chunk's form and an empty chunk goes" {
+    var r = Roaring.new(&testing.alloc)
+    defer r.free()
+    loop x in 0..5000 {
+        let _ = r.add((x * 3) as u32)
+    }
+    assert(form(&r, 0) == ChunkKind.Bitmap && r.count() == 5000)
+    loop x in 0..1000 {
+        assert(r.remove((x * 3) as u32))
+    }
+    assert(form(&r, 0) == ChunkKind.Array && r.count() == 4000)
+    loop x in 1000..5000 {
+        assert(r.remove((x * 3) as u32))
+    }
+    assert(r.count() == 0 && r.chunk_count() == 0 && r.kind_at(0) == null)
+}
+
+test "a run chunk that changes goes back to an array or a bitmap" {
+    var r = Roaring.new(&testing.alloc)
+    defer r.free()
+    loop x in 100..60100 {
+        let _ = r.add(x as u32)
+    }
+    r.optimize()
+    assert(form(&r, 100) == ChunkKind.Runs && r.bytes() == 4)
+    assert(r.contains(100) && r.contains(60099) && !r.contains(99) && !r.contains(60100))
+    assert(r.remove(5000))
+    assert(form(&r, 100) == ChunkKind.Bitmap && !r.contains(5000) && r.count() == 59999)
+    r.optimize()
+    assert(form(&r, 100) == ChunkKind.Runs && r.bytes() == 8)
+    assert(r.add(5000) && r.count() == 60000)
+}
+
+test "runs are found across words and at a chunk's ends" {
+    var r = Roaring.new(&testing.alloc)
+    defer r.free()
+    // Four runs: 0 alone, 62 to 129 across two words' edges, 1000 alone, and the last word whole.
+    let _ = r.add(0)
+    loop x in 62..130 {
+        let _ = r.add(x as u32)
+    }
+    let _ = r.add(1000)
+    loop x in 65472..65536 {
+        let _ = r.add(x as u32)
+    }
+    r.optimize()
+    assert(form(&r, 0) == ChunkKind.Runs && r.bytes() == 16 && r.count() == 134)
+    loop x in 0..65536 {
+        let held = x == 0 || x >= 62 && x < 130 || x == 1000 || x >= 65472
+        assert(r.contains(x as u32) == held)
+    }
+    var it = r.values()
+    var seen: i64 = 0
+    loop v in it {
+        assert(r.contains(v))
+        seen += 1
+    }
+    assert(seen == 134)
+}

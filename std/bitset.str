@@ -1,0 +1,300 @@
+//! Compact 64-bit word-packed BitSet accelerated by hardware popcnt/ctz.
+
+use std.mem
+test use std.testing
+
+/// A fixed number of bits, all clear when made. It takes its allocator once, when made, and
+/// gives its memory back through it.
+up type BitSet = {
+    words: *u64,
+    num_words: i64,
+    num_bits: i64,
+    alloc: mem.Allocator,
+}
+
+/// `num_bits` clear bits (64 if fewer than 1 are asked for), from `alloc`, which must outlive
+/// the set.
+up fn BitSet.new(alloc: mem.Allocator, num_bits: i64) -> BitSet {
+    let bits = if num_bits < 1 { 64 } else { num_bits }
+    let nw = (bits + 63) / 64
+    let words = mem.alloc_array[u64](alloc, nw)
+    // Memory from an allocator is not zeroed (A2).
+    loop i in 0..nw {
+        words[i] = 0
+    }
+    return BitSet {
+        words: words,
+        num_words: nw,
+        num_bits: bits,
+        alloc: alloc,
+    }
+}
+
+up fn BitSet.free(bs: *BitSet) {
+    if bs.num_words > 0 {
+        mem.free_array[u64](bs.alloc, bs.words, bs.num_words)
+        // No words now: the pointer is only aligned, and never read.
+        bs.words = alignof(u64) as *u64
+        bs.num_words = 0
+        bs.num_bits = 0
+    }
+}
+
+up fn BitSet.insert(bs: *BitSet, idx: i64) {
+    if idx < 0 || idx >= bs.num_bits {
+        return
+    }
+    let w = idx >> 6
+    let b = (idx & 63) as u64
+    bs.words[w] = bs.words[w] | (1 << b)
+}
+
+up fn BitSet.remove(bs: *BitSet, idx: i64) {
+    if idx < 0 || idx >= bs.num_bits {
+        return
+    }
+    let w = idx >> 6
+    let b = (idx & 63) as u64
+    bs.words[w] = bs.words[w] & ~(1 << b)
+}
+
+up fn BitSet.toggle(bs: *BitSet, idx: i64) {
+    if idx < 0 || idx >= bs.num_bits {
+        return
+    }
+    let w = idx >> 6
+    let b = (idx & 63) as u64
+    bs.words[w] = bs.words[w] ^ (1 << b)
+}
+
+up fn BitSet.contains(bs: *BitSet, idx: i64) -> bool {
+    if idx < 0 || idx >= bs.num_bits {
+        return false
+    }
+    let w = idx >> 6
+    let b = (idx & 63) as u64
+    return ((bs.words[w] >> b) & 1) != 0
+}
+
+up fn BitSet.clear(bs: *BitSet) {
+    var i: i64 = 0
+    loop i < bs.num_words {
+        bs.words[i] = 0
+        i += 1
+    }
+}
+
+// Counts set bits using hardware x86_64 `popcnt` per 64-bit word.
+up fn BitSet.len(bs: *BitSet) -> i64 {
+    var total: i64 = 0
+    var i: i64 = 0
+    loop i < bs.num_words {
+        total += popcnt_u64(bs.words[i])
+        i += 1
+    }
+    return total
+}
+
+// Returns the index of the lowest set bit using hardware `bsf`, or -1 if empty.
+up fn BitSet.first(bs: *BitSet) -> ?i64 {
+    var i: i64 = 0
+    loop i < bs.num_words {
+        let w = bs.words[i]
+        if w != 0 {
+            return (i << 6) + ctz_u64(w)
+        }
+        i += 1
+    }
+    return null
+}
+
+// Clear the bits of the last word that lie beyond `num_bits`. Nothing may ever be set
+// there: `bs_count` and `bs_first_set` read whole words, and `bs_clear` cannot reach them.
+fn trim_last_word(bs: *BitSet) {
+    let used = (bs.num_bits & 63) as u64
+    if used != 0 && bs.num_words > 0 {
+        let mask: u64 = ((1 as u64) << used) - 1
+        bs.words[bs.num_words - 1] = bs.words[bs.num_words - 1] & mask
+    }
+}
+
+up fn BitSet.union_with(dst: *BitSet, other: *BitSet) {
+    let n = if dst.num_words < other.num_words { dst.num_words } else { other.num_words }
+    var i: i64 = 0
+    loop i < n {
+        dst.words[i] = dst.words[i] | other.words[i]
+        i += 1
+    }
+    // A larger `other` may have bits in the shared last word that `dst` has no room for.
+    trim_last_word(dst)
+}
+
+up fn BitSet.intersect_with(dst: *BitSet, other: *BitSet) {
+    let n = if dst.num_words < other.num_words { dst.num_words } else { other.num_words }
+    var i: i64 = 0
+    loop i < n {
+        dst.words[i] = dst.words[i] & other.words[i]
+        i += 1
+    }
+    loop i < dst.num_words {
+        dst.words[i] = 0
+        i += 1
+    }
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "bitset word packed and hw popcnt" {
+    var a = BitSet.new(&testing.alloc, 256)
+    defer a.free()
+    var b = BitSet.new(&testing.alloc, 256)
+    defer b.free()
+
+    assert(a.len() == 0)
+    assert(a.first() == null)
+
+    a.insert(5)
+    a.insert(64)
+    a.insert(199)
+    assert(a.contains(5))
+    assert(a.contains(64))
+    assert(a.contains(199))
+    assert(!a.contains(63))
+    assert(a.len() == 3)
+    let found4 = a.first()
+    assert(found4 != null && found4 == 5)
+
+    a.toggle(5)
+    assert(!a.contains(5))
+    let found5 = a.first()
+    assert(found5 != null && found5 == 64)
+
+    b.insert(64)
+    b.insert(100)
+    b.insert(255)
+
+    a.union_with(&b)
+    assert(a.len() == 4)
+
+    a.intersect_with(&b)
+    assert(a.len() == 3)
+    assert(!a.contains(199))
+    assert(a.contains(64) && a.contains(100) && a.contains(255))
+
+    out("count=")
+    out_i64(a.len())
+    out(" first=")
+    let first = a.first()
+    outln_i64(if first != null { first } else { -1 })
+    assert(same_text(printed(), "count=3 first=64\n"))
+}
+
+test fn tested(bs: *BitSet, upto: i64) -> i64 {
+    var n: i64 = 0
+    loop i in 0..upto {
+        if bs.contains(i) { n += 1 }
+    }
+    return n
+}
+
+test fn show(label: str, bs: *BitSet) {
+    out(label)
+    out(" count ")
+    out_i64(bs.len())
+    out(" tested ")
+    out_i64(tested(bs, 512))
+    out(" first ")
+    let first = bs.first()
+    outln_i64(if first != null { first } else { -1 })
+}
+
+test "bug73 bitset union stays within the set" {
+    var small = BitSet.new(&testing.alloc, 10)
+    defer small.free()
+    var big = BitSet.new(&testing.alloc, 64)
+    defer big.free()
+    big.insert(50)
+    small.union_with(&big)
+    show("10 with bit 50", &small)
+    big.insert(3)
+    big.insert(9)
+    big.insert(10)
+    small.union_with(&big)
+    show("10 with bits 3 9 10 50", &small)
+    small.remove(3)
+    small.remove(9)
+    show("10 cleared", &small)
+
+    var full = BitSet.new(&testing.alloc, 200)
+    defer full.free()
+    loop i in 0..200 { full.insert(i) }
+    var b70 = BitSet.new(&testing.alloc, 70)
+    defer b70.free()
+    b70.union_with(&full)
+    show("70 with 200", &b70)
+    var b64 = BitSet.new(&testing.alloc, 64)
+    defer b64.free()
+    b64.union_with(&full)
+    show("64 with 200", &b64)
+    var b128 = BitSet.new(&testing.alloc, 128)
+    defer b128.free()
+    b128.union_with(&full)
+    show("128 with 200", &b128)
+    var b200 = BitSet.new(&testing.alloc, 200)
+    defer b200.free()
+    b200.union_with(&b70)
+    show("200 with 70", &b200)
+    full.intersect_with(&b70)
+    show("200 and 70", &full)
+    b70.intersect_with(&small)
+    show("70 and empty 10", &b70)
+    assert(same_text(printed(), "10 with bit 50 count 0 tested 0 first -1\n10 with bits 3 9 10 50 count 2 tested 2 first 3\n10 cleared count 0 tested 0 first -1\n70 with 200 count 70 tested 70 first 0\n64 with 200 count 64 tested 64 first 0\n128 with 200 count 128 tested 128 first 0\n200 with 70 count 70 tested 70 first 0\n200 and 70 count 70 tested 70 first 0\n70 and empty 10 count 0 tested 0 first -1\n"))
+}

@@ -1,0 +1,259 @@
+// examples/self_float_compiler.str — Self-Hosting Milestone XXIX:
+// Pure-Strata Stage-2 SSE2 Floating-Point PE32+ Compiler!
+//   - Emits an IEEE-754 `f64` constant pool in `.rdata` (RVA 0x2080..0x20a8)
+//   - Emits hardware SSE2 x86_64 instructions (`movsd [rip+disp32]`, `mulsd`,
+//     `addsd`, `sqrtsd`, `cvttsd2si`) computing:
+//       trunc(((3.5 * 12.0) + 4.25) * 2.0 + sqrt(16.0)) = trunc(96.5) = 96
+//   - Links into a standalone 1,536-byte Windows PE32+ `.exe` and runs live!
+
+use std.bin
+use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.mem
+use std.path
+use std.proc
+use std.vec
+
+let CODE_RVA_BASE: i64 = 0x1012
+let RDATA_CONST_RVA: i64 = 0x2080
+
+fn emit_movsd_xmm_rip(w: *bin.Writer, xmm: i64, target_rva: i64) {
+    // F2 0F 10 ModRM(00, xmm, 101) disp32
+    w.write_u8(0xf2)
+    w.write_u8(0x0f)
+    w.write_u8(0x10)
+    w.write_u8((((xmm & 7) << 3) | 5) as u8)
+    let next_rva = CODE_RVA_BASE + w.len() + 4
+    w.write_u32_le(((target_rva - next_rva) as i32) as u32)
+}
+
+fn emit_mulsd(w: *bin.Writer, dst: i64, src: i64) {
+    w.write_u8(0xf2)
+    w.write_u8(0x0f)
+    w.write_u8(0x59)
+    w.write_u8((0xc0 | ((dst & 7) << 3) | (src & 7)) as u8)
+}
+
+fn emit_addsd(w: *bin.Writer, dst: i64, src: i64) {
+    w.write_u8(0xf2)
+    w.write_u8(0x0f)
+    w.write_u8(0x58)
+    w.write_u8((0xc0 | ((dst & 7) << 3) | (src & 7)) as u8)
+}
+
+fn emit_sqrtsd(w: *bin.Writer, dst: i64, src: i64) {
+    w.write_u8(0xf2)
+    w.write_u8(0x0f)
+    w.write_u8(0x51)
+    w.write_u8((0xc0 | ((dst & 7) << 3) | (src & 7)) as u8)
+}
+
+fn emit_cvttsd2si_rax(w: *bin.Writer, src_xmm: i64) {
+    // F2 48 0F 2C ModRM(11, 0=rax, src_xmm)
+    w.write_u8(0xf2)
+    w.write_u8(0x48)
+    w.write_u8(0x0f)
+    w.write_u8(0x2c)
+    w.write_u8((0xc0 | (src_xmm & 7)) as u8)
+}
+
+fn compile_sse2_program() -> (vec.Vec[u8], vec.Vec[u64]) {
+    // IEEE-754 double-precision constant pool:
+    //   [0] 3.5  = 0x400c000000000000
+    //   [1] 12.0 = 0x4028000000000000
+    //   [2] 4.25 = 0x4011000000000000
+    //   [3] 2.0  = 0x4000000000000000
+    //   [4] 16.0 = 0x4030000000000000
+    var consts = vec.Vec.new[u64](&mem.heap)
+    consts.push(0x400c000000000000)
+    consts.push(0x4028000000000000)
+    consts.push(0x4011000000000000)
+    consts.push(0x4000000000000000)
+    consts.push(0x4030000000000000)
+
+    var w = bin.Writer.new(&mem.heap, 128)
+    // xmm0 = 3.5 * 12.0 = 42.0
+    emit_movsd_xmm_rip(&w, 0, RDATA_CONST_RVA + 0)
+    emit_movsd_xmm_rip(&w, 1, RDATA_CONST_RVA + 8)
+    emit_mulsd(&w, 0, 1)
+    // xmm0 = 42.0 + 4.25 = 46.25
+    emit_movsd_xmm_rip(&w, 2, RDATA_CONST_RVA + 16)
+    emit_addsd(&w, 0, 2)
+    // xmm0 = 46.25 * 2.0 = 92.5
+    emit_movsd_xmm_rip(&w, 1, RDATA_CONST_RVA + 24)
+    emit_mulsd(&w, 0, 1)
+    // xmm2 = sqrt(16.0) = 4.0; xmm0 = 92.5 + 4.0 = 96.5
+    emit_movsd_xmm_rip(&w, 2, RDATA_CONST_RVA + 32)
+    emit_sqrtsd(&w, 2, 2)
+    emit_addsd(&w, 0, 2)
+    // rax = trunc(96.5) = 96
+    emit_cvttsd2si_rax(&w, 0)
+    w.write_u8(0xc3) // ret
+
+    return (w.buf, consts)
+}
+
+fn build_pe64(user_code: []u8, consts: []u64) -> vec.Vec[u8] {
+    var text = bin.Writer.new(&mem.heap, 512)
+    defer text.free()
+    text.write_u8(0x48)
+    text.write_u8(0x83)
+    text.write_u8(0xec)
+    text.write_u8(40)
+    let stub_len: i64 = 18
+    text.write_u8(0xe8)
+    text.write_u32_le(((stub_len - 9) as i32) as u32)
+    text.write_u8(0x89)
+    text.write_u8(0xc1)
+    text.write_u8(0xff)
+    text.write_u8(0x15)
+    text.write_u32_le((0x2038 - 0x1011) as u32)
+    text.write_u8(0xcc)
+    text.write_bytes(user_code)
+
+    var w = bin.Writer.new(&mem.heap, 2048)
+    w.write_u16_le(0x5A4D)
+    var p: i64 = 2
+    loop p < 60 { w.write_u8(0) p += 1 }
+    w.write_u32_le(64)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x0022)
+
+    w.write_u16_le(0x020B)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x0000000140000000)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u16_le(3)
+    w.write_u16_le(0x8160)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+    var dd: i64 = 0
+    loop dd < 16 {
+        if dd == 1 {
+            w.write_u32_le(0x2000)
+            w.write_u32_le(40)
+        } else if dd == 12 {
+            w.write_u32_le(0x2038)
+            w.write_u32_le(16)
+        } else {
+            w.write_u32_le(0)
+            w.write_u32_le(0)
+        }
+        dd += 1
+    }
+
+    w.write_str(".text")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(text.len() as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x60000020)
+
+    w.write_str(".rdata")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(256)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(512)
+    w.write_u32_le(1024)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x40000040)
+
+    loop w.len() < 512 { w.write_u8(0) }
+    w.write_bytes(text.bytes())
+    loop w.len() < 1024 { w.write_u8(0) }
+
+    w.write_u32_le(0x2028)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x2060)
+    w.write_u32_le(0x2038)
+    var z: i64 = 0
+    loop z < 20 { w.write_u8(0) z += 1 }
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+    loop w.len() < 1024 + 0x60 { w.write_u8(0) }
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    loop w.len() < 1024 + 0x80 { w.write_u8(0) }
+    // Emit IEEE-754 f64 constant pool at RVA 0x2080
+    loop c in consts {
+        w.write_u64_le(c)
+    }
+    loop w.len() < 1536 { w.write_u8(0) }
+    return w.buf
+}
+
+up fn main() -> i64 {
+    var (user_code, consts) = compile_sse2_program()
+    defer user_code.free()
+    defer consts.free()
+
+    var exe_bytes = build_pe64(user_code.slice(), consts.slice())
+    defer exe_bytes.free()
+
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let td = fs.temp_dir(&arena) catch { return 1 }
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+    sb.push_str("strata_m204_")
+    sb.push_i64(env.pid() as i64)
+    sb.push_str(".exe")
+    let out_exe = path.join(td, sb.as_str(), &arena)
+    defer fs.delete_file(out_exe)
+
+    let _ = fs.write_file(out_exe, exe_bytes.ptr[0..exe_bytes.len]) catch { return 2 }
+    let exit_code = proc.run(out_exe) catch { return 3 }
+    assert(exit_code == 96)
+
+    io.print("Stage-2 SSE2 Float Compiler: consts=")
+    io.print_i64(consts.len)
+    io.print(", exit=")
+    io.println_i64(exit_code)
+    return 0
+}

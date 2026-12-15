@@ -1,0 +1,230 @@
+//! Native Windows Registry reader backed directly by `advapi32.dll`.
+//! Supports read-only access to `HKLM`/`HKCU`/`HKCR`/`HKU` `REG_SZ` strings and `REG_DWORD` integers.
+
+use std.mem
+test use std.str
+
+up let HKCR: u64 = 0xffffffff80000000
+up let HKCU: u64 = 0xffffffff80000001
+up let HKLM: u64 = 0xffffffff80000002
+up let HKU: u64 = 0xffffffff80000003
+
+let KEY_READ: u32 = 0x20019
+let REG_SZ: u32 = 1
+let REG_EXPAND_SZ: u32 = 2
+let REG_DWORD: u32 = 4
+
+extern "advapi32.dll" fn RegOpenKeyExA(
+    hkey: u64,
+    sub_key: ?*u8,
+    options: u32,
+    sam: u32,
+    result: ?*u64,
+) -> i32
+extern "advapi32.dll" fn RegQueryValueExA(
+    hkey: u64,
+    value_name: ?*u8,
+    reserved: ?*u8,
+    val_type: ?*u32,
+    data: ?*u8,
+    data_len: ?*u32,
+) -> i32
+extern "advapi32.dll" fn RegCloseKey(hkey: u64) -> i32
+
+up type RegErr =
+    | OpenFailed
+    | TypeMismatch
+    | QueryFailed
+
+// What `RegQueryValueExA` answers for a value that is not there.
+let ERROR_FILE_NOT_FOUND: i32 = 2
+
+up type RegKey = {
+    handle: u64,
+}
+
+fn to_cstr(s: str) -> *u8 {
+    let buf = mem.alloc_pages((s.len + 1) as u64)
+    if s.len > 0 {
+        mem.copy_bytes(buf, s.ptr, s.len)
+    }
+    buf[s.len] = 0
+    return buf
+}
+
+/// Open a Windows Registry subkey for read-only access.
+up fn open_read(root: u64, subkey: str) -> RegKey ! RegErr {
+    let csub = to_cstr(subkey)
+    defer mem.free_pages(csub)
+    var h: u64 = 0
+    let status = RegOpenKeyExA(root, csub, 0, KEY_READ, &h)
+    if status != 0 {
+        return err(RegErr.OpenFailed)
+    }
+    return ok(RegKey { handle: h })
+}
+
+/// Close an open Registry key handle.
+up fn RegKey.close(key: RegKey) {
+    if key.handle != 0 {
+        RegCloseKey(key.handle)
+    }
+}
+
+/// Read a `REG_SZ` or `REG_EXPAND_SZ` string value into `arena` (NUL-terminated, trailing NUL
+/// stripped from len); null when the key has no value of that name.
+up fn RegKey.read_str(key: RegKey, name: str, arena: mem.Allocator) -> ?str ! RegErr {
+    let cname = to_cstr(name)
+    defer mem.free_pages(cname)
+
+    var vtype: u32 = 0
+    var needed: u32 = 0
+    let st1 = RegQueryValueExA(key.handle, cname, null, &vtype, null, &needed)
+    if st1 == ERROR_FILE_NOT_FOUND {
+        return ok(null)
+    }
+    if st1 != 0 {
+        return err(RegErr.QueryFailed)
+    }
+    if vtype != REG_SZ && vtype != REG_EXPAND_SZ {
+        return err(RegErr.TypeMismatch)
+    }
+
+    let cap = (needed as i64) + 1
+    let buf = mem.alloc_bytes(arena, cap)
+    var sz: u32 = needed
+    let st2 = RegQueryValueExA(key.handle, cname, null, &vtype, buf, &sz)
+    if st2 != 0 {
+        return err(RegErr.QueryFailed)
+    }
+
+    var len = sz as i64
+    loop len > 0 && buf[len - 1] == 0 {
+        len -= 1
+    }
+    buf[len] = 0
+    return ok(buf[0..len])
+}
+
+/// Read a 32-bit `REG_DWORD` value; null when the key has no value of that name.
+up fn RegKey.read_u32(key: RegKey, name: str) -> ?u32 ! RegErr {
+    let cname = to_cstr(name)
+    defer mem.free_pages(cname)
+
+    var vtype: u32 = 0
+    var val: u32 = 0
+    var sz: u32 = 4
+    let st = RegQueryValueExA(key.handle, cname, null, &vtype, (&val) as *u8, &sz)
+    if st == 234 || (st == 0 && vtype != REG_DWORD) {
+        return err(RegErr.TypeMismatch)
+    }
+    if st == ERROR_FILE_NOT_FOUND {
+        return ok(null)
+    }
+    if st != 0 {
+        return err(RegErr.QueryFailed)
+    }
+    return ok(val)
+}
+
+/// One-shot helper: open `root\subkey`, read string value `name`, and close the key.
+up fn get_str(root: u64, subkey: str, name: str, arena: mem.Allocator) -> ?str ! RegErr {
+    let k = try open_read(root, subkey)
+    defer k.close()
+    return k.read_str(name, arena)
+}
+
+/// One-shot helper: open `root\subkey`, read `REG_DWORD` value `name`, and close the key.
+up fn get_u32(root: u64, subkey: str, name: str) -> ?u32 ! RegErr {
+    let k = try open_read(root, subkey)
+    defer k.close()
+    return k.read_u32(name)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "reg" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    let sub = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+    let prod = get_str(HKLM, sub, "ProductName", &arena) catch { assert(false)
+    return }
+    assert(prod != null && prod.len > 0)
+    assert(str.index_of(prod, "Windows") != null)
+
+    let major = get_u32(HKLM, sub, "CurrentMajorVersionNumber") catch { assert(false)
+    return }
+    assert(major != null && major >= 10)
+
+    // A value that is not there is null; OpenFailed and TypeMismatch are errors.
+    let none = get_str(HKLM, sub, "Strata_No_Such_Val", &arena) catch { assert(false)
+    return }
+    assert(none == null)
+    var errs: i64 = 0
+    let _ = open_read(HKLM, r"SOFTWARE\Strata_Nonexistent_Key_XYZ") catch |e| {
+        if e == RegErr.OpenFailed { errs += 1 }
+        RegKey { handle: 0 }
+    }
+    let _ = get_u32(HKLM, sub, "ProductName") catch |e| {
+        if e == RegErr.TypeMismatch { errs += 1 }
+        null
+    }
+    assert(errs == 2)
+
+    outln("reg_ok")
+    assert(same_text(printed(), "reg_ok\n"))
+}

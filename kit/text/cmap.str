@@ -1,0 +1,144 @@
+//! Nominal glyph lookup on the selected GDI face, before shaping or system font linking.
+use std.mem
+use std.windows.Win32.Graphics.Gdi as gdi
+
+// OpenType tables store integers in big-endian order.
+fn word(p: *u8, at: i64) -> i64 {
+    return (p[at] as i64 << 8) | p[at + 1] as i64
+}
+fn dword(p: *u8, at: i64) -> i64 {
+    return (word(p, at) << 16) | word(p, at + 2)
+}
+
+/// A face's character-to-glyph table, copied from the font into a block of `size` bytes
+/// from `alloc`.
+up type Map = {
+    data: ?*u8 = null, size: i64 = 0, bmp: i64 = 0, full: i64 = 0, legacy: bool = false,
+    alloc: mem.Allocator,
+}
+
+/// No table read yet; it will come from `alloc`.
+up fn Map.new(alloc: mem.Allocator) -> Map {
+    return Map { alloc: alloc }
+}
+
+// `data` of a `Map` whose `data` is set: using one without is a bug.
+fn data_of(owner: *Map) -> *u8 {
+    let p = owner.data
+    if p == null {
+        panic("a Map used without its data")
+    }
+    return p
+}
+up fn Map.free(self: *Map) {
+    let data = self.data
+    if data != null { self.alloc.free(data, self.size as u64, 1) }
+    let alloc = self.alloc
+    self.* = Map { alloc: alloc }
+}
+
+// Keep validated offsets only. Prefer the full Unicode repertoire over the BMP table.
+fn inspect(m: *Map) {
+    if m.size < 4 || word(data_of(m), 0) != 0 { return }
+    let count = word(data_of(m), 2)
+    if 4 + count * 8 > m.size { return }
+    loop i in 0..count {
+        let rec = 4 + i * 8
+        let platform = word(data_of(m), rec)
+        let encoding = word(data_of(m), rec + 2)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let at = dword(data_of(m), rec + 4)
+        if at < 4 + count * 8 || at + 8 > m.size { continue }
+        let format = word(data_of(m), at)
+        if format == 4 {
+            let len = word(data_of(m), at + 2)
+            let twice = word(data_of(m), at + 6)
+            if twice > 0 && twice % 2 == 0 && 16 + 4 * twice <= len && at + len <= m.size { m.bmp = at }
+        } else if (format == 12 || format == 13) && at + 16 <= m.size {
+            let len = dword(data_of(m), at + 4)
+            let groups = dword(data_of(m), at + 12)
+            if 16 + 12 * groups <= len && at + len <= m.size &&
+                (m.full == 0 || format == 12) { m.full = at }
+        }
+    }
+}
+
+fn lookup_bmp(p: *u8, cp: i64) -> i32 {
+    let n = word(p, 6) / 2
+    var lo: i64 = 0
+    var hi = n
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if word(p, 14 + 2 * mid) < cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == n { return 0 }
+    let start = 16 + 2 * n + 2 * lo
+    let first = word(p, start)
+    if cp < first { return 0 }
+    let delta = word(p, start + 2 * n)
+    let location = start + 4 * n
+    let offset = word(p, location)
+    var glyph = cp
+    if offset != 0 {
+        let at = location + offset + 2 * (cp - first)
+        if at + 2 > word(p, 2) { return 0 }
+        glyph = word(p, at)
+        if glyph == 0 { return 0 }
+    }
+    return ((glyph + delta) & 65535) as i32
+}
+
+fn lookup_full(p: *u8, cp: i64) -> i32 {
+    var lo: i64 = 0
+    var hi = dword(p, 12)
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let group = 16 + 12 * mid
+        let first = dword(p, group)
+        if cp < first { hi = mid } else if cp > dword(p, group + 4) { lo = mid + 1 } else {
+            var glyph = dword(p, group + 8)
+            if word(p, 0) == 12 { glyph += cp - first }
+            return if glyph <= 65535 { glyph as i32 } else { 0 as i32 }
+        }
+    }
+    return 0
+}
+
+fn query_native(m: *Map, dc: ?*u8, handle: *u8, cp: u32) -> ?i32 {
+    let old = gdi.SelectObject(dc, handle)
+    if old == null { return null }
+    defer gdi.SelectObject(dc, old)
+    if !m.legacy {
+        let tag: u32 = 0x70616D63
+        let bytes = gdi.GetFontData(dc, tag, 0, null, 0)
+        if bytes != 0xFFFFFFFF && bytes > 0 {
+            let data = mem.alloc_array[u8](m.alloc, bytes as i64)
+            if gdi.GetFontData(dc, tag, 0, data, bytes) != bytes {
+                m.alloc.free(data, bytes as u64, 1)
+                return null
+            }
+            m.data = data
+            m.size = bytes as i64
+            inspect(m)
+            if m.full != 0 || m.bmp != 0 { return 0 }
+            m.free()
+        }
+        m.legacy = true
+    }
+    if cp > 65535 { return 0 }
+    var unit = cp as u16
+    var index: u16 = 0
+    if gdi.GetGlyphIndicesW(dc, &unit, 1, &index, gdi.GGI_MARK_NONEXISTING_GLYPHS) != 1 { return null }
+    return if index == 65535 { 0 as i32 } else { index as i32 }
+}
+
+up fn Map.lookup(self: *Map, dc: ?*u8, handle: ?*u8, cp: u32) -> ?i32 {
+    if dc == null || handle == null || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { return null }
+    if self.data == null {
+        let result = query_native(self, dc, handle, cp)
+        if self.data == null { return result }
+    }
+    if self.full != 0 { return lookup_full(&data_of(self)[self.full], cp as i64) }
+    if cp > 65535 { return 0 }
+    return lookup_bmp(&data_of(self)[self.bmp], cp as i64)
+}

@@ -1,0 +1,769 @@
+//! Upright, geometric character mover with spring suspension. Y is up.
+//! Distances in meters, time in seconds. Input is world-space, camera independent.
+use kit.math.linalg as v
+use kit.physics.broadphase as bp
+use kit.physics.mesh as tm
+use kit.physics.world
+use std.math
+
+up type Tuning = {
+    shape: world.Capsule = world.Capsule {},
+    crouch_half: f64 = 0.16,
+    crouch_speed: f64 = 0.55,
+    clearance: f64 = 0.34,
+    probe_extra: f64 = 0.13,
+    frequency: f64 = 6.0,
+    damping: f64 = 1.0,
+    min_ground_y: f64 = 0.70710678,
+    gravity: f64 = 22.0,
+    jump_speed: f64 = 7.6,
+    jump_cut: f64 = 1.0,
+    speed: f64 = 5.2,
+    sprint: f64 = 1.55,
+    acceleration: f64 = 38.0,
+    braking: f64 = 44.0,
+    air_acceleration: f64 = 9.0,
+    coyote: f64 = 0.09,
+    buffer: f64 = 0.12,
+    mask: u32 = 0xffffffff,
+    // Opt-in Physics 2 grounded profile (0.0 preserves legacy center-ray behavior exactly!)
+    support_radius: f64 = 0.0, // bounded crack-bridging footprint probe radius (m)
+    step_down: f64 = 0.0,      // controlled grounded descent reach below feet (m)
+    step_up: f64 = 0.0,        // predictable max vertical riser height (m)
+    // Tier 2-4 Box3D / Jolt / Quake knobs (defaults preserve 100% legacy compatibility):
+    mass: f64 = 75.0,                 // character mass (kg) for push & support reaction impulses
+    max_push_force: f64 = 0.0,        // max push force on dynamic bodies in N (0 = uncapped)
+    max_compression_accel: f64 = 0.0, // max upward pogo spring accel in m/s^2 (0 = uncapped)
+    max_tension_accel: f64 = 0.0,     // max downward pogo suction accel in m/s^2 (0 = uncapped; <0 = zero suction!)
+    gravity_scale: f64 = 1.0,         // multiplier on `gravity` (Box3D default ~1.5 for snappier arcs)
+    stop_speed: f64 = 0.0,            // Quake braking threshold (>0 enables friction*control braking)
+    enable_skirt_pogo: bool = false,  // Box3D 8-ray octagon skirt probe on center miss or steep face
+    predictive_margin: f64 = 0.0,     // Jolt predictive contact scan margin (m; 0 = disabled)
+    up_axis: v.Vec3 = v.Vec3 { y: 1.0 },   // Arbitrary gravity/up axis (default Y-up)
+}
+
+/// Recommended opt-in grounded movement profile: bridges tiny 2mm cracks without phantom
+/// ledge floating, descends 14-22cm stairs without air ticks, and enforces a 25cm max riser.
+up fn Tuning.grounded_profile() -> Tuning {
+    return Tuning {
+        support_radius: 0.14,
+        step_down: 0.24,
+        step_up: 0.25,
+    }
+}
+
+up type Input = {
+    wish: v.Vec3 = v.Vec3 {},
+    jump: bool = false,
+    sprint: bool = false,
+    crouch: bool = false,
+}
+
+up type Controller = {
+    tuning: Tuning = Tuning {},
+    center: v.Vec3 = v.Vec3 {},
+    velocity: v.Vec3 = v.Vec3 {},
+    grounded: bool = false,
+    crouching: bool = false,
+    // The index in the body slice of what holds the mover up, if anything.
+    ground: ?i64 = null,
+    ground_is_mesh: bool = false,
+    normal: v.Vec3 = v.Vec3 { y: 1.0 },
+    carrier: v.Vec3 = v.Vec3 {},
+    grace: f64 = 0.0,
+    queued: f64 = 0.0,
+    held: bool = false,
+    detached: bool = false,
+    // Events & contact telemetry accumulated over the most recent tick.
+    jumped: bool = false,
+    landed: bool = false,
+    wall: bool = false,
+    ceiling: bool = false,
+    blocked: bool = false,
+    last_hit_body: ?i64 = null,
+    last_hit_normal: v.Vec3 = v.Vec3 {},
+    last_contact: world.ContactInfo = world.ContactInfo {},
+    last_wall_contact: world.ContactInfo = world.ContactInfo {},
+    // Stable caller-supplied support identity (populated when using `tick_scene_ids`)
+    ground_id: ?i64 = null,
+    has_stepped: bool = false,
+    // Tier 2-4 dynamic coupling, reaction telemetry & ignore filter (zero heap allocations):
+    pushes: [4]world.PushContact = [world.PushContact {}; 4],
+    push_count: i32 = 0,
+    support_impulse: v.Vec3 = v.Vec3 {},
+    support_point: v.Vec3 = v.Vec3 {},
+    ignore_ids: [4]i64 = [-1; 4],
+    ignore_count: i32 = 0,
+}
+
+/// Box3D `DynamicMover::Launch`: detaches the pogo ground constraint and applies `delta_vel`
+/// so jump pads, knockback, or explosions launch cleanly without spring pull-back.
+up fn Controller.launch(c: *Controller, delta_vel: v.Vec3) {
+    c.velocity = c.velocity.add(delta_vel)
+    c.grounded = false
+    c.ground = null
+    c.ground_is_mesh = false
+    c.ground_id = null
+    c.carrier = v.Vec3 {}
+    c.grace = 0.0
+    c.detached = true
+}
+
+/// Set a custom normalized up-axis (e.g. planetary gravity or wall-running). Ignores zero vectors.
+up fn Controller.set_up(c: *Controller, axis: v.Vec3) {
+    let len = axis.length()
+    if len > 1e-8 { c.tuning.up_axis = axis.scale(1.0 / len) }
+}
+
+/// Add a body slice index to ignore during push/predictive queries (up to 4 entries).
+up fn Controller.add_ignore(c: *Controller, body_index: i64) {
+    if c.ignore_count < 4 {
+        c.ignore_ids[c.ignore_count] = body_index
+        c.ignore_count += 1
+    }
+}
+
+up fn Controller.clear_ignores(c: *Controller) {
+    c.ignore_count = 0
+}
+
+fn Controller.record_push(c: *Controller, bi: i64, pt: v.Vec3, push_n: v.Vec3, imp: v.Vec3) {
+    loop k in 0..c.push_count as i64 {
+        if c.pushes[k].body_index == bi {
+            c.pushes[k].impulse = c.pushes[k].impulse.add(imp)
+            c.pushes[k].point = pt
+            c.pushes[k].normal = push_n
+            return
+        }
+    }
+    if c.push_count < 4 {
+        c.pushes[c.push_count] = world.PushContact {
+            body_index: bi, body_id: bi, point: pt, normal: push_n, impulse: imp,
+        }
+        c.push_count += 1
+    }
+}
+
+fn Controller.is_ignored(c: *Controller, body_index: i64) -> bool {
+    loop i in 0..c.ignore_count as i64 {
+        if c.ignore_ids[i] == body_index { return true }
+    }
+    return false
+}
+
+/// Remaps a previous support slice index after the caller compacts or reorders `bodies`.
+/// Pass `null` if the prior supporting body was removed or replaced so no stale carrier carries over.
+up fn Controller.remap_ground(c: *Controller, new_index: ?i64) {
+    if c.ground_is_mesh { return }
+    c.ground = new_index
+    if new_index == null {
+        c.grounded = false
+        c.carrier = v.Vec3 {}
+        c.ground_id = null
+    }
+}
+
+up fn Tuning.height(t: *Tuning) -> f64 { return t.shape.half+t.shape.radius+t.clearance }
+
+up fn Controller.active_shape(c: *Controller) -> world.Capsule {
+    return world.Capsule {
+        radius: c.tuning.shape.radius,
+        half: if c.crouching { c.tuning.crouch_half } else { c.tuning.shape.half },
+    }
+}
+
+/// Jolt `InnerBody` helper: syncs a caller-owned `world.Body` box proxy with the controller's
+/// active capsule bounds and velocity so external rigid-body solvers see the character.
+up fn Controller.sync_inner_body(c: *Controller, b: *world.Body) {
+    let s = c.active_shape()
+    let ext = v.vec3(s.radius, s.half + s.radius, s.radius)
+    b.lo = c.center.sub(ext)
+    b.hi = c.center.add(ext)
+    b.velocity = c.velocity
+}
+
+up fn Controller.active_height(c: *Controller) -> f64 {
+    let s = c.active_shape()
+    return s.half+s.radius+c.tuning.clearance
+}
+
+up fn spawn(feet: v.Vec3, tuning: Tuning) -> Controller {
+    var t = tuning
+    let u = if t.up_axis.length() > 1e-8 { t.up_axis.normalize() } else { v.vec3(0.0, 1.0, 0.0) }
+    t.up_axis = u
+    return Controller { tuning: t, center: feet.add(u.scale(t.height())), normal: u }
+}
+
+up fn Controller.feet(c: *Controller) -> v.Vec3 {
+    let u = if c.tuning.up_axis.length() > 1e-8 { c.tuning.up_axis.normalize() } else { v.vec3(0.0, 1.0, 0.0) }
+    return c.center.sub(u.scale(c.active_height()))
+}
+
+/// Eye position in world space (defaults: +0.58 m standing, +0.33 m crouching above center).
+up fn Controller.eye_pos(c: *Controller, stand_offset: f64, crouch_offset: f64) -> v.Vec3 {
+    let off = if c.crouching { crouch_offset } else { stand_offset }
+    return c.center.add(v.vec3(0.0, off, 0.0))
+}
+
+fn approach(current: v.Vec3, target: v.Vec3, amount: f64) -> v.Vec3 {
+    let d = target.sub(current)
+    let length = d.length()
+    if length <= amount || length < 1e-10 { return target }
+    return current.add(d.scale(amount/length))
+}
+
+fn same_ground(a: ?i64, b: ?i64) -> bool {
+    if a == null || b == null { return false }
+    return a == b
+}
+
+fn scene_cast(
+    bodies: []world.Body,
+    space: ?*bp.Space,
+    tri_mesh: ?*tm.TriMesh,
+    c: world.Capsule,
+    center: v.Vec3,
+    delta: v.Vec3,
+    time: f64,
+    dt: f64,
+    mask: u32,
+    out_is_mesh: *bool,
+) -> ?world.Hit {
+    out_is_mesh.* = false
+    var best: ?world.Hit = if space != null {
+        space.cast(bodies, c, center, delta, time, dt, mask)
+    } else {
+        world.cast(bodies, c, center, delta, time, dt, mask)
+    }
+    if tri_mesh != null {
+        let mh = tri_mesh.cast(c, center, delta, mask)
+        if mh != null {
+            if best == null || mh.fraction < best.fraction || (mh.fraction == best.fraction && mh.depth > best.depth) {
+                best = mh
+                out_is_mesh.* = true
+            }
+        }
+    }
+    return best
+}
+
+fn scene_down(
+    bodies: []world.Body,
+    space: ?*bp.Space,
+    tri_mesh: ?*tm.TriMesh,
+    origin: v.Vec3,
+    reach: f64,
+    time: f64,
+    mask: u32,
+    out_is_mesh: *bool,
+) -> ?world.Hit {
+    out_is_mesh.* = false
+    var best: ?world.Hit = if space != null {
+        space.down(bodies, origin, reach, time, mask)
+    } else {
+        world.down(bodies, origin, reach, time, mask)
+    }
+    if tri_mesh != null {
+        let mh = tri_mesh.down(origin, reach, mask)
+        if mh != null {
+            if best == null || mh.fraction < best.fraction {
+                best = mh
+                out_is_mesh.* = true
+            }
+        }
+    }
+    return best
+}
+
+fn slide_scene(
+    bodies: []world.Body,
+    space: ?*bp.Space,
+    tri_mesh: ?*tm.TriMesh,
+    c: world.Capsule,
+    start: v.Vec3,
+    velocity: v.Vec3,
+    time: f64,
+    dt: f64,
+    mask: u32,
+    grounded: bool,
+    min_ground_y: f64,
+    step_guard_y: f64,
+    up_dir: v.Vec3,
+) -> world.Motion {
+    var m = world.Motion { center: start, velocity: velocity }
+    var left = dt
+    var planes = [v.Vec3 {}; 4]
+    var plane_count: i32 = 0
+    loop _ in 0..16 {
+        let delta = m.velocity.scale(left)
+        var is_mesh = false
+        let hit = scene_cast(bodies, space, tri_mesh, c, m.center, delta, time + dt - left, left, mask, &is_mesh)
+        if hit == null {
+            m.center = m.center.add(delta)
+            return m
+        }
+        var n = hit.normal
+        // When step_up guard is active, a sharp riser > step_up hits the bottom hemisphere
+        // with an upward-tilted edge normal. Probe straight down just past the edge: if the
+        // obstacle's top is flat and above `step_guard_y`, treat it as a horizontal wall.
+        if step_guard_y > -1e29 && n.y >= min_ground_y {
+            let hlen = math.sqrt(n.x * n.x + n.z * n.z)
+            if hlen > 1e-4 {
+                let hx = n.x / hlen
+                let hz = n.z / hlen
+                let hit_c = m.center.add(delta.scale(hit.fraction))
+                let probe_top = v.vec3(hit_c.x - hx * (c.radius + 0.01), hit_c.y + c.half, hit_c.z - hz * (c.radius + 0.01))
+                let probe_len = c.half + c.radius + 0.5
+                var pm = false
+                let ph = scene_down(bodies, space, tri_mesh, probe_top, probe_len, time + dt - left + hit.fraction * left, mask, &pm)
+                if ph != null && ph.normal.y > 0.99 {
+                    let top_y = probe_top.y - ph.fraction * probe_len
+                    if top_y > step_guard_y + 1e-4 {
+                        n = v.vec3(hx, 0.0, hz)
+                    }
+                }
+            }
+        }
+        let cinfo = world.ContactInfo {
+            kind: if is_mesh { world.ContactKind.Mesh } else { world.ContactKind.Body },
+            index: hit.index,
+            normal: n,
+        }
+        let n_up = n.dot(up_dir)
+        if n_up < -0.5 {
+            m.ceiling = true
+        } else if n_up < min_ground_y {
+            m.wall = true
+            m.wall_contact = cinfo
+        }
+        m.last_contact = cinfo
+        m.hit_index = if is_mesh { null } else { hit.index }
+        m.hit_normal = n
+        let t_hit = time + dt - left + hit.fraction * left
+        let rot_body = !is_mesh && math.abs_f64(bodies[hit.index].angular_velocity) > 1e-12
+        let sep = if rot_body { 2e-4 } else { 1e-5 }
+        m.center = m.center.add(delta.scale(hit.fraction)).add(n.scale(hit.depth + sep))
+        let bvel = if is_mesh { v.Vec3 {} } else { bodies[hit.index].point_velocity(m.center, t_hit) }
+        let prev_vup = m.velocity.dot(up_dir)
+        let rel = m.velocity.sub(bvel)
+        if hit.fraction > 1e-4 { plane_count = 0 }
+        let clipped = world.clip_velocity_planes(rel, &planes, &plane_count, n)
+        m.velocity = bvel.add(clipped)
+        // Steep-slope anti-climb: unwalkable steep slopes must not boost velocity along up_dir
+        let cur_vup = m.velocity.dot(up_dir)
+        if n_up > 1e-4 && n_up < min_ground_y && cur_vup > prev_vup {
+            m.velocity = m.velocity.add(up_dir.scale(prev_vup - cur_vup))
+        }
+        left *= 1.0 - hit.fraction
+        if left <= 1e-10 { return m }
+    }
+    m.blocked = true
+    return m
+}
+
+fn Controller.step_scene(
+    c: *Controller,
+    bodies: []world.Body,
+    space: ?*bp.Space,
+    tri_mesh: ?*tm.TriMesh,
+    input: Input,
+    time: f64,
+    dt: f64,
+) {
+    let t = &c.tuning
+    let up_dir = if t.up_axis.length() > 1e-8 { t.up_axis.normalize() } else { v.vec3(0.0, 1.0, 0.0) }
+    let std_up = up_dir.y > 0.9999
+    // Crouch / stand transitions preserve foot position and verify overhead clearance before standing.
+    let dh = t.shape.half-t.crouch_half
+    if dh > 0.0 {
+        if input.crouch && !c.crouching {
+            c.center = c.center.sub(up_dir.scale(dh))
+            c.crouching = true
+        } else if !input.crouch && c.crouching {
+            let stand_center = c.center.add(up_dir.scale(dh))
+            var tmp_mesh = false
+            if scene_cast(bodies, space, tri_mesh, t.shape, stand_center, v.Vec3 {}, time, 0.0, t.mask, &tmp_mesh) == null {
+                c.center = stand_center
+                c.crouching = false
+            }
+        }
+    }
+
+    let shape = c.active_shape()
+    let height = c.active_height()
+    var reach = height + t.probe_extra
+    var floor_is_mesh = false
+    var floor: ?world.Hit = null
+    if std_up {
+        floor = scene_down(bodies, space, tri_mesh, c.center, reach, time, t.mask, &floor_is_mesh)
+    } else {
+        floor = world.raycast(bodies, c.center, up_dir.scale(-1.0), reach, time, t.mask)
+    }
+    let was = c.grounded
+
+    // Opt-in Safe Support Recovery (A) & Box3D 8-Ray Octagon Skirt Pogo:
+    // On localized center-ray miss or unwalkable steep slope, probe around the footprint.
+    let floor_walkable = floor != null && floor.normal.dot(up_dir) >= t.min_ground_y
+    if !floor_walkable && (t.support_radius > 0.0 || t.enable_skirt_pogo) && !c.detached && std_up {
+        let pr = if t.support_radius > 0.0 { math.min_f64(t.support_radius, shape.radius * 0.65) } else { shape.radius * 0.72 }
+        let d45 = pr * 0.7071067811865476
+        let offs = [
+            v.vec3(pr, 0.0, 0.0), v.vec3(-pr, 0.0, 0.0), v.vec3(0.0, 0.0, pr), v.vec3(0.0, 0.0, -pr),
+            v.vec3(d45, 0.0, d45), v.vec3(-d45, 0.0, d45), v.vec3(d45, 0.0, -d45), v.vec3(-d45, 0.0, -d45),
+        ]
+        let ray_cnt: i64 = if t.enable_skirt_pogo { 8 } else { 4 }
+        let min_hits: i32 = if t.enable_skirt_pogo { 1 } else { 2 }
+        var valid_cnt: i32 = 0
+        var best_fp: ?world.Hit = null
+        var best_fp_mesh = false
+        var best_frac = 2.0
+        loop oi in 0..ray_cnt {
+            var tmp_m = false
+            let fh = scene_down(bodies, space, tri_mesh, c.center.add(offs[oi]), reach, time, t.mask, &tmp_m)
+            if fh != null && fh.normal.y >= t.min_ground_y {
+                valid_cnt += 1
+                if best_fp == null || fh.fraction < best_frac {
+                    best_fp = fh
+                    best_fp_mesh = tmp_m
+                    best_frac = fh.fraction
+                }
+            }
+        }
+        if valid_cnt >= min_hits && best_fp != null {
+            floor = best_fp
+            floor_is_mesh = best_fp_mesh
+        }
+    }
+
+    // Opt-in Controlled Step Down (B): when grounded and descending onto reachable walkable stairs,
+    // extend downward support probe up to `height + t.step_down` (never during jump takeoff or airborne falls!).
+    if (floor == null || floor.normal.dot(up_dir) < t.min_ground_y) && was && !c.detached && t.step_down > t.probe_extra && c.velocity.dot(up_dir) <= 0.5 && std_up {
+        let ext_reach = height + t.step_down
+        var ext_m = false
+        let ext_h = scene_down(bodies, space, tri_mesh, c.center, ext_reach, time, t.mask, &ext_m)
+        if ext_h != null && ext_h.normal.y >= t.min_ground_y {
+            floor = ext_h
+            floor_is_mesh = ext_m
+            reach = ext_reach
+        }
+    }
+
+    let prev_ground = c.ground
+    let prev_is_mesh = c.ground_is_mesh
+    let prior = c.carrier
+    if c.velocity.dot(up_dir) <= 0.0 { c.detached = false }
+    c.grounded = false
+    c.ground = null
+    c.ground_is_mesh = false
+    c.normal = up_dir
+    c.carrier = v.Vec3 {}
+    // How far down the reach the support was met.
+    var support = 1.0
+    if floor != null && !c.detached && floor.normal.dot(up_dir) >= t.min_ground_y {
+        c.grounded = true
+        c.ground_is_mesh = floor_is_mesh
+        if !floor_is_mesh {
+            c.ground = floor.index
+            c.carrier = bodies[floor.index].point_velocity(c.center,time)
+        }
+        c.normal = floor.normal
+        c.grace = t.coyote
+        support = floor.fraction
+        c.support_point = c.center.sub(up_dir.scale(support * reach))
+        if !was { c.landed = true }
+    }
+
+    // Project wish & velocity onto the horizontal tangent plane perpendicular to `up_dir`
+    let wish = if std_up { v.vec3(input.wish.x, 0.0, input.wish.z) } else { input.wish.sub(up_dir.scale(input.wish.dot(up_dir))) }
+    let strength = math.min_f64(1.0,wish.length())
+    let speed = if c.crouching { t.speed*t.crouch_speed } else if input.sprint { t.speed*t.sprint } else { t.speed }
+    let target = wish.normalize().scale(strength*speed)
+    var v_up = c.velocity.dot(up_dir)
+    var flat = if std_up { v.vec3(c.velocity.x, 0.0, c.velocity.z) } else { c.velocity.sub(up_dir.scale(v_up)) }
+    var rel_flat = v.Vec3 {}
+    var rot_body_idx: i64 = -1
+    if c.grounded {
+        // Track acceleration/reversal of the SAME support without double-carrying or
+        // injecting a sideways impulse when landing from air or switching supports.
+        let same = was && (prev_is_mesh == c.ground_is_mesh) && (c.ground_is_mesh || same_ground(prev_ground,c.ground))
+        let fresh_idle_spawn = !c.has_stepped && !was && c.velocity.dot(c.velocity) < 1e-12
+        let ref_vel = if fresh_idle_spawn { v.Vec3 {} } else if same { prior } else { c.carrier }
+        let ref_flat = if std_up { v.vec3(ref_vel.x, 0.0, ref_vel.z) } else { ref_vel.sub(up_dir.scale(ref_vel.dot(up_dir))) }
+        flat = flat.sub(ref_flat)
+
+        // Surface friction multiplier from supporting body (1.0 default)
+        var surf_fric = 1.0
+        let gidx_f = c.ground
+        if !c.ground_is_mesh && gidx_f != null {
+            surf_fric = math.max_f64(0.05, bodies[gidx_f].friction)
+        }
+        if t.stop_speed > 0.0 && strength == 0.0 {
+            // Quake-style braking: linear above stop_speed, fixed drop below stop_speed
+            let cur_spd = flat.length()
+            if cur_spd > 1e-6 {
+                let control = if cur_spd < t.stop_speed { t.stop_speed } else { cur_spd }
+                let drop = control * (t.braking / math.max_f64(1.0, t.speed)) * surf_fric * dt
+                let next_spd = math.max_f64(0.0, cur_spd - drop)
+                rel_flat = flat.scale(next_spd / cur_spd)
+            }
+        } else {
+            let rate = (if strength > 0.0 { t.acceleration } else { t.braking }) * surf_fric
+            rel_flat = approach(flat,target,rate*dt)
+        }
+
+        let n_dot_up = math.max_f64(1e-4, c.normal.dot(up_dir))
+        let slope = -rel_flat.dot(c.normal) / n_dot_up
+        // Exact finite chord transport for rotating platforms prevents outward radial drift!
+        var carry_flat = if std_up { v.vec3(c.carrier.x, 0.0, c.carrier.z) } else { c.carrier.sub(up_dir.scale(c.carrier.dot(up_dir))) }
+        let gidx = c.ground
+        if std_up && !c.ground_is_mesh && gidx != null {
+            let b = &bodies[gidx]
+            if math.abs_f64(b.angular_velocity) > 1e-12 && b.normal.dot(b.normal) == 0.0 {
+                rot_body_idx = gidx
+                let piv0 = b.lo.add(b.hi).scale(0.5).add(b.velocity.scale(time))
+                let rx = c.center.x - piv0.x
+                let rz = c.center.z - piv0.z
+                let dtheta = b.angular_velocity * dt
+                let cd = math.cos(dtheta)
+                let sd = math.sin(dtheta)
+                let nrx = rx * cd + rz * sd
+                let nrz = -rx * sd + rz * cd
+                carry_flat = v.vec3(b.velocity.x + (nrx - rx) / dt, 0.0, b.velocity.z + (nrz - rz) / dt)
+            }
+        }
+        flat = rel_flat.add(carry_flat)
+        let error = height-support*reach
+        let w = 6.283185307179586*t.frequency
+        let drag = 2.0*t.damping*w
+        let base = c.carrier.dot(up_dir) + slope
+        // Backward Euler for the damped spring, with gravity compensated.
+        let old = if same { v_up - prior.dot(up_dir) - slope } else { v_up - base }
+        let next_v_up = base + (old + w * w * error * dt) / (1.0 + drag * dt + w * w * dt * dt)
+        var spring_dv = next_v_up - v_up
+        // Optional Box3D pogo compression / tension acceleration caps
+        if t.max_compression_accel > 0.0 && spring_dv > t.max_compression_accel * dt {
+            spring_dv = t.max_compression_accel * dt
+        }
+        if t.max_tension_accel < 0.0 && spring_dv < 0.0 {
+            spring_dv = 0.0 // Zero-suction ledge mode!
+        } else if t.max_tension_accel > 0.0 && spring_dv < -t.max_tension_accel * dt {
+            spring_dv = -t.max_tension_accel * dt
+        }
+        v_up = v_up + spring_dv
+        // Record downward reaction impulse on supporting surface (gravity + spring push)
+        let support_push = math.max_f64(0.0, t.gravity * t.gravity_scale * dt + spring_dv) * t.mass
+        c.support_impulse = c.support_impulse.add(up_dir.scale(-support_push))
+    } else {
+        // Limited steering along the wish direction, retaining takeoff momentum.
+        if strength > 0.0 {
+            let direction = wish.normalize()
+            let gain = math.min_f64(speed*strength-flat.dot(direction),t.air_acceleration*dt)
+            if gain > 0.0 { flat = flat.add(direction.scale(gain)) }
+        }
+        // Optional short-hop jump cut when jump button is released early while ascending.
+        if !input.jump && c.detached && t.jump_cut < 1.0 && v_up > t.jump_speed*t.jump_cut {
+            v_up = t.jump_speed*t.jump_cut
+        }
+        v_up -= t.gravity * t.gravity_scale * dt
+    }
+    c.velocity = flat.add(up_dir.scale(v_up))
+    if c.queued > 0.0 && (c.grounded || c.grace > 0.0) {
+        // On takeoff from a rotating support, launch with exact instantaneous tangent velocity!
+        if rot_body_idx >= 0 {
+            let iv = bodies[rot_body_idx].point_velocity(c.center, time)
+            flat = v.vec3(rel_flat.x + iv.x, 0.0, rel_flat.z + iv.z)
+            rot_body_idx = -1
+        }
+        v_up = t.jump_speed + c.carrier.dot(up_dir)
+        c.velocity = flat.add(up_dir.scale(v_up))
+        c.queued = 0.0
+        c.grace = 0.0
+        c.ground = null
+        c.ground_is_mesh = false
+        c.grounded = false
+        c.detached = true
+        c.jumped = true
+        c.carrier = v.Vec3 {}
+    }
+    c.queued = math.max_f64(0.0,c.queued-dt)
+    if !c.grounded { c.grace = math.max_f64(0.0,c.grace-dt) }
+
+    // Tier 4 Opt-in Predictive Contact Scan (Jolt `mPredictiveContactDistance` + Box3D `solve_planes`)
+    if t.predictive_margin > 0.0 && bodies.len > 0 {
+        var cplanes: [8]world.CollisionPlane = [world.CollisionPlane {}; 8]
+        let pcnt = world.collect_planes(bodies, shape, c.center, t.predictive_margin, time, t.mask, cplanes[0..8])
+        if pcnt > 0 {
+            // Zero out ignored body planes
+            var kept: i32 = 0
+            loop pi in 0..pcnt as i64 {
+                if !c.is_ignored(cplanes[pi].body_index) {
+                    cplanes[kept] = cplanes[pi]
+                    kept += 1
+                }
+            }
+            if kept > 0 {
+                let pre_pred_vel = c.velocity
+                let res = world.solve_planes(pre_pred_vel.scale(dt), cplanes[0..kept as i64])
+                c.velocity = world.clip_vector(pre_pred_vel, cplanes[0..kept as i64])
+                // Record push impulses using pre-clipped approach velocity for active dynamic body planes
+                loop pi in 0..kept as i64 {
+                    let pl = &cplanes[pi]
+                    let bi = pl.body_index
+                    if pl.push > 0.0 && bi >= 0 && bi < bodies.len && bodies[bi].inv_mass > 0.0 && bodies[bi].can_push {
+                        let b = &bodies[bi]
+                        let push_n = pl.normal.scale(-1.0)
+                        let rel_v = pre_pred_vel.sub(b.point_velocity(pl.point, time))
+                        let approach_vn = math.max_f64(0.0, rel_v.dot(push_n))
+                        let inv_m_a = if t.mass > 1e-6 { 1.0 / t.mass } else { 0.0 }
+                        var j_mag = approach_vn / (inv_m_a + b.inv_mass)
+                        if t.max_push_force > 0.0 { j_mag = math.min_f64(j_mag, t.max_push_force * dt) }
+                        if j_mag > 1e-6 {
+                            c.record_push(bi, pl.point, push_n, push_n.scale(j_mag))
+                        }
+                    }
+                }
+                _ = res
+            }
+        }
+    }
+
+    var slide_shape = shape
+    var slide_center = c.center
+    var guard_shift = 0.0
+    var step_guard_y = -1e30
+    if c.grounded && t.step_up > 0.0 && std_up {
+        let floor_y = c.center.y - support * reach
+        let cur_bot = c.center.y - (shape.half + shape.radius)
+        let want_bot = floor_y + t.step_up
+        let ext = cur_bot - want_bot
+        if ext > 1e-4 {
+            let g_shape = world.Capsule { radius: shape.radius, half: shape.half + 0.5 * ext }
+            let g_center = c.center.sub(v.vec3(0.0, 0.5 * ext, 0.0))
+            var tmp_m = false
+            if scene_cast(bodies, space, tri_mesh, g_shape, g_center, v.Vec3 {}, time, 0.0, t.mask, &tmp_m) == null {
+                slide_shape = g_shape
+                slide_center = g_center
+                guard_shift = 0.5 * ext
+                step_guard_y = want_bot
+            }
+        }
+    }
+    let pre_slide_vel = c.velocity
+    let motion = slide_scene(bodies, space, tri_mesh, slide_shape, slide_center, c.velocity, time, dt, t.mask, c.grounded, t.min_ground_y, step_guard_y, up_dir)
+    c.center = motion.center.add(v.vec3(0.0, guard_shift, 0.0))
+    c.velocity = motion.velocity
+
+    // Tier 2 Dynamic Push Impulse emission on contacted dynamic wall/obstacle bodies (Box3D PushBodies formula)
+    if motion.wall_contact.kind == world.ContactKind.Body {
+        let bi = motion.wall_contact.index
+        if bi >= 0 && bi < bodies.len && bodies[bi].inv_mass > 0.0 && bodies[bi].can_push && !c.is_ignored(bi) {
+            let b = &bodies[bi]
+            let push_n = motion.wall_contact.normal.scale(-1.0)
+            let pt = c.center.add(push_n.scale(shape.radius))
+            let bvel = b.point_velocity(pt, time)
+            let vn = math.max_f64(0.0, pre_slide_vel.sub(bvel).dot(push_n))
+            let inv_m_a = if t.mass > 1e-6 { 1.0 / t.mass } else { 0.0 }
+            var j_mag = vn / (inv_m_a + b.inv_mass)
+            if t.max_push_force > 0.0 { j_mag = math.min_f64(j_mag, t.max_push_force * dt) }
+            if j_mag > 1e-6 {
+                c.record_push(bi, pt, push_n, push_n.scale(j_mag))
+            }
+        }
+    }
+    // After unobstructed finite chord transport on a rotating platform, store exact instantaneous
+    // tangent velocity at the end pose for next tick's carrier continuity and jump launch.
+    if rot_body_idx >= 0 && !motion.wall && !motion.blocked {
+        let iv_end = bodies[rot_body_idx].point_velocity(c.center, time + dt)
+        c.velocity.x = rel_flat.x + iv_end.x
+        c.velocity.z = rel_flat.z + iv_end.z
+        c.carrier = iv_end
+    }
+    c.has_stepped = true
+    c.wall = c.wall || motion.wall
+    c.ceiling = c.ceiling || motion.ceiling
+    c.blocked = c.blocked || motion.blocked
+    if motion.last_contact.kind != world.ContactKind.None {
+        c.last_contact = motion.last_contact
+        c.last_hit_body = motion.hit_index
+        c.last_hit_normal = motion.hit_normal
+    }
+    if motion.wall_contact.kind != world.ContactKind.None {
+        c.last_wall_contact = motion.wall_contact
+    }
+}
+
+/// Steps the controller against `bodies` with optional `broadphase.Space` acceleration and/or
+/// static `mesh.TriMesh` geometry. Zero steady-state heap allocations per tick.
+up fn Controller.tick_scene(
+    c: *Controller,
+    bodies: []world.Body,
+    space: ?*bp.Space,
+    tri_mesh: ?*tm.TriMesh,
+    input: Input,
+    dt: f64,
+) -> bool {
+    if !(dt > 0.0 && dt <= 0.1) { return false }
+    c.jumped = false
+    c.landed = false
+    c.wall = false
+    c.ceiling = false
+    c.blocked = false
+    c.last_hit_body = null
+    c.last_hit_normal = v.Vec3 {}
+    c.last_contact = world.ContactInfo {}
+    c.last_wall_contact = world.ContactInfo {}
+    c.push_count = 0
+    c.support_impulse = v.Vec3 {}
+    c.support_point = v.Vec3 {}
+    if input.jump && !c.held { c.queued = math.max_f64(c.tuning.buffer,1e-8) }
+    c.held = input.jump
+    var steps: i64 = 1
+    loop dt > steps as f64/120.0 { steps += 1 }
+    let h = dt/steps as f64
+    loop i in 0..steps { c.step_scene(bodies, space, tri_mesh, input, i as f64*h, h) }
+    return true
+}
+
+// Give all controllers the same start-of-frame body slice, then call
+// world.advance once. Reject invalid frame durations without advancing.
+up fn Controller.tick(c: *Controller, bodies: []world.Body, input: Input, dt: f64) -> bool {
+    return c.tick_scene(bodies, null, null, input, dt)
+}
+
+/// Steps the controller with a caller-supplied parallel slice of stable body IDs (`body_ids.len == bodies.len`).
+/// Automatically remaps `c.ground` when `bodies` was compacted/reordered and invalidates stale support
+/// if the prior body ID disappeared or its slot was reused by a different body.
+up fn Controller.tick_scene_ids(
+    c: *Controller,
+    bodies: []world.Body,
+    body_ids: []i64,
+    space: ?*bp.Space,
+    tri_mesh: ?*tm.TriMesh,
+    input: Input,
+    dt: f64,
+) -> bool {
+    if body_ids.len != bodies.len { return false }
+    if !c.ground_is_mesh {
+        let prev_id = c.ground_id
+        if prev_id != null {
+            var remapped: ?i64 = null
+            loop i in 0..body_ids.len {
+                if body_ids[i] == prev_id { remapped = i; break }
+            }
+            c.remap_ground(remapped)
+        }
+    }
+    let ok_step = c.tick_scene(bodies, space, tri_mesh, input, dt)
+    if !ok_step { return false }
+    if !c.ground_is_mesh {
+        let g = c.ground
+        c.ground_id = if g != null && g >= 0 && g < body_ids.len { body_ids[g] } else { null }
+    } else {
+        c.ground_id = null
+    }
+    loop pi in 0..c.push_count as i64 {
+        let bi = c.pushes[pi].body_index
+        if bi >= 0 && bi < body_ids.len { c.pushes[pi].body_id = body_ids[bi] }
+    }
+    return true
+}

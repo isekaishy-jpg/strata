@@ -1,0 +1,508 @@
+//! Zero-copy Semantic Versioning 2.0.0 (`SemVer`) parser, precedence comparator,
+//! caret-compatibility checker, and formatter.
+
+use std.fmt
+use std.mem
+use std.str as sutil
+
+up type SemVerErr =
+    | InvalidFormat
+    | LeadingZero
+    | InvalidNumber
+    | InvalidIdent
+
+up type SemVer = {
+    major: i64,
+    minor: i64,
+    patch: i64,
+    prerelease: str,
+    build: str,
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_ident_char(c: u8) -> bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'
+}
+
+fn parse_uint_no_leading_zero(s: str, pos: *i64) -> i64 ! SemVerErr {
+    let start = pos.*
+    if start >= s.len || !is_digit(s[start]) {
+        return err(SemVerErr.InvalidNumber)
+    }
+    var i = start
+    var acc: i64 = 0
+    loop i < s.len && is_digit(s[i]) {
+        let d = (s[i] - '0') as i64
+        // BUG 208: a number past an `i64` wrapped round; it is refused.
+        if acc > (9223372036854775807 - d) / 10 {
+            return err(SemVerErr.InvalidNumber)
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if i - start > 1 && s[start] == '0' {
+        return err(SemVerErr.LeadingZero)
+    }
+    pos.* = i
+    return ok(acc)
+}
+
+fn is_all_digits(s: str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    var i: i64 = 0
+    loop i < s.len {
+        if !is_digit(s[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn validate_dotted_idents(s: str, check_numeric_lz: bool) -> void ! SemVerErr {
+    if s.len == 0 {
+        return err(SemVerErr.InvalidIdent)
+    }
+    var i: i64 = 0
+    loop {
+        let start = i
+        loop i < s.len && s[i] != '.' {
+            if !is_ident_char(s[i]) {
+                return err(SemVerErr.InvalidIdent)
+            }
+            i += 1
+        }
+        let seg = s[start..i]
+        if seg.len == 0 {
+            return err(SemVerErr.InvalidIdent)
+        }
+        if check_numeric_lz && is_all_digits(seg) && seg.len > 1 && seg[0] == '0' {
+            return err(SemVerErr.LeadingZero)
+        }
+        if i >= s.len {
+            break
+        }
+        i += 1 // skip '.'
+        if i >= s.len {
+            return err(SemVerErr.InvalidIdent)
+        }
+    }
+    return ok()
+}
+
+/// Strictly parse a SemVer 2.0.0 string (`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`).
+up fn parse(s: str) -> SemVer ! SemVerErr {
+    var pos: i64 = 0
+    let major = try parse_uint_no_leading_zero(s, &pos)
+    if pos >= s.len || s[pos] != '.' {
+        return err(SemVerErr.InvalidFormat)
+    }
+    pos += 1
+    let minor = try parse_uint_no_leading_zero(s, &pos)
+    if pos >= s.len || s[pos] != '.' {
+        return err(SemVerErr.InvalidFormat)
+    }
+    pos += 1
+    let patch = try parse_uint_no_leading_zero(s, &pos)
+
+    var pre = ""
+    var bld = ""
+
+    if pos < s.len && s[pos] == '-' {
+        pos += 1
+        let start = pos
+        loop pos < s.len && s[pos] != '+' {
+            pos += 1
+        }
+        pre = s[start..pos]
+        let _ = try validate_dotted_idents(pre, true)
+    }
+
+    if pos < s.len && s[pos] == '+' {
+        pos += 1
+        bld = s[pos..s.len]
+        let _ = try validate_dotted_idents(bld, false)
+        pos = s.len
+    }
+
+    if pos != s.len {
+        return err(SemVerErr.InvalidFormat)
+    }
+
+    return ok(SemVer {
+        major: major,
+        minor: minor,
+        patch: patch,
+        prerelease: pre,
+        build: bld,
+    })
+}
+
+fn cmp_str_ascii(a: str, b: str) -> i64 {
+    let n = if a.len < b.len { a.len } else { b.len }
+    var i: i64 = 0
+    loop i < n {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+        i += 1
+    }
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    return 0
+}
+
+/// Two numeric identifiers compared as numbers of any size: neither has a leading zero
+/// (`parse` refuses one), so the longer is the larger, and of the same length the first digit
+/// that differs decides (BUG 208: they were read into an `i64`, which wrapped).
+fn cmp_ident_num(a: str, b: str) -> i64 {
+    if a.len != b.len {
+        return if a.len < b.len { -1 } else { 1 }
+    }
+    return cmp_str_ascii(a, b)
+}
+
+fn cmp_prerelease(a: str, b: str) -> i64 {
+    if a.len == 0 && b.len == 0 {
+        return 0
+    }
+    if a.len == 0 {
+        return 1 // release > prerelease
+    }
+    if b.len == 0 {
+        return -1
+    }
+
+    var ia: i64 = 0
+    var ib: i64 = 0
+    loop {
+        let a_done = ia >= a.len
+        let b_done = ib >= b.len
+        if a_done && b_done {
+            return 0
+        }
+        if a_done {
+            return -1
+        }
+        if b_done {
+            return 1
+        }
+
+        let sa = ia
+        loop ia < a.len && a[ia] != '.' {
+            ia += 1
+        }
+        let seg_a = a[sa..ia]
+        if ia < a.len {
+            ia += 1
+        }
+
+        let sb = ib
+        loop ib < b.len && b[ib] != '.' {
+            ib += 1
+        }
+        let seg_b = b[sb..ib]
+        if ib < b.len {
+            ib += 1
+        }
+
+        let na = is_all_digits(seg_a)
+        let nb = is_all_digits(seg_b)
+        if na && nb {
+            let c = cmp_ident_num(seg_a, seg_b)
+            if c != 0 {
+                return c
+            }
+        } else if na && !nb {
+            return -1 // numeric < alphanumeric
+        } else if !na && nb {
+            return 1
+        } else {
+            let c = cmp_str_ascii(seg_a, seg_b)
+            if c != 0 {
+                return c
+            }
+        }
+    }
+    return 0
+}
+
+/// Compare two `SemVer` values according to SemVer 2.0.0 §11 precedence
+/// (build metadata is ignored). Returns `-1`, `0`, or `1`.
+up fn SemVer.cmp(a: SemVer, b: SemVer) -> i64 {
+    if a.major != b.major {
+        return if a.major < b.major { -1 } else { 1 }
+    }
+    if a.minor != b.minor {
+        return if a.minor < b.minor { -1 } else { 1 }
+    }
+    if a.patch != b.patch {
+        return if a.patch < b.patch { -1 } else { 1 }
+    }
+    return cmp_prerelease(a.prerelease, b.prerelease)
+}
+
+/// Return `true` if `candidate` satisfies SemVer caret compatibility `^req`.
+up fn SemVer.is_compatible(candidate: SemVer, req: SemVer) -> bool {
+    if candidate.cmp(req) < 0 {
+        return false
+    }
+    if req.major > 0 {
+        return candidate.major == req.major
+    }
+    if req.minor > 0 {
+        return candidate.major == 0 && candidate.minor == req.minor
+    }
+    return candidate.major == 0 && candidate.minor == 0 && candidate.patch == req.patch
+}
+
+/// Format `v` as `"MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]"` allocated in `arena`.
+/// `v` written as SemVer writes it, in memory from `arena`.
+up fn SemVer.format(v: SemVer, arena: mem.Allocator) -> str {
+    let pre = if v.prerelease.len > 0 { "-" } else { "" }
+    let plus = if v.build.len > 0 { "+" } else { "" }
+    return fmt.format(arena, "{}.{}.{}{}{}{}{}", v.major, v.minor, v.patch, pre, v.prerelease, plus, v.build)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "semver" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    // 1. Official SemVer 2.0.0 §11 precedence chain
+    var chain: [8]str = [
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+    ]
+    loop i in 0..7 {
+        let a = parse(chain[i]) catch { assert(false)
+        return }
+        let b = parse(chain[i + 1]) catch { assert(false)
+        return }
+        assert(a.cmp(b) < 0)
+        assert(b.cmp(a) > 0)
+        assert(a.cmp(a) == 0)
+    }
+
+    // 2. Build metadata ignored in cmp, preserved in format
+    let b1 = parse("1.2.3-rc.1+build.001") catch { assert(false)
+    return }
+    let b2 = parse("1.2.3-rc.1+20261206") catch { assert(false)
+    return }
+    assert(b1.cmp(b2) == 0)
+    assert(sutil.eq(b1.format(&arena), "1.2.3-rc.1+build.001"))
+
+    // 3. Caret compatibility (`^req`)
+    let req1 = parse("1.2.0") catch { assert(false)
+    return }
+    let ok1 = parse("1.9.4") catch { assert(false)
+    return }
+    let bad1 = parse("2.0.0") catch { assert(false)
+    return }
+    assert(ok1.is_compatible(req1))
+    assert(!bad1.is_compatible(req1))
+
+    let req0 = parse("0.2.3") catch { assert(false)
+    return }
+    let ok0 = parse("0.2.9") catch { assert(false)
+    return }
+    let bad0 = parse("0.3.0") catch { assert(false)
+    return }
+    assert(ok0.is_compatible(req0))
+    assert(!bad0.is_compatible(req0))
+
+    // 4. Strict validation errors
+    var errs: i64 = 0
+    let _ = parse("01.0.0") catch |e| {
+        if e == SemVerErr.LeadingZero { errs += 1 }
+        req1
+    }
+    let _ = parse("1.0.0-01") catch |e| {
+        if e == SemVerErr.LeadingZero { errs += 1 }
+        req1
+    }
+    let _ = parse("1.2") catch |e| {
+        if e == SemVerErr.InvalidFormat { errs += 1 }
+        req1
+    }
+    let _ = parse("1.0.0+") catch |e| {
+        if e == SemVerErr.InvalidIdent { errs += 1 }
+        req1
+    }
+    assert(errs == 4)
+
+    outln("semver_ok")
+    assert(same_text(printed(), "semver_ok\n"))
+}
+
+test fn v(s: str) -> SemVer {
+    return parse(s) catch { return SemVer { major: 0, minor: 0, patch: 0, prerelease: "", build: "" } }
+}
+
+test "bug208 semver numbers of any size are refused or compared exactly" {
+    var refused = false
+    let _ = parse("99999999999999999999.0.0") catch |e| {
+        refused = e == SemVerErr.InvalidNumber
+        SemVer { major: 0, minor: 0, patch: 0, prerelease: "", build: "" }
+    }
+    assert(refused)
+    let max = parse("9223372036854775807.0.0") catch { assert(false)
+    return }
+    assert(max.major == 9223372036854775807)
+    // Numeric prerelease identifiers compare as numbers, however long.
+    assert(v("1.0.0-99999999999999999999").cmp(v("1.0.0-2")) == 1)
+    assert(v("1.0.0-99999999999999999998").cmp(v("1.0.0-99999999999999999999")) == -1)
+    assert(v("1.0.0-10").cmp(v("1.0.0-9")) == 1)
+    assert(v("1.0.0-7").cmp(v("1.0.0-7")) == 0)
+    assert(v("1.0.0-alpha").cmp(v("1.0.0-11")) == 1)
+    outln("ok")
+    assert(same_text(printed(), "ok\n"))
+}
+
+test "semver" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    // 1. Official SemVer 2.0.0 §11 precedence chain
+    var chain: [8]str = [
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+    ]
+    loop i in 0..7 {
+        let a = parse(chain[i]) catch { assert(false)
+        return }
+        let b = parse(chain[i + 1]) catch { assert(false)
+        return }
+        assert(a.cmp(b) < 0)
+        assert(b.cmp(a) > 0)
+        assert(a.cmp(a) == 0)
+    }
+
+    // 2. Build metadata ignored in cmp, preserved in format
+    let b1 = parse("1.2.3-rc.1+build.001") catch { assert(false)
+    return }
+    let b2 = parse("1.2.3-rc.1+20261206") catch { assert(false)
+    return }
+    assert(b1.cmp(b2) == 0)
+    assert(sutil.eq(b1.format(&arena), "1.2.3-rc.1+build.001"))
+
+    // 3. Caret compatibility (`^req`)
+    let req1 = parse("1.2.0") catch { assert(false)
+    return }
+    let ok1 = parse("1.9.4") catch { assert(false)
+    return }
+    let bad1 = parse("2.0.0") catch { assert(false)
+    return }
+    assert(ok1.is_compatible(req1))
+    assert(!bad1.is_compatible(req1))
+
+    let req0 = parse("0.2.3") catch { assert(false)
+    return }
+    let ok0 = parse("0.2.9") catch { assert(false)
+    return }
+    let bad0 = parse("0.3.0") catch { assert(false)
+    return }
+    assert(ok0.is_compatible(req0))
+    assert(!bad0.is_compatible(req0))
+
+    // 4. Strict validation errors
+    var errs: i64 = 0
+    let _ = parse("01.0.0") catch |e| {
+        if e == SemVerErr.LeadingZero { errs += 1 }
+        req1
+    }
+    let _ = parse("1.0.0-01") catch |e| {
+        if e == SemVerErr.LeadingZero { errs += 1 }
+        req1
+    }
+    let _ = parse("1.2") catch |e| {
+        if e == SemVerErr.InvalidFormat { errs += 1 }
+        req1
+    }
+    let _ = parse("1.0.0+") catch |e| {
+        if e == SemVerErr.InvalidIdent { errs += 1 }
+        req1
+    }
+    assert(errs == 4)
+
+    outln("semver_ok")
+    assert(same_text(printed(), "semver_ok\n"))
+}

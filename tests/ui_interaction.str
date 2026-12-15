@@ -1,0 +1,185 @@
+//! Verification tests for Checkpoint C: U3a (input routing, focus, modals, capture, nav)
+//! and U3b (controls, drag/drop, virtualized 10,000-row list & uniform grid).
+use kit.ui.draw
+use kit.ui.input
+use kit.ui.widgets
+use kit.ui.window_adapter
+use kit.window.event
+use kit.window.keys
+use std.math
+use std.mem
+
+fn full_clip() -> draw.PxRect {
+    return draw.px_rect(0, 0, 1280, 720)
+}
+
+test "u3a_modal_trapping_focus_restore_and_game_sink_isolation" {
+    var r = input.Router.new(&mem.heap)
+    defer r.free()
+
+    let btn_under = 1 as input.WidgetId
+    let modal_ok = 2 as input.WidgetId
+    let modal_cancel = 3 as input.WidgetId
+
+    r.begin_frame()
+    r.push_item(input.Item { id: btn_under, scope: 0, bounds_px: draw.px_rect(100, 100, 260, 150), clip_px: full_clip(), action: "shoot" })
+    r.end_frame()
+
+    // Focus btn_under via Tab
+    let t1 = r.dispatch(input.InputEvent { kind: input.InputKind.Tab })
+    assert(t1.consumed && r.focused == btn_under)
+
+    // Open modal scope 10 over btn_under
+    r.begin_frame()
+    r.push_item(input.Item { id: btn_under, scope: 0, bounds_px: draw.px_rect(100, 100, 260, 150), clip_px: full_clip(), action: "shoot" })
+    r.push_item(input.Item { id: modal_ok, scope: 10, bounds_px: draw.px_rect(100, 100, 260, 150), clip_px: full_clip(), action: "confirm" })
+    r.push_item(input.Item { id: modal_cancel, scope: 10, bounds_px: draw.px_rect(280, 100, 420, 150), clip_px: full_clip(), action: "close" })
+    r.push_modal(10)
+    r.end_frame()
+    assert(r.focused == modal_ok)
+
+    // Clicking on (150, 120) must activate modal_ok ONLY, never btn_under, and consume input
+    var game_sink_events: i64 = 0
+    let d1 = r.dispatch(input.InputEvent { kind: input.InputKind.PointerDown, px: 150, py: 120 })
+    if !d1.consumed { game_sink_events += 1 }
+    let d2 = r.dispatch(input.InputEvent { kind: input.InputKind.PointerUp, px: 150, py: 120 })
+    if !d2.consumed { game_sink_events += 1 }
+    assert(d1.consumed && d2.consumed)
+    assert(d2.activated_id == modal_ok)
+    assert(game_sink_events == 0)
+
+    // Clicking outside modal still gets consumed (never leaks to game sink)
+    let d3 = r.dispatch(input.InputEvent { kind: input.InputKind.PointerDown, px: 10, py: 10 })
+    if !d3.consumed { game_sink_events += 1 }
+    assert(d3.consumed && game_sink_events == 0)
+
+    // Pop modal restores focus to btn_under
+    assert(r.pop_modal())
+    assert(r.focused == btn_under)
+}
+
+test "u3a_clipping_passthrough_capture_disable_and_directional_nav" {
+    var r = input.Router.new(&mem.heap)
+    defer r.free()
+
+    // Clipped slot: bounds [0, 100) clipped to [0, 40)
+    let clipped = 10 as input.WidgetId
+    let overlay = 11 as input.WidgetId
+    let slider_id = 12 as input.WidgetId
+
+    r.begin_frame()
+    r.push_item(input.Item { id: clipped, bounds_px: draw.px_rect(0, 0, 100, 40), clip_px: draw.px_rect(0, 0, 40, 40), action: "slot" })
+    r.push_item(input.Item { id: overlay, bounds_px: draw.px_rect(0, 0, 100, 40), clip_px: full_clip(), pass_through: true, focusable: false, clickable: false })
+    r.push_item(input.Item { id: slider_id, bounds_px: draw.px_rect(200, 50, 400, 70), clip_px: full_clip(), capture_drag: true })
+    r.end_frame()
+
+    // Outside clip misses; inside clip hits clipped even under pass-through overlay
+    assert(r.hit_test(60, 20) == input.NO_WIDGET)
+    assert(r.hit_test(20, 20) == clipped)
+
+    // Press-drag-release outside slider keeps capture and updates value
+    var sl = widgets.SliderState { min_val: 0.0, max_val: 100.0, step: 5.0, value: 0.0 }
+    let track = draw.px_rect(200, 50, 400, 70)
+    let p0 = r.dispatch(input.InputEvent { kind: input.InputKind.PointerDown, px: 250, py: 60 })
+    assert(p0.consumed && p0.drag_id == slider_id)
+    let p1 = r.dispatch(input.InputEvent { kind: input.InputKind.PointerMove, px: 350, py: 300 }) // far outside Y!
+    assert(p1.consumed && p1.drag_id == slider_id)
+    assert(sl.set_from_px(p1.drag_px, track))
+    assert(math.abs_f64(sl.value - 75.0) < 1e-6)
+    let p2 = r.dispatch(input.InputEvent { kind: input.InputKind.PointerUp, px: 500, py: 400 })
+    assert(p2.consumed && p2.drag_ended)
+    _ = sl.set_from_px(p2.drag_px, track)
+    assert(math.abs_f64(sl.value - 100.0) < 1e-6)
+
+    // Disabling a pressed control cancels press so PointerUp does not fire action
+    _ = r.dispatch(input.InputEvent { kind: input.InputKind.PointerDown, px: 20, py: 20 })
+    assert(r.pressed == clipped)
+    r.begin_frame()
+    r.push_item(input.Item { id: clipped, bounds_px: draw.px_rect(0, 0, 100, 40), clip_px: draw.px_rect(0, 0, 40, 40), disabled: true, action: "slot" })
+    r.end_frame()
+    assert(r.pressed == input.NO_WIDGET)
+    let up_after_disable = r.dispatch(input.InputEvent { kind: input.InputKind.PointerUp, px: 20, py: 20 })
+    assert(up_after_disable.activated_id == input.NO_WIDGET)
+
+    // Directional nav across unequal rows + explicit override + repeat tick
+    let a = 101 as input.WidgetId
+    let b = 102 as input.WidgetId
+    let c = 103 as input.WidgetId
+    r.begin_frame()
+    r.push_item(input.Item { id: a, bounds_px: draw.px_rect(0, 0, 100, 40), clip_px: full_clip() })
+    r.push_item(input.Item { id: b, bounds_px: draw.px_rect(120, 0, 220, 40), clip_px: full_clip(), nav_down: c })
+    r.push_item(input.Item { id: c, bounds_px: draw.px_rect(0, 60, 100, 100), clip_px: full_clip() })
+    r.end_frame()
+    r.focused = a
+    _ = r.dispatch(input.InputEvent { kind: input.InputKind.DirRight })
+    assert(r.focused == b)
+    _ = r.dispatch(input.InputEvent { kind: input.InputKind.DirDown })
+    assert(r.focused == c)
+    // Repeat timing
+    r.set_held_direction(input.InputKind.DirUp)
+    let t_before = r.dispatch(input.InputEvent { kind: input.InputKind.Tick, dt_ms: 200.0 })
+    assert(!t_before.consumed && r.focused == c)
+    let t_fire = r.dispatch(input.InputEvent { kind: input.InputKind.Tick, dt_ms: 200.0 })
+    assert(t_fire.consumed && r.focused == a)
+}
+
+test "u3b_virtualized_10k_list_grid_and_drag_drop" {
+    // 10,000-row virtualized list
+    var vl = widgets.VirtualList { item_count: 10000, row_height: 30.0, viewport_h: 305.0, overscan: 2 }
+    let vr0 = vl.visible_range()
+    // 305 / 30 = 10.16 -> 11 visible rows + 2 overscan at bottom = 13 rows measured/emitted out of 10,000!
+    assert(vr0.first == 0 && vr0.last == 13)
+    assert(vr0.last - vr0.first <= 15)
+
+    // Scroll to bottom (partial last row) & verify clamping
+    vl.scroll_by(999999.0)
+    let vr_end = vl.visible_range()
+    assert(vr_end.last == 10000)
+    assert(vr_end.last - vr_end.first <= 16)
+
+    // Navigation scrolls focused item into view and survives resize & filtering
+    vl.focused = 5000
+    vl.selected = 5000
+    vl.scroll_into_view(5000)
+    let vr_mid = vl.visible_range()
+    assert(vr_mid.first_visible <= 5000 && vr_mid.last_visible > 5000)
+
+    // Filtering down to 20 items clamps scroll, selection, and focus
+    vl.set_count(20)
+    assert(vl.selected == 19 && vl.focused == 19)
+    assert(vl.scroll_y <= vl.max_scroll() + 1e-6)
+
+    // Empty list
+    vl.set_count(0)
+    let vr_empty = vl.visible_range()
+    assert(vr_empty.first == 0 && vr_empty.last == 0 && vl.selected == -1)
+
+    // Uniform virtualized grid (10,000 slots, 5 cols)
+    var vg = widgets.VirtualGrid { item_count: 10000, columns: 5, cell_w: 64.0, cell_h: 64.0, gap_x: 8.0, gap_y: 8.0, viewport_h: 280.0, overscan_rows: 1 }
+    let gr = vg.visible_range()
+    assert(gr.first == 0 && gr.last <= 30)
+
+    // Drag & drop outcomes: accept, reject, cancel
+    var dd = widgets.DragDropState {}
+    dd.begin(1 as input.WidgetId, 42, 10, 10)
+    dd.update(80, 80, 2 as input.WidgetId)
+    assert(dd.finish(2 as input.WidgetId, true) == widgets.DropOutcome.Accepted)
+    dd.begin(1 as input.WidgetId, 42, 10, 10)
+    assert(dd.finish(3 as input.WidgetId, false) == widgets.DropOutcome.Rejected)
+    dd.begin(1 as input.WidgetId, 42, 10, 10)
+    assert(dd.cancel() == widgets.DropOutcome.Cancelled)
+}
+
+test "u3a_window_event_adapter" {
+    let md = event.Event { window: 1, mods: 0, kind: event.EventKind.MouseDown(event.MouseButton.Left, 120, 45) }
+    let e1 = window_adapter.from_window_event(md, 0, 0)
+    assert(e1 != null && e1.kind == input.InputKind.PointerDown && e1.px == 120 && e1.py == 45)
+
+    let st = event.Event { window: 1, mods: keys.MOD_SHIFT, kind: event.EventKind.KeyDown(keys.TAB, 0, false) }
+    let e2 = window_adapter.from_window_event(st, 120, 45)
+    assert(e2 != null && e2.kind == input.InputKind.ShiftTab)
+
+    let fl = event.Event { window: 1, mods: 0, kind: event.EventKind.Focused(false) }
+    let e3 = window_adapter.from_window_event(fl, 120, 45)
+    assert(e3 != null && e3.kind == input.InputKind.FocusLost)
+}

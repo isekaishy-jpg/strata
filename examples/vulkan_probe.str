@@ -1,0 +1,120 @@
+// Windowless Vulkan smoke test. Requires a Vulkan loader and a graphics device.
+use kit.vk.api as vk
+use kit.vk.dispatch as load
+use kit.vk.loader
+use std.mem
+use std.io
+
+fn version(v: u32) {
+    io.print_i64(loader.major(v) as i64)
+    io.print(".")
+    io.print_i64(loader.minor(v) as i64)
+    io.print(".")
+    io.println_i64(loader.patch(v) as i64)
+}
+
+fn graphics_family(instance: *loader.Instance, gpu: vk.VkPhysicalDevice) -> ?u32 {
+    let families = load.vkGetPhysicalDeviceQueueFamilyProperties(instance)
+    if families == null { return null }
+    var count: u32 = 0
+    families(gpu, &count, null)
+    if count == 0 { return null }
+    let data = mem.heap_alloc(count as u64 * sizeof(vk.VkQueueFamilyProperties) as u64)
+    defer mem.heap_free(data)
+    let props = data as *vk.VkQueueFamilyProperties
+    families(gpu, &count, props)
+    loop i in 0..(count as i64) {
+        if props[i].queueCount > 0 && (props[i].queueFlags & vk.VK_QUEUE_GRAPHICS_BIT) != 0 {
+            return i as u32
+        }
+    }
+    return null
+}
+
+fn open_queue(instance: *loader.Instance, gpu: vk.VkPhysicalDevice, family: u32) -> bool {
+    let create = load.vkCreateDevice(instance)
+    let props = load.vkGetPhysicalDeviceProperties(instance)
+    if create == null || props == null { return false }
+    var info = vk.VkPhysicalDeviceProperties {}
+    props(gpu, &info)
+    var length: i64 = 0
+    loop length < info.deviceName.len && info.deviceName[length] != 0 { length += 1 }
+    io.print("GPU: ")
+    io.println(info.deviceName[0..length])
+    io.print("Device Vulkan version: ")
+    version(info.apiVersion)
+
+    var priority: f32 = 1.0
+    var queue_info = vk.VkDeviceQueueCreateInfo {
+        queueFamilyIndex: family, queueCount: 1, pQueuePriorities: &priority,
+    }
+    var device_info = vk.VkDeviceCreateInfo {
+        queueCreateInfoCount: 1, pQueueCreateInfos: &queue_info,
+    }
+    // Resolve teardown before creation, even if device dispatch cannot be initialized.
+    let cleanup = instance.get(instance.handle, "vkDestroyDevice\0".ptr)
+    if cleanup == null { return false }
+    let destroy = cleanup as vk.PFN_vkDestroyDevice
+    var handle: vk.VkDevice = null
+    if create(gpu, &device_info, null, &handle) != vk.VK_SUCCESS { return false }
+    let raw = handle
+    if raw == null { return false }
+    defer destroy(raw, null)
+    var device = instance.device(raw) catch { return false }
+    let get_queue = load.vkGetDeviceQueue(&device)
+    let wait = load.vkDeviceWaitIdle(&device)
+    if get_queue == null || wait == null { return false }
+    var queue: vk.VkQueue = null
+    get_queue(handle, family, 0, &queue)
+    if queue == null || wait(handle) != vk.VK_SUCCESS { return false }
+    io.print("Graphics queue ready, family ")
+    io.println_i64(family as i64)
+    return true
+}
+
+fn probe(instance: *loader.Instance) -> bool {
+    let enumerate = load.vkEnumeratePhysicalDevices(instance)
+    if enumerate == null { return false }
+    // A device can appear between the count and fill calls.
+    loop attempt in 0..4 {
+        var count: u32 = 0
+        if enumerate(instance.handle, &count, null) != vk.VK_SUCCESS || count == 0 { return false }
+        let data = mem.heap_alloc(count as u64 * sizeof(vk.VkPhysicalDevice) as u64)
+        defer mem.heap_free(data)
+        let list = data as *vk.VkPhysicalDevice
+        let status = enumerate(instance.handle, &count, list)
+        if status == vk.VK_INCOMPLETE { continue }
+        if status != vk.VK_SUCCESS { return false }
+        loop i in 0..(count as i64) {
+            let family = graphics_family(instance, list[i])
+            if family != null && open_queue(instance, list[i], family) { return true }
+        }
+        return false
+    }
+    return false
+}
+
+up fn main() -> i64 {
+    var entry = loader.Entry.open() catch { io.eprintln("Vulkan loader unavailable") return 1 }
+    defer entry.close()
+    var api_version = vk.VK_API_VERSION_1_0
+    let query = load.vkEnumerateInstanceVersion(&entry)
+    if query != null && query(&api_version) != vk.VK_SUCCESS { return 2 }
+    io.print("Loader Vulkan version: ")
+    version(api_version)
+    let create = load.vkCreateInstance(&entry)
+    if create == null { return 3 }
+    var app = vk.VkApplicationInfo { pApplicationName: "Strata\0".ptr, apiVersion: vk.VK_API_VERSION_1_0 }
+    var config = vk.VkInstanceCreateInfo { pApplicationInfo: &app }
+    var handle: vk.VkInstance = null
+    if create(&config, null, &handle) != vk.VK_SUCCESS { return 4 }
+    let raw = handle
+    if raw == null { return 4 }
+    var instance = entry.instance(raw)
+    let cleanup = load.vkDestroyInstance(&instance)
+    if cleanup == null { return 5 }
+    let destroy = cleanup as vk.PFN_vkDestroyInstance
+    defer destroy(handle, null)
+    if !probe(&instance) { io.eprintln("No usable Vulkan graphics queue") return 6 }
+    return 0
+}

@@ -1,0 +1,429 @@
+//! 3D broadphase acceleration for `kit.physics.world`: static 3D BVH + moving body list +
+//! infinite plane list, with reusable scratch buffers for zero steady-state allocations per tick.
+use kit.math.linalg as v
+use kit.physics.world as w
+use std.math
+use std.mem
+use std.vec
+
+type Node = {
+    lo: v.Vec3 = v.Vec3 {},
+    hi: v.Vec3 = v.Vec3 {},
+    left: i32 = -1,
+    right: i32 = -1,
+    start: i32 = 0,
+    count: i32 = 0,
+}
+
+/// 3D broadphase separating static boxes (BVH), moving bodies (swept bounds), and infinite planes.
+/// Preserves the caller's original slice indices in every returned `world.Hit`.
+up type Space = {
+    nodes: vec.Vec[Node],
+    static_ids: vec.Vec[i64],
+    moving_ids: vec.Vec[i64],
+    plane_ids: vec.Vec[i64],
+    // Reusable scratch buffers (zero heap allocations during steady-state queries)
+    stack: vec.Vec[i32],
+    candidates: vec.Vec[i64],
+    last_candidates: i64 = 0,
+}
+
+up fn Space.new(alloc: mem.Allocator) -> Space {
+    var s = Space {
+        nodes: vec.Vec.new[Node](alloc),
+        static_ids: vec.Vec.new[i64](alloc),
+        moving_ids: vec.Vec.new[i64](alloc),
+        plane_ids: vec.Vec.new[i64](alloc),
+        stack: vec.Vec.new[i32](alloc),
+        candidates: vec.Vec.new[i64](alloc),
+    }
+    s.stack.reserve(128)
+    s.candidates.reserve(64)
+    return s
+}
+
+up fn Space.free(s: *Space) {
+    s.nodes.free()
+    s.static_ids.free()
+    s.moving_ids.free()
+    s.plane_ids.free()
+    s.stack.free()
+    s.candidates.free()
+}
+
+fn aabb_overlap(alo: v.Vec3, ahi: v.Vec3, blo: v.Vec3, bhi: v.Vec3) -> bool {
+    return alo.x <= bhi.x && ahi.x >= blo.x &&
+           alo.y <= bhi.y && ahi.y >= blo.y &&
+           alo.z <= bhi.z && ahi.z >= blo.z
+}
+
+fn axis_val(p: v.Vec3, axis: i64) -> f64 {
+    if axis == 0 { return p.x }
+    if axis == 1 { return p.y }
+    return p.z
+}
+
+fn build_node(s: *Space, bodies: []w.Body, start: i64, count: i64) -> i32 {
+    let idx = s.nodes.len as i32
+    var lo = v.vec3(1e30, 1e30, 1e30)
+    var hi = v.vec3(-1e30, -1e30, -1e30)
+    var clo = v.vec3(1e30, 1e30, 1e30)
+    var chi = v.vec3(-1e30, -1e30, -1e30)
+    loop k in 0..count {
+        let b = &bodies[s.static_ids.ptr[start + k]]
+        var blo = v.Vec3 {}
+        var bhi = v.Vec3 {}
+        b.world_aabb(0.0, &blo, &bhi)
+        if blo.x < lo.x { lo.x = blo.x }
+        if blo.y < lo.y { lo.y = blo.y }
+        if blo.z < lo.z { lo.z = blo.z }
+        if bhi.x > hi.x { hi.x = bhi.x }
+        if bhi.y > hi.y { hi.y = bhi.y }
+        if bhi.z > hi.z { hi.z = bhi.z }
+        let c = blo.add(bhi).scale(0.5)
+        if c.x < clo.x { clo.x = c.x }
+        if c.y < clo.y { clo.y = c.y }
+        if c.z < clo.z { clo.z = c.z }
+        if c.x > chi.x { chi.x = c.x }
+        if c.y > chi.y { chi.y = c.y }
+        if c.z > chi.z { chi.z = c.z }
+    }
+    s.nodes.push(Node { lo: lo, hi: hi, left: -1, right: -1, start: start as i32, count: count as i32 })
+    if count <= 4 { return idx }
+
+    let ext = chi.sub(clo)
+    var axis: i64 = 0
+    if ext.y > ext.x && ext.y >= ext.z { axis = 1 } else if ext.z > ext.x && ext.z > ext.y { axis = 2 }
+    if axis_val(ext, axis) < 1e-6 { return idx }
+    let mid_val = 0.5 * (axis_val(clo, axis) + axis_val(chi, axis))
+
+    // In-place Hoare partition around midpoint
+    var l = start
+    var r = start + count - 1
+    loop l <= r {
+        let b = &bodies[s.static_ids.ptr[l]]
+        let cv = axis_val(b.lo.add(b.hi).scale(0.5), axis)
+        if cv < mid_val {
+            l += 1
+        } else {
+            let tmp = s.static_ids.ptr[l]
+            s.static_ids.ptr[l] = s.static_ids.ptr[r]
+            s.static_ids.ptr[r] = tmp
+            r -= 1
+        }
+    }
+    var left_cnt = l - start
+    if left_cnt == 0 || left_cnt == count { left_cnt = count / 2 }
+    let right_cnt = count - left_cnt
+    let left_idx = build_node(s, bodies, start, left_cnt)
+    let right_idx = build_node(s, bodies, start + left_cnt, right_cnt)
+    let node = &s.nodes.ptr[idx as i64]
+    node.left = left_idx
+    node.right = right_idx
+    node.count = 0
+    return idx
+}
+
+/// Rebuilds static BVH and classifies moving boxes and infinite planes from `bodies`.
+up fn Space.build(s: *Space, bodies: []w.Body) {
+    s.nodes.len = 0
+    s.static_ids.len = 0
+    s.moving_ids.len = 0
+    s.plane_ids.len = 0
+    loop i in 0..bodies.len {
+        let b = &bodies[i]
+        if b.normal.dot(b.normal) > 0.0 {
+            s.plane_ids.push(i)
+        } else if b.velocity.dot(b.velocity) > 1e-18 || math.abs_f64(b.angular_velocity) > 1e-12 {
+            s.moving_ids.push(i)
+        } else {
+            // Static boxes (including yaw-rotated static boxes!) go into the 3D BVH via exact world_aabb
+            s.static_ids.push(i)
+        }
+    }
+    if s.static_ids.len > 0 {
+        _ = build_node(s, bodies, 0, s.static_ids.len)
+    }
+}
+
+/// Collects candidate body indices whose bounds overlap `[qlo, qhi]` (including planes and swept moving boxes).
+fn Space.query_box(s: *Space, bodies: []w.Body, qlo: v.Vec3, qhi: v.Vec3, time: f64, dt: f64, mask: u32) {
+    s.candidates.len = 0
+    // 1. Infinite planes always match if mask overlaps
+    loop i in 0..s.plane_ids.len {
+        let id = s.plane_ids.ptr[i]
+        if (bodies[id].layer & mask) != 0 { s.candidates.push(id) }
+    }
+    // 2. Moving boxes: include swept motion over [time, time + dt]
+    loop i in 0..s.moving_ids.len {
+        let id = s.moving_ids.ptr[i]
+        let b = &bodies[id]
+        if (b.layer & mask) == 0 { continue }
+        let d0 = b.velocity.scale(time)
+        let d1 = b.velocity.scale(time + dt)
+        let piv = b.lo.add(b.hi).scale(0.5)
+        let hx = (b.hi.x - b.lo.x) * 0.5
+        let hz = (b.hi.z - b.lo.z) * 0.5
+        let r_xz = if math.abs_f64(b.angular_velocity) > 1e-12 || math.abs_f64(b.yaw) > 1e-12 {
+            math.sqrt(hx * hx + hz * hz)
+        } else {
+            0.0
+        }
+        let bx_lo = if r_xz > 0.0 { piv.x - r_xz } else { b.lo.x }
+        let bx_hi = if r_xz > 0.0 { piv.x + r_xz } else { b.hi.x }
+        let bz_lo = if r_xz > 0.0 { piv.z - r_xz } else { b.lo.z }
+        let bz_hi = if r_xz > 0.0 { piv.z + r_xz } else { b.hi.z }
+        let lo = v.vec3(
+            bx_lo + math.min_f64(d0.x, d1.x),
+            b.lo.y + math.min_f64(d0.y, d1.y),
+            bz_lo + math.min_f64(d0.z, d1.z),
+        )
+        let hi = v.vec3(
+            bx_hi + math.max_f64(d0.x, d1.x),
+            b.hi.y + math.max_f64(d0.y, d1.y),
+            bz_hi + math.max_f64(d0.z, d1.z),
+        )
+        if aabb_overlap(qlo, qhi, lo, hi) { s.candidates.push(id) }
+    }
+    // 3. Static 3D BVH traversal using reusable scratch stack
+    if s.nodes.len > 0 {
+        s.stack.len = 0
+        s.stack.push(0)
+        loop s.stack.len > 0 {
+            let ni = s.stack.ptr[s.stack.len - 1]
+            s.stack.len -= 1
+            let n = &s.nodes.ptr[ni as i64]
+            if !aabb_overlap(qlo, qhi, n.lo, n.hi) { continue }
+            if n.count > 0 {
+                let st = n.start as i64
+                loop k in 0..(n.count as i64) {
+                    let id = s.static_ids.ptr[st + k]
+                    let b = &bodies[id]
+                    if (b.layer & mask) == 0 { continue }
+                    var blo = v.Vec3 {}
+                    var bhi = v.Vec3 {}
+                    b.world_aabb(0.0, &blo, &bhi)
+                    if aabb_overlap(qlo, qhi, blo, bhi) {
+                        s.candidates.push(id)
+                    }
+                }
+            } else {
+                if n.left >= 0 { s.stack.push(n.left) }
+                if n.right >= 0 { s.stack.push(n.right) }
+            }
+        }
+    }
+    s.last_candidates = s.candidates.len
+}
+
+/// Accelerated swept capsule cast matching `world.cast` with original slice indices.
+up fn Space.cast(s: *Space, bodies: []w.Body, c: w.Capsule, center: v.Vec3, delta: v.Vec3, time: f64, dt: f64, mask: u32) -> ?w.Hit {
+    let pad = 1e-4
+    let rx = c.radius + pad
+    let ry = c.half + c.radius + pad
+    let p1 = center.add(delta)
+    let qlo = v.vec3(math.min_f64(center.x, p1.x) - rx, math.min_f64(center.y, p1.y) - ry, math.min_f64(center.z, p1.z) - rx)
+    let qhi = v.vec3(math.max_f64(center.x, p1.x) + rx, math.max_f64(center.y, p1.y) + ry, math.max_f64(center.z, p1.z) + rx)
+    s.query_box(bodies, qlo, qhi, time, dt, mask)
+
+    var best: ?w.Hit = null
+    var first = 1.0
+    var deepest = 0.0
+    var best_id: i64 = -1
+    loop k in 0..s.candidates.len {
+        let id = s.candidates.ptr[k]
+        let hit = w.cast(bodies[id..(id + 1)], c, center, delta, time, dt, mask)
+        if hit != null {
+            let better = best == null || hit.fraction < first ||
+                         (hit.fraction == first && (hit.depth > deepest || (hit.depth == deepest && id < best_id)))
+            if better {
+                best = w.Hit { index: id, fraction: hit.fraction, normal: hit.normal, depth: hit.depth }
+                first = hit.fraction
+                deepest = hit.depth
+                best_id = id
+            }
+        }
+    }
+    return best
+}
+
+/// Accelerated downward support ray matching `world.down` with original slice indices.
+up fn Space.down(s: *Space, bodies: []w.Body, origin: v.Vec3, reach: f64, time: f64, mask: u32) -> ?w.Hit {
+    if reach <= 0.0 { return null }
+    let pad = 1e-4
+    let qlo = v.vec3(origin.x - pad, origin.y - reach - pad, origin.z - pad)
+    let qhi = v.vec3(origin.x + pad, origin.y + pad, origin.z + pad)
+    s.query_box(bodies, qlo, qhi, time, 0.0, mask)
+
+    var best: ?w.Hit = null
+    var nearest = 1.0
+    var best_id: i64 = -1
+    loop k in 0..s.candidates.len {
+        let id = s.candidates.ptr[k]
+        let hit = w.down(bodies[id..(id + 1)], origin, reach, time, mask)
+        if hit != null {
+            if best == null || hit.fraction < nearest || (hit.fraction == nearest && id < best_id) {
+                best = w.Hit { index: id, fraction: hit.fraction, normal: hit.normal, depth: hit.depth }
+                nearest = hit.fraction
+                best_id = id
+            }
+        }
+    }
+    return best
+}
+
+/// Exact ray-AABB slab test handling parallel axes (`|dir| <= 1e-12`) and zero-thickness boxes explicitly.
+fn ray_aabb_hit(origin: v.Vec3, dir: v.Vec3, lo: v.Vec3, hi: v.Vec3, max_t: f64) -> bool {
+    var tmin = 0.0
+    var tmax = max_t
+    if math.abs_f64(dir.x) <= 1e-12 {
+        if origin.x < lo.x || origin.x > hi.x { return false }
+    } else {
+        let inv = 1.0 / dir.x
+        let t1 = (lo.x - origin.x) * inv
+        let t2 = (hi.x - origin.x) * inv
+        tmin = math.max_f64(tmin, math.min_f64(t1, t2))
+        tmax = math.min_f64(tmax, math.max_f64(t1, t2))
+        if tmax < tmin { return false }
+    }
+    if math.abs_f64(dir.y) <= 1e-12 {
+        if origin.y < lo.y || origin.y > hi.y { return false }
+    } else {
+        let inv = 1.0 / dir.y
+        let t1 = (lo.y - origin.y) * inv
+        let t2 = (hi.y - origin.y) * inv
+        tmin = math.max_f64(tmin, math.min_f64(t1, t2))
+        tmax = math.min_f64(tmax, math.max_f64(t1, t2))
+        if tmax < tmin { return false }
+    }
+    if math.abs_f64(dir.z) <= 1e-12 {
+        if origin.z < lo.z || origin.z > hi.z { return false }
+    } else {
+        let inv = 1.0 / dir.z
+        let t1 = (lo.z - origin.z) * inv
+        let t2 = (hi.z - origin.z) * inv
+        tmin = math.max_f64(tmin, math.min_f64(t1, t2))
+        tmax = math.min_f64(tmax, math.max_f64(t1, t2))
+        if tmax < tmin { return false }
+    }
+    return tmax >= 0.0 && tmin <= max_t
+}
+
+/// BVH-accelerated general 3D raycast matching `world.raycast` with original slice indices.
+up fn Space.raycast(s: *Space, bodies: []w.Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, time: f64, mask: u32) -> ?w.Hit {
+    if max_dist <= 0.0 { return null }
+    let dlen = dir_in.length()
+    if dlen <= 1e-12 { return null }
+    let dir = dir_in.scale(1.0 / dlen)
+
+    s.candidates.len = 0
+    loop i in 0..s.plane_ids.len {
+        let id = s.plane_ids.ptr[i]
+        if (bodies[id].layer & mask) != 0 { s.candidates.push(id) }
+    }
+    loop i in 0..s.moving_ids.len {
+        let id = s.moving_ids.ptr[i]
+        let b = &bodies[id]
+        if (b.layer & mask) == 0 { continue }
+        var blo = v.Vec3 {}
+        var bhi = v.Vec3 {}
+        b.world_aabb(time, &blo, &bhi)
+        if ray_aabb_hit(origin, dir, blo, bhi, max_dist) { s.candidates.push(id) }
+    }
+    if s.nodes.len > 0 {
+        s.stack.len = 0
+        s.stack.push(0)
+        loop s.stack.len > 0 {
+            let ni = s.stack.ptr[s.stack.len - 1]
+            s.stack.len -= 1
+            let n = &s.nodes.ptr[ni as i64]
+            if !ray_aabb_hit(origin, dir, n.lo, n.hi, max_dist) { continue }
+            if n.count > 0 {
+                let st = n.start as i64
+                loop k in 0..(n.count as i64) {
+                    let id = s.static_ids.ptr[st + k]
+                    if (bodies[id].layer & mask) != 0 { s.candidates.push(id) }
+                }
+            } else {
+                if n.left >= 0 { s.stack.push(n.left) }
+                if n.right >= 0 { s.stack.push(n.right) }
+            }
+        }
+    }
+    s.last_candidates = s.candidates.len
+
+    var best: ?w.Hit = null
+    var best_frac = 1.0
+    var best_id: i64 = -1
+    loop k in 0..s.candidates.len {
+        let id = s.candidates.ptr[k]
+        let hit = w.raycast(bodies[id..(id + 1)], origin, dir, max_dist, time, mask)
+        if hit != null {
+            if best == null || hit.fraction < best_frac || (hit.fraction == best_frac && id < best_id) {
+                best = w.Hit { index: id, fraction: hit.fraction, normal: hit.normal, depth: hit.depth }
+                best_frac = hit.fraction
+                best_id = id
+            }
+        }
+    }
+    return best
+}
+
+/// BVH-accelerated capsule overlap query matching `world.overlap`.
+up fn Space.overlap(s: *Space, bodies: []w.Body, c: w.Capsule, center: v.Vec3, time: f64, mask: u32, out_ids: []i64) -> i64 {
+    let pad = 1e-4
+    let rx = c.radius + pad
+    let ry = c.half + c.radius + pad
+    let qlo = v.vec3(center.x - rx, center.y - ry, center.z - rx)
+    let qhi = v.vec3(center.x + rx, center.y + ry, center.z + rx)
+    s.query_box(bodies, qlo, qhi, time, 0.0, mask)
+    var written: i64 = 0
+    loop k in 0..s.candidates.len {
+        let id = s.candidates.ptr[k]
+        var tmp = [0 as i64; 1]
+        if w.overlap(bodies[id..(id + 1)], c, center, time, mask, tmp[0..1]) > 0 {
+            if written < out_ids.len {
+                out_ids[written] = id
+                written += 1
+            } else {
+                break
+            }
+        }
+    }
+    return written
+}
+
+/// Accelerated sweep-separate-slide with 2-plane crease projection and rotating point_velocity.
+up fn Space.slide(s: *Space, bodies: []w.Body, c: w.Capsule, start: v.Vec3, velocity: v.Vec3, time: f64, dt: f64, mask: u32) -> w.Motion {
+    var m = w.Motion { center: start, velocity: velocity }
+    var left = dt
+    var planes = [v.Vec3 {}; 4]
+    var plane_count: i32 = 0
+    loop _ in 0..16 {
+        let delta = m.velocity.scale(left)
+        let hit = s.cast(bodies, c, m.center, delta, time + dt - left, left, mask)
+        if hit == null {
+            m.center = m.center.add(delta)
+            return m
+        }
+        let n = hit.normal
+        let cinfo = w.ContactInfo { kind: w.ContactKind.Body, index: hit.index, normal: n }
+        if n.y < -0.5 { m.ceiling = true } else if n.y < 0.5 { m.wall = true; m.wall_contact = cinfo }
+        m.hit_index = hit.index
+        m.hit_normal = n
+        m.last_contact = cinfo
+        let t_hit = time + dt - left + hit.fraction * left
+        let rot_body = math.abs_f64(bodies[hit.index].angular_velocity) > 1e-12
+        let sep = if rot_body { 2e-4 } else { 1e-5 }
+        m.center = m.center.add(delta.scale(hit.fraction)).add(n.scale(hit.depth + sep))
+        let bvel = bodies[hit.index].point_velocity(m.center, t_hit)
+        let rel = m.velocity.sub(bvel)
+        if hit.fraction > 1e-4 { plane_count = 0 }
+        let clipped = w.clip_velocity_planes(rel, &planes, &plane_count, n)
+        m.velocity = bvel.add(clipped)
+        left *= 1.0 - hit.fraction
+        if left <= 1e-10 { return m }
+    }
+    m.blocked = true
+    return m
+}

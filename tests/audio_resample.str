@@ -1,0 +1,1107 @@
+// kit.audio resampling, channel maps and channel conversion, data conversion.
+//
+// The long runs compare against fixtures in tests/fixtures/audio/ written by
+// gen_resample.py, an independent numpy re-implementation of miniaudio's formulas. The
+// small cases are hand checks of rules read off the C source.
+
+use std.mem
+use std.fs
+use std.io
+use kit.audio.core as core
+use kit.audio.util as util
+use kit.audio.channels as ch
+use kit.audio.resample as rs
+use kit.audio.dataconv as dc
+use kit.audio.source as source
+use std.testing
+
+let DIR: str = "tests/fixtures/audio/"
+
+// --- fixture access ------------------------------------------------------------------
+
+fn load(name: str, arena: *mem.Arena) -> str {
+    let path = arena.alloc((DIR.len + name.len + 1) as u64, 1)
+    assert(path != null)
+    loop i in 0..DIR.len { path[i] = DIR[i] }
+    loop i in 0..name.len { path[DIR.len + i] = name[i] }
+    path[DIR.len + name.len] = 0
+    let d = fs.read_file(path[0..DIR.len + name.len], arena) catch |e| { assert(false)
+        return "" }
+    return d
+}
+
+/// A zeroed float buffer of `n` samples.
+fn fbuf(n: i64) -> *f32 {
+    return util.aligned_alloc(&testing.alloc, n * 4 + 64, 32) as *f32
+}
+
+fn done(p: *f32, n: i64) {
+    util.aligned_free(&testing.alloc, p as *u8, n * 4 + 64, 32)
+}
+
+fn std_eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn rd(d: str, off: i64) -> i64 {
+    let v = (d[off] as i64) | ((d[off + 1] as i64) << 8) | ((d[off + 2] as i64) << 16) | ((d[off + 3] as i64) << 24)
+    return util.wrap_s32(v)
+}
+
+fn at(d: str, off: i64) -> *u8 {
+    return ((d.ptr as i64) + off) as *u8
+}
+
+fn fmt_of(code: i64) -> core.Format {
+    return match code {
+        0 => core.Format.U8,
+        1 => core.Format.S16,
+        2 => core.Format.S24,
+        3 => core.Format.S32,
+        _ => core.Format.F32,
+    }
+}
+
+fn abs_i(x: i64) -> i64 {
+    if x < 0 { return 0 - x }
+    return x
+}
+
+fn s24_at(p: *u8, i: i64) -> i64 {
+    let v = (p[i * 3] as i64) | ((p[i * 3 + 1] as i64) << 8) | ((p[i * 3 + 2] as i64) << 16)
+    if v >= 0x800000 { return v - 0x1000000 }
+    return v
+}
+
+/// The largest difference between `n` samples of two buffers of the same format, in
+/// units of the format (floats in millionths).
+fn max_diff(fmt: core.Format, a: *u8, b: *u8, n: i64) -> i64 {
+    var m: i64 = 0
+    match fmt {
+        core.Format.U8 => {
+            loop i in 0..n {
+                let dlt = abs_i((a[i] as i64) - (b[i] as i64))
+                if dlt > m { m = dlt }
+            }
+        },
+        core.Format.S16 => {
+            let x = a as *i16
+            let y = b as *i16
+            loop i in 0..n {
+                let dlt = abs_i((x[i] as i64) - (y[i] as i64))
+                if dlt > m { m = dlt }
+            }
+        },
+        core.Format.S24 => {
+            loop i in 0..n {
+                let dlt = abs_i(s24_at(a, i) - s24_at(b, i))
+                if dlt > m { m = dlt }
+            }
+        },
+        core.Format.S32 => {
+            let x = a as *i32
+            let y = b as *i32
+            loop i in 0..n {
+                let dlt = abs_i((x[i] as i64) - (y[i] as i64))
+                if dlt > m { m = dlt }
+            }
+        },
+        core.Format.F32 => {
+            let x = a as *f32
+            let y = b as *f32
+            loop i in 0..n {
+                let dd = (x[i] as f64) - (y[i] as f64)
+                // Not a number or not close: huge.
+                var dlt: i64 = 0
+                if dd != dd {
+                    dlt = 1000000000
+                } else {
+                    var ad = dd
+                    if ad < 0.0 { ad = 0.0 - ad }
+                    dlt = (ad * 1000000.0) as i64
+                }
+                if dlt > m { m = dlt }
+            }
+        },
+    }
+    return m
+}
+
+// --- helpers/units ---------------------------------------------------------------------
+
+test "gcf and frame counts after resampling" {
+    assert(rs.gcf_u32(48000, 44100) == 300)
+    assert(rs.gcf_u32(44100, 22050) == 22050)
+    assert(rs.gcf_u32(7, 13) == 1)
+    assert(rs.gcf_u32(0, 5) == 5)
+    assert(rs.gcf_u32(5, 0) == 5)
+    // Values from the formula in ma_calculate_frame_count_after_resampling, worked in Python.
+    assert(rs.calculate_frame_count_after_resampling(48000, 44100, 44100) == 48000)
+    assert(rs.calculate_frame_count_after_resampling(44100, 48000, 48000) == 44100)
+    assert(rs.calculate_frame_count_after_resampling(48000, 44100, 1) == 1)
+    assert(rs.calculate_frame_count_after_resampling(22050, 44100, 1000) == 501)
+    assert(rs.calculate_frame_count_after_resampling(44100, 22050, 1000) == 2000)
+    assert(rs.calculate_frame_count_after_resampling(44100, 44100, 77) == 77)
+    assert(rs.calculate_frame_count_after_resampling(8000, 48000, 6) == 2)
+    assert(rs.calculate_frame_count_after_resampling(48000, 8000, 6) == 36)
+    assert(rs.calculate_frame_count_after_resampling(96000, 44100, 100) == 217)
+    assert(rs.calculate_frame_count_after_resampling(44100, 96000, 100) == 45)
+    assert(rs.calculate_frame_count_after_resampling(48000, 44100, 0) == 0)
+    assert(rs.calculate_frame_count_after_resampling(0, 44100, 10) == 0)
+    assert(rs.calculate_frame_count_after_resampling(48000, 0, 10) == 0)
+}
+
+// --- channel maps ----------------------------------------------------------------------
+
+test "every standard channel map, 1 to 40 channels, matches the table taken from miniaudio.h" {
+    var arena = mem.Arena.pages(1 << 20)
+    defer arena.destroy()
+    let d = load("resample_maps.bin", &arena)
+    assert(d.len == 7 * 40 * 40)
+    var map: [64]core.Channel = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var kinds: [7]ch.StandardChannelMap = [ch.StandardChannelMap.Microsoft, ch.StandardChannelMap.Alsa, ch.StandardChannelMap.Rfc3551, ch.StandardChannelMap.Flac, ch.StandardChannelMap.Vorbis, ch.StandardChannelMap.Sound4, ch.StandardChannelMap.Sndio]
+    loop k in 0..7 {
+        loop count in 1..41 {
+            ch.channel_map_init_standard(kinds[k], map[0..64], count)
+            loop i in 0..count {
+                let want = d[(k * 40 + (count - 1)) * 40 + i] as core.Channel
+                assert(map[i] == want)
+                assert(ch.standard_channel(kinds[k], count, i) == want)
+                assert(ch.channel_map_get_channel(map[0..count], count, i) == want)
+            }
+        }
+    }
+    // Out of range indices and counts.
+    assert(ch.standard_channel(ch.StandardChannelMap.Microsoft, 2, 2) == core.CHANNEL_NONE)
+    assert(ch.standard_channel(ch.StandardChannelMap.Microsoft, 0, 0) == core.CHANNEL_NONE)
+    assert(ch.standard_channel(ch.StandardChannelMap.Microsoft, 50, 40) == core.CHANNEL_NONE)
+    assert(ch.standard_channel(ch.StandardChannelMap.Microsoft, 50, 31) == core.CHANNEL_AUX_0 + 23)
+}
+
+test "channel map queries" {
+    var st: [2]core.Channel = [0, 0]
+    ch.channel_map_init_standard(ch.StandardChannelMap.Microsoft, st[0..2], 2)
+    assert(st[0] == core.CHANNEL_FRONT_LEFT && st[1] == core.CHANNEL_FRONT_RIGHT)
+    // The empty map is the default for the count.
+    assert(ch.channel_map_get_channel(ch.NO_MAP, 2, 1) == core.CHANNEL_FRONT_RIGHT)
+    assert(ch.channel_map_get_channel(st[0..2], 2, 2) == core.CHANNEL_NONE)
+    assert(ch.channel_map_is_equal(ch.NO_MAP, st[0..2], 2))
+    var sw: [2]core.Channel = [core.CHANNEL_FRONT_RIGHT, core.CHANNEL_FRONT_LEFT]
+    assert(!ch.channel_map_is_equal(sw[0..2], st[0..2], 2))
+    assert(ch.channel_map_is_equal(sw[0..2], sw[0..2], 2))
+
+    assert(ch.channel_map_is_valid(st[0..2], 2))
+    assert(!ch.channel_map_is_valid(st[0..2], 0))
+    var bad: [2]core.Channel = [core.CHANNEL_MONO, core.CHANNEL_FRONT_RIGHT]
+    assert(!ch.channel_map_is_valid(bad[0..2], 2))
+    var mono: [1]core.Channel = [core.CHANNEL_MONO]
+    assert(ch.channel_map_is_valid(mono[0..1], 1))
+    assert(ch.channel_map_is_valid(ch.NO_MAP, 6))
+
+    var blank: [3]core.Channel = [0, 0, 0]
+    assert(ch.channel_map_is_blank(blank[0..3], 3))
+    assert(!ch.channel_map_is_blank(st[0..2], 2))
+    assert(!ch.channel_map_is_blank(ch.NO_MAP, 3))
+    var junk: [3]core.Channel = [9, 9, 9]
+    ch.channel_map_init_blank(junk[0..3], 3)
+    assert(junk[0] == 0 && junk[2] == 0)
+
+    assert(ch.channel_map_contains_channel_position(2, st[0..2], core.CHANNEL_FRONT_RIGHT))
+    assert(!ch.channel_map_contains_channel_position(2, st[0..2], core.CHANNEL_LFE))
+    let left = ch.channel_map_find_channel_position(2, sw[0..2], core.CHANNEL_FRONT_LEFT)
+    assert(left != null && left == 1)
+    assert(ch.channel_map_find_channel_position(2, sw[0..2], core.CHANNEL_LFE) == null)
+    // The default map of 6 channels has an LFE at index 3.
+    let lfe = ch.channel_map_find_channel_position(6, ch.NO_MAP, core.CHANNEL_LFE)
+    assert(lfe != null && lfe == 3)
+
+    var copy: [4]core.Channel = [7, 7, 7, 7]
+    ch.channel_map_copy_or_default(copy[0..4], ch.NO_MAP, 3)
+    assert(copy[0] == core.CHANNEL_FRONT_LEFT && copy[2] == core.CHANNEL_FRONT_CENTER && copy[3] == 7)
+    ch.channel_map_copy_or_default(copy[0..4], sw[0..2], 2)
+    assert(copy[0] == core.CHANNEL_FRONT_RIGHT && copy[1] == core.CHANNEL_FRONT_LEFT && copy[2] == core.CHANNEL_FRONT_CENTER)
+}
+
+test "channel map names and to_string" {
+    assert(std_eq(ch.channel_position_to_string(0), "CHANNEL_NONE"))
+    assert(std_eq(ch.channel_position_to_string(1), "CHANNEL_MONO"))
+    assert(std_eq(ch.channel_position_to_string(5), "CHANNEL_LFE"))
+    assert(std_eq(ch.channel_position_to_string(19), "CHANNEL_TOP_BACK_RIGHT"))
+    assert(std_eq(ch.channel_position_to_string(20), "CHANNEL_AUX_0"))
+    assert(std_eq(ch.channel_position_to_string(51), "CHANNEL_AUX_31"))
+    assert(std_eq(ch.channel_position_to_string(52), "UNKNOWN"))
+
+    var st: [2]core.Channel = [core.CHANNEL_FRONT_LEFT, core.CHANNEL_FRONT_RIGHT]
+    var buf: [64]u8 = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    let n = ch.channel_map_to_string(st[0..2], 2, buf[0..64])
+    assert(n == 38)
+    assert(std_eq(buf[0..n], "CHANNEL_FRONT_LEFT CHANNEL_FRONT_RIGHT"))
+    assert(buf[38] == 0)
+    // Measuring only.
+    assert(ch.channel_map_to_string(st[0..2], 2, "") == 38)
+    // Too small a buffer: only whole pieces are copied, and it ends in a zero.
+    var small: [20]u8 = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    assert(ch.channel_map_to_string(st[0..2], 2, small[0..20]) == 38)
+    assert(small[0] == 67 && small[17] == 84)
+    assert(small[19] == 0)
+}
+
+// --- channel conversion --------------------------------------------------------------
+
+fn path_id(p: ch.ChannelConversionPath) -> i64 {
+    return match p {
+        ch.ChannelConversionPath.Passthrough => 0,
+        ch.ChannelConversionPath.MonoOut => 1,
+        ch.ChannelConversionPath.MonoIn => 2,
+        ch.ChannelConversionPath.Shuffle => 3,
+        ch.ChannelConversionPath.Weights => 4,
+    }
+}
+
+fn mode_of(code: i64) -> ch.ChannelMixMode {
+    return match code {
+        0 => ch.ChannelMixMode.Rectangular,
+        1 => ch.ChannelMixMode.Simple,
+        _ => ch.ChannelMixMode.CustomWeights,
+    }
+}
+
+test "channel converter matches the reference for every conversion path" {
+    var arena = mem.Arena.pages(1 << 20)
+    defer arena.destroy()
+    let d = load("resample_chan.bin", &arena)
+    var off: i64 = 0
+    var cases: i64 = 0
+    var mi: [8]core.Channel = [0, 0, 0, 0, 0, 0, 0, 0]
+    var mo: [8]core.Channel = [0, 0, 0, 0, 0, 0, 0, 0]
+    loop off < d.len {
+        let fmt = fmt_of(rd(d, off))
+        let ci = rd(d, off + 4)
+        let co = rd(d, off + 8)
+        let mode = mode_of(rd(d, off + 12))
+        let lfe = rd(d, off + 16) != 0
+        let frames = rd(d, off + 20)
+        let has_w = rd(d, off + 24) != 0
+        let want_path = rd(d, off + 28)
+        off += 64
+        loop i in 0..8 {
+            mi[i] = rd(d, off + i * 4) as core.Channel
+            mo[i] = rd(d, off + 32 + i * 4) as core.Channel
+        }
+        off += 64
+        var weights: ?*f32 = null
+        if has_w {
+            weights = at(d, off) as *f32
+            off += ci * co * 4
+        }
+        let bps = core.bytes_per_sample(fmt)
+        let inp = at(d, off)
+        off += frames * ci * bps
+        let want = at(d, off)
+        off += frames * co * bps
+
+        var cfg = ch.ChannelConverterConfig.init(fmt, ci, mi[0..ci], co, mo[0..co], mode)
+        cfg.calculate_lfe_from_spatial_channels = lfe
+        cfg.weights = weights
+        var cc = ch.ChannelConverter.init(&testing.alloc, &cfg) catch |e| { assert(false)
+            return }
+        assert(path_id(cc.path) == want_path)
+        let outp = util.aligned_alloc(&testing.alloc, frames * co * bps + 8, 32)
+        cc.process_pcm_frames(outp, inp, frames) catch |e| { assert(false) }
+        let m = max_diff(fmt, outp, want, frames * co)
+        if fmt == core.Format.F32 {
+            assert(m <= 1)
+        } else {
+            assert(m == 0)
+        }
+        util.aligned_free(&testing.alloc, outp, frames * co * bps + 8, 32)
+        cc.free()
+        cases += 1
+    }
+    assert(cases == 24)
+}
+
+fn cc_init_invalid(cfg: *ch.ChannelConverterConfig) -> bool {
+    let _ = ch.ChannelConverter.init(&testing.alloc, cfg) catch |e| { return e == core.AudioErr.InvalidArgs }
+    return false
+}
+
+test "channel converter reports its maps and rejects bad configs" {
+    var cfg = ch.ChannelConverterConfig.init(core.Format.F32, 2, ch.NO_MAP, 6, ch.NO_MAP, ch.ChannelMixMode.Rectangular)
+    var cc = ch.ChannelConverter.init(&testing.alloc, &cfg) catch |e| { assert(false)
+        return }
+    defer cc.free()
+    var m: [8]core.Channel = [0, 0, 0, 0, 0, 0, 0, 0]
+    cc.get_input_channel_map(m[0..8])
+    assert(m[0] == core.CHANNEL_FRONT_LEFT && m[1] == core.CHANNEL_FRONT_RIGHT && m[2] == 0)
+    cc.get_output_channel_map(m[0..8])
+    assert(m[2] == core.CHANNEL_FRONT_CENTER && m[3] == core.CHANNEL_LFE && m[5] == core.CHANNEL_SIDE_RIGHT)
+
+    var zero = ch.ChannelConverterConfig.init(core.Format.F32, 0, ch.NO_MAP, 2, ch.NO_MAP, ch.ChannelMixMode.Rectangular)
+    assert(cc_init_invalid(&zero))
+    // A mono position among several channels is invalid.
+    var bad: [2]core.Channel = [core.CHANNEL_MONO, core.CHANNEL_FRONT_RIGHT]
+    var badcfg = ch.ChannelConverterConfig.init(core.Format.F32, 2, bad[0..2], 2, ch.NO_MAP, ch.ChannelMixMode.Rectangular)
+    assert(cc_init_invalid(&badcfg))
+    // Custom weights need weights.
+    var nw = ch.ChannelConverterConfig.init(core.Format.F32, 2, ch.NO_MAP, 3, ch.NO_MAP, ch.ChannelMixMode.CustomWeights)
+    assert(cc_init_invalid(&nw))
+}
+
+test "channel converter: u8, s24 and s32 paths" {
+    // u8 stereo -> mono averages (signed around 0x80).
+    var cu = ch.ChannelConverterConfig.init(core.Format.U8, 2, ch.NO_MAP, 1, ch.NO_MAP, ch.ChannelMixMode.Rectangular)
+    var a = ch.ChannelConverter.init(&testing.alloc, &cu) catch |e| { assert(false)
+        return }
+    defer a.free()
+    var iu: [4]u8 = [200, 100, 128, 255]
+    var ou: [2]u8 = [0, 0]
+    a.process_pcm_frames(&ou[0], &iu[0], 2) catch |e| { assert(false) }
+    // (72 + -28) / 2 = 22 -> 150; (0 + 127) / 2 = 63 -> 191
+    assert(ou[0] == 150 && ou[1] == 191)
+
+    // s24 shuffle keeps all three bytes of each sample.
+    var fl: [3]core.Channel = [core.CHANNEL_FRONT_LEFT, core.CHANNEL_FRONT_RIGHT, core.CHANNEL_FRONT_CENTER]
+    var fo: [3]core.Channel = [core.CHANNEL_FRONT_CENTER, core.CHANNEL_FRONT_LEFT, core.CHANNEL_FRONT_RIGHT]
+    var cs = ch.ChannelConverterConfig.init(core.Format.S24, 3, fl[0..3], 3, fo[0..3], ch.ChannelMixMode.Rectangular)
+    var b = ch.ChannelConverter.init(&testing.alloc, &cs) catch |e| { assert(false)
+        return }
+    defer b.free()
+    assert(b.path == ch.ChannelConversionPath.Shuffle)
+    var i24: [9]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    var o24: [9]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    b.process_pcm_frames(&o24[0], &i24[0], 1) catch |e| { assert(false) }
+    assert(o24[0] == 7 && o24[1] == 8 && o24[2] == 9 && o24[3] == 1 && o24[4] == 2 && o24[5] == 3 && o24[6] == 4 && o24[7] == 5 && o24[8] == 6)
+
+    // s32 mono -> stereo duplicates; stereo -> 5.1 mixes with the fixed-point weights.
+    var c3 = ch.ChannelConverterConfig.init(core.Format.S32, 2, ch.NO_MAP, 6, ch.NO_MAP, ch.ChannelMixMode.Rectangular)
+    var c = ch.ChannelConverter.init(&testing.alloc, &c3) catch |e| { assert(false)
+        return }
+    defer c.free()
+    var i32s: [2]i32 = [1000000, -2000000]
+    var o32: [6]i32 = [0, 0, 0, 0, 0, 0]
+    c.process_pcm_frames(&o32[0] as *u8, &i32s[0] as *u8, 1) catch |e| { assert(false) }
+    // FL and FR pass through at weight 1; the centre gets 0.5 of each (2048/4096 fixed).
+    assert(o32[0] == 1000000 && o32[1] == -2000000)
+    assert(o32[2] == -500000)
+}
+
+test "channel_map_apply_f32 mixes like the converter, mono expansion modes" {
+    var inp: [2]f32 = [0.5, -0.25]
+    var out: [12]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ch.channel_map_apply_f32(&out[0], ch.NO_MAP, 6, &inp[0], ch.NO_MAP, 2, 1, ch.ChannelMixMode.Rectangular, ch.MonoExpansionMode.Duplicate)
+    // Every pair is weighted by how much of their volume sits on shared planes (front
+    // left and front left share half of theirs, front left and front right a quarter):
+    // FL = 0.5 * 0.5 + -0.25 * 0.25, FR = 0.5 * 0.25 + -0.25 * 0.5, FC = 0.5 * 0.5 + -0.25 * 0.5.
+    assert(out[0] == 0.1875 && out[1] == 0.0 && out[2] == 0.125)
+
+    // Simple mode shuffles: front left/right stand in for side left/right, and the
+    // centre and LFE have nothing to take.
+    ch.channel_map_apply_f32(&out[0], ch.NO_MAP, 6, &inp[0], ch.NO_MAP, 2, 1, ch.ChannelMixMode.Simple, ch.MonoExpansionMode.Duplicate)
+    assert(out[0] == 0.5 && out[1] == -0.25 && out[2] == 0.0 && out[3] == 0.0 && out[4] == 0.5 && out[5] == -0.25)
+
+    // Mono in. Duplicate fills every channel; Average divides; StereoOnly leaves the rest 0.
+    var mono: [1]f32 = [0.6]
+    var mm: [1]core.Channel = [core.CHANNEL_MONO]
+    ch.channel_map_apply_f32(&out[0], ch.NO_MAP, 6, &mono[0], mm[0..1], 1, 1, ch.ChannelMixMode.Rectangular, ch.MonoExpansionMode.Duplicate)
+    assert(out[0] == 0.6 && out[5] == 0.6)
+    ch.channel_map_apply_f32(&out[0], ch.NO_MAP, 6, &mono[0], mm[0..1], 1, 1, ch.ChannelMixMode.Rectangular, ch.MonoExpansionMode.Average)
+    assert(out[0] > 0.0999 && out[0] < 0.1001 && out[5] > 0.0999 && out[5] < 0.1001)
+    ch.channel_map_apply_f32(&out[0], ch.NO_MAP, 6, &mono[0], mm[0..1], 1, 1, ch.ChannelMixMode.Rectangular, ch.MonoExpansionMode.StereoOnly)
+    assert(out[0] == 0.6 && out[1] == 0.6 && out[2] == 0.0 && out[3] == 0.0 && out[4] == 0.0)
+
+    // Mono out averages.
+    var six: [6]f32 = [0.6, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ch.channel_map_apply_f32(&out[0], mm[0..1], 1, &six[0], ch.NO_MAP, 6, 1, ch.ChannelMixMode.Rectangular, ch.MonoExpansionMode.Duplicate)
+    assert(out[0] > 0.0999 && out[0] < 0.1001)
+}
+
+// --- linear resampler ----------------------------------------------------------------
+
+test "linear resampler matches the reference, call by call" {
+    var arena = mem.Arena.pages(1 << 22)
+    defer arena.destroy()
+    let d = load("resample_linear.bin", &arena)
+    var off: i64 = 0
+    var cases: i64 = 0
+    loop off < d.len {
+        let fmt = fmt_of(rd(d, off))
+        let c = rd(d, off + 4)
+        let rin = rd(d, off + 8)
+        let rout = rd(d, off + 12)
+        let order = rd(d, off + 16)
+        let chunk_in = rd(d, off + 20)
+        let chunk_out = rd(d, off + 24)
+        let n_in = rd(d, off + 28)
+        let n_calls = rd(d, off + 32)
+        let n_out = rd(d, off + 36)
+        let change_at = rd(d, off + 40)
+        let new_in = rd(d, off + 44)
+        let new_out = rd(d, off + 48)
+        let ratio_bits = rd(d, off + 52)
+        let reset_at = rd(d, off + 56)
+        off += 64
+        let bps = core.bytes_per_sample(fmt)
+        let inp = at(d, off)
+        off += n_in * c * bps
+        let pairs = at(d, off) as *i32
+        off += n_calls * 8
+        let want = at(d, off)
+        off += n_out * c * bps
+
+        var cfg = rs.LinearResamplerConfig.init(fmt, c, rin, rout)
+        cfg.lpf_order = order
+        var r = rs.LinearResampler.init(&testing.alloc, &cfg) catch |e| { assert(false)
+            return }
+        let outbuf = util.aligned_alloc(&testing.alloc, chunk_out * c * bps + 64, 32)
+        let got = util.aligned_alloc(&testing.alloc, (n_out + 8) * c * bps + 64, 32)
+        var pos: i64 = 0
+        var produced: i64 = 0
+        loop k in 0..n_calls {
+            if k == change_at {
+                if ratio_bits != 0 {
+                    var bits = ratio_bits as u32
+                    let ratio = (&bits as *f32).*
+                    r.set_rate_ratio(ratio) catch |e| { assert(false) }
+                } else {
+                    r.set_rate(new_in, new_out) catch |e| { assert(false) }
+                }
+            }
+            if k == reset_at { r.reset() }
+            var n = n_in - pos
+            if n > chunk_in { n = chunk_in }
+            var cin = n
+            var cout = chunk_out
+            let inp_at = util.offset_frames(inp, pos, fmt, c)
+            r.process_pcm_frames(inp_at, &cin, outbuf, &cout) catch |e| { assert(false) }
+            assert(cin == pairs[k * 2] as i64)
+            assert(cout == pairs[k * 2 + 1] as i64)
+            pos += cin
+            util.copy_frames(util.offset_frames(got, produced, fmt, c), outbuf, cout, fmt, c)
+            produced += cout
+        }
+        assert(pos == n_in)
+        assert(produced == n_out)
+        let m = max_diff(fmt, got, want, n_out * c)
+        if fmt == core.Format.F32 {
+            assert(m <= 10)
+        } else if order == 0 {
+            assert(m == 0)
+        } else {
+            assert(m <= 1)
+        }
+        util.aligned_free(&testing.alloc, outbuf, chunk_out * c * bps + 64, 32)
+        util.aligned_free(&testing.alloc, got, (n_out + 8) * c * bps + 64, 32)
+        r.free()
+        cases += 1
+    }
+    assert(cases == 18)
+}
+
+test "frame count queries agree with the reference" {
+    var arena = mem.Arena.pages(1 << 20)
+    defer arena.destroy()
+    let d = load("resample_counts.bin", &arena)
+    var off: i64 = 0
+    var sets: i64 = 0
+    var zeros: [3]f32 = [0.0, 0.0, 0.0]
+    var sink: [4]f32 = [0.0, 0.0, 0.0, 0.0]
+    loop off < d.len {
+        let rin = rd(d, off)
+        let rout = rd(d, off + 4)
+        let order = rd(d, off + 8)
+        let probes = rd(d, off + 12)
+        off += 64
+        loop warm in 0..2 {
+            loop p in 1..probes + 1 {
+                var cfg = rs.LinearResamplerConfig.init(core.Format.F32, 1, rin, rout)
+                cfg.lpf_order = order
+                var r = rs.LinearResampler.init(&testing.alloc, &cfg) catch |e| { assert(false)
+                    return }
+                if warm == 1 {
+                    var cin: i64 = 3
+                    var cout: i64 = 2
+                    r.process_pcm_frames(&zeros[0] as *u8, &cin, &sink[0] as *u8, &cout) catch |e| { assert(false) }
+                }
+                assert(r.get_expected_output_frame_count(p) == rd(d, off))
+                assert(r.get_required_input_frame_count(p) == rd(d, off + 4))
+                off += 8
+                r.free()
+            }
+        }
+        sets += 1
+    }
+    assert(sets == 10)
+}
+
+test "linear resampler: what a run takes and makes is what the queries said" {
+    // Whatever the rates: feeding exactly the required-input count yields the requested
+    // output count, consuming all of it.
+    var rates: [8]i64 = [44100, 48000, 48000, 44100, 8000, 48000, 96000, 22050]
+    let zeros = fbuf(128)
+    let sink = fbuf(128)
+    defer done(zeros, 128)
+    defer done(sink, 128)
+    loop k in 0..4 {
+        let rin = rates[k * 2]
+        let rout = rates[k * 2 + 1]
+        loop want in 1..30 {
+            var cfg = rs.LinearResamplerConfig.init(core.Format.F32, 1, rin, rout)
+            var r = rs.LinearResampler.init(&testing.alloc, &cfg) catch |e| { assert(false)
+                return }
+            let need = r.get_required_input_frame_count(want)
+            assert(need <= 128)
+            var cin = need
+            var cout = want
+            r.process_pcm_frames(zeros as *u8, &cin, sink as *u8, &cout) catch |e| { assert(false) }
+            assert(cout == want && cin == need)
+            r.free()
+        }
+    }
+}
+
+fn lin_init_invalid(cfg: *rs.LinearResamplerConfig) -> bool {
+    let _ = rs.LinearResampler.init(&testing.alloc, cfg) catch |e| { return e == core.AudioErr.InvalidArgs }
+    return false
+}
+
+test "linear resampler: invalid configs and arguments" {
+    var bad_fmt = rs.LinearResamplerConfig.init(core.Format.S24, 2, 44100, 48000)
+    assert(lin_init_invalid(&bad_fmt))
+    var no_ch = rs.LinearResamplerConfig.init(core.Format.F32, 0, 44100, 48000)
+    assert(lin_init_invalid(&no_ch))
+    var no_rate = rs.LinearResamplerConfig.init(core.Format.F32, 2, 0, 48000)
+    assert(lin_init_invalid(&no_rate))
+    var big = rs.LinearResamplerConfig.init(core.Format.F32, 2, 44100, 48000)
+    big.lpf_order = 9
+    assert(lin_init_invalid(&big))
+
+    var cfg = rs.LinearResamplerConfig.init(core.Format.F32, 2, 44100, 48000)
+    var r = rs.LinearResampler.init(&testing.alloc, &cfg) catch |e| { assert(false)
+        return }
+    defer r.free()
+    // The stored rates are divided by their greatest common factor.
+    assert(r.sample_rate_in == 147 && r.sample_rate_out == 160)
+    var e4 = false
+    r.set_rate(0, 48000) catch |e| { e4 = e == core.AudioErr.InvalidArgs }
+    assert(e4)
+    var e5 = false
+    r.set_rate_ratio(0.0) catch |e| { e5 = e == core.AudioErr.InvalidArgs }
+    assert(e5)
+    var e6 = false
+    r.set_rate_ratio(0.0000001) catch |e| { e6 = e == core.AudioErr.InvalidArgs }
+    assert(e6)
+    var e7 = false
+    r.process_pcm_frames(null, null, null, null) catch |e| { e7 = e == core.AudioErr.InvalidArgs }
+    assert(e7)
+    r.set_rate_ratio(0.5) catch |e| { assert(false) }
+    assert(r.sample_rate_in == 1 && r.sample_rate_out == 2)
+    // A ratio of 1 is not a no-op filter: the rates are equal, so nothing is filtered.
+    r.set_rate_ratio(1.0) catch |e| { assert(false) }
+    assert(r.sample_rate_in == 1 && r.sample_rate_out == 1)
+}
+
+test "linear resampler: latency" {
+    var c4 = rs.LinearResamplerConfig.init(core.Format.F32, 2, 44100, 48000)
+    var a = rs.LinearResampler.init(&testing.alloc, &c4) catch |e| { assert(false)
+        return }
+    defer a.free()
+    // 1 + two second-order stages of 2 frames each.
+    assert(a.get_input_latency() == 5)
+    assert(a.get_output_latency() == 5 * 160 / 147)
+    var c3 = rs.LinearResamplerConfig.init(core.Format.S16, 1, 48000, 24000)
+    c3.lpf_order = 3
+    var b = rs.LinearResampler.init(&testing.alloc, &c3) catch |e| { assert(false)
+        return }
+    defer b.free()
+    // 1 + one first-order stage (1) + one second-order stage (2).
+    assert(b.get_input_latency() == 4)
+    assert(b.get_output_latency() == 4 * 1 / 2)
+    var c0 = rs.LinearResamplerConfig.init(core.Format.F32, 1, 8000, 16000)
+    c0.lpf_order = 0
+    var z = rs.LinearResampler.init(&testing.alloc, &c0) catch |e| { assert(false)
+        return }
+    defer z.free()
+    assert(z.get_input_latency() == 1)
+}
+
+test "linear resampler: reset restores the first-run behaviour, for every channel" {
+    // Order 3 has a first-order stage as well, and 3 channels: all of their history must
+    // be cleared, which miniaudio's own clear_cache does not do.
+    let sig = fbuf(96)
+    let first = fbuf(96)
+    let second = fbuf(96)
+    defer done(sig, 96)
+    defer done(first, 96)
+    defer done(second, 96)
+    loop i in 0..96 { sig[i] = ((i * 37 % 29) as f32) * 0.05 - 0.7 }
+    var cfg = rs.LinearResamplerConfig.init(core.Format.F32, 3, 48000, 32000)
+    cfg.lpf_order = 3
+    var r = rs.LinearResampler.init(&testing.alloc, &cfg) catch |e| { assert(false)
+        return }
+    defer r.free()
+    var cin: i64 = 20
+    var cout: i64 = 20
+    r.process_pcm_frames(sig as *u8, &cin, first as *u8, &cout) catch |e| { assert(false) }
+    assert(cout > 0)
+    let n_first = cout
+    // Keep going so there is plenty of history, then reset and run the same input again.
+    var in2: i64 = 20
+    var out2: i64 = 20
+    r.process_pcm_frames(sig as *u8, &in2, second as *u8, &out2) catch |e| { assert(false) }
+    r.reset()
+    var in3: i64 = 20
+    var out3: i64 = 20
+    r.process_pcm_frames(sig as *u8, &in3, second as *u8, &out3) catch |e| { assert(false) }
+    assert(out3 == n_first && in3 == cin)
+    assert(max_diff(core.Format.F32, first as *u8, second as *u8, n_first * 3) == 0)
+}
+
+test "linear resampler: a null output seeks, a null input reads silence" {
+    // Down-sampling filters the input, so skipping keeps the state in step.
+    let sig = fbuf(128)
+    let oa = fbuf(64)
+    let ob = fbuf(64)
+    defer done(sig, 128)
+    defer done(oa, 64)
+    defer done(ob, 64)
+    loop i in 0..128 { sig[i] = ((i * 13 % 17) as f32) * 0.1 - 0.8 }
+    var ca = rs.LinearResamplerConfig.init(core.Format.F32, 2, 48000, 24000)
+    var cb = rs.LinearResamplerConfig.init(core.Format.F32, 2, 48000, 24000)
+    var ra = rs.LinearResampler.init(&testing.alloc, &ca) catch |e| { assert(false)
+        return }
+    defer ra.free()
+    var rb = rs.LinearResampler.init(&testing.alloc, &cb) catch |e| { assert(false)
+        return }
+    defer rb.free()
+    // A: skip 10 output frames. B: produce them.
+    var ain: i64 = 20
+    var aout: i64 = 10
+    ra.process_pcm_frames(sig as *u8, &ain, null, &aout) catch |e| { assert(false) }
+    var bin: i64 = 20
+    var bout: i64 = 10
+    rb.process_pcm_frames(sig as *u8, &bin, ob as *u8, &bout) catch |e| { assert(false) }
+    assert(ain == bin && aout == bout && aout == 10)
+    // Then both read the same further input.
+    var ain2: i64 = 40
+    var aout2: i64 = 20
+    ra.process_pcm_frames(&sig[40] as *u8, &ain2, oa as *u8, &aout2) catch |e| { assert(false) }
+    var bin2: i64 = 40
+    var bout2: i64 = 20
+    rb.process_pcm_frames(&sig[40] as *u8, &bin2, ob as *u8, &bout2) catch |e| { assert(false) }
+    assert(ain2 == bin2 && aout2 == bout2)
+    assert(max_diff(core.Format.F32, oa as *u8, ob as *u8, aout2 * 2) == 0)
+
+    // A null input is silence: a resampler fed nothing and one fed zeros agree.
+    let zeros = fbuf(32)
+    defer done(zeros, 32)
+    var x: i64 = 8
+    var y: i64 = 8
+    ra.process_pcm_frames(null, &x, oa as *u8, &y) catch |e| { assert(false) }
+    var x2: i64 = 8
+    var y2: i64 = 8
+    rb.process_pcm_frames(zeros as *u8, &x2, ob as *u8, &y2) catch |e| { assert(false) }
+    assert(x == x2 && y == y2)
+    assert(max_diff(core.Format.F32, oa as *u8, ob as *u8, y * 2) == 0)
+}
+
+// --- the resampler wrapper -------------------------------------------------------------
+
+test "resampler wrapper: ratio is in thousandths, rates as given, queries pass through" {
+    var cfg = rs.ResamplerConfig.init(core.Format.F32, 2, 44100, 48000, rs.ResampleAlgorithm.Linear)
+    assert(cfg.lpf_order == 4)
+    var r = rs.Resampler.init(&testing.alloc, &cfg) catch |e| { assert(false)
+        return }
+    defer r.free()
+    assert(r.sample_rate_in == 44100 && r.sample_rate_out == 48000)
+    assert(r.get_input_latency() == 5)
+    assert(r.get_output_latency() == 5 * 160 / 147)
+    assert(r.get_required_input_frame_count(10) == r.linear.get_required_input_frame_count(10))
+    assert(r.get_expected_output_frame_count(10) == r.linear.get_expected_output_frame_count(10))
+
+    r.set_rate_ratio(0.5) catch |e| { assert(false) }
+    assert(r.sample_rate_in == 500 && r.sample_rate_out == 1000)
+    assert(r.linear.sample_rate_in == 1 && r.linear.sample_rate_out == 2)
+    r.set_rate(48000, 44100) catch |e| { assert(false) }
+    assert(r.sample_rate_in == 48000 && r.sample_rate_out == 44100)
+    var e0 = false
+    r.set_rate_ratio(0.0004) catch |e| { e0 = e == core.AudioErr.InvalidArgs }
+    assert(e0)
+    var e1 = false
+    r.set_rate(0, 44100) catch |e| { e1 = e == core.AudioErr.InvalidArgs }
+    assert(e1)
+    assert(r.sample_rate_in == 48000)
+
+    // It resamples: 100 frames at 2:1 down give about 50.
+    var s16cfg = rs.ResamplerConfig.init(core.Format.S16, 1, 48000, 24000, rs.ResampleAlgorithm.Linear)
+    s16cfg.lpf_order = 0
+    var q = rs.Resampler.init(&testing.alloc, &s16cfg) catch |e| { assert(false)
+        return }
+    defer q.free()
+    let inp = util.aligned_alloc(&testing.alloc, 256, 32) as *i16
+    let out = util.aligned_alloc(&testing.alloc, 256, 32) as *i16
+    defer util.aligned_free(&testing.alloc, inp as *u8, 256, 32)
+    defer util.aligned_free(&testing.alloc, out as *u8, 256, 32)
+    loop i in 0..100 { inp[i] = (i * 100) as i16 }
+    var cin: i64 = 100
+    var cout: i64 = 64
+    q.process_pcm_frames(inp as *u8, &cin, out as *u8, &cout) catch |e| { assert(false) }
+    assert(cin == 100 && cout == 50)
+    // Interpolating at 2 input frames per output: out[k] is x[2k - 1] (the first output
+    // sees the zeroed history), exactly, since the fraction is 0.
+    assert(out[1] == 100 && out[10] == 1900)
+}
+
+// --- the data converter -------------------------------------------------------------------
+
+fn exec_id(p: dc.ExecutionPath) -> i64 {
+    return match p {
+        dc.ExecutionPath.Passthrough => 0,
+        dc.ExecutionPath.FormatOnly => 1,
+        dc.ExecutionPath.ChannelsOnly => 2,
+        dc.ExecutionPath.ResampleOnly => 3,
+        dc.ExecutionPath.ResampleFirst => 4,
+        dc.ExecutionPath.ChannelsFirst => 5,
+    }
+}
+
+test "data converter end to end matches the reference" {
+    var arena = mem.Arena.pages(1 << 22)
+    defer arena.destroy()
+    let d = load("resample_conv.bin", &arena)
+    var off: i64 = 0
+    var cases: i64 = 0
+    loop off < d.len {
+        let fi = fmt_of(rd(d, off))
+        let fo = fmt_of(rd(d, off + 4))
+        let ci = rd(d, off + 8)
+        let co = rd(d, off + 12)
+        let rin = rd(d, off + 16)
+        let rout = rd(d, off + 20)
+        let n_in = rd(d, off + 24)
+        let n_out = rd(d, off + 28)
+        let chunk_in = rd(d, off + 32)
+        let chunk_out = rd(d, off + 36)
+        let order = rd(d, off + 40)
+        let want_exec = rd(d, off + 44)
+        let want_resampler = rd(d, off + 48) != 0
+        off += 64
+        let inp = at(d, off)
+        off += n_in * core.bytes_per_frame(fi, ci)
+        let want = at(d, off)
+        off += n_out * core.bytes_per_frame(fo, co)
+
+        var cfg = dc.DataConverterConfig.init(fi, fo, ci, co, rin, rout)
+        cfg.resampling_lpf_order = order
+        var conv = dc.DataConverter.init(&testing.alloc, &cfg) catch |e| { assert(false)
+            return }
+        assert(exec_id(conv.execution_path) == want_exec)
+        assert(conv.has_resampler == want_resampler)
+        assert(conv.is_passthrough == (want_exec == 0))
+        assert(conv.get_expected_output_frame_count(n_in) == n_out)
+
+        let got = util.aligned_alloc(&testing.alloc, (n_out + chunk_out + 8) * core.bytes_per_frame(fo, co), 32)
+        var pos: i64 = 0
+        var produced: i64 = 0
+        var calls: i64 = 0
+        loop calls < 10000 {
+            var n = n_in - pos
+            if n > chunk_in { n = chunk_in }
+            var cin = n
+            var cout = chunk_out
+            conv.process_pcm_frames(util.offset_frames(inp, pos, fi, ci), &cin, util.offset_frames(got, produced, fo, co), &cout) catch |e| { assert(false) }
+            pos += cin
+            produced += cout
+            calls += 1
+            if cin == 0 && cout == 0 { break }
+        }
+        assert(pos == n_in)
+        assert(produced == n_out)
+        let m = max_diff(fo, got, want, n_out * co)
+        if fo == core.Format.F32 {
+            assert(m <= 10)
+        } else if fo == core.Format.S24 || fo == core.Format.S32 {
+            assert(m == 0)
+        } else {
+            assert(m <= 1)
+        }
+        util.aligned_free(&testing.alloc, got, (n_out + chunk_out + 8) * core.bytes_per_frame(fo, co), 32)
+        conv.free()
+        cases += 1
+    }
+    assert(cases == 11)
+}
+
+fn dc_init_invalid(cfg: *dc.DataConverterConfig) -> bool {
+    let _ = dc.DataConverter.init(&testing.alloc, cfg) catch |e| { return e == core.AudioErr.InvalidArgs }
+    return false
+}
+
+test "data converter: passthrough, dynamic rates, queries, channel maps" {
+    // Same everything: a pass-through, with no resampler and no latency.
+    var cfg = dc.DataConverterConfig.init(core.Format.F32, core.Format.F32, 2, 2, 44100, 44100)
+    var p = dc.DataConverter.init(&testing.alloc, &cfg) catch |e| { assert(false)
+        return }
+    defer p.free()
+    assert(p.is_passthrough && !p.has_resampler && !p.has_channel_converter)
+    assert(p.get_input_latency() == 0 && p.get_output_latency() == 0)
+    assert(p.get_required_input_frame_count(17) == 17 && p.get_expected_output_frame_count(17) == 17)
+    var inp: [4]f32 = [0.25, -0.5, 0.75, 1.0]
+    var out: [4]f32 = [0.0, 0.0, 0.0, 0.0]
+    var cin: i64 = 2
+    var cout: i64 = 5
+    p.process_pcm_frames(&inp[0] as *u8, &cin, &out[0] as *u8, &cout) catch |e| { assert(false) }
+    // The smaller count wins, and both report it.
+    assert(cin == 2 && cout == 2)
+    assert(out[0] == 0.25 && out[3] == 1.0)
+    var e0 = false
+    p.set_rate(48000, 44100) catch |e| { e0 = e == core.AudioErr.InvalidOperation }
+    assert(e0)
+    var e1 = false
+    p.set_rate_ratio(1.5) catch |e| { e1 = e == core.AudioErr.InvalidOperation }
+    assert(e1)
+    // Default maps when there is no channel converter.
+    var m: [2]core.Channel = [0, 0]
+    p.get_input_channel_map(m[0..2])
+    assert(m[0] == core.CHANNEL_FRONT_LEFT && m[1] == core.CHANNEL_FRONT_RIGHT)
+
+    // Dynamic rates keep a resampler even at equal rates.
+    var dyn = dc.DataConverterConfig.init(core.Format.S16, core.Format.S16, 1, 1, 44100, 44100)
+    dyn.allow_dynamic_sample_rate = true
+    var dcv = dc.DataConverter.init(&testing.alloc, &dyn) catch |e| { assert(false)
+        return }
+    defer dcv.free()
+    assert(dcv.has_resampler && !dcv.is_passthrough)
+    assert(dcv.get_input_latency() == 2)
+    dcv.set_rate(44100, 22050) catch |e| { assert(false) }
+    assert(dcv.get_expected_output_frame_count(100) > 40 && dcv.get_expected_output_frame_count(100) < 60)
+
+    // Channel converter reports its maps; mono -> 5.1 takes the mono-in path.
+    var wide = dc.DataConverterConfig.init(core.Format.F32, core.Format.F32, 1, 6, 48000, 48000)
+    var w = dc.DataConverter.init(&testing.alloc, &wide) catch |e| { assert(false)
+        return }
+    defer w.free()
+    assert(w.has_channel_converter && !w.has_resampler)
+    assert(exec_id(w.execution_path) == 2)
+    var mo: [6]core.Channel = [0, 0, 0, 0, 0, 0]
+    w.get_output_channel_map(mo[0..6])
+    assert(mo[3] == core.CHANNEL_LFE)
+    w.get_input_channel_map(mo[0..6])
+    assert(mo[0] == core.CHANNEL_MONO)
+
+    // Bad configs.
+    var zero = dc.DataConverterConfig.init(core.Format.F32, core.Format.F32, 0, 2, 44100, 44100)
+    assert(dc_init_invalid(&zero))
+}
+
+test "data converter: the middle format follows miniaudio's rule" {
+    // Output s16 or f32 wins, else input s16 or f32, else f32: only visible in the
+    // resampler and channel converter formats.
+    var a = dc.DataConverterConfig.init(core.Format.U8, core.Format.S24, 1, 2, 22050, 44100)
+    var ca = dc.DataConverter.init(&testing.alloc, &a) catch |e| { assert(false)
+        return }
+    defer ca.free()
+    assert(ca.channel_converter.format == core.Format.F32)
+    assert(ca.resampler_of().format == core.Format.F32)
+    assert(ca.has_pre_format_conversion && ca.has_post_format_conversion)
+    var b = dc.DataConverterConfig.init(core.Format.S16, core.Format.U8, 1, 2, 22050, 44100)
+    var cb = dc.DataConverter.init(&testing.alloc, &b) catch |e| { assert(false)
+        return }
+    defer cb.free()
+    assert(cb.resampler_of().format == core.Format.S16)
+    assert(!cb.has_pre_format_conversion && cb.has_post_format_conversion)
+    assert(exec_id(cb.execution_path) == 4)
+    var c = dc.DataConverterConfig.init(core.Format.S16, core.Format.F32, 6, 2, 48000, 48000)
+    var cc = dc.DataConverter.init(&testing.alloc, &c) catch |e| { assert(false)
+        return }
+    defer cc.free()
+    assert(cc.channel_converter.format == core.Format.F32)
+    assert(cc.has_pre_format_conversion && !cc.has_post_format_conversion)
+    assert(exec_id(cc.execution_path) == 2)
+}
+
+test "convert_frames helper" {
+    // 441 frames of s16 stereo at 44.1k to f32 mono at 48k: 480 frames, whether asked
+    // for the count or for the data.
+    let inp = util.aligned_alloc(&testing.alloc, 441 * 4 + 64, 32) as *i16
+    let out = fbuf(600)
+    defer util.aligned_free(&testing.alloc, inp as *u8, 441 * 4 + 64, 32)
+    defer done(out, 600)
+    loop i in 0..441 {
+        inp[i * 2] = ((i % 50) * 400 - 10000) as i16
+        inp[i * 2 + 1] = (10000 - (i % 50) * 400) as i16
+    }
+    let count = dc.convert_frames(&testing.alloc, null, 0, core.Format.F32, 1, 48000, inp as *u8, 441, core.Format.S16, 2, 44100)
+    assert(count == 480)
+    let made = dc.convert_frames(&testing.alloc, out as *u8, 600, core.Format.F32, 1, 48000, inp as *u8, 441, core.Format.S16, 2, 44100)
+    assert(made == 480)
+    // The two channels are opposite, so the mono mix is silent.
+    loop i in 0..made {
+        assert(out[i] > -0.0001 && out[i] < 0.0001)
+    }
+    // Nothing in, nothing out; an invalid config converts nothing.
+    assert(dc.convert_frames(&testing.alloc, out as *u8, 600, core.Format.F32, 1, 48000, inp as *u8, 0, core.Format.S16, 2, 44100) == 0)
+    assert(dc.convert_frames(&testing.alloc, out as *u8, 600, core.Format.F32, 0, 48000, inp as *u8, 441, core.Format.S16, 2, 44100) == 0)
+}
+
+// --- reading a source through a converter -----------------------------------------------
+
+/// A `DataSource` over a block of frames, for the converter to read.
+type ArraySource = {
+    data: *u8,
+    frames: i64,
+    pos: i64,
+    fmt: core.Format,
+    chans: i64,
+    rate: i64,
+}
+
+fn ArraySource.read(self: *ArraySource, out: ?*u8, frames: i64) -> i64 ! core.AudioErr {
+    if self.pos >= self.frames { return err(core.AudioErr.AtEnd) }
+    var n = frames
+    if n > self.frames - self.pos { n = self.frames - self.pos }
+    if out != null {
+        util.copy_frames(out, util.offset_frames(self.data, self.pos, self.fmt, self.chans), n, self.fmt, self.chans)
+    }
+    self.pos += n
+    return ok(n)
+}
+
+fn ArraySource.seek(self: *ArraySource, frame: i64) -> void ! core.AudioErr {
+    if frame < 0 || frame > self.frames { return err(core.AudioErr.BadSeek) }
+    self.pos = frame
+    return ok()
+}
+
+fn ArraySource.format(self: *ArraySource) -> core.Format { return self.fmt }
+fn ArraySource.channels(self: *ArraySource) -> i64 { return self.chans }
+fn ArraySource.sample_rate(self: *ArraySource) -> i64 { return self.rate }
+fn ArraySource.cursor(self: *ArraySource) -> i64 ! core.AudioErr { return ok(self.pos) }
+fn ArraySource.length(self: *ArraySource) -> i64 ! core.AudioErr { return ok(self.frames) }
+fn ArraySource.set_looping(self: *ArraySource, looping: bool) -> void ! core.AudioErr { return ok() }
+
+test "a source read through the converter gives the converter's output" {
+    // The first case of the data converter fixture: s16 44100 stereo -> f32 48000 mono.
+    var arena = mem.Arena.pages(1 << 22)
+    defer arena.destroy()
+    let d = load("resample_conv.bin", &arena)
+    let n_in = rd(d, 24)
+    let n_out = rd(d, 28)
+    let inp = at(d, 64)
+    let want = at(d, 64 + n_in * 4)
+    assert(rd(d, 8) == 2 && rd(d, 12) == 1 && rd(d, 16) == 44100 && rd(d, 20) == 48000)
+
+    var src = ArraySource { data: inp, frames: n_in, pos: 0, fmt: core.Format.S16, chans: 2, rate: 44100 }
+    let ds: source.DataSource = &src
+    var cfg = dc.DataConverterConfig.init(core.Format.S16, core.Format.F32, 2, 1, 44100, 48000)
+    cfg.resampling_lpf_order = rd(d, 40)
+    var cs = dc.ConvertedSource.init(&testing.alloc, ds, &cfg) catch |e| { assert(false)
+        return }
+    defer cs.free()
+    let out: source.DataSource = &cs
+    assert(out.format() == core.Format.F32 && out.channels() == 1 && out.sample_rate() == 48000)
+    let l = out.length() catch |e| { assert(false)
+        return }
+    assert(l == rs.calculate_frame_count_after_resampling(48000, 44100, n_in))
+
+    let got = fbuf(n_out + 64)
+    defer done(got, n_out + 64)
+    var total: i64 = 0
+    var ended = false
+    loop !ended {
+        // Odd request sizes, to cross the converter's internal chunking.
+        let n = out.read(&got[total] as *u8, 37) catch |e| {
+            assert(e == core.AudioErr.AtEnd)
+            ended = true
+            0
+        }
+        total += n
+        assert(total <= n_out)
+    }
+    assert(total == n_out)
+    assert(max_diff(core.Format.F32, got as *u8, want, n_out) <= 10)
+    let cur = out.cursor() catch |e| { assert(false)
+        return }
+    assert(cur == n_out)
+
+    // Seeking to the start and reading again gives the same frames.
+    out.seek(0) catch |e| { assert(false) }
+    let got2 = fbuf(200)
+    defer done(got2, 200)
+    let n2 = out.read(got2 as *u8, 150) catch |e| { assert(false)
+        return }
+    assert(n2 == 150)
+    assert(max_diff(core.Format.F32, got2 as *u8, want, 150) <= 10)
+
+}
+
+test "a converted source skips with a null output, keeping the resampler in step" {
+    // Down-sampling filters the input, so skipping output frames leaves the same state as
+    // reading them (up-sampling filters the output, which a skip does not produce).
+    let data = fbuf(2 * 400)
+    defer done(data, 2 * 400)
+    loop i in 0..800 { data[i] = ((i * 7 % 23) as f32) * 0.08 - 0.9 }
+    var outs: [2]i64 = [0, 0]
+    let a = fbuf(2 * 120)
+    let b = fbuf(2 * 120)
+    defer done(a, 2 * 120)
+    defer done(b, 2 * 120)
+    loop pass in 0..2 {
+        var src = ArraySource { data: data as *u8, frames: 400, pos: 0, fmt: core.Format.F32, chans: 2, rate: 48000 }
+        let ds: source.DataSource = &src
+        var cfg = dc.DataConverterConfig.init(core.Format.F32, core.Format.F32, 2, 2, 48000, 24000)
+        var cs = dc.ConvertedSource.init(&testing.alloc, ds, &cfg) catch |e| { assert(false)
+            return }
+        let out: source.DataSource = &cs
+        if pass == 0 {
+            // Read 40 and keep the next 50.
+            let n = out.read(a as *u8, 40) catch |e| { assert(false)
+                return }
+            assert(n == 40)
+            let m = out.read(a as *u8, 50) catch |e| { assert(false)
+                return }
+            assert(m == 50)
+        } else {
+            let n = out.read(null, 40) catch |e| { assert(false)
+                return }
+            assert(n == 40)
+            let m = out.read(b as *u8, 50) catch |e| { assert(false)
+                return }
+            assert(m == 50)
+        }
+        cs.free()
+    }
+    assert(max_diff(core.Format.F32, a as *u8, b as *u8, 100) == 0)
+}
+
+/// A `catch` handler that returns ends the enclosing function, so error cases are
+/// checked in helpers like this one and asserted by the test.
+fn read_hits_end(out: source.DataSource, buf: *f32) -> bool {
+    let _ = out.read(buf as *u8, 5) catch |e| { return e == core.AudioErr.AtEnd }
+    return false
+}
+
+test "a pass-through converted source reads the source directly" {
+    let data = fbuf(40)
+    defer done(data, 40)
+    loop i in 0..40 { data[i] = (i as f32) * 0.01 }
+    var src = ArraySource { data: data as *u8, frames: 20, pos: 0, fmt: core.Format.F32, chans: 2, rate: 44100 }
+    let ds: source.DataSource = &src
+    var cfg = dc.DataConverterConfig.init(core.Format.F32, core.Format.F32, 2, 2, 44100, 44100)
+    var cs = dc.ConvertedSource.init(&testing.alloc, ds, &cfg) catch |e| { assert(false)
+        return }
+    defer cs.free()
+    assert(cs.conv.is_passthrough)
+    let out: source.DataSource = &cs
+    let buf = fbuf(40)
+    defer done(buf, 40)
+    let n = out.read(buf as *u8, 30) catch |e| { assert(false)
+        return }
+    assert(n == 20)
+    assert(buf[39] > 0.389 && buf[39] < 0.391)
+    assert(read_hits_end(out, buf))
+}

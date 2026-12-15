@@ -1,0 +1,344 @@
+// examples/self_generic_compiler.str — Self-Hosting Milestone XXVI:
+// Pure-Strata Stage-2 Generic Monomorphizing PE32+ Compiler!
+//   - Represents generic function templates (`add[T]`, `mul[T]`)
+//   - Specializes concrete machine code per `(op, type_kind)` on demand
+//     with deduplication cache (4 call sites -> 3 unique specializations)
+//   - Emits distinct x86_64 codegen for `u8` (8-bit wrapping), `i32`, and `i64`
+//   - Links into a standalone 1,536-byte Windows PE32+ `.exe` and runs it live (exit 90)!
+
+use std.bin
+use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.mem
+use std.path
+use std.proc
+use std.vec
+
+let OP_ADD: i64 = 1
+let OP_MUL: i64 = 2
+
+let TY_U8: i64 = 1
+let TY_I32: i64 = 2
+let TY_I64: i64 = 3
+
+type MonoEntry = {
+    op: i64,
+    ty: i64,
+    code_off: i64,
+}
+
+type CallSite = {
+    op: i64,
+    ty: i64,
+    a: i64,
+    b: i64,
+}
+
+fn emit_call_rel(w: *bin.Writer, target_off: i64) {
+    w.write_u8(0xe8)
+    let next_off = w.len() + 4
+    w.write_u32_le(((target_off - next_off) as i32) as u32)
+}
+
+fn monomorphize(table: *vec.Vec[MonoEntry], w: *bin.Writer, op: i64, ty: i64) -> i64 {
+    // Check specialization cache first
+    var i: i64 = 0
+    loop i < table.len {
+        let e = table.ptr[i]
+        if e.op == op && e.ty == ty {
+            return e.code_off
+        }
+        i += 1
+    }
+
+    // Emit concrete x86_64 specialization for `(op, ty)`
+    let off = w.len()
+    if ty == TY_I64 {
+        // mov rax, rcx
+        w.write_u8(0x48)
+        w.write_u8(0x89)
+        w.write_u8(0xc8)
+        if op == OP_ADD {
+            // add rax, rdx
+            w.write_u8(0x48)
+            w.write_u8(0x01)
+            w.write_u8(0xd0)
+        } else {
+            // imul rax, rdx
+            w.write_u8(0x48)
+            w.write_u8(0x0f)
+            w.write_u8(0xaf)
+            w.write_u8(0xc2)
+        }
+        w.write_u8(0xc3) // ret
+    } else if ty == TY_U8 {
+        // mov eax, ecx
+        w.write_u8(0x89)
+        w.write_u8(0xc8)
+        if op == OP_ADD {
+            // add eax, edx
+            w.write_u8(0x01)
+            w.write_u8(0xd0)
+        } else {
+            // imul eax, edx
+            w.write_u8(0x0f)
+            w.write_u8(0xaf)
+            w.write_u8(0xc2)
+        }
+        // movzx eax, al (8-bit wrapping truncation)
+        w.write_u8(0x0f)
+        w.write_u8(0xb6)
+        w.write_u8(0xc0)
+        w.write_u8(0xc3) // ret
+    } else {
+        // TY_I32: mov eax, ecx; add/imul eax, edx; ret
+        w.write_u8(0x89)
+        w.write_u8(0xc8)
+        if op == OP_ADD {
+            w.write_u8(0x01)
+            w.write_u8(0xd0)
+        } else {
+            w.write_u8(0x0f)
+            w.write_u8(0xaf)
+            w.write_u8(0xc2)
+        }
+        w.write_u8(0xc3) // ret
+    }
+
+    table.push(MonoEntry { op: op, ty: ty, code_off: off })
+    return off
+}
+
+fn compile_generic_program() -> (vec.Vec[u8], i64, i64, i64) {
+    var w = bin.Writer.new(&mem.heap, 256)
+    var mono = vec.Vec.new[MonoEntry](&mem.heap)
+    defer mono.free()
+
+    // 4 generic call sites across 3 concrete specializations:
+    //   add[u8](250, 20)  = 14  (wrapping 8-bit)
+    //   add[u8](10, 5)    = 15  (reuses cached add[u8]!)
+    //   mul[i64](6, 7)    = 42  (64-bit)
+    //   add[i32](10, 9)   = 19  (32-bit)
+    //   Total = 14 + 15 + 42 + 19 = 90
+    var calls: [4]CallSite = [
+        CallSite { op: OP_ADD, ty: TY_U8, a: 250, b: 20 },
+        CallSite { op: OP_ADD, ty: TY_U8, a: 10, b: 5 },
+        CallSite { op: OP_MUL, ty: TY_I64, a: 6, b: 7 },
+        CallSite { op: OP_ADD, ty: TY_I32, a: 10, b: 9 },
+    ]
+
+    var targets: [4]i64 = [0; 4]
+    var ci: i64 = 0
+    loop ci < 4 {
+        targets[ci] = monomorphize(&mono, &w, calls[ci].op, calls[ci].ty)
+        ci += 1
+    }
+
+    // Emit `main()` calling each monomorphized specialization and summing results
+    let main_off = w.len()
+    w.write_u8(0x55) // push rbp
+    w.write_u8(0x48)
+    w.write_u8(0x89)
+    w.write_u8(0xe5) // mov rbp, rsp
+    w.write_u8(0x53) // push rbx
+    w.write_u8(0x48)
+    w.write_u8(0x83)
+    w.write_u8(0xec)
+    w.write_u8(40) // sub rsp, 40
+    w.write_u8(0x31)
+    w.write_u8(0xdb) // xor ebx, ebx
+
+    var j: i64 = 0
+    loop j < 4 {
+        // mov ecx, a
+        w.write_u8(0xb9)
+        w.write_u32_le(calls[j].a as u32)
+        // mov edx, b
+        w.write_u8(0xba)
+        w.write_u32_le(calls[j].b as u32)
+        // call specialized target
+        emit_call_rel(&w, targets[j])
+        // add rbx, rax
+        w.write_u8(0x48)
+        w.write_u8(0x01)
+        w.write_u8(0xc3)
+        j += 1
+    }
+
+    // mov rax, rbx; add rsp, 40; pop rbx; pop rbp; ret
+    w.write_u8(0x48)
+    w.write_u8(0x89)
+    w.write_u8(0xd8)
+    w.write_u8(0x48)
+    w.write_u8(0x83)
+    w.write_u8(0xc4)
+    w.write_u8(40)
+    w.write_u8(0x5b)
+    w.write_u8(0x5d)
+    w.write_u8(0xc3)
+
+    let spec_count = mono.len
+    return (w.buf, main_off, spec_count, 4)
+}
+
+fn build_pe64(user_code: []u8, main_off: i64) -> vec.Vec[u8] {
+    var text = bin.Writer.new(&mem.heap, 512)
+    defer text.free()
+    text.write_u8(0x48)
+    text.write_u8(0x83)
+    text.write_u8(0xec)
+    text.write_u8(40)
+    let stub_len: i64 = 18
+    text.write_u8(0xe8)
+    text.write_u32_le((((stub_len + main_off) - 9) as i32) as u32)
+    text.write_u8(0x89)
+    text.write_u8(0xc1)
+    text.write_u8(0xff)
+    text.write_u8(0x15)
+    text.write_u32_le((0x2038 - 0x1011) as u32)
+    text.write_u8(0xcc)
+    text.write_bytes(user_code)
+
+    var w = bin.Writer.new(&mem.heap, 2048)
+    w.write_u16_le(0x5A4D)
+    var p: i64 = 2
+    loop p < 60 { w.write_u8(0) p += 1 }
+    w.write_u32_le(64)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x0022)
+
+    w.write_u16_le(0x020B)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x0000000140000000)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u16_le(3)
+    w.write_u16_le(0x8160)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+    var dd: i64 = 0
+    loop dd < 16 {
+        if dd == 1 {
+            w.write_u32_le(0x2000)
+            w.write_u32_le(40)
+        } else if dd == 12 {
+            w.write_u32_le(0x2038)
+            w.write_u32_le(16)
+        } else {
+            w.write_u32_le(0)
+            w.write_u32_le(0)
+        }
+        dd += 1
+    }
+
+    w.write_str(".text")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(text.len() as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x60000020)
+
+    w.write_str(".rdata")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(128)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(512)
+    w.write_u32_le(1024)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x40000040)
+
+    loop w.len() < 512 { w.write_u8(0) }
+    w.write_bytes(text.bytes())
+    loop w.len() < 1024 { w.write_u8(0) }
+
+    w.write_u32_le(0x2028)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x2060)
+    w.write_u32_le(0x2038)
+    var z: i64 = 0
+    loop z < 20 { w.write_u8(0) z += 1 }
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+    loop w.len() < 1024 + 0x60 { w.write_u8(0) }
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    loop w.len() < 1536 { w.write_u8(0) }
+    return w.buf
+}
+
+up fn main() -> i64 {
+    var (user_code, main_off, specs, call_count) = compile_generic_program()
+    defer user_code.free()
+    assert(specs == 3 && call_count == 4)
+
+    var exe_bytes = build_pe64(user_code.slice(), main_off)
+    defer exe_bytes.free()
+
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let td = fs.temp_dir(&arena) catch { return 1 }
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+    sb.push_str("strata_m186_")
+    sb.push_i64(env.pid() as i64)
+    sb.push_str(".exe")
+    let out_exe = path.join(td, sb.as_str(), &arena)
+    defer fs.delete_file(out_exe)
+
+    let _ = fs.write_file(out_exe, exe_bytes.ptr[0..exe_bytes.len]) catch { return 2 }
+    let exit_code = proc.run(out_exe) catch { return 3 }
+    assert(exit_code == 90)
+
+    io.print("Stage-2 Generic Compiler: specs=")
+    io.print_i64(specs)
+    io.print(", calls=")
+    io.print_i64(call_count)
+    io.print(", exit=")
+    io.println_i64(exit_code)
+    return 0
+}

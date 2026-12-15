@@ -1,0 +1,199 @@
+//! Native Windows Console & ANSI/VT100 TUI helpers built on kernel32.dll.
+
+use std.io
+use std.mem
+
+extern "kernel32.dll" fn GetStdHandle(n_std_handle: i32) -> ?*u8
+extern "kernel32.dll" fn SetConsoleTextAttribute(h: ?*u8, attrs: u16) -> i32
+extern "kernel32.dll" fn SetConsoleCursorPosition(h: ?*u8, coord_packed: u32) -> i32
+extern "kernel32.dll" fn GetConsoleScreenBufferInfo(h: ?*u8, info: ?*u8) -> i32
+extern "kernel32.dll" fn GetConsoleMode(h: ?*u8, mode: ?*u32) -> i32
+extern "kernel32.dll" fn SetConsoleMode(h: ?*u8, mode: u32) -> i32
+extern "kernel32.dll" fn SetConsoleTitleW(title: ?*u16) -> i32
+
+let STD_OUTPUT_HANDLE: i32 = -11
+let ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004
+
+// Exact 22-byte Windows CONSOLE_SCREEN_BUFFER_INFO layout
+type ConsoleScreenBufferInfo = packed {
+    size_x: i16,
+    size_y: i16,
+    cursor_x: i16,
+    cursor_y: i16,
+    attrs: u16,
+    win_left: i16,
+    win_top: i16,
+    win_right: i16,
+    win_bottom: i16,
+    max_x: i16,
+    max_y: i16,
+}
+
+up type Color =
+    | Reset
+    | Red
+    | Green
+    | Yellow
+    | Blue
+    | Cyan
+    | White
+
+up type Size = {
+    cols: i64,
+    rows: i64,
+}
+
+up fn is_tty() -> bool {
+    let h = GetStdHandle(STD_OUTPUT_HANDLE)
+    var mode: u32 = 0
+    return GetConsoleMode(h, &mode) != 0
+}
+
+up fn enable_vt_mode() -> bool {
+    let h = GetStdHandle(STD_OUTPUT_HANDLE)
+    var mode: u32 = 0
+    if GetConsoleMode(h, &mode) == 0 {
+        return false
+    }
+    mode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    return SetConsoleMode(h, mode) != 0
+}
+
+up fn set_color(c: Color) -> bool {
+    let h = GetStdHandle(STD_OUTPUT_HANDLE)
+    let attr: u16 = match c {
+        Color.Reset => 7
+        Color.Red => 12
+        Color.Green => 10
+        Color.Yellow => 14
+        Color.Blue => 9
+        Color.Cyan => 11
+        Color.White => 15
+    }
+    return SetConsoleTextAttribute(h, attr) != 0
+}
+
+up fn reset_color() {
+    set_color(Color.Reset)
+}
+
+up fn move_cursor(x: i16, y: i16) -> bool {
+    let h = GetStdHandle(STD_OUTPUT_HANDLE)
+    let packed = ((x as u32) & 0xFFFF) | (((y as u32) & 0xFFFF) << 16)
+    return SetConsoleCursorPosition(h, packed) != 0
+}
+
+up fn set_title(title: str) -> bool {
+    // The title as NUL-terminated UTF-16: a `str` carries no terminator, and is UTF-8.
+    let ctitle = mem.wide_temp(title)
+    if ctitle == null {
+        return false
+    }
+    defer mem.free_temp(ctitle as ?*u8)
+    return SetConsoleTitleW(ctitle) != 0
+}
+
+up fn screen_size() -> Size {
+    let h = GetStdHandle(STD_OUTPUT_HANDLE)
+    var info = ConsoleScreenBufferInfo {
+        size_x: 80,
+        size_y: 25,
+        cursor_x: 0,
+        cursor_y: 0,
+        attrs: 7,
+        win_left: 0,
+        win_top: 0,
+        win_right: 79,
+        win_bottom: 24,
+        max_x: 80,
+        max_y: 25,
+    }
+    if GetConsoleScreenBufferInfo(h, (&info) as *u8) == 0 {
+        return Size { cols: 80, rows: 25 }
+    }
+    let cols = ((info.win_right - info.win_left) + 1) as i64
+    let rows = ((info.win_bottom - info.win_top) + 1) as i64
+    return Size { cols: cols, rows: rows }
+}
+
+up fn ansi_code(c: Color) -> str {
+    return match c {
+        Color.Reset => "\x1b[0m"
+        Color.Red => "\x1b[31m"
+        Color.Green => "\x1b[32m"
+        Color.Yellow => "\x1b[33m"
+        Color.Blue => "\x1b[34m"
+        Color.Cyan => "\x1b[36m"
+        Color.White => "\x1b[37m"
+    }
+}
+
+up fn print_colored(c: Color, text: str) {
+    set_color(c)
+    io.print(text)
+    reset_color()
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "term console and ansi" {
+    // Run by `strata test`, the output is a pipe: not a console, with the width a pipe is given.
+    let sz = screen_size()
+    assert(sz.cols == 80 && !is_tty())
+    // Written to the console, which is not compared.
+    print_colored(Color.Green, "OK")
+    assert(same_text(ansi_code(Color.Cyan), "\x1b[36m"))
+}

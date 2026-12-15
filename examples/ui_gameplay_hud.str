@@ -1,0 +1,172 @@
+//! Stage 10: Standalone Downstream Gameplay HUD, Prompts, Subtitles & Localization Fixture.
+//!
+//! Imports ONLY public kit APIs. Exercises:
+//! - Objective HUD + changing progress + prewarmed numeric timer (0 extra dirty bytes)
+//! - Edge-clamped waypoint marker + inline key icon prompt (`layout_inline_runs`)
+//! - Queued toast + cluster-safe dialogue reveal (`DialogueReveal`: pause, skip, 1 shape)
+//! - Runtime localization (`kit.ui.l10n`: pluralization, XML-safe escaping, pseudo-localized
+//!   expanded strings, combining marks & mixed RTL)
+//! - Runtime text-scale change (1.0x -> 1.4x) at fractional 125% DPI, saving both PNGs.
+use kit.text.atlas
+use kit.text.font
+use kit.text.game
+use kit.text.label
+use kit.ui.controls_rt as crt
+use kit.ui.draw
+use kit.ui.l10n
+use kit.ui.layout as lo
+use kit.ui.replay
+use kit.ui.runtime
+use kit.ui.template
+use kit.vector.cache
+use kit.vector.fixtures
+use kit.vector.path
+use kit.vector.raster
+use std.fmt
+use std.fs
+use std.math
+use std.mem
+use std.str as strings
+use std.vec
+
+fn resolve_hud_img(ctx: ?*u8, name: str) -> ?template.ImageRef {
+    let _ = ctx
+    if strings.eq(name, "waypoint") {
+        return template.ImageRef {
+            spec: draw.ImageSpec { id: 1 as draw.ImageId, width: 64, height: 64 },
+            src: draw.tex_rect(2, 2, 24, 24),
+        }
+    }
+    return null
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    _ = fs.mkdir_all("examples/out/game_ui_3")
+
+    // 1. Localization catalog: English + expanded pseudo-locale + XSS/tag-injection escaping test
+    var cat = l10n.Catalog.new(alloc)
+    defer cat.free()
+    cat.add("en", "obj_valves", "Seal {0} cooling valve", "Seal {0} cooling valves")
+    cat.add("pseudo", "obj_valves", "[!! Se\xCC\x81a\xCC\x81l {0} co\xCC\x81o\xCC\x81ling valve !!]", "[!! Se\xCC\x81a\xCC\x81l {0} co\xCC\x81o\xCC\x81ling valves — extended !!]")
+    var fmt_buf = vec.Vec.new[u8](alloc)
+    defer fmt_buf.free()
+    let escaped = l10n.format_safe_1(cat.lookup("obj_valves", 1), "<3>", &fmt_buf)
+    assert(strings.eq(escaped, "Seal &lt;3&gt; cooling valve"))
+    cat.set_locale("pseudo")
+    let pseudo_str = l10n.format_safe_1(cat.lookup("obj_valves", 3), "3", &fmt_buf)
+    assert(pseudo_str.len > 40)
+
+    // 2. Vector icon sprite sheet
+    var rast = raster.Rasterizer.new(alloc)
+    defer rast.free()
+    var ic = cache.IconCache.new(alloc, 262144)
+    defer ic.free()
+    var sheet_opt = cache.SpriteSheet.new(alloc, 64, 64, 2)
+    assert(sheet_opt != null)
+    var sheet = sheet_opt
+    defer sheet.free()
+    var vp = path.Path.new(alloc)
+    defer vp.free()
+    let def = fixtures.build_fixture(1, &vp) // hollow diamond waypoint
+    let key = cache.IconKey { geom_id: 1, geom_rev: 1, style_hash: 1, width_px: 24, height_px: 24, scale_q: 100 }
+    let ent = ic.get_or_rasterize(&rast, key, &vp, fixtures.VIEWBOX, def.fill, def.rule, def.stroke, def.stroke_style)
+    assert(ent != null && sheet.pack_mask(&ent.mask) != null)
+    var imgs = replay.ImageTable.new(alloc)
+    defer imgs.free()
+    imgs.bind(1 as draw.ImageId, &sheet.surface)
+
+    // 3. Host text context, atlas, prewarmed timer & cluster-safe dialogue reveal
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(512, 512, 2))
+    var mirror = replay.AtlasMirror.new(alloc)
+    defer mirror.free()
+    var dl = draw.DrawList.new(alloc)
+    defer dl.free()
+
+    let timer_st = label.Style { font: font.Spec { family: "Consolas", size: 15.0 }, scale: 1.25 }
+    assert(pages.begin_frame())
+    assert(game.prewarm_chars(&lctx, &pages, timer_st, "0123456789:.", alloc) >= 12)
+    _ = mirror.sync(&pages, true)
+    pages.end_frame()
+
+    var dlg = game.DialogueReveal.new(alloc)
+    defer dlg.free()
+    dlg.set_style(label.Style { font: font.Spec { family: "Segoe UI", size: 14.0 }, scale: 1.25, wrap: true })
+    dlg.set_text("Bay 04 pressure critical — Cafe\xCC\x81 deck sealed.", 25.0)
+    _ = dlg.advance(0.6) // partial cluster-safe reveal
+
+    // Inline icon + prompt layout
+    let inline_items = [
+        game.InlineItem { kind: game.InlineKind.Text, text: "Press ", width: 42.0, height: 18.0, baseline: 14.0 },
+        game.InlineItem { kind: game.InlineKind.Icon, icon_id: 1, width: 20.0, height: 20.0, baseline: 16.0, allow_break_before: false },
+        game.InlineItem { kind: game.InlineKind.Text, text: " [R] Override Bulkhead", width: 150.0, height: 18.0, baseline: 14.0 },
+    ]
+    var ilay = game.InlineLayout.new(alloc)
+    defer ilay.free()
+    game.layout_inline_runs(inline_items[0..3], 320.0, 4.0, &ilay)
+    assert(ilay.line_count == 1 && ilay.placements.len == 3)
+
+    // 4. Authored HUD screen at 125% fractional DPI (normal text scale vs 1.4x enlarged text scale)
+    let hud_xml = "<Panel class=\"hud\"><Row class=\"r\"><Icon source=\"waypoint\"/><Label class=\"eyebrow\" text=\"OBJECTIVE\"/></Row><Label class=\"body\" text=\"{obj.text}\"/><Panel class=\"track\"><Progress class=\"fill\" value=\"{obj.prog}\"/></Panel></Panel>"
+    let hud_css = ".hud { display: flex; flex-direction: column; width: 320px; padding: 14px; gap: 8px; background: #161e2ad8; } .r { display: flex; flex-direction: row; gap: 8px; align-items: center; } .eyebrow { color: #ffc258; font-size: 13px; font-weight: 700; } .body { color: #e6edf3; font-size: 14px; } .track { width: 280px; height: 8px; background: #2b384c; } .fill { width: 280px; height: 8px; color: #56d4ff; }"
+    var data = template.DataStore.new(alloc)
+    defer data.free()
+    data.set_str("obj.text", "Seal 3 cooling valves")
+    data.set_num("obj.prog", 0.65)
+
+    var sess = runtime.Session.new(alloc, 100)
+    defer sess.free()
+    sess.load(hud_xml, hud_css, template.HostResolver { resolve_image: resolve_hud_img }, &data) catch { return 1 }
+    sess.set_viewport(640, 360, 1.25, lo.edges_all(16.0))
+
+    // Render normal HUD + dialogue subtitle at 125% DPI
+    assert(sess.prepare_layout(&lctx))
+    assert(pages.begin_frame())
+    assert(dl.begin(640, 360, 1.25))
+    dl.push_solid_px(draw.px_rect(0, 0, 640, 360), draw.color(0x0E141D, 255))
+    sess.paint(&lctx, &pages, &dl)
+    let full_c = atlas.Rect { right: 640, bottom: 360 }
+    if dlg.prepare(&lctx, &pages, label.Constraints { max_width: 480 }, 40, 290, full_c, 0xE6EDF3, 255) {
+        dl.push_solid_px(draw.px_rect(30, 282, 540, 336), draw.color(0x101620, 220))
+        dl.push_text_quads_px(0, 0, dlg.quads())
+    }
+    _ = mirror.sync(&pages, true)
+    var s1 = raster.Surface.new(alloc)
+    defer s1.free()
+    assert(s1.resize(640, 360, 640 * 4))
+    replay.replay(&dl, &imgs, &mirror, &s1)
+    pages.end_frame()
+    assert(replay.save_png(&s1, "examples/out/game_ui_3/hud_normal.png", alloc))
+
+    // Switch to enlarged text scale (1.4x) + pseudo-localized long string + full dialogue reveal
+    sess.set_text_scale(1.4)
+    data.set_str("obj.text", pseudo_str)
+    sess.sync_data(&data)
+    dlg.skip_to_end()
+    assert(sess.prepare_layout(&lctx))
+    assert(pages.begin_frame())
+    assert(dl.begin(640, 360, 1.25))
+    dl.push_solid_px(draw.px_rect(0, 0, 640, 360), draw.color(0x0E141D, 255))
+    sess.paint(&lctx, &pages, &dl)
+    if dlg.prepare(&lctx, &pages, label.Constraints { max_width: 480 }, 40, 290, full_c, 0xFFC258, 255) {
+        dl.push_solid_px(draw.px_rect(30, 282, 540, 336), draw.color(0x101620, 220))
+        dl.push_text_quads_px(0, 0, dlg.quads())
+    }
+    _ = mirror.sync(&pages, true)
+    var s2 = raster.Surface.new(alloc)
+    defer s2.free()
+    assert(s2.resize(640, 360, 640 * 4))
+    replay.replay(&dl, &imgs, &mirror, &s2)
+    pages.end_frame()
+    assert(replay.save_png(&s2, "examples/out/game_ui_3/hud_large_text.png", alloc))
+    assert(dlg.lbl.shape_count == 1)
+
+    fmt.println("Stage 10 Gameplay HUD & Localization OK: dialogue_shapes={}, diff_px={}, saved hud_normal.png & hud_large_text.png",
+        dlg.lbl.shape_count, replay.diff_pixels(&s1, &s2, 4))
+    return 0
+}

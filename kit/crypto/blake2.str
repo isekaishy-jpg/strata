@@ -1,0 +1,307 @@
+//! BLAKE2b-512 and BLAKE2b-256 (RFC 7693), unkeyed and keyed.
+
+use std.bits
+use std.mem
+use std.str
+test use kit.crypto.ct
+
+fn rotr64(x: u64, n: u64) -> u64 {
+    return bits.rotr(x, n)
+}
+
+fn read_u64_le(p: *u8) -> u64 {
+    let lo = (p[0] as u64) | ((p[1] as u64) << 8) | ((p[2] as u64) << 16) | ((p[3] as u64) << 24)
+    let hi = (p[4] as u64) | ((p[5] as u64) << 8) | ((p[6] as u64) << 16) | ((p[7] as u64) << 24)
+    return lo | (hi << 32)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 7693 BLAKE2b-512 & BLAKE2b-256 (unkeyed & keyed MAC)
+// ---------------------------------------------------------------------------
+
+up type Blake2b256Digest = {
+    bytes: [32]u8,
+}
+
+up type Blake2b512Digest = {
+    bytes: [64]u8,
+}
+
+fn blake2b_g(v: *u64, a: i64, b: i64, c: i64, d: i64, x: u64, y: u64) {
+    v[a] = v[a] +% v[b] +% x
+    v[d] = rotr64(v[d] ^ v[a], 32)
+    v[c] = v[c] +% v[d]
+    v[b] = rotr64(v[b] ^ v[c], 24)
+    v[a] = v[a] +% v[b] +% y
+    v[d] = rotr64(v[d] ^ v[a], 16)
+    v[c] = v[c] +% v[d]
+    v[b] = rotr64(v[b] ^ v[c], 63)
+}
+
+// RFC 7693's initial hash words and message schedule. Module constants, so a block's compression
+// does not build them on the stack each time.
+let IV: [8]u64 = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+]
+let SIGMA: [160]u8 = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+    7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+    2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+    12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+    13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+    6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+    10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+]
+
+fn blake2b_compress(h: *u64, block: *u8, t_lo: u64, t_hi: u64, is_last: bool) {
+    var m: [16]u64 = [0; 16]
+    loop i in 0..16 { m[i] = read_u64_le(&block[i * 8]) }
+    var v: [16]u64 = [0; 16]
+    loop i in 0..8 {
+        v[i] = h[i]
+        v[i + 8] = IV[i]
+    }
+    v[12] ^= t_lo
+    v[13] ^= t_hi
+    if is_last { v[14] ^= 0xffffffffffffffff }
+    loop r in 0..12 {
+        let s = (r % 10) * 16
+        blake2b_g(&v[0], 0, 4, 8, 12, m[SIGMA[s + 0] as i64], m[SIGMA[s + 1] as i64])
+        blake2b_g(&v[0], 1, 5, 9, 13, m[SIGMA[s + 2] as i64], m[SIGMA[s + 3] as i64])
+        blake2b_g(&v[0], 2, 6, 10, 14, m[SIGMA[s + 4] as i64], m[SIGMA[s + 5] as i64])
+        blake2b_g(&v[0], 3, 7, 11, 15, m[SIGMA[s + 6] as i64], m[SIGMA[s + 7] as i64])
+        blake2b_g(&v[0], 0, 5, 10, 15, m[SIGMA[s + 8] as i64], m[SIGMA[s + 9] as i64])
+        blake2b_g(&v[0], 1, 6, 11, 12, m[SIGMA[s + 10] as i64], m[SIGMA[s + 11] as i64])
+        blake2b_g(&v[0], 2, 7, 8, 13, m[SIGMA[s + 12] as i64], m[SIGMA[s + 13] as i64])
+        blake2b_g(&v[0], 3, 4, 9, 14, m[SIGMA[s + 14] as i64], m[SIGMA[s + 15] as i64])
+    }
+    loop i in 0..8 { h[i] ^= v[i] ^ v[i + 8] }
+}
+
+fn blake2b_core(data: []u8, key: []u8, out_len: i64, out_ptr: *u8) {
+    var h = IV
+    let klen = if key.len > 64 { 64 } else { key.len }
+    h[0] ^= 0x01010000 | ((klen as u64) << 8) | (out_len as u64)
+
+    var buf: [128]u8 = [0; 128]
+    var buflen: i64 = 0
+    var t_lo: u64 = 0
+    var t_hi: u64 = 0
+    if klen > 0 {
+        mem.copy_bytes(&buf[0], key.ptr, klen)
+        buflen = 128
+    }
+    // A full buffer is compressed only once more input follows: the last block is the final one.
+    var i: i64 = 0
+    loop i < data.len {
+        if buflen == 128 {
+            t_lo +%= 128
+            if t_lo < 128 { t_hi += 1 }
+            blake2b_compress(&h[0], &buf[0], t_lo, t_hi, false)
+            buflen = 0
+        }
+        var take = 128 - buflen
+        if take > data.len - i { take = data.len - i }
+        mem.copy_bytes(&buf[buflen], &data[i], take)
+        buflen += take
+        i += take
+    }
+    loop z in buflen..128 { buf[z] = 0 }
+    t_lo +%= buflen as u64
+    if t_lo < (buflen as u64) { t_hi += 1 }
+    blake2b_compress(&h[0], &buf[0], t_lo, t_hi, true)
+
+    loop o in 0..out_len {
+        let word = h[o / 8]
+        out_ptr[o] = ((word >> (((o % 8) * 8) as u64)) & 0xff) as u8
+    }
+}
+
+/// BLAKE2b takes a key of at most 64 bytes. A longer one is hashed to 64 bytes first, as
+/// HMAC does with a key longer than its block, so that two different keys never share a tag
+/// (cutting it short would make every key that agrees in its first 64 bytes the same key).
+fn blake2b_key(key: []u8) -> Blake2b512Digest {
+    var d = Blake2b512Digest { bytes: [0; 64] }
+    blake2b_core(key, key.ptr[0..0], 64, &d.bytes[0])
+    return d
+}
+
+up fn blake2b_512_keyed(data: []u8, key: []u8) -> Blake2b512Digest {
+    var d = Blake2b512Digest { bytes: [0; 64] }
+    if key.len > 64 {
+        var k = blake2b_key(key)
+        blake2b_core(data, k.bytes[0..64], 64, &d.bytes[0])
+        return d
+    }
+    blake2b_core(data, key, 64, &d.bytes[0])
+    return d
+}
+
+up fn blake2b_512_bytes(data: []u8) -> Blake2b512Digest {
+    return blake2b_512_keyed(data, data.ptr[0..0])
+}
+
+up fn blake2b_512(s: str) -> Blake2b512Digest {
+    return blake2b_512_bytes(s.ptr[0..s.len])
+}
+
+up fn blake2b_512_hex(s: str, arena: mem.Allocator) -> str {
+    let d = blake2b_512(s)
+    let hex = "0123456789abcdef"
+    let out = mem.alloc_bytes(arena, 129)
+    loop i in 0..64 {
+        let b = d.bytes[i]
+        out[i * 2] = hex[((b >> 4) & 0xf) as i64]
+        out[i * 2 + 1] = hex[(b & 0xf) as i64]
+    }
+    out[128] = 0
+    return out[0..128]
+}
+
+up fn blake2b_256_keyed(data: []u8, key: []u8) -> Blake2b256Digest {
+    var d = Blake2b256Digest { bytes: [0; 32] }
+    if key.len > 64 {
+        var k = blake2b_key(key)
+        blake2b_core(data, k.bytes[0..64], 32, &d.bytes[0])
+        return d
+    }
+    blake2b_core(data, key, 32, &d.bytes[0])
+    return d
+}
+
+up fn blake2b_256_bytes(data: []u8) -> Blake2b256Digest {
+    return blake2b_256_keyed(data, data.ptr[0..0])
+}
+
+up fn blake2b_256(s: str) -> Blake2b256Digest {
+    return blake2b_256_bytes(s.ptr[0..s.len])
+}
+
+up fn blake2b_256_hex(s: str, arena: mem.Allocator) -> str {
+    let d = blake2b_256(s)
+    let hex = "0123456789abcdef"
+    let out = mem.alloc_bytes(arena, 65)
+    loop i in 0..32 {
+        let b = d.bytes[i]
+        out[i * 2] = hex[((b >> 4) & 0xf) as i64]
+        out[i * 2 + 1] = hex[(b & 0xf) as i64]
+    }
+    out[64] = 0
+    return out[0..64]
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "blake2b" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    // RFC 7693 Appendix A: BLAKE2b-512("") and BLAKE2b-512("abc")
+    assert(str.eq(
+        blake2b_512_hex("", &arena),
+        "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+    ))
+    assert(str.eq(
+        blake2b_512_hex("abc", &arena),
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+    ))
+
+    // BLAKE2b-256("") and BLAKE2b-256("abc")
+    assert(str.eq(
+        blake2b_256_hex("", &arena),
+        "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8"
+    ))
+    assert(str.eq(
+        blake2b_256_hex("abc", &arena),
+        "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+    ))
+
+    // Keyed BLAKE2b-256 MAC differs from unkeyed and from a different key
+    let msg = "The quick brown fox jumps over the lazy dog"
+    let k1 = "secret-key-1"
+    let k2 = "secret-key-2"
+    let unkeyed = blake2b_256(msg)
+    let mac1 = blake2b_256_keyed(msg.ptr[0..msg.len], k1.ptr[0..k1.len])
+    let mac2 = blake2b_256_keyed(msg.ptr[0..msg.len], k2.ptr[0..k2.len])
+    assert(mac1.bytes[0] != unkeyed.bytes[0] || mac1.bytes[1] != unkeyed.bytes[1])
+    assert(mac1.bytes[0] != mac2.bytes[0] || mac1.bytes[1] != mac2.bytes[1])
+}
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "bug103 blake2b with a long key" {
+    let k1: []u8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-secret-one"
+    let k2: []u8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-another-secret-entirely"
+    let msg: []u8 = "message"
+    let a = blake2b_512_keyed(msg, k1)
+    let b = blake2b_512_keyed(msg, k2)
+    let c = blake2b_256_keyed(msg, k1)
+    let d = blake2b_256_keyed(msg, k2)
+    if ct.eq(a.bytes[0..64], b.bytes[0..64]) {
+        outln("blake2b_512_keyed: 75-byte key and 88-byte key give the SAME tag (expected: different tags or a refusal)")
+    } else {
+        outln("blake2b_512_keyed: tags differ")
+    }
+    if ct.eq(c.bytes[0..32], d.bytes[0..32]) {
+        outln("blake2b_256_keyed: 75-byte key and 88-byte key give the SAME tag (expected: different tags or a refusal)")
+    } else {
+        outln("blake2b_256_keyed: tags differ")
+    }
+    let shown = printed()
+    assert(same_text(shown, "blake2b_512_keyed: tags differ\nblake2b_256_keyed: tags differ\n"))
+}

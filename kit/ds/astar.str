@@ -1,0 +1,261 @@
+//! A* shortest paths on a grid: 4-connected moves, the Manhattan distance as the heuristic, a
+//! binary heap of open cells. `blocked[y * width + x] != 0` marks a cell that cannot be entered.
+
+use std.vec
+use std.heap
+use std.mem
+test use std.testing
+
+up type GridPos = {
+    x: i64,
+    y: i64,
+}
+
+up type AStarErr =
+    | InvalidGrid
+    | OutOfBounds
+    | BlockedEndpoint
+    | NoPath
+
+type OpenNode = {
+    idx: i64,
+    f: i64,
+    g: i64,
+}
+
+up fn GridPos.pos(x: i64, y: i64) -> GridPos {
+    return GridPos { x: x, y: y }
+}
+
+fn abs_i64(v: i64) -> i64 {
+    if v < 0 {
+        return 0 - v
+    }
+    return v
+}
+
+up fn GridPos.manhattan(a: GridPos, b: GridPos) -> i64 {
+    return abs_i64(a.x - b.x) + abs_i64(a.y - b.y)
+}
+
+fn open_less(a: OpenNode, b: OpenNode) -> bool {
+    if a.f != b.f {
+        return a.f < b.f
+    }
+    return a.g > b.g
+}
+
+fn in_bounds(width: i64, height: i64, p: GridPos) -> bool {
+    return p.x >= 0 && p.x < width && p.y >= 0 && p.y < height
+}
+
+/// Find an optimal 4-connected shortest path from `start` to `goal` on a `width x height`
+/// grid where `blocked[y * width + x] != 0` indicates an obstacle. The path, and the search's
+/// working memory while it runs, come from `alloc`; the caller frees the path.
+up fn astar_find_path(
+    width: i64,
+    height: i64,
+    blocked: []u8,
+    start: GridPos,
+    goal: GridPos,
+    alloc: mem.Allocator,
+) -> vec.Vec[GridPos] ! AStarErr {
+    if width <= 0 || height <= 0 {
+        return err(AStarErr.InvalidGrid)
+    }
+    let total = width * height
+    if blocked.len < total {
+        return err(AStarErr.InvalidGrid)
+    }
+    if !in_bounds(width, height, start) || !in_bounds(width, height, goal) {
+        return err(AStarErr.OutOfBounds)
+    }
+
+    let start_idx = start.y * width + start.x
+    let goal_idx = goal.y * width + goal.x
+    if blocked[start_idx] != 0 || blocked[goal_idx] != 0 {
+        return err(AStarErr.BlockedEndpoint)
+    }
+
+    if start_idx == goal_idx {
+        var single = vec.Vec.new[GridPos](alloc)
+        single.push(start)
+        return ok(single)
+    }
+
+    // For each cell: the cost of the best way in found so far, the cell it came from, and
+    // whether its cost is final.
+    let inf = 1 << 60
+    let g_score = mem.alloc_array[i64](alloc, total)
+    defer mem.free_array[i64](alloc, g_score, total)
+    let came_from = mem.alloc_array[i64](alloc, total)
+    defer mem.free_array[i64](alloc, came_from, total)
+    let done = mem.alloc_array[u8](alloc, total)
+    defer mem.free_array[u8](alloc, done, total)
+    mem.zero_bytes(done, total)
+    loop i in 0..total { g_score[i] = inf }
+
+    var open = heap.Heap.new[OpenNode](alloc, open_less)
+    defer open.free()
+
+    g_score[start_idx] = 0
+    open.push(OpenNode {
+        idx: start_idx,
+        f: start.manhattan(goal),
+        g: 0,
+    })
+
+    let dx: [4]i64 = [1, -1, 0, 0]
+    let dy: [4]i64 = [0, 0, 1, -1]
+    var found = false
+
+    loop !open.is_empty() {
+        let cur = open.pop()
+        if cur == null {
+            break
+        }
+        let u = cur.idx
+        if done[u] != 0 {
+            continue
+        }
+        done[u] = 1
+
+        if u == goal_idx {
+            found = true
+            break
+        }
+
+        let ux = u % width
+        let uy = u / width
+        let next_g = g_score[u] + 1
+
+        loop dir in 0..4 {
+            let nx = ux + dx[dir]
+            let ny = uy + dy[dir]
+            if nx < 0 || nx >= width || ny < 0 || ny >= height {
+                continue
+            }
+            let v = ny * width + nx
+            if blocked[v] != 0 || done[v] != 0 {
+                continue
+            }
+            if next_g < g_score[v] {
+                g_score[v] = next_g
+                came_from[v] = u
+                let h = (GridPos { x: nx, y: ny }).manhattan(goal)
+                open.push(OpenNode {
+                    idx: v,
+                    f: next_g + h,
+                    g: next_g,
+                })
+            }
+        }
+    }
+
+    if !found {
+        return err(AStarErr.NoPath)
+    }
+
+    // Back from the goal: every cell reached has the cell it was reached from, down to the start.
+    var path = vec.Vec.new[GridPos](alloc)
+    var cur_idx = goal_idx
+    loop {
+        path.push(GridPos { x: cur_idx % width, y: cur_idx / width })
+        if cur_idx == start_idx { break }
+        cur_idx = came_from[cur_idx]
+    }
+
+    // Reverse in-place so path runs start -> goal
+    var lo = 0
+    var hi = path.len - 1
+    loop lo < hi {
+        let tmp = path.ptr[lo]
+        path.ptr[lo] = path.ptr[hi]
+        path.ptr[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+
+    return ok(path)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "astar" {
+    // 6x5 grid: wall at x=2 for y=0..=3 forcing path around (2,4)
+    // S . # . . .
+    // . . # . . .
+    // . . # . . .
+    // . . # . . G
+    // . . . . . .
+    var grid: [30]u8 = [0; 30]
+    grid[0 * 6 + 2] = 1
+    grid[1 * 6 + 2] = 1
+    grid[2 * 6 + 2] = 1
+    grid[3 * 6 + 2] = 1
+
+    let start = GridPos.pos(0, 0)
+    let goal = GridPos.pos(5, 3)
+    var path = astar_find_path(6, 5, grid[0..30], start, goal, &testing.alloc) catch {
+        assert(false)
+        return
+    }
+    defer path.free()
+
+    // Optimal path: (0,0)->(0,4)->(5,4)->(5,3) = 4 + 5 + 1 = 10 steps => 11 nodes
+    assert(path.len == 11)
+    let first = path.ptr[0]
+    let last = path.ptr[path.len - 1]
+    assert(first.x == 0 && first.y == 0 && last.x == 5 && last.y == 3)
+    // Verify every step is unit Manhattan distance and never hits a wall
+    var i = 0
+    loop i < path.len {
+        let p = path.ptr[i]
+        assert(grid[p.y * 6 + p.x] == 0)
+        if i > 0 {
+            assert(path.ptr[i - 1].manhattan(p) == 1)
+        }
+        i += 1
+    }
+
+    // Trivial start == goal
+    var same = astar_find_path(6, 5, grid[0..30], start, start, &testing.alloc) catch {
+        assert(false)
+        return
+    }
+    defer same.free()
+    assert(same.len == 1)
+
+    // Complete wall at x=2 (also block y=4) -> NoPath
+    grid[4 * 6 + 2] = 1
+    var no_path_ok = false
+    let _ = astar_find_path(6, 5, grid[0..30], start, goal, &testing.alloc) catch |e| {
+        if e == AStarErr.NoPath {
+            no_path_ok = true
+        }
+        vec.Vec.new[GridPos](&testing.alloc)
+    }
+    assert(no_path_ok)
+
+    // Blocked endpoint
+    var blocked_ok = false
+    let _ = astar_find_path(6, 5, grid[0..30], start, GridPos.pos(2, 0), &testing.alloc) catch |e| {
+        if e == AStarErr.BlockedEndpoint {
+            blocked_ok = true
+        }
+        vec.Vec.new[GridPos](&testing.alloc)
+    }
+    assert(blocked_ok)
+
+    // Out of bounds
+    var oob_ok = false
+    let _ = astar_find_path(6, 5, grid[0..30], GridPos.pos(-1, 0), goal, &testing.alloc) catch |e| {
+        if e == AStarErr.OutOfBounds {
+            oob_ok = true
+        }
+        vec.Vec.new[GridPos](&testing.alloc)
+    }
+    assert(oob_ok)
+}

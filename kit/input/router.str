@@ -1,0 +1,620 @@
+//! Action/axis mapping, priority input context stacks, chords, edge/hold/double-tap/buffering,
+//! resume-tick hold suppression, interactive rebinding, and text binding serialization.
+use kit.input.gamepad as gp
+use std.buf
+use std.fmt
+use std.math
+use std.mem
+use std.vec
+
+up let SRC_KEY: u8 = 0
+up let SRC_MOUSE_BTN: u8 = 1
+up let SRC_GP_BTN: u8 = 2
+up let SRC_MOUSE_DX: u8 = 3
+up let SRC_MOUSE_DY: u8 = 4
+up let SRC_WHEEL_Y: u8 = 5
+up let SRC_GP_AXIS: u8 = 6
+
+up let MOD_SHIFT: u32 = 1
+up let MOD_CTRL: u32 = 2
+up let MOD_ALT: u32 = 4
+
+up type Source = {
+    kind: u8 = SRC_KEY,
+    code: u16 = 0,
+}
+
+up fn src_key(code: u16) -> Source { return Source { kind: SRC_KEY, code: code } }
+up fn src_mouse_btn(btn: u8) -> Source { return Source { kind: SRC_MOUSE_BTN, code: btn as u16 } }
+up fn src_gp_btn(btn: u8) -> Source { return Source { kind: SRC_GP_BTN, code: btn as u16 } }
+up fn src_gp_axis(axis: u8) -> Source { return Source { kind: SRC_GP_AXIS, code: axis as u16 } }
+up fn src_mouse_dx() -> Source { return Source { kind: SRC_MOUSE_DX, code: 0 } }
+up fn src_mouse_dy() -> Source { return Source { kind: SRC_MOUSE_DY, code: 0 } }
+up fn src_wheel_y() -> Source { return Source { kind: SRC_WHEEL_Y, code: 0 } }
+
+up type Binding = {
+    action: i32 = 0,
+    src: Source = Source {},
+    mods: u32 = 0,     // Required modifier bitmask (MOD_SHIFT | MOD_CTRL | MOD_ALT)
+    scale: f64 = 1.0,  // +1.0 / -1.0 for digital axes, or sensitivity multiplier for mouse/stick
+    slot: u8 = 0,      // 0 = Primary, 1 = Secondary, 2 = Gamepad (for independent slot rebinding)
+}
+
+up type Profile = {
+    name: str = "",
+    bindings: str = "",
+}
+
+up let DEV_KBM: u8 = 0
+up let DEV_GAMEPAD: u8 = 1
+
+up let SOCD_NEUTRAL: u8 = 0
+up let SOCD_LAST_WINS: u8 = 1
+
+up type ActionState = {
+    down: bool = false,
+    pressed: bool = false,
+    released: bool = false,
+    tapped: bool = false,         // Pressed and released within `tap_max_s`
+    hold_triggered: bool = false, // One-shot edge when `held_s` crosses `hold_threshold`
+    hold_fired: bool = false,
+    double_tapped: bool = false,
+    held_s: f64 = 0.0,
+    buffer_s: f64 = 0.0,
+    time_since_press: f64 = 10.0,
+    value: f64 = 0.0,
+}
+
+up type Context = {
+    id: i32 = 0,
+    active: bool = true,
+    /// When true, prevents lower-priority contexts from reading physical inputs while active.
+    swallow_lower: bool = false,
+    bindings: vec.Vec[Binding],
+}
+
+up type RebindState = {
+    active: bool = false,
+    ctx_id: i32 = -1,
+    action: i32 = -1,
+    slot: u8 = 0,
+    swap_on_conflict: bool = false,
+    captured: bool = false,
+    swapped_action: ?i32 = null,
+    result_src: Source = Source {},
+    result_mods: u32 = 0,
+}
+
+up type Router = {
+    alloc: mem.Allocator,
+    contexts: vec.Vec[Context],
+    actions: vec.Vec[ActionState],
+    // Raw physical device state (indexed by keycode 0..511, mouse 0..7, gamepad 0..13)
+    keys_down: [512]bool = [false; 512],
+    keys_seq: [512]u64 = [0; 512],
+    press_seq: u64 = 0,
+    mouse_down: [8]bool = [false; 8],
+    mods: u32 = 0,
+    mouse_dx: f64 = 0.0,
+    mouse_dy: f64 = 0.0,
+    wheel_y: f64 = 0.0,
+    pad: gp.GamepadState = gp.GamepadState {},
+    stick_cfg: gp.StickConfig = gp.StickConfig {},
+    active_device: u8 = DEV_KBM,
+    socd_mode: u8 = SOCD_NEUTRAL,
+    double_tap_window: f64 = 0.28,
+    tap_max_s: f64 = 0.25,
+    hold_threshold: f64 = 0.35,
+    rebind: RebindState = RebindState {},
+    defaults_text: str = "",
+    has_defaults: bool = false,
+    /// Set by `on_focus_lost()`, rebind, or modal close so held inputs cannot leak on resume tick.
+    suppress_held_keys: [512]bool = [false; 512],
+    suppress_held_mouse: [8]bool = [false; 8],
+    suppress_held_gp: [14]bool = [false; 14],
+}
+
+up fn Router.new(action_count: i64, alloc: mem.Allocator) -> Router {
+    var acts = vec.Vec.new[ActionState](alloc)
+    acts.reserve(action_count)
+    loop _ in 0..action_count { acts.push(ActionState {}) }
+    return Router {
+        alloc: alloc,
+        contexts: vec.Vec.new[Context](alloc),
+        actions: acts,
+    }
+}
+
+up fn Router.free(r: *Router) {
+    if r.has_defaults && r.defaults_text.len > 0 {
+        r.alloc.free(r.defaults_text.ptr, r.defaults_text.len as u64, 1)
+        r.defaults_text = ""
+        r.has_defaults = false
+    }
+    loop i in 0..r.contexts.len { r.contexts.ptr[i].bindings.free() }
+    r.contexts.free()
+    r.actions.free()
+}
+
+/// Push a context onto the stack (higher index = higher priority).
+up fn Router.add_context(r: *Router, id: i32, active: bool, swallow_lower: bool) {
+    r.contexts.push(Context {
+        id: id, active: active, swallow_lower: swallow_lower,
+        bindings: vec.Vec.new[Binding](r.alloc),
+    })
+}
+
+fn Router.find_ctx(r: *Router, ctx_id: i32) -> i64 {
+    loop i in 0..r.contexts.len {
+        if r.contexts.ptr[i].id == ctx_id { return i }
+    }
+    return -1
+}
+
+/// Enable or disable a context. When disabling a `swallow_lower` context (e.g. closing PauseMenu),
+/// marks currently held keys as suppressed until released so they never trigger gameplay underneath!
+up fn Router.set_context_active(r: *Router, ctx_id: i32, active: bool) {
+    let idx = r.find_ctx(ctx_id)
+    if idx < 0 { return }
+    let was = r.contexts.ptr[idx].active
+    r.contexts.ptr[idx].active = active
+    if was && !active && r.contexts.ptr[idx].swallow_lower {
+        loop k in 0..512 { if r.keys_down[k] { r.suppress_held_keys[k] = true } }
+        loop m in 0..8 { if r.mouse_down[m] { r.suppress_held_mouse[m] = true } }
+        loop g in 0..gp.BTN_COUNT { if r.pad.buttons[g] { r.suppress_held_gp[g] = true } }
+    }
+}
+
+up fn Router.bind(r: *Router, ctx_id: i32, b: Binding) -> bool {
+    let idx = r.find_ctx(ctx_id)
+    if idx < 0 || b.action < 0 || b.action as i64 >= r.actions.len { return false }
+    r.contexts.ptr[idx].bindings.push(b)
+    return true
+}
+
+/// Check if `(src, mods)` is already bound in `ctx_id`; returns conflicting action ID or `null`.
+up fn Router.find_conflict(r: *Router, ctx_id: i32, src: Source, mods: u32) -> ?i32 {
+    let idx = r.find_ctx(ctx_id)
+    if idx < 0 { return null }
+    let ctx = &r.contexts.ptr[idx]
+    loop i in 0..ctx.bindings.len {
+        let b = &ctx.bindings.ptr[i]
+        if b.src.kind == src.kind && b.src.code == src.code && b.mods == mods {
+            return b.action
+        }
+    }
+    return null
+}
+
+/// Begin interactive bind capture for `(ctx_id, action, slot)` with optional `swap_on_conflict`.
+/// When `swap_on_conflict` is true and another binding in `ctx_id` already uses the captured
+/// `(src, mods)`, that binding swaps to the target slot's previous `(src, mods)`.
+up fn Router.begin_rebind_slot(r: *Router, ctx_id: i32, action: i32, slot: u8, swap_on_conflict: bool) {
+    r.rebind = RebindState {
+        active: true, ctx_id: ctx_id, action: action,
+        slot: slot, swap_on_conflict: swap_on_conflict,
+    }
+}
+
+/// Begin interactive bind capture for `(ctx_id, action)` on slot 0 (primary) without auto-swap.
+up fn Router.begin_rebind(r: *Router, ctx_id: i32, action: i32) {
+    r.begin_rebind_slot(ctx_id, action, 0, false)
+}
+
+up fn Router.cancel_rebind(r: *Router) {
+    r.rebind.active = false
+    r.rebind.captured = false
+    r.rebind.swapped_action = null
+}
+
+fn Router.complete_rebind(r: *Router, src: Source, mods: u32) {
+    var swapped: ?i32 = null
+    let idx = r.find_ctx(r.rebind.ctx_id)
+    if idx >= 0 {
+        let ctx = &r.contexts.ptr[idx]
+        var target_i: i64 = -1
+        loop i in 0..ctx.bindings.len {
+            if ctx.bindings.ptr[i].action == r.rebind.action && ctx.bindings.ptr[i].slot == r.rebind.slot {
+                target_i = i
+                break
+            }
+        }
+        // Optional swap-on-conflict: find another binding using `(src, mods)` and swap with target's old binding
+        if r.rebind.swap_on_conflict && target_i >= 0 {
+            let old_src = ctx.bindings.ptr[target_i].src
+            let old_mods = ctx.bindings.ptr[target_i].mods
+            loop i in 0..ctx.bindings.len {
+                if i != target_i {
+                    let ob = &ctx.bindings.ptr[i]
+                    if ob.src.kind == src.kind && ob.src.code == src.code && ob.mods == mods {
+                        ob.src = old_src
+                        ob.mods = old_mods
+                        swapped = ob.action
+                        break
+                    }
+                }
+            }
+        }
+        if target_i >= 0 {
+            ctx.bindings.ptr[target_i].src = src
+            ctx.bindings.ptr[target_i].mods = mods
+        } else {
+            ctx.bindings.push(Binding { action: r.rebind.action, src: src, mods: mods, scale: 1.0, slot: r.rebind.slot })
+        }
+    }
+    r.rebind.active = false
+    r.rebind.captured = true
+    r.rebind.swapped_action = swapped
+    r.rebind.result_src = src
+    r.rebind.result_mods = mods
+}
+
+/// Clear all held physical inputs, cancel any active rebind, and clear stale states (call on focus loss).
+up fn Router.on_focus_lost(r: *Router) {
+    loop k in 0..512 { r.keys_down[k] = false; r.suppress_held_keys[k] = false }
+    loop m in 0..8 { r.mouse_down[m] = false; r.suppress_held_mouse[m] = false }
+    loop g in 0..gp.BTN_COUNT { r.suppress_held_gp[g] = false }
+    r.mods = 0
+    r.mouse_dx = 0.0; r.mouse_dy = 0.0; r.wheel_y = 0.0
+    r.pad = gp.GamepadState {}
+    r.cancel_rebind()
+}
+
+/// Start a new frame: resets per-frame deltas and advances timers. Zero heap allocations.
+up fn Router.begin_frame(r: *Router, dt: f64) {
+    r.mouse_dx = 0.0
+    r.mouse_dy = 0.0
+    r.wheel_y = 0.0
+    loop i in 0..r.actions.len {
+        let a = &r.actions.ptr[i]
+        a.pressed = false
+        a.released = false
+        a.tapped = false
+        a.hold_triggered = false
+        a.double_tapped = false
+        a.time_since_press = math.min_f64(10.0, a.time_since_press + dt)
+        a.buffer_s = math.max_f64(0.0, a.buffer_s - dt)
+    }
+}
+
+fn is_modifier_key(code: u16) -> bool {
+    return code == 16 || code == 17 || code == 18 || (code >= 160 && code <= 165)
+}
+
+up fn Router.feed_key(r: *Router, code: u16, down: bool, mods: u32) {
+    r.mods = mods
+    if down { r.active_device = DEV_KBM }
+    if code < 512 {
+        if down && !r.keys_down[code] {
+            r.press_seq += 1
+            r.keys_seq[code] = r.press_seq
+            if r.rebind.active {
+                if code == 27 { r.cancel_rebind(); return } // ESC cancels capture
+                if !is_modifier_key(code) {
+                    r.complete_rebind(src_key(code), mods)
+                    r.keys_down[code] = true
+                    r.suppress_held_keys[code] = true
+                    return
+                }
+            }
+        }
+        r.keys_down[code] = down
+        if !down { r.suppress_held_keys[code] = false }
+    }
+}
+
+up fn Router.feed_mouse_button(r: *Router, btn: u8, down: bool, mods: u32) {
+    r.mods = mods
+    if down { r.active_device = DEV_KBM }
+    if btn < 8 {
+        if down && !r.mouse_down[btn] && r.rebind.active {
+            r.complete_rebind(src_mouse_btn(btn), mods)
+            r.mouse_down[btn] = true
+            r.suppress_held_mouse[btn] = true
+            return
+        }
+        r.mouse_down[btn] = down
+        if !down { r.suppress_held_mouse[btn] = false }
+    }
+}
+
+up fn Router.feed_mouse_delta(r: *Router, dx: f64, dy: f64) {
+    if dx != 0.0 || dy != 0.0 { r.active_device = DEV_KBM }
+    r.mouse_dx += dx
+    r.mouse_dy += dy
+}
+
+up fn Router.feed_wheel(r: *Router, dy: f64) {
+    if dy != 0.0 { r.active_device = DEV_KBM }
+    r.wheel_y += dy
+}
+
+up fn Router.feed_gamepad(r: *Router, state: gp.GamepadState) {
+    if state.connected {
+        var gp_active = false
+        loop b in 0..gp.BTN_COUNT {
+            if !state.buttons[b] { r.suppress_held_gp[b] = false }
+            if state.buttons[b] { gp_active = true }
+            if r.rebind.active && state.buttons[b] && !r.pad.buttons[b] {
+                r.complete_rebind(src_gp_btn(b as u8), 0)
+                r.suppress_held_gp[b] = true
+            }
+        }
+        let (lx, ly) = gp.apply_radial_deadzone(state.axes[gp.AXIS_LX], state.axes[gp.AXIS_LY], r.stick_cfg)
+        let (rx, ry) = gp.apply_radial_deadzone(state.axes[gp.AXIS_RX], state.axes[gp.AXIS_RY], r.stick_cfg)
+        if lx != 0.0 || ly != 0.0 || rx != 0.0 || ry != 0.0 || state.axes[gp.AXIS_LT] > 0.15 || state.axes[gp.AXIS_RT] > 0.15 {
+            gp_active = true
+        }
+        if gp_active { r.active_device = DEV_GAMEPAD }
+    }
+    r.pad = state
+}
+
+fn Router.sample_binding(r: *Router, b: *Binding) -> f64 {
+    if b.mods != 0 && (r.mods & b.mods) != b.mods { return 0.0 }
+    if b.src.kind == SRC_KEY {
+        let k = b.src.code as i64
+        if k >= 0 && k < 512 && r.keys_down[k] && !r.suppress_held_keys[k] { return b.scale }
+        return 0.0
+    }
+    if b.src.kind == SRC_MOUSE_BTN {
+        let m = b.src.code as i64
+        if m >= 0 && m < 8 && r.mouse_down[m] && !r.suppress_held_mouse[m] { return b.scale }
+        return 0.0
+    }
+    if b.src.kind == SRC_GP_BTN {
+        let g = b.src.code as i64
+        if r.pad.connected && g >= 0 && g < gp.BTN_COUNT && r.pad.buttons[g] && !r.suppress_held_gp[g] { return b.scale }
+        return 0.0
+    }
+    if b.src.kind == SRC_MOUSE_DX { return r.mouse_dx * b.scale }
+    if b.src.kind == SRC_MOUSE_DY { return r.mouse_dy * b.scale }
+    if b.src.kind == SRC_WHEEL_Y { return r.wheel_y * b.scale }
+    if b.src.kind == SRC_GP_AXIS && r.pad.connected {
+        let ax = b.src.code as u8
+        if ax == gp.AXIS_LX || ax == gp.AXIS_LY {
+            let (sx, sy) = gp.apply_radial_deadzone(r.pad.axes[gp.AXIS_LX], r.pad.axes[gp.AXIS_LY], r.stick_cfg)
+            return (if ax == gp.AXIS_LX { sx } else { sy }) * b.scale
+        }
+        if ax == gp.AXIS_RX || ax == gp.AXIS_RY {
+            let (sx, sy) = gp.apply_radial_deadzone(r.pad.axes[gp.AXIS_RX], r.pad.axes[gp.AXIS_RY], r.stick_cfg)
+            return (if ax == gp.AXIS_RX { sx } else { sy }) * b.scale
+        }
+        if ax == gp.AXIS_LT || ax == gp.AXIS_RT {
+            return gp.apply_trigger_deadzone(r.pad.axes[ax], 0.10) * b.scale
+        }
+    }
+    return 0.0
+}
+
+/// Evaluate all active contexts top-down, updating every `ActionState` (edges, holds, double-tap,
+/// input buffer, and analog values). Zero heap allocations.
+up fn Router.evaluate(r: *Router, dt: f64, buffer_window: f64) {
+    // Accumulate raw values into action.value using top-down context priority
+    loop i in 0..r.actions.len { r.actions.ptr[i].value = 0.0 }
+    if !r.rebind.active {
+        var ci = r.contexts.len - 1
+        loop ci >= 0 {
+            let ctx = &r.contexts.ptr[ci]
+            if ctx.active {
+                loop bi in 0..ctx.bindings.len {
+                    let b = &ctx.bindings.ptr[bi]
+                    // Chord priority: if a chorded binding (`mods != 0`) for the same physical source
+                    // is currently active in this context, suppress the bare (`mods == 0`) binding!
+                    if b.mods == 0 && r.mods != 0 {
+                        var shadowed = false
+                        loop oi in 0..ctx.bindings.len {
+                            let ob = &ctx.bindings.ptr[oi]
+                            if ob.mods != 0 && ob.src.kind == b.src.kind && ob.src.code == b.src.code && (r.mods & ob.mods) == ob.mods {
+                                shadowed = true
+                                break
+                            }
+                        }
+                        if shadowed { continue }
+                    }
+                    let v = r.sample_binding(b)
+                    if v != 0.0 {
+                        // SOCD Last-Wins for opposing digital key bindings on the same action
+                        if r.socd_mode == SOCD_LAST_WINS && b.src.kind == SRC_KEY {
+                            var overridden = false
+                            let my_seq = r.keys_seq[b.src.code as i64]
+                            loop oi in 0..ctx.bindings.len {
+                                let ob = &ctx.bindings.ptr[oi]
+                                if ob.action == b.action && ob.src.kind == SRC_KEY && (ob.scale * b.scale) < 0.0 {
+                                    let ok_v = r.sample_binding(ob)
+                                    if ok_v != 0.0 && r.keys_seq[ob.src.code as i64] > my_seq {
+                                        overridden = true
+                                        break
+                                    }
+                                }
+                            }
+                            if overridden { continue }
+                        }
+                        r.actions.ptr[b.action].value += v
+                    }
+                }
+                if ctx.swallow_lower { break }
+            }
+            ci -= 1
+        }
+    }
+
+    loop i in 0..r.actions.len {
+        let a = &r.actions.ptr[i]
+        let now_down = math.abs_f64(a.value) >= 0.5
+        if now_down && !a.down {
+            a.pressed = true
+            a.hold_fired = false
+            a.buffer_s = buffer_window
+            if a.time_since_press <= r.double_tap_window {
+                a.double_tapped = true
+            }
+            a.time_since_press = 0.0
+        } else if !now_down && a.down {
+            a.released = true
+            if a.held_s <= r.tap_max_s && !a.hold_fired {
+                a.tapped = true
+            }
+            a.hold_fired = false
+        }
+        a.down = now_down
+        a.held_s = if now_down { a.held_s + dt } else { 0.0 }
+        if now_down && !a.hold_fired && a.held_s >= r.hold_threshold {
+            a.hold_triggered = true
+            a.hold_fired = true
+        }
+    }
+}
+
+up fn Router.tapped(r: *Router, action: i32) -> bool {
+    return action >= 0 && action as i64 < r.actions.len && r.actions.ptr[action].tapped
+}
+
+up fn Router.hold_triggered(r: *Router, action: i32) -> bool {
+    return action >= 0 && action as i64 < r.actions.len && r.actions.ptr[action].hold_triggered
+}
+
+up fn Router.down(r: *Router, action: i32) -> bool {
+    return action >= 0 && action as i64 < r.actions.len && r.actions.ptr[action].down
+}
+
+up fn Router.pressed(r: *Router, action: i32) -> bool {
+    return action >= 0 && action as i64 < r.actions.len && r.actions.ptr[action].pressed
+}
+
+up fn Router.released(r: *Router, action: i32) -> bool {
+    return action >= 0 && action as i64 < r.actions.len && r.actions.ptr[action].released
+}
+
+up fn Router.double_tapped(r: *Router, action: i32) -> bool {
+    return action >= 0 && action as i64 < r.actions.len && r.actions.ptr[action].double_tapped
+}
+
+up fn Router.value(r: *Router, action: i32) -> f64 {
+    if action < 0 || action as i64 >= r.actions.len { return 0.0 }
+    return r.actions.ptr[action].value
+}
+
+/// Read a 2D movement vector clamped to the unit disk (`x^2 + y^2 <= 1`) so diagonal keys
+/// and simultaneous keyboard + gamepad input never exceed unit magnitude.
+up fn Router.axis2d(r: *Router, act_x: i32, act_y: i32) -> (f64, f64) {
+    let x = r.value(act_x)
+    let y = r.value(act_y)
+    let len = math.sqrt(x * x + y * y)
+    if len > 1.0 { return (x / len, y / len) }
+    return (x, y)
+}
+
+up fn Router.buffered(r: *Router, action: i32) -> bool {
+    return action >= 0 && action as i64 < r.actions.len && r.actions.ptr[action].buffer_s > 0.0
+}
+
+up fn Router.consume_buffer(r: *Router, action: i32) -> bool {
+    if action < 0 || action as i64 >= r.actions.len { return false }
+    if r.actions.ptr[action].buffer_s > 0.0 {
+        r.actions.ptr[action].buffer_s = 0.0
+        return true
+    }
+    return false
+}
+
+/// Serialize all context bindings to a deterministic plain-text format (`ctx action kind code mods scale_milli slot\n`).
+up fn Router.save_bindings(r: *Router, alloc: mem.Allocator) -> str {
+    var out = buf.ByteBuf.new(alloc, 256)
+    defer out.free()
+    loop ci in 0..r.contexts.len {
+        let ctx = &r.contexts.ptr[ci]
+        loop bi in 0..ctx.bindings.len {
+            let b = &ctx.bindings.ptr[bi]
+            let sm = math.round(b.scale * 1000.0) as i64
+            let line = fmt.format(alloc, "{} {} {} {} {} {} {}\n", ctx.id, b.action, b.src.kind, b.src.code, b.mods, sm, b.slot)
+            _ = out.write_str(line)
+            alloc.free(line.ptr, line.len as u64, 1)
+        }
+    }
+    return fmt.format(alloc, "{}", out.peek_str())
+}
+
+fn parse_i64_tok(s: str, pos: *i64) -> ?i64 {
+    loop pos.* < s.len && (s[pos.*] == ' ' || s[pos.*] == '\t') { pos.* += 1 }
+    if pos.* >= s.len { return null }
+    var neg = false
+    if s[pos.*] == '-' { neg = true; pos.* += 1 }
+    if pos.* >= s.len || s[pos.*] < '0' || s[pos.*] > '9' { return null }
+    var v: i64 = 0
+    loop pos.* < s.len && s[pos.*] >= '0' && s[pos.*] <= '9' {
+        v = v * 10 + (s[pos.*] - '0') as i64
+        pos.* += 1
+    }
+    return if neg { -v } else { v }
+}
+
+type ParsedBinding = {
+    ctx_id: i32,
+    b: Binding,
+}
+
+/// Atomically replace all context bindings by parsing text produced by `save_bindings`.
+/// Returns count loaded or `-1` on error (leaving prior bindings untouched on failure!).
+/// Backward-compatible with 6-column lines (defaulting `slot = 0`) and 7-column lines.
+up fn Router.load_bindings(r: *Router, text: str) -> i64 {
+    var staged = vec.Vec.new[ParsedBinding](r.alloc)
+    defer staged.free()
+    var pos: i64 = 0
+    loop pos < text.len {
+        loop pos < text.len && (text[pos] == ' ' || text[pos] == '\r' || text[pos] == '\n') { pos += 1 }
+        if pos >= text.len { break }
+        let cid = parse_i64_tok(text, &pos)
+        let act = parse_i64_tok(text, &pos)
+        let knd = parse_i64_tok(text, &pos)
+        let cod = parse_i64_tok(text, &pos)
+        let mds = parse_i64_tok(text, &pos)
+        let sm = parse_i64_tok(text, &pos)
+        if cid == null || act == null || knd == null || cod == null || mds == null || sm == null { return -1 }
+        if r.find_ctx(cid as i32) < 0 || act < 0 || act >= r.actions.len { return -1 }
+        let slt = parse_i64_tok(text, &pos)
+        let slot_val: u8 = if slt != null { slt as u8 } else { 0 }
+        staged.push(ParsedBinding {
+            ctx_id: cid as i32,
+            b: Binding {
+                action: act as i32,
+                src: Source { kind: knd as u8, code: cod as u16 },
+                mods: mds as u32,
+                scale: sm as f64 / 1000.0,
+                slot: slot_val,
+            },
+        })
+        loop pos < text.len && text[pos] != '\n' { pos += 1 }
+    }
+    loop ci in 0..r.contexts.len { r.contexts.ptr[ci].bindings.len = 0 }
+    loop i in 0..staged.len {
+        let pb = &staged.ptr[i]
+        _ = r.bind(pb.ctx_id, pb.b)
+    }
+    return staged.len
+}
+
+/// Snapshot current bindings as defaults for `reset_to_defaults()`.
+up fn Router.save_defaults(r: *Router) {
+    if r.has_defaults && r.defaults_text.len > 0 {
+        r.alloc.free(r.defaults_text.ptr, r.defaults_text.len as u64, 1)
+    }
+    r.defaults_text = r.save_bindings(r.alloc)
+    r.has_defaults = true
+}
+
+/// Restore the snapshot captured by `save_defaults()`. Returns false if no defaults were saved.
+up fn Router.reset_to_defaults(r: *Router) -> bool {
+    if !r.has_defaults { return false }
+    return r.load_bindings(r.defaults_text) >= 0
+}
+
+/// Export current bindings as a named `Profile` (caller owns `Profile.bindings` via `alloc`).
+up fn Router.export_profile(r: *Router, name: str, alloc: mem.Allocator) -> Profile {
+    return Profile { name: name, bindings: r.save_bindings(alloc) }
+}
+
+/// Apply a named `Profile` to this router. Returns loaded binding count or `-1` on error.
+up fn Router.apply_profile(r: *Router, p: *Profile) -> i64 {
+    return r.load_bindings(p.bindings)
+}

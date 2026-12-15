@@ -1,0 +1,107 @@
+//! Verification tests for `kit.text.slug` (portable Slug packer + CPU evaluator)
+//! and `kit.text.slug_gdi` (Windows TrueType quadratic Bezier outline extractor).
+use kit.text.font
+use kit.text.label
+use kit.text.slug
+use kit.text.slug_gdi
+use kit.vector.path
+use kit.vector.raster
+use std.math
+use std.mem
+
+fn mask_area(m: *raster.Mask) -> f64 {
+    var s = 0.0
+    loop y in 0..(m.height as i64) {
+        let row = y * m.stride as i64
+        loop x in 0..(m.width as i64) {
+            s += m.pixels.ptr[row + x] as f64 / 255.0
+        }
+    }
+    return s
+}
+
+test "slug root eligibility table and packed ring O parity with analytical rasterizer" {
+    let alloc = &mem.heap
+    // Verify Lengyel's 0x2E74 root eligibility table on key sign patterns
+    assert(slug.calc_root_code(1.0, 1.0, 1.0) == 0)   // all >= 0
+    assert(slug.calc_root_code(-1.0, -1.0, -1.0) == 0) // all < 0
+    assert(slug.calc_root_code(1.0, 0.0, -1.0) == 1)  // crossing downward (root t1)
+    assert(slug.calc_root_code(-1.0, 0.0, 1.0) == 2)  // crossing upward (root t2)
+    assert(slug.calc_root_code(1.0, -1.0, 1.0) == 3)  // dips below and returns (both roots)
+
+    // Build a hollow ring (outer CW circle r=10, inner CCW circle r=5 -> NonZero hole)
+    var p = path.Path.new(alloc)
+    defer p.free()
+    // Outer square 0..10 (CW in +Y down), inner square 3..7 (CCW in +Y down) -> area = 100 - 16 = 84
+    _ = p.move_to(0.0, 0.0); _ = p.line_to(10.0, 0.0); _ = p.line_to(10.0, 10.0); _ = p.line_to(0.0, 10.0); p.close()
+    _ = p.move_to(3.0, 3.0); _ = p.line_to(3.0, 7.0); _ = p.line_to(7.0, 7.0); _ = p.line_to(7.0, 3.0); p.close()
+
+    var outline = slug.GlyphOutline.new(alloc)
+    defer outline.free()
+    slug.GlyphOutline.from_path(&p, path.Affine.identity(), 100, &outline)
+    assert(outline.curves.len == 8)
+
+    var atlas = slug.Atlas.new(alloc)
+    defer atlas.free()
+    let info = atlas.pack_glyph(&outline)
+    assert(info != null && atlas.generation == 1)
+    assert(atlas.curve_rows() >= 1 && atlas.band_rows() >= 1)
+
+    // Solid ring body at (1.5, 5.0) => cov == 1.0; center hole at (5.0, 5.0) => cov == 0.0
+    let c_body = atlas.eval_coverage(info, 1.5, 5.0, 8.0, 8.0)
+    let c_hole = atlas.eval_coverage(info, 5.0, 5.0, 8.0, 8.0)
+    assert(c_body > 0.99 && c_hole < 0.01)
+
+    // Resolution independence: render same packed glyph at 32px and 128px without re-packing
+    var m32 = raster.Mask.new(alloc)
+    var m128 = raster.Mask.new(alloc)
+    defer m32.free()
+    defer m128.free()
+    assert(atlas.rasterize_glyph(info, 32, 32, 2, &m32))
+    assert(atlas.rasterize_glyph(info, 128, 128, 4, &m128))
+    // 128px inner area is 120x120 = 14400; 84% filled => ~12096 px^2
+    let a128 = mask_area(&m128)
+    assert(math.abs_f64(a128 - 120.0 * 120.0 * 0.84) < 120.0)
+}
+
+test "slug_gdi extracts real Windows TrueType curves for O, A, ampersand and space" {
+    let alloc = &mem.heap
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    let face = lctx.face(font.Spec { family: "Segoe UI", size: 64.0 }, 1.0)
+    assert(face != null)
+
+    var atlas = slug.Atlas.new(alloc)
+    defer atlas.free()
+    var out = slug.GlyphOutline.new(alloc)
+    defer out.free()
+
+    // 'O' (U+004F): curved outer + inner hole contour
+    assert(slug_gdi.extract_scalar(lctx.dc, face, 'O' as u32, &out, alloc))
+    assert(out.curves.len >= 8 && out.advance_x > 0.3)
+    let info_o = atlas.pack_glyph(&out)
+    assert(info_o != null)
+
+    // Center of 'O' must be hollow (cov < 0.05), while the ring mask has substantial solid ink
+    let cx = ((info_o.min_x + info_o.max_x) * 0.5) as f64
+    let cy = ((info_o.min_y + info_o.max_y) * 0.5) as f64
+    assert(atlas.eval_coverage(info_o, cx, cy, 64.0, 64.0) < 0.05)
+    var mask_o = raster.Mask.new(alloc)
+    defer mask_o.free()
+    assert(atlas.rasterize_glyph(info_o, 64, 64, 4, &mask_o))
+    let area_o = mask_area(&mask_o)
+    assert(area_o > 300.0 && area_o < 2500.0)
+
+    // '&' (U+0026): complex multi-curve glyph with 2 counters
+    assert(slug_gdi.extract_scalar(lctx.dc, face, '&' as u32, &out, alloc))
+    assert(out.curves.len >= 12)
+    assert(atlas.pack_glyph(&out) != null)
+
+    // Space (U+0020): 0 curves, positive advance
+    assert(slug_gdi.extract_scalar(lctx.dc, face, ' ' as u32, &out, alloc))
+    assert(out.curves.len == 0 && out.advance_x > 0.1)
+
+    // Reference GLSL shader string is populated
+    assert(slug.SLUG_FRAG_GLSL.len > 500)
+}

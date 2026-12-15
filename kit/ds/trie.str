@@ -1,0 +1,352 @@
+//! A byte trie with left-child right-sibling nodes, for any byte or UTF-8 keys: lookup, prefix
+//! checks and longest-prefix matching, each in time proportional to the key. Its nodes come from
+//! the allocator it is made with, typically an arena; removing a key keeps its nodes.
+
+use std.mem
+test use std.str
+test use std.env
+test use std.str as sutil
+test use std.testing
+
+type TrieNode = {
+    ch: u8,
+    is_end: bool,
+    val: i64,
+    // How many stored keys end at this node or below it: a prefix is live while this is above 0.
+    live: i64,
+    first_child: ?*TrieNode,
+    next_sibling: ?*TrieNode,
+}
+
+up type Trie = {
+    arena: mem.Allocator,
+    root: *TrieNode,
+    len: i64,
+    node_count: i64,
+}
+
+fn alloc_node(arena: mem.Allocator, ch: u8) -> *TrieNode {
+    let n = mem.alloc_array[TrieNode](arena, 1)
+    n.* = TrieNode { ch: ch, is_end: false, val: 0, live: 0, first_child: null, next_sibling: null }
+    return n
+}
+
+/// Create a new empty `Trie` backed by `arena`.
+up fn Trie.new(arena: mem.Allocator) -> Trie {
+    return Trie {
+        arena: arena,
+        root: alloc_node(arena, 0),
+        len: 0,
+        node_count: 1,
+    }
+}
+
+fn find_child(node: *TrieNode, ch: u8) -> ?*TrieNode {
+    var cur = node.first_child
+    loop cur != null {
+        if cur.ch == ch {
+            return cur
+        }
+        cur = cur.next_sibling
+    }
+    return null
+}
+
+fn find_node(t: *Trie, key: str) -> ?*TrieNode {
+    var cur = t.root
+    var i: i64 = 0
+    loop i < key.len {
+        let next = find_child(cur, key[i])
+        if next == null {
+            return null
+        }
+        cur = next
+        i += 1
+    }
+    return cur
+}
+
+// Add `delta` to the live count of every node on `key`'s path, the root and the key's own included.
+// The path is there: the key was just added, or is about to be removed.
+fn count_along(t: *Trie, key: str, delta: i64) {
+    var cur = t.root
+    cur.live += delta
+    loop c in key {
+        let next = find_child(cur, c)
+        if next == null { return }
+        cur = next
+        cur.live += delta
+    }
+}
+
+/// Insert or update `key -> val`. Returns `true` if `key` was newly inserted, `false` if updated.
+up fn Trie.insert(t: *Trie, key: str, val: i64) -> bool {
+    var cur = t.root
+    var i: i64 = 0
+    loop i < key.len {
+        let c = key[i]
+        let found = find_child(cur, c)
+        cur = if found != null { found } else {
+            let fresh = alloc_node(t.arena, c)
+            fresh.next_sibling = cur.first_child
+            cur.first_child = fresh
+            t.node_count += 1
+            fresh
+        }
+        i += 1
+    }
+    let is_new = !cur.is_end
+    if is_new {
+        cur.is_end = true
+        t.len += 1
+        count_along(t, key, 1)
+    }
+    cur.val = val
+    return is_new
+}
+
+/// The value stored for exact `key`, or null when there is none.
+up fn Trie.get(t: *Trie, key: str) -> ?i64 {
+    let node = find_node(t, key)
+    if node == null || !node.is_end {
+        return null
+    }
+    return node.val
+}
+
+/// Return `true` if `key` is stored in the trie.
+up fn Trie.contains(t: *Trie, key: str) -> bool {
+    let node = find_node(t, key)
+    return node != null && node.is_end
+}
+
+/// Return `true` if any stored key starts with `prefix`. O(prefix length), allocating nothing.
+up fn Trie.has_prefix(t: *Trie, prefix: str) -> bool {
+    let node = find_node(t, prefix)
+    return node != null && node.live > 0
+}
+
+/// Remove `key` from the trie. Returns `true` if it existed, `false` otherwise.
+up fn Trie.remove(t: *Trie, key: str) -> bool {
+    let node = find_node(t, key)
+    if node == null || !node.is_end {
+        return false
+    }
+    node.is_end = false
+    node.val = 0
+    t.len -= 1
+    count_along(t, key, -1)
+    return true
+}
+
+/// Find the longest stored key that is a prefix of `text`.
+/// Returns `(matched_len, val)`, or null when no stored key is a prefix of `text`.
+up fn Trie.longest_prefix(t: *Trie, text: str) -> ?(i64, i64) {
+    var cur = t.root
+    var best_len: i64 = -1
+    var best_val: i64 = 0
+    if cur.is_end {
+        best_len = 0
+        best_val = cur.val
+    }
+    var i: i64 = 0
+    loop i < text.len {
+        let next = find_child(cur, text[i])
+        if next == null {
+            break
+        }
+        cur = next
+        i += 1
+        if cur.is_end {
+            best_len = i
+            best_val = cur.val
+        }
+    }
+    if best_len < 0 {
+        return null
+    }
+    return (best_len, best_val)
+}
+
+/// Return the number of keys currently stored in the trie.
+up fn Trie.count(t: *Trie) -> i64 {
+    return t.len
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "trie" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    var t = Trie.new(&arena)
+    assert(t.count() == 0)
+    assert(!t.has_prefix("/"))
+
+    assert(t.insert("/api", 1))
+    assert(t.insert("/api/v1", 2))
+    assert(t.insert("/api/v1/users", 3))
+    assert(t.insert("/static", 4))
+    assert(t.insert("/health", 5))
+    assert(t.count() == 5)
+
+    // Update existing key returns false and does not increment count
+    assert(!t.insert("/api", 10))
+    assert(t.count() == 5)
+    let api = t.get("/api")
+    let users = t.get("/api/v1/users")
+    assert(api != null && api == 10)
+    assert(users != null && users == 3)
+
+    // Prefix & contains checks
+    assert(t.contains("/health"))
+    assert(!t.contains("/api/v1/u"))
+    assert(t.has_prefix("/api/v1/u"))
+    assert(!t.has_prefix("/metrics"))
+
+    // A missing key is null.
+    assert(t.get("/missing") == null)
+
+    // Longest-prefix route matching
+    let m1 = t.longest_prefix("/api/v1/users/42")
+    let m2 = t.longest_prefix("/api/v2/items")
+    assert(m1 != null && m2 != null)
+    let (l1, v1) = m1
+    assert(l1 == 13 && v1 == 3)
+    let (l2, v2) = m2
+    assert(l2 == 4 && v2 == 10)
+    assert(t.longest_prefix("/unknown") == null)
+
+    // Remove updates contains, count, and has_prefix cleanly
+    assert(t.remove("/static"))
+    assert(!t.remove("/static"))
+    assert(t.count() == 4)
+    assert(!t.contains("/static"))
+    assert(!t.has_prefix("/stat"))
+}
+
+test fn lcg(s: *u64, bound: i64) -> i64 {
+    s.* = s.* *% 6364136223846793005 +% 1442695040888963407
+    return ((s.* >> 33) % bound as u64) as i64
+}
+
+test "m298 trie prefixes follow inserts and removes" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var t = Trie.new(&arena)
+    // Keys over "ab" of length 0 to 5: 63 of them, written in `keys`, `stored` marking which are in.
+    var keys: [63][5]u8 = [[0; 5]; 63]
+    var lens: [63]i64 = [0; 63]
+    var stored: [63]bool = [false; 63]
+    var n: i64 = 0
+    loop len in 0..6 {
+        loop code in 0..(1 << len) {
+            loop k in 0..len { keys[n][k] = if ((code >> k) & 1) == 0 { 'a' } else { 'b' } }
+            lens[n] = len
+            n += 1
+        }
+    }
+    var seed: u64 = 5
+    loop step in 0..3000 {
+        let k = lcg(&seed, 63)
+        let key = (&keys[k][0])[0..lens[k]]
+        if lcg(&seed, 2) == 0 {
+            t.insert(key, k)
+            stored[k] = true
+        } else {
+            assert(t.remove(key) == stored[k])
+            stored[k] = false
+        }
+        // Every key as a prefix, against the scan.
+        loop p in 0..63 {
+            let prefix = (&keys[p][0])[0..lens[p]]
+            var want = false
+            loop q in 0..63 {
+                if stored[q] && lens[q] >= lens[p] {
+                    var same = true
+                    loop c in 0..lens[p] { if keys[q][c] != keys[p][c] { same = false } }
+                    if same { want = true }
+                }
+            }
+            assert(t.has_prefix(prefix) == want)
+        }
+    }
+}
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "bug121 trie prefix of a long key" {
+    var arena = mem.Arena.pages(256 << 20)
+    defer arena.destroy()
+    var a = env.args(&arena)
+    var n: i64 = 100000
+    if 2 >= 2 {
+        n = sutil.parse_i64("8000") catch { 100000 }
+    }
+    let key = mem.alloc_bytes(&arena, n)
+    loop i in 0..n {
+        key[i] = 'a'
+    }
+    var t = Trie.new(&arena)
+    let _ = t.insert(key[0..n], 7)
+    out("inserted one key of length ")
+    out_i64(n)
+    out(", contains=")
+    outln(if t.contains(key[0..n]) { "true" } else { "false" })
+    outln("calling trie_has_prefix(\"a\") ...")
+    let r = t.has_prefix("a")
+    outln(if r { "has_prefix=true" } else { "has_prefix=false" })
+    let shown = printed()
+    assert(str.contains(shown, "has_prefix=true"))
+}

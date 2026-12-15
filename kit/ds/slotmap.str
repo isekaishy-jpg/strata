@@ -1,0 +1,304 @@
+//! A slot map: values behind handles that carry a generation, so a handle to a value that was
+//! removed is refused instead of reaching whatever the slot holds next.
+//!
+//! The values are kept together, in no particular order, so walking them is walking an array
+//! (`m.values()`, and `m.handle_at(i)` for the handle of the `i`th). Each handle names a slot, and
+//! the slot says where its value is now; removing a value moves the last one into its place and
+//! tells that one's slot. Inserting, removing and looking up take constant time.
+//!
+//! A slot's generation goes up each time its value is removed, and a handle is good only while
+//! its generation is the slot's. Generations start at 1, so the zero handle (`Handle.none()`) is
+//! never good; a slot whose generation reaches the top is not used again, rather than wrapping
+//! round to one an old handle could still carry. Every block comes from the allocator the map is
+//! made with.
+
+use std.mem
+use std.vec
+test use std.rand
+test use std.testing
+
+/// A value's name in its map: the slot it was given and that slot's generation then.
+up type Handle = {
+    index: u32,
+    generation: u32,
+}
+
+/// A handle no map ever gives, for a field that does not yet name a value.
+up fn Handle.none() -> Handle {
+    return Handle { index: 0, generation: 0 }
+}
+
+/// Whether two handles name the same value.
+up fn Handle.eq(a: Handle, b: Handle) -> bool {
+    return a.index == b.index && a.generation == b.generation
+}
+
+// A slot: its generation, and while it holds a value the place of that value; while free, the
+// next free slot (or `NO_SLOT`).
+type Slot = {
+    generation: u32,
+    occupied: bool,
+    // The value's place when occupied; the next free slot when not.
+    link: u32,
+}
+
+let NO_SLOT: u32 = 0xFFFFFFFF
+
+let TOP_GENERATION: u32 = 0xFFFFFFFF
+
+/// Values of `V` behind generational handles.
+up type SlotMap[V] = {
+    slots: vec.Vec[Slot],
+    values: vec.Vec[V],
+    // The slot of each value, in the same order as `values`.
+    owners: vec.Vec[u32],
+    free_head: u32,
+}
+
+/// An empty map that will allocate from `alloc`, which must outlive it.
+up fn SlotMap.new[V](alloc: mem.Allocator) -> SlotMap[V] {
+    return SlotMap[V] { slots: vec.Vec.new[Slot](alloc), values: vec.Vec.new[V](alloc), owners: vec.Vec.new[u32](alloc), free_head: NO_SLOT }
+}
+
+/// Free the map's memory. Its handles are good for nothing after.
+up fn SlotMap.free[V](m: *SlotMap[V]) {
+    m.slots.free()
+    m.values.free()
+    m.owners.free()
+    m.free_head = NO_SLOT
+}
+
+/// How many values the map holds.
+up fn SlotMap.len[V](m: *SlotMap[V]) -> i64 {
+    return m.values.len
+}
+
+// The slot `h` names, while it still names its value. Through a slice, which a `--debug` build
+// checks: a handle is the caller's, and may name a slot the map never had.
+fn live[V](m: *SlotMap[V], h: Handle) -> ?*Slot {
+    let slots = m.slots.slice()
+    let i = h.index as i64
+    if i >= slots.len {
+        return null
+    }
+    let s = &slots[i]
+    if !s.occupied || s.generation != h.generation {
+        return null
+    }
+    return s
+}
+
+/// Add `value`, giving the handle that names it.
+up fn SlotMap.insert[V](m: *SlotMap[V], value: V) -> Handle {
+    let place = m.values.len as u32
+    var index = m.free_head
+    if index != NO_SLOT {
+        let s = &m.slots.ptr[index as i64]
+        m.free_head = s.link
+        s.occupied = true
+        s.link = place
+    } else {
+        index = m.slots.len as u32
+        m.slots.push(Slot { generation: 1, occupied: true, link: place })
+    }
+    m.values.push(value)
+    m.owners.push(index)
+    return Handle { index: index, generation: m.slots.ptr[index as i64].generation }
+}
+
+/// Whether `h` still names a value of this map.
+up fn SlotMap.contains[V](m: *SlotMap[V], h: Handle) -> bool {
+    return live(m, h) != null
+}
+
+/// The value `h` names, or `null` if it was removed (or never this map's). The pointer is good
+/// until the map is next changed.
+up fn SlotMap.get[V](m: *SlotMap[V], h: Handle) -> ?*V {
+    let s = live(m, h)
+    if s == null {
+        return null
+    }
+    return &m.values.ptr[s.link as i64]
+}
+
+/// Take out the value `h` names, giving it back, or `null` if `h` names none. The handle, and
+/// every copy of it, is refused from then on.
+up fn SlotMap.remove[V](m: *SlotMap[V], h: Handle) -> ?V {
+    let s = live(m, h)
+    if s == null {
+        return null
+    }
+    let place = s.link as i64
+    let value = m.values.ptr[place]
+    // The last value takes the removed one's place, and its slot is told.
+    let last = m.values.len - 1
+    if place != last {
+        m.values.ptr[place] = m.values.ptr[last]
+        let moved = m.owners.ptr[last]
+        m.owners.ptr[place] = moved
+        m.slots.ptr[moved as i64].link = place as u32
+    }
+    let _ = m.values.pop()
+    let _ = m.owners.pop()
+    s.occupied = false
+    if s.generation == TOP_GENERATION {
+        // Retired: another generation would wrap round to one a handle may still carry.
+        s.link = NO_SLOT
+    } else {
+        s.generation += 1
+        s.link = m.free_head
+        m.free_head = h.index
+    }
+    return value
+}
+
+/// The values, together and in no particular order: `loop i, v in m.values()`. Good until the
+/// map is next changed.
+up fn SlotMap.values[V](m: *SlotMap[V]) -> []V {
+    return m.values.slice()
+}
+
+/// The handle of the `i`th value of `values()`.
+up fn SlotMap.handle_at[V](m: *SlotMap[V], i: i64) -> Handle {
+    let index = m.owners.ptr[i]
+    return Handle { index: index, generation: m.slots.ptr[index as i64].generation }
+}
+
+/// Remove every value. Every handle given so far is refused after, and the slots are used again.
+up fn SlotMap.clear[V](m: *SlotMap[V]) {
+    loop m.values.len > 0 {
+        let h = m.handle_at(m.values.len - 1)
+        let _ = m.remove(h)
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+test "a removed value's handle is refused, and its slot's next value is not reached through it" {
+    var m = SlotMap.new[i64](&testing.alloc)
+    defer m.free()
+    let a = m.insert(10)
+    let b = m.insert(20)
+    assert(m.len() == 2)
+    let got = m.remove(a)
+    assert(got != null && got == 10)
+    assert(!m.contains(a))
+    assert(m.get(a) == null)
+    assert(m.remove(a) == null)
+    // The slot `a` had is given again, with a new generation.
+    let c = m.insert(30)
+    assert(c.index == a.index && c.generation != a.generation)
+    assert(m.get(a) == null)
+    let pc = m.get(c)
+    assert(pc != null && pc.* == 30)
+    let pb = m.get(b)
+    assert(pb != null && pb.* == 20)
+    assert(!Handle.none().eq(a) && !m.contains(Handle.none()))
+    // A handle is equal to its copies and to nothing else, not even its slot at another generation.
+    let a2 = a
+    assert(a.eq(a2) && !a.eq(c) && !a.eq(b))
+    // A handle naming a slot the map has never had is refused, the first past the end included.
+    let past = Handle { index: 2, generation: 1 }
+    let far = Handle { index: 4000000000, generation: 1 }
+    assert(m.get(past) == null && !m.contains(far) && m.remove(past) == null)
+}
+
+test "removing moves the last value into the place, and its handle still finds it" {
+    var m = SlotMap.new[i64](&testing.alloc)
+    defer m.free()
+    var hs: [5]Handle = [Handle.none(); 5]
+    loop i in 0..5 {
+        hs[i] = m.insert(i * 100)
+    }
+    let _ = m.remove(hs[1])
+    let _ = m.remove(hs[0])
+    assert(m.len() == 3)
+    loop i in 2..5 {
+        let p = m.get(hs[i])
+        assert(p != null && p.* == i * 100)
+    }
+    // Walking the values gives each once, and `handle_at` its handle.
+    var sum: i64 = 0
+    loop i, v in m.values() {
+        sum += v
+        let p = m.get(m.handle_at(i))
+        assert(p != null && p.* == v)
+    }
+    assert(sum == 200 + 300 + 400)
+}
+
+test "a slot whose generation reaches the top is retired" {
+    var m = SlotMap.new[i64](&testing.alloc)
+    defer m.free()
+    let a = m.insert(1)
+    m.slots.ptr[a.index as i64].generation = TOP_GENERATION
+    let top = Handle { index: a.index, generation: TOP_GENERATION }
+    let _ = m.remove(top)
+    let b = m.insert(2)
+    assert(b.index != a.index && b.generation == 1)
+    assert(m.get(top) == null)
+}
+
+test "clear refuses every handle and the slots are used again" {
+    var m = SlotMap.new[i64](&testing.alloc)
+    defer m.free()
+    let a = m.insert(1)
+    let b = m.insert(2)
+    m.clear()
+    assert(m.len() == 0 && !m.contains(a) && !m.contains(b))
+    let c = m.insert(3)
+    assert(c.index < 2 && m.slots.len == 2)
+}
+
+// One handle and the value it was given, as the plain map of the test keeps them.
+type Kept = {
+    h: Handle,
+    v: i64,
+}
+
+test "random inserts and removes agree with a map of live handles" {
+    var rng = rand.Rng.new(7)
+    var m = SlotMap.new[i64](&testing.alloc)
+    defer m.free()
+    var live_ones = vec.Vec.new[Kept](&testing.alloc)
+    defer live_ones.free()
+    var dead = vec.Vec.new[Handle](&testing.alloc)
+    defer dead.free()
+    var next: i64 = 0
+    loop step in 0..20000 {
+        if live_ones.len == 0 || rng.next_range(0, 100) < 55 {
+            next += 1
+            let h = m.insert(next)
+            live_ones.push(Kept { h: h, v: next })
+        } else {
+            let k = rng.next_range(0, live_ones.len)
+            let gone = live_ones.ptr[k]
+            let got = m.remove(gone.h)
+            assert(got != null && got == gone.v)
+            live_ones.ptr[k] = live_ones.ptr[live_ones.len - 1]
+            let _ = live_ones.pop()
+            dead.push(gone.h)
+        }
+        if step % 997 == 0 {
+            assert(m.len() == live_ones.len)
+            loop k in live_ones.slice() {
+                let p = m.get(k.h)
+                assert(p != null && p.* == k.v)
+            }
+            loop d in dead.slice() {
+                assert(m.get(d) == null)
+            }
+            var total: i64 = 0
+            loop v in m.values() {
+                total += v
+            }
+            var want: i64 = 0
+            loop k in live_ones.slice() {
+                want += k.v
+            }
+            assert(total == want)
+        }
+    }
+    // Slots are used again: never more of them than values were ever held at once, plus one.
+    assert(m.slots.len <= 20000)
+}

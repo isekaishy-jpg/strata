@@ -1,0 +1,225 @@
+//! The LZ4 block format: a compressor and a validated decompressor.
+
+use std.vec
+use std.mem
+use std.str as sutil
+test use std.testing
+
+up type Lz4Err =
+    | Truncated
+    | InvalidOffset
+    | OutputOverflow
+
+fn read_u32_at(b: []u8, pos: i64) -> u32 {
+    let b0 = b[pos] as u32
+    let b1 = (b[pos + 1] as u32) << 8
+    let b2 = (b[pos + 2] as u32) << 16
+    let b3 = (b[pos + 3] as u32) << 24
+    return b0 | b1 | b2 | b3
+}
+
+fn hash4(v: u32) -> i64 {
+    return (((v *% 2654435761) >> 20) & 4095) as i64
+}
+
+fn push_extra_len(out: *vec.Vec[u8], extra: i64) {
+    var rem = extra
+    loop rem >= 255 {
+        out.push(255)
+        rem -= 255
+    }
+    out.push(rem as u8)
+}
+
+/// Compress `src` using the standard LZ4 block format.
+up fn compress(src: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    if src.len == 0 {
+        return out
+    }
+
+    var table: [4096]i32 = [-1; 4096]
+    var anchor: i64 = 0
+    var pos: i64 = 0
+    // LZ4 spec: last 5 bytes must be literals, match search stops at src.len - 12
+    let match_limit = src.len - 5
+    let mf_limit = src.len - 12
+
+    loop pos < mf_limit {
+        let cur4 = read_u32_at(src, pos)
+        let h = hash4(cur4)
+        let cand = table[h] as i64
+        table[h] = pos as i32
+
+        if cand >= 0 && (pos - cand) <= 65535 && (pos - cand) > 0 && read_u32_at(src, cand) == cur4 {
+            // Extend match greedily
+            var mlen: i64 = 4
+            loop pos + mlen < match_limit && src[cand + mlen] == src[pos + mlen] {
+                mlen += 1
+            }
+
+            let lit_len = pos - anchor
+            let mlen_minus4 = mlen - 4
+            let lit_tok = if lit_len >= 15 { 15 } else { lit_len }
+            let mat_tok = if mlen_minus4 >= 15 { 15 } else { mlen_minus4 }
+            out.push(((lit_tok << 4) | mat_tok) as u8)
+
+            if lit_len >= 15 {
+                push_extra_len(&out, lit_len - 15)
+            }
+            loop i in 0..lit_len {
+                out.push(src[anchor + i])
+            }
+
+            let off = (pos - cand) as u16
+            out.push((off & 0xff) as u8)
+            out.push(((off >> 8) & 0xff) as u8)
+
+            if mlen_minus4 >= 15 {
+                push_extra_len(&out, mlen_minus4 - 15)
+            }
+
+            pos += mlen
+            anchor = pos
+        } else {
+            pos += 1
+        }
+    }
+
+    // Emit final literal-only sequence
+    let rem_lits = src.len - anchor
+    let lit_tok = if rem_lits >= 15 { 15 } else { rem_lits }
+    out.push((lit_tok << 4) as u8)
+    if rem_lits >= 15 {
+        push_extra_len(&out, rem_lits - 15)
+    }
+    loop i in 0..rem_lits {
+        out.push(src[anchor + i])
+    }
+    return out
+}
+
+/// Decompress an LZ4 block with strict bounds and offset validation (`max_out_len` cap).
+up fn decompress(src: []u8, max_out_len: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! Lz4Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    var pos: i64 = 0
+
+    loop pos < src.len {
+        let token = src[pos]
+        pos += 1
+
+        var lit_len = ((token >> 4) & 0x0f) as i64
+        if lit_len == 15 {
+            loop {
+                if pos >= src.len {
+                    return err(Lz4Err.Truncated)
+                }
+                let b = src[pos] as i64
+                pos += 1
+                lit_len += b
+                if b != 255 {
+                    break
+                }
+            }
+        }
+
+        if pos + lit_len > src.len {
+            return err(Lz4Err.Truncated)
+        }
+        if out.len + lit_len > max_out_len {
+            return err(Lz4Err.OutputOverflow)
+        }
+        loop i in 0..lit_len {
+            out.push(src[pos + i])
+        }
+        pos += lit_len
+
+        // End of block after final literal run
+        if pos >= src.len {
+            break
+        }
+
+        if pos + 2 > src.len {
+            return err(Lz4Err.Truncated)
+        }
+        let off = (src[pos] as i64) | ((src[pos + 1] as i64) << 8)
+        pos += 2
+        if off == 0 || off > out.len {
+            return err(Lz4Err.InvalidOffset)
+        }
+
+        var match_len = ((token & 0x0f) as i64) + 4
+        if (token & 0x0f) == 15 {
+            loop {
+                if pos >= src.len {
+                    return err(Lz4Err.Truncated)
+                }
+                let b = src[pos] as i64
+                pos += 1
+                match_len += b
+                if b != 255 {
+                    break
+                }
+            }
+        }
+        if out.len + match_len > max_out_len {
+            return err(Lz4Err.OutputOverflow)
+        }
+
+        // Byte-by-byte copy to correctly support overlapping RLE-style matches
+        let copy_start = out.len - off
+        loop i in 0..match_len {
+            let b = out.ptr[copy_start + i]
+            out.push(b)
+        }
+    }
+
+    return ok(out)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "lz4" {
+    // 1. Highly repetitive text compresses dramatically and round-trips losslessly
+    let text = "Strata native x86_64 compiler! Strata native x86_64 compiler! Strata native x86_64 compiler! Strata native x86_64 compiler!"
+    var comp = compress(text, &testing.alloc)
+    defer comp.free()
+    assert(comp.len < text.len / 2)
+
+    var decomp = decompress(comp.slice(), 1024, &testing.alloc) catch { assert(false)
+    return }
+    defer decomp.free()
+    assert(sutil.eq(decomp.ptr[0..decomp.len], text))
+
+    // 2. Overlapping RLE-style run (400 identical 'Z' bytes)
+    var run: [400]u8 = ['Z'; 400]
+    var comp_run = compress(run[0..400], &testing.alloc)
+    defer comp_run.free()
+    assert(comp_run.len < 24)
+    var decomp_run = decompress(comp_run.slice(), 1024, &testing.alloc) catch { assert(false)
+    return }
+    defer decomp_run.free()
+    assert(decomp_run.len == 400)
+    loop i in 0..400 { assert(decomp_run.ptr[i] == 'Z') }
+
+    // 3. Empty & tiny incompressible input round-trip
+    let tiny = "hi"
+    var comp_tiny = compress(tiny, &testing.alloc)
+    defer comp_tiny.free()
+    var decomp_tiny = decompress(comp_tiny.slice(), 64, &testing.alloc) catch { assert(false)
+    return }
+    defer decomp_tiny.free()
+    assert(sutil.eq(decomp_tiny.ptr[0..decomp_tiny.len], tiny))
+
+    // 4. Invalid zero-offset stream must be rejected with InvalidOffset
+    let bad: [4]u8 = [0x10, 'A', 0x00, 0x00]
+    var got_err = false
+    let _ = decompress(bad[0..4], 64, &testing.alloc) catch |e| {
+        if e == Lz4Err.InvalidOffset { got_err = true }
+        vec.Vec.new[u8](&testing.alloc)
+    }
+    assert(got_err)
+}

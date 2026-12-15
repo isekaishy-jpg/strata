@@ -1,0 +1,747 @@
+//! A subset of TOML 1.0: `[table]` headers, `#` comments, basic `"..."` and literal `'...'`
+//! strings, integers (decimal, hexadecimal `0x`, with underscores), booleans and arrays, which may
+//! span lines. Keys and strings without escapes are views into the text; the rest comes from the
+//! allocator given to `parse`.
+
+use std.mem
+use std.vec
+use std.str as sutil
+use std.str
+test use std.env
+
+up type TomlErr =
+    | SyntaxError
+    | UnterminatedString
+    | UnterminatedArray
+    | InvalidNumber
+    | TypeMismatch
+    | TooDeep
+
+/// Arrays may nest this deep. The parser goes one call deeper per level, so a limit keeps a
+/// value such as 500 `[` from running it off the end of the stack.
+up let MAX_DEPTH: i64 = 128
+
+up type TomlVal =
+    | Str(str)
+    | Int(i64)
+    | Bool(bool)
+    | Array([]TomlVal)
+
+up type TomlEntry = {
+    table: str,
+    key: str,
+    value: TomlVal,
+}
+
+up type TomlDoc = {
+    entries: []TomlEntry,
+}
+
+type Parser = {
+    src: str,
+    pos: i64,
+    arena: mem.Allocator,
+    depth: i64,
+}
+
+fn is_ws(c: u8) -> bool {
+    return c == ' ' || c == '\t'
+}
+
+fn is_key_char(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn skip_ws(p: *Parser) {
+    loop p.pos < p.src.len && is_ws(p.src[p.pos]) {
+        p.pos += 1
+    }
+}
+
+fn skip_ws_and_comments_multiline(p: *Parser) {
+    loop p.pos < p.src.len {
+        let c = p.src[p.pos]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            p.pos += 1
+        } else if c == '#' {
+            loop p.pos < p.src.len && p.src[p.pos] != '\n' {
+                p.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn skip_rest_of_line(p: *Parser) -> void ! TomlErr {
+    skip_ws(p)
+    if p.pos >= p.src.len {
+        return ok()
+    }
+    if p.src[p.pos] == '#' {
+        loop p.pos < p.src.len && p.src[p.pos] != '\n' {
+            p.pos += 1
+        }
+    }
+    if p.pos < p.src.len && p.src[p.pos] == '\r' {
+        p.pos += 1
+    }
+    if p.pos < p.src.len {
+        if p.src[p.pos] == '\n' {
+            p.pos += 1
+            return ok()
+        }
+        return err(TomlErr.SyntaxError)
+    }
+    return ok()
+}
+
+fn parse_basic_str(p: *Parser) -> str ! TomlErr {
+    // Assumes p.src[p.pos] == '"'
+    p.pos += 1
+    let start = p.pos
+    var has_escape = false
+    var scan = p.pos
+    loop scan < p.src.len {
+        let c = p.src[scan]
+        if c == '\\' {
+            has_escape = true
+            scan += 2
+            continue
+        }
+        if c == '"' {
+            break
+        }
+        if c == '\n' || c == '\r' {
+            return err(TomlErr.UnterminatedString)
+        }
+        scan += 1
+    }
+    if scan >= p.src.len || p.src[scan] != '"' {
+        return err(TomlErr.UnterminatedString)
+    }
+    if !has_escape {
+        p.pos = scan + 1
+        return ok(p.src[start..scan])
+    }
+
+    // Unescape into Arena
+    let max_len = scan - start
+    let buf = mem.alloc_bytes(p.arena, max_len + 1)
+    var out_len: i64 = 0
+    var i = start
+    loop i < scan {
+        let c = p.src[i]
+        if c == '\\' && i + 1 < scan {
+            let esc = p.src[i + 1]
+            if esc == 'n' {
+                buf[out_len] = '\n'
+            } else if esc == 'r' {
+                buf[out_len] = '\r'
+            } else if esc == 't' {
+                buf[out_len] = '\t'
+            } else if esc == '\\' {
+                buf[out_len] = '\\'
+            } else if esc == '"' {
+                buf[out_len] = '"'
+            } else {
+                return err(TomlErr.SyntaxError)
+            }
+            out_len += 1
+            i += 2
+        } else {
+            buf[out_len] = c
+            out_len += 1
+            i += 1
+        }
+    }
+    buf[out_len] = 0
+    p.pos = scan + 1
+    return ok(buf[0..out_len])
+}
+
+fn parse_literal_str(p: *Parser) -> str ! TomlErr {
+    // Assumes p.src[p.pos] == '\''
+    p.pos += 1
+    let start = p.pos
+    loop p.pos < p.src.len && p.src[p.pos] != '\'' {
+        if p.src[p.pos] == '\n' || p.src[p.pos] == '\r' {
+            return err(TomlErr.UnterminatedString)
+        }
+        p.pos += 1
+    }
+    if p.pos >= p.src.len || p.src[p.pos] != '\'' {
+        return err(TomlErr.UnterminatedString)
+    }
+    let s = p.src[start..p.pos]
+    p.pos += 1
+    return ok(s)
+}
+
+fn parse_key(p: *Parser) -> str ! TomlErr {
+    skip_ws(p)
+    if p.pos >= p.src.len {
+        return err(TomlErr.SyntaxError)
+    }
+    if p.src[p.pos] == '"' {
+        return parse_basic_str(p)
+    }
+    if p.src[p.pos] == '\'' {
+        return parse_literal_str(p)
+    }
+    let start = p.pos
+    loop p.pos < p.src.len && is_key_char(p.src[p.pos]) {
+        p.pos += 1
+    }
+    if p.pos == start {
+        return err(TomlErr.SyntaxError)
+    }
+    return ok(p.src[start..p.pos])
+}
+
+fn parse_int(p: *Parser) -> i64 ! TomlErr {
+    var neg = false
+    if p.pos < p.src.len && (p.src[p.pos] == '-' || p.src[p.pos] == '+') {
+        neg = p.src[p.pos] == '-'
+        p.pos += 1
+    }
+    // Hexadecimal 0x...
+    if !neg && p.pos + 2 <= p.src.len && p.src[p.pos] == '0' && (p.src[p.pos + 1] == 'x' || p.src[p.pos + 1] == 'X') {
+        p.pos += 2
+        var val: i64 = 0
+        var digits: i64 = 0
+        loop p.pos < p.src.len {
+            let c = p.src[p.pos]
+            if c == '_' {
+                p.pos += 1
+                continue
+            }
+            var d: i64 = 0
+            if c >= '0' && c <= '9' {
+                d = (c - '0') as i64
+            } else if c >= 'a' && c <= 'f' {
+                d = ((c - 'a') as i64) + 10
+            } else if c >= 'A' && c <= 'F' {
+                d = ((c - 'A') as i64) + 10
+            } else {
+                break
+            }
+            // TOML integers are i64: a hex value past 0x7fffffffffffffff does not fit.
+            if val > (0x7fffffffffffffff - d) / 16 {
+                return err(TomlErr.InvalidNumber)
+            }
+            val = val * 16 + d
+            digits += 1
+            p.pos += 1
+        }
+        if digits == 0 {
+            return err(TomlErr.InvalidNumber)
+        }
+        return ok(val)
+    }
+
+    // The magnitude, as a u64, up to 2^63 for a negative number and 2^63 - 1 otherwise: a
+    // value that does not fit an i64 is InvalidNumber, never a wrapped one.
+    let limit: u64 = if neg { 0x8000000000000000 } else { 0x7fffffffffffffff }
+    var val: u64 = 0
+    var digits: i64 = 0
+    loop p.pos < p.src.len {
+        let c = p.src[p.pos]
+        if c == '_' {
+            p.pos += 1
+            continue
+        }
+        if !is_digit(c) {
+            break
+        }
+        let d = (c - '0') as u64
+        if val > (limit - d) / 10 {
+            return err(TomlErr.InvalidNumber)
+        }
+        val = val * 10 + d
+        digits += 1
+        p.pos += 1
+    }
+    if digits == 0 {
+        return err(TomlErr.InvalidNumber)
+    }
+    if neg {
+        return ok((0 -% val) as i64)
+    }
+    return ok(val as i64)
+}
+
+fn parse_value(p: *Parser) -> TomlVal ! TomlErr {
+    skip_ws(p)
+    if p.pos >= p.src.len {
+        return err(TomlErr.SyntaxError)
+    }
+    let c = p.src[p.pos]
+    if c == '"' {
+        let s = try parse_basic_str(p)
+        return ok(TomlVal.Str(s))
+    }
+    if c == '\'' {
+        let s = try parse_literal_str(p)
+        return ok(TomlVal.Str(s))
+    }
+    if c == '[' {
+        if p.depth >= MAX_DEPTH {
+            return err(TomlErr.TooDeep)
+        }
+        p.depth += 1
+        defer p.depth -= 1
+        p.pos += 1
+        var items = vec.Vec.new[TomlVal](p.arena)
+        defer items.free()
+        loop {
+            skip_ws_and_comments_multiline(p)
+            if p.pos >= p.src.len {
+                return err(TomlErr.UnterminatedArray)
+            }
+            if p.src[p.pos] == ']' {
+                p.pos += 1
+                break
+            }
+            let elem = try parse_value(p)
+            items.push(elem)
+            skip_ws_and_comments_multiline(p)
+            if p.pos >= p.src.len {
+                return err(TomlErr.UnterminatedArray)
+            }
+            if p.src[p.pos] == ',' {
+                p.pos += 1
+            } else if p.src[p.pos] == ']' {
+                p.pos += 1
+                break
+            } else {
+                return err(TomlErr.SyntaxError)
+            }
+        }
+        let raw = mem.alloc_array[TomlVal](p.arena, items.len)
+        loop idx in 0..items.len { raw[idx] = items.ptr[idx] }
+        return ok(TomlVal.Array(raw[0..items.len]))
+    }
+    if p.pos + 4 <= p.src.len && sutil.eq(p.src[p.pos..(p.pos + 4)], "true") {
+        let end = p.pos + 4
+        if end == p.src.len || !is_key_char(p.src[end]) {
+            p.pos = end
+            return ok(TomlVal.Bool(true))
+        }
+    }
+    if p.pos + 5 <= p.src.len && sutil.eq(p.src[p.pos..(p.pos + 5)], "false") {
+        let end = p.pos + 5
+        if end == p.src.len || !is_key_char(p.src[end]) {
+            p.pos = end
+            return ok(TomlVal.Bool(false))
+        }
+    }
+    if is_digit(c) || c == '-' || c == '+' {
+        let n = try parse_int(p)
+        return ok(TomlVal.Int(n))
+    }
+    return err(TomlErr.SyntaxError)
+}
+
+/// Parse a TOML document into an Arena-backed `TomlDoc`.
+up fn parse(src: str, arena: mem.Allocator) -> TomlDoc ! TomlErr {
+    var p = Parser {
+        src: src,
+        pos: 0,
+        arena: arena,
+        depth: 0,
+    }
+    var list = vec.Vec.new[TomlEntry](arena)
+    defer list.free()
+
+    var cur_table: str = ""
+
+    loop {
+        skip_ws_and_comments_multiline(&p)
+        if p.pos >= p.src.len {
+            break
+        }
+        if p.src[p.pos] == '[' {
+            p.pos += 1
+            let start = p.pos
+            loop p.pos < p.src.len && p.src[p.pos] != ']' && p.src[p.pos] != '\n' {
+                p.pos += 1
+            }
+            if p.pos >= p.src.len || p.src[p.pos] != ']' {
+                return err(TomlErr.SyntaxError)
+            }
+            cur_table = sutil.trim(p.src[start..p.pos])
+            p.pos += 1
+            let _ = try skip_rest_of_line(&p)
+            continue
+        }
+
+        let key = try parse_key(&p)
+        skip_ws(&p)
+        if p.pos >= p.src.len || p.src[p.pos] != '=' {
+            return err(TomlErr.SyntaxError)
+        }
+        p.pos += 1
+        let val = try parse_value(&p)
+        let _ = try skip_rest_of_line(&p)
+        list.push(TomlEntry {
+            table: cur_table,
+            key: key,
+            value: val,
+        })
+    }
+
+    let raw = mem.alloc_array[TomlEntry](arena, list.len)
+    loop i in 0..list.len { raw[i] = list.ptr[i] }
+    return ok(TomlDoc { entries: raw[0..list.len] })
+}
+
+up fn TomlDoc.entry_count(doc: *TomlDoc) -> i64 {
+    return doc.entries.len
+}
+
+/// The value of `key` in `table`, or null when there is none.
+up fn TomlDoc.get(doc: *TomlDoc, table: str, key: str) -> ?TomlVal {
+    loop e in doc.entries {
+        if sutil.eq(e.table, table) && sutil.eq(e.key, key) {
+            return e.value
+        }
+    }
+    return null
+}
+
+/// The string value of `key`: null when there is none, `TypeMismatch` when it is not a string.
+up fn TomlDoc.get_str(doc: *TomlDoc, table: str, key: str) -> ?str ! TomlErr {
+    let v = doc.get(table, key)
+    if v == null { return ok(null) }
+    return match v {
+        TomlVal.Str(s) => ok(s)
+        _ => err(TomlErr.TypeMismatch)
+    }
+}
+
+up fn TomlDoc.get_i64(doc: *TomlDoc, table: str, key: str) -> ?i64 ! TomlErr {
+    let v = doc.get(table, key)
+    if v == null { return ok(null) }
+    return match v {
+        TomlVal.Int(n) => ok(n)
+        _ => err(TomlErr.TypeMismatch)
+    }
+}
+
+up fn TomlDoc.get_bool(doc: *TomlDoc, table: str, key: str) -> ?bool ! TomlErr {
+    let v = doc.get(table, key)
+    if v == null { return ok(null) }
+    return match v {
+        TomlVal.Bool(b) => ok(b)
+        _ => err(TomlErr.TypeMismatch)
+    }
+}
+
+up fn TomlDoc.get_array(doc: *TomlDoc, table: str, key: str) -> ?[]TomlVal ! TomlErr {
+    let v = doc.get(table, key)
+    if v == null { return ok(null) }
+    return match v {
+        TomlVal.Array(a) => ok(a)
+        _ => err(TomlErr.TypeMismatch)
+    }
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "toml" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+
+    let manifest = r#"
+# Strata package manifest
+[package]
+name = "ColorMixer" # inline comment
+version = "0.1.0"
+entry = "src/main.str"
+gui = true
+stack_kb = 1_024
+offset = -16
+magic = 0x5a4d
+
+[build.windows]
+sdk_path = 'C:\Windows\System32'
+greeting = "hello\nworld"
+targets = [
+    "exe",
+    "dll",
+    # comment inside array
+    "obj",
+]
+ports = [80, 443, 8080]
+"#
+
+    let doc = parse(manifest, &arena) catch { assert(false)
+    return }
+    assert(doc.entry_count() == 11)
+
+    let name = doc.get_str("package", "name") catch { assert(false)
+    return }
+    assert(name != null)
+    assert(str.eq(name, "ColorMixer"))
+
+    let gui = doc.get_bool("package", "gui") catch { assert(false)
+    return }
+    assert(gui != null)
+    assert(gui)
+
+    let stack_kb = doc.get_i64("package", "stack_kb") catch { assert(false)
+    return }
+    assert(stack_kb != null)
+    let offset = doc.get_i64("package", "offset") catch { assert(false)
+    return }
+    assert(offset != null)
+    let magic = doc.get_i64("package", "magic") catch { assert(false)
+    return }
+    assert(magic != null)
+    assert(stack_kb == 1024 && offset == -16 && magic == 0x5a4d)
+
+    let sdk = doc.get_str("build.windows", "sdk_path") catch { assert(false)
+    return }
+    assert(sdk != null)
+    assert(str.eq(sdk, r"C:\Windows\System32"))
+
+    let greeting = doc.get_str("build.windows", "greeting") catch { assert(false)
+    return }
+    assert(greeting != null)
+    assert(greeting.len == 11 && greeting[5] == '\n')
+
+    let targets = doc.get_array("build.windows", "targets") catch { assert(false)
+    return }
+    assert(targets != null)
+    assert(targets.len == 3)
+    let t1 = match targets[1] {
+        TomlVal.Str(s) => s
+        _ => ""
+    }
+    assert(str.eq(t1, "dll"))
+
+    let ports = doc.get_array("build.windows", "ports") catch { assert(false)
+    return }
+    assert(ports != null)
+    assert(ports.len == 3)
+    let p2 = match ports[2] {
+        TomlVal.Int(n) => n
+        _ => 0
+    }
+    assert(p2 == 8080)
+
+    // A missing key is null; a value of another type is TypeMismatch.
+    let missing = doc.get_str("package", "missing") catch { assert(false)
+    return }
+    assert(missing == null)
+    var errs: i64 = 0
+    let _ = doc.get_i64("package", "name") catch |e| {
+        if e == TomlErr.TypeMismatch { errs += 1 }
+        null
+    }
+    assert(errs == 1)
+}
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test fn show_int(doc: str, arena: *mem.Arena) {
+    out(doc)
+    out("  -> ")
+    var d = parse(doc, arena) catch {
+        outln("error")
+        return
+    }
+    let v = d.get_i64("", "a") catch {
+        outln("ok, but a is not an integer")
+        return
+    }
+    if v == null {
+        outln("ok, but there is no a")
+        return
+    }
+    out("ok, a = ")
+    outln_i64(v)
+}
+
+test "bug114 toml nested too deep is an error" {
+    var arena = mem.Arena.pages(256 << 20)
+    defer arena.destroy()
+    var a = env.args(&arena)
+    let which = if 3 >= 2 { "deep" } else { "big" }
+    if sutil.eq(which, "big") {
+        show_int("a = 9223372036854775807", &arena)
+        show_int("a = 9223372036854775808", &arena)
+        show_int("a = 0xFFFFFFFFFFFFFFFFFF", &arena)
+        show_int("a = 99999999999999999999999", &arena)
+        show_int("a = -9223372036854775808", &arena)
+        outln("expected: InvalidNumber for lines 2-4 (tomllib gives the exact big value), -9223372036854775808 for line 5")
+    }
+    if sutil.eq(which, "lax") {
+        show_int("a = 1_", &arena)
+        show_int("a = 1__2", &arena)
+        show_int("a = 01", &arena)
+        show_int("a = +0x10", &arena)
+        show_int("a = +_9", &arena)
+        show_int("a = 1\na = 2", &arena)
+        outln("expected: an error for each (tomllib rejects all six)")
+    }
+    if sutil.eq(which, "esc") {
+        var d = parse("a = \"x\\u0041\\b\\f\"", &arena) catch {
+            outln("a = \"x\\u0041\\b\\f\"  -> error      expected: the 4-byte string x A BS FF")
+            return
+        }
+        outln("parsed")
+    }
+    if sutil.eq(which, "deep") {
+        let n = if 3 >= 3 { sutil.parse_i64("100000") catch { 100000 } } else { 100000 }
+        let buf = mem.alloc_bytes(&arena, 2 * n + 4)
+        buf[0] = 'a'
+        buf[1] = ' '
+        buf[2] = '='
+        buf[3] = ' '
+        loop i in 0..n {
+            buf[4 + i] = '['
+            buf[4 + n + i] = ']'
+        }
+        out("parsing a = ")
+        out_i64(n)
+        outln(" nested arrays ...")
+        var d = parse(buf[0..(2 * n + 4)], &arena) catch {
+            outln("error")
+            return
+        }
+        outln("parsed ok")
+    }
+    let shown = printed()
+    assert(str.ends_with(shown, "error\n"))
+}
+
+test fn show_int_9(doc: str, arena: *mem.Arena) {
+    out(doc)
+    out("  -> ")
+    var d = parse(doc, arena) catch {
+        outln("error")
+        return
+    }
+    let v = d.get_i64("", "a") catch {
+        outln("ok, but a is not an integer")
+        return
+    }
+    if v == null {
+        outln("ok, but there is no a")
+        return
+    }
+    out("ok, a = ")
+    outln_i64(v)
+}
+
+test "bug113 toml numbers past i64" {
+    var arena = mem.Arena.pages(256 << 20)
+    defer arena.destroy()
+    var a = env.args(&arena)
+    let which = if 2 >= 2 { "big" } else { "big" }
+    if sutil.eq(which, "big") {
+        show_int_9("a = 9223372036854775807", &arena)
+        show_int_9("a = 9223372036854775808", &arena)
+        show_int_9("a = 0xFFFFFFFFFFFFFFFFFF", &arena)
+        show_int_9("a = 99999999999999999999999", &arena)
+        show_int_9("a = -9223372036854775808", &arena)
+        outln("expected: InvalidNumber for lines 2-4 (tomllib gives the exact big value), -9223372036854775808 for line 5")
+    }
+    if sutil.eq(which, "lax") {
+        show_int_9("a = 1_", &arena)
+        show_int_9("a = 1__2", &arena)
+        show_int_9("a = 01", &arena)
+        show_int_9("a = +0x10", &arena)
+        show_int_9("a = +_9", &arena)
+        show_int_9("a = 1\na = 2", &arena)
+        outln("expected: an error for each (tomllib rejects all six)")
+    }
+    if sutil.eq(which, "esc") {
+        var d = parse("a = \"x\\u0041\\b\\f\"", &arena) catch {
+            outln("a = \"x\\u0041\\b\\f\"  -> error      expected: the 4-byte string x A BS FF")
+            return
+        }
+        outln("parsed")
+    }
+    if sutil.eq(which, "deep") {
+        let n = if 2 >= 3 { sutil.parse_i64("") catch { 100000 } } else { 100000 }
+        let buf = mem.alloc_bytes(&arena, 2 * n + 4)
+        buf[0] = 'a'
+        buf[1] = ' '
+        buf[2] = '='
+        buf[3] = ' '
+        loop i in 0..n {
+            buf[4 + i] = '['
+            buf[4 + n + i] = ']'
+        }
+        out("parsing a = ")
+        out_i64(n)
+        outln(" nested arrays ...")
+        var d = parse(buf[0..(2 * n + 4)], &arena) catch {
+            outln("error")
+            return
+        }
+        outln("parsed ok")
+    }
+    let shown = printed()
+    assert(str.contains(shown, "a = 9223372036854775808  -> error"))
+    assert(str.contains(shown, "a = 0xFFFFFFFFFFFFFFFFFF  -> error"))
+    assert(str.contains(shown, "a = -9223372036854775808  -> ok, a = -9223372036854775808"))
+}

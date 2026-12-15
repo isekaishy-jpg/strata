@@ -1,0 +1,174 @@
+//! Paragraph measurements in physical pixels. All text ranges stay in UTF-8 document bytes.
+use kit.text.font
+use std.mem
+use std.utf8
+use std.windows.Win32.Globalization as script
+
+up type Align = | Start | Left | Center | Right | Justify
+up type Vertical = | Top | Middle | Bottom
+up type Overflow = | Clip | Ellipsis | Visible
+let no_tabs: ?*i32 = null
+up type Format = {
+    width: i32 = 0, height: i32 = 0, wrap: bool = true, max_lines: i64 = 0,
+    align: Align = Align.Start, vertical: Vertical = Vertical.Top, overflow: Overflow = Overflow.Clip,
+    direction: font.Direction = font.Direction.LeftToRight, auto_direction: bool = true,
+    line_height: i32 = 0, gap: i32 = 0, before: i32 = 0, after: i32 = 0,
+    indent: i32 = 0, first_indent: i32 = 0,
+    letter_spacing: i32 = 0, word_spacing: i32 = 0,
+    tab_interval: i32 = 0, tab_stops: []i32 = mem.view(no_tabs, 0),
+}
+
+up fn Format.valid(self: *Format) -> bool {
+    let first = self.indent as i64 + self.first_indent as i64
+    if self.width < 0 || self.height < 0 || self.max_lines < 0 || self.gap < 0 || self.line_height < 0 ||
+        self.before < 0 || self.after < 0 || self.indent < 0 || first < 0 || first > 2147483647 ||
+        self.tab_interval < 0 { return false }
+    var last: i32 = 0
+    loop i in 0..self.tab_stops.len {
+        if self.tab_stops[i] <= last { return false }
+        last = self.tab_stops[i]
+    }
+    return true
+}
+
+up fn Format.same(self: *Format, other: *Format) -> bool {
+    if self.width != other.width || self.height != other.height || self.wrap != other.wrap ||
+        self.max_lines != other.max_lines || self.align != other.align || self.vertical != other.vertical ||
+        self.overflow != other.overflow || self.direction != other.direction || self.auto_direction != other.auto_direction ||
+        self.line_height != other.line_height || self.gap != other.gap || self.before != other.before ||
+        self.after != other.after || self.indent != other.indent || self.first_indent != other.first_indent ||
+        self.letter_spacing != other.letter_spacing || self.word_spacing != other.word_spacing ||
+        self.tab_interval != other.tab_interval || self.tab_stops.len != other.tab_stops.len { return false }
+    loop i in 0..self.tab_stops.len {
+        if self.tab_stops[i] != other.tab_stops[i] { return false }
+    }
+    return true
+}
+
+// Resolve once per hard paragraph, so a wrapped continuation inherits its base direction.
+up fn Format.resolve(self: *Format, text: str) -> font.Direction {
+    if !self.auto_direction { return self.direction }
+    var at: i64 = 0
+    loop at < text.len {
+        let (cp, n) = utf8.decode_at(text, at) catch { return self.direction }
+        at += n
+        if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) { return font.Direction.LeftToRight }
+        if cp < 128 { continue }
+        var units: [2]u16 = [cp as u16, 0]
+        var count: i32 = 1
+        if cp > 65535 {
+            units[0] = (55296 + ((cp - 65536) >> 10)) as u16
+            units[1] = (56320 + ((cp - 65536) & 1023)) as u16
+            count = 2
+        }
+        var kind: [2]u16 = [0; 2]
+        if script.GetStringTypeW(script.CT_CTYPE2, &units[0], count, &kind[0]) != 0 {
+            if kind[0] as u32 == script.C2_RIGHTTOLEFT { return font.Direction.RightToLeft }
+            if kind[0] as u32 == script.C2_LEFTTORIGHT { return font.Direction.LeftToRight }
+        }
+    }
+    return self.direction
+}
+
+fn next_cluster(line: *font.Line, attrs: ?*script.SCRIPT_LOGATTR, cp: i32) -> i32 {
+    var end = cp + 1
+    loop !line.caret_stop(attrs, end) { end += 1 }
+    return end
+}
+
+fn advance(f: *Format, unit: u16, x: i64, natural: i64) -> i64 {
+    if unit == 9 {
+        var stop: i64 = 0
+        loop i in 0..f.tab_stops.len {
+            stop = f.tab_stops[i] as i64
+            if stop > x { return stop - x }
+        }
+        if f.tab_interval > 0 {
+            let interval = f.tab_interval as i64
+            return interval - (x - stop) % interval
+        }
+    }
+    if unit == 32 || unit == 160 {
+        let spaced = natural + f.word_spacing as i64
+        return if spaced > 0 { spaced } else { 1 as i64 }
+    }
+    return natural
+}
+
+fn tracking(f: *Format, width: i64) -> i64 {
+    if width <= 0 { return 0 }
+    let extra = f.letter_spacing as i64
+    return if width + extra > 0 { extra } else { 1 - width }
+}
+
+// Fit by whole native cursor clusters. A forced wrap always consumes at least one.
+up fn Format.fit(self: *Format, line: *font.Line, widths: *i32, start: i32, available: i32, wrap: bool) -> i32 {
+    let attrs = script.ScriptString_pLogAttr(line.analysis)
+    var cp = start
+    var soft = start
+    var x: i64 = 0
+    loop cp < line.units {
+        let first = cp
+        let end = next_cluster(line, attrs, cp)
+        var natural: i64 = 0
+        loop cp < end { natural += widths[cp] as i64
+            cp += 1 }
+        let width = advance(self, line.wide_of()[first], x, natural)
+        x += width
+        if x > available as i64 {
+            if wrap && first == start { return end }
+            return if wrap && soft > start { soft } else { first }
+        }
+        if line.wide_of()[first] != 9 { x += tracking(self, width) }
+        if cp < line.units && attrs != null && (attrs[cp]._bitfield & 1) != 0 { soft = cp }
+    }
+    return cp
+}
+
+// Feed adjusted logical advances back into the native layout for painting and hit testing.
+up fn Format.adjust(self: *Format, line: *font.Line, face: *font.Face, text: str, direction: font.Direction,
+    origin: i64, spans: []font.FaceSpan, justify_to: i32) -> bool {
+    if line.units == 0 || (self.letter_spacing == 0 && self.word_spacing == 0 && self.tab_interval == 0 &&
+        self.tab_stops.len == 0 && justify_to == 0) { return true }
+    let widths = mem.alloc_temp(line.units as i64 * 4) as *i32
+    defer mem.free_temp(widths as ?*u8)
+    if !line.logical_widths(widths) { return false }
+    let attrs = script.ScriptString_pLogAttr(line.analysis)
+    var x: i64 = 0
+    var cp: i32 = 0
+    var spaces: i64 = 0
+    var after_tab: i32 = 0
+    var last = line.units
+    loop last > 0 && (line.wide_of()[last - 1] == 32 || line.wide_of()[last - 1] == 9) { last -= 1 }
+    loop cp < line.units {
+        let first = cp
+        let end = next_cluster(line, attrs, cp)
+        var natural: i64 = 0
+        loop cp < end { natural += widths[cp] as i64
+            cp += 1 }
+        let unit = line.wide_of()[first]
+        var width = advance(self, unit, x, natural)
+        if end < line.units && unit != 9 { width += tracking(self, width) }
+        x += width
+        if x > 2147483647 { return false }
+        widths[first] += (width - natural) as i32
+        // Stretch only text after the final tab so its stop remains fixed.
+        if unit == 9 {
+            after_tab = end
+            spaces = 0
+        }
+        if unit == 32 && first < last { spaces += 1 }
+    }
+    var extra = justify_to as i64 - x
+    if extra > 0 && spaces > 0 {
+        loop i in after_tab as i64..last as i64 {
+            if line.wide_of()[i] == 32 {
+                let add = extra / spaces
+                widths[i] += add as i32
+                extra -= add
+                spaces -= 1
+            }
+        }
+    }
+    return line.shape_advances(line.dc, face, text, direction, origin, spans, widths)
+}

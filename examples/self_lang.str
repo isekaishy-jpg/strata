@@ -1,0 +1,586 @@
+// examples/self_lang.str — Self-Hosting Milestone VI:
+// Multi-Statement Imperative Compiler (var, assignment, if, loop, return, arithmetic, comparisons)
+// written 100% in Strata -> Native x86_64 Machine Code -> Standalone Windows PE32+ .exe!
+
+use std.io
+use std.mem
+use std.vec
+use std.map
+use std.str as sutil
+use std.bin
+use std.fs
+use std.proc
+use std.fmt
+use std.env
+use std.path
+
+// ---------------------------------------------------------------------------
+// 1. Lexer
+// ---------------------------------------------------------------------------
+
+type Tok =
+    | Num(i64)
+    | Ident(str)
+    | KwVar
+    | KwIf
+    | KwLoop
+    | KwReturn
+    | Plus
+    | Minus
+    | Star
+    | Slash
+    | Percent
+    | Eq
+    | EqEq
+    | Ne
+    | Lt
+    | Le
+    | Gt
+    | Ge
+    | LParen
+    | RParen
+    | LBrace
+    | RBrace
+    | Eof
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_alpha(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn lex(src: str) -> vec.Vec[Tok] {
+    var out = vec.Vec.new[Tok](&mem.heap)
+    var i: i64 = 0
+    loop i < src.len {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if is_digit(c) {
+            var v: i64 = 0
+            loop i < src.len && is_digit(src[i]) {
+                v = v * 10 + ((src[i] - '0') as i64)
+                i += 1
+            }
+            out.push(Tok.Num(v))
+            continue
+        }
+        if is_alpha(c) {
+            let start = i
+            loop i < src.len && (is_alpha(src[i]) || is_digit(src[i])) {
+                i += 1
+            }
+            let word = src[start..i]
+            if sutil.eq(word, "var") {
+                out.push(Tok.KwVar)
+            } else if sutil.eq(word, "if") {
+                out.push(Tok.KwIf)
+            } else if sutil.eq(word, "loop") {
+                out.push(Tok.KwLoop)
+            } else if sutil.eq(word, "return") {
+                out.push(Tok.KwReturn)
+            } else {
+                out.push(Tok.Ident(word))
+            }
+            continue
+        }
+        let next: u8 = if i + 1 < src.len { src[i + 1] } else { 0 }
+        if c == '=' && next == '=' {
+            out.push(Tok.EqEq)
+            i += 2
+        } else if c == '!' && next == '=' {
+            out.push(Tok.Ne)
+            i += 2
+        } else if c == '<' && next == '=' {
+            out.push(Tok.Le)
+            i += 2
+        } else if c == '>' && next == '=' {
+            out.push(Tok.Ge)
+            i += 2
+        } else if c == '=' {
+            out.push(Tok.Eq)
+            i += 1
+        } else if c == '<' {
+            out.push(Tok.Lt)
+            i += 1
+        } else if c == '>' {
+            out.push(Tok.Gt)
+            i += 1
+        } else if c == '+' {
+            out.push(Tok.Plus)
+            i += 1
+        } else if c == '-' {
+            out.push(Tok.Minus)
+            i += 1
+        } else if c == '*' {
+            out.push(Tok.Star)
+            i += 1
+        } else if c == '/' {
+            out.push(Tok.Slash)
+            i += 1
+        } else if c == '%' {
+            out.push(Tok.Percent)
+            i += 1
+        } else if c == '(' {
+            out.push(Tok.LParen)
+            i += 1
+        } else if c == ')' {
+            out.push(Tok.RParen)
+            i += 1
+        } else if c == '{' {
+            out.push(Tok.LBrace)
+            i += 1
+        } else if c == '}' {
+            out.push(Tok.RBrace)
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    out.push(Tok.Eof)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Single-Pass Recursive-Descent Compiler -> x86_64 Machine Code
+// ---------------------------------------------------------------------------
+
+type Compiler = {
+    toks: []Tok,
+    pos: i64,
+    code: bin.Writer,
+    vars: map.StrMap[i64],
+    next_slot: i64,
+}
+
+fn patch_i32_le(c: *Compiler, off: i64, val: i64) {
+    let v = val as u64
+    let ptr = c.code.buf.ptr
+    ptr[off + 0] = (v & 0xff) as u8
+    ptr[off + 1] = ((v >> 8) & 0xff) as u8
+    ptr[off + 2] = ((v >> 16) & 0xff) as u8
+    ptr[off + 3] = ((v >> 24) & 0xff) as u8
+}
+
+fn emit_load_var(c: *Compiler, disp: i64) {
+    // mov rax, [rbp + disp8] (48 8B 45 <disp8>)
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x8b)
+    c.code.write_u8(0x45)
+    c.code.write_u8((disp & 0xff) as u8)
+}
+
+fn emit_store_var(c: *Compiler, disp: i64) {
+    // mov [rbp + disp8], rax (48 89 45 <disp8>)
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x89)
+    c.code.write_u8(0x45)
+    c.code.write_u8((disp & 0xff) as u8)
+}
+
+fn bin_prec(tok: Tok) -> i64 {
+    return match tok {
+        Tok.EqEq | Tok.Ne | Tok.Lt | Tok.Le | Tok.Gt | Tok.Ge => 5
+        Tok.Plus | Tok.Minus => 10
+        Tok.Star | Tok.Slash | Tok.Percent => 20
+        _ => 0
+    }
+}
+
+fn compile_expr(c: *Compiler, min_prec: i64) {
+    // Prefix / primary -> result in RAX
+    match c.toks[c.pos] {
+        Tok.Num(v) => {
+            c.pos += 1
+            // mov rax, imm64
+            c.code.write_u8(0x48)
+            c.code.write_u8(0xb8)
+            c.code.write_u64_le(v as u64)
+        }
+        Tok.Ident(name) => {
+            c.pos += 1
+            let disp_found = c.vars.get(name)
+            let disp = if disp_found != null { disp_found } else { -8 }
+            emit_load_var(c, disp)
+        }
+        Tok.LParen => {
+            c.pos += 1
+            compile_expr(c, 1)
+            match c.toks[c.pos] {
+                Tok.RParen => { c.pos += 1 }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    // Infix Pratt loop
+    loop {
+        let op = c.toks[c.pos]
+        let prec = bin_prec(op)
+        if prec < min_prec {
+            break
+        }
+        c.pos += 1
+        c.code.write_u8(0x50) // push rax (LHS)
+        compile_expr(c, prec + 1)
+        // mov rcx, rax (RHS); pop rax (LHS)
+        c.code.write_u8(0x48)
+        c.code.write_u8(0x89)
+        c.code.write_u8(0xc1)
+        c.code.write_u8(0x58)
+
+        match op {
+            Tok.Plus => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x01)
+                c.code.write_u8(0xc8)
+            }
+            Tok.Minus => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x29)
+                c.code.write_u8(0xc8)
+            }
+            Tok.Star => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0xaf)
+                c.code.write_u8(0xc1)
+            }
+            Tok.Slash => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x99)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0xf7)
+                c.code.write_u8(0xf9)
+            }
+            Tok.Percent => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x99)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0xf7)
+                c.code.write_u8(0xf9)
+                // mov rax, rdx
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xd0)
+            }
+            Tok.EqEq | Tok.Ne | Tok.Lt | Tok.Le | Tok.Gt | Tok.Ge => {
+                // cmp rax, rcx (48 39 C8)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x39)
+                c.code.write_u8(0xc8)
+                let cc: u8 = match op {
+                    Tok.EqEq => 0x94
+                    Tok.Ne => 0x95
+                    Tok.Lt => 0x9c
+                    Tok.Le => 0x9e
+                    Tok.Gt => 0x9f
+                    _ => 0x9d
+                }
+                // setcc al (0F <cc> C0); movzx rax, al (48 0F B6 C0)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(cc)
+                c.code.write_u8(0xc0)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0xb6)
+                c.code.write_u8(0xc0)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compile_stmts(c: *Compiler, stop_on_rbrace: bool) {
+    loop {
+        match c.toks[c.pos] {
+            Tok.Eof => { break }
+            Tok.RBrace => {
+                if stop_on_rbrace {
+                    c.pos += 1
+                }
+                break
+            }
+            Tok.KwVar => {
+                c.pos += 1
+                var name: str = ""
+                match c.toks[c.pos] {
+                    Tok.Ident(n) => {
+                        name = n
+                        c.pos += 1
+                    }
+                    _ => {}
+                }
+                match c.toks[c.pos] {
+                    Tok.Eq => { c.pos += 1 }
+                    _ => {}
+                }
+                compile_expr(c, 1)
+                let disp = c.next_slot
+                c.next_slot -= 8
+                c.vars.insert(name, disp)
+                emit_store_var(c, disp)
+            }
+            Tok.Ident(name) => {
+                c.pos += 1
+                match c.toks[c.pos] {
+                    Tok.Eq => { c.pos += 1 }
+                    _ => {}
+                }
+                compile_expr(c, 1)
+                let disp_found = c.vars.get(name)
+                let disp = if disp_found != null { disp_found } else { -8 }
+                emit_store_var(c, disp)
+            }
+            Tok.KwIf => {
+                c.pos += 1
+                compile_expr(c, 1)
+                // test rax, rax; jz <end>
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x85)
+                c.code.write_u8(0xc0)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0x84)
+                let jz_patch = c.code.len()
+                c.code.write_u32_le(0)
+
+                match c.toks[c.pos] {
+                    Tok.LBrace => { c.pos += 1 }
+                    _ => {}
+                }
+                compile_stmts(c, true)
+
+                let after_if = c.code.len()
+                patch_i32_le(c, jz_patch, after_if - (jz_patch + 4))
+            }
+            Tok.KwLoop => {
+                c.pos += 1
+                let loop_hdr = c.code.len()
+                compile_expr(c, 1)
+                // test rax, rax; jz <exit>
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x85)
+                c.code.write_u8(0xc0)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0x84)
+                let jz_patch = c.code.len()
+                c.code.write_u32_le(0)
+
+                match c.toks[c.pos] {
+                    Tok.LBrace => { c.pos += 1 }
+                    _ => {}
+                }
+                compile_stmts(c, true)
+
+                // jmp <loop_hdr> (E9 <rel32>)
+                c.code.write_u8(0xe9)
+                let jmp_patch = c.code.len()
+                c.code.write_u32_le(0)
+                patch_i32_le(c, jmp_patch, loop_hdr - (jmp_patch + 4))
+
+                let after_loop = c.code.len()
+                patch_i32_le(c, jz_patch, after_loop - (jz_patch + 4))
+            }
+            Tok.KwReturn => {
+                c.pos += 1
+                compile_expr(c, 1)
+                // mov rcx, rax; call [rip + disp32] (ExitProcess)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xc1)
+                let next_rva = 0x1000 + c.code.len() + 6
+                let disp = (0x2000 - next_rva) as u32
+                c.code.write_u8(0xff)
+                c.code.write_u8(0x15)
+                c.code.write_u32_le(disp)
+            }
+            _ => {
+                c.pos += 1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. PE32+ Linker (supports up to 1,024 bytes of .text -> 2,048-byte .exe)
+// ---------------------------------------------------------------------------
+
+fn write_pad_to(w: *bin.Writer, target_len: i64) {
+    let cur = w.len()
+    if cur < target_len {
+        w.write_zeros(target_len - cur)
+    }
+}
+
+fn write_sec_name(w: *bin.Writer, name: str) {
+    w.write_str(name)
+    if name.len < 8 {
+        w.write_zeros(8 - name.len)
+    }
+}
+
+fn link_pe64(text_bytes: []u8) -> bin.Writer {
+    var w = bin.Writer.new(&mem.heap, 2048)
+
+    w.write_u16_le(0x5a4d)
+    w.write_zeros(58)
+    w.write_u32_le(0x40)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x0022)
+
+    w.write_u16_le(0x020b)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(0x400)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x140000000)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x200)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0)
+    w.write_u16_le(3)
+    w.write_u16_le(0x0100)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+
+    w.write_zeros(8)
+    w.write_u32_le(0x2020)
+    w.write_u32_le(40)
+    w.write_zeros(80)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(16)
+    w.write_zeros(24)
+
+    write_sec_name(&w, ".text")
+    w.write_u32_le(text_bytes.len as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x400)
+    w.write_u32_le(0x200)
+    w.write_zeros(12)
+    w.write_u32_le(0x60000020)
+
+    write_sec_name(&w, ".rdata")
+    w.write_u32_le(0x80)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0x600)
+    w.write_zeros(12)
+    w.write_u32_le(0x40000040)
+
+    write_pad_to(&w, 0x200)
+    w.write_bytes(text_bytes)
+    write_pad_to(&w, 0x600)
+
+    // .rdata at file offset 0x600 (RVA 0x2000)
+    w.write_u64_le(0x2060)
+    w.write_u64_le(0)
+    w.write_u64_le(0x2060)
+    w.write_u64_le(0)
+    w.write_u32_le(0x2010)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x2050)
+    w.write_u32_le(0x2000)
+    write_pad_to(&w, 0x650)
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    write_pad_to(&w, 0x660)
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+    write_pad_to(&w, 0x800)
+    return w
+}
+
+up fn main() -> i64 {
+    let program_src = "var n = 14\nvar sum = 0\nvar i = 1\nloop i <= n {\n  if i % 2 == 0 {\n    sum = sum + i\n  }\n  i = i + 1\n}\nreturn sum\n"
+
+    var toks = lex(program_src)
+    defer toks.free()
+
+    var comp = Compiler {
+        toks: toks.slice(),
+        pos: 0,
+        code: bin.Writer.new(&mem.heap, 512),
+        vars: map.StrMap.new[i64](&mem.heap, 16),
+        next_slot: -8,
+    }
+    defer comp.code.free()
+    defer comp.vars.free()
+
+    // Prologue: push rbp; mov rbp, rsp; sub rsp, 128
+    comp.code.write_u8(0x55)
+    comp.code.write_u8(0x48)
+    comp.code.write_u8(0x89)
+    comp.code.write_u8(0xe5)
+    comp.code.write_u8(0x48)
+    comp.code.write_u8(0x81)
+    comp.code.write_u8(0xec)
+    comp.code.write_u32_le(128)
+
+    compile_stmts(&comp, false)
+
+    let text = comp.code.bytes()
+    var pe = link_pe64(text)
+    defer pe.free()
+
+    let exe_bytes = pe.bytes()
+    // Written to the temporary folder and started by its full path, so it does not
+    // depend on Windows searching the current folder for programs.
+    var out_arena = mem.Arena.pages(4096)
+    defer out_arena.destroy()
+    let out_dir = fs.temp_dir(&out_arena) catch {
+        io.eprintln("failed to find the temporary folder")
+        return 9
+    }
+    var out_name = fmt.StringBuilder.new(&mem.heap)
+    defer out_name.free()
+    out_name.push_str("strata_self_lang_56_")
+    out_name.push_i64(env.pid() as i64)
+    out_name.push_str(".exe")
+    let out_path = path.join(out_dir, out_name.as_str(), &out_arena)
+    let _ = fs.write_file(out_path, exe_bytes.ptr[0..exe_bytes.len]) catch {
+        io.eprintln("failed to write exe")
+        return 1
+    }
+    defer fs.delete_file(out_path)
+
+    let exit_code = proc.run(out_path) catch {
+        io.eprintln("failed to run exe")
+        return 2
+    }
+
+    // 2 + 4 + 6 + 8 + 10 + 12 + 14 = 56
+    assert(exit_code == 56)
+    io.print("Self-lang compiled ")
+    io.print_i64(text.len)
+    io.print(" bytes x86_64 -> exit code ")
+    io.println_i64(exit_code)
+    return 0
+}

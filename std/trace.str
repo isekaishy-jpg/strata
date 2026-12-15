@@ -1,0 +1,116 @@
+//! How a `--debug` program stops: the stack, innermost call first, each frame as the file and
+//! line of the statement it was in, then the end of the process. The compiler gives every
+//! `--debug` program this module, and its checks, `panic`, `unreachable` and failed asserts stop
+//! through `stop`; in other builds `stop` only ends the process.
+//!
+//! The lines come from a table the compiler fills in after the program's code is laid out (in
+//! `--debug` builds only): the address of `stop` and its place in the code, then for each
+//! statement where its code starts, its file and line and, for code the compiler inlined, the
+//! file and line of the call it was inlined at, in order, a function's last entry marking where
+//! its code ends; then the files' names. Inlined code shows as its own line and then the call's,
+//! so the stack names the program's own line even where the call between was inlined (a frame
+//! inlined between those two is not shown). Nothing here allocates.
+
+use std.win32
+
+extern "kernel32.dll" fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *u64, hash: ?*u32) -> u16
+
+/// The table of lines; see the module's description. Its size is set when it is filled.
+up var strata_line_table: [32]u8 = [0; 32]
+
+// The word at byte `at` of the table.
+fn word(at: i64) -> u64 {
+    let base = (&strata_line_table[0]) as u64
+    return ((base + (at as u64)) as *u64).*
+}
+
+// Write `n` bytes at `p` to standard error.
+fn put(p: *u8, n: i64) {
+    var wrote: u32 = 0
+    let _ = win32.WriteFile(win32.GetStdHandle(win32.STD_ERROR_HANDLE), p, n as u32, &wrote, null)
+}
+
+fn say(s: str) {
+    put(s.ptr, s.len)
+}
+
+fn number(n: u64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v = n
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    put(&digits[k], 20 - k)
+}
+
+// The entry for the code at `offset` from the code's start, as where it is in the table, or
+// -1 when no statement's code holds it.
+fn find(offset: u64) -> i64 {
+    let count = word(16) as i64
+    // The last entry starting at or before `offset`.
+    var lo: i64 = 0
+    var hi: i64 = count
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if word(32 + mid * 24) <= offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { return -1 }
+    let at = 32 + (lo - 1) * 24
+    if (word(at + 8) & 0xFFFF_FFFF) == 0 { return -1 }
+    return at
+}
+
+// Write the name of file `file`.
+fn file_name(file: u64) {
+    let count = word(16) as i64
+    let names = 32 + count * 24
+    let at = word(names + (file as i64) * 16) as i64
+    let len = word(names + (file as i64) * 16 + 8) as i64
+    let base = (&strata_line_table[0]) as u64
+    put((base + (at as u64)) as *u8, len)
+}
+
+// One line of the stack: a file and line as the table keeps them.
+fn frame(place: u64) {
+    say("    ")
+    file_name(place >> 32)
+    say(":")
+    number(place & 0xFFFF_FFFF)
+    say("\n")
+}
+
+/// Write the stack to standard error, if this build has its lines, and end the process with
+/// `code`.
+up fn stop(code: i64) {
+    let stop_at = word(0)
+    if debug_build() && stop_at != 0 {
+        var frames: [48]u64 = [0; 48]
+        let n = RtlCaptureStackBackTrace(1, 48, &frames[0], null) as i64
+        // Where the code starts: `stop`'s address less its place in the code.
+        let start = stop_at - word(8)
+        var said = false
+        loop i in 0..n {
+            let at = frames[i]
+            if at <= start { continue }
+            // A return address is just past its call: one back is inside it.
+            let entry = find(at - start - 1)
+            if entry < 0 { continue }
+            if !said {
+                say("the stack, innermost first:\n")
+                said = true
+            }
+            frame(word(entry + 8))
+            let called = word(entry + 16)
+            if called != 0 { frame(called) }
+        }
+    }
+    win32.ExitProcess(code as u32)
+}

@@ -1,0 +1,388 @@
+//! Zero-dependency Windows DIB `.bmp` 24-bit RGB image encoder & decoder built on `std.bin`.
+//! Encodes standard bottom-up 24-bit `BI_RGB` bitmaps (4-byte row-aligned BGR) and decodes
+//! both bottom-up and top-down 24-bit `.bmp` files into tightly packed top-down RGB bytes.
+
+use std.bin
+use std.mem
+test use kit.media.png
+test use std.env
+test use std.str as sutil
+
+up type BmpErr =
+    | InvalidDims
+    | InvalidSignature
+    | UnsupportedFormat
+    | Truncated
+    | BufferMismatch
+
+up type BmpInfo = {
+    width: i64,
+    height: i64,
+    bits_per_pixel: u16,
+    top_down: bool,
+    data_offset: i64,
+}
+
+fn put_u32(out: []u8, at: i64, v: u32) {
+    out[at] = (v & 0xFF) as u8
+    out[at + 1] = ((v >> 8) & 0xFF) as u8
+    out[at + 2] = ((v >> 16) & 0xFF) as u8
+    out[at + 3] = (v >> 24) as u8
+}
+
+fn row_stride_24(width: i64) -> i64 {
+    return ((width * 3 + 3) / 4) * 4
+}
+
+/// Encode tightly packed top-down 24-bit RGB pixels (`width * height * 3` bytes)
+/// into a standard Windows `.bmp` file, one block from `arena`.
+up fn encode_rgb24(width: i64, height: i64, rgb: []u8, arena: mem.Allocator) -> []u8 ! BmpErr {
+    if width <= 0 || height <= 0 {
+        return err(BmpErr.InvalidDims)
+    }
+    // A BMP's dimensions are 32-bit signed and its file size 32-bit unsigned. Checked here,
+    // before any product of them is formed, so none can wrap round and match a buffer of
+    // the wrong size.
+    if width > 0x7fffffff || height > 0x7fffffff {
+        return err(BmpErr.InvalidDims)
+    }
+    if row_stride_24(width) > (0xffffffff - 54) / height {
+        return err(BmpErr.InvalidDims)
+    }
+    if rgb.len != width * height * 3 {
+        return err(BmpErr.BufferMismatch)
+    }
+
+    let stride = row_stride_24(width)
+    let img_bytes = stride * height
+    let file_size = 54 + img_bytes
+    // The whole file in one block from `arena`, written in place.
+    let out = mem.alloc_bytes(arena, file_size)[0..file_size]
+
+    // BITMAPFILEHEADER (14 bytes)
+    out[0] = 'B'
+    out[1] = 'M'
+    put_u32(out, 2, file_size as u32)
+    put_u32(out, 6, 0)
+    put_u32(out, 10, 54)
+
+    // BITMAPINFOHEADER (40 bytes)
+    put_u32(out, 14, 40)
+    put_u32(out, 18, width as u32)
+    put_u32(out, 22, height as u32)
+    put_u32(out, 26, 1 | (24 << 16)) // one plane, 24 bits per pixel
+    put_u32(out, 30, 0) // BI_RGB (uncompressed)
+    put_u32(out, 34, img_bytes as u32)
+    put_u32(out, 38, 2835) // 72 DPI
+    put_u32(out, 42, 2835)
+    put_u32(out, 46, 0)
+    put_u32(out, 50, 0)
+
+    // Bottom-up scanlines in BGR order, each padded with zeros to 4 bytes.
+    loop y in 0..height {
+        let src = (height - 1 - y) * width * 3
+        let dst = 54 + y * stride
+        loop x in 0..width {
+            let p = src + x * 3
+            let q = dst + x * 3
+            out[q] = rgb[p + 2] // B
+            out[q + 1] = rgb[p + 1] // G
+            out[q + 2] = rgb[p] // R
+        }
+        loop k in dst + width * 3..dst + stride {
+            out[k] = 0
+        }
+    }
+    return ok(out)
+}
+
+/// Parse the BITMAPFILEHEADER and BITMAPINFOHEADER of a `.bmp` buffer.
+up fn parse_header(data: []u8) -> BmpInfo ! BmpErr {
+    if data.len < 54 {
+        return err(BmpErr.Truncated)
+    }
+    var r = bin.Reader.new(data)
+    let b0 = r.read_u8() catch { return err(BmpErr.Truncated) }
+    let b1 = r.read_u8() catch { return err(BmpErr.Truncated) }
+    if b0 != 'B' || b1 != 'M' {
+        return err(BmpErr.InvalidSignature)
+    }
+    let _ = r.skip(8) catch { return err(BmpErr.Truncated) }
+    let data_off = (r.read_u32_le() catch { return err(BmpErr.Truncated) }) as i64
+
+    let dib_size = r.read_u32_le() catch { return err(BmpErr.Truncated) }
+    if dib_size < 40 {
+        return err(BmpErr.UnsupportedFormat)
+    }
+    let raw_w = (r.read_u32_le() catch { return err(BmpErr.Truncated) }) as i32
+    let raw_h = (r.read_u32_le() catch { return err(BmpErr.Truncated) }) as i32
+    let planes = r.read_u16_le() catch { return err(BmpErr.Truncated) }
+    let bpp = r.read_u16_le() catch { return err(BmpErr.Truncated) }
+    let comp = r.read_u32_le() catch { return err(BmpErr.Truncated) }
+
+    if raw_w <= 0 || raw_h == 0 {
+        return err(BmpErr.InvalidDims)
+    }
+    if planes != 1 || comp != 0 {
+        return err(BmpErr.UnsupportedFormat)
+    }
+
+    let top_down = raw_h < 0
+    let abs_h = if top_down { -(raw_h as i64) } else { raw_h as i64 }
+    return ok(BmpInfo {
+        width: raw_w as i64,
+        height: abs_h,
+        bits_per_pixel: bpp,
+        top_down: top_down,
+        data_offset: data_off,
+    })
+}
+
+/// Decode an uncompressed 24-bit `.bmp` buffer into `(BmpInfo, rgb_pixels)` in top-down RGB order.
+up fn decode_rgb24(data: []u8, arena: mem.Allocator) -> (BmpInfo, []u8) ! BmpErr {
+    let info = try parse_header(data)
+    if info.bits_per_pixel != 24 {
+        return err(BmpErr.UnsupportedFormat)
+    }
+    let stride = row_stride_24(info.width)
+    // The pixel rows must fit in what follows the header: compared by division, since the
+    // product of a hostile width and height wraps round to something small.
+    if info.data_offset < 54 || info.data_offset > data.len || info.height <= 0 {
+        return err(BmpErr.Truncated)
+    }
+    if stride > (data.len - info.data_offset) / info.height {
+        return err(BmpErr.Truncated)
+    }
+
+    let out_len = info.width * info.height * 3
+    let out = mem.alloc_bytes(arena, out_len)
+    var y: i64 = 0
+    loop y < info.height {
+        let src_row = if info.top_down { y } else { info.height - 1 - y }
+        let src_base = info.data_offset + src_row * stride
+        let dst_base = y * info.width * 3
+        var x: i64 = 0
+        loop x < info.width {
+            let sp = src_base + x * 3
+            let dp = dst_base + x * 3
+            out[dp + 0] = data[sp + 2] // R
+            out[dp + 1] = data[sp + 1] // G
+            out[dp + 2] = data[sp + 0] // B
+            x += 1
+        }
+        y += 1
+    }
+    return ok((info, out[0..out_len]))
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "bmp" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    // 3x2 RGB image (tests 4-byte row padding: 3*3=9 -> stride 12 -> 54 + 24 = 78 bytes)
+    var rgb: [18]u8 = [
+        255, 0, 0,     0, 255, 0,     0, 0, 255,
+        10, 20, 30,    40, 50, 60,    70, 80, 90,
+    ]
+    let encoded = encode_rgb24(3, 2, rgb[0..18], &arena) catch { assert(false)
+    return }
+    assert(encoded.len == 78)
+    assert(encoded[0] == 'B' && encoded[1] == 'M')
+
+    let info = parse_header(encoded) catch { assert(false)
+    return }
+    assert(info.width == 3 && info.height == 2 && info.bits_per_pixel == 24 && !info.top_down && info.data_offset == 54)
+
+    let (dec_info, pixels) = decode_rgb24(encoded, &arena) catch { assert(false)
+    return }
+    assert(dec_info.width == 3 && dec_info.height == 2)
+    assert(pixels.len == 18)
+    loop i in 0..18 {
+        assert(pixels[i] == rgb[i])
+    }
+
+    // Error paths
+    var errs: i64 = 0
+    let _ = encode_rgb24(0, 2, rgb[0..0], &arena) catch |e| {
+        if e == BmpErr.InvalidDims { errs += 1 }
+        encoded[0..0]
+    }
+    let _ = encode_rgb24(3, 2, rgb[0..12], &arena) catch |e| {
+        if e == BmpErr.BufferMismatch { errs += 1 }
+        encoded[0..0]
+    }
+    let _ = parse_header(encoded[0..20]) catch |e| {
+        if e == BmpErr.Truncated { errs += 1 }
+        info
+    }
+    var bad: [60]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let _ = parse_header(bad[0..60]) catch |e| {
+        if e == BmpErr.InvalidSignature { errs += 1 }
+        info
+    }
+    assert(errs == 4)
+
+    outln("bmp_ok")
+    assert(same_text(printed(), "bmp_ok\n"))
+}
+
+test "bmp" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    // 3x2 RGB image (tests 4-byte row padding: 3*3=9 -> stride 12 -> 54 + 24 = 78 bytes)
+    var rgb: [18]u8 = [
+        255, 0, 0,     0, 255, 0,     0, 0, 255,
+        10, 20, 30,    40, 50, 60,    70, 80, 90,
+    ]
+    let encoded = encode_rgb24(3, 2, rgb[0..18], &arena) catch { assert(false)
+    return }
+    assert(encoded.len == 78)
+    assert(encoded[0] == 'B' && encoded[1] == 'M')
+
+    let info = parse_header(encoded) catch { assert(false)
+    return }
+    assert(info.width == 3 && info.height == 2 && info.bits_per_pixel == 24 && !info.top_down && info.data_offset == 54)
+
+    let (dec_info, pixels) = decode_rgb24(encoded, &arena) catch { assert(false)
+    return }
+    assert(dec_info.width == 3 && dec_info.height == 2)
+    assert(pixels.len == 18)
+    loop i in 0..18 {
+        assert(pixels[i] == rgb[i])
+    }
+
+    // Error paths
+    var errs: i64 = 0
+    let _ = encode_rgb24(0, 2, rgb[0..0], &arena) catch |e| {
+        if e == BmpErr.InvalidDims { errs += 1 }
+        encoded[0..0]
+    }
+    let _ = encode_rgb24(3, 2, rgb[0..12], &arena) catch |e| {
+        if e == BmpErr.BufferMismatch { errs += 1 }
+        encoded[0..0]
+    }
+    let _ = parse_header(encoded[0..20]) catch |e| {
+        if e == BmpErr.Truncated { errs += 1 }
+        info
+    }
+    var bad: [60]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let _ = parse_header(bad[0..60]) catch |e| {
+        if e == BmpErr.InvalidSignature { errs += 1 }
+        info
+    }
+    assert(errs == 4)
+
+    outln("bmp_ok")
+    assert(same_text(printed(), "bmp_ok\n"))
+}
+
+test "bug126 bmp refuses dimensions too large" {
+    var arena = mem.Arena.pages(1 << 20)
+    defer arena.destroy()
+    var f: [64]u8 = [0; 64]
+    f[0] = 'B'
+    f[1] = 'M'
+    f[10] = 54          // data offset
+    f[14] = 40          // DIB header size
+    // width = 0x7fffffff
+    f[18] = 0xff
+    f[19] = 0xff
+    f[20] = 0xff
+    f[21] = 0x7f
+    // height = 0x7fffffff
+    f[22] = 0xff
+    f[23] = 0xff
+    f[24] = 0xff
+    f[25] = 0x7f
+    f[26] = 1           // planes
+    f[28] = 24          // bpp
+    let r = decode_rgb24(f[0..64], &arena) catch { outln("error returned (good)"); return }
+    let (info, px) = r
+    outln_i64(px.len)
+    let shown = printed()
+    assert(same_text(shown, "error returned (good)\n"))
+}
+
+test "bug127 bmp encoder refuses dimensions too large" {
+    var arena = mem.Arena.pages(1 << 20)
+    defer arena.destroy()
+    var args = env.args(&arena)
+    var px: [4]u8 = [0; 4]
+    let empty = px[0..0]
+    let big: i64 = 4294967296
+    if 2 > 1 && sutil.eq("bmp", "png") {
+        let r = png.encode_rgb(big, big, empty, &arena) catch { outln("png: error returned (good)"); return }
+        out("png: success, bytes = ")
+        outln_i64(r.len)
+        return
+    }
+    let r = encode_rgb24(big, big, empty, &arena) catch { outln("bmp: error returned (good)"); return }
+    out("bmp: success, bytes = ")
+    outln_i64(r.len)
+    let shown = printed()
+    assert(same_text(shown, "bmp: error returned (good)\n"))
+}

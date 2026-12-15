@@ -1,0 +1,234 @@
+//! Pure-Strata lock-free single-producer, single-consumer ring queue (`Spsc[T]`).
+//! Generic power-of-2 bounded single-producer / single-consumer queue
+//! using hardware x86_64 `lock xadd` barriers and cache-line padding
+//! between consumer `head` and producer `tail` cursors.
+
+use std.mem
+use std.atomic
+test use std.sync
+test use std.testing
+
+up type Spsc[T] = {
+    buf: *T,
+    cap: i64,
+    mask: i64,
+    // Where `buf` came from: used only by `spsc_new` and `spsc_free`.
+    alloc: mem.Allocator,
+    head: i64,
+    _pad0: i64,
+    _pad1: i64,
+    _pad2: i64,
+    _pad3: i64,
+    _pad4: i64,
+    _pad5: i64,
+    _pad6: i64,
+    tail: i64,
+}
+
+fn next_pow2(n: i64) -> i64 {
+    var p: i64 = 2
+    loop p < n {
+        p = p * 2
+    }
+    return p
+}
+
+/// A queue of at least `min_cap` slots (rounded up to a power of two), from `alloc`, which
+/// must outlive it.
+up fn Spsc.new[T](alloc: mem.Allocator, min_cap: i64) -> Spsc[T] {
+    let cap = next_pow2(min_cap)
+    return Spsc[T] {
+        buf: mem.alloc_array[T](alloc, cap),
+        cap: cap,
+        mask: cap - 1,
+        alloc: alloc,
+        head: 0,
+        _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
+        _pad3: 0,
+        _pad4: 0,
+        _pad5: 0,
+        _pad6: 0,
+        tail: 0,
+    }
+}
+
+up fn Spsc.free[T](q: *Spsc[T]) {
+    if q.cap > 0 {
+        mem.free_array[T](q.alloc, q.buf, q.cap)
+        q.buf = alignof(T) as *T
+        q.cap = 0
+        q.mask = 0
+    }
+}
+
+up fn Spsc.capacity[T](q: *Spsc[T]) -> i64 {
+    return q.cap
+}
+
+up fn Spsc.len[T](q: *Spsc[T]) -> i64 {
+    let t = atomic.fetch_add(&q.tail, 0, atomic.Order.SeqCst)
+    let h = atomic.fetch_add(&q.head, 0, atomic.Order.SeqCst)
+    return t - h
+}
+
+up fn Spsc.is_empty[T](q: *Spsc[T]) -> bool {
+    return q.len() == 0
+}
+
+up fn Spsc.is_full[T](q: *Spsc[T]) -> bool {
+    return q.len() >= q.cap
+}
+
+up fn Spsc.push[T](q: *Spsc[T], val: T) -> bool {
+    let t = atomic.fetch_add(&q.tail, 0, atomic.Order.SeqCst)
+    let h = atomic.fetch_add(&q.head, 0, atomic.Order.SeqCst)
+    if t - h >= q.cap {
+        return false
+    }
+    q.buf[t & q.mask] = val
+    let _ = atomic.fetch_add(&q.tail, 1, atomic.Order.SeqCst)
+    return true
+}
+
+up fn Spsc.pop[T](q: *Spsc[T]) -> ?T {
+    let h = atomic.fetch_add(&q.head, 0, atomic.Order.SeqCst)
+    let t = atomic.fetch_add(&q.tail, 0, atomic.Order.SeqCst)
+    if h == t {
+        return null
+    }
+    let val = q.buf[h & q.mask]
+    let _ = atomic.fetch_add(&q.head, 1, atomic.Order.SeqCst)
+    return val
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test type Packet = {
+    seq: i64,
+    val: i64,
+}
+
+test type ProdCtx = {
+    q: *Spsc[Packet],
+    count: i64,
+}
+
+test fn producer_thread(arg: *u8) -> u32 {
+    let ctx = arg as *ProdCtx
+    var i: i64 = 0
+    loop i < ctx.count {
+        let pkt = Packet { seq: i, val: i * 3 + 7 }
+        loop !ctx.q.push(pkt) {
+            // spin until consumer frees a slot
+        }
+        i += 1
+    }
+    return 0
+}
+
+test "spsc" {
+    // 1. Single-threaded capacity rounding (5 -> 8), full/empty behavior, wraparound
+    var small = Spsc.new[i64](&testing.alloc, 5)
+    defer small.free()
+    assert(small.capacity() == 8 && small.is_empty())
+
+    assert(small.pop() == null)
+
+    var k: i64 = 0
+    loop k < 8 {
+        assert(small.push(k * 10))
+        k += 1
+    }
+    assert(small.is_full() && !small.push(999))
+    let first = small.pop()
+    let second = small.pop()
+    assert(first != null && first == 0 && second != null && second == 10)
+    assert(small.push(80) && small.push(90))
+    assert(small.len() == 8)
+
+    // 2. Live 2-thread lock-free SPSC stream of 20,000 structs across a 64-slot ring
+    var ring = Spsc.new[Packet](&testing.alloc, 64)
+    defer ring.free()
+    let total: i64 = 20000
+    var ctx = ProdCtx { q: &ring, count: total }
+    let th = sync.spawn(producer_thread, (&ctx) as *u8)
+
+    var received: i64 = 0
+    var sum_seq: i64 = 0
+    loop received < total {
+        var got = false
+        let pkt = ring.pop()
+        if pkt != null {
+            assert(pkt.seq == received)
+            assert(pkt.val == received * 3 + 7)
+            sum_seq += pkt.seq
+            received += 1
+            got = true
+        }
+        if !got {
+            // spin
+        }
+    }
+    th.join()
+
+    // sum_{i=0}^{19999} i = 19999 * 20000 / 2 = 199990000
+    assert(sum_seq == 199990000 && ring.is_empty())
+
+    outln("spsc_ok")
+    assert(same_text(printed(), "spsc_ok\n"))
+}

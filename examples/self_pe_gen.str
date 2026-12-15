@@ -1,0 +1,222 @@
+// examples/self_pe_gen.str — Self-Hosting Milestone IV:
+// A mini x86_64 machine-code assembler + Windows PE32+ linker written entirely in Strata!
+// Emits a valid 1,536-byte runnable Windows x86_64 .exe from scratch using std.bin + std.fs,
+// then executes it via std.proc and verifies its exit code (42).
+
+use std.io
+use std.bin
+use std.fs
+use std.proc
+use std.mem
+use std.fmt
+use std.env
+use std.path
+
+// ---------------------------------------------------------------------------
+// Mini x86_64 Machine-Code Assembler
+// ---------------------------------------------------------------------------
+
+fn asm_sub_rsp_imm8(w: *bin.Writer, imm: u8) {
+    w.write_u8(0x48)
+    w.write_u8(0x83)
+    w.write_u8(0xec)
+    w.write_u8(imm)
+}
+
+fn asm_mov_ecx_imm32(w: *bin.Writer, imm: u32) {
+    w.write_u8(0xb9)
+    w.write_u32_le(imm)
+}
+
+fn asm_call_rip_rel32(w: *bin.Writer, disp: u32) {
+    w.write_u8(0xff)
+    w.write_u8(0x15)
+    w.write_u32_le(disp)
+}
+
+fn asm_ret(w: *bin.Writer) {
+    w.write_u8(0xc3)
+}
+
+fn write_pad_to(w: *bin.Writer, target_len: i64) {
+    let cur = w.len()
+    if cur < target_len {
+        w.write_zeros(target_len - cur)
+    }
+}
+
+fn write_sec_name(w: *bin.Writer, name: str) {
+    w.write_str(name)
+    if name.len < 8 {
+        w.write_zeros(8 - name.len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PE32+ Emitter (2 sections: .text @ 0x1000, .rdata @ 0x2000)
+// ---------------------------------------------------------------------------
+
+fn emit_pe64_exe(exit_code: u32) -> bin.Writer {
+    var w = bin.Writer.new(&mem.heap, 1536)
+
+    // 1. DOS Header (64 bytes, e_lfanew = 0x40)
+    w.write_u16_le(0x5a4d)
+    w.write_zeros(58)
+    w.write_u32_le(0x40)
+
+    // 2. PE Signature ("PE\0\0")
+    w.write_u32_le(0x00004550)
+
+    // 3. COFF File Header (20 bytes)
+    w.write_u16_le(0x8664) // Machine: AMD64
+    w.write_u16_le(2)      // NumberOfSections: .text, .rdata
+    w.write_u32_le(0)      // TimeDateStamp
+    w.write_u32_le(0)      // PointerToSymbolTable
+    w.write_u32_le(0)      // NumberOfSymbols
+    w.write_u16_le(240)    // SizeOfOptionalHeader (PE32+)
+    w.write_u16_le(0x0022) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // 4. PE32+ Optional Header (240 bytes)
+    w.write_u16_le(0x020b)       // Magic: PE32+
+    w.write_u8(1)                // MajorLinkerVersion
+    w.write_u8(0)                // MinorLinkerVersion
+    w.write_u32_le(0x200)        // SizeOfCode
+    w.write_u32_le(0x200)        // SizeOfInitializedData
+    w.write_u32_le(0)            // SizeOfUninitializedData
+    w.write_u32_le(0x1000)       // AddressOfEntryPoint
+    w.write_u32_le(0x1000)       // BaseOfCode
+    w.write_u64_le(0x140000000)  // ImageBase
+    w.write_u32_le(0x1000)       // SectionAlignment
+    w.write_u32_le(0x200)        // FileAlignment
+    w.write_u16_le(6)            // MajorOperatingSystemVersion
+    w.write_u16_le(0)            // MinorOperatingSystemVersion
+    w.write_u16_le(0)            // MajorImageVersion
+    w.write_u16_le(0)            // MinorImageVersion
+    w.write_u16_le(6)            // MajorSubsystemVersion
+    w.write_u16_le(0)            // MinorSubsystemVersion
+    w.write_u32_le(0)            // Win32VersionValue
+    w.write_u32_le(0x3000)       // SizeOfImage
+    w.write_u32_le(0x200)        // SizeOfHeaders
+    w.write_u32_le(0)            // CheckSum
+    w.write_u16_le(3)            // Subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI
+    w.write_u16_le(0x0100)       // DllCharacteristics: NX_COMPAT
+    w.write_u64_le(0x100000)     // SizeOfStackReserve
+    w.write_u64_le(0x1000)       // SizeOfStackCommit
+    w.write_u64_le(0x100000)     // SizeOfHeapReserve
+    w.write_u64_le(0x1000)       // SizeOfHeapCommit
+    w.write_u32_le(0)            // LoaderFlags
+    w.write_u32_le(16)           // NumberOfRvaAndSizes
+
+    // 16 Data Directories (128 bytes)
+    // [0] Export Table
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    // [1] Import Table (RVA 0x2020, Size 40)
+    w.write_u32_le(0x2020)
+    w.write_u32_le(40)
+    // [2..11] Unused (10 * 8 = 80 bytes)
+    w.write_zeros(80)
+    // [12] IAT (RVA 0x2000, Size 16)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(16)
+    // [13..15] Unused (3 * 8 = 24 bytes)
+    w.write_zeros(24)
+
+    // 5. Section Table (2 * 40 = 80 bytes)
+    // Section 0: .text
+    write_sec_name(&w, ".text")
+    w.write_u32_le(16)         // VirtualSize
+    w.write_u32_le(0x1000)     // VirtualAddress
+    w.write_u32_le(0x200)      // SizeOfRawData
+    w.write_u32_le(0x200)      // PointerToRawData
+    w.write_zeros(12)
+    w.write_u32_le(0x60000020) // CODE | EXECUTE | READ
+
+    // Section 1: .rdata
+    write_sec_name(&w, ".rdata")
+    w.write_u32_le(0x80)       // VirtualSize
+    w.write_u32_le(0x2000)     // VirtualAddress
+    w.write_u32_le(0x200)      // SizeOfRawData
+    w.write_u32_le(0x400)      // PointerToRawData
+    w.write_zeros(12)
+    w.write_u32_le(0x40000040) // INITIALIZED_DATA | READ
+
+    // Pad headers to FileAlignment (0x200)
+    write_pad_to(&w, 0x200)
+
+    // 6. .text Section (File offset 0x200, RVA 0x1000)
+    //   sub rsp, 40             (4 bytes) -> RVA 0x1000..0x1004
+    //   mov ecx, exit_code      (5 bytes) -> RVA 0x1004..0x1009
+    //   call qword [rip+0x0FF1] (6 bytes) -> RVA 0x1009..0x100F -> target RVA 0x2000 (IAT[0])
+    //   ret                     (1 byte)  -> RVA 0x100F..0x1010
+    asm_sub_rsp_imm8(&w, 40)
+    asm_mov_ecx_imm32(&w, exit_code)
+    asm_call_rip_rel32(&w, 0x2000 - 0x100f)
+    asm_ret(&w)
+    write_pad_to(&w, 0x400)
+
+    // 7. .rdata Section (File offset 0x400, RVA 0x2000)
+    // 0x00 (RVA 0x2000): IAT -> Hint/Name at 0x2060
+    w.write_u64_le(0x2060)
+    w.write_u64_le(0)
+    // 0x10 (RVA 0x2010): ILT -> Hint/Name at 0x2060
+    w.write_u64_le(0x2060)
+    w.write_u64_le(0)
+    // 0x20 (RVA 0x2020): Import Directory Entry for kernel32.dll
+    w.write_u32_le(0x2010) // OriginalFirstThunk (ILT)
+    w.write_u32_le(0)      // TimeDateStamp
+    w.write_u32_le(0)      // ForwarderChain
+    w.write_u32_le(0x2050) // Name RVA ("kernel32.dll")
+    w.write_u32_le(0x2000) // FirstThunk (IAT)
+    // Null Import Directory Terminator (20 bytes) + padding to 0x50
+    write_pad_to(&w, 0x450)
+    // 0x50 (RVA 0x2050): DLL Name
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    write_pad_to(&w, 0x460)
+    // 0x60 (RVA 0x2060): Hint/Name Entry ("ExitProcess")
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+
+    write_pad_to(&w, 0x600)
+    return w
+}
+
+up fn main() -> i64 {
+    var pe = emit_pe64_exe(42)
+    defer pe.free()
+
+    let bytes = pe.bytes()
+    // Written to the temporary folder and started by its full path, so it does not
+    // depend on Windows searching the current folder for programs.
+    var out_arena = mem.Arena.pages(4096)
+    defer out_arena.destroy()
+    let out_dir = fs.temp_dir(&out_arena) catch {
+        io.eprintln("failed to find the temporary folder")
+        return 9
+    }
+    var out_name = fmt.StringBuilder.new(&mem.heap)
+    defer out_name.free()
+    out_name.push_str("strata_self_gen_42_")
+    out_name.push_i64(env.pid() as i64)
+    out_name.push_str(".exe")
+    let out_path = path.join(out_dir, out_name.as_str(), &out_arena)
+    let _ = fs.write_file(out_path, bytes.ptr[0..bytes.len]) catch {
+        io.eprintln("failed to write generated exe")
+        return 1
+    }
+    defer fs.delete_file(out_path)
+
+    let exit_code = proc.run(out_path) catch {
+        io.eprintln("failed to execute generated exe")
+        return 2
+    }
+
+    assert(exit_code == 42)
+    io.print("Generated ")
+    io.print_i64(bytes.len)
+    io.print("-byte PE32+ exe -> exit code ")
+    io.println_i64(exit_code as i64)
+    return 0
+}

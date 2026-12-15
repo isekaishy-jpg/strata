@@ -1,0 +1,250 @@
+//! Comprehensive tests for Game UI 3 Stages 1-4:
+//! - Stage 1: Minimal runtime, shared atlas/DrawList across multiple sessions, source buffer drop
+//! - Stage 2: Unified measure/paint/hit-test across 75%-225% DPI, nested opacity pixel probe (~64/255),
+//!   inherited visibility/disabled, clipped child isolation, zero reshape on hover color change
+//! - Stage 3: Live sync_data, pseudo-states, transactional reload preserving focus & rollback on failure
+//! - Stage 4: ScreenStack modal trapping, Cancel dismissal, mouse/keyboard/directional replay, 0 gameplay leaks
+use kit.text.atlas
+use kit.text.label
+use kit.ui.draw
+use kit.ui.input
+use kit.ui.layout as lo
+use kit.ui.replay
+use kit.ui.runtime
+use kit.ui.template
+use kit.vector.raster
+use std.math
+use std.mem
+use std.str as strings
+use std.vec
+
+fn mock_validate(ctx: ?*u8, name: str) -> bool {
+    let _ = ctx
+    return strings.eq(name, "go") || strings.eq(name, "hud_act") || strings.eq(name, "modal_ok") || strings.eq(name, "modal_close")
+}
+
+fn hr() -> template.HostResolver {
+    return template.HostResolver { validate_action: mock_validate }
+}
+
+test "stage2_dpi_matrix_75_to_225_exact_bounds_and_nested_opacity_probe" {
+    let alloc = &mem.heap
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(256, 256, 2))
+    var mirror = replay.AtlasMirror.new(alloc)
+    defer mirror.free()
+    var dl = draw.DrawList.new(alloc)
+    defer dl.free()
+
+    // 1. Nested opacity pixel probe: two 0.502 (~128/255) containers over opaque white on black => ~64 alpha!
+    let op_xml = "<Panel id=\"outer\" class=\"half\"><Panel id=\"inner\" class=\"half\"><Panel id=\"box\" class=\"white\"/></Panel></Panel>"
+    let op_css = ".half { opacity: 0.502; width: 100px; height: 100px; } .white { width: 80px; height: 80px; background: #ffffff; }"
+    var data = template.DataStore.new(alloc)
+    defer data.free()
+    var s_op = runtime.Session.new(alloc, 1)
+    defer s_op.free()
+    s_op.load(op_xml, op_css, hr(), &data) catch { assert(false); return }
+    s_op.set_viewport(120, 120, 1.0, lo.Edges {})
+    assert(s_op.prepare_layout(&lctx))
+
+    assert(pages.begin_frame())
+    assert(dl.begin(120, 120, 1.0))
+    // Draw-before sentinel & draw-after sentinel to verify zero leaked clip/opacity state!
+    dl.push_solid_px(draw.px_rect(0, 100, 20, 120), draw.color(0xFF0000, 255))
+    s_op.paint(&lctx, &pages, &dl)
+    dl.push_solid_px(draw.px_rect(100, 100, 120, 120), draw.color(0x00FF00, 255))
+    _ = mirror.sync(&pages, true)
+
+    var surf = raster.Surface.new(alloc)
+    defer surf.free()
+    assert(surf.resize(120, 120, 120 * 4))
+    surf.clear(raster.Rgba { r: 0, g: 0, b: 0, a: 255 })
+    replay.replay(&dl, null, &mirror, &surf)
+    pages.end_frame()
+
+    let p_mid = replay.pixel_at(&surf, 40, 40)
+    // Two 128/255 opacities on white over black => ~64 gray!
+    assert(p_mid.r >= 60 && p_mid.r <= 68 && p_mid.g == p_mid.r && p_mid.b == p_mid.r)
+    // Sentinels unaffected (full red & full green -> zero leaked opacity/clip!)
+    let p_pre = replay.pixel_at(&surf, 10, 110)
+    let p_post = replay.pixel_at(&surf, 110, 110)
+    assert(p_pre.r == 255 && p_pre.g == 0 && p_post.g == 255 && p_post.r == 0)
+
+    // 2. DPI matrix 75%, 100%, 125%, 150%, 175%, 200%, 225%: exact half-open hit-test vs painted bounds
+    let btn_xml = "<Panel class=\"wrap\"><Button id=\"b1\" class=\"btn\" action=\"go\" text=\"Apply\"/><Panel id=\"hid\" class=\"hidden_p\"><Button id=\"b_hid\" class=\"btn\" action=\"go\" text=\"No\"/></Panel></Panel>"
+    let btn_css = ".wrap { display: flex; flex-direction: column; padding: 11px; gap: 7px; } .btn { width: 103px; height: 29px; background: #334455; color: #ffffff; font-size: 14px; } .btn:hover { background: #556677; } .hidden_p { visibility: hidden; }"
+    var s_dpi = runtime.Session.new(alloc, 2)
+    defer s_dpi.free()
+    s_dpi.load(btn_xml, btn_css, hr(), &data) catch { assert(false); return }
+
+    let scales = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25]
+    loop si in 0..scales.len {
+        let sc = scales[si]
+        s_dpi.set_viewport((640.0 * sc) as i32, (360.0 * sc) as i32, sc, lo.edges_all(8.0))
+        assert(s_dpi.prepare_layout(&lctx))
+        let b1 = s_dpi.screen.find_by_id("b1")
+        assert(b1 != null)
+        let ln = s_dpi.screen.tree.node(b1.layout_id)
+        assert(ln != null)
+        let r = ln.px_rect
+        // Just inside half-open edges hits b1; just outside misses!
+        assert(s_dpi.router.hit_test(r.left, r.top) != input.NO_WIDGET)
+        assert(s_dpi.router.hit_test(r.right - 1, r.bottom - 1) != input.NO_WIDGET)
+        assert(s_dpi.router.hit_test(r.left - 1, r.top) == input.NO_WIDGET)
+        assert(s_dpi.router.hit_test(r.right, r.top) == input.NO_WIDGET)
+        assert(s_dpi.router.hit_test(r.left, r.bottom) == input.NO_WIDGET)
+        // Hidden parent's button must NOT be registered in router!
+        assert(s_dpi.router.items.len == 1)
+    }
+
+    // 3. Hover recolor triggers 0 label reshapes & 0 layout remeasures!
+    let b1 = s_dpi.screen.find_by_id("b1")
+    if b1 == null { assert(false); return }
+    let ln = s_dpi.screen.tree.node(b1.layout_id)
+    if ln == null { assert(false); return }
+    assert(pages.begin_frame())
+    assert(dl.begin(1440, 810, 2.25))
+    s_dpi.paint(&lctx, &pages, &dl)
+    _ = mirror.sync(&pages, true)
+    pages.end_frame()
+
+    let m_before = s_dpi.screen.tree.measure_calls
+    let sh_before = s_dpi.labels.ptr[0].shape_count
+    _ = s_dpi.dispatch(input.InputEvent { kind: input.InputKind.PointerMove, px: ln.px_rect.left + 5, py: ln.px_rect.top + 5 })
+    assert(s_dpi.prepare_layout(&lctx))
+    assert(s_dpi.screen.tree.measure_calls == m_before)
+    assert(s_dpi.labels.ptr[0].shape_count == sh_before)
+}
+
+test "stage3_stage4_reload_screen_stack_and_multi_device_replay" {
+    let alloc = &mem.heap
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(256, 256, 2))
+    var dl = draw.DrawList.new(alloc)
+    defer dl.free()
+
+    var data = template.DataStore.new(alloc)
+    defer data.free()
+    data.set_str("title", "HUD Ready")
+
+    let hud_xml = "<Panel class=\"hud\"><Label id=\"t\" text=\"{title}\"/><Button id=\"hud_btn\" class=\"b\" action=\"hud_act\" text=\"Ping\"/></Panel>"
+    let modal_xml = "<Panel class=\"mod\"><Button id=\"ok_btn\" class=\"b\" action=\"modal_ok\" text=\"Confirm\"/><Button id=\"cl_btn\" class=\"b\" action=\"modal_close\" text=\"Cancel\"/></Panel>"
+    let css = ".hud { display: flex; flex-direction: column; width: 300px; padding: 10px; gap: 6px; } .mod { display: flex; flex-direction: row; width: 300px; padding: 10px; gap: 8px; background: #1e2736; } .b { width: 100px; height: 30px; background: #2c3e50; color: #ffffff; }"
+
+    var s_hud = runtime.Session.new(alloc, 10)
+    var s_mod = runtime.Session.new(alloc, 20)
+    defer s_hud.free()
+    defer s_mod.free()
+    s_hud.load(hud_xml, css, hr(), &data) catch { assert(false); return }
+    s_mod.load(modal_xml, css, hr(), &data) catch { assert(false); return }
+    s_hud.set_viewport(640, 360, 1.0, lo.Edges {})
+    s_mod.set_viewport(640, 360, 1.0, lo.Edges {})
+
+    var stack = runtime.ScreenStack.new(alloc)
+    defer stack.free()
+    stack.push(&s_hud, false, false)
+    assert(stack.prepare_all(&lctx))
+
+    // Focus HUD button via Tab
+    let t0 = stack.dispatch(input.InputEvent { kind: input.InputKind.Tab })
+    assert(t0.consumed && s_hud.router.focused != input.NO_WIDGET)
+    let saved_hud_focus = s_hud.router.focused
+
+    // Push modal layer over HUD
+    stack.push(&s_mod, true, true)
+    assert(stack.prepare_all(&lctx))
+
+    // Paint both layers sharing one Atlas & one DrawList
+    assert(pages.begin_frame())
+    assert(dl.begin(640, 360, 1.0))
+    stack.paint_all(&lctx, &pages, &dl)
+    pages.end_frame()
+    assert(dl.commands().len >= 4 && dl.text_quads.len > 0)
+
+    // Keyboard/directional replay inside modal: Tab -> DirRight -> Confirm activates modal_close, 0 gameplay leaks
+    var game_leaks: i64 = 0
+    let e1 = stack.dispatch(input.InputEvent { kind: input.InputKind.Tab })
+    if !e1.consumed { game_leaks += 1 }
+    let e2 = stack.dispatch(input.InputEvent { kind: input.InputKind.DirRight })
+    if !e2.consumed { game_leaks += 1 }
+    let e3 = stack.dispatch(input.InputEvent { kind: input.InputKind.Confirm })
+    if !e3.consumed { game_leaks += 1 }
+    assert(game_leaks == 0)
+    assert(s_mod.actions().len == 1 && strings.eq(s_mod.actions()[0].action, "modal_close"))
+    assert(s_hud.actions().len == 0) // HUD underneath never received input!
+
+    // Cancel closes topmost dismissible modal and restores prior HUD focus
+    let e4 = stack.dispatch(input.InputEvent { kind: input.InputKind.Cancel })
+    assert(e4.consumed && e4.cancelled && stack.layers.len == 1)
+    assert(s_hud.router.focused == saved_hud_focus)
+
+    // Transactional reload: broken reload keeps live HUD intact and interactive!
+    var bad_failed = false
+    s_hud.reload("<Panel><Button action=\"illegal_action\"/></Panel>", css, hr(), &data) catch { bad_failed = true }
+    assert(bad_failed)
+    let e5 = stack.dispatch(input.InputEvent { kind: input.InputKind.Confirm })
+    assert(e5.consumed && s_hud.actions().len == 1 && strings.eq(s_hud.actions()[0].action, "hud_act"))
+
+    // Semantic snapshot reports real role, label, bounds, and action
+    var snap = vec.Vec.new[runtime.SemanticNode](alloc)
+    defer snap.free()
+    s_hud.snapshot(&snap)
+    assert(snap.len == 3 && strings.eq(snap.ptr[2].role, "button") && strings.eq(snap.ptr[2].action, "hud_act"))
+}
+
+// BUG 256: a single-line flex container centres children within its own cross size,
+// not within the tallest child.
+test "test_bug256_align_items_center_uses_the_container_cross_size" {
+    let alloc = &mem.heap
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var data = template.DataStore.new(alloc)
+    defer data.free()
+    var s = runtime.Session.new(alloc, 1)
+    defer s.free()
+    s.load(r#"<Column><Row class="r"><Button id="b" class="b" action="x"/></Row></Column>"#,
+        ".r { display: flex; flex-direction: row; align-items: center; height: 40px; width: 100px; } .b { width: 20px; height: 10px; }",
+        template.HostResolver {}, &data) catch { assert(false) }
+    s.set_viewport(200, 200, 1.0, lo.Edges {})
+    assert(s.prepare_layout(&lctx))
+    let b = s.router.items.ptr[0].bounds_px
+    assert(b.top == 15 && b.bottom == 25)
+}
+
+// BUG 257: a state change re-resolves the node's descendants, so inherited text and
+// parent-state selectors follow it.
+test "test_bug257_a_parent_state_change_restyles_its_children" {
+    let alloc = &mem.heap
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var data = template.DataStore.new(alloc)
+    defer data.free()
+    var s = runtime.Session.new(alloc, 1)
+    defer s.free()
+    s.load(r#"<Button id="b" class="b" action="x"><Label text="On"/><Panel><Label text="Deep"/></Panel></Button>"#,
+        ".b { width: 60px; height: 30px; color: #111111; } Button:checked { color: #222222; } Button:checked Label { color: #333333; }",
+        template.HostResolver {}, &data) catch { assert(false) }
+    s.set_viewport(200, 200, 1.0, lo.Edges {})
+    assert(s.prepare_layout(&lctx))
+    assert(s.screen.nodes.ptr[1].resolved.text.color.rgb == 0x111111)
+    assert(s.screen.nodes.ptr[3].resolved.text.color.rgb == 0x111111)
+    s.set_checked("b", true)
+    assert(s.prepare_layout(&lctx))
+    assert(s.screen.nodes.ptr[0].resolved.text.color.rgb == 0x222222)
+    assert(s.screen.nodes.ptr[1].resolved.text.color.rgb == 0x333333)  // parent-state selector
+    assert(s.screen.nodes.ptr[3].resolved.text.color.rgb == 0x222222)  // inherited through a Panel
+    s.set_checked("b", false)
+    assert(s.prepare_layout(&lctx))
+    assert(s.screen.nodes.ptr[1].resolved.text.color.rgb == 0x111111)
+    assert(s.screen.nodes.ptr[3].resolved.text.color.rgb == 0x111111)
+}

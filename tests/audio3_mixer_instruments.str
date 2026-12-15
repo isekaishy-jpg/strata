@@ -1,0 +1,199 @@
+//! Audio 3 Pass 1 tests: Production Mixer (`kit.music.mix`) & 14 new Production Instruments (28..41).
+//!
+//! Verifies all MIXER.md acceptance gates:
+//! 1. Unity vs -6.0206 dB (0.5x amplitude), polarity inversion, silent floor, monitor independence.
+//! 2. Pre-fader vs post-fader aux sends when fader is pulled down to -96 dB.
+//! 3. External kick-to-bass sidechain ducking with `silent_key_only = true` (zero master bleed, real GR!).
+//! 4. Group & sidechain cycle detection (`MixErr.CycleDetected`).
+//! 5. Sample-aligned additive pre-master stems (< 1e-5 float residual vs pre-master).
+//! 6. All 14 new production instruments (RelaySub, RelayTeeth, FerryGrand, FerryEnsemble, StarlightSuper, etc.).
+
+use std.mem
+use std.math as m
+use std.testing
+use kit.synth.core as sc
+use kit.synth.source as ssrc
+use kit.synth.engines as seng
+use kit.music.mix as mmix
+
+test "mixer unity, -6.0206 dB, polarity, silent floor & monitor isolation" {
+    var mx = mmix.Mixer.init(&testing.alloc, 48000)
+    defer mx.free()
+    mx.master_limiter_on = false
+    mx.strips[0].active = true
+    mx.strips[0].fader_db = 0.0
+    mx.compile_routing() catch { assert(false); return }
+
+    var ins: [16]sc.Stereo = [sc.Stereo {}; 16]
+    ins[0] = sc.Stereo { l: 0.5, r: 0.5 }
+    var m0 = sc.Stereo {}
+    var mon0 = sc.Stereo {}
+    // Set monitor to dim + mono fold -> must NEVER alter m0!
+    mx.monitor.dim = true
+    mx.monitor.mono_fold = true
+    mx.process_sample(&ins[0], &m0, &mon0)
+    assert(m.abs_f64(m0.l - 0.5) < 1.0e-5)
+    assert(mon0.l < m0.l * 0.2) // dim is -18 dB
+
+    // -6.0206 dB -> ~0.5x amplitude (0.25)
+    mx.strips[0].fader_db = -6.0206
+    mx.compile_routing() catch { assert(false); return }
+    mx.process_sample(&ins[0], &m0, null)
+    assert(m.abs_f64(m0.l - 0.25) < 0.002)
+
+    // Polarity invert -> -0.25
+    mx.strips[0].polarity_invert = true
+    mx.process_sample(&ins[0], &m0, null)
+    assert(m.abs_f64(m0.l + 0.25) < 0.002)
+
+    // True silent floor at -96 dB
+    mx.strips[0].fader_db = -96.0
+    mx.compile_routing() catch { assert(false); return }
+    mx.process_sample(&ins[0], &m0, null)
+    assert(m0.l == 0.0 && m0.r == 0.0)
+}
+
+test "mixer pre-fader send survives fader down, silent-key sidechain ducking & cycle rejection" {
+    // 1. Cycle detection: sidechain 0 -> 1 -> 0 must fail with CycleDetected
+    var bad = mmix.Mixer.init(&testing.alloc, 48000)
+    defer bad.free()
+    bad.strips[0].active = true; bad.strips[0].sidechain_strip = 1
+    bad.strips[1].active = true; bad.strips[1].sidechain_strip = 0
+    var caught = false
+    bad.compile_routing() catch |e| {
+        if e == mmix.MixErr.CycleDetected { caught = true }
+    }
+    assert(caught)
+
+    // 2. Group cycle detection: group 0 -> 1 -> 0
+    var badg = mmix.Mixer.init(&testing.alloc, 48000)
+    defer badg.free()
+    badg.groups[0].parent_group = 1
+    badg.groups[1].parent_group = 0
+    var caught_g = false
+    badg.compile_routing() catch |e| {
+        if e == mmix.MixErr.CycleDetected { caught_g = true }
+    }
+    assert(caught_g)
+
+    // 3. Silent kick trigger (strip 0) ducks steady bass (strip 1) with ZERO kick bleed!
+    var mx = mmix.Mixer.init(&testing.alloc, 48000)
+    defer mx.free()
+    mx.master_limiter_on = false
+    mx.strips[0].active = true
+    mx.strips[0].silent_key_only = true // inaudible detector!
+    mx.strips[1].active = true
+    mx.strips[1].comp_enabled = true
+    mx.strips[1].comp_threshold_db = -24.0
+    mx.strips[1].comp_ratio = 6.0
+    mx.strips[1].comp_attack_s = 0.002
+    mx.strips[1].comp_release_s = 0.12
+    mx.strips[1].sidechain_strip = 0
+    mx.compile_routing() catch { assert(false); return }
+
+    var ins: [16]sc.Stereo = [sc.Stereo {}; 16]
+    var out = sc.Stereo {}
+    // First 200 samples: bass only (no kick) -> bass stays near 0.5
+    var no_kick_pk = 0.0
+    loop i in 0..200 {
+        ins[0] = sc.Stereo {}
+        ins[1] = sc.Stereo { l: 0.5, r: 0.5 }
+        mx.process_sample(&ins[0], &out, null)
+        if i == 199 { no_kick_pk = out.l }
+    }
+    // Next 400 samples: silent kick impulse at 0.9 -> bass ducks significantly!
+    var ducked_pk = 1.0
+    loop i in 0..400 {
+        ins[0] = sc.Stereo { l: 0.9, r: 0.9 }
+        ins[1] = sc.Stereo { l: 0.5, r: 0.5 }
+        mx.process_sample(&ins[0], &out, null)
+        if i == 399 { ducked_pk = out.l }
+    }
+    assert(no_kick_pk > 0.45)
+    assert(ducked_pk < no_kick_pk * 0.55) // > 5 dB real gain reduction!
+    // Verify zero bleed when bass is silent and silent-key kick is blasting
+    ins[0] = sc.Stereo { l: 0.9, r: 0.9 }
+    ins[1] = sc.Stereo {}
+    mx.process_sample(&ins[0], &out, null)
+    assert(out.l == 0.0 && out.r == 0.0)
+}
+
+test "mixer additive pre-master stems (< 1e-5 residual) & 14 new production instruments" {
+    // 1. Additive stem check: Strip 0 + Strip 1 + Wet Returns == Full Pre-Master!
+    let frames: i64 = 1024
+    let full = mem.alloc_array[f32](&testing.alloc, frames * 2)
+    defer mem.free_array[f32](&testing.alloc, full, frames * 2)
+    let sum_s = mem.alloc_array[f32](&testing.alloc, frames * 2)
+    defer mem.free_array[f32](&testing.alloc, sum_s, frames * 2)
+    loop i in 0..(frames * 2) { sum_s[i] = 0.0 }
+
+    var mx = mmix.Mixer.init(&testing.alloc, 48000)
+    defer mx.free()
+    mx.master_limiter_on = false // pre-master linear sum
+    mx.strips[0].active = true; mx.strips[0].send_lvl[0] = 0.35
+    mx.strips[1].active = true; mx.strips[1].send_lvl[1] = 0.40
+    mx.compile_routing() catch { assert(false); return }
+
+    // Pass A: Full mix
+    var ins: [16]sc.Stereo = [sc.Stereo {}; 16]
+    var out = sc.Stereo {}
+    mx.stem_strip_mask = -1; mx.stem_include_returns = true; mx.stem_only_returns = false
+    loop f in 0..frames {
+        let t = (f as f64) / 48000.0
+        ins[0] = sc.Stereo { l: 0.4 * m.sin(sc.TAU * 220.0 * t), r: 0.4 * m.sin(sc.TAU * 220.0 * t) }
+        ins[1] = sc.Stereo { l: 0.3 * m.sin(sc.TAU * 330.0 * t), r: 0.3 * m.sin(sc.TAU * 330.0 * t) }
+        mx.process_sample(&ins[0], &out, null)
+        full[f * 2] = out.l as f32; full[f * 2 + 1] = out.r as f32
+    }
+
+    // Pass B: Isolated Strip 0 dry + Strip 1 dry + Wet Returns only
+    loop pass in 0..3 {
+        mx.clear_state()
+        if pass == 0 {
+            mx.stem_strip_mask = 1; mx.stem_include_returns = false; mx.stem_only_returns = false
+        } else if pass == 1 {
+            mx.stem_strip_mask = 2; mx.stem_include_returns = false; mx.stem_only_returns = false
+        } else {
+            mx.stem_strip_mask = -1; mx.stem_include_returns = true; mx.stem_only_returns = true
+        }
+        loop f in 0..frames {
+            let t = (f as f64) / 48000.0
+            ins[0] = sc.Stereo { l: 0.4 * m.sin(sc.TAU * 220.0 * t), r: 0.4 * m.sin(sc.TAU * 220.0 * t) }
+            ins[1] = sc.Stereo { l: 0.3 * m.sin(sc.TAU * 330.0 * t), r: 0.3 * m.sin(sc.TAU * 330.0 * t) }
+            mx.process_sample(&ins[0], &out, null)
+            sum_s[f * 2] = sum_s[f * 2] + (out.l as f32)
+            sum_s[f * 2 + 1] = sum_s[f * 2 + 1] + (out.r as f32)
+        }
+    }
+
+    var max_err = 0.0
+    loop i in 0..(frames * 2) {
+        let d = m.abs_f64((full[i] as f64) - (sum_s[i] as f64))
+        if d > max_err { max_err = d }
+    }
+    assert(max_err < 1.0e-5)
+
+    // 1b. Zero dry bleed on 100%-wet aux returns (t=0 impulse must output 0.0 on returns-only!)
+    mx.clear_state()
+    mx.stem_strip_mask = -1; mx.stem_include_returns = true; mx.stem_only_returns = true
+    ins[0] = sc.Stereo { l: 1.0, r: 1.0 }
+    ins[1] = sc.Stereo {}
+    mx.process_sample(&ins[0], &out, null)
+    assert(m.abs_f64(out.l) < 1.0e-6 && m.abs_f64(out.r) < 1.0e-6)
+
+    // 2. Audition all 14 new production instruments (presets 28..41, 0.2s window for bowed attacks)
+    let aud_f: i64 = 9600
+    let aud_buf = mem.alloc_array[f32](&testing.alloc, aud_f * 2)
+    defer mem.free_array[f32](&testing.alloc, aud_buf, aud_f * 2)
+    var synth = seng.PolySynth.init(&testing.alloc, 48000, 8)
+    defer synth.free()
+    synth.fx_enabled = false
+    loop pi in 28..seng.PRESET_COUNT {
+        synth.reset()
+        synth.active_patch = seng.preset_by_index(pi)
+        synth.note_on(if pi == 28 { 41 } else { 60 }, 0.88, 0.0)
+        synth.render_frames(aud_buf, aud_f, 0)
+        let st = ssrc.analyze_f32(aud_buf, aud_f, 2, 48000)
+        assert(st.nan_count == 0 && st.peak > 0.01)
+    }
+}

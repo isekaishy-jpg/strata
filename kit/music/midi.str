@@ -1,0 +1,318 @@
+//! Standard MIDI File (SMF) Type 1 export and Type 0/1 import for `kit.music` (Phase 8).
+//!
+//! Pure Strata, zero external dependencies.
+//! - Exports SMF Type 1 with header chunk (`MThd`), tempo/meter conductor track, and one
+//!   MIDI track (`MTrk`) per `score.TrackInfo` (track name, program change, notes, EOT).
+//! - Imports SMF Type 0 and Type 1 with bounds-checked VLQ decoding and malformed-input
+//!   rejection (`MidiErr`).
+
+use std.mem
+use std.vec
+use score
+
+up type MidiErr = | InvalidHeader | Truncated | UnsupportedFormat | InvalidTrack | Overflow
+
+fn push_u16_be(out: *vec.Vec[u8], v: i64) {
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+}
+
+fn push_u32_be(out: *vec.Vec[u8], v: i64) {
+    out.push(((v >> 24) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+}
+
+fn push_vlq(out: *vec.Vec[u8], val_in: i64) {
+    var v = val_in
+    if v < 0 { v = 0 }
+    var buf: [5]u8 = [0; 5]
+    var n: i64 = 0
+    buf[n] = (v & 0x7F) as u8
+    n += 1
+    v = v >> 7
+    loop v > 0 && n < 5 {
+        buf[n] = ((v & 0x7F) | 0x80) as u8
+        n += 1
+        v = v >> 7
+    }
+    var i = n - 1
+    loop i >= 0 {
+        out.push(buf[i])
+        i -= 1
+    }
+}
+
+type MidiEv = {
+    tick: i64 = 0,
+    status: u8 = 0,
+    d1: u8 = 0,
+    d2: u8 = 0,
+}
+
+fn sort_midi_evs(evs: *vec.Vec[MidiEv]) {
+    let n = evs.len
+    if n <= 1 { return }
+    var gap = n / 2
+    loop gap > 0 {
+        loop i in gap..n {
+            let tmp = evs.ptr[i]
+            var j = i
+            loop j >= gap {
+                let prev = evs.ptr[j - gap]
+                // Note-off (0x80) before note-on (0x90) at same tick
+                let less = (tmp.tick < prev.tick) || (tmp.tick == prev.tick && (tmp.status & 0xF0) == 0x80 && (prev.status & 0xF0) == 0x90)
+                if !less { break }
+                evs.ptr[j] = prev
+                j -= gap
+            }
+            evs.ptr[j] = tmp
+        }
+        gap /= 2
+    }
+}
+
+fn push_chunk(out: *vec.Vec[u8], tag: str, data: *vec.Vec[u8]) {
+    loop i in 0..4 { out.push(tag[i]) }
+    push_u32_be(out, data.len)
+    loop i in 0..data.len { out.push(data.ptr[i]) }
+}
+
+/// Export `sc` to a Standard MIDI File (SMF Type 1) byte slice owned by `alloc`.
+up fn export_smf(alloc: mem.Allocator, sc: *score.Score) -> []u8 {
+    var out = vec.Vec.new[u8](alloc)
+    let ntracks = sc.tracks.len + 1 // track 0 = conductor (tempo + meter)
+
+    // MThd header (6 bytes: format=1, ntracks, division=ppq)
+    out.push(77); out.push(84); out.push(104); out.push(100) // "MThd"
+    push_u32_be(&out, 6)
+    push_u16_be(&out, 1)
+    push_u16_be(&out, ntracks)
+    push_u16_be(&out, sc.ppq)
+
+    // Track 0: Conductor track (Title, Tempo events, Meter events, EOT)
+    var tr0 = vec.Vec.new[u8](alloc)
+    defer tr0.free()
+    // Track name meta event: 00 FF 03 len bytes
+    push_vlq(&tr0, 0); tr0.push(0xFF); tr0.push(0x03)
+    push_vlq(&tr0, sc.title.len)
+    loop i in 0..sc.title.len { tr0.push(sc.title[i]) }
+
+    // Initial meter
+    if sc.meters.len > 0 {
+        let mt = sc.meters.ptr[0]
+        var den_pow: u8 = 2
+        if mt.denominator == 8 {
+            den_pow = 3
+        } else if mt.denominator == 2 {
+            den_pow = 1
+        } else if mt.denominator == 16 {
+            den_pow = 4
+        }
+        push_vlq(&tr0, 0); tr0.push(0xFF); tr0.push(0x58); tr0.push(4)
+        tr0.push(mt.numerator as u8); tr0.push(den_pow); tr0.push(24); tr0.push(8)
+    }
+
+    // Tempo events
+    var last_tick: i64 = 0
+    loop i in 0..sc.tempos.len {
+        let t = sc.tempos.ptr[i]
+        let dt = if t.tick > last_tick { t.tick - last_tick } else { 0 }
+        last_tick = t.tick
+        let us_per_q = (60000000.0 / t.bpm + 0.5) as i64
+        push_vlq(&tr0, dt); tr0.push(0xFF); tr0.push(0x51); tr0.push(3)
+        tr0.push(((us_per_q >> 16) & 0xFF) as u8)
+        tr0.push(((us_per_q >> 8) & 0xFF) as u8)
+        tr0.push((us_per_q & 0xFF) as u8)
+    }
+    // End of track
+    push_vlq(&tr0, 0); tr0.push(0xFF); tr0.push(0x2F); tr0.push(0)
+    push_chunk(&out, "MTrk", &tr0)
+
+    // Note tracks 1..ntracks-1
+    loop ti in 0..sc.tracks.len {
+        let info = sc.tracks.ptr[ti]
+        let ch = (info.channel & 0x0F) as u8
+        var tr = vec.Vec.new[u8](alloc)
+        // Track name
+        push_vlq(&tr, 0); tr.push(0xFF); tr.push(0x03)
+        push_vlq(&tr, info.name.len)
+        loop k in 0..info.name.len { tr.push(info.name[k]) }
+        // Program change
+        push_vlq(&tr, 0); tr.push(0xC0 | ch); tr.push((info.patch_idx & 0x7F) as u8)
+
+        var evs = vec.Vec.new[MidiEv](alloc)
+        loop ni in 0..sc.notes.len {
+            let n = sc.notes.ptr[ni]
+            if n.track != ti { continue }
+            var p = n.pitch
+            if p < 0 { p = 0 }
+            if p > 127 { p = 127 }
+            var v = (n.velocity * 127.0 + 0.5) as i64
+            if v < 1 { v = 1 }
+            if v > 127 { v = 127 }
+            evs.push(MidiEv { tick: n.start_tick, status: 0x90 | ch, d1: p as u8, d2: v as u8 })
+            evs.push(MidiEv { tick: n.start_tick + n.dur_tick, status: 0x80 | ch, d1: p as u8, d2: 0 })
+        }
+        sort_midi_evs(&evs)
+        var prev_t: i64 = 0
+        loop ei in 0..evs.len {
+            let e = evs.ptr[ei]
+            let dt = if e.tick > prev_t { e.tick - prev_t } else { 0 }
+            prev_t = e.tick
+            push_vlq(&tr, dt)
+            tr.push(e.status); tr.push(e.d1); tr.push(e.d2)
+        }
+        evs.free()
+        push_vlq(&tr, 0); tr.push(0xFF); tr.push(0x2F); tr.push(0)
+        push_chunk(&out, "MTrk", &tr)
+        tr.free()
+    }
+
+    let len = out.len
+    let buf = mem.alloc_bytes(alloc, len)
+    loop i in 0..len { buf[i] = out.ptr[i] }
+    out.free()
+    return buf[0..len]
+}
+
+fn read_u16_be(b: []u8, off: i64) -> i64 {
+    return ((b[off] as i64) << 8) | (b[off + 1] as i64)
+}
+
+fn read_u32_be(b: []u8, off: i64) -> i64 {
+    return ((b[off] as i64) << 24) | ((b[off + 1] as i64) << 16) | ((b[off + 2] as i64) << 8) | (b[off + 3] as i64)
+}
+
+fn read_vlq(b: []u8, pos: *i64, end: i64) -> i64 ! MidiErr {
+    var val: i64 = 0
+    loop k in 0..4 {
+        if pos.* >= end { return err(MidiErr.Truncated) }
+        let byte = b[pos.*] as i64
+        pos.* += 1
+        val = (val << 7) | (byte & 0x7F)
+        if (byte & 0x80) == 0 { return ok(val) }
+    }
+    return err(MidiErr.Overflow)
+}
+
+/// Import a Standard MIDI File (Type 0 or Type 1) into a `score.Score`.
+/// Rejects truncated, invalid-header, or unsupported-format files with `MidiErr`.
+up fn import_smf(alloc: mem.Allocator, data: []u8) -> score.Score ! MidiErr {
+    if data.len < 14 { return err(MidiErr.Truncated) }
+    if data[0] != 77 || data[1] != 84 || data[2] != 104 || data[3] != 100 {
+        return err(MidiErr.InvalidHeader)
+    }
+    let hdr_len = read_u32_be(data, 4)
+    if hdr_len < 6 || 8 + hdr_len > data.len { return err(MidiErr.Truncated) }
+    let format = read_u16_be(data, 8)
+    if format != 0 && format != 1 { return err(MidiErr.UnsupportedFormat) }
+    let ntracks = read_u16_be(data, 10)
+    let div = read_u16_be(data, 12)
+    if div <= 0 || (div & 0x8000) != 0 { return err(MidiErr.UnsupportedFormat) }
+
+    var sc = score.Score.init(alloc, "ImportedMIDI", 120.0, 4, 4)
+    sc.ppq = div
+    sc.tempos.len = 0
+    sc.meters.len = 0
+
+    var pos: i64 = 8 + hdr_len
+    var out_track_idx: i64 = 0
+    loop ti in 0..ntracks {
+        if pos + 8 > data.len { sc.free(); return err(MidiErr.Truncated) }
+        if data[pos] != 77 || data[pos + 1] != 84 || data[pos + 2] != 114 || data[pos + 3] != 107 {
+            sc.free(); return err(MidiErr.InvalidTrack)
+        }
+        let tr_len = read_u32_be(data, pos + 4)
+        pos += 8
+        let tr_end = pos + tr_len
+        if tr_end > data.len { sc.free(); return err(MidiErr.Truncated) }
+
+        var tick: i64 = 0
+        var running_status: u8 = 0
+        var active_on_tick: [128]i64 = [-1; 128]
+        var active_on_vel: [128]f64 = [0.0; 128]
+        var tr_prog: i64 = 0
+        var tr_ch: i64 = 0
+        var has_notes = false
+        let this_track = out_track_idx
+
+        loop pos < tr_end {
+            let dt = read_vlq(data, &pos, tr_end) catch |e| { sc.free(); return err(e) }
+            tick += dt
+            if pos >= tr_end { sc.free(); return err(MidiErr.Truncated) }
+            var status = data[pos]
+            if (status & 0x80) != 0 {
+                pos += 1
+                if status < 0xF0 { running_status = status }
+            } else {
+                if running_status == 0 { sc.free(); return err(MidiErr.InvalidTrack) }
+                status = running_status
+            }
+
+            if status == 0xFF {
+                if pos >= tr_end { sc.free(); return err(MidiErr.Truncated) }
+                let mtype = data[pos]
+                pos += 1
+                let mlen = read_vlq(data, &pos, tr_end) catch |e| { sc.free(); return err(e) }
+                if pos + mlen > tr_end { sc.free(); return err(MidiErr.Truncated) }
+                if mtype == 0x51 && mlen == 3 {
+                    let us = ((data[pos] as i64) << 16) | ((data[pos + 1] as i64) << 8) | (data[pos + 2] as i64)
+                    if us > 0 { sc.tempos.push(score.TempoEvent { tick: tick, bpm: 60000000.0 / (us as f64) }) }
+                } else if mtype == 0x58 && mlen >= 2 {
+                    let num = data[pos] as i64
+                    let den = 1 << (data[pos + 1] as i64)
+                    sc.meters.push(score.MeterEvent { tick: tick, numerator: num, denominator: den })
+                }
+                pos += mlen
+            } else if status == 0xF0 || status == 0xF7 {
+                let slen = read_vlq(data, &pos, tr_end) catch |e| { sc.free(); return err(e) }
+                if pos + slen > tr_end { sc.free(); return err(MidiErr.Truncated) }
+                pos += slen
+            } else {
+                let hi = status & 0xF0
+                let ch = (status & 0x0F) as i64
+                if hi == 0xC0 || hi == 0xD0 {
+                    if pos + 1 > tr_end { sc.free(); return err(MidiErr.Truncated) }
+                    let d1 = data[pos] as i64
+                    pos += 1
+                    if hi == 0xC0 { tr_prog = d1; tr_ch = ch }
+                } else {
+                    if pos + 2 > tr_end { sc.free(); return err(MidiErr.Truncated) }
+                    let d1 = (data[pos] & 0x7F) as i64
+                    let d2 = (data[pos + 1] & 0x7F) as i64
+                    pos += 2
+                    if hi == 0x90 && d2 > 0 {
+                        active_on_tick[d1] = tick
+                        active_on_vel[d1] = (d2 as f64) / 127.0
+                        tr_ch = ch
+                        has_notes = true
+                    } else if hi == 0x80 || (hi == 0x90 && d2 == 0) {
+                        if active_on_tick[d1] >= 0 {
+                            var dur = tick - active_on_tick[d1]
+                            if dur <= 0 { dur = 1 }
+                            sc.add_note(score.NoteEvent {
+                                track: this_track,
+                                start_tick: active_on_tick[d1],
+                                dur_tick: dur,
+                                pitch: d1,
+                                velocity: active_on_vel[d1],
+                            })
+                            active_on_tick[d1] = -1
+                        }
+                    }
+                }
+            }
+        }
+        if has_notes {
+            let _ = sc.add_track("MidiTrack", tr_prog, tr_ch, 1.0, 0.0)
+            out_track_idx += 1
+        }
+        pos = tr_end
+    }
+    if sc.tempos.len == 0 { sc.tempos.push(score.TempoEvent { tick: 0, bpm: 120.0 }) }
+    if sc.meters.len == 0 { sc.meters.push(score.MeterEvent { tick: 0, numerator: 4, denominator: 4 }) }
+    sc.sort_notes()
+    return ok(sc)
+}

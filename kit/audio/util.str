@@ -1,0 +1,222 @@
+//! Small helpers shared by the audio modules: aligned allocation, frame pointer
+//! arithmetic, and copy/silence of whole frames (miniaudio's `ma_aligned_malloc`,
+//! `ma_offset_pcm_frames_ptr`, `ma_copy_pcm_frames`, `ma_silence_pcm_frames`).
+
+use std.mem
+use core
+test use kit.audio.core as core
+test use std.testing
+
+/// `MA_SIMD_ALIGNMENT`.
+up let SIMD_ALIGNMENT: i64 = 32
+
+/// Round `n` up to a multiple of `a` (a power of two), as `ma_align`.
+up fn align_up(n: i64, a: i64) -> i64 {
+    return (n + (a - 1)) & (0 - a)
+}
+
+/// `size` zeroed bytes from `alloc`, aligned to `alignment` (a power of two). Running out of
+/// memory stops the program, as for any collection; so does an alignment that is not one.
+up fn aligned_alloc(alloc: mem.Allocator, size: i64, alignment: i64) -> *u8 {
+    if alignment <= 0 || (alignment & (alignment - 1)) != 0 { panic("aligned_alloc: the alignment must be a power of two") }
+    let p = mem.alloc_zeroed(alloc, (if size > 0 { size } else { 1 }) as u64, alignment as u64)
+    if p == null { panic("out of memory: an audio buffer could not be had") }
+    return p
+}
+
+/// Give back `size` bytes from `aligned_alloc` with the same `alignment`. Safe on null.
+up fn aligned_free(alloc: mem.Allocator, p: ?*u8, size: i64, alignment: i64) {
+    if p == null { return }
+    alloc.free(p, (if size > 0 { size } else { 1 }) as u64, alignment as u64)
+}
+
+/// The pointer `frames` whole frames past `p` (`ma_offset_pcm_frames_ptr`).
+up fn offset_frames(p: *u8, frames: i64, format: core.Format, channels: i64) -> *u8 {
+    return ((p as i64) + frames * core.bytes_per_frame(format, channels)) as *u8
+}
+
+/// Copy `frames` frames. Regions must not overlap (`ma_copy_pcm_frames`).
+up fn copy_frames(dst: *u8, src: *u8, frames: i64, format: core.Format, channels: i64) {
+    mem.copy_bytes(dst, src, frames * core.bytes_per_frame(format, channels))
+}
+
+// Set `n` bytes at `dst` to 0x80: eight at a time where `dst` allows, then the rest.
+fn fill_u8_silence(dst: *u8, n: i64) {
+    var at: i64 = 0
+    loop at < n && (&dst[at] as u64 & 7) != 0 {
+        dst[at] = 128
+        at += 1
+    }
+    let words = (n - at) / 8
+    let w = &dst[at] as *u64
+    loop i in 0..words { w[i] = 0x8080808080808080 }
+    at += words * 8
+    loop at < n {
+        dst[at] = 128
+        at += 1
+    }
+}
+
+/// Fill `frames` frames with silence. Unsigned 8-bit silence is 0x80, not zero
+/// (`ma_silence_pcm_frames`).
+up fn silence_frames(dst: *u8, frames: i64, format: core.Format, channels: i64) {
+    let n = frames * core.bytes_per_frame(format, channels)
+    if n <= 0 { return }
+    if format == core.Format.U8 {
+        fill_u8_silence(dst, n)
+    } else {
+        mem.zero_bytes(dst, n)
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Random numbers: miniaudio's LCG (`ma_lcg`), used for dither and noise.
+//
+// `ma_lcg.state` is an `ma_uint32`, so `48271 * state` wraps modulo 2^32 and the
+// remainder is unsigned: the state is never negative. (An earlier version of this port
+// assumed a signed 32-bit state; a comparison against a real miniaudio build showed
+// the third value of the sequence from seed 4321 differs, so dither and noise did too.)
+
+up let DEFAULT_LCG_SEED: i64 = 4321
+
+up type Lcg = { state: i64 = 4321 }
+
+/// Wrap `x` to a signed 32-bit value.
+up fn wrap_s32(x: i64) -> i64 {
+    let m = x & 0xFFFFFFFF
+    if m >= 0x80000000 { return m - 0x100000000 }
+    return m
+}
+
+up fn Lcg.seed(l: *Lcg, seed: i64) {
+    l.state = seed & 0xFFFFFFFF
+}
+
+up fn Lcg.rand_s32(l: *Lcg) -> i64 {
+    l.state = ((48271 * l.state) & 0xFFFFFFFF) % 2147483647
+    return l.state
+}
+
+/// `(ma_uint32)ma_lcg_rand_s32`: a negative state comes back as its unsigned value.
+up fn Lcg.rand_u32(l: *Lcg) -> i64 {
+    return l.rand_s32() & 0xFFFFFFFF
+}
+
+up fn Lcg.rand_s16(l: *Lcg) -> i64 {
+    let v = l.rand_s32() & 0xFFFF
+    if v >= 0x8000 { return v - 0x10000 }
+    return v
+}
+
+up fn Lcg.rand_f64(l: *Lcg) -> f64 {
+    return l.rand_s32() as f64 / 2147483647.0
+}
+
+up fn Lcg.rand_f32(l: *Lcg) -> f32 {
+    return l.rand_f64() as f32
+}
+
+/// `ma_scale_to_range_f32`.
+up fn scale_to_range_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    return lo + x * (hi - lo)
+}
+
+up fn Lcg.rand_range_f32(l: *Lcg, lo: f32, hi: f32) -> f32 {
+    return scale_to_range_f32(l.rand_f32(), lo, hi)
+}
+
+up fn Lcg.rand_range_s32(l: *Lcg, lo: i64, hi: i64) -> i64 {
+    if lo == hi { return lo }
+    return lo + l.rand_u32() / (0xFFFFFFFF / (hi - lo + 1) + 1)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "bug226 audio frame copies and silence cover exactly the frames" {
+    let a = mem.alloc_bytes(&testing.alloc, 1024)
+    defer mem.free_array[u8](&testing.alloc, a, 1024)
+    let b = mem.alloc_bytes(&testing.alloc, 1024)
+    defer mem.free_array[u8](&testing.alloc, b, 1024)
+    var formats: [5]core.Format = [core.Format.U8, core.Format.S16, core.Format.S24, core.Format.S32, core.Format.F32]
+    loop f in 0..5 {
+        let fmt = formats[f]
+        loop ch in 1..4 {
+            let bpf = core.bytes_per_frame(fmt, ch)
+            loop frames in 0..40 {
+                loop off in 0..9 {
+                    loop i in 0..1024 {
+                        a[i] = (i * 13 + 5) as u8
+                        b[i] = 0xEE
+                    }
+                    copy_frames(&b[off], &a[off + 3], frames, fmt, ch)
+                    let n = frames * bpf
+                    loop i in 0..off + n + 16 {
+                        let want = if i >= off && i < off + n { a[i + 3] } else { 0xEE as u8 }
+                        assert(b[i] == want)
+                    }
+                    silence_frames(&b[off], frames, fmt, ch)
+                    let quiet = if fmt == core.Format.U8 { 128 as u8 } else { 0 as u8 }
+                    loop i in 0..off + n + 16 {
+                        let want = if i >= off && i < off + n { quiet } else { 0xEE as u8 }
+                        assert(b[i] == want)
+                    }
+                }
+            }
+        }
+    }
+    outln("ok")
+    assert(same_text(printed(), "ok\n"))
+}

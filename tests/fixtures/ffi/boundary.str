@@ -1,0 +1,197 @@
+// Strata's foreign calls against a C and C++ DLL (cabi.dll, from cabi.cpp): records by value
+// in every direction, variadic arguments, foreign function values, `extern fn` definitions,
+// a COM object implemented in Strata, and narrow integers. Prints each case; exits with the
+// number that were wrong.
+use std.io
+use std.dynlib
+
+type Pt = { x: i32, y: i32 }
+type S8 = { a: i32, b: i32 }
+type F2 = { x: f32, y: f32 }
+type B16 = { a: i64, b: i64 }
+type B24 = { a: i64, b: i64, c: i64 }
+type Sm = { a: u8, b: u8, c: u8 }
+
+extern "cabi.dll" {
+    fn take_pt(p: Pt) -> i64
+    fn take_b16(b: B16) -> i64
+    fn take_b24(b: B24) -> i64
+    fn take_sm(s: Sm) -> i64
+    fn take_mixed(a: i32, b: f64, c: i32, d: f32, e: i64, f: f64) -> i64
+    fn ret_s8(a: i32, b: i32) -> S8
+    fn ret_f2(x: f32, y: f32) -> F2
+    fn ret_b16(a: i64, b: i64) -> B16
+    fn ret_b24(a: i64) -> B24
+    fn sum_var(n: i32, ...) -> i64
+    fn call_scalar(cb: extern fn(i64, f64) -> i64) -> i64
+    fn call_pt(cb: extern fn(Pt) -> i64) -> i64
+    fn call_b16(cb: extern fn(B16) -> i64) -> i64
+    fn call_ret_s8(cb: extern fn(i32, i32) -> S8) -> i64
+    fn call_ret_b16(cb: extern fn(i64) -> B16) -> i64
+    fn make_thing() -> *u8
+    fn use_thing(t: *Obj) -> i64
+    fn ret_i32_dirty() -> i32
+    fn ret_bool_dirty() -> bool
+    fn ret_i16_dirty() -> i16
+    fn echo_i32(v: i32) -> i64
+    fn call_i32_dirty(cb: extern fn(i32) -> i64) -> i64
+    fn call_u8_dirty(cb: extern fn(u8) -> i64) -> i64
+}
+
+fn cb_i32(v: i32) -> i64 { return v as i64 }
+fn cb_u8(v: u8) -> i64 { return v as i64 * 1000 + (if v == 3 { 1 } else { 0 }) }
+
+// Ordinary Strata functions: handed to C, each gets a wrapper.
+fn cb_scalar(a: i64, b: f64) -> i64 { return a * 10 + (b * 10.0) as i64 }
+fn cb_pt(p: Pt) -> i64 { return p.x as i64 * 10 + p.y as i64 }
+fn cb_b16(b: B16) -> i64 { return b.a * 10 + b.b }
+fn cb_s8(a: i32, b: i32) -> S8 { return S8 { a: a, b: b } }
+fn cb_r16(a: i64) -> B16 { return B16 { a: a, b: a + 1 } }
+
+// Defined in the C convention: handed over as they are.
+extern fn xcb_pt(p: Pt) -> i64 { return p.x as i64 * 10 + p.y as i64 }
+extern fn xcb_s8(a: i32, b: i32) -> S8 { return S8 { a: a, b: b } }
+
+// A COM-style object implemented in Strata, for C++ to call.
+type ThingVtbl = {
+    add_pt: extern com fn(*Obj, Pt) -> i64,
+    get_s8: extern com fn(*Obj) -> S8,
+    get_b16: extern com fn(*Obj) -> B16,
+    scale: extern com fn(*Obj, f64) -> f64,
+    take_b16: extern com fn(*Obj, B16) -> i64,
+}
+type Obj = { vtbl: *ThingVtbl, k: i64 }
+
+extern com fn obj_add_pt(self: *Obj, p: Pt) -> i64 { return self.k * 1000000 + p.x as i64 * 1000 + p.y as i64 }
+extern com fn obj_get_s8(self: *Obj) -> S8 { return S8 { a: self.k as i32, b: 9 } }
+// Plain Strata functions in the vtable: the compiler wraps them for the method convention.
+fn obj_get_b16(self: *Obj) -> B16 { return B16 { a: self.k, b: 11 } }
+fn obj_scale(self: *Obj, x: f64) -> f64 { return x * self.k as f64 }
+fn obj_take_b16(self: *Obj, b: B16) -> i64 { return b.a * 100 + b.b + self.k }
+
+var failed: i64 = 0
+
+fn check(name: str, got: i64, want: i64) {
+    io.print(name)
+    io.print(": ")
+    io.print_i64(got)
+    if got == want {
+        io.println("  ok")
+    } else {
+        io.print("  WRONG, want ")
+        io.println_i64(want)
+        failed += 1
+    }
+}
+
+fn slot(obj: *u8, n: i64) -> *u8 {
+    let vt = (obj as **u8).*
+    let p = ((vt as i64) + n * 8) as **u8
+    return p.*
+}
+
+up fn main() -> i64 {
+    let lib = dynlib.open("cabi.dll") catch { return 1 }
+    let obj = make_thing()
+
+    check("take_pt 8-byte struct", take_pt(Pt { x: 1, y: 2 }), 1002)
+    check("take_b16 16-byte struct", take_b16(B16 { a: 3, b: 4 }), 34)
+    check("take_b24 24-byte struct", take_b24(B24 { a: 1, b: 2, c: 3 }), 123)
+    check("take_sm 3-byte struct", take_sm(Sm { a: 1, b: 2, c: 3 }), 10203)
+    check("take_mixed ints and floats", take_mixed(1, 2.5, 3, 4.5, 5, 6.0), 102856)
+    {
+        let s = ret_s8(7, 8)
+        check("ret_s8 8-byte result", s.a as i64 * 10 + s.b as i64, 78)
+    }
+    {
+        let f = ret_f2(1.5, 2.5)
+        check("ret_f2 8-byte float result", (f.x * 10.0) as i64 + (f.y * 100.0) as i64, 265)
+    }
+    {
+        let b = ret_b16(9, 10)
+        check("ret_b16 16-byte result", b.a * 100 + b.b, 910)
+    }
+    {
+        let c = ret_b24(1)
+        check("ret_b24 24-byte result", c.a * 100 + c.b * 10 + c.c, 123)
+    }
+    check("sum_var variadic doubles", sum_var(3, 1.5, 2.25, 3.0), 67)
+    {
+        let f = (lib.sym("take_pt") catch { return 1 }) as extern fn(Pt) -> i64
+        check("take_pt by pointer", f(Pt { x: 1, y: 2 }), 1002)
+    }
+    {
+        let f = (lib.sym("take_b16") catch { return 1 }) as extern fn(B16) -> i64
+        check("take_b16 by pointer", f(B16 { a: 3, b: 4 }), 34)
+    }
+    {
+        let f = (lib.sym("ret_s8") catch { return 1 }) as extern fn(i32, i32) -> S8
+        let s = f(7, 8)
+        check("ret_s8 by pointer", s.a as i64 * 10 + s.b as i64, 78)
+    }
+    {
+        let f = (lib.sym("ret_b16") catch { return 1 }) as extern fn(i64, i64) -> B16
+        let b = f(9, 10)
+        check("ret_b16 by pointer", b.a * 100 + b.b, 910)
+    }
+    check("callback scalar", call_scalar(cb_scalar), 35)
+    check("callback 8-byte struct", call_pt(cb_pt), 56)
+    check("callback 16-byte struct", call_b16(cb_b16), 78)
+    check("callback 8-byte result", call_ret_s8(cb_s8), 12)
+    check("callback 16-byte result", call_ret_b16(cb_r16), 45)
+    {
+        let f = slot(obj, 0) as extern com fn(*u8, Pt) -> i64
+        check("method 8-byte struct", f(obj, Pt { x: 1, y: 2 }), 3001002)
+    }
+    {
+        let f = slot(obj, 1) as extern com fn(*u8) -> S8
+        let s = f(obj)
+        check("method 8-byte result", s.a as i64 * 10 + s.b as i64, 39)
+    }
+    {
+        let f = slot(obj, 2) as extern com fn(*u8) -> B16
+        let b = f(obj)
+        check("method 16-byte result", b.a * 100 + b.b, 311)
+    }
+    {
+        let f = slot(obj, 3) as extern com fn(*u8, f64) -> f64
+        check("method float", (f(obj, 2.0) * 10.0) as i64, 60)
+    }
+    {
+        let f = slot(obj, 4) as extern com fn(*u8, B16) -> i64
+        check("method 16-byte struct", f(obj, B16 { a: 1, b: 2 }), 105)
+    }
+    // New with the conventions.
+    check("extern fn definition as callback", call_pt(xcb_pt), 56)
+    check("extern fn definition, 8-byte result", call_ret_s8(xcb_s8), 12)
+    {
+        let s = xcb_s8(4, 5)
+        check("extern fn definition called from Strata", s.a as i64 * 10 + s.b as i64, 45)
+    }
+    {
+        let f: extern fn(Pt) -> i64 = take_pt
+        check("extern function as a value", f(Pt { x: 3, y: 4 }), 3004)
+    }
+    {
+        var vt = ThingVtbl {
+            add_pt: obj_add_pt,
+            get_s8: obj_get_s8,
+            get_b16: obj_get_b16,
+            scale: obj_scale,
+            take_b16: obj_take_b16,
+        }
+        var o = Obj { vtbl: &vt, k: 3 }
+        // 3001002 + 39 + 311 + 6 + 408
+        check("COM object in Strata, called from C++", use_thing(&o), 3001766)
+    }
+    // Narrow integers with undefined upper bits, both ways.
+    check("i32 result, upper bits undefined", ret_i32_dirty() as i64, -5)
+    check("bool result, upper bits undefined", if ret_bool_dirty() == true { 1 } else { 0 }, 1)
+    check("i16 result, upper bits undefined", ret_i16_dirty() as i64, -16)
+    check("i32 argument", echo_i32(0 - 7), -7)
+    check("callback i32 argument, upper bits undefined", call_i32_dirty(cb_i32), -5)
+    check("callback u8 argument, upper bits undefined", call_u8_dirty(cb_u8), 3001)
+    io.print("wrong: ")
+    io.println_i64(failed)
+    return failed
+}

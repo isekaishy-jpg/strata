@@ -1,0 +1,327 @@
+//! Standalone SVG path `d` attribute parser (V3), independent of XML.
+//!
+//! Supports M/m, L/l, H/h, V/v, Q/q, T/t, C/c, S/s, A/a, Z/z, repeated parameter tuples,
+//! implicit lines after move, compact signs/decimals, scientific notation, smooth control
+//! reflection, and arc flag shorthand. Rolls back partial output on error with byte offset.
+use kit.math.geom
+use kit.vector.path
+use std.math
+
+up let MAX_PATH_COMMANDS: i64 = 16384
+
+up type ParseError = {
+    offset: i64 = 0,
+    reason: str = "",
+}
+
+type Parser = {
+    src: str,
+    pos: i64 = 0,
+    error: ParseError = ParseError {},
+    failed: bool = false,
+}
+
+fn is_ws(b: u8) -> bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= '0' && b <= '9'
+}
+
+fn is_cmd(b: u8) -> bool {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+fn Parser.skip_ws_comma(p: *Parser) {
+    var saw_comma = false
+    loop p.pos < p.src.len {
+        let b = p.src[p.pos]
+        if is_ws(b) {
+            p.pos += 1
+        } else if b == ',' && !saw_comma {
+            saw_comma = true
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn Parser.fail(p: *Parser, off: i64, reason: str) {
+    if !p.failed {
+        p.failed = true
+        p.error = ParseError { offset: off, reason: reason }
+    }
+}
+
+fn Parser.has_number(p: *Parser) -> bool {
+    let saved = p.pos
+    p.skip_ws_comma()
+    let res = p.pos < p.src.len && (is_digit(p.src[p.pos]) || p.src[p.pos] == '+' || p.src[p.pos] == '-' || p.src[p.pos] == '.')
+    p.pos = saved
+    return res
+}
+
+fn Parser.read_number(p: *Parser) -> f64 {
+    p.skip_ws_comma()
+    let start = p.pos
+    if p.pos >= p.src.len {
+        p.fail(start, "unexpected end of path data while reading number")
+        return 0.0
+    }
+    var sign = 1.0
+    if p.src[p.pos] == '+' {
+        p.pos += 1
+    } else if p.src[p.pos] == '-' {
+        sign = -1.0
+        p.pos += 1
+    }
+    var int_part = 0.0
+    var digits: i64 = 0
+    loop p.pos < p.src.len && is_digit(p.src[p.pos]) {
+        int_part = int_part * 10.0 + (p.src[p.pos] - '0') as f64
+        digits += 1
+        p.pos += 1
+    }
+    var frac_part = 0.0
+    var frac_scale = 0.1
+    if p.pos < p.src.len && p.src[p.pos] == '.' {
+        p.pos += 1
+        loop p.pos < p.src.len && is_digit(p.src[p.pos]) {
+            frac_part += (p.src[p.pos] - '0') as f64 * frac_scale
+            frac_scale *= 0.1
+            digits += 1
+            p.pos += 1
+        }
+    }
+    if digits == 0 {
+        p.fail(start, "expected numeric parameter")
+        return 0.0
+    }
+    var val = sign * (int_part + frac_part)
+    if p.pos < p.src.len && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+        let ep = p.pos
+        p.pos += 1
+        var esign: i64 = 1
+        if p.pos < p.src.len && p.src[p.pos] == '+' {
+            p.pos += 1
+        } else if p.pos < p.src.len && p.src[p.pos] == '-' {
+            esign = -1
+            p.pos += 1
+        }
+        var exp_val: i64 = 0
+        var edigits: i64 = 0
+        loop p.pos < p.src.len && is_digit(p.src[p.pos]) {
+            if exp_val < 1000 { exp_val = exp_val * 10 + (p.src[p.pos] - '0') as i64 }
+            edigits += 1
+            p.pos += 1
+        }
+        if edigits == 0 {
+            p.fail(ep, "invalid exponent in number")
+            return 0.0
+        }
+        let e = esign * exp_val
+        if e > 14 || e < -30 {
+            p.fail(start, "numeric exponent out of supported range")
+            return 0.0
+        }
+        val *= math.pow_f64(10.0, e as f64)
+    }
+    if !(val == val) || math.abs_f64(val) > 1e14 {
+        p.fail(start, "numeric overflow")
+        return 0.0
+    }
+    return val
+}
+
+fn Parser.read_flag(p: *Parser) -> bool {
+    p.skip_ws_comma()
+    let start = p.pos
+    if p.pos >= p.src.len {
+        p.fail(start, "unexpected end of path data while reading arc flag")
+        return false
+    }
+    let b = p.src[p.pos]
+    if b == '0' {
+        p.pos += 1
+        return false
+    }
+    if b == '1' {
+        p.pos += 1
+        return true
+    }
+    p.fail(start, "arc flag must be '0' or '1'")
+    return false
+}
+
+/// Parses SVG path `d` into `out_path` (appending). On error, rolls back `out_path` and returns `ParseError`.
+up fn parse(d: str, out_path: *path.Path) -> void ! ParseError {
+    let saved_verbs = out_path.verbs.len
+    let saved_pts = out_path.pts.len
+    let saved_has = out_path.has_current
+    let saved_cur = out_path.cur
+    let saved_start = out_path.contour_start
+
+    var p = Parser { src: d }
+    var cur_x = 0.0
+    var cur_y = 0.0
+    var start_x = 0.0
+    var start_y = 0.0
+    var last_cx = 0.0
+    var last_cy = 0.0
+    var last_cmd: u8 = 0
+    var cmds_done: i64 = 0
+
+    loop {
+        p.skip_ws_comma()
+        if p.pos >= p.src.len { break }
+        let cmd_off = p.pos
+        let ch = p.src[p.pos]
+        if !is_cmd(ch) {
+            p.fail(cmd_off, "expected SVG path command")
+            break
+        }
+        p.pos += 1
+        var cmd = ch
+
+        if cmd == 'Z' || cmd == 'z' {
+            out_path.close()
+            cur_x = start_x
+            cur_y = start_y
+            last_cmd = cmd
+            cmds_done += 1
+            if cmds_done > MAX_PATH_COMMANDS { p.fail(cmd_off, "path command limit exceeded"); break }
+            continue
+        }
+
+        var first_tuple = true
+        loop first_tuple || p.has_number() {
+            first_tuple = false
+            cmds_done += 1
+            if cmds_done > MAX_PATH_COMMANDS { p.fail(p.pos, "path command limit exceeded"); break }
+
+            if cmd == 'M' || cmd == 'm' {
+                let x = p.read_number()
+                let y = p.read_number()
+                if p.failed { break }
+                if cmd == 'm' { cur_x += x; cur_y += y } else { cur_x = x; cur_y = y }
+                start_x = cur_x
+                start_y = cur_y
+                if !out_path.move_to(cur_x, cur_y) { p.fail(cmd_off, "invalid move coordinates"); break }
+                last_cmd = cmd
+                // Subsequent coordinate pairs after M/m are implicit L/l
+                cmd = if cmd == 'm' { 'l' } else { 'L' }
+            } else if cmd == 'L' || cmd == 'l' {
+                let x = p.read_number()
+                let y = p.read_number()
+                if p.failed { break }
+                if cmd == 'l' { cur_x += x; cur_y += y } else { cur_x = x; cur_y = y }
+                if !out_path.line_to(cur_x, cur_y) { p.fail(cmd_off, "invalid line coordinates"); break }
+                last_cmd = cmd
+            } else if cmd == 'H' || cmd == 'h' {
+                let x = p.read_number()
+                if p.failed { break }
+                if cmd == 'h' { cur_x += x } else { cur_x = x }
+                if !out_path.line_to(cur_x, cur_y) { p.fail(cmd_off, "invalid hline coordinates"); break }
+                last_cmd = cmd
+            } else if cmd == 'V' || cmd == 'v' {
+                let y = p.read_number()
+                if p.failed { break }
+                if cmd == 'v' { cur_y += y } else { cur_y = y }
+                if !out_path.line_to(cur_x, cur_y) { p.fail(cmd_off, "invalid vline coordinates"); break }
+                last_cmd = cmd
+            } else if cmd == 'Q' || cmd == 'q' {
+                let cx = p.read_number()
+                let cy = p.read_number()
+                let x = p.read_number()
+                let y = p.read_number()
+                if p.failed { break }
+                let acx = if cmd == 'q' { cur_x + cx } else { cx }
+                let acy = if cmd == 'q' { cur_y + cy } else { cy }
+                let ax = if cmd == 'q' { cur_x + x } else { x }
+                let ay = if cmd == 'q' { cur_y + y } else { y }
+                if !out_path.quad_to(acx, acy, ax, ay) { p.fail(cmd_off, "invalid quad coordinates"); break }
+                last_cx = acx; last_cy = acy
+                cur_x = ax; cur_y = ay
+                last_cmd = cmd
+            } else if cmd == 'T' || cmd == 't' {
+                let x = p.read_number()
+                let y = p.read_number()
+                if p.failed { break }
+                let prev_q = last_cmd == 'Q' || last_cmd == 'q' || last_cmd == 'T' || last_cmd == 't'
+                let acx = if prev_q { 2.0 * cur_x - last_cx } else { cur_x }
+                let acy = if prev_q { 2.0 * cur_y - last_cy } else { cur_y }
+                let ax = if cmd == 't' { cur_x + x } else { x }
+                let ay = if cmd == 't' { cur_y + y } else { y }
+                if !out_path.quad_to(acx, acy, ax, ay) { p.fail(cmd_off, "invalid smooth quad coordinates"); break }
+                last_cx = acx; last_cy = acy
+                cur_x = ax; cur_y = ay
+                last_cmd = cmd
+            } else if cmd == 'C' || cmd == 'c' {
+                let c1x = p.read_number()
+                let c1y = p.read_number()
+                let c2x = p.read_number()
+                let c2y = p.read_number()
+                let x = p.read_number()
+                let y = p.read_number()
+                if p.failed { break }
+                let a1x = if cmd == 'c' { cur_x + c1x } else { c1x }
+                let a1y = if cmd == 'c' { cur_y + c1y } else { c1y }
+                let a2x = if cmd == 'c' { cur_x + c2x } else { c2x }
+                let a2y = if cmd == 'c' { cur_y + c2y } else { c2y }
+                let ax = if cmd == 'c' { cur_x + x } else { x }
+                let ay = if cmd == 'c' { cur_y + y } else { y }
+                if !out_path.cubic_to(a1x, a1y, a2x, a2y, ax, ay) { p.fail(cmd_off, "invalid cubic coordinates"); break }
+                last_cx = a2x; last_cy = a2y
+                cur_x = ax; cur_y = ay
+                last_cmd = cmd
+            } else if cmd == 'S' || cmd == 's' {
+                let c2x = p.read_number()
+                let c2y = p.read_number()
+                let x = p.read_number()
+                let y = p.read_number()
+                if p.failed { break }
+                let prev_c = last_cmd == 'C' || last_cmd == 'c' || last_cmd == 'S' || last_cmd == 's'
+                let a1x = if prev_c { 2.0 * cur_x - last_cx } else { cur_x }
+                let a1y = if prev_c { 2.0 * cur_y - last_cy } else { cur_y }
+                let a2x = if cmd == 's' { cur_x + c2x } else { c2x }
+                let a2y = if cmd == 's' { cur_y + c2y } else { c2y }
+                let ax = if cmd == 's' { cur_x + x } else { x }
+                let ay = if cmd == 's' { cur_y + y } else { y }
+                if !out_path.cubic_to(a1x, a1y, a2x, a2y, ax, ay) { p.fail(cmd_off, "invalid smooth cubic coordinates"); break }
+                last_cx = a2x; last_cy = a2y
+                cur_x = ax; cur_y = ay
+                last_cmd = cmd
+            } else if cmd == 'A' || cmd == 'a' {
+                let rx = p.read_number()
+                let ry = p.read_number()
+                let rot = p.read_number()
+                let large = p.read_flag()
+                let sweep = p.read_flag()
+                let x = p.read_number()
+                let y = p.read_number()
+                if p.failed { break }
+                let ax = if cmd == 'a' { cur_x + x } else { x }
+                let ay = if cmd == 'a' { cur_y + y } else { y }
+                if !out_path.arc_to(rx, ry, rot, large, sweep, ax, ay) { p.fail(cmd_off, "invalid arc parameters"); break }
+                cur_x = ax; cur_y = ay
+                last_cmd = cmd
+            } else {
+                p.fail(cmd_off, "unknown SVG path command")
+                break
+            }
+        }
+        if p.failed { break }
+    }
+
+    if p.failed {
+        out_path.verbs.len = saved_verbs
+        out_path.pts.len = saved_pts
+        out_path.has_current = saved_has
+        out_path.cur = saved_cur
+        out_path.contour_start = saved_start
+        return err(p.error)
+    }
+    return ok()
+}

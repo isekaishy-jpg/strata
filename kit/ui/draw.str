@@ -1,0 +1,545 @@
+//! Renderer-independent ordered 2D UI draw list, clipping stack, and nine-slice emitter.
+//!
+//! Conventions:
+//! - Coordinate system: top-left origin `(0, 0)`, `+x` right, `+y` down. Logical inputs use
+//!   `kit.ui.controls.Rect` (`i32`); physical outputs (`PxRect`) use half-open `[left, right) x [top, bottom)`
+//!   pixel edges snapped once via `controls.px`.
+//! - Color space & alpha: `Color` is sRGB `0x00RRGGBB` with straight alpha `a` (`0..255`).
+//!   Image textures are sRGB RGBA straight alpha (modulated by `color`). Glyph pages in
+//!   `CmdKind.Text` are single-channel A8 coverage (`kit.text.atlas.Quad`), colored by each
+//!   quad's `rgb` and `opacity` (with `page == null` denoting a solid rectangle).
+//! - UVs & clipping: Image origin is top-left `(0, 0)` to bottom-right `(1, 1)`. `Solid` and
+//!   `Image` commands are pre-cropped to the active physical clip (linearly cropping `Image` UVs).
+//!   `Text` commands preserve original glyph UVs and rely on `cmd.clip` as a scissor rectangle.
+//! - Ownership & lifetimes: Caller owns `DrawList` (call `free()` when done) and `ImageId` values.
+//!   Calling `begin()` resets lengths without freeing capacity for zero-allocation warm frames.
+//!   Slices from `commands()` and `quads(&cmd)` stay valid until the next mutating call (`push_*`,
+//!   `begin`, `clear`, `free`). The UI kit never holds device handles or acknowledges atlas uploads.
+use kit.text.atlas
+use kit.ui.controls
+use std.mem
+use std.vec
+
+/// Caller-owned opaque image texture identifier (distinct from glyph atlas page indices).
+up type ImageId = distinct u64
+
+/// sRGB `0x00RRGGBB` color with straight alpha `a` in `0..255`.
+up type Color = {
+    rgb: u32 = 0xFFFFFF,
+    a: u8 = 255,
+}
+
+up fn color(rgb: u32, a: u8) -> Color {
+    return Color { rgb: rgb & 0xFFFFFF, a: a }
+}
+
+/// Physical pixel rectangle with half-open bounds `[left, right) x [top, bottom)`.
+up type PxRect = {
+    left: i32 = 0,
+    top: i32 = 0,
+    right: i32 = 0,
+    bottom: i32 = 0,
+}
+
+up fn px_rect(left: i32, top: i32, right: i32, bottom: i32) -> PxRect {
+    return PxRect { left: left, top: top, right: right, bottom: bottom }
+}
+
+up fn PxRect.empty(r: *PxRect) -> bool {
+    return r.left >= r.right || r.top >= r.bottom
+}
+
+up fn PxRect.width(r: *PxRect) -> i32 {
+    return if r.right > r.left { r.right - r.left } else { 0 as i32 }
+}
+
+up fn PxRect.height(r: *PxRect) -> i32 {
+    return if r.bottom > r.top { r.bottom - r.top } else { 0 as i32 }
+}
+
+up fn PxRect.intersect(a: PxRect, b: PxRect) -> PxRect {
+    let l = if a.left > b.left { a.left } else { b.left }
+    let t = if a.top > b.top { a.top } else { b.top }
+    let r = if a.right < b.right { a.right } else { b.right }
+    let bt = if a.bottom < b.bottom { a.bottom } else { b.bottom }
+    if l >= r || t >= bt {
+        return PxRect { left: l, top: t, right: l, bottom: t }
+    }
+    return PxRect { left: l, top: t, right: r, bottom: bt }
+}
+
+/// Snaps a logical rectangle's four edges once into physical half-open pixel bounds.
+up fn snap_rect(r: controls.Rect, scale: f64) -> PxRect {
+    let l = controls.px(r.x, scale)
+    let t = controls.px(r.y, scale)
+    let ri = controls.px(r.x + r.w, scale)
+    let b = controls.px(r.y + r.h, scale)
+    if l >= ri || t >= b {
+        return PxRect { left: l, top: t, right: l, bottom: t }
+    }
+    return PxRect { left: l, top: t, right: ri, bottom: b }
+}
+
+/// Image identity and full texel dimensions (top-left origin).
+up type ImageSpec = {
+    id: ImageId = 0 as ImageId,
+    width: i32 = 0,
+    height: i32 = 0,
+}
+
+/// Source subregion in texels (half-open `[x, x + w) x [y, y + h)`).
+up type TexRect = {
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+}
+
+up fn tex_rect(x: i32, y: i32, w: i32, h: i32) -> TexRect {
+    return TexRect { x: x, y: y, w: w, h: h }
+}
+
+/// Four independent border widths (texels for source, logical units for destination).
+up type Borders = {
+    left: i32 = 0,
+    top: i32 = 0,
+    right: i32 = 0,
+    bottom: i32 = 0,
+}
+
+/// Nine-slice panel specification.
+up type NineSlice = {
+    image: ImageSpec = ImageSpec {},
+    src: TexRect = TexRect {},
+    src_borders: Borders = Borders {},
+    dst_borders: Borders = Borders {},
+    fill_center: bool = true,
+}
+
+/// Discriminator for ordered draw commands.
+up type CmdKind: u8 =
+    | Solid = 0
+    | Image = 1
+    | Text = 2
+
+/// One ordered draw command in physical pixel coordinates.
+up type Cmd = {
+    kind: CmdKind = CmdKind.Solid,
+    bounds: PxRect = PxRect {},
+    clip: PxRect = PxRect {},
+    color: Color = Color {},
+    image: ImageId = 0 as ImageId,
+    u0: f32 = 0.0,
+    v0: f32 = 0.0,
+    u1: f32 = 0.0,
+    v1: f32 = 0.0,
+    // For CmdKind.Text: index range into DrawList.text_quads (never raw pointers).
+    first_quad: i64 = 0,
+    quad_count: i64 = 0,
+}
+
+/// Reusable per-frame ordered UI draw list with explicit allocator ownership.
+up type DrawList = {
+    scale: f64 = 1.0,
+    viewport: PxRect = PxRect {},
+    cmds: vec.Vec[Cmd],
+    text_quads: vec.Vec[atlas.Quad],
+    clip_stack: vec.Vec[PxRect],
+    opacity_stack: vec.Vec[u8],
+}
+
+up fn DrawList.new(alloc: mem.Allocator) -> DrawList {
+    return DrawList {
+        cmds: vec.Vec.new[Cmd](alloc),
+        text_quads: vec.Vec.new[atlas.Quad](alloc),
+        clip_stack: vec.Vec.new[PxRect](alloc),
+        opacity_stack: vec.Vec.new[u8](alloc),
+    }
+}
+
+/// Pre-allocates backing storage so warm frames execute with zero heap allocations.
+up fn DrawList.reserve(dl: *DrawList, cmds_cap: i64, text_quads_cap: i64) {
+    if cmds_cap > 0 { dl.cmds.reserve(cmds_cap) }
+    if text_quads_cap > 0 { dl.text_quads.reserve(text_quads_cap) }
+    dl.clip_stack.reserve(16)
+    dl.opacity_stack.reserve(16)
+}
+
+up fn DrawList.free(dl: *DrawList) {
+    dl.cmds.free()
+    dl.text_quads.free()
+    dl.clip_stack.free()
+    dl.opacity_stack.free()
+}
+
+/// Resets lengths without releasing capacity.
+up fn DrawList.clear(dl: *DrawList) {
+    dl.cmds.len = 0
+    dl.text_quads.len = 0
+    dl.clip_stack.len = 0
+    dl.opacity_stack.len = 0
+}
+
+/// Starts a new frame for a physical viewport `(width_px, height_px)` at DPI `scale`.
+/// Preserves allocated capacity. Returns false without corrupting state on invalid arguments.
+up fn DrawList.begin(dl: *DrawList, width_px: i32, height_px: i32, scale: f64) -> bool {
+    if width_px < 0 || height_px < 0 || !(scale > 0.0) { return false }
+    dl.clear()
+    dl.scale = scale
+    dl.viewport = px_rect(0, 0, width_px, height_px)
+    dl.clip_stack.push(dl.viewport)
+    dl.opacity_stack.push(255 as u8)
+    return true
+}
+
+up fn DrawList.current_clip(dl: *DrawList) -> PxRect {
+    if dl.clip_stack.len == 0 { return dl.viewport }
+    return dl.clip_stack.ptr[dl.clip_stack.len - 1]
+}
+
+up fn DrawList.current_opacity(dl: *DrawList) -> u8 {
+    if dl.opacity_stack.len == 0 { return 255 as u8 }
+    return dl.opacity_stack.ptr[dl.opacity_stack.len - 1]
+}
+
+fn mul_u8(a: u8, b: u8) -> u8 {
+    return ((a as i64 * b as i64 + 127) / 255) as u8
+}
+
+/// Pushes a logical clip rectangle intersected with the active clip. Returns the effective clip.
+up fn DrawList.push_clip(dl: *DrawList, r: controls.Rect) -> PxRect {
+    let eff = PxRect.intersect(dl.current_clip(), snap_rect(r, dl.scale))
+    dl.clip_stack.push(eff)
+    return eff
+}
+
+/// Pushes a physical pixel clip rectangle intersected with the active clip.
+up fn DrawList.push_clip_px(dl: *DrawList, r: PxRect) -> PxRect {
+    let eff = PxRect.intersect(dl.current_clip(), r)
+    dl.clip_stack.push(eff)
+    return eff
+}
+
+/// Pops one clip rectangle. Returns false and leaves the root viewport clip intact on underflow.
+up fn DrawList.pop_clip(dl: *DrawList) -> bool {
+    if dl.clip_stack.len <= 1 { return false }
+    dl.clip_stack.len -= 1
+    return true
+}
+
+/// Pushes a nested group opacity factor (`0..255`), multiplied with the current opacity.
+up fn DrawList.push_opacity(dl: *DrawList, alpha: u8) -> u8 {
+    let eff = mul_u8(dl.current_opacity(), alpha)
+    dl.opacity_stack.push(eff)
+    return eff
+}
+
+/// Pops one opacity level. Returns false and leaves the root opacity (255) intact on underflow.
+up fn DrawList.pop_opacity(dl: *DrawList) -> bool {
+    if dl.opacity_stack.len <= 1 { return false }
+    dl.opacity_stack.len -= 1
+    return true
+}
+
+/// Emits a solid color rectangle directly in physical pixel coordinates, pre-cropped to the active clip.
+up fn DrawList.push_solid_px(dl: *DrawList, dst_px: PxRect, col: Color) {
+    let eff_a = mul_u8(col.a, dl.current_opacity())
+    if eff_a == 0 || dst_px.empty() { return }
+    let clip = dl.current_clip()
+    if clip.empty() { return }
+    let cropped = PxRect.intersect(dst_px, clip)
+    if cropped.empty() { return }
+    dl.cmds.push(Cmd {
+        kind: CmdKind.Solid,
+        bounds: cropped,
+        clip: clip,
+        color: Color { rgb: col.rgb & 0xFFFFFF, a: eff_a },
+    })
+}
+
+/// Emits a solid color rectangle in logical coordinates, pre-cropped to the active clip.
+up fn DrawList.push_solid(dl: *DrawList, r: controls.Rect, col: Color) {
+    dl.push_solid_px(snap_rect(r, dl.scale), col)
+}
+
+fn push_image_px_uv(
+    dl: *DrawList,
+    dst_px: PxRect,
+    img_id: ImageId,
+    u0: f64,
+    v0: f64,
+    u1: f64,
+    v1: f64,
+    tint: Color,
+) {
+    let eff_a = mul_u8(tint.a, dl.current_opacity())
+    if eff_a == 0 || dst_px.empty() { return }
+    let clip = dl.current_clip()
+    if clip.empty() { return }
+    let cropped = PxRect.intersect(dst_px, clip)
+    if cropped.empty() { return }
+
+    // Linearly crop UVs to match the clipped physical bounds.
+    let orig_w = (dst_px.right - dst_px.left) as f64
+    let orig_h = (dst_px.bottom - dst_px.top) as f64
+    let tx0 = (cropped.left - dst_px.left) as f64 / orig_w
+    let tx1 = (cropped.right - dst_px.left) as f64 / orig_w
+    let ty0 = (cropped.top - dst_px.top) as f64 / orig_h
+    let ty1 = (cropped.bottom - dst_px.top) as f64 / orig_h
+
+    let cu0 = u0 + (u1 - u0) * tx0
+    let cu1 = u0 + (u1 - u0) * tx1
+    let cv0 = v0 + (v1 - v0) * ty0
+    let cv1 = v0 + (v1 - v0) * ty1
+
+    dl.cmds.push(Cmd {
+        kind: CmdKind.Image,
+        bounds: cropped,
+        clip: clip,
+        color: Color { rgb: tint.rgb & 0xFFFFFF, a: eff_a },
+        image: img_id,
+        u0: cu0 as f32,
+        v0: cv0 as f32,
+        u1: cu1 as f32,
+        v1: cv1 as f32,
+    })
+}
+
+fn valid_tex_rect(img: ImageSpec, src: TexRect) -> bool {
+    if img.width <= 0 || img.height <= 0 { return false }
+    if src.w <= 0 || src.h <= 0 { return false }
+    if src.x < 0 || src.y < 0 { return false }
+    if src.x > img.width - src.w || src.y > img.height - src.h { return false }
+    return true
+}
+
+/// Emits a textured subregion directly in physical pixel coordinates. Crops bounds and UVs against the active clip.
+up fn DrawList.push_image_px(dl: *DrawList, dst_px: PxRect, img: ImageSpec, src: TexRect, tint: Color) -> bool {
+    if !valid_tex_rect(img, src) { return false }
+    let inv_w = 1.0 / (img.width as f64)
+    let inv_h = 1.0 / (img.height as f64)
+    let u0 = src.x as f64 * inv_w
+    let v0 = src.y as f64 * inv_h
+    let u1 = (src.x + src.w) as f64 * inv_w
+    let v1 = (src.y + src.h) as f64 * inv_h
+    push_image_px_uv(dl, dst_px, img.id, u0, v0, u1, v1, tint)
+    return true
+}
+
+/// Emits a textured subregion in logical coordinates. Crops bounds and UVs against the active clip.
+/// Returns false without emitting anything if `img` or `src` is invalid.
+up fn DrawList.push_image(dl: *DrawList, dst: controls.Rect, img: ImageSpec, src: TexRect, tint: Color) -> bool {
+    return dl.push_image_px(snap_rect(dst, dl.scale), img, src, tint)
+}
+
+// Snap absolute logical edges exactly like adjacent content. For tiny boxes,
+// divide the already snapped extent with a single shared interior edge.
+fn cuts(start: i32,length: i32,lo: i32,hi: i32,a: i32,b: i32,scale: f64) -> [4]i32 {
+    let sum = a as i64+b as i64
+    if sum > length as i64 {
+        let part = ((hi as i64-lo as i64)*a as i64+sum/2)/sum
+        let mid = (lo as i64+part) as i32
+        return [lo,mid,mid,hi]
+    }
+    return [lo,controls.px(start+a,scale),controls.px(start+(length-b),scale),hi]
+}
+
+/// Emits a nine-slice panel of at most 9 nonempty pieces sharing exact snapped pixel edges.
+/// Shrinks opposing borders proportionally and collapses the center when `dst` is smaller than
+/// the requested borders. Rejects invalid source/border specs without emitting any partial panel.
+up fn DrawList.push_nine_slice(dl: *DrawList, dst: controls.Rect, ns: NineSlice, tint: Color) -> bool {
+    if !valid_tex_rect(ns.image, ns.src) { return false }
+    let sb = ns.src_borders
+    let db = ns.dst_borders
+    if sb.left < 0 || sb.top < 0 || sb.right < 0 || sb.bottom < 0 { return false }
+    if db.left < 0 || db.top < 0 || db.right < 0 || db.bottom < 0 { return false }
+    if sb.left > ns.src.w - sb.right || sb.top > ns.src.h - sb.bottom { return false }
+
+    if dst.w <= 0 || dst.h <= 0 { return true }
+    let outer = snap_rect(dst, dl.scale)
+    if outer.empty() { return true }
+
+    let xs = cuts(dst.x,dst.w,outer.left,outer.right,db.left,db.right,dl.scale)
+    let ys = cuts(dst.y,dst.h,outer.top,outer.bottom,db.top,db.bottom,dl.scale)
+    let inv_w = 1.0 / (ns.image.width as f64)
+    let inv_h = 1.0 / (ns.image.height as f64)
+    let sx0 = ns.src.x
+    let sx3 = ns.src.x + ns.src.w
+    let sy0 = ns.src.y
+    let sy3 = ns.src.y + ns.src.h
+    let us: [4]f64 = [
+        sx0 as f64 * inv_w,
+        (sx0 + sb.left) as f64 * inv_w,
+        (sx3 - sb.right) as f64 * inv_w,
+        sx3 as f64 * inv_w,
+    ]
+    let vs: [4]f64 = [
+        sy0 as f64 * inv_h,
+        (sy0 + sb.top) as f64 * inv_h,
+        (sy3 - sb.bottom) as f64 * inv_h,
+        sy3 as f64 * inv_h,
+    ]
+
+    loop row in 0..3 {
+        let py0 = ys[row]
+        let py1 = ys[row + 1]
+        if py1 <= py0 || vs[row + 1] <= vs[row] { continue }
+        loop col in 0..3 {
+            if row == 1 && col == 1 && !ns.fill_center { continue }
+            let px0 = xs[col]
+            let px1 = xs[col + 1]
+            if px1 <= px0 || us[col + 1] <= us[col] { continue }
+            push_image_px_uv(
+                dl,
+                px_rect(px0, py0, px1, py1),
+                ns.image.id,
+                us[col],
+                vs[row],
+                us[col + 1],
+                vs[row + 1],
+                tint,
+            )
+        }
+    }
+    return true
+}
+
+fn cuts_px(lo: i32, hi: i32, a_px: i32, b_px: i32) -> [4]i32 {
+    let span = (hi - lo) as i64
+    let sum = a_px as i64 + b_px as i64
+    if sum > span && sum > 0 {
+        let part = (span * a_px as i64 + sum / 2) / sum
+        let mid = (lo as i64 + part) as i32
+        return [lo, mid, mid, hi]
+    }
+    return [lo, lo + a_px, hi - b_px, hi]
+}
+
+/// Emits a nine-slice panel directly in physical pixel bounds (snapped once from layout).
+/// Destination borders in `ns.dst_borders` are in logical units and scaled via `dl.scale`.
+up fn DrawList.push_nine_slice_px(dl: *DrawList, outer: PxRect, ns: NineSlice, tint: Color) -> bool {
+    if !valid_tex_rect(ns.image, ns.src) { return false }
+    let sb = ns.src_borders
+    let db = ns.dst_borders
+    if sb.left < 0 || sb.top < 0 || sb.right < 0 || sb.bottom < 0 { return false }
+    if db.left < 0 || db.top < 0 || db.right < 0 || db.bottom < 0 { return false }
+    if sb.left > ns.src.w - sb.right || sb.top > ns.src.h - sb.bottom { return false }
+    if outer.empty() { return true }
+
+    let xs = cuts_px(outer.left, outer.right, controls.px(db.left, dl.scale), controls.px(db.right, dl.scale))
+    let ys = cuts_px(outer.top, outer.bottom, controls.px(db.top, dl.scale), controls.px(db.bottom, dl.scale))
+    let inv_w = 1.0 / (ns.image.width as f64)
+    let inv_h = 1.0 / (ns.image.height as f64)
+    let sx0 = ns.src.x
+    let sx3 = ns.src.x + ns.src.w
+    let sy0 = ns.src.y
+    let sy3 = ns.src.y + ns.src.h
+    let us: [4]f64 = [
+        sx0 as f64 * inv_w,
+        (sx0 + sb.left) as f64 * inv_w,
+        (sx3 - sb.right) as f64 * inv_w,
+        sx3 as f64 * inv_w,
+    ]
+    let vs: [4]f64 = [
+        sy0 as f64 * inv_h,
+        (sy0 + sb.top) as f64 * inv_h,
+        (sy3 - sb.bottom) as f64 * inv_h,
+        sy3 as f64 * inv_h,
+    ]
+
+    loop row in 0..3 {
+        let py0 = ys[row]
+        let py1 = ys[row + 1]
+        if py1 <= py0 || vs[row + 1] <= vs[row] { continue }
+        loop col in 0..3 {
+            if row == 1 && col == 1 && !ns.fill_center { continue }
+            let px0 = xs[col]
+            let px1 = xs[col + 1]
+            if px1 <= px0 || us[col + 1] <= us[col] { continue }
+            push_image_px_uv(
+                dl,
+                px_rect(px0, py0, px1, py1),
+                ns.image.id,
+                us[col],
+                vs[row],
+                us[col + 1],
+                vs[row + 1],
+                tint,
+            )
+        }
+    }
+    return true
+}
+
+/// Emits an ordered range of physical `kit.text.atlas.Quad` glyphs/solids offset by physical `(ox, oy)`.
+up fn DrawList.push_text_quads_px(dl: *DrawList, ox: i32, oy: i32, quads: []atlas.Quad) {
+    if quads.len == 0 { return }
+    let eff_op = dl.current_opacity()
+    if eff_op == 0 { return }
+    let clip = dl.current_clip()
+    if clip.empty() { return }
+
+    let first = dl.text_quads.len
+    var min_l: i32 = 2147483647
+    var min_t: i32 = 2147483647
+    var max_r: i32 = -2147483647
+    var max_b: i32 = -2147483647
+
+    loop q in quads {
+        let qa = mul_u8(q.opacity, eff_op)
+        if qa == 0 { continue }
+        let ql = q.left + ox
+        let qt = q.top + oy
+        let qr = q.right + ox
+        let qb = q.bottom + oy
+        if ql >= qr || qt >= qb { continue }
+        if qr <= clip.left || ql >= clip.right || qb <= clip.top || qt >= clip.bottom { continue }
+
+        var out_q = q
+        out_q.left = ql
+        out_q.top = qt
+        out_q.right = qr
+        out_q.bottom = qb
+        out_q.opacity = qa
+        dl.text_quads.push(out_q)
+
+        if ql < min_l { min_l = ql }
+        if qt < min_t { min_t = qt }
+        if qr > max_r { max_r = qr }
+        if qb > max_b { max_b = qb }
+    }
+
+    let count = dl.text_quads.len - first
+    if count == 0 { return }
+    dl.cmds.push(Cmd {
+        kind: CmdKind.Text,
+        bounds: PxRect.intersect(px_rect(min_l, min_t, max_r, max_b), clip),
+        clip: clip,
+        color: Color { rgb: 0xFFFFFF, a: eff_op },
+        first_quad: first,
+        quad_count: count,
+    })
+}
+
+/// Emits an ordered range of physical `kit.text.atlas.Quad` glyphs/solids offset by logical `origin`.
+/// Original glyph UVs, null-page solid quads, and page generations are preserved; the renderer
+/// must scissor against `cmd.clip`. Quads completely outside `cmd.clip` are omitted.
+up fn DrawList.push_text_quads(dl: *DrawList, origin_x: i32, origin_y: i32, quads: []atlas.Quad) {
+    dl.push_text_quads_px(controls.px(origin_x, dl.scale), controls.px(origin_y, dl.scale), quads)
+}
+
+/// Ordered slice of emitted commands for the current frame.
+up fn DrawList.commands(dl: *DrawList) -> []Cmd {
+    return dl.cmds.ptr[0..dl.cmds.len]
+}
+
+/// Ordered slice of `atlas.Quad` entries owned by `dl` for a `CmdKind.Text` command.
+up fn DrawList.quads(dl: *DrawList, cmd: *Cmd) -> []atlas.Quad {
+    if cmd.kind != CmdKind.Text || cmd.quad_count <= 0 {
+        return dl.text_quads.ptr[0..0]
+    }
+    if cmd.first_quad < 0 || cmd.first_quad > dl.text_quads.len - cmd.quad_count {
+        return dl.text_quads.ptr[0..0]
+    }
+    return dl.text_quads.ptr[cmd.first_quad..(cmd.first_quad+cmd.quad_count)]
+}

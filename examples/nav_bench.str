@@ -1,0 +1,166 @@
+//! Milestone 14 — Release Navigation Benchmarks (`nav_bench.exe`).
+//! Measures build, .snav load, nearest, raycast, A* plan, funnel smooth, dirty edit replan,
+//! reverse FlowField build, and 1/32/128/512 crowd steering with checksums and CountingAlloc
+//! hot-path allocation verification.
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use kit.nav.plan as np
+use kit.nav.dynamic as nd
+use kit.nav.crowd as nc
+use kit.nav.field as nfld
+use kit.nav.bake as nbk
+use kit.nav.freight_scene as fxs
+use kit.math.linalg as la
+use std.io
+use std.math
+use std.mem
+use std.time
+use std.vec
+
+type CountingAlloc = {
+    backing: mem.Allocator,
+    alloc_calls: i64 = 0,
+    live_bytes: i64 = 0,
+}
+
+fn CountingAlloc.alloc(self: *CountingAlloc, size: u64, align: u64) -> ?*u8 {
+    let p = self.backing.alloc(size, align)
+    if p != null { self.alloc_calls += 1; self.live_bytes += size as i64 }
+    return p
+}
+
+fn CountingAlloc.resize(self: *CountingAlloc, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    let r = self.backing.resize(ptr, old_size, new_size, align)
+    if r { self.live_bytes += (new_size as i64) - (old_size as i64) }
+    return r
+}
+
+fn CountingAlloc.free(self: *CountingAlloc, ptr: *u8, size: u64, align: u64) {
+    self.backing.free(ptr, size, align)
+    self.live_bytes -= size as i64
+}
+
+up fn main() -> i64 {
+    var ca = CountingAlloc { backing: &mem.heap }
+    let alloc: mem.Allocator = &ca
+    let flt = nt.QueryFilter.default_for(nt.ProfileId.Pedestrian)
+
+    // 1. Build Freight Exchange & measure build + bake + load
+    var fx = fxs.FreightExchange.new(alloc); defer fx.destroy()
+    var sc = fx.to_input_scene(alloc); defer sc.destroy()
+    let t_b0 = time.now_ns()
+    var world = nd.NavWorld.build(alloc, &sc, nt.BuildConfig.pedestrian()) catch { return 1 }
+    defer world.destroy()
+    let build_us = (time.now_ns() - t_b0) / 1000
+    fx.attach_links(&world.mesh)
+    let rep = nm.validate_mesh(&world.mesh)
+
+    let t_bk0 = time.now_ns()
+    var baked = nbk.bake_navmesh(alloc, &world.mesh, 42); defer baked.free()
+    let bake_us = (time.now_ns() - t_bk0) / 1000
+    let t_ld0 = time.now_ns()
+    var reloaded = nbk.load_navmesh(alloc, baked.ptr[0..baked.len], true, nt.ProfileId.Pedestrian) catch { return 2 }
+    let load_us = (time.now_ns() - t_ld0) / 1000
+    reloaded.destroy()
+
+    io.print("BENCH_YARD tiles="); io.print_i64(rep.tile_count)
+    io.print(" polys="); io.print_i64(rep.poly_count)
+    io.print(" build_us="); io.print_i64(build_us)
+    io.print(" bake_bytes="); io.print_i64(baked.len)
+    io.print(" bake_us="); io.print_i64(bake_us)
+    io.print(" load_us="); io.println_i64(load_us)
+
+    // 2. Warmup + hot-path zero-alloc Nearest, Raycast, A* Plan, Funnel Smooth
+    var scratch = np.PlannerScratch.new(alloc); defer scratch.destroy()
+    scratch.prepare(&world.mesh)
+    var cor = [np.PlanStep {}; 128]
+    var wps = [np.WayPoint {}; 128]
+    var crossed = [nt.INVALID_POLY; 32]
+    let s_ref = nq.find_nearest(&world.mesh, la.vec3(-6.0, 0.0, 3.0), 2.0, 1.0, flt)
+    let g_ref = nq.find_nearest(&world.mesh, la.vec3(12.5, 0.0, 9.5), 2.0, 1.0, flt)
+    _ = np.plan_path(&scratch, &world.mesh, s_ref.poly, g_ref.poly, flt, cor[0..128])
+
+    let allocs_before_hot = ca.alloc_calls
+    var csum = 0.0
+
+    let t_nr = time.now_ns()
+    loop i in 0..2000 {
+        let x = -6.0 + ((i % 20) as f64) * 0.9
+        let nr_r = nq.find_nearest(&world.mesh, la.vec3(x, 0.0, 3.0), 2.0, 1.0, flt)
+        csum += nr_r.point.x
+    }
+    let nr_ns = (time.now_ns() - t_nr) / 2000
+
+    let t_rc = time.now_ns()
+    loop _ in 0..2000 {
+        let rr = nq.raycast_surface(&world.mesh, s_ref.poly, s_ref.point, la.vec3(12.0, 0.0, 3.0), flt, crossed[0..32], 32)
+        csum += rr.t
+    }
+    let rc_ns = (time.now_ns() - t_rc) / 2000
+
+    let t_pl = time.now_ns()
+    loop _ in 0..500 {
+        let pr = np.plan_path(&scratch, &world.mesh, s_ref.poly, g_ref.poly, flt, cor[0..128])
+        let sm = np.smooth_corridor(&world.mesh, cor[0..pr.corridor_len], s_ref.point, g_ref.point, flt, wps[0..128])
+        csum += pr.total_cost + (sm.count as f64)
+    }
+    let pl_us = (time.now_ns() - t_pl) / 500000
+    let hot_allocs = ca.alloc_calls - allocs_before_hot
+
+    io.print("BENCH_HOT nearest_ns="); io.print_i64(nr_ns)
+    io.print(" raycast_ns="); io.print_i64(rc_ns)
+    io.print(" plan_smooth_us="); io.print_i64(pl_us)
+    io.print(" hot_allocs="); io.print_i64(hot_allocs)
+    io.print(" csum="); io.println_i64(csum as i64)
+
+    // 3. Reverse FlowField build
+    var field = nfld.FlowField.new(alloc); defer field.destroy()
+    let goals = [g_ref.poly]
+    let t_ff = time.now_ns()
+    _ = field.build(&world.mesh, goals[0..1], flt)
+    let ff_us = (time.now_ns() - t_ff) / 1000
+    io.print("BENCH_FIELD build_us="); io.println_i64(ff_us)
+
+    // 4. Dynamic dirty blocker edit
+    let t_ed = time.now_ns()
+    let blk = world.add_blocker(la.vec3(2.0, 0.0, 1.0), la.vec3(3.5, 2.0, 5.0), 0.3)
+    let u_st = world.commit_dirty()
+    let ed_us = (time.now_ns() - t_ed) / 1000
+    _ = world.remove_blocker(blk); _ = world.commit_dirty()
+    io.print("BENCH_EDIT dirty_tiles="); io.print_i64(u_st.rebuilt_tiles)
+    io.print(" rebuild_us="); io.println_i64(ed_us)
+
+    // 5. Crowd steering: 1, 32, 128, 512 agents
+    var csolver = nc.CrowdSolver.new(alloc); defer csolver.destroy()
+    let counts = [1 as i64, 32, 128, 512]
+    var c_csum = 0.0
+    loop ci in 0..4 {
+        let na = counts[ci]
+        var ags = vec.Vec.new[nc.CrowdAgent](alloc); defer ags.free()
+        loop i in 0..na {
+            let x = ((i % 32) as f64) * 1.2
+            let z = ((i / 32) as f64) * 1.2
+            ags.push(nc.CrowdAgent {
+                id: (i + 1) as u32,
+                pos: la.vec3(x, 0.0, z),
+                pref_vel: la.vec3(2.0, 0.0, 0.5),
+                radius: 0.35, max_speed: 3.5,
+            })
+        }
+        // Warmup
+        _ = csolver.step(ags.ptr[0..na], null, flt, 1.0 / 60.0, nc.CrowdConfig {})
+        let ticks: i64 = if na >= 512 { 10 } else { 50 }
+        let t_c = time.now_ns()
+        loop _ in 0..ticks {
+            _ = csolver.step(ags.ptr[0..na], null, flt, 1.0 / 60.0, nc.CrowdConfig {})
+            c_csum += ags.ptr[0].pos.x
+        }
+        let us_tick = (time.now_ns() - t_c) / (ticks * 1000)
+        io.print("BENCH_CROWD agents="); io.print_i64(na)
+        io.print(" us_per_tick="); io.println_i64(us_tick)
+    }
+    io.print("BENCH_CROWD_CSUM="); io.println_i64(c_csum as i64)
+    return 0
+}

@@ -1,0 +1,169 @@
+//! Pure-Strata procedural 2D Heightmap generator with fractal fill, island falloff,
+//! terracing, thermal slope erosion, bilinear sampling, and direct `kit.media.image` export.
+use kit.media.image
+use kit.procgen.noise
+use kit.procgen.sample
+use std.math
+use std.mem
+
+up type Heightmap = {
+    width: i64 = 0,
+    height: i64 = 0,
+    data: []f64,
+    alloc: mem.Allocator = &mem.heap,
+}
+
+up fn Heightmap.new(w: i64, h: i64, alloc: mem.Allocator) -> ?Heightmap {
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 || w * h > 16777216 { return null }
+    let buf = mem.alloc_array[f64](alloc, w * h)[0..w * h]
+    loop i in 0..(w * h) { buf[i] = 0.0 }
+    return Heightmap { width: w, height: h, data: buf, alloc: alloc }
+}
+
+up fn Heightmap.free(hm: *Heightmap) {
+    if hm.data.len > 0 {
+        hm.alloc.free(hm.data.ptr as *u8, (hm.data.len * 8) as u64, 8)
+        hm.data = hm.data[0..0]
+    }
+    hm.width = 0
+    hm.height = 0
+}
+
+up fn Heightmap.fill_fbm(hm: *Heightmap, scale: f64, seed: u64, cfg: noise.Fractal) {
+    let inv_w = scale / hm.width as f64
+    let inv_h = scale / hm.height as f64
+    loop y in 0..hm.height {
+        loop x in 0..hm.width {
+            let n = noise.fbm2(x as f64 * inv_w, y as f64 * inv_h, seed, cfg)
+            hm.data[y * hm.width + x] = n * 0.5 + 0.5
+        }
+    }
+}
+
+up fn Heightmap.fill_ridged(hm: *Heightmap, scale: f64, seed: u64, cfg: noise.Fractal) {
+    let inv_w = scale / hm.width as f64
+    let inv_h = scale / hm.height as f64
+    loop y in 0..hm.height {
+        loop x in 0..hm.width {
+            hm.data[y * hm.width + x] = noise.ridged2(x as f64 * inv_w, y as f64 * inv_h, seed, cfg)
+        }
+    }
+}
+
+/// Normalize elevation values linearly into `[0.0, 1.0]`.
+up fn Heightmap.normalize(hm: *Heightmap) {
+    if hm.data.len == 0 { return }
+    var lo = hm.data[0]
+    var hi = hm.data[0]
+    loop i in 1..hm.data.len {
+        let v = hm.data[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    let span = hi - lo
+    if span <= 1e-12 { return }
+    let inv = 1.0 / span
+    loop i in 0..hm.data.len {
+        hm.data[i] = (hm.data[i] - lo) * inv
+    }
+}
+
+/// Multiply heightmap by a smooth radial island falloff mask (1 at center, 0 near borders).
+up fn Heightmap.apply_island_mask(hm: *Heightmap, inner_r: f64, outer_r: f64) {
+    let cx = (hm.width - 1) as f64 * 0.5
+    let cy = (hm.height - 1) as f64 * 0.5
+    let max_r = math.min_f64(cx, cy)
+    if max_r <= 0.0 { return }
+    loop y in 0..hm.height {
+        loop x in 0..hm.width {
+            let dx = (x as f64 - cx) / max_r
+            let dy = (y as f64 - cy) / max_r
+            let r = math.sqrt(dx * dx + dy * dy)
+            let m = 1.0 - sample.smoothstep(inner_r, outer_r, r)
+            hm.data[y * hm.width + x] *= m
+        }
+    }
+}
+
+/// Apply smooth terracing plateaus across the heightmap.
+up fn Heightmap.apply_terrace(hm: *Heightmap, steps: i32, sharpness: f64) {
+    loop i in 0..hm.data.len {
+        hm.data[i] = sample.terrace(hm.data[i], steps, sharpness)
+    }
+}
+
+/// Iterative thermal erosion (talus redistribution when neighbor slope exceeds `talus`).
+up fn Heightmap.thermal_erode(hm: *Heightmap, iterations: i32, talus: f64, rate: f64) {
+    let w = hm.width
+    let h = hm.height
+    if w < 3 || h < 3 || iterations <= 0 { return }
+    let delta = mem.alloc_array[f64](hm.alloc, w * h)
+    defer hm.alloc.free(delta as *u8, (w * h * 8) as u64, 8)
+    let oxs = [-1 as i64, 1, 0, 0]
+    let oys = [0 as i64, 0, -1, 1]
+    loop _ in 0..iterations as i64 {
+        loop i in 0..(w * h) { delta[i] = 0.0 }
+        loop y in 1..(h - 1) {
+            loop x in 1..(w - 1) {
+                let idx = y * w + x
+                let cur = hm.data[idx]
+                var max_d = 0.0
+                var sum_d = 0.0
+                loop k in 0..4 {
+                    let d = cur - hm.data[(y + oys[k]) * w + (x + oxs[k])]
+                    if d > talus {
+                        sum_d += d
+                        if d > max_d { max_d = d }
+                    }
+                }
+                if sum_d > 0.0 {
+                    let move = rate * (max_d - talus)
+                    delta[idx] -= move
+                    loop k in 0..4 {
+                        let ni = (y + oys[k]) * w + (x + oxs[k])
+                        let d = cur - hm.data[ni]
+                        if d > talus { delta[ni] += move * (d / sum_d) }
+                    }
+                }
+            }
+        }
+        loop i in 0..(w * h) { hm.data[i] += delta[i] }
+    }
+}
+
+/// Bilinear elevation sample at normalized UV coordinates `u, v in [0, 1]`.
+up fn Heightmap.sample_bilinear(hm: *Heightmap, u: f64, v: f64) -> f64 {
+    let fx = math.clamp_f64(u, 0.0, 1.0) * (hm.width - 1) as f64
+    let fy = math.clamp_f64(v, 0.0, 1.0) * (hm.height - 1) as f64
+    let x0 = math.floor(fx) as i64
+    let y0 = math.floor(fy) as i64
+    let x1 = if x0 + 1 < hm.width { x0 + 1 } else { hm.width - 1 }
+    let y1 = if y0 + 1 < hm.height { y0 + 1 } else { hm.height - 1 }
+    let tx = fx - x0 as f64
+    let ty = fy - y0 as f64
+    let h00 = hm.data[y0 * hm.width + x0]
+    let h10 = hm.data[y0 * hm.width + x1]
+    let h01 = hm.data[y1 * hm.width + x0]
+    let h11 = hm.data[y1 * hm.width + x1]
+    let a = h00 + (h10 - h00) * tx
+    let b = h01 + (h11 - h01) * tx
+    return a + (b - a) * ty
+}
+
+/// Export heightmap as a grayscale RGBA8 `kit.media.image.Image`.
+up fn Heightmap.to_grayscale_image(hm: *Heightmap, alloc: mem.Allocator) -> ?image.Image {
+    var img = image.Image.new(hm.width, hm.height, alloc)
+    if img == null { return null }
+    loop y in 0..hm.height {
+        loop x in 0..hm.width {
+            let v = math.clamp_f64(math.round(hm.data[y * hm.width + x] * 255.0), 0.0, 255.0) as u8
+            img.set_px(x, y, v, v, v, 255)
+        }
+    }
+    return img
+}
+
+/// Export heightmap as a tangent-space RGBA8 normal map via `kit.media.image.height_to_normal`.
+up fn Heightmap.to_normal_image(hm: *Heightmap, strength: f64, wrap: bool, alloc: mem.Allocator) -> ?image.Image {
+    return image.height_to_normal(hm.width, hm.height, hm.data, strength, wrap, alloc)
+}

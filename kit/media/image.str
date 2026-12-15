@@ -1,0 +1,336 @@
+//! Pure-Strata CPU image container and pixel-processing operations:
+//! resize (nearest, bilinear, bicubic), crop, alpha-blended blit, flip,
+//! sRGB <-> linear color conversion, alpha premultiplication, linear mipmaps, and normal maps.
+use std.math
+use std.mem
+use std.vec
+
+up type Image = {
+    width: i64 = 0,
+    height: i64 = 0,
+    rgba: []u8,
+    alloc: mem.Allocator = &mem.heap,
+}
+
+up fn Image.new(w: i64, h: i64, alloc: mem.Allocator) -> ?Image {
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 || w * h > 67108864 { return null }
+    let n = w * h * 4
+    let buf = mem.alloc_bytes(alloc, n)[0..n]
+    loop i in 0..n { buf[i] = 0 }
+    return Image { width: w, height: h, rgba: buf, alloc: alloc }
+}
+
+up fn Image.from_rgba(w: i64, h: i64, src: []u8, alloc: mem.Allocator) -> ?Image {
+    if w <= 0 || h <= 0 || src.len != w * h * 4 { return null }
+    let img = Image.new(w, h, alloc)
+    if img == null { return null }
+    mem.copy_bytes(&img.rgba[0], &src[0], src.len)
+    return img
+}
+
+up fn Image.free(img: *Image) {
+    if img.rgba.len > 0 {
+        img.alloc.free(img.rgba.ptr, img.rgba.len as u64, 8)
+        img.rgba = img.rgba[0..0]
+    }
+    img.width = 0
+    img.height = 0
+}
+
+up fn Image.get_px(img: *Image, x: i64, y: i64) -> (u8, u8, u8, u8) {
+    let cx = if x < 0 { 0 } else if x >= img.width { img.width - 1 } else { x }
+    let cy = if y < 0 { 0 } else if y >= img.height { img.height - 1 } else { y }
+    let i = (cy * img.width + cx) * 4
+    return (img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3])
+}
+
+up fn Image.set_px(img: *Image, x: i64, y: i64, r: u8, g: u8, b: u8, a: u8) {
+    if x < 0 || y < 0 || x >= img.width || y >= img.height { return }
+    let i = (y * img.width + x) * 4
+    img.rgba[i] = r; img.rgba[i + 1] = g; img.rgba[i + 2] = b; img.rgba[i + 3] = a
+}
+
+/// Convert single sRGB channel `[0, 1]` to linear light `[0, 1]`.
+up fn srgb_to_linear(c: f64) -> f64 {
+    let x = math.clamp_f64(c, 0.0, 1.0)
+    if x <= 0.04045 { return x / 12.92 }
+    return math.exp(2.4 * math.ln((x + 0.055) / 1.055))
+}
+
+/// Convert single linear light channel `[0, 1]` to sRGB `[0, 1]`.
+up fn linear_to_srgb(c: f64) -> f64 {
+    let x = math.clamp_f64(c, 0.0, 1.0)
+    if x <= 0.0031308 { return x * 12.92 }
+    return 1.055 * math.exp((1.0 / 2.4) * math.ln(x)) - 0.055
+}
+
+fn clamp_u8(v: f64) -> u8 {
+    return math.clamp_f64(math.round(v), 0.0, 255.0) as u8
+}
+
+/// Flip image vertically in place.
+up fn Image.flip_y(img: *Image) {
+    let row = img.width * 4
+    loop y in 0..(img.height / 2) {
+        let a = y * row
+        let b = (img.height - 1 - y) * row
+        loop i in 0..row {
+            let t = img.rgba[a + i]
+            img.rgba[a + i] = img.rgba[b + i]
+            img.rgba[b + i] = t
+        }
+    }
+}
+
+/// Flip image horizontally in place.
+up fn Image.flip_x(img: *Image) {
+    loop y in 0..img.height {
+        loop x in 0..(img.width / 2) {
+            let a = (y * img.width + x) * 4
+            let b = (y * img.width + (img.width - 1 - x)) * 4
+            loop c in 0..4 {
+                let t = img.rgba[a + c]
+                img.rgba[a + c] = img.rgba[b + c]
+                img.rgba[b + c] = t
+            }
+        }
+    }
+}
+
+/// Convert straight-alpha RGBA8 to premultiplied alpha in place.
+up fn Image.premultiply_alpha(img: *Image) {
+    let n = img.width * img.height
+    loop i in 0..n {
+        let k = i * 4
+        let a = img.rgba[k + 3] as f64 / 255.0
+        img.rgba[k] = clamp_u8(img.rgba[k] as f64 * a)
+        img.rgba[k + 1] = clamp_u8(img.rgba[k + 1] as f64 * a)
+        img.rgba[k + 2] = clamp_u8(img.rgba[k + 2] as f64 * a)
+    }
+}
+
+/// Convert premultiplied-alpha RGBA8 back to straight alpha in place.
+up fn Image.unpremultiply_alpha(img: *Image) {
+    let n = img.width * img.height
+    loop i in 0..n {
+        let k = i * 4
+        let a = img.rgba[k + 3]
+        if a > 0 && a < 255 {
+            let inv = 255.0 / a as f64
+            img.rgba[k] = clamp_u8(img.rgba[k] as f64 * inv)
+            img.rgba[k + 1] = clamp_u8(img.rgba[k + 1] as f64 * inv)
+            img.rgba[k + 2] = clamp_u8(img.rgba[k + 2] as f64 * inv)
+        }
+    }
+}
+
+/// Crop sub-rectangle `(sx, sy, sw, sh)` into a new `Image`.
+up fn Image.crop(img: *Image, sx: i64, sy: i64, sw: i64, sh: i64, alloc: mem.Allocator) -> ?Image {
+    if sx < 0 || sy < 0 || sw <= 0 || sh <= 0 || sx + sw > img.width || sy + sh > img.height { return null }
+    var out = Image.new(sw, sh, alloc)
+    if out == null { return null }
+    loop y in 0..sh {
+        mem.copy_bytes(&out.rgba[y * sw * 4], &img.rgba[((sy + y) * img.width + sx) * 4], sw * 4)
+    }
+    return out
+}
+
+/// Blit `src` onto `dst` at `(dx, dy)`. When `blend` is true, performs straight-alpha Porter-Duff over.
+up fn Image.blit(dst: *Image, src: *Image, dx: i64, dy: i64, blend: bool) {
+    loop y in 0..src.height {
+        let ty = dy + y
+        if ty < 0 || ty >= dst.height { continue }
+        loop x in 0..src.width {
+            let tx = dx + x
+            if tx < 0 || tx >= dst.width { continue }
+            let si = (y * src.width + x) * 4
+            let di = (ty * dst.width + tx) * 4
+            if !blend || src.rgba[si + 3] == 255 {
+                dst.rgba[di] = src.rgba[si]; dst.rgba[di + 1] = src.rgba[si + 1]
+                dst.rgba[di + 2] = src.rgba[si + 2]; dst.rgba[di + 3] = src.rgba[si + 3]
+            } else if src.rgba[si + 3] > 0 {
+                let sa = src.rgba[si + 3] as f64 / 255.0
+                let da = dst.rgba[di + 3] as f64 / 255.0
+                let oa = sa + da * (1.0 - sa)
+                if oa > 1e-6 {
+                    loop c in 0..3 {
+                        let sc = src.rgba[si + c] as f64 / 255.0
+                        let dc = dst.rgba[di + c] as f64 / 255.0
+                        dst.rgba[di + c] = clamp_u8(((sc * sa + dc * da * (1.0 - sa)) / oa) * 255.0)
+                    }
+                    dst.rgba[di + 3] = clamp_u8(oa * 255.0)
+                }
+            }
+        }
+    }
+}
+
+/// Resize using nearest-neighbor sampling.
+up fn Image.resize_nearest(img: *Image, nw: i64, nh: i64, alloc: mem.Allocator) -> ?Image {
+    var out = Image.new(nw, nh, alloc)
+    if out == null { return null }
+    loop y in 0..nh {
+        let sy = (y * img.height) / nh
+        loop x in 0..nw {
+            let sx = (x * img.width) / nw
+            let (r, g, b, a) = img.get_px(sx, sy)
+            out.set_px(x, y, r, g, b, a)
+        }
+    }
+    return out
+}
+
+/// Resize using bilinear filtering.
+up fn Image.resize_bilinear(img: *Image, nw: i64, nh: i64, alloc: mem.Allocator) -> ?Image {
+    var out = Image.new(nw, nh, alloc)
+    if out == null { return null }
+    let sx_scale = img.width as f64 / nw as f64
+    let sy_scale = img.height as f64 / nh as f64
+    loop y in 0..nh {
+        let fy = (y as f64 + 0.5) * sy_scale - 0.5
+        let y0 = math.floor(fy) as i64
+        let ty = fy - y0 as f64
+        loop x in 0..nw {
+            let fx = (x as f64 + 0.5) * sx_scale - 0.5
+            let x0 = math.floor(fx) as i64
+            let tx = fx - x0 as f64
+            let (r00, g00, b00, a00) = img.get_px(x0, y0)
+            let (r10, g10, b10, a10) = img.get_px(x0 + 1, y0)
+            let (r01, g01, b01, a01) = img.get_px(x0, y0 + 1)
+            let (r11, g11, b11, a11) = img.get_px(x0 + 1, y0 + 1)
+            let w00 = (1.0 - tx) * (1.0 - ty)
+            let w10 = tx * (1.0 - ty)
+            let w01 = (1.0 - tx) * ty
+            let w11 = tx * ty
+            out.set_px(x, y,
+                clamp_u8(r00 as f64 * w00 + r10 as f64 * w10 + r01 as f64 * w01 + r11 as f64 * w11),
+                clamp_u8(g00 as f64 * w00 + g10 as f64 * w10 + g01 as f64 * w01 + g11 as f64 * w11),
+                clamp_u8(b00 as f64 * w00 + b10 as f64 * w10 + b01 as f64 * w01 + b11 as f64 * w11),
+                clamp_u8(a00 as f64 * w00 + a10 as f64 * w10 + a01 as f64 * w01 + a11 as f64 * w11))
+        }
+    }
+    return out
+}
+
+fn catmull_rom(t: f64) -> f64 {
+    let x = math.abs_f64(t)
+    if x < 1.0 { return 1.5 * x * x * x - 2.5 * x * x + 1.0 }
+    if x < 2.0 { return -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0 }
+    return 0.0
+}
+
+/// Resize using Catmull-Rom bicubic filtering (4x4 tap kernel).
+up fn Image.resize_bicubic(img: *Image, nw: i64, nh: i64, alloc: mem.Allocator) -> ?Image {
+    var out = Image.new(nw, nh, alloc)
+    if out == null { return null }
+    let sx_scale = img.width as f64 / nw as f64
+    let sy_scale = img.height as f64 / nh as f64
+    loop y in 0..nh {
+        let fy = (y as f64 + 0.5) * sy_scale - 0.5
+        let iy = math.floor(fy) as i64
+        let dy = fy - iy as f64
+        loop x in 0..nw {
+            let fx = (x as f64 + 0.5) * sx_scale - 0.5
+            let ix = math.floor(fx) as i64
+            let dx = fx - ix as f64
+            var sr = 0.0; var sg = 0.0; var sb = 0.0; var sa = 0.0; var sw = 0.0
+            loop ky in -1..3 {
+                let wy = catmull_rom(dy - ky as f64)
+                loop kx in -1..3 {
+                    let w = wy * catmull_rom(dx - kx as f64)
+                    let (r, g, b, a) = img.get_px(ix + kx, iy + ky)
+                    sr += r as f64 * w; sg += g as f64 * w; sb += b as f64 * w; sa += a as f64 * w
+                    sw += w
+                }
+            }
+            let inv = if math.abs_f64(sw) > 1e-9 { 1.0 / sw } else { 1.0 }
+            out.set_px(x, y, clamp_u8(sr * inv), clamp_u8(sg * inv), clamp_u8(sb * inv), clamp_u8(sa * inv))
+        }
+    }
+    return out
+}
+
+/// Generate a complete mipmap chain down to 1x1 using 2x2 box filtering in linear light (if `srgb` is true).
+/// Caller owns the returned `Vec[Image]` and must free each `Image` + the `Vec`.
+up fn Image.generate_mipmaps(img: *Image, srgb: bool, alloc: mem.Allocator) -> vec.Vec[Image] {
+    var mips = vec.Vec.new[Image](alloc)
+    var cw = img.width
+    var ch = img.height
+    var prev = Image.from_rgba(cw, ch, img.rgba, alloc)
+    if prev == null { return mips }
+    mips.push(prev)
+    loop cw > 1 || ch > 1 {
+        let nw = if cw > 1 { cw / 2 } else { 1 }
+        let nh = if ch > 1 { ch / 2 } else { 1 }
+        let src = &mips.ptr[mips.len - 1]
+        var next = Image.new(nw, nh, alloc)
+        if next == null { break }
+        loop y in 0..nh {
+            let sy = y * 2
+            loop x in 0..nw {
+                let sx = x * 2
+                var sr = 0.0; var sg = 0.0; var sb = 0.0; var sa = 0.0
+                loop oy in 0..2 {
+                    loop ox in 0..2 {
+                        let (r, g, b, a) = src.get_px(sx + ox, sy + oy)
+                        if srgb {
+                            sr += srgb_to_linear(r as f64 / 255.0)
+                            sg += srgb_to_linear(g as f64 / 255.0)
+                            sb += srgb_to_linear(b as f64 / 255.0)
+                        } else {
+                            sr += r as f64 / 255.0
+                            sg += g as f64 / 255.0
+                            sb += b as f64 / 255.0
+                        }
+                        sa += a as f64 / 255.0
+                    }
+                }
+                sr *= 0.25; sg *= 0.25; sb *= 0.25; sa *= 0.25
+                if srgb {
+                    next.set_px(x, y,
+                        clamp_u8(linear_to_srgb(sr) * 255.0),
+                        clamp_u8(linear_to_srgb(sg) * 255.0),
+                        clamp_u8(linear_to_srgb(sb) * 255.0),
+                        clamp_u8(sa * 255.0))
+                } else {
+                    next.set_px(x, y, clamp_u8(sr * 255.0), clamp_u8(sg * 255.0), clamp_u8(sb * 255.0), clamp_u8(sa * 255.0))
+                }
+            }
+        }
+        mips.push(next)
+        cw = nw; ch = nh
+    }
+    return mips
+}
+
+/// Convert a grayscale heightmap (`width * height` values in `[0, 1]`) into a tangent-space RGBA8 normal map
+/// using a 3x3 Sobel filter. When `wrap` is true, samples tile seamlessly across edges.
+up fn height_to_normal(w: i64, h: i64, heights: []f64, strength: f64, wrap: bool, alloc: mem.Allocator) -> ?Image {
+    if w <= 0 || h <= 0 || heights.len != w * h { return null }
+    var out = Image.new(w, h, alloc)
+    if out == null { return null }
+    loop y in 0..h {
+        loop x in 0..w {
+            let x0 = if wrap { (x - 1 + w) % w } else if x > 0 { x - 1 } else { 0 }
+            let x1 = if wrap { (x + 1) % w } else if x + 1 < w { x + 1 } else { w - 1 }
+            let y0 = if wrap { (y - 1 + h) % h } else if y > 0 { y - 1 } else { 0 }
+            let y1 = if wrap { (y + 1) % h } else if y + 1 < h { y + 1 } else { h - 1 }
+            let tl = heights[y0 * w + x0]; let t = heights[y0 * w + x]; let tr = heights[y0 * w + x1]
+            let l = heights[y * w + x0];                                 let r = heights[y * w + x1]
+            let bl = heights[y1 * w + x0]; let b = heights[y1 * w + x]; let br = heights[y1 * w + x1]
+            let dx = ((tr + 2.0 * r + br) - (tl + 2.0 * l + bl)) * strength
+            let dy = ((bl + 2.0 * b + br) - (tl + 2.0 * t + tr)) * strength
+            let dz = 1.0
+            let inv = 1.0 / math.sqrt(dx * dx + dy * dy + dz * dz)
+            let nx = -dx * inv
+            let ny = -dy * inv
+            let nz = dz * inv
+            out.set_px(x, y,
+                clamp_u8((nx * 0.5 + 0.5) * 255.0),
+                clamp_u8((ny * 0.5 + 0.5) * 255.0),
+                clamp_u8((nz * 0.5 + 0.5) * 255.0),
+                255)
+        }
+    }
+    return out
+}

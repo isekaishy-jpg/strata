@@ -1,0 +1,455 @@
+use kit.text.runs
+use std.fmt
+use kit.text.blocks
+use kit.text.font
+use kit.text.paragraph
+use kit.text.typography as ty
+use kit.pixelbuffer.buffer
+use kit.pixelbuffer.presenter
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.mem
+use std.testing
+
+// The value of a `?T` the test expects to be there.
+fn some(v: ?i64) -> i64 {
+    assert(v != null)
+    return v
+}
+fn some32(v: ?i32) -> i32 {
+    assert(v != null)
+    return v
+}
+// Whether two `?T`s are both null or hold the same value.
+fn same(a: ?i64, b: ?i64) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+fn same32(a: ?i32, b: ?i32) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+
+
+test "visual glyphs retain nominal IDs, advances and UTF-8 offsets" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Segoe UI", size: 30.0 }, 1.0))
+    var line = font.Line.new(&testing.alloc)
+    defer line.free()
+    assert(line.shape(dc, &face, "AéB", font.Direction.LeftToRight))
+    var out = runs.GlyphLine.new(&testing.alloc)
+    defer out.free()
+    assert(out.extract(&line, 100))
+    assert(out.count == 1 && out.of()[0].count == 3 && out.of()[0].width == line.width)
+    let g = out.of()[0].glyphs
+    assert(g != null)
+    assert(g[0].index == some32(face.glyph_index(dc, 65)) && g[1].index == some32(face.glyph_index(dc, 233)))
+    assert(g[1].start == 101 && g[1].end == 103 && g[2].start == 103)
+    assert(g[1].x == some32(line.caret_x(1)) && g[2].x == some32(line.caret_x(3)))
+    assert(!out.extract(&line, -1) && out.width == line.width)
+    line.free()
+    var image = buffer.PixelBuffer.new(&testing.alloc)
+    defer image.free()
+    assert(image.resize(200, 80))
+    assert(out.draw(image.pixels, 5, 4, 0xFFFFFF, 255, fnd.RECT { right: 200, bottom: 80 }))
+    assert(face.glyphs.count == 3)
+}
+
+fn check_geometry(line: *font.Line, shaped: *runs.GlyphLine) {
+    var x: i32 = 0
+    loop i in 0..shaped.count as i64 {
+        let r = &shaped.of()[i]
+        assert(r.x == x)
+        var pen = r.x
+        loop k in 0..r.count as i64 {
+            let g = r.glyphs_of()[k]
+            assert(g.x == pen + g.offset_x && g.baseline == r.baseline + g.offset_y)
+            assert(g.start >= r.start && g.end <= r.end && g.end > g.start)
+            pen += g.advance
+        }
+        if !r.tab { assert(pen == x + r.width) }
+        x += r.width
+    }
+    assert(x == line.width && shaped.width == x)
+}
+
+test "bidi item order, joined Arabic, combining marks and supplementary byte ranges" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Segoe UI", size: 28.0 }, 1.0))
+    var line = font.Line.new(&testing.alloc)
+    defer line.free()
+    var out = runs.GlyphLine.new(&testing.alloc)
+    defer out.free()
+    let dir = font.Direction.LeftToRight
+    assert(line.shape(dc, &face, "abc שלום 123", dir) && out.extract(&line, 0))
+    check_geometry(&line, &out)
+    var reversed = false
+    loop i in 0..out.count as i64 {
+        let r = &out.of()[i]
+        if r.level % 2 == 1 && r.count > 1 {
+            assert(r.glyphs_of()[0].start > r.glyphs_of()[r.count - 1].start)
+            reversed = true
+        }
+    }
+    assert(reversed)
+    assert(line.shape(dc, &face, "سلام", font.Direction.RightToLeft) && out.extract(&line, 0))
+    check_geometry(&line, &out)
+    // Joining can substitute contextual glyphs without reducing the glyph count.
+    let arabic = &out.of()[0]
+    assert(arabic.glyphs_of()[0].start == 6 && arabic.glyphs_of()[arabic.count - 1].start == 0)
+    assert(arabic.glyphs_of()[arabic.count - 1].index != some32(face.glyph_index(dc, 0x633)) && out.missing == 0)
+    assert(line.shape(dc, &face, "áZ", dir) && out.extract(&line, 0))
+    check_geometry(&line, &out)
+    assert((&out.of()[0]).glyphs_of()[0].end == 3)
+    assert(line.shape(dc, &face, "שָׁלוֹם", font.Direction.RightToLeft) && out.extract(&line, 0))
+    check_geometry(&line, &out)
+    var emoji = font.Face.new(&testing.alloc)
+    defer emoji.free()
+    assert(emoji.load(dc, font.Spec { family: "Segoe UI Emoji", size: 24.0 }, 1.0))
+    assert(line.shape(dc, &emoji, "😀", dir) && out.extract(&line, 80))
+    check_geometry(&line, &out)
+    assert((&out.of()[0]).glyphs_of()[0].start == 80 && (&out.of()[0]).glyphs_of()[0].end == 84)
+    assert((&out.of()[0]).glyphs_of()[0].index == some32(emoji.glyph_index(dc, 0x1F600)))
+}
+
+test "tabs are spacing runs and empty lines clear the previous output" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec {}, 1.0))
+    var line = font.Line.new(&testing.alloc)
+    defer line.free()
+    var out = runs.GlyphLine.new(&testing.alloc)
+    defer out.free()
+    assert(line.shape(dc, &face, "a\tb", font.Direction.LeftToRight) && out.extract(&line, 0))
+    check_geometry(&line, &out)
+    assert(out.count == 3 && out.of()[1].tab && out.of()[1].count == 0 && out.of()[2].x == some32(line.caret_x(2)))
+    assert(line.shape(dc, &face, "", font.Direction.LeftToRight) && out.extract(&line, 0))
+    assert(out.count == 0 && out.width == 0 && out.height == line.height)
+}
+
+test "formatted rows keep tracking, tabs, baseline shifts, global offsets and ink after layout destruction" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Segoe UI", size: 25.0 }, 1.0))
+    let styles: [2]font.FaceSpan = [
+        font.FaceSpan { start: 1, end: 2, face: &face, baseline: font.Baseline.Superscript },
+        font.FaceSpan { start: 3, end: 4, face: &face, baseline: font.Baseline.Superscript }]
+    var p = paragraph.Layout.new(&testing.alloc)
+    defer p.free()
+    let f = ty.Format { width: 180, height: 175, letter_spacing: 1, tab_interval: 68, align: ty.Align.Center }
+    assert(p.format_faces(dc, &face, "A2B3\tXYZ\r\nA longer wrapped row", f, styles[0..2]))
+    var snapshot = runs.Paragraph.new(&testing.alloc)
+    defer snapshot.free()
+    assert(snapshot.extract(&p) && snapshot.count == p.count && p.count >= 3)
+    loop i in 0..p.count {
+        let row = &snapshot.rows_of()[i]
+        check_geometry(&p.rows_of()[i].line, &row.line)
+        assert(row.x == p.rows_of()[i].x && row.y == p.rows_of()[i].y)
+        assert((&row.line.of()[0]).glyphs_of()[0].start == p.rows_of()[i].start)
+    }
+    let first = &snapshot.rows_of()[0].line
+    assert(first.of()[1].baseline < first.ascent && first.of()[1].face != &face)
+    assert(first.of()[1].face == first.of()[3].face && first.of()[4].tab)
+    assert(first.of()[5].x == some32(p.rows_of()[0].line.caret_x(5)))
+    p.free()
+    var image = buffer.PixelBuffer.new(&testing.alloc)
+    defer image.free()
+    assert(image.resize(255, 210))
+    let clip = fnd.RECT { left: 40, top: 6, right: 230, bottom: 200 }
+    assert(snapshot.draw(image.pixels, 10, 5, 0x00FF00, 255, clip))
+    var ink: i64 = 0
+    loop y in 0..210 {
+        loop x in 0..255 {
+            let color = image.pixels.data_of()[y * 255 + x]
+            if color != 0 {
+                assert(x >= 40 && x < 190 && y >= 6 && y < 180 && (color & 0xFF00FF) == 0)
+                ink += 1
+            }
+        }
+    }
+    assert(ink > 50)
+    let misses = face.glyphs.misses
+    assert(snapshot.draw(image.pixels, 10, 5, 0xFFFFFF, 128, clip) && face.glyphs.misses == misses)
+}
+
+test "explicit fallback uses the resolved face even on a whole row and ellipses draw separately" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var base = font.Face.new(&testing.alloc)
+    var other = font.Face.new(&testing.alloc)
+    defer base.free()
+    defer other.free()
+    assert(base.load_file(dc, "tests/fixtures/strata-fixture.ttf", font.Spec { family: "Strata Fixture TT" }, 1.0))
+    assert(other.load(dc, font.Spec { family: "Segoe UI", size: 22.0 }, 1.0))
+    var p = paragraph.Layout.new(&testing.alloc)
+    defer p.free()
+    let chain: [1]*font.Face = [&other]
+    let none = alignof(font.FaceSpan) as *font.FaceSpan // no spans: `none[0..0]`
+    assert(p.shape_fallback(dc, &base, blocks.contiguous("AB\nCD\nAC"), 200, 2,
+        font.Direction.LeftToRight, none[0..0], chain[0..1], 0, 0, null))
+    var snap = runs.Paragraph.new(&testing.alloc)
+    defer snap.free()
+    assert(snap.extract(&p) && snap.count == 3 && snap.missing == 0)
+    assert((&snap.rows_of()[1].line).of()[0].face == &other && (&(&snap.rows_of()[1].line).of()[0]).glyphs_of()[0].start == 3)
+    assert((&snap.rows_of()[2].line).of()[1].face == &other && (&snap.rows_of()[2].line).of()[0].face == &base)
+    assert(p.shape(dc, &base, "AC", 200, 2, font.Direction.LeftToRight))
+    assert(snap.extract(&p) && snap.missing == 1 && (&(&snap.rows_of()[0].line).of()[0]).glyphs_of()[1].index == 0)
+    let f = ty.Format { width: 80, height: 45, wrap: false, overflow: ty.Overflow.Ellipsis }
+    assert(p.format(dc, &other, "שלום בעולם", f) && p.rows_of()[0].ellipsis && p.rows_of()[0].rtl)
+    assert(snap.extract(&p) && snap.rows_of()[0].ellipsis && snap.marker.count > 0)
+    let r = &snap.rows_of()[0]
+    assert(r.marker_x + snap.marker.width == r.x)
+    var image = buffer.PixelBuffer.new(&testing.alloc)
+    defer image.free()
+    assert(image.resize(100, 60))
+    assert(snap.draw(image.pixels, 0, 0, 0xFFFFFF, 255, fnd.RECT { right: 100, bottom: 60 }))
+    var ink = false
+    loop y in 0..45 {
+        loop x in r.marker_x as i64..r.x as i64 { if image.pixels.data_of()[y * 100 + x] != 0 { ink = true } }
+    }
+    assert(ink)
+}
+
+test "software combining marks land on native ink for pointed Hebrew" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(340, 130))
+    defer surface.free()
+    var image = buffer.PixelBuffer.new(&testing.alloc)
+    defer image.free()
+    assert(image.resize(340, 130))
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(surface.dc, font.Spec { family: "Segoe UI", size: 56.0 }, 1.0))
+    var line = font.Line.new(&testing.alloc)
+    defer line.free()
+    assert(line.shape(surface.dc, &f, "שָׁלוֹם", font.Direction.RightToLeft))
+    var shaped = runs.GlyphLine.new(&testing.alloc)
+    defer shaped.free()
+    assert(shaped.extract(&line, 0))
+    let clip = fnd.RECT { right: 340, bottom: 130 }
+    surface.pixels.clear(0)
+    assert(line.draw(20, 20, 0xFFFFFF, clip))
+    gdi.GdiFlush()
+    assert(shaped.draw(image.pixels, 20, 20, 0xFFFFFF, 255, clip))
+    // Ignore antialiasing differences. Every strong software pixel should be close to native ink.
+    var ink: i64 = 0
+    var distant: i64 = 0
+    loop y in 2..128 {
+        loop x in 2..338 {
+            if (image.pixels.data_of()[y * 340 + x] & 255) < 150 { continue }
+            ink += 1
+            var found = false
+            loop row in (y - 2)..(y + 3) {
+                loop col in (x - 2)..(x + 3) {
+                    if surface.pixels.data_of()[row * 340 + col] != 0 { found = true }
+                }
+            }
+            if !found { distant += 1 }
+        }
+    }
+    assert(ink > 100 && distant * 100 < ink)
+}
+
+test "software paint covers tabs, clipped backgrounds, decorations and reversed selection" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Consolas", size: 24.0 }, 1.0))
+    var line = font.Line.new(&testing.alloc)
+    defer line.free()
+    assert(line.shape(dc, &face, "A\t B", font.Direction.LeftToRight))
+    var ink = runs.GlyphLine.new(&testing.alloc)
+    defer ink.free()
+    assert(ink.extract(&line, 50))
+    var image = buffer.PixelBuffer.new(&testing.alloc)
+    defer image.free()
+    assert(image.resize(300, 70))
+    let clip = fnd.RECT { left: 3, top: 1, right: 290, bottom: 65 }
+    let styles: [3]font.PaintSpan = [
+        font.PaintSpan { start: 50, end: 51, rgb: 0xFF0000 },
+        font.PaintSpan { start: 51, end: 53, rgb: 0x00FF00, background: 0x112233, underline: true, strike: true },
+        font.PaintSpan { start: 53, end: 54, rgb: 0x0000FF, background: 0x123456 }]
+    let p = runs.Paint { anchor: 54, caret: 53, selection_rgb: 0x00FFFF, selection_bg: 0x550000 }
+    assert(ink.draw_spans(image.pixels, 0, 0, clip, p, styles[0..3]))
+    let data = image.pixels.data
+    assert(data != null)
+    let tab = some32(line.caret_x(1)) as i64 + 1
+    let b = some32(line.caret_x(3)) as i64
+    let under = line.ascent as i64 + 1
+    let strike = line.ascent as i64 - face.metrics.ascent as i64 / 3
+    assert(data[tab] == 0 && data[300 + tab] == 0x112233 && data[300 + b] == 0x550000)
+    assert(data[under * 300 + tab] == 0x00FF00 && data[strike * 300 + b - 1] == 0x00FF00)
+    var red = false
+    var cyan = false
+    loop y in 0..line.height as i64 {
+        assert(data[y * 300 + 2] == 0)
+        loop x in 3..(tab - 1) { if data[y * 300 + x] == 0xFF0000 { red = true } }
+        loop x in b..line.width as i64 { if data[y * 300 + x] == 0x00FFFF { cyan = true } }
+    }
+    assert(red && cyan)
+    image.pixels.clear(0)
+    assert(ink.draw_spans(image.pixels, 0, 0, clip, runs.Paint { opacity: 128 }, styles[0..3]))
+    assert(data[300 + tab] == 0x09111A)
+    let invalid: [2]font.PaintSpan = [styles[1], styles[0]]
+    image.pixels.clear(0)
+    assert(!ink.draw_spans(image.pixels, 0, 0, clip, p, invalid[0..2]) && data[300 + tab] == 0)
+}
+
+test "software paint follows cluster starts, RTL visual edges and selected CRLF" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Segoe UI", size: 26.0 }, 1.0))
+    var layout = paragraph.Layout.new(&testing.alloc)
+    defer layout.free()
+    assert(layout.shape(dc, &face, "á\r\nאב", 220, 3, font.Direction.LeftToRight))
+    var ink = runs.Paragraph.new(&testing.alloc)
+    defer ink.free()
+    assert(ink.extract(&layout))
+    var image = buffer.PixelBuffer.new(&testing.alloc)
+    defer image.free()
+    assert(image.resize(240, 110))
+    let clip = fnd.RECT { right: 240, bottom: 110 }
+    let styles: [4]font.PaintSpan = [
+        font.PaintSpan { start: 0, end: 1, rgb: 0xFFFFFF, background: 0x222222 },
+        font.PaintSpan { start: 1, end: 3, rgb: 0xFFFFFF, background: 0x555555 },
+        font.PaintSpan { start: 5, end: 7, rgb: 0xFFFFFF, background: 0x008800 },
+        font.PaintSpan { start: 7, end: 9, rgb: 0xFFFFFF, background: 0x880000 }]
+    let paint = runs.Paint { anchor: 3, caret: 5, selection_bg: 0x112244 }
+    assert(ink.draw_spans(image.pixels, 0, 0, clip, paint, styles[0..4]))
+    let pixels = image.pixels.data
+    assert(pixels != null)
+    let edge = layout.rows_of()[0].line.width as i64
+    assert(pixels[1] == 0x222222 && pixels[edge - 1] == 0x222222 && pixels[edge] == 0x112244)
+    let second = layout.rows_of()[1].y as i64 * 240
+    assert(pixels[second + 1] == 0x880000 && pixels[second + layout.rows_of()[1].line.width as i64 - 1] == 0x008800)
+    image.pixels.clear(0)
+    assert(!ink.draw_spans(image.pixels, 0, 0, clip, runs.Paint { caret: 1 }, styles[0..4]))
+    assert(!ink.draw_spans(image.pixels, 0, 0, clip, runs.Paint { caret: 4 }, styles[0..4]))
+    assert(!ink.draw_spans(image.pixels, 0, 0, clip, runs.Paint { caret: 6 }, styles[0..4]))
+    assert(pixels[1] == 0 && pixels[second + 1] == 0)
+    let invalid = runs.Paint { anchor: 0, caret: 10 }
+    assert(!ink.draw_spans(image.pixels, 0, 0, clip, invalid, styles[0..4]))
+}
+
+// Check the public geometry and document coordinates as well as the rendered pixels.
+fn compare_snapshot(live: *runs.Paragraph, layout: *paragraph.Layout) {
+    var cold = runs.Paragraph.new(&testing.alloc)
+    defer cold.free()
+    assert(cold.extract(layout) && cold.reused == 0)
+    assert(live.count == cold.count && live.missing == cold.missing && live.bytes == cold.bytes)
+    loop i in 0..cold.count {
+        let a = &live.rows_of()[i]
+        let b = &cold.rows_of()[i]
+        assert(a.start == b.start && a.end == b.end && a.x == b.x && a.y == b.y)
+        assert(a.line.origin == b.line.origin && a.line.count == b.line.count && a.line.width == b.line.width)
+        assert(a.ellipsis == b.ellipsis && a.marker_x == b.marker_x)
+        loop j in 0..b.line.count as i64 {
+            let r = &a.line.of()[j]
+            let s = &b.line.of()[j]
+            assert(r.start == s.start && r.end == s.end && r.face == s.face && r.count == s.count)
+            assert(r.x == s.x && r.baseline == s.baseline && r.width == s.width && r.tab == s.tab)
+            loop k in 0..s.count as i64 {
+                let x = r.glyphs_of()[k]
+                let y = s.glyphs_of()[k]
+                assert(x.start == y.start && x.end == y.end && x.index == y.index)
+                assert(x.x == y.x && x.baseline == y.baseline && x.advance == y.advance)
+            }
+        }
+    }
+    var a = buffer.PixelBuffer.new(&testing.alloc)
+    var b = buffer.PixelBuffer.new(&testing.alloc)
+    defer a.free()
+    defer b.free()
+    assert(a.resize(280, 320) && b.resize(280, 320))
+    let clip = fnd.RECT { right: 280, bottom: 320 }
+    let last = &layout.rows_of()[layout.count - 1]
+    let styles: [1]font.PaintSpan = [font.PaintSpan { start: last.start, end: last.end, rgb: 0xAA00FF, underline: true }]
+    let p = runs.Paint { anchor: layout.rows_of()[0].start, caret: layout.rows_of()[0].end }
+    assert(live.draw_spans(a.pixels, 0, 0, clip, p, styles[0..1]))
+    assert(cold.draw_spans(b.pixels, 0, 0, clip, p, styles[0..1]))
+    loop i in 0..89600 { assert(a.pixels.data_of()[i] == b.pixels.data_of()[i]) }
+}
+
+test "incremental glyph rows move across edits and preserve UTF-8 clusters and ownership" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Segoe UI", size: 20.0 }, 1.0))
+    var layout = paragraph.Layout.new(&testing.alloc)
+    defer layout.free()
+    var ink = runs.Paragraph.new(&testing.alloc)
+    defer ink.free()
+    let old = "head\nabc\nאב\tZ\n\nlast"
+    let edited = "head\naé\nbc\nאב\tZ\n\nlast"
+    let styles: [1]font.FaceSpan = [font.FaceSpan { start: old.len - 3, end: old.len - 2,
+        face: &face, baseline: font.Baseline.Subscript }]
+    assert(layout.shape_faces(dc, &face, old, 0, 1, font.Direction.LeftToRight, styles[0..1]))
+    assert(ink.update(&layout) && ink.count == 5 && ink.reused == 0)
+    let head = ink.rows_of()[0].line.runs
+    let rtl = ink.rows_of()[2].line.runs
+    let last = (&ink.rows_of()[4].line).of()[1].glyphs
+    let rows = ink.rows
+    assert(ink.update(&layout) && ink.rows == rows && ink.reused == 5)
+    assert(layout.reshape_edit(&face, edited, 6, old.len - 6))
+    // Force a late failure after both a matched row and a newly extracted row.
+    let saved = layout.rows_of()[5].end
+    layout.rows_of()[5].end = edited.len + 1
+    assert(!ink.update(&layout) && ink.rows == rows && ink.count == 5 && ink.reused == 5)
+    assert(ink.rows_of()[2].line.runs == rtl && ink.rows_of()[2].line.origin == 9)
+    layout.rows_of()[5].end = saved
+    assert(ink.update(&layout) && ink.count == 6 && ink.reused == 4)
+    assert(ink.rows_of()[0].line.runs == head && ink.rows_of()[3].line.runs == rtl && (&ink.rows_of()[5].line).of()[1].glyphs == last)
+    compare_snapshot(&ink, &layout)
+    assert(layout.reshape_edit(&face, old, 6, old.len - 6))
+    assert(ink.update(&layout) && ink.count == 5 && ink.reused == 4)
+    assert(ink.rows_of()[2].line.runs == rtl && (&ink.rows_of()[4].line).of()[1].glyphs == last)
+    compare_snapshot(&ink, &layout)
+    assert(layout.resize_width(&face, old, 31) && ink.update(&layout) && ink.reused > 0)
+    compare_snapshot(&ink, &layout)
+}
+
+test "scrolling reuses overlapping rows exactly once even when repeated text shares analyses" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Consolas", size: 18.0 }, 1.0))
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    loop i in 0..400 { doc.push_str("same\r\n") }
+    var layout = paragraph.Layout.new(&testing.alloc)
+    defer layout.free()
+    var ink = runs.Paragraph.new(&testing.alloc)
+    defer ink.free()
+    let none = alignof(font.FaceSpan) as *font.FaceSpan // no spans: `none[0..0]`
+    assert(layout.shape_view(dc, &face, doc.as_str(), 250, 1, font.Direction.LeftToRight, none[0..0], 600, 95, null))
+    assert(ink.extract(&layout) && ink.count > 5)
+    assert(ink.rows_of()[0].line.source.analysis == ink.rows_of()[1].line.source.analysis)
+    let before = ink.count
+    assert(layout.move_view(&face, doc.as_str(), 618, 95, null) && ink.update(&layout))
+    assert(ink.reused == before - 3)
+    loop i in 0..ink.count {
+        loop j in 0..i { assert(ink.rows_of()[i].line.runs != ink.rows_of()[j].line.runs) }
+    }
+    compare_snapshot(&ink, &layout)
+    assert(layout.move_view(&face, doc.as_str(), 600, 95, null) && ink.update(&layout))
+    assert(ink.reused == before - 3)
+    compare_snapshot(&ink, &layout)
+    assert(layout.move_view(&face, doc.as_str(), 1800, 95, null) && ink.update(&layout))
+    assert(ink.reused == 0)
+    compare_snapshot(&ink, &layout)
+}

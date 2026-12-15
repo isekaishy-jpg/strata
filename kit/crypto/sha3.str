@@ -1,0 +1,236 @@
+//! SHA3-256 and SHA3-512 (FIPS 202), the Keccak-f[1600] sponge.
+
+use std.bits
+use kit.data.codec
+use std.mem
+use std.str as sutil
+use std.str
+test use std.testing
+
+up type Sha3_256Digest = {
+    bytes: [32]u8,
+}
+
+up type Sha3_512Digest = {
+    bytes: [64]u8,
+}
+
+// FIPS 202 3.2.5: rc(t), bit t of the LFSR x^8 + x^6 + x^5 + x^4 + 1 started at 1.
+fn rc_bit(t: i64) -> u64 {
+    var r: u32 = 1
+    loop i in 0..t % 255 {
+        r = r << 1
+        if (r & 0x100) != 0 { r ^= 0x171 }
+    }
+    return (r & 1) as u64
+}
+// Each round's constant for iota: rc(j + 7i) at bit 2^j - 1, for j from 0 to 6.
+fn round_constants() -> [24]u64 {
+    var out: [24]u64 = [0; 24]
+    loop i in 0..24 {
+        loop j in 0..7 { out[i] |= rc_bit(j + 7 * i) << ((1 << j) - 1) as u64 }
+    }
+    return out
+}
+// rho's offsets, the triangular numbers mod 64, in the order pi visits the lanes.
+fn rotations() -> [24]u64 {
+    var out: [24]u64 = [0; 24]
+    loop t in 0..24 { out[t] = (((t + 1) * (t + 2) / 2) % 64) as u64 }
+    return out
+}
+// pi's walk from lane (1, 0): (x, y) to (y, 2x + 3y), each lane's index x + 5y.
+fn pi_lanes() -> [24]i64 {
+    var out: [24]i64 = [0; 24]
+    var x: i64 = 1
+    var y: i64 = 0
+    loop t in 0..24 {
+        let nx = y
+        y = (2 * x + 3 * y) % 5
+        x = nx
+        out[t] = x + 5 * y
+    }
+    return out
+}
+
+// Worked out when compiling.
+let RC: [24]u64 = round_constants()
+let ROTC: [24]u64 = rotations()
+let PILN: [24]i64 = pi_lanes()
+
+type State = {
+    st: [25]u64,
+}
+
+fn rotl64(x: u64, n: u64) -> u64 {
+    return bits.rotl(x, n)
+}
+
+// Keccak-f[1600]: 24 rounds of theta, rho and pi, chi and iota over the 5 x 5 lanes. theta and chi
+// are written out over the five columns: indexing them by `(i + 1) % 5` costs a division a lane.
+fn keccak_f1600(s: *State) {
+    let st = &s.st[0]
+    loop round in 0..24 {
+        // theta: each lane takes in the parity of the two columns beside it.
+        let c0 = st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20]
+        let c1 = st[1] ^ st[6] ^ st[11] ^ st[16] ^ st[21]
+        let c2 = st[2] ^ st[7] ^ st[12] ^ st[17] ^ st[22]
+        let c3 = st[3] ^ st[8] ^ st[13] ^ st[18] ^ st[23]
+        let c4 = st[4] ^ st[9] ^ st[14] ^ st[19] ^ st[24]
+        let d0 = c4 ^ rotl64(c1, 1)
+        let d1 = c0 ^ rotl64(c2, 1)
+        let d2 = c1 ^ rotl64(c3, 1)
+        let d3 = c2 ^ rotl64(c4, 1)
+        let d4 = c3 ^ rotl64(c0, 1)
+        loop row in 0..5 {
+            let b = row * 5
+            st[b] ^= d0
+            st[b + 1] ^= d1
+            st[b + 2] ^= d2
+            st[b + 3] ^= d3
+            st[b + 4] ^= d4
+        }
+        // rho and pi: each lane rotated and moved along pi's walk.
+        var t = st[1]
+        loop i in 0..24 {
+            let j = PILN[i]
+            let next = st[j]
+            st[j] = rotl64(t, ROTC[i])
+            t = next
+        }
+        // chi: each lane mixed with the two after it in its row.
+        loop row in 0..5 {
+            let b = row * 5
+            let a0 = st[b]
+            let a1 = st[b + 1]
+            let a2 = st[b + 2]
+            let a3 = st[b + 3]
+            let a4 = st[b + 4]
+            st[b] = a0 ^ (~a1 & a2)
+            st[b + 1] = a1 ^ (~a2 & a3)
+            st[b + 2] = a2 ^ (~a3 & a4)
+            st[b + 3] = a3 ^ (~a4 & a0)
+            st[b + 4] = a4 ^ (~a0 & a1)
+        }
+        // iota
+        st[0] ^= RC[round]
+    }
+}
+
+fn xor_byte(s: *State, byte_idx: i64, val: u8) {
+    let lane = byte_idx >> 3
+    let shift = ((byte_idx & 7) * 8) as u64
+    s.st[lane] ^= (val as u64) << shift
+}
+
+fn get_byte(s: *State, byte_idx: i64) -> u8 {
+    let lane = byte_idx >> 3
+    let shift = ((byte_idx & 7) * 8) as u64
+    return ((s.st[lane] >> shift) & 0xff) as u8
+}
+
+fn read_u64_le(p: *u8) -> u64 {
+    var v: u64 = 0
+    loop i in 0..8 { v |= (p[i] as u64) << (i * 8) as u64 }
+    return v
+}
+
+// Absorb `data` and pad it: whole blocks of `rate` bytes a lane at a time, then the rest by the
+// byte, then SHA-3's domain bits 01 and the pad 10*1.
+fn sponge_absorb(s: *State, data: []u8, rate: i64) {
+    let lanes = rate / 8
+    var pos: i64 = 0
+    loop data.len - pos >= rate {
+        loop k in 0..lanes { s.st[k] ^= read_u64_le(&data[pos + k * 8]) }
+        keccak_f1600(s)
+        pos += rate
+    }
+    loop i in 0..data.len - pos { xor_byte(s, i, data[pos + i]) }
+    xor_byte(s, data.len - pos, 0x06)
+    xor_byte(s, rate - 1, 0x80)
+    keccak_f1600(s)
+}
+
+/// Compute FIPS 202 SHA3-256 over a byte slice.
+up fn sha3_256_bytes(data: []u8) -> Sha3_256Digest {
+    var s = State { st: [0; 25] }
+    sponge_absorb(&s, data, 136)
+    var out = Sha3_256Digest { bytes: [0; 32] }
+    loop i in 0..32 {
+        out.bytes[i] = get_byte(&s, i)
+    }
+    return out
+}
+
+/// Compute FIPS 202 SHA3-256 over a string.
+up fn sha3_256(msg: str) -> Sha3_256Digest {
+    return sha3_256_bytes(msg)
+}
+
+/// Format a `Sha3_256Digest` as 64 lowercase hex characters in `arena`.
+up fn sha3_256_hex(d: Sha3_256Digest, arena: mem.Allocator) -> str {
+    return codec.hex_encode(d.bytes[0..32], arena)
+}
+
+/// Compute FIPS 202 SHA3-512 over a byte slice.
+up fn sha3_512_bytes(data: []u8) -> Sha3_512Digest {
+    var s = State { st: [0; 25] }
+    sponge_absorb(&s, data, 72)
+    var out = Sha3_512Digest { bytes: [0; 64] }
+    loop i in 0..64 {
+        out.bytes[i] = get_byte(&s, i)
+    }
+    return out
+}
+
+/// Compute FIPS 202 SHA3-512 over a string.
+up fn sha3_512(msg: str) -> Sha3_512Digest {
+    return sha3_512_bytes(msg)
+}
+
+/// Format a `Sha3_512Digest` as 128 lowercase hex characters in `arena`.
+up fn sha3_512_hex(d: Sha3_512Digest, arena: mem.Allocator) -> str {
+    return codec.hex_encode(d.bytes[0..64], arena)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "sha3" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    // NIST FIPS 202 SHA3-256 vectors
+    assert(sutil.eq(
+        sha3_256_hex(sha3_256(""), &arena),
+        "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+    ))
+    assert(sutil.eq(
+        sha3_256_hex(sha3_256("abc"), &arena),
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+    ))
+    // Multi-block input (> 136 bytes)
+    var big: [200]u8 = ['a'; 200]
+    let d_big = sha3_256_bytes(big[0..200])
+    assert(d_big.bytes[0] != 0 || d_big.bytes[1] != 0)
+
+    // NIST FIPS 202 SHA3-512 vectors
+    assert(sutil.eq(
+        sha3_512_hex(sha3_512(""), &arena),
+        "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
+    ))
+    assert(sutil.eq(
+        sha3_512_hex(sha3_512("abc"), &arena),
+        "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
+    ))
+}
+
+test "bug217 sha3 matches fips202 across its rates" {
+    var m: [200]u8 = [0xa3; 200]
+    // The hex text from an arena.
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    assert(str.eq(sha3_256_hex(sha3_256_bytes(m[0..0]), &arena), "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"))
+    assert(str.eq(sha3_256_hex(sha3_256_bytes(m[0..200]), &arena), "79f38adec5c20307a98ef76e8324afbfd46cfd81b22e3973c65fa1bd9de31787"))
+    assert(str.eq(sha3_512_hex(sha3_512_bytes(m[0..200]), &arena), "e76dfad22084a8b1467fcf2ffa58361bec7628edf5f3fdc0e4805dc48caeeca81b7c13c30adf52a3659584739a2df46be589c51ca1a4a8416df6545a1ce8ba00"))
+}

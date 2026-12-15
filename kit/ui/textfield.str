@@ -1,0 +1,158 @@
+//! Focused single-line editor. The app routes events while focused and manages IME activation.
+use std.mem
+use kit.ui.workbench as ui
+use kit.text.edit
+use kit.text.font
+use kit.window.event
+use kit.ui.textinput
+up use kit.ui.textinput.Response
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+
+up type TextField = { editor: edit.Editor, scroll: i32 = 0, dragging: bool = false,
+    words: textinput.WordDrag = textinput.WordDrag {}, alloc: mem.Allocator }
+
+/// An empty single-line editor whose text will come from `alloc`.
+up fn TextField.new(alloc: mem.Allocator) -> TextField {
+    return TextField { editor: edit.Editor.new(alloc, false), alloc: alloc }
+}
+
+up fn TextField.free(self: *TextField) {
+    self.editor.free()
+    self.scroll = 0
+    self.dragging = false
+}
+
+fn inner(b: ui.Rect, scale: f64) -> fnd.RECT {
+    return fnd.RECT { left: ui.px(b.x + 12, scale), top: ui.px(b.y + 2, scale),
+        right: ui.px(b.x + b.w - 12, scale), bottom: ui.px(b.y + b.h - 2, scale) }
+}
+fn shape(f: *TextField, p: *ui.Painter, line: *font.Line) -> bool {
+    let v = f.editor.display()
+    if !line.shape(p.surface.dc, &p.small, v.text, font.Direction.LeftToRight) { return false }
+    // Inserting next to an existing combining mark can join two clusters.
+    if line.caret_x(v.caret) == null { v.caret = line.step(v.caret, true, false) }
+    if line.caret_x(v.anchor) == null { v.anchor = line.step(v.anchor, true, false) }
+    return true
+}
+fn position(f: *TextField, line: *font.Line, clip: fnd.RECT) -> fnd.RECT {
+    // `shape` has moved the caret onto a caret stop.
+    let caret_x = line.caret_x(f.editor.display().caret)
+    let x: i32 = if caret_x != null { caret_x } else { 0 }
+    let visible = clip.right - clip.left - 1
+    let max_scroll = if line.width > visible { line.width - visible } else { 0 as i32 }
+    if f.scroll > max_scroll { f.scroll = max_scroll }
+    if x < f.scroll { f.scroll = x }
+    if x > f.scroll + visible { f.scroll = x - visible }
+    let left = clip.left + x - f.scroll
+    let top = clip.top + (clip.bottom - clip.top - line.height) / 2
+    return fnd.RECT { left: left, top: top, right: left + 1, bottom: top + line.height }
+}
+
+up fn TextField.caret_rect(self: *TextField, p: *ui.Painter, b: ui.Rect) -> fnd.RECT {
+    var line = font.Line.new(p.alloc)
+    defer line.free()
+    let clip = inner(b, p.scale)
+    if !shape(self, p, &line) || clip.right <= clip.left { return clip }
+    return position(self, &line, clip)
+}
+
+up fn TextField.draw(self: *TextField, p: *ui.Painter, b: ui.Rect, placeholder: str, t: ui.Theme) {
+    p.rounded(b, 5, t.accent)
+    p.rounded(ui.rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2), 4, t.panel)
+    let clip = inner(b, p.scale)
+    if clip.right <= clip.left { return }
+    var line = font.Line.new(p.alloc)
+    defer line.free()
+    if !shape(self, p, &line) { return }
+    let v = self.editor.display()
+    var caret = position(self, &line, clip)
+    if v.text.len == 0 {
+        p.label(ui.rect(b.x + 12, b.y, b.w - 24, b.h), placeholder, ui.Font.Small, t.muted, false)
+    } else {
+        var first = v.start()
+        var last = v.end()
+        if self.editor.has_preview {
+            first = self.editor.value.start()
+            last = v.text.len - (self.editor.value.text.len - self.editor.value.end())
+        }
+        line.draw_selected(clip.left - self.scroll, caret.top, t.text, clip, first, last)
+    }
+    if caret.top < clip.top { caret.top = clip.top }
+    if caret.bottom > clip.bottom { caret.bottom = clip.bottom }
+    gdi.SetDCBrushColor(p.surface.dc, ((t.text & 255) << 16) | (t.text & 0xFF00) | ((t.text >> 16) & 255))
+    gdi.FillRect(p.surface.dc, &caret, gdi.GetStockObject(gdi.DC_BRUSH))
+}
+
+fn pressed(f: *TextField, p: *ui.Painter, key: event.Key, mods: event.Mods, hwnd: ?*u8) -> Response {
+    let e = &f.editor
+    let shift = (mods & event.MOD_SHIFT) != 0
+    let ctrl = (mods & event.MOD_CTRL) != 0
+    var r = Response { handled: true }
+    if (mods & (event.MOD_ALT | event.MOD_SUPER)) != 0 { return Response {} }
+    let command = textinput.shortcut(e, key, mods, hwnd)
+    if command.handled { return command }
+    if key != event.HOME && key != event.END && key != event.ARROW_LEFT && key != event.ARROW_RIGHT &&
+        key != event.BACKSPACE && key != event.DELETE { return Response {} }
+    var line = font.Line.new(p.alloc)
+    defer line.free()
+    if !shape(f, p, &line) { return r }
+    if key == event.HOME || key == event.END {
+        e.place(&line, if key == event.HOME { 0 as i64 } else { e.value.text.len }, shift)
+    } else if key == event.ARROW_LEFT || key == event.ARROW_RIGHT {
+        e.move(&line, key == event.ARROW_RIGHT, ctrl, shift)
+    } else { r.changed = e.erase(&line, key == event.DELETE, ctrl) }
+    return r
+}
+
+fn mouse_place(f: *TextField, p: *ui.Painter, b: ui.Rect, x: i64, extend: bool, begin_word: bool) {
+    var line = font.Line.new(p.alloc)
+    defer line.free()
+    if !shape(f, p, &line) { return }
+    let clip = inner(b, p.scale)
+    let px = x as i32 - clip.left + f.scroll
+    if begin_word || f.words.following(&f.editor) {
+        let cluster = line.cluster_at(px)
+        if cluster == null { return }
+        f.words.select(&f.editor, line.word_at(cluster), x, 0, begin_word)
+    } else {
+        let hit = line.hit_test(px)
+        if hit == null { return }
+        f.editor.place(&line, hit, extend)
+    }
+}
+
+up fn TextField.handle(self: *TextField, p: *ui.Painter, b: ui.Rect, ev: event.Event, hwnd: ?*u8) -> Response {
+    var r = Response { handled: true }
+    let e = &self.editor
+    let input = textinput.text_event(e, ev)
+    if input.handled { return input }
+    match ev.kind {
+        event.EventKind.KeyDown(key, scan, repeat) => {
+            if !e.composing { return pressed(self, p, key, ev.mods, hwnd) }
+        }
+        event.EventKind.MouseDown(button, x, y) => {
+            if button != event.MouseButton.Left || x < ui.px(b.x, p.scale) as i64 || x >= ui.px(b.x + b.w, p.scale) as i64 ||
+                y < ui.px(b.y, p.scale) as i64 || y >= ui.px(b.y + b.h, p.scale) as i64 { return Response {} }
+            if !e.composing {
+                self.dragging = true
+                self.words.revision = null
+                let extend = (ev.mods & event.MOD_SHIFT) != 0
+                mouse_place(self, p, b, x, extend, ev.double_click && !extend)
+            }
+        }
+        event.EventKind.MouseMoved(x, y) => {
+            if !self.dragging { return Response {} }
+            mouse_place(self, p, b, x, true, false)
+        }
+        event.EventKind.MouseUp(button, x, y) => {
+            if !self.dragging || button != event.MouseButton.Left { return Response {} }
+            self.dragging = false
+            mouse_place(self, p, b, x, true, false)
+        }
+        event.EventKind.MouseCaptureLost => { self.dragging = false
+            return Response {} }
+        _ => return Response {}
+    }
+    return r
+}

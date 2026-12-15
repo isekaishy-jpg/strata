@@ -1,0 +1,107 @@
+//! kit.jobs in one page: a parallel range, one owned task, a small graph, a group, owner
+//! delivery, a deterministic reduction, and a clean shutdown.
+//!
+//!     strata run examples/jobs_basic.str
+use kit.jobs.runtime as rtm
+use kit.jobs.parallel as par
+use std.fmt
+use std.mem
+
+// --- 1. a parallel range: square 0..n in place -----------------------------------------
+type Squares = { data: *i64 }
+
+fn square_range(lo: i64, hi: i64, ctx: *u8) {
+    let s = ctx as *Squares
+    loop i in lo..hi { s.data[i] = i * i }
+}
+
+// --- 2. an owned task: returns a value; the runtime owns ctx until cleanup ---------------
+fn answer(ctx: *u8, x: *rtm.Exec) -> i64 {
+    x.set_value(42)
+    return 0
+}
+
+// --- 3. a graph: two producers, one dependent that reads both inputs ---------------------
+fn produce(ctx: *u8, x: *rtm.Exec) -> i64 {
+    x.set_value(ctx as u64) // the "context" here is just a small number
+    return 0
+}
+
+fn add_inputs(ctx: *u8, x: *rtm.Exec) -> i64 {
+    var sum: u64 = 0
+    loop k in 0..x.input_count() { sum += x.input(k).value }
+    x.set_value(sum)
+    return 0
+}
+
+// --- 4. owner delivery: results arrive on the creating thread, in `pump` -----------------
+type Inbox = { got: i64 = 0, total: u64 = 0 }
+
+fn on_result(ctx: *u8, d: *rtm.Delivery) {
+    let inbox = ctx as *Inbox
+    inbox.got += 1
+    inbox.total += d.value
+}
+
+// --- 5. reduction callbacks ---------------------------------------------------------------
+fn add(acc: *i64, x: *i64, c: *u8) { acc.* += x.* }
+
+up fn main() -> i64 {
+    let rt = rtm.Runtime.create(&mem.heap, rtm.Config {}) catch {
+        fmt.println("could not start the runtime")
+        return 1
+    }
+    let e = rt.effective()
+    fmt.println("workers: high {} mid {} low {}", e.workers[0], e.workers[1], e.workers[2])
+
+    // 1. parallel range on the High class (the caller helps)
+    let n: i64 = 1000
+    var sq = Squares { data: mem.alloc_array[i64](&mem.heap, n) }
+    _ = rt.parallel_ranges(rtm.Class.High, n, square_range, (&sq) as *u8, rtm.ScopeOpts {})
+    fmt.println("squares[999] = {}", sq.data[999])
+
+    // 2. one owned task on Mid: spawn, wait, take, release
+    let t = rt.try_spawn(rtm.Class.Mid, rtm.Desc { run: answer }) catch {
+        fmt.println("rejected")
+        return 1
+    }
+    _ = rt.wait(t)
+    let out = rt.take(t) catch { return 1 }
+    _ = rt.release(t)
+    fmt.println("answer = {}", out.value)
+
+    // 3. a diamond-shaped dependency: the dependent never occupies a worker while it waits
+    let a = rt.try_spawn(rtm.Class.Mid, rtm.Desc { run: produce, ctx: 20 as *u8 }) catch { return 1 }
+    let b = rt.try_spawn(rtm.Class.Low, rtm.Desc { run: produce, ctx: 22 as *u8 }) catch { return 1 }
+    let deps = [rtm.Dep.OnTask(a), rtm.Dep.OnTask(b)]
+    let sum = rt.after(rtm.Class.High, rtm.Desc { run: add_inputs }, deps[0..2], rtm.Policy.AllSuccess) catch { return 1 }
+    _ = rt.wait(sum)
+    fmt.println("a + b = {}", (rt.take(sum) catch { return 1 }).value)
+    _ = rt.release(a)
+    _ = rt.release(b)
+    _ = rt.release(sum)
+
+    // 4. a group of owner-delivered tasks; pump serves them on this thread
+    var inbox = Inbox {}
+    let g = rt.group_open() catch { return 1 }
+    loop k in 0..8 {
+        let m = rt.try_spawn(rtm.Class.Low, rtm.Desc { run: produce, ctx: (k + 1) as *u8, group: g, deliver: on_result, deliver_ctx: (&inbox) as *u8 }) catch { return 1 }
+        _ = rt.release(m) // fire and forget: delivery still happens
+    }
+    _ = rt.group_seal(g)
+    _ = rt.group_wait(g) catch { return 1 }
+    _ = rt.pump(100, 0) catch { return 1 }
+    _ = rt.group_release(g)
+    fmt.println("delivered {} results, total {}", inbox.got, inbox.total)
+
+    // 5. a deterministic parallel reduction
+    let total = par.reduce[i64, i64](rt, rtm.Class.Mid, sq.data[0..n], 0, add, add, null, 0, rtm.ScopeOpts {}) catch { return 1 }
+    fmt.println("sum of squares = {}", total)
+    mem.free_array[i64](&mem.heap, sq.data, n)
+
+    // 6. shutdown: close, settle everything, join, free
+    let rep = rt.shutdown(5000, rtm.ShutdownMode.Finish) catch { return 1 }
+    fmt.println("shutdown complete: {}", rep.complete)
+    if !rt.destroy() { return 1 }
+    return 0
+}

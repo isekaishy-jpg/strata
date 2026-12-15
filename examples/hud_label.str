@@ -1,0 +1,97 @@
+//! Standalone Text 1 example: shared Context & Atlas, static objective label, moving nameplate,
+//! fake UI measure callback, and 1,000-frame reuse stats (no game or Vulkan dependency).
+use kit.text.atlas
+use kit.text.font
+use kit.text.label
+use kit.text.typography
+use std.fmt
+use std.mem
+use std.time
+
+type UiMeasure = { width: f64, height: f64, baseline: f64 }
+
+/// Example UI layout measure callback delegating to `label.Label.measure`.
+fn measure_for_ui(ctx: *label.Context, lbl: *label.Label, avail_width: i32) -> UiMeasure {
+    let m = lbl.measure(ctx, label.Constraints { max_width: avail_width })
+    if m == null { return UiMeasure { width: 0.0, height: 0.0, baseline: 0.0 } }
+    return UiMeasure { width: m.width, height: m.height, baseline: m.baseline }
+}
+
+fn simulate_uploads(pages: *atlas.Atlas, out_uploads: *i64) -> i64 {
+    var bytes: i64 = 0
+    loop i in 0..pages.count as i64 {
+        var u = atlas.Upload {}
+        if !pages.pending(i as i32, &u) { continue }
+        bytes += (u.bounds.right - u.bounds.left) as i64 * (u.bounds.bottom - u.bounds.top) as i64
+        out_uploads.* += 1
+        assert(pages.ack(u))
+    }
+    return bytes
+}
+
+up fn main() -> i64 {
+    var ctx = label.Context.new(&mem.heap)
+    defer ctx.free()
+    if !ctx.init() { return 1 }
+
+    var pages = atlas.Atlas.new(&mem.heap)
+    defer pages.free()
+    if !pages.init(256, 256, 4) { return 1 }
+
+    // 1. Static wrapped objective label
+    var objective = label.Label.new(&mem.heap)
+    defer objective.free()
+    objective.set_style(label.Style {
+        font: font.Spec { family: "Segoe UI", size: 15.0 },
+        scale: 1.25,
+        wrap: true,
+        max_lines: 2,
+        overflow: typography.Overflow.Ellipsis,
+    })
+    objective.set_text("Restore bulkhead power in Maintenance Bay 04")
+    let ui_m = measure_for_ui(&ctx, &objective, 220)
+    fmt.println("Objective UI measure (125%): {:.1}x{:.1} logical, baseline={:.1}, lines={}",
+        ui_m.width, ui_m.height, ui_m.baseline, objective.metrics().lines)
+
+    // 2. Moving nameplate sharing the same Context and Atlas
+    var nameplate = label.Label.new(&mem.heap)
+    defer nameplate.free()
+    nameplate.set_style(label.Style {
+        font: font.Spec { family: "Consolas", size: 14.0 },
+        scale: 1.25,
+    })
+    nameplate.set_text("CRATE-04 [18 KG]")
+
+    let clip = atlas.Rect { right: 1280, bottom: 720 }
+
+    // Initial warm-up frame
+    assert(pages.begin_frame())
+    assert(objective.prepare(&ctx, &pages, label.Constraints { max_width: 220 }, 24, 24, clip, 0xE8F2FC, 255))
+    assert(nameplate.prepare(&ctx, &pages, label.Constraints {}, 200, 140, clip, 0xFFCC66, 240))
+    var init_uploads: i64 = 0
+    let init_bytes = simulate_uploads(&pages, &init_uploads)
+    pages.end_frame()
+    fmt.println("Warm-up: objective_quads={}, nameplate_quads={}, sim_uploads={}, sim_dirty_bytes={}",
+        objective.quads().len, nameplate.quads().len, init_uploads, init_bytes)
+
+    // 1,000 frames: static objective unchanged, nameplate moves across screen
+    let t0 = time.now_ticks()
+    var steady_uploads: i64 = 0
+    var steady_bytes: i64 = 0
+    loop f in 0..1000 {
+        assert(pages.begin_frame())
+        assert(objective.prepare(&ctx, &pages, label.Constraints { max_width: 220 }, 24, 24, clip, 0xE8F2FC, 255))
+        let nx = 200 + (f % 300) as i32
+        assert(nameplate.prepare(&ctx, &pages, label.Constraints {}, nx, 140, clip, 0xFFCC66, 240))
+        steady_bytes += simulate_uploads(&pages, &steady_uploads)
+        pages.end_frame()
+    }
+    let elapsed_us = time.elapsed_us(t0, time.now_ticks())
+    fmt.println("1000 frames in {} us: shapes=({},{}), builds=({},{}), retains=({},{}), sim_uploads={}, sim_dirty_bytes={}",
+        elapsed_us,
+        objective.shape_count, nameplate.shape_count,
+        objective.build_count, nameplate.build_count,
+        objective.retain_count, nameplate.retain_count,
+        steady_uploads, steady_bytes)
+    return 0
+}

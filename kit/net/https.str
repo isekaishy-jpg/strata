@@ -1,0 +1,522 @@
+//! Native Windows HTTPS / HTTP client backed by `winhttp.dll`.
+//! Provides zero-dependency OS-native TLS 1.2/1.3 (using the Windows root certificate store)
+//! for `https://` URLs as well as plain `http://` requests.
+
+use std.bin
+use std.mem
+use std.str as sutil
+use kit.net.url
+test use std.fmt
+test use kit.net.http
+test use std.net
+test use std.str
+test use std.sync
+test use std.testing
+
+extern "winhttp.dll" fn WinHttpOpen(
+    agent: ?*u16,
+    access_type: u32,
+    proxy: ?*u16,
+    proxy_bypass: ?*u16,
+    flags: u32,
+) -> ?*u8
+extern "winhttp.dll" fn WinHttpConnect(
+    session: ?*u8,
+    server: ?*u16,
+    port: u16,
+    reserved: u32,
+) -> ?*u8
+extern "winhttp.dll" fn WinHttpOpenRequest(
+    connect: ?*u8,
+    verb: ?*u16,
+    object: ?*u16,
+    version: ?*u16,
+    referrer: ?*u16,
+    accept_types: ?*u8,
+    flags: u32,
+) -> ?*u8
+extern "winhttp.dll" fn WinHttpSendRequest(
+    req: ?*u8,
+    headers: ?*u16,
+    headers_len: u32,
+    optional: ?*u8,
+    optional_len: u32,
+    total_len: u32,
+    context: u64,
+) -> i32
+extern "winhttp.dll" fn WinHttpReceiveResponse(req: ?*u8, reserved: ?*u8) -> i32
+extern "winhttp.dll" fn WinHttpQueryHeaders(
+    req: ?*u8,
+    info_level: u32,
+    name: ?*u16,
+    buf: ?*u8,
+    buf_len: ?*u32,
+    index: ?*u32,
+) -> i32
+extern "winhttp.dll" fn WinHttpQueryDataAvailable(req: ?*u8, avail: ?*u32) -> i32
+extern "winhttp.dll" fn WinHttpReadData(
+    req: ?*u8,
+    buf: ?*u8,
+    to_read: u32,
+    bytes_read: ?*u32,
+) -> i32
+extern "winhttp.dll" fn WinHttpCloseHandle(h: ?*u8) -> i32
+
+let WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1
+let WINHTTP_FLAG_SECURE: u32 = 0x00800000
+let WINHTTP_QUERY_STATUS_CODE_NUMBER: u32 = 0x20000013
+// WINHTTP_QUERY_CONTENT_LENGTH as a 64-bit number (WINHTTP_QUERY_FLAG_NUMBER64).
+let WINHTTP_QUERY_CONTENT_LENGTH_NUMBER64: u32 = 0x08000005
+
+/// ASCII letters compared without regard to case, as scheme names are.
+fn scheme_is(s: str, name: str) -> bool {
+    if s.len != name.len {
+        return false
+    }
+    loop i in 0..s.len {
+        let c = if s[i] >= 'A' && s[i] <= 'Z' { s[i] + 32 } else { s[i] }
+        if c != name[i] {
+            return false
+        }
+    }
+    return true
+}
+
+up type HttpsErr =
+    | InvalidUrl
+    | UnsupportedScheme
+    | SessionFailed
+    | ConnectFailed
+    | RequestFailed
+    | SendFailed
+    | ResponseFailed
+    | ReadFailed
+
+up type HttpsResponse = {
+    status: i64,
+    body: str,
+}
+
+/// `parts` joined, in this thread's temporary memory: give it back with `mem.free_temp`.
+fn joined_temp(a: str, b: str, c: str) -> str {
+    let n = a.len + b.len + c.len
+    let buf = mem.alloc_temp(n + 1)
+    if a.len > 0 { mem.copy_bytes(buf, a.ptr, a.len) }
+    if b.len > 0 { mem.copy_bytes(&buf[a.len], b.ptr, b.len) }
+    if c.len > 0 { mem.copy_bytes(&buf[a.len + b.len], c.ptr, c.len) }
+    return buf[0..n]
+}
+
+/// Perform an HTTPS (TLS 1.2/1.3) or HTTP request via Windows `winhttp.dll`.
+/// `extra_headers` may be `""` or CRLF-separated headers (e.g. `"Content-Type: application/json\r\n"`).
+up fn HttpsResponse.request(
+    method: str,
+    raw_url: str,
+    extra_headers: str,
+    body: []u8,
+    arena: mem.Allocator,
+) -> HttpsResponse ! HttpsErr {
+    let parsed = url.parse(raw_url) catch {
+        return err(HttpsErr.InvalidUrl)
+    }
+    if parsed.host.len == 0 {
+        return err(HttpsErr.InvalidUrl)
+    }
+
+    // Scheme names are compared without regard to case (`HTTP://` is `http://`).
+    var is_https = false
+    if scheme_is(parsed.scheme, "https") {
+        is_https = true
+    } else if !scheme_is(parsed.scheme, "http") {
+        return err(HttpsErr.UnsupportedScheme)
+    }
+
+    let port = parsed.effective_port()
+    if (port == null || port <= 0) || port > 65535 {
+        return err(HttpsErr.InvalidUrl)
+    }
+
+    // The object: the path (`/` for none) and any `?query`.
+    let path = if parsed.path.len == 0 { "/" } else { parsed.path }
+    let object = joined_temp(path, if parsed.query.len > 0 { "?" } else { "" }, parsed.query)
+    defer mem.free_temp(object.ptr)
+
+    // UTF-8 as UTF-16 for WinHTTP (BUG 202: each byte as one unit was right only for ASCII),
+    // in temporary memory given back in reverse order. Null for text holding a NUL.
+    let agent_w = mem.wide_temp("Strata-WinHTTP/1.2")
+    defer mem.free_temp(agent_w as ?*u8)
+    let host_w = mem.wide_temp(parsed.host)
+    defer mem.free_temp(host_w as ?*u8)
+    let verb_w = mem.wide_temp(method)
+    defer mem.free_temp(verb_w as ?*u8)
+    let obj_w = mem.wide_temp(object)
+    defer mem.free_temp(obj_w as ?*u8)
+    if host_w == null || obj_w == null {
+        return err(HttpsErr.InvalidUrl)
+    }
+    if verb_w == null {
+        return err(HttpsErr.RequestFailed)
+    }
+
+    let session = WinHttpOpen(agent_w, WINHTTP_ACCESS_TYPE_NO_PROXY, null, null, 0)
+    if session == null {
+        return err(HttpsErr.SessionFailed)
+    }
+    defer WinHttpCloseHandle(session)
+
+    let conn = WinHttpConnect(session, host_w, port as u16, 0)
+    if conn == null {
+        return err(HttpsErr.ConnectFailed)
+    }
+    defer WinHttpCloseHandle(conn)
+
+    let req_flags: u32 = if is_https { WINHTTP_FLAG_SECURE } else { 0 }
+    let req = WinHttpOpenRequest(conn, verb_w, obj_w, null, null, null, req_flags)
+    if req == null {
+        return err(HttpsErr.RequestFailed)
+    }
+    defer WinHttpCloseHandle(req)
+
+    // Headers as NUL-terminated UTF-16, whose length WinHTTP then finds itself (-1).
+    let hdrs_w: ?*u16 = if extra_headers.len > 0 { mem.wide_temp(extra_headers) } else { null }
+    defer mem.free_temp(hdrs_w as ?*u8)
+    if extra_headers.len > 0 && hdrs_w == null {
+        return err(HttpsErr.RequestFailed)
+    }
+    let hdrs_len: u32 = if hdrs_w != null { 0xFFFFFFFF } else { 0 }
+
+    let opt_ptr: ?*u8 = if body.len > 0 { body.ptr } else { null }
+    let opt_len: u32 = body.len as u32
+    let sent = WinHttpSendRequest(req, hdrs_w, hdrs_len, opt_ptr, opt_len, opt_len, 0)
+    if sent == 0 {
+        return err(HttpsErr.SendFailed)
+    }
+
+    let recvd = WinHttpReceiveResponse(req, null)
+    if recvd == 0 {
+        return err(HttpsErr.ResponseFailed)
+    }
+
+    var status_code: u32 = 0
+    var status_len: u32 = 4
+    let _ = WinHttpQueryHeaders(
+        req,
+        WINHTTP_QUERY_STATUS_CODE_NUMBER,
+        null,
+        (&status_code) as *u8,
+        &status_len,
+        null,
+    )
+
+    // The body as it arrives, from `arena`.
+    var out = bin.Writer.new(arena, 0)
+    defer out.free()
+    var chunk: [4096]u8 = [0; 4096]
+
+    loop {
+        var avail: u32 = 0
+        if WinHttpQueryDataAvailable(req, &avail) == 0 {
+            return err(HttpsErr.ReadFailed)
+        }
+        if avail == 0 {
+            break
+        }
+        let to_read: u32 = if avail > 4096 { 4096 } else { avail }
+        var nread: u32 = 0
+        if WinHttpReadData(req, &chunk[0], to_read, &nread) == 0 {
+            return err(HttpsErr.ReadFailed)
+        }
+        if nread == 0 {
+            break
+        }
+        out.write_bytes(chunk[0..nread as i64])
+    }
+
+    // A body shorter than the Content-Length the server announced was cut off: the server
+    // closed the connection early. (A HEAD reply announces a length and sends no body.)
+    var announced: u64 = 0
+    var announced_len: u32 = 8
+    let has_length = WinHttpQueryHeaders(
+        req,
+        WINHTTP_QUERY_CONTENT_LENGTH_NUMBER64,
+        null,
+        (&announced) as *u8,
+        &announced_len,
+        null,
+    ) != 0
+    if has_length && !sutil.eq(method, "HEAD") && (out.len() as u64) != announced {
+        return err(HttpsErr.ReadFailed)
+    }
+
+    // The body in a block of its own size from `arena`, with a NUL after it.
+    let got = out.bytes()
+    let body_buf = mem.alloc_bytes(arena, got.len + 1)
+    if got.len > 0 {
+        mem.copy_bytes(body_buf, got.ptr, got.len)
+    }
+    body_buf[got.len] = 0
+    return ok(HttpsResponse {
+        status: status_code as i64,
+        body: body_buf[0..got.len],
+    })
+}
+
+/// Perform an HTTPS / HTTP GET request and return the response status + body in `arena`.
+up fn HttpsResponse.get(raw_url: str, arena: mem.Allocator) -> HttpsResponse ! HttpsErr {
+    return HttpsResponse.request("GET", raw_url, "", raw_url.ptr[0..0], arena)
+}
+
+/// Perform an HTTPS / HTTP POST request with a `content_type` and string `body`.
+up fn HttpsResponse.post(
+    raw_url: str,
+    content_type: str,
+    body: str,
+    arena: mem.Allocator,
+) -> HttpsResponse ! HttpsErr {
+    let header = if content_type.len > 0 { joined_temp("Content-Type: ", content_type, "\r\n") } else { "" }
+    defer if content_type.len > 0 { mem.free_temp(header.ptr) }
+    return HttpsResponse.request("POST", raw_url, header, body.ptr[0..body.len], arena)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test type ServerCtx = {
+    listener: net.Socket,
+}
+
+test fn server_thread(arg: *u8) -> u32 {
+    let ctx = arg as *ServerCtx
+    var arena = mem.Arena.pages(32768)
+    defer arena.destroy()
+
+    var handled: i64 = 0
+    loop handled < 2 {
+        let client = ctx.listener.accept() catch { return 1 }
+        var buf: [4096]u8 = [0; 4096]
+        let raw_req = client.recv(&buf[0], 4096) catch {
+            client.close()
+            return 2
+        }
+        let req = http.parse_request(raw_req, &arena) catch {
+            client.close()
+            return 3
+        }
+        var rsb = fmt.StringBuilder.new(&testing.alloc)
+        if str.eq(req.method, "GET") {
+            http.build_response(200, "text/plain", "hello_winhttp_ok", &rsb)
+        } else {
+            var body = req.body
+            if body.len == 0 {
+                var buf2: [1024]u8 = [0; 1024]
+                body = client.recv(&buf2[0], 1024) catch { "" }
+            }
+            http.build_response(201, "text/plain", body, &rsb)
+        }
+        let _ = client.send(rsb.as_str()) catch {
+            rsb.free()
+            client.close()
+            return 4
+        }
+        rsb.free()
+        client.close()
+        handled += 1
+    }
+    return 0
+}
+
+test "https" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+
+    // 1. Reject unsupported scheme cleanly
+    var scheme_err: i64 = 0
+    let _ = HttpsResponse.get("ftp://example.com/file", &arena) catch |e| {
+        if e == HttpsErr.UnsupportedScheme { scheme_err = 1 }
+        HttpsResponse { status: 0, body: "" }
+    }
+    assert(scheme_err == 1)
+
+    // 2. Live WinHTTP GET + POST against local loopback server
+    let _ = net.init() catch { assert(false)
+    return }
+    let listener = net.tcp_listen(0) catch { assert(false)
+    return }
+    let port = listener.local_port() as i64
+    var sctx = ServerCtx { listener: listener }
+    let th = sync.spawn(server_thread, (&sctx) as *u8)
+
+    var url_get = fmt.StringBuilder.new(&testing.alloc)
+    defer url_get.free()
+    url_get.push_str("http://127.0.0.1:")
+    url_get.push_i64(port)
+    url_get.push_str("/hello?lang=strata")
+
+    let r1 = HttpsResponse.get(url_get.as_str(), &arena) catch { assert(false)
+    return }
+    assert(r1.status == 200)
+    assert(str.eq(r1.body, "hello_winhttp_ok"))
+
+    var url_post = fmt.StringBuilder.new(&testing.alloc)
+    defer url_post.free()
+    url_post.push_str("http://127.0.0.1:")
+    url_post.push_i64(port)
+    url_post.push_str("/echo")
+
+    let r2 = HttpsResponse.post(url_post.as_str(), "text/plain", "strata_payload", &arena) catch { assert(false)
+    return }
+    assert(r2.status == 201)
+    assert(str.eq(r2.body, "strata_payload"))
+
+    th.join()
+    listener.close()
+
+    outln("https_ok")
+    assert(same_text(printed(), "https_ok\n"))
+}
+
+test type ServerCtx_10 = {
+    listener: net.Socket,
+}
+
+test fn server_thread_10(arg: *u8) -> u32 {
+    let ctx = arg as *ServerCtx_10
+    var arena = mem.Arena.pages(32768)
+    defer arena.destroy()
+
+    var handled: i64 = 0
+    loop handled < 2 {
+        let client = ctx.listener.accept() catch { return 1 }
+        var buf: [4096]u8 = [0; 4096]
+        let raw_req = client.recv(&buf[0], 4096) catch {
+            client.close()
+            return 2
+        }
+        let req = http.parse_request(raw_req, &arena) catch {
+            client.close()
+            return 3
+        }
+        var rsb = fmt.StringBuilder.new(&testing.alloc)
+        if str.eq(req.method, "GET") {
+            http.build_response(200, "text/plain", "hello_winhttp_ok", &rsb)
+        } else {
+            var body = req.body
+            if body.len == 0 {
+                var buf2: [1024]u8 = [0; 1024]
+                body = client.recv(&buf2[0], 1024) catch { "" }
+            }
+            http.build_response(201, "text/plain", body, &rsb)
+        }
+        let _ = client.send(rsb.as_str()) catch {
+            rsb.free()
+            client.close()
+            return 4
+        }
+        rsb.free()
+        client.close()
+        handled += 1
+    }
+    return 0
+}
+
+test "https" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+
+    // 1. Reject unsupported scheme cleanly
+    var scheme_err: i64 = 0
+    let _ = HttpsResponse.get("ftp://example.com/file", &arena) catch |e| {
+        if e == HttpsErr.UnsupportedScheme { scheme_err = 1 }
+        HttpsResponse { status: 0, body: "" }
+    }
+    assert(scheme_err == 1)
+
+    // 2. Live WinHTTP GET + POST against local loopback server
+    let _ = net.init() catch { assert(false)
+    return }
+    let listener = net.tcp_listen(0) catch { assert(false)
+    return }
+    let port = listener.local_port() as i64
+    var sctx = ServerCtx_10 { listener: listener }
+    let th = sync.spawn(server_thread_10, (&sctx) as *u8)
+
+    var url_get = fmt.StringBuilder.new(&testing.alloc)
+    defer url_get.free()
+    url_get.push_str("http://127.0.0.1:")
+    url_get.push_i64(port)
+    url_get.push_str("/hello?lang=strata")
+
+    let r1 = HttpsResponse.get(url_get.as_str(), &arena) catch { assert(false)
+    return }
+    assert(r1.status == 200)
+    assert(str.eq(r1.body, "hello_winhttp_ok"))
+
+    var url_post = fmt.StringBuilder.new(&testing.alloc)
+    defer url_post.free()
+    url_post.push_str("http://127.0.0.1:")
+    url_post.push_i64(port)
+    url_post.push_str("/echo")
+
+    let r2 = HttpsResponse.post(url_post.as_str(), "text/plain", "strata_payload", &arena) catch { assert(false)
+    return }
+    assert(r2.status == 201)
+    assert(str.eq(r2.body, "strata_payload"))
+
+    th.join()
+    listener.close()
+
+    outln("https_ok")
+    assert(same_text(printed(), "https_ok\n"))
+}

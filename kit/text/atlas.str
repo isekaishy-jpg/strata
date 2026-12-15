@@ -1,0 +1,549 @@
+//! Bounded, renderer-independent A8 glyph pages. Use one owner on the drawing thread.
+use kit.text.font
+use kit.text.glyph
+use kit.text.runs
+use std.mem
+use std.sync
+use std.windows.Win32.Foundation as fnd
+
+// Never key a long-lived texture by a native handle or heap address alone. Both are recycled.
+var identity_lock: sync.Mutex = sync.Mutex {}
+var serial: i64 = 0
+fn identity() -> i64 {
+    identity_lock.lock()
+    defer identity_lock.unlock()
+    serial += 1
+    return serial
+}
+
+/// Pixel bounds exclude the one-texel transparent gutter. UVs address the edges of the covered texels.
+/// `page` is null for a glyph with no pixels, such as a space: it has metrics but no texels.
+up type Region = {
+    page: ?i32 = null, generation: i64 = 0, x: i32 = 0, y: i32 = 0,
+    width: i32 = 0, height: i32 = 0, left: i32 = 0, top: i32 = 0,
+    advance_x: i32 = 0, advance_y: i32 = 0,
+    u0: f32 = 0.0, v0: f32 = 0.0, u1: f32 = 0.0, v1: f32 = 0.0,
+}
+
+up type Rect = { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+/// Borrowed first dirty texel and full-page row pitch in bytes.
+up type Upload = {
+    page: i32 = 0, generation: i64 = 0, revision: i64 = 0,
+    data: ?*u8 = null, stride: i32 = 0, bounds: Rect = Rect {},
+}
+
+/// The texels of an upload that `pending` filled.
+up fn Upload.data_of(u: *Upload) -> *u8 {
+    let d = u.data
+    if d == null {
+        panic("an Upload read before `pending` filled it")
+    }
+    return d
+}
+
+type Entry = {
+    owner: i64, dc: ?*u8, index: i32, region: Region,
+    collision: ?*Entry = null, next: ?*Entry = null,
+}
+type Page = {
+    data: ?*u8 = null, generation: i64 = 0, revision: i64 = 0, used: i64 = 0,
+    pinned: bool = false, dirty: Rect = Rect {}, entries: ?*Entry = null,
+    x: i32 = 0, y: i32 = 0, shelf: i32 = 0,
+}
+
+// The pixels of a page in use: a page holds them from when it is first filled.
+fn page_data(p: *Page) -> *u8 {
+    let d = p.data
+    if d == null {
+        panic("an atlas page read before it was filled")
+    }
+    return d
+}
+up type Atlas = {
+    width: i32 = 0, height: i32 = 0, limit: i32 = 0, count: i32 = 0,
+    pages: ?*Page = null, buckets: ?*?*Entry = null, bucket_count: i64 = 0,
+    clock: i64 = 0, in_frame: bool = false, entries: i64 = 0,
+    hits: i64 = 0, misses: i64 = 0, evictions: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+/// No pages yet (`init` makes them); they and their pixels will come from `alloc`.
+up fn Atlas.new(alloc: mem.Allocator) -> Atlas {
+    return Atlas { alloc: alloc }
+}
+
+// `pages` of a `Atlas` whose `pages` is set: using one without is a bug.
+fn pages_of(owner: *Atlas) -> *Page {
+    let p = owner.pages
+    if p == null {
+        panic("a Atlas used without its pages")
+    }
+    return p
+}
+
+// The buckets of an atlas that has them: using one before `init` is a bug.
+fn buckets_of(a: *Atlas) -> *?*Entry {
+    let b = a.buckets
+    if b == null {
+        panic("an Atlas used before init")
+    }
+    return b
+}
+
+fn bucket(a: *Atlas, owner: i64, index: i32) -> i64 {
+    return ((owner % a.bucket_count) * 131 + index as i64) % a.bucket_count
+}
+
+fn release(a: *Atlas, p: *Page) {
+    var e = p.entries
+    loop e != null {
+        let next = e.next
+        // The link that points at `e` in its bucket's chain.
+        var link = &buckets_of(a)[bucket(a, e.owner, e.index)]
+        loop {
+            let cur = link.*
+            if cur == null || cur == e { break }
+            link = &cur.collision
+        }
+        link.* = e.collision
+        mem.free_array[Entry](a.alloc, e, 1)
+        a.entries -= 1
+        e = next
+    }
+    let data = p.data
+    if data != null { mem.free_array[u8](a.alloc, data, a.width as i64 * a.height as i64) }
+    p.* = Page {}
+}
+
+up fn Atlas.free(self: *Atlas) {
+    let pages = self.pages
+    if pages != null {
+        loop i in 0..self.count as i64 { release(self, &pages[i]) }
+        mem.free_array[Page](self.alloc, pages, self.limit as i64)
+    }
+    let buckets = self.buckets
+    if buckets != null { mem.free_array[?*Entry](self.alloc, buckets, self.bucket_count) }
+    self.* = Atlas.new(self.alloc)
+}
+
+/// Page pixels are allocated on demand. A failed resize preserves all existing regions.
+up fn Atlas.init(self: *Atlas, width: i32, height: i32, limit: i32) -> bool {
+    if self.in_frame || width < 3 || height < 3 || width > 16384 || height > 16384 || limit < 1 || limit > 4096 {
+        return false
+    }
+    // Zeroed: every page starts empty, and every bucket.
+    let pages = mem.alloc_zeroed(self.alloc, (limit as i64 * sizeof(Page)) as u64, alignof(Page) as u64)
+    let n = limit as i64 * 256 + 1
+    let buckets = mem.alloc_zeroed(self.alloc, (n * sizeof(?*Entry)) as u64, 8)
+    if pages == null || buckets == null { return false }
+    self.free()
+    self.* = Atlas { width: width, height: height, limit: limit, pages: pages as *Page, buckets: buckets as *?*Entry, bucket_count: n, alloc: self.alloc }
+    return true
+}
+
+up fn Atlas.begin_frame(self: *Atlas) -> bool {
+    if self.in_frame || self.pages == null { return false }
+    self.in_frame = true
+    return true
+}
+
+up fn Atlas.end_frame(self: *Atlas) {
+    loop i in 0..self.count as i64 { pages_of(self)[i].pinned = false }
+    self.in_frame = false
+}
+
+fn touch(a: *Atlas, p: *Page) {
+    a.clock += 1
+    p.used = a.clock
+    if a.in_frame { p.pinned = true }
+}
+
+// The page a region's texels are on, while they are still there.
+fn valid_page(a: *Atlas, r: Region) -> ?i32 {
+    let page = r.page
+    if page == null || page < 0 || page >= a.count || pages_of(a)[page].generation != r.generation { return null }
+    if r.width <= 0 || r.height <= 0 || r.x < 1 || r.y < 1 || r.x >= a.width - r.width || r.y >= a.height - r.height { return null }
+    return page
+}
+
+up fn Atlas.valid(self: *Atlas, r: Region) -> bool {
+    return valid_page(self, r) != null
+}
+
+/// Pin an existing region when resubmitting a previously built batch.
+up fn Atlas.retain(self: *Atlas, r: Region) -> bool {
+    let page = valid_page(self, r)
+    if !self.in_frame || page == null { return false }
+    touch(self, &pages_of(self)[page])
+    return true
+}
+
+/// Borrow a software mask until the page is recycled or the atlas is destroyed.
+up fn Atlas.mask(self: *Atlas, r: Region, out: ?*glyph.Mask) -> bool {
+    let page = valid_page(self, r)
+    if out == null || page == null { return false }
+    let at = r.y as i64 * self.width as i64 + r.x as i64
+    out.* = glyph.Mask { data: &page_data(&pages_of(self)[page])[at], width: r.width, height: r.height,
+        stride: self.width, left: r.left, top: r.top, advance_x: r.advance_x, advance_y: r.advance_y }
+    return true
+}
+
+up fn Atlas.pending(self: *Atlas, page: i32, out: ?*Upload) -> bool {
+    if out == null || page < 0 || page >= self.count { return false }
+    let p = &pages_of(self)[page]
+    let r = p.dirty
+    if r.right <= r.left { return false }
+    let at = r.top as i64 * self.width as i64 + r.left as i64
+    out.* = Upload { page: page, generation: p.generation, revision: p.revision,
+        data: &page_data(p)[at], stride: self.width, bounds: r }
+    return true
+}
+
+/// Clear a dirty region only if no newer writes occurred while the upload was pending.
+up fn Atlas.ack(self: *Atlas, upload: Upload) -> bool {
+    if upload.page < 0 || upload.page >= self.count { return false }
+    let page = &pages_of(self)[upload.page]
+    if page.generation != upload.generation || page.revision != upload.revision || page.dirty.right == 0 { return false }
+    page.dirty = Rect {}
+    return true
+}
+
+/// Recreate lost textures from existing page bytes without rasterizing again.
+up fn Atlas.invalidate_uploads(self: *Atlas) {
+    loop i in 0..self.count as i64 {
+        pages_of(self)[i].dirty = Rect { right: self.width, bottom: self.height }
+        pages_of(self)[i].revision += 1
+    }
+}
+
+fn lookup(a: *Atlas, owner: i64, dc: ?*u8, index: i32) -> ?*Entry {
+    var e = buckets_of(a)[bucket(a, owner, index)]
+    loop e != null {
+        if e.owner == owner && e.dc == dc && e.index == index {
+            a.hits += 1
+            return e
+        }
+        e = e.collision
+    }
+    a.misses += 1
+    return null
+}
+
+// Mark a stored region's page as just used.
+fn touch_region(a: *Atlas, r: Region) {
+    let page = r.page
+    if page != null { touch(a, &pages_of(a)[page]) }
+}
+
+fn find(a: *Atlas, owner: i64, dc: ?*u8, index: i32, out: *Region) -> bool {
+    let e = lookup(a, owner, dc, index)
+    if e == null { return false }
+    out.* = e.region
+    touch_region(a, e.region)
+    return true
+}
+
+fn mark(p: *Page, x: i32, y: i32, w: i32, h: i32) {
+    if p.dirty.right == 0 { p.dirty = Rect { left: x, top: y, right: x + w, bottom: y + h } } else {
+        if x < p.dirty.left { p.dirty.left = x }
+        if y < p.dirty.top { p.dirty.top = y }
+        if x + w > p.dirty.right { p.dirty.right = x + w }
+        if y + h > p.dirty.bottom { p.dirty.bottom = y + h }
+    }
+    p.revision += 1
+}
+
+fn store_mask(a: *Atlas, owner: i64, dc: ?*u8, index: i32, m: ?*glyph.Mask, out: *Region) -> bool {
+    if m == null || m.width < 0 || m.height < 0 || m.stride < m.width { return false }
+    var r = Region { width: m.width, height: m.height, left: m.left, top: m.top,
+        advance_x: m.advance_x, advance_y: m.advance_y }
+    if m.width == 0 || m.height == 0 { out.* = r
+        return true }
+    if m.data == null || m.width > a.width - 2 || m.height > a.height - 2 { return false }
+    let w = m.width + 2
+    let h = m.height + 2
+    var slot: i32 = -1
+    var victim: i32 = -1
+    var new_shelf = false
+    // Prefer the open shelf with the least vertical waste before starting a new one.
+    var best: i32 = 2147483647
+    loop i in 0..a.count as i64 {
+        let p = &pages_of(a)[i]
+        if !p.pinned && (victim < 0 || p.used < pages_of(a)[victim].used) { victim = i as i32 }
+        if p.x + w <= a.width && p.y + h <= a.height {
+            let waste = if p.shelf > h { p.shelf - h } else { h - p.shelf }
+            if waste < best {
+                best = waste
+                slot = i as i32
+                new_shelf = false
+            }
+        } else if slot < 0 && p.y + p.shelf + h <= a.height {
+            slot = i as i32
+            new_shelf = true
+        }
+    }
+    let fresh = slot < 0
+    if fresh { slot = if a.count < a.limit { a.count } else { victim } }
+    if slot < 0 { return false }
+    let e = mem.alloc_array[Entry](a.alloc, 1)
+    let p = &pages_of(a)[slot]
+    var data = p.data
+    var x = p.x
+    var y = p.y
+    if fresh {
+        // A blank page: the border around each mask is left at zero.
+        data = mem.alloc_zeroed(a.alloc, (a.width as i64 * a.height as i64) as u64, 1)
+        if data == null { mem.free_array[Entry](a.alloc, e, 1)
+            return false }
+        x = 0
+        y = 0
+    } else if new_shelf {
+        x = 0
+        y += p.shelf
+    }
+    let target = data
+    let source = m.data
+    if target == null || source == null {
+        mem.free_array[Entry](a.alloc, e, 1)
+        if fresh && target != null { mem.free_array[u8](a.alloc, target, a.width as i64 * a.height as i64) }
+        return false
+    }
+    // Copy before retiring a page. The input could be a view of that very page.
+    loop row in 0..m.height as i64 {
+        let start = (y as i64 + 1 + row) * a.width as i64 + x as i64 + 1
+        let src = row * m.stride as i64
+        loop col in 0..m.width as i64 { target[start + col] = source[src + col] }
+    }
+    if fresh {
+        if slot == a.count { a.count += 1 } else {
+            release(a, p)
+            a.evictions += 1
+        }
+        p.data = data
+        p.generation = identity()
+        mark(p, 0, 0, a.width, a.height)
+    } else {
+        mark(p, x, y, w, h)
+        if new_shelf { p.shelf = 0 }
+    }
+    p.x = x + w
+    p.y = y
+    if h > p.shelf { p.shelf = h }
+    touch(a, p)
+    r.page = slot
+    r.generation = p.generation
+    r.x = x + 1
+    r.y = y + 1
+    r.u0 = r.x as f32 / a.width as f32
+    r.v0 = r.y as f32 / a.height as f32
+    r.u1 = (r.x + m.width) as f32 / a.width as f32
+    r.v1 = (r.y + m.height) as f32 / a.height as f32
+    let b = bucket(a, owner, index)
+    e.* = Entry { owner: owner, dc: dc, index: index, region: r, collision: buckets_of(a)[b], next: p.entries }
+    p.entries = e
+    buckets_of(a)[b] = e
+    a.entries += 1
+    out.* = r
+    return true
+}
+
+/// Insert immutable, caller-keyed mask data. This key space is separate from native faces.
+up fn Atlas.put(self: *Atlas, key: i64, index: i32, mask: *glyph.Mask, out: ?*Region) -> bool {
+    if self.pages == null || key < 0 || index < 0 || out == null { return false }
+    if find(self, key, null, index, out) { return true }
+    return store_mask(self, key, null, index, mask, out)
+}
+
+/// A page hit bypasses rasterization entirely. Spaces return metrics and page -1.
+up fn Atlas.get(self: *Atlas, dc: ?*u8, face: ?*font.Face, index: i32, out: ?*Region) -> bool {
+    if self.pages == null || dc == null || face == null || face.handle == null || out == null ||
+        index < 0 || index > 65535 { return false }
+    if face.atlas_id == 0 { face.atlas_id = identity() }
+    if find(self, face.atlas_id, dc, index, out) { return true }
+    return store_mask(self, face.atlas_id, dc, index, face.rasterize(dc, index), out)
+}
+
+/// Ordered top-down paint commands. Page -1 draws a solid, otherwise use the page's A8 coverage.
+/// `page` is null for a solid rectangle, which samples no texels.
+up type Quad = {
+    page: ?i32, generation: i64, left: i32, top: i32, right: i32, bottom: i32,
+    rgb: u32 = 0xFFFFFF, opacity: u8 = 255,
+    u0: f32 = 0.0, v0: f32 = 0.0, u1: f32 = 0.0, v1: f32 = 0.0,
+}
+
+/// Draw commands, in memory from `alloc`.
+up type Batch = { quads: ?*Quad = null, count: i64 = 0, capacity: i64 = 0, alloc: mem.Allocator }
+
+/// No commands yet; they will come from `alloc`.
+up fn Batch.new(alloc: mem.Allocator) -> Batch {
+    return Batch { alloc: alloc }
+}
+
+// `quads` of a `Batch` whose `quads` is set: using one without is a bug.
+up fn Batch.quads_of(owner: *Batch) -> *Quad {
+    let p = owner.quads
+    if p == null {
+        panic("a Batch used without its quads")
+    }
+    return p
+}
+
+up fn Batch.free(self: *Batch) {
+    let quads = self.quads
+    if quads != null { mem.free_array[Quad](self.alloc, quads, self.capacity) }
+    self.* = Batch.new(self.alloc)
+}
+
+/// Validate the whole batch before pinning it in a later frame.
+up fn Batch.retain(self: *Batch, a: ?*Atlas) -> bool {
+    if a == null || !a.in_frame { return false }
+    loop i in 0..self.count {
+        let q = &self.quads_of()[i]
+        let page = q.page
+        if page == null { continue }
+        if page < 0 || page >= a.count || pages_of(a)[page].generation != q.generation { return false }
+    }
+    loop i in 0..self.count {
+        let page = self.quads_of()[i].page
+        if page != null { touch(a, &pages_of(a)[page]) }
+    }
+    return true
+}
+
+fn reserve(batch: *Batch) -> bool {
+    if batch.count == batch.capacity {
+        let cap = if batch.capacity == 0 { 64 as i64 } else { batch.capacity * 2 }
+        let quads = batch.quads
+        batch.quads = if quads != null { mem.realloc_array[Quad](batch.alloc, quads, batch.capacity, cap) } else { mem.alloc_array[Quad](batch.alloc, cap) }
+        batch.capacity = cap
+    }
+    return true
+}
+
+// Only join touching rectangles. Overlapping translucent commands must blend separately.
+fn solid(batch: *Batch, item: *runs.Primitive) -> bool {
+    let r = item.clip
+    if batch.count > 0 {
+        let prev = &batch.quads_of()[batch.count - 1]
+        if prev.page == null && prev.rgb == item.rgb && prev.opacity == item.opacity &&
+            prev.top == r.top && prev.bottom == r.bottom && prev.right == r.left {
+            prev.right = r.right
+            return true
+        }
+    }
+    if !reserve(batch) { return false }
+    batch.quads_of()[batch.count] = Quad { page: null, generation: 0, left: r.left, top: r.top, right: r.right,
+        bottom: r.bottom, rgb: item.rgb, opacity: item.opacity }
+    batch.count += 1
+    return true
+}
+
+fn append(batch: *Batch, a: *Atlas, r: Region, x: i64, y: i64, clip: Rect, rgb: u32, opacity: u8) -> bool {
+    let ox = x + r.left as i64
+    let oy = y - r.top as i64
+    var left = ox
+    var top = oy
+    var right = ox + r.width as i64
+    var bottom = oy + r.height as i64
+    if left < clip.left as i64 { left = clip.left as i64 }
+    if top < clip.top as i64 { top = clip.top as i64 }
+    if right > clip.right as i64 { right = clip.right as i64 }
+    if bottom > clip.bottom as i64 { bottom = clip.bottom as i64 }
+    if left >= right || top >= bottom { return true }
+    if !reserve(batch) { return false }
+    batch.quads_of()[batch.count] = Quad { page: r.page, generation: r.generation, rgb: rgb, opacity: opacity,
+        left: left as i32, top: top as i32, right: right as i32, bottom: bottom as i32,
+        u0: (r.x as i64 + left - ox) as f32 / a.width as f32,
+        v0: (r.y as i64 + top - oy) as f32 / a.height as f32,
+        u1: (r.x as i64 + right - ox) as f32 / a.width as f32,
+        v1: (r.y as i64 + bottom - oy) as f32 / a.height as f32 }
+    batch.count += 1
+    return true
+}
+
+fn visible(x: i64, y: i64, left: i32, top: i32, width: i32, height: i32, clip: Rect) -> bool {
+    let l = x + left as i64
+    let t = y - top as i64
+    return width > 0 && height > 0 && l < clip.right as i64 && t < clip.bottom as i64 &&
+        l + width as i64 > clip.left as i64 && t + height as i64 > clip.top as i64
+}
+
+type Writer = { batch: *Batch, pages: ?*Atlas }
+
+fn record(context: *u8, item: *runs.Primitive) -> bool {
+    let writer = context as *Writer
+    let face = item.face
+    if face == null { return solid(writer.batch, item) }
+    let a = writer.pages
+    if a == null || face.handle == null { return false }
+    if face.atlas_id == 0 { face.atlas_id = identity() }
+    let id = face.atlas_id
+    let gx = item.x as i64
+    let gy = item.baseline as i64
+    let clip = Rect { left: item.clip.left, top: item.clip.top, right: item.clip.right, bottom: item.clip.bottom }
+    var r = Region {}
+    let e = lookup(a, id, item.dc, item.index)
+    if e != null {
+        r = e.region
+        if !visible(gx, gy, r.left, r.top, r.width, r.height, clip) { return true }
+        touch_region(a, r)
+    } else {
+        let m = face.rasterize(item.dc, item.index)
+        if m == null { return false }
+        if !visible(gx, gy, m.left, m.top, m.width, m.height, clip) { return true }
+        if !store_mask(a, id, item.dc, item.index, m, &r) { return false }
+    }
+    return append(writer.batch, a, r, gx, gy, clip, item.rgb, item.opacity)
+}
+
+fn bounds(r: Rect) -> fnd.RECT {
+    return fnd.RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+/// Rebuild inside a frame. Failure empties the batch without unpinning earlier users.
+up fn Batch.build_line_spans(self: *Batch, a: ?*Atlas, line: ?*runs.GlyphLine, x: i32, y: i32, clip: Rect,
+    paint: runs.Paint, spans: []font.PaintSpan) -> bool {
+    self.count = 0
+    if a == null || !a.in_frame || line == null { return false }
+    var writer = Writer { batch: self, pages: a }
+    var sink = runs.Sink { context: &writer as *u8, emit: record }
+    if !line.emit_spans(&sink, x, y, bounds(clip), paint, spans) {
+        self.count = 0
+        return false
+    }
+    return true
+}
+
+up fn Batch.build_spans(self: *Batch, a: ?*Atlas, p: ?*runs.Paragraph, x: i32, y: i32, clip: Rect,
+    paint: runs.Paint, spans: []font.PaintSpan) -> bool {
+    self.count = 0
+    if a == null || !a.in_frame || p == null { return false }
+    var writer = Writer { batch: self, pages: a }
+    var sink = runs.Sink { context: &writer as *u8, emit: record }
+    if !p.emit_spans(&sink, x, y, bounds(clip), paint, spans) {
+        self.count = 0
+        return false
+    }
+    return true
+}
+
+up fn Batch.add_caret(self: *Batch, a: ?*Atlas, paint: runs.Paint, caret: Rect, clip: Rect) -> bool {
+    var writer = Writer { batch: self, pages: a }
+    var sink = runs.Sink { context: &writer as *u8, emit: record }
+    if a == null || !a.in_frame || !paint.emit_caret(&sink, bounds(caret), bounds(clip)) {
+        self.count = 0
+        return false
+    }
+    return true
+}
+
+up fn Batch.build_line(self: *Batch, a: *Atlas, line: *runs.GlyphLine, x: i32, y: i32, clip: Rect) -> bool {
+    let none: ?*font.PaintSpan = null
+    return self.build_line_spans(a, line, x, y, clip, runs.Paint {}, mem.view(none, 0))
+}
+
+up fn Batch.build(self: *Batch, a: *Atlas, p: *runs.Paragraph, x: i32, y: i32, clip: Rect) -> bool {
+    let none: ?*font.PaintSpan = null
+    return self.build_spans(a, p, x, y, clip, runs.Paint {}, mem.view(none, 0))
+}

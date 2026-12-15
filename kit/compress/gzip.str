@@ -1,0 +1,272 @@
+//! RFC 1952 gzip: an encoder and a validated decoder, of DEFLATE stored blocks or of any
+//! blocks (`kit.compress.deflate`), with the IEEE 802.3 CRC-32 (`std.hash.crc32_bytes`).
+
+use std.bin
+use std.hash
+use std.vec
+use kit.compress.deflate
+use std.mem
+use std.str as sutil
+test use std.testing
+
+up type GzipErr =
+    | InvalidHeader
+    | UnsupportedMethod
+    | InvalidBlock
+    | CrcMismatch
+    | SizeMismatch
+    | Truncated
+
+fn rd_u16_le(b: []u8, off: i64) -> u16 {
+    return (b[off] as u16) | ((b[off + 1] as u16) << 8)
+}
+
+fn rd_u32_le(b: []u8, off: i64) -> u32 {
+    let b0 = b[off] as u32
+    let b1 = (b[off + 1] as u32) << 8
+    let b2 = (b[off + 2] as u32) << 16
+    let b3 = (b[off + 3] as u32) << 24
+    return b0 | b1 | b2 | b3
+}
+
+/// Encode `data` as a valid RFC 1952 Gzip stream using RFC 1951 DEFLATE stored blocks.
+/// Handles empty inputs and payloads larger than 65,535 bytes cleanly.
+up fn wrap_stored(data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var w = bin.Writer.new(alloc, data.len + 32)
+    // RFC 1952 10-byte header: ID1=0x1f, ID2=0x8b, CM=8 (deflate), FLG=0, MTIME=0, XFL=0, OS=0x0b (NTFS)
+    w.write_u8(0x1f)
+    w.write_u8(0x8b)
+    w.write_u8(8)
+    w.write_u8(0)
+    w.write_u32_le(0)
+    w.write_u8(0)
+    w.write_u8(0x0b)
+
+    if data.len == 0 {
+        w.write_u8(0x01) // BFINAL=1, BTYPE=00
+        w.write_u16_le(0)
+        w.write_u16_le(0xffff)
+    } else {
+        var pos: i64 = 0
+        loop pos < data.len {
+            var chunk = data.len - pos
+            if chunk > 65535 {
+                chunk = 65535
+            }
+            let is_final = (pos + chunk) >= data.len
+            w.write_u8(if is_final { 1 } else { 0 })
+            let len16 = chunk as u16
+            let nlen16 = (~len16) & 0xffff
+            w.write_u16_le(len16)
+            w.write_u16_le(nlen16)
+            w.write_bytes(data[pos..(pos + chunk)])
+            pos += chunk
+        }
+    }
+
+    // RFC 1952 8-byte trailer: CRC32 (LE) + ISIZE (LE)
+    let crc = hash.crc32_bytes(data)
+    w.write_u32_le(crc)
+    w.write_u32_le((data.len as u32))
+    return w.buf
+}
+
+/// Convenience wrapper for Gzip-encoding a string.
+up fn wrap_str(s: str, alloc: mem.Allocator) -> vec.Vec[u8] {
+    return wrap_stored(s, alloc)
+}
+
+/// Where the DEFLATE data of the gzip member `gz` starts: after its magic, method, flags and
+/// the optional fields they name.
+fn member_start(gz: []u8) -> i64 ! GzipErr {
+    if gz.len < 18 {
+        return err(GzipErr.Truncated)
+    }
+    if gz[0] != 0x1f || gz[1] != 0x8b {
+        return err(GzipErr.InvalidHeader)
+    }
+    if gz[2] != 8 {
+        return err(GzipErr.UnsupportedMethod)
+    }
+    let flg = gz[3]
+    var pos: i64 = 10
+
+    // Optional FEXTRA (bit 2)
+    if (flg & 0x04) != 0 {
+        if pos + 2 > gz.len {
+            return err(GzipErr.Truncated)
+        }
+        let xlen = rd_u16_le(gz, pos) as i64
+        pos += 2 + xlen
+    }
+    // Optional FNAME (bit 3, NUL-terminated)
+    if (flg & 0x08) != 0 {
+        loop pos < gz.len && gz[pos] != 0 {
+            pos += 1
+        }
+        if pos >= gz.len {
+            return err(GzipErr.Truncated)
+        }
+        pos += 1
+    }
+    // Optional FCOMMENT (bit 4, NUL-terminated)
+    if (flg & 0x10) != 0 {
+        loop pos < gz.len && gz[pos] != 0 {
+            pos += 1
+        }
+        if pos >= gz.len {
+            return err(GzipErr.Truncated)
+        }
+        pos += 1
+    }
+    // Optional FHCRC (bit 1, 2 bytes)
+    if (flg & 0x02) != 0 {
+        pos += 2
+    }
+
+    if pos + 8 > gz.len {
+        return err(GzipErr.Truncated)
+    }
+    return ok(pos)
+}
+
+/// Decode and validate an RFC 1952 Gzip stream (stored DEFLATE blocks), verifying
+/// magic header, optional header fields, NLEN complement, CRC-32, and ISIZE.
+up fn unwrap_stored(gz: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! GzipErr {
+    var pos = try member_start(gz)
+
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    loop {
+        if pos + 5 > gz.len - 8 {
+            return err(GzipErr.Truncated)
+        }
+        let bhdr = gz[pos]
+        pos += 1
+        let bfinal = bhdr & 1
+        let btype = (bhdr >> 1) & 3
+        if btype != 0 {
+            return err(GzipErr.InvalidBlock)
+        }
+        let blen = rd_u16_le(gz, pos)
+        let bnlen = rd_u16_le(gz, pos + 2)
+        pos += 4
+        if ((blen ^ bnlen) & 0xffff) != 0xffff {
+            return err(GzipErr.InvalidBlock)
+        }
+        let clen = blen as i64
+        if pos + clen > gz.len - 8 {
+            return err(GzipErr.Truncated)
+        }
+        loop i in 0..clen {
+            out.push(gz[pos + i])
+        }
+        pos += clen
+        if bfinal != 0 {
+            break
+        }
+    }
+
+    if pos + 8 != gz.len {
+        return err(GzipErr.Truncated)
+    }
+    let expected_crc = rd_u32_le(gz, pos)
+    let expected_size = rd_u32_le(gz, pos + 4)
+    let actual_crc = hash.crc32_bytes(out.slice())
+    if actual_crc != expected_crc {
+        return err(GzipErr.CrcMismatch)
+    }
+    if (out.len as u32) != expected_size {
+        return err(GzipErr.SizeMismatch)
+    }
+    return ok(out)
+}
+
+/// Encode `data` as an RFC 1952 gzip stream, its DEFLATE data at `level`, 0 (stored) to 9
+/// (smallest) as in zlib (`kit.compress.deflate`).
+up fn compress(data: []u8, level: i64, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var w = bin.Writer.new(alloc, data.len / 2 + 32)
+    // ID1, ID2, CM = deflate, FLG = 0, MTIME = 0, XFL (2 smallest, 4 fastest), OS = NTFS.
+    w.write_u8(0x1f)
+    w.write_u8(0x8b)
+    w.write_u8(8)
+    w.write_u8(0)
+    w.write_u32_le(0)
+    w.write_u8(if level >= 9 { 2 } else if level == 1 { 4 } else { 0 })
+    w.write_u8(0x0b)
+    var body = deflate.deflate(data, level, alloc)
+    w.write_bytes(body.slice())
+    body.free()
+    w.write_u32_le(hash.crc32_bytes(data))
+    w.write_u32_le(data.len as u32)
+    return w.buf
+}
+
+/// Decode an RFC 1952 gzip member of any DEFLATE blocks, checking its CRC-32 and size.
+up fn decompress(gz: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! GzipErr {
+    let pos = try member_start(gz)
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    let used = deflate.inflate_into(gz[pos..gz.len], &out) catch |e| {
+        return err(if e == deflate.DeflateErr.Truncated { GzipErr.Truncated } else { GzipErr.InvalidBlock })
+    }
+    let at = pos + used
+    if at + 8 != gz.len {
+        return err(GzipErr.Truncated)
+    }
+    if hash.crc32_bytes(out.slice()) != rd_u32_le(gz, at) {
+        return err(GzipErr.CrcMismatch)
+    }
+    if (out.len as u32) != rd_u32_le(gz, at + 4) {
+        return err(GzipErr.SizeMismatch)
+    }
+    return ok(out)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "gzip" {
+    // 1. Standard string round-trip + RFC 1952 magic header check
+    let msg = "Hello, RFC 1952 Gzip from Strata!"
+    var gz = wrap_str(msg, &testing.alloc)
+    defer gz.free()
+    assert(gz.ptr[0] == 0x1f && gz.ptr[1] == 0x8b && gz.ptr[2] == 8)
+
+    var out = unwrap_stored(gz.slice(), &testing.alloc) catch { assert(false)
+    return }
+    defer out.free()
+    assert(sutil.eq(out.ptr[0..out.len], msg))
+
+    // 2. Empty payload round-trip
+    var gz_empty = wrap_str("", &testing.alloc)
+    defer gz_empty.free()
+    var out_empty = unwrap_stored(gz_empty.slice(), &testing.alloc) catch { assert(false)
+    return }
+    defer out_empty.free()
+    assert(out_empty.len == 0)
+
+    // 3. Multi-block >65,535-byte payload (70,000 bytes)
+    var big = vec.Vec.new[u8](&testing.alloc)
+    defer big.free()
+    loop i in 0..70000 {
+        big.push(((i * 31) & 0xff) as u8)
+    }
+    var gz_big = wrap_stored(big.slice(), &testing.alloc)
+    defer gz_big.free()
+    var out_big = unwrap_stored(gz_big.slice(), &testing.alloc) catch { assert(false)
+    return }
+    defer out_big.free()
+    assert(out_big.len == 70000)
+    assert(out_big.ptr[0] == big.ptr[0] && out_big.ptr[69999] == big.ptr[69999])
+
+    // 4. Corrupted payload must fail with CrcMismatch
+    gz.ptr[16] ^= 0xff
+    var crc_err = false
+    let _ = unwrap_stored(gz.slice(), &testing.alloc) catch |e| {
+        if e == GzipErr.CrcMismatch { crc_err = true }
+        vec.Vec.new[u8](&testing.alloc)
+    }
+    assert(crc_err)
+}

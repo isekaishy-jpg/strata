@@ -1,0 +1,186 @@
+//! Electronic step sequencer, Euclidean rhythm generator, and arpeggiator for `kit.music`
+//! (Phase 3). Zero dependency on audio devices or synthesizers.
+//!
+//! Features:
+//! - Polymetric lanes (each lane has its own step length 1..64)
+//! - Rests, accents, ties, slides (portamento), parameter locks (cutoff, pan), and
+//!   deterministic per-step probability (`kit.random.key`)
+//! - Bjorklund Euclidean rhythm generator (`euclidean_pattern`)
+//! - Arpeggiator (`Up`, `Down`, `UpDown`, `Order`, `Random`)
+//! - Compiles directly into a `score.Score` for playback, MIDI export, or stem rendering.
+
+use std.mem
+use kit.random.key as rkey
+use kit.random.stream as rstream
+use score
+
+up type Step = {
+    active: bool = false,
+    pitch: i64 = 60,
+    velocity: f64 = 0.78,
+    accent: bool = false,
+    tie: bool = false,
+    slide: bool = false,
+    gate: f64 = 0.75,            // fraction of step duration [0.1..1.0]
+    probability: f64 = 1.0,      // [0..1] deterministic trig probability
+    cutoff_lock: f64 = -1.0,     // >0 overrides filter cutoff on this step
+    pan_lock: f64 = 0.0,
+}
+
+up type SeqLane = {
+    track_idx: i64 = 0,
+    length: i64 = 16,            // polymetric length 1..64
+    step_ticks: i64 = 240,       // default 16th note (PPQ / 4)
+    steps: [64]Step = [Step {}; 64],
+}
+
+up fn SeqLane.init(track_idx: i64, length: i64, step_ticks: i64) -> SeqLane {
+    var l = length
+    if l < 1 { l = 1 }
+    if l > 64 { l = 64 }
+    return SeqLane { track_idx: track_idx, length: l, step_ticks: step_ticks }
+}
+
+/// Bjorklund / Bresenham Euclidean rhythm generator: distributes `pulses` hits as evenly
+/// as possible across `steps` slots, rotated by `rotation`. Writes bools into `out[0..steps]`.
+up fn euclidean_pattern(pulses: i64, steps: i64, rotation: i64, out: *bool) {
+    if steps <= 0 { return }
+    var p = pulses
+    if p < 0 { p = 0 }
+    if p > steps { p = steps }
+    var rot = rotation % steps
+    if rot < 0 { rot += steps }
+    loop i in 0..steps {
+        let hit = ((i * p) % steps) < p
+        let dst = (i + rot) % steps
+        out[dst] = hit
+    }
+}
+
+/// Fill a lane with a Euclidean rhythm on a fixed pitch.
+up fn SeqLane.fill_euclidean(self: *SeqLane, pulses: i64, rotation: i64, pitch: i64, vel: f64, accent_every: i64) {
+    var pat: [64]bool = [false; 64]
+    euclidean_pattern(pulses, self.length, rotation, &pat[0])
+    var hit_num: i64 = 0
+    loop i in 0..self.length {
+        if pat[i] {
+            let acc = (accent_every > 0) && ((hit_num % accent_every) == 0)
+            self.steps[i] = Step {
+                active: true,
+                pitch: pitch,
+                velocity: if acc { vel * 1.18 } else { vel },
+                accent: acc,
+                gate: 0.65,
+            }
+            hit_num += 1
+        } else {
+            self.steps[i] = Step { active: false }
+        }
+    }
+}
+
+/// Emit `total_ticks` of this lane into `sc` starting at `start_tick` with deterministic `seed`.
+up fn SeqLane.emit_to_score(self: *SeqLane, sc: *score.Score, start_tick: i64, total_ticks: i64, seed: u64) {
+    if self.length <= 0 || self.step_ticks <= 0 || total_ticks <= 0 { return }
+    let base_key = rkey.Key.derive(rkey.Key.derive_name(rkey.Key.from_seed(seed), "seq_lane"), self.track_idx as u64)
+    let num_steps = total_ticks / self.step_ticks
+    var s: i64 = 0
+    loop s < num_steps {
+        let idx = s % self.length
+        let st = self.steps[idx]
+        if st.active {
+            var strm = rstream.Stream.at(base_key, s as u64)
+            let pass = (st.probability >= 0.999) || strm.chance_f64(st.probability)
+            if pass {
+                // Extend duration across any consecutive tied steps
+                var dur = ((self.step_ticks as f64) * st.gate) as i64
+                if st.tie || st.slide {
+                    dur = self.step_ticks
+                    var t_s = s + 1
+                    loop t_s < num_steps && self.steps[t_s % self.length].tie {
+                        dur += self.step_ticks
+                        t_s += 1
+                    }
+                    if st.slide { dur += self.step_ticks / 4 }
+                }
+                if dur < 10 { dur = 10 }
+                var v = st.velocity
+                if st.accent { v *= 1.15 }
+                if v > 1.0 { v = 1.0 }
+                sc.add_note(score.NoteEvent {
+                    track: self.track_idx,
+                    start_tick: start_tick + s * self.step_ticks,
+                    dur_tick: dur,
+                    pitch: st.pitch,
+                    velocity: v,
+                    pan: st.pan_lock,
+                    cutoff_override: st.cutoff_lock,
+                    slide: st.slide,
+                })
+            }
+        }
+        s += 1
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Arpeggiator
+
+up type ArpMode = | Up | Down | UpDown | Order | Random
+
+/// Emit an arpeggio over `chord[0..chord_len]` into `sc` spanning `octaves` (1..3).
+up fn emit_arp(sc: *score.Score, track: i64, chord: []i64, start_tick: i64, total_ticks: i64, step_ticks: i64, octaves: i64, mode: ArpMode, vel: f64, gate: f64, seed: u64) {
+    if chord.len <= 0 || step_ticks <= 0 || total_ticks <= 0 { return }
+    var octs = octaves
+    if octs < 1 { octs = 1 }
+    if octs > 3 { octs = 3 }
+
+    var pool: [32]i64 = [0; 32]
+    var plen: i64 = 0
+    loop o in 0..octs {
+        loop i in 0..chord.len {
+            if plen < 32 {
+                pool[plen] = chord[i] + o * 12
+                plen += 1
+            }
+        }
+    }
+    if plen == 0 { return }
+
+    let base_key = rkey.Key.derive(rkey.Key.derive_name(rkey.Key.from_seed(seed), "arp"), track as u64)
+    let count = total_ticks / step_ticks
+    var dur = ((step_ticks as f64) * gate) as i64
+    if dur < 10 { dur = 10 }
+
+    loop s in 0..count {
+        var idx: i64 = 0
+        if mode == ArpMode.Up || mode == ArpMode.Order {
+            idx = s % plen
+        } else if mode == ArpMode.Down {
+            idx = (plen - 1) - (s % plen)
+        } else if mode == ArpMode.UpDown {
+            if plen == 1 {
+                idx = 0
+            } else {
+                let period = (plen - 1) * 2
+                let p = s % period
+                idx = if p < plen { p } else { period - p }
+            }
+        } else {
+            var strm = rstream.Stream.at(base_key, s as u64)
+            idx = strm.below(plen as u64) as i64
+        }
+        let accent = if (s % 4) == 0 { 1.08 } else { 0.94 }
+        var v = vel * accent
+        if v > 1.0 { v = 1.0 }
+        let pan = -0.25 + 0.5 * (((s % 4) as f64) / 3.0)
+        sc.add_note(score.NoteEvent {
+            track: track,
+            start_tick: start_tick + s * step_ticks,
+            dur_tick: dur,
+            pitch: pool[idx],
+            velocity: v,
+            pan: pan,
+        })
+    }
+}

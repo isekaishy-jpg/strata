@@ -1,0 +1,640 @@
+//! Production Mixing Console & Routing Engine for `kit.music` (Audio 3 — MIXER.md).
+//!
+//! Independent of notes, instruments, UI, and game entities.
+//! - 16 input strips, 4 subgroups, 4 stereo aux returns (Short Room, Hall Reverb, Tempo Delay,
+//!   Parallel Saturation), Master bus, and separate Monitor Tap (dim/mono/PFL never affect print).
+//! - Per-strip: input trim (dB), polarity invert, 3-band EQ, drive, external-keyed sidechain
+//!   compressor (supports silent inaudible key triggers!), 4 aux sends (pre/post-fader), smooth
+//!   fader (dB with true silent floor at <= -96 dB), mute, solo-in-place, pan, width, and live
+//!   peak / RMS / gain-reduction metering.
+//! - Off-callback routing compiler with cycle detection (`MixErr.CycleDetected`).
+//! - Reusable `AutoLane` (stepped, linear, smooth segments) and `MixSnapshot` crossfading.
+//! - Sample-aligned additive pre-master stem export (`< 1e-5` float residual vs pre-master).
+
+use std.mem
+use std.math as m
+use std.vec
+use kit.synth.core as sc
+use kit.synth.fx as sfx
+use kit.synth.engines as seng
+use score
+
+up let MAX_STRIPS: i64 = 16
+up let MAX_GROUPS: i64 = 4
+up let MAX_RETURNS: i64 = 4
+
+up type MixErr = | InvalidStrip | InvalidRoute | CycleDetected
+
+// -----------------------------------------------------------------------------
+// Reusable Automation Lanes & Mix Snapshots
+
+up type CurveKind = | Step | Linear | Smooth
+
+up type AutoPoint = {
+    frame: i64 = 0,
+    value: f64 = 0.0,
+    curve: CurveKind = CurveKind.Linear,
+}
+
+up type AutoLane = {
+    points: [32]AutoPoint = [AutoPoint {}; 32],
+    count: i64 = 0,
+}
+
+up fn AutoLane.add(self: *AutoLane, frame: i64, value: f64, curve: CurveKind) {
+    if self.count >= 32 { return }
+    self.points[self.count] = AutoPoint { frame: frame, value: value, curve: curve }
+    self.count += 1
+}
+
+up fn AutoLane.eval(self: *AutoLane, frame: i64) -> f64 {
+    if self.count == 0 { return 0.0 }
+    if frame <= self.points[0].frame { return self.points[0].value }
+    if frame >= self.points[self.count - 1].frame { return self.points[self.count - 1].value }
+    loop i in 0..(self.count - 1) {
+        let a = self.points[i]
+        let b = self.points[i + 1]
+        if frame >= a.frame && frame <= b.frame {
+            if a.curve == CurveKind.Step || b.frame <= a.frame { return a.value }
+            let t = ((frame - a.frame) as f64) / ((b.frame - a.frame) as f64)
+            let u = if a.curve == CurveKind.Smooth { sc.smoothstep(t) } else { t }
+            return sc.lerp(a.value, b.value, u)
+        }
+    }
+    return self.points[self.count - 1].value
+}
+
+up type StripConfig = {
+    id: i64 = 0,
+    name: str = "Strip",
+    active: bool = false,
+    group_idx: i64 = -1,          // -1 = direct to Master, 0..3 = subgroup
+    trim_db: f64 = 0.0,
+    polarity_invert: bool = false,
+    fader_db: f64 = 0.0,          // <= -96.0 dB => true 0.0 silent floor
+    pan: f64 = 0.0,
+    width: f64 = 1.0,
+    mute: bool = false,
+    solo: bool = false,
+    solo_safe: bool = false,
+    silent_key_only: bool = false, // feeds sidechain detectors only, zero audible master bleed!
+    // Inserts
+    hpf_hz: f64 = 0.0,            // >0 enables strip pre-drive high-pass (e.g. 105 Hz on mid-bass)
+    post_lpf_hz: f64 = 0.0,       // >0 enables post-distortion low-pass (tames harsh diode fizz!)
+    post_lpf_q: f64 = 0.85,
+    eq_low_db: f64 = 0.0,
+    eq_mid_hz: f64 = 1000.0,
+    eq_mid_db: f64 = 0.0,
+    eq_hi_db: f64 = 0.0,
+    drive: f64 = 0.0,
+    diode_drive: f64 = 0.0,       // >0 enables asymmetric diode clipper (cyberpunk crunch!)
+    crush_bits: f64 = 16.0,       // bit depth (e.g. 6..10 for digital grit)
+    crush_div: i64 = 1,           // sample-rate reduction divisor (1..16)
+    crush_mix: f64 = 0.0,         // wet mix for bit-crusher [0..1]
+    // Continuous per-strip automation lanes (active when count > 0)
+    lpf_lane: AutoLane = AutoLane {},
+    drive_lane: AutoLane = AutoLane {},
+    send_lane: AutoLane = AutoLane {}, // automates send_lvl[1] (hall) or send_lvl[2] (delay)
+    send_lane_target: i64 = 2,
+    // External-keyed Compressor
+    comp_enabled: bool = false,
+    comp_threshold_db: f64 = -18.0,
+    comp_ratio: f64 = 4.0,
+    comp_attack_s: f64 = 0.004,
+    comp_release_s: f64 = 0.130,
+    comp_makeup_db: f64 = 0.0,
+    sidechain_strip: i64 = -1,    // -1 = self-key, 0..15 = external strip detector!
+    // 4 Aux sends (0=ShortRoom, 1=Hall, 2=TempoDelay, 3=ParallelDrive)
+    send_lvl: [4]f64 = [0.0; 4],
+    send_pre: [4]bool = [false; 4],
+}
+
+up type StripMeter = {
+    peak_l: f64 = 0.0,
+    peak_r: f64 = 0.0,
+    rms_l: f64 = 0.0,
+    rms_r: f64 = 0.0,
+    gr_db: f64 = 0.0, // current compressor gain reduction in dB (<= 0.0)
+}
+
+type StripRuntime = {
+    eq: sfx.StereoEq = sfx.StereoEq {},
+    hpf_l: sc.Svf = sc.Svf {},
+    hpf_r: sc.Svf = sc.Svf {},
+    lpf_l: sc.Svf = sc.Svf {},
+    lpf_r: sc.Svf = sc.Svf {},
+    crusher: sfx.BitCrusher = sfx.BitCrusher {},
+    comp: sfx.Compressor = sfx.Compressor {},
+    fader_lin: f64 = 1.0,
+    meter: StripMeter = StripMeter {},
+    det_level: f64 = 0.0, // instantaneous post-trim / pre-fader detector amplitude
+}
+
+up type GroupConfig = {
+    name: str = "Group",
+    parent_group: i64 = -1, // -1 = Master, 0..3 = nested group (cycle-checked!)
+    fader_db: f64 = 0.0,
+    mute: bool = false,
+    solo: bool = false,
+    drive: f64 = 0.0,
+    comp_enabled: bool = false,
+    comp_threshold_db: f64 = -14.0,
+    comp_ratio: f64 = 2.5,
+}
+
+up type MonitorConfig = {
+    gain_db: f64 = 0.0,
+    dim: bool = false,      // -18 dB monitor dim (never affects recorded master!)
+    mono_fold: bool = false,
+    pfl_strip: i64 = -1,    // >=0 auditions that strip pre-fader on monitor bus only
+}
+
+// -----------------------------------------------------------------------------
+// Mix Snapshots
+
+up type MixSnapshot = {
+    name: str = "Default",
+    strip_fader_db: [16]f64 = [0.0; 16],
+    group_fader_db: [4]f64 = [0.0; 4],
+    return_gain: [4]f64 = [1.0, 1.0, 1.0, 0.0],
+}
+
+// -----------------------------------------------------------------------------
+// Production Mixer
+
+up fn db_to_fader(db: f64) -> f64 {
+    if db <= -96.0 { return 0.0 }
+    return sc.db_to_lin(db)
+}
+
+up type Mixer = {
+    sr: i64 = 48000,
+    strips: [16]StripConfig = [StripConfig {}; 16],
+    rt: [16]StripRuntime = [StripRuntime {}; 16],
+    groups: [4]GroupConfig = [GroupConfig {}; 4],
+    group_comp: [4]sfx.Compressor = [sfx.Compressor {}; 4],
+    group_meter: [4]StripMeter = [StripMeter {}; 4],
+    // 4 shared stereo returns: 0=ShortRoom, 1=Hall, 2=TempoDelay, 3=ParallelDrive
+    ret_room: sfx.StereoReverb,
+    ret_hall: sfx.StereoReverb,
+    ret_delay: sfx.StereoDelay,
+    ret_hpf_l: sc.Svf = sc.Svf {},
+    ret_hpf_r: sc.Svf = sc.Svf {},
+    ret_gain: [4]f64 = [1.0, 1.0, 1.0, 0.35],
+    ret_solo_safe: [4]bool = [true, true, true, true],
+    // Master bus & separate Monitor bus
+    master_fader_db: f64 = 0.0,
+    master_limiter_on: bool = true,
+    master_limiter: sfx.SafetyLimiter = sfx.SafetyLimiter {},
+    master_dc_l: sc.DcBlocker = sc.DcBlocker {},
+    master_dc_r: sc.DcBlocker = sc.DcBlocker {},
+    master_meter: StripMeter = StripMeter {},
+    monitor: MonitorConfig = MonitorConfig {},
+    frame_cursor: i64 = 0,
+    // Compiled deterministic processing order (sidechain sources before dependents!)
+    strip_order: [16]i64 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    group_order: [4]i64 = [0, 1, 2, 3],
+    // Isolation masks for sample-aligned additive stem export (-1 = include all)
+    stem_strip_mask: i64 = -1,
+    stem_include_returns: bool = true,
+    stem_only_returns: bool = false,
+    alloc: mem.Allocator,
+}
+
+up fn Mixer.init(alloc: mem.Allocator, sr: i64) -> Mixer {
+    var rm = sfx.StereoReverb.init(alloc, sr)
+    rm.decay = 0.52; rm.damp = 0.45; rm.mix = 1.0; rm.wet_only = true; rm.width = 0.85
+    var hl = sfx.StereoReverb.init(alloc, sr)
+    hl.decay = 0.84; hl.damp = 0.34; hl.mix = 1.0; hl.wet_only = true; hl.width = 1.05
+    var dl = sfx.StereoDelay.init(alloc, sr, 2.0)
+    dl.time_l_s = 0.30; dl.time_r_s = 0.45; dl.feedback = 0.38; dl.damp = 0.42; dl.mix = 1.0; dl.wet_only = true; dl.ping_pong = true
+
+    var mx = Mixer {
+        sr: sr,
+        ret_room: rm,
+        ret_hall: hl,
+        ret_delay: dl,
+        alloc: alloc,
+    }
+    loop i in 0..MAX_STRIPS { mx.strips[i].id = i }
+    mx.groups[0].name = "Drums"
+    mx.groups[1].name = "Bass"
+    mx.groups[2].name = "Harmony"
+    mx.groups[3].name = "Lead"
+    return mx
+}
+
+up fn Mixer.free(self: *Mixer) {
+    self.ret_room.free()
+    self.ret_hall.free()
+    self.ret_delay.free()
+}
+
+up fn Mixer.clear_state(self: *Mixer) {
+    self.ret_room.clear()
+    self.ret_hall.clear()
+    self.ret_delay.clear()
+    self.ret_hpf_l.reset()
+    self.ret_hpf_r.reset()
+    self.master_limiter.gain = 1.0
+    self.master_dc_l = sc.DcBlocker {}
+    self.master_dc_r = sc.DcBlocker {}
+    self.frame_cursor = 0
+    loop i in 0..MAX_STRIPS {
+        self.rt[i].hpf_l.reset()
+        self.rt[i].hpf_r.reset()
+        self.rt[i].lpf_l.reset()
+        self.rt[i].lpf_r.reset()
+        self.rt[i].crusher.reset()
+        self.rt[i].comp.env = 0.0
+        self.rt[i].det_level = 0.0
+        self.rt[i].meter = StripMeter {}
+    }
+    loop g in 0..MAX_GROUPS {
+        self.group_comp[g].env = 0.0
+        self.group_meter[g] = StripMeter {}
+    }
+}
+
+/// Compile routing off-callback: validates group/sidechain IDs, detects cycles across
+/// both nested groups and sidechain detectors, configures strip EQs/compressors, and
+/// computes topological strip/group evaluation order.
+up fn Mixer.compile_routing(self: *Mixer) -> void ! MixErr {
+    // 1. Validate group hierarchy and detect group cycles
+    var g_indeg: [4]i64 = [0; 4]
+    loop g in 0..MAX_GROUPS {
+        let p = self.groups[g].parent_group
+        if p < -1 || p >= MAX_GROUPS { return err(MixErr.InvalidRoute) }
+        if p == g { return err(MixErr.CycleDetected) }
+        if p >= 0 { g_indeg[p] += 1 }
+    }
+    // Topological order: children BEFORE parents so child sums feed parent!
+    var g_done: [4]bool = [false; 4]
+    var g_out: i64 = 0
+    loop pass in 0..MAX_GROUPS {
+        loop g in 0..MAX_GROUPS {
+            if !g_done[g] && g_indeg[g] == 0 {
+                g_done[g] = true
+                self.group_order[g_out] = g
+                g_out += 1
+                let p = self.groups[g].parent_group
+                if p >= 0 { g_indeg[p] -= 1 }
+            }
+        }
+    }
+    if g_out != MAX_GROUPS { return err(MixErr.CycleDetected) }
+
+    // 2. Validate strip routes & sidechain DAG (detect sidechain cycles!)
+    var s_indeg: [16]i64 = [0; 16]
+    loop s in 0..MAX_STRIPS {
+        let cfg = self.strips[s]
+        if cfg.group_idx < -1 || cfg.group_idx >= MAX_GROUPS { return err(MixErr.InvalidRoute) }
+        if cfg.sidechain_strip < -1 || cfg.sidechain_strip >= MAX_STRIPS { return err(MixErr.InvalidRoute) }
+        if cfg.sidechain_strip == s { return err(MixErr.CycleDetected) }
+        if cfg.sidechain_strip >= 0 { s_indeg[s] += 1 }
+    }
+    var s_done: [16]bool = [false; 16]
+    var s_out: i64 = 0
+    loop pass in 0..MAX_STRIPS {
+        loop s in 0..MAX_STRIPS {
+            if !s_done[s] && s_indeg[s] == 0 {
+                s_done[s] = true
+                self.strip_order[s_out] = s
+                s_out += 1
+                loop dep in 0..MAX_STRIPS {
+                    if self.strips[dep].sidechain_strip == s { s_indeg[dep] -= 1 }
+                }
+            }
+        }
+    }
+    if s_out != MAX_STRIPS { return err(MixErr.CycleDetected) }
+
+    // 3. Configure per-strip EQ, compressor, and smooth fader initial gain
+    let sr_f = self.sr as f64
+    loop s in 0..MAX_STRIPS {
+        let cfg = self.strips[s]
+        self.rt[s].eq.configure(sr_f, 110.0, cfg.eq_low_db, cfg.eq_mid_hz, 1.1, cfg.eq_mid_db, 6500.0, cfg.eq_hi_db)
+        self.rt[s].comp.enabled = cfg.comp_enabled
+        self.rt[s].comp.threshold_db = cfg.comp_threshold_db
+        self.rt[s].comp.ratio = cfg.comp_ratio
+        self.rt[s].comp.attack_s = cfg.comp_attack_s
+        self.rt[s].comp.release_s = cfg.comp_release_s
+        self.rt[s].comp.makeup_db = cfg.comp_makeup_db
+        self.rt[s].fader_lin = db_to_fader(cfg.fader_db)
+    }
+    loop g in 0..MAX_GROUPS {
+        self.group_comp[g].enabled = self.groups[g].comp_enabled
+        self.group_comp[g].threshold_db = self.groups[g].comp_threshold_db
+        self.group_comp[g].ratio = self.groups[g].comp_ratio
+    }
+    return ok()
+}
+
+/// Process one stereo sample across all 16 input strips (`inputs[0..16]`), groups, returns,
+/// and master bus. Writes the recorded master sample to `out_master` and the independent
+/// monitor audition sample to `out_monitor` (optional). Zero heap allocations!
+up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Stereo, out_monitor: ?*sc.Stereo) {
+    let sr_f = self.sr as f64
+    let fader_smooth = 1.0 - m.exp(-1.0 / (0.008 * sr_f))
+
+    // Check if any strip is soloed (solo-in-place)
+    var any_solo = false
+    loop s in 0..MAX_STRIPS {
+        if self.strips[s].active && self.strips[s].solo { any_solo = true; break }
+    }
+
+    var grp_bus: [4]sc.Stereo = [sc.Stereo {}; 4]
+    var ret_in: [4]sc.Stereo = [sc.Stereo {}; 4]
+    var master_dry = sc.Stereo {}
+    var pfl_sig = sc.Stereo {}
+
+    // 1. Process strips in topological order (sidechain detectors BEFORE dependents!)
+    loop oi in 0..MAX_STRIPS {
+        let s = self.strip_order[oi]
+        let cfg = self.strips[s]
+        if !cfg.active { continue }
+        let rt = &self.rt[s]
+
+        // Trim + polarity
+        let trim = sc.db_to_lin(cfg.trim_db) * (if cfg.polarity_invert { -1.0 } else { 1.0 })
+        var sig = sc.Stereo { l: inputs[s].l * trim, r: inputs[s].r * trim }
+
+        // Optional HPF (e.g. 105 Hz on RelayTeeth so sub stays uncluttered)
+        if cfg.hpf_hz > 15.0 {
+            sig.l = rt.hpf_l.process(sig.l, cfg.hpf_hz, 0.707, sr_f, sc.FilterMode.Highpass)
+            sig.r = rt.hpf_r.process(sig.r, cfg.hpf_hz, 0.707, sr_f, sc.FilterMode.Highpass)
+        }
+        // Strip EQ, Saturation, Asymmetric Diode Clipper, BitCrusher & Post-Distortion Tone LPF!
+        sig = rt.eq.process(sig)
+        if cfg.drive > 0.001 { sig = sfx.saturate(sig, cfg.drive) }
+        let d_drv = if cfg.drive_lane.count > 0 { cfg.drive_lane.eval(self.frame_cursor) } else { cfg.diode_drive }
+        if d_drv > 0.001 { sig = sfx.diode_clip(sig, d_drv) }
+        if cfg.crush_mix > 0.001 { sig = rt.crusher.process(sig, cfg.crush_bits, cfg.crush_div, cfg.crush_mix) }
+        let p_lpf = if cfg.lpf_lane.count > 0 { cfg.lpf_lane.eval(self.frame_cursor) } else { cfg.post_lpf_hz }
+        if p_lpf > 25.0 {
+            sig.l = rt.lpf_l.process(sig.l, p_lpf, cfg.post_lpf_q, sr_f, sc.FilterMode.Lowpass)
+            sig.r = rt.lpf_r.process(sig.r, p_lpf, cfg.post_lpf_q, sr_f, sc.FilterMode.Lowpass)
+        }
+
+        // Capture detector level BEFORE mute/fader so silent triggers & soloed bass work!
+        rt.det_level = m.max_f64(m.abs_f64(sig.l), m.abs_f64(sig.r))
+
+        // External-keyed or self-keyed Compressor
+        if cfg.comp_enabled {
+            let det = if cfg.sidechain_strip >= 0 { self.rt[cfg.sidechain_strip].det_level } else { -1.0 }
+            let pre_pk = m.max_f64(m.abs_f64(sig.l), m.abs_f64(sig.r))
+            sig = rt.comp.process(sig, det, sr_f)
+            let post_pk = m.max_f64(m.abs_f64(sig.l), m.abs_f64(sig.r))
+            rt.meter.gr_db = if pre_pk > 1.0e-7 { sc.lin_to_db(post_pk / pre_pk) } else { 0.0 }
+        } else {
+            rt.meter.gr_db = 0.0
+        }
+
+        // Capture PFL monitor tap (pre-fader, pre-mute)
+        if self.monitor.pfl_strip == s { pfl_sig = sig }
+
+        // Stem isolation mask (keeps sidechains & detectors 100% active while muting audible contribution!)
+        let audible_in_stem = !self.stem_only_returns && ((self.stem_strip_mask < 0) || ((self.stem_strip_mask & (1 << s)) != 0))
+        let muted = cfg.mute || cfg.silent_key_only || (any_solo && !cfg.solo && !cfg.solo_safe)
+
+        // Pre-fader aux sends (active even when fader is at -inf, suppressed only if silent_key_only or muted)
+        if !cfg.silent_key_only && !cfg.mute {
+            loop r in 0..MAX_RETURNS {
+                if cfg.send_pre[r] && cfg.send_lvl[r] > 1.0e-5 {
+                    ret_in[r].l += sig.l * cfg.send_lvl[r]
+                    ret_in[r].r += sig.r * cfg.send_lvl[r]
+                }
+            }
+        }
+
+        // Smooth fader + width + balance/pan
+        let target_f = db_to_fader(cfg.fader_db)
+        rt.fader_lin += (target_f - rt.fader_lin) * fader_smooth
+        if target_f == 0.0 && rt.fader_lin < 1.0e-6 { rt.fader_lin = 0.0 }
+        var post = sc.Stereo { l: sig.l * rt.fader_lin, r: sig.r * rt.fader_lin }
+        if m.abs_f64(cfg.width - 1.0) > 0.001 { post = sfx.stereo_widen(post, cfg.width) }
+        if m.abs_f64(cfg.pan) > 0.001 {
+            let pg = sc.pan_gains(cfg.pan)
+            post.l *= pg.l * 1.41421356
+            post.r *= pg.r * 1.41421356
+        }
+
+        // Update live strip meters (peak hold with gentle decay + RMS)
+        let al = m.abs_f64(post.l)
+        let ar = m.abs_f64(post.r)
+        rt.meter.peak_l = m.max_f64(al, rt.meter.peak_l * 0.9995)
+        rt.meter.peak_r = m.max_f64(ar, rt.meter.peak_r * 0.9995)
+        rt.meter.rms_l = rt.meter.rms_l * 0.995 + (post.l * post.l) * 0.005
+        rt.meter.rms_r = rt.meter.rms_r * 0.995 + (post.r * post.r) * 0.005
+
+        if !muted {
+            // Post-fader aux sends (with optional continuous automation lane!)
+            loop r in 0..MAX_RETURNS {
+                if !cfg.send_pre[r] {
+                    let slvl = if cfg.send_lane.count > 0 && r == cfg.send_lane_target {
+                        cfg.send_lane.eval(self.frame_cursor)
+                    } else {
+                        cfg.send_lvl[r]
+                    }
+                    if slvl > 1.0e-5 {
+                        ret_in[r].l += post.l * slvl
+                        ret_in[r].r += post.r * slvl
+                    }
+                }
+            }
+            if audible_in_stem {
+                if cfg.group_idx >= 0 {
+                    grp_bus[cfg.group_idx].l += post.l
+                    grp_bus[cfg.group_idx].r += post.r
+                } else {
+                    master_dry.l += post.l
+                    master_dry.r += post.r
+                }
+            }
+        }
+    }
+
+    // 2. Process subgroups in topological order
+    loop oi in 0..MAX_GROUPS {
+        let g = self.group_order[oi]
+        let gcfg = self.groups[g]
+        if gcfg.mute { continue }
+        var gs = grp_bus[g]
+        if gcfg.drive > 0.001 { gs = sfx.saturate(gs, gcfg.drive) }
+        if gcfg.comp_enabled { gs = self.group_comp[g].process(gs, -1.0, sr_f) }
+        let gf = db_to_fader(gcfg.fader_db)
+        gs.l *= gf; gs.r *= gf
+        self.group_meter[g].peak_l = m.max_f64(m.abs_f64(gs.l), self.group_meter[g].peak_l * 0.9995)
+        self.group_meter[g].peak_r = m.max_f64(m.abs_f64(gs.r), self.group_meter[g].peak_r * 0.9995)
+        if gcfg.parent_group >= 0 {
+            grp_bus[gcfg.parent_group].l += gs.l
+            grp_bus[gcfg.parent_group].r += gs.r
+        } else {
+            master_dry.l += gs.l
+            master_dry.r += gs.r
+        }
+    }
+
+    // 3. Process 4 shared 100%-wet stereo returns (with 120 Hz HPF on reverb returns to keep low end clean!)
+    var wet = sc.Stereo {}
+    let r0 = self.ret_room.process(ret_in[0])
+    let r1_raw = self.ret_hall.process(ret_in[1])
+    let r1 = sc.Stereo {
+        l: self.ret_hpf_l.process(r1_raw.l, 120.0, 0.707, sr_f, sc.FilterMode.Highpass),
+        r: self.ret_hpf_r.process(r1_raw.r, 120.0, 0.707, sr_f, sc.FilterMode.Highpass),
+    }
+    let r2 = self.ret_delay.process(ret_in[2])
+    let r3 = sfx.saturate(ret_in[3], 2.5)
+    if self.stem_include_returns {
+        wet.l = r0.l * self.ret_gain[0] + r1.l * self.ret_gain[1] + r2.l * self.ret_gain[2] + r3.l * self.ret_gain[3]
+        wet.r = r0.r * self.ret_gain[0] + r1.r * self.ret_gain[1] + r2.r * self.ret_gain[2] + r3.r * self.ret_gain[3]
+    }
+
+    // 4. Master sum + optional nonlinear safety limiter (kept separate from pre-master additive stems!)
+    let mf = db_to_fader(self.master_fader_db)
+    var m_out = sc.Stereo { l: (master_dry.l + wet.l) * mf, r: (master_dry.r + wet.r) * mf }
+    if self.master_limiter_on {
+        m_out.l = self.master_dc_l.process(m_out.l)
+        m_out.r = self.master_dc_r.process(m_out.r)
+        m_out = self.master_limiter.process(m_out, sr_f)
+    }
+    self.master_meter.peak_l = m.max_f64(m.abs_f64(m_out.l), self.master_meter.peak_l * 0.9995)
+    self.master_meter.peak_r = m.max_f64(m.abs_f64(m_out.r), self.master_meter.peak_r * 0.9995)
+    out_master.* = m_out
+
+    // 5. Independent Monitor Tap (never alters `out_master`!)
+    if out_monitor != null {
+        var mon = if self.monitor.pfl_strip >= 0 { pfl_sig } else { m_out }
+        let mg = sc.db_to_lin(self.monitor.gain_db) * (if self.monitor.dim { sc.db_to_lin(-18.0) } else { 1.0 })
+        mon.l *= mg; mon.r *= mg
+        if self.monitor.mono_fold {
+            let mid = 0.5 * (mon.l + mon.r)
+            mon.l = mid; mon.r = mid
+        }
+        out_monitor.* = mon
+    }
+    self.frame_cursor += 1
+}
+
+// -----------------------------------------------------------------------------
+// Score-to-Mixer Bridge (each track renders to its own isolated PolySynth strip!)
+
+type MixSchedEv = {
+    frame: i64 = 0,
+    is_on: bool = true,
+    note_id: i64 = 0,
+    track: i64 = 0,
+    pitch: i64 = 60,
+    vel: f64 = 0.8,
+    pan: f64 = 0.0,
+    cutoff_override: f64 = -1.0,
+    slide: bool = false,
+}
+
+fn sort_mix_evs(evs: *vec.Vec[MixSchedEv]) {
+    let n = evs.len
+    if n <= 1 { return }
+    var gap = n / 2
+    loop gap > 0 {
+        loop i in gap..n {
+            let tmp = evs.ptr[i]
+            var j = i
+            loop j >= gap {
+                let prev = evs.ptr[j - gap]
+                let less = (tmp.frame < prev.frame) || (tmp.frame == prev.frame && !tmp.is_on && prev.is_on)
+                if !less { break }
+                evs.ptr[j] = prev
+                j -= gap
+            }
+            evs.ptr[j] = tmp
+        }
+        gap /= 2
+    }
+}
+
+/// Render a multi-track `score.Score` through a configured `Mixer` where each track `0..15`
+/// drives its own isolated `PolySynth` into `Mixer` strip `t`.
+/// Enables real per-strip EQ, drive, external kick-to-bass sidechain ducking, shared wet
+/// returns, and exact additive pre-master stems!
+up fn render_score_mixed(
+    alloc: mem.Allocator,
+    sc_in: *score.Score,
+    mx: *Mixer,
+    tail_seconds: f64,
+    out_frames: *i64,
+) -> *f32 {
+    let sr = mx.sr
+    let total_ticks = sc_in.total_ticks()
+    let end_sec = sc_in.tick_to_seconds(total_ticks) + tail_seconds
+    var total_f = (end_sec * (sr as f64) + 0.5) as i64
+    if total_f < sr { total_f = sr }
+    out_frames.* = total_f
+
+    let ntracks = if sc_in.tracks.len < MAX_STRIPS { sc_in.tracks.len } else { MAX_STRIPS }
+    let synths = mem.alloc_array[seng.PolySynth](alloc, MAX_STRIPS)
+    loop t in 0..MAX_STRIPS {
+        synths[t] = seng.PolySynth.init(alloc, sr, if t < ntracks { 16 } else { 1 })
+        synths[t].fx_enabled = false
+        if t < ntracks { mx.strips[t].active = true }
+    }
+    defer {
+        loop t in 0..MAX_STRIPS { synths[t].free() }
+        mem.free_array[seng.PolySynth](alloc, synths, MAX_STRIPS)
+    }
+
+    mx.compile_routing() catch {}
+    mx.clear_state()
+
+    var evs = vec.Vec.new[MixSchedEv](alloc)
+    defer evs.free()
+    loop i in 0..sc_in.notes.len {
+        let n = sc_in.notes.ptr[i]
+        if n.track < 0 || n.track >= ntracks { continue }
+        let tr = sc_in.tracks.ptr[n.track]
+        if tr.muted { continue }
+        let f_on = sc_in.tick_to_frame(n.start_tick, sr)
+        let f_off = sc_in.tick_to_frame(n.start_tick + n.dur_tick, sr)
+        let nid = i + 1
+        evs.push(MixSchedEv {
+            frame: f_on, is_on: true, note_id: nid, track: n.track,
+            pitch: n.pitch, vel: n.velocity * tr.gain, pan: sc.clamp(n.pan + tr.pan, -1.0, 1.0),
+            cutoff_override: n.cutoff_override, slide: n.slide,
+        })
+        evs.push(MixSchedEv { frame: f_off, is_on: false, note_id: nid, track: n.track, pitch: n.pitch })
+    }
+    sort_mix_evs(&evs)
+
+    let out = mem.alloc_array[f32](alloc, total_f * 2)
+    var tmp: [2]f32 = [0.0; 2]
+    var ins: [16]sc.Stereo = [sc.Stereo {}; 16]
+    var m_s = sc.Stereo {}
+    var ev_i: i64 = 0
+
+    loop f in 0..total_f {
+        loop ev_i < evs.len && evs.ptr[ev_i].frame <= f {
+            let e = evs.ptr[ev_i]
+            if e.is_on {
+                let tr = sc_in.tracks.ptr[e.track]
+                var p = seng.preset_by_index(tr.patch_idx)
+                if e.cutoff_override > 0.0 { p.cutoff_hz = e.cutoff_override }
+                if e.slide { p.play_mode = seng.PlayMode.Legato; p.glide_s = 0.055 }
+                let _ = synths[e.track].note_on_id(p, e.track, e.note_id, e.pitch, e.vel, e.pan)
+            } else {
+                synths[e.track].note_off_id(e.note_id)
+            }
+            ev_i += 1
+        }
+        loop t in 0..ntracks {
+            if synths[t].active_voice_count > 0 {
+                synths[t].render_frames(&tmp[0], 1, f)
+                ins[t] = sc.Stereo { l: tmp[0] as f64, r: tmp[1] as f64 }
+            } else {
+                ins[t] = sc.Stereo {}
+            }
+        }
+        mx.process_sample(&ins[0], &m_s, null)
+        out[f * 2] = m_s.l as f32
+        out[f * 2 + 1] = m_s.r as f32
+    }
+    return out
+}

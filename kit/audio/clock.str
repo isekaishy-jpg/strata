@@ -1,0 +1,406 @@
+//! A tick clock that advances with the audio engine's frames. NOT part of the miniaudio port:
+//! one of the "basics every game audio layer wants" built on top of it. It lets a caller say
+//! "start this sound in 4 ticks" and get the engine frame at which that is, exactly.
+//!
+//! # What a tick is
+//!
+//! The clock is configured with a tick rate, one of
+//!   * `clock_new_frames_per_tick(sample_rate, n, start)`: 1 tick = `n` frames;
+//!   * `clock_new_ticks_per_second(sample_rate, num, den, start)`: `num/den` ticks a second;
+//!   * `clock_new_bpm(sample_rate, bpm, start)`: one tick per beat.
+//! and a speed multiplier (`set_speed`, 1.0 normal, 0.5 half, 0 stalled), and can be paused.
+//! Position is exact: it is kept as whole ticks plus a remainder in units of
+//! `1 / (den * 65536)` tick, in integers, so with a fixed speed `frame -> tick` and
+//! `tick -> frame` never drift whatever the block sizes. The speed is held in 1/65536 steps,
+//! so 0.5, 1.5, 2, 0.25 and so on are exact (0.1 is rounded to the nearest step).
+//!
+//! # Threads
+//!
+//! The AUDIO THREAD calls `process(frames)` once per block. `mixer.str` has the callback to
+//! hand to `EngineConfig.on_process` (the engine calls it after every block, with the frames
+//! the block produced, which is also what advances the engine's own clock, so the two stay
+//! in step; create the clock with `start_frame` = the engine's time at that moment, normally
+//! 0). `process` takes pending control commands, advances the position and publishes a snapshot
+//! with a few atomic stores. It never allocates, waits or does I/O.
+//!
+//! CONTROL THREADS call `set_speed`, `pause`, `resume` (commands are posted through a
+//! wait-free mailbox, `tween.Mail`, and applied at the start of the next block, so they are at
+//! most a block late) and the conversions. The conversions read a consistent snapshot with a
+//! sequence counter (the audio thread is the only writer and never waits; a reader retries a
+//! few instructions at most and gives up with `Timeout` after a bounded spin). A snapshot uses the
+//! speed and pause state that the control side asked for last, so a schedule worked out right after
+//! `set_speed` already uses the new speed (up to the one block that the command may still need).
+//! `now_tick` and `now_frame` are single atomic loads.
+//!
+//! # Conversions
+//!
+//! With the clock at (frame F, tick T, remainder R), running at speed S:
+//!   * `tick_at_frame(f)`: the whole ticks reached at frame `f` (`f` before F gives T);
+//!   * `frame_at_tick(t)`: the first frame at which the clock has reached tick `t`
+//!     (`F` if it already has); `CLOCK_NEVER` (-1) if it is paused or stalled and `t` is ahead;
+//!   * `ticks_to_frames(n)`: frames that `n` ticks last at the current speed, rounded up;
+//!   * `frames_to_ticks(n)`: whole ticks in `n` frames at the current speed.
+//! `tick_at_frame(frame_at_tick(t)) == t` for every reachable `t` ahead of the clock, and
+//! `frame_at_tick(tick_at_frame(f)) <= f` with equality at tick boundaries. The mapping is the
+//! straight line from the clock's present position: it assumes the speed does not change
+//! again. A schedule that was worked out before a later `set_speed` or `pause` is not
+//! recomputed; schedule again after changing the speed if that matters.
+//!
+//! Limits: the rate as frames-per-tick must reduce to a numerator below 2^24 and a denominator
+//! below 2^30, and the speed is at most 256. Inside them nothing overflows: the audio side
+//! works in `i64` in steps that cannot overflow, the control side in 128-bit.
+
+use std.mem
+use std.math
+use std.u128
+use core
+use tween
+use std.atomic
+
+extern "kernel32.dll" fn SwitchToThread() -> i32
+
+/// Returned by `frame_at_tick` when the tick will not be reached (paused or stalled).
+up let CLOCK_NEVER: i64 = -1
+
+/// Speed is in units of 1/`SPEED_ONE`.
+up let SPEED_ONE: i64 = 65536
+
+let MAX_SPEED_Q: i64 = 16777216
+let MAX_NUM: i64 = 16777216
+let MAX_DEN: i64 = 1073741824
+
+fn load(p: *i64) -> i64 {
+    return atomic.fetch_add(p, 0, atomic.Order.SeqCst)
+}
+
+fn xchg(p: *i64, v: i64) -> i64 {
+    loop {
+        let old = atomic.fetch_add(p, 0, atomic.Order.SeqCst)
+        if atomic.compare_exchange(p, old, v, atomic.Order.SeqCst) == old { return old }
+    }
+}
+
+fn spin_lock(p: *i64) {
+    var spins: i64 = 0
+    loop {
+        if atomic.compare_exchange(p, 0, 1, atomic.Order.SeqCst) == 0 { return }
+        spins += 1
+        if spins > 100 { let _ = SwitchToThread() }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Exact conversions (128-bit, control side)
+
+/// `a * b / c` rounded down or up; `NEVER` when the result does not fit. `a`, `b` >= 0, `c` > 0.
+fn muldiv(a: i64, b: i64, c: i64, round_up: bool) -> i64 {
+    let prod = u128.U128.mul_u64(a as u64, b as u64)
+    let (q, r) = prod.divmod(u128.U128.from_u64(c as u64))
+    if q.hi != 0 || q.lo > 9223372036854775807 { return CLOCK_NEVER }
+    var v = q.lo as i64
+    if round_up && !r.is_zero() {
+        if v == 9223372036854775807 { return CLOCK_NEVER }
+        v += 1
+    }
+    return v
+}
+
+/// Frames that `ticks` ticks last at `speed_q`, rounded up. `CLOCK_NEVER` at speed 0.
+/// `num/den` is the tick rate in ticks per frame at speed 1. A negative count gives the
+/// negative of the conversion of its magnitude.
+up fn ticks_to_frames_at(num: i64, den: i64, speed_q: i64, ticks: i64) -> i64 {
+    if speed_q <= 0 { return CLOCK_NEVER }
+    if ticks < 0 { return 0 - ticks_to_frames_at(num, den, speed_q, 0 - ticks) }
+    return muldiv(ticks, den * SPEED_ONE, num * speed_q, true)
+}
+
+/// Whole ticks in `frames` frames at `speed_q`.
+up fn frames_to_ticks_at(num: i64, den: i64, speed_q: i64, frames: i64) -> i64 {
+    if speed_q <= 0 { return 0 }
+    if frames < 0 { return 0 - frames_to_ticks_at(num, den, speed_q, 0 - frames) }
+    return muldiv(frames, num * speed_q, den * SPEED_ONE, false)
+}
+
+// ---------------------------------------------------------------------------------
+// A snapshot: the clock's position, and the conversions that start from it
+
+up type ClockSnap = {
+    /// The clock's frame, whole ticks and remainder (in 1/(`den` * 65536) tick).
+    frame: i64,
+    tick: i64,
+    rem: i64,
+    speed_q: i64,
+    running: bool,
+    /// Ticks per frame at speed 1, in lowest terms.
+    num: i64,
+    den: i64,
+}
+
+up fn ClockSnap.tick_at_frame(self: *ClockSnap, f: i64) -> i64 {
+    let n = self.num * self.speed_q
+    if f <= self.frame || !self.running || n <= 0 { return self.tick }
+    let d = self.den * SPEED_ONE
+    let total = (u128.U128.mul_u64((f - self.frame) as u64, n as u64)).add(u128.U128.from_u64(self.rem as u64))
+    let (q, r) = total.divmod(u128.U128.from_u64(d as u64))
+    return self.tick + (q.lo as i64)
+}
+
+up fn ClockSnap.frame_at_tick(self: *ClockSnap, t: i64) -> i64 {
+    if t <= self.tick { return self.frame }
+    let n = self.num * self.speed_q
+    if !self.running || n <= 0 { return CLOCK_NEVER }
+    let d = self.den * SPEED_ONE
+    // Frames needed: ceil(((t - tick) * d - rem) / n).
+    let need = (u128.U128.mul_u64((t - self.tick) as u64, d as u64)).sub(u128.U128.from_u64(self.rem as u64))
+    let (q, r) = need.divmod(u128.U128.from_u64(n as u64))
+    if q.hi != 0 || q.lo > 4611686018427387904 { return CLOCK_NEVER }
+    var delta = q.lo as i64
+    if !r.is_zero() { delta += 1 }
+    return self.frame + delta
+}
+
+up fn ClockSnap.ticks_to_frames(self: *ClockSnap, ticks: i64) -> i64 {
+    return ticks_to_frames_at(self.num, self.den, self.speed_q, ticks)
+}
+
+up fn ClockSnap.frames_to_ticks(self: *ClockSnap, frames: i64) -> i64 {
+    return frames_to_ticks_at(self.num, self.den, self.speed_q, frames)
+}
+
+// ---------------------------------------------------------------------------------
+// The clock
+
+up type Clock = {
+    /// Where the clock and its mailbox live.
+    alloc: mem.Allocator,
+    sample_rate: i64,
+    /// Ticks per frame at speed 1: `num / den`, in lowest terms.
+    num: i64,
+    den: i64,
+    mail: tween.Mail,
+
+    // Audio thread only.
+    frame: i64,
+    tick: i64,
+    rem: i64,
+    speed_q: i64,
+    running: i64,
+
+    // Control side: what was asked for last, and a lock among control threads (the audio
+    // thread never takes it).
+    c_speed_q: i64,
+    c_running: i64,
+    ctl_lock: i64,
+
+    // Published by the audio thread, guarded by the sequence counter `seq`.
+    seq: i64,
+    p_frame: i64,
+    p_tick: i64,
+    p_rem: i64,
+    p_speed: i64,
+    p_running: i64,
+}
+
+fn clock_make(alloc: mem.Allocator, sample_rate: i64, num_in: i64, den_in: i64, start_frame: i64) -> *Clock ! core.AudioErr {
+    if sample_rate <= 0 || num_in <= 0 || den_in <= 0 || start_frame < 0 { return err(core.AudioErr.InvalidArgs) }
+    let g = math.gcd(num_in, den_in)
+    let num = num_in / g
+    let den = den_in / g
+    if num > MAX_NUM || den > MAX_DEN { return err(core.AudioErr.InvalidArgs) }
+    let c = mem.alloc_array[Clock](alloc, 1)
+    let m = tween.Mail.new(alloc, 2) catch |e| {
+        mem.free_array[Clock](alloc, c, 1)
+        return err(e)
+    }
+    c.alloc = alloc
+    c.sample_rate = sample_rate
+    c.num = num
+    c.den = den
+    c.mail = m
+    c.frame = start_frame
+    c.tick = 0
+    c.rem = 0
+    c.speed_q = SPEED_ONE
+    c.running = 1
+    c.c_speed_q = SPEED_ONE
+    c.c_running = 1
+    c.ctl_lock = 0
+    c.seq = 0
+    c.p_frame = start_frame
+    c.p_tick = 0
+    c.p_rem = 0
+    c.p_speed = SPEED_ONE
+    c.p_running = 1
+    return ok(c)
+}
+
+/// A clock where 1 tick is `frames` frames, made from `alloc`. `start_frame` is the engine time
+/// it starts at.
+up fn clock_new_frames_per_tick(alloc: mem.Allocator, sample_rate: i64, frames: i64, start_frame: i64) -> *Clock ! core.AudioErr {
+    return clock_make(alloc, sample_rate, 1, frames, start_frame)
+}
+
+/// A clock of `tps_num / tps_den` ticks per second.
+up fn clock_new_ticks_per_second(alloc: mem.Allocator, sample_rate: i64, tps_num: i64, tps_den: i64, start_frame: i64) -> *Clock ! core.AudioErr {
+    if tps_den <= 0 || sample_rate <= 0 { return err(core.AudioErr.InvalidArgs) }
+    return clock_make(alloc, sample_rate, tps_num, tps_den * sample_rate, start_frame)
+}
+
+/// A clock of one tick per beat at `bpm` beats a minute.
+up fn clock_new_bpm(alloc: mem.Allocator, sample_rate: i64, bpm: i64, start_frame: i64) -> *Clock ! core.AudioErr {
+    return clock_new_ticks_per_second(alloc, sample_rate, bpm, 60, start_frame)
+}
+
+/// Release the clock. The audio thread must no longer call `process`.
+up fn Clock.free(self: *Clock) {
+    self.mail.free()
+    mem.free_array[Clock](self.alloc, self, 1)
+}
+
+// --- audio thread -----------------------------------------------------------------
+
+fn Clock.publish(self: *Clock) {
+    let _ = atomic.fetch_add(&self.seq, 1, atomic.Order.SeqCst)
+    let _ = xchg(&self.p_frame, self.frame)
+    let _ = xchg(&self.p_tick, self.tick)
+    let _ = xchg(&self.p_rem, self.rem)
+    let _ = xchg(&self.p_speed, self.speed_q)
+    let _ = xchg(&self.p_running, self.running)
+    let _ = atomic.fetch_add(&self.seq, 1, atomic.Order.SeqCst)
+}
+
+/// AUDIO THREAD. Take pending commands, then advance by `frames` engine frames (0 is fine: an
+/// idle engine). Allocates nothing and never waits.
+up fn Clock.process(self: *Clock, frames: i64) {
+    var w: [2]i64 = [0, 0]
+    if self.mail.take(&w[0]) {
+        self.speed_q = w[0]
+        self.running = w[1]
+    }
+    if frames > 0 {
+        self.frame += frames
+        if self.running != 0 && self.speed_q > 0 {
+            let n = self.num * self.speed_q
+            let d = self.den * SPEED_ONE
+            let max_step = 4611686018427387904 / n
+            var left = frames
+            loop left > 0 {
+                var step = left
+                if step > max_step { step = max_step }
+                self.rem += step * n
+                self.tick += self.rem / d
+                self.rem = self.rem % d
+                left -= step
+            }
+        }
+    }
+    self.publish()
+}
+
+// --- any thread -------------------------------------------------------------------
+
+/// Whole ticks as of the end of the last block. One atomic load.
+up fn Clock.now_tick(self: *Clock) -> i64 {
+    return load(&self.p_tick)
+}
+
+/// The clock's frame as of the end of the last block. One atomic load.
+up fn Clock.now_frame(self: *Clock) -> i64 {
+    return load(&self.p_frame)
+}
+
+/// A consistent snapshot of the position, with the speed and pause state the control side
+/// asked for last. `Timeout` if the audio thread stayed in the middle of a publish for the
+/// whole bounded spin (it cannot unless it is stopped there).
+up fn Clock.snapshot(self: *Clock) -> ClockSnap ! core.AudioErr {
+    var tries: i64 = 0
+    loop {
+        let s1 = load(&self.seq)
+        if (s1 & 1) == 0 {
+            let f = load(&self.p_frame)
+            let t = load(&self.p_tick)
+            let r = load(&self.p_rem)
+            if load(&self.seq) == s1 {
+                spin_lock(&self.ctl_lock)
+                let sq = self.c_speed_q
+                let run = self.c_running
+                let _ = xchg(&self.ctl_lock, 0)
+                return ok(ClockSnap { frame: f, tick: t, rem: r, speed_q: sq, running: run != 0, num: self.num, den: self.den })
+            }
+        }
+        tries += 1
+        if tries > 200000 { return err(core.AudioErr.Timeout) }
+        if tries > 100 { let _ = SwitchToThread() }
+    }
+}
+
+up fn Clock.tick_at_frame(self: *Clock, frame: i64) -> i64 ! core.AudioErr {
+    var s = try self.snapshot()
+    return ok(s.tick_at_frame(frame))
+}
+
+up fn Clock.frame_at_tick(self: *Clock, tick: i64) -> i64 ! core.AudioErr {
+    var s = try self.snapshot()
+    return ok(s.frame_at_tick(tick))
+}
+
+/// Frames that `ticks` ticks last at the speed last asked for, rounded up; `CLOCK_NEVER` at 0.
+up fn Clock.ticks_to_frames(self: *Clock, ticks: i64) -> i64 {
+    spin_lock(&self.ctl_lock)
+    let sq = self.c_speed_q
+    let _ = xchg(&self.ctl_lock, 0)
+    return ticks_to_frames_at(self.num, self.den, sq, ticks)
+}
+
+/// Whole ticks in `frames` frames at the speed last asked for.
+up fn Clock.frames_to_ticks(self: *Clock, frames: i64) -> i64 {
+    spin_lock(&self.ctl_lock)
+    let sq = self.c_speed_q
+    let _ = xchg(&self.ctl_lock, 0)
+    return frames_to_ticks_at(self.num, self.den, sq, frames)
+}
+
+fn Clock.post(self: *Clock) {
+    var w: [2]i64 = [self.c_speed_q, self.c_running]
+    self.mail.post(&w[0])
+}
+
+/// The speed in 1/65536 steps (65536 is normal speed). 0 to 2^24.
+up fn Clock.set_speed_q(self: *Clock, speed_q: i64) -> void ! core.AudioErr {
+    if speed_q < 0 || speed_q > MAX_SPEED_Q { return err(core.AudioErr.InvalidArgs) }
+    spin_lock(&self.ctl_lock)
+    self.c_speed_q = speed_q
+    self.post()
+    let _ = xchg(&self.ctl_lock, 0)
+    return ok()
+}
+
+/// The speed multiplier, rounded to 1/65536: 1.0 normal, 0.5 half speed, 0 stalled. 0 to 256.
+up fn Clock.set_speed(self: *Clock, speed: f64) -> void ! core.AudioErr {
+    if !(speed >= 0.0) || speed > 256.0 { return err(core.AudioErr.InvalidArgs) }
+    return self.set_speed_q(math.round(speed * 65536.0) as i64)
+}
+
+up fn Clock.pause(self: *Clock) {
+    spin_lock(&self.ctl_lock)
+    self.c_running = 0
+    self.post()
+    let _ = xchg(&self.ctl_lock, 0)
+}
+
+up fn Clock.resume(self: *Clock) {
+    spin_lock(&self.ctl_lock)
+    self.c_running = 1
+    self.post()
+    let _ = xchg(&self.ctl_lock, 0)
+}
+
+/// True unless `pause` was the last of pause and resume. Control side.
+up fn Clock.is_running(self: *Clock) -> bool {
+    return load(&self.c_running) != 0
+}
+
+/// The speed last asked for, in 1/65536 steps.
+up fn Clock.get_speed_q(self: *Clock) -> i64 {
+    return load(&self.c_speed_q)
+}

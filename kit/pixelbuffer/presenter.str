@@ -1,0 +1,83 @@
+// Windows software presentation. A buffer may have a different resolution from its window.
+use std.mem
+use kit.pixelbuffer.buffer
+use kit.window.app
+use std.windows.Win32.Graphics.Gdi as gdi
+
+up use kit.pixelbuffer.buffer
+
+fn bitmap_info(stride: i32, height: i32) -> gdi.BITMAPINFO {
+    var info = gdi.BITMAPINFO {}
+    info.bmiHeader.biSize = sizeof(gdi.BITMAPINFOHEADER) as u32
+    info.bmiHeader.biWidth = stride
+    info.bmiHeader.biHeight = -height
+    info.bmiHeader.biPlanes = 1
+    info.bmiHeader.biBitCount = 32
+    info.bmiHeader.biCompression = gdi.BI_RGB as u32
+    return info
+}
+
+/// Copy opaque pixels into the current paint target, scaling to fill its client area.
+up fn present(target: app.PaintCanvas, source: buffer.Pixels) -> bool {
+    var image = source
+    if !image.valid() || target.dc == null || target.width <= 0 || target.height <= 0 { return false }
+    var info = bitmap_info(source.stride, source.height)
+    let previous = gdi.SetStretchBltMode(target.dc, gdi.COLORONCOLOR)
+    if previous == 0 { return false }
+    defer gdi.SetStretchBltMode(target.dc, previous as gdi.STRETCH_BLT_MODE)
+    return gdi.StretchDIBits(target.dc, 0, 0, target.width, target.height,
+        0, 0, source.width, source.height, source.data as ?*u8, &info, gdi.DIB_RGB_COLORS, gdi.SRCCOPY) > 0
+}
+
+fn paint_buffer(data: *u8, target: app.PaintCanvas) {
+    let source = data as *buffer.PixelBuffer
+    present(target, source.pixels)
+}
+
+/// Borrow a populated buffer on the UI thread. Exposures and live resizes present
+/// its current contents. After writing a frame, call App.request_redraw.
+/// Clear the handler or close the window before freeing or moving the buffer.
+up fn attach(a: *app.App, id: app.WindowId, source: ?*buffer.PixelBuffer) -> bool {
+    if source == null || !source.pixels.valid() { return false }
+    return a.set_paint_handler(id, paint_buffer, source as *u8)
+}
+
+/// Optional Windows drawing surface: its GDI DC and CPU view share one allocation.
+/// Keep it on the drawing thread. Use GdiFlush before CPU access after GDI writes.
+up type GdiSurface = { pixels: buffer.Pixels = buffer.Pixels {}, dc: ?*u8 = null, bitmap: ?*u8 = null }
+
+/// Release the DC and its bitmap. The surface is empty afterwards and may be resized again.
+up fn GdiSurface.free(self: *GdiSurface) {
+    if self.dc != null { gdi.DeleteDC(self.dc) }
+    if self.bitmap != null { gdi.DeleteObject(self.bitmap) }
+    self.* = GdiSurface {}
+}
+
+/// Keep the same memory DC across bitmap resizes. A failed resize preserves its bitmap.
+up fn GdiSurface.resize(self: *GdiSurface, width: i32, height: i32) -> bool {
+    if !buffer.valid_size(width, height) { return false }
+    if width == self.pixels.width && height == self.pixels.height { return true }
+    var info = bitmap_info(width, height)
+    var bits: ?*u8 = null
+    var dc = self.dc
+    if dc == null { dc = gdi.CreateCompatibleDC(null) }
+    if dc == null { return false }
+    let bitmap = gdi.CreateDIBSection(dc, &info, gdi.DIB_RGB_COLORS, &bits, null, 0)
+    // A section that was made has its pixels.
+    let pixels = bits
+    if bitmap == null || pixels == null || gdi.SelectObject(dc, bitmap) == null {
+        if self.dc == null { gdi.DeleteDC(dc) }
+        if bitmap != null { gdi.DeleteObject(bitmap) }
+        return false
+    }
+    if self.bitmap != null { gdi.DeleteObject(self.bitmap) }
+    self.dc = dc
+    self.bitmap = bitmap
+    self.pixels = buffer.Pixels { data: pixels as *u32, width: width, height: height, stride: width }
+    return true
+}
+
+up fn GdiSurface.present(self: *GdiSurface, target: app.PaintCanvas) -> bool {
+    gdi.GdiFlush()
+    return present(target, self.pixels)
+}

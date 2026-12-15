@@ -1,0 +1,141 @@
+//! Milestone 12 — Offline Navigation CLI Tool (`nav_tool.exe`).
+//!
+//! Commands:
+//!   nav_tool bake <in.navgeo> <out.snav> [--cart]
+//!   nav_tool inspect <in.snav>
+//!   nav_tool validate <in.snav>
+//!   nav_tool query <in.snav> <sx> <sy> <sz> <gx> <gy> <gz>
+//!   nav_tool dump <in.snav>
+//!   nav_tool benchmark <in.snav>
+use kit.nav.types as nt
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use kit.nav.plan as np
+use kit.nav.bake as nbk
+use kit.math.linalg as la
+use std.env
+use std.fs
+use std.io
+use std.mem
+use std.time
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn parse_f64_arg(s: str) -> f64 {
+    var sign = 1.0
+    var i: i64 = 0
+    if i < s.len && s[i] == '-' { sign = -1.0; i += 1 }
+    var w = 0.0
+    loop i < s.len && s[i] >= '0' && s[i] <= '9' { w = w * 10.0 + ((s[i] - '0') as f64); i += 1 }
+    var f = 0.0; var sc = 0.1
+    if i < s.len && s[i] == '.' {
+        i += 1
+        loop i < s.len && s[i] >= '0' && s[i] <= '9' { f += ((s[i] - '0') as f64) * sc; sc *= 0.1; i += 1 }
+    }
+    return sign * (w + f)
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    var argv = env.args(alloc)
+    defer env.free_args(&argv, alloc)
+    if argv.len < 3 {
+        io.println("usage: nav_tool <bake|inspect|validate|query|dump|benchmark> <path> [args...]")
+        return 1
+    }
+    let cmd = argv.ptr[1]
+
+    if str_eq(cmd, "bake") {
+        if argv.len < 4 { io.println("usage: nav_tool bake <in.navgeo> <out.snav> [--cart]"); return 1 }
+        let raw_geo = fs.read_file(argv.ptr[2], alloc) catch { io.println("error: cannot read navgeo"); return 2 }
+        defer alloc.free(raw_geo.ptr, raw_geo.len as u64, 1)
+        var sc = nbk.parse_navgeo(alloc, raw_geo) catch { io.println("error: invalid navgeo syntax"); return 3 }
+        defer sc.destroy()
+
+        var cfg = nt.BuildConfig.pedestrian()
+        if argv.len >= 5 && str_eq(argv.ptr[4], "--cart") { cfg = nt.BuildConfig.cart() }
+        var mesh = nm.build_navmesh(alloc, &sc, cfg) catch { io.println("error: navmesh build failed"); return 4 }
+        defer mesh.destroy()
+
+        let fp = nt.fnv1a_bytes(raw_geo)
+        var baked = nbk.bake_navmesh(alloc, &mesh, fp)
+        defer baked.free()
+        fs.write_file(argv.ptr[3], baked.ptr[0..baked.len]) catch { io.println("error: write failed"); return 5 }
+        io.print("BAKED bytes="); io.print_i64(baked.len)
+        io.print(" tiles="); io.println_i64(mesh.tiles.len)
+        return 0
+    }
+
+    let raw = fs.read_file(argv.ptr[2], alloc) catch { io.println("error: cannot read .snav"); return 2 }
+    defer alloc.free(raw.ptr, raw.len as u64, 1)
+    var mesh = nbk.load_navmesh(alloc, raw, false, nt.ProfileId.Pedestrian) catch {
+        io.println("error: invalid or corrupt .snav")
+        return 3
+    }
+    defer mesh.destroy()
+
+    if str_eq(cmd, "validate") {
+        let rep = nm.validate_mesh(&mesh)
+        if !rep.valid { io.println("INVALID"); return 4 }
+        io.print("VALID tiles="); io.print_i64(rep.tile_count)
+        io.print(" polys="); io.print_i64(rep.poly_count)
+        io.print(" portals="); io.println_i64(rep.portal_count)
+        return 0
+    }
+    if str_eq(cmd, "inspect") {
+        let rep = nm.validate_mesh(&mesh)
+        io.print("version="); io.println_i64(nbk.SNAV_VERSION as i64)
+        io.print("profile="); io.println_i64(mesh.cfg.profile as i64)
+        io.print("bytes="); io.println_i64(raw.len)
+        io.print("tiles="); io.println_i64(rep.tile_count)
+        io.print("polys="); io.println_i64(rep.poly_count)
+        io.print("portals="); io.println_i64(rep.portal_count)
+        io.print("links="); io.println_i64(rep.link_count)
+        return 0
+    }
+    if str_eq(cmd, "dump") {
+        loop ti in 0..mesh.tiles.len {
+            let t = &mesh.tiles.ptr[ti]
+            io.print("tile ("); io.print_i64(t.tx as i64); io.print(","); io.print_i64(t.tz as i64)
+            io.print(") polys="); io.print_i64(t.polys.len)
+            io.print(" portals="); io.println_i64(t.portals.len)
+        }
+        return 0
+    }
+    if str_eq(cmd, "query") {
+        if argv.len < 9 { io.println("usage: nav_tool query <in.snav> sx sy sz gx gy gz"); return 1 }
+        let sp = la.vec3(parse_f64_arg(argv.ptr[3]), parse_f64_arg(argv.ptr[4]), parse_f64_arg(argv.ptr[5]))
+        let gp = la.vec3(parse_f64_arg(argv.ptr[6]), parse_f64_arg(argv.ptr[7]), parse_f64_arg(argv.ptr[8]))
+        let flt = nt.QueryFilter.default_for(mesh.cfg.profile)
+        let ns = nq.find_nearest(&mesh, sp, 2.0, 1.0, flt)
+        let ng = nq.find_nearest(&mesh, gp, 2.0, 1.0, flt)
+        if ns.status != nt.NavStatus.Ok || ng.status != nt.NavStatus.Ok { io.println("OUTSIDE"); return 5 }
+        var sc = np.PlannerScratch.new(alloc); defer sc.destroy()
+        var cor = [np.PlanStep {}; 128]
+        let r = np.plan_path(&sc, &mesh, ns.poly, ng.poly, flt, cor[0..128])
+        io.print("QUERY status="); io.print_i64(r.status as i64)
+        io.print(" cost_mm="); io.print_i64((r.total_cost * 1000.0) as i64)
+        io.print(" corridor="); io.println_i64(r.corridor_len)
+        return if r.status == nt.NavStatus.Ok { 0 } else { 6 }
+    }
+    if str_eq(cmd, "benchmark") {
+        let flt = nt.QueryFilter.default_for(mesh.cfg.profile)
+        var rng = nt.Rng.new(77)
+        let t0 = time.now_ns()
+        var hits: i64 = 0
+        loop _ in 0..1000 {
+            let p = la.vec3(rng.next_f64() * 12.0 - 4.0, 0.0, rng.next_f64() * 8.0)
+            if nq.find_nearest(&mesh, p, 2.0, 1.0, flt).status == nt.NavStatus.Ok { hits += 1 }
+        }
+        let us = (time.now_ns() - t0) / 1000
+        io.print("BENCH_CLI queries=1000 hits="); io.print_i64(hits)
+        io.print(" total_us="); io.println_i64(us)
+        return 0
+    }
+    io.println("error: unknown command")
+    return 1
+}

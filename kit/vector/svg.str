@@ -1,0 +1,759 @@
+//! Documented SVG icon document loader & CPU renderer built on `kit.data.xml` (V4).
+//!
+//! Supported SVG subset:
+//! - Elements: `svg`, `g`, `defs`, `use` (`href` / `xlink:href` to local `#id`, cycle-checked),
+//!   `clipPath`, `path`, `rect` (rounded corners), `line`, `polyline`, `polygon`, `circle`, `ellipse`.
+//! - Attributes & inline `style`: `viewBox`, `width`, `height`, `transform` (`translate`, `scale`,
+//!   `rotate`, `matrix`), `fill`, `stroke`, `fill-opacity`, `stroke-opacity`, `opacity`, `color`,
+//!   `fill-rule`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`,
+//!   `clip-path="url(#id)"`. Colors: `#rgb`, `#rrggbb`, `none`, `currentColor`, basic named colors.
+//! - Group opacity (`<g opacity="...">`) is isolated to an offscreen surface and composited ONCE.
+//!
+//! Unsupported features (rejected in strict mode, ignored otherwise):
+//! - Scripts, `<foreignObject>`, external entities/URLs, `<image>`, `<text>`, filters, masks,
+//!   patterns, CSS `<style>` blocks, and animations.
+//!
+//! Ownership: `SvgDoc` owns all copied shapes and metadata; caller may drop input XML bytes after `parse()`.
+use kit.data.xml
+use kit.math.geom
+use kit.vector.paint
+use kit.vector.path
+use kit.vector.raster
+use kit.vector.svg_path
+use std.math
+use std.mem
+use std.str as strings
+use std.vec
+
+up let MAX_SVG_BYTES: i64 = 262144
+up let MAX_SVG_SHAPES: i64 = 2048
+up let MAX_USE_DEPTH: i64 = 8
+
+up type SvgErr = {
+    reason: str = "",
+}
+
+up type PaintMode: u8 =
+    | None = 0
+    | Color = 1
+    | CurrentColor = 2
+
+up type PaintSpec = {
+    mode: PaintMode = PaintMode.Color,
+    rgb: u32 = 0x000000,
+    opacity: f64 = 1.0,
+}
+
+up type SvgShape = {
+    geom: path.Path,
+    transform: path.Affine = path.Affine {},
+    fill: PaintSpec = PaintSpec { mode: PaintMode.Color, rgb: 0x000000, opacity: 1.0 },
+    has_fill_grad: bool = false,
+    fill_grad: paint.Gradient = paint.Gradient {},
+    fill_grad_user_space: bool = false,
+    fill_rule: path.FillRule = path.FillRule.NonZero,
+    stroke: PaintSpec = PaintSpec { mode: PaintMode.None, rgb: 0x000000, opacity: 1.0 },
+    stroke_style: raster.StrokeStyle = raster.StrokeStyle {},
+    dash_pat: [8]f64 = [0.0; 8],
+    dash_len: i32 = 0,
+    dash_offset: f64 = 0.0,
+    opacity: f64 = 1.0,
+    group_id: i32 = 0, // >0: shapes sharing group_id with group_opacity < 1 composite as one isolated group
+    group_opacity: f64 = 1.0,
+    has_clip: bool = false,
+    clip_rect: geom.Rect = geom.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+}
+
+up type SvgDoc = {
+    viewbox: geom.Rect = geom.Rect { x: 0.0, y: 0.0, w: 24.0, h: 24.0 },
+    width: f64 = 24.0,
+    height: f64 = 24.0,
+    shapes: vec.Vec[SvgShape],
+    alloc: mem.Allocator,
+}
+
+up fn SvgDoc.new(alloc: mem.Allocator) -> SvgDoc {
+    return SvgDoc { shapes: vec.Vec.new[SvgShape](alloc), alloc: alloc }
+}
+
+up fn SvgDoc.free(d: *SvgDoc) {
+    loop i in 0..d.shapes.len { d.shapes.ptr[i].geom.free() }
+    d.shapes.free()
+}
+
+fn hex_nibble(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0') as i64 }
+    if b >= 'a' && b <= 'f' { return (b - 'a') as i64 + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A') as i64 + 10 }
+    return -1
+}
+
+fn parse_f64_simple(s_in: str) -> ?f64 {
+    let s = strings.trim(s_in)
+    if s.len == 0 { return null }
+    var i: i64 = 0
+    var sign = 1.0
+    if s[i] == '-' { sign = -1.0; i += 1 } else if s[i] == '+' { i += 1 }
+    var ip = 0.0
+    var digs: i64 = 0
+    loop i < s.len && s[i] >= '0' && s[i] <= '9' {
+        ip = ip * 10.0 + (s[i] - '0') as f64
+        digs += 1
+        i += 1
+    }
+    var fp = 0.0
+    var fs = 0.1
+    if i < s.len && s[i] == '.' {
+        i += 1
+        loop i < s.len && s[i] >= '0' && s[i] <= '9' {
+            fp += (s[i] - '0') as f64 * fs
+            fs *= 0.1
+            digs += 1
+            i += 1
+        }
+    }
+    if digs == 0 { return null }
+    return sign * (ip + fp)
+}
+
+fn parse_color_spec(raw: str, cur: PaintSpec) -> PaintSpec {
+    let s = strings.trim(raw)
+    if s.len == 0 { return cur }
+    if strings.eq(s, "none") { return PaintSpec { mode: PaintMode.None, rgb: 0, opacity: cur.opacity } }
+    if strings.eq(s, "currentColor") { return PaintSpec { mode: PaintMode.CurrentColor, rgb: 0, opacity: cur.opacity } }
+    if strings.eq(s, "white") { return PaintSpec { mode: PaintMode.Color, rgb: 0xFFFFFF, opacity: cur.opacity } }
+    if strings.eq(s, "black") { return PaintSpec { mode: PaintMode.Color, rgb: 0x000000, opacity: cur.opacity } }
+    if strings.eq(s, "red") { return PaintSpec { mode: PaintMode.Color, rgb: 0xFF0000, opacity: cur.opacity } }
+    if strings.eq(s, "green") { return PaintSpec { mode: PaintMode.Color, rgb: 0x008000, opacity: cur.opacity } }
+    if strings.eq(s, "blue") { return PaintSpec { mode: PaintMode.Color, rgb: 0x0000FF, opacity: cur.opacity } }
+    if s[0] == '#' {
+        if s.len == 4 {
+            let r = hex_nibble(s[1]); let g = hex_nibble(s[2]); let b = hex_nibble(s[3])
+            if r >= 0 && g >= 0 && b >= 0 {
+                let rgb = (((r * 17) << 16) | ((g * 17) << 8) | (b * 17)) as u32
+                return PaintSpec { mode: PaintMode.Color, rgb: rgb, opacity: cur.opacity }
+            }
+        } else if s.len == 7 {
+            let r1 = hex_nibble(s[1]); let r2 = hex_nibble(s[2])
+            let g1 = hex_nibble(s[3]); let g2 = hex_nibble(s[4])
+            let b1 = hex_nibble(s[5]); let b2 = hex_nibble(s[6])
+            if r1 >= 0 && r2 >= 0 && g1 >= 0 && g2 >= 0 && b1 >= 0 && b2 >= 0 {
+                let rgb = ((((r1 << 4) | r2) << 16) | (((g1 << 4) | g2) << 8) | ((b1 << 4) | b2)) as u32
+                return PaintSpec { mode: PaintMode.Color, rgb: rgb, opacity: cur.opacity }
+            }
+        }
+    }
+    return cur
+}
+
+fn parse_nums_list(s: str, out: *vec.Vec[f64]) {
+    out.len = 0
+    var i: i64 = 0
+    loop i < s.len {
+        loop i < s.len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == ',') { i += 1 }
+        if i >= s.len { break }
+        let start = i
+        if s[i] == '-' || s[i] == '+' { i += 1 }
+        loop i < s.len && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') { i += 1 }
+        if i > start {
+            let v = parse_f64_simple(s[start..i])
+            if v != null { out.push(v) }
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn parse_transform(s: str, alloc: mem.Allocator) -> path.Affine {
+    var acc = path.Affine.identity()
+    var nums = vec.Vec.new[f64](alloc)
+    defer nums.free()
+    var i: i64 = 0
+    loop i < s.len {
+        loop i < s.len && (s[i] == ' ' || s[i] == '\t' || s[i] == ',' || s[i] == '\n' || s[i] == '\r') { i += 1 }
+        if i >= s.len { break }
+        let nstart = i
+        loop i < s.len && s[i] != '(' { i += 1 }
+        if i >= s.len { break }
+        let name = strings.trim(s[nstart..i])
+        i += 1
+        let astart = i
+        loop i < s.len && s[i] != ')' { i += 1 }
+        if i >= s.len { break }
+        let args = s[astart..i]
+        i += 1
+        parse_nums_list(args, &nums)
+        var m = path.Affine.identity()
+        if strings.eq(name, "translate") && nums.len >= 1 {
+            let ty = if nums.len >= 2 { nums.ptr[1] } else { 0.0 }
+            m = path.Affine.translate(nums.ptr[0], ty)
+        } else if strings.eq(name, "scale") && nums.len >= 1 {
+            let sy = if nums.len >= 2 { nums.ptr[1] } else { nums.ptr[0] }
+            m = path.Affine.scale(nums.ptr[0], sy)
+        } else if strings.eq(name, "rotate") && nums.len >= 1 {
+            let rad = nums.ptr[0] * (3.141592653589793 / 180.0)
+            if nums.len >= 3 {
+                m = path.Affine.rotate_around(rad, nums.ptr[1], nums.ptr[2])
+            } else {
+                m = path.Affine.rotate(rad)
+            }
+        } else if strings.eq(name, "matrix") && nums.len >= 6 {
+            m = path.Affine { a: nums.ptr[0], b: nums.ptr[1], c: nums.ptr[2], d: nums.ptr[3], e: nums.ptr[4], f: nums.ptr[5] }
+        }
+        acc = path.Affine.mul(acc, m)
+    }
+    return acc
+}
+
+fn extract_url_id(val: str) -> ?str {
+    let s = strings.trim(val)
+    if s.len < 6 { return null }
+    if s[0] == 'u' && s[1] == 'r' && s[2] == 'l' && s[3] == '(' && s[4] == '#' && s[s.len - 1] == ')' {
+        return s[5..(s.len - 1)]
+    }
+    return null
+}
+
+fn parse_pct_or_f64(raw: str, def: f64) -> f64 {
+    let s = strings.trim(raw)
+    if s.len == 0 { return def }
+    let v = parse_f64_simple(s)
+    if v == null { return def }
+    if s[s.len - 1] == '%' { return v * 0.01 }
+    return v
+}
+
+type Inherited = {
+    xf: path.Affine = path.Affine {},
+    fill: PaintSpec = PaintSpec { mode: PaintMode.Color, rgb: 0x000000, opacity: 1.0 },
+    fill_grad_id: str = "",
+    fill_rule: path.FillRule = path.FillRule.NonZero,
+    stroke: PaintSpec = PaintSpec { mode: PaintMode.None, rgb: 0x000000, opacity: 1.0 },
+    stroke_style: raster.StrokeStyle = raster.StrokeStyle {},
+    dash_pat: [8]f64 = [0.0; 8],
+    dash_len: i32 = 0,
+    dash_offset: f64 = 0.0,
+    opacity: f64 = 1.0,
+    group_id: i32 = 0,
+    group_opacity: f64 = 1.0,
+    has_clip: bool = false,
+    clip_rect: geom.Rect = geom.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+}
+
+fn parse_dash_array(raw: str, out_pat: *[8]f64) -> i32 {
+    let s = strings.trim(raw)
+    if s.len == 0 || strings.eq(s, "none") { return 0 }
+    var count: i32 = 0
+    var i: i64 = 0
+    loop i < s.len && count < 8 {
+        loop i < s.len && (s[i] == ' ' || s[i] == '\t' || s[i] == ',') { i += 1 }
+        if i >= s.len { break }
+        let start = i
+        loop i < s.len && s[i] != ' ' && s[i] != '\t' && s[i] != ',' { i += 1 }
+        let v = parse_f64_simple(s[start..i])
+        if v != null && v >= 0.0 {
+            out_pat.*[count as i64] = v
+            count += 1
+        }
+    }
+    return count
+}
+
+fn apply_prop(st: *Inherited, key: str, val: str) {
+    if strings.eq(key, "fill") {
+        let gid = extract_url_id(val)
+        if gid != null {
+            st.fill_grad_id = gid
+            st.fill.mode = PaintMode.Color
+        } else {
+            st.fill_grad_id = ""
+            st.fill = parse_color_spec(val, st.fill)
+        }
+    } else if strings.eq(key, "stroke") {
+        st.stroke = parse_color_spec(val, st.stroke)
+    } else if strings.eq(key, "fill-opacity") {
+        let v = parse_f64_simple(val)
+        if v != null { st.fill.opacity = math.clamp_f64(v, 0.0, 1.0) }
+    } else if strings.eq(key, "stroke-opacity") {
+        let v = parse_f64_simple(val)
+        if v != null { st.stroke.opacity = math.clamp_f64(v, 0.0, 1.0) }
+    } else if strings.eq(key, "opacity") {
+        let v = parse_f64_simple(val)
+        if v != null { st.opacity = math.clamp_f64(v, 0.0, 1.0) }
+    } else if strings.eq(key, "fill-rule") {
+        if strings.eq(strings.trim(val), "evenodd") { st.fill_rule = path.FillRule.EvenOdd } else { st.fill_rule = path.FillRule.NonZero }
+    } else if strings.eq(key, "stroke-width") {
+        let v = parse_f64_simple(val)
+        if v != null && v >= 0.0 { st.stroke_style.width = v }
+    } else if strings.eq(key, "stroke-linecap") {
+        let tv = strings.trim(val)
+        if strings.eq(tv, "round") { st.stroke_style.cap = raster.Cap.Round } else if strings.eq(tv, "square") { st.stroke_style.cap = raster.Cap.Square } else { st.stroke_style.cap = raster.Cap.Butt }
+    } else if strings.eq(key, "stroke-linejoin") {
+        let tv = strings.trim(val)
+        if strings.eq(tv, "round") { st.stroke_style.join = raster.Join.Round } else if strings.eq(tv, "bevel") { st.stroke_style.join = raster.Join.Bevel } else { st.stroke_style.join = raster.Join.Miter }
+    } else if strings.eq(key, "stroke-miterlimit") {
+        let v = parse_f64_simple(val)
+        if v != null && v >= 1.0 { st.stroke_style.miter_limit = v }
+    } else if strings.eq(key, "stroke-dasharray") {
+        st.dash_len = parse_dash_array(val, &st.dash_pat)
+    } else if strings.eq(key, "stroke-dashoffset") {
+        let v = parse_f64_simple(val)
+        if v != null { st.dash_offset = v }
+    }
+}
+
+fn apply_inline_style(st: *Inherited, style_str: str) {
+    var i: i64 = 0
+    loop i < style_str.len {
+        let start = i
+        loop i < style_str.len && style_str[i] != ';' { i += 1 }
+        let decl = style_str[start..i]
+        if i < style_str.len { i += 1 }
+        var colon: i64 = -1
+        loop k in 0..decl.len { if decl[k] == ':' { colon = k; break } }
+        if colon > 0 {
+            apply_prop(st, strings.trim(decl[0..colon]), strings.trim(decl[(colon + 1)..decl.len]))
+        }
+    }
+}
+
+fn find_by_id(root: *xml.XmlNode, target_id: str) -> ?*xml.XmlNode {
+    let id = root.get_attr("id")
+    if id != null && strings.eq(id, target_id) { return root }
+    var ch = root.first_child
+    loop ch != null {
+        let found = find_by_id(ch, target_id)
+        if found != null { return found }
+        ch = ch.next_sibling
+    }
+    return null
+}
+
+fn parse_gradient_node(gnode: *xml.XmlNode, out_grad: *paint.Gradient, out_user_space: *bool, alloc: mem.Allocator) -> bool {
+    let is_lin = strings.eq(gnode.tag, "linearGradient")
+    let is_rad = strings.eq(gnode.tag, "radialGradient")
+    if !is_lin && !is_rad { return false }
+    var g = paint.Gradient { kind: if is_lin { paint.GradientKind.Linear } else { paint.GradientKind.Radial } }
+    let units = gnode.get_attr("gradientUnits")
+    out_user_space.* = units != null && strings.eq(strings.trim(units), "userSpaceOnUse")
+
+    if is_lin {
+        let a_x1 = gnode.get_attr("x1"); g.x0 = if a_x1 != null { parse_pct_or_f64(a_x1, 0.0) } else { 0.0 }
+        let a_y1 = gnode.get_attr("y1"); g.y0 = if a_y1 != null { parse_pct_or_f64(a_y1, 0.0) } else { 0.0 }
+        let a_x2 = gnode.get_attr("x2"); g.x1 = if a_x2 != null { parse_pct_or_f64(a_x2, 1.0) } else { 1.0 }
+        let a_y2 = gnode.get_attr("y2"); g.y1 = if a_y2 != null { parse_pct_or_f64(a_y2, 0.0) } else { 0.0 }
+    } else {
+        let a_cx = gnode.get_attr("cx"); g.x0 = if a_cx != null { parse_pct_or_f64(a_cx, 0.5) } else { 0.5 }
+        let a_cy = gnode.get_attr("cy"); g.y0 = if a_cy != null { parse_pct_or_f64(a_cy, 0.5) } else { 0.5 }
+        let a_r = gnode.get_attr("r"); g.radius = if a_r != null { parse_pct_or_f64(a_r, 0.5) } else { 0.5 }
+    }
+    let sp = gnode.get_attr("spreadMethod")
+    if sp != null {
+        let ts = strings.trim(sp)
+        if strings.eq(ts, "reflect") { g.spread = paint.Spread.Reflect } else if strings.eq(ts, "repeat") { g.spread = paint.Spread.Repeat }
+    }
+    let gxf = gnode.get_attr("gradientTransform")
+    if gxf != null { g.transform = parse_transform(gxf, alloc) }
+
+    var ch = gnode.first_child
+    loop ch != null {
+        if strings.eq(ch.tag, "stop") {
+            let off_a = ch.get_attr("offset")
+            let off = if off_a != null { parse_pct_or_f64(off_a, 0.0) } else { 0.0 }
+            var ps = PaintSpec { mode: PaintMode.Color, rgb: 0x000000, opacity: 1.0 }
+            let sc_a = ch.get_attr("stop-color")
+            if sc_a != null { ps = parse_color_spec(sc_a, ps) }
+            let so_a = ch.get_attr("stop-opacity")
+            if so_a != null {
+                let v = parse_f64_simple(so_a)
+                if v != null { ps.opacity = math.clamp_f64(v, 0.0, 1.0) }
+            }
+            let a = math.clamp_f64(ps.opacity * 255.0 + 0.5, 0.0, 255.0) as u8
+            _ = g.add_stop(off, raster.rgba_from_hex(ps.rgb, a))
+        }
+        ch = ch.next_sibling
+    }
+    if g.stop_count <= 0 { return false }
+    out_grad.* = g
+    return true
+}
+
+type WalkCtx = {
+    root: *xml.XmlNode,
+    doc: *SvgDoc,
+    strict: bool,
+    next_group: i32 = 1,
+    error: SvgErr = SvgErr {},
+    failed: bool = false,
+}
+
+fn attr_f64(node: *xml.XmlNode, name: str, def: f64) -> f64 {
+    let a = node.get_attr(name)
+    if a == null { return def }
+    let v = parse_f64_simple(a)
+    return if v != null { v } else { def }
+}
+
+fn walk_node(wc: *WalkCtx, node: *xml.XmlNode, parent_st: Inherited, use_depth: i64) {
+    if wc.failed { return }
+    if wc.doc.shapes.len >= MAX_SVG_SHAPES {
+        wc.failed = true
+        wc.error = SvgErr { reason: "SVG shape limit exceeded" }
+        return
+    }
+    let tag = node.tag
+    if strings.eq(tag, "defs") || strings.eq(tag, "clipPath") || strings.eq(tag, "title") || strings.eq(tag, "desc") {
+        return
+    }
+    if strings.eq(tag, "script") || strings.eq(tag, "foreignObject") || strings.eq(tag, "image") || strings.eq(tag, "filter") {
+        if wc.strict {
+            wc.failed = true
+            wc.error = SvgErr { reason: "unsupported SVG element in strict mode" }
+        }
+        return
+    }
+
+    var st = parent_st
+    st.opacity = 1.0
+    let xf_attr = node.get_attr("transform")
+    if xf_attr != null {
+        st.xf = path.Affine.mul(st.xf, parse_transform(xf_attr, wc.doc.alloc))
+    }
+    let fill_a = node.get_attr("fill"); if fill_a != null { apply_prop(&st, "fill", fill_a) }
+    let stroke_a = node.get_attr("stroke"); if stroke_a != null { apply_prop(&st, "stroke", stroke_a) }
+    let fo_a = node.get_attr("fill-opacity"); if fo_a != null { apply_prop(&st, "fill-opacity", fo_a) }
+    let so_a = node.get_attr("stroke-opacity"); if so_a != null { apply_prop(&st, "stroke-opacity", so_a) }
+    let op_a = node.get_attr("opacity"); if op_a != null { apply_prop(&st, "opacity", op_a) }
+    let fr_a = node.get_attr("fill-rule"); if fr_a != null { apply_prop(&st, "fill-rule", fr_a) }
+    let sw_a = node.get_attr("stroke-width"); if sw_a != null { apply_prop(&st, "stroke-width", sw_a) }
+    let sc_a = node.get_attr("stroke-linecap"); if sc_a != null { apply_prop(&st, "stroke-linecap", sc_a) }
+    let sj_a = node.get_attr("stroke-linejoin"); if sj_a != null { apply_prop(&st, "stroke-linejoin", sj_a) }
+    let sm_a = node.get_attr("stroke-miterlimit"); if sm_a != null { apply_prop(&st, "stroke-miterlimit", sm_a) }
+    let da_a = node.get_attr("stroke-dasharray"); if da_a != null { apply_prop(&st, "stroke-dasharray", da_a) }
+    let do_a = node.get_attr("stroke-dashoffset"); if do_a != null { apply_prop(&st, "stroke-dashoffset", do_a) }
+    let style_a = node.get_attr("style"); if style_a != null { apply_inline_style(&st, style_a) }
+
+    // Simple rectangular clip-path="url(#id)"
+    let cp_a = node.get_attr("clip-path")
+    if cp_a != null {
+        let cid = extract_url_id(cp_a)
+        if cid != null {
+            let cp_node = find_by_id(wc.root, cid)
+            if cp_node != null {
+                let r_node = cp_node.find_child("rect")
+                if r_node != null {
+                    let rx = attr_f64(r_node, "x", 0.0)
+                    let ry = attr_f64(r_node, "y", 0.0)
+                    let rw = attr_f64(r_node, "width", 0.0)
+                    let rh = attr_f64(r_node, "height", 0.0)
+                    let p0 = st.xf.apply(geom.pt(rx, ry))
+                    let p1 = st.xf.apply(geom.pt(rx + rw, ry + rh))
+                    let cr = geom.Rect.new(math.min_f64(p0.x, p1.x), math.min_f64(p0.y, p1.y), math.abs_f64(p1.x - p0.x), math.abs_f64(p1.y - p0.y))
+                    if st.has_clip {
+                        let inter = geom.Rect.intersect(st.clip_rect, cr)
+                        st.clip_rect = if inter != null { inter } else { geom.Rect.new(0.0, 0.0, 0.0, 0.0) }
+                    } else {
+                        st.has_clip = true
+                        st.clip_rect = cr
+                    }
+                }
+            }
+        }
+    }
+
+    if strings.eq(tag, "svg") || strings.eq(tag, "g") {
+        if strings.eq(tag, "g") && st.opacity < 0.9999 {
+            st.group_id = wc.next_group
+            wc.next_group += 1
+            st.group_opacity = st.opacity * parent_st.group_opacity
+            st.opacity = 1.0
+        }
+        var ch = node.first_child
+        loop ch != null {
+            walk_node(wc, ch, st, use_depth)
+            if wc.failed { return }
+            ch = ch.next_sibling
+        }
+        return
+    }
+
+    if strings.eq(tag, "use") {
+        if use_depth >= MAX_USE_DEPTH {
+            wc.failed = true
+            wc.error = SvgErr { reason: "SVG <use> cycle or depth limit exceeded" }
+            return
+        }
+        var href = node.get_attr("href")
+        if href == null { href = node.get_attr("xlink:href") }
+        if href == null || href.len < 2 || href[0] != '#' {
+            if wc.strict { wc.failed = true; wc.error = SvgErr { reason: "invalid <use> href" } }
+            return
+        }
+        let target = find_by_id(wc.root, href[1..href.len])
+        if target == null {
+            if wc.strict { wc.failed = true; wc.error = SvgErr { reason: "unresolved <use> reference" } }
+            return
+        }
+        let ux = attr_f64(node, "x", 0.0)
+        let uy = attr_f64(node, "y", 0.0)
+        if ux != 0.0 || uy != 0.0 {
+            st.xf = path.Affine.mul(st.xf, path.Affine.translate(ux, uy))
+        }
+        walk_node(wc, target, st, use_depth + 1)
+        return
+    }
+
+    // Geometry leaf elements
+    var g = path.Path.new(wc.doc.alloc)
+    var built = false
+    if strings.eq(tag, "path") {
+        let d_attr = node.get_attr("d")
+        if d_attr != null {
+            svg_path.parse(d_attr, &g) catch |pe| {
+                g.free()
+                wc.failed = true
+                wc.error = SvgErr { reason: pe.reason }
+                return
+            }
+            built = true
+        }
+    } else if strings.eq(tag, "rect") {
+        let x = attr_f64(node, "x", 0.0)
+        let y = attr_f64(node, "y", 0.0)
+        let w = attr_f64(node, "width", 0.0)
+        let h = attr_f64(node, "height", 0.0)
+        var rx = attr_f64(node, "rx", 0.0)
+        var ry = attr_f64(node, "ry", 0.0)
+        if rx > 0.0 && ry == 0.0 { ry = rx }
+        if ry > 0.0 && rx == 0.0 { rx = ry }
+        built = g.rounded_rect(x, y, w, h, rx, ry)
+    } else if strings.eq(tag, "circle") {
+        built = g.circle(attr_f64(node, "cx", 0.0), attr_f64(node, "cy", 0.0), attr_f64(node, "r", 0.0))
+    } else if strings.eq(tag, "ellipse") {
+        built = g.ellipse(attr_f64(node, "cx", 0.0), attr_f64(node, "cy", 0.0), attr_f64(node, "rx", 0.0), attr_f64(node, "ry", 0.0))
+    } else if strings.eq(tag, "line") {
+        built = g.move_to(attr_f64(node, "x1", 0.0), attr_f64(node, "y1", 0.0)) &&
+                g.line_to(attr_f64(node, "x2", 0.0), attr_f64(node, "y2", 0.0))
+    } else if strings.eq(tag, "polyline") || strings.eq(tag, "polygon") {
+        let pts_a = node.get_attr("points")
+        if pts_a != null {
+            var nums = vec.Vec.new[f64](wc.doc.alloc)
+            defer nums.free()
+            parse_nums_list(pts_a, &nums)
+            var idx: i64 = 0
+            loop idx + 1 < nums.len {
+                if idx == 0 { _ = g.move_to(nums.ptr[0], nums.ptr[1]) } else { _ = g.line_to(nums.ptr[idx], nums.ptr[idx + 1]) }
+                idx += 2
+            }
+            if strings.eq(tag, "polygon") && nums.len >= 4 { g.close() }
+            built = true
+        }
+    } else if wc.strict {
+        g.free()
+        wc.failed = true
+        wc.error = SvgErr { reason: "unsupported SVG element" }
+        return
+    }
+
+    if built && !g.empty() {
+        var has_grad = false
+        var grad = paint.Gradient {}
+        var grad_us = false
+        if st.fill_grad_id.len > 0 {
+            let gn = find_by_id(wc.root, st.fill_grad_id)
+            if gn != null {
+                has_grad = parse_gradient_node(gn, &grad, &grad_us, wc.doc.alloc)
+            }
+        }
+        wc.doc.shapes.push(SvgShape {
+            geom: g,
+            transform: st.xf,
+            fill: st.fill,
+            has_fill_grad: has_grad,
+            fill_grad: grad,
+            fill_grad_user_space: grad_us,
+            fill_rule: st.fill_rule,
+            stroke: st.stroke,
+            stroke_style: st.stroke_style,
+            dash_pat: st.dash_pat,
+            dash_len: st.dash_len,
+            dash_offset: st.dash_offset,
+            opacity: st.opacity,
+            group_id: st.group_id,
+            group_opacity: st.group_opacity,
+            has_clip: st.has_clip,
+            clip_rect: st.clip_rect,
+        })
+    } else {
+        g.free()
+    }
+}
+
+/// Parses an SVG document from UTF-8 bytes into an owned `SvgDoc`.
+up fn parse(src: str, strict: bool, alloc: mem.Allocator) -> SvgDoc ! SvgErr {
+    if src.len == 0 || src.len > MAX_SVG_BYTES {
+        return err(SvgErr { reason: "SVG source empty or exceeds 256 KiB limit" })
+    }
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    let root = xml.parse(src, &arena) catch {
+        return err(SvgErr { reason: "malformed XML in SVG document" })
+    }
+    if !strings.eq(root.tag, "svg") {
+        return err(SvgErr { reason: "root element must be <svg>" })
+    }
+
+    var doc = SvgDoc.new(alloc)
+    let vb_a = root.get_attr("viewBox")
+    if vb_a != null {
+        var nums = vec.Vec.new[f64](&arena)
+        parse_nums_list(vb_a, &nums)
+        if nums.len >= 4 && nums.ptr[2] > 0.0 && nums.ptr[3] > 0.0 {
+            doc.viewbox = geom.Rect.new(nums.ptr[0], nums.ptr[1], nums.ptr[2], nums.ptr[3])
+            doc.width = nums.ptr[2]
+            doc.height = nums.ptr[3]
+        }
+    }
+    let wa = root.get_attr("width")
+    if wa != null {
+        let wv = parse_f64_simple(wa)
+        if wv != null && wv > 0.0 { doc.width = wv }
+    }
+    let ha = root.get_attr("height")
+    if ha != null {
+        let hv = parse_f64_simple(ha)
+        if hv != null && hv > 0.0 { doc.height = hv }
+    }
+
+    var wc = WalkCtx { root: root, doc: &doc, strict: strict }
+    walk_node(&wc, root, Inherited {}, 0)
+    if wc.failed {
+        doc.free()
+        return err(wc.error)
+    }
+    return ok(doc)
+}
+
+fn resolve_paint_rgba(ps: PaintSpec, current_rgb: u32, extra_opacity: f64) -> ?raster.Rgba {
+    if ps.mode == PaintMode.None { return null }
+    let rgb = if ps.mode == PaintMode.CurrentColor { current_rgb } else { ps.rgb }
+    let a = math.clamp_f64(ps.opacity * extra_opacity * 255.0 + 0.5, 0.0, 255.0) as u8
+    if a == 0 { return null }
+    return raster.rgba_from_hex(rgb, a)
+}
+
+fn composite_surface_over(dst: *raster.Surface, src: *raster.Surface, group_alpha: f64) {
+    loop y in 0..(src.height as i64) {
+        if y >= dst.height as i64 { break }
+        let srow = y * src.stride as i64
+        let drow = y * dst.stride as i64
+        loop x in 0..(src.width as i64) {
+            if x >= dst.width as i64 { break }
+            let sp = srow + x * 4
+            let sa = (src.rgba.ptr[sp + 3] as f64 / 255.0) * group_alpha
+            if sa <= 1e-6 { continue }
+            let dp = drow + x * 4
+            let da = dst.rgba.ptr[dp + 3] as f64 / 255.0
+            let inv_sa = 1.0 - sa
+            let oa = sa + da * inv_sa
+            if oa <= 1e-9 { continue }
+            let inv_oa = 1.0 / oa
+            let sr = src.rgba.ptr[sp] as f64 / 255.0
+            let sg = src.rgba.ptr[sp + 1] as f64 / 255.0
+            let sb = src.rgba.ptr[sp + 2] as f64 / 255.0
+            let dr = dst.rgba.ptr[dp] as f64 / 255.0
+            let dg = dst.rgba.ptr[dp + 1] as f64 / 255.0
+            let db = dst.rgba.ptr[dp + 2] as f64 / 255.0
+            dst.rgba.ptr[dp] = math.clamp_f64((sr * sa + dr * da * inv_sa) * inv_oa * 255.0 + 0.5, 0.0, 255.0) as u8
+            dst.rgba.ptr[dp + 1] = math.clamp_f64((sg * sa + dg * da * inv_sa) * inv_oa * 255.0 + 0.5, 0.0, 255.0) as u8
+            dst.rgba.ptr[dp + 2] = math.clamp_f64((sb * sa + db * da * inv_sa) * inv_oa * 255.0 + 0.5, 0.0, 255.0) as u8
+            dst.rgba.ptr[dp + 3] = math.clamp_f64(oa * 255.0 + 0.5, 0.0, 255.0) as u8
+        }
+    }
+}
+
+/// Renders `doc` fitted into `dst` (preserving viewBox aspect ratio, centered) with `current_rgb`
+/// for `currentColor` paints. Isolated `<g opacity="...">` groups composite once over `dst`.
+up fn SvgDoc.render(doc: *SvgDoc, rast: *raster.Rasterizer, dst: *raster.Surface, current_rgb: u32) {
+    if dst.width <= 0 || dst.height <= 0 || doc.viewbox.w <= 0.0 || doc.viewbox.h <= 0.0 { return }
+    let sx = dst.width as f64 / doc.viewbox.w
+    let sy = dst.height as f64 / doc.viewbox.h
+    let s = if sx < sy { sx } else { sy }
+    let ox = (dst.width as f64 - doc.viewbox.w * s) * 0.5 - doc.viewbox.x * s
+    let oy = (dst.height as f64 - doc.viewbox.h * s) * 0.5 - doc.viewbox.y * s
+    let fit = path.Affine { a: s, b: 0.0, c: 0.0, d: s, e: ox, f: oy }
+    let full_clip = raster.clip_rect(0, 0, dst.width, dst.height)
+
+    var group_surf = raster.Surface.new(doc.alloc)
+    defer group_surf.free()
+    var active_gid: i32 = 0
+    var active_gop: f64 = 1.0
+
+    loop i in 0..doc.shapes.len {
+        let sh = &doc.shapes.ptr[i]
+        // Flush previous isolated group if group_id changed
+        if active_gid > 0 && sh.group_id != active_gid {
+            composite_surface_over(dst, &group_surf, active_gop)
+            active_gid = 0
+        }
+        var target = dst
+        if sh.group_id > 0 && sh.group_opacity < 0.9999 {
+            if active_gid != sh.group_id {
+                if group_surf.width != dst.width || group_surf.height != dst.height {
+                    _ = group_surf.resize(dst.width, dst.height, dst.width * 4)
+                }
+                group_surf.clear(raster.Rgba { r: 0, g: 0, b: 0, a: 0 })
+                active_gid = sh.group_id
+                active_gop = sh.group_opacity
+            }
+            target = &group_surf
+        }
+
+        let xf = path.Affine.mul(fit, sh.transform)
+        var clip = full_clip
+        if sh.has_clip {
+            let p0 = fit.apply(geom.pt(sh.clip_rect.x, sh.clip_rect.y))
+            let p1 = fit.apply(geom.pt(sh.clip_rect.x + sh.clip_rect.w, sh.clip_rect.y + sh.clip_rect.h))
+            clip = raster.clip_rect(
+                math.floor(math.min_f64(p0.x, p1.x)) as i32,
+                math.floor(math.min_f64(p0.y, p1.y)) as i32,
+                math.ceil(math.max_f64(p0.x, p1.x)) as i32,
+                math.ceil(math.max_f64(p0.y, p1.y)) as i32,
+            )
+        }
+
+        if sh.has_fill_grad {
+            var grad = sh.fill_grad
+            if !sh.fill_grad_user_space {
+                let bb = sh.geom.bounds(path.Affine.identity(), 0.25, doc.alloc)
+                if bb.w > 1e-6 && bb.h > 1e-6 {
+                    let bbox_xf = path.Affine { a: bb.w, b: 0.0, c: 0.0, d: bb.h, e: bb.x, f: bb.y }
+                    grad.transform = path.Affine.mul(bbox_xf, grad.transform)
+                }
+            }
+            paint.fill_gradient(rast, &sh.geom, xf, sh.fill_rule, clip, &grad, target, doc.alloc)
+        } else {
+            let fill_col = resolve_paint_rgba(sh.fill, current_rgb, sh.opacity)
+            if fill_col != null {
+                rast.fill_rgba(&sh.geom, xf, sh.fill_rule, clip, fill_col, target)
+            }
+        }
+        let stroke_col = resolve_paint_rgba(sh.stroke, current_rgb, sh.opacity)
+        if stroke_col != null && sh.stroke_style.width > 0.0 {
+            var st = sh.stroke_style
+            st.width = sh.stroke_style.width * s
+            if sh.dash_len > 0 {
+                var dashed = path.Path.new(doc.alloc)
+                defer dashed.free()
+                if paint.dash_path(&sh.geom, sh.dash_pat[0..(sh.dash_len as i64)], sh.dash_offset, 0.25, &dashed, doc.alloc) {
+                    rast.stroke_rgba(&dashed, xf, st, clip, stroke_col, target)
+                }
+            } else {
+                rast.stroke_rgba(&sh.geom, xf, st, clip, stroke_col, target)
+            }
+        }
+    }
+    if active_gid > 0 {
+        composite_surface_over(dst, &group_surf, active_gop)
+    }
+}

@@ -1,0 +1,444 @@
+//! Milestone 12 — Explicit little-endian versioned `.snav` binary navmesh serialization,
+//! pre-allocation validation, FNV-1a integrity verification, and `.navgeo` text geometry parser.
+//!
+//! Pure Strata, zero raw pointer dumps, zero compiler padding, zero filesystem I/O in kit.
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.nav.mesh as nm
+use kit.math.linalg as la
+use std.mem
+use std.vec
+
+up let SNAV_VERSION: u32 = 1
+up let SNAV_HEADER_BYTES: i64 = 100
+
+up type BakeErr: u8 =
+    | Truncated = 0
+    | BadMagic = 1
+    | UnsupportedVersion = 2
+    | ChecksumMismatch = 3
+    | CorruptDirectory = 4
+    | ProfileMismatch = 5
+    | InvalidData = 6
+
+fn put_u16(o: *vec.Vec[u8], v: u16) {
+    o.push((v & 255) as u8)
+    o.push(((v >> 8) & 255) as u8)
+}
+
+fn put_u32(o: *vec.Vec[u8], v: u32) {
+    o.push((v & 255) as u8)
+    o.push(((v >> 8) & 255) as u8)
+    o.push(((v >> 16) & 255) as u8)
+    o.push(((v >> 24) & 255) as u8)
+}
+
+fn put_u64(o: *vec.Vec[u8], v: u64) {
+    loop i in 0..8 { o.push(((v >> ((i * 8) as u64)) & 255) as u8) }
+}
+
+fn put_f64(o: *vec.Vec[u8], v: f64) {
+    let p = &v as *u8
+    loop i in 0..8 { o.push(p[i]) }
+}
+
+fn put_v3(o: *vec.Vec[u8], v: la.Vec3) {
+    put_f64(o, v.x); put_f64(o, v.y); put_f64(o, v.z)
+}
+
+fn put_poly_ref(o: *vec.Vec[u8], r: nt.PolyRef) {
+    put_u32(o, r.tile_id); put_u16(o, r.poly_idx); put_u16(o, r.gen)
+}
+
+fn get_u16(d: []u8, off: i64) -> u16 {
+    return (d[off] as u16) | ((d[off + 1] as u16) << 8)
+}
+
+fn get_u32(d: []u8, off: i64) -> u32 {
+    return (d[off] as u32) | ((d[off + 1] as u32) << 8) | ((d[off + 2] as u32) << 16) | ((d[off + 3] as u32) << 24)
+}
+
+fn get_u64(d: []u8, off: i64) -> u64 {
+    var v: u64 = 0
+    loop i in 0..8 { v = v | ((d[off + i] as u64) << ((i * 8) as u64)) }
+    return v
+}
+
+fn get_f64(d: []u8, off: i64) -> f64 {
+    var v: f64 = 0.0
+    let p = &v as *u8
+    loop i in 0..8 { p[i] = d[off + i] }
+    return v
+}
+
+fn get_v3(d: []u8, off: i64) -> la.Vec3 {
+    return la.vec3(get_f64(d, off), get_f64(d, off + 8), get_f64(d, off + 16))
+}
+
+fn get_poly_ref(d: []u8, off: i64) -> nt.PolyRef {
+    return nt.PolyRef { tile_id: get_u32(d, off), poly_idx: get_u16(d, off + 4), gen: get_u16(d, off + 6) }
+}
+
+fn area_from_u8(u: u8) -> nt.AreaId {
+    if u == 1 { return nt.AreaId.Walkable }
+    if u == 2 { return nt.AreaId.Road }
+    if u == 3 { return nt.AreaId.HighCost }
+    if u == 4 { return nt.AreaId.Ramp }
+    if u == 5 { return nt.AreaId.Stairs }
+    if u == 6 { return nt.AreaId.Tunnel }
+    if u == 7 { return nt.AreaId.Bridge }
+    if u == 8 { return nt.AreaId.Lift }
+    return nt.AreaId.Blocked
+}
+
+fn link_kind_from_u8(u: u8) -> nm.LinkKind {
+    if u == 1 { return nm.LinkKind.Lift }
+    if u == 2 { return nm.LinkKind.ExtendingBridge }
+    if u == 3 { return nm.LinkKind.GapJump }
+    if u == 4 { return nm.LinkKind.OneWayDrop }
+    return nm.LinkKind.Shutter
+}
+
+/// Serializes `mesh` deterministically into versioned little-endian `.snav` bytes.
+up fn bake_navmesh(alloc: mem.Allocator, mesh: *nm.NavMesh, source_fingerprint: u64) -> vec.Vec[u8] {
+    var payload = vec.Vec.new[u8](alloc)
+    defer payload.free()
+
+    let n_tiles = mesh.tiles.len
+    let n_links = mesh.links.len
+
+    // Build tile blocks first so we know exact directory offsets
+    var tile_blobs = vec.Vec.new[u8](alloc)
+    defer tile_blobs.free()
+    var dir_off = vec.Vec.new[u32](alloc); defer dir_off.free()
+    var dir_len = vec.Vec.new[u32](alloc); defer dir_len.free()
+
+    loop ti in 0..n_tiles {
+        let t = &mesh.tiles.ptr[ti]
+        let start = tile_blobs.len as u32
+        put_f64(&tile_blobs, t.min_x)
+        put_f64(&tile_blobs, t.max_x)
+        put_f64(&tile_blobs, t.min_z)
+        put_f64(&tile_blobs, t.max_z)
+        loop pi in 0..t.polys.len {
+            let p = &t.polys.ptr[pi]
+            loop v in 0..4 { put_v3(&tile_blobs, p.verts[v]) }
+            put_v3(&tile_blobs, p.center)
+            put_f64(&tile_blobs, p.min_x); put_f64(&tile_blobs, p.max_x)
+            put_f64(&tile_blobs, p.min_y); put_f64(&tile_blobs, p.max_y)
+            put_f64(&tile_blobs, p.min_z); put_f64(&tile_blobs, p.max_z)
+            tile_blobs.push(p.area as u8)
+            tile_blobs.push(p.vert_count)
+            tile_blobs.push(0); tile_blobs.push(0)
+            put_u32(&tile_blobs, p.region as u32)
+            put_u32(&tile_blobs, p.portal_start as u32)
+            put_u32(&tile_blobs, p.portal_count as u32)
+        }
+        loop ki in 0..t.portals.len {
+            let prt = t.portals.ptr[ki]
+            put_poly_ref(&tile_blobs, prt.target)
+            put_v3(&tile_blobs, prt.left)
+            put_v3(&tile_blobs, prt.right)
+            put_f64(&tile_blobs, prt.width)
+            tile_blobs.push(if prt.is_cross_tile { 1 } else { 0 })
+            tile_blobs.push(0); tile_blobs.push(0); tile_blobs.push(0)
+        }
+        dir_off.push(start)
+        dir_len.push((tile_blobs.len as u32) - start)
+    }
+
+    // Payload layout:
+    //   [Tile Directory: n_tiles * 32 bytes]
+    //   [Tile Blobs: tile_blobs.len bytes]
+    //   [Links: n_links * 112 bytes]
+    let blobs_base = (n_tiles * 32) as u32
+    loop ti in 0..n_tiles {
+        let t = &mesh.tiles.ptr[ti]
+        put_u32(&payload, t.tile_id)
+        put_u32(&payload, t.tx as u32)
+        put_u32(&payload, t.tz as u32)
+        put_u16(&payload, t.gen)
+        payload.push(if t.active { 1 } else { 0 })
+        payload.push(0)
+        put_u32(&payload, t.polys.len as u32)
+        put_u32(&payload, t.portals.len as u32)
+        put_u32(&payload, blobs_base + dir_off.ptr[ti])
+        put_u32(&payload, dir_len.ptr[ti])
+    }
+    loop i in 0..tile_blobs.len { payload.push(tile_blobs.ptr[i]) }
+
+    loop li in 0..n_links {
+        let lk = mesh.links.ptr[li]
+        put_u32(&payload, lk.ref_id.id)
+        put_u16(&payload, lk.ref_id.gen)
+        payload.push(lk.kind as u8)
+        let flags: u8 = (if lk.bidirectional { 1 } else { 0 }) | (if lk.enabled { 2 } else { 0 })
+        payload.push(flags)
+        put_v3(&payload, lk.start_pos)
+        put_v3(&payload, lk.end_pos)
+        put_poly_ref(&payload, lk.start_poly)
+        put_poly_ref(&payload, lk.end_poly)
+        put_f64(&payload, lk.cost)
+        put_f64(&payload, lk.duration)
+        put_u32(&payload, lk.required_cap)
+        put_u32(&payload, lk.resource_id)
+        put_u32(&payload, lk.capacity as u32)
+        put_u32(&payload, 0)
+    }
+
+    // Header (100 bytes), checksum slot [36..44] initially zeroed, then filled with FNV-1a over
+    // header[0..36] + header[44..100] + payload!
+    var out = vec.Vec.new[u8](alloc)
+    out.push('S' as u8); out.push('N' as u8); out.push('A' as u8); out.push('V' as u8)
+    put_u32(&out, SNAV_VERSION)
+    out.push(mesh.cfg.profile as u8)
+    out.push(0) // 0 = little-endian
+    put_u16(&out, 0)
+    put_u32(&out, n_tiles as u32)
+    put_u32(&out, n_links as u32)
+    put_u32(&out, mesh.cfg.tile_cells as u32)
+    put_u32(&out, mesh.cfg.border_cells as u32)
+    put_u64(&out, source_fingerprint)
+    put_u64(&out, 0) // checksum placeholder [36..44]
+    put_f64(&out, mesh.cfg.cell_size)
+    put_f64(&out, mesh.cfg.cell_height)
+    put_f64(&out, mesh.cfg.max_slope_deg)
+    put_f64(&out, mesh.cfg.agent_height)
+    put_f64(&out, mesh.cfg.agent_radius)
+    put_f64(&out, mesh.cfg.max_step)
+    put_f64(&out, mesh.cfg.max_drop)
+
+    loop i in 0..payload.len { out.push(payload.ptr[i]) }
+
+    var h = nt.fnv1a_init()
+    loop i in 0..36 { h = nt.fnv1a_byte(h, out.ptr[i]) }
+    loop i in 44..out.len { h = nt.fnv1a_byte(h, out.ptr[i]) }
+    loop i in 0..8 { out.ptr[36 + i] = ((h >> ((i * 8) as u64)) & 255) as u8 }
+    return out
+}
+
+/// Validates and loads a `.snav` buffer into an owned `NavMesh`.
+/// If `check_profile` is true, rejects buffers baked for a different `expected_profile`.
+/// Guarantees zero leaked memory on every error path!
+up fn load_navmesh(
+    alloc: mem.Allocator,
+    data: []u8,
+    check_profile: bool,
+    expected_profile: nt.ProfileId,
+) -> nm.NavMesh ! BakeErr {
+    if data.len < SNAV_HEADER_BYTES { return err(BakeErr.Truncated) }
+    if data[0] != ('S' as u8) || data[1] != ('N' as u8) || data[2] != ('A' as u8) || data[3] != ('V' as u8) {
+        return err(BakeErr.BadMagic)
+    }
+    if get_u32(data, 4) != SNAV_VERSION { return err(BakeErr.UnsupportedVersion) }
+    let prof_u = data[8]
+    if prof_u > 1 || data[9] != 0 { return err(BakeErr.InvalidData) }
+    let prof = if prof_u == 0 { nt.ProfileId.Pedestrian } else { nt.ProfileId.Cart }
+    if check_profile && prof != expected_profile { return err(BakeErr.ProfileMismatch) }
+
+    let n_tiles = get_u32(data, 12) as i64
+    let n_links = get_u32(data, 16) as i64
+    let tile_cells = get_u32(data, 20) as i32
+    let border_cells = get_u32(data, 24) as i32
+    let expected_csum = get_u64(data, 36)
+
+    if n_tiles > 4096 || n_links > 65536 { return err(BakeErr.CorruptDirectory) }
+    var h = nt.fnv1a_init()
+    loop i in 0..36 { h = nt.fnv1a_byte(h, data[i]) }
+    loop i in 44..data.len { h = nt.fnv1a_byte(h, data[i]) }
+    if h != expected_csum { return err(BakeErr.ChecksumMismatch) }
+    let payload = data[SNAV_HEADER_BYTES..data.len]
+
+    var cfg = if prof == nt.ProfileId.Cart { nt.BuildConfig.cart() } else { nt.BuildConfig.pedestrian() }
+    cfg.tile_cells = tile_cells
+    cfg.border_cells = border_cells
+    cfg.cell_size = get_f64(data, 44)
+    cfg.cell_height = get_f64(data, 52)
+    cfg.max_slope_deg = get_f64(data, 60)
+    cfg.agent_height = get_f64(data, 68)
+    cfg.agent_radius = get_f64(data, 76)
+    cfg.max_step = get_f64(data, 84)
+    cfg.max_drop = get_f64(data, 92)
+    if cfg.validate() != nt.NavStatus.Ok { return err(BakeErr.InvalidData) }
+
+    let dir_bytes = n_tiles * 32
+    let links_bytes = n_links * 104
+    if dir_bytes + links_bytes > payload.len { return err(BakeErr.Truncated) }
+
+    var mesh = nm.NavMesh.new(alloc, cfg)
+
+    // Parse tiles
+    var max_blob_end = dir_bytes
+    loop ti in 0..n_tiles {
+        let doff = ti * 32
+        let tid = get_u32(payload, doff)
+        let tx = get_u32(payload, doff + 4) as i32
+        let tz = get_u32(payload, doff + 8) as i32
+        let gen = get_u16(payload, doff + 12)
+        let active = payload[doff + 14] != 0
+        let n_polys = get_u32(payload, doff + 16) as i64
+        let n_portals = get_u32(payload, doff + 20) as i64
+        let boff = get_u32(payload, doff + 24) as i64
+        let blen = get_u32(payload, doff + 28) as i64
+
+        if n_polys > 8192 || n_portals > 65536 || boff < dir_bytes || blen < 32 || boff + blen > payload.len - links_bytes {
+            mesh.destroy(); return err(BakeErr.CorruptDirectory)
+        }
+        let expected_blen = 32 + n_polys * 184 + n_portals * 68
+        if blen != expected_blen { mesh.destroy(); return err(BakeErr.CorruptDirectory) }
+        if boff + blen > max_blob_end { max_blob_end = boff + blen }
+
+        var tile = nm.NavTile {
+            alloc: alloc,
+            tile_id: tid, tx: tx, tz: tz, gen: gen, active: active,
+            min_x: get_f64(payload, boff),
+            max_x: get_f64(payload, boff + 8),
+            min_z: get_f64(payload, boff + 16),
+            max_z: get_f64(payload, boff + 24),
+            polys: vec.Vec.new[nm.NavPoly](alloc),
+            portals: vec.Vec.new[nm.Portal](alloc),
+        }
+        var cur = boff + 32
+        loop _ in 0..n_polys {
+            var p = nm.NavPoly {}
+            loop v in 0..4 {
+                p.verts[v] = get_v3(payload, cur); cur += 24
+                if !nt.is_finite_v3(p.verts[v]) { tile.destroy(); mesh.destroy(); return err(BakeErr.InvalidData) }
+            }
+            p.center = get_v3(payload, cur); cur += 24
+            p.min_x = get_f64(payload, cur); p.max_x = get_f64(payload, cur + 8)
+            p.min_y = get_f64(payload, cur + 16); p.max_y = get_f64(payload, cur + 24)
+            p.min_z = get_f64(payload, cur + 32); p.max_z = get_f64(payload, cur + 40)
+            cur += 48
+            p.area = area_from_u8(payload[cur])
+            p.vert_count = payload[cur + 1]
+            cur += 4
+            p.region = get_u32(payload, cur) as i32; cur += 4
+            p.portal_start = get_u32(payload, cur) as i32; cur += 4
+            p.portal_count = get_u32(payload, cur) as i32; cur += 4
+            if p.vert_count < 3 || p.vert_count > 4 || p.portal_start < 0 || p.portal_count < 0 || (p.portal_start + p.portal_count) as i64 > n_portals {
+                tile.destroy(); mesh.destroy(); return err(BakeErr.InvalidData)
+            }
+            tile.polys.push(p)
+        }
+        loop _ in 0..n_portals {
+            let tgt = get_poly_ref(payload, cur); cur += 8
+            let lft = get_v3(payload, cur); cur += 24
+            let rgt = get_v3(payload, cur); cur += 24
+            let wd = get_f64(payload, cur); cur += 8
+            let xtile = payload[cur] != 0; cur += 4
+            if !nt.is_finite_v3(lft) || !nt.is_finite_v3(rgt) || !nt.is_finite(wd) || wd <= 0.0 {
+                tile.destroy(); mesh.destroy(); return err(BakeErr.InvalidData)
+            }
+            tile.portals.push(nm.Portal { target: tgt, left: lft, right: rgt, width: wd, is_cross_tile: xtile })
+        }
+        mesh.tiles.push(tile)
+    }
+
+    // Parse links
+    var loff = payload.len - links_bytes
+    if loff < max_blob_end { mesh.destroy(); return err(BakeErr.CorruptDirectory) }
+    loop _ in 0..n_links {
+        let lid = get_u32(payload, loff)
+        let lgen = get_u16(payload, loff + 4)
+        let kind = link_kind_from_u8(payload[loff + 6])
+        let flags = payload[loff + 7]
+        loff += 8
+        let sp = get_v3(payload, loff); loff += 24
+        let ep = get_v3(payload, loff); loff += 24
+        let spr = get_poly_ref(payload, loff); loff += 8
+        let epr = get_poly_ref(payload, loff); loff += 8
+        let cost = get_f64(payload, loff); loff += 8
+        let dur = get_f64(payload, loff); loff += 8
+        let cap = get_u32(payload, loff); loff += 4
+        let rid = get_u32(payload, loff); loff += 4
+        let capacity = get_u32(payload, loff) as i32; loff += 8
+        if !nt.is_finite_v3(sp) || !nt.is_finite_v3(ep) || !nt.is_finite(cost) || cost < 0.0 {
+            mesh.destroy(); return err(BakeErr.InvalidData)
+        }
+        mesh.links.push(nm.NavLink {
+            ref_id: nt.LinkRef { id: lid, gen: lgen },
+            kind: kind,
+            start_pos: sp, end_pos: ep,
+            start_poly: spr, end_poly: epr,
+            bidirectional: (flags & 1) != 0,
+            enabled: (flags & 2) != 0,
+            cost: cost, duration: dur,
+            required_cap: cap, resource_id: rid, capacity: capacity,
+        })
+    }
+
+    if !nm.validate_mesh(&mesh).valid {
+        mesh.destroy()
+        return err(BakeErr.InvalidData)
+    }
+    return ok(mesh)
+}
+
+// ===========================================================================
+// Documented `.navgeo` Text Geometry Parser (for external CLI input)
+// Format lines: `box x0 y0 z0 x1 y1 z1 area_u8` or `# comment`
+// ===========================================================================
+
+fn skip_ws(s: []u8, pos: *i64) {
+    loop pos.* < s.len && (s[pos.*] == ' ' || s[pos.*] == '\t') { pos.* += 1 }
+}
+
+fn parse_f64_tok(s: []u8, pos: *i64, ok_out: *bool) -> f64 {
+    skip_ws(s, pos)
+    if pos.* >= s.len { ok_out.* = false; return 0.0 }
+    var sign = 1.0
+    if s[pos.*] == '-' { sign = -1.0; pos.* += 1 }
+    var whole = 0.0
+    var digits = 0
+    loop pos.* < s.len && s[pos.*] >= '0' && s[pos.*] <= '9' {
+        whole = whole * 10.0 + ((s[pos.*] - '0') as f64)
+        pos.* += 1; digits += 1
+    }
+    var frac = 0.0
+    var sc = 0.1
+    if pos.* < s.len && s[pos.*] == '.' {
+        pos.* += 1
+        loop pos.* < s.len && s[pos.*] >= '0' && s[pos.*] <= '9' {
+            frac += ((s[pos.*] - '0') as f64) * sc
+            sc *= 0.1; pos.* += 1; digits += 1
+        }
+    }
+    if digits == 0 { ok_out.* = false; return 0.0 }
+    ok_out.* = true
+    return sign * (whole + frac)
+}
+
+/// Parses a `.navgeo` UTF-8 text geometry description into `InputScene`.
+up fn parse_navgeo(alloc: mem.Allocator, text: []u8) -> nr.InputScene ! BakeErr {
+    var sc = nr.InputScene.new(alloc)
+    var i: i64 = 0
+    loop i < text.len {
+        let line_start = i
+        loop i < text.len && text[i] != '\n' { i += 1 }
+        var line_end = i
+        if line_end > line_start && text[line_end - 1] == '\r' { line_end -= 1 }
+        if i < text.len { i += 1 }
+
+        var p = line_start
+        skip_ws(text[0..line_end], &p)
+        if p >= line_end || text[p] == '#' { continue }
+        if p + 3 <= line_end && text[p] == 'b' && text[p + 1] == 'o' && text[p + 2] == 'x' {
+            p += 3
+            var tok_ok = true
+            let x0 = parse_f64_tok(text[0..line_end], &p, &tok_ok); if !tok_ok { sc.destroy(); return err(BakeErr.InvalidData) }
+            let y0 = parse_f64_tok(text[0..line_end], &p, &tok_ok); if !tok_ok { sc.destroy(); return err(BakeErr.InvalidData) }
+            let z0 = parse_f64_tok(text[0..line_end], &p, &tok_ok); if !tok_ok { sc.destroy(); return err(BakeErr.InvalidData) }
+            let x1 = parse_f64_tok(text[0..line_end], &p, &tok_ok); if !tok_ok { sc.destroy(); return err(BakeErr.InvalidData) }
+            let y1 = parse_f64_tok(text[0..line_end], &p, &tok_ok); if !tok_ok { sc.destroy(); return err(BakeErr.InvalidData) }
+            let z1 = parse_f64_tok(text[0..line_end], &p, &tok_ok); if !tok_ok { sc.destroy(); return err(BakeErr.InvalidData) }
+            let area_f = parse_f64_tok(text[0..line_end], &p, &tok_ok); if !tok_ok { sc.destroy(); return err(BakeErr.InvalidData) }
+            let area = area_from_u8(area_f as u8)
+            _ = sc.add_box(la.vec3(x0, y0, z0), la.vec3(x1, y1, z1), area)
+        } else {
+            sc.destroy()
+            return err(BakeErr.InvalidData)
+        }
+    }
+    return ok(sc)
+}

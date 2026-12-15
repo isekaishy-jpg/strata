@@ -1,0 +1,293 @@
+//! Generic dynamically growable double-ended queue (`Deque[T]`) backed by a power-of-two ring buffer.
+//! Provides amortized O(1) `push_front`, `push_back`, `pop_front`, `pop_back`, and O(1) indexed `get`.
+
+use std.mem
+test use std.testing
+
+/// A double-ended queue. It takes its allocator once, when made, and makes every allocation
+/// and free through it.
+up type Deque[T] = {
+    ptr: *T,
+    head: i64,
+    len: i64,
+    cap: i64,
+    alloc: mem.Allocator,
+    // `--debug` builds only: the changes that ended views.
+    changes: u32 = 0,
+}
+
+/// An empty `Deque[T]` allocating from `alloc`, which must outlive it; the first push
+/// allocates.
+up fn Deque.new[T](alloc: mem.Allocator) -> Deque[T] {
+    // No buffer yet: the pointer is only aligned (`mem.view`'s empty slice).
+    return Deque[T] { ptr: alignof(T) as *T, head: 0, len: 0, cap: 0, alloc: alloc }
+}
+
+/// An empty `Deque[T]` allocating from `alloc`, with at least `min_cap` slots (rounded up to a
+/// power of two).
+up fn Deque.with_capacity[T](alloc: mem.Allocator, min_cap: i64) -> Deque[T] {
+    var cap: i64 = 8
+    loop cap < min_cap {
+        cap <<= 1
+    }
+    return Deque[T] { ptr: mem.alloc_array[T](alloc, cap), head: 0, len: 0, cap: cap, alloc: alloc }
+}
+
+/// Give all memory owned by `d` back to its allocator.
+up fn Deque.free[T](d: *Deque[T]) {
+    if d.cap > 0 {
+        mem.free_array[T](d.alloc, d.ptr, d.cap)
+        d.ptr = alignof(T) as *T
+        d.head = 0
+        d.len = 0
+        d.cap = 0
+    }
+}
+
+/// Clear all elements without releasing the backing allocation.
+up fn Deque.clear[T](d: *Deque[T]) {
+    d.head = 0
+    d.len = 0
+}
+
+up fn Deque.len[T](d: *Deque[T]) -> i64 {
+    return d.len
+}
+
+up fn Deque.is_empty[T](d: *Deque[T]) -> bool {
+    return d.len == 0
+}
+
+fn deque_grow[T](d: *Deque[T]) {
+    let new_cap = if d.cap == 0 { 8 } else { d.cap * 2 }
+    let new_ptr = mem.alloc_array[T](d.alloc, new_cap)
+    if d.cap > 0 {
+        let mask = d.cap - 1
+        var i: i64 = 0
+        loop i < d.len {
+            new_ptr[i] = d.ptr[(d.head + i) & mask]
+            i += 1
+        }
+        mem.free_array[T](d.alloc, d.ptr, d.cap)
+    }
+    d.ptr = new_ptr
+    d.head = 0
+    d.cap = new_cap
+    if debug_build() {
+        d.changes +%= 1
+    }
+}
+
+/// Push `val` onto the back of `d` (amortized O(1)).
+up fn Deque.push_back[T](d: *Deque[T], val: T) {
+    if d.len == d.cap {
+        deque_grow[T](d)
+    }
+    let idx = (d.head + d.len) & (d.cap - 1)
+    d.ptr[idx] = val
+    d.len += 1
+}
+
+/// Push `val` onto the front of `d` (amortized O(1)).
+up fn Deque.push_front[T](d: *Deque[T], val: T) {
+    if d.len == d.cap {
+        deque_grow[T](d)
+    }
+    d.head = (d.head - 1) & (d.cap - 1)
+    d.ptr[d.head] = val
+    d.len += 1
+}
+
+/// Take the front element off, or null when there is none.
+up fn Deque.pop_front[T](d: *Deque[T]) -> ?T {
+    if d.len == 0 {
+        return null
+    }
+    let val = d.ptr[d.head]
+    d.head = (d.head + 1) & (d.cap - 1)
+    d.len -= 1
+    return val
+}
+
+/// Take the back element off, or null when there is none.
+up fn Deque.pop_back[T](d: *Deque[T]) -> ?T {
+    if d.len == 0 {
+        return null
+    }
+    let idx = (d.head + d.len - 1) & (d.cap - 1)
+    let val = d.ptr[idx]
+    d.len -= 1
+    return val
+}
+
+/// Peek at the front element without removing it.
+up fn Deque.front[T](d: *Deque[T]) -> ?T {
+    if d.len == 0 {
+        return null
+    }
+    return d.ptr[d.head]
+}
+
+/// Peek at the back element without removing it.
+up fn Deque.back[T](d: *Deque[T]) -> ?T {
+    if d.len == 0 {
+        return null
+    }
+    let idx = (d.head + d.len - 1) & (d.cap - 1)
+    return d.ptr[idx]
+}
+
+/// The element at logical index `idx` (0 is the front), or null when `idx` is outside `0..len`.
+up fn Deque.get[T](d: *Deque[T], idx: i64) -> ?T {
+    if idx < 0 || idx >= d.len {
+        return null
+    }
+    let slot = (d.head + idx) & (d.cap - 1)
+    return d.ptr[slot]
+}
+
+/// A walk over a deque's elements from front to back: a view of the deque, which ends when
+/// it changes, as `--debug` builds check on every step.
+up type DequeIter[T] = {
+    deque: *Deque[T],
+    at: i64,
+    len: i64,
+    changes: u32,
+}
+
+up fn DequeIter.next[T](self: *DequeIter[T]) -> ?T {
+    if debug_build() && (self.changes != self.deque.changes || self.len != self.deque.len) {
+        panic("a Deque changed while it was being walked")
+    }
+    if self.at >= self.deque.len {
+        return null
+    }
+    let slot = (self.deque.head + self.at) & (self.deque.cap - 1)
+    self.at += 1
+    return self.deque.ptr[slot]
+}
+
+up fn Deque.iter[T](d: *Deque[T]) -> DequeIter[T] {
+    return DequeIter[T] { deque: d, at: 0, len: d.len, changes: d.changes }
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test type Pair = {
+    k: i64,
+    v: i64,
+}
+
+test "deque" {
+    // 1. Deque[i64] with interleaved front/back pushes across wrap-around & growth
+    var d = Deque.new[i64](&testing.alloc)
+    defer d.free()
+    assert(d.is_empty() && d.len() == 0)
+
+    // Push 10..29 to back, 9..0 to front -> logical sequence 0..29
+    loop i in 10..30 {
+        d.push_back(i)
+    }
+    var j: i64 = 9
+    loop j >= 0 {
+        d.push_front(j)
+        j -= 1
+    }
+    assert(d.len() == 30)
+    let f0 = d.front()
+    let b0 = d.back()
+    assert(f0 != null && f0 == 0 && b0 != null && b0 == 29)
+    loop idx in 0..30 {
+        let g = d.get(idx)
+        assert(g != null && g == idx)
+    }
+    var walked: i64 = 0
+    loop x in d.iter() { walked += x }
+    assert(walked == 435)
+
+    // Pop 5 from front (0..4) and 5 from back (29..25)
+    loop i in 0..5 {
+        let x = d.pop_front()
+        assert(x != null && x == i)
+    }
+    loop i in 0..5 {
+        let x = d.pop_back()
+        assert(x != null && x == 29 - i)
+    }
+    assert(d.len() == 20)
+    let f1 = d.front()
+    let b1 = d.back()
+    assert(f1 != null && f1 == 5 && b1 != null && b1 == 24)
+
+    // Nothing there: null
+    assert(d.get(99) == null && d.get(-1) == null)
+    d.clear()
+    assert(d.is_empty())
+    assert(d.pop_front() == null && d.pop_back() == null && d.front() == null)
+
+    // 2. Generic struct Deque[Pair]
+    var dp = Deque.with_capacity[Pair](&testing.alloc, 4)
+    defer dp.free()
+    dp.push_back(Pair { k: 2, v: 20 })
+    dp.push_front(Pair { k: 1, v: 10 })
+    let p0 = dp.pop_front()
+    let p1 = dp.pop_back()
+    assert(p0 != null && p1 != null)
+    assert(p0.k == 1 && p0.v == 10 && p1.k == 2 && p1.v == 20)
+
+    outln("deque_ok")
+    assert(same_text(printed(), "deque_ok\n"))
+}

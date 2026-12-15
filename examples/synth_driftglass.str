@@ -1,0 +1,277 @@
+//! Driftglass — 90-second continuous scoreless stereo piece built purely on `kit.synth`.
+//!
+//! Strictly ZERO `kit.music`, ZERO notes, ZERO MIDI, ZERO BPM, ZERO sequencer.
+//! Driven solely by two continuous live controls: `light` [0..1] and `distance` [0..1].
+//! Runs in bounded streaming blocks via `source.Renderer` (and can run indefinitely live).
+//!
+//! Renders to `examples/out/synth_music/`:
+//! - `driftglass_90s.wav` (full 90-second stereo master, <= -1.2 dBFS peak)
+//! - `driftglass_take1_calm.wav`, `driftglass_take2_luminous.wav`, `driftglass_take3_deep.wav` (3x 30s takes)
+//! - `driftglass_stem_current.wav`, `driftglass_stem_cloud.wav`, `driftglass_stem_air.wav` (aligned 30s stems)
+
+use std.mem
+use std.math as m
+use std.fmt
+use std.fs
+use kit.audio.core as acore
+use kit.synth.core as sc
+use kit.synth.source as ssrc
+use kit.synth.sampler as ssamp
+use kit.synth.fx as sfx
+
+/// Continuous streaming Driftglass engine (implements `source.Renderer`, zero allocs in render).
+up type DriftglassEngine = {
+    sr: i64 = 48000,
+    total_len: i64 = -1,
+    // Two live continuous performance controls
+    light: f64 = 0.35,
+    distance: f64 = 0.40,
+    // Stem mute mask: bit 0 = harmonic current, bit 1 = granular glass cloud, bit 2 = air/sub
+    stem_mask: i64 = 7,
+    // Internal streaming DSP state
+    wt_warm: sc.WaveFrame,
+    wt_bright: sc.WaveFrame,
+    phases: [10]f64 = [0.0; 10],
+    grain: ssamp.GranularEngine,
+    air_rng: sc.NoiseGen = sc.NoiseGen {},
+    air_svf_l: sc.Svf = sc.Svf {},
+    air_svf_r: sc.Svf = sc.Svf {},
+    sub_osc: sc.Osc = sc.Osc {},
+    rack: sfx.FxRack,
+    time_s: f64 = 0.0,
+    fade_out_start: f64 = 84.0,
+    fade_out_len: f64 = 6.0,
+    auto_curve: i64 = 0, // 0=full 90s arc, 1=calm, 2=luminous, 3=deep, -1=manual live
+    alloc: mem.Allocator,
+}
+
+up fn DriftglassEngine.init(alloc: mem.Allocator, sr: i64, seed: u64, total_frames: i64) -> DriftglassEngine {
+    // Phase-aligned warm & bright harmonic wavetables (band-limited mips)
+    var w0 = sc.WaveFrame.init(alloc)
+    var w1 = sc.WaveFrame.init(alloc)
+    let a0 = [1.0, 0.16, 0.057, 0.015]
+    let a1 = [0.78, 0.34, 0.24, 0.05, 0.14, 0.03, 0.02, 0.065, 0.02, 0.015, 0.01, 0.036]
+    let ph = [0.0; 12]
+    w0.build_harmonics(a0[0..4], ph[0..4])
+    w1.build_harmonics(a1[0..12], ph[0..12])
+
+    // Synthesize private 2-second resonant glass source for the granular cloud
+    let src_len = sr * 2
+    var sd = ssamp.SampleData.init_zeros(alloc, src_len, 1, sr)
+    let sp = sd.samples
+    if sp != null {
+        loop i in 0..src_len {
+            let t = (i as f64) / (sr as f64)
+            let p = sc.TAU * 293.66476 * t // D4 resonant glass partial
+            let tone = m.sin(p + 0.68 * m.sin(1.5 * p)) + 0.46 * m.sin(1.501 * p)
+            let v = (tone + 0.20 * m.sin(3.006 * p) + 0.12 * m.sin(4.5 * p)) * m.exp(-1.45 * t)
+            sp[i] = (v * 0.45) as f32
+        }
+    }
+    var gr = ssamp.GranularEngine.init(alloc, sr, src_len, seed +% 7301)
+    gr.load_sample(&sd)
+    sd.free()
+    gr.params.grain_size_s = 0.18
+    gr.params.density_hz = 16.0
+    gr.params.pos_jitter = 0.08
+    gr.params.pitch_jitter = 0.004
+    gr.params.reverse_prob = 0.40
+    gr.params.pan_spread = 0.88
+    gr.params.max_grains = 48
+    gr.params.gain = 0.32
+
+    var rack = sfx.FxRack.init(alloc, sr)
+    rack.delay.time_l_s = 0.287
+    rack.delay.time_r_s = 0.238
+    rack.delay.feedback = 0.42
+    rack.delay.damp = 0.55
+    rack.delay.mix = 0.24
+    rack.reverb.decay = 0.84
+    rack.reverb.damp = 0.38
+    rack.reverb.width = 1.05
+    rack.reverb.mix = 0.34
+    rack.use_limiter = true
+
+    return DriftglassEngine {
+        sr: sr,
+        total_len: total_frames,
+        wt_warm: w0,
+        wt_bright: w1,
+        grain: gr,
+        air_rng: sc.NoiseGen.init(seed +% 19937),
+        rack: rack,
+        alloc: alloc,
+    }
+}
+
+up fn DriftglassEngine.free(self: *DriftglassEngine) {
+    self.wt_warm.free()
+    self.wt_bright.free()
+    self.grain.free()
+    self.rack.free()
+}
+
+up fn DriftglassEngine.channels(self: *DriftglassEngine) -> i64 { return 2 }
+up fn DriftglassEngine.sample_rate(self: *DriftglassEngine) -> i64 { return self.sr }
+up fn DriftglassEngine.total_frames(self: *DriftglassEngine) -> i64 { return self.total_len }
+
+up fn DriftglassEngine.reset_to(self: *DriftglassEngine, frame: i64) -> void ! acore.AudioErr {
+    if frame != 0 { return err(acore.AudioErr.NotImplemented) }
+    self.time_s = 0.0
+    loop k in 0..10 { self.phases[k] = 0.0 }
+    self.rack.clear()
+    return ok()
+}
+
+up fn DriftglassEngine.render_frames(self: *DriftglassEngine, out: ?*f32, frames: i64, start_frame: i64) {
+    let sr_f = self.sr as f64
+    let dt = 1.0 / sr_f
+    let ratios = [1.0, 2.0, 3.0, 4.0, 4.75, 5.0, 6.0, 6.75, 7.5, 9.0]
+    let levels = [0.135, 0.102, 0.074, 0.044, 0.063, 0.044, 0.037, 0.035, 0.040, 0.022]
+    let pans   = [0.0, 0.10, -0.24, 0.26, -0.35, 0.42, 0.54, -0.64, 0.32, -0.21]
+    let f0 = 73.41619 // Low D2 fundamental
+
+    loop i in 0..frames {
+        let t = self.time_s
+        self.time_s += dt
+
+        // Optional built-in macro automation for offline takes (or manual live when auto_curve < 0)
+        var light = self.light
+        var dist = self.distance
+        if self.auto_curve == 0 {
+            // Full 90s organic arc: dawn rise (0-25s) -> luminous bloom (25-60s) -> twilight tide (60-90s)
+            let rise = sc.smoothstep(t / 18.0)
+            let bloom = sc.smoothstep((t - 22.0) / 14.0) * sc.smoothstep((76.0 - t) / 16.0)
+            let tide = 0.5 + 0.5 * m.sin(0.14 * t - 0.8)
+            light = sc.clamp(0.18 + 0.52 * bloom + 0.22 * tide * rise, 0.0, 1.0)
+            dist = sc.clamp(0.65 - 0.35 * bloom + 0.18 * m.sin(0.09 * t), 0.1, 0.95)
+        } else if self.auto_curve == 1 {
+            // Calm misty take
+            light = sc.clamp(0.22 + 0.20 * (0.5 + 0.5 * m.sin(0.22 * t)), 0.0, 1.0)
+            dist = sc.clamp(0.72 + 0.15 * m.sin(0.13 * t), 0.1, 0.95)
+        } else if self.auto_curve == 2 {
+            // Luminous crystalline take
+            light = sc.clamp(0.55 + 0.40 * sc.smoothstep((t - 4.0) / 10.0) * sc.smoothstep((28.0 - t) / 6.0), 0.0, 1.0)
+            dist = sc.clamp(0.28 + 0.20 * m.sin(0.19 * t), 0.1, 0.95)
+        } else if self.auto_curve == 3 {
+            // Deep subterranean swell take
+            light = sc.clamp(0.12 + 0.28 * (0.5 + 0.5 * m.sin(0.17 * t)), 0.0, 1.0)
+            dist = sc.clamp(0.82 - 0.25 * sc.smoothstep((t - 8.0) / 10.0), 0.1, 0.95)
+        }
+
+        // Update FX rack smoothly from `distance`
+        self.rack.reverb.mix = 0.18 + 0.42 * dist
+        self.rack.reverb.damp = 0.22 + 0.45 * (1.0 - light)
+        self.rack.delay.mix = 0.12 + 0.24 * dist
+
+        // Envelope fade-in and fade-out for finite renders
+        var env_master = sc.smoothstep(t / 3.2)
+        if self.total_len > 0 && t > self.fade_out_start {
+            env_master *= sc.smoothstep((self.fade_out_start + self.fade_out_len - t) / self.fade_out_len)
+        }
+
+        var sum_l = 0.0
+        var sum_r = 0.0
+
+        // Layer 1: Harmonic Current (10 drifting wavetable partials)
+        if (self.stem_mask & 1) != 0 {
+            var cl = 0.0
+            var cr = 0.0
+            loop k in 0..10 {
+                let j = k as f64
+                var lvl = sc.smoothstep((t - 0.35 * j) / 2.8)
+                if k == 4 || k == 7 { lvl *= 1.0 - light * 0.85 }
+                if k == 5 || k == 8 { lvl *= 0.15 + light * 0.85 }
+                if k == 9 { lvl *= light }
+                let drift = m.sin(0.31 * t + 1.6 * j)
+                let morph = sc.clamp((0.25 + 0.25 * drift + 0.48 * light) * lvl, 0.0, 1.0)
+                let pulse = 0.82 + 0.18 * m.sin(0.47 * t + 0.41 * j)
+                let hz = f0 * ratios[k] * (1.0 + 0.00018 * j * drift)
+                self.phases[k] += hz * dt
+                if self.phases[k] >= 1.0 { self.phases[k] -= 1.0 }
+                let q = self.phases[k] + 0.014 * m.sin(2.4 * t + 2.1 * j)
+                let ql = sc.lerp(self.wt_warm.sample(q, hz, sr_f), self.wt_bright.sample(q, hz, sr_f), morph)
+                let qr = sc.lerp(self.wt_warm.sample(q + 0.011 * drift + 0.002 * j, hz, sr_f),
+                                 self.wt_bright.sample(q + 0.011 * drift + 0.002 * j, hz, sr_f), morph)
+                let g = levels[k] * pulse * lvl
+                let pan = pans[k] * (0.65 + 0.35 * light)
+                cl += g * ql * (1.0 - pan)
+                cr += g * qr * (1.0 + pan)
+            }
+            sum_l += cl * 0.78
+            sum_r += cr * 0.78
+        }
+
+        // Layer 2: Granular Glass Cloud (driven by `light` and `distance`)
+        if (self.stem_mask & 2) != 0 {
+            self.grain.params.position = 0.05 + 0.45 * (0.5 + 0.5 * m.sin(0.28 * t + 0.4 * m.sin(0.13 * t)))
+            self.grain.params.density_hz = 5.0 + 24.0 * light
+            self.grain.params.pitch_ratio = if m.sin(0.11 * t) > 0.3 { 1.5 } else if m.sin(0.11 * t) < -0.4 { 0.5 } else { 1.0 }
+            self.grain.params.gain = (0.14 + 0.34 * light) * (0.7 + 0.3 * (1.0 - dist))
+            let gs = self.grain.process()
+            sum_l += gs.l
+            sum_r += gs.r
+        }
+
+        // Layer 3: Filtered Sea-Air & Sub Swell
+        if (self.stem_mask & 4) != 0 {
+            let air_n = self.air_rng.pink()
+            let air_cut = 350.0 + 1800.0 * light + 280.0 * m.sin(0.23 * t)
+            let al = self.air_svf_l.process(air_n, air_cut, 1.4, sr_f, sc.FilterMode.Bandpass)
+            let ar = self.air_svf_r.process(air_n * 0.92, air_cut * 1.07, 1.4, sr_f, sc.FilterMode.Bandpass)
+            let sub = self.sub_osc.next(sc.OscShape.Sine, f0 * 0.5, sr_f, 0.5) * 0.09 * (0.4 + 0.6 * dist)
+            let air_g = 0.065 * (0.35 + 0.65 * dist)
+            sum_l += al * air_g + sub
+            sum_r += ar * air_g + sub
+        }
+
+        let wet = self.rack.process(sc.Stereo { l: sum_l * env_master, r: sum_r * env_master }, -1.0)
+        if out != null {
+            out[i * 2] = wet.l as f32
+            out[i * 2 + 1] = wet.r as f32
+        }
+    }
+}
+
+fn render_driftglass_file(path: str, seconds: i64, seed: u64, curve: i64, stem_mask: i64, target_peak: f64) -> i64 {
+    let sr: i64 = 48000
+    let total = sr * seconds
+    let out = mem.alloc_array[f32](&mem.heap, total * 2)
+    defer mem.free_array[f32](&mem.heap, out, total * 2)
+
+    var eng = DriftglassEngine.init(&mem.heap, sr, seed, total)
+    defer eng.free()
+    eng.auto_curve = curve
+    eng.stem_mask = stem_mask
+    eng.fade_out_start = (seconds - 4) as f64
+    eng.fade_out_len = 4.0
+
+    // Render in 256-frame streaming blocks (exact live block path!)
+    var pos: i64 = 0
+    loop pos < total {
+        var step: i64 = 256
+        if pos + step > total { step = total - pos }
+        eng.render_frames(&out[pos * 2], step, pos)
+        pos += step
+    }
+
+    let st = ssrc.write_wav_f32(&mem.heap, path, out, total, 2, sr, target_peak) catch { return 1 }
+    fmt.println("{}: {}s peak_dbfs={} rms_dbfs={} corr={} nans={}",
+        path, seconds, st.peak_dbfs, st.rms_dbfs, st.stereo_corr, st.nan_count)
+    return 0
+}
+
+up fn main() -> i64 {
+    fs.mkdir_all("examples/out/synth_music") catch {}
+    // Full 90-second master
+    if render_driftglass_file("examples/out/synth_music/driftglass_90s.wav", 90, 2026, 0, 7, -1.2) != 0 { return 1 }
+    // 3 distinct takes (30s each)
+    if render_driftglass_file("examples/out/synth_music/driftglass_take1_calm.wav", 30, 101, 1, 7, -1.5) != 0 { return 2 }
+    if render_driftglass_file("examples/out/synth_music/driftglass_take2_luminous.wav", 30, 202, 2, 7, -1.5) != 0 { return 3 }
+    if render_driftglass_file("examples/out/synth_music/driftglass_take3_deep.wav", 30, 303, 3, 7, -1.5) != 0 { return 4 }
+    // Aligned 30s stems (unity gain, no per-stem normalization)
+    if render_driftglass_file("examples/out/synth_music/driftglass_stem_current.wav", 30, 2026, 0, 1, 0.0) != 0 { return 5 }
+    if render_driftglass_file("examples/out/synth_music/driftglass_stem_cloud.wav", 30, 2026, 0, 2, 0.0) != 0 { return 6 }
+    if render_driftglass_file("examples/out/synth_music/driftglass_stem_air.wav", 30, 2026, 0, 4, 0.0) != 0 { return 7 }
+    return 0
+}

@@ -1,0 +1,546 @@
+// kit/window/sys.str — Win32 platform layer for the window kit.
+//
+// This is the only module of the kit that talks to Win32. Everything above it deals in
+// plain integers, pointers and `str`. Apps share a registered window class.
+
+use std.windows.Win32.UI.WindowsAndMessaging as wm
+use std.windows.Win32.UI.Input.KeyboardAndMouse as km
+use std.windows.Win32.UI.HiDpi as dpi
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.System.LibraryLoader as ll
+use std.windows.Win32.System.Performance as perf
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.windows.Win32.Globalization as glob
+use kit.window.event
+use std.windows.Win32.System.Threading as threads
+use std.sync
+use std.mem
+
+/// Native window handle (`HWND`).
+up type Handle = *u8
+
+/// Window procedure signature: handle, message, wparam, lparam -> result.
+// The window's handle may be null for messages sent before it has one.
+up type WndProc = fn(?*u8, u32, u64, i64) -> i64
+
+/// Position meaning "let the OS place the window".
+up let DEFAULT_POS: i64 = -2147483648
+
+var class_lock: sync.Mutex = sync.Mutex {}
+var class_users: i64 = 0
+var class_proc: ?*u8 = null
+var owns_class: bool = false
+let WM_MOUSELEAVE_MSG: u32 = 675
+
+// "StrataWindowKit" as UTF-16
+let CLASS_NAME: [16]u16 = [83, 116, 114, 97, 116, 97, 87, 105, 110, 100, 111, 119, 75, 105, 116, 0]
+
+// Share the generated Win32 constants with the platform-neutral event translator.
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_NCCREATE as MSG_NCCREATE
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_NCDESTROY as MSG_NCDESTROY
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_DESTROY as MSG_DESTROY
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_CLOSE as MSG_CLOSE
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_SIZE as MSG_SIZE
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_MOVE as MSG_MOVE
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_SETFOCUS as MSG_SETFOCUS
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_KILLFOCUS as MSG_KILLFOCUS
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_PAINT as MSG_PAINT
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_ERASEBKGND as MSG_ERASEBKGND
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_KEYDOWN as MSG_KEYDOWN
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_KEYUP as MSG_KEYUP
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_SYSKEYDOWN as MSG_SYSKEYDOWN
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_SYSKEYUP as MSG_SYSKEYUP
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_SYSCHAR as MSG_SYSCHAR
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_CHAR as MSG_CHAR
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_MOUSEMOVE as MSG_MOUSEMOVE
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_LBUTTONDOWN as MSG_LBUTTONDOWN
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_LBUTTONDBLCLK as MSG_LBUTTONDBLCLK
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_LBUTTONUP as MSG_LBUTTONUP
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_RBUTTONDOWN as MSG_RBUTTONDOWN
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_RBUTTONDBLCLK as MSG_RBUTTONDBLCLK
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_RBUTTONUP as MSG_RBUTTONUP
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_MBUTTONDOWN as MSG_MBUTTONDOWN
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_MBUTTONDBLCLK as MSG_MBUTTONDBLCLK
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_MBUTTONUP as MSG_MBUTTONUP
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_XBUTTONDOWN as MSG_XBUTTONDOWN
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_XBUTTONDBLCLK as MSG_XBUTTONDBLCLK
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_XBUTTONUP as MSG_XBUTTONUP
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_MOUSEWHEEL as MSG_MOUSEWHEEL
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_MOUSEHWHEEL as MSG_MOUSEHWHEEL
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_CAPTURECHANGED as MSG_CAPTURECHANGED
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_SETCURSOR as MSG_SETCURSOR
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_GETMINMAXINFO as MSG_GETMINMAXINFO
+up use std.windows.Win32.UI.WindowsAndMessaging.WM_DPICHANGED as MSG_DPICHANGED
+up use std.windows.Win32.UI.WindowsAndMessaging.SIZE_MINIMIZED
+
+/// Window geometry remembered while a window is fullscreen.
+up type SavedWindow = {
+    style: i64,
+    placement: wm.WINDOWPLACEMENT,
+}
+
+/// Opt the process into per-monitor-v2 DPI awareness so all sizes are physical pixels.
+/// Harmless if the host already set an awareness mode.
+up fn init_process() {
+    dpi.SetProcessDpiAwarenessContext(dpi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+}
+
+/// Register the kit's window class with the given window procedure. Succeeds when the
+/// class already exists (a second App in the same process).
+up fn register_class(proc: WndProc) -> bool {
+    class_lock.lock()
+    defer class_lock.unlock()
+    if class_users > 0 {
+        if class_proc != proc as *u8 { return false }
+        class_users += 1
+        return true
+    }
+    var wc = wm.WNDCLASSEXW { lpfnWndProc: proc }
+    wc.cbSize = sizeof(wm.WNDCLASSEXW) as u32
+    wc.style = wm.CS_HREDRAW | wm.CS_VREDRAW | wm.CS_OWNDC | wm.CS_DBLCLKS
+    wc.hInstance = ll.GetModuleHandleW(null)
+    wc.hCursor = wm.LoadCursorW(null, wm.IDC_ARROW)
+    wc.hbrBackground = (gdi.COLOR_WINDOW + 1) as *u8
+    wc.lpszClassName = &CLASS_NAME[0]
+    if wm.RegisterClassExW(&wc) == 0 {
+        if fnd.GetLastError() != fnd.ERROR_CLASS_ALREADY_EXISTS { return false }
+        var info = wm.WNDCLASSEXW { lpfnWndProc: proc }
+        info.cbSize = wc.cbSize
+        if wm.GetClassInfoExW(wc.hInstance, wc.lpszClassName, &info) == 0 { return false }
+        if info.lpfnWndProc as ?*u8 != proc as ?*u8 { return false }
+    } else {
+        owns_class = true
+    }
+    class_users = 1
+    class_proc = proc as *u8
+    return true
+}
+
+up fn unregister_class() {
+    class_lock.lock()
+    defer class_lock.unlock()
+    if class_users == 0 { return }
+    class_users -= 1
+    if class_users == 0 && owns_class {
+        wm.UnregisterClassW(&CLASS_NAME[0], ll.GetModuleHandleW(null))
+        owns_class = false
+    }
+}
+
+/// UTF-8 `s` to UTF-16 in `out` (capacity `cap` units, always NUL-terminated).
+/// Returns the number of UTF-16 units written, excluding the terminator.
+up fn utf8_to_wide(s: str, out: *u16, cap: i64) -> i64 {
+    if cap < 1 {
+        return 0
+    }
+    out[0] = 0
+    if cap == 1 || s.len == 0 || s.len > 2147483647 {
+        return 0
+    }
+    let room = if cap > 2147483647 { 2147483647 } else { cap - 1 }
+    let n = glob.MultiByteToWideChar(glob.CP_UTF8, 0, s.ptr, s.len as i32, out, room as i32)
+    if n <= 0 {
+        out[0] = 0
+        return 0
+    }
+    out[n as i64] = 0
+    return n as i64
+}
+
+/// `s` as UTF-16 in this thread's temporary memory: give it back with `mem.free_temp`.
+fn wide_title(s: str) -> ?*u16 {
+    if s.len > 2147483647 { return null }
+    // A UTF-8 byte string uses at most its byte length in UTF-16 units.
+    let buf = mem.alloc_temp((s.len + 1) * 2) as *u16
+    utf8_to_wide(s, buf, s.len + 1)
+    return buf
+}
+
+/// Window style bits for the requested look.
+up fn window_style(resizable: bool, decorated: bool) -> u32 {
+    if !decorated {
+        return wm.WS_POPUP
+    }
+    var style: u32 = wm.WS_CAPTION | wm.WS_SYSMENU | wm.WS_MINIMIZEBOX
+    if resizable {
+        style = style | wm.WS_THICKFRAME | wm.WS_MAXIMIZEBOX
+    }
+    return style
+}
+
+/// Create a hidden window whose *client area* is `client_w` x `client_h` pixels.
+/// `user` is delivered as the create parameter (see `create_param`). Null on failure.
+up fn create_window(
+    title: str,
+    style: u32,
+    x: i64,
+    y: i64,
+    client_w: i64,
+    client_h: i64,
+    user: *u8,
+) -> ?Handle {
+    let wide = wide_title(title)
+    if wide == null { return null }
+    defer mem.free_temp(wide as ?*u8)
+    var frame = fnd.RECT { left: 0, top: 0, right: client_w as i32, bottom: client_h as i32 }
+    dpi.AdjustWindowRectExForDpi(&frame, style, 0, 0, dpi.GetDpiForSystem())
+    var px: i32 = wm.CW_USEDEFAULT
+    var py: i32 = wm.CW_USEDEFAULT
+    if x != DEFAULT_POS {
+        px = x as i32
+        py = y as i32
+    }
+    return wm.CreateWindowExW(
+        0,
+        &CLASS_NAME[0],
+        wide,
+        style,
+        px,
+        py,
+        frame.right - frame.left,
+        frame.bottom - frame.top,
+        null,
+        null,
+        ll.GetModuleHandleW(null),
+        user,
+    )
+}
+
+up fn destroy_window(h: Handle) {
+    wm.DestroyWindow(h)
+}
+
+up fn is_window(h: Handle) -> bool {
+    return wm.IsWindow(h) != 0
+}
+
+up fn def_window_proc(h: Handle, msg: u32, wp: u64, lp: i64) -> i64 {
+    return wm.DefWindowProcW(h, msg, wp, lp)
+}
+
+/// Create parameter passed to `create_window`, read from the lParam of WM_NCCREATE.
+up fn create_param(lp: i64) -> ?*u8 {
+    let cs = lp as *wm.CREATESTRUCTW
+    return cs.lpCreateParams
+}
+
+/// Null until `set_userdata` (WM_NCCREATE).
+up fn get_userdata(h: Handle) -> ?*u8 {
+    return wm.GetWindowLongPtrW(h, wm.GWLP_USERDATA) as ?*u8
+}
+
+up fn set_userdata(h: Handle, p: ?*u8) {
+    wm.SetWindowLongPtrW(h, wm.GWLP_USERDATA, p as i64)
+}
+
+up fn show(h: Handle, visible: bool) {
+    if visible {
+        wm.ShowWindow(h, wm.SW_SHOW)
+    } else {
+        wm.ShowWindow(h, wm.SW_HIDE)
+    }
+}
+
+up fn maximize(h: Handle) {
+    wm.ShowWindow(h, wm.SW_MAXIMIZE)
+}
+
+up fn minimize(h: Handle) {
+    wm.ShowWindow(h, wm.SW_MINIMIZE)
+}
+
+up fn restore(h: Handle) {
+    wm.ShowWindow(h, wm.SW_RESTORE)
+}
+
+up fn is_minimized(h: Handle) -> bool {
+    return wm.IsIconic(h) != 0
+}
+
+up fn is_maximized(h: Handle) -> bool {
+    return wm.IsZoomed(h) != 0
+}
+
+up fn focus(h: Handle) {
+    wm.SetForegroundWindow(h)
+    km.SetFocus(h)
+}
+
+up fn set_title(h: Handle, title: str) {
+    let wide = wide_title(title)
+    if wide == null { return }
+    wm.SetWindowTextW(h, wide)
+    mem.free_temp(wide as ?*u8)
+}
+
+up fn client_size(h: Handle) -> event.Size {
+    var r = fnd.RECT {}
+    wm.GetClientRect(h, &r)
+    return event.Size { w: (r.right - r.left) as i64, h: (r.bottom - r.top) as i64 }
+}
+
+/// Screen position of the top-left corner of the client area.
+up fn client_origin(h: Handle) -> event.Point {
+    var p = fnd.POINT { x: 0, y: 0 }
+    gdi.ClientToScreen(h, &p)
+    return event.Point { x: p.x as i64, y: p.y as i64 }
+}
+
+/// Resize so the *client area* becomes `w` x `h` pixels.
+up fn set_client_size(h: Handle, style: u32, w: i64, ht: i64) {
+    var frame = fnd.RECT { left: 0, top: 0, right: w as i32, bottom: ht as i32 }
+    dpi.AdjustWindowRectExForDpi(&frame, style, 0, 0, dpi.GetDpiForWindow(h))
+    wm.SetWindowPos(
+        h,
+        null,
+        0,
+        0,
+        frame.right - frame.left,
+        frame.bottom - frame.top,
+        wm.SWP_NOMOVE | wm.SWP_NOZORDER | wm.SWP_NOACTIVATE,
+    )
+}
+
+/// Move so the top-left of the *outer* window sits at screen (x, y).
+up fn set_position(h: Handle, x: i64, y: i64) {
+    wm.SetWindowPos(h, null, x as i32, y as i32, 0, 0, wm.SWP_NOSIZE | wm.SWP_NOZORDER | wm.SWP_NOACTIVATE)
+}
+
+up fn outer_position(h: Handle) -> event.Point {
+    var r = fnd.RECT {}
+    wm.GetWindowRect(h, &r)
+    return event.Point { x: r.left as i64, y: r.top as i64 }
+}
+
+up fn set_outer_rect(h: Handle, x: i64, y: i64, w: i64, ht: i64) {
+    wm.SetWindowPos(h, null, x as i32, y as i32, w as i32, ht as i32, wm.SWP_NOZORDER | wm.SWP_NOACTIVATE)
+}
+
+up fn dpi_for_window(h: Handle) -> i64 {
+    let d = dpi.GetDpiForWindow(h)
+    if d == 0 {
+        return 96
+    }
+    return d as i64
+}
+
+/// Ask for a WM_PAINT.
+up fn invalidate(h: Handle) {
+    gdi.InvalidateRect(h, null, 0)
+}
+
+/// Mark the whole client area valid so WM_PAINT is not re-sent.
+up fn validate(h: Handle) {
+    var paint = gdi.PAINTSTRUCT {}
+    gdi.BeginPaint(h, &paint)
+    gdi.EndPaint(h, &paint)
+}
+
+/// Ask Windows to send WM_MOUSELEAVE when the cursor leaves the client area.
+up fn track_mouse_leave(h: Handle) {
+    var t = km.TRACKMOUSEEVENT { dwFlags: km.TME_LEAVE, hwndTrack: h }
+    t.cbSize = sizeof(km.TRACKMOUSEEVENT) as u32
+    km.TrackMouseEvent(&t)
+}
+
+up fn mouse_leave_message() -> u32 {
+    return WM_MOUSELEAVE_MSG
+}
+
+up fn capture_mouse(h: Handle) {
+    km.SetCapture(h)
+}
+
+up fn release_mouse() {
+    km.ReleaseCapture()
+}
+
+up fn release_window_capture(h: Handle) {
+    if km.GetCapture() == h { km.ReleaseCapture() }
+}
+
+/// Window under the pointer, limited to its client area.
+up fn cursor_client_window() -> ?Handle {
+    var p = fnd.POINT {}
+    if wm.GetCursorPos(&p) == 0 { return null }
+    let h = wm.WindowFromPoint(p)
+    if h == null || gdi.ScreenToClient(h, &p) == 0 { return null }
+    let size = client_size(h)
+    if p.x < 0 || p.y < 0 || p.x as i64 >= size.w || p.y as i64 >= size.h { return null }
+    return h
+}
+
+/// Set the cursor in response to WM_SETCURSOR or an immediate visibility change.
+up fn apply_cursor(visible: bool) {
+    if visible {
+        wm.SetCursor(wm.LoadCursorW(null, wm.IDC_ARROW))
+    } else {
+        wm.SetCursor(null)
+    }
+}
+
+/// Confine the cursor to the window's client area (or release it).
+up fn clip_cursor(h: Handle, on: bool) {
+    if !on {
+        wm.ClipCursor(null)
+        return
+    }
+    var r = fnd.RECT {}
+    wm.GetClientRect(h, &r)
+    var tl = fnd.POINT { x: r.left, y: r.top }
+    var br = fnd.POINT { x: r.right, y: r.bottom }
+    gdi.ClientToScreen(h, &tl)
+    gdi.ClientToScreen(h, &br)
+    var clip = fnd.RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
+    wm.ClipCursor(&clip)
+}
+
+/// Warp the cursor to a client-area position.
+up fn set_cursor_client_pos(h: Handle, x: i64, y: i64) {
+    var p = fnd.POINT { x: x as i32, y: y as i32 }
+    gdi.ClientToScreen(h, &p)
+    wm.SetCursorPos(p.x, p.y)
+}
+
+/// Borderless fullscreen on the monitor the window is mostly on.
+up fn enter_fullscreen(h: Handle, saved: *SavedWindow) {
+    saved.style = wm.GetWindowLongPtrW(h, wm.GWL_STYLE)
+    saved.placement.length = sizeof(wm.WINDOWPLACEMENT) as u32
+    wm.GetWindowPlacement(h, &saved.placement)
+    var mi = gdi.MONITORINFO {}
+    mi.cbSize = sizeof(gdi.MONITORINFO) as u32
+    gdi.GetMonitorInfoW(gdi.MonitorFromWindow(h, gdi.MONITOR_DEFAULTTONEAREST), &mi)
+    let borderless = (saved.style as u32 & ~wm.WS_OVERLAPPEDWINDOW) | wm.WS_POPUP
+    wm.SetWindowLongPtrW(h, wm.GWL_STYLE, borderless as i64)
+    wm.SetWindowPos(
+        h,
+        null,
+        mi.rcMonitor.left,
+        mi.rcMonitor.top,
+        mi.rcMonitor.right - mi.rcMonitor.left,
+        mi.rcMonitor.bottom - mi.rcMonitor.top,
+        wm.SWP_NOZORDER | wm.SWP_NOACTIVATE | wm.SWP_FRAMECHANGED,
+    )
+}
+
+up fn leave_fullscreen(h: Handle, saved: *SavedWindow) {
+    wm.SetWindowLongPtrW(h, wm.GWL_STYLE, saved.style)
+    if (saved.style as u32 & wm.WS_VISIBLE) == 0 { saved.placement.showCmd = wm.SW_HIDE as u32 }
+    wm.SetWindowPlacement(h, &saved.placement)
+    wm.SetWindowPos(
+        h,
+        null,
+        0,
+        0,
+        0,
+        0,
+        wm.SWP_NOMOVE | wm.SWP_NOSIZE | wm.SWP_NOZORDER | wm.SWP_NOACTIVATE | wm.SWP_FRAMECHANGED,
+    )
+}
+
+fn apply_min_size_at_dpi(lp: i64, style: u32, w: i64, ht: i64, scale: u32) {
+    let info = lp as *wm.MINMAXINFO
+    var frame = fnd.RECT { left: 0, top: 0, right: w as i32, bottom: ht as i32 }
+    dpi.AdjustWindowRectExForDpi(&frame, style, 0, 0, scale)
+    if w > 0 {
+        info.ptMinTrackSize.x = frame.right - frame.left
+    }
+    if ht > 0 {
+        info.ptMinTrackSize.y = frame.bottom - frame.top
+    }
+}
+
+/// WM_GETMINMAXINFO: raise the minimum tracking size to fit the desired client area.
+up fn apply_min_size(lp: i64, style: u32, w: i64, ht: i64) {
+    apply_min_size_at_dpi(lp, style, w, ht, dpi.GetDpiForSystem())
+}
+
+up fn apply_window_min_size(h: Handle, lp: i64, w: i64, ht: i64) {
+    let style = wm.GetWindowLongPtrW(h, wm.GWL_STYLE) as u32
+    apply_min_size_at_dpi(lp, style, w, ht, dpi.GetDpiForWindow(h))
+}
+
+/// WM_DPICHANGED: move/resize to the rectangle Windows suggests for the new display.
+up fn apply_suggested_rect(h: Handle, lp: i64) {
+    let r = lp as *fnd.RECT
+    wm.SetWindowPos(h, null, r.left, r.top, r.right - r.left, r.bottom - r.top, wm.SWP_NOZORDER | wm.SWP_NOACTIVATE)
+}
+
+/// Dispatch one native message. Return 1 for work, 0 for idle, or -1 for WM_QUIT.
+up fn pump_one() -> i64 {
+    var msg = wm.MSG {}
+    if wm.PeekMessageW(&msg, null, 0, 0, wm.PM_REMOVE) == 0 { return 0 }
+    if msg.message == wm.WM_QUIT { return -1 }
+    wm.TranslateMessage(&msg)
+    wm.DispatchMessageW(&msg)
+    return 1
+}
+
+/// Dispatch every queued OS message. Returns false once WM_QUIT has been seen.
+up fn pump() -> bool {
+    loop {
+        let status = pump_one()
+        if status <= 0 { return status == 0 }
+    }
+}
+
+/// Null when the system has no event to give.
+up fn new_signal() -> ?*u8 { return threads.CreateEventW(null, 0, 0, null) }
+
+up fn duplicate_signal(signal: *u8) -> ?*u8 {
+    var copy: ?*u8 = null
+    let process = threads.GetCurrentProcess()
+    if fnd.DuplicateHandle(process, signal, process, &copy, threads.EVENT_MODIFY_STATE as u32, 0, 0) == 0 { return null }
+    return copy
+}
+
+up fn close_signal(signal: ?*u8) { if signal != null { fnd.CloseHandle(signal) } }
+up fn signal_worker_event(signal: ?*u8) -> bool { return signal != null && threads.SetEvent(signal) != 0 }
+up fn take_signal(signal: ?*u8) -> bool { return signal != null && threads.WaitForSingleObject(signal, 0) == 0 }
+
+/// 2 = worker wake, 1 = messages, 0 = timeout, -1 = OS error.
+up fn wait_input_or_wake(timeout_ms: i64, signal: ?*u8) -> i64 {
+    var t: u32 = 4294967295
+    if timeout_ms >= 0 {
+        t = if timeout_ms > 4294967294 { 4294967294 as u32 } else { timeout_ms as u32 }
+    }
+    var count: u32 = 0
+    var handle: ?*u8 = signal
+    if signal != null { count = 1 }
+    let result = wm.MsgWaitForMultipleObjectsEx(count, &handle, t, wm.QS_ALLINPUT, wm.MWMO_INPUTAVAILABLE)
+    if count == 1 && result == 0 { return 2 }
+    if result == count { return 1 }
+    if result == fnd.WAIT_TIMEOUT { return 0 }
+    return -1
+}
+
+/// Sleep until OS input arrives or `timeout_ms` passes (negative = no timeout).
+up fn wait_input(timeout_ms: i64) -> i64 {
+    return wait_input_or_wake(timeout_ms, null)
+}
+
+up fn wait_for_input(timeout_ms: i64) {
+    wait_input(timeout_ms)
+}
+
+/// Make the thread's message loop exit with WM_QUIT.
+up fn post_quit() {
+    wm.PostQuitMessage(0)
+}
+
+/// Whether a toggle key (e.g. VK_CAPITAL = 20, VK_NUMLOCK = 144) is latched on.
+up fn toggle_key_on(vk: i32) -> bool {
+    return (km.GetKeyState(vk) & 1) != 0
+}
+
+/// Monotonic high-resolution clock in microseconds.
+up fn now_micros() -> i64 {
+    var freq: i64 = 0
+    var ticks: i64 = 0
+    perf.QueryPerformanceFrequency(&freq)
+    perf.QueryPerformanceCounter(&ticks)
+    if freq <= 0 {
+        return 0
+    }
+    return (ticks / freq) * 1000000 + ((ticks % freq) * 1000000) / freq
+}

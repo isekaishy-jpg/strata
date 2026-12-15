@@ -1,0 +1,505 @@
+//! Linear resampling (`ma_linear_resampler`, `ma_resampler`) and the frame-count
+//! helpers that go with it (`ma_gcf_u32`, `ma_calculate_frame_count_after_resampling`).
+//!
+//! Ported from miniaudio 0.11.26 ("Resampling"). The only algorithm is miniaudio's
+//! built-in linear one: two cached input frames are interpolated at a fractional time,
+//! with a low-pass filter on the input (down-sampling) or output (up-sampling) side when
+//! the rates differ. A custom backend vtable is out of scope.
+//!
+//! Frames are raw pointers (`*u8`) in the resampler's format, `F32` or `S16`. The
+//! `process_pcm_frames` calls take in/out frame counts by pointer, as miniaudio does:
+//! on entry the frames available and wanted, on return the frames consumed and made.
+//! A null input is read as silence; a null output skips forward, running the input
+//! through the filter state but producing nothing.
+//!
+//! The low-pass filter is `filter.Lpf` (`ma_lpf`): one first-order stage if the order is
+//! odd, then second-order Butterworth stages.
+//!
+//! Differences from miniaudio:
+//! - miniaudio's `lpf1` and `biquad` `clear_cache` miss state: `lpf1` zeroes its
+//!   coefficient instead of its history, and `biquad` only clears channel 0. Here
+//!   `reset` clears the history of every channel and leaves the coefficients alone.
+//! - Rate arithmetic is done in 64 bits. miniaudio does it in 32, where
+//!   `oldRateTimeFract * newSampleRateOut` can wrap for very high rates.
+
+use std.mem
+use core
+use util
+use filter
+
+// ---------------------------------------------------------------------------------
+// Helpers.
+
+/// Greatest common factor, Euclid's algorithm (`ma_gcf_u32`).
+up fn gcf_u32(a: i64, b: i64) -> i64 {
+    var x = a
+    var y = b
+    loop y != 0 {
+        let t = x
+        x = y
+        y = t % x
+    }
+    return x
+}
+
+/// How many frames `frame_count_in` frames at `rate_in` come out as at `rate_out`
+/// (`ma_calculate_frame_count_after_resampling`). Note the argument order: the output
+/// rate comes first.
+up fn calculate_frame_count_after_resampling(rate_out: i64, rate_in: i64, frame_count_in: i64) -> i64 {
+    if rate_in == 0 || rate_out == 0 || frame_count_in == 0 { return 0 }
+    if rate_out == rate_in { return frame_count_in }
+    var out = (frame_count_in * rate_out) / rate_in
+    let from_frac = (out * (rate_in / rate_out)) / rate_out
+    let prelim = (out * (rate_in % rate_out)) + from_frac
+    if prelim <= frame_count_in { out += 1 }
+    return out
+}
+
+/// `MA_DEFAULT_RESAMPLER_LPF_ORDER`.
+up let DEFAULT_RESAMPLER_LPF_ORDER: i64 = 4
+
+/// Run one frame of `channels` samples through the filter, in place. An order 0 filter
+/// does nothing, so it is skipped.
+fn lpf_frame(l: *filter.Lpf, order: i64, p: *u8) {
+    if order == 0 { return }
+    l.process_frame(p)
+}
+
+// ---------------------------------------------------------------------------------
+// The linear resampler.
+
+/// `ma_linear_resampler_config`. `format` must be `F32` or `S16`.
+up type LinearResamplerConfig = {
+    format: core.Format,
+    channels: i64,
+    sample_rate_in: i64,
+    sample_rate_out: i64,
+    lpf_order: i64 = 4,
+    lpf_nyquist_factor: f64 = 1.0,
+}
+
+up fn LinearResamplerConfig.init(format: core.Format, channels: i64, sample_rate_in: i64, sample_rate_out: i64) -> LinearResamplerConfig {
+    return LinearResamplerConfig {
+        format: format,
+        channels: channels,
+        sample_rate_in: sample_rate_in,
+        sample_rate_out: sample_rate_out,
+        lpf_order: DEFAULT_RESAMPLER_LPF_ORDER,
+        lpf_nyquist_factor: 1.0,
+    }
+}
+
+/// `ma_linear_resampler`. Call `free` when done. `sample_rate_in` and `sample_rate_out`
+/// hold the rates divided by their greatest common factor.
+up type LinearResampler = {
+    fmt: core.Format,
+    channels: i64,
+    sample_rate_in: i64,
+    sample_rate_out: i64,
+    lpf_order: i64,
+    lpf_nyquist_factor: f64,
+    in_advance_int: i64,
+    in_advance_frac: i64,
+    in_time_int: i64,
+    in_time_frac: i64,
+    /// The two cached input frames, `channels` floats or 16-bit samples each.
+    x0: ?*u8,
+    x1: ?*u8,
+    lpf: filter.Lpf,
+    // Two frames from `alloc`: the last input frame and the one before it.
+    mem: ?*u8,
+    alloc: mem.Allocator,
+}
+
+// `x1` of a `LinearResampler` whose `x1` is set: using one without is a bug.
+fn x1_of(owner: *LinearResampler) -> *u8 {
+    let p = owner.x1
+    if p == null {
+        panic("a LinearResampler used without its x1")
+    }
+    return p
+}
+
+// `x0` of a `LinearResampler` whose `x0` is set: using one without is a bug.
+fn x0_of(owner: *LinearResampler) -> *u8 {
+    let p = owner.x0
+    if p == null {
+        panic("a LinearResampler used without its x0")
+    }
+    return p
+}
+
+fn LinearResampler.adjust_timer_for_new_rate(self: *LinearResampler, old_rate_out: i64, new_rate_out: i64) {
+    // The old time advance is based on the old rate; rebase it to the new one.
+    let whole = self.in_time_frac / old_rate_out
+    let fract = self.in_time_frac % old_rate_out
+    self.in_time_frac = whole * new_rate_out + (fract * new_rate_out) / old_rate_out
+    // Make sure the fractional part is less than the output sample rate.
+    self.in_time_int += self.in_time_frac / self.sample_rate_out
+    self.in_time_frac = self.in_time_frac % self.sample_rate_out
+}
+
+fn LinearResampler.set_rate_internal(self: *LinearResampler, rate_in: i64, rate_out: i64) -> void ! core.AudioErr {
+    if rate_in <= 0 || rate_out <= 0 { return err(core.AudioErr.InvalidArgs) }
+    let old_rate_out = self.sample_rate_out
+    self.sample_rate_in = rate_in
+    self.sample_rate_out = rate_out
+
+    // Simplify the sample rate.
+    let g = gcf_u32(self.sample_rate_in, self.sample_rate_out)
+    self.sample_rate_in = self.sample_rate_in / g
+    self.sample_rate_out = self.sample_rate_out / g
+
+    if self.lpf_order > filter.MAX_FILTER_ORDER { return err(core.AudioErr.InvalidArgs) }
+
+    var lpf_rate = self.sample_rate_in
+    var lpf_min = self.sample_rate_out
+    if self.sample_rate_out > self.sample_rate_in {
+        lpf_rate = self.sample_rate_out
+        lpf_min = self.sample_rate_in
+    }
+    let cutoff = ((lpf_min as f64) * 0.5) * self.lpf_nyquist_factor
+    try self.lpf.reinit(filter.LpfConfig.init(self.fmt, self.channels, lpf_rate, cutoff, self.lpf_order))
+
+    self.in_advance_int = self.sample_rate_in / self.sample_rate_out
+    self.in_advance_frac = self.sample_rate_in % self.sample_rate_out
+
+    // Our timer was based on the old rate. Rebase it.
+    self.adjust_timer_for_new_rate(old_rate_out, self.sample_rate_out)
+    return ok()
+}
+
+up fn LinearResampler.free(self: *LinearResampler) {
+    self.lpf.free()
+    util.aligned_free(self.alloc, self.mem, core.bytes_per_frame(self.fmt, self.channels) * 2, util.SIMD_ALIGNMENT)
+    self.mem = null
+    self.x0 = null
+    self.x1 = null
+}
+
+/// Create a resampler (`ma_linear_resampler_init`), its filter and frames from `alloc`.
+up fn LinearResampler.init(alloc: mem.Allocator, cfg: *LinearResamplerConfig) -> LinearResampler ! core.AudioErr {
+    if cfg.format != core.Format.F32 && cfg.format != core.Format.S16 { return err(core.AudioErr.InvalidArgs) }
+    if cfg.channels <= 0 { return err(core.AudioErr.InvalidArgs) }
+    if cfg.sample_rate_in <= 0 || cfg.sample_rate_out <= 0 { return err(core.AudioErr.InvalidArgs) }
+    if cfg.lpf_order < 0 || cfg.lpf_order > filter.MAX_FILTER_ORDER { return err(core.AudioErr.InvalidArgs) }
+
+    // Created with the given rates; `set_rate_internal` below reinitialises it with the
+    // rates divided by their greatest common factor.
+    var lpf_rate = cfg.sample_rate_in
+    var lpf_min = cfg.sample_rate_out
+    if cfg.sample_rate_out > cfg.sample_rate_in {
+        lpf_rate = cfg.sample_rate_out
+        lpf_min = cfg.sample_rate_in
+    }
+    let lpf = try filter.Lpf.init(alloc, filter.LpfConfig.init(cfg.format, cfg.channels, lpf_rate, ((lpf_min as f64) * 0.5) * cfg.lpf_nyquist_factor, cfg.lpf_order))
+    let frame_bytes = core.bytes_per_frame(cfg.format, cfg.channels)
+    let frames = util.aligned_alloc(alloc, frame_bytes * 2, util.SIMD_ALIGNMENT)
+    var r = LinearResampler {
+        fmt: cfg.format,
+        channels: cfg.channels,
+        sample_rate_in: cfg.sample_rate_in,
+        sample_rate_out: cfg.sample_rate_out,
+        lpf_order: cfg.lpf_order,
+        lpf_nyquist_factor: cfg.lpf_nyquist_factor,
+        in_advance_int: 0,
+        in_advance_frac: 0,
+        in_time_int: 0,
+        in_time_frac: 0,
+        x0: frames,
+        x1: util.offset_frames(frames, 1, cfg.format, cfg.channels),
+        lpf: lpf,
+        mem: frames,
+        alloc: alloc,
+    }
+    r.set_rate_internal(cfg.sample_rate_in, cfg.sample_rate_out) catch |e| {
+        r.free()
+        return err(e)
+    }
+    // One, to force an input sample to always be loaded for the first output frame.
+    r.in_time_int = 1
+    r.in_time_frac = 0
+    return ok(r)
+}
+
+fn LinearResampler.advance(self: *LinearResampler) {
+    self.in_time_int += self.in_advance_int
+    self.in_time_frac += self.in_advance_frac
+    if self.in_time_frac >= self.sample_rate_out {
+        self.in_time_frac -= self.sample_rate_out
+        self.in_time_int += 1
+    }
+}
+
+fn LinearResampler.process_f32(self: *LinearResampler, frames_in: ?*u8, in_count: i64, frames_out: ?*u8, out_count: i64) -> (i64, i64) {
+    let fin = frames_in as ?*f32
+    let fout = frames_out as ?*f32
+    let x0 = x0_of(self) as *f32
+    let x1 = x1_of(self) as *f32
+    let ch = self.channels
+    let down = self.sample_rate_in > self.sample_rate_out
+    let filt = self.sample_rate_in != self.sample_rate_out
+    var done_in: i64 = 0
+    var done_out: i64 = 0
+    var pin: i64 = 0
+    var pout: i64 = 0
+    loop done_out < out_count {
+        // Load the buffers. Down-sampling runs every input sample through the filter.
+        loop self.in_time_int > 0 && in_count > done_in {
+            loop c in 0..ch {
+                x0[c] = x1[c]
+                if fin != null {
+                    x1[c] = fin[pin * ch + c]
+                } else {
+                    x1[c] = 0.0
+                }
+            }
+            if fin != null { pin += 1 }
+            if down && filt { lpf_frame(&self.lpf, self.lpf_order, &x1[0] as *u8) }
+            done_in += 1
+            self.in_time_int -= 1
+        }
+        if self.in_time_int > 0 { break }
+
+        // The frames are loaded: generate the next output frame.
+        if fout != null {
+            let a: f32 = (self.in_time_frac as f32) / (self.sample_rate_out as f32)
+            loop c in 0..ch {
+                let x = x0[c]
+                let y = x1[c]
+                let r0 = y - x
+                let r1 = r0 * a
+                fout[pout * ch + c] = x + r1
+            }
+            if !down && filt { lpf_frame(&self.lpf, self.lpf_order, &fout[pout * ch] as *u8) }
+            pout += 1
+        }
+        done_out += 1
+        self.advance()
+    }
+    return (done_in, done_out)
+}
+
+fn LinearResampler.process_s16(self: *LinearResampler, frames_in: ?*u8, in_count: i64, frames_out: ?*u8, out_count: i64) -> (i64, i64) {
+    let fin = frames_in as ?*i16
+    let fout = frames_out as ?*i16
+    let x0 = x0_of(self) as *i16
+    let x1 = x1_of(self) as *i16
+    let ch = self.channels
+    let down = self.sample_rate_in > self.sample_rate_out
+    let filt = self.sample_rate_in != self.sample_rate_out
+    var done_in: i64 = 0
+    var done_out: i64 = 0
+    var pin: i64 = 0
+    var pout: i64 = 0
+    loop done_out < out_count {
+        loop self.in_time_int > 0 && in_count > done_in {
+            loop c in 0..ch {
+                x0[c] = x1[c]
+                if fin != null {
+                    x1[c] = fin[pin * ch + c]
+                } else {
+                    x1[c] = 0
+                }
+            }
+            if fin != null { pin += 1 }
+            if down && filt { lpf_frame(&self.lpf, self.lpf_order, &x1[0] as *u8) }
+            done_in += 1
+            self.in_time_int -= 1
+        }
+        if self.in_time_int > 0 { break }
+
+        if fout != null {
+            // 12-bit fixed point interpolation.
+            let a = (self.in_time_frac << 12) / self.sample_rate_out
+            loop c in 0..ch {
+                let x = x0[c] as i64
+                let y = x1[c] as i64
+                let b = x * ((1 << 12) - a)
+                let cc = y * a
+                fout[pout * ch + c] = ((b + cc) >> 12) as i16
+            }
+            if !down && filt { lpf_frame(&self.lpf, self.lpf_order, &fout[pout * ch] as *u8) }
+            pout += 1
+        }
+        done_out += 1
+        self.advance()
+    }
+    return (done_in, done_out)
+}
+
+/// Resample (`ma_linear_resampler_process_pcm_frames`). On entry `in_frames` is the
+/// number of input frames at `frames_in` and `out_frames` the number of output frames
+/// wanted; on return they are the input frames consumed and output frames produced.
+/// Fewer output frames than asked for means the input ran out. A null `frames_in` reads
+/// silence; a null `frames_out` seeks.
+up fn LinearResampler.process_pcm_frames(self: *LinearResampler, frames_in: ?*u8, in_frames: ?*i64, frames_out: ?*u8, out_frames: ?*i64) -> void ! core.AudioErr {
+    if in_frames == null || out_frames == null { return err(core.AudioErr.InvalidArgs) }
+    var r = (0, 0)
+    if self.fmt == core.Format.S16 {
+        r = self.process_s16(frames_in, in_frames.*, frames_out, out_frames.*)
+    } else {
+        r = self.process_f32(frames_in, in_frames.*, frames_out, out_frames.*)
+    }
+    in_frames.* = r.0
+    out_frames.* = r.1
+    return ok()
+}
+
+/// Change the rates, keeping the cached frames and filter history
+/// (`ma_linear_resampler_set_rate`).
+up fn LinearResampler.set_rate(self: *LinearResampler, sample_rate_in: i64, sample_rate_out: i64) -> void ! core.AudioErr {
+    return self.set_rate_internal(sample_rate_in, sample_rate_out)
+}
+
+/// Set the rate as `ratio` = in / out, at a resolution of a millionth
+/// (`ma_linear_resampler_set_rate_ratio`).
+up fn LinearResampler.set_rate_ratio(self: *LinearResampler, ratio: f32) -> void ! core.AudioErr {
+    if ratio <= 0.0 { return err(core.AudioErr.InvalidArgs) }
+    let n = (ratio * 1000000.0) as i64
+    if n == 0 { return err(core.AudioErr.InvalidArgs) }
+    return self.set_rate(n, 1000000)
+}
+
+/// Input latency in frames (`ma_linear_resampler_get_input_latency`).
+up fn LinearResampler.get_input_latency(self: *LinearResampler) -> i64 {
+    return 1 + self.lpf.get_latency()
+}
+
+up fn LinearResampler.get_output_latency(self: *LinearResampler) -> i64 {
+    return self.get_input_latency() * self.sample_rate_out / self.sample_rate_in
+}
+
+/// Input frames needed, beyond what is cached, to produce `output_frames` frames
+/// (`ma_linear_resampler_get_required_input_frame_count`).
+up fn LinearResampler.get_required_input_frame_count(self: *LinearResampler, output_frames: i64) -> i64 {
+    if output_frames == 0 { return 0 }
+    // Any whole input frames are consumed before the first output frame is generated.
+    var n = self.in_time_int
+    let rest = output_frames - 1
+    // The rest of the output frames can be calculated in constant time.
+    n += rest * self.in_advance_int
+    n += (self.in_time_frac + (rest * self.in_advance_frac)) / self.sample_rate_out
+    return n
+}
+
+/// Output frames that consuming `input_frames` frames produces
+/// (`ma_linear_resampler_get_expected_output_frame_count`).
+up fn LinearResampler.get_expected_output_frame_count(self: *LinearResampler, input_frames: i64) -> i64 {
+    // The preliminary count is exactly right or one too small; it is one too small when
+    // the input holds enough whole frames for one more.
+    var out = (input_frames * self.sample_rate_out) / self.sample_rate_in
+    let from_frac = (self.in_time_frac + out * self.in_advance_frac) / self.sample_rate_out
+    let prelim = (self.in_time_int + out * self.in_advance_int) + from_frac
+    if prelim <= input_frames { out += 1 }
+    return out
+}
+
+/// Clear the timer and every cached frame (`ma_linear_resampler_reset`).
+up fn LinearResampler.reset(self: *LinearResampler) {
+    // One, to force an input sample to always be loaded for the first output frame.
+    self.in_time_int = 1
+    self.in_time_frac = 0
+    let n = core.bytes_per_frame(self.fmt, self.channels) * 2
+    loop i in 0..n { x0_of(self)[i] = 0 }
+    self.lpf.clear_cache()
+}
+
+// ---------------------------------------------------------------------------------
+// The resampler (`ma_resampler`): the linear backend behind miniaudio's backend
+// interface.
+
+/// `ma_resample_algorithm`. Only the built-in linear one exists here.
+up type ResampleAlgorithm = | Linear
+
+/// `ma_resampler_config`. `format` must be `F32` or `S16`.
+up type ResamplerConfig = {
+    format: core.Format,
+    channels: i64,
+    sample_rate_in: i64,
+    sample_rate_out: i64,
+    algorithm: ResampleAlgorithm = ResampleAlgorithm.Linear,
+    /// `linear.lpfOrder`.
+    lpf_order: i64 = 4,
+}
+
+up fn ResamplerConfig.init(format: core.Format, channels: i64, sample_rate_in: i64, sample_rate_out: i64, algorithm: ResampleAlgorithm) -> ResamplerConfig {
+    return ResamplerConfig {
+        format: format,
+        channels: channels,
+        sample_rate_in: sample_rate_in,
+        sample_rate_out: sample_rate_out,
+        algorithm: algorithm,
+        lpf_order: DEFAULT_RESAMPLER_LPF_ORDER,
+    }
+}
+
+/// `ma_resampler`. `sample_rate_in` and `sample_rate_out` are the rates as given, not
+/// divided by their greatest common factor (`linear` keeps those).
+up type Resampler = {
+    format: core.Format,
+    channels: i64,
+    sample_rate_in: i64,
+    sample_rate_out: i64,
+    linear: LinearResampler,
+}
+
+/// A resampler for `cfg`, its memory from `alloc`.
+up fn Resampler.init(alloc: mem.Allocator, cfg: *ResamplerConfig) -> Resampler ! core.AudioErr {
+    var lc = LinearResamplerConfig.init(cfg.format, cfg.channels, cfg.sample_rate_in, cfg.sample_rate_out)
+    lc.lpf_order = cfg.lpf_order
+    let lin = try LinearResampler.init(alloc, &lc)
+    return ok(Resampler {
+        format: cfg.format,
+        channels: cfg.channels,
+        sample_rate_in: cfg.sample_rate_in,
+        sample_rate_out: cfg.sample_rate_out,
+        linear: lin,
+    })
+}
+
+up fn Resampler.free(self: *Resampler) {
+    self.linear.free()
+}
+
+/// `ma_resampler_process_pcm_frames`; counts as for `LinearResampler.process_pcm_frames`.
+up fn Resampler.process_pcm_frames(self: *Resampler, frames_in: ?*u8, in_frames: *i64, frames_out: ?*u8, out_frames: *i64) -> void ! core.AudioErr {
+    return self.linear.process_pcm_frames(frames_in, in_frames, frames_out, out_frames)
+}
+
+up fn Resampler.set_rate(self: *Resampler, sample_rate_in: i64, sample_rate_out: i64) -> void ! core.AudioErr {
+    if sample_rate_in <= 0 || sample_rate_out <= 0 { return err(core.AudioErr.InvalidArgs) }
+    try self.linear.set_rate(sample_rate_in, sample_rate_out)
+    self.sample_rate_in = sample_rate_in
+    self.sample_rate_out = sample_rate_out
+    return ok()
+}
+
+/// Set the rate as `ratio` = in / out, at a resolution of a thousandth
+/// (`ma_resampler_set_rate_ratio`).
+up fn Resampler.set_rate_ratio(self: *Resampler, ratio: f32) -> void ! core.AudioErr {
+    if ratio <= 0.0 { return err(core.AudioErr.InvalidArgs) }
+    let n = (ratio * 1000.0) as i64
+    if n == 0 { return err(core.AudioErr.InvalidArgs) }
+    return self.set_rate(n, 1000)
+}
+
+up fn Resampler.get_input_latency(self: *Resampler) -> i64 {
+    return self.linear.get_input_latency()
+}
+
+up fn Resampler.get_output_latency(self: *Resampler) -> i64 {
+    return self.linear.get_output_latency()
+}
+
+up fn Resampler.get_required_input_frame_count(self: *Resampler, output_frames: i64) -> i64 {
+    return self.linear.get_required_input_frame_count(output_frames)
+}
+
+up fn Resampler.get_expected_output_frame_count(self: *Resampler, input_frames: i64) -> i64 {
+    return self.linear.get_expected_output_frame_count(input_frames)
+}
+
+up fn Resampler.reset(self: *Resampler) {
+    self.linear.reset()
+}

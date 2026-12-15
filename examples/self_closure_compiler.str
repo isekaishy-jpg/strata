@@ -1,0 +1,353 @@
+// examples/self_closure_compiler.str — Self-Hosting Milestone XXVII:
+// Pure-Strata Stage-2 Closure & Indirect-Call PE32+ Compiler!
+//   - Lowers environment-capturing closures into 16-byte `{ fn_ptr, env_ptr }`
+//     structs with PIC/ASLR-safe `lea rax, [rip + disp32]` code pointers
+//   - Emits `affine_fn(env, x) = env.a * x + env.b`, `quad_fn(env, x) = x*x + env.c`,
+//     and higher-order `compose_apply(f, g, x) = f(g(x))` via indirect `call r10`
+//   - Links into a standalone 1,536-byte Windows PE32+ `.exe` and runs live (exit 92)!
+
+use std.bin
+use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.mem
+use std.path
+use std.proc
+use std.vec
+
+fn emit_lea_rip(w: *bin.Writer, target_off: i64) {
+    // lea rax, [rip + disp32] (48 8d 05 disp32)
+    w.write_u8(0x48)
+    w.write_u8(0x8d)
+    w.write_u8(0x05)
+    let next_off = w.len() + 4
+    w.write_u32_le(((target_off - next_off) as i32) as u32)
+}
+
+fn emit_call_rel(w: *bin.Writer, target_off: i64) {
+    w.write_u8(0xe8)
+    let next_off = w.len() + 4
+    w.write_u32_le(((target_off - next_off) as i32) as u32)
+}
+
+fn emit_mov_rax_imm64(w: *bin.Writer, val: i64) {
+    w.write_u8(0x48)
+    w.write_u8(0xb8)
+    w.write_u64_le(val as u64)
+}
+
+fn emit_store_rbp(w: *bin.Writer, disp: i8) {
+    // mov [rbp + disp8], rax
+    w.write_u8(0x48)
+    w.write_u8(0x89)
+    w.write_u8(0x45)
+    w.write_u8(disp as u8)
+}
+
+fn emit_lea_rbp(w: *bin.Writer, disp: i8) {
+    // lea rax, [rbp + disp8]
+    w.write_u8(0x48)
+    w.write_u8(0x8d)
+    w.write_u8(0x45)
+    w.write_u8(disp as u8)
+}
+
+fn compile_closure_program() -> (vec.Vec[u8], i64) {
+    var w = bin.Writer.new(&mem.heap, 256)
+
+    // 1. `affine_fn(rcx: *Env{a, b}, rdx: i64) -> rax = env.a * x + env.b`
+    let affine_off = w.len()
+    w.write_u8(0x48)
+    w.write_u8(0x8b)
+    w.write_u8(0x01) // mov rax, [rcx]
+    w.write_u8(0x48)
+    w.write_u8(0x0f)
+    w.write_u8(0xaf)
+    w.write_u8(0xc2) // imul rax, rdx
+    w.write_u8(0x48)
+    w.write_u8(0x03)
+    w.write_u8(0x41)
+    w.write_u8(0x08) // add rax, [rcx + 8]
+    w.write_u8(0xc3) // ret
+
+    // 2. `quad_fn(rcx: *Env{c}, rdx: i64) -> rax = x * x + env.c`
+    let quad_off = w.len()
+    w.write_u8(0x48)
+    w.write_u8(0x89)
+    w.write_u8(0xd0) // mov rax, rdx
+    w.write_u8(0x48)
+    w.write_u8(0x0f)
+    w.write_u8(0xaf)
+    w.write_u8(0xc2) // imul rax, rdx
+    w.write_u8(0x48)
+    w.write_u8(0x03)
+    w.write_u8(0x01) // add rax, [rcx]
+    w.write_u8(0xc3) // ret
+
+    // 3. `compose_apply(rcx: *Closure f, rdx: *Closure g, r8: i64 x) -> rax = f(g(x))`
+    let compose_off = w.len()
+    w.write_u8(0x55) // push rbp
+    w.write_u8(0x48)
+    w.write_u8(0x89)
+    w.write_u8(0xe5) // mov rbp, rsp
+    w.write_u8(0x48)
+    w.write_u8(0x83)
+    w.write_u8(0xec)
+    w.write_u8(48) // sub rsp, 48
+    // Save f at [rbp - 8]
+    w.write_u8(0x48)
+    w.write_u8(0x89)
+    w.write_u8(0x4d)
+    w.write_u8(0xf8)
+    // Call g(x): r10 = g.fn_ptr, rcx = g.env_ptr, rdx = r8
+    w.write_u8(0x4c)
+    w.write_u8(0x8b)
+    w.write_u8(0x12) // mov r10, [rdx]
+    w.write_u8(0x48)
+    w.write_u8(0x8b)
+    w.write_u8(0x4a)
+    w.write_u8(0x08) // mov rcx, [rdx + 8]
+    w.write_u8(0x4c)
+    w.write_u8(0x89)
+    w.write_u8(0xc2) // mov rdx, r8
+    w.write_u8(0x41)
+    w.write_u8(0xff)
+    w.write_u8(0xd2) // call r10
+    // Call f(rax): rdx = rax, rax = [rbp - 8], r10 = f.fn_ptr, rcx = f.env_ptr
+    w.write_u8(0x48)
+    w.write_u8(0x89)
+    w.write_u8(0xc2) // mov rdx, rax
+    w.write_u8(0x48)
+    w.write_u8(0x8b)
+    w.write_u8(0x45)
+    w.write_u8(0xf8) // mov rax, [rbp - 8]
+    w.write_u8(0x4c)
+    w.write_u8(0x8b)
+    w.write_u8(0x10) // mov r10, [rax]
+    w.write_u8(0x48)
+    w.write_u8(0x8b)
+    w.write_u8(0x48)
+    w.write_u8(0x08) // mov rcx, [rax + 8]
+    w.write_u8(0x41)
+    w.write_u8(0xff)
+    w.write_u8(0xd2) // call r10
+    // Epilogue
+    w.write_u8(0x48)
+    w.write_u8(0x89)
+    w.write_u8(0xec) // mov rsp, rbp
+    w.write_u8(0x5d) // pop rbp
+    w.write_u8(0xc3) // ret
+
+    // 4. `main()` builds f = affine(3, 5), g = quad(4), returns compose_apply(&f, &g, 5) = 92
+    let main_off = w.len()
+    w.write_u8(0x55) // push rbp
+    w.write_u8(0x48)
+    w.write_u8(0x89)
+    w.write_u8(0xe5) // mov rbp, rsp
+    w.write_u8(0x48)
+    w.write_u8(0x83)
+    w.write_u8(0xec)
+    w.write_u8(96) // sub rsp, 96
+
+    // Env f = { a: 3, b: 5 } at [rbp - 16], [rbp - 8]
+    emit_mov_rax_imm64(&w, 3)
+    emit_store_rbp(&w, -16)
+    emit_mov_rax_imm64(&w, 5)
+    emit_store_rbp(&w, -8)
+
+    // Env g = { c: 4 } at [rbp - 24]
+    emit_mov_rax_imm64(&w, 4)
+    emit_store_rbp(&w, -24)
+
+    // Closure f at [rbp - 40] = { affine_fn, &env_f }
+    emit_lea_rip(&w, affine_off)
+    emit_store_rbp(&w, -40)
+    emit_lea_rbp(&w, -16)
+    emit_store_rbp(&w, -32)
+
+    // Closure g at [rbp - 56] = { quad_fn, &env_g }
+    emit_lea_rip(&w, quad_off)
+    emit_store_rbp(&w, -56)
+    emit_lea_rbp(&w, -24)
+    emit_store_rbp(&w, -48)
+
+    // rcx = &f ([rbp - 40]), rdx = &g ([rbp - 56]), r8d = 5
+    w.write_u8(0x48)
+    w.write_u8(0x8d)
+    w.write_u8(0x4d)
+    w.write_u8((-40 as i8) as u8)
+    w.write_u8(0x48)
+    w.write_u8(0x8d)
+    w.write_u8(0x55)
+    w.write_u8((-56 as i8) as u8)
+    w.write_u8(0x41)
+    w.write_u8(0xb8)
+    w.write_u32_le(5)
+    emit_call_rel(&w, compose_off)
+
+    w.write_u8(0x48)
+    w.write_u8(0x89)
+    w.write_u8(0xec)
+    w.write_u8(0x5d)
+    w.write_u8(0xc3)
+
+    return (w.buf, main_off)
+}
+
+fn build_pe64(user_code: []u8, main_off: i64) -> vec.Vec[u8] {
+    var text = bin.Writer.new(&mem.heap, 512)
+    defer text.free()
+    text.write_u8(0x48)
+    text.write_u8(0x83)
+    text.write_u8(0xec)
+    text.write_u8(40)
+    let stub_len: i64 = 18
+    text.write_u8(0xe8)
+    text.write_u32_le((((stub_len + main_off) - 9) as i32) as u32)
+    text.write_u8(0x89)
+    text.write_u8(0xc1)
+    text.write_u8(0xff)
+    text.write_u8(0x15)
+    text.write_u32_le((0x2038 - 0x1011) as u32)
+    text.write_u8(0xcc)
+    text.write_bytes(user_code)
+
+    var w = bin.Writer.new(&mem.heap, 2048)
+    w.write_u16_le(0x5A4D)
+    var p: i64 = 2
+    loop p < 60 { w.write_u8(0) p += 1 }
+    w.write_u32_le(64)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x0022)
+
+    w.write_u16_le(0x020B)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x0000000140000000)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u16_le(3)
+    w.write_u16_le(0x8160)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+    var dd: i64 = 0
+    loop dd < 16 {
+        if dd == 1 {
+            w.write_u32_le(0x2000)
+            w.write_u32_le(40)
+        } else if dd == 12 {
+            w.write_u32_le(0x2038)
+            w.write_u32_le(16)
+        } else {
+            w.write_u32_le(0)
+            w.write_u32_le(0)
+        }
+        dd += 1
+    }
+
+    w.write_str(".text")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(text.len() as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x60000020)
+
+    w.write_str(".rdata")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(128)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(512)
+    w.write_u32_le(1024)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x40000040)
+
+    loop w.len() < 512 { w.write_u8(0) }
+    w.write_bytes(text.bytes())
+    loop w.len() < 1024 { w.write_u8(0) }
+
+    w.write_u32_le(0x2028)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x2060)
+    w.write_u32_le(0x2038)
+    var z: i64 = 0
+    loop z < 20 { w.write_u8(0) z += 1 }
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+    loop w.len() < 1024 + 0x60 { w.write_u8(0) }
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    loop w.len() < 1536 { w.write_u8(0) }
+    return w.buf
+}
+
+up fn main() -> i64 {
+    var (user_code, main_off) = compile_closure_program()
+    defer user_code.free()
+
+    var exe_bytes = build_pe64(user_code.slice(), main_off)
+    defer exe_bytes.free()
+
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let td = fs.temp_dir(&arena) catch { return 1 }
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+    sb.push_str("strata_m192_")
+    sb.push_i64(env.pid() as i64)
+    sb.push_str(".exe")
+    let out_exe = path.join(td, sb.as_str(), &arena)
+    defer fs.delete_file(out_exe)
+
+    let _ = fs.write_file(out_exe, exe_bytes.ptr[0..exe_bytes.len]) catch { return 2 }
+    let exit_code = proc.run(out_exe) catch { return 3 }
+    assert(exit_code == 92)
+
+    io.print("Stage-2 Closure Compiler: code=")
+    io.print_i64(user_code.len)
+    io.print("B, exit=")
+    io.println_i64(exit_code)
+    return 0
+}

@@ -1,0 +1,662 @@
+//! A k-d tree: points of any number of dimensions, for nearest-neighbour, k-nearest and range
+//! queries. `KdTree.build` copies the points and arranges them as a balanced tree in place: each
+//! node is the median of its range along one axis, the axes taken in turn by depth, so the tree
+//! needs no node records and its depth is about log2 of the number of points. Building takes
+//! O(n log n) on average. A query visits a subtree only when it could hold a better answer, and
+//! keeps its pending subtrees on a stack of its own, so no input can exhaust the call stack.
+//!
+//! Points are numbered by their order in the slice given to `build`. Distances are squared
+//! Euclidean, summed over the axes in order. Points at the same distance are taken in the order
+//! of their numbers, so every answer is exact and repeatable. The tree's memory, and a query's
+//! while it runs, come from the allocator it is built with.
+
+use std.vec
+use std.mem
+use std.time
+test use std.testing
+
+up type KdErr =
+    // A point must have at least one coordinate.
+    | NoDimensions
+    // The coordinates are not a whole number of points.
+    | RaggedPoints
+    // A query point or box has a different number of coordinates from the tree's points.
+    | WrongDimensions
+    // `k_nearest` was asked for fewer than one point.
+    | BadCount
+
+up type KdTree = {
+    dims: i64,
+    // The point stored at each position of the tree, by its number.
+    order: vec.Vec[i64],
+    // The coordinates, `dims` to a point, in the order given to `build`.
+    coords: vec.Vec[f64],
+}
+
+// A part of the tree still to visit: positions `lo` to `hi` (exclusive), split on `axis`, and
+// the least squared distance any point in it can be from the query.
+type KdSpan = {
+    lo: i64,
+    hi: i64,
+    axis: i64,
+    bound: f64,
+}
+
+// One of the best points found so far: its squared distance and number.
+type KdHit = {
+    d: f64,
+    id: i64,
+}
+
+up fn KdTree.len(self: *KdTree) -> i64 {
+    return self.order.len
+}
+
+up fn KdTree.free(self: *KdTree) {
+    self.order.free()
+    self.coords.free()
+}
+
+// Coordinate `axis` of point `id`.
+fn KdTree.at(self: *KdTree, id: i64, axis: i64) -> f64 {
+    return self.coords.ptr[id * self.dims + axis]
+}
+
+// The squared distance from point `id` to `q`.
+up fn KdTree.dist2(self: *KdTree, id: i64, q: []f64) -> f64 {
+    var sum: f64 = 0.0
+    loop a in 0..self.dims {
+        let d = q[a] - self.at(id, a)
+        sum = sum + d * d
+    }
+    return sum
+}
+
+// True if hit `a` is nearer than `b`: by distance, then by number.
+fn kd_before(a: KdHit, b: KdHit) -> bool {
+    return a.d < b.d || (a.d == b.d && a.id < b.id)
+}
+
+// Put the point that belongs at position `nth` of `order[lo..hi]`, ordered along `axis`,
+// at `nth`, with nothing greater before it and nothing less after it (Hoare's selection).
+fn KdTree.select(self: *KdTree, lo0: i64, hi0: i64, nth: i64, axis: i64) {
+    var lo = lo0
+    var hi = hi0 - 1
+    let ord = self.order.ptr
+    loop lo < hi {
+        // The middle of three as the pivot, which keeps sorted input from the worst case.
+        let mid = lo + (hi - lo) / 2
+        let a = self.at(ord[lo], axis)
+        let b = self.at(ord[mid], axis)
+        let c = self.at(ord[hi], axis)
+        var pivot = b
+        if (a <= b && b <= c) || (c <= b && b <= a) {
+            pivot = b
+        } else if (b <= a && a <= c) || (c <= a && a <= b) {
+            pivot = a
+        } else {
+            pivot = c
+        }
+        var i = lo
+        var j = hi
+        loop i <= j {
+            loop self.at(ord[i], axis) < pivot {
+                i += 1
+            }
+            loop self.at(ord[j], axis) > pivot {
+                j -= 1
+            }
+            if i <= j {
+                let t = ord[i]
+                ord[i] = ord[j]
+                ord[j] = t
+                i += 1
+                j -= 1
+            }
+        }
+        if nth <= j {
+            hi = j
+        } else if nth >= i {
+            lo = i
+        } else {
+            return
+        }
+    }
+}
+
+// A tree of the points in `coords`, `dims` coordinates to a point.
+up fn KdTree.build(alloc: mem.Allocator, coords: []f64, dims: i64) -> KdTree ! KdErr {
+    if dims < 1 {
+        return err(KdErr.NoDimensions)
+    }
+    if coords.len % dims != 0 {
+        return err(KdErr.RaggedPoints)
+    }
+    var t = KdTree {
+        dims: dims,
+        order: vec.Vec.new[i64](alloc),
+        coords: vec.Vec.new[f64](alloc),
+    }
+    let n = coords.len / dims
+    t.order.reserve(n)
+    t.coords.reserve(coords.len)
+    if coords.len > 0 { mem.copy_bytes(t.coords.ptr as *u8, coords.ptr as *u8, coords.len * 8) }
+    t.coords.len = coords.len
+    loop i in 0..n { t.order.ptr[i] = i }
+    t.order.len = n
+    // Each range's median goes to its middle; then each half is arranged on the next axis.
+    var todo = vec.Vec.new[KdSpan](alloc)
+    defer todo.free()
+    todo.push(KdSpan { lo: 0, hi: n, axis: 0, bound: 0.0 })
+    loop {
+        let s = todo.pop()
+        if s == null {
+            break
+        }
+        if s.hi - s.lo < 2 {
+            continue
+        }
+        let mid = s.lo + (s.hi - s.lo) / 2
+        t.select(s.lo, s.hi, mid, s.axis)
+        let next = (s.axis + 1) % dims
+        todo.push(KdSpan { lo: s.lo, hi: mid, axis: next, bound: 0.0 })
+        todo.push(KdSpan { lo: mid + 1, hi: s.hi, axis: next, bound: 0.0 })
+    }
+    return ok(t)
+}
+
+// Offer the point at position `pos` to `best`, the `k` nearest found so far, kept as a heap
+// with the farthest first.
+fn KdTree.offer(self: *KdTree, best: *vec.Vec[KdHit], k: i64, pos: i64, q: []f64) {
+    let id = self.order.ptr[pos]
+    let hit = KdHit { d: self.dist2(id, q), id: id }
+    if best.len < k {
+        // Add it at the end and move it up past nearer ones. Pushing may move the heap, so
+        // its address is read after.
+        best.push(hit)
+        let h = best.ptr
+        var c = best.len - 1
+        loop c > 0 {
+            let p = (c - 1) / 2
+            if !kd_before(h[p], h[c]) {
+                break
+            }
+            let tmp = h[p]
+            h[p] = h[c]
+            h[c] = tmp
+            c = p
+        }
+        return
+    }
+    if !kd_before(hit, best.ptr[0]) {
+        return
+    }
+    // Replace the farthest and move it down past farther ones.
+    best.ptr[0] = hit
+    let hp = best.ptr
+    var p: i64 = 0
+    loop {
+        let l = 2 * p + 1
+        if l >= best.len {
+            break
+        }
+        var c = l
+        if l + 1 < best.len && kd_before(hp[l], hp[l + 1]) {
+            c = l + 1
+        }
+        if !kd_before(hp[p], hp[c]) {
+            break
+        }
+        let tmp = hp[p]
+        hp[p] = hp[c]
+        hp[c] = tmp
+        p = c
+    }
+}
+
+// The `k` points nearest `q` into `best`, as a heap with the farthest first.
+fn KdTree.search(self: *KdTree, q: []f64, k: i64, best: *vec.Vec[KdHit]) {
+    var todo = vec.Vec.new[KdSpan](self.order.alloc)
+    defer todo.free()
+    todo.push(KdSpan { lo: 0, hi: self.order.len, axis: 0, bound: 0.0 })
+    loop {
+        let s = todo.pop()
+        if s == null {
+            break
+        }
+        if s.lo >= s.hi {
+            continue
+        }
+        // A part that cannot hold anything nearer is skipped. One at exactly the farthest
+        // distance is still visited: it may hold a point with a lower number.
+        if best.len == k && s.bound > best.ptr[0].d {
+            continue
+        }
+        let mid = s.lo + (s.hi - s.lo) / 2
+        self.offer(best, k, mid, q)
+        let diff = q[s.axis] - self.at(self.order.ptr[mid], s.axis)
+        let next = (s.axis + 1) % self.dims
+        let plane = diff * diff
+        var far_bound = s.bound
+        if plane > far_bound {
+            far_bound = plane
+        }
+        // The far side first, so the near side, popped next, is searched first.
+        if diff < 0.0 {
+            todo.push(KdSpan { lo: mid + 1, hi: s.hi, axis: next, bound: far_bound })
+            todo.push(KdSpan { lo: s.lo, hi: mid, axis: next, bound: s.bound })
+        } else {
+            todo.push(KdSpan { lo: s.lo, hi: mid, axis: next, bound: far_bound })
+            todo.push(KdSpan { lo: mid + 1, hi: s.hi, axis: next, bound: s.bound })
+        }
+    }
+}
+
+/// The number of the point nearest `q`, null for an empty tree.
+up fn KdTree.nearest(self: *KdTree, q: []f64) -> ?i64 ! KdErr {
+    if q.len != self.dims {
+        return err(KdErr.WrongDimensions)
+    }
+    if self.order.len == 0 {
+        return ok(null)
+    }
+    var best = vec.Vec.new[KdHit](self.order.alloc)
+    defer best.free()
+    self.search(q, 1, &best)
+    return ok(best.ptr[0].id)
+}
+
+// The numbers of the `k` points nearest `q`, nearest first, appended to `out`: all of them
+// when the tree holds fewer than `k`.
+up fn KdTree.k_nearest(self: *KdTree, q: []f64, k: i64, out: *vec.Vec[i64]) -> void ! KdErr {
+    if q.len != self.dims {
+        return err(KdErr.WrongDimensions)
+    }
+    if k < 1 {
+        return err(KdErr.BadCount)
+    }
+    var best = vec.Vec.new[KdHit](self.order.alloc)
+    defer best.free()
+    self.search(q, k, &best)
+    // Take the farthest off the heap each time, so the slots fill from the back.
+    let start = out.len
+    out.reserve(best.len)
+    out.len = start + best.len
+    var n = best.len
+    let h = best.ptr
+    loop n > 0 {
+        out.ptr[start + n - 1] = h[0].id
+        n -= 1
+        h[0] = h[n]
+        var p: i64 = 0
+        loop {
+            let l = 2 * p + 1
+            if l >= n {
+                break
+            }
+            var c = l
+            if l + 1 < n && kd_before(h[l], h[l + 1]) {
+                c = l + 1
+            }
+            if !kd_before(h[p], h[c]) {
+                break
+            }
+            let tmp = h[p]
+            h[p] = h[c]
+            h[c] = tmp
+            p = c
+        }
+    }
+    return ok()
+}
+
+fn kd_sift(s: []i64, root: i64, n: i64) {
+    var p = root
+    loop {
+        let l = 2 * p + 1
+        if l >= n {
+            return
+        }
+        var c = l
+        if l + 1 < n && s[l + 1] > s[l] {
+            c = l + 1
+        }
+        if s[p] >= s[c] {
+            return
+        }
+        let t = s[p]
+        s[p] = s[c]
+        s[c] = t
+        p = c
+    }
+}
+
+// Sort numbers into increasing order: insertion sort for short runs, else heapsort, so no
+// input is quadratic.
+fn kd_sort_ids(s: []i64) {
+    let n = s.len
+    if n < 24 {
+        loop i in 1..n {
+            let v = s[i]
+            var j = i - 1
+            loop j >= 0 && s[j] > v {
+                s[j + 1] = s[j]
+                j -= 1
+            }
+            s[j + 1] = v
+        }
+        return
+    }
+    var start = n / 2 - 1
+    loop start >= 0 {
+        kd_sift(s, start, n)
+        start -= 1
+    }
+    var end = n - 1
+    loop end > 0 {
+        let t = s[0]
+        s[0] = s[end]
+        s[end] = t
+        kd_sift(s, 0, end)
+        end -= 1
+    }
+}
+
+// The numbers of the points within the box from `lo` to `hi`, both included on every axis,
+// appended to `out` in increasing order.
+up fn KdTree.within_box(self: *KdTree, lo: []f64, hi: []f64, out: *vec.Vec[i64]) -> void ! KdErr {
+    if lo.len != self.dims || hi.len != self.dims {
+        return err(KdErr.WrongDimensions)
+    }
+    let start = out.len
+    var todo = vec.Vec.new[KdSpan](self.order.alloc)
+    defer todo.free()
+    todo.push(KdSpan { lo: 0, hi: self.order.len, axis: 0, bound: 0.0 })
+    loop {
+        let s = todo.pop()
+        if s == null {
+            break
+        }
+        if s.lo >= s.hi {
+            continue
+        }
+        let mid = s.lo + (s.hi - s.lo) / 2
+        let id = self.order.ptr[mid]
+        var inside = true
+        loop a in 0..self.dims {
+            let x = self.at(id, a)
+            if x < lo[a] || x > hi[a] {
+                inside = false
+                break
+            }
+        }
+        if inside {
+            out.push(id)
+        }
+        // Points before the median are no greater on its axis, points after no less.
+        let x = self.at(id, s.axis)
+        let next = (s.axis + 1) % self.dims
+        if lo[s.axis] <= x {
+            todo.push(KdSpan { lo: s.lo, hi: mid, axis: next, bound: 0.0 })
+        }
+        if hi[s.axis] >= x {
+            todo.push(KdSpan { lo: mid + 1, hi: s.hi, axis: next, bound: 0.0 })
+        }
+    }
+    kd_sort_ids(out.slice()[start..out.len])
+    return ok()
+}
+
+// The numbers of the points no farther than `radius` from `q`, appended to `out` in
+// increasing order; none for a negative radius.
+up fn KdTree.within_radius(self: *KdTree, q: []f64, radius: f64, out: *vec.Vec[i64]) -> void ! KdErr {
+    if q.len != self.dims {
+        return err(KdErr.WrongDimensions)
+    }
+    // No point is a negative distance away.
+    if radius < 0.0 {
+        return ok()
+    }
+    let start = out.len
+    let r2 = radius * radius
+    var todo = vec.Vec.new[KdSpan](self.order.alloc)
+    defer todo.free()
+    todo.push(KdSpan { lo: 0, hi: self.order.len, axis: 0, bound: 0.0 })
+    loop {
+        let s = todo.pop()
+        if s == null {
+            break
+        }
+        if s.lo >= s.hi || s.bound > r2 {
+            continue
+        }
+        let mid = s.lo + (s.hi - s.lo) / 2
+        let id = self.order.ptr[mid]
+        if self.dist2(id, q) <= r2 {
+            out.push(id)
+        }
+        let diff = q[s.axis] - self.at(id, s.axis)
+        let next = (s.axis + 1) % self.dims
+        let plane = diff * diff
+        var far_bound = s.bound
+        if plane > far_bound {
+            far_bound = plane
+        }
+        if diff < 0.0 {
+            todo.push(KdSpan { lo: s.lo, hi: mid, axis: next, bound: s.bound })
+            todo.push(KdSpan { lo: mid + 1, hi: s.hi, axis: next, bound: far_bound })
+        } else {
+            todo.push(KdSpan { lo: s.lo, hi: mid, axis: next, bound: far_bound })
+            todo.push(KdSpan { lo: mid + 1, hi: s.hi, axis: next, bound: s.bound })
+        }
+    }
+    kd_sort_ids(out.slice()[start..out.len])
+    return ok()
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// The error building a tree of `c` in `dims` dimensions ends with, or null when it builds.
+test fn build_error(c: []f64, dims: i64) -> ?KdErr {
+    var t = KdTree.build(&testing.alloc, c, dims) catch |e| { return e }
+    t.free()
+    return null
+}
+
+// The error `x` holds; stops the test when there is none, as when a build that should fail succeeds.
+test fn failed(x: ?KdErr) -> KdErr {
+    if x == null { panic("it succeeded where an error was expected") }
+    return x
+}
+
+test "kdtree errors and scale" {
+    let t0 = time.now_ticks()
+    var three: [3]f64 = [1.0, 2.0, 3.0]
+    let none = three[0..0]
+    assert(failed(build_error(none, 0)) == KdErr.NoDimensions)
+    assert(failed(build_error(three[0..3], 2)) == KdErr.RaggedPoints)
+    var empty = KdTree.build(&testing.alloc, none, 2) catch { assert(false)
+    return }
+    defer empty.free()
+    var q: [2]f64 = [0.0, 0.0]
+    let none_near = empty.nearest(q[0..2]) catch { assert(false)
+    return }
+    assert(none_near == null)
+    var out = vec.Vec.new[i64](&testing.alloc)
+    defer out.free()
+    empty.k_nearest(q[0..2], 3, &out) catch { assert(false)
+    return }
+    assert(out.len == 0)
+    var wrong: i64 = 0
+    empty.within_box(q[0..1], q[0..2], &out) catch |e| {
+        wrong = match e { KdErr.WrongDimensions => -7, _ => 9 }
+    }
+    empty.k_nearest(q[0..2], 0, &out) catch |e| {
+        wrong = wrong + match e { KdErr.BadCount => -1, _ => 9 }
+    }
+    assert(wrong == -8)
+    // A negative radius finds nothing, not the points within its size (BUGS 180).
+    var one: [2]f64 = [0.0, 0.0]
+    var tiny = KdTree.build(&testing.alloc, one[0..2], 2) catch { assert(false)
+    return }
+    defer tiny.free()
+    out.len = 0
+    tiny.within_radius(q[0..2], -1.0, &out) catch { assert(false)
+    return }
+    tiny.within_radius(q[0..2], 0.0, &out) catch { assert(false)
+    return }
+    assert(out.len == 1)
+    // Points already in order, and half of them on one line: neither may make the tree deep or
+    // slow. The nearest to (123456.4, 123456) is 123457 at (123457, 123457): the even ones sit
+    // at y = 5.
+    let n: i64 = 200000
+    var pts = vec.Vec.new[f64](&testing.alloc)
+    defer pts.free()
+    loop i in 0..n {
+        pts.push(i as f64)
+        pts.push(if i % 2 == 0 { 5.0 } else { i as f64 })
+    }
+    var big = KdTree.build(&testing.alloc, pts.slice(), 2) catch { assert(false)
+    return }
+    defer big.free()
+    var p: [2]f64 = [123456.4, 123456.0]
+    let near = big.nearest(p[0..2]) catch { assert(false)
+    return }
+    assert(near != null)
+    assert(near == 123457)
+    out.len = 0
+    var lo: [2]f64 = [10.0, 0.0]
+    var hi: [2]f64 = [19.0, 100.0]
+    big.within_box(lo[0..2], hi[0..2], &out) catch { assert(false)
+    return }
+    assert(out.len == 10)
+    assert((time.now_ticks() - t0) / (time.ticks_per_sec() / 1000) < 30000)
+}
+
+// The tests' points: an xorshift generator, and coordinates that are small integers in two sets
+// of three, so that many points tie, and fractions in the third.
+test fn next_number(seed: *u64, n: u64) -> i64 {
+    seed.* ^= seed.* << 13
+    seed.* ^= seed.* >> 7
+    seed.* ^= seed.* << 17
+    return (seed.* % n) as i64
+}
+
+test fn coord(seed: *u64, fine: bool) -> f64 {
+    if fine { return (next_number(seed, 100000) as f64) / 1000.0 }
+    return next_number(seed, 21) as f64
+}
+
+// The squared distance from `q` to point `i` of `pts`.
+test fn dist_to(q: []f64, pts: []f64, i: i64, dims: i64) -> f64 {
+    var s: f64 = 0.0
+    loop a in 0..dims {
+        let d = q[a] - pts[i * dims + a]
+        s += d * d
+    }
+    return s
+}
+
+// Whether point `i` comes before point `j` from `q`: nearer, or as near with a lower number.
+test fn before(q: []f64, pts: []f64, i: i64, j: i64, dims: i64) -> bool {
+    let a = dist_to(q, pts, i, dims)
+    let b = dist_to(q, pts, j, dims)
+    return a < b || (a == b && i < j)
+}
+
+test "nearest, k nearest, box and radius agree with working each out over every point" {
+    var seed: u64 = 0x2545F4914F6CDD1D
+    var out = vec.Vec.new[i64](&testing.alloc)
+    defer out.free()
+    var used: [150]bool = [false; 150]
+    loop set in 0..60 {
+        let dims = 1 + next_number(&seed, 4)
+        let n = next_number(&seed, 150)
+        let fine = set % 3 == 2
+        var pts = vec.Vec.new[f64](&testing.alloc)
+        defer pts.free()
+        loop c in 0..n * dims { pts.push(coord(&seed, fine)) }
+        var t = KdTree.build(&testing.alloc, pts.slice(), dims) catch {
+            assert(false)
+            return
+        }
+        defer t.free()
+        assert(t.len() == n)
+        let p = pts.slice()
+        var qv: [4]f64 = [0.0; 4]
+        var lov: [4]f64 = [0.0; 4]
+        var hiv: [4]f64 = [0.0; 4]
+        loop qi in 0..8 {
+            loop a in 0..dims {
+                qv[a] = coord(&seed, fine)
+                let x = coord(&seed, fine)
+                let w = coord(&seed, fine)
+                lov[a] = x
+                hiv[a] = x + w
+            }
+            let q = qv[0..dims]
+            let k = 1 + next_number(&seed, 12)
+            let r = coord(&seed, fine)
+            // Nearest: the first by distance, then number.
+            var best: i64 = -1
+            loop i in 0..n {
+                if best == -1 || before(q, p, i, best, dims) { best = i }
+            }
+            let near = t.nearest(q) catch {
+                assert(false)
+                return
+            }
+            if best == -1 { assert(near == null) } else { assert(near != null && near == best) }
+            // The k nearest, in that order.
+            out.len = 0
+            t.k_nearest(q, k, &out) catch {
+                assert(false)
+                return
+            }
+            let want = if k < n { k } else { n }
+            assert(out.len == want)
+            loop i in 0..n { used[i] = false }
+            loop j in 0..want {
+                var pick: i64 = -1
+                loop i in 0..n {
+                    if !used[i] && (pick == -1 || before(q, p, i, pick, dims)) { pick = i }
+                }
+                used[pick] = true
+                assert(out.slice()[j] == pick)
+            }
+            // Within the box and within the radius, in order of number.
+            out.len = 0
+            t.within_box(lov[0..dims], hiv[0..dims], &out) catch {
+                assert(false)
+                return
+            }
+            var at: i64 = 0
+            loop i in 0..n {
+                var inside = true
+                loop a in 0..dims {
+                    if p[i * dims + a] < lov[a] || p[i * dims + a] > hiv[a] { inside = false }
+                }
+                if inside {
+                    assert(at < out.len && out.slice()[at] == i)
+                    at += 1
+                }
+            }
+            assert(at == out.len)
+            out.len = 0
+            t.within_radius(q, r, &out) catch {
+                assert(false)
+                return
+            }
+            at = 0
+            loop i in 0..n {
+                if dist_to(q, p, i, dims) <= r * r {
+                    assert(at < out.len && out.slice()[at] == i)
+                    at += 1
+                }
+            }
+            assert(at == out.len)
+        }
+    }
+}

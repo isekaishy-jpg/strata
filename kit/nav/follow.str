@@ -1,0 +1,154 @@
+//! Milestone 09 — Reusable corridor follower (lookahead, corner slowdown, braking,
+//! arrival, deviation & stuck/replan policy) plus `kit.physics.pogo` input bridge.
+//!
+//! Pure Strata, zero global state. Never warps actors or mutates physics positions directly.
+use kit.nav.types as nt
+use kit.nav.plan as np
+use kit.math.linalg as la
+use kit.physics.pogo
+use std.math
+
+up type FollowConfig = {
+    max_speed: f64 = 4.5,
+    accel: f64 = 18.0,
+    braking_dist: f64 = 1.2,
+    arrival_tol: f64 = 0.25,
+    wp_tol: f64 = 0.35,
+    deviation_tol: f64 = 2.0,
+    stuck_speed_eps: f64 = 0.08,
+    stuck_time_limit: f64 = 2.0,
+    max_replans: i32 = 5,
+}
+
+up type FollowAction: u8 =
+    | Move = 0
+    | Jump = 1
+    | WaitForLink = 2
+    | Arrived = 3
+    | NeedReplan = 4
+    | Failed = 5
+
+up type FollowOutput = {
+    action: FollowAction = FollowAction.Move,
+    desired_vel: la.Vec3 = la.Vec3 {},
+    jump: bool = false,
+    active_link_idx: i32 = -1,
+    wp_idx: i64 = 0,
+}
+
+up type CorridorFollower = {
+    wp_idx: i64 = 0,
+    stuck_timer: f64 = 0.0,
+    replan_count: i32 = 0,
+    cur_speed: f64 = 0.0,
+}
+
+up fn CorridorFollower.reset(f: *CorridorFollower) {
+    f.wp_idx = 0
+    f.stuck_timer = 0.0
+    f.cur_speed = 0.0
+}
+
+/// Steps the corridor follower against the actor's observed `pos` and `actual_vel`.
+/// Separates desired velocity from physics feedback; never teleports the actor.
+up fn CorridorFollower.step(
+    f: *CorridorFollower,
+    wps: []np.WayPoint,
+    pos: la.Vec3,
+    actual_vel: la.Vec3,
+    dt: f64,
+    cfg: FollowConfig,
+) -> FollowOutput {
+    if wps.len == 0 {
+        return FollowOutput { action: FollowAction.Failed }
+    }
+    if f.wp_idx >= wps.len { f.wp_idx = wps.len - 1 }
+
+    // Advance past reached intermediate waypoints
+    loop f.wp_idx < wps.len - 1 {
+        let wp = wps[f.wp_idx]
+        if wp.link_idx >= 0 { break } // stop at explicit traversal action waypoint
+        let d_xz = math.sqrt((wp.pos.x - pos.x) * (wp.pos.x - pos.x) + (wp.pos.z - pos.z) * (wp.pos.z - pos.z))
+        let d_y = math.abs_f64(wp.pos.y - pos.y)
+        if d_xz <= cfg.wp_tol && d_y <= 0.85 {
+            f.wp_idx += 1
+        } else {
+            break
+        }
+    }
+
+    let target = wps[f.wp_idx]
+    let to_t = la.vec3(target.pos.x - pos.x, 0.0, target.pos.z - pos.z)
+    let dist_xz = to_t.length()
+    let dist_y = math.abs_f64(target.pos.y - pos.y)
+
+    // Arrival check at final waypoint
+    if f.wp_idx == wps.len - 1 && dist_xz <= cfg.arrival_tol && dist_y <= 0.85 {
+        f.stuck_timer = 0.0
+        f.cur_speed = 0.0
+        return FollowOutput { action: FollowAction.Arrived, wp_idx: f.wp_idx }
+    }
+
+    // Check deviation / stuck timeout
+    let act_spd = math.sqrt(actual_vel.x * actual_vel.x + actual_vel.z * actual_vel.z)
+    if act_spd < cfg.stuck_speed_eps && dist_xz > cfg.arrival_tol {
+        f.stuck_timer += dt
+        if f.stuck_timer >= cfg.stuck_time_limit {
+            f.stuck_timer = 0.0
+            f.replan_count += 1
+            if f.replan_count > cfg.max_replans {
+                return FollowOutput { action: FollowAction.Failed, wp_idx: f.wp_idx }
+            }
+            return FollowOutput { action: FollowAction.NeedReplan, wp_idx: f.wp_idx }
+        }
+    } else {
+        f.stuck_timer = 0.0
+    }
+
+    let dir = if dist_xz > 1e-6 { to_t.scale(1.0 / dist_xz) } else { la.vec3(0.0, 0.0, 0.0) }
+
+    // Corner slowdown & braking near final goal
+    var target_speed = cfg.max_speed
+    if f.wp_idx == wps.len - 1 && dist_xz < cfg.braking_dist {
+        target_speed = cfg.max_speed * math.clamp_f64(dist_xz / cfg.braking_dist, 0.2, 1.0)
+    } else if f.wp_idx + 1 < wps.len {
+        let nxt = wps[f.wp_idx + 1]
+        let next_d = la.vec3(nxt.pos.x - target.pos.x, 0.0, nxt.pos.z - target.pos.z)
+        if next_d.length() > 1e-6 && dist_xz < 1.2 {
+            let cos_turn = dir.dot(next_d.normalize())
+            if cos_turn < 0.7 {
+                target_speed = cfg.max_speed * math.clamp_f64(0.45 + 0.55 * math.max_f64(0.0, cos_turn), 0.35, 1.0)
+            }
+        }
+    }
+
+    // Smooth acceleration limit
+    let max_dv = cfg.accel * dt
+    if target_speed > f.cur_speed {
+        f.cur_speed = math.min_f64(target_speed, f.cur_speed + max_dv)
+    } else {
+        f.cur_speed = math.max_f64(target_speed, f.cur_speed - max_dv)
+    }
+
+    return FollowOutput {
+        action: FollowAction.Move,
+        desired_vel: dir.scale(f.cur_speed),
+        jump: false,
+        active_link_idx: target.link_idx,
+        wp_idx: f.wp_idx,
+    }
+}
+
+/// Converts a `FollowOutput` into a `kit.physics.pogo.Input` wish vector (`|wish| <= 1`).
+up fn to_pogo_input(out: FollowOutput, max_speed: f64) -> pogo.Input {
+    let inv = if max_speed > 1e-6 { 1.0 / max_speed } else { 1.0 }
+    var w = out.desired_vel.scale(inv)
+    let wl = w.length()
+    if wl > 1.0 { w = w.scale(1.0 / wl) }
+    return pogo.Input {
+        wish: w,
+        jump: out.jump,
+        sprint: false,
+        crouch: false,
+    }
+}

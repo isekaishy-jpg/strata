@@ -1,0 +1,383 @@
+//! Native Windows TCP & UDP networking built directly on ws2_32.dll.
+
+test use std.mem
+test use std.str as sutil
+
+extern "ws2_32.dll" fn WSAStartup(version: u16, wsa_data: ?*u8) -> i32
+extern "ws2_32.dll" fn WSACleanup() -> i32
+extern "ws2_32.dll" fn socket(af: i32, sock_type: i32, proto: i32) -> u64
+extern "ws2_32.dll" fn bind(s: u64, addr: ?*u8, namelen: i32) -> i32
+extern "ws2_32.dll" fn listen(s: u64, backlog: i32) -> i32
+extern "ws2_32.dll" fn accept(s: u64, addr: ?*u8, addrlen: ?*i32) -> u64
+extern "ws2_32.dll" fn connect(s: u64, addr: ?*u8, namelen: i32) -> i32
+extern "ws2_32.dll" fn send(s: u64, buf: ?*u8, len: i32, flags: i32) -> i32
+extern "ws2_32.dll" fn recv(s: u64, buf: ?*u8, len: i32, flags: i32) -> i32
+extern "ws2_32.dll" fn sendto(s: u64, buf: ?*u8, len: i32, flags: i32, to: ?*u8, tolen: i32) -> i32
+extern "ws2_32.dll" fn recvfrom(s: u64, buf: ?*u8, len: i32, flags: i32, from: ?*u8, fromlen: ?*i32) -> i32
+extern "ws2_32.dll" fn closesocket(s: u64) -> i32
+extern "ws2_32.dll" fn getsockname(s: u64, addr: ?*u8, namelen: ?*i32) -> i32
+extern "ws2_32.dll" fn htons(hostshort: u16) -> u16
+extern "ws2_32.dll" fn ntohs(netshort: u16) -> u16
+
+let AF_INET: i32 = 2
+let SOCK_STREAM: i32 = 1
+let SOCK_DGRAM: i32 = 2
+let IPPROTO_TCP: i32 = 6
+let IPPROTO_UDP: i32 = 17
+let INVALID_SOCKET: u64 = 0xFFFFFFFFFFFFFFFF
+
+up type NetErr =
+    | StartupFailed
+    | SocketFailed
+    | BindFailed
+    | ListenFailed
+    | AcceptFailed
+    | ConnectFailed
+    | SendFailed
+    | RecvFailed
+
+up type Socket = {
+    fd: u64,
+}
+
+up type SockAddrIn = {
+    family: u16,
+    port_be: u16,
+    addr_be: u32,
+    zero: u64,
+}
+
+up fn init() -> void ! NetErr {
+    var wsa_buf: [64]u64 = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let rc = WSAStartup(0x0202, (&wsa_buf[0]) as *u8)
+    if rc != 0 {
+        return err(NetErr.StartupFailed)
+    }
+    return ok()
+}
+
+up fn cleanup() {
+    WSACleanup()
+}
+
+up fn loopback_addr(port: u16) -> SockAddrIn {
+    // 127.0.0.1 in little-endian u32 (= network byte order 7F 00 00 01)
+    return SockAddrIn {
+        family: AF_INET as u16,
+        port_be: htons(port),
+        addr_be: 0x0100007F,
+        zero: 0,
+    }
+}
+
+up fn tcp_listen(port: u16) -> Socket ! NetErr {
+    let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    if fd == INVALID_SOCKET {
+        return err(NetErr.SocketFailed)
+    }
+    var addr = loopback_addr(port)
+    if bind(fd, (&addr) as *u8, sizeof(SockAddrIn) as i32) != 0 {
+        closesocket(fd)
+        return err(NetErr.BindFailed)
+    }
+    if listen(fd, 8) != 0 {
+        closesocket(fd)
+        return err(NetErr.ListenFailed)
+    }
+    return ok(Socket { fd: fd })
+}
+
+up fn Socket.local_port(s: Socket) -> u16 {
+    var addr = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
+    var len: i32 = sizeof(SockAddrIn) as i32
+    getsockname(s.fd, (&addr) as *u8, &len)
+    return ntohs(addr.port_be)
+}
+
+up fn Socket.accept(listener: Socket) -> Socket ! NetErr {
+    let fd = accept(listener.fd, null, null)
+    if fd == INVALID_SOCKET {
+        return err(NetErr.AcceptFailed)
+    }
+    return ok(Socket { fd: fd })
+}
+
+up fn tcp_connect_loopback(port: u16) -> Socket ! NetErr {
+    let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    if fd == INVALID_SOCKET {
+        return err(NetErr.SocketFailed)
+    }
+    var addr = loopback_addr(port)
+    if connect(fd, (&addr) as *u8, sizeof(SockAddrIn) as i32) != 0 {
+        closesocket(fd)
+        return err(NetErr.ConnectFailed)
+    }
+    return ok(Socket { fd: fd })
+}
+
+up fn Socket.send(s: Socket, data: str) -> i64 ! NetErr {
+    let n = send(s.fd, data.ptr, data.len as i32, 0)
+    if n < 0 {
+        return err(NetErr.SendFailed)
+    }
+    return ok(n as i64)
+}
+
+up fn Socket.recv(s: Socket, buf: *u8, max_len: i64) -> str ! NetErr {
+    let n = recv(s.fd, buf, max_len as i32, 0)
+    if n < 0 {
+        return err(NetErr.RecvFailed)
+    }
+    return ok(buf[0..(n as i64)])
+}
+
+up fn Socket.close(s: Socket) {
+    closesocket(s.fd)
+}
+
+// ---------------------------------------------------------------------------
+// Connectionless IPv4 UDP Networking (`UdpSocket`)
+// ---------------------------------------------------------------------------
+
+up type UdpSocket = {
+    fd: u64,
+}
+
+up type UdpRecv = {
+    data: []u8,
+    from: SockAddrIn,
+    from_port: u16,
+}
+
+/// Construct an IPv4 `SockAddrIn` from four octets `a.b.c.d` and host-order `port`.
+up fn ipv4_addr(a: u8, b: u8, c: u8, d: u8, port: u16) -> SockAddrIn {
+    let ip_be = (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
+    return SockAddrIn {
+        family: AF_INET as u16,
+        port_be: htons(port),
+        addr_be: ip_be,
+        zero: 0,
+    }
+}
+
+/// Bind an IPv4 UDP socket on loopback (`127.0.0.1:port`). Pass `0` for an ephemeral OS port.
+up fn udp_bind(port: u16) -> UdpSocket ! NetErr {
+    let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    if fd == INVALID_SOCKET {
+        return err(NetErr.SocketFailed)
+    }
+    var addr = loopback_addr(port)
+    if bind(fd, (&addr) as *u8, sizeof(SockAddrIn) as i32) != 0 {
+        closesocket(fd)
+        return err(NetErr.BindFailed)
+    }
+    return ok(UdpSocket { fd: fd })
+}
+
+/// Return the bound local port of a UDP socket.
+up fn UdpSocket.local_port(s: UdpSocket) -> u16 {
+    var addr = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
+    var len: i32 = sizeof(SockAddrIn) as i32
+    getsockname(s.fd, (&addr) as *u8, &len)
+    return ntohs(addr.port_be)
+}
+
+/// Send a raw byte-slice datagram to `dst`. Returns bytes sent.
+up fn UdpSocket.send_to(s: UdpSocket, data: []u8, dst: SockAddrIn) -> i64 ! NetErr {
+    var target = dst
+    let n = sendto(s.fd, data.ptr, data.len as i32, 0, (&target) as *u8, sizeof(SockAddrIn) as i32)
+    if n < 0 {
+        return err(NetErr.SendFailed)
+    }
+    return ok(n as i64)
+}
+
+/// Send a `str` datagram to `dst`. Returns bytes sent.
+up fn UdpSocket.send_str_to(s: UdpSocket, data: str, dst: SockAddrIn) -> i64 ! NetErr {
+    return s.send_to(data.ptr[0..data.len], dst)
+}
+
+/// Receive a datagram into `buf[0..max_len]`, returning the received slice and sender address/port.
+up fn UdpSocket.recv_from(s: UdpSocket, buf: *u8, max_len: i64) -> UdpRecv ! NetErr {
+    var from = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
+    var from_len: i32 = sizeof(SockAddrIn) as i32
+    let n = recvfrom(s.fd, buf, max_len as i32, 0, (&from) as *u8, &from_len)
+    if n < 0 {
+        return err(NetErr.RecvFailed)
+    }
+    return ok(UdpRecv {
+        data: buf[0..(n as i64)],
+        from: from,
+        from_port: ntohs(from.port_be),
+    })
+}
+
+/// Close a UDP socket.
+up fn UdpSocket.close(s: UdpSocket) {
+    closesocket(s.fd)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+// The error `r` ended with, or null when it succeeded.
+test fn error_of[T](r: void ! T) -> ?T {
+    r catch |e| { return e }
+    return null
+}
+
+test fn run_tcp() -> void ! NetErr {
+    try init()
+    defer cleanup()
+
+    let listener = try tcp_listen(0)
+    defer listener.close()
+
+    let port = listener.local_port()
+    let client = try tcp_connect_loopback(port)
+    defer client.close()
+
+    let server_conn = try listener.accept()
+    defer server_conn.close()
+
+    try client.send("ping from Strata")
+
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    let buf1 = mem.alloc_bytes(&arena, 256)
+    let got1 = try server_conn.recv(buf1, 256)
+    outln(got1)
+
+    try server_conn.send("pong from WinSock2")
+    let buf2 = mem.alloc_bytes(&arena, 256)
+    let got2 = try client.recv(buf2, 256)
+    outln(got2)
+    return ok()
+}
+
+test "net tcp loopback roundtrip" {
+    assert(error_of(run_tcp()) == null)
+    assert(same_text(printed(), "ping from Strata\npong from WinSock2\n"))
+}
+
+test "net udp loopback" {
+    let _ = init() catch { assert(false)
+    return }
+    defer cleanup()
+
+    let server = udp_bind(0) catch { assert(false)
+    return }
+    defer server.close()
+    let client = udp_bind(0) catch { assert(false)
+    return }
+    defer client.close()
+
+    let srv_port = server.local_port()
+    let cli_port = client.local_port()
+    assert(srv_port > 0 && cli_port > 0 && srv_port != cli_port)
+
+    // Client -> Server datagram
+    let srv_addr = ipv4_addr(127, 0, 0, 1, srv_port)
+    let sent1 = client.send_str_to("ping_udp_107", srv_addr) catch { assert(false)
+    return }
+    assert(sent1 == 12)
+
+    var sbuf: [128]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let r1 = server.recv_from(&sbuf[0], 128) catch { assert(false)
+    return }
+    assert(r1.from_port == cli_port)
+    assert(sutil.eq(r1.data.ptr[0..r1.data.len], "ping_udp_107"))
+
+    // Server -> Client reply using `r1.from` directly
+    let sent2 = server.send_str_to("pong_udp_ok", r1.from) catch { assert(false)
+    return }
+    assert(sent2 == 11)
+
+    var cbuf: [128]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let r2 = client.recv_from(&cbuf[0], 128) catch { assert(false)
+    return }
+    assert(r2.from_port == srv_port)
+    assert(sutil.eq(r2.data.ptr[0..r2.data.len], "pong_udp_ok"))
+
+    outln("udp_ok")
+    assert(same_text(printed(), "udp_ok\n"))
+}

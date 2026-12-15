@@ -1,0 +1,116 @@
+//! Milestone 12 tests: deterministic byte-identical .snav bake & reload parity,
+//! EVERY byte truncation 0..len-1 rejected with zero leaked bytes (CountingAlloc),
+//! >100 seeded byte mutations, bad version, profile mismatch, and .navgeo parser.
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use kit.nav.bake as nbk
+use kit.math.linalg as la
+use std.mem
+use std.vec
+
+type CountingAlloc = {
+    backing: mem.Allocator,
+    live_bytes: i64 = 0,
+}
+
+fn CountingAlloc.alloc(self: *CountingAlloc, size: u64, align: u64) -> ?*u8 {
+    let p = self.backing.alloc(size, align)
+    if p != null { self.live_bytes += size as i64 }
+    return p
+}
+
+fn CountingAlloc.resize(self: *CountingAlloc, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    let r = self.backing.resize(ptr, old_size, new_size, align)
+    if r { self.live_bytes += (new_size as i64) - (old_size as i64) }
+    return r
+}
+
+fn CountingAlloc.free(self: *CountingAlloc, ptr: *u8, size: u64, align: u64) {
+    self.backing.free(ptr, size, align)
+    self.live_bytes -= size as i64
+}
+
+test "byte-stable .snav round-trip, every truncation, >100 seeded mutations, zero leaks" {
+    let alloc = &mem.heap
+    // Parse from documented .navgeo text fixture
+    let geo = "# Freight tiny fixture\nbox 0 -0.2 0 6 0 4 1\nbox 2 0 1 3 2 2 0\n"
+    var sc = nbk.parse_navgeo(alloc, geo) catch { assert(false); return }
+    defer sc.destroy()
+
+    var cfg = nt.BuildConfig.pedestrian()
+    cfg.tile_cells = 16
+    var mesh = nm.build_navmesh(alloc, &sc, cfg) catch { assert(false); return }
+    defer mesh.destroy()
+
+    var b1 = nbk.bake_navmesh(alloc, &mesh, 0x1234); defer b1.free()
+    var b2 = nbk.bake_navmesh(alloc, &mesh, 0x1234); defer b2.free()
+    assert(b1.len == b2.len && b1.len > nbk.SNAV_HEADER_BYTES)
+    loop i in 0..b1.len { assert(b1.ptr[i] == b2.ptr[i]) }
+
+    // Reload and verify query parity
+    var ca = CountingAlloc { backing: &mem.heap }
+    let calloc: mem.Allocator = &ca
+    var loaded = nbk.load_navmesh(calloc, b1.ptr[0..b1.len], true, nt.ProfileId.Pedestrian) catch { assert(false); return }
+    let flt = nt.QueryFilter.default_for(nt.ProfileId.Pedestrian)
+    let q1 = nq.find_nearest(&mesh, la.vec3(1.0, 0.0, 2.0), 1.0, 1.0, flt)
+    let q2 = nq.find_nearest(&loaded, la.vec3(1.0, 0.0, 2.0), 1.0, 1.0, flt)
+    assert(q1.status == nt.NavStatus.Ok && q2.status == nt.NavStatus.Ok)
+    assert(nt.PolyRef.eq(q1.poly, q2.poly))
+    loaded.destroy()
+    assert(ca.live_bytes == 0)
+
+    // Profile mismatch rejected cleanly with zero leaks
+    var saw_prof = false
+    var m_p = nbk.load_navmesh(calloc, b1.ptr[0..b1.len], true, nt.ProfileId.Cart) catch { saw_prof = true; return }
+    m_p.destroy()
+    assert(saw_prof && ca.live_bytes == 0)
+}
+
+test "every truncation of valid .snav and 120 seeded mutations rejected with 0 live bytes" {
+    let alloc = &mem.heap
+    let geo = "box 0 -0.2 0 4 0 4 1\n"
+    var sc = nbk.parse_navgeo(alloc, geo) catch { assert(false); return }
+    defer sc.destroy()
+    var cfg = nt.BuildConfig.pedestrian(); cfg.tile_cells = 16
+    var mesh = nm.build_navmesh(alloc, &sc, cfg) catch { assert(false); return }
+    defer mesh.destroy()
+    var good = nbk.bake_navmesh(alloc, &mesh, 99); defer good.free()
+
+    var ca = CountingAlloc { backing: &mem.heap }
+    let calloc: mem.Allocator = &ca
+
+    // 1. Every single truncation length 0..good.len-1 MUST fail and leave live_bytes == 0!
+    loop trunc_len in 0..good.len {
+        var failed = false
+        var tmp = nbk.load_navmesh(calloc, good.ptr[0..trunc_len], false, nt.ProfileId.Pedestrian) catch {
+            failed = true
+            nm.NavMesh.new(calloc, cfg)
+        }
+        tmp.destroy()
+        assert(failed)
+        assert(ca.live_bytes == 0)
+    }
+
+    // 2. 120 seeded single-byte mutations MUST fail and leave live_bytes == 0!
+    var mut = vec.Vec.new[u8](alloc); defer mut.free()
+    loop i in 0..good.len { mut.push(good.ptr[i]) }
+    var rng = nt.Rng.new(2026)
+    loop _ in 0..120 {
+        let pos = (rng.next_u64() % (good.len as u64)) as i64
+        // Skip unused 2-byte header pad at [10..11]
+        if pos == 10 || pos == 11 { continue }
+        let old_b = mut.ptr[pos]
+        mut.ptr[pos] = old_b ^ 0x5a
+        var failed = false
+        var tmp = nbk.load_navmesh(calloc, mut.ptr[0..mut.len], false, nt.ProfileId.Pedestrian) catch {
+            failed = true
+            nm.NavMesh.new(calloc, cfg)
+        }
+        tmp.destroy()
+        mut.ptr[pos] = old_b
+        assert(failed)
+        assert(ca.live_bytes == 0)
+    }
+}

@@ -1,0 +1,58 @@
+//! Windows IMM composition. A nonempty string read here is a block of its own length from
+//! the allocator given, which the reader frees.
+use std.windows.Win32.UI.Input.Ime as imm
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Globalization as glob
+use std.mem
+
+/// Composition text, and the caret's byte offset in it if Windows gave one.
+up type Text = { value: str = "", cursor: ?i64 = null }
+
+up fn convert(wide: ?*u16, units: i32, cursor: i32, alloc: mem.Allocator, out: *Text) -> bool {
+    if units < 0 { return false }
+    var value: str = ""
+    if units > 0 {
+        let bytes = glob.WideCharToMultiByte(65001, 0, wide, units, null, 0, null, null)
+        if bytes <= 0 { return false }
+        let buf = mem.alloc_bytes(alloc, bytes as i64)
+        if glob.WideCharToMultiByte(65001, 0, wide, units, buf, bytes, null, null) != bytes {
+            alloc.free(buf, bytes as u64, 8)
+            return false
+        }
+        value = buf[0..(bytes as i64)]
+    }
+    var offset: ?i64 = null
+    if cursor >= 0 && cursor <= units {
+        var prefix = cursor
+        if prefix > 0 && prefix < units && wide != null && wide[prefix] >= 0xDC00 && wide[prefix] <= 0xDFFF &&
+            wide[prefix - 1] >= 0xD800 && wide[prefix - 1] <= 0xDBFF { prefix -= 1 }
+        offset = if prefix > 0 { glob.WideCharToMultiByte(65001, 0, wide, prefix, null, 0, null, null) as i64 } else { 0 as i64 }
+    }
+    out.value = value
+    out.cursor = offset
+    return true
+}
+
+up fn read(ctx: *u8, field: imm.IME_COMPOSITION_STRING, alloc: mem.Allocator, out: *Text) -> bool {
+    let bytes = imm.ImmGetCompositionStringW(ctx, field, null, 0)
+    if bytes < 0 || (bytes & 1) != 0 { return false }
+    var cursor: i32 = -1
+    if field == imm.GCS_COMPSTR { cursor = imm.ImmGetCompositionStringW(ctx, imm.GCS_CURSORPOS, null, 0) }
+    if bytes == 0 { return convert(null, 0, cursor, alloc, out) }
+    let buf = mem.alloc_temp(bytes as i64)
+    defer mem.free_temp(buf)
+    let got = imm.ImmGetCompositionStringW(ctx, field, buf, bytes as u32)
+    if got < 0 || got > bytes || (got & 1) != 0 { return false }
+    return convert(buf as *u16, got / 2, cursor, alloc, out)
+}
+
+up fn place(hwnd: *u8, rect: fnd.RECT) {
+    let ctx = imm.ImmGetContext(hwnd)
+    if ctx == null { return }
+    defer imm.ImmReleaseContext(hwnd, ctx)
+    let pt = fnd.POINT { x: rect.left, y: rect.top }
+    var comp = imm.COMPOSITIONFORM { dwStyle: imm.CFS_POINT, ptCurrentPos: pt }
+    var candidates = imm.CANDIDATEFORM { dwStyle: imm.CFS_EXCLUDE, ptCurrentPos: pt, rcArea: rect }
+    imm.ImmSetCompositionWindow(ctx, &comp)
+    imm.ImmSetCandidateWindow(ctx, &candidates)
+}

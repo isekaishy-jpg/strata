@@ -1,0 +1,439 @@
+// Strata hosting Lua 5.4 through its C API: Strata calls Lua, Lua calls Strata, errors raised
+// in Lua pass through Strata frames, Strata records live in Lua as userdata, and coroutines
+// yield from Strata functions. `lua.str` beside it is the binding: the C API as foreign
+// declarations, and the macros of lua.h and lauxlib.h as Strata functions. Prints each case
+// and exits with the number that were wrong.
+//
+// It needs lua54.dll beside the program. Built from the Lua 5.4 sources (lua.org) with clang:
+//
+//     clang --target=x86_64-pc-windows-msvc -O2 -shared -DLUA_BUILD_AS_DLL -o lua54.dll //         lapi.c lauxlib.c ... (every .c in src/ but lua.c and luac.c)
+//
+// Lua compiled as C raises errors with longjmp; compiled as C++ (`-x c++`, with LUA_API made
+// `extern "C"` in luaconf.h so the names stay plain) it throws C++ exceptions. Both unwind
+// through the Strata frames here. Then:
+//
+//     strata run examples/lua_host/lua_host.str
+use std.io
+use std.str
+use std.mem
+use std.time
+use lua
+
+var failed: i64 = 0
+
+fn check(name: str, got: i64, want: i64) {
+    io.print(name)
+    io.print(": ")
+    io.print_i64(got)
+    if got == want {
+        io.println("  ok")
+    } else {
+        io.print("  WRONG, want ")
+        io.print_i64(want)
+        io.println("")
+        failed += 1
+    }
+}
+
+fn check_str(name: str, got: str, want: str) {
+    io.print(name)
+    io.print(": \"")
+    io.print(got)
+    if str.eq(got, want) {
+        io.println("\"  ok")
+    } else {
+        io.print("\"  WRONG, want \"")
+        io.print(want)
+        io.println("\"")
+        failed += 1
+    }
+}
+
+fn check_has(name: str, got: str, part: str) {
+    io.print(name)
+    io.print(": \"")
+    io.print(got)
+    if str.contains(got, part) {
+        io.println("\"  ok")
+    } else {
+        io.print("\"  WRONG, want it to contain \"")
+        io.print(part)
+        io.println("\"")
+        failed += 1
+    }
+}
+
+// ---- the allocator Lua uses: a Strata function in the C convention
+
+var allocs: i64 = 0
+
+var live_bytes: i64 = 0
+
+extern fn strata_alloc(ud: ?*u8, ptr: ?*u8, osize: u64, nsize: u64) -> ?*u8 {
+    // For a new block `osize` says what kind of object it is, not a size.
+    let old: i64 = if ptr == null { 0 } else { osize as i64 }
+    if nsize == 0 {
+        live_bytes -= old
+        mem.heap_free(ptr)
+        return null
+    }
+    allocs += 1
+    live_bytes += nsize as i64 - old
+    return mem.heap_realloc(ptr, nsize)
+}
+
+// ---- Strata functions Lua calls. Plain functions: every value is a scalar, so the two
+// conventions agree and each is handed over as it is.
+
+fn add(L: *lua.State) -> i32 {
+    let a = lua.luaL_checkinteger(L, 1)
+    let b = lua.luaL_checkinteger(L, 2)
+    lua.lua_pushinteger(L, a + b)
+    return 1
+}
+
+fn divmod(L: *lua.State) -> i32 {
+    let a = lua.luaL_checkinteger(L, 1)
+    let b = lua.luaL_checkinteger(L, 2)
+    lua.lua_pushinteger(L, a / b)
+    lua.lua_pushinteger(L, a % b)
+    return 2
+}
+
+// A closure: its count lives in an upvalue.
+fn counter(L: *lua.State) -> i32 {
+    let n = lua.tointeger(L, lua.upvalueindex(1)) + 1
+    lua.lua_pushinteger(L, n)
+    lua.lua_copy(L, -1, lua.upvalueindex(1))
+    return 1
+}
+
+// `extern fn` definitions: compiled in the C convention outright.
+
+extern fn fail(L: *lua.State) -> i32 {
+    // Variadic arguments: a string, an integer and a float, which also goes in an integer
+    // register for a variadic callee.
+    return lua.luaL_error(L, "bad %s: %I and %f".ptr, "thing".ptr, 42 as i64, 2.5)
+}
+
+// Values live in registers a call preserves, across a call into Lua that raises an error:
+// Lua's longjmp passes through this frame and `deeper`'s.
+var reached_after: i64 = 0
+
+fn deeper(L: *lua.State, depth: i64) -> f64 {
+    let a = depth as f64 * 1.25
+    let b = depth as f64 * 2.5
+    let k = depth * 7 + 3
+    if depth == 0 {
+        lua.lua_getglobal(L, "boom".ptr)
+        lua.call(L, 0, 0)
+        reached_after += 1
+    } else {
+        return deeper(L, depth - 1) + a * b + k as f64
+    }
+    return a + b + k as f64
+}
+
+extern fn nested(L: *lua.State) -> i32 {
+    let x = 1.5
+    let y = 2.25
+    let r = deeper(L, 4)
+    lua.lua_pushnumber(L, r + x * y)
+    return 1
+}
+
+// A coroutine yields from a Strata function: it hands back twice its argument, and the value
+// it is resumed with becomes this call's result.
+fn ticker(L: *lua.State) -> i32 {
+    let a = lua.luaL_checkinteger(L, 1)
+    lua.lua_pushinteger(L, a * 2)
+    return lua.yield_(L, 1)
+}
+
+// ---- a Strata record as Lua userdata
+
+type Vec2 = {
+    x: f64,
+    y: f64,
+}
+
+fn push_vec(L: *lua.State, v: Vec2) {
+    let p = lua.lua_newuserdatauv(L, sizeof(Vec2) as u64, 0) as *Vec2
+    p.* = v
+    lua.luaL_setmetatable(L, "Vec2".ptr)
+}
+
+fn check_vec(L: *lua.State, arg: i32) -> *Vec2 {
+    return lua.luaL_checkudata(L, arg, "Vec2".ptr) as *Vec2
+}
+
+fn vec_new(L: *lua.State) -> i32 {
+    push_vec(L, Vec2 { x: lua.luaL_checknumber(L, 1), y: lua.luaL_checknumber(L, 2) })
+    return 1
+}
+
+fn vec_add(L: *lua.State) -> i32 {
+    let a = check_vec(L, 1)
+    let b = check_vec(L, 2)
+    push_vec(L, Vec2 { x: a.x + b.x, y: a.y + b.y })
+    return 1
+}
+
+fn vec_len2(L: *lua.State) -> i32 {
+    let v = check_vec(L, 1)
+    lua.lua_pushnumber(L, v.x * v.x + v.y * v.y)
+    return 1
+}
+
+fn vec_index(L: *lua.State) -> i32 {
+    let v = check_vec(L, 1)
+    let key = lua.checkstr(L, 2)
+    if str.eq(key, "x") {
+        lua.lua_pushnumber(L, v.x)
+    } else if str.eq(key, "y") {
+        lua.lua_pushnumber(L, v.y)
+    } else if str.eq(key, "len2") {
+        lua.pushcfunction(L, vec_len2)
+    } else {
+        lua.lua_pushnil(L)
+    }
+    return 1
+}
+
+extern fn vec_tostring(L: *lua.State) -> i32 {
+    let v = check_vec(L, 1)
+    lua.lua_pushfstring(L, "Vec2(%f, %f)".ptr, v.x, v.y)
+    return 1
+}
+
+// ---- a warning handler and an error message handler
+
+var warned: [64]u8 = [0; 64]
+
+var warned_len: i64 = 0
+
+fn note(c: u8) {
+    if warned_len < 64 {
+        warned[warned_len] = c
+        warned_len += 1
+    }
+}
+
+extern fn on_warn(ud: ?*u8, msg: *u8, tocont: i32) {
+    var i: i64 = 0
+    loop msg[i] != 0 {
+        note(msg[i])
+        i += 1
+    }
+    if tocont == 0 {
+        note('|' as u8)
+    }
+}
+
+fn with_traceback(L: *lua.State) -> i32 {
+    lua.luaL_traceback(L, L, lua.lua_tolstring(L, 1, null), 1)
+    return 1
+}
+
+// ---- helpers
+
+fn run(L: *lua.State, code: *u8) -> i32 {
+    let r = lua.dostring(L, code)
+    if r != lua.OK {
+        io.print("  (lua error: ")
+        io.print(lua.tostr(L, -1))
+        io.println(")")
+    }
+    return r
+}
+
+fn int_result(L: *lua.State, code: *u8) -> i64 {
+    lua.lua_settop(L, 0)
+    if run(L, code) != lua.OK {
+        return -999999
+    }
+    return lua.tointeger(L, -1)
+}
+
+fn main() -> i32 {
+    let L = lua.lua_newstate(strata_alloc, null)
+    check("state made with a Strata allocator", if L != null { 1 } else { 0 }, 1)
+    if L == null { return 1 }
+    lua.luaL_openlibs(L)
+    check("version", lua.lua_version(L) as i64, 504)
+    check("allocations made through Strata", if allocs > 100 { 1 } else { 0 }, 1)
+    // Strata runs Lua.
+    check("a chunk's result", int_result(L, "return 6 * 7".ptr), 42)
+    lua.lua_settop(L, 0)
+    run(L, "return 1.5, 'hi', true, nil".ptr)
+    check("four results", lua.lua_gettop(L) as i64, 4)
+    check("a float", (lua.tonumber(L, 1) * 4.0) as i64, 6)
+    check_str("a string", lua.tostr(L, 2), "hi")
+    check("a boolean", lua.lua_toboolean(L, 3) as i64, 1)
+    check("a nil", lua.lua_type(L, 4) as i64, lua.TNIL as i64)
+    lua.lua_settop(L, 0)
+    check("a syntax error", lua.dostring(L, "return +".ptr) as i64, lua.ERRSYNTAX as i64)
+    check_has("its message", lua.tostr(L, -1), "unexpected symbol")
+    // Lua calls Strata.
+    lua.register(L, "add".ptr, add)
+    lua.register(L, "divmod".ptr, divmod)
+    lua.register(L, "fail".ptr, fail)
+    lua.register(L, "nested".ptr, nested)
+    lua.register(L, "ticker".ptr, ticker)
+    check("a Strata function", int_result(L, "return add(2, 40)".ptr), 42)
+    check("two results", int_result(L, "local q, r = divmod(17, 5) return q * 10 + r".ptr), 32)
+    lua.lua_pushinteger(L, 0)
+    lua.lua_pushcclosure(L, counter, 1)
+    lua.lua_setglobal(L, "tick".ptr)
+    check("a closure's upvalue", int_result(L, "tick() tick() return tick()".ptr), 3)
+    // Errors raised by Lua's longjmp through Strata frames, caught by Lua's pcall.
+    lua.lua_settop(L, 0)
+    run(L, "local ok, msg = pcall(add, 'x', 1) return msg".ptr)
+    check_has("an argument error in Strata", lua.tostr(L, -1), "bad argument #1 to 'add'")
+    lua.lua_settop(L, 0)
+    run(L, "local ok, msg = pcall(fail) return msg".ptr)
+    check_has("luaL_error with variadic arguments", lua.tostr(L, -1), "bad thing: 42 and 2.5")
+    run(L, "function boom() error('kaboom') end".ptr)
+    lua.lua_settop(L, 0)
+    run(L, "local ok, msg = pcall(nested) return msg".ptr)
+    check_has("an error through nested Strata frames", lua.tostr(L, -1), "kaboom")
+    check("code after the error never ran", reached_after, 0)
+    run(L, "function boom() end".ptr)
+    // Without the error the same frames return normally:
+    // deeper(0) = 0 + 0 + 3, then each level adds a * b + k.
+    let want = 3.0 + (1.25 * 2.5 + 10.0) + (2.5 * 5.0 + 17.0) + (3.75 * 7.5 + 24.0) + (5.0 * 10.0 + 31.0) + 1.5 * 2.25
+    check("the same frames returning normally", int_result(L, "return nested() * 1000".ptr), (want * 1000.0) as i64)
+    check("and code after the call ran", reached_after, 1)
+    // Strata's own values survive a protected call that unwound through Strata frames.
+    let keep_a = 3.25
+    let keep_b = 7.5
+    var keep_n: i64 = 11
+    run(L, "function boom() error('again') end".ptr)
+    lua.lua_settop(L, 0)
+    lua.pushcfunction(L, nested)
+    let status = lua.pcall(L, 0, 0, 0)
+    check("pcall from Strata reports the error", status as i64, lua.ERRRUN as i64)
+    keep_n += 1
+    check("Strata's values after it", (keep_a * keep_b * 100.0) as i64 + keep_n, 2437 + 12)
+    // A message handler written in Strata.
+    lua.lua_settop(L, 0)
+    lua.pushcfunction(L, with_traceback)
+    lua.lua_getglobal(L, "boom".ptr)
+    lua.pcall(L, 0, 0, 1)
+    check_has("a traceback from a Strata handler", lua.tostr(L, -1), "stack traceback:")
+    // A Strata record as userdata with a metatable.
+    lua.luaL_newmetatable(L, "Vec2".ptr)
+    lua.pushcfunction(L, vec_add)
+    lua.lua_setfield(L, -2, "__add".ptr)
+    lua.pushcfunction(L, vec_index)
+    lua.lua_setfield(L, -2, "__index".ptr)
+    lua.pushcfunction(L, vec_tostring)
+    lua.lua_setfield(L, -2, "__tostring".ptr)
+    lua.pop(L, 1)
+    lua.register(L, "Vec2".ptr, vec_new)
+    check("userdata arithmetic", int_result(L, "local v = Vec2(3, 4) + Vec2(1, 0) return v.x * 10 + v.y".ptr), 44)
+    check("a method on userdata", int_result(L, "return Vec2(3, 4):len2()".ptr), 25)
+    lua.lua_settop(L, 0)
+    run(L, "return tostring(Vec2(1.5, -2))".ptr)
+    check_str("__tostring with variadic floats", lua.tostr(L, -1), "Vec2(1.5, -2.0)")
+    lua.lua_settop(L, 0)
+    run(L, "local ok, msg = pcall(function() return Vec2(1, 1) + 5 end) return msg".ptr)
+    check_has("the wrong type where userdata is wanted", lua.tostr(L, -1), "Vec2 expected")
+    // Tables both ways.
+    lua.lua_createtable(L, 3, 1)
+    var i: i64 = 1
+    loop i <= 3 {
+        lua.lua_pushinteger(L, i * 10)
+        lua.lua_rawseti(L, -2, i)
+        i += 1
+    }
+    lua.pushstr(L, "made in Strata")
+    lua.lua_setfield(L, -2, "name".ptr)
+    lua.lua_setglobal(L, "t".ptr)
+    check("a table built in Strata", int_result(L, "local s = 0 for _, v in ipairs(t) do s = s + v end return s + #t.name".ptr), 74)
+    lua.lua_settop(L, 0)
+    run(L, "return { a = 1, b = 20, c = 300, 4000 }".ptr)
+    var sum: i64 = 0
+    var keys: i64 = 0
+    lua.lua_pushnil(L)
+    loop lua.lua_next(L, 1) != 0 {
+        sum += lua.tointeger(L, -1)
+        keys += 1
+        lua.pop(L, 1)
+    }
+    check("a Lua table walked from Strata", sum * 10 + keys, 43214)
+    // Coroutines that yield from a Strata function.
+    check("yield from Strata", int_result(L, "local co = coroutine.create(function(a) local r = ticker(a) return r + 100 end) local _, y1 = coroutine.resume(co, 5) local _, y2 = coroutine.resume(co, 7) return y1 * 1000 + y2".ptr), 10107)
+    run(L, "function gen(n) for i = 1, n do coroutine.yield(i * i) end return -1 end".ptr)
+    let co = lua.lua_newthread(L)
+    lua.lua_getglobal(co, "gen".ptr)
+    lua.lua_pushinteger(co, 4)
+    var nres: i32 = 0
+    var total: i64 = 0
+    var resumes: i64 = 0
+    var st = lua.lua_resume(co, L, 1, &nres)
+    loop st == lua.YIELD {
+        total += lua.tointeger(co, -1)
+        lua.pop(co, nres)
+        resumes += 1
+        st = lua.lua_resume(co, L, 0, &nres)
+    }
+    check("a coroutine driven from Strata", total * 10 + resumes + lua.tointeger(co, -1), 300 + 4 - 1)
+    // Strings with a NUL inside, both ways.
+    lua.pushstr(L, "a\0bc")
+    lua.lua_setglobal(L, "s".ptr)
+    check("a string with a NUL, into Lua", int_result(L, "return #s * 100 + s:byte(2)".ptr), 400)
+    lua.lua_settop(L, 0)
+    run(L, "return 'x\\0y'".ptr)
+    let got = lua.tostr(L, -1)
+    check("and out of Lua", got.len * 1000 + got[1] as i64 * 10 + (got[2] - 'x' as u8) as i64, 3001)
+    // A function kept in the registry and called later.
+    run(L, "return function(a, b) return a * b end".ptr)
+    let ref = lua.luaL_ref(L, lua.REGISTRYINDEX)
+    lua.lua_rawgeti(L, lua.REGISTRYINDEX, ref as i64)
+    lua.lua_pushinteger(L, 6)
+    lua.lua_pushinteger(L, 9)
+    lua.call(L, 2, 1)
+    check("a function from the registry", lua.tointeger(L, -1), 54)
+    lua.luaL_unref(L, lua.REGISTRYINDEX, ref)
+    // A warning handler in Strata.
+    lua.lua_setwarnf(L, on_warn, null)
+    lua.lua_settop(L, 0)
+    run(L, "warn('@on') warn('a', 'b') warn('c')".ptr)
+    check_str("warnings, in pieces", warned[0..warned_len], "@on|ab|c|")
+    // A pointer through Lua and back.
+    var cell: i64 = 77
+    lua.lua_pushlightuserdata(L, &cell as *u8)
+    lua.lua_setglobal(L, "cell".ptr)
+    lua.lua_getglobal(L, "cell".ptr)
+    check("light userdata", (lua.lua_touserdata(L, -1) as *i64).*, 77)
+    check("memory in use, from lua_gc", if lua.lua_gc(L, lua.GCCOUNT, 0) > 0 { 1 } else { 0 }, 1)
+    // Many crossings, timed.
+    let t0 = time.now_ns()
+    check("a million calls into Strata", int_result(L, "local s = 0 for i = 1, 1000000 do s = add(s, i) end return s".ptr), 500000500000)
+    let t1 = time.now_ns()
+    run(L, "function sq(x) return x * x end".ptr)
+    var acc: i64 = 0
+    var j: i64 = 0
+    loop j < 200000 {
+        lua.lua_getglobal(L, "sq".ptr)
+        lua.lua_pushinteger(L, j)
+        lua.call(L, 1, 1)
+        acc += lua.tointeger(L, -1)
+        lua.pop(L, 1)
+        j += 1
+    }
+    let t2 = time.now_ns()
+    check("200,000 calls into Lua", acc, 2666646666700000)
+    io.print("  (1,000,000 Lua->Strata calls: ")
+    io.print_i64((t1 - t0) / 1000000)
+    io.print(" ms; 200,000 Strata->Lua calls: ")
+    io.print_i64((t2 - t1) / 1000000)
+    io.println(" ms)")
+    lua.lua_close(L)
+    check("every byte Lua took was given back", live_bytes, 0)
+    io.print("wrong: ")
+    io.print_i64(failed)
+    io.println("")
+    return failed as i32
+}

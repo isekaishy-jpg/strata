@@ -1,0 +1,190 @@
+//! Scaling benchmark for `kit.physics.{broadphase,mesh,pogo}` across 100 / 1,000 / 10,000 bodies
+//! (including yaw-rotated static boxes) + static TriMesh, reporting timings, candidates, and allocs.
+use kit.math.linalg as v
+use kit.physics.broadphase as bp
+use kit.physics.mesh as tm
+use kit.physics.pogo
+use kit.physics.world as w
+use std.fmt
+use std.mem
+use std.time
+use std.vec
+
+type CountingAlloc = {
+    backing: mem.Allocator,
+    allocs: i64 = 0,
+}
+
+fn CountingAlloc.alloc(self: *CountingAlloc, size: u64, align: u64) -> ?*u8 {
+    self.allocs += 1
+    return self.backing.alloc(size, align)
+}
+
+fn CountingAlloc.resize(self: *CountingAlloc, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    return self.backing.resize(ptr, old_size, new_size, align)
+}
+
+fn CountingAlloc.free(self: *CountingAlloc, ptr: *u8, size: u64, align: u64) {
+    self.backing.free(ptr, size, align)
+}
+
+fn bench_scale(n_boxes: i64) {
+    var ca = CountingAlloc { backing: &mem.heap }
+    let alloc: mem.Allocator = &ca
+    var bodies = vec.Vec.new[w.Body](&mem.heap)
+    defer bodies.free()
+
+    bodies.push(w.plane(v.Vec3 {}, v.vec3(0.0, 1.0, 0.0)))
+    let side: i64 = if n_boxes <= 100 { 10 } else if n_boxes <= 1000 { 32 } else { 100 }
+    loop i in 0..n_boxes {
+        let gx = ((i % side) as f64 - side as f64 * 0.5) * 4.0
+        let gz = 8.0 + (i / side) as f64 * 4.0
+        var b = w.box(v.vec3(gx - 0.6, 0.0, gz - 0.6), v.vec3(gx + 0.6, 2.5, gz + 0.6))
+        b.yaw = (i % 9) as f64 * 0.35
+        bodies.push(b)
+    }
+
+    let t_b0 = time.now_ticks()
+    var sp = bp.Space.new(alloc)
+    defer sp.free()
+    sp.build(bodies.ptr[0..bodies.len])
+    let build_us = time.elapsed_us(t_b0, time.now_ticks())
+
+    var player = pogo.spawn(v.vec3(0.0, 0.0, 0.0), pogo.Tuning {})
+    assert(player.tick_scene(bodies.ptr[0..bodies.len], &sp, null, pogo.Input { wish: v.vec3(0.0, 0.0, 1.0) }, 1.0 / 120.0))
+
+    let a0 = ca.allocs
+    var sum_cand: i64 = 0
+    let t0 = time.now_ticks()
+    loop _ in 0..500 {
+        assert(player.tick_scene(bodies.ptr[0..bodies.len], &sp, null, pogo.Input { wish: v.vec3(0.2, 0.0, 1.0) }, 1.0 / 120.0))
+        sum_cand += sp.last_candidates
+    }
+    let tick_us = time.elapsed_us(t0, time.now_ticks())
+
+    let t_r0 = time.now_ticks()
+    var ray_cands: i64 = 0
+    loop k in 0..500 {
+        let ang = k as f64 * 0.012
+        _ = sp.raycast(bodies.ptr[0..bodies.len], v.vec3(0.0, 1.2, 0.0), v.vec3(ang * 0.1, -0.05, 1.0), 40.0, 0.0, 1)
+        ray_cands += sp.last_candidates
+    }
+    let ray_us = time.elapsed_us(t_r0, time.now_ticks())
+    assert(ca.allocs == a0)
+
+    fmt.println("N={}: build={} us | 500 ticks={} us (avg_cand={}) | 500 rays={} us (avg_cand={}) | steady_allocs={}",
+        n_boxes, build_us, tick_us, sum_cand / 500, ray_us, ray_cands / 500, ca.allocs - a0)
+}
+
+fn bench_mixed_profiles() {
+    var ca = CountingAlloc { backing: &mem.heap }
+    let alloc: mem.Allocator = &ca
+    var bodies = vec.Vec.new[w.Body](&mem.heap)
+    defer bodies.free()
+
+    bodies.push(w.plane(v.Vec3 {}, v.vec3(0.0, 1.0, 0.0)))
+    // 256 static boxes
+    loop i in 0..256 {
+        let gx = ((i % 16) as f64 - 8.0) * 3.5
+        let gz = 6.0 + (i / 16) as f64 * 3.5
+        var b = w.box(v.vec3(gx - 0.5, 0.0, gz - 0.5), v.vec3(gx + 0.5, 2.0, gz + 0.5))
+        b.yaw = (i % 7) as f64 * 0.4
+        bodies.push(b)
+    }
+    // 16 moving & rotating platforms/doors
+    loop m in 0..16 {
+        let mx = (m as f64 - 8.0) * 4.0
+        var b = w.box(v.vec3(mx - 1.2, 0.0, 2.5), v.vec3(mx + 1.2, 0.4, 4.5))
+        if m % 2 == 0 { b.velocity = v.vec3(1.5, 0.0, 0.0) } else { b.angular_velocity = 1.2 }
+        bodies.push(b)
+    }
+
+    // 512-triangle undulating TriMesh floor
+    var mesh = tm.TriMesh.new(alloc)
+    defer mesh.free()
+    let t_m0 = time.now_ticks()
+    loop gz in 0..16 {
+        loop gx in 0..16 {
+            let x0 = (gx as f64 - 8.0) * 2.0
+            let z0 = (gz as f64) * 2.0
+            let y00 = ((gx + gz) % 3) as f64 * 0.02
+            let y10 = ((gx + 1 + gz) % 3) as f64 * 0.02
+            let y11 = ((gx + 1 + gz + 1) % 3) as f64 * 0.02
+            let y01 = ((gx + gz + 1) % 3) as f64 * 0.02
+            mesh.add_triangle(v.vec3(x0, y00, z0), v.vec3(x0 + 2.0, y10, z0), v.vec3(x0 + 2.0, y11, z0 + 2.0))
+            mesh.add_triangle(v.vec3(x0, y00, z0), v.vec3(x0 + 2.0, y11, z0 + 2.0), v.vec3(x0, y01, z0 + 2.0))
+        }
+    }
+    assert(mesh.build())
+    let mesh_build_us = time.elapsed_us(t_m0, time.now_ticks())
+
+    var sp = bp.Space.new(alloc)
+    defer sp.free()
+    let t_s0 = time.now_ticks()
+    sp.build(bodies.ptr[0..bodies.len])
+    let sp_build_us = time.elapsed_us(t_s0, time.now_ticks())
+
+    let dt = 1.0 / 120.0
+    var p_def = pogo.spawn(v.vec3(0.0, 0.05, 0.5), pogo.Tuning {})
+    var p_gnd = pogo.spawn(v.vec3(0.0, 0.05, 0.5), pogo.Tuning.grounded_profile())
+    assert(p_def.tick_scene(bodies.ptr[0..bodies.len], &sp, &mesh, pogo.Input { wish: v.vec3(0.2, 0.0, 1.0) }, dt))
+    assert(p_gnd.tick_scene(bodies.ptr[0..bodies.len], &sp, &mesh, pogo.Input { wish: v.vec3(0.2, 0.0, 1.0) }, dt))
+
+    let a0 = ca.allocs
+    let t_d0 = time.now_ticks()
+    loop _ in 0..500 {
+        assert(p_def.tick_scene(bodies.ptr[0..bodies.len], &sp, &mesh, pogo.Input { wish: v.vec3(0.2, 0.0, 1.0) }, dt))
+    }
+    let def_us = time.elapsed_us(t_d0, time.now_ticks())
+
+    let t_g0 = time.now_ticks()
+    loop _ in 0..500 {
+        assert(p_gnd.tick_scene(bodies.ptr[0..bodies.len], &sp, &mesh, pogo.Input { wish: v.vec3(0.2, 0.0, 1.0) }, dt))
+    }
+    let gnd_us = time.elapsed_us(t_g0, time.now_ticks())
+
+    // Multi-controller: 32 controllers sharing one Space + TriMesh over 120 ticks
+    var ctrls = [pogo.Controller {}; 32]
+    loop ci in 0..32 {
+        ctrls[ci] = pogo.spawn(v.vec3((ci as f64 - 16.0) * 0.9, 0.05, 1.0), pogo.Tuning.grounded_profile())
+    }
+    let t_mc0 = time.now_ticks()
+    loop _ in 0..120 {
+        loop ci in 0..32 {
+            assert(ctrls[ci].tick_scene(bodies.ptr[0..bodies.len], &sp, &mesh, pogo.Input { wish: v.vec3(0.1, 0.0, 1.0) }, dt))
+        }
+    }
+    let mc_us = time.elapsed_us(t_mc0, time.now_ticks())
+
+    // Near-pivot rotating door sweep: 5,000 calls
+    var door = [w.box(v.vec3(-1.5, 0.0, -0.1), v.vec3(1.5, 2.5, 0.1))]
+    door[0].angular_velocity = 2.0
+    let cap = w.Capsule {}
+    var door_hits: i64 = 0
+    let t_dr0 = time.now_ticks()
+    loop k in 0..5000 {
+        let z_off = -0.412 - (k % 5) as f64 * 0.001
+        if w.cast(door[0..1], cap, v.vec3(0.2, 1.0, z_off), v.Vec3 {}, 0.0, dt, 0xffffffff) != null {
+            door_hits += 1
+        }
+    }
+    let dr_us = time.elapsed_us(t_dr0, time.now_ticks())
+    assert(ca.allocs == a0)
+
+    fmt.println("Mixed (273 bodies + 512 tris): space_build={} us | mesh_build={} us | steady_allocs={}",
+        sp_build_us, mesh_build_us, ca.allocs - a0)
+    fmt.println("  500 ticks default={} us ({} us/tick) | grounded_profile={} us ({} us/tick)",
+        def_us, def_us / 500, gnd_us, gnd_us / 500)
+    fmt.println("  32 controllers x 120 ticks={} us ({} us/ctrl-tick)", mc_us, mc_us / (32 * 120))
+    fmt.println("  5000 near-pivot door sweeps={} us (hits={})", dr_us, door_hits)
+}
+
+up fn main() -> i64 {
+    fmt.println("=== kit.physics Broadphase & Controller Scaling Benchmark ===")
+    bench_scale(100)
+    bench_scale(1000)
+    bench_scale(10000)
+    fmt.println("=== Mixed Scene, Profile Comparison, Multi-Controller & Rotating Sweep ===")
+    bench_mixed_profiles()
+    return 0
+}

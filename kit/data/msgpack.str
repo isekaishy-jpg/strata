@@ -1,0 +1,501 @@
+//! MessagePack: nil, booleans, integers of every width, strings, binary, arrays and maps with
+//! string keys, written in the smallest form and read without copying: strings and binary are
+//! views into the input, arrays and maps come from the allocator given to `decode`. Floats and
+//! extension types are refused as `InvalidTag`.
+
+use std.bin
+use std.mem
+use std.str
+test use kit.data.codec
+test use std.testing
+
+up type MpErr =
+    | UnexpectedEof
+    | InvalidTag
+    | NestingTooDeep
+    | NonTextKey
+    | OutOfMemory
+
+up type MpKind =
+    | Nil
+    | Bool
+    | Int
+    | Uint
+    | Str
+    | Bin
+    | Array
+    | Map
+
+up type MpEntry = {
+    key: str,
+    val: *MpVal,
+}
+
+/// A decoded value: `kind` says which fields hold it. An integer's `ival` is its value when an
+/// `i64` holds it, null for an unsigned one above 2^63 - 1; `uval` holds any unsigned one.
+up type MpVal = {
+    kind: MpKind,
+    bval: bool,
+    ival: ?i64,
+    uval: u64,
+    sval: str,
+    bin: []u8,
+    items: []MpVal,
+    entries: []MpEntry,
+}
+
+up fn mp_write_nil(w: *bin.Writer) {
+    w.write_u8(0xc0)
+}
+
+up fn mp_write_bool(w: *bin.Writer, b: bool) {
+    if b {
+        w.write_u8(0xc3)
+    } else {
+        w.write_u8(0xc2)
+    }
+}
+
+up fn mp_write_u64(w: *bin.Writer, v: u64) {
+    if v <= 0x7f {
+        w.write_u8(v as u8)
+    } else if v <= 0xff {
+        w.write_u8(0xcc)
+        w.write_u8(v as u8)
+    } else if v <= 0xffff {
+        w.write_u8(0xcd)
+        w.write_u16_be(v as u16)
+    } else if v <= 0xffffffff {
+        w.write_u8(0xce)
+        w.write_u32_be(v as u32)
+    } else {
+        w.write_u8(0xcf)
+        w.write_u64_be(v)
+    }
+}
+
+up fn mp_write_i64(w: *bin.Writer, v: i64) {
+    if v >= 0 {
+        mp_write_u64(w, v as u64)
+        return
+    }
+    if v >= -32 {
+        w.write_u8((v as i8) as u8)
+    } else if v >= -128 {
+        w.write_u8(0xd0)
+        w.write_u8((v as i8) as u8)
+    } else if v >= -32768 {
+        w.write_u8(0xd1)
+        w.write_u16_be((v as i16) as u16)
+    } else if v >= -2147483648 {
+        w.write_u8(0xd2)
+        w.write_u32_be((v as i32) as u32)
+    } else {
+        w.write_u8(0xd3)
+        w.write_u64_be(v as u64)
+    }
+}
+
+up fn mp_write_str(w: *bin.Writer, s: str) {
+    let n = s.len
+    if n <= 31 {
+        w.write_u8((0xa0 | (n as u8)))
+    } else if n <= 0xff {
+        w.write_u8(0xd9)
+        w.write_u8(n as u8)
+    } else if n <= 0xffff {
+        w.write_u8(0xda)
+        w.write_u16_be(n as u16)
+    } else {
+        w.write_u8(0xdb)
+        w.write_u32_be(n as u32)
+    }
+    w.write_str(s)
+}
+
+up fn mp_write_bytes(w: *bin.Writer, data: []u8) {
+    let n = data.len
+    if n <= 0xff {
+        w.write_u8(0xc4)
+        w.write_u8(n as u8)
+    } else if n <= 0xffff {
+        w.write_u8(0xc5)
+        w.write_u16_be(n as u16)
+    } else {
+        w.write_u8(0xc6)
+        w.write_u32_be(n as u32)
+    }
+    w.write_bytes(data)
+}
+
+up fn mp_write_array_hdr(w: *bin.Writer, len: i64) {
+    if len <= 15 {
+        w.write_u8((0x90 | (len as u8)))
+    } else if len <= 0xffff {
+        w.write_u8(0xdc)
+        w.write_u16_be(len as u16)
+    } else {
+        w.write_u8(0xdd)
+        w.write_u32_be(len as u32)
+    }
+}
+
+up fn mp_write_map_hdr(w: *bin.Writer, len: i64) {
+    if len <= 15 {
+        w.write_u8((0x80 | (len as u8)))
+    } else if len <= 0xffff {
+        w.write_u8(0xde)
+        w.write_u16_be(len as u16)
+    } else {
+        w.write_u8(0xdf)
+        w.write_u32_be(len as u32)
+    }
+}
+
+type Decoder = {
+    data: []u8,
+    pos: i64,
+    arena: mem.Allocator,
+}
+
+fn read_u8(d: *Decoder) -> u8 ! MpErr {
+    if d.pos >= d.data.len {
+        return err(MpErr.UnexpectedEof)
+    }
+    let b = d.data[d.pos]
+    d.pos += 1
+    return ok(b)
+}
+
+fn read_be16(d: *Decoder) -> u64 ! MpErr {
+    let b0 = try read_u8(d)
+    let b1 = try read_u8(d)
+    return ok(((b0 as u64) << 8) | (b1 as u64))
+}
+
+fn read_be32(d: *Decoder) -> u64 ! MpErr {
+    let hi = try read_be16(d)
+    let lo = try read_be16(d)
+    return ok((hi << 16) | lo)
+}
+
+fn read_be64(d: *Decoder) -> u64 ! MpErr {
+    let hi = try read_be32(d)
+    let lo = try read_be32(d)
+    return ok((hi << 32) | lo)
+}
+
+fn zero_val(kind: MpKind) -> MpVal {
+    let no_bytes: ?*u8 = null
+    let no_items: ?*MpVal = null
+    let no_entries: ?*MpEntry = null
+    return MpVal {
+        kind: kind,
+        bval: false,
+        ival: null,
+        uval: 0,
+        sval: "",
+        bin: mem.view(no_bytes, 0),
+        items: mem.view(no_items, 0),
+        entries: mem.view(no_entries, 0),
+    }
+}
+
+fn unsigned(v: u64) -> MpVal {
+    var res = zero_val(MpKind.Uint)
+    res.uval = v
+    if v <= 0x7fffffffffffffff { res.ival = v as i64 }
+    return res
+}
+
+fn signed(v: i64) -> MpVal {
+    var res = zero_val(MpKind.Int)
+    res.ival = v
+    return res
+}
+
+// Room for `n` values of `T` from `a`, aligned for them, or null when it cannot be had.
+fn try_array[T](a: mem.Allocator, n: i64) -> ?*T {
+    let p = a.alloc((n * sizeof(T)) as u64, alignof(T) as u64)
+    if p == null { return null }
+    return p as *T
+}
+
+fn decode_str_n(d: *Decoder, n: i64) -> MpVal ! MpErr {
+    if n < 0 || n > d.data.len - d.pos {
+        return err(MpErr.UnexpectedEof)
+    }
+    var res = zero_val(MpKind.Str)
+    res.sval = d.data[d.pos..d.pos + n]
+    d.pos += n
+    return ok(res)
+}
+
+fn decode_bin_n(d: *Decoder, n: i64) -> MpVal ! MpErr {
+    if n < 0 || n > d.data.len - d.pos {
+        return err(MpErr.UnexpectedEof)
+    }
+    var res = zero_val(MpKind.Bin)
+    res.bin = d.data[d.pos..d.pos + n]
+    d.pos += n
+    return ok(res)
+}
+
+fn decode_val(d: *Decoder, depth: i64) -> MpVal ! MpErr {
+    if depth > 64 {
+        return err(MpErr.NestingTooDeep)
+    }
+    let b = try read_u8(d)
+
+    // Positive fixint 0x00..=0x7f
+    if b <= 0x7f {
+        return ok(unsigned(b as u64))
+    }
+    // Fixstr 0xa0..=0xbf
+    if b >= 0xa0 && b <= 0xbf {
+        return decode_str_n(d, (b & 0x1f) as i64)
+    }
+    // Negative fixint 0xe0..=0xff
+    if b >= 0xe0 {
+        return ok(signed((b as i8) as i64))
+    }
+
+    // Arrays (fixarray / array16 / array32)
+    var arr_count: ?i64 = null
+    if b >= 0x90 && b <= 0x9f {
+        arr_count = (b & 0x0f) as i64
+    } else if b == 0xdc {
+        arr_count = (try read_be16(d)) as i64
+    } else if b == 0xdd {
+        arr_count = (try read_be32(d)) as i64
+    }
+    let arr_n = arr_count
+    if arr_n != null {
+        // Each item takes at least one byte: a larger count than what is left cannot be
+        // true, and is refused before room is made for it.
+        if arr_n > d.data.len - d.pos {
+            return err(MpErr.UnexpectedEof)
+        }
+        var res = zero_val(MpKind.Array)
+        if arr_n > 0 {
+            let arr = try_array[MpVal](d.arena, arr_n)
+            if arr == null {
+                return err(MpErr.OutOfMemory)
+            }
+            loop i in 0..arr_n { arr[i] = try decode_val(d, depth + 1) }
+            res.items = mem.view(arr, arr_n)
+        }
+        return ok(res)
+    }
+
+    // Maps (fixmap / map16 / map32)
+    var map_count: ?i64 = null
+    if b >= 0x80 && b <= 0x8f {
+        map_count = (b & 0x0f) as i64
+    } else if b == 0xde {
+        map_count = (try read_be16(d)) as i64
+    } else if b == 0xdf {
+        map_count = (try read_be32(d)) as i64
+    }
+    let map_n = map_count
+    if map_n != null {
+        // Each entry takes at least two bytes, a key and a value.
+        if map_n > (d.data.len - d.pos) / 2 {
+            return err(MpErr.UnexpectedEof)
+        }
+        var res = zero_val(MpKind.Map)
+        if map_n > 0 {
+            let entries = try_array[MpEntry](d.arena, map_n)
+            if entries == null {
+                return err(MpErr.OutOfMemory)
+            }
+            loop i in 0..map_n {
+                let k = try decode_val(d, depth + 1)
+                // Entries are looked up by string key; any other key would have no name.
+                if k.kind != MpKind.Str {
+                    return err(MpErr.NonTextKey)
+                }
+                let v = try decode_val(d, depth + 1)
+                let vp = try_array[MpVal](d.arena, 1)
+                if vp == null {
+                    return err(MpErr.OutOfMemory)
+                }
+                vp.* = v
+                entries[i] = MpEntry { key: k.sval, val: vp }
+            }
+            res.entries = mem.view(entries, map_n)
+        }
+        return ok(res)
+    }
+
+    if b == 0xc0 {
+        return ok(zero_val(MpKind.Nil))
+    }
+    if b == 0xc2 {
+        var res = zero_val(MpKind.Bool)
+        res.bval = false
+        return ok(res)
+    }
+    if b == 0xc3 {
+        var res = zero_val(MpKind.Bool)
+        res.bval = true
+        return ok(res)
+    }
+    if b == 0xc4 {
+        let n = (try read_u8(d)) as i64
+        return decode_bin_n(d, n)
+    }
+    if b == 0xc5 {
+        let n = (try read_be16(d)) as i64
+        return decode_bin_n(d, n)
+    }
+    if b == 0xc6 {
+        let n = (try read_be32(d)) as i64
+        return decode_bin_n(d, n)
+    }
+    if b == 0xcc {
+        return ok(unsigned((try read_u8(d)) as u64))
+    }
+    if b == 0xcd {
+        return ok(unsigned(try read_be16(d)))
+    }
+    if b == 0xce {
+        return ok(unsigned(try read_be32(d)))
+    }
+    if b == 0xcf {
+        return ok(unsigned(try read_be64(d)))
+    }
+    if b == 0xd0 {
+        return ok(signed(((try read_u8(d)) as i8) as i64))
+    }
+    if b == 0xd1 {
+        return ok(signed(((try read_be16(d)) as i16) as i64))
+    }
+    if b == 0xd2 {
+        return ok(signed(((try read_be32(d)) as i32) as i64))
+    }
+    if b == 0xd3 {
+        return ok(signed((try read_be64(d)) as i64))
+    }
+    if b == 0xd9 {
+        let n = (try read_u8(d)) as i64
+        return decode_str_n(d, n)
+    }
+    if b == 0xda {
+        let n = (try read_be16(d)) as i64
+        return decode_str_n(d, n)
+    }
+    if b == 0xdb {
+        let n = (try read_be32(d)) as i64
+        return decode_str_n(d, n)
+    }
+    return err(MpErr.InvalidTag)
+}
+
+up fn MpVal.decode(data: []u8, arena: mem.Allocator) -> MpVal ! MpErr {
+    var dec = Decoder { data: data, pos: 0, arena: arena }
+    return decode_val(&dec, 0)
+}
+
+/// How many items an array or entries a map holds; 0 for anything else.
+up fn MpVal.count(v: *MpVal) -> i64 {
+    return if v.kind == MpKind.Array { v.items.len } else if v.kind == MpKind.Map { v.entries.len } else { 0 }
+}
+
+/// Item `idx` of an array, or null when `v` is not one or has no such item.
+up fn MpVal.array_get(v: *MpVal, idx: i64) -> ?*MpVal {
+    if v.kind != MpKind.Array || idx < 0 || idx >= v.items.len {
+        return null
+    }
+    return &v.items[idx]
+}
+
+/// The value under `key` in a map, or null when `v` is not one or has no such key.
+up fn MpVal.map_get(v: *MpVal, key: str) -> ?*MpVal {
+    if v.kind != MpKind.Map {
+        return null
+    }
+    loop e in v.entries {
+        if str.eq(e.key, key) {
+            return e.val
+        }
+    }
+    return null
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn got(v: ?*MpVal) -> *MpVal {
+    assert(v != null)
+    return v
+}
+
+test fn is(v: ?i64, want: i64) -> bool {
+    return v != null && v == want
+}
+
+test "msgpack" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    // 1. Official msgpack.org homepage wire vector: {"compact": true, "schema": 0} -> 18 bytes
+    var w1 = bin.Writer.new(&testing.alloc, 64)
+    defer w1.free()
+    mp_write_map_hdr(&w1, 2)
+    mp_write_str(&w1, "compact")
+    mp_write_bool(&w1, true)
+    mp_write_str(&w1, "schema")
+    mp_write_u64(&w1, 0)
+    assert(str.eq(
+        codec.hex_encode(w1.bytes(), &arena),
+        "82a7636f6d70616374c3a6736368656d6100"
+    ))
+
+    // 2. Full nested round-trip with negative fixint, int32, uint64, bin, nil, array, map
+    var w = bin.Writer.new(&testing.alloc, 256)
+    defer w.free()
+    mp_write_map_hdr(&w, 4)
+    mp_write_str(&w, "nums")
+    mp_write_array_hdr(&w, 3)
+    mp_write_i64(&w, -5)
+    mp_write_i64(&w, -100000)
+    mp_write_u64(&w, 5000000000)
+    mp_write_str(&w, "tag")
+    mp_write_str(&w, "strata")
+    mp_write_str(&w, "bin")
+    var raw: [3]u8 = [0xde, 0xad, 0xbe]
+    mp_write_bytes(&w, raw[0..3])
+    mp_write_str(&w, "nil")
+    mp_write_nil(&w)
+
+    let root = MpVal.decode(w.bytes(), &arena) catch { assert(false)
+    return }
+    var top = root
+    assert(root.kind == MpKind.Map && top.count() == 4)
+
+    let nums = got(top.map_get("nums"))
+    assert(nums.kind == MpKind.Array && nums.count() == 3)
+    assert(is(got(nums.array_get(0)).ival, -5))
+    assert(is(got(nums.array_get(1)).ival, -100000))
+    assert(got(nums.array_get(2)).uval == 5000000000)
+
+    let tag = got(top.map_get("tag"))
+    assert(tag.kind == MpKind.Str && str.eq(tag.sval, "strata"))
+
+    let b = got(top.map_get("bin"))
+    assert(b.kind == MpKind.Bin && b.bin.len == 3 && b.bin[0] == 0xde && b.bin[2] == 0xbe)
+
+    let nl = got(top.map_get("nil"))
+    assert(nl.kind == MpKind.Nil)
+
+    // 3. Truncated input returns UnexpectedEof
+    var trunc: [2]u8 = [0xa5, 0x61]
+    var got_eof = false
+    let _ = MpVal.decode(trunc[0..2], &arena) catch |e| {
+        if e == MpErr.UnexpectedEof { got_eof = true }
+        root
+    }
+    assert(got_eof)
+}

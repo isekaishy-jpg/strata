@@ -1,0 +1,398 @@
+//! Owned UTF-8 editing buffer. Multiline mode preserves the source's hard breaks.
+use kit.text.font
+use kit.text.blocks
+use kit.text.lines
+use std.mem
+use std.utf8
+
+extern "kernel32.dll" fn RtlMoveMemory(dst: ?*u8, src: ?*u8, bytes: u64)
+let MAX_TEXT_BYTES: i64 = 1431655754
+
+/// Text with a selection. Its bytes are a block of `size` bytes from `alloc` (none for 0), or
+/// in `storage`'s blocks when `buffered`.
+up type Value = {
+    text: str = "", anchor: i64 = 0, caret: i64 = 0, upstream: bool = false,
+    buffered: bool = false, storage: blocks.Buffer, size: i64 = 0, alloc: mem.Allocator,
+}
+
+/// An empty value whose text will come from `alloc`.
+up fn Value.new(alloc: mem.Allocator) -> Value {
+    return Value { storage: blocks.Buffer.new(alloc), alloc: alloc }
+}
+up fn Value.source(self: *Value) -> blocks.Source {
+    if self.buffered { return self.storage.source }
+    return blocks.contiguous(self.text)
+}
+up fn Value.length(self: *Value) -> i64 {
+    return if self.buffered { self.storage.source.len } else { self.text.len }
+}
+/// Borrow UTF-8 bytes until the next read or mutation. A crossing range uses reusable storage.
+up fn Value.read(self: *Value, first: i64, last: i64) -> str {
+    if self.buffered { return self.storage.read(first, last) }
+    if first < 0 || last <= first || last > self.text.len { return "" }
+    return self.text.ptr[first..last]
+}
+up fn Value.contents(self: *Value) -> str { return self.read(0, self.length()) }
+
+up fn Value.start(self: *Value) -> i64 { return if self.anchor < self.caret { self.anchor } else { self.caret } }
+up fn Value.end(self: *Value) -> i64 { return if self.anchor > self.caret { self.anchor } else { self.caret } }
+up fn Value.selection(self: *Value) -> str {
+    if self.caret == self.anchor { return "" }
+    return self.read(self.start(), self.end())
+}
+fn release(v: *Value) {
+    v.storage.free()
+    if v.size > 0 { mem.free_array[u8](v.alloc, v.text.ptr, v.size) }
+    v.* = Value.new(v.alloc)
+}
+
+// Public replacements must start and finish at scalar and CRLF boundaries.
+fn boundary(s: *blocks.Source, at: i64) -> bool {
+    if at <= 0 || at >= s.len { return at == 0 || at == s.len }
+    return (s.byte_at(at) & 192) != 128 && !(s.byte_at(at - 1) == 13 && s.byte_at(at) == 10)
+}
+fn valid_edit(v: *Value, first: i64, last: i64, s: str, multiline: bool) -> bool {
+    let source = v.source()
+    if first < 0 || last < first || last > source.len || !utf8.is_valid(s) { return false }
+    if !boundary(&source, first) || !boundary(&source, last) { return false }
+    loop i in 0..s.len {
+        let b = s[i]
+        if multiline && (b == 9 || b == 10 || b == 13) { continue }
+        if b < 32 || b == 127 || (!multiline && b >= 128 && lines.hard_break_bytes(s, i) != 0) { return false }
+    }
+    let retained = source.len - (last - first)
+    return s.len <= MAX_TEXT_BYTES - retained
+}
+fn collapse_after(v: *Value, byte: i64) {
+    var pos = byte
+    let source = v.source()
+    if pos > 0 && pos < source.len && source.byte_at(pos - 1) == 13 && source.byte_at(pos) == 10 { pos += 1 }
+    v.caret = pos
+    v.anchor = pos
+    v.upstream = false
+}
+
+// Build a separate value for IME previews. The input can alias the old display.
+fn splice(v: *Value, first: i64, last: i64, s: str, out: *Value, multiline: bool) -> bool {
+    if !valid_edit(v, first, last, s, multiline) { return false }
+    let n = v.length() - (last - first) + s.len
+    var next = Value.new(v.alloc)
+    next.buffered = v.buffered
+    if v.buffered {
+        if !next.storage.borrow(&v.storage) || !next.storage.replace(first, last, s) {
+            next.storage.free()
+            return false
+        }
+    } else if n > 0 {
+        let buf = mem.alloc_array[u8](v.alloc, n)
+        next.size = n
+        mem.copy_bytes(buf, v.text.ptr, first)
+        if s.len > 0 { mem.copy_bytes(&buf[first], s.ptr, s.len) }
+        if last < v.text.len { mem.copy_bytes(&buf[first + s.len], &v.text.ptr[last], v.text.len - last) }
+        next.text = buf[0..n]
+    }
+    collapse_after(&next, first + s.len)
+    release(out)
+    out.* = next
+    return true
+}
+
+/// Byte counts shared by two consecutive displayed values.
+up type Unchanged = { prefix: i64 = 0, suffix: i64 = 0 }
+// One allocation holds the removed bytes followed by the inserted bytes.
+type Entry = {
+    data: ?*u8 = null, removed: i64 = 0, inserted: i64 = 0, shared: Unchanged = Unchanged {},
+    anchor: i64 = 0, caret: i64 = 0, upstream: bool = false,
+}
+
+// `data` of a `Entry` whose `data` is set: using one without is a bug.
+up fn data_of(owner: *Entry) -> *u8 {
+    let p = owner.data
+    if p == null {
+        panic("a Entry used without its data")
+    }
+    return p
+}
+type History = { entries: [32]Entry = [Entry {}; 32], count: i64 = 0 }
+
+// An entry's bytes: the removed ones, then the inserted ones, in one block of that size.
+fn free_entry(alloc: mem.Allocator, e: Entry) {
+    let data = e.data
+    if data != null { mem.free_array[u8](alloc, data, e.removed + e.inserted) }
+}
+fn History.clear(self: *History, alloc: mem.Allocator) {
+    loop i in 0..self.count { free_entry(alloc, self.entries[i]) }
+    self.count = 0
+}
+fn History.push(self: *History, alloc: mem.Allocator, entry: Entry) {
+    if self.count == 32 {
+        free_entry(alloc, self.entries[0])
+        loop i in 0..31 { self.entries[i] = self.entries[i + 1] }
+        self.count -= 1
+    }
+    self.entries[self.count] = entry
+    self.count += 1
+}
+
+/// An editable document with undo, its text, history and line index in memory from the
+/// allocator it is made with.
+up type Editor = {
+    value: Value, past: History = History {}, future: History = History {},
+    index: lines.Index,
+    capacity: i64 = 0, composing: bool = false, preview: Value, has_preview: bool = false,
+    multiline: bool = false, revision: i64 = 0,
+    shared: Unchanged = Unchanged {}, preview_shared: Unchanged = Unchanged {},
+    alloc: mem.Allocator,
+}
+
+/// An empty editor, multiline or a single line, whose memory will come from `alloc`.
+up fn Editor.new(alloc: mem.Allocator, multiline: bool) -> Editor {
+    return Editor {
+        value: Value.new(alloc), index: lines.Index.new(alloc), preview: Value.new(alloc),
+        multiline: multiline, alloc: alloc,
+    }
+}
+
+// Both storage modes record the logical line number at each indexed byte offset.
+// Search those records first, then scan just the remaining lines in the chosen block.
+fn seek_line(e: *Editor, target: i64) -> lines.Mark {
+    let source = e.value.source()
+    let count = if e.value.buffered { source.count } else { e.index.count }
+    var lo: i64 = 0
+    var hi = count
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let number = if e.value.buffered { source.of()[mid].number } else { e.index.marks_of()[mid].number }
+        if number <= target { lo = mid + 1 } else { hi = mid }
+    }
+    var mark = lines.Mark {}
+    if lo > 0 {
+        if e.value.buffered {
+            let b = source.of()[lo - 1]
+            mark = lines.Mark { byte: b.start, number: b.number }
+        } else { mark = e.index.marks_of()[lo - 1] }
+    }
+    loop mark.number < target && mark.byte < source.len {
+        let row = source.line_at(mark.byte)
+        if row.break_bytes == 0 { break }
+        mark.byte += row.text.len + row.break_bytes
+        mark.number += 1
+    }
+    return mark
+}
+
+/// The byte where zero-based logical line `number` of the committed text starts, or null when
+/// there is no such line.
+up fn Editor.line_start(self: *Editor, number: i64) -> ?i64 {
+    if number < 0 || number > self.value.length() { return null }
+    let mark = seek_line(self, number)
+    if mark.number != number { return null }
+    return mark.byte
+}
+
+/// Include the empty line at EOF after a final hard break.
+up fn Editor.line_count(self: *Editor) -> i64 {
+    let last = seek_line(self, self.value.length())
+    return last.number + 1
+}
+
+// The current display may contain an uncommitted replacement over the old value.
+fn changed(self: *Editor, edges: Unchanged) {
+    self.shared = edges
+    if self.has_preview {
+        if self.preview_shared.prefix < edges.prefix { self.shared.prefix = self.preview_shared.prefix }
+        if self.preview_shared.suffix < edges.suffix { self.shared.suffix = self.preview_shared.suffix }
+    }
+    self.revision += 1
+}
+fn clear_preview(self: *Editor) {
+    release(&self.preview)
+    self.composing = false
+    self.has_preview = false
+}
+up fn Editor.cancel_composition(self: *Editor) {
+    if self.has_preview { changed(self, self.preview_shared) }
+    clear_preview(self)
+}
+/// Give everything back. The editor is empty afterwards, and may be loaded again.
+up fn Editor.free(self: *Editor) {
+    clear_preview(self)
+    self.index.free()
+    release(&self.value)
+    self.capacity = 0
+    self.past.clear(self.alloc)
+    self.future.clear(self.alloc)
+    changed(self, Unchanged {})
+}
+up fn Editor.display(self: *Editor) -> *Value {
+    return if self.has_preview { &self.preview } else { &self.value }
+}
+/// Show the IME's composition `s` in place of the selection, with the caret at the byte
+/// offset `cursor` in it when the IME gives one.
+up fn Editor.preedit(self: *Editor, s: str, cursor: ?i64) -> bool {
+    if s.len == 0 {
+        self.cancel_composition()
+        self.composing = true
+        return true
+    }
+    let start = self.value.start()
+    if !splice(&self.value, start, self.value.end(), s, &self.preview, self.multiline) { return false }
+    let edges = Unchanged { prefix: start, suffix: self.value.length() - self.value.end() }
+    changed(self, edges)
+    self.preview_shared = edges
+    if cursor != null && cursor >= 0 && cursor < s.len {
+        // A byte cursor supplied by an IME can land inside a scalar or a newly formed CRLF.
+        var at = cursor
+        loop at < s.len && (s[at] & 192) == 128 { at += 1 }
+        collapse_after(&self.preview, start + at)
+    }
+    self.has_preview = true
+    self.composing = true
+    return true
+}
+/// Load initial content without adding an undo entry. Failed loads preserve the old document.
+up fn Editor.load(self: *Editor, s: str) -> bool {
+    if s.len > MAX_TEXT_BYTES { return false }
+    var index = lines.Index.new(self.alloc)
+    defer index.free()
+    if !index.load(s, self.multiline) { return false }
+    var next = Value.new(self.alloc)
+    if s.len > 0 {
+        let buf = mem.alloc_array[u8](self.alloc, s.len)
+        RtlMoveMemory(buf, s.ptr, s.len as u64)
+        next.text = buf[0..s.len]
+        next.size = s.len
+    }
+    self.free()
+    self.index = index
+    index = lines.Index.new(self.alloc)
+    self.value = next
+    self.capacity = next.text.len
+    return true
+}
+
+/// Opt into block storage for large multiline documents. Use Value.read or contents for text access.
+up fn Editor.load_buffered(self: *Editor, s: str) -> bool {
+    if !self.multiline || s.len > MAX_TEXT_BYTES { return false }
+    var next = Value.new(self.alloc)
+    next.buffered = true
+    if !next.storage.load(s) {
+        next.storage.free()
+        return false
+    }
+    self.free()
+    self.value = next
+    return true
+}
+
+// Apply exact recorded bytes, including inverses that split a CRLF formed by the edit.
+fn apply_entry(e: *Editor, entry: *Entry, forward: bool) -> bool {
+    let first = entry.shared.prefix
+    let tail = entry.shared.suffix
+    let data = mem.view(entry.data, entry.removed + entry.inserted)
+    let replacement = if forward { data[entry.removed..entry.removed + entry.inserted] } else { data[0..entry.removed] }
+    if e.value.buffered {
+        return e.value.storage.replace(first, e.value.length() - tail, replacement)
+    }
+    let size = first + replacement.len + tail
+    var buf = e.value.text.ptr
+    if size == 0 {
+        if e.value.size > 0 { mem.free_array[u8](e.alloc, buf, e.value.size) }
+        e.value.text = ""
+        e.value.size = 0
+        e.index.free()
+        e.capacity = 0
+        return true
+    }
+    if size > e.capacity {
+        var spare = size / 4
+        if spare < 32 { spare = 32 }
+        if spare > 65536 { spare = 65536 }
+        let capacity = if size > MAX_TEXT_BYTES - spare { MAX_TEXT_BYTES } else { size + spare }
+        buf = mem.realloc_array[u8](e.alloc, buf, e.value.size, capacity)
+        e.value.size = capacity
+        e.capacity = capacity
+    }
+    let old_tail = e.value.text.len - tail
+    let new_tail = size - tail
+    if tail > 0 && old_tail != new_tail { RtlMoveMemory(&buf[new_tail], &buf[old_tail], tail as u64) }
+    if replacement.len > 0 { RtlMoveMemory(&buf[first], replacement.ptr, replacement.len as u64) }
+    e.value.text = buf[0..size]
+    if e.multiline { e.index.update(e.value.text, first, old_tail, new_tail) }
+    return true
+}
+
+up fn Editor.replace_range(editor: *Editor, start: i64, end: i64, s: str) -> bool {
+    if start == end && s.len == 0 { return false }
+    let v = &editor.value
+    if !valid_edit(v, start, end, s, editor.multiline) { return false }
+    let removed = end - start
+    let buf = mem.alloc_array[u8](editor.alloc, removed + s.len)
+    // Capture both spans before growing or moving the buffer. s may be the selection or IME preview.
+    let source = v.source()
+    if removed > 0 { source.copy(start, end, buf) }
+    if s.len > 0 { RtlMoveMemory(&buf[removed], s.ptr, s.len as u64) }
+    var entry = Entry { data: buf, removed: removed, inserted: s.len,
+        shared: Unchanged { prefix: start, suffix: source.len - end }, anchor: v.anchor, caret: v.caret, upstream: v.upstream }
+    if !apply_entry(editor, &entry, true) {
+        mem.free_array[u8](editor.alloc, buf, removed + s.len)
+        return false
+    }
+    collapse_after(v, start + entry.inserted)
+    changed(editor, entry.shared)
+    editor.future.clear(editor.alloc)
+    editor.past.push(editor.alloc, entry)
+    clear_preview(editor)
+    return true
+}
+up fn Editor.insert(self: *Editor, s: str) -> bool {
+    return self.replace_range(self.value.start(), self.value.end(), s)
+}
+
+fn replay(e: *Editor, source: *History, dest: *History, forward: bool) -> bool {
+    if source.count == 0 { return false }
+    var entry = source.entries[source.count - 1]
+    if !apply_entry(e, &entry, forward) { return false }
+    // Save the selection as it stands when undo/redo is invoked, including subsequent navigation.
+    let anchor = e.value.anchor
+    let caret = e.value.caret
+    let upstream = e.value.upstream
+    e.value.anchor = entry.anchor
+    e.value.caret = entry.caret
+    e.value.upstream = entry.upstream
+    entry.anchor = anchor
+    entry.caret = caret
+    entry.upstream = upstream
+    source.count -= 1
+    dest.push(e.alloc, entry)
+    changed(e, entry.shared)
+    clear_preview(e)
+    return true
+}
+up fn Editor.undo(self: *Editor) -> bool { return replay(self, &self.past, &self.future, false) }
+up fn Editor.redo(self: *Editor) -> bool { return replay(self, &self.future, &self.past, true) }
+up fn Editor.select_all(self: *Editor) {
+    self.value.anchor = 0
+    self.value.caret = self.value.length()
+    self.value.upstream = false
+}
+up fn Editor.place(self: *Editor, line: *font.Line, byte: i64, extend: bool) {
+    if line.caret_x(byte) == null { return }
+    self.value.caret = byte
+    if !extend { self.value.anchor = byte }
+}
+up fn Editor.move(self: *Editor, line: *font.Line, forward: bool, word: bool, extend: bool) {
+    var byte = line.step(self.value.caret, forward, word)
+    if !extend && self.value.anchor != self.value.caret {
+        byte = if forward { self.value.end() } else { self.value.start() }
+    }
+    self.place(line, byte, extend)
+}
+up fn Editor.erase(self: *Editor, line: *font.Line, forward: bool, word: bool) -> bool {
+    var start = self.value.start()
+    var end = self.value.end()
+    if start == end {
+        if forward { end = line.step(end, true, word) } else { start = line.step(start, false, word) }
+    }
+    return self.replace_range(start, end, "")
+}

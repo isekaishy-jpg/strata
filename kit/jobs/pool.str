@@ -1,0 +1,411 @@
+//! A fixed pool of worker threads, a `WaitGroup`, `parallel_for`, and per-thread `Scratch`
+//! memory.
+//!
+//! ```
+//! let pool = jobs.Pool.new(&mem.heap, jobs.default_workers())
+//! defer pool.destroy()
+//! jobs.parallel_for(pool, n, body, ctx as *u8) // body(i, ctx) for every i in 0..n, then returns
+//! ```
+//!
+//! # Rules
+//!
+//! - A `Pool` lives where `Pool.new` put it and is shared by pointer. `destroy` runs the jobs
+//!   already queued, joins every worker and frees it.
+//! - A job is a function and a context pointer: `run(arg)`. The context must stay alive until the
+//!   job has run.
+//! - `parallel_for` may be called from any thread, including from inside a job or another
+//!   `parallel_for` body, and never blocks on the queue: helpers are offered with a non-blocking
+//!   send, and when the queue is full the calling thread runs those items itself. The caller
+//!   waits only for items to finish, never for workers to become free, so nested calls cannot
+//!   deadlock however many run at once.
+//! - `submit` blocks while the queue is full when called from a thread outside the pool (that is
+//!   backpressure). Called from one of the pool's own workers it never blocks: with the queue full
+//!   it runs the job at once, since a worker waiting on its own queue could wait forever.
+//! - Waiting for submitted jobs: outside the pool, `group.wait()`. Inside a job, use
+//!   `pool.wait(&group)`, which runs queued jobs while it waits; `group.wait()` there can
+//!   deadlock when every worker is waiting.
+//! - Bodies run at the same time: each item may write only what no other item reads or writes.
+//!   Results then equal a serial loop's.
+//! - Scratch memory: `jobs.scratch_begin()` opens a scope on this thread's own scratch arena;
+//!   `end()` gives back everything allocated in it. Scopes nest (last opened, first ended), so a
+//!   nested job's scope never touches the memory of the scope around it, and no two threads ever
+//!   share an arena. See `Scratch`.
+use std.atomic
+use std.chan
+use std.mem
+use std.sync
+use std.sys
+
+/// Counts outstanding work: `add` before handing work out, `done` as each piece finishes,
+/// `wait` until the count is back to zero. Zero value is ready to use; never move one in use.
+up type WaitGroup = {
+    mu: sync.Mutex = sync.Mutex {},
+    cv: sync.Cond = sync.Cond {},
+    count: i64 = 0,
+}
+
+up fn WaitGroup.add(g: *WaitGroup, n: i64) {
+    g.mu.lock()
+    g.count += n
+    g.mu.unlock()
+}
+
+up fn WaitGroup.done(g: *WaitGroup) {
+    g.mu.lock()
+    g.count -= 1
+    // Wake while still holding the lock: once it is released, a waiter may return and free
+    // the group (often a stack variable), so nothing may touch it afterwards.
+    if g.count <= 0 { g.cv.broadcast() }
+    g.mu.unlock()
+}
+
+/// Blocks until the count is zero. From inside a job use `Pool.wait` instead.
+up fn WaitGroup.wait(g: *WaitGroup) {
+    g.mu.lock()
+    loop g.count > 0 { g.cv.wait(&g.mu) }
+    g.mu.unlock()
+}
+
+fn WaitGroup.pending(g: *WaitGroup) -> bool {
+    g.mu.lock()
+    let p = g.count > 0
+    g.mu.unlock()
+    return p
+}
+
+type Job = {
+    run: fn(*u8),
+    arg: *u8,
+    group: ?*WaitGroup,
+}
+
+let MAX_WORKERS: i64 = 64
+let DEFAULT_QUEUE: i64 = 1024
+
+up type Pool = {
+    alloc: mem.Allocator,
+    queue: chan.Chan[Job],
+    threads: [64]sync.Thread,
+    workers: i64 = 0,
+}
+
+// Which pool this thread is a worker of (none for other threads).
+threadlocal var CURRENT_POOL: ?*Pool = null
+
+fn on_worker_of(p: *Pool) -> bool {
+    let cur = CURRENT_POOL
+    return cur != null && (cur as u64) == (p as u64)
+}
+
+fn run_job(job: Job) {
+    job.run(job.arg)
+    let g = job.group
+    if g != null { g.done() }
+}
+
+// ---------------------------------------------------------------------------
+// Scratch: per-thread, scope-nested temporary memory
+// ---------------------------------------------------------------------------
+
+// Each block starts with a header: the previous block and this block's capacity.
+let SCRATCH_HEADER: i64 = 32
+let SCRATCH_FIRST: i64 = 65536
+
+threadlocal var SCR_BASE: ?*u8 = null
+threadlocal var SCR_OFF: i64 = 0
+threadlocal var SCR_CAP: i64 = 0
+threadlocal var SCR_DEPTH: i64 = 0
+
+/// A scope on the calling thread's scratch arena, usable as a `mem.Allocator`. Everything it
+/// allocates is given back by `end()`. Scopes nest: only the innermost open scope may allocate,
+/// and scopes end in the reverse order they began, so an inner scope (a nested job on the same
+/// thread, say) never overwrites what an outer one holds. Each thread has its own arena, so
+/// concurrent threads never share scratch. A scope belongs to the thread that began it; using it
+/// from another thread, allocating from an outer scope while an inner one is open, or ending
+/// scopes out of order stops the program with a message rather than corrupting memory. When the
+/// outermost scope ends, the thread's blocks go back to the heap.
+up type Scratch = {
+    mark_base: ?*u8 = null,
+    mark_off: i64 = 0,
+    mark_cap: i64 = 0,
+    level: i64 = 0,
+    thread: u32 = 0,
+    open: bool = false,
+}
+
+up fn scratch_begin() -> Scratch {
+    SCR_DEPTH += 1
+    return Scratch {
+        mark_base: SCR_BASE, mark_off: SCR_OFF, mark_cap: SCR_CAP,
+        level: SCR_DEPTH, thread: sync.thread_id(), open: true,
+    }
+}
+
+fn scratch_check(s: *Scratch, what: str) {
+    if !s.open { panic("kit.jobs.Scratch: used after end") }
+    if s.thread != sync.thread_id() { panic("kit.jobs.Scratch: used from a thread other than its own") }
+    if s.level != SCR_DEPTH { panic(what) }
+}
+
+fn block_prev(b: *u8) -> ?*u8 { return (b as *u64).* as ?*u8 }
+fn block_cap(b: *u8) -> i64 { return ((b as u64 + 8) as *i64).* }
+
+// Frees this thread's blocks newer than `keep` (all of them for null), newest first.
+fn scratch_pop_blocks(keep: ?*u8) {
+    loop {
+        let b = SCR_BASE
+        if b == null { return }
+        if keep != null && (b as u64) == (keep as u64) { return }
+        let prev = block_prev(b)
+        mem.heap.free(b, block_cap(b) as u64, 16)
+        SCR_BASE = prev
+        SCR_CAP = if prev != null { block_cap(prev) } else { 0 as i64 }
+        SCR_OFF = SCR_CAP // the scope mark restores the true offset
+    }
+}
+
+up fn Scratch.end(s: *Scratch) {
+    scratch_check(s, "kit.jobs.Scratch: scopes must end in reverse order of beginning")
+    scratch_pop_blocks(s.mark_base)
+    SCR_BASE = s.mark_base
+    SCR_OFF = s.mark_off
+    SCR_CAP = s.mark_cap
+    SCR_DEPTH -= 1
+    s.open = false
+    if SCR_DEPTH == 0 { scratch_pop_blocks(null); SCR_OFF = 0; SCR_CAP = 0 }
+}
+
+// Called by workers as they exit, so their blocks never outlive them.
+fn scratch_release_thread() {
+    scratch_pop_blocks(null)
+    SCR_OFF = 0
+    SCR_CAP = 0
+    SCR_DEPTH = 0
+}
+
+/// Gives this thread's scratch blocks back to the heap. For threads a library owns (such as
+/// `kit.jobs.runtime` workers) as they exit; no scope may be open.
+up fn scratch_release_thread_public() {
+    if SCR_DEPTH != 0 { panic("kit.jobs.Scratch: thread exiting with a scope still open") }
+    scratch_release_thread()
+}
+
+up fn Scratch.alloc(s: *Scratch, size: u64, align: u64) -> ?*u8 {
+    scratch_check(s, "kit.jobs.Scratch: only the innermost open scope may allocate")
+    let a = if align < 8 { 8 as u64 } else { align }
+    let base = SCR_BASE
+    if base != null {
+        let start = (base as u64 + SCR_OFF as u64 + a - 1) / a * a - base as u64
+        if (start as i64) + (size as i64) <= SCR_CAP {
+            SCR_OFF = start as i64 + size as i64
+            return &base[start as i64]
+        }
+    }
+    var want = if SCR_CAP > 0 { SCR_CAP * 2 } else { SCRATCH_FIRST }
+    let need = size as i64 + a as i64 + SCRATCH_HEADER
+    if want < need { want = need }
+    let block = mem.heap.alloc(want as u64, 16)
+    if block == null { return null }
+    (block as *u64).* = SCR_BASE as u64
+    ((block as u64 + 8) as *i64).* = want
+    SCR_BASE = block
+    SCR_CAP = want
+    let start = (block as u64 + SCRATCH_HEADER as u64 + a - 1) / a * a - block as u64
+    SCR_OFF = start as i64 + size as i64
+    return &block[start as i64]
+}
+
+up fn Scratch.resize(s: *Scratch, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    scratch_check(s, "kit.jobs.Scratch: only the innermost open scope may allocate")
+    let base = SCR_BASE
+    if base == null { return new_size <= old_size }
+    let is_last = ptr as u64 + old_size == base as u64 + SCR_OFF as u64
+    if !is_last { return new_size <= old_size }
+    let start = (ptr as u64 - base as u64) as i64
+    if start + new_size as i64 > SCR_CAP { return false }
+    SCR_OFF = start + new_size as i64
+    return true
+}
+
+up fn Scratch.free(s: *Scratch, ptr: *u8, size: u64, align: u64) {
+    // Space comes back when the scope ends; the newest allocation can be given back early.
+    if !s.open || s.thread != sync.thread_id() || s.level != SCR_DEPTH { return }
+    let base = SCR_BASE
+    if base != null && ptr as u64 + size == base as u64 + SCR_OFF as u64 {
+        SCR_OFF = (ptr as u64 - base as u64) as i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pool
+// ---------------------------------------------------------------------------
+
+fn worker_entry(arg: *u8) -> u32 {
+    let p = arg as *Pool
+    CURRENT_POOL = p
+    loop {
+        let job = p.queue.recv() catch { break } // closed and drained
+        run_job(job)
+    }
+    scratch_release_thread()
+    return 0
+}
+
+/// One worker per logical core minus one, so the calling thread keeps a core of its own.
+up fn default_workers() -> i64 {
+    let n = sys.cpu_count() - 1
+    return if n < 0 { 0 as i64 } else { n }
+}
+
+/// Starts a pool with exactly `workers` threads (at most 64) and a job queue of `queue_cap`
+/// entries. With 0 workers it runs everything on the calling thread. `alloc` must be safe to use
+/// from several threads (such as `mem.heap`) and outlive the pool.
+up fn Pool.new_with_queue(alloc: mem.Allocator, workers: i64, queue_cap: i64) -> *Pool {
+    var n = workers
+    if n < 0 { n = 0 }
+    if n > MAX_WORKERS { n = MAX_WORKERS }
+    let p = mem.alloc_array[Pool](alloc, 1)
+    p.* = Pool {
+        alloc: alloc,
+        queue: chan.Chan.new[Job](alloc, if queue_cap < 1 { 1 as i64 } else { queue_cap }),
+        threads: [sync.Thread { handle: null }; 64],
+        workers: 0,
+    }
+    loop i in 0..n {
+        let t = sync.spawn(worker_entry, p as *u8)
+        if t.handle == null { break }
+        p.threads[i] = t
+        p.workers = i + 1
+    }
+    return p
+}
+
+/// `Pool.new_with_queue` with a 1024-entry queue.
+up fn Pool.new(alloc: mem.Allocator, workers: i64) -> *Pool {
+    return Pool.new_with_queue(alloc, workers, DEFAULT_QUEUE)
+}
+
+/// Runs the jobs already queued, joins every worker, and frees the pool.
+up fn Pool.destroy(p: *Pool) {
+    p.queue.close()
+    loop i in 0..p.workers { p.threads[i].join() }
+    p.queue.free()
+    let alloc = p.alloc
+    mem.free_array[Pool](alloc, p, 1)
+}
+
+/// Number of worker threads.
+up fn Pool.worker_count(p: *Pool) -> i64 {
+    return p.workers
+}
+
+/// Number of jobs waiting in the queue (diagnostics; it may change at once).
+up fn Pool.queued(p: *Pool) -> i64 {
+    return p.queue.len()
+}
+
+/// Queues `run(arg)`. With a `group`, call `group.add(1)` first; `group.done()` follows `run`.
+/// Blocks while the queue is full when called from outside the pool; from one of its workers,
+/// or with no workers, or once the pool is closing, it runs the job on this thread instead.
+up fn Pool.submit(p: *Pool, run: fn(*u8), arg: *u8, group: ?*WaitGroup) {
+    let job = Job { run: run, arg: arg, group: group }
+    if p.workers == 0 { run_job(job); return }
+    if on_worker_of(p) {
+        p.queue.try_send(job) catch { run_job(job) }
+        return
+    }
+    p.queue.send(job) catch { run_job(job) }
+}
+
+fn noop_job(arg: *u8) {}
+
+/// Waits until `group` is done, running queued jobs on this thread meanwhile. Safe inside a job
+/// (where `group.wait()` can deadlock once every worker waits) and from any other thread.
+up fn Pool.wait(p: *Pool, group: *WaitGroup) {
+    loop group.pending() {
+        var got = true
+        let job = p.queue.try_recv() catch {
+            got = false
+            Job { run: noop_job, arg: p as *u8, group: null }
+        }
+        if got {
+            run_job(job)
+        } else {
+            // Nothing queued: the rest is running on other threads. Sleep briefly on the group.
+            group.mu.lock()
+            if group.count > 0 { _ = group.cv.wait_ms(&group.mu, 1) }
+            group.mu.unlock()
+        }
+    }
+}
+
+// Shared by the calling thread and the helpers of one `parallel_for`. Helpers can start after
+// the call has returned (they were queued but every worker was busy), so the state is
+// reference-counted: the caller and each queued helper hold one reference, the last frees it.
+type ForState = {
+    alloc: mem.Allocator,
+    body: fn(i64, *u8),
+    ctx: *u8,
+    n: i64,
+    next: i64 = 0,
+    finished: i64 = 0,
+    refs: i64 = 1,
+    mu: sync.Mutex = sync.Mutex {},
+    cv: sync.Cond = sync.Cond {},
+}
+
+fn for_release(s: *ForState) {
+    if atomic.fetch_sub[i64](&s.refs, 1, atomic.Order.AcqRel) == 1 {
+        mem.free_array[ForState](s.alloc, s, 1)
+    }
+}
+
+// Claims and runs items until none are left.
+fn for_work(s: *ForState) {
+    loop {
+        let i = atomic.fetch_add[i64](&s.next, 1, atomic.Order.AcqRel)
+        if i >= s.n { return }
+        s.body(i, s.ctx)
+        if atomic.fetch_add[i64](&s.finished, 1, atomic.Order.AcqRel) + 1 == s.n {
+            s.mu.lock()
+            s.cv.broadcast()
+            s.mu.unlock()
+        }
+    }
+}
+
+fn for_helper(arg: *u8) {
+    let s = arg as *ForState
+    for_work(s)
+    for_release(s)
+}
+
+/// Calls `body(i, ctx)` for every `i` in `0..n` on the pool's workers and this thread, and
+/// returns when all have returned. Items are claimed one at a time, so uneven costs balance out.
+/// Never blocks on the queue (see the module rules), so it may nest freely.
+up fn parallel_for(p: *Pool, n: i64, body: fn(i64, *u8), ctx: *u8) {
+    if n <= 0 { return }
+    if n == 1 || p.workers == 0 {
+        loop i in 0..n { body(i, ctx) }
+        return
+    }
+    let s = mem.alloc_array[ForState](p.alloc, 1)
+    s.* = ForState { alloc: p.alloc, body: body, ctx: ctx, n: n }
+    var helpers = p.workers
+    if helpers > n - 1 { helpers = n - 1 }
+    loop _ in 0..helpers {
+        // Take the helper's reference before it can run; give it back if it was not queued
+        _ = atomic.fetch_add[i64](&s.refs, 1, atomic.Order.AcqRel)
+        var queued = true
+        p.queue.try_send(Job { run: for_helper, arg: s as *u8, group: null }) catch { queued = false }
+        if !queued {
+            for_release(s) // cannot free: this thread still holds its own reference
+            break          // the queue is full (or closing): this thread does the rest
+        }
+    }
+    for_work(s)
+    s.mu.lock()
+    loop atomic.load[i64](&s.finished, atomic.Order.Acquire) < n { s.cv.wait(&s.mu) }
+    s.mu.unlock()
+    for_release(s)
+}

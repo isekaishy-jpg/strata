@@ -1,0 +1,395 @@
+//! Milestone 11 — Reverse Dijkstra cost field (`FlowField`) for shared multi-exit destinations
+//! and coarse connected-component tile hierarchy (`HierarchyGraph`) for long searches.
+//!
+//! Pure Strata, zero global state, explicit version invalidation.
+use kit.nav.types as nt
+use kit.nav.mesh as nm
+use kit.nav.plan as np
+use kit.math.linalg as la
+use std.math
+use std.mem
+use std.vec
+
+// ===========================================================================
+// 1. Reverse Dijkstra Cost Field (FlowField)
+// ===========================================================================
+
+up type FlowStep = {
+    status: nt.NavStatus = nt.NavStatus.Unreachable,
+    cost_to_goal: f64 = nt.INF_COST,
+    is_goal: bool = false,
+    next_poly: nt.PolyRef = nt.INVALID_POLY,
+    next_link: i32 = -1,
+    target_pt: la.Vec3 = la.Vec3 {},
+}
+
+type FieldHeapItem = { slot: i32 = 0, d: f64 = 0.0 }
+
+fn fheap_less(a: FieldHeapItem, b: FieldHeapItem) -> bool {
+    if math.abs_f64(a.d - b.d) > nt.EPS_COST { return a.d < b.d }
+    return a.slot < b.slot
+}
+
+fn fheap_push(h: *vec.Vec[FieldHeapItem], it: FieldHeapItem) {
+    var i = h.len
+    h.push(it)
+    loop i > 0 {
+        let p = (i - 1) / 2
+        if !fheap_less(h.ptr[i], h.ptr[p]) { break }
+        let tmp = h.ptr[p]; h.ptr[p] = h.ptr[i]; h.ptr[i] = tmp
+        i = p
+    }
+}
+
+fn fheap_pop(h: *vec.Vec[FieldHeapItem]) -> FieldHeapItem {
+    let top = h.ptr[0]
+    let last = h.ptr[h.len - 1]
+    h.len -= 1
+    if h.len > 0 {
+        h.ptr[0] = last
+        var i: i64 = 0
+        loop {
+            let l = i * 2 + 1
+            let r = l + 1
+            var sm = i
+            if l < h.len && fheap_less(h.ptr[l], h.ptr[sm]) { sm = l }
+            if r < h.len && fheap_less(h.ptr[r], h.ptr[sm]) { sm = r }
+            if sm == i { break }
+            let tmp = h.ptr[i]; h.ptr[i] = h.ptr[sm]; h.ptr[sm] = tmp
+            i = sm
+        }
+    }
+    return top
+}
+
+up type FlowField = {
+    alloc: mem.Allocator,
+    mesh_version: u64 = 0,
+    tile_base: vec.Vec[i32],
+    slot_poly: vec.Vec[nt.PolyRef],
+    dist: vec.Vec[f64],
+    next_poly: vec.Vec[nt.PolyRef],
+    next_link: vec.Vec[i32],
+    target_pt: vec.Vec[la.Vec3],
+    is_goal: vec.Vec[u8],
+}
+
+up fn FlowField.new(alloc: mem.Allocator) -> FlowField {
+    return FlowField {
+        alloc: alloc,
+        tile_base: vec.Vec.new[i32](alloc),
+        slot_poly: vec.Vec.new[nt.PolyRef](alloc),
+        dist: vec.Vec.new[f64](alloc),
+        next_poly: vec.Vec.new[nt.PolyRef](alloc),
+        next_link: vec.Vec.new[i32](alloc),
+        target_pt: vec.Vec.new[la.Vec3](alloc),
+        is_goal: vec.Vec.new[u8](alloc),
+    }
+}
+
+up fn FlowField.destroy(f: *FlowField) {
+    f.tile_base.free()
+    f.slot_poly.free()
+    f.dist.free()
+    f.next_poly.free()
+    f.next_link.free()
+    f.target_pt.free()
+    f.is_goal.free()
+}
+
+fn field_slot(f: *FlowField, mesh: *nm.NavMesh, r: nt.PolyRef) -> i32 {
+    if !mesh.is_ref_valid(r) { return -1 }
+    let tid = r.tile_id as i64
+    if tid < 0 || tid >= f.tile_base.len { return -1 }
+    let s = f.tile_base.ptr[tid] + (r.poly_idx as i32)
+    if s < 0 || s as i64 >= f.slot_poly.len { return -1 }
+    return s
+}
+
+/// Builds a reverse Dijkstra cost field to one or more `goals`, respecting area costs,
+/// disabled doors, directed traversal links, and capabilities.
+up fn FlowField.build(f: *FlowField, mesh: *nm.NavMesh, goals: []nt.PolyRef, filter: nt.QueryFilter) -> nt.NavStatus {
+    if goals.len == 0 { return nt.NavStatus.InvalidInput }
+    f.tile_base.len = 0; f.slot_poly.len = 0
+    f.dist.len = 0; f.next_poly.len = 0; f.next_link.len = 0; f.target_pt.len = 0; f.is_goal.len = 0
+
+    var total: i64 = 0
+    loop ti in 0..mesh.tiles.len {
+        f.tile_base.push(total as i32)
+        let t = &mesh.tiles.ptr[ti]
+        if t.active {
+            loop pi in 0..t.polys.len {
+                f.slot_poly.push(nt.PolyRef { tile_id: t.tile_id, poly_idx: pi as u16, gen: t.gen })
+                f.dist.push(nt.INF_COST)
+                f.next_poly.push(nt.INVALID_POLY)
+                f.next_link.push(-1)
+                f.target_pt.push(t.polys.ptr[pi].center)
+                f.is_goal.push(0)
+                total += 1
+            }
+        }
+    }
+
+    var heap = vec.Vec.new[FieldHeapItem](f.alloc); defer heap.free()
+    var closed = vec.Vec.new[u8](f.alloc); defer closed.free()
+    loop _ in 0..total { closed.push(0) }
+
+    var valid_goals: i64 = 0
+    loop gi in 0..goals.len {
+        let gs = field_slot(f, mesh, goals[gi])
+        if gs < 0 { continue }
+        let pg = mesh.resolve_poly(goals[gi])
+        if pg == null || !filter.allows_area(pg.area) { continue }
+        f.dist.ptr[gs as i64] = 0.0
+        f.is_goal.ptr[gs as i64] = 1
+        f.next_poly.ptr[gs as i64] = goals[gi]
+        f.target_pt.ptr[gs as i64] = pg.center
+        fheap_push(&heap, FieldHeapItem { slot: gs, d: 0.0 })
+        valid_goals += 1
+    }
+    if valid_goals == 0 { return nt.NavStatus.Outside }
+
+    loop heap.len > 0 {
+        let top = fheap_pop(&heap)
+        let u = top.slot
+        if closed.ptr[u as i64] != 0 { continue }
+        closed.ptr[u as i64] = 1
+        let u_ref = f.slot_poly.ptr[u as i64]
+        let pu = mesh.resolve_poly(u_ref)
+        if pu == null { continue }
+        let du = f.dist.ptr[u as i64]
+        let tile = &mesh.tiles.ptr[u_ref.tile_id as i64]
+
+        // 1. Reverse walking portals (walk portals are reciprocal!)
+        loop k in 0..(pu.portal_count as i64) {
+            let prt = tile.portals.ptr[(pu.portal_start as i64) + k]
+            let pv = mesh.resolve_poly(prt.target)
+            if pv == null || !filter.allows_area(pv.area) { continue }
+            let v = field_slot(f, mesh, prt.target)
+            if v < 0 || closed.ptr[v as i64] != 0 { continue }
+
+            let step_d = pv.center.sub(pu.center).length()
+            let avg_c = (filter.area_cost(pu.area) + filter.area_cost(pv.area)) * 0.5
+            let nd = du + step_d * avg_c
+            if nd < f.dist.ptr[v as i64] - nt.EPS_COST {
+                f.dist.ptr[v as i64] = nd
+                f.next_poly.ptr[v as i64] = u_ref
+                f.next_link.ptr[v as i64] = -1
+                f.target_pt.ptr[v as i64] = prt.left.lerp(prt.right, 0.5)
+                fheap_push(&heap, FieldHeapItem { slot: v, d: nd })
+            }
+        }
+
+        // 2. Reverse traversal links (any enabled link ENTERING u_ref)
+        loop li in 0..mesh.links.len {
+            let lk = mesh.links.ptr[li]
+            if !lk.enabled || (lk.required_cap & filter.required_caps) != lk.required_cap { continue }
+            var src_ref = nt.INVALID_POLY
+            var entry_pt = lk.start_pos
+            if nt.PolyRef.eq(lk.end_poly, u_ref) {
+                src_ref = lk.start_poly
+                entry_pt = lk.start_pos
+            } else if lk.bidirectional && nt.PolyRef.eq(lk.start_poly, u_ref) {
+                src_ref = lk.end_poly
+                entry_pt = lk.end_pos
+            } else {
+                continue
+            }
+            let pv = mesh.resolve_poly(src_ref)
+            if pv == null || !filter.allows_area(pv.area) { continue }
+            let v = field_slot(f, mesh, src_ref)
+            if v < 0 || closed.ptr[v as i64] != 0 { continue }
+
+            let nd = du + lk.cost
+            if nd < f.dist.ptr[v as i64] - nt.EPS_COST {
+                f.dist.ptr[v as i64] = nd
+                f.next_poly.ptr[v as i64] = u_ref
+                f.next_link.ptr[v as i64] = li as i32
+                f.target_pt.ptr[v as i64] = entry_pt
+                fheap_push(&heap, FieldHeapItem { slot: v, d: nd })
+            }
+        }
+    }
+
+    f.mesh_version = mesh.version
+    return nt.NavStatus.Ok
+}
+
+/// Samples the next step from `poly` in `f`. Rejects stale fields after dynamic world edits.
+up fn FlowField.sample(f: *FlowField, mesh: *nm.NavMesh, poly: nt.PolyRef) -> FlowStep {
+    if f.mesh_version != mesh.version { return FlowStep { status: nt.NavStatus.StaleData } }
+    let s = field_slot(f, mesh, poly)
+    if s < 0 { return FlowStep { status: nt.NavStatus.StaleData } }
+    if f.dist.ptr[s as i64] >= nt.INF_COST * 0.5 { return FlowStep { status: nt.NavStatus.Unreachable } }
+    return FlowStep {
+        status: nt.NavStatus.Ok,
+        cost_to_goal: f.dist.ptr[s as i64],
+        is_goal: f.is_goal.ptr[s as i64] != 0,
+        next_poly: f.next_poly.ptr[s as i64],
+        next_link: f.next_link.ptr[s as i64],
+        target_pt: f.target_pt.ptr[s as i64],
+    }
+}
+
+// ===========================================================================
+// 2. Coarse Connected-Component Tile Hierarchy (HierarchyGraph)
+// ===========================================================================
+
+up type CoarseNode = {
+    tile_id: u32 = 0,
+    center: la.Vec3 = la.Vec3 {},
+    poly_count: i32 = 0,
+}
+
+up type CoarseEdge = {
+    from: i32 = 0,
+    to: i32 = 0,
+    cost: f64 = 0.0,
+}
+
+up type HierarchyGraph = {
+    alloc: mem.Allocator,
+    mesh_version: u64 = 0,
+    tile_base: vec.Vec[i32],
+    poly_cluster: vec.Vec[i32], // flat poly slot -> coarse node index
+    nodes: vec.Vec[CoarseNode],
+    edges: vec.Vec[CoarseEdge],
+}
+
+up fn HierarchyGraph.new(alloc: mem.Allocator) -> HierarchyGraph {
+    return HierarchyGraph {
+        alloc: alloc,
+        tile_base: vec.Vec.new[i32](alloc),
+        poly_cluster: vec.Vec.new[i32](alloc),
+        nodes: vec.Vec.new[CoarseNode](alloc),
+        edges: vec.Vec.new[CoarseEdge](alloc),
+    }
+}
+
+up fn HierarchyGraph.destroy(h: *HierarchyGraph) {
+    h.tile_base.free()
+    h.poly_cluster.free()
+    h.nodes.free()
+    h.edges.free()
+}
+
+/// Builds coarse connected-component clusters per tile (keeping disconnected islands and
+/// separate vertical floors inside the same tile as distinct coarse nodes!).
+up fn HierarchyGraph.build(h: *HierarchyGraph, mesh: *nm.NavMesh) {
+    h.tile_base.len = 0; h.poly_cluster.len = 0; h.nodes.len = 0; h.edges.len = 0
+
+    var total: i64 = 0
+    loop ti in 0..mesh.tiles.len {
+        h.tile_base.push(total as i32)
+        if mesh.tiles.ptr[ti].active {
+            loop _ in 0..mesh.tiles.ptr[ti].polys.len {
+                h.poly_cluster.push(-1)
+                total += 1
+            }
+        }
+    }
+
+    var q = vec.Vec.new[i32](h.alloc); defer q.free()
+
+    // 1. Per-tile intra-tile BFS to split disconnected islands/floors into separate coarse nodes
+    loop ti in 0..mesh.tiles.len {
+        let t = &mesh.tiles.ptr[ti]
+        if !t.active { continue }
+        let base = h.tile_base.ptr[ti] as i64
+        loop pi in 0..t.polys.len {
+            if h.poly_cluster.ptr[base + pi] >= 0 { continue }
+            let cid = h.nodes.len as i32
+            q.len = 0; q.push(pi as i32)
+            h.poly_cluster.ptr[base + pi] = cid
+            var sum_c = la.Vec3 {}
+            var qh: i64 = 0
+            loop qh < q.len {
+                let u_pi = q.ptr[qh]; qh += 1
+                let pu = &t.polys.ptr[u_pi as i64]
+                sum_c = sum_c.add(pu.center)
+                loop k in 0..(pu.portal_count as i64) {
+                    let prt = t.portals.ptr[(pu.portal_start as i64) + k]
+                    if !prt.is_cross_tile && prt.target.tile_id == t.tile_id {
+                        let v_pi = prt.target.poly_idx as i64
+                        if h.poly_cluster.ptr[base + v_pi] < 0 {
+                            h.poly_cluster.ptr[base + v_pi] = cid
+                            q.push(v_pi as i32)
+                        }
+                    }
+                }
+            }
+            h.nodes.push(CoarseNode {
+                tile_id: t.tile_id,
+                center: sum_c.scale(1.0 / (q.len as f64)),
+                poly_count: q.len as i32,
+            })
+        }
+    }
+
+    // 2. Connect coarse nodes across cross-tile portals (keep minimum distance per pair)
+    loop ti in 0..mesh.tiles.len {
+        let t = &mesh.tiles.ptr[ti]
+        if !t.active { continue }
+        let base_a = h.tile_base.ptr[ti] as i64
+        loop pi in 0..t.polys.len {
+            let ca = h.poly_cluster.ptr[base_a + pi]
+            let pu = &t.polys.ptr[pi]
+            loop k in 0..(pu.portal_count as i64) {
+                let prt = t.portals.ptr[(pu.portal_start as i64) + k]
+                if !prt.is_cross_tile { continue }
+                let tb = prt.target.tile_id as i64
+                if tb < 0 || tb >= h.tile_base.len { continue }
+                let cb = h.poly_cluster.ptr[(h.tile_base.ptr[tb] as i64) + (prt.target.poly_idx as i64)]
+                if cb < 0 || cb == ca { continue }
+                let cost = h.nodes.ptr[ca as i64].center.sub(h.nodes.ptr[cb as i64].center).length()
+                var found = false
+                loop ei in 0..h.edges.len {
+                    if h.edges.ptr[ei].from == ca && h.edges.ptr[ei].to == cb {
+                        if cost < h.edges.ptr[ei].cost { h.edges.ptr[ei].cost = cost }
+                        found = true; break
+                    }
+                }
+                if !found { h.edges.push(CoarseEdge { from: ca, to: cb, cost: cost }) }
+            }
+        }
+    }
+
+    h.mesh_version = mesh.version
+}
+
+up fn HierarchyGraph.cluster_of(h: *HierarchyGraph, mesh: *nm.NavMesh, r: nt.PolyRef) -> i32 {
+    if !mesh.is_ref_valid(r) { return -1 }
+    let tid = r.tile_id as i64
+    if tid < 0 || tid >= h.tile_base.len { return -1 }
+    let slot = (h.tile_base.ptr[tid] as i64) + (r.poly_idx as i64)
+    if slot < 0 || slot >= h.poly_cluster.len { return -1 }
+    return h.poly_cluster.ptr[slot]
+}
+
+/// Checks coarse reachability between `start_ref` and `goal_ref` in O(coarse_nodes).
+/// Quickly rejects disconnected islands or unreachable floors before launching fine A*!
+up fn HierarchyGraph.coarse_reachable(h: *HierarchyGraph, mesh: *nm.NavMesh, start_ref: nt.PolyRef, goal_ref: nt.PolyRef) -> bool {
+    if h.mesh_version != mesh.version { return true }
+    let cs = h.cluster_of(mesh, start_ref)
+    let cg = h.cluster_of(mesh, goal_ref)
+    if cs < 0 || cg < 0 { return false }
+    if cs == cg { return true }
+
+    var vis = vec.Vec.new[u8](h.alloc); defer vis.free()
+    loop _ in 0..h.nodes.len { vis.push(0) }
+    var q = vec.Vec.new[i32](h.alloc); defer q.free()
+    q.push(cs); vis.ptr[cs as i64] = 1
+    var qh: i64 = 0
+    loop qh < q.len {
+        let u = q.ptr[qh]; qh += 1
+        loop ei in 0..h.edges.len {
+            let e = h.edges.ptr[ei]
+            if e.from == u && vis.ptr[e.to as i64] == 0 {
+                if e.to == cg { return true }
+                vis.ptr[e.to as i64] = 1
+                q.push(e.to)
+            }
+        }
+    }
+    return false
+}

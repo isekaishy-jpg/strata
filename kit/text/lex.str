@@ -1,0 +1,402 @@
+//! A scanner over source text that tracks lines and columns, for parsers, small languages
+//! and tools. It copies nothing: identifiers and quoted strings are views of the source.
+//! Past the end there is no byte, so `peek`, `peek_at` and `next` give `null` there.
+
+test use std.str
+
+up type LexErr =
+    | UnexpectedEof
+    | InvalidNumber
+    | UnterminatedString
+    /// A number too large for an `i64`.
+    | OutOfRange
+
+up type Pos = {
+    offset: i64,
+    line: i64,
+    col: i64,
+}
+
+up type Scanner = {
+    src: str,
+    pos: i64,
+    line: i64,
+    col: i64,
+}
+
+up fn Scanner.new(src: str) -> Scanner {
+    return Scanner { src: src, pos: 0, line: 1, col: 1 }
+}
+
+up fn Scanner.eof(s: *Scanner) -> bool {
+    return s.pos >= s.src.len
+}
+
+up fn Scanner.pos(s: *Scanner) -> Pos {
+    return Pos { offset: s.pos, line: s.line, col: s.col }
+}
+
+/// The byte at the scanner, or `null` at the end.
+up fn Scanner.peek(s: *Scanner) -> ?u8 {
+    if s.pos >= s.src.len {
+        return null
+    }
+    return s.src[s.pos]
+}
+
+/// The byte `ahead` bytes on (back, when negative), or `null` outside the source.
+up fn Scanner.peek_at(s: *Scanner, ahead: i64) -> ?u8 {
+    let idx = s.pos + ahead
+    if idx < 0 || idx >= s.src.len {
+        return null
+    }
+    return s.src[idx]
+}
+
+/// Take the byte at the scanner, or `null` at the end.
+up fn Scanner.next(s: *Scanner) -> ?u8 {
+    if s.pos >= s.src.len {
+        return null
+    }
+    let ch = s.src[s.pos]
+    s.pos += 1
+    if ch == '\n' {
+        s.line += 1
+        s.col = 1
+    } else {
+        s.col += 1
+    }
+    return ch
+}
+
+up fn Scanner.eat(s: *Scanner, ch: u8) -> bool {
+    if s.pos < s.src.len && s.src[s.pos] == ch {
+        let _ = s.next()
+        return true
+    }
+    return false
+}
+
+up fn Scanner.eat_str(s: *Scanner, lit: str) -> bool {
+    if s.pos + lit.len > s.src.len {
+        return false
+    }
+    var i: i64 = 0
+    loop i < lit.len {
+        if s.src[s.pos + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    i = 0
+    loop i < lit.len {
+        let _ = s.next()
+        i += 1
+    }
+    return true
+}
+
+up fn Scanner.skip_ws(s: *Scanner) {
+    loop s.pos < s.src.len {
+        let ch = s.src[s.pos]
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+            let _ = s.next()
+        } else {
+            break
+        }
+    }
+}
+
+up fn Scanner.skip_line_comment(s: *Scanner, prefix: str) -> bool {
+    if !s.eat_str(prefix) {
+        return false
+    }
+    loop s.pos < s.src.len {
+        let ch = s.src[s.pos]
+        let _ = s.next()
+        if ch == '\n' {
+            break
+        }
+    }
+    return true
+}
+
+fn is_ident_start(ch: u8) -> bool {
+    if ch >= 'a' && ch <= 'z' { return true }
+    if ch >= 'A' && ch <= 'Z' { return true }
+    return ch == '_'
+}
+
+fn is_ident_cont(ch: u8) -> bool {
+    if is_ident_start(ch) { return true }
+    return ch >= '0' && ch <= '9'
+}
+
+fn hex_val(ch: u8) -> ?i64 {
+    if ch >= '0' && ch <= '9' { return (ch - '0') as i64 }
+    if ch >= 'a' && ch <= 'f' { return 10 + (ch - 'a') as i64 }
+    if ch >= 'A' && ch <= 'F' { return 10 + (ch - 'A') as i64 }
+    return null
+}
+
+/// The identifier `[A-Za-z_][A-Za-z0-9_]*` at the scanner, as a view of the source; `null`
+/// when there is none there.
+up fn Scanner.ident(s: *Scanner) -> ?str {
+    if s.pos >= s.src.len || !is_ident_start(s.src[s.pos]) {
+        return null
+    }
+    let start = s.pos
+    let _ = s.next()
+    loop s.pos < s.src.len && is_ident_cont(s.src[s.pos]) {
+        let _ = s.next()
+    }
+    return s.src[start..s.pos]
+}
+
+// Digits in `base` (10 or 16, `_` between them allowed) into an integer no larger than
+// `limit`.
+fn Scanner.digits(s: *Scanner, base: u64, limit: u64) -> u64 ! LexErr {
+    var acc: u64 = 0
+    var digits: i64 = 0
+    loop s.pos < s.src.len {
+        let ch = s.src[s.pos]
+        if ch == '_' {
+            let _ = s.next()
+            continue
+        }
+        let d = hex_val(ch)
+        if d == null { break }
+        if d as u64 >= base { break }
+        if acc > (limit - d as u64) / base { return err(LexErr.OutOfRange) }
+        acc = acc * base + d as u64
+        digits += 1
+        let _ = s.next()
+    }
+    if digits == 0 {
+        return err(LexErr.InvalidNumber)
+    }
+    return ok(acc)
+}
+
+/// Parse a decimal or `0x` hexadecimal signed 64-bit integer (allowing `_` separators).
+/// `OutOfRange` for a number an `i64` cannot hold.
+up fn Scanner.int(s: *Scanner) -> i64 ! LexErr {
+    if s.pos >= s.src.len {
+        return err(LexErr.UnexpectedEof)
+    }
+    let neg = s.eat('-')
+    // A negative number may reach one further than a positive one.
+    let limit: u64 = if neg { 0x8000000000000000 } else { 0x7FFFFFFFFFFFFFFF }
+    var base: u64 = 10
+    if s.eat_str("0x") || s.eat_str("0X") { base = 16 }
+    let n = try s.digits(base, limit)
+    if !neg { return ok(n as i64) }
+    return ok(0 -% (n as i64))
+}
+
+/// The contents of the double-quoted string at the scanner, as a view of the source without
+/// the quotes; escapes are left as they are written.
+up fn Scanner.quoted(s: *Scanner) -> str ! LexErr {
+    if !s.eat('"') {
+        return err(LexErr.UnterminatedString)
+    }
+    let start = s.pos
+    loop s.pos < s.src.len {
+        let ch = s.src[s.pos]
+        let _ = s.next()
+        if ch == '\\' && s.pos < s.src.len {
+            let _ = s.next()
+            continue
+        }
+        if ch == '"' {
+            return ok(s.src[start..(s.pos - 1)])
+        }
+    }
+    return err(LexErr.UnterminatedString)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "lex" {
+    let src = "// header comment\nlet answer = 0x2A + -12_3\n\"hello world\""
+    var sc = Scanner.new(src)
+
+    assert(sc.skip_line_comment("//"))
+    assert(sc.pos().line == 2 && sc.pos().col == 1)
+
+    let kw = sc.ident()
+    assert(kw != null)
+    assert(str.eq(kw, "let"))
+    sc.skip_ws()
+
+    let id = sc.ident()
+    assert(id != null)
+    assert(str.eq(id, "answer"))
+    sc.skip_ws()
+    assert(sc.ident() == null && sc.peek() != null)
+    assert(sc.eat('='))
+    sc.skip_ws()
+
+    let hex_v = sc.int() catch { assert(false)
+    return }
+    assert(hex_v == 42)
+    sc.skip_ws()
+    assert(sc.eat('+'))
+    sc.skip_ws()
+
+    let neg_v = sc.int() catch { assert(false)
+    return }
+    assert(neg_v == -123)
+    sc.skip_ws()
+    assert(sc.pos().line == 3 && sc.pos().col == 1)
+
+    let lit = sc.quoted() catch { assert(false)
+    return }
+    assert(str.eq(lit, "hello world"))
+    assert(sc.eof() && sc.peek() == null && sc.next() == null)
+
+    // Unterminated string returns LexErr.UnterminatedString
+    var bad = Scanner.new("\"unterminated")
+    var got_err = false
+    let _ = bad.quoted() catch |e| {
+        if e == LexErr.UnterminatedString { got_err = true }
+        ""
+    }
+    assert(got_err)
+
+    outln("lex_ok")
+    assert(same_text(printed(), "lex_ok\n"))
+}
+
+// The error `x` holds; stops the test when there is none, as when a read that should fail succeeds.
+test fn failed(x: ?LexErr) -> LexErr {
+    if x == null { panic("it succeeded where an error was expected") }
+    return x
+}
+
+// Reads an integer from `text` into `out`; gives the error it ended with, or null.
+test fn read_error(text: str, out: *i64) -> ?LexErr {
+    var s = Scanner.new(text)
+    out.* = s.int() catch |e| { return e }
+    return null
+}
+
+test "bug228 lex refuses numbers an i64 cannot hold" {
+    var v: i64 = 0
+    assert(read_error("9223372036854775807", &v) == null && v == 9223372036854775807)
+    assert(read_error("-9223372036854775808", &v) == null && v == -9223372036854775807 - 1)
+    assert(failed(read_error("9223372036854775808", &v)) == LexErr.OutOfRange)
+    assert(failed(read_error("-9223372036854775809", &v)) == LexErr.OutOfRange)
+    assert(failed(read_error("99999999999999999999", &v)) == LexErr.OutOfRange)
+    assert(read_error("0x7FFF_FFFF_FFFF_FFFF", &v) == null && v == 9223372036854775807)
+    assert(failed(read_error("0x1FFFFFFFFFFFFFFFF", &v)) == LexErr.OutOfRange)
+    assert(read_error("-0x8000000000000000", &v) == null && v == -9223372036854775807 - 1)
+    assert(read_error("12ab", &v) == null && v == 12)
+    assert(failed(read_error("-", &v)) != LexErr.OutOfRange)
+    outln("ok")
+    assert(same_text(printed(), "ok\n"))
+}
+
+test "lex" {
+    let src = "// header comment\nlet answer = 0x2A + -12_3\n\"hello world\""
+    var sc = Scanner.new(src)
+
+    assert(sc.skip_line_comment("//"))
+    assert(sc.pos().line == 2 && sc.pos().col == 1)
+
+    let kw = sc.ident()
+    assert(kw != null)
+    assert(str.eq(kw, "let"))
+    sc.skip_ws()
+
+    let id = sc.ident()
+    assert(id != null)
+    assert(str.eq(id, "answer"))
+    sc.skip_ws()
+    assert(sc.ident() == null && sc.peek() != null)
+    assert(sc.eat('='))
+    sc.skip_ws()
+
+    let hex_v = sc.int() catch { assert(false)
+    return }
+    assert(hex_v == 42)
+    sc.skip_ws()
+    assert(sc.eat('+'))
+    sc.skip_ws()
+
+    let neg_v = sc.int() catch { assert(false)
+    return }
+    assert(neg_v == -123)
+    sc.skip_ws()
+    assert(sc.pos().line == 3 && sc.pos().col == 1)
+
+    let lit = sc.quoted() catch { assert(false)
+    return }
+    assert(str.eq(lit, "hello world"))
+    assert(sc.eof() && sc.peek() == null && sc.next() == null)
+
+    // Unterminated string returns LexErr.UnterminatedString
+    var bad = Scanner.new("\"unterminated")
+    var got_err = false
+    let _ = bad.quoted() catch |e| {
+        if e == LexErr.UnterminatedString { got_err = true }
+        ""
+    }
+    assert(got_err)
+
+    outln("lex_ok")
+    assert(same_text(printed(), "lex_ok\n"))
+}

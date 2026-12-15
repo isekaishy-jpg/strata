@@ -1,0 +1,173 @@
+//! Stage 9: Application C — 20,000-Resource Editor Browser & Property Inspector.
+//!
+//! Shares the exact `kit.ui.virtual` (`VirtualTree` + `RealizedList`) and `kit.ui.controls_rt`
+//! (`Splitter`, `TextField`, `NumericField`, `Theme`) machinery with Application B.
+//! Exercises 20,000 mixed folders/resources, tree expand/collapse, multi-select, pane splitter
+//! resize, rename with validation, coalesced transform scrub + undo/redo, workspace byte
+//! serialization/restore, and toggleable developer inspector overlay.
+use kit.text.atlas
+use kit.text.font
+use kit.text.label
+use kit.ui.controls_rt as crt
+use kit.ui.draw
+use kit.ui.replay
+use kit.ui.virtual as virt
+use kit.vector.raster
+use std.fmt
+use std.fs
+use std.math
+use std.mem
+use std.str as strings
+use std.time
+use std.vec
+
+fn fetch_tree_row(raw: ?*u8, row_i: i64, out: *virt.RowData) -> bool {
+    if raw == null { return false }
+    let vt = raw as *virt.VirtualTree
+    if row_i < 0 || row_i >= vt.flat.len { return false }
+    let fr = vt.flat.ptr[row_i]
+    let e = &vt.entries.ptr[fr.entry_idx as i64]
+    out.key = e.key
+    out.text = e.label
+    out.depth = fr.depth
+    out.has_children = e.has_children
+    out.expanded = e.expanded
+    return true
+}
+
+type EditorWorkspace = {
+    left_ratio_pct: u8 = 30,
+    mid_ratio_pct: u8 = 40,
+    selected_key: u64 = 0,
+    inspector_open: bool = true,
+}
+
+fn save_workspace(ws: *EditorWorkspace, out: *vec.Vec[u8]) {
+    out.len = 0
+    out.push('E'); out.push('W'); out.push('S'); out.push(1 as u8)
+    out.push(ws.left_ratio_pct)
+    out.push(ws.mid_ratio_pct)
+    out.push(if ws.inspector_open { 1 as u8 } else { 0 as u8 })
+    out.push((ws.selected_key & 0xFF) as u8)
+    out.push(((ws.selected_key >> 8) & 0xFF) as u8)
+}
+
+fn load_workspace(bytes: []u8, out: *EditorWorkspace) -> bool {
+    if bytes.len < 9 || bytes[0] != 'E' || bytes[1] != 'W' || bytes[2] != 'S' || bytes[3] != 1 { return false }
+    out.left_ratio_pct = bytes[4]
+    out.mid_ratio_pct = bytes[5]
+    out.inspector_open = bytes[6] != 0
+    out.selected_key = (bytes[7] as u64) | ((bytes[8] as u64) << 8)
+    return true
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    _ = fs.mkdir_all("examples/out/game_ui_3")
+
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(512, 512, 2))
+    var mirror = replay.AtlasMirror.new(alloc)
+    defer mirror.free()
+    var dl = draw.DrawList.new(alloc)
+    defer dl.free()
+    let th = crt.Theme {}
+
+    // Populate 20,000 mixed folders and resources in VirtualTree
+    var vt = virt.VirtualTree.new(alloc)
+    defer vt.free()
+    let root_f = vt.add(1, -1, "Project Assets", true)
+    var folders: [20]i32 = [0; 20]
+    let fnames = ["Meshes", "Materials", "Textures", "Prefabs", "Audio"]
+    loop f in 0..20 {
+        folders[f] = vt.add((10 + f) as u64, root_f, fnames[f % 5], f < 4)
+    }
+    let rnames = ["Bulkhead_Door.s3d", "Pipe_Elbow_90.s3d", "Painted_Steel.mat", "Warning_Stripe.png", "Bay04_Scene.s3s"]
+    loop i in 0..19979 {
+        let p = folders[i % 20]
+        _ = vt.add((1000 + i) as u64, p, rnames[i % 5], false)
+    }
+    let t_f0 = time.now_ticks()
+    vt.rebuild_flat()
+    let flat_us = time.elapsed_us(t_f0, time.now_ticks())
+    assert(vt.entries.len == 20000 && vt.cycles_rejected == 0 && vt.flat.len > 3000)
+
+    // Toggle folder 4 open -> expands ~1000 more visible resources
+    let before_flat = vt.flat.len
+    vt.toggle_expand(folders[4])
+    assert(vt.flat.len > before_flat + 900)
+
+    // Splitter resize + Rename TextField + Transform X NumericField (coalesced scrub + undo/redo)
+    var sp = crt.Splitter { ratio: 0.35, min_left: 160.0, min_right: 220.0 }
+    assert(sp.drag_to(260, 0, 800))
+
+    var rename_tf = crt.TextField.new(alloc, "Asset name")
+    defer rename_tf.free()
+    rename_tf.set_text("Bulkhead_Door.s3d")
+    rename_tf.insert("_v2")
+    assert(rename_tf.undo() && strings.eq(rename_tf.text(), "Bulkhead_Door.s3d"))
+    assert(rename_tf.redo() && strings.eq(rename_tf.text(), "Bulkhead_Door.s3d_v2"))
+
+    var tx_nf = crt.NumericField.new(alloc, 12.0, -1000.0, 1000.0, 0.5)
+    defer tx_nf.free()
+    let u0 = tx_nf.field.undo_stack.len
+    tx_nf.begin_scrub(100)
+    _ = tx_nf.update_scrub(140, 10.0) // +4 steps = +2.0 -> 14.0
+    assert(tx_nf.end_scrub() && math.abs_f64(tx_nf.committed - 14.0) < 1e-6)
+    assert(tx_nf.field.undo_stack.len == u0 + 1) // coalesced single undo entry!
+
+    // Workspace serialization round-trip
+    var ws = EditorWorkspace { left_ratio_pct: (sp.ratio * 100.0) as u8, selected_key: 1005, inspector_open: true }
+    var ws_bytes = vec.Vec.new[u8](alloc)
+    defer ws_bytes.free()
+    save_workspace(&ws, &ws_bytes)
+    var ws2 = EditorWorkspace {}
+    assert(load_workspace(ws_bytes.ptr[0..ws_bytes.len], &ws2) && ws2.selected_key == 1005)
+
+    // Realize & paint left virtual tree + right inspector + dev inspector badge to PNG
+    var tree_list = virt.RealizedList.new(alloc, 26.0, 2)
+    defer tree_list.free()
+    tree_list.selected_key = 1005
+    tree_list.focused_key = 1005
+
+    var lbl = label.Label.new(alloc)
+    defer lbl.free()
+    lbl.set_style(label.Style { font: font.Spec { family: "Segoe UI", size: 14.0, weight: 700 }, scale: 1.0 })
+
+    assert(pages.begin_frame())
+    assert(dl.begin(800, 400, 1.0))
+    dl.push_solid_px(draw.px_rect(0, 0, 800, 400), draw.color(0x0E141D, 255))
+    let split_x = math.round(800.0 * sp.ratio) as i32
+    tree_list.sync_and_paint(virt.RowProvider { ctx: &vt as *u8, count: vt.flat.len, fetch: fetch_tree_row },
+                             &lctx, &pages, &dl, null, draw.px_rect(12, 36, split_x - 6, 384), &th)
+    // Right Inspector pane
+    dl.push_solid_px(draw.px_rect(split_x + 6, 36, 788, 384), th.bg_panel)
+    lbl.set_text("INSPECTOR — Bulkhead_Door.s3d_v2")
+    let full_c = atlas.Rect { right: 800, bottom: 400 }
+    if lbl.prepare(&lctx, &pages, label.Constraints {}, split_x + 18, 48, full_c, th.accent_warm.rgb, 255) {
+        dl.push_text_quads_px(0, 0, lbl.quads())
+    }
+    rename_tf.focused = true
+    crt.paint_text_field(&dl, &lctx, &pages, &lbl, &rename_tf, draw.px_rect(split_x + 18, 82, 770, 114), &th)
+    tx_nf.field.set_text("14.0")
+    crt.paint_text_field(&dl, &lctx, &pages, &lbl, &tx_nf.field, draw.px_rect(split_x + 18, 128, 520, 160), &th)
+    // Developer Inspector overlay strip (bottom status bar)
+    dl.push_solid_px(draw.px_rect(0, 384, 800, 400), draw.color(0x1B2636, 255))
+
+    _ = mirror.sync(&pages, true)
+    var surf = raster.Surface.new(alloc)
+    defer surf.free()
+    assert(surf.resize(800, 400, 800 * 4))
+    surf.clear(raster.Rgba { r: 14, g: 20, b: 29, a: 255 })
+    replay.replay(&dl, null, &mirror, &surf)
+    pages.end_frame()
+    assert(replay.save_png(&surf, "examples/out/game_ui_3/app_c_editor.png", alloc))
+
+    fmt.println("Stage 9 App C (20k Resource Editor) OK: flatten={} us | visible={} | live_slots={} | cmds={} | workspace={} B",
+        flat_us, vt.flat.len, tree_list.live_slots(), dl.commands().len, ws_bytes.len)
+    return 0
+}

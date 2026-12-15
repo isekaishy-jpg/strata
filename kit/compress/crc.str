@@ -1,0 +1,256 @@
+//! CRC checksums.
+//! Cyclic redundancy checks of any width from 8 to 64 bits, in the parameter model the CRC
+//! catalogues use: a width, a polynomial, an initial value, whether input bytes and the
+//! result are bit-reflected, and a value the result is XORed with. `Crc.new` builds the
+//! 256-entry table a byte at a time needs; the common parameterisations below are constants,
+//! so their tables are worked out when compiling. Results are `u64`, holding `width` bits.
+//!
+//!     let sum = crc.CRC32.checksum(data)          // one call
+//!     var c = crc.CRC32.start()                   // or in pieces
+//!     c = crc.CRC32.update(c, part1)
+//!     c = crc.CRC32.update(c, part2)
+//!     let same = crc.CRC32.finish(c)
+
+up type CrcErr =
+    // The width must be from 8 to 64 bits.
+    | BadWidth
+
+up type Crc = {
+    width: i64,
+    poly: u64,
+    init: u64,
+    refin: bool,
+    refout: bool,
+    xorout: u64,
+    // For a byte value, what it does to the register: indexed by the byte the register's
+    // top (or, reflected, bottom) 8 bits combine with.
+    table: [256]u64,
+}
+
+// The low `width` bits set.
+fn crc_mask(width: i64) -> u64 {
+    if width == 64 {
+        return 0xFFFFFFFFFFFFFFFF
+    }
+    return ((1 as u64) << width) - 1
+}
+
+// `v` with its low `width` bits in the opposite order.
+fn crc_reflect(v: u64, width: i64) -> u64 {
+    var out: u64 = 0
+    var x = v
+    loop i in 0..width {
+        out = (out << 1) | (x & 1)
+        x = x >> 1
+    }
+    return out
+}
+
+// A CRC of `width` bits with polynomial `poly` (its top bit left out, as catalogues write
+// it), starting from `init`, reflecting input bytes if `refin` and the result if `refout`,
+// and XORing the result with `xorout`.
+up fn Crc.new(width: i64, poly: u64, init: u64, refin: bool, refout: bool, xorout: u64) -> Crc ! CrcErr {
+    if width < 8 || width > 64 {
+        return err(CrcErr.BadWidth)
+    }
+    let mask = crc_mask(width)
+    var c = Crc {
+        width: width,
+        poly: poly & mask,
+        init: init & mask,
+        refin: refin,
+        refout: refout,
+        xorout: xorout & mask,
+        table: [0; 256],
+    }
+    if refin {
+        // Bits arrive lowest first, so the register shifts right through a reflected
+        // polynomial.
+        let rpoly = crc_reflect(c.poly, width)
+        loop b in 0..256 {
+            var r = b as u64
+            loop k in 0..8 {
+                if (r & 1) != 0 {
+                    r = (r >> 1) ^ rpoly
+                } else {
+                    r = r >> 1
+                }
+            }
+            c.table[b] = r
+        }
+    } else {
+        let top = (1 as u64) << (width - 1)
+        loop b in 0..256 {
+            var r = (b as u64) << (width - 8)
+            loop k in 0..8 {
+                if (r & top) != 0 {
+                    r = ((r << 1) ^ c.poly) & mask
+                } else {
+                    r = (r << 1) & mask
+                }
+            }
+            c.table[b] = r
+        }
+    }
+    return ok(c)
+}
+
+// The register before any data.
+up fn Crc.start(self: *Crc) -> u64 {
+    if self.refin {
+        return crc_reflect(self.init, self.width)
+    }
+    return self.init
+}
+
+// The register after `data`.
+up fn Crc.update(self: *Crc, reg: u64, data: []u8) -> u64 {
+    var r = reg
+    if self.refin {
+        loop byte in data {
+            r = self.table[((r ^ (byte as u64)) & 0xFF) as i64] ^ (r >> 8)
+        }
+        return r
+    }
+    let mask = crc_mask(self.width)
+    let shift = self.width - 8
+    loop byte in data {
+        let i = ((r >> shift) ^ (byte as u64)) & 0xFF
+        r = (self.table[i as i64] ^ (r << 8)) & mask
+    }
+    return r
+}
+
+// The checksum of everything given to `update`.
+up fn Crc.finish(self: *Crc, reg: u64) -> u64 {
+    var r = reg
+    // The register holds the result reflected exactly when input was.
+    if self.refin != self.refout {
+        r = crc_reflect(r, self.width)
+    }
+    return (r ^ self.xorout) & crc_mask(self.width)
+}
+
+// The checksum of `data`.
+up fn Crc.checksum(self: *Crc, data: []u8) -> u64 {
+    return self.finish(self.update(self.start(), data))
+}
+
+// A constant CRC: its parameters are known to be valid.
+fn crc_known(width: i64, poly: u64, init: u64, refin: bool, refout: bool, xorout: u64) -> Crc {
+    let c = Crc.new(width, poly, init, refin, refout, xorout) catch {
+        return Crc { width: 0, poly: 0, init: 0, refin: false, refout: false, xorout: 0, table: [0; 256] }
+    }
+    return c
+}
+
+// The common parameterisations, named as the CRC catalogues name them. Each table is worked
+// out when compiling.
+up let CRC8: Crc = crc_known(8, 0x07, 0, false, false, 0)
+up let CRC8_MAXIM: Crc = crc_known(8, 0x31, 0, true, true, 0)
+up let CRC16_ARC: Crc = crc_known(16, 0x8005, 0, true, true, 0)
+up let CRC16_CCITT_FALSE: Crc = crc_known(16, 0x1021, 0xFFFF, false, false, 0)
+up let CRC16_XMODEM: Crc = crc_known(16, 0x1021, 0, false, false, 0)
+up let CRC16_KERMIT: Crc = crc_known(16, 0x1021, 0, true, true, 0)
+up let CRC16_MODBUS: Crc = crc_known(16, 0x8005, 0xFFFF, true, true, 0)
+up let CRC32: Crc = crc_known(32, 0x04C11DB7, 0xFFFFFFFF, true, true, 0xFFFFFFFF)
+up let CRC32C: Crc = crc_known(32, 0x1EDC6F41, 0xFFFFFFFF, true, true, 0xFFFFFFFF)
+up let CRC32_BZIP2: Crc = crc_known(32, 0x04C11DB7, 0xFFFFFFFF, false, false, 0xFFFFFFFF)
+up let CRC32_MPEG2: Crc = crc_known(32, 0x04C11DB7, 0xFFFFFFFF, false, false, 0)
+up let CRC64_XZ: Crc = crc_known(64, 0x42F0E1EBA9EA3693, 0xFFFFFFFFFFFFFFFF, true, true, 0xFFFFFFFFFFFFFFFF)
+up let CRC64_ECMA182: Crc = crc_known(64, 0x42F0E1EBA9EA3693, 0, false, false, 0)
+up let CRC64_GO_ISO: Crc = crc_known(64, 0x1B, 0xFFFFFFFFFFFFFFFF, true, true, 0xFFFFFFFFFFFFFFFF)
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn reflect_bits(v: u64, n: i64) -> u64 {
+    var acc: u64 = 0
+    loop i in 0..n { acc = (acc << 1) | ((v >> i) & 1) }
+    return acc
+}
+
+// A CRC a bit at a time, as the parameter model defines it: what the table-driven `Crc` is
+// checked against.
+test fn reference_crc(width: i64, poly: u64, init: u64, refin: bool, refout: bool, xorout: u64, data: []u8) -> u64 {
+    let mask: u64 = if width == 64 { 0xFFFF_FFFF_FFFF_FFFF } else { ((1 as u64) << width) - 1 }
+    let top: u64 = (1 as u64) << (width - 1)
+    var reg = init & mask
+    loop b in data {
+        var byte = b as u64
+        if refin { byte = reflect_bits(byte, 8) }
+        var i: i64 = 7
+        loop i >= 0 {
+            let bit = (byte >> i) & 1
+            let msb = (reg & top) != 0
+            reg = (reg << 1) & mask
+            if msb != (bit == 1) { reg ^= poly & mask }
+            i -= 1
+        }
+    }
+    if refout { reg = reflect_bits(reg, width) }
+    return (reg ^ xorout) & mask
+}
+
+// A catalogued CRC: its preset, its parameters as the catalogue gives them, and the check value,
+// its CRC of "123456789".
+test type Catalogued = { c: *Crc, width: i64, poly: u64, init: u64, refin: bool, refout: bool, xorout: u64, check: u64 }
+
+test fn catalogued(c: *Crc, width: i64, poly: u64, init: u64, refin: bool, refout: bool, xorout: u64, check: u64) -> Catalogued {
+    return Catalogued { c: c, width: width, poly: poly, init: init, refin: refin, refout: refout, xorout: xorout, check: check }
+}
+
+test "every preset matches the catalogue and a bitwise reference, whole and in pieces" {
+    let all: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    var crcs: [14]Catalogued = [
+        catalogued(&CRC8, 8, 0x07, 0, false, false, 0, 0xF4),
+        catalogued(&CRC8_MAXIM, 8, 0x31, 0, true, true, 0, 0xA1),
+        catalogued(&CRC16_ARC, 16, 0x8005, 0, true, true, 0, 0xBB3D),
+        catalogued(&CRC16_CCITT_FALSE, 16, 0x1021, 0xFFFF, false, false, 0, 0x29B1),
+        catalogued(&CRC16_XMODEM, 16, 0x1021, 0, false, false, 0, 0x31C3),
+        catalogued(&CRC16_KERMIT, 16, 0x1021, 0, true, true, 0, 0x2189),
+        catalogued(&CRC16_MODBUS, 16, 0x8005, 0xFFFF, true, true, 0, 0x4B37),
+        catalogued(&CRC32, 32, 0x04C11DB7, 0xFFFFFFFF, true, true, 0xFFFFFFFF, 0xCBF43926),
+        catalogued(&CRC32C, 32, 0x1EDC6F41, 0xFFFFFFFF, true, true, 0xFFFFFFFF, 0xE3069283),
+        catalogued(&CRC32_BZIP2, 32, 0x04C11DB7, 0xFFFFFFFF, false, false, 0xFFFFFFFF, 0xFC891918),
+        catalogued(&CRC32_MPEG2, 32, 0x04C11DB7, 0xFFFFFFFF, false, false, 0, 0x0376E6E7),
+        catalogued(&CRC64_XZ, 64, 0x42F0E1EBA9EA3693, all, true, true, all, 0x995DC9BBDF1939FA),
+        catalogued(&CRC64_ECMA182, 64, 0x42F0E1EBA9EA3693, 0, false, false, 0, 0x6C40DF5F0B497347),
+        catalogued(&CRC64_GO_ISO, 64, 0x1B, all, true, true, all, 0xB90956C775A41001),
+    ]
+    var lens: [6]i64 = [0, 1, 7, 64, 255, 1000]
+    var buf: [1000]u8 = [0; 1000]
+    var seed: u64 = 0x2545F4914F6CDD1D
+    loop len in lens[0..6] {
+        loop i in 0..len {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            buf[i] = (seed & 0xFF) as u8
+        }
+        let data = buf[0..len]
+        loop k in crcs[0..14] {
+            let check = reference_crc(k.width, k.poly, k.init, k.refin, k.refout, k.xorout, "123456789")
+            assert(check == k.check)
+            assert(k.c.checksum("123456789") == k.check)
+            let want = reference_crc(k.width, k.poly, k.init, k.refin, k.refout, k.xorout, data)
+            assert(k.c.checksum(data) == want)
+            let a = len / 3
+            var r = k.c.start()
+            r = k.c.update(r, data[0..a])
+            r = k.c.update(r, data[a..2 * a])
+            r = k.c.update(r, data[2 * a..len])
+            assert(k.c.finish(r) == want)
+        }
+    }
+}
+
+test "a width a crc cannot have is refused" {
+    var refused = false
+    let _ = Crc.new(4, 0x3, 0, false, false, 0) catch |e| {
+        refused = match e { CrcErr.BadWidth => true }
+        CRC8
+    }
+    assert(refused)
+}

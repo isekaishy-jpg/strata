@@ -1,0 +1,174 @@
+//! Stage 8: Application B — Two-Pane 10,000-Item Inventory & Storage Transfer Workflow.
+//!
+//! Uses real pooled virtualization (`kit.ui.virtual.RealizedList`) for 10,000 backpack records,
+//! live filtering, drag-and-drop with rejected drop & accepted transfer, split-stack validation,
+//! quantity conservation checks, and real replayed PNG snapshots under `examples/out/game_ui_3/`.
+use kit.text.atlas
+use kit.text.label
+use kit.ui.controls_rt as crt
+use kit.ui.draw
+use kit.ui.input
+use kit.ui.replay
+use kit.ui.virtual as virt
+use kit.ui.widgets
+use kit.vector.raster
+use std.fmt
+use std.fs
+use std.mem
+use std.vec
+
+type InvItem = {
+    key: u64,
+    name: str,
+    qty: i32,
+    category: i32, // 0=Tools, 1=Parts, 2=Consumables
+    locked: bool = false,
+}
+
+type InvModel = {
+    items: vec.Vec[InvItem],
+    filtered: vec.Vec[i64],
+}
+
+fn fetch_inv_row(raw: ?*u8, row_i: i64, out: *virt.RowData) -> bool {
+    if raw == null { return false }
+    let m = raw as *InvModel
+    if row_i < 0 || row_i >= m.filtered.len { return false }
+    let it = &m.items.ptr[m.filtered.ptr[row_i]]
+    out.key = it.key
+    out.text = it.name
+    out.disabled = it.locked
+    return true
+}
+
+fn rebuild_filter(m: *InvModel, cat_filter: i32) {
+    m.filtered.len = 0
+    loop i in 0..m.items.len {
+        if cat_filter < 0 || m.items.ptr[i].category == cat_filter {
+            m.filtered.push(i)
+        }
+    }
+}
+
+fn total_qty(a: *InvModel, b: *InvModel) -> i64 {
+    var sum: i64 = 0
+    loop i in 0..a.items.len { sum += a.items.ptr[i].qty as i64 }
+    loop i in 0..b.items.len { sum += b.items.ptr[i].qty as i64 }
+    return sum
+}
+
+fn render_inv_png(
+    bp_list: *virt.RealizedList,
+    bp_prov: virt.RowProvider,
+    st_list: *virt.RealizedList,
+    st_prov: virt.RowProvider,
+    lctx: *label.Context,
+    pages: *atlas.Atlas,
+    mirror: *replay.AtlasMirror,
+    dl: *draw.DrawList,
+    th: *crt.Theme,
+    path: str,
+    alloc: mem.Allocator,
+) {
+    assert(pages.begin_frame())
+    assert(dl.begin(720, 360, 1.0))
+    dl.push_solid_px(draw.px_rect(0, 0, 720, 360), draw.color(0x0E141D, 255))
+    // Left pane: 10,000-item backpack; Right pane: Storage locker
+    bp_list.sync_and_paint(bp_prov, lctx, pages, dl, null, draw.px_rect(16, 40, 350, 340), th)
+    st_list.sync_and_paint(st_prov, lctx, pages, dl, null, draw.px_rect(370, 40, 704, 340), th)
+    _ = mirror.sync(pages, true)
+    var surf = raster.Surface.new(alloc)
+    defer surf.free()
+    assert(surf.resize(720, 360, 720 * 4))
+    surf.clear(raster.Rgba { r: 14, g: 20, b: 29, a: 255 })
+    replay.replay(dl, null, mirror, &surf)
+    pages.end_frame()
+    assert(replay.save_png(&surf, path, alloc))
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    _ = fs.mkdir_all("examples/out/game_ui_3")
+
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(512, 512, 2))
+    var mirror = replay.AtlasMirror.new(alloc)
+    defer mirror.free()
+    var dl = draw.DrawList.new(alloc)
+    defer dl.free()
+    let th = crt.Theme {}
+
+    // Populate 10,000 deterministic backpack records + 8 storage records
+    var backpack = InvModel { items: vec.Vec.new[InvItem](alloc), filtered: vec.Vec.new[i64](alloc) }
+    var storage = InvModel { items: vec.Vec.new[InvItem](alloc), filtered: vec.Vec.new[i64](alloc) }
+    defer { backpack.items.free(); backpack.filtered.free(); storage.items.free(); storage.filtered.free() }
+
+    let names = ["Plasma Torch", "Coolant Cell", "Med Gel", "Torque Wrench", "Relay Fuse", "O2 Canister"]
+    loop i in 0..10000 {
+        backpack.items.push(InvItem {
+            key: (i + 1) as u64,
+            name: names[i % 6],
+            qty: 1 + (i % 5) as i32,
+            category: (i % 3) as i32,
+            locked: (i % 50) == 0,
+        })
+    }
+    loop i in 0..8 {
+        storage.items.push(InvItem { key: (20000 + i) as u64, name: "Bulkhead Plate", qty: 4, category: 1 })
+    }
+    rebuild_filter(&backpack, -1)
+    rebuild_filter(&storage, -1)
+    let qty_start = total_qty(&backpack, &storage)
+
+    var bp_list = virt.RealizedList.new(alloc, 28.0, 2)
+    var st_list = virt.RealizedList.new(alloc, 28.0, 2)
+    defer bp_list.free(); defer st_list.free()
+
+    // 1. Jump deep into 10,000-item list (row 7,500) & render "before" PNG
+    bp_list.vlist.scroll_into_view(7500)
+    bp_list.selected_key = 7502
+    bp_list.focused_key = 7502
+    render_inv_png(&bp_list, virt.RowProvider { ctx: &backpack as *u8, count: backpack.filtered.len, fetch: fetch_inv_row },
+                   &st_list, virt.RowProvider { ctx: &storage as *u8, count: storage.filtered.len, fetch: fetch_inv_row },
+                   &lctx, &pages, &mirror, &dl, &th, "examples/out/game_ui_3/app_b_inventory_before.png", alloc)
+    assert(bp_list.live_slots() <= 16)
+
+    // 2. Filter to Parts (category 1), attempt drag of locked item -> Rejected, then transfer unlocked item -> Accepted!
+    rebuild_filter(&backpack, 1)
+    var dd = widgets.DragDropState {}
+    dd.begin(1 as input.WidgetId, 1, 50, 50) // key 1 is locked -> rejected!
+    assert(dd.finish(2 as input.WidgetId, false) == widgets.DropOutcome.Rejected)
+
+    // Split-stack numeric validation: reject invalid amount 999, accept valid amount 2
+    var split_nf = crt.NumericField.new(alloc, 1.0, 1.0, 4.0, 1.0)
+    defer split_nf.free()
+    split_nf.field.set_text("999")
+    assert(!split_nf.commit())
+    split_nf.field.set_text("2")
+    assert(split_nf.commit())
+
+    // Execute host transfer of 2 units from backpack item 1 (unlocked, qty>=2) to storage
+    let src_idx = backpack.filtered.ptr[1]
+    assert(!backpack.items.ptr[src_idx].locked && backpack.items.ptr[src_idx].qty >= 2)
+    dd.begin(1 as input.WidgetId, backpack.items.ptr[src_idx].key, 50, 80)
+    assert(dd.finish(2 as input.WidgetId, true) == widgets.DropOutcome.Accepted)
+    backpack.items.ptr[src_idx].qty -= 2
+    storage.items.push(InvItem { key: 99999, name: backpack.items.ptr[src_idx].name, qty: 2, category: 1 })
+    rebuild_filter(&storage, -1)
+    st_list.selected_key = 99999
+
+    // Conservation of total item quantities across transfer!
+    assert(total_qty(&backpack, &storage) == qty_start)
+
+    render_inv_png(&bp_list, virt.RowProvider { ctx: &backpack as *u8, count: backpack.filtered.len, fetch: fetch_inv_row },
+                   &st_list, virt.RowProvider { ctx: &storage as *u8, count: storage.filtered.len, fetch: fetch_inv_row },
+                   &lctx, &pages, &mirror, &dl, &th, "examples/out/game_ui_3/app_b_inventory_after.png", alloc)
+
+    fmt.println("Stage 8 App B (10k Inventory) OK: live_slots={}, recycles={}, filtered={}, qty_conserved={}",
+        bp_list.live_slots(), bp_list.recycles_total, backpack.filtered.len, qty_start)
+    return 0
+}

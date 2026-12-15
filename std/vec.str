@@ -1,0 +1,211 @@
+//! Generic dynamic array Vec[T], in memory from the allocator it is made with.
+
+use std.atomic
+use std.mem
+test use std.testing
+
+/// A growing array of `T`. It takes its allocator once, in `Vec.new`, and makes every
+/// allocation and free through it for the rest of its life. Making one
+/// allocates nothing; the first `push` does. Growing, shrinking or freeing it ends every view
+/// of it (slices, pointers to items); `--debug` builds count those changes, and stop the
+/// program when two threads use one Vec at once.
+up type Vec[T] = {
+    // The items. An empty Vec with no memory (`cap` 0) points at the address its element's
+    // alignment gives, which is never null and never read.
+    ptr: *T,
+    len: i64,
+    cap: i64,
+    alloc: mem.Allocator,
+    // `--debug` builds only: the changes that ended views, and whether a method is running.
+    changes: u32 = 0,
+    busy: u32 = 0,
+}
+
+// A Vec used from two threads at once stops the program. Called only in
+// `--debug` builds, under `if debug_build()`, so other builds pay nothing.
+fn enter[T](v: *Vec[T]) {
+    if atomic.exchange(&v.busy, 1 as u32, atomic.Order.Acquire) != 0 {
+        panic("a Vec was used from two threads at once")
+    }
+}
+
+fn leave[T](v: *Vec[T]) {
+    atomic.store(&v.busy, 0 as u32, atomic.Order.Release)
+}
+
+// A change that ends the Vec's views.
+fn changed[T](v: *Vec[T]) {
+    v.changes +%= 1
+}
+
+/// An empty Vec that will allocate from `alloc`, which must outlive it.
+up fn Vec.new[T](alloc: mem.Allocator) -> Vec[T] {
+    return Vec[T] { ptr: alignof(T) as *T, len: 0, cap: 0, alloc: alloc }
+}
+
+// Room for at least `min_cap` items: false, with the Vec unchanged, when the memory cannot be
+// had or the size cannot be written.
+fn vec_grow[T](v: *Vec[T], min_cap: i64) -> bool {
+    var new_cap = v.cap * 2
+    if new_cap < 8 {
+        new_cap = 8
+    }
+    if new_cap < min_cap {
+        new_cap = min_cap
+    }
+    let elem = sizeof(T)
+    if elem > 0 && new_cap > 0x7FFFFFFFFFFFFFFF / elem {
+        return false
+    }
+    let bytes = (new_cap * elem) as u64
+    let align = alignof(T) as u64
+    let old_bytes = (v.cap * elem) as u64
+    if v.cap > 0 && v.alloc.resize(v.ptr as *u8, old_bytes, bytes, align) {
+        v.cap = new_cap
+        return true
+    }
+    let p = v.alloc.alloc(bytes, align)
+    if p == null {
+        return false
+    }
+    if v.cap > 0 {
+        mem.move_bytes(p, v.ptr as *u8, v.len * elem)
+        v.alloc.free(v.ptr as *u8, old_bytes, align)
+    }
+    v.ptr = p as *T
+    v.cap = new_cap
+    if debug_build() { changed[T](v) }
+    return true
+}
+
+/// Room for at least `more` items past those it holds; `try_reserve` is the form that reports
+/// running out. Stops the program if the memory cannot be had. May move the items, ending every
+/// view.
+up fn Vec.reserve[T](v: *Vec[T], more: i64) {
+    if more <= v.cap - v.len {
+        return
+    }
+    if v.len > 0x7FFFFFFFFFFFFFFF - more {
+        panic("out of memory: a Vec could not grow")
+    }
+    if debug_build() { enter[T](v) }
+    if !vec_grow[T](v, v.len + more) {
+        panic("out of memory: a Vec could not grow")
+    }
+    if debug_build() { leave[T](v) }
+}
+
+/// Room for `more` items past those it holds, or `AllocError.OutOfMemory` with the Vec
+/// unchanged: for code that must cope with running out. May move the items, ending every view.
+up fn Vec.try_reserve[T](v: *Vec[T], more: i64) -> void ! mem.AllocError {
+    if more < 0 || v.len > 0x7FFFFFFFFFFFFFFF - more {
+        return err(mem.AllocError.OutOfMemory)
+    }
+    if v.cap >= v.len + more {
+        return ok()
+    }
+    if debug_build() { enter[T](v) }
+    let grew = vec_grow[T](v, v.len + more)
+    if debug_build() { leave[T](v) }
+    if !grew {
+        return err(mem.AllocError.OutOfMemory)
+    }
+    return ok()
+}
+
+// `push` when the Vec is full, or in a `--debug` build: kept out of line so that the usual
+// push stays small enough to be inlined.
+fn vec_push_slow[T](v: *Vec[T], item: T) {
+    if debug_build() { enter[T](v) }
+    if v.len >= v.cap && !vec_grow[T](v, v.len + 1) {
+        panic("out of memory: a Vec could not grow")
+    }
+    v.ptr[v.len] = item
+    v.len += 1
+    if debug_build() { changed[T](v) }
+    if debug_build() { leave[T](v) }
+}
+
+/// Add `item` at the end, growing (and moving the items, ending every view) when full.
+up fn Vec.push[T](v: *Vec[T], item: T) {
+    if v.len >= v.cap || debug_build() {
+        vec_push_slow[T](v, item)
+        return
+    }
+    v.ptr[v.len] = item
+    v.len += 1
+}
+
+fn vec_pop_checked[T](v: *Vec[T]) -> ?T {
+    if v.len == 0 {
+        return null
+    }
+    enter[T](v)
+    v.len -= 1
+    changed[T](v)
+    leave[T](v)
+    return v.ptr[v.len]
+}
+
+/// Take the last item off, or null when the Vec is empty. Ends views of it.
+up fn Vec.pop[T](v: *Vec[T]) -> ?T {
+    if debug_build() {
+        return vec_pop_checked[T](v)
+    }
+    if v.len == 0 {
+        return null
+    }
+    v.len -= 1
+    return v.ptr[v.len]
+}
+
+/// The items, as a view: it ends when the Vec grows, shrinks or is freed.
+up fn Vec.slice[T](v: *Vec[T]) -> []T {
+    return v.ptr[0..v.len]
+}
+
+/// Remove every item and keep the memory, for the next ones.
+/// Ends views of it.
+up fn Vec.clear[T](v: *Vec[T]) {
+    if debug_build() { enter[T](v) }
+    v.len = 0
+    if debug_build() { changed[T](v) }
+    if debug_build() { leave[T](v) }
+}
+
+/// Give the memory back to the allocator. The Vec is empty after, and may be used again.
+up fn Vec.free[T](v: *Vec[T]) {
+    if debug_build() { enter[T](v) }
+    if v.cap > 0 {
+        v.alloc.free(v.ptr as *u8, (v.cap * sizeof(T)) as u64, alignof(T) as u64)
+        v.ptr = alignof(T) as *T
+        v.cap = 0
+    }
+    v.len = 0
+    if debug_build() { changed[T](v) }
+    if debug_build() { leave[T](v) }
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "a vec counts changes and stops a second thread only in --debug" expects panic("a Vec was used from two threads at once") {
+    var v = Vec.new[i64](&testing.alloc)
+    defer v.free()
+    v.push(1)
+    v.push(2)
+    if !debug_build() {
+        // A release build counts nothing and checks nothing: the push goes ahead. It then stops
+        // as the `--debug` build does, so that the test says the same in both.
+        assert(v.changes == 0)
+        v.busy = 1
+        v.push(3)
+        assert(v.len == 3)
+        panic("a Vec was used from two threads at once")
+    }
+    assert(v.changes > 0)
+    // As if another thread were inside one of its methods.
+    v.busy = 1
+    v.push(3)
+}

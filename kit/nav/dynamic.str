@@ -1,0 +1,525 @@
+//! Milestone 07 — Dynamic navigation world: temporary axis-aligned & yaw-rotated blockers,
+//! cost volumes, cheap O(1) link toggles, atomic tile+border rebuilds with rollback on failure,
+//! generational corridor validation, and tile unload/reload.
+//!
+//! Pure Strata, preserves source geometry so blocker removal restores original topology.
+//!
+//! Geometry lives in keyed groups (`set_group` / `remove_group`); the scene given to `build`
+//! is group 0. Changing a group marks every tile its old or new bounds reach dirty, and
+//! `commit_dirty` rebuilds only those tiles, each from the triangles that reach it (see
+//! `nr.tile_raster_rect`), creating tiles that did not exist before. A commit's cost follows
+//! the dirty tiles, not the size of the world.
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use kit.nav.plan as np
+use kit.math.linalg as la
+use std.math
+use std.hash
+use std.mem
+use std.sort
+use std.vec
+
+up type DynamicBlocker = {
+    id: u32 = 0,
+    active: bool = false,
+    lo: la.Vec3 = la.Vec3 {},
+    hi: la.Vec3 = la.Vec3 {},
+    yaw: f64 = 0.0,
+}
+
+up type DynamicCostVol = {
+    id: u32 = 0,
+    active: bool = false,
+    lo: la.Vec3 = la.Vec3 {},
+    hi: la.Vec3 = la.Vec3 {},
+    yaw: f64 = 0.0,
+    area: nt.AreaId = nt.AreaId.HighCost,
+}
+
+type TileCoord = { tx: i32 = 0, tz: i32 = 0 }
+
+up type UpdateStats = {
+    status: nt.NavStatus = nt.NavStatus.Ok,
+    dirty_tiles: i64 = 0,
+    rebuilt_tiles: i64 = 0,
+}
+
+/// A keyed set of source triangles and area volumes, copied and owned by the `NavWorld`.
+up type GeomGroup = {
+    key: u64 = 0,
+    tris: vec.Vec[nr.Tri],
+    areas: vec.Vec[nr.AreaVolume],
+    lo: la.Vec3 = la.Vec3 {},
+    hi: la.Vec3 = la.Vec3 {},
+    has_bounds: bool = false,
+}
+
+fn GeomGroup.destroy(g: *GeomGroup) {
+    g.tris.free()
+    g.areas.free()
+}
+
+fn group_from_scene(alloc: mem.Allocator, key: u64, scene: *nr.InputScene) -> GeomGroup {
+    var g = GeomGroup {
+        key: key,
+        tris: vec.Vec.new[nr.Tri](alloc),
+        areas: vec.Vec.new[nr.AreaVolume](alloc),
+        lo: scene.bounds_min,
+        hi: scene.bounds_max,
+        has_bounds: scene.has_bounds,
+    }
+    g.tris.reserve(scene.tris.len)
+    loop i in 0..scene.tris.len { g.tris.push(scene.tris.ptr[i]) }
+    loop i in 0..scene.areas.len {
+        let a = scene.areas.ptr[i]
+        g.areas.push(a)
+        // Area volumes also change the tiles they cover
+        if !g.has_bounds { g.lo = a.min; g.hi = a.max; g.has_bounds = true }
+        g.lo = la.vec3(math.min_f64(g.lo.x, a.min.x), math.min_f64(g.lo.y, a.min.y), math.min_f64(g.lo.z, a.min.z))
+        g.hi = la.vec3(math.max_f64(g.hi.x, a.max.x), math.max_f64(g.hi.y, a.max.y), math.max_f64(g.hi.z, a.max.z))
+    }
+    return g
+}
+
+up type NavWorld = {
+    alloc: mem.Allocator,
+    groups: vec.Vec[GeomGroup],
+    mesh: nm.NavMesh,
+    blockers: vec.Vec[DynamicBlocker],
+    cost_vols: vec.Vec[DynamicCostVol],
+    dirty: vec.Vec[TileCoord],
+    next_id: u32 = 1,
+}
+
+up fn NavWorld.build(alloc: mem.Allocator, scene: *nr.InputScene, cfg: nt.BuildConfig) -> NavWorld ! nt.NavStatus {
+    var mesh = nm.build_navmesh(alloc, scene, cfg) catch |e| { return err(e) }
+    var groups = vec.Vec.new[GeomGroup](alloc)
+    groups.push(group_from_scene(alloc, 0, scene))
+    return ok(NavWorld {
+        alloc: alloc,
+        groups: groups,
+        mesh: mesh,
+        blockers: vec.Vec.new[DynamicBlocker](alloc),
+        cost_vols: vec.Vec.new[DynamicCostVol](alloc),
+        dirty: vec.Vec.new[TileCoord](alloc),
+        next_id: 1,
+    })
+}
+
+up fn NavWorld.destroy(w: *NavWorld) {
+    loop i in 0..w.groups.len { w.groups.ptr[i].destroy() }
+    w.groups.free()
+    w.mesh.destroy()
+    w.blockers.free()
+    w.cost_vols.free()
+    w.dirty.free()
+}
+
+// Tiles that do not exist yet are queued too; `commit_dirty` creates them if any geometry
+// reaches them.
+fn mark_dirty_tile(w: *NavWorld, tx: i32, tz: i32) {
+    loop i in 0..w.dirty.len {
+        if w.dirty.ptr[i].tx == tx && w.dirty.ptr[i].tz == tz { return }
+    }
+    w.dirty.push(TileCoord { tx: tx, tz: tz })
+}
+
+fn mark_dirty_box(w: *NavWorld, lo: la.Vec3, hi: la.Vec3, yaw: f64) {
+    // Conservative rotated XZ AABB expanded by tile border margin
+    let cx = (lo.x + hi.x) * 0.5
+    let cz = (lo.z + hi.z) * 0.5
+    let hx = math.abs_f64(hi.x - lo.x) * 0.5
+    let hz = math.abs_f64(hi.z - lo.z) * 0.5
+    let c = math.abs_f64(math.cos(yaw))
+    let s = math.abs_f64(math.sin(yaw))
+    let pad = (w.mesh.cfg.border_cells as f64) * w.mesh.cfg.cell_size + 0.1
+    let ex = hx * c + hz * s + pad
+    let ez = hx * s + hz * c + pad
+    let tx0 = nt.world_to_tile(cx - ex, w.mesh.cfg)
+    let tx1 = nt.world_to_tile(cx + ex, w.mesh.cfg)
+    let tz0 = nt.world_to_tile(cz - ez, w.mesh.cfg)
+    let tz1 = nt.world_to_tile(cz + ez, w.mesh.cfg)
+    var tz = tz0
+    loop tz <= tz1 {
+        var tx = tx0
+        loop tx <= tx1 {
+            mark_dirty_tile(w, tx, tz)
+            tx += 1
+        }
+        tz += 1
+    }
+}
+
+up fn NavWorld.add_blocker(w: *NavWorld, lo: la.Vec3, hi: la.Vec3, yaw: f64) -> u32 {
+    let id = w.next_id; w.next_id += 1
+    w.blockers.push(DynamicBlocker { id: id, active: true, lo: lo, hi: hi, yaw: yaw })
+    mark_dirty_box(w, lo, hi, yaw)
+    return id
+}
+
+up fn NavWorld.move_blocker(w: *NavWorld, id: u32, lo: la.Vec3, hi: la.Vec3, yaw: f64) -> bool {
+    loop i in 0..w.blockers.len {
+        if w.blockers.ptr[i].id == id && w.blockers.ptr[i].active {
+            mark_dirty_box(w, w.blockers.ptr[i].lo, w.blockers.ptr[i].hi, w.blockers.ptr[i].yaw)
+            w.blockers.ptr[i].lo = lo
+            w.blockers.ptr[i].hi = hi
+            w.blockers.ptr[i].yaw = yaw
+            mark_dirty_box(w, lo, hi, yaw)
+            return true
+        }
+    }
+    return false
+}
+
+up fn NavWorld.remove_blocker(w: *NavWorld, id: u32) -> bool {
+    loop i in 0..w.blockers.len {
+        if w.blockers.ptr[i].id == id && w.blockers.ptr[i].active {
+            mark_dirty_box(w, w.blockers.ptr[i].lo, w.blockers.ptr[i].hi, w.blockers.ptr[i].yaw)
+            w.blockers.ptr[i].active = false
+            return true
+        }
+    }
+    return false
+}
+
+up fn NavWorld.add_cost_volume(w: *NavWorld, lo: la.Vec3, hi: la.Vec3, yaw: f64, area: nt.AreaId) -> u32 {
+    let id = w.next_id; w.next_id += 1
+    w.cost_vols.push(DynamicCostVol { id: id, active: true, lo: lo, hi: hi, yaw: yaw, area: area })
+    mark_dirty_box(w, lo, hi, yaw)
+    return id
+}
+
+up fn NavWorld.remove_cost_volume(w: *NavWorld, id: u32) -> bool {
+    loop i in 0..w.cost_vols.len {
+        if w.cost_vols.ptr[i].id == id && w.cost_vols.ptr[i].active {
+            mark_dirty_box(w, w.cost_vols.ptr[i].lo, w.cost_vols.ptr[i].hi, w.cost_vols.ptr[i].yaw)
+            w.cost_vols.ptr[i].active = false
+            return true
+        }
+    }
+    return false
+}
+
+fn find_group(w: *NavWorld, key: u64) -> i64 {
+    loop i in 0..w.groups.len { if w.groups.ptr[i].key == key { return i } }
+    return -1
+}
+
+type TriKey = { h: u64 = 0, idx: i64 = 0 }
+
+fn cmp_trikey(a: TriKey, b: TriKey) -> i64 {
+    if a.h < b.h { return -1 }
+    if a.h > b.h { return 1 }
+    return if a.idx < b.idx { -1 } else if a.idx > b.idx { 1 } else { 0 }
+}
+
+fn tri_hash(t: *nr.Tri) -> u64 {
+    var words = [0 as u64; 10]
+    let pts = [t.a, t.b, t.c]
+    loop k in 0..3 {
+        words[k * 3] = math.f64_to_bits(pts[k].x)
+        words[k * 3 + 1] = math.f64_to_bits(pts[k].y)
+        words[k * 3 + 2] = math.f64_to_bits(pts[k].z)
+    }
+    words[9] = (t.area as u64) | (if t.two_sided { 256 as u64 } else { 0 as u64 })
+    return hash.xxhash64_raw((&words[0]) as *u8, 80, 0)
+}
+
+fn same_tri(a: *nr.Tri, b: *nr.Tri) -> bool {
+    return a.a.x == b.a.x && a.a.y == b.a.y && a.a.z == b.a.z &&
+           a.b.x == b.b.x && a.b.y == b.b.y && a.b.z == b.b.z &&
+           a.c.x == b.c.x && a.c.y == b.c.y && a.c.z == b.c.z &&
+           a.area == b.area && a.two_sided == b.two_sided
+}
+
+fn grow_xz(lo: *la.Vec3, hi: *la.Vec3, has: *bool, t: *nr.Tri) {
+    let pts = [t.a, t.b, t.c]
+    loop k in 0..3 {
+        let p = pts[k]
+        if !has.* { lo.* = p; hi.* = p; has.* = true }
+        lo.* = la.vec3(math.min_f64(lo.x, p.x), math.min_f64(lo.y, p.y), math.min_f64(lo.z, p.z))
+        hi.* = la.vec3(math.max_f64(hi.x, p.x), math.max_f64(hi.y, p.y), math.max_f64(hi.z, p.z))
+    }
+}
+
+fn same_areas(a: *GeomGroup, b: *GeomGroup) -> bool {
+    if a.areas.len != b.areas.len { return false }
+    loop i in 0..a.areas.len {
+        let x = a.areas.ptr[i]; let y = b.areas.ptr[i]
+        if x.min.x != y.min.x || x.min.y != y.min.y || x.min.z != y.min.z || x.max.x != y.max.x ||
+           x.max.y != y.max.y || x.max.z != y.max.z || x.yaw != y.yaw || x.area != y.area { return false }
+    }
+    return true
+}
+
+// Marks dirty only around triangles present in exactly one of `old` and `next`. Exact because a
+// tile's field depends on the SET of triangles reaching it: span merging (`nr.insert_span`) is
+// an order-independent interval union with symmetric tie rules.
+fn mark_dirty_diff(w: *NavWorld, old: *GeomGroup, next: *GeomGroup) {
+    if !same_areas(old, next) {
+        if old.has_bounds { mark_dirty_box(w, old.lo, old.hi, 0.0) }
+        if next.has_bounds { mark_dirty_box(w, next.lo, next.hi, 0.0) }
+        return
+    }
+    var ka = vec.Vec.new[TriKey](w.alloc); defer ka.free()
+    var kb = vec.Vec.new[TriKey](w.alloc); defer kb.free()
+    ka.reserve(old.tris.len)
+    kb.reserve(next.tris.len)
+    loop i in 0..old.tris.len { ka.push(TriKey { h: tri_hash(&old.tris.ptr[i]), idx: i }) }
+    loop i in 0..next.tris.len { kb.push(TriKey { h: tri_hash(&next.tris.ptr[i]), idx: i }) }
+    sort.quicksort[TriKey](ka.ptr[0..ka.len], cmp_trikey)
+    sort.quicksort[TriKey](kb.ptr[0..kb.len], cmp_trikey)
+    var lo = la.Vec3 {}; var hi = la.Vec3 {}; var has = false
+    var i: i64 = 0
+    var j: i64 = 0
+    loop i < ka.len || j < kb.len {
+        if j >= kb.len || (i < ka.len && ka.ptr[i].h < kb.ptr[j].h) {
+            grow_xz(&lo, &hi, &has, &old.tris.ptr[ka.ptr[i].idx]); i += 1; continue
+        }
+        if i >= ka.len || kb.ptr[j].h < ka.ptr[i].h {
+            grow_xz(&lo, &hi, &has, &next.tris.ptr[kb.ptr[j].idx]); j += 1; continue
+        }
+        // Equal hashes: consume the whole run on both sides, matching by exact data
+        let h = ka.ptr[i].h
+        var i1 = i
+        loop i1 < ka.len && ka.ptr[i1].h == h { i1 += 1 }
+        var j1 = j
+        loop j1 < kb.len && kb.ptr[j1].h == h { j1 += 1 }
+        loop a in i..i1 {
+            var found = false
+            loop b in j..j1 { if same_tri(&old.tris.ptr[ka.ptr[a].idx], &next.tris.ptr[kb.ptr[b].idx]) { found = true; break } }
+            if !found { grow_xz(&lo, &hi, &has, &old.tris.ptr[ka.ptr[a].idx]) }
+        }
+        loop b in j..j1 {
+            var found = false
+            loop a in i..i1 { if same_tri(&old.tris.ptr[ka.ptr[a].idx], &next.tris.ptr[kb.ptr[b].idx]) { found = true; break } }
+            if !found { grow_xz(&lo, &hi, &has, &next.tris.ptr[kb.ptr[b].idx]) }
+        }
+        i = i1
+        j = j1
+    }
+    if has { mark_dirty_box(w, lo, hi, 0.0) }
+}
+
+/// Replaces geometry group `key` (or adds it) with a copy of `scene`'s triangles and area
+/// volumes. Marks dirty only the tiles near triangles that were added or removed (all tiles
+/// either version reaches, if its area volumes changed). `commit_dirty` applies
+/// it. Returns `InvalidInput` when the new geometry would need more than `max_tiles` tiles.
+up fn NavWorld.set_group(w: *NavWorld, key: u64, scene: *nr.InputScene) -> nt.NavStatus {
+    var g = group_from_scene(w.alloc, key, scene)
+    if g.has_bounds {
+        let cfg = w.mesh.cfg
+        let span_x = (nt.world_to_tile(g.hi.x, cfg) - nt.world_to_tile(g.lo.x, cfg) + 3) as i64
+        let span_z = (nt.world_to_tile(g.hi.z, cfg) - nt.world_to_tile(g.lo.z, cfg) + 3) as i64
+        if span_x * span_z > cfg.max_tiles as i64 { g.destroy(); return nt.NavStatus.InvalidInput }
+    }
+    let gi = find_group(w, key)
+    if gi >= 0 {
+        let old = &w.groups.ptr[gi]
+        mark_dirty_diff(w, old, &g)
+        old.destroy()
+        w.groups.ptr[gi] = g
+    } else {
+        if g.has_bounds { mark_dirty_box(w, g.lo, g.hi, 0.0) }
+        w.groups.push(g)
+    }
+    return nt.NavStatus.Ok
+}
+
+/// Removes geometry group `key` and marks the tiles it reached dirty. False if absent.
+up fn NavWorld.remove_group(w: *NavWorld, key: u64) -> bool {
+    let gi = find_group(w, key)
+    if gi < 0 { return false }
+    let old = &w.groups.ptr[gi]
+    if old.has_bounds { mark_dirty_box(w, old.lo, old.hi, 0.0) }
+    old.destroy()
+    let last = w.groups.len - 1
+    // keep insertion order: rasterization order must not depend on removals elsewhere
+    loop i in gi..last { w.groups.ptr[i] = w.groups.ptr[i + 1] }
+    w.groups.len = last
+    return true
+}
+
+/// Number of geometry groups (the scene given to `build` is group 0).
+up fn NavWorld.group_count(w: *NavWorld) -> i64 {
+    return w.groups.len
+}
+
+// Fills `sc` with the triangles of every group that reach tile (tx, tz), in group order, then
+// all area volumes, active blockers and active cost volumes (in the order the whole-world
+// scene used), so the tile builds exactly as it would from the full scene.
+fn compose_tile_scene(w: *NavWorld, sc: *nr.InputScene, tx: i32, tz: i32) {
+    sc.tris.len = 0
+    sc.areas.len = 0
+    let (x0, x1, z0, z1) = nr.tile_raster_rect(w.mesh.cfg, tx, tz)
+    loop gi in 0..w.groups.len {
+        let g = &w.groups.ptr[gi]
+        if !g.has_bounds || g.hi.x < x0 || g.lo.x > x1 || g.hi.z < z0 || g.lo.z > z1 { continue }
+        loop i in 0..g.tris.len {
+            let t = &g.tris.ptr[i]
+            if nr.tri_overlaps_xz(t, x0, x1, z0, z1) { sc.tris.push(t.*) }
+        }
+    }
+    loop gi in 0..w.groups.len {
+        let g = &w.groups.ptr[gi]
+        loop i in 0..g.areas.len { sc.areas.push(g.areas.ptr[i]) }
+    }
+    loop i in 0..w.blockers.len {
+        let b = w.blockers.ptr[i]
+        if b.active { _ = sc.add_rotated_box(b.lo, b.hi, b.yaw, nt.AreaId.Blocked) }
+    }
+    loop i in 0..w.cost_vols.len {
+        let c = w.cost_vols.ptr[i]
+        if c.active { _ = sc.add_area_volume(c.lo, c.hi, c.yaw, c.area) }
+    }
+}
+
+/// Cheap O(1) link state toggle (no tile rasterization, zero heap allocations).
+up fn NavWorld.set_link_enabled(w: *NavWorld, link_idx: i64, enabled: bool) -> bool {
+    if link_idx < 0 || link_idx >= w.mesh.links.len { return false }
+    if w.mesh.links.ptr[link_idx].enabled != enabled {
+        w.mesh.links.ptr[link_idx].enabled = enabled
+        w.mesh.links.ptr[link_idx].ref_id.gen += 1
+        if w.mesh.links.ptr[link_idx].ref_id.gen == 0 { w.mesh.links.ptr[link_idx].ref_id.gen = 1 }
+        w.mesh.version += 1
+    }
+    return true
+}
+
+/// Unloads tile `(tx, tz)`, incrementing its generation so all stale handles fail cleanly.
+up fn NavWorld.unload_tile(w: *NavWorld, tx: i32, tz: i32) -> bool {
+    let ti = w.mesh.find_tile(tx, tz)
+    if ti < 0 { return false }
+    w.mesh.tiles.ptr[ti].destroy()
+    w.mesh.tiles.ptr[ti].gen += 1
+    if w.mesh.tiles.ptr[ti].gen == 0 { w.mesh.tiles.ptr[ti].gen = 1 }
+    w.mesh.version += 1
+    w.mesh.stitch_around(tx, tz)
+    return true
+}
+
+/// Rebinds all `NavLink` endpoints to live polygons after tile rebuilds.
+up fn NavWorld.rebind_links(w: *NavWorld) {
+    let flt = nt.QueryFilter.default_for(w.mesh.cfg.profile)
+    loop i in 0..w.mesh.links.len {
+        let lk = &w.mesh.links.ptr[i]
+        let ns = nq.find_nearest(&w.mesh, lk.start_pos, lk.start_tol + 0.5, 1.0, flt)
+        let ne = nq.find_nearest(&w.mesh, lk.end_pos, lk.end_tol + 0.5, 1.0, flt)
+        lk.start_poly = if ns.status == nt.NavStatus.Ok { ns.poly } else { nt.INVALID_POLY }
+        lk.end_poly = if ne.status == nt.NavStatus.Ok { ne.poly } else { nt.INVALID_POLY }
+    }
+}
+
+/// Atomically rebuilds all dirty tiles using `build_cfg`, each from only the geometry that
+/// reaches it, and creates dirty tiles that do not exist yet when geometry reaches them.
+///
+/// Transactional: if ANY tile fails (e.g. limit exceeded), every candidate tile is discarded,
+/// the previously published mesh stays live and valid (no generation changes), and the dirty
+/// tiles stay queued. Group and blocker changes are therefore pending, never lost: the next
+/// `commit_dirty` retries them, whether or not the same geometry is submitted again, and more
+/// changes may pile up meanwhile. Only a successful commit clears the dirty tiles.
+up fn NavWorld.commit_dirty_with_cfg(w: *NavWorld, build_cfg: nt.BuildConfig) -> UpdateStats {
+    let n_dirty = w.dirty.len
+    if n_dirty == 0 { return UpdateStats { status: nt.NavStatus.Ok } }
+
+    var sc = nr.InputScene.new(w.alloc)
+    defer sc.destroy()
+
+    // Build ALL candidate replacement tiles first (atomic staging)
+    var staged = vec.Vec.new[nm.NavTile](w.alloc)
+    var staged_slots = vec.Vec.new[i64](w.alloc)
+    defer staged_slots.free()
+    var new_tiles: i64 = 0
+
+    loop di in 0..n_dirty {
+        let tc = w.dirty.ptr[di]
+        var slot: i64 = -1
+        loop i in 0..w.mesh.tiles.len {
+            if w.mesh.tiles.ptr[i].tx == tc.tx && w.mesh.tiles.ptr[i].tz == tc.tz { slot = i; break }
+        }
+        compose_tile_scene(w, &sc, tc.tx, tc.tz)
+        var next_gen: u16 = 1
+        if slot < 0 {
+            // A new tile only when geometry reaches it
+            if sc.tris.len == 0 { continue }
+            if w.mesh.tiles.len + new_tiles >= build_cfg.max_tiles as i64 {
+                loop k in 0..staged.len { staged.ptr[k].destroy() }
+                staged.free()
+                return UpdateStats { status: nt.NavStatus.LimitExceeded, dirty_tiles: n_dirty, rebuilt_tiles: 0 }
+            }
+            slot = w.mesh.tiles.len + new_tiles
+            new_tiles += 1
+        } else {
+            next_gen = w.mesh.tiles.ptr[slot].gen + 1
+            if next_gen == 0 { next_gen = 1 }
+        }
+
+        var field = nr.build_tile_field(w.alloc, &sc, build_cfg, tc.tx, tc.tz) catch |e| {
+            loop k in 0..staged.len { staged.ptr[k].destroy() }
+            staged.free()
+            return UpdateStats { status: e, dirty_tiles: n_dirty, rebuilt_tiles: 0 }
+        }
+        let cand = nm.build_tile_from_field(w.alloc, &field, slot as u32, next_gen) catch |e| {
+            field.destroy()
+            loop k in 0..staged.len { staged.ptr[k].destroy() }
+            staged.free()
+            return UpdateStats { status: e, dirty_tiles: n_dirty, rebuilt_tiles: 0 }
+        }
+        field.destroy()
+        staged.push(cand)
+        staged_slots.push(slot)
+    }
+
+    // Atomic publish: swap or append all staged tiles, restitch seams, bump version, rebind links
+    let rebuilt = staged.len
+    loop k in 0..rebuilt {
+        let slot = staged_slots.ptr[k]
+        if slot < w.mesh.tiles.len {
+            w.mesh.tiles.ptr[slot].destroy()
+            w.mesh.tiles.ptr[slot] = staged.ptr[k]
+        }
+    }
+    // New tiles were given consecutive slots in staging order
+    loop k in 0..rebuilt {
+        if staged_slots.ptr[k] >= w.mesh.tiles.len { w.mesh.tiles.push(staged.ptr[k]) }
+    }
+    staged.free()
+    w.mesh.version += 1
+
+    loop di in 0..n_dirty {
+        w.mesh.stitch_around(w.dirty.ptr[di].tx, w.dirty.ptr[di].tz)
+    }
+    w.rebind_links()
+    w.dirty.len = 0
+    return UpdateStats { status: nt.NavStatus.Ok, dirty_tiles: n_dirty, rebuilt_tiles: rebuilt }
+}
+
+up fn NavWorld.commit_dirty(w: *NavWorld) -> UpdateStats {
+    return w.commit_dirty_with_cfg(w.mesh.cfg)
+}
+
+/// Reloads a previously unloaded tile `(tx, tz)` cleanly from current scene + dynamic state.
+up fn NavWorld.reload_tile(w: *NavWorld, tx: i32, tz: i32) -> nt.NavStatus {
+    var slot: i64 = -1
+    loop i in 0..w.mesh.tiles.len {
+        if w.mesh.tiles.ptr[i].tx == tx && w.mesh.tiles.ptr[i].tz == tz { slot = i; break }
+    }
+    if slot < 0 { return nt.NavStatus.Outside }
+    w.dirty.push(TileCoord { tx: tx, tz: tz })
+    let st = w.commit_dirty_with_cfg(w.mesh.cfg)
+    return st.status
+}
+
+/// Validates every polygon generation and traversal link in a planned corridor against `mesh`.
+up fn validate_corridor(mesh: *nm.NavMesh, corridor: []np.PlanStep) -> bool {
+    loop i in 0..corridor.len {
+        if !mesh.is_ref_valid(corridor[i].poly) { return false }
+        let li = corridor[i].link_idx
+        if li >= 0 {
+            if li as i64 >= mesh.links.len || !mesh.links.ptr[li as i64].enabled { return false }
+        }
+    }
+    return true
+}

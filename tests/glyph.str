@@ -1,0 +1,160 @@
+use std.mem
+use kit.text.font
+use kit.text.glyph
+use kit.pixelbuffer.buffer
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.windows.Win32.Foundation as fnd
+use std.testing
+
+// The value of a `?T` the test expects to be there.
+fn some(v: ?i64) -> i64 {
+    assert(v != null)
+    return v
+}
+fn some32(v: ?i32) -> i32 {
+    assert(v != null)
+    return v
+}
+// Whether two `?T`s are both null or hold the same value.
+fn same(a: ?i64, b: ?i64) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+fn same32(a: ?i32, b: ?i32) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+
+
+test "mask clipping respects negative bearings, padded rows and exact RGB opacity" {
+    var samples: [8]u8 = [255, 128, 0, 99, 0, 255, 255, 99]
+    var mask = glyph.Mask { data: &samples[0], width: 3, height: 2, stride: 4, left: -1, top: 2 }
+    var data: [15]u32 = [0x0000FF; 15]
+    let pixels = buffer.Pixels { data: &data[0], width: 3, height: 3, stride: 5 }
+    let clip = fnd.RECT { left: 1, top: 0, right: 3, bottom: 2 }
+    assert(mask.draw(pixels, 1, 2, 0xFF0000, 255, clip))
+    assert(data[0] == 0x0000FF && data[1] == 0x80007F && data[2] == 0x0000FF)
+    assert(data[5] == 0x0000FF && data[6] == 0xFF0000 && data[7] == 0xFF0000)
+    let all = fnd.RECT { left: -5, top: -5, right: 20, bottom: 20 }
+    assert(mask.draw(pixels, 0, 1, 0x00FF00, 128, all))
+    assert(data[0] == 0x00807F && data[1] == 0x40803F)
+    assert(mask.draw(pixels, 1, 2, 0xFFFFFF, 0, all))
+    assert(mask.draw(pixels, -2147483647, -2147483647, 0xFFFFFF, 255, all))
+    assert(data[1] == 0x40803F && data[3] == 255 && data[4] == 255 && data[8] == 255 && data[9] == 255)
+    loop i in 10..15 { assert(data[i] == 255) }
+    assert(!mask.draw(buffer.Pixels {}, 0, 0, 0, 255, clip))
+}
+
+test "raster masks have normalized coverage, stable metrics and reusable positioned draws" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec { family: "Segoe UI", size: 39.0 }, 1.0))
+    let index = some32(f.glyph_index(dc, 65))
+    let old = gdi.GetCurrentObject(dc, gdi.OBJ_FONT as u32)
+    let a = f.rasterize_scalar(dc, 65)
+    assert(a != null && a.width > 0 && a.height > 0 && a.top > 0 && a.advance_x > 0)
+    assert(gdi.GetCurrentObject(dc, gdi.OBJ_FONT as u32) == old && a.stride >= a.width)
+    assert(f.rasterize(dc, index) == a && f.glyphs.hits == 1 && f.glyphs.misses == 1)
+    var gray = false
+    var solid = false
+    loop y in 0..a.height as i64 {
+        loop x in 0..a.stride as i64 {
+            let level = a.data_of()[y * a.stride as i64 + x]
+            if x >= a.width as i64 { assert(level == 0) }
+            if level == 255 { solid = true }
+            if level > 0 && level < 255 { gray = true }
+        }
+    }
+    assert(gray && solid)
+    var b = buffer.PixelBuffer.new(&testing.alloc)
+    defer b.free()
+    assert(b.resize(120, 60))
+    let clip = fnd.RECT { right: 120, bottom: 60 }
+    let items: [2]glyph.Placement = [
+        glyph.Placement { index: index, x: 4, baseline: 45 },
+        glyph.Placement { index: index, x: 64, baseline: 45 }]
+    assert(f.draw_glyphs(dc, b.pixels, items[0..2], 0xFFFFFF, 255, clip))
+    assert(f.glyphs.hits == 3 && f.glyphs.count == 1)
+    loop y in 0..60 {
+        loop x in 0..60 {
+            let col = x - 4 - a.left as i64
+            let row = y - 45 + a.top as i64
+            var expected: u32 = 0
+            if col >= 0 && col < a.width as i64 && row >= 0 && row < a.height as i64 {
+                expected = a.data_of()[row * a.stride as i64 + col] as u32 * 0x010101
+            }
+            assert(b.pixels.data_of()[y * 120 + x] == expected && b.pixels.data_of()[y * 120 + x + 60] == expected)
+        }
+    }
+    let space = f.rasterize_scalar(dc, 32)
+    assert(space != null && space.advance_x > 0)
+    b.pixels.clear(0xABCDEF)
+    assert(space.draw(b.pixels, 4, 45, 0, 255, clip))
+    loop i in 0..7200 { assert(b.pixels.data_of()[i] == 0xABCDEF) }
+}
+
+test "cache evicts least recently used masks and preserves working entries on failure" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec { family: "Consolas", size: 32.0 }, 1.0))
+    let a = f.rasterize_scalar(dc, 65)
+    let size_a = f.glyphs.bytes
+    assert(a != null && size_a > 0 && f.rasterize_scalar(dc, 66) != null)
+    assert(f.rasterize_scalar(dc, 65) == a)
+    assert(f.glyphs.set_budget(size_a) && f.glyphs.count == 1 && f.glyphs.bytes == size_a)
+    assert(f.rasterize_scalar(dc, 65) == a && f.glyphs.hits == 2)
+    assert(f.rasterize(dc, -1) == null && f.rasterize(dc, 65536) == null && f.rasterize(null, 42) == null)
+    assert(!f.glyphs.set_budget(-1) && f.glyphs.bytes == size_a)
+    assert(f.glyphs.set_budget(0) && f.glyphs.count == 0 && f.glyphs.bytes == 0)
+    assert(f.rasterize_scalar(dc, 65) == null && f.glyphs.set_budget(4096))
+    loop i in 33..127 { assert(f.rasterize_scalar(dc, i as u32) != null && f.glyphs.bytes <= 4096) }
+    assert(f.glyphs.count > 0 && f.glyphs.count < 94)
+    f.glyphs.clear()
+    assert(f.glyphs.bytes == 0 && f.glyphs.budget == 4096 && f.glyphs.hits == 0)
+}
+
+test "private fonts reject missing scalars and invalidate cached masks only on successful reload" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    let spec = font.Spec { family: "Strata Fixture TT", size: 30.0 }
+    assert(face.load_file(dc, "tests/fixtures/strata-fixture.ttf", spec, 1.0))
+    let a = face.rasterize_scalar(dc, 65)
+    assert(a != null && face.rasterize_scalar(dc, 67) == null && face.rasterize_scalar(dc, 0xD800) == null)
+    let height = a.height
+    assert(face.glyphs.set_budget(64000))
+    assert(!face.load_file(dc, "missing.ttf", spec, 1.0) && face.rasterize_scalar(dc, 65) == a)
+    assert(face.load_file(dc, "tests/fixtures/strata-fixture.ttf", spec, 2.0))
+    assert(face.glyphs.count == 0 && face.glyphs.bytes == 0 && face.glyphs.budget == 64000)
+    let larger = face.rasterize_scalar(dc, 65)
+    assert(larger != null && larger.height > height)
+    face.free()
+    assert(face.rasterize(dc, 1) == null && face.glyphs.count == 0)
+}
+
+test "colliding glyph keys evict independently and an oversized miss leaves existing masks intact" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec { family: "Segoe UI", size: 40.0 }, 1.0))
+    let id = some32(f.glyph_index(dc, 65))
+    assert(f.rasterize(dc, id) != null)
+    let first_bytes = f.glyphs.bytes
+    let second = f.rasterize(dc, id + 256)
+    assert(second != null && f.glyphs.count == 2)
+    let second_bytes = f.glyphs.bytes - first_bytes
+    assert(f.glyphs.set_budget(second_bytes) && f.glyphs.count == 1)
+    assert(f.rasterize(dc, id + 256) == second && f.glyphs.hits == 1)
+    f.glyphs.clear()
+    assert(f.glyphs.set_budget(4096))
+    let space = f.rasterize_scalar(dc, 32)
+    assert(space != null && f.glyphs.set_budget(f.glyphs.bytes))
+    assert(f.rasterize(dc, id) == null && f.glyphs.count == 1)
+    assert(f.rasterize_scalar(dc, 32) == space)
+}

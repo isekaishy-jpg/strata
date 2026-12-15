@@ -1,0 +1,281 @@
+//! Caller-memory CPU linear-blend skinning, pre-skin morph target deltas, weight validation,
+//! cofactor normal transformation, and exact / conservative deformed AABB bounds (Stage 5).
+//!
+//! Pure Strata, zero heap allocations in hot deformation, zero Win32/GPU/filesystem deps.
+use kit.anim.math as am
+use kit.math.linalg as la
+use std.math
+
+up type SkinVertex = {
+    pos: la.Vec3 = la.Vec3 {},
+    normal: la.Vec3 = la.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+    tangent: la.Vec3 = la.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+    tangent_sign: f64 = 1.0,
+    joints: [4]u16 = [0 as u16; 4],
+    weights: [4]f32 = [1.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32],
+}
+
+up type DeformedVertex = {
+    pos: la.Vec3 = la.Vec3 {},
+    normal: la.Vec3 = la.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+    tangent: la.Vec3 = la.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+    tangent_sign: f64 = 1.0,
+}
+
+up type MorphDelta = {
+    pos: la.Vec3 = la.Vec3 {},
+    normal: la.Vec3 = la.Vec3 {},
+    tangent: la.Vec3 = la.Vec3 {},
+}
+
+up type Aabb = {
+    min: la.Vec3 = la.Vec3 { x: 1e30, y: 1e30, z: 1e30 },
+    max: la.Vec3 = la.Vec3 { x: -1e30, y: -1e30, z: -1e30 },
+    valid: bool = false,
+}
+
+up fn Aabb.empty() -> Aabb {
+    return Aabb {
+        min: la.vec3(1e30, 1e30, 1e30),
+        max: la.vec3(-1e30, -1e30, -1e30),
+        valid: false,
+    }
+}
+
+up fn Aabb.expand(self: *Aabb, p: la.Vec3) {
+    if !self.valid {
+        self.min = p
+        self.max = p
+        self.valid = true
+        return
+    }
+    if p.x < self.min.x { self.min.x = p.x }
+    if p.y < self.min.y { self.min.y = p.y }
+    if p.z < self.min.z { self.min.z = p.z }
+    if p.x > self.max.x { self.max.x = p.x }
+    if p.y > self.max.y { self.max.y = p.y }
+    if p.z > self.max.z { self.max.z = p.z }
+}
+
+up fn Aabb.merge(self: *Aabb, other: Aabb) {
+    if !other.valid { return }
+    self.expand(other.min)
+    self.expand(other.max)
+}
+
+up fn Aabb.contains(self: Aabb, p: la.Vec3, eps: f64) -> bool {
+    if !self.valid { return false }
+    return p.x >= self.min.x - eps && p.x <= self.max.x + eps &&
+           p.y >= self.min.y - eps && p.y <= self.max.y + eps &&
+           p.z >= self.min.z - eps && p.z <= self.max.z + eps
+}
+
+/// Selects the top-4 positive finite influences from arbitrary `(joints_in, weights_in)`,
+/// normalizes their sum to 1.0, and writes them to `out_joints` / `out_weights`.
+/// Returns false if any input weight is nonfinite/negative or total weight <= 0.
+up fn normalize_weights_top4(
+    joints_in: []u16,
+    weights_in: []f32,
+    out_joints: *[4]u16,
+    out_weights: *[4]f32,
+) -> bool {
+    let n = if joints_in.len < weights_in.len { joints_in.len } else { weights_in.len }
+    if n == 0 { return false }
+    var top_j = [0 as u16; 4]
+    var top_w = [0.0; 4]
+
+    loop i in 0..n {
+        let w = weights_in[i] as f64
+        if !am.is_finite(w) || w < 0.0 { return false }
+        if w == 0.0 { continue }
+        // Insert into sorted descending top-4
+        if w > top_w[3] {
+            top_w[3] = w
+            top_j[3] = joints_in[i]
+            var k: i64 = 3
+            loop k > 0 && top_w[k] > top_w[k - 1] {
+                let tw = top_w[k - 1]; top_w[k - 1] = top_w[k]; top_w[k] = tw
+                let tj = top_j[k - 1]; top_j[k - 1] = top_j[k]; top_j[k] = tj
+                k -= 1
+            }
+        }
+    }
+
+    let sum = top_w[0] + top_w[1] + top_w[2] + top_w[3]
+    if sum <= 1e-12 || !am.is_finite(sum) { return false }
+    let inv = 1.0 / sum
+    loop k in 0..4 {
+        out_joints.*[k] = top_j[k]
+        out_weights.*[k] = (top_w[k] * inv) as f32
+    }
+    return true
+}
+
+/// Validates skin vertices against `skin_joint_count` (finite attributes, valid joint indices
+/// for active weights, non-negative weights summing within `1e-3` of 1.0).
+up fn validate_skin_vertices(verts: []SkinVertex, skin_joint_count: i64) -> bool {
+    loop i in 0..verts.len {
+        let v = verts[i]
+        if !am.is_finite_vec3(v.pos) || !am.is_finite_vec3(v.normal) || !am.is_finite_vec3(v.tangent) {
+            return false
+        }
+        var sum = 0.0
+        loop k in 0..4 {
+            let w = v.weights[k] as f64
+            if !am.is_finite(w) || w < 0.0 { return false }
+            if w > 0.0 {
+                if v.joints[k] as i64 >= skin_joint_count { return false }
+                sum += w
+            }
+        }
+        if math.abs_f64(sum - 1.0) > 1e-3 { return false }
+    }
+    return true
+}
+
+/// Deforms `src` into caller-owned `out` with zero heap allocations:
+/// 1. Applies `morph_weights` over `morph_deltas` (layout: `target * vert_count + vert_idx`) BEFORE skinning.
+/// 2. Computes Linear Blend Skinning matrix `M = sum(w_k * palette[j_k])`.
+/// 3. Transforms position by `M`, normal by signed cofactor (`mat4_transform_normal` — translation never leaks),
+///    and tangent by upper-left 3x3 orthogonalized against deformed normal.
+/// Returns the exact deformed `Aabb`.
+up fn deform_mesh(
+    src: []SkinVertex,
+    morph_deltas: []MorphDelta,
+    morph_weights: []f64,
+    palette: []la.Mat4,
+    out: []DeformedVertex,
+) -> Aabb {
+    let n = if src.len < out.len { src.len } else { out.len }
+    let target_count = if n > 0 && morph_deltas.len >= n {
+        let max_t = morph_deltas.len / n
+        if morph_weights.len < max_t { morph_weights.len } else { max_t }
+    } else {
+        0 as i64
+    }
+    let pal_len = palette.len
+    var bounds = Aabb.empty()
+
+    loop i in 0..n {
+        let sv = src[i]
+        var p = sv.pos
+        var nrm = sv.normal
+        var tan = sv.tangent
+
+        // 1. Pre-skin morph target deltas (source remains immutable)
+        loop t in 0..target_count {
+            let mw = morph_weights[t]
+            if math.abs_f64(mw) > 1e-12 {
+                let d = morph_deltas[t * n + i]
+                p = p.add(d.pos.scale(mw))
+                nrm = nrm.add(d.normal.scale(mw))
+                tan = tan.add(d.tangent.scale(mw))
+            }
+        }
+
+        // 2. Linear Blend Skinning matrix M = sum(w_k * palette[j_k])
+        var m = la.Mat4 { m: [0.0; 16] }
+        var total_w = 0.0
+        loop k in 0..4 {
+            let w = sv.weights[k] as f64
+            if w > 0.0 {
+                let j = sv.joints[k] as i64
+                if j >= 0 && j < pal_len {
+                    let pj = palette[j]
+                    loop c in 0..12 {
+                        m.m[c] += pj.m[c] * w
+                    }
+                    total_w += w
+                }
+            }
+        }
+        if total_w <= 1e-12 {
+            m = la.Mat4.identity()
+        } else {
+            m.m[15] = 1.0
+        }
+
+        // 3. Transform position, cofactor normal, and Gram-Schmidt tangent
+        let dp = la.vec3(
+            m.m[0] * p.x + m.m[1] * p.y + m.m[2] * p.z + m.m[3],
+            m.m[4] * p.x + m.m[5] * p.y + m.m[6] * p.z + m.m[7],
+            m.m[8] * p.x + m.m[9] * p.y + m.m[10] * p.z + m.m[11],
+        )
+        let dn = am.mat4_transform_normal(m, nrm)
+        let dt_raw = am.mat4_transform_dir(m, tan)
+        let dt_orth = dt_raw.sub(dn.scale(dn.dot(dt_raw)))
+        let dt = if dt_orth.length() > 1e-12 { dt_orth.normalize() } else { dt_raw.normalize() }
+
+        out[i] = DeformedVertex {
+            pos: dp,
+            normal: dn,
+            tangent: dt,
+            tangent_sign: sv.tangent_sign,
+        }
+        bounds.expand(dp)
+    }
+
+    return bounds
+}
+
+/// Computes a conservative culling AABB across `pose_count` sampled skin palettes
+/// (each of stride `palette_stride`) and worst-case morph target amplitudes `max_abs_morph`.
+/// Adds a small safety padding (`margin`) to enclose intermediate interpolated poses.
+up fn compute_conservative_bounds(
+    src: []SkinVertex,
+    morph_deltas: []MorphDelta,
+    max_abs_morph: []f64,
+    palettes: []la.Mat4,
+    palette_stride: i64,
+    pose_count: i64,
+    margin: f64,
+) -> Aabb {
+    var bounds = Aabb.empty()
+    let n = src.len
+    if n == 0 || pose_count <= 0 || palette_stride <= 0 { return bounds }
+    let target_count = if morph_deltas.len >= n {
+        let max_t = morph_deltas.len / n
+        if max_abs_morph.len < max_t { max_abs_morph.len } else { max_t }
+    } else {
+        0 as i64
+    }
+
+    loop i in 0..n {
+        let sv = src[i]
+        // Compute worst-case morph displacement radius for this vertex
+        var morph_pad = 0.0
+        loop t in 0..target_count {
+            let mw = math.abs_f64(max_abs_morph[t])
+            if mw > 0.0 {
+                morph_pad += morph_deltas[t * n + i].pos.length() * mw
+            }
+        }
+
+        loop s in 0..pose_count {
+            let base = s * palette_stride
+            if base + palette_stride > palettes.len { break }
+            var dp = la.vec3(0.0, 0.0, 0.0)
+            var max_scale = 0.0
+            loop k in 0..4 {
+                let w = sv.weights[k] as f64
+                if w > 0.0 {
+                    let j = sv.joints[k] as i64
+                    if j >= 0 && j < palette_stride {
+                        let m = palettes[base + j]
+                        let q = m.transform_point(sv.pos)
+                        dp = dp.add(q.scale(w))
+                        let sx = la.vec3(m.m[0], m.m[4], m.m[8]).length()
+                        let sy = la.vec3(m.m[1], m.m[5], m.m[9]).length()
+                        let sz = la.vec3(m.m[2], m.m[6], m.m[10]).length()
+                        let ms = math.max_f64(sx, math.max_f64(sy, sz))
+                        max_scale += ms * w
+                    }
+                }
+            }
+            let pad = morph_pad * max_scale + margin
+            bounds.expand(la.vec3(dp.x - pad, dp.y - pad, dp.z - pad))
+            bounds.expand(la.vec3(dp.x + pad, dp.y + pad, dp.z + pad))
+        }
+    }
+    return bounds
+}

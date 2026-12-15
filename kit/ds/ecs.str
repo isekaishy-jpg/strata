@@ -1,0 +1,169 @@
+//! Component storage for an entity-component system: a sparse set, with constant-time insert,
+//! lookup and removal and the components packed densely for iteration. `sparse[e]` is entity
+//! `e`'s place in `dense`, or -1 when it has no component.
+
+use std.vec
+use std.mem
+test use std.testing
+
+up type EcsErr =
+    | InvalidEntity
+
+up type SparseSet[T] = {
+    sparse: vec.Vec[i64],
+    entities: vec.Vec[i64],
+    dense: vec.Vec[T],
+}
+
+/// Create a new empty generic `SparseSet[T]`.
+up fn SparseSet.new[T](alloc: mem.Allocator) -> SparseSet[T] {
+    return SparseSet[T] {
+        sparse: vec.Vec.new[i64](alloc),
+        entities: vec.Vec.new[i64](alloc),
+        dense: vec.Vec.new[T](alloc),
+    }
+}
+
+/// Free all memory owned by the sparse set.
+up fn SparseSet.free[T](s: *SparseSet[T]) {
+    s.sparse.free()
+    s.entities.free()
+    s.dense.free()
+}
+
+/// Return the number of active components in the sparse set.
+up fn SparseSet.len[T](s: *SparseSet[T]) -> i64 {
+    return s.dense.len
+}
+
+/// Return `true` if `entity` currently has a component in `s`.
+up fn SparseSet.contains[T](s: *SparseSet[T], entity: i64) -> bool {
+    if entity < 0 || entity >= s.sparse.len {
+        return false
+    }
+    return s.sparse.ptr[entity] >= 0
+}
+
+/// Insert or update the component for `entity` in O(1).
+/// Returns `true` if newly inserted, `false` if updated in-place.
+up fn SparseSet.insert[T](s: *SparseSet[T], entity: i64, val: T) -> bool ! EcsErr {
+    if entity < 0 {
+        return err(EcsErr.InvalidEntity)
+    }
+    if s.sparse.len <= entity {
+        s.sparse.reserve(entity + 1 - s.sparse.len)
+        loop s.sparse.len <= entity { s.sparse.push(-1) }
+    }
+    let existing = s.sparse.ptr[entity]
+    if existing >= 0 {
+        s.dense.ptr[existing] = val
+        return ok(false)
+    }
+    let dense_idx = s.dense.len
+    s.sparse.ptr[entity] = dense_idx
+    s.entities.push(entity)
+    s.dense.push(val)
+    return ok(true)
+}
+
+/// A copy of `entity`'s component in O(1), or null when it has none.
+up fn SparseSet.get[T](s: *SparseSet[T], entity: i64) -> ?T {
+    if !s.contains(entity) {
+        return null
+    }
+    let d = s.sparse.ptr[entity]
+    return s.dense.ptr[d]
+}
+
+/// A pointer to `entity`'s component in O(1) for in-place updates, or null when it has none.
+up fn SparseSet.get_ptr[T](s: *SparseSet[T], entity: i64) -> ?*T {
+    if !s.contains(entity) {
+        return null
+    }
+    let d = s.sparse.ptr[entity]
+    return &s.dense.ptr[d]
+}
+
+/// Remove `entity`'s component in O(1) via swap-and-pop, returning the removed value (null
+/// when it had none).
+up fn SparseSet.remove[T](s: *SparseSet[T], entity: i64) -> ?T {
+    if !s.contains(entity) {
+        return null
+    }
+    let d = s.sparse.ptr[entity]
+    let removed = s.dense.ptr[d]
+    let last_idx = s.dense.len - 1
+    if d != last_idx {
+        let last_entity = s.entities.ptr[last_idx]
+        s.entities.ptr[d] = last_entity
+        s.dense.ptr[d] = s.dense.ptr[last_idx]
+        s.sparse.ptr[last_entity] = d
+    }
+    s.sparse.ptr[entity] = -1
+    s.entities.len -= 1
+    s.dense.len -= 1
+    return removed
+}
+
+/// Return a contiguous packed slice of all active components for cache-friendly iteration.
+up fn SparseSet.dense[T](s: *SparseSet[T]) -> []T {
+    return s.dense.slice()
+}
+
+/// Return the parallel packed slice of active entity IDs corresponding to `ss_dense`.
+up fn SparseSet.entities[T](s: *SparseSet[T]) -> []i64 {
+    return s.entities.slice()
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test type Pos = {
+    x: i64,
+    y: i64,
+}
+
+test "ecs" {
+    var positions = SparseSet.new[Pos](&testing.alloc)
+    defer positions.free()
+
+    // Insert sparse entity IDs (5, 42, 100)
+    assert(positions.insert(5, Pos { x: 1, y: 2 }) catch { assert(false)
+    return })
+    assert(positions.insert(42, Pos { x: 10, y: 20 }) catch { assert(false)
+    return })
+    assert(positions.insert(100, Pos { x: 30, y: 40 }) catch { assert(false)
+    return })
+    assert(positions.len() == 3)
+
+    // In-place update via ss_get_ptr
+    let p42 = positions.get_ptr(42)
+    assert(p42 != null)
+    p42.x += 5
+    let chk42 = positions.get(42)
+    assert(chk42 != null)
+    assert(chk42.x == 15 && chk42.y == 20)
+
+    // O(1) swap-and-pop removal of middle entity 42 -> entity 100 moves into dense slot 1
+    let rem = positions.remove(42)
+    assert(rem != null)
+    assert(rem.x == 15 && rem.y == 20)
+    assert(!positions.contains(42) && positions.len() == 2)
+
+    // Remaining entities 5 and 100 stay intact & densely packed
+    let chk100 = positions.get(100)
+    assert(chk100 != null)
+    assert(chk100.x == 30 && chk100.y == 40)
+
+    let dense = positions.dense()
+    assert(dense.len == 2)
+    var sum_x: i64 = 0
+    loop p in dense {
+        sum_x += p.x
+    }
+    assert(sum_x == 31)
+
+    // Removing an entity with no component gives null.
+    assert(positions.remove(42) == null)
+}

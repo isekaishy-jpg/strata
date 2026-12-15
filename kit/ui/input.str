@@ -1,0 +1,521 @@
+//! Renderer- and platform-independent UI input routing, focus scopes, modal trapping,
+//! pointer capture, directional navigation, and action consumption (U3a).
+//!
+//! Ownership & lifetimes:
+//! - Caller owns `Router` (call `free()` when done).
+//! - Action names (`str`) are borrowed from the caller's static/owned strings; never freed by `Router`.
+//! - Stable widget IDs (`WidgetId = distinct u64`, `0` = none) preserve focus and press state
+//!   even when layout rects move or items are rebuilt each frame.
+use kit.ui.draw
+use kit.ui.layout as lo
+use std.math
+use std.mem
+use std.vec
+
+up type WidgetId = distinct u64
+up let NO_WIDGET: WidgetId = 0 as WidgetId
+
+up type InputKind: u8 =
+    | PointerMove = 0
+    | PointerDown = 1
+    | PointerUp = 2
+    | Scroll = 3
+    | Confirm = 4
+    | Cancel = 5
+    | DirUp = 6
+    | DirDown = 7
+    | DirLeft = 8
+    | DirRight = 9
+    | Tab = 10
+    | ShiftTab = 11
+    | FocusLost = 12
+    | Tick = 13
+
+up type InputEvent = {
+    kind: InputKind = InputKind.PointerMove,
+    px: i32 = 0,
+    py: i32 = 0,
+    dx: f64 = 0.0,
+    dy: f64 = 0.0,
+    button: i32 = 0,
+    dt_ms: f64 = 0.0,
+}
+
+/// Interactive metadata for one node in paint order (last entry is topmost).
+up type Item = {
+    id: WidgetId = NO_WIDGET,
+    scope: u64 = 0,          // 0 = root layer; >0 = modal/focus scope ID
+    bounds_px: draw.PxRect = draw.PxRect {},
+    clip_px: draw.PxRect = draw.PxRect {},
+    visible: bool = true,
+    disabled: bool = false,
+    pass_through: bool = false, // true: pointer passes through to lower items
+    focusable: bool = true,
+    clickable: bool = true,
+    capture_drag: bool = false, // true for sliders/draggables: keeps receiving moves outside bounds
+    action: str = "",
+    nav_up: WidgetId = NO_WIDGET,
+    nav_down: WidgetId = NO_WIDGET,
+    nav_left: WidgetId = NO_WIDGET,
+    nav_right: WidgetId = NO_WIDGET,
+}
+
+up type ModalFrame = {
+    scope: u64 = 0,
+    saved_focus: WidgetId = NO_WIDGET,
+}
+
+up type RouteResult = {
+    consumed: bool = false,
+    needs_redraw: bool = false,
+    activated_id: WidgetId = NO_WIDGET,
+    activated_action: str = "",
+    cancelled: bool = false,
+    scrolled_id: WidgetId = NO_WIDGET,
+    scroll_dx: f64 = 0.0,
+    scroll_dy: f64 = 0.0,
+    drag_id: WidgetId = NO_WIDGET,
+    drag_px: i32 = 0,
+    drag_py: i32 = 0,
+    drag_ended: bool = false,
+}
+
+up type Router = {
+    items: vec.Vec[Item],
+    modals: vec.Vec[ModalFrame],
+    hovered: WidgetId = NO_WIDGET,
+    focused: WidgetId = NO_WIDGET,
+    pressed: WidgetId = NO_WIDGET,
+    captured: WidgetId = NO_WIDGET,
+    pointer_x: i32 = 0,
+    pointer_y: i32 = 0,
+    // Directional/key repeat state (caller-driven via Tick)
+    held_dir: ?InputKind = null,
+    repeat_elapsed_ms: f64 = 0.0,
+    repeat_delay_ms: f64 = 350.0,
+    repeat_interval_ms: f64 = 80.0,
+    repeat_fired_initial: bool = false,
+    alloc: mem.Allocator,
+}
+
+up fn Router.new(alloc: mem.Allocator) -> Router {
+    return Router {
+        items: vec.Vec.new[Item](alloc),
+        modals: vec.Vec.new[ModalFrame](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn Router.free(r: *Router) {
+    r.items.free()
+    r.modals.free()
+}
+
+/// Begins a new frame of item registration (preserves focus, hover, press, capture, and modal stack).
+up fn Router.begin_frame(r: *Router) {
+    r.items.len = 0
+}
+
+up fn Router.push_item(r: *Router, item: Item) {
+    r.items.push(item)
+}
+
+/// Convenience helper: registers an item using the final physical bounds & clip of a `layout.Tree` node.
+up fn Router.push_layout_item(r: *Router, tree: *lo.Tree, node_id: lo.NodeId, item: Item) {
+    let n = tree.node(node_id)
+    if n == null { return }
+    var out = item
+    out.bounds_px = n.px_rect
+    out.clip_px = n.clip_px
+    out.visible = n.style.visibility == lo.Visibility.Visible
+    r.items.push(out)
+}
+
+up fn Router.active_scope(r: *Router) -> u64 {
+    if r.modals.len == 0 { return 0 }
+    return r.modals.ptr[r.modals.len - 1].scope
+}
+
+fn Router.find_idx(r: *Router, id: WidgetId) -> i64 {
+    if id == NO_WIDGET { return -1 }
+    loop i in 0..r.items.len {
+        if r.items.ptr[i].id == id { return i }
+    }
+    return -1
+}
+
+fn item_hit_rect(it: *Item) -> draw.PxRect {
+    return draw.PxRect.intersect(it.bounds_px, it.clip_px)
+}
+
+fn item_in_active_scope(r: *Router, it: *Item) -> bool {
+    if r.modals.len == 0 { return true }
+    return it.scope == r.active_scope()
+}
+
+fn item_interactive(r: *Router, it: *Item) -> bool {
+    if !it.visible || it.disabled { return false }
+    if !item_in_active_scope(r, it) { return false }
+    let hr = item_hit_rect(it)
+    return !hr.empty()
+}
+
+/// Reconciles active hover/press/capture/focus after items are updated (cancels press if disabled/removed/hidden).
+up fn Router.end_frame(r: *Router) {
+    let pi = r.find_idx(r.pressed)
+    if pi < 0 || !item_interactive(r, &r.items.ptr[pi]) {
+        r.pressed = NO_WIDGET
+        r.captured = NO_WIDGET
+    }
+    let ci = r.find_idx(r.captured)
+    if ci < 0 || !item_interactive(r, &r.items.ptr[ci]) {
+        r.captured = NO_WIDGET
+    }
+    let hi = r.find_idx(r.hovered)
+    if hi < 0 || !item_interactive(r, &r.items.ptr[hi]) {
+        r.hovered = NO_WIDGET
+    }
+    let fi = r.find_idx(r.focused)
+    if fi >= 0 {
+        let f = &r.items.ptr[fi]
+        if !f.visible || f.disabled || !f.focusable || !item_in_active_scope(r, f) {
+            r.focused = NO_WIDGET
+        }
+    }
+}
+
+/// Pushes a modal focus scope, saving current focus and cancelling any active press/capture outside it.
+up fn Router.push_modal(r: *Router, scope: u64) {
+    if scope == 0 { return }
+    r.modals.push(ModalFrame { scope: scope, saved_focus: r.focused })
+    r.pressed = NO_WIDGET
+    r.captured = NO_WIDGET
+    r.hovered = NO_WIDGET
+    // Move focus to first focusable item in the new modal scope if available
+    r.focused = NO_WIDGET
+    loop i in 0..r.items.len {
+        let it = &r.items.ptr[i]
+        if it.scope == scope && it.visible && !it.disabled && it.focusable {
+            r.focused = it.id
+            break
+        }
+    }
+}
+
+/// Pops the topmost modal scope and restores the previously saved focus if still valid.
+up fn Router.pop_modal(r: *Router) -> bool {
+    if r.modals.len == 0 { return false }
+    let frame = r.modals.ptr[r.modals.len - 1]
+    r.modals.len -= 1
+    r.pressed = NO_WIDGET
+    r.captured = NO_WIDGET
+    r.hovered = NO_WIDGET
+    let idx = r.find_idx(frame.saved_focus)
+    if idx >= 0 && r.items.ptr[idx].visible && !r.items.ptr[idx].disabled && r.items.ptr[idx].focusable && item_in_active_scope(r, &r.items.ptr[idx]) {
+        r.focused = frame.saved_focus
+    } else {
+        r.focused = NO_WIDGET
+    }
+    return true
+}
+
+/// Topmost non-pass-through item containing `(px, py)` within its clipped physical rect.
+up fn Router.hit_test(r: *Router, px: i32, py: i32) -> WidgetId {
+    var i = r.items.len - 1
+    loop i >= 0 {
+        let it = &r.items.ptr[i]
+        if it.visible && !it.pass_through && item_in_active_scope(r, it) {
+            let hr = item_hit_rect(it)
+            if px >= hr.left && px < hr.right && py >= hr.top && py < hr.bottom {
+                return it.id
+            }
+        }
+        i -= 1
+    }
+    return NO_WIDGET
+}
+
+fn Router.step_tab(r: *Router, reverse: bool) -> bool {
+    var first = NO_WIDGET
+    var last = NO_WIDGET
+    var prev_before = NO_WIDGET
+    var next_after = NO_WIDGET
+    var saw_cur = false
+
+    loop i in 0..r.items.len {
+        let it = &r.items.ptr[i]
+        if !it.visible || it.disabled || !it.focusable || !item_in_active_scope(r, it) { continue }
+        if first == NO_WIDGET { first = it.id }
+        if it.id == r.focused {
+            saw_cur = true
+        } else {
+            if !saw_cur { prev_before = it.id }
+            if saw_cur && next_after == NO_WIDGET { next_after = it.id }
+        }
+        last = it.id
+    }
+    if first == NO_WIDGET { return false }
+    let old = r.focused
+    if !saw_cur {
+        r.focused = if reverse { last } else { first }
+    } else if reverse {
+        r.focused = if prev_before != NO_WIDGET { prev_before } else { last }
+    } else {
+        r.focused = if next_after != NO_WIDGET { next_after } else { first }
+    }
+    return r.focused != old
+}
+
+fn Router.step_dir(r: *Router, dir: InputKind) -> bool {
+    let cur_i = r.find_idx(r.focused)
+    if cur_i < 0 {
+        return r.step_tab(false)
+    }
+    let cur = &r.items.ptr[cur_i]
+
+    // 1. Explicit neighbor override
+    var explicit = NO_WIDGET
+    if dir == InputKind.DirUp { explicit = cur.nav_up } else if dir == InputKind.DirDown { explicit = cur.nav_down } else if dir == InputKind.DirLeft { explicit = cur.nav_left } else if dir == InputKind.DirRight { explicit = cur.nav_right }
+    if explicit != NO_WIDGET {
+        let ei = r.find_idx(explicit)
+        if ei >= 0 && r.items.ptr[ei].visible && !r.items.ptr[ei].disabled && r.items.ptr[ei].focusable && item_in_active_scope(r, &r.items.ptr[ei]) {
+            r.focused = explicit
+            return true
+        }
+    }
+
+    // 2. Geometric directional search with deterministic tie-breaking (by WidgetId)
+    let cx = (cur.bounds_px.left + cur.bounds_px.right) as f64 * 0.5
+    let cy = (cur.bounds_px.top + cur.bounds_px.bottom) as f64 * 0.5
+    var best_id = NO_WIDGET
+    var best_score = 1e30
+
+    loop i in 0..r.items.len {
+        if i == cur_i { continue }
+        let cand = &r.items.ptr[i]
+        if !cand.visible || cand.disabled || !cand.focusable || !item_in_active_scope(r, cand) { continue }
+        let tx = (cand.bounds_px.left + cand.bounds_px.right) as f64 * 0.5
+        let ty = (cand.bounds_px.top + cand.bounds_px.bottom) as f64 * 0.5
+        let dx = tx - cx
+        let dy = ty - cy
+        var primary = 0.0
+        var perp = 0.0
+        if dir == InputKind.DirUp {
+            if dy >= -1.0 { continue }
+            primary = -dy; perp = math.abs_f64(dx)
+        } else if dir == InputKind.DirDown {
+            if dy <= 1.0 { continue }
+            primary = dy; perp = math.abs_f64(dx)
+        } else if dir == InputKind.DirLeft {
+            if dx >= -1.0 { continue }
+            primary = -dx; perp = math.abs_f64(dy)
+        } else {
+            if dx <= 1.0 { continue }
+            primary = dx; perp = math.abs_f64(dy)
+        }
+        let score = primary + perp * 4.0
+        if score < best_score - 1e-6 || (math.abs_f64(score - best_score) <= 1e-6 && (cand.id as u64) < (best_id as u64)) {
+            best_score = score
+            best_id = cand.id
+        }
+    }
+    if best_id != NO_WIDGET {
+        r.focused = best_id
+        return true
+    }
+    return false
+}
+
+up fn Router.set_held_direction(r: *Router, dir: ?InputKind) {
+    r.held_dir = dir
+    r.repeat_elapsed_ms = 0.0
+    r.repeat_fired_initial = false
+}
+
+/// Processes one abstract input event and reports consumption, redraw, and named action results.
+up fn Router.dispatch(r: *Router, ev: InputEvent) -> RouteResult {
+    var res = RouteResult {}
+    let modal_active = r.modals.len > 0
+
+    if ev.kind == InputKind.FocusLost {
+        if r.pressed != NO_WIDGET || r.captured != NO_WIDGET || r.hovered != NO_WIDGET {
+            r.pressed = NO_WIDGET
+            r.captured = NO_WIDGET
+            r.hovered = NO_WIDGET
+            r.held_dir = null
+            res.needs_redraw = true
+            res.cancelled = true
+        }
+        return res
+    }
+
+    if ev.kind == InputKind.Tick {
+        let hd = r.held_dir
+        if hd != null && ev.dt_ms > 0.0 {
+            r.repeat_elapsed_ms += ev.dt_ms
+            let threshold = if r.repeat_fired_initial { r.repeat_interval_ms } else { r.repeat_delay_ms }
+            if r.repeat_elapsed_ms >= threshold {
+                r.repeat_elapsed_ms -= threshold
+                r.repeat_fired_initial = true
+                if r.step_dir(hd) {
+                    res.consumed = true
+                    res.needs_redraw = true
+                }
+            }
+        }
+        return res
+    }
+
+    if ev.kind == InputKind.PointerMove {
+        r.pointer_x = ev.px
+        r.pointer_y = ev.py
+        if r.captured != NO_WIDGET {
+            res.consumed = true
+            res.needs_redraw = true
+            res.drag_id = r.captured
+            res.drag_px = ev.px
+            res.drag_py = ev.py
+            return res
+        }
+        let hit = r.hit_test(ev.px, ev.py)
+        if hit != r.hovered {
+            r.hovered = hit
+            res.needs_redraw = true
+        }
+        if hit != NO_WIDGET || modal_active { res.consumed = true }
+        return res
+    }
+
+    if ev.kind == InputKind.PointerDown {
+        r.pointer_x = ev.px
+        r.pointer_y = ev.py
+        let hit = r.hit_test(ev.px, ev.py)
+        if hit != NO_WIDGET {
+            let idx = r.find_idx(hit)
+            if idx >= 0 {
+                let it = &r.items.ptr[idx]
+                res.consumed = true // even a disabled button blocks click-through to gameplay
+                if !it.disabled {
+                    if it.focusable { r.focused = hit }
+                    if it.clickable || it.capture_drag {
+                        r.pressed = hit
+                        if it.capture_drag {
+                            r.captured = hit
+                            res.drag_id = hit
+                            res.drag_px = ev.px
+                            res.drag_py = ev.py
+                        }
+                        res.needs_redraw = true
+                    }
+                }
+            }
+        } else if modal_active {
+            // Modal blocks all clicks outside it from reaching gameplay
+            res.consumed = true
+        }
+        return res
+    }
+
+    if ev.kind == InputKind.PointerUp {
+        r.pointer_x = ev.px
+        r.pointer_y = ev.py
+        if r.captured != NO_WIDGET {
+            let cid = r.captured
+            r.captured = NO_WIDGET
+            r.pressed = NO_WIDGET
+            res.consumed = true
+            res.needs_redraw = true
+            res.drag_id = cid
+            res.drag_px = ev.px
+            res.drag_py = ev.py
+            res.drag_ended = true
+            return res
+        }
+        if r.pressed != NO_WIDGET {
+            let pid = r.pressed
+            r.pressed = NO_WIDGET
+            res.consumed = true
+            res.needs_redraw = true
+            let hit = r.hit_test(ev.px, ev.py)
+            if hit == pid {
+                let idx = r.find_idx(pid)
+                if idx >= 0 && !r.items.ptr[idx].disabled {
+                    res.activated_id = pid
+                    res.activated_action = r.items.ptr[idx].action
+                }
+            } else {
+                res.cancelled = true
+            }
+            return res
+        }
+        if modal_active { res.consumed = true }
+        return res
+    }
+
+    if ev.kind == InputKind.Scroll {
+        let hit = r.hit_test(ev.px, ev.py)
+        if hit != NO_WIDGET || modal_active {
+            res.consumed = true
+            res.scrolled_id = hit
+            res.scroll_dx = ev.dx
+            res.scroll_dy = ev.dy
+            res.needs_redraw = true
+        }
+        return res
+    }
+
+    if ev.kind == InputKind.Confirm {
+        let fi = r.find_idx(r.focused)
+        if fi >= 0 {
+            let it = &r.items.ptr[fi]
+            if it.visible && !it.disabled && it.clickable && item_in_active_scope(r, it) {
+                res.consumed = true
+                res.needs_redraw = true
+                res.activated_id = it.id
+                res.activated_action = it.action
+                return res
+            }
+        }
+        if modal_active { res.consumed = true }
+        return res
+    }
+
+    if ev.kind == InputKind.Cancel {
+        if r.pressed != NO_WIDGET || r.captured != NO_WIDGET {
+            r.pressed = NO_WIDGET
+            r.captured = NO_WIDGET
+            res.consumed = true
+            res.cancelled = true
+            res.needs_redraw = true
+            return res
+        }
+        if modal_active {
+            res.consumed = true
+            res.cancelled = true
+            res.needs_redraw = true
+        }
+        return res
+    }
+
+    if ev.kind == InputKind.Tab || ev.kind == InputKind.ShiftTab {
+        if r.step_tab(ev.kind == InputKind.ShiftTab) {
+            res.consumed = true
+            res.needs_redraw = true
+        } else if modal_active {
+            res.consumed = true
+        }
+        return res
+    }
+
+    if ev.kind == InputKind.DirUp || ev.kind == InputKind.DirDown || ev.kind == InputKind.DirLeft || ev.kind == InputKind.DirRight {
+        if r.step_dir(ev.kind) {
+            res.consumed = true
+            res.needs_redraw = true
+        } else if modal_active {
+            res.consumed = true
+        }
+        return res
+    }
+
+    return res
+}

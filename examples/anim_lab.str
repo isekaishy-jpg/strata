@@ -1,0 +1,845 @@
+//! Stage 11 — Strata Animation Lab: interactive standalone Win32 3D animation viewer
+//! sharing one controller across live interactive window, `--smoke` unattended Win32 smoke
+//! verification, and `--headless` scripted PNG + contact-sheet capture.
+//!
+//! Uses ONLY public `kit.anim.*`, `kit.window.run`, `kit.pixelbuffer.*`, and `kit.media.png` APIs.
+//!
+//! Controls (live window):
+//!   Mouse drag     : orbit camera (yaw / pitch)
+//!   Timeline click : scrub playhead directly
+//!   Space          : play / pause
+//!   Left / Right   : single-step -/+ 1/60s
+//!   R              : toggle reverse playback
+//!   L              : cycle Loop / PingPong / Once
+//!   1 / 2 / 3      : switch scene (1=Crane+IK, 2=Walker+Mask+FootIK, 3=Skinned Elbow Sleeve+Morph)
+//!   S / K / I / B  : toggle Skin mesh / Skeleton bones / IK solver / Baked reduced clip
+//!   Esc            : close window cleanly
+use kit.anim.math as am
+use kit.anim.clip as ac
+use kit.anim.player as ap
+use kit.anim.rig as ar
+use kit.anim.skin as ask
+use kit.anim.blend as ab
+use kit.anim.ik as aik
+use kit.anim.bake as abk
+use kit.math.linalg as la
+use kit.media.png
+use kit.pixelbuffer.buffer as pb
+use kit.pixelbuffer.presenter
+use kit.window.run
+use std.env
+use std.fs
+use std.io
+use std.math
+use std.mem
+use std.vec
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn pos_of(m: la.Mat4) -> la.Vec3 { return la.vec3(m.m[3], m.m[7], m.m[11]) }
+
+fn pack_rgb(r: i32, g: i32, b: i32) -> u32 {
+    let cr = if r < 0 { 0 as i32 } else if r > 255 { 255 as i32 } else { r }
+    let cg = if g < 0 { 0 as i32 } else if g > 255 { 255 as i32 } else { g }
+    let cb = if b < 0 { 0 as i32 } else if b > 255 { 255 as i32 } else { b }
+    return ((cr as u32) << 16) | ((cg as u32) << 8) | (cb as u32)
+}
+
+fn fnv1a_pixels(p: pb.Pixels) -> u64 {
+    let d = p.data
+    if d == null { return 0 }
+    var h: u64 = 14695981039346656037
+    let n = (p.width as i64) * (p.height as i64)
+    loop i in 0..n {
+        let px = d[i]
+        h = (h ^ (px as u64)) *% 1099511628211
+    }
+    return h
+}
+
+fn save_pixels_png(alloc: mem.Allocator, p: pb.Pixels, path: str) -> bool {
+    let d = p.data
+    if d == null { return false }
+    let w = p.width as i64
+    let h = p.height as i64
+    var rgba = vec.Vec.new[u8](alloc)
+    defer rgba.free()
+    loop y in 0..h {
+        loop x in 0..w {
+            let c = d[y * (p.stride as i64) + x]
+            rgba.push(((c >> 16) & 255) as u8)
+            rgba.push(((c >> 8) & 255) as u8)
+            rgba.push((c & 255) as u8)
+            rgba.push(255)
+        }
+    }
+    let encoded = png.encode_rgba(w, h, rgba.ptr[0..rgba.len], alloc) catch { return false }
+    defer alloc.free(encoded.ptr, encoded.len as u64, 1)
+    fs.write_file(path, encoded) catch { return false }
+    return true
+}
+
+// ===========================================================================
+// Software Depth-Buffered 3D Renderer (Lines, Triangles, Axes, Timeline HUD)
+// ===========================================================================
+
+type Camera = {
+    yaw: f64 = 0.65,
+    pitch: f64 = 0.35,
+    dist: f64 = 5.2,
+    target: la.Vec3 = la.Vec3 { x: 0.0, y: 1.2, z: 0.0 },
+    eye: la.Vec3 = la.Vec3 {},
+    right: la.Vec3 = la.Vec3 {},
+    cam_up: la.Vec3 = la.Vec3 {},
+    fwd: la.Vec3 = la.Vec3 {},
+    focal: f64 = 480.0,
+    cx: f64 = 320.0,
+    cy: f64 = 200.0,
+}
+
+fn Camera.update(cam: *Camera, w: i32, h: i32) {
+    let cp = math.cos(cam.pitch)
+    let sp = math.sin(cam.pitch)
+    let cy = math.cos(cam.yaw)
+    let sy = math.sin(cam.yaw)
+    cam.eye = cam.target.add(la.vec3(sy * cp * cam.dist, sp * cam.dist, cy * cp * cam.dist))
+    cam.fwd = cam.target.sub(cam.eye).normalize()
+    cam.right = cam.fwd.cross(la.vec3(0.0, 1.0, 0.0)).normalize()
+    cam.cam_up = cam.right.cross(cam.fwd).normalize()
+    cam.cx = (w as f64) * 0.5
+    cam.cy = ((h - 44) as f64) * 0.5
+    cam.focal = (h as f64) * 0.95
+}
+
+type ProjPt = { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, vis: bool = false }
+
+fn project(cam: *Camera, p: la.Vec3) -> ProjPt {
+    let d = p.sub(cam.eye)
+    let z = d.dot(cam.fwd)
+    if z <= 0.15 { return ProjPt { vis: false } }
+    let x = cam.cx + (d.dot(cam.right) / z) * cam.focal
+    let y = cam.cy - (d.dot(cam.cam_up) / z) * cam.focal
+    return ProjPt { x: x, y: y, z: z, vis: true }
+}
+
+fn put_px(pix: pb.Pixels, zbuf: *vec.Vec[f32], x: i32, y: i32, z: f32, col: u32) {
+    let d = pix.data
+    if d == null { return }
+    if x < 0 || y < 0 || x >= pix.width || y >= pix.height { return }
+    let idx = (y as i64) * (pix.width as i64) + (x as i64)
+    if z < zbuf.ptr[idx] {
+        zbuf.ptr[idx] = z
+        d[(y as i64) * (pix.stride as i64) + (x as i64)] = col
+    }
+}
+
+fn draw_line_3d(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *Camera, a: la.Vec3, b: la.Vec3, col: u32, thick: bool) {
+    let pa = project(cam, a)
+    let pb_pt = project(cam, b)
+    if !pa.vis || !pb_pt.vis { return }
+    let dx = pb_pt.x - pa.x
+    let dy = pb_pt.y - pa.y
+    let steps_f = math.max_f64(math.abs_f64(dx), math.abs_f64(dy))
+    let steps = if steps_f < 1.0 { 1 as i64 } else if steps_f > 2000.0 { 2000 as i64 } else { steps_f as i64 }
+    let inv = 1.0 / (steps as f64)
+    loop i in 0..(steps + 1) {
+        let u = (i as f64) * inv
+        let px = (pa.x + dx * u) as i32
+        let py = (pa.y + dy * u) as i32
+        let pz = (pa.z + (pb_pt.z - pa.z) * u - 0.01) as f32
+        put_px(pix, zbuf, px, py, pz, col)
+        if thick {
+            put_px(pix, zbuf, px + 1, py, pz, col)
+            put_px(pix, zbuf, px, py + 1, pz, col)
+        }
+    }
+}
+
+fn draw_tri_3d(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *Camera, a: la.Vec3, b: la.Vec3, c: la.Vec3, nrm: la.Vec3, base_r: f64, base_g: f64, base_b: f64) {
+    let pa = project(cam, a)
+    let pb_pt = project(cam, b)
+    let pc = project(cam, c)
+    if !pa.vis || !pb_pt.vis || !pc.vis { return }
+
+    let light = la.vec3(0.45, 0.80, 0.40).normalize()
+    let ndl = math.abs_f64(nrm.normalize().dot(light))
+    let shade = 0.28 + 0.72 * ndl
+    let col = pack_rgb((base_r * shade) as i32, (base_g * shade) as i32, (base_b * shade) as i32)
+
+    let min_x = math.max_f64(0.0, math.floor(math.min_f64(pa.x, math.min_f64(pb_pt.x, pc.x)))) as i32
+    let max_x = math.min_f64((pix.width - 1) as f64, math.ceil(math.max_f64(pa.x, math.max_f64(pb_pt.x, pc.x)))) as i32
+    let min_y = math.max_f64(0.0, math.floor(math.min_f64(pa.y, math.min_f64(pb_pt.y, pc.y)))) as i32
+    let max_y = math.min_f64((pix.height - 45) as f64, math.ceil(math.max_f64(pa.y, math.max_f64(pb_pt.y, pc.y)))) as i32
+    if min_x > max_x || min_y > max_y { return }
+
+    let area = (pb_pt.x - pa.x) * (pc.y - pa.y) - (pb_pt.y - pa.y) * (pc.x - pa.x)
+    if math.abs_f64(area) < 1e-4 { return }
+    let inv_area = 1.0 / area
+
+    var y = min_y
+    loop y <= max_y {
+        var x = min_x
+        loop x <= max_x {
+            let px = (x as f64) + 0.5
+            let py = (y as f64) + 0.5
+            let w0 = ((pb_pt.x - px) * (pc.y - py) - (pb_pt.y - py) * (pc.x - px)) * inv_area
+            let w1 = ((pc.x - px) * (pa.y - py) - (pc.y - py) * (pa.x - px)) * inv_area
+            let w2 = 1.0 - w0 - w1
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let z = (w0 * pa.z + w1 * pb_pt.z + w2 * pc.z) as f32
+                put_px(pix, zbuf, x, y, z, col)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn fill_rect_2d(pix: pb.Pixels, x0: i32, y0: i32, w: i32, h: i32, col: u32) {
+    let d = pix.data
+    if d == null { return }
+    let sx = if x0 < 0 { 0 as i32 } else { x0 }
+    let sy = if y0 < 0 { 0 as i32 } else { y0 }
+    let ex = if x0 + w > pix.width { pix.width } else { x0 + w }
+    let ey = if y0 + h > pix.height { pix.height } else { y0 + h }
+    var y = sy
+    loop y < ey {
+        var x = sx
+        loop x < ex {
+            d[(y as i64) * (pix.stride as i64) + (x as i64)] = col
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn draw_diamond_3d(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *Camera, c: la.Vec3, r: f64, col: u32) {
+    let px = c.add(la.vec3(r, 0.0, 0.0)); let nx = c.add(la.vec3(-r, 0.0, 0.0))
+    let py = c.add(la.vec3(0.0, r, 0.0)); let ny = c.add(la.vec3(0.0, -r, 0.0))
+    let pz = c.add(la.vec3(0.0, 0.0, r)); let nz = c.add(la.vec3(0.0, 0.0, -r))
+    draw_line_3d(pix, zbuf, cam, px, py, col, true)
+    draw_line_3d(pix, zbuf, cam, py, nx, col, true)
+    draw_line_3d(pix, zbuf, cam, nx, ny, col, true)
+    draw_line_3d(pix, zbuf, cam, ny, px, col, true)
+    draw_line_3d(pix, zbuf, cam, pz, py, col, true)
+    draw_line_3d(pix, zbuf, cam, py, nz, col, true)
+    draw_line_3d(pix, zbuf, cam, nz, ny, col, true)
+    draw_line_3d(pix, zbuf, cam, ny, pz, col, true)
+}
+
+// ===========================================================================
+// Shared LabApp Controller (used by Live, --smoke, and --headless modes)
+// ===========================================================================
+
+type LabApp = {
+    alloc: mem.Allocator,
+    win: run.WindowId = 0,
+    buf: pb.PixelBuffer,
+    zbuf: vec.Vec[f32],
+    cam: Camera,
+    dragging_cam: bool = false,
+    dragging_timeline: bool = false,
+    last_mx: f64 = 0.0,
+    last_my: f64 = 0.0,
+
+    // Playback & scene toggles
+    scene_idx: i32 = 0, // 0=Crane+IK, 1=Walker+Mask+FootIK, 2=Skinned Sleeve+Morph
+    show_skin: bool = true,
+    show_bones: bool = true,
+    use_ik: bool = true,
+    use_baked: bool = false,
+    player: ap.Player,
+    cursor: ac.Cursor,
+
+    // Scene 0: Crane
+    crane_rig: ar.Rig,
+    crane_pose: ar.Pose,
+    crane_clip_raw: ac.Clip,
+    crane_clip_baked: ac.Clip,
+
+    // Scene 1: Walker
+    walker_rig: ar.Rig,
+    walker_pose: ar.Pose,
+    walker_walk: ac.Clip,
+    walker_reach: ac.Clip,
+    walker_scratch: ar.Pose,
+    upper_mask: ab.JointMask,
+
+    // Scene 2: Skinned Elbow Sleeve
+    sleeve_rig: ar.Rig,
+    sleeve_pose: ar.Pose,
+    sleeve_verts: vec.Vec[ask.SkinVertex],
+    sleeve_deltas: vec.Vec[ask.MorphDelta],
+    sleeve_out: vec.Vec[ask.DeformedVertex],
+    sleeve_tris: vec.Vec[i32],
+
+    // Mode control
+    smoke_mode: bool = false,
+    smoke_frame: i32 = 0,
+    smoke_hashes: [8]u64 = [0 as u64; 8],
+    smoke_distinct: i32 = 0,
+}
+
+fn build_crane_scene(alloc: mem.Allocator, rig_out: *ar.Rig, raw_out: *ac.Clip, baked_out: *ac.Clip) {
+    var rb = ar.RigBuilder.new(alloc); defer rb.destroy()
+    let ped = rb.add_joint("pedestal", -1, am.Trs { t: la.vec3(0.0, 0.2, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    let sh = rb.add_joint("shoulder", ped, am.Trs { t: la.vec3(0.0, 0.8, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    let el = rb.add_joint("elbow", sh, am.Trs { t: la.vec3(0.0, 1.1, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    let wr = rb.add_joint("wrist", el, am.Trs { t: la.vec3(0.95, 0.0, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    let gr = rb.add_joint("gripper", wr, am.Trs { t: la.vec3(0.55, -0.2, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    rb.add_socket("service_pod", gr, am.Trs { t: la.vec3(0.15, -0.15, 0.12), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    rig_out.* = rb.build(alloc) catch { return }
+
+    var cb = ac.ClipBuilder.new(alloc, 101)
+    var ts = vec.Vec.new[f64](alloc); defer ts.free()
+    var r_sh = vec.Vec.new[f64](alloc); defer r_sh.free()
+    var r_el = vec.Vec.new[f64](alloc); defer r_el.free()
+    loop i in 0..33 {
+        let u = (i as f64) / 32.0
+        ts.push(u * 2.0)
+        let q1 = am.Quat.from_axis_angle(la.vec3(0.0, 1.0, 0.0), math.sin(u * 2.0 * am.PI) * 0.9)
+        let q2 = am.Quat.from_axis_angle(la.vec3(0.0, 0.0, 1.0), -0.35 + 0.55 * math.sin(u * 2.0 * am.PI))
+        r_sh.push(q1.x); r_sh.push(q1.y); r_sh.push(q1.z); r_sh.push(q1.w)
+        r_el.push(q2.x); r_el.push(q2.y); r_el.push(q2.z); r_el.push(q2.w)
+    }
+    _ = cb.add_rotation(sh as u32, ac.Interp.Linear, ts.ptr[0..ts.len], r_sh.ptr[0..r_sh.len])
+    _ = cb.add_rotation(el as u32, ac.Interp.Linear, ts.ptr[0..ts.len], r_el.ptr[0..r_el.len])
+    _ = cb.add_marker(1, 1, 0.0, "cycle_start")
+    _ = cb.add_marker(2, 2, 1.0, "reach_peak")
+    cb.set_duration(2.0)
+    raw_out.* = cb.build() catch { return }
+
+    // Bake & reload reduced clip for live raw-vs-baked comparison toggle
+    var red = abk.reduce_clip(alloc, raw_out, abk.ReduceConfig {})
+    defer red.free()
+    var bytes = abk.bake_clip(alloc, &red, 1)
+    defer bytes.free()
+    baked_out.* = abk.load_clip(alloc, bytes.ptr[0..bytes.len]) catch { return }
+}
+
+fn build_walker_scene(alloc: mem.Allocator, rig_out: *ar.Rig, walk_out: *ac.Clip, reach_out: *ac.Clip) {
+    var rb = ar.RigBuilder.new(alloc); defer rb.destroy()
+    let pel = rb.add_joint("pelvis", -1, am.Trs { t: la.vec3(0.0, 1.0, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    let hl = rb.add_joint("hip_l", pel, am.Trs { t: la.vec3(-0.22, 0.0, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    let kl = rb.add_joint("knee_l", hl, am.Trs { t: la.vec3(0.0, -0.5, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    _ = rb.add_joint("foot_l", kl, am.Trs { t: la.vec3(0.0, -0.5, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    let hr = rb.add_joint("hip_r", pel, am.Trs { t: la.vec3(0.22, 0.0, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    let kr = rb.add_joint("knee_r", hr, am.Trs { t: la.vec3(0.0, -0.5, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    _ = rb.add_joint("foot_r", kr, am.Trs { t: la.vec3(0.0, -0.5, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    let sp = rb.add_joint("spine", pel, am.Trs { t: la.vec3(0.0, 0.55, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    let ar_j = rb.add_joint("arm_r", sp, am.Trs { t: la.vec3(0.32, 0.1, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    _ = rb.add_joint("hand_r", ar_j, am.Trs { t: la.vec3(0.45, 0.0, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    rig_out.* = rb.build(alloc) catch { return }
+
+    // Walk clip (2s)
+    var cbw = ac.ClipBuilder.new(alloc, 201)
+    var ts = vec.Vec.new[f64](alloc); defer ts.free()
+    var r_hl = vec.Vec.new[f64](alloc); defer r_hl.free()
+    var r_hr = vec.Vec.new[f64](alloc); defer r_hr.free()
+    loop i in 0..17 {
+        let u = (i as f64) / 16.0
+        ts.push(u * 2.0)
+        let ql = am.Quat.from_axis_angle(la.vec3(1.0, 0.0, 0.0), 0.55 * math.sin(u * 2.0 * am.PI))
+        let qr = am.Quat.from_axis_angle(la.vec3(1.0, 0.0, 0.0), -0.55 * math.sin(u * 2.0 * am.PI))
+        r_hl.push(ql.x); r_hl.push(ql.y); r_hl.push(ql.z); r_hl.push(ql.w)
+        r_hr.push(qr.x); r_hr.push(qr.y); r_hr.push(qr.z); r_hr.push(qr.w)
+    }
+    _ = cbw.add_rotation(hl as u32, ac.Interp.Linear, ts.ptr[0..ts.len], r_hl.ptr[0..r_hl.len])
+    _ = cbw.add_rotation(hr as u32, ac.Interp.Linear, ts.ptr[0..ts.len], r_hr.ptr[0..r_hr.len])
+    _ = cbw.add_marker(10, 1, 0.5, "left_plant")
+    _ = cbw.add_marker(11, 2, 1.5, "right_plant")
+    cbw.set_duration(2.0)
+    walk_out.* = cbw.build() catch { return }
+
+    // Upper-body reach clip
+    var cbr = ac.ClipBuilder.new(alloc, 202)
+    let rts = [0.0, 1.0, 2.0]
+    let qa = am.Quat.identity()
+    let qb = am.Quat.from_axis_angle(la.vec3(0.0, 0.0, 1.0), 0.95)
+    let rv = [qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w, qa.x, qa.y, qa.z, qa.w]
+    _ = cbr.add_rotation(ar_j as u32, ac.Interp.Linear, rts[0..3], rv[0..12])
+    cbr.set_duration(2.0)
+    reach_out.* = cbr.build() catch { return }
+}
+
+fn build_sleeve_scene(
+    alloc: mem.Allocator,
+    rig_out: *ar.Rig,
+    verts: *vec.Vec[ask.SkinVertex],
+    deltas: *vec.Vec[ask.MorphDelta],
+    out_v: *vec.Vec[ask.DeformedVertex],
+    tris: *vec.Vec[i32],
+) {
+    var rb = ar.RigBuilder.new(alloc); defer rb.destroy()
+    let u = rb.add_joint("upper", -1, am.Trs.identity())
+    _ = rb.add_joint("forearm", u, am.Trs { t: la.vec3(0.0, 1.1, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    rig_out.* = rb.build(alloc) catch { return }
+
+    let rings: i64 = 9
+    let segs: i64 = 12
+    loop r_i in 0..rings {
+        let fy = (r_i as f64) / ((rings - 1) as f64)
+        let y = fy * 2.2
+        let w1 = math.clamp_f64((y - 0.55) / 1.1, 0.0, 1.0)
+        let w0 = 1.0 - w1
+        let rad = 0.28 + 0.05 * math.sin(fy * 6.0 * am.PI) // corrugated bellows profile
+        loop s_i in 0..segs {
+            let ang = (s_i as f64) * (2.0 * am.PI / (segs as f64))
+            let nx = math.cos(ang); let nz = math.sin(ang)
+            verts.push(ask.SkinVertex {
+                pos: la.vec3(nx * rad, y, nz * rad),
+                normal: la.vec3(nx, 0.0, nz),
+                tangent: la.vec3(-nz, 0.0, nx),
+                tangent_sign: 1.0,
+                joints: [0 as u16, 1 as u16, 0 as u16, 0 as u16],
+                weights: [w0 as f32, w1 as f32, 0.0 as f32, 0.0 as f32],
+            })
+            deltas.push(ask.MorphDelta { pos: la.vec3(nx * 0.14, 0.0, nz * 0.14) })
+            out_v.push(ask.DeformedVertex {})
+        }
+    }
+    loop r_i in 0..(rings - 1) {
+        loop s_i in 0..segs {
+            let ns = (s_i + 1) % segs
+            let a = (r_i * segs + s_i) as i32
+            let b = (r_i * segs + ns) as i32
+            let c = ((r_i + 1) * segs + ns) as i32
+            let d = ((r_i + 1) * segs + s_i) as i32
+            tris.push(a); tris.push(b); tris.push(c)
+            tris.push(a); tris.push(c); tris.push(d)
+        }
+    }
+}
+
+fn LabApp.init(alloc: mem.Allocator, w: i32, h: i32, smoke: bool) -> LabApp {
+    var crane_rig = ar.Rig {
+        alloc: alloc,
+        joints: vec.Vec.new[ar.Joint](alloc),
+        authored_to_eval: vec.Vec.new[i32](alloc),
+        skin_joints: vec.Vec.new[i32](alloc),
+        skin_inv_binds: vec.Vec.new[la.Mat4](alloc),
+        sockets: vec.Vec.new[ar.Socket](alloc),
+        names: vec.Vec.new[u8](alloc),
+    }
+    var crane_raw = ac.Clip.new(alloc, 0)
+    var crane_baked = ac.Clip.new(alloc, 0)
+    build_crane_scene(alloc, &crane_rig, &crane_raw, &crane_baked)
+
+    var walker_rig = ar.Rig {
+        alloc: alloc,
+        joints: vec.Vec.new[ar.Joint](alloc),
+        authored_to_eval: vec.Vec.new[i32](alloc),
+        skin_joints: vec.Vec.new[i32](alloc),
+        skin_inv_binds: vec.Vec.new[la.Mat4](alloc),
+        sockets: vec.Vec.new[ar.Socket](alloc),
+        names: vec.Vec.new[u8](alloc),
+    }
+    var walk_clip = ac.Clip.new(alloc, 0)
+    var reach_clip = ac.Clip.new(alloc, 0)
+    build_walker_scene(alloc, &walker_rig, &walk_clip, &reach_clip)
+
+    var sleeve_rig = ar.Rig {
+        alloc: alloc,
+        joints: vec.Vec.new[ar.Joint](alloc),
+        authored_to_eval: vec.Vec.new[i32](alloc),
+        skin_joints: vec.Vec.new[i32](alloc),
+        skin_inv_binds: vec.Vec.new[la.Mat4](alloc),
+        sockets: vec.Vec.new[ar.Socket](alloc),
+        names: vec.Vec.new[u8](alloc),
+    }
+    var sv = vec.Vec.new[ask.SkinVertex](alloc)
+    var sd = vec.Vec.new[ask.MorphDelta](alloc)
+    var so = vec.Vec.new[ask.DeformedVertex](alloc)
+    var st = vec.Vec.new[i32](alloc)
+    build_sleeve_scene(alloc, &sleeve_rig, &sv, &sd, &so, &st)
+
+    var pbuf = pb.PixelBuffer.new(alloc)
+    _ = pbuf.resize(w, h)
+    var zb = vec.Vec.new[f32](alloc)
+    loop _ in 0..((w as i64) * (h as i64)) { zb.push(1e9 as f32) }
+
+    var umask = ab.JointMask.new(alloc, &walker_rig, 0.0)
+    let e_spine = walker_rig.find_joint("spine")
+    if e_spine >= 0 { umask.set_subtree(&walker_rig, e_spine, 1.0) }
+
+    var player = ap.Player.new(ap.WrapMode.Loop)
+    player.play()
+
+    var app_st = LabApp {
+        alloc: alloc,
+        buf: pbuf,
+        zbuf: zb,
+        cam: Camera {},
+        player: player,
+        cursor: ac.Cursor.new(alloc),
+        crane_rig: crane_rig,
+        crane_pose: ar.Pose.new(alloc, &crane_rig),
+        crane_clip_raw: crane_raw,
+        crane_clip_baked: crane_baked,
+        walker_rig: walker_rig,
+        walker_pose: ar.Pose.new(alloc, &walker_rig),
+        walker_walk: walk_clip,
+        walker_reach: reach_clip,
+        walker_scratch: ar.Pose.new(alloc, &walker_rig),
+        upper_mask: umask,
+        sleeve_rig: sleeve_rig,
+        sleeve_pose: ar.Pose.new(alloc, &sleeve_rig),
+        sleeve_verts: sv,
+        sleeve_deltas: sd,
+        sleeve_out: so,
+        sleeve_tris: st,
+        smoke_mode: smoke,
+    }
+    app_st.cursor.prepare(&app_st.crane_clip_raw)
+    return app_st
+}
+
+fn LabApp.destroy(self: *LabApp) {
+    self.buf.free()
+    self.zbuf.free()
+    self.cursor.free()
+    self.crane_pose.destroy(); self.crane_rig.destroy()
+    self.crane_clip_raw.free(); self.crane_clip_baked.free()
+    self.walker_pose.destroy(); self.walker_scratch.destroy(); self.upper_mask.destroy(); self.walker_rig.destroy()
+    self.walker_walk.free(); self.walker_reach.free()
+    self.sleeve_pose.destroy(); self.sleeve_rig.destroy()
+    self.sleeve_verts.free(); self.sleeve_deltas.free(); self.sleeve_out.free(); self.sleeve_tris.free()
+}
+
+fn LabApp.ensure_size(self: *LabApp, w: i32, h: i32) {
+    if w < 64 || h < 64 { return }
+    if w == self.buf.pixels.width && h == self.buf.pixels.height { return }
+    _ = self.buf.resize(w, h)
+    self.zbuf.len = 0
+    loop _ in 0..((w as i64) * (h as i64)) { self.zbuf.push(1e9 as f32) }
+}
+
+fn LabApp.step_and_render(self: *LabApp, dt: f64) {
+    var evs = [ap.FiredEvent {}; 4]
+    let active_clip = if self.scene_idx == 0 {
+        if self.use_baked { &self.crane_clip_baked } else { &self.crane_clip_raw }
+    } else {
+        &self.walker_walk
+    }
+    _ = self.player.advance(active_clip, dt, evs[0..4])
+
+    let pix = self.buf.pixels
+    let pd = pix.data
+    if pd == null { return }
+    let w = pix.width
+    let h = pix.height
+    self.cam.update(w, h)
+
+    // Clear sky-to-slate gradient & depth buffer
+    loop y in 0..(h as i64) {
+        let g = (24 + (y * 18) / (h as i64)) as i32
+        let bg = pack_rgb(18, g, g + 14)
+        let row_base = y * (pix.stride as i64)
+        let z_base = y * (w as i64)
+        loop x in 0..(w as i64) {
+            pd[row_base + x] = bg
+            self.zbuf.ptr[z_base + x] = 1e9 as f32
+        }
+    }
+
+    // Ground grid (-3..+3 m)
+    let grid_col = pack_rgb(52, 62, 74)
+    var g: i32 = -3
+    loop g <= 3 {
+        let gf = g as f64
+        draw_line_3d(pix, &self.zbuf, &self.cam, la.vec3(gf, 0.0, -3.0), la.vec3(gf, 0.0, 3.0), grid_col, false)
+        draw_line_3d(pix, &self.zbuf, &self.cam, la.vec3(-3.0, 0.0, gf), la.vec3(3.0, 0.0, gf), grid_col, false)
+        g += 1
+    }
+    // World origin triad (X red, Y green, Z blue)
+    draw_line_3d(pix, &self.zbuf, &self.cam, la.vec3(0.0, 0.0, 0.0), la.vec3(0.6, 0.0, 0.0), pack_rgb(230, 70, 70), true)
+    draw_line_3d(pix, &self.zbuf, &self.cam, la.vec3(0.0, 0.0, 0.0), la.vec3(0.0, 0.6, 0.0), pack_rgb(70, 230, 90), true)
+    draw_line_3d(pix, &self.zbuf, &self.cam, la.vec3(0.0, 0.0, 0.0), la.vec3(0.0, 0.0, 0.6), pack_rgb(80, 140, 240), true)
+
+    let t = self.player.time
+
+    if self.scene_idx == 0 {
+        // Scene 0: Articulated Crane + optional FABRIK IK + service_pod socket
+        let cc = if self.use_baked { &self.crane_clip_baked } else { &self.crane_clip_raw }
+        ar.sample_clip_to_pose(cc, &self.crane_rig, null, t, &self.crane_pose)
+        self.crane_pose.eval_globals(&self.crane_rig)
+        let ik_target = la.vec3(1.15 * math.cos(t * am.PI), 1.65 + 0.35 * math.sin(t * 2.0 * am.PI), 0.75 * math.sin(t * am.PI))
+        if self.use_ik {
+            let chain = [
+                self.crane_rig.find_joint("shoulder"),
+                self.crane_rig.find_joint("elbow"),
+                self.crane_rig.find_joint("wrist"),
+                self.crane_rig.find_joint("gripper"),
+            ]
+            _ = aik.solve_fabrik(self.alloc, &self.crane_rig, &self.crane_pose, chain[0..4], ik_target, 12, 1e-3)
+            draw_diamond_3d(pix, &self.zbuf, &self.cam, ik_target, 0.14, pack_rgb(255, 210, 60))
+        }
+        if self.show_bones {
+            loop i in 0..self.crane_rig.joint_count() {
+                let p = self.crane_rig.joints.ptr[i].parent
+                let cur_p = pos_of(self.crane_pose.global.ptr[i])
+                if p >= 0 {
+                    let par_p = pos_of(self.crane_pose.global.ptr[p as i64])
+                    draw_line_3d(pix, &self.zbuf, &self.cam, par_p, cur_p, pack_rgb(100, 210, 255), true)
+                }
+                draw_diamond_3d(pix, &self.zbuf, &self.cam, cur_p, 0.08, pack_rgb(240, 140, 60))
+            }
+            let pod = pos_of(self.crane_pose.socket_global(&self.crane_rig, 0))
+            draw_diamond_3d(pix, &self.zbuf, &self.cam, pod, 0.11, pack_rgb(120, 255, 140))
+        }
+    } else if self.scene_idx == 1 {
+        // Scene 1: Maintenance Walker with masked upper-body reach over walking legs
+        ar.sample_clip_to_pose(&self.walker_walk, &self.walker_rig, null, t, &self.walker_pose)
+        ar.sample_clip_to_pose(&self.walker_reach, &self.walker_rig, null, t, &self.walker_scratch)
+        ab.blend_two(&self.walker_pose, &self.walker_scratch, 1.0, &self.upper_mask, &self.walker_pose)
+        self.walker_pose.eval_globals(&self.walker_rig)
+
+        loop i in 0..self.walker_rig.joint_count() {
+            let p = self.walker_rig.joints.ptr[i].parent
+            let cur_p = pos_of(self.walker_pose.global.ptr[i])
+            if p >= 0 {
+                let par_p = pos_of(self.walker_pose.global.ptr[p as i64])
+                let col = if i >= 7 { pack_rgb(255, 165, 80) } else { pack_rgb(110, 225, 160) }
+                draw_line_3d(pix, &self.zbuf, &self.cam, par_p, cur_p, col, true)
+            }
+            draw_diamond_3d(pix, &self.zbuf, &self.cam, cur_p, 0.06, pack_rgb(240, 240, 250))
+        }
+    } else {
+        // Scene 2: Deformed CPU Skinned Corrugated Elbow Sleeve + Radial Morph
+        self.sleeve_pose.reset_to_rest(&self.sleeve_rig)
+        let bend = 1.15 * math.sin(t * am.PI)
+        let e_fore = self.sleeve_rig.find_joint("forearm")
+        if e_fore >= 0 {
+            self.sleeve_pose.set_local(e_fore, am.Trs {
+                t: la.vec3(0.0, 1.1, 0.0),
+                r: am.Quat.from_axis_angle(la.vec3(0.0, 0.0, 1.0), bend),
+                s: la.vec3(1.0, 1.0, 1.0),
+            })
+        }
+        self.sleeve_pose.eval_globals(&self.sleeve_rig)
+        var pal = [la.Mat4.identity(); 2]
+        _ = self.sleeve_pose.compute_skin_palette(&self.sleeve_rig, la.Mat4.identity(), pal[0..2])
+        let mw = [0.5 + 0.5 * math.sin(t * 2.0 * am.PI)]
+        _ = ask.deform_mesh(
+            self.sleeve_verts.ptr[0..self.sleeve_verts.len],
+            self.sleeve_deltas.ptr[0..self.sleeve_deltas.len],
+            mw[0..1],
+            pal[0..2],
+            self.sleeve_out.ptr[0..self.sleeve_out.len],
+        )
+        if self.show_skin {
+            var ti: i64 = 0
+            loop ti + 2 < self.sleeve_tris.len {
+                let va = self.sleeve_out.ptr[self.sleeve_tris.ptr[ti] as i64]
+                let vb = self.sleeve_out.ptr[self.sleeve_tris.ptr[ti + 1] as i64]
+                let vc = self.sleeve_out.ptr[self.sleeve_tris.ptr[ti + 2] as i64]
+                let fnrm = vb.pos.sub(va.pos).cross(vc.pos.sub(va.pos))
+                draw_tri_3d(pix, &self.zbuf, &self.cam, va.pos, vb.pos, vc.pos, fnrm, 90.0, 185.0, 235.0)
+                ti += 3
+            }
+        }
+        if self.show_bones {
+            let p0 = pos_of(self.sleeve_pose.global.ptr[0])
+            let p1 = pos_of(self.sleeve_pose.global.ptr[1])
+            draw_line_3d(pix, &self.zbuf, &self.cam, p0, p1, pack_rgb(255, 220, 80), true)
+            draw_diamond_3d(pix, &self.zbuf, &self.cam, p1, 0.08, pack_rgb(255, 120, 80))
+        }
+    }
+
+    // Bottom timeline bar + marker ticks + playhead + scene status pills
+    let bar_y = h - 42
+    fill_rect_2d(pix, 0, bar_y, w, 42, pack_rgb(20, 24, 30))
+    fill_rect_2d(pix, 16, bar_y + 18, w - 32, 8, pack_rgb(48, 56, 68))
+    let u_t = math.clamp_f64(t / 2.0, 0.0, 1.0)
+    let fill_w = ((w - 32) as f64 * u_t) as i32
+    fill_rect_2d(pix, 16, bar_y + 18, fill_w, 8, pack_rgb(76, 175, 245))
+    // Marker ticks
+    fill_rect_2d(pix, 16 + (w - 32) / 2, bar_y + 12, 3, 20, pack_rgb(255, 200, 60))
+    // Playhead knob
+    fill_rect_2d(pix, 14 + fill_w, bar_y + 10, 6, 24, pack_rgb(245, 248, 255))
+    // Scene indicator pills (top-left)
+    loop s in 0..3 {
+        let pcol = if s as i32 == self.scene_idx { pack_rgb(76, 175, 245) } else { pack_rgb(46, 54, 64) }
+        fill_rect_2d(pix, 14 + (s as i32) * 30, 12, 24, 12, pcol)
+    }
+}
+
+// ===========================================================================
+// kit.window.run Handler Implementation (Live & --smoke Win32 Window)
+// ===========================================================================
+
+fn LabApp.ready(self: *LabApp, cx: *run.Context) {
+    self.win = cx.app.create_window(run.WindowConfig {
+        title: "Strata Animation Lab — [1/2/3] Scene  [Space] Play  [I] IK  [B] Baked  [Esc] Quit",
+        width: self.buf.pixels.width as i64,
+        height: self.buf.pixels.height as i64,
+    }) catch {
+        cx.quit()
+        return
+    }
+    _ = presenter.attach(cx.app, self.win, &self.buf)
+    self.step_and_render(0.0)
+    cx.app.request_redraw(self.win)
+}
+
+fn LabApp.event(self: *LabApp, cx: *run.Context, ev: run.Event) {
+    match ev.kind {
+        run.EventKind.Resized(w, h) => {
+            self.ensure_size(w as i32, h as i32)
+            self.step_and_render(0.0)
+            cx.app.request_redraw(self.win)
+        }
+        run.EventKind.KeyDown(key, _scan, _rep) => {
+            if key == run.ESCAPE { cx.app.close_window(self.win) }
+            if key == run.SPACE { if self.player.playing { self.player.pause() } else { self.player.play() } }
+            if key == 37 { self.player.pause(); self.player.seek(&self.crane_clip_raw, math.max_f64(0.0, self.player.time - 1.0 / 60.0), null) } // Left
+            if key == 39 { self.player.pause(); self.player.seek(&self.crane_clip_raw, math.min_f64(2.0, self.player.time + 1.0 / 60.0), null) } // Right
+            if key == 49 { self.scene_idx = 0 } // '1'
+            if key == 50 { self.scene_idx = 1 } // '2'
+            if key == 51 { self.scene_idx = 2 } // '3'
+            if key == 82 { self.player.rate = -self.player.rate } // 'R'
+            if key == 73 { self.use_ik = !self.use_ik } // 'I'
+            if key == 66 { self.use_baked = !self.use_baked } // 'B'
+            if key == 83 { self.show_skin = !self.show_skin } // 'S'
+            if key == 75 { self.show_bones = !self.show_bones } // 'K'
+            if key == 76 { // 'L' cycle wrap
+                if self.player.wrap == ap.WrapMode.Loop { self.player.wrap = ap.WrapMode.PingPong } else if self.player.wrap == ap.WrapMode.PingPong { self.player.wrap = ap.WrapMode.Once } else { self.player.wrap = ap.WrapMode.Loop }
+            }
+        }
+        run.EventKind.MouseDown(btn, x, y) => {
+            if btn == run.MouseButton.Left {
+                if (y as i32) >= self.buf.pixels.height - 42 {
+                    self.dragging_timeline = true
+                    let u = math.clamp_f64(((x - 16) as f64) / ((self.buf.pixels.width - 32) as f64), 0.0, 1.0)
+                    self.player.seek(&self.crane_clip_raw, u * 2.0, null)
+                } else {
+                    self.dragging_cam = true
+                    self.last_mx = x as f64; self.last_my = y as f64
+                }
+            }
+        }
+        run.EventKind.MouseUp(_btn, _x, _y) => {
+            self.dragging_cam = false
+            self.dragging_timeline = false
+        }
+        run.EventKind.MouseMoved(x, y) => {
+            if self.dragging_timeline {
+                let u = math.clamp_f64(((x - 16) as f64) / ((self.buf.pixels.width - 32) as f64), 0.0, 1.0)
+                self.player.seek(&self.crane_clip_raw, u * 2.0, null)
+            } else if self.dragging_cam {
+                let dx = (x as f64) - self.last_mx
+                let dy = (y as f64) - self.last_my
+                self.cam.yaw -= dx * 0.008
+                self.cam.pitch = math.clamp_f64(self.cam.pitch + dy * 0.008, -1.2, 1.3)
+                self.last_mx = x as f64; self.last_my = y as f64
+            }
+        }
+        run.EventKind.Wheel(_hx, vy) => {
+            self.cam.dist = math.clamp_f64(self.cam.dist - vy * 0.35, 1.8, 12.0)
+        }
+        _ => {}
+    }
+}
+
+fn LabApp.frame(self: *LabApp, cx: *run.Context) {
+    if self.smoke_mode {
+        // Bounded unattended live Win32 smoke: advance across scenes, resize, log distinct hashes, close cleanly
+        if self.smoke_frame == 2 { self.scene_idx = 1; self.ensure_size(640, 400) }
+        if self.smoke_frame == 4 { self.scene_idx = 2 }
+        self.step_and_render(0.25)
+        cx.app.request_redraw(self.win)
+        let h = fnv1a_pixels(self.buf.pixels)
+        var seen = false
+        loop i in 0..(self.smoke_frame as i64) {
+            if self.smoke_hashes[i] == h { seen = true }
+        }
+        if self.smoke_frame < 8 {
+            self.smoke_hashes[self.smoke_frame as i64] = h
+            if !seen { self.smoke_distinct += 1 }
+        }
+        self.smoke_frame += 1
+        if self.smoke_frame >= 6 {
+            io.print("SMOKE_OK frames=6 distinct="); io.println_i64(self.smoke_distinct as i64)
+            cx.app.close_window(self.win)
+        }
+        return
+    }
+    let dt = if cx.dt > 0.0 && cx.dt < 0.1 { cx.dt } else { 1.0 / 60.0 }
+    self.step_and_render(dt)
+    cx.app.request_redraw(self.win)
+}
+
+fn run_headless(alloc: mem.Allocator) -> i64 {
+    _ = fs.mkdir_all("examples/out/anim")
+    let w: i32 = 400
+    let h: i32 = 300
+    var lab = LabApp.init(alloc, w, h, false)
+    defer lab.destroy()
+
+    // Contact sheet buffer: 3 panels side-by-side (1200 x 300)
+    var sheet = pb.PixelBuffer.new(alloc)
+    defer sheet.free()
+    _ = sheet.resize(w * 3, h)
+
+    let paths = [
+        "examples/out/anim/lab_crane.png",
+        "examples/out/anim/lab_walker.png",
+        "examples/out/anim/lab_sleeve.png",
+    ]
+    let times = [0.45, 0.35, 0.55]
+
+    loop s in 0..3 {
+        lab.scene_idx = s as i32
+        lab.player.seek(&lab.crane_clip_raw, times[s], null)
+        lab.step_and_render(0.0)
+        if !save_pixels_png(alloc, lab.buf.pixels, paths[s]) {
+            io.println("error: failed to save headless png")
+            return 2
+        }
+        let h_px = fnv1a_pixels(lab.buf.pixels)
+        io.print("HEADLESS scene="); io.print_i64(s); io.print(" hash="); io.println_i64((h_px & 0x7fffffff) as i64)
+        // Blit into contact sheet
+        let dst_d = sheet.pixels.data
+        let src_d = lab.buf.pixels.data
+        if dst_d != null && src_d != null {
+            loop y in 0..(h as i64) {
+                loop x in 0..(w as i64) {
+                    dst_d[y * (sheet.pixels.stride as i64) + (s * (w as i64)) + x] =
+                        src_d[y * (lab.buf.pixels.stride as i64) + x]
+                }
+            }
+        }
+    }
+    if !save_pixels_png(alloc, sheet.pixels, "examples/out/anim/lab_contact_sheet.png") {
+        io.println("error: failed to save contact sheet")
+        return 3
+    }
+    io.println("HEADLESS_OK contact_sheet=examples/out/anim/lab_contact_sheet.png")
+    return 0
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    var argv = env.args(alloc)
+    defer env.free_args(&argv, alloc)
+
+    var smoke = false
+    var headless = false
+    loop i in 1..argv.len {
+        if str_eq(argv.ptr[i], "--smoke") { smoke = true }
+        if str_eq(argv.ptr[i], "--headless") { headless = true }
+    }
+    if headless { return run_headless(alloc) }
+
+    var a = run.App.new(alloc) catch { return 1 }
+    defer a.free()
+    var lab = LabApp.init(alloc, 800, 520, smoke)
+    defer lab.destroy()
+    run.run(a, &lab, run.ControlFlow.Poll)
+    if smoke && lab.smoke_distinct < 4 { return 4 }
+    return 0
+}

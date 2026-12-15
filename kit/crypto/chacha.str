@@ -1,0 +1,561 @@
+//! The ChaCha20 stream cipher, the Poly1305 authenticator and the ChaCha20-Poly1305 AEAD
+//! (RFC 8439).
+
+use std.bits
+use std.mem
+use kit.crypto.ct
+use std.hash
+use kit.crypto.ct as ct_mod
+test use std.testing
+
+// ---------------------------------------------------------------------------
+// RFC 8439 ChaCha20 Stream Cipher
+// ---------------------------------------------------------------------------
+
+up type CryptoErr =
+    | InvalidKeyLen
+    | InvalidNonceLen
+    | AuthFailed
+    // The 32-bit block counter would run out before the message does.
+    | TooLong
+
+fn rotl32(x: u32, b: u32) -> u32 {
+    return bits.rotl(x, b)
+}
+
+fn read_u32_le(p: *u8) -> u32 {
+    return (p[0] as u32) | ((p[1] as u32) << 8) | ((p[2] as u32) << 16) | ((p[3] as u32) << 24)
+}
+
+fn write_u32_le(p: *u8, v: u32) {
+    p[0] = (v & 0xff) as u8
+    p[1] = ((v >> 8) & 0xff) as u8
+    p[2] = ((v >> 16) & 0xff) as u8
+    p[3] = ((v >> 24) & 0xff) as u8
+}
+
+fn chacha_qr(s: *u32, a: i64, b: i64, c: i64, d: i64) {
+    s[a] = s[a] +% s[b]
+    s[d] = rotl32(s[d] ^ s[a], 16)
+    s[c] = s[c] +% s[d]
+    s[b] = rotl32(s[b] ^ s[c], 12)
+    s[a] = s[a] +% s[b]
+    s[d] = rotl32(s[d] ^ s[a], 8)
+    s[c] = s[c] +% s[d]
+    s[b] = rotl32(s[b] ^ s[c], 7)
+}
+
+// The cipher's state for a key, block counter and nonce: four constants, the key, the counter in
+// word 12 and the nonce.
+fn setup(key: []u8, counter: u32, nonce: []u8) -> [16]u32 {
+    var st: [16]u32 = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574, 0, 0, 0, 0, 0, 0, 0, 0, counter, 0, 0, 0]
+    loop i in 0..8 { st[4 + i] = read_u32_le(&key[i * 4]) }
+    loop i in 0..3 { st[13 + i] = read_u32_le(&nonce[i * 4]) }
+    return st
+}
+
+// The 64-byte keystream block for `state`, as words: twenty rounds, then the state added back.
+fn keystream(state: *u32, out: *u32) {
+    loop i in 0..16 { out[i] = state[i] }
+    loop round in 0..10 {
+        chacha_qr(out, 0, 4, 8, 12)
+        chacha_qr(out, 1, 5, 9, 13)
+        chacha_qr(out, 2, 6, 10, 14)
+        chacha_qr(out, 3, 7, 11, 15)
+        chacha_qr(out, 0, 5, 10, 15)
+        chacha_qr(out, 1, 6, 11, 12)
+        chacha_qr(out, 2, 7, 8, 13)
+        chacha_qr(out, 3, 4, 9, 14)
+    }
+    loop i in 0..16 { out[i] +%= state[i] }
+}
+
+/// Generate a single 64-byte RFC 8439 ChaCha20 keystream block into `out64`.
+up fn chacha20_block(key: []u8, counter: u32, nonce: []u8, out64: *u8) -> void ! CryptoErr {
+    if key.len != 32 { return err(CryptoErr.InvalidKeyLen) }
+    if nonce.len != 12 { return err(CryptoErr.InvalidNonceLen) }
+    var state = setup(key, counter, nonce)
+    var words: [16]u32 = [0; 16]
+    keystream(&state[0], &words[0])
+    loop i in 0..16 { write_u32_le(&out64[i * 4], words[i]) }
+    return ok()
+}
+
+// Whether `bytes` of keystream starting at block `counter` stay within the 32-bit block count.
+fn fits(counter: u32, bytes: i64) -> bool {
+    return (bytes + 63) / 64 <= (1 << 32) - counter as i64
+}
+
+/// Encrypt or decrypt `data` in place using RFC 8439 ChaCha20, its first block numbered
+/// `counter`. `TooLong` when the 32-bit block counter would run out before the data does,
+/// which would repeat the keystream; the data is then left as it was.
+up fn chacha20_xor_inplace(key: []u8, counter: u32, nonce: []u8, data: []u8) -> i64 ! CryptoErr {
+    if key.len != 32 { return err(CryptoErr.InvalidKeyLen) }
+    if nonce.len != 12 { return err(CryptoErr.InvalidNonceLen) }
+    if !fits(counter, data.len) { return err(CryptoErr.TooLong) }
+    var state = setup(key, counter, nonce)
+    var ks: [16]u32 = [0; 16]
+    let ks_bytes = &ks[0] as *u8
+    var offset: i64 = 0
+    loop offset < data.len {
+        keystream(&state[0], &ks[0])
+        // The words are little-endian in memory, as the keystream's bytes are.
+        if data.len - offset >= 64 {
+            let d = &data[offset] as *u64
+            let k = &ks[0] as *u64
+            loop j in 0..8 { d[j] = d[j] ^ k[j] }
+            offset += 64
+        } else {
+            loop j in 0..data.len - offset { data[offset + j] ^= ks_bytes[j] }
+            offset = data.len
+        }
+        // The last block may be numbered 0xffffffff: the count wraps after it, unused.
+        state[12] +%= 1
+    }
+    return ok(data.len)
+}
+
+/// Encrypt or decrypt `data` into new bytes from `arena` using RFC 8439 ChaCha20.
+/// `TooLong` as for `chacha20_xor_inplace`, before anything is allocated.
+up fn chacha20_xor(key: []u8, counter: u32, nonce: []u8, data: []u8, arena: mem.Allocator) -> []u8 ! CryptoErr {
+    if !fits(counter, data.len) { return err(CryptoErr.TooLong) }
+    let out = mem.alloc_bytes(arena, data.len + 1)
+    if data.len > 0 {
+        mem.copy_bytes(out, data.ptr, data.len)
+    }
+    out[data.len] = 0
+    let slice = out[0..data.len]
+    let _ = try chacha20_xor_inplace(key, counter, nonce, slice)
+    return ok(slice)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8439 Poly1305 One-Time Authenticator & ChaCha20-Poly1305 AEAD
+// ---------------------------------------------------------------------------
+
+up type Poly1305Tag = {
+    bytes: [16]u8,
+}
+
+fn write_u64_le_buf(p: *u8, v: u64) {
+    p[0] = (v & 0xff) as u8
+    p[1] = ((v >> 8) & 0xff) as u8
+    p[2] = ((v >> 16) & 0xff) as u8
+    p[3] = ((v >> 24) & 0xff) as u8
+    p[4] = ((v >> 32) & 0xff) as u8
+    p[5] = ((v >> 40) & 0xff) as u8
+    p[6] = ((v >> 48) & 0xff) as u8
+    p[7] = ((v >> 56) & 0xff) as u8
+}
+
+// Poly1305 in progress: the clamped key `r` in 26-bit limbs, `r` times 5 for the reduction, and the
+// accumulator `h`, all in radix 2^26 so every product fits in 64 bits.
+type Poly = {
+    r0: u64, r1: u64, r2: u64, r3: u64, r4: u64,
+    s1: u64, s2: u64, s3: u64, s4: u64,
+    h0: u64 = 0, h1: u64 = 0, h2: u64 = 0, h3: u64 = 0, h4: u64 = 0,
+}
+
+fn poly_init(key32: []u8) -> Poly {
+    let t0 = read_u32_le(&key32[0]) as u64
+    let t1 = read_u32_le(&key32[4]) as u64
+    let t2 = read_u32_le(&key32[8]) as u64
+    let t3 = read_u32_le(&key32[12]) as u64
+    // Clamped 26-bit limbs of r.
+    let r0 = t0 & 0x03ffffff
+    let r1 = ((t0 >> 26) | (t1 << 6)) & 0x03ffff03
+    let r2 = ((t1 >> 20) | (t2 << 12)) & 0x03ffc0ff
+    let r3 = ((t2 >> 14) | (t3 << 18)) & 0x03f03fff
+    let r4 = (t3 >> 8) & 0x000fffff
+    return Poly { r0: r0, r1: r1, r2: r2, r3: r3, r4: r4, s1: r1 * 5, s2: r2 * 5, s3: r3 * 5, s4: r4 * 5 }
+}
+
+// h = (h + block) * r mod 2^130 - 5, the block read as 128 bits plus `hibit` above them.
+fn poly_block(p: *Poly, blk: *u8, hibit: u64) {
+    let u0 = read_u32_le(&blk[0]) as u64
+    let u1 = read_u32_le(&blk[4]) as u64
+    let u2 = read_u32_le(&blk[8]) as u64
+    let u3 = read_u32_le(&blk[12]) as u64
+    let h0 = p.h0 + (u0 & 0x03ffffff)
+    let h1 = p.h1 + (((u0 >> 26) | (u1 << 6)) & 0x03ffffff)
+    let h2 = p.h2 + (((u1 >> 20) | (u2 << 12)) & 0x03ffffff)
+    let h3 = p.h3 + (((u2 >> 14) | (u3 << 18)) & 0x03ffffff)
+    let h4 = p.h4 + ((u3 >> 8) | hibit)
+
+    let d0 = h0 * p.r0 + h1 * p.s4 + h2 * p.s3 + h3 * p.s2 + h4 * p.s1
+    let d1 = h0 * p.r1 + h1 * p.r0 + h2 * p.s4 + h3 * p.s3 + h4 * p.s2
+    let d2 = h0 * p.r2 + h1 * p.r1 + h2 * p.r0 + h3 * p.s4 + h4 * p.s3
+    let d3 = h0 * p.r3 + h1 * p.r2 + h2 * p.r1 + h3 * p.r0 + h4 * p.s4
+    let d4 = h0 * p.r4 + h1 * p.r3 + h2 * p.r2 + h3 * p.r1 + h4 * p.r0
+
+    var c = d0 >> 26
+    p.h0 = d0 & 0x03ffffff
+    let d1c = d1 + c
+    c = d1c >> 26
+    p.h1 = d1c & 0x03ffffff
+    let d2c = d2 + c
+    c = d2c >> 26
+    p.h2 = d2c & 0x03ffffff
+    let d3c = d3 + c
+    c = d3c >> 26
+    p.h3 = d3c & 0x03ffffff
+    let d4c = d4 + c
+    c = d4c >> 26
+    p.h4 = d4c & 0x03ffffff
+    p.h0 += c * 5
+    c = p.h0 >> 26
+    p.h0 = p.h0 & 0x03ffffff
+    p.h1 += c
+}
+
+// Absorb `msg` sixteen bytes at a time, in place. A short last block is filled with zeros; with
+// `pad` it then counts as a whole block (the AEAD pads its parts so), otherwise a 1 byte ends it
+// and it has no high bit (plain Poly1305).
+fn poly_absorb(p: *Poly, msg: []u8, pad: bool) {
+    let whole = msg.len / 16
+    loop i in 0..whole { poly_block(p, &msg[i * 16], 1 << 24) }
+    let rest = msg.len - whole * 16
+    if rest == 0 { return }
+    var blk: [16]u8 = [0; 16]
+    mem.copy_bytes(&blk[0], &msg[whole * 16], rest)
+    if pad {
+        poly_block(p, &blk[0], 1 << 24)
+    } else {
+        blk[rest] = 1
+        poly_block(p, &blk[0], 0)
+    }
+}
+
+// The tag: h reduced fully mod 2^130 - 5, plus the key's second half, mod 2^128.
+fn poly_finish(p: *Poly, key32: []u8) -> Poly1305Tag {
+    var h0 = p.h0
+    var h1 = p.h1
+    var h2 = p.h2
+    var h3 = p.h3
+    var h4 = p.h4
+    var c = h1 >> 26
+    h1 = h1 & 0x03ffffff
+    h2 += c
+    c = h2 >> 26
+    h2 = h2 & 0x03ffffff
+    h3 += c
+    c = h3 >> 26
+    h3 = h3 & 0x03ffffff
+    h4 += c
+    c = h4 >> 26
+    h4 = h4 & 0x03ffffff
+    h0 += c * 5
+    c = h0 >> 26
+    h0 = h0 & 0x03ffffff
+    h1 += c
+
+    // g = h + 5 - 2^130: when that does not go below zero, h was at least 2^130 - 5 and g is h's
+    // value reduced. Chosen by mask, so the time taken does not depend on h.
+    var g0 = h0 + 5
+    c = g0 >> 26
+    g0 = g0 & 0x03ffffff
+    var g1 = h1 + c
+    c = g1 >> 26
+    g1 = g1 & 0x03ffffff
+    var g2 = h2 + c
+    c = g2 >> 26
+    g2 = g2 & 0x03ffffff
+    var g3 = h3 + c
+    c = g3 >> 26
+    g3 = g3 & 0x03ffffff
+    let g4 = h4 + c -% (1 << 26)
+    let keep_g = (g4 >> 63) -% 1
+    h0 = (h0 & ~keep_g) | (g0 & keep_g)
+    h1 = (h1 & ~keep_g) | (g1 & keep_g)
+    h2 = (h2 & ~keep_g) | (g2 & keep_g)
+    h3 = (h3 & ~keep_g) | (g3 & keep_g)
+    h4 = (h4 & ~keep_g) | (g4 & keep_g)
+
+    var f0 = (h0 | (h1 << 26)) & 0xffffffff
+    var f1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffff
+    var f2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffff
+    var f3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffff
+    f0 += read_u32_le(&key32[16]) as u64
+    f1 += (read_u32_le(&key32[20]) as u64) + (f0 >> 32)
+    f2 += (read_u32_le(&key32[24]) as u64) + (f1 >> 32)
+    f3 += (read_u32_le(&key32[28]) as u64) + (f2 >> 32)
+
+    var tag = Poly1305Tag { bytes: [0; 16] }
+    write_u32_le(&tag.bytes[0], (f0 & 0xffffffff) as u32)
+    write_u32_le(&tag.bytes[4], (f1 & 0xffffffff) as u32)
+    write_u32_le(&tag.bytes[8], (f2 & 0xffffffff) as u32)
+    write_u32_le(&tag.bytes[12], (f3 & 0xffffffff) as u32)
+    return tag
+}
+
+/// Compute RFC 8439 Poly1305 16-byte MAC using constant-time radix-2^26 arithmetic.
+up fn poly1305_mac(key32: []u8, msg: []u8) -> Poly1305Tag ! CryptoErr {
+    if key32.len != 32 { return err(CryptoErr.InvalidKeyLen) }
+    var p = poly_init(key32)
+    poly_absorb(&p, msg, false)
+    return ok(poly_finish(&p, key32))
+}
+
+// The AEAD's tag: Poly1305, keyed by block 0, over the padded associated data, the padded
+// ciphertext and their lengths. Each part is absorbed where it is.
+fn aead_compute_tag(key: []u8, nonce: []u8, aad: []u8, ct: []u8) -> Poly1305Tag ! CryptoErr {
+    var block0: [64]u8 = [0; 64]
+    let _ = try chacha20_block(key, 0, nonce, &block0[0])
+    let poly_key = block0[0..32]
+    var p = poly_init(poly_key)
+    poly_absorb(&p, aad, true)
+    poly_absorb(&p, ct, true)
+    var lengths: [16]u8 = [0; 16]
+    write_u64_le_buf(&lengths[0], aad.len as u64)
+    write_u64_le_buf(&lengths[8], ct.len as u64)
+    poly_block(&p, &lengths[0], 1 << 24)
+    return ok(poly_finish(&p, poly_key))
+}
+
+/// RFC 8439 ChaCha20-Poly1305 AEAD seal: encrypts `plaintext` and authenticates `(aad, ciphertext)`.
+up fn aead_seal(
+    key: []u8,
+    nonce: []u8,
+    aad: []u8,
+    plaintext: []u8,
+    arena: mem.Allocator,
+) -> ([]u8, Poly1305Tag) ! CryptoErr {
+    let ct = try chacha20_xor(key, 1, nonce, plaintext, arena)
+    let tag = try aead_compute_tag(key, nonce, aad, ct)
+    return ok((ct, tag))
+}
+
+/// RFC 8439 ChaCha20-Poly1305 AEAD open: verifies `tag` in constant time before decrypting.
+/// Returns `CryptoErr.AuthFailed` if authentication fails.
+up fn aead_open(
+    key: []u8,
+    nonce: []u8,
+    aad: []u8,
+    ciphertext: []u8,
+    tag: Poly1305Tag,
+    arena: mem.Allocator,
+) -> []u8 ! CryptoErr {
+    if !fits(1, ciphertext.len) { return err(CryptoErr.TooLong) }
+    let expected = try aead_compute_tag(key, nonce, aad, ciphertext)
+    if !ct.eq(tag.bytes[0..16], expected.bytes[0..16]) {
+        return err(CryptoErr.AuthFailed)
+    }
+    return chacha20_xor(key, 1, nonce, ciphertext, arena)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "siphash and chacha20" {
+    // 1. Official SipHash-2-4 Appendix A test vectors
+    let k0: u64 = 0x0706050403020100
+    let k1: u64 = 0x0f0e0d0c0b0a0908
+    assert(hash.siphash24_str(k0, k1, "") == 0x726fdb47dd0e0e31)
+
+    var msg15: [15]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    assert(hash.siphash24(k0, k1, msg15[0..15]) == 0xa129ca6149be45e5)
+    assert(hash.siphash24_str(k0, k1, "strata") != hash.siphash24_str(k0 + 1, k1, "strata"))
+
+    // 2. Official RFC 8439 Section 2.4.2 ChaCha20 test vector (114 bytes -> 2 blocks)
+    var key: [32]u8 = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ]
+    var nonce: [12]u8 = [0, 0, 0, 0, 0, 0, 0, 0x4a, 0, 0, 0, 0]
+    let pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    assert(pt.len == 114)
+
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    let ct = chacha20_xor(key[0..32], 1, nonce[0..12], pt.ptr[0..pt.len], &arena) catch { assert(false)
+    return }
+    assert(ct.len == 114)
+    // First 16 bytes of RFC 8439 2.4.2 ciphertext
+    var exp_head: [16]u8 = [
+        0x6e, 0x2e, 0x35, 0x9a, 0x25, 0x68, 0xf9, 0x80,
+        0x41, 0xba, 0x07, 0x28, 0xdd, 0x0d, 0x69, 0x81,
+    ]
+    assert(ct_mod.eq(ct[0..16], exp_head[0..16]))
+    // Last 5 bytes of RFC 8439 2.4.2 ciphertext
+    var exp_tail: [5]u8 = [0x78, 0x5e, 0x42, 0x87, 0x4d]
+    assert(ct_mod.eq(ct[109..114], exp_tail[0..5]))
+
+    // Round-trip decrypt
+    let dec = chacha20_xor(key[0..32], 1, nonce[0..12], ct, &arena) catch { assert(false)
+    return }
+    assert(ct_mod.eq(dec, pt.ptr[0..pt.len]))
+
+    // Error paths
+    var errs: i64 = 0
+    let _ = chacha20_xor(key[0..16], 1, nonce[0..12], pt.ptr[0..4], &arena) catch |e| {
+        if e == CryptoErr.InvalidKeyLen { errs += 1 }
+        ct[0..0]
+    }
+    let _ = chacha20_xor(key[0..32], 1, nonce[0..8], pt.ptr[0..4], &arena) catch |e| {
+        if e == CryptoErr.InvalidNonceLen { errs += 1 }
+        ct[0..0]
+    }
+    assert(errs == 2)
+}
+
+test "poly1305 and chacha20 poly1305 aead" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    // 1. Official RFC 8439 Section 2.5.2 Poly1305 test vector
+    var pkey: [32]u8 = [
+        0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33,
+        0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06, 0xa8,
+        0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd,
+        0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
+    ]
+    let pmsg = "Cryptographic Forum Research Group"
+    let ptag = poly1305_mac(pkey[0..32], pmsg.ptr[0..pmsg.len]) catch { assert(false)
+    return }
+    var exp_ptag: [16]u8 = [
+        0xa8, 0x06, 0x1d, 0xc1, 0x30, 0x51, 0x36, 0xc6,
+        0xc2, 0x2b, 0x8b, 0xaf, 0x0c, 0x01, 0x27, 0xa9,
+    ]
+    assert(ct_mod.eq(ptag.bytes[0..16], exp_ptag[0..16]))
+
+    // 2. Official RFC 8439 Section 2.8.2 ChaCha20-Poly1305 AEAD test vector
+    var akey: [32]u8 = [
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+        0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+        0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+        0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
+    ]
+    var anonce: [12]u8 = [
+        0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+    ]
+    var aad: [12]u8 = [
+        0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+    ]
+    let pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+
+    let (ct, tag) = aead_seal(
+        akey[0..32],
+        anonce[0..12],
+        aad[0..12],
+        pt.ptr[0..pt.len],
+        &arena,
+    ) catch { assert(false)
+    return }
+
+    var exp_ct_head: [16]u8 = [
+        0xd3, 0x1a, 0x8d, 0x34, 0x64, 0x8e, 0x60, 0xdb,
+        0x7b, 0x86, 0xaf, 0xbc, 0x53, 0xef, 0x7e, 0xc2,
+    ]
+    var exp_tag: [16]u8 = [
+        0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a,
+        0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91,
+    ]
+    assert(ct.len == 114)
+    assert(ct_mod.eq(ct[0..16], exp_ct_head[0..16]))
+    assert(ct_mod.eq(tag.bytes[0..16], exp_tag[0..16]))
+
+    // 3. AEAD open round-trip + tamper detection
+    let opened = aead_open(
+        akey[0..32],
+        anonce[0..12],
+        aad[0..12],
+        ct,
+        tag,
+        &arena,
+    ) catch { assert(false)
+    return }
+    assert(ct_mod.eq(opened, pt.ptr[0..pt.len]))
+
+    // Tamper 1 bit of tag -> AuthFailed
+    var bad_tag = tag
+    bad_tag.bytes[0] = bad_tag.bytes[0] ^ 1
+    var auth_failed = false
+    let _ = aead_open(akey[0..32], anonce[0..12], aad[0..12], ct, bad_tag, &arena) catch |e| {
+        if e == CryptoErr.AuthFailed { auth_failed = true }
+        ct[0..0]
+    }
+    assert(auth_failed)
+
+    // Tamper 1 bit of AAD -> AuthFailed
+    aad[0] = aad[0] ^ 1
+    auth_failed = false
+    let _ = aead_open(akey[0..32], anonce[0..12], aad[0..12], ct, tag, &arena) catch |e| {
+        if e == CryptoErr.AuthFailed { auth_failed = true }
+        ct[0..0]
+    }
+    assert(auth_failed)
+}
+
+test "bug214 aead tags parts in place as rfc8439 pads them" {
+    var key: [32]u8 = [0; 32]
+    loop i in 0..32 { key[i] = (i * 7 + 3) as u8 }
+    var nonce: [12]u8 = [4; 12]
+    var aad: [40]u8 = [0; 40]
+    loop i in 0..40 { aad[i] = (i * 11 + 1) as u8 }
+    var pt: [40]u8 = [0; 40]
+    loop i in 0..40 { pt[i] = (i * 5 + 9) as u8 }
+    var block0: [64]u8 = [0; 64]
+    chacha20_block(key[0..32], 0, nonce[0..12], &block0[0]) catch { assert(false)
+    return }
+    var cases = 0
+    // The sealed and opened texts, from an arena: 1,681 of each.
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop a in 0..41 {
+        loop n in 0..41 {
+            let (ctext, tag) = aead_seal(key[0..32], nonce[0..12], aad[0..a], pt[0..n], &arena) catch { assert(false)
+            return }
+            var buf: [128]u8 = [0; 128]
+            var at: i64 = 0
+            loop i in 0..a { buf[at + i] = aad[i] }
+            at += (a + 15) / 16 * 16
+            loop i in 0..n { buf[at + i] = ctext[i] }
+            at += (n + 15) / 16 * 16
+            buf[at] = a as u8
+            buf[at + 8] = n as u8
+            at += 16
+            let want = poly1305_mac(block0[0..32], buf[0..at]) catch { assert(false)
+            return }
+            assert(ct.eq(tag.bytes[0..16], want.bytes[0..16]))
+            let back = aead_open(key[0..32], nonce[0..12], aad[0..a], ctext, tag, &arena) catch { assert(false)
+            return }
+            loop i in 0..n { if back[i] != pt[i] { assert(false)
+            return } }
+            cases += 1
+        }
+    }
+    assert(cases == 1681)
+}
+
+test "bug213 chacha refuses a message its block counter cannot cover" {
+    var key: [32]u8 = [1; 32]
+    var nonce: [12]u8 = [2; 12]
+    var data: [128]u8 = [0; 128]
+    // The block numbered 0xffffffff is the last there is: one block from it is fine.
+    let n = chacha20_xor_inplace(key[0..32], 0xffffffff, nonce[0..12], data[0..64]) catch { assert(false)
+    return }
+    assert(n == 64)
+    var refused = false
+    let _ = chacha20_xor_inplace(key[0..32], 0xffffffff, nonce[0..12], data[0..65]) catch |e| {
+        refused = e == CryptoErr.TooLong
+        0
+    }
+    assert(refused)
+    // Refused before any byte changed: bytes 64.. are still zero.
+    loop i in 64..128 { assert(data[i] == 0) }
+    // A pointer slice longer than 2^32 blocks is refused by the AEAD too, before it is read.
+    let p = &data[0]
+    let huge = p[0..(1 << 38)]
+    var too_long = false
+    let _ = aead_seal(key[0..32], nonce[0..12], data[0..0], huge, &testing.alloc) catch |e| {
+        too_long = e == CryptoErr.TooLong
+        assert(too_long)
+        return
+    }
+    assert(false)
+    return
+}

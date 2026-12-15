@@ -1,0 +1,394 @@
+//! Discover Windows font families and styles, and retain stable, reusable system faces.
+use kit.text.font
+use kit.text.blocks
+use std.utf8
+use std.mem
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.windows.Win32.Globalization as win
+
+type Name = { wide: [32]u16 = [0; 32], bytes: [128]u8 = [0; 128], len: i64 = 0 }
+
+fn encode(text: str, out: *u16) -> bool {
+    if text.len == 0 || text.len > 124 { return false }
+    loop i in 0..text.len { if text[i] == 0 { return false } }
+    let n = win.MultiByteToWideChar(win.CP_UTF8, win.MB_ERR_INVALID_CHARS, text.ptr, text.len as i32, out, 31)
+    if n <= 0 { return false }
+    out[n] = 0
+    return true
+}
+
+fn compare(a: *u16, b: *u16) -> i32 {
+    return (win.CompareStringOrdinal(a, -1, b, -1, 1) - win.CSTR_EQUAL) as i32
+}
+
+up type Entry = { label: Name = Name {}, weight: i32 = 400, italic: bool = false }
+up fn Entry.name(self: *Entry) -> str { return self.label.bytes[0..self.label.len] }
+
+/// An owned, sorted snapshot of family names or one family's available styles.
+up type Catalog = {
+    entries: ?*Entry = null, count: i64 = 0, capacity: i64 = 0,
+    styles: bool = false, failed: bool = false, family: [32]u16 = [0; 32],
+    alloc: mem.Allocator,
+}
+
+/// No names yet; they will come from `alloc`.
+up fn Catalog.new(alloc: mem.Allocator) -> Catalog {
+    return Catalog { alloc: alloc }
+}
+
+// `entries` of a `Catalog` whose `entries` is set: using one without is a bug.
+up fn Catalog.entries_of(owner: *Catalog) -> *Entry {
+    let p = owner.entries
+    if p == null {
+        panic("a Catalog used without its entries")
+    }
+    return p
+}
+up fn Catalog.free(self: *Catalog) {
+    let entries = self.entries
+    if entries != null { mem.free_array[Entry](self.alloc, entries, self.capacity) }
+    self.* = Catalog.new(self.alloc)
+}
+
+fn collect(lf: ?*gdi.LOGFONTW, metrics: ?*gdi.TEXTMETRICW, kind: u32, context: i64) -> i32 {
+    let list = context as *Catalog
+    // Windows always passes a font; carry on with the next one if it did not.
+    if lf == null || lf.lfFaceName[0] == 64 { return 1 }
+    var name = &lf.lfFaceName[0]
+    var entry = Entry {}
+    if list.styles {
+        if compare(name, &list.family[0]) != 0 { return 1 }
+        let details = lf as *gdi.ENUMLOGFONTEXW
+        name = &details.elfStyle[0]
+        entry.weight = lf.lfWeight
+        entry.italic = lf.lfItalic != 0
+        if name[0] == 0 { name = &lf.lfFaceName[0] }
+    }
+    loop i in 0..31 {
+        if name[i] == 0 { break }
+        entry.label.wide[i] = name[i]
+    }
+    let key = &entry.label.wide[0]
+    var lo: i64 = 0
+    var hi = list.count
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let other = &list.entries_of()[mid]
+        var order = compare(&other.label.wide[0], key)
+        if order == 0 && list.styles {
+            order = other.weight - entry.weight
+            if order == 0 && other.italic != entry.italic {
+                order = if other.italic { 1 as i32 } else { -1 as i32 }
+            }
+        }
+        if order == 0 { return 1 }
+        if order < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    let n = win.WideCharToMultiByte(win.CP_UTF8, 0, key, -1, &entry.label.bytes[0], 128, null, null)
+    if n <= 1 { return 1 }
+    entry.label.len = n as i64 - 1
+    if list.count == list.capacity {
+        let cap = if list.capacity == 0 { 16 as i64 } else { list.capacity * 2 }
+        let entries = list.entries
+        list.entries = if entries != null { mem.realloc_array[Entry](list.alloc, entries, list.capacity, cap) } else { mem.alloc_array[Entry](list.alloc, cap) }
+        list.capacity = cap
+    }
+    var i = list.count
+    loop i > lo {
+        list.entries_of()[i] = list.entries_of()[i - 1]
+        i -= 1
+    }
+    list.entries_of()[lo] = entry
+    list.count += 1
+    return 1
+}
+
+fn enumerate(list: *Catalog, dc: ?*u8, family: str) -> bool {
+    if dc == null { return false }
+    var next = Catalog.new(list.alloc)
+    next.styles = family.len > 0
+    var query = gdi.LOGFONTW { lfCharSet: gdi.DEFAULT_CHARSET }
+    if next.styles {
+        if !encode(family, &query.lfFaceName[0]) { return false }
+        next.family = query.lfFaceName
+    }
+    gdi.EnumFontFamiliesExW(dc, &query, collect, &next as i64, 0)
+    if next.failed || next.count == 0 { next.free()
+        return false }
+    list.free()
+    list.* = next
+    return true
+}
+
+up fn Catalog.load(self: *Catalog, dc: ?*u8) -> bool { return enumerate(self, dc, "") }
+up fn Catalog.load_styles(self: *Catalog, dc: ?*u8, family: str) -> bool {
+    return family.len > 0 && enumerate(self, dc, family)
+}
+up fn Catalog.find(self: *Catalog, name: str) -> ?*Entry {
+    var key: [32]u16 = [0; 32]
+    if !encode(name, &key[0]) { return null }
+    var lo: i64 = 0
+    var hi = self.count
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let entry = &self.entries_of()[mid]
+        let order = compare(&entry.label.wide[0], &key[0])
+        if order == 0 { return entry }
+        if order < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    return null
+}
+
+/// Prefer the requested slant, then the smallest absolute weight difference.
+up fn Catalog.closest(self: *Catalog, weight: i32, italic: bool) -> ?*Entry {
+    if !self.styles || weight < 1 || weight > 1000 { return null }
+    var best: ?*Entry = null
+    var score: i32 = 2147483647
+    loop i in 0..self.count {
+        let entry = &self.entries_of()[i]
+        var distance = entry.weight - weight
+        if distance < 0 { distance = -distance }
+        if italic != entry.italic { distance += 1001 }
+        if distance < score {
+            score = distance
+            best = entry
+        }
+    }
+    return best
+}
+
+type Slot = { family: [32]u16 = [0; 32], face: font.Face, next: ?*Slot = null }
+
+/// One cache per drawing context. A full cache refuses new faces so live layouts keep valid
+/// handles. Its faces are in memory from `alloc`.
+up type Cache = { dc: ?*u8 = null, first: ?*Slot = null, count: i64 = 0, limit: i64 = 128, alloc: mem.Allocator }
+
+/// An empty cache whose faces will come from `alloc`.
+up fn Cache.new(alloc: mem.Allocator) -> Cache {
+    return Cache { alloc: alloc }
+}
+
+up fn Cache.free(self: *Cache) {
+    loop {
+        let slot = self.first
+        if slot == null { break }
+        self.first = slot.next
+        slot.face.free()
+        mem.free_array[Slot](self.alloc, slot, 1)
+    }
+    self.count = 0
+    self.dc = null
+}
+
+/// Resolve a system face exactly by family. Reject silent family substitutions.
+up fn Cache.get(self: *Cache, dc: ?*u8, spec: font.Spec, scale: f64) -> ?*font.Face {
+    if dc == null || (self.dc != null && self.dc != dc) || !(scale > 0.0) { return null }
+    var name: [32]u16 = [0; 32]
+    if !encode(spec.family, &name[0]) { return null }
+    let em = spec.size * scale
+    var slot = self.first
+    loop slot != null {
+        let f = &slot.face
+        if f.em == em && f.weight == spec.weight && f.italic == spec.italic &&
+            compare(&slot.family[0], &name[0]) == 0 { return f }
+        slot = slot.next
+    }
+    if self.count >= self.limit { return null }
+    let fresh = mem.alloc_array[Slot](self.alloc, 1)
+    fresh.* = Slot { face: font.Face.new(self.alloc) }
+    if !fresh.face.load(dc, spec, scale) || !encode(fresh.face.family_name(), &fresh.family[0]) ||
+        compare(&fresh.family[0], &name[0]) != 0 {
+        fresh.face.free()
+        mem.free_array[Slot](self.alloc, fresh, 1)
+        return null
+    }
+    fresh.next = self.first
+    self.first = fresh
+    self.dc = dc
+    self.count += 1
+    return &fresh.face
+}
+
+up type Missing = { start: i64, end: i64, codepoint: u32 }
+/// The plan owns its ranges and borrows the faces. Offsets refer to the original document.
+up type Fallback = {
+    ranges: ?*font.FaceSpan = null, count: i64 = 0, capacity: i64 = 0,
+    missing: ?*Missing = null, missing_count: i64 = 0, missing_capacity: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+/// No plan yet; its ranges will come from `alloc`.
+up fn Fallback.new(alloc: mem.Allocator) -> Fallback {
+    return Fallback { alloc: alloc }
+}
+
+// `missing` of a `Fallback` whose `missing` is set: using one without is a bug.
+up fn Fallback.missing_of(owner: *Fallback) -> *Missing {
+    let p = owner.missing
+    if p == null {
+        panic("a Fallback used without its missing")
+    }
+    return p
+}
+
+// `ranges` of a `Fallback` whose `ranges` is set: using one without is a bug.
+up fn Fallback.ranges_of(owner: *Fallback) -> *font.FaceSpan {
+    let p = owner.ranges
+    if p == null {
+        panic("a Fallback used without its ranges")
+    }
+    return p
+}
+up fn Fallback.free(self: *Fallback) {
+    let ranges = self.ranges
+    if ranges != null { mem.free_array[font.FaceSpan](self.alloc, ranges, self.capacity) }
+    let missing = self.missing
+    if missing != null { mem.free_array[Missing](self.alloc, missing, self.missing_capacity) }
+    self.* = Fallback.new(self.alloc)
+}
+up fn Fallback.spans(self: *Fallback) -> []font.FaceSpan { return mem.view(self.ranges, self.count) }
+
+fn add_range(plan: *Fallback, span: font.FaceSpan) -> bool {
+    if plan.count > 0 {
+        let last = &plan.ranges_of()[plan.count - 1]
+        if last.end == span.start && last.face == span.face && last.baseline == span.baseline {
+            last.end = span.end
+            return true
+        }
+    }
+    if plan.count == plan.capacity {
+        let cap = if plan.capacity == 0 { 8 as i64 } else { plan.capacity * 2 }
+        let ranges = plan.ranges
+        plan.ranges = if ranges != null { mem.realloc_array[font.FaceSpan](plan.alloc, ranges, plan.capacity, cap) } else { mem.alloc_array[font.FaceSpan](plan.alloc, cap) }
+        plan.capacity = cap
+    }
+    plan.ranges_of()[plan.count] = span
+    plan.count += 1
+    return true
+}
+
+fn add_missing(plan: *Fallback, cp: u32, start: i64, end: i64) -> bool {
+    if plan.missing_count == plan.missing_capacity {
+        let cap = if plan.missing_capacity == 0 { 8 as i64 } else { plan.missing_capacity * 2 }
+        let missing = plan.missing
+        plan.missing = if missing != null { mem.realloc_array[Missing](plan.alloc, missing, plan.missing_capacity, cap) } else { mem.alloc_array[Missing](plan.alloc, cap) }
+        plan.missing_capacity = cap
+    }
+    plan.missing_of()[plan.missing_count] = Missing { start: start, end: end, codepoint: cp }
+    plan.missing_count += 1
+    return true
+}
+
+// Layout controls and variation selectors have no independent visible glyph.
+fn needs_glyph(cp: u32) -> bool {
+    return cp != 9 && cp != 0xAD && cp != 0x061C && cp != 0xFEFF &&
+        !(cp >= 0x200B && cp <= 0x200F) && !(cp >= 0x202A && cp <= 0x202E) &&
+        !(cp >= 0x2060 && cp <= 0x206F) && !(cp >= 0xFE00 && cp <= 0xFE0F) &&
+        !(cp >= 0xE0020 && cp <= 0xE007F) && !(cp >= 0xE0100 && cp <= 0xE01EF)
+}
+
+// How many characters of `cluster` need a glyph `face` lacks, each added to `report` when given.
+// Null when the text cannot be decoded, the face cannot be asked, or the report cannot grow.
+fn gaps(dc: ?*u8, face: *font.Face, cluster: str, offset: i64, report: ?*Fallback) -> ?i64 {
+    var at: i64 = 0
+    var count: i64 = 0
+    loop at < cluster.len {
+        let (cp, size) = utf8.decode_at(cluster, at) catch { return null }
+        if needs_glyph(cp) {
+            let glyph = face.glyph_index(dc, cp)
+            if glyph == null { return null }
+            if glyph == 0 {
+                if report != null && !add_missing(report, cp, offset + at, offset + at + size) { return null }
+                count += 1
+            }
+        }
+        at += size
+    }
+    return count
+}
+
+fn resolve_cluster(plan: *Fallback, dc: ?*u8, base: *font.Face, span: font.FaceSpan, cluster: str,
+    chain: []*font.Face) -> bool {
+    var best = span
+    let initial = gaps(dc, span.face, cluster, span.start, null)
+    if initial == null { return false }
+    var missing = initial
+    loop i in 0..chain.len {
+        if missing == 0 { break }
+        if chain[i] == span.face { continue }
+        let n = gaps(dc, chain[i], cluster, span.start, null)
+        if n == null { return false }
+        if n < missing {
+            best.face = chain[i]
+            missing = n
+        }
+    }
+    if missing > 0 && gaps(dc, best.face, cluster, span.start, plan) == null { return false }
+    if best.face == base && best.baseline == font.Baseline.Normal { return true }
+    return add_range(plan, best)
+}
+
+
+fn resolve_at(self: *Fallback, dc: ?*u8, base: ?*font.Face, source: blocks.Source, offset: i64,
+    styles: []font.FaceSpan, chain: []*font.Face) -> bool {
+    if dc == null || base == null || base.handle == null { return false }
+    loop i in 0..chain.len { if chain[i].handle == null { return false } }
+    var plan = Fallback.new(self.alloc)
+    defer plan.free()
+    var origin: i64 = 0
+    var style: i64 = 0
+    var line = font.Line.new(self.alloc)
+    defer line.free()
+    loop origin < source.len {
+        let row = source.line_at(origin)
+        let consumed = row.text.len + row.break_bytes
+        if consumed <= 0 || consumed > source.len - origin { return false }
+        var ascii = true
+        loop i in 0..row.text.len {
+            if row.text[i] >= 128 { ascii = false
+                break }
+        }
+        if !ascii && !line.shape(dc, base, row.text, font.Direction.LeftToRight) { return false }
+        var at: i64 = 0
+        loop at < row.text.len {
+            let end = if ascii { at + 1 } else { line.step(at, true, false) }
+            if end <= at { return false }
+            let start = offset + origin + at
+            loop style < styles.len && styles[style].end <= start { style += 1 }
+            var span = font.FaceSpan { start: start, end: offset + origin + end, face: base }
+            if style < styles.len && styles[style].start <= start {
+                span.face = styles[style].face
+                span.baseline = styles[style].baseline
+            }
+            let cluster: str = row.text.ptr[at..end]
+            if !resolve_cluster(&plan, dc, base, span, cluster, chain) { return false }
+            at = end
+        }
+        origin += consumed
+    }
+    self.free()
+    self.* = plan
+    plan = Fallback.new(self.alloc)
+    return true
+}
+
+/// Choose the earliest complete face for each cluster. For incomplete coverage prefer fewer gaps.
+up fn Fallback.resolve_source(self: *Fallback, dc: ?*u8, base: *font.Face, source: blocks.Source,
+    styles: []font.FaceSpan, chain: []*font.Face) -> bool {
+    if !font.valid_face_spans(styles, source.len) { return false }
+    return resolve_at(self, dc, base, source, 0, styles, chain)
+}
+
+/// Resolve a slice beginning at a logical line boundary. Styles and results use document offsets.
+/// Pass only intersecting styles. They may extend beyond either edge of the slice.
+up fn Fallback.resolve_segment(self: *Fallback, dc: ?*u8, base: *font.Face, text: str, offset: i64,
+    styles: []font.FaceSpan, chain: []*font.Face) -> bool {
+    if offset < 0 || offset > 9223372036854775807 - text.len ||
+        !font.valid_face_spans(styles, 9223372036854775807) { return false }
+    return resolve_at(self, dc, base, blocks.contiguous(text), offset, styles, chain)
+}
+
+up fn Fallback.resolve(self: *Fallback, dc: ?*u8, base: *font.Face, text: str, chain: []*font.Face) -> bool {
+    let none: ?*font.FaceSpan = null
+    return self.resolve_source(dc, base, blocks.contiguous(text), mem.view(none, 0), chain)
+}

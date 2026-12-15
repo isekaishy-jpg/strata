@@ -1,0 +1,167 @@
+use kit.window.run
+use kit.window.sys
+use kit.pixelbuffer.presenter
+use std.fmt
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.mem
+
+type Button = | None | Minimize | Maximize | Close
+
+type Inspector = {
+    id: run.WindowId = 0,
+    surface: presenter.GdiSurface = presenter.GdiSurface {},
+    scale: f64 = 1.0,
+    hovered: Button = Button.None,
+    pressed: Button = Button.None,
+}
+
+fn px(value: i32, scale: f64) -> i32 { return (value as f64 * scale + 0.5) as i32 }
+
+fn rectangle(x: i32, y: i32, right: i32, bottom: i32) -> fnd.RECT {
+    return fnd.RECT { left: x, top: y, right: right, bottom: bottom }
+}
+
+fn fill(dc: ?*u8, rect: fnd.RECT, color: u32) {
+    var bounds = rect
+    gdi.SetDCBrushColor(dc, color)
+    gdi.FillRect(dc, &bounds, gdi.GetStockObject(gdi.DC_BRUSH))
+}
+
+fn label(dc: ?*u8, rect: fnd.RECT, value: str, size: i32, color: u32, center: bool) {
+    var wide: [64]u16 = [0; 64]
+    var face: [16]u16 = [0; 16]
+    sys.utf8_to_wide("Segoe UI", &face[0], 16)
+    let n = sys.utf8_to_wide(value, &wide[0], 64)
+    let font = gdi.CreateFontW(-size, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, &face[0])
+    let old = gdi.SelectObject(dc, font)
+    gdi.SetTextColor(dc, color)
+    var bounds = rect
+    var flags = gdi.DT_VCENTER | gdi.DT_SINGLELINE | gdi.DT_END_ELLIPSIS
+    if center { flags = flags | gdi.DT_CENTER }
+    gdi.DrawTextW(dc, &wide[0], n as i32, &bounds, flags)
+    gdi.SelectObject(dc, old)
+    gdi.DeleteObject(font)
+}
+
+fn Inspector.layout(self: *Inspector, a: *run.App) {
+    self.scale = a.scale_factor(self.id)
+    a.set_titlebar_drag_area(self.id, px(44, self.scale) as i64, 0, 3 * px(48, self.scale) as i64)
+}
+
+fn Inspector.button_at(self: *Inspector, a: *run.App, x: i64, y: i64) -> Button {
+    let w = a.window_size(self.id).w
+    let unit = px(48, self.scale) as i64
+    if y < 0 || y >= px(44, self.scale) as i64 || x < 0 || x >= w { return Button.None }
+    if x >= w - unit { return Button.Close }
+    if x >= w - 2 * unit { return Button.Maximize }
+    if x >= w - 3 * unit { return Button.Minimize }
+    return Button.None
+}
+
+fn Inspector.event(self: *Inspector, cx: *run.Context, ev: run.Event) {
+    let a = cx.app
+    let previous_hover = self.hovered
+    let previous_press = self.pressed
+    match ev.kind {
+        run.EventKind.ScaleFactorChanged(scale) => {
+            self.layout(a)
+            a.request_redraw(self.id)
+        }
+        run.EventKind.MouseMoved(x, y) => self.hovered = self.button_at(a, x, y)
+        run.EventKind.MouseLeft => self.hovered = Button.None
+        run.EventKind.MouseCaptureLost => self.pressed = Button.None
+        run.EventKind.Focused(on) => { if !on { self.pressed = Button.None
+            self.hovered = Button.None } }
+        run.EventKind.MouseDown(b, x, y) => {
+            if b == run.MouseButton.Left {
+                self.hovered = self.button_at(a, x, y)
+                self.pressed = self.hovered
+            }
+        }
+        run.EventKind.MouseUp(b, x, y) => {
+            if b == run.MouseButton.Left {
+                let pressed = self.pressed
+                self.pressed = Button.None
+                self.hovered = self.button_at(a, x, y)
+                if pressed == self.hovered {
+                    match pressed {
+                        Button.Minimize => a.minimize(self.id)
+                        Button.Maximize => {
+                            if a.is_maximized(self.id) { a.restore(self.id) } else { a.maximize(self.id) }
+                        }
+                        Button.Close => a.request_close(self.id)
+                        Button.None => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if previous_hover != self.hovered || previous_press != self.pressed { a.request_redraw(self.id) }
+}
+
+fn Inspector.draw_button(self: *Inspector, canvas: run.PaintCanvas, rect: fnd.RECT, b: Button, glyph: str) {
+    if self.hovered == b {
+        var color: u32 = 0x51443A
+        if b == Button.Close { color = 0x3E37BA }
+        if self.pressed == b { color = 0x302C2A }
+        fill(canvas.dc, rect, color)
+    }
+    label(canvas.dc, rect, glyph, px(20, canvas.scale), 0xFFFFFF, true)
+}
+
+fn paint_inspector(data: *u8, target: run.PaintCanvas) {
+    let self = data as *Inspector
+    if !self.surface.resize(target.width, target.height) {
+        self.surface.present(target)
+        return
+    }
+    var canvas = target
+    canvas.dc = self.surface.dc
+    let dc = canvas.dc
+    let w = canvas.width
+    let h = canvas.height
+    gdi.SetBkMode(dc, gdi.TRANSPARENT as i32)
+    let bar = px(44, canvas.scale)
+    let unit = px(48, canvas.scale)
+    let inset = px(24, canvas.scale)
+    self.surface.pixels.fill_rect(0, bar, w, h, 0xF7F7F5)
+    self.surface.pixels.fill_rect(0, 0, w, bar, 0x252B35)
+    label(dc, rectangle(inset, 0, w - 3 * unit, bar), "Window inspector", px(16, canvas.scale), 0xFFFFFF, false)
+    self.draw_button(canvas, rectangle(w - 3 * unit, 0, w - 2 * unit, bar), Button.Minimize, "−")
+    let glyph = if canvas.maximized { "❐" } else { "□" }
+    self.draw_button(canvas, rectangle(w - 2 * unit, 0, w - unit, bar), Button.Maximize, glyph)
+    self.draw_button(canvas, rectangle(w - unit, 0, w, bar), Button.Close, "×")
+
+    label(dc, rectangle(inset, bar + inset, w - inset, bar + inset * 2), "Client size", px(16, canvas.scale), 0x655D55, false)
+    var dimensions = fmt.StringBuilder.new(&mem.heap)
+    defer dimensions.free()
+    dimensions.push_i64(w as i64)
+    dimensions.push_str(" × ")
+    dimensions.push_i64(h as i64)
+    dimensions.push_str(" px")
+    label(dc, rectangle(inset, bar + inset * 2, w - inset, bar + inset * 4), dimensions.as_str(), px(32, canvas.scale), 0x352B25, false)
+    self.surface.present(target)
+}
+
+fn Inspector.ready(self: *Inspector, cx: *run.Context) {
+    self.id = cx.app.create_window(run.WindowConfig {
+        title: "Window inspector", custom_chrome: true, width: 680, height: 360,
+        min_width: 360, min_height: 180,
+    }) catch { cx.quit()
+        return }
+    self.layout(cx.app)
+    cx.app.set_paint_handler(self.id, paint_inspector, self as *u8)
+}
+
+fn Inspector.frame(self: *Inspector, cx: *run.Context) {}
+
+up fn main() -> i64 {
+    let a = run.App.new(&mem.heap) catch { return 1 }
+    var inspector = Inspector {}
+    defer inspector.surface.free()
+    defer a.free()
+    run.run(a, &inspector, run.ControlFlow.Wait)
+    return if inspector.id == 0 { 2 } else { 0 }
+}

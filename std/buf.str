@@ -1,0 +1,272 @@
+//! Growable contiguous streaming byte buffer (`ByteBuf`) for network & IPC framing.
+//! Automatically compacts consumed prefix space before growing, keeping `buf_peek()`
+//! a zero-copy contiguous `[]u8` slice ready for protocol parsers.
+
+use std.mem
+test use std.str as sutil
+test use std.testing
+
+/// A growing byte buffer. It takes its allocator once, when made, and makes every allocation
+/// and free through it.
+up type ByteBuf = {
+    ptr: *u8,
+    head: i64,
+    tail: i64,
+    cap: i64,
+    alloc: mem.Allocator,
+}
+
+/// A new `ByteBuf` with at least `initial_cap` bytes (minimum 64), from `alloc`, which must
+/// outlive it.
+up fn ByteBuf.new(alloc: mem.Allocator, initial_cap: i64) -> ByteBuf {
+    let cap = if initial_cap < 64 { 64 } else { initial_cap }
+    return ByteBuf { ptr: mem.alloc_array[u8](alloc, cap), head: 0, tail: 0, cap: cap, alloc: alloc }
+}
+
+/// Give the memory owned by `b` back to its allocator. The buffer may be used again.
+up fn ByteBuf.free(b: *ByteBuf) {
+    if b.cap > 0 {
+        mem.free_array[u8](b.alloc, b.ptr, b.cap)
+        // No room now: the pointer is only aligned, and never read.
+        b.ptr = 1 as *u8
+        b.head = 0
+        b.tail = 0
+        b.cap = 0
+    }
+}
+
+/// Clear all buffered bytes without freeing capacity.
+up fn ByteBuf.clear(b: *ByteBuf) {
+    b.head = 0
+    b.tail = 0
+}
+
+up fn ByteBuf.len(b: *ByteBuf) -> i64 {
+    return b.tail - b.head
+}
+
+up fn ByteBuf.is_empty(b: *ByteBuf) -> bool {
+    return b.tail <= b.head
+}
+
+/// Return a zero-copy contiguous view of all currently readable bytes.
+up fn ByteBuf.peek(b: *ByteBuf) -> []u8 {
+    let n = b.tail - b.head
+    if n <= 0 {
+        return b.ptr[0..0]
+    }
+    return (&b.ptr[b.head])[0..n]
+}
+
+/// Return a zero-copy `str` view of all currently readable bytes.
+up fn ByteBuf.peek_str(b: *ByteBuf) -> str {
+    let s = b.peek()
+    return s.ptr[0..s.len]
+}
+
+fn buf_reserve(b: *ByteBuf, extra: i64) {
+    if b.tail + extra <= b.cap {
+        return
+    }
+    let live = b.tail - b.head
+    // Compact in place first if total live + extra fits in existing capacity
+    if b.head > 0 && live + extra <= b.cap {
+        mem.move_bytes(b.ptr, &b.ptr[b.head], live)
+        b.head = 0
+        b.tail = live
+        return
+    }
+    // Otherwise grow capacity
+    var new_cap = if b.cap < 64 { 64 } else { b.cap * 2 }
+    loop new_cap < live + extra {
+        new_cap *= 2
+    }
+    let new_ptr = mem.alloc_array[u8](b.alloc, new_cap)
+    if live > 0 {
+        mem.move_bytes(new_ptr, &b.ptr[b.head], live)
+    }
+    if b.cap > 0 {
+        mem.free_array[u8](b.alloc, b.ptr, b.cap)
+    }
+    b.ptr = new_ptr
+    b.head = 0
+    b.tail = live
+    b.cap = new_cap
+}
+
+/// Append raw bytes `data` to the back of `b`.
+up fn ByteBuf.write(b: *ByteBuf, data: []u8) {
+    if data.len <= 0 {
+        return
+    }
+    buf_reserve(b, data.len)
+    mem.copy_bytes(&b.ptr[b.tail], data.ptr, data.len)
+    b.tail += data.len
+}
+
+/// Append string `s` to the back of `b`, giving the bytes written: the `write_str` an
+/// `io.Writer` asks for, so a `ByteBuf` is a `Writer`.
+up fn ByteBuf.write_str(b: *ByteBuf, s: str) -> i64 {
+    b.write(s.ptr[0..s.len])
+    return s.len
+}
+
+/// Append a single byte to the back of `b`.
+up fn ByteBuf.write_byte(b: *ByteBuf, byte: u8) {
+    buf_reserve(b, 1)
+    b.ptr[b.tail] = byte
+    b.tail += 1
+}
+
+/// Discard `n` bytes from the front of `b` (clamped to `buf_len(b)`).
+up fn ByteBuf.consume(b: *ByteBuf, n: i64) {
+    if n <= 0 {
+        return
+    }
+    let live = b.tail - b.head
+    if n >= live {
+        b.head = 0
+        b.tail = 0
+    } else {
+        b.head += n
+    }
+}
+
+/// Read up to `dst.len` bytes from the front of `b` into `dst`, consuming them.
+/// Returns the number of bytes actually read.
+up fn ByteBuf.read(b: *ByteBuf, dst: []u8) -> i64 {
+    let live = b.tail - b.head
+    if live <= 0 || dst.len <= 0 {
+        return 0
+    }
+    let take = if dst.len < live { dst.len } else { live }
+    mem.copy_bytes(dst.ptr, &b.ptr[b.head], take)
+    b.consume(take)
+    return take
+}
+
+/// If a complete `\n`-terminated line is buffered, copy it (without trailing `\r\n` or `\n`)
+/// into `arena`, consume it from `b`, and return it; null when no whole line is buffered yet.
+up fn ByteBuf.read_line(b: *ByteBuf, arena: mem.Allocator) -> ?str {
+    let view = b.peek()
+    var i: i64 = 0
+    loop i < view.len {
+        if view[i] == '\n' {
+            var line_len = i
+            if line_len > 0 && view[line_len - 1] == '\r' {
+                line_len -= 1
+            }
+            let out = mem.alloc_bytes(arena, line_len + 1)
+            if line_len > 0 {
+                mem.copy_bytes(out, view.ptr, line_len)
+            }
+            out[line_len] = 0
+            b.consume(i + 1)
+            return out[0..line_len]
+        }
+        i += 1
+    }
+    return null
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "buf" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    var b = ByteBuf.new(&testing.alloc, 64)
+    defer b.free()
+    assert(b.is_empty() && b.len() == 0)
+
+    // 1. Write, peek, partial read, consume
+    b.write_str("hello world")
+    assert(b.len() == 11)
+    assert(sutil.eq(b.peek_str(), "hello world"))
+
+    var tmp: [5]u8 = [0, 0, 0, 0, 0]
+    let n = b.read(tmp[0..5])
+    assert(n == 5 && sutil.eq(tmp[0..5].ptr[0..5], "hello"))
+    assert(sutil.eq(b.peek_str(), " world"))
+    b.consume(1)
+    assert(sutil.eq(b.peek_str(), "world"))
+
+    // 2. Streaming line framing (CRLF + LF + partial chunk)
+    b.clear()
+    b.write_str("PING\r\nPONG\nPART")
+    let l1 = b.read_line(&arena)
+    assert(l1 != null && sutil.eq(l1, "PING"))
+    let l2 = b.read_line(&arena)
+    assert(l2 != null && sutil.eq(l2, "PONG"))
+    assert(b.read_line(&arena) == null)
+    b.write_str("IAL\n")
+    let l3 = b.read_line(&arena)
+    assert(l3 != null && sutil.eq(l3, "PARTIAL"))
+    assert(b.is_empty())
+
+    // 3. Compaction + growth beyond initial 64B cap
+    loop i in 0..20 {
+        b.write_str("0123456789")
+        if i < 5 {
+            b.consume(8)
+        }
+    }
+    assert(b.len() == 200 - 40)
+    assert(b.cap >= 160)
+
+    outln("buf_ok")
+    assert(same_text(printed(), "buf_ok\n"))
+}

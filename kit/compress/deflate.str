@@ -1,0 +1,901 @@
+//! RFC 1951 DEFLATE.
+//! `inflate` reads stored, fixed-Huffman and dynamic-Huffman blocks. `deflate` finds repeats
+//! with hash chains over a 32 KiB window (LZ77, with one step of lazy matching as zlib does) and
+//! writes each block in whichever of the three forms is smallest. The zlib (`kit.compress.zlib`)
+//! and gzip (`kit.compress.gzip`) formats wrap it.
+
+use std.mem
+use std.vec
+test use std.testing
+
+up type DeflateErr =
+    // The data ended inside a block.
+    | Truncated
+    // A block of the reserved type 3.
+    | BadBlockType
+    // A stored block whose length and its complement disagree.
+    | BadStoredLength
+    // Code lengths that describe no Huffman code.
+    | BadCodeLengths
+    // Bits that are no symbol's code, or a symbol outside the alphabet.
+    | BadSymbol
+    // A distance reaching back before the start of the output.
+    | BadDistance
+
+// The first length and distance of each code, and how many extra bits follow it.
+let LEN_BASE: [29]i64 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+let LEN_EXTRA: [29]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+let DIST_BASE: [30]i64 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+let DIST_EXTRA: [30]i64 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+// The order a dynamic block's header gives the code-length code's lengths in.
+let CL_ORDER: [19]i64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// The length code of each match length 3 to 258.
+fn len_sym_table() -> [259]u8 {
+    var t: [259]u8 = [0; 259]
+    loop s in 0..28 {
+        loop l in LEN_BASE[s]..LEN_BASE[s + 1] {
+            t[l] = s as u8
+        }
+    }
+    // 258 has a code of its own, though 284 with every extra bit set would also reach it.
+    t[258] = 28
+    return t
+}
+
+// The distance code of each distance up to 256, and of each larger one by (distance - 1) >> 7.
+fn dist_sym_table() -> [512]u8 {
+    var t: [512]u8 = [0; 512]
+    loop s in 0..30 {
+        let end = if s == 29 { 32769 } else { DIST_BASE[s + 1] }
+        loop d in DIST_BASE[s]..end {
+            if d <= 256 {
+                t[d] = s as u8
+            } else {
+                t[256 + ((d - 1) >> 7)] = s as u8
+            }
+        }
+    }
+    return t
+}
+
+let LEN_SYM: [259]u8 = len_sym_table()
+let DIST_SYM: [512]u8 = dist_sym_table()
+
+fn dist_sym(d: i64) -> i64 {
+    if d <= 256 {
+        return DIST_SYM[d] as i64
+    }
+    return DIST_SYM[256 + ((d - 1) >> 7)] as i64
+}
+
+// ------------------------------------------------------------------------- inflate
+
+type BitIn = {
+    data: []u8,
+    pos: i64,
+    buf: u64,
+    cnt: i64,
+}
+
+// The next `n` bits (0 to 16), first bit lowest.
+fn take(r: *BitIn, n: i64) -> i64 ! DeflateErr {
+    loop r.cnt < n {
+        if r.pos >= r.data.len {
+            return err(DeflateErr.Truncated)
+        }
+        r.buf = r.buf | ((r.data[r.pos] as u64) << (r.cnt as u64))
+        r.pos += 1
+        r.cnt += 8
+    }
+    let v = r.buf & (((1 as u64) << (n as u64)) - 1)
+    r.buf = r.buf >> (n as u64)
+    r.cnt -= n
+    return ok(v as i64)
+}
+
+// Codes this long or shorter are read with one look in `Huff::fast`.
+let FAST_BITS: i64 = 9
+
+// A canonical Huffman code: how many codes each length has, the symbols in code order, and for
+// each value of the next `FAST_BITS` bits the symbol whose code they start with and its length
+// (`symbol << 4 | length`), or 0 where that code is longer.
+type Huff = {
+    count: [16]i64,
+    symbol: [288]i64,
+    fast: [512]i32,
+}
+
+fn huff_empty() -> Huff {
+    return Huff { count: [0; 16], symbol: [0; 288], fast: [0; 512] }
+}
+
+// Fill `h` from each symbol's code length; false if the lengths ask for more codes than
+// their bits allow. A code with room to spare is allowed, as a block may use one distance.
+fn huff_build(h: *Huff, lens: []u8) -> bool {
+    loop i in 0..16 {
+        h.count[i] = 0
+    }
+    loop i in 0..lens.len {
+        h.count[lens[i] as i64] += 1
+    }
+    var left: i64 = 1
+    loop len in 1..16 {
+        left = left * 2 - h.count[len]
+        if left < 0 {
+            return false
+        }
+    }
+    var offs: [16]i64 = [0; 16]
+    loop len in 1..15 {
+        offs[len + 1] = offs[len] + h.count[len]
+    }
+    loop i in 0..lens.len {
+        let l = lens[i] as i64
+        if l != 0 {
+            h.symbol[offs[l]] = i
+            offs[l] += 1
+        }
+    }
+    // The short codes, in canonical order: each fills every table entry its bits start.
+    loop i in 0..512 {
+        h.fast[i] = 0
+    }
+    var code: i64 = 0
+    var index: i64 = 0
+    loop len in 1..(FAST_BITS + 1) {
+        loop _k in 0..h.count[len] {
+            var rev: i64 = 0
+            var c = code
+            loop _b in 0..len {
+                rev = (rev * 2) | (c & 1)
+                c = c >> 1
+            }
+            let entry = ((h.symbol[index] << 4) | len) as i32
+            var at = rev
+            loop at < 512 {
+                h.fast[at] = entry
+                at += 1 << len
+            }
+            code += 1
+            index += 1
+        }
+        code = code * 2
+    }
+    return true
+}
+
+// The next symbol. A short code is found with one look at the next bits; a longer one is read
+// a bit at a time, first bit highest, until its bits name a symbol.
+fn huff_decode(r: *BitIn, h: *Huff) -> i64 ! DeflateErr {
+    loop r.cnt < FAST_BITS && r.pos < r.data.len {
+        r.buf = r.buf | ((r.data[r.pos] as u64) << (r.cnt as u64))
+        r.pos += 1
+        r.cnt += 8
+    }
+    // Bits past the end of the data read as zeros, which no code shorter than what is left
+    // depends on.
+    let e = h.fast[(r.buf & 511) as i64] as i64
+    if e != 0 && (e & 15) <= r.cnt {
+        r.buf = r.buf >> ((e & 15) as u64)
+        r.cnt -= e & 15
+        return ok(e >> 4)
+    }
+    var code: i64 = 0
+    var first: i64 = 0
+    var index: i64 = 0
+    loop len in 1..16 {
+        code = code | (try take(r, 1))
+        let count = h.count[len]
+        if code - count < first {
+            return ok(h.symbol[index + (code - first)])
+        }
+        index += count
+        first = (first + count) * 2
+        code = code * 2
+    }
+    return err(DeflateErr.BadSymbol)
+}
+
+fn inflate_stored(r: *BitIn, out: *vec.Vec[u8]) -> void ! DeflateErr {
+    // A stored block starts at the next byte.
+    let _ = try take(r, r.cnt % 8)
+    let len = try take(r, 16)
+    let nlen = try take(r, 16)
+    if len != (nlen ^ 0xFFFF) {
+        return err(DeflateErr.BadStoredLength)
+    }
+    out.reserve(len)
+    var i: i64 = 0
+    // The bytes already read into the buffer, then the rest straight from the data.
+    loop i < len && r.cnt > 0 {
+        out.push((try take(r, 8)) as u8)
+        i += 1
+    }
+    if r.pos + (len - i) > r.data.len {
+        return err(DeflateErr.Truncated)
+    }
+    loop i < len {
+        out.push(r.data[r.pos])
+        r.pos += 1
+        i += 1
+    }
+    return ok()
+}
+
+fn fixed_tables(lit: *Huff, dist: *Huff) {
+    var lens: [288]u8 = [8; 288]
+    loop i in 144..256 {
+        lens[i] = 9
+    }
+    loop i in 256..280 {
+        lens[i] = 7
+    }
+    let _ = huff_build(lit, lens[0..288])
+    var d: [30]u8 = [5; 30]
+    let _ = huff_build(dist, d[0..30])
+}
+
+fn dynamic_tables(r: *BitIn, lit: *Huff, dist: *Huff) -> void ! DeflateErr {
+    let nlen = (try take(r, 5)) + 257
+    let ndist = (try take(r, 5)) + 1
+    let ncode = (try take(r, 4)) + 4
+    if nlen > 286 || ndist > 30 {
+        return err(DeflateErr.BadCodeLengths)
+    }
+    var cl_lens: [19]u8 = [0; 19]
+    loop i in 0..ncode {
+        cl_lens[CL_ORDER[i]] = (try take(r, 3)) as u8
+    }
+    var cl = huff_empty()
+    if !huff_build(&cl, cl_lens[0..19]) {
+        return err(DeflateErr.BadCodeLengths)
+    }
+    var lens: [316]u8 = [0; 316]
+    var i: i64 = 0
+    loop i < nlen + ndist {
+        let sym = try huff_decode(r, &cl)
+        if sym < 16 {
+            lens[i] = sym as u8
+            i += 1
+            continue
+        }
+        var repeat: u8 = 0
+        var times: i64 = 0
+        if sym == 16 {
+            if i == 0 {
+                return err(DeflateErr.BadCodeLengths)
+            }
+            repeat = lens[i - 1]
+            times = 3 + (try take(r, 2))
+        } else if sym == 17 {
+            times = 3 + (try take(r, 3))
+        } else {
+            times = 11 + (try take(r, 7))
+        }
+        if i + times > nlen + ndist {
+            return err(DeflateErr.BadCodeLengths)
+        }
+        loop times > 0 {
+            lens[i] = repeat
+            i += 1
+            times -= 1
+        }
+    }
+    // A block must be able to end.
+    if lens[256] == 0 {
+        return err(DeflateErr.BadCodeLengths)
+    }
+    if !huff_build(lit, lens[0..nlen]) || !huff_build(dist, lens[nlen..(nlen + ndist)]) {
+        return err(DeflateErr.BadCodeLengths)
+    }
+    return ok()
+}
+
+fn inflate_codes(r: *BitIn, out: *vec.Vec[u8], lit: *Huff, dist: *Huff) -> void ! DeflateErr {
+    loop {
+        let sym = try huff_decode(r, lit)
+        if sym < 256 {
+            out.push(sym as u8)
+            continue
+        }
+        if sym == 256 {
+            return ok()
+        }
+        let s = sym - 257
+        if s >= 29 {
+            return err(DeflateErr.BadSymbol)
+        }
+        let len = LEN_BASE[s] + (try take(r, LEN_EXTRA[s]))
+        let ds = try huff_decode(r, dist)
+        if ds >= 30 {
+            return err(DeflateErr.BadSymbol)
+        }
+        let d = DIST_BASE[ds] + (try take(r, DIST_EXTRA[ds]))
+        if d > out.len {
+            return err(DeflateErr.BadDistance)
+        }
+        // The copy may overlap what it writes, repeating the last `d` bytes.
+        out.reserve(len)
+        let from = out.len - d
+        loop k in 0..len {
+            out.push(out.ptr[from + k])
+        }
+    }
+    return ok()
+}
+
+/// Decode the DEFLATE stream at the start of `data`, appending what it holds to `out`. Gives
+/// how many bytes of `data` the stream took, so that a wrapper can read what follows it.
+up fn inflate_into(data: []u8, out: *vec.Vec[u8]) -> i64 ! DeflateErr {
+    var r = BitIn { data: data, pos: 0, buf: 0, cnt: 0 }
+    var lit = huff_empty()
+    var dist = huff_empty()
+    loop {
+        let last = try take(&r, 1)
+        let kind = try take(&r, 2)
+        if kind == 0 {
+            try inflate_stored(&r, out)
+        } else if kind == 1 {
+            fixed_tables(&lit, &dist)
+            try inflate_codes(&r, out, &lit, &dist)
+        } else if kind == 2 {
+            try dynamic_tables(&r, &lit, &dist)
+            try inflate_codes(&r, out, &lit, &dist)
+        } else {
+            return err(DeflateErr.BadBlockType)
+        }
+        if last == 1 {
+            break
+        }
+    }
+    // Whole bytes still in the buffer were read ahead and are not the stream's.
+    return ok(r.pos - r.cnt / 8)
+}
+
+/// Decode a raw DEFLATE stream.
+up fn inflate(data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! DeflateErr {
+    var out = vec.Vec.new[u8](alloc)
+    let _ = inflate_into(data, &out) catch |e| {
+        out.free()
+        return err(e)
+    }
+    return ok(out)
+}
+
+// ------------------------------------------------------------------------- deflate
+
+type BitOut = {
+    out: *vec.Vec[u8],
+    buf: u64,
+    cnt: i64,
+}
+
+// Write the low `n` bits of `v`, first bit lowest.
+fn put(w: *BitOut, v: i64, n: i64) {
+    w.buf = w.buf | ((v as u64) << (w.cnt as u64))
+    w.cnt += n
+    loop w.cnt >= 8 {
+        w.out.push((w.buf & 0xFF) as u8)
+        w.buf = w.buf >> 8
+        w.cnt -= 8
+    }
+}
+
+// Pad to the next byte with zero bits.
+fn align_byte(w: *BitOut) {
+    if w.cnt > 0 {
+        put(w, 0, 8 - w.cnt)
+    }
+}
+
+// The code lengths of one Huffman tree over the counts `f`; gives the longest.
+fn build_lengths(f: []i64, lens: []u8) -> i64 {
+    let n = f.len
+    var weight: [572]i64 = [0; 572]
+    var parent: [572]i64 = [-1; 572]
+    var alive: [572]bool = [false; 572]
+    var nodes: i64 = n
+    var used: i64 = 0
+    var only: i64 = 0
+    loop i in 0..n {
+        lens[i] = 0
+        if f[i] > 0 {
+            weight[i] = f[i]
+            alive[i] = true
+            used += 1
+            only = i
+        }
+    }
+    if used == 0 {
+        return 0
+    }
+    if used == 1 {
+        lens[only] = 1
+        return 1
+    }
+    loop used > 1 {
+        var a: i64 = -1
+        var b: i64 = -1
+        loop i in 0..nodes {
+            if alive[i] {
+                if a < 0 || weight[i] < weight[a] {
+                    b = a
+                    a = i
+                } else if b < 0 || weight[i] < weight[b] {
+                    b = i
+                }
+            }
+        }
+        weight[nodes] = weight[a] + weight[b]
+        alive[nodes] = true
+        alive[a] = false
+        alive[b] = false
+        parent[a] = nodes
+        parent[b] = nodes
+        nodes += 1
+        used -= 1
+    }
+    var longest: i64 = 0
+    loop i in 0..n {
+        if f[i] > 0 {
+            var depth: i64 = 0
+            var at = i
+            loop parent[at] >= 0 {
+                at = parent[at]
+                depth += 1
+            }
+            lens[i] = depth as u8
+            if depth > longest {
+                longest = depth
+            }
+        }
+    }
+    return longest
+}
+
+// Each used symbol's code length from its count, no longer than `limit`, as a Huffman tree
+// gives them: the two lightest are joined until one tree is left. A tree too deep is built
+// again from halved counts, which flattens it; the code is then a little longer than the best
+// length-limited one, and only for data whose counts span a very wide range.
+fn code_lengths(freq: []i64, lens: []u8, limit: i64) {
+    let n = freq.len
+    var f: [286]i64 = [0; 286]
+    loop i in 0..n {
+        f[i] = freq[i]
+    }
+    loop {
+        if build_lengths(f[0..n], lens) <= limit {
+            return
+        }
+        loop i in 0..n {
+            if f[i] > 0 {
+                f[i] = (f[i] + 1) / 2
+            }
+        }
+    }
+}
+
+// The canonical code of each length in `lens`, its bits reversed to be written first bit lowest.
+fn make_codes(lens: []u8, codes: []i64) {
+    var count: [16]i64 = [0; 16]
+    loop i in 0..lens.len {
+        count[lens[i] as i64] += 1
+    }
+    count[0] = 0
+    var next: [16]i64 = [0; 16]
+    var code: i64 = 0
+    loop bits in 1..16 {
+        code = (code + count[bits - 1]) * 2
+        next[bits] = code
+    }
+    loop i in 0..lens.len {
+        let l = lens[i] as i64
+        if l != 0 {
+            var c = next[l]
+            next[l] += 1
+            var rev: i64 = 0
+            loop _k in 0..l {
+                rev = (rev * 2) | (c & 1)
+                c = c >> 1
+            }
+            codes[i] = rev
+        } else {
+            codes[i] = 0
+        }
+    }
+}
+
+// A token: a literal byte below 256, or a match `MATCH | length << 16 | distance`.
+let MATCH: i64 = 1 << 40
+
+fn write_tokens(w: *BitOut, toks: []i64, lcode: []i64, llen: []u8, dcode: []i64, dlen: []u8) {
+    loop t in toks {
+        if t < 256 {
+            put(w, lcode[t], llen[t] as i64)
+        } else {
+            let len = (t >> 16) & 0x1FF
+            let dist = t & 0xFFFF
+            let s = LEN_SYM[len] as i64
+            put(w, lcode[257 + s], llen[257 + s] as i64)
+            put(w, len - LEN_BASE[s], LEN_EXTRA[s])
+            let ds = dist_sym(dist)
+            put(w, dcode[ds], dlen[ds] as i64)
+            put(w, dist - DIST_BASE[ds], DIST_EXTRA[ds])
+        }
+    }
+    put(w, lcode[256], llen[256] as i64)
+}
+
+// Write the block covering the input `raw`, made of `toks`, in its smallest form, or stored
+// when `store` is set (and `toks` is empty).
+fn write_block(w: *BitOut, raw: []u8, toks: []i64, last: bool, store: bool) {
+    var lf: [286]i64 = [0; 286]
+    var df: [30]i64 = [0; 30]
+    var extra: i64 = 0
+    loop t in toks {
+        if t < 256 {
+            lf[t] += 1
+        } else {
+            let s = LEN_SYM[(t >> 16) & 0x1FF] as i64
+            let ds = dist_sym(t & 0xFFFF)
+            lf[257 + s] += 1
+            df[ds] += 1
+            extra += LEN_EXTRA[s] + DIST_EXTRA[ds]
+        }
+    }
+    lf[256] = 1
+
+    // Dynamic: the codes for this block, and their lengths sent run-length coded.
+    var ll: [286]u8 = [0; 286]
+    var dl: [30]u8 = [0; 30]
+    code_lengths(lf[0..286], ll[0..286], 15)
+    code_lengths(df[0..30], dl[0..30], 15)
+    var hlit: i64 = 286
+    loop hlit > 257 && ll[hlit - 1] == 0 {
+        hlit -= 1
+    }
+    var hdist: i64 = 30
+    loop hdist > 1 && dl[hdist - 1] == 0 {
+        hdist -= 1
+    }
+    var all: [316]u8 = [0; 316]
+    loop i in 0..hlit {
+        all[i] = ll[i]
+    }
+    loop i in 0..hdist {
+        all[hlit + i] = dl[i]
+    }
+    let total = hlit + hdist
+    // Each run: a code-length symbol and its extra bits.
+    var rsym: [316]i64 = [0; 316]
+    var rext: [316]i64 = [0; 316]
+    var nr: i64 = 0
+    var i: i64 = 0
+    loop i < total {
+        let l = all[i]
+        var run: i64 = 1
+        loop i + run < total && all[i + run] == l {
+            run += 1
+        }
+        i += run
+        if l == 0 {
+            loop run >= 11 {
+                let r = if run > 138 { 138 } else { run }
+                rsym[nr] = 18
+                rext[nr] = r - 11
+                nr += 1
+                run -= r
+            }
+            if run >= 3 {
+                rsym[nr] = 17
+                rext[nr] = run - 3
+                nr += 1
+                run = 0
+            }
+        } else {
+            rsym[nr] = l as i64
+            nr += 1
+            run -= 1
+            loop run >= 3 {
+                let r = if run > 6 { 6 } else { run }
+                rsym[nr] = 16
+                rext[nr] = r - 3
+                nr += 1
+                run -= r
+            }
+        }
+        loop run > 0 {
+            rsym[nr] = l as i64
+            nr += 1
+            run -= 1
+        }
+    }
+    var cf: [19]i64 = [0; 19]
+    loop k in 0..nr {
+        cf[rsym[k]] += 1
+    }
+    var cl: [19]u8 = [0; 19]
+    code_lengths(cf[0..19], cl[0..19], 7)
+    var hclen: i64 = 19
+    loop hclen > 4 && cl[CL_ORDER[hclen - 1]] == 0 {
+        hclen -= 1
+    }
+
+    var dyn_bits: i64 = 3 + 14 + 3 * hclen + extra
+    loop k in 0..nr {
+        let s = rsym[k]
+        dyn_bits += cl[s] as i64
+        if s == 16 {
+            dyn_bits += 2
+        } else if s == 17 {
+            dyn_bits += 3
+        } else if s == 18 {
+            dyn_bits += 7
+        }
+    }
+    var fixed_bits: i64 = 3 + extra
+    loop s in 0..286 {
+        dyn_bits += lf[s] * (ll[s] as i64)
+        let fl: i64 = if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 }
+        fixed_bits += lf[s] * fl
+    }
+    loop s in 0..30 {
+        dyn_bits += df[s] * (dl[s] as i64)
+        fixed_bits += df[s] * 5
+    }
+    var chunks = (raw.len + 65534) / 65535
+    if chunks == 0 {
+        chunks = 1
+    }
+    let stored_bits = chunks * (3 + 7 + 32) + raw.len * 8
+
+    let flag: i64 = if last { 1 } else { 0 }
+    if store || (stored_bits < fixed_bits && stored_bits < dyn_bits) {
+        var at: i64 = 0
+        loop c in 0..chunks {
+            let n = if raw.len - at > 65535 { 65535 } else { raw.len - at }
+            let final_chunk: i64 = if c == chunks - 1 { flag } else { 0 }
+            put(w, final_chunk, 1)
+            put(w, 0, 2)
+            align_byte(w)
+            put(w, n, 16)
+            put(w, n ^ 0xFFFF, 16)
+            loop k in 0..n {
+                w.out.push(raw[at + k])
+            }
+            at += n
+        }
+        return
+    }
+    var lcode: [288]i64 = [0; 288]
+    var dcode: [30]i64 = [0; 30]
+    if fixed_bits <= dyn_bits {
+        var fl: [288]u8 = [8; 288]
+        loop s in 144..256 {
+            fl[s] = 9
+        }
+        loop s in 256..280 {
+            fl[s] = 7
+        }
+        var fd: [30]u8 = [5; 30]
+        make_codes(fl[0..288], lcode[0..288])
+        make_codes(fd[0..30], dcode[0..30])
+        put(w, flag, 1)
+        put(w, 1, 2)
+        write_tokens(w, toks, lcode[0..288], fl[0..288], dcode[0..30], fd[0..30])
+        return
+    }
+    var ccode: [19]i64 = [0; 19]
+    make_codes(cl[0..19], ccode[0..19])
+    make_codes(ll[0..286], lcode[0..286])
+    make_codes(dl[0..30], dcode[0..30])
+    put(w, flag, 1)
+    put(w, 2, 2)
+    put(w, hlit - 257, 5)
+    put(w, hdist - 1, 5)
+    put(w, hclen - 4, 4)
+    loop k in 0..hclen {
+        put(w, cl[CL_ORDER[k]] as i64, 3)
+    }
+    loop k in 0..nr {
+        let s = rsym[k]
+        put(w, ccode[s], cl[s] as i64)
+        if s == 16 {
+            put(w, rext[k], 2)
+        } else if s == 17 {
+            put(w, rext[k], 3)
+        } else if s == 18 {
+            put(w, rext[k], 7)
+        }
+    }
+    write_tokens(w, toks, lcode[0..286], ll[0..286], dcode[0..30], dl[0..30])
+}
+
+let WINDOW: i64 = 32768
+let HASH_SIZE: i64 = 1 << 15
+// Tokens in a block: enough for its codes to fit the data, few enough to follow its changes.
+let BLOCK_TOKENS: i64 = 16384
+
+fn hash3(d: []u8, i: i64) -> i64 {
+    let v = ((d[i] as i64) << 16) | ((d[i + 1] as i64) << 8) | (d[i + 2] as i64)
+    return ((v *% 2654435761) >> 17) & (HASH_SIZE - 1)
+}
+
+type Matcher = {
+    data: []u8,
+    head: *i32,
+    prev: *i32,
+    chain: i64,
+    nice: i64,
+}
+
+fn insert(m: *Matcher, i: i64) {
+    if i + 3 <= m.data.len {
+        let h = hash3(m.data, i)
+        m.prev[i & (WINDOW - 1)] = m.head[h]
+        m.head[h] = i as i32
+    }
+}
+
+// The longest earlier match for the bytes at `i`, as `length << 16 | distance`; 0 for none.
+fn longest(m: *Matcher, i: i64) -> i64 {
+    let d = m.data
+    if i + 3 > d.len {
+        return 0
+    }
+    let max_len = if d.len - i > 258 { 258 } else { d.len - i }
+    var cand = m.head[hash3(d, i)] as i64
+    var best: i64 = 0
+    var best_dist: i64 = 0
+    var tries = m.chain
+    loop cand >= 0 && cand >= i - WINDOW && tries > 0 {
+        if d[cand + best] == d[i + best] && d[cand] == d[i] {
+            var l: i64 = 0
+            loop l < max_len && d[cand + l] == d[i + l] {
+                l += 1
+            }
+            if l > best {
+                best = l
+                best_dist = i - cand
+                if l >= m.nice || l == max_len {
+                    break
+                }
+            }
+        }
+        cand = m.prev[cand & (WINDOW - 1)] as i64
+        tries -= 1
+    }
+    if best < 3 {
+        return 0
+    }
+    return (best << 16) | best_dist
+}
+
+/// Compress `data` into a raw DEFLATE stream. `level` is 0 to 9 as in zlib: 0 stores the
+/// data as it is, 1 searches least, 9 searches most for the smallest output.
+up fn deflate(data: []u8, level: i64, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    out.reserve(data.len / 2 + 64)
+    var w = BitOut { out: &out, buf: 0, cnt: 0 }
+    let lv = if level < 0 { 0 } else if level > 9 { 9 } else { level }
+    let chains: [10]i64 = [0, 4, 8, 16, 32, 128, 128, 256, 1024, 4096]
+    let nices: [10]i64 = [0, 8, 16, 32, 32, 128, 128, 128, 258, 258]
+    // The tokens of a block and the match tables: scratch from `alloc`.
+    var toks = vec.Vec.new[i64](alloc)
+    defer toks.free()
+    toks.reserve(BLOCK_TOKENS)
+    var block_start: i64 = 0
+    var covered: i64 = 0
+    if lv == 0 {
+        // Stored blocks only: every byte a literal, and literals never beat storing them.
+        loop covered < data.len {
+            let n = if data.len - covered > 65535 { 65535 } else { data.len - covered }
+            write_block(&w, data[covered..(covered + n)], toks.slice(), covered + n == data.len, true)
+            covered += n
+        }
+        if data.len == 0 {
+            write_block(&w, data, toks.slice(), true, true)
+        }
+        align_byte(&w)
+        return out
+    }
+    let head = mem.alloc_bytes(alloc, HASH_SIZE * 4) as *i32
+    defer alloc.free(head as *u8, (HASH_SIZE * 4) as u64, 8)
+    let prev = mem.alloc_bytes(alloc, WINDOW * 4) as *i32
+    defer alloc.free(prev as *u8, (WINDOW * 4) as u64, 8)
+    loop k in 0..HASH_SIZE {
+        head[k] = -1
+    }
+    var m = Matcher { data: data, head: head, prev: prev, chain: chains[lv], nice: nices[lv] }
+    // A match found at the byte before `i`, held back in case the one at `i` is longer.
+    var held: i64 = 0
+    var have_held = false
+    var i: i64 = 0
+    loop i < data.len {
+        var cur: i64 = 0
+        if !(have_held && (held >> 16) >= m.nice) {
+            cur = longest(&m, i)
+        }
+        insert(&m, i)
+        if have_held && (held >> 16) >= 3 && (cur >> 16) <= (held >> 16) {
+            let len = held >> 16
+            toks.push(MATCH | ((len << 16) | (held & 0xFFFF)))
+            // The match started at i - 1, and `i` is in the table already.
+            loop k in (i + 1)..(i - 1 + len) {
+                insert(&m, k)
+            }
+            i = i - 1 + len
+            covered = i
+            have_held = false
+        } else {
+            if have_held {
+                toks.push(data[i - 1] as i64)
+                covered = i
+            }
+            held = cur
+            have_held = true
+            i += 1
+        }
+        if toks.len >= BLOCK_TOKENS {
+            write_block(&w, data[block_start..covered], toks.slice(), false, false)
+            block_start = covered
+            toks.clear()
+        }
+    }
+    if have_held {
+        toks.push(data[data.len - 1] as i64)
+        covered = data.len
+    }
+    write_block(&w, data[block_start..covered], toks.slice(), true, false)
+    align_byte(&w)
+    return out
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test let TEXT: str = "her more only one her there will as with some there all so who other with is her at for in has some up so of would but her no them who no on who the been and to of as be would a only one or her will as been by so from their the if in one no are they more in about this or can by there from a and when only is but is from not and a out the was was to all not about but they and when so as only out are an in at an the they can it that be about is the to one some their with out more as her there as into only that they no not it but they was the are some will at a was with but would no when is of for was her this the only who an from not and and in was will so be the would have have who one that will all when that not with so for at by time who be into as on them so more as out not all would in they to is is of there this be them about but this they time would their from been with into and that by all more no who who and are was was them a and are they her be to of with from have been when that in have that her an if into up been will that will of a all which up at of a would so and all and into at or that and and her has have them of them them about that other an which in out all and they other a their when the who if not not will the would and in in so it this they into an not them up will one her one has in been can there a at would in all a"
+
+test let DYN: [514]u8 = [85, 84, 109, 174, 131, 48, 12, 187, 74, 175, 86, 182, 162, 86, 130, 246, 9, 186, 33, 110, 255, 252, 81, 216, 246, 3, 216, 74, 226, 216, 78, 66, 78, 91, 88, 219, 150, 66, 171, 203, 137, 91, 10, 25, 39, 29, 183, 20, 142, 178, 44, 33, 238, 120, 246, 28, 246, 182, 166, 113, 30, 113, 188, 183, 112, 228, 22, 26, 79, 28, 80, 118, 165, 198, 30, 230, 182, 133, 82, 67, 70, 170, 178, 94, 127, 12, 111, 115, 56, 218, 107, 121, 134, 233, 213, 21, 89, 27, 241, 86, 225, 224, 119, 171, 250, 133, 163, 48, 165, 84, 67, 172, 207, 208, 149, 6, 156, 41, 141, 228, 248, 33, 138, 42, 46, 110, 150, 74, 154, 78, 150, 154, 183, 182, 18, 168, 72, 73, 40, 51, 233, 48, 5, 101, 226, 38, 25, 167, 85, 227, 60, 78, 13, 132, 122, 6, 127, 32, 62, 162, 64, 44, 84, 56, 81, 76, 142, 156, 170, 75, 35, 142, 10, 240, 208, 235, 218, 186, 2, 64, 76, 48, 32, 74, 203, 112, 129, 60, 157, 82, 128, 106, 76, 14, 56, 63, 128, 224, 138, 64, 43, 194, 75, 114, 67, 125, 146, 34, 168, 208, 148, 64, 86, 133, 201, 56, 135, 21, 134, 3, 3, 5, 52, 73, 187, 250, 83, 70, 59, 24, 33, 137, 113, 255, 106, 41, 254, 148, 170, 140, 229, 52, 156, 240, 107, 19, 205, 242, 197, 81, 10, 0, 79, 78, 194, 182, 207, 224, 101, 129, 172, 193, 96, 183, 165, 54, 11, 162, 137, 179, 6, 224, 184, 235, 14, 158, 42, 201, 14, 67, 203, 175, 115, 184, 32, 217, 168, 30, 173, 41, 217, 73, 97, 231, 248, 78, 190, 105, 226, 106, 50, 113, 243, 193, 165, 194, 58, 34, 226, 24, 86, 113, 160, 91, 144, 89, 86, 167, 78, 201, 226, 101, 185, 103, 15, 129, 151, 73, 52, 76, 148, 8, 169, 194, 165, 218, 10, 164, 64, 131, 165, 217, 70, 137, 50, 201, 245, 167, 185, 214, 122, 213, 20, 138, 123, 34, 197, 26, 81, 47, 139, 120, 112, 194, 179, 73, 178, 170, 152, 84, 47, 150, 141, 122, 202, 254, 123, 160, 84, 237, 62, 86, 33, 90, 60, 165, 177, 40, 130, 86, 37, 217, 229, 114, 183, 59, 90, 201, 247, 112, 79, 171, 90, 189, 26, 72, 198, 138, 14, 114, 224, 241, 177, 151, 203, 55, 60, 46, 143, 204, 40, 188, 209, 161, 181, 237, 131, 36, 59, 161, 46, 82, 85, 231, 30, 9, 227, 234, 46, 139, 241, 107, 48, 202, 67, 133, 157, 92, 191, 13, 84, 134, 191, 39, 177, 142, 130, 92, 219, 87, 191, 241, 165, 120, 132, 92, 179, 110, 121, 110, 48, 212, 176, 131, 30, 3, 9, 185, 63, 27, 158, 177, 162, 149, 43, 223, 157, 26, 157, 80, 146, 216, 64, 164, 181, 143, 111, 161, 158, 218, 27, 91, 244, 240, 98, 114, 104, 168, 245, 30, 21, 145, 252, 7]
+
+test let ZL: [520]u8 = [120, 218, 85, 84, 109, 174, 131, 48, 12, 187, 74, 175, 86, 182, 162, 86, 130, 246, 9, 186, 33, 110, 255, 252, 81, 216, 246, 3, 216, 74, 226, 216, 78, 66, 78, 91, 88, 219, 150, 66, 171, 203, 137, 91, 10, 25, 39, 29, 183, 20, 142, 178, 44, 33, 238, 120, 246, 28, 246, 182, 166, 113, 30, 113, 188, 183, 112, 228, 22, 26, 79, 28, 80, 118, 165, 198, 30, 230, 182, 133, 82, 67, 70, 170, 178, 94, 127, 12, 111, 115, 56, 218, 107, 121, 134, 233, 213, 21, 89, 27, 241, 86, 225, 224, 119, 171, 250, 133, 163, 48, 165, 84, 67, 172, 207, 208, 149, 6, 156, 41, 141, 228, 248, 33, 138, 42, 46, 110, 150, 74, 154, 78, 150, 154, 183, 182, 18, 168, 72, 73, 40, 51, 233, 48, 5, 101, 226, 38, 25, 167, 85, 227, 60, 78, 13, 132, 122, 6, 127, 32, 62, 162, 64, 44, 84, 56, 81, 76, 142, 156, 170, 75, 35, 142, 10, 240, 208, 235, 218, 186, 2, 64, 76, 48, 32, 74, 203, 112, 129, 60, 157, 82, 128, 106, 76, 14, 56, 63, 128, 224, 138, 64, 43, 194, 75, 114, 67, 125, 146, 34, 168, 208, 148, 64, 86, 133, 201, 56, 135, 21, 134, 3, 3, 5, 52, 73, 187, 250, 83, 70, 59, 24, 33, 137, 113, 255, 106, 41, 254, 148, 170, 140, 229, 52, 156, 240, 107, 19, 205, 242, 197, 81, 10, 0, 79, 78, 194, 182, 207, 224, 101, 129, 172, 193, 96, 183, 165, 54, 11, 162, 137, 179, 6, 224, 184, 235, 14, 158, 42, 201, 14, 67, 203, 175, 115, 184, 32, 217, 168, 30, 173, 41, 217, 73, 97, 231, 248, 78, 190, 105, 226, 106, 50, 113, 243, 193, 165, 194, 58, 34, 226, 24, 86, 113, 160, 91, 144, 89, 86, 167, 78, 201, 226, 101, 185, 103, 15, 129, 151, 73, 52, 76, 148, 8, 169, 194, 165, 218, 10, 164, 64, 131, 165, 217, 70, 137, 50, 201, 245, 167, 185, 214, 122, 213, 20, 138, 123, 34, 197, 26, 81, 47, 139, 120, 112, 194, 179, 73, 178, 170, 152, 84, 47, 150, 141, 122, 202, 254, 123, 160, 84, 237, 62, 86, 33, 90, 60, 165, 177, 40, 130, 86, 37, 217, 229, 114, 183, 59, 90, 201, 247, 112, 79, 171, 90, 189, 26, 72, 198, 138, 14, 114, 224, 241, 177, 151, 203, 55, 60, 46, 143, 204, 40, 188, 209, 161, 181, 237, 131, 36, 59, 161, 46, 82, 85, 231, 30, 9, 227, 234, 46, 139, 241, 107, 48, 202, 67, 133, 157, 92, 191, 13, 84, 134, 191, 39, 177, 142, 130, 92, 219, 87, 191, 241, 165, 120, 132, 92, 179, 110, 121, 110, 48, 212, 176, 131, 30, 3, 9, 185, 63, 27, 158, 177, 162, 149, 43, 223, 157, 26, 157, 80, 146, 216, 64, 164, 181, 143, 111, 161, 158, 218, 27, 91, 244, 240, 98, 114, 104, 168, 245, 30, 21, 145, 252, 7, 233, 22, 220, 125]
+
+// The error inflating `data` ends with, or null when it inflates.
+test fn inflate_error(data: []u8) -> ?DeflateErr {
+    var v = inflate(data, &testing.alloc) catch |e| { return e }
+    v.free()
+    return null
+}
+
+// The error `x` holds; stops the test when there is none, as when a call that should fail succeeds.
+test fn failed(x: ?DeflateErr) -> DeflateErr {
+    if x == null { panic("it succeeded where an error was expected") }
+    return x
+}
+
+test "deflate says where a stream ends, for a wrapper to read what follows" {
+    // The zlib stream's DEFLATE data ends just before its 4-byte checksum.
+    var e = vec.Vec.new[u8](&testing.alloc)
+    defer e.free()
+    let used = inflate_into(ZL[2..ZL.len], &e) catch { panic("inflate_into failed") }
+    assert(used == ZL.len - 2 - 4)
+}
+
+test "deflate at level 9 is no larger than zlib's own output" {
+    var mine = deflate(TEXT, 9, &testing.alloc)
+    defer mine.free()
+    assert(mine.len <= DYN.len)
+}
+
+test "deflate refuses damaged streams" {
+    let bad_type: [1]u8 = [7]
+    assert(failed(inflate_error(bad_type[0..1])) == DeflateErr.BadBlockType)
+    let bad_stored: [5]u8 = [1, 5, 0, 0, 0]
+    assert(failed(inflate_error(bad_stored[0..5])) == DeflateErr.BadStoredLength)
+    assert(failed(inflate_error(DYN[0..100])) == DeflateErr.Truncated)
+    // A fixed block whose first symbol copies from distance 1 of nothing.
+    let far: [3]u8 = [3, 2, 0]
+    assert(failed(inflate_error(far[0..3])) == DeflateErr.BadDistance)
+}

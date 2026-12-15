@@ -1,0 +1,260 @@
+//! Clip playback state machine, half-open marker crossing, bounded multi-loop advance,
+//! and snapshot save/restore (Stage 3).
+//!
+//! Marker crossing convention:
+//! - Forward (`dir > 0`): fires markers in `(t_prev, t_cur]` (plus `t == 0` on initial start).
+//! - Reverse (`dir < 0`): fires markers in `[t_cur, t_prev)` (plus `t == duration` on initial reverse start).
+//! - `seek()` never emits gameplay markers.
+//! - Enormous `dt` values are bounded to `MAX_LOOPS_PER_STEP` event iterations while still
+//!   computing exact final clip phase via modulo and reporting any `dropped_events`.
+use kit.anim.clip
+use kit.anim.math as am
+use std.math
+
+up let MAX_LOOPS_PER_STEP: i64 = 64
+
+up type WrapMode: u8 =
+    | Once = 0
+    | Loop = 1
+    | PingPong = 2
+
+up type FiredEvent = {
+    marker_id: u32 = 0,
+    payload: u32 = 0,
+    clip_time: f64 = 0.0,
+    loop_index: i64 = 0,
+}
+
+up type AdvanceResult = {
+    events_emitted: i64 = 0,
+    events_dropped: i64 = 0,
+    loops_crossed: i64 = 0,
+    finished: bool = false,
+}
+
+up type PlayerSnapshot = {
+    time: f64 = 0.0,
+    rate: f64 = 1.0,
+    direction: f64 = 1.0,
+    wrap: WrapMode = WrapMode.Loop,
+    playing: bool = false,
+    started: bool = false,
+    loop_count: i64 = 0,
+}
+
+up type Player = {
+    time: f64 = 0.0,
+    rate: f64 = 1.0,
+    direction: f64 = 1.0, // +1 forward, -1 reverse (used by PingPong)
+    wrap: WrapMode = WrapMode.Loop,
+    playing: bool = false,
+    started: bool = false,
+    loop_count: i64 = 0,
+}
+
+up fn Player.new(wrap: WrapMode) -> Player {
+    return Player { wrap: wrap }
+}
+
+up fn Player.play(p: *Player) {
+    p.playing = true
+}
+
+up fn Player.pause(p: *Player) {
+    p.playing = false
+}
+
+up fn Player.resume(p: *Player) {
+    p.playing = true
+}
+
+up fn Player.stop(p: *Player) {
+    p.playing = false
+    p.time = 0.0
+    p.direction = 1.0
+    p.started = false
+    p.loop_count = 0
+}
+
+up fn Player.restart(p: *Player) {
+    p.time = 0.0
+    p.direction = 1.0
+    p.started = false
+    p.loop_count = 0
+    p.playing = true
+}
+
+/// Pure seek: moves playhead to `t` clamped to `[0, duration]` without emitting any gameplay markers.
+up fn Player.seek(p: *Player, c: *clip.Clip, t: f64, cur: ?*clip.Cursor) {
+    if !am.is_finite(t) { return }
+    p.time = math.clamp_f64(t, 0.0, math.max_f64(0.0, c.duration))
+    p.started = true
+    if cur != null { cur.invalidate() }
+}
+
+up fn Player.snapshot(p: *Player) -> PlayerSnapshot {
+    return PlayerSnapshot {
+        time: p.time,
+        rate: p.rate,
+        direction: p.direction,
+        wrap: p.wrap,
+        playing: p.playing,
+        started: p.started,
+        loop_count: p.loop_count,
+    }
+}
+
+up fn Player.restore(p: *Player, snap: PlayerSnapshot, cur: ?*clip.Cursor) {
+    p.time = snap.time
+    p.rate = snap.rate
+    p.direction = snap.direction
+    p.wrap = snap.wrap
+    p.playing = snap.playing
+    p.started = snap.started
+    p.loop_count = snap.loop_count
+    if cur != null { cur.invalidate() }
+}
+
+fn push_ev(out: []FiredEvent, res: *AdvanceResult, ev: FiredEvent) {
+    if res.events_emitted < out.len {
+        out[res.events_emitted] = ev
+        res.events_emitted += 1
+    } else {
+        res.events_dropped += 1
+    }
+}
+
+fn emit_forward(c: *clip.Clip, lo: f64, hi: f64, include_lo: bool, loop_idx: i64, out: []FiredEvent, res: *AdvanceResult) {
+    loop i in 0..c.markers.len {
+        let m = &c.markers.ptr[i]
+        let ok_lo = if include_lo { m.time >= lo - 1e-12 } else { m.time > lo + 1e-12 }
+        if ok_lo && m.time <= hi + 1e-12 {
+            push_ev(out, res, FiredEvent { marker_id: m.id, payload: m.payload, clip_time: m.time, loop_index: loop_idx })
+        }
+    }
+}
+
+fn emit_reverse(c: *clip.Clip, hi: f64, lo: f64, include_hi: bool, loop_idx: i64, out: []FiredEvent, res: *AdvanceResult) {
+    var i = c.markers.len - 1
+    loop i >= 0 {
+        let m = &c.markers.ptr[i]
+        let ok_hi = if include_hi { m.time <= hi + 1e-12 } else { m.time < hi - 1e-12 }
+        if ok_hi && m.time >= lo - 1e-12 {
+            push_ev(out, res, FiredEvent { marker_id: m.id, payload: m.payload, clip_time: m.time, loop_index: loop_idx })
+        }
+        i -= 1
+    }
+}
+
+/// Advances playback by `dt_sec` (caller-supplied simulation step), emitting crossed markers
+/// into caller-owned `out_events` with zero heap allocations.
+up fn Player.advance(p: *Player, c: *clip.Clip, dt_sec: f64, out_events: []FiredEvent) -> AdvanceResult {
+    var res = AdvanceResult {}
+    if !p.playing || !am.is_finite(dt_sec) || dt_sec <= 0.0 || !am.is_finite(p.rate) || p.rate == 0.0 {
+        return res
+    }
+    let dur = c.duration
+    if dur <= 1e-12 {
+        if !p.started {
+            p.started = true
+            emit_forward(c, 0.0, 0.0, true, p.loop_count, out_events, &res)
+        }
+        if p.wrap == WrapMode.Once {
+            p.playing = false
+            res.finished = true
+        }
+        return res
+    }
+
+    var rem = math.abs_f64(dt_sec * p.rate)
+    var eff_dir = if p.rate < 0.0 { -p.direction } else { p.direction }
+    var first_sub = !p.started
+    p.started = true
+
+    // Guard against enormous dt: fast-forward excess whole cycles via modulo, tracking dropped events
+    if p.wrap == WrapMode.Loop && rem > dur * (MAX_LOOPS_PER_STEP as f64) {
+        let skip_loops = math.floor(rem / dur) as i64 - MAX_LOOPS_PER_STEP
+        if skip_loops > 0 {
+            rem -= skip_loops as f64 * dur
+            p.loop_count += skip_loops
+            res.loops_crossed += skip_loops
+            res.events_dropped += skip_loops * c.markers.len
+        }
+    } else if p.wrap == WrapMode.PingPong && rem > 2.0 * dur * (MAX_LOOPS_PER_STEP as f64) {
+        let period = 2.0 * dur
+        let skip_cycles = math.floor(rem / period) as i64 - MAX_LOOPS_PER_STEP
+        if skip_cycles > 0 {
+            rem -= skip_cycles as f64 * period
+            p.loop_count += skip_cycles * 2
+            res.loops_crossed += skip_cycles * 2
+            res.events_dropped += skip_cycles * 2 * c.markers.len
+        }
+    }
+
+    var guard: i64 = MAX_LOOPS_PER_STEP * 2 + 4
+    loop rem > 1e-12 && guard > 0 {
+        guard -= 1
+        if eff_dir > 0.0 {
+            let to_end = dur - p.time
+            if rem < to_end - 1e-12 {
+                let next_t = p.time + rem
+                emit_forward(c, p.time, next_t, first_sub, p.loop_count, out_events, &res)
+                p.time = next_t
+                rem = 0.0
+                first_sub = false
+            } else {
+                emit_forward(c, p.time, dur, first_sub, p.loop_count, out_events, &res)
+                rem -= to_end
+                first_sub = false
+                if p.wrap == WrapMode.Once {
+                    p.time = dur
+                    p.playing = false
+                    res.finished = true
+                    break
+                } else if p.wrap == WrapMode.Loop {
+                    p.time = 0.0
+                    p.loop_count += 1
+                    res.loops_crossed += 1
+                    if rem > 1e-12 { first_sub = true } // allow t==0 marker on new loop
+                } else {
+                    p.time = dur
+                    eff_dir = -1.0
+                    p.direction = -p.direction
+                    p.loop_count += 1
+                    res.loops_crossed += 1
+                }
+            }
+        } else {
+            let to_zero = p.time
+            if rem < to_zero - 1e-12 {
+                let next_t = p.time - rem
+                emit_reverse(c, p.time, next_t, first_sub, p.loop_count, out_events, &res)
+                p.time = next_t
+                rem = 0.0
+                first_sub = false
+            } else {
+                emit_reverse(c, p.time, 0.0, first_sub, p.loop_count, out_events, &res)
+                rem -= to_zero
+                first_sub = false
+                if p.wrap == WrapMode.Once {
+                    p.time = 0.0
+                    p.playing = false
+                    res.finished = true
+                    break
+                } else if p.wrap == WrapMode.Loop {
+                    p.time = dur
+                    p.loop_count += 1
+                    res.loops_crossed += 1
+                    if rem > 1e-12 { first_sub = true }
+                } else {
+                    p.time = 0.0
+                    eff_dir = 1.0
+                    p.direction = -p.direction
+                    p.loop_count += 1
+                    res.loops_crossed += 1
+                }
+            }
+        }
+    }
+    return res
+}

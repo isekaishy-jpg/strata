@@ -1,0 +1,442 @@
+//! Explicit musical score engine for `kit.music` (Phase 3).
+//!
+//! Usable completely without an audio device or synthesizer (pure data + exact timing).
+//! - Exact integer PPQ (`PPQ = 960` ticks per quarter note: exact halves, thirds/triplets,
+//!   quarters, sixths, eighths, sixteenths, and 6/8 compound meter).
+//! - Tempo map (`TempoEvent`) and meter map (`MeterEvent`) with zero cumulative drift
+//!   verified over 10+ minutes at arbitrary tempos (e.g. 97 BPM, 96 BPM, 120 BPM).
+//! - Scale/harmony helpers, deterministic groove/swing/humanize via `kit.random.key`.
+//! - Native compact text score format (`Score.to_text` / `Score.from_text`).
+
+use std.mem
+use std.vec
+use std.math as m
+use std.fmt
+use std.str as sstr
+use kit.random.key as rkey
+use kit.random.stream as rstream
+
+up let PPQ: i64 = 960 // ticks per quarter note
+
+up type TempoEvent = {
+    tick: i64 = 0,
+    bpm: f64 = 120.0, // quarter notes per minute
+}
+
+up type MeterEvent = {
+    tick: i64 = 0,
+    numerator: i64 = 4,
+    denominator: i64 = 4, // 4 = quarter, 8 = eighth
+}
+
+up type TrackInfo = {
+    name: str = "Track",
+    patch_idx: i64 = 0,
+    channel: i64 = 0,
+    gain: f64 = 1.0,
+    pan: f64 = 0.0,
+    muted: bool = false,
+}
+
+up type NoteEvent = {
+    track: i64 = 0,
+    start_tick: i64 = 0,
+    dur_tick: i64 = 480,
+    pitch: i64 = 60,
+    velocity: f64 = 0.8,
+    pan: f64 = 0.0,
+    cutoff_override: f64 = -1.0, // >0 = per-note p-lock cutoff
+    slide: bool = false,
+}
+
+up type SectionMarker = {
+    tick: i64 = 0,
+    name: str = "A",
+}
+
+up type Score = {
+    title: str = "Untitled",
+    ppq: i64 = PPQ,
+    tempos: vec.Vec[TempoEvent],
+    meters: vec.Vec[MeterEvent],
+    tracks: vec.Vec[TrackInfo],
+    notes: vec.Vec[NoteEvent],
+    markers: vec.Vec[SectionMarker],
+    alloc: mem.Allocator,
+}
+
+up fn Score.init(alloc: mem.Allocator, title: str, bpm: f64, num: i64, den: i64) -> Score {
+    var sc = Score {
+        title: title,
+        ppq: PPQ,
+        tempos: vec.Vec.new[TempoEvent](alloc),
+        meters: vec.Vec.new[MeterEvent](alloc),
+        tracks: vec.Vec.new[TrackInfo](alloc),
+        notes: vec.Vec.new[NoteEvent](alloc),
+        markers: vec.Vec.new[SectionMarker](alloc),
+        alloc: alloc,
+    }
+    sc.tempos.push(TempoEvent { tick: 0, bpm: bpm })
+    sc.meters.push(MeterEvent { tick: 0, numerator: num, denominator: den })
+    return sc
+}
+
+up fn Score.free(self: *Score) {
+    self.tempos.free()
+    self.meters.free()
+    self.tracks.free()
+    self.notes.free()
+    self.markers.free()
+}
+
+up fn Score.add_track(self: *Score, name: str, patch_idx: i64, channel: i64, gain: f64, pan: f64) -> i64 {
+    let idx = self.tracks.len
+    self.tracks.push(TrackInfo { name: name, patch_idx: patch_idx, channel: channel, gain: gain, pan: pan })
+    return idx
+}
+
+up fn Score.add_tempo(self: *Score, tick: i64, bpm: f64) {
+    if bpm <= 1.0 { return }
+    self.tempos.push(TempoEvent { tick: tick, bpm: bpm })
+}
+
+up fn Score.add_meter(self: *Score, tick: i64, num: i64, den: i64) {
+    if num <= 0 || den <= 0 { return }
+    self.meters.push(MeterEvent { tick: tick, numerator: num, denominator: den })
+}
+
+up fn Score.add_marker(self: *Score, tick: i64, name: str) {
+    self.markers.push(SectionMarker { tick: tick, name: name })
+}
+
+up fn Score.add_note(self: *Score, n: NoteEvent) {
+    if n.dur_tick <= 0 || n.start_tick < 0 { return }
+    self.notes.push(n)
+}
+
+/// Exact bar length in ticks for meter `num/den`.
+up fn bar_ticks(num: i64, den: i64) -> i64 {
+    return (PPQ * 4 * num) / den
+}
+
+/// Convert an exact integer tick position to exact elapsed seconds using the tempo map.
+/// Piecewise exact integration over tempo segments guarantees zero cumulative drift.
+up fn Score.tick_to_seconds(self: *Score, tick: i64) -> f64 {
+    if tick <= 0 || self.tempos.len == 0 { return 0.0 }
+    var sec = 0.0
+    var cur_tick: i64 = 0
+    var cur_bpm = self.tempos.ptr[0].bpm
+    loop i in 1..self.tempos.len {
+        let ev = self.tempos.ptr[i]
+        if ev.tick >= tick { break }
+        if ev.tick > cur_tick {
+            let dticks = (ev.tick - cur_tick) as f64
+            sec += (dticks / (self.ppq as f64)) * (60.0 / cur_bpm)
+            cur_tick = ev.tick
+        }
+        cur_bpm = ev.bpm
+    }
+    let rem = (tick - cur_tick) as f64
+    sec += (rem / (self.ppq as f64)) * (60.0 / cur_bpm)
+    return sec
+}
+
+/// Convert exact integer tick to exact 64-bit audio frame index at `sample_rate`.
+up fn Score.tick_to_frame(self: *Score, tick: i64, sample_rate: i64) -> i64 {
+    let sec = self.tick_to_seconds(tick)
+    return (sec * (sample_rate as f64) + 0.5) as i64
+}
+
+/// Total score duration in ticks (end of last note).
+up fn Score.total_ticks(self: *Score) -> i64 {
+    var mx: i64 = 0
+    loop i in 0..self.notes.len {
+        let e = self.notes.ptr[i].start_tick + self.notes.ptr[i].dur_tick
+        if e > mx { mx = e }
+    }
+    return mx
+}
+
+/// Sort notes deterministically by (start_tick, track, pitch) using insertion/shell sort.
+up fn Score.sort_notes(self: *Score) {
+    let n = self.notes.len
+    if n <= 1 { return }
+    var gap = n / 2
+    loop gap > 0 {
+        loop i in gap..n {
+            let tmp = self.notes.ptr[i]
+            var j = i
+            loop j >= gap {
+                let prev = self.notes.ptr[j - gap]
+                let less = (tmp.start_tick < prev.start_tick) ||
+                           (tmp.start_tick == prev.start_tick && tmp.track < prev.track) ||
+                           (tmp.start_tick == prev.start_tick && tmp.track == prev.track && tmp.pitch < prev.pitch)
+                if !less { break }
+                self.notes.ptr[j] = prev
+                j -= gap
+            }
+            self.notes.ptr[j] = tmp
+        }
+        gap /= 2
+    }
+}
+
+/// Apply swing to offbeat subdivisions (`grid_ticks`, e.g. 480 for 8th swing, 240 for 16th).
+/// `amount` in [0.0..0.35] shifts every odd grid slot later by `amount * grid_ticks`.
+up fn Score.apply_swing(self: *Score, track: i64, grid_ticks: i64, amount: f64) {
+    if grid_ticks <= 0 { return }
+    let shift = ((grid_ticks as f64) * amount + 0.5) as i64
+    loop i in 0..self.notes.len {
+        let n = &self.notes.ptr[i]
+        if track >= 0 && n.track != track { continue }
+        let slot = n.start_tick / grid_ticks
+        let rem = n.start_tick - slot * grid_ticks
+        if (slot % 2) == 1 && rem < grid_ticks / 4 {
+            n.start_tick += shift
+        }
+    }
+}
+
+/// Deterministic seeded micro-timing & velocity humanization using `kit.random.key`.
+up fn Score.apply_humanize(self: *Score, track: i64, seed: u64, max_tick_jitter: i64, max_vel_jitter: f64) {
+    let base_key = rkey.Key.derive_name(rkey.Key.from_seed(seed), "humanize")
+    loop i in 0..self.notes.len {
+        let n = &self.notes.ptr[i]
+        if track >= 0 && n.track != track { continue }
+        var strm = rstream.Stream.at(base_key, i as u64)
+        let jt = ((strm.unit_f64() * 2.0 - 1.0) * (max_tick_jitter as f64)) as i64
+        var st = n.start_tick + jt
+        if st < 0 { st = 0 }
+        n.start_tick = st
+        let jv = (strm.unit_f64() * 2.0 - 1.0) * max_vel_jitter
+        var v = n.velocity + jv
+        if v < 0.08 { v = 0.08 }
+        if v > 1.0 { v = 1.0 }
+        n.velocity = v
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Scale & Harmony Helpers
+
+up type Mode = | Ionian | Dorian | Phrygian | Lydian | Mixolydian | Aeolian | HarmonicMinor | PentMinor
+
+up fn mode_degree_semi(mode: Mode, degree: i64) -> i64 {
+    let ion = [0, 2, 4, 5, 7, 9, 11]
+    let dor = [0, 2, 3, 5, 7, 9, 10]
+    let phr = [0, 1, 3, 5, 7, 8, 10]
+    let lyd = [0, 2, 4, 6, 7, 9, 11]
+    let mix = [0, 2, 4, 5, 7, 9, 10]
+    let aeo = [0, 2, 3, 5, 7, 8, 10]
+    let hmn = [0, 2, 3, 5, 7, 8, 11]
+    let pen = [0, 3, 5, 7, 10, 12, 15]
+    let steps: i64 = if mode == Mode.PentMinor { 5 } else { 7 }
+    var oct = degree / steps
+    var rem = degree - oct * steps
+    if rem < 0 { rem += steps; oct -= 1 }
+    var s: i64 = pen[rem]
+    if mode == Mode.Ionian {
+        s = ion[rem]
+    } else if mode == Mode.Dorian {
+        s = dor[rem]
+    } else if mode == Mode.Phrygian {
+        s = phr[rem]
+    } else if mode == Mode.Lydian {
+        s = lyd[rem]
+    } else if mode == Mode.Mixolydian {
+        s = mix[rem]
+    } else if mode == Mode.Aeolian {
+        s = aeo[rem]
+    } else if mode == Mode.HarmonicMinor {
+        s = hmn[rem]
+    }
+    return oct * 12 + s
+}
+
+up fn scale_note(root_midi: i64, mode: Mode, degree: i64) -> i64 {
+    return root_midi + mode_degree_semi(mode, degree)
+}
+
+// -----------------------------------------------------------------------------
+// Native Score Text Serialization & Round-Trip Parser
+
+fn parse_i64_s(s: str, fb: i64) -> i64 {
+    if s.len == 0 { return fb }
+    var i: i64 = 0
+    var neg = false
+    if s[0] == 45 { neg = true; i = 1 }
+    var v: i64 = 0
+    var ok_d = false
+    loop i < s.len {
+        let c = s[i]
+        if c >= 48 && c <= 57 {
+            v = v * 10 + ((c - 48) as i64)
+            ok_d = true
+        } else { break }
+        i += 1
+    }
+    if !ok_d { return fb }
+    return if neg { -v } else { v }
+}
+
+fn parse_f64_s(s: str, fb: f64) -> f64 {
+    if s.len == 0 { return fb }
+    var i: i64 = 0
+    var neg = false
+    if s[0] == 45 { neg = true; i = 1 }
+    var val = 0.0
+    var frac = 0.0
+    var div = 1.0
+    var in_f = false
+    var ok_d = false
+    loop i < s.len {
+        let c = s[i]
+        if c == 46 {
+            in_f = true
+        } else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if !in_f { val = val * 10.0 + d } else { div *= 10.0; frac += d / div }
+            ok_d = true
+        } else { break }
+        i += 1
+    }
+    if !ok_d { return fb }
+    let r = val + frac
+    return if neg { -r } else { r }
+}
+
+/// Serialize score into a human-readable, lossless `.sscore` v2 text string.
+/// Quotes track and marker names so spaces never split fields, and preserves
+/// muted flags, section markers, slides, and cutoff overrides.
+up fn Score.to_text(self: *Score, alloc: mem.Allocator) -> str {
+    var out = vec.Vec.new[u8](alloc)
+    let hdr = fmt.format(alloc, "SSCORE 2\nTITLE {}\nPPQ {}\n", self.title, self.ppq)
+    loop i in 0..hdr.len { out.push(hdr[i]) }
+    alloc.free(hdr.ptr, hdr.len as u64, 8)
+
+    loop i in 0..self.tempos.len {
+        let t = self.tempos.ptr[i]
+        let line = fmt.format(alloc, "TEMPO {} {}\n", t.tick, t.bpm)
+        loop j in 0..line.len { out.push(line[j]) }
+        alloc.free(line.ptr, line.len as u64, 8)
+    }
+    loop i in 0..self.meters.len {
+        let mt = self.meters.ptr[i]
+        let line = fmt.format(alloc, "METER {} {} {}\n", mt.tick, mt.numerator, mt.denominator)
+        loop j in 0..line.len { out.push(line[j]) }
+        alloc.free(line.ptr, line.len as u64, 8)
+    }
+    loop i in 0..self.markers.len {
+        let mk = self.markers.ptr[i]
+        let line = fmt.format(alloc, "MARKER {} \"{}\"\n", mk.tick, mk.name)
+        loop j in 0..line.len { out.push(line[j]) }
+        alloc.free(line.ptr, line.len as u64, 8)
+    }
+    loop i in 0..self.tracks.len {
+        let tr = self.tracks.ptr[i]
+        let mflag: i64 = if tr.muted { 1 } else { 0 }
+        let line = fmt.format(alloc, "TRACK \"{}\" {} {} {} {} {}\n", tr.name, tr.patch_idx, tr.channel, tr.gain, tr.pan, mflag)
+        loop j in 0..line.len { out.push(line[j]) }
+        alloc.free(line.ptr, line.len as u64, 8)
+    }
+    loop i in 0..self.notes.len {
+        let n = self.notes.ptr[i]
+        let sflag: i64 = if n.slide { 1 } else { 0 }
+        let line = fmt.format(alloc, "NOTE {} {} {} {} {} {} {} {}\n", n.track, n.start_tick, n.dur_tick, n.pitch, n.velocity, n.pan, sflag, n.cutoff_override)
+        loop j in 0..line.len { out.push(line[j]) }
+        alloc.free(line.ptr, line.len as u64, 8)
+    }
+    let buf = mem.alloc_bytes(alloc, out.len)
+    loop i in 0..out.len { buf[i] = out.ptr[i] }
+    let len = out.len
+    out.free()
+    return buf[0..len] as str
+}
+
+/// Tokenize a line respecting double-quoted strings (for names with spaces).
+fn split_tokens(line: str, toks: *str, max_toks: i64) -> i64 {
+    var count: i64 = 0
+    var i: i64 = 0
+    loop i < line.len && count < max_toks {
+        loop i < line.len && (line[i] == 32 || line[i] == 9) { i += 1 }
+        if i >= line.len { break }
+        if line[i] == 34 { // '"'
+            i += 1
+            let start = i
+            loop i < line.len && line[i] != 34 { i += 1 }
+            toks[count] = line[start..i]
+            count += 1
+            if i < line.len && line[i] == 34 { i += 1 }
+        } else {
+            let start = i
+            loop i < line.len && line[i] != 32 && line[i] != 9 { i += 1 }
+            toks[count] = line[start..i]
+            count += 1
+        }
+    }
+    return count
+}
+
+/// Parse an `.sscore` v1 or v2 text representation back into a `Score`.
+up fn Score.from_text(alloc: mem.Allocator, text: str) -> Score {
+    var sc = Score {
+        title: "Parsed",
+        ppq: PPQ,
+        tempos: vec.Vec.new[TempoEvent](alloc),
+        meters: vec.Vec.new[MeterEvent](alloc),
+        tracks: vec.Vec.new[TrackInfo](alloc),
+        notes: vec.Vec.new[NoteEvent](alloc),
+        markers: vec.Vec.new[SectionMarker](alloc),
+        alloc: alloc,
+    }
+    var pos: i64 = 0
+    var toks: [12]str = [""; 12]
+    loop pos < text.len {
+        var end = pos
+        loop end < text.len && text[end] != 10 { end += 1 }
+        var le = end
+        if le > pos && text[le - 1] == 13 { le -= 1 }
+        let line = text[pos..le]
+        let nt = split_tokens(line, &toks[0], 12)
+        if nt >= 2 {
+            if sstr.eq(toks[0], "TITLE") {
+                sc.title = line[6..line.len]
+            } else if sstr.eq(toks[0], "PPQ") {
+                sc.ppq = parse_i64_s(toks[1], PPQ)
+            } else if sstr.eq(toks[0], "TEMPO") && nt >= 3 {
+                sc.tempos.push(TempoEvent { tick: parse_i64_s(toks[1], 0), bpm: parse_f64_s(toks[2], 120.0) })
+            } else if sstr.eq(toks[0], "METER") && nt >= 4 {
+                sc.meters.push(MeterEvent { tick: parse_i64_s(toks[1], 0), numerator: parse_i64_s(toks[2], 4), denominator: parse_i64_s(toks[3], 4) })
+            } else if sstr.eq(toks[0], "MARKER") && nt >= 3 {
+                sc.markers.push(SectionMarker { tick: parse_i64_s(toks[1], 0), name: toks[2] })
+            } else if sstr.eq(toks[0], "TRACK") && nt >= 6 {
+                let muted = if nt >= 7 { parse_i64_s(toks[6], 0) != 0 } else { false }
+                sc.tracks.push(TrackInfo {
+                    name: toks[1],
+                    patch_idx: parse_i64_s(toks[2], 0),
+                    channel: parse_i64_s(toks[3], 0),
+                    gain: parse_f64_s(toks[4], 1.0),
+                    pan: parse_f64_s(toks[5], 0.0),
+                    muted: muted,
+                })
+            } else if sstr.eq(toks[0], "NOTE") && nt >= 7 {
+                let slide = if nt >= 8 { parse_i64_s(toks[7], 0) != 0 } else { false }
+                let cut_ov = if nt >= 9 { parse_f64_s(toks[8], -1.0) } else { -1.0 }
+                sc.notes.push(NoteEvent {
+                    track: parse_i64_s(toks[1], 0),
+                    start_tick: parse_i64_s(toks[2], 0),
+                    dur_tick: parse_i64_s(toks[3], 480),
+                    pitch: parse_i64_s(toks[4], 60),
+                    velocity: parse_f64_s(toks[5], 0.8),
+                    pan: parse_f64_s(toks[6], 0.0),
+                    cutoff_override: cut_ov,
+                    slide: slide,
+                })
+            }
+        }
+        pos = end + 1
+    }
+    if sc.tempos.len == 0 { sc.tempos.push(TempoEvent { tick: 0, bpm: 120.0 }) }
+    if sc.meters.len == 0 { sc.meters.push(MeterEvent { tick: 0, numerator: 4, denominator: 4 }) }
+    return sc
+}

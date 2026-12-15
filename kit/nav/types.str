@@ -1,0 +1,422 @@
+//! Milestone 01 — Core navigation types, build configs (Pedestrian & Cart profiles),
+//! generational handles, floor-division coordinate math, deterministic PRNG/hashing,
+//! and an independent exhaustive/Dijkstra OracleGraph reference solver.
+//!
+//! Units: metres, Y-up, XZ horizontal, seconds. Pure Strata, zero global state.
+use kit.math.linalg as la
+use std.math
+use std.mem
+use std.vec
+
+up let PI: f64 = 3.14159265358979323846
+up let EPS_GEOM: f64 = 1e-6
+up let EPS_COST: f64 = 1e-9
+up let INF_COST: f64 = 1e30
+
+// ===========================================================================
+// Status & Handles (generational — never alias after deletion/rebuild)
+// ===========================================================================
+
+up type NavStatus: u8 =
+    | Ok = 0
+    | InvalidInput = 1
+    | Outside = 2
+    | Unreachable = 3
+    | Partial = 4
+    | BudgetExhausted = 5
+    | StaleData = 6
+    | BusyLink = 7
+    | InsufficientOutput = 8
+    | LimitExceeded = 9
+
+up type ProfileId: u8 =
+    | Pedestrian = 0
+    | Cart = 1
+
+up type AreaId: u8 =
+    | Blocked = 0
+    | Walkable = 1
+    | Road = 2
+    | HighCost = 3
+    | Ramp = 4
+    | Stairs = 5
+    | Tunnel = 6
+    | Bridge = 7
+    | Lift = 8
+
+// Capability bitflags (u32)
+up let CAP_WALK: u32 = 1
+up let CAP_JUMP: u32 = 2
+up let CAP_DROP: u32 = 4
+up let CAP_LIFT: u32 = 8
+up let CAP_DOOR: u32 = 16
+up let CAP_BRIDGE: u32 = 32
+up let CAP_ALL: u32 = 63
+
+/// Generational polygon reference: `(tile_id, poly_idx, gen)`.
+/// A stale handle from a rebuilt or unloaded tile fails `gen` verification cleanly.
+up type PolyRef = {
+    tile_id: u32 = 0,
+    poly_idx: u16 = 0,
+    gen: u16 = 0, // 0 = invalid
+}
+
+up let INVALID_POLY: PolyRef = PolyRef { tile_id: 0, poly_idx: 0, gen: 0 }
+
+up fn PolyRef.valid(r: PolyRef) -> bool { return r.gen != 0 }
+
+up fn PolyRef.eq(a: PolyRef, b: PolyRef) -> bool {
+    return a.tile_id == b.tile_id && a.poly_idx == b.poly_idx && a.gen == b.gen
+}
+
+up fn PolyRef.key(r: PolyRef) -> u64 {
+    return ((r.tile_id as u64) << 32) | ((r.poly_idx as u64) << 16) | (r.gen as u64)
+}
+
+/// Generational traversal link reference.
+up type LinkRef = {
+    id: u32 = 0,
+    gen: u16 = 0, // 0 = invalid
+}
+
+up let INVALID_LINK: LinkRef = LinkRef { id: 0, gen: 0 }
+
+up fn LinkRef.valid(r: LinkRef) -> bool { return r.gen != 0 }
+up fn LinkRef.eq(a: LinkRef, b: LinkRef) -> bool { return a.id == b.id && a.gen == b.gen }
+
+// ===========================================================================
+// Build Config & Agent Profiles
+// ===========================================================================
+
+up type BuildConfig = {
+    profile: ProfileId = ProfileId.Pedestrian,
+    cell_size: f64 = 0.25,          // horizontal cell size (m)
+    cell_height: f64 = 0.10,        // vertical quantization (m)
+    tile_cells: i32 = 32,           // interior cells per tile side (e.g. 32 * 0.25m = 8.0m)
+    border_cells: i32 = 4,          // padding cells on each side for erosion & slope
+    max_slope_deg: f64 = 45.0,      // maximum walkable slope angle
+    agent_height: f64 = 1.80,       // required vertical headroom (m)
+    agent_radius: f64 = 0.35,       // horizontal clearance radius (m)
+    max_step: f64 = 0.45,           // max upward step height (m)
+    max_drop: f64 = 0.65,           // max walkable downward drop without link (m)
+    min_region_cells: i32 = 1,      // 1 preserves small intentional islands
+    capabilities: u32 = CAP_ALL,
+    // Resource safety limits (checked before allocating)
+    max_tiles: i32 = 4096,
+    max_spans_per_tile: i32 = 65536,
+    max_polys_per_tile: i32 = 4096,
+}
+
+up fn BuildConfig.pedestrian() -> BuildConfig {
+    return BuildConfig {
+        profile: ProfileId.Pedestrian,
+        cell_size: 0.25,
+        cell_height: 0.10,
+        tile_cells: 32,
+        border_cells: 4,
+        max_slope_deg: 46.0,
+        agent_height: 1.75,
+        agent_radius: 0.30,
+        max_step: 0.45,
+        max_drop: 0.65,
+        min_region_cells: 1,
+        capabilities: CAP_ALL,
+    }
+}
+
+up fn BuildConfig.cart() -> BuildConfig {
+    return BuildConfig {
+        profile: ProfileId.Cart,
+        cell_size: 0.25,
+        cell_height: 0.10,
+        tile_cells: 32,
+        border_cells: 6,
+        max_slope_deg: 24.0,        // gentle ramps only, no steep stairs
+        agent_height: 1.50,
+        agent_radius: 0.75,         // wider clearance — cannot fit narrow pedestrian shortcuts
+        max_step: 0.18,             // cannot climb steep steps
+        max_drop: 0.25,
+        min_region_cells: 1,
+        capabilities: CAP_WALK | CAP_LIFT | CAP_DOOR | CAP_BRIDGE, // carts cannot jump or drop!
+    }
+}
+
+up fn is_finite(x: f64) -> bool {
+    return x == x && x > -1e308 && x < 1e308
+}
+
+up fn is_finite_v3(v: la.Vec3) -> bool {
+    return is_finite(v.x) && is_finite(v.y) && is_finite(v.z)
+}
+
+up fn BuildConfig.tile_world_size(cfg: BuildConfig) -> f64 {
+    return cfg.cell_size * (cfg.tile_cells as f64)
+}
+
+up fn BuildConfig.erosion_cells(cfg: BuildConfig) -> i32 {
+    if cfg.cell_size <= 1e-9 { return 0 }
+    return math.ceil(cfg.agent_radius / cfg.cell_size) as i32
+}
+
+up fn BuildConfig.validate(cfg: BuildConfig) -> NavStatus {
+    if !is_finite(cfg.cell_size) || cfg.cell_size <= 1e-4 || cfg.cell_size > 10.0 { return NavStatus.InvalidInput }
+    if !is_finite(cfg.cell_height) || cfg.cell_height <= 1e-4 || cfg.cell_height > 5.0 { return NavStatus.InvalidInput }
+    if cfg.tile_cells < 4 || cfg.tile_cells > 256 { return NavStatus.InvalidInput }
+    if cfg.border_cells < 1 || cfg.border_cells > 64 { return NavStatus.InvalidInput }
+    if !is_finite(cfg.max_slope_deg) || cfg.max_slope_deg <= 0.0 || cfg.max_slope_deg >= 89.0 { return NavStatus.InvalidInput }
+    if !is_finite(cfg.agent_height) || cfg.agent_height <= 0.05 { return NavStatus.InvalidInput }
+    if !is_finite(cfg.agent_radius) || cfg.agent_radius < 0.0 { return NavStatus.InvalidInput }
+    if !is_finite(cfg.max_step) || cfg.max_step < 0.0 { return NavStatus.InvalidInput }
+    if !is_finite(cfg.max_drop) || cfg.max_drop < 0.0 { return NavStatus.InvalidInput }
+    if cfg.erosion_cells() + 1 > cfg.border_cells { return NavStatus.InvalidInput }
+    if cfg.max_tiles <= 0 || cfg.max_spans_per_tile <= 0 || cfg.max_polys_per_tile <= 0 { return NavStatus.InvalidInput }
+    return NavStatus.Ok
+}
+
+// ===========================================================================
+// Floor-Division Coordinate Math (exact across 0, negative & tile boundaries)
+// ===========================================================================
+
+/// Exact mathematical floor division `floor(a / b)` for `b > 0`, consistent for negative `a`.
+up fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { return q - 1 }
+    return q
+}
+
+/// Exact non-negative Euclidean modulo `a mod b` in `[0, b)` for `b > 0`.
+up fn floor_mod_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { return r + b }
+    return r
+}
+
+/// Converts a world coordinate `x` to integer cell index using `floor(x / cell_size)`.
+up fn world_to_cell(x: f64, cell_size: f64) -> i64 {
+    return math.floor(x / cell_size) as i64
+}
+
+/// Converts a world coordinate `x` to integer tile coordinate using exact floor division.
+up fn world_to_tile(x: f64, cfg: BuildConfig) -> i32 {
+    let c = world_to_cell(x, cfg.cell_size)
+    return floor_div_i64(c, cfg.tile_cells as i64) as i32
+}
+
+/// Returns the local cell index `[0, tile_cells)` inside its tile for global cell `c`.
+up fn cell_local_in_tile(c: i64, tile_cells: i32) -> i32 {
+    return floor_mod_i64(c, tile_cells as i64) as i32
+}
+
+/// Returns the world origin of tile `(tx, tz)`.
+up fn tile_origin_x(tx: i32, cfg: BuildConfig) -> f64 {
+    return (tx as f64) * cfg.tile_world_size()
+}
+
+up fn tile_origin_z(tz: i32, cfg: BuildConfig) -> f64 {
+    return (tz as f64) * cfg.tile_world_size()
+}
+
+/// Packs `(tx, tz)` into a deterministic 64-bit tile key.
+up fn pack_tile_key(tx: i32, tz: i32) -> u64 {
+    let ux = (tx as i64) & 0xffffffff
+    let uz = (tz as i64) & 0xffffffff
+    return ((ux as u64) << 32) | (uz as u64)
+}
+
+// ===========================================================================
+// Deterministic PRNG & FNV-1a Hashing
+// ===========================================================================
+
+up type Rng = { state: u64 = 0x9e3779b97f4a7c15 }
+
+up fn Rng.new(seed: u64) -> Rng {
+    let def_seed: u64 = 0x9e3779b97f4a7c15
+    let s: u64 = if seed == 0 { def_seed } else { seed }
+    return Rng { state: s }
+}
+
+up fn Rng.next_u64(r: *Rng) -> u64 {
+    // SplitMix64 (deterministic, wrapping arithmetic safe in --debug)
+    let inc: u64 = 0x9e3779b97f4a7c15
+    let m1: u64 = 0xbf58476d1ce4e5b9
+    let m2: u64 = 0x94d049bb133111eb
+    r.state = r.state +% inc
+    var z: u64 = r.state
+    z = (z ^ (z >> 30)) *% m1
+    z = (z ^ (z >> 27)) *% m2
+    return z ^ (z >> 31)
+}
+
+up fn Rng.next_f64(r: *Rng) -> f64 {
+    let v = (r.next_u64() >> 11) as f64
+    return v * (1.0 / 9007199254740992.0)
+}
+
+up fn fnv1a_init() -> u64 { return 14695981039346656037 }
+
+up fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    return (h ^ (b as u64)) *% 1099511628211
+}
+
+up fn fnv1a_u64(h_in: u64, v: u64) -> u64 {
+    var h = h_in
+    loop i in 0..8 {
+        h = fnv1a_byte(h, ((v >> ((i * 8) as u64)) & 255) as u8)
+    }
+    return h
+}
+
+up fn fnv1a_bytes(data: []u8) -> u64 {
+    var h = fnv1a_init()
+    loop i in 0..data.len { h = fnv1a_byte(h, data[i]) }
+    return h
+}
+
+// ===========================================================================
+// Area Cost Policy
+// ===========================================================================
+
+up type QueryFilter = {
+    profile: ProfileId = ProfileId.Pedestrian,
+    required_caps: u32 = CAP_WALK,
+    include_areas: u32 = 0xffffffff, // bitmask of allowed AreaId values
+    area_costs: [16]f64 = [
+        1e30, // 0 Blocked
+        1.0,  // 1 Walkable
+        0.85, // 2 Road (preferred fast surface)
+        4.0,  // 3 HighCost (hazard / mud / work zone)
+        1.1,  // 4 Ramp
+        1.25, // 5 Stairs
+        1.05, // 6 Tunnel
+        1.0,  // 7 Bridge
+        1.0,  // 8 Lift
+        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    ],
+}
+
+up fn QueryFilter.default_for(p: ProfileId) -> QueryFilter {
+    var f = QueryFilter {}
+    f.profile = p
+    f.required_caps = if p == ProfileId.Cart { CAP_WALK | CAP_LIFT | CAP_DOOR | CAP_BRIDGE } else { CAP_ALL }
+    return f
+}
+
+up fn QueryFilter.allows_area(f: QueryFilter, a: AreaId) -> bool {
+    let idx = a as u32
+    if idx == 0 || idx >= 16 { return false }
+    return ((f.include_areas >> idx) & 1) != 0
+}
+
+up fn QueryFilter.area_cost(f: QueryFilter, a: AreaId) -> f64 {
+    let idx = a as i64
+    if idx <= 0 || idx >= 16 { return INF_COST }
+    return f.area_costs[idx]
+}
+
+// ===========================================================================
+// Independent OracleGraph Reference Solver (Exhaustive Dijkstra)
+// ===========================================================================
+
+up type OracleEdge = {
+    from: i32 = 0,
+    to: i32 = 0,
+    cost: f64 = 1.0,
+}
+
+up type OracleResult = {
+    status: NavStatus = NavStatus.Unreachable,
+    total_cost: f64 = INF_COST,
+    path_len: i64 = 0,
+}
+
+up type OracleGraph = {
+    alloc: mem.Allocator,
+    node_count: i32 = 0,
+    edges: vec.Vec[OracleEdge],
+}
+
+up fn OracleGraph.new(alloc: mem.Allocator, node_count: i32) -> OracleGraph {
+    return OracleGraph {
+        alloc: alloc,
+        node_count: if node_count < 0 { 0 } else { node_count },
+        edges: vec.Vec.new[OracleEdge](alloc),
+    }
+}
+
+up fn OracleGraph.destroy(g: *OracleGraph) { g.edges.free() }
+
+up fn OracleGraph.add_edge(g: *OracleGraph, from: i32, to: i32, cost: f64) -> NavStatus {
+    if from < 0 || from >= g.node_count || to < 0 || to >= g.node_count { return NavStatus.InvalidInput }
+    if !is_finite(cost) || cost < 0.0 { return NavStatus.InvalidInput }
+    g.edges.push(OracleEdge { from: from, to: to, cost: cost })
+    return NavStatus.Ok
+}
+
+/// Independent O(V^2 + VE) exact Dijkstra reference solver with deterministic lowest-ID tie-breaking.
+/// Used across milestones to verify A*, funnel, cost fields, and hierarchy against ground truth.
+up fn OracleGraph.solve_exact(g: *OracleGraph, alloc: mem.Allocator, start: i32, goal: i32, out_path: []i32) -> OracleResult {
+    let n = g.node_count as i64
+    if start < 0 || start >= g.node_count || goal < 0 || goal >= g.node_count {
+        return OracleResult { status: NavStatus.InvalidInput }
+    }
+    if start == goal {
+        if out_path.len < 1 { return OracleResult { status: NavStatus.InsufficientOutput } }
+        out_path[0] = start
+        return OracleResult { status: NavStatus.Ok, total_cost: 0.0, path_len: 1 }
+    }
+
+    var dist = vec.Vec.new[f64](alloc); defer dist.free()
+    var prev = vec.Vec.new[i32](alloc); defer prev.free()
+    var done = vec.Vec.new[u8](alloc); defer done.free()
+    loop _ in 0..n { dist.push(INF_COST); prev.push(-1); done.push(0) }
+    dist.ptr[start as i64] = 0.0
+
+    loop _ in 0..n {
+        // Pick unvisited node with minimum (dist, node_id)
+        var u: i64 = -1
+        var best = INF_COST
+        loop i in 0..n {
+            if done.ptr[i] == 0 && dist.ptr[i] < best - EPS_COST {
+                best = dist.ptr[i]
+                u = i
+            }
+        }
+        if u < 0 { break }
+        done.ptr[u] = 1
+        if u == goal as i64 { break }
+
+        loop ei in 0..g.edges.len {
+            let e = g.edges.ptr[ei]
+            if e.from as i64 != u { continue }
+            let v = e.to as i64
+            let nd = dist.ptr[u] + e.cost
+            if nd < dist.ptr[v] - EPS_COST || (math.abs_f64(nd - dist.ptr[v]) <= EPS_COST && (prev.ptr[v] < 0 || (u as i32) < prev.ptr[v])) {
+                dist.ptr[v] = nd
+                prev.ptr[v] = u as i32
+            }
+        }
+    }
+
+    if dist.ptr[goal as i64] >= INF_COST * 0.5 {
+        return OracleResult { status: NavStatus.Unreachable }
+    }
+
+    // Reconstruct path backwards into temp buffer then reverse into out_path
+    var rev = vec.Vec.new[i32](alloc); defer rev.free()
+    var cur = goal
+    var guard: i64 = 0
+    loop cur >= 0 && guard <= n {
+        rev.push(cur)
+        if cur == start { break }
+        cur = prev.ptr[cur as i64]
+        guard += 1
+    }
+    if rev.len > out_path.len {
+        return OracleResult { status: NavStatus.InsufficientOutput, total_cost: dist.ptr[goal as i64], path_len: rev.len }
+    }
+    loop i in 0..rev.len {
+        out_path[i] = rev.ptr[rev.len - 1 - i]
+    }
+    return OracleResult { status: NavStatus.Ok, total_cost: dist.ptr[goal as i64], path_len: rev.len }
+}

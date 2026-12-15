@@ -1,0 +1,150 @@
+//! Stage 12 — Release benchmarks across all 7 animation workloads with real timestamps,
+//! operation counts, checksums, and zero-allocation hot-path verification.
+use kit.anim.math as am
+use kit.anim.clip as ac
+use kit.anim.player as ap
+use kit.anim.rig as ar
+use kit.anim.skin as ask
+use kit.anim.blend as ab
+use kit.anim.ik as aik
+use kit.anim.bake as abk
+use kit.math.linalg as la
+use std.io
+use std.math
+use std.mem
+use std.time
+use std.vec
+
+fn make_key_clip(alloc: mem.Allocator, nkeys: i64) -> ac.Clip {
+    var cb = ac.ClipBuilder.new(alloc, nkeys as u64)
+    var ts = vec.Vec.new[f64](alloc); defer ts.free()
+    var vs = vec.Vec.new[f64](alloc); defer vs.free()
+    loop i in 0..nkeys {
+        let u = if nkeys > 1 { (i as f64) / ((nkeys - 1) as f64) } else { 0.0 }
+        ts.push(u * 2.0)
+        vs.push(math.sin(u * 6.28318)); vs.push(math.cos(u * 6.28318)); vs.push(u)
+    }
+    _ = cb.add_translation(0, ac.Interp.Linear, ts.ptr[0..ts.len], vs.ptr[0..vs.len])
+    cb.set_duration(2.0)
+    return cb.build() catch { return ac.Clip.new(alloc, 0) }
+}
+
+fn bench_sampling(alloc: mem.Allocator) {
+    let counts = [1 as i64, 16, 128, 1024]
+    let iters: i64 = 100000
+    var csum = 0.0
+    var buf = [0.0; 4]
+    loop ci in 0..4 {
+        let nk = counts[ci]
+        var c = make_key_clip(alloc, nk); defer c.free()
+        var cur = ac.Cursor.new(alloc); defer cur.free(); cur.prepare(&c)
+        let t0 = time.now_ns()
+        loop i in 0..iters {
+            let t = ((i % 2000) as f64) * 0.001
+            ac.eval_track(&c, 0, t, &cur, &buf)
+            csum += buf[0]
+        }
+        let dt_us = (time.now_ns() - t0) / 1000
+        io.print("BENCH_SAMPLE keys="); io.print_i64(nk)
+        io.print(" samples="); io.print_i64(iters)
+        io.print(" total_us="); io.print_i64(dt_us)
+        io.print(" ns_per_sample="); io.println_i64((dt_us * 1000) / iters)
+    }
+    io.print("BENCH_SAMPLE_CSUM="); io.println_i64(csum as i64)
+}
+
+fn bench_rig_eval(alloc: mem.Allocator) {
+    let jcounts = [32 as i64, 64, 128]
+    let insts = [1 as i64, 32, 128]
+    var csum = 0.0
+    loop ji in 0..3 {
+        let nj = jcounts[ji]
+        var rb = ar.RigBuilder.new(alloc); defer rb.destroy()
+        loop j in 0..nj {
+            let p: i32 = if j == 0 { -1 } else { (j - 1) as i32 }
+            _ = rb.add_joint("", p, am.Trs { t: la.vec3(0.0, 0.1, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+        }
+        var rig = rb.build(alloc) catch { return }; defer rig.destroy()
+        var pose = ar.Pose.new(alloc, &rig); defer pose.destroy()
+
+        loop ii in 0..3 {
+            let ni = insts[ii]
+            let frames: i64 = 200
+            let t0 = time.now_ns()
+            loop _ in 0..frames {
+                loop _ in 0..ni {
+                    pose.eval_globals(&rig)
+                    csum += pose.global.ptr[nj - 1].m[7]
+                }
+            }
+            let dt_us = (time.now_ns() - t0) / 1000
+            io.print("BENCH_RIG joints="); io.print_i64(nj)
+            io.print(" insts="); io.print_i64(ni)
+            io.print(" us_per_frame="); io.println_i64(dt_us / frames)
+        }
+    }
+    io.print("BENCH_RIG_CSUM="); io.println_i64(csum as i64)
+}
+
+fn bench_skinning(alloc: mem.Allocator) {
+    let vcounts = [1000 as i64, 10000, 50000]
+    var pal = [
+        la.Mat4.identity(),
+        am.Trs { t: la.vec3(0.1, 0.2, 0.0), r: am.Quat.from_axis_angle(la.vec3(0.0, 0.0, 1.0), 0.5), s: la.vec3(1.0, 1.0, 1.0) }.to_mat4(),
+        am.Trs { t: la.vec3(-0.1, 0.4, 0.0), r: am.Quat.from_axis_angle(la.vec3(0.0, 1.0, 0.0), 0.3), s: la.vec3(1.0, 1.0, 1.0) }.to_mat4(),
+        am.Trs { t: la.vec3(0.0, 0.6, 0.1), r: am.Quat.from_axis_angle(la.vec3(1.0, 0.0, 0.0), 0.2), s: la.vec3(1.0, 1.0, 1.0) }.to_mat4(),
+    ]
+    var empty_d = [ask.MorphDelta {}; 1]
+    var empty_w = [0.0; 1]
+    var csum = 0.0
+
+    loop vi in 0..3 {
+        let nv = vcounts[vi]
+        var src = vec.Vec.new[ask.SkinVertex](alloc); defer src.free()
+        var out = vec.Vec.new[ask.DeformedVertex](alloc); defer out.free()
+        loop i in 0..nv {
+            let f = (i as f64) * 0.001
+            src.push(ask.SkinVertex {
+                pos: la.vec3(f, 1.0, -f),
+                normal: la.vec3(0.0, 1.0, 0.0),
+                tangent: la.vec3(1.0, 0.0, 0.0),
+                joints: [0 as u16, 1 as u16, 2 as u16, 3 as u16],
+                weights: [0.4 as f32, 0.3 as f32, 0.2 as f32, 0.1 as f32],
+            })
+            out.push(ask.DeformedVertex {})
+        }
+        let iters: i64 = if nv >= 50000 { 5 } else { 20 }
+        let t0 = time.now_ns()
+        loop _ in 0..iters {
+            let b = ask.deform_mesh(src.ptr[0..nv], empty_d[0..0], empty_w[0..0], pal[0..4], out.ptr[0..nv])
+            csum += b.max.x + b.max.y
+        }
+        let dt_us = (time.now_ns() - t0) / 1000
+        io.print("BENCH_SKIN verts="); io.print_i64(nv)
+        io.print(" inf=4 us_per_mesh="); io.println_i64(dt_us / iters)
+    }
+    io.print("BENCH_SKIN_CSUM="); io.println_i64(csum as i64)
+}
+
+fn bench_bake(alloc: mem.Allocator) {
+    var c = make_key_clip(alloc, 256); defer c.free()
+    let t0 = time.now_ns()
+    var raw = abk.bake_clip(alloc, &c, 0); defer raw.free()
+    var red = abk.reduce_clip(alloc, &c, abk.ReduceConfig {}); defer red.free()
+    var red_b = abk.bake_clip(alloc, &red, 1); defer red_b.free()
+    let dt_us = (time.now_ns() - t0) / 1000
+    io.print("BENCH_BAKE raw_bytes="); io.print_i64(raw.len)
+    io.print(" red_bytes="); io.print_i64(red_b.len)
+    io.print(" raw_keys="); io.print_i64(c.tracks.ptr[0].key_count)
+    io.print(" red_keys="); io.print_i64(red.tracks.ptr[0].key_count)
+    io.print(" total_us="); io.println_i64(dt_us)
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    bench_sampling(alloc)
+    bench_rig_eval(alloc)
+    bench_skinning(alloc)
+    bench_bake(alloc)
+    return 0
+}

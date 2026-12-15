@@ -1,0 +1,422 @@
+//! Maximum flow by Dinic's algorithm on a directed graph with non-negative `i64` capacities.
+//! `max_flow` alternates a breadth-first search that splits the residual graph into levels with a
+//! depth-first search that sends a blocking flow along edges one level down, until the sink cannot
+//! be reached: O(V^2 E) in general, much faster on unit or bipartite networks. The search keeps its
+//! path on a stack of its own, so a deep graph cannot exhaust the call stack.
+
+use std.vec
+use std.mem
+test use std.testing
+
+up type FlowErr =
+    | InvalidVertex
+    | InvalidEdge
+    | NegativeCapacity
+    | SameVertex
+    | Overflow
+
+// Edges are kept in pairs: an edge at an even index, its reverse at the next one. `cap` is
+// what is left (the residual capacity), `cap0` what the edge was given.
+type FEdge = {
+    to: i64,
+    cap: i64,
+    cap0: i64,
+    next: i64,
+}
+
+up type FlowNet = {
+    head: vec.Vec[i64],
+    edges: vec.Vec[FEdge],
+    num_verts: i64,
+    // After `max_flow`: 1 for each vertex the source still reaches in the residual graph.
+    source_side: vec.Vec[u8],
+    // For the network's vectors and the search's working memory.
+    alloc: mem.Allocator,
+}
+
+up fn FlowNet.new(alloc: mem.Allocator, num_verts: i64) -> FlowNet {
+    // Each vertex's first edge in `edges`, -1 for none; edges chain on through `next`.
+    var head = vec.Vec.new[i64](alloc)
+    var side = vec.Vec.new[u8](alloc)
+    head.reserve(num_verts)
+    side.reserve(num_verts)
+    loop i in 0..num_verts {
+        head.push(-1)
+        side.push(0)
+    }
+    return FlowNet {
+        head: head,
+        edges: vec.Vec.new[FEdge](alloc),
+        num_verts: num_verts,
+        source_side: side,
+        alloc: alloc,
+    }
+}
+
+up fn FlowNet.free(self: *FlowNet) {
+    self.head.free()
+    self.edges.free()
+    self.source_side.free()
+    self.num_verts = 0
+}
+
+fn FlowNet.link(self: *FlowNet, from: i64, to: i64, cap: i64) {
+    let idx = self.edges.len
+    self.edges.push(FEdge { to: to, cap: cap, cap0: cap, next: self.head.ptr[from] })
+    self.head.ptr[from] = idx
+}
+
+/// Add an edge from `from` to `to` that can carry up to `cap`. Returns its id, for `flow`.
+/// Edges between the same vertices add up; an edge from a vertex to itself carries nothing.
+up fn FlowNet.add_edge(self: *FlowNet, from: i64, to: i64, cap: i64) -> i64 ! FlowErr {
+    if from < 0 || from >= self.num_verts || to < 0 || to >= self.num_verts {
+        return err(FlowErr.InvalidVertex)
+    }
+    if cap < 0 {
+        return err(FlowErr.NegativeCapacity)
+    }
+    let id = self.edges.len
+    self.link(from, to, cap)
+    self.link(to, from, 0)
+    return ok(id)
+}
+
+/// The flow the last `max_flow` sent along edge `id`, as `add_edge` returned it.
+up fn FlowNet.flow(self: *FlowNet, id: i64) -> i64 ! FlowErr {
+    // Edge ids are even; the odd entry after each is its reverse, kept for the search.
+    if id < 0 || id >= self.edges.len || id % 2 != 0 {
+        return err(FlowErr.InvalidEdge)
+    }
+    let e = self.edges.ptr[id]
+    return ok(e.cap0 - e.cap)
+}
+
+/// After `max_flow`: whether vertex `v` is on the source's side of a minimum cut, the
+/// vertices the source can still reach through edges with capacity left. The edges from
+/// that side to the other are full, and their capacities add up to the maximum flow.
+up fn FlowNet.on_source_side(self: *FlowNet, v: i64) -> bool {
+    return v >= 0 && v < self.num_verts && self.source_side.ptr[v] != 0
+}
+
+/// Number the vertices by their distance from `src` over edges with capacity left, -1 for
+/// those it cannot reach. Returns whether `sink` is reached.
+// `level` and `queue` hold a slot for every vertex: each is queued at most once.
+fn FlowNet.levels(self: *FlowNet, src: i64, sink: i64, level: []i64, queue: []i64) -> bool {
+    loop i in 0..self.num_verts { level[i] = -1 }
+    level[src] = 0
+    queue[0] = src
+    var queued: i64 = 1
+    var at: i64 = 0
+    loop at < queued {
+        let u = queue[at]
+        at += 1
+        var e = self.head.ptr[u]
+        loop e != -1 {
+            let edge = self.edges.ptr[e]
+            if edge.cap > 0 && level[edge.to] < 0 {
+                level[edge.to] = level[u] + 1
+                queue[queued] = edge.to
+                queued += 1
+            }
+            e = edge.next
+        }
+    }
+    return level[sink] >= 0
+}
+
+/// The maximum flow from `src` to `sink`. Each call starts from nothing, so one network can
+/// be asked about several pairs; `flow` and `on_source_side` describe the last call.
+up fn FlowNet.max_flow(self: *FlowNet, src: i64, sink: i64) -> i64 ! FlowErr {
+    if src < 0 || src >= self.num_verts || sink < 0 || sink >= self.num_verts {
+        return err(FlowErr.InvalidVertex)
+    }
+    if src == sink {
+        return err(FlowErr.SameVertex)
+    }
+    loop k in 0..self.edges.len { self.edges.ptr[k].cap = self.edges.ptr[k].cap0 }
+
+    // The search's working memory, from the network's allocator: a level and a next edge for each
+    // vertex, the breadth-first queue, and the path (a simple path, so at most n - 1 edges).
+    let n = self.num_verts
+    let alloc = self.alloc
+    let level = mem.alloc_array[i64](alloc, n)
+    defer mem.free_array[i64](alloc, level, n)
+    let next_edge = mem.alloc_array[i64](alloc, n)
+    defer mem.free_array[i64](alloc, next_edge, n)
+    let queue = mem.alloc_array[i64](alloc, n)
+    defer mem.free_array[i64](alloc, queue, n)
+    var path = vec.Vec.new[i64](alloc)
+    defer path.free()
+    let levels = mem.view(level, n)
+    let queued = mem.view(queue, n)
+
+    var total: i64 = 0
+    loop self.levels(src, sink, levels, queued) {
+        // Each vertex resumes its edges where the last search through it stopped.
+        loop i in 0..n { next_edge[i] = self.head.ptr[i] }
+        path.len = 0
+        var v = src
+        loop {
+            if v == sink {
+                // Send the most the path allows, then search again from the source.
+                var push: i64 = 0x7fffffffffffffff
+                loop j in 0..path.len {
+                    let c = self.edges.ptr[path.ptr[j]].cap
+                    if c < push {
+                        push = c
+                    }
+                }
+                loop j in 0..path.len {
+                    let e = path.ptr[j]
+                    self.edges.ptr[e].cap -= push
+                    self.edges.ptr[e ^ 1].cap += push
+                }
+                if push > 0x7fffffffffffffff - total {
+                    return err(FlowErr.Overflow)
+                }
+                total += push
+                path.len = 0
+                v = src
+                continue
+            }
+            // Go down one level along an edge with capacity left.
+            var moved = false
+            loop next_edge[v] != -1 {
+                let e = next_edge[v]
+                let edge = self.edges.ptr[e]
+                if edge.cap > 0 && level[edge.to] == level[v] + 1 {
+                    path.push(e)
+                    v = edge.to
+                    moved = true
+                    break
+                }
+                next_edge[v] = edge.next
+            }
+            if moved {
+                continue
+            }
+            if v == src {
+                break
+            }
+            // A dead end: no search will get through `v` this round. Step back and skip
+            // the edge that led here.
+            level[v] = -1
+            let back = path.pop()
+            if back == null {
+                unreachable()
+            }
+            v = self.edges.ptr[back ^ 1].to
+            next_edge[v] = self.edges.ptr[back].next
+        }
+    }
+
+    // The last search reached exactly the source's side of a minimum cut.
+    loop i in 0..n { self.source_side.ptr[i] = if level[i] >= 0 { 1 } else { 0 } }
+    return ok(total)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "dinic errors and scale" {
+    var net = FlowNet.new(&testing.alloc, 4)
+    defer net.free()
+    var seen = 0
+    _ = net.add_edge(0, 9, 1) catch |e| {
+        if e == FlowErr.InvalidVertex { seen += 1 }
+        0
+    }
+    _ = net.add_edge(0, 1, -1) catch |e| {
+        if e == FlowErr.NegativeCapacity { seen += 1 }
+        0
+    }
+    _ = net.max_flow(2, 2) catch |e| {
+        if e == FlowErr.SameVertex { seen += 1 }
+        0
+    }
+    _ = net.max_flow(-1, 3) catch |e| {
+        if e == FlowErr.InvalidVertex { seen += 1 }
+        0
+    }
+    let first = net.add_edge(0, 1, 2) catch { assert(false)
+    return }
+    let bad_edges = [first + 1, first + 2, -2]
+    loop bad in bad_edges[0..bad_edges.len] {
+        _ = net.flow(bad) catch |e| {
+            if e == FlowErr.InvalidEdge { seen += 1 }
+            0
+        }
+    }
+    // Two paths of i64-sized capacity: the total does not fit.
+    _ = net.add_edge(0, 1, 0x7fffffffffffffff)
+    _ = net.add_edge(1, 3, 0x7fffffffffffffff)
+    _ = net.add_edge(0, 2, 0x7fffffffffffffff)
+    _ = net.add_edge(2, 3, 0x7fffffffffffffff)
+    _ = net.max_flow(0, 3) catch |e| {
+        if e == FlowErr.Overflow { seen += 1 }
+        0
+    }
+    // An unreachable sink has no 
+    var lone = FlowNet.new(&testing.alloc, 3)
+    defer lone.free()
+    _ = lone.add_edge(0, 1, 5)
+    let none = lone.max_flow(0, 2) catch { assert(false)
+    return }
+    assert(!(none != 0 || !lone.on_source_side(1) || lone.on_source_side(2)))
+    assert(seen == 8)
+
+    // The first round takes s-1-2-t, which blocks s-3-2-t; the second needs s-3-2-1-4-t,
+    // sending flow back over 1-2. (Edges are followed last added first.)
+    var back = FlowNet.new(&testing.alloc, 6)
+    defer back.free()
+    _ = back.add_edge(0, 3, 1)
+    _ = back.add_edge(0, 1, 1)
+    _ = back.add_edge(3, 2, 1)
+    _ = back.add_edge(1, 4, 1)
+    _ = back.add_edge(1, 2, 1)
+    _ = back.add_edge(4, 5, 1)
+    _ = back.add_edge(2, 5, 1)
+    let two = back.max_flow(0, 5) catch { assert(false)
+    return }
+    assert(two == 2)
+
+    // A 4-regular bipartite graph of 1000 + 1000 vertices has a perfect matching.
+    let side = 1000
+    var big = FlowNet.new(&testing.alloc, 2 * side + 2)
+    defer big.free()
+    let s = 2 * side
+    let t = 2 * side + 1
+    loop i in 0..side {
+        _ = big.add_edge(s, i, 1)
+        _ = big.add_edge(side + i, t, 1)
+        loop d in 0..4 {
+            _ = big.add_edge(i, side + (i * 7 + d * 131) % side, 1)
+        }
+    }
+    let matched = big.max_flow(s, t) catch { assert(false)
+    return }
+    assert(matched == 1000)
+}
+
+// The reference the tests check Dinic's answer with: Edmonds-Karp over a capacity matrix of
+// `n` by `n` (`cap`, which it uses up), from 0 to `n - 1`.
+test fn edmonds_karp(n: i64, cap: *i64) -> i64 {
+    var total: i64 = 0
+    var prev: [64]i64 = [0; 64]
+    var queue: [64]i64 = [0; 64]
+    loop {
+        loop i in 0..n { prev[i] = -1 }
+        prev[0] = 0
+        var head: i64 = 0
+        var tail: i64 = 1
+        queue[0] = 0
+        loop head < tail {
+            let u = queue[head]
+            head += 1
+            loop v in 0..n {
+                if cap[u * n + v] > 0 && prev[v] == -1 {
+                    prev[v] = u
+                    queue[tail] = v
+                    tail += 1
+                }
+            }
+        }
+        if prev[n - 1] == -1 { return total }
+        var push: i64 = 9223372036854775807
+        var v = n - 1
+        loop v != 0 {
+            let c = cap[prev[v] * n + v]
+            if c < push { push = c }
+            v = prev[v]
+        }
+        v = n - 1
+        loop v != 0 {
+            cap[prev[v] * n + v] -= push
+            cap[v * n + prev[v]] += push
+            v = prev[v]
+        }
+        total += push
+    }
+}
+
+test fn next_random(seed: *u64, n: u64) -> i64 {
+    seed.* ^= seed.* << 13
+    seed.* ^= seed.* >> 7
+    seed.* ^= seed.* << 17
+    return (seed.* % n) as i64
+}
+
+test "random networks: the flow is the reference's, conserved, and a full minimum cut" {
+    // Small networks, and larger ones where flow often has to be sent back; parallel edges and
+    // self-loops included, and every seventh network with capacities near 10^15.
+    var seed: u64 = 0x2545F4914F6CDD1D
+    var ef: [160]i64 = [0; 160]
+    var et: [160]i64 = [0; 160]
+    var ec: [160]i64 = [0; 160]
+    var flows: [160]i64 = [0; 160]
+    var cap: [1600]i64 = [0; 1600]
+    var net_in: [40]i64 = [0; 40]
+    loop k in 0..300 {
+        var n: i64 = 0
+        var m: i64 = 0
+        if k % 2 == 0 {
+            n = 2 + next_random(&seed, 11)
+            m = next_random(&seed, 30)
+        } else {
+            n = 2 + next_random(&seed, 39)
+            m = next_random(&seed, 160)
+        }
+        let big = k % 7 == 0
+        loop j in 0..m {
+            ec[j] = if big { 1000000000000000 + next_random(&seed, 1000) } else { next_random(&seed, 21) }
+            ef[j] = next_random(&seed, n as u64)
+            et[j] = next_random(&seed, n as u64)
+        }
+        var net = FlowNet.new(&testing.alloc, n)
+        defer net.free()
+        var ids: [160]i64 = [0; 160]
+        loop j in 0..m {
+            ids[j] = net.add_edge(ef[j], et[j], ec[j]) catch {
+                assert(false)
+                return
+            }
+        }
+        let f = net.max_flow(0, n - 1) catch {
+            assert(false)
+            return
+        }
+        loop i in 0..n * n { cap[i] = 0 }
+        loop j in 0..m {
+            if ef[j] != et[j] { cap[ef[j] * n + et[j]] += ec[j] }
+        }
+        assert(f == edmonds_karp(n, &cap[0]))
+        loop v in 0..n { net_in[v] = 0 }
+        loop j in 0..m {
+            flows[j] = net.flow(ids[j]) catch {
+                assert(false)
+                return
+            }
+            assert(flows[j] >= 0 && flows[j] <= ec[j])
+            if ef[j] == et[j] { assert(flows[j] == 0) }
+            net_in[ef[j]] -= flows[j]
+            net_in[et[j]] += flows[j]
+        }
+        loop v in 0..n {
+            let want = if v == 0 { 0 - f } else if v == n - 1 { f } else { 0 }
+            assert(net_in[v] == want)
+        }
+        assert(net.on_source_side(0) && !net.on_source_side(n - 1))
+        var cut: i64 = 0
+        loop j in 0..m {
+            let from_source = net.on_source_side(ef[j])
+            let to_source = net.on_source_side(et[j])
+            if from_source && !to_source {
+                assert(flows[j] == ec[j])
+                cut += ec[j]
+            }
+            if !from_source && to_source { assert(flows[j] == 0) }
+        }
+        assert(cut == f)
+    }
+}

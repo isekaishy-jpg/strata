@@ -1,0 +1,173 @@
+//! Pure-Strata QOI (Quite OK Image) lossless RGBA/RGB encoder and decoder.
+//! Spec: https://qoiformat.org/qoi-specification.pdf — zero dependencies, O(N) single pass.
+use std.mem
+use std.vec
+
+up type QoiErr =
+    | InvalidHeader
+    | InvalidDimensions
+    | InvalidPixelBuffer
+    | Truncated
+
+up type QoiInfo = {
+    width: u32,
+    height: u32,
+    channels: u8,
+    colorspace: u8,
+}
+
+fn read_u32_be(b: []u8, at: i64) -> u32 {
+    return (b[at] as u32 << 24) | (b[at + 1] as u32 << 16) | (b[at + 2] as u32 << 8) | b[at + 3] as u32
+}
+
+fn qoi_hash(r: u8, g: u8, b: u8, a: u8) -> i64 {
+    return ((r as i64 * 3 + g as i64 * 5 + b as i64 * 7 + a as i64 * 11) & 63)
+}
+
+/// Parse the 14-byte QOI header (`qoif`, width, height, channels, colorspace).
+up fn parse_header(data: []u8) -> QoiInfo ! QoiErr {
+    if data.len < 22 { return err(QoiErr.Truncated) }
+    if data[0] != 'q' || data[1] != 'o' || data[2] != 'i' || data[3] != 'f' {
+        return err(QoiErr.InvalidHeader)
+    }
+    let w = read_u32_be(data, 4)
+    let h = read_u32_be(data, 8)
+    let ch = data[12]
+    let cs = data[13]
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || (w as u64 * h as u64) > 67108864 {
+        return err(QoiErr.InvalidDimensions)
+    }
+    if (ch != 3 && ch != 4) || cs > 1 {
+        return err(QoiErr.InvalidHeader)
+    }
+    return ok(QoiInfo { width: w, height: h, channels: ch, colorspace: cs })
+}
+
+/// Encode straight-alpha RGBA8 pixels (`width * height * 4` bytes) into a QOI byte slice.
+up fn encode_rgba(width: i64, height: i64, pixels: []u8, alloc: mem.Allocator) -> []u8 ! QoiErr {
+    if width <= 0 || height <= 0 || width > 16384 || height > 16384 || width * height > 67108864 {
+        return err(QoiErr.InvalidDimensions)
+    }
+    if pixels.len != width * height * 4 {
+        return err(QoiErr.InvalidPixelBuffer)
+    }
+    var out = vec.Vec.new[u8](alloc)
+    out.reserve(14 + width * height + 8)
+    out.push('q'); out.push('o'); out.push('i'); out.push('f')
+    let wu = width as u32
+    let hu = height as u32
+    out.push((wu >> 24) as u8); out.push(((wu >> 16) & 255) as u8); out.push(((wu >> 8) & 255) as u8); out.push((wu & 255) as u8)
+    out.push((hu >> 24) as u8); out.push(((hu >> 16) & 255) as u8); out.push(((hu >> 8) & 255) as u8); out.push((hu & 255) as u8)
+    out.push(4) // RGBA
+    out.push(0) // sRGB with linear alpha
+
+    var idx: [256]u8 = [0; 256]
+    var pr: u8 = 0; var pg: u8 = 0; var pb: u8 = 0; var pa: u8 = 255
+    var run: i32 = 0
+    let count = width * height
+    loop p in 0..count {
+        let r = pixels[p * 4]; let g = pixels[p * 4 + 1]; let b = pixels[p * 4 + 2]; let a = pixels[p * 4 + 3]
+        if r == pr && g == pg && b == pb && a == pa {
+            run += 1
+            if run == 62 || p == count - 1 {
+                out.push((0xc0 | (run - 1)) as u8)
+                run = 0
+            }
+        } else {
+            if run > 0 {
+                out.push((0xc0 | (run - 1)) as u8)
+                run = 0
+            }
+            let h = qoi_hash(r, g, b, a)
+            if idx[h * 4] == r && idx[h * 4 + 1] == g && idx[h * 4 + 2] == b && idx[h * 4 + 3] == a {
+                out.push(h as u8)
+            } else {
+                idx[h * 4] = r; idx[h * 4 + 1] = g; idx[h * 4 + 2] = b; idx[h * 4 + 3] = a
+                if a == pa {
+                    let vr = ((r as i32 - pr as i32 + 128) & 255) - 128
+                    let vg = ((g as i32 - pg as i32 + 128) & 255) - 128
+                    let vb = ((b as i32 - pb as i32 + 128) & 255) - 128
+                    let vgr = ((vr - vg + 128) & 255) - 128
+                    let vgb = ((vb - vg + 128) & 255) - 128
+                    if vr > -3 && vr < 2 && vg > -3 && vg < 2 && vb > -3 && vb < 2 {
+                        out.push((0x40 | ((vr + 2) << 4) | ((vg + 2) << 2) | (vb + 2)) as u8)
+                    } else if vgr > -9 && vgr < 8 && vg > -33 && vg < 32 && vgb > -9 && vgb < 8 {
+                        out.push((0x80 | (vg + 32)) as u8)
+                        out.push((((vgr + 8) << 4) | (vgb + 8)) as u8)
+                    } else {
+                        out.push(0xfe); out.push(r); out.push(g); out.push(b)
+                    }
+                } else {
+                    out.push(0xff); out.push(r); out.push(g); out.push(b); out.push(a)
+                }
+            }
+        }
+        pr = r; pg = g; pb = b; pa = a
+    }
+    // 8-byte end marker: 0,0,0,0,0,0,0,1
+    loop _ in 0..7 { out.push(0) }
+    out.push(1)
+    let res = mem.alloc_bytes(alloc, out.len)[0..out.len]
+    mem.copy_bytes(&res[0], &out.ptr[0], out.len)
+    out.free()
+    return ok(res)
+}
+
+/// Decode a QOI image (3-channel RGB or 4-channel RGBA) into straight-alpha RGBA8 pixels.
+up fn decode_rgba(data: []u8, alloc: mem.Allocator) -> (QoiInfo, []u8) ! QoiErr {
+    let info = try parse_header(data)
+    let count = info.width as i64 * info.height as i64
+    let out_len = count * 4
+    let out = mem.alloc_bytes(alloc, out_len)[0..out_len]
+
+    var idx: [256]u8 = [0; 256]
+    var r: u8 = 0; var g: u8 = 0; var b: u8 = 0; var a: u8 = 255
+    var run: i32 = 0
+    var pos: i64 = 14
+    let end_limit = data.len - 8
+
+    loop p in 0..count {
+        if run > 0 {
+            run -= 1
+        } else if pos < end_limit {
+            let b1 = data[pos]
+            pos += 1
+            var is_run = false
+            if b1 == 0xfe {
+                if pos + 3 > data.len { alloc.free(out.ptr, out_len as u64, 8); return err(QoiErr.Truncated) }
+                r = data[pos]; g = data[pos + 1]; b = data[pos + 2]
+                pos += 3
+            } else if b1 == 0xff {
+                if pos + 4 > data.len { alloc.free(out.ptr, out_len as u64, 8); return err(QoiErr.Truncated) }
+                r = data[pos]; g = data[pos + 1]; b = data[pos + 2]; a = data[pos + 3]
+                pos += 4
+            } else if (b1 & 0xc0) == 0x00 {
+                let h = (b1 & 63) as i64
+                r = idx[h * 4]; g = idx[h * 4 + 1]; b = idx[h * 4 + 2]; a = idx[h * 4 + 3]
+            } else if (b1 & 0xc0) == 0x40 {
+                r = ((r as i32 + ((b1 as i32 >> 4) & 3) - 2) & 255) as u8
+                g = ((g as i32 + ((b1 as i32 >> 2) & 3) - 2) & 255) as u8
+                b = ((b as i32 + (b1 as i32 & 3) - 2) & 255) as u8
+            } else if (b1 & 0xc0) == 0x80 {
+                if pos >= data.len { alloc.free(out.ptr, out_len as u64, 8); return err(QoiErr.Truncated) }
+                let b2 = data[pos]; pos += 1
+                let vg = (b1 as i32 & 63) - 32
+                r = ((r as i32 + vg - 8 + ((b2 as i32 >> 4) & 15)) & 255) as u8
+                g = ((g as i32 + vg) & 255) as u8
+                b = ((b as i32 + vg - 8 + (b2 as i32 & 15)) & 255) as u8
+            } else {
+                run = (b1 & 63) as i32
+                is_run = true
+            }
+            if !is_run {
+                let h = qoi_hash(r, g, b, a)
+                idx[h * 4] = r; idx[h * 4 + 1] = g; idx[h * 4 + 2] = b; idx[h * 4 + 3] = a
+            }
+        } else {
+            alloc.free(out.ptr, out_len as u64, 8)
+            return err(QoiErr.Truncated)
+        }
+        out[p * 4] = r; out[p * 4 + 1] = g; out[p * 4 + 2] = b; out[p * 4 + 3] = a
+    }
+    return ok((info, out))
+}

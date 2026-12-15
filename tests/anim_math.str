@@ -1,0 +1,102 @@
+//! Stage 1 verification tests: coordinates, quaternions, TRS, normal transform,
+//! checked inverse, row/column f32 parity, and asymmetric 3-link arm gate.
+use kit.anim.math as am
+use kit.math.linalg as la
+use std.math
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+    return math.abs_f64(a - b) <= eps
+}
+
+fn near_v3(a: la.Vec3, b: la.Vec3, eps: f64) -> bool {
+    return near(a.x, b.x, eps) && near(a.y, b.y, eps) && near(a.z, b.z, eps)
+}
+
+test "stage1_quaternions_90deg_opposite_slerp_and_orthonormality" {
+    let hpi = am.PI * 0.5
+    // Right-handed +90 deg around Y maps +Z -> +X, +X -> -Z
+    let ry = am.Quat.from_axis_angle(la.vec3(0.0, 1.0, 0.0), hpi)
+    assert(near_v3(ry.rotate_vec3(la.vec3(0.0, 0.0, 1.0)), la.vec3(1.0, 0.0, 0.0), 1e-6))
+    assert(near_v3(ry.rotate_vec3(la.vec3(1.0, 0.0, 0.0)), la.vec3(0.0, 0.0, -1.0), 1e-6))
+    // +90 deg around X maps +Y -> +Z; +90 deg around Z maps +X -> +Y
+    let rx = am.Quat.from_axis_angle(la.vec3(1.0, 0.0, 0.0), hpi)
+    let rz = am.Quat.from_axis_angle(la.vec3(0.0, 0.0, 1.0), hpi)
+    assert(near_v3(rx.rotate_vec3(la.vec3(0.0, 1.0, 0.0)), la.vec3(0.0, 0.0, 1.0), 1e-6))
+    assert(near_v3(rz.rotate_vec3(la.vec3(1.0, 0.0, 0.0)), la.vec3(0.0, 1.0, 0.0), 1e-6))
+
+    // Zero / tiny axis fallback -> identity
+    let q0 = am.Quat.normalize(am.quat(0.0, 0.0, 0.0, 0.0))
+    assert(near(q0.w, 1.0, 1e-12))
+
+    // Opposite 180-deg between-vectors
+    let q180 = am.Quat.from_between_vectors(la.vec3(1.0, 0.0, 0.0), la.vec3(-1.0, 0.0, 0.0))
+    assert(near_v3(q180.rotate_vec3(la.vec3(1.0, 0.0, 0.0)), la.vec3(-1.0, 0.0, 0.0), 1e-6))
+
+    // Shortest-path continuity for q vs -q
+    let neg_ry = am.quat(-ry.x, -ry.y, -ry.z, -ry.w)
+    let s1 = am.Quat.slerp(am.Quat.identity(), ry, 0.5)
+    let s2 = am.Quat.slerp(am.Quat.identity(), neg_ry, 0.5)
+    assert(am.Quat.angle_between(s1, s2) < 1e-5)
+
+    // Mat4 <-> Quat round-trip & orthonormality over 1,000 small composed rotations
+    let m_ry = ry.to_mat4()
+    let q_back = am.Quat.from_mat4(m_ry)
+    assert(am.Quat.angle_between(ry, q_back) < 1e-5)
+
+    let step = am.Quat.from_axis_angle(la.vec3(0.3, 0.8, -0.5), 0.017)
+    var acc = am.Quat.identity()
+    loop _ in 0..1000 { acc = acc.mul(step).normalize() }
+    assert(near(acc.length(), 1.0, 1e-9))
+}
+
+test "stage1_gate_asymmetric_3link_arm_normals_inverse_and_row_col_f32_parity" {
+    let hpi = am.PI * 0.5
+    // Asymmetric 3-link arm:
+    // Link 0: translate (1, 0, 0), rotate +90 deg around Y (maps local +X -> world -Z, +Y -> +Y, +Z -> +X)
+    // Link 1: local translate (2, 0, 0), rotate +90 deg around X (maps local +Y -> link0 +Z -> world +X)
+    // Link 2: local translate (0, 3, 0), tip at local (0, 0, 0.5)
+    // Hand-computed world tip:
+    //   After link 0: origin=(1,0,0), X_axis=(0,0,-1), Y_axis=(0,1,0), Z_axis=(1,0,0)
+    //   Link 1 origin: (1,0,0) + 2*(0,0,-1) = (1, 0, -2)
+    //   Link 1 rot +90 X in link0 frame: local Y -> link0 Z = world +X; local Z -> link0 -Y = world -Y
+    //   Link 2 origin: (1, 0, -2) + 3*(1, 0, 0) = (4, 0, -2)
+    //   Tip at local (0, 0, 0.5): (4, 0, -2) + 0.5*(0, -1, 0) = (4.0, -0.5, -2.0)!
+    let m0 = (am.Trs { t: la.vec3(1.0, 0.0, 0.0), r: am.Quat.from_axis_angle(la.vec3(0.0, 1.0, 0.0), hpi) }).to_mat4()
+    let m1 = (am.Trs { t: la.vec3(2.0, 0.0, 0.0), r: am.Quat.from_axis_angle(la.vec3(1.0, 0.0, 0.0), hpi) }).to_mat4()
+    let m2 = (am.Trs { t: la.vec3(0.0, 3.0, 0.0) }).to_mat4()
+    let g2 = m0.mul(m1).mul(m2)
+    let tip_local = la.vec3(0.0, 0.0, 0.5)
+    let tip_world = g2.transform_point(tip_local)
+    assert(near_v3(tip_world, la.vec3(4.0, -0.5, -2.0), 1e-6))
+
+    // Row vs column-major f32 conversion produces the exact same transformed point
+    let col = am.mat4_to_col_f32(g2)
+    let tip_col = am.col_f32_transform_point(col, tip_local)
+    assert(near_v3(tip_col, tip_world, 1e-5))
+    let g2_back = am.mat4_from_col_f32(col)
+    assert(near_v3(g2_back.transform_point(tip_local), tip_world, 1e-5))
+
+    // Non-axis-aligned normal stays perpendicular to transformed surface under nonuniform scale & negative det!
+    let ns_mat = (am.Trs {
+        t: la.vec3(5.0, -3.0, 2.0),
+        r: am.Quat.from_axis_angle(la.vec3(0.2, 0.9, 0.3), 0.7),
+        s: la.vec3(-2.0, 0.5, 3.0), // negative determinant + nonuniform scale!
+    }).to_mat4()
+    assert(am.mat4_det3(ns_mat) < 0.0)
+    let t1 = la.vec3(1.0, 0.4, -0.2).normalize()
+    let t2 = la.vec3(-0.3, 1.0, 0.6).normalize()
+    let n0 = t1.cross(t2).normalize()
+    let wt1 = am.mat4_transform_dir(ns_mat, t1)
+    let wt2 = am.mat4_transform_dir(ns_mat, t2)
+    let wn = am.mat4_transform_normal(ns_mat, n0)
+    assert(near(wn.dot(wt1), 0.0, 1e-6))
+    assert(near(wn.dot(wt2), 0.0, 1e-6))
+    assert(near(wn.length(), 1.0, 1e-6))
+
+    // Checked inverse round-trip & singular rejection
+    let inv = am.mat4_inverse(ns_mat)
+    assert(inv != null)
+    let rt = inv.transform_point(ns_mat.transform_point(la.vec3(1.5, -2.5, 4.0)))
+    assert(near_v3(rt, la.vec3(1.5, -2.5, 4.0), 1e-6))
+    assert(am.mat4_inverse(la.Mat4.scale(1.0, 0.0, 1.0)) == null)
+}

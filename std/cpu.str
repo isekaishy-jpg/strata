@@ -1,0 +1,153 @@
+//! What the processor running the program can do, and three of its instructions.
+//!
+//! `features()` says which instruction-set extensions the processor has and the system
+//! enables, reading `cpuid` once: test it before taking a faster path that needs AVX2, AES-NI
+//! or the like. `cycles()` reads the time-stamp counter and `prefetch(p)` asks for memory
+//! before it is needed.
+//!
+//! The compiler provides `cpuid_into`, `xcr0`, `cycles` and `prefetch`: each call becomes one
+//! instruction. The optimizer never merges or removes one, and a prefetch, which changes
+//! nothing a program can see, does not make it forget what it knows of memory. None can run
+//! when compiling, since each asks the processor running the program.
+
+use std.atomic
+
+/// The four registers `cpuid` gives.
+up type Registers = { eax: u32 = 0, ebx: u32 = 0, ecx: u32 = 0, edx: u32 = 0 }
+
+/// The extensions a program may use: the processor has each one and, for those that need
+/// larger registers saved on a thread switch (the AVX family), the system saves them.
+up type Features = {
+    sse2: bool = false,
+    sse3: bool = false,
+    ssse3: bool = false,
+    sse41: bool = false,
+    sse42: bool = false,
+    popcnt: bool = false,
+    lzcnt: bool = false,
+    bmi1: bool = false,
+    bmi2: bool = false,
+    movbe: bool = false,
+    cx16: bool = false,
+    aes: bool = false,
+    pclmul: bool = false,
+    sha: bool = false,
+    rdrand: bool = false,
+    rdseed: bool = false,
+    adx: bool = false,
+    avx: bool = false,
+    avx2: bool = false,
+    fma: bool = false,
+    f16c: bool = false,
+    avx512f: bool = false,
+    avx512bw: bool = false,
+    avx512vl: bool = false,
+    /// The maker's name from `cpuid`, such as "GenuineIntel" or "AuthenticAMD".
+    vendor: [12]u8 = [0; 12],
+}
+
+/// Write the registers `cpuid` gives for `leaf` and `subleaf` to `out` (one `cpuid`).
+up fn cpuid_into(leaf: u32, subleaf: u32, out: *Registers) {
+}
+
+/// The registers `cpuid` gives for `leaf` and `subleaf`. A leaf above what leaf 0 gives in
+/// `eax` (or, from 0x80000000 on, what leaf 0x80000000 gives) is not defined.
+up fn cpuid(leaf: u32, subleaf: u32) -> Registers {
+    var r = Registers {}
+    cpuid_into(leaf, subleaf, &r)
+    return r
+}
+
+/// The processor state the system saves on a thread switch (`xgetbv` of XCR0). Only
+/// defined when `cpuid` leaf 1 sets bit 27 of `ecx` (OSXSAVE), as `features()` checks.
+up fn xcr0() -> u64 {
+    return 0
+}
+
+/// The processor's time-stamp counter (`rdtsc`): it counts at a constant rate on every
+/// processor of the last fifteen years, whatever the clock speed, so it times short spans
+/// cheaply. It does not wait for earlier instructions to finish, and two processors' counts
+/// may differ, so a span is best measured on one thread many times over.
+up fn cycles() -> u64 {
+    return 0
+}
+
+/// Ask for the memory at `p` to be brought into every level of cache (`prefetcht0`), ahead
+/// of a read that would otherwise wait for it. Only a hint: it never faults, whatever `p` is.
+up fn prefetch[T](p: *T) {
+}
+
+var KNOWN: Features = Features {}
+/// 0 until `KNOWN` is being written, 1 while it is, 2 once it is.
+var STATE: u8 = 0
+
+fn bit(x: u32, n: u32) -> bool {
+    return ((x >> n) & 1) != 0
+}
+
+/// What `cpuid` and XCR0 say, read afresh.
+fn detect() -> Features {
+    var f = Features {}
+    let top = cpuid(0, 0)
+    var at = 0
+    let parts = [top.ebx, top.edx, top.ecx]
+    loop part in parts[0..3] {
+        var k: u32 = 0
+        loop k < 4 {
+            f.vendor[at] = ((part >> (k * 8)) & 0xFF) as u8
+            at += 1
+            k += 1
+        }
+    }
+    if top.eax < 1 { return f }
+    let one = cpuid(1, 0)
+    f.sse2 = bit(one.edx, 26)
+    f.sse3 = bit(one.ecx, 0)
+    f.pclmul = bit(one.ecx, 1)
+    f.ssse3 = bit(one.ecx, 9)
+    f.cx16 = bit(one.ecx, 13)
+    f.sse41 = bit(one.ecx, 19)
+    f.sse42 = bit(one.ecx, 20)
+    f.movbe = bit(one.ecx, 22)
+    f.popcnt = bit(one.ecx, 23)
+    f.aes = bit(one.ecx, 25)
+    f.rdrand = bit(one.ecx, 30)
+    // The AVX family needs the system to save the YMM registers (XCR0 bits 1 and 2), and
+    // AVX-512 the opmask and ZMM registers too (bits 5 to 7).
+    var saved: u64 = 0
+    if bit(one.ecx, 27) { saved = xcr0() }
+    let ymm = (saved & 0x6) == 0x6
+    let zmm = ymm && (saved & 0xE0) == 0xE0
+    f.avx = ymm && bit(one.ecx, 28)
+    f.fma = f.avx && bit(one.ecx, 12)
+    f.f16c = f.avx && bit(one.ecx, 29)
+    if top.eax >= 7 {
+        let seven = cpuid(7, 0)
+        f.bmi1 = bit(seven.ebx, 3)
+        f.avx2 = f.avx && bit(seven.ebx, 5)
+        f.bmi2 = bit(seven.ebx, 8)
+        f.avx512f = zmm && bit(seven.ebx, 16)
+        f.rdseed = bit(seven.ebx, 18)
+        f.adx = bit(seven.ebx, 19)
+        f.sha = bit(seven.ebx, 29)
+        f.avx512bw = f.avx512f && bit(seven.ebx, 30)
+        f.avx512vl = f.avx512f && bit(seven.ebx, 31)
+    }
+    if cpuid(0x80000000, 0).eax >= 0x80000001 {
+        f.lzcnt = bit(cpuid(0x80000001, 0).ecx, 5)
+    }
+    return f
+}
+
+/// What the processor running the program supports, as `Features`. The first call reads
+/// `cpuid`; later ones, on any thread, give what it read.
+up fn features() -> Features {
+    if atomic.load(&STATE, atomic.Order.Acquire) == 2 { return KNOWN }
+    let f = detect()
+    // One thread keeps what it read; one that finds another writing gives its own.
+    if atomic.compare_exchange(&STATE, 0, 1, atomic.Order.AcqRel) == 0 {
+        KNOWN = f
+        atomic.store(&STATE, 2, atomic.Order.Release)
+    }
+    return f
+}

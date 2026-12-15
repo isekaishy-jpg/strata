@@ -1,0 +1,462 @@
+//! RFC 1035 DNS wire format: a query builder and a response parser that follows §4.1.4's
+//! compression pointers.
+
+use std.bin
+use std.mem
+use std.vec
+test use std.str as sutil
+test use std.testing
+
+/// A record's type. DNS defines many more than are named here, and a response may hold any.
+up type RecordType = distinct u16
+up let TYPE_A: RecordType = 1
+up let TYPE_CNAME: RecordType = 5
+up let TYPE_TXT: RecordType = 16
+up let TYPE_AAAA: RecordType = 28
+
+/// A record's class.
+up type Class = distinct u16
+up let CLASS_IN: Class = 1
+
+/// The longest name, in text: 255 bytes on the wire.
+let MAX_NAME: i64 = 253
+
+up type DnsErr =
+    | Truncated
+    | InvalidName
+    | PointerLoop
+    | InvalidLabel
+
+up type DnsHeader = {
+    id: u16,
+    flags: u16,
+    qdcount: u16,
+    ancount: u16,
+    nscount: u16,
+    arcount: u16,
+}
+
+up type DnsRecord = {
+    name: str,
+    rtype: RecordType,
+    rclass: Class,
+    ttl: u32,
+    rdata: []u8,
+}
+
+up type DnsResponse = {
+    header: DnsHeader,
+    answers: vec.Vec[DnsRecord],
+}
+
+/// A name read from a packet, and where what follows it starts.
+up type Name = {
+    text: str,
+    next: i64,
+}
+
+fn rd_u16_be(b: []u8, off: i64) -> u16 {
+    return ((b[off] as u16) << 8) | (b[off + 1] as u16)
+}
+
+fn rd_u32_be(b: []u8, off: i64) -> u32 {
+    return (rd_u16_be(b, off) as u32 << 16) | rd_u16_be(b, off + 2) as u32
+}
+
+fn copy_text(text: []u8, arena: mem.Allocator) -> str {
+    let dst = mem.alloc_bytes(arena, text.len + 1)
+    if text.len > 0 { mem.copy_bytes(dst, text.ptr, text.len) }
+    dst[text.len] = 0
+    return dst[0..text.len]
+}
+
+/// Encode a standard RFC 1035 DNS query packet (RD=1, 1 question) in memory from `alloc`.
+up fn build_query(id: u16, domain: str, qtype: RecordType, alloc: mem.Allocator) -> vec.Vec[u8] ! DnsErr {
+    if domain.len == 0 || domain.len > MAX_NAME {
+        return err(DnsErr.InvalidName)
+    }
+    var w = bin.Writer.new(alloc, domain.len + 32)
+    errdefer w.free()
+    // 12-byte big-endian header
+    w.write_u16_be(id)
+    w.write_u16_be(0x0100) // Standard query, Recursion Desired (RD=1)
+    w.write_u16_be(1)      // QDCOUNT = 1
+    w.write_u16_be(0)      // ANCOUNT = 0
+    w.write_u16_be(0)      // NSCOUNT = 0
+    w.write_u16_be(0)      // ARCOUNT = 0
+
+    // Dot-separated labels; a final dot is allowed.
+    var pos: i64 = 0
+    loop pos < domain.len {
+        let start = pos
+        loop pos < domain.len && domain[pos] != '.' {
+            pos += 1
+        }
+        let llen = pos - start
+        if llen == 0 || llen > 63 {
+            return err(DnsErr.InvalidLabel)
+        }
+        w.write_u8(llen as u8)
+        w.write_bytes(domain[start..pos])
+        if pos < domain.len {
+            pos += 1
+        }
+    }
+    w.write_u8(0) // root terminator
+    w.write_u16_be(qtype as u16)
+    w.write_u16_be(CLASS_IN as u16)
+    return ok(w.buf)
+}
+
+/// Decode an RFC 1035 domain name at `start_off`, following §4.1.4 compression pointers, into
+/// `arena`. Its `next` is just after the name or pointer at `start_off`. A name longer than
+/// 253 characters, as only pointers can make one, is refused.
+up fn decode_name(pkt: []u8, start_off: i64, arena: mem.Allocator) -> Name ! DnsErr {
+    var text: [256]u8 = [0; 256]
+    var len: i64 = 0
+    var pos = start_off
+    // After the first pointer, where the name ended in the packet.
+    var next: ?i64 = null
+    var jumps: i64 = 0
+    loop {
+        if pos >= pkt.len {
+            return err(DnsErr.Truncated)
+        }
+        let len_byte = pkt[pos]
+        if len_byte == 0 {
+            break
+        }
+        if (len_byte & 0xc0) == 0xc0 {
+            if pos + 1 >= pkt.len {
+                return err(DnsErr.Truncated)
+            }
+            if next == null {
+                next = pos + 2
+            }
+            jumps += 1
+            if jumps > 16 {
+                return err(DnsErr.PointerLoop)
+            }
+            let ptr = (((len_byte & 0x3f) as i64) << 8) | (pkt[pos + 1] as i64)
+            if ptr >= pkt.len {
+                return err(DnsErr.Truncated)
+            }
+            pos = ptr
+            continue
+        }
+        if (len_byte & 0xc0) != 0 {
+            return err(DnsErr.InvalidLabel)
+        }
+        let llen = len_byte as i64
+        pos += 1
+        if pos + llen > pkt.len {
+            return err(DnsErr.Truncated)
+        }
+        let dot: i64 = if len > 0 { 1 } else { 0 }
+        if len + dot + llen > MAX_NAME {
+            return err(DnsErr.InvalidName)
+        }
+        if dot == 1 {
+            text[len] = '.'
+            len += 1
+        }
+        mem.copy_bytes(&text[len], &pkt[pos], llen)
+        len += llen
+        pos += llen
+    }
+    let end = if next == null { pos + 1 } else { next }
+    return ok(Name { text: copy_text(text[0..len], arena), next: end })
+}
+
+/// Parse an RFC 1035 DNS response packet: its header, past its questions, and every answer,
+/// whose names are copied into `arena` and whose data are views of `pkt`.
+up fn DnsResponse.parse(pkt: []u8, arena: mem.Allocator) -> DnsResponse ! DnsErr {
+    if pkt.len < 12 {
+        return err(DnsErr.Truncated)
+    }
+    let hdr = DnsHeader {
+        id: rd_u16_be(pkt, 0),
+        flags: rd_u16_be(pkt, 2),
+        qdcount: rd_u16_be(pkt, 4),
+        ancount: rd_u16_be(pkt, 6),
+        nscount: rd_u16_be(pkt, 8),
+        arcount: rd_u16_be(pkt, 10),
+    }
+
+    var pos: i64 = 12
+    // Skip question section
+    loop _ in 0..(hdr.qdcount as i64) {
+        let q = try decode_name(pkt, pos, arena)
+        pos = q.next + 4
+        if pos > pkt.len {
+            return err(DnsErr.Truncated)
+        }
+    }
+
+    var answers = vec.Vec.new[DnsRecord](arena)
+    errdefer answers.free()
+    loop _ in 0..(hdr.ancount as i64) {
+        let name = try decode_name(pkt, pos, arena)
+        let at = name.next
+        if at + 10 > pkt.len {
+            return err(DnsErr.Truncated)
+        }
+        let rdlen = rd_u16_be(pkt, at + 8) as i64
+        let rstart = at + 10
+        if rstart + rdlen > pkt.len {
+            return err(DnsErr.Truncated)
+        }
+        answers.push(DnsRecord {
+            name: name.text,
+            rtype: rd_u16_be(pkt, at) as RecordType,
+            rclass: rd_u16_be(pkt, at + 2) as Class,
+            ttl: rd_u32_be(pkt, at + 4),
+            rdata: pkt[rstart..(rstart + rdlen)],
+        })
+        pos = rstart + rdlen
+    }
+
+    return ok(DnsResponse {
+        header: hdr,
+        answers: answers,
+    })
+}
+
+/// Format a 4-byte `TYPE_A` RDATA slice as dotted IPv4 `"a.b.c.d"` in `arena`.
+up fn format_ipv4(rdata: []u8, arena: mem.Allocator) -> str ! DnsErr {
+    if rdata.len != 4 {
+        return err(DnsErr.Truncated)
+    }
+    var text: [15]u8 = [0; 15]
+    var len: i64 = 0
+    loop i, b in rdata {
+        if i > 0 {
+            text[len] = '.'
+            len += 1
+        }
+        // One to three digits, most significant first.
+        let digits: i64 = if b >= 100 { 3 } else if b >= 10 { 2 } else { 1 }
+        var v = b
+        loop k in 0..digits {
+            text[len + digits - 1 - k] = '0' + v % 10
+            v /= 10
+        }
+        len += digits
+    }
+    return ok(copy_text(text[0..len], arena))
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "dns" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    // 1. Build RFC 1035 query for "example.com" TYPE A
+    var q = build_query(0x1234, "example.com", TYPE_A, &testing.alloc) catch { assert(false)
+    return }
+    defer q.free()
+    assert(q.len == 29) // 12B hdr + (1+7+1+3+1=13B name) + 4B qtype/qclass
+    assert(q.ptr[0] == 0x12 && q.ptr[1] == 0x34 && q.ptr[12] == 7 && q.ptr[20] == 3)
+
+    // 2. Construct a realistic DNS response with §4.1.4 compression pointer `0xC0 0x0C`
+    var resp = bin.Writer.new(&testing.alloc, 128)
+    defer resp.free()
+    resp.write_u16_be(0x1234) // ID
+    resp.write_u16_be(0x8180) // QR=1, RD=1, RA=1
+    resp.write_u16_be(1)      // QDCOUNT=1
+    resp.write_u16_be(1)      // ANCOUNT=1
+    resp.write_u16_be(0)
+    resp.write_u16_be(0)
+    // Question: example.com IN A (at offset 12)
+    resp.write_u8(7)
+    resp.write_str("example")
+    resp.write_u8(3)
+    resp.write_str("com")
+    resp.write_u8(0)
+    resp.write_u16_be(TYPE_A as u16)
+    resp.write_u16_be(CLASS_IN as u16)
+    // Answer: compressed pointer 0xC00C -> offset 12 ("example.com"), A, IN, TTL=300, 93.184.216.34
+    resp.write_u16_be(0xc00c)
+    resp.write_u16_be(TYPE_A as u16)
+    resp.write_u16_be(CLASS_IN as u16)
+    resp.write_u32_be(300)
+    resp.write_u16_be(4)
+    resp.write_u8(93)
+    resp.write_u8(184)
+    resp.write_u8(216)
+    resp.write_u8(34)
+
+    var parsed = DnsResponse.parse(resp.bytes(), &arena) catch { assert(false)
+    return }
+    defer parsed.answers.free()
+    assert(parsed.header.id == 0x1234 && parsed.answers.len == 1)
+    let ans = parsed.answers.ptr[0]
+    assert(sutil.eq(ans.name, "example.com"))
+    assert(ans.rtype == TYPE_A && ans.rclass == CLASS_IN && ans.ttl == 300)
+    let ip = format_ipv4(ans.rdata, &arena) catch { assert(false)
+    return }
+    assert(sutil.eq(ip, "93.184.216.34"))
+
+    // 3. Self-referential compression pointer loop must be rejected with PointerLoop
+    let loop_pkt: [2]u8 = [0xc0, 0x00]
+    var loop_err = false
+    let _ = decode_name(loop_pkt[0..2], 0, &arena) catch |e| {
+        if e == DnsErr.PointerLoop { loop_err = true }
+        Name { text: "", next: 0 }
+    }
+    assert(loop_err)
+
+    // 4. Pointers cannot make a name longer than 253 characters.
+    var long: [195]u8 = [97; 195]
+    long[0] = 63
+    long[64] = 63
+    long[128] = 63
+    long[192] = 0xc0
+    long[193] = 0
+    var too_long = false
+    let _ = decode_name(long[0..194], 0, &arena) catch |e| {
+        if e == DnsErr.InvalidName { too_long = true }
+        Name { text: "", next: 0 }
+    }
+    assert(too_long)
+    let quad: [4]u8 = [0, 10, 255, 7]
+    assert(sutil.eq(format_ipv4(quad[0..4], &arena) catch { assert(false)
+    return }, "0.10.255.7"))
+
+    outln("dns_ok")
+    assert(same_text(printed(), "dns_ok\n"))
+}
+
+test "dns" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    // 1. Build RFC 1035 query for "example.com" TYPE A
+    var q = build_query(0x1234, "example.com", TYPE_A, &testing.alloc) catch { assert(false)
+    return }
+    defer q.free()
+    assert(q.len == 29) // 12B hdr + (1+7+1+3+1=13B name) + 4B qtype/qclass
+    assert(q.ptr[0] == 0x12 && q.ptr[1] == 0x34 && q.ptr[12] == 7 && q.ptr[20] == 3)
+
+    // 2. Construct a realistic DNS response with §4.1.4 compression pointer `0xC0 0x0C`
+    var resp = bin.Writer.new(&testing.alloc, 128)
+    defer resp.free()
+    resp.write_u16_be(0x1234) // ID
+    resp.write_u16_be(0x8180) // QR=1, RD=1, RA=1
+    resp.write_u16_be(1)      // QDCOUNT=1
+    resp.write_u16_be(1)      // ANCOUNT=1
+    resp.write_u16_be(0)
+    resp.write_u16_be(0)
+    // Question: example.com IN A (at offset 12)
+    resp.write_u8(7)
+    resp.write_str("example")
+    resp.write_u8(3)
+    resp.write_str("com")
+    resp.write_u8(0)
+    resp.write_u16_be(TYPE_A as u16)
+    resp.write_u16_be(CLASS_IN as u16)
+    // Answer: compressed pointer 0xC00C -> offset 12 ("example.com"), A, IN, TTL=300, 93.184.216.34
+    resp.write_u16_be(0xc00c)
+    resp.write_u16_be(TYPE_A as u16)
+    resp.write_u16_be(CLASS_IN as u16)
+    resp.write_u32_be(300)
+    resp.write_u16_be(4)
+    resp.write_u8(93)
+    resp.write_u8(184)
+    resp.write_u8(216)
+    resp.write_u8(34)
+
+    var parsed = DnsResponse.parse(resp.bytes(), &arena) catch { assert(false)
+    return }
+    defer parsed.answers.free()
+    assert(parsed.header.id == 0x1234 && parsed.answers.len == 1)
+    let ans = parsed.answers.ptr[0]
+    assert(sutil.eq(ans.name, "example.com"))
+    assert(ans.rtype == TYPE_A && ans.rclass == CLASS_IN && ans.ttl == 300)
+    let ip = format_ipv4(ans.rdata, &arena) catch { assert(false)
+    return }
+    assert(sutil.eq(ip, "93.184.216.34"))
+
+    // 3. Self-referential compression pointer loop must be rejected with PointerLoop
+    let loop_pkt: [2]u8 = [0xc0, 0x00]
+    var loop_err = false
+    let _ = decode_name(loop_pkt[0..2], 0, &arena) catch |e| {
+        if e == DnsErr.PointerLoop { loop_err = true }
+        Name { text: "", next: 0 }
+    }
+    assert(loop_err)
+
+    // 4. Pointers cannot make a name longer than 253 characters.
+    var long: [195]u8 = [97; 195]
+    long[0] = 63
+    long[64] = 63
+    long[128] = 63
+    long[192] = 0xc0
+    long[193] = 0
+    var too_long = false
+    let _ = decode_name(long[0..194], 0, &arena) catch |e| {
+        if e == DnsErr.InvalidName { too_long = true }
+        Name { text: "", next: 0 }
+    }
+    assert(too_long)
+    let quad: [4]u8 = [0, 10, 255, 7]
+    assert(sutil.eq(format_ipv4(quad[0..4], &arena) catch { assert(false)
+    return }, "0.10.255.7"))
+
+    outln("dns_ok")
+    assert(same_text(printed(), "dns_ok\n"))
+}

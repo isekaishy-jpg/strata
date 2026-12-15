@@ -1,0 +1,574 @@
+//! Projects: a folder with a `strata.toml`, holding one program or one kit.
+//!
+//! A program (`kind = "exe"`, `"gui"` or `"dll"`) builds to a file under a `build` folder, in
+//! `release` or `debug`. A kit (`kind = "kit"`) is a library of modules for other code to
+//! import: every module under its `src` folder, imported as `kit.<name>.<module>`. It has no
+//! `main` and builds to no file, so building a kit checks it.
+//!
+//! Code from outside a package comes from three places, and a kit's name may be in only one:
+//!
+//! - the toolchain: the standard library and the shipped kits, always available;
+//! - the workspace: a member kit is usable by the other members as it is on disk;
+//! - the store: an installed kit, named with its exact version in `[dependencies]`.
+//!
+//! This layer turns a manifest into build requests and decides whether an output is still up to
+//! date. It does not compile anything itself; see `driver`.
+
+pub(crate) mod fresh;
+mod manifest;
+mod scaffold;
+mod store;
+mod workspace;
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::diag::Diagnostic;
+use crate::driver::{self, BuildRequest, Product};
+use crate::lexer::Lexer;
+use crate::locate::{self, Libraries};
+use crate::parser::Parser;
+
+pub use manifest::{Manifest, Package, TargetKind, check_kit_name, check_name};
+pub use scaffold::{scaffold_kit, scaffold_project};
+pub use store::{Step, Store};
+pub use workspace::{Member, Workspace};
+
+/// The name of a project's manifest file.
+pub const MANIFEST_NAME: &str = "strata.toml";
+
+/// How a project is built. `Debug` adds run-time checks and debug information.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Release,
+    Debug,
+}
+
+impl Mode {
+    /// The name of the mode, which is also the name of its folder under `build`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Release => "release",
+            Mode::Debug => "debug",
+        }
+    }
+}
+
+/// Why a project could not be built or checked.
+#[derive(Debug)]
+pub enum ProjectError {
+    /// An error in the source, with its place.
+    Source(Diagnostic),
+    /// Anything else: a manifest that could not be read, a kit that is not installed, a file
+    /// that could not be written.
+    Other(String),
+}
+
+impl fmt::Display for ProjectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProjectError::Source(diagnostic) => diagnostic.fmt(f),
+            ProjectError::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<Diagnostic> for ProjectError {
+    fn from(diagnostic: Diagnostic) -> Self {
+        ProjectError::Source(diagnostic)
+    }
+}
+
+impl From<String> for ProjectError {
+    fn from(message: String) -> Self {
+        ProjectError::Other(message)
+    }
+}
+
+/// What building a project did.
+#[derive(Debug)]
+pub enum Built {
+    /// The output was already what a build would make; nothing was compiled.
+    UpToDate { output: PathBuf },
+    Rebuilt {
+        output: PathBuf,
+        bytes: usize,
+        warnings: Vec<Diagnostic>,
+    },
+    /// A kit: its modules were checked and no file was made.
+    Checked(Checked),
+}
+
+/// The result of checking a project.
+#[derive(Debug)]
+pub struct Checked {
+    /// How many source files were checked as starting points.
+    pub modules: usize,
+    pub warnings: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Project {
+    /// The folder holding the manifest, as a full path in its plain form.
+    pub root: PathBuf,
+    pub package: Package,
+    /// Installed kits this package uses: name and exact version.
+    pub dependencies: Vec<(String, String)>,
+    /// Kits it uses from the folder they are in (M326): name and folder.
+    pub dev_dependencies: Vec<(String, PathBuf)>,
+    /// Where this project's outputs go.
+    pub build_dir: PathBuf,
+    /// The kits of the workspace this project is a member of: each one's name and the folder
+    /// its modules are in. Empty outside a workspace.
+    pub workspace_kits: Vec<(String, PathBuf)>,
+}
+
+/// The projects a command applies to, found from a folder.
+pub struct Found {
+    pub projects: Vec<Project>,
+    /// Whether these are the members of a workspace, found from its root.
+    pub workspace: bool,
+}
+
+impl Project {
+    /// The project whose manifest is at `manifest_path`.
+    pub fn load(manifest_path: &Path) -> Result<Self, String> {
+        let root = root_of(manifest_path)?;
+        let manifest = Manifest::load(manifest_path)?;
+        let Some(package) = manifest.package else {
+            return Err(format!("{} has no [package] to build", locate::display(manifest_path)));
+        };
+        let dev = manifest.dev_dependencies.iter().map(|(name, folder)| (name.clone(), plain_folder(&root.join(folder)))).collect();
+        Self::in_workspace(root, package, manifest.dependencies, dev)
+    }
+
+    fn in_workspace(root: PathBuf, package: Package, dependencies: Vec<(String, String)>, dev_dependencies: Vec<(String, PathBuf)>) -> Result<Self, String> {
+        let (build_dir, workspace_kits) = match Workspace::containing(&root)? {
+            // Every member builds into the workspace's one build folder, in a folder of its own.
+            Some(workspace) => (workspace.root.join("build").join(&package.name), workspace.kits()),
+            None => (root.join("build"), Vec::new()),
+        };
+        Ok(Self {
+            root,
+            package,
+            dependencies,
+            dev_dependencies,
+            build_dir,
+            workspace_kits,
+        })
+    }
+
+    /// The project that `start` is in: the nearest folder at or above it holding a manifest.
+    pub fn find(start: &Path) -> Result<Option<Self>, String> {
+        match nearest_manifest(start)? {
+            Some(manifest_path) => Self::load(&manifest_path).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The projects a command run in `start` applies to. In a workspace's root folder that is
+    /// every member; anywhere else it is the one project `start` is in.
+    pub fn find_all(start: &Path) -> Result<Option<Found>, String> {
+        let Some(manifest_path) = nearest_manifest(start)? else {
+            return Ok(None);
+        };
+        Self::load_all(&manifest_path).map(Some)
+    }
+
+    /// The projects named by a manifest: the members if it is a workspace's, else its package.
+    pub fn load_all(manifest_path: &Path) -> Result<Found, String> {
+        let manifest = Manifest::load(manifest_path)?;
+        if manifest.members.is_none() {
+            return Ok(Found {
+                projects: vec![Self::load(manifest_path)?],
+                workspace: false,
+            });
+        }
+        let root = root_of(manifest_path)?;
+        let workspace = Workspace::load(&root, &manifest)?;
+        let mut projects = Vec::new();
+        for member in &workspace.members {
+            projects.push(Self::load(&member.root.join(MANIFEST_NAME))?);
+        }
+        Ok(Found {
+            projects,
+            workspace: true,
+        })
+    }
+
+    /// The file a program starts from. A kit has none.
+    pub fn entry(&self) -> Option<PathBuf> {
+        self.package.entry.as_ref().map(|entry| self.root.join(entry))
+    }
+
+    pub fn src_dir(&self) -> PathBuf {
+        self.root.join("src")
+    }
+
+    /// The folder an import with no `std.` or `kit.` prefix is looked for in, after the
+    /// importing file's own: the folder of the program's entry file. It is the same whichever
+    /// file of the project a build starts from, so a file's tests see what the program sees.
+    /// A kit has none: its modules are loaded by programs elsewhere, so each can count only on
+    /// what is beside it.
+    pub fn import_root(&self) -> Option<PathBuf> {
+        self.entry()?.parent().map(Path::to_path_buf)
+    }
+
+    /// What this project builds to, if it builds to a file.
+    fn product(&self) -> Option<Product> {
+        match self.package.kind {
+            TargetKind::Exe => Some(Product::Program),
+            TargetKind::Gui => Some(Product::Windowed),
+            TargetKind::Dll => Some(Product::Library {
+                file_name: format!("{}.dll", self.package.name),
+            }),
+            TargetKind::Kit => None,
+        }
+    }
+
+    /// Where the output of a build in `mode` goes. A kit has no output.
+    pub fn output(&self, mode: Mode) -> Option<PathBuf> {
+        let extension = match self.package.kind {
+            TargetKind::Exe | TargetKind::Gui => "exe",
+            TargetKind::Dll => "dll",
+            TargetKind::Kit => return None,
+        };
+        Some(self.build_dir.join(mode.name()).join(format!("{}.{extension}", self.package.name)))
+    }
+
+    /// Where this project's code comes from: the toolchain's libraries (or `base`, if given),
+    /// the kits of its workspace, and the installed kits it names with everything they need in
+    /// turn. A kit's name may come from only one of the three. `None` when the toolchain's
+    /// libraries were not found; the build then says so at the first import that needs them.
+    pub fn libraries(&self, base: Option<Libraries>) -> Result<Option<Libraries>, String> {
+        let Some(mut libraries) = base.or_else(Libraries::find) else {
+            return Ok(None);
+        };
+        let who = &self.package.name;
+        libraries.kits = self.workspace_kits.clone();
+        // A kit's own modules import one another as `kit.<name>.<module>`, the way code that
+        // uses the kit does, so the kit is one of its own kits: the one on disk here.
+        let is_kit = self.package.kind == TargetKind::Kit;
+        if is_kit && !libraries.kits.iter().any(|(name, _)| name == who) {
+            libraries.kits.push((who.clone(), self.src_dir()));
+        }
+        // Dev dependencies (M326): kits used from their folders, with the dev dependencies they
+        // name in turn; the installed kits any of them needs join this package's own.
+        let mut wanted = self.dependencies.clone();
+        let mut todo: Vec<(String, PathBuf, String)> = self.dev_dependencies.iter().rev().map(|(n, f)| (n.clone(), f.clone(), who.clone())).collect();
+        let mut dev_kits: Vec<String> = Vec::new();
+        while let Some((name, folder, by)) = todo.pop() {
+            let manifest_path = folder.join(MANIFEST_NAME);
+            if !manifest_path.is_file() {
+                return Err(format!("dev dependency {name} of {by}: {} holds no {MANIFEST_NAME}", locate::display(&folder)));
+            }
+            let manifest = Manifest::load(&manifest_path)?;
+            let is_that_kit = manifest.package.as_ref().is_some_and(|p| p.kind == TargetKind::Kit && p.name == name);
+            if !is_that_kit {
+                return Err(format!("dev dependency {name} of {by}: {} does not hold kit {name}", locate::display(&manifest_path)));
+            }
+            let src = folder.join("src");
+            if let Some((_, there)) = libraries.kits.iter().find(|(n, _)| *n == name) {
+                if *there == src {
+                    continue;
+                }
+                let what = if self.workspace_kits.iter().any(|(m, _)| *m == name) { "a member of this workspace".to_string() } else { format!("the kit in {}", locate::display(there)) };
+                return Err(format!("kit {name} is a dev dependency of {by} ({}) and also {what}; it can be only one", locate::display(&folder)));
+            }
+            libraries.kits.push((name.clone(), src));
+            dev_kits.push(name.clone());
+            for (n, v) in manifest.dependencies {
+                match wanted.iter().find(|(w, _)| *w == n) {
+                    Some((_, had)) if *had != v => {
+                        return Err(format!("kit {n} is wanted at {had} and, by dev dependency {name}, at {v}; a program has one version of a kit"));
+                    }
+                    Some(_) => {}
+                    None => wanted.push((n, v)),
+                }
+            }
+            for (n, rel) in manifest.dev_dependencies.iter().rev() {
+                todo.push((n.clone(), plain_folder(&folder.join(rel)), name.clone()));
+            }
+        }
+        if !wanted.is_empty() {
+            for (name, version, src) in Store::open()?.resolve(&wanted, who)? {
+                if dev_kits.contains(&name) {
+                    return Err(format!(
+                        "kit {name} is a dev dependency, used from its folder, and also an installed kit ({name} {version}) that {who} depends on; it can be only one"
+                    ));
+                }
+                if self.workspace_kits.iter().any(|(member, _)| *member == name) {
+                    return Err(format!(
+                        "kit {name} is a member of this workspace and also an installed kit ({name} {version}) that {who} depends on; it can be only one"
+                    ));
+                }
+                if is_kit && name == *who {
+                    return Err(format!(
+                        "kit {who} is this kit and also an installed kit ({name} {version}) that it depends on; it can be only one"
+                    ));
+                }
+                libraries.kits.push((name, src));
+            }
+        }
+        for (name, _) in &libraries.kits {
+            if libraries.kit.join(name).is_dir() {
+                if is_kit && name == who {
+                    return Err(format!("kit {name} ships with the toolchain, so this kit cannot have that name"));
+                }
+                return Err(format!(
+                    "kit {name} ships with the toolchain, so another kit used by {who} cannot have that name"
+                ));
+            }
+        }
+        Ok(Some(libraries))
+    }
+
+    /// The request for building `entry` as `product` in `mode`.
+    pub fn request(
+        &self,
+        entry: &Path,
+        product: Product,
+        mode: Mode,
+        base: Option<Libraries>,
+    ) -> Result<BuildRequest, String> {
+        let debug = mode == Mode::Debug;
+        Ok(BuildRequest {
+            checks: debug,
+            debug_info: debug.then(|| format!("{}.pdb", self.package.name)),
+            libraries: self.libraries(base)?,
+            root: self.import_root(),
+            stack: self.package.stack,
+            ..BuildRequest::new(entry, product)
+        })
+    }
+
+    /// Build the project. `on_compile` is called if, and just before, anything is compiled, so
+    /// that a caller can say so; an up-to-date project compiles nothing.
+    pub fn build(
+        &self,
+        mode: Mode,
+        base: Option<Libraries>,
+        on_compile: &mut dyn FnMut(),
+    ) -> Result<Built, ProjectError> {
+        let (Some(product), Some(output), Some(entry)) = (self.product(), self.output(mode), self.entry()) else {
+            on_compile();
+            return self.check(base).map(Built::Checked);
+        };
+        let request = self.request(&entry, product, mode, base)?;
+        let key = request.key();
+        if fresh::is_fresh(&output, key) {
+            return Ok(Built::UpToDate { output });
+        }
+        on_compile();
+        let result = driver::build(&request)?;
+        let bytes = result.bytes().expect("a program or library is always made");
+        let folder = output.parent().expect("an output is inside the build folder");
+        fs::create_dir_all(folder).map_err(|e| format!("failed to create {}: {e}", locate::display(folder)))?;
+        fs::write(&output, bytes).map_err(|e| format!("failed to write {}: {e}", locate::display(&output)))?;
+        fresh::write(&output, key, bytes, &result.inputs)
+            .map_err(|e| format!("failed to write {}: {e}", locate::display(&fresh::record_path(&output))))?;
+        Ok(Built::Rebuilt {
+            output,
+            bytes: bytes.len(),
+            warnings: result.warnings,
+        })
+    }
+
+    /// Every source file under `src`, sorted. None when there is no `src` folder.
+    pub fn modules(&self) -> Result<Vec<PathBuf>, String> {
+        fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+            let entries = fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", locate::display(dir)))?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect(&path, out)?;
+                } else if path.extension().is_some_and(|e| e == "str") {
+                    out.push(path);
+                }
+            }
+            Ok(())
+        }
+        let mut modules = Vec::new();
+        if self.src_dir().is_dir() {
+            collect(&self.src_dir(), &mut modules)?;
+        }
+        modules.sort();
+        Ok(modules)
+    }
+
+    /// Check the project without making anything. A program is checked from its entry file. A
+    /// kit has no single starting point, so every module under `src` is checked as one.
+    pub fn check(&self, base: Option<Libraries>) -> Result<Checked, ProjectError> {
+        self.check_with(self.libraries(base)?)
+    }
+
+    fn check_with(&self, libraries: Option<Libraries>) -> Result<Checked, ProjectError> {
+        let starts = match self.entry() {
+            Some(entry) => vec![entry],
+            None => {
+                let modules = self.modules()?;
+                if modules.is_empty() {
+                    return Err(format!("kit {} has no modules under {}", self.package.name, locate::display(&self.src_dir())).into());
+                }
+                modules
+            }
+        };
+        let needs_main = self.package.kind.needs_main();
+        let mut warnings: Vec<Diagnostic> = Vec::new();
+        for start in &starts {
+            let request = BuildRequest {
+                libraries: libraries.clone(),
+                root: self.import_root(),
+                ..BuildRequest::new(start, Product::Check { needs_main })
+            };
+            for warning in driver::build(&request)?.warnings {
+                // A module used by several others is loaded for each; say each thing once.
+                let seen = warnings.iter().any(|w| {
+                    (w.file_name.as_str(), w.span.line, w.span.col, w.message.as_str())
+                        == (warning.file_name.as_str(), warning.span.line, warning.span.col, warning.message.as_str())
+                });
+                if !seen {
+                    warnings.push(warning);
+                }
+            }
+        }
+        Ok(Checked {
+            modules: starts.len(),
+            warnings,
+        })
+    }
+
+    /// The source files that hold tests: those under `src`, and the program's entry file
+    /// wherever it is. Each is built and run as its own test program. A file that does not
+    /// parse is included, so that running the tests reports it.
+    pub fn test_files(&self) -> Result<Vec<PathBuf>, String> {
+        let mut sources = self.modules()?;
+        // A manifest may put the entry file outside `src`; it is a source file all the same.
+        if let Some(entry) = self.entry().filter(|entry| entry.is_file()) {
+            let same = |a: &Path, b: &Path| match (locate::identity(a), locate::identity(b)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => a == b,
+            };
+            if !sources.iter().any(|source| same(source, &entry)) {
+                sources.push(entry);
+                sources.sort();
+            }
+        }
+        let mut files = Vec::new();
+        for path in sources {
+            let Ok(text) = fs::read_to_string(&path) else {
+                files.push(path);
+                continue;
+            };
+            let name = path.display().to_string();
+            let parsed = Lexer::new(&text, 0, &name).tokenize().and_then(|tokens| Parser::new(tokens, &name).parse_module());
+            let has_tests = match parsed {
+                Ok(module) => module.items.iter().any(|item| matches!(item.kind, crate::ast::ItemKind::TestDef { .. })),
+                Err(_) => true,
+            };
+            if has_tests {
+                files.push(path);
+            }
+        }
+        Ok(files)
+    }
+
+    /// Write this package, with every installed kit it needs, into the new folder `out`, ready
+    /// to hand to someone: they install it with `strata kit install`. The package must check
+    /// using installed kits alone, since a kit of this workspace would not travel with it.
+    /// Returns the kits packed into `out\deps`, as name and version.
+    pub fn pack(&self, out: &Path, base: Option<Libraries>) -> Result<Vec<(String, String)>, ProjectError> {
+        if let Some(listed) = dev_listed(&self.dev_dependencies) {
+            return Err(format!(
+                "{} has dev dependencies ({listed}), folders on this machine and no release: it is packed once each is a version in [dependencies]",
+                self.package.name
+            )
+            .into());
+        }
+        if out.exists() && fs::read_dir(out).map(|mut entries| entries.next().is_some()).unwrap_or(true) {
+            return Err(format!("{} already exists and is not empty", locate::display(out)).into());
+        }
+        let alone = Self {
+            workspace_kits: Vec::new(),
+            ..self.clone()
+        };
+        if let Err(e) = alone.check_with(alone.libraries(base)?) {
+            return Err(format!(
+                "{} does not check using installed kits alone, so it cannot be packed:\n{e}",
+                self.package.name
+            )
+            .into());
+        }
+        store::copy_kit(&self.root, out)?;
+        if self.dependencies.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(Store::open()?.pack_dependencies(&self.dependencies, &self.package.name, out)?)
+    }
+}
+
+/// A folder in its plain form, resolved when it exists: `..` taken away, so two paths to one kit
+/// compare equal.
+fn plain_folder(folder: &Path) -> PathBuf {
+    locate::identity(folder).unwrap_or_else(|_| folder.to_path_buf())
+}
+
+/// The names of `dev`, joined for a message; `None` when there are none.
+pub fn dev_listed(dev: &[(String, PathBuf)]) -> Option<String> {
+    (!dev.is_empty()).then(|| dev.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "))
+}
+
+/// Where code comes from for one source file, wherever it is: the libraries of the project it
+/// is in, or the toolchain's alone if it is in none. Building, checking and linting a single
+/// file all ask here, so each resolves an import exactly as a build of the project does.
+pub fn libraries_for(file: &Path) -> Option<Libraries> {
+    let folder = locate::identity(file).ok().and_then(|file| file.parent().map(Path::to_path_buf));
+    let project = folder.and_then(|folder| Project::find(&folder).ok().flatten());
+    let from_project = project.and_then(|project| project.libraries(None).ok().flatten());
+    from_project.or_else(Libraries::find)
+}
+
+/// The import root (see [`Project::import_root`]) for one source file, wherever it is: that of
+/// the project it is in. `None` outside a project and inside a kit, where the file's own folder
+/// is the only place. A single file built, checked or linted on its own asks here, as it asks
+/// [`libraries_for`], so that it resolves an import exactly as a build of the project does.
+pub fn import_root_for(file: &Path) -> Option<PathBuf> {
+    let folder = locate::identity(file).ok().and_then(|file| file.parent().map(Path::to_path_buf));
+    let project = folder.and_then(|folder| Project::find(&folder).ok().flatten());
+    project.and_then(|project| project.import_root())
+}
+
+/// The folder a manifest is in, as a full path in its plain form.
+fn root_of(manifest_path: &Path) -> Result<PathBuf, String> {
+    let dir = match manifest_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    locate::identity(dir)
+        .map(|dir| locate::plain(&dir))
+        .map_err(|e| format!("failed to open {}: {e}", dir.display()))
+}
+
+/// The manifest of the nearest folder at or above `start` that has one.
+fn nearest_manifest(start: &Path) -> Result<Option<PathBuf>, String> {
+    let start = locate::identity(start)
+        .map(|dir| locate::plain(&dir))
+        .map_err(|e| format!("failed to open {}: {e}", start.display()))?;
+    Ok(start.ancestors().map(|dir| dir.join(MANIFEST_NAME)).find(|path| path.is_file()))
+}
+
+/// What kind of project `file` belongs to as a starting point: the kind of the program it is
+/// the entry of, or `Kit` for a module of a kit. `None` for any other file. Only a program's
+/// entry needs a `main`.
+pub fn entry_project_kind(file: &Path) -> Option<TargetKind> {
+    let file = locate::identity(file).ok()?;
+    let project = Project::find(file.parent()?).ok()??;
+    match project.entry() {
+        Some(entry) => (locate::identity(&entry).ok()? == file).then_some(project.package.kind),
+        None => {
+            let src = locate::identity(&project.src_dir()).ok()?;
+            file.starts_with(&src).then_some(TargetKind::Kit)
+        }
+    }
+}

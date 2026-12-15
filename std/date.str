@@ -1,0 +1,413 @@
+//! Native Windows UTC wall-clock (`GetSystemTime`), proleptic Gregorian calendar math
+//! (Howard Hinnant's O(1) civil/days conversion), Unix epoch conversion, and ISO-8601
+//! `"YYYY-MM-DDTHH:MM:SSZ"` formatting & parsing.
+
+use std.mem
+test use std.str as sutil
+
+type WinSystemTime = packed {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    millis: u16,
+}
+
+extern "kernel32.dll" fn GetSystemTime(st: ?*WinSystemTime)
+
+up type DateErr =
+    | InvalidFormat
+    | OutOfRange
+
+up type DateTime = {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    millis: i64,
+}
+
+/// Return `true` if `year` is a Gregorian leap year.
+up fn is_leap_year(year: i64) -> bool {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Return the number of days in `(year, month)` (`1..=12`), or `0` for invalid month.
+up fn days_in_month(year: i64, month: i64) -> i64 {
+    return match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap_year(year) { 29 } else { 28 }
+        _ => 0
+    }
+}
+
+/// Convert Gregorian `(year, month, day)` to days since Unix epoch (`1970-01-01 = 0`).
+up fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+/// Convert days since Unix epoch (`1970-01-01 = 0`) to Gregorian `(year, month, day)`.
+up fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let final_y = if m <= 2 { y + 1 } else { y }
+    return (final_y, m, d)
+}
+
+/// Return weekday (`0 = Sunday .. 6 = Saturday`) for `(year, month, day)`.
+up fn weekday(year: i64, month: i64, day: i64) -> i64 {
+    let d = days_from_civil(year, month, day)
+    // 1970-01-01 was Thursday (4)
+    var w = (d + 4) % 7
+    if w < 0 {
+        w += 7
+    }
+    return w
+}
+
+/// Query current UTC wall-clock date/time from Windows (`kernel32.dll!GetSystemTime`).
+up fn now_utc() -> DateTime {
+    var st = WinSystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        millis: 0,
+    }
+    GetSystemTime(&st)
+    return DateTime {
+        year: st.year as i64,
+        month: st.month as i64,
+        day: st.day as i64,
+        hour: st.hour as i64,
+        minute: st.minute as i64,
+        second: st.second as i64,
+        millis: st.millis as i64,
+    }
+}
+
+/// Convert a UTC `DateTime` to Unix timestamp in seconds (ignoring `millis`).
+up fn DateTime.to_unix_secs(dt: DateTime) -> i64 {
+    let days = days_from_civil(dt.year, dt.month, dt.day)
+    return days * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second
+}
+
+/// Convert a Unix timestamp in seconds (signed) to a UTC `DateTime`.
+up fn from_unix_secs(secs: i64) -> DateTime {
+    var days = secs / 86400
+    var rem = secs % 86400
+    if rem < 0 {
+        rem += 86400
+        days -= 1
+    }
+    let (y, m, d) = civil_from_days(days)
+    let hour = rem / 3600
+    let rem2 = rem % 3600
+    let minute = rem2 / 60
+    let second = rem2 % 60
+    return DateTime {
+        year: y,
+        month: m,
+        day: d,
+        hour: hour,
+        minute: minute,
+        second: second,
+        millis: 0,
+    }
+}
+
+fn write_2d(buf: *u8, v: i64) {
+    buf[0] = '0' + ((v / 10) % 10) as u8
+    buf[1] = '0' + (v % 10) as u8
+}
+
+/// Format `dt` as an ISO-8601 / RFC 3339 UTC timestamp `"YYYY-MM-DDTHH:MM:SSZ"` in `arena`.
+/// A year outside 0..=9999 does not fit four digits and is written in the ISO-8601
+/// expanded form, a sign and at least four digits: `"+10000-01-01T00:00:00Z"`,
+/// `"-0001-12-31T23:59:59Z"`.
+up fn DateTime.format_iso8601(dt: DateTime, arena: mem.Allocator) -> str {
+    let expanded = dt.year < 0 || dt.year > 9999
+    var mag: u64 = dt.year as u64
+    if dt.year < 0 {
+        mag = 0 -% mag
+    }
+    // Width of the year field, sign included.
+    var ylen: i64 = 4
+    if expanded {
+        var digits: i64 = 0
+        var t = mag
+        loop t > 0 {
+            digits += 1
+            t /= 10
+        }
+        ylen = (if digits < 4 { 4 } else { digits }) + 1
+    }
+    let buf = mem.alloc_bytes(arena, ylen + 17)
+    var first: i64 = 0
+    if expanded {
+        buf[0] = if dt.year < 0 { '-' } else { '+' }
+        first = 1
+    }
+    var k = ylen - 1
+    loop k >= first {
+        buf[k] = '0' + ((mag % 10) as u8)
+        mag /= 10
+        k -= 1
+    }
+    let rest = &buf[ylen]
+    rest[0] = '-'
+    write_2d(&rest[1], dt.month)
+    rest[3] = '-'
+    write_2d(&rest[4], dt.day)
+    rest[6] = 'T'
+    write_2d(&rest[7], dt.hour)
+    rest[9] = ':'
+    write_2d(&rest[10], dt.minute)
+    rest[12] = ':'
+    write_2d(&rest[13], dt.second)
+    rest[15] = 'Z'
+    rest[16] = 0
+    return buf[0..(ylen + 16)]
+}
+
+fn parse_digits(s: str, off: i64, count: i64) -> i64 ! DateErr {
+    var acc: i64 = 0
+    var i: i64 = 0
+    loop i < count {
+        let c = s[off + i]
+        if c < '0' || c > '9' {
+            return err(DateErr.InvalidFormat)
+        }
+        acc = acc * 10 + ((c - '0') as i64)
+        i += 1
+    }
+    return ok(acc)
+}
+
+/// Parse an ISO-8601 UTC timestamp `"YYYY-MM-DDTHH:MM:SSZ"` with full calendar validation.
+/// The expanded year form that `format_iso8601` writes for years outside 0..=9999 (a sign
+/// and four or more digits, as in `"+10000-01-01T00:00:00Z"`) is read as well.
+up fn parse_iso8601(s: str) -> DateTime ! DateErr {
+    // `o` is where the year field ends: 4, or more for a signed expanded year. At most
+    // 18 digits are taken, which is all that fits an i64 without overflow.
+    var o: i64 = 4
+    var year_at: i64 = 0
+    var neg = false
+    if s.len > 20 && s.len <= 35 && (s[0] == '+' || s[0] == '-') {
+        o = s.len - 16
+        year_at = 1
+        neg = s[0] == '-'
+    } else if s.len != 20 {
+        return err(DateErr.InvalidFormat)
+    }
+    if s[o] != '-' || s[o + 3] != '-' || (s[o + 6] != 'T' && s[o + 6] != 't' && s[o + 6] != ' ') || s[o + 9] != ':' || s[o + 12] != ':' || (s[o + 15] != 'Z' && s[o + 15] != 'z') {
+        return err(DateErr.InvalidFormat)
+    }
+    let y_mag = try parse_digits(s, year_at, o - year_at)
+    let y = if neg { -y_mag } else { y_mag }
+    let m = try parse_digits(s, o + 1, 2)
+    let d = try parse_digits(s, o + 4, 2)
+    let hh = try parse_digits(s, o + 7, 2)
+    let mm = try parse_digits(s, o + 10, 2)
+    let ss = try parse_digits(s, o + 13, 2)
+
+    if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) || hh > 23 || mm > 59 || ss > 59 {
+        return err(DateErr.OutOfRange)
+    }
+    return ok(DateTime {
+        year: y,
+        month: m,
+        day: d,
+        hour: hh,
+        minute: mm,
+        second: ss,
+        millis: 0,
+    })
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "date" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    // 1. Leap years & days_in_month
+    assert(is_leap_year(2000) && is_leap_year(2024))
+    assert(!is_leap_year(1900) && !is_leap_year(2026))
+    assert(days_in_month(2024, 2) == 29 && days_in_month(2025, 2) == 28)
+    assert(days_in_month(2026, 4) == 30 && days_in_month(2026, 12) == 31)
+
+    // 2. Civil <-> epoch & weekday
+    assert(days_from_civil(1970, 1, 1) == 0)
+    assert(weekday(1970, 1, 1) == 4) // Thursday
+    assert(days_from_civil(2000, 2, 29) == 11016)
+    assert(weekday(2000, 2, 29) == 2) // Tuesday
+    assert(weekday(2026, 12, 6) == 0) // Sunday
+
+    // 3. Unix timestamp <-> ISO-8601 round-trip (positive & negative pre-epoch)
+    let dt = from_unix_secs(1700000000)
+    let iso = dt.format_iso8601(&arena)
+    assert(sutil.eq(iso, "2023-11-14T22:13:20Z"))
+    let parsed = parse_iso8601(iso) catch { assert(false)
+    return }
+    assert(parsed.to_unix_secs() == 1700000000)
+
+    let pre = from_unix_secs(-1)
+    assert(sutil.eq(pre.format_iso8601(&arena), "1969-12-31T23:59:59Z"))
+    assert(pre.to_unix_secs() == -1)
+
+    // 4. Live Windows GetSystemTime
+    let now = now_utc()
+    assert(now.year >= 2024 && now.month >= 1 && now.month <= 12 && now.day >= 1 && now.day <= 31)
+    assert(now.hour >= 0 && now.hour <= 23 && now.minute >= 0 && now.minute <= 59)
+    let now_iso = now.format_iso8601(&arena)
+    let now_parsed = parse_iso8601(now_iso) catch { assert(false)
+    return }
+    assert(now_parsed.year == now.year && now_parsed.month == now.month && now_parsed.day == now.day)
+
+    // 5. Validation errors
+    var errs: i64 = 0
+    let _ = parse_iso8601("2025-02-29T00:00:00Z") catch |e| {
+        if e == DateErr.OutOfRange { errs += 1 }
+        now
+    }
+    let _ = parse_iso8601("bad-date") catch |e| {
+        if e == DateErr.InvalidFormat { errs += 1 }
+        now
+    }
+    assert(errs == 2)
+
+    outln("date_ok")
+    assert(same_text(printed(), "date_ok\n"))
+}
+
+test fn refused(s: str) -> bool {
+    let _ = parse_iso8601(s) catch { return true }
+    return false
+}
+
+test "bug81 format iso8601 years outside four digits" {
+    var a = mem.Arena.pages(65536)
+    defer a.destroy()
+    let years: [12]i64 = [0, 1, 999, 1970, 9999, 10000, 123456, -1, -999, -12345, 292277026596, -292277022657]
+    loop i in 0..12 {
+        let dt = DateTime {
+            year: years[i],
+            month: 2,
+            day: 3,
+            hour: 4,
+            minute: 5,
+            second: 6,
+            millis: 0,
+        }
+        let s = dt.format_iso8601(&a)
+        out(s)
+        out(" ")
+        out_i64(s.len)
+        // What is written can be read back.
+        let back = parse_iso8601(s) catch {
+            outln(" does not parse")
+            assert(false)
+            return
+        }
+        outln(if back.year == years[i] && back.month == 2 && back.second == 6 { " reads back" } else { " reads back WRONG" })
+    }
+
+    // The first second of year 10000 and the last of year -1, by way of Unix time.
+    let t: i64 = 253402300800
+    let s = (from_unix_secs(t)).format_iso8601(&a)
+    out(s)
+    let back = parse_iso8601(s) catch { assert(false)
+    return }
+    out(" ")
+    outln_i64(back.to_unix_secs() - t)
+    outln((from_unix_secs(-62167219201)).format_iso8601(&a))
+
+    // An expanded year needs its sign and at least four digits.
+    let bad: [5]str = [
+        "+123-01-01T00:00:00Z",
+        "10000-01-01T00:00:00Z",
+        "x10000-01-01T00:00:00Z",
+        "+1x000-01-01T00:00:00Z",
+        "+1234567890123456789-01-01T00:00:00Z",
+    ]
+    loop i in 0..5 {
+        outln(if refused(bad[i]) { "refused" } else { "accepted" })
+    }
+    assert(same_text(printed(), "0000-02-03T04:05:06Z 20 reads back\n0001-02-03T04:05:06Z 20 reads back\n0999-02-03T04:05:06Z 20 reads back\n1970-02-03T04:05:06Z 20 reads back\n9999-02-03T04:05:06Z 20 reads back\n+10000-02-03T04:05:06Z 22 reads back\n+123456-02-03T04:05:06Z 23 reads back\n-0001-02-03T04:05:06Z 21 reads back\n-0999-02-03T04:05:06Z 21 reads back\n-12345-02-03T04:05:06Z 22 reads back\n+292277026596-02-03T04:05:06Z 29 reads back\n-292277022657-02-03T04:05:06Z 29 reads back\n+10000-01-01T00:00:00Z 0\n-0001-12-31T23:59:59Z\nrefused\nrefused\nrefused\nrefused\nrefused\n"))
+}

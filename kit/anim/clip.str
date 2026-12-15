@@ -1,0 +1,445 @@
+//! Immutable animation clips, validated builder, stateless & cursor-accelerated samplers (Stage 2).
+//!
+//! Supports `Step`, `Linear`, and glTF 2.0 `CubicSpline` (time-scaled Hermite tangents) across
+//! `Scalar`, `Translation`, `Rotation` (shortest-arc linear / normalized cubic), `Scale`, and
+//! `MorphWeight` channels. Zero Win32, GPU, or filesystem dependencies.
+use kit.anim.math as am
+use kit.math.linalg as la
+use std.math
+use std.mem
+use std.vec
+
+up type Interp: u8 =
+    | Step = 0
+    | Linear = 1
+    | CubicSpline = 2
+
+up type ChannelKind: u8 =
+    | Scalar = 0
+    | Translation = 1
+    | Rotation = 2
+    | Scale = 3
+    | MorphWeight = 4
+
+up type ClipError = {
+    target: u32 = 0,
+    key_index: i64 = -1,
+    reason: str = "",
+}
+
+up type Track = {
+    target: u32 = 0,
+    sub_index: u32 = 0, // morph target index (0 for TRS/Scalar)
+    kind: ChannelKind = ChannelKind.Scalar,
+    interp: Interp = Interp.Linear,
+    time_start: i64 = 0,
+    key_count: i64 = 0,
+    val_start: i64 = 0,
+    comp_count: i64 = 1, // 1=Scalar/Morph, 3=Vec3, 4=Quat
+}
+
+up type Marker = {
+    id: u32 = 0,
+    payload: u32 = 0,
+    time: f64 = 0.0,
+    name_off: i64 = 0,
+    name_len: i64 = 0,
+}
+
+/// Immutable, allocator-owned animation clip. Source buffers may be freed immediately after build.
+up type Clip = {
+    clip_id: u64 = 0,
+    duration: f64 = 0.0,
+    tracks: vec.Vec[Track],
+    times: vec.Vec[f64],
+    values: vec.Vec[f64],
+    markers: vec.Vec[Marker],
+    names: vec.Vec[u8],
+    alloc: mem.Allocator,
+}
+
+up fn Clip.new(alloc: mem.Allocator, clip_id: u64) -> Clip {
+    return Clip {
+        clip_id: clip_id,
+        tracks: vec.Vec.new[Track](alloc),
+        times: vec.Vec.new[f64](alloc),
+        values: vec.Vec.new[f64](alloc),
+        markers: vec.Vec.new[Marker](alloc),
+        names: vec.Vec.new[u8](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn Clip.free(c: *Clip) {
+    c.tracks.free()
+    c.times.free()
+    c.values.free()
+    c.markers.free()
+    c.names.free()
+}
+
+up fn Clip.marker_name(c: *Clip, m: *Marker) -> str {
+    if m.name_len <= 0 || m.name_off < 0 || m.name_off + m.name_len > c.names.len { return "" }
+    return c.names.ptr[m.name_off..(m.name_off + m.name_len)] as str
+}
+
+fn kind_components(k: ChannelKind) -> i64 {
+    if k == ChannelKind.Rotation { return 4 }
+    if k == ChannelKind.Translation || k == ChannelKind.Scale { return 3 }
+    return 1
+}
+
+/// Offline clip builder with strict validation (unsorted times, nonfinite values, duplicate targets).
+up type ClipBuilder = {
+    clip: Clip,
+    declared_duration: f64 = -1.0,
+    failed: bool = false,
+    error: ClipError = ClipError {},
+}
+
+up fn ClipBuilder.new(alloc: mem.Allocator, clip_id: u64) -> ClipBuilder {
+    return ClipBuilder { clip: Clip.new(alloc, clip_id) }
+}
+
+up fn ClipBuilder.free(b: *ClipBuilder) {
+    b.clip.free()
+}
+
+up fn ClipBuilder.set_duration(b: *ClipBuilder, dur: f64) {
+    if !am.is_finite(dur) || dur < 0.0 {
+        b.failed = true
+        b.error = ClipError { reason: "invalid negative or nonfinite clip duration" }
+        return
+    }
+    b.declared_duration = dur
+}
+
+fn ClipBuilder.add_track_raw(
+    b: *ClipBuilder,
+    target: u32,
+    sub_index: u32,
+    kind: ChannelKind,
+    interp: Interp,
+    times: []f64,
+    values: []f64,
+) -> bool {
+    if b.failed { return false }
+    if times.len == 0 {
+        b.failed = true
+        b.error = ClipError { target: target, reason: "track must have at least 1 keyframe" }
+        return false
+    }
+    // Reject duplicate (target, kind, sub_index)
+    loop i in 0..b.clip.tracks.len {
+        let tr = &b.clip.tracks.ptr[i]
+        if tr.target == target && tr.kind == kind && tr.sub_index == sub_index {
+            b.failed = true
+            b.error = ClipError { target: target, reason: "duplicate track for target and channel" }
+            return false
+        }
+    }
+    let comps = kind_components(kind)
+    let per_key = if interp == Interp.CubicSpline { comps * 3 } else { comps }
+    if values.len != times.len * per_key {
+        b.failed = true
+        b.error = ClipError { target: target, reason: "track value count does not match keyframe count and stride" }
+        return false
+    }
+    var prev_t = -1e300
+    loop i in 0..times.len {
+        let t = times[i]
+        if !am.is_finite(t) || t < 0.0 {
+            b.failed = true
+            b.error = ClipError { target: target, key_index: i, reason: "nonfinite or negative keyframe time" }
+            return false
+        }
+        if i > 0 && t <= prev_t {
+            b.failed = true
+            b.error = ClipError { target: target, key_index: i, reason: "keyframe times must be strictly increasing" }
+            return false
+        }
+        prev_t = t
+    }
+    loop i in 0..values.len {
+        if !am.is_finite(values[i]) {
+            b.failed = true
+            b.error = ClipError { target: target, key_index: i / per_key, reason: "nonfinite keyframe value" }
+            return false
+        }
+    }
+
+    let t_start = b.clip.times.len
+    let v_start = b.clip.values.len
+    loop i in 0..times.len { b.clip.times.push(times[i]) }
+    loop i in 0..values.len { b.clip.values.push(values[i]) }
+    if times[times.len - 1] > b.clip.duration { b.clip.duration = times[times.len - 1] }
+
+    b.clip.tracks.push(Track {
+        target: target,
+        sub_index: sub_index,
+        kind: kind,
+        interp: interp,
+        time_start: t_start,
+        key_count: times.len,
+        val_start: v_start,
+        comp_count: comps,
+    })
+    return true
+}
+
+up fn ClipBuilder.add_scalar(b: *ClipBuilder, target: u32, interp: Interp, times: []f64, values: []f64) -> bool {
+    return b.add_track_raw(target, 0, ChannelKind.Scalar, interp, times, values)
+}
+
+up fn ClipBuilder.add_morph(b: *ClipBuilder, target: u32, morph_idx: u32, interp: Interp, times: []f64, values: []f64) -> bool {
+    return b.add_track_raw(target, morph_idx, ChannelKind.MorphWeight, interp, times, values)
+}
+
+up fn ClipBuilder.add_translation(b: *ClipBuilder, target: u32, interp: Interp, times: []f64, values: []f64) -> bool {
+    return b.add_track_raw(target, 0, ChannelKind.Translation, interp, times, values)
+}
+
+up fn ClipBuilder.add_rotation(b: *ClipBuilder, target: u32, interp: Interp, times: []f64, values: []f64) -> bool {
+    return b.add_track_raw(target, 0, ChannelKind.Rotation, interp, times, values)
+}
+
+up fn ClipBuilder.add_scale(b: *ClipBuilder, target: u32, interp: Interp, times: []f64, values: []f64) -> bool {
+    return b.add_track_raw(target, 0, ChannelKind.Scale, interp, times, values)
+}
+
+up fn ClipBuilder.add_marker(b: *ClipBuilder, id: u32, payload: u32, time: f64, name: str) -> bool {
+    if b.failed { return false }
+    if !am.is_finite(time) || time < 0.0 {
+        b.failed = true
+        b.error = ClipError { reason: "nonfinite or negative marker time" }
+        return false
+    }
+    let off = b.clip.names.len
+    loop i in 0..name.len { b.clip.names.push(name[i]) }
+    // Keep markers sorted stably by time
+    let m = Marker { id: id, payload: payload, time: time, name_off: off, name_len: name.len }
+    b.clip.markers.push(m)
+    var j = b.clip.markers.len - 1
+    loop j > 0 && b.clip.markers.ptr[j - 1].time > b.clip.markers.ptr[j].time {
+        let tmp = b.clip.markers.ptr[j]
+        b.clip.markers.ptr[j] = b.clip.markers.ptr[j - 1]
+        b.clip.markers.ptr[j - 1] = tmp
+        j -= 1
+    }
+    if time > b.clip.duration { b.clip.duration = time }
+    return true
+}
+
+/// Finalizes and returns the immutable `Clip` (ownership transfers to caller).
+up fn ClipBuilder.build(b: *ClipBuilder) -> Clip ! ClipError {
+    if b.failed {
+        let e = b.error
+        b.clip.free()
+        return err(e)
+    }
+    if b.declared_duration >= 0.0 {
+        b.clip.duration = b.declared_duration
+    }
+    let out = b.clip
+    b.clip = Clip.new(out.alloc, 0)
+    return ok(out)
+}
+
+// ===========================================================================
+// Per-player sequential Cursor (zero allocations during hot sampling)
+// ===========================================================================
+
+up type Cursor = {
+    clip_id: u64 = 0,
+    hints: vec.Vec[i32],
+    last_time: f64 = -1.0,
+}
+
+up fn Cursor.new(alloc: mem.Allocator) -> Cursor {
+    return Cursor { hints: vec.Vec.new[i32](alloc) }
+}
+
+up fn Cursor.free(cur: *Cursor) {
+    cur.hints.free()
+}
+
+up fn Cursor.prepare(cur: *Cursor, clip: *Clip) {
+    cur.clip_id = clip.clip_id
+    cur.hints.len = 0
+    cur.hints.reserve(clip.tracks.len)
+    loop _ in 0..clip.tracks.len { cur.hints.push(0 as i32) }
+    cur.last_time = -1.0
+}
+
+up fn Cursor.invalidate(cur: *Cursor) {
+    loop i in 0..cur.hints.len { cur.hints.ptr[i] = 0 as i32 }
+    cur.last_time = -1.0
+}
+
+/// Finds keyframe interval `k` such that `times[k] <= t < times[k+1]` (or boundary endpoints).
+/// Stateless binary search (`O(log K)`).
+up fn find_interval_binary(times: *f64, count: i64, t: f64) -> i64 {
+    if count <= 1 || t <= times[0] { return 0 }
+    if t >= times[count - 1] { return count - 1 }
+    var lo: i64 = 0
+    var hi: i64 = count - 1
+    loop lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if times[mid] <= t { lo = mid } else { hi = mid }
+    }
+    return lo
+}
+
+/// Cursor-accelerated interval lookup: O(1) on forward/reverse sequential play, binary fallback on big seek.
+fn find_interval_hinted(times: *f64, count: i64, t: f64, hint: *i32) -> i64 {
+    if count <= 1 || t <= times[0] { hint.* = 0; return 0 }
+    if t >= times[count - 1] { hint.* = (count - 1) as i32; return count - 1 }
+    var k = hint.* as i64
+    if k < 0 || k >= count - 1 {
+        k = find_interval_binary(times, count, t)
+        hint.* = k as i32
+        return k
+    }
+    if times[k] <= t && t < times[k + 1] { return k }
+    // Check next 2 intervals forward (typical sequential advance)
+    if k + 1 < count - 1 && times[k + 1] <= t && t < times[k + 2] {
+        hint.* = (k + 1) as i32
+        return k + 1
+    }
+    // Check 1 interval backward (reverse playback)
+    if k > 0 && times[k - 1] <= t && t < times[k] {
+        hint.* = (k - 1) as i32
+        return k - 1
+    }
+    k = find_interval_binary(times, count, t)
+    hint.* = k as i32
+    return k
+}
+
+fn hermite(p0: f64, m0: f64, p1: f64, m1: f64, s: f64, dt: f64) -> f64 {
+    let s2 = s * s
+    let s3 = s2 * s
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0
+    let h10 = s3 - 2.0 * s2 + s
+    let h01 = -2.0 * s3 + 3.0 * s2
+    let h11 = s3 - s2
+    return h00 * p0 + h10 * (dt * m0) + h01 * p1 + h11 * (dt * m1)
+}
+
+/// Evaluates track `ti` at clip-local `time`, writing `comp_count` f64 components into `out`.
+up fn eval_track(c: *Clip, ti: i64, time: f64, cur: ?*Cursor, out: *[4]f64) {
+    let tr = &c.tracks.ptr[ti]
+    let tptr = &c.times.ptr[tr.time_start]
+    let vptr = &c.values.ptr[tr.val_start]
+    let n = tr.key_count
+    let comps = tr.comp_count
+
+    var k: i64 = 0
+    if cur != null && cur.clip_id == c.clip_id && ti < cur.hints.len {
+        k = find_interval_hinted(tptr, n, time, &cur.hints.ptr[ti])
+    } else {
+        k = find_interval_binary(tptr, n, time)
+    }
+
+    let stride = if tr.interp == Interp.CubicSpline { comps * 3 } else { comps }
+    let val_off = if tr.interp == Interp.CubicSpline { comps } else { 0 as i64 }
+
+    // Clamped before first key, at/after last key, or STEP interpolation
+    if n == 1 || time <= tptr[0] || k >= n - 1 || tr.interp == Interp.Step {
+        let base = k * stride + val_off
+        loop j in 0..comps { out.*[j] = vptr[base + j] }
+        if tr.kind == ChannelKind.Rotation {
+            let q = am.quat(out.*[0], out.*[1], out.*[2], out.*[3]).normalize()
+            out.*[0] = q.x; out.*[1] = q.y; out.*[2] = q.z; out.*[3] = q.w
+        }
+        return
+    }
+
+    let t0 = tptr[k]
+    let t1 = tptr[k + 1]
+    let dt = t1 - t0
+    let s = if dt > 1e-12 { math.clamp_f64((time - t0) / dt, 0.0, 1.0) } else { 0.0 }
+
+    if tr.interp == Interp.Linear {
+        let b0 = k * stride
+        let b1 = (k + 1) * stride
+        if tr.kind == ChannelKind.Rotation {
+            let q0 = am.quat(vptr[b0], vptr[b0 + 1], vptr[b0 + 2], vptr[b0 + 3])
+            let q1 = am.quat(vptr[b1], vptr[b1 + 1], vptr[b1 + 2], vptr[b1 + 3])
+            let qr = am.Quat.slerp(q0, q1, s)
+            out.*[0] = qr.x; out.*[1] = qr.y; out.*[2] = qr.z; out.*[3] = qr.w
+        } else {
+            loop j in 0..comps {
+                out.*[j] = vptr[b0 + j] + (vptr[b1 + j] - vptr[b0 + j]) * s
+            }
+        }
+        return
+    }
+
+    // glTF 2.0 CubicSpline: each key stores [in_tangent (0..c), value (c..2c), out_tangent (2c..3c)]
+    let b0 = k * stride
+    let b1 = (k + 1) * stride
+    loop j in 0..comps {
+        let p0 = vptr[b0 + comps + j]
+        let m0 = vptr[b0 + comps * 2 + j]
+        let p1 = vptr[b1 + comps + j]
+        let m1 = vptr[b1 + j]
+        out.*[j] = hermite(p0, m0, p1, m1, s, dt)
+    }
+    if tr.kind == ChannelKind.Rotation {
+        let q = am.quat(out.*[0], out.*[1], out.*[2], out.*[3]).normalize()
+        out.*[0] = q.x; out.*[1] = q.y; out.*[2] = q.z; out.*[3] = q.w
+    }
+}
+
+/// Samples a single scalar track for `target`, falling back to `default_val` if unkeyed.
+up fn Clip.sample_scalar(c: *Clip, target: u32, time: f64, default_val: f64, cur: ?*Cursor) -> f64 {
+    loop i in 0..c.tracks.len {
+        let tr = &c.tracks.ptr[i]
+        if tr.target == target && tr.kind == ChannelKind.Scalar {
+            var tmp = [0.0; 4]
+            eval_track(c, i, time, cur, &tmp)
+            return tmp[0]
+        }
+    }
+    return default_val
+}
+
+/// Samples a TRS pose array from `rest` (always resetting unkeyed channels to `rest` first!).
+up fn Clip.sample_trs_pose(c: *Clip, time: f64, rest: []am.Trs, out_pose: []am.Trs, cur: ?*Cursor) {
+    let n = if rest.len < out_pose.len { rest.len } else { out_pose.len }
+    loop i in 0..n { out_pose[i] = rest[i] }
+    var tmp = [0.0; 4]
+    loop ti in 0..c.tracks.len {
+        let tr = &c.tracks.ptr[ti]
+        let j = tr.target as i64
+        if j < 0 || j >= n { continue }
+        if tr.kind == ChannelKind.Translation {
+            eval_track(c, ti, time, cur, &tmp)
+            out_pose[j].t = la.vec3(tmp[0], tmp[1], tmp[2])
+        } else if tr.kind == ChannelKind.Rotation {
+            eval_track(c, ti, time, cur, &tmp)
+            out_pose[j].r = am.quat(tmp[0], tmp[1], tmp[2], tmp[3])
+        } else if tr.kind == ChannelKind.Scale {
+            eval_track(c, ti, time, cur, &tmp)
+            out_pose[j].s = la.vec3(tmp[0], tmp[1], tmp[2])
+        }
+    }
+}
+
+/// Samples morph weights, resetting unkeyed morph indices to `rest_weights` first.
+up fn Clip.sample_morphs(c: *Clip, target: u32, time: f64, rest_weights: []f64, out_weights: []f64, cur: ?*Cursor) {
+    let n = if rest_weights.len < out_weights.len { rest_weights.len } else { out_weights.len }
+    loop i in 0..n { out_weights[i] = rest_weights[i] }
+    var tmp = [0.0; 4]
+    loop ti in 0..c.tracks.len {
+        let tr = &c.tracks.ptr[ti]
+        if tr.target == target && tr.kind == ChannelKind.MorphWeight {
+            let mi = tr.sub_index as i64
+            if mi >= 0 && mi < n {
+                eval_track(c, ti, time, cur, &tmp)
+                out_weights[mi] = tmp[0]
+            }
+        }
+    }
+}

@@ -1,0 +1,493 @@
+//! Easing curves, tweens and smoothed parameters for game audio. NOT part of the miniaudio
+//! port (miniaudio has linear fades only); this is one of the few "basics every game audio
+//! layer wants" built on top of it. Pure arithmetic and atomics: nothing here knows about the
+//! engine. `mixer.str` is the glue that applies a `Param` to sounds and groups.
+//!
+//! # Curves
+//!
+//! `ease(kind, t)` maps `t` in 0..1 to 0..1: linear, and in / out / in-out for quad, cubic,
+//! quart, sine and expo (the formulas of easings.net), plus `Hold` (stays at 0 until `t`
+//! reaches 1). It is computed in `f64`; `t` outside 0..1 (or NaN) is clamped, the endpoints are
+//! exactly 0 and 1 for every curve, and the result is always inside 0..1.
+//!
+//! # Tween
+//!
+//! A `Tween` is a value type: start value, end value, start frame, duration in frames,
+//! easing. `value_at(frame)` is the start value up to `start_frame`, the end value from
+//! `start_frame + duration` on, and `start + (end - start) * ease(t)` in between, computed in
+//! `f64` and rounded once to `f32` (kept between start and end). A duration of 0 or less is a
+//! jump to the end value at `start_frame`.
+//!
+//! # Param
+//!
+//! A `Param` is an `f32` that the AUDIO THREAD owns and that moves towards targets. The control
+//! thread calls `set_target(value, frames, easing)`; the audio thread calls `process(out,
+//! frames)` (one value per frame), `next()` (one frame), `step()` (one frame, without looking
+//! at the mailbox) or `advance(frames)` (skip, O(1), returns the value on the last frame). A
+//! retarget starts from the value the Param has at that moment, so the value is continuous.
+//! After a tween of `n` frames the n-th frame produced is exactly the target; a target of 0
+//! frames is the value of the very next frame.
+//!
+//! Timing rule: a target posted before an audio call is applied at the first frame of that call
+//! (`process` and `advance` look at the mailbox once, at their start; `next` on every call). A
+//! target posted while a block is running is applied at the start of the next one.
+//!
+//! # The mailbox and the audio-thread rules
+//!
+//! `Mail` is a wait-free "latest value wins" mailbox: a triple buffer of `words` 64-bit words
+//! with an atomic hand-over index. `post` (control side) writes the idle slot, swaps it into
+//! the middle with one atomic exchange; `take` (audio side) swaps the middle slot into its own
+//! if something is new. Neither side allocates or waits for the other, and a reader can never
+//! see a half-written command (the slot being written is private to the writer). Producers
+//! serialise among themselves with a spin lock that the consumer never touches, so more than
+//! one control thread may call `set_target`. Newer posts replace older ones that the audio side
+//! has not seen yet, which is exactly the result a queue would give: the older target would
+//! have been replaced on the very frame it started, because both are applied at the same
+//! block start and a retarget starts from the current value. The final target is never lost.
+//! All allocation happens in `param_new` / `mail_new` (control thread); `Param.free` releases.
+//!
+//! Parameters are not copied once in use (the audio thread's state and the mailbox indices
+//! live in the struct): create into the place where it will live, as `mixer.str` does.
+
+use std.mem
+use std.math
+use core
+use std.atomic
+
+extern "kernel32.dll" fn SwitchToThread() -> i32
+
+// ---------------------------------------------------------------------------------
+// Easing
+
+/// The curves. `In` accelerates away from the start, `Out` decelerates into the end.
+up type Easing =
+    | Linear
+    | InQuad
+    | OutQuad
+    | InOutQuad
+    | InCubic
+    | OutCubic
+    | InOutCubic
+    | InQuart
+    | OutQuart
+    | InOutQuart
+    | InSine
+    | OutSine
+    | InOutSine
+    | InExpo
+    | OutExpo
+    | InOutExpo
+    /// Stays at the start value until the very end, then jumps (a step).
+    | Hold
+
+up fn easing_id(e: Easing) -> i64 {
+    return match e {
+        Easing.Linear => 0,
+        Easing.InQuad => 1,
+        Easing.OutQuad => 2,
+        Easing.InOutQuad => 3,
+        Easing.InCubic => 4,
+        Easing.OutCubic => 5,
+        Easing.InOutCubic => 6,
+        Easing.InQuart => 7,
+        Easing.OutQuart => 8,
+        Easing.InOutQuart => 9,
+        Easing.InSine => 10,
+        Easing.OutSine => 11,
+        Easing.InOutSine => 12,
+        Easing.InExpo => 13,
+        Easing.OutExpo => 14,
+        Easing.InOutExpo => 15,
+        Easing.Hold => 16,
+    }
+}
+
+/// The inverse of `easing_id`; an unknown id is `Linear`.
+up fn easing_of(id: i64) -> Easing {
+    if id == 1 { return Easing.InQuad }
+    if id == 2 { return Easing.OutQuad }
+    if id == 3 { return Easing.InOutQuad }
+    if id == 4 { return Easing.InCubic }
+    if id == 5 { return Easing.OutCubic }
+    if id == 6 { return Easing.InOutCubic }
+    if id == 7 { return Easing.InQuart }
+    if id == 8 { return Easing.OutQuart }
+    if id == 9 { return Easing.InOutQuart }
+    if id == 10 { return Easing.InSine }
+    if id == 11 { return Easing.OutSine }
+    if id == 12 { return Easing.InOutSine }
+    if id == 13 { return Easing.InExpo }
+    if id == 14 { return Easing.OutExpo }
+    if id == 15 { return Easing.InOutExpo }
+    if id == 16 { return Easing.Hold }
+    return Easing.Linear
+}
+
+// The formulas are written with plain multiplications (no `pow`), so a model that does the
+// same operations in the same order gets the same bits.
+
+fn out_quad(t: f64) -> f64 {
+    let u = 1.0 - t
+    return 1.0 - u * u
+}
+
+fn in_out_quad(t: f64) -> f64 {
+    if t < 0.5 { return 2.0 * t * t }
+    let u = 2.0 - 2.0 * t
+    return 1.0 - u * u / 2.0
+}
+
+fn out_cubic(t: f64) -> f64 {
+    let u = 1.0 - t
+    return 1.0 - u * u * u
+}
+
+fn in_out_cubic(t: f64) -> f64 {
+    if t < 0.5 { return 4.0 * t * t * t }
+    let u = 2.0 - 2.0 * t
+    return 1.0 - u * u * u / 2.0
+}
+
+fn out_quart(t: f64) -> f64 {
+    let u = 1.0 - t
+    return 1.0 - u * u * u * u
+}
+
+fn in_out_quart(t: f64) -> f64 {
+    if t < 0.5 { return 8.0 * t * t * t * t }
+    let u = 2.0 - 2.0 * t
+    return 1.0 - u * u * u * u / 2.0
+}
+
+fn pow2(x: f64) -> f64 {
+    return math.pow_f64(2.0, x)
+}
+
+fn in_out_expo(t: f64) -> f64 {
+    if t < 0.5 { return pow2(20.0 * t - 10.0) / 2.0 }
+    return (2.0 - pow2(10.0 - 20.0 * t)) / 2.0
+}
+
+/// The curve `kind` at `t`. `t` below or at 0 (or NaN) gives 0, at or above 1 gives 1.
+up fn ease(kind: Easing, t: f64) -> f64 {
+    if !(t > 0.0) { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let half_pi = math.PI * 0.5
+    var r: f64 = match kind {
+        Easing.Linear => t,
+        Easing.InQuad => t * t,
+        Easing.OutQuad => out_quad(t),
+        Easing.InOutQuad => in_out_quad(t),
+        Easing.InCubic => t * t * t,
+        Easing.OutCubic => out_cubic(t),
+        Easing.InOutCubic => in_out_cubic(t),
+        Easing.InQuart => t * t * t * t,
+        Easing.OutQuart => out_quart(t),
+        Easing.InOutQuart => in_out_quart(t),
+        Easing.InSine => 1.0 - math.cos(t * half_pi),
+        Easing.OutSine => math.sin(t * half_pi),
+        Easing.InOutSine => (1.0 - math.cos(math.PI * t)) * 0.5,
+        Easing.InExpo => pow2(10.0 * t - 10.0),
+        Easing.OutExpo => 1.0 - pow2(-10.0 * t),
+        Easing.InOutExpo => in_out_expo(t),
+        Easing.Hold => 0.0,
+    }
+    // The series behind sin, cos and exp are not exactly monotone at the last digit.
+    if r < 0.0 { r = 0.0 }
+    if r > 1.0 { r = 1.0 }
+    return r
+}
+
+// ---------------------------------------------------------------------------------
+// Tween
+
+/// `a + (b - a) * e` in `f64`, kept between `a` and `b`, rounded once to `f32`.
+fn lerp_f32(a: f32, b: f32, e: f64) -> f32 {
+    let af = a as f64
+    let bf = b as f64
+    var v = af + (bf - af) * e
+    var lo = af
+    var hi = bf
+    if bf < af {
+        lo = bf
+        hi = af
+    }
+    if v < lo { v = lo }
+    if v > hi { v = hi }
+    return v as f32
+}
+
+up type Tween = {
+    start_value: f32,
+    end_value: f32,
+    start_frame: i64,
+    /// In frames. 0 or less: the end value from `start_frame` on.
+    duration: i64,
+    easing: Easing,
+}
+
+up fn Tween.new(start_value: f32, end_value: f32, start_frame: i64, duration: i64, easing: Easing) -> Tween {
+    return Tween { start_value: start_value, end_value: end_value, start_frame: start_frame, duration: duration, easing: easing }
+}
+
+/// The value at `frame`.
+up fn Tween.value_at(self: *Tween, frame: i64) -> f32 {
+    if frame < self.start_frame { return self.start_value }
+    if self.duration <= 0 { return self.end_value }
+    let k = frame - self.start_frame
+    if k >= self.duration { return self.end_value }
+    if k <= 0 { return self.start_value }
+    let t = (k as f64) / (self.duration as f64)
+    return lerp_f32(self.start_value, self.end_value, ease(self.easing, t))
+}
+
+/// True once `frame` is at or past the end of the tween.
+up fn Tween.is_done_at(self: *Tween, frame: i64) -> bool {
+    if self.duration <= 0 { return frame >= self.start_frame }
+    return frame - self.start_frame >= self.duration
+}
+
+// ---------------------------------------------------------------------------------
+// Atomics
+
+fn load(p: *i64) -> i64 {
+    return atomic.fetch_add(p, 0, atomic.Order.SeqCst)
+}
+
+/// Atomic exchange; returns the previous value.
+fn xchg(p: *i64, v: i64) -> i64 {
+    loop {
+        let old = atomic.fetch_add(p, 0, atomic.Order.SeqCst)
+        if atomic.compare_exchange(p, old, v, atomic.Order.SeqCst) == old { return old }
+    }
+}
+
+fn spin_lock(p: *i64) {
+    var spins: i64 = 0
+    loop {
+        if atomic.compare_exchange(p, 0, 1, atomic.Order.SeqCst) == 0 { return }
+        spins += 1
+        if spins > 100 { let _ = SwitchToThread() }
+    }
+}
+
+fn spin_unlock(p: *i64) {
+    let _ = xchg(p, 0)
+}
+
+type F32Bits = union { word: u32, value: f32 }
+
+up fn f32_to_word(x: f32) -> i64 {
+    let b = F32Bits { value: x }
+    return b.word as i64
+}
+
+up fn word_to_f32(w: i64) -> f32 {
+    let b = F32Bits { word: (w & 0xFFFFFFFF) as u32 }
+    return b.value
+}
+
+// ---------------------------------------------------------------------------------
+// Mail: the wait-free latest-value mailbox (a triple buffer).
+
+up type Mail = {
+    /// Three slots of `words` words from `alloc`.
+    buf: ?*i64,
+    alloc: mem.Allocator,
+    words: i64,
+    /// Bits 0-1: the index of the middle slot. Bit 2: the middle slot holds a post that
+    /// has not been taken.
+    sync: i64,
+    /// The slot the producer writes (producer only) and the slot the consumer reads
+    /// (consumer only).
+    back: i64,
+    front: i64,
+    /// Serialises producers; the consumer never touches it.
+    plock: i64,
+}
+
+// `buf` of a `Mail` whose `buf` is set: using one without is a bug.
+fn buf_of(owner: *Mail) -> *i64 {
+    let p = owner.buf
+    if p == null {
+        panic("a Mail used without its buf")
+    }
+    return p
+}
+
+/// A mailbox for messages of `words` 64-bit words (1 to 64), its slots from `alloc`. Allocates;
+/// call it from a control thread.
+up fn Mail.new(alloc: mem.Allocator, words: i64) -> Mail ! core.AudioErr {
+    if words <= 0 || words > 64 { return err(core.AudioErr.InvalidArgs) }
+    let p = mem.alloc_array[i64](alloc, 3 * words)
+    loop i in 0..3 * words { p[i] = 0 }
+    return ok(Mail { buf: p, alloc: alloc, words: words, sync: 1, back: 0, front: 2, plock: 0 })
+}
+
+up fn Mail.free(self: *Mail) {
+    let buf = self.buf
+    if buf != null { mem.free_array[i64](self.alloc, buf, 3 * self.words) }
+    self.buf = null
+}
+
+/// Publish `words` words from `w`, replacing a post the consumer has not taken yet. Never
+/// waits for the consumer.
+up fn Mail.post(self: *Mail, w: *i64) {
+    spin_lock(&self.plock)
+    let base = self.back * self.words
+    loop i in 0..self.words { buf_of(self)[base + i] = w[i] }
+    let old = xchg(&self.sync, self.back | 4)
+    self.back = old & 3
+    spin_unlock(&self.plock)
+}
+
+/// Copy the newest post into `out` and return true, or return false if nothing is new.
+/// One consumer. Never waits for the producer.
+up fn Mail.take(self: *Mail, out: *i64) -> bool {
+    if (load(&self.sync) & 4) == 0 { return false }
+    let old = xchg(&self.sync, self.front)
+    self.front = old & 3
+    let base = self.front * self.words
+    loop i in 0..self.words { out[i] = buf_of(self)[base + i] }
+    return true
+}
+
+/// True if a post is waiting to be taken. Any thread.
+up fn Mail.pending(self: *Mail) -> bool {
+    return (load(&self.sync) & 4) != 0
+}
+
+// ---------------------------------------------------------------------------------
+// Param
+
+up type Param = {
+    mail: Mail,
+    /// The segment being played, with frames counted from its start (`pos`).
+    seg: Tween,
+    pos: i64,
+    /// The value of the last frame produced. Aligned, so another thread may read it.
+    cur: f32,
+    /// 1 while a segment is running, for other threads (`is_idle`).
+    active: i64,
+}
+
+/// A parameter at `initial`, idle. Its mailbox comes from `alloc`; call it from a control thread.
+up fn Param.new(alloc: mem.Allocator, initial: f32) -> Param ! core.AudioErr {
+    let m = try Mail.new(alloc, 3)
+    return ok(Param {
+        mail: m,
+        seg: Tween.new(initial, initial, 0, 0, Easing.Linear),
+        pos: 0,
+        cur: initial,
+        active: 0,
+    })
+}
+
+up fn Param.free(self: *Param) {
+    self.mail.free()
+}
+
+/// CONTROL THREAD. Move to `value` over `frames` frames along `easing`, starting from the
+/// value the parameter has when the audio thread picks this up. 0 frames: the next frame is
+/// `value`. `InvalidArgs` for a NaN or infinite value or negative frames. Never blocks on
+/// the audio thread, never allocates.
+up fn Param.set_target(self: *Param, value: f32, frames: i64, easing: Easing) -> void ! core.AudioErr {
+    if (value - value) != 0.0 { return err(core.AudioErr.InvalidArgs) }
+    if frames < 0 { return err(core.AudioErr.InvalidArgs) }
+    var w: [3]i64 = [f32_to_word(value), frames, easing_id(easing)]
+    self.mail.post(&w[0])
+    return ok()
+}
+
+/// CONTROL THREAD. Jump to `value` on the next frame.
+up fn Param.set_now(self: *Param, value: f32) -> void ! core.AudioErr {
+    return self.set_target(value, 0, Easing.Linear)
+}
+
+/// AUDIO THREAD. Take a pending target, if any. True if one was applied.
+up fn Param.poll(self: *Param) -> bool {
+    var w: [3]i64 = [0, 0, 0]
+    if !self.mail.take(&w[0]) { return false }
+    let v = word_to_f32(w[0])
+    let frames = w[1]
+    let e = easing_of(w[2])
+    self.pos = 0
+    if frames <= 0 {
+        self.cur = v
+        self.seg = Tween.new(v, v, 0, 0, e)
+        let _ = xchg(&self.active, 0)
+    } else {
+        self.seg = Tween.new(self.cur, v, 0, frames, e)
+        let _ = xchg(&self.active, 1)
+    }
+    return true
+}
+
+fn Param.finish(self: *Param) {
+    self.pos = self.seg.duration
+    self.cur = self.seg.end_value
+    let _ = xchg(&self.active, 0)
+}
+
+/// AUDIO THREAD. One frame, without looking at the mailbox.
+up fn Param.step(self: *Param) -> f32 {
+    if self.pos >= self.seg.duration { return self.cur }
+    self.pos += 1
+    if self.pos >= self.seg.duration {
+        self.finish()
+    } else {
+        self.cur = self.seg.value_at(self.pos)
+    }
+    return self.cur
+}
+
+/// AUDIO THREAD. One frame; takes a pending target first.
+up fn Param.next(self: *Param) -> f32 {
+    let _ = self.poll()
+    return self.step()
+}
+
+/// AUDIO THREAD. Fill `out` with one value per frame. A pending target is applied at the
+/// first frame.
+up fn Param.process(self: *Param, out: *f32, frames: i64) {
+    let _ = self.poll()
+    loop i in 0..frames { out[i] = self.step() }
+}
+
+/// AUDIO THREAD. Move `frames` frames ahead without producing them, in O(1); the result is the
+/// value of the last of those frames (the same as `process` would end on).
+up fn Param.advance(self: *Param, frames: i64) -> f32 {
+    let _ = self.poll()
+    if frames <= 0 || self.pos >= self.seg.duration { return self.cur }
+    if frames >= self.seg.duration - self.pos {
+        self.finish()
+        return self.cur
+    }
+    self.pos += frames
+    if self.pos >= self.seg.duration {
+        self.finish()
+    } else {
+        self.cur = self.seg.value_at(self.pos)
+    }
+    return self.cur
+}
+
+/// The value of the last frame produced (or the initial value). Any thread.
+up fn Param.value(self: *Param) -> f32 {
+    return self.cur
+}
+
+/// Where the Param is heading: the end of the running segment. AUDIO THREAD.
+up fn Param.target(self: *Param) -> f32 {
+    return self.seg.end_value
+}
+
+/// True if no segment is running and no target is waiting. Any thread.
+up fn Param.is_idle(self: *Param) -> bool {
+    return load(&self.active) == 0 && !self.mail.pending()
+}
+
+/// AUDIO THREAD: true if no segment is running (a waiting target is not looked at).
+up fn Param.is_flat(self: *Param) -> bool {
+    return self.pos >= self.seg.duration
+}

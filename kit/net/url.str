@@ -1,0 +1,477 @@
+//! Zero-copy RFC 3986 URL and query-string parsing, and percent-encoding and decoding: a
+//! parsed URL's parts are views of the text it was parsed from.
+
+use std.mem
+use std.str as sutil
+test use std.str as s
+test use std.str
+
+up type UrlErr =
+    | InvalidPort
+    | InvalidEscape
+
+up type Url = {
+    scheme: str,
+    host: str,
+    /// The port written in the URL, if one was.
+    port: ?i64,
+    path: str,
+    query: str,
+    fragment: str,
+}
+
+fn find_byte(s: str, start: i64, target: u8) -> ?i64 {
+    var i = start
+    loop i < s.len {
+        if s[i] == target {
+            return i
+        }
+        i += 1
+    }
+    return null
+}
+
+fn hex_val(c: u8) -> ?i64 {
+    if c >= '0' && c <= '9' {
+        return (c - '0') as i64
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a') as i64 + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A') as i64 + 10
+    }
+    return null
+}
+
+fn is_unreserved(c: u8) -> bool {
+    if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+        return true
+    }
+    return c == '-' || c == '_' || c == '.' || c == '~'
+}
+
+/// Whether `s` is a scheme as RFC 3986 writes one: a letter, then letters, digits, `+`,
+/// `-` or `.`. Only then is the `://` after it the end of a scheme (`/a/b://c` has none).
+fn is_scheme(s: str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    loop i in 0..s.len {
+        let c = s[i]
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let other = (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !letter && !(i > 0 && other) {
+            return false
+        }
+    }
+    return true
+}
+
+/// ASCII letters compared without regard to case, as scheme names are.
+fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    loop i in 0..a.len {
+        let x = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+        let y = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] }
+        if x != y {
+            return false
+        }
+    }
+    return true
+}
+
+/// A port: decimal digits only, 0 to 65535.
+fn parse_port(s: str) -> i64 ! UrlErr {
+    if s.len == 0 || s.len > 5 {
+        return err(UrlErr.InvalidPort)
+    }
+    var v: i64 = 0
+    loop i in 0..s.len {
+        if s[i] < '0' || s[i] > '9' {
+            return err(UrlErr.InvalidPort)
+        }
+        v = v * 10 + ((s[i] - '0') as i64)
+    }
+    if v > 65535 {
+        return err(UrlErr.InvalidPort)
+    }
+    return ok(v)
+}
+
+up fn parse(raw: str) -> Url ! UrlErr {
+    var rest = raw
+    var scheme: str = ""
+    var host: str = ""
+    var port: ?i64 = null
+    var path: str = ""
+    var query: str = ""
+    var fragment: str = ""
+
+    // 1. Fragment (#...)
+    let hash_idx = find_byte(rest, 0, '#')
+    if hash_idx != null {
+        fragment = rest[(hash_idx + 1)..rest.len]
+        rest = rest[0..hash_idx]
+    }
+
+    // 2. Query (?...)
+    let q_idx = find_byte(rest, 0, '?')
+    if q_idx != null {
+        query = rest[(q_idx + 1)..rest.len]
+        rest = rest[0..q_idx]
+    }
+
+    // 3. Scheme (scheme://...)
+    let scheme_sep = sutil.index_of(rest, "://")
+    if scheme_sep != null && is_scheme(rest[0..scheme_sep]) {
+        scheme = rest[0..scheme_sep]
+        rest = rest[(scheme_sep + 3)..rest.len]
+
+        // Authority ends at first '/' (if any)
+        let slash = find_byte(rest, 0, '/')
+        var authority = rest
+        if slash != null {
+            authority = rest[0..slash]
+            path = rest[slash..rest.len]
+        } else {
+            path = "/"
+        }
+
+        // User information (`user:password@`) comes before the host and is not part of it.
+        // The last `@`: a password may hold others, escaped or not.
+        var at: ?i64 = null
+        loop i, c in authority {
+            if c == '@' {
+                at = i
+            }
+        }
+        if at != null {
+            authority = authority[(at + 1)..authority.len]
+        }
+        // An IPv6 address is written in brackets (`[::1]`), and its colons are its own: the
+        // port's colon, if any, comes after the `]`.
+        var host_end = authority.len
+        var port_from: ?i64 = null
+        if authority.len > 0 && authority[0] == '[' {
+            let close = find_byte(authority, 0, ']')
+            if close == null {
+                return err(UrlErr.InvalidPort)
+            }
+            host_end = close + 1
+            if host_end < authority.len {
+                if authority[host_end] != ':' {
+                    return err(UrlErr.InvalidPort)
+                }
+                port_from = host_end + 1
+            }
+        } else {
+            let colon = find_byte(authority, 0, ':')
+            if colon != null {
+                host_end = colon
+                port_from = colon + 1
+            }
+        }
+        host = authority[0..host_end]
+        // An empty port (`host:`) is the scheme's default, as RFC 3986 says.
+        if port_from != null && port_from < authority.len {
+            port = try parse_port(authority[port_from..authority.len])
+        }
+    } else {
+        path = rest
+    }
+
+    return ok(Url {
+        scheme: scheme,
+        host: host,
+        port: port,
+        path: path,
+        query: query,
+        fragment: fragment,
+    })
+}
+
+/// The port written, or the scheme's own (80 for `http`, 443 for `https`); null for another
+/// scheme with none written.
+up fn Url.effective_port(u: *Url) -> ?i64 {
+    let written = u.port
+    if written != null {
+        return written
+    }
+    // Scheme names are compared without regard to case (`HTTP://` is `http://`).
+    if eq_ignore_case(u.scheme, "https") {
+        return 443
+    }
+    if eq_ignore_case(u.scheme, "http") {
+        return 80
+    }
+    return null
+}
+
+/// The value of `key` in a query string, as a view of it (`""` for a key with no `=`), or null
+/// when the key is not there. The value is not percent-decoded.
+up fn query_get(query: str, key: str) -> ?str {
+    var i: i64 = 0
+    loop i < query.len {
+        let amp = find_byte(query, i, '&')
+        let pair_end = if amp != null { amp } else { query.len }
+        let pair = query[i..pair_end]
+        let eq = find_byte(pair, 0, '=')
+        if eq != null {
+            let k = pair[0..eq]
+            if sutil.eq(k, key) {
+                return pair[(eq + 1)..pair.len]
+            }
+        } else if sutil.eq(pair, key) {
+            return ""
+        }
+        if amp == null {
+            break
+        }
+        i = amp + 1
+    }
+    return null
+}
+
+up fn percent_decode(s: str, arena: mem.Allocator) -> str ! UrlErr {
+    let buf = mem.alloc_bytes(arena, s.len + 1)
+    var i: i64 = 0
+    var o: i64 = 0
+    loop i < s.len {
+        let c = s[i]
+        if c == '%' {
+            if i + 2 >= s.len {
+                return err(UrlErr.InvalidEscape)
+            }
+            let hi = hex_val(s[i + 1])
+            let lo = hex_val(s[i + 2])
+            if hi == null || lo == null {
+                return err(UrlErr.InvalidEscape)
+            }
+            buf[o] = ((hi << 4) | lo) as u8
+            o += 1
+            i += 3
+        } else if c == '+' {
+            buf[o] = ' '
+            o += 1
+            i += 1
+        } else {
+            buf[o] = c
+            o += 1
+            i += 1
+        }
+    }
+    buf[o] = 0
+    return ok(buf[0..o])
+}
+
+up fn percent_encode(s: str, arena: mem.Allocator) -> str {
+    let hex = "0123456789ABCDEF"
+    let buf = mem.alloc_bytes(arena, s.len * 3 + 1)
+    var i: i64 = 0
+    var o: i64 = 0
+    loop i < s.len {
+        let c = s[i]
+        if is_unreserved(c) {
+            buf[o] = c
+            o += 1
+        } else {
+            buf[o] = '%'
+            buf[o + 1] = hex[((c >> 4) & 0x0f) as i64]
+            buf[o + 2] = hex[(c & 0x0f) as i64]
+            o += 3
+        }
+        i += 1
+    }
+    buf[o] = 0
+    return buf[0..o]
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+// The error `r` ended with, or null when it succeeded.
+test fn error_of[T](r: void ! T) -> ?T {
+    r catch |e| { return e }
+    return null
+}
+
+test fn run_url(arena: *mem.Arena) -> void ! UrlErr {
+    var u = try parse("https://api.strata.dev:8443/v1/search?q=hello%20world+fast&limit=25#top")
+    assert(s.eq(u.scheme, "https"))
+    assert(s.eq(u.host, "api.strata.dev"))
+    let written = u.port
+    assert(written != null && written == 8443)
+    let port = u.effective_port()
+    assert(port != null && port == 8443)
+    assert(s.eq(u.path, "/v1/search"))
+    assert(s.eq(u.fragment, "top"))
+
+    let raw_q = query_get(u.query, "q")
+    let limit_v = query_get(u.query, "limit")
+    let ok_miss_v = query_get(u.query, "missing")
+    assert(raw_q != null && limit_v != null && ok_miss_v == null)
+    assert(s.eq(limit_v, "25"))
+
+    let dec_q = try percent_decode(raw_q, arena)
+    assert(s.eq(dec_q, "hello world fast"))
+
+    let enc = percent_encode("a b/c", arena)
+    assert(s.eq(enc, "a%20b%2Fc"))
+
+    // Default port inference for https
+    var u2 = try parse("https://example.com")
+    let port2 = u2.effective_port()
+    assert(port2 != null && port2 == 443)
+    assert(s.eq(u2.path, "/"))
+
+    out(u.host)
+    out(" ")
+    outln(dec_q)
+    return ok()
+}
+
+test "url rfc3986 and query parser" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    assert(error_of(run_url(&arena)) == null)
+    assert(same_text(printed(), "api.strata.dev hello world fast\n"))
+}
+
+test fn run_url_9(arena: *mem.Arena) -> void ! UrlErr {
+    var u = try parse("https://api.strata.dev:8443/v1/search?q=hello%20world+fast&limit=25#top")
+    assert(s.eq(u.scheme, "https"))
+    assert(s.eq(u.host, "api.strata.dev"))
+    let written = u.port
+    assert(written != null && written == 8443)
+    let port = u.effective_port()
+    assert(port != null && port == 8443)
+    assert(s.eq(u.path, "/v1/search"))
+    assert(s.eq(u.fragment, "top"))
+
+    let raw_q = query_get(u.query, "q")
+    let limit_v = query_get(u.query, "limit")
+    let ok_miss_v = query_get(u.query, "missing")
+    assert(raw_q != null && limit_v != null && ok_miss_v == null)
+    assert(s.eq(limit_v, "25"))
+
+    let dec_q = try percent_decode(raw_q, arena)
+    assert(s.eq(dec_q, "hello world fast"))
+
+    let enc = percent_encode("a b/c", arena)
+    assert(s.eq(enc, "a%20b%2Fc"))
+
+    // Default port inference for https
+    var u2 = try parse("https://example.com")
+    let port2 = u2.effective_port()
+    assert(port2 != null && port2 == 443)
+    assert(s.eq(u2.path, "/"))
+
+    out(u.host)
+    out(" ")
+    outln(dec_q)
+    return ok()
+}
+
+test "url rfc3986 and query parser" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    assert(error_of(run_url_9(&arena)) == null)
+    assert(same_text(printed(), "api.strata.dev hello world fast\n"))
+}
+
+test fn show(raw: str, expect: str) {
+    out(raw)
+    out("\n    -> ")
+    var u = parse(raw) catch |e| {
+        out(if e == UrlErr.InvalidPort { "error InvalidPort" } else { "error InvalidEscape" })
+        out("\n    expected ")
+        outln(expect)
+        return
+    }
+    out("scheme='")
+    out(u.scheme)
+    out("' host='")
+    out(u.host)
+    out("' port=")
+    let written = u.port
+    out_i64(if written != null { written } else { -1 })
+    out(" path='")
+    out(u.path)
+    out("' effective_port=")
+    let port = u.effective_port()
+    out_i64(if port != null { port } else { -1 })
+    out("\n    expected ")
+    outln(expect)
+}
+
+test "bug117 url parser" {
+    show("http://[::1]:8080/x", "host='[::1]' port=8080 path='/x'        (urllib: hostname ::1, port 8080)")
+    show("http://[2001:db8::1]/", "host='[2001:db8::1]' port=-1")
+    show("http://user:pw@example.com/", "host='example.com' port=-1                (urllib: hostname example.com)")
+    show("http://user@example.com:8080/", "host='example.com' port=8080")
+    show("http://example.com:/", "host='example.com' port=-1 (RFC 3986: port = *DIGIT, may be empty)")
+    show("HTTP://example.com/", "effective_port=80 (schemes are case-insensitive)")
+    show("/a/b://c", "scheme='' host='' path='/a/b://c'  (a relative reference; '/a/b' is not a scheme)")
+    show("http://example.com/ok?next=http://x/y", "host='example.com' path='/ok' (this one is right)")
+    let shown = printed()
+    assert(str.contains(shown, "host='[::1]' port=8080 path='/x'"))
+    assert(str.contains(shown, "host='example.com' port=-1 path='/' effective_port=80"))
+    assert(str.contains(shown, "host='example.com' port=8080"))
+    assert(str.contains(shown, "scheme='HTTP' host='example.com' port=-1 path='/' effective_port=80"))
+    assert(str.contains(shown, "scheme='' host='' port=-1 path='/a/b://c'"))
+}

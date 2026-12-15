@@ -1,0 +1,343 @@
+//! Dijkstra's shortest paths on a directed graph with non-negative `i64` weights: adjacency
+//! lists in two flat vectors and a binary heap of open vertices.
+
+use std.vec
+use std.heap
+use std.mem
+test use std.str
+test use std.testing
+
+up type DijkstraErr =
+    | InvalidVertex
+    | NegativeWeight
+    | Unreachable
+
+type WEdge = {
+    to: i64,
+    weight: i64,
+    next: i64,
+}
+
+type HeapEntry = {
+    node: i64,
+    dist: i64,
+}
+
+up type WeightedGraph = {
+    head: vec.Vec[i64],
+    edges: vec.Vec[WEdge],
+    num_verts: i64,
+}
+
+up type PathResult = {
+    dist: i64,
+    path: vec.Vec[i64],
+}
+
+fn entry_less(a: HeapEntry, b: HeapEntry) -> bool {
+    return a.dist < b.dist
+}
+
+up fn WeightedGraph.new(alloc: mem.Allocator, num_verts: i64) -> WeightedGraph {
+    // Each vertex's first edge in `edges`, -1 for none; edges chain on through `next`.
+    var head = vec.Vec.new[i64](alloc)
+    head.reserve(num_verts)
+    loop i in 0..num_verts { head.push(-1) }
+    return WeightedGraph {
+        head: head,
+        edges: vec.Vec.new[WEdge](alloc),
+        num_verts: num_verts,
+    }
+}
+
+up fn WeightedGraph.free(self: *WeightedGraph) {
+    self.head.free()
+    self.edges.free()
+    self.num_verts = 0
+}
+
+up fn WeightedGraph.add_edge(self: *WeightedGraph, from: i64, to: i64, weight: i64) -> i64 ! DijkstraErr {
+    if from < 0 || from >= self.num_verts || to < 0 || to >= self.num_verts {
+        return err(DijkstraErr.InvalidVertex)
+    }
+    if weight < 0 {
+        return err(DijkstraErr.NegativeWeight)
+    }
+    let idx = self.edges.len
+    let prev = self.head.ptr[from]
+    self.edges.push(WEdge {
+        to: to,
+        weight: weight,
+        next: prev,
+    })
+    self.head.ptr[from] = idx
+    return ok(idx)
+}
+
+up fn PathResult.free(self: *PathResult) {
+    self.path.free()
+}
+
+/// Compute the shortest directed path from `src` to `dst` using Dijkstra's algorithm. The path,
+/// and the search's working memory while it runs, come from `alloc`; the caller frees the result.
+up fn WeightedGraph.shortest_path(self: *WeightedGraph, src: i64, dst: i64, alloc: mem.Allocator) -> PathResult ! DijkstraErr {
+    if src < 0 || src >= self.num_verts || dst < 0 || dst >= self.num_verts {
+        return err(DijkstraErr.InvalidVertex)
+    }
+    if src == dst {
+        var p = vec.Vec.new[i64](alloc)
+        p.push(src)
+        return ok(PathResult { dist: 0, path: p })
+    }
+
+    // Whether a vertex has been reached is kept on its own, not as a "too far" distance: any
+    // i64 distance is a real one, since edge weights may be as large as an i64 holds.
+    let n = self.num_verts
+    let dist = mem.alloc_array[i64](alloc, n)
+    defer mem.free_array[i64](alloc, dist, n)
+    let parent = mem.alloc_array[i64](alloc, n)
+    defer mem.free_array[i64](alloc, parent, n)
+    // Two flags a vertex: reached, and settled (its distance final).
+    let settled = mem.alloc_array[u8](alloc, n)
+    defer mem.free_array[u8](alloc, settled, n)
+    let reached = mem.alloc_array[u8](alloc, n)
+    defer mem.free_array[u8](alloc, reached, n)
+    mem.zero_bytes(settled, n)
+    mem.zero_bytes(reached, n)
+    reached[src] = 1
+
+    var pq = heap.Heap.new[HeapEntry](alloc, entry_less)
+    defer pq.free()
+
+    dist[src] = 0
+    pq.push(HeapEntry { node: src, dist: 0 })
+
+    loop !pq.is_empty() {
+        let cur = pq.pop()
+        if cur == null {
+            break
+        }
+        let u = cur.node
+        if settled[u] != 0 {
+            continue
+        }
+        settled[u] = 1
+        if u == dst {
+            break
+        }
+
+        var eidx = self.head.ptr[u]
+        loop eidx != -1 {
+            let e = self.edges.ptr[eidx]
+            let v = e.to
+            // A path whose length would not fit an i64 is not followed: it cannot be told
+            // apart from a shorter one once wrapped round.
+            let fits = e.weight <= 0x7fffffffffffffff - cur.dist
+            if fits && settled[v] == 0 {
+                let nd = cur.dist + e.weight
+                if reached[v] == 0 || nd < dist[v] {
+                    reached[v] = 1
+                    dist[v] = nd
+                    parent[v] = u
+                    pq.push(HeapEntry { node: v, dist: nd })
+                }
+            }
+            eidx = e.next
+        }
+    }
+
+    if reached[dst] == 0 {
+        return err(DijkstraErr.Unreachable)
+    }
+
+    // Back from `dst`: every vertex reached has the one it was reached from, down to `src`.
+    var path = vec.Vec.new[i64](alloc)
+    var cur_v = dst
+    loop {
+        path.push(cur_v)
+        if cur_v == src { break }
+        cur_v = parent[cur_v]
+    }
+
+    var lo: i64 = 0
+    var hi: i64 = path.len - 1
+    loop lo < hi {
+        let tmp = path.ptr[lo]
+        path.ptr[lo] = path.ptr[hi]
+        path.ptr[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+
+    return ok(PathResult { dist: dist[dst], path: path })
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "dijkstra" {
+    // 6-vertex directed weighted graph (vertex 5 is isolated/unreachable):
+    //   0 -> 1 (7), 0 -> 2 (9), 0 -> 5 (skipped)
+    //   1 -> 2 (10), 1 -> 3 (15)
+    //   2 -> 3 (11), 2 -> 4 (2)
+    //   4 -> 3 (6)
+    // Optimal 0 -> 3: 0 -> 2 (9) -> 4 (11) -> 3 (17)!
+    var g = WeightedGraph.new(&testing.alloc, 6)
+    defer g.free()
+
+    _ = g.add_edge(0, 1, 7)
+    _ = g.add_edge(0, 2, 9)
+    _ = g.add_edge(1, 2, 10)
+    _ = g.add_edge(1, 3, 15)
+    _ = g.add_edge(2, 3, 11)
+    _ = g.add_edge(2, 4, 2)
+    _ = g.add_edge(4, 3, 6)
+
+    var res = g.shortest_path(0, 3, &testing.alloc) catch { assert(false)
+    return }
+    defer res.free()
+    assert(res.dist == 17 && res.path.len == 4)
+    let p = res.path.slice()
+    assert(p[0] == 0 && p[1] == 2 && p[2] == 4 && p[3] == 3)
+
+    // Trivial src == dst
+    var same = g.shortest_path(2, 2, &testing.alloc) catch { assert(false)
+    return }
+    defer same.free()
+    assert(same.dist == 0 && same.path.len == 1 && same.path.ptr[0] == 2)
+
+    // Unreachable vertex 5
+    var unreach_ok = false
+    let _ = g.shortest_path(0, 5, &testing.alloc) catch |e| {
+        if e == DijkstraErr.Unreachable { unreach_ok = true }
+        PathResult { dist: 0, path: vec.Vec.new[i64](&testing.alloc) }
+    }
+    assert(unreach_ok)
+
+    // Negative weight rejected
+    var neg_ok = false
+    let _ = g.add_edge(0, 1, -3) catch |e| {
+        if e == DijkstraErr.NegativeWeight { neg_ok = true }
+        0
+    }
+    assert(neg_ok)
+
+    // Out-of-bounds vertex rejected
+    var oob_ok = false
+    let _ = g.add_edge(0, 99, 1) catch |e| {
+        if e == DijkstraErr.InvalidVertex { oob_ok = true }
+        0
+    }
+    assert(oob_ok)
+}
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test fn query(g: *WeightedGraph, src: i64, dst: i64) {
+    out("shortest_path(")
+    out_i64(src)
+    out(", ")
+    out_i64(dst)
+    out(") -> ")
+    var r = g.shortest_path(src, dst, &testing.alloc) catch |e| {
+        outln(if e == DijkstraErr.Unreachable { "Unreachable" } else { "other error" })
+        return
+    }
+    out("dist = ")
+    outln_i64(r.dist)
+    r.free()
+}
+
+test fn occurrences_dijkstra(h: str, n: str) -> i64 {
+    var count: i64 = 0
+    var i: i64 = 0
+    loop {
+        if i + n.len > h.len { break }
+        if str.eq(h[i..i + n.len], n) {
+            count += 1
+            i += n.len
+        } else {
+            i += 1
+        }
+    }
+    return count
+}
+
+test "bug119 dijkstra long paths" {
+    // 1. One edge 0 -> 1 of weight 2^60: the vertex is reported unreachable.
+    var g = WeightedGraph.new(&testing.alloc, 2)
+    let _ = g.add_edge(0, 1, 1152921504606846976) catch { assert(false)
+    return }
+    query(&g, 0, 1)
+    outln("    expected: dist = 1152921504606846976")
+    g.free()
+
+    // 2. 0 -> 1 (2^59) -> 2 (2^59): each edge is below 2^60, the sum is exactly 2^60.
+    var g2 = WeightedGraph.new(&testing.alloc, 3)
+    let _ = g2.add_edge(0, 1, 576460752303423488) catch { assert(false)
+    return }
+    let _ = g2.add_edge(1, 2, 576460752303423488) catch { assert(false)
+    return }
+    query(&g2, 0, 2)
+    outln("    expected: dist = 1152921504606846976")
+    g2.free()
+
+    // 3. 0 -> 1 (1), 1 -> 2 (i64 max): the sum wraps, a negative distance is returned
+    //    (release) or the program traps (--debug). 0 -> 2 (5) is the real shortest path.
+    var g3 = WeightedGraph.new(&testing.alloc, 3)
+    let _ = g3.add_edge(0, 2, 5) catch { assert(false)
+    return }
+    let _ = g3.add_edge(0, 1, 1) catch { assert(false)
+    return }
+    let _ = g3.add_edge(1, 2, 9223372036854775807) catch { assert(false)
+    return }
+    query(&g3, 0, 2)
+    outln("    expected: dist = 5")
+    g3.free()
+    let shown = printed()
+    assert(occurrences_dijkstra(shown, "->") == 3)
+    assert(str.contains(shown, "shortest_path(0, 1) -> dist = 1152921504606846976\n"))
+    assert(str.contains(shown, "shortest_path(0, 2) -> dist = 1152921504606846976\n"))
+    assert(str.contains(shown, "shortest_path(0, 2) -> dist = 5\n"))
+}

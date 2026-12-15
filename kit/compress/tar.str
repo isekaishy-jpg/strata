@@ -1,0 +1,351 @@
+//! POSIX.1-1988 USTAR `.tar` archives: a builder, and a zero-copy parser whose entries'
+//! data are views of the archive.
+
+use std.mem
+use std.vec
+use std.bin
+use std.str as s
+use std.str
+test use std.testing
+
+up type TarErr =
+    | Truncated
+    | BadChecksum
+    | InvalidHeader
+
+up type TarEntry = {
+    name: str,
+    size: i64,
+    is_dir: bool,
+    data: []u8,
+}
+
+up type TarArchive = {
+    entries: []TarEntry,
+}
+
+up type TarBuilder = {
+    w: bin.Writer,
+}
+
+/// An empty archive, built in memory from `alloc`.
+up fn TarBuilder.new(alloc: mem.Allocator) -> TarBuilder {
+    return TarBuilder { w: bin.Writer.new(alloc, 2048) }
+}
+
+up fn TarBuilder.free(b: *TarBuilder) {
+    b.w.free()
+}
+
+fn write_octal(hdr: *u8, offset: i64, width: i64, val: u64) {
+    // Writes `width - 1` octal digits followed by NUL
+    var v = val
+    var i = width - 2
+    loop i >= 0 {
+        hdr[offset + i] = 48 + ((v & 7) as u8)
+        v >>= 3
+        i -= 1
+    }
+    hdr[offset + width - 1] = 0
+}
+
+fn parse_octal(ptr: *u8, len: i64) -> i64 {
+    var i: i64 = 0
+    loop i < len && (ptr[i] == ' ' || ptr[i] == 0) {
+        i += 1
+    }
+    var acc: i64 = 0
+    loop i < len && ptr[i] >= '0' && ptr[i] <= '7' {
+        acc = (acc << 3) + ((ptr[i] - '0') as i64)
+        i += 1
+    }
+    return acc
+}
+
+fn is_zero_block(ptr: *u8) -> bool {
+    var i: i64 = 0
+    loop i < 512 {
+        if ptr[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn header_checksum(ptr: *u8) -> i64 {
+    var sum: i64 = 0
+    var i: i64 = 0
+    loop i < 512 {
+        if i >= 148 && i < 156 {
+            sum += 32 // space
+        } else {
+            sum += ptr[i] as i64
+        }
+        i += 1
+    }
+    return sum
+}
+
+/// One 512-byte header: `name` (at most 100 bytes) in the name field, `prefix` (at most 155)
+/// in the USTAR prefix field, then the size and the entry's type.
+fn write_header(b: *TarBuilder, name: str, prefix: str, size: u64, typeflag: u8) {
+    var block: [512]u8 = [0; 512]
+    let hdr = &block[0]
+
+    // 0..100: file name, NUL-terminated unless it takes all 100 bytes
+    var i: i64 = 0
+    loop i < name.len {
+        hdr[i] = name[i]
+        i += 1
+    }
+
+    // 100..108: mode (0644), 108..116: uid, 116..124: gid, 124..136: size, 136..148: mtime
+    write_octal(hdr, 100, 8, 420)
+    write_octal(hdr, 108, 8, 0)
+    write_octal(hdr, 116, 8, 0)
+    write_octal(hdr, 124, 12, size)
+    write_octal(hdr, 136, 12, 0)
+
+    // 156: typeflag
+    hdr[156] = typeflag
+
+    // 257..263: USTAR magic "ustar\0", 263..265: version "00"
+    let magic = "ustar"
+    i = 0
+    loop i < 5 {
+        hdr[257 + i] = magic[i]
+        i += 1
+    }
+    hdr[262] = 0
+    hdr[263] = '0'
+    hdr[264] = '0'
+
+    // 345..500: prefix, joined to the name with a `/` when read
+    i = 0
+    loop i < prefix.len {
+        hdr[345 + i] = prefix[i]
+        i += 1
+    }
+
+    // 148..156: checksum (6 octal digits + NUL + space)
+    let cksum = header_checksum(hdr)
+    write_octal(hdr, 148, 7, cksum as u64)
+    hdr[155] = ' '
+
+    b.w.write_bytes(hdr[0..512])
+}
+
+/// `bytes` and the zeros that fill out its last 512-byte block.
+fn write_padded(b: *TarBuilder, bytes: []u8) {
+    b.w.write_bytes(bytes)
+    let rem = bytes.len & 511
+    if rem != 0 {
+        b.w.write_zeros(512 - rem)
+    }
+}
+
+/// Where to split `name` into a USTAR prefix and name: the `/` with at most 155 bytes
+/// before it and 1 to 100 after it, as far right as possible; null if there is none.
+fn ustar_split(name: str) -> ?i64 {
+    var i = name.len - 1
+    loop i >= 0 {
+        if name[i] == '/' && i <= 155 && name.len - i - 1 <= 100 && name.len - i - 1 > 0 {
+            return i
+        }
+        i -= 1
+    }
+    return null
+}
+
+/// Add a file. A name of up to 100 bytes goes in the header's name field. A longer one is
+/// split at a `/` into the USTAR prefix and name, and one that cannot be split is written
+/// first as a GNU long-name entry, which tar readers (GNU tar, Python's tarfile, `parse`
+/// below) take as the next entry's name. No name is cut short.
+up fn TarBuilder.add_file(b: *TarBuilder, name: str, data: []u8) {
+    if name.len <= 100 {
+        write_header(b, name, "", data.len as u64, '0')
+    } else {
+        let split = ustar_split(name)
+        if split != null {
+            write_header(b, name[(split + 1)..name.len], name[0..split], data.len as u64, '0')
+        } else {
+            // The long name, NUL-terminated, is the data of a `././@LongLink` entry of type L.
+            write_header(b, "././@LongLink", "", (name.len + 1) as u64, 'L')
+            b.w.write_bytes(name.ptr[0..name.len])
+            b.w.write_zeros(1)
+            let rem = (name.len + 1) & 511
+            if rem != 0 {
+                b.w.write_zeros(512 - rem)
+            }
+            write_header(b, name[0..100], "", data.len as u64, '0')
+        }
+    }
+    write_padded(b, data)
+}
+
+up fn TarBuilder.add_str(b: *TarBuilder, name: str, content: str) {
+    b.add_file(name, content.ptr[0..content.len])
+}
+
+/// End the archive and give its bytes, a view of the builder's memory.
+up fn TarBuilder.finish(b: *TarBuilder) -> []u8 {
+    // Two 512-byte zero blocks mark end-of-archive
+    b.w.write_zeros(1024)
+    return b.w.bytes()
+}
+
+/// The entries of an archive: their list and any long names joined from a USTAR prefix are
+/// in memory from `arena`, and their data are views of `archive_bytes`.
+up fn parse(archive_bytes: []u8, arena: mem.Allocator) -> TarArchive ! TarErr {
+    // The entries as they are found, scratch from `arena`; they are copied into a block of
+    // their own size at the end.
+    var list = vec.Vec.new[TarEntry](arena)
+    defer list.free()
+
+    var off: i64 = 0
+    let total = archive_bytes.len
+    // The name a GNU long-name entry (type L) gave the entry after it.
+    var long_name: ?str = null
+
+    loop off + 512 <= total {
+        let hdr = (archive_bytes.ptr as i64 + off) as *u8
+        if is_zero_block(hdr) {
+            break
+        }
+
+        let stored_sum = parse_octal((hdr as i64 + 148) as *u8, 8)
+        let calc_sum = header_checksum(hdr)
+        if stored_sum != calc_sum {
+            return err(TarErr.BadChecksum)
+        }
+
+        // Extract NUL-terminated name in 0..100
+        var name_len: i64 = 0
+        loop name_len < 100 && hdr[name_len] != 0 {
+            name_len += 1
+        }
+        var name: str = hdr[0..name_len]
+        let size = parse_octal((hdr as i64 + 124) as *u8, 12)
+        let is_dir = hdr[156] == '5'
+
+        let data_off = off + 512
+        if size < 0 || size > total - data_off {
+            return err(TarErr.Truncated)
+        }
+        let payload = archive_bytes.ptr[data_off..(data_off + size)]
+        let blocks = (size + 511) / 512
+
+        // A GNU long-name entry: its data is the next entry's name, NUL-terminated.
+        if hdr[156] == 'L' {
+            var n = payload.len
+            loop n > 0 && payload[n - 1] == 0 {
+                n -= 1
+            }
+            long_name = payload[0..n]
+            off = data_off + blocks * 512
+            continue
+        }
+        let given = long_name
+        if given != null {
+            name = given
+            long_name = null
+        } else {
+            // A USTAR header ("ustar" at 257) may keep the start of a long path in its prefix
+            // field (345..500), to be joined to the name with a `/`.
+            let ustar = hdr[257] == 'u' && hdr[258] == 's' && hdr[259] == 't' && hdr[260] == 'a' && hdr[261] == 'r'
+            if ustar && hdr[345] != 0 {
+                var prefix_len: i64 = 0
+                loop prefix_len < 155 && hdr[345 + prefix_len] != 0 {
+                    prefix_len += 1
+                }
+                let joined_len = prefix_len + 1 + name_len
+                let joined = mem.try_alloc_bytes(arena, joined_len + 1)
+                if joined == null {
+                    return err(TarErr.Truncated)
+                }
+                mem.copy_bytes(joined, (hdr as i64 + 345) as *u8, prefix_len)
+                joined[prefix_len] = '/'
+                mem.copy_bytes(&joined[prefix_len + 1], hdr, name_len)
+                joined[joined_len] = 0
+                name = joined[0..joined_len]
+            }
+        }
+        list.push(TarEntry {
+            name: name,
+            size: size,
+            is_dir: is_dir,
+            data: payload,
+        })
+
+        off = data_off + blocks * 512
+    }
+
+    if list.len == 0 {
+        return ok(TarArchive { entries: (alignof(TarEntry) as *TarEntry)[0..0] })
+    }
+    let raw = mem.alloc_bytes(arena, list.len * sizeof(TarEntry)) as *TarEntry
+    loop i, e in list.slice() { raw[i] = e }
+    return ok(TarArchive { entries: raw[0..list.len] })
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn run_tar(arena: *mem.Arena) -> i64 ! TarErr {
+    var b = TarBuilder.new(&testing.alloc)
+    defer b.free()
+
+    b.add_str("hello.txt", "Hello USTAR from Strata!")
+    b.add_str("src/main.str", "up fn main() -> i64 { return 0 }\n")
+
+    let raw_tar = b.finish()
+    // 2 files * (512 hdr + 512 data) + 1024 EOF = 3072 bytes
+    assert(raw_tar.len == 3072)
+
+    let arc = try parse(raw_tar, arena)
+    assert(arc.entries.len == 2)
+    assert(s.eq(arc.entries[0].name, "hello.txt"))
+    assert(s.eq(arc.entries[0].data.ptr[0..arc.entries[0].size], "Hello USTAR from Strata!"))
+    assert(s.eq(arc.entries[1].name, "src/main.str"))
+    assert(arc.entries[1].size == 33)
+
+    // Corrupt a header byte and verify BadChecksum detection
+    raw_tar[5] = 'X'
+    let _ = parse(raw_tar, arena) catch {
+        return ok(0)
+    }
+    return ok(1)
+}
+
+test "tar ustar pack and unpack" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let result = run_tar(&arena) catch { 1 }
+    assert(result == 0)
+}
+
+test "bug131 tar long names both ways" {
+    var arena = mem.Arena.pages(1 << 20)
+    defer arena.destroy()
+    var b = TarBuilder.new(&testing.alloc)
+    defer b.free()
+    // 150 bytes with a `/` to split at; 160 bytes with none, which needs a long-name entry.
+    let split_name = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.txt"
+    let long_name = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn.txt"
+    b.add_file("short.txt", "one".ptr[0..3])
+    b.add_file(split_name, "two".ptr[0..3])
+    b.add_file(long_name, "three".ptr[0..5])
+    let bytes = b.finish()
+    let a = parse(bytes, &arena) catch { assert(false)
+    return }
+    assert(a.entries.len == 3)
+    assert(str.eq(a.entries[0].name, "short.txt"))
+    assert(str.eq(a.entries[1].name, split_name))
+    assert(str.eq(a.entries[2].name, long_name))
+    assert(a.entries.len == 3)
+    assert(a.entries[0].name.len == 9 && a.entries[0].size == 3)
+    assert(a.entries[1].name.len == 153 && a.entries[1].size == 3)
+    assert(a.entries[2].name.len == 160 && a.entries[2].size == 5)
+}

@@ -1,0 +1,170 @@
+//! Stage 11 Performance Benchmark Suite (Real CountingAlloc + Real Realized Rows).
+//!
+//! Explicitly separates range-only math from realized pooled rows (`RealizedList`) and reports
+//! real allocator counts/bytes (zero fabricated constants).
+use kit.text.atlas
+use kit.text.label
+use kit.ui.controls_rt as crt
+use kit.ui.draw
+use kit.ui.layout as lo
+use kit.ui.runtime
+use kit.ui.template
+use kit.ui.virtual as virt
+use kit.ui.widgets
+use std.fmt
+use std.mem
+use std.time
+
+type CountingAlloc = {
+    backing: mem.Allocator,
+    allocs: i64 = 0,
+    frees: i64 = 0,
+    alloc_bytes: i64 = 0,
+    live_bytes: i64 = 0,
+}
+
+fn CountingAlloc.alloc(self: *CountingAlloc, size: u64, align: u64) -> ?*u8 {
+    let p = self.backing.alloc(size, align)
+    if p != null {
+        self.allocs += 1
+        self.alloc_bytes += size as i64
+        self.live_bytes += size as i64
+    }
+    return p
+}
+
+fn CountingAlloc.resize(self: *CountingAlloc, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    let ok_r = self.backing.resize(ptr, old_size, new_size, align)
+    if ok_r {
+        let delta = (new_size as i64) - (old_size as i64)
+        self.live_bytes += delta
+        if delta > 0 { self.alloc_bytes += delta }
+    }
+    return ok_r
+}
+
+fn CountingAlloc.free(self: *CountingAlloc, ptr: *u8, size: u64, align: u64) {
+    self.frees += 1
+    self.live_bytes -= size as i64
+    self.backing.free(ptr, size, align)
+}
+
+type BenchCat = { count: i64 }
+
+fn fetch_bench(raw: ?*u8, idx: i64, out: *virt.RowData) -> bool {
+    if raw == null { return false }
+    let c = raw as *BenchCat
+    if idx < 0 || idx >= c.count { return false }
+    out.key = (idx + 1) as u64
+    out.text = if (idx % 2) == 0 { "Coolant Cell" } else { "Relay Fuse" }
+    return true
+}
+
+fn drain_atlas(pages: *atlas.Atlas) -> i64 {
+    var bytes: i64 = 0
+    loop i in 0..pages.count as i64 {
+        var u = atlas.Upload {}
+        if pages.pending(i as i32, &u) {
+            bytes += (u.bounds.right - u.bounds.left) as i64 * (u.bounds.bottom - u.bounds.top) as i64
+            _ = pages.ack(u)
+        }
+    }
+    return bytes
+}
+
+up fn main() -> i64 {
+    let heap = &mem.heap
+    var lctx = label.Context.new(heap)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(heap)
+    defer pages.free()
+    assert(pages.init(512, 512, 2))
+
+    fmt.println("=== Game UI 3 Real Performance Benchmarks (Release) ===")
+
+    // 1. 1,000 unchanged HUD frames through full Session runtime
+    var hud_ca = CountingAlloc { backing: heap }
+    let hud_alloc: mem.Allocator = &hud_ca
+    let xml = "<Panel class=\"c\"><Label text=\"{obj}\"/><Progress class=\"bar\" value=\"{p}\"/></Panel>"
+    let css = ".c { display: flex; flex-direction: column; width: 300px; padding: 12px; gap: 6px; background: #161e2a; } .bar { width: 240px; height: 8px; color: #56d4ff; }"
+    var data = template.DataStore.new(heap)
+    defer data.free()
+    data.set_str("obj", "Maintain Bay 04 coolant pressure")
+    data.set_num("p", 0.65)
+    var sess = runtime.Session.new(hud_alloc, 1)
+    defer sess.free()
+    sess.load(xml, css, template.HostResolver {}, &data) catch { return 1 }
+    sess.set_viewport(1280, 720, 1.25, lo.edges_all(16.0))
+    var dl = draw.DrawList.new(hud_alloc)
+    defer dl.free()
+
+    // Warm-up
+    assert(sess.prepare_layout(&lctx))
+    assert(pages.begin_frame())
+    assert(dl.begin(1280, 720, 1.25))
+    sess.paint(&lctx, &pages, &dl)
+    _ = drain_atlas(&pages)
+    pages.end_frame()
+
+    let a0 = hud_ca.allocs; let b0 = hud_ca.alloc_bytes
+    let m0 = sess.screen.tree.measure_calls; let ar0 = sess.screen.tree.arrange_calls
+    let sh0 = sess.labels.ptr[0].shape_count
+    var dirty_1k: i64 = 0
+    let t0 = time.now_ticks()
+    loop _ in 0..1000 {
+        assert(sess.prepare_layout(&lctx))
+        assert(pages.begin_frame())
+        assert(dl.begin(1280, 720, 1.25))
+        sess.paint(&lctx, &pages, &dl)
+        dirty_1k += drain_atlas(&pages)
+        pages.end_frame()
+    }
+    let hud_us = time.elapsed_us(t0, time.now_ticks())
+    fmt.println("[1] 1,000 stable HUD frames (full Session): {} us | allocs={} ({} B) | meas={} arr={} | shapes={} | dirty_B={} | cmds={} quads={}",
+        hud_us, hud_ca.allocs - a0, hud_ca.alloc_bytes - b0,
+        sess.screen.tree.measure_calls - m0, sess.screen.tree.arrange_calls - ar0,
+        sess.labels.ptr[0].shape_count - sh0, dirty_1k, dl.commands().len, dl.text_quads.len)
+
+    // 2. Range-only microbenchmark vs REAL realized 100,000-row list (500 scrolls + jump to end & back)
+    var vl_only = widgets.VirtualList { item_count: 100000, row_height: 28.0, viewport_h: 300.0, overscan: 2 }
+    let tr0 = time.now_ticks()
+    loop _ in 0..500 { vl_only.scroll_by(80.0); _ = vl_only.visible_range() }
+    let range_us = time.elapsed_us(tr0, time.now_ticks())
+
+    var v_ca = CountingAlloc { backing: heap }
+    let v_alloc: mem.Allocator = &v_ca
+    var rl = virt.RealizedList.new(v_alloc, 28.0, 2)
+    defer rl.free()
+    var vdl = draw.DrawList.new(v_alloc)
+    defer vdl.free()
+    let th = crt.Theme {}
+    var cat = BenchCat { count: 100000 }
+    let prov = virt.RowProvider { ctx: &cat as *u8, count: 100000, fetch: fetch_bench }
+    let vp = draw.px_rect(0, 0, 360, 300)
+
+    // Warm-up realized list
+    assert(pages.begin_frame())
+    assert(vdl.begin(400, 320, 1.0))
+    rl.sync_and_paint(prov, &lctx, &pages, &vdl, null, vp, &th)
+    _ = drain_atlas(&pages)
+    pages.end_frame()
+
+    let va0 = v_ca.allocs
+    var total_painted: i64 = 0
+    let tv0 = time.now_ticks()
+    loop s_i in 0..500 {
+        if s_i == 250 { rl.vlist.scroll_into_view(99900) } else if s_i == 251 { rl.vlist.scroll_into_view(0) } else { rl.vlist.scroll_by(40.0) }
+        assert(pages.begin_frame())
+        assert(vdl.begin(400, 320, 1.0))
+        rl.sync_and_paint(prov, &lctx, &pages, &vdl, null, vp, &th)
+        _ = drain_atlas(&pages)
+        pages.end_frame()
+        total_painted += rl.rows_painted_frame
+    }
+    let real_us = time.elapsed_us(tv0, time.now_ticks())
+    fmt.println("[2] 100k rows (500 scrolls + end jump): range_only={} us | REAL realized={} us | max_live_slots={} | painted={} | recycles={} | steady_allocs={}",
+        range_us, real_us, rl.live_slots(), total_painted, rl.recycles_total, v_ca.allocs - va0)
+
+    return 0
+}

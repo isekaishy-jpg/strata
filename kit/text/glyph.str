@@ -1,0 +1,248 @@
+//! Grayscale glyph masks for CPU drawing. Coordinates are physical pixels.
+use kit.pixelbuffer.buffer
+use std.mem
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.windows.Win32.Foundation as fnd
+
+/// Top-down A8 coverage. The first pixel is at (pen_x + left, baseline - top).
+up type Mask = {
+    data: ?*u8 = null, width: i32 = 0, height: i32 = 0, stride: i32 = 0,
+    left: i32 = 0, top: i32 = 0, advance_x: i32 = 0, advance_y: i32 = 0,
+}
+
+// `data` of a `Mask` whose `data` is set: using one without is a bug.
+up fn Mask.data_of(owner: *Mask) -> *u8 {
+    let p = owner.data
+    if p == null {
+        panic("a Mask used without its data")
+    }
+    return p
+}
+
+up type Placement = { index: i32, x: i32, baseline: i32 }
+
+fn channel(dst: u32, src: u32, alpha: u32) -> u32 {
+    return ((src & 255) * alpha + (dst & 255) * (255 - alpha) + 127) / 255
+}
+
+/// Blend one RGB pixel using the same rounding for glyph coverage and solid paint.
+up fn blend(dst: u32, src: u32, alpha: u8) -> u32 {
+    let a = alpha as u32
+    return (channel(dst >> 16, src >> 16, a) << 16) |
+        (channel(dst >> 8, src >> 8, a) << 8) | channel(dst, src, a)
+}
+
+/// Paint into opaque RGB pixels. Right and bottom are exclusive, including for negative bearings.
+up fn Mask.draw(self: *Mask, pixels: buffer.Pixels, x: i32, baseline: i32, rgb: u32, opacity: u8, clip: fnd.RECT) -> bool {
+    if !pixels.valid() || self.width < 0 || self.height < 0 || self.stride < self.width { return false }
+    if self.width == 0 || self.height == 0 || opacity == 0 { return true }
+    if self.data == null { return false }
+    let ox = x as i64 + self.left as i64
+    let oy = baseline as i64 - self.top as i64
+    var left = if clip.left > 0 { clip.left as i64 } else { 0 as i64 }
+    var top = if clip.top > 0 { clip.top as i64 } else { 0 as i64 }
+    var right = if clip.right < pixels.width { clip.right as i64 } else { pixels.width as i64 }
+    var bottom = if clip.bottom < pixels.height { clip.bottom as i64 } else { pixels.height as i64 }
+    if left < ox { left = ox }
+    if top < oy { top = oy }
+    if right > ox + self.width as i64 { right = ox + self.width as i64 }
+    if bottom > oy + self.height as i64 { bottom = oy + self.height as i64 }
+    let target = pixels.data
+    if target == null || left >= right || top >= bottom { return true }
+    loop row in top..bottom {
+        let src = (row - oy) * self.stride as i64
+        let dst = row * pixels.stride as i64
+        loop col in left..right {
+            let a = (self.data_of()[src + (col - ox)] as u32 * opacity as u32 + 127) / 255
+            if a == 0 { continue }
+            if a == 255 { target[dst + col] = rgb & 0xFFFFFF
+                continue }
+            target[dst + col] = blend(target[dst + col], rgb, a as u8)
+        }
+    }
+    return true
+}
+
+type Entry = {
+    mask: Mask = Mask {}, dc: ?*u8 = null, handle: ?*u8 = null, index: i32 = 0, bytes: i64 = 0,
+    newer: ?*Entry = null, older: ?*Entry = null, collision: ?*Entry = null,
+}
+
+// `newer` of a `Entry` whose `newer` is set: using one without is a bug.
+fn newer_of(owner: *Entry) -> *Entry {
+    let p = owner.newer
+    if p == null {
+        panic("a Entry used without its newer")
+    }
+    return p
+}
+
+// `older` of a `Entry` whose `older` is set: using one without is a bug.
+fn older_of(owner: *Entry) -> *Entry {
+    let p = owner.older
+    if p == null {
+        panic("a Entry used without its older")
+    }
+    return p
+}
+
+let BUCKETS: i64 = 256
+
+/// Byte budget counts entries and their masks. Buckets are allocated on first use.
+up type Cache = {
+    buckets: ?*?*Entry = null, newest: ?*Entry = null, oldest: ?*Entry = null,
+    count: i64 = 0, bytes: i64 = 0, budget: i64 = 1048576, hits: i64 = 0, misses: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+/// An empty cache whose entries and masks will come from `alloc`.
+up fn Cache.new(alloc: mem.Allocator) -> Cache {
+    return Cache { alloc: alloc }
+}
+
+// `newest` of a `Cache` whose `newest` is set: using one without is a bug.
+fn newest_of(owner: *Cache) -> *Entry {
+    let p = owner.newest
+    if p == null {
+        panic("a Cache used without its newest")
+    }
+    return p
+}
+
+fn detach(c: *Cache, e: *Entry) {
+    let newer = e.newer
+    if newer == null { c.newest = e.older } else { newer.older = e.older }
+    let older = e.older
+    if older == null { c.oldest = e.newer } else { older.newer = e.newer }
+}
+
+fn promote(c: *Cache, e: *Entry) {
+    e.newer = null
+    e.older = c.newest
+    let newest = c.newest
+    if newest == null { c.oldest = e } else { newest.newer = e }
+    c.newest = e
+}
+
+// The bucket heads of a cache, made (empty) on first use.
+fn buckets_of(c: *Cache) -> *?*Entry {
+    let b = c.buckets
+    if b != null { return b }
+    // Every bucket starts empty (null).
+    let raw = mem.alloc_zeroed(c.alloc, (BUCKETS * sizeof(*Entry)) as u64, 8)
+    if raw == null { panic("out of memory: a glyph cache could not make its buckets") }
+    let fresh = raw as *?*Entry
+    c.buckets = fresh
+    return fresh
+}
+
+fn evict(c: *Cache) {
+    let e = c.oldest
+    if e == null { return }
+    detach(c, e)
+    let bucket = e.index as i64 % BUCKETS
+    // The link that points at `e` in its bucket's chain.
+    var link = &buckets_of(c)[bucket]
+    loop {
+        let cur = link.*
+        if cur == null || cur == e { break }
+        link = &cur.collision
+    }
+    link.* = e.collision
+    c.count -= 1
+    c.bytes -= e.bytes
+    c.alloc.free(e as *u8, e.bytes as u64, 8)
+}
+
+up fn Cache.set_budget(self: *Cache, bytes: i64) -> bool {
+    if bytes < 0 { return false }
+    self.budget = bytes
+    loop self.bytes > bytes { evict(self) }
+    return true
+}
+
+up fn Cache.clear(self: *Cache) {
+    let limit = self.budget
+    loop self.oldest != null { evict(self) }
+    let buckets = self.buckets
+    if buckets != null { self.alloc.free(buckets as *u8, (BUCKETS * sizeof(*Entry)) as u64, 8) }
+    let alloc = self.alloc
+    self.* = Cache { budget: limit, alloc: alloc }
+}
+
+// Keep the native padded pitch. Convert 0..64 gray levels to 0..255 and clear padding.
+fn raster(alloc: mem.Allocator, dc: ?*u8, handle: *u8, index: i32, budget: i64) -> ?*Entry {
+    let old = gdi.SelectObject(dc, handle)
+    if old == null { return null }
+    defer gdi.SelectObject(dc, old)
+    var matrix = gdi.MAT2 {}
+    matrix.eM11.value = 1
+    matrix.eM22.value = 1
+    var gm = gdi.GLYPHMETRICS {}
+    let flags = gdi.GGO_GRAY8_BITMAP | gdi.GGO_GLYPH_INDEX
+    let n = gdi.GetGlyphOutlineW(dc, index as u32, flags, &gm, 0, null, &matrix)
+    if n == 0xFFFFFFFF || gm.gmBlackBoxX > 2147483644 || gm.gmBlackBoxY > 2147483647 { return null }
+    // GDI can report a 1x1 box with zero bitmap bytes for spaces. Keep the advance only.
+    let width = if n == 0 { 0 as i64 } else { gm.gmBlackBoxX as i64 }
+    let height = if n == 0 { 0 as i64 } else { gm.gmBlackBoxY as i64 }
+    let stride = ((width + 3) / 4) * 4
+    let bytes = sizeof(Entry) + n as i64
+    if bytes > budget || stride * height > n as i64 { return null }
+    // An entry and its mask in one block, every field not set here zero.
+    let block = mem.alloc_zeroed(alloc, bytes as u64, 8)
+    if block == null { return null }
+    let raw = block as *u8
+    let e = raw as *Entry
+    e.bytes = bytes
+    e.index = index
+    e.dc = dc
+    e.handle = handle
+    e.mask = Mask { width: width as i32, height: height as i32, stride: stride as i32,
+        left: gm.gmptGlyphOrigin.x, top: gm.gmptGlyphOrigin.y,
+        advance_x: gm.gmCellIncX as i32, advance_y: gm.gmCellIncY as i32 }
+    if n > 0 {
+        let data = &raw[sizeof(Entry)]
+        if gdi.GetGlyphOutlineW(dc, index as u32, flags, &gm, n, data, &matrix) != n {
+            alloc.free(raw, bytes as u64, 8)
+            return null
+        }
+        e.mask.data = data
+        loop row in 0..height {
+            let at = row * stride
+            loop col in 0..width {
+                let level = data[at + col] as u32
+                data[at + col] = if level >= 64 { 255 as u8 } else { ((level * 255 + 32) / 64) as u8 }
+            }
+            loop col in width..stride { data[at + col] = 0 }
+        }
+    }
+    return e
+}
+
+/// Borrow a mask until eviction or clear. Failed rasterization never evicts a working entry.
+up fn Cache.get(self: *Cache, dc: ?*u8, handle: ?*u8, index: i32) -> ?*Mask {
+    if dc == null || handle == null || index < 0 || index > 65535 || self.budget < sizeof(Entry) { return null }
+    let bucket = index as i64 % BUCKETS
+    var e = buckets_of(self)[bucket]
+    loop e != null {
+        if e.index == index && e.dc == dc && e.handle == handle {
+            if e != self.newest {
+                detach(self, e)
+                promote(self, e)
+            }
+            self.hits += 1
+            return &e.mask
+        }
+        e = e.collision
+    }
+    self.misses += 1
+    let fresh = raster(self.alloc, dc, handle, index, self.budget)
+    if fresh == null { return null }
+    loop self.bytes > self.budget - fresh.bytes { evict(self) }
+    fresh.collision = buckets_of(self)[bucket]
+    buckets_of(self)[bucket] = fresh
+    promote(self, fresh)
+    self.count += 1
+    self.bytes += fresh.bytes
+    return &fresh.mask
+}

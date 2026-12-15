@@ -1,0 +1,100 @@
+//! Stage 7 tests for real pooled virtualization (`kit.ui.virtual`):
+//! - 10,000 and 100,000 source records backed by bounded live `RealizedSlot` + `Label` pool
+//! - Real DrawList emission & router registration on recycled rows
+//! - Deep jump to row 99,500 and back to 0: pool stays <= viewport + 2*overscan, 0 stale state
+//! - `VirtualTree` expand/collapse + cycle rejection
+use kit.text.atlas
+use kit.text.label
+use kit.ui.controls_rt as crt
+use kit.ui.draw
+use kit.ui.input
+use kit.ui.virtual as virt
+use std.mem
+
+type MockCatalog = {
+    count: i64,
+}
+
+fn fetch_mock(raw: ?*u8, idx: i64, out: *virt.RowData) -> bool {
+    if raw == null { return false }
+    let c = raw as *MockCatalog
+    if idx < 0 || idx >= c.count { return false }
+    out.key = (idx + 1) as u64
+    out.text = if (idx % 3) == 0 { "Coolant Cell [Tier II]" } else if (idx % 3) == 1 { "Relay Capacitor" } else { "Bulkhead Fuse" }
+    out.disabled = (idx % 17) == 0
+    return true
+}
+
+test "stage7_realized_list_100k_records_bounded_pool_and_recycling" {
+    let alloc = &mem.heap
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(512, 512, 2))
+    var dl = draw.DrawList.new(alloc)
+    defer dl.free()
+    var router = input.Router.new(alloc)
+    defer router.free()
+    let th = crt.Theme {}
+
+    // 100,000 source records in a 300px viewport with 30px rows and overscan=2 (max 14 live slots!)
+    var cat = MockCatalog { count: 100000 }
+    let prov = virt.RowProvider { ctx: &cat as *u8, count: cat.count, fetch: fetch_mock }
+    var rl = virt.RealizedList.new(alloc, 30.0, 2)
+    defer rl.free()
+    rl.selected_key = 99501
+    let vp = draw.px_rect(0, 0, 360, 300)
+
+    // Frame 1: top of 100k list
+    assert(pages.begin_frame())
+    assert(dl.begin(400, 320, 1.0))
+    router.begin_frame()
+    rl.sync_and_paint(prov, &lctx, &pages, &dl, &router, vp, &th)
+    router.end_frame()
+    pages.end_frame()
+    assert(rl.live_slots() <= 14)
+    assert(rl.rows_bound_frame == 12 && rl.rows_painted_frame == 12)
+    assert(dl.text_quads.len > 50)
+    assert(router.items.len == 12)
+
+    // Deep jump to row 99,500 and back to 0 -> recycles existing pool, NEVER allocates 100k labels!
+    rl.vlist.scroll_into_view(99500)
+    assert(pages.begin_frame())
+    assert(dl.begin(400, 320, 1.0))
+    router.begin_frame()
+    rl.sync_and_paint(prov, &lctx, &pages, &dl, &router, vp, &th)
+    router.end_frame()
+    pages.end_frame()
+    assert(rl.live_slots() <= 16)
+    assert(rl.recycles_total >= 10)
+    // Verify no stale keys from rows 0..12 remain active after jump to 99,500!
+    loop i in 0..rl.pool.len {
+        if rl.pool.ptr[i].in_use {
+            assert(rl.pool.ptr[i].row_index >= 99000)
+        }
+    }
+}
+
+test "stage7_virtual_tree_expand_collapse_and_cycle_trap" {
+    let alloc = &mem.heap
+    var vt = virt.VirtualTree.new(alloc)
+    defer vt.free()
+    let r0 = vt.add(1, -1, "Assets", true)
+    let f1 = vt.add(2, r0, "Meshes", false) // collapsed
+    _ = vt.add(3, f1, "Crate.s3d", false)
+    _ = vt.add(4, r0, "Textures", true)
+
+    vt.rebuild_flat()
+    // Assets (0), Meshes (1), Textures (3) visible; Crate.s3d hidden under collapsed Meshes
+    assert(vt.flat.len == 3 && vt.cycles_rejected == 0)
+
+    vt.toggle_expand(f1)
+    assert(vt.flat.len == 4 && vt.flat.ptr[2].depth == 2)
+
+    // Inject an invalid cycle (parent of r0 -> f1) and verify VirtualTree traps it without infinite loop!
+    vt.entries.ptr[r0 as i64].parent_idx = f1
+    vt.rebuild_flat()
+    assert(vt.cycles_rejected > 0)
+}

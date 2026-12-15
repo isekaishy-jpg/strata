@@ -1,0 +1,144 @@
+//! Generates a PNG contact sheet of all 12 vector icon fixtures at 16, 20, 24, 32, 48, 64, 96 px
+//! on dark & light backgrounds, plus 8x zoomed pixel-grid close-ups (bolt, ring, diagonal stroke,
+//! fractional translation, 125% scale, and binary vs coverage comparison).
+use kit.media.png
+use kit.vector.cache
+use kit.vector.fixtures
+use kit.vector.path
+use kit.vector.raster
+use std.fmt
+use std.fs
+use std.mem
+use std.time
+
+fn draw_zoomed(dst: *raster.Surface, m: *raster.Mask, ox: i32, oy: i32, zoom: i32, fg: raster.Rgba, grid: raster.Rgba, binary: bool) {
+    loop my in 0..(m.height as i64) {
+        loop mx in 0..(m.width as i64) {
+            var cov = m.at(mx as i32, my as i32)
+            if binary { cov = if cov >= 128 { 255 as u8 } else { 0 as u8 } }
+            let col = raster.Rgba { r: fg.r, g: fg.g, b: fg.b, a: cov }
+            var cell = raster.Mask.new(&mem.heap)
+            defer cell.free()
+            _ = cell.resize(zoom, zoom, zoom)
+            loop i in 0..cell.pixels.len { cell.pixels.ptr[i] = 255 as u8 }
+            raster.composite_mask(dst, &cell, ox + mx as i32 * zoom, oy + my as i32 * zoom, col)
+            // 1px grid lines on left & top of each zoomed cell
+            loop k in 0..(zoom as i64) {
+                let gx = ox + mx as i32 * zoom
+                let gy = oy + my as i32 * zoom
+                if gx + k as i32 < dst.width && gy < dst.height {
+                    let p = gy as i64 * dst.stride as i64 + (gx + k as i32) as i64 * 4
+                    dst.rgba.ptr[p] = grid.r; dst.rgba.ptr[p + 1] = grid.g; dst.rgba.ptr[p + 2] = grid.b; dst.rgba.ptr[p + 3] = 255
+                }
+                if gx < dst.width && gy + k as i32 < dst.height {
+                    let p = (gy + k as i32) as i64 * dst.stride as i64 + gx as i64 * 4
+                    dst.rgba.ptr[p] = grid.r; dst.rgba.ptr[p + 1] = grid.g; dst.rgba.ptr[p + 2] = grid.b; dst.rgba.ptr[p + 3] = 255
+                }
+            }
+        }
+    }
+}
+
+up fn main() -> i64 {
+    _ = fs.mkdir_all("examples/out")
+    var rast = raster.Rasterizer.new(&mem.heap)
+    defer rast.free()
+    var ic = cache.IconCache.new(&mem.heap, 4194304)
+    defer ic.free()
+    var p = path.Path.new(&mem.heap)
+    defer p.free()
+
+    let W: i32 = 1320
+    let H: i32 = 860
+    var surf = raster.Surface.new(&mem.heap)
+    defer surf.free()
+    assert(surf.resize(W, H, W * 4))
+
+    // Left half dark background, right half light background for rows; bottom band dark for close-ups
+    surf.clear(raster.rgba_from_hex(0x121820, 255))
+    loop y in 0..560 {
+        let row = y as i64 * surf.stride as i64
+        loop x in 660..(W as i64) {
+            let p_idx = row + x * 4
+            surf.rgba.ptr[p_idx] = 240; surf.rgba.ptr[p_idx + 1] = 243; surf.rgba.ptr[p_idx + 2] = 247; surf.rgba.ptr[p_idx + 3] = 255
+        }
+    }
+
+    let sizes: [7]i32 = [16, 20, 24, 32, 48, 64, 96]
+    let dark_fg = raster.rgba_from_hex(0xF2F6FA, 255)
+    let light_fg = raster.rgba_from_hex(0x16202A, 255)
+
+    let t_cold0 = time.now_ticks()
+    var row_y: i32 = 16
+    loop si in 0..7 {
+        let sz = sizes[si]
+        let step = if sz < 48 { 52 as i32 } else if sz == 48 { 54 as i32 } else { sz + 6 }
+        let max_icons: i64 = if sz <= 48 { 12 } else if sz == 64 { 9 } else { 6 }
+        loop id in 0..max_icons {
+            let def = fixtures.build_fixture(id, &p)
+            let key = cache.IconKey { geom_id: (id + 1) as u64, geom_rev: 1, style_hash: 1, width_px: sz, height_px: sz, scale_q: 100 }
+            let entry = ic.get_or_rasterize(&rast, key, &p, fixtures.VIEWBOX, def.fill, def.rule, def.stroke, def.stroke_style)
+            assert(entry != null)
+            raster.composite_mask(&surf, &entry.mask, 16 + id as i32 * step, row_y, dark_fg)
+            raster.composite_mask(&surf, &entry.mask, 676 + id as i32 * step, row_y, light_fg)
+        }
+        row_y += sz + 14
+    }
+    let cold_us = time.elapsed_us(t_cold0, time.now_ticks())
+
+    // 1,000 repeated warm draws of 24px bolt (zero rerasterizations)
+    let def_bolt = fixtures.build_fixture(0, &p)
+    let k24 = cache.IconKey { geom_id: 1, geom_rev: 1, style_hash: 1, width_px: 24, height_px: 24, scale_q: 100 }
+    let hits_before = ic.hits
+    let misses_before = ic.misses
+    let t_warm0 = time.now_ticks()
+    loop _ in 0..1000 {
+        let e = ic.get_or_rasterize(&rast, k24, &p, fixtures.VIEWBOX, def_bolt.fill, def_bolt.rule, def_bolt.stroke, def_bolt.stroke_style)
+        assert(e != null)
+    }
+    let warm_us = time.elapsed_us(t_warm0, time.now_ticks())
+    assert(ic.misses == misses_before && ic.hits == hits_before + 1000)
+
+    // Bottom close-ups (8x zoom with pixel grid): bolt (coverage vs binary), waypoint ring, diagonal stroke, fractional +0.5/+0.5, 125% (30px)
+    let grid_col = raster.rgba_from_hex(0x283442, 255)
+    let zoom_y: i32 = 590
+    let e_bolt = ic.get(k24)
+    if e_bolt != null {
+        draw_zoomed(&surf, &e_bolt.mask, 16, zoom_y, 8, raster.rgba_from_hex(0xFFC258, 255), grid_col, false)
+        draw_zoomed(&surf, &e_bolt.mask, 224, zoom_y, 8, raster.rgba_from_hex(0xFFC258, 255), grid_col, true)
+    }
+    let k_ring = cache.IconKey { geom_id: 2, geom_rev: 1, style_hash: 1, width_px: 24, height_px: 24, scale_q: 100 }
+    let e_ring = ic.get(k_ring)
+    if e_ring != null {
+        draw_zoomed(&surf, &e_ring.mask, 432, zoom_y, 8, raster.rgba_from_hex(0x6DE4C7, 255), grid_col, false)
+    }
+    let k_chk = cache.IconKey { geom_id: 5, geom_rev: 1, style_hash: 1, width_px: 24, height_px: 24, scale_q: 100 }
+    let e_chk = ic.get(k_chk)
+    if e_chk != null {
+        draw_zoomed(&surf, &e_chk.mask, 640, zoom_y, 8, raster.rgba_from_hex(0x80C8FF, 255), grid_col, false)
+    }
+    // Fractional translation (+0.5, +0.5) of bolt at 24px
+    var frac_m = raster.Mask.new(&mem.heap)
+    defer frac_m.free()
+    assert(frac_m.resize(24, 24, 24))
+    _ = fixtures.build_fixture(0, &p)
+    rast.fill_mask(&p, path.Affine.translate(0.5, 0.5), path.FillRule.NonZero, raster.clip_rect(0, 0, 24, 24), &frac_m)
+    draw_zoomed(&surf, &frac_m, 848, zoom_y, 8, raster.rgba_from_hex(0xFF88AA, 255), grid_col, false)
+
+    // 125% scale sample (30px bolt)
+    let k30 = cache.IconKey { geom_id: 1, geom_rev: 1, style_hash: 1, width_px: 30, height_px: 30, scale_q: 125 }
+    let e30 = ic.get_or_rasterize(&rast, k30, &p, fixtures.VIEWBOX, def_bolt.fill, def_bolt.rule, def_bolt.stroke, def_bolt.stroke_style)
+    if e30 != null {
+        draw_zoomed(&surf, &e30.mask, 1060, zoom_y, 6, raster.rgba_from_hex(0xA8F070, 255), grid_col, false)
+    }
+
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let encoded = png.encode_rgba(W as i64, H as i64, surf.rgba.ptr[0..surf.rgba.len], &arena) catch { return 2 }
+    let written = fs.write_file("examples/out/vector_contact_sheet.png", encoded) catch { return 3 }
+    assert(written == encoded.len)
+    fmt.println("Contact sheet saved: examples/out/vector_contact_sheet.png ({}x{}, {} bytes)", W, H, written)
+    fmt.println("Vector cache: cold={}us ({} misses, {} bytes), 1000 warm lookups={}us ({} hits, {} evictions)",
+        cold_us, ic.misses, ic.used_bytes, warm_us, ic.hits, ic.evictions)
+    return 0
+}

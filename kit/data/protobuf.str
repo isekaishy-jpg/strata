@@ -1,0 +1,585 @@
+//! Protocol Buffers wire format (https://protobuf.dev/programming-guides/encoding/), without
+//! a schema: `Writer` writes fields of each scalar type, strings, bytes, nested messages and
+//! packed repeated fields; `Reader` hands back one field at a time (its number, wire type and
+//! raw value) for the caller to read as the type its schema says, a nested message as a
+//! reader of its own. Varints are at most 10 bytes, a field number is from 1 to 2^29 - 1,
+//! and nested messages and groups go at most `MAX_DEPTH` deep, as the reference library
+//! allows by default.
+
+use std.bin
+use std.mem
+use std.str as strs
+test use std.testing
+
+up type PbErr =
+    // The data ended inside a field.
+    | Truncated
+    // A varint longer than 10 bytes, or one that does not fit 64 bits.
+    | VarintTooLong
+    // Wire type 6 or 7, which do not exist.
+    | BadWireType
+    // Field number 0, or one past 2^29 - 1.
+    | BadFieldNumber
+    // Nested messages or groups deeper than `MAX_DEPTH`.
+    | TooDeep
+    // An end-group tag with no group open, or a group ended by another field number.
+    | UnmatchedGroup
+
+/// How deep nested messages and groups may go.
+up let MAX_DEPTH: i64 = 100
+
+/// The largest field number.
+up let MAX_FIELD: i64 = 536870911
+
+/// A field's wire type, numbered as on the wire.
+up type WireType: u8 =
+    | Varint = 0
+    | Fixed64 = 1
+    | Len = 2
+    | StartGroup = 3
+    | EndGroup = 4
+    | Fixed32 = 5
+
+/// One field as read: its number and wire type, and its raw value. A varint is in `varint`,
+/// a fixed-size value's bits in `fixed`, and a length-delimited one (string, bytes, nested
+/// message or packed repeated field) in `bytes`, a view into the data read.
+up type Field = {
+    number: i64,
+    wire: WireType,
+    varint: u64 = 0,
+    fixed: u64 = 0,
+    bytes: []u8 = "",
+}
+
+/// A `float`'s bits, for `packed_fixed32`.
+up fn float_bits(v: f32) -> u32 {
+    var x = v
+    return ((&x) as *u32).*
+}
+
+/// The `float` with bits `b`, as `Packed.next_fixed32` reads them.
+up fn bits_float(b: u32) -> f32 {
+    var x = b
+    return ((&x) as *f32).*
+}
+
+/// A `double`'s bits, for `packed_fixed64`.
+up fn double_bits(v: f64) -> u64 {
+    var x = v
+    return ((&x) as *u64).*
+}
+
+/// The `double` with bits `b`, as `Packed.next_fixed64` reads them.
+up fn bits_double(b: u64) -> f64 {
+    var x = b
+    return ((&x) as *f64).*
+}
+
+// ---------------------------------------------------------------------------------
+// Reading
+
+/// Reads the fields of one message from `data`, which it does not copy.
+up type Reader = {
+    data: []u8,
+    pos: i64 = 0,
+    // How deep this message is: 0 for the outermost.
+    depth: i64 = 0,
+}
+
+up fn Reader.new(data: []u8) -> Reader {
+    return Reader { data: data }
+}
+
+/// Whether every field has been read.
+up fn Reader.done(self: *Reader) -> bool {
+    return self.pos >= self.data.len
+}
+
+fn read_varint(data: []u8, pos: *i64) -> u64 ! PbErr {
+    var v: u64 = 0
+    var shift: u64 = 0
+    loop i in 0..10 {
+        if pos.* >= data.len { return err(PbErr.Truncated) }
+        let b = data[pos.*]
+        pos.* += 1
+        // The tenth byte holds bit 63 only.
+        if i == 9 && b > 1 { return err(PbErr.VarintTooLong) }
+        v = v | (((b & 0x7F) as u64) << shift)
+        if (b & 0x80) == 0 { return ok(v) }
+        shift += 7
+    }
+    return err(PbErr.VarintTooLong)
+}
+
+fn read_fixed(data: []u8, pos: *i64, n: i64) -> u64 ! PbErr {
+    if data.len - pos.* < n { return err(PbErr.Truncated) }
+    var v: u64 = 0
+    loop i in 0..n { v = v | ((data[pos.* + i] as u64) << ((i * 8) as u64)) }
+    pos.* += n
+    return ok(v)
+}
+
+/// The next field, or null when the message has no more.
+up fn Reader.next(self: *Reader) -> ?Field ! PbErr {
+    if self.pos >= self.data.len { return ok(null) }
+    let key = try read_varint(self.data, &self.pos)
+    let number = (key >> 3) as i64
+    if number == 0 || number > MAX_FIELD { return err(PbErr.BadFieldNumber) }
+    let wire = WireType.from((key & 7) as u8)
+    if wire == null { return err(PbErr.BadWireType) }
+    var f = Field { number: number, wire: wire }
+    match wire {
+        WireType.Varint => { f.varint = try read_varint(self.data, &self.pos) }
+        WireType.Fixed64 => { f.fixed = try read_fixed(self.data, &self.pos, 8) }
+        WireType.Fixed32 => { f.fixed = try read_fixed(self.data, &self.pos, 4) }
+        WireType.Len => {
+            let n = try read_varint(self.data, &self.pos)
+            if n > (self.data.len - self.pos) as u64 { return err(PbErr.Truncated) }
+            f.bytes = self.data[self.pos..self.pos + n as i64]
+            self.pos += n as i64
+        }
+        WireType.StartGroup | WireType.EndGroup => {}
+    }
+    return ok(f)
+}
+
+/// The fields of the message in length-delimited field `f`.
+up fn Reader.message(self: *Reader, f: Field) -> Reader ! PbErr {
+    if f.wire != WireType.Len { return err(PbErr.BadWireType) }
+    if self.depth + 1 > MAX_DEPTH { return err(PbErr.TooDeep) }
+    return ok(Reader { data: f.bytes, depth: self.depth + 1 })
+}
+
+/// Pass over field `f`'s contents: nothing more for most fields; a group's fields, nested
+/// groups included, up to its end-group tag.
+up fn Reader.skip(self: *Reader, f: Field) -> void ! PbErr {
+    if f.wire == WireType.EndGroup { return err(PbErr.UnmatchedGroup) }
+    if f.wire != WireType.StartGroup { return ok() }
+    // The group numbers open, innermost last.
+    var open: [100]i64 = [0; 100]
+    var depth: i64 = 1
+    open[0] = f.number
+    if self.depth + depth > MAX_DEPTH { return err(PbErr.TooDeep) }
+    loop depth > 0 {
+        let next = try self.next()
+        if next == null { return err(PbErr.Truncated) }
+        if next.wire == WireType.StartGroup {
+            if self.depth + depth + 1 > MAX_DEPTH { return err(PbErr.TooDeep) }
+            open[depth] = next.number
+            depth += 1
+        } else if next.wire == WireType.EndGroup {
+            if open[depth - 1] != next.number { return err(PbErr.UnmatchedGroup) }
+            depth -= 1
+        }
+    }
+    return ok()
+}
+
+// The value of a field, read as the type its schema gives it. A varint field read as a
+// narrower type keeps its low bits, as the reference library does.
+
+up fn Field.int64(self: *Field) -> i64 { return self.varint as i64 }
+up fn Field.uint64(self: *Field) -> u64 { return self.varint }
+up fn Field.int32(self: *Field) -> i32 { return ((self.varint & 0xFFFFFFFF) as u32) as i32 }
+up fn Field.uint32(self: *Field) -> u32 { return (self.varint & 0xFFFFFFFF) as u32 }
+up fn Field.sint64(self: *Field) -> i64 { return bin.zigzag_decode(self.varint) }
+up fn Field.sint32(self: *Field) -> i32 {
+    let n = self.varint & 0xFFFFFFFF
+    return (((n >> 1) as i64) ^ (-((n & 1) as i64))) as i32
+}
+up fn Field.bool(self: *Field) -> bool { return self.varint != 0 }
+up fn Field.fixed32(self: *Field) -> u32 { return (self.fixed & 0xFFFFFFFF) as u32 }
+up fn Field.sfixed32(self: *Field) -> i32 { return ((self.fixed & 0xFFFFFFFF) as u32) as i32 }
+up fn Field.fixed64(self: *Field) -> u64 { return self.fixed }
+up fn Field.sfixed64(self: *Field) -> i64 { return self.fixed as i64 }
+up fn Field.float(self: *Field) -> f32 { return bits_float((self.fixed & 0xFFFFFFFF) as u32) }
+up fn Field.double(self: *Field) -> f64 { return bits_double(self.fixed) }
+/// A string's bytes, which the wire format does not check are UTF-8.
+up fn Field.string(self: *Field) -> str { return self.bytes }
+
+/// The values of a packed repeated field, read one at a time.
+up type Packed = {
+    data: []u8,
+    pos: i64 = 0,
+}
+
+up fn Field.packed(self: *Field) -> Packed {
+    return Packed { data: self.bytes }
+}
+
+/// The next varint, or null at the end.
+up fn Packed.next_varint(self: *Packed) -> ?u64 ! PbErr {
+    if self.pos >= self.data.len { return ok(null) }
+    let v = try read_varint(self.data, &self.pos)
+    return ok(v)
+}
+
+/// The next 4-byte value's bits, or null at the end.
+up fn Packed.next_fixed32(self: *Packed) -> ?u32 ! PbErr {
+    if self.pos >= self.data.len { return ok(null) }
+    let v = try read_fixed(self.data, &self.pos, 4)
+    return ok(v as u32)
+}
+
+/// The next 8-byte value's bits, or null at the end.
+up fn Packed.next_fixed64(self: *Packed) -> ?u64 ! PbErr {
+    if self.pos >= self.data.len { return ok(null) }
+    let v = try read_fixed(self.data, &self.pos, 8)
+    return ok(v)
+}
+
+// ---------------------------------------------------------------------------------
+// Writing
+
+/// Builds one message's bytes.
+up type Writer = {
+    out: bin.Writer,
+}
+
+/// A writer building its message in memory from `alloc`.
+up fn Writer.new(alloc: mem.Allocator) -> Writer {
+    return Writer { out: bin.Writer.new(alloc, 64) }
+}
+
+up fn Writer.free(self: *Writer) {
+    self.out.free()
+}
+
+/// The message written so far, a view into the writer.
+up fn Writer.bytes(self: *Writer) -> []u8 {
+    return self.out.bytes()
+}
+
+up fn Writer.len(self: *Writer) -> i64 {
+    return self.out.len()
+}
+
+// How many bytes `v` takes as a varint.
+fn varint_len(v: u64) -> i64 {
+    var n: i64 = 1
+    var x = v >> 7
+    loop x != 0 {
+        n += 1
+        x = x >> 7
+    }
+    return n
+}
+
+fn put_varint(w: *bin.Writer, v: u64) {
+    var x = v
+    loop x >= 0x80 {
+        w.write_u8(((x & 0x7F) | 0x80) as u8)
+        x = x >> 7
+    }
+    w.write_u8(x as u8)
+}
+
+fn put_fixed(w: *bin.Writer, v: u64, n: i64) {
+    loop i in 0..n { w.write_u8(((v >> ((i * 8) as u64)) & 0xFF) as u8) }
+}
+
+/// A field's key. A field number outside 1 to `MAX_FIELD` is a bug.
+up fn Writer.tag(self: *Writer, number: i64, wire: WireType) {
+    if number < 1 || number > MAX_FIELD { panic("protobuf: a field number is from 1 to 2^29 - 1") }
+    put_varint(&self.out, ((number as u64) << 3) | (wire as u8) as u64)
+}
+
+up fn Writer.uint64(self: *Writer, number: i64, v: u64) {
+    self.tag(number, WireType.Varint)
+    put_varint(&self.out, v)
+}
+
+up fn Writer.int64(self: *Writer, number: i64, v: i64) { self.uint64(number, v as u64) }
+/// A negative `int32` takes 10 bytes, sign-extended to 64 bits as the format says.
+up fn Writer.int32(self: *Writer, number: i64, v: i32) { self.uint64(number, (v as i64) as u64) }
+up fn Writer.uint32(self: *Writer, number: i64, v: u32) { self.uint64(number, v as u64) }
+up fn Writer.sint64(self: *Writer, number: i64, v: i64) { self.uint64(number, bin.zigzag_encode(v)) }
+up fn Writer.sint32(self: *Writer, number: i64, v: i32) {
+    let n = v as i64
+    self.uint64(number, (((n << 1) ^ (n >> 31)) & 0xFFFFFFFF) as u64)
+}
+up fn Writer.bool(self: *Writer, number: i64, v: bool) { self.uint64(number, if v { 1 } else { 0 }) }
+
+up fn Writer.fixed64(self: *Writer, number: i64, v: u64) {
+    self.tag(number, WireType.Fixed64)
+    put_fixed(&self.out, v, 8)
+}
+
+up fn Writer.fixed32(self: *Writer, number: i64, v: u32) {
+    self.tag(number, WireType.Fixed32)
+    put_fixed(&self.out, v as u64, 4)
+}
+
+up fn Writer.sfixed64(self: *Writer, number: i64, v: i64) { self.fixed64(number, v as u64) }
+up fn Writer.sfixed32(self: *Writer, number: i64, v: i32) { self.fixed32(number, v as u32) }
+up fn Writer.float(self: *Writer, number: i64, v: f32) { self.fixed32(number, float_bits(v)) }
+up fn Writer.double(self: *Writer, number: i64, v: f64) { self.fixed64(number, double_bits(v)) }
+
+up fn Writer.bytes_field(self: *Writer, number: i64, v: []u8) {
+    self.tag(number, WireType.Len)
+    put_varint(&self.out, v.len as u64)
+    self.out.write_bytes(v)
+}
+
+up fn Writer.string(self: *Writer, number: i64, v: str) { self.bytes_field(number, v) }
+
+/// A nested message, written in full beforehand by `sub`.
+up fn Writer.message(self: *Writer, number: i64, sub: *Writer) { self.bytes_field(number, sub.bytes()) }
+
+/// A packed repeated field of varints (`int32`, `int64`, `uint32`, `uint64`, `bool`, enums;
+/// zigzag-encode `sint32` and `sint64` values first).
+up fn Writer.packed_varints(self: *Writer, number: i64, vs: []u64) {
+    // The body's length first, so the values go straight into the message.
+    var len: i64 = 0
+    loop v in vs { len += varint_len(v) }
+    self.tag(number, WireType.Len)
+    put_varint(&self.out, len as u64)
+    loop v in vs { put_varint(&self.out, v) }
+}
+
+/// A packed repeated field of 4-byte values' bits (`fixed32`, `sfixed32`, `float`).
+up fn Writer.packed_fixed32(self: *Writer, number: i64, vs: []u32) {
+    self.tag(number, WireType.Len)
+    put_varint(&self.out, (vs.len * 4) as u64)
+    loop v in vs { put_fixed(&self.out, v as u64, 4) }
+}
+
+/// A packed repeated field of 8-byte values' bits (`fixed64`, `sfixed64`, `double`).
+up fn Writer.packed_fixed64(self: *Writer, number: i64, vs: []u64) {
+    self.tag(number, WireType.Len)
+    put_varint(&self.out, (vs.len * 8) as u64)
+    loop v in vs { put_fixed(&self.out, v, 8) }
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// The reference message: the official protobuf library (Python, upb, 7.36.1) serializing a proto3
+// `Msg` with every scalar type, negative values, a nested message, repeated and packed fields and the
+// largest field number; and a proto2 message with a group from the same library: `before = 9`,
+// `grp { x = 5, name = "g" }`, `after = 11`.
+test let PB_REFERENCE: str = "08fbffffffffffffffff0110b5f693f088dcffffff0118ffffffff0f20ffffffffffffffffff0128ffffffff0f30ffffffffffffffffff013defbeadde41efcdab89674523014dc01dfeff51ffffffffffffffff5d0000c03f6100000000000002c06801720d68c3a96c6c6f2077c3b6726c647a030001ff82010608071202696e8a010d01feffffffffffffffff01ac02920102080192010508021201789a0109010002808080808040a20110000000000000e03f9c7500883ce437feaa010801000000fffffffff8ffffff0f2a"
+test let PB_GROUP: str = "080913080512016714180b"
+
+// Whether `b` is the bytes the hex text `want` spells.
+test fn bytes_are(b: []u8, want: str) -> bool {
+    let digits = "0123456789abcdef"
+    if want.len != b.len * 2 { return false }
+    loop i, x in b {
+        if want[i * 2] != digits[(x >> 4) as i64] || want[i * 2 + 1] != digits[(x & 15) as i64] { return false }
+    }
+    return true
+}
+
+test "protobuf writes what the reference encoder writes" {
+    var w = Writer.new(&testing.alloc)
+    defer w.free()
+    w.int32(1, -5)
+    w.int64(2, -1234567890123)
+    w.uint32(3, 4294967295)
+    w.uint64(4, 18446744073709551615)
+    w.sint32(5, -2147483648 as i32)
+    w.sint64(6, -9223372036854775807 - 1)
+    w.fixed32(7, 0xDEADBEEF)
+    w.fixed64(8, 0x0123456789ABCDEF)
+    w.sfixed32(9, -123456)
+    w.sfixed64(10, -1)
+    w.float(11, 1.5)
+    w.double(12, -2.25)
+    w.bool(13, true)
+    w.string(14, "héllo wörld")
+    var by: [3]u8 = [0, 1, 255]
+    w.bytes_field(15, by[0..3])
+    var inner = Writer.new(&testing.alloc)
+    defer inner.free()
+    inner.int32(1, 7)
+    inner.string(2, "in")
+    w.message(16, &inner)
+    var packed: [3]u64 = [1, (-2 as i64) as u64, 300]
+    w.packed_varints(17, packed[0..3])
+    var i1 = Writer.new(&testing.alloc)
+    defer i1.free()
+    i1.int32(1, 1)
+    w.message(18, &i1)
+    var i2 = Writer.new(&testing.alloc)
+    defer i2.free()
+    i2.int32(1, 2)
+    i2.string(2, "x")
+    w.message(18, &i2)
+    var zz: [4]u64 = [1, 0, 2, 2199023255552]
+    w.packed_varints(19, zz[0..4])
+    var dd: [2]u64 = [double_bits(0.5), double_bits(-1e300)]
+    w.packed_fixed64(20, dd[0..2])
+    var fx: [2]u32 = [1, 0xFFFFFFFF]
+    w.packed_fixed32(21, fx[0..2])
+    w.int32(536870911, 42)
+    assert(bytes_are(w.bytes(), PB_REFERENCE))
+}
+
+test fn unhex(h: str, out: *u8) -> i64 {
+    var n: i64 = 0
+    loop i in 0..h.len / 2 {
+        var v: u8 = 0
+        loop k in 0..2 {
+            let c = h[i * 2 + k]
+            let d = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+            v = (v << 4) | d
+        }
+        out[n] = v
+        n += 1
+    }
+    return n
+}
+
+test fn read_all(data: []u8) -> i64 ! PbErr {
+    var r = Reader.new(data)
+    var seen: i64 = 0
+    var packed_sum: i64 = 0
+    var items: i64 = 0
+    loop {
+        let next = try r.next()
+        if next == null { break }
+        var f = next
+        seen += 1
+        match f.number {
+            1 => { assert(f.int32() == -5) }
+            2 => { assert(f.int64() == -1234567890123) }
+            3 => { assert(f.uint32() == 4294967295) }
+            4 => { assert(f.uint64() == 18446744073709551615) }
+            5 => { assert(f.sint32() == -2147483648 as i32) }
+            6 => { assert(f.sint64() == -9223372036854775807 - 1) }
+            7 => { assert(f.fixed32() == 0xDEADBEEF) }
+            8 => { assert(f.fixed64() == 0x0123456789ABCDEF) }
+            9 => { assert(f.sfixed32() == -123456) }
+            10 => { assert(f.sfixed64() == -1) }
+            11 => { assert(f.float() == 1.5) }
+            12 => { assert(f.double() == -2.25) }
+            13 => { assert(f.bool()) }
+            14 => { assert(strs.eq(f.string(), "héllo wörld")) }
+            15 => { assert(f.bytes.len == 3 && f.bytes[2] == 255) }
+            16 => {
+                var inner = try r.message(f)
+                let a = try inner.next()
+                let s = try inner.next()
+                if a == null || s == null { return ok(-1) }
+                var fa = a
+                var fs = s
+                assert(fa.int32() == 7 && strs.eq(fs.string(), "in"))
+                assert(inner.done())
+            }
+            17 => {
+                var p = f.packed()
+                loop {
+                    let v = try p.next_varint()
+                    if v == null { break }
+                    var one = Field { number: 17, wire: WireType.Varint, varint: v }
+                    packed_sum += one.int32() as i64
+                }
+            }
+            18 => { items += 1 }
+            19 => {
+                var p = f.packed()
+                let a = try p.next_varint()
+                if a == null { return ok(-1) }
+                var one = Field { number: 19, wire: WireType.Varint, varint: a }
+                assert(one.sint64() == -1)
+            }
+            20 => {
+                var p = f.packed()
+                let a = try p.next_fixed64()
+                let b = try p.next_fixed64()
+                if a == null || b == null { return ok(-1) }
+                assert(bits_double(a) == 0.5 && bits_double(b) == -1e300)
+            }
+            21 => {
+                var p = f.packed()
+                let a = try p.next_fixed32()
+                if a == null { return ok(-1) }
+                assert(a == 1)
+            }
+            536870911 => { assert(f.int32() == 42) }
+            _ => { return ok(-1) }
+        }
+    }
+    assert(packed_sum == 1 - 2 + 300 && items == 2)
+    return ok(seen)
+}
+
+test fn read_group(data: []u8) -> i64 ! PbErr {
+    var r = Reader.new(data)
+    var total: i64 = 0
+    loop {
+        let next = try r.next()
+        if next == null { break }
+        var f = next
+        if f.wire == WireType.StartGroup {
+            try r.skip(f)
+        } else {
+            try r.skip(f)
+            total += f.int64()
+        }
+    }
+    return ok(total)
+}
+
+// The error `x` holds; stops the test when there is none, as when a read that should fail succeeds.
+test fn failed(x: ?PbErr) -> PbErr {
+    if x == null { panic("it succeeded where an error was expected") }
+    return x
+}
+
+// The error reading `data` ends with, or null when it reads.
+test fn read_error(data: []u8) -> ?PbErr {
+    let _ = read_group(data) catch |e| { return e }
+    return null
+}
+
+test fn depth(r: *Reader) -> i64 ! PbErr {
+    let next = try r.next()
+    if next == null { return ok(0) }
+    var inner = try r.message(next)
+    let d = try depth(&inner)
+    return ok(d + 1)
+}
+
+// The error working out how deep `r`'s messages go ends with, or null.
+test fn depth_error(r: *Reader) -> ?PbErr {
+    let _ = depth(r) catch |e| { return e }
+    return null
+}
+
+test "protobuf reads the reference messages" {
+    var buf: [512]u8 = [0; 512]
+    let n = unhex(PB_REFERENCE, &buf[0])
+    let seen = read_all(buf[0..n]) catch |e| { -1 }
+    assert(seen == 23)
+    let g = unhex(PB_GROUP, &buf[0])
+    let total = read_group(buf[0..g]) catch |e| { -1 }
+    assert(total == 20)
+    // Damaged data: a length past the end, an 11-byte varint, wire type 6, field 0, and an
+    // end-group with none open.
+    var bad: [3]u8 = [0x0a, 0x05, 0x61]
+    assert(failed(read_error(bad[0..3])) == PbErr.Truncated)
+    var long: [12]u8 = [0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+    assert(failed(read_error(long[0..12])) == PbErr.VarintTooLong)
+    var wire6: [2]u8 = [0x0e, 0x00]
+    assert(failed(read_error(wire6[0..2])) == PbErr.BadWireType)
+    var zero: [2]u8 = [0x00, 0x00]
+    assert(failed(read_error(zero[0..2])) == PbErr.BadFieldNumber)
+    var endg: [1]u8 = [0x0c]
+    assert(failed(read_error(endg[0..1])) == PbErr.UnmatchedGroup)
+    // 101 messages nested in field 1, written inside out: one past the depth limit.
+    var w = Writer.new(&testing.alloc)
+    var level: i64 = 0
+    loop level < 101 {
+        var outer = Writer.new(&testing.alloc)
+        outer.message(1, &w)
+        w.free()
+        w = outer
+        level += 1
+    }
+    var r = Reader.new(w.bytes())
+    assert(failed(depth_error(&r)) == PbErr.TooDeep)
+    w.free()
+}

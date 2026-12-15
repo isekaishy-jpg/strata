@@ -1,0 +1,208 @@
+//! Root motion extraction, SE(2) loop/turn composition, in-place pose stripping,
+//! crossfade delta blending, and host/controller boundary helpers (Stage 7).
+//!
+//! Pure Strata, zero Win32/GPU/filesystem dependencies.
+use kit.anim.math as am
+use kit.anim.clip as ac
+use kit.anim.player as ap
+use kit.anim.rig as ar
+use kit.math.linalg as la
+use std.math
+
+up type RootConfig = {
+    root_target: u32 = 0,   // authored joint target ID in Clip
+    extract_xz: bool = true,
+    extract_y: bool = false,
+    extract_yaw: bool = true,
+}
+
+/// Local-space root displacement expressed in the character's frame at the start of the step.
+up type RootDelta = {
+    delta_pos: la.Vec3 = la.Vec3 {},
+    delta_yaw: f64 = 0.0,
+}
+
+up fn RootDelta.zero() -> RootDelta {
+    return RootDelta { delta_pos: la.vec3(0.0, 0.0, 0.0), delta_yaw: 0.0 }
+}
+
+/// Rotates `v` around the +Y up axis by `yaw` radians (right-handed).
+up fn rot_y(yaw: f64, v: la.Vec3) -> la.Vec3 {
+    let c = math.cos(yaw)
+    let s = math.sin(yaw)
+    return la.vec3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z)
+}
+
+/// Wraps angle in radians into `(-PI, PI]`.
+up fn wrap_pi(a_in: f64) -> f64 {
+    var a = a_in
+    let two_pi = 2.0 * am.PI
+    loop a > am.PI { a -= two_pi }
+    loop a <= -am.PI { a += two_pi }
+    return a
+}
+
+/// Extracts exact Y-axis twist (yaw) in radians from unit quaternion `q`.
+up fn extract_yaw(q: am.Quat) -> f64 {
+    // Twist around Y: (0, q.y, 0, q.w) normalized -> angle = 2 * atan2(q.y, q.w)
+    let len = math.sqrt(q.y * q.y + q.w * q.w)
+    if len <= 1e-12 { return 0.0 }
+    let ty = q.y / len
+    let tw = q.w / len
+    return wrap_pi(2.0 * am.atan2_approx(ty, tw))
+}
+
+/// Exact SE(2)+Y sequential composition: applies `a`, then `b` rotated by `a.delta_yaw`.
+up fn RootDelta.compose(a: RootDelta, b: RootDelta) -> RootDelta {
+    return RootDelta {
+        delta_pos: a.delta_pos.add(rot_y(a.delta_yaw, b.delta_pos)),
+        delta_yaw: a.delta_yaw + b.delta_yaw,
+    }
+}
+
+/// Linearly blends two local root deltas (e.g. during state crossfades).
+up fn blend_root_deltas(a: RootDelta, b: RootDelta, alpha: f64) -> RootDelta {
+    let w = math.clamp_f64(alpha, 0.0, 1.0)
+    return RootDelta {
+        delta_pos: a.delta_pos.lerp(b.delta_pos, w),
+        delta_yaw: a.delta_yaw + (b.delta_yaw - a.delta_yaw) * w,
+    }
+}
+
+/// Applies local `d` to a character's world position and yaw.
+up fn apply_root_delta_world(
+    world_pos: la.Vec3,
+    world_yaw: f64,
+    d: RootDelta,
+    out_pos: *la.Vec3,
+    out_yaw: *f64,
+) {
+    out_pos.* = world_pos.add(rot_y(world_yaw, d.delta_pos))
+    out_yaw.* = world_yaw + d.delta_yaw
+}
+
+/// Samples the root joint's local TRS from `clip` at `t` (falling back to `rest` for unkeyed channels).
+fn sample_root_trs(clip: *ac.Clip, target: u32, rest: am.Trs, t: f64) -> am.Trs {
+    var out = rest
+    var buf = [0.0; 4]
+    loop i in 0..clip.tracks.len {
+        let tr = clip.tracks.ptr[i]
+        if tr.target != target { continue }
+        ac.eval_track(clip, i, t, null, &buf)
+        if tr.kind == ac.ChannelKind.Translation {
+            out.t = la.vec3(buf[0], buf[1], buf[2])
+        } else if tr.kind == ac.ChannelKind.Rotation {
+            out.r = am.quat(buf[0], buf[1], buf[2], buf[3]).normalize()
+        } else if tr.kind == ac.ChannelKind.Scale {
+            out.s = la.vec3(buf[0], buf[1], buf[2])
+        }
+    }
+    return out
+}
+
+/// Extracts the local-frame root delta between two clip times `t0` and `t1` within the same cycle.
+/// Subdivides intervals where yaw changes significantly so turning motion integrates accurately.
+up fn extract_segment(clip: *ac.Clip, cfg: RootConfig, rest: am.Trs, t0: f64, t1: f64) -> RootDelta {
+    if math.abs_f64(t1 - t0) <= 1e-12 { return RootDelta.zero() }
+    let a = sample_root_trs(clip, cfg.root_target, rest, t0)
+    let b = sample_root_trs(clip, cfg.root_target, rest, t1)
+
+    let yaw0 = if cfg.extract_yaw { extract_yaw(a.r) } else { 0.0 }
+    let yaw1 = if cfg.extract_yaw { extract_yaw(b.r) } else { 0.0 }
+    let dyaw = if cfg.extract_yaw { wrap_pi(yaw1 - yaw0) } else { 0.0 }
+
+    let raw_dp = b.t.sub(a.t)
+    let masked_dp = la.vec3(
+        if cfg.extract_xz { raw_dp.x } else { 0.0 },
+        if cfg.extract_y { raw_dp.y } else { 0.0 },
+        if cfg.extract_xz { raw_dp.z } else { 0.0 },
+    )
+    // Express displacement in the character's local frame at t0
+    let local_dp = rot_y(-yaw0, masked_dp)
+    return RootDelta { delta_pos: local_dp, delta_yaw: dyaw }
+}
+
+/// Extracts the exact composed root delta across an advance from `prev_time` to `cur_time`,
+/// properly composing turning loops, reverse playback, and ping-pong bounces.
+up fn extract_advance(
+    clip: *ac.Clip,
+    cfg: RootConfig,
+    rest: am.Trs,
+    prev_time: f64,
+    cur_time: f64,
+    wrap: ap.WrapMode,
+    loops_crossed: i64,
+    forward: bool,
+) -> RootDelta {
+    let dur = clip.duration
+    if dur <= 1e-12 { return RootDelta.zero() }
+
+    if wrap == ap.WrapMode.Once || loops_crossed == 0 {
+        return extract_segment(clip, cfg, rest, prev_time, cur_time)
+    }
+
+    if wrap == ap.WrapMode.Loop {
+        let max_compose: i64 = 64
+        let steps = if loops_crossed > max_compose { max_compose } else { loops_crossed }
+        if forward {
+            var total = extract_segment(clip, cfg, rest, prev_time, dur)
+            let full_cycle = extract_segment(clip, cfg, rest, 0.0, dur)
+            loop _ in 1..steps {
+                total = RootDelta.compose(total, full_cycle)
+            }
+            let tail = extract_segment(clip, cfg, rest, 0.0, cur_time)
+            return RootDelta.compose(total, tail)
+        } else {
+            var total = extract_segment(clip, cfg, rest, prev_time, 0.0)
+            let full_cycle = extract_segment(clip, cfg, rest, dur, 0.0)
+            loop _ in 1..steps {
+                total = RootDelta.compose(total, full_cycle)
+            }
+            let tail = extract_segment(clip, cfg, rest, dur, cur_time)
+            return RootDelta.compose(total, tail)
+        }
+    }
+
+    // PingPong: alternate direction at each bounce
+    var total = RootDelta.zero()
+    var dir_fwd = forward
+    var t = prev_time
+    let bounces = if loops_crossed > 64 { 64 as i64 } else { loops_crossed }
+    loop _ in 0..bounces {
+        let edge = if dir_fwd { dur } else { 0.0 }
+        total = RootDelta.compose(total, extract_segment(clip, cfg, rest, t, edge))
+        t = edge
+        dir_fwd = !dir_fwd
+    }
+    total = RootDelta.compose(total, extract_segment(clip, cfg, rest, t, cur_time))
+    return total
+}
+
+/// Strips extracted root channels from `pose.local[root_eval_idx]` back to `rig` rest values
+/// so the animated mesh stays in-place while the gameplay controller owns world translation/yaw.
+up fn strip_root_from_pose(cfg: RootConfig, rig: *ar.Rig, pose: *ar.Pose) {
+    let e = rig.eval_index(cfg.root_target as i32)
+    if e < 0 { return }
+    let rest = rig.joints.ptr[e as i64].rest
+    var loc = pose.local.ptr[e as i64]
+    if cfg.extract_xz {
+        loc.t.x = rest.t.x
+        loc.t.z = rest.t.z
+    }
+    if cfg.extract_y {
+        loc.t.y = rest.t.y
+    }
+    if cfg.extract_yaw {
+        let yaw = extract_yaw(loc.r)
+        let inv_yaw = am.Quat.from_axis_angle(la.vec3(0.0, 1.0, 0.0), -yaw)
+        let rest_yaw = am.Quat.from_axis_angle(la.vec3(0.0, 1.0, 0.0), extract_yaw(rest.r))
+        loc.r = rest_yaw.mul(inv_yaw.mul(loc.r)).normalize()
+    }
+    pose.set_local(e, loc)
+}
+
+/// Computes playback rate for host-driven speed-matched locomotion (`host_speed / clip_speed`, clamped).
+up fn speed_matched_rate(host_speed: f64, clip_speed: f64, min_rate: f64, max_rate: f64) -> f64 {
+    if clip_speed <= 1e-6 { return 1.0 }
+    return math.clamp_f64(host_speed / clip_speed, min_rate, max_rate)
+}

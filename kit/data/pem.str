@@ -1,0 +1,148 @@
+//! PEM (RFC 7468): data in Base64 wrapped at 64 columns between `-----BEGIN label-----` and
+//! `-----END label-----` lines, written and read back with the labels checked.
+
+use kit.data.codec
+use std.mem
+use std.str as sutil
+
+up type PemErr =
+    | MissingBegin
+    | MissingEnd
+    | LabelMismatch
+    | InvalidBase64
+
+up type PemBlock = {
+    label: str,
+    bytes: []u8,
+}
+
+fn find_substr(hay: str, from: i64, needle: str) -> ?i64 {
+    if needle.len == 0 || from + needle.len > hay.len {
+        return null
+    }
+    var i = from
+    let limit = hay.len - needle.len
+    loop i <= limit {
+        var matched = true
+        loop j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return i
+        }
+        i += 1
+    }
+    return null
+}
+
+// Copy `s` to `out` at `at`; returns where it ends.
+fn put(out: *u8, at: i64, s: str) -> i64 {
+    if s.len > 0 { mem.copy_bytes(&out[at], s.ptr, s.len) }
+    return at + s.len
+}
+
+/// Encode `data` as an RFC 7468 PEM block with 64-column Base64 wrapping in `arena`. Its size is
+/// worked out first, so it is written once, where it stays.
+up fn pem_encode(label: str, data: []u8, arena: mem.Allocator) -> str {
+    let b64 = codec.base64_encode(data, arena)
+    let lines = (b64.len + 63) / 64
+    let total = 11 + label.len + 6 + b64.len + lines + 9 + label.len + 6
+    let out = mem.alloc_bytes(arena, total)
+    var at = put(out, 0, "-----BEGIN ")
+    at = put(out, at, label)
+    at = put(out, at, "-----\n")
+    var pos: i64 = 0
+    loop pos < b64.len {
+        let end = if pos + 64 < b64.len { pos + 64 } else { b64.len }
+        at = put(out, at, b64[pos..end])
+        out[at] = '\n'
+        at += 1
+        pos = end
+    }
+    at = put(out, at, "-----END ")
+    at = put(out, at, label)
+    at = put(out, at, "-----\n")
+    return out[0..at]
+}
+
+/// Decode and validate the first RFC 7468 PEM block in `pem` into `arena`.
+up fn PemBlock.decode(pem: str, arena: mem.Allocator) -> PemBlock ! PemErr {
+    let begin_prefix = "-----BEGIN "
+    let b_pos = find_substr(pem, 0, begin_prefix)
+    if b_pos == null {
+        return err(PemErr.MissingBegin)
+    }
+    let lbl_start = b_pos + begin_prefix.len
+    let b_end = find_substr(pem, lbl_start, "-----")
+    if b_end == null {
+        return err(PemErr.MissingBegin)
+    }
+    let label = pem[lbl_start..b_end]
+    let body_start = b_end + 5
+
+    let end_prefix = "-----END "
+    let e_pos = find_substr(pem, body_start, end_prefix)
+    if e_pos == null {
+        return err(PemErr.MissingEnd)
+    }
+    let elbl_start = e_pos + end_prefix.len
+    let e_end = find_substr(pem, elbl_start, "-----")
+    if e_end == null {
+        return err(PemErr.MissingEnd)
+    }
+    let end_label = pem[elbl_start..e_end]
+    if !sutil.eq(label, end_label) {
+        return err(PemErr.LabelMismatch)
+    }
+
+    // The Base64 without its line breaks and spaces, gathered in temporary memory.
+    let body = mem.alloc_temp(e_pos - body_start)
+    defer mem.free_temp(body)
+    var n: i64 = 0
+    loop c in pem[body_start..e_pos] {
+        if c != '\r' && c != '\n' && c != ' ' && c != '\t' {
+            body[n] = c
+            n += 1
+        }
+    }
+    let raw = codec.base64_decode(body[0..n], arena) catch {
+        return err(PemErr.InvalidBase64)
+    }
+    return ok(PemBlock {
+        label: label,
+        bytes: raw,
+    })
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "pem" {
+    var arena = mem.Arena.pages(32768)
+    defer arena.destroy()
+
+    // 1. Multi-line (> 64-col wrapped) PEM encode + decode round-trip
+    var payload: [80]u8 = [0; 80]
+    loop i in 0..80 { payload[i] = ((i * 7 + 3) & 0xff) as u8 }
+
+    let armored = pem_encode("PUBLIC KEY", payload[0..80], &arena)
+    assert(sutil.starts_with(armored, "-----BEGIN PUBLIC KEY-----\n"))
+
+    let blk = PemBlock.decode(armored, &arena) catch { assert(false)
+    return }
+    assert(sutil.eq(blk.label, "PUBLIC KEY"))
+    assert(blk.bytes.len == 80)
+    loop i in 0..80 { assert(blk.bytes[i] == payload[i]) }
+
+    // 2. Mismatched BEGIN/END label must fail with LabelMismatch
+    var mismatch = false
+    let _ = PemBlock.decode("-----BEGIN CERT-----\nAAAA\n-----END KEY-----\n", &arena) catch |e| {
+        if e == PemErr.LabelMismatch { mismatch = true }
+        PemBlock { label: "", bytes: payload[0..0] }
+    }
+    assert(mismatch)
+}

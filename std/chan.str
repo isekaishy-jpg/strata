@@ -1,0 +1,321 @@
+//! Generic thread-safe bounded MPMC channel (`Chan[T]`) backed by native Windows
+//! `SRWLOCK` and `CONDITION_VARIABLE` primitives (`kernel32.dll`).
+//!
+//! A channel is shared by address and never copied or moved once a thread uses it: its lock and
+//! its two condition variables are words inside it, and every operation locks on their addresses,
+//! so a copy has a lock of its own and threads using the two would not exclude each other. Make
+//! it where it will stay (a local of the function that outlives the threads, a heap block, a
+//! module-level `var`) and hand threads a `*Chan[T]`.
+
+use std.mem
+test use std.sync
+test use std.atomic
+test use std.testing
+
+extern "kernel32.dll" fn AcquireSRWLockExclusive(srw: ?*u8)
+extern "kernel32.dll" fn ReleaseSRWLockExclusive(srw: ?*u8)
+extern "kernel32.dll" fn SleepConditionVariableSRW(cv: ?*u8, srw: ?*u8, ms: u32, flags: u32) -> i32
+extern "kernel32.dll" fn WakeConditionVariable(cv: ?*u8)
+extern "kernel32.dll" fn WakeAllConditionVariable(cv: ?*u8)
+
+let INFINITE: u32 = 0xFFFFFFFF
+
+up type ChanErr =
+    | Closed
+    | Empty
+    | Full
+
+/// A bounded channel. Shared by address and never copied once in use (see the module's
+/// description).
+up type Chan[T] = {
+    buf: *T,
+    cap: i64,
+    // Where `buf` came from: used only by `chan_new` and `chan_free`, on one thread.
+    alloc: mem.Allocator,
+    head: i64,
+    tail: i64,
+    len: i64,
+    closed: bool,
+    // The words of an `SRWLOCK` and two `CONDITION_VARIABLE`s, which start as zero.
+    srw: ?*u8,
+    not_empty: ?*u8,
+    not_full: ?*u8,
+}
+
+/// A bounded channel with `capacity` slots (`>= 1`), from `alloc`, which must outlive it. Put it
+/// where it will stay before any thread uses it (`var c = Chan.new[i64](&mem.heap, 8)`), and share
+/// `&c`: a copy made after that has a lock of its own. Its lock and condition variables start as
+/// zero words, which Windows takes as ready to use.
+up fn Chan.new[T](alloc: mem.Allocator, capacity: i64) -> Chan[T] {
+    let cap = if capacity < 1 { 1 } else { capacity }
+    return Chan[T] {
+        buf: mem.alloc_array[T](alloc, cap),
+        cap: cap,
+        alloc: alloc,
+        head: 0,
+        tail: 0,
+        len: 0,
+        closed: false,
+        srw: null,
+        not_empty: null,
+        not_full: null,
+    }
+}
+
+/// Release the channel's backing ring buffer (call only after all threads have finished using `c`).
+up fn Chan.free[T](c: *Chan[T]) {
+    if c.cap > 0 {
+        mem.free_array[T](c.alloc, c.buf, c.cap)
+        c.buf = alignof(T) as *T
+        c.cap = 0
+        c.len = 0
+    }
+}
+
+/// Close `c`, waking all blocked senders and receivers.
+/// Buffered items remain receivable until drained; further sends return `ChanErr.Closed`.
+up fn Chan.close[T](c: *Chan[T]) {
+    AcquireSRWLockExclusive((&c.srw) as *u8)
+    c.closed = true
+    WakeAllConditionVariable((&c.not_empty) as *u8)
+    WakeAllConditionVariable((&c.not_full) as *u8)
+    ReleaseSRWLockExclusive((&c.srw) as *u8)
+}
+
+/// Return the current number of buffered items in `c`.
+up fn Chan.len[T](c: *Chan[T]) -> i64 {
+    AcquireSRWLockExclusive((&c.srw) as *u8)
+    let n = c.len
+    ReleaseSRWLockExclusive((&c.srw) as *u8)
+    return n
+}
+
+/// Send `val` into `c`, blocking while full until space opens or `c` is closed.
+up fn Chan.send[T](c: *Chan[T], val: T) -> void ! ChanErr {
+    AcquireSRWLockExclusive((&c.srw) as *u8)
+    loop c.len == c.cap && !c.closed {
+        let _ = SleepConditionVariableSRW((&c.not_full) as *u8, (&c.srw) as *u8, INFINITE, 0)
+    }
+    if c.closed {
+        ReleaseSRWLockExclusive((&c.srw) as *u8)
+        return err(ChanErr.Closed)
+    }
+    c.buf[c.tail] = val
+    c.tail = (c.tail + 1) % c.cap
+    c.len += 1
+    WakeConditionVariable((&c.not_empty) as *u8)
+    ReleaseSRWLockExclusive((&c.srw) as *u8)
+    return ok()
+}
+
+/// Non-blocking send: immediately returns `ChanErr.Full` if full or `ChanErr.Closed` if closed.
+up fn Chan.try_send[T](c: *Chan[T], val: T) -> void ! ChanErr {
+    AcquireSRWLockExclusive((&c.srw) as *u8)
+    if c.closed {
+        ReleaseSRWLockExclusive((&c.srw) as *u8)
+        return err(ChanErr.Closed)
+    }
+    if c.len == c.cap {
+        ReleaseSRWLockExclusive((&c.srw) as *u8)
+        return err(ChanErr.Full)
+    }
+    c.buf[c.tail] = val
+    c.tail = (c.tail + 1) % c.cap
+    c.len += 1
+    WakeConditionVariable((&c.not_empty) as *u8)
+    ReleaseSRWLockExclusive((&c.srw) as *u8)
+    return ok()
+}
+
+/// Receive the next item from `c`, blocking while empty until an item arrives or `c` is closed & drained.
+up fn Chan.recv[T](c: *Chan[T]) -> T ! ChanErr {
+    AcquireSRWLockExclusive((&c.srw) as *u8)
+    loop c.len == 0 && !c.closed {
+        let _ = SleepConditionVariableSRW((&c.not_empty) as *u8, (&c.srw) as *u8, INFINITE, 0)
+    }
+    if c.len == 0 && c.closed {
+        ReleaseSRWLockExclusive((&c.srw) as *u8)
+        return err(ChanErr.Closed)
+    }
+    let val = c.buf[c.head]
+    c.head = (c.head + 1) % c.cap
+    c.len -= 1
+    WakeConditionVariable((&c.not_full) as *u8)
+    ReleaseSRWLockExclusive((&c.srw) as *u8)
+    return ok(val)
+}
+
+/// Non-blocking receive: returns `ChanErr.Empty` if open & empty, or `ChanErr.Closed` if closed & drained.
+up fn Chan.try_recv[T](c: *Chan[T]) -> T ! ChanErr {
+    AcquireSRWLockExclusive((&c.srw) as *u8)
+    if c.len == 0 {
+        let is_closed = c.closed
+        ReleaseSRWLockExclusive((&c.srw) as *u8)
+        if is_closed {
+            return err(ChanErr.Closed)
+        }
+        return err(ChanErr.Empty)
+    }
+    let val = c.buf[c.head]
+    c.head = (c.head + 1) % c.cap
+    c.len -= 1
+    WakeConditionVariable((&c.not_full) as *u8)
+    ReleaseSRWLockExclusive((&c.srw) as *u8)
+    return ok(val)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test type ProdCtx = {
+    ch: *Chan[i64],
+    start: i64,
+    end: i64,
+}
+
+test type ConsCtx = {
+    ch: *Chan[i64],
+    total: *i64,
+}
+
+test fn producer(arg: *u8) -> u32 {
+    let ctx = arg as *ProdCtx
+    var i = ctx.start
+    loop i <= ctx.end {
+        let _ = ctx.ch.send(i) catch { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+test fn consumer(arg: *u8) -> u32 {
+    let ctx = arg as *ConsCtx
+    var local_sum: i64 = 0
+    loop {
+        var done = false
+        let v = ctx.ch.recv() catch {
+            done = true
+            0
+        }
+        if done {
+            break
+        }
+        local_sum += v
+    }
+    let _ = atomic.fetch_add(ctx.total, local_sum, atomic.Order.SeqCst)
+    return 0
+}
+
+test "chan" {
+    // 1. Non-blocking try_send / try_recv bounds check
+    var ch = Chan.new[i64](&testing.alloc, 2)
+    defer ch.free()
+
+    var errs: i64 = 0
+    let _ = ch.try_recv() catch |e| {
+        if e == ChanErr.Empty { errs += 1 }
+        0
+    }
+    let _ = ch.try_send(10) catch { assert(false)
+    return }
+    let _ = ch.try_send(20) catch { assert(false)
+    return }
+    assert(ch.len() == 2)
+    let _ = ch.try_send(30) catch |e| {
+        if e == ChanErr.Full { errs += 1 }
+        0
+    }
+    let a = ch.try_recv() catch { assert(false)
+    return }
+    let b = ch.try_recv() catch { assert(false)
+    return }
+    assert(a == 10 && b == 20 && errs == 2)
+
+    // 2. Multi-threaded MPMC bounded channel: 2 producers (1..=500, 501..=1000) -> 2 consumers
+    // Tiny capacity = 8 forces real OS condition-variable blocking & backpressure!
+    var mpmc = Chan.new[i64](&testing.alloc, 8)
+    defer mpmc.free()
+
+    var total: i64 = 0
+    var p1 = ProdCtx { ch: &mpmc, start: 1, end: 500 }
+    var p2 = ProdCtx { ch: &mpmc, start: 501, end: 1000 }
+    var c1 = ConsCtx { ch: &mpmc, total: &total }
+    var c2 = ConsCtx { ch: &mpmc, total: &total }
+
+    let tc1 = sync.spawn(consumer, (&c1) as *u8)
+    let tc2 = sync.spawn(consumer, (&c2) as *u8)
+    let tp1 = sync.spawn(producer, (&p1) as *u8)
+    let tp2 = sync.spawn(producer, (&p2) as *u8)
+
+    tp1.join()
+    tp2.join()
+    mpmc.close()
+    tc1.join()
+    tc2.join()
+
+    // Sum 1..=1000 = 500500
+    assert(total == 500500)
+
+    // Sending to closed channel must return ChanErr.Closed
+    var closed_err: i64 = 0
+    let _ = mpmc.send(99) catch |e| {
+        if e == ChanErr.Closed { closed_err = 1 }
+        0
+    }
+    assert(closed_err == 1)
+
+    outln("chan_ok")
+    assert(same_text(printed(), "chan_ok\n"))
+}

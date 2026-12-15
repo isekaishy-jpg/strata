@@ -1,0 +1,634 @@
+//! The job system under the resource manager: a slot allocator, a job record, a lock-free
+//! multi-producer multi-consumer job queue, and the two small synchronisation objects the
+//! resource manager hands around (`Notification`, `Fence`).
+//!
+//! Ported from miniaudio 0.11.26 (`ma_fence` 18385, `ma_async_notification` 18526, the
+//! slot allocator 18660, `ma_job` 18925, `ma_job_queue` 19055; headers at 6256 and 6336).
+//!
+//! # Threads
+//!
+//! `Queue.post` may be called from any thread, including the audio thread: it takes no lock
+//! and allocates nothing (jobs are copied into slots reserved by `queue_new`). The
+//! blocking mode also releases a Windows semaphore on every post, which never blocks.
+//! `Queue.next` may be called from any number of threads. Everything else (`queue_new`,
+//! `Queue.free`, `Fence`/`Notification` creation) is for non-audio threads.
+//!
+//! # Deviations from miniaudio
+//!
+//! * **Lock-free for real.** miniaudio ships the Michael and Scott queue below but wraps
+//!   it in a spinlock by default, because its lock-free mode has a known bug (see the
+//!   `BUG` note at 19350). The bug is an ABA on the `next` link: a freed slot gets its
+//!   `next` reset to the constant "none", so a thread that read the old "none" before the
+//!   slot was recycled can still win its compare-and-swap and link a job onto a node that
+//!   is no longer in the list, losing the job. Here a recycled slot's "none" carries the
+//!   slot's new reference count, so a stale expected value never matches. There is no
+//!   spinlock. `tests/audio_resource.str` stresses this with several producers.
+//! * **Blocking waits time out.** `Queue.next` takes a timeout in milliseconds
+//!   (negative waits forever) and fails with `Timeout` instead of hanging. miniaudio's
+//!   `ma_job_queue_next` waits on the semaphore without a limit.
+//! * **The job procedure travels with the job.** miniaudio keeps a global table of
+//!   procedures indexed by the job code (`g_jobVTable`). A module-level table of function
+//!   values is not a constant in Strata, and a table here would have to name the resource
+//!   manager (which depends on this module), so each `Job` carries its own `proc`.
+//!   `Job.process` still rejects a code outside the known range, as `ma_job_process` does.
+//!   The AAudio reroute job type is not ported (Android only).
+//! * **A quit job is reported as `Next.Quit`**, not as `MA_CANCELLED` (`AudioErr` has no
+//!   such case). It is re-posted exactly as in miniaudio so every consumer sees it.
+//! * A full queue fails with `OutOfMemory`, which is what the slot allocator reports.
+//!   Slot indexes are 16 bits wide in the link words, so a capacity above 65534 is
+//!   `InvalidArgs`.
+//! * The slot allocator marks the unused bits of its last group as taken when it is
+//!   created instead of detecting them (and leaking a count) when one is picked.
+//! * `Notification` is one record for all three of miniaudio's kinds (poll, event and
+//!   callback) instead of three structs with a shared callback table.
+
+use std.mem
+use std.time
+use core
+use std.atomic
+
+extern "kernel32.dll" fn CreateEventA(attrs: ?*u8, manual: i32, initial: i32, name: ?*u8) -> ?*u8
+extern "kernel32.dll" fn SetEvent(h: ?*u8) -> i32
+extern "kernel32.dll" fn WaitForSingleObject(h: ?*u8, ms: u32) -> u32
+extern "kernel32.dll" fn CloseHandle(h: ?*u8) -> i32
+extern "kernel32.dll" fn CreateSemaphoreA(attrs: ?*u8, initial: i32, max: i32, name: ?*u8) -> ?*u8
+extern "kernel32.dll" fn ReleaseSemaphore(h: ?*u8, count: i32, prev: ?*u8) -> i32
+extern "kernel32.dll" fn Sleep(ms: u32)
+extern "kernel32.dll" fn SwitchToThread() -> i32
+
+// ---------------------------------------------------------------------------------
+// Small helpers (shared with resource.str)
+
+/// An atomic load of a word.
+up fn aload(p: *i64) -> i64 {
+    return atomic.fetch_add(p, 0, atomic.Order.SeqCst)
+}
+
+/// An atomic store of a word (a compare-and-swap loop, so it is a full barrier).
+up fn astore(p: *i64, v: i64) {
+    loop {
+        let old = atomic.fetch_add(p, 0, atomic.Order.SeqCst)
+        if atomic.compare_exchange(p, old, v, atomic.Order.SeqCst) == old { return }
+    }
+}
+
+/// An atomic compare-and-swap. True if `p` held `expected` and now holds `desired`.
+up fn acas(p: *i64, expected: i64, desired: i64) -> bool {
+    return atomic.compare_exchange(p, expected, desired, atomic.Order.SeqCst) == expected
+}
+
+/// An atomic add. Returns the value before the add.
+up fn aadd(p: *i64, delta: i64) -> i64 {
+    return atomic.fetch_add(p, delta, atomic.Order.SeqCst)
+}
+
+/// A monotonic clock in milliseconds.
+up fn now_ms() -> i64 {
+    return time.now_ns() / 1000000
+}
+
+up fn sleep_ms(ms: i64) {
+    Sleep(ms as u32)
+}
+
+/// Let another thread run (`ma_yield`).
+up fn yield_now() {
+    SwitchToThread()
+}
+
+/// Wait on a Windows handle. Negative `timeout_ms` waits forever. True if signalled.
+up fn wait_handle(h: ?*u8, timeout_ms: i64) -> bool {
+    if h == null { return false }
+    if timeout_ms < 0 {
+        let inf: u32 = 0xFFFFFFFF
+        return WaitForSingleObject(h, inf) == 0
+    }
+    return WaitForSingleObject(h, timeout_ms as u32) == 0
+}
+
+// ---------------------------------------------------------------------------------
+// Fence (`ma_fence`)
+
+let FENCE_COUNTER_MAX: i64 = 0x7FFFFFFF
+
+/// A counter that is locked while it is above zero: `acquire` when an operation starts,
+/// `release` when it ends, `wait` for all of them. Do not copy it once it is in use.
+up type Fence = {
+    counter: i64,
+    /// Auto-reset event, signalled when the counter reaches zero.
+    event: ?*u8,
+}
+
+up fn Fence.new() -> Fence ! core.AudioErr {
+    let ev = CreateEventA(null, 0, 0, null)
+    if ev == null { return err(core.AudioErr.Error) }
+    return ok(Fence { counter: 0, event: ev })
+}
+
+up fn Fence.free(self: *Fence) {
+    if self.event != null { CloseHandle(self.event) }
+    self.event = null
+}
+
+up fn Fence.acquire(self: *Fence) -> void ! core.AudioErr {
+    loop {
+        let old = aload(&self.counter)
+        if old >= FENCE_COUNTER_MAX { return err(core.AudioErr.OutOfRange) }
+        if acas(&self.counter, old, old + 1) { return ok() }
+    }
+}
+
+up fn Fence.release(self: *Fence) -> void ! core.AudioErr {
+    // The handle is read before the count drops: a waiter may free the fence after it.
+    let ev = self.event
+    loop {
+        let old = aload(&self.counter)
+        if old <= 0 { return err(core.AudioErr.InvalidOperation) }
+        if acas(&self.counter, old, old - 1) {
+            if old == 1 { SetEvent(ev) }
+            return ok()
+        }
+    }
+}
+
+up fn Fence.count(self: *Fence) -> i64 {
+    return aload(&self.counter)
+}
+
+/// Wait for the counter to reach zero, for at most `timeout_ms` (negative: forever). True
+/// if it did. The event can be taken by a different waiter, so the counter is re-read
+/// every 20 ms rather than trusting one wake-up.
+up fn Fence.wait(self: *Fence, timeout_ms: i64) -> bool {
+    let start = now_ms()
+    loop {
+        if aload(&self.counter) == 0 { return true }
+        var slice: i64 = 20
+        if timeout_ms >= 0 {
+            let left = timeout_ms - (now_ms() - start)
+            if left <= 0 { return false }
+            if left < slice { slice = left }
+        }
+        let _ = wait_handle(self.event, slice)
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Notification (`ma_async_notification` and its poll and event kinds)
+
+fn no_notify(n: *Notification) {}
+
+/// Something that is told when an asynchronous step is done. Three kinds, picked by the
+/// constructor: a polled flag, an event that can be waited on, or a callback. Every kind
+/// also has the flag, so `is_signalled` and `wait` work on all of them. Do not copy it
+/// once it is in use.
+up type Notification = {
+    signalled: i64,
+    /// Manual-reset event, or null for the poll and callback kinds.
+    event: ?*u8,
+    callback: fn(*Notification),
+    has_callback: bool,
+    user: ?*u8,
+}
+
+/// `ma_async_notification_poll`.
+up fn Notification.poll() -> Notification {
+    return Notification { signalled: 0, event: null, callback: no_notify, has_callback: false, user: null }
+}
+
+/// `ma_async_notification_event`.
+up fn Notification.event() -> Notification ! core.AudioErr {
+    let ev = CreateEventA(null, 1, 0, null)
+    if ev == null { return err(core.AudioErr.Error) }
+    return ok(Notification { signalled: 0, event: ev, callback: no_notify, has_callback: false, user: null })
+}
+
+/// A notification that calls `f(&notification)` when signalled. `user` is for `f`.
+up fn notification_callback(f: fn(*Notification), user: ?*u8) -> Notification {
+    return Notification { signalled: 0, event: null, callback: f, has_callback: true, user: user }
+}
+
+up fn Notification.free(self: *Notification) {
+    if self.event != null { CloseHandle(self.event) }
+    self.event = null
+}
+
+/// Signal it. The notification may be freed by another thread as soon as the flag is
+/// set, so the flag is the last thing touched (a callback notification has no waiter and
+/// sets it first, so the callback can see it).
+up fn Notification.signal(self: *Notification) {
+    let ev = self.event
+    if self.has_callback {
+        astore(&self.signalled, 1)
+        let cb = self.callback
+        cb(self)
+        return
+    }
+    // The event goes first and the flag last: a waiter that sees the flag may free the
+    // notification (and close the event) at once.
+    if ev != null { SetEvent(ev) }
+    astore(&self.signalled, 1)
+}
+
+up fn Notification.is_signalled(self: *Notification) -> bool {
+    return aload(&self.signalled) != 0
+}
+
+/// Wait until it is signalled, for at most `timeout_ms` (negative: forever). True if it is.
+up fn Notification.wait(self: *Notification, timeout_ms: i64) -> bool {
+    let start = now_ms()
+    loop {
+        if aload(&self.signalled) != 0 { return true }
+        var slice: i64 = 20
+        if timeout_ms >= 0 {
+            let left = timeout_ms - (now_ms() - start)
+            if left <= 0 { return false }
+            if left < slice { slice = left }
+        }
+        let event_ = self.event
+        if event_ != null {
+            let _ = wait_handle(event_, slice)
+        } else {
+            // A poll or callback notification has nothing to block on.
+            Sleep(1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Slot allocator (`ma_slot_allocator`)
+//
+// Hands out indexes into a fixed array. A slot value is `(count << 32) | index`: the
+// count goes up by one every time the index is handed out, which is what keeps a stale
+// reference to a recycled index from looking current in the queue below.
+
+/// Bitfields are 32 bits wide and kept in 64-bit words so they can use the 64-bit
+/// compare-and-swap.
+up type SlotAllocator = {
+    groups: ?*i64,
+    slots: ?*i64,
+    ngroups: i64,
+    count: i64,
+    capacity: i64,
+    /// Where `groups` and `slots` live.
+    alloc: mem.Allocator,
+}
+
+// `slots` of a `SlotAllocator` whose `slots` is set: using one without is a bug.
+fn slots_of(owner: *SlotAllocator) -> *i64 {
+    let p = owner.slots
+    if p == null {
+        panic("a SlotAllocator used without its slots")
+    }
+    return p
+}
+
+// `groups` of a `SlotAllocator` whose `groups` is set: using one without is a bug.
+fn groups_of(owner: *SlotAllocator) -> *i64 {
+    let p = owner.groups
+    if p == null {
+        panic("a SlotAllocator used without its groups")
+    }
+    return p
+}
+
+// `n` words from `alloc`, all zero, or `OutOfMemory`.
+fn zeroed_words(alloc: mem.Allocator, n: i64) -> *i64 ! core.AudioErr {
+    let p = mem.alloc_zeroed(alloc, (n * 8) as u64, 8)
+    if p == null { return err(core.AudioErr.OutOfMemory) }
+    return ok(p as *i64)
+}
+
+/// `ma_slot_allocator_init`, its bitfields and counters from `alloc`. Fails with
+/// `InvalidArgs` for zero capacity.
+up fn SlotAllocator.new(alloc: mem.Allocator, capacity: i64) -> SlotAllocator ! core.AudioErr {
+    if capacity <= 0 { return err(core.AudioErr.InvalidArgs) }
+    let ngroups = (capacity + 31) / 32
+    // Zeroed: every slot starts free with a count of 0.
+    let groups = try zeroed_words(alloc, ngroups)
+    let slots = zeroed_words(alloc, capacity) catch |e| {
+        mem.free_array[i64](alloc, groups, ngroups)
+        return err(e)
+    }
+    // The bits past `capacity` in the last group do not name a slot: mark them taken.
+    let used = capacity - (ngroups - 1) * 32
+    if used < 32 {
+        groups[ngroups - 1] = 0xFFFFFFFF ^ ((1 << used) - 1)
+    }
+    return ok(SlotAllocator { groups: groups, slots: slots, ngroups: ngroups, count: 0, capacity: capacity, alloc: alloc })
+}
+
+up fn SlotAllocator.free(self: *SlotAllocator) {
+    let groups = self.groups
+    if groups != null { mem.free_array[i64](self.alloc, groups, self.ngroups) }
+    let slots = self.slots
+    if slots != null { mem.free_array[i64](self.alloc, slots, self.capacity) }
+    self.groups = null
+    self.slots = null
+}
+
+/// Take a free slot (`ma_slot_allocator_alloc`). `OutOfMemory` when all are taken.
+up fn SlotAllocator.take(self: *SlotAllocator) -> i64 ! core.AudioErr {
+    loop attempt in 0..2 {
+        loop g in 0..self.ngroups {
+            loop {
+                let old = aload(&groups_of(self)[g])
+                if old == 0xFFFFFFFF { break }
+                let free_bits = (0xFFFFFFFF ^ old) as u64
+                let bit = ctz_u64(free_bits) as i64
+                if acas(&groups_of(self)[g], old, old | (1 << bit)) {
+                    let _ = aadd(&self.count, 1)
+                    let index = g * 32 + bit
+                    // Only the thread that won the bit touches this counter.
+                    let rc = (slots_of(self)[index] + 1) & 0xFFFFFFFF
+                    slots_of(self)[index] = rc
+                    return ok((rc << 32) | index)
+                }
+            }
+        }
+        // Nothing found. If the allocator is not full another thread just freed one
+        // behind us, so look again.
+        if aload(&self.count) < self.capacity {
+            yield_now()
+        } else {
+            return err(core.AudioErr.OutOfMemory)
+        }
+    }
+    return err(core.AudioErr.OutOfMemory)
+}
+
+/// Give a slot back (`ma_slot_allocator_free`).
+up fn SlotAllocator.release(self: *SlotAllocator, slot: i64) -> void ! core.AudioErr {
+    let index = slot & 0xFFFFFFFF
+    let g = index >> 5
+    let bit = index & 31
+    if g >= self.ngroups { return err(core.AudioErr.InvalidArgs) }
+    loop aload(&self.count) > 0 {
+        let old = aload(&groups_of(self)[g])
+        let new_bits = old & (0xFFFFFFFF ^ (1 << bit))
+        if acas(&groups_of(self)[g], old, new_bits) {
+            let _ = aadd(&self.count, -1)
+            return ok()
+        }
+    }
+    // Nothing was allocated.
+    return err(core.AudioErr.InvalidOperation)
+}
+
+/// Slots in use.
+up fn SlotAllocator.in_use(self: *SlotAllocator) -> i64 {
+    return aload(&self.count)
+}
+
+// ---------------------------------------------------------------------------------
+// Jobs (`ma_job`)
+
+/// `ma_job_type`, with miniaudio's numbers. `JobType.count` is `MA_JOB_TYPE_COUNT`.
+up type JobType: u8 =
+    | Quit = 0
+    | Custom = 1
+    | RmLoadDataBufferNode = 2
+    | RmFreeDataBufferNode = 3
+    | RmPageDataBufferNode = 4
+    | RmLoadDataBuffer = 5
+    | RmFreeDataBuffer = 6
+    | RmLoadDataStream = 7
+    | RmFreeDataStream = 8
+    | RmPageDataStream = 9
+    | RmSeekDataStream = 10
+
+/// Payload words in a job. The union in miniaudio is at most 10 words wide.
+up let JOB_WORDS: i64 = 10
+
+fn no_proc(j: *Job) -> void ! core.AudioErr {
+    return ok()
+}
+
+/// A unit of work. The payload is `d`: words that hold integers or pointers cast to
+/// `i64`, whichever the job type needs (`ma_job.data`). `order` creates a data dependency
+/// between jobs on the same object; its use depends on the job type.
+up type Job = {
+    code: JobType,
+    /// The slot this job occupies in a queue (set by `post`).
+    slot: i64,
+    /// Link to the next job, as a slot value. Atomic; owned by the queue.
+    next: i64,
+    order: i64,
+    proc: fn(*Job) -> void ! core.AudioErr,
+    d: [10]i64,
+}
+
+/// What runs a job. Gets the copy the consumer owns.
+up type JobProc = fn(*Job) -> void ! core.AudioErr
+
+/// `ma_job_init`: a zeroed job of type `code`, to be run by `proc`.
+up fn Job.init(code: JobType, proc: JobProc) -> Job {
+    return Job { code: code, slot: 0, next: -1, order: 0, proc: proc, d: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+/// A job that runs `proc` with `d[0]` and `d[1]` set to `data0` and `data1`
+/// (`MA_JOB_TYPE_CUSTOM`).
+up fn Job.custom(proc: JobProc, data0: i64, data1: i64) -> Job {
+    var j = Job.init(JobType.Custom, proc)
+    j.d[0] = data0
+    j.d[1] = data1
+    return j
+}
+
+/// The job that tells job threads to stop (`MA_JOB_TYPE_QUIT`).
+up fn Job.quit() -> Job {
+    return Job.init(JobType.Quit, no_proc)
+}
+
+/// `ma_job_process`: run the job's procedure.
+up fn Job.process(self: *Job) -> void ! core.AudioErr {
+    return self.proc(self)
+}
+
+// ---------------------------------------------------------------------------------
+// Job queue (`ma_job_queue`)
+
+/// `MA_JOB_QUEUE_FLAG_NON_BLOCKING`: `next` never waits, and posting signals no
+/// semaphore. It fails with `NoDataAvailable` when empty.
+up type QueueFlags = distinct u32
+
+up let QUEUE_NON_BLOCKING: QueueFlags = 1
+
+/// The most jobs a queue can hold: link words keep a slot index in 16 bits and use
+/// `0xFFFF` for "no link".
+up let QUEUE_MAX_CAPACITY: i64 = 65534
+
+let NO_SLOT: i64 = 0xFFFF
+
+fn link_slot(v: i64) -> i64 {
+    return v & 0xFFFF
+}
+
+fn link_count(v: i64) -> i64 {
+    return (v >> 32) & 0xFFFFFFFF
+}
+
+/// `ma_job_queue_cas`: the new count is taken from the expected value, which is what
+/// defeats the ABA problem on the link words.
+fn link_cas(dst: *i64, expected: i64, desired: i64) -> bool {
+    let fresh = (desired & 0xFFFFFFFF) | (((link_count(expected) + 1) & 0xFFFFFFFF) << 32)
+    return acas(dst, expected, fresh)
+}
+
+/// What `Queue.next` found.
+up type Next = | Got | Quit
+
+/// A lock-free multi-producer multi-consumer job queue. Create with `queue_new`; it is
+/// shared by pointer between threads and must not be copied.
+up type Queue = {
+    flags: QueueFlags,
+    capacity: i64,
+    head: i64,
+    tail: i64,
+    /// Counts the jobs in a blocking queue; null when non-blocking.
+    sem: ?*u8,
+    slots: SlotAllocator,
+    /// `capacity` jobs from `alloc`.
+    jobs: ?*Job,
+    alloc: mem.Allocator,
+}
+
+// `jobs` of a `Queue` whose `jobs` is set: using one without is a bug.
+fn jobs_of(owner: *Queue) -> *Job {
+    let p = owner.jobs
+    if p == null {
+        panic("a Queue used without its jobs")
+    }
+    return p
+}
+
+/// `ma_job_queue_init`, the queue and its jobs from `alloc`. `flags` is 0 or
+/// `QUEUE_NON_BLOCKING`.
+up fn queue_new(alloc: mem.Allocator, flags: QueueFlags, capacity: i64) -> *Queue ! core.AudioErr {
+    if capacity <= 0 || capacity > QUEUE_MAX_CAPACITY { return err(core.AudioErr.InvalidArgs) }
+    let q = mem.alloc_array[Queue](alloc, 1)
+    let a = SlotAllocator.new(alloc, capacity) catch |e| {
+        mem.free_array[Queue](alloc, q, 1)
+        return err(e)
+    }
+    q.alloc = alloc
+    q.slots = a
+    q.flags = flags
+    q.capacity = capacity
+    // Zeroed: the dummy node's links are read before anything is posted.
+    let jobs = mem.alloc_zeroed(alloc, (capacity * sizeof(Job)) as u64, alignof(Job) as u64)
+    if jobs == null {
+        q.slots.free()
+        mem.free_array[Queue](alloc, q, 1)
+        return err(core.AudioErr.OutOfMemory)
+    }
+    q.jobs = jobs as *Job
+    q.sem = null
+    if (flags & QUEUE_NON_BLOCKING) == 0 {
+        q.sem = CreateSemaphoreA(null, 0, 0x7FFFFFFF, null)
+        if q.sem == null {
+            mem.free_array[Job](alloc, jobs_of(q), capacity)
+            q.slots.free()
+            mem.free_array[Queue](alloc, q, 1)
+            return err(core.AudioErr.Error)
+        }
+    }
+    // The list starts with a dummy node: the slot every enqueue and dequeue pivots on.
+    let first = q.slots.take() catch |e| { return err(e) }
+    jobs_of(q)[link_slot(first)].next = (link_count(first) << 32) | NO_SLOT
+    q.head = first
+    q.tail = first
+    return ok(q)
+}
+
+/// `ma_job_queue_uninit`.
+up fn Queue.free(self: *Queue) {
+    if self.sem != null { CloseHandle(self.sem) }
+    let alloc = self.alloc
+    let jobs = self.jobs
+    if jobs != null { mem.free_array[Job](alloc, jobs, self.capacity) }
+    self.slots.free()
+    mem.free_array[Queue](alloc, self, 1)
+}
+
+/// `ma_job_queue_post`: append a copy of `job`. Lock-free; safe on any thread.
+up fn Queue.post(self: *Queue, job: *Job) -> void ! core.AudioErr {
+    let slot = try self.slots.take()
+    let idx = link_slot(slot)
+    // The job goes into memory first, then onto the list.
+    jobs_of(self)[idx] = job.*
+    jobs_of(self)[idx].slot = slot
+    // A recycled slot's "none" carries its new count (the ABA fix described above).
+    astore(&jobs_of(self)[idx].next, (link_count(slot) << 32) | NO_SLOT)
+
+    var tail: i64 = 0
+    loop {
+        tail = aload(&self.tail)
+        let next = aload(&jobs_of(self)[link_slot(tail)].next)
+        if tail == aload(&self.tail) {
+            if link_slot(next) == NO_SLOT {
+                if link_cas(&jobs_of(self)[link_slot(tail)].next, next, slot) { break }
+            } else {
+                // The tail is lagging: help move it on.
+                let _ = link_cas(&self.tail, tail, link_slot(next))
+            }
+        }
+    }
+    let _ = link_cas(&self.tail, tail, slot)
+
+    // Signal last: a consumer that wakes must find the job linked.
+    let sem_ = self.sem
+    if sem_ != null {
+        ReleaseSemaphore(sem_, 1, null)
+    }
+    return ok()
+}
+
+/// `ma_job_queue_next`: take the next job into `out`. A blocking queue waits up to
+/// `timeout_ms` (negative: forever) and fails with `Timeout`; a non-blocking one fails
+/// with `NoDataAvailable` at once when empty. A quit job is put back for the other
+/// consumers, copied to `out`, and reported as `Next.Quit`.
+up fn Queue.next(self: *Queue, out: *Job, timeout_ms: i64) -> Next ! core.AudioErr {
+    let sem_ = self.sem
+    if sem_ != null {
+        if !wait_handle(sem_, timeout_ms) { return err(core.AudioErr.Timeout) }
+    }
+    var head: i64 = 0
+    loop {
+        head = aload(&self.head)
+        let tail = aload(&self.tail)
+        let next = aload(&jobs_of(self)[link_slot(head)].next)
+        if head == aload(&self.head) {
+            if link_slot(head) == link_slot(tail) {
+                if link_slot(next) == NO_SLOT { return err(core.AudioErr.NoDataAvailable) }
+                // The tail is lagging: help move it on.
+                let _ = link_cas(&self.tail, tail, link_slot(next))
+            } else if link_slot(next) != NO_SLOT {
+                // Copy before the swap: after it the slot belongs to this thread's
+                // successors. A copy made while the slot was recycled is discarded
+                // because the swap fails.
+                out.* = jobs_of(self)[link_slot(next)]
+                if link_cas(&self.head, head, link_slot(next)) { break }
+            }
+        }
+    }
+    // The old dummy node is free again. The job just taken now sits in the new one.
+    let _ = self.slots.release(head)
+
+    if out.code == JobType.Quit {
+        let copy = out.*
+        let _ = self.post(&copy)
+        return ok(Next.Quit)
+    }
+    return ok(Next.Got)
+}
+
+/// True if no job is waiting (a snapshot: producers may race it).
+up fn Queue.is_empty(self: *Queue) -> bool {
+    let head = aload(&self.head)
+    return link_slot(aload(&jobs_of(self)[link_slot(head)].next)) == NO_SLOT
+}
+
+/// Jobs allocated in the queue, counting the dummy node (a snapshot).
+up fn Queue.slots_in_use(self: *Queue) -> i64 {
+    return self.slots.in_use()
+}

@@ -1,0 +1,115 @@
+//! Stage 9 tests: glTF 2.0 decoded adapter (shuffled joints, column-major matrices,
+//! sheared matrix rejection, shared samplers, multi-target morph unpacking, nonidentity
+//! mesh transform) and self-contained glTF 2.0 JSON + base64 fixture output.
+use kit.anim.math as am
+use kit.anim.clip as ac
+use kit.anim.rig as ar
+use kit.anim.interchange as ai
+use kit.math.linalg as la
+use std.math
+use std.mem
+use std.fs
+
+fn near(a: f64, b: f64, eps: f64) -> bool { return math.abs_f64(a - b) <= eps }
+fn near_v3(a: la.Vec3, b: la.Vec3, eps: f64) -> bool {
+    return near(a.x, b.x, eps) && near(a.y, b.y, eps) && near(a.z, b.z, eps)
+}
+
+test "gltf adapter: shuffled nodes, column-major matrix, shared sampler, morph unpack, shear reject" {
+    let alloc = &mem.heap
+
+    // Shuffled nodes: child (0) listed BEFORE parent (1); parent uses column-major matrix (translate 0, 2, 0)
+    var parent_col = am.mat4_to_col_f32(am.Trs {
+        t: la.vec3(0.0, 2.0, 0.0),
+        r: am.Quat.identity(),
+        s: la.vec3(1.0, 1.0, 1.0),
+    }.to_mat4())
+
+    let nodes = [
+        ai.GltfNode {
+            name: "tip_asym",
+            parent: 1,
+            use_matrix: false,
+            trs: am.Trs { t: la.vec3(1.5, 0.25, -0.5), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) },
+        },
+        ai.GltfNode {
+            name: "root",
+            parent: -1,
+            use_matrix: true,
+            matrix_col: parent_col,
+        },
+    ]
+    let skin_joints = [1 as i32, 0 as i32]
+    var empty_ib = [[0.0 as f32; 16]; 1]
+    var skin = ai.GltfSkin { joints: skin_joints[0..2], inv_binds_col: empty_ib[0..0] }
+
+    var rig = ai.import_gltf_rig(alloc, nodes[0..2], &skin) catch { assert(false); return }
+    defer rig.destroy()
+    assert(rig.joint_count() == 2)
+    assert(rig.skin_count() == 2)
+
+    // Shared sampler driving both node 1 rotation AND 2-target morph weights
+    let ts = [0.0, 1.0]
+    let q0 = am.Quat.identity()
+    let q1 = am.Quat.from_axis_angle(la.vec3(0.0, 1.0, 0.0), am.PI * 0.5)
+    let rv = [q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w]
+    let mv = [0.0, 1.0,  0.8, 0.2] // 2 keys x 2 morph targets
+    let samplers = [
+        ai.GltfSampler { interp: ac.Interp.Linear, times: ts[0..2], values: rv[0..8] },
+        ai.GltfSampler { interp: ac.Interp.Linear, times: ts[0..2], values: mv[0..4] },
+    ]
+    let channels = [
+        ai.GltfChannel { sampler_idx: 0, target_node: 1, path: ac.ChannelKind.Rotation, morph_count: 1 },
+        ai.GltfChannel { sampler_idx: 1, target_node: 0, path: ac.ChannelKind.MorphWeight, morph_count: 2 },
+    ]
+    var clip = ai.import_gltf_clip(alloc, 90, samplers[0..2], channels[0..2]) catch { assert(false); return }
+    defer clip.free()
+
+    var pose = ar.Pose.new(alloc, &rig)
+    defer pose.destroy()
+    ar.sample_clip_to_pose(&clip, &rig, null, 1.0, &pose)
+    pose.eval_globals(&rig)
+
+    // At t=1.0, root rotated +90 deg Y: tip (1.5, 0.25, -0.5) -> (-0.5, 0.25, -1.5) + (0, 2, 0) = (-0.5, 2.25, -1.5)
+    let e_tip = rig.eval_index(0)
+    let tip_pos = pose.global.ptr[e_tip as i64].transform_point(la.vec3(0.0, 0.0, 0.0))
+    assert(near_v3(tip_pos, la.vec3(-0.5, 2.25, -1.5), 1e-5))
+
+    // Verify unpacked morph weights at t=0.5: target 0 = 0.4, target 1 = 0.6
+    let rest_mw = [0.0; 2]
+    var mw = [0.0; 2]
+    clip.sample_morphs(0, 0.5, rest_mw[0..2], mw[0..2], null)
+    assert(near(mw[0], 0.4, 1e-6))
+    assert(near(mw[1], 0.6, 1e-6))
+
+    // Verify sheared matrix is explicitly rejected!
+    var sheared = am.mat4_to_col_f32(la.Mat4.identity())
+    sheared[4] = 0.5 as f32 // shear X by 0.5*Y
+    let bad_nodes = [ai.GltfNode { name: "sheared", parent: -1, use_matrix: true, matrix_col: sheared }]
+    var rejected = false
+    var dummy = ai.import_gltf_rig(alloc, bad_nodes[0..1], null) catch {
+        rejected = true
+        return
+    }
+    dummy.destroy()
+    assert(rejected)
+}
+
+test "generate valid self-contained glTF 2.0 JSON + base64 fixture" {
+    let alloc = &mem.heap
+    var json = ai.build_asymmetric_gltf2_fixture(alloc)
+    defer json.free()
+    assert(json.len > 400)
+    // Verify it contains version 2.0 and embedded base64 data URI
+    let s = json.ptr[0..json.len] as str
+    var found_base64 = false
+    loop i in 0..(s.len - 6) {
+        if s[i] == 'b' && s[i + 1] == 'a' && s[i + 2] == 's' && s[i + 3] == 'e' && s[i + 4] == '6' && s[i + 5] == '4' {
+            found_base64 = true
+            break
+        }
+    }
+    assert(found_base64)
+    _ = fs.mkdir_all("examples/out/anim")
+    _ = fs.write_file("examples/out/anim/asymmetric_fixture.gltf", json.ptr[0..json.len])
+}

@@ -1,0 +1,803 @@
+//! Visual glyph runs extracted from a shaped line. All positions use physical pixels.
+use kit.text.font
+use kit.text.glyph
+use kit.text.paragraph
+use kit.text.typography
+use kit.pixelbuffer.buffer
+use std.mem
+use std.windows.Win32.Globalization as script
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.windows.Win32.Foundation as fnd
+
+// A cluster can have several glyphs or cover several UTF-8 scalars.
+up type Glyph = {
+    index: i32, start: i64, end: i64, advance: i32,
+    offset_x: i32, offset_y: i32, x: i32, baseline: i32,
+}
+
+up type Run = {
+    face: ?*font.Face = null, start: i64 = 0, end: i64 = 0, level: u8 = 0,
+    x: i32 = 0, baseline: i32 = 0, width: i32 = 0, tab: bool = false,
+    glyphs: ?*Glyph = null, count: i32 = 0,
+}
+
+// The face of a run that has been built: every built run has one.
+fn run_face(r: *Run) -> *font.Face {
+    let f = r.face
+    if f == null {
+        panic("a Run used before it was built")
+    }
+    return f
+}
+
+// `glyphs` of a `Run` whose `glyphs` is set: using one without is a bug.
+up fn Run.glyphs_of(owner: *Run) -> *Glyph {
+    let p = owner.glyphs
+    if p == null {
+        panic("a Run used without its glyphs")
+    }
+    return p
+}
+
+/// Runs and glyphs are in visual order. Retain the analysis for reduced baseline faces.
+up type GlyphLine = {
+    origin: i64 = 0, source: font.Line, runs: ?*Run = null, count: i32 = 0,
+    width: i32 = 0, height: i32 = 0, ascent: i32 = 0, missing: i64 = 0,
+}
+
+/// No runs yet; they will come from `alloc`, which the line's source keeps.
+up fn GlyphLine.new(alloc: mem.Allocator) -> GlyphLine {
+    return GlyphLine { source: font.Line.new(alloc) }
+}
+
+// `runs` of a `GlyphLine` whose `runs` is set: using one without is a bug.
+up fn GlyphLine.of(owner: *GlyphLine) -> *Run {
+    let p = owner.runs
+    if p == null {
+        panic("a GlyphLine used without its runs")
+    }
+    return p
+}
+
+up fn GlyphLine.free(self: *GlyphLine) {
+    // An empty line, as a moved-from row's is, holds nothing.
+    if self.runs == null && self.source.analysis == null && self.source.wide == null && self.source.owners == null { return }
+    let runs = self.runs
+    if runs != null {
+        loop i in 0..self.count as i64 {
+            let glyphs = runs[i].glyphs
+            if glyphs != null { mem.free_array[Glyph](self.source.alloc, glyphs, runs[i].count as i64) }
+        }
+        mem.free_array[Run](self.source.alloc, runs, self.count as i64)
+    }
+    let alloc = self.source.alloc
+    self.source.free()
+    self.* = GlyphLine.new(alloc)
+}
+
+type Part = {
+    first: i32, last: i32, analysis: script.SCRIPT_ANALYSIS, face: *font.Face, shift: i32,
+}
+
+// Intersect script items with the layout's own face boundaries. Tabs consume layout width alone.
+// The number of parts, or null when itemizing fails or the line's runs do not match its faces.
+fn split(line: *font.Line, parts: *Part, levels: *u8) -> ?i32 {
+    let items = mem.alloc_temp((line.units as i64 + 2) * sizeof(script.SCRIPT_ITEM)) as *script.SCRIPT_ITEM
+    defer mem.free_temp(items as ?*u8)
+    var control = script.SCRIPT_CONTROL {}
+    var state = script.SCRIPT_STATE {}
+    if line.direction == font.Direction.RightToLeft { state._bitfield = 1 }
+    var count: i32 = 0
+    if script.ScriptItemize(line.wide, line.units, line.units + 1, &control, &state, items, &count) < 0 { return null }
+    var n: i32 = 0
+    var style: i32 = 0
+    loop i in 0..count as i64 {
+        var first = items[i].iCharPos
+        let stop = items[i + 1].iCharPos
+        loop first < stop {
+            var face = line.selected
+            var handle = line.face
+            var shift: i32 = 0
+            var last = stop
+            if line.run_count > 0 {
+                loop style < line.run_count && line.runs_of()[style].last <= first { style += 1 }
+                if style == line.run_count { return null }
+                let r = &line.runs_of()[style]
+                face = r.native.selected
+                handle = r.native.face
+                shift = r.shift
+                if last > r.last { last = r.last }
+            }
+            if face == null || face.handle == null || face.handle != handle { return null }
+            if line.wide_of()[first] == 9 { last = first + 1 } else {
+                var u = first + 1
+                loop u < last && line.wide_of()[u] != 9 { u += 1 }
+                last = u
+            }
+            var analysis = items[i].a
+            // Preserve contextual joining at a face change within a script item.
+            if first > items[i].iCharPos && line.wide_of()[first - 1] != 9 { analysis._bitfield = analysis._bitfield | 0x1000 }
+            if last < stop && line.wide_of()[last] != 9 { analysis._bitfield = analysis._bitfield | 0x2000 }
+            levels[n] = (analysis.s._bitfield & 31) as u8
+            parts[n] = Part { first: first, last: last, analysis: analysis, face: face, shift: shift }
+            n += 1
+            first = last
+        }
+    }
+    return n
+}
+
+type Scratch = {
+    ids: *u16, clusters: *u16, attrs: *script.SCRIPT_VISATTR, advances: *i32, offsets: *script.GOFFSET,
+}
+
+// Shape and place return visual glyphs. Map each cluster back to its entire logical byte range.
+// Use the measured cluster width so custom tabs, tracking and justification survive extraction.
+fn emit(out: *GlyphLine, run: *Run, part: *Part, work: Scratch, widths: *i32, origin: i64) -> bool {
+    let line = &out.source
+    let length = part.last - part.first
+    let rtl = (part.analysis._bitfield & 0x400) != 0
+    var cursor = if rtl { length } else { 0 as i32 }
+    var pen = run.x
+    var g: i32 = 0
+    loop g < run.count {
+        let before = cursor
+        if rtl {
+            loop cursor > 0 && work.clusters[cursor - 1] as i32 == g { cursor -= 1 }
+        } else {
+            loop cursor < length && work.clusters[cursor] as i32 == g { cursor += 1 }
+        }
+        if cursor == before { return false }
+        let first = part.first + if rtl { cursor } else { before }
+        let last = part.first + if rtl { before } else { cursor }
+        var next = run.count
+        if rtl && cursor > 0 { next = work.clusters[cursor - 1] as i32 }
+        if !rtl && cursor < length { next = work.clusters[cursor] as i32 }
+        if next <= g || next > run.count { return false }
+        var desired: i64 = 0
+        loop u in first as i64..last as i64 { desired += widths[u] as i64 }
+        let stop = pen as i64 + desired
+        if stop < 0 || stop > 2147483647 { return false }
+        loop g < next {
+            let id = work.ids[g] as i32
+            if id == 0 { out.missing += 1 }
+            let advance = if g + 1 == next { stop - pen as i64 } else { work.advances[g] as i64 }
+            let dx = work.offsets[g].du
+            let dy = work.offsets[g].dv
+            let x = pen as i64 + dx as i64
+            let y = run.baseline as i64 - dy as i64
+            if x < -2147483648 || x > 2147483647 || y < -2147483648 || y > 2147483647 ||
+                pen as i64 + advance > 2147483647 || pen as i64 + advance < 0 { return false }
+            run.glyphs_of()[g] = Glyph { index: id, start: origin + line.offsets_of()[first] as i64,
+                end: origin + line.offsets_of()[last] as i64, advance: advance as i32, offset_x: dx,
+                offset_y: -dy, x: x as i32, baseline: y as i32 }
+            pen += advance as i32
+            g += 1
+        }
+    }
+    return pen == run.x + run.width
+}
+
+fn shape_part(out: *GlyphLine, run: *Run, part: *Part, widths: *i32, origin: i64) -> bool {
+    let line = &out.source
+    let length = part.last - part.first
+    if length > 65535 { return false }
+    let old = gdi.SelectObject(line.dc, part.face.handle)
+    if old == null { return false }
+    defer gdi.SelectObject(line.dc, old)
+    var cache: ?*u8 = null
+    defer script.ScriptFreeCache(&cache)
+    var capacity = length + length / 2 + 16
+    loop {
+        if capacity > 65535 { capacity = 65535 }
+        // All arrays share a temporary allocation. Place the 32-bit arrays first.
+        let n = capacity as i64
+        let raw = mem.alloc_temp(n * 16 + length as i64 * 2)
+        defer mem.free_temp(raw)
+        let w = Scratch { offsets: raw as *script.GOFFSET, advances: &raw[n * 8] as *i32,
+            ids: &raw[n * 12] as *u16, attrs: &raw[n * 14] as *script.SCRIPT_VISATTR,
+            clusters: &raw[n * 16] as *u16 }
+        var a = part.analysis
+        var hr = script.ScriptShape(line.dc, &cache, &line.wide_of()[part.first], length, capacity,
+            &a, w.ids, w.clusters, w.attrs, &run.count)
+        if hr == script.USP_E_SCRIPT_NOT_IN_FONT {
+            // Keep the requested face and bidi flags. Never apply glyph IDs from an unknown linked face.
+            a = part.analysis
+            a._bitfield = a._bitfield & 0xFC00
+            hr = script.ScriptShape(line.dc, &cache, &line.wide_of()[part.first], length, capacity,
+                &a, w.ids, w.clusters, w.attrs, &run.count)
+        }
+        if hr == fnd.E_OUTOFMEMORY && capacity < 65535 { capacity *= 2
+            continue }
+        if hr < 0 || run.count <= 0 || run.count > capacity || (a._bitfield & 0x8000) != 0 { return false }
+        var abc = gdi.ABC {}
+        if script.ScriptPlace(line.dc, &cache, w.ids, run.count, w.attrs, &a, w.advances, w.offsets, &abc) < 0 { return false }
+        run.glyphs = mem.alloc_array[Glyph](out.source.alloc, run.count as i64)
+        return emit(out, run, part, w, widths, origin)
+    }
+}
+
+fn build(out: *GlyphLine, source: ?*font.Line, origin: i64) -> bool {
+    if source == null || source.dc == null || origin < 0 || origin > 9223372036854775807 - source.bytes as i64 { return false }
+    if !source.share_to(&out.source) { return false }
+    out.origin = origin
+    out.width = source.width
+    out.height = source.height
+    out.ascent = source.ascent
+    if source.units == 0 { return true }
+    let n = source.units as i64
+    let parts = mem.alloc_temp(n * sizeof(Part)) as *Part
+    defer mem.free_temp(parts as ?*u8)
+    let levels = mem.alloc_temp(n)
+    defer mem.free_temp(levels)
+    let order = mem.alloc_temp(n * 4) as *i32
+    defer mem.free_temp(order as ?*u8)
+    let widths = mem.alloc_temp(n * 4) as *i32
+    defer mem.free_temp(widths as ?*u8)
+    let count = split(source, parts, levels)
+    if count == null || count <= 0 || script.ScriptLayout(count, levels, order, null) < 0 || !source.logical_widths(widths) { return false }
+    // Zeroed: a run whose glyphs are not made yet has none to free if the build fails.
+    let runs = mem.alloc_zeroed(out.source.alloc, (count as i64 * sizeof(Run)) as u64, alignof(Run) as u64)
+    if runs == null { return false }
+    out.runs = runs as *Run
+    out.count = count
+    var x: i64 = 0
+    loop i in 0..count as i64 {
+        let part = &parts[order[i]]
+        let r = &out.of()[i]
+        r.face = part.face
+        r.level = levels[order[i]]
+        r.start = origin + source.offsets_of()[part.first] as i64
+        r.end = origin + source.offsets_of()[part.last] as i64
+        r.x = x as i32
+        r.baseline = source.ascent - part.shift
+        loop u in part.first as i64..part.last as i64 { x += widths[u] as i64 }
+        if x < r.x as i64 || x > 2147483647 { return false }
+        r.width = x as i32 - r.x
+        r.tab = source.wide_of()[part.first] == 9
+        if !r.tab && !shape_part(out, r, part, widths, origin) { return false }
+    }
+    return true
+}
+
+/// Extract a snapshot with document-relative byte offsets. Failed builds preserve the old runs.
+up fn GlyphLine.extract(self: *GlyphLine, source: *font.Line, origin: i64) -> bool {
+    var next = GlyphLine.new(self.source.alloc)
+    if !build(&next, source, origin) { next.free()
+        return false }
+    self.free()
+    self.* = next
+    return true
+}
+
+up fn GlyphLine.draw(self: *GlyphLine, pixels: buffer.Pixels, x: i32, y: i32, rgb: u32, opacity: u8, clip: fnd.RECT) -> bool {
+    if !pixels.valid() || self.source.dc == null { return false }
+    if opacity == 0 || clip.left >= clip.right || clip.top >= clip.bottom { return true }
+    loop i in 0..self.count as i64 {
+        let r = &self.of()[i]
+        loop k in 0..r.count as i64 {
+            let g = &r.glyphs_of()[k]
+            let left = x as i64 + g.x as i64
+            let baseline = y as i64 + g.baseline as i64
+            if left < -2147483648 || left > 2147483647 || baseline < -2147483648 || baseline > 2147483647 { continue }
+            let mask = run_face(r).rasterize(self.source.dc, g.index)
+            if mask == null || !mask.draw(pixels, left as i32, baseline as i32, rgb, opacity, clip) { return false }
+        }
+    }
+    return true
+}
+
+up type GlyphRow = {
+    start: i64 = 0, end: i64 = 0, x: i32 = 0, y: i32 = 0, line: GlyphLine,
+    rtl: bool = false, ellipsis: bool = false, marker_x: i32 = 0,
+}
+
+/// A snapshot of the layout's resident rows. All external faces and their DC must remain alive.
+up type Paragraph = {
+    // Number of resident rows retained by the last successful update. Full extraction resets it.
+    bytes: i64 = 0, reused: i64 = 0,
+    rows: ?*GlyphRow = null, count: i64 = 0, marker: GlyphLine,
+    clip_box: bool = false, box_width: i32 = 0, box_height: i32 = 0, missing: i64 = 0,
+    // How many rows `rows` has room for, from `alloc`.
+    rows_n: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+/// No rows yet; they will come from `alloc`.
+up fn Paragraph.new(alloc: mem.Allocator) -> Paragraph {
+    return Paragraph { marker: GlyphLine.new(alloc), alloc: alloc }
+}
+
+// `rows` of a `Paragraph` whose `rows` is set: using one without is a bug.
+up fn Paragraph.rows_of(owner: *Paragraph) -> *GlyphRow {
+    let p = owner.rows
+    if p == null {
+        panic("a Paragraph used without its rows")
+    }
+    return p
+}
+
+up fn Paragraph.free(self: *Paragraph) {
+    let rows = self.rows
+    if rows != null {
+        loop i in 0..self.count { rows[i].line.free() }
+        mem.free_array[GlyphRow](self.alloc, rows, self.rows_n)
+    }
+    self.marker.free()
+    self.* = Paragraph.new(self.alloc)
+}
+
+fn row_rtl(layout: *paragraph.Layout, index: i64) -> bool {
+    return if layout.formatted { layout.rows_of()[index].rtl } else { layout.direction == font.Direction.RightToLeft }
+}
+
+// A retained native analysis is immutable and cannot have its address recycled while
+// the snapshot is alive. Empty rows have no analysis, so compare their face and metrics too.
+fn same_line(a: *font.Line, b: *font.Line) -> bool {
+    return a.analysis == b.analysis && a.runs == b.runs && a.advances == b.advances &&
+        a.dc == b.dc && a.face == b.face && a.selected == b.selected && a.direction == b.direction &&
+        a.bytes == b.bytes && a.width == b.width && a.height == b.height && a.ascent == b.ascent
+}
+
+// The snapshot API exposes absolute offsets. Move them together without reshaping.
+fn rebase(line: *GlyphLine, origin: i64) {
+    if origin == line.origin { return }
+    let delta = origin - line.origin
+    line.origin = origin
+    loop i in 0..line.count as i64 {
+        let r = &line.of()[i]
+        r.start += delta
+        r.end += delta
+        loop k in 0..r.count as i64 {
+            r.glyphs_of()[k].start += delta
+            r.glyphs_of()[k].end += delta
+        }
+    }
+}
+
+// One-based links let zero-filled memory represent an empty bucket. Identical rows
+// can share an analysis, but each owned glyph array can only be transferred once.
+type Matches = { heads: ?*i64 = null, links: ?*i64 = null, take: ?*i64 = null, buckets: i64 = 0, size: i64 = 0 }
+
+// `take` of a `Matches` whose `take` is set: using one without is a bug.
+fn take_of(owner: *Matches) -> *i64 {
+    let p = owner.take
+    if p == null {
+        panic("a Matches used without its take")
+    }
+    return p
+}
+
+// `links` of a `Matches` whose `links` is set: using one without is a bug.
+fn links_of(owner: *Matches) -> *i64 {
+    let p = owner.links
+    if p == null {
+        panic("a Matches used without its links")
+    }
+    return p
+}
+
+// `heads` of a `Matches` whose `heads` is set: using one without is a bug.
+fn heads_of(owner: *Matches) -> *i64 {
+    let p = owner.heads
+    if p == null {
+        panic("a Matches used without its heads")
+    }
+    return p
+}
+
+fn bucket(line: *font.Line, n: i64) -> i64 {
+    let key = line.analysis as u64
+    return (((key >> 4) ^ (key >> 17)) % n as u64) as i64
+}
+
+fn index_rows(m: *Matches, old: *Paragraph, count: i64) -> bool {
+    m.buckets = old.count * 2 + 1
+    // Zeroed: every bucket and claim starts empty.
+    m.size = (m.buckets + old.count + count) * 8
+    let raw = mem.alloc_zeroed(old.alloc, m.size as u64, 8)
+    if raw == null { return false }
+    let ids = raw as *i64
+    m.heads = ids
+    m.links = &ids[m.buckets]
+    m.take = &ids[m.buckets + old.count]
+    var id = old.count
+    loop id > 0 {
+        let b = bucket(&old.rows_of()[id - 1].line.source, m.buckets)
+        links_of(m)[id - 1] = heads_of(m)[b]
+        heads_of(m)[b] = id
+        id -= 1
+    }
+    return true
+}
+
+fn claim(m: *Matches, old: *Paragraph, row: i64, source: *font.Line) -> bool {
+    if m.heads == null { return false }
+    var link = &heads_of(m)[bucket(source, m.buckets)]
+    loop link.* != 0 {
+        let id = link.*
+        if same_line(&old.rows_of()[id - 1].line.source, source) {
+            take_of(m)[row] = id
+            link.* = links_of(m)[id - 1]
+            return true
+        }
+        link = &links_of(m)[id - 1]
+    }
+    return false
+}
+
+fn rebuild(self: *Paragraph, layout: ?*paragraph.Layout, reuse: bool) -> bool {
+    if layout == null || layout.count <= 0 { return false }
+    var next = Paragraph.new(self.alloc)
+    defer next.free()
+    var matches = Matches {}
+    if reuse && self.count > 0 && !index_rows(&matches, self, layout.count) { return false }
+    let heads = matches.heads
+    defer if heads != null { self.alloc.free(heads as *u8, matches.size as u64, 8) }
+    next.rows = mem.alloc_array[GlyphRow](self.alloc, layout.count)
+    next.rows_n = layout.count
+    next.bytes = layout.bytes
+    next.clip_box = layout.formatted && layout.style.overflow != typography.Overflow.Visible
+    next.box_width = layout.style.width
+    next.box_height = layout.style.height
+    var keep_marker = false
+    loop i in 0..layout.count {
+        let src = &layout.rows_of()[i]
+        let dst = &next.rows_of()[i]
+        if src.start < 0 || src.end > layout.bytes || src.end - src.start != src.line.bytes as i64 { return false }
+        // Made whole before it is counted, so a failure frees only rows that are.
+        dst.* = GlyphRow { line: GlyphLine.new(self.alloc) }
+        next.count += 1
+        dst.start = src.start
+        dst.end = src.end
+        dst.rtl = row_rtl(layout, i)
+        dst.x = src.x
+        dst.y = src.y
+        if claim(&matches, self, i, &src.line) {
+            next.reused += 1
+            next.missing += self.rows_of()[take_of(&matches)[i] - 1].line.missing
+        } else {
+            if !dst.line.extract(&src.line, src.start) { return false }
+            next.missing += dst.line.missing
+        }
+        if src.ellipsis {
+            keep_marker = reuse && self.marker.count > 0 && same_line(&self.marker.source, &layout.marker)
+            if !keep_marker && next.marker.count == 0 && !next.marker.extract(&layout.marker, 0) { return false }
+            dst.ellipsis = true
+            dst.marker_x = if src.rtl { src.x - layout.marker.width } else { src.x + src.line.width }
+            next.missing += if keep_marker { self.marker.missing } else { next.marker.missing }
+        }
+    }
+    // Commit only after every fallible operation. Failed updates leave the old data intact.
+    if keep_marker {
+        next.marker.free()
+        next.marker = self.marker
+        self.marker = GlyphLine.new(self.alloc)
+    }
+    if matches.take != null {
+        loop i in 0..next.count {
+            let id = take_of(&matches)[i]
+            if id == 0 { continue }
+            let dst = &next.rows_of()[i]
+            // The row's own line is still the empty one it was made with: nothing to free.
+            dst.line = self.rows_of()[id - 1].line
+            self.rows_of()[id - 1].line = GlyphLine.new(self.alloc)
+            rebase(&dst.line, dst.start)
+        }
+    }
+    self.free()
+    self.* = next
+    next = Paragraph.new(self.alloc)
+    return true
+}
+
+up fn Paragraph.extract(self: *Paragraph, layout: *paragraph.Layout) -> bool {
+    return rebuild(self, layout, false)
+}
+
+/// Paint-only changes need no allocation. On reflow, transfer matching glyph rows in visual order.
+up fn Paragraph.update(self: *Paragraph, layout: ?*paragraph.Layout) -> bool {
+    if layout == null || layout.count <= 0 { return false }
+    if self.count != layout.count || self.bytes != layout.bytes ||
+        self.clip_box != (layout.formatted && layout.style.overflow != typography.Overflow.Visible) ||
+        self.box_width != layout.style.width || self.box_height != layout.style.height {
+        return rebuild(self, layout, true)
+    }
+    loop i in 0..layout.count {
+        let a = &self.rows_of()[i]
+        let b = &layout.rows_of()[i]
+        if a.start != b.start || a.end != b.end || a.x != b.x || a.y != b.y || a.rtl != row_rtl(layout, i) ||
+            !same_line(&a.line.source, &b.line) || a.ellipsis != b.ellipsis ||
+            (a.ellipsis && !same_line(&self.marker.source, &layout.marker)) {
+            return rebuild(self, layout, true)
+        }
+    }
+    self.reused = self.count
+    return true
+}
+
+fn fits(value: i64) -> bool { return value >= -2147483648 && value <= 2147483647 }
+
+/// Byte offsets refer to the displayed document. A reversed selection is valid.
+up type Paint = {
+    rgb: u32 = 0xFFFFFF, opacity: u8 = 255,
+    anchor: i64 = 0, caret: i64 = 0, selection_rgb: u32 = 0xFFFFFF, selection_bg: u32 = 0x0078D7,
+    ime_start: i64 = 0, ime_end: i64 = 0, ime_rgb: u32 = 0x60BFFF,
+}
+
+fn valid_paint(p: *Paint, spans: []font.PaintSpan, bytes: i64) -> bool {
+    if p.anchor < 0 || p.anchor > bytes || p.caret < 0 || p.caret > bytes ||
+        p.ime_start < 0 || p.ime_end < p.ime_start || p.ime_end > bytes { return false }
+    var end: i64 = 0
+    loop i in 0..spans.len {
+        let s = spans[i]
+        if s.start < end || s.end < s.start || s.end > bytes { return false }
+        end = s.end
+    }
+    return true
+}
+
+fn selected(p: *Paint, at: i64) -> bool {
+    return (p.anchor <= at && at < p.caret) || (p.caret <= at && at < p.anchor)
+}
+
+// Visual order can reverse inside a row, so a monotonic span cursor would miss RTL styles.
+fn style_at(p: *Paint, spans: []font.PaintSpan, at: i64) -> font.PaintSpan {
+    if selected(p, at) {
+        return font.PaintSpan { start: at, end: at, rgb: p.selection_rgb, background: p.selection_bg }
+    }
+    var lo: i64 = 0
+    var hi = spans.len
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spans[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < spans.len && spans[lo].start <= at { return spans[lo] }
+    return font.PaintSpan { start: at, end: at, rgb: p.rgb }
+}
+
+/// Synchronous paint primitive. A null face fills the clipped rectangle. Otherwise
+/// x and baseline position a face-specific glyph, clipped to the same rectangle.
+up type Primitive = {
+    clip: fnd.RECT, rgb: u32, opacity: u8, dc: ?*u8 = null, face: ?*font.Face = null,
+    index: i32 = 0, x: i32 = 0, baseline: i32 = 0,
+}
+
+// `dc` of a `Primitive` whose `dc` is set: using one without is a bug.
+fn dc_of(owner: *Primitive) -> *u8 {
+    let p = owner.dc
+    if p == null {
+        panic("a Primitive used without its dc")
+    }
+    return p
+}
+up type Sink = { context: *u8, emit: fn(*u8, *Primitive) -> bool }
+
+fn paint_pixel(context: *u8, item: *Primitive) -> bool {
+    let pixels = context as *buffer.Pixels
+    let face = item.face
+    if face != null {
+        let mask = face.rasterize(item.dc, item.index)
+        return mask != null && mask.draw(pixels.*, item.x, item.baseline, item.rgb, item.opacity, item.clip)
+    }
+    let box = item.clip
+    if item.opacity == 255 {
+        pixels.fill_rect(box.left, box.top, box.right, box.bottom, item.rgb & 0xFFFFFF)
+        return true
+    }
+    let left = if box.left > 0 { box.left as i64 } else { 0 as i64 }
+    let top = if box.top > 0 { box.top as i64 } else { 0 as i64 }
+    let right = if box.right < pixels.width { box.right as i64 } else { pixels.width as i64 }
+    let bottom = if box.bottom < pixels.height { box.bottom as i64 } else { pixels.height as i64 }
+    let data = pixels.data
+    if data == null || left >= right || top >= bottom { return true }
+    loop row in top..bottom {
+        let offset = row * pixels.stride as i64
+        loop col in left..right {
+            let i = offset + col
+            data[i] = glyph.blend(data[i], item.rgb, item.opacity)
+        }
+    }
+    return true
+}
+
+fn pixel_sink(pixels: *buffer.Pixels) -> Sink {
+    return Sink { context: pixels as *u8, emit: paint_pixel }
+}
+
+fn rect(sink: *Sink, clip: fnd.RECT, x: i64, y: i64, right: i64, bottom: i64, rgb: u32, alpha: u8) -> bool {
+    let l = if x > clip.left as i64 { x } else { clip.left as i64 }
+    let t = if y > clip.top as i64 { y } else { clip.top as i64 }
+    let r = if right < clip.right as i64 { right } else { clip.right as i64 }
+    let b = if bottom < clip.bottom as i64 { bottom } else { clip.bottom as i64 }
+    if r <= l || b <= t || alpha == 0 { return true }
+    var item = Primitive { rgb: rgb, opacity: alpha,
+        clip: fnd.RECT { left: l as i32, top: t as i32, right: r as i32, bottom: b as i32 } }
+    return sink.emit(sink.context, &item)
+}
+
+up fn Paint.emit_caret(self: *Paint, sink: ?*Sink, bounds: fnd.RECT, clip: fnd.RECT) -> bool {
+    return sink != null && rect(sink, clip, bounds.left as i64, bounds.top as i64,
+        bounds.right as i64, bounds.bottom as i64, self.rgb, self.opacity)
+}
+
+up fn Paint.draw_caret(self: *Paint, pixels: buffer.Pixels, bounds: fnd.RECT, clip: fnd.RECT) -> bool {
+    if !pixels.valid() { return false }
+    var sink = pixel_sink(&pixels)
+    return self.emit_caret(&sink, bounds, clip)
+}
+
+fn emit_glyph(sink: *Sink, dc: ?*u8, face: *font.Face, g: *Glyph, x: i32, y: i32,
+    rgb: u32, opacity: u8, clip: fnd.RECT) -> bool {
+    let gx = x as i64 + g.x as i64
+    let gy = y as i64 + g.baseline as i64
+    if !fits(gx) || !fits(gy) { return true }
+    var item = Primitive { clip: clip, rgb: rgb, opacity: opacity, dc: dc, face: face,
+        index: g.index, x: gx as i32, baseline: gy as i32 }
+    return sink.emit(sink.context, &item)
+}
+
+fn plain_line(line: *GlyphLine, sink: *Sink, x: i32, y: i32, rgb: u32, opacity: u8, clip: fnd.RECT) -> bool {
+    loop i in 0..line.count as i64 {
+        let run = &line.of()[i]
+        loop j in 0..run.count as i64 {
+            if !emit_glyph(sink, line.source.dc, run_face(run), &run.glyphs_of()[j], x, y, rgb, opacity, clip) { return false }
+        }
+    }
+    return true
+}
+
+// Backgrounds must precede every glyph, including overhangs from adjacent clusters.
+// Decorations use the actual face's baseline and are painted after the ink.
+fn paint_line(line: *GlyphLine, sink: *Sink, x: i32, y: i32, clip: fnd.RECT,
+    p: *Paint, spans: []font.PaintSpan) -> bool {
+    if p.opacity == 0 || clip.left >= clip.right || clip.top >= clip.bottom { return true }
+    if spans.len == 0 && p.anchor == p.caret && p.ime_start == p.ime_end {
+        return plain_line(line, sink, x, y, p.rgb, p.opacity, clip)
+    }
+    loop pass in 0..3 {
+        if pass == 2 && spans.len == 0 && p.ime_start == p.ime_end { break }
+        loop i in 0..line.count as i64 {
+            let run = &line.of()[i]
+            let baseline = y as i64 + run.baseline as i64
+            let height = run_face(run).metrics.height as i64
+            let thick = if height >= 32 { height / 16 } else { 1 as i64 }
+            var pen = x as i64 + run.x as i64
+            var k: i64 = 0
+            loop k < run.count as i64 || (run.tab && k == 0) {
+                let first = k
+                let at = if run.tab { run.start } else { run.glyphs_of()[k].start }
+                let left = pen
+                if run.tab {
+                    pen += run.width as i64
+                    k += 1
+                } else {
+                    loop k < run.count as i64 && run.glyphs_of()[k].start == at {
+                        pen += run.glyphs_of()[k].advance as i64
+                        k += 1
+                    }
+                }
+                // A single user-visible character can span several native script items.
+                let origin = line.origin + line.source.grapheme_start(at - line.origin)
+                let s = style_at(p, spans, origin)
+                if pass == 0 {
+                    if s.background != 0xFFFFFFFF {
+                        if !rect(sink, clip, left, y as i64, pen, y as i64 + line.height as i64, s.background, p.opacity) { return false }
+                    }
+                } else if pass == 1 {
+                    if run.tab { continue }
+                    loop j in first..k {
+                        if !emit_glyph(sink, line.source.dc, run_face(run), &run.glyphs_of()[j], x, y, s.rgb, p.opacity, clip) { return false }
+                    }
+                } else {
+                    if s.strike {
+                        let strike = baseline - run_face(run).metrics.ascent as i64 / 3
+                        if !rect(sink, clip, left, strike, pen, strike + thick, s.rgb, p.opacity) { return false }
+                    }
+                    let composing = p.ime_start <= origin && origin < p.ime_end
+                    if s.underline || composing {
+                        let color = if composing { p.ime_rgb } else { s.rgb }
+                        let last = y as i64 + line.height as i64 - thick
+                        let under = if baseline + 1 < last { baseline + 1 } else { last }
+                        if !rect(sink, clip, left, under, pen, under + thick, color, p.opacity) { return false }
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn line_stop(line: *GlyphLine, byte: i64) -> bool {
+    if byte < line.origin || byte > line.origin + line.source.bytes as i64 { return true }
+    return line.source.caret_x(byte - line.origin) != null
+}
+
+/// Accept document-wide ranges, including spans beyond this line.
+up fn GlyphLine.emit_spans(self: *GlyphLine, sink: ?*Sink, x: i32, y: i32, clip: fnd.RECT,
+    paint: Paint, spans: []font.PaintSpan) -> bool {
+    if sink == null || self.source.dc == null || !valid_paint(&paint, spans, 9223372036854775807) { return false }
+    if !line_stop(self, paint.anchor) || !line_stop(self, paint.caret) { return false }
+    return paint_line(self, sink, x, y, clip, &paint, spans)
+}
+
+up fn GlyphLine.draw_spans(self: *GlyphLine, pixels: buffer.Pixels, x: i32, y: i32, clip: fnd.RECT,
+    paint: Paint, spans: []font.PaintSpan) -> bool {
+    if !pixels.valid() { return false }
+    var sink = pixel_sink(&pixels)
+    return self.emit_spans(&sink, x, y, clip, paint, spans)
+}
+
+// An offscreen or truncated endpoint may be outside the snapshot. Inside a row it
+// must be a valid caret stop. Never accept a byte in the middle of a resident CRLF.
+fn paragraph_stop(p: *Paragraph, byte: i64) -> bool {
+    if byte < p.rows_of()[0].start || byte > p.rows_of()[p.count - 1].end { return true }
+    var lo: i64 = 0
+    var hi = p.count
+    loop lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.rows_of()[mid].start <= byte { lo = mid } else { hi = mid }
+    }
+    let row = &p.rows_of()[lo]
+    if byte > row.end { return row.ellipsis }
+    return line_stop(&row.line, byte)
+}
+
+up fn Paragraph.emit_spans(self: *Paragraph, sink: ?*Sink, x: i32, y: i32, clip: fnd.RECT,
+    paint: Paint, spans: []font.PaintSpan) -> bool {
+    if self.count == 0 || sink == null || !valid_paint(&paint, spans, self.bytes) { return false }
+    if !paragraph_stop(self, paint.anchor) || !paragraph_stop(self, paint.caret) { return false }
+    let rgb = paint.rgb
+    let opacity = paint.opacity
+    var box = clip
+    if self.clip_box {
+        if box.left < x { box.left = x }
+        if box.top < y { box.top = y }
+        let right = x as i64 + self.box_width as i64
+        let bottom = y as i64 + self.box_height as i64
+        if self.box_width > 0 && right < box.right as i64 { box.right = right as i32 }
+        if self.box_height > 0 && bottom < box.bottom as i64 { box.bottom = bottom as i32 }
+    }
+    if box.left >= box.right || box.top >= box.bottom || opacity == 0 { return true }
+    loop i in 0..self.count {
+        let row = &self.rows_of()[i]
+        let top = y as i64 + row.y as i64
+        let bottom = top + row.line.height as i64
+        if top >= box.bottom as i64 { break }
+        if bottom <= box.top as i64 { continue }
+        var band = box
+        if top > band.top as i64 { band.top = top as i32 }
+        if bottom < band.bottom as i64 { band.bottom = bottom as i32 }
+        let left = x as i64 + row.x as i64
+        if row.ellipsis {
+            let mx = x as i64 + row.marker_x as i64
+            let my = top + row.line.ascent as i64 - self.marker.ascent as i64
+            if fits(mx) && fits(my) && !plain_line(&self.marker, sink, mx as i32, my as i32, rgb, opacity, box) { return false }
+        }
+        if !row.ellipsis && i + 1 < self.count && self.rows_of()[i + 1].start > row.end && selected(&paint, row.end) {
+            let w = row.line.height as i64 / 3 + 1
+            let edge = if row.rtl { left - w } else { left + row.line.width as i64 }
+            if !rect(sink, band, edge, top, edge + w, bottom, paint.selection_bg, opacity) { return false }
+        }
+        if fits(left) && !paint_line(&row.line, sink, left as i32, top as i32, band, &paint, spans) { return false }
+    }
+    return true
+}
+
+up fn Paragraph.draw_spans(self: *Paragraph, pixels: buffer.Pixels, x: i32, y: i32, clip: fnd.RECT,
+    paint: Paint, spans: []font.PaintSpan) -> bool {
+    if !pixels.valid() { return false }
+    var box = clip
+    if box.left < 0 { box.left = 0 }
+    if box.top < 0 { box.top = 0 }
+    if box.right > pixels.width { box.right = pixels.width }
+    if box.bottom > pixels.height { box.bottom = pixels.height }
+    var sink = pixel_sink(&pixels)
+    return self.emit_spans(&sink, x, y, box, paint, spans)
+}
+
+up fn Paragraph.draw(self: *Paragraph, pixels: buffer.Pixels, x: i32, y: i32,
+    rgb: u32, opacity: u8, clip: fnd.RECT) -> bool {
+    let none: ?*font.PaintSpan = null
+    return self.draw_spans(pixels, x, y, clip, Paint { rgb: rgb, opacity: opacity }, mem.view(none, 0))
+}

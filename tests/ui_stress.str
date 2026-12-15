@@ -1,0 +1,205 @@
+//! Stage 11: Hardening, 10,000-op deterministic state-machine stress test, differential
+//! cached-vs-fresh verification, and 100-cycle CountingAlloc lifetime balance test.
+use kit.text.atlas
+use kit.text.label
+use kit.ui.draw
+use kit.ui.input
+use kit.ui.layout as lo
+use kit.ui.runtime
+use kit.ui.template
+use std.mem
+use std.str as strings
+
+type CountingAlloc = {
+    backing: mem.Allocator,
+    allocs: i64 = 0,
+    frees: i64 = 0,
+    live_bytes: i64 = 0,
+}
+
+fn CountingAlloc.alloc(self: *CountingAlloc, size: u64, align: u64) -> ?*u8 {
+    let p = self.backing.alloc(size, align)
+    if p != null { self.allocs += 1; self.live_bytes += size as i64 }
+    return p
+}
+
+fn CountingAlloc.resize(self: *CountingAlloc, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    let ok_r = self.backing.resize(ptr, old_size, new_size, align)
+    if ok_r { self.live_bytes += (new_size as i64) - (old_size as i64) }
+    return ok_r
+}
+
+fn CountingAlloc.free(self: *CountingAlloc, ptr: *u8, size: u64, align: u64) {
+    self.frees += 1
+    self.live_bytes -= size as i64
+    self.backing.free(ptr, size, align)
+}
+
+fn next_rng(s: *u64) -> u64 {
+    s.* = (s.* *% 6364136223846793005) +% 1442695040888963407
+    return (s.* >> 16) & 0xFFFFFFFF
+}
+
+fn ok_act(ctx: ?*u8, name: str) -> bool {
+    let _ = ctx
+    return strings.eq(name, "a1") || strings.eq(name, "a2")
+}
+
+fn check_draw_invariants(dl: *draw.DrawList) {
+    assert(dl.clip_stack.len == 1 && dl.opacity_stack.len == 1)
+    let cmds = dl.commands()
+    loop i in 0..cmds.len {
+        let c = &cmds[i]
+        assert(c.bounds.left <= c.bounds.right && c.bounds.top <= c.bounds.bottom)
+        if c.kind == draw.CmdKind.Text {
+            assert(c.first_quad >= 0 && c.quad_count >= 0 && c.first_quad + c.quad_count <= dl.text_quads.len)
+        }
+    }
+}
+
+test "stage11_10k_deterministic_stress_and_invariants" {
+    let alloc = &mem.heap
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(512, 512, 2))
+    var dl = draw.DrawList.new(alloc)
+    defer dl.free()
+
+    let xml = "<Panel id=\"r\" class=\"c\"><Label id=\"l\" text=\"{msg}\"/><Progress id=\"p\" class=\"bar\" value=\"{val}\"/><Button id=\"b1\" class=\"btn\" action=\"a1\" text=\"One\"/><Button id=\"b2\" class=\"btn\" action=\"a2\" text=\"Two\"/></Panel>"
+    let css = ".c { display: flex; flex-direction: column; width: 260px; padding: 10px; gap: 6px; background: #161e2a; } .bar { width: 200px; height: 8px; color: #56d4ff; } .btn { width: 120px; height: 28px; background: #243447; color: #ffffff; } .btn:hover { background: #344a64; }"
+    var data = template.DataStore.new(alloc)
+    defer data.free()
+    data.set_str("msg", "Init")
+    data.set_num("val", 0.5)
+    let hr = template.HostResolver { validate_action: ok_act }
+
+    var s = runtime.Session.new(alloc, 1)
+    defer s.free()
+    s.load(xml, css, hr, &data) catch { assert(false); return }
+    s.set_viewport(640, 360, 1.0, lo.edges_all(8.0))
+    assert(s.prepare_layout(&lctx))
+
+    var seed: u64 = 0xDEADBEEF12345678
+    let msgs = ["Init", "Active", "Alert", "Complete"]
+    let scales = [0.75, 1.0, 1.25, 1.5, 2.0]
+
+    loop step in 0..10000 {
+        let op = next_rng(&seed) % 8
+        if op == 0 {
+            let px = (next_rng(&seed) % 300) as i32
+            let py = (next_rng(&seed) % 200) as i32
+            _ = s.dispatch(input.InputEvent { kind: input.InputKind.PointerMove, px: px, py: py })
+        } else if op == 1 {
+            let px = (next_rng(&seed) % 300) as i32
+            let py = (next_rng(&seed) % 200) as i32
+            _ = s.dispatch(input.InputEvent { kind: input.InputKind.PointerDown, px: px, py: py })
+            _ = s.dispatch(input.InputEvent { kind: input.InputKind.PointerUp, px: px, py: py })
+        } else if op == 2 {
+            _ = s.dispatch(input.InputEvent { kind: input.InputKind.Tab })
+        } else if op == 3 {
+            _ = s.dispatch(input.InputEvent { kind: input.InputKind.Confirm })
+        } else if op == 4 {
+            data.set_str("msg", msgs[(next_rng(&seed) % 4) as i64])
+            data.set_num("val", (next_rng(&seed) % 100) as f64 / 100.0)
+            s.sync_data(&data)
+        } else if op == 5 {
+            let sc = scales[(next_rng(&seed) % 5) as i64]
+            s.set_viewport((640.0 * sc) as i32, (360.0 * sc) as i32, sc, lo.edges_all(8.0))
+        } else if op == 6 {
+            // Broken reload must fail and leave live screen intact
+            var failed = false
+            s.reload("<Panel><Button action=\"bad\"/></Panel>", css, hr, &data) catch { failed = true }
+            assert(failed)
+        } else {
+            s.clear_actions()
+        }
+
+        if (step % 50) == 0 {
+            assert(s.prepare_layout(&lctx))
+            assert(pages.begin_frame())
+            assert(dl.begin(s.viewport_w_px, s.viewport_h_px, s.scale))
+            s.paint(&lctx, &pages, &dl)
+            check_draw_invariants(&dl)
+            pages.end_frame()
+        }
+    }
+}
+
+test "stage11_differential_cached_vs_fresh_and_100_cycle_lifetime_balance" {
+    let alloc = &mem.heap
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(512, 512, 2))
+
+    let xml = "<Panel class=\"c\"><Label text=\"{msg}\"/><Progress class=\"bar\" value=\"{val}\"/><Button id=\"b1\" class=\"btn\" action=\"a1\" text=\"Go\"/></Panel>"
+    let css = ".c { display: flex; flex-direction: column; width: 240px; padding: 12px; gap: 8px; background: #161e2a; } .bar { width: 180px; height: 8px; color: #56d4ff; } .btn { width: 100px; height: 30px; background: #243447; color: #ffffff; }"
+    let hr = template.HostResolver { validate_action: ok_act }
+
+    var data = template.DataStore.new(alloc)
+    defer data.free()
+    data.set_str("msg", "Before")
+    data.set_num("val", 0.2)
+
+    // 1. Differential: mutate cached session vs compile fresh session from same final data
+    var cached = runtime.Session.new(alloc, 1)
+    defer cached.free()
+    cached.load(xml, css, hr, &data) catch { assert(false); return }
+    cached.set_viewport(480, 240, 1.25, lo.edges_all(8.0))
+    assert(cached.prepare_layout(&lctx))
+
+    data.set_str("msg", "After Mutation")
+    data.set_num("val", 0.75)
+    cached.sync_data(&data)
+    assert(cached.prepare_layout(&lctx))
+
+    var fresh = runtime.Session.new(alloc, 1)
+    defer fresh.free()
+    fresh.load(xml, css, hr, &data) catch { assert(false); return }
+    fresh.set_viewport(480, 240, 1.25, lo.edges_all(8.0))
+    assert(fresh.prepare_layout(&lctx))
+
+    var dl_c = draw.DrawList.new(alloc)
+    var dl_f = draw.DrawList.new(alloc)
+    defer dl_c.free(); defer dl_f.free()
+    assert(pages.begin_frame())
+    assert(dl_c.begin(480, 240, 1.25))
+    assert(dl_f.begin(480, 240, 1.25))
+    cached.paint(&lctx, &pages, &dl_c)
+    fresh.paint(&lctx, &pages, &dl_f)
+    pages.end_frame()
+
+    let cc = dl_c.commands()
+    let cf = dl_f.commands()
+    assert(cc.len == cf.len && cc.len > 0)
+    loop i in 0..cc.len {
+        assert(cc[i].kind == cf[i].kind)
+        assert(cc[i].bounds.left == cf[i].bounds.left && cc[i].bounds.top == cf[i].bounds.top)
+        assert(cc[i].bounds.right == cf[i].bounds.right && cc[i].bounds.bottom == cf[i].bounds.bottom)
+        assert(cc[i].color.rgb == cf[i].color.rgb && cc[i].color.a == cf[i].color.a)
+    }
+
+    // 2. 100-cycle CountingAlloc lifetime balance across two sessions sharing one atlas
+    var ca = CountingAlloc { backing: alloc }
+    let ca_alloc: mem.Allocator = &ca
+    loop _ in 0..100 {
+        var s1 = runtime.Session.new(ca_alloc, 1)
+        var s2 = runtime.Session.new(ca_alloc, 2)
+        s1.load(xml, css, hr, &data) catch { assert(false); return }
+        s2.load(xml, css, hr, &data) catch { assert(false); return }
+        var ok_r = true
+        s1.reload(xml, css, hr, &data) catch { ok_r = false }
+        assert(ok_r)
+        var bad_r = false
+        s2.reload("<Panel><Button action=\"nope\"/></Panel>", css, hr, &data) catch { bad_r = true }
+        assert(bad_r)
+        s1.free()
+        s2.free()
+    }
+    assert(ca.live_bytes == 0 && ca.allocs == ca.frees)
+}

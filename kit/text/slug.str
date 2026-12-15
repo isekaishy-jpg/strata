@@ -1,0 +1,570 @@
+//! GPU-centered resolution-independent font & vector rendering via the Slug algorithm
+//! (Eric Lengyel, JCGT 2017: "GPU-Centered Font Rendering Directly from Glyph Outlines").
+//!
+//! Platform-independent core (zero Windows or Vulkan dependencies):
+//! - Stores exact quadratic Bezier curves in a 4096-wide RGBA32F `curve_tex` (2 texels per curve:
+//!   `(p1.x, p1.y, p2.x, p2.y)` and `(p3.x, p3.y, 0, 0)`).
+//! - Accelerates per-pixel curve evaluation via horizontal & vertical bands in a 4096-wide
+//!   RG32UI/RG16UI-compatible `band_tex` (`[u32; 2]` pairs), with curves sorted in descending
+//!   max-X (horizontal bands) and descending max-Y (vertical bands) for early-out.
+//! - Uses Lengyel's exact 4-bit root-eligibility shift table (`0x2E74`) for crack-free winding
+//!   at shared endpoints and dual-axis X+Y weighted antialiasing.
+//! - Provides an exact CPU reference evaluator (`Atlas.eval_coverage`, `Atlas.rasterize_glyph`)
+//!   AND a matching Vulkan GLSL 450 fragment shader (`SLUG_FRAG_GLSL`) consuming the same buffers.
+//!
+//! Ownership:
+//! - Caller owns `GlyphOutline` and `Atlas` (call `free()` when done).
+//! - `Atlas.generation` increments whenever new glyphs are packed so the host knows when to
+//!   re-upload `curve_tex` and `band_tex` to the GPU.
+use kit.math.geom
+use kit.vector.path
+use kit.vector.raster
+use std.math
+use std.mem
+use std.vec
+
+up let TEX_WIDTH: i32 = 4096
+
+/// One quadratic Bezier curve `B(t) = (1-t)^2 p1 + 2t(1-t) p2 + t^2 p3` in glyph em-space.
+/// Straight lines are stored with `p2 = 0.5 * (p1 + p3)`.
+up type Curve = {
+    p1x: f32 = 0.0,
+    p1y: f32 = 0.0,
+    p2x: f32 = 0.0,
+    p2y: f32 = 0.0,
+    p3x: f32 = 0.0,
+    p3y: f32 = 0.0,
+}
+
+/// Caller-owned quadratic Bezier outline for one glyph or vector symbol.
+up type GlyphOutline = {
+    glyph_id: u64 = 0,
+    curves: vec.Vec[Curve],
+    min_x: f32 = 0.0,
+    min_y: f32 = 0.0,
+    max_x: f32 = 0.0,
+    max_y: f32 = 0.0,
+    advance_x: f32 = 0.0,
+    has_bounds: bool = false,
+}
+
+up fn GlyphOutline.new(alloc: mem.Allocator) -> GlyphOutline {
+    return GlyphOutline { curves: vec.Vec.new[Curve](alloc) }
+}
+
+up fn GlyphOutline.free(g: *GlyphOutline) {
+    g.curves.free()
+}
+
+up fn GlyphOutline.clear(g: *GlyphOutline) {
+    g.curves.len = 0
+    g.min_x = 0.0; g.min_y = 0.0; g.max_x = 0.0; g.max_y = 0.0
+    g.advance_x = 0.0
+    g.has_bounds = false
+}
+
+fn expand_pt(g: *GlyphOutline, x: f32, y: f32) {
+    if !g.has_bounds {
+        g.min_x = x; g.max_x = x
+        g.min_y = y; g.max_y = y
+        g.has_bounds = true
+        return
+    }
+    if x < g.min_x { g.min_x = x }
+    if x > g.max_x { g.max_x = x }
+    if y < g.min_y { g.min_y = y }
+    if y > g.max_y { g.max_y = y }
+}
+
+up fn GlyphOutline.add_quad(g: *GlyphOutline, p1x: f32, p1y: f32, p2x: f32, p2y: f32, p3x: f32, p3y: f32) {
+    // Skip zero-length degenerate curves
+    let dx1 = (p2x - p1x) as f64; let dy1 = (p2y - p1y) as f64
+    let dx2 = (p3x - p2x) as f64; let dy2 = (p3y - p2y) as f64
+    if dx1 * dx1 + dy1 * dy1 <= 1e-12 && dx2 * dx2 + dy2 * dy2 <= 1e-12 { return }
+    g.curves.push(Curve { p1x: p1x, p1y: p1y, p2x: p2x, p2y: p2y, p3x: p3x, p3y: p3y })
+    expand_pt(g, p1x, p1y)
+    expand_pt(g, p2x, p2y)
+    expand_pt(g, p3x, p3y)
+}
+
+up fn GlyphOutline.add_line(g: *GlyphOutline, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let dx = (x1 - x0) as f64; let dy = (y1 - y0) as f64
+    if dx * dx + dy * dy <= 1e-12 { return }
+    g.add_quad(x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5, x1, y1)
+}
+
+/// Converts a cubic Bezier into 2 quadratic Beziers via midpoint degree-reduction (sub-0.002 em error).
+up fn GlyphOutline.add_cubic(
+    g: *GlyphOutline,
+    p0x: f32, p0y: f32,
+    p1x: f32, p1y: f32,
+    p2x: f32, p2y: f32,
+    p3x: f32, p3y: f32,
+) {
+    // Split cubic at t = 0.5 into two halves, then approximate each half with its optimal quadratic
+    let q0x = (p0x + p1x) * 0.5; let q0y = (p0y + p1y) * 0.5
+    let q1x = (p1x + p2x) * 0.5; let q1y = (p1y + p2y) * 0.5
+    let q2x = (p2x + p3x) * 0.5; let q2y = (p2y + p3y) * 0.5
+    let r0x = (q0x + q1x) * 0.5; let r0y = (q0y + q1y) * 0.5
+    let r1x = (q1x + q2x) * 0.5; let r1y = (q1y + q2y) * 0.5
+    let midx = (r0x + r1x) * 0.5; let midy = (r0y + r1y) * 0.5
+
+    // Optimal quadratic control point for cubic (a, b, c, d): (3*(b + c) - (a + d)) / 4
+    let c1x = ((3.0 as f32) * (q0x + r0x) - (p0x + midx)) * (0.25 as f32)
+    let c1y = ((3.0 as f32) * (q0y + r0y) - (p0y + midy)) * (0.25 as f32)
+    let c2x = ((3.0 as f32) * (r1x + q2x) - (midx + p3x)) * (0.25 as f32)
+    let c2y = ((3.0 as f32) * (r1y + q2y) - (midy + p3y)) * (0.25 as f32)
+    g.add_quad(p0x, p0y, c1x, c1y, midx, midy)
+    g.add_quad(midx, midy, c2x, c2y, p3x, p3y)
+}
+
+/// Converts any `kit.vector.path.Path` into a `GlyphOutline` (preserving exact quads, lines,
+/// and converting cubics via degree reduction; implicitly closes open contours).
+up fn GlyphOutline.from_path(p: *path.Path, xf: path.Affine, glyph_id: u64, out: *GlyphOutline) {
+    out.clear()
+    out.glyph_id = glyph_id
+    var pi: i64 = 0
+    var cur = geom.Point2 { x: 0.0, y: 0.0 }
+    var start = geom.Point2 { x: 0.0, y: 0.0 }
+    var open = false
+
+    loop vi in 0..p.verbs.len {
+        let vb = p.verbs.ptr[vi]
+        match vb {
+            path.Verb.Move => {
+                if open { out.add_line(cur.x as f32, cur.y as f32, start.x as f32, start.y as f32) }
+                cur = xf.apply(p.pts.ptr[pi]); pi += 1
+                start = cur
+                open = true
+            }
+            path.Verb.Line => {
+                let np = xf.apply(p.pts.ptr[pi]); pi += 1
+                out.add_line(cur.x as f32, cur.y as f32, np.x as f32, np.y as f32)
+                cur = np
+            }
+            path.Verb.Quad => {
+                let c1 = xf.apply(p.pts.ptr[pi])
+                let np = xf.apply(p.pts.ptr[pi + 1])
+                pi += 2
+                out.add_quad(cur.x as f32, cur.y as f32, c1.x as f32, c1.y as f32, np.x as f32, np.y as f32)
+                cur = np
+            }
+            path.Verb.Cubic => {
+                let c1 = xf.apply(p.pts.ptr[pi])
+                let c2 = xf.apply(p.pts.ptr[pi + 1])
+                let np = xf.apply(p.pts.ptr[pi + 2])
+                pi += 3
+                out.add_cubic(cur.x as f32, cur.y as f32, c1.x as f32, c1.y as f32, c2.x as f32, c2.y as f32, np.x as f32, np.y as f32)
+                cur = np
+            }
+            path.Verb.Close => {
+                if open {
+                    out.add_line(cur.x as f32, cur.y as f32, start.x as f32, start.y as f32)
+                    cur = start
+                    open = false
+                }
+            }
+        }
+    }
+    if open { out.add_line(cur.x as f32, cur.y as f32, start.x as f32, start.y as f32) }
+}
+
+// ===========================================================================
+// Packed GPU Glyph Descriptor & Atlas Buffers
+// ===========================================================================
+
+/// Per-glyph metadata passed to the vertex/fragment shader (per-instance or quad attributes).
+up type GlyphInfo = {
+    glyph_id: u64 = 0,
+    min_x: f32 = 0.0,
+    min_y: f32 = 0.0,
+    max_x: f32 = 0.0,
+    max_y: f32 = 0.0,
+    advance_x: f32 = 0.0,
+    band_loc_x: u32 = 0,
+    band_loc_y: u32 = 0,
+    band_max_x: u32 = 0, // V - 1 (vertical bands)
+    band_max_y: u32 = 0, // H - 1 (horizontal bands)
+    band_scale_x: f32 = 0.0,
+    band_scale_y: f32 = 0.0,
+    band_offset_x: f32 = 0.0,
+    band_offset_y: f32 = 0.0,
+    curve_count: u32 = 0,
+}
+
+/// GPU-ready Slug texture atlas holding curve RGBA32F texels and band RG32UI texels.
+up type Atlas = {
+    // 4 f32s per texel: width = TEX_WIDTH, height = curve_rows()
+    curve_tex: vec.Vec[f32],
+    curve_texels: i64 = 0,
+    // 2 u32s per texel: width = TEX_WIDTH, height = band_rows()
+    band_tex: vec.Vec[u32],
+    band_texels: i64 = 0,
+    glyphs: vec.Vec[GlyphInfo],
+    generation: u64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn Atlas.new(alloc: mem.Allocator) -> Atlas {
+    return Atlas {
+        curve_tex: vec.Vec.new[f32](alloc),
+        band_tex: vec.Vec.new[u32](alloc),
+        glyphs: vec.Vec.new[GlyphInfo](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn Atlas.free(a: *Atlas) {
+    a.curve_tex.free()
+    a.band_tex.free()
+    a.glyphs.free()
+}
+
+up fn Atlas.clear(a: *Atlas) {
+    a.curve_tex.len = 0
+    a.curve_texels = 0
+    a.band_tex.len = 0
+    a.band_texels = 0
+    a.glyphs.len = 0
+    a.generation += 1
+}
+
+up fn Atlas.curve_rows(a: *Atlas) -> i32 {
+    if a.curve_texels <= 0 { return 0 }
+    return ((a.curve_texels + TEX_WIDTH as i64 - 1) / TEX_WIDTH as i64) as i32
+}
+
+up fn Atlas.band_rows(a: *Atlas) -> i32 {
+    if a.band_texels <= 0 { return 0 }
+    return ((a.band_texels + TEX_WIDTH as i64 - 1) / TEX_WIDTH as i64) as i32
+}
+
+up fn Atlas.find(a: *Atlas, glyph_id: u64) -> ?*GlyphInfo {
+    loop i in 0..a.glyphs.len {
+        if a.glyphs.ptr[i].glyph_id == glyph_id { return &a.glyphs.ptr[i] }
+    }
+    return null
+}
+
+fn push_curve_texel(a: *Atlas, r: f32, g: f32, b: f32, al: f32) -> i64 {
+    let idx = a.curve_texels
+    a.curve_tex.push(r)
+    a.curve_tex.push(g)
+    a.curve_tex.push(b)
+    a.curve_tex.push(al)
+    a.curve_texels += 1
+    return idx
+}
+
+fn push_band_texel(a: *Atlas, x: u32, y: u32) -> i64 {
+    let idx = a.band_texels
+    a.band_tex.push(x)
+    a.band_tex.push(y)
+    a.band_texels += 1
+    return idx
+}
+
+type BandEntry = {
+    cx: u32,
+    cy: u32,
+    sort_key: f32,
+}
+
+fn sort_band_desc(entries: *vec.Vec[BandEntry]) {
+    loop i in 1..entries.len {
+        let key = entries.ptr[i]
+        var j = i - 1
+        loop j >= 0 && entries.ptr[j].sort_key < key.sort_key {
+            entries.ptr[j + 1] = entries.ptr[j]
+            j -= 1
+        }
+        entries.ptr[j + 1] = key
+    }
+}
+
+/// Packs `outline` into `a.curve_tex` and `a.band_tex` with adaptive horizontal & vertical bands.
+/// Returns a pointer to the stored `GlyphInfo` (valid until the next `pack_glyph`/`clear`/`free`).
+up fn Atlas.pack_glyph(a: *Atlas, outline: *GlyphOutline) -> ?*GlyphInfo {
+    let existing = a.find(outline.glyph_id)
+    if existing != null { return existing }
+
+    var info = GlyphInfo {
+        glyph_id: outline.glyph_id,
+        min_x: outline.min_x,
+        min_y: outline.min_y,
+        max_x: outline.max_x,
+        max_y: outline.max_y,
+        advance_x: outline.advance_x,
+        curve_count: outline.curves.len as u32,
+    }
+    if outline.curves.len == 0 || !outline.has_bounds {
+        a.glyphs.push(info)
+        a.generation += 1
+        return &a.glyphs.ptr[a.glyphs.len - 1]
+    }
+
+    let w = math.max_f64((outline.max_x - outline.min_x) as f64, 1e-5)
+    let h = math.max_f64((outline.max_y - outline.min_y) as f64, 1e-5)
+
+    // Adaptive band count: 4..16 based on curve complexity
+    var n_bands: i64 = outline.curves.len / 2
+    if n_bands < 4 { n_bands = 4 }
+    if n_bands > 16 { n_bands = 16 }
+    let h_bands = n_bands
+    let v_bands = n_bands
+
+    // 1. Pack each curve into 2 consecutive RGBA32F texels (never split a curve across row wrap)
+    var curve_locs_x = vec.Vec.new[u32](a.alloc)
+    var curve_locs_y = vec.Vec.new[u32](a.alloc)
+    defer curve_locs_x.free()
+    defer curve_locs_y.free()
+
+    loop i in 0..outline.curves.len {
+        let c = outline.curves.ptr[i]
+        // Avoid straddling the 4096-texel row boundary between texel 0 and texel 1 of a curve
+        if (a.curve_texels % TEX_WIDTH as i64) == (TEX_WIDTH as i64 - 1) {
+            _ = push_curve_texel(a, 0.0, 0.0, 0.0, 0.0)
+        }
+        let loc = push_curve_texel(a, c.p1x, c.p1y, c.p2x, c.p2y)
+        _ = push_curve_texel(a, c.p3x, c.p3y, 0.0, 0.0)
+        curve_locs_x.push((loc % TEX_WIDTH as i64) as u32)
+        curve_locs_y.push((loc / TEX_WIDTH as i64) as u32)
+    }
+
+    // 2. Reserve band header slots at `band_base`: [0..h_bands) = horizontal, [h_bands..h_bands+v_bands) = vertical
+    let band_base = a.band_texels
+    info.band_loc_x = (band_base % TEX_WIDTH as i64) as u32
+    info.band_loc_y = (band_base / TEX_WIDTH as i64) as u32
+    info.band_max_x = (v_bands - 1) as u32
+    info.band_max_y = (h_bands - 1) as u32
+    info.band_scale_x = (v_bands as f64 / w) as f32
+    info.band_scale_y = (h_bands as f64 / h) as f32
+    info.band_offset_x = (-(outline.min_x as f64) * v_bands as f64 / w) as f32
+    info.band_offset_y = (-(outline.min_y as f64) * h_bands as f64 / h) as f32
+
+    loop _ in 0..(h_bands + v_bands) {
+        _ = push_band_texel(a, 0, 0)
+    }
+
+    var scratch = vec.Vec.new[BandEntry](a.alloc)
+    defer scratch.free()
+
+    // 3. Populate horizontal bands (sorted descending by max_x for early-out)
+    loop bi in 0..h_bands {
+        let y_lo = outline.min_y as f64 + (bi as f64 / h_bands as f64) * h - 1e-5
+        let y_hi = outline.min_y as f64 + ((bi + 1) as f64 / h_bands as f64) * h + 1e-5
+        scratch.len = 0
+        loop ci in 0..outline.curves.len {
+            let c = outline.curves.ptr[ci]
+            // Drop purely horizontal curves from horizontal bands
+            if math.abs_f64((c.p1y - c.p2y) as f64) <= 1e-6 && math.abs_f64((c.p2y - c.p3y) as f64) <= 1e-6 {
+                continue
+            }
+            let c_ymin = math.min_f64(c.p1y as f64, math.min_f64(c.p2y as f64, c.p3y as f64))
+            let c_ymax = math.max_f64(c.p1y as f64, math.max_f64(c.p2y as f64, c.p3y as f64))
+            if c_ymax < y_lo || c_ymin > y_hi { continue }
+            let c_xmax = math.max_f64(c.p1x as f64, math.max_f64(c.p2x as f64, c.p3x as f64)) as f32
+            scratch.push(BandEntry { cx: curve_locs_x.ptr[ci], cy: curve_locs_y.ptr[ci], sort_key: c_xmax })
+        }
+        sort_band_desc(&scratch)
+        let list_off = (a.band_texels - band_base) as u32
+        let hdr_idx = (band_base + bi) * 2
+        a.band_tex.ptr[hdr_idx] = scratch.len as u32
+        a.band_tex.ptr[hdr_idx + 1] = list_off
+        loop k in 0..scratch.len {
+            _ = push_band_texel(a, scratch.ptr[k].cx, scratch.ptr[k].cy)
+        }
+    }
+
+    // 4. Populate vertical bands (sorted descending by max_y for early-out)
+    loop bi in 0..v_bands {
+        let x_lo = outline.min_x as f64 + (bi as f64 / v_bands as f64) * w - 1e-5
+        let x_hi = outline.min_x as f64 + ((bi + 1) as f64 / v_bands as f64) * w + 1e-5
+        scratch.len = 0
+        loop ci in 0..outline.curves.len {
+            let c = outline.curves.ptr[ci]
+            // Drop purely vertical curves from vertical bands
+            if math.abs_f64((c.p1x - c.p2x) as f64) <= 1e-6 && math.abs_f64((c.p2x - c.p3x) as f64) <= 1e-6 {
+                continue
+            }
+            let c_xmin = math.min_f64(c.p1x as f64, math.min_f64(c.p2x as f64, c.p3x as f64))
+            let c_xmax = math.max_f64(c.p1x as f64, math.max_f64(c.p2x as f64, c.p3x as f64))
+            if c_xmax < x_lo || c_xmin > x_hi { continue }
+            let c_ymax = math.max_f64(c.p1y as f64, math.max_f64(c.p2y as f64, c.p3y as f64)) as f32
+            scratch.push(BandEntry { cx: curve_locs_x.ptr[ci], cy: curve_locs_y.ptr[ci], sort_key: c_ymax })
+        }
+        sort_band_desc(&scratch)
+        let list_off = (a.band_texels - band_base) as u32
+        let hdr_idx = (band_base + h_bands + bi) * 2
+        a.band_tex.ptr[hdr_idx] = scratch.len as u32
+        a.band_tex.ptr[hdr_idx + 1] = list_off
+        loop k in 0..scratch.len {
+            _ = push_band_texel(a, scratch.ptr[k].cx, scratch.ptr[k].cy)
+        }
+    }
+
+    a.glyphs.push(info)
+    a.generation += 1
+    return &a.glyphs.ptr[a.glyphs.len - 1]
+}
+
+// ===========================================================================
+// Exact Lengyel Slug Pixel Evaluator (CPU reference matching SLUG_FRAG_GLSL)
+// ===========================================================================
+
+/// Lengyel's 4-bit root eligibility code (`0x2E74`): guarantees watertight winding with
+/// zero double-counting at shared curve endpoints. Bit 0 = t1 (downward), Bit 1 = t2 (upward).
+up fn calc_root_code(y1: f64, y2: f64, y3: f64) -> u32 {
+    let i1: u32 = if y1 >= 0.0 { 1 } else { 0 }
+    let i2: u32 = if y2 >= 0.0 { 2 } else { 0 }
+    let i3: u32 = if y3 >= 0.0 { 4 } else { 0 }
+    let shift = (i1 + i2 + i3) * 2
+    return (0x2E74 >> shift) & 3
+}
+
+fn solve_poly_roots(a_x: f64, a_y: f64, b_x: f64, b_y: f64, p1x: f64, p1y: f64, out_r1: *f64, out_r2: *f64) {
+    let ra = 1.0 / a_y
+    let d = math.sqrt(math.max_f64(b_y * b_y - a_y * p1y, 0.0))
+    var t1 = (b_y - d) * ra
+    var t2 = (b_y + d) * ra
+    if math.abs_f64(a_y) < 1e-5 {
+        let lin = if math.abs_f64(b_y) > 1e-12 { p1y / (2.0 * b_y) } else { 0.0 }
+        t1 = lin
+        t2 = lin
+    }
+    out_r1.* = (a_x * t1 - 2.0 * b_x) * t1 + p1x
+    out_r2.* = (a_x * t2 - 2.0 * b_x) * t2 + p1x
+}
+
+/// Evaluates antialiased Slug coverage in `[0, 1]` at em-space point `(x, y)` with
+/// screen-space footprint `(pixels_per_em_x, pixels_per_em_y)` directly from `a.curve_tex` and `a.band_tex`.
+up fn Atlas.eval_coverage(
+    a: *Atlas,
+    info: *GlyphInfo,
+    x: f64,
+    y: f64,
+    pixels_per_em_x: f64,
+    pixels_per_em_y: f64,
+) -> f64 {
+    if info.curve_count == 0 { return 0.0 }
+    let band_base = info.band_loc_y as i64 * TEX_WIDTH as i64 + info.band_loc_x as i64
+
+    // Select horizontal & vertical band indices
+    var bi_y = math.floor(y * info.band_scale_y as f64 + info.band_offset_y as f64) as i64
+    if bi_y < 0 { bi_y = 0 }
+    if bi_y > info.band_max_y as i64 { bi_y = info.band_max_y as i64 }
+
+    var bi_x = math.floor(x * info.band_scale_x as f64 + info.band_offset_x as f64) as i64
+    if bi_x < 0 { bi_x = 0 }
+    if bi_x > info.band_max_x as i64 { bi_x = info.band_max_x as i64 }
+
+    // 1. Horizontal rays (+X direction)
+    let h_hdr = (band_base + bi_y) * 2
+    let h_cnt = a.band_tex.ptr[h_hdr] as i64
+    let h_off = a.band_tex.ptr[h_hdr + 1] as i64
+    var xcov = 0.0
+    var xwgt = 0.0
+    loop k in 0..h_cnt {
+        let e = (band_base + h_off + k) * 2
+        let cx = a.band_tex.ptr[e] as i64
+        let cy = a.band_tex.ptr[e + 1] as i64
+        let c0 = (cy * TEX_WIDTH as i64 + cx) * 4
+        let p1x = a.curve_tex.ptr[c0] as f64 - x
+        let p1y = a.curve_tex.ptr[c0 + 1] as f64 - y
+        let p2x = a.curve_tex.ptr[c0 + 2] as f64 - x
+        let p2y = a.curve_tex.ptr[c0 + 3] as f64 - y
+        let p3x = a.curve_tex.ptr[c0 + 4] as f64 - x
+        let p3y = a.curve_tex.ptr[c0 + 5] as f64 - y
+        // Early-out: curves are sorted descending by max_x
+        if math.max_f64(p1x, math.max_f64(p2x, p3x)) * pixels_per_em_x < -0.5 { break }
+        let code = calc_root_code(p1y, p2y, p3y)
+        if code != 0 {
+            let ax = p1x - 2.0 * p2x + p3x
+            let ay = p1y - 2.0 * p2y + p3y
+            let bx = p1x - p2x
+            let by = p1y - p2y
+            var r1 = 0.0; var r2 = 0.0
+            solve_poly_roots(ax, ay, bx, by, p1x, p1y, &r1, &r2)
+            if (code & 1) != 0 {
+                xcov += math.clamp_f64(r1 * pixels_per_em_x + 0.5, 0.0, 1.0)
+                xwgt = math.max_f64(xwgt, math.clamp_f64(1.0 - math.abs_f64(r1 * pixels_per_em_x) * 2.0, 0.0, 1.0))
+            }
+            if code > 1 {
+                xcov -= math.clamp_f64(r2 * pixels_per_em_x + 0.5, 0.0, 1.0)
+                xwgt = math.max_f64(xwgt, math.clamp_f64(1.0 - math.abs_f64(r2 * pixels_per_em_x) * 2.0, 0.0, 1.0))
+            }
+        }
+    }
+
+    // 2. Vertical rays (+Y direction)
+    let h_bands = info.band_max_y as i64 + 1
+    let v_hdr = (band_base + h_bands + bi_x) * 2
+    let v_cnt = a.band_tex.ptr[v_hdr] as i64
+    let v_off = a.band_tex.ptr[v_hdr + 1] as i64
+    var ycov = 0.0
+    var ywgt = 0.0
+    loop k in 0..v_cnt {
+        let e = (band_base + v_off + k) * 2
+        let cx = a.band_tex.ptr[e] as i64
+        let cy = a.band_tex.ptr[e + 1] as i64
+        let c0 = (cy * TEX_WIDTH as i64 + cx) * 4
+        let p1x = a.curve_tex.ptr[c0] as f64 - x
+        let p1y = a.curve_tex.ptr[c0 + 1] as f64 - y
+        let p2x = a.curve_tex.ptr[c0 + 2] as f64 - x
+        let p2y = a.curve_tex.ptr[c0 + 3] as f64 - y
+        let p3x = a.curve_tex.ptr[c0 + 4] as f64 - x
+        let p3y = a.curve_tex.ptr[c0 + 5] as f64 - y
+        // Early-out: curves are sorted descending by max_y
+        if math.max_f64(p1y, math.max_f64(p2y, p3y)) * pixels_per_em_y < -0.5 { break }
+        let code = calc_root_code(p1x, p2x, p3x)
+        if code != 0 {
+            let ax = p1y - 2.0 * p2y + p3y
+            let ay = p1x - 2.0 * p2x + p3x
+            let bx = p1y - p2y
+            let by = p1x - p2x
+            var r1 = 0.0; var r2 = 0.0
+            solve_poly_roots(ax, ay, bx, by, p1y, p1x, &r1, &r2)
+            if (code & 1) != 0 {
+                ycov -= math.clamp_f64(r1 * pixels_per_em_y + 0.5, 0.0, 1.0)
+                ywgt = math.max_f64(ywgt, math.clamp_f64(1.0 - math.abs_f64(r1 * pixels_per_em_y) * 2.0, 0.0, 1.0))
+            }
+            if code > 1 {
+                ycov += math.clamp_f64(r2 * pixels_per_em_y + 0.5, 0.0, 1.0)
+                ywgt = math.max_f64(ywgt, math.clamp_f64(1.0 - math.abs_f64(r2 * pixels_per_em_y) * 2.0, 0.0, 1.0))
+            }
+        }
+    }
+
+    // 3. Combine horizontal & vertical coverage using Lengyel's weighted average
+    let d = math.max_f64(math.abs_f64(xcov * xwgt + ycov * ywgt) / math.max_f64(xwgt + ywgt, 1.0 / 65536.0), math.min_f64(math.abs_f64(xcov), math.abs_f64(ycov)))
+    return math.clamp_f64(d, 0.0, 1.0)
+}
+
+/// Renders a packed Slug glyph into an A8 `raster.Mask` at arbitrary physical resolution `(w, h)`.
+up fn Atlas.rasterize_glyph(a: *Atlas, info: *GlyphInfo, w: i32, h: i32, pad_px: i32, out_mask: *raster.Mask) -> bool {
+    if w <= 0 || h <= 0 || !out_mask.resize(w, h, w) { return false }
+    out_mask.clear()
+    if info.curve_count == 0 { return true }
+    let gw = math.max_f64((info.max_x - info.min_x) as f64, 1e-5)
+    let gh = math.max_f64((info.max_y - info.min_y) as f64, 1e-5)
+    let inner_w = math.max_f64((w - 2 * pad_px) as f64, 1.0)
+    let inner_h = math.max_f64((h - 2 * pad_px) as f64, 1.0)
+    let scale = math.min_f64(inner_w / gw, inner_h / gh)
+    let ox = (w as f64 - gw * scale) * 0.5
+    let oy = (h as f64 - gh * scale) * 0.5
+
+    loop py in 0..(h as i64) {
+        let em_y = info.min_y as f64 + (py as f64 + 0.5 - oy) / scale
+        let row = py * out_mask.stride as i64
+        loop px in 0..(w as i64) {
+            let em_x = info.min_x as f64 + (px as f64 + 0.5 - ox) / scale
+            let cov = a.eval_coverage(info, em_x, em_y, scale, scale)
+            out_mask.pixels.ptr[row + px] = math.clamp_f64(cov * 255.0 + 0.5, 0.0, 255.0) as u8
+        }
+    }
+    return true
+}
+
+/// Reference Vulkan GLSL 450 fragment shader consuming `Atlas.curve_tex` (RGBA32F, width=4096)
+/// and `Atlas.band_tex` (RG32UI, width=4096) with exact parity to `Atlas.eval_coverage`.
+up let SLUG_FRAG_GLSL: str = "#version 450\nlayout(set=0, binding=0) uniform sampler2D uCurveTex;\nlayout(set=0, binding=1) uniform usampler2D uBandTex;\nlayout(location=0) in vec2 vEm;\nlayout(location=1) in vec4 vColor;\nlayout(location=2) flat in uvec4 vBandLocMax;\nlayout(location=3) flat in vec4 vBandXform;\nlayout(location=0) out vec4 oColor;\nconst int TEX_W = 4096;\nuint calcRootCode(float y1, float y2, float y3) {\n  uint i1 = (y1 >= 0.0) ? 1u : 0u; uint i2 = (y2 >= 0.0) ? 2u : 0u; uint i3 = (y3 >= 0.0) ? 4u : 0u;\n  return (0x2E74u >> ((i1 + i2 + i3) * 2u)) & 3u;\n}\nvec2 solvePoly(vec2 a, vec2 b, vec2 p1) {\n  float ra = 1.0 / a.y; float d = sqrt(max(b.y * b.y - a.y * p1.y, 0.0));\n  float t1 = (b.y - d) * ra; float t2 = (b.y + d) * ra;\n  if (abs(a.y) < 1e-5) { t1 = t2 = p1.y / (2.0 * b.y); }\n  return vec2((a.x * t1 - 2.0 * b.x) * t1 + p1.x, (a.x * t2 - 2.0 * b.x) * t2 + p1.x);\n}\nuvec2 fetchBand(int linearIdx) { return texelFetch(uBandTex, ivec2(linearIdx & 4095, linearIdx >> 12), 0).rg; }\nvoid main() {\n  vec2 ppm = 1.0 / max(fwidth(vEm), vec2(1e-5));\n  int base = int(vBandLocMax.y) * TEX_W + int(vBandLocMax.x);\n  ivec2 bi = clamp(ivec2(vEm * vBandXform.xy + vBandXform.zw), ivec2(0), ivec2(vBandLocMax.zw));\n  uvec2 hh = fetchBand(base + bi.y);\n  float xcov = 0.0, xwgt = 0.0;\n  for (uint k = 0u; k < hh.x; ++k) {\n    ivec2 cl = ivec2(fetchBand(base + int(hh.y + k)));\n    vec4 p12 = texelFetch(uCurveTex, cl, 0) - vec4(vEm, vEm);\n    vec2 p3 = texelFetch(uCurveTex, ivec2(cl.x + 1, cl.y), 0).xy - vEm;\n    if (max(max(p12.x, p12.z), p3.x) * ppm.x < -0.5) break;\n    uint code = calcRootCode(p12.y, p12.w, p3.y);\n    if (code != 0u) {\n      vec2 r = solvePoly(p12.xy - 2.0 * p12.zw + p3, p12.xy - p12.zw, p12.xy);\n      if ((code & 1u) != 0u) { xcov += clamp(r.x * ppm.x + 0.5, 0.0, 1.0); xwgt = max(xwgt, clamp(1.0 - abs(r.x * ppm.x) * 2.0, 0.0, 1.0)); }\n      if (code > 1u) { xcov -= clamp(r.y * ppm.x + 0.5, 0.0, 1.0); xwgt = max(xwgt, clamp(1.0 - abs(r.y * ppm.x) * 2.0, 0.0, 1.0)); }\n    }\n  }\n  uvec2 vh = fetchBand(base + int(vBandLocMax.w) + 1 + bi.x);\n  float ycov = 0.0, ywgt = 0.0;\n  for (uint k = 0u; k < vh.x; ++k) {\n    ivec2 cl = ivec2(fetchBand(base + int(vh.y + k)));\n    vec4 p12 = texelFetch(uCurveTex, cl, 0) - vec4(vEm, vEm);\n    vec2 p3 = texelFetch(uCurveTex, ivec2(cl.x + 1, cl.y), 0).xy - vEm;\n    if (max(max(p12.y, p12.w), p3.y) * ppm.y < -0.5) break;\n    uint code = calcRootCode(p12.x, p12.z, p3.x);\n    if (code != 0u) {\n      vec2 r = solvePoly(p12.yx - 2.0 * p12.wz + p3.yx, p12.yx - p12.wz, p12.yx);\n      if ((code & 1u) != 0u) { ycov -= clamp(r.x * ppm.y + 0.5, 0.0, 1.0); ywgt = max(ywgt, clamp(1.0 - abs(r.x * ppm.y) * 2.0, 0.0, 1.0)); }\n      if (code > 1u) { ycov += clamp(r.y * ppm.y + 0.5, 0.0, 1.0); ywgt = max(ywgt, clamp(1.0 - abs(r.y * ppm.y) * 2.0, 0.0, 1.0)); }\n    }\n  }\n  float cov = clamp(max(abs(xcov * xwgt + ycov * ywgt) / max(xwgt + ywgt, 1.0 / 65536.0), min(abs(xcov), abs(ycov))), 0.0, 1.0);\n  oColor = vec4(vColor.rgb, vColor.a * cov);\n}\n"

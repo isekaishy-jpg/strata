@@ -1,0 +1,684 @@
+//! Standalone Native Windows First-Person Camera Comparison Lab (`camera_lab.exe`).
+//! Zero dependency on Strata3D. Uses `kit.camera`, `kit.physics.pogo`, `kit.window.run`,
+//! `kit.pixelbuffer`, and `kit.media.png`.
+//!
+//! Modes:
+//!   camera_lab.exe          : interactive side-by-side Raw vs Stabilized Win32 comparison window
+//!                             [Tab] Split / Raw-A / Stab-B  [B] Bypass  [P] Pause  [N] Single-Tick
+//!                             [R] Reset  [T] Auto-Walk / Free WASD+Space+Ctrl+Q/E  [Esc] Quit
+//!   camera_lab.exe --export : exports CSV traces & PNG comparison plots under examples/out/camera/
+//!   camera_lab.exe --smoke  : real Win32 window smoke test exercising real events & clean shutdown
+use kit.camera.stabilize as st
+use kit.camera.baselines as bl
+use kit.camera.pogo_adapter as pa
+use kit.camera.clearance as cl
+use kit.camera.interpolate as interp
+use kit.math.linalg as v
+use kit.media.png
+use kit.physics.mesh as tm
+use kit.physics.pogo
+use kit.physics.world as pw
+use kit.pixelbuffer.buffer as pb
+use kit.pixelbuffer.presenter
+use kit.window.run
+use std.env
+use std.fs
+use std.io
+use std.math
+use std.mem
+use std.vec
+
+let TAU: f64 = 6.283185307179586
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn pack_rgb(r: i32, g: i32, b: i32) -> u32 {
+    let cr = if r < 0 { 0 as i32 } else if r > 255 { 255 as i32 } else { r }
+    let cg = if g < 0 { 0 as i32 } else if g > 255 { 255 as i32 } else { g }
+    let cb = if b < 0 { 0 as i32 } else if b > 255 { 255 as i32 } else { b }
+    return ((cr as u32) << 16) | ((cg as u32) << 8) | (cb as u32)
+}
+
+fn put_px(p: pb.Pixels, x: i32, y: i32, col: u32) {
+    let d = p.data
+    if d == null || x < 0 || y < 0 || x >= p.width || y >= p.height { return }
+    d[(y as i64) * (p.stride as i64) + (x as i64)] = col
+}
+
+fn fill_rect(p: pb.Pixels, x0: i32, y0: i32, w: i32, h: i32, col: u32) {
+    let d = p.data
+    if d == null { return }
+    let xa = if x0 < 0 { 0 as i32 } else { x0 }
+    let ya = if y0 < 0 { 0 as i32 } else { y0 }
+    let xb = if x0 + w > p.width { p.width } else { x0 + w }
+    let yb = if y0 + h > p.height { p.height } else { y0 + h }
+    var y = ya
+    loop y < yb {
+        let row = (y as i64) * (p.stride as i64)
+        var x = xa
+        loop x < xb {
+            d[row + (x as i64)] = col
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn draw_line(p: pb.Pixels, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, col: u32, cx0: i32, cy0: i32, cx1: i32, cy1: i32) {
+    var x0 = x0_in; var y0 = y0_in
+    let x1 = x1_in; let y1 = y1_in
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+    let sx = if x0 < x1 { 1 as i32 } else { -1 as i32 }
+    let sy = if y0 < y1 { 1 as i32 } else { -1 as i32 }
+    var err_v = dx - dy
+    var steps: i32 = 0
+    loop steps < 4096 {
+        if x0 >= cx0 && x0 < cx1 && y0 >= cy0 && y0 < cy1 { put_px(p, x0, y0, col) }
+        if x0 == x1 && y0 == y1 { break }
+        let e2 = err_v * 2
+        if e2 > -dy { err_v -= dy; x0 += sx }
+        if e2 < dx { err_v += dx; y0 += sy }
+        steps += 1
+    }
+}
+
+// Compact 3x5 bitmap font for clean plot & HUD labels
+fn glyph_bits(ch: u8) -> u32 {
+    if ch == ('0' as u8) { return 0b111_101_101_101_111 }
+    if ch == ('1' as u8) { return 0b010_110_010_010_111 }
+    if ch == ('2' as u8) { return 0b111_001_111_100_111 }
+    if ch == ('3' as u8) { return 0b111_001_111_001_111 }
+    if ch == ('4' as u8) { return 0b101_101_111_001_001 }
+    if ch == ('5' as u8) { return 0b111_100_111_001_111 }
+    if ch == ('6' as u8) { return 0b111_100_111_101_111 }
+    if ch == ('7' as u8) { return 0b111_001_001_010_010 }
+    if ch == ('8' as u8) { return 0b111_101_111_101_111 }
+    if ch == ('9' as u8) { return 0b111_101_111_001_111 }
+    if ch == ('-' as u8) { return 0b000_000_111_000_000 }
+    if ch == ('+' as u8) { return 0b000_010_111_010_000 }
+    if ch == ('.' as u8) { return 0b000_000_000_000_010 }
+    if ch == (':' as u8) { return 0b000_010_000_010_000 }
+    if ch == ('/' as u8) { return 0b001_001_010_100_100 }
+    if ch == ('A' as u8) { return 0b010_101_111_101_101 }
+    if ch == ('B' as u8) { return 0b110_101_110_101_110 }
+    if ch == ('C' as u8) { return 0b111_100_100_100_111 }
+    if ch == ('D' as u8) { return 0b110_101_101_101_110 }
+    if ch == ('E' as u8) { return 0b111_100_110_100_111 }
+    if ch == ('F' as u8) { return 0b111_100_110_100_100 }
+    if ch == ('G' as u8) { return 0b111_100_101_101_111 }
+    if ch == ('H' as u8) { return 0b101_101_111_101_101 }
+    if ch == ('I' as u8) { return 0b111_010_010_010_111 }
+    if ch == ('J' as u8) { return 0b001_001_001_101_111 }
+    if ch == ('K' as u8) { return 0b101_101_110_101_101 }
+    if ch == ('L' as u8) { return 0b100_100_100_100_111 }
+    if ch == ('M' as u8) { return 0b101_111_101_101_101 }
+    if ch == ('N' as u8) { return 0b111_101_101_101_101 }
+    if ch == ('O' as u8) { return 0b111_101_101_101_111 }
+    if ch == ('P' as u8) { return 0b111_101_111_100_100 }
+    if ch == ('R' as u8) { return 0b110_101_110_101_101 }
+    if ch == ('S' as u8) { return 0b111_100_111_001_111 }
+    if ch == ('T' as u8) { return 0b111_010_010_010_010 }
+    if ch == ('U' as u8) { return 0b101_101_101_101_111 }
+    if ch == ('V' as u8) { return 0b101_101_101_101_010 }
+    if ch == ('W' as u8) { return 0b101_101_101_111_101 }
+    if ch == ('X' as u8) { return 0b101_101_010_101_101 }
+    if ch == ('Y' as u8) { return 0b101_101_010_010_010 }
+    if ch == ('Z' as u8) { return 0b111_001_010_100_111 }
+    return 0
+}
+
+fn draw_text(p: pb.Pixels, x0: i32, y0: i32, s: str, scale: i32, col: u32) {
+    var x = x0
+    loop i in 0..s.len {
+        var ch = s[i]
+        if ch >= ('a' as u8) && ch <= ('z' as u8) { ch = ch - 32 }
+        let bits = glyph_bits(ch)
+        if bits != 0 {
+            loop row in 0..5 {
+                loop c in 0..3 {
+                    let bit = (bits >> (((4 - row) * 3 + (2 - c)) as u32)) & 1
+                    if bit != 0 {
+                        fill_rect(p, x + (c as i32) * scale, y0 + (row as i32) * scale, scale, scale, col)
+                    }
+                }
+            }
+        }
+        x += 4 * scale
+    }
+}
+
+fn push_str(buf: *vec.Vec[u8], s: str) {
+    loop i in 0..s.len { buf.push(s[i]) }
+}
+
+fn push_i64(buf: *vec.Vec[u8], v_in: i64) {
+    var x = v_in
+    if x < 0 { buf.push('-' as u8); x = -x }
+    if x == 0 { buf.push('0' as u8); return }
+    var digs = [0 as u8; 24]
+    var n: i64 = 0
+    loop x > 0 { digs[n] = ('0' as u8) + ((x % 10) as u8); x /= 10; n += 1 }
+    loop n > 0 { n -= 1; buf.push(digs[n]) }
+}
+
+fn push_f64_mm(buf: *vec.Vec[u8], meters: f64) {
+    let tenths_mm = math.floor(meters * 10000.0 + 0.5) as i64
+    var x = tenths_mm
+    if x < 0 { buf.push('-' as u8); x = -x }
+    push_i64(buf, x / 10)
+    buf.push('.' as u8)
+    buf.push(('0' as u8) + ((x % 10) as u8))
+}
+
+fn save_png(alloc: mem.Allocator, p: pb.Pixels, path: str) -> bool {
+    let d = p.data
+    if d == null { return false }
+    let w = p.width as i64; let h = p.height as i64
+    var rgba = vec.Vec.new[u8](alloc); defer rgba.free()
+    rgba.reserve(w * h * 4)
+    loop y in 0..h {
+        loop x in 0..w {
+            let c = d[y * (p.stride as i64) + x]
+            rgba.push(((c >> 16) & 255) as u8)
+            rgba.push(((c >> 8) & 255) as u8)
+            rgba.push((c & 255) as u8)
+            rgba.push(255)
+        }
+    }
+    let enc = png.encode_rgba(w, h, rgba.ptr[0..rgba.len], alloc) catch { return false }
+    defer alloc.free(enc.ptr, enc.len as u64, 1)
+    fs.write_file(path, enc) catch { return false }
+    return true
+}
+
+// ===========================================================================
+// Shared Real Pogo Test Course (Mesh + Box Colliders)
+// ===========================================================================
+
+fn add_quad_y(mesh: *tm.TriMesh, x0: f64, x1: f64, z0: f64, z1: f64, y00: f64, y10: f64, y11: f64, y01: f64, flip_diag: bool) {
+    let a = v.vec3(x0, y00, z0); let b = v.vec3(x0, y01, z1)
+    let c = v.vec3(x1, y11, z1); let d = v.vec3(x1, y10, z0)
+    if !flip_diag {
+        mesh.add_triangle(a, b, c); mesh.add_triangle(a, c, d)
+    } else {
+        mesh.add_triangle(a, b, d); mesh.add_triangle(b, c, d)
+    }
+}
+
+fn build_course_mesh(alloc: mem.Allocator) -> tm.TriMesh {
+    var m = tm.TriMesh.new(alloc)
+    let z0 = -4.0; let z1 = 4.0
+    add_quad_y(&m, -16.0, -10.0, z0, z1, 0.0, 0.0, 0.0, 0.0, false)
+    let lips = [0.005, 0.0, 0.010, 0.0, 0.020, 0.0, 0.030, 0.0, 0.015, 0.0, 0.025, 0.0, 0.010, 0.0, 0.020, 0.0, 0.015, 0.0, 0.005, 0.0]
+    loop i in 0..20 {
+        let x0 = -10.0 + (i as f64) * 0.5
+        let y = lips[i]
+        add_quad_y(&m, x0, x0 + 0.5, z0, z1, y, y, y, y, (i % 2) == 1)
+    }
+    loop i in 0..8 {
+        let x0 = i as f64; let x1 = x0 + 1.0
+        let y0 = 0.015 * math.sin(x0 * 2.1); let y1 = 0.015 * math.sin(x1 * 2.1)
+        add_quad_y(&m, x0, x1, z0, z1, y0, y1, y1, y0, (i % 2) == 1)
+    }
+    add_quad_y(&m, 8.0, 16.0, z0, z1, 0.0, 1.6, 1.6, 0.0, false)
+    loop s in 0..6 {
+        let x0 = 16.0 + (s as f64) * 0.5
+        let y = 1.6 + ((s + 1) as f64) * 0.15
+        add_quad_y(&m, x0, x0 + 0.5, z0, z1, y, y, y, y, false)
+    }
+    add_quad_y(&m, 19.0, 32.0, z0, z1, 2.5, 2.5, 2.5, 2.5, false)
+    _ = m.build()
+    return m
+}
+
+// ===========================================================================
+// 3D Software Viewport Renderer (Raw vs Stabilized Side-by-Side)
+// ===========================================================================
+
+fn project_pt(pt: v.Vec3, eye: v.Vec3, yaw: f64, pitch: f64, cx: f64, cy: f64, focal: f64, out_x: *i32, out_y: *i32) -> bool {
+    let fwd = cl.forward_from_angles(yaw, pitch)
+    let right = v.vec3(math.cos(yaw), 0.0, -math.sin(yaw))
+    let up_v = right.cross(fwd).normalize()
+    let d = pt.sub(eye)
+    let vz = d.dot(fwd)
+    if vz <= 0.15 { return false }
+    let vx = d.dot(right)
+    let vy = d.dot(up_v)
+    out_x.* = (cx + (vx / vz) * focal) as i32
+    out_y.* = (cy - (vy / vz) * focal) as i32
+    return true
+}
+
+fn draw_seg3d(p: pb.Pixels, a: v.Vec3, b: v.Vec3, eye: v.Vec3, yaw: f64, pitch: f64, x0: i32, y0: i32, w: i32, h: i32, col: u32) {
+    let cx = (x0 as f64) + (w as f64) * 0.5
+    let cy = (y0 as f64) + (h as f64) * 0.5
+    let focal = (h as f64) * 0.92
+    var ax: i32 = 0; var ay: i32 = 0; var bx: i32 = 0; var by: i32 = 0
+    if project_pt(a, eye, yaw, pitch, cx, cy, focal, &ax, &ay) &&
+       project_pt(b, eye, yaw, pitch, cx, cy, focal, &bx, &by) {
+        draw_line(p, ax, ay, bx, by, col, x0, y0, x0 + w, y0 + h)
+    }
+}
+
+fn render_view(p: pb.Pixels, eye: v.Vec3, yaw: f64, pitch: f64, x0: i32, y0: i32, w: i32, h: i32, label: str, accent: u32) {
+    // Horizon line based on pitch
+    let hor_y = y0 + (h / 2) + ((math.tan(pitch) * (h as f64) * 0.92) as i32)
+    let sky_h = if hor_y < y0 { 0 as i32 } else if hor_y > y0 + h { h } else { hor_y - y0 }
+    fill_rect(p, x0, y0, w, sky_h, pack_rgb(28, 42, 62))
+    fill_rect(p, x0, y0 + sky_h, w, h - sky_h, pack_rgb(26, 31, 36))
+    if hor_y >= y0 && hor_y < y0 + h {
+        fill_rect(p, x0, hor_y, w, 2, pack_rgb(120, 155, 195)) // crisp horizon reference!
+    }
+
+    // 3D Floor Grid (1m cells around eye)
+    let gx0 = (math.floor(eye.x) as i32) - 4
+    let gx1 = gx0 + 34
+    let grid_col = pack_rgb(56, 70, 82)
+    let lip_col = pack_rgb(135, 110, 75)
+    var gx = gx0
+    loop gx <= gx1 {
+        let fx = gx as f64
+        let fy = if fx >= 8.0 && fx <= 16.0 { (fx - 8.0) * 0.2 } else if fx > 16.0 { 2.5 } else { 0.0 }
+        let col = if gx >= -10 && gx <= 0 { lip_col } else { grid_col }
+        draw_seg3d(p, v.vec3(fx, fy, -4.0), v.vec3(fx, fy, 4.0), eye, yaw, pitch, x0, y0, w, h, col)
+        gx += 1
+    }
+    var gz: i32 = -4
+    loop gz <= 4 {
+        let fz = gz as f64
+        draw_seg3d(p, v.vec3(-16.0, 0.0, fz), v.vec3(8.0, 0.0, fz), eye, yaw, pitch, x0, y0, w, h, grid_col)
+        draw_seg3d(p, v.vec3(8.0, 0.0, fz), v.vec3(16.0, 1.6, fz), eye, yaw, pitch, x0, y0, w, h, grid_col)
+        draw_seg3d(p, v.vec3(19.0, 2.5, fz), v.vec3(32.0, 2.5, fz), eye, yaw, pitch, x0, y0, w, h, grid_col)
+        gz += 1
+    }
+
+    // Upright depth reference pillars every 4m along both sides
+    let pil_col = pack_rgb(110, 175, 145)
+    var px: i32 = -12
+    loop px <= 30 {
+        let fx = px as f64
+        let base_y = if fx >= 8.0 && fx <= 16.0 { (fx - 8.0) * 0.2 } else if fx > 16.0 { 2.5 } else { 0.0 }
+        draw_seg3d(p, v.vec3(fx, base_y, -3.5), v.vec3(fx, base_y + 2.6, -3.5), eye, yaw, pitch, x0, y0, w, h, pil_col)
+        draw_seg3d(p, v.vec3(fx, base_y, 3.5), v.vec3(fx, base_y + 2.6, 3.5), eye, yaw, pitch, x0, y0, w, h, pil_col)
+        px += 4
+    }
+
+    // Distant aim reference target at x = 36, y = 1.7, z = 0 (makes 5mm vertical jitter obvious!)
+    let tgt_col = pack_rgb(245, 95, 85)
+    draw_seg3d(p, v.vec3(36.0, 0.5, 0.0), v.vec3(36.0, 3.2, 0.0), eye, yaw, pitch, x0, y0, w, h, tgt_col)
+    draw_seg3d(p, v.vec3(36.0, 1.7, -1.2), v.vec3(36.0, 1.7, 1.2), eye, yaw, pitch, x0, y0, w, h, tgt_col)
+
+    // Center crosshair
+    let mx = x0 + w / 2; let my = y0 + h / 2
+    fill_rect(p, mx - 8, my, 17, 1, pack_rgb(240, 245, 250))
+    fill_rect(p, mx, my - 8, 1, 17, pack_rgb(240, 245, 250))
+
+    // Label banner
+    fill_rect(p, x0 + 10, y0 + 10, 170, 24, pack_rgb(16, 20, 26))
+    fill_rect(p, x0 + 10, y0 + 10, 4, 24, accent)
+    draw_text(p, x0 + 20, y0 + 16, label, 2, pack_rgb(235, 242, 248))
+}
+
+fn draw_waveform_plot(
+    p: pb.Pixels, x0: i32, y0: i32, w: i32, h: i32,
+    raw_hist: []f64, stab_hist: []f64, count: i64, title: str, scale_mm: f64,
+) {
+    fill_rect(p, x0, y0, w, h, pack_rgb(15, 18, 24))
+    let mid_y = y0 + h / 2
+    fill_rect(p, x0, mid_y, w, 1, pack_rgb(65, 75, 90))
+    // +/- 40mm bound lines
+    let bound_px = ((40.0 / scale_mm) * ((h / 2 - 14) as f64)) as i32
+    if bound_px > 2 && bound_px < h / 2 {
+        fill_rect(p, x0, mid_y - bound_px, w, 1, pack_rgb(55, 45, 45))
+        fill_rect(p, x0, mid_y + bound_px, w, 1, pack_rgb(55, 45, 45))
+    }
+    draw_text(p, x0 + 10, y0 + 6, title, 2, pack_rgb(215, 225, 235))
+    if count < 2 { return }
+    let raw_c = pack_rgb(245, 175, 55)  // amber = raw
+    let stab_c = pack_rgb(65, 220, 245) // cyan = stabilized
+    let py_scale = ((h / 2 - 16) as f64) / scale_mm
+    loop i in 1..count {
+        let ax = x0 + ((i - 1) * ((w - 20) as i64) / (count - 1)) as i32 + 10
+        let bx = x0 + (i * ((w - 20) as i64) / (count - 1)) as i32 + 10
+        let ry0 = mid_y - ((raw_hist[i - 1] * 1000.0) * py_scale) as i32
+        let ry1 = mid_y - ((raw_hist[i] * 1000.0) * py_scale) as i32
+        let sy0 = mid_y - ((stab_hist[i - 1] * 1000.0) * py_scale) as i32
+        let sy1 = mid_y - ((stab_hist[i] * 1000.0) * py_scale) as i32
+        draw_line(p, ax, ry0, bx, ry1, raw_c, x0, y0, x0 + w, y0 + h)
+        draw_line(p, ax, sy0, bx, sy1, stab_c, x0, y0, x0 + w, y0 + h)
+    }
+}
+
+// ===========================================================================
+// Headless CSV & PNG Plot Exporter (--export)
+// ===========================================================================
+
+fn run_export(alloc: mem.Allocator) -> i64 {
+    _ = fs.mkdir_all("examples/out/camera")
+    let dt = 1.0 / 120.0
+
+    // 1. Synthetic trace: 10Hz 15mm ripple -> 1m climb + 10mm ripple -> 0.25m step -> jump
+    var cam = st.Stabilizer.new(st.Config.walking())
+    var lp = bl.LowPassBaseline { tau: 0.115 }
+    var csv = vec.Vec.new[u8](alloc); defer csv.free()
+    push_str(&csv, "tick,t_s,raw_y_mm,stab_y_mm,lowpass_y_mm,offset_mm,grounded\n")
+    var syn_raw = [0.0; 480]
+    var syn_stab = [0.0; 480]
+    loop k in 0..480 {
+        let t = (k as f64) * dt
+        var base_y = 1.7
+        var grd = true
+        var jmp = false
+        if k < 120 {
+            base_y = 1.7 + 0.015 * math.sin(TAU * 10.0 * t)
+        } else if k < 300 {
+            let tc = ((k - 120) as f64) * dt
+            base_y = 1.7 + 0.5 * tc + 0.010 * math.sin(TAU * 10.0 * tc)
+        } else if k < 360 {
+            base_y = 2.45 + 0.25 // sudden 0.25m step!
+        } else {
+            let tj = ((k - 360) as f64) * dt
+            base_y = math.max_f64(2.70, 2.70 + 6.5 * tj - 11.0 * tj * tj)
+            grd = base_y <= 2.701
+            jmp = k == 360
+        }
+        let raw = v.vec3(t * 4.0, base_y, 0.0)
+        let res = cam.step(st.Sample { nominal_eye: raw, grounded: grd, jumped: jmp }, dt)
+        let lpp = lp.step(raw, dt)
+        syn_raw[k] = raw.y - 2.1
+        syn_stab[k] = res.eye.y - 2.1
+
+        push_i64(&csv, k); csv.push(',' as u8)
+        push_f64_mm(&csv, t * 0.001); csv.push(',' as u8)
+        push_f64_mm(&csv, raw.y); csv.push(',' as u8)
+        push_f64_mm(&csv, res.eye.y); csv.push(',' as u8)
+        push_f64_mm(&csv, lpp.y); csv.push(',' as u8)
+        push_f64_mm(&csv, res.offset_y); csv.push(',' as u8)
+        push_i64(&csv, if grd { 1 } else { 0 }); csv.push('\n' as u8)
+    }
+    fs.write_file("examples/out/camera/trace_synthetic.csv", csv.ptr[0..csv.len]) catch { return 1 }
+
+    // Save synthetic comparison plot PNG
+    var plot_buf = pb.PixelBuffer.new(alloc); defer plot_buf.free()
+    _ = plot_buf.resize(960, 360)
+    draw_waveform_plot(plot_buf.pixels, 0, 0, 960, 360, syn_raw[0..480], syn_stab[0..480], 480, "SYNTHETIC: AMBER RAW / CYAN STABILIZED", 1400.0)
+    if !save_png(alloc, plot_buf.pixels, "examples/out/camera/plot_synthetic.png") { return 2 }
+
+    // 2. Real Pogo route trace over lips, diagonal heightfield, ramp & stairs
+    var mesh = build_course_mesh(alloc); defer mesh.free()
+    var empty_b = [pw.box(v.vec3(999.0, 999.0, 999.0), v.vec3(1000.0, 1000.0, 1000.0))]
+    var ctrl = pogo.spawn(v.vec3(-14.0, 0.0, 0.0), pogo.Tuning {})
+    var ad = pa.PogoAdapter.new(pa.EyeOffsets {})
+    var pcam = st.Stabilizer.new(st.Config.walking())
+    var pcsv = vec.Vec.new[u8](alloc); defer pcsv.free()
+    push_str(&pcsv, "tick,x_m,raw_y_mm,stab_y_mm,offset_mm,grounded\n")
+    var p_raw = [0.0; 480]
+    var p_stab = [0.0; 480]
+    loop k in 0..480 {
+        _ = ctrl.tick_scene(empty_b[0..0], null, &mesh, pogo.Input { wish: v.vec3(1.0, 0.0, 0.0) }, dt)
+        let res = ad.step(&pcam, &ctrl, dt, k == 0)
+        p_raw[k] = res.raw_eye.y - 1.66
+        p_stab[k] = res.eye.y - 1.66
+        push_i64(&pcsv, k); pcsv.push(',' as u8)
+        push_f64_mm(&pcsv, res.raw_eye.x * 0.001); pcsv.push(',' as u8)
+        push_f64_mm(&pcsv, res.raw_eye.y); pcsv.push(',' as u8)
+        push_f64_mm(&pcsv, res.eye.y); pcsv.push(',' as u8)
+        push_f64_mm(&pcsv, res.offset_y); pcsv.push(',' as u8)
+        push_i64(&pcsv, if ctrl.grounded { 1 } else { 0 }); pcsv.push('\n' as u8)
+    }
+    fs.write_file("examples/out/camera/trace_pogo.csv", pcsv.ptr[0..pcsv.len]) catch { return 3 }
+
+    draw_waveform_plot(plot_buf.pixels, 0, 0, 960, 360, p_raw[0..480], p_stab[0..480], 480, "REAL POGO LIPS: AMBER RAW / CYAN STAB", 60.0)
+    if !save_png(alloc, plot_buf.pixels, "examples/out/camera/plot_pogo.png") { return 4 }
+
+    // 3. Render one full side-by-side Camera Lab frame PNG
+    var lab_buf = pb.PixelBuffer.new(alloc); defer lab_buf.free()
+    _ = lab_buf.resize(1280, 720)
+    render_view(lab_buf.pixels, pcam.raw_eye, 1.5707963, -0.04, 0, 0, 639, 520, "RAW VIEW", pack_rgb(245, 175, 55))
+    fill_rect(lab_buf.pixels, 639, 0, 2, 520, pack_rgb(90, 100, 115))
+    render_view(lab_buf.pixels, pcam.eye, 1.5707963, -0.04, 641, 0, 639, 520, "STABILIZED", pack_rgb(65, 220, 245))
+    draw_waveform_plot(lab_buf.pixels, 0, 520, 1280, 200, p_raw[0..480], p_stab[0..480], 480, "OFFSET TRACE (AMBER RAW / CYAN STABILIZED)", 60.0)
+    if !save_png(alloc, lab_buf.pixels, "examples/out/camera/lab_frame.png") { return 5 }
+
+    io.println("CAMERA_EXPORT_OK files=5")
+    return 0
+}
+
+// ===========================================================================
+// Live Interactive Win32 Comparison App + Bounded --smoke
+// ===========================================================================
+
+type LabApp = {
+    alloc: mem.Allocator,
+    win: run.WindowId = 0,
+    buf: pb.PixelBuffer,
+    mesh: tm.TriMesh,
+    ctrl: pogo.Controller,
+    adapter: pa.PogoAdapter,
+    cam: st.Stabilizer,
+    raw_mot: interp.Motion = interp.Motion {},
+    stab_mot: interp.Motion = interp.Motion {},
+    yaw: f64 = 1.5707963, // facing +X down the course
+    pitch: f64 = -0.04,
+    view_mode: i32 = 0,   // 0 = split, 1 = fullscreen raw, 2 = fullscreen stabilized
+    auto_walk: bool = true,
+    paused: bool = false,
+    step_once: bool = false,
+    held_w: bool = false, held_s: bool = false, held_a: bool = false, held_d: bool = false,
+    held_jump: bool = false, held_crouch: bool = false, held_q: bool = false, held_e: bool = false,
+    accum: f64 = 0.0,
+    hist_raw: [240]f64 = [0.0; 240],
+    hist_stab: [240]f64 = [0.0; 240],
+    hist_n: i64 = 0,
+    smoke: bool = false,
+    smoke_frame: i32 = 0,
+    smoke_ok: bool = false,
+}
+
+fn LabApp.reset_sim(self: *LabApp) {
+    self.ctrl = pogo.spawn(v.vec3(-14.0, 0.0, 0.0), pogo.Tuning {})
+    self.adapter.reset()
+    self.cam.reset()
+    self.raw_mot.cut()
+    self.stab_mot.cut()
+    self.hist_n = 0
+}
+
+fn lab_paint(ctx: *u8, target: run.PaintCanvas) {
+    let app = ctx as *LabApp
+    presenter.present(target, app.buf.pixels)
+}
+
+fn LabApp.ready(self: *LabApp, cx: *run.Context) {
+    self.win = cx.app.create_window(run.WindowConfig {
+        title: "Strata Camera Lab — [Tab] Split/A/B [B] Bypass [P] Pause [N] Tick [R] Reset [T] Auto/Free [Esc] Quit",
+        width: 1280, height: 720,
+    }) catch { cx.quit(); return }
+    _ = self.buf.resize(1280, 720)
+    _ = cx.app.set_paint_handler(self.win, lab_paint, self as *u8)
+    self.reset_sim()
+}
+
+fn LabApp.event(self: *LabApp, cx: *run.Context, ev: run.Event) {
+    match ev.kind {
+        run.EventKind.Resized(w, h) => {
+            if w > 0 && h > 0 { _ = self.buf.resize(w as i32, h as i32) }
+        }
+        run.EventKind.Focused(f) => {
+            if !f {
+                self.held_w = false; self.held_s = false; self.held_a = false; self.held_d = false
+                self.held_jump = false; self.held_crouch = false; self.held_q = false; self.held_e = false
+            }
+        }
+        run.EventKind.KeyDown(k, _s, rep) => {
+            let ki = k as i64
+            if ki == 87 { self.held_w = true; return }
+            if ki == 83 { self.held_s = true; return }
+            if ki == 65 { self.held_a = true; return }
+            if ki == 68 { self.held_d = true; return }
+            if ki == 32 { self.held_jump = true; return }
+            if ki == 17 { self.held_crouch = true; return }
+            if ki == 81 { self.held_q = true; return }
+            if ki == 69 { self.held_e = true; return }
+            if rep { return }
+            if ki == 27 { cx.app.close_window(self.win); return }
+            if ki == 9 { self.view_mode = (self.view_mode + 1) % 3; return } // Tab
+            if ki == 66 { self.cam.config.enabled = !self.cam.config.enabled; return } // B bypass
+            if ki == 80 { self.paused = !self.paused; return } // P pause
+            if ki == 78 { self.step_once = true; return } // N single tick
+            if ki == 82 { self.reset_sim(); return } // R reset
+            if ki == 84 { self.auto_walk = !self.auto_walk; return } // T auto/free
+        }
+        run.EventKind.KeyUp(k, _s) => {
+            let ki = k as i64
+            if ki == 87 { self.held_w = false }
+            if ki == 83 { self.held_s = false }
+            if ki == 65 { self.held_a = false }
+            if ki == 68 { self.held_d = false }
+            if ki == 32 { self.held_jump = false }
+            if ki == 17 { self.held_crouch = false }
+            if ki == 81 { self.held_q = false }
+            if ki == 69 { self.held_e = false }
+        }
+        _ => {}
+    }
+}
+
+fn LabApp.step_sim_tick(self: *LabApp) {
+    let dt = 1.0 / 120.0
+    var empty_b = [pw.box(v.vec3(999.0, 999.0, 999.0), v.vec3(1000.0, 1000.0, 1000.0))]
+    if self.cam.initialized {
+        self.raw_mot.capture(self.cam.raw_eye)
+        self.stab_mot.capture(self.cam.eye)
+    }
+    var wish = v.Vec3 {}
+    if self.auto_walk {
+        wish = v.vec3(1.0, 0.0, 0.0)
+        if self.ctrl.center.x > 26.0 { self.reset_sim() }
+    } else {
+        let fwd = v.vec3(math.sin(self.yaw), 0.0, math.cos(self.yaw))
+        let rgt = v.vec3(math.cos(self.yaw), 0.0, -math.sin(self.yaw))
+        if self.held_w { wish = wish.add(fwd) }
+        if self.held_s { wish = wish.sub(fwd) }
+        if self.held_d { wish = wish.add(rgt) }
+        if self.held_a { wish = wish.sub(rgt) }
+        if self.held_q { self.yaw -= 1.8 * dt }
+        if self.held_e { self.yaw += 1.8 * dt }
+    }
+    let inp = pogo.Input { wish: wish, jump: self.held_jump, crouch: self.held_crouch }
+    _ = self.ctrl.tick_scene(empty_b[0..0], null, &self.mesh, inp, dt)
+    let res = self.adapter.step(&self.cam, &self.ctrl, dt, !self.cam.initialized)
+    if !self.raw_mot.valid {
+        self.raw_mot.capture(res.raw_eye)
+        self.stab_mot.capture(res.eye)
+    }
+    // Append to scrolling ring history (residual relative to smooth mean)
+    if self.hist_n < 240 {
+        self.hist_raw[self.hist_n] = res.raw_eye.y - 1.66
+        self.hist_stab[self.hist_n] = res.eye.y - 1.66
+        self.hist_n += 1
+    } else {
+        loop i in 1..240 {
+            self.hist_raw[i - 1] = self.hist_raw[i]
+            self.hist_stab[i - 1] = self.hist_stab[i]
+        }
+        self.hist_raw[239] = res.raw_eye.y - 1.66
+        self.hist_stab[239] = res.eye.y - 1.66
+    }
+}
+
+fn LabApp.frame(self: *LabApp, cx: *run.Context) {
+    if self.smoke {
+        let f = self.smoke_frame
+        if f == 4 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(9 as run.Key, 0, false) }) }
+        if f == 6 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(66 as run.Key, 0, false) }) }
+        if f == 8 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(66 as run.Key, 0, false) }) }
+        if f == 10 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(80 as run.Key, 0, false) }) }
+        if f == 12 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(78 as run.Key, 0, false) }) }
+        if f == 14 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(80 as run.Key, 0, false) }) }
+        if f == 16 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.Focused(false) }) }
+        if f == 18 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.Resized(960, 540) }) }
+        if f == 20 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(82 as run.Key, 0, false) }) }
+        if f >= 24 {
+            self.smoke_ok = self.buf.pixels.width == 960 && self.cam.ticks > 10
+            cx.app.close_window(self.win)
+            return
+        }
+        self.smoke_frame += 1
+    }
+
+    let dt = 1.0 / 120.0
+    if !self.paused {
+        let fdt = if self.smoke { 1.0 / 30.0 } else if cx.dt > 0.0 && cx.dt < 0.05 { cx.dt } else { 1.0 / 60.0 }
+        self.accum += fdt
+        var steps: i32 = 0
+        loop self.accum >= dt && steps < 4 {
+            self.accum -= dt
+            self.step_sim_tick()
+            steps += 1
+        }
+    } else if self.step_once {
+        self.step_once = false
+        self.step_sim_tick()
+    }
+
+    let alpha = math.clamp_f64(self.accum / dt, 0.0, 1.0)
+    let disp_raw = self.raw_mot.sample(self.cam.raw_eye, alpha)
+    let disp_stab = self.stab_mot.sample(self.cam.eye, alpha)
+
+    let w = self.buf.pixels.width
+    let h = self.buf.pixels.height
+    let plot_h = if h > 260 { 160 as i32 } else { h / 3 }
+    let view_h = h - plot_h
+
+    if self.view_mode == 0 {
+        let half = w / 2
+        render_view(self.buf.pixels, disp_raw, self.yaw, self.pitch, 0, 0, half - 1, view_h, "RAW VIEW", pack_rgb(245, 175, 55))
+        fill_rect(self.buf.pixels, half - 1, 0, 2, view_h, pack_rgb(90, 100, 115))
+        let rlbl = if self.cam.config.enabled { "STABILIZED" } else { "BYPASSED" }
+        render_view(self.buf.pixels, disp_stab, self.yaw, self.pitch, half + 1, 0, w - half - 1, view_h, rlbl, pack_rgb(65, 220, 245))
+    } else if self.view_mode == 1 {
+        render_view(self.buf.pixels, disp_raw, self.yaw, self.pitch, 0, 0, w, view_h, "FULLSCREEN RAW", pack_rgb(245, 175, 55))
+    } else {
+        render_view(self.buf.pixels, disp_stab, self.yaw, self.pitch, 0, 0, w, view_h, "FULLSCREEN STAB", pack_rgb(65, 220, 245))
+    }
+    draw_waveform_plot(self.buf.pixels, 0, view_h, w, plot_h, self.hist_raw[0..240], self.hist_stab[0..240], self.hist_n, "SCROLLING TRACE (AMBER RAW / CYAN STABILIZED)", 60.0)
+    cx.app.request_redraw(self.win)
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    var args = env.args(alloc); defer args.free()
+    var do_export = false
+    var do_smoke = false
+    loop i in 1..args.len {
+        if str_eq(args.ptr[i], "--export") { do_export = true }
+        if str_eq(args.ptr[i], "--smoke") { do_smoke = true }
+    }
+    if do_export { return run_export(alloc) }
+
+    var app = run.App.new(alloc) catch { return 1 }
+    defer app.free()
+    var lab = LabApp {
+        alloc: alloc,
+        buf: pb.PixelBuffer.new(alloc),
+        mesh: build_course_mesh(alloc),
+        ctrl: pogo.spawn(v.vec3(-14.0, 0.0, 0.0), pogo.Tuning {}),
+        adapter: pa.PogoAdapter.new(pa.EyeOffsets {}),
+        cam: st.Stabilizer.new(st.Config.walking()),
+        smoke: do_smoke,
+    }
+    defer { lab.buf.free(); lab.mesh.free() }
+    run.run(app, &lab, run.ControlFlow.Poll)
+    if do_smoke {
+        if !lab.smoke_ok { io.println("CAMERA_LAB_SMOKE_FAIL"); return 2 }
+        io.print("CAMERA_LAB_SMOKE_OK frames="); io.print_i64(lab.smoke_frame as i64)
+        io.print(" ticks="); io.println_i64(lab.cam.ticks)
+    }
+    return 0
+}

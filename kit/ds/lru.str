@@ -1,0 +1,292 @@
+//! A fixed-capacity least-recently-used cache from `i64` keys to `V`, every operation O(1): an
+//! open-addressing index over a pool of nodes linked from most to least recently used.
+
+use std.vec
+use std.mem
+use std.time
+test use std.testing
+
+type LruNode[V] = {
+    key: i64,
+    val: V,
+    prev: i64,
+    next: i64,
+}
+
+// A slot of the index: empty, or the node holding `key`. Removal moves later entries back
+// instead of leaving markers, so a slot is never anything else.
+type LruBucket = {
+    key: i64,
+    node_idx: i64,
+    used: bool,
+}
+
+up type LruCache[V] = {
+    nodes: vec.Vec[LruNode[V]],
+    buckets: vec.Vec[LruBucket],
+    cap: i64,
+    bucket_mask: i64,
+    len: i64,
+    head: i64, // MRU
+    tail: i64, // LRU
+}
+
+fn hash_i64(k: i64) -> i64 {
+    var x = (k as u64) *% 0x9E3779B97F4A7C15
+    x ^= x >> 30
+    x *%= 0xBF58476D1CE4E5B9
+    x ^= x >> 27
+    return (x & 0x7FFFFFFFFFFFFFFF) as i64
+}
+
+fn next_pow2(n: i64) -> i64 {
+    var p: i64 = 8
+    loop p < n {
+        p <<= 1
+    }
+    return p
+}
+
+/// Create a new O(1) LRU cache with fixed maximum capacity `cap` (clamped to >= 1).
+up fn LruCache.new[V](alloc: mem.Allocator, cap: i64) -> LruCache[V] {
+    var real_cap = cap
+    if real_cap < 1 {
+        real_cap = 1
+    }
+    let bcap = next_pow2(real_cap * 2)
+    var buckets = vec.Vec.new[LruBucket](alloc)
+    buckets.reserve(bcap)
+    loop i in 0..bcap {
+        buckets.push(LruBucket { key: 0, node_idx: -1, used: false })
+    }
+    return LruCache[V] {
+        nodes: vec.Vec.new[LruNode[V]](alloc),
+        buckets: buckets,
+        cap: real_cap,
+        bucket_mask: bcap - 1,
+        len: 0,
+        head: -1,
+        tail: -1,
+    }
+}
+
+/// Free all memory owned by the LRU cache.
+up fn LruCache.free[V](c: *LruCache[V]) {
+    c.nodes.free()
+    c.buckets.free()
+    c.len = 0
+    c.head = -1
+    c.tail = -1
+}
+
+/// Return current number of cached entries.
+up fn LruCache.len[V](c: *LruCache[V]) -> i64 {
+    return c.len
+}
+
+/// Return maximum capacity of the cache.
+up fn LruCache.capacity[V](c: *LruCache[V]) -> i64 {
+    return c.cap
+}
+
+// The slot holding `key`, if any. The index is at most half full, so a probe always reaches an
+// empty slot.
+fn bucket_find[V](c: *LruCache[V], key: i64) -> ?i64 {
+    var slot = hash_i64(key) & c.bucket_mask
+    loop c.buckets.ptr[slot].used {
+        if c.buckets.ptr[slot].key == key {
+            return slot
+        }
+        slot = (slot + 1) & c.bucket_mask
+    }
+    return null
+}
+
+fn bucket_insert[V](c: *LruCache[V], key: i64, node_idx: i64) {
+    var slot = hash_i64(key) & c.bucket_mask
+    loop c.buckets.ptr[slot].used {
+        slot = (slot + 1) & c.bucket_mask
+    }
+    c.buckets.ptr[slot] = LruBucket { key: key, node_idx: node_idx, used: true }
+}
+
+fn bucket_remove[V](c: *LruCache[V], key: i64) {
+    let slot = bucket_find(c, key)
+    if slot == null {
+        return
+    }
+    // Removed without leaving a tombstone. Tombstones are never reclaimed, so after enough
+    // evictions every search would walk the whole table. Instead, each later entry of the
+    // same run whose home slot is not between the hole and itself moves back into the hole,
+    // which keeps every key findable from its home slot (deletion for linear probing).
+    var hole = slot
+    var j = slot
+    loop {
+        j = (j + 1) & c.bucket_mask
+        if !c.buckets.ptr[j].used {
+            break
+        }
+        let home = hash_i64(c.buckets.ptr[j].key) & c.bucket_mask
+        let stays = if hole <= j { home > hole && home <= j } else { home > hole || home <= j }
+        if !stays {
+            c.buckets.ptr[hole] = c.buckets.ptr[j]
+            hole = j
+        }
+    }
+    c.buckets.ptr[hole] = LruBucket { key: 0, node_idx: -1, used: false }
+}
+
+fn detach_node[V](c: *LruCache[V], idx: i64) {
+    let p = c.nodes.ptr[idx].prev
+    let n = c.nodes.ptr[idx].next
+    if p >= 0 {
+        c.nodes.ptr[p].next = n
+    } else {
+        c.head = n
+    }
+    if n >= 0 {
+        c.nodes.ptr[n].prev = p
+    } else {
+        c.tail = p
+    }
+    c.nodes.ptr[idx].prev = -1
+    c.nodes.ptr[idx].next = -1
+}
+
+fn push_front[V](c: *LruCache[V], idx: i64) {
+    c.nodes.ptr[idx].prev = -1
+    c.nodes.ptr[idx].next = c.head
+    if c.head >= 0 {
+        c.nodes.ptr[c.head].prev = idx
+    } else {
+        c.tail = idx
+    }
+    c.head = idx
+}
+
+fn move_to_front[V](c: *LruCache[V], idx: i64) {
+    if c.head == idx {
+        return
+    }
+    detach_node(c, idx)
+    push_front(c, idx)
+}
+
+/// Check if `key` is currently cached without updating its recency.
+up fn LruCache.contains[V](c: *LruCache[V], key: i64) -> bool {
+    return bucket_find(c, key) != null
+}
+
+/// The value under `key`, or null when it is not cached; a hit becomes the most recently used.
+up fn LruCache.get[V](c: *LruCache[V], key: i64) -> ?V {
+    let slot = bucket_find(c, key)
+    if slot == null {
+        return null
+    }
+    let idx = c.buckets.ptr[slot].node_idx
+    move_to_front(c, idx)
+    return c.nodes.ptr[idx].val
+}
+
+/// Insert or update `(key, val)` in O(1), evicting the Least-Recently-Used entry if full.
+/// Returns `true` if a new key was inserted, `false` if an existing key was updated.
+up fn LruCache.insert[V](c: *LruCache[V], key: i64, val: V) -> bool {
+    let slot = bucket_find(c, key)
+    if slot != null {
+        let idx = c.buckets.ptr[slot].node_idx
+        c.nodes.ptr[idx].val = val
+        move_to_front(c, idx)
+        return false
+    }
+    if c.len < c.cap {
+        let idx = c.nodes.len
+        c.nodes.push(LruNode[V] { key: key, val: val, prev: -1, next: -1 })
+        push_front(c, idx)
+        bucket_insert(c, key, idx)
+        c.len += 1
+        return true
+    }
+    // Evict LRU tail slot and reuse its node index in O(1)
+    let evict_idx = c.tail
+    let old_key = c.nodes.ptr[evict_idx].key
+    bucket_remove(c, old_key)
+    detach_node(c, evict_idx)
+    c.nodes.ptr[evict_idx].key = key
+    c.nodes.ptr[evict_idx].val = val
+    push_front(c, evict_idx)
+    bucket_insert(c, key, evict_idx)
+    return true
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test type Entry = {
+    score: i64,
+    tag: i64,
+}
+
+test "lru" {
+    // 1. Capacity-3 LRU cache of i64
+    var c = LruCache.new[i64](&testing.alloc, 3)
+    defer c.free()
+    assert(c.capacity() == 3 && c.len() == 0)
+
+    assert(c.insert(1, 100))
+    assert(c.insert(2, 200))
+    assert(c.insert(3, 300))
+    assert(c.len() == 3)
+
+    // Access key 1 => promotes 1 to MRU; key 2 is now LRU
+    let v1 = c.get(1)
+    assert(v1 != null && v1 == 100)
+
+    // Insert key 4 => evicts key 2!
+    assert(c.insert(4, 400))
+    assert(c.len() == 3)
+    assert(!c.contains(2))
+    assert(c.contains(1) && c.contains(3) && c.contains(4))
+
+    assert(c.get(2) == null)
+
+    // Update existing key 3 in-place (returns false, promotes 3 to MRU; key 1 is now LRU)
+    assert(!c.insert(3, 333))
+    assert(c.insert(5, 500)) // evicts key 1!
+    assert(!c.contains(1))
+    let v3 = c.get(3)
+    assert(v3 != null && v3 == 333)
+
+    // 2. Monomorphized struct cache LruCache[Entry]
+    var ec = LruCache.new[Entry](&testing.alloc, 2)
+    defer ec.free()
+    let _ = ec.insert(10, Entry { score: 42, tag: 7 })
+    let _ = ec.insert(20, Entry { score: 99, tag: 8 })
+    let _ = ec.insert(30, Entry { score: 11, tag: 9 }) // evicts 10
+    assert(!ec.contains(10))
+    let e20 = ec.get(20)
+    assert(e20 != null && e20.score == 99 && e20.tag == 8)
+}
+
+test "bug120 lru stays fast and correct after many evictions" {
+    let t0 = time.now_ticks()
+    var c = LruCache.new[i64](&testing.alloc, 64)
+    defer c.free()
+    // 400,000 distinct keys through a cache of 64: every insert evicts. Then the cache must
+    // hold exactly the last 64, in order of use.
+    loop k in 0..400000 {
+        let _ = c.insert(k * 7919, k)
+    }
+    var hits: i64 = 0
+    loop k in 0..400000 {
+        if c.contains(k * 7919) { hits += 1 }
+    }
+    assert(hits == 64)
+    let last = c.get(399999 * 7919)
+    assert(last != null && last == 399999)
+    let gone = c.get(399935 * 7919)
+    assert(gone == null)
+    assert(c.len() == 64)
+    // Evicting by scanning the whole cache took minutes here.
+    assert((time.now_ticks() - t0) / (time.ticks_per_sec() / 1000) < 60000)
+}

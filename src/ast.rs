@@ -1,0 +1,628 @@
+use crate::diag::Span;
+
+#[derive(Debug, Clone)]
+pub struct ModuleAst {
+    pub items: Vec<Item>,
+    /// `snode name { ... }` declarations. Member functions are flattened into `items`
+    /// (contiguously, in source order) and point back here via `Item::snode`.
+    pub snodes: Vec<SnodeDecl>,
+    /// `extern "dll" conv { ... }` blocks. Their declarations are flattened into `items`
+    /// (contiguously, in source order); the block is kept so the formatter can print it back.
+    pub extern_blocks: Vec<ExternBlockDecl>,
+}
+
+/// A group of foreign function declarations sharing one library and calling convention.
+#[derive(Debug, Clone)]
+pub struct ExternBlockDecl {
+    pub dll: String,
+    pub conv: CallConv,
+    pub span: Span,
+    pub members: std::ops::Range<usize>,
+}
+
+/// The calling convention of a function or a function-pointer type: how arguments and
+/// results travel between caller and callee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CallConv {
+    /// Strata's own convention. Internal: the compiler is free to change it.
+    #[default]
+    Strata,
+    /// The platform's C convention (`extern`); the Windows x64 convention on Windows.
+    C,
+    /// The Windows x64 convention on any target (`extern win64`).
+    Win64,
+    /// The Windows x64 convention with the C++ member-function rule for results (`extern com`):
+    /// COM and C++ methods return every record through a hidden pointer after `this`.
+    Com,
+}
+
+impl CallConv {
+    /// The convention's name after `extern`; empty for the platform C convention.
+    pub fn name(self) -> &'static str {
+        match self {
+            CallConv::Strata | CallConv::C => "",
+            CallConv::Win64 => "win64",
+            CallConv::Com => "com",
+        }
+    }
+
+    /// The source text before `fn`: nothing, `extern `, `extern win64 ` or `extern com `.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            CallConv::Strata => "",
+            CallConv::C => "extern ",
+            CallConv::Win64 => "extern win64 ",
+            CallConv::Com => "extern com ",
+        }
+    }
+
+    pub fn is_foreign(self) -> bool {
+        self != CallConv::Strata
+    }
+}
+
+/// A named group of functions at one position in the module's declaration order.
+#[derive(Debug, Clone)]
+pub struct SnodeDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub span: Span,
+    pub members: std::ops::Range<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Local, // private to this module (default)
+    Up,    // lifted one stratum upward to direct importers
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub vis: Visibility,
+    pub kind: ItemKind,
+    pub span: Span,
+    /// Index into `ModuleAst::snodes` when this item is a member of an `snode` block.
+    pub snode: Option<usize>,
+    /// Written `test fn ...`, `test use ...` and so on: part of the file's tests, built only in
+    /// the file's own test build (REFERENCE.md §11).
+    pub test_only: bool,
+}
+
+impl ModuleAst {
+    /// The module with only the items `keep` takes, its `snode` and extern blocks renumbered to
+    /// match. Their members must all be kept, or all dropped.
+    pub fn keep_items(self, keep: impl Fn(&Item) -> bool) -> ModuleAst {
+        let mut kept_before = Vec::with_capacity(self.items.len() + 1);
+        let mut items = Vec::new();
+        for item in self.items {
+            kept_before.push(items.len());
+            if keep(&item) {
+                items.push(item);
+            }
+        }
+        kept_before.push(items.len());
+        let renumber = |r: &std::ops::Range<usize>| kept_before[r.start]..kept_before[r.end];
+        let snodes = self.snodes.into_iter().map(|s| SnodeDecl { members: renumber(&s.members), ..s }).collect();
+        let extern_blocks = self
+            .extern_blocks
+            .into_iter()
+            .map(|b| ExternBlockDecl { members: renumber(&b.members), ..b })
+            .collect();
+        ModuleAst { items, snodes, extern_blocks }
+    }
+
+    /// Whether the item belongs to the file's tests: a `test "..."` block or an item marked `test`.
+    pub fn is_test_item(item: &Item) -> bool {
+        item.test_only || matches!(item.kind, ItemKind::TestDef { .. })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ItemKind {
+    /// `use a.b` or `up use a.b.Sym` (re-lifting a symbol upward)
+    Use {
+        path: Vec<String>,
+        alias: Option<String>,
+    },
+    /// `extern "kernel32.dll" fn ExitProcess(code: u32)`, or `extern "x.dll" win64 fn ...`
+    ExternFn {
+        dll: String,
+        name: String,
+        params: Vec<Param>,
+        variadic: bool,
+        ret: Option<TypeExpr>,
+        conv: CallConv,
+    },
+    /// `extern "python3.dll" var _Py_NoneStruct: PyObject`: a variable a DLL exports, or one
+    /// defined in another object file (`extern "obj" var ...`)
+    ExternVar {
+        dll: String,
+        name: String,
+        ty: TypeExpr,
+    },
+    /// `type Foo[T: Bound] = ...`
+    TypeDef {
+        name: String,
+        type_params: Vec<TypeParam>,
+        body: TypeDefBody,
+    },
+    /// `fn foo[T: Bound](a: T) -> T { ... }`, or `extern fn foo(...)` for a function
+    /// compiled in a foreign calling convention
+    FnDef {
+        name: String,
+        type_params: Vec<TypeParam>,
+        params: Vec<Param>,
+        ret: Option<TypeExpr>,
+        body: Block,
+        conv: CallConv,
+    },
+    /// Module-level `let` or `var` global
+    Global {
+        mutable: bool,
+        /// `threadlocal var`: each thread has its own copy, starting from the initializer.
+        thread_local: bool,
+        name: String,
+        ty: Option<TypeExpr>,
+        init: Expr,
+    },
+    /// Unit test block: `test "name" { ... }`, or `test "name" expects panic("text") { ... }` for a
+    /// test that passes only if it stops the program with a message containing `text`.
+    TestDef {
+        name: String,
+        expects: Option<String>,
+        body: Block,
+    },
+    /// `assert(cond)` at module level: checked when compiling.
+    Assert {
+        cond: Expr,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeParam {
+    pub name: String,
+    pub bounds: Vec<TypeExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InterfaceMethod {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeDefBody {
+    Struct { layout: RecordLayout, fields: Vec<FieldDef> },
+    /// A choice, and the integer type its variants' values are held in when one is written
+    /// (`type Kind: u32 = | A = 1 | B = 7`).
+    Union(Vec<VariantDef>, Option<TypeExpr>),
+    Interface(Vec<InterfaceMethod>),
+    Alias(TypeExpr),
+    /// `type Meters = distinct f64`: a new type with the base's representation and operators.
+    Distinct(TypeExpr),
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RecordLayout {
+    pub pack: Option<usize>,
+    pub overlay: bool,
+    /// `align(N)`: the record's alignment is at least N bytes, as a C `alignas(N)` or Windows
+    /// `DECLSPEC_ALIGN(N)` makes it.
+    pub align: Option<usize>,
+}
+
+impl RecordLayout {
+    pub fn prefix(self) -> String {
+        let mut prefix = match self.align {
+            None => String::new(),
+            Some(n) => format!("align({n}) "),
+        };
+        prefix.push_str(&match self.pack {
+            None => String::new(),
+            Some(1) => "packed ".to_string(),
+            Some(n) => format!("packed({n}) "),
+        });
+        if self.overlay { prefix.push_str("union "); }
+        prefix
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldDef {
+    pub name: String,
+    pub ty: TypeExpr,
+    /// `flags: u32:3`: a bit field this many bits wide, in a unit of its type (`SPEC.md`).
+    pub bits: Option<u32>,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct VariantDef {
+    pub name: String,
+    pub payload: Vec<TypeExpr>,
+    pub span: Span,
+    /// `A = 1`: the variant's value, for a choice whose variants carry nothing, and where it is
+    /// written (so the formatter keeps `0x10` as `0x10`).
+    pub value: Option<i64>,
+    pub value_span: Option<Span>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeExpr {
+    pub kind: TypeExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeExprKind {
+    Named {
+        module: Option<String>,
+        name: String,
+        args: Vec<TypeExpr>,
+    },
+    Ptr(Box<TypeExpr>),
+    /// `?T`: a `T`, or nothing (`null`).
+    Optional(Box<TypeExpr>),
+    Slice(Box<TypeExpr>),
+    Array {
+        len: ArrayLen,
+        elem: Box<TypeExpr>,
+    },
+    ErrorUnion {
+        ok: Box<TypeExpr>,
+        err: Box<TypeExpr>,
+    },
+    /// `fn(A) -> R`, `extern fn(A, ...) -> R`, `extern com fn(...)`
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Option<Box<TypeExpr>>,
+        conv: CallConv,
+        variadic: bool,
+    },
+    Tuple(Vec<TypeExpr>),
+    /// A value written among type arguments for a value generic parameter: `64` in
+    /// `Ring[i64, 64]`, `-1` or `true`. A constant or another value parameter is written by
+    /// name, which parses as a `Named` type.
+    Value(Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub enum ArrayLen {
+    Lit(usize),
+    Const { module: Option<String>, name: String },
+    Expr(Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Let {
+        mutable: bool,
+        name: String,
+        ty: Option<TypeExpr>,
+        init: Expr,
+    },
+    LetTuple {
+        mutable: bool,
+        names: Vec<String>,
+        init: Expr,
+    },
+    Assign {
+        target: Expr,
+        op: AssignOp,
+        value: Expr,
+    },
+    Expr(Expr),
+    If {
+        cond: Expr,
+        then_block: Block,
+        else_branch: Option<Box<ElseBranch>>,
+    },
+    Loop {
+        label: Option<String>,
+        kind: LoopKind,
+        body: Block,
+    },
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+    },
+    Defer(Box<Stmt>),
+    /// `errdefer`: run only when the function returns an error.
+    ErrDefer(Box<Stmt>),
+    Return(Option<Expr>),
+    Break(Option<String>),
+    Continue(Option<String>),
+    Block(Block),
+    /// `assert(cond)`, or `assert(cond, "format {}", args...)` with a message in `std.fmt`'s form.
+    Assert {
+        cond: Expr,
+        /// The message's format string and arguments; empty for none.
+        message: Vec<Expr>,
+        /// The condition as written, and the source offset it starts at, so a failure can show
+        /// it and the text of its parts; `None` when the parser was given no source.
+        written: Option<(String, usize)>,
+    },
+    /// `panic(msg)`, or `unreachable()` with no message.
+    Panic {
+        msg: Option<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    ModAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+    /// `+%=`, `-%=` and `*%=`: the wrapping forms of `+=`, `-=` and `*=`.
+    AddWrapAssign,
+    SubWrapAssign,
+    MulWrapAssign,
+}
+
+// `ElseBranch` already sits behind a `Box` in `Stmt::If`, so boxing `ElseIf` too would only add a
+// second allocation per `else if`.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum ElseBranch {
+    Block(Block),
+    ElseIf(Stmt),
+}
+
+// Lives inside `Stmt`, which is as large as its largest variant anyway.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum LoopKind {
+    Infinite,
+    While(Expr),
+    Range {
+        var: String,
+        start: Expr,
+        end: Expr,
+    },
+    Each {
+        index_var: Option<String>,
+        var: String,
+        iterable: Expr,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wildcard,
+    Int(i64),
+    Range {
+        start: i64,
+        end: i64,
+    },
+    Bool(bool),
+    /// `null`, in a `match` on a `?T`.
+    Null,
+    /// `Circle(r)`, `Shape.Empty`, `Wrap(Inner(v), _)`: a variant, and a pattern for each of
+    /// its values. A plain name among them binds that value, unless it names a variant of the
+    /// value's choice; a bare name on its own is a variant with no values, or a `?T`'s value.
+    Variant {
+        ty_path: Vec<String>, // e.g. ["Shape", "Circle"] or ["Circle"]
+        args: Vec<Pattern>,
+    },
+    Or(Vec<Pattern>),
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchExprArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    Int(i64),
+    /// A decimal literal above the signed 64-bit range. Only a `u64` can hold it.
+    UInt(u64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Char(u8),
+    Null,
+    Ident(String),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        /// Written `+%`, `-%` or `*%`: the result is meant to wrap round on overflow.
+        wrapping: bool,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        type_args: Vec<TypeExpr>,
+        args: Vec<Expr>,
+    },
+    Field {
+        base: Box<Expr>,
+        name: String,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// A generic function given its type arguments, as a value: `f[A, B]`, `f[*u8]` (M323). A
+    /// single name or value in brackets is read as an `Index`, which the checker takes for type
+    /// arguments when what it follows is a generic function.
+    Instantiate {
+        base: Box<Expr>,
+        type_args: Vec<TypeExpr>,
+    },
+    SliceExpr {
+        base: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+    },
+    Deref(Box<Expr>),
+    AddrOf(Box<Expr>),
+    Cast {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+    },
+    /// A built-in (`crate::builtins`): `sizeof(T)`, `offsetof(S, f)`, `field_name(S, i)`,
+    /// `popcnt_u64(x)`. `ty` is the type of one that takes a type, `field` the field name
+    /// `offsetof` takes, and `args` the values.
+    Builtin {
+        op: crate::builtins::Builtin,
+        ty: Option<TypeExpr>,
+        field: Option<String>,
+        args: Vec<Expr>,
+    },
+    StructLit {
+        module: Option<String>,
+        name: String,
+        type_args: Vec<TypeExpr>,
+        fields: Vec<(String, Expr)>,
+    },
+    ArrayLit(Vec<Expr>),
+    ArrayRepeat {
+        val: Box<Expr>,
+        count: Box<Expr>,
+    },
+    TupleLit(Vec<Expr>),
+    /// `ok(value)`, or `ok()` for the success of a `void ! E`.
+    Ok(Option<Box<Expr>>),
+    Err(Box<Expr>),
+    Try(Box<Expr>),
+    Catch {
+        expr: Box<Expr>,
+        err_binding: Option<String>,
+        handler: Block,
+    },
+    IfExpr {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    MatchExpr {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchExprArm>,
+    },
+    /// A branch of an `if` or `match` expression written as a block: statements, then the
+    /// value of the last line. A branch of one expression is that expression, not a `Block`.
+    Block {
+        stmts: Vec<Stmt>,
+        value: Box<Expr>,
+    },
+    FnLit {
+        params: Vec<Param>,
+        ret: Option<TypeExpr>,
+        body: Block,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    BitNot,
+    Sqrt,
+    /// `sqrt_f32`. Type checking lowers it to `Sqrt` on an `f32`.
+    SqrtF32,
+    Popcnt,
+    Ctz,
+    Clz,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimdBinOp {
+    AddF64x2,
+    SubF64x2,
+    MulF64x2,
+    DivF64x2,
+    AddI32x4,
+    SubI32x4,
+    // 256-bit AVX / AVX2
+    AddF64x4,
+    SubF64x4,
+    MulF64x4,
+    DivF64x4,
+    AddF32x8,
+    SubF32x8,
+    MulF32x8,
+    DivF32x8,
+    AddI32x8,
+    SubI32x8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    /// Rotations, which have no syntax of their own: the compiler makes them from
+    /// `bits.rotl` and `bits.rotr` (std.bits). The amount is taken modulo the width; a 32-bit
+    /// rotation works on the low 32 bits and leaves the rest 0.
+    Rotl64,
+    Rotr64,
+    Rotl32,
+    Rotr32,
+}

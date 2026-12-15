@@ -1,0 +1,292 @@
+//! X25519 key agreement (RFC 7748) over Curve25519: a constant-time Montgomery ladder in 16 signed
+//! 16-bit limbs held in `i64`s, modulo 2^255 - 19.
+//!
+//!     let mine = x25519.Key32.public_key(secret)
+//!     let shared = secret.shared_secret(their_public) catch { ... }   // refuses a low-order point
+
+test use kit.data.codec
+test use std.mem
+test use std.str
+
+up type X25519Err =
+    | InvalidLength
+    | LowOrderPoint
+
+up type Key32 = {
+    bytes: [32]u8,
+}
+
+type Fe = {
+    v: [16]i64,
+}
+
+fn fe_zero() -> Fe {
+    return Fe { v: [0; 16] }
+}
+
+fn fe_one() -> Fe {
+    var r = fe_zero()
+    r.v[0] = 1
+    return r
+}
+
+fn fe_from_bytes(b: [32]u8) -> Fe {
+    var r = fe_zero()
+    loop i in 0..16 {
+        let lo = b[2 * i] as i64
+        let hi = b[2 * i + 1] as i64
+        r.v[i] = lo + (hi << 8)
+    }
+    // RFC 7748 §5: clear most-significant bit (bit 255)
+    r.v[15] &= 0x7FFF
+    return r
+}
+
+fn fe_carry(o: *Fe) {
+    loop i in 0..16 {
+        o.v[i] += 65536
+        let c = o.v[i] >> 16
+        if i < 15 {
+            o.v[i + 1] += c - 1
+        } else {
+            o.v[0] += (c - 1) * 38
+        }
+        o.v[i] -= c << 16
+    }
+}
+
+fn fe_cswap(p: *Fe, q: *Fe, b: i64) {
+    let mask = 0 - (b & 1)
+    loop i in 0..16 {
+        let t = mask & (p.v[i] ^ q.v[i])
+        p.v[i] ^= t
+        q.v[i] ^= t
+    }
+}
+
+fn fe_add(a: *Fe, b: *Fe) -> Fe {
+    var r = fe_zero()
+    loop i in 0..16 {
+        r.v[i] = a.v[i] + b.v[i]
+    }
+    return r
+}
+
+fn fe_sub(a: *Fe, b: *Fe) -> Fe {
+    var r = fe_zero()
+    loop i in 0..16 {
+        r.v[i] = a.v[i] - b.v[i]
+    }
+    return r
+}
+
+fn fe_mul(a: *Fe, b: *Fe) -> Fe {
+    var t: [31]i64 = [0; 31]
+    loop i in 0..16 {
+        loop j in 0..16 {
+            t[i + j] += a.v[i] * b.v[j]
+        }
+    }
+    loop i in 0..15 {
+        t[i] += 38 * t[i + 16]
+    }
+    var r = fe_zero()
+    loop i in 0..16 {
+        r.v[i] = t[i]
+    }
+    fe_carry(&r)
+    fe_carry(&r)
+    return r
+}
+
+fn fe_sq(a: *Fe) -> Fe {
+    return fe_mul(a, a)
+}
+
+/// Fermat inversion z^(2^255 - 21) mod (2^255 - 19).
+fn fe_inv(z: *Fe) -> Fe {
+    var c = z.*
+    var a: i64 = 253
+    loop a >= 0 {
+        c = fe_sq(&c)
+        if a != 2 && a != 4 {
+            c = fe_mul(&c, z)
+        }
+        a -= 1
+    }
+    return c
+}
+
+/// Canonical constant-time encoding of a field element into 32 little-endian bytes.
+fn fe_to_bytes(n: *Fe) -> [32]u8 {
+    var t = n.*
+    fe_carry(&t)
+    fe_carry(&t)
+    fe_carry(&t)
+
+    // Subtract p = 2^255 - 19 twice conditionally in constant time
+    var m = fe_zero()
+    loop pass in 0..2 {
+        m.v[0] = t.v[0] - 0xFFED
+        loop i in 1..15 {
+            m.v[i] = t.v[i] - 0xFFFF - ((m.v[i - 1] >> 16) & 1)
+            m.v[i - 1] &= 0xFFFF
+        }
+        m.v[15] = t.v[15] - 0x7FFF - ((m.v[14] >> 16) & 1)
+        let b = (m.v[15] >> 16) & 1
+        m.v[14] &= 0xFFFF
+        fe_cswap(&t, &m, 1 - b)
+    }
+
+    var out: [32]u8 = [0; 32]
+    loop i in 0..16 {
+        out[2 * i] = (t.v[i] & 0xFF) as u8
+        out[2 * i + 1] = ((t.v[i] >> 8) & 0xFF) as u8
+    }
+    return out
+}
+
+/// Constant-time RFC 7748 X25519 scalar multiplication: `scalar * u_coord`.
+up fn Key32.scalarmult(scalar: Key32, u_coord: Key32) -> Key32 {
+    var k = scalar.bytes
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+
+    let x_1 = fe_from_bytes(u_coord.bytes)
+    var x_2 = fe_one()
+    var z_2 = fe_zero()
+    var x_3 = x_1
+    var z_3 = fe_one()
+
+    var a24 = fe_zero()
+    a24.v[0] = 0xDB41
+    a24.v[1] = 1
+
+    var swap: i64 = 0
+    var pos: i64 = 254
+    loop pos >= 0 {
+        let kt = ((k[pos >> 3] >> (pos & 7)) & 1) as i64
+        swap ^= kt
+        fe_cswap(&x_2, &x_3, swap)
+        fe_cswap(&z_2, &z_3, swap)
+        swap = kt
+
+        let a = fe_add(&x_2, &z_2)
+        let aa = fe_sq(&a)
+        let b = fe_sub(&x_2, &z_2)
+        let bb = fe_sq(&b)
+        let e = fe_sub(&aa, &bb)
+        let c = fe_add(&x_3, &z_3)
+        let d = fe_sub(&x_3, &z_3)
+        let da = fe_mul(&d, &a)
+        let cb = fe_mul(&c, &b)
+
+        let da_plus_cb = fe_add(&da, &cb)
+        let da_minus_cb = fe_sub(&da, &cb)
+        x_3 = fe_sq(&da_plus_cb)
+        let dm_sq = fe_sq(&da_minus_cb)
+        z_3 = fe_mul(&x_1, &dm_sq)
+
+        x_2 = fe_mul(&aa, &bb)
+        let a24_e = fe_mul(&a24, &e)
+        let aa_plus_a24e = fe_add(&aa, &a24_e)
+        z_2 = fe_mul(&e, &aa_plus_a24e)
+
+        pos -= 1
+    }
+    fe_cswap(&x_2, &x_3, swap)
+    fe_cswap(&z_2, &z_3, swap)
+
+    let z2_inv = fe_inv(&z_2)
+    let res = fe_mul(&x_2, &z2_inv)
+    return Key32 { bytes: fe_to_bytes(&res) }
+}
+
+/// Derive a 32-byte X25519 public key from a 32-byte secret scalar (`scalarmult(secret, 9)`).
+up fn Key32.public_key(secret: Key32) -> Key32 {
+    var base = Key32 { bytes: [0; 32] }
+    base.bytes[0] = 9
+    return secret.scalarmult(base)
+}
+
+/// Compute a 32-byte X25519 shared secret, rejecting low-order all-zero outputs (RFC 7748 §6.1).
+up fn Key32.shared_secret(secret: Key32, peer_pub: Key32) -> Key32 ! X25519Err {
+    let out = secret.scalarmult(peer_pub)
+    var acc: u8 = 0
+    loop i in 0..32 {
+        acc |= out.bytes[i]
+    }
+    if acc == 0 {
+        return err(X25519Err.LowOrderPoint)
+    }
+    return ok(out)
+}
+
+/// Construct a `Key32` from a 32-byte slice.
+up fn Key32.from_slice(s: []u8) -> Key32 ! X25519Err {
+    if s.len != 32 {
+        return err(X25519Err.InvalidLength)
+    }
+    var k = Key32 { bytes: [0; 32] }
+    loop i in 0..32 {
+        k.bytes[i] = s[i]
+    }
+    return ok(k)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn hex_to_key(a: *mem.Arena, hex: str) -> Key32 {
+    let raw = codec.hex_decode(hex, a) catch { return Key32 { bytes: [0; 32] } }
+    return Key32.from_slice(raw) catch { return Key32 { bytes: [0; 32] } }
+}
+
+test "x25519" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+
+    // 1. RFC 7748 §5.2 Test Vector 1
+    let s1 = hex_to_key(&arena, "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    let u1 = hex_to_key(&arena, "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    let r1 = s1.scalarmult(u1)
+    let r1_hex = codec.hex_encode(r1.bytes[0..32], &arena)
+    assert(str.eq(r1_hex, "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"))
+
+    // 2. RFC 7748 §6.1 Diffie-Hellman Test Vector (Alice & Bob)
+    let alice_priv = hex_to_key(&arena, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let bob_priv   = hex_to_key(&arena, "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+
+    let alice_pub = alice_priv.public_key()
+    let bob_pub   = bob_priv.public_key()
+
+    assert(str.eq(
+        codec.hex_encode(alice_pub.bytes[0..32], &arena),
+        "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    ))
+    assert(str.eq(
+        codec.hex_encode(bob_pub.bytes[0..32], &arena),
+        "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+    ))
+
+    let ss_a = alice_priv.shared_secret(bob_pub) catch { assert(false)
+    return }
+    let ss_b = bob_priv.shared_secret(alice_pub) catch { assert(false)
+    return }
+    let expected_ss = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    assert(str.eq(codec.hex_encode(ss_a.bytes[0..32], &arena), expected_ss))
+    assert(str.eq(codec.hex_encode(ss_b.bytes[0..32], &arena), expected_ss))
+
+    // 3. Low-order all-zero point must be rejected with LowOrderPoint
+    let zero_pt = Key32 { bytes: [0; 32] }
+    var rejected = false
+    let _ = alice_priv.shared_secret(zero_pt) catch |e| {
+        if e == X25519Err.LowOrderPoint {
+            rejected = true
+        }
+        zero_pt
+    }
+    assert(rejected)
+}

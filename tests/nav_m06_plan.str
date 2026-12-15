@@ -1,0 +1,90 @@
+//! Milestone 06 tests: weighted A* vs OracleGraph, cheap long link admissibility, 1-node
+//! resumable budget converging identically to unlimited search, partial path to unreachable
+//! island, and funnel string-pulling reducing waypoints around a U-shaped obstacle.
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use kit.nav.plan as np
+use kit.math.linalg as la
+use std.math
+use std.mem
+
+fn near(a: f64, b: f64, eps: f64) -> bool { return math.abs_f64(a - b) <= eps }
+
+test "resumable 1-node budget == unlimited A*, U-bend funnel smoothing, partial path, and cheap link" {
+    let alloc = &mem.heap
+    // 16m x 8m hall spanning x in [0, 16] with a wall barrier at x in [7.5, 8.5], z in [0, 5.5]
+    // forcing a U-detour around z > 5.5, PLUS a disconnected island at x in [20, 24].
+    var sc = nr.InputScene.new(alloc); defer sc.destroy()
+    _ = sc.add_box(la.vec3(0.0, -0.2, 0.0), la.vec3(16.0, 0.0, 8.0), nt.AreaId.Walkable)
+    _ = sc.add_box(la.vec3(7.5, 0.0, 0.0), la.vec3(8.5, 2.5, 5.5), nt.AreaId.Blocked)
+    _ = sc.add_box(la.vec3(20.0, -0.2, 0.0), la.vec3(24.0, 0.0, 4.0), nt.AreaId.Walkable)
+
+    var cfg = nt.BuildConfig.pedestrian()
+    cfg.agent_radius = 0.25
+    var mesh = nm.build_navmesh(alloc, &sc, cfg) catch { assert(false); return }
+    defer mesh.destroy()
+
+    let flt = nt.QueryFilter.default_for(nt.ProfileId.Pedestrian)
+    let p_start = nq.find_nearest(&mesh, la.vec3(2.0, 0.0, 2.0), 1.0, 1.0, flt)
+    let p_goal = nq.find_nearest(&mesh, la.vec3(14.0, 0.0, 2.0), 1.0, 1.0, flt)
+    let p_island = nq.find_nearest(&mesh, la.vec3(22.0, 0.0, 2.0), 1.0, 1.0, flt)
+    assert(p_start.status == nt.NavStatus.Ok && p_goal.status == nt.NavStatus.Ok && p_island.status == nt.NavStatus.Ok)
+
+    var scratch = np.PlannerScratch.new(alloc); defer scratch.destroy()
+    var cor_full = [np.PlanStep {}; 64]
+    var cor_step = [np.PlanStep {}; 64]
+
+    // 1. Unlimited search
+    let r_full = np.plan_path(&scratch, &mesh, p_start.poly, p_goal.poly, flt, cor_full[0..64])
+    assert(r_full.status == nt.NavStatus.Ok && r_full.corridor_len >= 3)
+
+    // 2. Resumable 1-node budget MUST converge to exact same corridor & cost!
+    assert(np.plan_begin(&scratch, &mesh, p_start.poly, p_goal.poly, flt) == nt.NavStatus.Ok)
+    var r_step = np.PlanResult { status: nt.NavStatus.BudgetExhausted }
+    var ticks: i64 = 0
+    loop r_step.status == nt.NavStatus.BudgetExhausted && ticks < 500 {
+        r_step = np.plan_step(&scratch, &mesh, flt, 1, cor_step[0..64])
+        ticks += 1
+    }
+    assert(r_step.status == nt.NavStatus.Ok)
+    assert(r_step.corridor_len == r_full.corridor_len)
+    assert(near(r_step.total_cost, r_full.total_cost, 1e-6))
+    loop i in 0..r_full.corridor_len {
+        assert(nt.PolyRef.eq(cor_step[i].poly, cor_full[i].poly))
+    }
+
+    // 3. Funnel smoothing around U-barrier produces compact waypoints going around z > 5.5
+    var wps = [np.WayPoint {}; 64]
+    let sm = np.smooth_corridor(&mesh, cor_full[0..r_full.corridor_len], p_start.point, p_goal.point, flt, wps[0..64])
+    assert(sm.status == nt.NavStatus.Ok && sm.count >= 3 && sm.count <= r_full.corridor_len + 1)
+    // At least one waypoint must pass above z >= 5.5 (around the wall, never cutting through!)
+    var went_around = false
+    loop i in 0..sm.count {
+        if wps[i].pos.z >= 5.5 { went_around = true }
+    }
+    assert(went_around)
+
+    // 4. Unreachable disconnected island returns explicit Partial path to closest reachable poly
+    let r_part = np.plan_path(&scratch, &mesh, p_start.poly, p_island.poly, flt, cor_full[0..64])
+    assert(r_part.status == nt.NavStatus.Partial && r_part.corridor_len >= 1)
+
+    // 5. Add a cheap directed shortcut link from start -> goal (cost 1.5 << 15m walk):
+    //    admissible heuristic MUST find the 1.5-cost link!
+    mesh.links.push(nm.NavLink {
+        ref_id: nt.LinkRef { id: 1, gen: 1 },
+        kind: nm.LinkKind.Shutter,
+        start_pos: p_start.point,
+        end_pos: p_goal.point,
+        start_poly: p_start.poly,
+        end_poly: p_goal.poly,
+        bidirectional: false,
+        cost: 1.5,
+        required_cap: nt.CAP_WALK,
+        enabled: true,
+    })
+    let r_link = np.plan_path(&scratch, &mesh, p_start.poly, p_goal.poly, flt, cor_full[0..64])
+    assert(r_link.status == nt.NavStatus.Ok && near(r_link.total_cost, 1.5, 1e-6))
+    assert(r_link.corridor_len == 2 && cor_full[1].link_idx == 0)
+}

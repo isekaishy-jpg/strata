@@ -1,0 +1,237 @@
+//! Owned UTF-8 blocks. Every seam is a complete hard break, so each line is contiguous.
+use kit.text.lines
+use std.mem
+
+extern "kernel32.dll" fn RtlMoveMemory(dst: ?*u8, src: ?*u8, bytes: u64)
+
+up type Block = { start: i64 = 0, number: i64 = 0, data: str = "", owned: bool = false }
+up type Source = { flat: str = "", blocks: ?*Block = null, count: i64 = 0, len: i64 = 0 }
+
+// `blocks` of a `Source` whose `blocks` is set: using one without is a bug.
+up fn Source.of(owner: *Source) -> *Block {
+    let p = owner.blocks
+    if p == null {
+        panic("a Source used without its blocks")
+    }
+    return p
+}
+
+up fn contiguous(text: str) -> Source { return Source { flat: text, len: text.len } }
+
+fn locate(s: *Source, at: i64) -> i64 {
+    var lo: i64 = 0
+    var hi = s.count
+    loop lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.of()[mid].start <= at { lo = mid } else { hi = mid }
+    }
+    return lo
+}
+
+up fn Source.block(self: *Source, at: i64) -> Block {
+    if self.count == 0 { return Block { data: self.flat } }
+    return self.of()[locate(self, at)]
+}
+
+up fn Source.byte_at(self: *Source, at: i64) -> u8 {
+    if at < 0 || at >= self.len { return 0 }
+    let b = self.block(at)
+    return b.data[at - b.start]
+}
+
+// Borrow a single logical line or part of one, including the empty line at EOF.
+up fn Source.line(self: *Source, first: i64, last: i64) -> str {
+    let b = self.block(first)
+    if first < b.start || last < first || last > b.start + b.data.len { return "" }
+    return b.data.ptr[first - b.start..last - b.start]
+}
+
+up type LogicalLine = { text: str, break_bytes: i64 }
+
+/// Read from a logical line start up to its separator. The final line has zero break bytes.
+up fn Source.line_at(self: *Source, start: i64) -> LogicalLine {
+    let b = self.block(start)
+    let first = start - b.start
+    if first < 0 || first > b.data.len { return LogicalLine { text: "", break_bytes: 0 } }
+    var end = first
+    var skip: i64 = 0
+    loop end < b.data.len {
+        skip = lines.hard_break_bytes(b.data, end)
+        if skip > 0 { break }
+        end += 1
+    }
+    return LogicalLine { text: b.data.ptr[first..end], break_bytes: skip }
+}
+
+/// Copy a valid range to caller-owned storage of at least last - first bytes.
+up fn Source.copy(self: *Source, first: i64, last: i64, dst: ?*u8) {
+    if first < 0 || first >= last || last > self.len || dst == null { return }
+    if self.count == 0 {
+        RtlMoveMemory(dst, &self.flat.ptr[first], (last - first) as u64)
+        return
+    }
+    var at = first
+    var index = locate(self, first)
+    loop at < last {
+        let b = self.of()[index]
+        var n = b.start + b.data.len - at
+        if n > last - at { n = last - at }
+        RtlMoveMemory(&dst[at - first], &b.data.ptr[at - b.start], n as u64)
+        at += n
+        index += 1
+    }
+}
+
+/// A document in blocks, each a block of its own length, with their list and a scratch buffer
+/// for reads that cross a seam, all from the allocator it is made with.
+up type Buffer = {
+    source: Source = Source {}, capacity: i64 = 0, scratch: ?*u8 = null, scratch_size: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+/// An empty buffer whose blocks will come from `alloc`.
+up fn Buffer.new(alloc: mem.Allocator) -> Buffer {
+    return Buffer { alloc: alloc }
+}
+
+// `scratch` of a `Buffer` whose `scratch` is set: using one without is a bug.
+fn scratch_of(owner: *Buffer) -> *u8 {
+    let p = owner.scratch
+    if p == null {
+        panic("a Buffer used without its scratch")
+    }
+    return p
+}
+fn free_block(alloc: mem.Allocator, b: Block) {
+    if b.owned && b.data.len > 0 { alloc.free(b.data.ptr, b.data.len as u64, 1) }
+}
+
+/// Give everything back. The buffer is empty afterwards, and may be loaded again.
+up fn Buffer.free(self: *Buffer) {
+    loop i in 0..self.source.count {
+        free_block(self.alloc, self.source.of()[i])
+    }
+    let blocks = self.source.blocks
+    if blocks != null { mem.free_array[Block](self.alloc, blocks, self.capacity) }
+    let scratch = self.scratch
+    if scratch != null { self.alloc.free(scratch, self.scratch_size as u64, 1) }
+    let alloc = self.alloc
+    self.* = Buffer { alloc: alloc }
+}
+
+fn reserve(buf: *Buffer, count: i64) -> bool {
+    if count <= buf.capacity { return true }
+    let cap = count + 16
+    let blocks = buf.source.blocks
+    buf.source.blocks = if blocks != null { mem.realloc_array[Block](buf.alloc, blocks, buf.capacity, cap) } else { mem.alloc_array[Block](buf.alloc, cap) }
+    buf.capacity = cap
+    return true
+}
+
+// Scan and copy into a fresh buffer before committing. Leave room for typing near a seam.
+fn split(buf: *Buffer, text: str, breaks: ?*i64) -> bool {
+    if text.len == 0 { return true }
+    var index = lines.Index.new(buf.alloc)
+    defer index.free()
+    if !index.scan(text, true, breaks) || !reserve(buf, index.count + 1) { return false }
+    var start: i64 = 0
+    var number: i64 = 0
+    let marks = index.marks
+    loop i in 0..index.count + 1 {
+        let end = if i < index.count && marks != null { marks[i].byte } else { text.len }
+        if i < index.count && text.len - end < 2048 { continue }
+        let len = end - start
+        let ptr = if len > 0 { mem.alloc_array[u8](buf.alloc, len) } else { alignof(u8) as *u8 }
+        if len > 0 { RtlMoveMemory(ptr, &text.ptr[start], len as u64) }
+        buf.source.of()[buf.source.count] = Block { start: start, number: number, data: ptr[0..len], owned: true }
+        buf.source.count += 1
+        start = end
+        if i < index.count { number = index.marks_of()[i].number }
+    }
+    buf.source.len = text.len
+    return true
+}
+
+up fn Buffer.load(self: *Buffer, text: str) -> bool {
+    var next = Buffer.new(self.alloc)
+    if !split(&next, text, null) { next.free()
+        return false }
+    self.free()
+    self.* = next
+    return true
+}
+
+// IME previews borrow unchanged blocks from the committed value for their entire lifetime.
+up fn Buffer.borrow(self: *Buffer, other: *Buffer) -> bool {
+    if self == other || self.source.count > 0 || !reserve(self, other.source.count) { return false }
+    loop i in 0..other.source.count {
+        self.source.of()[i] = other.source.of()[i]
+        self.source.of()[i].owned = false
+    }
+    self.source.count = other.source.count
+    self.source.len = other.source.len
+    return true
+}
+
+// Include both adjoining bytes so deleting a separator or forming CRLF cannot split a line.
+up fn Buffer.replace(self: *Buffer, first: i64, last: i64, text: str) -> bool {
+    let s = &self.source
+    if first < 0 || last < first || last > s.len { return false }
+    if s.count == 0 { return self.load(text) }
+    let left = locate(s, if first > 0 { first - 1 } else { 0 as i64 })
+    let right = locate(s, last) + 1
+    let head = s.of()[left]
+    let stop = if right < s.count { s.of()[right].start } else { s.len }
+    let prefix = first - head.start
+    let size = prefix + text.len + stop - last
+    let buf = mem.alloc_array[u8](self.alloc, size)
+    defer mem.free_array[u8](self.alloc, buf, size)
+    s.copy(head.start, first, buf)
+    if text.len > 0 { RtlMoveMemory(&buf[prefix], text.ptr, text.len as u64) }
+    if stop > last { s.copy(last, stop, &buf[prefix + text.len]) }
+    var patch = Buffer.new(self.alloc)
+    defer patch.free()
+    var breaks: i64 = 0
+    if !split(&patch, buf[0..size], &breaks) { return false }
+    let shift = patch.source.count - (right - left)
+    if !reserve(self, s.count + shift) { return false }
+    let delta = text.len - (last - first)
+    loop i in left..right {
+        free_block(self.alloc, s.of()[i])
+    }
+    if right < s.count {
+        let line_delta = head.number + breaks - s.of()[right].number
+        if shift != 0 {
+            RtlMoveMemory(&s.of()[right + shift] as *u8, &s.of()[right] as *u8, ((s.count - right) * sizeof(Block)) as u64)
+        }
+        loop i in right + shift..s.count + shift {
+            s.of()[i].start += delta
+            s.of()[i].number += line_delta
+        }
+    }
+    loop i in 0..patch.source.count {
+        s.of()[left + i] = patch.source.of()[i]
+        s.of()[left + i].start += head.start
+        s.of()[left + i].number += head.number
+    }
+    patch.source.count = 0
+    s.count += shift
+    s.len += delta
+    return true
+}
+
+// A crossing range lives until the next range request or change to the document.
+up fn Buffer.read(self: *Buffer, first: i64, last: i64) -> str {
+    if first < 0 || last <= first || last > self.source.len { return "" }
+    let b = self.source.block(first)
+    if last <= b.start + b.data.len { return b.data.ptr[first - b.start..last - b.start] }
+    let n = last - first
+    if n > self.scratch_size {
+        let old = self.scratch
+        if old != null { self.alloc.free(old, self.scratch_size as u64, 1) }
+        self.scratch = mem.alloc_array[u8](self.alloc, n)
+        self.scratch_size = n
+    }
+    self.source.copy(first, last, self.scratch)
+    return mem.view(self.scratch, n)
+}

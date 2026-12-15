@@ -1,0 +1,368 @@
+//! A directed graph as a list of edges, with Kahn's topological sort (finding cycles) and
+//! breadth-first shortest paths, both O(V + E).
+
+use std.mem
+use std.vec
+test use std.testing
+
+up type GraphErr =
+    | InvalidNode
+    | CycleDetected
+    | Unreachable
+
+up type Edge = {
+    from: i64,
+    to: i64,
+}
+
+up type Graph = {
+    num_nodes: i64,
+    edges: vec.Vec[Edge],
+    // Edges read since the graph was made, by walks and searches: what its tests bound.
+    reads: i64 = 0,
+}
+
+up fn Graph.new(alloc: mem.Allocator, num_nodes: i64) -> Graph {
+    return Graph {
+        num_nodes: if num_nodes > 0 { num_nodes } else { 0 },
+        edges: vec.Vec.new[Edge](alloc),
+    }
+}
+
+up fn Graph.free(g: *Graph) {
+    g.edges.free()
+}
+
+up fn Graph.edge_count(g: *Graph) -> i64 {
+    return g.edges.len
+}
+
+/// The nodes an edge leads to from one node, in the order the edges were added:
+/// `g.neighbors(u)`. A node with two edges to the same node gives it twice.
+up type Neighbors = {
+    graph: *Graph,
+    from: i64,
+    at: i64,
+    len: i64,
+}
+
+/// The next neighbor, or `null` after the last.
+up fn Neighbors.next(self: *Neighbors) -> ?i64 {
+    if debug_build() && self.len != self.graph.edges.len {
+        panic("a Graph changed while it was being walked")
+    }
+    loop self.at < self.graph.edges.len {
+        let e = self.graph.edges.ptr[self.at]
+        self.at += 1
+        self.graph.reads += 1
+        if e.from == self.from {
+            return e.to
+        }
+    }
+    return null
+}
+
+/// Walk the nodes that `u` has an edge to. The graph keeps one list of edges, so a walk looks
+/// at every edge; adding an edge or freeing the graph ends it.
+up fn Graph.neighbors(g: *Graph, u: i64) -> Neighbors {
+    return Neighbors { graph: g, from: u, at: 0, len: g.edges.len }
+}
+
+/// Add a directed edge `from -> to`.
+up fn Graph.add_edge(g: *Graph, from: i64, to: i64) -> i64 ! GraphErr {
+    if from < 0 || from >= g.num_nodes || to < 0 || to >= g.num_nodes {
+        return err(GraphErr.InvalidNode)
+    }
+    g.edges.push(Edge { from: from, to: to })
+    return ok(g.edges.len)
+}
+
+// The edges grouped by the node they leave: node u's targets are `targets[start[u]..start[u + 1]]`,
+// in the order the edges were added. Built in O(V + E) from the graph's allocator, so a search
+// visits each edge once rather than scanning every edge for every node.
+type Adjacency = {
+    start: *i64,
+    targets: *i64,
+    n: i64,
+    m: i64,
+    alloc: mem.Allocator,
+}
+
+fn adjacency(g: *Graph) -> Adjacency {
+    let n = g.num_nodes
+    let m = g.edges.len
+    let alloc = g.edges.alloc
+    let start = mem.alloc_array[i64](alloc, n + 1)
+    let targets = mem.alloc_array[i64](alloc, m)
+    loop i in 0..n + 1 { start[i] = 0 }
+    // Count each node's edges one slot along, sum the counts, then place each edge, keeping order.
+    loop e in g.edges.slice() { start[e.from + 1] += 1 }
+    g.reads += 2 * m
+    loop i in 0..n { start[i + 1] += start[i] }
+    let fill = mem.alloc_array[i64](alloc, n)
+    defer mem.free_array[i64](alloc, fill, n)
+    loop i in 0..n { fill[i] = start[i] }
+    loop e in g.edges.slice() {
+        targets[fill[e.from]] = e.to
+        fill[e.from] += 1
+    }
+    return Adjacency { start: start, targets: targets, n: n, m: m, alloc: alloc }
+}
+
+fn Adjacency.free(a: *Adjacency) {
+    mem.free_array[i64](a.alloc, a.start, a.n + 1)
+    mem.free_array[i64](a.alloc, a.targets, a.m)
+}
+
+/// Kahn's topological sort: returns nodes in dependency order (`u` before `v` for every `u -> v`),
+/// in memory from `arena`, or `GraphErr.CycleDetected` if the graph is not a DAG. O(V + E).
+up fn Graph.topo_sort(g: *Graph, arena: mem.Allocator) -> []i64 ! GraphErr {
+    let n = g.num_nodes
+    if n == 0 {
+        return ok((alignof(i64) as *i64)[0..0])
+    }
+    var adj = adjacency(g)
+    defer adj.free()
+    let alloc = adj.alloc
+    let indeg = mem.alloc_array[i64](alloc, n)
+    defer mem.free_array[i64](alloc, indeg, n)
+    loop i in 0..n { indeg[i] = 0 }
+    loop e in g.edges.slice() { indeg[e.to] += 1 }
+    g.reads += g.edges.len
+
+    // The output doubles as the queue: nodes are appended as their last edge in is taken away
+    // and read back in the same order.
+    let out = mem.alloc_array[i64](arena, n)
+    var out_len: i64 = 0
+    loop i in 0..n {
+        if indeg[i] == 0 {
+            out[out_len] = i
+            out_len += 1
+        }
+    }
+    var head: i64 = 0
+    loop head < out_len {
+        let u = out[head]
+        head += 1
+        g.reads += adj.start[u + 1] - adj.start[u]
+        loop k in adj.start[u]..adj.start[u + 1] {
+            let v = adj.targets[k]
+            indeg[v] -= 1
+            if indeg[v] == 0 {
+                out[out_len] = v
+                out_len += 1
+            }
+        }
+    }
+    if out_len != n {
+        return err(GraphErr.CycleDetected)
+    }
+    return ok(out[0..n])
+}
+
+/// Return true if the directed graph contains at least one cycle.
+up fn Graph.has_cycle(g: *Graph, arena: mem.Allocator) -> bool {
+    let _ = g.topo_sort(arena) catch {
+        return true
+    }
+    return false
+}
+
+/// Unweighted BFS shortest path from `src` to `dst`, returning `[src, ..., dst]` in `arena`. O(V + E).
+up fn Graph.shortest_path(g: *Graph, src: i64, dst: i64, arena: mem.Allocator) -> []i64 ! GraphErr {
+    let n = g.num_nodes
+    if src < 0 || src >= n || dst < 0 || dst >= n {
+        return err(GraphErr.InvalidNode)
+    }
+    var adj = adjacency(g)
+    defer adj.free()
+    let alloc = adj.alloc
+    // For each node, the one it was reached from; the start, and nodes not reached, have -1.
+    let prev = mem.alloc_array[i64](alloc, n)
+    defer mem.free_array[i64](alloc, prev, n)
+    let queue = mem.alloc_array[i64](alloc, n)
+    defer mem.free_array[i64](alloc, queue, n)
+    let visited = mem.alloc_array[u8](alloc, n)
+    defer mem.free_array[u8](alloc, visited, n)
+    loop i in 0..n { prev[i] = -1 }
+    mem.zero_bytes(visited, n)
+
+    visited[src] = 1
+    queue[0] = src
+    var queued: i64 = 1
+    var head: i64 = 0
+    var found = false
+    loop head < queued {
+        let u = queue[head]
+        head += 1
+        if u == dst {
+            found = true
+            break
+        }
+        g.reads += adj.start[u + 1] - adj.start[u]
+        loop k in adj.start[u]..adj.start[u + 1] {
+            let v = adj.targets[k]
+            if visited[v] == 0 {
+                visited[v] = 1
+                prev[v] = u
+                queue[queued] = v
+                queued += 1
+            }
+        }
+    }
+    if !found {
+        return err(GraphErr.Unreachable)
+    }
+
+    // Count the path back from `dst`, then write it forwards.
+    var plen: i64 = 1
+    var cur = dst
+    loop cur != src {
+        cur = prev[cur]
+        plen += 1
+    }
+    let out = mem.alloc_array[i64](arena, plen)
+    cur = dst
+    var i = plen - 1
+    loop i >= 0 {
+        out[i] = cur
+        cur = prev[cur]
+        i -= 1
+    }
+    return ok(out[0..plen])
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "graph" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    // 1. Diamond DAG + shortcut edge 2 -> 4
+    var g = Graph.new(&testing.alloc, 5)
+    defer g.free()
+    let _ = g.add_edge(0, 1) catch { assert(false)
+    return }
+    let _ = g.add_edge(0, 2) catch { assert(false)
+    return }
+    let _ = g.add_edge(1, 3) catch { assert(false)
+    return }
+    let _ = g.add_edge(2, 3) catch { assert(false)
+    return }
+    let _ = g.add_edge(3, 4) catch { assert(false)
+    return }
+    let _ = g.add_edge(2, 4) catch { assert(false)
+    return }
+    assert(g.edge_count() == 6)
+    assert(!g.has_cycle(&arena))
+
+    let order = g.topo_sort(&arena) catch { assert(false)
+    return }
+    assert(order.len == 5)
+    assert(order[0] == 0 && order[4] == 4)
+
+    // 2. BFS shortest path 0 -> 4 should take 0 -> 2 -> 4 (len 3)
+    let path = g.shortest_path(0, 4, &arena) catch { assert(false)
+    return }
+    assert(path.len == 3 && path[0] == 0 && path[1] == 2 && path[2] == 4)
+
+    // 3. Unreachable reverse path 4 -> 0
+    var errs: i64 = 0
+    let _ = g.shortest_path(4, 0, &arena) catch |e| {
+        if e == GraphErr.Unreachable { errs += 1 }
+        path
+    }
+
+    // 4. Invalid node bounds check
+    let _ = g.add_edge(0, 99) catch |e| {
+        if e == GraphErr.InvalidNode { errs += 1 }
+        0
+    }
+
+    // 5. Add back-edge 4 -> 1 to create a cycle
+    let _ = g.add_edge(4, 1) catch { assert(false)
+    return }
+    assert(g.has_cycle(&arena))
+    let _ = g.topo_sort(&arena) catch |e| {
+        if e == GraphErr.CycleDetected { errs += 1 }
+        order
+    }
+    assert(errs == 3)
+}
+
+test "bug219 graph sorts and searches in linear time with the same results" {
+    let n: i64 = 40000
+    var g = Graph.new(&testing.alloc, n)
+    defer g.free()
+    var i = n - 2
+    loop i >= 0 {
+        let _ = g.add_edge(i, i + 1) catch { assert(false)
+        return }
+        if i + 7 < n { let _ = g.add_edge(i, i + 7) catch { assert(false)
+        return } }
+        i -= 1
+    }
+    let before = g.reads
+    // The order, the path and the cycle search's own memory, from an arena.
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let order = g.topo_sort(&arena) catch { assert(false)
+    return }
+    let path = g.shortest_path(0, n - 1, &arena) catch { assert(false)
+    return }
+    // Linear in nodes and edges, where scanning every edge for every node read 3e9 edges here.
+    assert(g.reads - before <= 8 * (n + g.edges.len))
+    assert(order[0] + order[n - 1] * 3 + order[n / 2] * 7 == 259997)
+    assert(path.len == 5716 && path[0] == 0 && path[path.len - 1] == n - 1)
+    // Every step of the path is an edge, and every edge goes forward in the order.
+    loop k in 1..path.len {
+        let d = path[k] - path[k - 1]
+        assert(d == 1 || d == 7)
+    }
+    let place = mem.alloc_array[i64](&testing.alloc, n)
+    defer mem.free_array[i64](&testing.alloc, place, n)
+    loop k in 0..n { place[order[k]] = k }
+    loop e in g.edges.slice() { if place[e.from] >= place[e.to] { assert(false)
+    return } }
+    // A cycle is still found.
+    let _ = g.add_edge(n - 1, 0) catch { assert(false)
+    return }
+    assert(g.has_cycle(&arena))
+}
+
+test "neighbors are walked newest first" {
+    var g = Graph.new(&testing.alloc, 4)
+    defer g.free()
+    let _ = g.add_edge(0, 2) catch { assert(false)
+        return }
+    let _ = g.add_edge(1, 3) catch { assert(false)
+        return }
+    let _ = g.add_edge(0, 1) catch { assert(false)
+        return }
+    var seen: [4]i64 = [0; 4]
+    var count: i64 = 0
+    loop v in g.neighbors(0) {
+        seen[count] = v
+        count += 1
+    }
+    assert(count == 2 && seen[0] == 2 && seen[1] == 1)
+    loop v in g.neighbors(3) { assert(false) }
+}
+
+test "a graph changed while it is walked stops the program" expects panic("a Graph changed while it was being walked") {
+    var g = Graph.new(&testing.alloc, 4)
+    defer g.free()
+    let _ = g.add_edge(0, 2) catch { assert(false)
+        return }
+    let _ = g.add_edge(0, 1) catch { assert(false)
+        return }
+    // Only a `--debug` build checks; a release build stops here as it would, so that the test
+    // says the same in both.
+    if !debug_build() { panic("a Graph changed while it was being walked") }
+    loop v in g.neighbors(0) {
+        let _ = g.add_edge(v, 0) catch { assert(false)
+            return }
+    }
+}

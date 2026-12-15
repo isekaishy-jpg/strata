@@ -1,0 +1,290 @@
+//! Native Windows child process spawning, waiting, and stdout pipe capture.
+
+use std.mem
+use std.vec
+test use std.str as s
+
+// The command line goes to Windows as UTF-16, as paths do in std.fs: Strata text is UTF-8.
+// STARTUPINFOW has the same 104-byte layout as STARTUPINFOA.
+extern "kernel32.dll" fn CreateProcessW(
+    app_name: ?*u16,
+    cmd_line: ?*u16,
+    proc_attrs: ?*u8,
+    thread_attrs: ?*u8,
+    inherit_handles: i32,
+    creation_flags: u32,
+    env: ?*u8,
+    cur_dir: ?*u8,
+    startup_info: ?*u8,
+    proc_info: ?*u8,
+) -> i32
+extern "kernel32.dll" fn WaitForSingleObject(handle: ?*u8, ms: u32) -> u32
+extern "kernel32.dll" fn GetExitCodeProcess(handle: ?*u8, exit_code: ?*u32) -> i32
+extern "kernel32.dll" fn CloseHandle(handle: ?*u8) -> i32
+extern "kernel32.dll" fn CreatePipe(
+    read_pipe: ?*?*u8,
+    write_pipe: ?*?*u8,
+    pipe_attrs: ?*u8,
+    size: u32,
+) -> i32
+extern "kernel32.dll" fn SetHandleInformation(handle: ?*u8, mask: u32, flags: u32) -> i32
+extern "kernel32.dll" fn GetStdHandle(n_std_handle: i32) -> ?*u8
+extern "kernel32.dll" fn ReadFile(
+    handle: ?*u8,
+    buf: ?*u8,
+    len: u32,
+    read: ?*u32,
+    overlapped: ?*u8,
+) -> i32
+
+let INFINITE: u32 = 0xFFFFFFFF
+let HANDLE_FLAG_INHERIT: u32 = 1
+let STARTF_USESTDHANDLES: u64 = 0x100
+
+type ProcessInfo = {
+    h_process: ?*u8 = null,
+    h_thread: ?*u8 = null,
+    pid: u32 = 0,
+    tid: u32 = 0,
+}
+
+up type ProcErr =
+    | SpawnFailed
+    | WaitFailed
+    | PipeFailed
+
+up type Output = {
+    exit_code: i64,
+    stdout: str,
+}
+
+up type Child = {
+    h_process: ?*u8,
+    h_thread: ?*u8,
+    pid: u32,
+}
+
+up fn spawn(cmd: str) -> Child ! ProcErr {
+    // A mutable NUL-terminated UTF-16 copy of the command line, as CreateProcessW asks for.
+    let buf = mem.wide_temp(cmd)
+    if buf == null {
+        return err(ProcErr.SpawnFailed)
+    }
+    defer mem.free_temp(buf as ?*u8)
+
+    // STARTUPINFOA is 104 bytes on Win64 (13 * u64), with cb = 104 at offset 0
+    var si: [13]u64 = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var pi = ProcessInfo {}
+
+    let ok_flag = CreateProcessW(
+        null,
+        buf,
+        null,
+        null,
+        1,
+        0,
+        null,
+        null,
+        (&si[0]) as *u8,
+        (&pi) as *u8,
+    )
+    if ok_flag == 0 {
+        return err(ProcErr.SpawnFailed)
+    }
+    return ok(Child {
+        h_process: pi.h_process,
+        h_thread: pi.h_thread,
+        pid: pi.pid,
+    })
+}
+
+up fn Child.wait(c: Child) -> i64 ! ProcErr {
+    defer CloseHandle(c.h_process)
+    defer CloseHandle(c.h_thread)
+
+    let w = WaitForSingleObject(c.h_process, INFINITE)
+    if w != 0 {
+        return err(ProcErr.WaitFailed)
+    }
+    var code: u32 = 0
+    GetExitCodeProcess(c.h_process, &code)
+    return ok(code as i64)
+}
+
+up fn run(cmd: str) -> i64 ! ProcErr {
+    let child = try spawn(cmd)
+    return child.wait()
+}
+
+up fn capture(cmd: str, arena: mem.Allocator) -> Output ! ProcErr {
+    // SECURITY_ATTRIBUTES (24 bytes): nLength=24, lpSecurityDescriptor=null, bInheritHandle=1
+    var sa: [3]u64 = [24, 0, 1]
+    var h_read: ?*u8 = null
+    var h_write: ?*u8 = null
+    if CreatePipe(&h_read, &h_write, (&sa[0]) as *u8, 0) == 0 {
+        return err(ProcErr.PipeFailed)
+    }
+    // Prevent child from inheriting the read end so EOF arrives when child exits
+    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0)
+
+    // A mutable NUL-terminated UTF-16 copy of the command line, as CreateProcessW asks for.
+    let buf = mem.wide_temp(cmd)
+    if buf == null {
+        CloseHandle(h_read)
+        CloseHandle(h_write)
+        return err(ProcErr.SpawnFailed)
+    }
+    defer mem.free_temp(buf as ?*u8)
+
+    // STARTUPINFOW (104 bytes): cb=104, dwFlags at offset 60 (high u32 of si[7]),
+    // hStdInput at si[10], hStdOutput at si[11], hStdError at si[12]
+    var si: [13]u64 = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    si[7] = STARTF_USESTDHANDLES << 32
+    si[10] = GetStdHandle(-10) as u64
+    si[11] = h_write as u64
+    si[12] = GetStdHandle(-12) as u64
+
+    var pi = ProcessInfo {}
+    let ok_flag = CreateProcessW(
+        null,
+        buf,
+        null,
+        null,
+        1,
+        0,
+        null,
+        null,
+        (&si[0]) as *u8,
+        (&pi) as *u8,
+    )
+    // Close parent's write handle immediately regardless of spawn outcome
+    CloseHandle(h_write)
+    if ok_flag == 0 {
+        CloseHandle(h_read)
+        return err(ProcErr.SpawnFailed)
+    }
+
+    var acc = vec.Vec.new[u8](&mem.heap)
+    defer acc.free()
+
+    let chunk = mem.alloc_temp(4096)
+    defer mem.free_temp(chunk)
+
+    loop {
+        var got: u32 = 0
+        let rd = ReadFile(h_read, chunk, 4096, &got, null)
+        if rd == 0 || got == 0 {
+            break
+        }
+        var i: i64 = 0
+        let n = got as i64
+        loop i < n {
+            acc.push(chunk[i])
+            i += 1
+        }
+    }
+    CloseHandle(h_read)
+
+    let child = Child {
+        h_process: pi.h_process,
+        h_thread: pi.h_thread,
+        pid: pi.pid,
+    }
+    let code = try child.wait()
+
+    let out_buf = mem.alloc_bytes(arena, acc.len + 1)
+    var k: i64 = 0
+    loop k < acc.len {
+        out_buf[k] = acc.ptr[k]
+        k += 1
+    }
+    out_buf[acc.len] = 0
+
+    return ok(Output {
+        exit_code: code,
+        stdout: out_buf[0..acc.len],
+    })
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "proc spawn and exit code" {
+    let rc = run("cmd.exe /c exit 7") catch -1
+    outln_i64(rc)
+    assert(same_text(printed(), "7\n"))
+}
+
+// The error `r` ended with, or null when it succeeded.
+test fn error_of[T](r: void ! T) -> ?T {
+    r catch |e| { return e }
+    return null
+}
+
+test fn run_cap(arena: *mem.Arena) -> void ! ProcErr {
+    let out = try capture("cmd.exe /c echo hello_from_pipe", arena)
+    assert(out.exit_code == 0)
+    let trimmed = s.trim(out.stdout)
+    assert(s.eq(trimmed, "hello_from_pipe"))
+    outln(trimmed)
+    return ok()
+}
+
+test "proc capture stdout pipe" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    assert(error_of(run_cap(&arena)) == null)
+    assert(same_text(printed(), "hello_from_pipe\n"))
+}

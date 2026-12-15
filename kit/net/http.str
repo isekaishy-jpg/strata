@@ -1,0 +1,404 @@
+//! Zero-copy HTTP/1.1 request and response parsing and building: a parsed message's parts
+//! are views of the text it was parsed from, and only its list of headers is allocated.
+
+use std.mem
+use std.str as sutil
+use std.fmt
+test use std.str as s
+test use kit.net.url
+test use std.testing
+
+up type HttpErr =
+    | MalformedRequest
+    | MalformedResponse
+
+up type Header = {
+    name: str,
+    value: str,
+}
+
+up type Request = {
+    method: str,
+    target: str,
+    path: str,
+    query: str,
+    version: str,
+    headers: []Header,
+    body: str,
+}
+
+up type Response = {
+    status: i64,
+    reason: str,
+    headers: []Header,
+    body: str,
+}
+
+fn find_byte(s: str, start: i64, target: u8) -> ?i64 {
+    var i = start
+    loop i < s.len {
+        if s[i] == target {
+            return i
+        }
+        i += 1
+    }
+    return null
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        return c + 32
+    }
+    return c
+}
+
+fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    var i: i64 = 0
+    loop i < a.len {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// The lines of a header block; `at` is where the next one starts.
+type Lines = { block: str, at: i64 }
+
+fn lines_of(block: str) -> Lines {
+    return Lines { block: block, at: 0 }
+}
+
+/// The next line, without its CR LF or LF.
+fn Lines.next(self: *Lines) -> ?str {
+    if self.at >= self.block.len { return null }
+    let nl = find_byte(self.block, self.at, '\n')
+    let line_end = if nl != null { nl } else { self.block.len }
+    var end = line_end
+    if end > self.at && self.block[end - 1] == '\r' {
+        end -= 1
+    }
+    let line = self.block[self.at..end]
+    self.at = line_end + 1
+    return line
+}
+
+/// The `name: value` lines of `block`, in one block from `arena`; a line with no name is passed
+/// over.
+fn parse_headers_block(block: str, arena: mem.Allocator) -> []Header {
+    var count: i64 = 0
+    loop line in lines_of(block) {
+        let colon = find_byte(line, 0, ':')
+        if colon != null && colon > 0 { count += 1 }
+    }
+    if count == 0 {
+        return (alignof(Header) as *Header)[0..0]
+    }
+    let raw = mem.alloc_bytes(arena, count * sizeof(Header)) as *Header
+    var k: i64 = 0
+    loop line in lines_of(block) {
+        let colon = find_byte(line, 0, ':')
+        if colon != null && colon > 0 {
+            raw[k] = Header { name: sutil.trim(line[0..colon]), value: sutil.trim(line[(colon + 1)..line.len]) }
+            k += 1
+        }
+    }
+    return raw[0..count]
+}
+
+up fn status_reason(code: i64) -> str {
+    return match code {
+        100 => "Continue"
+        101 => "Switching Protocols"
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        206 => "Partial Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        411 => "Length Required"
+        413 => "Content Too Large"
+        415 => "Unsupported Media Type"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        _ => "Unknown"
+    }
+}
+
+up fn header_get(headers: []Header, name: str) -> ?str {
+    loop h in headers {
+        if eq_ignore_case(h.name, name) {
+            return h.value
+        }
+    }
+    return null
+}
+
+up fn parse_request(raw: str, arena: mem.Allocator) -> Request ! HttpErr {
+    let hdr_end = sutil.index_of(raw, "\r\n\r\n")
+    let head = if hdr_end != null { raw[0..hdr_end] } else { raw }
+    let body = if hdr_end != null { raw[(hdr_end + 4)..raw.len] } else { "" }
+
+    let first_eol = sutil.index_of(head, "\r\n")
+    let req_line = if first_eol != null { head[0..first_eol] } else { head }
+    let hdr_block = if first_eol != null { head[(first_eol + 2)..head.len] } else { "" }
+
+    let sp1 = find_byte(req_line, 0, ' ')
+    if (sp1 == null || sp1 <= 0) {
+        return err(HttpErr.MalformedRequest)
+    }
+    let sp2 = find_byte(req_line, sp1 + 1, ' ')
+    if sp2 == null || sp2 <= sp1 + 1 {
+        return err(HttpErr.MalformedRequest)
+    }
+
+    let method = req_line[0..sp1]
+    let target = req_line[(sp1 + 1)..sp2]
+    let version = req_line[(sp2 + 1)..req_line.len]
+
+    let q_idx = find_byte(target, 0, '?')
+    let path = if q_idx != null { target[0..q_idx] } else { target }
+    let query = if q_idx != null { target[(q_idx + 1)..target.len] } else { "" }
+
+    let headers = parse_headers_block(hdr_block, arena)
+    return ok(Request {
+        method: method,
+        target: target,
+        path: path,
+        query: query,
+        version: version,
+        headers: headers,
+        body: body,
+    })
+}
+
+up fn parse_response(raw: str, arena: mem.Allocator) -> Response ! HttpErr {
+    let hdr_end = sutil.index_of(raw, "\r\n\r\n")
+    let head = if hdr_end != null { raw[0..hdr_end] } else { raw }
+    let body = if hdr_end != null { raw[(hdr_end + 4)..raw.len] } else { "" }
+
+    let first_eol = sutil.index_of(head, "\r\n")
+    let status_line = if first_eol != null { head[0..first_eol] } else { head }
+    let hdr_block = if first_eol != null { head[(first_eol + 2)..head.len] } else { "" }
+
+    let sp1 = find_byte(status_line, 0, ' ')
+    if (sp1 == null || sp1 <= 0) {
+        return err(HttpErr.MalformedResponse)
+    }
+    let sp2 = find_byte(status_line, sp1 + 1, ' ')
+    let code_str = if sp2 != null && sp2 > sp1 {
+        status_line[(sp1 + 1)..sp2]
+    } else {
+        status_line[(sp1 + 1)..status_line.len]
+    }
+    let reason = if sp2 != null && sp2 > sp1 {
+        status_line[(sp2 + 1)..status_line.len]
+    } else {
+        ""
+    }
+    let status = sutil.parse_i64(code_str) catch { return err(HttpErr.MalformedResponse) }
+    let headers = parse_headers_block(hdr_block, arena)
+
+    return ok(Response {
+        status: status,
+        reason: reason,
+        headers: headers,
+        body: body,
+    })
+}
+
+up fn build_response(status: i64, content_type: str, body: str, sb: *fmt.StringBuilder) {
+    sb.push_str("HTTP/1.1 ")
+    sb.push_i64(status)
+    sb.push_str(" ")
+    sb.push_str(status_reason(status))
+    sb.push_str("\r\nContent-Type: ")
+    sb.push_str(content_type)
+    sb.push_str("\r\nContent-Length: ")
+    sb.push_i64(body.len)
+    sb.push_str("\r\nConnection: close\r\n\r\n")
+    sb.push_str(body)
+}
+
+up fn build_request(method: str, target: str, host: str, body: str, sb: *fmt.StringBuilder) {
+    sb.push_str(method)
+    sb.push_str(" ")
+    sb.push_str(target)
+    sb.push_str(" HTTP/1.1\r\nHost: ")
+    sb.push_str(host)
+    if body.len > 0 {
+        sb.push_str("\r\nContent-Length: ")
+        sb.push_i64(body.len)
+    }
+    sb.push_str("\r\nConnection: close\r\n\r\n")
+    sb.push_str(body)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+// The error `r` ended with, or null when it succeeded.
+test fn error_of[T](r: void ! T) -> ?T {
+    r catch |e| { return e }
+    return null
+}
+
+test fn run_http(arena: *mem.Arena) -> void ! HttpErr {
+    // 1. Build and parse an HTTP/1.1 POST request
+    var req_sb = fmt.StringBuilder.new(&testing.alloc)
+    defer req_sb.free()
+    build_request("POST", "/api/items?page=2&sort=asc", "localhost:8080", "{\"id\":7}", &req_sb)
+
+    let req = try parse_request(req_sb.as_str(), arena)
+    assert(s.eq(req.method, "POST"))
+    assert(s.eq(req.path, "/api/items"))
+    let page_v = url.query_get(req.query, "page")
+    assert(page_v != null && s.eq(page_v, "2"))
+    let host_v = header_get(req.headers, "host")
+    assert(host_v != null && s.eq(host_v, "localhost:8080"))
+    assert(s.eq(req.body, "{\"id\":7}"))
+
+    // 2. Build and parse an HTTP/1.1 200 OK response
+    var res_sb = fmt.StringBuilder.new(&testing.alloc)
+    defer res_sb.free()
+    build_response(200, "application/json", "{\"ok\":true}", &res_sb)
+
+    let res = try parse_response(res_sb.as_str(), arena)
+    assert(res.status == 200)
+    assert(s.eq(res.reason, "OK"))
+    let ct = header_get(res.headers, "CONTENT-TYPE")
+    assert(ct != null && s.eq(ct, "application/json"))
+    assert(s.eq(res.body, "{\"ok\":true}"))
+
+    out(req.method)
+    out(" ")
+    out(req.path)
+    out(" -> ")
+    out_i64(res.status)
+    out(" ")
+    outln(res.body)
+    return ok()
+}
+
+test "http request response roundtrip" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    assert(error_of(run_http(&arena)) == null)
+    assert(same_text(printed(), "POST /api/items -> 200 {\"ok\":true}\n"))
+}
+
+test fn run_http_9(arena: *mem.Arena) -> void ! HttpErr {
+    // 1. Build and parse an HTTP/1.1 POST request
+    var req_sb = fmt.StringBuilder.new(&testing.alloc)
+    defer req_sb.free()
+    build_request("POST", "/api/items?page=2&sort=asc", "localhost:8080", "{\"id\":7}", &req_sb)
+
+    let req = try parse_request(req_sb.as_str(), arena)
+    assert(s.eq(req.method, "POST"))
+    assert(s.eq(req.path, "/api/items"))
+    let page_v = url.query_get(req.query, "page")
+    assert(page_v != null && s.eq(page_v, "2"))
+    let host_v = header_get(req.headers, "host")
+    assert(host_v != null && s.eq(host_v, "localhost:8080"))
+    assert(s.eq(req.body, "{\"id\":7}"))
+
+    // 2. Build and parse an HTTP/1.1 200 OK response
+    var res_sb = fmt.StringBuilder.new(&testing.alloc)
+    defer res_sb.free()
+    build_response(200, "application/json", "{\"ok\":true}", &res_sb)
+
+    let res = try parse_response(res_sb.as_str(), arena)
+    assert(res.status == 200)
+    assert(s.eq(res.reason, "OK"))
+    let ct = header_get(res.headers, "CONTENT-TYPE")
+    assert(ct != null && s.eq(ct, "application/json"))
+    assert(s.eq(res.body, "{\"ok\":true}"))
+
+    out(req.method)
+    out(" ")
+    out(req.path)
+    out(" -> ")
+    out_i64(res.status)
+    out(" ")
+    outln(res.body)
+    return ok()
+}
+
+test "http request response roundtrip" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    assert(error_of(run_http_9(&arena)) == null)
+    assert(same_text(printed(), "POST /api/items -> 200 {\"ok\":true}\n"))
+}

@@ -1,0 +1,750 @@
+//! The compile-time interpreter: runs a function's IR where a constant is required.
+//!
+//! An expression the evaluator does not work out itself, such as a call, is wrapped in a
+//! function of its own (`fn() { return expr }`), lowered with the `--debug` checks and
+//! statement positions on, and run here. Code is lowered the first time it is called and kept.
+//! It may use locals, records, arrays, slices and pointers into them, loops, recursion and
+//! interface calls. It may not call foreign code, touch a module-level `var`, or use an
+//! intrinsic with effects: each is an error that names the chain of calls that led to it.
+//!
+//! Memory is a set of regions: every stack slot, string and global the code touches is one.
+//! An address is the region's number in its top 32 bits and the offset in the bottom 32, so
+//! address arithmetic within a value works as it does on the machine, and an access outside
+//! any value is caught.
+
+use super::arith;
+use super::eval::EvalError;
+use super::value::Value;
+use crate::ast::{BinaryOp, CallConv, UnaryOp};
+use crate::builtins::Intrinsic;
+use crate::ir::{BlockId, Instr, IrFn, IrLowerer, IrTy, MemSize, ProgramView, Terminator, VReg};
+use crate::typed_ast::{TypedBlock, TypedExpr, TypedFn, TypedStmt};
+use crate::types::{FnId, GlobalId, Ty};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Instructions one constant may run.
+const STEP_LIMIT: u64 = 100_000_000;
+/// Calls one constant may have in progress at once.
+const DEPTH_LIMIT: usize = 1_000;
+/// Memory one constant may use.
+const MEMORY_LIMIT: usize = 256 << 20;
+
+/// The tag of an address of a Strata function, and of a foreign one.
+const FN_TAG: u64 = 0xFFFF_0000_0000_0000;
+const EXTERN_TAG: u64 = 0xFFFE_0000_0000_0000;
+const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
+
+struct Region {
+    bytes: Vec<u8>,
+    writable: bool,
+}
+
+/// One call in progress, for the chain an error names.
+struct Frame {
+    name: String,
+    line: u32,
+}
+
+/// The interpreter for one constant.
+pub struct Machine<'a> {
+    view: ProgramView<'a>,
+    lowerer: IrLowerer<'a>,
+    /// True for a function whose body is checked and so may run.
+    ready: &'a dyn Fn(FnId) -> bool,
+    fns: HashMap<FnId, Rc<IrFn>>,
+    /// Each function's block positions by block number, made once per function.
+    block_maps: HashMap<*const IrFn, Rc<HashMap<BlockId, usize>>>,
+    regions: Vec<Region>,
+    free: Vec<usize>,
+    used: usize,
+    strings: HashMap<usize, u64>,
+    globals: HashMap<GlobalId, u64>,
+    steps: u64,
+    frames: Vec<Frame>,
+}
+
+/// Why running stopped: an error to report, with the chain of calls at the point it happened.
+struct Stop {
+    chain: Vec<String>,
+    error: EvalError,
+}
+
+type Run<T> = Result<T, Stop>;
+
+impl<'a> Machine<'a> {
+    pub fn new(view: ProgramView<'a>, ready: &'a dyn Fn(FnId) -> bool) -> Self {
+        Machine {
+            view,
+            lowerer: IrLowerer::new(view, true, true, true),
+            ready,
+            fns: HashMap::new(),
+            block_maps: HashMap::new(),
+            // Region 0 is never handed out, so the null address is outside every value.
+            regions: vec![Region { bytes: Vec::new(), writable: false }],
+            free: Vec::new(),
+            used: 0,
+            strings: HashMap::new(),
+            globals: HashMap::new(),
+            steps: 0,
+            frames: Vec::new(),
+        }
+    }
+
+    /// The value of `e`, of a type a constant may hold, by running it.
+    pub fn eval(&mut self, e: &TypedExpr) -> Result<Value, EvalError> {
+        // The wrapper `e` runs in has no locals of its own: one read from outside `e` has no
+        // value here (BUGS 184).
+        let (mut used, mut declared) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        locals_in_expr(e, &mut used, &mut declared);
+        if let Some(name) = used.difference(&declared).next() {
+            return Err(EvalError::NotConstant(format!("the local variable `{name}`")));
+        }
+        // `fn() { return e }`, numbered past every real function so nothing calls it.
+        let id = self.view.functions.len() + 1_000_000;
+        let wrapper = TypedFn {
+            id,
+            name: "constant".to_string(),
+            file: String::new(),
+            params: Vec::new(),
+            ret: e.ty.clone(),
+            body: TypedBlock::made(vec![TypedStmt::Return(Some(e.clone()))]),
+            conv: CallConv::Strata,
+        };
+        let f = Rc::new(self.lowerer.lower_fn(&wrapper));
+        let result = self.run_wrapper(&f, &e.ty);
+        result.map_err(|stop| {
+            if stop.chain.is_empty() {
+                stop.error
+            } else {
+                EvalError::InCall { chain: stop.chain, reason: Box::new(stop.error) }
+            }
+        })
+    }
+
+    fn run_wrapper(&mut self, f: &Rc<IrFn>, ty: &Ty) -> Run<Value> {
+        let types = self.view.types;
+        let sret = if f.has_sret {
+            let r = self.alloc(types.size_of(ty), true).map_err(|e| self.stop(e))?;
+            Some(r)
+        } else {
+            None
+        };
+        let args: Vec<u64> = sret.into_iter().collect();
+        let ret = self.call(f, &args)?;
+        let fault = |m: &str| Stop { chain: Vec::new(), error: EvalError::NotConstant(m.to_string()) };
+        if let Some(addr) = sret {
+            // A string is copied out; any other address would point into memory that is gone.
+            if *ty == Ty::str_ty() {
+                let (ptr, len) = (self.read_u64(addr).map_err(|e| self.stop(e))?, self.read_u64(addr + 8).map_err(|e| self.stop(e))?);
+                let bytes = self.read_bytes(ptr, len as usize).map_err(|e| self.stop(e))?;
+                return Ok(Value::Str(bytes.iter().map(|&b| b as char).collect()));
+            }
+            let bytes = self.read_bytes(addr, types.size_of(ty)).map_err(|e| self.stop(e))?;
+            if value_holds_address(ty, &bytes, 0, types) {
+                return Err(fault("a value that holds an address into compile-time memory"));
+            }
+            return Ok(Value::Bytes(bytes));
+        }
+        let v = ret.unwrap_or(0);
+        if ty.is_float() {
+            return Ok(Value::Float(arith::round(f64::from_bits(v), *ty == Ty::F32)));
+        }
+        if value_holds_address(ty, &v.to_le_bytes(), 0, types) {
+            return Err(fault("an address into compile-time memory"));
+        }
+        let (bits, signed) = arith::int_shape(ty).unwrap_or((64, true));
+        Ok(Value::Int(arith::hold(v as i64, bits, signed)))
+    }
+
+    // ------------------------------------------------------------------ memory
+
+    fn alloc(&mut self, size: usize, writable: bool) -> Result<u64, EvalError> {
+        self.used += size;
+        if self.used > MEMORY_LIMIT {
+            return Err(EvalError::Fault(format!("uses more than {} MiB of memory", MEMORY_LIMIT >> 20)));
+        }
+        let region = Region { bytes: vec![0; size], writable };
+        let n = match self.free.pop() {
+            Some(n) => {
+                self.regions[n] = region;
+                n
+            }
+            None => {
+                self.regions.push(region);
+                self.regions.len() - 1
+            }
+        };
+        Ok((n as u64) << 32)
+    }
+
+    fn release(&mut self, addr: u64) {
+        let n = (addr >> 32) as usize;
+        self.used -= self.regions[n].bytes.len();
+        self.regions[n] = Region { bytes: Vec::new(), writable: false };
+        self.free.push(n);
+    }
+
+    /// The region and offset of `len` bytes at `addr`, if they lie inside one value.
+    fn locate(&self, addr: u64, len: usize, write: bool) -> Result<(usize, usize), EvalError> {
+        let (n, off) = ((addr >> 32) as usize, (addr & 0xFFFF_FFFF) as usize);
+        if addr == 0 {
+            return Err(EvalError::Fault("reads or writes through a null pointer".into()));
+        }
+        match self.regions.get(n) {
+            Some(r) if n != 0 && addr & TAG_MASK == 0 && off + len <= r.bytes.len() => {
+                if write && !r.writable {
+                    return Err(EvalError::Fault("writes to a constant".into()));
+                }
+                Ok((n, off))
+            }
+            _ => Err(EvalError::Fault("reads or writes outside any value".into())),
+        }
+    }
+
+    fn read_bytes(&self, addr: u64, len: usize) -> Result<Vec<u8>, EvalError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let (n, off) = self.locate(addr, len, false)?;
+        Ok(self.regions[n].bytes[off..off + len].to_vec())
+    }
+
+    fn read_u64(&self, addr: u64) -> Result<u64, EvalError> {
+        let b = self.read_bytes(addr, 8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn load(&self, addr: u64, size: MemSize, signed: bool) -> Result<u64, EvalError> {
+        let len = mem_len(size);
+        let (n, off) = self.locate(addr, len, false)?;
+        let b = &self.regions[n].bytes[off..off + len];
+        let mut w = [0u8; 8];
+        w[..len].copy_from_slice(b);
+        let raw = u64::from_le_bytes(w);
+        Ok(match size {
+            MemSize::F32 => (f32::from_bits(raw as u32) as f64).to_bits(),
+            MemSize::F64 | MemSize::B8 => raw,
+            _ => arith::hold(raw as i64, len as u32 * 8, signed) as u64,
+        })
+    }
+
+    fn store(&mut self, addr: u64, val: u64, size: MemSize) -> Result<(), EvalError> {
+        let len = mem_len(size);
+        let (n, off) = self.locate(addr, len, true)?;
+        let bytes = match size {
+            MemSize::F32 => (f64::from_bits(val) as f32).to_bits().to_le_bytes().to_vec(),
+            _ => val.to_le_bytes()[..len].to_vec(),
+        };
+        self.regions[n].bytes[off..off + len].copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    /// The address of string constant `sid`, placed the first time it is used.
+    fn string_addr(&mut self, sid: usize) -> Result<u64, EvalError> {
+        if let Some(&a) = self.strings.get(&sid) {
+            return Ok(a);
+        }
+        let bytes = self.lowerer.strings()[sid].clone();
+        let a = self.alloc(bytes.len().max(1), false)?;
+        self.regions[(a >> 32) as usize].bytes[..bytes.len()].copy_from_slice(&bytes);
+        self.strings.insert(sid, a);
+        Ok(a)
+    }
+
+    /// The address of global `gid`. A module-level `var` is refused: it may change before the
+    /// program reads it. Globals the compiler makes, such as interface tables, are writable.
+    fn global_addr(&mut self, gid: GlobalId) -> Result<u64, EvalError> {
+        if let Some(&a) = self.globals.get(&gid) {
+            return Ok(a);
+        }
+        let user = self.view.globals.get(gid);
+        if user.is_some_and(|g| g.mutable) {
+            return Err(EvalError::NotConstantGlobal(gid));
+        }
+        let g = self.lowerer.globals()[gid].clone();
+        let a = self.alloc(g.size, user.is_none())?;
+        self.regions[(a >> 32) as usize].bytes.copy_from_slice(&g.init_bytes);
+        // A string constant's address is filled in when the program is linked.
+        if let Some(sid) = g.init_str {
+            let p = self.string_addr(sid)?;
+            self.regions[(a >> 32) as usize].bytes[..8].copy_from_slice(&p.to_le_bytes());
+        }
+        // So is each function's address, such as a method in an interface's table.
+        for &(at, fid) in &g.init_fns {
+            self.regions[(a >> 32) as usize].bytes[at..at + 8].copy_from_slice(&(FN_TAG | fid as u64).to_le_bytes());
+        }
+        self.globals.insert(gid, a);
+        Ok(a)
+    }
+
+    // ------------------------------------------------------------------ running
+
+    fn stop(&self, error: EvalError) -> Stop {
+        let chain = self.frames.iter().map(|f| if f.line > 0 { format!("{} (line {})", f.name, f.line) } else { f.name.clone() }).collect();
+        Stop { chain, error }
+    }
+
+    /// The function `id`, lowered the first time it is called.
+    fn function(&mut self, id: FnId) -> Result<Rc<IrFn>, EvalError> {
+        if let Some(f) = self.fns.get(&id) {
+            return Ok(f.clone());
+        }
+        let tf = &self.view.functions[id];
+        if tf.conv.is_foreign() {
+            return Err(EvalError::NotConstant(format!("`{}`, a function for foreign code", readable(&tf.name))));
+        }
+        if !(self.ready)(id) {
+            return Err(EvalError::NotConstant(format!(
+                "`{}`, which is still being checked: a function cannot run at compile time from inside itself or its group",
+                readable(&tf.name)
+            )));
+        }
+        let f = Rc::new(self.lowerer.lower_fn(tf));
+        self.fns.insert(id, f.clone());
+        Ok(f)
+    }
+
+    fn call(&mut self, f: &Rc<IrFn>, args: &[u64]) -> Run<Option<u64>> {
+        if self.frames.len() >= DEPTH_LIMIT {
+            return Err(self.stop(EvalError::Fault(format!("goes more than {DEPTH_LIMIT} calls deep"))));
+        }
+        // The wrapper the constant runs in is not a call the programmer wrote.
+        let named = f.id < self.view.functions.len();
+        if named {
+            self.frames.push(Frame { name: readable(&f.name), line: 0 });
+        }
+        let mut slots = Vec::with_capacity(f.slots.len());
+        for s in &f.slots {
+            match self.alloc(s.size.max(1), true) {
+                Ok(a) => slots.push(a),
+                Err(e) => {
+                    let stop = self.stop(e);
+                    for &a in &slots {
+                        self.release(a);
+                    }
+                    return Err(stop);
+                }
+            }
+        }
+        let blocks = match self.block_maps.get(&Rc::as_ptr(f)) {
+            Some(m) => m.clone(),
+            None => {
+                let m: Rc<HashMap<BlockId, usize>> = Rc::new(f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect());
+                self.block_maps.insert(Rc::as_ptr(f), m.clone());
+                m
+            }
+        };
+        let result = self.run_body(f, args, &slots, &blocks);
+        for &a in &slots {
+            self.release(a);
+        }
+        if named && result.is_ok() {
+            self.frames.pop();
+        }
+        result
+    }
+
+    fn run_body(&mut self, f: &IrFn, args: &[u64], slots: &[u64], block_at: &HashMap<BlockId, usize>) -> Run<Option<u64>> {
+        let mut regs = vec![0u64; f.vreg_types.len().max(1)];
+        for (&(p, _), &a) in f.params.iter().zip(args) {
+            regs[p] = a;
+        }
+        let mut bi = 0usize;
+        loop {
+            let bb = &f.blocks[bi];
+            for ins in &bb.instrs {
+                self.steps += 1;
+                if self.steps > STEP_LIMIT {
+                    return Err(self.stop(EvalError::Fault(format!("runs more than {STEP_LIMIT} steps"))));
+                }
+                self.step(f, ins, &mut regs, slots)?;
+            }
+            // A block's ending is a step too: a loop with an empty body is only jumps (BUGS 183).
+            self.steps += 1;
+            if self.steps > STEP_LIMIT {
+                return Err(self.stop(EvalError::Fault(format!("runs more than {STEP_LIMIT} steps"))));
+            }
+            let next = match &bb.term {
+                Terminator::Jump(t) => *t,
+                Terminator::Branch { cond, then_bb, else_bb } => {
+                    if regs[*cond] != 0 { *then_bb } else { *else_bb }
+                }
+                Terminator::Ret(v) => return Ok(v.map(|(r, _)| regs[r])),
+                Terminator::Switch { val, lo, targets, default } => {
+                    let k = (regs[*val] as i64).wrapping_sub(*lo) as u64;
+                    targets.get(k as usize).copied().unwrap_or(*default)
+                }
+                Terminator::TailCall { .. } | Terminator::None => {
+                    return Err(self.stop(EvalError::NotConstant("code compile time cannot follow".into())));
+                }
+            };
+            bi = block_at[&next];
+        }
+    }
+
+    fn step(&mut self, f: &IrFn, ins: &Instr, regs: &mut [u64], slots: &[u64]) -> Run<()> {
+        let is_f32 = |r: VReg| f.vreg_types[r] == IrTy::F32;
+        macro_rules! check {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => return Err(self.stop(e)),
+                }
+            };
+        }
+        match ins {
+            Instr::Pos { line, .. } => {
+                if f.id < self.view.functions.len()
+                    && let Some(fr) = self.frames.last_mut()
+                {
+                    fr.line = *line;
+                }
+            }
+            Instr::ConstInt { dst, val } => regs[*dst] = *val as u64,
+            Instr::ConstFloat { dst, val } => regs[*dst] = arith::round(*val, is_f32(*dst)).to_bits(),
+            Instr::Copy { dst, src } => regs[*dst] = regs[*src],
+            Instr::StringAddr { dst, str_id } => regs[*dst] = check!(self.string_addr(*str_id)),
+            Instr::GlobalAddr { dst, global_id } => regs[*dst] = check!(self.global_addr(*global_id)),
+            Instr::FnAddr { dst, fn_id } => regs[*dst] = FN_TAG | *fn_id as u64,
+            Instr::ExternAddr { dst, extern_id } => regs[*dst] = EXTERN_TAG | *extern_id as u64,
+            Instr::SlotAddr { dst, slot } => regs[*dst] = slots[*slot],
+            Instr::Load { dst, addr, size, signed } => regs[*dst] = check!(self.load(regs[*addr], *size, *signed)),
+            Instr::Store { addr, val, size } => check!(self.store(regs[*addr], regs[*val], *size)),
+            Instr::MemCopy { dst, src, size } => {
+                let bytes = check!(self.read_bytes(regs[*src], *size));
+                if *size > 0 {
+                    let (n, off) = check!(self.locate(regs[*dst], *size, true));
+                    self.regions[n].bytes[off..off + size].copy_from_slice(&bytes);
+                }
+            }
+            Instr::MemZero { dst, size } => {
+                if *size > 0 {
+                    let (n, off) = check!(self.locate(regs[*dst], *size, true));
+                    self.regions[n].bytes[off..off + size].fill(0);
+                }
+            }
+            Instr::AddImm { dst, src, imm } => regs[*dst] = regs[*src].wrapping_add(*imm as u64),
+            Instr::MulImm { dst, src, imm } => regs[*dst] = (regs[*src] as i64).wrapping_mul(*imm as i64) as u64,
+            Instr::DivImm { dst, src, divisor, signed, rem } => {
+                let op = if *rem { BinaryOp::Mod } else { BinaryOp::Div };
+                regs[*dst] = arith::int_binop(op, regs[*src] as i64, *divisor, *signed).unwrap_or(0) as u64;
+            }
+            Instr::ShlImm { dst, src, shift } => regs[*dst] = regs[*src].wrapping_shl(*shift as u32),
+            Instr::ShrImm { dst, src, shift, signed } => {
+                regs[*dst] = if *signed {
+                    ((regs[*src] as i64) >> *shift) as u64
+                } else {
+                    regs[*src] >> *shift
+                };
+            }
+            Instr::BinOp { dst, op, lhs, rhs, ty, signed } => {
+                let (a, b) = (regs[*lhs], regs[*rhs]);
+                regs[*dst] = match ty {
+                    IrTy::F32 | IrTy::F64 => {
+                        let r = check!(
+                            arith::float_binop(*op, f64::from_bits(a), f64::from_bits(b), *ty == IrTy::F32)
+                                .ok_or_else(|| EvalError::NotConstant("an operation floats do not have".into()))
+                        );
+                        if is_comparison(*op) { r as u64 } else { r.to_bits() }
+                    }
+                    _ => check!(
+                        arith::int_binop(*op, a as i64, b as i64, *signed)
+                            .ok_or_else(|| EvalError::Fault("division by zero".into()))
+                    ) as u64,
+                };
+            }
+            Instr::UnOp { dst, op, src, ty } => {
+                let v = regs[*src];
+                let float = matches!(ty, IrTy::F32 | IrTy::F64);
+                regs[*dst] = match op {
+                    UnaryOp::Neg if float => arith::round(-f64::from_bits(v), *ty == IrTy::F32).to_bits(),
+                    UnaryOp::Neg => (v as i64).wrapping_neg() as u64,
+                    UnaryOp::Not => (v == 0) as u64,
+                    UnaryOp::BitNot => !v,
+                    UnaryOp::Sqrt | UnaryOp::SqrtF32 => arith::round(f64::from_bits(v).sqrt(), *ty == IrTy::F32).to_bits(),
+                    UnaryOp::Popcnt => v.count_ones() as u64,
+                    UnaryOp::Ctz => v.trailing_zeros() as u64,
+                    UnaryOp::Clz => v.leading_zeros() as u64,
+                };
+            }
+            Instr::IntToFloat { dst, src, signed } => {
+                let x = if *signed { regs[*src] as i64 as f64 } else { regs[*src] as f64 };
+                regs[*dst] = arith::round(x, is_f32(*dst)).to_bits();
+            }
+            Instr::FloatToInt { dst, src, size, signed } => {
+                regs[*dst] = arith::float_to_int(f64::from_bits(regs[*src]), mem_len(*size) as u32 * 8, *signed) as u64;
+            }
+            Instr::FloatCast { dst, src, to_f32 } => regs[*dst] = arith::round(f64::from_bits(regs[*src]), *to_f32).to_bits(),
+            Instr::Trunc { dst, src, size, signed } => {
+                regs[*dst] = arith::hold(regs[*src] as i64, mem_len(*size) as u32 * 8, *signed) as u64;
+            }
+            Instr::Call { dst, fn_id, args, .. } => {
+                let callee = check!(self.function(*fn_id));
+                let vals: Vec<u64> = args.iter().map(|&(r, _)| regs[r]).collect();
+                let r = self.call(&callee, &vals)?;
+                if let Some(d) = dst {
+                    regs[*d] = r.unwrap_or(0);
+                }
+            }
+            Instr::CallIndirect { dst, callee, args, .. } => {
+                let target = regs[*callee];
+                let vals: Vec<u64> = args.iter().map(|&(r, _)| regs[r]).collect();
+                let r = match target & TAG_MASK {
+                    FN_TAG => {
+                        let callee = check!(self.function((target & !TAG_MASK) as usize));
+                        self.call(&callee, &vals)?
+                    }
+                    EXTERN_TAG => return Err(self.stop(self.foreign((target & !TAG_MASK) as usize))),
+                    _ => return Err(self.stop(EvalError::Fault("calls through an address that is not a function".into()))),
+                };
+                if let Some(d) = dst {
+                    regs[*d] = r.unwrap_or(0);
+                }
+            }
+            Instr::CallExtern { extern_id, .. } => return Err(self.stop(self.foreign(*extern_id))),
+            Instr::Intrinsic { op: Intrinsic::Fault, args, .. } => {
+                let msg = check!(self.read_bytes(regs[args[0]], regs[args[1]] as usize));
+                let text: String = msg.iter().map(|&b| b as char).collect();
+                return Err(self.stop(EvalError::Fault(text.trim_end().to_string())));
+            }
+            Instr::Intrinsic { op, .. } => {
+                let what = match op {
+                    Intrinsic::AtomicLoad { .. }
+                    | Intrinsic::AtomicStore { .. }
+                    | Intrinsic::AtomicXchg { .. }
+                    | Intrinsic::AtomicCas { .. }
+                    | Intrinsic::AtomicFetch { .. }
+                    | Intrinsic::Fence { .. }
+                    | Intrinsic::SpinHint => "an atomic operation",
+                    Intrinsic::DebugBuild => "`debug_build()`, which differs between builds",
+                    Intrinsic::Cpuid | Intrinsic::Xcr0 | Intrinsic::Cycles | Intrinsic::Prefetch => {
+                        "a std.cpu instruction, which asks the processor running the program"
+                    }
+                    _ => "a vector instruction",
+                };
+                return Err(self.stop(EvalError::NotConstant(what.into())));
+            }
+        }
+        Ok(())
+    }
+
+    fn foreign(&self, extern_id: usize) -> EvalError {
+        let e = &self.lowerer.externs()[extern_id];
+        EvalError::NotConstant(format!("foreign code, `{}!{}`", e.dll, e.name))
+    }
+}
+
+/// A function's name as written: without the module prefix and instance number the compiler
+/// gives it (`m3_Vec__push_mono26` is `Vec.push`).
+pub(crate) fn readable(name: &str) -> String {
+    let rest = name.strip_prefix('m').unwrap_or(name);
+    let mut n = match rest.split_once('_') {
+        Some((digits, n)) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => n,
+        _ => name,
+    };
+    if let Some((base, digits)) = n.rsplit_once("_mono")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        n = base;
+    }
+    n.replace("__", ".")
+}
+
+fn mem_len(size: MemSize) -> usize {
+    match size {
+        MemSize::B1 => 1,
+        MemSize::B2 => 2,
+        MemSize::B4 | MemSize::F32 => 4,
+        MemSize::B8 | MemSize::F64 => 8,
+    }
+}
+
+fn is_comparison(op: BinaryOp) -> bool {
+    matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
+}
+
+/// True if a value of type `ty` holds an address anywhere in it.
+fn holds_address(ty: &Ty, types: &crate::types::TypeTable) -> bool {
+    match ty.base() {
+        Ty::Ptr(_) | Ty::Slice(_) | Ty::Fn { .. } | Ty::Interface(_) => true,
+        Ty::Optional(inner) => holds_address(inner, types),
+        Ty::Array { elem, .. } => holds_address(elem, types),
+        Ty::Struct(id) => types.structs[*id].fields.iter().any(|f| holds_address(&f.ty, types)),
+        Ty::Union(id) => types.unions[*id].variants.iter().any(|v| v.payload_tys.iter().any(|t| holds_address(t, types))),
+        Ty::ErrorUnion { ok, err } => holds_address(ok, types) || holds_address(err, types),
+        _ => false,
+    }
+}
+
+/// Whether the value of `ty` at `bytes[at..]` holds an address into compile-time memory, which a
+/// constant cannot keep. Every such address is at least `1 << 32` (region 0 is never handed
+/// out), so a null pointer, or the aligned pointer of an empty slice or `Vec`, is not one. A
+/// function or interface value always is; so is any union payload that could be.
+fn value_holds_address(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTable) -> bool {
+    let word = |o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    match ty.base() {
+        Ty::Ptr(_) | Ty::Slice(_) => word(at) >> 32 != 0,
+        Ty::Fn { .. } | Ty::Interface(_) => true,
+        Ty::Optional(inner) => match inner.base() {
+            Ty::Ptr(_) => word(at) >> 32 != 0,
+            Ty::Fn { .. } => word(at) != 0,
+            // A `?T` that holds nothing holds no address, whatever `T` could hold.
+            _ => {
+                let has = bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(1);
+                has != 0 && value_holds_address(inner, bytes, at, types)
+            }
+        },
+        Ty::Array { elem, len } => {
+            let size = types.size_of(elem);
+            (0..*len).any(|i| value_holds_address(elem, bytes, at + i * size, types))
+        }
+        Ty::Struct(id) => types.structs[*id].fields.iter().any(|f| value_holds_address(&f.ty, bytes, at + f.offset, types)),
+        Ty::Union(_) | Ty::ErrorUnion { .. } => holds_address(ty, types),
+        _ => false,
+    }
+}
+
+/// Collect the locals `e` reads into `used`, and the names it declares (with `let`, loop
+/// variables, match and `catch` bindings) into `declared`.
+fn locals_in_expr(e: &TypedExpr, used: &mut std::collections::HashSet<String>, declared: &mut std::collections::HashSet<String>) {
+    use crate::typed_ast::TypedExprKind as K;
+    let mut go = |x: &TypedExpr| locals_in_expr(x, used, declared);
+    match &e.kind {
+        K::Local(n) => {
+            used.insert(n.clone());
+        }
+        K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Global(_) | K::FnRef(_) | K::ExternRef(_) => {}
+        K::Unary { expr, .. } | K::Cast { expr, .. } | K::OptWrap(expr) | K::OptHas(expr) | K::OptValue(expr) => go(expr),
+        K::Binary { left, right, .. } => {
+            go(left);
+            go(right);
+        }
+        K::Call { args, .. } | K::CallExtern { args, .. } | K::Intrinsic { args, .. } => args.iter().for_each(go),
+        K::CallIndirect { callee, args } => {
+            go(callee);
+            args.iter().for_each(go);
+        }
+        K::MakeInterface { data_ptr, .. } => go(data_ptr),
+        K::InterfaceCall { receiver, args, .. } => {
+            go(receiver);
+            args.iter().for_each(go);
+        }
+        K::Field { base, .. } | K::BitField { base, .. } | K::SlicePtr(base) | K::SliceLen(base) | K::Deref(base) | K::AddrOf(base) | K::Try(base) | K::Err(base) => go(base),
+        K::Index { base, index } => {
+            go(base);
+            go(index);
+        }
+        K::SliceExpr { base, start, end } => {
+            go(base);
+            start.iter().for_each(|x| go(x));
+            end.iter().for_each(|x| go(x));
+        }
+        K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => fields.iter().for_each(|(_, x)| go(x)),
+        K::ArrayLit(items) => items.iter().for_each(go),
+        K::ArrayRepeat { val, .. } => go(val),
+        K::Ok(inner) => inner.iter().for_each(|x| go(x)),
+        K::Catch { expr, err_binding, handler } => {
+            go(expr);
+            if let Some((n, _)) = err_binding {
+                declared.insert(n.clone());
+            }
+            locals_in_block(handler, used, declared);
+        }
+        K::IfExpr { cond, then_expr, else_expr } => {
+            go(cond);
+            go(then_expr);
+            go(else_expr);
+        }
+        K::MatchExpr { scrutinee, arms } => {
+            locals_in_expr(scrutinee, used, declared);
+            for arm in arms {
+                declared.extend(arm.pattern.bound_names());
+                if let Some(g) = &arm.guard {
+                    locals_in_expr(g, used, declared);
+                }
+                locals_in_expr(&arm.body, used, declared);
+            }
+        }
+        K::Bits { x, n, .. } => {
+            go(x);
+            go(n);
+        }
+        K::Block { body, value } => {
+            locals_in_block(body, used, declared);
+            locals_in_expr(value, used, declared);
+        }
+    }
+}
+
+fn locals_in_block(b: &TypedBlock, used: &mut std::collections::HashSet<String>, declared: &mut std::collections::HashSet<String>) {
+    use crate::typed_ast::TypedLoopKind;
+    for st in &b.stmts {
+        match st {
+            TypedStmt::Let { name, init, .. } => {
+                declared.insert(name.clone());
+                locals_in_expr(init, used, declared);
+            }
+            TypedStmt::LetTuple { bindings, init } => {
+                declared.extend(bindings.iter().map(|(n, _, _)| n.clone()));
+                locals_in_expr(init, used, declared);
+            }
+            TypedStmt::Assign { target, value, .. } => {
+                locals_in_expr(target, used, declared);
+                locals_in_expr(value, used, declared);
+            }
+            TypedStmt::Expr(e) | TypedStmt::Assert { cond: e, .. } | TypedStmt::Return(Some(e)) | TypedStmt::Panic { msg: Some(e), .. } => {
+                locals_in_expr(e, used, declared)
+            }
+            TypedStmt::Return(None) | TypedStmt::Break(_) | TypedStmt::Continue(_) | TypedStmt::Panic { msg: None, .. } => {}
+            TypedStmt::If { cond, then_block, else_block } => {
+                locals_in_expr(cond, used, declared);
+                locals_in_block(then_block, used, declared);
+                if let Some(e) = else_block {
+                    locals_in_block(e, used, declared);
+                }
+            }
+            TypedStmt::Loop { kind, body, .. } => {
+                match kind {
+                    TypedLoopKind::Infinite => {}
+                    TypedLoopKind::While(c) => locals_in_expr(c, used, declared),
+                    TypedLoopKind::Range { var, start, end } => {
+                        declared.insert(var.clone());
+                        locals_in_expr(start, used, declared);
+                        locals_in_expr(end, used, declared);
+                    }
+                    TypedLoopKind::Each { index_var, var, iterable, .. } => {
+                        declared.insert(var.clone());
+                        declared.extend(index_var.iter().cloned());
+                        locals_in_expr(iterable, used, declared);
+                    }
+                }
+                locals_in_block(body, used, declared);
+            }
+            TypedStmt::Match { scrutinee, arms } => {
+                locals_in_expr(scrutinee, used, declared);
+                for arm in arms {
+                    declared.extend(arm.pattern.bound_names());
+                    if let Some(g) = &arm.guard {
+                        locals_in_expr(g, used, declared);
+                    }
+                    locals_in_block(&arm.body, used, declared);
+                }
+            }
+            TypedStmt::Defer(inner) | TypedStmt::ErrDefer(inner) => locals_in_block(&TypedBlock::made(vec![(**inner).clone()]), used, declared),
+            TypedStmt::Block(inner) => locals_in_block(inner, used, declared),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_read_as_written() {
+        assert_eq!(super::readable("m3_Vec__push_mono26"), "Vec.push");
+        assert_eq!(super::readable("m0_step"), "step");
+        assert_eq!(super::readable("m12_heap_alloc"), "heap_alloc");
+        assert_eq!(super::readable("main"), "main");
+    }
+}

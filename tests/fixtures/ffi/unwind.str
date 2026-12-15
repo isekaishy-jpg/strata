@@ -1,0 +1,150 @@
+// Errors raised in C++ (an exception, a longjmp) unwinding through Strata frames of every
+// shape to a C++ catcher, which must find every register a call preserves intact. Uses
+// eh.dll, from eh.cpp. Exits with the number of cases that were wrong.
+use std.io
+
+type Pt = { x: i32, y: i32 }
+
+extern "eh.dll" {
+    fn eh_throw(v: i32)
+    fn lj_jump(v: i32)
+    fn try_cb(cb: extern fn(i64) -> i64, seed: i64) -> i64
+    fn try_cb_pt(cb: extern fn(Pt) -> i64, seed: i64) -> i64
+    fn try_lj(cb: extern fn(i64) -> i64, seed: i64) -> i64
+    fn reg_check(inner: *u8, cb: *u8, seed: i64) -> i64
+}
+
+var mode: i64 = 0  // 0: return normally, 1: throw a C++ exception, 2: longjmp
+
+fn raise() {
+    if mode == 1 { eh_throw(7) }
+    if mode == 2 { lj_jump(9) }
+}
+
+// A frame with nothing saved.
+fn cb_plain(seed: i64) -> i64 {
+    raise()
+    return seed
+}
+
+// Eight values live across the call: kept in the registers a call preserves, so the frame
+// saves them first.
+fn cb_regs(seed: i64) -> i64 {
+    let a = seed * 3 + 1
+    let b = seed * 5 + 2
+    let c = seed * 7 + 3
+    let d = seed * 11 + 4
+    let e = seed * 13 + 5
+    let f = seed * 17 + 6
+    let g = seed * 19 + 7
+    let h = seed * 23 + 8
+    raise()
+    return (a ^ b ^ c ^ d ^ e ^ f ^ g ^ h) & 1
+}
+
+// Floats live across the call: kept in XMM6 and up, saved by the frame.
+fn cb_xmm(seed: i64) -> i64 {
+    let x = seed as f64 * 1.5
+    let y = seed as f64 * 2.25
+    let z = seed as f64 * 3.125
+    let w = seed as f64 * 4.0625
+    let u = seed as f64 * 5.5
+    let v = seed as f64 * 6.75
+    raise()
+    return ((x * y + z * w + u * v) as i64) & 1
+}
+
+// A frame over a page: its prologue touches the stack page by page.
+fn cb_big(seed: i64) -> i64 {
+    var buf: [70000]u8 = [0; 70000]
+    buf[seed] = 1
+    buf[69999] = 2
+    raise()
+    return buf[seed] as i64 + buf[69999] as i64
+}
+
+fn nested_inner(seed: i64) -> i64 {
+    let a = seed * 2
+    let b = seed * 3
+    let c = seed * 4
+    raise()
+    return a + b + c
+}
+
+// Two Strata frames between the raise and the catch.
+fn cb_nested(seed: i64) -> i64 {
+    let k = seed * 9
+    let m = seed * 10
+    let r = nested_inner(seed)
+    return r + k + m
+}
+
+// A struct parameter: handed to C through a wrapper the compiler makes.
+fn cb_pt(p: Pt) -> i64 {
+    let a = p.x as i64 * 3
+    let b = p.y as i64 * 5
+    raise()
+    return a + b
+}
+
+// Compiled in the C convention itself.
+extern fn xcb(seed: i64) -> i64 {
+    let a = seed * 3 + 1
+    let b = seed * 5 + 2
+    let c = seed * 7 + 3
+    raise()
+    return a + b + c
+}
+
+var failed: i64 = 0
+
+fn run(name: str, inner: *u8, cb: *u8, want_result: i64) {
+    let r = reg_check(inner, cb, 5)
+    let result = r & 0xFFFFFFFF
+    let mask = (r >> 32) & 0xFFFFF
+    io.print(name)
+    io.print(": result ")
+    io.print_i64(result)
+    io.print(", lost registers mask ")
+    io.print_i64(mask)
+    if result == want_result && mask == 0 {
+        io.println("  ok")
+    } else {
+        io.print("  WRONG, want result ")
+        io.print_i64(want_result)
+        io.println(" and mask 0")
+        failed += 1
+    }
+}
+
+up fn main() -> i64 {
+    let t_cb = try_cb as *u8
+    let t_pt = try_cb_pt as *u8
+    let t_lj = try_lj as *u8
+    let plain: extern fn(i64) -> i64 = cb_plain
+    let regs: extern fn(i64) -> i64 = cb_regs
+    let xmm: extern fn(i64) -> i64 = cb_xmm
+    let big: extern fn(i64) -> i64 = cb_big
+    let nested: extern fn(i64) -> i64 = cb_nested
+    let pt: extern fn(Pt) -> i64 = cb_pt
+    let x: extern fn(i64) -> i64 = xcb
+    let names: [7]str = ["plain", "registers saved", "XMM saved", "page-probed frame", "nested frames", "wrapper frame", "extern fn"]
+    let cbs: [7]*u8 = [plain as *u8, regs as *u8, xmm as *u8, big as *u8, nested as *u8, pt as *u8, x as *u8]
+    let normal: [7]i64 = [5, 0, 1, 3, 140, 25, 81]
+    loop m in 0..3 {
+        mode = m
+        if m == 0 { io.println("-- returning normally") }
+        if m == 1 { io.println("-- C++ exception through Strata frames") }
+        if m == 2 { io.println("-- longjmp through Strata frames") }
+        loop i in 0..7 {
+            var inner = if i == 5 { t_pt } else { t_cb }
+            if m == 2 { inner = t_lj }
+            if m == 2 && i == 5 { continue }
+            let want = if m == 0 { normal[i] } else { if m == 1 { 1007 } else { 2009 } }
+            run(names[i], inner, cbs[i], want)
+        }
+    }
+    io.print("wrong: ")
+    io.println_i64(failed)
+    return failed
+}

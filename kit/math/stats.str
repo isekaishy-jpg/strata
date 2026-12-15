@@ -1,0 +1,295 @@
+//! Pure-Strata descriptive statistics over `[]f64` slices backed by hardware SSE2 `std.math.sqrt`.
+//! Uses Welford's numerically stable single-pass algorithm for variance and linear interpolation for percentiles.
+
+use std.math
+use std.mem
+test use std.testing
+
+up type StatsErr =
+    | Empty
+    | LengthMismatch
+    | InvalidPercentile
+
+/// Return the arithmetic sum of `xs` (`0.0` for an empty slice).
+up fn sum(xs: []f64) -> f64 {
+    var total: f64 = 0.0
+    loop x in xs { total += x }
+    return total
+}
+
+/// Return the minimum value in `xs`, or `StatsErr.Empty`.
+up fn min_f64(xs: []f64) -> f64 ! StatsErr {
+    if xs.len == 0 {
+        return err(StatsErr.Empty)
+    }
+    var best = xs[0]
+    loop x in xs {
+        if x < best { best = x }
+    }
+    return ok(best)
+}
+
+/// Return the maximum value in `xs`, or `StatsErr.Empty`.
+up fn max_f64(xs: []f64) -> f64 ! StatsErr {
+    if xs.len == 0 {
+        return err(StatsErr.Empty)
+    }
+    var best = xs[0]
+    loop x in xs {
+        if x > best { best = x }
+    }
+    return ok(best)
+}
+
+/// Return the arithmetic mean of `xs`, or `StatsErr.Empty`.
+up fn mean(xs: []f64) -> f64 ! StatsErr {
+    if xs.len == 0 {
+        return err(StatsErr.Empty)
+    }
+    return ok(sum(xs) / (xs.len as f64))
+}
+
+fn welford_m2(xs: []f64) -> f64 {
+    var m: f64 = 0.0
+    var m2: f64 = 0.0
+    loop i, x in xs {
+        let delta = x - m
+        m += delta / (i + 1) as f64
+        m2 += delta * (x - m)
+    }
+    return m2
+}
+
+/// Return the population variance (`M2 / N`) using Welford's algorithm.
+up fn variance(xs: []f64) -> f64 ! StatsErr {
+    if xs.len == 0 {
+        return err(StatsErr.Empty)
+    }
+    return ok(welford_m2(xs) / (xs.len as f64))
+}
+
+/// Return the Bessel-corrected sample variance (`M2 / (N - 1)`, or `0.0` when `N == 1`).
+up fn sample_variance(xs: []f64) -> f64 ! StatsErr {
+    if xs.len == 0 {
+        return err(StatsErr.Empty)
+    }
+    if xs.len == 1 {
+        return ok(0.0)
+    }
+    return ok(welford_m2(xs) / ((xs.len - 1) as f64))
+}
+
+/// Return the population standard deviation backed by hardware SSE2 `sqrtsd`.
+up fn stddev(xs: []f64) -> f64 ! StatsErr {
+    let v = try variance(xs)
+    return ok(math.sqrt(v))
+}
+
+/// Return the Bessel-corrected sample standard deviation backed by hardware SSE2 `sqrtsd`.
+up fn sample_stddev(xs: []f64) -> f64 ! StatsErr {
+    let v = try sample_variance(xs)
+    return ok(math.sqrt(v))
+}
+
+/// Rearrange `a` so that `a[k]` is the value that sorting would put there, every value before
+/// it no larger and every one after no smaller (Hoare's selection, linear time on average).
+fn select(a: []f64, k: i64) -> f64 {
+    var lo: i64 = 0
+    var hi = a.len - 1
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        // The median of three, against sorted runs.
+        let x = a[lo]
+        let y = a[mid]
+        let z = a[hi]
+        let pivot = if (x < y) == (y < z) { y } else if (y < x) == (x < z) { x } else { z }
+        var i = lo
+        var j = hi
+        loop i <= j {
+            loop a[i] < pivot { i += 1 }
+            loop a[j] > pivot { j -= 1 }
+            if i <= j {
+                let t = a[i]
+                a[i] = a[j]
+                a[j] = t
+                i += 1
+                j -= 1
+            }
+        }
+        if k <= j {
+            hi = j
+        } else if k >= i {
+            lo = i
+        } else {
+            break
+        }
+    }
+    return a[k]
+}
+
+/// Return the `p`-th percentile (`0.0 <= p <= 100.0`) using linear interpolation without mutating
+/// `xs`. Works on a copy: up to 32 values on the stack, more from `alloc`, given back before it
+/// returns.
+up fn percentile(xs: []f64, p: f64, alloc: mem.Allocator) -> f64 ! StatsErr {
+    if xs.len == 0 {
+        return err(StatsErr.Empty)
+    }
+    if p < 0.0 || p > 100.0 {
+        return err(StatsErr.InvalidPercentile)
+    }
+    if xs.len == 1 {
+        return ok(xs[0])
+    }
+    // BUG 201: fresh pages from the system and a whole sort for each call took 4.4 µs for
+    // nine values.
+    var small: [32]f64 = [0.0; 32]
+    let heap = xs.len > 32
+    let buf = if heap { mem.alloc_bytes(alloc, xs.len * sizeof(f64)) as *f64 } else { &small[0] }
+    defer if heap { alloc.free(buf as *u8, (xs.len * sizeof(f64)) as u64, 8) }
+    let tmp = buf[0..xs.len]
+    loop i, x in xs { tmp[i] = x }
+
+    let rank = (p / 100.0) * ((xs.len - 1) as f64)
+    let lo = math.floor(rank) as i64
+    let low = select(tmp, lo)
+    let frac = rank - (lo as f64)
+    if frac == 0.0 || lo + 1 >= xs.len {
+        return ok(low)
+    }
+    // Everything after `lo` is no smaller: the next value up is the least of them.
+    var high = tmp[lo + 1]
+    loop x in tmp[lo + 1..tmp.len] {
+        if x < high { high = x }
+    }
+    return ok(low + (high - low) * frac)
+}
+
+/// Return the median (50th percentile) of `xs` without mutating `xs`, as `percentile` does.
+up fn median(xs: []f64, alloc: mem.Allocator) -> f64 ! StatsErr {
+    return percentile(xs, 50.0, alloc)
+}
+
+/// Compute the Pearson correlation coefficient `r in [-1.0, 1.0]` between `xs` and `ys`.
+up fn pearson_corr(xs: []f64, ys: []f64) -> f64 ! StatsErr {
+    if xs.len == 0 || ys.len == 0 {
+        return err(StatsErr.Empty)
+    }
+    if xs.len != ys.len {
+        return err(StatsErr.LengthMismatch)
+    }
+    let mx = try mean(xs)
+    let my = try mean(ys)
+    var num: f64 = 0.0
+    var dx2: f64 = 0.0
+    var dy2: f64 = 0.0
+    loop i, x in xs {
+        let dx = x - mx
+        let dy = ys[i] - my
+        num += dx * dy
+        dx2 += dx * dx
+        dy2 += dy * dy
+    }
+    let denom = math.sqrt(dx2 * dy2)
+    if denom == 0.0 {
+        return ok(0.0)
+    }
+    return ok(num / denom)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn close(a: f64, b: f64) -> bool {
+    let d = a - b
+    return (if d < 0.0 { -d } else { d }) < 0.000000001
+}
+
+test "stats" {
+    // Classic dataset (shuffled): mean=5, pop var=4, pop stddev=2, median=4.5
+    var xs: [8]f64 = [9.0, 2.0, 5.0, 4.0, 7.0, 4.0, 5.0, 4.0]
+    let s = xs[0..8]
+
+    assert(close(sum(s), 40.0))
+    assert(close(min_f64(s) catch { assert(false)
+    return }, 2.0))
+    assert(close(max_f64(s) catch { assert(false)
+    return }, 9.0))
+    assert(close(mean(s) catch { assert(false)
+    return }, 5.0))
+    assert(close(variance(s) catch { assert(false)
+    return }, 4.0))
+    assert(close(stddev(s) catch { assert(false)
+    return }, 2.0))
+    assert(close(sample_variance(s) catch { assert(false)
+    return }, 32.0 / 7.0))
+    assert(close(median(s, &testing.alloc) catch { assert(false)
+    return }, 4.5))
+    assert(close(percentile(s, 0.0, &testing.alloc) catch { assert(false)
+    return }, 2.0))
+    assert(close(percentile(s, 100.0, &testing.alloc) catch { assert(false)
+    return }, 9.0))
+    // Original slice was not mutated by median/percentile
+    assert(xs[0] == 9.0)
+
+    // Pearson correlation (+1.0 and -1.0)
+    var a: [5]f64 = [1.0, 2.0, 3.0, 4.0, 5.0]
+    var b: [5]f64 = [5.0, 7.0, 9.0, 11.0, 13.0]
+    var c: [5]f64 = [-1.0, -2.0, -3.0, -4.0, -5.0]
+    assert(close(pearson_corr(a[0..5], b[0..5]) catch { assert(false)
+    return }, 1.0))
+    assert(close(pearson_corr(a[0..5], c[0..5]) catch { assert(false)
+    return }, -1.0))
+
+    // Error paths
+    var errs: i64 = 0
+    let _ = mean(s[0..0]) catch |e| {
+        if e == StatsErr.Empty { errs += 1 }
+        0.0
+    }
+    let _ = pearson_corr(a[0..5], s) catch |e| {
+        if e == StatsErr.LengthMismatch { errs += 1 }
+        0.0
+    }
+    let _ = percentile(s, 105.0, &testing.alloc) catch |e| {
+        if e == StatsErr.InvalidPercentile { errs += 1 }
+        0.0
+    }
+    assert(errs == 3)
+}
+
+test fn naive(xs: []f64, p: f64) -> f64 {
+    var a: [200]f64 = [0.0; 200]
+    loop i, x in xs {
+        var j = i
+        loop j > 0 && a[j - 1] > x {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = x
+    }
+    let rank = (p / 100.0) * ((xs.len - 1) as f64)
+    let lo = math.floor(rank) as i64
+    let hi = if lo + 1 >= xs.len { lo } else { lo + 1 }
+    return a[lo] + (a[hi] - a[lo]) * (rank - lo as f64)
+}
+
+test "bug201 percentiles select without sorting or new pages" {
+    var xs: [200]f64 = [0.0; 200]
+    var seed: u64 = 12345
+    loop round in 0..400 {
+        let n = 1 + (round * 7) % 200
+        loop i in 0..n {
+            seed = seed *% 6364136223846793005 +% 1442695040888963407
+            // Few distinct values, so that runs of equal ones are common.
+            xs[i] = ((seed >> 40) % 23) as f64 - 11.0
+        }
+        loop p in [0.0, 12.5, 25.0, 50.0, 73.3, 99.9, 100.0][0..7] {
+            let got = percentile(xs[0..n], p, &testing.alloc) catch { assert(false)
+            return }
+            assert(math.abs_f64(got - naive(xs[0..n], p)) <= 1e-9)
+        }
+    }
+    let m = median(xs[0..4], &testing.alloc) catch { assert(false)
+    return }
+}

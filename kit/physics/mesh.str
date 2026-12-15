@@ -1,0 +1,682 @@
+//! Static indexed triangle mesh collision for `kit.physics` with BVH acceleration.
+//!
+//! Ownership: `TriMesh` owns its vertex, index, and BVH buffers from the allocator passed to
+//! `TriMesh.new`; call `free()` when finished.
+//!
+//! Threads: once `build()` returns, queries (`raycast`, `down`, `cast`, `slide` and the
+//! `_linear` oracles) only read the mesh, so any number of threads may query one mesh at once.
+//! Each query keeps its BVH traversal stack on its own call stack; `build()` bounds the tree
+//! depth so that stack always fits. Adding triangles or rebuilding needs exclusive access.
+//!
+//! Sidedness & tolerances:
+//! - Triangles are double-sided for capsule sweeps (pushing toward whichever side the capsule
+//!   segment approaches from; when coplanar/on-plane, uses the CCW face normal `(b-a) x (c-a)`).
+//! - Degenerate triangles (`|(b-a) x (c-a)| <= 1e-10`) and out-of-bounds indices are rejected
+//!   during `build()`/`validate()`.
+//! - Downward support rays (`down`) accept triangles whose upward-oriented face normal has
+//!   `ny > 1e-8`, with barycentric tolerance `1e-7` to prevent cracks along shared internal seams.
+use kit.math.linalg as v
+use kit.physics.world as w
+use std.math
+use std.mem
+use std.vec
+
+type TriNode = {
+    lo: v.Vec3 = v.Vec3 {},
+    hi: v.Vec3 = v.Vec3 {},
+    left: i32 = -1,
+    right: i32 = -1,
+    start: i32 = 0,
+    count: i32 = 0,
+}
+
+type Tri = {
+    a: v.Vec3,
+    b: v.Vec3,
+    c: v.Vec3,
+    normal: v.Vec3,
+    lo: v.Vec3,
+    hi: v.Vec3,
+}
+
+up type TriMesh = {
+    vertices: vec.Vec[v.Vec3],
+    indices: vec.Vec[u32],
+    tris: vec.Vec[Tri],
+    tri_order: vec.Vec[i64],
+    nodes: vec.Vec[TriNode],
+    layer: u32 = 1,
+    degenerate_skipped: i64 = 0,
+    /// Opt-in internal-edge ghost-collision mitigation (inspired by Jolt `mEnhancedInternalEdgeRemoval`):
+    /// clamps tilted edge normals on walkable floor triangles back to the triangle face normal.
+    smooth_internal_edges: bool = false,
+}
+
+up fn TriMesh.new(alloc: mem.Allocator) -> TriMesh {
+    var m = TriMesh {
+        vertices: vec.Vec.new[v.Vec3](alloc),
+        indices: vec.Vec.new[u32](alloc),
+        tris: vec.Vec.new[Tri](alloc),
+        tri_order: vec.Vec.new[i64](alloc),
+        nodes: vec.Vec.new[TriNode](alloc),
+    }
+    return m
+}
+
+up fn TriMesh.free(m: *TriMesh) {
+    m.vertices.free()
+    m.indices.free()
+    m.tris.free()
+    m.tri_order.free()
+    m.nodes.free()
+}
+
+up fn TriMesh.add_triangle(m: *TriMesh, a: v.Vec3, b: v.Vec3, c: v.Vec3) {
+    let base = m.vertices.len as u32
+    m.vertices.push(a)
+    m.vertices.push(b)
+    m.vertices.push(c)
+    m.indices.push(base)
+    m.indices.push(base + 1)
+    m.indices.push(base + 2)
+}
+
+/// Appends indexed vertices & triangles transformed by translation `offset`, Y-rotation `yaw_rad`, and `scale`.
+up fn TriMesh.add_indexed_transformed(
+    m: *TriMesh,
+    verts: []v.Vec3,
+    idx: []u32,
+    offset: v.Vec3,
+    yaw_rad: f64,
+    scale: v.Vec3,
+) -> bool {
+    if (idx.len % 3) != 0 { return false }
+    let base = m.vertices.len as u32
+    let cy = math.cos(yaw_rad)
+    let sy = math.sin(yaw_rad)
+    loop i in 0..verts.len {
+        let p = verts[i]
+        let sx = p.x * scale.x
+        let sy_v = p.y * scale.y
+        let sz = p.z * scale.z
+        let rx = sx * cy + sz * sy + offset.x
+        let rz = -sx * sy + sz * cy + offset.z
+        m.vertices.push(v.vec3(rx, sy_v + offset.y, rz))
+    }
+    loop i in 0..idx.len {
+        if (idx[i] as i64) >= verts.len { return false }
+        m.indices.push(base + idx[i])
+    }
+    return true
+}
+
+fn aabb_overlap(alo: v.Vec3, ahi: v.Vec3, blo: v.Vec3, bhi: v.Vec3) -> bool {
+    return alo.x <= bhi.x && ahi.x >= blo.x &&
+           alo.y <= bhi.y && ahi.y >= blo.y &&
+           alo.z <= bhi.z && ahi.z >= blo.z
+}
+
+fn axis_val(p: v.Vec3, axis: i64) -> f64 {
+    if axis == 0 { return p.x }
+    if axis == 1 { return p.y }
+    return p.z
+}
+
+// BVH depth bound. A split may leave at most 3/4 of its triangles on one side (anything more
+// lopsided falls back to an exact median split), so depth grows as log base 4/3 of the
+// triangle count: about 43 levels for a million triangles. The hard cap turns anything deeper
+// into a leaf, so a query's on-stack traversal (pop one node, push at most two) never needs
+// more than MAX_TRI_DEPTH + 2 entries.
+let MAX_TRI_DEPTH: i64 = 56
+let QUERY_STACK: i64 = 64
+
+fn centroid_axis(m: *TriMesh, k: i64, axis: i64) -> f64 {
+    let t = &m.tris.ptr[m.tri_order.ptr[k]]
+    return axis_val(t.lo.add(t.hi).scale(0.5), axis)
+}
+
+// Reorders tri_order[lo..=hi] so the element at `kth` is the one a full sort by centroid on
+// `axis` would put there, with no larger centroid before it and no smaller one after it.
+fn select_by_axis(m: *TriMesh, lo_in: i64, hi_in: i64, kth: i64, axis: i64) {
+    var lo = lo_in
+    var hi = hi_in
+    loop lo < hi {
+        let pivot = centroid_axis(m, lo + (hi - lo) / 2, axis)
+        var i = lo
+        var j = hi
+        loop i <= j {
+            loop centroid_axis(m, i, axis) < pivot { i += 1 }
+            loop centroid_axis(m, j, axis) > pivot { j -= 1 }
+            if i <= j {
+                let tmp = m.tri_order.ptr[i]
+                m.tri_order.ptr[i] = m.tri_order.ptr[j]
+                m.tri_order.ptr[j] = tmp
+                i += 1
+                j -= 1
+            }
+        }
+        if kth <= j { hi = j } else if kth >= i { lo = i } else { return }
+    }
+}
+
+fn build_tri_node(m: *TriMesh, start: i64, count: i64, depth: i64) -> i32 {
+    let idx = m.nodes.len as i32
+    var lo = v.vec3(1e30, 1e30, 1e30)
+    var hi = v.vec3(-1e30, -1e30, -1e30)
+    var clo = v.vec3(1e30, 1e30, 1e30)
+    var chi = v.vec3(-1e30, -1e30, -1e30)
+    loop k in 0..count {
+        let t = &m.tris.ptr[m.tri_order.ptr[start + k]]
+        if t.lo.x < lo.x { lo.x = t.lo.x }
+        if t.lo.y < lo.y { lo.y = t.lo.y }
+        if t.lo.z < lo.z { lo.z = t.lo.z }
+        if t.hi.x > hi.x { hi.x = t.hi.x }
+        if t.hi.y > hi.y { hi.y = t.hi.y }
+        if t.hi.z > hi.z { hi.z = t.hi.z }
+        let c = t.lo.add(t.hi).scale(0.5)
+        if c.x < clo.x { clo.x = c.x }
+        if c.y < clo.y { clo.y = c.y }
+        if c.z < clo.z { clo.z = c.z }
+        if c.x > chi.x { chi.x = c.x }
+        if c.y > chi.y { chi.y = c.y }
+        if c.z > chi.z { chi.z = c.z }
+    }
+    m.nodes.push(TriNode { lo: lo, hi: hi, left: -1, right: -1, start: start as i32, count: count as i32 })
+    if count <= 4 || depth >= MAX_TRI_DEPTH { return idx }
+
+    let ext = chi.sub(clo)
+    var axis: i64 = 0
+    if ext.y > ext.x && ext.y >= ext.z { axis = 1 } else if ext.z > ext.x && ext.z > ext.y { axis = 2 }
+    if axis_val(ext, axis) < 1e-6 { return idx }
+    let mid_val = 0.5 * (axis_val(clo, axis) + axis_val(chi, axis))
+
+    var l = start
+    var r = start + count - 1
+    loop l <= r {
+        let t = &m.tris.ptr[m.tri_order.ptr[l]]
+        let cv = axis_val(t.lo.add(t.hi).scale(0.5), axis)
+        if cv < mid_val {
+            l += 1
+        } else {
+            let tmp = m.tri_order.ptr[l]
+            m.tri_order.ptr[l] = m.tri_order.ptr[r]
+            m.tri_order.ptr[r] = tmp
+            r -= 1
+        }
+    }
+    var left_cnt = l - start
+    if left_cnt < count / 4 || left_cnt > count - count / 4 {
+        // Lopsided spatial split: split at the centroid median instead, so depth stays bounded
+        left_cnt = count / 2
+        select_by_axis(m, start, start + count - 1, start + left_cnt, axis)
+    }
+    let right_cnt = count - left_cnt
+    let left_idx = build_tri_node(m, start, left_cnt, depth + 1)
+    let right_idx = build_tri_node(m, start + left_cnt, right_cnt, depth + 1)
+    let node = &m.nodes.ptr[idx as i64]
+    node.left = left_idx
+    node.right = right_idx
+    node.count = 0
+    return idx
+}
+
+/// Validates indices, skips degenerate triangles, and builds the triangle BVH.
+up fn TriMesh.build(m: *TriMesh) -> bool {
+    if (m.indices.len % 3) != 0 { return false }
+    m.tris.len = 0
+    m.tri_order.len = 0
+    m.nodes.len = 0
+    m.degenerate_skipped = 0
+
+    let vc = m.vertices.len
+    let tcount = m.indices.len / 3
+    loop i in 0..tcount {
+        let ia = m.indices.ptr[3 * i] as i64
+        let ib = m.indices.ptr[3 * i + 1] as i64
+        let ic = m.indices.ptr[3 * i + 2] as i64
+        if ia < 0 || ia >= vc || ib < 0 || ib >= vc || ic < 0 || ic >= vc { return false }
+        let a = m.vertices.ptr[ia]
+        let b = m.vertices.ptr[ib]
+        let c = m.vertices.ptr[ic]
+        let cr = b.sub(a).cross(c.sub(a))
+        let cl = cr.length()
+        if cl <= 1e-10 {
+            m.degenerate_skipped += 1
+            continue
+        }
+        let lo = v.vec3(
+            math.min_f64(a.x, math.min_f64(b.x, c.x)),
+            math.min_f64(a.y, math.min_f64(b.y, c.y)),
+            math.min_f64(a.z, math.min_f64(b.z, c.z)),
+        )
+        let hi = v.vec3(
+            math.max_f64(a.x, math.max_f64(b.x, c.x)),
+            math.max_f64(a.y, math.max_f64(b.y, c.y)),
+            math.max_f64(a.z, math.max_f64(b.z, c.z)),
+        )
+        let tid = m.tris.len
+        m.tris.push(Tri { a: a, b: b, c: c, normal: cr.scale(1.0 / cl), lo: lo, hi: hi })
+        m.tri_order.push(tid)
+    }
+    if m.tris.len > 0 {
+        _ = build_tri_node(m, 0, m.tris.len, 1)
+    }
+    return true
+}
+
+/// Exact closest point on triangle (a, b, c) to point p (Ericson RTCD §5.1.5).
+up fn closest_point_on_triangle(p: v.Vec3, a: v.Vec3, b: v.Vec3, c: v.Vec3) -> v.Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v_w = d1 / (d1 - d3)
+        return a.add(ab.scale(v_w))
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w_w = d2 / (d2 - d6)
+        return a.add(ac.scale(w_w))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w_w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b.add(c.sub(b).scale(w_w))
+    }
+
+    let denom = 1.0 / (va + vb + vc)
+    let v_w = vb * denom
+    let w_w = vc * denom
+    return a.add(ab.scale(v_w)).add(ac.scale(w_w))
+}
+
+/// Closest points `(seg_pt, tri_pt)` between a 3D segment `(p0, p1)` and triangle `(a, b, c)`.
+up fn segment_triangle_closest(p0: v.Vec3, p1: v.Vec3, a: v.Vec3, b: v.Vec3, c: v.Vec3) -> (v.Vec3, v.Vec3) {
+    let seg = p1.sub(p0)
+    // Convex ternary search on t in [0, 1] for distance^2(seg(t), tri)
+    var lo = 0.0
+    var hi = 1.0
+    if seg.dot(seg) > 1e-12 {
+        loop _ in 0..24 {
+            let m1 = lo + (hi - lo) * (1.0 / 3.0)
+            let m2 = hi - (hi - lo) * (1.0 / 3.0)
+            let s1 = p0.add(seg.scale(m1))
+            let s2 = p0.add(seg.scale(m2))
+            let q1 = closest_point_on_triangle(s1, a, b, c)
+            let q2 = closest_point_on_triangle(s2, a, b, c)
+            let d1 = s1.sub(q1)
+            let d2 = s2.sub(q2)
+            if d1.dot(d1) <= d2.dot(d2) { hi = m2 } else { lo = m1 }
+        }
+    }
+    var best_s = p0.add(seg.scale(0.5 * (lo + hi)))
+    var best_q = closest_point_on_triangle(best_s, a, b, c)
+    var best_d2 = best_s.sub(best_q).dot(best_s.sub(best_q))
+    // Check endpoints explicitly
+    let q0 = closest_point_on_triangle(p0, a, b, c)
+    let d0 = p0.sub(q0).dot(p0.sub(q0))
+    if d0 < best_d2 { best_d2 = d0; best_s = p0; best_q = q0 }
+    let q1 = closest_point_on_triangle(p1, a, b, c)
+    let d1 = p1.sub(q1).dot(p1.sub(q1))
+    if d1 < best_d2 { best_s = p1; best_q = q1 }
+    return (best_s, best_q)
+}
+
+fn capsule_tri_distance(t: *Tri, c: w.Capsule, center: v.Vec3) -> w.Contact {
+    let p0 = v.vec3(center.x, center.y - c.half, center.z)
+    let p1 = v.vec3(center.x, center.y + c.half, center.z)
+    let (sp, tp) = segment_triangle_closest(p0, p1, t.a, t.b, t.c)
+    let d = sp.sub(tp)
+    let len = d.length()
+    if len > 1e-12 {
+        return w.Contact { gap: len - c.radius, normal: d.scale(1.0 / len) }
+    }
+    // Segment intersects triangle plane: use face normal oriented toward center
+    let side = center.sub(t.a).dot(t.normal)
+    let n = if side >= 0.0 { t.normal } else { t.normal.scale(-1.0) }
+    return w.Contact { gap: -c.radius, normal: n }
+}
+
+fn cast_tri(t: *Tri, idx: i64, c: w.Capsule, center: v.Vec3, delta: v.Vec3, t_limit: f64, smooth_edges: bool) -> ?w.Hit {
+    var frac = 0.0
+    loop _ in 0..24 {
+        let pos = center.add(delta.scale(frac))
+        let contact = capsule_tri_distance(t, c, pos)
+        var cn = contact.normal
+        if smooth_edges {
+            let fn_dir = if t.normal.dot(cn) >= 0.0 { t.normal } else { t.normal.scale(-1.0) }
+            if fn_dir.y >= 0.7071 && cn.dot(fn_dir) < 0.98 {
+                let p_bot = pos.sub(v.vec3(0.0, c.half + c.radius, 0.0))
+                if p_bot.sub(t.a).dot(fn_dir) >= -0.05 {
+                    cn = fn_dir
+                }
+            }
+        }
+        let closing = -delta.dot(cn)
+        if contact.gap <= 1e-7 {
+            if contact.gap < -1e-7 || closing > 1e-10 {
+                return w.Hit {
+                    index: idx,
+                    fraction: frac,
+                    normal: cn,
+                    depth: math.max_f64(0.0, -contact.gap),
+                }
+            }
+            return null
+        }
+        if closing <= 1e-10 { return null }
+        frac += contact.gap / closing
+        if frac > t_limit { return null }
+    }
+    return null
+}
+
+fn down_tri(t: *Tri, idx: i64, origin: v.Vec3, reach: f64, nearest: f64) -> ?w.Hit {
+    var n = t.normal
+    if n.y < 0.0 { n = n.scale(-1.0) }
+    if n.y <= 1e-8 { return null }
+    let h = origin.sub(t.a).dot(n) / n.y
+    if h < 0.0 || h > nearest * reach { return null }
+    // Barycentric test in XZ projection (with 1e-7 seam tolerance)
+    let hit_p = v.vec3(origin.x, origin.y - h, origin.z)
+    let v0 = t.c.sub(t.a)
+    let v1 = t.b.sub(t.a)
+    let v2 = hit_p.sub(t.a)
+    let d00 = v0.dot(v0)
+    let d01 = v0.dot(v1)
+    let d02 = v0.dot(v2)
+    let d11 = v1.dot(v1)
+    let d12 = v1.dot(v2)
+    let denom = d00 * d11 - d01 * d01
+    if math.abs_f64(denom) < 1e-16 { return null }
+    let inv = 1.0 / denom
+    let u = (d11 * d02 - d01 * d12) * inv
+    let w_b = (d00 * d12 - d01 * d02) * inv
+    if u >= -1e-7 && w_b >= -1e-7 && (u + w_b) <= 1.0 + 1e-7 {
+        return w.Hit { index: idx, fraction: h / reach, normal: n }
+    }
+    return null
+}
+
+/// Exhaustive linear capsule cast oracle against all triangles.
+up fn TriMesh.cast_linear(m: *TriMesh, c: w.Capsule, center: v.Vec3, delta: v.Vec3, mask: u32) -> ?w.Hit {
+    if (m.layer & mask) == 0 { return null }
+    var best: ?w.Hit = null
+    var first = 1.0
+    var deepest = 0.0
+    loop i in 0..m.tris.len {
+        let hit = cast_tri(&m.tris.ptr[i], i, c, center, delta, first, m.smooth_internal_edges)
+        if hit != null && (best == null || hit.fraction < first || (hit.fraction == first && hit.depth > deepest)) {
+            best = hit
+            first = hit.fraction
+            deepest = hit.depth
+        }
+    }
+    return best
+}
+
+/// BVH-accelerated continuous capsule cast against faces, edges, and vertices.
+up fn TriMesh.cast(m: *TriMesh, c: w.Capsule, center: v.Vec3, delta: v.Vec3, mask: u32) -> ?w.Hit {
+    if (m.layer & mask) == 0 || m.nodes.len == 0 { return null }
+    let pad = 1e-4
+    let rx = c.radius + pad
+    let ry = c.half + c.radius + pad
+    let p1 = center.add(delta)
+    let qlo = v.vec3(math.min_f64(center.x, p1.x) - rx, math.min_f64(center.y, p1.y) - ry, math.min_f64(center.z, p1.z) - rx)
+    let qhi = v.vec3(math.max_f64(center.x, p1.x) + rx, math.max_f64(center.y, p1.y) + ry, math.max_f64(center.z, p1.z) + rx)
+
+    var best: ?w.Hit = null
+    var first = 1.0
+    var deepest = 0.0
+    var best_id: i64 = -1
+
+    var stack = [0 as i32; 64]
+    var sp: i64 = 1
+    loop sp > 0 {
+        sp -= 1
+        let n = &m.nodes.ptr[stack[sp] as i64]
+        if !aabb_overlap(qlo, qhi, n.lo, n.hi) { continue }
+        if n.count > 0 {
+            let st = n.start as i64
+            loop k in 0..(n.count as i64) {
+                let tid = m.tri_order.ptr[st + k]
+                let t = &m.tris.ptr[tid]
+                if !aabb_overlap(qlo, qhi, t.lo, t.hi) { continue }
+                let hit = cast_tri(t, tid, c, center, delta, first, m.smooth_internal_edges)
+                if hit != null {
+                    let better = best == null || hit.fraction < first ||
+                                 (hit.fraction == first && (hit.depth > deepest || (hit.depth == deepest && tid < best_id)))
+                    if better {
+                        best = hit
+                        first = hit.fraction
+                        deepest = hit.depth
+                        best_id = tid
+                    }
+                }
+            }
+        } else {
+            if sp + 2 > QUERY_STACK { panic("kit.physics.mesh: BVH deeper than its build bound") }
+            if n.left >= 0 { stack[sp] = n.left; sp += 1 }
+            if n.right >= 0 { stack[sp] = n.right; sp += 1 }
+        }
+    }
+    return best
+}
+
+/// Exhaustive downward support ray oracle against all triangles.
+up fn TriMesh.down_linear(m: *TriMesh, origin: v.Vec3, reach: f64, mask: u32) -> ?w.Hit {
+    if (m.layer & mask) == 0 || reach <= 0.0 { return null }
+    var best: ?w.Hit = null
+    var nearest = 1.0
+    loop i in 0..m.tris.len {
+        let hit = down_tri(&m.tris.ptr[i], i, origin, reach, nearest)
+        if hit != null && (best == null || hit.fraction < nearest) {
+            best = hit
+            nearest = hit.fraction
+        }
+    }
+    return best
+}
+
+/// BVH-accelerated downward support ray against static triangle mesh.
+up fn TriMesh.down(m: *TriMesh, origin: v.Vec3, reach: f64, mask: u32) -> ?w.Hit {
+    if (m.layer & mask) == 0 || reach <= 0.0 || m.nodes.len == 0 { return null }
+    let pad = 1e-4
+    let qlo = v.vec3(origin.x - pad, origin.y - reach - pad, origin.z - pad)
+    let qhi = v.vec3(origin.x + pad, origin.y + pad, origin.z + pad)
+
+    var best: ?w.Hit = null
+    var nearest = 1.0
+    var best_id: i64 = -1
+
+    var stack = [0 as i32; 64]
+    var sp: i64 = 1
+    loop sp > 0 {
+        sp -= 1
+        let n = &m.nodes.ptr[stack[sp] as i64]
+        if !aabb_overlap(qlo, qhi, n.lo, n.hi) { continue }
+        if n.count > 0 {
+            let st = n.start as i64
+            loop k in 0..(n.count as i64) {
+                let tid = m.tri_order.ptr[st + k]
+                let t = &m.tris.ptr[tid]
+                if !aabb_overlap(qlo, qhi, t.lo, t.hi) { continue }
+                let hit = down_tri(t, tid, origin, reach, nearest)
+                if hit != null && (best == null || hit.fraction < nearest || (hit.fraction == nearest && tid < best_id)) {
+                    best = hit
+                    nearest = hit.fraction
+                    best_id = tid
+                }
+            }
+        } else {
+            if sp + 2 > QUERY_STACK { panic("kit.physics.mesh: BVH deeper than its build bound") }
+            if n.left >= 0 { stack[sp] = n.left; sp += 1 }
+            if n.right >= 0 { stack[sp] = n.right; sp += 1 }
+        }
+    }
+    return best
+}
+
+/// Exact ray-AABB slab test handling parallel axes (`|dir| <= 1e-12`) and zero-thickness triangles explicitly.
+fn ray_aabb_hit(origin: v.Vec3, dir: v.Vec3, lo: v.Vec3, hi: v.Vec3, max_t: f64) -> bool {
+    var tmin = 0.0
+    var tmax = max_t
+    if math.abs_f64(dir.x) <= 1e-12 {
+        if origin.x < lo.x || origin.x > hi.x { return false }
+    } else {
+        let inv = 1.0 / dir.x
+        let t1 = (lo.x - origin.x) * inv
+        let t2 = (hi.x - origin.x) * inv
+        tmin = math.max_f64(tmin, math.min_f64(t1, t2))
+        tmax = math.min_f64(tmax, math.max_f64(t1, t2))
+        if tmax < tmin { return false }
+    }
+    if math.abs_f64(dir.y) <= 1e-12 {
+        if origin.y < lo.y || origin.y > hi.y { return false }
+    } else {
+        let inv = 1.0 / dir.y
+        let t1 = (lo.y - origin.y) * inv
+        let t2 = (hi.y - origin.y) * inv
+        tmin = math.max_f64(tmin, math.min_f64(t1, t2))
+        tmax = math.min_f64(tmax, math.max_f64(t1, t2))
+        if tmax < tmin { return false }
+    }
+    if math.abs_f64(dir.z) <= 1e-12 {
+        if origin.z < lo.z || origin.z > hi.z { return false }
+    } else {
+        let inv = 1.0 / dir.z
+        let t1 = (lo.z - origin.z) * inv
+        let t2 = (hi.z - origin.z) * inv
+        tmin = math.max_f64(tmin, math.min_f64(t1, t2))
+        tmax = math.min_f64(tmax, math.max_f64(t1, t2))
+        if tmax < tmin { return false }
+    }
+    return tmax >= 0.0 && tmin <= max_t
+}
+
+/// Double-sided Moller-Trumbore ray-triangle test with seam tolerance `1e-7`.
+fn ray_tri(t: *Tri, tid: i64, origin: v.Vec3, dir: v.Vec3, max_dist: f64, best_t: f64) -> ?w.Hit {
+    let e1 = t.b.sub(t.a)
+    let e2 = t.c.sub(t.a)
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    if math.abs_f64(det) <= 1e-12 { return null }
+    let inv_det = 1.0 / det
+    let tvec = origin.sub(t.a)
+    let u = tvec.dot(pvec) * inv_det
+    if u < -1e-7 || u > 1.0 + 1e-7 { return null }
+    let qvec = tvec.cross(e1)
+    let v_b = dir.dot(qvec) * inv_det
+    if v_b < -1e-7 || u + v_b > 1.0 + 1e-7 { return null }
+    let dist = e2.dot(qvec) * inv_det
+    if dist < 0.0 || dist > best_t { return null }
+    // Orient normal to face the incoming ray
+    let n = if dir.dot(t.normal) > 0.0 { t.normal.scale(-1.0) } else { t.normal }
+    return w.Hit { index: tid, fraction: dist / max_dist, normal: n, depth: 0.0 }
+}
+
+/// Exhaustive linear raycast oracle against all triangles.
+up fn TriMesh.raycast_linear(m: *TriMesh, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, mask: u32) -> ?w.Hit {
+    if (m.layer & mask) == 0 || max_dist <= 0.0 { return null }
+    let dlen = dir_in.length()
+    if dlen <= 1e-12 { return null }
+    let dir = dir_in.scale(1.0 / dlen)
+    var best: ?w.Hit = null
+    var best_t = max_dist
+    loop i in 0..m.tris.len {
+        let hit = ray_tri(&m.tris.ptr[i], i, origin, dir, max_dist, best_t)
+        if hit != null {
+            let ht = hit.fraction * max_dist
+            if best == null || ht < best_t {
+                best = hit
+                best_t = ht
+            }
+        }
+    }
+    return best
+}
+
+/// BVH-accelerated double-sided Moller-Trumbore raycast against `m`.
+up fn TriMesh.raycast(m: *TriMesh, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, mask: u32) -> ?w.Hit {
+    if (m.layer & mask) == 0 || m.nodes.len == 0 || max_dist <= 0.0 { return null }
+    let dlen = dir_in.length()
+    if dlen <= 1e-12 { return null }
+    let dir = dir_in.scale(1.0 / dlen)
+
+    var best: ?w.Hit = null
+    var best_t = max_dist
+    var best_id: i64 = -1
+    var stack = [0 as i32; 64]
+    var sp: i64 = 1
+    loop sp > 0 {
+        sp -= 1
+        let n = &m.nodes.ptr[stack[sp] as i64]
+        if !ray_aabb_hit(origin, dir, n.lo, n.hi, best_t) { continue }
+        if n.count > 0 {
+            let st = n.start as i64
+            loop k in 0..(n.count as i64) {
+                let tid = m.tri_order.ptr[st + k]
+                let t = &m.tris.ptr[tid]
+                if !ray_aabb_hit(origin, dir, t.lo, t.hi, best_t) { continue }
+                let hit = ray_tri(t, tid, origin, dir, max_dist, best_t)
+                if hit != null {
+                    let ht = hit.fraction * max_dist
+                    if best == null || ht < best_t || (ht == best_t && tid < best_id) {
+                        best = hit
+                        best_t = ht
+                        best_id = tid
+                    }
+                }
+            }
+        } else {
+            if sp + 2 > QUERY_STACK { panic("kit.physics.mesh: BVH deeper than its build bound") }
+            if n.left >= 0 { stack[sp] = n.left; sp += 1 }
+            if n.right >= 0 { stack[sp] = n.right; sp += 1 }
+        }
+    }
+    return best
+}
+
+/// Sweeps and slides a capsule against the static triangle mesh with 2-plane crease projection.
+up fn TriMesh.slide(m: *TriMesh, c: w.Capsule, start: v.Vec3, velocity: v.Vec3, dt: f64, mask: u32) -> w.Motion {
+    var mo = w.Motion { center: start, velocity: velocity }
+    var left = dt
+    var planes = [v.Vec3 {}; 4]
+    var plane_count: i32 = 0
+    loop _ in 0..10 {
+        let delta = mo.velocity.scale(left)
+        let hit = m.cast(c, mo.center, delta, mask)
+        if hit == null {
+            mo.center = mo.center.add(delta)
+            return mo
+        }
+        let n = hit.normal
+        if n.y < -0.5 { mo.ceiling = true } else if n.y < 0.5 { mo.wall = true }
+        mo.hit_index = hit.index
+        mo.hit_normal = n
+        mo.center = mo.center.add(delta.scale(hit.fraction)).add(n.scale(hit.depth + 1e-5))
+        if hit.fraction > 1e-4 { plane_count = 0 }
+        mo.velocity = w.clip_velocity_planes(mo.velocity, &planes, &plane_count, n)
+        left *= 1.0 - hit.fraction
+        if left <= 1e-10 { return mo }
+    }
+    mo.blocked = true
+    return mo
+}

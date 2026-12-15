@@ -1,0 +1,108 @@
+//! Windows Unicode clipboard text. `read` gives the text in memory from the `Text`'s
+//! allocator; `free` it after use.
+use std.mem
+use std.windows.Win32.System.DataExchange as exchange
+use std.windows.Win32.System.Memory as global
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Globalization as unicode
+
+let UNICODE_TEXT: u32 = 13
+/// Clipboard text, UTF-8, in memory from `alloc`.
+up type Text = { value: str = "", alloc: mem.Allocator }
+
+/// No text yet; what `read` gives will come from `alloc`.
+up fn Text.new(alloc: mem.Allocator) -> Text {
+    return Text { alloc: alloc }
+}
+
+up fn Text.free(self: *Text) {
+    if self.value.len > 0 { self.alloc.free(self.value.ptr, self.value.len as u64, 8) }
+    self.value = ""
+}
+
+// CF_UNICODETEXT uses NUL-terminated UTF-16 in a movable global block.
+up fn encode_block(text: str) -> ?*u8 {
+    if text.len > 2147483646 { return null }
+    var extra: i64 = 0
+    loop i in 0..text.len {
+        if text[i] == 0 { return null }
+        if text[i] == 10 && (i == 0 || text[i - 1] != 13) { extra += 1 }
+        if text[i] == 13 && (i + 1 == text.len || text[i + 1] != 10) { extra += 1 }
+    }
+    let block = global.GlobalAlloc(global.GMEM_MOVEABLE, (text.len + extra + 1) as u64 * 2)
+    if block == null { return null }
+    let buf = global.GlobalLock(block) as ?*u16
+    if buf == null { fnd.GlobalFree(block)
+        return null }
+    var n: i32 = 0
+    if text.len > 0 { n = unicode.MultiByteToWideChar(unicode.CP_UTF8, unicode.MB_ERR_INVALID_CHARS,
+        text.ptr, text.len as i32, buf, text.len as i32) }
+    var src = n as i64
+    var dst = src + extra
+    buf[dst] = 0
+    loop extra > 0 && src > 0 {
+        src -= 1
+        let ch = buf[src]
+        dst -= 1
+        buf[dst] = ch
+        if ch == 10 && (src == 0 || buf[src - 1] != 13) {
+            dst -= 1
+            buf[dst] = 13
+        } else if ch == 13 && (dst + 1 == n as i64 + extra || buf[dst + 1] != 10) {
+            buf[dst] = 10
+            dst -= 1
+            buf[dst] = 13
+        }
+    }
+    global.GlobalUnlock(block)
+    if n == 0 && text.len > 0 { fnd.GlobalFree(block)
+        return null }
+    return block
+}
+
+up fn write(hwnd: ?*u8, text: str) -> bool {
+    if hwnd == null { return false }
+    let block = encode_block(text)
+    if block == null { return false }
+    if exchange.OpenClipboard(hwnd) == 0 { fnd.GlobalFree(block)
+        return false }
+    defer exchange.CloseClipboard()
+    if exchange.EmptyClipboard() == 0 || exchange.SetClipboardData(UNICODE_TEXT, block) == null {
+        fnd.GlobalFree(block)
+        return false
+    }
+    return true
+}
+
+/// Decode a borrowed CF_UNICODETEXT block without taking ownership of it.
+up fn decode_block(block: ?*u8, out: *Text) -> bool {
+    if block == null { return false }
+    let capacity = global.GlobalSize(block) / 2
+    let buf = global.GlobalLock(block) as ?*u16
+    if buf == null { return false }
+    defer global.GlobalUnlock(block)
+    var units: i64 = 0
+    loop units as u64 < capacity && units < 2147483647 && buf[units] != 0 { units += 1 }
+    if units as u64 >= capacity || units == 2147483647 { return false }
+    var next: str = ""
+    if units > 0 {
+        let n = unicode.WideCharToMultiByte(unicode.CP_UTF8, unicode.WC_ERR_INVALID_CHARS,
+            buf, units as i32, null, 0, null, null)
+        if n <= 0 { return false }
+        let bytes = mem.alloc_bytes(out.alloc, n as i64)
+        if unicode.WideCharToMultiByte(unicode.CP_UTF8, unicode.WC_ERR_INVALID_CHARS, buf, units as i32, bytes, n, null, null) != n {
+            out.alloc.free(bytes, n as u64, 8)
+            return false
+        }
+        next = bytes[0..n as i64]
+    }
+    out.free()
+    out.value = next
+    return true
+}
+
+up fn read(hwnd: ?*u8, out: *Text) -> bool {
+    if exchange.OpenClipboard(hwnd) == 0 { return false }
+    defer exchange.CloseClipboard()
+    return decode_block(exchange.GetClipboardData(UNICODE_TEXT), out)
+}

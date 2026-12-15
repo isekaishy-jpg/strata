@@ -1,0 +1,662 @@
+// examples/self_opt_compiler.str — Self-Hosting Milestone XXII:
+// Stage-2 Optimizing PE32+ Compiler written 100% in Strata!
+//   - Parses functions & arithmetic expressions into an Arena-backed AST
+//   - Runs a pure-Strata AST optimization pass:
+//       1. Constant folding (`a + b`, `a - b`, `a * b`)
+//       2. Algebraic identity simplification (`x + 0`, `x - 0`, `x * 1`, `x * 0`)
+//       3. Power-of-two strength reduction (`x * 2^k => x << k` via x86_64 `shl rax, imm8`)
+//   - Compiles the same program both unoptimized and optimized, verifies smaller `.text`,
+//     links into a 1,536-byte Windows PE32+ `.exe`, and runs it live via `std.proc.run`!
+
+use std.bin
+use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.map
+use std.mem
+use std.path
+use std.proc
+use std.str as sutil
+use std.vec
+
+// ---------------------------------------------------------------------------
+// 1. Lexer
+// ---------------------------------------------------------------------------
+
+type Tok =
+    | Num(i64)
+    | Ident(str)
+    | KwFn
+    | KwReturn
+    | Arrow
+    | Plus
+    | Minus
+    | Star
+    | Colon
+    | LParen
+    | RParen
+    | LBrace
+    | RBrace
+    | Eof
+
+fn is_digit(c: u8) -> bool { return c >= '0' && c <= '9' }
+fn is_alpha(c: u8) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+fn lex(src: str) -> vec.Vec[Tok] {
+    var out = vec.Vec.new[Tok](&mem.heap)
+    var i: i64 = 0
+    loop i < src.len {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if is_digit(c) {
+            var v: i64 = 0
+            loop i < src.len && is_digit(src[i]) {
+                v = v * 10 + ((src[i] - '0') as i64)
+                i += 1
+            }
+            out.push(Tok.Num(v))
+            continue
+        }
+        if is_alpha(c) {
+            let start = i
+            loop i < src.len && (is_alpha(src[i]) || is_digit(src[i])) {
+                i += 1
+            }
+            let w = src[start..i]
+            if sutil.eq(w, "fn") {
+                out.push(Tok.KwFn)
+            } else if sutil.eq(w, "return") {
+                out.push(Tok.KwReturn)
+            } else {
+                out.push(Tok.Ident(w))
+            }
+            continue
+        }
+        if c == '-' && i + 1 < src.len && src[i + 1] == '>' {
+            out.push(Tok.Arrow)
+            i += 2
+            continue
+        }
+        match c {
+            '+' => out.push(Tok.Plus)
+            '-' => out.push(Tok.Minus)
+            '*' => out.push(Tok.Star)
+            ':' => out.push(Tok.Colon)
+            '(' => out.push(Tok.LParen)
+            ')' => out.push(Tok.RParen)
+            '{' => out.push(Tok.LBrace)
+            '}' => out.push(Tok.RBrace)
+            _ => {}
+        }
+        i += 1
+    }
+    out.push(Tok.Eof)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Arena-Backed AST & Recursive-Descent Parser
+// ---------------------------------------------------------------------------
+
+type Expr =
+    | ENum(i64)
+    | EVar(str)
+    | ECall(str, *Expr)
+    | EAdd(*Expr, *Expr)
+    | ESub(*Expr, *Expr)
+    | EMul(*Expr, *Expr)
+    | EShl(*Expr, i64)
+
+type FnDef = {
+    name: str,
+    param_name: str,
+    has_param: bool,
+    body: *Expr,
+}
+
+type Parser = {
+    arena: *mem.Arena,
+    toks: []Tok,
+    pos: i64,
+}
+
+fn alloc_expr(a: *mem.Arena, e: Expr) -> *Expr {
+    let raw = mem.alloc_bytes(a, sizeof(Expr))
+    let p = raw as *Expr
+    p[0] = e
+    return p
+}
+
+fn is_lparen(t: Tok) -> bool { return match t { Tok.LParen => true, _ => false } }
+fn is_rparen(t: Tok) -> bool { return match t { Tok.RParen => true, _ => false } }
+fn is_lbrace(t: Tok) -> bool { return match t { Tok.LBrace => true, _ => false } }
+fn is_rbrace(t: Tok) -> bool { return match t { Tok.RBrace => true, _ => false } }
+fn is_eof(t: Tok) -> bool { return match t { Tok.Eof => true, _ => false } }
+
+fn bin_prec(t: Tok) -> i64 {
+    return match t {
+        Tok.Plus | Tok.Minus => 1
+        Tok.Star => 2
+        _ => 0
+    }
+}
+
+fn parse_expr(p: *Parser, min_prec: i64) -> *Expr {
+    var prefix: ?*Expr = null
+    match p.toks[p.pos] {
+        Tok.Num(v) => {
+            p.pos += 1
+            prefix = alloc_expr(p.arena, Expr.ENum(v))
+        }
+        Tok.Ident(name) => {
+            p.pos += 1
+            if is_lparen(p.toks[p.pos]) {
+                p.pos += 1
+                let arg = parse_expr(p, 1)
+                if is_rparen(p.toks[p.pos]) { p.pos += 1 }
+                prefix = alloc_expr(p.arena, Expr.ECall(name, arg))
+            } else {
+                prefix = alloc_expr(p.arena, Expr.EVar(name))
+            }
+        }
+        Tok.LParen => {
+            p.pos += 1
+            prefix = parse_expr(p, 1)
+            if is_rparen(p.toks[p.pos]) { p.pos += 1 }
+        }
+        _ => {
+            prefix = alloc_expr(p.arena, Expr.ENum(0))
+        }
+    }
+    // Every prefix form above sets it.
+    if prefix == null { unreachable() }
+    var lhs: *Expr = prefix
+
+    loop {
+        let op = p.toks[p.pos]
+        let prec = bin_prec(op)
+        if prec < min_prec {
+            break
+        }
+        p.pos += 1
+        let rhs = parse_expr(p, prec + 1)
+        lhs = match op {
+            Tok.Plus => alloc_expr(p.arena, Expr.EAdd(lhs, rhs))
+            Tok.Minus => alloc_expr(p.arena, Expr.ESub(lhs, rhs))
+            _ => alloc_expr(p.arena, Expr.EMul(lhs, rhs))
+        }
+    }
+    return lhs
+}
+
+fn parse_program(arena: *mem.Arena, toks: []Tok) -> vec.Vec[FnDef] {
+    var p = Parser { arena: arena, toks: toks, pos: 0 }
+    var fns = vec.Vec.new[FnDef](&mem.heap)
+    loop !is_eof(p.toks[p.pos]) {
+        match p.toks[p.pos] {
+            Tok.KwFn => {
+                p.pos += 1
+                let fname = match p.toks[p.pos] { Tok.Ident(s) => s, _ => "" }
+                p.pos += 1
+                if is_lparen(p.toks[p.pos]) { p.pos += 1 }
+                var pname = ""
+                var has_p = false
+                if !is_rparen(p.toks[p.pos]) {
+                    pname = match p.toks[p.pos] { Tok.Ident(s) => s, _ => "" }
+                    has_p = true
+                    p.pos += 1
+                    // skip `: i64`
+                    loop !is_rparen(p.toks[p.pos]) && !is_eof(p.toks[p.pos]) { p.pos += 1 }
+                }
+                if is_rparen(p.toks[p.pos]) { p.pos += 1 }
+                // skip `-> i64 {`
+                loop !is_lbrace(p.toks[p.pos]) && !is_eof(p.toks[p.pos]) { p.pos += 1 }
+                if is_lbrace(p.toks[p.pos]) { p.pos += 1 }
+                // expect `return <expr>`
+                match p.toks[p.pos] {
+                    Tok.KwReturn => { p.pos += 1 }
+                    _ => {}
+                }
+                let body = parse_expr(&p, 1)
+                if is_rbrace(p.toks[p.pos]) { p.pos += 1 }
+                fns.push(FnDef {
+                    name: fname,
+                    param_name: pname,
+                    has_param: has_p,
+                    body: body,
+                })
+            }
+            _ => { p.pos += 1 }
+        }
+    }
+    return fns
+}
+
+// ---------------------------------------------------------------------------
+// 3. AST Optimizer: Constant Folding + Algebraic Simplification + Strength Reduction
+// ---------------------------------------------------------------------------
+
+fn pow2_shift(v: i64) -> ?i64 {
+    if v <= 1 || (v & (v - 1)) != 0 {
+        return null
+    }
+    var k: i64 = 0
+    var cur = v
+    loop cur > 1 {
+        cur >>= 1
+        k += 1
+    }
+    return k
+}
+
+fn is_const(e: *Expr) -> bool {
+    return match e[0] { Expr.ENum(_) => true, _ => false }
+}
+
+fn const_val(e: *Expr) -> i64 {
+    return match e[0] { Expr.ENum(v) => v, _ => 0 }
+}
+
+fn optimize_expr(a: *mem.Arena, e: *Expr) -> *Expr {
+    match e[0] {
+        Expr.ENum(_) => { return e }
+        Expr.EVar(_) => { return e }
+        Expr.ECall(name, arg) => { return alloc_expr(a, Expr.ECall(name, optimize_expr(a, arg))) }
+        Expr.EShl(inner, k) => {
+            let oi = optimize_expr(a, inner)
+            if is_const(oi) {
+                return alloc_expr(a, Expr.ENum(const_val(oi) << k))
+            }
+            return alloc_expr(a, Expr.EShl(oi, k))
+        }
+        Expr.EAdd(l, r) => {
+            let ol = optimize_expr(a, l)
+            let or = optimize_expr(a, r)
+            if is_const(ol) && is_const(or) {
+                return alloc_expr(a, Expr.ENum(const_val(ol) + const_val(or)))
+            }
+            if is_const(or) && const_val(or) == 0 {
+                return ol
+            }
+            if is_const(ol) && const_val(ol) == 0 {
+                return or
+            }
+            return alloc_expr(a, Expr.EAdd(ol, or))
+        }
+        Expr.ESub(l, r) => {
+            let ol = optimize_expr(a, l)
+            let or = optimize_expr(a, r)
+            if is_const(ol) && is_const(or) {
+                return alloc_expr(a, Expr.ENum(const_val(ol) - const_val(or)))
+            }
+            if is_const(or) && const_val(or) == 0 {
+                return ol
+            }
+            return alloc_expr(a, Expr.ESub(ol, or))
+        }
+        Expr.EMul(l, r) => {
+            let ol = optimize_expr(a, l)
+            let or = optimize_expr(a, r)
+            if is_const(ol) && is_const(or) {
+                return alloc_expr(a, Expr.ENum(const_val(ol) * const_val(or)))
+            }
+            if (is_const(or) && const_val(or) == 0) || (is_const(ol) && const_val(ol) == 0) {
+                return alloc_expr(a, Expr.ENum(0))
+            }
+            if is_const(or) && const_val(or) == 1 {
+                return ol
+            }
+            if is_const(ol) && const_val(ol) == 1 {
+                return or
+            }
+            if is_const(or) {
+                let shift = pow2_shift(const_val(or))
+                if shift != null && shift > 0 { return alloc_expr(a, Expr.EShl(ol, shift)) }
+            }
+            if is_const(ol) {
+                let shift = pow2_shift(const_val(ol))
+                if shift != null && shift > 0 { return alloc_expr(a, Expr.EShl(or, shift)) }
+            }
+            return alloc_expr(a, Expr.EMul(ol, or))
+        }
+    }
+    return e
+}
+
+// ---------------------------------------------------------------------------
+// 4. Native Win64 x86_64 Codegen
+// ---------------------------------------------------------------------------
+
+type Codegen = {
+    code: bin.Writer,
+    fns: map.StrMap[i64],
+}
+
+fn patch_i32_le(cg: *Codegen, off: i64, val: i64) {
+    let p = cg.code.buf.ptr
+    p[off + 0] = (val & 0xff) as u8
+    p[off + 1] = ((val >> 8) & 0xff) as u8
+    p[off + 2] = ((val >> 16) & 0xff) as u8
+    p[off + 3] = ((val >> 24) & 0xff) as u8
+}
+
+fn emit_expr(cg: *Codegen, e: *Expr) {
+    match e[0] {
+        Expr.ENum(v) => {
+            // mov rax, imm64
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0xb8)
+            cg.code.write_u64_le(v as u64)
+        }
+        Expr.EVar(_) => {
+            // mov rax, [rbp - 8]
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x8b)
+            cg.code.write_u8(0x45)
+            cg.code.write_u8(0xf8)
+        }
+        Expr.EShl(inner, k) => {
+            emit_expr(cg, inner)
+            // shl rax, imm8 (48 c1 e0 k)
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0xc1)
+            cg.code.write_u8(0xe0)
+            cg.code.write_u8(k as u8)
+        }
+        Expr.ECall(name, arg) => {
+            emit_expr(cg, arg)
+            // mov rcx, rax
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x89)
+            cg.code.write_u8(0xc1)
+            let target_found = cg.fns.get(name)
+            let target = if target_found != null { target_found } else { 0 }
+            // sub rsp, 32 ; call rel32 ; add rsp, 32
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x83)
+            cg.code.write_u8(0xec)
+            cg.code.write_u8(32)
+            cg.code.write_u8(0xe8)
+            let patch = cg.code.len()
+            cg.code.write_u32_le(0)
+            patch_i32_le(cg, patch, target - (patch + 4))
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x83)
+            cg.code.write_u8(0xc4)
+            cg.code.write_u8(32)
+        }
+        Expr.EAdd(l, r) => {
+            emit_expr(cg, l)
+            cg.code.write_u8(0x50) // push rax
+            emit_expr(cg, r)
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x89)
+            cg.code.write_u8(0xc1) // mov rcx, rax
+            cg.code.write_u8(0x58) // pop rax
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x01)
+            cg.code.write_u8(0xc8) // add rax, rcx
+        }
+        Expr.ESub(l, r) => {
+            emit_expr(cg, l)
+            cg.code.write_u8(0x50) // push rax
+            emit_expr(cg, r)
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x89)
+            cg.code.write_u8(0xc1) // mov rcx, rax
+            cg.code.write_u8(0x58) // pop rax
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x29)
+            cg.code.write_u8(0xc8) // sub rax, rcx
+        }
+        Expr.EMul(l, r) => {
+            emit_expr(cg, l)
+            cg.code.write_u8(0x50) // push rax
+            emit_expr(cg, r)
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x89)
+            cg.code.write_u8(0xc1) // mov rcx, rax
+            cg.code.write_u8(0x58) // pop rax
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x0f)
+            cg.code.write_u8(0xaf)
+            cg.code.write_u8(0xc1) // imul rax, rcx
+        }
+    }
+}
+
+fn compile_fns(arena: *mem.Arena, fns: []FnDef, do_opt: bool) -> (vec.Vec[u8], i64) {
+    var cg = Codegen {
+        code: bin.Writer.new(&mem.heap, 512),
+        fns: map.StrMap.new[i64](&mem.heap, 16),
+    }
+    defer cg.fns.free()
+
+    var main_off: i64 = 0
+    loop i in 0..fns.len {
+        let f = fns[i]
+        let off = cg.code.len()
+        cg.fns.insert(f.name, off)
+        if sutil.eq(f.name, "main") {
+            main_off = off
+        }
+        // Prologue: push rbp ; mov rbp, rsp ; sub rsp, 16
+        cg.code.write_u8(0x55)
+        cg.code.write_u8(0x48)
+        cg.code.write_u8(0x89)
+        cg.code.write_u8(0xe5)
+        cg.code.write_u8(0x48)
+        cg.code.write_u8(0x83)
+        cg.code.write_u8(0xec)
+        cg.code.write_u8(16)
+        if f.has_param {
+            // mov [rbp - 8], rcx
+            cg.code.write_u8(0x48)
+            cg.code.write_u8(0x89)
+            cg.code.write_u8(0x4d)
+            cg.code.write_u8(0xf8)
+        }
+        let body = if do_opt { optimize_expr(arena, f.body) } else { f.body }
+        emit_expr(&cg, body)
+        // Epilogue: mov rsp, rbp ; pop rbp ; ret
+        cg.code.write_u8(0x48)
+        cg.code.write_u8(0x89)
+        cg.code.write_u8(0xec)
+        cg.code.write_u8(0x5d)
+        cg.code.write_u8(0xc3)
+    }
+    return (cg.code.buf, main_off)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Minimal PE32+ Linker (imports kernel32.dll!ExitProcess)
+// ---------------------------------------------------------------------------
+
+fn build_pe64(user_code: []u8, main_off: i64) -> vec.Vec[u8] {
+    var w = bin.Writer.new(&mem.heap, 2048)
+
+    var text = bin.Writer.new(&mem.heap, 512)
+    defer text.free()
+    text.write_u8(0x48)
+    text.write_u8(0x83)
+    text.write_u8(0xec)
+    text.write_u8(40)
+    let stub_len: i64 = 18
+    text.write_u8(0xe8)
+    let call_main_rel = (stub_len + main_off) - 9
+    text.write_u32_le((call_main_rel as i32) as u32)
+    text.write_u8(0x89)
+    text.write_u8(0xc1)
+    text.write_u8(0xff)
+    text.write_u8(0x15)
+    text.write_u32_le((0x2038 - 0x1011) as u32)
+    text.write_u8(0xcc)
+    text.write_bytes(user_code)
+
+    // DOS + PE + COFF + Optional Header PE32+
+    w.write_u16_le(0x5A4D)
+    var p: i64 = 2
+    loop p < 60 { w.write_u8(0) p += 1 }
+    w.write_u32_le(64)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x0022)
+
+    w.write_u16_le(0x020B)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x0000000140000000)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u16_le(3)
+    w.write_u16_le(0x8160)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+    var dd: i64 = 0
+    loop dd < 16 {
+        if dd == 1 {
+            w.write_u32_le(0x2000)
+            w.write_u32_le(40)
+        } else if dd == 12 {
+            w.write_u32_le(0x2038)
+            w.write_u32_le(16)
+        } else {
+            w.write_u32_le(0)
+            w.write_u32_le(0)
+        }
+        dd += 1
+    }
+
+    // .text section
+    w.write_str(".text")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(text.len() as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x60000020)
+
+    // .rdata section
+    w.write_str(".rdata")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(128)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(512)
+    w.write_u32_le(1024)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x40000040)
+
+    loop w.len() < 512 { w.write_u8(0) }
+    w.write_bytes(text.bytes())
+    loop w.len() < 1024 { w.write_u8(0) }
+
+    // .rdata imports (kernel32.dll!ExitProcess)
+    w.write_u32_le(0x2028)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x2060)
+    w.write_u32_le(0x2038)
+    var z: i64 = 0
+    loop z < 20 { w.write_u8(0) z += 1 }
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+    loop w.len() < 1024 + 0x60 { w.write_u8(0) }
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    loop w.len() < 1536 { w.write_u8(0) }
+    return w.buf
+}
+
+up fn main() -> i64 {
+    let src = r#"
+fn compute(x: i64) -> i64 {
+    return x * 8 + (3 + 4) * 4 + x * 0 + (10 - 2) * 1 + 0
+}
+fn main() -> i64 {
+    return compute(7)
+}
+"#
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+
+    var toks = lex(src)
+    defer toks.free()
+    var fns = parse_program(&arena, toks.slice())
+    defer fns.free()
+
+    // Compile unoptimized vs optimized and prove dramatic code-size reduction
+    var (unopt_code, _) = compile_fns(&arena, fns.slice(), false)
+    defer unopt_code.free()
+    var (opt_code, opt_main_off) = compile_fns(&arena, fns.slice(), true)
+    defer opt_code.free()
+
+    assert(opt_code.len < unopt_code.len)
+
+    // Link optimized machine code into a native 1,536-byte PE32+ .exe and execute live
+    var exe_bytes = build_pe64(opt_code.slice(), opt_main_off)
+    defer exe_bytes.free()
+
+    let td = fs.temp_dir(&arena) catch { return 1 }
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+    sb.push_str("strata_m162_")
+    sb.push_i64(env.pid() as i64)
+    sb.push_str(".exe")
+    let out_exe = path.join(td, sb.as_str(), &arena)
+    defer fs.delete_file(out_exe)
+
+    let _ = fs.write_file(out_exe, exe_bytes.ptr[0..exe_bytes.len]) catch { return 2 }
+    let exit_code = proc.run(out_exe) catch { return 3 }
+    assert(exit_code == 92)
+
+    io.print("Stage-2 Opt Compiler: unopt=")
+    io.print_i64(unopt_code.len)
+    io.print("B, opt=")
+    io.print_i64(opt_code.len)
+    io.print("B, exit=")
+    io.println_i64(exit_code)
+    return 0
+}

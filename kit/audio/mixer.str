@@ -1,0 +1,567 @@
+//! Game-audio glue between the engine and `tween.str` / `clock.str`. NOT part of the miniaudio
+//! port. It gives you tweened volume, pitch and pan on sounds, tweened volume and pan on mixer
+//! tracks, a send to an aux track, and starting and stopping sounds on clock ticks.
+//!
+//! # The choice that decides everything: a node in the graph, not a timer
+//!
+//! miniaudio's sound has a linear fade and plain setters, nothing that moves smoothly along a
+//! curve. Driving `Sound.set_volume` from a control-thread timer would make the curve as coarse
+//! and as jittery as the timer. Instead a `TweenNode` (a custom `graph.NodeBase`, one input and
+//! one output with the engine's channel count) sits between a sound or group and where it was
+//! going. The AUDIO THREAD runs it as part of the normal pull:
+//!
+//!   * VOLUME: multiplies every frame by the next value of a `tween.Param` (`Param.step`), so a
+//!     tween is sample accurate and independent of the block size. When no tween runs it is one
+//!     constant multiply (or nothing at 1.0).
+//!   * PITCH and PAN: once per block, `Param.advance(frames)` and, if the value moved,
+//!     `Sound.set_pitch` / `set_pan` on the node's `target` (these are single-word stores the
+//!     engine reads on its next block; the sound upstream has already run for this block, so
+//!     the new value takes effect one block later). Pitch and pan are therefore stepped per
+//!     block, the volume is smooth per frame.
+//!
+//! Tween time is the frames that go through the node, that is engine time while the node is
+//! attached under the endpoint: a sound that has not started, or has a start time ahead,
+//! still counts frames (silence), and a tween keeps running while the sound is stopped.
+//! Nothing is allocated, locked or read from a file on the audio thread: the control
+//! thread calls `set_volume(value, frames, easing)` and similar, which post to the Param's
+//! wait-free mailbox (`tween.str`); creation and `uninit` allocate and free on the control
+//! thread, and `uninit` is bounded by `graph.detach_timeout_ms` (returns `Timeout`, frees
+//! nothing, may be repeated).
+//!
+//! `TweenedSound` is a sound made with a `TweenNode` in front of it. `Track` is a mixer
+//! track: a `SoundGroup` (sounds attach to `Track.group`) feeding a `TweenNode` that feeds
+//! the parent track or the endpoint. A track has no pitch (its group is made with
+//! `SOUND_FLAG_NO_PITCH`: a group's resampler would delay everything by a frame even at a
+//! ratio of 1, which a mixer track must not do); a sound's own resampler does, so a tweened
+//! sound that needs no pitch is best made with that flag too. To tween an existing sound,
+//! make a node with `tween_node_new` and
+//! `sound.as_node().attach_output_bus(0, &node.base, 0)`.
+//!
+//! A `Track` can have one SEND to an aux track (`add_send`): a post-fader tap, built from the
+//! engine's splitter node and a second `TweenNode` that holds the send level.
+//!
+//! # Clock scheduling
+//!
+//! `clock_on_process` is an `engine.ProcessProc` that advances a `clock.Clock` by the frames of
+//! each block: set `EngineConfig.on_process = clock_on_process` and `process_user_data = the
+//! clock`. `start_on_tick` / `stop_on_tick` turn a tick into an engine frame with the clock and
+//! call `set_start_time_in_pcm_frames` / `set_stop_time_in_pcm_frames`, so the engine itself
+//! starts the sound on that frame (sample accurate, no timer). The frame is worked out
+//! when you call; later speed changes are not applied to it (see `clock.str`).
+//!
+//! Offline rendering (`no_device`) and scheduled starts: set `EngineConfig.period_size_in_frames`
+//! (a device sets it from its own period) and read whole periods. Without a period the graph
+//! caches 480 frames per node, and a block larger than that makes miniaudio's input mixer
+//! skip, for that block, a sound whose start time lies more than 480 frames ahead if it is not
+//! the newest attachment of its bus (the mixer loop stops at the first slice a sound returns
+//! nothing for). With a period the graph processes in blocks that fit its caches. The engine's
+//! time also counts whole periods, so the clock (which counts the frames each read returns)
+//! only stays in step if reads are whole periods.
+//!
+//! Left out on purpose: effects chains and per-track filters (use the engine's node API
+//! with `graph_nodes.str`), a send on single sounds, removing a send, and a global master track
+//! (use `Engine.set_volume` or a root `Track`).
+//!
+//! GRAPH-REWRITE (whole module): every attach and node declaration here is hand-built wiring
+//! around `graph.str`; a language-level graph would declare `sound -> tween -> track -> parent`
+//! as edges and let the compiler own the node memory and the attach and detach ordering. The
+//! DSP in the nodes would not change.
+
+use std.mem
+use core
+use graph
+use graph_nodes
+use engine
+use resource
+use tween
+use clock
+
+// ---------------------------------------------------------------------------------
+// TweenNode
+
+/// The node: `base` is first, so `&node.base` is its address too.
+up type TweenNode = {
+    base: graph.NodeBase,
+    /// The engine's allocator, which the node came from.
+    alloc: mem.Allocator,
+    channels: i64,
+    gain: tween.Param,
+    pitch: tween.Param,
+    pan: tween.Param,
+    /// The sound or group whose pitch and pan the node drives (null: none; the Params still
+    /// run). Set once after the target exists.
+    target: ?*engine.Sound,
+    /// The last values passed to the target: it is written only when a Param has moved, so a
+    /// direct `set_pitch` or `set_pan` on the target is not overridden by an idle Param.
+    pitch_last: f32,
+    pan_last: f32,
+}
+
+// `target` of a `TweenNode` whose `target` is set: using one without is a bug.
+fn target_of(owner: *TweenNode) -> *engine.Sound {
+    let p = owner.target
+    if p == null {
+        panic("a TweenNode used without its target")
+    }
+    return p
+}
+
+fn tween_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    let n = owner as *TweenNode
+    let frames = cout.*
+    // The node is a passthrough: the input has already been read into the output buffer.
+    let buf = fout[0]
+    let ch = n.channels
+    let _ = n.gain.poll()
+    if buf == null {
+        // A seek through the node: keep the time.
+        let _ = n.gain.advance(frames)
+    } else if n.gain.is_flat() {
+        let g = n.gain.value()
+        if g != 1.0 {
+            let total = frames * ch
+            loop i in 0..total { buf[i] = buf[i] * g }
+        }
+    } else {
+        loop i in 0..frames {
+            let g = n.gain.step()
+            loop c in 0..ch { buf[i * ch + c] = buf[i * ch + c] * g }
+        }
+    }
+    // Pitch and pan: once per block.
+    let p = n.pitch.advance(frames)
+    if p != n.pitch_last {
+        n.pitch_last = p
+        if n.target != null { target_of(n).set_pitch(p) }
+    }
+    let a = n.pan.advance(frames)
+    if a != n.pan_last {
+        n.pan_last = a
+        if n.target != null { target_of(n).set_pan(a) }
+    }
+}
+
+fn free_params(n: *TweenNode) {
+    n.gain.free()
+    n.pitch.free()
+    n.pan.free()
+}
+
+// One zeroed `T` from `alloc`.
+fn zeroed[T](alloc: mem.Allocator) -> *T {
+    let p = mem.alloc_zeroed(alloc, sizeof(T) as u64, alignof(T) as u64)
+    if p == null { panic("out of memory in the mixer") }
+    return p as *T
+}
+
+/// CONTROL THREAD. A `TweenNode` of the engine's channel count, attached to input bus
+/// `dest_bus` of `dest` (null: the endpoint). The volume starts at 1, pitch at 1, pan at 0.
+up fn tween_node_new(e: ?*engine.Engine, dest: ?*graph.NodeBase, dest_bus: i64) -> *TweenNode ! core.AudioErr {
+    if e == null { return err(core.AudioErr.InvalidArgs) }
+    let n = zeroed[TweenNode](e.alloc)
+    n.alloc = e.alloc
+    n.channels = e.get_channels()
+    n.target = null
+    n.pitch_last = 1.0
+    n.pan_last = 0.0
+    n.gain = tween.Param.new(e.alloc, 1.0) catch |er| {
+        mem.free_array[TweenNode](e.alloc, n, 1)
+        return err(er)
+    }
+    n.pitch = tween.Param.new(e.alloc, 1.0) catch |er| {
+        n.gain.free()
+        mem.free_array[TweenNode](e.alloc, n, 1)
+        return err(er)
+    }
+    n.pan = tween.Param.new(e.alloc, 0.0) catch |er| {
+        n.gain.free()
+        n.pitch.free()
+        mem.free_array[TweenNode](e.alloc, n, 1)
+        return err(er)
+    }
+    // GRAPH-REWRITE: declaring the node's shape (one input, one output, same channel count,
+    // processed in place) and attaching it by hand; a language-level graph would declare it
+    // as a node type with those buses.
+    var chs: [1]i64 = [n.channels]
+    var nc = graph.NodeConfig.init()
+    nc.vtable = graph.node_vtable_init(tween_node_process, 1, 1, graph.NODE_FLAG_PASSTHROUGH)
+    nc.owner = n as *u8
+    nc.input_channels = &chs[0]
+    nc.output_channels = &chs[0]
+    graph.node_init(e.get_node_graph(), &nc, &n.base) catch |er| {
+        free_params(n)
+        mem.free_array[TweenNode](e.alloc, n, 1)
+        return err(er)
+    }
+    // Null: the endpoint.
+    var to = dest
+    if to == null { to = e.get_endpoint() }
+    n.base.attach_output_bus(0, to, dest_bus) catch |er| {
+        // Not attached to anything yet, so the audio thread cannot be in it.
+        let _ = n.base.uninit() catch |er2| { }
+        free_params(n)
+        mem.free_array[TweenNode](e.alloc, n, 1)
+        return err(er)
+    }
+    return ok(n)
+}
+
+/// CONTROL THREAD. Tween the node's volume to `value` over `frames` frames. It multiplies
+/// whatever passes through.
+up fn TweenNode.set_volume(self: *TweenNode, value: f32, frames: i64, easing: tween.Easing) -> void ! core.AudioErr {
+    if value < 0.0 { return err(core.AudioErr.InvalidArgs) }
+    return self.gain.set_target(value, frames, easing)
+}
+
+/// CONTROL THREAD. Tween the pitch of `target` (above 0). Applied once per block.
+up fn TweenNode.set_pitch(self: *TweenNode, value: f32, frames: i64, easing: tween.Easing) -> void ! core.AudioErr {
+    if !(value > 0.0) { return err(core.AudioErr.InvalidArgs) }
+    return self.pitch.set_target(value, frames, easing)
+}
+
+/// CONTROL THREAD. Tween the pan of `target` (-1 left to 1 right). Applied once per block.
+up fn TweenNode.set_pan(self: *TweenNode, value: f32, frames: i64, easing: tween.Easing) -> void ! core.AudioErr {
+    if value < -1.0 || value > 1.0 { return err(core.AudioErr.InvalidArgs) }
+    return self.pan.set_target(value, frames, easing)
+}
+
+/// CONTROL THREAD. Detach the node and free it. `Timeout`: nothing was freed; repeat.
+up fn TweenNode.uninit(self: *TweenNode) -> void ! core.AudioErr {
+    try self.base.uninit()
+    free_params(self)
+    mem.free_array[TweenNode](self.alloc, self, 1)
+    return ok()
+}
+
+// ---------------------------------------------------------------------------------
+// TweenedSound
+
+/// A sound with a `TweenNode` in front of it.
+up type TweenedSound = {
+    sound: ?*engine.Sound,
+    node: ?*TweenNode,
+}
+
+// The node of a tweened sound, made with it.
+up fn TweenedSound.sound_node(s: *TweenedSound) -> *TweenNode {
+    let n = s.node
+    if n == null {
+        panic("a TweenedSound used after uninit")
+    }
+    return n
+}
+
+// `sound` of a `TweenedSound` whose `sound` is set: using one without is a bug.
+up fn TweenedSound.sound_of(owner: *TweenedSound) -> *engine.Sound {
+    let p = owner.sound
+    if p == null {
+        panic("a TweenedSound used without its sound")
+    }
+    return p
+}
+
+/// CONTROL THREAD. Make a sound from `cfg` (a file or a data source) feeding a new
+/// `TweenNode` that feeds `dest` (null: the endpoint). The sound is not started.
+up fn TweenedSound.init(e: ?*engine.Engine, cfg: ?*engine.SoundConfig, dest: ?*graph.NodeBase, dest_bus: i64) -> TweenedSound ! core.AudioErr {
+    if e == null || cfg == null { return err(core.AudioErr.InvalidArgs) }
+    let node = try tween_node_new(e, dest, dest_bus)
+    // GRAPH-REWRITE: the sound attaches to the node through `initial_attachment`, by hand.
+    var c = cfg.*
+    c.initial_attachment = &node.base
+    c.initial_attachment_input_bus_index = 0
+    let s = engine.sound_init_ex(e, &c) catch |er| {
+        let _ = node.uninit() catch |er2| { }
+        return err(er)
+    }
+    node.target = s
+    return ok(TweenedSound { sound: s, node: node })
+}
+
+up fn TweenedSound.set_volume(self: *TweenedSound, value: f32, frames: i64, easing: tween.Easing) -> void ! core.AudioErr {
+    return self.sound_node().set_volume(value, frames, easing)
+}
+
+up fn TweenedSound.set_pitch(self: *TweenedSound, value: f32, frames: i64, easing: tween.Easing) -> void ! core.AudioErr {
+    return self.sound_node().set_pitch(value, frames, easing)
+}
+
+up fn TweenedSound.set_pan(self: *TweenedSound, value: f32, frames: i64, easing: tween.Easing) -> void ! core.AudioErr {
+    return self.sound_node().set_pan(value, frames, easing)
+}
+
+/// CONTROL THREAD. Uninitialise the node, then the sound. `Timeout`: what was done stays
+/// done; repeat the call.
+up fn TweenedSound.uninit(self: *TweenedSound) -> void ! core.AudioErr {
+    // The node first (BUG 248): while it is in the graph the audio thread may run it, and it sets
+    // its sound's pitch and pan; once it is uninitialised the audio thread cannot reach it, and
+    // the sound, detached from it, can go.
+    let node = self.node
+    if node != null {
+        try node.uninit()
+        self.node = null
+    }
+    if self.sound != null {
+        try self.sound_of().uninit()
+        self.sound = null
+    }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------------
+// Track and Send
+
+/// A send: a splitter after the track's node, one output to where the track went, the other
+/// through `level` (a `TweenNode` holding the send level, starting at 1) into the aux track.
+up type Send = {
+    split: ?*graph_nodes.SplitterNode,
+    level: ?*TweenNode,
+}
+
+// The parts of a send, made with it.
+fn send_level(s: *Send) -> *TweenNode {
+    let n = s.level
+    if n == null {
+        panic("a Send used after uninit")
+    }
+    return n
+}
+
+fn send_split(s: *Send) -> *graph_nodes.SplitterNode {
+    let n = s.split
+    if n == null {
+        panic("a Send used after uninit")
+    }
+    return n
+}
+
+// `level` of a `Send` whose `level` is set: using one without is a bug.
+fn level_of(owner: *Send) -> *TweenNode {
+    let p = owner.level
+    if p == null {
+        panic("a Send used without its level")
+    }
+    return p
+}
+
+// `split` of a `Send` whose `split` is set: using one without is a bug.
+fn split_of(owner: *Send) -> *graph_nodes.SplitterNode {
+    let p = owner.split
+    if p == null {
+        panic("a Send used without its split")
+    }
+    return p
+}
+
+/// A mixer track: sounds attach to `group`; the group feeds `node`, which tweens the track's
+/// volume per frame (and drives the group's pan per block; a track has no pitch), and `node`
+/// feeds the parent track or the endpoint.
+up type Track = {
+    /// The engine's allocator, which the track and its send came from.
+    alloc: mem.Allocator,
+    group: ?*engine.SoundGroup,
+    node: ?*TweenNode,
+    /// Where `node` feeds (never null: the endpoint for a root track), and the input bus.
+    dest: *graph.NodeBase,
+    dest_bus: i64,
+    send: ?*Send,
+}
+
+// The node of a track, made with it.
+up fn Track.node(t: *Track) -> *TweenNode {
+    let n = t.node
+    if n == null {
+        panic("a Track used after uninit")
+    }
+    return n
+}
+
+// The group of a track not yet uninitialised.
+up fn Track.group(t: *Track) -> *engine.SoundGroup {
+    let g = t.group
+    if g == null {
+        panic("a Track used after uninit")
+    }
+    return g
+}
+
+// `send` of a `Track` whose `send` is set: using one without is a bug.
+fn send_of(owner: *Track) -> *Send {
+    let p = owner.send
+    if p == null {
+        panic("a Track used without its send")
+    }
+    return p
+}
+
+/// CONTROL THREAD. A track under `parent` (null: the endpoint).
+up fn track_new(e: ?*engine.Engine, parent: ?*Track) -> *Track ! core.AudioErr {
+    if e == null { return err(core.AudioErr.InvalidArgs) }
+    let t = zeroed[Track](e.alloc)
+    t.alloc = e.alloc
+    t.dest = e.get_endpoint()
+    t.dest_bus = 0
+    t.send = null
+    if parent != null { t.dest = &parent.group().node.base }
+    t.node = tween_node_new(e, t.dest, 0) catch |er| {
+        mem.free_array[Track](e.alloc, t, 1)
+        return err(er)
+    }
+    // GRAPH-REWRITE: the group attaches to its tween node through `initial_attachment`. A track
+    // has no pitch: without `SOUND_FLAG_NO_PITCH` the group would run a resampler that delays
+    // everything by a frame even at a ratio of 1.
+    var c = e.sound_group_config_init()
+    c.flags = engine.SOUND_FLAG_NO_PITCH
+    c.initial_attachment = &t.node().base
+    c.initial_attachment_input_bus_index = 0
+    t.group = engine.sound_group_init_ex(e, &c) catch |er| {
+        let _ = t.node().uninit() catch |er2| { }
+        mem.free_array[Track](e.alloc, t, 1)
+        return err(er)
+    }
+    t.node().target = t.group
+    return ok(t)
+}
+
+up fn Track.set_volume(self: *Track, value: f32, frames: i64, easing: tween.Easing) -> void ! core.AudioErr {
+    return self.node().set_volume(value, frames, easing)
+}
+
+up fn Track.set_pan(self: *Track, value: f32, frames: i64, easing: tween.Easing) -> void ! core.AudioErr {
+    return self.node().set_pan(value, frames, easing)
+}
+
+/// CONTROL THREAD. Play a file once on this track and let the engine recycle the sound
+/// (`Engine.play_sound`).
+up fn Track.play_sound(self: *Track, path: str) -> void ! core.AudioErr {
+    return self.group().get_engine().play_sound(path, self.group)
+}
+
+/// CONTROL THREAD. A sound for `path` on this track, not started; the caller starts and
+/// uninitialises it (`flags` as `engine.SOUND_FLAG_*`).
+up fn Track.load_sound(self: *Track, path: str, flags: resource.SourceFlags) -> *engine.Sound ! core.AudioErr {
+    return engine.sound_init_from_file(self.group().get_engine(), path, flags, self.group, null)
+}
+
+// Give back a send's splitter memory (the node itself is uninitialised first).
+fn free_split(alloc: mem.Allocator, sp: *Send) {
+    let split = sp.split
+    if split != null { mem.free_array[graph_nodes.SplitterNode](alloc, split, 1) }
+    sp.split = null
+}
+
+/// CONTROL THREAD. Tap this track, after its volume, into `aux` (another track). One send per
+/// track. The send level starts at 1.
+up fn Track.add_send(self: *Track, aux: ?*Track) -> void ! core.AudioErr {
+    if aux == null || aux == self || self.send != null { return err(core.AudioErr.InvalidOperation) }
+    let e = self.group().get_engine()
+    let sp = zeroed[Send](self.alloc)
+    sp.split = zeroed[graph_nodes.SplitterNode](self.alloc)
+    graph_nodes.splitter_node_init(e.get_node_graph(), graph_nodes.SplitterNodeConfig.init(e.get_channels()), sp.split) catch |er| {
+        free_split(self.alloc, sp)
+        mem.free_array[Send](self.alloc, sp, 1)
+        return err(er)
+    }
+    sp.level = tween_node_new(e, &aux.group().node.base, 0) catch |er| {
+        let _ = split_of(sp).uninit() catch |er2| { }
+        free_split(self.alloc, sp)
+        mem.free_array[Send](self.alloc, sp, 1)
+        return err(er)
+    }
+    // GRAPH-REWRITE: splitter wiring by hand: output 0 to the old destination, output 1 to the
+    // send level, then the track's node moves onto the splitter (attaching it detaches it from
+    // its old destination), so the dry path is never left without a source for long.
+    split_of(sp).base.attach_output_bus(0, self.dest, self.dest_bus) catch |er| {
+        let _ = level_of(sp).uninit() catch |er2| { }
+        let _ = split_of(sp).uninit() catch |er2| { }
+        free_split(self.alloc, sp)
+        mem.free_array[Send](self.alloc, sp, 1)
+        return err(er)
+    }
+    split_of(sp).base.attach_output_bus(1, &level_of(sp).base, 0) catch |er| {
+        let _ = level_of(sp).uninit() catch |er2| { }
+        let _ = split_of(sp).uninit() catch |er2| { }
+        free_split(self.alloc, sp)
+        mem.free_array[Send](self.alloc, sp, 1)
+        return err(er)
+    }
+    self.node().base.attach_output_bus(0, &split_of(sp).base, 0) catch |er| {
+        let _ = level_of(sp).uninit() catch |er2| { }
+        let _ = split_of(sp).uninit() catch |er2| { }
+        free_split(self.alloc, sp)
+        mem.free_array[Send](self.alloc, sp, 1)
+        return err(er)
+    }
+    self.send = sp
+    return ok()
+}
+
+/// CONTROL THREAD. Tween the send level (0 is silent, 1 the track's level).
+up fn Track.set_send_level(self: *Track, value: f32, frames: i64, easing: tween.Easing) -> void ! core.AudioErr {
+    if self.send == null { return err(core.AudioErr.InvalidOperation) }
+    return send_level(send_of(self)).set_volume(value, frames, easing)
+}
+
+/// CONTROL THREAD. Uninitialise the node, then the group (its sounds are detached, not freed),
+/// the send and the track. `Timeout`: what was done stays done; repeat the call.
+up fn Track.uninit(self: *Track) -> void ! core.AudioErr {
+    // The node before the group it pans (BUG 248), as `TweenedSound.uninit` does.
+    let node = self.node
+    if node != null {
+        try node.uninit()
+        self.node = null
+    }
+    let group = self.group
+    if group != null {
+        try group.uninit()
+        self.group = null
+    }
+    if self.send != null {
+        if send_of(self).level != null {
+            try send_level(send_of(self)).uninit()
+            send_of(self).level = null
+        }
+        if send_of(self).split != null {
+            try send_split(send_of(self)).uninit()
+            free_split(self.alloc, send_of(self))
+        }
+        mem.free_array[Send](self.alloc, send_of(self), 1)
+        self.send = null
+    }
+    mem.free_array[Track](self.alloc, self, 1)
+    return ok()
+}
+
+// ---------------------------------------------------------------------------------
+// Clock scheduling
+
+/// An `engine.ProcessProc` that advances the `clock.Clock` in `user` by the frames of each
+/// block (set it as `EngineConfig.on_process`, with the clock as `process_user_data`).
+up fn clock_on_process(user: ?*u8, out: *f32, frames: i64) {
+    let c = user as ?*clock.Clock
+    if c != null { c.process(frames) }
+}
+
+/// CONTROL THREAD. Start `s` when `c` reaches `tick` (at once if it already has). `InvalidOperation`
+/// if the clock is paused or stalled and the tick is ahead.
+up fn start_on_tick(c: ?*clock.Clock, s: ?*engine.Sound, tick: i64) -> void ! core.AudioErr {
+    if c == null || s == null { return err(core.AudioErr.InvalidArgs) }
+    let f = try c.frame_at_tick(tick)
+    if f == clock.CLOCK_NEVER { return err(core.AudioErr.InvalidOperation) }
+    s.set_start_time_in_pcm_frames(f)
+    return s.start()
+}
+
+/// CONTROL THREAD. Start `s` `ticks` ticks after the clock's current tick.
+up fn start_in_ticks(c: *clock.Clock, s: *engine.Sound, ticks: i64) -> void ! core.AudioErr {
+    return start_on_tick(c, s, c.now_tick() + ticks)
+}
+
+/// CONTROL THREAD. Stop `s` when `c` reaches `tick`, fading out over the `fade_frames` frames
+/// before it (0: no fade).
+up fn stop_on_tick(c: ?*clock.Clock, s: ?*engine.Sound, tick: i64, fade_frames: i64) -> void ! core.AudioErr {
+    if c == null || s == null { return err(core.AudioErr.InvalidArgs) }
+    let f = try c.frame_at_tick(tick)
+    if f == clock.CLOCK_NEVER { return err(core.AudioErr.InvalidOperation) }
+    s.set_stop_time_with_fade_in_pcm_frames(f, fade_frames)
+    return ok()
+}

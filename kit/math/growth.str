@@ -1,0 +1,338 @@
+//! How cost grows with size. Measured costs are fitted against their sizes on logarithmic scales
+//! to tell constant, linear, `n log n` and quadratic growth apart, so a test can say how work grows
+//! (`growth.at_most(sizes, reads, growth.Growth.NLogN)`) without a fixed limit that a faster or a
+//! busier machine would break.
+//!
+//! Each model `cost = c * f(n)` is fitted by least squares on the logarithms: `ln c` is the mean of
+//! `ln cost - ln f(n)`, and the mean square of what is left over says how far the points are from
+//! the model's shape. The model that leaves least is the growth; between two that leave the same,
+//! the slower. The points should span a wide range of sizes: the largest at least 16 times the
+//! smallest, and more is better, since linear and `n log n` differ only by the logarithm.
+
+use std.math
+test use std.rand
+
+/// How cost grows with size, slowest first.
+up type Growth =
+    | Constant
+    | Linear
+    | NLogN
+    | Quadratic
+
+up type GrowthErr =
+    // Fewer than three points: any two lie on every curve.
+    | TooFewPoints
+    // Not as many costs as sizes.
+    | Mismatched
+    // A size below 2 or a cost not above 0, which have no logarithm to fit (or, for a size of 1,
+    // no `n log n` above 0).
+    | NotPositive
+    // The largest size is less than 16 times the smallest: too little to tell the shapes apart.
+    | NarrowRange
+
+/// What a fit found.
+up type Fit = {
+    growth: Growth,
+    /// The slope of the straight line through the points on log-log scales, the exponent of the
+    /// growth: about 0 for constant, 1 for linear, a little above 1 for `n log n`, 2 for quadratic.
+    slope: f64,
+    /// The mean square of what each model leaves over, in the order of `Growth`'s variants.
+    residuals: [4]f64,
+}
+
+// The points, as `f64` sizes and costs or as `i64` ones.
+type Points = { fs: []f64, fc: []f64, is: []i64, ic: []i64, ints: bool }
+
+fn Points.len(p: *Points) -> i64 {
+    return if p.ints { p.is.len } else { p.fs.len }
+}
+
+fn Points.size(p: *Points, i: i64) -> f64 {
+    return if p.ints { p.is[i] as f64 } else { p.fs[i] }
+}
+
+fn Points.cost(p: *Points, i: i64) -> f64 {
+    return if p.ints { p.ic[i] as f64 } else { p.fc[i] }
+}
+
+// The logarithm of the model's `f(n)`.
+fn ln_shape(g: i64, n: f64) -> f64 {
+    let l = math.ln(n)
+    return match g {
+        0 => 0.0
+        1 => l
+        2 => l + math.ln(l)
+        _ => 2.0 * l
+    }
+}
+
+fn growth_of(g: i64) -> Growth {
+    return match g {
+        0 => Growth.Constant
+        1 => Growth.Linear
+        2 => Growth.NLogN
+        _ => Growth.Quadratic
+    }
+}
+
+/// Where a growth stands among the others, slowest first: 0 for `Constant` to 3 for `Quadratic`.
+up fn Growth.rank(g: Growth) -> i64 {
+    return match g {
+        Growth.Constant => 0
+        Growth.Linear => 1
+        Growth.NLogN => 2
+        Growth.Quadratic => 3
+    }
+}
+
+fn fit_points(p: *Points) -> Fit ! GrowthErr {
+    let count = p.len()
+    if p.ints {
+        if p.is.len != p.ic.len { return err(GrowthErr.Mismatched) }
+    } else {
+        if p.fs.len != p.fc.len { return err(GrowthErr.Mismatched) }
+    }
+    if count < 3 { return err(GrowthErr.TooFewPoints) }
+    var smallest = p.size(0)
+    var largest = p.size(0)
+    loop i in 0..count {
+        let n = p.size(i)
+        // `!(x > y)` is true for NaN too, which has no logarithm either.
+        if !(n >= 2.0) || !(p.cost(i) > 0.0) { return err(GrowthErr.NotPositive) }
+        if n < smallest { smallest = n }
+        if n > largest { largest = n }
+    }
+    if largest < 16.0 * smallest { return err(GrowthErr.NarrowRange) }
+
+    var residuals: [4]f64 = [0.0; 4]
+    var best: i64 = 0
+    loop g in 0..4 {
+        var mean = 0.0
+        loop i in 0..count {
+            mean += math.ln(p.cost(i)) - ln_shape(g, p.size(i))
+        }
+        mean = mean / (count as f64)
+        var square = 0.0
+        loop i in 0..count {
+            let d = math.ln(p.cost(i)) - ln_shape(g, p.size(i)) - mean
+            square += d * d
+        }
+        residuals[g] = square / (count as f64)
+        // The slower growth when two leave the same.
+        if residuals[g] < residuals[best] { best = g }
+    }
+
+    // The exponent: least squares of ln cost on ln size.
+    var mx = 0.0
+    var my = 0.0
+    loop i in 0..count {
+        mx += math.ln(p.size(i))
+        my += math.ln(p.cost(i))
+    }
+    mx = mx / (count as f64)
+    my = my / (count as f64)
+    var sxy = 0.0
+    var sxx = 0.0
+    loop i in 0..count {
+        let dx = math.ln(p.size(i)) - mx
+        sxy += dx * (math.ln(p.cost(i)) - my)
+        sxx += dx * dx
+    }
+    return ok(Fit { growth: growth_of(best), slope: sxy / sxx, residuals: residuals })
+}
+
+/// The growth of `costs` measured at `sizes` (each size at least 2, each cost above 0, the largest
+/// size at least 16 times the smallest), with the log-log slope and what each model left over.
+up fn classify(sizes: []f64, costs: []f64) -> Fit ! GrowthErr {
+    var none: [1]i64 = [0]
+    var p = Points { fs: sizes, fc: costs, is: none[0..0], ic: none[0..0], ints: false }
+    return fit_points(&p)
+}
+
+/// `classify` for counted work: sizes and counts as integers.
+up fn classify_counts(sizes: []i64, counts: []i64) -> Fit ! GrowthErr {
+    var none: [1]f64 = [0.0]
+    var p = Points { fs: none[0..0], fc: none[0..0], is: sizes, ic: counts, ints: true }
+    return fit_points(&p)
+}
+
+/// Whether `costs` grow no faster than `bound`.
+up fn at_most(sizes: []f64, costs: []f64, bound: Growth) -> bool ! GrowthErr {
+    let fit = try classify(sizes, costs)
+    return ok(fit.growth.rank() <= bound.rank())
+}
+
+/// `at_most` for counted work.
+up fn counts_at_most(sizes: []i64, counts: []i64, bound: Growth) -> bool ! GrowthErr {
+    let fit = try classify_counts(sizes, counts)
+    return ok(fit.growth.rank() <= bound.rank())
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// `f(n)` of a growth, for the generated series.
+test fn shape(g: Growth, n: f64) -> f64 {
+    return match g {
+        Growth.Constant => 1.0
+        Growth.Linear => n
+        Growth.NLogN => n * math.ln(n)
+        Growth.Quadratic => n * n
+    }
+}
+
+// Costs `scale * f(n) * (1 + u)` at sizes 64, 128, ... 262144, with `u` uniform in +-`noise`.
+test fn series(g: Growth, scale: f64, noise: f64, r: *rand.Rng, sizes: *[13]f64, costs: *[13]f64) {
+    loop i in 0..13 {
+        let n = (64 << i) as f64
+        let u = (r.next_f64() * 2.0 - 1.0) * noise
+        sizes.*[i] = n
+        costs.*[i] = scale * shape(g, n) * (1.0 + u)
+    }
+}
+
+test "each growth is told apart through 15 percent of noise" {
+    let kinds: [4]Growth = [Growth.Constant, Growth.Linear, Growth.NLogN, Growth.Quadratic]
+    var r = rand.Rng.new(2026)
+    var sizes: [13]f64 = [0.0; 13]
+    var costs: [13]f64 = [0.0; 13]
+    loop k in kinds[0..4] {
+        loop trial in 0..200 {
+            // Any scale: from a few units of work a step to thousands.
+            let scale = math.exp(r.next_f64() * 9.0 - 2.0)
+            series(k, scale, 0.15, &r, &sizes, &costs)
+            let fit = classify(sizes[0..13], costs[0..13]) catch |e| { panic("classify refused a series") }
+            assert(fit.growth == k)
+        }
+    }
+}
+
+test "the slope is the exponent" {
+    var r = rand.Rng.new(1)
+    var sizes: [13]f64 = [0.0; 13]
+    var costs: [13]f64 = [0.0; 13]
+    series(Growth.Quadratic, 3.0, 0.0, &r, &sizes, &costs)
+    let q = classify(sizes[0..13], costs[0..13]) catch |e| { panic("classify refused a series") }
+    assert(math.abs_f64(q.slope - 2.0) < 1e-9)
+    assert(q.residuals[3] < 1e-20)
+    series(Growth.Linear, 0.5, 0.0, &r, &sizes, &costs)
+    let l = classify(sizes[0..13], costs[0..13]) catch |e| { panic("classify refused a series") }
+    assert(math.abs_f64(l.slope - 1.0) < 1e-9)
+    series(Growth.Constant, 40.0, 0.0, &r, &sizes, &costs)
+    let c = classify(sizes[0..13], costs[0..13]) catch |e| { panic("classify refused a series") }
+    assert(math.abs_f64(c.slope) < 1e-9 && c.growth == Growth.Constant)
+    series(Growth.NLogN, 2.0, 0.0, &r, &sizes, &costs)
+    let nl = classify(sizes[0..13], costs[0..13]) catch |e| { panic("classify refused a series") }
+    assert(nl.slope > 1.05 && nl.slope < 1.2 && nl.growth == Growth.NLogN)
+}
+
+test "at most a growth" {
+    var r = rand.Rng.new(7)
+    var sizes: [13]f64 = [0.0; 13]
+    var costs: [13]f64 = [0.0; 13]
+    series(Growth.NLogN, 1.0, 0.1, &r, &sizes, &costs)
+    let a = at_most(sizes[0..13], costs[0..13], Growth.NLogN) catch |e| { panic("at_most refused a series") }
+    let b = at_most(sizes[0..13], costs[0..13], Growth.Quadratic) catch |e| { panic("at_most refused a series") }
+    let c = at_most(sizes[0..13], costs[0..13], Growth.Linear) catch |e| { panic("at_most refused a series") }
+    assert(a && b && !c)
+    assert(Growth.Constant.rank() == 0 && Growth.Quadratic.rank() == 3)
+}
+
+test "points that cannot be fitted are refused" {
+    var two: [2]f64 = [64.0, 4096.0]
+    var near: [3]f64 = [100.0, 200.0, 1000.0]
+    var ones: [3]f64 = [1.0, 1.0, 1.0]
+    var wide: [3]f64 = [64.0, 512.0, 4096.0]
+    var zero: [3]f64 = [1.0, 0.0, 1.0]
+    var small: [3]f64 = [1.0, 64.0, 4096.0]
+    var answers = 0
+    let _ = classify(two[0..2], two[0..2]) catch |e| {
+        if e == GrowthErr.TooFewPoints { answers += 1 }
+        Fit { growth: Growth.Constant, slope: 0.0, residuals: [0.0; 4] }
+    }
+    let _ = classify(wide[0..3], two[0..2]) catch |e| {
+        if e == GrowthErr.Mismatched { answers += 1 }
+        Fit { growth: Growth.Constant, slope: 0.0, residuals: [0.0; 4] }
+    }
+    let _ = classify(near[0..3], ones[0..3]) catch |e| {
+        if e == GrowthErr.NarrowRange { answers += 1 }
+        Fit { growth: Growth.Constant, slope: 0.0, residuals: [0.0; 4] }
+    }
+    let _ = classify(wide[0..3], zero[0..3]) catch |e| {
+        if e == GrowthErr.NotPositive { answers += 1 }
+        Fit { growth: Growth.Constant, slope: 0.0, residuals: [0.0; 4] }
+    }
+    let _ = classify(small[0..3], ones[0..3]) catch |e| {
+        if e == GrowthErr.NotPositive { answers += 1 }
+        Fit { growth: Growth.Constant, slope: 0.0, residuals: [0.0; 4] }
+    }
+    assert(answers == 5)
+}
+
+// The comparisons a sort makes, counted.
+test var compared: i64 = 0
+
+test fn counting_less(a: i64, b: i64) -> i64 {
+    compared += 1
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+// Insertion sort, which compares every pair it passes: quadratic on random input.
+test fn insertion_comparisons(xs: []i64) -> i64 {
+    compared = 0
+    loop i in 1..xs.len {
+        var j = i
+        loop j > 0 && counting_less(xs[j - 1], xs[j]) > 0 {
+            let t = xs[j]
+            xs[j] = xs[j - 1]
+            xs[j - 1] = t
+            j -= 1
+        }
+    }
+    return compared
+}
+
+test "counted work: a binary search, a merge and an insertion sort" {
+    var r = rand.Rng.new(99)
+    var sizes: [8]i64 = [0; 8]
+    var halvings: [8]i64 = [0; 8]
+    var merged: [8]i64 = [0; 8]
+    var inserted: [8]i64 = [0; 8]
+    var data: [4096]i64 = [0; 4096]
+    loop k in 0..8 {
+        let n = 32 << k
+        sizes[k] = n
+        // A binary search over n halves the range about log2(n) times.
+        var lo: i64 = 0
+        var hi = n
+        var steps: i64 = 0
+        loop hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if mid <= n / 3 { lo = mid } else { hi = mid }
+            steps += 1
+        }
+        halvings[k] = steps
+        // A bottom-up merge sort writes n elements on each of log2(n) passes.
+        var width: i64 = 1
+        var writes: i64 = 0
+        loop width < n {
+            writes += n
+            width *= 2
+        }
+        merged[k] = writes
+        if n <= 4096 {
+            loop i in 0..n { data[i] = r.next_range(0, 1000000) }
+            inserted[k] = insertion_comparisons(data[0..n])
+        }
+    }
+    // Logarithmic growth is none of the four: the nearest is constant, with a slope near 0.
+    let h = classify_counts(sizes[0..8], halvings[0..8]) catch |e| { panic("classify refused the searches") }
+    assert(h.growth == Growth.Constant && h.slope < 0.5)
+    let m = classify_counts(sizes[0..8], merged[0..8]) catch |e| { panic("classify refused the merges") }
+    assert(m.growth == Growth.NLogN)
+    let ins = classify_counts(sizes[0..8], inserted[0..8]) catch |e| { panic("classify refused the sorts") }
+    assert(ins.growth == Growth.Quadratic)
+    let bounded = counts_at_most(sizes[0..8], merged[0..8], Growth.NLogN) catch |e| { panic("refused") }
+    assert(bounded)
+}

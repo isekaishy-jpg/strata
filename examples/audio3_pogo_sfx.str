@@ -1,0 +1,264 @@
+//! Audio 3 Pass 3: 12 Terminal SFX Families Reel, Real `kit.physics.pogo` Gameplay Audio Proof,
+//! and 60-Second Combined Game Mix (`audio3_game_mix_60s.wav`).
+//!
+//! Real Pogo proof (zero timer fakes!):
+//! - Builds a real `kit.physics.world.World` with:
+//!   - Body 0: Steel deck platform (x in [-4..4], y = 0)
+//!   - Body 1: Wet timber pier (x in [4..12], y = 0)
+//!   - Body 2: Moving lift platform (x in [12..16], rising in +Y at 1.2 m/s!)
+//! - Runs `kit.physics.pogo.Controller.tick` at 120 Hz through:
+//!   rest (0..0.5s, zero spawn landing!) -> walk across steel -> sprint across steel->timber
+//!   boundary -> step onto moving lift & stand IDLE (zero footsteps while riding!) -> jump &
+//!   heavy landing -> cargo crate placement!
+//! - Logs actual physics tick, ground body, surface, speed, landing velocity, and scheduled audio frame!
+
+use std.mem
+use std.math as m
+use std.fmt
+use std.fs
+use kit.math.linalg as la
+use kit.physics.world as pw
+use kit.physics.pogo as pogo
+use kit.synth.core as sc
+use kit.synth.source as ssrc
+use kit.synth.terminal_sfx as tsfx
+use kit.music.mix as mmix
+use kit.music.score as msc
+use kit.music.player as mplay
+
+fn mix_into(dst: *f32, total_frames: i64, start_frame: i64, src: *f32, src_frames: i64, gain: f64, pan: f64) {
+    let pg = sc.pan_gains(pan)
+    loop i in 0..src_frames {
+        let f = start_frame + i
+        if f < 0 || f >= total_frames { continue }
+        let s = (src[i] as f64) * gain
+        dst[f * 2] = (dst[f * 2] as f64 + s * pg.l) as f32
+        dst[f * 2 + 1] = (dst[f * 2 + 1] as f64 + s * pg.r) as f32
+    }
+}
+
+fn render_12_family_reel() -> i64 {
+    let sr: i64 = 48000
+    let families = [
+        tsfx.SfxFamily.RelayLatch, tsfx.SfxFamily.HydraulicHatch, tsfx.SfxFamily.LiftMotor,
+        tsfx.SfxFamily.Generator, tsfx.SfxFamily.SteelDeckStep, tsfx.SfxFamily.WetTimberStep,
+        tsfx.SfxFamily.LandingEquip, tsfx.SfxFamily.CargoPlacement, tsfx.SfxFamily.CableTension,
+        tsfx.SfxFamily.TerminalUi, tsfx.SfxFamily.Discovery, tsfx.SfxFamily.RainWake,
+    ]
+    let slot_f: i64 = sr * 15 / 10 // 1.5s per variation -> 36 slots = 54.0s reel!
+    let total = slot_f * 36
+    let reel = mem.alloc_array[f32](&mem.heap, total * 2)
+    defer mem.free_array[f32](&mem.heap, reel, total * 2)
+    loop i in 0..(total * 2) { reel[i] = 0.0 }
+
+    let clip_f: i64 = sr * 13 / 10
+    let clip = mem.alloc_array[f32](&mem.heap, clip_f)
+    defer mem.free_array[f32](&mem.heap, clip, clip_f)
+
+    loop fi in 0..12 {
+        loop v in 0..3 {
+            tsfx.render_family(families[fi], v, 0.78, 1.0, clip, clip_f, 1, sr)
+            let pos = (fi * 3 + v) * slot_f
+            mix_into(reel, total, pos, clip, clip_f, 0.9, -0.25 + (v as f64) * 0.25)
+        }
+    }
+    let st = ssrc.write_wav_f32(&mem.heap, "examples/out/audio3/sfx/terminal_sfx_reel.wav", reel, total, 2, sr, -1.5) catch { return 1 }
+    fmt.println("terminal_sfx_reel.wav (12 families x 3 variants): dur={}s peak_dbfs={} nans={}", st.duration_s, st.peak_dbfs, st.nan_count)
+    return 0
+}
+
+fn run_real_pogo_proof() -> i64 {
+    let sr: i64 = 48000
+    let hz: i64 = 120
+    let dt = 1.0 / (hz as f64)
+    let ticks: i64 = 120 * 10 // 10 seconds of real 120 Hz physics!
+    let total_f = sr * 10
+    let out = mem.alloc_array[f32](&mem.heap, total_f * 2)
+    defer mem.free_array[f32](&mem.heap, out, total_f * 2)
+    loop i in 0..(total_f * 2) { out[i] = 0.0 }
+
+    // Real kit.physics.world Body array with 3 distinct surfaces
+    var bodies: [3]pw.Body = [
+        pw.box(la.Vec3 { x: -4.0, y: -1.0, z: -4.0 }, la.Vec3 { x:  4.0, y: 0.0, z: 4.0 }), // 0: Steel deck
+        pw.box(la.Vec3 { x:  4.0, y: -1.0, z: -4.0 }, la.Vec3 { x: 12.0, y: 0.0, z: 4.0 }), // 1: Wet timber pier
+        pw.box(la.Vec3 { x: 12.0, y: -1.0, z: -4.0 }, la.Vec3 { x: 16.0, y: 0.0, z: 4.0 }), // 2: Moving lift
+    ]
+    let id_timber: i64 = 1
+    let id_lift: i64 = 2
+
+    let tune = pogo.Tuning.grounded_profile()
+    var ctrl = pogo.spawn(la.Vec3 { x: -2.0, y: 0.0, z: 0.0 }, tune)
+
+    let clip_f: i64 = sr / 2
+    let clip = mem.alloc_array[f32](&mem.heap, clip_f)
+    defer mem.free_array[f32](&mem.heap, clip, clip_f)
+
+    var was_grounded = true // suppress spawn landing!
+    var step_dist = 0.0
+    var step_count: i64 = 0
+    var land_count: i64 = 0
+    var lift_steps: i64 = 0
+    var prev_pos = ctrl.center
+
+    loop tk in 0..ticks {
+        let sec = (tk as f64) * dt
+        let frame = (sec * (sr as f64)) as i64
+
+        // Animate moving lift vertically between 5.5s and 7.5s
+        if sec >= 5.5 && sec < 7.5 {
+            bodies[2].velocity = la.Vec3 { x: 0.0, y: 1.1, z: 0.0 }
+        } else {
+            bodies[2].velocity = la.Vec3 {}
+        }
+        pw.advance(bodies[0..3], dt)
+
+        // Scripted player input:
+        // 0.0-0.6s: rest | 0.6-3.2s: walk +X across steel->timber | 3.2-5.2s: sprint onto lift
+        // 5.2-7.5s: IDLE on moving lift (must trigger 0 footsteps!) | 7.6s: jump! -> heavy landing!
+        var inp = pogo.Input {}
+        if sec >= 0.6 && sec < 3.2 {
+            inp.wish = la.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        } else if sec >= 3.2 && sec < 5.2 && ctrl.center.x < 13.5 {
+            inp.wish = la.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+            inp.sprint = true
+        } else if sec >= 7.6 && sec < 7.75 {
+            inp.jump = true
+        }
+
+        let prev_vy = ctrl.velocity.y
+        let _ = ctrl.tick(bodies[0..3], inp, dt)
+
+        let g = ctrl.ground
+        let grounded = g != null
+        // 1. Landing event (only after genuine airborne fall, never on spawn!)
+        if grounded && !was_grounded && prev_vy < -1.5 {
+            let imp = sc.clamp((-prev_vy) / 9.0, 0.2, 1.0)
+            tsfx.render_family(tsfx.SfxFamily.LandingEquip, land_count % 3, imp, 1.0, clip, clip_f, 1, sr)
+            mix_into(out, total_f, frame, clip, clip_f, 0.95, 0.0)
+            land_count += 1
+            fmt.println("POGO_EVENT tick={} frame={} LANDING vy={} imp={}", tk, frame, prev_vy, imp)
+        }
+
+        // 2. Support-relative horizontal distance for footsteps (ZERO footsteps while riding idle lift!)
+        if grounded {
+            let dx = ctrl.center.x - prev_pos.x
+            let dz = ctrl.center.z - prev_pos.z
+            let horiz_d = m.sqrt(dx * dx + dz * dz)
+            // Only accumulate step distance if player is actually moving relative to support
+            if horiz_d > 0.002 {
+                step_dist += horiz_d
+                let stride = if inp.sprint { 1.35 } else { 1.05 }
+                if step_dist >= stride {
+                    step_dist -= stride
+                    let on_timber = (g != null && g == id_timber)
+                    let fam = if on_timber { tsfx.SfxFamily.WetTimberStep } else { tsfx.SfxFamily.SteelDeckStep }
+                    let eng_v = if inp.sprint { 0.88 } else { 0.56 }
+                    tsfx.render_family(fam, step_count % 3, eng_v, 1.0, clip, clip_f, 1, sr)
+                    mix_into(out, total_f, frame, clip, clip_f, 0.85, if (step_count % 2) == 0 { -0.14 } else { 0.14 })
+                    step_count += 1
+                    if g != null && g == id_lift && sec >= 5.5 && sec < 7.5 { lift_steps += 1 }
+                }
+            }
+        }
+        // 3. Scripted cargo crate placement at t = 9.0s
+        if tk == 1080 {
+            tsfx.render_family(tsfx.SfxFamily.CargoPlacement, 0, 0.82, 1.2, clip, clip_f, 1, sr)
+            mix_into(out, total_f, frame, clip, clip_f, 0.90, 0.20)
+        }
+
+        was_grounded = grounded
+        prev_pos = ctrl.center
+    }
+
+    assert(step_count >= 4)
+    assert(land_count >= 1)
+    assert(lift_steps == 0) // Proof: riding an idle moving lift triggers ZERO footsteps!
+    let st = ssrc.write_wav_f32(&mem.heap, "examples/out/audio3/sfx/pogo_route_proof.wav", out, total_f, 2, sr, -1.5) catch { return 2 }
+    fmt.println("pogo_route_proof.wav: steps={} landings={} idle_lift_steps={} peak_dbfs={} nans={}",
+        step_count, land_count, lift_steps, st.peak_dbfs, st.nan_count)
+    return 0
+}
+
+fn render_60s_game_mix() -> i64 {
+    let sr: i64 = 48000
+    let total = sr * 60
+    let out = mem.alloc_array[f32](&mem.heap, total * 2)
+    defer mem.free_array[f32](&mem.heap, out, total * 2)
+
+    // Bed 1: Rain & distant wake ambience across full 60s
+    let amb = mem.alloc_array[f32](&mem.heap, total)
+    defer mem.free_array[f32](&mem.heap, amb, total)
+    tsfx.render_family(tsfx.SfxFamily.RainWake, 2, 0.45, 1.0, amb, total, 1, sr)
+
+    // Bed 2: Gentle G-major exploration piano loop via kit.music.score
+    var sc_exp = msc.Score.init(&mem.heap, "Explore Bed", 72.0, 3, 4)
+    defer sc_exp.free()
+    let tp = sc_exp.add_track("FerryGrand", 32, 0, 0.85, 0.0)
+    let ts = sc_exp.add_track("FerryStrings", 33, 1, 0.55, 0.15)
+    let roots = [43, 42, 40, 36]
+    let mel   = [71, 74, 81, 78, 76, 74, 71, 67]
+    loop bar in 0..24 {
+        let t = bar * 2880
+        let r = roots[bar % 4]
+        sc_exp.add_note(msc.NoteEvent { track: tp, start_tick: t, dur_tick: 2700, pitch: r, velocity: 0.55 })
+        sc_exp.add_note(msc.NoteEvent { track: tp, start_tick: t + 480, dur_tick: 2100, pitch: r + 12, velocity: 0.45 })
+        sc_exp.add_note(msc.NoteEvent { track: tp, start_tick: t + 960, dur_tick: 1600, pitch: mel[bar % 8], velocity: 0.68 })
+        if (bar % 2) == 0 {
+            sc_exp.add_note(msc.NoteEvent { track: ts, start_tick: t, dur_tick: 5400, pitch: r + 19, velocity: 0.48 })
+        }
+    }
+    var n_mus: i64 = 0
+    let mus = mplay.render_score_f32(&mem.heap, &sc_exp, sr, 2.0, -1, 0.28, 0.08, true, &n_mus)
+    defer mem.free_array[f32](&mem.heap, mus, n_mus * 2)
+
+    // Mix music + ambience with snapshot crossfade (menu duck at 30-38s) + diegetic SFX & Discovery sting!
+    loop f in 0..total {
+        let sec = (f as f64) / (sr as f64)
+        let menu_duck = if sec >= 30.0 && sec < 38.0 { 0.45 } else { 1.0 }
+        let ml = if f < n_mus { (mus[f * 2] as f64) * 0.72 * menu_duck } else { 0.0 }
+        let mr = if f < n_mus { (mus[f * 2 + 1] as f64) * 0.72 * menu_duck } else { 0.0 }
+        let a = (amb[f] as f64) * 0.22
+        let fade = if sec > 57.0 { sc.smoothstep((60.0 - sec) / 3.0) } else { sc.smoothstep(sec / 1.5) }
+        out[f * 2] = ((ml + a) * fade) as f32
+        out[f * 2 + 1] = ((mr + a) * fade) as f32
+    }
+
+    // Overlay diegetic SFX timeline: footsteps (5-12s), hydraulic hatch (16s), lift motor (22s),
+    // terminal UI focus/accept (31-36s during menu duck!), cable tension (42s), Discovery sting (48s)!
+    let clip_f: i64 = sr * 2
+    let clip = mem.alloc_array[f32](&mem.heap, clip_f)
+    defer mem.free_array[f32](&mem.heap, clip, clip_f)
+
+    loop s in 0..10 {
+        tsfx.render_family(if s < 5 { tsfx.SfxFamily.SteelDeckStep } else { tsfx.SfxFamily.WetTimberStep }, s % 3, 0.65, 1.0, clip, sr / 2, 1, sr)
+        mix_into(out, total, sr * 5 + s * (sr * 6 / 10), clip, sr / 2, 0.55, if (s % 2) == 0 { -0.15 } else { 0.15 })
+    }
+    tsfx.render_family(tsfx.SfxFamily.HydraulicHatch, 0, 0.80, 1.2, clip, sr * 2, 1, sr)
+    mix_into(out, total, sr * 16, clip, sr * 2, 0.65, -0.35)
+    tsfx.render_family(tsfx.SfxFamily.LiftMotor, 0, 0.72, 1.0, clip, sr * 2, 1, sr)
+    mix_into(out, total, sr * 22, clip, sr * 2, 0.50, 0.30)
+    // Terminal UI cues during menu snapshot (31s, 33s, 35s)
+    tsfx.render_family(tsfx.SfxFamily.TerminalUi, 0, 0.85, 1.0, clip, sr / 3, 1, sr)
+    mix_into(out, total, sr * 31, clip, sr / 3, 0.75, 0.0)
+    tsfx.render_family(tsfx.SfxFamily.TerminalUi, 1, 0.90, 1.0, clip, sr / 2, 1, sr)
+    mix_into(out, total, sr * 33, clip, sr / 2, 0.80, 0.0)
+    tsfx.render_family(tsfx.SfxFamily.TerminalUi, 2, 0.85, 1.0, clip, sr / 2, 1, sr)
+    mix_into(out, total, sr * 35, clip, sr / 2, 0.75, 0.0)
+    // Cable tension + Discovery reward!
+    tsfx.render_family(tsfx.SfxFamily.CableTension, 1, 0.78, 1.0, clip, sr * 2, 1, sr)
+    mix_into(out, total, sr * 42, clip, sr * 2, 0.60, 0.40)
+    tsfx.render_family(tsfx.SfxFamily.Discovery, 2, 0.92, 1.0, clip, sr * 2, 1, sr)
+    mix_into(out, total, sr * 48, clip, sr * 2, 0.85, 0.0)
+
+    let st = ssrc.write_wav_f32(&mem.heap, "examples/out/audio3/audio3_game_mix_60s.wav", out, total, 2, sr, -1.2) catch { return 3 }
+    fmt.println("audio3_game_mix_60s.wav: dur={}s peak_dbfs={} rms_dbfs={} nans={}", st.duration_s, st.peak_dbfs, st.rms_dbfs, st.nan_count)
+    return 0
+}
+
+up fn main() -> i64 {
+    fs.mkdir_all("examples/out/audio3/sfx") catch {}
+    if render_12_family_reel() != 0 { return 1 }
+    if run_real_pogo_proof() != 0 { return 2 }
+    if render_60s_game_mix() != 0 { return 3 }
+    return 0
+}

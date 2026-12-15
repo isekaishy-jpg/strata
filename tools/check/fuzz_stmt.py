@@ -1,0 +1,222 @@
+"""Differential fuzzer for statements: locals, an array, a record, loops with break/continue,
+ifs and calls, run by a Python interpreter as the oracle."""
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import compare_lines, fuzz  # noqa: E402
+
+TYPES = {'i8': (8, True), 'i16': (16, True), 'i32': (32, True), 'i64': (64, True),
+         'u8': (8, False), 'u16': (16, False), 'u32': (32, False), 'u64': (64, False)}
+
+
+def wrap(v, t):
+    bits, signed = TYPES[t]
+    v &= (1 << bits) - 1
+    if signed and v >= 1 << (bits - 1):
+        v -= 1 << bits
+    return v
+
+
+class Break(Exception):
+    pass
+
+
+class Continue(Exception):
+    pass
+
+
+class Prog:
+    def __init__(self, rng):
+        self.rng = rng
+        self.vars = {f'v{k}': rng.choice(list(TYPES)) for k in range(rng.randint(2, 5))}
+        self.arr_t = rng.choice(list(TYPES))
+        self.fa, self.fb = rng.choice(list(TYPES)), rng.choice(list(TYPES))
+        self.loops = []  # loop variable names in scope
+
+    # --- expressions: (text, type, eval(env)) ---
+    def expr(self, t, d):
+        r = self.rng
+        if d <= 0 or r.random() < 0.3:
+            pick = r.random()
+            if pick < 0.4:
+                v = r.choice(list(self.vars))
+                vt = self.vars[v]
+                return (v if vt == t else f'({v} as {t})'), lambda env, v=v: wrap(env[v], t)
+            if pick < 0.55 and self.loops:
+                i = r.choice(self.loops)
+                return f'({i} as {t})', lambda env, i=i: wrap(env[i], t)
+            if pick < 0.7:
+                ix, fx = self.expr('i64', d - 1)
+                return (f'(arr[({ix}) & 7] as {t})',
+                        lambda env, fx=fx: wrap(env['arr'][fx(env) & 7], t))
+            if pick < 0.8:
+                f = r.choice(['a', 'b'])
+                return f'(rec.{f} as {t})', lambda env, f=f: wrap(env['rec'][f], t)
+            if pick < 0.85:
+                x, fx = self.expr('i64', d - 1)
+                return f'(h({x}) as {t})', lambda env, fx=fx: wrap(h(fx(env)), t)
+            bits, signed = TYPES[t]
+            c = r.choice([0, 1, 2, 5, 100, (1 << (bits - 1)) - 1])
+            return f'({c} as {t})', lambda env, c=c: wrap(c, t)
+        op = r.choice(['+%', '-%', '*%', '&', '|', '^', '>>', '<<'])
+        a, fa = self.expr(t, d - 1)
+        if op in ('<<', '>>'):
+            c = r.randrange(TYPES[t][0])
+            return (f'({a} {op} {c})',
+                    lambda env: wrap(fa(env) << c if op == '<<' else fa(env) >> c, t))
+        b, fb = self.expr(t, d - 1)
+        f = {'+%': lambda x, y: x + y, '-%': lambda x, y: x - y, '*%': lambda x, y: x * y,
+             '&': lambda x, y: x & y, '|': lambda x, y: x | y, '^': lambda x, y: x ^ y}[op]
+        return f'({a} {op} {b})', lambda env: wrap(f(fa(env), fb(env)), t)
+
+    def cond(self, d):
+        t = self.rng.choice(list(TYPES))
+        a, fa = self.expr(t, d)
+        b, fb = self.expr(t, d)
+        op = self.rng.choice(['<', '<=', '>', '>=', '==', '!='])
+        f = {'<': lambda x, y: x < y, '<=': lambda x, y: x <= y, '>': lambda x, y: x > y,
+             '>=': lambda x, y: x >= y, '==': lambda x, y: x == y, '!=': lambda x, y: x != y}[op]
+        return f'{a} {op} {b}', lambda env: f(fa(env), fb(env))
+
+    # --- statements: (lines, exec(env)) ---
+    def stmts(self, depth, n, ind):
+        out = []
+        for _ in range(n):
+            out.append(self.stmt(depth, ind))
+        lines = [l for s in out for l in s[0]]
+        def run(env, out=out):
+            for _, f in out:
+                f(env)
+        return lines, run
+
+    def stmt(self, depth, ind):
+        r = self.rng
+        pad = '    ' * ind
+        k = r.random()
+        if k < 0.3 or depth <= 0:
+            v = r.choice(list(self.vars))
+            e, fe = self.expr(self.vars[v], 3)
+            def run(env, v=v, fe=fe):
+                env[v] = fe(env)
+            return [f'{pad}{v} = {e}'], run
+        if k < 0.42:
+            ix, fx = self.expr('i64', 2)
+            e, fe = self.expr(self.arr_t, 3)
+            def run(env, fx=fx, fe=fe):
+                i = fx(env) & 7
+                env['arr'][i] = fe(env)
+            return [f'{pad}arr[({ix}) & 7] = {e}'], run
+        if k < 0.5:
+            f = r.choice(['a', 'b'])
+            e, fe = self.expr(self.fa if f == 'a' else self.fb, 3)
+            def run(env, f=f, fe=fe):
+                env['rec'][f] = fe(env)
+            return [f'{pad}rec.{f} = {e}'], run
+        if k < 0.65:
+            c, fc = self.cond(2)
+            a, fa = self.stmts(depth - 1, r.randint(1, 3), ind + 1)
+            b, fb = self.stmts(depth - 1, r.randint(0, 2), ind + 1)
+            lines = [f'{pad}if {c} {{'] + a + ([f'{pad}}} else {{'] + b if b else []) + [f'{pad}}}']
+            def run(env, fc=fc, fa=fa, fb=fb):
+                if fc(env):
+                    fa(env)
+                else:
+                    fb(env)
+            return lines, run
+        if k < 0.85:
+            i = f'i{len(self.loops)}'
+            n = r.choice([1, 3, 4, 8])
+            self.loops.append(i)
+            body = []
+            exits = []
+            if self.loops and r.random() < 0.5:
+                c, fc = self.cond(1)
+                kind = r.choice(['break', 'continue'])
+                body.append(([f'{pad}    if {c} {{ {kind} }}'], ('exit', kind, fc)))
+            inner, finner = self.stmts(depth - 1, r.randint(1, 3), ind + 1)
+            self.loops.pop()
+            first = body[0] if body else None
+            before_inner = r.random() < 0.5
+            lines = [f'{pad}loop {i} in 0..{n} {{']
+            if first and before_inner:
+                lines += first[0]
+            lines += inner
+            if first and not before_inner:
+                lines += first[0]
+            lines.append(f'{pad}}}')
+            def run(env, i=i, n=n, first=first, before_inner=before_inner, finner=finner):
+                for x in range(n):
+                    env[i] = x
+                    try:
+                        if first and before_inner and first[1][2](env):
+                            raise Break() if first[1][1] == 'break' else Continue()
+                        finner(env)
+                        if first and not before_inner and first[1][2](env):
+                            raise Break() if first[1][1] == 'break' else Continue()
+                    except Continue:
+                        continue
+                    except Break:
+                        break
+                env.pop(i, None)
+            return lines, run
+        v = r.choice(list(self.vars))
+        e, fe = self.expr('i64', 2)
+        def run(env, v=v, fe=fe):
+            env[v] = wrap(env[v] + h(fe(env)), self.vars[v])
+        return [f'{pad}{v} = {v} +% (h({e}) as {self.vars[v]})'], run
+
+
+def h(x):
+    return wrap(wrap(x * 3, 'i64') + 1, 'i64')
+
+
+def program(rng):
+    p = Prog(rng)
+    lines, run = p.stmts(3, rng.randint(3, 8), 1)
+    params = [rng.randint(-1000, 1000) for _ in p.vars]
+    env = {v: wrap(x, p.vars[v]) for v, x in zip(p.vars, params)}
+    env['arr'] = [wrap(k * 7 - 20, p.arr_t) for k in range(8)]
+    env['rec'] = {'a': wrap(11, p.fa), 'b': wrap(-3, p.fb)}
+    run(env)
+    expect = [env[v] for v in p.vars] + env['arr'] + [env['rec']['a'], env['rec']['b']]
+    decl = '\n'.join(f'    var {v}: {t} = (P[{k}] as {t})' for k, (v, t) in enumerate(p.vars.items()))
+    arr = ', '.join(f'(({k * 7 - 20}) as {p.arr_t})' for k in range(8))
+    prints = '\n'.join(f'    io.println_i64({v} as i64)' for v in p.vars)
+    src = f'''use std.io
+
+type Rec = {{ a: {p.fa}, b: {p.fb} }}
+
+var P: [{len(params)}]i64 = [{", ".join(map(str, params))}]
+
+fn h(x: i64) -> i64 {{
+    return x *% 3 +% 1
+}}
+
+fn main() {{
+{decl}
+    var arr: [8]{p.arr_t} = [{arr}]
+    var rec = Rec {{ a: (11 as {p.fa}), b: (0 -% (3 as {p.fb})) }}
+{chr(10).join(lines)}
+{prints}
+    loop k in 0..8 {{ io.println_i64(arr[k] as i64) }}
+    io.println_i64(rec.a as i64)
+    io.println_i64(rec.b as i64)
+}}
+'''
+    return src, [wrap(x, 'i64') for x in expect]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('strata', help='the compiler to check')
+    ap.add_argument('--count', type=int, default=500)
+    ap.add_argument('--seed', type=int, default=5002)
+    ap.add_argument('--out', default='fuzz_failures', help='where a failing program is saved')
+    a = ap.parse_args()
+    sys.exit(1 if fuzz('s', a.strata, a.out, a.count, a.seed, lambda rng, it: program(rng), compare_lines) else 0)
+
+
+if __name__ == '__main__':
+    main()

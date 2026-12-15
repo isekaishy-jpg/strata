@@ -1,0 +1,219 @@
+//! Atomic operations: reads, writes and read-modify-writes of a value that other threads may
+//! be using at the same time, each done in one indivisible step.
+//!
+//! The compiler provides every function here: each call becomes one instruction (a loop of
+//! `lock cmpxchg` for `fetch_and`, `fetch_or` and `fetch_xor`), which the optimizer never
+//! moves, merges or removes. The bodies below say what each one does on one thread.
+//!
+//! `T` is an integer type of 1, 2, 4 or 8 bytes, a pointer or `bool` (the `fetch_`
+//! operations take integers only). Every operation names its `Order`, which must be known
+//! when compiling:
+//!
+//! - `Relaxed`: the operation is indivisible, and nothing more.
+//! - `Acquire` (loads): later reads and writes stay after it.
+//! - `Release` (stores): earlier reads and writes stay before it.
+//! - `AcqRel` (read-modify-writes): both.
+//! - `SeqCst`: all `SeqCst` operations happen in one order every thread agrees on.
+//!
+//! A load takes `Relaxed`, `Acquire` or `SeqCst`; a store `Relaxed`, `Release` or `SeqCst`.
+//! On x86-64 only a `SeqCst` store and a `SeqCst` fence cost more than a plain access.
+
+test use std.atomic
+test use std.sync
+
+up type Order =
+    | Relaxed
+    | Acquire
+    | Release
+    | AcqRel
+    | SeqCst
+
+/// The value at `p`.
+up fn load[T](p: *T, order: Order) -> T {
+    return p.*
+}
+
+/// Write `v` at `p`.
+up fn store[T](p: *T, v: T, order: Order) {
+    p.* = v
+}
+
+/// Write `v` at `p`; gives the value it replaced.
+up fn exchange[T](p: *T, v: T, order: Order) -> T {
+    let old = p.*
+    p.* = v
+    return old
+}
+
+/// Write `desired` at `p` if it holds `expected`; gives the value it held, which equals
+/// `expected` exactly when the write happened.
+up fn compare_exchange[T](p: *T, expected: T, desired: T, order: Order) -> T {
+    let old = p.*
+    if old == expected {
+        p.* = desired
+    }
+    return old
+}
+
+/// Add `v` to the value at `p`, wrapping; gives the old value.
+up fn fetch_add[T](p: *T, v: T, order: Order) -> T {
+    let old = p.*
+    p.* = old +% v
+    return old
+}
+
+/// Subtract `v` from the value at `p`, wrapping; gives the old value.
+up fn fetch_sub[T](p: *T, v: T, order: Order) -> T {
+    let old = p.*
+    p.* = old -% v
+    return old
+}
+
+/// AND `v` into the value at `p`; gives the old value.
+up fn fetch_and[T](p: *T, v: T, order: Order) -> T {
+    let old = p.*
+    p.* = old & v
+    return old
+}
+
+/// OR `v` into the value at `p`; gives the old value.
+up fn fetch_or[T](p: *T, v: T, order: Order) -> T {
+    let old = p.*
+    p.* = old | v
+    return old
+}
+
+/// XOR `v` into the value at `p`; gives the old value.
+up fn fetch_xor[T](p: *T, v: T, order: Order) -> T {
+    let old = p.*
+    p.* = old ^ v
+    return old
+}
+
+/// Keep reads and writes from moving across this point as `order` says (`Acquire`,
+/// `Release`, `AcqRel` or `SeqCst`).
+up fn fence(order: Order) {
+}
+
+/// Tell the processor this thread is waiting in a loop for another one (`pause`): it saves
+/// power and lets a sibling hyperthread run.
+up fn spin_hint() {
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test var COUNT16: u16 = 0
+
+test var BITS: u64 = 0
+
+test var DONE: i64 = 0
+
+test var TICKET: i32 = 0
+
+test fn work(arg: *u8) -> u32 {
+    let id = arg as u64
+    loop i in 0..10000 {
+        let _ = atomic.fetch_add(&COUNT16, 1 as u16, atomic.Order.Relaxed)
+        let _ = atomic.fetch_xor(&BITS, (1 as u64) << (id + (i as u64 & 1) * 8), atomic.Order.AcqRel)
+        // A compare-exchange loop: each thread takes 1000 tickets one at a time.
+        if i < 1000 {
+            loop {
+                let t = atomic.load(&TICKET, atomic.Order.Acquire)
+                if atomic.compare_exchange(&TICKET, t, t + 1, atomic.Order.AcqRel) == t {
+                    break
+                }
+                atomic.spin_hint()
+            }
+        }
+    }
+    let _ = atomic.fetch_add(&DONE, 1, atomic.Order.Release)
+    return 0
+}
+
+test "atomic every width and under contention" {
+    var b: u8 = 200
+    var s: i8 = -5
+    var h: i16 = -300
+    var w: i32 = 7
+    var q: u64 = 0xFFFFFFFFFFFFFFFF
+    var p: ?*u8 = null
+    var f: bool = false
+    assert(atomic.load(&b, atomic.Order.Acquire) == 200 && atomic.load(&h, atomic.Order.Relaxed) == -300)
+    assert(atomic.fetch_add(&s, -3 as i8, atomic.Order.SeqCst) == -5 && s == -8)
+    assert(atomic.fetch_sub(&h, 1 as i16, atomic.Order.SeqCst) == -300 && h == -301)
+    assert(atomic.exchange(&w, 42, atomic.Order.SeqCst) == 7 && w == 42)
+    assert(atomic.compare_exchange(&w, 42, 9, atomic.Order.AcqRel) == 42 && w == 9)
+    assert(atomic.compare_exchange(&w, 42, 1, atomic.Order.AcqRel) == 9 && w == 9)
+    assert(atomic.fetch_add(&q, 1 as u64, atomic.Order.SeqCst) == 0xFFFFFFFFFFFFFFFF && q == 0)
+    atomic.store(&f, true, atomic.Order.SeqCst)
+    atomic.store(&w, 5, atomic.Order.Release)
+    assert(atomic.load(&f, atomic.Order.SeqCst) && w == 5)
+    assert(atomic.exchange(&p, &b, atomic.Order.SeqCst) == null && p == &b)
+    assert(atomic.fetch_or(&b, 0x0F as u8, atomic.Order.Relaxed) == 200 && b == 207)
+    assert(atomic.fetch_and(&b, 0xF0 as u8, atomic.Order.Relaxed) == 207 && b == 192)
+    assert(atomic.fetch_xor(&h, -1 as i16, atomic.Order.Relaxed) == -301 && h == 300)
+    atomic.fence(atomic.Order.SeqCst)
+    atomic.fence(atomic.Order.Acquire)
+    var ts: [4]sync.Thread = [sync.spawn(work, 0 as *u8), sync.spawn(work, 1 as *u8), sync.spawn(work, 2 as *u8), sync.spawn(work, 3 as *u8)]
+    loop t in ts[0..4] {
+        t.join()
+    }
+    outln_i64(COUNT16 as i64)
+    outln_i64(BITS as i64)
+    outln_i64(TICKET as i64)
+    outln_i64(DONE)
+    assert(same_text(printed(), "40000\n0\n4000\n4\n"))
+}

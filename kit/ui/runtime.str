@@ -1,0 +1,715 @@
+//! Unified Game UI Screen Runtime (`Session`) joining `template`, `style`, `layout`,
+//! `kit.text.label`, `input`, and `draw` into one consistent measure, paint, and hit-test tree.
+//!
+//! Ownership & Lifetime Contract:
+//! - Host owns `label.Context`, `atlas.Atlas`, device image textures, and `draw.DrawList`.
+//!   Multiple `Session`s may share one `Context`, one `Atlas` frame, and append to one `DrawList`.
+//!   `Session` never clears host commands or acknowledges `atlas.Atlas` uploads.
+//! - `Session` owns its `template.Screen`, its `label.Label` pool (indexed by integer slot,
+//!   never storing raw pointers into growable arrays), its `input.Router`, and its action queue.
+//! - Source XML/CSS bytes passed to `load`/`reload` are copied by `template.Screen` and may be
+//!   freed by the caller immediately after the call returns.
+//! - `ActionEvent` slices returned by `actions()` remain valid until `clear_actions()`, `dispatch()`,
+//!   `reload()`, or `free()`.
+use kit.text.atlas
+use kit.text.font
+use kit.text.label
+use kit.text.typography
+use kit.ui.draw
+use kit.ui.input
+use kit.ui.layout as lo
+use kit.ui.style
+use kit.ui.template
+use std.math
+use std.mem
+use std.str as strings
+use std.vec
+
+/// Stable FNV-1a 64-bit hash for string element IDs -> `input.WidgetId` (never 0).
+up fn hash_widget_id(name: str, fallback_idx: i64) -> input.WidgetId {
+    if name.len == 0 {
+        return ((fallback_idx as u64) + 0x100000000) as input.WidgetId
+    }
+    var h: u64 = 14695981039346656037
+    loop i in 0..name.len {
+        h = (h ^ (name[i] as u64)) *% 1099511628211
+    }
+    if h == 0 { h = 1 }
+    return h as input.WidgetId
+}
+
+/// Typed action emitted by a `Session` when an interactive control activates or changes.
+up type ActionEvent = {
+    screen_id: u32 = 0,
+    widget_id: input.WidgetId = input.NO_WIDGET,
+    action: str = "",
+    node_id: str = "",
+    num_val: f64 = 0.0,
+    bool_val: bool = false,
+}
+
+/// Read-only semantic snapshot of one laid-out node for accessibility and verification.
+up type SemanticNode = {
+    node_id: str = "",
+    role: str = "",
+    text: str = "",
+    action: str = "",
+    bounds_px: draw.PxRect = draw.PxRect {},
+    clip_px: draw.PxRect = draw.PxRect {},
+    visible: bool = true,
+    enabled: bool = true,
+    focused: bool = false,
+    hovered: bool = false,
+    pressed: bool = false,
+}
+
+/// Per-node runtime sidecar indexed parallel to `screen.nodes` (no pointers into growable arrays).
+type NodeRuntime = {
+    widget_id: input.WidgetId = input.NO_WIDGET,
+    label_slot: i32 = -1,
+    disabled: bool = false,
+    checked: bool = false,
+    pass_through: bool = false,
+    restyled: bool = false,  // re-resolved in the current sync_states pass
+}
+
+/// Complete authored screen runtime session.
+up type Session = {
+    screen_id: u32 = 0,
+    loaded: bool = false,
+    screen: template.Screen,
+    rt_nodes: vec.Vec[NodeRuntime],
+    labels: vec.Vec[label.Label],
+    router: input.Router,
+    action_queue: vec.Vec[ActionEvent],
+    // Viewport & DPI state
+    viewport_w_px: i32 = 1280,
+    viewport_h_px: i32 = 720,
+    scale: f64 = 1.0,
+    text_scale: f64 = 1.0,
+    safe_insets: lo.Edges = lo.Edges {},
+    // Instrumentation counters (opt-in inspection, real counts)
+    paint_calls: i64 = 0,
+    state_recomputes: i64 = 0,
+    data_updates: i64 = 0,
+    // Temporary context pointer only live during `layout()`
+    active_lctx: ?*label.Context = null,
+    alloc: mem.Allocator,
+}
+
+up fn Session.new(alloc: mem.Allocator, screen_id: u32) -> Session {
+    return Session {
+        screen_id: screen_id,
+        screen: template.Screen.new(alloc),
+        rt_nodes: vec.Vec.new[NodeRuntime](alloc),
+        labels: vec.Vec.new[label.Label](alloc),
+        router: input.Router.new(alloc),
+        action_queue: vec.Vec.new[ActionEvent](alloc),
+        alloc: alloc,
+    }
+}
+
+fn free_labels(labels: *vec.Vec[label.Label]) {
+    loop i in 0..labels.len { labels.ptr[i].free() }
+    labels.len = 0
+}
+
+up fn Session.free(s: *Session) {
+    free_labels(&s.labels)
+    s.labels.free()
+    s.rt_nodes.free()
+    s.action_queue.free()
+    s.router.free()
+    s.screen.free()
+    s.loaded = false
+}
+
+fn make_label_style(s: *Session, rs: *style.ResolvedStyle) -> label.Style {
+    return label.Style {
+        font: font.Spec {
+            family: "Segoe UI",
+            size: rs.text.font_size * s.text_scale,
+            weight: rs.text.font_weight,
+        },
+        scale: s.scale,
+        wrap: true,
+        overflow: typography.Overflow.Ellipsis,
+    }
+}
+
+fn rebuild_node_runtime(s: *Session) {
+    free_labels(&s.labels)
+    s.rt_nodes.len = 0
+    loop i in 0..s.screen.nodes.len {
+        let sn = &s.screen.nodes.ptr[i]
+        let id_str = s.screen.node_id_str(i)
+        let wid = hash_widget_id(id_str, i)
+        var lslot: i32 = -1
+        let needs_lbl = sn.kind == template.ElemKind.Label ||
+                        (sn.kind == template.ElemKind.Button && sn.resolved_text.len > 0)
+        if needs_lbl {
+            lslot = s.labels.len as i32
+            var lbl = label.Label.new(s.alloc)
+            lbl.set_style(make_label_style(s, &sn.resolved))
+            lbl.set_text(sn.resolved_text)
+            s.labels.push(lbl)
+            let ln = s.screen.tree.node(sn.layout_id)
+            if ln != null { ln.is_text = true }
+        }
+        let is_dis = (sn.states & style.STATE_DISABLED) != 0
+        s.rt_nodes.push(NodeRuntime {
+            widget_id: wid,
+            label_slot: lslot,
+            disabled: is_dis,
+            pass_through: sn.kind != template.ElemKind.Button && sn.action_name.len == 0,
+        })
+    }
+}
+
+/// Loads an authored XML template + CSS stylesheet into `s`.
+/// Source bytes may be released by the caller immediately after `load` returns.
+up fn Session.load(
+    s: *Session,
+    xml_src: str,
+    css_src: str,
+    host: template.HostResolver,
+    data: *template.DataStore,
+) -> void ! template.LoadError {
+    var sc = template.compile(xml_src, css_src, host, data, s.alloc) catch |e| {
+        return err(e)
+    }
+    s.screen.free()
+    s.screen = sc
+    s.loaded = true
+    s.action_queue.len = 0
+    rebuild_node_runtime(s)
+    return ok()
+}
+
+/// Transactional in-memory reload: validates candidate before swapping.
+/// On failure, `s` remains completely intact and interactive.
+up fn Session.reload(
+    s: *Session,
+    xml_src: str,
+    css_src: str,
+    host: template.HostResolver,
+    data: *template.DataStore,
+) -> void ! template.LoadError {
+    // Save currently focused string ID before reload
+    if s.router.focused != input.NO_WIDGET {
+        loop i in 0..s.rt_nodes.len {
+            if s.rt_nodes.ptr[i].widget_id == s.router.focused {
+                s.screen.set_focused_id(s.screen.node_id_str(i))
+                break
+            }
+        }
+    }
+    s.screen.reload(xml_src, css_src, host, data) catch |e| {
+        return err(e)
+    }
+    s.loaded = true
+    s.router.pressed = input.NO_WIDGET
+    s.router.captured = input.NO_WIDGET
+    s.action_queue.len = 0
+    rebuild_node_runtime(s)
+    // Restore focus by preserved string ID if still present
+    let fid = s.screen.focused_id()
+    if fid.len > 0 {
+        s.router.focused = hash_widget_id(fid, 0)
+    }
+    return ok()
+}
+
+up fn Session.set_viewport(s: *Session, width_px: i32, height_px: i32, scale: f64, safe_insets: lo.Edges) {
+    let scale_changed = math.abs_f64(s.scale - scale) > 1e-6
+    s.viewport_w_px = width_px
+    s.viewport_h_px = height_px
+    s.scale = scale
+    s.safe_insets = safe_insets
+    if scale_changed && s.loaded {
+        loop i in 0..s.screen.nodes.len {
+            let slot = s.rt_nodes.ptr[i].label_slot
+            if slot >= 0 {
+                s.labels.ptr[slot as i64].set_style(make_label_style(s, &s.screen.nodes.ptr[i].resolved))
+                s.screen.tree.mark_measure_dirty(s.screen.nodes.ptr[i].layout_id)
+            }
+        }
+    }
+}
+
+up fn Session.set_text_scale(s: *Session, text_scale: f64) {
+    if !(text_scale > 0.0) || math.abs_f64(s.text_scale - text_scale) <= 1e-6 { return }
+    s.text_scale = text_scale
+    if !s.loaded { return }
+    loop i in 0..s.screen.nodes.len {
+        let slot = s.rt_nodes.ptr[i].label_slot
+        if slot >= 0 {
+            s.labels.ptr[slot as i64].set_style(make_label_style(s, &s.screen.nodes.ptr[i].resolved))
+            s.screen.tree.mark_measure_dirty(s.screen.nodes.ptr[i].layout_id)
+        }
+    }
+}
+
+fn binding_key(expr: str) -> ?str {
+    if expr.len >= 3 && expr[0] == '{' && expr[expr.len - 1] == '}' {
+        return strings.trim(expr[1..(expr.len - 1)])
+    }
+    return null
+}
+
+/// Synchronizes live `{key}` bindings (text, progress, visibility) from `data` in place
+/// without reparsing XML/CSS, dirtying only affected nodes.
+up fn Session.sync_data(s: *Session, data: *template.DataStore) {
+    if !s.loaded { return }
+    s.data_updates += 1
+    loop i in 0..s.screen.nodes.len {
+        let sn = &s.screen.nodes.ptr[i]
+        let rt = &s.rt_nodes.ptr[i]
+        // 1. Conditional visibility `if="{flag}"`
+        if sn.if_expr.len > 0 {
+            let ik = binding_key(sn.if_expr)
+            if ik != null {
+                let de = data.find(ik)
+                let want = if de != null && de.bool_val { lo.Visibility.Visible } else { lo.Visibility.Collapsed }
+                let ln = s.screen.tree.node(sn.layout_id)
+                if ln != null && ln.style.visibility != want {
+                    ln.style.visibility = want
+                    s.screen.tree.mark_measure_dirty(sn.layout_id)
+                }
+            }
+        }
+        // 2. Text binding `text="{key}"`
+        if sn.text_expr.len > 0 {
+            let tk = binding_key(sn.text_expr)
+            if tk != null {
+                let de = data.find(tk)
+                let nv = if de != null { de.str_val } else { "" }
+                if !strings.eq(sn.resolved_text, nv) {
+                    sn.resolved_text = nv
+                    if rt.label_slot >= 0 {
+                        s.labels.ptr[rt.label_slot as i64].set_text(nv)
+                        s.screen.tree.mark_measure_dirty(sn.layout_id)
+                    }
+                }
+            }
+        }
+        // 3. Progress value binding `value="{key}"`
+        if sn.val_expr.len > 0 {
+            let vk = binding_key(sn.val_expr)
+            if vk != null {
+                let de = data.find(vk)
+                if de != null {
+                    let nv = math.clamp_f64(de.num_val, 0.0, 1.0)
+                    if math.abs_f64(sn.progress_val - nv) > 1e-6 {
+                        sn.progress_val = nv
+                        s.screen.tree.mark_paint_dirty(sn.layout_id)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sets disabled state on a node by ID without reparsing.
+up fn Session.set_disabled(s: *Session, id_name: str, disabled: bool) {
+    loop i in 0..s.screen.nodes.len {
+        if strings.eq(s.screen.node_id_str(i), id_name) {
+            s.rt_nodes.ptr[i].disabled = disabled
+            return
+        }
+    }
+}
+
+/// Sets checked state on a node by ID without reparsing.
+up fn Session.set_checked(s: *Session, id_name: str, checked: bool) {
+    loop i in 0..s.screen.nodes.len {
+        if strings.eq(s.screen.node_id_str(i), id_name) {
+            s.rt_nodes.ptr[i].checked = checked
+            return
+        }
+    }
+}
+
+/// Updates CSS pseudo-states (`:hover`, `:focus`, `:pressed`, `:checked`, `:disabled`) from
+/// router & widget state. Re-resolves affected rules and only dirties layout if metrics changed.
+up fn Session.sync_states(s: *Session) {
+    if !s.loaded { return }
+    loop i in 0..s.screen.nodes.len {
+        let sn = &s.screen.nodes.ptr[i]
+        let rt = &s.rt_nodes.ptr[i]
+        var st: u8 = 0
+        if s.router.hovered == rt.widget_id { st = st | style.STATE_HOVER }
+        if s.router.focused == rt.widget_id { st = st | style.STATE_FOCUS }
+        if s.router.pressed == rt.widget_id { st = st | style.STATE_PRESSED }
+        if rt.checked { st = st | style.STATE_CHECKED }
+        if rt.disabled { st = st | style.STATE_DISABLED }
+        // Nodes are stored parents first, so a parent re-resolved in this pass is already
+        // marked: its children re-resolve too, for inherited text and parent-state selectors.
+        let parent_restyled = sn.parent_idx >= 0 && s.rt_nodes.ptr[sn.parent_idx].restyled
+        rt.restyled = false
+        if st == sn.states && !parent_restyled { continue }
+
+        rt.restyled = true
+        sn.states = st
+        s.state_recomputes += 1
+        var inh = style.InheritedText {}
+        var q = style.NodeQuery {
+            elem: sn.elem_name,
+            class_name: sn.class_name,
+            id_name: s.screen.node_id_str(i),
+            states: st,
+        }
+        if sn.parent_idx >= 0 {
+            let p = &s.screen.nodes.ptr[sn.parent_idx]
+            inh = p.resolved.text
+            q.parent_elem = p.elem_name
+            q.parent_class = p.class_name
+            q.parent_id = s.screen.node_id_str(sn.parent_idx)
+            q.parent_states = p.states
+        }
+        var next_rs = s.screen.sheet.resolve(q, inh)
+        if sn.kind == template.ElemKind.Row { next_rs.layout.display = lo.Display.Row } else if sn.kind == template.ElemKind.Column { next_rs.layout.display = lo.Display.Column } else if sn.kind == template.ElemKind.Overlay { next_rs.layout.display = lo.Display.Overlay }
+        if sn.kind == template.ElemKind.Icon && sn.has_icon {
+            if next_rs.layout.width.unit == lo.SizeUnit.Auto { next_rs.layout.width = lo.sz_px(sn.icon_ref.src.w as f64) }
+            if next_rs.layout.height.unit == lo.SizeUnit.Auto { next_rs.layout.height = lo.sz_px(sn.icon_ref.src.h as f64) }
+        }
+        let geom_changed = style.affects_layout(&sn.resolved, &next_rs)
+        sn.resolved = next_rs
+        if geom_changed {
+            let ln = s.screen.tree.node(sn.layout_id)
+            if ln != null { ln.style = next_rs.layout }
+            if rt.label_slot >= 0 {
+                s.labels.ptr[rt.label_slot as i64].set_style(make_label_style(s, &next_rs))
+            }
+            s.screen.tree.mark_measure_dirty(sn.layout_id)
+        } else {
+            s.screen.tree.mark_paint_dirty(sn.layout_id)
+        }
+    }
+}
+
+/// Pointer-safe measure callback: looks up `Session.labels` by integer slot (never raw label pointer).
+fn session_measure_cb(raw_ctx: ?*u8, node_id: lo.NodeId, avail_w: f64) -> lo.TextMeasure {
+    if raw_ctx == null { return lo.TextMeasure {} }
+    let s = raw_ctx as *Session
+    let lctx = s.active_lctx
+    if lctx == null { return lo.TextMeasure {} }
+    let idx = node_id as i32 as i64
+    if idx < 0 || idx >= s.rt_nodes.len { return lo.TextMeasure {} }
+    let slot = s.rt_nodes.ptr[idx].label_slot
+    if slot < 0 || (slot as i64) >= s.labels.len { return lo.TextMeasure {} }
+    let max_w = if avail_w > 0.0 { math.floor(avail_w) as i32 } else { 0 as i32 }
+    let m = s.labels.ptr[slot as i64].measure(lctx, label.Constraints { max_width: max_w })
+    if m == null { return lo.TextMeasure {} }
+    return lo.TextMeasure { width: m.width, height: m.height, baseline: m.baseline }
+}
+
+/// Walks the layout tree in exact paint order to register interactive items with `s.router`,
+/// honoring inherited visibility, disabled state, and effective clip bounds.
+fn register_router_subtree(s: *Session, idx: i64, parent_clip: draw.PxRect, parent_disabled: bool) {
+    let sn = &s.screen.nodes.ptr[idx]
+    let ln = s.screen.tree.node(sn.layout_id)
+    if ln == null || ln.style.visibility != lo.Visibility.Visible { return }
+
+    let rt = &s.rt_nodes.ptr[idx]
+    let eff_disabled = parent_disabled || rt.disabled
+    let eff_clip = draw.PxRect.intersect(parent_clip, ln.clip_px)
+
+    let is_interactive = sn.kind == template.ElemKind.Button || sn.action_name.len > 0
+    if is_interactive {
+        s.router.push_item(input.Item {
+            id: rt.widget_id,
+            scope: 0,
+            bounds_px: ln.px_rect,
+            clip_px: eff_clip,
+            visible: true,
+            disabled: eff_disabled,
+            pass_through: false,
+            focusable: true,
+            clickable: true,
+            action: sn.action_name,
+        })
+    }
+
+    var child_clip = eff_clip
+    if ln.style.overflow == lo.Overflow.Clip || ln.style.overflow == lo.Overflow.Scroll {
+        child_clip = draw.PxRect.intersect(child_clip, ln.px_rect)
+    }
+    var ch = ln.first_child
+    loop ch >= 0 {
+        register_router_subtree(s, ch as i64, child_clip, eff_disabled)
+        ch = s.screen.tree.nodes.ptr[ch as i64].next_sibling
+    }
+}
+
+/// Runs state sync, layout (measure + arrange with real text metrics), and router registration.
+up fn Session.prepare_layout(s: *Session, lctx: *label.Context) -> bool {
+    if !s.loaded || s.viewport_w_px <= 0 || s.viewport_h_px <= 0 { return false }
+    s.sync_states()
+    s.active_lctx = lctx
+    let tm = lo.TextMeasurer { ctx: s as *u8, measure: session_measure_cb }
+    let ok_l = s.screen.tree.layout(s.viewport_w_px, s.viewport_h_px, s.scale, s.safe_insets, tm)
+    s.active_lctx = null
+    if !ok_l { return false }
+
+    // Rebuild router items in exact paint order using snapped physical bounds
+    s.router.begin_frame()
+    if s.screen.nodes.len > 0 {
+        let vp_clip = draw.px_rect(0, 0, s.viewport_w_px, s.viewport_h_px)
+        register_router_subtree(s, 0, vp_clip, false)
+    }
+    s.router.end_frame()
+    return true
+}
+
+/// Routes one abstract `input.InputEvent` through `s.router` and queues any resulting `ActionEvent`.
+up fn Session.dispatch(s: *Session, ev: input.InputEvent) -> input.RouteResult {
+    let res = s.router.dispatch(ev)
+    if res.activated_id != input.NO_WIDGET {
+        var nid = ""
+        loop i in 0..s.rt_nodes.len {
+            if s.rt_nodes.ptr[i].widget_id == res.activated_id {
+                nid = s.screen.node_id_str(i)
+                break
+            }
+        }
+        s.action_queue.push(ActionEvent {
+            screen_id: s.screen_id,
+            widget_id: res.activated_id,
+            action: res.activated_action,
+            node_id: nid,
+        })
+    }
+    return res
+}
+
+up fn Session.actions(s: *Session) -> []ActionEvent {
+    return s.action_queue.ptr[0..s.action_queue.len]
+}
+
+up fn Session.clear_actions(s: *Session) {
+    s.action_queue.len = 0
+}
+
+/// Subtree DFS paint: honors inherited visibility, clips, opacity (applied once per ancestor),
+/// and emits real Solid, Image, NineSlice, and Text commands using `ln.px_rect`.
+fn paint_subtree(
+    s: *Session,
+    idx: i64,
+    lctx: *label.Context,
+    pages: *atlas.Atlas,
+    dl: *draw.DrawList,
+) {
+    let sn = &s.screen.nodes.ptr[idx]
+    let ln = s.screen.tree.node(sn.layout_id)
+    if ln == null || ln.style.visibility != lo.Visibility.Visible { return }
+    let rt = &s.rt_nodes.ptr[idx]
+
+    let pushed_op = sn.resolved.opacity < 0.999
+    if pushed_op {
+        _ = dl.push_opacity(math.clamp_f64(sn.resolved.opacity * 255.0 + 0.5, 0.0, 255.0) as u8)
+    }
+
+    let r = ln.px_rect
+    if sn.resolved.bg.kind == style.BgKind.Solid {
+        dl.push_solid_px(r, sn.resolved.bg.color)
+    } else if sn.resolved.bg.kind == style.BgKind.Image && sn.has_bg_img {
+        _ = dl.push_image_px(r, sn.bg_img_ref.spec, sn.bg_img_ref.src, sn.resolved.bg.color)
+    } else if sn.resolved.bg.kind == style.BgKind.NineSlice && sn.has_bg_img {
+        let b = sn.resolved.bg.border
+        _ = dl.push_nine_slice_px(
+            r,
+            draw.NineSlice {
+                image: sn.bg_img_ref.spec,
+                src: sn.bg_img_ref.src,
+                src_borders: draw.Borders { left: b, top: b, right: b, bottom: b },
+                dst_borders: draw.Borders { left: b, top: b, right: b, bottom: b },
+                fill_center: true,
+            },
+            sn.resolved.bg.color,
+        )
+    }
+
+    if sn.kind == template.ElemKind.Icon && sn.has_icon {
+        _ = dl.push_image_px(r, sn.icon_ref.spec, sn.icon_ref.src, sn.resolved.text.color)
+    } else if sn.kind == template.ElemKind.Progress {
+        let pw = math.round((r.right - r.left) as f64 * math.clamp_f64(sn.progress_val, 0.0, 1.0)) as i32
+        if pw > 0 {
+            dl.push_solid_px(draw.px_rect(r.left, r.top, r.left + pw, r.bottom), sn.resolved.text.color)
+        }
+    }
+
+    // Emit real text quads for Label or Button caption
+    if rt.label_slot >= 0 && sn.resolved_text.len > 0 {
+        let eff_clip = dl.current_clip()
+        if !eff_clip.empty() {
+            let max_w = if ln.rect.w > 0.0 { math.floor(ln.rect.w) as i32 } else { 0 as i32 }
+            let a_clip = atlas.Rect { left: eff_clip.left, top: eff_clip.top, right: eff_clip.right, bottom: eff_clip.bottom }
+            let pad_l = lo.px_f64(ln.style.padding.left, s.scale)
+            let pad_t = lo.px_f64(ln.style.padding.top, s.scale)
+            let lbl = &s.labels.ptr[rt.label_slot as i64]
+            if lbl.prepare(lctx, pages, label.Constraints { max_width: max_w }, r.left + pad_l, r.top + pad_t, a_clip, sn.resolved.text.color.rgb, sn.resolved.text.color.a) {
+                dl.push_text_quads_px(0, 0, lbl.quads())
+            }
+        }
+    }
+
+    let pushed_clip = ln.style.overflow == lo.Overflow.Clip || ln.style.overflow == lo.Overflow.Scroll
+    if pushed_clip {
+        _ = dl.push_clip_px(r)
+    }
+
+    var ch = ln.first_child
+    loop ch >= 0 {
+        paint_subtree(s, ch as i64, lctx, pages, dl)
+        ch = s.screen.tree.nodes.ptr[ch as i64].next_sibling
+    }
+
+    if pushed_clip { _ = dl.pop_clip() }
+    if pushed_op { _ = dl.pop_opacity() }
+}
+
+/// Appends the screen's ordered `Solid`, `Image`, and `Text` commands into `dl`.
+/// Preserves the host's existing commands, clip stack, and opacity stack.
+/// Caller must have called `pages.begin_frame()` and remains responsible for `pages.ack()` & `end_frame()`.
+up fn Session.paint(s: *Session, lctx: *label.Context, pages: *atlas.Atlas, dl: *draw.DrawList) {
+    if !s.loaded || s.screen.nodes.len == 0 { return }
+    s.paint_calls += 1
+    let clip_depth = dl.clip_stack.len
+    let op_depth = dl.opacity_stack.len
+    paint_subtree(s, 0, lctx, pages, dl)
+    // Guarantee balanced stacks on exit
+    loop dl.clip_stack.len > clip_depth { _ = dl.pop_clip() }
+    loop dl.opacity_stack.len > op_depth { _ = dl.pop_opacity() }
+}
+
+fn elem_role(k: template.ElemKind) -> str {
+    if k == template.ElemKind.Button { return "button" }
+    if k == template.ElemKind.Label { return "label" }
+    if k == template.ElemKind.Icon { return "image" }
+    if k == template.ElemKind.Progress { return "progressbar" }
+    return "group"
+}
+
+fn collect_semantic_subtree(s: *Session, idx: i64, parent_visible: bool, parent_disabled: bool, out: *vec.Vec[SemanticNode]) {
+    let sn = &s.screen.nodes.ptr[idx]
+    let ln = s.screen.tree.node(sn.layout_id)
+    if ln == null { return }
+    let rt = &s.rt_nodes.ptr[idx]
+    let vis = parent_visible && (ln.style.visibility == lo.Visibility.Visible)
+    let dis = parent_disabled || rt.disabled
+    out.push(SemanticNode {
+        node_id: s.screen.node_id_str(idx),
+        role: elem_role(sn.kind),
+        text: sn.resolved_text,
+        action: sn.action_name,
+        bounds_px: ln.px_rect,
+        clip_px: ln.clip_px,
+        visible: vis,
+        enabled: !dis,
+        focused: s.router.focused == rt.widget_id,
+        hovered: s.router.hovered == rt.widget_id,
+        pressed: s.router.pressed == rt.widget_id,
+    })
+    var ch = ln.first_child
+    loop ch >= 0 {
+        collect_semantic_subtree(s, ch as i64, vis, dis, out)
+        ch = s.screen.tree.nodes.ptr[ch as i64].next_sibling
+    }
+}
+
+/// Captures a read-only semantic snapshot of all nodes in paint order.
+up fn Session.snapshot(s: *Session, out: *vec.Vec[SemanticNode]) {
+    out.len = 0
+    if !s.loaded || s.screen.nodes.len == 0 { return }
+    collect_semantic_subtree(s, 0, true, false, out)
+}
+
+// ===========================================================================
+// Multi-layer ScreenStack (nonmodal HUD + stacked modals / popups / dialogs)
+// ===========================================================================
+
+up type LayerEntry = {
+    session: *Session,
+    modal: bool = false,
+    dismissible: bool = true,
+    saved_focus: input.WidgetId = input.NO_WIDGET,
+}
+
+/// Manages a stack of `Session` layers (e.g. nonmodal HUD -> pause modal -> settings -> confirm dialog).
+/// Traps input in the topmost modal layer, restores focus on pop, and paints bottom-to-top into one DrawList.
+up type ScreenStack = {
+    layers: vec.Vec[LayerEntry],
+}
+
+up fn ScreenStack.new(alloc: mem.Allocator) -> ScreenStack {
+    return ScreenStack { layers: vec.Vec.new[LayerEntry](alloc) }
+}
+
+up fn ScreenStack.free(st: *ScreenStack) {
+    st.layers.free()
+}
+
+up fn ScreenStack.push(st: *ScreenStack, sess: *Session, modal: bool, dismissible: bool) {
+    var saved = input.NO_WIDGET
+    if st.layers.len > 0 {
+        let prev = st.layers.ptr[st.layers.len - 1].session
+        saved = prev.router.focused
+        if modal {
+            prev.router.pressed = input.NO_WIDGET
+            prev.router.captured = input.NO_WIDGET
+            prev.router.hovered = input.NO_WIDGET
+        }
+    }
+    st.layers.push(LayerEntry { session: sess, modal: modal, dismissible: dismissible, saved_focus: saved })
+}
+
+up fn ScreenStack.pop(st: *ScreenStack) -> bool {
+    if st.layers.len == 0 { return false }
+    let top = st.layers.ptr[st.layers.len - 1]
+    st.layers.len -= 1
+    if st.layers.len > 0 {
+        let below = st.layers.ptr[st.layers.len - 1].session
+        below.router.focused = top.saved_focus
+    }
+    return true
+}
+
+/// Routes `ev` top-down, stopping at the topmost modal layer (so gameplay never receives consumed input).
+/// On `InputKind.Cancel`, closes the topmost dismissible modal layer automatically.
+up fn ScreenStack.dispatch(st: *ScreenStack, ev: input.InputEvent) -> input.RouteResult {
+    if st.layers.len == 0 { return input.RouteResult {} }
+    var i = st.layers.len - 1
+    loop i >= 0 {
+        let layer = &st.layers.ptr[i]
+        let res = layer.session.dispatch(ev)
+        if ev.kind == input.InputKind.Cancel && layer.modal && layer.dismissible {
+            _ = st.pop()
+            var out = res
+            out.consumed = true
+            out.cancelled = true
+            out.needs_redraw = true
+            return out
+        }
+        if res.consumed || layer.modal {
+            var out = res
+            if layer.modal { out.consumed = true }
+            return out
+        }
+        i -= 1
+    }
+    return input.RouteResult {}
+}
+
+up fn ScreenStack.prepare_all(st: *ScreenStack, lctx: *label.Context) -> bool {
+    loop i in 0..st.layers.len {
+        if !st.layers.ptr[i].session.prepare_layout(lctx) { return false }
+    }
+    return true
+}
+
+up fn ScreenStack.paint_all(st: *ScreenStack, lctx: *label.Context, pages: *atlas.Atlas, dl: *draw.DrawList) {
+    loop i in 0..st.layers.len {
+        st.layers.ptr[i].session.paint(lctx, pages, dl)
+    }
+}

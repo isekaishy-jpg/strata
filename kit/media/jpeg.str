@@ -1,0 +1,443 @@
+//! Pure-Strata Baseline DCT JPEG (`SOF0`) decoder into straight-alpha RGBA8 pixels.
+//! Supports 8-bit grayscale and YCbCr (4:4:4, 4:2:2, 4:2:0), DHT, DQT, DRI/RST markers,
+//! and separable 8x8 inverse DCT. Zero external or OS dependencies.
+use std.math
+use std.mem
+
+up type JpegErr =
+    | InvalidSignature
+    | InvalidDimensions
+    | UnsupportedFormat
+    | CorruptStream
+
+up type JpegInfo = {
+    width: u32,
+    height: u32,
+    components: u8,
+}
+
+type HuffTable = {
+    valid: bool = false,
+    counts: [16]i32 = [0; 16],
+    symbols: [256]u8 = [0; 256],
+    maxcode: [17]i32 = [0; 17],
+    valptr: [17]i32 = [0; 17],
+    mincode: [17]i32 = [0; 17],
+}
+
+type Comp = {
+    id: u8 = 0,
+    h_samp: i32 = 1,
+    v_samp: i32 = 1,
+    qt_id: i32 = 0,
+    dc_id: i32 = 0,
+    ac_id: i32 = 0,
+    dc_pred: i32 = 0,
+}
+
+type BitReader = {
+    data: []u8,
+    pos: i64 = 0,
+    buf: u64 = 0,
+    bits: i32 = 0,
+    eof: bool = false,
+}
+
+let ZIGZAG: [64]i32 = [
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+fn read_u16_be(d: []u8, at: i64) -> i64 {
+    return ((d[at] as i64) << 8) | (d[at + 1] as i64)
+}
+
+fn build_huff(ht: *HuffTable) {
+    var code: i32 = 0
+    var idx: i32 = 0
+    loop bits in 1..17 {
+        let cnt = ht.counts[bits - 1]
+        if cnt == 0 {
+            ht.maxcode[bits] = -1
+            ht.mincode[bits] = 0
+            ht.valptr[bits] = 0
+        } else {
+            ht.valptr[bits] = idx
+            ht.mincode[bits] = code
+            code += cnt - 1
+            ht.maxcode[bits] = code
+            code += 1
+            idx += cnt
+        }
+        code = code << 1
+    }
+    ht.valid = true
+}
+
+fn BitReader.refill(br: *BitReader) {
+    loop br.bits <= 24 {
+        if br.pos >= br.data.len {
+            br.eof = true
+            return
+        }
+        let b = br.data[br.pos]
+        br.pos += 1
+        if b == 0xff {
+            if br.pos >= br.data.len { br.eof = true; return }
+            let next = br.data[br.pos]
+            if next == 0x00 {
+                br.pos += 1
+            } else {
+                // Hit a marker (EOI or RST); rewind before 0xff and pad zeros
+                br.pos -= 1
+                br.eof = true
+                return
+            }
+        }
+        br.buf = (br.buf << 8) | (b as u64)
+        br.bits += 8
+    }
+}
+
+fn BitReader.get_bits(br: *BitReader, n: i32) -> i32 {
+    if n == 0 { return 0 }
+    if br.bits < n { br.refill() }
+    if br.bits < n {
+        // Pad with zeros if truncated at end of scan
+        let shift = n - br.bits
+        let v = if br.bits > 0 { (br.buf & ((1 as u64 << br.bits as u64) - 1)) << shift as u64 } else { 0 }
+        br.bits = 0
+        return v as i32
+    }
+    br.bits -= n
+    return ((br.buf >> br.bits as u64) & ((1 as u64 << n as u64) - 1)) as i32
+}
+
+fn BitReader.decode_huff(br: *BitReader, ht: *HuffTable) -> i32 {
+    var code: i32 = 0
+    loop bits in 1..17 {
+        let bit = br.get_bits(1)
+        code = (code << 1) | bit
+        if ht.maxcode[bits] >= 0 && code <= ht.maxcode[bits] {
+            let idx = ht.valptr[bits] + (code - ht.mincode[bits])
+            if idx >= 0 && idx < 256 { return ht.symbols[idx] as i32 }
+            return -1
+        }
+    }
+    return -1
+}
+
+fn extend_sign(val: i32, bits: i32) -> i32 {
+    if bits == 0 { return 0 }
+    let vt: i32 = (1 as i32) << (bits - 1)
+    if val < vt { return val + ((-1 as i32) << bits) + 1 }
+    return val
+}
+
+// Separable 8x8 IDCT using precomputed cosine table
+fn idct_8x8(coeff: []i32, out: []u8, cos_tbl: []f64) {
+    var tmp: [64]f64 = [0.0; 64]
+    loop y in 0..8 {
+        loop x in 0..8 {
+            var sum = 0.0
+            loop u in 0..8 {
+                let c = coeff[y * 8 + u] as f64
+                if c != 0.0 {
+                    sum += c * cos_tbl[x * 8 + u]
+                }
+            }
+            tmp[y * 8 + x] = sum
+        }
+    }
+    loop x in 0..8 {
+        loop y in 0..8 {
+            var sum = 0.0
+            loop v in 0..8 {
+                sum += tmp[v * 8 + x] * cos_tbl[y * 8 + v]
+            }
+            let val = math.clamp_f64(math.round(sum * 0.25 + 128.0), 0.0, 255.0) as u8
+            out[y * 8 + x] = val
+        }
+    }
+}
+
+fn decode_block(br: *BitReader, dc_ht: *HuffTable, ac_ht: *HuffTable, qt: []i32, dc_pred: *i32, out: []u8, cos_tbl: []f64) -> bool {
+    var zz: [64]i32 = [0; 64]
+    let t = br.decode_huff(dc_ht)
+    if t < 0 || t > 15 { return false }
+    let diff = extend_sign(br.get_bits(t), t)
+    dc_pred.* += diff
+    zz[0] = dc_pred.* * qt[0]
+
+    var k: i32 = 1
+    loop k < 64 {
+        let rs = br.decode_huff(ac_ht)
+        if rs < 0 { return false }
+        let r = (rs >> 4) & 15
+        let s = rs & 15
+        if s == 0 {
+            if r == 15 { k += 16 } else { break }
+        } else {
+            k += r
+            if k >= 64 { return false }
+            let val = extend_sign(br.get_bits(s), s)
+            zz[ZIGZAG[k]] = val * qt[k]
+            k += 1
+        }
+    }
+    idct_8x8(zz[0..64], out, cos_tbl)
+    return true
+}
+
+fn clamp_byte(v: f64) -> u8 {
+    return math.clamp_f64(math.round(v), 0.0, 255.0) as u8
+}
+
+/// Parse a JPEG's `SOF0` header to inspect dimensions and component count without decoding pixels.
+up fn parse_header(data: []u8) -> JpegInfo ! JpegErr {
+    if data.len < 4 || data[0] != 0xff || data[1] != 0xd8 {
+        return err(JpegErr.InvalidSignature)
+    }
+    var pos: i64 = 2
+    loop pos + 4 <= data.len {
+        loop pos < data.len && data[pos] != 0xff { pos += 1 }
+        loop pos < data.len && data[pos] == 0xff { pos += 1 }
+        if pos >= data.len { break }
+        let marker = data[pos]; pos += 1
+        if marker == 0xd9 || marker == 0xda { break }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        if pos + 2 > data.len { return err(JpegErr.CorruptStream) }
+        let seg_len = read_u16_be(data, pos)
+        if seg_len < 2 || pos + seg_len > data.len { return err(JpegErr.CorruptStream) }
+        if marker == 0xc0 {
+            if seg_len < 8 { return err(JpegErr.CorruptStream) }
+            let prec = data[pos + 2]
+            let h = read_u16_be(data, pos + 3)
+            let w = read_u16_be(data, pos + 5)
+            let nc = data[pos + 7]
+            if prec != 8 || (nc != 1 && nc != 3) { return err(JpegErr.UnsupportedFormat) }
+            if w <= 0 || h <= 0 || w > 16384 || h > 16384 { return err(JpegErr.InvalidDimensions) }
+            return ok(JpegInfo { width: w as u32, height: h as u32, components: nc })
+        }
+        if marker == 0xc2 { return err(JpegErr.UnsupportedFormat) } // Progressive not supported yet
+        pos += seg_len
+    }
+    return err(JpegErr.CorruptStream)
+}
+
+/// Decode a Baseline DCT JPEG (`SOF0`) into straight-alpha RGBA8 (`width * height * 4` bytes).
+up fn decode_rgba(data: []u8, alloc: mem.Allocator) -> (JpegInfo, []u8) ! JpegErr {
+    if data.len < 4 || data[0] != 0xff || data[1] != 0xd8 {
+        return err(JpegErr.InvalidSignature)
+    }
+    var qtables: [256]i32 = [16; 256] // 4 tables x 64
+    var dc_ht: [4]HuffTable = [HuffTable {}; 4]
+    var ac_ht: [4]HuffTable = [HuffTable {}; 4]
+    var comps: [3]Comp = [Comp {}; 3]
+    var width: i64 = 0
+    var height: i64 = 0
+    var ncomp: i32 = 0
+    var restart_interval: i32 = 0
+    var sos_pos: i64 = -1
+
+    var pos: i64 = 2
+    loop pos + 2 <= data.len {
+        loop pos < data.len && data[pos] != 0xff { pos += 1 }
+        loop pos < data.len && data[pos] == 0xff { pos += 1 }
+        if pos >= data.len { break }
+        let marker = data[pos]; pos += 1
+        if marker == 0xd9 { break }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        if pos + 2 > data.len { return err(JpegErr.CorruptStream) }
+        let seg_len = read_u16_be(data, pos)
+        if seg_len < 2 || pos + seg_len > data.len { return err(JpegErr.CorruptStream) }
+        let seg_end = pos + seg_len
+        var sp = pos + 2
+
+        if marker == 0xdb { // DQT
+            loop sp < seg_end {
+                let pq_tq = data[sp]; sp += 1
+                let pq = (pq_tq >> 4) & 15
+                let tq = (pq_tq & 15) as i64
+                if pq != 0 || tq >= 4 || sp + 64 > seg_end { return err(JpegErr.UnsupportedFormat) }
+                loop i in 0..64 { qtables[tq * 64 + i] = data[sp + i] as i32 }
+                sp += 64
+            }
+        } else if marker == 0xc4 { // DHT
+            loop sp < seg_end {
+                if sp + 17 > seg_end { return err(JpegErr.CorruptStream) }
+                let tc_th = data[sp]; sp += 1
+                let tc = (tc_th >> 4) & 15
+                let th = (tc_th & 15) as i64
+                if tc > 1 || th >= 4 { return err(JpegErr.CorruptStream) }
+                let ht = if tc == 0 { &dc_ht[th] } else { &ac_ht[th] }
+                var total: i64 = 0
+                loop i in 0..16 {
+                    ht.counts[i] = data[sp + i] as i32
+                    total += ht.counts[i] as i64
+                }
+                sp += 16
+                if total > 256 || sp + total > seg_end { return err(JpegErr.CorruptStream) }
+                loop i in 0..total { ht.symbols[i] = data[sp + i] }
+                sp += total
+                build_huff(ht)
+            }
+        } else if marker == 0xdd { // DRI
+            if seg_len != 4 { return err(JpegErr.CorruptStream) }
+            restart_interval = read_u16_be(data, sp) as i32
+        } else if marker == 0xc0 { // SOF0
+            if sp + 6 > seg_end { return err(JpegErr.CorruptStream) }
+            let prec = data[sp]; sp += 1
+            height = read_u16_be(data, sp); sp += 2
+            width = read_u16_be(data, sp); sp += 2
+            ncomp = data[sp] as i32; sp += 1
+            if prec != 8 || (ncomp != 1 && ncomp != 3) { return err(JpegErr.UnsupportedFormat) }
+            if width <= 0 || height <= 0 || width > 16384 || height > 16384 || width * height > 67108864 {
+                return err(JpegErr.InvalidDimensions)
+            }
+            if sp + ncomp as i64 * 3 > seg_end { return err(JpegErr.CorruptStream) }
+            loop ci in 0..ncomp as i64 {
+                comps[ci].id = data[sp]
+                let hv = data[sp + 1]
+                comps[ci].h_samp = ((hv >> 4) & 15) as i32
+                comps[ci].v_samp = (hv & 15) as i32
+                comps[ci].qt_id = data[sp + 2] as i32
+                if comps[ci].h_samp < 1 || comps[ci].h_samp > 2 || comps[ci].v_samp < 1 || comps[ci].v_samp > 2 || comps[ci].qt_id >= 4 {
+                    return err(JpegErr.UnsupportedFormat)
+                }
+                sp += 3
+            }
+        } else if marker == 0xc2 {
+            return err(JpegErr.UnsupportedFormat) // Progressive JPEG
+        } else if marker == 0xda { // SOS
+            if width <= 0 || height <= 0 || ncomp == 0 { return err(JpegErr.CorruptStream) }
+            let ns = data[sp] as i32; sp += 1
+            if ns != ncomp || sp + ns as i64 * 2 + 3 > seg_end { return err(JpegErr.UnsupportedFormat) }
+            loop si in 0..ns as i64 {
+                let cid = data[sp]
+                let td_ta = data[sp + 1]
+                sp += 2
+                loop ci in 0..ncomp as i64 {
+                    if comps[ci].id == cid {
+                        comps[ci].dc_id = ((td_ta >> 4) & 15) as i32
+                        comps[ci].ac_id = (td_ta & 15) as i32
+                    }
+                }
+            }
+            sos_pos = seg_end
+            break
+        }
+        pos = seg_end
+    }
+    if sos_pos < 0 { return err(JpegErr.CorruptStream) }
+
+    // Verify all referenced Huffman tables exist
+    loop ci in 0..ncomp as i64 {
+        if comps[ci].dc_id >= 4 || comps[ci].ac_id >= 4 || !dc_ht[comps[ci].dc_id].valid || !ac_ht[comps[ci].ac_id].valid {
+            return err(JpegErr.CorruptStream)
+        }
+    }
+
+    // Precompute IDCT cosine table: cos_tbl[x*8 + u] = alpha(u) * cos((2x+1)*u*pi/16)
+    var cos_tbl: [64]f64 = [0.0; 64]
+    loop x in 0..8 {
+        loop u in 0..8 {
+            let alpha = if u == 0 { 0.7071067811865475 } else { 1.0 }
+            cos_tbl[x * 8 + u] = alpha * math.cos((2 * x + 1) as f64 * u as f64 * 3.141592653589793 / 16.0)
+        }
+    }
+
+    var max_h: i32 = 1
+    var max_v: i32 = 1
+    loop ci in 0..ncomp as i64 {
+        if comps[ci].h_samp > max_h { max_h = comps[ci].h_samp }
+        if comps[ci].v_samp > max_v { max_v = comps[ci].v_samp }
+    }
+    let mcu_w = (max_h * 8) as i64
+    let mcu_h = (max_v * 8) as i64
+    let mcu_cols = (width + mcu_w - 1) / mcu_w
+    let mcu_rows = (height + mcu_h - 1) / mcu_h
+
+    let out_len = width * height * 4
+    let out = mem.alloc_bytes(alloc, out_len)[0..out_len]
+    var br = BitReader { data: data, pos: sos_pos }
+    var mcu_idx: i32 = 0
+
+    // Per-MCU component scratch buffers (max 2x2 blocks = 16x16 per component)
+    var mcu_y: [256]u8 = [0; 256]
+    var mcu_cb: [256]u8 = [128; 256]
+    var mcu_cr: [256]u8 = [128; 256]
+    var blk: [64]u8 = [0; 64]
+
+    loop my in 0..mcu_rows {
+        loop mx in 0..mcu_cols {
+            if restart_interval > 0 && mcu_idx > 0 && (mcu_idx % restart_interval) == 0 {
+                // Consume RST marker and reset DC predictors
+                br.bits = 0; br.buf = 0; br.eof = false
+                loop br.pos + 1 < data.len && data[br.pos] != 0xff { br.pos += 1 }
+                if br.pos + 1 < data.len && data[br.pos] == 0xff && data[br.pos + 1] >= 0xd0 && data[br.pos + 1] <= 0xd7 {
+                    br.pos += 2
+                }
+                loop ci in 0..ncomp as i64 { comps[ci].dc_pred = 0 }
+            }
+            loop ci in 0..ncomp as i64 {
+                let c = &comps[ci]
+                let qt = qtables[c.qt_id as i64 * 64..(c.qt_id as i64 + 1) * 64]
+                let bw = (c.h_samp * 8) as i64
+                loop bv in 0..c.v_samp as i64 {
+                    loop bh in 0..c.h_samp as i64 {
+                        if !decode_block(&br, &dc_ht[c.dc_id], &ac_ht[c.ac_id], qt, &c.dc_pred, blk[0..64], cos_tbl[0..64]) {
+                            alloc.free(out.ptr, out_len as u64, 8)
+                            return err(JpegErr.CorruptStream)
+                        }
+                        loop py in 0..8 {
+                            loop px in 0..8 {
+                                let idx = (bv * 8 + py) * bw + (bh * 8 + px)
+                                if ci == 0 { mcu_y[idx] = blk[py * 8 + px] } else if ci == 1 { mcu_cb[idx] = blk[py * 8 + px] } else { mcu_cr[idx] = blk[py * 8 + px] }
+                            }
+                        }
+                    }
+                }
+            }
+            // Write MCU pixels to RGBA8 output
+            let y_bw = (comps[0].h_samp * 8) as i64
+            let cb_bw = if ncomp == 3 { (comps[1].h_samp * 8) as i64 } else { 8 }
+            let cr_bw = if ncomp == 3 { (comps[2].h_samp * 8) as i64 } else { 8 }
+            loop py in 0..mcu_h {
+                let gy = my * mcu_h + py
+                if gy >= height { break }
+                loop px in 0..mcu_w {
+                    let gx = mx * mcu_w + px
+                    if gx >= width { break }
+                    let di = (gy * width + gx) * 4
+                    let yx = px * comps[0].h_samp as i64 / max_h as i64
+                    let yy = py * comps[0].v_samp as i64 / max_v as i64
+                    let yv = mcu_y[yy * y_bw + yx] as f64
+                    if ncomp == 1 {
+                        let g = yv as u8
+                        out[di] = g; out[di + 1] = g; out[di + 2] = g; out[di + 3] = 255
+                    } else {
+                        let cbx = px * comps[1].h_samp as i64 / max_h as i64
+                        let cby = py * comps[1].v_samp as i64 / max_v as i64
+                        let crx = px * comps[2].h_samp as i64 / max_h as i64
+                        let cry = py * comps[2].v_samp as i64 / max_v as i64
+                        let cb = mcu_cb[cby * cb_bw + cbx] as f64 - 128.0
+                        let cr = mcu_cr[cry * cr_bw + crx] as f64 - 128.0
+                        out[di] = clamp_byte(yv + 1.402 * cr)
+                        out[di + 1] = clamp_byte(yv - 0.344136 * cb - 0.714136 * cr)
+                        out[di + 2] = clamp_byte(yv + 1.772 * cb)
+                        out[di + 3] = 255
+                    }
+                }
+            }
+            mcu_idx += 1
+        }
+    }
+    return ok((JpegInfo { width: width as u32, height: height as u32, components: ncomp as u8 }, out))
+}

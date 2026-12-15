@@ -1,0 +1,611 @@
+//! ASN.1 in X.690's Distinguished Encoding Rules: a strict TLV writer and a reader that copies
+//! nothing, for X.509 certificates, PKCS#8 keys and TLS structures.
+
+use std.bin
+use std.mem
+test use kit.data.codec
+test use std.str
+test use std.testing
+
+/// An identifier octet: class, constructed bit and tag number in one byte. Distinct, so a tag is
+/// not taken for a length or a value byte; context-specific ones are written `0xa0 as asn1.Tag`.
+up type Tag = distinct u8
+
+up let TAG_BOOLEAN: Tag = 0x01
+up let TAG_INTEGER: Tag = 0x02
+up let TAG_BIT_STRING: Tag = 0x03
+up let TAG_OCTET_STRING: Tag = 0x04
+up let TAG_NULL: Tag = 0x05
+up let TAG_OID: Tag = 0x06
+up let TAG_UTF8_STRING: Tag = 0x0c
+up let TAG_SEQUENCE: Tag = 0x30
+up let TAG_SET: Tag = 0x31
+
+up type Asn1Err =
+    | UnexpectedEof
+    | IndefiniteLength
+    | InvalidLength
+    | UnexpectedTag
+    | InvalidValue
+    // A tag in the high-tag-number form (its low five bits all set), which this reader does not
+    // take apart.
+    | UnsupportedTag
+
+/// One element: its tag and its contents, a view into the bytes read.
+up type Asn1Tlv = {
+    tag: Tag,
+    value: []u8,
+}
+
+up type Asn1Reader = {
+    data: []u8,
+    pos: i64,
+}
+
+// A length: one byte below 128, else 0x80 plus the count of bytes, then the length in the
+// fewest bytes, big-endian.
+fn write_der_len(w: *bin.Writer, len: i64) {
+    if len < 128 {
+        w.write_u8(len as u8)
+        return
+    }
+    var bytes: i64 = 1
+    loop bytes < 8 && (len >> (bytes * 8)) != 0 { bytes += 1 }
+    w.write_u8((0x80 | bytes) as u8)
+    var i = bytes - 1
+    loop i >= 0 {
+        w.write_u8(((len >> (i * 8)) & 0xff) as u8)
+        i -= 1
+    }
+}
+
+/// A tag and the length of contents to follow, for writing a large value in pieces after it.
+up fn asn1_write_header(w: *bin.Writer, tag: Tag, len: i64) {
+    w.write_u8(tag as u8)
+    write_der_len(w, len)
+}
+
+up fn asn1_write_tlv(w: *bin.Writer, tag: Tag, content: []u8) {
+    asn1_write_header(w, tag, content.len)
+    w.write_bytes(content)
+}
+
+up fn asn1_write_bool(w: *bin.Writer, b: bool) {
+    w.write_u8(TAG_BOOLEAN as u8)
+    w.write_u8(1)
+    if b {
+        w.write_u8(0xff)
+    } else {
+        w.write_u8(0x00)
+    }
+}
+
+up fn asn1_write_null(w: *bin.Writer) {
+    w.write_u8(TAG_NULL as u8)
+    w.write_u8(0)
+}
+
+up fn asn1_write_u64(w: *bin.Writer, val: u64) {
+    var tmp: [9]u8 = [0; 9]
+    var n: i64 = 0
+    if val == 0 {
+        tmp[0] = 0
+        n = 1
+    } else {
+        var v = val
+        var rev: [8]u8 = [0; 8]
+        var k: i64 = 0
+        loop v > 0 {
+            rev[k] = (v & 0xff) as u8
+            v >>= 8
+            k += 1
+        }
+        // Prefix 0x00 if MSB is set so DER signed integer stays non-negative
+        if (rev[k - 1] & 0x80) != 0 {
+            tmp[n] = 0
+            n += 1
+        }
+        var j = k - 1
+        loop j >= 0 {
+            tmp[n] = rev[j]
+            n += 1
+            j -= 1
+        }
+    }
+    asn1_write_tlv(w, TAG_INTEGER, tmp[0..n])
+}
+
+up fn asn1_write_octet_string(w: *bin.Writer, data: []u8) {
+    asn1_write_tlv(w, TAG_OCTET_STRING, data)
+}
+
+up fn asn1_write_utf8_string(w: *bin.Writer, s: str) {
+    asn1_write_tlv(w, TAG_UTF8_STRING, s)
+}
+
+up fn asn1_write_sequence(w: *bin.Writer, body: []u8) {
+    asn1_write_tlv(w, TAG_SEQUENCE, body)
+}
+
+// How many bytes `value` takes in base 128.
+fn base128_len(value: u64) -> i64 {
+    var n: i64 = 1
+    var v = value >> 7
+    loop v != 0 {
+        n += 1
+        v >>= 7
+    }
+    return n
+}
+
+/// One OID subidentifier: base 128, most significant group first, every byte but the last
+/// with its top bit set.
+fn write_base128(body: *bin.Writer, value: u64) {
+    var v = value
+    var chunks: [10]u8 = [0; 10]
+    var k: i64 = 0
+    if v == 0 {
+        chunks[0] = 0
+        k = 1
+    } else {
+        loop v > 0 {
+            chunks[k] = (v & 0x7f) as u8
+            v >>= 7
+            k += 1
+        }
+    }
+    var j = k - 1
+    loop j >= 0 {
+        var b = chunks[j]
+        if j > 0 {
+            b |= 0x80
+        }
+        body.write_u8(b)
+        j -= 1
+    }
+}
+
+/// An OBJECT IDENTIFIER of `arcs`, at least two of them; fewer gives an empty one. The length is
+/// counted first, so the subidentifiers go straight into `w`.
+up fn asn1_write_oid(w: *bin.Writer, arcs: []u64) {
+    w.write_u8(TAG_OID as u8)
+    if arcs.len < 2 {
+        write_der_len(w, 0)
+        return
+    }
+    // The first two arcs share the first subidentifier, 40 * first + second, which is base 128
+    // like the others: under arc 2 the second arc may be any size (2.999).
+    let first = arcs[0] *% 40 +% arcs[1]
+    var len = base128_len(first)
+    loop arc in arcs[2..arcs.len] { len += base128_len(arc) }
+    write_der_len(w, len)
+    write_base128(w, first)
+    loop arc in arcs[2..arcs.len] { write_base128(w, arc) }
+}
+
+up fn Asn1Reader.new(data: []u8) -> Asn1Reader {
+    return Asn1Reader { data: data, pos: 0 }
+}
+
+up fn Asn1Reader.has_more(r: *Asn1Reader) -> bool {
+    return r.pos < r.data.len
+}
+
+up fn Asn1Tlv.bytes(tlv: Asn1Tlv) -> []u8 {
+    return tlv.value
+}
+
+up fn Asn1Reader.read_tlv(r: *Asn1Reader) -> Asn1Tlv ! Asn1Err {
+    if r.pos + 2 > r.data.len {
+        return err(Asn1Err.UnexpectedEof)
+    }
+    let tag = r.data[r.pos]
+    if (tag & 0x1f) == 0x1f {
+        return err(Asn1Err.UnsupportedTag)
+    }
+    let lb = r.data[r.pos + 1]
+    r.pos += 2
+
+    var len: i64 = 0
+    if (lb & 0x80) == 0 {
+        len = lb as i64
+    } else {
+        let num_bytes = (lb & 0x7f) as i64
+        if num_bytes == 0 {
+            return err(Asn1Err.IndefiniteLength)
+        }
+        if num_bytes > 4 {
+            return err(Asn1Err.InvalidLength)
+        }
+        if r.pos + num_bytes > r.data.len {
+            return err(Asn1Err.UnexpectedEof)
+        }
+        // Strict DER: no leading zero byte in long-form length
+        if r.data[r.pos] == 0 {
+            return err(Asn1Err.InvalidLength)
+        }
+        var i: i64 = 0
+        loop i < num_bytes {
+            len = (len << 8) | (r.data[r.pos + i] as i64)
+            i += 1
+        }
+        r.pos += num_bytes
+        // Strict DER: long form forbidden for lengths < 128
+        if len < 128 {
+            return err(Asn1Err.InvalidLength)
+        }
+    }
+
+    if r.pos + len > r.data.len {
+        return err(Asn1Err.UnexpectedEof)
+    }
+    let value = r.data[r.pos..r.pos + len]
+    r.pos += len
+    return ok(Asn1Tlv { tag: tag as Tag, value: value })
+}
+
+up fn Asn1Tlv.parse_bool(tlv: Asn1Tlv) -> bool ! Asn1Err {
+    if tlv.tag != TAG_BOOLEAN {
+        return err(Asn1Err.UnexpectedTag)
+    }
+    if tlv.value.len != 1 {
+        return err(Asn1Err.InvalidValue)
+    }
+    let b = tlv.value[0]
+    if b == 0x00 {
+        return ok(false)
+    }
+    if b == 0xff {
+        return ok(true)
+    }
+    return err(Asn1Err.InvalidValue)
+}
+
+up fn Asn1Tlv.parse_u64(tlv: Asn1Tlv) -> u64 ! Asn1Err {
+    if tlv.tag != TAG_INTEGER {
+        return err(Asn1Err.UnexpectedTag)
+    }
+    let v = tlv.value
+    if v.len == 0 || v.len > 9 {
+        return err(Asn1Err.InvalidValue)
+    }
+    // Reject negative two's complement
+    if (v[0] & 0x80) != 0 {
+        return err(Asn1Err.InvalidValue)
+    }
+    var start: i64 = 0
+    if v.len > 1 && v[0] == 0 {
+        // Strict DER: leading 0x00 only allowed when next byte has MSB set
+        if (v[1] & 0x80) == 0 {
+            return err(Asn1Err.InvalidValue)
+        }
+        start = 1
+    }
+    if v.len - start > 8 {
+        return err(Asn1Err.InvalidValue)
+    }
+    var acc: u64 = 0
+    loop b in v[start..v.len] { acc = (acc << 8) | (b as u64) }
+    return ok(acc)
+}
+
+up fn Asn1Tlv.parse_oid(tlv: Asn1Tlv, out: []u64) -> i64 ! Asn1Err {
+    if tlv.tag != TAG_OID {
+        return err(Asn1Err.UnexpectedTag)
+    }
+    let v = tlv.value
+    if v.len < 1 || out.len < 2 {
+        return err(Asn1Err.InvalidValue)
+    }
+    var count: i64 = 0
+    var i: i64 = 0
+    loop i < v.len {
+        // Each subidentifier is base 128 in the fewest bytes (DER): no leading 0x80, and
+        // no more than a u64 holds.
+        if v[i] == 0x80 {
+            return err(Asn1Err.InvalidValue)
+        }
+        var acc: u64 = 0
+        var done = false
+        loop i < v.len {
+            let b = v[i]
+            i += 1
+            if (acc >> 57) != 0 {
+                return err(Asn1Err.InvalidValue)
+            }
+            acc = (acc << 7) | ((b & 0x7f) as u64)
+            if (b & 0x80) == 0 {
+                done = true
+                break
+            }
+        }
+        if !done {
+            return err(Asn1Err.UnexpectedEof)
+        }
+        if count == 0 {
+            // The first subidentifier holds two arcs: 40 * first + second, where the first
+            // is 0, 1 or 2 and only under 2 may the second reach 40 or more.
+            if acc < 80 {
+                out[0] = acc / 40
+                out[1] = acc % 40
+            } else {
+                out[0] = 2
+                out[1] = acc - 80
+            }
+            count = 2
+        } else {
+            if count >= out.len {
+                return err(Asn1Err.InvalidValue)
+            }
+            out[count] = acc
+            count += 1
+        }
+    }
+    return ok(count)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// Tests of `kit.data.asn1` that use other kit modules as well.
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "asn1" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    // 1. Exact DER wire vectors for OIDs & integers
+    var w_oid = bin.Writer.new(&testing.alloc, 32)
+    defer w_oid.free()
+    var rsa_oid: [7]u64 = [1, 2, 840, 113549, 1, 1, 11]
+    asn1_write_oid(&w_oid, rsa_oid[0..7])
+    assert(str.eq(
+        codec.hex_encode(w_oid.bytes(), &arena),
+        "06092a864886f70d01010b"
+    ))
+
+    var w_int = bin.Writer.new(&testing.alloc, 32)
+    defer w_int.free()
+    asn1_write_u64(&w_int, 128)
+    assert(str.eq(codec.hex_encode(w_int.bytes(), &arena), "02020080"))
+
+    // 2. Nested SEQUENCE with INTEGER(65537), OID(Ed25519), BOOL, UTF8String, 200B OCTET STRING, NULL
+    var seq_body = bin.Writer.new(&testing.alloc, 256)
+    defer seq_body.free()
+    asn1_write_u64(&seq_body, 65537)
+    var ed_oid: [4]u64 = [1, 3, 101, 112]
+    asn1_write_oid(&seq_body, ed_oid[0..4])
+    asn1_write_bool(&seq_body, true)
+    asn1_write_utf8_string(&seq_body, "Strata-X509")
+    var big_oct: [200]u8 = [0xab; 200]
+    asn1_write_octet_string(&seq_body, big_oct[0..200])
+    asn1_write_null(&seq_body)
+
+    var outer = bin.Writer.new(&testing.alloc, 512)
+    defer outer.free()
+    asn1_write_sequence(&outer, seq_body.bytes())
+
+    var r = Asn1Reader.new(outer.bytes())
+    let seq = r.read_tlv() catch { assert(false)
+    return }
+    assert(seq.tag == TAG_SEQUENCE && !r.has_more())
+
+    var inner = Asn1Reader.new(seq.bytes())
+    let t1 = inner.read_tlv() catch { assert(false)
+    return }
+    assert((t1.parse_u64() catch { assert(false)
+    return }) == 65537)
+
+    let t2 = inner.read_tlv() catch { assert(false)
+    return }
+    var parsed_oid: [8]u64 = [0; 8]
+    let n_arcs = t2.parse_oid(parsed_oid[0..8]) catch { assert(false)
+    return }
+    assert(n_arcs == 4 && parsed_oid[0] == 1 && parsed_oid[1] == 3 && parsed_oid[2] == 101 && parsed_oid[3] == 112)
+
+    let t3 = inner.read_tlv() catch { assert(false)
+    return }
+    assert(t3.parse_bool() catch { assert(false)
+    return })
+
+    let t4 = inner.read_tlv() catch { assert(false)
+    return }
+    assert(t4.tag == TAG_UTF8_STRING && str.eq(t4.bytes(), "Strata-X509"))
+
+    let t5 = inner.read_tlv() catch { assert(false)
+    return }
+    assert(t5.tag == TAG_OCTET_STRING && t5.value.len == 200 && t5.value[199] == 0xab)
+
+    let t6 = inner.read_tlv() catch { assert(false)
+    return }
+    assert(t6.tag == TAG_NULL && t6.value.len == 0 && !inner.has_more())
+
+    // 3. Strict DER rejects indefinite length (0x30 0x80) and non-minimal long length (0x02 0x81 0x01 0x00)
+    var indef: [2]u8 = [0x30, 0x80]
+    var r_ind = Asn1Reader.new(indef[0..2])
+    var err_cnt: i64 = 0
+    let _ = r_ind.read_tlv() catch |e| {
+        if e == Asn1Err.IndefiniteLength { err_cnt += 1 }
+        seq
+    }
+    var nonmin: [4]u8 = [0x02, 0x81, 0x01, 0x00]
+    var r_nm = Asn1Reader.new(nonmin[0..4])
+    let _ = r_nm.read_tlv() catch |e| {
+        if e == Asn1Err.InvalidLength { err_cnt += 1 }
+        seq
+    }
+    assert(err_cnt == 2)
+}
+
+// The header written for `tag` and `len`, in hex, from `arena`.
+test fn header(tag: Tag, len: i64, arena: *mem.Arena) -> str {
+    var w = bin.Writer.new(arena, 16)
+    asn1_write_header(&w, tag, len)
+    return codec.hex_encode(w.bytes(), arena)
+}
+
+test fn refused_tag(b: []u8) -> bool {
+    var r = Asn1Reader.new(b)
+    let _ = r.read_tlv() catch |e| { return e == Asn1Err.UnsupportedTag }
+    return false
+}
+
+test "bug221 bug222 asn1 tags and lengths beyond one byte" {
+    // Lengths in the fewest bytes, past four of them too (5 GiB).
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    assert(str.eq(header(TAG_OCTET_STRING, 127, &arena), "047f"))
+    assert(str.eq(header(TAG_OCTET_STRING, 128, &arena), "048180"))
+    assert(str.eq(header(TAG_OCTET_STRING, 256, &arena), "04820100"))
+    assert(str.eq(header(TAG_OCTET_STRING, 1 << 24, &arena), "048401000000"))
+    assert(str.eq(header(TAG_OCTET_STRING, 5 << 30, &arena), "04850140000000"))
+    assert(str.eq(header(0xa3 as Tag, 2, &arena), "a302"))
+    // The high-tag-number form, universal and context-specific, is refused, not misread.
+    var universal: [4]u8 = [0x1f, 0x22, 0x01, 0x05]
+    var context: [5]u8 = [0xbf, 0x81, 0x00, 0x01, 0x00]
+    assert(!(!refused_tag(universal[0..4]) || !refused_tag(context[0..5])))
+    // An ordinary context-specific tag still reads.
+    var ok_tag: [4]u8 = [0xa0, 0x02, 0x05, 0x00]
+    var r = Asn1Reader.new(ok_tag[0..4])
+    let t = r.read_tlv() catch { assert(false)
+    return }
+    assert(t.tag == (0xa0 as Tag) && t.value.len == 2)
+}
+
+test fn hexd(n: u8) -> u8 {
+    let d = n & 0x0f
+    return if d < 10 { '0' + d } else { 'a' + (d - 10) }
+}
+
+test fn print_hex(b: []u8) {
+    var buf: [3]u8 = [0, 0, ' ']
+    loop i in 0..b.len {
+        buf[0] = hexd(b[i] >> 4)
+        buf[1] = hexd(b[i])
+        out(buf[0..3])
+    }
+}
+
+test fn round_trip(arcs: []u64, expect_hex: str) {
+    var w = bin.Writer.new(&testing.alloc, 32)
+    asn1_write_oid(&w, arcs)
+    out("write ")
+    loop i in 0..arcs.len {
+        if i > 0 { out(".") }
+        out_i64(arcs[i] as i64)
+    }
+    out(" -> ")
+    print_hex(w.bytes())
+    out("  expected ")
+    out(expect_hex)
+    var r = Asn1Reader.new(w.bytes())
+    let tlv = r.read_tlv() catch { return }
+    var out: [16]u64 = [0; 16]
+    let n = tlv.parse_oid(out[0..16]) catch {
+        outln("  | read back: error")
+        return
+    }
+    out("  | read back: ")
+    loop i in 0..n {
+        if i > 0 { out(".") }
+        out_i64(out[i] as i64)
+    }
+    outln("")
+    w.free()
+}
+
+test fn parse(bytes: []u8, expect: str) {
+    out("parse ")
+    print_hex(bytes)
+    out("-> ")
+    var r = Asn1Reader.new(bytes)
+    let tlv = r.read_tlv() catch { return }
+    var out: [16]u64 = [0; 16]
+    let n = tlv.parse_oid(out[0..16]) catch {
+        out("error")
+        out("   expected ")
+        outln(expect)
+        return
+    }
+    loop i in 0..n {
+        if i > 0 { out(".") }
+        out_i64(out[i] as i64)
+    }
+    out("   expected ")
+    outln(expect)
+}
+
+test "bug116 asn1 oids under arc 2" {
+    var a1: [3]u64 = [2, 999, 3]
+    round_trip(a1[0..3], "06 03 88 37 03")
+    var a2: [5]u64 = [2, 49, 0, 0, 174]
+    round_trip(a2[0..5], "06 06 81 01 00 00 81 2e")
+    var a3: [3]u64 = [2, 48, 1]
+    round_trip(a3[0..3], "06 03 81 00 01")
+    var a4: [4]u64 = [2, 5, 4, 3]
+    round_trip(a4[0..4], "06 03 55 04 03 (this one is right)")
+
+    var p1: [5]u8 = [0x06, 0x03, 0x88, 0x37, 0x03]
+    parse(p1[0..5], "2.999.3")
+    var p2: [4]u8 = [0x06, 0x02, 0x78, 0x01]
+    parse(p2[0..4], "2.40.1")
+    var p3: [5]u8 = [0x06, 0x03, 0x2a, 0x80, 0x01]
+    parse(p3[0..5], "an error in strict DER (0x80 padding: non-minimal subidentifier)")
+    var p4: [14]u8 = [0x06, 0x0c, 0x2a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]
+    parse(p4[0..14], "an error (the arc is 2^77-1, which does not fit u64)")
+    let shown = printed()
+    assert(str.contains(shown, "write 2.999.3 -> 06 03 88 37 03"))
+    assert(str.contains(shown, "read back: 2.999.3"))
+    assert(str.contains(shown, "parse 06 02 78 01 -> 2.40.1"))
+    assert(str.contains(shown, "parse 06 03 2a 80 01 -> error"))
+}

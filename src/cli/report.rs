@@ -1,0 +1,86 @@
+//! What the command line tells the person running it.
+//!
+//! Status lines say what is being done and what was made. They go to the error stream, so the
+//! output of a command (formatted source, a report, what a program prints) stays clean when it
+//! is piped or captured, and `--quiet` hides them. Errors and warnings are always shown.
+
+use std::fmt::Display;
+use std::path::Path;
+
+use crate::diag::Diagnostic;
+use crate::ide::escape_json;
+use crate::locate;
+
+pub(crate) struct Report {
+    quiet: bool,
+}
+
+impl Report {
+    pub(crate) fn new(quiet: bool) -> Self {
+        Self { quiet }
+    }
+
+    /// A status line: a verb and what it applies to, as in `Finished  hello.exe`.
+    pub(crate) fn status(&self, verb: &str, what: impl Display) {
+        if !self.quiet {
+            eprintln!("{verb:>10}  {what}");
+        }
+    }
+
+    /// A warning, in the same form as an error: where, then what.
+    pub(crate) fn warning(&self, warning: &Diagnostic) {
+        let file = locate::display(Path::new(&warning.file_name));
+        if warning.span.line > 0 {
+            eprintln!("{file}:{}:{}: warning: {}", warning.span.line, warning.span.col, warning.message);
+        } else {
+            eprintln!("{file}: warning: {}", warning.message);
+        }
+    }
+}
+
+/// What `check --json` prints: whether the source passed, then the error that stopped the
+/// check, if one did, and every warning. An entry has the fields it always had, and after
+/// them which of the two it is, so that a warning is not taken for an error.
+pub(crate) fn diagnostics_json(error: Option<&Diagnostic>, warnings: &[&Diagnostic]) -> String {
+    let entry = |severity: &str, d: &Diagnostic| {
+        format!(
+            "{{\"file\":\"{}\",\"line\":{},\"col\":{},\"start\":{},\"end\":{},\"message\":\"{}\",\"severity\":\"{severity}\"}}",
+            escape_json(&d.file_name),
+            d.span.line,
+            d.span.col,
+            d.span.start,
+            d.span.end,
+            escape_json(&d.message)
+        )
+    };
+    let errors = error.iter().map(|e| entry("error", e));
+    let entries: Vec<String> = errors.chain(warnings.iter().map(|w| entry("warning", w))).collect();
+    format!("{{\"ok\":{},\"diagnostics\":[{}]}}", error.is_none(), entries.join(","))
+}
+
+/// A count with its thousands separated: `1,234,567`.
+pub(crate) fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grouped;
+
+    #[test]
+    fn counts_are_grouped_in_threes() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1000), "1,000");
+        assert_eq!(grouped(43520), "43,520");
+        assert_eq!(grouped(1234567), "1,234,567");
+    }
+}

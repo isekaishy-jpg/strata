@@ -1,0 +1,166 @@
+//! Phase 1 smoke demo: renders 4 bars of Soundings + continuous ungated drone +
+//! positional mono effect + normal AudioBuffer through `kit.audio.engine` (`no_device`)
+//! to `examples/out/synth_music/phase1_smoke.wav`.
+
+use std.mem
+use std.math as m
+use std.fmt
+use std.fs
+use kit.audio.core as acore
+use kit.audio.source_base as sb
+use kit.audio.audio_buffer as abuf
+use kit.audio.engine as eng
+use kit.synth.core as sc
+use kit.synth.source as ssrc
+
+type MonoBell = {
+    sr: i64 = 48000,
+    total: i64 = 96000,
+}
+
+fn MonoBell.channels(self: *MonoBell) -> i64 { return 1 }
+fn MonoBell.sample_rate(self: *MonoBell) -> i64 { return self.sr }
+fn MonoBell.total_frames(self: *MonoBell) -> i64 { return self.total }
+fn MonoBell.reset_to(self: *MonoBell, frame: i64) -> void ! acore.AudioErr { return ok() }
+fn MonoBell.render_frames(self: *MonoBell, out: ?*f32, frames: i64, start_frame: i64) {
+    if out == null { return }
+    let sr_f = self.sr as f64
+    loop i in 0..frames {
+        let t = ((start_frame + i) as f64) / sr_f
+        let env = m.exp(-3.2 * t) * sc.clamp(t / 0.002, 0.0, 1.0)
+        let s = 0.25 * env * (m.sin(sc.TAU * 587.33 * t) + 0.35 * m.sin(sc.TAU * 1174.66 * t) + 0.15 * m.sin(sc.TAU * 1765.0 * t))
+        out[i] = s as f32
+    }
+}
+
+type Soundings4Bar = {
+    sr: i64 = 48000,
+    total: i64 = 480000,
+}
+
+fn Soundings4Bar.channels(self: *Soundings4Bar) -> i64 { return 2 }
+fn Soundings4Bar.sample_rate(self: *Soundings4Bar) -> i64 { return self.sr }
+fn Soundings4Bar.total_frames(self: *Soundings4Bar) -> i64 { return self.total }
+fn Soundings4Bar.reset_to(self: *Soundings4Bar, frame: i64) -> void ! acore.AudioErr { return ok() }
+
+fn eval_keys(t: f64, dur: f64, pitch: i64, vol: f64) -> f64 {
+    if t < 0.0 || t >= dur { return 0.0 }
+    let hz = sc.pitch_to_hz(pitch as f64)
+    let p = sc.TAU * hz * t
+    let fm = (0.25 + 1.8 * m.exp(-8.5 * t)) * m.sin(2.005 * p)
+    let z = m.exp(-1.28 * t) * (m.sin(p + fm) + 0.25 * m.sin(1.003 * p) + 0.19 * m.sin(2.0 * p))
+    let tail = dur - t
+    let gain = m.min_f64(t / 0.004, 1.0) * m.min_f64(tail / 0.32, 1.0)
+    return z * gain * vol
+}
+
+fn Soundings4Bar.render_frames(self: *Soundings4Bar, out: ?*f32, frames: i64, start_frame: i64) {
+    if out == null { return }
+    let sr_f = self.sr as f64
+    let beat_s = 60.0 / 96.0
+    let harmony = [[53, 57, 60, 64], [55, 59, 62, 64], [52, 55, 59, 62], [52, 55, 57, 60]]
+    let roots = [38, 31, 36, 33]
+    let pans = [-0.38, 0.42, -0.18, 0.24]
+    let lead_starts = [0.52, 1.27, 1.99, 3.52, 5.53, 6.27, 8.53, 9.26, 10.01, 11.52]
+    let lead_pitches = [69, 72, 76, 74, 71, 69, 67, 71, 74, 76]
+    let lead_durs = [0.76, 0.60, 1.46, 1.98, 0.72, 1.05, 0.80, 0.67, 1.32, 2.0]
+
+    loop i in 0..frames {
+        let f = start_frame + i
+        let t_sec = (f as f64) / sr_f
+        let beat = t_sec / beat_s
+        var l = 0.0
+        var r = 0.0
+        let bar = (beat / 4.0) as i64
+        if bar >= 0 && bar < 4 {
+            let bt = beat - (bar * 4) as f64
+            let chord = harmony[bar]
+            loop k in 0..4 {
+                let off = (k as f64) * 0.018
+                let s = eval_keys((bt - off) * beat_s, 3.85 * beat_s, chord[k], 0.11)
+                let pg = sc.pan_gains(pans[k])
+                l += s * pg.l
+                r += s * pg.r
+            }
+            let bass_t = (bt - 0.028) * beat_s
+            if bass_t >= 0.0 && bass_t < 2.34 * beat_s {
+                let hz = sc.pitch_to_hz(roots[bar] as f64)
+                let p = sc.TAU * hz * bass_t
+                let z = (0.55 + 0.45 * m.exp(-3.0 * bass_t)) * (m.sin(p) + 0.33 * m.sin(2.0 * p))
+                let env = m.min_f64(bass_t / 0.013, 1.0) * m.min_f64((2.34 * beat_s - bass_t) / 0.12, 1.0)
+                let bs = z * env * 0.18
+                l += bs
+                r += bs
+            }
+        }
+        loop k in 0..10 {
+            let dt = (beat - lead_starts[k]) * beat_s
+            let dur = lead_durs[k] * beat_s
+            if dt >= 0.0 && dt < dur {
+                let hz = sc.pitch_to_hz(lead_pitches[k] as f64)
+                let p = sc.TAU * hz * dt
+                let z = m.exp(-1.65 * dt) * (m.sin(p) + 0.26 * m.sin(1.998 * p))
+                let env = m.min_f64(dt / 0.004, 1.0) * m.min_f64((dur - dt) / 0.24, 1.0)
+                let ls = z * env * 0.16
+                l += ls * 0.68
+                r += ls * 0.73
+            }
+        }
+        out[i * 2] = l as f32
+        out[i * 2 + 1] = r as f32
+    }
+}
+
+up fn main() -> i64 {
+    fs.mkdir_all("examples/out/synth_music") catch {}
+    var cfg = eng.EngineConfig.init()
+    cfg.no_device = true
+    cfg.channels = 2
+    cfg.sample_rate = 48000
+    let engine = eng.engine_init(&mem.heap, cfg) catch { return 1 }
+    defer { engine.uninit() catch {} }
+
+    var s4 = Soundings4Bar { sr: 48000, total: 480000 }
+    var ds_s4 = ssrc.SynthSource.init(&s4) catch { return 2 }
+    var sb_s4 = sb.new(&mem.heap, &ds_s4) catch { return 3 }
+    defer sb_s4.free()
+    let snd_s4 = eng.sound_init_from_data_source(engine, &sb_s4, eng.SOUND_FLAG_NO_SPATIALIZATION, null) catch { return 4 }
+    defer { snd_s4.uninit() catch {} }
+
+    var drone = ssrc.DroneOsc.init(2, 48000, 73.41619, 0.06, -1)
+    var ds_dr = ssrc.SynthSource.init(&drone) catch { return 5 }
+    var sb_dr = sb.new(&mem.heap, &ds_dr) catch { return 6 }
+    defer sb_dr.free()
+    let snd_dr = eng.sound_init_from_data_source(engine, &sb_dr, eng.SOUND_FLAG_NO_SPATIALIZATION, null) catch { return 7 }
+    defer { snd_dr.uninit() catch {} }
+
+    var bell = MonoBell { sr: 48000, total: 96000 }
+    var ds_bl = ssrc.SynthSource.init(&bell) catch { return 8 }
+    var sb_bl = sb.new(&mem.heap, &ds_bl) catch { return 9 }
+    defer sb_bl.free()
+    let snd_bl = eng.sound_init_from_data_source(engine, &sb_bl, 0, null) catch { return 10 }
+    defer { snd_bl.uninit() catch {} }
+    snd_bl.set_position(2.2, 0.0, -1.0)
+
+    snd_s4.start() catch { return 11 }
+    snd_dr.start() catch { return 12 }
+    snd_bl.start() catch { return 13 }
+
+    let total: i64 = 480000
+    let out = mem.alloc_array[f32](&mem.heap, total * 2)
+    defer mem.free_array[f32](&mem.heap, out, total * 2)
+
+    var pos: i64 = 0
+    loop pos < total {
+        var step: i64 = 256
+        if pos + step > total { step = total - pos }
+        let n = engine.read_pcm_frames(&out[pos * 2], step)
+        if n <= 0 { break }
+        pos += n
+    }
+
+    let st = ssrc.write_wav_f32(&mem.heap, "examples/out/synth_music/phase1_smoke.wav", out, total, 2, 48000, -1.2) catch { return 14 }
+    fmt.println("phase1_smoke.wav: frames={} peak_dbfs={} rms_dbfs={} corr={} nans={}",
+        st.frames, st.peak_dbfs, st.rms_dbfs, st.stereo_corr, st.nan_count)
+    return 0
+}

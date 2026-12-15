@@ -1,0 +1,327 @@
+//! A bounded lock-free queue any number of threads can push to and pop from at once (Dmitry
+//! Vyukov's design). Each slot of a power-of-two ring carries a sequence number that says whose
+//! turn it is: a producer claims the next position by compare-and-swap, writes the value, then
+//! publishes it by setting the slot's sequence (a release store); a consumer waits for that
+//! sequence (an acquire load), claims the position, reads the value, and hands the slot to the
+//! producer one lap later. A push or pop never blocks: it fails with `Full` or `Empty`, and the
+//! caller decides whether to retry. Values come out in the order their pushes claimed positions.
+//!
+//! A queue is shared by address and never copied: its positions are atomics. One that threads
+//! share through a global is made in `main` and reached through a `?*Mpmc[T]` set there.
+
+use std.atomic
+use std.mem
+use std.sync
+test use std.testing
+
+up type MpmcErr =
+    // The capacity must be from 2 to 2^40.
+    | BadCapacity
+    // The memory for the slots was not there.
+    | OutOfMemory
+    // Every slot holds a value no consumer has taken.
+    | Full
+    // No slot holds a value.
+    | Empty
+
+type MpmcSlot[T] = {
+    seq: i64,
+    value: T,
+}
+
+up type Mpmc[T] = {
+    slots: *MpmcSlot[T],
+    mask: i64,
+    alloc: mem.Allocator,
+    // The two positions sit on cache lines of their own, so producers and consumers do not
+    // fight over one line.
+    pad_a: [7]i64,
+    enq: i64,
+    pad_b: [7]i64,
+    deq: i64,
+    pad_c: [7]i64,
+}
+
+/// A queue holding up to `capacity` values, rounded up to a power of two, its slots from `alloc`.
+/// `OutOfMemory` when they cannot be had.
+up fn Mpmc.new[T](alloc: mem.Allocator, capacity: i64) -> Mpmc[T] ! MpmcErr {
+    if capacity < 2 || capacity > (1 << 40) {
+        return err(MpmcErr.BadCapacity)
+    }
+    var cap: i64 = 2
+    loop cap < capacity {
+        cap = cap * 2
+    }
+    let raw = alloc.alloc((cap * sizeof(MpmcSlot[T])) as u64, alignof(MpmcSlot[T]) as u64)
+    if raw == null {
+        return err(MpmcErr.OutOfMemory)
+    }
+    let slots = raw as *MpmcSlot[T]
+    // Slot i is first its producer's at position i.
+    loop i in 0..cap {
+        slots[i].seq = i
+    }
+    return ok(Mpmc[T] { slots: slots, mask: cap - 1, alloc: alloc, pad_a: [0; 7], enq: 0, pad_b: [0; 7], deq: 0, pad_c: [0; 7] })
+}
+
+/// Give back the slots. No thread may use the queue afterwards.
+up fn Mpmc.free[T](self: *Mpmc[T]) {
+    if self.mask > 0 {
+        mem.free_array[MpmcSlot[T]](self.alloc, self.slots, self.mask + 1)
+        self.slots = alignof(MpmcSlot[T]) as *MpmcSlot[T]
+        self.mask = 0
+    }
+}
+
+// How many values the queue holds at most.
+up fn Mpmc.cap[T](self: *Mpmc[T]) -> i64 {
+    return self.mask + 1
+}
+
+// Add `v`, or fail with `Full`.
+up fn Mpmc.push[T](self: *Mpmc[T], v: T) -> void ! MpmcErr {
+    var pos = atomic.load(&self.enq, atomic.Order.Relaxed)
+    loop {
+        let slot = &self.slots[pos & self.mask]
+        let seq = atomic.load(&slot.seq, atomic.Order.Acquire)
+        let dif = seq - pos
+        if dif == 0 {
+            // The slot is free for this position: take the position if no one else has.
+            let seen = atomic.compare_exchange(&self.enq, pos, pos + 1, atomic.Order.Relaxed)
+            if seen == pos {
+                slot.value = v
+                atomic.store(&slot.seq, pos + 1, atomic.Order.Release)
+                return ok()
+            }
+            pos = seen
+        } else if dif < 0 {
+            // The slot still holds the value from a lap ago.
+            return err(MpmcErr.Full)
+        } else {
+            pos = atomic.load(&self.enq, atomic.Order.Relaxed)
+        }
+    }
+    return ok()
+}
+
+// Take the oldest value, or fail with `Empty`.
+up fn Mpmc.pop[T](self: *Mpmc[T]) -> T ! MpmcErr {
+    var pos = atomic.load(&self.deq, atomic.Order.Relaxed)
+    loop {
+        let slot = &self.slots[pos & self.mask]
+        let seq = atomic.load(&slot.seq, atomic.Order.Acquire)
+        let dif = seq - (pos + 1)
+        if dif == 0 {
+            let seen = atomic.compare_exchange(&self.deq, pos, pos + 1, atomic.Order.Relaxed)
+            if seen == pos {
+                let v = slot.value
+                // Hand the slot to the producer one lap on.
+                atomic.store(&slot.seq, pos + self.mask + 1, atomic.Order.Release)
+                return ok(v)
+            }
+            pos = seen
+        } else if dif < 0 {
+            return err(MpmcErr.Empty)
+        } else {
+            pos = atomic.load(&self.deq, atomic.Order.Relaxed)
+        }
+    }
+    return err(MpmcErr.Empty)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test type Empty = { asked: i64 }
+
+test fn Empty.alloc(self: *Empty, size: u64, align: u64) -> ?*u8 {
+    self.asked += 1
+    return null
+}
+
+test fn Empty.resize(self: *Empty, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    return false
+}
+
+test fn Empty.free(self: *Empty, ptr: *u8, size: u64, align: u64) {}
+
+test fn attempt(a: mem.Allocator) -> i64 {
+    var q = Mpmc.new[i64](a, 1024) catch |e| {
+        return match e { MpmcErr.OutOfMemory => 1, _ => 9 }
+    }
+    q.free()
+    return 8
+}
+
+test "bug220 mpmc reports slots it cannot have" {
+    var none = Empty { asked: 0 }
+    assert(attempt(&none) == 1 && none.asked == 1)
+    // With memory, it works and gives the memory back to where it came from.
+    var q = Mpmc.new[i64](&testing.alloc, 4) catch { assert(false)
+    return }
+    q.push(41) catch { assert(false)
+    return }
+    let v = q.pop() catch { assert(false)
+    return }
+    q.free()
+    assert(v == 41)
+}
+
+test let PRODUCERS: i64 = 4
+
+test let CONSUMERS: i64 = 4
+
+test let EACH: i64 = 50000
+
+test var QUEUE: ?*Mpmc[i64] = null
+
+test var SEEN: [200000]i32 = [0; 200000]
+
+test var TAKEN: i64 = 0
+
+test var DISORDER: i64 = 0
+
+test var SUM: i64 = 0
+
+test fn queue() -> *Mpmc[i64] {
+    let q = QUEUE
+    if q == null { panic("no queue") }
+    return q
+}
+
+test fn produce(arg: *u8) -> u32 {
+    let p = arg as i64
+    let Q = queue()
+    loop s in 0..EACH {
+        let v = (p << 32) | s
+        loop {
+            var full = false
+            Q.push(v) catch { full = true }
+            if !full { break }
+            atomic.spin_hint()
+        }
+    }
+    return 0
+}
+
+test fn consume(arg: *u8) -> u32 {
+    // The last value taken from each producer: each producer's values come in order.
+    var last: [4]i64 = [-1, -1, -1, -1]
+    let Q = queue()
+    loop atomic.load(&TAKEN, atomic.Order.Acquire) < PRODUCERS * EACH {
+        var empty = false
+        let v = Q.pop() catch {
+            empty = true
+            0
+        }
+        if empty {
+            atomic.spin_hint()
+            continue
+        }
+        let p = v >> 32
+        let s = v & 0xFFFFFFFF
+        if s <= last[p] {
+            let _ = atomic.fetch_add(&DISORDER, 1, atomic.Order.Relaxed)
+        }
+        last[p] = s
+        let _ = atomic.fetch_add(&SEEN[p * EACH + s], 1 as i32, atomic.Order.Relaxed)
+        let _ = atomic.fetch_add(&SUM, v, atomic.Order.Relaxed)
+        let _ = atomic.fetch_add(&TAKEN, 1, atomic.Order.AcqRel)
+    }
+    return 0
+}
+
+test var LOCK: sync.Mutex = sync.Mutex {}
+
+test var RING: [64]i64 = [0; 64]
+
+test var RHEAD: i64 = 0
+
+test var RTAIL: i64 = 0
+
+test var MSUM: i64 = 0
+
+test var MTAKEN: i64 = 0
+
+test fn mproduce(arg: *u8) -> u32 {
+    let p = arg as i64
+    var s: i64 = 0
+    loop s < EACH {
+        LOCK.lock()
+        if RTAIL - RHEAD < 64 {
+            RING[RTAIL % 64] = (p << 32) | s
+            RTAIL += 1
+            s += 1
+        }
+        LOCK.unlock()
+    }
+    return 0
+}
+
+test fn mconsume(arg: *u8) -> u32 {
+    loop {
+        LOCK.lock()
+        if MTAKEN == PRODUCERS * EACH {
+            LOCK.unlock()
+            return 0
+        }
+        if RHEAD < RTAIL {
+            MSUM += RING[RHEAD % 64]
+            RHEAD += 1
+            MTAKEN += 1
+        }
+        LOCK.unlock()
+    }
+    return 0
+}
+
+test fn run(prod: fn(*u8) -> u32, cons: fn(*u8) -> u32) {
+    var ts: [8]sync.Thread = [sync.spawn(prod, 0 as *u8), sync.spawn(prod, 1 as *u8), sync.spawn(prod, 2 as *u8), sync.spawn(prod, 3 as *u8),
+        sync.spawn(cons, 0 as *u8), sync.spawn(cons, 0 as *u8), sync.spawn(cons, 0 as *u8), sync.spawn(cons, 0 as *u8)]
+    loop t in ts[0..8] {
+        t.join()
+    }
+}
+
+test "mpmc under contention" {
+    let Q = mem.alloc_array[Mpmc[i64]](&testing.alloc, 1)
+    defer mem.free_array[Mpmc[i64]](&testing.alloc, Q, 1)
+    Q.* = Mpmc.new[i64](&testing.alloc, 64) catch { assert(false)
+    return }
+    QUEUE = Q
+    LOCK.init()
+    run(produce, consume)
+    var missing: i64 = 0
+    var doubled: i64 = 0
+    loop i in 0..PRODUCERS * EACH {
+        if SEEN[i] == 0 { missing += 1 }
+        if SEEN[i] > 1 { doubled += 1 }
+    }
+    run(mproduce, mconsume)
+    assert(missing == 0)
+    assert(doubled == 0)
+    assert(DISORDER == 0)
+    assert(SUM == MSUM)
+    let left = Q.pop() catch { -1 }
+    assert(left == -1)
+    Q.free()
+}
+
+test fn capacity_refused() -> bool {
+    var q = Mpmc.new[u8](&testing.alloc, 1) catch |e| {
+        return match e { MpmcErr.BadCapacity => true, _ => false }
+    }
+    q.free()
+    return false
+}
+
+test "a capacity below two is refused, and one is rounded up to a power of two" {
+    assert(capacity_refused())
+    var r = Mpmc.new[u8](&testing.alloc, 100) catch {
+        assert(false)
+        return
+    }
+    defer r.free()
+    assert(r.cap() == 128)
+}

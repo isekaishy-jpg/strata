@@ -1,0 +1,112 @@
+//! Optional Win32 XInput adapter dynamically loaded via `std.dynlib` (`xinput1_4.dll` / `xinput9_1_0.dll`).
+//! Zero link-time DLL dependencies; degrades gracefully when no controller is attached.
+use kit.input.gamepad as gp
+use std.dynlib
+use std.math
+
+type XInputGamepad = {
+    buttons: u16 = 0,
+    left_trigger: u8 = 0,
+    right_trigger: u8 = 0,
+    thumb_lx: i16 = 0,
+    thumb_ly: i16 = 0,
+    thumb_rx: i16 = 0,
+    thumb_ry: i16 = 0,
+}
+
+type XInputState = {
+    packet_number: u32 = 0,
+    gamepad: XInputGamepad = XInputGamepad {},
+}
+
+type XInputVibration = {
+    left_motor: u16 = 0,
+    right_motor: u16 = 0,
+}
+
+type FnGetState = extern fn(u32, *XInputState) -> u32
+type FnSetState = extern fn(u32, *XInputVibration) -> u32
+
+up type XInput = {
+    lib: ?dynlib.DynLib = null,
+    get_state: ?FnGetState = null,
+    set_state: ?FnSetState = null,
+    ready: bool = false,
+}
+
+/// Dynamically load XInput on Windows (`xinput1_4.dll`, falling back to `xinput9_1_0.dll`).
+up fn XInput.open() -> XInput {
+    var lib = dynlib.open("xinput1_4.dll") catch {
+        dynlib.open("xinput9_1_0.dll") catch { return XInput {} }
+    }
+    let gs_ptr = lib.sym("XInputGetState") catch { lib.close(); return XInput {} }
+    let ss_ptr = lib.sym("XInputSetState") catch { lib.close(); return XInput {} }
+    return XInput {
+        lib: lib,
+        get_state: gs_ptr as FnGetState,
+        set_state: ss_ptr as FnSetState,
+        ready: true,
+    }
+}
+
+up fn XInput.close(x: *XInput) {
+    if x.ready {
+        var l = x.lib
+        if l != null { l.close() }
+        x.lib = null
+        x.ready = false
+        x.get_state = null
+        x.set_state = null
+    }
+}
+
+fn norm_stick(v: i16) -> f64 {
+    if v < 0 { return math.max_f64(-1.0, v as f64 / 32768.0) }
+    return v as f64 / 32767.0
+}
+
+/// Poll controller `slot` (0..3) into `out`. Returns `true` if connected.
+up fn XInput.poll(x: *XInput, slot: i32, out: *gp.GamepadState) -> bool {
+    out.* = gp.GamepadState {}
+    if !x.ready || slot < 0 || slot > 3 { return false }
+    let f = x.get_state
+    if f == null { return false }
+    var raw = XInputState {}
+    if f(slot as u32, &raw) != 0 { return false }
+    let g = &raw.gamepad
+    let b = g.buttons
+    out.connected = true
+    out.buttons[gp.BTN_DUP] = (b & 0x0001) != 0
+    out.buttons[gp.BTN_DDOWN] = (b & 0x0002) != 0
+    out.buttons[gp.BTN_DLEFT] = (b & 0x0004) != 0
+    out.buttons[gp.BTN_DRIGHT] = (b & 0x0008) != 0
+    out.buttons[gp.BTN_START] = (b & 0x0010) != 0
+    out.buttons[gp.BTN_BACK] = (b & 0x0020) != 0
+    out.buttons[gp.BTN_LSTICK] = (b & 0x0040) != 0
+    out.buttons[gp.BTN_RSTICK] = (b & 0x0080) != 0
+    out.buttons[gp.BTN_LB] = (b & 0x0100) != 0
+    out.buttons[gp.BTN_RB] = (b & 0x0200) != 0
+    out.buttons[gp.BTN_A] = (b & 0x1000) != 0
+    out.buttons[gp.BTN_B] = (b & 0x2000) != 0
+    out.buttons[gp.BTN_X] = (b & 0x4000) != 0
+    out.buttons[gp.BTN_Y] = (b & 0x8000) != 0
+    out.axes[gp.AXIS_LX] = norm_stick(g.thumb_lx)
+    out.axes[gp.AXIS_LY] = norm_stick(g.thumb_ly)
+    out.axes[gp.AXIS_RX] = norm_stick(g.thumb_rx)
+    out.axes[gp.AXIS_RY] = norm_stick(g.thumb_ry)
+    out.axes[gp.AXIS_LT] = g.left_trigger as f64 / 255.0
+    out.axes[gp.AXIS_RT] = g.right_trigger as f64 / 255.0
+    return true
+}
+
+/// Set low-frequency and high-frequency rumble motors in `[0.0, 1.0]`.
+up fn XInput.set_rumble(x: *XInput, slot: i32, low: f64, high: f64) -> bool {
+    if !x.ready || slot < 0 || slot > 3 { return false }
+    let f = x.set_state
+    if f == null { return false }
+    var vib = XInputVibration {
+        left_motor: (math.clamp_f64(low, 0.0, 1.0) * 65535.0) as u16,
+        right_motor: (math.clamp_f64(high, 0.0, 1.0) * 65535.0) as u16,
+    }
+    return f(slot as u32, &vib) == 0
+}

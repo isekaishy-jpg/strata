@@ -1,0 +1,312 @@
+//! What a test may ask for (REFERENCE.md §11): an allocator that checks every block comes back
+//! at the size it was given out, a folder of the test's own, output compared with a file of
+//! expected output, and fixtures read from the project.
+//!
+//! - `testing.alloc`, used as `&testing.alloc` wherever a `mem.Allocator` goes, keeps each
+//!   block's size beside it. A free or resize at another size stops the test at once, naming
+//!   both sizes; blocks not given back by the end of the test fail it, with their count and
+//!   bytes. Only the tests that use it pay for the checks.
+//! - `temp_dir()` gives a folder for the test alone, removed when the test passes and kept, and
+//!   named by `strata test`, when it fails.
+//! - `expect_output(name, got)` compares `got` with `tests/expected/<file>/<name>.txt`, `<file>`
+//!   being the test file's name without `.str`; a difference fails the test, showing the first
+//!   line that differs. `strata test --update` writes `got` there instead, to be reviewed as any
+//!   change is.
+//! - `fixture(path)` reads a file named as the project names it (a test's working folder is
+//!   the project's root) and tells `strata test` the test depends on it.
+//!
+//! The compiler calls `begin_test` and `end_test` around each test of a program that uses this
+//! module. A test program run on its own, outside `strata test`, keeps its folders under the
+//! system's temporary folder.
+
+use std.assertion
+use std.atomic
+use std.buf
+use std.env
+use std.fs
+use std.io
+use std.mem
+use std.str
+test use std.sync
+
+// A block's header: its size in the word just below it, the padding before it (at least a
+// header's room, and a multiple of the alignment asked for) in the word below that, and below
+// that whether it is live.
+let HEADER: u64 = 32
+let LIVE: u64 = 0x5445_5354_4C49_5645
+let FREED: u64 = 0x5445_5354_4652_4545
+
+/// The checking allocator; see the module's description. Its counts are kept atomically, so code
+/// may take and give back its blocks on any thread.
+up type Checked = { blocks: i64 = 0, bytes: i64 = 0 }
+
+/// The checking allocator, for the tests that ask: `vec.Vec.new[i64](&testing.alloc)`.
+up var alloc: Checked = Checked {}
+
+fn pad_for(align: u64) -> u64 {
+    return if align > HEADER { align } else { HEADER }
+}
+
+up fn Checked.alloc(self: *Checked, size: u64, align: u64) -> ?*u8 {
+    let pad = pad_for(align)
+    let base = mem.heap.alloc(size + pad, align)
+    if base == null { return null }
+    let at = (base as u64) + pad
+    ((at - 8) as *u64).* = size
+    ((at - 16) as *u64).* = pad
+    ((at - 24) as *u64).* = LIVE
+    let _ = atomic.fetch_add(&self.blocks, 1, atomic.Order.SeqCst)
+    let _ = atomic.fetch_add(&self.bytes, size as i64, atomic.Order.SeqCst)
+    return at as *u8
+}
+
+// The padding before a live block of `size` bytes; stops the test when it was freed already,
+// was not given out by `testing.alloc`, or is of another size.
+fn Checked.check(self: *Checked, ptr: *u8, size: u64, what: str) -> u64 {
+    let state = (((ptr as u64) - 24) as *u64).*
+    if state != LIVE {
+        let w = assertion.out()
+        if state == FREED && str.eq(what, "freed") {
+            let _ = w.write_str("testing.alloc: a block was freed twice\n")
+        } else {
+            let _ = w.write_str("testing.alloc: a block was ")
+            let _ = w.write_str(what)
+            let _ = w.write_str(if state == FREED { " after it was freed\n" } else { " that testing.alloc did not give out, or after it was freed\n" })
+        }
+        assertion.stop()
+    }
+    let kept = (((ptr as u64) - 8) as *u64).*
+    if kept != size {
+        let w = assertion.out()
+        let _ = w.write_str("testing.alloc: a block of ")
+        io.write_u64(w, kept)
+        let _ = w.write_str(" bytes was ")
+        let _ = w.write_str(what)
+        let _ = w.write_str(" as one of ")
+        io.write_u64(w, size)
+        let _ = w.write_str(" bytes\n")
+        assertion.stop()
+    }
+    return (((ptr as u64) - 16) as *u64).*
+}
+
+up fn Checked.resize(self: *Checked, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    let pad = self.check(ptr, old_size, "resized")
+    let base = ((ptr as u64) - pad) as *u8
+    if !mem.heap.resize(base, old_size + pad, new_size + pad, align) { return false }
+    (((ptr as u64) - 8) as *u64).* = new_size
+    let _ = atomic.fetch_add(&self.bytes, (new_size as i64) - (old_size as i64), atomic.Order.SeqCst)
+    return true
+}
+
+up fn Checked.free(self: *Checked, ptr: *u8, size: u64, align: u64) {
+    let pad = self.check(ptr, size, "freed")
+    (((ptr as u64) - 24) as *u64).* = FREED
+    mem.heap.free(((ptr as u64) - pad) as *u8, size + pad, align)
+    let _ = atomic.fetch_sub(&self.blocks, 1, atomic.Order.SeqCst)
+    let _ = atomic.fetch_sub(&self.bytes, size as i64, atomic.Order.SeqCst)
+}
+
+// What a run says through the environment, read once: where folders go, the test file's name,
+// and whether to write expected output.
+var settings_read: bool = false
+var base_dir: ?str = null
+var test_file: ?str = null
+var update: bool = false
+
+// The test running now, and the folder it has made.
+var current: i64 = 0
+var dir_path: ?str = null
+
+// `b`'s text in a block of its own, kept for the run; `b` is freed.
+fn keep(b: *buf.ByteBuf) -> str {
+    let text = b.peek_str()
+    let n = text.len
+    let at = mem.alloc_bytes(&mem.heap, n + 1)
+    if n > 0 {
+        mem.copy_bytes(at, text.ptr, n)
+    }
+    b.free()
+    return at[0..n]
+}
+
+// Read the settings, if not yet read.
+fn read_settings() {
+    if settings_read { return }
+    settings_read = true
+    test_file = env.get("STRATA_TEST_FILE", &mem.heap) catch { null }
+    let asked = env.get("STRATA_TEST_UPDATE", &mem.heap) catch { null }
+    update = asked != null
+    base_dir = env.get("STRATA_TEST_TEMP", &mem.heap) catch { null }
+    if base_dir == null {
+        // Run on its own: a folder of this run's under the system's temporary folder.
+        var b = buf.ByteBuf.new(&mem.heap, 64)
+        let tmp = fs.temp_dir(&mem.heap) catch { "." }
+        let _ = b.write_str(tmp)
+        if tmp.len > 0 && tmp[tmp.len - 1] != '\\' {
+            b.write_byte('\\')
+        }
+        let _ = b.write_str("strata_tests_")
+        io.write_u64(&b, env.pid() as u64)
+        base_dir = keep(&b)
+    }
+}
+
+/// Called by the compiler before test `index` of a program that uses this module.
+up fn begin_test(index: i64) {
+    current = index
+    alloc.blocks = 0
+    alloc.bytes = 0
+    dir_path = null
+}
+
+/// Called by the compiler after a test that returned: blocks of `testing.alloc` not given back
+/// fail it, and its folder is removed.
+up fn end_test() {
+    if alloc.blocks != 0 {
+        let w = assertion.out()
+        let _ = w.write_str("testing.alloc: ")
+        io.write_i64(w, alloc.blocks)
+        let _ = w.write_str(" block(s), ")
+        io.write_i64(w, alloc.bytes)
+        let _ = w.write_str(" bytes, not given back by the end of the test\n")
+        assertion.stop()
+    }
+    let made = dir_path
+    if made != null {
+        let _ = fs.remove_dir_all(made, &mem.heap) catch { }
+        dir_path = null
+    }
+}
+
+// Stop the test, saying `what` about `path`.
+fn fail_at(what: str, path: str) {
+    let w = assertion.out()
+    let _ = w.write_str("testing: ")
+    let _ = w.write_str(what)
+    let _ = w.write_str(" ")
+    let _ = w.write_str(path)
+    let _ = w.write_str("\n")
+    assertion.stop()
+}
+
+/// A folder of the test's own, made empty when first asked for: removed when the test passes,
+/// kept when it fails.
+up fn temp_dir() -> str {
+    let made = dir_path
+    if made != null { return made }
+    read_settings()
+    let base = base_dir
+    var b = buf.ByteBuf.new(&mem.heap, 64)
+    if base != null {
+        let _ = b.write_str(base)
+    }
+    b.write_byte('\\')
+    io.write_i64(&b, current)
+    let path = keep(&b)
+    // Left by an earlier run that failed: started again empty.
+    if fs.exists(path) {
+        let _ = fs.remove_dir_all(path, &mem.heap) catch { }
+    }
+    let _ = fs.mkdir_all(path) catch { fail_at("could not make the folder", path) }
+    dir_path = path
+    return path
+}
+
+// `tests/expected/<file>/<name>.txt`.
+fn expected_path(name: str) -> str {
+    read_settings()
+    let file = test_file
+    var b = buf.ByteBuf.new(&mem.heap, 64 + name.len)
+    let _ = b.write_str("tests\\expected\\")
+    if file != null {
+        let _ = b.write_str(file)
+    }
+    b.write_byte('\\')
+    let _ = b.write_str(name)
+    let _ = b.write_str(".txt")
+    return keep(&b)
+}
+
+/// Compare `got` with the expected output named `name`, failing the test at the first line
+/// that differs; with `strata test --update`, write `got` as the expected output instead.
+up fn expect_output(name: str, got: str) {
+    let path = expected_path(name)
+    if update {
+        let folder = path[0..(path.len - name.len - 5)]
+        let _ = fs.mkdir_all(folder) catch { fail_at("could not make the folder", folder) }
+        let _ = fs.write_file(path, got) catch {
+            fail_at("could not write", path)
+            0
+        }
+        return
+    }
+    let want = fs.read_file(path, &mem.heap) catch {
+        let w = assertion.out()
+        let _ = w.write_str("testing: there is no expected output at ")
+        let _ = w.write_str(path)
+        let _ = w.write_str("; run `strata test --update` to write it\n")
+        assertion.stop()
+        ""
+    }
+    var a = str.lines(want)
+    var b = str.lines(got)
+    var line: i64 = 1
+    loop {
+        let w = a.next()
+        let g = b.next()
+        if w == null && g == null { return }
+        let same = w != null && g != null && str.eq(w, g)
+        if !same {
+            let out = assertion.out()
+            let _ = out.write_str("testing: the output differs from ")
+            let _ = out.write_str(path)
+            let _ = out.write_str(" at line ")
+            io.write_i64(out, line)
+            let _ = out.write_str("\n    expected: ")
+            let _ = out.write_str(if w != null { w } else { "(the end)" })
+            let _ = out.write_str("\n    got:      ")
+            let _ = out.write_str(if g != null { g } else { "(the end)" })
+            let _ = out.write_str("\nrun `strata test --update` to keep the new output\n")
+            assertion.stop()
+        }
+        line += 1
+    }
+}
+
+/// The contents of the file at `path`, named from the project's root; a file that cannot be
+/// read fails the test. `strata test` is told the test depends on it.
+up fn fixture(path: str) -> str {
+    let runner = env.get("STRATA_TEST_RUNNER", &mem.heap) catch { null }
+    if runner != null {
+        io.print("\x02F")
+        io.print(path)
+        io.print("\n")
+    }
+    return fs.read_file(path, &mem.heap) catch {
+        fail_at("could not read the fixture", path)
+        ""
+    }
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn churn(p: *u8) -> u32 {
+    loop i in 0..200000 {
+        let b = alloc.alloc(16, 8)
+        if b != null { alloc.free(b, 16, 8) }
+    }
+    return 0
+}
+
+test "bug239 testing.alloc counts blocks from two threads at once" {
+    // Its counts were plain additions: two threads lost some, and the test ended with blocks
+    // "not given back" (or given back twice over).
+    var x: u8 = 0
+    let a = sync.spawn(churn, &x)
+    let b = sync.spawn(churn, &x)
+    a.join()
+    b.join()
+}

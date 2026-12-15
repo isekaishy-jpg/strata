@@ -1,0 +1,231 @@
+//! Pure-Strata RFC 7519 JSON Web Token (JWT) HS256 signer and verifier.
+//! Composes `kit.data.codec` (Base64URL), `kit.crypto.hmac` (HMAC-SHA256), `kit.crypto.ct` (constant-time compare) and `kit.data.json`.
+
+use kit.data.codec
+use kit.crypto.hmac
+use kit.crypto.ct
+use kit.data.json
+use std.mem
+use std.str
+
+up type JwtErr =
+    | InvalidFormat
+    | InvalidEncoding
+    | InvalidJson
+    | UnsupportedAlg
+    | InvalidSignature
+
+up type JwtToken = {
+    header_json: str,
+    payload_json: str,
+    header: *json.JsonVal,
+    payload: *json.JsonVal,
+}
+
+/// Sign a JSON payload string as an RFC 7519 HS256 JWT (`header.payload.signature`) in `arena`.
+up fn jwt_sign_hs256(payload_json: str, secret: str, arena: mem.Allocator) -> str {
+    let hdr_b64 = codec.base64url_encode_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", arena)
+    let pay_b64 = codec.base64url_encode_str(payload_json, arena)
+
+    // The MAC covers `header.payload`, fed in its three parts.
+    var mac = hmac.HmacSha256.new(secret.ptr[0..secret.len])
+    mac.update(hdr_b64.ptr[0..hdr_b64.len])
+    mac.update(".")
+    mac.update(pay_b64.ptr[0..pay_b64.len])
+    let tag = mac.finish()
+    let sig_b64 = codec.base64url_encode(tag.bytes[0..32], arena)
+
+    let signed_len = hdr_b64.len + 1 + pay_b64.len
+    let total = signed_len + 1 + sig_b64.len
+    let out = mem.alloc_bytes(arena, total + 1)
+    mem.copy_bytes(out, hdr_b64.ptr, hdr_b64.len)
+    out[hdr_b64.len] = '.'
+    mem.copy_bytes(&out[hdr_b64.len + 1], pay_b64.ptr, pay_b64.len)
+    out[signed_len] = '.'
+    mem.copy_bytes(&out[signed_len + 1], sig_b64.ptr, sig_b64.len)
+    out[total] = 0
+    return out[0..total]
+}
+
+/// Verify an HS256 JWT signature (constant-time), validate `alg == "HS256"`,
+/// and return the decoded header and payload JSON values allocated in `arena`.
+up fn JwtToken.verify_hs256(token: str, secret: str, arena: mem.Allocator) -> JwtToken ! JwtErr {
+    // Exactly two dots, with something between and around them.
+    var first: ?i64 = null
+    var second: ?i64 = null
+    loop i, c in token {
+        if c != '.' { continue }
+        if first == null { first = i } else if second == null { second = i } else { return err(JwtErr.InvalidFormat) }
+    }
+    let dot1 = first
+    let dot2 = second
+    if dot1 == null || dot2 == null || dot1 == 0 || dot2 <= dot1 + 1 || dot2 >= token.len - 1 {
+        return err(JwtErr.InvalidFormat)
+    }
+
+    let hdr_b64 = token[0..dot1]
+    let pay_b64 = token[(dot1 + 1)..dot2]
+    let sig_b64 = token[(dot2 + 1)..token.len]
+
+    let hdr_bytes = codec.base64url_decode(hdr_b64, arena) catch {
+        return err(JwtErr.InvalidEncoding)
+    }
+    let pay_bytes = codec.base64url_decode(pay_b64, arena) catch {
+        return err(JwtErr.InvalidEncoding)
+    }
+    let sig_bytes = codec.base64url_decode(sig_b64, arena) catch {
+        return err(JwtErr.InvalidEncoding)
+    }
+
+    let hdr_str = hdr_bytes.ptr[0..hdr_bytes.len]
+    let pay_str = pay_bytes.ptr[0..pay_bytes.len]
+
+    let hdr_val = json.parse(hdr_str, arena) catch {
+        return err(JwtErr.InvalidJson)
+    }
+    let alg_val = json.obj_get(hdr_val, "alg")
+    if alg_val == null {
+        return err(JwtErr.UnsupportedAlg)
+    }
+    let alg_str = json.as_str(alg_val)
+    if alg_str == null || !str.eq(alg_str, "HS256") {
+        return err(JwtErr.UnsupportedAlg)
+    }
+
+    // Constant-time HMAC-SHA256 verification over `header.payload`
+    let expected_mac = hmac.sha256_bytes(secret.ptr[0..secret.len], token.ptr[0..dot2])
+    if !ct.eq(sig_bytes, expected_mac.bytes[0..32]) {
+        return err(JwtErr.InvalidSignature)
+    }
+
+    let pay_val = json.parse(pay_str, arena) catch {
+        return err(JwtErr.InvalidJson)
+    }
+
+    return ok(JwtToken {
+        header_json: hdr_str,
+        payload_json: pay_str,
+        header: hdr_val,
+        payload: pay_val,
+    })
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "jwt" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    // 1. Official io HS256 test vector
+    let payload = "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}"
+    let secret = "your-256-bit-secret"
+    let tok = jwt_sign_hs256(payload, secret, &arena)
+    assert(str.eq(
+        tok,
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    ))
+
+    // 2. Verify & inspect parsed JSON claims
+    let verified = JwtToken.verify_hs256(tok, secret, &arena) catch { assert(false)
+    return }
+    let sub_v = json.obj_get(verified.payload, "sub")
+    let sub_s = json.as_str(sub_v)
+    let iat_v = json.obj_get(verified.payload, "iat")
+    let iat_n = json.as_i64(iat_v)
+    assert(sub_s != null && str.eq(sub_s, "1234567890") && iat_n != null && iat_n == 1516239022)
+
+    // 3. Reject wrong secret, malformed token, and alg=none downgrade attack
+    var errs: i64 = 0
+    let _ = JwtToken.verify_hs256(tok, "wrong-secret", &arena) catch |e| {
+        if e == JwtErr.InvalidSignature { errs += 1 }
+        verified
+    }
+    let _ = JwtToken.verify_hs256("not.a.valid.jwt.token", secret, &arena) catch |e| {
+        if e == JwtErr.InvalidFormat { errs += 1 }
+        verified
+    }
+    let none_hdr = codec.base64url_encode_str("{\"alg\":\"none\",\"typ\":\"JWT\"}", &arena)
+    let none_tok = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiIxIn0.AAAA"
+    assert(str.eq(none_hdr, "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0"))
+    let _ = JwtToken.verify_hs256(none_tok, secret, &arena) catch |e| {
+        if e == JwtErr.UnsupportedAlg { errs += 1 }
+        verified
+    }
+    assert(errs == 3)
+}
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "bug122 jwt refuses a token nested too deep" {
+    var arena = mem.Arena.pages(1 << 24)
+    defer arena.destroy()
+    let depth: i64 = 3000
+    let hdr = mem.alloc_bytes(&arena, depth)
+    loop i in 0..depth { hdr[i] = '[' }
+    let h64 = codec.base64url_encode(hdr[0..depth], &arena)
+    let tail = ".e30.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let tok = mem.alloc_bytes(&arena, h64.len + tail.len)
+    mem.copy_bytes(tok, h64.ptr, h64.len)
+    mem.copy_bytes(&tok[h64.len], tail.ptr, tail.len)
+    out("token bytes: ")
+    outln_i64(h64.len + tail.len)
+    let t = JwtToken.verify_hs256(tok[0..(h64.len + tail.len)], "server-secret", &arena) catch {
+        outln("rejected with an error (good)")
+        return
+    }
+    outln("accepted?!")
+    assert(1 == 0)
+    let shown = printed()
+    assert(str.contains(shown, "rejected with an error (good)"))
+}

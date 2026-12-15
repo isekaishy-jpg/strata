@@ -1,0 +1,2345 @@
+//! The high-level engine (`ma_engine`, `ma_sound`, `ma_sound_group`, the engine node,
+//! spatialization, fading, scheduling). Ported from miniaudio 0.11.26 (header
+//! miniaudio.h 11125-11470, implementation 76806-80100).
+//!
+//! # What this is
+//!
+//! An `Engine` is a node graph (`graph.NodeGraph`) with an endpoint, a set of listeners
+//! (`spatial.Listener`) and a resource manager (`resource.Manager`). Unless it is created
+//! with `no_device`, it also owns a playback device (`device.Device`) whose data callback
+//! renders the graph. With `no_device` there is nothing to start or stop: call
+//! `Engine.read_pcm_frames` yourself (offline rendering, tests).
+//!
+//! A `Sound` is an engine node with a data source behind it (a file loaded through the
+//! resource manager, or a `source_base.SourceBase` you pass in). A group is a `Sound`
+//! with no data source (miniaudio's `ma_sound_group` is a typedef of `ma_sound`), so
+//! `SoundGroup` is the same type and every `Sound` method works on a group. Sounds attach
+//! to the endpoint, or to a group's input, and groups attach to other groups.
+//!
+//! The per-sound pipeline, in the order the engine node applies it: read from the data
+//! source into a processing cache, convert to `f32`, resample (pitch, doppler and a
+//! sample rate that differs from the engine's), fade, volume smoothing, spatialization
+//! (or channel conversion plus volume when it is off), panning.
+//!
+//! # Handles
+//!
+//! `engine_init`, `sound_init_*` and `sound_group_init*` return heap objects that must
+//! stay where they are (the graph points at them). `Engine.uninit` and `Sound.uninit`
+//! release them; after a successful call the pointer is dead. A `Timeout` from either
+//! means the audio thread did not leave in `graph.detach_timeout_ms`: nothing was freed,
+//! the call can be repeated.
+//!
+//! # Threads
+//!
+//! The audio thread runs `Engine.read_pcm_frames` and, through it, every engine node's
+//! process callback. It allocates nothing, takes no lock and does no file I/O: scratch
+//! buffers, the processing cache and the channel shuffle table are made when the sound is
+//! initialised. A sound reading from the resource manager gets silence while a stream
+//! page is not ready. Setters (`set_volume`, `set_pitch`, `seek_to_pcm_frame`, fades,
+//! start and stop times, ...) are single-word stores read by the audio thread, as in
+//! miniaudio; a fade is handed over by storing its length last, so the audio thread never
+//! sees a half-written fade. Seeking is deferred to the audio thread (`seek_target`).
+//!
+//! The end callback runs on the audio thread, in the process step after the sound ran out
+//! (when its state is already stopped). Do not restart, uninitialise or change the sound
+//! from it.
+//!
+//! # Device loss
+//!
+//! The engine forwards the device's notifications (`EngineConfig.notification_callback`,
+//! including `DeviceLost`). A lost device is a state of the device (`Engine.get_device`),
+//! not a failure of the engine: `start` reopens it.
+//!
+//! GRAPH-REWRITE (whole module): Strata's `snode` graph feature has not landed, so the
+//! wiring is by hand and tagged below: the engine node's vtable and bus shapes, sounds
+//! attached to groups and groups to the endpoint, the endpoint's volume, and the engine
+//! node's per-sound pipeline (`engine_node_process_*`). A language-level graph would
+//! declare a sound as a node with a data source input and a group as a node with a mixed
+//! input, attach by declaration, and schedule the pull itself; the DSP inside the engine
+//! node would not change.
+//!
+//! # Deviations from miniaudio
+//!
+//! * **Objects are heap allocated** by `*_init` and freed by `uninit`; miniaudio fills
+//!   caller storage. Uninit can fail with `Timeout` (miniaudio waits forever).
+//! * **Data sources** are `source_base.SourceBase` values (looping, ranges and loop points
+//!   live there). A file sound uses the base of its `resource.Source`.
+//! * **A node whose output channel count is not the engine's cannot be spatialized**
+//!   (`MA_SOUND_SOURCE_CHANNEL_COUNT` sounds): spatialization is switched off for it.
+//!   miniaudio reads past the end of the listener's channel map.
+//! * **The channel shuffle for a non-spatialized sound** (`ma_channel_map_apply_f32` in
+//!   `Simple` mode) uses a table built at initialisation, so nothing allocates on the audio
+//!   thread; the result is the same.
+//! * **A fade is published length last** (miniaudio stores the length before the start
+//!   time, so the audio thread could pair a new length with an old start time).
+//! * **The default pinned listener is 0, not "closest"**, as in 0.11.26: the engine node
+//!   config is zeroed and nothing sets the field, and `set_pinned_listener_index` rejects
+//!   miniaudio's "closest" (255: the index must be below the listener count), so the closest
+//!   listener is picked only for a node made with a null `pinned_listener_index`. `Engine.find_closest_listener` works as in C.
+//! * **Normalised vectors** use `1 / sqrt` (`spatial.str`), not `rsqrtss`.
+//! * **Stereo gain ramps** (volume smoothing, the spatializer's gain smoothing) differ from
+//!   miniaudio's in the last bits: `effects.Gainer` steps a ramp one frame at a time and
+//!   miniaudio's two channel path steps it two frames at a time. Everything else the engine
+//!   does is bit for bit what miniaudio does (`tests/audio_engine.str`).
+//! * **Decibels** (`set_gain_db`, `get_gain_db`) are computed in double precision as
+//!   miniaudio does, not with `convert.volume_db_to_linear` (single precision, one unit in
+//!   the last place off for 0.1 = -20 dB).
+//! * **A streamed sound with a range plays.** In miniaudio 0.11.26 the resource manager
+//!   answers `MA_BUSY` to every read of a stream that has a range.
+//! * `ma_sound_config.pitchResampling` is stored but unused (miniaudio uses the engine's);
+//!   no log, wide-character paths, or `ma_engine_node_get_heap_size` /
+//!   `_init_preallocated`. The allocator given to `engine_init` stands in for the
+//!   allocation callbacks.
+//! * `Engine.play_sound_ex` reports `Timeout` if recycling a finished sound times out.
+
+use std.mem
+use std.math
+use core
+use util
+use source_base
+use graph
+use effects
+use spatial
+use resample
+use channels as chan
+use convert
+use resource
+use job
+use device
+use std.atomic
+
+// ---------------------------------------------------------------------------------
+// Flags, limits, configuration
+
+/// `ma_sound_flags`: the resource manager's bits, which the first six are, and three of the
+/// engine's own. Combine with `|`.
+up type SoundFlags = resource.SourceFlags
+
+up let SOUND_FLAG_STREAM: SoundFlags = resource.FLAG_STREAM
+up let SOUND_FLAG_DECODE: SoundFlags = resource.FLAG_DECODE
+up let SOUND_FLAG_ASYNC: SoundFlags = resource.FLAG_ASYNC
+up let SOUND_FLAG_WAIT_INIT: SoundFlags = resource.FLAG_WAIT_INIT
+up let SOUND_FLAG_UNKNOWN_LENGTH: SoundFlags = resource.FLAG_UNKNOWN_LENGTH
+up let SOUND_FLAG_LOOPING: SoundFlags = resource.FLAG_LOOPING
+/// Do not attach to the endpoint by default.
+up let SOUND_FLAG_NO_DEFAULT_ATTACHMENT: SoundFlags = resource.FLAG_NO_DEFAULT_ATTACHMENT
+/// Disable `set_pitch`, as an optimisation.
+up let SOUND_FLAG_NO_PITCH: SoundFlags = resource.FLAG_NO_PITCH
+up let SOUND_FLAG_NO_SPATIALIZATION: SoundFlags = resource.FLAG_NO_SPATIALIZATION
+
+/// `MA_ENGINE_MAX_LISTENERS`.
+up let ENGINE_MAX_LISTENERS: i64 = 4
+
+// `MA_LISTENER_INDEX_CLOSEST`: how the node's atomic word holds "the closest listener", which
+// the API gives as a null index.
+let LISTENER_INDEX_CLOSEST: i64 = 255
+
+/// How many channels a sound mixes to: the engine's, its data source's, or a count of its own
+/// (miniaudio's `channels_out`: 0, `MA_SOUND_SOURCE_CHANNEL_COUNT`, or the count).
+up type SoundChannels = | Engine | Source | Count(i64)
+
+// `MA_SOUND_SOURCE_CHANNEL_COUNT`, which the node is given for a source's count when there is
+// no data source to ask: too many channels, so refused there as in miniaudio.
+let SOURCE_CHANNELS: i64 = 0xFFFFFFFF
+
+/// `MA_SEEK_TARGET_NONE`.
+let SEEK_TARGET_NONE: i64 = -1
+
+/// Bytes of the on-stack temporaries in miniaudio (`MA_DATA_CONVERTER_STACK_BUFFER_SIZE`).
+let STACK_BUFFER_SIZE: i64 = 4096
+
+/// `ma_engine_process_proc`: `(user, frames_out, frame_count)`, called at the end of every
+/// `Engine.read_pcm_frames`, on the audio thread for an engine with a device.
+up type ProcessProc = fn(?*u8, *f32, i64)
+
+fn no_process(user: ?*u8, out: *f32, frames: i64) {}
+
+fn no_data_callback(d: *device.Device, out: ?*u8, inp: ?*u8, frames: i64) {}
+
+fn no_notification(n: *device.Notification) {}
+
+/// `ma_engine_config`. `channels` and `sample_rate` of 0 mean the device's; with
+/// `no_device` they must be set.
+up type EngineConfig = {
+    /// The resource manager to use; null makes one that the engine owns.
+    resource_manager: ?*resource.Manager = null,
+    /// The configuration of the owned resource manager. The decoded format, channel
+    /// count and sample rate are set by the engine (`F32`, native channels, the
+    /// engine's rate).
+    resource_manager_config: resource.Config = resource.Config {},
+    /// The context for the engine's device; null makes one that the engine owns.
+    context: ?*device.Context = null,
+    /// A device the caller made; the caller then drives `Engine.read_pcm_frames`
+    /// from its data callback and the engine does not free it.
+    dev: ?*device.Device = null,
+    /// Wide, NUL-terminated endpoint id of the playback device, or null for the default.
+    playback_device_id: ?*u16 = null,
+    /// Replaces the engine's own device data callback (`dataCallback`).
+    has_data_callback: bool = false,
+    data_callback: device.DataCallback = no_data_callback,
+    notification_callback: device.NotificationCallback = no_notification,
+    /// Between 1 and `ENGINE_MAX_LISTENERS`; 0 means 1.
+    listener_count: i64 = 1,
+    channels: i64 = 0,
+    sample_rate: i64 = 0,
+    period_size_in_frames: i64 = 0,
+    period_size_in_milliseconds: i64 = 0,
+    gain_smooth_time_in_frames: i64 = 0,
+    gain_smooth_time_in_milliseconds: i64 = 0,
+    default_volume_smooth_time_in_pcm_frames: i64 = 0,
+    pre_mix_stack_size_in_bytes: i64 = 0,
+    no_auto_start: bool = false,
+    no_device: bool = false,
+    mono_expansion_mode: chan.MonoExpansionMode = chan.MonoExpansionMode.Duplicate,
+    on_process: ProcessProc = no_process,
+    process_user_data: ?*u8 = null,
+    /// The resampler for pitch, doppler and rate differences: linear, no low-pass.
+    pitch_resampling: resample.ResamplerConfig = resample.ResamplerConfig {
+        format: core.Format.F32,
+        channels: 0,
+        sample_rate_in: 0,
+        sample_rate_out: 0,
+        algorithm: resample.ResampleAlgorithm.Linear,
+        lpf_order: 0,
+    },
+}
+
+// `dev` of a `EngineConfig` whose `dev` is set: using one without is a bug.
+fn dev_of(owner: *EngineConfig) -> *device.Device {
+    let p = owner.dev
+    if p == null {
+        panic("a EngineConfig used without its dev")
+    }
+    return p
+}
+
+// `resource_manager` of a `EngineConfig` whose `resource_manager` is set: using one without is a bug.
+fn resource_manager_of(owner: *EngineConfig) -> *resource.Manager {
+    let p = owner.resource_manager
+    if p == null {
+        panic("a EngineConfig used without its resource_manager")
+    }
+    return p
+}
+
+up fn EngineConfig.init() -> EngineConfig {
+    return EngineConfig {}
+}
+
+// ---------------------------------------------------------------------------------
+// Types
+
+/// `ma_engine_node_type`.
+up type EngineNodeType = | Sound | Group
+
+/// `ma_engine_node_config`.
+up type EngineNodeConfig = {
+    engine: ?*Engine,
+    kind: EngineNodeType,
+    channels_in: i64,
+    channels_out: i64,
+    /// Only for `EngineNodeType.Sound`: the sample rate of the input.
+    sample_rate: i64,
+    volume_smooth_time_in_pcm_frames: i64,
+    mono_expansion_mode: chan.MonoExpansionMode,
+    is_pitch_disabled: bool,
+    is_spatialization_disabled: bool,
+    /// The listener the sound is heard through; null for whichever is closest.
+    pinned_listener_index: ?i64,
+    resampling: resample.ResamplerConfig,
+}
+
+/// `ma_engine_node`: the base of a sound or a group. `base` is first, so the node's
+/// address is the `graph.NodeBase`'s.
+up type EngineNode = {
+    base: graph.NodeBase,
+    engine: ?*Engine,
+    sample_rate: i64,
+    volume_smooth_time_in_pcm_frames: i64,
+    mono_expansion_mode: chan.MonoExpansionMode,
+    fader: effects.Fader,
+    resampler: resample.Resampler,
+    spatializer: spatial.Spatializer,
+    panner: effects.Panner,
+    /// Used only when `volume_smooth_time_in_pcm_frames` is above 0.
+    volume_gainer: effects.Gainer,
+    /// Set from any thread and read on the audio thread; aligned 32-bit stores.
+    volume: f32,
+    old_volume: f32,
+    pitch: f32,
+    old_pitch: f32,
+    old_doppler_pitch: f32,
+    is_pitch_disabled: i64,
+    is_spatialization_disabled: i64,
+    pinned_listener_index: i64,
+    /// A fade requested by `set_fade_start_in_pcm_frames`, applied by the audio thread.
+    /// `fade_length` of -1 (`~0`) means none pending; it is stored last.
+    fade_volume_beg: f32,
+    fade_volume_end: f32,
+    fade_length: i64,
+    fade_start_time: i64,
+    /// 1024 floats of scratch for the "channel counts differ" path.
+    temp: ?*f32,
+    /// `ma_channel_map_apply_f32`'s `Simple` shuffle, built once: the path (a
+    /// `chan.ChannelConversionPath`'s index) and the table, an input channel per output.
+    conv_path: i64,
+    shuffle: ?*u8,
+}
+
+// `temp` of a `EngineNode` whose `temp` is set: using one without is a bug.
+fn temp_of(owner: *EngineNode) -> *f32 {
+    let p = owner.temp
+    if p == null {
+        panic("a EngineNode used without its temp")
+    }
+    return p
+}
+
+// `shuffle` of a `EngineNode` whose `shuffle` is set: using one without is a bug.
+fn shuffle_of(owner: *EngineNode) -> *u8 {
+    let p = owner.shuffle
+    if p == null {
+        panic("a EngineNode used without its shuffle")
+    }
+    return p
+}
+
+/// `ma_sound_end_proc`: `(user, sound)`.
+up type SoundEndProc = fn(?*u8, *Sound)
+
+fn no_end(user: ?*u8, s: *Sound) {}
+
+/// `ma_sound`. `node` is first. A group has `data_source` null.
+up type Sound = {
+    node: EngineNode,
+    data_source: ?*source_base.SourceBase,
+    /// The frame to seek to on the audio thread, or -1.
+    seek_target: i64,
+    at_end_flag: i64,
+    end_callback: SoundEndProc,
+    end_callback_user_data: ?*u8,
+    /// Data read from the source but not yet through the resampler.
+    cache: ?*f32,
+    cache_remaining: i64,
+    cache_cap: i64,
+    /// 4096 bytes of scratch for sources that are not `f32`.
+    ds_temp: ?*u8,
+    owns_data_source: bool,
+    /// The resource manager data source when the sound was loaded from a file.
+    rm_source: ?*resource.Source,
+}
+
+// The engine of a node that has been initialised: every one is attached to an engine.
+fn node_engine(n: *EngineNode) -> *Engine {
+    let e = n.engine
+    if e == null {
+        panic("an engine node used before it was initialised")
+    }
+    return e
+}
+
+// The data source of a sound: a group has none, so a sound-only call on a group is a bug.
+fn sound_source(s: *Sound) -> *source_base.SourceBase {
+    let d = s.data_source
+    if d == null {
+        panic("a sound-only call on a group, which has no data source")
+    }
+    return d
+}
+
+// `rm_source` of a `Sound` whose `rm_source` is set: using one without is a bug.
+fn rm_source_of(owner: *Sound) -> *resource.Source {
+    let p = owner.rm_source
+    if p == null {
+        panic("a Sound used without its rm_source")
+    }
+    return p
+}
+
+// `ds_temp` of a `Sound` whose `ds_temp` is set: using one without is a bug.
+fn ds_temp_of(owner: *Sound) -> *u8 {
+    let p = owner.ds_temp
+    if p == null {
+        panic("a Sound used without its ds_temp")
+    }
+    return p
+}
+
+// `cache` of a `Sound` whose `cache` is set: using one without is a bug.
+fn cache_of(owner: *Sound) -> *f32 {
+    let p = owner.cache
+    if p == null {
+        panic("a Sound used without its cache")
+    }
+    return p
+}
+
+/// A group is a sound without a data source.
+up type SoundGroup = Sound
+
+/// `ma_sound_config`. Set `file_path` to load through the resource manager, or `data_source`
+/// to play one you made; with neither the sound is a group.
+up type SoundConfig = {
+    file_path: str = "",
+    /// The data source to play. For a source from `source.DataSource`, wrap it with
+    /// `source_base.new` first. It must outlive the sound.
+    data_source: ?*source_base.SourceBase = null,
+    /// Attach to an input bus of this node; null attaches to the endpoint unless
+    /// `SOUND_FLAG_NO_DEFAULT_ATTACHMENT` is set. A sound or group is `&s.node.base`.
+    initial_attachment: ?*graph.NodeBase = null,
+    initial_attachment_input_bus_index: i64 = 0,
+    /// Ignored with a data source. 0 means the engine's channel count.
+    channels_in: i64 = 0,
+    channels_out: SoundChannels = SoundChannels.Engine,
+    mono_expansion_mode: chan.MonoExpansionMode = chan.MonoExpansionMode.Duplicate,
+    flags: resource.SourceFlags = 0,
+    volume_smooth_time_in_pcm_frames: i64 = 0,
+    initial_seek_point_in_pcm_frames: i64 = 0,
+    range_beg_in_pcm_frames: i64 = 0,
+    /// Null to play to the end.
+    range_end_in_pcm_frames: ?i64 = null,
+    loop_point_beg_in_pcm_frames: i64 = 0,
+    /// Null to loop at the range's end.
+    loop_point_end_in_pcm_frames: ?i64 = null,
+    end_callback: SoundEndProc = no_end,
+    end_callback_user_data: ?*u8 = null,
+    /// Stored for compatibility; miniaudio ignores it (the engine's is used).
+    pitch_resampling: resample.ResamplerConfig = resample.ResamplerConfig {
+        format: core.Format.F32,
+        channels: 0,
+        sample_rate_in: 0,
+        sample_rate_out: 0,
+        algorithm: resample.ResampleAlgorithm.Linear,
+        lpf_order: 0,
+    },
+    init_notifications: resource.Notifications = resource.Notifications {},
+    /// Deprecated in miniaudio: released when the whole sound has been decoded.
+    done_fence: ?*job.Fence = null,
+    /// Deprecated in miniaudio: use `SOUND_FLAG_LOOPING`.
+    is_looping: bool = false,
+}
+
+// `end_callback_user_data` of a `SoundConfig` whose `end_callback_user_data` is set: using one without is a bug.
+fn end_callback_user_data_of(owner: *SoundConfig) -> *u8 {
+    let p = owner.end_callback_user_data
+    if p == null {
+        panic("a SoundConfig used without its end_callback_user_data")
+    }
+    return p
+}
+
+// `data_source` of a `SoundConfig` whose `data_source` is set: using one without is a bug.
+fn data_source_of(owner: *SoundConfig) -> *source_base.SourceBase {
+    let p = owner.data_source
+    if p == null {
+        panic("a SoundConfig used without its data_source")
+    }
+    return p
+}
+
+/// One sound played with `Engine.play_sound` (`ma_sound_inlined`).
+up type InlinedSound = {
+    sound: ?*Sound,
+    next: ?*InlinedSound,
+    prev: ?*InlinedSound,
+}
+
+// `sound` of a `InlinedSound` whose `sound` is set: using one without is a bug.
+fn sound_of(owner: *InlinedSound) -> *Sound {
+    let p = owner.sound
+    if p == null {
+        panic("a InlinedSound used without its sound")
+    }
+    return p
+}
+
+// `next` of a `InlinedSound` whose `next` is set: using one without is a bug.
+fn next_of(owner: *InlinedSound) -> *InlinedSound {
+    let p = owner.next
+    if p == null {
+        panic("a InlinedSound used without its next")
+    }
+    return p
+}
+
+// `prev` of a `InlinedSound` whose `prev` is set: using one without is a bug.
+fn prev_of(owner: *InlinedSound) -> *InlinedSound {
+    let p = owner.prev
+    if p == null {
+        panic("a InlinedSound used without its prev")
+    }
+    return p
+}
+
+/// `ma_engine`. `node_graph` is first. Created by `engine_init`.
+up type Engine = {
+    /// Where the engine and everything it makes take their memory: the context, the graph
+    /// and its nodes, listeners, the resource manager it owns, and sounds. The audio thread
+    /// uses it too, as the heap allows.
+    alloc: mem.Allocator,
+    node_graph: graph.NodeGraph,
+    rm: ?*resource.Manager,
+    dev: ?*device.Device,
+    ctx: ?*device.Context,
+    sample_rate: i64,
+    listener_count: i64,
+    listeners: [4]spatial.Listener,
+    owns_resource_manager: bool,
+    owns_device: bool,
+    owns_context: bool,
+    graph_ready: bool,
+    inlined_lock: i64,
+    inlined_head: ?*InlinedSound,
+    inlined_count: i64,
+    gain_smooth_time_in_frames: i64,
+    default_volume_smooth_time_in_pcm_frames: i64,
+    mono_expansion_mode: chan.MonoExpansionMode,
+    on_process: ProcessProc,
+    process_user_data: ?*u8,
+    pitch_resampling: resample.ResamplerConfig,
+}
+
+// `ctx` of a `Engine` whose `ctx` is set: using one without is a bug.
+fn ctx_of(owner: *Engine) -> *device.Context {
+    let p = owner.ctx
+    if p == null {
+        panic("a Engine used without its ctx")
+    }
+    return p
+}
+
+// `inlined_head` of a `Engine` whose `inlined_head` is set: using one without is a bug.
+fn inlined_head_of(owner: *Engine) -> *InlinedSound {
+    let p = owner.inlined_head
+    if p == null {
+        panic("a Engine used without its inlined_head")
+    }
+    return p
+}
+
+// `rm` of a `Engine` whose `rm` is set: using one without is a bug.
+fn rm_of(owner: *Engine) -> *resource.Manager {
+    let p = owner.rm
+    if p == null {
+        panic("a Engine used without its rm")
+    }
+    return p
+}
+
+// ---------------------------------------------------------------------------------
+// Small helpers
+
+fn fp(p: *f32, n: i64) -> *f32 {
+    return (((p as i64) + n * 4) as *u8) as *f32
+}
+
+fn copy_f32(dst: *f32, src: *f32, n: i64) {
+    if (dst as i64) == (src as i64) { return }
+    loop i in 0..n { dst[i] = src[i] }
+}
+
+/// `a > b` for values that are really `ma_uint64`.
+fn ugt(a: i64, b: i64) -> bool {
+    let flip = -9223372036854775807 - 1
+    return (a ^ flip) > (b ^ flip)
+}
+
+fn no_map() -> []core.Channel {
+    return (alignof(core.Channel) as *core.Channel)[0..0]
+}
+
+// ---------------------------------------------------------------------------------
+// The engine: accessors that the nodes need
+
+/// `ma_engine_get_node_graph`.
+up fn Engine.get_node_graph(self: *Engine) -> *graph.NodeGraph {
+    return &self.node_graph
+}
+
+/// `ma_engine_get_resource_manager`.
+up fn Engine.get_resource_manager(self: *Engine) -> *resource.Manager {
+    return rm_of(self)
+}
+
+/// `ma_engine_get_device`: null for an engine with no device.
+up fn Engine.get_device(self: *Engine) -> ?*device.Device {
+    return self.dev
+}
+
+/// `ma_engine_get_endpoint`.
+up fn Engine.get_endpoint(self: *Engine) -> *graph.NodeBase {
+    return self.node_graph.get_endpoint()
+}
+
+up fn Engine.get_time_in_pcm_frames(self: *Engine) -> i64 {
+    return self.node_graph.get_time()
+}
+
+up fn Engine.get_channels(self: *Engine) -> i64 {
+    return self.node_graph.get_channels()
+}
+
+up fn Engine.get_sample_rate(self: *Engine) -> i64 {
+    return self.sample_rate
+}
+
+up fn Engine.get_time_in_milliseconds(self: *Engine) -> i64 {
+    return self.get_time_in_pcm_frames() * 1000 / self.sample_rate
+}
+
+up fn Engine.set_time_in_pcm_frames(self: *Engine, global_time: i64) -> void ! core.AudioErr {
+    return self.node_graph.set_time(global_time)
+}
+
+up fn Engine.set_time_in_milliseconds(self: *Engine, global_time: i64) -> void ! core.AudioErr {
+    return self.set_time_in_pcm_frames(global_time * self.sample_rate / 1000)
+}
+
+up fn Engine.get_listener_count(self: *Engine) -> i64 {
+    return self.listener_count
+}
+
+/// `ma_engine_listener_is_enabled`.
+up fn Engine.listener_is_enabled(self: *Engine, index: i64) -> bool {
+    if index < 0 || index >= self.listener_count { return false }
+    return self.listeners[index].is_enabled()
+}
+
+/// `ma_engine_find_closest_listener`: the enabled listener nearest a position (0 when
+/// there is one listener).
+up fn Engine.find_closest_listener(self: *Engine, x: f32, y: f32, z: f32) -> i64 {
+    if self.listener_count == 1 { return 0 }
+    var closest: i64 = 0
+    var closest_len2: f32 = spatial.FLT_MAX
+    loop i in 0..self.listener_count {
+        if self.listener_is_enabled(i) {
+            let len2 = ((self.listeners[i].get_position()).sub(spatial.vec3(x, y, z))).len2()
+            if closest_len2 > len2 {
+                closest_len2 = len2
+                closest = i
+            }
+        }
+    }
+    return closest
+}
+
+/// `ma_engine_read_pcm_frames`: render `frames` frames of `get_channels()` channels into
+/// `out`. Returns the frames the graph produced; a shortfall is silenced. Fires
+/// `on_process` afterwards. As in miniaudio, an endpoint with nothing attached to it (no
+/// sound or group, playing or not) reads nothing: the result is 0 and the engine's clock
+/// does not move.
+up fn Engine.read_pcm_frames(self: *Engine, out: *f32, frames: i64) -> i64 {
+    let n = self.node_graph.read_pcm_frames(out, frames)
+    self.on_process(self.process_user_data, out, n)
+    return n
+}
+
+// ---------------------------------------------------------------------------------
+// The engine node
+
+/// `ma_engine_node_config_init`.
+up fn EngineNodeConfig.init(e: *Engine, kind: EngineNodeType, flags: resource.SourceFlags) -> EngineNodeConfig {
+    return EngineNodeConfig {
+        engine: e,
+        kind: kind,
+        channels_in: 0,
+        channels_out: 0,
+        sample_rate: 0,
+        volume_smooth_time_in_pcm_frames: 0,
+        mono_expansion_mode: e.mono_expansion_mode,
+        is_pitch_disabled: (flags & SOUND_FLAG_NO_PITCH) != 0,
+        is_spatialization_disabled: (flags & SOUND_FLAG_NO_SPATIALIZATION) != 0,
+        pinned_listener_index: 0,
+        resampling: e.pitch_resampling,
+    }
+}
+
+/// `ma_engine_node_update_pitch_if_required`: apply a changed pitch or doppler ratio to
+/// the resampler. Audio thread, once per process call (not per chunk), so the input
+/// count the graph asked for cannot change under it.
+fn engine_node_update_pitch_if_required(n: *EngineNode) {
+    var update = false
+    let new_pitch = n.pitch
+    if n.old_pitch != new_pitch {
+        n.old_pitch = new_pitch
+        update = true
+    }
+    let doppler = n.spatializer.get_doppler_pitch()
+    if n.old_doppler_pitch != doppler {
+        n.old_doppler_pitch = doppler
+        update = true
+    }
+    if update {
+        let base_pitch: f32 = (n.sample_rate as f32) / (node_engine(n).sample_rate as f32)
+        n.resampler.set_rate_ratio(base_pitch * n.old_pitch * n.old_doppler_pitch) catch |e| { }
+    }
+}
+
+/// `ma_channel_map_apply_f32` with the default maps, `Simple` mixing and the node's mono
+/// expansion mode, for counts that differ. The path was decided at initialisation.
+fn engine_node_convert_channels(n: *EngineNode, out: *f32, channels_out: i64, inp: *f32, channels_in: i64, frames: i64) {
+    let path = n.conv_path
+    if path == 0 {
+        // Passthrough.
+        copy_f32(out, inp, frames * channels_out)
+    } else if path == 1 || path == 2 {
+        // To or from mono: no allocation on these paths.
+        chan.channel_map_apply_f32(out, no_map(), channels_out, inp, no_map(), channels_in, frames, chan.ChannelMixMode.Simple, n.mono_expansion_mode)
+    } else {
+        // Shuffle: output channel o is input channel table[o], or silence.
+        let table = shuffle_of(n)
+        loop f in 0..frames {
+            loop o in 0..channels_out {
+                let i = table[o] as i64
+                if i < channels_in {
+                    out[f * channels_out + o] = inp[f * channels_in + i]
+                } else {
+                    out[f * channels_out + o] = 0.0
+                }
+            }
+        }
+    }
+}
+
+/// `ma_channel_map_build_shuffle_table` for the default maps.
+fn build_shuffle_table(channels_in: i64, channels_out: i64, table: *u8) {
+    let kind = chan.StandardChannelMap.Microsoft
+    loop o in 0..channels_out {
+        table[o] = chan.CHANNEL_INDEX_NULL as u8
+        let chout = chan.standard_channel(kind, channels_out, o)
+        loop i in 0..channels_in {
+            let chin = chan.standard_channel(kind, channels_in, i)
+            if chout == chin {
+                table[o] = i as u8
+                break
+            }
+            // Relaxed matching: front and side left/right stand in for each other, but an
+            // exact match later in the map still wins.
+            if chout == core.CHANNEL_FRONT_LEFT || chout == core.CHANNEL_SIDE_LEFT {
+                if chin == core.CHANNEL_FRONT_LEFT || chin == core.CHANNEL_SIDE_LEFT { table[o] = i as u8 }
+            }
+            if chout == core.CHANNEL_FRONT_RIGHT || chout == core.CHANNEL_SIDE_RIGHT {
+                if chin == core.CHANNEL_FRONT_RIGHT || chin == core.CHANNEL_SIDE_RIGHT { table[o] = i as u8 }
+            }
+        }
+    }
+}
+
+fn path_index(p: chan.ChannelConversionPath) -> i64 {
+    return match p {
+        chan.ChannelConversionPath.Passthrough => 0,
+        chan.ChannelConversionPath.MonoOut => 1,
+        chan.ChannelConversionPath.MonoIn => 2,
+        chan.ChannelConversionPath.Shuffle => 3,
+        chan.ChannelConversionPath.Weights => 3,
+    }
+}
+
+/// `ma_engine_node_process_pcm_frames__general`: the effects chain. `fin` holds
+/// `*count_in` frames of the node's input channels, `fout` room for `*count_out` frames
+/// of its output channels. On return the counts are the frames consumed and produced.
+fn engine_node_process_general(n: *EngineNode, fin: *f32, count_in: *i64, fout: *f32, count_out: *i64) {
+    let frame_count_in = count_in.*
+    let frame_count_out = count_out.*
+    let channels_in = n.spatializer.get_input_channels()
+    let channels_out = n.spatializer.get_output_channels()
+    var total_in: i64 = 0
+    var total_out: i64 = 0
+
+    // Take a fade the control thread asked for. The length is stored last, so the rest
+    // is complete when it is seen.
+    let fade_length = job.aload(&n.fade_length)
+    if fade_length != -1 {
+        let beg = n.fade_volume_beg
+        let end = n.fade_volume_end
+        var start_offset = job.aload(&n.fade_start_time)
+        if start_offset == -1 {
+            start_offset = 0
+        } else {
+            start_offset -= node_engine(n).get_time_in_pcm_frames()
+        }
+        n.fader.set_fade_ex(beg, end, fade_length, start_offset)
+        // Reset the length so the fade is not applied again.
+        job.astore(&n.fade_length, -1)
+    }
+
+    let pitching = job.aload(&n.is_pitch_disabled) == 0
+    let fading = n.fader.volume_beg != 1.0 || n.fader.volume_end != 1.0
+    let spatializing = job.aload(&n.is_spatialization_disabled) == 0
+    let panning = n.panner.pan != 0.0 && channels_out != 1
+    let smoothing = n.volume_smooth_time_in_pcm_frames > 0
+
+    // Volume changes are applied here so the gainer is never shared with the setter.
+    let volume = n.volume
+    if volume != n.old_volume {
+        if smoothing {
+            n.volume_gainer.set_gain(volume)
+        } else {
+            n.spatializer.set_master_volume(volume)
+        }
+        n.old_volume = volume
+    }
+
+    // The order is fixed: resample first (the channel count may grow later), then
+    // everything on the input channel count, then spatialize into the output buffer and
+    // do the rest there, in place. With equal channel counts the work happens in the
+    // output buffer itself.
+    loop total_out < frame_count_out {
+        let avail_in = frame_count_in - total_in
+        var avail_out = frame_count_out - total_out
+        let run_in = fp(fin, total_in * channels_in)
+        let run_out = fp(fout, total_out * channels_out)
+        var working: *f32 = run_out
+        var valid = false
+        if channels_in != channels_out {
+            working = temp_of(n)
+            let cap = (STACK_BUFFER_SIZE / 4) / channels_in
+            if avail_out > cap { avail_out = cap }
+        }
+
+        var just_in: i64 = 0
+        var just_out: i64 = 0
+        if pitching {
+            var rin = avail_in
+            var rout = avail_out
+            n.resampler.process_pcm_frames(run_in as *u8, &rin, working as *u8, &rout) catch |e| { }
+            valid = true
+            just_in = rin
+            just_out = rout
+        } else {
+            just_in = avail_in
+            if avail_out < just_in { just_in = avail_out }
+            just_out = just_in
+        }
+
+        if fading {
+            if valid {
+                n.fader.process(working as *u8, working as *u8, just_out) catch |e| { }
+            } else {
+                n.fader.process(working as *u8, run_in as *u8, just_out) catch |e| { }
+                valid = true
+            }
+        }
+
+        // With smoothing the volume is applied by the gainer, not the spatializer.
+        if smoothing {
+            if valid {
+                n.volume_gainer.process(working as *u8, working as *u8, just_out) catch |e| { }
+            } else {
+                n.volume_gainer.process(working as *u8, run_in as *u8, just_out) catch |e| { }
+                valid = true
+            }
+        }
+
+        if !valid { working = run_in }
+
+        if spatializing {
+            // A sound uses its pinned listener, else the closest.
+            let e = node_engine(n)
+            var listener: i64 = 0
+            let pinned = job.aload(&n.pinned_listener_index)
+            if pinned != LISTENER_INDEX_CLOSEST && pinned < e.listener_count {
+                listener = pinned
+            } else {
+                let p = n.spatializer.get_position()
+                listener = e.find_closest_listener(p.x, p.y, p.z)
+            }
+            n.spatializer.process(&e.listeners[listener], run_out as *u8, working as *u8, just_out) catch |e2| { }
+        } else {
+            if channels_in == channels_out {
+                if smoothing {
+                    // The volume is already in, and `working` is the output buffer itself
+                    // (smoothing made the working buffer valid), so there is nothing to copy.
+                    // (miniaudio passes `frames * channels` as a frame count here; its copy is
+                    // a no-op for equal pointers, so it is harmless there too.)
+                    copy_f32(run_out, working, just_out * channels_out)
+                } else {
+                    convert.copy_and_apply_volume_factor(run_out as *u8, working as *u8, just_out * channels_out, core.Format.F32, volume)
+                }
+            } else {
+                engine_node_convert_channels(n, run_out, channels_out, working, channels_in, just_out)
+                if !smoothing {
+                    convert.apply_volume_factor(run_out as *u8, just_out * channels_out, core.Format.F32, volume)
+                }
+            }
+        }
+
+        if panning {
+            n.panner.process(run_out as *u8, run_out as *u8, just_out) catch |e| { }
+        }
+
+        total_in += just_in
+        total_out += just_out
+
+        // No output means no input left, or no room.
+        if just_out == 0 { break }
+    }
+
+    count_in.* = total_in
+    count_out.* = total_out
+}
+
+// ---------------------------------------------------------------------------------
+// The sound's process callback
+
+fn Sound.set_at_end(self: *Sound, at_end: bool) {
+    job.astore(&self.at_end_flag, if at_end { 1 } else { 0 })
+}
+
+/// `ma_sound_at_end`: false for a sound without a data source.
+up fn Sound.at_end(self: *Sound) -> bool {
+    if self.data_source == null { return false }
+    return job.aload(&self.at_end_flag) != 0
+}
+
+/// `ma_sound_stop`: stop now. Use `set_stop_time_in_pcm_frames` for a scheduled stop.
+up fn Sound.stop(self: *Sound) -> void ! core.AudioErr {
+    return self.node.base.set_state(graph.NodeState.Stopped)
+}
+
+/// `ma_sound_is_playing`: started, and inside its start and stop times now.
+up fn Sound.is_playing(self: *Sound) -> bool {
+    return self.node.base.get_state_by_time(node_engine(&self.node).get_time_in_pcm_frames()) == graph.NodeState.Started
+}
+
+// GRAPH-REWRITE: the sound's per-sound pipeline: read the data source into the cache,
+// convert to f32, run the engine node's effects. A language-level graph would make the
+// data source a node feeding the effects node, with the cache between them owned by the
+// compiler.
+fn engine_node_process_sound(s: *Sound, fout: *f32, cout: *i64) {
+    let frame_count = cout.*
+    let ds = sound_source(s)
+    let node = &s.node
+    var total: i64 = 0
+
+    // If we are at the end, stop the sound and do nothing else. The end callback fires
+    // here, in the step after the end was found, when the state is already stopped.
+    if s.at_end() {
+        s.stop() catch |e| { }
+        s.end_callback(s.end_callback_user_data, s)
+        cout.* = 0
+        return
+    }
+
+    // A seek is done here, on the audio thread, before reading.
+    let seek_target = job.aload(&s.seek_target)
+    if seek_target != SEEK_TARGET_NONE {
+        ds.seek(seek_target) catch |e| { }
+        // Time-dependent effects need their time updated.
+        node.base.set_time(seek_target) catch |e| { }
+        job.astore(&s.seek_target, SEEK_TARGET_NONE)
+    }
+
+    // The pitch is updated once per call (see `engine_node_update_pitch_if_required`).
+    engine_node_update_pitch_if_required(node)
+
+    // Data sources may use any format and channel count: convert to f32 here.
+    let format = ds.format()
+    let channels = ds.channels()
+    let out_channels = node.spatializer.get_output_channels()
+    let temp_cap = STACK_BUFFER_SIZE / core.bytes_per_frame(format, channels)
+    var failed = false
+
+    // Keep reading until we have what was asked for or the data source ends.
+    loop total < frame_count {
+        let remaining = frame_count - total
+        if s.cache_remaining > 0 {
+            // Input in the cache comes first.
+            var count_in = s.cache_remaining
+            var count_out = remaining
+            let run_out = fp(fout, total * out_channels)
+            engine_node_process_general(node, cache_of(s), &count_in, run_out, &count_out)
+            s.cache_remaining -= count_in
+
+            // Move what is left down.
+            if s.cache_remaining > 0 {
+                let src = fp(cache_of(s), count_in * channels)
+                let n = s.cache_remaining * channels
+                loop i in 0..n { cache_of(s)[i] = src[i] }
+            }
+            total += count_out
+
+            if failed || s.at_end() { break }
+            // Safety: a pass that consumed and produced nothing would never end.
+            if count_in == 0 && count_out == 0 { break }
+        } else {
+            // Nothing in the cache: read more from the data source.
+            var got: i64 = 0
+            var at_end_result = false
+            if format == core.Format.F32 {
+                // Fast path: no conversion.
+                got = ds.read(cache_of(s) as *u8, s.cache_cap) catch |e| {
+                    if e == core.AudioErr.AtEnd { at_end_result = true } else { failed = true }
+                    0
+                }
+            } else {
+                // Slow path: read in the data source's format and convert.
+                var converted: i64 = 0
+                loop converted < s.cache_cap {
+                    var want = s.cache_cap - converted
+                    if want > temp_cap { want = temp_cap }
+                    var n: i64 = 0
+                    var stop_now = false
+                    n = ds.read(s.ds_temp, want) catch |e| {
+                        if e == core.AudioErr.AtEnd { at_end_result = true } else { failed = true }
+                        stop_now = true
+                        0
+                    }
+                    if stop_now { break }
+                    convert.convert_frames(fp(cache_of(s), converted * channels) as *u8, core.Format.F32, ds_temp_of(s), format, n, channels, convert.Dither.None)
+                    converted += n
+                }
+                got = converted
+                // `AtEnd` means "nothing was read": when a short read ended the loop, the
+                // result is a success.
+                if at_end_result && got > 0 { at_end_result = false }
+            }
+            s.cache_remaining = got
+
+            // The end of the sound: mark it, and stop it on the next step. This is
+            // cleared by `start`.
+            if at_end_result { s.set_at_end(true) }
+
+            if failed || at_end_result || s.at_end() { break }
+        }
+    }
+
+    cout.* = total
+}
+
+fn engine_node_process_sound_entry(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    engine_node_process_sound(owner as *Sound, out0, cout)
+}
+
+// GRAPH-REWRITE: the engine node's process callbacks. A sound is a node with no inputs
+// (its input is the data source) and a group a node with one mixed input; the graph calls
+// them. A language-level graph would make the data source an input edge of the node and
+// the group's input the sum of what attaches to it.
+fn engine_node_process_group(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *EngineNode
+    // The pitch is updated here, once, and not in the general function (see
+    // `engine_node_update_pitch_if_required`).
+    engine_node_update_pitch_if_required(n)
+    // The input has already been read: only the effects are applied.
+    engine_node_process_general(n, in0, cin, out0, cout)
+}
+
+/// `ma_engine_node_init`. `owner` is what the graph hands to the process callbacks: the
+/// `Sound` for a sound, or the `EngineNode` (or something that starts with one) for a
+/// group; null means `node` itself. `node` must not move afterwards.
+// Give back an engine node's scratch: `temp`, and `shuffle` of `channels_out + 1` bytes.
+fn free_node_scratch(node: *EngineNode) {
+    let alloc = node_engine(node).alloc
+    let temp = node.temp
+    if temp != null { alloc.free(temp as *u8, STACK_BUFFER_SIZE as u64, 16) }
+    let shuffle = node.shuffle
+    if shuffle != null { alloc.free(shuffle, (node.spatializer.channels_out + 1) as u64, 1) }
+}
+
+up fn engine_node_init(cfg: ?*EngineNodeConfig, node: ?*EngineNode, owner: *u8) -> void ! core.AudioErr {
+    if node == null || cfg == null { return err(core.AudioErr.InvalidArgs) }
+    let e = cfg.engine
+    if e == null { return err(core.AudioErr.InvalidArgs) }
+    let pin = cfg.pinned_listener_index
+    if pin != null && (pin < 0 || pin >= e.listener_count) {
+        return err(core.AudioErr.InvalidArgs) // Invalid listener.
+    }
+    let engine_channels = e.get_channels()
+    var channels_in = cfg.channels_in
+    if channels_in == 0 { channels_in = engine_channels }
+    var channels_out = cfg.channels_out
+    if channels_out == 0 { channels_out = engine_channels }
+    if channels_in < 0 || channels_in > core.MAX_CHANNELS || channels_out < 0 || channels_out > core.MAX_CHANNELS {
+        return err(core.AudioErr.InvalidArgs)
+    }
+
+    node.engine = e
+    node.sample_rate = e.sample_rate
+    if cfg.sample_rate > 0 { node.sample_rate = cfg.sample_rate }
+    node.volume_smooth_time_in_pcm_frames = cfg.volume_smooth_time_in_pcm_frames
+    node.mono_expansion_mode = cfg.mono_expansion_mode
+    node.volume = 1.0
+    node.old_volume = 1.0
+    node.pitch = 1.0
+    node.old_pitch = 1.0
+    node.old_doppler_pitch = 1.0
+    node.is_pitch_disabled = if cfg.is_pitch_disabled { 1 } else { 0 }
+    node.is_spatialization_disabled = if cfg.is_spatialization_disabled { 1 } else { 0 }
+    node.pinned_listener_index = if pin == null { LISTENER_INDEX_CLOSEST } else { pin }
+    node.fade_volume_beg = 1.0
+    node.fade_volume_end = 1.0
+    node.fade_length = -1
+    node.fade_start_time = -1 // Indicates that the fade should start immediately.
+
+    // If the sound's rate differs from the engine's, pitching must stay on or the sound
+    // would not be resampled.
+    if node.sample_rate != e.sample_rate { node.is_pitch_disabled = 0 }
+    // A node whose output is not the engine's channel count cannot use a listener.
+    if channels_out != engine_channels { node.is_spatialization_disabled = 1 }
+
+    // GRAPH-REWRITE: the vtable and bus shapes are declared by hand: a sound has no
+    // inputs and one output and starts stopped; a group has one input and one output,
+    // starts started, and says it resamples (its input and output counts differ).
+    var in_chs: [1]i64 = [channels_in]
+    var out_chs: [1]i64 = [channels_out]
+    var nc = graph.NodeConfig.init()
+    nc.owner = owner
+    if cfg.kind == EngineNodeType.Sound {
+        nc.vtable = graph.node_vtable_init(engine_node_process_sound_entry, 0, 1, 0)
+        nc.initial_state = graph.NodeState.Stopped
+    } else {
+        nc.vtable = graph.node_vtable_init(engine_node_process_group, 1, 1, graph.NODE_FLAG_DIFFERENT_PROCESSING_RATES)
+        nc.initial_state = graph.NodeState.Started
+        nc.input_channels = &in_chs[0]
+    }
+    nc.output_channels = &out_chs[0]
+    try graph.node_init(&e.node_graph, &nc, &node.base)
+
+    // We can now initialise the effects, in the order they run.
+    var rc = cfg.resampling
+    rc.format = core.Format.F32
+    rc.channels = channels_in
+    rc.sample_rate_in = node.sample_rate
+    rc.sample_rate_out = e.sample_rate
+    node.resampler = resample.Resampler.init(e.alloc, &rc) catch |e2| {
+        let _ = node.base.uninit() catch |e3| { }
+        return err(e2)
+    }
+
+    node.fader = effects.Fader.init(effects.FaderConfig.init(core.Format.F32, channels_in, e.sample_rate)) catch |e2| {
+        node.resampler.free()
+        let _ = node.base.uninit() catch |e3| { }
+        return err(e2)
+    }
+
+    var sc = spatial.SpatializerConfig.init(channels_in, channels_out)
+    sc.gain_smooth_time_in_frames = e.gain_smooth_time_in_frames
+    // Consistent with the default channel map of a stereo listener, so channel conversion
+    // takes the straight-copy path.
+    var stereo_map: [2]core.Channel = [core.CHANNEL_SIDE_LEFT, core.CHANNEL_SIDE_RIGHT]
+    if channels_in == 2 { sc.channel_map_in = stereo_map[0..2] }
+    node.spatializer = spatial.Spatializer.init(e.alloc, sc) catch |e2| {
+        node.resampler.free()
+        let _ = node.base.uninit() catch |e3| { }
+        return err(e2)
+    }
+
+    // Panning comes after spatialization so mono sounds can be panned too.
+    node.panner = effects.Panner.init(effects.PannerConfig.init(core.Format.F32, channels_out)) catch |e2| {
+        node.spatializer.free()
+        node.resampler.free()
+        let _ = node.base.uninit() catch |e3| { }
+        return err(e2)
+    }
+
+    // A gainer smooths volume changes when there is a smoothing time.
+    if node.volume_smooth_time_in_pcm_frames > 0 {
+        node.volume_gainer = effects.Gainer.init(e.alloc, effects.GainerConfig.init(channels_in, node.volume_smooth_time_in_pcm_frames)) catch |e2| {
+            node.spatializer.free()
+            node.resampler.free()
+            let _ = node.base.uninit() catch |e3| { }
+            return err(e2)
+        }
+    }
+
+    // Scratch, so the audio thread never allocates.
+    let temp = mem.alloc_zeroed(e.alloc, STACK_BUFFER_SIZE as u64, 16)
+    node.temp = if temp == null { null } else { temp as *f32 }
+    node.conv_path = 0
+    node.shuffle = mem.alloc_zeroed(e.alloc, (channels_out + 1) as u64, 1)
+    if node.temp == null || node.shuffle == null {
+        free_node_scratch(node)
+        node.temp = null
+        node.shuffle = null
+        if node.volume_smooth_time_in_pcm_frames > 0 { node.volume_gainer.free() }
+        node.spatializer.free()
+        node.resampler.free()
+        let _ = node.base.uninit() catch |e3| { }
+        return err(core.AudioErr.OutOfMemory)
+    }
+    if channels_in != channels_out {
+        node.conv_path = path_index(chan.channel_map_get_conversion_path(no_map(), channels_in, no_map(), channels_out, chan.ChannelMixMode.Simple))
+        build_shuffle_table(channels_in, channels_out, shuffle_of(node))
+    }
+    return ok()
+}
+
+/// `ma_engine_node_uninit`. The base node goes first: it is detached from the graph
+/// before anything the audio thread might be using is destroyed. `Timeout` frees nothing.
+up fn EngineNode.uninit(self: *EngineNode) -> void ! core.AudioErr {
+    try self.base.uninit()
+    if self.volume_smooth_time_in_pcm_frames > 0 { self.volume_gainer.free() }
+    self.spatializer.free()
+    self.resampler.free()
+    free_node_scratch(self)
+    self.temp = null
+    self.shuffle = null
+    return ok()
+}
+
+/// `ma_engine_node_set_volume` / `_get_volume`.
+up fn EngineNode.set_volume(self: *EngineNode, volume: f32) {
+    self.volume = volume
+}
+
+up fn EngineNode.get_volume(self: *EngineNode) -> f32 {
+    return self.volume
+}
+
+// ---------------------------------------------------------------------------------
+// Starting, stopping and scheduling
+
+/// `ma_sound_start`. A sound at its end starts from the beginning. If it has a start time
+/// in the future it begins when that time is reached.
+up fn Sound.start(self: *Sound) -> void ! core.AudioErr {
+    // Already playing: nothing to do.
+    if self.is_playing() { return ok() }
+    if self.at_end() {
+        // At the end: start again from the first frame.
+        sound_source(self).seek(0) catch |e| {
+            if e != core.AudioErr.NotImplemented { return err(e) }
+        }
+        self.set_at_end(false)
+    }
+    return self.node.base.set_state(graph.NodeState.Started)
+}
+
+fn Sound.set_fade_start_internal(self: *Sound, volume_beg: f32, volume_end: f32, length: i64, start_time: i64) {
+    // Deferred to the audio thread, which knows the engine's time. Length goes last.
+    self.node.fade_volume_beg = volume_beg
+    self.node.fade_volume_end = volume_end
+    job.astore(&self.node.fade_start_time, start_time)
+    job.astore(&self.node.fade_length, length)
+}
+
+/// `ma_sound_set_fade_start_in_pcm_frames`: fade from `volume_beg` to `volume_end` over
+/// `fade_length` frames starting at the engine time `start_time` (-1 for now). A negative
+/// `volume_beg` fades from the current volume.
+up fn Sound.set_fade_start_in_pcm_frames(self: *Sound, volume_beg: f32, volume_end: f32, fade_length_in_frames: i64, absolute_global_time_in_frames: i64) {
+    self.set_fade_start_internal(volume_beg, volume_end, fade_length_in_frames, absolute_global_time_in_frames)
+}
+
+up fn Sound.set_fade_in_pcm_frames(self: *Sound, volume_beg: f32, volume_end: f32, fade_length_in_frames: i64) {
+    self.set_fade_start_in_pcm_frames(volume_beg, volume_end, fade_length_in_frames, -1)
+}
+
+up fn Sound.set_fade_in_milliseconds(self: *Sound, volume_beg: f32, volume_end: f32, fade_length_in_milliseconds: i64) {
+    self.set_fade_in_pcm_frames(volume_beg, volume_end, (fade_length_in_milliseconds * self.node.fader.sample_rate) / 1000)
+}
+
+up fn Sound.set_fade_start_in_milliseconds(self: *Sound, volume_beg: f32, volume_end: f32, fade_length_in_milliseconds: i64, absolute_global_time_in_milliseconds: i64) {
+    let rate = node_engine(&self.node).get_sample_rate()
+    self.set_fade_start_in_pcm_frames(volume_beg, volume_end, (fade_length_in_milliseconds * rate) / 1000, (absolute_global_time_in_milliseconds * rate) / 1000)
+}
+
+/// `ma_sound_get_current_fade_volume`.
+up fn Sound.get_current_fade_volume(self: *Sound) -> f32 {
+    return self.node.fader.get_current_volume()
+}
+
+/// `ma_sound_set_start_time_in_pcm_frames`: the engine time at which a started sound
+/// begins playing.
+up fn Sound.set_start_time_in_pcm_frames(self: *Sound, absolute_global_time_in_frames: i64) {
+    self.node.base.set_state_time(graph.NodeState.Started, absolute_global_time_in_frames) catch |e| { }
+}
+
+up fn Sound.set_start_time_in_milliseconds(self: *Sound, absolute_global_time_in_milliseconds: i64) {
+    self.set_start_time_in_pcm_frames(absolute_global_time_in_milliseconds * node_engine(&self.node).get_sample_rate() / 1000)
+}
+
+/// `ma_sound_set_stop_time_with_fade_in_pcm_frames`: stop at an engine time, fading out
+/// over the `fade_length` frames before it. No end callback fires for a scheduled stop.
+up fn Sound.set_stop_time_with_fade_in_pcm_frames(self: *Sound, stop_absolute_global_time_in_frames: i64, fade_length_in_frames: i64) {
+    var fade = fade_length_in_frames
+    if fade > 0 {
+        if ugt(fade, stop_absolute_global_time_in_frames) { fade = stop_absolute_global_time_in_frames }
+        self.set_fade_start_in_pcm_frames(-1.0, 0.0, fade, stop_absolute_global_time_in_frames -% fade)
+    }
+    self.node.base.set_state_time(graph.NodeState.Stopped, stop_absolute_global_time_in_frames) catch |e| { }
+}
+
+up fn Sound.set_stop_time_with_fade_in_milliseconds(self: *Sound, stop_absolute_global_time_in_milliseconds: i64, fade_length_in_milliseconds: i64) {
+    let rate = node_engine(&self.node).get_sample_rate()
+    self.set_stop_time_with_fade_in_pcm_frames((stop_absolute_global_time_in_milliseconds * rate) / 1000, (fade_length_in_milliseconds * rate) / 1000)
+}
+
+up fn Sound.set_stop_time_in_pcm_frames(self: *Sound, absolute_global_time_in_frames: i64) {
+    self.set_stop_time_with_fade_in_pcm_frames(absolute_global_time_in_frames, 0)
+}
+
+up fn Sound.set_stop_time_in_milliseconds(self: *Sound, absolute_global_time_in_milliseconds: i64) {
+    self.set_stop_time_in_pcm_frames(absolute_global_time_in_milliseconds * node_engine(&self.node).get_sample_rate() / 1000)
+}
+
+/// `ma_sound_stop_with_fade_in_pcm_frames`: fade out over `fade_length` frames and stop.
+/// Overwrites any scheduled stop and fade; `reset_stop_time_and_fade` before restarting.
+up fn Sound.stop_with_fade_in_pcm_frames(self: *Sound, fade_length_in_frames: i64) -> void ! core.AudioErr {
+    self.set_stop_time_with_fade_in_pcm_frames(node_engine(&self.node).get_time_in_pcm_frames() + fade_length_in_frames, fade_length_in_frames)
+    return ok()
+}
+
+up fn Sound.stop_with_fade_in_milliseconds(self: *Sound, fade_length_in_milliseconds: i64) -> void ! core.AudioErr {
+    let rate = node_engine(&self.node).get_sample_rate()
+    return self.stop_with_fade_in_pcm_frames((fade_length_in_milliseconds * rate) / 1000)
+}
+
+up fn Sound.reset_start_time(self: *Sound) {
+    self.set_start_time_in_pcm_frames(0)
+}
+
+up fn Sound.reset_stop_time(self: *Sound) {
+    self.set_stop_time_in_pcm_frames(-1)
+}
+
+up fn Sound.reset_fade(self: *Sound) {
+    self.set_fade_in_pcm_frames(0.0, 1.0, 0)
+}
+
+/// `ma_sound_reset_stop_time_and_fade`: does not seek back to the start.
+up fn Sound.reset_stop_time_and_fade(self: *Sound) {
+    self.reset_stop_time()
+    self.reset_fade()
+}
+
+/// `ma_sound_get_time_in_pcm_frames`: the sound's own clock (output frames it has produced).
+up fn Sound.get_time_in_pcm_frames(self: *Sound) -> i64 {
+    return self.node.base.get_time()
+}
+
+up fn Sound.get_time_in_milliseconds(self: *Sound) -> i64 {
+    let rate = node_engine(&self.node).get_sample_rate()
+    if rate == 0 { return 0 }
+    return self.get_time_in_pcm_frames() * 1000 / rate
+}
+
+// ---------------------------------------------------------------------------------
+// Sound initialisation
+
+/// `ma_sound_config_init_2`. The monoexpansion mode and pitch resampler come from the
+/// engine; the range and loop end are unbounded.
+up fn SoundConfig.init(e: ?*Engine) -> SoundConfig {
+    var c = SoundConfig {}
+    if e != null {
+        c.mono_expansion_mode = e.mono_expansion_mode
+        c.pitch_resampling = e.pitch_resampling
+    }
+    return c
+}
+
+/// `ma_sound_group_config_init_2`.
+up fn Engine.sound_group_config_init(e: *Engine) -> SoundConfig {
+    return SoundConfig.init(e)
+}
+
+/// `ma_sound_set_looping`. Only meaningful with a data source.
+up fn Sound.set_looping(self: *Sound, looping: bool) {
+    if self.data_source == null { return }
+    sound_source(self).set_looping(looping) catch |e| { }
+}
+
+up fn Sound.is_looping(self: *Sound) -> bool {
+    if self.data_source == null { return false }
+    return sound_source(self).is_looping()
+}
+
+/// The shared part of every sound constructor (`ma_sound_init_from_data_source_internal`).
+// The bytes of a sound's cache: `cache_cap` frames of its input channels.
+fn sound_cache_bytes(s: *Sound) -> i64 {
+    return s.cache_cap * core.bytes_per_frame(core.Format.F32, s.node.spatializer.channels_in)
+}
+
+fn sound_free_parts(s: *Sound) {
+    let alloc = node_engine(&s.node).alloc
+    let cache = s.cache
+    if cache != null { alloc.free(cache as *u8, sound_cache_bytes(s) as u64, 16) }
+    let temp = s.ds_temp
+    if temp != null { alloc.free(temp, STACK_BUFFER_SIZE as u64, 16) }
+    s.cache = null
+    s.ds_temp = null
+}
+
+fn sound_init_internal(e: *Engine, cfg: *SoundConfig, s: *Sound) -> void ! core.AudioErr {
+    s.data_source = cfg.data_source
+    s.seek_target = SEEK_TARGET_NONE
+    s.end_callback = cfg.end_callback
+    s.end_callback_user_data = cfg.end_callback_user_data
+
+    var kind = EngineNodeType.Group
+    if cfg.data_source != null { kind = EngineNodeType.Sound }
+
+    // The channel count of the node comes from the data source, so it must be known now.
+    var nc = EngineNodeConfig.init(e, kind, cfg.flags)
+    nc.channels_in = cfg.channels_in
+    nc.channels_out = match cfg.channels_out {
+        SoundChannels.Engine => 0
+        SoundChannels.Source => SOURCE_CHANNELS
+        SoundChannels.Count(n) => n
+    }
+    nc.volume_smooth_time_in_pcm_frames = cfg.volume_smooth_time_in_pcm_frames
+    nc.mono_expansion_mode = cfg.mono_expansion_mode
+    if nc.volume_smooth_time_in_pcm_frames == 0 {
+        nc.volume_smooth_time_in_pcm_frames = e.default_volume_smooth_time_in_pcm_frames
+    }
+    if cfg.data_source != null {
+        nc.channels_in = data_source_of(cfg).channels()
+        nc.sample_rate = data_source_of(cfg).sample_rate()
+        if nc.channels_in == 0 { return err(core.AudioErr.InvalidOperation) }
+        if nc.channels_out == SOURCE_CHANNELS { nc.channels_out = nc.channels_in }
+    }
+
+    try engine_node_init(&nc, &s.node, s as *u8)
+
+    // GRAPH-REWRITE: attaching a sound to a group (or the endpoint) is wiring by hand: a
+    // language-level graph would declare the edge where the sound is declared.
+    var attach: void ! core.AudioErr = ok()
+    if cfg.initial_attachment == null {
+        // No group: attach to the endpoint unless the caller asked not to.
+        if (cfg.flags & SOUND_FLAG_NO_DEFAULT_ATTACHMENT) == 0 {
+            attach = s.node.base.attach_output_bus(0, e.node_graph.get_endpoint(), 0)
+        }
+    } else {
+        attach = s.node.base.attach_output_bus(0, cfg.initial_attachment, cfg.initial_attachment_input_bus_index)
+    }
+    attach catch |er| {
+        let _ = s.node.uninit() catch |er2| { }
+        return err(er)
+    }
+
+    // A data source is read through a cache that holds input not yet resampled.
+    if cfg.data_source != null {
+        s.cache_remaining = 0
+        s.cache_cap = e.node_graph.get_processing_size_in_frames()
+        if s.cache_cap == 0 { s.cache_cap = 512 }
+        let cache = mem.alloc_zeroed(e.alloc, sound_cache_bytes(s) as u64, 16)
+        s.cache = if cache == null { null } else { cache as *f32 }
+        s.ds_temp = mem.alloc_zeroed(e.alloc, STACK_BUFFER_SIZE as u64, 16)
+        if s.cache == null || s.ds_temp == null {
+            sound_free_parts(s)
+            s.cache = null
+            s.ds_temp = null
+            let _ = s.node.uninit() catch |er2| { }
+            return err(core.AudioErr.OutOfMemory)
+        }
+
+        // The initial range and loop points.
+        if cfg.range_beg_in_pcm_frames != 0 || cfg.range_end_in_pcm_frames != null {
+            data_source_of(cfg).set_range(cfg.range_beg_in_pcm_frames, cfg.range_end_in_pcm_frames) catch |er| { }
+        }
+        if cfg.loop_point_beg_in_pcm_frames != 0 || cfg.loop_point_end_in_pcm_frames != null {
+            data_source_of(cfg).set_loop_point(cfg.loop_point_beg_in_pcm_frames, cfg.loop_point_end_in_pcm_frames) catch |er| { }
+        }
+        s.set_looping(cfg.is_looping || (cfg.flags & SOUND_FLAG_LOOPING) != 0)
+    }
+    return ok()
+}
+
+
+/// `ma_sound_init_from_file_internal`.
+fn sound_init_from_file_internal(e: *Engine, cfg: *SoundConfig, s: *Sound) -> void ! core.AudioErr {
+    // The engine needs the data source's channel count before the sound can be made, so
+    // the resource manager must finish initialising it: WAIT_INIT is forced.
+    var flags = cfg.flags | resource.FLAG_WAIT_INIT
+    if cfg.is_looping { flags = flags | resource.FLAG_LOOPING }
+
+    var notifications = cfg.init_notifications
+    if cfg.done_fence != null && notifications.done_fence == null { notifications.done_fence = cfg.done_fence }
+
+    // Wrap everything in the fence, so a wait on it cannot return before the sound has
+    // finished initialising.
+    let done_fence_ = notifications.done_fence
+    if done_fence_ != null {
+        done_fence_.acquire() catch |er| { }
+    }
+    var result: void ! core.AudioErr = ok()
+    var rc = resource.SourceConfig.config(cfg.file_path, flags)
+    rc.notifications = notifications
+    rc.initial_seek = cfg.initial_seek_point_in_pcm_frames
+    rc.range_beg = cfg.range_beg_in_pcm_frames
+    rc.range_end = cfg.range_end_in_pcm_frames
+    rc.loop_beg = cfg.loop_point_beg_in_pcm_frames
+    rc.loop_end = cfg.loop_point_end_in_pcm_frames
+    rc.looping = (flags & resource.FLAG_LOOPING) != 0
+    let rm_source: ?*resource.Source = (rm_of(e)).source_init(rc) catch |er| {
+        result = err(er)
+        null
+    }
+    if rm_source != null {
+        s.rm_source = rm_source
+        // The sound owns the resource manager data source: not setting this would leak it.
+        s.owns_data_source = true
+        var config = cfg.*
+        config.file_path = ""
+        config.data_source = rm_source.base()
+        result = sound_init_internal(e, &config, s)
+        result catch |er| {
+            rm_source.uninit() catch |er2| { }
+            s.rm_source = null
+            s.owns_data_source = false
+            s.data_source = null
+        }
+    }
+    let done_fence_ = notifications.done_fence
+    if done_fence_ != null {
+        done_fence_.release() catch |er| { }
+    }
+    return result
+}
+
+// A sound's memory, from the engine's allocator and zeroed, as the setup expects.
+fn new_sound(e: *Engine) -> *Sound {
+    let p = mem.alloc_zeroed(e.alloc, sizeof(Sound) as u64, alignof(Sound) as u64)
+    if p == null { panic("out of memory: a sound could not be had") }
+    let s = p as *Sound
+    s.seek_target = SEEK_TARGET_NONE
+    return s
+}
+
+/// `ma_sound_init_ex`. Returns a sound in the engine's memory; release it with `Sound.uninit`.
+up fn sound_init_ex(e: ?*Engine, cfg: ?*SoundConfig) -> *Sound ! core.AudioErr {
+    if e == null || cfg == null { return err(core.AudioErr.InvalidArgs) }
+    let s = new_sound(e)
+    var res: void ! core.AudioErr = ok()
+    if cfg.file_path.len > 0 {
+        res = sound_init_from_file_internal(e, cfg, s)
+    } else {
+        // A data source, or none: that is a group.
+        res = sound_init_internal(e, cfg, s)
+    }
+    res catch |er| {
+        mem.free_array[Sound](e.alloc, s, 1)
+        return err(er)
+    }
+    return ok(s)
+}
+
+/// `ma_sound_init_from_file`: `flags` is `SOUND_FLAG_*`; `group` (or null for the
+/// endpoint) is what the sound attaches to; `done_fence` is released when the whole file
+/// has been decoded (not for streams).
+up fn sound_init_from_file(e: ?*Engine, path: str, flags: resource.SourceFlags, group: ?*SoundGroup, done_fence: ?*job.Fence) -> *Sound ! core.AudioErr {
+    if path.len == 0 { return err(core.AudioErr.InvalidArgs) }
+    if e == null { return err(core.AudioErr.InvalidArgs) }
+    var c = SoundConfig.init(e)
+    c.file_path = path
+    c.flags = flags
+    if group != null { c.initial_attachment = &group.node.base }
+    c.done_fence = done_fence
+    return sound_init_ex(e, &c)
+}
+
+/// `ma_sound_init_from_data_source`.
+up fn sound_init_from_data_source(e: ?*Engine, ds: ?*source_base.SourceBase, flags: resource.SourceFlags, group: ?*SoundGroup) -> *Sound ! core.AudioErr {
+    if e == null || ds == null { return err(core.AudioErr.InvalidArgs) }
+    var c = SoundConfig.init(e)
+    c.data_source = ds
+    c.flags = flags
+    if group != null { c.initial_attachment = &group.node.base }
+    return sound_init_ex(e, &c)
+}
+
+/// `ma_sound_init_copy`: another sound on the same decoded data. Only for sounds loaded
+/// by the resource manager and not streamed (`InvalidOperation`).
+up fn sound_init_copy(e: ?*Engine, existing: ?*Sound, flags: resource.SourceFlags, group: ?*SoundGroup) -> *Sound ! core.AudioErr {
+    if e == null || existing == null { return err(core.AudioErr.InvalidArgs) }
+    if existing.rm_source == null { return err(core.AudioErr.InvalidOperation) }
+    let s = new_sound(e)
+    // The clone fails for streams.
+    let copy = (rm_of(e)).source_init_copy(existing.rm_source) catch |er| {
+        mem.free_array[Sound](e.alloc, s, 1)
+        return err(er)
+    }
+    var c = SoundConfig.init(e)
+    c.data_source = copy.base()
+    c.flags = flags
+    if group != null { c.initial_attachment = &group.node.base }
+    c.mono_expansion_mode = existing.node.mono_expansion_mode
+    c.volume_smooth_time_in_pcm_frames = existing.node.volume_smooth_time_in_pcm_frames
+    s.rm_source = copy
+    s.owns_data_source = true
+    sound_init_internal(e, &c, s) catch |er| {
+        copy.uninit() catch |er2| { }
+        mem.free_array[Sound](e.alloc, s, 1)
+        return err(er)
+    }
+    return ok(s)
+}
+
+/// `ma_sound_group_init_ex`: a sound with no data source, not spatialized by default.
+up fn sound_group_init_ex(e: ?*Engine, cfg: ?*SoundConfig) -> *SoundGroup ! core.AudioErr {
+    if e == null || cfg == null { return err(core.AudioErr.InvalidArgs) }
+    var c = cfg.*
+    c.file_path = ""
+    c.data_source = null
+    c.flags = c.flags | SOUND_FLAG_NO_SPATIALIZATION
+    return sound_init_ex(e, &c)
+}
+
+/// `ma_sound_group_init`: `parent` null attaches the group to the endpoint.
+up fn sound_group_init(e: ?*Engine, flags: resource.SourceFlags, parent: ?*SoundGroup) -> *SoundGroup ! core.AudioErr {
+    if e == null { return err(core.AudioErr.InvalidArgs) }
+    var c = e.sound_group_config_init()
+    c.flags = flags
+    if parent != null { c.initial_attachment = &parent.node.base }
+    return sound_group_init_ex(e, &c)
+}
+
+/// `ma_sound_uninit` (also `ma_sound_group_uninit`): detach the node first, so the audio
+/// thread is out of the sound before its data source goes. Frees the sound. `Timeout`
+/// frees nothing and may be retried.
+up fn Sound.uninit(self: *Sound) -> void ! core.AudioErr {
+    try self.node.uninit()
+    sound_free_parts(self)
+    if self.owns_data_source {
+        // Once the sound is detached the mixing thread cannot reach the data source.
+        let src = self.rm_source
+        self.rm_source = null
+        self.owns_data_source = false
+        self.data_source = null
+        if src != null {
+            try src.uninit()
+        }
+    }
+    mem.free_array[Sound](node_engine(&self.node).alloc, self, 1)
+    return ok()
+}
+
+/// `ma_sound_get_engine`.
+up fn Sound.get_engine(self: *Sound) -> *Engine {
+    return node_engine(&self.node)
+}
+
+/// `ma_sound_get_data_source`.
+up fn Sound.get_data_source(self: *Sound) -> ?*source_base.SourceBase {
+    return self.data_source
+}
+
+/// The node, for attaching other nodes to a group or this sound to something else.
+up fn Sound.as_node(self: *Sound) -> *graph.NodeBase {
+    return &self.node.base
+}
+
+/// The result of loading a file sound: `Busy` while the resource manager is still
+/// loading, the error if it failed, ok for everything else.
+up fn Sound.load_result(self: *Sound) -> void ! core.AudioErr {
+    if self.rm_source == null { return ok() }
+    return rm_source_of(self).result()
+}
+
+// ---------------------------------------------------------------------------------
+// Sound state: volume, pan, pitch, listener
+
+up fn Sound.set_volume(self: *Sound, volume: f32) {
+    self.node.set_volume(volume)
+}
+
+up fn Sound.get_volume(self: *Sound) -> f32 {
+    return self.node.get_volume()
+}
+
+up fn Sound.set_pan(self: *Sound, pan: f32) {
+    self.node.panner.set_pan(pan)
+}
+
+up fn Sound.get_pan(self: *Sound) -> f32 {
+    return self.node.panner.get_pan()
+}
+
+up fn Sound.set_pan_mode(self: *Sound, mode: effects.PanMode) {
+    self.node.panner.set_mode(mode)
+}
+
+up fn Sound.get_pan_mode(self: *Sound) -> effects.PanMode {
+    return self.node.panner.get_mode()
+}
+
+/// `ma_sound_set_pitch`: above 0, 1 is unchanged. Applied by the audio thread.
+up fn Sound.set_pitch(self: *Sound, pitch: f32) {
+    if pitch <= 0.0 { return }
+    self.node.pitch = pitch
+}
+
+up fn Sound.get_pitch(self: *Sound) -> f32 {
+    return self.node.pitch
+}
+
+up fn Sound.set_spatialization_enabled(self: *Sound, enabled: bool) {
+    job.astore(&self.node.is_spatialization_disabled, if enabled { 0 } else { 1 })
+}
+
+up fn Sound.is_spatialization_enabled(self: *Sound) -> bool {
+    return job.aload(&self.node.is_spatialization_disabled) == 0
+}
+
+/// `ma_sound_set_pinned_listener_index`: ignored unless below the engine's listener count.
+up fn Sound.set_pinned_listener_index(self: *Sound, index: i64) {
+    if index < 0 || index >= node_engine(&self.node).get_listener_count() { return }
+    job.astore(&self.node.pinned_listener_index, index)
+}
+
+/// The pinned listener, or null when the sound is heard through whichever is closest.
+up fn Sound.get_pinned_listener_index(self: *Sound) -> ?i64 {
+    let pinned = job.aload(&self.node.pinned_listener_index)
+    if pinned == LISTENER_INDEX_CLOSEST { return null }
+    return pinned
+}
+
+// ---------------------------------------------------------------------------------
+// Sound state: 3D positioning (all forward to the spatializer)
+
+up fn Sound.set_position(self: *Sound, x: f32, y: f32, z: f32) {
+    self.node.spatializer.set_position(x, y, z)
+}
+
+up fn Sound.get_position(self: *Sound) -> spatial.Vec3 {
+    return self.node.spatializer.get_position()
+}
+
+up fn Sound.set_direction(self: *Sound, x: f32, y: f32, z: f32) {
+    self.node.spatializer.set_direction(x, y, z)
+}
+
+up fn Sound.get_direction(self: *Sound) -> spatial.Vec3 {
+    return self.node.spatializer.get_direction()
+}
+
+up fn Sound.set_velocity(self: *Sound, x: f32, y: f32, z: f32) {
+    self.node.spatializer.set_velocity(x, y, z)
+}
+
+up fn Sound.get_velocity(self: *Sound) -> spatial.Vec3 {
+    return self.node.spatializer.get_velocity()
+}
+
+up fn Sound.set_attenuation_model(self: *Sound, m: spatial.AttenuationModel) {
+    self.node.spatializer.set_attenuation_model(m)
+}
+
+up fn Sound.get_attenuation_model(self: *Sound) -> spatial.AttenuationModel {
+    return self.node.spatializer.get_attenuation_model()
+}
+
+up fn Sound.set_positioning(self: *Sound, p: spatial.Positioning) {
+    self.node.spatializer.set_positioning(p)
+}
+
+up fn Sound.get_positioning(self: *Sound) -> spatial.Positioning {
+    return self.node.spatializer.get_positioning()
+}
+
+up fn Sound.set_rolloff(self: *Sound, v: f32) {
+    self.node.spatializer.set_rolloff(v)
+}
+
+up fn Sound.get_rolloff(self: *Sound) -> f32 {
+    return self.node.spatializer.get_rolloff()
+}
+
+up fn Sound.set_min_gain(self: *Sound, v: f32) {
+    self.node.spatializer.set_min_gain(v)
+}
+
+up fn Sound.get_min_gain(self: *Sound) -> f32 {
+    return self.node.spatializer.get_min_gain()
+}
+
+up fn Sound.set_max_gain(self: *Sound, v: f32) {
+    self.node.spatializer.set_max_gain(v)
+}
+
+up fn Sound.get_max_gain(self: *Sound) -> f32 {
+    return self.node.spatializer.get_max_gain()
+}
+
+up fn Sound.set_min_distance(self: *Sound, v: f32) {
+    self.node.spatializer.set_min_distance(v)
+}
+
+up fn Sound.get_min_distance(self: *Sound) -> f32 {
+    return self.node.spatializer.get_min_distance()
+}
+
+up fn Sound.set_max_distance(self: *Sound, v: f32) {
+    self.node.spatializer.set_max_distance(v)
+}
+
+up fn Sound.get_max_distance(self: *Sound) -> f32 {
+    return self.node.spatializer.get_max_distance()
+}
+
+up fn Sound.set_cone(self: *Sound, inner_angle_in_radians: f32, outer_angle_in_radians: f32, outer_gain: f32) {
+    self.node.spatializer.set_cone(inner_angle_in_radians, outer_angle_in_radians, outer_gain)
+}
+
+up fn Sound.get_cone(self: *Sound) -> spatial.Cone {
+    return self.node.spatializer.get_cone()
+}
+
+up fn Sound.set_doppler_factor(self: *Sound, v: f32) {
+    self.node.spatializer.set_doppler_factor(v)
+}
+
+up fn Sound.get_doppler_factor(self: *Sound) -> f32 {
+    return self.node.spatializer.get_doppler_factor()
+}
+
+up fn Sound.set_directional_attenuation_factor(self: *Sound, v: f32) {
+    self.node.spatializer.set_directional_attenuation_factor(v)
+}
+
+up fn Sound.get_directional_attenuation_factor(self: *Sound) -> f32 {
+    return self.node.spatializer.get_directional_attenuation_factor()
+}
+
+/// The listener this sound is heard through: the pinned one, else the closest.
+up fn Sound.get_listener_index(self: *Sound) -> i64 {
+    let pinned = self.get_pinned_listener_index()
+    if pinned == null {
+        let p = self.get_position()
+        return node_engine(&self.node).find_closest_listener(p.x, p.y, p.z)
+    }
+    return pinned
+}
+
+/// `ma_sound_get_direction_to_listener`.
+up fn Sound.get_direction_to_listener(self: *Sound) -> spatial.Vec3 {
+    let e = self.node.engine
+    if e == null { return spatial.vec3(0.0, 0.0, -1.0) }
+    let pose = self.node.spatializer.get_relative_position_and_direction(&e.listeners[self.get_listener_index()])
+    return (pose.position.neg()).normalize()
+}
+
+// ---------------------------------------------------------------------------------
+// Sound state: position in the data
+
+/// `ma_sound_seek_to_pcm_frame`: the audio thread does the seek before its next read.
+up fn Sound.seek_to_pcm_frame(self: *Sound, frame_index: i64) -> void ! core.AudioErr {
+    if self.data_source == null { return err(core.AudioErr.InvalidOperation) }
+    job.astore(&self.seek_target, frame_index)
+    return ok()
+}
+
+/// `ma_sound_get_data_format`'s three results.
+up type SoundFormat = { format: core.Format, channels: i64, sample_rate: i64 }
+
+/// `ma_sound_get_data_format`: the data source's, or for a group its input's.
+up fn Sound.get_data_format(self: *Sound) -> SoundFormat ! core.AudioErr {
+    if self.data_source == null {
+        return ok(SoundFormat {
+            format: core.Format.F32,
+            channels: self.node.base.get_input_channels(0),
+            sample_rate: self.node.resampler.sample_rate_in,
+        })
+    }
+    return ok(SoundFormat {
+        format: sound_source(self).format(),
+        channels: sound_source(self).channels(),
+        sample_rate: sound_source(self).sample_rate(),
+    })
+}
+
+up fn Sound.seek_to_second(self: *Sound, seek_point_in_seconds: f32) -> void ! core.AudioErr {
+    let format = try self.get_data_format()
+    let scaled: f32 = seek_point_in_seconds * (format.sample_rate as f32)
+    return self.seek_to_pcm_frame(scaled as i64)
+}
+
+/// `ma_sound_get_cursor_in_pcm_frames`: a pending seek counts as done.
+up fn Sound.get_cursor_in_pcm_frames(self: *Sound) -> i64 ! core.AudioErr {
+    if self.data_source == null { return err(core.AudioErr.InvalidOperation) }
+    let target = job.aload(&self.seek_target)
+    if target != SEEK_TARGET_NONE { return ok(target) }
+    return sound_source(self).cursor()
+}
+
+up fn Sound.get_length_in_pcm_frames(self: *Sound) -> i64 ! core.AudioErr {
+    if self.data_source == null { return err(core.AudioErr.InvalidOperation) }
+    return sound_source(self).length()
+}
+
+up fn Sound.get_cursor_in_seconds(self: *Sound) -> f32 ! core.AudioErr {
+    let cursor = try self.get_cursor_in_pcm_frames()
+    let format = try self.get_data_format()
+    return ok((cursor as f32) / (format.sample_rate as f32))
+}
+
+up fn Sound.get_length_in_seconds(self: *Sound) -> f32 ! core.AudioErr {
+    if self.data_source == null { return err(core.AudioErr.InvalidOperation) }
+    return sound_source(self).length_seconds()
+}
+
+/// `ma_sound_set_end_callback`: runs on the audio thread when the sound has ended. It does
+/// not run for a scheduled stop.
+up fn Sound.set_end_callback(self: *Sound, callback: SoundEndProc, user_data: ?*u8) -> void ! core.AudioErr {
+    if self.data_source == null { return err(core.AudioErr.InvalidOperation) }
+    self.end_callback = callback
+    self.end_callback_user_data = user_data
+    return ok()
+}
+
+// ---------------------------------------------------------------------------------
+// The engine: volume, listeners, start and stop
+
+up fn Engine.set_volume(self: *Engine, volume: f32) -> void ! core.AudioErr {
+    // GRAPH-REWRITE: the engine volume is the endpoint's output bus volume.
+    return self.node_graph.get_endpoint().set_output_bus_volume(0, volume)
+}
+
+up fn Engine.get_volume(self: *Engine) -> f32 {
+    return self.node_graph.get_endpoint().get_output_bus_volume(0)
+}
+
+/// `ma_volume_db_to_linear`: `(float)pow(10, gain/20)`, computed in double as miniaudio does. (Not
+/// `convert.volume_db_to_linear`, whose single precision polynomial is a unit in the last place off
+/// for some inputs: 0.1 for -20 dB.)
+fn db_to_linear(gain_db: f32) -> f32 {
+    let e: f32 = gain_db / 20.0
+    return math.pow_f64(10.0, e as f64) as f32
+}
+
+/// `ma_volume_linear_to_db`: `20 * (float)log10(factor)`, in double. Minus infinity for 0.
+fn linear_to_db(factor: f32) -> f32 {
+    if factor <= 0.0 {
+        var bits: u32 = 0xFF800000
+        return (&bits as *f32).*
+    }
+    let l: f32 = (math.ln(factor as f64) * 0.4342944819032518) as f32
+    return 20.0 * l
+}
+
+up fn Engine.set_gain_db(self: *Engine, gain_db: f32) -> void ! core.AudioErr {
+    return self.set_volume(db_to_linear(gain_db))
+}
+
+up fn Engine.get_gain_db(self: *Engine) -> f32 {
+    return linear_to_db(self.get_volume())
+}
+
+up fn Engine.listener_set_position(self: *Engine, index: i64, x: f32, y: f32, z: f32) {
+    if index < 0 || index >= self.listener_count { return }
+    self.listeners[index].set_position(x, y, z)
+}
+
+up fn Engine.listener_get_position(self: *Engine, index: i64) -> spatial.Vec3 {
+    if index < 0 || index >= self.listener_count { return spatial.vec3(0.0, 0.0, 0.0) }
+    return self.listeners[index].get_position()
+}
+
+up fn Engine.listener_set_direction(self: *Engine, index: i64, x: f32, y: f32, z: f32) {
+    if index < 0 || index >= self.listener_count { return }
+    self.listeners[index].set_direction(x, y, z)
+}
+
+up fn Engine.listener_get_direction(self: *Engine, index: i64) -> spatial.Vec3 {
+    if index < 0 || index >= self.listener_count { return spatial.vec3(0.0, 0.0, -1.0) }
+    return self.listeners[index].get_direction()
+}
+
+up fn Engine.listener_set_velocity(self: *Engine, index: i64, x: f32, y: f32, z: f32) {
+    if index < 0 || index >= self.listener_count { return }
+    self.listeners[index].set_velocity(x, y, z)
+}
+
+up fn Engine.listener_get_velocity(self: *Engine, index: i64) -> spatial.Vec3 {
+    if index < 0 || index >= self.listener_count { return spatial.vec3(0.0, 0.0, 0.0) }
+    return self.listeners[index].get_velocity()
+}
+
+up fn Engine.listener_set_cone(self: *Engine, index: i64, inner_angle_in_radians: f32, outer_angle_in_radians: f32, outer_gain: f32) {
+    if index < 0 || index >= self.listener_count { return }
+    self.listeners[index].set_cone(inner_angle_in_radians, outer_angle_in_radians, outer_gain)
+}
+
+up fn Engine.listener_get_cone(self: *Engine, index: i64) -> spatial.Cone {
+    if index < 0 || index >= self.listener_count { return spatial.Cone { inner: 0.0, outer: 0.0, outer_gain: 0.0 } }
+    return self.listeners[index].get_cone()
+}
+
+up fn Engine.listener_set_world_up(self: *Engine, index: i64, x: f32, y: f32, z: f32) {
+    if index < 0 || index >= self.listener_count { return }
+    self.listeners[index].set_world_up(x, y, z)
+}
+
+up fn Engine.listener_get_world_up(self: *Engine, index: i64) -> spatial.Vec3 {
+    if index < 0 || index >= self.listener_count { return spatial.vec3(0.0, 1.0, 0.0) }
+    return self.listeners[index].get_world_up()
+}
+
+up fn Engine.listener_set_enabled(self: *Engine, index: i64, enabled: bool) {
+    if index < 0 || index >= self.listener_count { return }
+    self.listeners[index].set_enabled(enabled)
+}
+
+/// `ma_engine_start`: start the device. `InvalidOperation` for an engine with no device.
+up fn Engine.start(self: *Engine) -> void ! core.AudioErr {
+    let dev = self.dev
+    if dev == null { return err(core.AudioErr.InvalidOperation) }
+    return dev.start()
+}
+
+up fn Engine.stop(self: *Engine) -> void ! core.AudioErr {
+    let dev = self.dev
+    if dev == null { return err(core.AudioErr.InvalidOperation) }
+    return dev.stop()
+}
+
+// ---------------------------------------------------------------------------------
+// Sounds played with `play_sound` (`ma_sound_inlined`)
+
+fn inlined_lock(e: *Engine) {
+    var spins: i64 = 0
+    loop {
+        if atomic.compare_exchange(&e.inlined_lock, 0, 1, atomic.Order.SeqCst) == 0 { return }
+        spins += 1
+        if spins > 100 { job.yield_now() }
+    }
+}
+
+fn inlined_unlock(e: *Engine) {
+    job.astore(&e.inlined_lock, 0)
+}
+
+fn inlined_unlink(e: *Engine, it: *InlinedSound) {
+    if e.inlined_head == it { e.inlined_head = it.next }
+    if it.prev != null { prev_of(it).next = it.next }
+    if it.next != null { next_of(it).prev = it.prev }
+    it.next = null
+    it.prev = null
+}
+
+fn inlined_push(e: *Engine, it: *InlinedSound) {
+    it.next = e.inlined_head
+    it.prev = null
+    e.inlined_head = it
+    if it.next != null { next_of(it).prev = it }
+}
+
+/// The first sound played with `play_sound`, or null (for tests and tools).
+up fn Engine.inlined_sound_head(self: *Engine) -> ?*Sound {
+    if self.inlined_head == null { return null }
+    return inlined_head_of(self).sound
+}
+
+/// How many `play_sound` sounds are in use (not counting finished ones that were not yet
+/// recycled).
+up fn Engine.inlined_sound_count(self: *Engine) -> i64 {
+    return job.aload(&self.inlined_count)
+}
+
+/// `ma_engine_play_sound_ex`: fire and forget. The sound is attached to `node` (the
+/// endpoint when null) at input bus `node_input_bus_index`, loaded asynchronously, with no
+/// pitch and no spatialization. Finished sounds are recycled by later calls.
+up fn Engine.play_sound_ex(self: *Engine, path: str, node: ?*graph.NodeBase, node_input_bus_index: i64) -> void ! core.AudioErr {
+    if path.len == 0 { return err(core.AudioErr.InvalidArgs) }
+    var target = node
+    var bus = node_input_bus_index
+    // Attach to the endpoint if nothing is specified.
+    if target == null {
+        target = self.node_graph.get_endpoint()
+        bus = 0
+    }
+
+    inlined_lock(self)
+    var slot: ?*InlinedSound = null
+    var started: ?*Sound = null
+    var failure: void ! core.AudioErr = ok()
+
+    // A sound that is at its end can be recycled: uninitialise it and use it again.
+    var it = self.inlined_head
+    loop it != null {
+        if sound_of(it).at_end() { break }
+        it = it.next
+    }
+    if it != null {
+        slot = it
+        let old = sound_of(it)
+        let _ = atomic.fetch_add(&self.inlined_count, -1, atomic.Order.SeqCst)
+        inlined_unlink(self, it)
+        old.uninit() catch |er| {
+            // The audio thread has not left it: put it back and report.
+            inlined_push(self, it)
+            let _ = atomic.fetch_add(&self.inlined_count, 1, atomic.Order.SeqCst)
+            inlined_unlock(self)
+            return err(er)
+        }
+        it.sound = null
+    } else {
+        let p = mem.alloc_zeroed(self.alloc, sizeof(InlinedSound) as u64, alignof(InlinedSound) as u64)
+        if p == null {
+            failure = err(core.AudioErr.OutOfMemory)
+        } else {
+            slot = p as *InlinedSound
+        }
+    }
+
+    if slot != null {
+        // Async, so we do not wait for the load. No default attachment: it is attached
+        // below. No pitch and no spatialization: neither is usable with these sounds.
+        let flags = SOUND_FLAG_ASYNC | SOUND_FLAG_NO_DEFAULT_ATTACHMENT | SOUND_FLAG_NO_PITCH | SOUND_FLAG_NO_SPATIALIZATION
+        let s: ?*Sound = sound_init_from_file(self, path, flags, null, null) catch |er| {
+            failure = err(er)
+            null
+        }
+        if s != null {
+            // GRAPH-REWRITE: the sound is attached to the graph by hand, just before it is
+            // started.
+            var attached = true
+            s.node.base.attach_output_bus(0, target, bus) catch |er| {
+                failure = err(er)
+                attached = false
+            }
+            if attached {
+                slot.sound = s
+                inlined_push(self, slot)
+                started = s
+            } else {
+                s.uninit() catch |er| { }
+                mem.free_array[InlinedSound](self.alloc, slot, 1)
+            }
+        } else {
+            mem.free_array[InlinedSound](self.alloc, slot, 1)
+        }
+    }
+    inlined_unlock(self)
+
+    failure catch |er| { return err(er) }
+    // Without a failure, a sound was set up above.
+    let sound = started
+    if sound == null { unreachable() }
+
+    // Now the sound can play.
+    sound.start() catch |er| {
+        // Mark it for recycling and report.
+        job.astore(&sound.at_end_flag, 1)
+        return err(er)
+    }
+    let _ = atomic.fetch_add(&self.inlined_count, 1, atomic.Order.SeqCst)
+    return ok()
+}
+
+/// `ma_engine_play_sound`: `group` null plays through the endpoint.
+up fn Engine.play_sound(self: *Engine, path: str, group: ?*SoundGroup) -> void ! core.AudioErr {
+    var node: ?*graph.NodeBase = null
+    if group != null { node = &group.node.base }
+    return self.play_sound_ex(path, node, 0)
+}
+
+// ---------------------------------------------------------------------------------
+// Engine init and uninit
+
+/// The engine's data callback: render the graph into the device's buffer.
+fn engine_data_callback_internal(d: *device.Device, out: ?*u8, inp: ?*u8, frames: i64) {
+    let e = d.user_data as ?*Engine
+    if e == null || out == null { return }
+    let _ = e.read_pcm_frames(out as *f32, frames)
+}
+
+/// `ma_device__get_processing_size_in_frames`.
+fn device_processing_size(d: *device.Device) -> i64 {
+    if d.playback.intermediary_cap > 0 { return d.playback.intermediary_cap }
+    return d.playback.internal_period_size_in_frames
+}
+
+/// Free what `engine_init` made, as far as it got. Not for an engine in use.
+fn engine_release(e: *Engine) -> void ! core.AudioErr {
+    // The device goes first: the audio thread must not touch the graph while it goes.
+    let dev = e.dev
+    if dev != null {
+        if e.owns_device {
+            dev.free()
+            e.dev = null
+        } else {
+            dev.stop() catch |er| { }
+        }
+    }
+    // Every sound played with `play_sound`.
+    inlined_lock(e)
+    loop {
+        let it = e.inlined_head
+        if it == null { break }
+        e.inlined_head = it.next
+        let next = it.next
+        if next != null { next.prev = null }
+        sound_of(it).uninit() catch |er| {
+            // Cannot happen with the device gone; if the graph is stuck, give up here.
+            it.next = e.inlined_head
+            e.inlined_head = it
+            inlined_unlock(e)
+            return err(er)
+        }
+        mem.free_array[InlinedSound](e.alloc, it, 1)
+    }
+    inlined_unlock(e)
+    loop i in 0..e.listener_count {
+        e.listeners[i].free()
+    }
+    e.listener_count = 0
+    // The graph is made after the audio thread has gone.
+    if e.graph_ready {
+        try e.node_graph.uninit()
+        e.graph_ready = false
+    }
+    // The resource manager last, so no job thread is still working for the engine.
+    if e.rm != null && e.owns_resource_manager {
+        try rm_of(e).uninit()
+        e.rm = null
+    }
+    if e.ctx != null && e.owns_context {
+        ctx_of(e).free()
+        mem.free_array[device.Context](e.alloc, ctx_of(e), 1)
+        e.ctx = null
+    }
+    return ok()
+}
+
+/// `ma_engine_uninit`. Stops and frees the device and the resource manager if the
+/// engine made them, and every sound played with `play_sound`; sounds and groups made by
+/// the caller must be uninitialised first. Frees the engine. `Timeout` frees nothing
+/// that is still reachable by another thread: call again.
+up fn Engine.uninit(self: *Engine) -> void ! core.AudioErr {
+    try engine_release(self)
+    mem.free_array[Engine](self.alloc, self, 1)
+    return ok()
+}
+
+fn engine_make_device(e: *Engine, cfg: *EngineConfig) -> void ! core.AudioErr {
+    let context_ = cfg.context
+    if context_ != null {
+        e.ctx = context_
+    } else {
+        let raw = mem.alloc_zeroed(e.alloc, sizeof(device.Context) as u64, alignof(device.Context) as u64)
+        if raw == null { return err(core.AudioErr.OutOfMemory) }
+        let ctx = raw as *device.Context
+        var cc = device.ContextConfig.init()
+        var backends: [1]device.Backend = [device.Backend.Null]
+        device.context_init(e.alloc, backends[0..0], &cc, ctx) catch |er| {
+            mem.free_array[device.Context](e.alloc, ctx, 1)
+            return err(er)
+        }
+        e.ctx = ctx
+        e.owns_context = true
+    }
+    var dc = device.DeviceConfig.init(device.DeviceType.Playback)
+    dc.playback.device_id = cfg.playback_device_id
+    dc.playback.native_format = false
+    dc.playback.format = core.Format.F32
+    dc.playback.channels = cfg.channels
+    dc.sample_rate = cfg.sample_rate
+    dc.data_callback = engine_data_callback_internal
+    if cfg.has_data_callback { dc.data_callback = cfg.data_callback }
+    dc.user_data = e as *u8
+    dc.notification_callback = cfg.notification_callback
+    dc.period_size_in_frames = cfg.period_size_in_frames
+    dc.period_size_in_milliseconds = cfg.period_size_in_milliseconds
+    // We always write every frame, and the engine does its own mixing level.
+    dc.no_pre_silenced_output_buffer = true
+    dc.no_clip = true
+    e.dev = device.init(e.ctx, &dc) catch |er| {
+        return err(er)
+    }
+    e.owns_device = true
+    return ok()
+}
+
+fn init_engine_parts(e: *Engine, cfg: *EngineConfig) -> void ! core.AudioErr {
+    // A device is needed unless the caller said no.
+    if e.dev == null && !cfg.no_device {
+        try engine_make_device(e, cfg)
+    }
+    // The device decides the format. Its processing size becomes the graph's, so the
+    // graph does not split a device period into several passes.
+    let dev = e.dev
+    if dev != null {
+        cfg.channels = dev.playback.channels
+        cfg.sample_rate = dev.sample_rate
+        cfg.period_size_in_frames = device_processing_size(dev)
+    }
+    if cfg.channels <= 0 || cfg.sample_rate <= 0 { return err(core.AudioErr.InvalidArgs) }
+    e.sample_rate = cfg.sample_rate
+
+    // GRAPH-REWRITE: the engine is a node graph: its endpoint is what every group and
+    // sound eventually attaches to, and its channel count is the graph's.
+    var gc = graph.NodeGraphConfig.init(cfg.channels)
+    gc.processing_size_in_frames = cfg.period_size_in_frames
+    gc.pre_mix_stack_size_in_bytes = cfg.pre_mix_stack_size_in_bytes
+    try gc.graph_init(e.alloc, &e.node_graph)
+    e.graph_ready = true
+
+    // At least one listener.
+    var listener_count = cfg.listener_count
+    if listener_count == 0 { listener_count = 1 }
+    if listener_count < 0 || listener_count > ENGINE_MAX_LISTENERS { return err(core.AudioErr.InvalidArgs) }
+    loop i in 0..listener_count {
+        // The default channel map is used, not the device's: its front left/right would
+        // not match what spatialization wants (side left/right).
+        let lc = spatial.ListenerConfig.init(e.node_graph.get_channels())
+        e.listeners[i] = try spatial.Listener.init(e.alloc, lc)
+        e.listener_count += 1
+    }
+
+    // Gain smoothing for spatialized sounds: 8 ms unless set.
+    e.gain_smooth_time_in_frames = cfg.gain_smooth_time_in_frames
+    if e.gain_smooth_time_in_frames == 0 {
+        var ms = cfg.gain_smooth_time_in_milliseconds
+        if ms == 0 { ms = 8 }
+        e.gain_smooth_time_in_frames = (ms * e.sample_rate) / 1000
+    }
+
+    // A resource manager, unless one was passed in. Native channel counts give good
+    // spatialization; the rate is the engine's.
+    if e.rm == null {
+        var rc = cfg.resource_manager_config
+        rc.has_decoded_format = true
+        rc.decoded_format = core.Format.F32
+        rc.decoded_channels = 0
+        rc.decoded_sample_rate = e.sample_rate
+        e.rm = try rc.manager_init(e.alloc)
+        e.owns_resource_manager = true
+    }
+
+    // Start the device last, so everything above is ready for the audio thread.
+    let auto_dev = e.dev
+    if !cfg.no_auto_start && auto_dev != null {
+        try auto_dev.start()
+    }
+    return ok()
+}
+
+/// `ma_engine_init`. Unless `no_device`, opens a playback device (the default, or the one
+/// in the config) and starts it, so sounds play at once. The device decides the engine's
+/// channel count, sample rate and processing size; with `no_device` set them in the config.
+/// The engine, and all it makes, takes its memory from `alloc`, which must be usable from
+/// the audio thread and the resource manager's job threads (the heap is).
+up fn engine_init(alloc: mem.Allocator, config: EngineConfig) -> *Engine ! core.AudioErr {
+    var cfg = config
+    let raw = mem.alloc_zeroed(alloc, sizeof(Engine) as u64, alignof(Engine) as u64)
+    if raw == null { return err(core.AudioErr.OutOfMemory) }
+    let e = raw as *Engine
+    e.alloc = alloc
+    e.mono_expansion_mode = cfg.mono_expansion_mode
+    e.default_volume_smooth_time_in_pcm_frames = cfg.default_volume_smooth_time_in_pcm_frames
+    e.on_process = cfg.on_process
+    e.process_user_data = cfg.process_user_data
+    e.pitch_resampling = cfg.pitch_resampling
+    e.rm = cfg.resource_manager
+    e.dev = cfg.dev
+    e.ctx = null
+    e.inlined_lock = 0
+    e.inlined_head = null
+
+    init_engine_parts(e, &cfg) catch |er| {
+        engine_release(e) catch |er2| { }
+        mem.free_array[Engine](alloc, e, 1)
+        return err(er)
+    }
+    return ok(e)
+}
+

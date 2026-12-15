@@ -1,0 +1,577 @@
+// examples/self_dll_compiler.str — Self-Hosting Milestone XVII:
+// Stage-2 Native Windows `.dll` Compiler & Live In-Process `std.dynlib` Execution!
+//   - Parses a Strata library with multiple `up fn` exports
+//   - Compiles each function to position-independent Win64 x86_64 machine code
+//   - Emits a real PE32+ Windows `.dll` with `DllMain` (`mov eax, 1; ret`) and a
+//     sorted `IMAGE_EXPORT_DIRECTORY` (Data Directory [0])
+//   - Loads the freshly compiled `.dll` live IN-PROCESS via `std.dynlib.open`,
+//     resolves all 3 exports via `std.dynlib.sym`, casts to typed Strata function
+//     pointers, and invokes them natively!
+
+use std.bin
+use std.dynlib
+use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.map
+use std.mem
+use std.str as sutil
+use std.vec
+
+// ---------------------------------------------------------------------------
+// 1. Lexer
+// ---------------------------------------------------------------------------
+
+type Tok =
+    | Num(i64)
+    | Ident(str)
+    | KwUp
+    | KwFn
+    | KwVar
+    | KwReturn
+    | Plus
+    | Minus
+    | Star
+    | Eq
+    | Comma
+    | LParen
+    | RParen
+    | LBrace
+    | RBrace
+    | Eof
+
+fn is_digit(c: u8) -> bool { return c >= '0' && c <= '9' }
+fn is_alpha(c: u8) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+fn lex(src: str) -> vec.Vec[Tok] {
+    var out = vec.Vec.new[Tok](&mem.heap)
+    var i: i64 = 0
+    loop i < src.len {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if is_digit(c) {
+            var v: i64 = 0
+            loop i < src.len && is_digit(src[i]) {
+                v = v * 10 + ((src[i] - '0') as i64)
+                i += 1
+            }
+            out.push(Tok.Num(v))
+            continue
+        }
+        if is_alpha(c) {
+            let start = i
+            loop i < src.len && (is_alpha(src[i]) || is_digit(src[i])) {
+                i += 1
+            }
+            let w = src[start..i]
+            if sutil.eq(w, "up") {
+                out.push(Tok.KwUp)
+            } else if sutil.eq(w, "fn") {
+                out.push(Tok.KwFn)
+            } else if sutil.eq(w, "var") {
+                out.push(Tok.KwVar)
+            } else if sutil.eq(w, "return") {
+                out.push(Tok.KwReturn)
+            } else {
+                out.push(Tok.Ident(w))
+            }
+            continue
+        }
+        match c {
+            '+' => out.push(Tok.Plus)
+            '-' => out.push(Tok.Minus)
+            '*' => out.push(Tok.Star)
+            '=' => out.push(Tok.Eq)
+            ',' => out.push(Tok.Comma)
+            '(' => out.push(Tok.LParen)
+            ')' => out.push(Tok.RParen)
+            '{' => out.push(Tok.LBrace)
+            '}' => out.push(Tok.RBrace)
+            _ => {}
+        }
+        i += 1
+    }
+    out.push(Tok.Eof)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Position-Independent x86_64 Library Compiler
+// ---------------------------------------------------------------------------
+
+type ExportSym = {
+    name: str,
+    rva: u32,
+}
+
+type Compiler = {
+    toks: []Tok,
+    pos: i64,
+    code: bin.Writer,
+    vars: map.StrMap[i64],
+    exports: vec.Vec[ExportSym],
+    next_slot: i64,
+}
+
+fn emit_load_rbp(c: *Compiler, disp: i64) {
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x8b)
+    c.code.write_u8(0x45)
+    c.code.write_u8((disp & 0xff) as u8)
+}
+
+fn emit_store_rbp(c: *Compiler, disp: i64) {
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x89)
+    c.code.write_u8(0x45)
+    c.code.write_u8((disp & 0xff) as u8)
+}
+
+fn emit_epilogue(c: *Compiler) {
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x89)
+    c.code.write_u8(0xec)
+    c.code.write_u8(0x5d)
+    c.code.write_u8(0xc3)
+}
+
+fn bin_prec(tok: Tok) -> i64 {
+    return match tok {
+        Tok.Plus | Tok.Minus => 10
+        Tok.Star => 20
+        _ => 0
+    }
+}
+
+fn is_lparen(t: Tok) -> bool { return match t { Tok.LParen => true, _ => false } }
+fn is_rparen(t: Tok) -> bool { return match t { Tok.RParen => true, _ => false } }
+fn is_lbrace(t: Tok) -> bool { return match t { Tok.LBrace => true, _ => false } }
+fn is_comma(t: Tok) -> bool { return match t { Tok.Comma => true, _ => false } }
+
+fn compile_expr(c: *Compiler, min_prec: i64) {
+    match c.toks[c.pos] {
+        Tok.Num(v) => {
+            c.pos += 1
+            c.code.write_u8(0x48)
+            c.code.write_u8(0xb8)
+            c.code.write_u64_le(v as u64)
+        }
+        Tok.Ident(name) => {
+            c.pos += 1
+            let disp_found = c.vars.get(name)
+            let disp = if disp_found != null { disp_found } else { -8 }
+            emit_load_rbp(c, disp)
+        }
+        Tok.LParen => {
+            c.pos += 1
+            compile_expr(c, 1)
+            if is_rparen(c.toks[c.pos]) { c.pos += 1 }
+        }
+        _ => {}
+    }
+
+    loop {
+        let op = c.toks[c.pos]
+        let prec = bin_prec(op)
+        if prec < min_prec { break }
+        c.pos += 1
+        c.code.write_u8(0x50)
+        compile_expr(c, prec + 1)
+        c.code.write_u8(0x59)
+        match op {
+            Tok.Plus => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x01)
+                c.code.write_u8(0xc8)
+            }
+            Tok.Minus => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x29)
+                c.code.write_u8(0xc1)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xc8)
+            }
+            Tok.Star => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0xaf)
+                c.code.write_u8(0xc1)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compile_stmts(c: *Compiler) {
+    loop {
+        match c.toks[c.pos] {
+            Tok.Eof => { break }
+            Tok.RBrace => {
+                c.pos += 1
+                break
+            }
+            Tok.KwVar => {
+                c.pos += 1
+                let vname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 2
+                compile_expr(c, 1)
+                let disp = c.next_slot
+                c.next_slot -= 8
+                c.vars.insert(vname, disp)
+                emit_store_rbp(c, disp)
+            }
+            Tok.KwReturn => {
+                c.pos += 1
+                compile_expr(c, 1)
+                emit_epilogue(c)
+            }
+            _ => { c.pos += 1 }
+        }
+    }
+}
+
+fn compile_lib(c: *Compiler) {
+    // DllMain entrypoint at RVA 0x1000: mov eax, 1; ret
+    c.code.write_u8(0xb8)
+    c.code.write_u32_le(1)
+    c.code.write_u8(0xc3)
+
+    loop {
+        match c.toks[c.pos] {
+            Tok.Eof => { break }
+            Tok.KwUp | Tok.KwFn => {
+                var is_up = false
+                match c.toks[c.pos] {
+                    Tok.KwUp => {
+                        is_up = true
+                        c.pos += 1
+                    }
+                    _ => {}
+                }
+                match c.toks[c.pos] { Tok.KwFn => { c.pos += 1 }, _ => {} }
+                let fn_name = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 1
+
+                let fn_rva = (0x1000 + c.code.len()) as u32
+                if is_up {
+                    c.exports.push(ExportSym { name: fn_name, rva: fn_rva })
+                }
+
+                // Prologue: push rbp; mov rbp, rsp; sub rsp, 64
+                c.code.write_u8(0x55)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xe5)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x83)
+                c.code.write_u8(0xec)
+                c.code.write_u8(64)
+
+                c.vars.free()
+                c.vars = map.StrMap.new[i64](&mem.heap, 16)
+                c.next_slot = -8
+
+                if is_lparen(c.toks[c.pos]) { c.pos += 1 }
+                var pidx: i64 = 0
+                if !is_rparen(c.toks[c.pos]) {
+                    loop {
+                        let pname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                        c.pos += 1
+                        let disp = c.next_slot
+                        c.next_slot -= 8
+                        c.vars.insert(pname, disp)
+                        if pidx == 0 {
+                            c.code.write_u8(0x48)
+                            c.code.write_u8(0x89)
+                            c.code.write_u8(0x4d)
+                            c.code.write_u8((disp & 0xff) as u8)
+                        } else if pidx == 1 {
+                            c.code.write_u8(0x48)
+                            c.code.write_u8(0x89)
+                            c.code.write_u8(0x55)
+                            c.code.write_u8((disp & 0xff) as u8)
+                        }
+                        pidx += 1
+                        if is_comma(c.toks[c.pos]) { c.pos += 1 } else { break }
+                    }
+                }
+                if is_rparen(c.toks[c.pos]) { c.pos += 1 }
+                if is_lbrace(c.toks[c.pos]) { c.pos += 1 }
+
+                compile_stmts(c)
+                emit_epilogue(c)
+            }
+            _ => { c.pos += 1 }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. PE32+ Windows `.dll` Linker with Sorted `IMAGE_EXPORT_DIRECTORY`
+// ---------------------------------------------------------------------------
+
+fn cmp_str_ascii(a: str, b: str) -> i64 {
+    let n = if a.len < b.len { a.len } else { b.len }
+    var i: i64 = 0
+    loop i < n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i += 1
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    return 0
+}
+
+fn sort_exports(exps: []ExportSym) {
+    // Simple insertion sort by ASCII name (required by Windows GetProcAddress binary search)
+    var i: i64 = 1
+    loop i < exps.len {
+        let key = exps[i]
+        var j = i - 1
+        loop j >= 0 && cmp_str_ascii(exps[j].name, key.name) > 0 {
+            exps[j + 1] = exps[j]
+            j -= 1
+        }
+        exps[j + 1] = key
+        i += 1
+    }
+}
+
+fn write_pad_to(w: *bin.Writer, target: i64) {
+    let cur = w.len()
+    if cur < target { w.write_zeros(target - cur) }
+}
+
+fn write_sec_name(w: *bin.Writer, name: str) {
+    w.write_str(name)
+    if name.len < 8 { w.write_zeros(8 - name.len) }
+}
+
+fn link_pe64_dll(dll_name: str, text_bytes: []u8, exports: []ExportSym) -> bin.Writer {
+    sort_exports(exports)
+    let n = exports.len
+
+    // Build `.rdata` Export Directory layout at RVA 0x2000:
+    //   0x00..0x28: IMAGE_EXPORT_DIRECTORY (40 bytes)
+    //   0x28..    : AddressOfFunctions (n * 4)
+    //             : AddressOfNames (n * 4)
+    //             : AddressOfNameOrdinals (n * 2)
+    //             : DLL name NUL-terminated + export names NUL-terminated
+    let eat_off: i64 = 40
+    let ent_off = eat_off + n * 4
+    let eot_off = ent_off + n * 4
+    let str_base = eot_off + n * 2
+
+    var str_buf = bin.Writer.new(&mem.heap, 256)
+    defer str_buf.free()
+    let dll_name_rva = (0x2000 + str_base + str_buf.len()) as u32
+    str_buf.write_str(dll_name)
+    str_buf.write_u8(0)
+
+    var name_rvas = vec.Vec.new[u32](&mem.heap)
+    defer name_rvas.free()
+    loop i in 0..n {
+        name_rvas.push((0x2000 + str_base + str_buf.len()) as u32)
+        str_buf.write_str(exports[i].name)
+        str_buf.write_u8(0)
+    }
+
+    let edata_size = (str_base + str_buf.len()) as u32
+
+    var w = bin.Writer.new(&mem.heap, 2048)
+    // DOS + PE + COFF Headers (Characteristics = 0x2022 = EXECUTABLE | LARGE_ADDRESS_AWARE | DLL)
+    w.write_u16_le(0x5a4d)
+    w.write_zeros(58)
+    w.write_u32_le(0x40)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x2022)
+
+    // Optional Header (PE32+)
+    w.write_u16_le(0x020b)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(0x400)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0)
+    w.write_u32_le(0x1000)       // AddressOfEntryPoint = DllMain
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x180000000)  // Standard x64 DLL ImageBase
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x200)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)       // SizeOfImage
+    w.write_u32_le(0x200)
+    w.write_u32_le(0)
+    w.write_u16_le(3)            // Subsystem CUI
+    w.write_u16_le(0x0160)       // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+
+    // Data Directory [0]: Export Directory at RVA 0x2000
+    w.write_u32_le(0x2000)
+    w.write_u32_le(edata_size)
+    // Remaining 15 Data Directories = 0
+    w.write_zeros(120)
+
+    // .text Section Header
+    write_sec_name(&w, ".text")
+    w.write_u32_le(text_bytes.len as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x400)
+    w.write_u32_le(0x200)
+    w.write_zeros(12)
+    w.write_u32_le(0x60000020)
+
+    // .rdata Section Header (Export Table)
+    write_sec_name(&w, ".rdata")
+    w.write_u32_le(edata_size)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0x600)
+    w.write_zeros(12)
+    w.write_u32_le(0x40000040)
+
+    // .text payload at 0x200..0x600
+    write_pad_to(&w, 0x200)
+    w.write_bytes(text_bytes)
+    write_pad_to(&w, 0x600)
+
+    // .rdata payload at 0x600..0x800 (RVA 0x2000)
+    // IMAGE_EXPORT_DIRECTORY (40 bytes)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(dll_name_rva)
+    w.write_u32_le(1)
+    w.write_u32_le(n as u32)
+    w.write_u32_le(n as u32)
+    w.write_u32_le((0x2000 + eat_off) as u32)
+    w.write_u32_le((0x2000 + ent_off) as u32)
+    w.write_u32_le((0x2000 + eot_off) as u32)
+
+    // AddressOfFunctions
+    loop i in 0..n {
+        w.write_u32_le(exports[i].rva)
+    }
+    // AddressOfNames
+    loop i in 0..n {
+        w.write_u32_le(name_rvas.ptr[i])
+    }
+    // AddressOfNameOrdinals
+    loop i in 0..n {
+        w.write_u16_le(i as u16)
+    }
+    // Export name strings
+    w.write_bytes(str_buf.bytes())
+    write_pad_to(&w, 0x800)
+    return w
+}
+
+// ---------------------------------------------------------------------------
+// 4. Driver: Compile Library -> Emit `.dll` -> Load via `std.dynlib` -> Call!
+// ---------------------------------------------------------------------------
+
+up fn main() -> i64 {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    let lib_src = r#"
+up fn square_sum(a, b) {
+    return a * a + b * b
+}
+
+up fn add_mul(a, b) {
+    var s = a + b
+    return s * 4
+}
+
+up fn answer() {
+    return 128
+}
+"#
+
+    var toks = lex(lib_src)
+    defer toks.free()
+
+    var comp = Compiler {
+        toks: toks.slice(),
+        pos: 0,
+        code: bin.Writer.new(&mem.heap, 512),
+        vars: map.StrMap.new[i64](&mem.heap, 16),
+        exports: vec.Vec.new[ExportSym](&mem.heap),
+        next_slot: -8,
+    }
+    defer comp.code.free()
+    defer comp.vars.free()
+    defer comp.exports.free()
+
+    compile_lib(&comp)
+    assert(comp.exports.len == 3)
+
+    var dll = link_pe64_dll("stage2_math.dll", comp.code.bytes(), comp.exports.slice())
+    defer dll.free()
+    let dll_bytes = dll.bytes()
+    assert(dll_bytes.len == 2048)
+
+    // Write freshly compiled `.dll` to temp directory
+    let td = fs.temp_dir(&arena) catch { return 1 }
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+    sb.push_str(td)
+    sb.push_str("strata_stage2_dll_")
+    sb.push_i64(env.pid() as i64)
+    sb.push_str(".dll")
+    let dll_path = sb.as_str()
+
+    let _ = fs.write_file(dll_path, dll_bytes.ptr[0..dll_bytes.len]) catch { return 2 }
+
+    // Load our Stage-2-compiled DLL live in-process via `std.dynlib`!
+    var lib = dynlib.open(dll_path) catch { return 3 }
+    let p_sq = lib.sym("square_sum") catch { return 4 }
+    let p_am = lib.sym("add_mul") catch { return 5 }
+    let p_an = lib.sym("answer") catch { return 6 }
+
+    let square_sum = p_sq as extern fn(i64, i64) -> i64
+    let add_mul = p_am as extern fn(i64, i64) -> i64
+    let answer = p_an as extern fn() -> i64
+
+    let r1 = square_sum(3, 4)
+    let r2 = add_mul(10, 22)
+    let r3 = answer()
+
+    // Unload DLL before deleting file from disk
+    lib.close()
+    fs.delete_file(dll_path)
+
+    assert(r1 == 25 && r2 == 128 && r3 == 128)
+    io.print("Stage-2 DLL (2048B, 3 exports): square_sum(3,4)=")
+    io.print_i64(r1)
+    io.print(", add_mul(10,22)=")
+    io.print_i64(r2)
+    io.print(", answer()=")
+    io.println_i64(r3)
+    return 0
+}

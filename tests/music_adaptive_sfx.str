@@ -1,0 +1,119 @@
+//! Checkpoint E tests: Adaptive music player (quantized transitions, 30/60/120/144 Hz
+//! cadence invariance, additive pre-master stems) and Procedural SFX / Harbour soundscape.
+
+use std.mem
+use std.math as m
+use std.testing
+use kit.synth.source as ssrc
+use kit.synth.sfx as ssfx
+use kit.music.adaptive as madapt
+
+fn f32_bits(x: f32) -> u32 {
+    var v = x
+    return (&v as *u32).*
+}
+
+test "adaptive player: 30/60/120/144 Hz cadence invariance and quantized transitions" {
+    let sr: i64 = 48000
+    let total: i64 = 96000 // 2 seconds
+
+    // Reference at 60 Hz (800 frames/tick)
+    let ref_buf = mem.alloc_array[f32](&testing.alloc, total * 2)
+    defer mem.free_array[f32](&testing.alloc, ref_buf, total * 2)
+    var p_ref = madapt.AdaptivePlayer.init(&testing.alloc, sr, 120.0)
+    defer p_ref.free()
+    p_ref.request_state(madapt.MusicState.Action, madapt.Quantize.NextBeat)
+    var pos: i64 = 0
+    loop pos < total {
+        var step: i64 = 800
+        if pos + step > total { step = total - pos }
+        p_ref.render_frames(&ref_buf[pos * 2], step)
+        pos += step
+    }
+    assert(p_ref.transitions_completed == 1)
+    assert(p_ref.cur_state == madapt.MusicState.Action)
+
+    // Compare against 30 Hz (1600), 120 Hz (400), and 144 Hz (333)
+    let blocks = [1600, 400, 333]
+    let cmp_buf = mem.alloc_array[f32](&testing.alloc, total * 2)
+    defer mem.free_array[f32](&testing.alloc, cmp_buf, total * 2)
+
+    loop bi in 0..3 {
+        var p = madapt.AdaptivePlayer.init(&testing.alloc, sr, 120.0)
+        p.request_state(madapt.MusicState.Action, madapt.Quantize.NextBeat)
+        var cpos: i64 = 0
+        loop cpos < total {
+            var step = blocks[bi]
+            if cpos + step > total { step = total - cpos }
+            p.render_frames(&cmp_buf[cpos * 2], step)
+            cpos += step
+        }
+        p.free()
+        loop i in 0..(total * 2) {
+            assert(f32_bits(ref_buf[i]) == f32_bits(cmp_buf[i]))
+        }
+    }
+}
+
+test "adaptive player: pre-master stems sum additively to full mix" {
+    let sr: i64 = 48000
+    let total: i64 = 24000
+    let full = mem.alloc_array[f32](&testing.alloc, total * 2)
+    defer mem.free_array[f32](&testing.alloc, full, total * 2)
+    let sum_stems = mem.alloc_array[f32](&testing.alloc, total * 2)
+    defer mem.free_array[f32](&testing.alloc, sum_stems, total * 2)
+    let tmp = mem.alloc_array[f32](&testing.alloc, total * 2)
+    defer mem.free_array[f32](&testing.alloc, tmp, total * 2)
+    loop i in 0..(total * 2) { sum_stems[i] = 0.0 }
+
+    var p_full = madapt.AdaptivePlayer.init(&testing.alloc, sr, 108.0)
+    p_full.layer_mask = -1
+    p_full.render_frames(full, total)
+    p_full.free()
+
+    loop k in 0..madapt.MAX_LAYERS {
+        var pk = madapt.AdaptivePlayer.init(&testing.alloc, sr, 108.0)
+        pk.layer_mask = 1 << k
+        pk.render_frames(tmp, total)
+        pk.free()
+        loop i in 0..(total * 2) { sum_stems[i] = sum_stems[i] + tmp[i] }
+    }
+
+    var max_err = 0.0
+    loop i in 0..(total * 2) {
+        let d = m.abs_f64((full[i] as f64) - (sum_stems[i] as f64))
+        if d > max_err { max_err = d }
+    }
+    assert(max_err < 1.0e-5)
+}
+
+test "procedural SFX materials, steam and harbour soundscape" {
+    let sr: i64 = 48000
+    let frames: i64 = 4800
+    let buf = mem.alloc_array[f32](&testing.alloc, frames * 2)
+    defer mem.free_array[f32](&testing.alloc, buf, frames * 2)
+
+    let mats = [
+        ssfx.SurfaceKind.Metal, ssfx.SurfaceKind.Pipe, ssfx.SurfaceKind.Wood,
+        ssfx.SurfaceKind.Stone, ssfx.SurfaceKind.Glass, ssfx.SurfaceKind.Gravel,
+    ]
+    loop i in 0..6 {
+        var bank = ssfx.SfxBank.init(sr)
+        bank.play_impact(mats[i], 0.8, 1.0, 0.0)
+        bank.render_frames(buf, frames)
+        let st = ssrc.analyze_f32(buf, frames, 2, sr)
+        assert(st.nan_count == 0)
+        assert(st.peak > 0.02)
+    }
+
+    var bank_s = ssfx.SfxBank.init(sr)
+    bank_s.play_steam(0.5, 0.7, 0.2)
+    bank_s.render_frames(buf, frames)
+    let st_s = ssrc.analyze_f32(buf, frames, 2, sr)
+    assert(st_s.nan_count == 0 && st_s.peak > 0.02)
+
+    var harb = ssfx.HarbourAmbience.init(sr, frames, 777)
+    harb.render_frames(buf, frames, 0)
+    let st_h = ssrc.analyze_f32(buf, frames, 2, sr)
+    assert(st_h.nan_count == 0 && st_h.peak > 0.01)
+}

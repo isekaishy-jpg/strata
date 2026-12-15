@@ -1,0 +1,130 @@
+// examples/pe_inspect.str — Self-Hosting Milestone III:
+// Native Windows PE32+ Executable Inspector written in Strata!
+// Reads its own .exe (or argv[1]) via std.env + std.fs + std.bin + packed structs,
+// parses DOS, COFF, PE32+ Optional, and Section headers, and prints a structured report.
+
+use std.io
+use std.mem
+use std.env
+use std.fs
+use std.bin
+use std.fmt
+
+type CoffHeader = packed {
+    machine: u16,
+    num_sections: u16,
+    timestamp: u32,
+    sym_table_ptr: u32,
+    num_symbols: u32,
+    opt_header_size: u16,
+    characteristics: u16,
+}
+
+fn inspect_pe(data: str) -> i64 ! bin.BinErr {
+    var r = bin.Reader.from_str(data)
+
+    // 1. DOS Header ("MZ" + e_lfanew at 0x3C)
+    let mz = try r.read_u16_le()
+    if mz != 0x5a4d {
+        io.eprintln("Not a valid MZ executable")
+        return ok(1)
+    }
+    let _ = try r.seek(0x3c)
+    let pe_off = (try r.read_u32_le()) as i64
+
+    // 2. PE Signature ("PE\0\0")
+    let _ = try r.seek(pe_off)
+    let pe_sig = try r.read_u32_le()
+    if pe_sig != 0x00004550 {
+        io.eprintln("Missing PE signature")
+        return ok(2)
+    }
+
+    // 3. COFF File Header (zero-copy packed struct overlay + verification)
+    assert(sizeof(CoffHeader) == 20)
+    let coff_ptr = (data.ptr as i64 + r.pos) as *CoffHeader
+    let machine = coff_ptr.machine
+    let num_sections = coff_ptr.num_sections
+    let opt_size = coff_ptr.opt_header_size
+    let _ = try r.skip(sizeof(CoffHeader))
+
+    // 4. PE32+ Optional Header
+    let opt_start = r.pos
+    let opt_magic = try r.read_u16_le()
+    let _ = try r.skip(14)
+    let entry_rva = try r.read_u32_le()
+    let _ = try r.skip(4)
+    let image_base = try r.read_u64_le()
+    let _ = try r.seek(opt_start + 68)
+    let subsystem = try r.read_u16_le()
+    let dll_chars = try r.read_u16_le()
+
+    let is_pe32_plus = opt_magic == 0x020b
+    let has_aslr = (dll_chars & 0x0040) != 0 && (dll_chars & 0x0020) != 0
+    let has_nx = (dll_chars & 0x0100) != 0
+
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+
+    sb.push_str("PE32+ Inspector (Strata Self-Hosted)\n")
+    sb.push_str("  Machine: ")
+    sb.push_str(if machine == 0x8664 { "AMD64 (0x8664)" } else { "OTHER" })
+    sb.push_str("\n  Format: ")
+    sb.push_str(if is_pe32_plus { "PE32+ (64-bit)" } else { "PE32" })
+    sb.push_str("\n  Subsystem: ")
+    sb.push_str(if subsystem == 3 { "CONSOLE" } else { "OTHER" })
+    sb.push_str("\n  ASLR+NX: ")
+    sb.push_bool(has_aslr && has_nx)
+    sb.push_str(" (")
+    sb.push_hex(dll_chars as u64)
+    sb.push_str(")\n  ImageBase: ")
+    sb.push_hex(image_base)
+    sb.push_str("\n  EntryRVA: ")
+    sb.push_hex(entry_rva as u64)
+    sb.push_str("\n  Sections (")
+    sb.push_i64(num_sections as i64)
+    sb.push_str("):")
+
+    // 5. Section Table (40 bytes per section)
+    let _ = try r.seek(opt_start + (opt_size as i64))
+    var i: i64 = 0
+    loop i < (num_sections as i64) {
+        let sec_name = try r.read_cstr_fixed(8)
+        let _vsize = try r.read_u32_le()
+        let _vaddr = try r.read_u32_le()
+        let _rsize = try r.read_u32_le()
+        let _rptr = try r.read_u32_le()
+        let _ = try r.skip(16)
+        sb.push_str(" ")
+        sb.push_str(sec_name)
+        i += 1
+    }
+    sb.push_str("\n")
+
+    io.print(sb.as_str())
+    return ok(0)
+}
+
+up fn main() -> i64 {
+    var arena = mem.Arena.pages(1024 * 1024)
+    defer arena.destroy()
+
+    var argv = env.args(&arena)
+    defer argv.free()
+
+    if argv.len < 1 {
+        io.eprintln("missing argv[0]")
+        return 1
+    }
+    let path = if argv.len > 1 { argv.ptr[1] } else { argv.ptr[0] }
+
+    let data = fs.read_file(path, &arena) catch {
+        io.eprintln("failed to read executable")
+        return 1
+    }
+
+    return inspect_pe(data) catch {
+        io.eprintln("truncated PE file")
+        return 1
+    }
+}

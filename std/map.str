@@ -1,0 +1,364 @@
+//! Generic open-addressing StrMap[V] hash table with FNV-1a hashing.
+
+use std.atomic
+use std.mem
+use std.str as sutil
+
+type Entry[V] = {
+    occupied: bool,
+    key: str,
+    val: V,
+}
+
+/// A map from text to `V`. It takes its allocator once, in `StrMap.new`, and makes every
+/// allocation through it: its table, and a copy of each key it holds, so a key need not
+/// outlive the map. Making one allocates nothing; the first `set`
+/// does. `--debug` builds stop the program when two threads use one map at once.
+up type StrMap[V] = {
+    // The slots. A map with no table (`cap` 0) points at the address the slot's alignment
+    // gives, which is never null and never read.
+    entries: *Entry[V],
+    len: i64,
+    cap: i64,
+    alloc: mem.Allocator,
+    // The size of the table the first `set` makes.
+    first: i64,
+    // `--debug` builds only: the changes that ended views, and whether a method is running.
+    changes: u32 = 0,
+    busy: u32 = 0,
+}
+
+// A map used from two threads at once stops the program. Called only in
+// `--debug` builds, under `if debug_build()`, so other builds pay nothing.
+fn enter[V](m: *StrMap[V]) {
+    if atomic.exchange(&m.busy, 1 as u32, atomic.Order.Acquire) != 0 {
+        panic("a StrMap was used from two threads at once")
+    }
+}
+
+fn leave[V](m: *StrMap[V]) {
+    atomic.store(&m.busy, 0 as u32, atomic.Order.Release)
+}
+
+fn fnv1a(s: str) -> u64 {
+    var h: u64 = 1469598103934665603
+    loop i in 0..s.len {
+        h ^= s[i] as u64
+        h *%= 1099511628211
+    }
+    return h
+}
+
+/// An empty map that will allocate from `alloc`, which must outlive it, starting with room
+/// for about `initial_cap` keys.
+up fn StrMap.new[V](alloc: mem.Allocator, initial_cap: i64) -> StrMap[V] {
+    var cap: i64 = 16
+    loop cap < initial_cap {
+        cap <<= 1
+    }
+    return StrMap[V] { entries: alignof(Entry[V]) as *Entry[V], len: 0, cap: 0, alloc: alloc, first: cap }
+}
+
+// A table of `cap` empty slots. Stops the program if the memory cannot be had (A1).
+fn new_table[V](alloc: mem.Allocator, cap: i64) -> *Entry[V] {
+    let size = sizeof(Entry[V])
+    assert(cap <= 0x7FFFFFFFFFFFFFFF / size)
+    let raw = alloc.alloc((cap * size) as u64, alignof(Entry[V]) as u64)
+    if raw == null {
+        panic("out of memory: a StrMap could not grow")
+    }
+    let table = raw as *Entry[V]
+    // Memory from an allocator is not zeroed (A2): every slot is marked empty here.
+    loop i in 0..cap {
+        table[i].occupied = false
+    }
+    return table
+}
+
+// The slot holding `key`, or the empty slot where it would go. The table is never full.
+fn slot_of[V](entries: *Entry[V], cap: i64, key: str) -> *Entry[V] {
+    let mask = cap - 1
+    var idx = (fnv1a(key) as i64) & mask
+    loop {
+        let e = &entries[idx]
+        if !e.occupied || sutil.eq(e.key, key) {
+            return e
+        }
+        idx = (idx + 1) & mask
+    }
+    return &entries[0]
+}
+
+fn map_grow[V](m: *StrMap[V]) {
+    let new_cap = if m.cap == 0 { m.first } else { m.cap * 2 }
+    let table = new_table[V](m.alloc, new_cap)
+    // The keys are the map's own already: they move with their slots.
+    loop i in 0..m.cap {
+        let e = &m.entries[i]
+        if e.occupied {
+            slot_of[V](table, new_cap, e.key).* = e.*
+        }
+    }
+    if m.cap > 0 {
+        m.alloc.free(m.entries as *u8, (m.cap * sizeof(Entry[V])) as u64, alignof(Entry[V]) as u64)
+    }
+    m.entries = table
+    m.cap = new_cap
+    if debug_build() {
+        m.changes +%= 1
+    }
+}
+
+// A copy of `key` in the map's own memory.
+fn own_key[V](m: *StrMap[V], key: str) -> str {
+    if key.len == 0 {
+        return ""
+    }
+    let p = m.alloc.alloc(key.len as u64, 1)
+    if p == null {
+        panic("out of memory: a StrMap could not copy a key")
+    }
+    mem.move_bytes(p, key.ptr, key.len)
+    return p[0..key.len]
+}
+
+/// Set the value under `key`, adding it (and a copy of `key`) if it is not there. Gives the
+/// value it replaced, or null when the key is new. Adding a key may grow the map, which ends
+/// every view of it.
+up fn StrMap.insert[V](m: *StrMap[V], key: str, val: V) -> ?V {
+    if debug_build() { enter[V](m) }
+    if m.cap == 0 || (m.len + 1) * 10 >= m.cap * 7 {
+        map_grow[V](m)
+    }
+    let e = slot_of[V](m.entries, m.cap, key)
+    if e.occupied {
+        let old = e.val
+        e.val = val
+        if debug_build() { leave[V](m) }
+        return old
+    }
+    e.key = own_key[V](m, key)
+    e.occupied = true
+    e.val = val
+    m.len += 1
+    if debug_build() {
+        m.changes +%= 1
+        leave[V](m)
+    }
+    return null
+}
+
+/// The value under `key`, or null when there is none.
+up fn StrMap.get[V](m: *StrMap[V], key: str) -> ?V {
+    if m.cap == 0 {
+        return null
+    }
+    let mask = m.cap - 1
+    var idx = (fnv1a(key) as i64) & mask
+    loop {
+        let e = &m.entries[idx]
+        if !e.occupied {
+            return null
+        }
+        if sutil.eq(e.key, key) {
+            return e.val
+        }
+        idx = (idx + 1) & mask
+    }
+    return null
+}
+
+up fn StrMap.contains[V](m: *StrMap[V], key: str) -> bool {
+    if m.cap == 0 {
+        return false
+    }
+    let mask = m.cap - 1
+    var idx = (fnv1a(key) as i64) & mask
+    loop {
+        let e = &m.entries[idx]
+        if !e.occupied {
+            return false
+        }
+        if sutil.eq(e.key, key) {
+            return true
+        }
+        idx = (idx + 1) & mask
+    }
+    return false
+}
+
+/// Give the table and the copies of the keys back to the allocator. The map is empty after,
+/// and may be used again.
+up fn StrMap.free[V](m: *StrMap[V]) {
+    if debug_build() { enter[V](m) }
+    if m.cap > 0 {
+        loop i in 0..m.cap {
+            let e = &m.entries[i]
+            if e.occupied && e.key.len > 0 {
+                m.alloc.free(e.key.ptr, e.key.len as u64, 1)
+            }
+        }
+        m.alloc.free(m.entries as *u8, (m.cap * sizeof(Entry[V])) as u64, alignof(Entry[V]) as u64)
+        m.entries = alignof(Entry[V]) as *Entry[V]
+        m.cap = 0
+    }
+    m.len = 0
+    if debug_build() {
+        m.changes +%= 1
+        leave[V](m)
+    }
+}
+
+/// Take `key` out of the map, giving back its copy, and give the value it had, or null when it
+/// was not there. Ends every view of the map.
+up fn StrMap.remove[V](m: *StrMap[V], key: str) -> ?V {
+    if m.cap == 0 {
+        return null
+    }
+    if debug_build() { enter[V](m) }
+    let mask = m.cap - 1
+    var i = (fnv1a(key) as i64) & mask
+    loop {
+        let e = &m.entries[i]
+        if !e.occupied {
+            if debug_build() { leave[V](m) }
+            return null
+        }
+        if sutil.eq(e.key, key) {
+            break
+        }
+        i = (i + 1) & mask
+    }
+    let removed = m.entries[i].val
+    let gone = m.entries[i].key
+    if gone.len > 0 {
+        m.alloc.free(gone.ptr, gone.len as u64, 1)
+    }
+    // Shift back the entries after it that would no longer be found past the hole.
+    var j = i
+    loop {
+        j = (j + 1) & mask
+        let e = &m.entries[j]
+        if !e.occupied {
+            break
+        }
+        let home = (fnv1a(e.key) as i64) & mask
+        let stays = if i <= j { i < home && home <= j } else { i < home || home <= j }
+        if !stays {
+            m.entries[i] = e.*
+            i = j
+        }
+    }
+    m.entries[i].occupied = false
+    m.len -= 1
+    if debug_build() {
+        m.changes +%= 1
+        leave[V](m)
+    }
+    return removed
+}
+
+/// How many keys the map holds.
+up fn StrMap.len[V](m: *StrMap[V]) -> i64 {
+    return m.len
+}
+
+up fn StrMap.is_empty[V](m: *StrMap[V]) -> bool {
+    return m.len == 0
+}
+
+/// Take every key out, giving back their copies, and keep the table. Ends every view of the map.
+up fn StrMap.clear[V](m: *StrMap[V]) {
+    if debug_build() { enter[V](m) }
+    loop i in 0..m.cap {
+        let e = &m.entries[i]
+        if e.occupied {
+            if e.key.len > 0 {
+                m.alloc.free(e.key.ptr, e.key.len as u64, 1)
+            }
+            e.occupied = false
+        }
+    }
+    m.len = 0
+    if debug_build() {
+        m.changes +%= 1
+        leave[V](m)
+    }
+}
+
+/// A key and its value, as `entries` gives them.
+up type StrMapEntry[V] = {
+    key: str,
+    value: V,
+}
+
+/// A walk over a map's slots, which `keys`, `values` and `entries` give. A view of the map:
+/// it ends when the map changes, which `--debug` builds check on every step.
+up type StrMapIter[V] = {
+    map: *StrMap[V],
+    at: i64,
+    changes: u32,
+}
+
+// The next occupied slot, or -1 at the end.
+fn iter_step[V](it: *StrMapIter[V]) -> i64 {
+    if debug_build() && it.changes != it.map.changes {
+        panic("a StrMap changed while it was being walked")
+    }
+    loop it.at < it.map.cap {
+        let i = it.at
+        it.at += 1
+        if it.map.entries[i].occupied {
+            return i
+        }
+    }
+    return -1
+}
+
+fn iter_of[V](m: *StrMap[V]) -> StrMapIter[V] {
+    return StrMapIter[V] { map: m, at: 0, changes: m.changes }
+}
+
+/// The map's keys (its own copies), in no particular order.
+up type StrMapKeys[V] = { it: StrMapIter[V] }
+/// The map's values, in the order of `keys`.
+up type StrMapValues[V] = { it: StrMapIter[V] }
+/// The map's keys with their values.
+up type StrMapEntries[V] = { it: StrMapIter[V] }
+
+up fn StrMapKeys.next[V](self: *StrMapKeys[V]) -> ?str {
+    let i = iter_step[V](&self.it)
+    if i < 0 {
+        return null
+    }
+    return self.it.map.entries[i].key
+}
+
+up fn StrMapValues.next[V](self: *StrMapValues[V]) -> ?V {
+    let i = iter_step[V](&self.it)
+    if i < 0 {
+        return null
+    }
+    return self.it.map.entries[i].val
+}
+
+up fn StrMapEntries.next[V](self: *StrMapEntries[V]) -> ?StrMapEntry[V] {
+    let i = iter_step[V](&self.it)
+    if i < 0 {
+        return null
+    }
+    let e = &self.it.map.entries[i]
+    return StrMapEntry[V] { key: e.key, value: e.val }
+}
+
+up fn StrMap.keys[V](m: *StrMap[V]) -> StrMapKeys[V] {
+    return StrMapKeys[V] { it: iter_of[V](m) }
+}
+
+up fn StrMap.values[V](m: *StrMap[V]) -> StrMapValues[V] {
+    return StrMapValues[V] { it: iter_of[V](m) }
+}
+
+up fn StrMap.entries[V](m: *StrMap[V]) -> StrMapEntries[V] {
+    return StrMapEntries[V] { it: iter_of[V](m) }
+}

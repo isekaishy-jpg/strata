@@ -1,0 +1,94 @@
+//! `mutate` (RAILS.md, R6; M322): the mutants no test notices, reported by file, line and change.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const RAILS: &str = env!("CARGO_BIN_EXE_strata-rails");
+
+fn home() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+fn rails(name: &str, source: &str, args: &[&str]) -> (i32, String, String) {
+    let dir = std::env::temp_dir().join(format!("strata_rails_mutate_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("m.str"), source).unwrap();
+    let out = Command::new(RAILS)
+        .args(args)
+        .current_dir(&dir)
+        .env("STRATA_HOME", home())
+        .env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).replace("\r\n", "\n");
+    (out.status.code().unwrap_or(-1), text(&out.stdout), text(&out.stderr))
+}
+
+const WEAK: &str = "fn max(a: i64, b: i64) -> i64 {\n    if a > b { return a }\n    return b\n}\n\n\
+    fn clamp(x: i64, lo: i64, hi: i64) -> i64 {\n    if x < lo { return lo }\n    if x > hi { return hi }\n    return x\n}\n\n\
+    fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\n\n\
+    fn unused(a: i64) -> i64 {\n    return a * 2\n}\n\n\
+    test \"max picks the larger\" {\n    assert(max(3, 5) == 5)\n    assert(max(9, 2) == 9)\n}\n\n\
+    test \"clamp inside the range\" {\n    assert(clamp(5, 0, 10) == 5)\n    assert(clamp(-3, 0, 10) == 0)\n}\n\n\
+    test \"add adds\" {\n    assert(add(2, 3) == 5)\n    assert(add(-1, 1) == 0)\n}\n";
+
+#[test]
+fn the_mutants_no_test_notices_are_named_by_line_and_change() {
+    let (code, _, err) = rails("weak", WEAK, &["--mutate", "m.str"]);
+    assert_eq!(code, 0, "{err}");
+    // Equal values are never tested, nor the ends of the range.
+    assert!(err.contains("rails mutate: not noticed: m.str:2, in max: `>` became `>=`; the test reaching it passed: max picks the larger"), "{err}");
+    assert!(err.contains("rails mutate: not noticed: m.str:7, in clamp: `<` became `<=`; the test reaching it passed: clamp inside the range"), "{err}");
+    assert!(err.contains("rails mutate: not noticed: m.str:8, in clamp: `>` became `>=`"), "{err}");
+    // `+` becoming `-` is noticed; the overflow check `--debug` puts after it is the compiler's,
+    // and is not changed.
+    assert!(!err.contains("m.str:13"), "{err}");
+    // Code no test calls cannot be noticed: it is said so.
+    assert!(err.contains("rails mutate: reached by no test: m.str:17, in unused: `*` became `+`"), "{err}");
+    assert!(err.contains("rails mutate: 8 mutants: 4 noticed by the tests, 3 not noticed, 1 reached by no test"), "{err}");
+    let (code, out, _) = rails("weakjson", WEAK, &["--mutate", "--json", "m.str"]);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("{\"file\":\"m.str\",\"checks\":[\"mutate\"],\"mutants\":8,\"noticed\":4,\"survived\":[{\"file\":\"m.str\",\"line\":2,\"function\":\"max\",\"change\":\"`>` became `>=`\",\"tests\":[\"max picks the larger\"]}"), "{out}");
+}
+
+#[test]
+fn a_test_failing_as_written_is_left_out_and_an_endless_mutant_is_noticed() {
+    // `i < n` becoming `i <= n` only reads one more; `i += 1` becoming `i -= 1` never ends, which the
+    // time limit notices.
+    let src = "fn count(n: i64) -> i64 {\n    var i: i64 = 0\n    var c: i64 = 0\n    loop i < n {\n        c += 1\n        i += 1\n    }\n    return c\n}\n\n\
+               test \"counts\" {\n    assert(count(4) == 4)\n}\n\n\
+               test \"wrong on purpose\" {\n    assert(count(2) == 3)\n}\n";
+    let (code, _, err) = rails("loops", src, &["--mutate", "m.str"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("rails mutate: left out, failing as the file is written: wrong on purpose"), "{err}");
+    assert!(!err.contains("not noticed: m.str:6"), "{err}");
+    assert!(err.contains(" noticed by the tests, 0 not noticed, 0 reached by no test"), "{err}");
+}
+
+#[test]
+fn a_number_no_test_pins_survives_and_one_a_test_pins_is_noticed() {
+    let src = "fn limit() -> i64 {\n    return 100\n}\n\nfn width() -> i64 {\n    return 64\n}\n\n\
+               test \"the limit is large\" {\n    assert(limit() > 50)\n}\n\n\
+               test \"the width is 64\" {\n    assert(width() == 64)\n}\n";
+    let (code, _, err) = rails("numbers", src, &["--mutate", "m.str"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("rails mutate: not noticed: m.str:2, in limit: `100` became `101`; the test reaching it passed: the limit is large"), "{err}");
+    assert!(!err.contains("m.str:6"), "{err}");
+    assert!(err.contains("rails mutate: 2 mutants: 1 noticed by the tests, 1 not noticed, 0 reached by no test"), "{err}");
+}
+
+#[test]
+fn a_generic_functions_instances_share_each_mutant_and_its_name() {
+    // `bigger` is built for i64 and for u8: each change is one mutant, named once, by the function
+    // as written, and reached through either instance.
+    let src = "fn bigger[T](a: T, b: T) -> bool {\n    return a > b\n}\n\n\
+               test \"wide\" {\n    assert(bigger[i64](5, 2))\n}\n\n\
+               test \"narrow\" {\n    assert(!bigger[u8](1, 3))\n}\n";
+    let (code, _, err) = rails("generic", src, &["--mutate", "m.str"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches("m.str:2").count(), 1, "{err}");
+    assert!(err.contains("rails mutate: not noticed: m.str:2, in bigger: `>` became `>=`; the tests reaching it passed: wide, narrow"), "{err}");
+}

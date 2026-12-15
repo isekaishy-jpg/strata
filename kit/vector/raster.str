@@ -1,0 +1,685 @@
+//! CPU analytical area-coverage rasterizer, stroke expander, and straight-alpha RGBA8
+//! compositing for `kit.vector` (V2).
+//!
+//! Color & Alpha Convention:
+//! - `Mask` stores 8-bit linear coverage (`0..255`, row-major, arbitrary `stride >= width`).
+//! - `Surface` stores sRGB RGBA8 with **straight alpha** (`[R, G, B, A]`, arbitrary `stride >= width * 4`).
+//! - Compositing (`composite_mask`) uses exact straight-alpha source-over blending so translucent
+//!   overlapping edges combine cleanly without dark fringes.
+//! - `mask_to_white_rgba` expands an A8 mask into `(255, 255, 255, cov)` RGBA8 for tinted
+//!   `kit.ui.draw.CmdKind.Image` submission.
+use kit.math.geom
+use kit.vector.path
+use std.math
+use std.mem
+use std.vec
+
+let PI: f64 = 3.14159265358979323846
+
+up type ClipRect = {
+    left: i32 = 0,
+    top: i32 = 0,
+    right: i32 = 0,
+    bottom: i32 = 0,
+}
+
+up fn clip_rect(left: i32, top: i32, right: i32, bottom: i32) -> ClipRect {
+    return ClipRect { left: left, top: top, right: right, bottom: bottom }
+}
+
+up type Rgba = {
+    r: u8 = 255,
+    g: u8 = 255,
+    b: u8 = 255,
+    a: u8 = 255,
+}
+
+up fn rgba_from_hex(rgb: u32, a: u8) -> Rgba {
+    return Rgba {
+        r: ((rgb >> 16) & 0xFF) as u8,
+        g: ((rgb >> 8) & 0xFF) as u8,
+        b: (rgb & 0xFF) as u8,
+        a: a,
+    }
+}
+
+/// Allocator-owned A8 coverage mask (supports custom row stride >= width).
+up type Mask = {
+    width: i32 = 0,
+    height: i32 = 0,
+    stride: i32 = 0,
+    pixels: vec.Vec[u8],
+}
+
+up fn Mask.new(alloc: mem.Allocator) -> Mask {
+    return Mask { pixels: vec.Vec.new[u8](alloc) }
+}
+
+up fn Mask.free(m: *Mask) {
+    m.pixels.free()
+    m.width = 0
+    m.height = 0
+    m.stride = 0
+}
+
+up fn Mask.resize(m: *Mask, w: i32, h: i32, stride_in: i32) -> bool {
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 { return false }
+    let stride = if stride_in >= w { stride_in } else { w }
+    let total = stride as i64 * h as i64
+    if total <= 0 || total > 268435456 { return false }
+    m.pixels.len = 0
+    m.pixels.reserve(total)
+    loop _ in 0..total { m.pixels.push(0 as u8) }
+    m.width = w
+    m.height = h
+    m.stride = stride
+    return true
+}
+
+up fn Mask.clear(m: *Mask) {
+    loop i in 0..m.pixels.len { m.pixels.ptr[i] = 0 as u8 }
+}
+
+up fn Mask.at(m: *Mask, x: i32, y: i32) -> u8 {
+    if x < 0 || y < 0 || x >= m.width || y >= m.height { return 0 as u8 }
+    return m.pixels.ptr[y as i64 * m.stride as i64 + x as i64]
+}
+
+/// Allocator-owned sRGB RGBA8 straight-alpha surface (supports custom byte stride >= width * 4).
+up type Surface = {
+    width: i32 = 0,
+    height: i32 = 0,
+    stride: i32 = 0,
+    rgba: vec.Vec[u8],
+}
+
+up fn Surface.new(alloc: mem.Allocator) -> Surface {
+    return Surface { rgba: vec.Vec.new[u8](alloc) }
+}
+
+up fn Surface.free(s: *Surface) {
+    s.rgba.free()
+    s.width = 0
+    s.height = 0
+    s.stride = 0
+}
+
+up fn Surface.resize(s: *Surface, w: i32, h: i32, stride_in: i32) -> bool {
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 { return false }
+    let min_stride = w as i64 * 4
+    let stride = if stride_in as i64 >= min_stride { stride_in as i64 } else { min_stride }
+    let total = stride * h as i64
+    if total <= 0 || total > 536870912 { return false }
+    s.rgba.len = 0
+    s.rgba.reserve(total)
+    loop _ in 0..total { s.rgba.push(0 as u8) }
+    s.width = w
+    s.height = h
+    s.stride = stride as i32
+    return true
+}
+
+up fn Surface.clear(s: *Surface, col: Rgba) {
+    loop y in 0..(s.height as i64) {
+        let row = y * s.stride as i64
+        loop x in 0..(s.width as i64) {
+            let p = row + x * 4
+            s.rgba.ptr[p] = col.r
+            s.rgba.ptr[p + 1] = col.g
+            s.rgba.ptr[p + 2] = col.b
+            s.rgba.ptr[p + 3] = col.a
+        }
+    }
+}
+
+up fn Surface.pixel(s: *Surface, x: i32, y: i32) -> Rgba {
+    if x < 0 || y < 0 || x >= s.width || y >= s.height { return Rgba { r: 0, g: 0, b: 0, a: 0 } }
+    let p = y as i64 * s.stride as i64 + x as i64 * 4
+    return Rgba { r: s.rgba.ptr[p], g: s.rgba.ptr[p + 1], b: s.rgba.ptr[p + 2], a: s.rgba.ptr[p + 3] }
+}
+
+/// Expands an A8 coverage mask into tightly packed white RGBA8 `(255, 255, 255, cov)` bytes
+/// suitable for uploading as a tintable `kit.ui.draw.ImageId` texture.
+up fn mask_to_white_rgba(m: *Mask, out_rgba: *vec.Vec[u8]) {
+    out_rgba.len = 0
+    let count = m.width as i64 * m.height as i64 * 4
+    out_rgba.reserve(count)
+    loop y in 0..(m.height as i64) {
+        let row = y * m.stride as i64
+        loop x in 0..(m.width as i64) {
+            out_rgba.push(255 as u8)
+            out_rgba.push(255 as u8)
+            out_rgba.push(255 as u8)
+            out_rgba.push(m.pixels.ptr[row + x])
+        }
+    }
+}
+
+/// Composites `m` tinted with straight-alpha `col` over `dst` at `(dst_x, dst_y)` using
+/// straight-alpha Porter-Duff source-over blending.
+up fn composite_mask(dst: *Surface, m: *Mask, dst_x: i32, dst_y: i32, col: Rgba) {
+    if col.a == 0 { return }
+    let sr = col.r as f64 / 255.0
+    let sg = col.g as f64 / 255.0
+    let sb = col.b as f64 / 255.0
+    let ca = col.a as f64 / 255.0
+
+    loop my in 0..(m.height as i64) {
+        let dy = dst_y as i64 + my
+        if dy < 0 || dy >= dst.height as i64 { continue }
+        let mrow = my * m.stride as i64
+        let drow = dy * dst.stride as i64
+        loop mx in 0..(m.width as i64) {
+            let dx = dst_x as i64 + mx
+            if dx < 0 || dx >= dst.width as i64 { continue }
+            let cov = m.pixels.ptr[mrow + mx]
+            if cov == 0 { continue }
+            let sa = (cov as f64 / 255.0) * ca
+            let p = drow + dx * 4
+            let da = dst.rgba.ptr[p + 3] as f64 / 255.0
+            let inv_sa = 1.0 - sa
+            let out_a = sa + da * inv_sa
+            if out_a <= 1e-9 {
+                dst.rgba.ptr[p] = 0
+                dst.rgba.ptr[p + 1] = 0
+                dst.rgba.ptr[p + 2] = 0
+                dst.rgba.ptr[p + 3] = 0
+            } else {
+                let dr = dst.rgba.ptr[p] as f64 / 255.0
+                let dg = dst.rgba.ptr[p + 1] as f64 / 255.0
+                let db = dst.rgba.ptr[p + 2] as f64 / 255.0
+                let inv_oa = 1.0 / out_a
+                dst.rgba.ptr[p] = math.clamp_f64((sr * sa + dr * da * inv_sa) * inv_oa * 255.0 + 0.5, 0.0, 255.0) as u8
+                dst.rgba.ptr[p + 1] = math.clamp_f64((sg * sa + dg * da * inv_sa) * inv_oa * 255.0 + 0.5, 0.0, 255.0) as u8
+                dst.rgba.ptr[p + 2] = math.clamp_f64((sb * sa + db * da * inv_sa) * inv_oa * 255.0 + 0.5, 0.0, 255.0) as u8
+                dst.rgba.ptr[p + 3] = math.clamp_f64(out_a * 255.0 + 0.5, 0.0, 255.0) as u8
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Stroke Expansion (reusable by both CPU rasterizer and V6 tessellator)
+// ===========================================================================
+
+up type Cap: u8 =
+    | Butt = 0
+    | Round = 1
+    | Square = 2
+
+up type Join: u8 =
+    | Miter = 0
+    | Round = 1
+    | Bevel = 2
+
+up type StrokeStyle = {
+    width: f64 = 1.0,
+    cap: Cap = Cap.Butt,
+    join: Join = Join.Miter,
+    miter_limit: f64 = 4.0,
+}
+
+fn push_arc_pts(out: *vec.Vec[geom.Point2], cx: f64, cy: f64, r: f64, a0: f64, a1: f64) {
+    let diff = a1 - a0
+    var steps = (math.ceil(math.abs_f64(diff) * math.max_f64(r, 1.0) / 1.5)) as i64
+    if steps < 4 { steps = 4 }
+    if steps > 32 { steps = 32 }
+    loop k in 1..steps {
+        let ang = a0 + diff * (k as f64 / steps as f64)
+        out.push(geom.pt(cx + math.cos(ang) * r, cy + math.sin(ang) * r))
+    }
+}
+
+fn atan_u(z: f64) -> f64 {
+    let z2 = z * z
+    return z * (0.9998660 + z2 * (-0.3302995 + z2 * (0.1801410 + z2 * (-0.0851330 + z2 * 0.0208351))))
+}
+
+fn atan2_r(y: f64, x: f64) -> f64 {
+    let ax = math.abs_f64(x)
+    let ay = math.abs_f64(y)
+    if ax < 1e-15 && ay < 1e-15 { return 0.0 }
+    if ax >= ay {
+        var a = atan_u(y / x)
+        if x < 0.0 { a = if y >= 0.0 { a + PI } else { a - PI } }
+        return a
+    }
+    return (if y >= 0.0 { PI * 0.5 } else { -PI * 0.5 }) - atan_u(x / y)
+}
+
+fn emit_join(
+    out: *vec.Vec[geom.Point2],
+    p: geom.Point2,
+    n1: geom.Point2,
+    n2: geom.Point2,
+    hw: f64,
+    join: Join,
+    miter_limit: f64,
+) {
+    let p1 = geom.pt(p.x + n1.x * hw, p.y + n1.y * hw)
+    let p2 = geom.pt(p.x + n2.x * hw, p.y + n2.y * hw)
+    let cross = n1.x * n2.y - n1.y * n2.x
+    let dot = n1.x * n2.x + n1.y * n2.y
+    // Outer bend vs inner bend
+    if dot > 0.9999 {
+        out.push(p2)
+        return
+    }
+    out.push(p1)
+    if join == Join.Miter && cross > 0.0 {
+        let denom = 1.0 + dot
+        if denom > 1e-6 {
+            let miter_len = math.sqrt(2.0 / denom)
+            if miter_len <= miter_limit {
+                let bx = n1.x + n2.x
+                let by = n1.y + n2.y
+                let bl = math.sqrt(bx * bx + by * by)
+                if bl > 1e-9 {
+                    out.push(geom.pt(p.x + (bx / bl) * hw * miter_len, p.y + (by / bl) * hw * miter_len))
+                }
+            }
+        }
+    } else if join == Join.Round && cross > 0.0 {
+        var a0 = atan2_r(n1.y, n1.x)
+        var a1 = atan2_r(n2.y, n2.x)
+        if a1 < a0 { a1 += 2.0 * PI }
+        push_arc_pts(out, p.x, p.y, hw, a0, a1)
+    }
+    out.push(p2)
+}
+
+/// Expands stroked `src` under `xf` into closed filled outline contour(s) in `out_path`.
+/// Zero-length paths emit a circle (`Cap.Round`), a `width x width` square (`Cap.Square`), or nothing (`Cap.Butt`).
+up fn stroke_to_path(
+    src: *path.Path,
+    xf: path.Affine,
+    style: StrokeStyle,
+    tol_px: f64,
+    out_path: *path.Path,
+    alloc: mem.Allocator,
+) {
+    out_path.clear()
+    if style.width <= 0.0 || src.empty() { return }
+    let hw = style.width * 0.5
+    let mlim = math.max_f64(style.miter_limit, 1.0)
+
+    var flat = vec.Vec.new[geom.Point2](alloc)
+    var cons = vec.Vec.new[path.Contour](alloc)
+    var left_pts = vec.Vec.new[geom.Point2](alloc)
+    var right_pts = vec.Vec.new[geom.Point2](alloc)
+    defer flat.free()
+    defer cons.free()
+    defer left_pts.free()
+    defer right_pts.free()
+
+    src.flatten(xf, tol_px, &flat, &cons)
+
+    loop ci in 0..cons.len {
+        let c = cons.ptr[ci]
+        if c.count <= 0 { continue }
+        if c.count == 1 {
+            let p0 = flat.ptr[c.start]
+            if style.cap == Cap.Round {
+                _ = out_path.circle(p0.x, p0.y, hw)
+            } else if style.cap == Cap.Square {
+                _ = out_path.rect(p0.x - hw, p0.y - hw, style.width, style.width)
+            }
+            continue
+        }
+
+        left_pts.len = 0
+        right_pts.len = 0
+
+        if c.closed {
+            // Closed contour: emit outer offset loop + reversed inner offset loop
+            loop k in 0..c.count {
+                let prev = flat.ptr[c.start + ((k + c.count - 1) % c.count)]
+                let curr = flat.ptr[c.start + k]
+                let next = flat.ptr[c.start + ((k + 1) % c.count)]
+                let d1x = curr.x - prev.x
+                let d1y = curr.y - prev.y
+                let l1 = math.sqrt(d1x * d1x + d1y * d1y)
+                let d2x = next.x - curr.x
+                let d2y = next.y - curr.y
+                let l2 = math.sqrt(d2x * d2x + d2y * d2y)
+                if l1 <= 1e-12 || l2 <= 1e-12 { continue }
+                let n1 = geom.pt(-d1y / l1, d1x / l1)
+                let n2 = geom.pt(-d2y / l2, d2x / l2)
+                emit_join(&left_pts, curr, n1, n2, hw, style.join, mlim)
+                emit_join(&right_pts, curr, geom.pt(-n1.x, -n1.y), geom.pt(-n2.x, -n2.y), hw, style.join, mlim)
+            }
+            if left_pts.len >= 3 { _ = out_path.polygon(left_pts.ptr[0..left_pts.len]) }
+            if right_pts.len >= 3 {
+                // Reverse inner loop for opposing winding
+                _ = out_path.move_to(right_pts.ptr[right_pts.len - 1].x, right_pts.ptr[right_pts.len - 1].y)
+                var ri = right_pts.len - 2
+                loop ri >= 0 {
+                    _ = out_path.line_to(right_pts.ptr[ri].x, right_pts.ptr[ri].y)
+                    ri -= 1
+                }
+                out_path.close()
+            }
+        } else {
+            // Open contour: forward left side -> end cap -> reverse right side -> start cap
+            let p_first = flat.ptr[c.start]
+            let p_second = flat.ptr[c.start + 1]
+            let sdx = p_second.x - p_first.x
+            let sdy = p_second.y - p_first.y
+            let sl = math.sqrt(sdx * sdx + sdy * sdy)
+            if sl <= 1e-12 { continue }
+            let sn = geom.pt(-sdy / sl, sdx / sl)
+            let stx = sdx / sl
+            let sty = sdy / sl
+
+            // Start edge
+            if style.cap == Cap.Square {
+                left_pts.push(geom.pt(p_first.x - stx * hw + sn.x * hw, p_first.y - sty * hw + sn.y * hw))
+                right_pts.push(geom.pt(p_first.x - stx * hw - sn.x * hw, p_first.y - sty * hw - sn.y * hw))
+            } else {
+                left_pts.push(geom.pt(p_first.x + sn.x * hw, p_first.y + sn.y * hw))
+                right_pts.push(geom.pt(p_first.x - sn.x * hw, p_first.y - sn.y * hw))
+            }
+
+            // Interior vertices
+            loop k in 1..(c.count - 1) {
+                let prev = flat.ptr[c.start + k - 1]
+                let curr = flat.ptr[c.start + k]
+                let next = flat.ptr[c.start + k + 1]
+                let d1x = curr.x - prev.x
+                let d1y = curr.y - prev.y
+                let l1 = math.sqrt(d1x * d1x + d1y * d1y)
+                let d2x = next.x - curr.x
+                let d2y = next.y - curr.y
+                let l2 = math.sqrt(d2x * d2x + d2y * d2y)
+                if l1 <= 1e-12 || l2 <= 1e-12 { continue }
+                let n1 = geom.pt(-d1y / l1, d1x / l1)
+                let n2 = geom.pt(-d2y / l2, d2x / l2)
+                emit_join(&left_pts, curr, n1, n2, hw, style.join, mlim)
+                emit_join(&right_pts, curr, geom.pt(-n1.x, -n1.y), geom.pt(-n2.x, -n2.y), hw, style.join, mlim)
+            }
+
+            // End edge
+            let p_prev = flat.ptr[c.start + c.count - 2]
+            let p_last = flat.ptr[c.start + c.count - 1]
+            let edx = p_last.x - p_prev.x
+            let edy = p_last.y - p_prev.y
+            let el = math.sqrt(edx * edx + edy * edy)
+            if el <= 1e-12 { continue }
+            let en = geom.pt(-edy / el, edx / el)
+            let etx = edx / el
+            let ety = edy / el
+
+            if style.cap == Cap.Square {
+                left_pts.push(geom.pt(p_last.x + etx * hw + en.x * hw, p_last.y + ety * hw + en.y * hw))
+                right_pts.push(geom.pt(p_last.x + etx * hw - en.x * hw, p_last.y + ety * hw - en.y * hw))
+            } else {
+                left_pts.push(geom.pt(p_last.x + en.x * hw, p_last.y + en.y * hw))
+                if style.cap == Cap.Round {
+                    let a0 = atan2_r(en.y, en.x)
+                    push_arc_pts(&left_pts, p_last.x, p_last.y, hw, a0, a0 - PI)
+                }
+                right_pts.push(geom.pt(p_last.x - en.x * hw, p_last.y - en.y * hw))
+            }
+
+            // Emit combined closed polygon
+            _ = out_path.move_to(left_pts.ptr[0].x, left_pts.ptr[0].y)
+            loop i in 1..left_pts.len { _ = out_path.line_to(left_pts.ptr[i].x, left_pts.ptr[i].y) }
+            var ri = right_pts.len - 1
+            loop ri >= 0 {
+                _ = out_path.line_to(right_pts.ptr[ri].x, right_pts.ptr[ri].y)
+                ri -= 1
+            }
+            if style.cap == Cap.Round {
+                var cap_pts = vec.Vec.new[geom.Point2](alloc)
+                defer cap_pts.free()
+                let a0 = atan2_r(-sn.y, -sn.x)
+                push_arc_pts(&cap_pts, p_first.x, p_first.y, hw, a0, a0 - PI)
+                loop i in 0..cap_pts.len { _ = out_path.line_to(cap_pts.ptr[i].x, cap_pts.ptr[i].y) }
+            }
+            out_path.close()
+        }
+    }
+}
+
+// ===========================================================================
+// Analytical Exact-Area Scanline Coverage Rasterizer
+// ===========================================================================
+
+type Edge = {
+    ax: f64, ay: f64,
+    bx: f64, by: f64,
+    dx_dy: f64,
+    dir: f64,
+}
+
+/// Reusable rasterizer scratch (zero allocations across repeated calls at stable complexity).
+up type Rasterizer = {
+    flat: vec.Vec[geom.Point2],
+    cons: vec.Vec[path.Contour],
+    edges: vec.Vec[Edge],
+    cover: vec.Vec[f64],
+    area: vec.Vec[f64],
+    stroke_buf: path.Path,
+    alloc: mem.Allocator,
+}
+
+up fn Rasterizer.new(alloc: mem.Allocator) -> Rasterizer {
+    return Rasterizer {
+        flat: vec.Vec.new[geom.Point2](alloc),
+        cons: vec.Vec.new[path.Contour](alloc),
+        edges: vec.Vec.new[Edge](alloc),
+        cover: vec.Vec.new[f64](alloc),
+        area: vec.Vec.new[f64](alloc),
+        stroke_buf: path.Path.new(alloc),
+        alloc: alloc,
+    }
+}
+
+up fn Rasterizer.free(r: *Rasterizer) {
+    r.flat.free()
+    r.cons.free()
+    r.edges.free()
+    r.cover.free()
+    r.area.free()
+    r.stroke_buf.free()
+}
+
+fn Rasterizer.fill_mask_clipped(
+    r: *Rasterizer,
+    p: *path.Path,
+    xf: path.Affine,
+    rule: path.FillRule,
+    clip_in: ClipRect,
+    dst: *Mask,
+) {
+    let cl = if clip_in.left > 0 { clip_in.left } else { 0 as i32 }
+    let ct = if clip_in.top > 0 { clip_in.top } else { 0 as i32 }
+    let cr = if clip_in.right < dst.width { clip_in.right } else { dst.width }
+    let cb = if clip_in.bottom < dst.height { clip_in.bottom } else { dst.height }
+    if cl >= cr || ct >= cb { return }
+
+    p.flatten(xf, 0.2, &r.flat, &r.cons)
+    r.edges.len = 0
+
+    var min_y = cb as f64
+    var max_y = ct as f64
+
+    loop ci in 0..r.cons.len {
+        let c = r.cons.ptr[ci]
+        if c.count < 2 { continue }
+        loop k in 0..c.count {
+            let p0 = r.flat.ptr[c.start + k]
+            let p1 = r.flat.ptr[c.start + ((k + 1) % c.count)]
+            if math.abs_f64(p1.y - p0.y) <= 1e-12 { continue }
+            var e = Edge { ax: p0.x, ay: p0.y, bx: p1.x, by: p1.y, dx_dy: (p1.x - p0.x) / (p1.y - p0.y), dir: 1.0 }
+            if p0.y > p1.y {
+                e = Edge { ax: p1.x, ay: p1.y, bx: p0.x, by: p0.y, dx_dy: (p0.x - p1.x) / (p0.y - p1.y), dir: -1.0 }
+            }
+            if e.by <= ct as f64 || e.ay >= cb as f64 { continue }
+            if e.ay < min_y { min_y = e.ay }
+            if e.by > max_y { max_y = e.by }
+            r.edges.push(e)
+        }
+    }
+    if r.edges.len == 0 { return }
+
+    var y_start = math.floor(min_y) as i32
+    var y_end = math.ceil(max_y) as i32
+    if y_start < ct { y_start = ct }
+    if y_end > cb { y_end = cb }
+
+    let cw = (cr - cl) as i64
+    r.cover.len = 0
+    r.area.len = 0
+    r.cover.reserve(cw + 2)
+    r.area.reserve(cw + 2)
+    loop _ in 0..(cw + 2) {
+        r.cover.push(0.0)
+        r.area.push(0.0)
+    }
+
+    loop row in (y_start as i64)..(y_end as i64) {
+        let ry0 = row as f64
+        let ry1 = ry0 + 1.0
+        loop i in 0..(cw + 2) {
+            r.cover.ptr[i] = 0.0
+            r.area.ptr[i] = 0.0
+        }
+
+        loop ei in 0..r.edges.len {
+            let e = r.edges.ptr[ei]
+            if e.by <= ry0 || e.ay >= ry1 { continue }
+            let sy0 = if e.ay > ry0 { e.ay } else { ry0 }
+            let sy1 = if e.by < ry1 { e.by } else { ry1 }
+            let dy_span = sy1 - sy0
+            if dy_span <= 1e-12 { continue }
+
+            let sx0 = e.ax + (sy0 - e.ay) * e.dx_dy
+            let sx1 = e.ax + (sy1 - e.ay) * e.dx_dy
+            let px0 = if sx0 <= sx1 { sx0 } else { sx1 }
+            let px1 = if sx0 <= sx1 { sx1 } else { sx0 }
+            let dy = e.dir * dy_span
+
+            let c0 = math.floor(px0) as i64
+            let c1 = math.floor(px1) as i64
+            if c0 == c1 {
+                if c0 < cl as i64 {
+                    r.cover.ptr[0] += dy
+                } else if c0 < cr as i64 {
+                    let idx = c0 - cl as i64
+                    let mid = 0.5 * (px0 + px1) - c0 as f64
+                    r.area.ptr[idx] += dy * (1.0 - mid)
+                    r.cover.ptr[idx + 1] += dy
+                }
+            } else {
+                let inv_dx = 1.0 / (px1 - px0)
+                var col = c0
+                // Clip columns strictly left of cl in one jump
+                if col < cl as i64 {
+                    let rx = if px1 < cl as f64 { px1 } else { cl as f64 }
+                    r.cover.ptr[0] += dy * ((rx - px0) * inv_dx)
+                    col = cl as i64
+                }
+                let col_end = if c1 < cr as i64 { c1 } else { cr as i64 - 1 }
+                loop col <= col_end {
+                    let lx0 = if px0 > col as f64 { px0 } else { col as f64 }
+                    let lx1 = if px1 < (col + 1) as f64 { px1 } else { (col + 1) as f64 }
+                    if lx1 > lx0 {
+                        let sub_dy = dy * ((lx1 - lx0) * inv_dx)
+                        let idx = col - cl as i64
+                        let mid = 0.5 * (lx0 + lx1) - col as f64
+                        r.area.ptr[idx] += sub_dy * (1.0 - mid)
+                        r.cover.ptr[idx + 1] += sub_dy
+                    }
+                    col += 1
+                }
+            }
+        }
+
+        let dst_row = row * dst.stride as i64 + cl as i64
+        var acc = 0.0
+        loop col in 0..cw {
+            acc += r.cover.ptr[col]
+            let w = acc + r.area.ptr[col]
+            var cov = 0.0
+            if rule == path.FillRule.NonZero {
+                cov = math.clamp_f64(math.abs_f64(w), 0.0, 1.0)
+            } else {
+                let aw = math.abs_f64(w)
+                let m = aw - 2.0 * math.floor(aw * 0.5)
+                cov = if m <= 1.0 { m } else { 2.0 - m }
+                cov = math.clamp_f64(cov, 0.0, 1.0)
+            }
+            let q = (cov * 255.0 + 0.5) as u8
+            if q > 0 {
+                // Combine coverage over any existing mask coverage via union (1 - (1-a)(1-b))
+                let prev = dst.pixels.ptr[dst_row + col]
+                if prev == 0 {
+                    dst.pixels.ptr[dst_row + col] = q
+                } else {
+                    let combined = prev as i64 + q as i64 - (prev as i64 * q as i64 + 127) / 255
+                    dst.pixels.ptr[dst_row + col] = (if combined > 255 { 255 } else { combined }) as u8
+                }
+            }
+        }
+    }
+}
+
+/// Rasterizes filled `p` under `xf` into `dst` mask within `clip`.
+up fn Rasterizer.fill_mask(
+    r: *Rasterizer,
+    p: *path.Path,
+    xf: path.Affine,
+    rule: path.FillRule,
+    clip: ClipRect,
+    dst: *Mask,
+) {
+    r.fill_mask_clipped(p, xf, rule, clip, dst)
+}
+
+/// Rasterizes stroked `p` under `xf` into `dst` mask within `clip`.
+up fn Rasterizer.stroke_mask(
+    r: *Rasterizer,
+    p: *path.Path,
+    xf: path.Affine,
+    style: StrokeStyle,
+    clip: ClipRect,
+    dst: *Mask,
+) {
+    stroke_to_path(p, xf, style, 0.2, &r.stroke_buf, r.alloc)
+    r.fill_mask_clipped(&r.stroke_buf, path.Affine.identity(), path.FillRule.NonZero, clip, dst)
+}
+
+/// Convenience: rasterizes filled `p` into a temporary mask and composites tinted `col` onto `dst`.
+up fn Rasterizer.fill_rgba(
+    r: *Rasterizer,
+    p: *path.Path,
+    xf: path.Affine,
+    rule: path.FillRule,
+    clip: ClipRect,
+    col: Rgba,
+    dst: *Surface,
+) {
+    var m = Mask.new(r.alloc)
+    defer m.free()
+    if !m.resize(dst.width, dst.height, dst.width) { return }
+    r.fill_mask_clipped(p, xf, rule, clip, &m)
+    composite_mask(dst, &m, 0, 0, col)
+}
+
+/// Convenience: rasterizes stroked `p` and composites tinted `col` onto `dst`.
+up fn Rasterizer.stroke_rgba(
+    r: *Rasterizer,
+    p: *path.Path,
+    xf: path.Affine,
+    style: StrokeStyle,
+    clip: ClipRect,
+    col: Rgba,
+    dst: *Surface,
+) {
+    var m = Mask.new(r.alloc)
+    defer m.free()
+    if !m.resize(dst.width, dst.height, dst.width) { return }
+    r.stroke_mask(p, xf, style, clip, &m)
+    composite_mask(dst, &m, 0, 0, col)
+}

@@ -1,0 +1,805 @@
+// examples/self_typed_compiler.str — Self-Hosting Milestone XXI:
+// Unified Stage-2 Typed Struct & Tagged-Union PE32+ Compiler written 100% in Strata!
+//   - Parses `type Name = { field: i64, ... }` structs and `type Name = | Var(i64, ...)` tagged unions
+//   - Runs static type checking (rejects unknown struct fields & mismatched variant arity)
+//   - Compiles struct field access, tagged-union construction, and `match` destructuring
+//     into native Win64 x86_64 machine code + standalone PE32+ `.exe`
+//   - Executes the compiled `.exe` live via `std.proc.run` and verifies exit code 68!
+
+use std.bin
+use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.map
+use std.mem
+use std.path
+use std.proc
+use std.str as sutil
+use std.vec
+
+// ---------------------------------------------------------------------------
+// 1. Lexer
+// ---------------------------------------------------------------------------
+
+type Tok =
+    | Num(i64)
+    | Ident(str)
+    | KwType
+    | KwFn
+    | KwVar
+    | KwMatch
+    | KwReturn
+    | Arrow
+    | FatArrow
+    | Pipe
+    | Plus
+    | Star
+    | Eq
+    | Colon
+    | Comma
+    | Dot
+    | LParen
+    | RParen
+    | LBrace
+    | RBrace
+    | Eof
+
+fn is_digit(c: u8) -> bool { return c >= '0' && c <= '9' }
+fn is_alpha(c: u8) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+fn lex(src: str) -> vec.Vec[Tok] {
+    var out = vec.Vec.new[Tok](&mem.heap)
+    var i: i64 = 0
+    loop i < src.len {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if is_digit(c) {
+            var v: i64 = 0
+            loop i < src.len && is_digit(src[i]) {
+                v = v * 10 + ((src[i] - '0') as i64)
+                i += 1
+            }
+            out.push(Tok.Num(v))
+            continue
+        }
+        if is_alpha(c) {
+            let start = i
+            loop i < src.len && (is_alpha(src[i]) || is_digit(src[i])) {
+                i += 1
+            }
+            let w = src[start..i]
+            if sutil.eq(w, "type") {
+                out.push(Tok.KwType)
+            } else if sutil.eq(w, "fn") {
+                out.push(Tok.KwFn)
+            } else if sutil.eq(w, "var") {
+                out.push(Tok.KwVar)
+            } else if sutil.eq(w, "match") {
+                out.push(Tok.KwMatch)
+            } else if sutil.eq(w, "return") {
+                out.push(Tok.KwReturn)
+            } else {
+                out.push(Tok.Ident(w))
+            }
+            continue
+        }
+        if c == '-' && i + 1 < src.len && src[i + 1] == '>' {
+            out.push(Tok.Arrow)
+            i += 2
+            continue
+        }
+        if c == '=' && i + 1 < src.len && src[i + 1] == '>' {
+            out.push(Tok.FatArrow)
+            i += 2
+            continue
+        }
+        match c {
+            '|' => out.push(Tok.Pipe)
+            '+' => out.push(Tok.Plus)
+            '*' => out.push(Tok.Star)
+            '=' => out.push(Tok.Eq)
+            ':' => out.push(Tok.Colon)
+            ',' => out.push(Tok.Comma)
+            '.' => out.push(Tok.Dot)
+            '(' => out.push(Tok.LParen)
+            ')' => out.push(Tok.RParen)
+            '{' => out.push(Tok.LBrace)
+            '}' => out.push(Tok.RBrace)
+            _ => {}
+        }
+        i += 1
+    }
+    out.push(Tok.Eof)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Type Table & Typed Codegen (Structs: 16B, Tagged Unions: 24B [tag, p0, p1])
+// ---------------------------------------------------------------------------
+
+type FieldInfo = {
+    struct_name: str,
+    field_name: str,
+    offset: i64,
+}
+
+type VariantInfo = {
+    union_name: str,
+    var_name: str,
+    tag: i64,
+    arity: i64,
+}
+
+type VarInfo = {
+    disp: i64,
+    ty_name: str,
+    is_ptr: bool,
+}
+
+type Compiler = {
+    toks: []Tok,
+    pos: i64,
+    code: bin.Writer,
+    fields: vec.Vec[FieldInfo],
+    variants: vec.Vec[VariantInfo],
+    fns: map.StrMap[i64],
+    vars: map.StrMap[VarInfo],
+    next_slot: i64,
+    had_error: bool,
+}
+
+fn is_lparen(t: Tok) -> bool { return match t { Tok.LParen => true, _ => false } }
+fn is_rparen(t: Tok) -> bool { return match t { Tok.RParen => true, _ => false } }
+fn is_lbrace(t: Tok) -> bool { return match t { Tok.LBrace => true, _ => false } }
+fn is_rbrace(t: Tok) -> bool { return match t { Tok.RBrace => true, _ => false } }
+fn is_comma(t: Tok) -> bool { return match t { Tok.Comma => true, _ => false } }
+fn is_dot(t: Tok) -> bool { return match t { Tok.Dot => true, _ => false } }
+fn is_pipe(t: Tok) -> bool { return match t { Tok.Pipe => true, _ => false } }
+fn is_colon(t: Tok) -> bool { return match t { Tok.Colon => true, _ => false } }
+fn is_arrow(t: Tok) -> bool { return match t { Tok.Arrow => true, _ => false } }
+fn is_fat_arrow(t: Tok) -> bool { return match t { Tok.FatArrow => true, _ => false } }
+
+fn lookup_field(c: *Compiler, sname: str, fname: str) -> ?i64 {
+    var i: i64 = 0
+    loop i < c.fields.len {
+        let f = c.fields.ptr[i]
+        if sutil.eq(f.struct_name, sname) && sutil.eq(f.field_name, fname) {
+            return f.offset
+        }
+        i += 1
+    }
+    return null
+}
+
+fn lookup_variant(c: *Compiler, vname: str) -> (i64, i64) {
+    var i: i64 = 0
+    loop i < c.variants.len {
+        let v = c.variants.ptr[i]
+        if sutil.eq(v.var_name, vname) {
+            return (v.tag, v.arity)
+        }
+        i += 1
+    }
+    return (-1, -1)
+}
+
+fn emit_load_rbp(c: *Compiler, disp: i64) {
+    // mov rax, [rbp + disp32]
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x8b)
+    c.code.write_u8(0x85)
+    c.code.write_u32_le((disp as i32) as u32)
+}
+
+fn emit_store_rbp(c: *Compiler, disp: i64) {
+    // mov [rbp + disp32], rax
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x89)
+    c.code.write_u8(0x85)
+    c.code.write_u32_le((disp as i32) as u32)
+}
+
+fn emit_lea_rbp(c: *Compiler, disp: i64) {
+    // lea rax, [rbp + disp32]
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x8d)
+    c.code.write_u8(0x85)
+    c.code.write_u32_le((disp as i32) as u32)
+}
+
+fn emit_epilogue(c: *Compiler) {
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x89)
+    c.code.write_u8(0xec)
+    c.code.write_u8(0x5d)
+    c.code.write_u8(0xc3)
+}
+
+fn patch_i32_le(c: *Compiler, off: i64, val: i64) {
+    let p = c.code.buf.ptr
+    p[off + 0] = (val & 0xff) as u8
+    p[off + 1] = ((val >> 8) & 0xff) as u8
+    p[off + 2] = ((val >> 16) & 0xff) as u8
+    p[off + 3] = ((val >> 24) & 0xff) as u8
+}
+
+fn bin_prec(t: Tok) -> i64 {
+    return match t {
+        Tok.Plus => 1
+        Tok.Star => 2
+        _ => 0
+    }
+}
+
+fn compile_expr(c: *Compiler, min_prec: i64) {
+    match c.toks[c.pos] {
+        Tok.Num(v) => {
+            c.pos += 1
+            c.code.write_u8(0x48)
+            c.code.write_u8(0xb8)
+            c.code.write_u64_le(v as u64)
+        }
+        Tok.Ident(name) => {
+            c.pos += 1
+            if is_dot(c.toks[c.pos]) {
+                // Struct field read `p.x`
+                c.pos += 1
+                let fname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 1
+                let vi_found = c.vars.get(name)
+                let vi = if vi_found != null { vi_found } else { { }
+                    c.had_error = true
+                    VarInfo { disp: -8, ty_name: "", is_ptr: false }
+                }
+                let foff = lookup_field(c, vi.ty_name, fname)
+                if foff == null {
+                    c.had_error = true
+                } else {
+                    emit_load_rbp(c, vi.disp + foff)
+                }
+            } else if is_lparen(c.toks[c.pos]) {
+                // Function call `area(c)` (passes pointer to aggregate variable in RCX)
+                c.pos += 1
+                let arg_name = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 1
+                if is_rparen(c.toks[c.pos]) { c.pos += 1 }
+                let vi_found = c.vars.get(arg_name)
+                let vi = if vi_found != null { vi_found } else { { }
+                    c.had_error = true
+                    VarInfo { disp: -8, ty_name: "", is_ptr: false }
+                }
+                emit_lea_rbp(c, vi.disp)
+                // mov rcx, rax
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xc1)
+                let target_found = c.fns.get(name)
+                let target = if target_found != null { target_found } else { 0 }
+                // sub rsp, 32 ; call rel32 ; add rsp, 32
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x83)
+                c.code.write_u8(0xec)
+                c.code.write_u8(32)
+                c.code.write_u8(0xe8)
+                let patch = c.code.len()
+                c.code.write_u32_le(0)
+                patch_i32_le(c, patch, target - (patch + 4))
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x83)
+                c.code.write_u8(0xc4)
+                c.code.write_u8(32)
+            } else {
+                let vi_found = c.vars.get(name)
+                let vi = if vi_found != null { vi_found } else { { }
+                    c.had_error = true
+                    VarInfo { disp: -8, ty_name: "", is_ptr: false }
+                }
+                emit_load_rbp(c, vi.disp)
+            }
+        }
+        _ => {}
+    }
+
+    loop {
+        let op = c.toks[c.pos]
+        let prec = bin_prec(op)
+        if prec < min_prec {
+            break
+        }
+        c.pos += 1
+        c.code.write_u8(0x50)
+        compile_expr(c, prec + 1)
+        c.code.write_u8(0x48)
+        c.code.write_u8(0x89)
+        c.code.write_u8(0xc1)
+        c.code.write_u8(0x58)
+        match op {
+            Tok.Plus => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x01)
+                c.code.write_u8(0xc8)
+            }
+            Tok.Star => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0xaf)
+                c.code.write_u8(0xc1)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compile_stmts(c: *Compiler) {
+    loop {
+        if is_rbrace(c.toks[c.pos]) {
+            c.pos += 1
+            break
+        }
+        match c.toks[c.pos] {
+            Tok.Eof => { break }
+            Tok.KwVar => {
+                c.pos += 1
+                let vname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 2 // skip name and '='
+                let tname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 1
+                if is_lbrace(c.toks[c.pos]) {
+                    // Struct literal: `Point { x: 4, y: 5 }` (16-byte stack slot)
+                    c.pos += 1
+                    c.next_slot -= 16
+                    let base_disp = c.next_slot
+                    c.vars.insert(vname, VarInfo { disp: base_disp, ty_name: tname, is_ptr: false })
+                    loop !is_rbrace(c.toks[c.pos]) {
+                        let fname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                        c.pos += 2 // skip fname and ':'
+                        compile_expr(c, 1)
+                        let foff = lookup_field(c, tname, fname)
+                        if foff == null {
+                            c.had_error = true
+                        } else {
+                            emit_store_rbp(c, base_disp + foff)
+                        }
+                        if is_comma(c.toks[c.pos]) { c.pos += 1 }
+                    }
+                    c.pos += 1 // '}'
+                } else if is_dot(c.toks[c.pos]) {
+                    // Tagged union literal: `Shape.Circle(p.x)` or `Shape.Rect(p.x, p.y)` (24-byte slot)
+                    c.pos += 1
+                    let var_name = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                    c.pos += 1
+                    let (tag, arity) = lookup_variant(c, var_name)
+                    if tag < 0 {
+                        c.had_error = true
+                    }
+                    c.next_slot -= 24
+                    let base_disp = c.next_slot
+                    c.vars.insert(vname, VarInfo { disp: base_disp, ty_name: tname, is_ptr: false })
+                    // Store tag at base_disp + 0
+                    c.code.write_u8(0x48)
+                    c.code.write_u8(0xb8)
+                    c.code.write_u64_le(tag as u64)
+                    emit_store_rbp(c, base_disp)
+                    var got_args: i64 = 0
+                    if is_lparen(c.toks[c.pos]) {
+                        c.pos += 1
+                        if !is_rparen(c.toks[c.pos]) {
+                            loop {
+                                compile_expr(c, 1)
+                                emit_store_rbp(c, base_disp + 8 + got_args * 8)
+                                got_args += 1
+                                if is_comma(c.toks[c.pos]) { c.pos += 1 } else { break }
+                            }
+                        }
+                        if is_rparen(c.toks[c.pos]) { c.pos += 1 }
+                    }
+                    if got_args != arity {
+                        c.had_error = true
+                    }
+                }
+            }
+            Tok.KwMatch => {
+                c.pos += 1
+                let scrut = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 1
+                if is_lbrace(c.toks[c.pos]) { c.pos += 1 }
+                let svi_found = c.vars.get(scrut)
+                let svi = if svi_found != null { svi_found } else { { }
+                    c.had_error = true
+                    VarInfo { disp: -8, ty_name: "", is_ptr: true }
+                }
+                loop !is_rbrace(c.toks[c.pos]) {
+                    let var_name = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                    c.pos += 1
+                    let (tag, arity) = lookup_variant(c, var_name)
+                    if tag < 0 { c.had_error = true }
+                    // Load pointer to union from [rbp + svi.disp] into RAX, then load tag [rax + 0]
+                    emit_load_rbp(c, svi.disp)
+                    // mov rcx, [rax]
+                    c.code.write_u8(0x48)
+                    c.code.write_u8(0x8b)
+                    c.code.write_u8(0x08)
+                    // cmp rcx, tag (imm8)
+                    c.code.write_u8(0x48)
+                    c.code.write_u8(0x83)
+                    c.code.write_u8(0xf9)
+                    c.code.write_u8((tag & 0xff) as u8)
+                    // jne skip_arm (rel32)
+                    c.code.write_u8(0x0f)
+                    c.code.write_u8(0x85)
+                    let skip_patch = c.code.len()
+                    c.code.write_u32_le(0)
+
+                    // Bind payload variables into local slots
+                    var bidx: i64 = 0
+                    if is_lparen(c.toks[c.pos]) {
+                        c.pos += 1
+                        if !is_rparen(c.toks[c.pos]) {
+                            loop {
+                                let bname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                                c.pos += 1
+                                c.next_slot -= 8
+                                let bdisp = c.next_slot
+                                c.vars.insert(bname, VarInfo { disp: bdisp, ty_name: "i64", is_ptr: false })
+                                // Load payload[bidx]: mov rdx, [rbp + svi.disp] ; mov rax, [rdx + 8 + bidx*8] ; store [rbp + bdisp]
+                                emit_load_rbp(c, svi.disp)
+                                c.code.write_u8(0x48)
+                                c.code.write_u8(0x8b)
+                                c.code.write_u8(0x40)
+                                c.code.write_u8(((8 + bidx * 8) & 0xff) as u8)
+                                emit_store_rbp(c, bdisp)
+                                bidx += 1
+                                if is_comma(c.toks[c.pos]) { c.pos += 1 } else { break }
+                            }
+                        }
+                        if is_rparen(c.toks[c.pos]) { c.pos += 1 }
+                    }
+                    if bidx != arity { c.had_error = true }
+                    if is_fat_arrow(c.toks[c.pos]) { c.pos += 1 }
+                    if is_lbrace(c.toks[c.pos]) { c.pos += 1 }
+                    compile_stmts(c)
+                    let after = c.code.len()
+                    patch_i32_le(c, skip_patch, after - (skip_patch + 4))
+                }
+                c.pos += 1 // '}'
+            }
+            Tok.KwReturn => {
+                c.pos += 1
+                compile_expr(c, 1)
+                emit_epilogue(c)
+            }
+            _ => { c.pos += 1 }
+        }
+    }
+}
+
+fn compile_program(src: str) -> (vec.Vec[u8], i64, bool) {
+    var toks = lex(src)
+    defer toks.free()
+
+    var c = Compiler {
+        toks: toks.slice(),
+        pos: 0,
+        code: bin.Writer.new(&mem.heap, 512),
+        fields: vec.Vec.new[FieldInfo](&mem.heap),
+        variants: vec.Vec.new[VariantInfo](&mem.heap),
+        fns: map.StrMap.new[i64](&mem.heap, 8),
+        vars: map.StrMap.new[VarInfo](&mem.heap, 16),
+        next_slot: 0,
+        had_error: false,
+    }
+    defer c.fields.free()
+    defer c.variants.free()
+    defer c.fns.free()
+    defer c.vars.free()
+
+    loop {
+        match c.toks[c.pos] {
+            Tok.Eof => { break }
+            Tok.KwType => {
+                c.pos += 1
+                let tname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 2 // skip name and '='
+                if is_lbrace(c.toks[c.pos]) {
+                    c.pos += 1
+                    var off: i64 = 0
+                    loop !is_rbrace(c.toks[c.pos]) {
+                        let fname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                        c.pos += 1
+                        if is_colon(c.toks[c.pos]) { c.pos += 2 }
+                        c.fields.push(FieldInfo { struct_name: tname, field_name: fname, offset: off })
+                        off += 8
+                        if is_comma(c.toks[c.pos]) { c.pos += 1 }
+                    }
+                    c.pos += 1
+                } else {
+                    var tag: i64 = 0
+                    loop is_pipe(c.toks[c.pos]) {
+                        c.pos += 1
+                        let vname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                        c.pos += 1
+                        var arity: i64 = 0
+                        if is_lparen(c.toks[c.pos]) {
+                            c.pos += 1
+                            if !is_rparen(c.toks[c.pos]) {
+                                loop {
+                                    c.pos += 1 // type name
+                                    arity += 1
+                                    if is_comma(c.toks[c.pos]) { c.pos += 1 } else { break }
+                                }
+                            }
+                            if is_rparen(c.toks[c.pos]) { c.pos += 1 }
+                        }
+                        c.variants.push(VariantInfo {
+                            union_name: tname,
+                            var_name: vname,
+                            tag: tag,
+                            arity: arity,
+                        })
+                        tag += 1
+                    }
+                }
+            }
+            Tok.KwFn => {
+                c.pos += 1
+                let fn_name = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 1
+                let fn_off = c.code.len()
+                c.fns.insert(fn_name, fn_off)
+
+                // Prologue: push rbp ; mov rbp, rsp ; sub rsp, 128
+                c.code.write_u8(0x55)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xe5)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x81)
+                c.code.write_u8(0xec)
+                c.code.write_u32_le(128)
+
+                c.vars.free()
+                c.vars = map.StrMap.new[VarInfo](&mem.heap, 16)
+                c.next_slot = 0
+
+                if is_lparen(c.toks[c.pos]) { c.pos += 1 }
+                if !is_rparen(c.toks[c.pos]) {
+                    let pname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                    c.pos += 1
+                    var pty = "i64"
+                    if is_colon(c.toks[c.pos]) {
+                        c.pos += 1
+                        pty = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "i64" }
+                        c.pos += 1
+                    }
+                    c.next_slot -= 8
+                    let pdisp = c.next_slot
+                    c.vars.insert(pname, VarInfo { disp: pdisp, ty_name: pty, is_ptr: true })
+                    // mov [rbp + pdisp], rcx
+                    c.code.write_u8(0x48)
+                    c.code.write_u8(0x89)
+                    c.code.write_u8(0x8d)
+                    c.code.write_u32_le((pdisp as i32) as u32)
+                }
+                if is_rparen(c.toks[c.pos]) { c.pos += 1 }
+                if is_arrow(c.toks[c.pos]) { c.pos += 2 }
+                if is_lbrace(c.toks[c.pos]) { c.pos += 1 }
+
+                compile_stmts(&c)
+                emit_epilogue(&c)
+            }
+            _ => { c.pos += 1 }
+        }
+    }
+
+    let main_off_found = c.fns.get("main")
+    let main_off = if main_off_found != null { main_off_found } else { 0 }
+    return (c.code.buf, main_off, c.had_error)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Minimal PE32+ Linker (imports kernel32.dll!ExitProcess)
+// ---------------------------------------------------------------------------
+
+fn build_pe64(user_code: []u8, main_off: i64) -> vec.Vec[u8] {
+    var w = bin.Writer.new(&mem.heap, 2048)
+
+    // Entry stub: sub rsp, 40 ; call main ; mov ecx, eax ; call [rip + iat]
+    var text = bin.Writer.new(&mem.heap, 512)
+    defer text.free()
+    text.write_u8(0x48)
+    text.write_u8(0x83)
+    text.write_u8(0xec)
+    text.write_u8(40)
+    // call main (stub is 18 bytes total including trailing int3, user_code starts at offset 18)
+    let stub_len: i64 = 18
+    text.write_u8(0xe8)
+    let call_main_rel = (stub_len + main_off) - 9
+    text.write_u32_le((call_main_rel as i32) as u32)
+    // mov ecx, eax
+    text.write_u8(0x89)
+    text.write_u8(0xc1)
+    // call qword ptr [rip + rel32] -> IAT at RVA 0x2038 (next RIP = 0x1011)
+    text.write_u8(0xff)
+    text.write_u8(0x15)
+    text.write_u32_le((0x2038 - 0x1011) as u32)
+    text.write_u8(0xcc)
+    text.write_bytes(user_code)
+
+    // DOS header (64B) + PE sig (4B) + COFF (20B) + Opt64 (240B) + 2 Sections (80B) = 408B -> pad to 512B
+    w.write_u16_le(0x5A4D)
+    var p: i64 = 2
+    loop p < 60 { w.write_u8(0) p += 1 }
+    w.write_u32_le(64)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x0022)
+
+    // Optional Header PE32+
+    w.write_u16_le(0x020B)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x0000000140000000)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u16_le(3)
+    w.write_u16_le(0x8160)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+    // Data directories (16 x 8B = 128B): #1 Import = (0x2000, 40), #12 IAT = (0x2038, 16)
+    var dd: i64 = 0
+    loop dd < 16 {
+        if dd == 1 {
+            w.write_u32_le(0x2000)
+            w.write_u32_le(40)
+        } else if dd == 12 {
+            w.write_u32_le(0x2038)
+            w.write_u32_le(16)
+        } else {
+            w.write_u32_le(0)
+            w.write_u32_le(0)
+        }
+        dd += 1
+    }
+
+    // Section 1: .text
+    w.write_str(".text")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(text.len() as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x60000020)
+
+    // Section 2: .rdata (import table)
+    w.write_str(".rdata")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(128)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(512)
+    w.write_u32_le(1024)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x40000040)
+
+    loop w.len() < 512 { w.write_u8(0) }
+    w.write_bytes(text.bytes())
+    loop w.len() < 1024 { w.write_u8(0) }
+
+    // .rdata at RVA 0x2000: IDT (40B) + ILT (16B at 0x2028) + IAT (16B at 0x2038) + Hint/Name (0x2048) + DLL (0x2060)
+    w.write_u32_le(0x2028)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x2060)
+    w.write_u32_le(0x2038)
+    var z: i64 = 0
+    loop z < 20 { w.write_u8(0) z += 1 }
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+    loop w.len() < 1024 + 0x60 { w.write_u8(0) }
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    loop w.len() < 1536 { w.write_u8(0) }
+    return w.buf
+}
+
+up fn main() -> i64 {
+    // 1. Verify Stage-2 type checker catches unknown struct fields & bad variant arity
+    let bad_src = r#"
+type Point = { x: i64, y: i64 }
+fn main() -> i64 {
+    var p = Point { x: 1, z: 2 }
+    return p.z
+}
+"#
+    var (bad_code, _, bad_err) = compile_program(bad_src)
+    defer bad_code.free()
+    assert(bad_err)
+
+    // 2. Compile valid struct + tagged-union + match program into a live PE32+ .exe!
+    let good_src = r#"
+type Point = { x: i64, y: i64 }
+type Shape = | Circle(i64) | Rect(i64, i64)
+
+fn area(s: Shape) -> i64 {
+    match s {
+        Circle(r) => { return r * r * 3 }
+        Rect(w, h) => { return w * h }
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    var p = Point { x: 4, y: 5 }
+    var c = Shape.Circle(p.x)
+    var r = Shape.Rect(p.x, p.y)
+    return area(c) + area(r)
+}
+"#
+    var (user_code, main_off, had_err) = compile_program(good_src)
+    defer user_code.free()
+    assert(!had_err)
+
+    var exe_bytes = build_pe64(user_code.slice(), main_off)
+    defer exe_bytes.free()
+
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let td = fs.temp_dir(&arena) catch { return 1 }
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+    sb.push_str("strata_m156_")
+    sb.push_i64(env.pid() as i64)
+    sb.push_str(".exe")
+    let out_exe = path.join(td, sb.as_str(), &arena)
+    defer fs.delete_file(out_exe)
+
+    let _ = fs.write_file(out_exe, exe_bytes.ptr[0..exe_bytes.len]) catch { return 2 }
+    let exit_code = proc.run(out_exe) catch { return 3 }
+    assert(exit_code == 68)
+
+    io.print("Stage-2 Typed Compiler: type_err_caught=1, exit=")
+    io.println_i64(exit_code)
+    return 0
+}

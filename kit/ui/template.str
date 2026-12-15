@@ -1,0 +1,653 @@
+//! Declarative UI screen templates, components, data binding, and transactional
+//! hot-reload (U4b), expanding into the exact `kit.ui.{layout,style,draw}` pipeline.
+use kit.data.xml
+use kit.ui.controls
+use kit.ui.draw
+use kit.ui.layout as lo
+use kit.ui.style
+use std.math
+use std.mem
+use std.str as strings
+use std.vec
+
+up let MAX_TEMPLATE_DEPTH: i64 = 16
+up let MAX_TEMPLATE_NODES: i64 = 2048
+
+up type LoadError = {
+    resource: str = "",
+    line: i64 = 1,
+    col: i64 = 1,
+    reason: str = "",
+}
+
+up type ImageRef = {
+    spec: draw.ImageSpec = draw.ImageSpec {},
+    src: draw.TexRect = draw.TexRect {},
+}
+
+/// Host callbacks to resolve named image/icon resources and validate named actions.
+up type HostResolver = {
+    ctx: ?*u8 = null,
+    resolve_image: ?fn(?*u8, str) -> ?ImageRef = null,
+    validate_action: ?fn(?*u8, str) -> bool = null,
+}
+
+up type DataEntry = {
+    key: str,
+    str_val: str = "",
+    num_val: f64 = 0.0,
+    bool_val: bool = true,
+}
+
+up type ListItem = {
+    list_key: str,
+    item_key: str,
+    label: str = "",
+    num: f64 = 0.0,
+}
+
+/// Caller-owned typed data binding table for `{key}` interpolation and `each="{list}"` repetition.
+up type DataStore = {
+    entries: vec.Vec[DataEntry],
+    list_items: vec.Vec[ListItem],
+}
+
+up fn DataStore.new(alloc: mem.Allocator) -> DataStore {
+    return DataStore {
+        entries: vec.Vec.new[DataEntry](alloc),
+        list_items: vec.Vec.new[ListItem](alloc),
+    }
+}
+
+up fn DataStore.free(d: *DataStore) {
+    d.list_items.free()
+    d.entries.free()
+}
+
+up fn DataStore.push_list_item(d: *DataStore, list_key: str, item_key: str, label: str, num: f64) {
+    d.list_items.push(ListItem { list_key: list_key, item_key: item_key, label: label, num: num })
+}
+
+up fn DataStore.set_str(d: *DataStore, key: str, val: str) {
+    loop i in 0..d.entries.len {
+        if strings.eq(d.entries.ptr[i].key, key) {
+            d.entries.ptr[i].str_val = val
+            return
+        }
+    }
+    d.entries.push(DataEntry { key: key, str_val: val })
+}
+
+up fn DataStore.set_num(d: *DataStore, key: str, val: f64) {
+    loop i in 0..d.entries.len {
+        if strings.eq(d.entries.ptr[i].key, key) {
+            d.entries.ptr[i].num_val = val
+            return
+        }
+    }
+    d.entries.push(DataEntry { key: key, num_val: val })
+}
+
+up fn DataStore.set_bool(d: *DataStore, key: str, val: bool) {
+    loop i in 0..d.entries.len {
+        if strings.eq(d.entries.ptr[i].key, key) {
+            d.entries.ptr[i].bool_val = val
+            return
+        }
+    }
+    d.entries.push(DataEntry { key: key, bool_val: val })
+}
+
+up fn DataStore.find(d: *DataStore, key: str) -> ?*DataEntry {
+    loop i in 0..d.entries.len {
+        if strings.eq(d.entries.ptr[i].key, key) { return &d.entries.ptr[i] }
+    }
+    return null
+}
+
+up type ElemKind: u8 =
+    | Panel = 0
+    | Row = 1
+    | Column = 2
+    | Overlay = 3
+    | Label = 4
+    | Icon = 5
+    | Progress = 6
+    | Button = 7
+
+up type ScreenNode = {
+    layout_id: lo.NodeId = lo.INVALID_NODE,
+    kind: ElemKind = ElemKind.Panel,
+    elem_name: str = "",
+    id_name: str = "",
+    id_off: i64 = -1,
+    id_len: i64 = 0,
+    class_name: str = "",
+    text_expr: str = "",
+    resolved_text: str = "",
+    action_name: str = "",
+    if_expr: str = "",
+    val_expr: str = "",
+    progress_val: f64 = 0.0,
+    has_icon: bool = false,
+    icon_ref: ImageRef = ImageRef {},
+    has_bg_img: bool = false,
+    bg_img_ref: ImageRef = ImageRef {},
+    resolved: style.ResolvedStyle = style.ResolvedStyle {},
+    states: u8 = 0,
+    parent_idx: i64 = -1,
+}
+
+/// A compiled, live UI screen owning its source XML copy, compiled `StyleSheet`, `layout.Tree`,
+/// and node metadata. Supports transactional in-memory reload with state preservation.
+up type Screen = {
+    xml_buf: vec.Vec[u8],
+    id_pool: vec.Vec[u8],
+    sheet: style.StyleSheet,
+    tree: lo.Tree,
+    nodes: vec.Vec[ScreenNode],
+    // Preserved interactive state across valid reloads
+    focused_id_name: vec.Vec[u8],
+    scroll_y: f64 = 0.0,
+    generation: u64 = 1,
+    alloc: mem.Allocator,
+}
+
+up fn Screen.new(alloc: mem.Allocator) -> Screen {
+    return Screen {
+        xml_buf: vec.Vec.new[u8](alloc),
+        id_pool: vec.Vec.new[u8](alloc),
+        sheet: style.StyleSheet.new(alloc),
+        tree: lo.Tree.new(alloc),
+        nodes: vec.Vec.new[ScreenNode](alloc),
+        focused_id_name: vec.Vec.new[u8](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn Screen.free(sc: *Screen) {
+    sc.focused_id_name.free()
+    sc.nodes.free()
+    sc.tree.free()
+    sc.sheet.free()
+    sc.id_pool.free()
+    sc.xml_buf.free()
+}
+
+up fn Screen.set_focused_id(sc: *Screen, id: str) {
+    sc.focused_id_name.len = 0
+    loop i in 0..id.len { sc.focused_id_name.push(id[i]) }
+}
+
+up fn Screen.focused_id(sc: *Screen) -> str {
+    if sc.focused_id_name.len == 0 { return "" }
+    return sc.focused_id_name.ptr[0..sc.focused_id_name.len] as str
+}
+
+fn is_binding(s: str) -> ?str {
+    if s.len >= 3 && s[0] == '{' && s[s.len - 1] == '}' {
+        return strings.trim(s[1..(s.len - 1)])
+    }
+    return null
+}
+
+fn find_component(root: *xml.XmlNode, comp_name: str) -> ?*xml.XmlNode {
+    var ch = root.first_child
+    loop ch != null {
+        if strings.eq(ch.tag, "Component") {
+            let nm = ch.get_attr("name")
+            if nm != null && strings.eq(nm, comp_name) { return ch }
+        }
+        ch = ch.next_sibling
+    }
+    return null
+}
+
+type BuildCtx = {
+    root_xml: *xml.XmlNode,
+    sc: *Screen,
+    host: HostResolver,
+    data: *DataStore,
+    error: LoadError = LoadError {},
+    failed: bool = false,
+}
+
+type ScopeEnv = {
+    has_item: bool = false,
+    item_key: str = "",
+    item_label: str = "",
+    item_num: f64 = 0.0,
+    id_prefix: str = "",
+    comp_node: ?*xml.XmlNode = null,
+    use_node: ?*xml.XmlNode = null,
+}
+
+up fn Screen.node_id_str(sc: *Screen, idx: i64) -> str {
+    let sn = &sc.nodes.ptr[idx]
+    if sn.id_off >= 0 && sn.id_len > 0 {
+        return sc.id_pool.ptr[sn.id_off..(sn.id_off + sn.id_len)] as str
+    }
+    return sn.id_name
+}
+
+fn check_dup_id(bc: *BuildCtx, id_name: str) -> bool {
+    if id_name.len == 0 { return false }
+    loop i in 0..bc.sc.nodes.len {
+        if strings.eq(bc.sc.node_id_str(i), id_name) { return true }
+    }
+    return false
+}
+
+fn append_pool_str(pool: *vec.Vec[u8], s: str) {
+    loop i in 0..s.len { pool.push(s[i]) }
+}
+
+fn resolve_binding_str(bc: *BuildCtx, env: ScopeEnv, key: str) -> str {
+    if env.has_item {
+        if strings.eq(key, "item") { return env.item_label }
+        if strings.eq(key, "item.key") { return env.item_key }
+    }
+    let un = env.use_node
+    if un != null {
+        let uv = un.get_attr(key)
+        if uv != null { return uv }
+    }
+    let cn = env.comp_node
+    if cn != null {
+        let cv = cn.get_attr(key)
+        if cv != null { return cv }
+    }
+    let de = bc.data.find(key)
+    return if de != null { de.str_val } else { "" }
+}
+
+fn build_elem(
+    bc: *BuildCtx,
+    xnode: *xml.XmlNode,
+    parent_idx: i64,
+    slot_children: ?*xml.XmlNode,
+    env: ScopeEnv,
+    depth: i64,
+    ignore_each: bool,
+) {
+    if bc.failed { return }
+    if depth > MAX_TEMPLATE_DEPTH {
+        bc.failed = true
+        bc.error = LoadError { resource: "template", reason: "template nesting or component cycle depth exceeded" }
+        return
+    }
+    if bc.sc.nodes.len >= MAX_TEMPLATE_NODES {
+        bc.failed = true
+        bc.error = LoadError { resource: "template", reason: "template node limit exceeded" }
+        return
+    }
+    let tag = xnode.tag
+    if strings.eq(tag, "Component") { return } // definition only
+
+    // Keyed repetition: `each="{list_key}"` expands one instance per list item
+    if !ignore_each {
+        let each_a = xnode.get_attr("each")
+        if each_a != null {
+            let lkey = is_binding(each_a)
+            if lkey != null {
+                loop li in 0..bc.data.list_items.len {
+                    let item = bc.data.list_items.ptr[li]
+                    if !strings.eq(item.list_key, lkey) { continue }
+                    var sub_env = env
+                    sub_env.has_item = true
+                    sub_env.item_key = item.item_key
+                    sub_env.item_label = item.label
+                    sub_env.item_num = item.num
+                    build_elem(bc, xnode, parent_idx, slot_children, sub_env, depth + 1, true)
+                    if bc.failed { return }
+                }
+                return
+            }
+        }
+    }
+
+    if strings.eq(tag, "Slot") {
+        if slot_children != null {
+            var ch = slot_children.first_child
+            loop ch != null {
+                build_elem(bc, ch, parent_idx, null, env, depth + 1, false)
+                if bc.failed { return }
+                ch = ch.next_sibling
+            }
+        }
+        return
+    }
+
+    if strings.eq(tag, "Use") {
+        let cname = xnode.get_attr("name")
+        if cname == null {
+            bc.failed = true
+            bc.error = LoadError { resource: "template", reason: "<Use> missing 'name' attribute" }
+            return
+        }
+        let comp = find_component(bc.root_xml, cname)
+        if comp == null {
+            bc.failed = true
+            bc.error = LoadError { resource: "template", reason: "unknown <Component> referenced by <Use>" }
+            return
+        }
+        var sub_env = env
+        sub_env.comp_node = comp
+        sub_env.use_node = xnode
+        let uid = xnode.get_attr("id")
+        if uid != null { sub_env.id_prefix = uid }
+        var ch = comp.first_child
+        loop ch != null {
+            build_elem(bc, ch, parent_idx, xnode, sub_env, depth + 1, false)
+            if bc.failed { return }
+            ch = ch.next_sibling
+        }
+        return
+    }
+
+    var kind = ElemKind.Panel
+    if strings.eq(tag, "Row") { kind = ElemKind.Row } else if strings.eq(tag, "Column") { kind = ElemKind.Column } else if strings.eq(tag, "Overlay") { kind = ElemKind.Overlay } else if strings.eq(tag, "Label") { kind = ElemKind.Label } else if strings.eq(tag, "Icon") { kind = ElemKind.Icon } else if strings.eq(tag, "Progress") { kind = ElemKind.Progress } else if strings.eq(tag, "Button") { kind = ElemKind.Button } else if !strings.eq(tag, "Panel") && !strings.eq(tag, "Screen") {
+        bc.failed = true
+        bc.error = LoadError { resource: "template", reason: "unknown template element" }
+        return
+    }
+
+    let id_a = xnode.get_attr("id")
+    let raw_id = if id_a != null { id_a } else { "" }
+    var id_name = raw_id
+    var id_off: i64 = -1
+    var id_len: i64 = 0
+    if raw_id.len > 0 && (env.id_prefix.len > 0 || env.has_item) {
+        id_off = bc.sc.id_pool.len
+        if env.id_prefix.len > 0 {
+            append_pool_str(&bc.sc.id_pool, env.id_prefix)
+            bc.sc.id_pool.push('.')
+        }
+        append_pool_str(&bc.sc.id_pool, raw_id)
+        if env.has_item {
+            bc.sc.id_pool.push('#')
+            append_pool_str(&bc.sc.id_pool, env.item_key)
+        }
+        id_len = bc.sc.id_pool.len - id_off
+        id_name = bc.sc.id_pool.ptr[id_off..(id_off + id_len)] as str
+    }
+    if check_dup_id(bc, id_name) {
+        bc.failed = true
+        bc.error = LoadError { resource: "template", reason: "duplicate element id" }
+        return
+    }
+    let cls_a = xnode.get_attr("class")
+    let cls_name = if cls_a != null { cls_a } else { "" }
+
+    let act_a = xnode.get_attr("action")
+    let act_name = if act_a != null { act_a } else { "" }
+    if act_name.len > 0 {
+        let va = bc.host.validate_action
+        if va != null && !va(bc.host.ctx, act_name) {
+            bc.failed = true
+            bc.error = LoadError { resource: "template", reason: "unknown action name" }
+            return
+        }
+    }
+
+    // Resolve CSS style
+    var inh = style.InheritedText {}
+    var q = style.NodeQuery { elem: tag, class_name: cls_name, id_name: id_name }
+    if parent_idx >= 0 {
+        let p = &bc.sc.nodes.ptr[parent_idx]
+        inh = p.resolved.text
+        q.parent_elem = p.elem_name
+        q.parent_class = p.class_name
+        q.parent_id = p.id_name
+        q.parent_states = p.states
+    }
+    var rs = bc.sc.sheet.resolve(q, inh)
+    if kind == ElemKind.Row { rs.layout.display = lo.Display.Row } else if kind == ElemKind.Column { rs.layout.display = lo.Display.Column } else if kind == ElemKind.Overlay { rs.layout.display = lo.Display.Overlay }
+
+    // Resolve background image / nine-slice resource if present
+    var has_bg_img = false
+    var bg_img_ref = ImageRef {}
+    if rs.bg.kind == style.BgKind.Image || rs.bg.kind == style.BgKind.NineSlice {
+        let ri = bc.host.resolve_image
+        if ri == null {
+            bc.failed = true
+            bc.error = LoadError { resource: rs.bg.resource, reason: "no image resolver provided" }
+            return
+        }
+        let img = ri(bc.host.ctx, rs.bg.resource)
+        if img == null {
+            bc.failed = true
+            bc.error = LoadError { resource: rs.bg.resource, reason: "missing background image resource" }
+            return
+        }
+        has_bg_img = true
+        bg_img_ref = img
+    }
+
+    // Resolve <Icon source="...">
+    var has_icon = false
+    var icon_ref = ImageRef {}
+    if kind == ElemKind.Icon {
+        let src_a = xnode.get_attr("source")
+        if src_a == null || src_a.len == 0 {
+            bc.failed = true
+            bc.error = LoadError { resource: "template", reason: "<Icon> missing source attribute" }
+            return
+        }
+        let ri = bc.host.resolve_image
+        if ri == null {
+            bc.failed = true
+            bc.error = LoadError { resource: src_a, reason: "no image resolver provided" }
+            return
+        }
+        let img = ri(bc.host.ctx, src_a)
+        if img == null {
+            bc.failed = true
+            bc.error = LoadError { resource: src_a, reason: "missing icon resource" }
+            return
+        }
+        has_icon = true
+        icon_ref = img
+        if rs.layout.width.unit == lo.SizeUnit.Auto { rs.layout.width = lo.sz_px(img.src.w as f64) }
+        if rs.layout.height.unit == lo.SizeUnit.Auto { rs.layout.height = lo.sz_px(img.src.h as f64) }
+    }
+
+    // Conditional visibility `if="{flag}"`
+    let if_a = xnode.get_attr("if")
+    let if_expr = if if_a != null { if_a } else { "" }
+    if if_expr.len > 0 {
+        let bk = is_binding(if_expr)
+        if bk != null {
+            let de = bc.data.find(bk)
+            if de == null || !de.bool_val { rs.layout.visibility = lo.Visibility.Collapsed }
+        }
+    }
+
+    // Text binding (supports {item}, {item.key}, component params/defaults, and DataStore)
+    let txt_a = xnode.get_attr("text")
+    let txt_expr = if txt_a != null { txt_a } else { "" }
+    var res_txt = txt_expr
+    let tbk = is_binding(txt_expr)
+    if tbk != null {
+        res_txt = resolve_binding_str(bc, env, tbk)
+    }
+
+    // Progress value binding
+    let val_a = xnode.get_attr("value")
+    let val_expr = if val_a != null { val_a } else { "" }
+    var pval = 0.0
+    if val_expr.len > 0 {
+        let vbk = is_binding(val_expr)
+        if vbk != null {
+            if env.has_item && strings.eq(vbk, "item.num") {
+                pval = math.clamp_f64(env.item_num, 0.0, 1.0)
+            } else {
+                let de = bc.data.find(vbk)
+                if de != null { pval = math.clamp_f64(de.num_val, 0.0, 1.0) }
+            }
+        }
+    }
+
+    let lid = bc.sc.tree.create(rs.layout)
+    let ln = bc.sc.tree.node(lid)
+    if ln != null { ln.is_text = (kind == ElemKind.Label) }
+    if parent_idx >= 0 {
+        _ = bc.sc.tree.append_child(bc.sc.nodes.ptr[parent_idx].layout_id, lid)
+    }
+
+    let my_idx = bc.sc.nodes.len
+    bc.sc.nodes.push(ScreenNode {
+        layout_id: lid,
+        kind: kind,
+        elem_name: tag,
+        id_name: raw_id,
+        id_off: id_off,
+        id_len: id_len,
+        class_name: cls_name,
+        text_expr: txt_expr,
+        resolved_text: res_txt,
+        action_name: act_name,
+        if_expr: if_expr,
+        val_expr: val_expr,
+        progress_val: pval,
+        has_icon: has_icon,
+        icon_ref: icon_ref,
+        has_bg_img: has_bg_img,
+        bg_img_ref: bg_img_ref,
+        resolved: rs,
+        parent_idx: parent_idx,
+    })
+
+    var ch = xnode.first_child
+    loop ch != null {
+        build_elem(bc, ch, my_idx, slot_children, env, depth + 1, false)
+        if bc.failed { return }
+        ch = ch.next_sibling
+    }
+}
+
+/// Compiles a declarative screen from UTF-8 XML and CSS bytes into a new `Screen`.
+up fn compile(
+    xml_src: str,
+    css_src: str,
+    host: HostResolver,
+    data: *DataStore,
+    alloc: mem.Allocator,
+) -> Screen ! LoadError {
+    var sheet = style.parse(css_src, alloc) catch |se| {
+        return err(LoadError { resource: "style", line: se.line, col: se.col, reason: se.reason })
+    }
+    var sc = Screen.new(alloc)
+    sc.sheet.free()
+    sc.sheet = sheet
+    sc.xml_buf.reserve(xml_src.len)
+    loop i in 0..xml_src.len { sc.xml_buf.push(xml_src[i]) }
+    let owned_xml = sc.xml_buf.ptr[0..sc.xml_buf.len] as str
+
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    let root = xml.parse(owned_xml, &arena) catch {
+        sc.free()
+        return err(LoadError { resource: "template", line: 1, col: 1, reason: "malformed XML template" })
+    }
+
+    var bc = BuildCtx { root_xml: root, sc: &sc, host: host, data: data }
+    build_elem(&bc, root, -1, null, ScopeEnv {}, 0, false)
+    if bc.failed {
+        let e = bc.error
+        sc.free()
+        return err(e)
+    }
+    return ok(sc)
+}
+
+/// Transactional in-memory reload: validates candidate completely before swapping.
+/// On failure, `sc` keeps the previous live screen intact and returns `LoadError`.
+/// On success, preserves compatible `focused_id` and `scroll_y` and increments `generation`.
+up fn Screen.reload(
+    sc: *Screen,
+    xml_src: str,
+    css_src: str,
+    host: HostResolver,
+    data: *DataStore,
+) -> void ! LoadError {
+    var cand = compile(xml_src, css_src, host, data, sc.alloc) catch |e| {
+        return err(e)
+    }
+    let old_focus = sc.focused_id()
+    let old_scroll = sc.scroll_y
+    let next_gen = sc.generation + 1
+
+    // Preserve focused_id if an element with that ID still exists in candidate
+    var keep_focus = false
+    if old_focus.len > 0 {
+        loop i in 0..cand.nodes.len {
+            if strings.eq(cand.node_id_str(i), old_focus) { keep_focus = true; break }
+        }
+    }
+    if keep_focus { cand.set_focused_id(old_focus) }
+    cand.scroll_y = old_scroll
+    cand.generation = next_gen
+
+    sc.free()
+    sc.* = cand
+    return ok()
+}
+
+/// Finds a node by its string ID.
+up fn Screen.find_by_id(sc: *Screen, id_name: str) -> ?*ScreenNode {
+    loop i in 0..sc.nodes.len {
+        if strings.eq(sc.node_id_str(i), id_name) { return &sc.nodes.ptr[i] }
+    }
+    return null
+}
+
+/// Emits the screen's visual geometry (`Solid`, `Image`, `NineSlice`, `Progress`) into `dl`
+/// in paint order using the exact same `draw.DrawList` commands as code-built screens.
+up fn Screen.emit_draw(sc: *Screen, dl: *draw.DrawList) {
+    loop i in 0..sc.nodes.len {
+        let sn = &sc.nodes.ptr[i]
+        let ln = sc.tree.node(sn.layout_id)
+        if ln == null || ln.style.visibility != lo.Visibility.Visible { continue }
+        let r = controls.Rect {
+            x: math.round(ln.rect.x) as i32,
+            y: math.round(ln.rect.y) as i32,
+            w: math.round(ln.rect.w) as i32,
+            h: math.round(ln.rect.h) as i32,
+        }
+        let pushed_op = sn.resolved.opacity < 0.999
+        if pushed_op {
+            _ = dl.push_opacity(math.clamp_f64(sn.resolved.opacity * 255.0 + 0.5, 0.0, 255.0) as u8)
+        }
+
+        if sn.resolved.bg.kind == style.BgKind.Solid {
+            dl.push_solid(r, sn.resolved.bg.color)
+        } else if sn.resolved.bg.kind == style.BgKind.Image && sn.has_bg_img {
+            _ = dl.push_image(r, sn.bg_img_ref.spec, sn.bg_img_ref.src, sn.resolved.bg.color)
+        } else if sn.resolved.bg.kind == style.BgKind.NineSlice && sn.has_bg_img {
+            let b = sn.resolved.bg.border
+            _ = dl.push_nine_slice(
+                r,
+                draw.NineSlice {
+                    image: sn.bg_img_ref.spec,
+                    src: sn.bg_img_ref.src,
+                    src_borders: draw.Borders { left: b, top: b, right: b, bottom: b },
+                    dst_borders: draw.Borders { left: b, top: b, right: b, bottom: b },
+                    fill_center: true,
+                },
+                sn.resolved.bg.color,
+            )
+        }
+
+        if sn.kind == ElemKind.Icon && sn.has_icon {
+            _ = dl.push_image(r, sn.icon_ref.spec, sn.icon_ref.src, sn.resolved.text.color)
+        } else if sn.kind == ElemKind.Progress {
+            let fw = math.round(r.w as f64 * math.clamp_f64(sn.progress_val, 0.0, 1.0)) as i32
+            if fw > 0 {
+                dl.push_solid(controls.Rect { x: r.x, y: r.y, w: fw, h: r.h }, sn.resolved.text.color)
+            }
+        }
+
+        if pushed_op { _ = dl.pop_opacity() }
+    }
+}

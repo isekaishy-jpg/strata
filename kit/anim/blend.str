@@ -1,0 +1,646 @@
+//! Pose blending, per-joint subtree masks, additive layers, 1D/2D blend spaces, and
+//! compiled data-driven animation state machines with smooth mid-crossfade interruption (Stage 6).
+//!
+//! Pure Strata, zero Win32/GPU/filesystem dependencies.
+use kit.anim.math as am
+use kit.anim.clip as ac
+use kit.anim.player as ap
+use kit.anim.rig as ar
+use kit.math.linalg as la
+use std.math
+use std.mem
+use std.vec
+
+// ===========================================================================
+// Per-Joint / Subtree Mask
+// ===========================================================================
+
+up type JointMask = {
+    alloc: mem.Allocator,
+    weights: vec.Vec[f64], // indexed by eval joint index, clamped [0, 1]
+}
+
+up fn JointMask.new(alloc: mem.Allocator, rig: *ar.Rig, default_w: f64) -> JointMask {
+    let w = math.clamp_f64(default_w, 0.0, 1.0)
+    var m = JointMask {
+        alloc: alloc,
+        weights: vec.Vec.new[f64](alloc),
+    }
+    loop _ in 0..rig.joints.len { m.weights.push(w) }
+    return m
+}
+
+up fn JointMask.destroy(self: *JointMask) {
+    self.weights.free()
+}
+
+up fn JointMask.set_joint(self: *JointMask, eval_idx: i32, w: f64) {
+    if eval_idx < 0 || eval_idx as i64 >= self.weights.len { return }
+    self.weights.ptr[eval_idx as i64] = math.clamp_f64(w, 0.0, 1.0)
+}
+
+/// Sets `w` on `root_eval_idx` and every descendant joint in `rig` (single linear pass).
+up fn JointMask.set_subtree(self: *JointMask, rig: *ar.Rig, root_eval_idx: i32, w: f64) {
+    let n = rig.joints.len
+    if root_eval_idx < 0 || root_eval_idx as i64 >= n { return }
+    let cw = math.clamp_f64(w, 0.0, 1.0)
+    var in_sub = vec.Vec.new[u8](self.alloc)
+    defer in_sub.free()
+    loop _ in 0..n { in_sub.push(0) }
+    in_sub.ptr[root_eval_idx as i64] = 1
+    self.weights.ptr[root_eval_idx as i64] = cw
+    loop i in (root_eval_idx as i64 + 1)..n {
+        let p = rig.joints.ptr[i].parent
+        if p >= 0 && in_sub.ptr[p as i64] != 0 {
+            in_sub.ptr[i] = 1
+            self.weights.ptr[i] = cw
+        }
+    }
+}
+
+// ===========================================================================
+// Pose Blending: 2-Way, Multi-Way Normalized, and Additive Layers
+// ===========================================================================
+
+/// Blends local TRS of `a` toward `b` by `alpha` (optionally modulated by `mask`), writing `out`.
+up fn blend_two(a: *ar.Pose, b: *ar.Pose, alpha: f64, mask: ?*JointMask, out: *ar.Pose) {
+    let n = out.local.len
+    let ca = math.clamp_f64(alpha, 0.0, 1.0)
+    loop i in 0..n {
+        let mw = if mask != null && i < mask.weights.len { mask.weights.ptr[i] } else { 1.0 }
+        let w = ca * mw
+        if w <= 1e-12 {
+            out.local.ptr[i] = a.local.ptr[i]
+        } else if w >= 1.0 - 1e-12 {
+            out.local.ptr[i] = b.local.ptr[i]
+        } else {
+            out.local.ptr[i] = am.Trs.lerp(a.local.ptr[i], b.local.ptr[i], w)
+        }
+        out.dirty.ptr[i] = 1
+    }
+}
+
+/// Normalized multi-way blend of `poses` using `weights` with quaternion hemisphere alignment.
+up fn blend_multi(poses: []*ar.Pose, weights: []f64, out: *ar.Pose) {
+    let count = if poses.len < weights.len { poses.len } else { weights.len }
+    if count == 0 { return }
+    var sum = 0.0
+    var first_pos: i64 = -1
+    loop k in 0..count {
+        if weights[k] > 0.0 {
+            if first_pos < 0 { first_pos = k }
+            sum += weights[k]
+        }
+    }
+    if sum <= 1e-12 || first_pos < 0 { return }
+    let inv = 1.0 / sum
+    let n = out.local.len
+
+    loop i in 0..n {
+        var t = la.vec3(0.0, 0.0, 0.0)
+        var s = la.vec3(0.0, 0.0, 0.0)
+        var qx = 0.0; var qy = 0.0; var qz = 0.0; var qw = 0.0
+        let ref_q = poses[first_pos].local.ptr[i].r
+
+        loop k in 0..count {
+            let w = weights[k]
+            if w <= 0.0 { continue }
+            let nw = w * inv
+            let trs = poses[k].local.ptr[i]
+            t = t.add(trs.t.scale(nw))
+            s = s.add(trs.s.scale(nw))
+            var q = trs.r
+            if ref_q.dot(q) < 0.0 {
+                q = am.quat(-q.x, -q.y, -q.z, -q.w)
+            }
+            qx += q.x * nw; qy += q.y * nw; qz += q.z * nw; qw += q.w * nw
+        }
+
+        out.local.ptr[i] = am.Trs {
+            t: t,
+            r: am.quat(qx, qy, qz, qw).normalize(),
+            s: s,
+        }
+        out.dirty.ptr[i] = 1
+    }
+}
+
+/// Applies an additive pose layer (`additive - ref_pose`) scaled by `weight` (and optional `mask`)
+/// onto `base`, writing `out`. Uses shortest-arc rotation deltas and multiplicative scale deltas.
+up fn blend_additive(
+    base: *ar.Pose,
+    additive: *ar.Pose,
+    ref_pose: *ar.Pose,
+    weight: f64,
+    mask: ?*JointMask,
+    out: *ar.Pose,
+) {
+    let n = out.local.len
+    let cw = math.clamp_f64(weight, 0.0, 1.0)
+    loop i in 0..n {
+        let mw = if mask != null && i < mask.weights.len { mask.weights.ptr[i] } else { 1.0 }
+        let w = cw * mw
+        let b = base.local.ptr[i]
+        if w <= 1e-12 {
+            out.local.ptr[i] = b
+            out.dirty.ptr[i] = 1
+            continue
+        }
+        let a = additive.local.ptr[i]
+        let r = ref_pose.local.ptr[i]
+
+        // Translation delta: base + (add - ref) * w
+        let dt = a.t.sub(r.t)
+        let ot = b.t.add(dt.scale(w))
+
+        // Rotation delta: dr = add * inv(ref), slerp(id, dr, w) * base
+        var dr = a.r.mul(r.r.inverse()).normalize()
+        if dr.w < 0.0 { dr = am.quat(-dr.x, -dr.y, -dr.z, -dr.w) }
+        let scaled_dr = am.Quat.slerp(am.Quat.identity(), dr, w)
+        let orot = scaled_dr.mul(b.r).normalize()
+
+        // Scale delta (multiplicative): base * (1 + (add/ref - 1) * w)
+        let sx = if math.abs_f64(r.s.x) > 1e-9 { b.s.x * (1.0 + (a.s.x / r.s.x - 1.0) * w) } else { b.s.x }
+        let sy = if math.abs_f64(r.s.y) > 1e-9 { b.s.y * (1.0 + (a.s.y / r.s.y - 1.0) * w) } else { b.s.y }
+        let sz = if math.abs_f64(r.s.z) > 1e-9 { b.s.z * (1.0 + (a.s.z / r.s.z - 1.0) * w) } else { b.s.z }
+
+        out.local.ptr[i] = am.Trs { t: ot, r: orot, s: la.vec3(sx, sy, sz) }
+        out.dirty.ptr[i] = 1
+    }
+}
+
+// ===========================================================================
+// 1D & 2D Barycentric Blend Spaces
+// ===========================================================================
+
+up type BlendSample1D = {
+    pos: f64 = 0.0,
+    clip_idx: i32 = 0,
+}
+
+/// Evaluates a sorted 1D blend space at `x`, returning the two bracketing sample clip indices
+/// and linear blend factor `alpha` in [0, 1].
+up fn eval_blend1d(samples: []BlendSample1D, x: f64, out_a: *i32, out_b: *i32, out_alpha: *f64) {
+    let n = samples.len
+    if n == 0 { out_a.* = 0; out_b.* = 0; out_alpha.* = 0.0; return }
+    if n == 1 || x <= samples[0].pos {
+        out_a.* = samples[0].clip_idx
+        out_b.* = samples[0].clip_idx
+        out_alpha.* = 0.0
+        return
+    }
+    if x >= samples[n - 1].pos {
+        out_a.* = samples[n - 1].clip_idx
+        out_b.* = samples[n - 1].clip_idx
+        out_alpha.* = 0.0
+        return
+    }
+    loop i in 0..(n - 1) {
+        if x >= samples[i].pos && x <= samples[i + 1].pos {
+            let span = samples[i + 1].pos - samples[i].pos
+            out_a.* = samples[i].clip_idx
+            out_b.* = samples[i + 1].clip_idx
+            out_alpha.* = if span > 1e-12 { (x - samples[i].pos) / span } else { 0.0 }
+            return
+        }
+    }
+    out_a.* = samples[n - 1].clip_idx
+    out_b.* = samples[n - 1].clip_idx
+    out_alpha.* = 0.0
+}
+
+up type BlendSample2D = {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    clip_idx: i32 = 0,
+}
+
+up type BlendTri2D = {
+    a: i32 = 0,
+    b: i32 = 0,
+    c: i32 = 0,
+}
+
+fn barycentric_2d(
+    px: f64, py: f64,
+    ax: f64, ay: f64,
+    bx: f64, by: f64,
+    cx: f64, cy: f64,
+    u: *f64, v: *f64, w: *f64,
+) -> bool {
+    let v0x = bx - ax; let v0y = by - ay
+    let v1x = cx - ax; let v1y = cy - ay
+    let v2x = px - ax; let v2y = py - ay
+    let denom = v0x * v1y - v1x * v0y
+    if math.abs_f64(denom) <= 1e-12 { return false }
+    let inv = 1.0 / denom
+    let bv = (v2x * v1y - v1x * v2y) * inv
+    let bw = (v0x * v2y - v2x * v0y) * inv
+    let bu = 1.0 - bv - bw
+    u.* = bu; v.* = bv; w.* = bw
+    return true
+}
+
+/// Evaluates a 2D triangulated blend space at `(x, y)` using barycentric coordinates.
+/// Continuous across shared triangle edges; clamps cleanly to nearest sample if outside hull.
+up fn eval_blend2d(
+    samples: []BlendSample2D,
+    tris: []BlendTri2D,
+    x: f64,
+    y: f64,
+    out_clips: *[3]i32,
+    out_weights: *[3]f64,
+) {
+    if samples.len == 0 {
+        out_clips.*[0] = 0; out_clips.*[1] = 0; out_clips.*[2] = 0
+        out_weights.*[0] = 1.0; out_weights.*[1] = 0.0; out_weights.*[2] = 0.0
+        return
+    }
+    // 1. Check exact triangle containment
+    loop t in 0..tris.len {
+        let tr = tris[t]
+        let sa = samples[tr.a as i64]
+        let sb = samples[tr.b as i64]
+        let sc = samples[tr.c as i64]
+        var u = 0.0; var v = 0.0; var w = 0.0
+        if barycentric_2d(x, y, sa.x, sa.y, sb.x, sb.y, sc.x, sc.y, &u, &v, &w) {
+            if u >= -1e-6 && v >= -1e-6 && w >= -1e-6 {
+                u = math.max_f64(0.0, u)
+                v = math.max_f64(0.0, v)
+                w = math.max_f64(0.0, w)
+                let s = u + v + w
+                let inv = if s > 1e-12 { 1.0 / s } else { 1.0 }
+                out_clips.*[0] = sa.clip_idx
+                out_clips.*[1] = sb.clip_idx
+                out_clips.*[2] = sc.clip_idx
+                out_weights.*[0] = u * inv
+                out_weights.*[1] = v * inv
+                out_weights.*[2] = w * inv
+                return
+            }
+        }
+    }
+    // 2. Fallback: nearest sample
+    var best: i64 = 0
+    var best_d2 = 1e30
+    loop i in 0..samples.len {
+        let dx = x - samples[i].x
+        let dy = y - samples[i].y
+        let d2 = dx * dx + dy * dy
+        if d2 < best_d2 { best_d2 = d2; best = i }
+    }
+    out_clips.*[0] = samples[best].clip_idx
+    out_clips.*[1] = samples[best].clip_idx
+    out_clips.*[2] = samples[best].clip_idx
+    out_weights.*[0] = 1.0
+    out_weights.*[1] = 0.0
+    out_weights.*[2] = 0.0
+}
+
+/// Advances a normalized locomotion phase `[0, 1)` smoothly across two blended clips.
+up fn advance_sync_phase(phase: f64, dur_a: f64, dur_b: f64, alpha: f64, dt: f64) -> f64 {
+    let eff_dur = dur_a + (dur_b - dur_a) * math.clamp_f64(alpha, 0.0, 1.0)
+    if eff_dur <= 1e-9 { return 0.0 }
+    var p = phase + dt / eff_dur
+    p = p - math.floor(p)
+    if p < 0.0 { p += 1.0 }
+    return p
+}
+
+// ===========================================================================
+// Compiled Data-Driven State Machine (ControllerDef + ControllerState)
+// ===========================================================================
+
+up type ParamKind: u8 =
+    | Float = 0
+    | Bool = 1
+    | Trigger = 2
+
+up type CmpOp: u8 =
+    | Gt = 0
+    | Ge = 1
+    | Lt = 2
+    | Le = 3
+    | Eq = 4
+    | Ne = 5
+
+up type EaseKind: u8 =
+    | Linear = 0
+    | SmoothStep = 1
+
+up type StateDef = {
+    clip_idx: i32 = 0,
+    wrap: ap.WrapMode = ap.WrapMode.Loop,
+    rate: f64 = 1.0,
+    min_time: f64 = 0.0,
+}
+
+up type TransitionDef = {
+    from_state: i32 = -1,   // -1 = any state (other than to_state)
+    to_state: i32 = 0,
+    priority: i32 = 0,      // higher wins
+    param_idx: i32 = -1,    // -1 = unconditional (exit-time driven)
+    op: CmpOp = CmpOp.Gt,
+    threshold: f64 = 0.0,
+    has_exit_window: bool = false,
+    exit_start: f64 = 0.0,  // normalized [0, 1]
+    exit_end: f64 = 1.0,
+    duration: f64 = 0.2,
+    ease: EaseKind = EaseKind.SmoothStep,
+}
+
+up type ControllerDef = {
+    alloc: mem.Allocator,
+    states: vec.Vec[StateDef],
+    transitions: vec.Vec[TransitionDef],
+    param_kinds: vec.Vec[ParamKind],
+}
+
+up fn ControllerDef.new(alloc: mem.Allocator) -> ControllerDef {
+    return ControllerDef {
+        alloc: alloc,
+        states: vec.Vec.new[StateDef](alloc),
+        transitions: vec.Vec.new[TransitionDef](alloc),
+        param_kinds: vec.Vec.new[ParamKind](alloc),
+    }
+}
+
+up fn ControllerDef.destroy(self: *ControllerDef) {
+    self.states.free()
+    self.transitions.free()
+    self.param_kinds.free()
+}
+
+up fn ControllerDef.add_param(self: *ControllerDef, kind: ParamKind) -> i32 {
+    let idx = self.param_kinds.len as i32
+    self.param_kinds.push(kind)
+    return idx
+}
+
+up fn ControllerDef.add_state(self: *ControllerDef, s: StateDef) -> i32 {
+    let idx = self.states.len as i32
+    self.states.push(s)
+    return idx
+}
+
+up fn ControllerDef.add_transition(self: *ControllerDef, tr: TransitionDef) {
+    self.transitions.push(tr)
+}
+
+up type ControllerState = {
+    alloc: mem.Allocator,
+    params_f64: vec.Vec[f64],
+    params_bool: vec.Vec[u8],
+    cur_state: i32 = 0,
+    state_time: f64 = 0.0,
+    cur_player: ap.Player = ap.Player {},
+    cur_cursor: ac.Cursor,
+    in_fade: bool = false,
+    fade_elapsed: f64 = 0.0,
+    fade_duration: f64 = 0.0,
+    fade_ease: EaseKind = EaseKind.SmoothStep,
+    from_state: i32 = 0,
+    from_player: ap.Player = ap.Player {},
+    from_cursor: ac.Cursor,
+    use_snapshot_from: bool = false,
+    from_snapshot: ar.Pose,
+    scratch_a: ar.Pose,
+    scratch_b: ar.Pose,
+    last_fade_alpha: f64 = 1.0,
+}
+
+up fn ControllerState.new(
+    alloc: mem.Allocator,
+    def: *ControllerDef,
+    rig: *ar.Rig,
+    clips: []*ac.Clip,
+    initial_state: i32,
+) -> ControllerState {
+    var st = ControllerState {
+        alloc: alloc,
+        params_f64: vec.Vec.new[f64](alloc),
+        params_bool: vec.Vec.new[u8](alloc),
+        cur_state: initial_state,
+        state_time: 0.0,
+        cur_player: ap.Player.new(ap.WrapMode.Loop),
+        cur_cursor: ac.Cursor.new(alloc),
+        in_fade: false,
+        fade_elapsed: 0.0,
+        fade_duration: 0.0,
+        fade_ease: EaseKind.SmoothStep,
+        from_state: initial_state,
+        from_player: ap.Player.new(ap.WrapMode.Loop),
+        from_cursor: ac.Cursor.new(alloc),
+        use_snapshot_from: false,
+        from_snapshot: ar.Pose.new(alloc, rig),
+        scratch_a: ar.Pose.new(alloc, rig),
+        scratch_b: ar.Pose.new(alloc, rig),
+        last_fade_alpha: 1.0,
+    }
+    loop _ in 0..def.param_kinds.len {
+        st.params_f64.push(0.0)
+        st.params_bool.push(0)
+    }
+    if initial_state >= 0 && initial_state as i64 < def.states.len {
+        let sd = def.states.ptr[initial_state as i64]
+        let c = clips[sd.clip_idx as i64]
+        st.cur_player = ap.Player.new(sd.wrap)
+        st.cur_player.rate = sd.rate
+        st.cur_player.play()
+        st.cur_cursor.prepare(c)
+    }
+    return st
+}
+
+up fn ControllerState.destroy(self: *ControllerState) {
+    self.params_f64.free()
+    self.params_bool.free()
+    self.cur_cursor.free()
+    self.from_cursor.free()
+    self.from_snapshot.destroy()
+    self.scratch_a.destroy()
+    self.scratch_b.destroy()
+}
+
+up fn ControllerState.set_float(self: *ControllerState, idx: i32, val: f64) {
+    if idx >= 0 && idx as i64 < self.params_f64.len { self.params_f64.ptr[idx as i64] = val }
+}
+
+up fn ControllerState.set_bool(self: *ControllerState, idx: i32, val: bool) {
+    if idx >= 0 && idx as i64 < self.params_bool.len {
+        self.params_bool.ptr[idx as i64] = if val { 1 as u8 } else { 0 as u8 }
+    }
+}
+
+up fn ControllerState.fire_trigger(self: *ControllerState, idx: i32) {
+    self.set_bool(idx, true)
+}
+
+fn eval_ease(kind: EaseKind, u: f64) -> f64 {
+    let x = math.clamp_f64(u, 0.0, 1.0)
+    if kind == EaseKind.SmoothStep { return x * x * (3.0 - 2.0 * x) }
+    return x
+}
+
+fn check_condition(def: *ControllerDef, st: *ControllerState, tr: TransitionDef) -> bool {
+    if tr.param_idx < 0 || tr.param_idx as i64 >= def.param_kinds.len { return true }
+    let pk = def.param_kinds.ptr[tr.param_idx as i64]
+    if pk == ParamKind.Bool || pk == ParamKind.Trigger {
+        let bv = st.params_bool.ptr[tr.param_idx as i64] != 0
+        if tr.op == CmpOp.Eq { return bv == (tr.threshold != 0.0) }
+        if tr.op == CmpOp.Ne { return bv != (tr.threshold != 0.0) }
+        return bv
+    }
+    let fv = st.params_f64.ptr[tr.param_idx as i64]
+    if tr.op == CmpOp.Gt { return fv > tr.threshold }
+    if tr.op == CmpOp.Ge { return fv >= tr.threshold }
+    if tr.op == CmpOp.Lt { return fv < tr.threshold }
+    if tr.op == CmpOp.Le { return fv <= tr.threshold }
+    if tr.op == CmpOp.Eq { return math.abs_f64(fv - tr.threshold) <= 1e-9 }
+    return math.abs_f64(fv - tr.threshold) > 1e-9
+}
+
+fn eval_current_pose(
+    def: *ControllerDef,
+    st: *ControllerState,
+    rig: *ar.Rig,
+    clips: []*ac.Clip,
+    out_pose: *ar.Pose,
+) {
+    let cur_sd = def.states.ptr[st.cur_state as i64]
+    let cur_clip = clips[cur_sd.clip_idx as i64]
+    if !st.in_fade {
+        ar.sample_clip_to_pose(cur_clip, rig, &st.cur_cursor, st.cur_player.time, out_pose)
+        return
+    }
+    let u = if st.fade_duration > 1e-9 { st.fade_elapsed / st.fade_duration } else { 1.0 }
+    let alpha = eval_ease(st.fade_ease, u)
+    st.last_fade_alpha = alpha
+    ar.sample_clip_to_pose(cur_clip, rig, &st.cur_cursor, st.cur_player.time, &st.scratch_b)
+    if st.use_snapshot_from {
+        blend_two(&st.from_snapshot, &st.scratch_b, alpha, null, out_pose)
+    } else {
+        let from_sd = def.states.ptr[st.from_state as i64]
+        let from_clip = clips[from_sd.clip_idx as i64]
+        ar.sample_clip_to_pose(from_clip, rig, &st.from_cursor, st.from_player.time, &st.scratch_a)
+        blend_two(&st.scratch_a, &st.scratch_b, alpha, null, out_pose)
+    }
+}
+
+/// Steps the state machine by `dt`, evaluates eligible transitions (supporting smooth
+/// mid-crossfade interruption with zero pop), emits non-duplicate gameplay events into
+/// `out_events`, and writes the final local pose into `out_pose`. Returns event count.
+up fn ControllerState.step(
+    self: *ControllerState,
+    def: *ControllerDef,
+    rig: *ar.Rig,
+    clips: []*ac.Clip,
+    dt: f64,
+    out_pose: *ar.Pose,
+    out_events: []ap.FiredEvent,
+) -> i64 {
+    // 1. Check highest-priority valid transition
+    let cur_sd = def.states.ptr[self.cur_state as i64]
+    let cur_clip = clips[cur_sd.clip_idx as i64]
+    let norm_t = if cur_clip.duration > 1e-9 { self.cur_player.time / cur_clip.duration } else { 1.0 }
+
+    var best_tr: i64 = -1
+    var best_prio: i32 = -2147483647
+    if self.state_time >= cur_sd.min_time {
+        loop i in 0..def.transitions.len {
+            let tr = def.transitions.ptr[i]
+            if tr.from_state >= 0 && tr.from_state != self.cur_state { continue }
+            if tr.to_state == self.cur_state { continue }
+            if tr.has_exit_window && (norm_t < tr.exit_start || norm_t > tr.exit_end) { continue }
+            if !check_condition(def, self, tr) { continue }
+            if tr.priority > best_prio {
+                best_prio = tr.priority
+                best_tr = i
+            }
+        }
+    }
+
+    if best_tr >= 0 {
+        let tr = def.transitions.ptr[best_tr]
+        // Consume trigger if applicable
+        if tr.param_idx >= 0 && tr.param_idx as i64 < def.param_kinds.len {
+            if def.param_kinds.ptr[tr.param_idx as i64] == ParamKind.Trigger {
+                self.params_bool.ptr[tr.param_idx as i64] = 0
+            }
+        }
+        // If interrupting an active crossfade, snapshot the current blended pose so there is zero pop!
+        if self.in_fade {
+            eval_current_pose(def, self, rig, clips, &self.from_snapshot)
+            self.use_snapshot_from = true
+        } else {
+            self.use_snapshot_from = false
+            self.from_state = self.cur_state
+            self.from_player = self.cur_player
+            let prev_clip = clips[cur_sd.clip_idx as i64]
+            self.from_cursor.prepare(prev_clip)
+        }
+
+        self.cur_state = tr.to_state
+        self.state_time = 0.0
+        let next_sd = def.states.ptr[self.cur_state as i64]
+        let next_clip = clips[next_sd.clip_idx as i64]
+        self.cur_player = ap.Player.new(next_sd.wrap)
+        self.cur_player.rate = next_sd.rate
+        self.cur_player.play()
+        self.cur_cursor.prepare(next_clip)
+
+        if tr.duration > 1e-9 {
+            self.in_fade = true
+            self.fade_elapsed = 0.0
+            self.fade_duration = tr.duration
+            self.fade_ease = tr.ease
+            self.last_fade_alpha = 0.0
+        } else {
+            self.in_fade = false
+            self.last_fade_alpha = 1.0
+        }
+    }
+
+    // 2. Advance active player(s) and emit events ONLY from the dominant player (no duplicate footsteps)
+    self.state_time += dt
+    let active_sd = def.states.ptr[self.cur_state as i64]
+    let active_clip = clips[active_sd.clip_idx as i64]
+    var emitted: i64 = 0
+
+    if self.in_fade {
+        self.fade_elapsed += dt
+        let u = if self.fade_duration > 1e-9 { self.fade_elapsed / self.fade_duration } else { 1.0 }
+        let alpha = eval_ease(self.fade_ease, u)
+        self.last_fade_alpha = alpha
+
+        var dummy_ev = [ap.FiredEvent {}; 1]
+        if alpha < 0.5 && !self.use_snapshot_from {
+            let from_sd = def.states.ptr[self.from_state as i64]
+            let from_clip = clips[from_sd.clip_idx as i64]
+            let r_from = self.from_player.advance(from_clip, dt, out_events)
+            emitted = r_from.events_emitted
+            _ = self.cur_player.advance(active_clip, dt, dummy_ev[0..0])
+        } else {
+            if !self.use_snapshot_from {
+                let from_sd = def.states.ptr[self.from_state as i64]
+                let from_clip = clips[from_sd.clip_idx as i64]
+                _ = self.from_player.advance(from_clip, dt, dummy_ev[0..0])
+            }
+            let r_cur = self.cur_player.advance(active_clip, dt, out_events)
+            emitted = r_cur.events_emitted
+        }
+
+        if self.fade_elapsed >= self.fade_duration {
+            self.in_fade = false
+            self.use_snapshot_from = false
+            self.last_fade_alpha = 1.0
+        }
+    } else {
+        let r = self.cur_player.advance(active_clip, dt, out_events)
+        emitted = r.events_emitted
+    }
+
+    // 3. Evaluate final pose
+    eval_current_pose(def, self, rig, clips, out_pose)
+    return emitted
+}

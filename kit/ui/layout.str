@@ -1,0 +1,992 @@
+//! Portable, renderer-independent responsive 2D UI layout engine (U2a, U2b, U2c).
+//!
+//! - Logical coordinates, top-left origin, `+x` right, `+y` down.
+//! - Explicit two-phase layout: `measure` (bottom-up intrinsic/constrained sizing with caching)
+//!   and `arrange` (top-down placement, safe-area insets, anchors/pivot, flex, grid, scroll).
+//! - Keeps fractional `f64` layout math until snapping final shared absolute edges once via
+//!   `px_f64(v, scale)` into `draw.PxRect`. Drawing, clipping, and hit testing share `node.px_rect`.
+//! - Separated dirty flags (`dirty_measure`, `dirty_arrange`, `dirty_paint`): tint/color changes
+//!   skip layout completely; moving an anchored/absolute marker skips child measurement.
+//! - Zero Windows, Vulkan, or font dependencies; text is measured via caller-supplied callback.
+use kit.math.geom
+use kit.ui.draw
+use std.math
+use std.mem
+use std.vec
+
+up type NodeId = distinct i32
+up let INVALID_NODE: NodeId = -1 as NodeId
+
+up type Visibility: u8 =
+    | Visible = 0
+    | Hidden = 1
+    | Collapsed = 2
+
+up type Display: u8 =
+    | Overlay = 0
+    | Row = 1
+    | Column = 2
+    | RowReverse = 3
+    | ColumnReverse = 4
+    | Grid = 5
+
+up type SizeUnit: u8 =
+    | Auto = 0
+    | Fixed = 1
+    | Percent = 2
+
+up type SizeSpec = {
+    unit: SizeUnit = SizeUnit.Auto,
+    value: f64 = 0.0,
+}
+
+up fn sz_auto() -> SizeSpec { return SizeSpec { unit: SizeUnit.Auto, value: 0.0 } }
+up fn sz_px(v: f64) -> SizeSpec { return SizeSpec { unit: SizeUnit.Fixed, value: v } }
+up fn sz_pct(p: f64) -> SizeSpec { return SizeSpec { unit: SizeUnit.Percent, value: p } }
+
+up type Align: u8 =
+    | Start = 0
+    | Center = 1
+    | End = 2
+    | Stretch = 3
+    | Baseline = 4
+
+up type Justify: u8 =
+    | Start = 0
+    | Center = 1
+    | End = 2
+    | SpaceBetween = 3
+    | SpaceAround = 4
+
+up type Overflow: u8 =
+    | Visible = 0
+    | Clip = 1
+    | Scroll = 2
+
+up type Edges = {
+    left: f64 = 0.0,
+    top: f64 = 0.0,
+    right: f64 = 0.0,
+    bottom: f64 = 0.0,
+}
+
+up fn edges_all(v: f64) -> Edges { return Edges { left: v, top: v, right: v, bottom: v } }
+up fn edges_xy(x: f64, y: f64) -> Edges { return Edges { left: x, top: y, right: x, bottom: y } }
+
+up type TrackKind: u8 =
+    | Fixed = 0
+    | Auto = 1
+    | Fr = 2
+
+up type TrackSpec = {
+    kind: TrackKind = TrackKind.Auto,
+    value: f64 = 0.0,
+}
+
+up fn track_px(v: f64) -> TrackSpec { return TrackSpec { kind: TrackKind.Fixed, value: v } }
+up fn track_auto() -> TrackSpec { return TrackSpec { kind: TrackKind.Auto, value: 0.0 } }
+up fn track_fr(f: f64) -> TrackSpec { return TrackSpec { kind: TrackKind.Fr, value: f } }
+
+up type TextMeasure = {
+    width: f64 = 0.0,
+    height: f64 = 0.0,
+    baseline: f64 = 0.0,
+}
+
+up type TextMeasurer = {
+    ctx: ?*u8 = null,
+    measure: ?fn(?*u8, NodeId, f64) -> TextMeasure = null,
+}
+
+/// Logical-to-physical rounding matching `controls.px`.
+up fn px_f64(value: f64, scale: f64) -> i32 {
+    let v = value * scale
+    return if v < 0.0 { (v - 0.5) as i32 } else { (v + 0.5) as i32 }
+}
+
+up fn snap_geom_rect(r: geom.Rect, scale: f64) -> draw.PxRect {
+    let l = px_f64(r.x, scale)
+    let t = px_f64(r.y, scale)
+    let ri = px_f64(r.x + r.w, scale)
+    let b = px_f64(r.y + r.h, scale)
+    if l >= ri || t >= b { return draw.px_rect(l, t, l, t) }
+    return draw.px_rect(l, t, ri, b)
+}
+
+up type LayoutStyle = {
+    display: Display = Display.Overlay,
+    visibility: Visibility = Visibility.Visible,
+    overflow: Overflow = Overflow.Visible,
+
+    width: SizeSpec = SizeSpec {},
+    height: SizeSpec = SizeSpec {},
+    min_width: f64 = 0.0,
+    min_height: f64 = 0.0,
+    max_width: f64 = 1e9,
+    max_height: f64 = 1e9,
+    aspect_ratio: f64 = 0.0, // >0: width / height
+
+    padding: Edges = Edges {},
+    margin: Edges = Edges {},
+    row_gap: f64 = 0.0,
+    col_gap: f64 = 0.0,
+
+    // Alignment
+    align_items: Align = Align.Stretch,
+    justify_content: Justify = Justify.Start,
+    align_self: ?Align = null,
+
+    // Anchoring / absolute positioning inside parent content box
+    positioned: bool = false,
+    anchor_x: f64 = 0.0, // 0=left, 0.5=center, 1=right
+    anchor_y: f64 = 0.0, // 0=top,  0.5=center, 1=bottom
+    pivot_x: f64 = 0.0,
+    pivot_y: f64 = 0.0,
+    offset_x: f64 = 0.0,
+    offset_y: f64 = 0.0,
+
+    // Flex (U2b)
+    flex_basis: SizeSpec = SizeSpec {},
+    flex_grow: f64 = 0.0,
+    flex_shrink: f64 = 1.0,
+    flex_wrap: bool = false,
+
+    // Grid (U2c)
+    grid_cols: [16]TrackSpec = [TrackSpec {}; 16],
+    grid_col_count: i32 = 0,
+    grid_rows: [16]TrackSpec = [TrackSpec {}; 16],
+    grid_row_count: i32 = 0,
+    grid_col: i32 = -1,
+    grid_row: i32 = -1,
+    grid_col_span: i32 = 1,
+    grid_row_span: i32 = 1,
+}
+
+up type Node = {
+    id: NodeId = INVALID_NODE,
+    user_id: i64 = 0,
+    alive: bool = true,
+    is_text: bool = false,
+    style: LayoutStyle = LayoutStyle {},
+
+    // Intrusive tree links
+    parent: i32 = -1,
+    first_child: i32 = -1,
+    last_child: i32 = -1,
+    next_sibling: i32 = -1,
+    prev_sibling: i32 = -1,
+
+    // Scroll state
+    scroll_x: f64 = 0.0,
+    scroll_y: f64 = 0.0,
+    content_w: f64 = 0.0,
+    content_h: f64 = 0.0,
+
+    // Cached measurement & arranged bounds
+    meas_avail_w: f64 = -1.0,
+    meas_avail_h: f64 = -1.0,
+    meas_w: f64 = 0.0,
+    meas_h: f64 = 0.0,
+    baseline: f64 = 0.0,
+
+    rect: geom.Rect = geom.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    px_rect: draw.PxRect = draw.PxRect {},
+    clip_px: draw.PxRect = draw.PxRect {},
+
+    // Separated invalidation flags
+    dirty_measure: bool = true,
+    dirty_arrange: bool = true,
+    dirty_paint: bool = true,
+}
+
+up type Tree = {
+    nodes: vec.Vec[Node],
+    root: NodeId = INVALID_NODE,
+    scale: f64 = 1.0,
+    viewport_w: f64 = 0.0,
+    viewport_h: f64 = 0.0,
+    safe_insets: Edges = Edges {},
+    measure_calls: i64 = 0,
+    arrange_calls: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn Tree.new(alloc: mem.Allocator) -> Tree {
+    return Tree { nodes: vec.Vec.new[Node](alloc), alloc: alloc }
+}
+
+up fn Tree.free(t: *Tree) {
+    t.nodes.free()
+    t.root = INVALID_NODE
+}
+
+up fn Tree.clear(t: *Tree) {
+    t.nodes.len = 0
+    t.root = INVALID_NODE
+    t.measure_calls = 0
+    t.arrange_calls = 0
+}
+
+up fn Tree.create(t: *Tree, style: LayoutStyle) -> NodeId {
+    let idx = t.nodes.len as i32
+    let id = idx as NodeId
+    t.nodes.push(Node { id: id, style: style })
+    if t.root == INVALID_NODE { t.root = id }
+    return id
+}
+
+up fn Tree.node(t: *Tree, id: NodeId) -> ?*Node {
+    let i = id as i32 as i64
+    if i < 0 || i >= t.nodes.len || !t.nodes.ptr[i].alive { return null }
+    return &t.nodes.ptr[i]
+}
+
+up fn Tree.mark_measure_dirty(t: *Tree, id: NodeId) {
+    var cur = id as i32
+    loop cur >= 0 && (cur as i64) < t.nodes.len {
+        let n = &t.nodes.ptr[cur as i64]
+        n.dirty_measure = true
+        n.dirty_arrange = true
+        n.dirty_paint = true
+        cur = n.parent
+    }
+}
+
+up fn Tree.mark_arrange_dirty(t: *Tree, id: NodeId) {
+    var cur = id as i32
+    loop cur >= 0 && (cur as i64) < t.nodes.len {
+        let n = &t.nodes.ptr[cur as i64]
+        n.dirty_arrange = true
+        n.dirty_paint = true
+        cur = n.parent
+    }
+}
+
+up fn Tree.mark_paint_dirty(t: *Tree, id: NodeId) {
+    let n = t.node(id)
+    if n != null { n.dirty_paint = true }
+}
+
+up fn Tree.append_child(t: *Tree, parent_id: NodeId, child_id: NodeId) -> bool {
+    let pi = parent_id as i32
+    let ci = child_id as i32
+    if pi < 0 || ci < 0 || pi == ci || (pi as i64) >= t.nodes.len || (ci as i64) >= t.nodes.len { return false }
+    // Prevent cycle
+    var anc = pi
+    loop anc >= 0 {
+        if anc == ci { return false }
+        anc = t.nodes.ptr[anc as i64].parent
+    }
+    let ch = &t.nodes.ptr[ci as i64]
+    if ch.parent >= 0 { return false }
+    let par = &t.nodes.ptr[pi as i64]
+    ch.parent = pi
+    ch.prev_sibling = par.last_child
+    ch.next_sibling = -1
+    if par.last_child >= 0 {
+        t.nodes.ptr[par.last_child as i64].next_sibling = ci
+    } else {
+        par.first_child = ci
+    }
+    par.last_child = ci
+    t.mark_measure_dirty(parent_id)
+    return true
+}
+
+/// Moves an anchored/positioned node without triggering child re-measurement.
+up fn Tree.set_offset(t: *Tree, id: NodeId, ox: f64, oy: f64) {
+    let n = t.node(id)
+    if n == null { return }
+    if n.style.offset_x == ox && n.style.offset_y == oy { return }
+    n.style.offset_x = ox
+    n.style.offset_y = oy
+    t.mark_arrange_dirty(id)
+}
+
+/// Updates scroll offset (clamped to content bounds during arrange) without re-measuring children.
+up fn Tree.set_scroll(t: *Tree, id: NodeId, sx: f64, sy: f64) {
+    let n = t.node(id)
+    if n == null { return }
+    n.scroll_x = sx
+    n.scroll_y = sy
+    t.mark_arrange_dirty(id)
+}
+
+fn resolve_size(spec: SizeSpec, avail: f64, fallback: f64) -> f64 {
+    match spec.unit {
+        SizeUnit.Fixed => return spec.value,
+        SizeUnit.Percent => return if avail >= 0.0 { avail * (spec.value * 0.01) } else { fallback },
+        SizeUnit.Auto => return fallback,
+    }
+}
+
+fn clamp_size(v: f64, lo: f64, hi: f64) -> f64 {
+    var r = if v < lo { lo } else { v }
+    if r > hi { r = hi }
+    return if r < 0.0 { 0.0 } else { r }
+}
+
+fn is_row(d: Display) -> bool { return d == Display.Row || d == Display.RowReverse }
+fn is_col(d: Display) -> bool { return d == Display.Column || d == Display.ColumnReverse }
+fn is_reverse(d: Display) -> bool { return d == Display.RowReverse || d == Display.ColumnReverse }
+
+fn measure_node(t: *Tree, idx: i32, avail_w: f64, avail_h: f64, tm: TextMeasurer) {
+    let n = &t.nodes.ptr[idx as i64]
+    if n.style.visibility == Visibility.Collapsed {
+        n.meas_w = 0.0
+        n.meas_h = 0.0
+        n.baseline = 0.0
+        n.dirty_measure = false
+        return
+    }
+    if !n.dirty_measure && math.abs_f64(n.meas_avail_w - avail_w) < 1e-6 && math.abs_f64(n.meas_avail_h - avail_h) < 1e-6 {
+        return
+    }
+    t.measure_calls += 1
+    n.meas_avail_w = avail_w
+    n.meas_avail_h = avail_h
+
+    let st = n.style
+    let pad_w = st.padding.left + st.padding.right
+    let pad_h = st.padding.top + st.padding.bottom
+    let has_def_w = st.width.unit == SizeUnit.Fixed || (st.width.unit == SizeUnit.Percent && avail_w >= 0.0)
+    let has_def_h = st.height.unit == SizeUnit.Fixed || (st.height.unit == SizeUnit.Percent && avail_h >= 0.0)
+    let inner_avail_w = if has_def_w {
+        math.max_f64(0.0, clamp_size(resolve_size(st.width, avail_w, 0.0), st.min_width, st.max_width) - pad_w)
+    } else if avail_w >= 0.0 {
+        math.max_f64(0.0, math.min_f64(avail_w, st.max_width) - pad_w)
+    } else {
+        -1.0
+    }
+    let inner_avail_h = if has_def_h {
+        math.max_f64(0.0, clamp_size(resolve_size(st.height, avail_h, 0.0), st.min_height, st.max_height) - pad_h)
+    } else if avail_h >= 0.0 {
+        math.max_f64(0.0, math.min_f64(avail_h, st.max_height) - pad_h)
+    } else {
+        -1.0
+    }
+
+    var content_w = 0.0
+    var content_h = 0.0
+    var base = 0.0
+
+    if n.is_text {
+        let cb = tm.measure
+        if cb != null {
+            let m = cb(tm.ctx, n.id, inner_avail_w)
+            content_w = m.width
+            content_h = m.height
+            base = m.baseline
+        }
+    } else if is_row(st.display) || is_col(st.display) {
+        let horiz = is_row(st.display)
+        let main_gap = if horiz { st.col_gap } else { st.row_gap }
+        var main_sum = 0.0
+        var cross_max = 0.0
+        var count: i64 = 0
+        var ch = n.first_child
+        loop ch >= 0 {
+            let cn = &t.nodes.ptr[ch as i64]
+            if cn.style.visibility != Visibility.Collapsed && !cn.style.positioned {
+                let cmw = cn.style.margin.left + cn.style.margin.right
+                let cmh = cn.style.margin.top + cn.style.margin.bottom
+                let cw_avail = if inner_avail_w >= 0.0 { math.max_f64(0.0, inner_avail_w - cmw) } else { -1.0 }
+                let ch_avail = if inner_avail_h >= 0.0 { math.max_f64(0.0, inner_avail_h - cmh) } else { -1.0 }
+                measure_node(t, ch, cw_avail, ch_avail, tm)
+                let c = &t.nodes.ptr[ch as i64]
+                let ow = c.meas_w + cmw
+                let oh = c.meas_h + cmh
+                if horiz {
+                    if count > 0 { main_sum += main_gap }
+                    main_sum += ow
+                    if oh > cross_max { cross_max = oh }
+                    if c.baseline > base { base = c.baseline }
+                } else {
+                    if count > 0 { main_sum += main_gap }
+                    main_sum += oh
+                    if ow > cross_max { cross_max = ow }
+                    if count == 0 { base = c.baseline }
+                }
+                count += 1
+            } else if cn.style.visibility != Visibility.Collapsed && cn.style.positioned {
+                measure_node(t, ch, inner_avail_w, inner_avail_h, tm)
+            }
+            ch = t.nodes.ptr[ch as i64].next_sibling
+        }
+        content_w = if horiz { main_sum } else { cross_max }
+        content_h = if horiz { cross_max } else { main_sum }
+    } else if st.display == Display.Grid {
+        // Measure children for grid intrinsic sizing
+        var ch = n.first_child
+        var max_w = 0.0
+        var max_h = 0.0
+        var sum_h = 0.0
+        var cols = if st.grid_col_count > 0 { st.grid_col_count as i64 } else { 1 as i64 }
+        var col_i: i64 = 0
+        var row_h = 0.0
+        loop ch >= 0 {
+            let cn = &t.nodes.ptr[ch as i64]
+            if cn.style.visibility != Visibility.Collapsed {
+                measure_node(t, ch, inner_avail_w, inner_avail_h, tm)
+                let c = &t.nodes.ptr[ch as i64]
+                if !c.style.positioned {
+                    let ow = c.meas_w + c.style.margin.left + c.style.margin.right
+                    let oh = c.meas_h + c.style.margin.top + c.style.margin.bottom
+                    if ow > max_w { max_w = ow }
+                    if oh > row_h { row_h = oh }
+                    col_i += 1
+                    if col_i >= cols {
+                        if sum_h > 0.0 { sum_h += st.row_gap }
+                        sum_h += row_h
+                        row_h = 0.0
+                        col_i = 0
+                    }
+                }
+            }
+            ch = t.nodes.ptr[ch as i64].next_sibling
+        }
+        if col_i > 0 {
+            if sum_h > 0.0 { sum_h += st.row_gap }
+            sum_h += row_h
+        }
+        content_w = if inner_avail_w >= 0.0 { inner_avail_w } else { max_w * cols as f64 + st.col_gap * (cols - 1) as f64 }
+        content_h = sum_h
+        if max_h > content_h { content_h = max_h }
+    } else {
+        // Overlay: size to largest non-positioned child
+        var ch = n.first_child
+        loop ch >= 0 {
+            let cn = &t.nodes.ptr[ch as i64]
+            if cn.style.visibility != Visibility.Collapsed {
+                measure_node(t, ch, inner_avail_w, inner_avail_h, tm)
+                let c = &t.nodes.ptr[ch as i64]
+                if !c.style.positioned {
+                    let ow = c.meas_w + c.style.margin.left + c.style.margin.right
+                    let oh = c.meas_h + c.style.margin.top + c.style.margin.bottom
+                    if ow > content_w { content_w = ow }
+                    if oh > content_h { content_h = oh }
+                    if c.baseline > base { base = c.baseline }
+                }
+            }
+            ch = t.nodes.ptr[ch as i64].next_sibling
+        }
+    }
+
+    var w = resolve_size(st.width, avail_w, content_w + pad_w)
+    var h = resolve_size(st.height, avail_h, content_h + pad_h)
+    if st.aspect_ratio > 0.0 {
+        if has_def_w && !has_def_h {
+            h = w / st.aspect_ratio
+        } else if has_def_h && !has_def_w {
+            w = h * st.aspect_ratio
+        }
+    }
+    let out = &t.nodes.ptr[idx as i64]
+    out.meas_w = clamp_size(w, st.min_width, st.max_width)
+    out.meas_h = clamp_size(h, st.min_height, st.max_height)
+    out.baseline = if base > 0.0 { base + st.padding.top } else { out.meas_h }
+    out.dirty_measure = false
+}
+
+snode arrange_group {
+fn arrange_flex(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip: draw.PxRect, tm: TextMeasurer) {
+    let st = t.nodes.ptr[idx as i64].style
+    let horiz = is_row(st.display)
+    let rev = is_reverse(st.display)
+    let main_avail = if horiz { cw } else { ch }
+    let cross_avail = if horiz { ch } else { cw }
+    let main_gap = if horiz { st.col_gap } else { st.row_gap }
+    let cross_gap = if horiz { st.row_gap } else { st.col_gap }
+
+    var kids = vec.Vec.new[i32](t.alloc)
+    defer kids.free()
+    var cur = t.nodes.ptr[idx as i64].first_child
+    loop cur >= 0 {
+        let kn = &t.nodes.ptr[cur as i64]
+        if kn.style.visibility != Visibility.Collapsed && !kn.style.positioned {
+            kids.push(cur)
+        }
+        cur = kn.next_sibling
+    }
+    if rev && kids.len > 1 {
+        loop i in 0..(kids.len / 2) {
+            let j = kids.len - 1 - i
+            let tmp = kids.ptr[i]
+            kids.ptr[i] = kids.ptr[j]
+            kids.ptr[j] = tmp
+        }
+    }
+
+    var sizes = vec.Vec.new[f64](t.alloc)
+    var locked = vec.Vec.new[u8](t.alloc)
+    defer sizes.free()
+    defer locked.free()
+
+    var line_start: i64 = 0
+    var cross_cursor = 0.0
+    var max_main_used = 0.0
+
+    loop line_start < kids.len {
+        // Determine line slice (single line unless flex_wrap is true)
+        var line_end = line_start
+        var line_basis_sum = 0.0
+        loop line_end < kids.len {
+            let ki = kids.ptr[line_end]
+            let kn = &t.nodes.ptr[ki as i64]
+            let m_main = if horiz { kn.style.margin.left + kn.style.margin.right } else { kn.style.margin.top + kn.style.margin.bottom }
+            let basis_spec = if kn.style.flex_basis.unit != SizeUnit.Auto { kn.style.flex_basis } else if horiz { kn.style.width } else { kn.style.height }
+            let base_sz = resolve_size(basis_spec, main_avail, if horiz { kn.meas_w } else { kn.meas_h })
+            let item_need = base_sz + m_main + (if line_end > line_start { main_gap } else { 0.0 })
+            if st.flex_wrap && line_end > line_start && line_basis_sum + item_need > main_avail + 1e-6 {
+                break
+            }
+            line_basis_sum += item_need
+            line_end += 1
+        }
+        let line_cnt = line_end - line_start
+        sizes.len = 0
+        locked.len = 0
+        var total_margins_gaps = if line_cnt > 1 { main_gap * (line_cnt - 1) as f64 } else { 0.0 }
+
+        loop li in 0..line_cnt {
+            let ki = kids.ptr[line_start + li]
+            let kn = &t.nodes.ptr[ki as i64]
+            let m_main = if horiz { kn.style.margin.left + kn.style.margin.right } else { kn.style.margin.top + kn.style.margin.bottom }
+            total_margins_gaps += m_main
+            let basis_spec = if kn.style.flex_basis.unit != SizeUnit.Auto { kn.style.flex_basis } else if horiz { kn.style.width } else { kn.style.height }
+            let base_sz = resolve_size(basis_spec, main_avail, if horiz { kn.meas_w } else { kn.meas_h })
+            sizes.push(base_sz)
+            locked.push(0 as u8)
+        }
+
+        // Flex grow / shrink with iterative min/max clamping & redistribution
+        let avail_for_items = math.max_f64(0.0, main_avail - total_margins_gaps)
+        loop _ in 0..8 {
+            var sum_sz = 0.0
+            loop li in 0..line_cnt { sum_sz += sizes.ptr[li] }
+            let free = avail_for_items - sum_sz
+            if math.abs_f64(free) <= 1e-6 { break }
+
+            var weight_sum = 0.0
+            loop li in 0..line_cnt {
+                if locked.ptr[li] != 0 { continue }
+                let kn = &t.nodes.ptr[kids.ptr[line_start + li] as i64]
+                if free > 0.0 {
+                    weight_sum += math.max_f64(0.0, kn.style.flex_grow)
+                } else {
+                    weight_sum += math.max_f64(0.0, kn.style.flex_shrink)
+                }
+            }
+            if weight_sum <= 1e-9 { break }
+
+            var clamped_any = false
+            loop li in 0..line_cnt {
+                if locked.ptr[li] != 0 { continue }
+                let kn = &t.nodes.ptr[kids.ptr[line_start + li] as i64]
+                let w_f = if free > 0.0 { math.max_f64(0.0, kn.style.flex_grow) } else { math.max_f64(0.0, kn.style.flex_shrink) }
+                if w_f <= 0.0 { continue }
+                let min_m = if horiz { kn.style.min_width } else { kn.style.min_height }
+                let max_m = if horiz { kn.style.max_width } else { kn.style.max_height }
+                let next_s = sizes.ptr[li] + free * (w_f / weight_sum)
+                if next_s < min_m {
+                    sizes.ptr[li] = min_m
+                    locked.ptr[li] = 1
+                    clamped_any = true
+                } else if next_s > max_m {
+                    sizes.ptr[li] = max_m
+                    locked.ptr[li] = 1
+                    clamped_any = true
+                } else {
+                    sizes.ptr[li] = next_s
+                }
+            }
+            if !clamped_any { break }
+        }
+
+        // Re-measure wrapping text children under their resolved main width if horizontal
+        var line_cross = 0.0
+        var line_base = 0.0
+        var final_main_sum = total_margins_gaps
+        loop li in 0..line_cnt {
+            let ki = kids.ptr[line_start + li]
+            let resolved_m = sizes.ptr[li]
+            final_main_sum += resolved_m
+            if horiz {
+                let kn = &t.nodes.ptr[ki as i64]
+                if kn.is_text && math.abs_f64(kn.meas_avail_w - resolved_m) > 0.5 {
+                    kn.dirty_measure = true
+                    measure_node(t, ki, resolved_m, cross_avail, tm)
+                }
+            }
+            let c = &t.nodes.ptr[ki as i64]
+            let c_cross = if horiz { c.meas_h + c.style.margin.top + c.style.margin.bottom } else { c.meas_w + c.style.margin.left + c.style.margin.right }
+            if c_cross > line_cross { line_cross = c_cross }
+            if c.baseline > line_base { line_base = c.baseline }
+        }
+        // A single-line container's line is its whole inner cross size (CSS flexbox 9.4), so
+        // `center` and `end` place children within the container, not within the tallest child.
+        if !st.flex_wrap && cross_avail > line_cross {
+            line_cross = cross_avail
+        }
+        if final_main_sum > max_main_used { max_main_used = final_main_sum }
+
+        // Main-axis justify offset & spacing
+        let extra = math.max_f64(0.0, main_avail - final_main_sum)
+        var main_cursor = 0.0
+        var extra_gap = 0.0
+        match st.justify_content {
+            Justify.Start => {}
+            Justify.Center => main_cursor = extra * 0.5
+            Justify.End => main_cursor = extra
+            Justify.SpaceBetween => {
+                if line_cnt > 1 { extra_gap = extra / (line_cnt - 1) as f64 }
+            }
+            Justify.SpaceAround => {
+                if line_cnt > 0 {
+                    extra_gap = extra / line_cnt as f64
+                    main_cursor = extra_gap * 0.5
+                }
+            }
+        }
+
+        // Arrange each child on this line
+        loop li in 0..line_cnt {
+            let ki = kids.ptr[line_start + li]
+            let kn = &t.nodes.ptr[ki as i64]
+            let al_opt = kn.style.align_self
+            let al = if al_opt != null { al_opt } else { st.align_items }
+            let m = kn.style.margin
+
+            var rw = 0.0
+            var rh = 0.0
+            var rx = 0.0
+            var ry = 0.0
+
+            if horiz {
+                rw = sizes.ptr[li]
+                let nat_h = clamp_size(resolve_size(kn.style.height, line_cross - m.top - m.bottom, kn.meas_h), kn.style.min_height, kn.style.max_height)
+                rh = if al == Align.Stretch && kn.style.height.unit == SizeUnit.Auto {
+                    clamp_size(line_cross - m.top - m.bottom, kn.style.min_height, kn.style.max_height)
+                } else {
+                    nat_h
+                }
+                rx = cx + main_cursor + m.left
+                var dy = m.top
+                if al == Align.Center { dy = (line_cross - rh) * 0.5 } else if al == Align.End { dy = line_cross - rh - m.bottom } else if al == Align.Baseline { dy = math.max_f64(m.top, line_base - kn.baseline) }
+                ry = cy + cross_cursor + dy
+                main_cursor += m.left + rw + m.right + main_gap + extra_gap
+            } else {
+                rh = sizes.ptr[li]
+                let nat_w = clamp_size(resolve_size(kn.style.width, line_cross - m.left - m.right, kn.meas_w), kn.style.min_width, kn.style.max_width)
+                rw = if al == Align.Stretch && kn.style.width.unit == SizeUnit.Auto {
+                    clamp_size(line_cross - m.left - m.right, kn.style.min_width, kn.style.max_width)
+                } else {
+                    nat_w
+                }
+                var dx = m.left
+                if al == Align.Center { dx = (line_cross - rw) * 0.5 } else if al == Align.End { dx = line_cross - rw - m.right }
+                rx = cx + cross_cursor + dx
+                ry = cy + main_cursor + m.top
+                main_cursor += m.top + rh + m.bottom + main_gap + extra_gap
+            }
+            arrange_node(t, ki, geom.Rect.new(rx, ry, rw, rh), eff_clip, tm)
+        }
+
+        cross_cursor += line_cross + cross_gap
+        line_start = line_end
+    }
+
+    let par = &t.nodes.ptr[idx as i64]
+    par.content_w = if horiz { max_main_used } else { math.max_f64(0.0, cross_cursor - cross_gap) }
+    par.content_h = if horiz { math.max_f64(0.0, cross_cursor - cross_gap) } else { max_main_used }
+}
+
+fn arrange_grid(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip: draw.PxRect, tm: TextMeasurer) {
+    let st = t.nodes.ptr[idx as i64].style
+    let ncols = if st.grid_col_count > 0 { st.grid_col_count as i64 } else { 1 as i64 }
+    var col_w: [16]f64 = [0.0; 16]
+    var col_x: [16]f64 = [0.0; 16]
+
+    // 1. Collect grid items and assign (col, row) positions (explicit or auto-placed)
+    var kids = vec.Vec.new[i32](t.alloc)
+    var kcol = vec.Vec.new[i32](t.alloc)
+    var krow = vec.Vec.new[i32](t.alloc)
+    defer kids.free()
+    defer kcol.free()
+    defer krow.free()
+
+    var auto_c: i32 = 0
+    var auto_r: i32 = 0
+    var max_row: i32 = 0
+    var cur = t.nodes.ptr[idx as i64].first_child
+    loop cur >= 0 {
+        let kn = &t.nodes.ptr[cur as i64]
+        if kn.style.visibility != Visibility.Collapsed && !kn.style.positioned {
+            let cspan = if kn.style.grid_col_span > 0 { kn.style.grid_col_span } else { 1 as i32 }
+            let rspan = if kn.style.grid_row_span > 0 { kn.style.grid_row_span } else { 1 as i32 }
+            var gc = kn.style.grid_col
+            var gr = kn.style.grid_row
+            if gc < 0 || gr < 0 {
+                if auto_c + cspan > ncols as i32 && auto_c > 0 {
+                    auto_c = 0
+                    auto_r += 1
+                }
+                gc = auto_c
+                gr = auto_r
+                auto_c += cspan
+                if auto_c >= ncols as i32 {
+                    auto_c = 0
+                    auto_r += 1
+                }
+            }
+            if gc >= ncols as i32 { gc = ncols as i32 - 1 }
+            kids.push(cur)
+            kcol.push(gc)
+            krow.push(gr)
+            if gr + rspan > max_row { max_row = gr + rspan }
+        }
+        cur = kn.next_sibling
+    }
+    let nrows = if (max_row as i64) > (st.grid_row_count as i64) { max_row as i64 } else { st.grid_row_count as i64 }
+
+    // 2. Resolve column track widths: Fixed -> Auto -> Fr
+    var used_w = if ncols > 1 { st.col_gap * (ncols - 1) as f64 } else { 0.0 }
+    var total_fr = 0.0
+    loop c in 0..ncols {
+        let tr = st.grid_cols[c]
+        if tr.kind == TrackKind.Fixed {
+            col_w[c] = math.max_f64(0.0, tr.value)
+            used_w += col_w[c]
+        } else if tr.kind == TrackKind.Auto {
+            var mw = 0.0
+            loop i in 0..kids.len {
+                let kn = &t.nodes.ptr[kids.ptr[i] as i64]
+                if kcol.ptr[i] as i64 == c && kn.style.grid_col_span <= 1 {
+                    let ow = kn.meas_w + kn.style.margin.left + kn.style.margin.right
+                    if ow > mw { mw = ow }
+                }
+            }
+            col_w[c] = mw
+            used_w += mw
+        } else {
+            total_fr += math.max_f64(0.0, tr.value)
+        }
+    }
+    let rem_w = math.max_f64(0.0, cw - used_w)
+    if total_fr > 1e-9 {
+        loop c in 0..ncols {
+            if st.grid_cols[c].kind == TrackKind.Fr {
+                col_w[c] = rem_w * (math.max_f64(0.0, st.grid_cols[c].value) / total_fr)
+            }
+        }
+    }
+    var x_acc = 0.0
+    loop c in 0..ncols {
+        col_x[c] = x_acc
+        x_acc += col_w[c] + st.col_gap
+    }
+
+    // 3. Resolve row track heights
+    var row_h = vec.Vec.new[f64](t.alloc)
+    var row_y = vec.Vec.new[f64](t.alloc)
+    defer row_h.free()
+    defer row_y.free()
+    loop r in 0..nrows {
+        if r < st.grid_row_count as i64 && st.grid_rows[r].kind == TrackKind.Fixed {
+            row_h.push(math.max_f64(0.0, st.grid_rows[r].value))
+        } else {
+            var mh = 0.0
+            loop i in 0..kids.len {
+                let ki = kids.ptr[i]
+                let kn = &t.nodes.ptr[ki as i64]
+                if krow.ptr[i] as i64 == r && kn.style.grid_row_span <= 1 {
+                    let c0 = kcol.ptr[i] as i64
+                    var cspan = if kn.style.grid_col_span > 0 { kn.style.grid_col_span as i64 } else { 1 as i64 }
+                    if c0 + cspan > ncols { cspan = ncols - c0 }
+                    var cell_w = 0.0
+                    loop s in 0..cspan {
+                        if s > 0 { cell_w += st.col_gap }
+                        cell_w += col_w[c0 + s]
+                    }
+                    if kn.is_text && math.abs_f64(kn.meas_avail_w - cell_w) > 0.5 {
+                        kn.dirty_measure = true
+                        measure_node(t, ki, cell_w, ch, tm)
+                    }
+                    let c2 = &t.nodes.ptr[ki as i64]
+                    let oh = c2.meas_h + c2.style.margin.top + c2.style.margin.bottom
+                    if oh > mh { mh = oh }
+                }
+            }
+            row_h.push(mh)
+        }
+    }
+    var y_acc = 0.0
+    loop r in 0..nrows {
+        row_y.push(y_acc)
+        y_acc += row_h.ptr[r] + st.row_gap
+    }
+
+    // 4. Place each grid item
+    loop i in 0..kids.len {
+        let ki = kids.ptr[i]
+        let kn = &t.nodes.ptr[ki as i64]
+        let c0 = kcol.ptr[i] as i64
+        let r0 = krow.ptr[i] as i64
+        var cspan = if kn.style.grid_col_span > 0 { kn.style.grid_col_span as i64 } else { 1 as i64 }
+        var rspan = if kn.style.grid_row_span > 0 { kn.style.grid_row_span as i64 } else { 1 as i64 }
+        if c0 + cspan > ncols { cspan = ncols - c0 }
+        if r0 + rspan > nrows { rspan = nrows - r0 }
+
+        var cell_w = 0.0
+        loop s in 0..cspan { if s > 0 { cell_w += st.col_gap }; cell_w += col_w[c0 + s] }
+        var cell_h = 0.0
+        loop s in 0..rspan { if s > 0 { cell_h += st.row_gap }; cell_h += row_h.ptr[r0 + s] }
+
+        let m = kn.style.margin
+        let rx = cx + col_x[c0] + m.left
+        let ry = cy + row_y.ptr[r0] + m.top
+        let rw = math.max_f64(0.0, cell_w - m.left - m.right)
+        let rh = math.max_f64(0.0, cell_h - m.top - m.bottom)
+        arrange_node(t, ki, geom.Rect.new(rx, ry, rw, rh), eff_clip, tm)
+    }
+
+    let par = &t.nodes.ptr[idx as i64]
+    par.content_w = math.max_f64(0.0, x_acc - st.col_gap)
+    par.content_h = math.max_f64(0.0, y_acc - st.row_gap)
+}
+
+    fn arrange_node(t: *Tree, idx: i32, bounds: geom.Rect, parent_clip: draw.PxRect, tm: TextMeasurer) {
+        t.arrange_calls += 1
+        let n = &t.nodes.ptr[idx as i64]
+        n.rect = bounds
+        n.px_rect = snap_geom_rect(bounds, t.scale)
+        let st = n.style
+        let eff_clip = if st.overflow != Overflow.Visible {
+            draw.PxRect.intersect(parent_clip, n.px_rect)
+        } else {
+            parent_clip
+        }
+        n.clip_px = eff_clip
+        n.dirty_arrange = false
+
+        if st.visibility == Visibility.Collapsed { return }
+
+        let cx = bounds.x + st.padding.left - (if st.overflow == Overflow.Scroll { n.scroll_x } else { 0.0 })
+        let cy = bounds.y + st.padding.top - (if st.overflow == Overflow.Scroll { n.scroll_y } else { 0.0 })
+        let cw = math.max_f64(0.0, bounds.w - st.padding.left - st.padding.right)
+        let ch = math.max_f64(0.0, bounds.h - st.padding.top - st.padding.bottom)
+
+        if is_row(st.display) || is_col(st.display) {
+            arrange_flex(t, idx, cx, cy, cw, ch, eff_clip, tm)
+        } else if st.display == Display.Grid {
+            arrange_grid(t, idx, cx, cy, cw, ch, eff_clip, tm)
+        } else {
+            // Overlay non-positioned children
+            var max_w = 0.0
+            var max_h = 0.0
+            var kid = t.nodes.ptr[idx as i64].first_child
+            loop kid >= 0 {
+                let kn = &t.nodes.ptr[kid as i64]
+                if kn.style.visibility != Visibility.Collapsed && !kn.style.positioned {
+                    let m = kn.style.margin
+                    let rw = clamp_size(resolve_size(kn.style.width, cw - m.left - m.right, kn.meas_w), kn.style.min_width, kn.style.max_width)
+                    let rh = clamp_size(resolve_size(kn.style.height, ch - m.top - m.bottom, kn.meas_h), kn.style.min_height, kn.style.max_height)
+                    arrange_node(t, kid, geom.Rect.new(cx + m.left, cy + m.top, rw, rh), eff_clip, tm)
+                    if rw + m.left + m.right > max_w { max_w = rw + m.left + m.right }
+                    if rh + m.top + m.bottom > max_h { max_h = rh + m.top + m.bottom }
+                }
+                kid = t.nodes.ptr[kid as i64].next_sibling
+            }
+            t.nodes.ptr[idx as i64].content_w = max_w
+            t.nodes.ptr[idx as i64].content_h = max_h
+        }
+
+        // Positioned / anchored children (relative to un-scrolled parent content box)
+        let acx = bounds.x + st.padding.left
+        let acy = bounds.y + st.padding.top
+        var kid = t.nodes.ptr[idx as i64].first_child
+        loop kid >= 0 {
+            let kn = &t.nodes.ptr[kid as i64]
+            if kn.style.visibility != Visibility.Collapsed && kn.style.positioned {
+                let rw = clamp_size(resolve_size(kn.style.width, cw, kn.meas_w), kn.style.min_width, kn.style.max_width)
+                let rh = clamp_size(resolve_size(kn.style.height, ch, kn.meas_h), kn.style.min_height, kn.style.max_height)
+                let ax = acx + cw * kn.style.anchor_x + kn.style.offset_x - rw * kn.style.pivot_x
+                let ay = acy + ch * kn.style.anchor_y + kn.style.offset_y - rh * kn.style.pivot_y
+                arrange_node(t, kid, geom.Rect.new(ax, ay, rw, rh), eff_clip, tm)
+            }
+            kid = t.nodes.ptr[kid as i64].next_sibling
+        }
+    }
+}
+
+/// Runs measure (only for dirty subtrees) and arrange (only if dirty) for the tree.
+up fn Tree.layout(
+    t: *Tree,
+    viewport_w_px: i32,
+    viewport_h_px: i32,
+    scale: f64,
+    safe_insets: Edges,
+    tm: TextMeasurer,
+) -> bool {
+    if viewport_w_px <= 0 || viewport_h_px <= 0 || !(scale > 0.0) || t.root == INVALID_NODE { return false }
+    let log_w = viewport_w_px as f64 / scale
+    let log_h = viewport_h_px as f64 / scale
+    let root_idx = t.root as i32
+    let size_changed = math.abs_f64(t.viewport_w - log_w) > 1e-6 ||
+                       math.abs_f64(t.viewport_h - log_h) > 1e-6 ||
+                       math.abs_f64(t.scale - scale) > 1e-6 ||
+                       t.safe_insets.left != safe_insets.left ||
+                       t.safe_insets.top != safe_insets.top ||
+                       t.safe_insets.right != safe_insets.right ||
+                       t.safe_insets.bottom != safe_insets.bottom
+    if size_changed {
+        t.viewport_w = log_w
+        t.viewport_h = log_h
+        t.scale = scale
+        t.safe_insets = safe_insets
+        t.nodes.ptr[root_idx as i64].dirty_measure = true
+        t.nodes.ptr[root_idx as i64].dirty_arrange = true
+    }
+
+    let safe_w = math.max_f64(0.0, log_w - safe_insets.left - safe_insets.right)
+    let safe_h = math.max_f64(0.0, log_h - safe_insets.top - safe_insets.bottom)
+    let root_n = &t.nodes.ptr[root_idx as i64]
+    if root_n.dirty_measure {
+        measure_node(t, root_idx, safe_w, safe_h, tm)
+    }
+    if t.nodes.ptr[root_idx as i64].dirty_arrange {
+        let vp_clip = draw.px_rect(0, 0, viewport_w_px, viewport_h_px)
+        arrange_node(t, root_idx, geom.Rect.new(safe_insets.left, safe_insets.top, safe_w, safe_h), vp_clip, tm)
+    }
+    return true
+}
+
+/// Topmost visible node containing physical point `(px, py)` clipped to its `clip_px`.
+/// Uses a 128-entry stack buffer for zero-allocation hit testing on mouse moves.
+up fn Tree.hit_test(t: *Tree, px: i32, py: i32) -> NodeId {
+    if t.root == INVALID_NODE { return INVALID_NODE }
+    var best = INVALID_NODE
+    var stack = [0 as i32; 128]
+    var sp: i64 = 0
+    stack[0] = t.root as i32
+    sp = 1
+    loop sp > 0 {
+        sp -= 1
+        let idx = stack[sp]
+        let n = &t.nodes.ptr[idx as i64]
+        if n.style.visibility != Visibility.Visible { continue }
+        let hit_r = draw.PxRect.intersect(n.px_rect, n.clip_px)
+        if px >= hit_r.left && px < hit_r.right && py >= hit_r.top && py < hit_r.bottom {
+            best = n.id
+        }
+        var ch = n.last_child
+        loop ch >= 0 {
+            if sp < 128 {
+                stack[sp] = ch
+                sp += 1
+            }
+            ch = t.nodes.ptr[ch as i64].prev_sibling
+        }
+    }
+    return best
+}

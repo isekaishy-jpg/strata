@@ -1,0 +1,501 @@
+// examples/self_jit_callback.str — Self-Hosting Milestone XIX:
+// Bidirectional W^X JIT <-> Host Callback Bridge written 100% in Strata!
+//   - Compiles higher-order Strata functions (`map_sum`, `apply_twice`) into
+//     live W^X (`PAGE_READWRITE` -> `PAGE_EXECUTE_READ`) x86_64 machine code
+//   - Passes host AOT-compiled Strata functions (`host_cube`, `host_weighted`)
+//     and an inline anonymous `fn(x: i64) -> i64` literal as callbacks into
+//     the JIT-compiled code
+//   - JIT code invokes the host callbacks across the W^X boundary via 16-byte
+//     stack-aligned indirect Win64 `call r11` and returns aggregated results!
+
+use std.bin
+use std.io
+use std.map
+use std.mem
+use std.str as sutil
+use std.vec
+use std.win32
+
+let PAGE_EXECUTE_READ: u32 = 0x20
+
+extern "kernel32.dll" fn VirtualProtect(
+    addr: ?*u8,
+    size: u64,
+    new_protect: u32,
+    old_protect: ?*u32,
+) -> i32
+extern "kernel32.dll" fn GetCurrentProcess() -> ?*u8
+extern "kernel32.dll" fn FlushInstructionCache(proc_h: ?*u8, base: ?*u8, size: u64) -> i32
+
+// ---------------------------------------------------------------------------
+// 1. Lexer
+// ---------------------------------------------------------------------------
+
+type Tok =
+    | Num(i64)
+    | Ident(str)
+    | KwFn
+    | KwVar
+    | KwLoop
+    | KwReturn
+    | Plus
+    | Minus
+    | Star
+    | Eq
+    | Le
+    | Comma
+    | LParen
+    | RParen
+    | LBrace
+    | RBrace
+    | Eof
+
+fn is_digit(c: u8) -> bool { return c >= '0' && c <= '9' }
+fn is_alpha(c: u8) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+fn lex(src: str) -> vec.Vec[Tok] {
+    var out = vec.Vec.new[Tok](&mem.heap)
+    var i: i64 = 0
+    loop i < src.len {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if is_digit(c) {
+            var v: i64 = 0
+            loop i < src.len && is_digit(src[i]) {
+                v = v * 10 + ((src[i] - '0') as i64)
+                i += 1
+            }
+            out.push(Tok.Num(v))
+            continue
+        }
+        if is_alpha(c) {
+            let start = i
+            loop i < src.len && (is_alpha(src[i]) || is_digit(src[i])) {
+                i += 1
+            }
+            let w = src[start..i]
+            if sutil.eq(w, "fn") {
+                out.push(Tok.KwFn)
+            } else if sutil.eq(w, "var") {
+                out.push(Tok.KwVar)
+            } else if sutil.eq(w, "loop") {
+                out.push(Tok.KwLoop)
+            } else if sutil.eq(w, "return") {
+                out.push(Tok.KwReturn)
+            } else {
+                out.push(Tok.Ident(w))
+            }
+            continue
+        }
+        if c == '<' && i + 1 < src.len && src[i + 1] == '=' {
+            out.push(Tok.Le)
+            i += 2
+            continue
+        }
+        match c {
+            '+' => out.push(Tok.Plus)
+            '-' => out.push(Tok.Minus)
+            '*' => out.push(Tok.Star)
+            '=' => out.push(Tok.Eq)
+            ',' => out.push(Tok.Comma)
+            '(' => out.push(Tok.LParen)
+            ')' => out.push(Tok.RParen)
+            '{' => out.push(Tok.LBrace)
+            '}' => out.push(Tok.RBrace)
+            _ => {}
+        }
+        i += 1
+    }
+    out.push(Tok.Eof)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Single-Pass x86_64 JIT Codegen with Indirect Callback Calls (`call r11`)
+// ---------------------------------------------------------------------------
+
+type Jit = {
+    toks: []Tok,
+    pos: i64,
+    code: bin.Writer,
+    fns: map.StrMap[i64],
+    vars: map.StrMap[i64],
+    next_slot: i64,
+}
+
+fn is_lparen(t: Tok) -> bool { return match t { Tok.LParen => true, _ => false } }
+fn is_rparen(t: Tok) -> bool { return match t { Tok.RParen => true, _ => false } }
+fn is_lbrace(t: Tok) -> bool { return match t { Tok.LBrace => true, _ => false } }
+fn is_rbrace(t: Tok) -> bool { return match t { Tok.RBrace => true, _ => false } }
+fn is_comma(t: Tok) -> bool { return match t { Tok.Comma => true, _ => false } }
+
+fn emit_load_rbp(c: *Jit, disp: i64) {
+    // mov rax, [rbp + disp8]
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x8b)
+    c.code.write_u8(0x45)
+    c.code.write_u8((disp & 0xff) as u8)
+}
+
+fn emit_store_rbp(c: *Jit, disp: i64) {
+    // mov [rbp + disp8], rax
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x89)
+    c.code.write_u8(0x45)
+    c.code.write_u8((disp & 0xff) as u8)
+}
+
+fn emit_epilogue(c: *Jit) {
+    // mov rsp, rbp ; pop rbp ; ret
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x89)
+    c.code.write_u8(0xec)
+    c.code.write_u8(0x5d)
+    c.code.write_u8(0xc3)
+}
+
+fn patch_i32_le(c: *Jit, off: i64, val: i64) {
+    let p = c.code.buf.ptr
+    p[off + 0] = (val & 0xff) as u8
+    p[off + 1] = ((val >> 8) & 0xff) as u8
+    p[off + 2] = ((val >> 16) & 0xff) as u8
+    p[off + 3] = ((val >> 24) & 0xff) as u8
+}
+
+fn bin_prec(t: Tok) -> i64 {
+    return match t {
+        Tok.Le => 1
+        Tok.Plus | Tok.Minus => 2
+        Tok.Star => 3
+        _ => 0
+    }
+}
+
+fn compile_expr(c: *Jit, min_prec: i64) {
+    match c.toks[c.pos] {
+        Tok.Num(v) => {
+            c.pos += 1
+            // mov rax, imm64
+            c.code.write_u8(0x48)
+            c.code.write_u8(0xb8)
+            c.code.write_u64_le(v as u64)
+        }
+        Tok.Ident(name) => {
+            c.pos += 1
+            if is_lparen(c.toks[c.pos]) {
+                // Indirect callback call: `cb(arg)` -> Win64 ABI (RCX = arg, 16-byte aligned RSP, 32B shadow)
+                c.pos += 1
+                compile_expr(c, 1)
+                if is_rparen(c.toks[c.pos]) { c.pos += 1 }
+                // mov rcx, rax
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xc1)
+                // mov r11, [rbp + disp8]
+                let disp_found = c.vars.get(name)
+                let disp = if disp_found != null { disp_found } else { -8 }
+                c.code.write_u8(0x4c)
+                c.code.write_u8(0x8b)
+                c.code.write_u8(0x5d)
+                c.code.write_u8((disp & 0xff) as u8)
+                // push rbx ; mov rbx, rsp ; and rsp, -16 ; sub rsp, 32 ; call r11 ; mov rsp, rbx ; pop rbx
+                c.code.write_u8(0x53)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xe3)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x83)
+                c.code.write_u8(0xe4)
+                c.code.write_u8(0xf0)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x83)
+                c.code.write_u8(0xec)
+                c.code.write_u8(0x20)
+                c.code.write_u8(0x41)
+                c.code.write_u8(0xff)
+                c.code.write_u8(0xd3)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xdc)
+                c.code.write_u8(0x5b)
+            } else {
+                let disp_found = c.vars.get(name)
+                let disp = if disp_found != null { disp_found } else { -8 }
+                emit_load_rbp(c, disp)
+            }
+        }
+        Tok.LParen => {
+            c.pos += 1
+            compile_expr(c, 1)
+            if is_rparen(c.toks[c.pos]) { c.pos += 1 }
+        }
+        _ => {}
+    }
+
+    loop {
+        let op = c.toks[c.pos]
+        let prec = bin_prec(op)
+        if prec < min_prec {
+            break
+        }
+        c.pos += 1
+        // push rax
+        c.code.write_u8(0x50)
+        compile_expr(c, prec + 1)
+        // mov rcx, rax ; pop rax
+        c.code.write_u8(0x48)
+        c.code.write_u8(0x89)
+        c.code.write_u8(0xc1)
+        c.code.write_u8(0x58)
+        match op {
+            Tok.Plus => {
+                // add rax, rcx
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x01)
+                c.code.write_u8(0xc8)
+            }
+            Tok.Minus => {
+                // sub rax, rcx
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x29)
+                c.code.write_u8(0xc8)
+            }
+            Tok.Star => {
+                // imul rax, rcx
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0xaf)
+                c.code.write_u8(0xc1)
+            }
+            Tok.Le => {
+                // cmp rax, rcx ; setle al ; movzx rax, al
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x39)
+                c.code.write_u8(0xc8)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0x9e)
+                c.code.write_u8(0xc0)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0xb6)
+                c.code.write_u8(0xc0)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compile_stmts(c: *Jit) {
+    loop {
+        if is_rbrace(c.toks[c.pos]) {
+            c.pos += 1
+            break
+        }
+        match c.toks[c.pos] {
+            Tok.Eof => { break }
+            Tok.KwVar => {
+                c.pos += 1
+                let vname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 2
+                compile_expr(c, 1)
+                let disp = c.next_slot
+                c.next_slot -= 8
+                c.vars.insert(vname, disp)
+                emit_store_rbp(c, disp)
+            }
+            Tok.KwLoop => {
+                c.pos += 1
+                let hdr = c.code.len()
+                compile_expr(c, 1)
+                // test rax, rax ; jz rel32
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x85)
+                c.code.write_u8(0xc0)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0x84)
+                let jz_patch = c.code.len()
+                c.code.write_u32_le(0)
+                if is_lbrace(c.toks[c.pos]) { c.pos += 1 }
+                compile_stmts(c)
+                c.code.write_u8(0xe9)
+                let jmp_back = c.code.len()
+                c.code.write_u32_le(0)
+                patch_i32_le(c, jmp_back, hdr - (jmp_back + 4))
+                let after = c.code.len()
+                patch_i32_le(c, jz_patch, after - (jz_patch + 4))
+            }
+            Tok.Ident(name) => {
+                c.pos += 2
+                compile_expr(c, 1)
+                let disp_found = c.vars.get(name)
+                let disp = if disp_found != null { disp_found } else { -8 }
+                emit_store_rbp(c, disp)
+            }
+            Tok.KwReturn => {
+                c.pos += 1
+                compile_expr(c, 1)
+                emit_epilogue(c)
+            }
+            _ => { c.pos += 1 }
+        }
+    }
+}
+
+fn compile_all(c: *Jit) {
+    loop {
+        match c.toks[c.pos] {
+            Tok.Eof => { break }
+            Tok.KwFn => {
+                c.pos += 1
+                let fn_name = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                c.pos += 1
+                let fn_off = c.code.len()
+                c.fns.insert(fn_name, fn_off)
+
+                // push rbp ; mov rbp, rsp ; sub rsp, 64
+                c.code.write_u8(0x55)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xe5)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x83)
+                c.code.write_u8(0xec)
+                c.code.write_u8(64)
+
+                c.vars.free()
+                c.vars = map.StrMap.new[i64](&mem.heap, 16)
+                c.next_slot = -8
+
+                if is_lparen(c.toks[c.pos]) { c.pos += 1 }
+                var pidx: i64 = 0
+                if !is_rparen(c.toks[c.pos]) {
+                    loop {
+                        let pname = match c.toks[c.pos] { Tok.Ident(s) => s, _ => "" }
+                        c.pos += 1
+                        let disp = c.next_slot
+                        c.next_slot -= 8
+                        c.vars.insert(pname, disp)
+                        if pidx == 0 {
+                            // mov [rbp + disp8], rcx
+                            c.code.write_u8(0x48)
+                            c.code.write_u8(0x89)
+                            c.code.write_u8(0x4d)
+                            c.code.write_u8((disp & 0xff) as u8)
+                        } else if pidx == 1 {
+                            // mov [rbp + disp8], rdx
+                            c.code.write_u8(0x48)
+                            c.code.write_u8(0x89)
+                            c.code.write_u8(0x55)
+                            c.code.write_u8((disp & 0xff) as u8)
+                        } else if pidx == 2 {
+                            // mov [rbp + disp8], r8
+                            c.code.write_u8(0x4c)
+                            c.code.write_u8(0x89)
+                            c.code.write_u8(0x45)
+                            c.code.write_u8((disp & 0xff) as u8)
+                        }
+                        pidx += 1
+                        if is_comma(c.toks[c.pos]) { c.pos += 1 } else { break }
+                    }
+                }
+                if is_rparen(c.toks[c.pos]) { c.pos += 1 }
+                if is_lbrace(c.toks[c.pos]) { c.pos += 1 }
+
+                compile_stmts(c)
+                emit_epilogue(c)
+            }
+            _ => { c.pos += 1 }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Host AOT Callbacks & Live Bidirectional W^X Execution
+// ---------------------------------------------------------------------------
+
+fn host_cube(x: i64) -> i64 {
+    return x * x * x
+}
+
+fn host_weighted(x: i64) -> i64 {
+    return x * 10 + 1
+}
+
+up fn main() -> i64 {
+    let src = r#"
+fn map_sum(lo, hi, cb) {
+    var acc = 0
+    var i = lo
+    loop i <= hi {
+        acc = acc + cb(i)
+        i = i + 1
+    }
+    return acc
+}
+
+fn apply_twice(x, cb) {
+    return cb(cb(x))
+}
+"#
+    var toks = lex(src)
+    defer toks.free()
+
+    var jit = Jit {
+        toks: toks.slice(),
+        pos: 0,
+        code: bin.Writer.new(&mem.heap, 256),
+        fns: map.StrMap.new[i64](&mem.heap, 8),
+        vars: map.StrMap.new[i64](&mem.heap, 8),
+        next_slot: -8,
+    }
+    defer jit.code.free()
+    defer jit.fns.free()
+    defer jit.vars.free()
+
+    compile_all(&jit)
+
+    let code_bytes = jit.code.bytes()
+    let code_len = code_bytes.len
+    let page = mem.alloc_pages(4096)
+    defer mem.free_pages(page)
+    mem.copy_bytes(page, code_bytes.ptr, code_len)
+
+    // Strict W^X transition: PAGE_READWRITE -> PAGE_EXECUTE_READ + I-cache flush
+    var old_prot: u32 = 0
+    let ok_prot = VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old_prot)
+    assert(ok_prot != 0)
+    let _ = FlushInstructionCache(GetCurrentProcess(), page, code_len as u64)
+
+    let map_off = jit.fns.get("map_sum")
+    if map_off == null { return 1 }
+    let twice_off = jit.fns.get("apply_twice")
+    if twice_off == null { return 2 }
+
+    let jit_map_sum = (&page[map_off]) as extern fn(i64, i64, extern fn(i64) -> i64) -> i64
+    let jit_apply_twice = (&page[twice_off]) as extern fn(i64, extern fn(i64) -> i64) -> i64
+
+    // Invoke JIT code passing host AOT functions and an inline anonymous Strata callback!
+    let r_cubes = jit_map_sum(1, 4, host_cube)
+    let r_weighted = jit_map_sum(1, 5, host_weighted)
+    let r_twice = jit_apply_twice(3, host_weighted)
+    let r_anon = jit_map_sum(1, 4, fn(x: i64) -> i64 { return x * x + 2 })
+
+    assert(r_cubes == 100)
+    assert(r_weighted == 155)
+    assert(r_twice == 311)
+    assert(r_anon == 38)
+
+    io.print("Stage-2 W^X JIT Bridge: cubes=")
+    io.print_i64(r_cubes)
+    io.print(", weighted=")
+    io.print_i64(r_weighted)
+    io.print(", twice=")
+    io.print_i64(r_twice)
+    io.print(", anon=")
+    io.print_i64(r_anon)
+    io.println("")
+    return 0
+}

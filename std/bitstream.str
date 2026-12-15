@@ -1,0 +1,340 @@
+//! Variable-width bit-level stream reader & writer (`BitReader` / `BitWriter`).
+//! Supports both LSB-first (DEFLATE/ZIP) and MSB-first (JPEG/network headers) bit ordering.
+
+use std.vec
+use std.mem
+test use std.testing
+
+up type BitErr =
+    | Eof
+    | InvalidWidth
+
+up type BitOrder =
+    | Lsb
+    | Msb
+
+// ---------------------------------------------------------------------------
+// BitReader
+// ---------------------------------------------------------------------------
+
+up type BitReader = {
+    ptr: *u8,
+    len: i64,
+    byte_pos: i64,
+    bit_buf: u64,
+    bit_count: i64,
+    order: BitOrder,
+}
+
+up fn BitReader.new(data: []u8, order: BitOrder) -> BitReader {
+    return BitReader {
+        ptr: data.ptr,
+        len: data.len,
+        byte_pos: 0,
+        bit_buf: 0,
+        bit_count: 0,
+        order: order,
+    }
+}
+
+up fn BitReader.remaining_bits(r: *BitReader) -> i64 {
+    return (r.len - r.byte_pos) * 8 + r.bit_count
+}
+
+fn reader_refill(r: *BitReader, needed: i64) {
+    loop r.bit_count < needed && r.byte_pos < r.len {
+        let b = r.ptr[r.byte_pos] as u64
+        r.byte_pos += 1
+        match r.order {
+            BitOrder.Lsb => {
+                r.bit_buf = r.bit_buf | (b << r.bit_count)
+            }
+            BitOrder.Msb => {
+                r.bit_buf = (r.bit_buf << 8) | b
+            }
+        }
+        r.bit_count += 8
+    }
+}
+
+/// Read `n` bits (`0 <= n <= 56`) from `r`.
+up fn BitReader.read_bits(r: *BitReader, n: i64) -> u64 ! BitErr {
+    if n == 0 {
+        return ok(0)
+    }
+    if n < 0 || n > 56 {
+        return err(BitErr.InvalidWidth)
+    }
+    reader_refill(r, n)
+    if r.bit_count < n {
+        return err(BitErr.Eof)
+    }
+    let mask = ((1 as u64) << n) - 1
+    var val: u64 = 0
+    match r.order {
+        BitOrder.Lsb => {
+            val = r.bit_buf & mask
+            r.bit_buf = r.bit_buf >> n
+            r.bit_count -= n
+        }
+        BitOrder.Msb => {
+            let shift = (r.bit_count - n) as u64
+            val = (r.bit_buf >> shift) & mask
+            r.bit_count -= n
+            if r.bit_count == 0 {
+                r.bit_buf = 0
+            } else {
+                r.bit_buf = r.bit_buf & (((1 as u64) << r.bit_count) - 1)
+            }
+        }
+    }
+    return ok(val)
+}
+
+/// Read a single bit (`0` or `1`) from `r`.
+up fn BitReader.read_bit(r: *BitReader) -> u64 ! BitErr {
+    return r.read_bits(1)
+}
+
+/// Discard any partial-byte bits in `r` to advance to the next byte boundary.
+up fn BitReader.align_byte(r: *BitReader) {
+    let drop = r.bit_count & 7
+    if drop == 0 {
+        return
+    }
+    match r.order {
+        BitOrder.Lsb => {
+            r.bit_buf = r.bit_buf >> drop
+            r.bit_count -= drop
+        }
+        BitOrder.Msb => {
+            r.bit_count -= drop
+            if r.bit_count == 0 {
+                r.bit_buf = 0
+            } else {
+                r.bit_buf = r.bit_buf & (((1 as u64) << r.bit_count) - 1)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BitWriter
+// ---------------------------------------------------------------------------
+
+up type BitWriter = {
+    buf: vec.Vec[u8],
+    bit_buf: u64,
+    bit_count: i64,
+    order: BitOrder,
+}
+
+up fn BitWriter.new(alloc: mem.Allocator, order: BitOrder) -> BitWriter {
+    return BitWriter {
+        buf: vec.Vec.new[u8](alloc),
+        bit_buf: 0,
+        bit_count: 0,
+        order: order,
+    }
+}
+
+up fn BitWriter.free(w: *BitWriter) {
+    w.buf.free()
+    w.bit_buf = 0
+    w.bit_count = 0
+}
+
+/// Write the lowest `n` bits (`0 <= n <= 56`) of `val` into `w`.
+up fn BitWriter.write_bits(w: *BitWriter, val: u64, n: i64) -> i64 ! BitErr {
+    if n == 0 {
+        return ok(0)
+    }
+    if n < 0 || n > 56 {
+        return err(BitErr.InvalidWidth)
+    }
+    let mask = ((1 as u64) << n) - 1
+    let v = val & mask
+    match w.order {
+        BitOrder.Lsb => {
+            w.bit_buf = w.bit_buf | (v << w.bit_count)
+            w.bit_count += n
+            loop w.bit_count >= 8 {
+                w.buf.push((w.bit_buf & 0xff) as u8)
+                w.bit_buf = w.bit_buf >> 8
+                w.bit_count -= 8
+            }
+        }
+        BitOrder.Msb => {
+            w.bit_buf = (w.bit_buf << n) | v
+            w.bit_count += n
+            loop w.bit_count >= 8 {
+                let shift = (w.bit_count - 8) as u64
+                w.buf.push(((w.bit_buf >> shift) & 0xff) as u8)
+                w.bit_count -= 8
+                if w.bit_count == 0 {
+                    w.bit_buf = 0
+                } else {
+                    w.bit_buf = w.bit_buf & (((1 as u64) << w.bit_count) - 1)
+                }
+            }
+        }
+    }
+    return ok(n)
+}
+
+/// Zero-pad any partial trailing byte and flush it to the output buffer.
+up fn BitWriter.align_byte(w: *BitWriter) {
+    if w.bit_count == 0 {
+        return
+    }
+    match w.order {
+        BitOrder.Lsb => {
+            w.buf.push((w.bit_buf & 0xff) as u8)
+        }
+        BitOrder.Msb => {
+            let pad = (8 - w.bit_count) as u64
+            w.buf.push(((w.bit_buf << pad) & 0xff) as u8)
+        }
+    }
+    w.bit_buf = 0
+    w.bit_count = 0
+}
+
+/// Return the slice of flushed bytes written so far (call `writer_align_byte` first if needed).
+up fn BitWriter.bytes(w: *BitWriter) -> []u8 {
+    return w.buf.slice()
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "bitstream" {
+    // 1. LSB-first round-trip with byte alignment
+    var wl = BitWriter.new(&testing.alloc, BitOrder.Lsb)
+    defer wl.free()
+    let _ = wl.write_bits(5, 3) catch { assert(false)
+    return }       // 101
+    let _ = wl.write_bits(19, 5) catch { assert(false)
+    return }      // 10011 -> byte0 = 0b10011_101 = 0x9d
+    let _ = wl.write_bits(0xabc, 12) catch { assert(false)
+    return }
+    let _ = wl.write_bits(1, 1) catch { assert(false)
+    return }
+    wl.align_byte()
+    let _ = wl.write_bits(0x4242, 16) catch { assert(false)
+    return }
+
+    let lbytes = wl.bytes()
+    assert(lbytes.len == 5 && lbytes[0] == 0x9d)
+
+    var rl = BitReader.new(lbytes, BitOrder.Lsb)
+    assert(rl.remaining_bits() == 40)
+    assert((rl.read_bits(3) catch { assert(false)
+    return }) == 5)
+    assert((rl.read_bits(5) catch { assert(false)
+    return }) == 19)
+    assert((rl.read_bits(12) catch { assert(false)
+    return }) == 0xabc)
+    assert((rl.read_bit() catch { assert(false)
+    return }) == 1)
+    rl.align_byte()
+    assert((rl.read_bits(16) catch { assert(false)
+    return }) == 0x4242)
+    assert(rl.remaining_bits() == 0)
+
+    // 2. MSB-first IPv4-style header packing & unpacking
+    var wm = BitWriter.new(&testing.alloc, BitOrder.Msb)
+    defer wm.free()
+    let _ = wm.write_bits(4, 4) catch { assert(false)
+    return }     // version = 4
+    let _ = wm.write_bits(5, 4) catch { assert(false)
+    return }     // ihl = 5 -> 0x45
+    let _ = wm.write_bits(46, 6) catch { assert(false)
+    return }    // dscp = 46 (0b101110)
+    let _ = wm.write_bits(2, 2) catch { assert(false)
+    return }     // ecn = 2 (0b10) -> 0xba
+    let _ = wm.write_bits(1500, 16) catch { assert(false)
+    return } // 0x05dc
+
+    let mbytes = wm.bytes()
+    assert(mbytes.len == 4 && mbytes[0] == 0x45 && mbytes[1] == 0xba && mbytes[2] == 0x05 && mbytes[3] == 0xdc)
+
+    var rm = BitReader.new(mbytes, BitOrder.Msb)
+    assert((rm.read_bits(4) catch { assert(false)
+    return }) == 4)
+    assert((rm.read_bits(4) catch { assert(false)
+    return }) == 5)
+    assert((rm.read_bits(6) catch { assert(false)
+    return }) == 46)
+    assert((rm.read_bits(2) catch { assert(false)
+    return }) == 2)
+    assert((rm.read_bits(16) catch { assert(false)
+    return }) == 1500)
+
+    // 3. Error paths: Eof & InvalidWidth
+    var errs: i64 = 0
+    let _ = rm.read_bit() catch |e| {
+        if e == BitErr.Eof { errs += 1 }
+        0
+    }
+    let _ = wm.write_bits(1, 57) catch |e| {
+        if e == BitErr.InvalidWidth { errs += 1 }
+        0
+    }
+    assert(errs == 2)
+
+    outln("bitstream_ok")
+    assert(same_text(printed(), "bitstream_ok\n"))
+}

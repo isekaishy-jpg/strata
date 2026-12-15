@@ -1,0 +1,694 @@
+//! Milestone 04 — Compact per-tile convex polygon navmesh extraction, shared-edge portals,
+//! cross-tile seam stitching (including partial edges and T-junctions), traversal links,
+//! and structural validation.
+//!
+//! Pure Strata, zero global state, explicit ownership and generational tile handles.
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.math.linalg as la
+use std.math
+use std.mem
+use std.vec
+
+up type Portal = {
+    target: nt.PolyRef = nt.INVALID_POLY,
+    left: la.Vec3 = la.Vec3 {},    // left vertex when facing from owner poly into target poly
+    right: la.Vec3 = la.Vec3 {},   // right vertex when facing from owner poly into target poly
+    width: f64 = 0.0,
+    is_cross_tile: bool = false,
+}
+
+up type NavPoly = {
+    verts: [4]la.Vec3 = [la.Vec3 {}; 4], // CCW in XZ viewed from +Y
+    vert_count: u8 = 4,
+    center: la.Vec3 = la.Vec3 {},
+    min_x: f64 = 0.0,
+    max_x: f64 = 0.0,
+    min_y: f64 = 0.0,
+    max_y: f64 = 0.0,
+    min_z: f64 = 0.0,
+    max_z: f64 = 0.0,
+    area: nt.AreaId = nt.AreaId.Walkable,
+    region: i32 = 0,
+    portal_start: i32 = 0,
+    portal_count: i32 = 0,
+}
+
+up type LinkKind: u8 =
+    | Shutter = 0
+    | Lift = 1
+    | ExtendingBridge = 2
+    | GapJump = 3
+    | OneWayDrop = 4
+
+up type NavLink = {
+    ref_id: nt.LinkRef = nt.INVALID_LINK,
+    kind: LinkKind = LinkKind.Shutter,
+    start_pos: la.Vec3 = la.Vec3 {},
+    end_pos: la.Vec3 = la.Vec3 {},
+    start_poly: nt.PolyRef = nt.INVALID_POLY,
+    end_poly: nt.PolyRef = nt.INVALID_POLY,
+    bidirectional: bool = true,
+    cost: f64 = 1.0,
+    duration: f64 = 0.5,
+    required_cap: u32 = nt.CAP_WALK,
+    enabled: bool = true,
+    resource_id: u32 = 0,
+    capacity: i32 = 1,
+    start_tol: f64 = 0.45,
+    end_tol: f64 = 0.45,
+}
+
+up type NavTile = {
+    alloc: mem.Allocator,
+    tile_id: u32 = 0,
+    tx: i32 = 0,
+    tz: i32 = 0,
+    gen: u16 = 1,
+    active: bool = false,
+    min_x: f64 = 0.0,
+    max_x: f64 = 0.0,
+    min_z: f64 = 0.0,
+    max_z: f64 = 0.0,
+    polys: vec.Vec[NavPoly],
+    portals: vec.Vec[Portal],
+    // Diagnostics from build
+    span_count: i64 = 0,
+    region_count: i32 = 0,
+}
+
+up fn NavTile.destroy(t: *NavTile) {
+    t.polys.free()
+    t.portals.free()
+    t.active = false
+}
+
+up type NavMesh = {
+    alloc: mem.Allocator,
+    cfg: nt.BuildConfig,
+    version: u64 = 1,
+    tiles: vec.Vec[NavTile],
+    links: vec.Vec[NavLink],
+    next_link_gen: u16 = 1,
+}
+
+up fn NavMesh.new(alloc: mem.Allocator, cfg: nt.BuildConfig) -> NavMesh {
+    return NavMesh {
+        alloc: alloc,
+        cfg: cfg,
+        version: 1,
+        tiles: vec.Vec.new[NavTile](alloc),
+        links: vec.Vec.new[NavLink](alloc),
+        next_link_gen: 1,
+    }
+}
+
+up fn NavMesh.destroy(m: *NavMesh) {
+    loop i in 0..m.tiles.len { m.tiles.ptr[i].destroy() }
+    m.tiles.free()
+    m.links.free()
+}
+
+up fn NavMesh.find_tile(m: *NavMesh, tx: i32, tz: i32) -> i64 {
+    loop i in 0..m.tiles.len {
+        let t = &m.tiles.ptr[i]
+        if t.active && t.tx == tx && t.tz == tz { return i }
+    }
+    return -1
+}
+
+up fn NavMesh.resolve_poly(m: *NavMesh, r: nt.PolyRef) -> ?*NavPoly {
+    if !r.valid() { return null }
+    let tid = r.tile_id as i64
+    if tid < 0 || tid >= m.tiles.len { return null }
+    let t = &m.tiles.ptr[tid]
+    if !t.active || t.gen != r.gen { return null }
+    let pi = r.poly_idx as i64
+    if pi < 0 || pi >= t.polys.len { return null }
+    return &t.polys.ptr[pi]
+}
+
+up fn NavMesh.is_ref_valid(m: *NavMesh, r: nt.PolyRef) -> bool {
+    return m.resolve_poly(r) != null
+}
+
+/// Evaluates the surface height Y at `(x, z)` inside quad `p` via bilinear interpolation.
+up fn poly_height_at(p: *NavPoly, x: f64, z: f64) -> f64 {
+    let dx = p.max_x - p.min_x
+    let dz = p.max_z - p.min_z
+    let u = if dx > 1e-9 { math.clamp_f64((x - p.min_x) / dx, 0.0, 1.0) } else { 0.5 }
+    let v = if dz > 1e-9 { math.clamp_f64((z - p.min_z) / dz, 0.0, 1.0) } else { 0.5 }
+    // verts: 0=(x0,z0), 1=(x0,z1), 2=(x1,z1), 3=(x1,z0)
+    let y_x0 = p.verts[0].y + (p.verts[1].y - p.verts[0].y) * v
+    let y_x1 = p.verts[3].y + (p.verts[2].y - p.verts[3].y) * v
+    return y_x0 + (y_x1 - y_x0) * u
+}
+
+// ===========================================================================
+// Per-Tile Convex Polygon Extraction & Intra-Tile Portal Generation
+// ===========================================================================
+
+fn find_matching_span(f: *nr.TileField, gx: i32, gz: i32, reg: i32, y_ref: i32, tol_y: i32) -> i32 {
+    var cur = f.col_head.ptr[f.col_idx(gx, gz)]
+    var best: i32 = -1
+    var best_dy: i32 = 1000000
+    loop cur >= 0 {
+        let sp = f.spans.ptr[cur as i64]
+        if sp.walkable && sp.region == reg {
+            let dy = if sp.y_max >= y_ref { sp.y_max - y_ref } else { y_ref - sp.y_max }
+            if dy <= tol_y && dy < best_dy {
+                best_dy = dy
+                best = cur
+            }
+        }
+        cur = sp.next
+    }
+    return best
+}
+
+fn span_connected_to_neighbor(f: *nr.TileField, sp_a: i32, dir: i32, sp_b: i32) -> bool {
+    return f.spans.ptr[sp_a as i64].nbr[dir as i64] == sp_b
+}
+
+/// Builds a compact `NavTile` from a filtered `TileField` by greedily merging flat/smooth
+/// same-region cells into maximal convex quads, then extracting exact intra-tile portals.
+up fn build_tile_from_field(
+    alloc: mem.Allocator,
+    f: *nr.TileField,
+    tile_id: u32,
+    gen: u16,
+) -> NavTile ! nt.NavStatus {
+    let cfg = f.cfg
+    let b0 = cfg.border_cells
+    let tc = cfg.tile_cells
+    let cs = cfg.cell_size
+    let ch = cfg.cell_height
+    let ox = nt.tile_origin_x(f.tx, cfg)
+    let oz = nt.tile_origin_z(f.tz, cfg)
+
+    var tile = NavTile {
+        alloc: alloc,
+        tile_id: tile_id,
+        tx: f.tx,
+        tz: f.tz,
+        gen: gen,
+        active: true,
+        min_x: ox,
+        max_x: ox + (tc as f64) * cs,
+        min_z: oz,
+        max_z: oz + (tc as f64) * cs,
+        polys: vec.Vec.new[NavPoly](alloc),
+        portals: vec.Vec.new[Portal](alloc),
+        span_count: f.spans.len,
+        region_count: f.region_count,
+    }
+
+    // Map each span index -> assigned poly index (-1 = unassigned)
+    var span_poly = vec.Vec.new[i32](alloc); defer span_poly.free()
+    loop _ in 0..f.spans.len { span_poly.push(-1) }
+
+    // 1. Greedy maximal rectangle decomposition per region (height tolerance = 0 on flat, preserves ramps!)
+    var lz: i32 = 0
+    loop lz < tc {
+        var lx: i32 = 0
+        loop lx < tc {
+            let gx = b0 + lx
+            let gz = b0 + lz
+            var cur = f.col_head.ptr[f.col_idx(gx, gz)]
+            loop cur >= 0 {
+                let sp = f.spans.ptr[cur as i64]
+                if sp.walkable && sp.region > 0 && span_poly.ptr[cur as i64] < 0 {
+                    let reg = sp.region
+                    let area = sp.area
+                    let y_base = sp.y_max
+
+                    // Expand along +X while step-connected and exact same quantized height (flat collapse!)
+                    var rx = lx + 1
+                    var prev_x = cur
+                    loop rx < tc {
+                        let nb = f.spans.ptr[prev_x as i64].nbr[0] // +X
+                        if nb < 0 || span_poly.ptr[nb as i64] >= 0 { break }
+                        let nsp = f.spans.ptr[nb as i64]
+                        if !nsp.walkable || nsp.region != reg || nsp.area != area || nsp.y_max != y_base { break }
+                        prev_x = nb
+                        rx += 1
+                    }
+
+                    // Expand along +Z while entire row [lx..rx) matches and is +Z connected
+                    var rz = lz + 1
+                    loop rz < tc {
+                        var row_ok = true
+                        var tx_c = lx
+                        loop tx_c < rx {
+                            let s_prev = find_matching_span(f, b0 + tx_c, b0 + rz - 1, reg, y_base, 0)
+                            if s_prev < 0 { row_ok = false; break }
+                            let nb_z = f.spans.ptr[s_prev as i64].nbr[2] // +Z
+                            if nb_z < 0 || span_poly.ptr[nb_z as i64] >= 0 { row_ok = false; break }
+                            let nsp = f.spans.ptr[nb_z as i64]
+                            if !nsp.walkable || nsp.region != reg || nsp.area != area || nsp.y_max != y_base {
+                                row_ok = false; break
+                            }
+                            tx_c += 1
+                        }
+                        if !row_ok { break }
+                        rz += 1
+                    }
+
+                    if tile.polys.len >= cfg.max_polys_per_tile as i64 {
+                        tile.destroy()
+                        return err(nt.NavStatus.LimitExceeded)
+                    }
+                    let pid = tile.polys.len as i32
+                    // Mark all covered spans with pid
+                    var cz = lz
+                    loop cz < rz {
+                        var cx = lx
+                        loop cx < rx {
+                            let sp_c = find_matching_span(f, b0 + cx, b0 + cz, reg, y_base, 0)
+                            if sp_c >= 0 { span_poly.ptr[sp_c as i64] = pid }
+                            cx += 1
+                        }
+                        cz += 1
+                    }
+
+                    let x0 = ox + (lx as f64) * cs
+                    let x1 = ox + (rx as f64) * cs
+                    let z0 = oz + (lz as f64) * cs
+                    let z1 = oz + (rz as f64) * cs
+                    let wy = (y_base as f64) * ch
+
+                    tile.polys.push(NavPoly {
+                        verts: [
+                            la.vec3(x0, wy, z0),
+                            la.vec3(x0, wy, z1),
+                            la.vec3(x1, wy, z1),
+                            la.vec3(x1, wy, z0),
+                        ],
+                        vert_count: 4,
+                        center: la.vec3((x0 + x1) * 0.5, wy, (z0 + z1) * 0.5),
+                        min_x: x0, max_x: x1,
+                        min_y: wy, max_y: wy,
+                        min_z: z0, max_z: z1,
+                        area: area,
+                        region: reg,
+                    })
+                }
+                cur = sp.next
+            }
+            lx += 1
+        }
+        lz += 1
+    }
+
+    // 2. Build intra-tile portals from actual span neighbor connectivity (prevents wall leaks!)
+    let np = tile.polys.len
+    // Collect unique connected pairs (a, b) using span neighbor links
+    var pair_a = vec.Vec.new[i32](alloc); defer pair_a.free()
+    var pair_b = vec.Vec.new[i32](alloc); defer pair_b.free()
+    loop s_idx in 0..f.spans.len {
+        let pa = span_poly.ptr[s_idx]
+        if pa < 0 { continue }
+        loop d in 0..4 {
+            let nb = f.spans.ptr[s_idx].nbr[d]
+            if nb < 0 { continue }
+            let pb = span_poly.ptr[nb as i64]
+            if pb < 0 || pb == pa { continue }
+            // Check duplicate
+            var dup = false
+            loop k in 0..pair_a.len {
+                if pair_a.ptr[k] == pa && pair_b.ptr[k] == pb { dup = true; break }
+            }
+            if !dup { pair_a.push(pa); pair_b.push(pb) }
+        }
+    }
+
+    // Emit portals grouped by owner poly `pi`
+    loop pi in 0..np {
+        tile.polys.ptr[pi].portal_start = tile.portals.len as i32
+        let pa = tile.polys.ptr[pi]
+        loop k in 0..pair_a.len {
+            if pair_a.ptr[k] as i64 != pi { continue }
+            let pb_idx = pair_b.ptr[k]
+            let pb = tile.polys.ptr[pb_idx as i64]
+            let y_mid = (pa.min_y + pb.min_y) * 0.5
+            // Determine shared edge and oriented (left, right) facing from pa into pb
+            var left = la.Vec3 {}; var right = la.Vec3 {}; var width = 0.0
+            if math.abs_f64(pa.max_x - pb.min_x) <= 1e-5 {
+                // pb is +X of pa: facing +X, left is -Z (z_lo), right is +Z (z_hi)
+                let z_lo = math.max_f64(pa.min_z, pb.min_z)
+                let z_hi = math.min_f64(pa.max_z, pb.max_z)
+                width = z_hi - z_lo
+                left = la.vec3(pa.max_x, y_mid, z_lo)
+                right = la.vec3(pa.max_x, y_mid, z_hi)
+            } else if math.abs_f64(pa.min_x - pb.max_x) <= 1e-5 {
+                // pb is -X of pa: facing -X, left is +Z (z_hi), right is -Z (z_lo)
+                let z_lo = math.max_f64(pa.min_z, pb.min_z)
+                let z_hi = math.min_f64(pa.max_z, pb.max_z)
+                width = z_hi - z_lo
+                left = la.vec3(pa.min_x, y_mid, z_hi)
+                right = la.vec3(pa.min_x, y_mid, z_lo)
+            } else if math.abs_f64(pa.max_z - pb.min_z) <= 1e-5 {
+                // pb is +Z of pa: facing +Z, left is +X (x_hi), right is -X (x_lo)
+                let x_lo = math.max_f64(pa.min_x, pb.min_x)
+                let x_hi2 = math.min_f64(pa.max_x, pb.max_x)
+                width = x_hi2 - x_lo
+                left = la.vec3(x_hi2, y_mid, pa.max_z)
+                right = la.vec3(x_lo, y_mid, pa.max_z)
+            } else if math.abs_f64(pa.min_z - pb.max_z) <= 1e-5 {
+                // pb is -Z of pa: facing -Z, left is -X (x_lo), right is +X (x_hi)
+                let x_lo = math.max_f64(pa.min_x, pb.min_x)
+                let x_hi = math.min_f64(pa.max_x, pb.max_x)
+                width = x_hi - x_lo
+                left = la.vec3(x_lo, y_mid, pa.min_z)
+                right = la.vec3(x_hi, y_mid, pa.min_z)
+            }
+            if width > 1e-4 {
+                tile.portals.push(Portal {
+                    target: nt.PolyRef { tile_id: tile_id, poly_idx: pb_idx as u16, gen: gen },
+                    left: left,
+                    right: right,
+                    width: width,
+                    is_cross_tile: false,
+                })
+            }
+        }
+        tile.polys.ptr[pi].portal_count = (tile.portals.len as i32) - tile.polys.ptr[pi].portal_start
+    }
+
+    return ok(tile)
+}
+
+// ===========================================================================
+// Cross-Tile Seam Stitching (supports partial edges & T-junctions)
+// ===========================================================================
+
+fn rebuild_tile_portals_with_cross(mesh: *NavMesh, ti: i64) {
+    let alloc = mesh.alloc
+    let cfg = mesh.cfg
+    let max_dy = math.max_f64(cfg.max_step, cfg.max_drop) + cfg.cell_height + 1e-4
+
+    // Keep existing intra-tile portals, append cross-tile portals for tile `ti`
+    var new_portals = vec.Vec.new[Portal](alloc)
+    let np = mesh.tiles.ptr[ti].polys.len
+    let t_tx = mesh.tiles.ptr[ti].tx
+    let t_tz = mesh.tiles.ptr[ti].tz
+    let t_min_x = mesh.tiles.ptr[ti].min_x
+    let t_max_x = mesh.tiles.ptr[ti].max_x
+    let t_min_z = mesh.tiles.ptr[ti].min_z
+    let t_max_z = mesh.tiles.ptr[ti].max_z
+
+    let nb_px = mesh.find_tile(t_tx + 1, t_tz)
+    let nb_nx = mesh.find_tile(t_tx - 1, t_tz)
+    let nb_pz = mesh.find_tile(t_tx, t_tz + 1)
+    let nb_nz = mesh.find_tile(t_tx, t_tz - 1)
+
+    loop pi in 0..np {
+        let p = mesh.tiles.ptr[ti].polys.ptr[pi]
+        let start = new_portals.len as i32
+        // Copy existing intra-tile portals
+        loop k in 0..(p.portal_count as i64) {
+            let prt = mesh.tiles.ptr[ti].portals.ptr[(p.portal_start as i64) + k]
+            if !prt.is_cross_tile { new_portals.push(prt) }
+        }
+
+        // +X seam
+        if nb_px >= 0 && math.abs_f64(p.max_x - t_max_x) <= 1e-5 {
+            let nt_ref = &mesh.tiles.ptr[nb_px]
+            loop qi in 0..nt_ref.polys.len {
+                let q = nt_ref.polys.ptr[qi]
+                if math.abs_f64(q.min_x - t_max_x) > 1e-5 { continue }
+                if math.abs_f64(p.min_y - q.min_y) > max_dy { continue }
+                let z_lo = math.max_f64(p.min_z, q.min_z)
+                let z_hi = math.min_f64(p.max_z, q.max_z)
+                if z_hi - z_lo > 1e-4 {
+                    let ym = (p.min_y + q.min_y) * 0.5
+                    new_portals.push(Portal {
+                        target: nt.PolyRef { tile_id: nt_ref.tile_id, poly_idx: qi as u16, gen: nt_ref.gen },
+                        left: la.vec3(t_max_x, ym, z_lo),
+                        right: la.vec3(t_max_x, ym, z_hi),
+                        width: z_hi - z_lo,
+                        is_cross_tile: true,
+                    })
+                }
+            }
+        }
+        // -X seam
+        if nb_nx >= 0 && math.abs_f64(p.min_x - t_min_x) <= 1e-5 {
+            let nt_ref = &mesh.tiles.ptr[nb_nx]
+            loop qi in 0..nt_ref.polys.len {
+                let q = nt_ref.polys.ptr[qi]
+                if math.abs_f64(q.max_x - t_min_x) > 1e-5 { continue }
+                if math.abs_f64(p.min_y - q.min_y) > max_dy { continue }
+                let z_lo = math.max_f64(p.min_z, q.min_z)
+                let z_hi = math.min_f64(p.max_z, q.max_z)
+                if z_hi - z_lo > 1e-4 {
+                    let ym = (p.min_y + q.min_y) * 0.5
+                    new_portals.push(Portal {
+                        target: nt.PolyRef { tile_id: nt_ref.tile_id, poly_idx: qi as u16, gen: nt_ref.gen },
+                        left: la.vec3(t_min_x, ym, z_hi),
+                        right: la.vec3(t_min_x, ym, z_lo),
+                        width: z_hi - z_lo,
+                        is_cross_tile: true,
+                    })
+                }
+            }
+        }
+        // +Z seam
+        if nb_pz >= 0 && math.abs_f64(p.max_z - t_max_z) <= 1e-5 {
+            let nt_ref = &mesh.tiles.ptr[nb_pz]
+            loop qi in 0..nt_ref.polys.len {
+                let q = nt_ref.polys.ptr[qi]
+                if math.abs_f64(q.min_z - t_max_z) > 1e-5 { continue }
+                if math.abs_f64(p.min_y - q.min_y) > max_dy { continue }
+                let x_lo = math.max_f64(p.min_x, q.min_x)
+                let x_hi = math.min_f64(p.max_x, q.max_x)
+                if x_hi - x_lo > 1e-4 {
+                    let ym = (p.min_y + q.min_y) * 0.5
+                    new_portals.push(Portal {
+                        target: nt.PolyRef { tile_id: nt_ref.tile_id, poly_idx: qi as u16, gen: nt_ref.gen },
+                        left: la.vec3(x_hi, ym, t_max_z),
+                        right: la.vec3(x_lo, ym, t_max_z),
+                        width: x_hi - x_lo,
+                        is_cross_tile: true,
+                    })
+                }
+            }
+        }
+        // -Z seam
+        if nb_nz >= 0 && math.abs_f64(p.min_z - t_min_z) <= 1e-5 {
+            let nt_ref = &mesh.tiles.ptr[nb_nz]
+            loop qi in 0..nt_ref.polys.len {
+                let q = nt_ref.polys.ptr[qi]
+                if math.abs_f64(q.max_z - t_min_z) > 1e-5 { continue }
+                if math.abs_f64(p.min_y - q.min_y) > max_dy { continue }
+                let x_lo = math.max_f64(p.min_x, q.min_x)
+                let x_hi = math.min_f64(p.max_x, q.max_x)
+                if x_hi - x_lo > 1e-4 {
+                    let ym = (p.min_y + q.min_y) * 0.5
+                    new_portals.push(Portal {
+                        target: nt.PolyRef { tile_id: nt_ref.tile_id, poly_idx: qi as u16, gen: nt_ref.gen },
+                        left: la.vec3(x_lo, ym, t_min_z),
+                        right: la.vec3(x_hi, ym, t_min_z),
+                        width: x_hi - x_lo,
+                        is_cross_tile: true,
+                    })
+                }
+            }
+        }
+
+        mesh.tiles.ptr[ti].polys.ptr[pi].portal_start = start
+        mesh.tiles.ptr[ti].polys.ptr[pi].portal_count = (new_portals.len as i32) - start
+    }
+
+    mesh.tiles.ptr[ti].portals.free()
+    mesh.tiles.ptr[ti].portals = new_portals
+}
+
+/// Restitches cross-tile portals for tile `(tx, tz)` and its 4 cardinal neighbors.
+up fn NavMesh.stitch_around(m: *NavMesh, tx: i32, tz: i32) {
+    let coords_x = [tx, tx + 1, tx - 1, tx, tx]
+    let coords_z = [tz, tz, tz, tz + 1, tz - 1]
+    loop i in 0..5 {
+        let ti = m.find_tile(coords_x[i], coords_z[i])
+        if ti >= 0 { rebuild_tile_portals_with_cross(m, ti) }
+    }
+}
+
+fn min_i32(a: i32, b: i32) -> i32 { return if a < b { a } else { b } }
+fn max_i32(a: i32, b: i32) -> i32 { return if a > b { a } else { b } }
+
+/// Builds a complete multi-tile `NavMesh` covering all geometry in `scene`.
+up fn build_navmesh(alloc: mem.Allocator, scene: *nr.InputScene, cfg: nt.BuildConfig) -> NavMesh ! nt.NavStatus {
+    let vst = cfg.validate()
+    if vst != nt.NavStatus.Ok { return err(vst) }
+    var mesh = NavMesh.new(alloc, cfg)
+    if !scene.has_bounds { return ok(mesh) }
+
+    let tx0 = nt.world_to_tile(scene.bounds_min.x, cfg)
+    let tx1 = nt.world_to_tile(scene.bounds_max.x, cfg)
+    let tz0 = nt.world_to_tile(scene.bounds_min.z, cfg)
+    let tz1 = nt.world_to_tile(scene.bounds_max.z, cfg)
+
+    let total_tiles = ((tx1 - tx0 + 1) as i64) * ((tz1 - tz0 + 1) as i64)
+    if total_tiles > cfg.max_tiles as i64 {
+        mesh.destroy()
+        return err(nt.NavStatus.LimitExceeded)
+    }
+    var bucket = vec.Vec.new[i64](alloc); defer bucket.free()
+
+    // Bucket triangle indices per tile (original order kept) so each tile rasterizes only the
+    // triangles that reach it instead of scanning the whole scene. Same result, see
+    // `nr.tile_raster_rect`.
+    let gw = (tx1 - tx0 + 1) as i64
+    var counts = vec.Vec.new[i64](alloc); defer counts.free()
+    loop _ in 0..(total_tiles + 1) { counts.push(0) }
+    let tpad = ((cfg.border_cells + 1) as f64) * cfg.cell_size
+    loop pass in 0..2 {
+        var fill = vec.Vec.new[i64](alloc); defer fill.free()
+        if pass == 1 {
+            // prefix sums: counts[t] becomes the start of tile t's run
+            var acc: i64 = 0
+            loop t in 0..(total_tiles + 1) { let c = counts.ptr[t]; counts.ptr[t] = acc; acc += c }
+            loop t in 0..total_tiles { fill.push(counts.ptr[t]) }
+        }
+        loop i in 0..scene.tris.len {
+            let tri = &scene.tris.ptr[i]
+            let mn_x = math.min_f64(tri.a.x, math.min_f64(tri.b.x, tri.c.x)) - tpad
+            let mx_x = math.max_f64(tri.a.x, math.max_f64(tri.b.x, tri.c.x)) + tpad
+            let mn_z = math.min_f64(tri.a.z, math.min_f64(tri.b.z, tri.c.z)) - tpad
+            let mx_z = math.max_f64(tri.a.z, math.max_f64(tri.b.z, tri.c.z)) + tpad
+            let ax0 = max_i32(nt.world_to_tile(mn_x, cfg) - 1, tx0)
+            let ax1 = min_i32(nt.world_to_tile(mx_x, cfg) + 1, tx1)
+            let az0 = max_i32(nt.world_to_tile(mn_z, cfg) - 1, tz0)
+            let az1 = min_i32(nt.world_to_tile(mx_z, cfg) + 1, tz1)
+            var bz = az0
+            loop bz <= az1 {
+                var bx = ax0
+                loop bx <= ax1 {
+                    let (rx0, rx1, rz0, rz1) = nr.tile_raster_rect(cfg, bx, bz)
+                    if nr.tri_overlaps_xz(tri, rx0, rx1, rz0, rz1) {
+                        let t = ((bz - tz0) as i64) * gw + ((bx - tx0) as i64)
+                        if pass == 0 { counts.ptr[t] += 1 } else { bucket.ptr[fill.ptr[t]] = i; fill.ptr[t] += 1 }
+                    }
+                    bx += 1
+                }
+                bz += 1
+            }
+        }
+        if pass == 0 {
+            var total: i64 = 0
+            loop t in 0..total_tiles { total += counts.ptr[t] }
+            loop _ in 0..total { bucket.push(0) }
+        }
+    }
+    var tile_sc = nr.InputScene.new(alloc); defer tile_sc.destroy()
+    loop i in 0..scene.areas.len { tile_sc.areas.push(scene.areas.ptr[i]) }
+
+    var tz = tz0
+    loop tz <= tz1 {
+        var tx = tx0
+        loop tx <= tx1 {
+            let t = ((tz - tz0) as i64) * gw + ((tx - tx0) as i64)
+            tile_sc.tris.len = 0
+            loop k in counts.ptr[t]..counts.ptr[t + 1] { tile_sc.tris.push(scene.tris.ptr[bucket.ptr[k]]) }
+            var field = nr.build_tile_field(alloc, &tile_sc, cfg, tx, tz) catch |e| {
+                mesh.destroy()
+                return err(e)
+            }
+            let tid = mesh.tiles.len as u32
+            let tile = build_tile_from_field(alloc, &field, tid, 1) catch |e| {
+                field.destroy()
+                mesh.destroy()
+                return err(e)
+            }
+            field.destroy()
+            mesh.tiles.push(tile)
+            tx += 1
+        }
+        tz += 1
+    }
+
+    // Stitch all cross-tile seams
+    loop i in 0..mesh.tiles.len {
+        if mesh.tiles.ptr[i].active { rebuild_tile_portals_with_cross(&mesh, i) }
+    }
+    return ok(mesh)
+}
+
+// ===========================================================================
+// Structural Validator
+// ===========================================================================
+
+up type ValidationReport = {
+    valid: bool = true,
+    tile_count: i64 = 0,
+    poly_count: i64 = 0,
+    portal_count: i64 = 0,
+    cross_tile_portals: i64 = 0,
+    link_count: i64 = 0,
+    errors: i64 = 0,
+}
+
+fn poly_signed_area_xz(p: *NavPoly) -> f64 {
+    var a = 0.0
+    let n = p.vert_count as i64
+    loop i in 0..n {
+        let v0 = p.verts[i]
+        let v1 = p.verts[(i + 1) % n]
+        // In XZ with +Y up, CCW viewed from +Y has (x0*z1 - x1*z0) < 0 or > 0:
+        // verts = (x0,z0)->(x0,z1)->(x1,z1)->(x1,z0):
+        // e0 = (0, +dz), e1 = (+dx, 0) -> cross_y = e0.z*e1.x - e0.x*e1.z = +dz*dx > 0!
+        a += (v0.z * v1.x - v0.x * v1.z)
+    }
+    return a * 0.5
+}
+
+/// Validates winding, convexity, nonzero area, legal references, reciprocal walk edges,
+/// portal width, AABB containment, and tile ownership across the entire `NavMesh`.
+up fn validate_mesh(m: *NavMesh) -> ValidationReport {
+    var rep = ValidationReport { valid: true, link_count: m.links.len }
+    loop ti in 0..m.tiles.len {
+        let t = &m.tiles.ptr[ti]
+        if !t.active { continue }
+        rep.tile_count += 1
+        rep.poly_count += t.polys.len
+        rep.portal_count += t.portals.len
+
+        loop pi in 0..t.polys.len {
+            let p = &t.polys.ptr[pi]
+            let my_ref = nt.PolyRef { tile_id: t.tile_id, poly_idx: pi as u16, gen: t.gen }
+            if p.vert_count < 3 || p.vert_count > 4 { rep.errors += 1; continue }
+            if poly_signed_area_xz(p) <= 1e-6 { rep.errors += 1 }
+            // Check tile ownership of center
+            if p.center.x < t.min_x - 1e-5 || p.center.x > t.max_x + 1e-5 ||
+               p.center.z < t.min_z - 1e-5 || p.center.z > t.max_z + 1e-5 {
+                rep.errors += 1
+            }
+            // Check portal range and reciprocity
+            if p.portal_start < 0 || p.portal_count < 0 || (p.portal_start + p.portal_count) as i64 > t.portals.len {
+                rep.errors += 1; continue
+            }
+            loop k in 0..(p.portal_count as i64) {
+                let prt = t.portals.ptr[(p.portal_start as i64) + k]
+                if prt.is_cross_tile { rep.cross_tile_portals += 1 }
+                if prt.width <= 1e-4 { rep.errors += 1 }
+                let tgt = m.resolve_poly(prt.target)
+                if tgt == null {
+                    rep.errors += 1
+                } else {
+                    // Verify reciprocal walk edge exists from target back to my_ref
+                    let tt = &m.tiles.ptr[prt.target.tile_id as i64]
+                    var found_back = false
+                    loop rk in 0..(tgt.portal_count as i64) {
+                        if nt.PolyRef.eq(tt.portals.ptr[(tgt.portal_start as i64) + rk].target, my_ref) {
+                            found_back = true; break
+                        }
+                    }
+                    if !found_back { rep.errors += 1 }
+                }
+            }
+        }
+    }
+    rep.valid = rep.errors == 0
+    return rep
+}

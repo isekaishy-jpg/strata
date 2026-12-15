@@ -1,0 +1,163 @@
+// Declarative controls in logical pixels. Positive IDs are stable within a window.
+use kit.window.event
+
+up type Rect = { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 }
+up fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    return Rect { x: x, y: y, w: w, h: h }
+}
+
+/// Take a strip from the remaining layout area, clamping to available space.
+up fn Rect.take_top(self: *Rect, height: i32) -> Rect {
+    let h = if height < 0 { 0 as i32 } else if height < self.h { height } else { self.h }
+    let strip = rect(self.x, self.y, self.w, h)
+    self.y += h
+    self.h -= h
+    return strip
+}
+
+up fn Rect.take_left(self: *Rect, width: i32) -> Rect {
+    let w = if width < 0 { 0 as i32 } else if width < self.w { width } else { self.w }
+    let strip = rect(self.x, self.y, w, self.h)
+    self.x += w
+    self.w -= w
+    return strip
+}
+
+up fn px(value: i32, scale: f64) -> i32 {
+    let v = value as f64 * scale
+    return if v < 0.0 { (v - 0.5) as i32 } else { (v + 0.5) as i32 }
+}
+
+up type Kind = | Button | Navigation | Switch | Choice | Caption | Tab
+/// `id` names the control in `State` and `Response`; a control without one, such as a caption,
+/// is never hovered, focused or activated.
+up type Control = {
+    id: ?i64 = null, bounds: Rect = Rect {}, label: str = "", kind: Kind = Kind.Button,
+    selected: bool = false, enabled: bool = true,
+}
+
+// The id of the topmost enabled control under a point, if any.
+fn hit(items: []Control, x: i64, y: i64, scale: f64) -> ?i64 {
+    var i = items.len
+    loop i > 0 {
+        i -= 1
+        let c = items[i]
+        let b = c.bounds
+        if x >= px(b.x, scale) as i64 && y >= px(b.y, scale) as i64 &&
+            x < px(b.x + b.w, scale) as i64 && y < px(b.y + b.h, scale) as i64 {
+            if c.enabled { return c.id }
+            return null
+        }
+    }
+    return null
+}
+
+// Whether two optional ids name the same control.
+fn same(a: ?i64, b: ?i64) -> bool {
+    return a != null && b != null && a == b
+}
+// Whether two optional ids are equal, both null included.
+fn alike(a: ?i64, b: ?i64) -> bool {
+    return same(a, b) || (a == null && b == null)
+}
+
+fn index_of(items: []Control, id: ?i64) -> ?i64 {
+    loop i, c in items {
+        if same(c.id, id) && c.enabled { return i }
+    }
+    return null
+}
+
+fn next_focus(items: []Control, current: ?i64, backwards: bool) -> ?i64 {
+    let found = index_of(items, current)
+    // Not focused yet: forward starts at the first control, backward at the last.
+    var i: i64 = if found != null { found } else if backwards { 0 } else { items.len - 1 }
+    loop step in 0..items.len {
+        i = if backwards { (i + items.len - 1) % items.len } else { (i + 1) % items.len }
+        if items[i].enabled && items[i].id != null { return items[i].id }
+    }
+    return null
+}
+
+/// The controls under the pointer, focused, held by the mouse and held by the space bar:
+/// null when there is none.
+up type State = {
+    hovered: ?i64 = null, focused: ?i64 = null, pressed: ?i64 = null, space_held: ?i64 = null,
+    keyboard_focus: bool = false,
+}
+/// `activated` is the control an event activated, null when it activated none.
+up type Response = { activated: ?i64 = null, redraw: bool = false }
+
+/// Whether the pointer is over the control `id`.
+up fn State.hovers(self: *State, id: ?i64) -> bool {
+    return same(self.hovered, id)
+}
+/// Whether the control `id` has the focus.
+up fn State.focuses(self: *State, id: ?i64) -> bool {
+    return same(self.focused, id)
+}
+/// Whether the mouse is holding the control `id` down.
+up fn State.presses(self: *State, id: ?i64) -> bool {
+    return same(self.pressed, id)
+}
+/// Whether the space bar is holding the control `id` down.
+up fn State.holds(self: *State, id: ?i64) -> bool {
+    return same(self.space_held, id)
+}
+
+/// Supply visible controls in tab order on each event. The caller applies actions.
+up fn State.handle(self: *State, items: []Control, ev: event.Event, scale: f64) -> Response {
+    let hover = self.hovered
+    let focus = self.focused
+    let press = self.pressed
+    let space = self.space_held
+    let ring = self.keyboard_focus
+    var action: ?i64 = null
+    if index_of(items, focus) == null { self.focused = null }
+    if index_of(items, press) == null { self.pressed = null }
+    if index_of(items, space) == null { self.space_held = null }
+    if index_of(items, hover) == null { self.hovered = null }
+    match ev.kind {
+        event.EventKind.MouseMoved(x, y) => self.hovered = hit(items, x, y, scale)
+        event.EventKind.MouseLeft => self.hovered = null
+        event.EventKind.MouseCaptureLost => self.pressed = null
+        event.EventKind.Focused(on) => { if !on { self.* = State {} } }
+        event.EventKind.MouseDown(b, x, y) => {
+            if b == event.MouseButton.Left {
+                self.hovered = hit(items, x, y, scale)
+                self.pressed = self.hovered
+                self.focused = self.hovered
+                self.space_held = null
+                self.keyboard_focus = false
+            }
+        }
+        event.EventKind.MouseUp(b, x, y) => {
+            if b == event.MouseButton.Left {
+                self.hovered = hit(items, x, y, scale)
+                if same(self.pressed, self.hovered) { action = self.pressed }
+                self.pressed = null
+            }
+        }
+        event.EventKind.KeyDown(key, scan, repeat) => {
+            let shortcut = (ev.mods & (event.MOD_ALT | event.MOD_CTRL | event.MOD_SUPER)) != 0
+            if !shortcut && key == event.TAB {
+                self.focused = next_focus(items, self.focused, (ev.mods & event.MOD_SHIFT) != 0)
+                self.keyboard_focus = true
+                self.space_held = null
+                self.pressed = null
+            } else if !shortcut && !repeat && self.focused != null {
+                if key == event.SPACE { self.space_held = self.focused }
+                if key == event.ENTER || key == event.PAD_ENTER { action = self.focused }
+            }
+        }
+        event.EventKind.KeyUp(key, scan) => {
+            if key == event.SPACE {
+                if same(self.focused, self.space_held) { action = self.space_held }
+                self.space_held = null
+            }
+        }
+        _ => {}
+    }
+    return Response { activated: action, redraw: !alike(hover, self.hovered) || !alike(focus, self.focused) ||
+        !alike(press, self.pressed) || !alike(space, self.space_held) || ring != self.keyboard_focus }
+}

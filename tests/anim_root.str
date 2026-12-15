@@ -1,0 +1,133 @@
+//! Stage 7 tests: 4x90-degree turning square closure, single large advance vs many small
+//! advances equivalence, in-place root stripping, deterministic blocker + moving platform sync,
+//! and host-driven speed matching.
+use kit.anim.math as am
+use kit.anim.clip as ac
+use kit.anim.player as ap
+use kit.anim.rig as ar
+use kit.anim.root_motion as rm
+use kit.math.linalg as la
+use std.math
+use std.mem
+
+fn near(a: f64, b: f64, eps: f64) -> bool { return math.abs_f64(a - b) <= eps }
+fn near_v3(a: la.Vec3, b: la.Vec3, eps: f64) -> bool {
+    return near(a.x, b.x, eps) && near(a.y, b.y, eps) && near(a.z, b.z, eps)
+}
+
+/// Builds a 1.0s turning-step clip: moves +1.0m along +Z over t=[0, 0.5],
+/// then rotates +90 deg around +Y over t=[0.5, 1.0]. Four loops MUST close a 1m x 1m square!
+fn build_turn_step_clip(alloc: mem.Allocator) -> ac.Clip {
+    var cb = ac.ClipBuilder.new(alloc, 70)
+    let tt = [0.0, 0.5, 1.0]
+    let tv = [
+        0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0,
+        0.0, 0.0, 1.0,
+    ]
+    assert(cb.add_translation(0, ac.Interp.Linear, tt[0..3], tv[0..9]))
+
+    let q0 = am.Quat.identity()
+    let q1 = am.Quat.from_axis_angle(la.vec3(0.0, 1.0, 0.0), am.PI * 0.5)
+    let rv = [
+        q0.x, q0.y, q0.z, q0.w,
+        q0.x, q0.y, q0.z, q0.w,
+        q1.x, q1.y, q1.z, q1.w,
+    ]
+    assert(cb.add_rotation(0, ac.Interp.Linear, tt[0..3], rv[0..12]))
+    assert(cb.add_marker(1, 10, 0.5, "plant"))
+    cb.set_duration(1.0)
+    return cb.build() catch { assert(false); return ac.Clip.new(alloc, 0) }
+}
+
+test "4x90 turning loop closes square and matches single large advance" {
+    let alloc = &mem.heap
+    var clip = build_turn_step_clip(alloc)
+    defer clip.free()
+
+    let cfg = rm.RootConfig { root_target: 0, extract_xz: true, extract_y: false, extract_yaw: true }
+    let rest = am.Trs.identity()
+
+    // 1. 400 small steps of 0.01s (= 4.0s = 4 full 90-deg turns)
+    var p_small = ap.Player.new(ap.WrapMode.Loop)
+    p_small.play()
+    var pos_s = la.vec3(0.0, 0.0, 0.0)
+    var yaw_s = 0.0
+    var evs = [ap.FiredEvent {}; 8]
+    loop _ in 0..400 {
+        let prev_t = p_small.time
+        let res = p_small.advance(&clip, 0.01, evs[0..8])
+        let d = rm.extract_advance(&clip, cfg, rest, prev_t, p_small.time, p_small.wrap, res.loops_crossed, true)
+        rm.apply_root_delta_world(pos_s, yaw_s, d, &pos_s, &yaw_s)
+    }
+
+    // Must return to origin (0,0,0) with total yaw = 2*PI!
+    assert(near_v3(pos_s, la.vec3(0.0, 0.0, 0.0), 1e-4))
+    assert(near(yaw_s, 2.0 * am.PI, 1e-3))
+
+    // 2. Single large advance of 4.0s MUST agree with 400 small steps!
+    var p_big = ap.Player.new(ap.WrapMode.Loop)
+    p_big.play()
+    let prev_b = p_big.time
+    let res_b = p_big.advance(&clip, 4.0, evs[0..8])
+    let d_big = rm.extract_advance(&clip, cfg, rest, prev_b, p_big.time, p_big.wrap, res_b.loops_crossed, true)
+    var pos_b = la.vec3(0.0, 0.0, 0.0)
+    var yaw_b = 0.0
+    rm.apply_root_delta_world(pos_b, yaw_b, d_big, &pos_b, &yaw_b)
+    assert(near_v3(pos_b, pos_s, 1e-4))
+    assert(near(yaw_b, yaw_s, 1e-3))
+}
+
+test "in-place stripping, deterministic wall blocker + moving platform sync, and speed matching" {
+    let alloc = &mem.heap
+    var rb = ar.RigBuilder.new(alloc)
+    defer rb.destroy()
+    let j_root = rb.add_joint("root", -1, am.Trs { t: la.vec3(0.0, 1.0, 0.0), r: am.Quat.identity(), s: la.vec3(1.0, 1.0, 1.0) })
+    var rig = rb.build(alloc) catch { assert(false); return }
+    defer rig.destroy()
+
+    var clip = build_turn_step_clip(alloc)
+    defer clip.free()
+
+    let cfg = rm.RootConfig { root_target: j_root as u32, extract_xz: true, extract_y: false, extract_yaw: true }
+    var pose = ar.Pose.new(alloc, &rig)
+    defer pose.destroy()
+    var cur = ac.Cursor.new(alloc)
+    defer cur.free()
+    ar.sample_clip_to_pose(&clip, &rig, &cur, 0.75, &pose)
+    rm.strip_root_from_pose(cfg, &rig, &pose)
+    let e_root = rig.eval_index(j_root)
+    assert(near(pose.local.ptr[e_root as i64].t.x, 0.0, 1e-9))
+    assert(near(pose.local.ptr[e_root as i64].t.z, 0.0, 1e-9))
+    assert(near(rm.extract_yaw(pose.local.ptr[e_root as i64].r), 0.0, 2e-4))
+
+    // Deterministic blocker + moving platform sync:
+    // Platform moves at +0.5 m/s in +Z; character walks +2.0 m/s in +Z (from t=0..0.5 -> +1m in 0.5s).
+    // Wall blocks z <= 1.0 during t in [0.0, 0.5), then opens at t >= 0.5.
+    var p = ap.Player.new(ap.WrapMode.Loop)
+    p.play()
+    var evs = [ap.FiredEvent {}; 4]
+    var char_z = 0.0
+    var yaw = 0.0
+    let dt = 0.05
+    loop step in 0..10 {
+        let prev_t = p.time
+        let res = p.advance(&clip, dt, evs[0..4])
+        let d = rm.extract_advance(&clip, cfg, am.Trs.identity(), prev_t, p.time, p.wrap, res.loops_crossed, true)
+        var next_pos = la.vec3(0.0, 0.0, char_z)
+        rm.apply_root_delta_world(next_pos, yaw, d, &next_pos, &yaw)
+        // Add moving platform carry ONCE (controller owns platform velocity)
+        next_pos.z += 0.5 * dt
+        // Wall at z = 1.0 for first 8 steps, then opens
+        if step < 8 && next_pos.z > 1.0 {
+            next_pos.z = 1.0
+        }
+        char_z = next_pos.z
+    }
+    // After unblocking at step 8..9 (0.1s), character moved from 1.0 by only 0.1s of motion (0.25m), NO jump!
+    assert(char_z >= 1.0 && char_z < 1.35)
+
+    // Speed matching
+    assert(near(rm.speed_matched_rate(3.0, 1.5, 0.25, 2.5), 2.0, 1e-9))
+    assert(near(rm.speed_matched_rate(10.0, 1.5, 0.25, 2.5), 2.5, 1e-9))
+}

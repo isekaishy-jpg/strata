@@ -1,0 +1,393 @@
+//! Reusable, renderer-independent UI control models, drag-and-drop state,
+//! and virtualized list/grid viewports (U3b).
+use kit.ui.draw
+use kit.ui.input
+use std.math
+
+// ===========================================================================
+// Scalar controls: Toggle, RadioGroup, Slider, Stepper, Progress, Tabs
+// ===========================================================================
+
+up type ToggleState = {
+    checked: bool = false,
+}
+
+up fn ToggleState.toggle(t: *ToggleState) -> bool {
+    t.checked = !t.checked
+    return t.checked
+}
+
+up type RadioGroup = {
+    selected: i32 = 0,
+    count: i32 = 0,
+}
+
+up fn RadioGroup.select(r: *RadioGroup, idx: i32) -> bool {
+    if idx < 0 || idx >= r.count || idx == r.selected { return false }
+    r.selected = idx
+    return true
+}
+
+up type SliderState = {
+    min_val: f64 = 0.0,
+    max_val: f64 = 1.0,
+    step: f64 = 0.0, // 0 = continuous
+    value: f64 = 0.0,
+}
+
+up fn SliderState.set_value(s: *SliderState, v: f64) -> bool {
+    var nv = math.clamp_f64(v, s.min_val, s.max_val)
+    if s.step > 0.0 {
+        let k = math.round((nv - s.min_val) / s.step)
+        nv = math.clamp_f64(s.min_val + k * s.step, s.min_val, s.max_val)
+    }
+    if math.abs_f64(nv - s.value) <= 1e-9 { return false }
+    s.value = nv
+    return true
+}
+
+/// Maps a physical pointer X coordinate against the slider track's physical bounds.
+up fn SliderState.set_from_px(s: *SliderState, px: i32, track_px: draw.PxRect) -> bool {
+    let w = track_px.right - track_px.left
+    if w <= 0 { return false }
+    let t = math.clamp_f64((px - track_px.left) as f64 / w as f64, 0.0, 1.0)
+    return s.set_value(s.min_val + (s.max_val - s.min_val) * t)
+}
+
+up fn SliderState.norm(s: *SliderState) -> f64 {
+    let span = s.max_val - s.min_val
+    if span <= 1e-12 { return 0.0 }
+    return math.clamp_f64((s.value - s.min_val) / span, 0.0, 1.0)
+}
+
+up type StepperState = {
+    min_val: i64 = 0,
+    max_val: i64 = 100,
+    step: i64 = 1,
+    value: i64 = 0,
+}
+
+up fn StepperState.increment(s: *StepperState) -> bool {
+    let nv = if s.value + s.step > s.max_val { s.max_val } else { s.value + s.step }
+    if nv == s.value { return false }
+    s.value = nv
+    return true
+}
+
+up fn StepperState.decrement(s: *StepperState) -> bool {
+    let nv = if s.value - s.step < s.min_val { s.min_val } else { s.value - s.step }
+    if nv == s.value { return false }
+    s.value = nv
+    return true
+}
+
+up type ProgressState = {
+    value: f64 = 0.0,
+}
+
+up fn ProgressState.set(p: *ProgressState, v: f64) {
+    p.value = math.clamp_f64(v, 0.0, 1.0)
+}
+
+up type TabBarState = {
+    active: i32 = 0,
+    count: i32 = 0,
+}
+
+up fn TabBarState.select(t: *TabBarState, idx: i32) -> bool {
+    if idx < 0 || idx >= t.count || idx == t.active { return false }
+    t.active = idx
+    return true
+}
+
+up type TooltipState = {
+    target: input.WidgetId = input.NO_WIDGET,
+    hover_ms: f64 = 0.0,
+    delay_ms: f64 = 300.0,
+    visible: bool = false,
+}
+
+up fn TooltipState.update(tt: *TooltipState, hovered: input.WidgetId, dt_ms: f64) -> bool {
+    let prev = tt.visible
+    if hovered != tt.target {
+        tt.target = hovered
+        tt.hover_ms = 0.0
+        tt.visible = false
+    } else if hovered != input.NO_WIDGET && dt_ms > 0.0 {
+        tt.hover_ms += dt_ms
+        if tt.hover_ms >= tt.delay_ms { tt.visible = true }
+    }
+    return tt.visible != prev
+}
+
+// ===========================================================================
+// Drag & Drop (payload ID + explicit accept / reject / cancel)
+// ===========================================================================
+
+up type DropOutcome: u8 =
+    | None = 0
+    | Accepted = 1
+    | Rejected = 2
+    | Cancelled = 3
+
+up type DragDropState = {
+    active: bool = false,
+    source_id: input.WidgetId = input.NO_WIDGET,
+    payload_id: u64 = 0,
+    pointer_x: i32 = 0,
+    pointer_y: i32 = 0,
+    hover_target: input.WidgetId = input.NO_WIDGET,
+}
+
+up fn DragDropState.begin(d: *DragDropState, source: input.WidgetId, payload: u64, px: i32, py: i32) {
+    d.active = true
+    d.source_id = source
+    d.payload_id = payload
+    d.pointer_x = px
+    d.pointer_y = py
+    d.hover_target = input.NO_WIDGET
+}
+
+up fn DragDropState.update(d: *DragDropState, px: i32, py: i32, target: input.WidgetId) {
+    if !d.active { return }
+    d.pointer_x = px
+    d.pointer_y = py
+    d.hover_target = target
+}
+
+up fn DragDropState.cancel(d: *DragDropState) -> DropOutcome {
+    if !d.active { return DropOutcome.None }
+    d.active = false
+    d.source_id = input.NO_WIDGET
+    d.payload_id = 0
+    d.hover_target = input.NO_WIDGET
+    return DropOutcome.Cancelled
+}
+
+/// Finishes a drag over `target`. Caller passes `can_accept` after checking domain rules.
+up fn DragDropState.finish(d: *DragDropState, target: input.WidgetId, can_accept: bool) -> DropOutcome {
+    if !d.active { return DropOutcome.None }
+    d.active = false
+    d.hover_target = target
+    let out = if target == input.NO_WIDGET { DropOutcome.Cancelled } else if can_accept { DropOutcome.Accepted } else { DropOutcome.Rejected }
+    d.source_id = input.NO_WIDGET
+    d.payload_id = 0
+    return out
+}
+
+// ===========================================================================
+// Scrollbar thumb helper
+// ===========================================================================
+
+up fn scrollbar_thumb(viewport_h: f64, content_h: f64, scroll_y: f64, track_px: draw.PxRect, min_thumb_px: i32) -> draw.PxRect {
+    let th = track_px.bottom - track_px.top
+    if th <= 0 || content_h <= viewport_h || viewport_h <= 0.0 {
+        return track_px
+    }
+    let ratio = math.clamp_f64(viewport_h / content_h, 0.0, 1.0)
+    var thumb_h = math.round(th as f64 * ratio) as i32
+    if thumb_h < min_thumb_px { thumb_h = min_thumb_px }
+    if thumb_h > th { thumb_h = th }
+    let max_scroll = content_h - viewport_h
+    let st = math.clamp_f64(scroll_y / max_scroll, 0.0, 1.0)
+    let top = track_px.top + math.round((th - thumb_h) as f64 * st) as i32
+    return draw.px_rect(track_px.left, top, track_px.right, top + thumb_h)
+}
+
+// ===========================================================================
+// Virtualized fixed-height list & uniform grid (10,000+ items, bounded window)
+// ===========================================================================
+
+up type VisibleRange = {
+    first: i64 = 0, // inclusive item index (including overscan)
+    last: i64 = 0,  // exclusive item index (including overscan)
+    first_visible: i64 = 0,
+    last_visible: i64 = 0,
+}
+
+up type VirtualList = {
+    item_count: i64 = 0,
+    row_height: f64 = 32.0,
+    viewport_h: f64 = 320.0,
+    scroll_y: f64 = 0.0,
+    overscan: i64 = 2,
+    selected: i64 = -1,
+    focused: i64 = -1,
+}
+
+up fn VirtualList.content_height(v: *VirtualList) -> f64 {
+    if v.item_count <= 0 || v.row_height <= 0.0 { return 0.0 }
+    return v.item_count as f64 * v.row_height
+}
+
+up fn VirtualList.max_scroll(v: *VirtualList) -> f64 {
+    let ch = v.content_height()
+    return if ch > v.viewport_h { ch - v.viewport_h } else { 0.0 }
+}
+
+up fn VirtualList.clamp_scroll(v: *VirtualList) {
+    v.scroll_y = math.clamp_f64(v.scroll_y, 0.0, v.max_scroll())
+}
+
+up fn VirtualList.set_viewport(v: *VirtualList, viewport_h: f64) {
+    v.viewport_h = math.max_f64(0.0, viewport_h)
+    v.clamp_scroll()
+}
+
+/// Updates item count (e.g. after filtering) and clamps scroll, selection, and focus safely.
+up fn VirtualList.set_count(v: *VirtualList, count: i64) {
+    v.item_count = if count > 0 { count } else { 0 }
+    if v.item_count == 0 {
+        v.selected = -1
+        v.focused = -1
+    } else {
+        if v.selected >= v.item_count { v.selected = v.item_count - 1 }
+        if v.focused >= v.item_count { v.focused = v.item_count - 1 }
+    }
+    v.clamp_scroll()
+}
+
+/// Removes one item at `idx`, adjusting selection/focus and clamping scroll.
+up fn VirtualList.remove_at(v: *VirtualList, idx: i64) {
+    if idx < 0 || idx >= v.item_count { return }
+    v.item_count -= 1
+    if v.item_count == 0 {
+        v.selected = -1
+        v.focused = -1
+    } else {
+        if v.selected > idx { v.selected -= 1 } else if v.selected >= v.item_count { v.selected = v.item_count - 1 }
+        if v.focused > idx { v.focused -= 1 } else if v.focused >= v.item_count { v.focused = v.item_count - 1 }
+    }
+    v.clamp_scroll()
+}
+
+up fn VirtualList.scroll_by(v: *VirtualList, dy: f64) {
+    v.scroll_y += dy
+    v.clamp_scroll()
+}
+
+/// Adjusts `scroll_y` minimally so row `idx` is fully inside the viewport.
+up fn VirtualList.scroll_into_view(v: *VirtualList, idx: i64) {
+    if idx < 0 || idx >= v.item_count || v.row_height <= 0.0 { return }
+    let top = idx as f64 * v.row_height
+    let bot = top + v.row_height
+    if top < v.scroll_y {
+        v.scroll_y = top
+    } else if bot > v.scroll_y + v.viewport_h {
+        v.scroll_y = bot - v.viewport_h
+    }
+    v.clamp_scroll()
+}
+
+up fn VirtualList.move_focus(v: *VirtualList, delta: i64) -> i64 {
+    if v.item_count <= 0 {
+        v.focused = -1
+        return -1
+    }
+    var nf = if v.focused < 0 { 0 } else { v.focused + delta }
+    if nf < 0 { nf = 0 }
+    if nf >= v.item_count { nf = v.item_count - 1 }
+    v.focused = nf
+    v.scroll_into_view(nf)
+    return nf
+}
+
+/// Computes the exact range of rows to measure and emit (visible + overscan).
+up fn VirtualList.visible_range(v: *VirtualList) -> VisibleRange {
+    if v.item_count <= 0 || v.row_height <= 0.0 || v.viewport_h <= 0.0 {
+        return VisibleRange {}
+    }
+    v.clamp_scroll()
+    var fv = math.floor(v.scroll_y / v.row_height) as i64
+    var lv = math.ceil((v.scroll_y + v.viewport_h) / v.row_height) as i64
+    if fv < 0 { fv = 0 }
+    if fv > v.item_count { fv = v.item_count }
+    if lv < fv { lv = fv }
+    if lv > v.item_count { lv = v.item_count }
+    var first = fv - v.overscan
+    var last = lv + v.overscan
+    if first < 0 { first = 0 }
+    if last > v.item_count { last = v.item_count }
+    return VisibleRange { first: first, last: last, first_visible: fv, last_visible: lv }
+}
+
+up fn VirtualList.row_y(v: *VirtualList, idx: i64) -> f64 {
+    return idx as f64 * v.row_height - v.scroll_y
+}
+
+// ===========================================================================
+// Virtualized uniform grid
+// ===========================================================================
+
+up type VirtualGrid = {
+    item_count: i64 = 0,
+    columns: i64 = 4,
+    cell_w: f64 = 64.0,
+    cell_h: f64 = 64.0,
+    gap_x: f64 = 8.0,
+    gap_y: f64 = 8.0,
+    viewport_h: f64 = 320.0,
+    scroll_y: f64 = 0.0,
+    overscan_rows: i64 = 1,
+    selected: i64 = -1,
+    focused: i64 = -1,
+}
+
+up fn VirtualGrid.row_count(g: *VirtualGrid) -> i64 {
+    let cols = if g.columns > 0 { g.columns } else { 1 }
+    if g.item_count <= 0 { return 0 }
+    return (g.item_count + cols - 1) / cols
+}
+
+up fn VirtualGrid.row_stride(g: *VirtualGrid) -> f64 {
+    return g.cell_h + g.gap_y
+}
+
+up fn VirtualGrid.content_height(g: *VirtualGrid) -> f64 {
+    let rows = g.row_count()
+    if rows <= 0 { return 0.0 }
+    return rows as f64 * g.cell_h + (rows - 1) as f64 * g.gap_y
+}
+
+up fn VirtualGrid.clamp_scroll(g: *VirtualGrid) {
+    let ch = g.content_height()
+    let ms = if ch > g.viewport_h { ch - g.viewport_h } else { 0.0 }
+    g.scroll_y = math.clamp_f64(g.scroll_y, 0.0, ms)
+}
+
+up fn VirtualGrid.scroll_into_view(g: *VirtualGrid, idx: i64) {
+    let cols = if g.columns > 0 { g.columns } else { 1 }
+    if idx < 0 || idx >= g.item_count { return }
+    let r = idx / cols
+    let top = r as f64 * g.row_stride()
+    let bot = top + g.cell_h
+    if top < g.scroll_y {
+        g.scroll_y = top
+    } else if bot > g.scroll_y + g.viewport_h {
+        g.scroll_y = bot - g.viewport_h
+    }
+    g.clamp_scroll()
+}
+
+up fn VirtualGrid.visible_range(g: *VirtualGrid) -> VisibleRange {
+    let cols = if g.columns > 0 { g.columns } else { 1 }
+    let rows = g.row_count()
+    let stride = g.row_stride()
+    if rows <= 0 || stride <= 0.0 || g.viewport_h <= 0.0 { return VisibleRange {} }
+    g.clamp_scroll()
+    var fr = math.floor(g.scroll_y / stride) as i64
+    var lr = math.ceil((g.scroll_y + g.viewport_h) / stride) as i64
+    if fr < 0 { fr = 0 }
+    if lr > rows { lr = rows }
+    var or0 = fr - g.overscan_rows
+    var or1 = lr + g.overscan_rows
+    if or0 < 0 { or0 = 0 }
+    if or1 > rows { or1 = rows }
+    var first = or0 * cols
+    var last = or1 * cols
+    if last > g.item_count { last = g.item_count }
+    var fv = fr * cols
+    var lv = lr * cols
+    if lv > g.item_count { lv = g.item_count }
+    return VisibleRange { first: first, last: last, first_visible: fv, last_visible: lv }
+}

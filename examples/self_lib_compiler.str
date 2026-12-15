@@ -1,0 +1,534 @@
+// examples/self_lib_compiler.str — Self-Hosting Milestone XXIV:
+// Pure-Strata Stage-2 COFF `.lib` Static Archive Compiler & Demand-Driven Linker!
+//   - Emits two AMD64 COFF `.obj` members (`dead_fn.obj` + `math_fn.obj`) and packs
+//     them into a standard `!<arch>\n` COFF `.lib` static archive (60-byte ASCII headers)
+//   - Emits `main.obj` calling external `quad_add(15, 29)` + `kernel32.dll!ExitProcess`
+//   - Parses the `.lib` archive back from bytes in pure Strata, demand-extracts ONLY
+//     referenced members (`pulled=1, skipped=1`), links into a standalone 1,536-byte
+//     Windows PE32+ `.exe`, and executes it live via `std.proc.run` (exit code 89)!
+
+use std.bin
+use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.map
+use std.mem
+use std.path
+use std.proc
+use std.str as sutil
+use std.vec
+
+let IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664
+let IMAGE_REL_AMD64_REL32: u16 = 0x0004
+
+type ObjReloc = {
+    offset: u32,
+    sym_idx: u32,
+    rtype: u16,
+}
+
+type ObjSym = {
+    name: str,
+    value: u32,
+    sec_num: i16,
+}
+
+type ParsedObj = {
+    text: vec.Vec[u8],
+    relocs: vec.Vec[ObjReloc],
+    syms: vec.Vec[ObjSym],
+}
+
+fn rd_u16(b: []u8, off: i64) -> u16 {
+    return (b[off] as u16) | ((b[off + 1] as u16) << 8)
+}
+
+fn rd_u32(b: []u8, off: i64) -> u32 {
+    let b0 = b[off] as u32
+    let b1 = (b[off + 1] as u32) << 8
+    let b2 = (b[off + 2] as u32) << 16
+    let b3 = (b[off + 3] as u32) << 24
+    return b0 | b1 | b2 | b3
+}
+
+fn emit_coff_obj(code: []u8, relocs: []ObjReloc, syms: []ObjSym) -> vec.Vec[u8] {
+    var strtab = bin.Writer.new(&mem.heap, 128)
+    defer strtab.free()
+    strtab.write_u32_le(0)
+
+    var sym_str_offs = vec.Vec.new[u32](&mem.heap)
+    defer sym_str_offs.free()
+    loop i in 0..syms.len {
+        if syms[i].name.len > 8 {
+            let off = strtab.len() as u32
+            sym_str_offs.push(off)
+            strtab.write_str(syms[i].name)
+            strtab.write_u8(0)
+        } else {
+            sym_str_offs.push(0)
+        }
+    }
+    let st_len = strtab.len() as u32
+    strtab.buf.ptr[0] = (st_len & 0xff) as u8
+    strtab.buf.ptr[1] = ((st_len >> 8) & 0xff) as u8
+    strtab.buf.ptr[2] = ((st_len >> 16) & 0xff) as u8
+    strtab.buf.ptr[3] = ((st_len >> 24) & 0xff) as u8
+
+    let raw_ptr: u32 = 60
+    let reloc_ptr: u32 = raw_ptr + (code.len as u32)
+    let symtab_ptr: u32 = reloc_ptr + ((relocs.len * 10) as u32)
+
+    var w = bin.Writer.new(&mem.heap, 512)
+    w.write_u16_le(IMAGE_FILE_MACHINE_AMD64)
+    w.write_u16_le(1)
+    w.write_u32_le(0)
+    w.write_u32_le(symtab_ptr)
+    w.write_u32_le(syms.len as u32)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+
+    w.write_str(".text")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(code.len as u32)
+    w.write_u32_le(raw_ptr)
+    w.write_u32_le(reloc_ptr)
+    w.write_u32_le(0)
+    w.write_u16_le(relocs.len as u16)
+    w.write_u16_le(0)
+    w.write_u32_le(0x60500020)
+
+    w.write_bytes(code)
+    loop i in 0..relocs.len {
+        w.write_u32_le(relocs[i].offset)
+        w.write_u32_le(relocs[i].sym_idx)
+        w.write_u16_le(relocs[i].rtype)
+    }
+    loop i in 0..syms.len {
+        let s = syms[i]
+        if s.name.len > 8 {
+            w.write_u32_le(0)
+            w.write_u32_le(sym_str_offs.ptr[i])
+        } else {
+            w.write_str(s.name)
+            var pad = s.name.len
+            loop pad < 8 { w.write_u8(0) pad += 1 }
+        }
+        w.write_u32_le(s.value)
+        w.write_u16_le(s.sec_num as u16)
+        w.write_u16_le(0x20)
+        w.write_u8(2)
+        w.write_u8(0)
+    }
+    w.write_bytes(strtab.bytes())
+    return w.buf
+}
+
+fn parse_coff_obj(arena: *mem.Arena, b: []u8) -> ParsedObj {
+    assert(rd_u16(b, 0) == IMAGE_FILE_MACHINE_AMD64)
+    let symtab_ptr = rd_u32(b, 8) as i64
+    let num_syms = rd_u32(b, 12) as i64
+    let strtab_ptr = symtab_ptr + num_syms * 18
+
+    let raw_size = rd_u32(b, 36) as i64
+    let raw_ptr = rd_u32(b, 40) as i64
+    let reloc_ptr = rd_u32(b, 44) as i64
+    let num_relocs = rd_u16(b, 52) as i64
+
+    var text = vec.Vec.new[u8](&mem.heap)
+    loop i in 0..raw_size { text.push(b[raw_ptr + i]) }
+
+    var relocs = vec.Vec.new[ObjReloc](&mem.heap)
+    loop i in 0..num_relocs {
+        let ro = reloc_ptr + i * 10
+        relocs.push(ObjReloc {
+            offset: rd_u32(b, ro),
+            sym_idx: rd_u32(b, ro + 4),
+            rtype: rd_u16(b, ro + 8),
+        })
+    }
+
+    var syms = vec.Vec.new[ObjSym](&mem.heap)
+    loop i in 0..num_syms {
+        let so = symtab_ptr + i * 18
+        var name: str = ""
+        if rd_u32(b, so) == 0 {
+            let st_off = strtab_ptr + (rd_u32(b, so + 4) as i64)
+            var end = st_off
+            loop end < b.len && b[end] != 0 { end += 1 }
+            let nlen = end - st_off
+            let dst = mem.alloc_bytes(arena, nlen)
+            loop k in 0..nlen { dst[k] = b[st_off + k] }
+            name = dst[0..nlen]
+        } else {
+            var nlen: i64 = 0
+            loop nlen < 8 && b[so + nlen] != 0 { nlen += 1 }
+            let dst = mem.alloc_bytes(arena, nlen)
+            loop k in 0..nlen { dst[k] = b[so + k] }
+            name = dst[0..nlen]
+        }
+        syms.push(ObjSym {
+            name: name,
+            value: rd_u32(b, so + 8),
+            sec_num: rd_u16(b, so + 12) as i16,
+        })
+    }
+    return ParsedObj { text: text, relocs: relocs, syms: syms }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Standard `!<arch>\n` COFF `.lib` Static Archive Writer & Reader
+// ---------------------------------------------------------------------------
+
+fn push_ar_member(w: *bin.Writer, name: str, payload: []u8) {
+    if (w.len() % 2) != 0 {
+        w.write_u8('\n')
+    }
+    var hdr: [60]u8 = [' '; 60]
+    var nlen = name.len
+    if nlen > 15 { nlen = 15 }
+    loop i in 0..nlen { hdr[i] = name[i] }
+    hdr[nlen] = '/'
+    hdr[16] = '0'
+    hdr[28] = '0'
+    hdr[34] = '0'
+    hdr[40] = '1'
+    hdr[41] = '0'
+    hdr[42] = '0'
+    hdr[43] = '6'
+    hdr[44] = '4'
+    hdr[45] = '4'
+
+    var sz_sb = fmt.StringBuilder.new(&mem.heap)
+    defer sz_sb.free()
+    sz_sb.push_i64(payload.len)
+    let sz_str = sz_sb.as_str()
+    loop i in 0..sz_str.len { hdr[48 + i] = sz_str[i] }
+    hdr[58] = '`'
+    hdr[59] = '\n'
+
+    w.write_bytes(hdr[0..60])
+    w.write_bytes(payload)
+    if (w.len() % 2) != 0 {
+        w.write_u8('\n')
+    }
+}
+
+fn parse_dec_trim(b: []u8, start: i64, len: i64) -> i64 {
+    var v: i64 = 0
+    loop i in 0..len {
+        let c = b[start + i]
+        if c >= '0' && c <= '9' {
+            v = v * 10 + ((c - '0') as i64)
+        }
+    }
+    return v
+}
+
+fn obj_defines_sym(obj: *ParsedObj, target: str) -> bool {
+    loop i in 0..obj.syms.len {
+        let s = obj.syms.ptr[i]
+        if s.sec_num > 0 && sutil.eq(s.name, target) {
+            return true
+        }
+    }
+    return false
+}
+
+fn patch_i32(buf: *u8, off: i64, val: i64) {
+    buf[off + 0] = (val & 0xff) as u8
+    buf[off + 1] = ((val >> 8) & 0xff) as u8
+    buf[off + 2] = ((val >> 16) & 0xff) as u8
+    buf[off + 3] = ((val >> 24) & 0xff) as u8
+}
+
+fn link_to_pe64(obj0: *ParsedObj, obj1: *ParsedObj) -> vec.Vec[u8] {
+    var merged = bin.Writer.new(&mem.heap, 512)
+    defer merged.free()
+
+    merged.write_bytes(obj0.text.slice())
+    loop (merged.len() % 16) != 0 { merged.write_u8(0x90) }
+    let base1 = merged.len()
+    merged.write_bytes(obj1.text.slice())
+
+    var sym_rvas = map.StrMap.new[i64](&mem.heap, 16)
+    defer sym_rvas.free()
+    sym_rvas.insert("kernel32.dll!ExitProcess", 0x2038)
+    loop i in 0..obj0.syms.len {
+        let s = obj0.syms.ptr[i]
+        if s.sec_num > 0 { sym_rvas.insert(s.name, 0x1000 + (s.value as i64)) }
+    }
+    loop i in 0..obj1.syms.len {
+        let s = obj1.syms.ptr[i]
+        if s.sec_num > 0 { sym_rvas.insert(s.name, 0x1000 + base1 + (s.value as i64)) }
+    }
+
+    loop i in 0..obj0.relocs.len {
+        let r = obj0.relocs.ptr[i]
+        let sym = obj0.syms.ptr[r.sym_idx as i64]
+        let target_rva_found = sym_rvas.get(sym.name)
+        let target_rva = if target_rva_found != null { target_rva_found } else { 0 }
+        let patch_off = r.offset as i64
+        patch_i32(merged.buf.ptr, patch_off, target_rva - (0x1000 + patch_off + 4))
+    }
+
+    let entry_rva_found = sym_rvas.get("_start")
+    let entry_rva = if entry_rva_found != null { entry_rva_found } else { 0x1000 }
+    var w = bin.Writer.new(&mem.heap, 2048)
+    w.write_u16_le(0x5A4D)
+    var p: i64 = 2
+    loop p < 60 { w.write_u8(0) p += 1 }
+    w.write_u32_le(64)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x0022)
+
+    w.write_u16_le(0x020B)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(entry_rva as u32)
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x0000000140000000)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u16_le(3)
+    w.write_u16_le(0x8160)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+    var dd: i64 = 0
+    loop dd < 16 {
+        if dd == 1 {
+            w.write_u32_le(0x2000)
+            w.write_u32_le(40)
+        } else if dd == 12 {
+            w.write_u32_le(0x2038)
+            w.write_u32_le(16)
+        } else {
+            w.write_u32_le(0)
+            w.write_u32_le(0)
+        }
+        dd += 1
+    }
+
+    w.write_str(".text")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(merged.len() as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x60000020)
+
+    w.write_str(".rdata")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(128)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(512)
+    w.write_u32_le(1024)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x40000040)
+
+    loop w.len() < 512 { w.write_u8(0) }
+    w.write_bytes(merged.bytes())
+    loop w.len() < 1024 { w.write_u8(0) }
+
+    w.write_u32_le(0x2028)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x2060)
+    w.write_u32_le(0x2038)
+    var z: i64 = 0
+    loop z < 20 { w.write_u8(0) z += 1 }
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+    loop w.len() < 1024 + 0x60 { w.write_u8(0) }
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    loop w.len() < 1536 { w.write_u8(0) }
+    return w.buf
+}
+
+up fn main() -> i64 {
+    var arena = mem.Arena.pages(32768)
+    defer arena.destroy()
+
+    // 1. Emit two library COFF `.obj` members: `dead_fn.obj` (unused) + `math_fn.obj` (`quad_add`)
+    var dead_code = vec.Vec.new[u8](&mem.heap)
+    defer dead_code.free()
+    dead_code.push(0xc3)
+    var empty_rel = vec.Vec.new[ObjReloc](&mem.heap)
+    defer empty_rel.free()
+    var dead_syms = vec.Vec.new[ObjSym](&mem.heap)
+    defer dead_syms.free()
+    dead_syms.push(ObjSym { name: "unused_fn", value: 0, sec_num: 1 })
+    var dead_obj = emit_coff_obj(dead_code.slice(), empty_rel.slice(), dead_syms.slice())
+    defer dead_obj.free()
+
+    // `quad_add(rcx, rdx) = rcx * 4 + rdx`: lea rax, [rdx + rcx*4] (48 8d 04 8a) ; ret (c3)
+    var math_code = vec.Vec.new[u8](&mem.heap)
+    defer math_code.free()
+    math_code.push(0x48)
+    math_code.push(0x8d)
+    math_code.push(0x04)
+    math_code.push(0x8a)
+    math_code.push(0xc3)
+    var math_syms = vec.Vec.new[ObjSym](&mem.heap)
+    defer math_syms.free()
+    math_syms.push(ObjSym { name: "quad_add", value: 0, sec_num: 1 })
+    var math_obj = emit_coff_obj(math_code.slice(), empty_rel.slice(), math_syms.slice())
+    defer math_obj.free()
+
+    // 2. Pack into a standard `!<arch>\n` COFF `.lib` static archive in pure Strata!
+    var ar = bin.Writer.new(&mem.heap, 1024)
+    defer ar.free()
+    ar.write_str("!<arch>\n")
+    push_ar_member(&ar, "dead_fn.obj", dead_obj.slice())
+    push_ar_member(&ar, "math_fn.obj", math_obj.slice())
+    let lib_bytes = ar.bytes()
+
+    // 3. Emit `main.obj`: calls `quad_add(15, 29)` -> 89, then `kernel32.dll!ExitProcess`
+    var main_code = bin.Writer.new(&mem.heap, 64)
+    defer main_code.free()
+    main_code.write_u8(0x48)
+    main_code.write_u8(0x83)
+    main_code.write_u8(0xec)
+    main_code.write_u8(40)
+    main_code.write_u8(0xb9)
+    main_code.write_u32_le(15)
+    main_code.write_u8(0xba)
+    main_code.write_u32_le(29)
+    main_code.write_u8(0xe8)
+    let call_quad_off = main_code.len() as u32
+    main_code.write_u32_le(0)
+    main_code.write_u8(0x89)
+    main_code.write_u8(0xc1)
+    main_code.write_u8(0xff)
+    main_code.write_u8(0x15)
+    let call_exit_off = main_code.len() as u32
+    main_code.write_u32_le(0)
+    main_code.write_u8(0xcc)
+
+    var main_syms = vec.Vec.new[ObjSym](&mem.heap)
+    defer main_syms.free()
+    main_syms.push(ObjSym { name: "_start", value: 0, sec_num: 1 })
+    main_syms.push(ObjSym { name: "quad_add", value: 0, sec_num: 0 })
+    main_syms.push(ObjSym { name: "kernel32.dll!ExitProcess", value: 0, sec_num: 0 })
+    var main_relocs = vec.Vec.new[ObjReloc](&mem.heap)
+    defer main_relocs.free()
+    main_relocs.push(ObjReloc { offset: call_quad_off, sym_idx: 1, rtype: IMAGE_REL_AMD64_REL32 })
+    main_relocs.push(ObjReloc { offset: call_exit_off, sym_idx: 2, rtype: IMAGE_REL_AMD64_REL32 })
+    var main_obj_bytes = emit_coff_obj(main_code.bytes(), main_relocs.slice(), main_syms.slice())
+    defer main_obj_bytes.free()
+
+    var p_main = parse_coff_obj(&arena, main_obj_bytes.slice())
+    defer p_main.text.free()
+    defer p_main.relocs.free()
+    defer p_main.syms.free()
+
+    // 4. Parse `!<arch>\n` `.lib` archive and demand-extract ONLY the needed member (`quad_add`)
+    assert(sutil.eq(lib_bytes[0..8], "!<arch>\n"))
+    var pos: i64 = 8
+    var pulled: i64 = 0
+    var skipped: i64 = 0
+    var extracted = ParsedObj {
+        text: vec.Vec.new[u8](&mem.heap),
+        relocs: vec.Vec.new[ObjReloc](&mem.heap),
+        syms: vec.Vec.new[ObjSym](&mem.heap),
+    }
+    defer extracted.text.free()
+    defer extracted.relocs.free()
+    defer extracted.syms.free()
+
+    loop pos + 60 <= lib_bytes.len {
+        if (pos % 2) != 0 { pos += 1 }
+        if pos + 60 > lib_bytes.len { break }
+        assert(lib_bytes[pos + 58] == '`' && lib_bytes[pos + 59] == '\n')
+        let msize = parse_dec_trim(lib_bytes, pos + 48, 10)
+        let mstart = pos + 60
+        let member_slice = lib_bytes[mstart..(mstart + msize)]
+        pos = mstart + msize
+        if (pos % 2) != 0 && pos < lib_bytes.len { pos += 1 }
+
+        var cand = parse_coff_obj(&arena, member_slice)
+        if obj_defines_sym(&cand, "quad_add") {
+            pulled += 1
+            extracted.text.free()
+            extracted.relocs.free()
+            extracted.syms.free()
+            extracted = cand
+        } else {
+            skipped += 1
+            cand.text.free()
+            cand.relocs.free()
+            cand.syms.free()
+        }
+    }
+    assert(pulled == 1 && skipped == 1)
+
+    // 5. Link `main.obj` + extracted `math_fn.obj` into a native PE32+ `.exe` and run live!
+    var exe_bytes = link_to_pe64(&p_main, &extracted)
+    defer exe_bytes.free()
+
+    let td = fs.temp_dir(&arena) catch { return 1 }
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+    sb.push_str("strata_m174_")
+    sb.push_i64(env.pid() as i64)
+    sb.push_str(".exe")
+    let out_exe = path.join(td, sb.as_str(), &arena)
+    defer fs.delete_file(out_exe)
+
+    let _ = fs.write_file(out_exe, exe_bytes.ptr[0..exe_bytes.len]) catch { return 2 }
+    let exit_code = proc.run(out_exe) catch { return 3 }
+    assert(exit_code == 89)
+
+    io.print("Stage-2 Lib Compiler: lib=")
+    io.print_i64(lib_bytes.len)
+    io.print("B, pulled=")
+    io.print_i64(pulled)
+    io.print(", skipped=")
+    io.print_i64(skipped)
+    io.print(", exit=")
+    io.println_i64(exit_code)
+    return 0
+}

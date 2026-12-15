@@ -1,0 +1,423 @@
+//! Versioned little-endian `.sanim` binary clip serialization, checked validation,
+//! deterministic FNV-1a checksums, and bounded-error keyframe reduction (Stage 10).
+//!
+//! Pure Strata, zero Win32/GPU/filesystem dependencies.
+use kit.anim.math as am
+use kit.anim.clip as ac
+use kit.math.linalg as la
+use std.math
+use std.mem
+use std.vec
+
+up let SANIM_VERSION: u32 = 1
+up let HEADER_BYTES: i64 = 56
+
+up type BakeError: u8 =
+    | Truncated = 0
+    | BadMagic = 1
+    | UnsupportedVersion = 2
+    | ChecksumMismatch = 3
+    | CorruptCounts = 4
+    | InvalidTrackData = 5
+
+up type ReduceConfig = {
+    pos_tol: f64 = 1e-3,
+    rot_tol_rad: f64 = 2e-3,
+    scale_tol: f64 = 1e-3,
+    scalar_tol: f64 = 1e-3,
+}
+
+up type CompareStats = {
+    max_pos_err: f64 = 0.0,
+    max_rot_err_rad: f64 = 0.0,
+    max_scalar_err: f64 = 0.0,
+    keys_a: i64 = 0,
+    keys_b: i64 = 0,
+}
+
+fn fnv1a_64(data: []u8) -> u64 {
+    var h: u64 = 14695981039346656037
+    loop i in 0..data.len {
+        h = (h ^ (data[i] as u64)) *% 1099511628211
+    }
+    return h
+}
+
+fn put_u32(out: *vec.Vec[u8], v: u32) {
+    out.push((v & 255) as u8)
+    out.push(((v >> 8) & 255) as u8)
+    out.push(((v >> 16) & 255) as u8)
+    out.push(((v >> 24) & 255) as u8)
+}
+
+fn put_u64(out: *vec.Vec[u8], v: u64) {
+    loop i in 0..8 {
+        out.push(((v >> ((i * 8) as u64)) & 255) as u8)
+    }
+}
+
+fn put_f64(out: *vec.Vec[u8], v: f64) {
+    let p = &v as *u8
+    loop i in 0..8 { out.push(p[i]) }
+}
+
+fn get_u32(data: []u8, off: i64) -> u32 {
+    return (data[off] as u32) |
+           ((data[off + 1] as u32) << 8) |
+           ((data[off + 2] as u32) << 16) |
+           ((data[off + 3] as u32) << 24)
+}
+
+fn get_u64(data: []u8, off: i64) -> u64 {
+    var v: u64 = 0
+    loop i in 0..8 {
+        v = v | ((data[off + i] as u64) << ((i * 8) as u64))
+    }
+    return v
+}
+
+fn get_f64(data: []u8, off: i64) -> f64 {
+    var v: f64 = 0.0
+    let p = &v as *u8
+    loop i in 0..8 { p[i] = data[off + i] }
+    return v
+}
+
+/// Serializes `clip` deterministically into versioned little-endian `.sanim` bytes.
+/// Caller owns the returned `vec.Vec[u8]`.
+up fn bake_clip(alloc: mem.Allocator, clip: *ac.Clip, flags: u32) -> vec.Vec[u8] {
+    var payload = vec.Vec.new[u8](alloc)
+    defer payload.free()
+
+    // Tracks: 40 bytes each
+    loop i in 0..clip.tracks.len {
+        let tr = clip.tracks.ptr[i]
+        put_u32(&payload, tr.target)
+        put_u32(&payload, tr.sub_index)
+        payload.push(tr.kind as u8)
+        payload.push(tr.interp as u8)
+        payload.push(0); payload.push(0)
+        put_u32(&payload, tr.comp_count as u32)
+        put_u64(&payload, tr.time_start as u64)
+        put_u64(&payload, tr.key_count as u64)
+        put_u64(&payload, tr.val_start as u64)
+    }
+    // Markers: 32 bytes each
+    loop i in 0..clip.markers.len {
+        let m = clip.markers.ptr[i]
+        put_u32(&payload, m.id)
+        put_u32(&payload, m.payload)
+        put_f64(&payload, m.time)
+        put_u64(&payload, m.name_off as u64)
+        put_u64(&payload, m.name_len as u64)
+    }
+    // Times: 8 bytes each
+    loop i in 0..clip.times.len { put_f64(&payload, clip.times.ptr[i]) }
+    // Values: 8 bytes each
+    loop i in 0..clip.values.len { put_f64(&payload, clip.values.ptr[i]) }
+    // Names: raw bytes
+    loop i in 0..clip.names.len { payload.push(clip.names.ptr[i]) }
+
+    let csum = fnv1a_64(payload.ptr[0..payload.len])
+
+    // Header (56 bytes):
+    // 0..4   magic "SANM"
+    // 4..8   version u32
+    // 8..12  flags u32
+    // 12..16 track_count u32
+    // 16..20 marker_count u32
+    // 20..24 time_count u32
+    // 24..28 val_count u32
+    // 28..32 name_bytes u32
+    // 32..40 clip_id u64
+    // 40..48 duration f64
+    // 48..56 checksum u64
+    var out = vec.Vec.new[u8](alloc)
+    out.push('S' as u8); out.push('A' as u8); out.push('N' as u8); out.push('M' as u8)
+    put_u32(&out, SANIM_VERSION)
+    put_u32(&out, flags)
+    put_u32(&out, clip.tracks.len as u32)
+    put_u32(&out, clip.markers.len as u32)
+    put_u32(&out, clip.times.len as u32)
+    put_u32(&out, clip.values.len as u32)
+    put_u32(&out, clip.names.len as u32)
+    put_u64(&out, clip.clip_id)
+    put_f64(&out, clip.duration)
+    put_u64(&out, csum)
+
+    loop i in 0..payload.len { out.push(payload.ptr[i]) }
+    return out
+}
+
+/// Validates and deserializes `.sanim` bytes into an immutable owned `Clip`.
+/// Checks header, bounds, caps, and FNV-1a checksum BEFORE allocating any clip buffers.
+up fn load_clip(alloc: mem.Allocator, data: []u8) -> ac.Clip ! BakeError {
+    if data.len < HEADER_BYTES { return err(BakeError.Truncated) }
+    if data[0] != ('S' as u8) || data[1] != ('A' as u8) || data[2] != ('N' as u8) || data[3] != ('M' as u8) {
+        return err(BakeError.BadMagic)
+    }
+    let version = get_u32(data, 4)
+    if version != SANIM_VERSION { return err(BakeError.UnsupportedVersion) }
+
+    let track_count = get_u32(data, 12) as i64
+    let marker_count = get_u32(data, 16) as i64
+    let time_count = get_u32(data, 20) as i64
+    let val_count = get_u32(data, 24) as i64
+    let name_bytes = get_u32(data, 28) as i64
+    let clip_id = get_u64(data, 32)
+    let duration = get_f64(data, 40)
+    let expected_csum = get_u64(data, 48)
+
+    if !am.is_finite(duration) || duration < 0.0 { return err(BakeError.InvalidTrackData) }
+    // Hard sanity caps BEFORE computing sizes or allocating
+    if track_count > 65536 || marker_count > 65536 || time_count > 4000000 || val_count > 16000000 || name_bytes > 4000000 {
+        return err(BakeError.CorruptCounts)
+    }
+
+    let expected_len = HEADER_BYTES + track_count * 40 + marker_count * 32 + time_count * 8 + val_count * 8 + name_bytes
+    if data.len != expected_len {
+        if data.len < expected_len { return err(BakeError.Truncated) }
+        return err(BakeError.CorruptCounts)
+    }
+
+    let actual_csum = fnv1a_64(data[HEADER_BYTES..data.len])
+    if actual_csum != expected_csum { return err(BakeError.ChecksumMismatch) }
+
+    var clip = ac.Clip.new(alloc, clip_id)
+    clip.duration = duration
+
+    var off = HEADER_BYTES
+    loop _ in 0..track_count {
+        let target = get_u32(data, off)
+        let sub_index = get_u32(data, off + 4)
+        let kind_u = data[off + 8]
+        let interp_u = data[off + 9]
+        let comp_count = get_u32(data, off + 12) as i64
+        let time_start = get_u64(data, off + 16) as i64
+        let key_count = get_u64(data, off + 24) as i64
+        let val_start = get_u64(data, off + 32) as i64
+        off += 40
+
+        if kind_u > 4 || interp_u > 2 || key_count <= 0 || comp_count <= 0 || comp_count > 4 {
+            clip.free(); return err(BakeError.InvalidTrackData)
+        }
+        let mult: i64 = if interp_u == 2 { 3 } else { 1 }
+        if time_start < 0 || time_start + key_count > time_count || val_start < 0 || val_start + key_count * comp_count * mult > val_count {
+            clip.free(); return err(BakeError.InvalidTrackData)
+        }
+        let kind = if kind_u == 0 { ac.ChannelKind.Scalar } else if kind_u == 1 { ac.ChannelKind.Translation } else if kind_u == 2 { ac.ChannelKind.Rotation } else if kind_u == 3 { ac.ChannelKind.Scale } else { ac.ChannelKind.MorphWeight }
+        let interp = if interp_u == 0 { ac.Interp.Step } else if interp_u == 1 { ac.Interp.Linear } else { ac.Interp.CubicSpline }
+
+        clip.tracks.push(ac.Track {
+            target: target, sub_index: sub_index, kind: kind, interp: interp,
+            time_start: time_start, key_count: key_count, val_start: val_start, comp_count: comp_count,
+        })
+    }
+
+    loop _ in 0..marker_count {
+        let id = get_u32(data, off)
+        let payload = get_u32(data, off + 4)
+        let time = get_f64(data, off + 8)
+        let name_off = get_u64(data, off + 16) as i64
+        let name_len = get_u64(data, off + 24) as i64
+        off += 32
+        if !am.is_finite(time) || name_off < 0 || name_len < 0 || name_off + name_len > name_bytes {
+            clip.free(); return err(BakeError.InvalidTrackData)
+        }
+        clip.markers.push(ac.Marker { id: id, payload: payload, time: time, name_off: name_off, name_len: name_len })
+    }
+
+    loop _ in 0..time_count {
+        let t = get_f64(data, off); off += 8
+        if !am.is_finite(t) { clip.free(); return err(BakeError.InvalidTrackData) }
+        clip.times.push(t)
+    }
+    loop _ in 0..val_count {
+        let v = get_f64(data, off); off += 8
+        if !am.is_finite(v) { clip.free(); return err(BakeError.InvalidTrackData) }
+        clip.values.push(v)
+    }
+    loop _ in 0..name_bytes {
+        clip.names.push(data[off]); off += 1
+    }
+
+    // Verify strictly increasing times per track
+    loop ti in 0..clip.tracks.len {
+        let tr = clip.tracks.ptr[ti]
+        loop k in 1..tr.key_count {
+            if clip.times.ptr[tr.time_start + k] <= clip.times.ptr[tr.time_start + k - 1] {
+                clip.free(); return err(BakeError.InvalidTrackData)
+            }
+        }
+    }
+
+    return ok(clip)
+}
+
+// ===========================================================================
+// Bounded-Error Keyframe Reduction (Constant Folding + Redundant Key Removal)
+// ===========================================================================
+
+fn track_val_err(kind: ac.ChannelKind, a: [4]f64, b: [4]f64) -> f64 {
+    if kind == ac.ChannelKind.Rotation {
+        let qa = am.quat(a[0], a[1], a[2], a[3]).normalize()
+        let qb = am.quat(b[0], b[1], b[2], b[3]).normalize()
+        return am.Quat.angle_between(qa, qb)
+    }
+    if kind == ac.ChannelKind.Translation || kind == ac.ChannelKind.Scale {
+        return la.vec3(a[0] - b[0], a[1] - b[1], a[2] - b[2]).length()
+    }
+    return math.abs_f64(a[0] - b[0])
+}
+
+fn track_tol(kind: ac.ChannelKind, cfg: ReduceConfig) -> f64 {
+    if kind == ac.ChannelKind.Rotation { return cfg.rot_tol_rad }
+    if kind == ac.ChannelKind.Translation { return cfg.pos_tol }
+    if kind == ac.ChannelKind.Scale { return cfg.scale_tol }
+    return cfg.scalar_tol
+}
+
+fn interp_linear_val(kind: ac.ChannelKind, a: [4]f64, b: [4]f64, s: f64) -> [4]f64 {
+    var out = [0.0; 4]
+    if kind == ac.ChannelKind.Rotation {
+        let q = am.Quat.slerp(am.quat(a[0], a[1], a[2], a[3]), am.quat(b[0], b[1], b[2], b[3]), s)
+        out[0] = q.x; out[1] = q.y; out[2] = q.z; out[3] = q.w
+    } else {
+        loop j in 0..4 { out[j] = a[j] + (b[j] - a[j]) * s }
+    }
+    return out
+}
+
+/// Produces a reduced copy of `src` by folding constant tracks and removing redundant linear
+/// interior keys while staying strictly within `cfg` error budgets. Preserves loop endpoints
+/// and all markers verbatim.
+up fn reduce_clip(alloc: mem.Allocator, src: *ac.Clip, cfg: ReduceConfig) -> ac.Clip {
+    var cb = ac.ClipBuilder.new(alloc, src.clip_id)
+    cb.set_duration(src.duration)
+
+    // Copy markers verbatim (never moved!)
+    loop i in 0..src.markers.len {
+        let m = src.markers.ptr[i]
+        let nm = src.marker_name(&m)
+        _ = cb.add_marker(m.id, m.payload, m.time, nm)
+    }
+
+    var kt = vec.Vec.new[f64](alloc); defer kt.free()
+    var kv = vec.Vec.new[f64](alloc); defer kv.free()
+    var keep = vec.Vec.new[u8](alloc); defer keep.free()
+
+    loop ti in 0..src.tracks.len {
+        let tr = src.tracks.ptr[ti]
+        let n = tr.key_count
+        let comps = tr.comp_count
+        let tol = track_tol(tr.kind, cfg)
+
+        // Only fold/thin Linear tracks with >1 key; keep Step/CubicSpline exact
+        if tr.interp != ac.Interp.Linear || n <= 1 {
+            let mult: i64 = if tr.interp == ac.Interp.CubicSpline { 3 } else { 1 }
+            let ts = src.times.ptr[tr.time_start..(tr.time_start + n)]
+            let vs = src.values.ptr[tr.val_start..(tr.val_start + n * comps * mult)]
+            if tr.kind == ac.ChannelKind.Translation { _ = cb.add_translation(tr.target, tr.interp, ts, vs) } else if tr.kind == ac.ChannelKind.Rotation { _ = cb.add_rotation(tr.target, tr.interp, ts, vs) } else if tr.kind == ac.ChannelKind.Scale { _ = cb.add_scale(tr.target, tr.interp, ts, vs) } else if tr.kind == ac.ChannelKind.MorphWeight { _ = cb.add_morph(tr.target, tr.sub_index, tr.interp, ts, vs) } else { _ = cb.add_scalar(tr.target, tr.interp, ts, vs) }
+            continue
+        }
+
+        // 1. Check constant track folding
+        var v0 = [0.0; 4]
+        loop c in 0..comps { v0[c] = src.values.ptr[tr.val_start + c] }
+        var is_const = true
+        loop k in 1..n {
+            var vk = [0.0; 4]
+            loop c in 0..comps { vk[c] = src.values.ptr[tr.val_start + k * comps + c] }
+            if track_val_err(tr.kind, v0, vk) > tol { is_const = false; break }
+        }
+
+        kt.len = 0; kv.len = 0
+        if is_const {
+            kt.push(src.times.ptr[tr.time_start])
+            loop c in 0..comps { kv.push(v0[c]) }
+        } else {
+            // 2. Greedy Douglas-Peucker-style thinning preserving endpoints [0] and [n-1]
+            keep.len = 0
+            loop _ in 0..n { keep.push(0) }
+            keep.ptr[0] = 1
+            keep.ptr[n - 1] = 1
+
+            var anchor: i64 = 0
+            loop anchor < n - 1 {
+                var furthest = n - 1
+                loop cand in (anchor + 1)..n {
+                    // Check every interior key between anchor and cand
+                    let t_a = src.times.ptr[tr.time_start + anchor]
+                    let t_c = src.times.ptr[tr.time_start + cand]
+                    var va = [0.0; 4]; var vc = [0.0; 4]
+                    loop c in 0..comps {
+                        va[c] = src.values.ptr[tr.val_start + anchor * comps + c]
+                        vc[c] = src.values.ptr[tr.val_start + cand * comps + c]
+                    }
+                    var ok_span = true
+                    loop mid in (anchor + 1)..cand {
+                        let tm = src.times.ptr[tr.time_start + mid]
+                        let s = if t_c > t_a { (tm - t_a) / (t_c - t_a) } else { 0.0 }
+                        let pred = interp_linear_val(tr.kind, va, vc, s)
+                        var vm = [0.0; 4]
+                        loop c in 0..comps { vm[c] = src.values.ptr[tr.val_start + mid * comps + c] }
+                        if track_val_err(tr.kind, pred, vm) > tol {
+                            ok_span = false
+                            break
+                        }
+                    }
+                    if !ok_span {
+                        furthest = cand - 1
+                        break
+                    }
+                    furthest = cand
+                }
+                if furthest <= anchor { furthest = anchor + 1 }
+                keep.ptr[furthest] = 1
+                anchor = furthest
+            }
+
+            loop k in 0..n {
+                if keep.ptr[k] != 0 {
+                    kt.push(src.times.ptr[tr.time_start + k])
+                    loop c in 0..comps { kv.push(src.values.ptr[tr.val_start + k * comps + c]) }
+                }
+            }
+        }
+
+        let ts = kt.ptr[0..kt.len]
+        let vs = kv.ptr[0..kv.len]
+        if tr.kind == ac.ChannelKind.Translation { _ = cb.add_translation(tr.target, ac.Interp.Linear, ts, vs) } else if tr.kind == ac.ChannelKind.Rotation { _ = cb.add_rotation(tr.target, ac.Interp.Linear, ts, vs) } else if tr.kind == ac.ChannelKind.Scale { _ = cb.add_scale(tr.target, ac.Interp.Linear, ts, vs) } else if tr.kind == ac.ChannelKind.MorphWeight { _ = cb.add_morph(tr.target, tr.sub_index, ac.Interp.Linear, ts, vs) } else { _ = cb.add_scalar(tr.target, ac.Interp.Linear, ts, vs) }
+    }
+
+    return cb.build() catch { return ac.Clip.new(alloc, src.clip_id) }
+}
+
+/// Compares two clips with matching track order across `sample_count` evenly spaced times.
+up fn compare_clips(a: *ac.Clip, b: *ac.Clip, sample_count: i64) -> CompareStats {
+    var st = CompareStats {}
+    loop i in 0..a.tracks.len { st.keys_a += a.tracks.ptr[i].key_count }
+    loop i in 0..b.tracks.len { st.keys_b += b.tracks.ptr[i].key_count }
+    let n_tr = if a.tracks.len < b.tracks.len { a.tracks.len } else { b.tracks.len }
+    let dur = if a.duration > b.duration { a.duration } else { b.duration }
+    let steps = if sample_count < 2 { 2 as i64 } else { sample_count }
+    var va = [0.0; 4]; var vb = [0.0; 4]
+
+    loop s in 0..steps {
+        let t = dur * (s as f64) / ((steps - 1) as f64)
+        loop ti in 0..n_tr {
+            ac.eval_track(a, ti, t, null, &va)
+            ac.eval_track(b, ti, t, null, &vb)
+            let kind = a.tracks.ptr[ti].kind
+            let d = track_val_err(kind, va, vb)
+            if kind == ac.ChannelKind.Rotation {
+                if d > st.max_rot_err_rad { st.max_rot_err_rad = d }
+            } else if kind == ac.ChannelKind.Translation {
+                if d > st.max_pos_err { st.max_pos_err = d }
+            } else {
+                if d > st.max_scalar_err { st.max_scalar_err = d }
+            }
+        }
+    }
+    return st
+}

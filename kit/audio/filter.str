@@ -1,0 +1,1045 @@
+//! Filters: biquad, low/high/band-pass (first order, second order and cascaded higher
+//! order), notch, peaking EQ and low/high shelves. Ported from miniaudio 0.11.26
+//! (`ma_biquad`, `ma_lpf1/2/lpf`, `ma_hpf1/2/hpf`, `ma_bpf2/bpf`, `ma_notch2`,
+//! `ma_peak2`, `ma_loshelf2`, `ma_hishelf2`; miniaudio.h 47340-50561).
+//!
+//! Every filter works on `f32` and `s16` (as miniaudio does), each with its own
+//! processing path: `f32` in single precision, `s16` in 18.14 fixed point. Any channel
+//! count; channels are filtered independently and interleaved. Processing may be in
+//! place (`out == inp`).
+//!
+//! THREADING. Rule: nothing on the audio thread allocates or blocks.
+//!   * `process` is the audio-thread call. It never allocates and takes no lock.
+//!   * `reinit` may be called from ONE other thread while `process` runs. It allocates
+//!     nothing and does not touch the filter's delay-line state, so the output stays
+//!     continuous (that is what a miniaudio reinit is for). The new coefficients are
+//!     written to the idle half of a double buffer and published with one atomic flip;
+//!     `process` reads the published set once per call, so a block is never filtered
+//!     with half-old, half-new coefficients. A cascade is flipped stage by stage, so a
+//!     single block may see stage 1 updated and stage 2 not yet. Several threads calling
+//!     `reinit` at once must serialise themselves, and two reinits inside one `process`
+//!     call can tear. Each coefficient is one atomic word, written and read `Relaxed`, so
+//!     that tear is a mix of old and new values and never a data race.
+//!   * `clear_cache` writes the delay-line state: call it from the audio thread or while
+//!     `process` is not running.
+//!   * `init` and `free` allocate and free: never concurrently with anything else.
+//!
+//! Deviations from miniaudio: `clear_cache` clears the state of every channel (miniaudio
+//! clears channel 0 of a biquad only, and for `lpf1` clears the coefficient instead of
+//! the state); `sample_rate <= 0` is `InvalidArgs` (miniaudio divides by zero).
+
+use std.mem
+use std.math
+use core
+use std.atomic
+
+/// `MA_MAX_FILTER_ORDER`.
+up let MAX_FILTER_ORDER: i64 = 8
+
+/// `MA_BIQUAD_FIXED_POINT_SHIFT`: the `s16` paths use 18.14 fixed point.
+let FP_SHIFT: i64 = 14
+let FP_ONE: i64 = 16384
+
+// The published coefficient slot: stored `Release` after its words are written, loaded
+// `Acquire` before they are read, so a slot is read only once it is whole.
+fn load(p: *i64) -> i64 {
+    return atomic.load(p, atomic.Order.Acquire)
+}
+
+fn store(p: *i64, v: i64) {
+    atomic.store(p, v, atomic.Order.Release)
+}
+
+// Coefficient word `i` of the slot at `p`, written and read atomically (`Relaxed`): `reinit`
+// may write a slot `process` is reading when two reinits fall inside one `process` call, and
+// an atomic word makes that the documented tear instead of a data race.
+fn put_word(p: *u8, i: i64, bits: u32) {
+    atomic.store(((p as i64) + i * 4) as *u32, bits, atomic.Order.Relaxed)
+}
+
+fn word(p: *u8, i: i64) -> u32 {
+    return atomic.load(((p as i64) + i * 4) as *u32, atomic.Order.Relaxed)
+}
+
+fn put_f32(p: *u8, i: i64, v: f32) {
+    put_word(p, i, math.f32_to_bits(v))
+}
+
+fn get_f32(p: *u8, i: i64) -> f32 {
+    return math.f32_from_bits(word(p, i))
+}
+
+// A fixed-point coefficient, an `i32` held as its bits.
+fn put_fp(p: *u8, i: i64, v: i64) {
+    put_word(p, i, (v & 0xFFFFFFFF) as u32)
+}
+
+fn get_fp(p: *u8, i: i64) -> i64 {
+    let w = word(p, i) as i64
+    return if w >= 2147483648 { w - 4294967296 } else { w }
+}
+
+fn float_to_fp(x: f64) -> i64 {
+    return (x * 16384.0) as i64
+}
+
+fn clamp_s16(y: i64) -> i64 {
+    if y < -32768 { return -32768 }
+    if y > 32767 { return 32767 }
+    return y
+}
+
+fn supported(f: core.Format) -> bool {
+    return match f {
+        core.Format.F32 => true,
+        core.Format.S16 => true,
+        core.Format.U8 => false,
+        core.Format.S24 => false,
+        core.Format.S32 => false,
+    }
+}
+
+fn is_f32(f: core.Format) -> bool {
+    return f == core.Format.F32
+}
+
+fn copy_bytes(dst: *u8, src: *u8, n: i64) {
+    if dst == src || n <= 0 { return }
+    mem.copy_bytes(dst, src, n)
+}
+
+// Zeroed bytes from `alloc` for a filter's coefficients and delay lines, which start at rest.
+fn zeroed(alloc: mem.Allocator, size: i64) -> *u8 {
+    let p = mem.alloc_zeroed(alloc, size as u64, 8)
+    if p == null { panic("out of memory: a filter's state could not be had") }
+    return p
+}
+
+fn frame_bytes(f: core.Format, ch: i64) -> i64 {
+    return core.bytes_per_frame(f, ch)
+}
+
+// ---------------------------------------------------------------------------------
+// Biquad
+
+/// `ma_biquad_config`. Coefficients are normalised by `a0` when applied.
+up type BiquadConfig = {
+    format: core.Format,
+    channels: i64,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+}
+
+up fn BiquadConfig.init(format: core.Format, channels: i64, b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> BiquadConfig {
+    return BiquadConfig { format: format, channels: channels, b0: b0, b1: b1, b2: b2, a0: a0, a1: a1, a2: a2 }
+}
+
+/// Direct form 2 transposed biquad (`ma_biquad`). Coefficients: 2 slots of 5 words
+/// (`b0 b1 b2 a1 a2`, 4 bytes each: `f32`, or `i32` fixed point for `s16`).
+up type Biquad = {
+    fmt: core.Format,
+    ch: i64,
+    // `40 + 8 * ch` bytes from `alloc`: coefficients, then the two delay lines.
+    base: ?*u8,
+    alloc: mem.Allocator,
+    coef: *u8,
+    r1: *u8,
+    r2: *u8,
+    cur: i64 = 0,
+}
+
+fn check_biquad_args(cfg: BiquadConfig) -> void ! core.AudioErr {
+    if cfg.channels <= 0 { return err(core.AudioErr.InvalidArgs) }
+    if cfg.a0 == 0.0 { return err(core.AudioErr.InvalidArgs) }
+    if !supported(cfg.format) { return err(core.AudioErr.InvalidArgs) }
+    return ok()
+}
+
+up fn Biquad.free(self: *Biquad) {
+    let base = self.base
+    if base != null { self.alloc.free(base, (40 + self.ch * 8) as u64, 8) }
+    self.base = null
+}
+
+fn Biquad.slot(self: *Biquad, s: i64) -> *u8 {
+    return ((self.coef as i64) + s * 20) as *u8
+}
+
+fn Biquad.write_coefficients(self: *Biquad, cfg: BiquadConfig) {
+    let next = 1 - load(&self.cur)
+    let p = self.slot(next)
+    if is_f32(cfg.format) {
+        put_f32(p, 0, (cfg.b0 / cfg.a0) as f32)
+        put_f32(p, 1, (cfg.b1 / cfg.a0) as f32)
+        put_f32(p, 2, (cfg.b2 / cfg.a0) as f32)
+        put_f32(p, 3, (cfg.a1 / cfg.a0) as f32)
+        put_f32(p, 4, (cfg.a2 / cfg.a0) as f32)
+    } else {
+        put_fp(p, 0, float_to_fp(cfg.b0 / cfg.a0))
+        put_fp(p, 1, float_to_fp(cfg.b1 / cfg.a0))
+        put_fp(p, 2, float_to_fp(cfg.b2 / cfg.a0))
+        put_fp(p, 3, float_to_fp(cfg.a1 / cfg.a0))
+        put_fp(p, 4, float_to_fp(cfg.a2 / cfg.a0))
+    }
+    store(&self.cur, next)
+}
+
+/// `ma_biquad_init`, its state from `alloc`. `InvalidArgs` for zero channels, `a0 == 0` or a
+/// format other than `f32` / `s16`.
+up fn Biquad.init(alloc: mem.Allocator, cfg: BiquadConfig) -> Biquad ! core.AudioErr {
+    try check_biquad_args(cfg)
+    let ch = cfg.channels
+    let base = zeroed(alloc, 40 + ch * 8)
+    var bq = Biquad {
+        fmt: cfg.format,
+        ch: ch,
+        base: base,
+        alloc: alloc,
+        coef: base,
+        r1: ((base as i64) + 40) as *u8,
+        r2: ((base as i64) + 40 + ch * 4) as *u8,
+    }
+    bq.write_coefficients(cfg)
+    return ok(bq)
+}
+
+/// `ma_biquad_reinit`: new coefficients, same format and channel count. Keeps the filter
+/// state, allocates nothing, safe while `process` runs on another thread (see the module
+/// notes). `InvalidArgs` for `a0 == 0` or an unsupported format; `InvalidOperation` if
+/// the format or channel count differs from the one the filter was made with.
+up fn Biquad.reinit(self: *Biquad, cfg: BiquadConfig) -> void ! core.AudioErr {
+    if cfg.a0 == 0.0 { return err(core.AudioErr.InvalidArgs) }
+    if !supported(cfg.format) { return err(core.AudioErr.InvalidArgs) }
+    if self.fmt != cfg.format { return err(core.AudioErr.InvalidOperation) }
+    if self.ch != cfg.channels { return err(core.AudioErr.InvalidOperation) }
+    self.write_coefficients(cfg)
+    return ok()
+}
+
+/// Zero the delay-line state of every channel. Not for use while `process` runs on
+/// another thread.
+up fn Biquad.clear_cache(self: *Biquad) {
+    let n = self.ch * 4
+    loop i in 0..n {
+        self.r1[i] = 0
+        self.r2[i] = 0
+    }
+}
+
+/// Filter `frames` frames (`ma_biquad_process_pcm_frames`). `out` may equal `inp`.
+up fn Biquad.process(self: *Biquad, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr {
+    if out == null || inp == null || frames < 0 { return err(core.AudioErr.InvalidArgs) }
+    let ch = self.ch
+    let p = self.slot(load(&self.cur))
+    if is_f32(self.fmt) {
+        let b0 = get_f32(p, 0)
+        let b1 = get_f32(p, 1)
+        let b2 = get_f32(p, 2)
+        let a1 = get_f32(p, 3)
+        let a2 = get_f32(p, 4)
+        let r1p = self.r1 as *f32
+        let r2p = self.r2 as *f32
+        let x = inp as *f32
+        let y = out as *f32
+        loop n in 0..frames {
+            loop c in 0..ch {
+                var r1 = r1p[c]
+                var r2 = r2p[c]
+                let xv = x[n * ch + c]
+                let yv = b0 * xv + r1
+                r1 = b1 * xv - a1 * yv + r2
+                r2 = b2 * xv - a2 * yv
+                y[n * ch + c] = yv
+                r1p[c] = r1
+                r2p[c] = r2
+            }
+        }
+    } else {
+        let b0 = get_fp(p, 0)
+        let b1 = get_fp(p, 1)
+        let b2 = get_fp(p, 2)
+        let a1 = get_fp(p, 3)
+        let a2 = get_fp(p, 4)
+        let r1p = self.r1 as *i32
+        let r2p = self.r2 as *i32
+        let x = inp as *i16
+        let y = out as *i16
+        loop n in 0..frames {
+            loop c in 0..ch {
+                var r1 = r1p[c] as i64
+                var r2 = r2p[c] as i64
+                let xv = x[n * ch + c] as i64
+                let yv = (b0 * xv + r1) >> FP_SHIFT
+                r1 = b1 * xv - a1 * yv + r2
+                r2 = b2 * xv - a2 * yv
+                y[n * ch + c] = clamp_s16(yv) as i16
+                r1p[c] = r1 as i32
+                r2p[c] = r2 as i32
+            }
+        }
+    }
+    return ok()
+}
+
+/// One frame, in place, with no argument checks: the arithmetic of `process` for a single
+/// frame, for callers that filter frame by frame (the resampler). `p` is `ch` samples.
+up fn Biquad.process_frame(self: *Biquad, p: *u8) {
+    let ch = self.ch
+    // An acquire load, a plain `mov` on x86: the slot read is whole.
+    let k = self.slot(load(&self.cur))
+    if is_f32(self.fmt) {
+        let b0 = get_f32(k, 0)
+        let b1 = get_f32(k, 1)
+        let b2 = get_f32(k, 2)
+        let a1 = get_f32(k, 3)
+        let a2 = get_f32(k, 4)
+        let r1p = self.r1 as *f32
+        let r2p = self.r2 as *f32
+        let x = p as *f32
+        loop c in 0..ch {
+            var r1 = r1p[c]
+            var r2 = r2p[c]
+            let xv = x[c]
+            let yv = b0 * xv + r1
+            r1 = b1 * xv - a1 * yv + r2
+            r2 = b2 * xv - a2 * yv
+            x[c] = yv
+            r1p[c] = r1
+            r2p[c] = r2
+        }
+    } else {
+        let b0 = get_fp(k, 0)
+        let b1 = get_fp(k, 1)
+        let b2 = get_fp(k, 2)
+        let a1 = get_fp(k, 3)
+        let a2 = get_fp(k, 4)
+        let r1p = self.r1 as *i32
+        let r2p = self.r2 as *i32
+        let x = p as *i16
+        loop c in 0..ch {
+            var r1 = r1p[c] as i64
+            var r2 = r2p[c] as i64
+            let xv = x[c] as i64
+            let yv = (b0 * xv + r1) >> FP_SHIFT
+            r1 = b1 * xv - a1 * yv + r2
+            r2 = b2 * xv - a2 * yv
+            x[c] = clamp_s16(yv) as i16
+            r1p[c] = r1 as i32
+            r2p[c] = r2 as i32
+        }
+    }
+}
+
+/// `ma_biquad_get_latency`.
+up fn Biquad.get_latency(self: *Biquad) -> i64 {
+    return 2
+}
+
+// ---------------------------------------------------------------------------------
+// First order low / high pass: the shared one-pole section.
+
+type OnePole = {
+    fmt: core.Format,
+    ch: i64,
+    high: bool,
+    // `8 + 4 * ch` bytes from `alloc`: two coefficient slots, then the delay line.
+    base: ?*u8,
+    alloc: mem.Allocator,
+    coef: ?*u8,
+    r1: ?*u8,
+    cur: i64 = 0,
+}
+
+// The delay-line state of a one-pole filter that has its memory (the chain's unused
+// stage has none, and is never run).
+fn one_state(p: *OnePole) -> *u8 {
+    let r = p.r1
+    if r == null {
+        panic("a OnePole used without its memory")
+    }
+    return r
+}
+
+fn OnePole.free(self: *OnePole) {
+    let base = self.base
+    if base != null { self.alloc.free(base, (8 + self.ch * 4) as u64, 8) }
+    self.base = null
+}
+
+fn OnePole.write(self: *OnePole, fc: f64, rate: i64) {
+    let a = math.exp(-2.0 * math.PI * fc / (rate as f64))
+    let next = 1 - load(&self.cur)
+    let slot = ((self.coef as i64) + next * 4) as *u8
+    if is_f32(self.fmt) {
+        put_f32(slot, 0, a as f32)
+    } else {
+        put_fp(slot, 0, float_to_fp(a))
+    }
+    store(&self.cur, next)
+}
+
+fn onepole_init(alloc: mem.Allocator, fmt: core.Format, ch: i64, rate: i64, fc: f64, high: bool) -> OnePole ! core.AudioErr {
+    if ch <= 0 || rate <= 0 { return err(core.AudioErr.InvalidArgs) }
+    if !supported(fmt) { return err(core.AudioErr.InvalidArgs) }
+    let base = zeroed(alloc, 8 + ch * 4)
+    var p = OnePole {
+        fmt: fmt,
+        ch: ch,
+        high: high,
+        base: base,
+        alloc: alloc,
+        coef: base,
+        r1: ((base as i64) + 8) as *u8,
+    }
+    p.write(fc, rate)
+    return ok(p)
+}
+
+fn OnePole.reinit(self: *OnePole, fmt: core.Format, ch: i64, rate: i64, fc: f64) -> void ! core.AudioErr {
+    if rate <= 0 { return err(core.AudioErr.InvalidArgs) }
+    if !supported(fmt) { return err(core.AudioErr.InvalidArgs) }
+    if self.fmt != fmt { return err(core.AudioErr.InvalidOperation) }
+    if self.ch != ch { return err(core.AudioErr.InvalidOperation) }
+    self.write(fc, rate)
+    return ok()
+}
+
+fn OnePole.clear_cache(self: *OnePole) {
+    let n = self.ch * 4
+    loop i in 0..n { one_state(self)[i] = 0 }
+}
+
+fn OnePole.process(self: *OnePole, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr {
+    if out == null || inp == null || frames < 0 { return err(core.AudioErr.InvalidArgs) }
+    let ch = self.ch
+    let slot = ((self.coef as i64) + load(&self.cur) * 4) as *u8
+    if is_f32(self.fmt) {
+        let a = get_f32(slot, 0)
+        let r1p = one_state(self) as *f32
+        let x = inp as *f32
+        let y = out as *f32
+        if self.high {
+            loop n in 0..frames {
+                loop c in 0..ch {
+                    let r1 = r1p[c]
+                    let xv = x[n * ch + c]
+                    let yv = a * (xv + r1) - r1
+                    y[n * ch + c] = yv
+                    r1p[c] = yv
+                }
+            }
+        } else {
+            loop n in 0..frames {
+                loop c in 0..ch {
+                    let r1 = r1p[c]
+                    let xv = x[n * ch + c]
+                    let yv = xv + a * (r1 - xv)
+                    y[n * ch + c] = yv
+                    r1p[c] = yv
+                }
+            }
+        }
+    } else {
+        let stored = get_fp(slot, 0)
+        let r1p = one_state(self) as *i32
+        let x = inp as *i16
+        let y = out as *i16
+        if self.high {
+            let a = FP_ONE - stored
+            let b = FP_ONE - a
+            loop n in 0..frames {
+                loop c in 0..ch {
+                    let r1 = r1p[c] as i64
+                    let xv = x[n * ch + c] as i64
+                    let yv = (b * xv - a * r1) >> FP_SHIFT
+                    y[n * ch + c] = yv as i16
+                    r1p[c] = yv as i32
+                }
+            }
+        } else {
+            let a = stored
+            let b = FP_ONE - a
+            loop n in 0..frames {
+                loop c in 0..ch {
+                    let r1 = r1p[c] as i64
+                    let xv = x[n * ch + c] as i64
+                    let yv = (b * xv + a * r1) >> FP_SHIFT
+                    y[n * ch + c] = yv as i16
+                    r1p[c] = yv as i32
+                }
+            }
+        }
+    }
+    return ok()
+}
+
+/// One frame, in place, with no argument checks (see `Biquad.process_frame`).
+fn OnePole.process_frame(self: *OnePole, p: *u8) {
+    let ch = self.ch
+    let slot = ((self.coef as i64) + load(&self.cur) * 4) as *u8
+    if is_f32(self.fmt) {
+        let a = get_f32(slot, 0)
+        let r1p = one_state(self) as *f32
+        let x = p as *f32
+        if self.high {
+            loop c in 0..ch {
+                let r1 = r1p[c]
+                let yv = a * (x[c] + r1) - r1
+                x[c] = yv
+                r1p[c] = yv
+            }
+        } else {
+            loop c in 0..ch {
+                let r1 = r1p[c]
+                let xv = x[c]
+                let yv = xv + a * (r1 - xv)
+                x[c] = yv
+                r1p[c] = yv
+            }
+        }
+    } else {
+        let stored = get_fp(slot, 0)
+        let r1p = one_state(self) as *i32
+        let x = p as *i16
+        if self.high {
+            let a = FP_ONE - stored
+            let b = FP_ONE - a
+            loop c in 0..ch {
+                let r1 = r1p[c] as i64
+                let yv = (b * (x[c] as i64) - a * r1) >> FP_SHIFT
+                x[c] = yv as i16
+                r1p[c] = yv as i32
+            }
+        } else {
+            let a = stored
+            let b = FP_ONE - a
+            loop c in 0..ch {
+                let r1 = r1p[c] as i64
+                let yv = (b * (x[c] as i64) + a * r1) >> FP_SHIFT
+                x[c] = yv as i16
+                r1p[c] = yv as i32
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Coefficient formulas (the `*2__get_biquad_config` functions).
+
+fn lpf2_coeffs(fmt: core.Format, ch: i64, rate: i64, fc: f64, q: f64) -> BiquadConfig {
+    let w = 2.0 * math.PI * fc / (rate as f64)
+    let s = math.sin(w)
+    let c = math.cos(w)
+    let a = s / (2.0 * q)
+    return BiquadConfig { format: fmt, channels: ch, b0: (1.0 - c) / 2.0, b1: 1.0 - c, b2: (1.0 - c) / 2.0, a0: 1.0 + a, a1: -2.0 * c, a2: 1.0 - a }
+}
+
+fn hpf2_coeffs(fmt: core.Format, ch: i64, rate: i64, fc: f64, q: f64) -> BiquadConfig {
+    let w = 2.0 * math.PI * fc / (rate as f64)
+    let s = math.sin(w)
+    let c = math.cos(w)
+    let a = s / (2.0 * q)
+    return BiquadConfig { format: fmt, channels: ch, b0: (1.0 + c) / 2.0, b1: -(1.0 + c), b2: (1.0 + c) / 2.0, a0: 1.0 + a, a1: -2.0 * c, a2: 1.0 - a }
+}
+
+fn bpf2_coeffs(fmt: core.Format, ch: i64, rate: i64, fc: f64, q: f64) -> BiquadConfig {
+    let w = 2.0 * math.PI * fc / (rate as f64)
+    let s = math.sin(w)
+    let c = math.cos(w)
+    let a = s / (2.0 * q)
+    return BiquadConfig { format: fmt, channels: ch, b0: q * a, b1: 0.0, b2: -q * a, a0: 1.0 + a, a1: -2.0 * c, a2: 1.0 - a }
+}
+
+fn notch2_coeffs(fmt: core.Format, ch: i64, rate: i64, q: f64, freq: f64) -> BiquadConfig {
+    let w = 2.0 * math.PI * freq / (rate as f64)
+    let s = math.sin(w)
+    let c = math.cos(w)
+    let a = s / (2.0 * q)
+    return BiquadConfig { format: fmt, channels: ch, b0: 1.0, b1: -2.0 * c, b2: 1.0, a0: 1.0 + a, a1: -2.0 * c, a2: 1.0 - a }
+}
+
+fn peak2_coeffs(fmt: core.Format, ch: i64, rate: i64, gain_db: f64, q: f64, freq: f64) -> BiquadConfig {
+    let w = 2.0 * math.PI * freq / (rate as f64)
+    let s = math.sin(w)
+    let c = math.cos(w)
+    let a = s / (2.0 * q)
+    let amp = math.pow_f64(10.0, gain_db / 40.0)
+    return BiquadConfig { format: fmt, channels: ch, b0: 1.0 + a * amp, b1: -2.0 * c, b2: 1.0 - a * amp, a0: 1.0 + a / amp, a1: -2.0 * c, a2: 1.0 - a / amp }
+}
+
+fn loshelf2_coeffs(fmt: core.Format, ch: i64, rate: i64, gain_db: f64, slope: f64, freq: f64) -> BiquadConfig {
+    let w = 2.0 * math.PI * freq / (rate as f64)
+    let s = math.sin(w)
+    let c = math.cos(w)
+    let amp = math.pow_f64(10.0, gain_db / 40.0)
+    let a = s / 2.0 * math.sqrt((amp + 1.0 / amp) * (1.0 / slope - 1.0) + 2.0)
+    let sq = 2.0 * math.sqrt(amp) * a
+    return BiquadConfig {
+        format: fmt,
+        channels: ch,
+        b0: amp * ((amp + 1.0) - (amp - 1.0) * c + sq),
+        b1: 2.0 * amp * ((amp - 1.0) - (amp + 1.0) * c),
+        b2: amp * ((amp + 1.0) - (amp - 1.0) * c - sq),
+        a0: (amp + 1.0) + (amp - 1.0) * c + sq,
+        a1: -2.0 * ((amp - 1.0) + (amp + 1.0) * c),
+        a2: (amp + 1.0) + (amp - 1.0) * c - sq,
+    }
+}
+
+fn hishelf2_coeffs(fmt: core.Format, ch: i64, rate: i64, gain_db: f64, slope: f64, freq: f64) -> BiquadConfig {
+    let w = 2.0 * math.PI * freq / (rate as f64)
+    let s = math.sin(w)
+    let c = math.cos(w)
+    let amp = math.pow_f64(10.0, gain_db / 40.0)
+    let a = s / 2.0 * math.sqrt((amp + 1.0 / amp) * (1.0 / slope - 1.0) + 2.0)
+    let sq = 2.0 * math.sqrt(amp) * a
+    return BiquadConfig {
+        format: fmt,
+        channels: ch,
+        b0: amp * ((amp + 1.0) + (amp - 1.0) * c + sq),
+        b1: -2.0 * amp * ((amp - 1.0) + (amp + 1.0) * c),
+        b2: amp * ((amp + 1.0) + (amp - 1.0) * c - sq),
+        a0: (amp + 1.0) - (amp - 1.0) * c + sq,
+        a1: 2.0 * ((amp - 1.0) - (amp + 1.0) * c),
+        a2: (amp + 1.0) - (amp - 1.0) * c - sq,
+    }
+}
+
+/// The default Q miniaudio substitutes for a Q of zero.
+up let DEFAULT_Q: f64 = 0.707107
+
+fn q_or_default(q: f64) -> f64 {
+    if q == 0.0 { return DEFAULT_Q }
+    return q
+}
+
+fn check_rate(rate: i64) -> void ! core.AudioErr {
+    if rate <= 0 { return err(core.AudioErr.InvalidArgs) }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------------
+// First order public types.
+
+up type Lpf1Config = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64 }
+up type Hpf1Config = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64 }
+
+up fn Lpf1Config.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64) -> Lpf1Config {
+    return Lpf1Config { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency }
+}
+
+up fn Hpf1Config.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64) -> Hpf1Config {
+    return Hpf1Config { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency }
+}
+
+/// First order low-pass `y = x + a (y[-1] - x)`, `a = exp(-2 pi fc / rate)` (`ma_lpf1`).
+up type Lpf1 = { p: OnePole }
+/// First order high-pass (`ma_hpf1`).
+up type Hpf1 = { p: OnePole }
+
+up fn Lpf1.init(alloc: mem.Allocator, cfg: Lpf1Config) -> Lpf1 ! core.AudioErr {
+    let p = try onepole_init(alloc, cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, false)
+    return ok(Lpf1 { p: p })
+}
+
+up fn Hpf1.init(alloc: mem.Allocator, cfg: Hpf1Config) -> Hpf1 ! core.AudioErr {
+    let p = try onepole_init(alloc, cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, true)
+    return ok(Hpf1 { p: p })
+}
+
+up fn Lpf1.free(self: *Lpf1) { self.p.free() }
+up fn Hpf1.free(self: *Hpf1) { self.p.free() }
+up fn Lpf1.reinit(self: *Lpf1, cfg: Lpf1Config) -> void ! core.AudioErr {
+    return self.p.reinit(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency)
+}
+up fn Hpf1.reinit(self: *Hpf1, cfg: Hpf1Config) -> void ! core.AudioErr {
+    return self.p.reinit(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency)
+}
+up fn Lpf1.clear_cache(self: *Lpf1) { self.p.clear_cache() }
+up fn Hpf1.clear_cache(self: *Hpf1) { self.p.clear_cache() }
+up fn Lpf1.process(self: *Lpf1, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr {
+    return self.p.process(out, inp, frames)
+}
+up fn Hpf1.process(self: *Hpf1, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr {
+    return self.p.process(out, inp, frames)
+}
+up fn Lpf1.get_latency(self: *Lpf1) -> i64 { return 1 }
+up fn Hpf1.get_latency(self: *Hpf1) -> i64 { return 1 }
+
+// ---------------------------------------------------------------------------------
+// Second order public types: thin wrappers over `Biquad`.
+
+up type Lpf2Config = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64 }
+up type Hpf2Config = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64 }
+up type Bpf2Config = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64 }
+up type Notch2Config = { format: core.Format, channels: i64, sample_rate: i64, q: f64, frequency: f64 }
+up type Peak2Config = { format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, q: f64, frequency: f64 }
+up type Loshelf2Config = { format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, shelf_slope: f64, frequency: f64 }
+up type Hishelf2Config = { format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, shelf_slope: f64, frequency: f64 }
+
+/// A Q of zero becomes 0.707107, as in miniaudio.
+up fn Lpf2Config.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64) -> Lpf2Config {
+    return Lpf2Config { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, q: q_or_default(q) }
+}
+up fn Hpf2Config.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64) -> Hpf2Config {
+    return Hpf2Config { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, q: q_or_default(q) }
+}
+up fn Bpf2Config.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64) -> Bpf2Config {
+    return Bpf2Config { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, q: q_or_default(q) }
+}
+/// Note the argument order, as in miniaudio: `q` before `frequency`.
+up fn Notch2Config.init(format: core.Format, channels: i64, sample_rate: i64, q: f64, frequency: f64) -> Notch2Config {
+    return Notch2Config { format: format, channels: channels, sample_rate: sample_rate, q: q_or_default(q), frequency: frequency }
+}
+up fn Peak2Config.init(format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, q: f64, frequency: f64) -> Peak2Config {
+    return Peak2Config { format: format, channels: channels, sample_rate: sample_rate, gain_db: gain_db, q: q_or_default(q), frequency: frequency }
+}
+up fn Loshelf2Config.init(format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, shelf_slope: f64, frequency: f64) -> Loshelf2Config {
+    return Loshelf2Config { format: format, channels: channels, sample_rate: sample_rate, gain_db: gain_db, shelf_slope: shelf_slope, frequency: frequency }
+}
+up fn Hishelf2Config.init(format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, shelf_slope: f64, frequency: f64) -> Hishelf2Config {
+    return Hishelf2Config { format: format, channels: channels, sample_rate: sample_rate, gain_db: gain_db, shelf_slope: shelf_slope, frequency: frequency }
+}
+
+up type Lpf2 = { bq: Biquad }
+up type Hpf2 = { bq: Biquad }
+up type Bpf2 = { bq: Biquad }
+up type Notch2 = { bq: Biquad }
+up type Peak2 = { bq: Biquad }
+up type Loshelf2 = { bq: Biquad }
+up type Hishelf2 = { bq: Biquad }
+
+up fn Lpf2.init(alloc: mem.Allocator, cfg: Lpf2Config) -> Lpf2 ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    let bq = try Biquad.init(alloc, lpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
+    return ok(Lpf2 { bq: bq })
+}
+up fn Hpf2.init(alloc: mem.Allocator, cfg: Hpf2Config) -> Hpf2 ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    let bq = try Biquad.init(alloc, hpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
+    return ok(Hpf2 { bq: bq })
+}
+up fn Bpf2.init(alloc: mem.Allocator, cfg: Bpf2Config) -> Bpf2 ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    let bq = try Biquad.init(alloc, bpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
+    return ok(Bpf2 { bq: bq })
+}
+up fn Notch2.init(alloc: mem.Allocator, cfg: Notch2Config) -> Notch2 ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    let bq = try Biquad.init(alloc, notch2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.q, cfg.frequency))
+    return ok(Notch2 { bq: bq })
+}
+up fn Peak2.init(alloc: mem.Allocator, cfg: Peak2Config) -> Peak2 ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    let bq = try Biquad.init(alloc, peak2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.q, cfg.frequency))
+    return ok(Peak2 { bq: bq })
+}
+up fn Loshelf2.init(alloc: mem.Allocator, cfg: Loshelf2Config) -> Loshelf2 ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    let bq = try Biquad.init(alloc, loshelf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.shelf_slope, cfg.frequency))
+    return ok(Loshelf2 { bq: bq })
+}
+up fn Hishelf2.init(alloc: mem.Allocator, cfg: Hishelf2Config) -> Hishelf2 ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    let bq = try Biquad.init(alloc, hishelf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.shelf_slope, cfg.frequency))
+    return ok(Hishelf2 { bq: bq })
+}
+
+up fn Lpf2.reinit(self: *Lpf2, cfg: Lpf2Config) -> void ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    return self.bq.reinit(lpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
+}
+up fn Hpf2.reinit(self: *Hpf2, cfg: Hpf2Config) -> void ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    return self.bq.reinit(hpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
+}
+up fn Bpf2.reinit(self: *Bpf2, cfg: Bpf2Config) -> void ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    return self.bq.reinit(bpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
+}
+up fn Notch2.reinit(self: *Notch2, cfg: Notch2Config) -> void ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    return self.bq.reinit(notch2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.q, cfg.frequency))
+}
+up fn Peak2.reinit(self: *Peak2, cfg: Peak2Config) -> void ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    return self.bq.reinit(peak2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.q, cfg.frequency))
+}
+up fn Loshelf2.reinit(self: *Loshelf2, cfg: Loshelf2Config) -> void ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    return self.bq.reinit(loshelf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.shelf_slope, cfg.frequency))
+}
+up fn Hishelf2.reinit(self: *Hishelf2, cfg: Hishelf2Config) -> void ! core.AudioErr {
+    try check_rate(cfg.sample_rate)
+    return self.bq.reinit(hishelf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.shelf_slope, cfg.frequency))
+}
+
+up fn Lpf2.free(self: *Lpf2) { self.bq.free() }
+up fn Hpf2.free(self: *Hpf2) { self.bq.free() }
+up fn Bpf2.free(self: *Bpf2) { self.bq.free() }
+up fn Notch2.free(self: *Notch2) { self.bq.free() }
+up fn Peak2.free(self: *Peak2) { self.bq.free() }
+up fn Loshelf2.free(self: *Loshelf2) { self.bq.free() }
+up fn Hishelf2.free(self: *Hishelf2) { self.bq.free() }
+
+up fn Lpf2.clear_cache(self: *Lpf2) { self.bq.clear_cache() }
+up fn Hpf2.clear_cache(self: *Hpf2) { self.bq.clear_cache() }
+up fn Bpf2.clear_cache(self: *Bpf2) { self.bq.clear_cache() }
+up fn Notch2.clear_cache(self: *Notch2) { self.bq.clear_cache() }
+up fn Peak2.clear_cache(self: *Peak2) { self.bq.clear_cache() }
+up fn Loshelf2.clear_cache(self: *Loshelf2) { self.bq.clear_cache() }
+up fn Hishelf2.clear_cache(self: *Hishelf2) { self.bq.clear_cache() }
+
+up fn Lpf2.process(self: *Lpf2, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
+up fn Hpf2.process(self: *Hpf2, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
+up fn Bpf2.process(self: *Bpf2, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
+up fn Notch2.process(self: *Notch2, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
+up fn Peak2.process(self: *Peak2, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
+up fn Loshelf2.process(self: *Loshelf2, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
+up fn Hishelf2.process(self: *Hishelf2, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
+
+up fn Lpf2.get_latency(self: *Lpf2) -> i64 { return 2 }
+up fn Hpf2.get_latency(self: *Hpf2) -> i64 { return 2 }
+up fn Bpf2.get_latency(self: *Bpf2) -> i64 { return 2 }
+up fn Notch2.get_latency(self: *Notch2) -> i64 { return 2 }
+up fn Peak2.get_latency(self: *Peak2) -> i64 { return 2 }
+up fn Loshelf2.get_latency(self: *Loshelf2) -> i64 { return 2 }
+up fn Hishelf2.get_latency(self: *Hishelf2) -> i64 { return 2 }
+
+// ---------------------------------------------------------------------------------
+// Higher order: a first order section (odd orders) followed by `order / 2` second
+// order sections with Butterworth Q values (band-pass: fixed Q 0.707107, even only).
+
+let KIND_LPF: i64 = 0
+let KIND_HPF: i64 = 1
+let KIND_BPF: i64 = 2
+
+type Chain = {
+    kind: i64,
+    fmt: core.Format,
+    ch: i64,
+    rate: i64,
+    order: i64,
+    n1: i64,
+    n2: i64,
+    // The biquads `st` has room for, which `n2` counts up to as they are made.
+    cap2: i64,
+    one: OnePole,
+    // `n2` biquads from `alloc`.
+    st: ?*Biquad,
+    alloc: mem.Allocator,
+}
+
+// `st` of a `Chain` whose `st` is set: using one without is a bug.
+fn st_of(owner: *Chain) -> *Biquad {
+    let p = owner.st
+    if p == null {
+        panic("a Chain used without its st")
+    }
+    return p
+}
+
+fn stage_coeffs(kind: i64, fmt: core.Format, ch: i64, rate: i64, fc: f64, q: f64) -> BiquadConfig {
+    if kind == KIND_LPF { return lpf2_coeffs(fmt, ch, rate, fc, q) }
+    if kind == KIND_HPF { return hpf2_coeffs(fmt, ch, rate, fc, q) }
+    return bpf2_coeffs(fmt, ch, rate, fc, q)
+}
+
+/// Q of second order stage `i`, so that the cascade is a Butterworth filter.
+fn stage_q(kind: i64, order: i64, odd: bool, i: i64) -> f64 {
+    if kind == KIND_BPF { return DEFAULT_Q }
+    var a: f64 = 0.0
+    if odd {
+        a = ((1 + i) as f64) * (math.PI / (order as f64))
+    } else {
+        a = ((1 + i * 2) as f64) * (math.PI / ((order * 2) as f64))
+    }
+    return 1.0 / (2.0 * math.cos(a))
+}
+
+fn chain_validate(kind: i64, fmt: core.Format, ch: i64, rate: i64, order: i64) -> void ! core.AudioErr {
+    if ch <= 0 { return err(core.AudioErr.InvalidArgs) }
+    if order < 0 || order > MAX_FILTER_ORDER { return err(core.AudioErr.InvalidArgs) }
+    if kind == KIND_BPF && (order & 1) != 0 { return err(core.AudioErr.InvalidArgs) }
+    if !supported(fmt) { return err(core.AudioErr.InvalidArgs) }
+    if rate <= 0 { return err(core.AudioErr.InvalidArgs) }
+    return ok()
+}
+
+fn chain_free(c: *Chain) {
+    if c.n1 == 1 { c.one.free() }
+    var k: i64 = 0
+    loop k < c.n2 {
+        st_of(c)[k].free()
+        k += 1
+    }
+    let st = c.st
+    if st != null { mem.free_array[Biquad](c.alloc, st, c.cap2) }
+    c.st = null
+    c.n1 = 0
+    c.n2 = 0
+}
+
+fn chain_init(alloc: mem.Allocator, kind: i64, fmt: core.Format, ch: i64, rate: i64, fc: f64, order: i64) -> Chain ! core.AudioErr {
+    try chain_validate(kind, fmt, ch, rate, order)
+    var n1: i64 = 0
+    var n2: i64 = order / 2
+    if kind != KIND_BPF { n1 = order % 2 }
+    var c = Chain { kind: kind, fmt: fmt, ch: ch, rate: rate, order: order, n1: 0, n2: 0, cap2: n2, one: OnePole { fmt: fmt, ch: ch, high: false, base: null, alloc: alloc, coef: null, r1: null }, st: null, alloc: alloc }
+    if n2 > 0 {
+        c.st = mem.alloc_array[Biquad](alloc, n2)
+    }
+    if n1 == 1 {
+        c.one = onepole_init(alloc, fmt, ch, rate, fc, kind == KIND_HPF) catch |e| {
+            chain_free(&c)
+            return err(e)
+        }
+        c.n1 = 1
+    }
+    var i: i64 = 0
+    loop i < n2 {
+        let q = stage_q(kind, order, n1 == 1, i)
+        let bq = Biquad.init(alloc, stage_coeffs(kind, fmt, ch, rate, fc, q)) catch |e| {
+            chain_free(&c)
+            return err(e)
+        }
+        st_of(&c)[i] = bq
+        c.n2 = i + 1
+        i += 1
+    }
+    return ok(c)
+}
+
+fn Chain.reinit(self: *Chain, fmt: core.Format, ch: i64, rate: i64, fc: f64, order: i64) -> void ! core.AudioErr {
+    if !supported(fmt) { return err(core.AudioErr.InvalidArgs) }
+    if self.fmt != fmt { return err(core.AudioErr.InvalidOperation) }
+    if self.ch != ch { return err(core.AudioErr.InvalidOperation) }
+    if order < 0 || order > MAX_FILTER_ORDER { return err(core.AudioErr.InvalidArgs) }
+    if self.kind == KIND_BPF && (order & 1) != 0 { return err(core.AudioErr.InvalidArgs) }
+    if rate <= 0 { return err(core.AudioErr.InvalidArgs) }
+    var n1: i64 = 0
+    let n2 = order / 2
+    if self.kind != KIND_BPF { n1 = order % 2 }
+    // The filter order can't change between reinits.
+    if n1 != self.n1 || n2 != self.n2 { return err(core.AudioErr.InvalidOperation) }
+    if n1 == 1 { try self.one.reinit(fmt, ch, rate, fc) }
+    var i: i64 = 0
+    loop i < n2 {
+        let q = stage_q(self.kind, order, n1 == 1, i)
+        try st_of(self)[i].reinit(stage_coeffs(self.kind, fmt, ch, rate, fc, q))
+        i += 1
+    }
+    self.rate = rate
+    self.order = order
+    return ok()
+}
+
+fn Chain.clear_cache(self: *Chain) {
+    if self.n1 == 1 { self.one.clear_cache() }
+    var i: i64 = 0
+    loop i < self.n2 {
+        st_of(self)[i].clear_cache()
+        i += 1
+    }
+}
+
+fn Chain.process(self: *Chain, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr {
+    if out == null || inp == null || frames < 0 { return err(core.AudioErr.InvalidArgs) }
+    copy_bytes(out, inp, frames * frame_bytes(self.fmt, self.ch))
+    if self.n1 == 1 { try self.one.process(out, out, frames) }
+    var i: i64 = 0
+    loop i < self.n2 {
+        try st_of(self)[i].process(out, out, frames)
+        i += 1
+    }
+    return ok()
+}
+
+/// One frame, in place, with no argument checks.
+fn Chain.process_frame(self: *Chain, p: *u8) {
+    if self.n1 == 1 { self.one.process_frame(p) }
+    var i: i64 = 0
+    loop i < self.n2 {
+        st_of(self)[i].process_frame(p)
+        i += 1
+    }
+}
+
+fn Chain.latency(self: *Chain) -> i64 {
+    return self.n2 * 2 + self.n1
+}
+
+/// Configs of the cascaded filters. `order` above `MAX_FILTER_ORDER` is `InvalidArgs`
+/// when initialised; `*_config_init` clamps it like miniaudio does.
+up type LpfConfig = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64 }
+up type HpfConfig = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64 }
+/// Band-pass: `order` must be even.
+up type BpfConfig = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64 }
+
+fn clamp_order(o: i64) -> i64 {
+    if o > MAX_FILTER_ORDER { return MAX_FILTER_ORDER }
+    return o
+}
+
+up fn LpfConfig.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64) -> LpfConfig {
+    return LpfConfig { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, order: clamp_order(order) }
+}
+up fn HpfConfig.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64) -> HpfConfig {
+    return HpfConfig { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, order: clamp_order(order) }
+}
+up fn BpfConfig.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64) -> BpfConfig {
+    return BpfConfig { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, order: clamp_order(order) }
+}
+
+/// Low-pass of order 0..8 (`ma_lpf`): one first order section for odd orders plus
+/// `order / 2` biquads. `reinit` may change the cutoff but not the order.
+up type Lpf = { c: Chain }
+up type Hpf = { c: Chain }
+up type Bpf = { c: Chain }
+
+up fn Lpf.init(alloc: mem.Allocator, cfg: LpfConfig) -> Lpf ! core.AudioErr {
+    let c = try chain_init(alloc, KIND_LPF, cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
+    return ok(Lpf { c: c })
+}
+up fn Hpf.init(alloc: mem.Allocator, cfg: HpfConfig) -> Hpf ! core.AudioErr {
+    let c = try chain_init(alloc, KIND_HPF, cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
+    return ok(Hpf { c: c })
+}
+up fn Bpf.init(alloc: mem.Allocator, cfg: BpfConfig) -> Bpf ! core.AudioErr {
+    let c = try chain_init(alloc, KIND_BPF, cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
+    return ok(Bpf { c: c })
+}
+
+up fn Lpf.free(self: *Lpf) { chain_free(&self.c) }
+up fn Hpf.free(self: *Hpf) { chain_free(&self.c) }
+up fn Bpf.free(self: *Bpf) { chain_free(&self.c) }
+
+up fn Lpf.reinit(self: *Lpf, cfg: LpfConfig) -> void ! core.AudioErr {
+    return self.c.reinit(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
+}
+up fn Hpf.reinit(self: *Hpf, cfg: HpfConfig) -> void ! core.AudioErr {
+    return self.c.reinit(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
+}
+up fn Bpf.reinit(self: *Bpf, cfg: BpfConfig) -> void ! core.AudioErr {
+    return self.c.reinit(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
+}
+
+up fn Lpf.clear_cache(self: *Lpf) { self.c.clear_cache() }
+up fn Hpf.clear_cache(self: *Hpf) { self.c.clear_cache() }
+up fn Bpf.clear_cache(self: *Bpf) { self.c.clear_cache() }
+
+up fn Lpf.process(self: *Lpf, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr { return self.c.process(out, inp, frames) }
+/// Filter one frame in place, with no argument checks and no copy: the same arithmetic
+/// as `process(p, p, 1)`, for callers that go frame by frame.
+up fn Lpf.process_frame(self: *Lpf, p: *u8) { self.c.process_frame(p) }
+up fn Hpf.process(self: *Hpf, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr { return self.c.process(out, inp, frames) }
+up fn Bpf.process(self: *Bpf, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr { return self.c.process(out, inp, frames) }
+
+/// `ma_lpf_get_latency`: `2 * second_order_stages + first_order_stages`.
+up fn Lpf.get_latency(self: *Lpf) -> i64 { return self.c.latency() }
+up fn Hpf.get_latency(self: *Hpf) -> i64 { return self.c.latency() }
+up fn Bpf.get_latency(self: *Bpf) -> i64 { return self.c.latency() }

@@ -1,0 +1,144 @@
+//! Shared Acceptance Scene — The Freight Exchange.
+//! Single source of truth generating `kit.nav.raster.InputScene`, `kit.physics.world.Body`
+//! colliders, and explicit traversal link definitions from ONE scene description.
+//!
+//! Layout (metres, Y up, includes negative coords and tile seams at x=0, x=8, z=0, z=8):
+//!   - West Service Yard : x in [-8, -1], z in [-4, 12], y = 0.0
+//!   - Service Tunnel    : x in [-1,  7], z in [ 1,  5], y = 0.0 (under elevated span, shared XZ!)
+//!   - East Service Yard : x in [ 7, 15], z in [-4, 12], y = 0.0
+//!   - Wide Cargo Detour : x in [-1,  7], z in [ 8, 12], y = 0.0 (3.5m wide, high-cost zone at z=[9,11])
+//!   - Narrow Shortcut   : x in [-1,  7], z in [-3.2, -1.6], y = 0.0 (1.6m wide -> Pedestrian only!)
+//!   - Elevated Catwalk  : West [-8,-1] & East [7,15] at y = 3.0, connected by Retractable Span [-1,7, z=1..5, y=3.0]
+//!   - Wide Cargo Ramp   : x in [-8, -1], rising y=0 -> y=3 along z in [5, 11] (gentle slope)
+//!   - Fenced Island     : x in [10, 13], z in [7, 10], y = 0.0 (isolated island)
+//!   - Traversal Links   : Shutter (tunnel fast route), Retractable Bridge (upper span), 2-Stop Lift, One-Way Drop.
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use kit.physics.world as pworld
+use kit.math.linalg as la
+use std.mem
+use std.vec
+
+up type FreightBox = {
+    lo: la.Vec3 = la.Vec3 {},
+    hi: la.Vec3 = la.Vec3 {},
+    area: nt.AreaId = nt.AreaId.Walkable,
+    yaw: f64 = 0.0,
+}
+
+up type FreightExchange = {
+    alloc: mem.Allocator,
+    boxes: vec.Vec[FreightBox],
+    shutter_link_idx: i64 = 0,
+    bridge_link_idx: i64 = 1,
+    lift_link_idx: i64 = 2,
+    drop_link_idx: i64 = 3,
+}
+
+up fn FreightExchange.new(alloc: mem.Allocator) -> FreightExchange {
+    var fx = FreightExchange {
+        alloc: alloc,
+        boxes: vec.Vec.new[FreightBox](alloc),
+    }
+    // 1. West Service Yard (includes negative X & Z, spans tile seam x=0 and z=0)
+    fx.boxes.push(FreightBox { lo: la.vec3(-8.0, -0.4, -4.0), hi: la.vec3(-1.0, 0.0, 12.0), area: nt.AreaId.Walkable })
+    // 2. East Service Yard (spans tile seam x=8)
+    fx.boxes.push(FreightBox { lo: la.vec3(7.0, -0.4, -4.0), hi: la.vec3(15.0, 0.0, 12.0), area: nt.AreaId.Walkable })
+    // 3. Service Tunnel floor (x in [-1, 7], z in [1, 5], y = 0.0 — directly below elevated span!)
+    fx.boxes.push(FreightBox { lo: la.vec3(-1.0, -0.4, 1.0), hi: la.vec3(7.0, 0.0, 5.0), area: nt.AreaId.Tunnel })
+    // 4. Wide Cargo Detour (x in [-1, 7], z in [8, 12], y = 0.0)
+    fx.boxes.push(FreightBox { lo: la.vec3(-1.0, -0.4, 8.0), hi: la.vec3(7.0, 0.0, 12.0), area: nt.AreaId.Road })
+    // 5. Narrow Pedestrian Shortcut (x in [-1, 7], z in [-3.2, -1.6], y = 0.0 -> 1.6m wide)
+    fx.boxes.push(FreightBox { lo: la.vec3(-1.0, -0.4, -3.2), hi: la.vec3(7.0, 0.0, -1.6), area: nt.AreaId.Walkable })
+    // 6. Upper West & East Catwalks (y = 3.0)
+    fx.boxes.push(FreightBox { lo: la.vec3(-8.0, 2.7, 0.5), hi: la.vec3(-1.0, 3.0, 5.5), area: nt.AreaId.Walkable })
+    fx.boxes.push(FreightBox { lo: la.vec3(7.0, 2.7, 0.5), hi: la.vec3(15.0, 3.0, 5.5), area: nt.AreaId.Walkable })
+    // 7. Elevated Retractable Span deck above tunnel (y = 3.0, headroom below = 2.7m > 1.75m!)
+    fx.boxes.push(FreightBox { lo: la.vec3(-1.0, 2.7, 1.0), hi: la.vec3(7.0, 3.0, 5.0), area: nt.AreaId.Bridge })
+    // 8. Angled cargo crate obstacle in West Yard (exposes grid assumptions)
+    fx.boxes.push(FreightBox { lo: la.vec3(-5.0, 0.0, 0.0), hi: la.vec3(-3.5, 2.0, 1.5), area: nt.AreaId.Blocked, yaw: 0.45 })
+    // 9. Fenced Island walls around East Yard [11..13.5, 8..10.5]
+    fx.boxes.push(FreightBox { lo: la.vec3(10.8, 0.0, 7.8), hi: la.vec3(13.7, 1.8, 8.1), area: nt.AreaId.Blocked })
+    fx.boxes.push(FreightBox { lo: la.vec3(10.8, 0.0, 10.4), hi: la.vec3(13.7, 1.8, 10.7), area: nt.AreaId.Blocked })
+    fx.boxes.push(FreightBox { lo: la.vec3(10.8, 0.0, 7.8), hi: la.vec3(11.1, 1.8, 10.7), area: nt.AreaId.Blocked })
+    fx.boxes.push(FreightBox { lo: la.vec3(13.4, 0.0, 7.8), hi: la.vec3(13.7, 1.8, 10.7), area: nt.AreaId.Blocked })
+    return fx
+}
+
+up fn FreightExchange.destroy(fx: *FreightExchange) { fx.boxes.free() }
+
+/// Builds the navigation `InputScene` from the unified Freight Exchange description.
+up fn FreightExchange.to_input_scene(fx: *FreightExchange, alloc: mem.Allocator) -> nr.InputScene {
+    var sc = nr.InputScene.new(alloc)
+    loop i in 0..fx.boxes.len {
+        let b = fx.boxes.ptr[i]
+        _ = sc.add_rotated_box(b.lo, b.hi, b.yaw, b.area)
+    }
+    // High-cost work zone on part of cargo detour
+    _ = sc.add_area_volume(la.vec3(1.5, -0.2, 8.2), la.vec3(4.5, 1.0, 11.8), 0.0, nt.AreaId.HighCost)
+    return sc
+}
+
+/// Derives `kit.physics.world.Body` colliders from the exact same boxes.
+up fn FreightExchange.to_physics_bodies(fx: *FreightExchange, alloc: mem.Allocator) -> vec.Vec[pworld.Body] {
+    var bodies = vec.Vec.new[pworld.Body](alloc)
+    loop i in 0..fx.boxes.len {
+        let b = fx.boxes.ptr[i]
+        var body = pworld.box(b.lo, b.hi)
+        body.yaw = b.yaw
+        bodies.push(body)
+    }
+    return bodies
+}
+
+/// Attaches the Freight Exchange's 4 explicit traversal links (Shutter, Bridge, 2-Stop Lift, One-Way Drop).
+up fn FreightExchange.attach_links(fx: *FreightExchange, mesh: *nm.NavMesh) {
+    let flt = nt.QueryFilter.default_for(mesh.cfg.profile)
+    // 0: Security Shutter in tunnel
+    let s0 = nq.find_nearest(mesh, la.vec3(-1.5, 0.0, 3.0), 1.5, 0.8, flt)
+    let e0 = nq.find_nearest(mesh, la.vec3(7.5, 0.0, 3.0), 1.5, 0.8, flt)
+    mesh.links.push(nm.NavLink {
+        ref_id: nt.LinkRef { id: 1, gen: 1 },
+        kind: nm.LinkKind.Shutter,
+        start_pos: s0.point, end_pos: e0.point,
+        start_poly: s0.poly, end_poly: e0.poly,
+        bidirectional: true, cost: 2.0, duration: 0.4,
+        required_cap: nt.CAP_DOOR, enabled: true, resource_id: 101, capacity: 2,
+    })
+    // 1: Retractable Bridge (upper catwalk span)
+    let s1 = nq.find_nearest(mesh, la.vec3(-1.5, 3.0, 3.0), 1.5, 0.8, flt)
+    let e1 = nq.find_nearest(mesh, la.vec3(7.5, 3.0, 3.0), 1.5, 0.8, flt)
+    mesh.links.push(nm.NavLink {
+        ref_id: nt.LinkRef { id: 2, gen: 1 },
+        kind: nm.LinkKind.ExtendingBridge,
+        start_pos: s1.point, end_pos: e1.point,
+        start_poly: s1.poly, end_poly: e1.poly,
+        bidirectional: true, cost: 2.5, duration: 1.0,
+        required_cap: nt.CAP_BRIDGE, enabled: true, resource_id: 102, capacity: 2,
+    })
+    // 2: Two-Stop Lift (West Yard y=0 <-> Upper West Catwalk y=3.0)
+    let s2 = nq.find_nearest(mesh, la.vec3(-6.5, 0.0, 3.0), 1.5, 0.8, flt)
+    let e2 = nq.find_nearest(mesh, la.vec3(-6.5, 3.0, 3.0), 1.5, 0.8, flt)
+    mesh.links.push(nm.NavLink {
+        ref_id: nt.LinkRef { id: 3, gen: 1 },
+        kind: nm.LinkKind.Lift,
+        start_pos: s2.point, end_pos: e2.point,
+        start_poly: s2.poly, end_poly: e2.poly,
+        bidirectional: true, cost: 3.0, duration: 2.5,
+        required_cap: nt.CAP_LIFT, enabled: true, resource_id: 103, capacity: 1,
+    })
+    // 3: One-Way Drop (Upper East Catwalk y=3.0 -> East Yard y=0, Pedestrian only!)
+    let s3 = nq.find_nearest(mesh, la.vec3(10.0, 3.0, 3.0), 1.5, 0.8, flt)
+    let e3 = nq.find_nearest(mesh, la.vec3(10.0, 0.0, 3.0), 1.5, 0.8, flt)
+    mesh.links.push(nm.NavLink {
+        ref_id: nt.LinkRef { id: 4, gen: 1 },
+        kind: nm.LinkKind.OneWayDrop,
+        start_pos: s3.point, end_pos: e3.point,
+        start_poly: s3.poly, end_poly: e3.poly,
+        bidirectional: false, cost: 1.5, duration: 0.6,
+        required_cap: nt.CAP_DROP, enabled: true, resource_id: 104, capacity: 2,
+    })
+    _ = fx
+}

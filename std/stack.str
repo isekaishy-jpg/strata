@@ -1,0 +1,139 @@
+//! Deep calls on a stack of their own: `stack.run(size, f, ctx)` calls `f(ctx)` on a fresh
+//! stack that may grow to `size` bytes and returns when `f` does, for recursion deeper than
+//! the thread's stack allows.
+//!
+//! The call runs on a Windows fiber on the same thread, to completion: nothing else runs on
+//! the thread meanwhile, thread-local variables are the thread's own, and the fiber is gone
+//! when `run` returns. Like a thread's stack, the size is only reserved, and memory backs it
+//! as the call grows into it. Running out of it ends the program as running out of any stack
+//! does, saying so on standard error. `run` may be called inside another `run`.
+
+test use std.sync
+
+extern "kernel32.dll" fn ConvertThreadToFiberEx(param: ?*u8, flags: u32) -> ?*u8
+extern "kernel32.dll" fn ConvertFiberToThread() -> i32
+extern "kernel32.dll" fn CreateFiberEx(commit: u64, reserve: u64, flags: u32, start: ?*u8, param: ?*u8) -> ?*u8
+extern "kernel32.dll" fn SwitchToFiber(fiber: ?*u8)
+extern "kernel32.dll" fn DeleteFiber(fiber: ?*u8)
+extern "kernel32.dll" fn IsThreadAFiber() -> i32
+extern "kernel32.dll" fn SetThreadStackGuarantee(size: *u32) -> i32
+
+// Keep the floating-point control state apart for each fiber.
+let FIBER_FLAG_FLOAT_SWITCH: u32 = 1
+// The smallest stack `run` makes: Windows reserves stacks in steps of 64 KiB.
+let MIN_SIZE: i64 = 65536
+// What a program keeps back on every stack for saying it ran out (as the compiler's entry
+// code asks for each thread): Windows keeps the amount for each fiber apart.
+let GUARANTEE: u32 = 32768
+
+up type StackErr =
+    | OutOfMemory
+    // The thread was made a fiber by code other than `run`, which cannot be returned to.
+    | ForeignFiber
+
+// The fiber this thread is running while a `run` is in progress on it; null otherwise.
+threadlocal var CURRENT: ?*u8 = null
+
+// The call to make, its types erased: every `*T` is one address, so `f` takes `ctx` as it is.
+type Call = {
+    f: fn(*u8),
+    ctx: *u8,
+    // The fiber to go back to when `f` returns.
+    back: ?*u8,
+}
+
+// Where the new fiber starts: the call, then back to the caller for good.
+fn enter(p: *u8) {
+    var guarantee: u32 = GUARANTEE
+    let _ = SetThreadStackGuarantee(&guarantee)
+    let call = p as *Call
+    call.f(call.ctx)
+    SwitchToFiber(call.back)
+}
+
+/// Call `f(ctx)` on a stack of its own that may grow to `size` bytes (at least 64 KiB, in
+/// steps of 64 KiB), on this thread, and return when it does. A result goes back through
+/// `ctx`. Fails, having called nothing, when Windows cannot make the stack.
+up fn run[T](size: i64, f: fn(*T), ctx: *T) -> void ! StackErr {
+    assert(size > 0)
+    var here = CURRENT
+    let converted = here == null
+    if converted {
+        if IsThreadAFiber() != 0 {
+            return err(StackErr.ForeignFiber)
+        }
+        here = ConvertThreadToFiberEx(null, FIBER_FLAG_FLOAT_SWITCH)
+        if here == null {
+            return err(StackErr.OutOfMemory)
+        }
+    }
+    var call = Call { f: (f as *u8) as fn(*u8), ctx: ctx as *u8, back: here }
+    let reserve = if size < MIN_SIZE { MIN_SIZE } else { size }
+    let fiber = CreateFiberEx(0, reserve as u64, FIBER_FLAG_FLOAT_SWITCH, enter as *u8, &call as *u8)
+    if fiber == null {
+        if converted { let _ = ConvertFiberToThread() }
+        return err(StackErr.OutOfMemory)
+    }
+    CURRENT = fiber
+    SwitchToFiber(fiber)
+    CURRENT = if converted { null } else { here }
+    DeleteFiber(fiber)
+    if converted { let _ = ConvertFiberToThread() }
+    return ok()
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test type Deep = { depth: i64, result: i64 }
+
+// About 100 bytes of stack a level: a million levels need far more than the thread's 2 MiB.
+test fn down(n: i64) -> i64 {
+    if n == 0 { return 0 }
+    var pad: [8]i64 = [0; 8]
+    pad[n % 8] = n
+    return down(n - 1) + 1 + pad[n % 8] - n
+}
+
+test fn go(d: *Deep) {
+    d.result = down(d.depth)
+}
+
+test threadlocal var MARK: i64 = 7
+
+test fn nested(d: *Deep) {
+    MARK += 1
+    var inner = Deep { depth: d.depth, result: 0 }
+    run(64 * 1024 * 1024, go, &inner) catch {
+        d.result = -1
+        return
+    }
+    d.result = inner.result + MARK
+}
+
+test fn worker(p: *u8) -> u32 {
+    run(256 * 1024 * 1024, go, p as *Deep) catch { return 1 }
+    return 0
+}
+
+test "stack run calls on a stack of its own" {
+    var d = Deep { depth: 1000000, result: 0 }
+    run(512 * 1024 * 1024, go, &d) catch { assert(false) }
+    assert(d.result == 1000000)
+    // A run inside a run, on the thread's own thread-locals.
+    let mark = MARK
+    var e = Deep { depth: 300000, result: 0 }
+    run(256 * 1024 * 1024, nested, &e) catch { assert(false) }
+    assert(MARK == mark + 1)
+    assert(e.result == 300000 + MARK)
+    // Again once the thread is a thread again, with a size below the smallest.
+    var f = Deep { depth: 10, result: 0 }
+    run(1, go, &f) catch { assert(false) }
+    assert(f.result == 10)
+    // On a thread the program started.
+    var g = Deep { depth: 1000000, result: 0 }
+    let t = sync.spawn(worker, &g as *u8)
+    t.join()
+    assert(g.result == 1000000)
+}

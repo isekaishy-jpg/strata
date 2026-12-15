@@ -1,0 +1,234 @@
+//! Generic power-of-two circular RingBuf[T] with O(1) bitmask wrap-around.
+
+use std.mem
+test use std.testing
+
+up type RingErr =
+    | Full
+
+/// A fixed-size circular buffer. It takes its allocator once, when made, and gives its memory
+/// back through it.
+up type RingBuf[T] = {
+    ptr: *T,
+    head: i64,
+    tail: i64,
+    len: i64,
+    cap: i64,
+    alloc: mem.Allocator,
+}
+
+/// A buffer of at least `min_cap` items (rounded up to a power of two), from `alloc`, which
+/// must outlive it.
+up fn RingBuf.new[T](alloc: mem.Allocator, min_cap: i64) -> RingBuf[T] {
+    var cap: i64 = 4
+    loop cap < min_cap {
+        cap <<= 1
+    }
+    return RingBuf[T] {
+        ptr: mem.alloc_array[T](alloc, cap),
+        head: 0,
+        tail: 0,
+        len: 0,
+        cap: cap,
+        alloc: alloc,
+    }
+}
+
+up fn RingBuf.free[T](r: *RingBuf[T]) {
+    if r.cap > 0 {
+        mem.free_array[T](r.alloc, r.ptr, r.cap)
+        r.ptr = alignof(T) as *T
+        r.head = 0
+        r.tail = 0
+        r.len = 0
+        r.cap = 0
+    }
+}
+
+up fn RingBuf.len[T](r: *RingBuf[T]) -> i64 {
+    return r.len
+}
+
+up fn RingBuf.capacity[T](r: *RingBuf[T]) -> i64 {
+    return r.cap
+}
+
+up fn RingBuf.is_empty[T](r: *RingBuf[T]) -> bool {
+    return r.len == 0
+}
+
+up fn RingBuf.is_full[T](r: *RingBuf[T]) -> bool {
+    return r.len >= r.cap
+}
+
+up fn RingBuf.clear[T](r: *RingBuf[T]) {
+    r.head = 0
+    r.tail = 0
+    r.len = 0
+}
+
+up fn RingBuf.push[T](r: *RingBuf[T], item: T) -> i64 ! RingErr {
+    if r.len >= r.cap {
+        return err(RingErr.Full)
+    }
+    r.ptr[r.tail] = item
+    r.tail = (r.tail + 1) & (r.cap - 1)
+    r.len += 1
+    return ok(r.len)
+}
+
+/// Take the oldest item off, or null when the buffer is empty.
+up fn RingBuf.pop[T](r: *RingBuf[T]) -> ?T {
+    if r.len == 0 {
+        return null
+    }
+    let item = r.ptr[r.head]
+    r.head = (r.head + 1) & (r.cap - 1)
+    r.len -= 1
+    return item
+}
+
+/// The oldest item without taking it off, or null when the buffer is empty.
+up fn RingBuf.peek[T](r: *RingBuf[T]) -> ?T {
+    if r.len == 0 {
+        return null
+    }
+    return r.ptr[r.head]
+}
+
+/// A walk over the items from oldest to newest: a view of the buffer, which ends when it
+/// changes, as `--debug` builds check on every step.
+up type RingIter[T] = {
+    ring: *RingBuf[T],
+    at: i64,
+    head: i64,
+    len: i64,
+}
+
+up fn RingIter.next[T](self: *RingIter[T]) -> ?T {
+    if debug_build() && (self.head != self.ring.head || self.len != self.ring.len) {
+        panic("a RingBuf changed while it was being walked")
+    }
+    if self.at >= self.len {
+        return null
+    }
+    let item = self.ring.ptr[(self.head + self.at) & (self.ring.cap - 1)]
+    self.at += 1
+    return item
+}
+
+up fn RingBuf.iter[T](r: *RingBuf[T]) -> RingIter[T] {
+    return RingIter[T] { ring: r, at: 0, head: r.head, len: r.len }
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+// The error `r` ended with, or null when it succeeded.
+test fn error_of[T](r: void ! T) -> ?T {
+    r catch |e| { return e }
+    return null
+}
+
+test fn run_ring() -> void ! RingErr {
+    var rb = RingBuf.new[i64](&testing.alloc, 4)
+    defer rb.free()
+
+    assert(rb.capacity() == 4)
+    assert(rb.is_empty())
+
+    let _ = try rb.push(10)
+    let _ = try rb.push(20)
+    let _ = try rb.push(30)
+    let _ = try rb.push(40)
+    assert(rb.is_full())
+
+    // Pushing into full ring returns RingErr.Full
+    let full_err = rb.push(50) catch { -1 }
+    assert(full_err == -1)
+
+    // Wrap-around FIFO streaming test
+    let top = rb.peek()
+    assert(top != null && top == 10)
+    let a = rb.pop()
+    let b = rb.pop()
+    assert(a != null && a == 10 && b != null && b == 20)
+    let _ = try rb.push(50)
+    let _ = try rb.push(60)
+    assert(rb.len() == 4)
+    var walked: i64 = 0
+    loop x in rb.iter() { walked = walked * 100 + x }
+    assert(walked == 30405060)
+
+    var sum: i64 = 0
+    loop {
+        let x = rb.pop()
+        if x == null { break }
+        sum += x
+    }
+    assert(sum == 30 + 40 + 50 + 60)
+
+    // An empty ring has nothing to give
+    assert(rb.pop() == null && rb.peek() == null)
+
+    out("sum=")
+    outln_i64(sum)
+    return ok()
+}
+
+test "ring generic circular buffer" {
+    assert(error_of(run_ring()) == null)
+    assert(same_text(printed(), "sum=180\n"))
+}

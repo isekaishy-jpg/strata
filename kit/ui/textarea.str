@@ -1,0 +1,556 @@
+//! Wrapped, editable text in a physical-pixel viewport supplied by the host.
+use std.mem
+use kit.text.edit
+use kit.text.lines
+use kit.text.font
+use kit.text.paragraph
+use kit.text.runs
+use kit.text.atlas
+use kit.pixelbuffer.buffer
+use kit.text.typography
+use kit.ui.textinput
+use kit.window.event
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+
+up type TextArea = {
+    editor: edit.Editor, layout: paragraph.Layout,
+    clip: fnd.RECT = fnd.RECT {}, scroll: i32 = 0, focused: bool = false, dragging: bool = false,
+    dc: ?*u8 = null, face: ?*font.Face = null, handle: ?*u8 = null,
+    gap: i32 = 0, direction: font.Direction = font.Direction.LeftToRight,
+    // Request exact geometry for every row even when the document exceeds the viewport threshold.
+    full_layout: bool = false,
+    revision: ?i64 = null, goal: ?i32 = null, words: textinput.WordDrag = textinput.WordDrag {},
+    alloc: mem.Allocator,
+}
+
+/// An empty multiline editor whose document and layout will come from `alloc`.
+up fn TextArea.new(alloc: mem.Allocator) -> TextArea {
+    return TextArea { editor: edit.Editor.new(alloc, true), layout: paragraph.Layout.new(alloc), alloc: alloc }
+}
+
+// `dc` of a `TextArea` whose `dc` is set: using one without is a bug.
+fn dc_of(owner: *TextArea) -> *u8 {
+    let p = owner.dc
+    if p == null {
+        panic("a TextArea used without its dc")
+    }
+    return p
+}
+
+// `face` of a `TextArea` whose `face` is set: using one without is a bug.
+fn face_of(owner: *TextArea) -> *font.Face {
+    let p = owner.face
+    if p == null {
+        panic("a TextArea used without its face")
+    }
+    return p
+}
+
+up fn TextArea.invalidate(self: *TextArea) {
+    self.layout.free()
+    self.dc = null
+    self.face = null
+    self.handle = null
+    self.revision = null
+}
+up fn TextArea.free(self: *TextArea) {
+    self.invalidate()
+    self.editor.free()
+}
+fn caret(v: *TextArea) -> paragraph.Caret {
+    let s = v.editor.display()
+    return paragraph.Caret { byte: s.caret, upstream: s.upstream }
+}
+up fn TextArea.clamp_scroll(self: *TextArea) {
+    let max = self.layout.height - (self.clip.bottom - self.clip.top)
+    if self.scroll > max { self.scroll = max }
+    if self.scroll < 0 { self.scroll = 0 }
+}
+fn line_index(v: *TextArea) -> ?*lines.Index {
+    if v.editor.has_preview { return null }
+    return &v.editor.index
+}
+fn view_height(v: *TextArea, clip: fnd.RECT) -> i32 {
+    if v.full_layout || v.editor.display().length() < 8192 { return 0 }
+    return clip.bottom - clip.top
+}
+
+// Whether the layout is of the editor's current text. `revision` is the editor revision it
+// was made from, null when there is none or it was thrown away.
+fn current(v: *TextArea) -> bool {
+    let made = v.revision
+    return made != null && made == v.editor.revision
+}
+// Whether the layout is exactly one edit behind, so that edit can be reshaped around.
+fn one_behind(v: *TextArea) -> bool {
+    let made = v.revision
+    return made != null && made + 1 == v.editor.revision
+}
+// Scroll so the caret's row is at the top of the view.
+fn scroll_to_caret(v: *TextArea) {
+    let pt = v.layout.point(caret(v))
+    if pt != null { v.scroll = pt.y }
+}
+
+// Preserve the screen position of a known row while adding or dropping surrounding lines.
+fn center_on(v: *TextArea, byte: i64) -> bool {
+    let layout = &v.layout
+    let old = layout.point(paragraph.Caret { byte: byte })
+    if !layout.move_source(v.face, v.editor.display().source(), byte, v.clip.bottom - v.clip.top, line_index(v)) { return false }
+    let pt = layout.point(paragraph.Caret { byte: byte })
+    if pt != null {
+        if old != null { v.scroll += pt.y - old.y } else { v.scroll = pt.y }
+    }
+    return true
+}
+
+fn cover(v: *TextArea) -> bool {
+    let p = &v.layout
+    if p.viewport == 0 { return true }
+    let height = v.clip.bottom - v.clip.top
+    if p.viewport != height || (p.rows_of()[0].start > 0 && v.scroll < height / 3) ||
+        (p.rows_of()[p.count - 1].end < p.bytes && p.height - v.scroll < height + height / 3) {
+        let row = p.row_at_y(v.scroll)
+        if row == null || !center_on(v, p.rows_of()[row].start) { return false }
+    }
+    return true
+}
+
+// A high-resolution wheel can deliver several pages in a single event.
+fn scroll_by(v: *TextArea, distance: i32) -> bool {
+    var left = distance as i64
+    let height = v.clip.bottom - v.clip.top
+    loop left != 0 {
+        let bottom = v.layout.height - height
+        let requested = v.scroll as i64 + left
+        let next = if requested < 0 || bottom < 0 { 0 as i32 } else if requested > bottom as i64 { bottom } else { requested as i32 }
+        left -= next as i64 - v.scroll as i64
+        v.scroll = next
+        let first = v.layout.rows_of()[0].start
+        let last = v.layout.rows_of()[v.layout.count - 1].end
+        if !cover(v) { return false }
+        if first == v.layout.rows_of()[0].start && last == v.layout.rows_of()[v.layout.count - 1].end { break }
+    }
+    v.clamp_scroll()
+    return true
+}
+
+fn ensure_caret(v: *TextArea) -> bool {
+    let p = &v.layout
+    if p.viewport == 0 { return true }
+    let pos = caret(v)
+    let pt = p.point(pos)
+    if pt == null || (p.rows_of()[0].start > 0 && pt.y < p.viewport) ||
+        (p.rows_of()[p.count - 1].end < p.bytes && p.height - pt.y <= p.viewport) {
+        if !center_on(v, pos.byte) { return false }
+        if pt == null { v.clamp_scroll() }
+    }
+    return true
+}
+
+fn reveal(v: *TextArea) {
+    if !ensure_caret(v) { return }
+    let pt = v.layout.point(caret(v))
+    if pt == null { return }
+    let h = v.clip.bottom - v.clip.top
+    if pt.y + pt.height > v.scroll + h { v.scroll = pt.y + pt.height - h }
+    if pt.y < v.scroll { v.scroll = pt.y }
+    v.clamp_scroll()
+}
+
+fn refresh(v: *TextArea) -> bool {
+    if v.dc == null || v.face == null || v.clip.right <= v.clip.left || v.clip.bottom <= v.clip.top { return false }
+    if current(v) { return true }
+    let s = v.editor.display()
+    let width = v.clip.right - v.clip.left
+    let shared = v.editor.shared
+    let height = view_height(v, v.clip)
+    if one_behind(v) && (shared.prefix > 0 || shared.suffix > 0) {
+        let recenter = !v.layout.formatted && height > 0 && v.layout.viewport != height
+        if !v.layout.reshape_viewport(v.face, s.source(), shared.prefix, shared.suffix, s.caret, line_index(v), height) { return false }
+        if recenter { scroll_to_caret(v) }
+    } else if v.layout.formatted && v.revision != null {
+        let none: ?*font.FaceSpan = null
+        if !v.layout.format_source(v.dc, v.face, s.source(), v.layout.style, mem.view(none, 0)) { return false }
+    } else {
+        let none: ?*font.FaceSpan = null
+        if !v.layout.shape_fallback(v.dc, v.face, s.source(), width, v.gap, v.direction, mem.view(none, 0),
+            mem.view(v.layout.chain, v.layout.chain_count), s.caret, height, line_index(v)) { return false }
+        if height > 0 { scroll_to_caret(v) }
+    }
+    s.caret = v.layout.snap_forward(s.caret)
+    s.anchor = v.layout.snap_forward(s.anchor)
+    v.revision = v.editor.revision
+    if v.focused { reveal(v) } else { v.clamp_scroll() }
+    return true
+}
+
+/// Resolve the supplied chain as logical lines enter the viewport. Keep all faces alive until invalidation.
+up fn TextArea.prepare_fallback(self: *TextArea, dc: ?*u8, face: ?*font.Face, clip: fnd.RECT, gap: i32,
+    direction: font.Direction, spans: []font.FaceSpan, chain: []*font.Face) -> bool {
+    if dc == null || face == null || face.handle == null || gap < 0 { self.invalidate()
+        return false }
+    let resized = self.clip.bottom - self.clip.top != clip.bottom - clip.top
+    let width = clip.right - clip.left
+    let rewrap = self.clip.right - self.clip.left != width
+    let height = view_height(self, clip)
+    let mode_changed = (height > 0) != (self.layout.viewport > 0)
+    let resources = self.layout.formatted || mode_changed || self.dc != dc || self.handle != face.handle || self.gap != gap || self.direction != direction
+    var new_faces = chain.len != self.layout.chain_count || (resources && chain.len > 0)
+    let layout_chain = self.layout.chain_of()
+    loop i in 0..chain.len {
+        if chain[i].handle == null { return false }
+        if !new_faces && chain[i] != layout_chain[i] { new_faces = true }
+    }
+    if spans.len > 0 || self.layout.face_count > 0 {
+        let current = self.editor.display()
+        if !font.valid_face_spans(spans, current.length()) { return false }
+        // When remapped faces match the host's ranges, retain rows outside the edit.
+        // Refresh can replace the layout's owned ranges. Keep input borrowed from them live.
+        let borrowed = spans.len > 0 && self.layout.face_count > 0 &&
+            spans.ptr as u64 >= self.layout.faces as u64 && spans.ptr as u64 <= &self.layout.faces_of()[self.layout.face_count - 1] as u64
+        let borrowed_chain = chain.len > 0 && chain.ptr == self.layout.chain_of().ptr
+        if !new_faces && !borrowed && !borrowed_chain && !resources && !rewrap && one_behind(self) &&
+            (self.editor.shared.prefix > 0 || self.editor.shared.suffix > 0) {
+            if !refresh(self) { return false }
+        }
+        // After `refresh`, which may replace them.
+        let old_faces = self.layout.faces_of()
+        var count: i64 = 0
+        loop i in 0..spans.len {
+            let span = spans[i]
+            if span.start == span.end || (span.face.handle == face.handle && span.baseline == font.Baseline.Normal) { continue }
+            if count >= old_faces.len || old_faces[count].start != span.start ||
+                old_faces[count].end != span.end || old_faces[count].face != span.face ||
+                old_faces[count].baseline != span.baseline { new_faces = true }
+            count += 1
+        }
+        new_faces = new_faces || count != self.layout.face_count || resources || !current(self)
+    }
+    // The row at the top of the view, which a layout that has a viewport always has.
+    let top_row = self.layout.row_at_y(self.scroll)
+    let keep_top = top_row != null && self.layout.viewport > 0 && current(self) && (rewrap || new_faces || resized)
+    var top: i64 = 0
+    var inset: i32 = 0
+    var visible = false
+    if keep_top && top_row != null {
+        let row = &self.layout.rows_of()[top_row]
+        top = row.start
+        inset = self.scroll - row.y
+        let pt = self.layout.point(caret(self))
+        visible = pt != null && pt.y >= self.scroll && pt.y < self.scroll + self.clip.bottom - self.clip.top
+    }
+    if new_faces {
+        let target = if keep_top { top } else { self.editor.display().caret }
+        if width <= 0 || clip.bottom <= clip.top ||
+            !self.layout.shape_fallback(dc, face, self.editor.display().source(), width, gap, direction,
+                spans, chain, target, height, line_index(self)) { return false }
+        let value = self.editor.display()
+        value.caret = self.layout.snap_forward(value.caret)
+        value.anchor = self.layout.snap_forward(value.anchor)
+        if height > 0 { scroll_to_caret(self) }
+        self.revision = self.editor.revision
+    } else if resources {
+        self.revision = null
+    } else if rewrap {
+        if width > 0 && current(self) && self.layout.count > 0 {
+            if !self.layout.resize_source(face, self.editor.display().source(), width) { return false }
+        } else { self.revision = null }
+    }
+    self.clip = clip
+    self.dc = dc
+    self.face = face
+    self.handle = face.handle
+    self.gap = gap
+    self.direction = direction
+    if !refresh(self) { return false }
+    if keep_top && self.layout.contains(top) {
+        let at = self.layout.point(paragraph.Caret { byte: top })
+        if at != null { self.scroll = at.y + inset }
+    }
+    if !cover(self) { return false }
+    if (resized || rewrap || new_faces) && self.focused && (!keep_top || visible) { reveal(self) } else { self.clamp_scroll() }
+    return true
+}
+
+/// Call before drawing and whenever the viewport or font changes. Invalidate before destroying the DC or face.
+up fn TextArea.prepare_faces(self: *TextArea, dc: ?*u8, face: *font.Face, clip: fnd.RECT, gap: i32,
+    direction: font.Direction, spans: []font.FaceSpan) -> bool {
+    let none: ?**font.Face = null
+    return self.prepare_fallback(dc, face, clip, gap, direction, spans, mem.view(none, 0))
+}
+
+up fn TextArea.prepare(self: *TextArea, dc: ?*u8, face: *font.Face, clip: fnd.RECT, gap: i32, direction: font.Direction) -> bool {
+    let none: ?*font.FaceSpan = null
+    return self.prepare_faces(dc, face, clip, gap, direction, mem.view(none, 0))
+}
+
+/// Fully format an editable block in the supplied viewport. Every byte must stay reachable.
+up fn TextArea.prepare_formatted(self: *TextArea, dc: ?*u8, face: ?*font.Face, clip: fnd.RECT,
+    style: typography.Format, spans: []font.FaceSpan) -> bool {
+    if dc == null || face == null || face.handle == null || clip.right <= clip.left || clip.bottom <= clip.top ||
+        !style.wrap || style.max_lines != 0 || style.overflow == typography.Overflow.Ellipsis { return false }
+    var f = style
+    f.width = clip.right - clip.left
+    f.height = clip.bottom - clip.top
+    // Scrolling clips at the viewport after translation, regardless of the document height.
+    f.overflow = typography.Overflow.Visible
+    let v = self.editor.display()
+    var changed = !self.layout.formatted || self.dc != dc || self.handle != face.handle ||
+        !current(self) || !self.layout.style.same(&f) || self.layout.face_count != spans.len
+    if !changed {
+        let old_faces = self.layout.faces_of()
+        loop i in 0..spans.len {
+            let old = old_faces[i]
+            let span = spans[i]
+            if old.start != span.start || old.end != span.end || old.face != span.face || old.baseline != span.baseline {
+                changed = true
+                break
+            }
+        }
+    }
+    if changed {
+        if !self.layout.format_source(dc, face, v.source(), f, spans) { return false }
+        v.anchor = self.layout.snap_forward(v.anchor)
+        v.caret = self.layout.snap_forward(v.caret)
+        self.revision = self.editor.revision
+    }
+    self.clip = clip
+    self.dc = dc
+    self.face = face
+    self.handle = face.handle
+    self.gap = f.gap
+    self.direction = f.direction
+    if changed && self.focused { reveal(self) } else { self.clamp_scroll() }
+    return true
+}
+
+up fn TextArea.caret_rect(self: *TextArea) -> fnd.RECT {
+    if !refresh(self) { return fnd.RECT {} }
+    let pt = self.layout.point(caret(self))
+    if pt == null { return fnd.RECT {} }
+    let x = self.clip.left + pt.x
+    let y = self.clip.top + pt.y - self.scroll
+    return fnd.RECT { left: x, top: y, right: x + 1, bottom: y + pt.height }
+}
+fn prepare_ink(self: *TextArea, snapshot: ?*runs.Paragraph, p: *runs.Paint, bounds: *fnd.RECT) -> bool {
+    if snapshot == null || !refresh(self) || !cover(self) || !snapshot.update(&self.layout) { return false }
+    let v = self.editor.display()
+    p.anchor = v.anchor
+    p.caret = v.caret
+    p.ime_start = 0
+    p.ime_end = 0
+    if self.editor.has_preview {
+        p.ime_start = self.layout.snap_forward(self.editor.value.start())
+        p.ime_end = self.layout.snap_forward(v.length() - (self.editor.value.length() - self.editor.value.end()))
+    }
+    if self.focused && v.anchor == v.caret {
+        bounds.* = self.caret_rect()
+        if bounds.left == self.clip.right { bounds.left -= 1
+            bounds.right -= 1 }
+    }
+    return true
+}
+
+/// Draw into CPU memory. Retain the caller-owned snapshot between frames and destroy it before its faces.
+up fn TextArea.draw_pixels(self: *TextArea, snapshot: *runs.Paragraph, pixels: buffer.Pixels,
+    paint: runs.Paint, spans: []font.PaintSpan) -> bool {
+    var cursor = fnd.RECT {}
+    if !pixels.valid() || !prepare_ink(self, snapshot, &paint, &cursor) { return false }
+    if !snapshot.draw_spans(pixels, self.clip.left, self.clip.top - self.scroll, self.clip, paint, spans) { return false }
+    return paint.draw_caret(pixels, cursor, self.clip)
+}
+
+fn atlas_rect(r: fnd.RECT) -> atlas.Rect {
+    return atlas.Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+/// Record the editor's visible text, selection, composition and caret in the active atlas frame.
+up fn TextArea.build_batch(self: *TextArea, snapshot: *runs.Paragraph, pages: ?*atlas.Atlas, batch: ?*atlas.Batch,
+    paint: runs.Paint, spans: []font.PaintSpan) -> bool {
+    if batch == null { return false }
+    batch.count = 0
+    var cursor = fnd.RECT {}
+    if pages == null || !pages.in_frame || !prepare_ink(self, snapshot, &paint, &cursor) { return false }
+    let clip = atlas_rect(self.clip)
+    if !batch.build_spans(pages, snapshot, self.clip.left, self.clip.top - self.scroll, clip, paint, spans) { return false }
+    return batch.add_caret(pages, paint, atlas_rect(cursor), clip)
+}
+
+/// Spans use UTF-8 offsets in editor.display().source(), including any active IME preview.
+up fn TextArea.draw_spans(self: *TextArea, rgb: u32, spans: []font.PaintSpan) -> bool {
+    if !refresh(self) || !cover(self) { return false }
+    let v = self.editor.display()
+    var a = v.anchor
+    var b = v.caret
+    if self.editor.has_preview {
+        a = self.layout.snap_forward(self.editor.value.start())
+        b = self.layout.snap_forward(v.length() - (self.editor.value.length() - self.editor.value.end()))
+    }
+    if !self.layout.draw_spans(self.clip.left, self.clip.top - self.scroll, rgb, self.clip, a, b, spans) { return false }
+    if self.focused && v.anchor == v.caret {
+        var rect = self.caret_rect()
+        if rect.top < self.clip.top { rect.top = self.clip.top }
+        if rect.bottom > self.clip.bottom { rect.bottom = self.clip.bottom }
+        if rect.left == self.clip.right { rect.left -= 1
+            rect.right -= 1 }
+        if rect.left >= self.clip.left && rect.right <= self.clip.right && rect.top < rect.bottom {
+            gdi.SetDCBrushColor(self.dc, ((rgb & 255) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 255))
+            gdi.FillRect(self.dc, &rect, gdi.GetStockObject(gdi.DC_BRUSH))
+        }
+    }
+    return true
+}
+
+up fn TextArea.draw(self: *TextArea, rgb: u32) -> bool {
+    let none: ?*font.PaintSpan = null
+    return self.draw_spans(rgb, mem.view(none, 0))
+}
+up fn TextArea.focus(self: *TextArea) {
+    self.focused = true
+    if refresh(self) { reveal(self) }
+}
+up fn TextArea.blur(self: *TextArea) {
+    self.focused = false
+    self.dragging = false
+    self.editor.cancel_composition()
+}
+fn place(v: *TextArea, at: ?paragraph.Caret, extend: bool) {
+    let pos = at
+    if pos == null { return }
+    v.editor.value.caret = pos.byte
+    v.editor.value.upstream = pos.upstream
+    if !extend { v.editor.value.anchor = pos.byte }
+    reveal(v)
+}
+/// Reveal the first byte of a zero-based logical line, optionally keeping the selection anchor.
+up fn TextArea.go_to_line(self: *TextArea, number: i64, extend: bool) -> bool {
+    if self.editor.composing { return false }
+    let at = self.editor.line_start(number)
+    if at == null || !refresh(self) { return false }
+    if !self.layout.contains(at) && !center_on(self, at) { return false }
+    self.goal = null
+    place(self, paragraph.Caret { byte: at }, extend)
+    return true
+}
+
+fn pointer(v: *TextArea, x: i64, y: i64, extend: bool, begin_word: bool) {
+    v.goal = null
+    let px = x as i32 - v.clip.left
+    let py = y as i32 - v.clip.top + v.scroll
+    if begin_word || v.words.following(&v.editor) {
+        if v.words.select(&v.editor, v.layout.word_hit(px, py), x, y, begin_word) && !begin_word { reveal(v) }
+    } else { place(v, v.layout.hit_test(px, py), extend) }
+}
+fn key_event(v: *TextArea, key: event.Key, mods: event.Mods, hwnd: ?*u8) -> textinput.Response {
+    var r = textinput.Response { handled: true }
+    let e = &v.editor
+    if e.composing { return r }
+    if (mods & (event.MOD_ALT | event.MOD_SUPER)) != 0 { return textinput.Response {} }
+    let cmd = textinput.shortcut(e, key, mods, hwnd)
+    if cmd.handled {
+        v.goal = null
+        if refresh(v) { reveal(v) }
+        return cmd
+    }
+    let ctrl = (mods & event.MOD_CTRL) != 0
+    let shift = (mods & event.MOD_SHIFT) != 0
+    if !ensure_caret(v) { return textinput.Response {} }
+    let pos = caret(v)
+    let pt = v.layout.point(pos)
+    if pt == null { return textinput.Response {} }
+    let page = key == event.PAGE_DOWN || key == event.PAGE_UP
+    if page && ctrl { return textinput.Response {} }
+    if page || key == event.ARROW_DOWN || key == event.ARROW_UP {
+        // The column the first of a run of vertical moves started from.
+        var goal = pt.x
+        let kept = v.goal
+        if kept != null { goal = kept } else { v.goal = goal }
+        let down = key == event.PAGE_DOWN || key == event.ARROW_DOWN
+        if page {
+            let next = v.layout.page(pos, down, v.clip.bottom - v.clip.top, goal)
+            if next == null { return r }
+            let target = v.layout.point(next)
+            if target == null { return r }
+            let screen_y = if pt.y > v.scroll { pt.y - v.scroll } else { 0 as i32 }
+            v.scroll = target.y - screen_y
+            v.clamp_scroll()
+            place(v, next, shift)
+        } else { place(v, v.layout.vertical(pos, down, goal), shift) }
+        return r
+    }
+    v.goal = null
+    if key == event.HOME || key == event.END {
+        let row = &v.layout.rows_of()[pt.row]
+        let byte = if key == event.HOME { row.start } else { row.end }
+        place(v, paragraph.Caret { byte: if ctrl && key == event.HOME { 0 as i64 } else if ctrl { e.value.length() } else { byte },
+            upstream: key == event.END }, shift)
+    } else if key == event.ARROW_LEFT || key == event.ARROW_RIGHT {
+        let forward = key == event.ARROW_RIGHT
+        var next = v.layout.step(pos, forward, ctrl)
+        if !shift && e.value.anchor != e.value.caret {
+            next = paragraph.Caret { byte: if forward { e.value.end() } else { e.value.start() }, upstream: forward }
+        }
+        place(v, next, shift)
+    } else if key == event.ENTER || key == event.PAD_ENTER { r.changed = e.insert("\n") } else if key == event.DELETE || key == event.BACKSPACE {
+        var first = e.value.start()
+        var last = e.value.end()
+        if first == last {
+            let next = v.layout.step(pos, key == event.DELETE, ctrl)
+            if next == null { return r }
+            if key == event.DELETE { last = next.byte } else { first = next.byte }
+        }
+        r.changed = e.replace_range(first, last, "")
+    } else { return textinput.Response {} }
+    return r
+}
+
+/// `hwnd`: the window for the clipboard; null uses no window (the current task).
+up fn TextArea.handle(self: *TextArea, ev: event.Event, hwnd: ?*u8) -> textinput.Response {
+    if !refresh(self) { return textinput.Response {} }
+    if self.focused {
+        let input = textinput.text_event(&self.editor, ev)
+        if input.handled { self.goal = null
+            return input }
+    }
+    match ev.kind {
+        event.EventKind.KeyDown(key, scan, repeat) => {
+            if self.focused { return key_event(self, key, ev.mods, hwnd) }
+            return textinput.Response {}
+        }
+        event.EventKind.MouseDown(button, x, y) => {
+            if button != event.MouseButton.Left || x < self.clip.left as i64 || x >= self.clip.right as i64 ||
+                y < self.clip.top as i64 || y >= self.clip.bottom as i64 { return textinput.Response {} }
+            self.focused = true
+            if !self.editor.composing {
+                self.dragging = true
+                self.words.revision = null
+                let extend = (ev.mods & event.MOD_SHIFT) != 0
+                pointer(self, x, y, extend, ev.double_click && !extend)
+            }
+        }
+        event.EventKind.MouseMoved(x, y) => {
+            if !self.dragging { return textinput.Response {} }
+            pointer(self, x, y, true, false)
+        }
+        event.EventKind.MouseUp(button, x, y) => {
+            if !self.dragging || button != event.MouseButton.Left { return textinput.Response {} }
+            self.dragging = false
+            pointer(self, x, y, true, false)
+        }
+        event.EventKind.Wheel(dx, dy) => {
+            if !self.focused || dy == 0.0 { return textinput.Response {} }
+            let row = self.layout.row_at_y(self.scroll)
+            if row == null { return textinput.Response {} }
+            let delta = (dy * 3.0 * self.layout.rows_of()[row].line.height as f64) as i32
+            if !scroll_by(self, -delta) { return textinput.Response {} }
+        }
+        event.EventKind.MouseCaptureLost => {
+            if !self.dragging { return textinput.Response {} }
+            self.dragging = false
+        }
+        _ => return textinput.Response {}
+    }
+    return textinput.Response { handled: true }
+}

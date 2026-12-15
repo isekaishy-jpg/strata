@@ -1,0 +1,128 @@
+//! Native Windows Dynamic Library Loader (`LoadLibraryW` / `GetProcAddress` / `FreeLibrary`).
+//! Supports loading external DLLs, borrowing already-loaded modules, and resolving typed function pointers at runtime.
+
+use std.mem
+use std.win32
+
+extern "kernel32.dll" fn GetModuleHandleW(module_name: ?*u16) -> ?*u8
+// A library's name or path goes to Windows as UTF-16, as in std.fs: Strata text is UTF-8.
+extern "kernel32.dll" fn LoadLibraryW(name: ?*u16) -> ?*u8
+
+up type DynErr =
+    | LoadFailed
+    | SymbolNotFound
+    | EmptyName
+    | ClosedHandle
+
+up type DynLib = {
+    // Null once closed.
+    handle: ?*u8,
+    owned: bool,
+}
+
+fn to_cstr(s: str) -> *u8 {
+    let buf = mem.alloc_temp(s.len + 1)
+    if s.len > 0 {
+        mem.copy_bytes(buf, s.ptr, s.len)
+    }
+    buf[s.len] = 0
+    return buf
+}
+
+/// Load a Windows DLL by name or path (`LoadLibraryW`). Call `close(&lib)` when finished.
+up fn open(path: str) -> DynLib ! DynErr {
+    if path.len == 0 {
+        return err(DynErr.EmptyName)
+    }
+    let cpath = mem.wide_temp(path)
+    if cpath == null {
+        return err(DynErr.LoadFailed)
+    }
+    defer mem.free_temp(cpath as ?*u8)
+    let h = LoadLibraryW(cpath)
+    if h == null {
+        return err(DynErr.LoadFailed)
+    }
+    return ok(DynLib { handle: h, owned: true })
+}
+
+/// Borrow a handle to an already-loaded Windows DLL (`GetModuleHandleW`).
+/// Because `owned` is `false`, `close` does not call `FreeLibrary`.
+up fn open_loaded(name: str) -> DynLib ! DynErr {
+    if name.len == 0 {
+        return err(DynErr.EmptyName)
+    }
+    let cname = mem.wide_temp(name)
+    if cname == null {
+        return err(DynErr.LoadFailed)
+    }
+    defer mem.free_temp(cname as ?*u8)
+    let h = GetModuleHandleW(cname)
+    if h == null {
+        return err(DynErr.LoadFailed)
+    }
+    return ok(DynLib { handle: h, owned: false })
+}
+
+/// Borrow the module handle of the current executable (`GetModuleHandleW(null)`).
+up fn self_module() -> DynLib ! DynErr {
+    let h = GetModuleHandleW(null)
+    if h == null {
+        return err(DynErr.LoadFailed)
+    }
+    return ok(DynLib { handle: h, owned: false })
+}
+
+/// Return true if `lib` holds a non-null module handle.
+up fn DynLib.is_open(lib: DynLib) -> bool {
+    return lib.handle != null
+}
+
+/// Resolve an exported symbol address by name (`GetProcAddress`).
+/// Cast the returned `*u8` to a foreign function type to call it: `extern fn(...) -> ...` for a C
+/// function, or `extern win64 fn` / `extern com fn` for those conventions. A plain `fn` type
+/// is Strata's own convention, which foreign code does not follow.
+up fn DynLib.sym(lib: DynLib, name: str) -> *u8 ! DynErr {
+    if lib.handle == null {
+        return err(DynErr.ClosedHandle)
+    }
+    if name.len == 0 {
+        return err(DynErr.EmptyName)
+    }
+    let cname = to_cstr(name)
+    defer mem.free_temp(cname)
+    let addr = win32.GetProcAddress(lib.handle, cname)
+    if addr == null {
+        return err(DynErr.SymbolNotFound)
+    }
+    return ok(addr)
+}
+
+/// Resolve an exported symbol address by 16-bit DLL ordinal.
+up fn DynLib.sym_ordinal(lib: DynLib, ordinal: u16) -> *u8 ! DynErr {
+    if lib.handle == null {
+        return err(DynErr.ClosedHandle)
+    }
+    let ord_ptr = (ordinal as u64) as *u8
+    let addr = win32.GetProcAddress(lib.handle, ord_ptr)
+    if addr == null {
+        return err(DynErr.SymbolNotFound)
+    }
+    return ok(addr)
+}
+
+/// Return true if the DLL exports a symbol with the given name.
+up fn DynLib.has_sym(lib: DynLib, name: str) -> bool {
+    let _ = lib.sym(name) catch { return false }
+    return true
+}
+
+/// Release an owned DLL handle (`FreeLibrary`) and clear the handle pointer.
+/// Safe to call on borrowed handles (no-op) or multiple times.
+up fn DynLib.close(lib: *DynLib) {
+    if lib.handle != null && lib.owned {
+        win32.FreeLibrary(lib.handle)
+    }
+    lib.handle = null
+    lib.owned = false
+}

@@ -1,0 +1,1021 @@
+//! Manual memory allocation (Win32 HeapAlloc / VirtualAlloc),
+//! structural Allocator interface, and Arena bump allocator.
+
+use std.atomic
+use std.trace
+use std.win32
+test use std.vec
+test use std.testing
+
+extern "kernel32.dll" fn GetProcessHeap() -> ?*u8
+extern "kernel32.dll" fn HeapAlloc(heap: ?*u8, flags: u32, bytes: u64) -> ?*u8
+extern "kernel32.dll" fn HeapReAlloc(heap: ?*u8, flags: u32, ptr: ?*u8, bytes: u64) -> ?*u8
+extern "kernel32.dll" fn HeapFree(heap: ?*u8, flags: u32, ptr: ?*u8) -> i32
+
+// Memory that cannot be had stops the program with a message: most
+// programs can do nothing useful without it.
+fn out_of_memory(what: str) -> *u8 {
+    panic(what)
+}
+
+/// Byte-granular process heap allocation (Win32 HeapAlloc; zero-initialized). Stops the
+/// program if the memory cannot be had.
+up fn heap_alloc(bytes: u64) -> *u8 {
+    let n: u64 = if bytes == 0 { 1 } else { bytes }
+    let p = HeapAlloc(GetProcessHeap(), 0x00000008 as u32, n)
+    if p == null {
+        return out_of_memory("out of memory: the heap could not give the bytes asked for")
+    }
+    return p
+}
+
+/// The pointer of an empty slice (`view` of nothing, an empty `Vec`) is the alignment of its
+/// type, never an allocation: Windows maps nothing in the first 64 KiB. Freeing one, like
+/// freeing null, does nothing, and resizing one allocates.
+fn is_allocation(ptr: ?*u8) -> bool {
+    return ptr as u64 >= 65536
+}
+
+/// Resize a process heap allocation (Win32 HeapReAlloc; allocates if `ptr` is null or an empty
+/// slice's pointer). Stops the program if the memory cannot be had.
+up fn heap_realloc(ptr: ?*u8, bytes: u64) -> *u8 {
+    let n: u64 = if bytes == 0 { 1 } else { bytes }
+    let p = if is_allocation(ptr) { HeapReAlloc(GetProcessHeap(), 0x00000008 as u32, ptr, n) } else { HeapAlloc(GetProcessHeap(), 0x00000008 as u32, n) }
+    if p == null {
+        return out_of_memory("out of memory: the heap could not grow a block to the size asked for")
+    }
+    return p
+}
+
+/// Free a process heap allocation (nothing for null).
+up fn heap_free(ptr: ?*u8) {
+    if is_allocation(ptr) {
+        HeapFree(GetProcessHeap(), 0 as u32, ptr)
+    }
+}
+
+/// Page-granular OS allocation (Win32 VirtualAlloc, 64 KB granularity, zeroed). Stops the
+/// program if the memory cannot be had.
+up fn alloc_pages(bytes: u64) -> *u8 {
+    let p = win32.VirtualAlloc(
+        null,
+        bytes,
+        win32.MEM_COMMIT | win32.MEM_RESERVE,
+        win32.PAGE_READWRITE,
+    )
+    if p == null {
+        return out_of_memory("out of memory: Windows could not give the pages asked for")
+    }
+    return p
+}
+
+/// Give back pages from `alloc_pages` (nothing for null).
+up fn free_pages(ptr: ?*u8) {
+    if is_allocation(ptr) {
+        win32.VirtualFree(ptr, 0, win32.MEM_RELEASE)
+    }
+}
+
+/// The `len` items at `p`, or none when `p` is null: a buffer and its count, where an empty
+/// one has no buffer.
+up fn view[T](p: ?*T, len: i64) -> []T {
+    if p == null {
+        return (alignof(T) as *T)[0..0]
+    }
+    return p[0..len]
+}
+
+extern "kernel32.dll" fn RtlMoveMemory(dst: ?*u8, src: ?*u8, bytes: u64)
+
+/// Copy `len` bytes from `src` to `dst`, which may overlap, at the speed of the system's own
+/// copy. Unlike `copy_bytes`, an overlapping copy gives what `src` held before it.
+up fn move_bytes(dst: *u8, src: *u8, len: i64) {
+    if len > 0 {
+        RtlMoveMemory(dst, src, len as u64)
+    }
+}
+
+/// Memory that could not be had, for code that asks ahead and copes (`try_reserve`).
+up type AllocError =
+    | OutOfMemory
+
+/// Copy `len` bytes from `src` to `dst`, first to last: they may overlap only with `dst` first.
+up fn copy_bytes(dst: *u8, src: *u8, len: i64) {
+    // Thirty-two bytes a step, then eight, then one (BUG 209: a byte a step was seven times
+    // slower than the system's copy). x86-64 reads and writes eight bytes at any address.
+    let d = dst as *u64
+    let s = src as *u64
+    let words = len / 8
+    var i: i64 = 0
+    loop i + 4 <= words {
+        let a = s[i]
+        let b = s[i + 1]
+        let c = s[i + 2]
+        let e = s[i + 3]
+        d[i] = a
+        d[i + 1] = b
+        d[i + 2] = c
+        d[i + 3] = e
+        i += 4
+    }
+    loop i < words {
+        d[i] = s[i]
+        i += 1
+    }
+    loop k in words * 8..len { dst[k] = src[k] }
+}
+
+/// How memory is had and given back. `alloc` gives `size` bytes aligned to
+/// `align` (a power of two), or null when they cannot be had; their contents are undefined.
+/// `resize` grows or shrinks a block in place: true if it now has `new_size` bytes at the same
+/// address, false if it would have to move (the caller then allocates, copies what it uses
+/// and frees). `free` gives a block back, with the size and alignment it was allocated (or
+/// last resized) with.
+up type Allocator = interface {
+    fn alloc(self, size: u64, align: u64) -> ?*u8
+    fn resize(self, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool
+    fn free(self, ptr: *u8, size: u64, align: u64)
+}
+
+// `alloc_bytes` given nothing: kept out of line so that it stays small enough to inline.
+fn no_bytes(n: i64) -> *u8 {
+    if n < 0 {
+        panic("alloc_bytes was asked for a negative number of bytes")
+    }
+    return out_of_memory("out of memory: an allocator could not give the bytes asked for")
+}
+
+/// `n` bytes from `a`, aligned to 8, not initialised. Stops the program if the memory cannot be
+/// had (A1), or for a negative `n`, which is a bug.
+up fn alloc_bytes(a: Allocator, n: i64) -> *u8 {
+    // A negative `n` is a size no allocator here gives (above `MAX_SIZE` as a `u64`): it
+    // comes back null and stops below, with its own message.
+    let p = a.alloc(n as u64, 8)
+    if p == null {
+        return no_bytes(n)
+    }
+    return p
+}
+
+/// `n` bytes from `a`, aligned to 8, not initialised; null when they cannot be had or `n` is
+/// negative: for code that copes.
+up fn try_alloc_bytes(a: Allocator, n: i64) -> ?*u8 {
+    if n < 0 {
+        return null
+    }
+    return a.alloc(n as u64, 8)
+}
+
+/// Room for `n` items of `T` from `a`, not initialised: for collections. Stops the program if
+/// the memory cannot be had (A1).
+up fn alloc_array[T](a: Allocator, n: i64) -> *T {
+    let size = sizeof(T)
+    if size > 0 {
+        assert(n >= 0 && n <= 0x7FFFFFFFFFFFFFFF / size)
+    }
+    let p = a.alloc((n * size) as u64, alignof(T) as u64)
+    if p == null {
+        return out_of_memory("out of memory: a collection could not grow") as *T
+    }
+    return p as *T
+}
+
+/// Give back `n` items of `T` that `alloc_array` gave from `a`.
+up fn free_array[T](a: Allocator, p: *T, n: i64) {
+    a.free(p as *u8, (n * sizeof(T)) as u64, alignof(T) as u64)
+}
+
+/// `p`'s `old_n` items of `T` from `a`, made room for `new_n`: grown or shrunk in place when
+/// `a` can, otherwise moved to a new block, the first `old_n` (or `new_n`, if fewer) copied,
+/// and the old block given back. With `old_n` 0, `p` is not read: a new block is made. Stops
+/// the program if the memory cannot be had (A1).
+up fn realloc_array[T](a: Allocator, p: *T, old_n: i64, new_n: i64) -> *T {
+    if old_n > 0 && a.resize(p as *u8, (old_n * sizeof(T)) as u64, (new_n * sizeof(T)) as u64, alignof(T) as u64) {
+        return p
+    }
+    let q = alloc_array[T](a, new_n)
+    if old_n > 0 {
+        let keep = if old_n < new_n { old_n } else { new_n }
+        if keep > 0 { copy_bytes(q as *u8, p as *u8, keep * sizeof(T)) }
+        free_array[T](a, p, old_n)
+    }
+    return q
+}
+
+/// Set `n` bytes at `p` to zero: eight at a time where `p` allows, then the rest one by one.
+up fn zero_bytes(p: *u8, n: i64) {
+    var at: i64 = 0
+    loop at < n && (&p[at] as u64 & 7) != 0 {
+        p[at] = 0
+        at += 1
+    }
+    let words = (n - at) / 8
+    let w = &p[at] as *u64
+    loop i in 0..words { w[i] = 0 }
+    at += words * 8
+    loop at < n {
+        p[at] = 0
+        at += 1
+    }
+}
+
+/// `size` bytes from `a` aligned to `align`, set to zero; null when they cannot be had.
+up fn alloc_zeroed(a: Allocator, size: u64, align: u64) -> ?*u8 {
+    let p = a.alloc(size, align)
+    if p == null { return null }
+    zero_bytes(p, size as i64)
+    return p
+}
+
+
+fn is_power_of_two(n: u64) -> bool {
+    return n != 0 && (n & (n - 1)) == 0
+}
+
+fn align_up(n: u64, align: u64) -> u64 {
+    return (n + align - 1) & (0 -% align)
+}
+
+// The most the allocators here align to, and the most they give at once: beyond these
+// `align_up` and the sizes asked of Windows could wrap round.
+let MAX_ALIGN: u64 = 1 << 20
+let MAX_SIZE: u64 = 1 << 50
+
+// The process heap aligns its blocks to 16 bytes.
+let HEAP_ALIGN: u64 = 16
+let HEAP_REALLOC_IN_PLACE_ONLY: u32 = 0x10
+
+/// The process heap (`HeapAlloc`, the low-fragmentation heap), for data freed piece by piece.
+/// It does not zero what it gives (A2). An alignment above 16 bytes is met by keeping the
+/// block's own start just below the address handed out.
+up type HeapAllocator = {
+    _tag: u8 = 0,
+}
+
+up fn HeapAllocator.new() -> HeapAllocator {
+    return HeapAllocator {}
+}
+
+// `--debug` builds check the heap. Each block has a header in the 32 bytes below it: the
+// address Windows gave, the alignment, the size and the block's state. A block is filled with
+// `0xCD` when given out and with `0xDD` when freed, so memory never written, or written after
+// a free, reads the same every run; a freed block waits among the last `WAITING` freed before
+// it goes back to Windows, and is checked then to be all `0xDD` still. A double free, a free at
+// another size or of a block the heap did not give out, and a write after a free stop the
+// program, with the stack (`std.trace`).
+let LIVE: u64 = 0x4B43_4F4C_4245_5649
+let FREED: u64 = 0x4B43_4F4C_4245_4544
+let FRESH_WORD: u64 = 0xCDCD_CDCD_CDCD_CDCD
+let FREED_WORD: u64 = 0xDDDD_DDDD_DDDD_DDDD
+let WAITING: i64 = 64
+
+type Waiting = { blocks: [64]u64 = [0; 64], next: i64 = 0, count: i64 = 0, lock: u32 = 0 }
+var waiting: Waiting = Waiting {}
+
+fn header(ptr: u64, at: u64) -> *u64 {
+    return (ptr - at) as *u64
+}
+
+// Set `n` bytes at `p` to the byte repeated in `word`.
+fn fill(p: u64, n: u64, word: u64) {
+    var i: u64 = 0
+    loop i + 8 <= n {
+        ((p + i) as *u64).* = word
+        i += 8
+    }
+    loop i < n {
+        ((p + i) as *u8).* = word as u8
+        i += 1
+    }
+}
+
+// Write `s`, then `n` unless it is negative, to standard error.
+fn say(s: str, n: i64) {
+    var wrote: u32 = 0
+    let h = win32.GetStdHandle(win32.STD_ERROR_HANDLE)
+    let _ = win32.WriteFile(h, s.ptr, s.len as u32, &wrote, null)
+    if n < 0 { return }
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v = n
+    loop {
+        k -= 1
+        digits[k] = ('0' as i64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    let _ = win32.WriteFile(h, &digits[k], (20 - k) as u32, &wrote, null)
+}
+
+fn checked_alloc(size: u64, align: u64) -> ?*u8 {
+    let a = if align > HEAP_ALIGN { align } else { HEAP_ALIGN }
+    let raw = HeapAlloc(GetProcessHeap(), 0, size + 32 + a)
+    if raw == null { return null }
+    let at = align_up((raw as u64) + 32, a)
+    header(at, 32).* = raw as u64
+    header(at, 24).* = a
+    header(at, 16).* = size
+    header(at, 8).* = LIVE
+    fill(at, size, FRESH_WORD)
+    return at as *u8
+}
+
+// The block at `ptr`, which must be live and of `size` bytes.
+fn check_live(ptr: *u8, size: u64, what: str) {
+    let at = ptr as u64
+    let state = header(at, 8).*
+    if state == FREED {
+        say("heap: a block of ", header(at, 16).* as i64)
+        say(" bytes was freed, and then ", -1)
+        say(what, -1)
+        say(" again\n", -1)
+        trace.stop(1)
+    }
+    if state != LIVE {
+        say("heap: a block the heap did not give out, or whose header was written over, was ", -1)
+        say(what, -1)
+        say("\n", -1)
+        trace.stop(1)
+    }
+    let kept = header(at, 16).*
+    if kept != size {
+        say("heap: a block of ", kept as i64)
+        say(" bytes was ", -1)
+        say(what, -1)
+        say(" as one of ", size as i64)
+        say(" bytes\n", -1)
+        trace.stop(1)
+    }
+}
+
+fn checked_resize(ptr: *u8, old_size: u64, new_size: u64) -> bool {
+    check_live(ptr, old_size, "resized")
+    if new_size > old_size { return false }
+    let at = ptr as u64
+    fill(at + new_size, old_size - new_size, FREED_WORD)
+    header(at, 16).* = new_size
+    return true
+}
+
+fn checked_free(ptr: *u8, size: u64) {
+    check_live(ptr, size, "freed")
+    let at = ptr as u64
+    fill(at, size, FREED_WORD)
+    header(at, 8).* = FREED
+    loop atomic.exchange(&waiting.lock, 1 as u32, atomic.Order.Acquire) != 0 {}
+    // The oldest waiting block goes back to Windows once it is found unwritten.
+    var gone: u64 = 0
+    if waiting.count == WAITING {
+        gone = waiting.blocks[waiting.next]
+    } else {
+        waiting.count += 1
+    }
+    waiting.blocks[waiting.next] = at
+    waiting.next = (waiting.next + 1) % WAITING
+    atomic.store(&waiting.lock, 0 as u32, atomic.Order.Release)
+    if gone != 0 {
+        let n = header(gone, 16).*
+        var i: u64 = 0
+        loop i < n {
+            if ((gone + i) as *u8).* != 0xDD {
+                say("heap: a block of ", n as i64)
+                say(" bytes was written after it was freed, at byte ", i as i64)
+                say("; found when it was given back\n", -1)
+                trace.stop(1)
+            }
+            i += 1
+        }
+        HeapFree(GetProcessHeap(), 0, header(gone, 32).* as *u8)
+    }
+}
+
+up fn HeapAllocator.alloc(self: *HeapAllocator, size: u64, align: u64) -> ?*u8 {
+    // A size this large is never had, and would wrap `size + align` round.
+    if !is_power_of_two(align) || align > MAX_ALIGN || size > MAX_SIZE { return null }
+    if debug_build() { return checked_alloc(size, align) }
+    let n = if size == 0 { 1 as u64 } else { size }
+    if align <= HEAP_ALIGN {
+        return HeapAlloc(GetProcessHeap(), 0, n)
+    }
+    let raw = HeapAlloc(GetProcessHeap(), 0, n + align + 8)
+    if raw == null { return null }
+    let addr = align_up((raw as u64) + 8, align)
+    ((addr - 8) as *u64).* = raw as u64
+    return addr as *u8
+}
+
+up fn HeapAllocator.resize(self: *HeapAllocator, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    if debug_build() { return checked_resize(ptr, old_size, new_size) }
+    if align > HEAP_ALIGN { return new_size <= old_size }
+    let n = if new_size == 0 { 1 as u64 } else { new_size }
+    return HeapReAlloc(GetProcessHeap(), HEAP_REALLOC_IN_PLACE_ONLY, ptr, n) != null
+}
+
+up fn HeapAllocator.free(self: *HeapAllocator, ptr: *u8, size: u64, align: u64) {
+    if debug_build() {
+        checked_free(ptr, size)
+        return
+    }
+    if align <= HEAP_ALIGN {
+        HeapFree(GetProcessHeap(), 0, ptr)
+    } else {
+        // The block's own start is kept just below the address handed out.
+        HeapFree(GetProcessHeap(), 0, (((ptr as u64) - 8) as *u64).* as *u8)
+    }
+}
+
+/// The process heap, to name where a collection allocates: `Vec.new[i64](&mem.heap)`. It
+/// holds nothing, and Windows serialises the heap, so every thread may share it.
+up var heap: HeapAllocator = HeapAllocator {}
+
+/// Whole pages from Windows (`VirtualAlloc`): for large buffers, zeroed by the OS and
+/// committed as they are touched; aligned to 64 KiB. Never for ordinary collections.
+up type PageAllocator = {
+    _tag: u8 = 0,
+}
+
+up fn PageAllocator.new() -> PageAllocator {
+    return PageAllocator {}
+}
+
+up fn PageAllocator.alloc(self: *PageAllocator, size: u64, align: u64) -> ?*u8 {
+    if !is_power_of_two(align) || align > 65536 { return null }
+    let n = if size == 0 { 1 as u64 } else { size }
+    return win32.VirtualAlloc(null, n, win32.MEM_COMMIT | win32.MEM_RESERVE, win32.PAGE_READWRITE)
+}
+
+/// In place within the pages the block already has.
+up fn PageAllocator.resize(self: *PageAllocator, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    return align_up(new_size, 4096) <= align_up(old_size, 4096)
+}
+
+up fn PageAllocator.free(self: *PageAllocator, ptr: *u8, size: u64, align: u64) {
+    win32.VirtualFree(ptr, 0, win32.MEM_RELEASE)
+}
+
+// The page allocator `arena_new` arenas grow from.
+var PAGES: PageAllocator = PageAllocator {}
+
+// Each block of an arena starts with the address and size of the block before it.
+let BLOCK_HEADER: i64 = 16
+
+/// Memory with one shared lifetime: parsing, building strings, one request or frame. It hands
+/// out the next bytes of its current block and grows by chaining blocks, each at least twice
+/// the last, from the allocator it was made with, so it is full only when that allocator is
+/// (A5). Freeing one allocation gives it back only if it was the last; `reset` keeps the
+/// newest, largest block for reuse; `destroy` gives every block back. Not for use from two
+/// threads at once.
+up type Arena = {
+    // The block being filled (null before the first allocation), how much of it is used and
+    // its size.
+    base: ?*u8,
+    offset: i64,
+    cap: i64,
+    // Where its blocks come from (null: the process heap), and how large the first one is.
+    backing: ?Allocator,
+    first: i64,
+}
+
+/// An arena that grows in blocks of pages, the first `cap` bytes (at least 4 KiB). It
+/// allocates nothing until it is first used.
+up fn Arena.pages(cap: i64) -> Arena {
+    let pages: Allocator = &PAGES
+    return Arena { base: null, offset: 0, cap: 0, backing: pages, first: cap }
+}
+
+// Make room for `size` bytes aligned to `align`: a new block, at least twice the last.
+fn arena_grow(a: *Arena, size: u64, align: u64) -> bool {
+    var want: i64 = if a.cap > 0 { a.cap * 2 } else { a.first }
+    if want < 4096 { want = 4096 }
+    let need = (size + align) as i64 + BLOCK_HEADER
+    if need > want { want = need }
+    let backing = a.backing
+    let block = if backing != null { backing.alloc(want as u64, HEAP_ALIGN) } else { heap.alloc(want as u64, HEAP_ALIGN) }
+    if block == null { return false }
+    (block as *u64).* = a.base as u64
+    ((block as u64 + 8) as *i64).* = a.cap
+    a.base = block
+    a.cap = want
+    a.offset = BLOCK_HEADER
+    return true
+}
+
+// `size` bytes aligned to `align` from the block being filled, or null if they do not fit.
+fn arena_fit(a: *Arena, size: u64, align: u64) -> ?*u8 {
+    let base = a.base
+    if base == null { return null }
+    let start = (align_up(base as u64 + a.offset as u64, align) - base as u64) as i64
+    if start > a.cap || size > (a.cap - start) as u64 { return null }
+    a.offset = start + size as i64
+    return &base[start]
+}
+
+// `size` bytes aligned to `align`, or null when they cannot be had.
+fn arena_take(a: *Arena, size: u64, align: u64) -> ?*u8 {
+    if !is_power_of_two(align) || align > MAX_ALIGN || size > MAX_SIZE { return null }
+    let p = arena_fit(a, size, align)
+    if p != null { return p }
+    if !arena_grow(a, size, align) { return null }
+    return arena_fit(a, size, align)
+}
+
+/// `size` bytes aligned to 8, or null for a negative size or when memory cannot be had.
+fn arena_try_alloc(a: *Arena, size: i64) -> ?*u8 {
+    // Every block starts 16-aligned, so rounding the offset up to 8 aligns the address.
+    let base = a.base
+    let start = (a.offset + 7) & -8
+    if base != null && size >= 0 && size <= a.cap - start {
+        a.offset = start + size
+        return &base[start]
+    }
+    if size < 0 { return null }
+    return arena_take(a, size as u64, 8)
+}
+
+/// `size` bytes aligned to 8. Stops the program with a message when the memory cannot be had,
+/// as memory that cannot be had does; a negative size is a bug.
+fn arena_alloc(a: *Arena, size: i64) -> *u8 {
+    let p = arena_try_alloc(a, size)
+    if p == null {
+        return out_of_memory("out of memory: an arena could not grow, or was asked for a negative size")
+    }
+    return p
+}
+
+// Give back every block from `block` on, following the chain.
+fn arena_free_chain(a: *Arena, block: ?*u8, cap: i64) {
+    var b = block
+    var size = cap
+    loop b != null {
+        let prev = (b as *u64).* as ?*u8
+        let prev_size = ((b as u64 + 8) as *i64).*
+        let backing = a.backing
+        if backing != null {
+            backing.free(b, size as u64, HEAP_ALIGN)
+        } else {
+            heap.free(b, size as u64, HEAP_ALIGN)
+        }
+        b = prev
+        size = prev_size
+    }
+}
+
+/// Forget every allocation, keeping the newest (largest) block for the next ones.
+up fn Arena.reset(a: *Arena) {
+    let base = a.base
+    if base == null { return }
+    let prev = (base as *u64).* as ?*u8
+    let prev_size = ((base as u64 + 8) as *i64).*
+    arena_free_chain(a, prev, prev_size)
+    (base as *u64).* = 0
+    ((base as u64 + 8) as *i64).* = 0
+    a.offset = BLOCK_HEADER
+}
+
+/// Give every block back. The arena may be used again: it grows afresh.
+up fn Arena.destroy(a: *Arena) {
+    arena_free_chain(a, a.base, a.cap)
+    a.base = null
+    a.offset = 0
+    a.cap = 0
+}
+
+/// An arena growing from `backing`, which must outlive it.
+up fn Arena.new(backing: Allocator) -> Arena {
+    return Arena { base: null, offset: 0, cap: 0, backing: backing, first: 4096 }
+}
+
+up fn Arena.alloc(self: *Arena, size: u64, align: u64) -> ?*u8 {
+    // The usual case, direct: every block starts 16-aligned, so rounding the offset aligns
+    // the address.
+    let base = self.base
+    if base != null && align -% 1 < 16 && (align & (align -% 1)) == 0 && size <= MAX_SIZE {
+        let start = (self.offset + (align as i64) - 1) & -(align as i64)
+        if (size as i64) <= self.cap - start {
+            self.offset = start + size as i64
+            return &base[start]
+        }
+    }
+    return arena_take(self, size, align)
+}
+
+// Whether `ptr`, `size` bytes, is the arena's last allocation.
+fn arena_is_last(a: *Arena, ptr: *u8, size: u64) -> bool {
+    let base = a.base
+    return base != null && ptr as u64 + size == base as u64 + a.offset as u64
+}
+
+/// In place when `ptr` is the last allocation and the block has room.
+up fn Arena.resize(self: *Arena, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    if !arena_is_last(self, ptr, old_size) { return new_size <= old_size }
+    let base = self.base
+    if base == null { return false }
+    let start = (ptr as u64 - base as u64) as i64
+    if new_size > (self.cap - start) as u64 { return false }
+    self.offset = start + new_size as i64
+    return true
+}
+
+/// The last allocation is given back; any other waits for `reset` or `destroy`.
+up fn Arena.free(self: *Arena, ptr: *u8, size: u64, align: u64) {
+    let base = self.base
+    if base != null && arena_is_last(self, ptr, size) {
+        self.offset = (ptr as u64 - base as u64) as i64
+    }
+}
+
+// Each thread's temporary memory for std's own use, such as a path
+// converted for a Windows call: an arena growing from the process heap. The temporaries in use
+// are counted; when the last is given back, so are the arena's blocks, so a thread that ends
+// leaves nothing behind.
+threadlocal var SCRATCH: Arena = Arena { base: null, offset: 0, cap: 0, backing: null, first: 4096 }
+threadlocal var SCRATCH_LIVE: i64 = 0
+
+/// `bytes` bytes of this thread's temporary memory, aligned to 8, until `free_temp`: for a
+/// buffer used during one call. Given back in the reverse order they were taken (as `defer`
+/// does), each is reused at once. Stops the program if the memory cannot be had.
+up fn alloc_temp(bytes: i64) -> *u8 {
+    assert(bytes >= 0)
+    // The size goes just before the memory, for `free_temp`.
+    let p = arena_alloc(&SCRATCH, bytes + 8)
+    (p as *i64).* = bytes + 8
+    SCRATCH_LIVE += 1
+    return &p[8]
+}
+
+/// Give back memory from `alloc_temp` (nothing for null).
+up fn free_temp(p: ?*u8) {
+    if p == null {
+        return
+    }
+    let start = (p as u64 - 8) as *u8
+    SCRATCH.free(start, (start as *i64).* as u64, 8)
+    SCRATCH_LIVE -= 1
+    if SCRATCH_LIVE == 0 {
+        SCRATCH.destroy()
+    }
+}
+
+/// An arena over memory the caller provides, which it never grows past: for real-time code
+/// that must not call the OS (A5). `alloc` gives null when the buffer is full.
+up type FixedArena = {
+    buf: []u8,
+    offset: i64 = 0,
+}
+
+up fn FixedArena.new(buf: []u8) -> FixedArena {
+    return FixedArena { buf: buf }
+}
+
+up fn FixedArena.alloc(self: *FixedArena, size: u64, align: u64) -> ?*u8 {
+    if !is_power_of_two(align) || align > MAX_ALIGN || size > MAX_SIZE { return null }
+    let base = self.buf.ptr as u64
+    let start = (align_up(base + self.offset as u64, align) - base) as i64
+    if start > self.buf.len || size > (self.buf.len - start) as u64 { return null }
+    self.offset = start + size as i64
+    return &self.buf[start]
+}
+
+up fn FixedArena.resize(self: *FixedArena, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    let start = (ptr as u64 - self.buf.ptr as u64) as i64
+    if ptr as u64 + old_size != self.buf.ptr as u64 + self.offset as u64 { return new_size <= old_size }
+    if new_size > (self.buf.len - start) as u64 { return false }
+    self.offset = start + new_size as i64
+    return true
+}
+
+up fn FixedArena.free(self: *FixedArena, ptr: *u8, size: u64, align: u64) {
+    if ptr as u64 + size == self.buf.ptr as u64 + self.offset as u64 {
+        self.offset = (ptr as u64 - self.buf.ptr as u64) as i64
+    }
+}
+
+up fn FixedArena.reset(self: *FixedArena) {
+    self.offset = 0
+}
+
+extern "kernel32.dll" fn LocalAlloc(flags: u32, bytes: u64) -> ?*u8
+extern "kernel32.dll" fn LocalReAlloc(mem: ?*u8, bytes: u64, flags: u32) -> ?*u8
+extern "kernel32.dll" fn LocalFree(mem: ?*u8) -> ?*u8
+extern "ole32.dll" fn CoTaskMemAlloc(bytes: u64) -> ?*u8
+extern "ole32.dll" fn CoTaskMemFree(mem: ?*u8)
+
+/// The local heap (`LocalAlloc`), for memory Windows functions hand over or take back with
+/// `LocalFree` (`FormatMessage`'s buffers): memory goes back to its own family (G3).
+up type LocalAllocator = {
+    _tag: u8 = 0,
+}
+
+up fn LocalAllocator.new() -> LocalAllocator {
+    return LocalAllocator {}
+}
+
+up fn LocalAllocator.alloc(self: *LocalAllocator, size: u64, align: u64) -> ?*u8 {
+    if !is_power_of_two(align) || align > HEAP_ALIGN { return null }
+    return LocalAlloc(0, if size == 0 { 1 as u64 } else { size })
+}
+
+/// A fixed block is resized in place or not at all.
+up fn LocalAllocator.resize(self: *LocalAllocator, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    return LocalReAlloc(ptr, if new_size == 0 { 1 as u64 } else { new_size }, 0) != null
+}
+
+up fn LocalAllocator.free(self: *LocalAllocator, ptr: *u8, size: u64, align: u64) {
+    let _ = LocalFree(ptr)
+}
+
+/// COM's task allocator (`CoTaskMemAlloc`), for memory COM interfaces hand over or take
+/// (strings from `IMMDevice.GetId`, for instance).
+up type CoTaskAllocator = {
+    _tag: u8 = 0,
+}
+
+up fn CoTaskAllocator.new() -> CoTaskAllocator {
+    return CoTaskAllocator {}
+}
+
+up fn CoTaskAllocator.alloc(self: *CoTaskAllocator, size: u64, align: u64) -> ?*u8 {
+    if !is_power_of_two(align) || align > HEAP_ALIGN { return null }
+    return CoTaskMemAlloc(if size == 0 { 1 as u64 } else { size })
+}
+
+/// COM can only move a block to resize it, so only a shrink is in place.
+up fn CoTaskAllocator.resize(self: *CoTaskAllocator, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    return new_size <= old_size
+}
+
+up fn CoTaskAllocator.free(self: *CoTaskAllocator, ptr: *u8, size: u64, align: u64) {
+    CoTaskMemFree(ptr)
+}
+
+extern "kernel32.dll" fn MultiByteToWideChar(code_page: u32, flags: u32, src: ?*u8, src_len: i32, dst: ?*u16, dst_len: i32) -> i32
+extern "kernel32.dll" fn WideCharToMultiByte(
+    code_page: u32,
+    flags: u32,
+    src: ?*u16,
+    src_len: i32,
+    dst: ?*u8,
+    dst_len: i32,
+    default_char: ?*u8,
+    used_default: ?*i32,
+) -> i32
+
+let CP_UTF8: u32 = 65001
+
+/// `s`, UTF-8 text such as a path, as NUL-terminated UTF-16 for the Windows `W` calls, in
+/// this thread's temporary memory: give it back with `free_temp`. Strata text is UTF-8, and the `A` calls
+/// would read it in the system's code page instead. Null if `s` holds a NUL byte (Windows
+/// would stop there and name something else), if it is too long for one call, or if the
+/// memory cannot be had.
+up fn wide_temp(s: str) -> ?*u16 {
+    loop i in 0..s.len {
+        if s[i] == 0 {
+            return null
+        }
+    }
+    if s.len > 0x3fffffff {
+        return null
+    }
+    var units: i32 = 0
+    if s.len > 0 {
+        units = MultiByteToWideChar(CP_UTF8, 0, s.ptr, s.len as i32, null, 0)
+        if units <= 0 {
+            return null
+        }
+    }
+    let buf = alloc_temp(((units as i64) + 1) * 2) as *u16
+    if units > 0 {
+        let _ = MultiByteToWideChar(CP_UTF8, 0, s.ptr, s.len as i32, buf, units)
+    }
+    buf[units as i64] = 0
+    return buf
+}
+
+/// `units` UTF-16 code units at `w`, or all of them up to a NUL when `units` is negative,
+/// as UTF-8 text from `alloc`, with a NUL after its end. Empty if Windows cannot convert it.
+up fn utf8_from_wide(w: ?*u16, units: i64, alloc: Allocator) -> str {
+    if w == null {
+        return ""
+    }
+    var n = units
+    if n < 0 {
+        n = 0
+        loop w[n] != 0 {
+            n += 1
+        }
+    }
+    var bytes: i32 = 0
+    if n > 0 {
+        bytes = WideCharToMultiByte(CP_UTF8, 0, w, n as i32, null, 0, null, null)
+        if bytes <= 0 {
+            return ""
+        }
+    }
+    let buf = alloc_bytes(alloc, (bytes as i64) + 1)
+    if bytes > 0 {
+        let _ = WideCharToMultiByte(CP_UTF8, 0, w, n as i32, buf, bytes, null, null)
+    }
+    buf[bytes as i64] = 0
+    return buf[0..(bytes as i64)]
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test fn alloc_fill_sum(a: Allocator, count: i64) -> i64 {
+    let raw = a.alloc((count * 8) as u64, 8)
+    if raw == null {
+        return -1
+    }
+    let nums = raw as *i64
+    var i: i64 = 0
+    loop i < count {
+        nums[i] = (i + 1) * 10
+        i += 1
+    }
+    var sum: i64 = 0
+    var j: i64 = 0
+    loop j < count {
+        sum += nums[j]
+        j += 1
+    }
+    a.free(raw, (count * 8) as u64, 8)
+    return sum
+}
+
+test "mem allocator interface and vec methods" {
+    // 1. Structural Allocator across HeapAllocator, PageAllocator, and Arena
+    var heap_alloc = HeapAllocator.new()
+    var page_alloc = PageAllocator.new()
+    var arena = Arena.new(&heap_alloc)
+    defer arena.destroy()
+
+    assert(alloc_fill_sum(&heap_alloc, 4) == 100)
+    assert(alloc_fill_sum(&page_alloc, 4) == 100)
+    assert(alloc_fill_sum(&arena, 4) == 100)
+
+    // 2. Zero-stutter Vec type-scoped methods backed by byte-granular HeapAlloc/HeapReAlloc
+    var v = vec.Vec.new[i64](&testing.alloc)
+    defer v.free()
+    var k: i64 = 0
+    loop k < 20 {
+        v.push(k * 3)
+        k += 1
+    }
+    let s = v.slice()
+    assert(s.len == 20 && s[0] == 0 && s[19] == 57)
+    let last = v.pop()
+    assert(last != null && last == 57 && v.len == 19)
+
+    outln("alloc_vec_ok")
+    assert(same_text(printed(), "alloc_vec_ok\n"))
+}
+
+test "bug209 copy bytes copies every length and offset" {
+    let a = alloc_bytes(&testing.alloc, 256)
+    defer free_array[u8](&testing.alloc, a, 256)
+    let b = alloc_bytes(&testing.alloc, 256)
+    defer free_array[u8](&testing.alloc, b, 256)
+    loop len in 0..80 {
+        loop so in 0..9 {
+            loop d in 0..9 {
+                loop i in 0..256 {
+                    a[i] = (i * 7 + 1) as u8
+                    b[i] = 0xEE
+                }
+                copy_bytes(&b[d], &a[so], len)
+                loop i in 0..256 {
+                    let want = if i >= d && i < d + len { a[so + i - d] } else { 0xEE as u8 }
+                    assert(b[i] == want)
+                }
+            }
+        }
+    }
+    // A forward copy may slide bytes down within one buffer, as it always could.
+    loop i in 0..256 { a[i] = i as u8 }
+    copy_bytes(&a[0], &a[3], 200)
+    loop i in 0..200 { if a[i] != (i + 3) as u8 { assert(false)
+    return } }
+    outln("ok")
+    assert(same_text(printed(), "ok\n"))
+}
+
+test fn null_or_not(p: ?*u8) -> str {
+    return if p == null { "null" } else { "memory" }
+}
+
+test "bug72 arena alloc refuses negative and huge sizes" {
+    var a = Arena.pages(4096)
+    let p1 = alloc_bytes(&a, 64)
+    p1[60] = 111
+
+    out("alloc -8: ")
+    outln(null_or_not(try_alloc_bytes(&a, -8)))
+    out("alloc -1: ")
+    outln(null_or_not(try_alloc_bytes(&a, -1)))
+    out("alloc i64 min: ")
+    outln(null_or_not(try_alloc_bytes(&a, -9223372036854775807 - 1)))
+    out("alloc i64 max: ")
+    outln(null_or_not(try_alloc_bytes(&a, 0x7fffffffffffffff)))
+    out("alloc i64 max - 6: ")
+    outln(null_or_not(try_alloc_bytes(&a, 0x7fffffffffffffff - 6)))
+    out("Arena.alloc 0xfffffffffffffff0: ")
+    outln(null_or_not(a.alloc(0xfffffffffffffff0, 8)))
+    // The arena grows: what does not fit goes in a new block, and what
+    // was allocated before stays where it was.
+    out("alloc 4096: ")
+    outln(null_or_not(try_alloc_bytes(&a, 4096)))
+    let p2 = alloc_bytes(&a, 64)
+    p2[12] = 222
+    out("first[60] ")
+    out_i64(p1[60] as i64)
+    out(", second[12] ")
+    outln_i64(p2[12] as i64)
+    out("refused after growing: ")
+    outln(null_or_not(try_alloc_bytes(&a, -8)))
+    a.destroy()
+    assert(same_text(printed(), "alloc -8: null\nalloc -1: null\nalloc i64 min: null\nalloc i64 max: null\nalloc i64 max - 6: null\nArena.alloc 0xfffffffffffffff0: null\nalloc 4096: memory\nfirst[60] 111, second[12] 222\nrefused after growing: null\n"))
+}
+
+test "bug100 an arena over no memory" {
+    var a = Arena.pages(0)
+    out("base is null: ")
+    outln(if a.base == null { "yes" } else { "no" })
+    let p1 = alloc_bytes(&a, 16)
+    let p2 = alloc_bytes(&a, 16)
+    out("real memory: ")
+    outln(if (p1 as u64) >= 65536 && (p2 as u64) >= 65536 { "yes" } else { "no" })
+    p1[15] = 1
+    p2[0] = 2
+    out("separate: ")
+    outln(if p1 != p2 && p1[15] == 1 && p2[0] == 2 { "yes" } else { "no" })
+    a.destroy()
+    let shown = printed()
+    assert(same_text(shown, "base is null: yes\nreal memory: yes\nseparate: yes\n"))
+}
+
+test "bug101 an arena gives memory for zero bytes" {
+    var a = Arena.pages(4096)
+    a.destroy()
+    let p = try_alloc_bytes(&a, 0)
+    outln(if p != null && (p as u64) >= 65536 { "alloc 0 after destroy: memory" } else { "alloc 0 after destroy: BAD" })
+    var b = Arena.pages(0)
+    let q = try_alloc_bytes(&b, 0)
+    outln(if q != null && (q as u64) >= 65536 { "alloc 0 in empty arena: memory" } else { "alloc 0 in empty arena: BAD" })
+    a.destroy()
+    b.destroy()
+    let shown = printed()
+    assert(same_text(shown, "alloc 0 after destroy: memory\nalloc 0 in empty arena: memory\n"))
+}

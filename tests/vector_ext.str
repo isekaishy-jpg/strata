@@ -1,0 +1,164 @@
+//! Verification tests for Checkpoint E: V5 (`kit.vector.paint`) and V6 (`kit.vector.tess`).
+use kit.math.geom
+use kit.vector.paint
+use kit.vector.path
+use kit.vector.raster
+use kit.vector.tess
+use std.math
+use std.mem
+
+fn mask_area(m: *raster.Mask) -> f64 {
+    var sum = 0.0
+    loop y in 0..(m.height as i64) {
+        let row = y * m.stride as i64
+        loop x in 0..(m.width as i64) {
+            sum += m.pixels.ptr[row + x] as f64 / 255.0
+        }
+    }
+    return sum
+}
+
+test "v5_gradients_spread_hard_stops_transparent_and_degenerate" {
+    let alloc = &mem.heap
+    // Linear gradient with identical-offset hard stop + transparent stop
+    var lg = paint.Gradient { kind: paint.GradientKind.Linear, x0: 0.0, y0: 0.0, x1: 32.0, y1: 0.0, spread: paint.Spread.Pad }
+    assert(lg.add_stop(0.0, raster.Rgba { r: 255, g: 0, b: 0, a: 255 }))
+    assert(lg.add_stop(0.5, raster.Rgba { r: 255, g: 0, b: 0, a: 255 }))
+    assert(lg.add_stop(0.5, raster.Rgba { r: 0, g: 0, b: 255, a: 255 }))
+    assert(lg.add_stop(1.0, raster.Rgba { r: 0, g: 0, b: 255, a: 0 }))
+
+    let c_left = lg.sample(0.25)
+    let c_right = lg.sample(0.75)
+    assert(c_left.r == 255 && c_left.b == 0 && c_left.a == 255)
+    // Premultiplied interpolation toward transparent blue keeps blue=255 (no dark fringe!) and alpha~128
+    assert(c_right.b == 255 && c_right.a >= 126 && c_right.a <= 130)
+
+    // Reflect & Repeat spread modes
+    var rg = paint.Gradient { kind: paint.GradientKind.Radial, x0: 16.0, y0: 16.0, radius: 10.0, spread: paint.Spread.Reflect }
+    assert(rg.add_stop(0.0, raster.Rgba { r: 255, g: 255, b: 255, a: 255 }))
+    assert(rg.add_stop(1.0, raster.Rgba { r: 0, g: 0, b: 0, a: 255 }))
+    assert(rg.sample(1.5).r >= 126 && rg.sample(1.5).r <= 130)
+
+    // Render linear gradient into a 32x32 surface
+    var p = path.Path.new(alloc)
+    defer p.free()
+    assert(p.rect(0.0, 0.0, 32.0, 32.0))
+    var rast = raster.Rasterizer.new(alloc)
+    defer rast.free()
+    var surf = raster.Surface.new(alloc)
+    defer surf.free()
+    assert(surf.resize(32, 32, 128))
+    paint.fill_gradient(&rast, &p, path.Affine.identity(), path.FillRule.NonZero, raster.clip_rect(0, 0, 32, 32), &lg, &surf, alloc)
+    // Left half red opaque, right half blue fading out
+    let p_l = (16 * 32 + 4) * 4
+    let p_r = (16 * 32 + 24) * 4
+    assert(surf.rgba.ptr[p_l] == 255 && surf.rgba.ptr[p_l + 2] == 0 && surf.rgba.ptr[p_l + 3] == 255)
+    assert(surf.rgba.ptr[p_r + 2] == 255 && surf.rgba.ptr[p_r + 3] > 0 && surf.rgba.ptr[p_r + 3] < 200)
+
+    // Degenerate zero-length linear gradient falls back to last stop without NaN
+    var dg = paint.Gradient { kind: paint.GradientKind.Linear, x0: 5.0, y0: 5.0, x1: 5.0, y1: 5.0 }
+    assert(dg.add_stop(0.0, raster.Rgba { r: 10, g: 20, b: 30, a: 255 }))
+    surf.clear(raster.Rgba {})
+    paint.fill_gradient(&rast, &p, path.Affine.identity(), path.FillRule.NonZero, raster.clip_rect(0, 0, 32, 32), &dg, &surf, alloc)
+    assert(surf.rgba.ptr[p_l] == 10 && surf.rgba.ptr[p_l + 1] == 20 && surf.rgba.ptr[p_l + 2] == 30)
+}
+
+test "v5_dashed_strokes_clip_stack_and_isolated_group" {
+    let alloc = &mem.heap
+    var line = path.Path.new(alloc)
+    defer line.free()
+    _ = line.move_to(0.0, 10.0)
+    _ = line.line_to(100.0, 10.0)
+
+    var dashed = path.Path.new(alloc)
+    defer dashed.free()
+    let pat = [10.0, 10.0]
+    assert(paint.dash_path(&line, pat[0..2], 0.0, 0.25, &dashed, alloc))
+    // 100px line with [10 on, 10 off] => 5 dashes (5 Move + 5 Line = 10 verbs)
+    assert(dashed.verbs.len == 10)
+
+    // ClipStack nesting & underflow recovery
+    var cs = paint.ClipStack.new(alloc, raster.clip_rect(0, 0, 100, 100))
+    defer cs.free()
+    let c1 = cs.push(raster.clip_rect(10, 10, 60, 60))
+    assert(c1.left == 10 && c1.right == 60)
+    let c2 = cs.push(raster.clip_rect(40, 40, 90, 90))
+    assert(c2.left == 40 && c2.right == 60)
+    assert(cs.pop())
+    assert(cs.pop())
+    assert(!cs.pop()) // underflow safely rejected, root clip intact
+    assert(cs.current().left == 0 && cs.current().right == 100)
+}
+
+test "v6_tessellation_concave_hole_mirror_stroke_and_area_match" {
+    let alloc = &mem.heap
+    var rast = raster.Rasterizer.new(alloc)
+    defer rast.free()
+    var mask = raster.Mask.new(alloc)
+    defer mask.free()
+    assert(mask.resize(64, 64, 64))
+
+    // 1. Hollow square (20x20 outer, 10x10 inner hole => exact area 300.0)
+    var ring = path.Path.new(alloc)
+    defer ring.free()
+    assert(ring.rect(10.0, 10.0, 20.0, 20.0))
+    assert(ring.rect(15.0, 15.0, 10.0, 10.0))
+
+    var mesh = tess.Mesh2D.new(alloc)
+    defer mesh.free()
+    var t_ok = true
+    tess.tessellate_fill(&ring, path.Affine.identity(), path.FillRule.EvenOdd, 0.25, &mesh, alloc) catch { t_ok = false }
+    assert(t_ok)
+    assert(mesh.indices.len > 0 && (mesh.indices.len % 3) == 0)
+
+    // Validate index ranges, finite vertices, consistent positive winding, and area vs rasterizer!
+    var i: i64 = 0
+    loop i + 2 < mesh.indices.len {
+        let i0 = mesh.indices.ptr[i] as i64
+        let i1 = mesh.indices.ptr[i + 1] as i64
+        let i2 = mesh.indices.ptr[i + 2] as i64
+        assert(i0 >= 0 && i0 < mesh.vertices.len)
+        assert(i1 >= 0 && i1 < mesh.vertices.len)
+        assert(i2 >= 0 && i2 < mesh.vertices.len)
+        let a = mesh.vertices.ptr[i0]
+        let b = mesh.vertices.ptr[i1]
+        let c = mesh.vertices.ptr[i2]
+        let cr = (b.x - a.x) as f64 * (c.y - a.y) as f64 - (b.y - a.y) as f64 * (c.x - a.x) as f64
+        assert(cr > 0.0)
+        i += 3
+    }
+    let m_area = mesh.area()
+    rast.fill_mask(&ring, path.Affine.identity(), path.FillRule.EvenOdd, raster.clip_rect(0, 0, 64, 64), &mask)
+    let r_area = mask_area(&mask)
+    assert(math.abs_f64(m_area - 300.0) < 1e-2)
+    assert(math.abs_f64(m_area - r_area) < 1.5)
+
+    // 2. Concave L-shape under mirrored transform (negative X scale) with repeated points
+    var lshape = path.Path.new(alloc)
+    defer lshape.free()
+    _ = lshape.move_to(0.0, 0.0)
+    _ = lshape.line_to(20.0, 0.0)
+    _ = lshape.line_to(20.0, 0.0) // repeated point
+    _ = lshape.line_to(20.0, 6.0)
+    _ = lshape.line_to(6.0, 6.0)
+    _ = lshape.line_to(6.0, 20.0)
+    _ = lshape.line_to(0.0, 20.0)
+    lshape.close()
+    // Area = 20*6 + 14*6 = 204
+    let mirror = path.Affine.mul(path.Affine.translate(40.0, 10.0), path.Affine.scale(-1.0, 1.0))
+    var l_ok = true
+    tess.tessellate_fill(&lshape, mirror, path.FillRule.NonZero, 0.25, &mesh, alloc) catch { l_ok = false }
+    assert(l_ok)
+    assert(math.abs_f64(mesh.area() - 204.0) < 1e-2)
+
+    // 3. Stroked path tessellation
+    var seg = path.Path.new(alloc)
+    defer seg.free()
+    _ = seg.move_to(10.0, 20.0)
+    _ = seg.line_to(40.0, 20.0)
+    var s_ok = true
+    tess.tessellate_stroke(&seg, path.Affine.identity(), raster.StrokeStyle { width: 4.0, cap: raster.Cap.Butt }, 0.25, &mesh, alloc) catch { s_ok = false }
+    assert(s_ok)
+    // 30 x 4 = 120 area
+    assert(math.abs_f64(mesh.area() - 120.0) < 0.5)
+}

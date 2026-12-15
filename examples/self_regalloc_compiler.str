@@ -1,0 +1,325 @@
+// examples/self_regalloc_compiler.str — Self-Hosting Milestone XXVIII:
+// Pure-Strata Stage-2 Linear-Scan Register-Allocating PE32+ Compiler!
+//   - Represents 9 SSA virtual registers across an arithmetic IR program
+//   - Computes exact live intervals [start, end] for every virtual register
+//   - Runs linear-scan register allocation over 4 physical x86_64 GPRs
+//     (rcx, rdx, r8, r9) with expired-interval recycling and ZERO stack spills
+//   - Emits register-only leaf x86_64 machine code into a 1,536-byte PE32+
+//     `.exe` and executes it live (exit 89)!
+
+use std.bin
+use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.mem
+use std.path
+use std.proc
+use std.vec
+
+let OP_CONST: i64 = 1
+let OP_ADD: i64 = 2
+let OP_MUL: i64 = 3
+
+type IrOp = {
+    op: i64,
+    dst: i64,
+    a: i64,
+    b: i64,
+    imm: i64,
+}
+
+fn rex_w(r_reg: i64, b_reg: i64) -> u8 {
+    var v: i64 = 0x48
+    if r_reg >= 8 { v |= 4 }
+    if b_reg >= 8 { v |= 1 }
+    return v as u8
+}
+
+fn modrm_rr(reg_field: i64, rm_field: i64) -> u8 {
+    return (0xc0 | ((reg_field & 7) << 3) | (rm_field & 7)) as u8
+}
+
+fn emit_mov_imm32(w: *bin.Writer, dst: i64, imm: i64) {
+    w.write_u8(rex_w(0, dst))
+    w.write_u8(0xc7)
+    w.write_u8(modrm_rr(0, dst))
+    w.write_u32_le((imm as i32) as u32)
+}
+
+fn emit_mov_rr(w: *bin.Writer, dst: i64, src: i64) {
+    if dst == src { return }
+    w.write_u8(rex_w(src, dst))
+    w.write_u8(0x89)
+    w.write_u8(modrm_rr(src, dst))
+}
+
+fn emit_add_rr(w: *bin.Writer, dst: i64, src: i64) {
+    w.write_u8(rex_w(src, dst))
+    w.write_u8(0x01)
+    w.write_u8(modrm_rr(src, dst))
+}
+
+fn emit_imul_rr(w: *bin.Writer, dst: i64, src: i64) {
+    w.write_u8(rex_w(dst, src))
+    w.write_u8(0x0f)
+    w.write_u8(0xaf)
+    w.write_u8(modrm_rr(dst, src))
+}
+
+fn compile_regalloc_program() -> (vec.Vec[u8], i64, i64, i64) {
+    // 9-instruction SSA IR:
+    //   v0 = 10
+    //   v1 = 7
+    //   v2 = v0 + v1   (17)
+    //   v3 = 3
+    //   v4 = v2 * v3   (51)  -> v2, v3 expire!
+    //   v5 = v0 + v4   (61)  -> v0, v4 expire!
+    //   v6 = 4
+    //   v7 = v1 * v6   (28)  -> v1, v6 expire!
+    //   v8 = v5 + v7   (89)  -> returned in rax!
+    var ir: [9]IrOp = [
+        IrOp { op: OP_CONST, dst: 0, a: -1, b: -1, imm: 10 },
+        IrOp { op: OP_CONST, dst: 1, a: -1, b: -1, imm: 7 },
+        IrOp { op: OP_ADD, dst: 2, a: 0, b: 1, imm: 0 },
+        IrOp { op: OP_CONST, dst: 3, a: -1, b: -1, imm: 3 },
+        IrOp { op: OP_MUL, dst: 4, a: 2, b: 3, imm: 0 },
+        IrOp { op: OP_ADD, dst: 5, a: 0, b: 4, imm: 0 },
+        IrOp { op: OP_CONST, dst: 6, a: -1, b: -1, imm: 4 },
+        IrOp { op: OP_MUL, dst: 7, a: 1, b: 6, imm: 0 },
+        IrOp { op: OP_ADD, dst: 8, a: 5, b: 7, imm: 0 },
+    ]
+
+    // 1. Live-interval analysis [start[v], end[v]]
+    var iv_start: [9]i64 = [0; 9]
+    var iv_end: [9]i64 = [0; 9]
+    loop i in 0..9 {
+        let d = ir[i].dst
+        iv_start[d] = i
+        iv_end[d] = i
+        if ir[i].a >= 0 { iv_end[ir[i].a] = i }
+        if ir[i].b >= 0 { iv_end[ir[i].b] = i }
+    }
+    iv_end[8] = 9 // live through return
+
+    // 2. Linear-scan allocation over 4 physical GPRs: rcx(1), rdx(2), r8(8), r9(9)
+    var pool: [4]i64 = [1, 2, 8, 9]
+    var reg_owner: [4]i64 = [-1, -1, -1, -1]
+    var vreg_to_preg: [9]i64 = [-1; 9]
+    var max_used_slots: i64 = 0
+    var spills: i64 = 0
+
+    loop pos in 0..9 {
+        // Expire any active intervals whose last read is at or before `pos`
+        // (since `ir[pos]` reads inputs into `rax` before writing `dst`)
+        loop s in 0..4 {
+            let owner = reg_owner[s]
+            if owner >= 0 && iv_end[owner] <= pos {
+                reg_owner[s] = -1
+            }
+        }
+        // Allocate first free physical register for `ir[pos].dst`
+        let v = ir[pos].dst
+        var chosen: i64 = -1
+        loop s in 0..4 {
+            if reg_owner[s] < 0 {
+                reg_owner[s] = v
+                vreg_to_preg[v] = pool[s]
+                chosen = s
+                if s + 1 > max_used_slots {
+                    max_used_slots = s + 1
+                }
+                break
+            }
+        }
+        if chosen < 0 {
+            spills += 1
+        }
+    }
+
+    // 3. Emit zero-spill register-only x86_64 code
+    var w = bin.Writer.new(&mem.heap, 128)
+    loop i in 0..9 {
+        let ins = ir[i]
+        let pd = vreg_to_preg[ins.dst]
+        if ins.op == OP_CONST {
+            emit_mov_imm32(&w, pd, ins.imm)
+        } else if ins.op == OP_ADD {
+            let pa = vreg_to_preg[ins.a]
+            let pb = vreg_to_preg[ins.b]
+            emit_mov_rr(&w, 0, pa)   // rax = pa
+            emit_add_rr(&w, 0, pb)   // rax += pb
+            emit_mov_rr(&w, pd, 0)   // pd = rax
+        } else {
+            let pa = vreg_to_preg[ins.a]
+            let pb = vreg_to_preg[ins.b]
+            emit_mov_rr(&w, 0, pa)   // rax = pa
+            emit_imul_rr(&w, 0, pb)  // rax *= pb
+            emit_mov_rr(&w, pd, 0)   // pd = rax
+        }
+    }
+    emit_mov_rr(&w, 0, vreg_to_preg[8])
+    w.write_u8(0xc3) // ret
+
+    return (w.buf, 0, max_used_slots, spills)
+}
+
+fn build_pe64(user_code: []u8, main_off: i64) -> vec.Vec[u8] {
+    var text = bin.Writer.new(&mem.heap, 512)
+    defer text.free()
+    text.write_u8(0x48)
+    text.write_u8(0x83)
+    text.write_u8(0xec)
+    text.write_u8(40)
+    let stub_len: i64 = 18
+    text.write_u8(0xe8)
+    text.write_u32_le((((stub_len + main_off) - 9) as i32) as u32)
+    text.write_u8(0x89)
+    text.write_u8(0xc1)
+    text.write_u8(0xff)
+    text.write_u8(0x15)
+    text.write_u32_le((0x2038 - 0x1011) as u32)
+    text.write_u8(0xcc)
+    text.write_bytes(user_code)
+
+    var w = bin.Writer.new(&mem.heap, 2048)
+    w.write_u16_le(0x5A4D)
+    var p: i64 = 2
+    loop p < 60 { w.write_u8(0) p += 1 }
+    w.write_u32_le(64)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x0022)
+
+    w.write_u16_le(0x020B)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x0000000140000000)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u16_le(3)
+    w.write_u16_le(0x8160)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+    var dd: i64 = 0
+    loop dd < 16 {
+        if dd == 1 {
+            w.write_u32_le(0x2000)
+            w.write_u32_le(40)
+        } else if dd == 12 {
+            w.write_u32_le(0x2038)
+            w.write_u32_le(16)
+        } else {
+            w.write_u32_le(0)
+            w.write_u32_le(0)
+        }
+        dd += 1
+    }
+
+    w.write_str(".text")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(text.len() as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(512)
+    w.write_u32_le(512)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x60000020)
+
+    w.write_str(".rdata")
+    w.write_u8(0)
+    w.write_u8(0)
+    w.write_u32_le(128)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(512)
+    w.write_u32_le(1024)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u32_le(0x40000040)
+
+    loop w.len() < 512 { w.write_u8(0) }
+    w.write_bytes(text.bytes())
+    loop w.len() < 1024 { w.write_u8(0) }
+
+    w.write_u32_le(0x2028)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x2060)
+    w.write_u32_le(0x2038)
+    var z: i64 = 0
+    loop z < 20 { w.write_u8(0) z += 1 }
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u64_le(0x2048)
+    w.write_u64_le(0)
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+    loop w.len() < 1024 + 0x60 { w.write_u8(0) }
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    loop w.len() < 1536 { w.write_u8(0) }
+    return w.buf
+}
+
+up fn main() -> i64 {
+    var (user_code, main_off, pregs, spills) = compile_regalloc_program()
+    defer user_code.free()
+    assert(pregs <= 4 && spills == 0)
+
+    var exe_bytes = build_pe64(user_code.slice(), main_off)
+    defer exe_bytes.free()
+
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let td = fs.temp_dir(&arena) catch { return 1 }
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+    sb.push_str("strata_m198_")
+    sb.push_i64(env.pid() as i64)
+    sb.push_str(".exe")
+    let out_exe = path.join(td, sb.as_str(), &arena)
+    defer fs.delete_file(out_exe)
+
+    let _ = fs.write_file(out_exe, exe_bytes.ptr[0..exe_bytes.len]) catch { return 2 }
+    let exit_code = proc.run(out_exe) catch { return 3 }
+    assert(exit_code == 89)
+
+    io.print("Stage-2 RegAlloc Compiler: vregs=9, pregs=")
+    io.print_i64(pregs)
+    io.print(", spills=")
+    io.print_i64(spills)
+    io.print(", exit=")
+    io.println_i64(exit_code)
+    return 0
+}

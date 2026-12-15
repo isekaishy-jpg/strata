@@ -1,0 +1,158 @@
+//! Windows TrueType outline extractor for `kit.text.slug` via `GetGlyphOutlineW(GGO_NATIVE)`.
+//!
+//! Extracts exact TrueType quadratic Bezier contours (`TT_PRIM_LINE`, `TT_PRIM_QSPLINE` with
+//! implied on-curve midpoints, and `TT_PRIM_CSPLINE`) directly into `slug.GlyphOutline` in
+//! normalized top-down em coordinates (`+Y` down, matching `kit.ui` and `kit.vector`).
+use kit.text.font
+use kit.text.slug
+use std.mem
+use std.vec
+use std.windows.Win32.Graphics.Gdi as gdi
+
+let GGO_NATIVE_FLAG: u32 = 2
+let TT_PRIM_LINE_KIND: u16 = 1
+let TT_PRIM_QSPLINE_KIND: u16 = 2
+let TT_PRIM_CSPLINE_KIND: u16 = 3
+
+fn read_u16_le(buf: *u8, off: i64) -> u16 {
+    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8)
+}
+
+fn read_i16_le(buf: *u8, off: i64) -> i16 {
+    return read_u16_le(buf, off) as i16
+}
+
+fn read_u32_le(buf: *u8, off: i64) -> u32 {
+    return (buf[off] as u32) |
+           ((buf[off + 1] as u32) << 8) |
+           ((buf[off + 2] as u32) << 16) |
+           ((buf[off + 3] as u32) << 24)
+}
+
+/// Decodes a Win32 FIXED (16.16 signed fixed-point: fract u16, value i16) into f64.
+fn read_fixed(buf: *u8, off: i64) -> f64 {
+    let frac = read_u16_le(buf, off) as f64 / 65536.0
+    let val = read_i16_le(buf, off + 2) as f64
+    return val + frac
+}
+
+/// Extracts exact quadratic Bezier curves for `glyph_index` from `face` into `out` in
+/// normalized top-down em coordinates (`x / em`, `-y / em`, baseline at `y = 0`).
+up fn extract_glyph(
+    dc: ?*u8,
+    face: *font.Face,
+    glyph_index: i32,
+    glyph_id: u64,
+    out: *slug.GlyphOutline,
+    alloc: mem.Allocator,
+) -> bool {
+    out.clear()
+    out.glyph_id = glyph_id
+    let h = face.handle
+    if dc == null || h == null || glyph_index < 0 || face.em <= 0.0 { return false }
+
+    let old = gdi.SelectObject(dc, h)
+    if old == null { return false }
+    defer gdi.SelectObject(dc, old)
+
+    var mat = gdi.MAT2 {}
+    mat.eM11.value = 1
+    mat.eM22.value = 1
+    var gm = gdi.GLYPHMETRICS {}
+    let flags = gdi.GGO_NATIVE | gdi.GGO_GLYPH_INDEX
+    let n = gdi.GetGlyphOutlineW(dc, glyph_index as u32, flags, &gm, 0, null, &mat)
+    if n == 0xFFFFFFFF { return false }
+
+    let inv_em = 1.0 / face.em
+    out.advance_x = (gm.gmCellIncX as f64 * inv_em) as f32
+    if n == 0 { return true } // whitespace glyph (advance only, no contours)
+
+    var raw = vec.Vec.new[u8](alloc)
+    defer raw.free()
+    raw.reserve(n as i64)
+    loop _ in 0..(n as i64) { raw.push(0 as u8) }
+    if gdi.GetGlyphOutlineW(dc, glyph_index as u32, flags, &gm, n, raw.ptr, &mat) != n {
+        return false
+    }
+
+    let total = n as i64
+    var poly_off: i64 = 0
+    loop poly_off + 16 <= total {
+        // TTPOLYGONHEADER: cb (u32, 0), dwType (u32, 4), pfxStart (POINTFX, 8..16)
+        let cb = read_u32_le(raw.ptr, poly_off) as i64
+        if cb < 16 || poly_off + cb > total { break }
+        let start_x = (read_fixed(raw.ptr, poly_off + 8) * inv_em) as f32
+        let start_y = (-read_fixed(raw.ptr, poly_off + 12) * inv_em) as f32
+        var cur_x = start_x
+        var cur_y = start_y
+
+        var off = poly_off + 16
+        let poly_end = poly_off + cb
+        loop off + 4 <= poly_end {
+            // TTPOLYCURVE: wType (u16, 0), cpfx (u16, 2), apfx[cpfx] (8 bytes each)
+            let wtype = read_u16_le(raw.ptr, off)
+            let cpfx = read_u16_le(raw.ptr, off + 2) as i64
+            let pts_off = off + 4
+            let next_off = pts_off + cpfx * 8
+            if next_off > poly_end { break }
+
+            if wtype == TT_PRIM_LINE_KIND {
+                loop k in 0..cpfx {
+                    let px = (read_fixed(raw.ptr, pts_off + k * 8) * inv_em) as f32
+                    let py = (-read_fixed(raw.ptr, pts_off + k * 8 + 4) * inv_em) as f32
+                    out.add_line(cur_x, cur_y, px, py)
+                    cur_x = px; cur_y = py
+                }
+            } else if wtype == TT_PRIM_QSPLINE_KIND && cpfx >= 2 {
+                // TrueType B-spline: apfx[0..cpfx-2] are off-curve control points with implied
+                // midpoints between consecutive off-curve points; apfx[cpfx-1] is the final on-curve point.
+                loop k in 0..(cpfx - 1) {
+                    let cx = (read_fixed(raw.ptr, pts_off + k * 8) * inv_em) as f32
+                    let cy = (-read_fixed(raw.ptr, pts_off + k * 8 + 4) * inv_em) as f32
+                    let nx = (read_fixed(raw.ptr, pts_off + (k + 1) * 8) * inv_em) as f32
+                    let ny = (-read_fixed(raw.ptr, pts_off + (k + 1) * 8 + 4) * inv_em) as f32
+                    var end_x = nx
+                    var end_y = ny
+                    if k < cpfx - 2 {
+                        end_x = (cx + nx) * 0.5
+                        end_y = (cy + ny) * 0.5
+                    }
+                    out.add_quad(cur_x, cur_y, cx, cy, end_x, end_y)
+                    cur_x = end_x; cur_y = end_y
+                }
+            } else if wtype == TT_PRIM_CSPLINE_KIND && cpfx >= 3 {
+                var k: i64 = 0
+                loop k + 2 < cpfx {
+                    let c1x = (read_fixed(raw.ptr, pts_off + k * 8) * inv_em) as f32
+                    let c1y = (-read_fixed(raw.ptr, pts_off + k * 8 + 4) * inv_em) as f32
+                    let c2x = (read_fixed(raw.ptr, pts_off + (k + 1) * 8) * inv_em) as f32
+                    let c2y = (-read_fixed(raw.ptr, pts_off + (k + 1) * 8 + 4) * inv_em) as f32
+                    let ex = (read_fixed(raw.ptr, pts_off + (k + 2) * 8) * inv_em) as f32
+                    let ey = (-read_fixed(raw.ptr, pts_off + (k + 2) * 8 + 4) * inv_em) as f32
+                    out.add_cubic(cur_x, cur_y, c1x, c1y, c2x, c2y, ex, ey)
+                    cur_x = ex; cur_y = ey
+                    k += 3
+                }
+            }
+            off = next_off
+        }
+
+        // Explicitly close contour back to pfxStart
+        out.add_line(cur_x, cur_y, start_x, start_y)
+        poly_off += cb
+    }
+    return true
+}
+
+/// Convenience helper: resolves `cp` via `face.glyph_index` and extracts its TrueType outline.
+up fn extract_scalar(
+    dc: ?*u8,
+    face: *font.Face,
+    cp: u32,
+    out: *slug.GlyphOutline,
+    alloc: mem.Allocator,
+) -> bool {
+    let gi = face.glyph_index(dc, cp)
+    if gi == null || gi <= 0 { return false }
+    return extract_glyph(dc, face, gi, cp as u64, out, alloc)
+}

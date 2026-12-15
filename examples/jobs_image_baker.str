@@ -1,0 +1,463 @@
+//! A procedural image baker on kit.jobs: a request pipeline that runs all three classes at once.
+//!
+//! The owner (this `main`, a frame loop) issues a series of image requests. Each request:
+//!
+//! - **Low**: an *input provider* fills the request's parameter table (a bounded input). One
+//!   provider is deliberately slow, one fails.
+//! - **Mid**: 32 tile tasks wait on the input (`after`, AllSuccess), read the now-immutable table
+//!   shared by all of them, and write disjoint regions of the request's image. A *combine* task
+//!   waits on the tile group and checksums the image.
+//! - **Owner**: the combine result is delivered only if its request is still the newest one (an
+//!   owner-owned revision cell); otherwise it is suppressed as stale. A delivered image is copied
+//!   to the "shown" buffer.
+//! - **High** (Urgent): small, independent probes are submitted every frame, throughout; their
+//!   latency is measured.
+//!
+//! The script walks through the following, then compares the shown image byte for byte with a
+//! serial bake:
+//! 1. request rotation
+//! 2. a slow request that completes after a newer one (late stale completion)
+//! 3. a failing input (failed prerequisite: its tiles never run)
+//! 4. an explicit cancellation of a superseded request
+//! 5. backpressure from a small Mid quota (the frame loop retries next frame, never blocks)
+//! 6. a clean `shutdown(CancelPending)` while a request is still in flight
+//!
+//!     strata run examples/jobs_image_baker.str
+//!
+//! Writes `examples/out/jobs/baker_final.ppm` (on Low). Exit code 0 when every check holds.
+use kit.jobs.runtime as rtm
+use std.atomic
+use std.fmt
+use std.fs
+use std.hash
+use std.mem
+use std.time
+
+let W: i64 = 512
+let H: i64 = 256
+let TILE: i64 = 64
+let TX: i64 = 8
+let TILES: i64 = 32
+let MAX_REQ: i64 = 8
+
+// ---------------------------------------------------------------------------
+// The picture: fractal value noise shaded as terrain, from a per-request parameter table
+// ---------------------------------------------------------------------------
+
+type Params = { seed: i64 = 0, palette: u64 = 0, scale: f64 = 0.0, levels: [5]f64 = [0.0; 5] }
+
+fn hash01(x: i64, y: i64, seed: i64) -> f64 {
+    var h = (x * 374761393 + y * 668265263 + seed * 2147483647) as u64
+    h = (h ^ (h >> 13)) *% 1274126177
+    h = h ^ (h >> 16)
+    return ((h & 16777215) as f64) / 16777216.0
+}
+
+fn smooth(t: f64) -> f64 { return t * t * (3.0 - 2.0 * t) }
+
+fn vnoise(x: f64, y: f64, seed: i64) -> f64 {
+    let xi = x as i64
+    let yi = y as i64
+    let fx = smooth(x - (xi as f64))
+    let fy = smooth(y - (yi as f64))
+    let a = hash01(xi, yi, seed)
+    let b = hash01(xi + 1, yi, seed)
+    let c = hash01(xi, yi + 1, seed)
+    let d = hash01(xi + 1, yi + 1, seed)
+    let top = a + (b - a) * fx
+    return top + ((c + (d - c) * fx) - top) * fy
+}
+
+fn height(px: i64, py: i64, p: *Params) -> f64 {
+    var x = (px as f64) / p.scale
+    var y = (py as f64) / p.scale
+    var amp = 0.5
+    var sum = 0.0
+    loop o in 0..6 {
+        sum += amp * vnoise(x, y, p.seed + o)
+        x *= 2.03
+        y *= 2.03
+        amp *= 0.5
+    }
+    return sum
+}
+
+fn shade(px: i64, py: i64, p: *Params, out: *u8) {
+    let h = height(px, py, p)
+    var r = 0.95
+    var g = 0.95
+    var b = 0.97
+    if h < p.levels[0] {
+        r = 0.10; g = 0.25; b = 0.55 + h * 0.6
+    } else if h < p.levels[1] {
+        r = 0.80; g = 0.75; b = 0.50
+    } else if h < p.levels[2] {
+        r = 0.20; g = 0.45 + (h - p.levels[1]); b = 0.15
+    } else if h < p.levels[3] {
+        r = 0.45; g = 0.40; b = 0.35
+    }
+    if p.palette % 2 == 1 { // autumn
+        let t = r
+        r = g * 0.9 + 0.1
+        g = t * 0.8
+    }
+    out[0] = (r * 255.0) as u8
+    out[1] = (g * 255.0) as u8
+    out[2] = (b * 255.0) as u8
+}
+
+// The "bounded input": what the provider computes for request `id`
+fn make_params(id: i64, p: *Params) {
+    p.seed = 1000 + id * 17
+    p.palette = id as u64
+    p.scale = 90.0 + ((id * 23) % 60) as f64
+    p.levels = [0.42, 0.47, 0.62, 0.72, 1.0]
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+type Request = {
+    id: i64,
+    slow_ms: i64 = 0,             // a slow provider
+    fail: bool = false,           // a failing provider
+    params: *Params,              // written once by the provider, then read-only
+    image: *u8,
+    input: rtm.Task = rtm.Task {},
+    group: rtm.Group = rtm.Group {},
+    combine: rtm.Task = rtm.Task {},
+    next_tile: i64 = 0,           // tiles still to submit (backpressure resumes here)
+    combine_submitted: bool = false,
+    crc: u32 = 0,
+    delivered: bool = false,
+}
+
+type Baker = {
+    rt: *rtm.Runtime,
+    newest: u64 = 0,              // owner-owned revision cell: the id of the newest request
+    shown: *u8,                   // the published image (owner only)
+    shown_id: i64 = 0,
+    shown_crc: u32 = 0,
+    failed_requests: i64 = 0,     // newest-at-delivery requests whose input failed
+    cancelled_requests: i64 = 0,
+    overtaken: i64 = 0,           // requests that succeeded after a newer one was issued
+    full_retries: i64 = 0,        // admissions refused Full, retried on a later frame
+    live_buffers: i64 = 0,        // allocations of requests not yet retired
+    encode_done: bool = false,
+    encode_ok: bool = false,
+    probe_lat_max_us: i64 = 0,
+    probe_lat_sum_us: i64 = 0,
+    probes_in: i64 = 0,
+    reqs: [8]?*Request = [null; 8],
+}
+
+type TileJob = { req: *Request, tile: i64 }
+
+// Direct evidence that the classes run at the same time: Low providers running right now, and
+// Mid tiles that started while one was
+var LOW_RUNNING: i64 = 0
+var MID_DURING_LOW: i64 = 0
+
+fn provide(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let r = ctx as *Request
+    _ = atomic.fetch_add[i64](&LOW_RUNNING, 1, atomic.Order.AcqRel)
+    if r.slow_ms > 0 { time.sleep_ms(r.slow_ms as u32) } // a slow input (disk, network...)
+    var code: i64 = 0
+    if r.fail { code = 5 } else { make_params(r.id, r.params) } // a failing input cannot be produced
+    _ = atomic.fetch_add[i64](&LOW_RUNNING, -1, atomic.Order.AcqRel)
+    return code
+}
+
+fn tile_free(ctx: *u8) { mem.free_array[TileJob](&mem.heap, ctx as *TileJob, 1) }
+
+fn bake_tile(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let j = ctx as *TileJob
+    let r = j.req
+    if atomic.load[i64](&LOW_RUNNING, atomic.Order.Acquire) > 0 { _ = atomic.fetch_add[i64](&MID_DURING_LOW, 1, atomic.Order.AcqRel) }
+    let x0 = (j.tile % TX) * TILE
+    let y0 = (j.tile / TX) * TILE
+    loop row in 0..TILE {
+        if x.cancelled() { return rtm.CANCELLED }
+        loop col in 0..TILE { shade(x0 + col, y0 + row, r.params, &r.image[((y0 + row) * W + x0 + col) * 3]) }
+    }
+    return 0
+}
+
+fn combine(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let r = ctx as *Request
+    r.crc = hash.crc32_raw(r.image, W * H * 3)
+    x.set_value(r.id as u64)
+    return 0
+}
+
+fn find(b: *Baker, id: i64) -> ?*Request {
+    loop k in 0..MAX_REQ {
+        let r = b.reqs[k]
+        if r != null && r.id == id { return r }
+    }
+    return null
+}
+
+// Owner: only the newest request's result gets here (older ones are suppressed as stale)
+fn on_combined(ctx: *u8, d: *rtm.Delivery) {
+    let b = ctx as *Baker
+    let r = find(b, b.newest as i64)
+    if r == null { return }
+    r.delivered = true
+    if d.status == rtm.Status.Succeeded {
+        mem.copy_bytes(b.shown, r.image, W * H * 3)
+        b.shown_id = r.id
+        b.shown_crc = r.crc
+    } else if d.status == rtm.Status.PrereqFailed {
+        b.failed_requests += 1 // the image stays as it was: the previous one remains shown
+    }
+}
+
+type Probe = { t_submit: i64, x: i64, y: i64 }
+
+fn probe_free(ctx: *u8) { mem.free_array[Probe](&mem.heap, ctx as *Probe, 1) }
+
+fn probe(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let p = ctx as *Probe
+    var params = Params {}
+    make_params(1, &params)
+    let h = height(p.x, p.y, &params)
+    x.set_value(p.t_submit as u64)
+    return if h >= 0.0 { 0 as i64 } else { 1 as i64 }
+}
+
+fn on_probe(ctx: *u8, d: *rtm.Delivery) {
+    let b = ctx as *Baker
+    if d.status != rtm.Status.Succeeded { return } // cancelled at shutdown: no timing
+    let lat = (time.now_ns() - (d.value as i64)) / 1000
+    b.probes_in += 1
+    b.probe_lat_sum_us += lat
+    if lat > b.probe_lat_max_us { b.probe_lat_max_us = lat }
+}
+
+type Encode = { pixels: *u8, path: str }
+
+fn encode_free(ctx: *u8) { mem.free_array[Encode](&mem.heap, ctx as *Encode, 1) }
+
+fn encode(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let e = ctx as *Encode
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    sb.push_str("P6\n")
+    sb.push_i64(W)
+    sb.push_str(" ")
+    sb.push_i64(H)
+    sb.push_str("\n255\n")
+    let header = sb.as_str()
+    let n = header.len + W * H * 3
+    let buf = mem.alloc_array[u8](&mem.heap, n)
+    mem.copy_bytes(buf, header.ptr, header.len)
+    mem.copy_bytes(&buf[header.len], e.pixels, W * H * 3)
+    sb.free()
+    var failed = false
+    _ = fs.write_file(e.path, buf[0..n]) catch { failed = true; 0 }
+    mem.free_array[u8](&mem.heap, buf, n)
+    return if failed { 1 as i64 } else { 0 as i64 }
+}
+
+fn on_encoded(ctx: *u8, d: *rtm.Delivery) {
+    let b = ctx as *Baker
+    b.encode_done = true
+    b.encode_ok = d.status == rtm.Status.Succeeded
+}
+
+// Starts a request: its provider (Low) right away; its tiles are fed by `feed`, frame by frame
+fn issue(b: *Baker, id: i64, slow_ms: i64, fail: bool) {
+    let r = mem.alloc_array[Request](&mem.heap, 1)
+    r.* = Request {
+        id: id, slow_ms: slow_ms, fail: fail,
+        params: mem.alloc_array[Params](&mem.heap, 1),
+        image: mem.alloc_array[u8](&mem.heap, W * H * 3),
+    }
+    r.params.* = Params {}
+    b.live_buffers += 3
+    r.input = b.rt.try_spawn(rtm.Class.Low, rtm.Desc { run: provide, ctx: r as *u8 }) catch { panic("provider refused") }
+    r.group = b.rt.group_open() catch { panic("no group") }
+    b.newest = id as u64
+    loop k in 0..MAX_REQ {
+        if b.reqs[k] == null { b.reqs[k] = r; return }
+    }
+    panic("too many requests in flight")
+}
+
+// Submits as many of a request's tiles as admission allows this frame, then its combine
+fn feed(b: *Baker, r: *Request) {
+    let dep = [rtm.Dep.OnTask(r.input)]
+    loop r.next_tile < TILES {
+        let j = mem.alloc_array[TileJob](&mem.heap, 1)
+        j.* = TileJob { req: r, tile: r.next_tile }
+        let t = b.rt.after(rtm.Class.Mid, rtm.Desc { run: bake_tile, ctx: j as *u8, cleanup: tile_free, group: r.group }, dep[0..1], rtm.Policy.AllSuccess) catch |why| {
+            tile_free(j as *u8) // refused: the context is still ours
+            if why == rtm.Reject.Full { b.full_retries += 1; return } // try again next frame
+            if why == rtm.Reject.InvalidGroup { r.next_tile = TILES; break } // cancelled meanwhile
+            panic("tile refused")
+        }
+        _ = b.rt.release(t)
+        r.next_tile += 1
+    }
+    if !r.combine_submitted {
+        _ = b.rt.group_seal(r.group)
+        let dg = [rtm.Dep.OnGroup(r.group)]
+        r.combine = b.rt.after(rtm.Class.Mid, rtm.Desc {
+            run: combine, ctx: r as *u8, deliver: on_combined, deliver_ctx: b as *u8,
+            rev_cell: &b.newest, revision: r.id as u64,
+        }, dg[0..1], rtm.Policy.AllSuccess) catch |why| {
+            if why == rtm.Reject.Full { b.full_retries += 1; return }
+            panic("combine refused")
+        }
+        r.combine_submitted = true
+    }
+}
+
+fn status_of(rt: *rtm.Runtime, t: rtm.Task) -> rtm.Status {
+    let s = rt.status(t) catch { return rtm.Status.Pending }
+    return s
+}
+
+// A request is retired once nothing can touch it any more: its combine has published (so every
+// tile and the provider have too) and, if it is the newest, its delivery has run. `force` is for
+// after shutdown, when everything admitted has settled.
+fn retire(b: *Baker, slot: i64, force: bool) {
+    let r = b.reqs[slot]
+    if r == null { return }
+    if !r.combine_submitted && !force { return }
+    if r.combine_submitted {
+        let s = status_of(b.rt, r.combine)
+        if s == rtm.Status.Pending { return }
+        if (r.id as u64) == b.newest && !r.delivered && !force { return }
+        if s == rtm.Status.PrereqFailed && !r.fail { b.cancelled_requests += 1 }
+        if (r.id as u64) != b.newest && s == rtm.Status.Succeeded { b.overtaken += 1 }
+        _ = b.rt.release(r.combine)
+    }
+    _ = b.rt.release(r.input)
+    _ = b.rt.group_release(r.group)
+    mem.free_array[Params](&mem.heap, r.params, 1)
+    mem.free_array[u8](&mem.heap, r.image, W * H * 3)
+    mem.free_array[Request](&mem.heap, r, 1)
+    b.live_buffers -= 3
+    b.reqs[slot] = null
+}
+
+// One frame of owner work: a bounded pump, feed requests, one probe, retire what is finished.
+// Never waits for Mid or Low work to finish.
+fn frame(b: *Baker, frame_no: i64) {
+    _ = b.rt.wait_owner_work(2)
+    _ = b.rt.pump(16, 1000000) catch { panic("pump") }
+    // the newest request first; an older one only once its input has published, so superseded
+    // work never holds Mid records while it waits
+    let nr = find(b, b.newest as i64)
+    if nr != null && (nr.next_tile < TILES || !nr.combine_submitted) { feed(b, nr) }
+    loop k in 0..MAX_REQ {
+        let r = b.reqs[k]
+        if r != null && (r.id as u64) != b.newest && (r.next_tile < TILES || !r.combine_submitted) {
+            if status_of(b.rt, r.input) != rtm.Status.Pending { feed(b, r) }
+        }
+    }
+    let p = mem.alloc_array[Probe](&mem.heap, 1)
+    p.* = Probe { t_submit: time.now_ns(), x: (frame_no * 37) % W, y: (frame_no * 11) % H }
+    let t = b.rt.try_spawn(rtm.Class.High, rtm.Desc { run: probe, ctx: p as *u8, cleanup: probe_free, urgency: rtm.Urgency.Urgent, deliver: on_probe, deliver_ctx: b as *u8 }) catch {
+        probe_free(p as *u8)
+        return
+    }
+    _ = b.rt.release(t)
+    loop k in 0..MAX_REQ { retire(b, k, false) }
+}
+
+fn others_live(b: *Baker, keep: i64) -> bool {
+    loop k in 0..MAX_REQ {
+        let r = b.reqs[k]
+        if r != null && r.id != keep { return true }
+    }
+    return false
+}
+
+up fn main() -> i64 {
+    fs.mkdir_all("examples/out/jobs") catch {}
+    let rt = rtm.Runtime.create(&mem.heap, rtm.Config {
+        budget: 5,
+        high: rtm.ClassConfig { workers: 1 },
+        mid: rtm.ClassConfig { workers: 2, max_tasks: 40 },   // a small quota on purpose: backpressure
+        low: rtm.ClassConfig { workers: 2 },                   // two providers can be in flight
+        max_owner_backlog: 256,
+    }) catch {
+        fmt.println("could not start the runtime")
+        return 1
+    }
+    let e = rt.effective()
+    fmt.println("workers: high {} mid {} low {}", e.workers[0], e.workers[1], e.workers[2])
+    var b = Baker { rt: rt, shown: mem.alloc_array[u8](&mem.heap, W * H * 3) }
+    let t0 = time.now_ns()
+    var f: i64 = 0
+    issue(&b, 1, 0, false)
+    loop b.shown_id < 1 { frame(&b, f); f += 1 }
+    fmt.println("request 1 shown at frame {} ({} ms)", f, (time.now_ns() - t0) / 1000000)
+    issue(&b, 2, 60, false)                 // slow provider...
+    frame(&b, f); f += 1
+    issue(&b, 3, 0, false)                  // ...overtaken by a newer request: 2 completes late, stale
+    loop b.shown_id < 3 { frame(&b, f); f += 1 }
+    fmt.println("request 3 shown at frame {}", f)
+    issue(&b, 4, 0, true)                   // the provider fails: tiles never run, 3 stays shown
+    loop b.failed_requests < 1 { frame(&b, f); f += 1 }
+    fmt.println("request 4 failed at frame {}; still showing request {}", f, b.shown_id)
+    issue(&b, 5, 20, false)
+    frame(&b, f); f += 1
+    let five = find(&b, 5)
+    if five != null { _ = rt.group_cancel(five.group); _ = rt.cancel(five.input) } // superseded: cancel it
+    issue(&b, 6, 0, false)
+    loop b.shown_id < 6 { frame(&b, f); f += 1 }
+    fmt.println("request 6 shown at frame {} ({} ms)", f, (time.now_ns() - t0) / 1000000)
+    // let the slow, overtaken and cancelled requests settle and retire
+    let settle_by = time.now_ns() + 5000 * 1000000
+    loop others_live(&b, 6) && time.now_ns() < settle_by { frame(&b, f); f += 1 }
+
+    // write the shown image in the background
+    let enc = mem.alloc_array[Encode](&mem.heap, 1)
+    enc.* = Encode { pixels: b.shown, path: "examples/out/jobs/baker_final.ppm" }
+    let et = rt.try_spawn(rtm.Class.Low, rtm.Desc { run: encode, ctx: enc as *u8, cleanup: encode_free, urgency: rtm.Urgency.Background, deliver: on_encoded, deliver_ctx: (&b) as *u8 }) catch { panic("encode refused") }
+    _ = rt.release(et)
+    loop !b.encode_done { frame(&b, f); f += 1 }
+
+    // a clean exit during load: request 7 is in flight when shutdown starts
+    issue(&b, 7, 0, false)
+    frame(&b, f); f += 1
+    let rep = rt.shutdown(5000, rtm.ShutdownMode.CancelPending) catch { panic("shutdown refused") }
+    loop k in 0..MAX_REQ { retire(&b, k, true) }
+
+    // byte comparison of the shown image (request 6) with a serial bake
+    let ref = mem.alloc_array[u8](&mem.heap, W * H * 3)
+    var params = Params {}
+    make_params(6, &params)
+    let ts = time.now_ns()
+    loop y in 0..H { loop x in 0..W { shade(x, y, &params, &ref[(y * W + x) * 3]) } }
+    let t_serial = time.now_ns() - ts
+    var same = true
+    loop i in 0..(W * H * 3) { if ref[i] != b.shown[i] { same = false } }
+
+    let mid_during_low = atomic.load[i64](&MID_DURING_LOW, atomic.Order.Acquire)
+    let overlap_low_mid = mid_during_low > 0
+    let cm = rt.class_metrics()
+    let counts = rt.counts()
+    fmt.println("frames {} | probes {} avg {} us max {} us", f, b.probes_in, b.probe_lat_sum_us / (if b.probes_in > 0 { b.probes_in } else { 1 as i64 }), b.probe_lat_max_us)
+    fmt.println("stale suppressed {} | overtaken {} | failed {} | cancelled {} | full retries {}", counts.stale_suppressed, b.overtaken, b.failed_requests, b.cancelled_requests, b.full_retries)
+    loop c in 0..3 {
+        fmt.println("class {}: completed {} failed {} cancelled {} prereq_failed {} | max queue wait {} us", c, cm[c].completed, cm[c].failed, cm[c].cancelled, cm[c].prereq_failed, cm[c].queue_wait_ns_max / 1000)
+    }
+    fmt.println("mid tiles started while a low provider was running: {}", mid_during_low)
+    fmt.println("shutdown under load: complete {}, unresolved {}", rep.complete, rep.unresolved_count)
+    fmt.println("shown request {} crc {:x} | serial bake {} ms | identical: {} | file written: {}", b.shown_id, b.shown_crc, t_serial / 1000000, same, b.encode_ok)
+    fmt.println("request buffers still live: {}", b.live_buffers)
+
+    mem.free_array[u8](&mem.heap, ref, W * H * 3)
+    let destroyed = rt.destroy()
+    mem.free_array[u8](&mem.heap, b.shown, W * H * 3)
+    let all_good = same && b.shown_id == 6 && destroyed && rep.complete && b.live_buffers == 0 && b.encode_ok &&
+        counts.stale_suppressed > 0 && b.overtaken >= 1 && b.failed_requests == 1 && b.cancelled_requests >= 1 && b.full_retries > 0 && overlap_low_mid
+    if !all_good { fmt.println("a check failed"); return 2 }
+    fmt.println("all checks hold")
+    return 0
+}

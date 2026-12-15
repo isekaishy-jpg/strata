@@ -1,0 +1,653 @@
+//! Audio effects and mixing bus for `kit.synth` (Phase 2D).
+//!
+//! Includes:
+//! - 3-band stereo EQ (low shelf, mid bell, high shelf)
+//! - Stereo / ping-pong delay with LP damping and fractional tap
+//! - Stereo Chorus, Flanger, and 4-stage Phaser
+//! - Stereo M/S Widener (mono-compatible)
+//! - Warm Saturation / Tape Drive
+//! - 4-line modulated/damped FDN Plate/Room Reverb
+//! - Compressor with optional sidechain ducking input
+//! - Zero-latency soft-knee Safety Limiter
+//! - `FxRack`: reusable zero-alloc-during-render stereo effects chain
+//!
+//! All heap buffers (delay/reverb lines) are allocated once in `init()` and freed in `free()`.
+
+use std.math as m
+use std.mem
+use core
+
+// -----------------------------------------------------------------------------
+// Biquad filter (for 3-band stereo EQ)
+
+up type Biquad = {
+    b0: f64 = 1.0,
+    b1: f64 = 0.0,
+    b2: f64 = 0.0,
+    a1: f64 = 0.0,
+    a2: f64 = 0.0,
+    z1: f64 = 0.0,
+    z2: f64 = 0.0,
+}
+
+up fn Biquad.reset(self: *Biquad) {
+    self.z1 = 0.0
+    self.z2 = 0.0
+}
+
+up fn Biquad.set_low_shelf(self: *Biquad, freq_hz: f64, gain_db: f64, sr: f64) {
+    let a = m.pow_f64(10.0, gain_db / 40.0)
+    let w0 = core.TAU * core.clamp(freq_hz, 20.0, sr * 0.45) / sr
+    let cw = m.cos(w0)
+    let sw = m.sin(w0)
+    let alpha = sw * 0.5 * m.sqrt(2.0)
+    let sqa = 2.0 * m.sqrt(a) * alpha
+    let a0 = (a + 1.0) + (a - 1.0) * cw + sqa
+    self.b0 = (a * ((a + 1.0) - (a - 1.0) * cw + sqa)) / a0
+    self.b1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cw)) / a0
+    self.b2 = (a * ((a + 1.0) - (a - 1.0) * cw - sqa)) / a0
+    self.a1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cw)) / a0
+    self.a2 = ((a + 1.0) + (a - 1.0) * cw - sqa) / a0
+}
+
+up fn Biquad.set_high_shelf(self: *Biquad, freq_hz: f64, gain_db: f64, sr: f64) {
+    let a = m.pow_f64(10.0, gain_db / 40.0)
+    let w0 = core.TAU * core.clamp(freq_hz, 20.0, sr * 0.45) / sr
+    let cw = m.cos(w0)
+    let sw = m.sin(w0)
+    let alpha = sw * 0.5 * m.sqrt(2.0)
+    let sqa = 2.0 * m.sqrt(a) * alpha
+    let a0 = (a + 1.0) - (a - 1.0) * cw + sqa
+    self.b0 = (a * ((a + 1.0) + (a - 1.0) * cw + sqa)) / a0
+    self.b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cw)) / a0
+    self.b2 = (a * ((a + 1.0) + (a - 1.0) * cw - sqa)) / a0
+    self.a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cw)) / a0
+    self.a2 = ((a + 1.0) - (a - 1.0) * cw - sqa) / a0
+}
+
+up fn Biquad.set_peak(self: *Biquad, freq_hz: f64, q: f64, gain_db: f64, sr: f64) {
+    let a = m.pow_f64(10.0, gain_db / 40.0)
+    let w0 = core.TAU * core.clamp(freq_hz, 20.0, sr * 0.45) / sr
+    let cw = m.cos(w0)
+    let alpha = m.sin(w0) / (2.0 * core.clamp(q, 0.2, 12.0))
+    let a0 = 1.0 + alpha / a
+    self.b0 = (1.0 + alpha * a) / a0
+    self.b1 = (-2.0 * cw) / a0
+    self.b2 = (1.0 - alpha * a) / a0
+    self.a1 = (-2.0 * cw) / a0
+    self.a2 = (1.0 - alpha / a) / a0
+}
+
+up fn Biquad.process(self: *Biquad, x: f64) -> f64 {
+    let y = self.b0 * x + self.z1
+    self.z1 = core.sanitize(self.b1 * x - self.a1 * y + self.z2)
+    self.z2 = core.sanitize(self.b2 * x - self.a2 * y)
+    return y
+}
+
+/// Stereo 3-band EQ.
+up type StereoEq = {
+    low_l: Biquad = Biquad {},
+    low_r: Biquad = Biquad {},
+    mid_l: Biquad = Biquad {},
+    mid_r: Biquad = Biquad {},
+    hi_l: Biquad = Biquad {},
+    hi_r: Biquad = Biquad {},
+    enabled: bool = false,
+}
+
+up fn StereoEq.configure(self: *StereoEq, sr: f64, low_hz: f64, low_db: f64, mid_hz: f64, mid_q: f64, mid_db: f64, hi_hz: f64, hi_db: f64) {
+    self.low_l.set_low_shelf(low_hz, low_db, sr)
+    self.low_r.set_low_shelf(low_hz, low_db, sr)
+    self.mid_l.set_peak(mid_hz, mid_q, mid_db, sr)
+    self.mid_r.set_peak(mid_hz, mid_q, mid_db, sr)
+    self.hi_l.set_high_shelf(hi_hz, hi_db, sr)
+    self.hi_r.set_high_shelf(hi_hz, hi_db, sr)
+    self.enabled = (m.abs_f64(low_db) > 0.01) || (m.abs_f64(mid_db) > 0.01) || (m.abs_f64(hi_db) > 0.01)
+}
+
+up fn StereoEq.process(self: *StereoEq, s: core.Stereo) -> core.Stereo {
+    if !self.enabled { return s }
+    let l = self.hi_l.process(self.mid_l.process(self.low_l.process(s.l)))
+    let r = self.hi_r.process(self.mid_r.process(self.low_r.process(s.r)))
+    return core.Stereo { l: l, r: r }
+}
+
+// -----------------------------------------------------------------------------
+// Stereo / Ping-Pong Delay
+
+up type StereoDelay = {
+    buf_l: ?*f32 = null,
+    buf_r: ?*f32 = null,
+    cap: i64 = 0,
+    wr: i64 = 0,
+    sr: f64 = 48000.0,
+    time_l_s: f64 = 0.3125,
+    time_r_s: f64 = 0.46875,
+    feedback: f64 = 0.35,
+    damp: f64 = 0.35,
+    mix: f64 = 0.0,
+    wet_only: bool = false,
+    ping_pong: bool = true,
+    lp_l: f64 = 0.0,
+    lp_r: f64 = 0.0,
+    alloc: mem.Allocator,
+}
+
+up fn StereoDelay.init(alloc: mem.Allocator, sr: i64, max_seconds: f64) -> StereoDelay {
+    var cap = ((sr as f64) * max_seconds) as i64
+    if cap < 4096 { cap = 4096 }
+    let bl = mem.alloc_array[f32](alloc, cap)
+    let br = mem.alloc_array[f32](alloc, cap)
+    loop i in 0..cap { bl[i] = 0.0; br[i] = 0.0 }
+    return StereoDelay {
+        buf_l: bl, buf_r: br, cap: cap, wr: 0, sr: sr as f64, alloc: alloc,
+    }
+}
+
+up fn StereoDelay.free(self: *StereoDelay) {
+    let bl = self.buf_l
+    if bl != null { mem.free_array[f32](self.alloc, bl, self.cap); self.buf_l = null }
+    let br = self.buf_r
+    if br != null { mem.free_array[f32](self.alloc, br, self.cap); self.buf_r = null }
+}
+
+up fn StereoDelay.clear(self: *StereoDelay) {
+    let bl = self.buf_l
+    let br = self.buf_r
+    if bl != null && br != null {
+        loop i in 0..self.cap { bl[i] = 0.0; br[i] = 0.0 }
+    }
+    self.wr = 0
+    self.lp_l = 0.0
+    self.lp_r = 0.0
+}
+
+fn read_delay_frac(buf: *f32, cap: i64, wr: i64, delay_samples: f64) -> f64 {
+    let d = core.clamp(delay_samples, 1.0, (cap - 2) as f64)
+    let d_int = d as i64
+    let frac = d - (d_int as f64)
+    var i0 = wr - d_int
+    if i0 < 0 { i0 += cap }
+    var i1 = i0 - 1
+    if i1 < 0 { i1 += cap }
+    let a = buf[i0] as f64
+    let b = buf[i1] as f64
+    return a + (b - a) * frac
+}
+
+up fn StereoDelay.process(self: *StereoDelay, s: core.Stereo) -> core.Stereo {
+    let bl = self.buf_l
+    let br = self.buf_r
+    if bl == null || br == null || self.mix <= 1.0e-5 { return s }
+    let dl = read_delay_frac(bl, self.cap, self.wr, self.time_l_s * self.sr)
+    let dr = read_delay_frac(br, self.cap, self.wr, self.time_r_s * self.sr)
+    let a = 1.0 - core.clamp(self.damp, 0.0, 0.95)
+    self.lp_l = core.sanitize(self.lp_l + a * (dl - self.lp_l))
+    self.lp_r = core.sanitize(self.lp_r + a * (dr - self.lp_r))
+    let fb = core.clamp(self.feedback, 0.0, 0.92)
+    if self.ping_pong {
+        bl[self.wr] = core.soft_clip(s.l + self.lp_r * fb) as f32
+        br[self.wr] = core.soft_clip(s.r + self.lp_l * fb) as f32
+    } else {
+        bl[self.wr] = core.soft_clip(s.l + self.lp_l * fb) as f32
+        br[self.wr] = core.soft_clip(s.r + self.lp_r * fb) as f32
+    }
+    self.wr += 1
+    if self.wr >= self.cap { self.wr = 0 }
+    let w = core.clamp(self.mix, 0.0, 1.0)
+    if self.wet_only {
+        return core.Stereo { l: self.lp_l * w, r: self.lp_r * w }
+    }
+    return core.Stereo {
+        l: s.l * (1.0 - w * 0.5) + self.lp_l * w,
+        r: s.r * (1.0 - w * 0.5) + self.lp_r * w,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Stereo Chorus / Flanger
+
+up type StereoChorus = {
+    buf_l: ?*f32 = null,
+    buf_r: ?*f32 = null,
+    cap: i64 = 0,
+    wr: i64 = 0,
+    sr: f64 = 48000.0,
+    rate_hz: f64 = 0.65,
+    depth_ms: f64 = 4.5,
+    base_ms: f64 = 12.0,
+    feedback: f64 = 0.15,
+    mix: f64 = 0.0,
+    phase: f64 = 0.0,
+    alloc: mem.Allocator,
+}
+
+up fn StereoChorus.init(alloc: mem.Allocator, sr: i64) -> StereoChorus {
+    let cap: i64 = 4096
+    let bl = mem.alloc_array[f32](alloc, cap)
+    let br = mem.alloc_array[f32](alloc, cap)
+    loop i in 0..cap { bl[i] = 0.0; br[i] = 0.0 }
+    return StereoChorus { buf_l: bl, buf_r: br, cap: cap, sr: sr as f64, alloc: alloc }
+}
+
+up fn StereoChorus.free(self: *StereoChorus) {
+    let bl = self.buf_l
+    if bl != null { mem.free_array[f32](self.alloc, bl, self.cap); self.buf_l = null }
+    let br = self.buf_r
+    if br != null { mem.free_array[f32](self.alloc, br, self.cap); self.buf_r = null }
+}
+
+up fn StereoChorus.clear(self: *StereoChorus) {
+    let bl = self.buf_l
+    let br = self.buf_r
+    if bl != null && br != null {
+        loop i in 0..self.cap { bl[i] = 0.0; br[i] = 0.0 }
+    }
+    self.wr = 0
+    self.phase = 0.0
+}
+
+up fn StereoChorus.process(self: *StereoChorus, s: core.Stereo) -> core.Stereo {
+    let bl = self.buf_l
+    let br = self.buf_r
+    if bl == null || br == null || self.mix <= 1.0e-5 { return s }
+    let lfo_l = m.sin(core.TAU * self.phase)
+    let lfo_r = m.cos(core.TAU * self.phase) // 90 deg stereo spread
+    self.phase += self.rate_hz / self.sr
+    if self.phase >= 1.0 { self.phase -= 1.0 }
+    let dl_samp = (self.base_ms + self.depth_ms * lfo_l) * 0.001 * self.sr
+    let dr_samp = (self.base_ms + self.depth_ms * lfo_r) * 0.001 * self.sr
+    let wl = read_delay_frac(bl, self.cap, self.wr, dl_samp)
+    let wr = read_delay_frac(br, self.cap, self.wr, dr_samp)
+    let fb = core.clamp(self.feedback, -0.75, 0.75)
+    bl[self.wr] = core.soft_clip(s.l + wl * fb) as f32
+    br[self.wr] = core.soft_clip(s.r + wr * fb) as f32
+    self.wr += 1
+    if self.wr >= self.cap { self.wr = 0 }
+    let w = core.clamp(self.mix, 0.0, 1.0)
+    return core.Stereo {
+        l: core.lerp(s.l, wl, w),
+        r: core.lerp(s.r, wr, w),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4-Stage Stereo Phaser
+
+up type StereoPhaser = {
+    ap_l: [4]f64 = [0.0; 4],
+    ap_r: [4]f64 = [0.0; 4],
+    fb_l: f64 = 0.0,
+    fb_r: f64 = 0.0,
+    phase: f64 = 0.0,
+    sr: f64 = 48000.0,
+    rate_hz: f64 = 0.4,
+    min_hz: f64 = 300.0,
+    max_hz: f64 = 2400.0,
+    feedback: f64 = 0.45,
+    mix: f64 = 0.0,
+}
+
+up fn StereoPhaser.reset(self: *StereoPhaser) {
+    loop i in 0..4 { self.ap_l[i] = 0.0; self.ap_r[i] = 0.0 }
+    self.fb_l = 0.0
+    self.fb_r = 0.0
+    self.phase = 0.0
+}
+
+up fn StereoPhaser.process(self: *StereoPhaser, s: core.Stereo) -> core.Stereo {
+    if self.mix <= 1.0e-5 { return s }
+    let lfo_l = 0.5 + 0.5 * m.sin(core.TAU * self.phase)
+    let lfo_r = 0.5 + 0.5 * m.cos(core.TAU * self.phase)
+    self.phase += self.rate_hz / self.sr
+    if self.phase >= 1.0 { self.phase -= 1.0 }
+    let fl = core.lerp(self.min_hz, self.max_hz, lfo_l)
+    let fr = core.lerp(self.min_hz, self.max_hz, lfo_r)
+    let al = (1.0 - m.tan(core.PI * fl / self.sr)) / (1.0 + m.tan(core.PI * fl / self.sr))
+    let ar = (1.0 - m.tan(core.PI * fr / self.sr)) / (1.0 + m.tan(core.PI * fr / self.sr))
+    let fb = core.clamp(self.feedback, -0.8, 0.8)
+    var xl = s.l + self.fb_l * fb
+    var xr = s.r + self.fb_r * fb
+    loop i in 0..4 {
+        let yl = -al * xl + self.ap_l[i]
+        self.ap_l[i] = core.sanitize(xl + al * yl)
+        xl = yl
+        let yr = -ar * xr + self.ap_r[i]
+        self.ap_r[i] = core.sanitize(xr + ar * yr)
+        xr = yr
+    }
+    self.fb_l = core.soft_clip(xl)
+    self.fb_r = core.soft_clip(xr)
+    let w = core.clamp(self.mix, 0.0, 1.0)
+    return core.Stereo {
+        l: s.l + xl * w * 0.5,
+        r: s.r + xr * w * 0.5,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4-Line Hadamard FDN Plate / Room Reverb (clean, lush, zero metallic ringing)
+
+up type StereoReverb = {
+    d0: ?*f32 = null,
+    d1: ?*f32 = null,
+    d2: ?*f32 = null,
+    d3: ?*f32 = null,
+    len: [4]i64 = [1559, 1907, 2311, 2749],
+    idx: [4]i64 = [0; 4],
+    lp: [4]f64 = [0.0; 4],
+    // 2-stage stereo input allpass diffusers for lush, non-metallic reverb tails
+    ap1_l: f64 = 0.0,
+    ap2_l: f64 = 0.0,
+    ap1_r: f64 = 0.0,
+    ap2_r: f64 = 0.0,
+    sr: f64 = 48000.0,
+    decay: f64 = 0.78, // feedback [0.1..0.94]
+    damp: f64 = 0.35,  // HF damping [0.05..0.85]
+    width: f64 = 0.85,
+    mix: f64 = 0.22,
+    wet_only: bool = false,
+    alloc: mem.Allocator,
+}
+
+up fn StereoReverb.init(alloc: mem.Allocator, sr: i64) -> StereoReverb {
+    let scale = (sr as f64) / 48000.0
+    var l0 = (1559.0 * scale) as i64
+    var l1 = (1907.0 * scale) as i64
+    var l2 = (2311.0 * scale) as i64
+    var l3 = (2749.0 * scale) as i64
+    if l0 < 64 { l0 = 64 }
+    if l1 < 64 { l1 = 64 }
+    if l2 < 64 { l2 = 64 }
+    if l3 < 64 { l3 = 64 }
+    let b0 = mem.alloc_array[f32](alloc, l0)
+    let b1 = mem.alloc_array[f32](alloc, l1)
+    let b2 = mem.alloc_array[f32](alloc, l2)
+    let b3 = mem.alloc_array[f32](alloc, l3)
+    loop i in 0..l0 { b0[i] = 0.0 }
+    loop i in 0..l1 { b1[i] = 0.0 }
+    loop i in 0..l2 { b2[i] = 0.0 }
+    loop i in 0..l3 { b3[i] = 0.0 }
+    return StereoReverb {
+        d0: b0, d1: b1, d2: b2, d3: b3,
+        len: [l0, l1, l2, l3],
+        sr: sr as f64,
+        alloc: alloc,
+    }
+}
+
+up fn StereoReverb.free(self: *StereoReverb) {
+    let b0 = self.d0
+    if b0 != null { mem.free_array[f32](self.alloc, b0, self.len[0]); self.d0 = null }
+    let b1 = self.d1
+    if b1 != null { mem.free_array[f32](self.alloc, b1, self.len[1]); self.d1 = null }
+    let b2 = self.d2
+    if b2 != null { mem.free_array[f32](self.alloc, b2, self.len[2]); self.d2 = null }
+    let b3 = self.d3
+    if b3 != null { mem.free_array[f32](self.alloc, b3, self.len[3]); self.d3 = null }
+}
+
+up fn StereoReverb.clear(self: *StereoReverb) {
+    let b0 = self.d0
+    let b1 = self.d1
+    let b2 = self.d2
+    let b3 = self.d3
+    if b0 != null { loop i in 0..self.len[0] { b0[i] = 0.0 } }
+    if b1 != null { loop i in 0..self.len[1] { b1[i] = 0.0 } }
+    if b2 != null { loop i in 0..self.len[2] { b2[i] = 0.0 } }
+    if b3 != null { loop i in 0..self.len[3] { b3[i] = 0.0 } }
+    loop k in 0..4 { self.idx[k] = 0; self.lp[k] = 0.0 }
+    self.ap1_l = 0.0; self.ap2_l = 0.0; self.ap1_r = 0.0; self.ap2_r = 0.0
+}
+
+up fn StereoReverb.process(self: *StereoReverb, s: core.Stereo) -> core.Stereo {
+    let b0 = self.d0
+    let b1 = self.d1
+    let b2 = self.d2
+    let b3 = self.d3
+    if b0 == null || b1 == null || b2 == null || b3 == null || self.mix <= 1.0e-5 { return s }
+
+    let r0 = b0[self.idx[0]] as f64
+    let r1 = b1[self.idx[1]] as f64
+    let r2 = b2[self.idx[2]] as f64
+    let r3 = b3[self.idx[3]] as f64
+
+    // One-pole lowpass damping in feedback loop
+    let a = 1.0 - core.clamp(self.damp, 0.02, 0.90)
+    self.lp[0] = core.sanitize(self.lp[0] + a * (r0 - self.lp[0]))
+    self.lp[1] = core.sanitize(self.lp[1] + a * (r1 - self.lp[1]))
+    self.lp[2] = core.sanitize(self.lp[2] + a * (r2 - self.lp[2]))
+    self.lp[3] = core.sanitize(self.lp[3] + a * (r3 - self.lp[3]))
+
+    let x0 = self.lp[0]
+    let x1 = self.lp[1]
+    let x2 = self.lp[2]
+    let x3 = self.lp[3]
+
+    // Orthonormal 4x4 Hadamard feedback matrix (0.5 factor preserves energy)
+    let g = 0.5 * core.clamp(self.decay, 0.05, 0.94)
+    let m0 = (x0 + x1 + x2 + x3) * g
+    let m1 = (x0 - x1 + x2 - x3) * g
+    let m2 = (x0 + x1 - x2 - x3) * g
+    let m3 = (x0 - x1 - x2 + x3) * g
+
+    // Input diffusion (2 cascaded 1-pole allpass stages smear transients into smooth tails!)
+    let d1l = -0.62 * s.l + self.ap1_l
+    self.ap1_l = core.sanitize(s.l + 0.62 * d1l)
+    let diff_l = -0.55 * d1l + self.ap2_l
+    self.ap2_l = core.sanitize(d1l + 0.55 * diff_l)
+
+    let d1r = -0.62 * s.r + self.ap1_r
+    self.ap1_r = core.sanitize(s.r + 0.62 * d1r)
+    let diff_r = -0.55 * d1r + self.ap2_r
+    self.ap2_r = core.sanitize(d1r + 0.55 * diff_r)
+
+    let in_m = 0.5 * (diff_l + diff_r)
+    let in_s = 0.5 * (diff_l - diff_r)
+    b0[self.idx[0]] = core.soft_clip(m0 + diff_l * 0.5) as f32
+    b1[self.idx[1]] = core.soft_clip(m1 + diff_r * 0.5) as f32
+    b2[self.idx[2]] = core.soft_clip(m2 + in_m * 0.5) as f32
+    b3[self.idx[3]] = core.soft_clip(m3 + in_s * 0.5) as f32
+
+    loop k in 0..4 {
+        self.idx[k] += 1
+        if self.idx[k] >= self.len[k] { self.idx[k] = 0 }
+    }
+
+    let wet_l = (r0 + r2) * 0.5
+    let wet_r = (r1 - r3) * 0.5
+    let mid = 0.5 * (wet_l + wet_r)
+    let side = 0.5 * (wet_l - wet_r) * core.clamp(self.width, 0.0, 1.5)
+    let out_wl = mid + side
+    let out_wr = mid - side
+    let w = core.clamp(self.mix, 0.0, 1.0)
+    if self.wet_only {
+        return core.Stereo { l: out_wl * w, r: out_wr * w }
+    }
+    return core.Stereo {
+        l: s.l * (1.0 - w * 0.35) + out_wl * w,
+        r: s.r * (1.0 - w * 0.35) + out_wr * w,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Dynamics: Sidechain Compressor & Safety Limiter
+
+up type Compressor = {
+    env: f64 = 0.0,
+    threshold_db: f64 = -14.0,
+    ratio: f64 = 3.0,
+    attack_s: f64 = 0.008,
+    release_s: f64 = 0.12,
+    makeup_db: f64 = 0.0,
+    enabled: bool = false,
+}
+
+up fn Compressor.process(self: *Compressor, s: core.Stereo, sidechain_level: f64, sr: f64) -> core.Stereo {
+    if !self.enabled { return s }
+    let det = if sidechain_level >= 0.0 {
+        sidechain_level
+    } else {
+        m.max_f64(m.abs_f64(s.l), m.abs_f64(s.r))
+    }
+    let atk = 1.0 - m.exp(-1.0 / (core.clamp(self.attack_s, 0.0005, 0.5) * sr))
+    let rel = 1.0 - m.exp(-1.0 / (core.clamp(self.release_s, 0.005, 2.0) * sr))
+    let coeff = if det > self.env { atk } else { rel }
+    self.env = core.sanitize(self.env + coeff * (det - self.env))
+    let env_db = core.lin_to_db(self.env)
+    var gain_db = self.makeup_db
+    if env_db > self.threshold_db {
+        let over = env_db - self.threshold_db
+        gain_db -= over * (1.0 - 1.0 / core.clamp(self.ratio, 1.0, 20.0))
+    }
+    let g = core.db_to_lin(gain_db)
+    return core.Stereo { l: s.l * g, r: s.r * g }
+}
+
+up type SafetyLimiter = {
+    gain: f64 = 1.0,
+    ceiling: f64 = 0.89125, // -1.0 dBFS
+    release_s: f64 = 0.08,
+}
+
+up fn SafetyLimiter.process(self: *SafetyLimiter, s: core.Stereo, sr: f64) -> core.Stereo {
+    let pk = m.max_f64(m.abs_f64(s.l), m.abs_f64(s.r))
+    let target = if pk > self.ceiling { self.ceiling / pk } else { 1.0 }
+    if target < self.gain {
+        self.gain = target // instant attack prevents clipping
+    } else {
+        let rel = 1.0 - m.exp(-1.0 / (core.clamp(self.release_s, 0.01, 1.0) * sr))
+        self.gain += rel * (target - self.gain)
+    }
+    return core.Stereo {
+        l: core.clamp(s.l * self.gain, -self.ceiling, self.ceiling),
+        r: core.clamp(s.r * self.gain, -self.ceiling, self.ceiling),
+    }
+}
+
+/// Stereo M/S Widener (width = 0.0 mono, 1.0 unchanged, 1.5 wide).
+up fn stereo_widen(s: core.Stereo, width: f64) -> core.Stereo {
+    let w = core.clamp(width, 0.0, 2.0)
+    let mid = 0.5 * (s.l + s.r)
+    let side = 0.5 * (s.l - s.r) * w
+    return core.Stereo { l: mid + side, r: mid - side }
+}
+
+/// Warm asymmetric saturation / tape drive.
+up fn saturate(s: core.Stereo, drive: f64) -> core.Stereo {
+    if drive <= 0.001 { return s }
+    let d = 1.0 + core.clamp(drive, 0.0, 8.0)
+    let norm = 1.0 / core.soft_clip(d)
+    return core.Stereo {
+        l: core.soft_clip(s.l * d) * norm,
+        r: core.soft_clip(s.r * d) * norm,
+    }
+}
+
+/// Aggressive circuit-model asymmetric diode clipper (generates rich even+odd harmonics
+/// for cyberpunk / industrial bass & leads).
+up fn diode_clip(s: core.Stereo, drive: f64) -> core.Stereo {
+    if drive <= 0.001 { return s }
+    let d = 1.0 + core.clamp(drive, 0.0, 14.0)
+    // Asymmetric positive/negative knee + subtle bias for authentic diode crunch
+    let xl = s.l * d + 0.06 * (d - 1.0) * 0.1
+    let xr = s.r * d + 0.06 * (d - 1.0) * 0.1
+    let yl = if xl > 0.0 { core.soft_clip(xl * 1.35) * 0.88 } else { core.soft_clip(xl * 0.85) }
+    let yr = if xr > 0.0 { core.soft_clip(xr * 1.35) * 0.88 } else { core.soft_clip(xr * 0.85) }
+    return core.Stereo { l: core.clamp(yl, -1.0, 1.0), r: core.clamp(yr, -1.0, 1.0) }
+}
+
+/// Digital bit-depth & sample-rate reducer (BitCrusher) for cyberpunk digital grit.
+up type BitCrusher = {
+    hold_l: f64 = 0.0,
+    hold_r: f64 = 0.0,
+    counter: i64 = 0,
+}
+
+up fn BitCrusher.reset(self: *BitCrusher) {
+    self.hold_l = 0.0
+    self.hold_r = 0.0
+    self.counter = 0
+}
+
+up fn BitCrusher.process(self: *BitCrusher, s: core.Stereo, bits: f64, downsample: i64, mix: f64) -> core.Stereo {
+    if mix <= 1.0e-5 { return s }
+    let div = if downsample < 1 { 1 } else if downsample > 32 { 32 } else { downsample }
+    if (self.counter % div) == 0 {
+        let b = core.clamp(bits, 2.0, 16.0)
+        let steps = m.pow_f64(2.0, b - 1.0)
+        self.hold_l = m.floor(s.l * steps + 0.5) / steps
+        self.hold_r = m.floor(s.r * steps + 0.5) / steps
+    }
+    self.counter += 1
+    let w = core.clamp(mix, 0.0, 1.0)
+    if w >= 0.9999 { return core.Stereo { l: self.hold_l, r: self.hold_r } }
+    return core.Stereo {
+        l: core.lerp(s.l, self.hold_l, w),
+        r: core.lerp(s.r, self.hold_r, w),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Reusable Stereo FxRack
+
+up type FxRack = {
+    sr: f64 = 48000.0,
+    eq: StereoEq = StereoEq {},
+    drive: f64 = 0.0,
+    chorus: StereoChorus,
+    phaser: StereoPhaser = StereoPhaser {},
+    delay: StereoDelay,
+    reverb: StereoReverb,
+    width: f64 = 1.0,
+    comp: Compressor = Compressor {},
+    limiter: SafetyLimiter = SafetyLimiter {},
+    dc_l: core.DcBlocker = core.DcBlocker {},
+    dc_r: core.DcBlocker = core.DcBlocker {},
+    use_limiter: bool = true,
+}
+
+up fn FxRack.init(alloc: mem.Allocator, sr: i64) -> FxRack {
+    var ph = StereoPhaser {}
+    ph.sr = sr as f64
+    return FxRack {
+        sr: sr as f64,
+        chorus: StereoChorus.init(alloc, sr),
+        phaser: ph,
+        delay: StereoDelay.init(alloc, sr, 2.0),
+        reverb: StereoReverb.init(alloc, sr),
+    }
+}
+
+up fn FxRack.free(self: *FxRack) {
+    self.chorus.free()
+    self.delay.free()
+    self.reverb.free()
+}
+
+up fn FxRack.clear(self: *FxRack) {
+    self.chorus.clear()
+    self.phaser.reset()
+    self.delay.clear()
+    self.reverb.clear()
+    self.comp.env = 0.0
+    self.limiter.gain = 1.0
+    self.dc_l = core.DcBlocker {}
+    self.dc_r = core.DcBlocker {}
+}
+
+up fn FxRack.process(self: *FxRack, inp: core.Stereo, sidechain: f64) -> core.Stereo {
+    var s = self.eq.process(inp)
+    if self.drive > 0.001 { s = saturate(s, self.drive) }
+    s = self.chorus.process(s)
+    s = self.phaser.process(s)
+    s = self.delay.process(s)
+    s = self.reverb.process(s)
+    if m.abs_f64(self.width - 1.0) > 0.001 { s = stereo_widen(s, self.width) }
+    s = self.comp.process(s, sidechain, self.sr)
+    s.l = self.dc_l.process(s.l)
+    s.r = self.dc_r.process(s.r)
+    if self.use_limiter { s = self.limiter.process(s, self.sr) }
+    return s
+}

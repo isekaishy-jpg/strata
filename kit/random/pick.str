@@ -1,0 +1,149 @@
+//! Exact integer weighted selection:
+//! - `AliasTable`: Vose's alias method in exact integers (`O(1)` draw, exact `w_i / W` odds).
+//! - `WeightTree`: Fenwick tree for dynamic weights (`O(log N)` update, pick, and `take` without replacement).
+use kit.random.stream as rs
+use std.mem
+use std.vec
+
+up type WeightErr =
+    | Empty
+    | Zero
+
+/// Vose's alias table in exact `u64` integer arithmetic (zero float rounding drift).
+up type AliasTable = {
+    cut: vec.Vec[u64],
+    alias: vec.Vec[u32],
+    total: u64 = 0,
+}
+
+up fn AliasTable.new(weights: []u32, alloc: mem.Allocator) -> AliasTable ! WeightErr {
+    if weights.len == 0 { return err(WeightErr.Empty) }
+    var total: u64 = 0
+    loop i in 0..weights.len { total += weights[i] as u64 }
+    if total == 0 { return err(WeightErr.Zero) }
+
+    let n = weights.len as u64
+    var scaled = vec.Vec.new[u64](alloc)
+    defer scaled.free()
+    var cut = vec.Vec.new[u64](alloc)
+    var alias = vec.Vec.new[u32](alloc)
+    var small = vec.Vec.new[u32](alloc)
+    defer small.free()
+    var large = vec.Vec.new[u32](alloc)
+    defer large.free()
+
+    scaled.reserve(weights.len); cut.reserve(weights.len); alias.reserve(weights.len)
+    loop i in 0..weights.len {
+        let sw = weights[i] as u64 * n
+        scaled.push(sw)
+        cut.push(total)
+        alias.push(i as u32)
+        if sw < total { small.push(i as u32) } else { large.push(i as u32) }
+    }
+
+    loop small.len > 0 && large.len > 0 {
+        let s = small.ptr[small.len - 1] as i64
+        small.len -= 1
+        let l = large.ptr[large.len - 1] as i64
+        cut.ptr[s] = scaled.ptr[s]
+        alias.ptr[s] = l as u32
+        let rest = scaled.ptr[l] - (total - scaled.ptr[s])
+        scaled.ptr[l] = rest
+        if rest < total {
+            large.len -= 1
+            small.push(l as u32)
+        }
+    }
+    return ok(AliasTable { cut: cut, alias: alias, total: total })
+}
+
+up fn AliasTable.free(t: *AliasTable) {
+    t.cut.free()
+    t.alias.free()
+    t.total = 0
+}
+
+/// Pick a row index in `O(1)` with exact probability `w_i / total`.
+up fn AliasTable.pick(t: *AliasTable, s: *rs.Stream) -> i64 {
+    if t.cut.len == 0 { return 0 }
+    let col = s.below(t.cut.len as u64) as i64
+    if s.below(t.total) < t.cut.ptr[col] { return col }
+    return t.alias.ptr[col] as i64
+}
+
+/// Dynamic Fenwick-tree weighted table (`O(log N)` update, pick, and `take` without replacement).
+up type WeightTree = {
+    weights: vec.Vec[u32],
+    tree: vec.Vec[u64],
+    total: u64 = 0,
+}
+
+up fn WeightTree.new(weights: []u32, alloc: mem.Allocator) -> WeightTree ! WeightErr {
+    if weights.len == 0 { return err(WeightErr.Empty) }
+    var wv = vec.Vec.new[u32](alloc)
+    var tv = vec.Vec.new[u64](alloc)
+    wv.reserve(weights.len)
+    tv.reserve(weights.len + 1)
+    loop _ in 0..(weights.len + 1) { tv.push(0) }
+    var total: u64 = 0
+    loop i in 0..weights.len {
+        let w = weights[i]
+        wv.push(w)
+        total += w as u64
+        var idx = i + 1
+        loop idx <= weights.len {
+            tv.ptr[idx] += w as u64
+            idx += idx & (-idx)
+        }
+    }
+    if total == 0 {
+        wv.free(); tv.free()
+        return err(WeightErr.Zero)
+    }
+    return ok(WeightTree { weights: wv, tree: tv, total: total })
+}
+
+up fn WeightTree.free(wt: *WeightTree) {
+    wt.weights.free()
+    wt.tree.free()
+    wt.total = 0
+}
+
+up fn WeightTree.set(wt: *WeightTree, idx: i64, new_w: u32) {
+    if idx < 0 || idx >= wt.weights.len { return }
+    let old_w = wt.weights.ptr[idx] as u64
+    let nw = new_w as u64
+    if old_w == nw { return }
+    wt.weights.ptr[idx] = new_w
+    wt.total = wt.total - old_w + nw
+    var k = idx + 1
+    loop k <= wt.weights.len {
+        wt.tree.ptr[k] = wt.tree.ptr[k] - old_w + nw
+        k += k & (-k)
+    }
+}
+
+/// Pick a row index in `O(log N)` with exact probability `w_i / total`. Returns `-1` if `total == 0`.
+up fn WeightTree.pick(wt: *WeightTree, s: *rs.Stream) -> i64 {
+    if wt.total == 0 || wt.weights.len == 0 { return -1 }
+    var rem = s.below(wt.total)
+    var pos: i64 = 0
+    var bit: i64 = 1
+    loop (bit << 1) <= wt.weights.len { bit = bit << 1 }
+    loop bit > 0 {
+        let next = pos + bit
+        if next <= wt.weights.len && wt.tree.ptr[next] <= rem {
+            rem -= wt.tree.ptr[next]
+            pos = next
+        }
+        bit = bit >> 1
+    }
+    return pos
+}
+
+/// Pick without replacement: picks a row and zeroes its weight so it won't be picked again.
+up fn WeightTree.take(wt: *WeightTree, s: *rs.Stream) -> i64 {
+    let idx = wt.pick(s)
+    if idx >= 0 { wt.set(idx, 0) }
+    return idx
+}

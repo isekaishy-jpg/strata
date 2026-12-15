@@ -1,0 +1,424 @@
+//! Game text helpers built on `kit.text.{label,atlas,grapheme,runs,font}` (T2).
+//!
+//! Zero dependency on `kit.ui`. Covers:
+//! - Explicit glyph prewarming (`prewarm_chars`)
+//! - Stable-width numeric cell metrics (`measure_numeric_cells`)
+//! - Single-shape UTF-8 grapheme cluster dialogue reveal (`DialogueReveal`)
+//!   * Shapes the full text once (preserving final wrapping across reveal steps).
+//!   * Reveals complete UAX #29 extended grapheme clusters in logical UTF-8 order
+//!     (combining marks, emoji ZWJ sequences, ligatures, and mixed RTL stay intact).
+//!   * Preserves UTF-8 source byte offsets (`revealed_bytes()`).
+//! - Inline icon/keycap placement (`InlineBuilder`, `InlineItem`, `InlinePlacement`)
+//!   with explicit width, height, baseline, and wrap/break behavior.
+use kit.text.atlas
+use kit.text.font
+use kit.text.grapheme
+use kit.text.label
+use kit.text.runs
+use std.math
+use std.mem
+use std.vec
+
+// ===========================================================================
+// UTF-8 decoding & UAX #29 cluster boundaries
+// ===========================================================================
+
+fn decode_utf8(s: str, pos: i64, out_next: *i64) -> u32 {
+    if pos >= s.len {
+        out_next.* = s.len
+        return 0
+    }
+    let b0 = s[pos] as u32
+    if b0 < 0x80 {
+        out_next.* = pos + 1
+        return b0
+    }
+    if (b0 & 0xE0) == 0xC0 && pos + 1 < s.len {
+        out_next.* = pos + 2
+        return ((b0 & 0x1F) << 6) | ((s[pos + 1] as u32) & 0x3F)
+    }
+    if (b0 & 0xF0) == 0xE0 && pos + 2 < s.len {
+        out_next.* = pos + 3
+        return ((b0 & 0x0F) << 12) | (((s[pos + 1] as u32) & 0x3F) << 6) | ((s[pos + 2] as u32) & 0x3F)
+    }
+    if (b0 & 0xF8) == 0xF0 && pos + 3 < s.len {
+        out_next.* = pos + 4
+        return ((b0 & 0x07) << 18) | (((s[pos + 1] as u32) & 0x3F) << 12) | (((s[pos + 2] as u32) & 0x3F) << 6) | ((s[pos + 3] as u32) & 0x3F)
+    }
+    out_next.* = pos + 1
+    return 0xFFFD
+}
+
+/// Computes end-byte offsets for every extended grapheme cluster in `text`.
+up fn collect_clusters(text: str, out_ends: *vec.Vec[i64]) {
+    out_ends.len = 0
+    var st = grapheme.State {}
+    var pos: i64 = 0
+    var have_any = false
+    loop pos < text.len {
+        var next: i64 = pos
+        let cp = decode_utf8(text, pos, &next)
+        if st.boundary(cp) && have_any {
+            out_ends.push(pos)
+        }
+        have_any = true
+        pos = next
+    }
+    if have_any {
+        out_ends.push(text.len)
+    }
+}
+
+// ===========================================================================
+// Explicit glyph prewarming & stable numeric metrics
+// ===========================================================================
+
+/// Prewarms a caller-supplied glyph set (e.g. `"0123456789:.-+%/m"`) into `pages`.
+/// Caller must have called `pages.begin_frame()` and remains responsible for uploading & acking pages.
+/// Returns the number of quads prepared (or -1 on failure).
+up fn prewarm_chars(
+    ctx: *label.Context,
+    pages: *atlas.Atlas,
+    style: label.Style,
+    chars: str,
+    alloc: mem.Allocator,
+) -> i64 {
+    var lbl = label.Label.new(alloc)
+    defer lbl.free()
+    lbl.set_style(style)
+    lbl.set_text(chars)
+    let clip = atlas.Rect { right: 16384, bottom: 16384 }
+    if !lbl.prepare(ctx, pages, label.Constraints {}, 0, 0, clip, 0xFFFFFF, 255) {
+        return -1
+    }
+    return lbl.quads().len
+}
+
+up type NumericMetrics = {
+    max_digit_w_px: i32 = 0,
+    max_digit_w: f64 = 0.0,
+    colon_w: f64 = 0.0,
+    dot_w: f64 = 0.0,
+    line_height: f64 = 0.0,
+    baseline: f64 = 0.0,
+}
+
+/// Measures `'0'..'9'`, `':'`, and `'.'` to provide stable tabular cell widths for counters/timers.
+up fn measure_numeric_cells(ctx: *label.Context, style: label.Style, alloc: mem.Allocator) -> NumericMetrics {
+    var out = NumericMetrics {}
+    var lbl = label.Label.new(alloc)
+    defer lbl.free()
+    lbl.set_style(style)
+    let digits = "0123456789"
+    loop i in 0..10 {
+        lbl.set_text(digits[i..(i + 1)])
+        let m = lbl.measure(ctx, label.Constraints {})
+        if m != null {
+            if m.width_px > out.max_digit_w_px { out.max_digit_w_px = m.width_px }
+            if m.width > out.max_digit_w { out.max_digit_w = m.width }
+            if m.height > out.line_height { out.line_height = m.height }
+            if m.baseline > out.baseline { out.baseline = m.baseline }
+        }
+    }
+    lbl.set_text(":")
+    let mc = lbl.measure(ctx, label.Constraints {})
+    if mc != null { out.colon_w = mc.width }
+    lbl.set_text(".")
+    let md = lbl.measure(ctx, label.Constraints {})
+    if md != null { out.dot_w = md.width }
+    return out
+}
+
+// ===========================================================================
+// Single-shape UTF-8 cluster dialogue reveal
+// ===========================================================================
+
+/// Dialogue reveal controller: shapes full text once (stable wrapping), reveals complete
+/// UAX #29 clusters in logical UTF-8 order by elapsed time or explicit cluster index.
+up type DialogueReveal = {
+    lbl: label.Label,
+    cluster_ends: vec.Vec[i64],
+    revealed_clusters: i64 = 0,
+    elapsed_sec: f64 = 0.0,
+    clusters_per_sec: f64 = 30.0,
+    paused: bool = false,
+    out_quads: vec.Vec[atlas.Quad],
+    // Reusable scratch buffers for zero-allocation reveal filtering
+    vis_l: vec.Vec[i32],
+    vis_r: vec.Vec[i32],
+    vis_t: vec.Vec[i32],
+    vis_b: vec.Vec[i32],
+    alloc: mem.Allocator,
+}
+
+up fn DialogueReveal.new(alloc: mem.Allocator) -> DialogueReveal {
+    return DialogueReveal {
+        lbl: label.Label.new(alloc),
+        cluster_ends: vec.Vec.new[i64](alloc),
+        out_quads: vec.Vec.new[atlas.Quad](alloc),
+        vis_l: vec.Vec.new[i32](alloc),
+        vis_r: vec.Vec.new[i32](alloc),
+        vis_t: vec.Vec.new[i32](alloc),
+        vis_b: vec.Vec.new[i32](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn DialogueReveal.free(d: *DialogueReveal) {
+    d.lbl.free()
+    d.cluster_ends.free()
+    d.out_quads.free()
+    d.vis_l.free()
+    d.vis_r.free()
+    d.vis_t.free()
+    d.vis_b.free()
+}
+
+up fn DialogueReveal.set_style(d: *DialogueReveal, style: label.Style) {
+    d.lbl.set_style(style)
+}
+
+up fn DialogueReveal.set_text(d: *DialogueReveal, text: str, clusters_per_sec: f64) {
+    d.lbl.set_text(text)
+    collect_clusters(text, &d.cluster_ends)
+    d.revealed_clusters = 0
+    d.elapsed_sec = 0.0
+    d.clusters_per_sec = if clusters_per_sec > 0.0 { clusters_per_sec } else { 30.0 }
+    d.paused = false
+}
+
+up fn DialogueReveal.total_clusters(d: *DialogueReveal) -> i64 {
+    return d.cluster_ends.len
+}
+
+up fn DialogueReveal.is_complete(d: *DialogueReveal) -> bool {
+    return d.revealed_clusters >= d.cluster_ends.len
+}
+
+/// UTF-8 source byte offset corresponding to the current revealed cluster count.
+up fn DialogueReveal.revealed_bytes(d: *DialogueReveal) -> i64 {
+    if d.revealed_clusters <= 0 || d.cluster_ends.len == 0 { return 0 }
+    let idx = if d.revealed_clusters >= d.cluster_ends.len { d.cluster_ends.len - 1 } else { d.revealed_clusters - 1 }
+    return d.cluster_ends.ptr[idx]
+}
+
+up fn DialogueReveal.set_revealed_clusters(d: *DialogueReveal, count: i64) {
+    var c = count
+    if c < 0 { c = 0 }
+    if c > d.cluster_ends.len { c = d.cluster_ends.len }
+    d.revealed_clusters = c
+}
+
+up fn DialogueReveal.skip_to_end(d: *DialogueReveal) {
+    d.revealed_clusters = d.cluster_ends.len
+}
+
+up fn DialogueReveal.set_paused(d: *DialogueReveal, p: bool) {
+    d.paused = p
+}
+
+/// Advances reveal clock by `dt_sec` (caller-driven, no internal timers). Returns true if cluster count changed.
+up fn DialogueReveal.advance(d: *DialogueReveal, dt_sec: f64) -> bool {
+    if d.paused || dt_sec <= 0.0 || d.is_complete() { return false }
+    d.elapsed_sec += dt_sec
+    let target = math.floor(d.elapsed_sec * d.clusters_per_sec) as i64
+    let prev = d.revealed_clusters
+    d.set_revealed_clusters(target)
+    return d.revealed_clusters != prev
+}
+
+/// Prepares the full label (shaping only once for fixed text/style/width) and filters emitted
+/// quads to only glyphs belonging to revealed UTF-8 clusters (`glyph.start < revealed_bytes`).
+up fn DialogueReveal.prepare(
+    d: *DialogueReveal,
+    ctx: *label.Context,
+    pages: *atlas.Atlas,
+    constraints: label.Constraints,
+    x_px: i32,
+    y_px: i32,
+    clip: atlas.Rect,
+    rgb: u32,
+    opacity: u8,
+) -> bool {
+    // Shape & prepare the full label once (reused across all reveal ticks, moves, and tint changes)
+    if !d.lbl.prepare(ctx, pages, constraints, x_px, y_px, clip, rgb, opacity) {
+        return false
+    }
+    d.out_quads.len = 0
+    let limit_bytes = d.revealed_bytes()
+    if limit_bytes <= 0 || opacity == 0 {
+        return true
+    }
+    let full = d.lbl.quads()
+    if d.is_complete() {
+        loop q in full { d.out_quads.push(q) }
+        return true
+    }
+
+    // Collect exact horizontal/vertical glyph cells for revealed clusters using reusable scratch
+    d.vis_l.len = 0
+    d.vis_r.len = 0
+    d.vis_t.len = 0
+    d.vis_b.len = 0
+
+    let para = &d.lbl.ink
+    if para.count > 0 {
+        let rows = para.rows_of()
+        loop li in 0..para.count as i64 {
+            let row = &rows[li]
+            let gl = &row.line
+            let row_top = y_px + row.y
+            let row_bot = row_top + (if gl.height > 0 { gl.height } else { 24 as i32 })
+            let rptr = gl.runs
+            if rptr == null { continue }
+            loop ri in 0..gl.count as i64 {
+                let run = &rptr[ri]
+                let gptr = run.glyphs
+                if gptr == null { continue }
+                loop gi in 0..run.count as i64 {
+                    let g = &gptr[gi]
+                    if g.start < limit_bytes {
+                        let gx = x_px + row.x + g.x
+                        let adv = if g.advance > 0 { g.advance } else { 1 as i32 }
+                        d.vis_l.push(gx)
+                        d.vis_r.push(gx + adv)
+                        d.vis_t.push(row_top)
+                        d.vis_b.push(row_bot)
+                    }
+                }
+            }
+        }
+    }
+
+    if d.vis_l.len == 0 { return true }
+    loop q in full {
+        let qcx = (q.left + q.right) / 2
+        let qcy = (q.top + q.bottom) / 2
+        var keep = false
+        loop k in 0..d.vis_l.len {
+            if qcx >= d.vis_l.ptr[k] && qcx < d.vis_r.ptr[k] && qcy >= d.vis_t.ptr[k] && qcy < d.vis_b.ptr[k] {
+                keep = true
+                break
+            }
+        }
+        if keep { d.out_quads.push(q) }
+    }
+    return true
+}
+
+up fn DialogueReveal.quads(d: *DialogueReveal) -> []atlas.Quad {
+    return d.out_quads.ptr[0..d.out_quads.len]
+}
+
+// ===========================================================================
+// Inline icon / keycap placement (no dependency on kit.ui)
+// ===========================================================================
+
+up type InlineKind: u8 =
+    | Text = 0
+    | Icon = 1
+
+up type InlineItem = {
+    kind: InlineKind = InlineKind.Text,
+    text: str = "",
+    icon_id: u64 = 0,
+    width: f64 = 0.0,
+    height: f64 = 0.0,
+    baseline: f64 = 0.0, // distance from top of icon to text baseline
+    allow_break_before: bool = true,
+}
+
+up type InlinePlacement = {
+    kind: InlineKind = InlineKind.Text,
+    item_index: i64 = 0,
+    icon_id: u64 = 0,
+    text: str = "",
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    width: f64 = 0.0,
+    height: f64 = 0.0,
+    line: i32 = 0,
+}
+
+up type InlineLayout = {
+    placements: vec.Vec[InlinePlacement],
+    total_width: f64 = 0.0,
+    total_height: f64 = 0.0,
+    line_count: i32 = 0,
+}
+
+up fn InlineLayout.new(alloc: mem.Allocator) -> InlineLayout {
+    return InlineLayout { placements: vec.Vec.new[InlinePlacement](alloc) }
+}
+
+up fn InlineLayout.free(il: *InlineLayout) {
+    il.placements.free()
+}
+
+/// Lays out mixed text spans and inline icons/keycaps with baseline alignment and line wrapping.
+/// Caller emits `InlineKind.Icon` placements as normal `Image` commands and `InlineKind.Text`
+/// placements as normal `Text` commands.
+up fn layout_inline_runs(
+    items: []InlineItem,
+    max_width: f64,
+    line_gap: f64,
+    out: *InlineLayout,
+) {
+    out.placements.len = 0
+    out.total_width = 0.0
+    out.total_height = 0.0
+    out.line_count = 0
+    if items.len == 0 { return }
+
+    var cur_x = 0.0
+    var cur_y = 0.0
+    var line_idx: i32 = 0
+    var line_start: i64 = 0
+    var line_ascent = 0.0
+    var line_descent = 0.0
+
+    loop i in 0..items.len {
+        let it = items[i]
+        let wrap = max_width > 0.0 && cur_x > 0.0 && it.allow_break_before && (cur_x + it.width > max_width + 1e-6)
+        if wrap {
+            // Finalize baseline alignment on finished line
+            let lh = line_ascent + line_descent
+            loop k in line_start..out.placements.len {
+                let src = items[out.placements.ptr[k].item_index]
+                out.placements.ptr[k].y = cur_y + (line_ascent - src.baseline)
+            }
+            if cur_x > out.total_width { out.total_width = cur_x }
+            cur_y += lh + line_gap
+            cur_x = 0.0
+            line_idx += 1
+            line_start = out.placements.len
+            line_ascent = 0.0
+            line_descent = 0.0
+        }
+        out.placements.push(InlinePlacement {
+            kind: it.kind,
+            item_index: i,
+            icon_id: it.icon_id,
+            text: it.text,
+            x: cur_x,
+            y: cur_y,
+            width: it.width,
+            height: it.height,
+            line: line_idx,
+        })
+        cur_x += it.width
+        if it.baseline > line_ascent { line_ascent = it.baseline }
+        let desc = it.height - it.baseline
+        if desc > line_descent { line_descent = desc }
+    }
+
+    // Finalize last line
+    let lh = line_ascent + line_descent
+    loop k in line_start..out.placements.len {
+        let src = items[out.placements.ptr[k].item_index]
+        out.placements.ptr[k].y = cur_y + (line_ascent - src.baseline)
+    }
+    if cur_x > out.total_width { out.total_width = cur_x }
+    out.total_height = cur_y + lh
+    out.line_count = line_idx + 1
+}

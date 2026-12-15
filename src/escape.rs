@@ -1,0 +1,862 @@
+//! The escape check: no pointer, view or collection
+//! leaves the function that owns what it points into.
+//!
+//! Each value is given the set of things it may point into (its *origins*): a local's own
+//! storage, memory a local owns (a fresh allocation reached through it, such as a local
+//! collection's buffer or a local arena's pages), a parameter or what is reached through
+//! one, or a fresh allocation owned by nobody yet. Origins follow `let`s, assignments,
+//! records, arrays, interface values and calls; each function has a summary of which of its
+//! parameters its result may point into, worked out for the whole program until nothing
+//! changes. A value that points into a local, or into memory a local owns, may not be
+//! returned, stored in a global or stored where a caller can see it through a parameter.
+//!
+//! What it does not follow: stores a callee makes through its parameters, memory reached
+//! through a fresh allocation, and calls through function values, which are taken to return
+//! a fresh allocation or what their arguments point at.
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::diag::{Diagnostic, Span};
+use crate::typed_ast::*;
+use crate::types::{FnId, InterfaceId, Ty, TypeTable};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Origin {
+    /// The storage of the function's local number `n` (parameters are locals too).
+    Local(usize),
+    /// Memory local `n` owns: an allocation reached through it.
+    Owned(usize),
+    /// The value of parameter `i`, or what it points at.
+    Param(usize),
+    /// What is reached through parameter `i`.
+    ParamDeep(usize),
+    /// A new allocation that no local owns.
+    Fresh,
+}
+
+type Set = BTreeSet<Origin>;
+
+/// The byte range of a whole local.
+const WHOLE: usize = usize::MAX;
+
+/// Which parameters a function's result may point into, and whether it may be a fresh
+/// allocation.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Summary {
+    result: Set,
+    /// The parameters through which it may store a fresh allocation: a local whose address
+    /// is passed there comes to own memory, as one that was given it in its `let` does.
+    fills: BTreeSet<usize>,
+}
+
+/// Check the whole program.
+pub fn check(program: &TypedProgram) -> Result<(), Diagnostic> {
+    let by_id: HashMap<FnId, usize> = program.functions.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    // Every implementation of each interface method, from the places interface values are made.
+    let mut impls: HashMap<(InterfaceId, usize), BTreeSet<FnId>> = HashMap::new();
+    for f in &program.functions {
+        walk_block(&f.body, &mut |e| {
+            if let TypedExprKind::MakeInterface { iface_id, method_fn_ids, .. } = &e.kind {
+                for (k, id) in method_fn_ids.iter().enumerate() {
+                    impls.entry((*iface_id, k)).or_default().insert(*id);
+                }
+            }
+        });
+    }
+    // Who calls whom, directly or through an interface, to look again only at the callers of
+    // a function whose summary grew.
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); program.functions.len()];
+    for (i, f) in program.functions.iter().enumerate() {
+        walk_block(&f.body, &mut |e| {
+            let mut callee = |id: FnId| {
+                if let Some(&k) = by_id.get(&id)
+                    && !callers[k].contains(&i)
+                {
+                    callers[k].push(i);
+                }
+            };
+            match &e.kind {
+                TypedExprKind::Call { fn_id, .. } => callee(*fn_id),
+                TypedExprKind::InterfaceCall { iface_id, method_idx, .. } => {
+                    if let Some(ids) = impls.get(&(*iface_id, *method_idx)) {
+                        ids.iter().for_each(|id| callee(*id));
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    let mut summaries = vec![Summary::default(); program.functions.len()];
+    // Summaries only grow, and each is a set of a function's parameters: this ends. Origins
+    // only grow too, so an escape found on the way is one in the end: it is reported at once.
+    let mut queue: std::collections::VecDeque<usize> = (0..program.functions.len()).collect();
+    let mut queued = vec![true; program.functions.len()];
+    while let Some(i) = queue.pop_front() {
+        queued[i] = false;
+        let mut fa = FnAnalysis::new(program, &program.functions[i], &summaries, &by_id, &impls);
+        fa.run();
+        if let Some(d) = fa.error {
+            return Err(d);
+        }
+        let s = Summary {
+            result: fa.result.iter().copied().filter(|o| !matches!(o, Origin::Local(_) | Origin::Owned(_))).collect(),
+            fills: fa.fills.clone(),
+        };
+        if s != summaries[i] {
+            summaries[i] = s;
+            for &c in &callers[i] {
+                if !queued[c] {
+                    queued[c] = true;
+                    queue.push_back(c);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every expression in a block, inner ones included.
+fn walk_block(b: &TypedBlock, f: &mut dyn FnMut(&TypedExpr)) {
+    for s in &b.stmts {
+        walk_stmt(s, f);
+    }
+}
+
+fn walk_stmt(s: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
+    match s {
+        TypedStmt::Let { init, .. } | TypedStmt::LetTuple { init, .. } => walk_expr(init, f),
+        TypedStmt::Assign { target, value, .. } => {
+            walk_expr(target, f);
+            walk_expr(value, f);
+        }
+        TypedStmt::Expr(e) | TypedStmt::Assert { cond: e, .. } | TypedStmt::Return(Some(e)) => walk_expr(e, f),
+        TypedStmt::If { cond, then_block, else_block } => {
+            walk_expr(cond, f);
+            walk_block(then_block, f);
+            if let Some(b) = else_block {
+                walk_block(b, f);
+            }
+        }
+        TypedStmt::Loop { kind, body, .. } => {
+            match kind {
+                TypedLoopKind::While(c) => walk_expr(c, f),
+                TypedLoopKind::Range { start, end, .. } => {
+                    walk_expr(start, f);
+                    walk_expr(end, f);
+                }
+                TypedLoopKind::Each { iterable, .. } => walk_expr(iterable, f),
+                TypedLoopKind::Infinite => {}
+            }
+            walk_block(body, f);
+        }
+        TypedStmt::Match { scrutinee, arms } => {
+            walk_expr(scrutinee, f);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    walk_expr(g, f);
+                }
+                walk_block(&a.body, f);
+            }
+        }
+        TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => walk_stmt(s, f),
+        TypedStmt::Block(b) => walk_block(b, f),
+        TypedStmt::Panic { msg: Some(e), .. } => walk_expr(e, f),
+        TypedStmt::Return(None) | TypedStmt::Break(_) | TypedStmt::Continue(_) | TypedStmt::Panic { msg: None, .. } => {}
+    }
+}
+
+fn walk_expr(e: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
+    f(e);
+    use TypedExprKind as K;
+    match &e.kind {
+        K::OptWrap(x) | K::OptHas(x) | K::OptValue(x) | K::Unary { expr: x, .. } | K::SlicePtr(x) | K::SliceLen(x)
+        | K::Deref(x) | K::AddrOf(x) | K::Cast { expr: x, .. } | K::Err(x) | K::Try(x) | K::Ok(Some(x)) => walk_expr(x, f),
+        K::Binary { left, right, .. } => {
+            walk_expr(left, f);
+            walk_expr(right, f);
+        }
+        K::Call { args, .. } | K::CallExtern { args, .. } | K::Intrinsic { args, .. } | K::ArrayLit(args) => {
+            args.iter().for_each(|a| walk_expr(a, f))
+        }
+        K::CallIndirect { callee, args } => {
+            walk_expr(callee, f);
+            args.iter().for_each(|a| walk_expr(a, f));
+        }
+        K::MakeInterface { data_ptr, .. } => walk_expr(data_ptr, f),
+        K::InterfaceCall { receiver, args, .. } => {
+            walk_expr(receiver, f);
+            args.iter().for_each(|a| walk_expr(a, f));
+        }
+        K::Field { base, .. } | K::BitField { base, .. } => walk_expr(base, f),
+        K::Index { base, index } => {
+            walk_expr(base, f);
+            walk_expr(index, f);
+        }
+        K::SliceExpr { base, start, end } => {
+            walk_expr(base, f);
+            if let Some(s) = start {
+                walk_expr(s, f);
+            }
+            if let Some(x) = end {
+                walk_expr(x, f);
+            }
+        }
+        K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => fields.iter().for_each(|(_, x)| walk_expr(x, f)),
+        K::ArrayRepeat { val, .. } => walk_expr(val, f),
+        K::Catch { expr, handler, .. } => {
+            walk_expr(expr, f);
+            walk_block(handler, f);
+        }
+        K::IfExpr { cond, then_expr, else_expr } => {
+            walk_expr(cond, f);
+            walk_expr(then_expr, f);
+            walk_expr(else_expr, f);
+        }
+        K::MatchExpr { scrutinee, arms } => {
+            walk_expr(scrutinee, f);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    walk_expr(g, f);
+                }
+                walk_expr(&a.body, f);
+            }
+        }
+        K::Bits { x, n, .. } => {
+            walk_expr(x, f);
+            walk_expr(n, f);
+        }
+        K::Block { body, value } => {
+            walk_block(body, f);
+            walk_expr(value, f);
+        }
+        K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Local(_) | K::Global(_) | K::FnRef(_)
+        | K::ExternRef(_) | K::Ok(None) => {}
+    }
+}
+
+/// Whether a value of `ty` can hold an address.
+fn holds_pointer(ty: &Ty, types: &TypeTable) -> bool {
+    match ty.base() {
+        Ty::Ptr(_) | Ty::Slice(_) | Ty::Interface(_) => true,
+        Ty::Optional(inner) => holds_pointer(inner, types),
+        Ty::Array { elem, .. } => holds_pointer(elem, types),
+        Ty::Struct(id) => types.structs[*id].fields.iter().any(|f| holds_pointer(&f.ty, types)),
+        Ty::Union(id) => types.unions[*id].variants.iter().any(|v| v.payload_tys.iter().any(|t| holds_pointer(t, types))),
+        Ty::ErrorUnion { ok, err } => holds_pointer(ok, types) || holds_pointer(err, types),
+        _ => false,
+    }
+}
+
+struct FnAnalysis<'a> {
+    program: &'a TypedProgram,
+    f: &'a TypedFn,
+    summaries: &'a [Summary],
+    by_id: &'a HashMap<FnId, usize>,
+    impls: &'a HashMap<(InterfaceId, usize), BTreeSet<FnId>>,
+    /// Local names, parameters first, and what each may point into, by byte range of the
+    /// local (a record's fields are kept apart; `(0, WHOLE)` is the whole value).
+    names: HashMap<String, usize>,
+    local_names: Vec<String>,
+    origins: Vec<Vec<(usize, usize, Set)>>,
+    changed: bool,
+    /// What the function's result may point into.
+    result: Set,
+    /// The parameters through which it may store a fresh allocation.
+    fills: BTreeSet<usize>,
+    error: Option<Diagnostic>,
+    /// The position of the statement being looked at, for messages.
+    at: Option<Span>,
+}
+
+impl<'a> FnAnalysis<'a> {
+    fn new(
+        program: &'a TypedProgram,
+        f: &'a TypedFn,
+        summaries: &'a [Summary],
+        by_id: &'a HashMap<FnId, usize>,
+        impls: &'a HashMap<(InterfaceId, usize), BTreeSet<FnId>>,
+    ) -> Self {
+        let mut fa = FnAnalysis {
+            program,
+            f,
+            summaries,
+            by_id,
+            impls,
+            names: HashMap::new(),
+            local_names: Vec::new(),
+            origins: Vec::new(),
+            changed: false,
+            result: Set::new(),
+            fills: BTreeSet::new(),
+            error: None,
+            at: None,
+        };
+        for (i, (name, _)) in f.params.iter().enumerate() {
+            let n = fa.local(name);
+            fa.add(n, &Set::from([Origin::Param(i)]));
+        }
+        fa
+    }
+
+    fn local(&mut self, name: &str) -> usize {
+        if let Some(&n) = self.names.get(name) {
+            return n;
+        }
+        let n = self.origins.len();
+        self.names.insert(name.to_string(), n);
+        self.local_names.push(name.to_string());
+        self.origins.push(Vec::new());
+        n
+    }
+
+    /// Work out every local's origins (flow-insensitive: until nothing changes).
+    fn run(&mut self) {
+        loop {
+            self.changed = false;
+            self.visit_block(&self.f.body);
+            if !self.changed {
+                break;
+            }
+        }
+    }
+
+    fn add(&mut self, n: usize, s: &Set) {
+        self.add_range(n, 0, WHOLE, s);
+    }
+
+    /// Bytes `off..off + len` of local `n` may hold pointers into `s`.
+    fn add_range(&mut self, n: usize, off: usize, len: usize, s: &Set) {
+        // A local holding a pointer into memory it owns itself takes that memory along
+        // when it is returned or copied.
+        let s: Set = s.iter().copied().filter(|o| *o != Origin::Owned(n)).collect();
+        if s.is_empty() {
+            return;
+        }
+        let parts = &mut self.origins[n];
+        let i = match parts.iter().position(|(o, l, _)| *o == off && *l == len) {
+            Some(i) => i,
+            None => {
+                parts.push((off, len, Set::new()));
+                parts.len() - 1
+            }
+        };
+        for o in s {
+            if parts[i].2.insert(o) {
+                self.changed = true;
+            }
+        }
+    }
+
+    /// What any part of local `n` may point into.
+    fn read_all(&self, n: usize) -> Set {
+        self.origins[n].iter().flat_map(|(_, _, s)| s.iter().copied()).collect()
+    }
+
+    /// What bytes `off..off + len` of local `n` may point into.
+    fn read_range(&self, n: usize, off: usize, len: usize) -> Set {
+        let end = off.saturating_add(len);
+        self.origins[n]
+            .iter()
+            .filter(|(o, l, _)| *o < end && off < o.saturating_add(*l))
+            .flat_map(|(_, _, s)| s.iter().copied())
+            .collect()
+    }
+
+    /// The local an lvalue is a part of by value, and that part's byte range.
+    fn path(&mut self, e: &TypedExpr) -> Option<(usize, usize, usize)> {
+        match &e.kind {
+            TypedExprKind::Local(name) => Some((self.local(name), 0, WHOLE)),
+            TypedExprKind::Field { base, offset, is_ptr_auto_deref: false } => {
+                let (n, off, _) = self.path(base)?;
+                Some((n, off.saturating_add(*offset), self.program.types.size_of(&e.ty)))
+            }
+            // The element is not known: the whole array.
+            TypedExprKind::Index { base, .. } if matches!(base.ty, Ty::Array { .. }) => self.path(base),
+            _ => None,
+        }
+    }
+
+    fn visit_block(&mut self, b: &TypedBlock) {
+        for (i, s) in b.stmts.iter().enumerate() {
+            if let Some(p) = b.positions.get(i) {
+                self.at = Some(*p);
+            }
+            self.visit_stmt(s);
+        }
+    }
+
+    fn visit_stmt(&mut self, s: &TypedStmt) {
+        match s {
+            TypedStmt::Let { name, init, .. } => {
+                // A record written out keeps its fields apart.
+                if let TypedExprKind::StructLit { fields, .. } = &init.kind {
+                    let n = self.local(name);
+                    for (off, x) in fields {
+                        let v = self.eval(x);
+                        if holds_pointer(&x.ty, &self.program.types) {
+                            let len = self.program.types.size_of(&x.ty);
+                            self.add_range(n, *off, len, &v);
+                        }
+                    }
+                } else {
+                    let v = self.eval(init);
+                    let n = self.local(name);
+                    self.add(n, &v);
+                }
+            }
+            TypedStmt::LetTuple { bindings, init } => {
+                let v = self.eval(init);
+                for (name, _, _) in bindings {
+                    let n = self.local(name);
+                    self.add(n, &v);
+                }
+            }
+            TypedStmt::Assign { target, value, .. } => {
+                let v = self.eval(value);
+                self.store(target, &v);
+            }
+            TypedStmt::Expr(e) | TypedStmt::Assert { cond: e, .. } => {
+                self.eval(e);
+            }
+            TypedStmt::If { cond, then_block, else_block } => {
+                self.eval(cond);
+                self.visit_block(then_block);
+                if let Some(b) = else_block {
+                    self.visit_block(b);
+                }
+            }
+            TypedStmt::Loop { kind, body, .. } => {
+                match kind {
+                    TypedLoopKind::While(c) => {
+                        self.eval(c);
+                    }
+                    TypedLoopKind::Range { start, end, .. } => {
+                        self.eval(start);
+                        self.eval(end);
+                    }
+                    TypedLoopKind::Each { var, iterable, elem_ty, .. } => {
+                        // Each element is read from the slice's memory.
+                        let it = self.eval(iterable);
+                        let elems = self.deep(&it, elem_ty);
+                        let n = self.local(var);
+                        self.add(n, &elems);
+                    }
+                    TypedLoopKind::Infinite => {}
+                }
+                self.visit_block(body);
+            }
+            TypedStmt::Match { scrutinee, arms } => {
+                let v = self.eval(scrutinee);
+                for a in arms {
+                    self.bind_pattern(&a.pattern, &v);
+                    if let Some(g) = &a.guard {
+                        self.eval(g);
+                    }
+                    self.visit_block(&a.body);
+                }
+            }
+            TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => self.visit_stmt(s),
+            TypedStmt::Block(b) => self.visit_block(b),
+            TypedStmt::Return(Some(e)) => {
+                let v = self.eval(e);
+                for o in &v {
+                    self.result.insert(*o);
+                }
+                if holds_pointer(&self.f.ret, &self.program.types) {
+                    self.check_leaving(&v, Leaving::Return);
+                }
+            }
+            TypedStmt::Panic { msg: Some(e), .. } => {
+                self.eval(e);
+            }
+            TypedStmt::Return(None) | TypedStmt::Break(_) | TypedStmt::Continue(_) | TypedStmt::Panic { msg: None, .. } => {}
+        }
+    }
+
+    fn bind_pattern(&mut self, p: &TypedPattern, v: &Set) {
+        match p {
+            TypedPattern::Value(name, _) => {
+                let n = self.local(name);
+                self.add(n, v);
+            }
+            TypedPattern::Variant { .. } => {
+                for name in p.bound_names() {
+                    let n = self.local(&name);
+                    self.add(n, v);
+                }
+            }
+            TypedPattern::Or(ps) => ps.iter().for_each(|q| self.bind_pattern(q, v)),
+            _ => {}
+        }
+    }
+
+    /// A value leaving the function: an error if it points into a local or what one owns.
+    fn check_leaving(&mut self, v: &Set, how: Leaving) {
+        if self.error.is_some() {
+            return;
+        }
+        let Some(o) = v.iter().find(|o| matches!(o, Origin::Local(_) | Origin::Owned(_))) else { return };
+        let msg = match (*o, how) {
+            (Origin::Local(n), Leaving::Return) => format!(
+                "cannot return pointer or slice referencing local variable '{}' (would dangle after function returns)",
+                self.local_names[n]
+            ),
+            (Origin::Owned(n), Leaving::Return) => format!(
+                "cannot return a pointer or view into memory owned by local '{}': it is freed or lost when the function returns; return '{}' itself, or a copy",
+                self.local_names[n], self.local_names[n]
+            ),
+            (Origin::Local(n), Leaving::Global) => format!(
+                "cannot store a pointer to local variable '{}' in a global (would dangle after function returns)",
+                self.local_names[n]
+            ),
+            (Origin::Owned(n), Leaving::Global) => format!(
+                "cannot store a pointer or view into memory owned by local '{}' in a global",
+                self.local_names[n]
+            ),
+            (Origin::Local(n), Leaving::Caller) => format!(
+                "cannot store a pointer to local variable '{}' where the caller can reach it through a parameter (would dangle after function returns)",
+                self.local_names[n]
+            ),
+            (Origin::Owned(n), Leaving::Caller) => format!(
+                "cannot store a pointer or view into memory owned by local '{}' where the caller can reach it through a parameter",
+                self.local_names[n]
+            ),
+            _ => return,
+        };
+        let span = self.at.unwrap_or(Span { file_id: 0, start: 0, end: 0, line: 0, col: 0 });
+        let file = self.program.files.get(span.file_id).cloned().unwrap_or_else(|| self.f.file.clone());
+        self.error = Some(Diagnostic::new(span, file, msg));
+    }
+
+    /// `v`, a value of type `ty` read out of local `n`: a pointer, slice or number read out of
+    /// it points into what `n` owns (a view); a whole record, array or choice copied out of it
+    /// carries what it owns along.
+    fn owned_by(v: &Set, n: usize, ty: &Ty) -> Set {
+        if matches!(ty, Ty::Struct(_) | Ty::Array { .. } | Ty::Union(_) | Ty::ErrorUnion { .. }) {
+            return v.clone();
+        }
+        v.iter().map(|o| if *o == Origin::Fresh { Origin::Owned(n) } else { *o }).collect()
+    }
+
+    /// What a value of type `ty` read through a pointer with origins `v` may point into.
+    fn deep(&self, v: &Set, ty: &Ty) -> Set {
+        let mut out = Set::new();
+        for o in v {
+            match *o {
+                Origin::Local(n) | Origin::Owned(n) => out.extend(Self::owned_by(&self.read_all(n), n, ty)),
+                Origin::Param(i) | Origin::ParamDeep(i) => {
+                    out.insert(Origin::ParamDeep(i));
+                }
+                Origin::Fresh => {
+                    out.insert(Origin::Fresh);
+                }
+            }
+        }
+        out
+    }
+
+    /// What the address of lvalue `e` may point into.
+    fn address(&mut self, e: &TypedExpr) -> Set {
+        use TypedExprKind as K;
+        match &e.kind {
+            K::Local(name) => {
+                let n = self.local(name);
+                Set::from([Origin::Local(n)])
+            }
+            K::Field { base, is_ptr_auto_deref: true, .. } => self.eval(base),
+            K::Field { base, .. } => self.address(base),
+            K::Index { base, index } => {
+                self.eval(index);
+                if matches!(base.ty, Ty::Array { .. }) { self.address(base) } else { self.eval(base) }
+            }
+            K::Deref(p) => self.eval(p),
+            K::OptValue(x) => self.address(x),
+            K::Global(_) => Set::new(),
+            _ => self.eval(e),
+        }
+    }
+
+    /// A store of a value with origins `v` into lvalue `target`.
+    fn store(&mut self, target: &TypedExpr, v: &Set) {
+        if let Some((n, off, len)) = self.path(target) {
+            self.add_range(n, off, len, v);
+            return;
+        }
+        if self.is_global_lvalue(target) {
+            if holds_pointer(&target.ty, &self.program.types) {
+                self.check_leaving(v, Leaving::Global);
+            }
+            return;
+        }
+        let addr = self.address(target);
+        for o in &addr {
+            match *o {
+                Origin::Local(n) | Origin::Owned(n) => self.add(n, v),
+                Origin::Param(k) | Origin::ParamDeep(k) => {
+                    if holds_pointer(&target.ty, &self.program.types) {
+                        self.check_leaving(v, Leaving::Caller);
+                        if v.contains(&Origin::Fresh) {
+                            self.fills.insert(k);
+                        }
+                    }
+                }
+                Origin::Fresh => {}
+            }
+        }
+    }
+
+    fn is_global_lvalue(&self, e: &TypedExpr) -> bool {
+        match &e.kind {
+            TypedExprKind::Global(_) => true,
+            TypedExprKind::Field { base, is_ptr_auto_deref: false, .. } => self.is_global_lvalue(base),
+            TypedExprKind::Index { base, .. } if matches!(base.ty, Ty::Array { .. }) => self.is_global_lvalue(base),
+            _ => false,
+        }
+    }
+
+    /// A call to `id` storing fresh allocations through some of its arguments: what they point
+    /// at comes to own memory (or, for this function's own parameters, is filled in turn).
+    fn fill(&mut self, id: FnId, args: &[Set]) {
+        let Some(&i) = self.by_id.get(&id) else { return };
+        for &k in &self.summaries[i].fills {
+            let Some(a) = args.get(k) else { continue };
+            for o in a.clone() {
+                match o {
+                    Origin::Local(n) | Origin::Owned(n) => self.add(n, &Set::from([Origin::Fresh])),
+                    Origin::Param(j) | Origin::ParamDeep(j) => {
+                        self.fills.insert(j);
+                    }
+                    Origin::Fresh => {}
+                }
+            }
+        }
+    }
+
+    /// A call to `id` with arguments of origins `args`: its summary in terms of them.
+    fn apply(&self, id: FnId, args: &[Set], ty: &Ty) -> Set {
+        let Some(&i) = self.by_id.get(&id) else { return Set::from([Origin::Fresh]) };
+        let mut out = Set::new();
+        for o in &self.summaries[i].result {
+            match *o {
+                Origin::Param(k) => {
+                    if let Some(a) = args.get(k) {
+                        out.extend(a.iter().copied());
+                    }
+                }
+                Origin::ParamDeep(k) => {
+                    if let Some(a) = args.get(k) {
+                        out.extend(self.deep(a, ty));
+                    }
+                }
+                Origin::Fresh => {
+                    out.insert(Origin::Fresh);
+                }
+                Origin::Local(_) | Origin::Owned(_) => {}
+            }
+        }
+        out
+    }
+
+    fn eval(&mut self, e: &TypedExpr) -> Set {
+        let v = self.eval_kind(e);
+        // An address is a pointer, or an integer made from one by a cast (pointer
+        // arithmetic); a number read out of memory, a float or a `bool` is not one.
+        let reads_memory = matches!(e.kind, TypedExprKind::Field { .. } | TypedExprKind::Index { .. } | TypedExprKind::Deref(_));
+        if holds_pointer(&e.ty, &self.program.types) || (e.ty.is_int() && !reads_memory) {
+            v
+        } else {
+            Set::new()
+        }
+    }
+
+    fn eval_kind(&mut self, e: &TypedExpr) -> Set {
+        use TypedExprKind as K;
+        match &e.kind {
+            K::BitField { .. } => unreachable!("the checker rewrites bit fields before this check"),
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Global(_) | K::FnRef(_)
+            | K::ExternRef(_) | K::Ok(None) => Set::new(),
+            K::Local(name) => {
+                let n = self.local(name);
+                self.read_all(n)
+            }
+            // A pointer made from a number (an empty collection's aligned pointer, an address
+            // kept as an integer) is memory no local's storage holds: a fresh allocation, as the
+            // buffer a collection later grows into is.
+            K::Cast { expr, target_ty } if !expr.ty.is_ptr() && !expr.ty.is_optional_pointer() && holds_pointer(target_ty, &self.program.types) => {
+                let mut v = self.eval(expr);
+                v.insert(Origin::Fresh);
+                v
+            }
+            K::OptWrap(x) | K::OptValue(x) | K::SlicePtr(x) | K::Cast { expr: x, .. } | K::Err(x) | K::Try(x)
+            | K::Ok(Some(x)) | K::MakeInterface { data_ptr: x, .. } => self.eval(x),
+            K::Unary { expr, .. } => self.eval(expr),
+            K::OptHas(x) | K::SliceLen(x) => {
+                self.eval(x);
+                Set::new()
+            }
+            K::Binary { op, left, right, .. } => {
+                let l = self.eval(left);
+                let r = self.eval(right);
+                use crate::ast::BinaryOp as B;
+                if matches!(op, B::Eq | B::Ne | B::Lt | B::Le | B::Gt | B::Ge | B::And | B::Or) {
+                    Set::new()
+                } else {
+                    l.union(&r).copied().collect()
+                }
+            }
+            K::Call { fn_id, args } => {
+                let a: Vec<Set> = args.iter().map(|x| self.eval(x)).collect();
+                self.fill(*fn_id, &a);
+                self.apply(*fn_id, &a, &e.ty)
+            }
+            K::CallExtern { args, .. } => {
+                args.iter().for_each(|x| {
+                    self.eval(x);
+                });
+                Set::from([Origin::Fresh])
+            }
+            K::CallIndirect { callee, args } => {
+                self.eval(callee);
+                let mut out = Set::from([Origin::Fresh]);
+                for x in args {
+                    let a = self.eval(x);
+                    out.extend(self.deep(&a, &e.ty));
+                }
+                out
+            }
+            K::InterfaceCall { receiver, iface_id, method_idx, args, .. } => {
+                let mut a = vec![self.eval(receiver)];
+                a.extend(args.iter().map(|x| self.eval(x)));
+                let mut out = Set::new();
+                if let Some(ids) = self.impls.get(&(*iface_id, *method_idx)) {
+                    for id in ids {
+                        self.fill(*id, &a);
+                        out.extend(self.apply(*id, &a, &e.ty));
+                    }
+                }
+                out
+            }
+            K::Field { base, is_ptr_auto_deref: true, .. } => {
+                let b = self.eval(base);
+                self.deep(&b, &e.ty)
+            }
+            // A field taken straight out of a value is the value it holds: taking a pointer out
+            // of a local record hands it on (a move); a view is what is reached through the
+            // record's address, as its methods do.
+            K::Field { base, .. } => match self.path(e) {
+                Some((n, off, len)) => self.read_range(n, off, len),
+                None => self.eval(base),
+            },
+            K::Index { base, index } => {
+                self.eval(index);
+                let b = self.eval(base);
+                if matches!(base.ty, Ty::Array { .. }) { b } else { self.deep(&b, &e.ty) }
+            }
+            K::SliceExpr { base, start, end } => {
+                if let Some(s) = start {
+                    self.eval(s);
+                }
+                if let Some(x) = end {
+                    self.eval(x);
+                }
+                if matches!(base.ty, Ty::Array { .. }) { self.address(base) } else { self.eval(base) }
+            }
+            K::Deref(p) => {
+                let v = self.eval(p);
+                self.deep(&v, &e.ty)
+            }
+            K::AddrOf(lv) => self.address(lv),
+            // Only a part that can hold an address carries one into the whole: an integer field
+            // copied from a parameter does not make the record point at it.
+            K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => {
+                let mut out = Set::new();
+                for (_, x) in fields {
+                    let v = self.eval(x);
+                    if holds_pointer(&x.ty, &self.program.types) {
+                        out.extend(v);
+                    }
+                }
+                out
+            }
+            K::ArrayLit(xs) | K::Intrinsic { args: xs, .. } => {
+                let mut out = Set::new();
+                for x in xs {
+                    let v = self.eval(x);
+                    if matches!(e.kind, K::ArrayLit(_)) && !holds_pointer(&x.ty, &self.program.types) {
+                        continue;
+                    }
+                    if matches!(e.kind, K::Intrinsic { .. }) {
+                        out.extend(self.deep(&v, &e.ty));
+                    }
+                    out.extend(v);
+                }
+                out
+            }
+            K::ArrayRepeat { val, .. } => self.eval(val),
+            K::Catch { expr, err_binding, handler } => {
+                let mut out = self.eval(expr);
+                if let Some((name, _)) = err_binding {
+                    let n = self.local(name);
+                    self.add(n, &out.clone());
+                }
+                out.extend(self.block_value(handler));
+                out
+            }
+            K::IfExpr { cond, then_expr, else_expr } => {
+                self.eval(cond);
+                let mut out = self.eval(then_expr);
+                out.extend(self.eval(else_expr));
+                out
+            }
+            K::MatchExpr { scrutinee, arms } => {
+                let v = self.eval(scrutinee);
+                let mut out = Set::new();
+                for a in arms {
+                    self.bind_pattern(&a.pattern, &v);
+                    if let Some(g) = &a.guard {
+                        self.eval(g);
+                    }
+                    out.extend(self.eval(&a.body));
+                }
+                out
+            }
+            K::Bits { x, n, .. } => {
+                self.eval(x);
+                self.eval(n);
+                Set::new()
+            }
+            K::Block { body, value } => {
+                self.visit_block(body);
+                self.eval(value)
+            }
+        }
+    }
+
+    /// Visit a block and give what its last expression statement may point into (a `catch`
+    /// handler's value).
+    fn block_value(&mut self, b: &TypedBlock) -> Set {
+        let saved = self.at;
+        let mut out = Set::new();
+        for (i, s) in b.stmts.iter().enumerate() {
+            if let Some(p) = b.positions.get(i) {
+                self.at = Some(*p);
+            }
+            if i + 1 == b.stmts.len()
+                && let TypedStmt::Expr(e) = s
+            {
+                out = self.eval(e);
+                continue;
+            }
+            self.visit_stmt(s);
+        }
+        self.at = saved;
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Leaving {
+    Return,
+    Global,
+    Caller,
+}

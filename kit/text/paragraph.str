@@ -1,0 +1,1138 @@
+//! Multiline layout in physical pixels. Public text positions are UTF-8 byte offsets.
+use kit.text.font
+use kit.text.fontbook
+use kit.text.typography
+use kit.text.blocks
+use kit.text.lines
+use std.mem
+use std.hash
+use std.str as strings
+use std.windows.Win32.Globalization as script
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+
+up type Caret = { byte: i64 = 0, upstream: bool = false }
+/// Where a caret is drawn: its row, and the top and height of that row, layout-relative.
+up type Point = { x: i32 = 0, y: i32 = 0, height: i32 = 0, row: i64 = 0 }
+type WidthRange = { low: i32 = 0, high: i32 = 2147483647 }
+up type Row = {
+    start: i64, end: i64, logical_line: i64, y: i32, line: font.Line,
+    x: i32 = 0, rtl: bool = false, ellipsis: bool = false,
+    // The first visual row owns the logical line's width range and, when wrapped, its full analysis.
+    stable: WidthRange = WidthRange {}, unwrapped: font.Line,
+}
+fn Row.release(self: *Row) {
+    self.unwrapped.free()
+    self.line.free()
+}
+up type Layout = {
+    rows: ?*Row = null, count: i64 = 0, capacity: i64 = 0, bytes: i64 = 0,
+    width: i32 = 0, height: i32 = 0, direction: font.Direction = font.Direction.LeftToRight,
+    wrap_width: i32 = 0, row_gap: i32 = 0, base_handle: ?*u8 = null,
+    faces: ?*font.FaceSpan = null, face_count: i64 = 0,
+    chain: ?**font.Face = null, chain_count: i64 = 0,
+    viewport: i32 = 0, min_height: i32 = 0,
+    formatted: bool = false, truncated: bool = false, style: typography.Format = typography.Format {},
+    marker: font.Line,
+    // How many face spans `faces` was given room for: `face_count` may be fewer.
+    faces_n: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+/// No rows yet; they, their lines and the layout's copies of its spans and chain will come from
+/// `alloc`.
+up fn Layout.new(alloc: mem.Allocator) -> Layout {
+    return Layout { marker: font.Line.new(alloc), alloc: alloc }
+}
+
+// The face spans and fallback chain of a layout that has them: a layout's code reads them only
+// where its counts say they are there.
+up fn Layout.faces(l: *Layout) -> *font.FaceSpan {
+    let p = l.faces
+    if p == null {
+        panic("a Layout read without its face spans")
+    }
+    return p
+}
+
+fn layout_chain(l: *Layout) -> **font.Face {
+    let p = l.chain
+    if p == null {
+        panic("a Layout read without its fallback chain")
+    }
+    return p
+}
+
+// `rows` of a `Layout` whose `rows` is set: using one without is a bug.
+up fn Layout.rows_of(owner: *Layout) -> *Row {
+    let p = owner.rows
+    if p == null {
+        panic("a Layout used without its rows")
+    }
+    return p
+}
+
+/// The face ranges of a layout (empty when it has none).
+up fn Layout.faces_of(owner: *Layout) -> []font.FaceSpan {
+    return mem.view(owner.faces, owner.face_count)
+}
+
+/// The fallback faces of a layout (empty when it has none).
+up fn Layout.chain_of(owner: *Layout) -> []*font.Face {
+    return mem.view(owner.chain, owner.chain_count)
+}
+
+/// Give everything back. The layout is empty afterwards, and may be laid out again.
+up fn Layout.free(self: *Layout) {
+    let a = self.alloc
+    let rows = self.rows
+    if rows != null {
+        loop i in 0..self.count { rows[i].release() }
+        mem.free_array[Row](a, rows, self.capacity)
+    }
+    if self.formatted && self.style.tab_stops.len > 0 {
+        mem.free_array[i32](a, self.style.tab_stops.ptr, self.style.tab_stops.len)
+    }
+    self.marker.free()
+    let faces = self.faces
+    if faces != null { mem.free_array[font.FaceSpan](a, faces, self.faces_n) }
+    let chain = self.chain
+    if chain != null { mem.free_array[*font.Face](a, chain, self.chain_count) }
+    self.* = Layout.new(a)
+}
+
+fn append(p: *Layout, start: i64, logical: i64, line: *font.Line, gap: i32) -> bool {
+    let y = if p.count == 0 { 0 as i64 } else { p.height as i64 + gap as i64 }
+    if y + line.height as i64 > 2147483647 { return false }
+    if p.count == p.capacity {
+        let cap = if p.capacity == 0 { 8 as i64 } else { p.capacity * 2 }
+        let rows = p.rows
+        p.rows = if rows != null { mem.realloc_array[Row](p.alloc, rows, p.capacity, cap) } else { mem.alloc_array[Row](p.alloc, cap) }
+        p.capacity = cap
+    }
+    p.rows_of()[p.count] = Row { start: start, end: start + line.bytes as i64, logical_line: logical, y: y as i32, line: line.*, unwrapped: font.Line.new(p.alloc) }
+    p.count += 1
+    p.height = y as i32 + line.height
+    if line.width > p.width { p.width = line.width }
+    line.* = font.Line.new(p.alloc)
+    return true
+}
+
+fn boundary(line: *font.Line, attrs: ?*script.SCRIPT_LOGATTR, cp: i32) -> bool {
+    return line.caret_stop(attrs, cp)
+}
+
+// Advance whole native cursor clusters. Prefer the last allowed line break that fits.
+fn wrap_end(line: *font.Line, attrs: *script.SCRIPT_LOGATTR, widths: *i32, start: i32, limit: i32, stable: *WidthRange) -> i32 {
+    var cp = start
+    var used: i64 = 0
+    var soft = start
+    var peak: i64 = 0
+    var soft_width: i64 = 0
+    loop cp < line.units {
+        let before = cp
+        let before_width = peak
+        loop {
+            used += widths[cp] as i64
+            cp += 1
+            if boundary(line, attrs, cp) { break }
+        }
+        if used > limit as i64 {
+            var need = used
+            var minimum = before_width
+            if soft > start {
+                // The same word boundary wins until the next entire word (or the
+                // rest of the line) fits. Extra room for part of that word changes nothing.
+                minimum = soft_width
+                var probe = cp
+                loop probe < line.units && !(boundary(line, attrs, probe) && (attrs[probe]._bitfield & 1) != 0) {
+                    used += widths[probe] as i64
+                    probe += 1
+                    if boundary(line, attrs, probe) && used > need { need = used }
+                }
+            }
+            if need - 1 < stable.high as i64 { stable.high = (need - 1) as i32 }
+            if minimum > stable.low as i64 { stable.low = minimum as i32 }
+            if before == start { return cp }
+            return if soft > start { soft } else { before }
+        }
+        if used > peak { peak = used }
+        if cp < line.units && (attrs[cp]._bitfield & 1) != 0 {
+            soft = cp
+            soft_width = peak
+        }
+    }
+    if peak > stable.low as i64 { stable.low = peak as i32 }
+    return cp
+}
+
+// Keys borrow text and face ranges for one layout pass. Rows retain their analyses after eviction.
+type SpanEntry = { text: str, line: font.Line, origin: i64, spans: []font.FaceSpan }
+let SPAN_SLOTS: i64 = 512
+type SpanCache = { slots: ?*SpanEntry = null, dc: ?*u8, face: *font.Face, direction: font.Direction,
+    faces: ?*font.FaceSpan = null, face_count: i64 = 0,
+    chain: []*font.Face, logical_text: str = "", logical_start: i64 = 0,
+    resolved: bool = false, plan: fontbook.Fallback, alloc: mem.Allocator }
+
+// `slots` of a `SpanCache` whose `slots` is set: using one without is a bug.
+fn slots_of(owner: *SpanCache) -> *SpanEntry {
+    let p = owner.slots
+    if p == null {
+        panic("a SpanCache used without its slots")
+    }
+    return p
+}
+
+fn span_cache(alloc: mem.Allocator, dc: ?*u8, face: *font.Face, direction: font.Direction, bytes: i64, chain: []*font.Face) -> SpanCache {
+    var cache = SpanCache { dc: dc, face: face, direction: direction, chain: chain, plan: fontbook.Fallback.new(alloc), alloc: alloc }
+    // Short edits generally contain only one logical line.
+    if bytes >= 1024 {
+        // Zeroed, not made one by one: an unused slot has empty text, which no lookup matches,
+        // and an empty line, which `free` passes over and `share_to` replaces whole, allocator
+        // and all.
+        let slots = mem.alloc_zeroed(alloc, (SPAN_SLOTS * sizeof(SpanEntry)) as u64, alignof(SpanEntry) as u64)
+        if slots != null { cache.slots = slots as *SpanEntry }
+    }
+    return cache
+}
+fn SpanCache.free(self: *SpanCache) {
+    self.plan.free()
+    let slots = self.slots
+    if slots == null { return }
+    loop i in 0..SPAN_SLOTS { slots[i].line.free() }
+    mem.free_array[SpanEntry](self.alloc, slots, SPAN_SLOTS)
+    self.slots = null
+}
+
+fn same_faces(entry: *SpanEntry, origin: i64, spans: []font.FaceSpan) -> bool {
+    if entry.spans.len != spans.len { return false }
+    loop i in 0..spans.len {
+        let old = entry.spans[i]
+        let span = spans[i]
+        if old.face != span.face || old.baseline != span.baseline || old.start - entry.origin != span.start - origin ||
+            old.end - entry.origin != span.end - origin { return false }
+    }
+    return true
+}
+
+fn SpanCache.begin_line(self: *SpanCache, text: str, origin: i64) {
+    self.logical_text = text
+    self.logical_start = origin
+    self.resolved = false
+}
+
+// Resolve once on a cache miss. Wrapped fragments share the complete line's cluster choices.
+fn SpanCache.analyze(self: *SpanCache, out: *font.Line, text: str, origin: i64, styles: []font.FaceSpan) -> bool {
+    if self.chain.len == 0 { return out.shape_faces(self.dc, self.face, text, self.direction, origin, styles) }
+    if !self.resolved {
+        let start = self.logical_start
+        let input = font.face_spans_in(mem.view(self.faces, self.face_count), start, start + self.logical_text.len)
+        if !self.plan.resolve_segment(self.dc, self.face, self.logical_text, start, input, self.chain) { return false }
+        self.resolved = true
+    }
+    let spans = font.face_spans_in(self.plan.spans(), origin, origin + text.len)
+    return out.shape_faces(self.dc, self.face, text, self.direction, origin, spans)
+}
+
+fn SpanCache.shape(self: *SpanCache, out: *font.Line, text: str, origin: i64) -> bool {
+    let local = font.face_spans_in(mem.view(self.faces, self.face_count), origin, origin + text.len)
+    // Fragment choices can depend on adjacent text. Cache complete lines against the original styles.
+    if self.slots == null || text.len == 0 || text.len > 4096 || (self.chain.len > 0 && text.len != self.logical_text.len) {
+        return self.analyze(out, text, origin, local)
+    }
+    let entry = &slots_of(self)[(hash.xxhash64(text, 0) % SPAN_SLOTS as u64) as i64]
+    if strings.eq(entry.text, text) && same_faces(entry, origin, local) { return entry.line.share_to(out) }
+    if !self.analyze(out, text, origin, local) { return false }
+    if out.share_to(&entry.line) {
+        entry.text = text
+        entry.origin = origin
+        entry.spans = local
+    }
+    return true
+}
+
+// Consume whole on success. Reuse matching old visual spans when a width change
+// moves only some of the breaks. Previously shaped rows stay live until commit.
+fn place_line(p: *Layout, whole: *font.Line, cache: *SpanCache, source: str, offset: i64,
+    logical: i64, limit: i32, gap: i32, previous: []Row) -> bool {
+    let first_row = p.count
+    if limit == 0 || whole.width <= limit {
+        let natural = whole.width
+        if !append(p, offset, logical, whole, gap) { return false }
+        p.rows_of()[first_row].stable.low = natural
+        return true
+    }
+    var stable = WidthRange { high: whole.width - 1 }
+    let widths = mem.alloc_temp(whole.units as i64 * 4) as *i32
+    defer mem.free_temp(widths as ?*u8)
+    let attrs = script.ScriptString_pLogAttr(whole.analysis)
+    if attrs == null || !whole.logical_widths(widths) { return false }
+    var start: i32 = 0
+    var old: i64 = 0
+    loop start < whole.units {
+        var end = wrap_end(whole, attrs, widths, start, limit, &stable)
+        var line = font.Line.new(p.alloc)
+        let first = whole.offsets_of()[start] as i64
+        loop old < previous.len && previous[old].start < offset + first { old += 1 }
+        loop {
+            let last = whole.offsets_of()[end] as i64
+            if old < previous.len && previous[old].start == offset + first && previous[old].end == offset + last {
+                if !previous[old].line.share_to(&line) { line.free()
+                    return false }
+            } else if !cache.shape(&line, source.ptr[first..last], offset + first) { line.free()
+                return false }
+            if line.width <= limit {
+                if line.width > stable.low { stable.low = line.width }
+                break
+            }
+            var prev = end - 1
+            loop !boundary(whole, attrs, prev) { prev -= 1 }
+            if prev == start { break }
+            if line.width - 1 < stable.high { stable.high = line.width - 1 }
+            end = prev
+        }
+        if !append(p, offset + first, logical, &line, gap) { line.free()
+            return false }
+        start = end
+    }
+    p.rows_of()[first_row].stable = stable
+    p.rows_of()[first_row].unwrapped = whole.*
+    whole.* = font.Line.new(p.alloc)
+    return true
+}
+
+fn add_line(p: *Layout, cache: *SpanCache, source: str, offset: i64, logical: i64, limit: i32, gap: i32) -> bool {
+    var whole = font.Line.new(p.alloc)
+    defer whole.free()
+    cache.begin_line(source, offset)
+    if !cache.shape(&whole, source, offset) { return false }
+    return place_line(p, &whole, cache, source, offset, logical, limit, gap, mem.view(p.rows, 0))
+}
+
+up fn hard_break_bytes(s: str, at: i64) -> i64 { return lines.hard_break_bytes(s, at) }
+
+// A retained suffix already owns its first row, including an empty row after a final newline.
+fn shape_lines(p: *Layout, dc: ?*u8, face: *font.Face, source: blocks.Source, offset: i64, stop: i64, first_line: i64,
+    final_row: bool, width: i32, gap: i32, chain: []*font.Face) -> bool {
+    var start = offset
+    var logical = first_line
+    var cache = span_cache(p.alloc, dc, face, p.direction, stop - offset, chain)
+    cache.faces = p.faces
+    cache.face_count = p.face_count
+    defer cache.free()
+    loop final_row || start < stop {
+        let row = source.line_at(start)
+        if !add_line(p, &cache, row.text, start, logical, width, gap) { return false }
+        if row.break_bytes == 0 { break }
+        start += row.text.len + row.break_bytes
+        logical += 1
+    }
+    return true
+}
+
+fn accepts(row: *Row, width: i32) -> bool {
+    return width >= row.stable.low && width <= row.stable.high
+}
+
+fn reuse_row(next: *Layout, row: *Row) -> bool {
+    var visual = font.Line.new(next.alloc)
+    defer visual.free()
+    if !row.line.share_to(&visual) || !append(next, row.start, row.logical_line, &visual, next.row_gap) { return false }
+    let copy = &next.rows_of()[next.count - 1]
+    copy.stable = row.stable
+    return row.unwrapped.share_to(&copy.unwrapped)
+}
+
+fn inset(f: *typography.Format, first: bool) -> i32 {
+    return if first { f.indent + f.first_indent } else { f.indent }
+}
+fn room(f: *typography.Format, indent: i32) -> i32 {
+    if f.width == 0 { return 2147483647 }
+    return if indent < f.width { f.width - indent } else { 0 as i32 }
+}
+
+// Measure a paragraph once to find wrap opportunities, then shape each final visual row.
+fn format_line(p: *Layout, dc: ?*u8, face: *font.Face, source: str, origin: i64, logical: i64) -> bool {
+    let f = &p.style
+    let dir = f.resolve(source)
+    let spans = mem.view(p.faces, p.face_count)
+    var whole = font.Line.new(p.alloc)
+    defer whole.free()
+    if !whole.shape_faces(dc, face, source, dir, origin, spans) { return false }
+    let first_row = p.count
+    var widths: ?*i32 = null
+    if f.wrap && f.width > 0 && whole.units > 0 {
+        widths = mem.alloc_temp(whole.units as i64 * 4) as *i32
+    }
+    defer mem.free_temp(widths as ?*u8)
+    if widths != null && !whole.logical_widths(widths) { return false }
+    var start: i32 = 0
+    loop {
+        let indent = inset(f, start == 0)
+        let limit = room(f, indent)
+        var end = whole.units
+        if widths != null { end = f.fit(&whole, widths, start, limit, true) }
+        let first = if start == 0 { 0 as i64 } else { whole.offsets_of()[start] as i64 }
+        var line = font.Line.new(p.alloc)
+        loop {
+            let last = if end == whole.units { source.len } else { whole.offsets_of()[end] as i64 }
+            let part: str = source.ptr[first..last]
+            if first == 0 && last == source.len {
+                if !whole.share_to(&line) { return false }
+            } else if !line.shape_faces(dc, face, part, dir, origin + first, spans) {
+                line.free()
+                return false
+            }
+            let justify = f.align == typography.Align.Justify && end < whole.units
+            if !f.adjust(&line, face, part, dir, origin + first, spans, if justify { limit } else { 0 as i32 }) {
+                line.free()
+                return false
+            }
+            if widths == null || line.width <= limit { break }
+            var prev = end - 1
+            let attrs = script.ScriptString_pLogAttr(whole.analysis)
+            loop !boundary(&whole, attrs, prev) { prev -= 1 }
+            if prev <= start { break }
+            end = prev
+        }
+        let box = if f.line_height > line.height { f.line_height } else { line.height }
+        var top = p.height as i64
+        if p.count > 0 { top += f.gap as i64 }
+        if start == 0 { top += f.before as i64 }
+        let bottom = top + box as i64
+        if bottom > 2147483647 { line.free()
+            return false }
+        if p.count > 0 && f.height > 0 && f.overflow == typography.Overflow.Ellipsis && bottom > f.height as i64 {
+            line.free()
+            p.truncated = true
+            break
+        }
+        let y = top as i32 + (box - line.height) / 2
+        if !append(p, origin + first, logical, &line, 0) { line.free()
+            return false }
+        let row = &p.rows_of()[p.count - 1]
+        row.y = y
+        row.rtl = dir == font.Direction.RightToLeft
+        row.x = indent
+        p.height = bottom as i32
+        if f.max_lines > 0 && p.count >= f.max_lines {
+            p.truncated = row.end < p.bytes
+            break
+        }
+        if end >= whole.units { break }
+        start = end
+    }
+    if p.count > first_row && (p.count > first_row + 1 || p.rows_of()[first_row].end < origin + source.len) {
+        p.rows_of()[first_row].unwrapped = whole
+        whole = font.Line.new(p.alloc)
+    }
+    if p.height as i64 + f.after as i64 > 2147483647 { return false }
+    p.height += f.after
+    return true
+}
+
+fn trim_row(p: *Layout, r: *Row, face: *font.Face, source: blocks.Source, limit: i32) -> bool {
+    let dir = if r.rtl { font.Direction.RightToLeft } else { font.Direction.LeftToRight }
+    if p.marker.dc == null && !p.marker.shape(r.line.dc, face, "…", dir) { return false }
+    let available = limit - p.marker.width
+    let spans = mem.view(p.faces, p.face_count)
+    if r.line.width > available && r.line.units > 0 {
+        let widths = mem.alloc_temp(r.line.units as i64 * 4) as *i32
+        defer mem.free_temp(widths as ?*u8)
+        if !r.line.logical_widths(widths) { return false }
+        // These advances already include tracking, tabs and word spacing.
+        var plain = typography.Format {}
+        // The retained prefix loses the tracking after its final cluster. Include
+        // that allowance in the estimate, then check the reshaped width below.
+        var budget = available as i64
+        if p.style.letter_spacing > 0 { budget += p.style.letter_spacing as i64 }
+        if budget > 2147483647 { budget = 2147483647 }
+        let end = plain.fit(&r.line, widths, 0, budget as i32, false)
+        var bytes = r.line.offsets_of()[end] as i64
+        var visible = font.Line.new(p.alloc)
+        defer visible.free()
+        loop {
+            let part = source.line(r.start, r.start + bytes)
+            if !visible.shape_faces(r.line.dc, face, part, dir, r.start, spans) ||
+                !p.style.adjust(&visible, face, part, dir, r.start, spans, 0) { return false }
+            if bytes == 0 || visible.width <= available { break }
+            bytes = r.line.step(bytes, false, false)
+        }
+        r.line.free()
+        r.line = visible
+        visible = font.Line.new(p.alloc)
+        r.end = r.start + bytes
+    }
+    r.ellipsis = true
+    return true
+}
+
+fn position_rows(p: *Layout, face: *font.Face, source: blocks.Source) -> bool {
+    let f = &p.style
+    var dy: i32 = 0
+    if f.height > p.height {
+        if f.vertical == typography.Vertical.Middle { dy = (f.height - p.height) / 2 }
+        if f.vertical == typography.Vertical.Bottom { dy = f.height - p.height }
+    }
+    p.width = 0
+    let limited = p.truncated
+    loop i in 0..p.count {
+        let row = &p.rows_of()[i]
+        let indent = row.x
+        let available = room(f, indent)
+        if f.overflow == typography.Overflow.Ellipsis && (row.line.width > available || (limited && i + 1 == p.count)) {
+            if !trim_row(p, row, face, source, available) { return false }
+            p.truncated = true
+        }
+        let marker = if row.ellipsis { p.marker.width } else { 0 as i32 }
+        let width = row.line.width as i64 + marker as i64
+        if width + indent as i64 > 2147483647 { return false }
+        if width as i32 + indent > p.width { p.width = width as i32 + indent }
+        let remaining = if f.width > 0 && available > width as i32 { available - width as i32 } else { 0 as i32 }
+        let right = f.align == typography.Align.Right ||
+            (row.rtl && (f.align == typography.Align.Start || f.align == typography.Align.Justify))
+        row.x = if row.rtl { marker } else { indent }
+        if right { row.x += remaining }
+        if f.align == typography.Align.Center { row.x += remaining / 2 }
+        row.y += dy
+    }
+    return true
+}
+
+/// Lay out a formatted block. The layout owns copies of the tab stops and face ranges.
+up fn Layout.format_source(self: *Layout, dc: ?*u8, face: ?*font.Face, source: blocks.Source,
+    style: typography.Format, spans: []font.FaceSpan) -> bool {
+    if dc == null || face == null || face.handle == null || !style.valid() ||
+        !font.valid_face_spans(spans, source.len) { return false }
+    var next = Layout { marker: font.Line.new(self.alloc), alloc: self.alloc, formatted: true, bytes: source.len, base_handle: face.handle,
+        direction: style.direction, wrap_width: style.width, row_gap: style.gap }
+    defer next.free()
+    var tabs: ?*i32 = null
+    if style.tab_stops.len > 0 {
+        let copy = mem.alloc_array[i32](self.alloc, style.tab_stops.len)
+        loop i in 0..style.tab_stops.len { copy[i] = style.tab_stops[i] }
+        tabs = copy
+    }
+    next.style = style
+    next.style.tab_stops = mem.view(tabs, style.tab_stops.len)
+    if spans.len > 0 {
+        next.faces = mem.alloc_array[font.FaceSpan](self.alloc, spans.len)
+        next.faces_n = spans.len
+        loop i in 0..spans.len { next.faces()[i] = spans[i] }
+        next.face_count = spans.len
+    }
+    var start: i64 = 0
+    var logical: i64 = 0
+    loop {
+        let row = source.line_at(start)
+        if !format_line(&next, dc, face, row.text, start, logical) { return false }
+        if row.break_bytes == 0 || next.truncated { break }
+        start += row.text.len + row.break_bytes
+        logical += 1
+    }
+    if !position_rows(&next, face, source) { return false }
+    self.free()
+    self.* = next
+    next = Layout.new(self.alloc)
+    return true
+}
+
+up fn Layout.format_faces(self: *Layout, dc: ?*u8, face: *font.Face, text: str,
+    style: typography.Format, spans: []font.FaceSpan) -> bool {
+    return self.format_source(dc, face, blocks.contiguous(text), style, spans)
+}
+
+up fn Layout.format(self: *Layout, dc: ?*u8, face: *font.Face, text: str, style: typography.Format) -> bool {
+    let none: ?*font.FaceSpan = null
+    return self.format_faces(dc, face, text, style, mem.view(none, 0))
+}
+
+/// Rewrap unchanged text on the same DC and face. Row geometry is replaced only after success.
+up fn Layout.resize_source(self: *Layout, face: ?*font.Face, source: blocks.Source, width: i32) -> bool {
+    if width < 0 || self.count == 0 || source.len != self.bytes || face == null ||
+        face.handle != self.base_handle { return false }
+    if self.formatted {
+        var style = self.style
+        style.width = width
+        return self.format_source(self.rows_of()[0].line.dc, face, source, style, mem.view(self.faces, self.face_count))
+    }
+    let available = if width == 0 { 2147483647 as i32 } else { width }
+    var first: i64 = 0
+    loop first < self.count && accepts(&self.rows_of()[first], available) { first += 1 }
+    if first == self.count {
+        self.wrap_width = width
+        return true
+    }
+    var next = Layout { marker: font.Line.new(self.alloc), alloc: self.alloc, direction: self.direction, wrap_width: width, row_gap: self.row_gap, bytes: self.bytes }
+    defer next.free()
+    var cache = span_cache(self.alloc, self.rows_of()[0].line.dc, face, self.direction, source.len, mem.view(self.chain, self.chain_count))
+    cache.faces = self.faces
+    cache.face_count = self.face_count
+    defer cache.free()
+    var i: i64 = 0
+    loop i < self.count {
+        let row = &self.rows_of()[i]
+        if accepts(row, available) {
+            if !reuse_row(&next, row) { return false }
+            i += 1
+        } else {
+            var end = i + 1
+            loop end < self.count && self.rows_of()[end].logical_line == row.logical_line { end += 1 }
+            var whole = font.Line.new(self.alloc)
+            let natural = if row.unwrapped.dc != null { &row.unwrapped } else { &row.line }
+            if !natural.share_to(&whole) { return false }
+            let text = source.line(row.start, self.rows_of()[end - 1].end)
+            cache.begin_line(text, row.start)
+            let ok_layout = place_line(&next, &whole, &cache, text, row.start, row.logical_line,
+                width, self.row_gap, self.rows_of()[i..end])
+            whole.free()
+            if !ok_layout { return false }
+            i = end
+        }
+    }
+    next.min_height = self.min_height
+    next.viewport = self.viewport
+    next.base_handle = self.base_handle
+    next.faces = self.faces
+    next.face_count = self.face_count
+    next.faces_n = self.faces_n
+    next.chain = self.chain
+    next.chain_count = self.chain_count
+    self.faces = null
+    self.chain = null
+    self.free()
+    self.* = next
+    next = Layout.new(self.alloc)
+    return true
+}
+
+up fn Layout.resize_width(self: *Layout, face: *font.Face, source: str, width: i32) -> bool {
+    return self.resize_source(face, blocks.contiguous(source), width)
+}
+
+fn row_for_byte(self: *Layout, byte: i64) -> i64 {
+    var lo: i64 = 0
+    var hi = self.count
+    loop lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if self.rows_of()[mid].start <= byte { lo = mid } else { hi = mid }
+    }
+    return lo
+}
+
+// Logical line numbers increase only at hard breaks. A long wrapped line can span thousands of rows.
+fn first_row_for_line(p: *Layout, row: i64) -> i64 {
+    let logical = p.rows_of()[row].logical_line
+    if row == 0 || p.rows_of()[row - 1].logical_line != logical { return row }
+    var lo: i64 = 0
+    var hi = row
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.rows_of()[mid].logical_line < logical { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+
+// Find the start of the containing line. Skip the LF of CRLF when walking backwards.
+fn line_start(text: blocks.Source, at: i64) -> i64 {
+    let b = text.block(at)
+    var pos = at
+    loop pos > b.start {
+        pos -= 1
+        let n = hard_break_bytes(b.data, pos - b.start)
+        if n > 0 && pos + n <= at { return pos + n }
+    }
+    return b.start
+}
+
+fn line_number(text: blocks.Source, start: i64, old: ?*Layout, index: ?*lines.Index) -> i64 {
+    var at: i64 = 0
+    var number: i64 = 0
+    let b = text.block(start)
+    if text.count > 0 {
+        at = b.start
+        number = b.number
+    } else if index != null {
+        let mark = index.before(start + 1)
+        at = mark.byte
+        number = mark.number
+    }
+    if old != null && start >= old.rows_of()[0].start && old.rows_of()[old.count - 1].start >= at {
+        let row = &old.rows_of()[row_for_byte(old, start)]
+        number = row.logical_line
+        at = row.start
+    } else if old != null && start < old.rows_of()[0].start && old.rows_of()[0].start - start < start - at {
+        number = old.rows_of()[0].logical_line
+        at = old.rows_of()[0].start
+        loop at > start {
+            at = line_start(text, at - 1)
+            number -= 1
+        }
+        return number
+    }
+    loop at < start {
+        let skip = hard_break_bytes(b.data, at - b.start)
+        if skip > 0 { number += 1
+            at += skip } else { at += 1 }
+    }
+    return number
+}
+
+up fn Layout.contains(self: *Layout, byte: i64) -> bool {
+    if self.count == 0 || byte < self.rows_of()[0].start || byte > self.rows_of()[self.count - 1].end { return false }
+    if !self.truncated { return true }
+    let row = &self.rows_of()[row_for_byte(self, byte)]
+    return !row.ellipsis || byte <= row.end
+}
+
+// Reuse overlapping rows on scroll. Only new logical lines enter the shaper.
+fn build_view(next: *Layout, dc: ?*u8, face: *font.Face, text: blocks.Source, target: i64, old: ?*Layout, index: ?*lines.Index) -> bool {
+    let center = line_start(text, target)
+    var start = center
+    let pitch = next.min_height as i64 + next.row_gap as i64
+    if pitch <= 0 { return false }
+    var above = next.viewport as i64 / pitch + 4
+    loop start > 0 && above > 0 {
+        start = line_start(text, start - 1)
+        above -= 1
+    }
+    var number = line_number(text, start, old, index)
+    var cache = span_cache(next.alloc, dc, face, next.direction, text.len, mem.view(next.chain, next.chain_count))
+    defer cache.free()
+    cache.faces = next.faces
+    cache.face_count = next.face_count
+    var end_y: i64 = -1
+    loop {
+        let row = text.line_at(start)
+        if old != null && old.contains(start) {
+            var i = row_for_byte(old, start)
+            loop i < old.count && old.rows_of()[i].logical_line == number {
+                if !reuse_row(next, &old.rows_of()[i]) { return false }
+                i += 1
+            }
+        } else if !add_line(next, &cache, row.text, start, number, next.wrap_width, next.row_gap) { return false }
+        if start == center { end_y = next.height as i64 + 2 * next.viewport as i64 }
+        if row.break_bytes == 0 || (end_y >= 0 && next.height as i64 >= end_y) { break }
+        start += row.text.len + row.break_bytes
+        number += 1
+    }
+    return true
+}
+
+/// Move the shaped window over unchanged source. Byte offsets and line numbers stay global.
+up fn Layout.move_source(self: *Layout, face: ?*font.Face, text: blocks.Source, target: i64, height: i32, index: ?*lines.Index) -> bool {
+    if self.formatted || self.count == 0 || height <= 0 || target < 0 || target > text.len || text.len != self.bytes ||
+        face == null || face.handle != self.base_handle { return false }
+    var next = Layout { marker: font.Line.new(self.alloc), alloc: self.alloc, bytes: self.bytes, direction: self.direction, wrap_width: self.wrap_width,
+        row_gap: self.row_gap, base_handle: self.base_handle, viewport: height, min_height: self.min_height,
+        faces: self.faces, face_count: self.face_count, faces_n: self.faces_n, chain: self.chain, chain_count: self.chain_count }
+    if !build_view(&next, self.rows_of()[0].line.dc, face, text, target, self, index) {
+        next.faces = null
+        next.chain = null
+        next.free()
+        return false
+    }
+    self.faces = null
+    self.chain = null
+    self.free()
+    self.* = next
+    return true
+}
+
+up fn Layout.move_view(self: *Layout, face: *font.Face, text: str, target: i64, height: i32, index: ?*lines.Index) -> bool {
+    return self.move_source(face, blocks.contiguous(text), target, height, index)
+}
+
+/// Copy the chain, borrow the faces and resolve only lines entering the layout.
+up fn Layout.shape_fallback(self: *Layout, dc: ?*u8, face: ?*font.Face, source: blocks.Source, width: i32, gap: i32,
+    direction: font.Direction, spans: []font.FaceSpan, chain: []*font.Face, target: i64, height: i32, index: ?*lines.Index) -> bool {
+    if height < 0 || target < 0 || target > source.len { return false }
+    loop i in 0..chain.len { if chain[i].handle == null { return false } }
+    if width < 0 || gap < 0 || dc == null || face == null || face.handle == null { return false }
+    if !font.valid_face_spans(spans, source.len) { return false }
+    var next = Layout { marker: font.Line.new(self.alloc), alloc: self.alloc, bytes: source.len, direction: direction, wrap_width: width, row_gap: gap, base_handle: face.handle }
+    next.min_height = face.metrics.height
+    if spans.len > 0 {
+        next.faces = mem.alloc_array[font.FaceSpan](self.alloc, spans.len)
+        next.faces_n = spans.len
+        loop i in 0..spans.len {
+            if spans[i].start < spans[i].end && (spans[i].face.handle != face.handle || spans[i].baseline != font.Baseline.Normal) {
+                let h = spans[i].face.metrics.height
+                if h < next.min_height { next.min_height = h }
+                next.faces()[next.face_count] = spans[i]
+                next.face_count += 1
+            }
+        }
+    }
+    if chain.len > 0 {
+        next.chain = mem.alloc_array[*font.Face](self.alloc, chain.len)
+        loop i in 0..chain.len {
+            layout_chain(&next)[i] = chain[i]
+            let h = chain[i].metrics.height
+            if h < next.min_height { next.min_height = h }
+        }
+        next.chain_count = chain.len
+    }
+    next.viewport = height
+    let built = if height > 0 { build_view(&next, dc, face, source, target, null, index) }
+        else { shape_lines(&next, dc, face, source, 0, source.len, 0, true, width, gap, chain) }
+    if !built {
+        next.free()
+        return false
+    }
+    self.free()
+    self.* = next
+    return true
+}
+
+/// A positive height retains complete logical lines around the requested document byte.
+up fn Layout.shape_source(self: *Layout, dc: ?*u8, face: *font.Face, source: blocks.Source, width: i32, gap: i32,
+    direction: font.Direction, spans: []font.FaceSpan, target: i64, height: i32, index: ?*lines.Index) -> bool {
+    let none: ?**font.Face = null
+    return self.shape_fallback(dc, face, source, width, gap, direction, spans, mem.view(none, 0), target, height, index)
+}
+
+up fn Layout.shape_view(self: *Layout, dc: ?*u8, face: *font.Face, source: str, width: i32, gap: i32,
+    direction: font.Direction, spans: []font.FaceSpan, target: i64, height: i32, index: ?*lines.Index) -> bool {
+    return self.shape_source(dc, face, blocks.contiguous(source), width, gap, direction, spans, target, height, index)
+}
+
+/// Zero width disables soft wrapping. A cluster wider than the column occupies its own row.
+/// The layout borrows the face and DC and owns the shaped rows. Failed reflow preserves it.
+up fn Layout.shape_faces(self: *Layout, dc: ?*u8, face: *font.Face, source: str, width: i32, gap: i32,
+    direction: font.Direction, spans: []font.FaceSpan) -> bool {
+    return self.shape_view(dc, face, source, width, gap, direction, spans, 0, 0, null)
+}
+
+up fn Layout.shape(self: *Layout, dc: ?*u8, face: *font.Face, source: str, width: i32, gap: i32, direction: font.Direction) -> bool {
+    let none: ?*font.FaceSpan = null
+    return self.shape_faces(dc, face, source, width, gap, direction, mem.view(none, 0))
+}
+
+fn edited_offset(byte: i64, prefix: i64, old_end: i64, new_end: i64) -> i64 {
+    if byte <= prefix { return byte }
+    if byte < old_end { return new_end }
+    return byte + (new_end - old_end)
+}
+
+/// Reflow while switching between full and windowed layout. Remap host ranges before either path.
+up fn Layout.reshape_viewport(self: *Layout, face: ?*font.Face, source: blocks.Source, prefix: i64, suffix: i64,
+    target: i64, index: ?*lines.Index, viewport: i32) -> bool {
+    if viewport < 0 || target < 0 || target > source.len { return false }
+    if self.count == 0 || face == null || face.handle != self.base_handle ||
+        prefix < 0 || suffix < 0 || prefix > self.bytes - suffix || prefix > source.len - suffix { return false }
+    let dc = self.rows_of()[0].line.dc
+    let gap = self.row_gap
+    var patch = Layout { marker: font.Line.new(self.alloc), alloc: self.alloc, direction: self.direction }
+    defer patch.free()
+    if self.face_count > 0 {
+        patch.faces = mem.alloc_array[font.FaceSpan](self.alloc, self.face_count)
+        patch.faces_n = self.face_count
+        loop i in 0..self.face_count {
+            let span = self.faces()[i]
+            let a = edited_offset(span.start, prefix, self.bytes - suffix, source.len - suffix)
+            let b = edited_offset(span.end, prefix, self.bytes - suffix, source.len - suffix)
+            if a < b {
+                patch.faces()[patch.face_count] = font.FaceSpan { start: a, end: b, face: span.face, baseline: span.baseline }
+                patch.face_count += 1
+            }
+        }
+    }
+
+    if self.formatted {
+        return self.format_source(dc, face, source, self.style, mem.view(patch.faces, patch.face_count))
+    }
+    if viewport != self.viewport {
+        return self.shape_fallback(dc, face, source, self.wrap_width, gap, self.direction,
+            mem.view(patch.faces, patch.face_count), mem.view(self.chain, self.chain_count), target, viewport, index)
+    }
+    if self.viewport > 0 {
+        let bottom = &self.rows_of()[self.count - 1]
+        let outside = (self.rows_of()[0].start > 0 && prefix <= self.rows_of()[0].start) ||
+            (bottom.end < self.bytes && self.bytes - suffix >= self.rows_of()[first_row_for_line(self, self.count - 1)].start)
+        let lines_kept = bottom.logical_line - self.rows_of()[0].logical_line
+        let limit = 8 * self.viewport as i64 / (self.min_height as i64 + gap as i64) + 8
+        if outside || source.len - suffix - prefix > 4096 || lines_kept > limit {
+            return self.shape_fallback(dc, face, source, self.wrap_width, gap, self.direction,
+                mem.view(patch.faces, patch.face_count), mem.view(self.chain, self.chain_count), target, self.viewport, index)
+        }
+    }
+
+    // Include the preceding byte so inserting LF after CR can merge the old hard break.
+    let first = first_row_for_line(self, row_for_byte(self, if prefix > 0 { prefix - 1 } else { 0 as i64 }))
+    let logical = self.rows_of()[first].logical_line
+    var tail = row_for_byte(self, self.bytes - suffix)
+    let last_line = self.rows_of()[tail].logical_line
+    loop tail < self.count && self.rows_of()[tail].logical_line == last_line { tail += 1 }
+
+    let offset = self.rows_of()[first].start
+    let byte_shift = source.len - self.bytes
+    let has_tail = tail < self.count
+    let stop = if has_tail { self.rows_of()[tail].start + byte_shift } else { source.len }
+    if !shape_lines(&patch, dc, face, source, offset, stop, logical, !has_tail, self.wrap_width, gap,
+        mem.view(self.chain, self.chain_count)) { return false }
+
+    let top = self.rows_of()[first].y
+    let patch_bottom = top as i64 + patch.height as i64
+    var height = patch_bottom
+    var y_shift: i64 = 0
+    if has_tail {
+        let next_y = if patch.count > 0 { patch_bottom + gap as i64 } else { top as i64 }
+        y_shift = next_y - self.rows_of()[tail].y as i64
+        height = self.height as i64 + y_shift
+    }
+    if height > 2147483647 { return false }
+    let count_shift = patch.count - (tail - first)
+    let new_count = self.count + count_shift
+    if new_count > self.capacity {
+        let capacity = if new_count > self.capacity * 2 { new_count } else { self.capacity * 2 }
+        self.rows = mem.realloc_array[Row](self.alloc, self.rows_of(), self.capacity, capacity)
+        self.capacity = capacity
+    }
+
+    loop i in first..tail { self.rows_of()[i].release() }
+    if count_shift > 0 {
+        var i = self.count
+        loop i > tail { i -= 1
+            self.rows_of()[i + count_shift] = self.rows_of()[i] }
+    } else if count_shift < 0 {
+        loop i in tail..self.count { self.rows_of()[i + count_shift] = self.rows_of()[i] }
+    }
+    let next_logical = if patch.count == 0 { logical } else { patch.rows_of()[patch.count - 1].logical_line + 1 }
+    let line_shift = next_logical - (last_line + 1)
+    loop i in 0..patch.count {
+        self.rows_of()[first + i] = patch.rows_of()[i]
+        self.rows_of()[first + i].y += top
+    }
+    loop i in first + patch.count..new_count {
+        let row = &self.rows_of()[i]
+        row.start += byte_shift
+        row.end += byte_shift
+        row.logical_line += line_shift
+        row.y = (row.y as i64 + y_shift) as i32
+    }
+    patch.count = 0
+    let old_faces = self.faces
+    if old_faces != null { mem.free_array[font.FaceSpan](self.alloc, old_faces, self.faces_n) }
+    self.faces = patch.faces
+    self.face_count = patch.face_count
+    self.faces_n = patch.faces_n
+    patch.faces = null
+    patch.faces_n = 0
+    self.count = new_count
+    self.bytes = source.len
+    self.height = height as i32
+    self.width = 0
+    loop i in 0..new_count {
+        if self.rows_of()[i].line.width > self.width { self.width = self.rows_of()[i].line.width }
+    }
+    return true
+}
+
+up fn Layout.reshape_source(self: *Layout, face: *font.Face, source: blocks.Source, prefix: i64, suffix: i64, target: i64, index: ?*lines.Index) -> bool {
+    return self.reshape_viewport(face, source, prefix, suffix, target, index, self.viewport)
+}
+
+up fn Layout.reshape_around(self: *Layout, face: *font.Face, source: str, prefix: i64, suffix: i64, target: i64, index: ?*lines.Index) -> bool {
+    return self.reshape_source(face, blocks.contiguous(source), prefix, suffix, target, index)
+}
+
+/// Reflow a replacement given byte counts known to be identical at both ends.
+up fn Layout.reshape_edit(self: *Layout, face: *font.Face, source: str, prefix: i64, suffix: i64) -> bool {
+    return self.reshape_around(face, source, prefix, suffix, source.len - suffix, null)
+}
+
+/// An edit can join two clusters or form CRLF around its insertion point.
+up fn Layout.snap_forward(self: *Layout, byte: i64) -> i64 {
+    if (self.viewport > 0 || self.truncated) && !self.contains(byte) && byte >= 0 && byte <= self.bytes { return byte }
+    if self.count == 0 || byte <= 0 { return 0 }
+    if byte >= self.bytes { return self.bytes }
+    let i = row_for_byte(self, byte)
+    let r = &self.rows_of()[i]
+    if byte > r.end && i + 1 < self.count { return self.rows_of()[i + 1].start }
+    let local = byte - r.start
+    if r.line.caret_x(local) != null { return byte }
+    return r.start + r.line.step(local, true, false)
+}
+
+/// Null when the caret is outside the laid-out rows or not on a cluster boundary.
+up fn Layout.point(self: *Layout, caret: Caret) -> ?Point {
+    if !self.contains(caret.byte) { return null }
+    var lo = row_for_byte(self, caret.byte)
+    if caret.upstream && lo > 0 && self.rows_of()[lo].start == caret.byte && self.rows_of()[lo - 1].end == caret.byte { lo -= 1 }
+    let row = &self.rows_of()[lo]
+    let x = row.line.caret_x(caret.byte - row.start)
+    if x == null { return null }
+    return Point { x: row.x + x, y: row.y, height: row.line.height, row: lo }
+}
+
+/// Adjacent logical editing stop. An entire hard break counts as one step. Null when
+/// `caret` has no point.
+up fn Layout.step(self: *Layout, caret: Caret, forward: bool, word: bool) -> ?Caret {
+    let pt = self.point(caret)
+    if pt == null { return null }
+    let i = pt.row
+    var row = &self.rows_of()[i]
+    if forward && caret.byte == row.end && i + 1 < self.count {
+        row = &self.rows_of()[i + 1]
+        if row.start > caret.byte { return Caret { byte: row.start } }
+    } else if !forward && caret.byte == row.start && i > 0 {
+        row = &self.rows_of()[i - 1]
+        if row.end < caret.byte { return Caret { byte: row.end, upstream: true } }
+    }
+    if word {
+        let head = &self.rows_of()[first_row_for_line(self, i)]
+        let whole = if head.unwrapped.dc != null { &head.unwrapped } else { &head.line }
+        return Caret { byte: head.start + whole.step(caret.byte - head.start, forward, true) }
+    }
+    return Caret { byte: row.start + row.line.step(caret.byte - row.start, forward, false), upstream: forward }
+}
+
+fn hit_row(p: *Layout, i: i64, x: i32) -> ?Caret {
+    let r = &p.rows_of()[i]
+    if r.ellipsis && ((r.rtl && x < r.x) || (!r.rtl && x >= r.x + r.line.width)) {
+        return Caret { byte: r.end, upstream: true }
+    }
+    let local = r.line.hit_test(x - r.x)
+    if local == null { return null }
+    return Caret { byte: r.start + local, upstream: local == r.end - r.start }
+}
+
+/// Visual row at a layout-relative y, clamped to the first or last row.
+up fn Layout.row_at_y(self: *Layout, y: i32) -> ?i64 {
+    if self.count == 0 { return null }
+    var lo: i64 = 0
+    var hi = self.count
+    loop lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if self.rows_of()[mid].y <= y { lo = mid } else { hi = mid }
+    }
+    return lo
+}
+
+/// The caret nearest a layout-relative point. Null for a layout with no rows.
+up fn Layout.hit_test(self: *Layout, x: i32, y: i32) -> ?Caret {
+    let row = self.row_at_y(y)
+    if row == null { return null }
+    return hit_row(self, row, x)
+}
+
+/// Word under a layout-relative point. Resolve the hit on its visual row, then select on the full logical line.
+/// Null when the layout has no rows or the point's cluster cannot be found.
+up fn Layout.word_hit(self: *Layout, x: i32, y: i32) -> ?font.ByteRange {
+    let i = self.row_at_y(y)
+    if i == null { return null }
+    let row = &self.rows_of()[i]
+    let cluster = row.line.cluster_at(x - row.x)
+    if cluster == null { return null }
+    let head = &self.rows_of()[first_row_for_line(self, i)]
+    let line = if head.unwrapped.dc != null { &head.unwrapped } else { &head.line }
+    let span = line.word_at(row.start - head.start + cluster)
+    if span == null { return null }
+    return font.ByteRange { start: head.start + span.start, end: head.start + span.end }
+}
+
+/// Keep preferred_x from the first vertical move, including when traversing a shorter row.
+/// Null when `caret` has no point.
+up fn Layout.vertical(self: *Layout, caret: Caret, down: bool, preferred_x: i32) -> ?Caret {
+    let pt = self.point(caret)
+    if pt == null { return null }
+    let row = pt.row
+    let target = if down { row + 1 } else { row - 1 }
+    if target < 0 || target >= self.count { return caret }
+    return hit_row(self, target, preferred_x)
+}
+
+/// Move by a viewport in physical pixels, with one visual row of overlap when it fits.
+/// Null when `caret` has no point or there is no viewport.
+up fn Layout.page(self: *Layout, caret: Caret, down: bool, viewport_height: i32, preferred_x: i32) -> ?Caret {
+    let pt = self.point(caret)
+    if pt == null || viewport_height <= 0 { return null }
+    let adjacent = if down { pt.row + 1 } else { pt.row - 1 }
+    if adjacent < 0 || adjacent >= self.count { return caret }
+    if viewport_height <= pt.height { return hit_row(self, adjacent, preferred_x) }
+
+    let distance = (viewport_height - pt.height) as i64
+    let y = if down { pt.y as i64 + distance } else { pt.y as i64 - distance }
+    let last = self.count - 1
+    var target: i64 = 0
+    if y >= self.rows_of()[last].y as i64 { target = last } else if y > 0 {
+        // The layout has rows here (`pt.row` is one of them), so there is always one at `y`.
+        let at = self.row_at_y(y as i32)
+        if at != null { target = at }
+        // Round toward the starting row so a partial row does not lengthen the page.
+        if !down && self.rows_of()[target].y as i64 < y { target += 1 }
+    }
+    if target == pt.row { target = adjacent }
+    return hit_row(self, target, preferred_x)
+}
+
+/// Draw the existing layout with foreground and underline spans in ascending document byte order.
+up fn Layout.draw_spans(self: *Layout, x: i32, y: i32, rgb: u32, clip: fnd.RECT, anchor: i64, caret: i64,
+    spans: []font.PaintSpan) -> bool {
+    var previous: i64 = 0
+    loop s in 0..spans.len {
+        let span = spans[s]
+        if span.start < previous || span.end < span.start || span.end > self.bytes { return false }
+        previous = span.end
+    }
+    var index: i64 = 0
+    let first = if anchor < caret { anchor } else { caret }
+    let last = if anchor > caret { anchor } else { caret }
+    if self.count == 0 || first < 0 || last > self.bytes { return false }
+    if (self.contains(first) && self.point(Caret { byte: first }) == null) ||
+        (self.contains(last) && self.point(Caret { byte: last }) == null) { return false }
+    var box = clip
+    if self.formatted && self.style.overflow != typography.Overflow.Visible {
+        if box.left < x { box.left = x }
+        if box.top < y { box.top = y }
+        if self.style.width > 0 && box.right > x + self.style.width { box.right = x + self.style.width }
+        if self.style.height > 0 && box.bottom > y + self.style.height { box.bottom = y + self.style.height }
+        if box.left >= box.right || box.top >= box.bottom { return true }
+    }
+    let top_row = self.row_at_y(box.top - y)
+    let begin = if top_row != null { top_row } else { self.count }
+    loop i in begin..self.count {
+        let r = &self.rows_of()[i]
+        let top = y + r.y
+        if top >= box.bottom { break }
+        if top + r.line.height <= box.top { continue }
+        var row_clip = box
+        if row_clip.top < top { row_clip.top = top }
+        if row_clip.bottom > top + r.line.height { row_clip.bottom = top + r.line.height }
+        var a: i64 = 0
+        var b: i64 = 0
+        if last > r.start && first < r.end {
+            a = if first > r.start { first - r.start } else { 0 as i64 }
+            b = if last > r.end { r.end - r.start } else { last - r.start }
+        }
+        loop index < spans.len && spans[index].end <= r.start { index += 1 }
+        var stop = index
+        loop stop < spans.len && spans[stop].start < r.end { stop += 1 }
+        let left = x + r.x
+        if r.ellipsis {
+            let mx = if r.rtl { left - self.marker.width } else { left + r.line.width }
+            if !self.marker.draw(mx, top + r.line.ascent - self.marker.ascent, rgb, box) { return false }
+        }
+        if !r.line.draw_spans(left, top, rgb, row_clip, a, b, r.start, spans.ptr[index..stop]) { return false }
+        if !r.ellipsis && i + 1 < self.count && self.rows_of()[i + 1].start > r.end && first <= r.end && last > r.end {
+            let w = r.line.height / 3 + 1
+            let rtl = if self.formatted { r.rtl } else { self.direction == font.Direction.RightToLeft }
+            let edge = if rtl { left - w } else { left + r.line.width }
+            var mark = fnd.RECT { left: edge, top: top, right: edge + w, bottom: top + r.line.height }
+            if mark.left < box.left { mark.left = box.left }
+            if mark.right > box.right { mark.right = box.right }
+            if mark.top < box.top { mark.top = box.top }
+            if mark.bottom > box.bottom { mark.bottom = box.bottom }
+            if mark.left < mark.right && mark.top < mark.bottom {
+                gdi.FillRect(r.line.dc, &mark, gdi.GetSysColorBrush(gdi.COLOR_HIGHLIGHT))
+            }
+        }
+    }
+    return true
+}
+
+up fn Layout.draw(self: *Layout, x: i32, y: i32, rgb: u32, clip: fnd.RECT, anchor: i64, caret: i64) -> bool {
+    let none: ?*font.PaintSpan = null
+    return self.draw_spans(x, y, rgb, clip, anchor, caret, mem.view(none, 0))
+}

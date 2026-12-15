@@ -1,0 +1,417 @@
+//! Milestone 05 — Zero-allocation spatial queries over a multi-layer tiled `NavMesh`:
+//! elevation-aware nearest point, height sampling, wall distance/normal, surface raycast,
+//! constrained surface movement, and deterministic reachable random sampling.
+//!
+//! Pure Strata, zero heap allocations in hot queries, zero global state.
+use kit.nav.types as nt
+use kit.nav.mesh as nm
+use kit.math.linalg as la
+use std.math
+
+up type NearestResult = {
+    status: nt.NavStatus = nt.NavStatus.Outside,
+    poly: nt.PolyRef = nt.INVALID_POLY,
+    point: la.Vec3 = la.Vec3 {},
+    dist: f64 = nt.INF_COST,
+}
+
+up type WallHit = {
+    status: nt.NavStatus = nt.NavStatus.InvalidInput,
+    dist: f64 = nt.INF_COST,
+    hit_point: la.Vec3 = la.Vec3 {},
+    normal: la.Vec3 = la.Vec3 {},
+}
+
+up type RayResult = {
+    status: nt.NavStatus = nt.NavStatus.InvalidInput,
+    t: f64 = 0.0,
+    hit_point: la.Vec3 = la.Vec3 {},
+    hit_normal: la.Vec3 = la.Vec3 {},
+    last_poly: nt.PolyRef = nt.INVALID_POLY,
+    crossed_count: i64 = 0,
+}
+
+up type MoveResult = {
+    status: nt.NavStatus = nt.NavStatus.InvalidInput,
+    pos: la.Vec3 = la.Vec3 {},
+    poly: nt.PolyRef = nt.INVALID_POLY,
+    hit_wall: bool = false,
+}
+
+up fn point_in_poly_xz(p: *nm.NavPoly, x: f64, z: f64, eps: f64) -> bool {
+    return x >= p.min_x - eps && x <= p.max_x + eps &&
+           z >= p.min_z - eps && z <= p.max_z + eps
+}
+
+up fn clamp_to_poly(p: *nm.NavPoly, pos: la.Vec3) -> la.Vec3 {
+    let cx = math.clamp_f64(pos.x, p.min_x, p.max_x)
+    let cz = math.clamp_f64(pos.z, p.min_z, p.max_z)
+    let cy = nm.poly_height_at(p, cx, cz)
+    return la.vec3(cx, cy, cz)
+}
+
+up fn sample_height(mesh: *nm.NavMesh, r: nt.PolyRef, x: f64, z: f64, out_y: *f64) -> nt.NavStatus {
+    if !nt.is_finite(x) || !nt.is_finite(z) { return nt.NavStatus.InvalidInput }
+    let p = mesh.resolve_poly(r)
+    if p == null { return nt.NavStatus.StaleData }
+    out_y.* = nm.poly_height_at(p, x, z)
+    return nt.NavStatus.Ok
+}
+
+/// Finds the closest navigable point within explicit horizontal (`half_ext_xz`) and vertical
+/// (`half_ext_y`) extents. Never snaps across floors separated by more than `half_ext_y`.
+/// Deterministic tie-breaking by `PolyRef.key()` on shared edges.
+up fn find_nearest(
+    mesh: *nm.NavMesh,
+    pos: la.Vec3,
+    half_ext_xz: f64,
+    half_ext_y: f64,
+    filter: nt.QueryFilter,
+) -> NearestResult {
+    if !nt.is_finite_v3(pos) || !nt.is_finite(half_ext_xz) || !nt.is_finite(half_ext_y) || half_ext_xz < 0.0 || half_ext_y < 0.0 {
+        return NearestResult { status: nt.NavStatus.InvalidInput }
+    }
+
+    let tx0 = nt.world_to_tile(pos.x - half_ext_xz, mesh.cfg)
+    let tx1 = nt.world_to_tile(pos.x + half_ext_xz, mesh.cfg)
+    let tz0 = nt.world_to_tile(pos.z - half_ext_xz, mesh.cfg)
+    let tz1 = nt.world_to_tile(pos.z + half_ext_xz, mesh.cfg)
+
+    var best = NearestResult { status: nt.NavStatus.Outside, dist: nt.INF_COST }
+    var best_key: u64 = 0xffffffffffffffff
+
+    var tz = tz0
+    loop tz <= tz1 {
+        var tx = tx0
+        loop tx <= tx1 {
+            let ti = mesh.find_tile(tx, tz)
+            if ti >= 0 {
+                let tile = &mesh.tiles.ptr[ti]
+                loop pi in 0..tile.polys.len {
+                    let p = &tile.polys.ptr[pi]
+                    if !filter.allows_area(p.area) { continue }
+                    let cp = clamp_to_poly(p, pos)
+                    let dx = cp.x - pos.x
+                    let dz = cp.z - pos.z
+                    let dy = math.abs_f64(cp.y - pos.y)
+                    if math.abs_f64(dx) > half_ext_xz + 1e-6 || math.abs_f64(dz) > half_ext_xz + 1e-6 { continue }
+                    if dy > half_ext_y + 1e-6 { continue }
+
+                    let d = math.sqrt(dx * dx + dy * dy + dz * dz)
+                    let pref = nt.PolyRef { tile_id: tile.tile_id, poly_idx: pi as u16, gen: tile.gen }
+                    let pkey = pref.key()
+                    if d < best.dist - 1e-9 || (math.abs_f64(d - best.dist) <= 1e-9 && pkey < best_key) {
+                        best.status = nt.NavStatus.Ok
+                        best.poly = pref
+                        best.point = cp
+                        best.dist = d
+                        best_key = pkey
+                    }
+                }
+            }
+            tx += 1
+        }
+        tz += 1
+    }
+    return best
+}
+
+fn seg_dist_2d(px: f64, pz: f64, ax: f64, az: f64, bx: f64, bz: f64, out_x: *f64, out_z: *f64) -> f64 {
+    let abx = bx - ax; let abz = bz - az
+    let len2 = abx * abx + abz * abz
+    let t = if len2 > 1e-12 { math.clamp_f64(((px - ax) * abx + (pz - az) * abz) / len2, 0.0, 1.0) } else { 0.0 }
+    let cx = ax + abx * t
+    let cz = az + abz * t
+    out_x.* = cx; out_z.* = cz
+    let dx = px - cx; let dz = pz - cz
+    return math.sqrt(dx * dx + dz * dz)
+}
+
+/// Checks if a point `(qx, qz)` on an edge of `p` lies inside an open portal allowed by `filter`.
+fn edge_point_has_portal(mesh: *nm.NavMesh, tile: *nm.NavTile, p: *nm.NavPoly, qx: f64, qz: f64, filter: nt.QueryFilter) -> bool {
+    loop k in 0..(p.portal_count as i64) {
+        let prt = tile.portals.ptr[(p.portal_start as i64) + k]
+        let tgt = mesh.resolve_poly(prt.target)
+        if tgt == null || !filter.allows_area(tgt.area) { continue }
+        var cx = 0.0; var cz = 0.0
+        let d = seg_dist_2d(qx, qz, prt.left.x, prt.left.z, prt.right.x, prt.right.z, &cx, &cz)
+        if d <= 1e-4 { return true }
+    }
+    return false
+}
+
+/// Computes distance and inward normal to the nearest true navigable boundary wall within `max_radius`.
+up fn distance_to_wall(
+    mesh: *nm.NavMesh,
+    start_ref: nt.PolyRef,
+    pos: la.Vec3,
+    max_radius: f64,
+    filter: nt.QueryFilter,
+) -> WallHit {
+    if !nt.is_finite_v3(pos) || !nt.is_finite(max_radius) || max_radius <= 0.0 {
+        return WallHit { status: nt.NavStatus.InvalidInput }
+    }
+    if !mesh.is_ref_valid(start_ref) { return WallHit { status: nt.NavStatus.StaleData } }
+
+    // Bounded fixed-stack BFS over nearby polys within max_radius (zero heap allocations!)
+    var q: [64]nt.PolyRef = [nt.INVALID_POLY; 64]
+    var q_len: i64 = 1
+    var q_head: i64 = 0
+    q[0] = start_ref
+
+    var best = WallHit { status: nt.NavStatus.Ok, dist: max_radius, hit_point: pos, normal: la.vec3(0.0, 0.0, 0.0) }
+
+    loop q_head < q_len {
+        let cur_ref = q[q_head]; q_head += 1
+        let p = mesh.resolve_poly(cur_ref)
+        if p == null { continue }
+        let tile = &mesh.tiles.ptr[cur_ref.tile_id as i64]
+
+        // Check all 4 boundary edges of `p`
+        let n = p.vert_count as i64
+        loop ei in 0..n {
+            let a = p.verts[ei]
+            let b = p.verts[(ei + 1) % n]
+            var cx = 0.0; var cz = 0.0
+            let d = seg_dist_2d(pos.x, pos.z, a.x, a.z, b.x, b.z, &cx, &cz)
+            if d < best.dist {
+                if !edge_point_has_portal(mesh, tile, p, cx, cz, filter) {
+                    let cy = nm.poly_height_at(p, cx, cz)
+                    let dx = pos.x - cx; let dz = pos.z - cz
+                    let dl = math.sqrt(dx * dx + dz * dz)
+                    let nrm = if dl > 1e-9 {
+                        la.vec3(dx / dl, 0.0, dz / dl)
+                    } else {
+                        // Inward edge normal for CCW quad
+                        let ex = b.x - a.x; let ez = b.z - a.z
+                        let el = math.sqrt(ex * ex + ez * ez)
+                        if el > 1e-9 { la.vec3(ez / el, 0.0, -ex / el) } else { la.vec3(1.0, 0.0, 0.0) }
+                    }
+                    best.dist = d
+                    best.hit_point = la.vec3(cx, cy, cz)
+                    best.normal = nrm
+                }
+            }
+        }
+
+        // Enqueue neighbors whose AABB is within max_radius
+        loop k in 0..(p.portal_count as i64) {
+            let nb = tile.portals.ptr[(p.portal_start as i64) + k].target
+            let np = mesh.resolve_poly(nb)
+            if np == null || !filter.allows_area(np.area) { continue }
+            let cp = clamp_to_poly(np, pos)
+            let ddx = cp.x - pos.x; let ddz = cp.z - pos.z
+            if math.sqrt(ddx * ddx + ddz * ddz) > max_radius { continue }
+            var seen = false
+            loop s in 0..q_len { if nt.PolyRef.eq(q[s], nb) { seen = true; break } }
+            if !seen && q_len < 64 { q[q_len] = nb; q_len += 1 }
+        }
+    }
+    return best
+}
+
+/// Raycasts along the navigable surface from `start_pos` (in `start_ref`) toward `end_pos`.
+/// Records crossed `PolyRef`s into `out_crossed` without allocating. Stops at true boundaries
+/// or disallowed areas, returning exact `t` in `[0, 1]` and wall normal.
+up fn raycast_surface(
+    mesh: *nm.NavMesh,
+    start_ref: nt.PolyRef,
+    start_pos: la.Vec3,
+    end_pos: la.Vec3,
+    filter: nt.QueryFilter,
+    out_crossed: []nt.PolyRef,
+    max_steps: i32,
+) -> RayResult {
+    if !nt.is_finite_v3(start_pos) || !nt.is_finite_v3(end_pos) || max_steps <= 0 {
+        return RayResult { status: nt.NavStatus.InvalidInput }
+    }
+    let p0 = mesh.resolve_poly(start_ref)
+    if p0 == null { return RayResult { status: nt.NavStatus.StaleData } }
+    if !filter.allows_area(p0.area) { return RayResult { status: nt.NavStatus.Outside } }
+
+    var res = RayResult {
+        status: nt.NavStatus.Ok,
+        t: 0.0,
+        hit_point: start_pos,
+        last_poly: start_ref,
+        crossed_count: 0,
+    }
+    if out_crossed.len > 0 { out_crossed[0] = start_ref; res.crossed_count = 1 }
+
+    let dx = end_pos.x - start_pos.x
+    let dz = end_pos.z - start_pos.z
+    if math.abs_f64(dx) <= 1e-9 && math.abs_f64(dz) <= 1e-9 {
+        res.t = 1.0
+        res.hit_point = la.vec3(start_pos.x, nm.poly_height_at(p0, start_pos.x, start_pos.z), start_pos.z)
+        return res
+    }
+
+    var cur_ref = start_ref
+    var prev_ref = nt.INVALID_POLY
+    var cur_t = 0.0
+
+    loop step in 0..(max_steps as i64) {
+        let p = mesh.resolve_poly(cur_ref)
+        if p == null { res.status = nt.NavStatus.StaleData; return res }
+
+        // Check if end_pos is inside current polygon
+        if point_in_poly_xz(p, end_pos.x, end_pos.z, 1e-6) {
+            res.t = 1.0
+            res.hit_point = la.vec3(end_pos.x, nm.poly_height_at(p, end_pos.x, end_pos.z), end_pos.z)
+            res.last_poly = cur_ref
+            return res
+        }
+
+        // Exact 2D slab exit time `t_exit` in [cur_t, 1.0] out of [min_x..max_x, min_z..max_z]
+        var t_exit = 2.0
+        var nrm = la.vec3(0.0, 0.0, 0.0)
+        if dx > 1e-12 {
+            let tx = (p.max_x - start_pos.x) / dx
+            if tx < t_exit { t_exit = tx; nrm = la.vec3(-1.0, 0.0, 0.0) }
+        } else if dx < -1e-12 {
+            let tx = (p.min_x - start_pos.x) / dx
+            if tx < t_exit { t_exit = tx; nrm = la.vec3(1.0, 0.0, 0.0) }
+        }
+        if dz > 1e-12 {
+            let tz = (p.max_z - start_pos.z) / dz
+            if tz < t_exit { t_exit = tz; nrm = la.vec3(0.0, 0.0, -1.0) }
+        } else if dz < -1e-12 {
+            let tz = (p.min_z - start_pos.z) / dz
+            if tz < t_exit { t_exit = tz; nrm = la.vec3(0.0, 0.0, 1.0) }
+        }
+
+        if t_exit >= 1.0 - 1e-9 {
+            res.t = 1.0
+            res.hit_point = la.vec3(end_pos.x, nm.poly_height_at(p, end_pos.x, end_pos.z), end_pos.z)
+            res.last_poly = cur_ref
+            return res
+        }
+        if t_exit < cur_t { t_exit = cur_t }
+
+        let ex = start_pos.x + dx * t_exit
+        let ez = start_pos.z + dz * t_exit
+        let ey = nm.poly_height_at(p, ex, ez)
+
+        // Probe slightly past exit into a valid portal neighbor
+        let eps_step = 1e-4
+        let dl = math.sqrt(dx * dx + dz * dz)
+        let probe_x = ex + (dx / dl) * eps_step
+        let probe_z = ez + (dz / dl) * eps_step
+
+        let tile = &mesh.tiles.ptr[cur_ref.tile_id as i64]
+        var next_ref = nt.INVALID_POLY
+        loop k in 0..(p.portal_count as i64) {
+            let prt = tile.portals.ptr[(p.portal_start as i64) + k]
+            if nt.PolyRef.eq(prt.target, prev_ref) { continue }
+            let tgt = mesh.resolve_poly(prt.target)
+            if tgt == null || !filter.allows_area(tgt.area) { continue }
+            var cx = 0.0; var cz = 0.0
+            let pd = seg_dist_2d(ex, ez, prt.left.x, prt.left.z, prt.right.x, prt.right.z, &cx, &cz)
+            if pd <= 2e-3 && point_in_poly_xz(tgt, probe_x, probe_z, 2e-3) {
+                next_ref = prt.target
+                break
+            }
+        }
+
+        if !next_ref.valid() {
+            // Hit a true boundary wall or filtered edge!
+            res.t = math.clamp_f64(t_exit, 0.0, 1.0)
+            res.hit_point = la.vec3(ex, ey, ez)
+            res.hit_normal = nrm
+            res.last_poly = cur_ref
+            return res
+        }
+
+        prev_ref = cur_ref
+        cur_ref = next_ref
+        cur_t = t_exit
+        res.last_poly = cur_ref
+        if res.crossed_count < out_crossed.len {
+            out_crossed[res.crossed_count] = cur_ref
+            res.crossed_count += 1
+        }
+        _ = step
+    }
+
+    res.status = nt.NavStatus.BudgetExhausted
+    res.t = cur_t
+    let plast = mesh.resolve_poly(cur_ref)
+    if plast != null {
+        let px = start_pos.x + dx * cur_t
+        let pz = start_pos.z + dz * cur_t
+        res.hit_point = la.vec3(px, nm.poly_height_at(plast, px, pz), pz)
+    }
+    return res
+}
+
+/// Constrains movement from `start_pos` toward `target_pos` along the navigable surface,
+/// sliding cleanly along boundary walls if blocked.
+up fn move_along_surface(
+    mesh: *nm.NavMesh,
+    start_ref: nt.PolyRef,
+    start_pos: la.Vec3,
+    target_pos: la.Vec3,
+    filter: nt.QueryFilter,
+    max_steps: i32,
+) -> MoveResult {
+    var crossed = [nt.INVALID_POLY; 32]
+    let r1 = raycast_surface(mesh, start_ref, start_pos, target_pos, filter, crossed[0..32], max_steps)
+    if r1.status != nt.NavStatus.Ok && r1.status != nt.NavStatus.BudgetExhausted {
+        return MoveResult { status: r1.status }
+    }
+    if r1.t >= 1.0 - 1e-6 {
+        return MoveResult { status: nt.NavStatus.Ok, pos: r1.hit_point, poly: r1.last_poly, hit_wall: false }
+    }
+    // Slide remaining horizontal displacement along wall tangent
+    let rem = la.vec3(target_pos.x - r1.hit_point.x, 0.0, target_pos.z - r1.hit_point.z)
+    let dot_n = rem.dot(r1.hit_normal)
+    let slide = rem.sub(r1.hit_normal.scale(dot_n))
+    let slide_target = r1.hit_point.add(slide)
+    let r2 = raycast_surface(mesh, r1.last_poly, r1.hit_point, slide_target, filter, crossed[0..32], max_steps)
+    return MoveResult {
+        status: nt.NavStatus.Ok,
+        pos: r2.hit_point,
+        poly: r2.last_poly,
+        hit_wall: true,
+    }
+}
+
+/// Samples a deterministic reachable random point starting from `start_ref`.
+up fn random_reachable_point(
+    mesh: *nm.NavMesh,
+    start_ref: nt.PolyRef,
+    rng: *nt.Rng,
+    filter: nt.QueryFilter,
+    walk_steps: i32,
+) -> NearestResult {
+    if !mesh.is_ref_valid(start_ref) { return NearestResult { status: nt.NavStatus.StaleData } }
+    var cur = start_ref
+    loop _ in 0..(walk_steps as i64) {
+        let p = mesh.resolve_poly(cur)
+        if p == null || p.portal_count == 0 { break }
+        let tile = &mesh.tiles.ptr[cur.tile_id as i64]
+        // Count allowed neighbors
+        var allowed: i64 = 0
+        loop k in 0..(p.portal_count as i64) {
+            let tgt = mesh.resolve_poly(tile.portals.ptr[(p.portal_start as i64) + k].target)
+            if tgt != null && filter.allows_area(tgt.area) { allowed += 1 }
+        }
+        if allowed == 0 { break }
+        let pick = (rng.next_u64() % (allowed as u64)) as i64
+        var seen: i64 = 0
+        loop k in 0..(p.portal_count as i64) {
+            let nb = tile.portals.ptr[(p.portal_start as i64) + k].target
+            let tgt = mesh.resolve_poly(nb)
+            if tgt != null && filter.allows_area(tgt.area) {
+                if seen == pick { cur = nb; break }
+                seen += 1
+            }
+        }
+    }
+    let pf = mesh.resolve_poly(cur)
+    if pf == null { return NearestResult { status: nt.NavStatus.StaleData } }
+    let rx = pf.min_x + (pf.max_x - pf.min_x) * (0.1 + 0.8 * rng.next_f64())
+    let rz = pf.min_z + (pf.max_z - pf.min_z) * (0.1 + 0.8 * rng.next_f64())
+    let ry = nm.poly_height_at(pf, rx, rz)
+    return NearestResult { status: nt.NavStatus.Ok, poly: cur, point: la.vec3(rx, ry, rz), dist: 0.0 }
+}

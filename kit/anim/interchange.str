@@ -1,0 +1,274 @@
+//! Decoded glTF 2.0 animation/rig interchange adapter and pure-Strata glTF 2.0 JSON + base64
+//! fixture serializer (Stage 9).
+//!
+//! References Khronos glTF 2.0 Specification §§ 3.7.2 (Transformations), 3.7.3 (Skins),
+//! 3.7.4 (Animations), and Appendix C (Spline Interpolation).
+//! Pure Strata, zero Win32/GPU/filesystem dependencies.
+use kit.anim.math as am
+use kit.anim.clip as ac
+use kit.anim.rig as ar
+use kit.math.linalg as la
+use std.math
+use std.mem
+use std.vec
+
+up type InterchangeError: u8 =
+    | EmptyNodes = 0
+    | InvalidSkinJoint = 1
+    | InvalidSampler = 2
+    | InvalidChannel = 3
+    | ShearedNodeMatrix = 4
+    | RigBuildFailed = 5
+    | ClipBuildFailed = 6
+
+up type GltfNode = {
+    name: str = "",
+    parent: i32 = -1,
+    use_matrix: bool = false,
+    matrix_col: [16]f32 = [0.0 as f32; 16], // glTF column-major 4x4
+    trs: am.Trs = am.Trs {},
+}
+
+up type GltfSkin = {
+    joints: []i32,
+    inv_binds_col: [][16]f32, // column-major per joint (may be empty -> derived from rest)
+}
+
+up type GltfSampler = {
+    interp: ac.Interp = ac.Interp.Linear,
+    times: []f64,
+    values: []f64,
+}
+
+up type GltfChannel = {
+    sampler_idx: i32 = 0,
+    target_node: i32 = 0,
+    path: ac.ChannelKind = ac.ChannelKind.Translation,
+    morph_count: i32 = 1, // >1 for glTF "weights" channel packed across morph targets
+}
+
+/// Decomposes a glTF column-major affine matrix into TRS. Rejects non-affine or sheared matrices
+/// (where columns are not mutually orthogonal within `1e-3`).
+up fn decompose_gltf_matrix(col: [16]f32) -> ?am.Trs {
+    let m = am.mat4_from_col_f32(col)
+    if !am.is_finite_mat4(m) { return null }
+    if math.abs_f64(m.m[12]) > 1e-4 || math.abs_f64(m.m[13]) > 1e-4 ||
+       math.abs_f64(m.m[14]) > 1e-4 || math.abs_f64(m.m[15] - 1.0) > 1e-4 {
+        return null
+    }
+    let t = la.vec3(m.m[3], m.m[7], m.m[11])
+    let c0 = la.vec3(m.m[0], m.m[4], m.m[8])
+    let c1 = la.vec3(m.m[1], m.m[5], m.m[9])
+    let c2 = la.vec3(m.m[2], m.m[6], m.m[10])
+    var sx = c0.length()
+    let sy = c1.length()
+    let sz = c2.length()
+    if sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 { return null }
+
+    // Negative determinant -> flip X scale sign
+    if am.mat4_det3(m) < 0.0 { sx = -sx }
+    let r0 = c0.scale(1.0 / sx)
+    let r1 = c1.scale(1.0 / sy)
+    let r2 = c2.scale(1.0 / sz)
+
+    // Check orthogonality (reject shear!)
+    if math.abs_f64(r0.dot(r1)) > 1e-3 || math.abs_f64(r0.dot(r2)) > 1e-3 || math.abs_f64(r1.dot(r2)) > 1e-3 {
+        return null
+    }
+    let rm = la.Mat4 {
+        m: [
+            r0.x, r1.x, r2.x, 0.0,
+            r0.y, r1.y, r2.y, 0.0,
+            r0.z, r1.z, r2.z, 0.0,
+            0.0,  0.0,  0.0,  1.0,
+        ],
+    }
+    let q = am.Quat.from_mat4(rm)
+    return am.Trs { t: t, r: q, s: la.vec3(sx, sy, sz) }
+}
+
+/// Imports decoded glTF nodes + optional skin into an immutable `Rig`.
+/// Supports shuffled joint order, helper nodes, TRS or orthogonal column-major matrices,
+/// and glTF column-major `inverseBindMatrices`.
+up fn import_gltf_rig(alloc: mem.Allocator, nodes: []GltfNode, skin: ?*GltfSkin) -> ar.Rig ! InterchangeError {
+    if nodes.len == 0 { return err(InterchangeError.EmptyNodes) }
+    var rb = ar.RigBuilder.new(alloc)
+    defer rb.destroy()
+
+    loop i in 0..nodes.len {
+        let nd = nodes[i]
+        let trs = if nd.use_matrix {
+            let dec = decompose_gltf_matrix(nd.matrix_col)
+            if dec == null { return err(InterchangeError.ShearedNodeMatrix) }
+            dec
+        } else {
+            nd.trs
+        }
+        _ = rb.add_joint(nd.name, nd.parent, trs)
+    }
+
+    if skin != null {
+        loop s in 0..skin.joints.len {
+            let jid = skin.joints[s]
+            if jid < 0 || jid as i64 >= nodes.len { return err(InterchangeError.InvalidSkinJoint) }
+            rb.add_skin_joint(jid)
+            if s < skin.inv_binds_col.len {
+                rb.set_inv_bind(jid, am.mat4_from_col_f32(skin.inv_binds_col[s]))
+            }
+        }
+    }
+
+    let rig = rb.build(alloc) catch { return err(InterchangeError.RigBuildFailed) }
+    return ok(rig)
+}
+
+/// Imports decoded glTF animation samplers and channels into an immutable `Clip`.
+/// Supports shared samplers, nonuniform keys, STEP/LINEAR/CUBICSPLINE, and multi-target morph weights.
+up fn import_gltf_clip(
+    alloc: mem.Allocator,
+    clip_id: u64,
+    samplers: []GltfSampler,
+    channels: []GltfChannel,
+) -> ac.Clip ! InterchangeError {
+    var cb = ac.ClipBuilder.new(alloc, clip_id)
+    loop i in 0..channels.len {
+        let ch = channels[i]
+        if ch.sampler_idx < 0 || ch.sampler_idx as i64 >= samplers.len {
+            cb.free()
+            return err(InterchangeError.InvalidSampler)
+        }
+        if ch.target_node < 0 {
+            cb.free()
+            return err(InterchangeError.InvalidChannel)
+        }
+        let samp = samplers[ch.sampler_idx as i64]
+        let target = ch.target_node as u32
+
+        if ch.path == ac.ChannelKind.Translation {
+            if !cb.add_translation(target, samp.interp, samp.times, samp.values) {
+                cb.free()
+                return err(InterchangeError.ClipBuildFailed)
+            }
+        } else if ch.path == ac.ChannelKind.Rotation {
+            if !cb.add_rotation(target, samp.interp, samp.times, samp.values) {
+                cb.free()
+                return err(InterchangeError.ClipBuildFailed)
+            }
+        } else if ch.path == ac.ChannelKind.Scale {
+            if !cb.add_scale(target, samp.interp, samp.times, samp.values) {
+                cb.free()
+                return err(InterchangeError.ClipBuildFailed)
+            }
+        } else if ch.path == ac.ChannelKind.Scalar {
+            if !cb.add_scalar(target, samp.interp, samp.times, samp.values) {
+                cb.free()
+                return err(InterchangeError.ClipBuildFailed)
+            }
+        } else if ch.path == ac.ChannelKind.MorphWeight {
+            let mc = if ch.morph_count < 1 { 1 as i64 } else { ch.morph_count as i64 }
+            let nkeys = samp.times.len
+            let mult: i64 = if samp.interp == ac.Interp.CubicSpline { 3 } else { 1 }
+            if samp.values.len != nkeys * mc * mult {
+                cb.free()
+                return err(InterchangeError.InvalidChannel)
+            }
+            // Unpack per-target morph tracks (sub_index = 0..mc-1)
+            var tmp = vec.Vec.new[f64](alloc)
+            defer tmp.free()
+            loop m_idx in 0..mc {
+                tmp.len = 0
+                loop k in 0..nkeys {
+                    if mult == 3 {
+                        // glTF CUBICSPLINE layout per key: [in_0..in_{mc-1}, val_0..val_{mc-1}, out_0..out_{mc-1}]
+                        let base = k * mc * 3
+                        tmp.push(samp.values[base + m_idx])
+                        tmp.push(samp.values[base + mc + m_idx])
+                        tmp.push(samp.values[base + mc * 2 + m_idx])
+                    } else {
+                        tmp.push(samp.values[k * mc + m_idx])
+                    }
+                }
+                if !cb.add_morph(target, m_idx as u32, samp.interp, samp.times, tmp.ptr[0..tmp.len]) {
+                    cb.free()
+                    return err(InterchangeError.ClipBuildFailed)
+                }
+            }
+        }
+    }
+
+    let c = cb.build() catch { return err(InterchangeError.ClipBuildFailed) }
+    return ok(c)
+}
+
+// ===========================================================================
+// Pure-Strata Base64 & glTF 2.0 Fixture JSON Generator
+// ===========================================================================
+
+fn push_str(out: *vec.Vec[u8], s: str) {
+    loop i in 0..s.len { out.push(s[i]) }
+}
+
+fn push_base64(out: *vec.Vec[u8], data: []u8) {
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var i: i64 = 0
+    loop i < data.len {
+        let b0 = data[i] as u32
+        let has1 = i + 1 < data.len
+        let has2 = i + 2 < data.len
+        let b1: u32 = if has1 { data[i + 1] as u32 } else { 0 }
+        let b2: u32 = if has2 { data[i + 2] as u32 } else { 0 }
+        let trip = (b0 << 16) | (b1 << 8) | b2
+        out.push(tbl[((trip >> 18) & 63) as i64])
+        out.push(tbl[((trip >> 12) & 63) as i64])
+        out.push(if has1 { tbl[((trip >> 6) & 63) as i64] } else { '=' as u8 })
+        out.push(if has2 { tbl[(trip & 63) as i64] } else { '=' as u8 })
+        i += 3
+    }
+}
+
+fn push_f32_le(buf: *vec.Vec[u8], v: f32) {
+    let bits = v as u32 // bitcast via unsafe pointer below
+    _ = bits
+    let p = &v as *u8
+    loop i in 0..4 { buf.push(p[i]) }
+}
+
+/// Builds a self-contained, spec-compliant glTF 2.0 JSON document with an embedded base64
+/// binary buffer for an asymmetric 2-joint rig + animated rotation track.
+/// Caller owns the returned `vec.Vec[u8]`.
+up fn build_asymmetric_gltf2_fixture(alloc: mem.Allocator) -> vec.Vec[u8] {
+    var bin = vec.Vec.new[u8](alloc)
+    defer bin.free()
+    // Buffer layout (24 bytes):
+    //   0..8:   times [0.0f, 1.0f] (2 x f32 = 8 bytes)
+    //   8..40:  rotations [0,0,0,1,  0, 0.70710678, 0, 0.70710678] (2 x vec4 f32 = 32 bytes)
+    push_f32_le(&bin, 0.0 as f32)
+    push_f32_le(&bin, 1.0 as f32)
+    push_f32_le(&bin, 0.0 as f32); push_f32_le(&bin, 0.0 as f32); push_f32_le(&bin, 0.0 as f32); push_f32_le(&bin, 1.0 as f32)
+    push_f32_le(&bin, 0.0 as f32); push_f32_le(&bin, 0.70710678 as f32); push_f32_le(&bin, 0.0 as f32); push_f32_le(&bin, 0.70710678 as f32)
+
+    var out = vec.Vec.new[u8](alloc)
+    push_str(&out, "{\n  \"asset\": { \"version\": \"2.0\", \"generator\": \"Strata kit.anim\" },\n")
+    push_str(&out, "  \"scene\": 0,\n  \"scenes\": [ { \"nodes\": [0] } ],\n")
+    push_str(&out, "  \"nodes\": [\n")
+    push_str(&out, "    { \"name\": \"base\", \"translation\": [0.0, 0.5, 0.0], \"children\": [1] },\n")
+    push_str(&out, "    { \"name\": \"arm_asym\", \"translation\": [1.2, 0.3, -0.4] }\n")
+    push_str(&out, "  ],\n")
+    push_str(&out, "  \"buffers\": [ { \"byteLength\": 40, \"uri\": \"data:application/octet-stream;base64,")
+    push_base64(&out, bin.ptr[0..bin.len])
+    push_str(&out, "\" } ],\n")
+    push_str(&out, "  \"bufferViews\": [\n")
+    push_str(&out, "    { \"buffer\": 0, \"byteOffset\": 0, \"byteLength\": 8 },\n")
+    push_str(&out, "    { \"buffer\": 0, \"byteOffset\": 8, \"byteLength\": 32 }\n")
+    push_str(&out, "  ],\n")
+    push_str(&out, "  \"accessors\": [\n")
+    push_str(&out, "    { \"bufferView\": 0, \"componentType\": 5126, \"count\": 2, \"type\": \"SCALAR\", \"min\": [0.0], \"max\": [1.0] },\n")
+    push_str(&out, "    { \"bufferView\": 1, \"componentType\": 5126, \"count\": 2, \"type\": \"VEC4\" }\n")
+    push_str(&out, "  ],\n")
+    push_str(&out, "  \"animations\": [ {\n")
+    push_str(&out, "    \"name\": \"yaw_90\",\n")
+    push_str(&out, "    \"samplers\": [ { \"input\": 0, \"interpolation\": \"LINEAR\", \"output\": 1 } ],\n")
+    push_str(&out, "    \"channels\": [ { \"sampler\": 0, \"target\": { \"node\": 0, \"path\": \"rotation\" } } ]\n")
+    push_str(&out, "  } ]\n}\n")
+    return out
+}

@@ -1,0 +1,531 @@
+//! Windows-native path manipulation (handles both '\' and '/').
+//! Slice functions (basename, dirname, extension, stem) are zero-copy.
+//! Allocating functions (join, with_ext, normalize) return NUL-terminated Arena strings
+//! ready to pass directly to std.fs and Win32 APIs.
+
+use std.mem
+use std.vec
+test use std.str as s
+test use std.str
+
+up fn is_sep(c: u8) -> bool {
+    return c == '\\' || c == '/'
+}
+
+fn is_alpha(c: u8) -> bool {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+up fn is_abs(p: str) -> bool {
+    if p.len == 0 {
+        return false
+    }
+    if is_sep(p[0]) {
+        return true
+    }
+    if p.len >= 3 && is_alpha(p[0]) && p[1] == ':' && is_sep(p[2]) {
+        return true
+    }
+    return false
+}
+
+/// 2 if `p` starts with a drive (`C:`), else 0. A drive with no separator after it
+/// (`C:file.txt`) names a path relative to that drive's current directory.
+fn drive_len(p: str) -> i64 {
+    if p.len >= 2 && is_alpha(p[0]) && p[1] == ':' {
+        return 2
+    }
+    return 0
+}
+
+/// The length of the share prefix `\\server\share` at the start of `p`, without the
+/// separator after it; 0 if `p` does not start with one.
+fn share_len(p: str) -> i64 {
+    if p.len < 2 || !is_sep(p[0]) || !is_sep(p[1]) {
+        return 0
+    }
+    var i: i64 = 2
+    loop i < p.len && !is_sep(p[i]) {
+        i += 1
+    }
+    if i < p.len {
+        i += 1
+    }
+    loop i < p.len && !is_sep(p[i]) {
+        i += 1
+    }
+    return i
+}
+
+fn trim_trailing_seps(p: str) -> i64 {
+    var end = p.len
+    loop end > 1 && is_sep(p[end - 1]) {
+        if end == 3 && is_alpha(p[0]) && p[1] == ':' {
+            break
+        }
+        end -= 1
+    }
+    return end
+}
+
+up fn basename(p: str) -> str {
+    let end = trim_trailing_seps(p)
+    if end == 0 {
+        return ""
+    }
+    // The drive of `C:file.txt` is not part of the name.
+    let start = drive_len(p)
+    var i = end - 1
+    loop i >= start {
+        if is_sep(p[i]) {
+            return p[(i + 1)..end]
+        }
+        i -= 1
+    }
+    if start >= end {
+        return ""
+    }
+    return p[start..end]
+}
+
+up fn dirname(p: str) -> str {
+    let end = trim_trailing_seps(p)
+    if end == 0 {
+        return "."
+    }
+    var i = end - 1
+    loop i >= 0 {
+        if is_sep(p[i]) {
+            if i == 0 {
+                return p[0..1]
+            }
+            if i == 2 && is_alpha(p[0]) && p[1] == ':' {
+                return p[0..3]
+            }
+            return p[0..i]
+        }
+        i -= 1
+    }
+    // `C:file.txt` is in the current directory of drive C:, which is written `C:`.
+    if drive_len(p) > 0 {
+        return p[0..2]
+    }
+    return "."
+}
+
+// A name made only of dots (`.`, `..`, `...`) is a whole name: none of its dots starts an
+// extension.
+fn is_dotdot(name: str) -> bool {
+    if name.len == 0 {
+        return false
+    }
+    loop i in 0..name.len {
+        if name[i] != '.' {
+            return false
+        }
+    }
+    return true
+}
+
+up fn extension(p: str) -> str {
+    let base = basename(p)
+    if base.len <= 1 {
+        return ""
+    }
+    var i = base.len - 1
+    loop i > 0 {
+        if base[i] == '.' {
+            return base[(i + 1)..base.len]
+        }
+        i -= 1
+    }
+    return ""
+}
+
+up fn stem(p: str) -> str {
+    let base = basename(p)
+    if base.len <= 1 || is_dotdot(base) {
+        return base
+    }
+    var i = base.len - 1
+    loop i > 0 {
+        if base[i] == '.' {
+            return base[0..i]
+        }
+        i -= 1
+    }
+    return base
+}
+
+fn copy_z(s: str, arena: mem.Allocator) -> str {
+    let buf = mem.alloc_bytes(arena, s.len + 1)
+    var i: i64 = 0
+    loop i < s.len {
+        buf[i] = s[i]
+        i += 1
+    }
+    buf[s.len] = 0
+    return buf[0..s.len]
+}
+
+/// `a` then `b`, in one string.
+fn concat_z(a: str, b: str, arena: mem.Allocator) -> str {
+    let buf = mem.alloc_bytes(arena, a.len + b.len + 1)
+    loop i in 0..a.len {
+        buf[i] = a[i]
+    }
+    loop i in 0..b.len {
+        buf[a.len + i] = b[i]
+    }
+    buf[a.len + b.len] = 0
+    return buf[0..(a.len + b.len)]
+}
+
+fn same_letter(x: u8, y: u8) -> bool {
+    let lx = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+    let ly = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+    return lx == ly
+}
+
+up fn join(a: str, b: str, arena: mem.Allocator) -> str {
+    if b.len == 0 {
+        return copy_z(a, arena)
+    }
+    if a.len == 0 {
+        return copy_z(b, arena)
+    }
+    // `b` with a drive stands on its own, except a drive-relative `b` (`C:x`) on the drive
+    // `a` is on, which goes on after `a`.
+    let bd = drive_len(b)
+    if bd > 0 {
+        let rooted = b.len > 2 && is_sep(b[2])
+        if rooted || drive_len(a) == 0 || !same_letter(a[0], b[0]) {
+            return copy_z(b, arena)
+        }
+        return join(a, b[2..b.len], arena)
+    }
+    // `b` from the root (`\tmp`) is on the drive or share `a` is on.
+    if is_sep(b[0]) {
+        if share_len(b) > 0 {
+            return copy_z(b, arena)
+        }
+        var keep = share_len(a)
+        if keep == 0 {
+            keep = drive_len(a)
+        }
+        return concat_z(a[0..keep], b, arena)
+    }
+    // A bare drive (`C:`) takes `b` with no separator: `C:x` is relative to that drive.
+    if a.len == 2 && drive_len(a) == 2 {
+        return concat_z(a, b, arena)
+    }
+    // Trailing separators go, but not the one that is the root ("/", "\", "C:\").
+    let a_end = trim_trailing_seps(a)
+    let need_sep = !is_sep(a[a_end - 1])
+    let total = a_end + (if need_sep { 1 } else { 0 }) + b.len
+    let buf = mem.alloc_bytes(arena, total + 1)
+    var pos: i64 = 0
+    var i: i64 = 0
+    loop i < a_end {
+        buf[pos] = a[i]
+        pos += 1
+        i += 1
+    }
+    if need_sep {
+        buf[pos] = '\\'
+        pos += 1
+    }
+    i = 0
+    loop i < b.len {
+        buf[pos] = b[i]
+        pos += 1
+        i += 1
+    }
+    buf[pos] = 0
+    return buf[0..pos]
+}
+
+up fn with_ext(p: str, new_ext: str, arena: mem.Allocator) -> str {
+    let end = trim_trailing_seps(p)
+    var cut = end
+    let base = basename(p)
+    // Where the name starts: after the last separator, or after a drive.
+    let name_start = end - base.len
+    var i = end - 1
+    if is_dotdot(base) {
+        // Nothing to replace: a name of dots alone has no extension.
+        i = -1
+    }
+    loop i >= name_start {
+        if p[i] == '.' {
+            // A dot that starts the name (`.profile`) does not start an extension.
+            if i > name_start {
+                cut = i
+            }
+            break
+        }
+        i -= 1
+    }
+    let add_dot = new_ext.len > 0
+    let total = cut + (if add_dot { 1 + new_ext.len } else { 0 })
+    let buf = mem.alloc_bytes(arena, total + 1)
+    var pos: i64 = 0
+    var k: i64 = 0
+    loop k < cut {
+        buf[pos] = p[k]
+        pos += 1
+        k += 1
+    }
+    if add_dot {
+        buf[pos] = '.'
+        pos += 1
+        k = 0
+        loop k < new_ext.len {
+            buf[pos] = new_ext[k]
+            pos += 1
+            k += 1
+        }
+    }
+    buf[pos] = 0
+    return buf[0..pos]
+}
+
+up fn normalize(p: str, arena: mem.Allocator) -> str {
+    if p.len == 0 {
+        return copy_z(".", arena)
+    }
+    var prefix: str = ""
+    var idx: i64 = 0
+    var rooted = false
+    // Leading names that `..` cannot remove: the server and share of a UNC path.
+    var keep: i64 = 0
+
+    if p.len >= 2 && is_sep(p[0]) && is_sep(p[1]) && !(p.len >= 3 && is_sep(p[2])) {
+        // UNC path `\\server\share\...` (also `\\.\` and `\\?\`): exactly two leading
+        // separators, and both stay. One is the prefix here, the other is the root's.
+        prefix = "\\"
+        idx = 2
+        rooted = true
+        keep = 2
+    } else if p.len >= 2 && is_alpha(p[0]) && p[1] == ':' {
+        if p.len >= 3 && is_sep(p[2]) {
+            prefix = p[0..2]
+            idx = 3
+            rooted = true
+        } else {
+            prefix = p[0..2]
+            idx = 2
+        }
+    } else if is_sep(p[0]) {
+        rooted = true
+        idx = 1
+    }
+
+    var parts = vec.Vec.new[str](&mem.heap)
+    defer parts.free()
+
+    loop idx < p.len {
+        loop idx < p.len && is_sep(p[idx]) {
+            idx += 1
+        }
+        if idx >= p.len {
+            break
+        }
+        let start = idx
+        loop idx < p.len && !is_sep(p[idx]) {
+            idx += 1
+        }
+        let seg = p[start..idx]
+        if parts.len < keep {
+            // Server and share are names, whatever they look like (`\\.\pipe\x`).
+            parts.push(seg)
+            continue
+        }
+        if seg.len == 1 && seg[0] == '.' {
+            continue
+        }
+        if seg.len == 2 && seg[0] == '.' && seg[1] == '.' {
+            if parts.len > keep {
+                let top = parts.ptr[parts.len - 1]
+                if !(top.len == 2 && top[0] == '.' && top[1] == '.') {
+                    let _ = parts.pop()
+                    continue
+                }
+            }
+            if !rooted {
+                parts.push(seg)
+            }
+            continue
+        }
+        parts.push(seg)
+    }
+
+    // Measure output length
+    var total = prefix.len + (if rooted { 1 } else { 0 })
+    var i: i64 = 0
+    loop i < parts.len {
+        if i > 0 {
+            total += 1
+        }
+        total += parts.ptr[i].len
+        i += 1
+    }
+    if total == 0 {
+        return copy_z(".", arena)
+    }
+
+    let buf = mem.alloc_bytes(arena, total + 1)
+    var pos: i64 = 0
+    i = 0
+    loop i < prefix.len {
+        buf[pos] = prefix[i]
+        pos += 1
+        i += 1
+    }
+    if rooted {
+        buf[pos] = '\\'
+        pos += 1
+    }
+    i = 0
+    loop i < parts.len {
+        if i > 0 {
+            buf[pos] = '\\'
+            pos += 1
+        }
+        let seg = parts.ptr[i]
+        var k: i64 = 0
+        loop k < seg.len {
+            buf[pos] = seg[k]
+            pos += 1
+            k += 1
+        }
+        i += 1
+    }
+    buf[pos] = 0
+    return buf[0..pos]
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "path windows manipulation" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    assert(is_abs("C:\\Users\\Weaver\\strata.str"))
+    assert(is_abs("C:/Users/demo.str"))
+    assert(!is_abs("src\\main.str"))
+
+    assert(s.eq(basename("C:\\proj\\src\\main.str"), "main.str"))
+    assert(s.eq(dirname("C:\\proj\\src\\main.str"), "C:\\proj\\src"))
+    assert(s.eq(dirname("C:\\main.str"), "C:\\"))
+    assert(s.eq(extension("C:\\proj\\src\\main.str"), "str"))
+    assert(s.eq(extension(".gitignore"), ""))
+    assert(s.eq(stem("C:\\proj\\src\\main.str"), "main"))
+
+    let joined = join("C:\\proj\\src", "main.str", &arena)
+    assert(s.eq(joined, "C:\\proj\\src\\main.str"))
+
+    let exe = with_ext(joined, "exe", &arena)
+    assert(s.eq(exe, "C:\\proj\\src\\main.exe"))
+
+    let norm = normalize("C:/proj//src/../bin/./app.exe", &arena)
+    assert(s.eq(norm, "C:\\proj\\bin\\app.exe"))
+
+    outln(norm)
+    assert(same_text(printed(), "C:\\proj\\bin\\app.exe\n"))
+}
+
+test var fails: i64 = 0
+
+test fn eq(label: str, got: str, want: str) {
+    var same = got.len == want.len
+    if same {
+        loop i in 0..got.len {
+            if got[i] != want[i] { same = false }
+        }
+    }
+    out(if same { "ok     " } else { "WRONG  " })
+    out(label)
+    out(" = ")
+    out(got)
+    if !same {
+        out("     expected ")
+        out(want)
+        fails += 1
+    }
+    outln("")
+}
+
+test "bug99 drive relative and root relative paths and names of dots" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    // expected values are Python's ntpath
+    eq("join(\"C:\", \"x\")", join("C:", "x", &arena), "C:x")
+    eq("join(\"dir\", \"C:x\")", join("dir", "C:x", &arena), "C:x")
+    eq("join(\"D:\\proj\", \"\\tmp\")", join("D:\\proj", "\\tmp", &arena), "D:\\tmp")
+    eq("dirname(\"C:file.txt\")", dirname("C:file.txt"), "C:")
+    eq("basename(\"C:file.txt\")", basename("C:file.txt"), "file.txt")
+    eq("stem(\"C:file.txt\")", stem("C:file.txt"), "file")
+    eq("stem(\"C:..\")", stem("C:.."), "..")
+    eq("with_ext(\"C:.profile\", \"bak\")", with_ext("C:.profile", "bak", &arena), "C:.profile.bak")
+    // not drive related: the name "..." loses a dot and becomes the parent directory
+    eq("stem(\"...\")", stem("..."), "...")
+    eq("with_ext(\"a\\...\", \"\")", with_ext("a\\...", "", &arena), "a\\...")
+    out("fails ")
+    outln_i64(fails)
+    let shown = printed()
+    assert(str.ends_with(shown, "fails 0\n"))
+}

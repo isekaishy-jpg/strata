@@ -1,0 +1,1271 @@
+//! Windows, their event queue and input state.
+//!
+//! An `App` owns the OS connection: it creates windows, turns raw OS messages into a
+//! queue of `event.Event`s, and tracks which keys/buttons are held. Pull input and
+//! lifecycle events with `poll`/`wait`. An optional native paint handler runs during
+//! native painting so applications can draw while the user resizes a window.
+//!
+//!     let a = app.App.new(&mem.heap) catch { return 1 }
+//!     defer a.free()
+//!     let win = a.create_window(app.WindowConfig { title: "Hello" }) catch { return 2 }
+//!     var ev = app.Event { window: 0, mods: 0, kind: app.EventKind.RedrawRequested }
+//!     loop a.window_count() > 0 && !a.should_exit() {
+//!         if !a.wait(&ev, -1) { continue }
+//!         match ev.kind {
+//!             app.EventKind.CloseRequested => a.close_window(ev.window)
+//!             _ => {}
+//!         }
+//!     }
+//!
+//! Conventions
+//!  * Every size and coordinate is in physical pixels (the process opts into per-monitor
+//!    DPI awareness). `scale_factor` converts to logical units.
+//!  * An `App` and its windows must be used from the thread that created the `App`.
+//!  * `App` is allocated from the allocator given to `App.new`, with its queue and windows,
+//!    and never moves; keep the pointer `App.new` returns.
+//!  * Key and button state is derived from the events you receive, so it is exactly as
+//!    current as your event processing. Focus loss releases everything (with synthetic
+//!    release events) so nothing gets stuck.
+//!  * Alt+F10 style menu activation is suppressed; Alt+F4 and Alt+Space still work.
+
+use std.mem
+use std.iter
+use std.vec
+use std.windows.Win32.UI.WindowsAndMessaging as wm
+use std.windows.Win32.UI.Input.Ime as imm
+use std.windows.Win32.Foundation as fnd
+use kit.window.raw_mouse
+use kit.window.frame
+use kit.window.paint
+use kit.window.icon
+use kit.window.ime
+use kit.window.sys
+use kit.window.keys
+use kit.window.event
+
+up use kit.window.event
+up use kit.window.icon.WindowIcon
+up use kit.window.frame.CornerStyle
+up use kit.window.paint.PaintCanvas
+up use kit.window.paint.PaintHandler
+
+up type WindowErr =
+    | WakeCreationFailed
+    | ClassRegistrationFailed
+    | WindowCreationFailed
+    | OutOfMemory
+    | IconCreationFailed
+
+/// How a new window should look. Every field has a default.
+up type WindowConfig = {
+    title: str = "Strata",
+    icon: WindowIcon = WindowIcon.SystemDefault,
+    /// Client-area size in pixels.
+    width: i64 = 800,
+    height: i64 = 600,
+    /// Outer top-left in screen pixels; the default lets the OS choose.
+    x: i64 = -2147483648,
+    y: i64 = -2147483648,
+    resizable: bool = true,
+    /// false gives a borderless popup.
+    decorated: bool = true,
+    /// Give the app the full window surface, including its title bar. Overrides decorated.
+    custom_chrome: bool = false,
+    corner_style: CornerStyle = CornerStyle.SystemDefault,
+    visible: bool = true,
+    /// Minimum client size while resizing (0 = no limit).
+    min_width: i64 = 0,
+    min_height: i64 = 0,
+}
+
+let INITIAL_QUEUE_CAP: i64 = 1024
+
+/// What draws a window during native painting, and the data it is given.
+type Painter = { draw: paint.PaintHandler, data: *u8 }
+
+type WinState = {
+    app: *App,
+    id: i64,
+    slot: i64,
+    hwnd: *u8,
+    style: u32,
+    custom_chrome: bool,
+    drag_area: frame.DragArea,
+    corners: frame.Corners,
+    icons: icon.Handles,
+    painter: ?Painter,
+    sizing: bool,
+    width: i64,
+    height: i64,
+    min_w: i64,
+    min_h: i64,
+    /// false until `create_window` finishes, so creation-time messages stay silent.
+    created: bool,
+    focused: bool,
+    minimized: bool,
+    mouse_inside: bool,
+    fullscreen: bool,
+    saved: sys.SavedWindow,
+    high_surrogate: u32,
+    raw_motion: bool,
+    ime_enabled: bool,
+    composing: bool,
+    has_caret: bool,
+    caret: fnd.RECT,
+}
+
+up type App = {
+    alloc: mem.Allocator,
+    events: *event.Event,
+    capacity: i64,
+    head: i64,
+    count: i64,
+    dropped: i64,
+    windows: vec.Vec[*WinState],
+    last_window_id: i64,
+    keys: [256]u8,
+    buttons: [5]u8,
+    key_window: i64,
+    button_window: i64,
+    // Delivered state backs the polling API. The window procedure may already have
+    // received another transition synchronously before the consumer sees this one.
+    delivered_keys: [256]u8,
+    delivered_buttons: [5]u8,
+    delivered_mods: keys.Mods,
+    delivered_mouse: event.Point,
+    delivered_mouse_window: i64,
+    mouse_x: i64,
+    mouse_y: i64,
+    mouse_window: i64,
+    focused_window: i64,
+    confined_window: i64,
+    cursor_visible: bool,
+    exit_requested: bool,
+    wake_signal: ?*u8,
+    wake_pending: bool,
+    // The text of the event delivered last, freed when the next one is.
+    delivered_text: str,
+}
+
+// `wake_signal` of a `App` whose `wake_signal` is set: using one without is a bug.
+fn wake_signal_of(owner: *App) -> *u8 {
+    let p = owner.wake_signal
+    if p == null {
+        panic("a App used without its wake_signal")
+    }
+    return p
+}
+
+// ---------------------------------------------------------------------------
+// Small decoders for packed message parameters
+// ---------------------------------------------------------------------------
+
+fn lo_signed(v: i64) -> i64 {
+    return ((v & 0xFFFF) as i16) as i64
+}
+
+fn hi_signed(v: i64) -> i64 {
+    return (((v >> 16) & 0xFFFF) as i16) as i64
+}
+
+fn lo_unsigned(v: i64) -> i64 {
+    return v & 0xFFFF
+}
+
+fn hi_unsigned(v: i64) -> i64 {
+    return (v >> 16) & 0xFFFF
+}
+
+// ---------------------------------------------------------------------------
+// Input state
+// ---------------------------------------------------------------------------
+
+fn state_mods(app: *App) -> keys.Mods {
+    var m: keys.Mods = 0
+    if app.keys[keys.LSHIFT] != 0 || app.keys[keys.RSHIFT] != 0 { m = m | keys.MOD_SHIFT }
+    if app.keys[keys.LCTRL] != 0 || app.keys[keys.RCTRL] != 0 { m = m | keys.MOD_CTRL }
+    if app.keys[keys.LALT] != 0 || app.keys[keys.RALT] != 0 { m = m | keys.MOD_ALT }
+    if app.keys[keys.LSUPER] != 0 || app.keys[keys.RSUPER] != 0 { m = m | keys.MOD_SUPER }
+    return m
+}
+
+// ---------------------------------------------------------------------------
+// Event queue (ring buffer with coalescing of "latest value wins" events)
+// ---------------------------------------------------------------------------
+
+/// Small integer per event variant; used only to decide coalescing.
+fn kind_tag(k: event.EventKind) -> i64 {
+    match k {
+        event.EventKind.Resized(w, h) => return 1
+        event.EventKind.Moved(x, y) => return 2
+        event.EventKind.MouseMoved(x, y) => return 3
+        event.EventKind.RedrawRequested => return 4
+        _ => return 0
+    }
+}
+
+/// The text an event owns: an IME string, in a block of its own length from the App's
+/// allocator.
+fn text_of(k: event.EventKind) -> str {
+    match k {
+        event.EventKind.ImePreedit(s, cursor) => return s
+        event.EventKind.ImeCommit(s) => return s
+        _ => {}
+    }
+    return ""
+}
+
+fn free_text(app: *App, s: str) {
+    if s.len > 0 { app.alloc.free(s.ptr, s.len as u64, 8) }
+}
+
+fn push_event(app: *App, ev: event.Event) {
+    let tag = kind_tag(ev.kind)
+    if tag != 0 && app.count > 0 {
+        // A newer resize/move/mouse-move/redraw replaces an identical pending one.
+        let last = &app.events[(app.head + app.count - 1) % app.capacity]
+        if last.window == ev.window && kind_tag(last.kind) == tag {
+            last.* = ev
+            return
+        }
+    }
+    if app.count == app.capacity {
+        let capacity = app.capacity * 2
+        let events = mem.alloc_bytes(app.alloc, capacity * sizeof(event.Event)) as *event.Event
+        loop i in 0..app.count {
+            events[i] = app.events[(app.head + i) % app.capacity]
+        }
+        mem.free_array[event.Event](app.alloc, app.events, app.capacity)
+        app.events = events
+        app.head = 0
+        app.capacity = capacity
+    }
+    app.events[(app.head + app.count) % app.capacity] = ev
+    app.count += 1
+}
+
+fn pop_event(app: *App, out: *event.Event) -> bool {
+    if app.count == 0 {
+        return false
+    }
+    free_text(app, app.delivered_text)
+    out.* = app.events[app.head]
+    app.delivered_text = text_of(out.kind)
+    app.head = (app.head + 1) % app.capacity
+    app.count -= 1
+    app.delivered_mods = out.mods
+    match out.kind {
+        event.EventKind.Wake => app.wake_pending = false
+        event.EventKind.KeyDown(k, sc, repeat) => { if k != keys.UNKNOWN { app.delivered_keys[k] = 1 } }
+        event.EventKind.KeyUp(k, sc) => { if k != keys.UNKNOWN { app.delivered_keys[k] = 0 } }
+        event.EventKind.MouseDown(b, x, y) => {
+            app.delivered_buttons[event.button_index(b)] = 1
+            app.delivered_mouse = event.Point { x: x, y: y }
+            app.delivered_mouse_window = out.window
+        }
+        event.EventKind.MouseUp(b, x, y) => {
+            app.delivered_buttons[event.button_index(b)] = 0
+            app.delivered_mouse = event.Point { x: x, y: y }
+            app.delivered_mouse_window = out.window
+        }
+        event.EventKind.MouseMoved(x, y) => {
+            app.delivered_mouse = event.Point { x: x, y: y }
+            app.delivered_mouse_window = out.window
+        }
+        event.EventKind.MouseLeft => { if app.delivered_mouse_window == out.window { app.delivered_mouse_window = 0 } }
+        event.EventKind.Destroyed => { if app.delivered_mouse_window == out.window { app.delivered_mouse_window = 0 } }
+        _ => {}
+    }
+    return true
+}
+
+fn emit_event(st: *WinState, kind: event.EventKind, double_click: bool) {
+    if !st.created {
+        free_text(st.app, text_of(kind))
+        return
+    }
+    let app = st.app
+    push_event(app, event.Event { window: st.id, mods: state_mods(app), kind: kind, double_click: double_click })
+}
+
+fn emit(st: *WinState, kind: event.EventKind) { emit_event(st, kind, false) }
+
+fn press_key(st: *WinState, key: keys.Key, scancode: i64, repeat: bool) {
+    if key != keys.UNKNOWN {
+        st.app.key_window = st.id
+        st.app.keys[key] = 1
+    }
+    emit(st, event.EventKind.KeyDown(key, scancode, repeat))
+}
+
+fn release_key(st: *WinState, key: keys.Key, scancode: i64) {
+    if key != keys.UNKNOWN {
+        st.app.keys[key] = 0
+    }
+    emit(st, event.EventKind.KeyUp(key, scancode))
+}
+
+fn any_button_down(app: *App) -> bool {
+    var i: i64 = 0
+    loop i < 5 {
+        if app.buttons[i] != 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn press_button(st: *WinState, b: event.MouseButton, x: i64, y: i64, double_click: bool) {
+    let app = st.app
+    if app.button_window != st.id {
+        sys.capture_mouse(st.hwnd)
+    }
+    app.button_window = st.id
+    app.buttons[event.button_index(b)] = 1
+    app.mouse_x = x
+    app.mouse_y = y
+    app.mouse_window = st.id
+    emit_event(st, event.EventKind.MouseDown(b, x, y), double_click)
+}
+
+fn release_button(st: *WinState, b: event.MouseButton, x: i64, y: i64) {
+    let app = st.app
+    app.buttons[event.button_index(b)] = 0
+    app.mouse_x = x
+    app.mouse_y = y
+    emit(st, event.EventKind.MouseUp(b, x, y))
+    if !any_button_down(app) {
+        app.button_window = 0
+        sys.release_window_capture(st.hwnd)
+    }
+}
+
+fn release_buttons(st: *WinState) {
+    let app = st.app
+    if app.button_window != st.id { return }
+    emit(st, event.EventKind.MouseCaptureLost)
+    app.button_window = 0
+    loop button in event.MouseButton.variants() {
+        let b = event.button_index(button)
+        if app.buttons[b] != 0 {
+            app.buttons[b] = 0
+            emit(st, event.EventKind.MouseUp(button, app.mouse_x, app.mouse_y))
+        }
+    }
+}
+
+fn release_everything(st: *WinState) {
+    let app = st.app
+    if app.key_window == st.id {
+        var k: i64 = 0
+        loop k < 256 {
+            if app.keys[k] != 0 {
+                app.keys[k] = 0
+                emit(st, event.EventKind.KeyUp(k as keys.Key, 0))
+            }
+            k += 1
+        }
+        app.key_window = 0
+    }
+    release_buttons(st)
+}
+
+// ---------------------------------------------------------------------------
+// Window procedure
+// ---------------------------------------------------------------------------
+
+fn handle_key(st: *WinState, down: bool, wp: u64, lp: i64) {
+    let vk = wp as u32
+    let scancode = hi_unsigned(lp) & 0xFF
+    let extended = ((lp >> 24) & 1) != 0
+    let repeat = ((lp >> 30) & 1) != 0
+    let key = keys.key_from_vk(vk, scancode as u32, extended)
+    var sc = scancode
+    if extended {
+        sc = sc | 0x100
+    }
+    if down {
+        press_key(st, key, sc, repeat)
+    } else {
+        release_key(st, key, sc)
+    }
+}
+
+fn handle_char(st: *WinState, wp: u64) {
+    let ch = wp as u32
+    if ch < 32 || ch == 127 {
+        return
+    }
+    if ch >= 0xD800 && ch <= 0xDBFF {
+        st.high_surrogate = ch
+        return
+    }
+    var cp = ch
+    if ch >= 0xDC00 && ch <= 0xDFFF {
+        if st.high_surrogate == 0 {
+            return
+        }
+        cp = 0x10000 + ((st.high_surrogate - 0xD800) << 10) + (ch - 0xDC00)
+    }
+    st.high_surrogate = 0
+    emit(st, event.EventKind.Char(cp))
+}
+
+fn handle_mouse_move(st: *WinState, lp: i64) {
+    let app = st.app
+    let x = lo_signed(lp)
+    let y = hi_signed(lp)
+    if !st.mouse_inside {
+        st.mouse_inside = true
+        sys.track_mouse_leave(st.hwnd)
+        emit(st, event.EventKind.MouseEntered)
+    }
+    app.mouse_x = x
+    app.mouse_y = y
+    app.mouse_window = st.id
+    emit(st, event.EventKind.MouseMoved(x, y))
+}
+
+fn handle_size(st: *WinState, wp: u64, lp: i64) {
+    if wp as u32 == sys.SIZE_MINIMIZED {
+        if !st.minimized {
+            st.minimized = true
+            emit(st, event.EventKind.Minimized(true))
+        }
+        return
+    }
+    st.width = lo_unsigned(lp)
+    st.height = hi_unsigned(lp)
+    if st.minimized {
+        st.minimized = false
+        emit(st, event.EventKind.Minimized(false))
+    }
+    emit(st, event.EventKind.Resized(st.width, st.height))
+}
+
+fn finish_destroy(st: *WinState) {
+    let app = st.app
+    if app.confined_window == st.id {
+        sys.clip_cursor(st.hwnd, false)
+        app.confined_window = 0
+    }
+    if app.focused_window == st.id {
+        app.focused_window = 0
+    }
+    if app.mouse_window == st.id {
+        app.mouse_window = 0
+    }
+    app.windows.len -= 1
+    if st.slot != app.windows.len {
+        let moved = app.windows.ptr[app.windows.len]
+        app.windows.ptr[st.slot] = moved
+        moved.slot = st.slot
+    }
+    if st.raw_motion { raw_mouse.release() }
+    st.icons.release()
+    mem.free_array[WinState](app.alloc, st, 1)
+}
+
+fn start_ime(st: *WinState) {
+    if !st.composing {
+        st.composing = true
+        emit(st, event.EventKind.ImeStarted)
+    }
+}
+
+fn end_ime(st: *WinState) {
+    if st.composing {
+        st.composing = false
+        emit(st, event.EventKind.ImeEnded)
+    }
+}
+
+fn composition(st: *WinState, flags: i64) -> bool {
+    let ctx = imm.ImmGetContext(st.hwnd)
+    if ctx == null { return false }
+    defer imm.ImmReleaseContext(st.hwnd, ctx)
+    var text = ime.Text {}
+    if (flags & imm.GCS_RESULTSTR as i64) != 0 {
+        if !ime.read(ctx, imm.GCS_RESULTSTR, st.app.alloc, &text) { return false }
+        start_ime(st)
+        emit(st, event.EventKind.ImeCommit(text.value))
+    }
+    if (flags & ((imm.GCS_COMPSTR | imm.GCS_CURSORPOS) as i64)) != 0 {
+        if ime.read(ctx, imm.GCS_COMPSTR, st.app.alloc, &text) {
+            start_ime(st)
+            emit(st, event.EventKind.ImePreedit(text.value, text.cursor))
+        }
+    }
+    if flags == 0 && st.composing { emit(st, event.EventKind.ImePreedit("", null)) }
+    return true
+}
+
+fn handle_message(st: *WinState, msg: u32, wp: u64, lp: i64) -> i64 {
+    let h = st.hwnd
+    let app = st.app
+
+    if st.custom_chrome {
+        if msg == wm.WM_NCCALCSIZE {
+            if !st.fullscreen && sys.is_maximized(h) { frame.maximized_client(lp) }
+            return 0
+        }
+        if msg == wm.WM_NCPAINT { return 0 }
+        if msg == wm.WM_NCACTIVATE { return sys.def_window_proc(h, msg, wp, -1) }
+        if msg == wm.WM_NCHITTEST {
+            if st.fullscreen { return wm.HTCLIENT as i64 }
+            return frame.hit_test(h, lo_signed(lp), hi_signed(lp), (st.style & wm.WS_THICKFRAME) != 0, st.drag_area)
+        }
+        if msg == sys.MSG_GETMINMAXINFO && !st.fullscreen {
+            frame.track_bounds(h, lp, st.min_w, st.min_h)
+            return 0
+        }
+    }
+    if msg == wm.WM_INPUT && st.raw_motion && wp == 0 {
+        var delta = event.Point { x: 0, y: 0 }
+        if raw_mouse.read_delta(lp as *u8, &delta) { emit(st, event.EventKind.RawMouseMotion(delta.x, delta.y)) }
+        return sys.def_window_proc(h, msg, wp, lp)
+    }
+    if st.ime_enabled {
+        if msg == wm.WM_IME_SETCONTEXT {
+            return sys.def_window_proc(h, msg, wp, lp & ~(imm.ISC_SHOWUICOMPOSITIONWINDOW as i64))
+        }
+        if msg == wm.WM_IME_STARTCOMPOSITION {
+            start_ime(st)
+            if st.has_caret { ime.place(h, st.caret) }
+            return 0
+        }
+        if msg == wm.WM_IME_COMPOSITION && composition(st, lp) { return 0 }
+        if msg == wm.WM_IME_ENDCOMPOSITION {
+            end_ime(st)
+            return 0
+        }
+    }
+    if msg == sys.MSG_CLOSE {
+        emit(st, event.EventKind.CloseRequested)
+        return 0
+    }
+    if msg == sys.MSG_DESTROY {
+        end_ime(st)
+        release_everything(st)
+        emit(st, event.EventKind.Destroyed)
+        return 0
+    }
+    if msg == sys.MSG_NCDESTROY {
+        sys.set_userdata(h, null)
+        let r = sys.def_window_proc(h, msg, wp, lp)
+        // CreateWindowEx can send NCDESTROY before returning a creation failure.
+        // The creator still owns the unpublished allocation in that case.
+        if st.created { finish_destroy(st) }
+        return r
+    }
+    if msg == wm.WM_ENTERSIZEMOVE { st.sizing = true }
+    if msg == wm.WM_EXITSIZEMOVE { st.sizing = false }
+    if msg == sys.MSG_SIZE {
+        handle_size(st, wp, lp)
+        if st.created && st.corners.style != CornerStyle.SystemDefault {
+            frame.apply_corners(h, &st.corners, st.corners.style, st.fullscreen)
+        }
+        if app.confined_window == st.id && !st.minimized { sys.clip_cursor(h, true) }
+        if st.painter != null && st.sizing && !st.minimized { paint.update_now(h) }
+        return 0
+    }
+    if msg == sys.MSG_MOVE {
+        if app.confined_window == st.id { sys.clip_cursor(h, true) }
+        emit(st, event.EventKind.Moved(lo_signed(lp), hi_signed(lp)))
+        return 0
+    }
+    if msg == sys.MSG_SETFOCUS {
+        if st.ime_enabled && st.has_caret { ime.place(h, st.caret) }
+        st.focused = true
+        app.focused_window = st.id
+        emit(st, event.EventKind.Focused(true))
+        return 0
+    }
+    if msg == sys.MSG_KILLFOCUS {
+        end_ime(st)
+        st.focused = false
+        st.high_surrogate = 0
+        if app.confined_window == st.id {
+            sys.clip_cursor(h, false)
+            app.confined_window = 0
+        }
+        if app.focused_window == st.id {
+            app.focused_window = 0
+        }
+        release_everything(st)
+        sys.release_window_capture(h)
+        emit(st, event.EventKind.Focused(false))
+        return 0
+    }
+    if msg == sys.MSG_ERASEBKGND && st.painter != null { return 1 }
+    if msg == sys.MSG_PAINT {
+        let painter = st.painter
+        if painter != null {
+            paint.paint_window(h, painter.draw, painter.data)
+            return 0
+        }
+        sys.validate(h)
+        emit(st, event.EventKind.RedrawRequested)
+        return 0
+    }
+    if msg == sys.MSG_KEYDOWN {
+        handle_key(st, true, wp, lp)
+        return 0
+    }
+    if msg == sys.MSG_KEYUP {
+        handle_key(st, false, wp, lp)
+        return 0
+    }
+    if msg == sys.MSG_SYSKEYDOWN || msg == sys.MSG_SYSKEYUP {
+        handle_key(st, msg == sys.MSG_SYSKEYDOWN, wp, lp)
+        let vk = wp as u32
+        // Bare Alt and F10 would drop into the modal system-menu loop and freeze event
+        // delivery; everything else (Alt+F4, Alt+Space) still reaches Windows.
+        if vk == 18 || vk == 121 {
+            return 0
+        }
+        return sys.def_window_proc(h, msg, wp, lp)
+    }
+    if msg == sys.MSG_SYSCHAR {
+        if wp == 32 { return sys.def_window_proc(h, msg, wp, lp) }
+        return 0
+    }
+    if msg == sys.MSG_CHAR {
+        handle_char(st, wp)
+        return 0
+    }
+    if msg == sys.MSG_MOUSEMOVE {
+        handle_mouse_move(st, lp)
+        return 0
+    }
+    if msg == sys.MSG_LBUTTONDOWN || msg == sys.MSG_LBUTTONDBLCLK {
+        press_button(st, event.MouseButton.Left, lo_signed(lp), hi_signed(lp), msg == sys.MSG_LBUTTONDBLCLK)
+        return 0
+    }
+    if msg == sys.MSG_LBUTTONUP {
+        release_button(st, event.MouseButton.Left, lo_signed(lp), hi_signed(lp))
+        return 0
+    }
+    if msg == sys.MSG_RBUTTONDOWN || msg == sys.MSG_RBUTTONDBLCLK {
+        press_button(st, event.MouseButton.Right, lo_signed(lp), hi_signed(lp), msg == sys.MSG_RBUTTONDBLCLK)
+        return 0
+    }
+    if msg == sys.MSG_RBUTTONUP {
+        release_button(st, event.MouseButton.Right, lo_signed(lp), hi_signed(lp))
+        return 0
+    }
+    if msg == sys.MSG_MBUTTONDOWN || msg == sys.MSG_MBUTTONDBLCLK {
+        press_button(st, event.MouseButton.Middle, lo_signed(lp), hi_signed(lp), msg == sys.MSG_MBUTTONDBLCLK)
+        return 0
+    }
+    if msg == sys.MSG_MBUTTONUP {
+        release_button(st, event.MouseButton.Middle, lo_signed(lp), hi_signed(lp))
+        return 0
+    }
+    if msg == sys.MSG_XBUTTONDOWN || msg == sys.MSG_XBUTTONUP || msg == sys.MSG_XBUTTONDBLCLK {
+        var b = event.MouseButton.X1
+        if hi_unsigned(wp as i64) == 2 {
+            b = event.MouseButton.X2
+        }
+        if msg != sys.MSG_XBUTTONUP {
+            press_button(st, b, lo_signed(lp), hi_signed(lp), msg == sys.MSG_XBUTTONDBLCLK)
+        } else {
+            release_button(st, b, lo_signed(lp), hi_signed(lp))
+        }
+        return 1
+    }
+    if msg == sys.MSG_MOUSEWHEEL {
+        let notches = hi_signed(wp as i64) as f64 / 120.0
+        emit(st, event.EventKind.Wheel(0.0, notches))
+        return 0
+    }
+    if msg == sys.MSG_MOUSEHWHEEL {
+        let notches = hi_signed(wp as i64) as f64 / 120.0
+        emit(st, event.EventKind.Wheel(notches, 0.0))
+        return 0
+    }
+    if msg == sys.mouse_leave_message() {
+        st.mouse_inside = false
+        emit(st, event.EventKind.MouseLeft)
+        return 0
+    }
+    if msg == sys.MSG_CAPTURECHANGED {
+        // Capture ended while a button was still down (e.g. alt-tab): release them.
+        release_buttons(st)
+        return 0
+    }
+    if msg == sys.MSG_SETCURSOR {
+        if lo_unsigned(lp) == 1 {
+            sys.apply_cursor(app.cursor_visible)
+            return 1
+        }
+        return sys.def_window_proc(h, msg, wp, lp)
+    }
+    if msg == sys.MSG_GETMINMAXINFO {
+        if st.min_w > 0 || st.min_h > 0 {
+            sys.apply_window_min_size(h, lp, st.min_w, st.min_h)
+            return 0
+        }
+        return sys.def_window_proc(h, msg, wp, lp)
+    }
+    if msg == sys.MSG_DPICHANGED {
+        sys.apply_suggested_rect(h, lp)
+        if st.corners.style == CornerStyle.Rounded { frame.apply_corners(h, &st.corners, st.corners.style, st.fullscreen) }
+        let dpi = lo_unsigned(wp as i64)
+        emit(st, event.EventKind.ScaleFactorChanged(dpi as f64 / 96.0))
+        return 0
+    }
+    return sys.def_window_proc(h, msg, wp, lp)
+}
+
+fn wnd_proc(h: ?*u8, msg: u32, wp: u64, lp: i64) -> i64 {
+    // Windows always names the window; the window procedure type allows null.
+    if h == null { return 0 }
+    if msg == sys.MSG_NCCREATE {
+        let st = sys.create_param(lp) as ?*WinState
+        if st == null { return 0 }
+        st.hwnd = h
+        sys.set_userdata(h, st as *u8)
+        return sys.def_window_proc(h, msg, wp, lp)
+    }
+    let st = sys.get_userdata(h) as ?*WinState
+    if st == null {
+        return sys.def_window_proc(h, msg, wp, lp)
+    }
+    return handle_message(st, msg, wp, lp)
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+fn state_of(app: *App, id: event.WindowId) -> ?*WinState {
+    var i: i64 = 0
+    loop i < app.windows.len {
+        let st = app.windows.ptr[i]
+        if st.id == id { return st }
+        i += 1
+    }
+    return null
+}
+
+/// Enable foreground relative mouse motion on this window. Returns false for an
+/// invalid id or a conflicting native mouse registration.
+up fn App.set_raw_mouse(self: *App, id: event.WindowId, enabled: bool) -> bool {
+    let st = state_of(self, id)
+    if st == null { return false }
+    if st.raw_motion == enabled { return true }
+    if enabled {
+        if !raw_mouse.acquire() { return false }
+    } else { raw_mouse.release() }
+    st.raw_motion = enabled
+    return true
+}
+
+/// Opt in to inline composition events. Ordinary character input remains available.
+up fn App.set_ime_enabled(self: *App, id: event.WindowId, enabled: bool) -> bool {
+    let st = state_of(self, id)
+    if st == null { return false }
+    if !enabled && st.composing {
+        let ctx = imm.ImmGetContext(st.hwnd)
+        if ctx != null {
+            imm.ImmNotifyIME(ctx, imm.NI_COMPOSITIONSTR, imm.CPS_CANCEL, 0)
+            imm.ImmReleaseContext(st.hwnd, ctx)
+        }
+        end_ime(st)
+    }
+    st.ime_enabled = enabled
+    if enabled && st.focused && st.has_caret { ime.place(st.hwnd, st.caret) }
+    return true
+}
+
+/// Candidate exclusion rectangle in physical client pixels, retained across focus changes.
+up fn App.set_ime_caret(self: *App, id: event.WindowId, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let st = state_of(self, id)
+    if st == null || w < 0 || h < 0 { return false }
+    if x > 2147483647 - w || y > 2147483647 - h { return false }
+    st.caret = fnd.RECT { left: x, top: y, right: x + w, bottom: y + h }
+    st.has_caret = true
+    if st.ime_enabled && (st.focused || st.composing) { ime.place(st.hwnd, st.caret) }
+    return true
+}
+
+/// Connect to the OS and prepare the window class. The App, its event queue and its windows'
+/// state are in memory from `alloc`, which must outlive it. Free with `free`.
+up fn App.new(alloc: mem.Allocator) -> *App ! WindowErr {
+    sys.init_process()
+    if !sys.register_class(wnd_proc) {
+        return err(WindowErr.ClassRegistrationFailed)
+    }
+    // Every field not set here starts at zero.
+    let raw = mem.alloc_zeroed(alloc, sizeof(App) as u64, alignof(App) as u64)
+    if raw == null {
+        sys.unregister_class()
+        return err(WindowErr.OutOfMemory)
+    }
+    let app = raw as *App
+    app.alloc = alloc
+    app.events = mem.alloc_bytes(alloc, INITIAL_QUEUE_CAP * sizeof(event.Event)) as *event.Event
+    app.capacity = INITIAL_QUEUE_CAP
+    app.delivered_text = ""
+    app.windows = vec.Vec.new[*WinState](alloc)
+    app.cursor_visible = true
+    return ok(app)
+}
+
+/// Destroy any windows still open and release everything `App.new` allocated.
+up fn App.free(self: *App) {
+    loop self.windows.len > 0 {
+        let st = self.windows.ptr[self.windows.len - 1]
+        sys.destroy_window(st.hwnd)
+    }
+    sys.close_signal(self.wake_signal)
+    sys.unregister_class()
+    self.windows.free()
+    free_text(self, self.delivered_text)
+    loop i in 0..self.count {
+        free_text(self, text_of(self.events[(self.head + i) % self.capacity].kind))
+    }
+    let alloc = self.alloc
+    mem.free_array[event.Event](alloc, self.events, self.capacity)
+    mem.free_array[App](alloc, self, 1)
+}
+
+/// Create a window. The returned id appears on every event concerning it.
+up fn App.create_window(self: *App, cfg: WindowConfig) -> event.WindowId ! WindowErr {
+    if cfg.width < 1 || cfg.width > 2147483647 || cfg.height < 1 || cfg.height > 2147483647 {
+        return err(WindowErr.WindowCreationFailed)
+    }
+    // Every field not set here starts at zero.
+    let mem_st = mem.alloc_zeroed(self.alloc, sizeof(WinState) as u64, alignof(WinState) as u64)
+    if mem_st == null {
+        return err(WindowErr.OutOfMemory)
+    }
+    let st = mem_st as *WinState
+    st.app = self
+    st.id = self.last_window_id + 1
+    st.slot = self.windows.len
+    st.custom_chrome = cfg.custom_chrome
+    st.style = sys.window_style(cfg.resizable, cfg.decorated || cfg.custom_chrome)
+    st.width = cfg.width
+    st.height = cfg.height
+    st.min_w = cfg.min_width
+    st.min_h = cfg.min_height
+    self.windows.push(st)
+    let h = sys.create_window(cfg.title, st.style, cfg.x, cfg.y, cfg.width, cfg.height, st as *u8)
+    if h == null {
+        self.windows.len -= 1
+        mem.free_array[WinState](self.alloc, st, 1)
+        return err(WindowErr.WindowCreationFailed)
+    }
+    st.hwnd = h
+    if st.custom_chrome && !frame.remove_caption(h) {
+        sys.destroy_window(h)
+        self.windows.len -= 1
+        mem.free_array[WinState](self.alloc, st, 1)
+        return err(WindowErr.WindowCreationFailed)
+    }
+    if st.custom_chrome { st.style = wm.GetWindowLongPtrW(h, wm.GWL_STYLE) as u32 }
+    let size = sys.client_size(h)
+    st.width = size.w
+    st.height = size.h
+    if size.w != cfg.width || size.h != cfg.height {
+        let layout_style = if st.custom_chrome { 0 as u32 } else { st.style }
+        sys.set_client_size(h, layout_style, cfg.width, cfg.height)
+    }
+    if !frame.apply_corners(h, &st.corners, cfg.corner_style, false) {
+        sys.destroy_window(h)
+        self.windows.len -= 1
+        mem.free_array[WinState](self.alloc, st, 1)
+        return err(WindowErr.WindowCreationFailed)
+    }
+    match cfg.icon {
+        WindowIcon.SystemDefault => {}
+        _ => {
+            if !icon.install(h, &st.icons, cfg.icon) {
+                sys.destroy_window(h)
+                self.windows.len -= 1
+                mem.free_array[WinState](self.alloc, st, 1)
+                return err(WindowErr.IconCreationFailed)
+            }
+        }
+    }
+    st.created = true
+    let id = st.id
+    self.last_window_id = id
+    if cfg.visible {
+        sys.show(h, true)
+    }
+    return ok(id)
+}
+
+/// Replace both native window icons. Failure leaves the previous pair in place.
+up fn App.set_icon(self: *App, id: event.WindowId, source: WindowIcon) -> bool {
+    let st = state_of(self, id)
+    if st == null { return false }
+    return icon.install(st.hwnd, &st.icons, source)
+}
+
+/// Set the outer shape for this window. Maximized and fullscreen windows keep their full bounds.
+up fn App.set_corner_style(self: *App, id: event.WindowId, style: CornerStyle) -> bool {
+    let st = state_of(self, id)
+    if st == null { return false }
+    return frame.apply_corners(st.hwnd, &st.corners, style, st.fullscreen)
+}
+
+/// Configure the draggable top band in physical client pixels. Side insets reserve
+/// interactive space for app-drawn buttons. Resize edges take priority when restored.
+up fn App.set_titlebar_drag_area_with_gap(self: *App, id: event.WindowId, height: i64, left: i64, right: i64,
+    gap_start: i64, gap_top: i64, gap_end: i64, gap_bottom: i64) -> bool {
+    let st = state_of(self, id)
+    if st == null || !st.custom_chrome || height < 0 || left < 0 || right < 0 ||
+        gap_start < 0 || gap_top < 0 || gap_end < gap_start || gap_bottom < gap_top { return false }
+    st.drag_area = frame.DragArea { height: height, left: left, right: right,
+        gap_start: gap_start, gap_top: gap_top, gap_end: gap_end, gap_bottom: gap_bottom }
+    return true
+}
+
+up fn App.set_titlebar_drag_area(self: *App, id: event.WindowId, height: i64, left: i64, right: i64) -> bool {
+    return self.set_titlebar_drag_area_with_gap(id, height, left, right, 0, 0, 0, 0)
+}
+
+/// Paint on the UI thread during WM_PAINT, including the native resize loop.
+/// Draw the full canvas. The callback may run during a window operation, so
+/// keep it to rendering. Keep data alive until clear_paint_handler or destruction.
+up fn App.set_paint_handler(self: *App, id: event.WindowId, draw: PaintHandler, data: *u8) -> bool {
+    let st = state_of(self, id)
+    if st == null { return false }
+    st.painter = Painter { draw: draw, data: data }
+    sys.invalidate(st.hwnd)
+    return true
+}
+
+up fn App.clear_paint_handler(self: *App, id: event.WindowId) {
+    let st = state_of(self, id)
+    if st != null {
+        st.painter = null
+        sys.invalidate(st.hwnd)
+    }
+}
+
+/// Ask to close through the same vetoable CloseRequested event as Alt+F4.
+up fn App.request_close(self: *App, id: event.WindowId) {
+    let st = state_of(self, id)
+    if st != null { emit(st, event.EventKind.CloseRequested) }
+}
+
+/// Destroy a window now. Its `Destroyed` event follows. Unknown ids are ignored.
+up fn App.close_window(self: *App, id: event.WindowId) {
+    let st = state_of(self, id)
+    if st != null {
+        sys.destroy_window(st.hwnd)
+    }
+}
+
+/// Number of windows that currently exist.
+up fn App.window_count(self: *App) -> i64 {
+    return self.windows.len
+}
+
+up fn App.window_alive(self: *App, id: event.WindowId) -> bool {
+    return state_of(self, id) != null
+}
+
+/// Create on the UI thread. Give each worker its own proxy and destroy it once.
+up type WakeProxy = { handle: ?*u8 }
+
+up fn App.waker(self: *App) -> WakeProxy ! WindowErr {
+    if self.wake_signal == null { self.wake_signal = sys.new_signal() }
+    if self.wake_signal == null { return err(WindowErr.WakeCreationFailed) }
+    let copy = sys.duplicate_signal(wake_signal_of(self))
+    if copy == null { return err(WindowErr.WakeCreationFailed) }
+    return ok(WakeProxy { handle: copy })
+}
+
+/// Coalesces repeated notifications. Safe after App destruction.
+up fn WakeProxy.wake(self: *WakeProxy) -> bool { return sys.signal_worker_event(self.handle) }
+up fn WakeProxy.free(self: *WakeProxy) {
+    sys.close_signal(self.handle)
+    self.handle = null
+}
+
+fn queue_wake(app: *App) {
+    if app.wake_pending { return }
+    let count = app.count
+    push_event(app, event.Event { window: 0, mods: state_mods(app), kind: event.EventKind.Wake })
+    app.wake_pending = app.count > count
+}
+
+/// Take the next pending event without blocking. Returns false when there is none.
+up fn App.poll(self: *App, out: *event.Event) -> bool {
+    if sys.take_signal(self.wake_signal) { queue_wake(self) }
+    var remaining: i64 = 128
+    loop self.count == 0 && !self.exit_requested && remaining > 0 {
+        let status = sys.pump_one()
+        if status < 0 { self.exit_requested = true }
+        if status <= 0 { break }
+        remaining -= 1
+    }
+    return pop_event(self, out)
+}
+
+/// Like `poll`, but sleeps until an event arrives or `timeout_ms` passes
+/// (negative = wait forever). Returns false on timeout.
+up fn App.wait(self: *App, out: *event.Event, timeout_ms: i64) -> bool {
+    let start = sys.now_micros()
+    loop {
+        if self.poll(out) { return true }
+        if self.exit_requested { return false }
+        var remaining = timeout_ms
+        if timeout_ms >= 0 {
+            remaining = timeout_ms - (sys.now_micros() - start) / 1000
+            if remaining <= 0 { return false }
+        }
+        let wake = sys.wait_input_or_wake(remaining, self.wake_signal)
+        if wake == 2 { queue_wake(self) }
+        if wake < 0 {
+            self.exit_requested = true
+            return false
+        }
+        // A timeout (`wake == 0`) goes round again: Windows ends a wait on the clock's ticks and
+        // may end it early, so only the time measured above says the wait is over.
+    }
+}
+
+/// Events dropped if the queue could not allocate more storage.
+up fn App.dropped_events(self: *App) -> i64 {
+    return self.dropped
+}
+
+/// Ask loops to stop (`exit_requested`). Does not close windows.
+up fn App.request_exit(self: *App) {
+    self.exit_requested = true
+}
+
+up fn App.should_exit(self: *App) -> bool {
+    return self.exit_requested
+}
+
+// -- window control ---------------------------------------------------------
+
+up fn App.set_title(self: *App, id: event.WindowId, title: str) {
+    let st = state_of(self, id)
+    if st != null {
+        sys.set_title(st.hwnd, title)
+    }
+}
+
+up fn App.set_visible(self: *App, id: event.WindowId, visible: bool) {
+    let st = state_of(self, id)
+    if st != null {
+        sys.show(st.hwnd, visible)
+    }
+}
+
+/// Resize the client area to `w` x `h` pixels.
+up fn App.set_size(self: *App, id: event.WindowId, w: i64, h: i64) {
+    if w < 1 || w > 2147483647 || h < 1 || h > 2147483647 { return }
+    let st = state_of(self, id)
+    if st != null {
+        let style = if st.fullscreen || st.custom_chrome { 0 as u32 } else { st.style }
+        sys.set_client_size(st.hwnd, style, w, h)
+    }
+}
+
+/// Move the outer window so its top-left corner is at screen (x, y).
+up fn App.set_position(self: *App, id: event.WindowId, x: i64, y: i64) {
+    let st = state_of(self, id)
+    if st != null {
+        sys.set_position(st.hwnd, x, y)
+    }
+}
+
+up fn App.maximize(self: *App, id: event.WindowId) {
+    let st = state_of(self, id)
+    if st != null {
+        sys.maximize(st.hwnd)
+    }
+}
+
+up fn App.minimize(self: *App, id: event.WindowId) {
+    let st = state_of(self, id)
+    if st != null {
+        sys.minimize(st.hwnd)
+    }
+}
+
+up fn App.restore(self: *App, id: event.WindowId) {
+    let st = state_of(self, id)
+    if st != null {
+        sys.restore(st.hwnd)
+    }
+}
+
+up fn App.focus(self: *App, id: event.WindowId) {
+    let st = state_of(self, id)
+    if st != null {
+        sys.focus(st.hwnd)
+    }
+}
+
+/// Borderless fullscreen on the window's current monitor, and back.
+up fn App.set_fullscreen(self: *App, id: event.WindowId, on: bool) {
+    let st = state_of(self, id)
+    if st == null || st.fullscreen == on {
+        return
+    }
+    st.fullscreen = on
+    if on {
+        sys.enter_fullscreen(st.hwnd, &st.saved)
+    } else {
+        sys.leave_fullscreen(st.hwnd, &st.saved)
+    }
+    if st.corners.style != CornerStyle.SystemDefault { frame.apply_corners(st.hwnd, &st.corners, st.corners.style, on) }
+}
+
+up fn App.is_fullscreen(self: *App, id: event.WindowId) -> bool {
+    let st = state_of(self, id)
+    return st != null && st.fullscreen
+}
+
+/// Request a `RedrawRequested` event for the window.
+up fn App.request_redraw(self: *App, id: event.WindowId) {
+    let st = state_of(self, id)
+    if st != null {
+        sys.invalidate(st.hwnd)
+    }
+}
+
+// -- window queries ---------------------------------------------------------
+
+/// Current client-area size in pixels (0 x 0 for unknown ids).
+up fn App.window_size(self: *App, id: event.WindowId) -> event.Size {
+    let st = state_of(self, id)
+    if st == null {
+        return event.Size { w: 0, h: 0 }
+    }
+    return sys.client_size(st.hwnd)
+}
+
+/// Screen position of the top-left of the client area.
+up fn App.window_position(self: *App, id: event.WindowId) -> event.Point {
+    let st = state_of(self, id)
+    if st == null {
+        return event.Point { x: 0, y: 0 }
+    }
+    return sys.client_origin(st.hwnd)
+}
+
+/// Display scale factor of the window (1.0 = 96 DPI).
+up fn App.scale_factor(self: *App, id: event.WindowId) -> f64 {
+    let st = state_of(self, id)
+    if st == null {
+        return 1.0
+    }
+    return sys.dpi_for_window(st.hwnd) as f64 / 96.0
+}
+
+up fn App.is_focused(self: *App, id: event.WindowId) -> bool {
+    let st = state_of(self, id)
+    return st != null && st.focused
+}
+
+up fn App.is_minimized(self: *App, id: event.WindowId) -> bool {
+    let st = state_of(self, id)
+    return st != null && sys.is_minimized(st.hwnd)
+}
+
+up fn App.is_maximized(self: *App, id: event.WindowId) -> bool {
+    let st = state_of(self, id)
+    return st != null && sys.is_maximized(st.hwnd)
+}
+
+/// The window with keyboard focus, or 0.
+up fn App.focused_window(self: *App) -> event.WindowId {
+    return self.focused_window
+}
+
+/// Native handle (`HWND`) for interop with rendering kits. Null for unknown ids.
+up fn App.native_handle(self: *App, id: event.WindowId) -> ?*u8 {
+    let st = state_of(self, id)
+    if st == null {
+        return null
+    }
+    return st.hwnd
+}
+
+// -- input state ------------------------------------------------------------
+
+up fn App.key_down(self: *App, key: keys.Key) -> bool {
+    if key >= 256 {
+        return false
+    }
+    return self.delivered_keys[key] != 0
+}
+
+up fn App.button_down(self: *App, b: event.MouseButton) -> bool {
+    return self.delivered_buttons[event.button_index(b)] != 0
+}
+
+/// Modifier mask (`keys.MOD_*`) for the keys currently held.
+up fn App.mods(self: *App) -> keys.Mods {
+    return self.delivered_mods
+}
+
+/// Last known mouse position in the client area of `mouse_window()`.
+up fn App.mouse_position(self: *App) -> event.Point {
+    return self.delivered_mouse
+}
+
+/// Window the mouse last moved over, or 0.
+up fn App.mouse_window(self: *App) -> event.WindowId {
+    return self.delivered_mouse_window
+}
+
+up fn App.caps_lock(self: *App) -> bool {
+    return sys.toggle_key_on(20)
+}
+
+up fn App.num_lock(self: *App) -> bool {
+    return sys.toggle_key_on(144)
+}
+
+// -- cursor -----------------------------------------------------------------
+
+/// Show or hide the pointer while it is over any window of this App.
+up fn App.set_cursor_visible(self: *App, visible: bool) {
+    self.cursor_visible = visible
+    let h = sys.cursor_client_window()
+    var i: i64 = 0
+    loop i < self.windows.len {
+        if self.windows.ptr[i].hwnd == h {
+            sys.apply_cursor(visible)
+            return
+        }
+        i += 1
+    }
+}
+
+/// Keep the pointer inside the window's client area (`on`) or release it.
+up fn App.set_cursor_confined(self: *App, id: event.WindowId, on: bool) {
+    let st = state_of(self, id)
+    if st == null {
+        return
+    }
+    if on {
+        sys.clip_cursor(st.hwnd, true)
+        self.confined_window = id
+    } else if self.confined_window == id {
+        sys.clip_cursor(st.hwnd, false)
+        self.confined_window = 0
+    }
+}
+
+/// Warp the pointer to a client-area position.
+up fn App.set_cursor_position(self: *App, id: event.WindowId, x: i64, y: i64) {
+    let st = state_of(self, id)
+    if st != null {
+        sys.set_cursor_client_pos(st.hwnd, x, y)
+    }
+}

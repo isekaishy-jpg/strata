@@ -1,0 +1,709 @@
+use kit.text.paragraph as para
+use kit.text.typography as ty
+use std.fmt
+use std.windows.Win32.Globalization as native
+use std.mem
+use kit.text.font
+use kit.pixelbuffer.presenter
+use kit.pixelbuffer.buffer
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.windows.Win32.Foundation as fnd
+use std.testing
+
+// The value of a `?T` the test expects to be there.
+fn some(v: ?i64) -> i64 {
+    assert(v != null)
+    return v
+}
+fn some32(v: ?i32) -> i32 {
+    assert(v != null)
+    return v
+}
+fn word(v: ?font.ByteRange) -> font.ByteRange {
+    assert(v != null)
+    return v
+}
+fn some_point(v: ?para.Point) -> para.Point {
+    assert(v != null)
+    return v
+}
+fn some_caret(v: ?para.Caret) -> para.Caret {
+    assert(v != null)
+    return v
+}
+// Whether two points are both missing or at the same x.
+fn same_x(a: ?para.Point, b: ?para.Point) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a.x == b.x
+}
+// Whether two `?T`s are both null or hold the same value.
+fn same(a: ?i64, b: ?i64) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+fn same32(a: ?i32, b: ?i32) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+
+
+test "emoji sequences keep a single caret, hit-test and wrap boundary in both layout paths" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Segoe UI Emoji", size: 24.0 }, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    let samples: [8]str = ["👩‍💻", "👍🏽", "🇺🇸", "👩‍👩‍👧‍👦", "❤️", "á", "1️⃣", "👨🏿‍🚀"]
+    let dir = font.Direction.LeftToRight
+    loop i in 0..8 {
+        let text = samples[i]
+        assert(p.shape(dc, &face, text, 1, 0, dir) && p.count == 1)
+        let line = &p.rows_of()[0].line
+        assert(line.step(0, true, false) == text.len && line.step(text.len, false, false) == 0)
+        loop byte in 1..text.len { assert(line.caret_x(byte) == null && p.snap_forward(byte) == text.len) }
+        var previous: i64 = 0
+        loop x in 0..line.width as i64 {
+            let hit = some(line.hit_test(x as i32))
+            assert((hit == 0 || hit == text.len) && hit >= previous)
+            assert(some(line.cluster_at(x as i32)) == 0)
+            previous = hit
+        }
+        let natural = line.width
+        assert(p.format(dc, &face, text, ty.Format { width: 1, letter_spacing: 7 }))
+        assert(p.count == 1 && p.width == natural)
+    }
+    assert(p.shape(dc, &face, "🇺🇸🇬🇧", 1, 0, dir) && p.count == 2 && p.rows_of()[0].end == 8)
+}
+
+test "ellipsis fits the last visible glyph without adding terminal letter spacing" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Consolas", size: 20.0 }, 1.0))
+    var marker = font.Line.new(&testing.alloc)
+    defer marker.free()
+    assert(marker.shape(dc, &face, "…", font.Direction.LeftToRight))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    var f = ty.Format { wrap: false, overflow: ty.Overflow.Ellipsis, letter_spacing: 5 }
+    assert(p.format(dc, &face, "ab", f))
+    f.width = p.width + marker.width
+    assert(p.format(dc, &face, "abcdefgh", f) && p.truncated && p.rows_of()[0].end == 2 && p.width == f.width)
+    f.width -= 1
+    assert(p.format(dc, &face, "abcdefgh", f) && p.rows_of()[0].end == 1 && p.width <= f.width)
+}
+
+test "hard breaks preserve byte offsets, empty lines and the previous successful layout" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.25))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    assert(p.shape(dc, &f, "", 0, 0, font.Direction.LeftToRight))
+    assert(p.count == 1 && p.height == f.metrics.height && some_point(p.point(para.Caret {})).x == 0)
+    assert(p.shape(dc, &f, "a\r\n\r\nβ\n", 0, 2, font.Direction.LeftToRight))
+    assert(p.count == 4 && p.bytes == 8)
+    assert(p.rows_of()[0].end == 1 && p.rows_of()[1].start == 3 && p.rows_of()[1].end == 3)
+    assert(p.rows_of()[2].start == 5 && p.rows_of()[3].start == 8 && p.rows_of()[3].logical_line == 3)
+    assert(p.point(para.Caret { byte: 2 }) == null && p.point(para.Caret { byte: 6 }) == null)
+    var bad: [3]u8 = [65, 10, 255]
+    assert(!p.shape(dc, &f, bad[0..3], 10, 0, font.Direction.LeftToRight))
+    assert(p.count == 4 && some_caret(p.hit_test(0, 10000)).byte == 8)
+}
+
+test "Unicode separators retain their byte ranges and do not become visible glyphs" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    var source: [10]u8 = [65, 194, 133, 226, 128, 168, 226, 128, 169, 66]
+    assert(p.shape(dc, &f, source[0..10], 100, 0, font.Direction.LeftToRight))
+    assert(p.count == 4 && p.rows_of()[1].start == 3 && p.rows_of()[2].start == 6 && p.rows_of()[3].start == 9)
+    assert(p.rows_of()[1].line.width == 0 && p.rows_of()[2].line.width == 0)
+}
+
+test "word wrapping, oversized clusters and soft-wrap caret affinity" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec { family: "Consolas" }, 1.0))
+    var line = font.Line.new(&testing.alloc)
+    defer line.free()
+    assert(line.shape(dc, &f, "one t", font.Direction.LeftToRight))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    assert(p.shape(dc, &f, "one two", line.width, 1, font.Direction.LeftToRight))
+    assert(p.count == 2 && p.rows_of()[0].end == 4 && p.rows_of()[1].start == 4 && p.rows_of()[1].logical_line == 0)
+    let left = some_caret(p.hit_test(1000, 0))
+    let right = some_caret(p.hit_test(-10, p.rows_of()[1].y))
+    assert(left.byte == right.byte && left.upstream && !right.upstream)
+    assert(some_point(p.point(left)).row == 0 && some_point(p.point(right)).row == 1)
+    assert(p.shape(dc, &f, "é😀a", 1, 0, font.Direction.LeftToRight))
+    assert(p.count == 3 && p.rows_of()[0].end == 3 && p.rows_of()[1].end == 7)
+    assert(!p.resize_width(&f, "é😀a", -1))
+    assert(p.count == 3 && p.wrap_width == 1)
+    assert(p.resize_width(&f, "é😀a", 0))
+    assert(p.count == 1 && p.rows_of()[0].end == 8 && p.wrap_width == 0)
+    assert(p.resize_width(&f, "é😀a", 1))
+    assert(p.count == 3 && p.rows_of()[0].end == 3 && p.rows_of()[1].end == 7)
+}
+
+test "shared shapes survive eviction, local edits and RTL rewrapping" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.0))
+    let label = "אבג\t é🙂 suffix"
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    doc.push_str(label)
+    doc.push_byte(10)
+    doc.push_str(label)
+    // More distinct equal-length keys than cache slots, forcing collisions.
+    loop i in 0..640 {
+        doc.push_str("\nאבג ")
+        doc.push_i64_padded(i, 3, 48)
+        doc.push_str(" é🙂 suffix")
+    }
+    let source = doc.as_str()
+    var layout = para.Layout.new(&testing.alloc)
+    defer layout.free()
+    assert(layout.shape(dc, &f, source, 0, 1, font.Direction.RightToLeft))
+    let shared = layout.rows_of()[1].line.analysis
+    assert(shared != null && layout.rows_of()[0].line.analysis == shared)
+    // Change the first Hebrew letter from alef to he in the original buffer.
+    source.ptr[1] = 148
+    assert(layout.reshape_edit(&f, source, 0, source.len - 2))
+    assert(layout.rows_of()[0].line.analysis != shared && layout.rows_of()[1].line.analysis == shared)
+    let widths: [3]i32 = [43, 71, 0]
+    loop w in 0..3 {
+        assert(layout.resize_width(&f, source, widths[w]))
+        var row: i64 = 0
+        var begin: i64 = 0
+        loop logical in 0..642 {
+            var end = begin
+            loop end < source.len && source[end] != 10 { end += 1 }
+            var reference = para.Layout.new(&testing.alloc)
+            assert(reference.shape(dc, &f, source.ptr[begin..end], widths[w], 1, font.Direction.RightToLeft))
+            loop j in 0..reference.count {
+                assert(row < layout.count)
+                let a = &layout.rows_of()[row]
+                let b = &reference.rows_of()[j]
+                assert(a.logical_line == logical && a.start == begin + b.start && a.end == begin + b.end)
+                assert(a.line.width == b.line.width && a.line.units == b.line.units)
+                loop k in 0..b.line.units as i64 { assert(a.line.wide_of()[k] == b.line.wide_of()[k]) }
+                loop k in 0..b.end - b.start + 1 { assert(same32(a.line.caret_x(k), b.line.caret_x(k))) }
+                row += 1
+            }
+            reference.free()
+            begin = end + 1
+        }
+        assert(row == layout.count)
+    }
+}
+
+test "word steps have the same byte targets at every width and wrap affinity" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec {}, 1.25))
+    let text = "start\r\nsupercalifragilistic  word\tالعربية é 😀\n\nאבג 日本語。\n"
+    let dirs: [2]font.Direction = [font.Direction.LeftToRight, font.Direction.RightToLeft]
+    loop d in 0..2 {
+        var reference = para.Layout.new(&testing.alloc)
+        var live = para.Layout.new(&testing.alloc)
+        defer reference.free()
+        defer live.free()
+        assert(reference.shape(dc, &face, text, 0, 2, dirs[d]))
+        assert(live.shape(dc, &face, text, 1, 2, dirs[d]))
+        let widths: [4]i32 = [1, 44, 113, 0]
+        loop w in 0..4 {
+            assert(live.resize_width(&face, text, widths[w]))
+            loop i in 0..text.len + 1 {
+                loop side in 0..2 {
+                    let pos = para.Caret { byte: i, upstream: side == 1 }
+                    if reference.point(pos) == null || live.point(pos) == null { continue }
+                    loop dir in 0..2 {
+                        let actual = some_caret(live.step(pos, dir == 1, true))
+                        assert(actual.byte == some_caret(reference.step(pos, dir == 1, true)).byte)
+                        assert(live.point(actual) != null)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "vertical motion retains preferred x across an empty line and respects RTL ordering" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    assert(p.shape(dc, &f, "abcd\n\nabcd", 0, 2, font.Direction.LeftToRight))
+    let start = para.Caret { byte: 3 }
+    let x = some_point(p.point(start)).x
+    let middle = some_caret(p.vertical(start, true, x))
+    assert(middle.byte == 5 && some_caret(p.vertical(middle, true, x)).byte == 9)
+    assert(some_caret(p.vertical(middle, false, x)).byte == 3)
+    assert(p.shape(dc, &f, "אבג\nאבג", 0, 2, font.Direction.RightToLeft))
+    assert(some_point(p.point(para.Caret {})).x == p.rows_of()[0].line.width)
+    assert(some_caret(p.vertical(para.Caret {}, true, p.width)).byte == 7)
+}
+
+test "mixed faces share a baseline and use the same advances for wrapping, painting and hit testing" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(260, 140))
+    defer surface.free()
+    var base = font.Face.new(&testing.alloc)
+    var large = font.Face.new(&testing.alloc)
+    defer base.free()
+    defer large.free()
+    assert(base.load(surface.dc, font.Spec { family: "Consolas", size: 14.0 }, 1.0))
+    assert(large.load(surface.dc, font.Spec { family: "Segoe UI", size: 32.0, weight: 700 }, 1.0))
+    let text = "ab CD ef"
+    let spans: [1]font.FaceSpan = [font.FaceSpan { start: 3, end: 5, face: &large }]
+    var small_line = font.Line.new(&testing.alloc)
+    var big_line = font.Line.new(&testing.alloc)
+    defer small_line.free()
+    defer big_line.free()
+    assert(small_line.shape(surface.dc, &base, text, font.Direction.LeftToRight))
+    assert(big_line.shape(surface.dc, &large, text, font.Direction.LeftToRight))
+    let left = some32(small_line.caret_x(3))
+    let right = left + some32(big_line.caret_x(5)) - some32(big_line.caret_x(3))
+    var layout = para.Layout.new(&testing.alloc)
+    defer layout.free()
+    assert(layout.shape_faces(surface.dc, &base, text, 0, 2, font.Direction.LeftToRight, spans[0..1]))
+    assert(layout.count == 1 && layout.height >= big_line.height)
+    assert(layout.width == right + small_line.width - some32(small_line.caret_x(5)))
+    assert(some_point(layout.point(para.Caret { byte: 3 })).x == left && some_point(layout.point(para.Caret { byte: 5 })).x == right)
+    loop i in 0..text.len + 1 {
+        let pt = some_point(layout.point(para.Caret { byte: i }))
+        assert(pt.row == 0 && some_caret(layout.hit_test(pt.x, 1)).byte == i)
+    }
+    let clip = fnd.RECT { right: 260, bottom: 140 }
+    let colors: [1]font.PaintSpan = [font.PaintSpan { start: 3, end: 5, rgb: 0xFF0000 }]
+    assert(layout.draw_spans(5, 3, 0xFFFFFF, clip, 7, 5, colors[0..1]))
+    gdi.GdiFlush()
+    let size: i64 = 260 * 140
+    let actual = mem.heap_alloc((size * 4) as u64)
+    defer mem.heap_free(actual)
+    mem.copy_bytes(actual, surface.pixels.data_of() as *u8, size * 4)
+    loop i in 0..size { surface.pixels.data_of()[i] = 0 }
+    let small_y = 3 + layout.rows_of()[0].line.ascent - small_line.ascent
+    var region = clip
+    region.top = 3
+    region.bottom = 3 + layout.height
+    region.right = 5 + left
+    assert(small_line.draw_selected(5, small_y, 0xFFFFFF, region, 5, 7))
+    region.left = region.right
+    region.right = 5 + right
+    assert(big_line.draw(5 + left - some32(big_line.caret_x(3)), 3 + layout.rows_of()[0].line.ascent - big_line.ascent, 0xFF0000, region))
+    region.left = region.right
+    region.right = clip.right
+    assert(small_line.draw_selected(5 + right - some32(small_line.caret_x(5)), small_y, 0xFFFFFF, region, 5, 7))
+    gdi.GdiFlush()
+    loop i in 0..size { assert((actual as *u32)[i] == surface.pixels.data_of()[i]) }
+    assert(small_line.width < layout.width)
+    assert(layout.resize_width(&base, text, small_line.width) && layout.count > 1)
+    assert(layout.resize_width(&base, text, 0) && some_point(layout.point(para.Caret { byte: 5 })).x == right)
+    assert(layout.reshape_edit(&base, "xab CD ef", 0, text.len))
+    assert(layout.face_count == 1 && layout.faces()[0].start == 4 && layout.faces()[0].end == 6)
+    assert(layout.rows_of()[0].line.ascent >= big_line.ascent)
+}
+
+test "repeated rows share shaping only for matching relative face ranges" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var base = font.Face.new(&testing.alloc)
+    var big = font.Face.new(&testing.alloc)
+    defer base.free()
+    defer big.free()
+    assert(base.load(dc, font.Spec { family: "Consolas", size: 14.0 }, 1.0))
+    assert(big.load(dc, font.Spec { family: "Consolas", size: 28.0 }, 1.0))
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    loop i in 0..210 { doc.push_str("abcd\n") }
+    let spans: [3]font.FaceSpan = [
+        font.FaceSpan { start: 0, end: 2, face: &big },
+        font.FaceSpan { start: 5, end: 7, face: &big },
+        font.FaceSpan { start: 12, end: 14, face: &big }]
+    var layout = para.Layout.new(&testing.alloc)
+    defer layout.free()
+    assert(layout.shape_faces(dc, &base, doc.as_str(), 0, 0, font.Direction.LeftToRight, spans[0..3]))
+    assert(layout.rows_of()[0].line.analysis == layout.rows_of()[1].line.analysis)
+    assert(some32(layout.rows_of()[1].line.caret_x(2)) > some32(layout.rows_of()[2].line.caret_x(2)))
+    assert(layout.rows_of()[2].line.width > layout.rows_of()[3].line.width)
+    assert(layout.resize_width(&base, doc.as_str(), 24))
+    assert(layout.resize_width(&base, doc.as_str(), 0))
+    assert(some32(layout.rows_of()[0].line.caret_x(2)) > some32(layout.rows_of()[2].line.caret_x(2)))
+}
+
+test "mixed faces keep RTL visual order and cluster boundaries through width changes" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var base = font.Face.new(&testing.alloc)
+    var big = font.Face.new(&testing.alloc)
+    defer base.free()
+    defer big.free()
+    assert(base.load(dc, font.Spec { family: "Segoe UI", size: 14.0 }, 1.0))
+    assert(big.load(dc, font.Spec { family: "Segoe UI", size: 28.0 }, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    let text = "אבג ab\r\né😀x\nالعربية"
+    let faces: [3]font.FaceSpan = [font.FaceSpan { start: 2, end: 4, face: &big },
+        font.FaceSpan { start: 12, end: 17, face: &big }, font.FaceSpan { start: 21, end: 25, face: &big }]
+    assert(p.shape_faces(dc, &base, text, 0, 1, font.Direction.RightToLeft, faces[0..3]))
+    let line = &p.rows_of()[0].line
+    assert(some32(line.caret_x(0)) > some32(line.caret_x(2)) && some32(line.caret_x(2)) > some32(line.caret_x(4)))
+    let center = (some32(line.caret_x(2)) + some32(line.caret_x(4))) / 2
+    assert(some(line.cluster_at(center)) == 2)
+    assert(some(line.hit_test(center)) == 2 || some(line.hit_test(center)) == 4)
+    let e = p.rows_of()[1].start
+    assert(p.point(para.Caret { byte: e + 1 }) == null && p.point(para.Caret { byte: e + 4 }) == null)
+    let widths: [7]i32 = [1, 24, 55, 120, 31, 13, 0]
+    loop w in 0..7 {
+        var cold = para.Layout.new(&testing.alloc)
+        defer cold.free()
+        assert(p.resize_width(&base, text, widths[w]))
+        assert(cold.shape_faces(dc, &base, text, widths[w], 1, font.Direction.RightToLeft, faces[0..3]))
+        assert(p.count == cold.count && p.width == cold.width && p.height == cold.height)
+        loop i in 0..p.count {
+            assert(p.rows_of()[i].start == cold.rows_of()[i].start && p.rows_of()[i].end == cold.rows_of()[i].end)
+            assert(p.rows_of()[i].y == cold.rows_of()[i].y && p.rows_of()[i].line.width == cold.rows_of()[i].line.width)
+        }
+        loop i in 0..text.len + 1 {
+            let caret = para.Caret { byte: i }
+            // Inside a character neither has a point.
+            assert(same_x(p.point(caret), cold.point(caret)))
+        }
+    }
+    let invalid: [2]font.FaceSpan = [faces[1], faces[0]]
+    let h = p.height
+    assert(!p.shape_faces(dc, &base, text, 0, 1, font.Direction.LeftToRight, invalid[0..2]) && p.height == h)
+}
+
+test "foreground and underline follow shaped clusters, wrapping and native selection colors" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(180, 240))
+    defer surface.free()
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(surface.dc, font.Spec { size: 20.0 }, 1.0))
+    var layout = para.Layout.new(&testing.alloc)
+    defer layout.free()
+    let text = "ab אבג cd\néx  😀 tail"
+    assert(layout.shape(surface.dc, &face, text, 160, 3, font.Direction.LeftToRight))
+    let spans: [3]font.PaintSpan = [
+        font.PaintSpan { start: 1, end: 5, rgb: 0xFF0000, underline: true },
+        font.PaintSpan { start: 14, end: 17, rgb: 0xFF0000, underline: true },
+        font.PaintSpan { start: 19, end: text.len, rgb: 0xFF0000, underline: true }]
+    let count: i64 = 180 * 240
+    let plain = mem.heap_alloc((count * 4) as u64) as *u32
+    let red = mem.heap_alloc((count * 4) as u64) as *u32
+    defer mem.heap_free(plain as ?*u8)
+    defer mem.heap_free(red as ?*u8)
+    let clip = fnd.RECT { left: 5, top: 4, right: 147, bottom: 226 }
+    let widths: [2]i32 = [160, 52]
+    loop w in 0..2 {
+        assert(layout.resize_width(&face, text, widths[w]))
+        let analysis = layout.rows_of()[0].line.analysis
+        loop selected in 0..2 {
+            let a = if selected == 1 { 7 as i64 } else { 0 as i64 }
+            let b = if selected == 1 { 3 as i64 } else { 0 as i64 }
+            loop pass in 0..3 {
+                loop n in 0..count { surface.pixels.data_of()[n] = 0 }
+                if pass == 2 { assert(layout.draw_spans(2, 2, 0xFFFFFF, clip, a, b, spans[0..3])) } else {
+                    assert(layout.draw(2, 2, if pass == 0 { 0xFFFFFF as u32 } else { 0xFF0000 as u32 }, clip, a, b))
+                }
+                gdi.GdiFlush()
+                if pass == 0 { mem.copy_bytes(plain as *u8, surface.pixels.data_of() as *u8, count * 4) }
+                if pass == 1 { mem.copy_bytes(red as *u8, surface.pixels.data_of() as *u8, count * 4) }
+            }
+            loop i in 0..layout.count {
+                let row = &layout.rows_of()[i]
+                let top = 2 + row.y
+                loop col in 0..row.line.width as i64 {
+                    // At an exact bidi boundary a click can resolve to either caret.
+                    // Assign each pixel to the native half-open visual cell that covers it.
+                    var byte: i64 = -1
+                    loop cp in 0..row.line.units as i64 {
+                        var l: i32 = 0
+                        var r: i32 = 0
+                        assert(native.ScriptStringCPtoX(row.line.analysis, cp as i32, 0, &l) >= 0)
+                        assert(native.ScriptStringCPtoX(row.line.analysis, cp as i32, 1, &r) >= 0)
+                        if (l <= col as i32 && col as i32 < r) || (r <= col as i32 && col as i32 < l) {
+                            let offset = row.line.offsets_of()[cp] as i64
+                            let start = if row.line.caret_x(offset) != null { offset } else { row.line.step(offset, false, false) }
+                            byte = row.start + start
+                            break
+                        }
+                    }
+                    assert(byte >= 0)
+                    let styled = (byte >= 1 && byte < 5) || (byte >= 14 && byte < 17) || byte >= 19
+                    let active = styled && !(byte >= b && byte < a)
+                    let x = col + 2
+                    loop y in top as i64..(top + row.line.height) as i64 {
+                        let at = y * 180 + x
+                        var expected = if active { red[at] } else { plain[at] }
+                        if active && y == top as i64 + row.line.ascent as i64 + 1 &&
+                            x >= clip.left as i64 && x < clip.right as i64 && y >= clip.top as i64 && y < clip.bottom as i64 { expected = 0xFF0000 }
+                        assert(surface.pixels.data_of()[at] == expected)
+                    }
+                }
+            }
+            assert(layout.rows_of()[0].line.analysis == analysis)
+        }
+    }
+    let invalid: [2]font.PaintSpan = [spans[1], spans[0]]
+    assert(!layout.draw_spans(2, 2, 0, clip, 0, 0, invalid[0..2]))
+}
+
+test "multiline selection paints a selected blank line and stays clipped" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(120, 120))
+    defer surface.free()
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(surface.dc, font.Spec {}, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    assert(p.shape(surface.dc, &f, "AAA\n\nBBB", 0, 0, font.Direction.LeftToRight))
+    let clip = fnd.RECT { left: 5, top: 0, right: 90, bottom: 100 }
+    loop i in 0..14400 { surface.pixels.data_of()[i] = 0 }
+    assert(p.draw(5, 0, 0xFFFFFF, clip, 7, 1))
+    gdi.GdiFlush()
+    let at = (p.rows_of()[1].y + 2) as i64 * 120
+    assert(surface.pixels.data_of()[at + 5] != 0 && surface.pixels.data_of()[at + 4] == 0)
+    assert(surface.pixels.data_of()[at + 16] == 0)
+}
+
+test "formatted rows align in both axes, inherit direction and preserve point hits" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Consolas" }, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    let text = "abcd\n123 שלום\nabc"
+    var f = ty.Format { width: 240, height: 200, line_height: 30, gap: 2, before: 3, after: 5,
+        indent: 10, first_indent: 4, vertical: ty.Vertical.Middle }
+    assert(p.format(dc, &face, text, f))
+    assert(p.height == 118 && p.count == 3)
+    assert(!p.rows_of()[0].rtl && p.rows_of()[1].rtl && !p.rows_of()[2].rtl)
+    assert(p.rows_of()[0].x == 14 && p.rows_of()[1].x + p.rows_of()[1].line.width == 226)
+    assert(p.rows_of()[0].y == 44 + (30 - p.rows_of()[0].line.height) / 2)
+    assert(p.rows_of()[2].y - p.rows_of()[0].y == 80)
+    f.align = ty.Align.Center
+    f.vertical = ty.Vertical.Bottom
+    assert(p.format(dc, &face, text, f))
+    assert(p.rows_of()[0].x == 14 + (226 - p.rows_of()[0].line.width) / 2)
+    assert(p.rows_of()[0].y == 85 + (30 - p.rows_of()[0].line.height) / 2)
+    loop i in 0..5 {
+        let pt = some_point(p.point(para.Caret { byte: i }))
+        assert(some_caret(p.hit_test(pt.x, pt.y)).byte == i)
+    }
+    assert(word(p.word_hit(p.rows_of()[0].x + 3, p.rows_of()[0].y)).end == 4)
+    f.align = ty.Align.Right
+    assert(p.format(dc, &face, text, f))
+    assert(p.rows_of()[0].x + p.rows_of()[0].line.width == 240)
+    assert(p.resize_width(&face, text, 315))
+    assert(p.rows_of()[0].x + p.rows_of()[0].line.width == 315)
+    assert(p.reshape_edit(&face, "xabcd\n123 שלום\nabc", 0, text.len))
+    assert(p.rows_of()[0].x + p.rows_of()[0].line.width == 315 && p.rows_of()[1].rtl)
+}
+
+test "spacing and explicit tabs change measurement, wrapping and hit testing" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Consolas" }, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    let text = "a b"
+    assert(p.format(dc, &face, text, ty.Format {}))
+    let natural = p.width
+    let first = some_point(p.point(para.Caret { byte: 1 })).x
+    var f = ty.Format { letter_spacing: 3, word_spacing: 5 }
+    assert(p.format(dc, &face, text, f))
+    assert(p.width == natural + 11)
+    assert(some_point(p.point(para.Caret { byte: 1 })).x == first + 3)
+    assert(some_caret(p.hit_test(first + 3, 1)).byte == 1)
+    f.width = natural
+    assert(p.format(dc, &face, text, f) && p.count > 1)
+    var stops: [2]i32 = [45, 90]
+    f = ty.Format { tab_stops: stops[0..2], tab_interval: 30, letter_spacing: 2 }
+    let tabs = "a\tb\tc\td"
+    assert(p.format(dc, &face, tabs, f))
+    assert(some_point(p.point(para.Caret { byte: 2 })).x == 45)
+    assert(some_point(p.point(para.Caret { byte: 4 })).x == 90)
+    assert(some_point(p.point(para.Caret { byte: 6 })).x == 120)
+    assert(some_caret(p.hit_test(90, 0)).byte == 4)
+    stops[1] = 12
+    assert(!p.format(dc, &face, tabs, f))
+    assert(p.resize_width(&face, tabs, 240) && some_point(p.point(para.Caret { byte: 4 })).x == 90)
+    f = ty.Format { width: 126, align: ty.Align.Justify, letter_spacing: 2, tab_interval: 60 }
+    assert(p.format(dc, &face, "a b\tc d longword", f))
+    assert(some_point(p.point(para.Caret { byte: 4 })).x == 60 && p.rows_of()[0].line.width == 126)
+    assert(p.format(dc, &face, "éx", ty.Format {}))
+    let plain = p.width
+    assert(p.format(dc, &face, "éx", ty.Format { letter_spacing: 4 }))
+    assert(p.width == plain + 4 && p.point(para.Caret { byte: 1 }) == null)
+}
+
+test "justification fills soft rows and hanging indents restart after a hard break" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Consolas" }, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    let text = "one two three four five six seven\nend"
+    var f = ty.Format { width: 105, indent: 12, first_indent: -12, align: ty.Align.Justify }
+    assert(p.format(dc, &face, text, f))
+    assert(p.rows_of()[0].x == 0 && p.rows_of()[0].line.width == 105)
+    assert(p.rows_of()[1].x == 12 && p.rows_of()[p.count - 1].x == 0 && p.rows_of()[p.count - 1].line.width < 105)
+    f.max_lines = 2
+    f.overflow = ty.Overflow.Ellipsis
+    assert(p.format(dc, &face, text, f))
+    assert(p.truncated && p.count == 2 && p.rows_of()[1].ellipsis && !p.rows_of()[0].ellipsis)
+    assert(p.width <= 105 && p.point(para.Caret { byte: text.len }) == null)
+    let end = p.rows_of()[1].end
+    assert(some_caret(p.hit_test(104, p.rows_of()[1].y)).byte == end)
+    f.max_lines = 0
+    f.height = face.metrics.height + 2
+    assert(p.format(dc, &face, text, f) && p.count == 1 && p.rows_of()[0].ellipsis)
+    f.wrap = false
+    f.height = 0
+    assert(p.format(dc, &face, text, f) && p.count == 2 && p.rows_of()[0].ellipsis && !p.rows_of()[1].ellipsis)
+    assert(!p.contains(30) && p.contains(text.len))
+}
+
+test "spaced glyphs, background and strikethrough use measured bounds and yield to selection" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(200, 70))
+    defer surface.free()
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(surface.dc, font.Spec { family: "Consolas", size: 22.0 }, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    let clip = fnd.RECT { right: 200, bottom: 70 }
+    let f = ty.Format { width: 180, height: 60, letter_spacing: 15, align: ty.Align.Center }
+    assert(p.format(surface.dc, &face, " A ", f))
+    let start = some_point(p.point(para.Caret { byte: 1 })).x
+    let stop = some_point(p.point(para.Caret { byte: 2 })).x
+    assert(p.draw(0, 0, 0xFFFFFF, clip, 0, 0))
+    gdi.GdiFlush()
+    var pixels: i64 = 0
+    loop y in 0..p.height as i64 {
+        loop x in 0..200 {
+            if surface.pixels.data_of()[y * 200 + x] != 0 {
+                assert(x >= start as i64 && x < stop as i64)
+                pixels += 1
+            }
+        }
+    }
+    assert(pixels > 0)
+    let spans: [1]font.PaintSpan = [
+        font.PaintSpan { start: 1, end: 2, rgb: 0xDE3344, background: 0x135759, strike: true, underline: true }]
+    assert(p.draw_spans(0, 0, 0xFFFFFF, clip, 0, 0, spans[0..1]))
+    gdi.GdiFlush()
+    let strike = (p.rows_of()[0].line.ascent * 2 / 3) as i64 * 200
+    loop x in start as i64..stop as i64 {
+        assert(surface.pixels.data_of()[x] == 0x135759)
+        assert(surface.pixels.data_of()[strike + x] == 0xDE3344)
+    }
+    assert(surface.pixels.data_of()[start - 1] == 0 && surface.pixels.data_of()[stop] == 0)
+    assert(p.draw_spans(0, 0, 0xFFFFFF, clip, 1, 2, spans[0..1]))
+    gdi.GdiFlush()
+    assert(surface.pixels.data_of()[start] != 0x135759 && surface.pixels.data_of()[strike + start as i64] != 0xDE3344)
+}
+
+test "superscripts and subscripts reduce and shift glyphs without splitting source offsets" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(300, 90))
+    defer surface.free()
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(surface.dc, font.Spec { family: "Consolas", size: 36.0 }, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    let faces: [2]font.FaceSpan = [
+        font.FaceSpan { start: 1, end: 2, face: &face, baseline: font.Baseline.Superscript },
+        font.FaceSpan { start: 3, end: 4, face: &face, baseline: font.Baseline.Subscript }]
+    let f = ty.Format { letter_spacing: 2 }
+    assert(p.format_faces(surface.dc, &face, "22222", f, faces[0..2]))
+    let clip = fnd.RECT { right: 300, bottom: 90 }
+    assert(p.draw(0, 0, 0xFFFFFF, clip, 0, 0))
+    gdi.GdiFlush()
+    var tops: [5]i32 = [90; 5]
+    var bottoms: [5]i32 = [0; 5]
+    loop i in 0..5 {
+        let left = some_point(p.point(para.Caret { byte: i })).x
+        let right = some_point(p.point(para.Caret { byte: i + 1 })).x
+        assert(right > left && some_caret(p.hit_test(left, 0)).byte == i)
+        loop y in 0..90 {
+            loop x in left as i64..right as i64 {
+                if surface.pixels.data_of()[y * 300 + x] != 0 {
+                    if y as i32 < tops[i] { tops[i] = y as i32 }
+                    bottoms[i] = y as i32
+                }
+            }
+        }
+        assert(bottoms[i] > tops[i])
+    }
+    assert(bottoms[1] < bottoms[0] && bottoms[3] > bottoms[0])
+    assert(bottoms[1] - tops[1] < bottoms[0] - tops[0])
+    assert(p.resize_width(&face, "22222", 220))
+    assert(p.reshape_edit(&face, "x22222", 0, 5))
+    assert(p.faces()[0].baseline == font.Baseline.Superscript && p.faces()[1].start == 4)
+}
+
+test "overflow clipping and ellipsis respect cluster boundaries, RTL and the outer clip" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(180, 64))
+    defer surface.free()
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(surface.dc, font.Spec { family: "Segoe UI", size: 20.0 }, 1.0))
+    var p = para.Layout.new(&testing.alloc)
+    defer p.free()
+    let clip = fnd.RECT { right: 130, bottom: 64 }
+    var f = ty.Format { width: 48, height: 40, wrap: false }
+    let text = "é😀abcdefghi"
+    assert(p.format(surface.dc, &face, text, f) && p.draw(3, 0, 0xFFFFFF, clip, 0, 0))
+    gdi.GdiFlush()
+    loop i in 0..11520 { if i % 180 >= 51 { assert(surface.pixels.data_of()[i] == 0) } }
+    f.overflow = ty.Overflow.Visible
+    assert(p.format(surface.dc, &face, text, f) && p.draw(3, 0, 0xFFFFFF, clip, 0, 0))
+    gdi.GdiFlush()
+    var extra = false
+    loop i in 0..11520 {
+        if i % 180 >= 51 && surface.pixels.data_of()[i] != 0 { extra = true }
+        assert(i % 180 < 130 || surface.pixels.data_of()[i] == 0)
+    }
+    assert(extra)
+    f.overflow = ty.Overflow.Ellipsis
+    assert(p.format(surface.dc, &face, text, f) && p.rows_of()[0].ellipsis)
+    assert(p.rows_of()[0].end == 3 || p.rows_of()[0].end == 7)
+    assert(p.format(surface.dc, &face, "שלום בעולם", f) && p.rows_of()[0].rtl && p.rows_of()[0].ellipsis)
+    assert(some_caret(p.hit_test(0, 0)).byte == p.rows_of()[0].end)
+    assert(p.draw(3, 0, 0xFFFFFF, clip, 0, 0))
+}

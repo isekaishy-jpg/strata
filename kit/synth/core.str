@@ -1,0 +1,853 @@
+//! Core DSP primitives for `kit.synth`.
+//!
+//! Pure Strata, zero dependencies on `kit.music`, MIDI, filesystems, or audio devices.
+//! All render-time functions are allocation-free and deterministic.
+
+use std.math as m
+use std.mem
+use std.atomic
+
+up let PI: f64 = 3.14159265358979323846
+up let TAU: f64 = 6.28318530717958647692
+up let EPS: f64 = 1.0e-12
+
+// -----------------------------------------------------------------------------
+// Scalar math, tuning, and safety helpers
+
+up fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+up fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t
+}
+
+up fn smoothstep(x: f64) -> f64 {
+    let a = clamp(x, 0.0, 1.0)
+    return a * a * (3.0 - 2.0 * a)
+}
+
+up fn is_finite(x: f64) -> bool {
+    return (x == x) && (x - x == 0.0)
+}
+
+/// Replace NaN/Inf with 0 and flush subnormals to 0.
+up fn sanitize(x: f64) -> f64 {
+    if !is_finite(x) { return 0.0 }
+    if x > -1.0e-20 && x < 1.0e-20 { return 0.0 }
+    return x
+}
+
+up fn db_to_lin(db: f64) -> f64 {
+    return m.pow_f64(10.0, db / 20.0)
+}
+
+up fn lin_to_db(lin: f64) -> f64 {
+    let a = m.abs_f64(lin)
+    if a <= 1.0e-12 { return -240.0 }
+    return 20.0 * m.ln(a) / m.ln(10.0)
+}
+
+up fn cents_to_ratio(cents: f64) -> f64 {
+    return m.pow_f64(2.0, cents / 1200.0)
+}
+
+/// Fast smooth tanh-like soft saturation.
+up fn soft_clip(x: f64) -> f64 {
+    if !is_finite(x) { return 0.0 }
+    if x > 3.0 { return 1.0 }
+    if x < -3.0 { return -1.0 }
+    let x2 = x * x
+    return x * (27.0 + x2) / (27.0 + 9.0 * x2)
+}
+
+/// Standard 12-TET pitch number to Hz (A4 = 69 = 440 Hz by default).
+up fn pitch_to_hz_a4(pitch: f64, a4_hz: f64) -> f64 {
+    return a4_hz * m.pow_f64(2.0, (pitch - 69.0) / 12.0)
+}
+
+up fn pitch_to_hz(pitch: f64) -> f64 {
+    return pitch_to_hz_a4(pitch, 440.0)
+}
+
+/// Non-ET tuning table (up to 128 degrees per octave, default 12-TET).
+/// Supports Just Intonation, Pythagorean, Quarter-comma Meantone, or custom cents.
+up type Tuning = {
+    ref_pitch: i64 = 69,
+    ref_hz: f64 = 440.0,
+    period_cents: f64 = 1200.0,
+    steps: i64 = 12,
+    cents: [128]f64 = [0.0; 128],
+}
+
+up fn Tuning.equal(steps: i64, a4_hz: f64) -> Tuning {
+    var t = Tuning { ref_pitch: 69, ref_hz: a4_hz, period_cents: 1200.0, steps: steps }
+    if t.steps <= 0 { t.steps = 12 }
+    if t.steps > 128 { t.steps = 128 }
+    loop i in 0..t.steps {
+        t.cents[i] = 1200.0 * (i as f64) / (t.steps as f64)
+    }
+    return t
+}
+
+/// 5-limit Just Intonation (relative to ref_pitch mod 12).
+up fn Tuning.just_5limit(ref_pitch: i64, ref_hz: f64) -> Tuning {
+    var t = Tuning { ref_pitch: ref_pitch, ref_hz: ref_hz, period_cents: 1200.0, steps: 12 }
+    let ratios = [1.0, 16.0 / 15.0, 9.0 / 8.0, 6.0 / 5.0, 5.0 / 4.0, 4.0 / 3.0,
+                  45.0 / 32.0, 3.0 / 2.0, 8.0 / 5.0, 5.0 / 3.0, 9.0 / 5.0, 15.0 / 8.0]
+    let ln2 = m.ln(2.0)
+    loop i in 0..12 {
+        t.cents[i] = 1200.0 * m.ln(ratios[i]) / ln2
+    }
+    return t
+}
+
+/// Pythagorean tuning (pure 3:2 fifths).
+up fn Tuning.pythagorean(ref_pitch: i64, ref_hz: f64) -> Tuning {
+    var t = Tuning { ref_pitch: ref_pitch, ref_hz: ref_hz, period_cents: 1200.0, steps: 12 }
+    let ratios = [1.0, 256.0 / 243.0, 9.0 / 8.0, 32.0 / 27.0, 81.0 / 64.0, 4.0 / 3.0,
+                  729.0 / 512.0, 3.0 / 2.0, 128.0 / 81.0, 27.0 / 16.0, 16.0 / 9.0, 243.0 / 128.0]
+    let ln2 = m.ln(2.0)
+    loop i in 0..12 {
+        t.cents[i] = 1200.0 * m.ln(ratios[i]) / ln2
+    }
+    return t
+}
+
+up fn Tuning.hz(self: *Tuning, degree: i64) -> f64 {
+    let diff = degree - self.ref_pitch
+    let s = self.steps
+    var oct = diff / s
+    var rem = diff - oct * s
+    if rem < 0 {
+        rem += s
+        oct -= 1
+    }
+    let total_cents = (oct as f64) * self.period_cents + self.cents[rem]
+    return self.ref_hz * cents_to_ratio(total_cents)
+}
+
+/// Equal-power stereo pan law: pan in [-1, 1] -> (left_gain, right_gain).
+up type Stereo = { l: f64 = 0.0, r: f64 = 0.0 }
+
+up fn pan_gains(pan: f64) -> Stereo {
+    let p = clamp(pan, -1.0, 1.0)
+    let angle = (p + 1.0) * (PI * 0.25)
+    return Stereo { l: m.cos(angle), r: m.sin(angle) }
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic PRNG & Noise (allocation-free, audio-thread safe)
+
+up type NoiseGen = {
+    state: u64 = 0x9E3779B97F4A7C15,
+    b0: f64 = 0.0,
+    b1: f64 = 0.0,
+    b2: f64 = 0.0,
+    b3: f64 = 0.0,
+    b4: f64 = 0.0,
+    b5: f64 = 0.0,
+    b6: f64 = 0.0,
+    brown: f64 = 0.0,
+}
+
+up fn NoiseGen.init(seed: u64) -> NoiseGen {
+    var s = seed
+    if s == 0 { s = 0x9E3779B97F4A7C15 }
+    return NoiseGen { state: s }
+}
+
+up fn NoiseGen.next_u64(self: *NoiseGen) -> u64 {
+    // SplitMix64 step (wrapping arithmetic for --debug safety)
+    self.state = self.state +% 0x9E3779B97F4A7C15
+    var z = self.state
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+/// Uniform white noise in [-1.0, 1.0].
+up fn NoiseGen.white(self: *NoiseGen) -> f64 {
+    let u = self.next_u64() >> 11
+    return (u as f64) * (1.0 / 4503599627370496.0) * 2.0 - 1.0
+}
+
+/// Uniform [0.0, 1.0).
+up fn NoiseGen.unit(self: *NoiseGen) -> f64 {
+    let u = self.next_u64() >> 11
+    return (u as f64) * (1.0 / 9007199254740992.0)
+}
+
+/// Paul Kellet's refined pink noise filter (-3 dB/octave).
+up fn NoiseGen.pink(self: *NoiseGen) -> f64 {
+    let w = self.white()
+    self.b0 = 0.99886 * self.b0 + w * 0.0555179
+    self.b1 = 0.99332 * self.b1 + w * 0.0750759
+    self.b2 = 0.96900 * self.b2 + w * 0.1538520
+    self.b3 = 0.86650 * self.b3 + w * 0.3104856
+    self.b4 = 0.55000 * self.b4 + w * 0.5329522
+    self.b5 = -0.7616 * self.b5 - w * 0.0168980
+    let out = (self.b0 + self.b1 + self.b2 + self.b3 + self.b4 + self.b5 + self.b6 + w * 0.5362) * 0.11
+    self.b6 = w * 0.115926
+    return clamp(out, -1.0, 1.0)
+}
+
+/// Leaky-integrated brownian noise (-6 dB/octave).
+up fn NoiseGen.brownian(self: *NoiseGen) -> f64 {
+    let w = self.white()
+    self.brown = clamp((self.brown + 0.04 * w) * 0.995, -1.0, 1.0)
+    return self.brown
+}
+
+// -----------------------------------------------------------------------------
+// Anti-aliased Oscillators (PolyBLEP + Phase Distortion)
+
+up type OscShape = | Sine | Saw | Square | Pulse | Triangle | PdResSaw | PdSquare | PdDoubleSine
+
+up fn poly_blep(t: f64, dt: f64) -> f64 {
+    if dt <= 0.0 { return 0.0 }
+    if t < dt {
+        let x = t / dt
+        return x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt
+        return x * x + x + x + 1.0
+    }
+    return 0.0
+}
+
+up type Osc = {
+    phase: f64 = 0.0,
+    tri_state: f64 = 0.0,
+}
+
+up fn Osc.reset(self: *Osc, phase: f64) {
+    self.phase = phase - m.floor(phase)
+    self.tri_state = 0.0
+}
+
+/// Step oscillator by `freq_hz` at `sample_rate`. `pw` is pulse width in [0.05, 0.95]
+/// or distortion amount in [0.0, 1.0] for Phase Distortion shapes.
+up fn Osc.next(self: *Osc, shape: OscShape, freq_hz: f64, sample_rate: f64, pw: f64) -> f64 {
+    let dt = clamp(freq_hz / sample_rate, 0.0, 0.49)
+    let t = self.phase
+    self.phase += dt
+    if self.phase >= 1.0 { self.phase -= m.floor(self.phase) }
+    if shape == OscShape.Sine {
+        return m.sin(TAU * t)
+    } else if shape == OscShape.Saw {
+        var v = 2.0 * t - 1.0
+        v -= poly_blep(t, dt)
+        return v
+    } else if shape == OscShape.Square {
+        var v = if t < 0.5 { 1.0 } else { -1.0 }
+        v += poly_blep(t, dt)
+        var t2 = t + 0.5
+        if t2 >= 1.0 { t2 -= 1.0 }
+        v -= poly_blep(t2, dt)
+        return v
+    } else if shape == OscShape.Pulse {
+        let d = clamp(pw, 0.05, 0.95)
+        var v = if t < d { 1.0 } else { -1.0 }
+        v += poly_blep(t, dt)
+        var t2 = t - d
+        if t2 < 0.0 { t2 += 1.0 }
+        v -= poly_blep(t2, dt)
+        return v
+    } else if shape == OscShape.Triangle {
+        // Leaky-integrated PolyBLEP square for low aliasing
+        var sq = if t < 0.5 { 1.0 } else { -1.0 }
+        sq += poly_blep(t, dt)
+        var t2 = t + 0.5
+        if t2 >= 1.0 { t2 -= 1.0 }
+        sq -= poly_blep(t2, dt)
+        self.tri_state = dt * 4.0 * sq + (1.0 - dt * 0.5) * self.tri_state
+        return clamp(self.tri_state, -1.2, 1.2)
+    } else if shape == OscShape.PdResSaw {
+        // CZ-style Phase Distortion resonant sawtooth (smoothly windowed at wrap -> zero click)
+        let d = clamp(pw, 0.02, 0.98)
+        let ratio = 1.0 + d * 5.0
+        let win = (1.0 - t) * clamp(t * 24.0, 0.0, 1.0)
+        return m.cos(TAU * t * ratio) * win
+    } else if shape == OscShape.PdSquare {
+        // CZ-style Phase Distortion kinked cosine -> square
+        let d = clamp(0.5 - pw * 0.46, 0.02, 0.5)
+        var phi = 0.0
+        if t < d {
+            phi = 0.5 * t / d
+        } else if t < 0.5 {
+            phi = 0.5
+        } else if t < 0.5 + d {
+            phi = 0.5 + 0.5 * (t - 0.5) / d
+        } else {
+            phi = 1.0
+        }
+        return -m.cos(TAU * phi)
+    } else {
+        // PdDoubleSine: CZ-style double sine / saw distortion
+        let d = clamp(0.5 - pw * 0.46, 0.02, 0.5)
+        var phi = 0.0
+        if t < d {
+            phi = 0.5 * t / d
+        } else {
+            phi = 0.5 + 0.5 * (t - d) / (1.0 - d)
+        }
+        return -m.cos(TAU * phi)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Band-Limited Mip-Mapped Wavetable
+
+up let WT_SIZE: i64 = 2048
+up let WT_MIPS: i64 = 8
+
+/// A single wavetable frame with 8 octave-band-limited mip levels (0 = full harmonics,
+/// 7 = fundamental only). Each mip has `WT_SIZE + 1` samples (with wrap guard).
+up type WaveFrame = {
+    data: ?*f32 = null,
+    alloc: mem.Allocator,
+}
+
+up fn WaveFrame.init(alloc: mem.Allocator) -> WaveFrame {
+    let total = WT_MIPS * (WT_SIZE + 1)
+    let buf = mem.alloc_array[f32](alloc, total)
+    loop i in 0..total { buf[i] = 0.0 }
+    return WaveFrame { data: buf, alloc: alloc }
+}
+
+up fn WaveFrame.free(self: *WaveFrame) {
+    let d = self.data
+    if d != null {
+        mem.free_array[f32](self.alloc, d, WT_MIPS * (WT_SIZE + 1))
+        self.data = null
+    }
+}
+
+/// Populate all mip levels from harmonic amplitudes `amps[0..count]` (1-indexed:
+/// `amps[0]` is fundamental, `amps[k-1]` is k-th harmonic). Each mip `m` caps harmonics
+/// at `max_h >> m` so high pitches never alias.
+up fn WaveFrame.build_harmonics(self: *WaveFrame, amps: []f64, phases: []f64) {
+    let d = self.data
+    if d == null { return }
+    let stride = WT_SIZE + 1
+    let max_h = amps.len
+    loop mip in 0..WT_MIPS {
+        var cap = max_h
+        let shift_cap = 256 >> mip
+        if cap > shift_cap { cap = shift_cap }
+        if cap < 1 { cap = 1 }
+        if cap > max_h { cap = max_h }
+        let base = mip * stride
+        var peak = 0.0
+        loop i in 0..WT_SIZE {
+            let p = TAU * (i as f64) / (WT_SIZE as f64)
+            var s = 0.0
+            loop h in 0..cap {
+                let ph = if h < phases.len { phases[h] } else { 0.0 }
+                s += amps[h] * m.sin(((h + 1) as f64) * p + ph)
+            }
+            d[base + i] = s as f32
+            let a = m.abs_f64(s)
+            if a > peak { peak = a }
+        }
+        if peak > 1.0e-6 {
+            let inv = (1.0 / peak) as f32
+            loop i in 0..WT_SIZE { d[base + i] = d[base + i] * inv }
+        }
+        d[base + WT_SIZE] = d[base]
+    }
+}
+
+/// Accurate atan2(y, x) in [-PI, PI] using rational approximation.
+up fn atan2_f64(y: f64, x: f64) -> f64 {
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    let ax = m.abs_f64(x)
+    let ay = m.abs_f64(y)
+    let swap = ay > ax
+    let z = if swap { ax / ay } else { ay / ax }
+    let z2 = z * z
+    // Minimax rational approximation for atan(z) on [0, 1] (< 1e-6 error)
+    let num = z * (0.9999993329 + z2 * (0.4955807249 + z2 * 0.0367916826))
+    let den = 1.0 + z2 * (0.8289310996 + z2 * 0.1636210945)
+    var r = num / den
+    if swap { r = PI * 0.5 - r }
+    if x < 0.0 { r = PI - r }
+    if y < 0.0 { r = -r }
+    return r
+}
+
+/// Build a band-limited WaveFrame from an arbitrary single-cycle waveform slice
+/// using DFT analysis (up to 128 harmonics) and band-limited mip reconstruction.
+up fn WaveFrame.build_from_cycle(self: *WaveFrame, cycle: []f64) {
+    if cycle.len <= 0 { return }
+    let max_h: i64 = 128
+    var amps: [128]f64 = [0.0; 128]
+    var phases: [128]f64 = [0.0; 128]
+    let n = cycle.len as f64
+    let inv_n = 2.0 / n
+    loop h in 0..max_h {
+        let k = (h + 1) as f64
+        if k >= n * 0.5 { break }
+        var re = 0.0
+        var im = 0.0
+        loop i in 0..cycle.len {
+            let ang = TAU * k * (i as f64) / n
+            re += cycle[i] * m.cos(ang)
+            im += cycle[i] * m.sin(ang)
+        }
+        re *= inv_n
+        im *= inv_n
+        let mag = m.sqrt(re * re + im * im)
+        amps[h] = mag
+        // a*cos(x) + b*sin(x) = mag*sin(x + phi) where sin(phi)=re/mag, cos(phi)=im/mag
+        if mag > 1.0e-9 {
+            phases[h] = atan2_f64(re, im)
+        }
+    }
+    self.build_harmonics(amps[0..max_h], phases[0..max_h])
+}
+
+/// Sample mip-selected wavetable at `phase` in [0, 1) and `freq_hz` / `sample_rate`.
+up fn WaveFrame.sample(self: *WaveFrame, phase: f64, freq_hz: f64, sample_rate: f64) -> f64 {
+    let d = self.data
+    if d == null { return 0.0 }
+    // Choose mip level based on Nyquist / freq_hz
+    let nyq_harm = if freq_hz > 1.0 { (sample_rate * 0.45) / freq_hz } else { 256.0 }
+    var mip: i64 = 0
+    var cap = 256.0
+    loop mip < WT_MIPS - 1 && cap > nyq_harm {
+        mip += 1
+        cap *= 0.5
+    }
+    let p = phase - m.floor(phase)
+    let x = p * (WT_SIZE as f64)
+    let idx = x as i64
+    let frac = x - (idx as f64)
+    let base = mip * (WT_SIZE + 1)
+    let a = d[base + idx] as f64
+    let b = d[base + idx + 1] as f64
+    return a + (b - a) * frac
+}
+
+// -----------------------------------------------------------------------------
+// DAHDSR Envelope (Delay, Attack, Hold, Decay, Sustain, Release)
+
+up type EnvStage = | Idle | Delay | Attack | Hold | Decay | Sustain | Release
+
+up type EnvParams = {
+    delay_s: f64 = 0.0,
+    attack_s: f64 = 0.005,
+    hold_s: f64 = 0.0,
+    decay_s: f64 = 0.15,
+    sustain: f64 = 0.7,
+    release_s: f64 = 0.2,
+    curve: f64 = 1.0, // 1.0 = linear, >1.0 = exponential/snappy, <1.0 = convex
+}
+
+up type Env = {
+    stage: EnvStage = EnvStage.Idle,
+    value: f64 = 0.0,
+    time_in_stage: f64 = 0.0,
+    release_start: f64 = 0.0,
+    attack_start: f64 = 0.0,
+}
+
+up fn Env.trigger(self: *Env, params: EnvParams, retrigger: bool) {
+    self.time_in_stage = 0.0
+    if retrigger {
+        self.value = 0.0
+        self.attack_start = 0.0
+    } else {
+        self.attack_start = self.value
+    }
+    if params.delay_s > 0.0 {
+        self.stage = EnvStage.Delay
+    } else if params.attack_s > 0.0 {
+        self.stage = EnvStage.Attack
+    } else {
+        self.value = 1.0
+        if params.hold_s > 0.0 {
+            self.stage = EnvStage.Hold
+        } else if params.decay_s > 0.0 {
+            self.stage = EnvStage.Decay
+        } else {
+            self.value = clamp(params.sustain, 0.0, 1.0)
+            self.stage = EnvStage.Sustain
+        }
+    }
+}
+
+up fn Env.release(self: *Env, params: EnvParams) {
+    if self.stage == EnvStage.Idle { return }
+    self.release_start = self.value
+    self.time_in_stage = 0.0
+    if params.release_s <= 0.0 {
+        self.value = 0.0
+        self.stage = EnvStage.Idle
+    } else {
+        self.stage = EnvStage.Release
+    }
+}
+
+up fn Env.is_active(self: *Env) -> bool {
+    return self.stage != EnvStage.Idle
+}
+
+up fn Env.next(self: *Env, params: EnvParams, dt: f64) -> f64 {
+    let sus = clamp(params.sustain, 0.0, 1.0)
+    let curve = clamp(params.curve, 0.25, 4.0)
+    if self.stage == EnvStage.Idle {
+        self.value = 0.0
+        return 0.0
+    } else if self.stage == EnvStage.Delay {
+        self.time_in_stage += dt
+        if self.time_in_stage >= params.delay_s {
+            self.time_in_stage = 0.0
+            if params.attack_s > 0.0 {
+                self.stage = EnvStage.Attack
+            } else {
+                self.value = 1.0
+                self.stage = if params.hold_s > 0.0 { EnvStage.Hold } else { EnvStage.Decay }
+            }
+        }
+        return self.value
+    } else if self.stage == EnvStage.Attack {
+        self.time_in_stage += dt
+        if params.attack_s <= 0.0 || self.time_in_stage >= params.attack_s {
+            self.value = 1.0
+            self.time_in_stage = 0.0
+            if params.hold_s > 0.0 {
+                self.stage = EnvStage.Hold
+            } else if params.decay_s > 0.0 {
+                self.stage = EnvStage.Decay
+            } else {
+                self.value = sus
+                self.stage = EnvStage.Sustain
+            }
+        } else {
+            let t = self.time_in_stage / params.attack_s
+            let shaped = if curve == 1.0 { t } else { 1.0 - m.pow_f64(1.0 - t, curve) }
+            self.value = lerp(self.attack_start, 1.0, shaped)
+        }
+        return self.value
+    } else if self.stage == EnvStage.Hold {
+        self.time_in_stage += dt
+        self.value = 1.0
+        if self.time_in_stage >= params.hold_s {
+            self.time_in_stage = 0.0
+            if params.decay_s > 0.0 {
+                self.stage = EnvStage.Decay
+            } else {
+                self.value = sus
+                self.stage = EnvStage.Sustain
+            }
+        }
+        return self.value
+    } else if self.stage == EnvStage.Decay {
+        self.time_in_stage += dt
+        if params.decay_s <= 0.0 || self.time_in_stage >= params.decay_s {
+            self.value = sus
+            self.time_in_stage = 0.0
+            self.stage = EnvStage.Sustain
+        } else {
+            let t = self.time_in_stage / params.decay_s
+            let shaped = if curve == 1.0 { t } else { 1.0 - m.pow_f64(1.0 - t, curve) }
+            self.value = lerp(1.0, sus, shaped)
+        }
+        return self.value
+    } else if self.stage == EnvStage.Sustain {
+        self.value = sus
+        return self.value
+    } else {
+        // Release
+        self.time_in_stage += dt
+        if params.release_s <= 0.0 || self.time_in_stage >= params.release_s {
+            self.value = 0.0
+            self.stage = EnvStage.Idle
+        } else {
+            let t = self.time_in_stage / params.release_s
+            let shaped = if curve == 1.0 { t } else { 1.0 - m.pow_f64(1.0 - t, curve) }
+            self.value = lerp(self.release_start, 0.0, shaped)
+        }
+        return self.value
+    }
+}
+
+// -----------------------------------------------------------------------------
+// LFO
+
+up type LfoShape = | Sine | Triangle | Saw | Square | SampleHold | SmoothRand
+
+up type Lfo = {
+    phase: f64 = 0.0,
+    rng: NoiseGen = NoiseGen {},
+    sh_cur: f64 = 0.0,
+    sh_next: f64 = 0.0,
+}
+
+up fn Lfo.init(seed: u64, phase: f64) -> Lfo {
+    var rng = NoiseGen.init(seed)
+    let a = rng.white()
+    let b = rng.white()
+    return Lfo { phase: phase - m.floor(phase), rng: rng, sh_cur: a, sh_next: b }
+}
+
+up fn Lfo.next(self: *Lfo, shape: LfoShape, rate_hz: f64, dt: f64) -> f64 {
+    let p = self.phase
+    self.phase += clamp(rate_hz, 0.0, 200.0) * dt
+    if self.phase >= 1.0 {
+        self.phase -= m.floor(self.phase)
+        self.sh_cur = self.sh_next
+        self.sh_next = self.rng.white()
+    }
+    if shape == LfoShape.Sine {
+        return m.sin(TAU * p)
+    } else if shape == LfoShape.Triangle {
+        return 1.0 - 4.0 * m.abs_f64(p - 0.5)
+    } else if shape == LfoShape.Saw {
+        return 2.0 * p - 1.0
+    } else if shape == LfoShape.Square {
+        return if p < 0.5 { 1.0 } else { -1.0 }
+    } else if shape == LfoShape.SampleHold {
+        return self.sh_cur
+    } else {
+        return lerp(self.sh_cur, self.sh_next, smoothstep(p))
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Filters: ZDF State-Variable Filter (2-pole), 4-pole Ladder, 1-pole, DC Blocker
+
+up type FilterMode = | Lowpass | Highpass | Bandpass | Notch | Peak | LadderLP
+
+up type Svf = {
+    ic1eq: f64 = 0.0,
+    ic2eq: f64 = 0.0,
+    last_fc: f64 = -1.0,
+    last_g: f64 = 0.0,
+}
+
+up fn Svf.reset(self: *Svf) {
+    self.ic1eq = 0.0
+    self.ic2eq = 0.0
+    self.last_fc = -1.0
+    self.last_g = 0.0
+}
+
+/// Andrew Simper's trapezoidal-integrated (ZDF) 2-pole SVF. Caches `g = tan(pi*fc/sr)`
+/// across unchanged cutoffs for high real-time polyphony.
+up fn Svf.process(self: *Svf, x: f64, cutoff_hz: f64, q: f64, sample_rate: f64, mode: FilterMode) -> f64 {
+    let fc = clamp(cutoff_hz, 15.0, sample_rate * 0.45)
+    var g = self.last_g
+    if m.abs_f64(fc - self.last_fc) > 0.25 {
+        g = m.tan(PI * fc / sample_rate)
+        self.last_fc = fc
+        self.last_g = g
+    }
+    let k = 1.0 / clamp(q, 0.5, 16.0)
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let a3 = g * a2
+    let v3 = x - self.ic2eq
+    let v1 = a1 * self.ic1eq + a2 * v3
+    let v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3
+    self.ic1eq = sanitize(2.0 * v1 - self.ic1eq)
+    self.ic2eq = sanitize(2.0 * v2 - self.ic2eq)
+    if mode == FilterMode.Lowpass {
+        return v2
+    } else if mode == FilterMode.Bandpass {
+        return v1
+    } else if mode == FilterMode.Highpass {
+        return x - k * v1 - v2
+    } else if mode == FilterMode.Notch {
+        return x - k * v1
+    } else {
+        // Peak
+        return x - k * v1 - 2.0 * v2
+    }
+}
+
+/// 4-pole resonant Moog-style nonlinear ladder filter.
+up type LadderFilter = {
+    s0: f64 = 0.0,
+    s1: f64 = 0.0,
+    s2: f64 = 0.0,
+    s3: f64 = 0.0,
+}
+
+up fn LadderFilter.reset(self: *LadderFilter) {
+    self.s0 = 0.0
+    self.s1 = 0.0
+    self.s2 = 0.0
+    self.s3 = 0.0
+}
+
+up fn LadderFilter.process(self: *LadderFilter, x: f64, cutoff_hz: f64, res: f64, sample_rate: f64) -> f64 {
+    let fc = clamp(cutoff_hz, 20.0, sample_rate * 0.42)
+    let f = clamp(1.0 - m.exp(-TAU * fc / sample_rate), 0.0001, 0.85)
+    let k = clamp(res, 0.0, 3.85)
+    let inp = soft_clip(x - k * self.s3)
+    self.s0 = sanitize(self.s0 + f * (soft_clip(inp) - self.s0))
+    self.s1 = sanitize(self.s1 + f * (self.s0 - self.s1))
+    self.s2 = sanitize(self.s2 + f * (self.s1 - self.s2))
+    self.s3 = sanitize(self.s3 + f * (self.s2 - self.s3))
+    return self.s3
+}
+
+/// DC Blocker (1-pole highpass around ~5 Hz).
+up type DcBlocker = {
+    x1: f64 = 0.0,
+    y1: f64 = 0.0,
+}
+
+up fn DcBlocker.process(self: *DcBlocker, x: f64) -> f64 {
+    let y = x - self.x1 + 0.9992 * self.y1
+    self.x1 = x
+    self.y1 = sanitize(y)
+    return self.y1
+}
+
+/// One-pole exponential smoother (for click-free parameter changes).
+up type Smoother = {
+    cur: f64 = 0.0,
+    target: f64 = 0.0,
+    coeff: f64 = 0.01,
+}
+
+up fn Smoother.init(val: f64, time_s: f64, sample_rate: f64) -> Smoother {
+    let c = if time_s <= 0.0 { 1.0 } else { 1.0 - m.exp(-1.0 / (time_s * sample_rate)) }
+    return Smoother { cur: val, target: val, coeff: clamp(c, 0.0, 1.0) }
+}
+
+up fn Smoother.next(self: *Smoother) -> f64 {
+    self.cur += (self.target - self.cur) * self.coeff
+    return self.cur
+}
+
+// -----------------------------------------------------------------------------
+// Lock-free SPSC Command Ring (zero audio-thread allocations)
+
+up type CmdKind = | NoteOn | NoteOff | AllNotesOff | SetParam | PitchBend | Sustain | SetPatch | Reset
+
+up type SynthCmd = {
+    kind: CmdKind = CmdKind.Reset,
+    frame_offset: i64 = 0, // absolute frame or 0 for immediate
+    channel: i64 = 0,
+    a: i64 = 0,            // note / param_id / patch_id / voice_id
+    b: i64 = 0,            // choke group / secondary id
+    x: f64 = 0.0,          // velocity / value / pan
+    y: f64 = 0.0,          // detune / aux
+}
+
+up let CMD_RING_CAP: i64 = 2048 // power of two
+let CMD_RING_MASK: i64 = 2047
+let PRIO_RING_CAP: i64 = 256
+let PRIO_RING_MASK: i64 = 255
+
+/// Single-producer single-consumer lock-free command ring with a dedicated priority
+/// lane for `NoteOff`, `AllNotesOff`, and `Reset` so releases survive queue saturation.
+up type CmdRing = {
+    buf: ?*SynthCmd = null,
+    head: i64 = 0, // read index (audio thread)
+    tail: i64 = 0, // write index (control thread)
+    prio_buf: ?*SynthCmd = null,
+    prio_head: i64 = 0,
+    prio_tail: i64 = 0,
+    panic_flag: i64 = 0,
+    dropped: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn CmdRing.init(alloc: mem.Allocator) -> CmdRing {
+    let buf = mem.alloc_array[SynthCmd](alloc, CMD_RING_CAP)
+    loop i in 0..CMD_RING_CAP { buf[i] = SynthCmd {} }
+    let pbuf = mem.alloc_array[SynthCmd](alloc, PRIO_RING_CAP)
+    loop i in 0..PRIO_RING_CAP { pbuf[i] = SynthCmd {} }
+    return CmdRing { buf: buf, prio_buf: pbuf, alloc: alloc }
+}
+
+up fn CmdRing.free(self: *CmdRing) {
+    let b = self.buf
+    if b != null {
+        mem.free_array[SynthCmd](self.alloc, b, CMD_RING_CAP)
+        self.buf = null
+    }
+    let pb = self.prio_buf
+    if pb != null {
+        mem.free_array[SynthCmd](self.alloc, pb, PRIO_RING_CAP)
+        self.prio_buf = null
+    }
+}
+
+fn is_critical_cmd(k: CmdKind) -> bool {
+    return k == CmdKind.NoteOff || k == CmdKind.AllNotesOff || k == CmdKind.Reset
+}
+
+up fn CmdRing.push(self: *CmdRing, cmd: SynthCmd) -> bool {
+    let b = self.buf
+    if b == null { return false }
+    let t = atomic.load(&self.tail, atomic.Order.Relaxed)
+    let h = atomic.load(&self.head, atomic.Order.Acquire)
+    if t - h < CMD_RING_CAP {
+        b[t & CMD_RING_MASK] = cmd
+        atomic.store(&self.tail, t + 1, atomic.Order.Release)
+        return true
+    }
+    // Main ring is saturated: route critical release/panic commands to priority lane!
+    if is_critical_cmd(cmd.kind) {
+        let pb = self.prio_buf
+        if pb != null {
+            let pt = atomic.load(&self.prio_tail, atomic.Order.Relaxed)
+            let ph = atomic.load(&self.prio_head, atomic.Order.Acquire)
+            if pt - ph < PRIO_RING_CAP {
+                pb[pt & PRIO_RING_MASK] = cmd
+                atomic.store(&self.prio_tail, pt + 1, atomic.Order.Release)
+                return true
+            }
+        }
+        // Even priority lane full: latch atomic panic flag so voices still silence
+        atomic.store(&self.panic_flag, 1, atomic.Order.Release)
+        return true
+    }
+    self.dropped += 1
+    return false
+}
+
+up fn CmdRing.pop(self: *CmdRing, out: *SynthCmd) -> bool {
+    // Check atomic panic latch first
+    if atomic.load(&self.panic_flag, atomic.Order.Acquire) != 0 {
+        atomic.store(&self.panic_flag, 0, atomic.Order.Release)
+        out.* = SynthCmd { kind: CmdKind.AllNotesOff }
+        return true
+    }
+    // Drain priority lane ahead of normal traffic
+    let pb = self.prio_buf
+    if pb != null {
+        let ph = atomic.load(&self.prio_head, atomic.Order.Relaxed)
+        let pt = atomic.load(&self.prio_tail, atomic.Order.Acquire)
+        if ph < pt {
+            out.* = pb[ph & PRIO_RING_MASK]
+            atomic.store(&self.prio_head, ph + 1, atomic.Order.Release)
+            return true
+        }
+    }
+    let b = self.buf
+    if b == null { return false }
+    let h = atomic.load(&self.head, atomic.Order.Relaxed)
+    let t = atomic.load(&self.tail, atomic.Order.Acquire)
+    if h >= t { return false }
+    out.* = b[h & CMD_RING_MASK]
+    atomic.store(&self.head, h + 1, atomic.Order.Release)
+    return true
+}
+
+up fn CmdRing.clear(self: *CmdRing) {
+    let t = atomic.load(&self.tail, atomic.Order.Acquire)
+    atomic.store(&self.head, t, atomic.Order.Release)
+    let pt = atomic.load(&self.prio_tail, atomic.Order.Acquire)
+    atomic.store(&self.prio_head, pt, atomic.Order.Release)
+    atomic.store(&self.panic_flag, 0, atomic.Order.Release)
+}

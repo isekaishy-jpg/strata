@@ -1,0 +1,281 @@
+//! Native Windows Named Pipes IPC (`\\.\pipe\...`) built on `kernel32.dll`.
+//! Provides duplex byte-stream server & client pipes for fast local Windows IPC.
+
+// RAILS' COPY, for its `native` check (RAILS.md, R3; M327): built in place of `std.pipe` when
+// rails runs a program for real. Every handle it closes goes through `rails_close`, so closing one
+// that is not open (closed before, or never opened) stops the program, writing `rails native:
+// ...` and the stack. Everything else is `std.pipe`'s, and rails' tests check that every `up`
+// declaration here is `std.pipe`'s.
+
+use std.trace
+use std.mem
+use std.win32
+test use std.env
+test use std.fmt
+test use std.str
+test use std.sync
+test use std.testing
+
+let PIPE_ACCESS_DUPLEX: u32 = 3
+let PIPE_TYPE_BYTE: u32 = 0
+let PIPE_READMODE_BYTE: u32 = 0
+let PIPE_WAIT: u32 = 0
+let PIPE_UNLIMITED_INSTANCES: u32 = 255
+let ERROR_PIPE_CONNECTED: u32 = 535
+
+extern "kernel32.dll" fn CreateNamedPipeA(
+    name: ?*u8,
+    open_mode: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    out_buf_size: u32,
+    in_buf_size: u32,
+    default_timeout: u32,
+    security_attrs: ?*u8,
+) -> ?*u8
+extern "kernel32.dll" fn ConnectNamedPipe(handle: ?*u8, overlapped: ?*u8) -> i32
+extern "kernel32.dll" fn DisconnectNamedPipe(handle: ?*u8) -> i32
+extern "kernel32.dll" fn FlushFileBuffers(handle: ?*u8) -> i32
+extern "kernel32.dll" fn GetLastError() -> u32
+
+up type PipeErr =
+    | CreateFailed
+    | ConnectFailed
+    | OpenFailed
+    | ReadFailed
+    | WriteFailed
+
+// Rails native: close `h`, stopping the program if it was not open.
+fn rails_close(h: ?*u8) -> i32 {
+    let r = win32.CloseHandle(h)
+    if r == 0 && GetLastError() == 6 {
+        var wrote: u32 = 0
+        let msg = "rails native: the program closes a handle that is not open: closed before, or never opened\n"
+        let _ = win32.WriteFile(win32.GetStdHandle(win32.STD_ERROR_HANDLE), msg.ptr, msg.len as u32, &wrote, null)
+        trace.stop(3)
+    }
+    return r
+}
+
+up type Pipe = {
+    handle: ?*u8,
+}
+
+fn is_invalid_handle(h: ?*u8) -> bool {
+    return (h as i64) == -1 || h == null
+}
+
+fn to_cstr(s: str) -> *u8 {
+    let buf = mem.alloc_pages((s.len + 1) as u64)
+    mem.copy_bytes(buf, s.ptr, s.len)
+    buf[s.len] = 0
+    return buf
+}
+
+/// Create a duplex byte-stream Windows Named Pipe server (e.g. `r"\\.\pipe\strata_ipc"`).
+up fn create_server(name: str, buf_size: u32) -> Pipe ! PipeErr {
+    let cname = to_cstr(name)
+    defer mem.free_pages(cname)
+    let h = CreateNamedPipeA(
+        cname,
+        PIPE_ACCESS_DUPLEX,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_UNLIMITED_INSTANCES,
+        buf_size,
+        buf_size,
+        0,
+        null,
+    )
+    if is_invalid_handle(h) {
+        return err(PipeErr.CreateFailed)
+    }
+    return ok(Pipe { handle: h })
+}
+
+/// Wait for a client to connect to the named pipe server.
+up fn Pipe.accept(p: Pipe) -> void ! PipeErr {
+    let r = ConnectNamedPipe(p.handle, null)
+    if r == 0 && GetLastError() != ERROR_PIPE_CONNECTED {
+        return err(PipeErr.ConnectFailed)
+    }
+    return ok()
+}
+
+/// Connect as a duplex client to an existing Windows Named Pipe.
+up fn connect(name: str) -> Pipe ! PipeErr {
+    let cname = to_cstr(name)
+    defer mem.free_pages(cname)
+    let h = win32.CreateFileA(
+        cname,
+        win32.GENERIC_READ | win32.GENERIC_WRITE,
+        0,
+        null,
+        win32.OPEN_EXISTING,
+        0,
+        null,
+    )
+    if is_invalid_handle(h) {
+        return err(PipeErr.OpenFailed)
+    }
+    return ok(Pipe { handle: h })
+}
+
+/// Write raw bytes to the pipe. Returns number of bytes written.
+up fn Pipe.write_bytes(p: Pipe, data: []u8) -> i64 ! PipeErr {
+    var written: u32 = 0
+    let ok_flag = win32.WriteFile(p.handle, data.ptr, data.len as u32, &written, null)
+    if ok_flag == 0 {
+        return err(PipeErr.WriteFailed)
+    }
+    return ok(written as i64)
+}
+
+/// Write a string to the pipe. Returns number of bytes written.
+up fn Pipe.write_str(p: Pipe, s: str) -> i64 ! PipeErr {
+    return p.write_bytes(s.ptr[0..s.len])
+}
+
+/// Read up to `cap` bytes from the pipe into `buf`. Returns bytes read.
+up fn Pipe.read_bytes(p: Pipe, buf: *u8, cap: i64) -> i64 ! PipeErr {
+    var got: u32 = 0
+    let ok_flag = win32.ReadFile(p.handle, buf, cap as u32, &got, null)
+    if ok_flag == 0 {
+        return err(PipeErr.ReadFailed)
+    }
+    return ok(got as i64)
+}
+
+/// Read up to `cap` bytes from the pipe into an Arena-allocated NUL-terminated string.
+up fn Pipe.read_str(p: Pipe, cap: i64, arena: mem.Allocator) -> str ! PipeErr {
+    let buf = mem.alloc_bytes(arena, cap + 1)
+    let n = try p.read_bytes(buf, cap)
+    buf[n] = 0
+    return ok(buf[0..n])
+}
+
+/// Flush pending output buffers on the pipe.
+up fn Pipe.flush(p: Pipe) {
+    FlushFileBuffers(p.handle)
+}
+
+/// Disconnect the server end of a named pipe instance from its client.
+up fn Pipe.disconnect(p: Pipe) {
+    DisconnectNamedPipe(p.handle)
+}
+
+/// Close a pipe handle.
+up fn Pipe.close(p: Pipe) {
+    rails_close(p.handle)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test type ClientArg = {
+    pipe_name: str,
+    ok_flag: i64,
+}
+
+test fn client_worker(raw: *u8) -> u32 {
+    let arg = raw as *ClientArg
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+
+    let c = connect(arg.pipe_name) catch { return 1 }
+    defer c.close()
+
+    let _ = c.write_str("ping from client") catch { return 2 }
+    let reply = c.read_str(128, &arena) catch { return 3 }
+    if str.eq(reply, "pong from server") {
+        arg.ok_flag = 1
+    }
+    return 0
+}
+
+test "pipe" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    // Unique per-process pipe name
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    sb.push_str(r"\\.\pipe\strata_ipc_")
+    sb.push_i64(env.pid() as i64)
+    let pname = sb.as_str()
+
+    let srv = create_server(pname, 4096) catch { assert(false)
+    return }
+    defer srv.close()
+
+    var carg = ClientArg { pipe_name: pname, ok_flag: 0 }
+    let t = sync.spawn(client_worker, (&carg) as *u8)
+
+    let _ = srv.accept() catch { assert(false)
+    return }
+    let req = srv.read_str(128, &arena) catch { assert(false)
+    return }
+    assert(str.eq(req, "ping from client"))
+
+    let _ = srv.write_str("pong from server") catch { assert(false)
+    return }
+    srv.flush()
+
+    t.join()
+    srv.disconnect()
+
+    assert(carg.ok_flag == 1)
+    outln("pipe_ok")
+    assert(same_text(printed(), "pipe_ok\n"))
+}

@@ -1,0 +1,170 @@
+//! HMAC-SHA256 (RFC 2104, RFC 4231) and PBKDF2-HMAC-SHA256 (RFC 2898), in one call or in pieces.
+//!
+//!     let tag = hmac.sha256_bytes(key, message)
+//!     var mac = hmac.HmacSha256.new(key)       // or in pieces
+//!     mac.update(header)
+//!     mac.update(body)
+//!     let same = mac.finish()
+
+use std.mem
+use kit.crypto.sha2
+
+/// HMAC-SHA256 in progress: SHA-256 started on the key XORed with the inner pad, and, waiting, one
+/// started on the key XORed with the outer pad. Made once for a key, it can be copied to MAC many
+/// messages without preparing the key again.
+up type HmacSha256 = {
+    inner: sha2.Sha256,
+    outer: sha2.Sha256,
+}
+
+up fn HmacSha256.new(key: []u8) -> HmacSha256 {
+    // A key longer than a block is hashed first; a shorter one is padded with zeros.
+    var k0: [64]u8 = [0; 64]
+    if key.len > 64 {
+        let kh = sha2.sha256_bytes(key)
+        mem.copy_bytes(&k0[0], &kh.bytes[0], 32)
+    } else if key.len > 0 {
+        mem.copy_bytes(&k0[0], key.ptr, key.len)
+    }
+    var pad: [64]u8 = [0; 64]
+    loop i in 0..64 { pad[i] = k0[i] ^ 0x36 }
+    var inner = sha2.Sha256.new()
+    inner.update(pad[0..64])
+    loop i in 0..64 { pad[i] = k0[i] ^ 0x5c }
+    var outer = sha2.Sha256.new()
+    outer.update(pad[0..64])
+    return HmacSha256 { inner: inner, outer: outer }
+}
+
+up fn HmacSha256.update(self: *HmacSha256, data: []u8) {
+    self.inner.update(data)
+}
+
+/// The tag of everything given to `update`. The state is used up.
+up fn HmacSha256.finish(self: *HmacSha256) -> sha2.Sha256Digest {
+    let inner = self.inner.finish()
+    self.outer.update(inner.bytes[0..32])
+    return self.outer.finish()
+}
+
+/// Compute RFC 2104 / RFC 4231 HMAC-SHA256 over raw byte slices.
+up fn sha256_bytes(key: []u8, msg: []u8) -> sha2.Sha256Digest {
+    var mac = HmacSha256.new(key)
+    mac.update(msg)
+    return mac.finish()
+}
+
+/// Compute HMAC-SHA256 over string key and message.
+up fn sha256(key: str, msg: str) -> sha2.Sha256Digest {
+    return sha256_bytes(key.ptr[0..key.len], msg.ptr[0..msg.len])
+}
+
+/// Compute HMAC-SHA256 and return a 64-char lowercase hex string in `arena`.
+up fn sha256_hex(key: str, msg: str, arena: mem.Allocator) -> str {
+    let d = sha256(key, msg)
+    return sha2.sha256_hex(d, arena)
+}
+
+/// Derive a `dk_len`-byte key using RFC 2898 PBKDF2-HMAC-SHA256, in bytes from `arena`. Empty
+/// when `dk_len` or `iterations` is not positive.
+up fn pbkdf2_sha256(password: []u8, salt: []u8, iterations: i64, dk_len: i64, arena: mem.Allocator) -> []u8 {
+    // Checked before anything is set aside: no room can be made for a negative length.
+    if dk_len <= 0 || iterations <= 0 {
+        return ""
+    }
+    let out = mem.alloc_bytes(arena, dk_len + 1)
+    // The password is prepared once; each HMAC below starts from a copy.
+    let keyed = HmacSha256.new(password)
+    var written: i64 = 0
+    var block_idx: u32 = 1
+    loop written < dk_len {
+        var index: [4]u8 = [(block_idx >> 24) as u8, ((block_idx >> 16) & 0xff) as u8, ((block_idx >> 8) & 0xff) as u8, (block_idx & 0xff) as u8]
+        var mac = keyed
+        mac.update(salt)
+        mac.update(index[0..4])
+        var u = mac.finish()
+        var t = u
+        loop it in 1..iterations {
+            mac = keyed
+            mac.update(u.bytes[0..32])
+            u = mac.finish()
+            loop k in 0..32 { t.bytes[k] ^= u.bytes[k] }
+        }
+        var take = dk_len - written
+        if take > 32 { take = 32 }
+        mem.copy_bytes(&out[written], &t.bytes[0], take)
+        written += take
+        block_idx += 1
+    }
+    out[dk_len] = 0
+    return out[0..dk_len]
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test var lens: [3]i64 = [0, -1, -2]
+
+test "bug85 pbkdf2 with a negative length" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    let pw: []u8 = "password"
+    let salt: []u8 = "salt"
+    loop i in 0..3 {
+        out("dk_len ")
+        out_i64(lens[i])
+        out(": ")
+        let dk = pbkdf2_sha256(pw, salt, 1, lens[i], &arena)
+        out("returned len ")
+        outln_i64(dk.len)
+    }
+    let shown = printed()
+    assert(same_text(shown, "dk_len 0: returned len 0\ndk_len -1: returned len 0\ndk_len -2: returned len 0\n"))
+}

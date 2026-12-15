@@ -1,0 +1,540 @@
+//! Sampler and Granular synthesis engines for `kit.synth` (Phase 2C).
+//!
+//! - `SampleData`: immutable mono/stereo F32 sample storage with WAV import and
+//!   procedural source generation.
+//! - `SampleBank`: multi-region sampler with key ranges, velocity layers, round-robin
+//!   selection, forward/ping-pong loop points, and slice maps.
+//! - `PagedStream`: paged/windowed sample reader for large assets without full residency.
+//! - `GranularEngine`: bounded pool (up to 128 concurrent grains), position, scan speed
+//!   (positive, frozen, or negative), pitch ratio, grain size, density, Hann/Tukey window,
+//!   stereo pan scatter, and a rolling live capture buffer.
+//!
+//! Zero allocations during audio rendering.
+
+use std.math as m
+use std.mem
+use std.fs
+use kit.audio.core as acore
+use kit.media.wav
+use core
+
+// -----------------------------------------------------------------------------
+// Immutable SampleData
+
+up type SampleData = {
+    samples: ?*f32 = null, // interleaved F32
+    frames: i64 = 0,
+    channels: i64 = 1,
+    sample_rate: i64 = 48000,
+    alloc: mem.Allocator,
+}
+
+up fn SampleData.init_zeros(alloc: mem.Allocator, frames: i64, channels: i64, sr: i64) -> SampleData {
+    let ch = if channels >= 2 { 2 } else { 1 }
+    let total = frames * ch
+    let buf = mem.alloc_array[f32](alloc, total)
+    loop i in 0..total { buf[i] = 0.0 }
+    return SampleData { samples: buf, frames: frames, channels: ch, sample_rate: sr, alloc: alloc }
+}
+
+up fn SampleData.free(self: *SampleData) {
+    let p = self.samples
+    if p != null {
+        mem.free_array[f32](self.alloc, p, self.frames * self.channels)
+        self.samples = null
+        self.frames = 0
+    }
+}
+
+/// Load a PCM16 WAV file into immutable `SampleData`.
+up fn SampleData.load_wav(alloc: mem.Allocator, path: str) -> SampleData ! acore.AudioErr {
+    let bytes = fs.read_file(path, alloc) catch { return err(acore.AudioErr.DoesNotExist) }
+    defer alloc.free(bytes.ptr, bytes.len as u64, 8)
+    let dec = wav.decode_pcm16(bytes, alloc) catch { return err(acore.AudioErr.InvalidFile) }
+    let info = dec.0
+    let pcm = dec.1
+    defer alloc.free(pcm.ptr as *u8, (pcm.len * 2) as u64, 2)
+    let ch = info.channels as i64
+    let sr = info.sample_rate as i64
+    if ch <= 0 || ch > 2 || sr <= 0 { return err(acore.AudioErr.FormatNotSupported) }
+    let frames = pcm.len / ch
+    let sd = SampleData.init_zeros(alloc, frames, ch, sr)
+    let dst = sd.samples
+    if dst != null {
+        loop i in 0..(frames * ch) {
+            dst[i] = (pcm[i] as f64 / 32768.0) as f32
+        }
+    }
+    return ok(sd)
+}
+
+/// Read linearly interpolated stereo sample at fractional frame `pos`.
+up fn SampleData.read_interp(self: *SampleData, pos: f64) -> core.Stereo {
+    let p = self.samples
+    if p == null || self.frames <= 0 { return core.Stereo {} }
+    if pos < 0.0 || pos >= (self.frames - 1) as f64 {
+        let clamped = core.clamp(pos, 0.0, (self.frames - 1) as f64) as i64
+        if self.channels == 1 {
+            let v = p[clamped] as f64
+            return core.Stereo { l: v, r: v }
+        }
+        return core.Stereo { l: p[clamped * 2] as f64, r: p[clamped * 2 + 1] as f64 }
+    }
+    let idx = pos as i64
+    let frac = pos - (idx as f64)
+    if self.channels == 1 {
+        let a = p[idx] as f64
+        let b = p[idx + 1] as f64
+        let v = a + (b - a) * frac
+        return core.Stereo { l: v, r: v }
+    }
+    let l0 = p[idx * 2] as f64
+    let r0 = p[idx * 2 + 1] as f64
+    let l1 = p[(idx + 1) * 2] as f64
+    let r1 = p[(idx + 1) * 2 + 1] as f64
+    return core.Stereo {
+        l: l0 + (l1 - l0) * frac,
+        r: r0 + (r1 - r0) * frac,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Sampler Regions, Loop Modes, Slice Maps & Bank
+
+up type LoopMode = | OneShot | Forward | PingPong
+
+up type SampleRegion = {
+    sample_idx: i64 = 0,
+    key_lo: i64 = 0,
+    key_hi: i64 = 127,
+    root_key: i64 = 60,
+    vel_lo: f64 = 0.0,
+    vel_hi: f64 = 1.0,
+    rr_group: i64 = 0,
+    rr_index: i64 = 0,
+    start_frame: i64 = 0,
+    end_frame: i64 = -1,    // -1 = full sample length
+    loop_mode: LoopMode = LoopMode.OneShot,
+    loop_start: i64 = 0,
+    loop_end: i64 = 0,
+    gain: f64 = 1.0,
+    pan: f64 = 0.0,
+    tune_cents: f64 = 0.0,
+}
+
+up let MAX_SAMPLES: i64 = 32
+up let MAX_REGIONS: i64 = 64
+up let MAX_SLICES: i64 = 64
+
+up type SampleBank = {
+    samples: [32]SampleData,
+    sample_count: i64 = 0,
+    regions: [64]SampleRegion = [SampleRegion {}; 64],
+    region_count: i64 = 0,
+    rr_counters: [16]i64 = [0; 16],
+    slices: [64]i64 = [0; 64], // frame offsets for slice map
+    slice_count: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn SampleBank.init(alloc: mem.Allocator) -> SampleBank {
+    var b = SampleBank {
+        samples: [SampleData { alloc: alloc }; 32],
+        alloc: alloc,
+    }
+    return b
+}
+
+up fn SampleBank.free(self: *SampleBank) {
+    loop i in 0..self.sample_count {
+        self.samples[i].free()
+    }
+    self.sample_count = 0
+    self.region_count = 0
+}
+
+up fn SampleBank.add_sample(self: *SampleBank, sd: SampleData) -> i64 {
+    if self.sample_count >= MAX_SAMPLES { return -1 }
+    let idx = self.sample_count
+    self.samples[idx] = sd
+    self.sample_count += 1
+    return idx
+}
+
+up fn SampleBank.add_region(self: *SampleBank, reg: SampleRegion) -> i64 {
+    if self.region_count >= MAX_REGIONS { return -1 }
+    let idx = self.region_count
+    self.regions[idx] = reg
+    self.region_count += 1
+    return idx
+}
+
+/// Automatically slice a sample into `count` equal regions mapped chromatically starting at `base_key`.
+up fn SampleBank.add_equal_slices(self: *SampleBank, sample_idx: i64, base_key: i64, count: i64) {
+    if sample_idx < 0 || sample_idx >= self.sample_count || count <= 0 { return }
+    let total = self.samples[sample_idx].frames
+    let step = total / count
+    self.slice_count = 0
+    loop i in 0..count {
+        if i >= MAX_SLICES || self.region_count >= MAX_REGIONS { break }
+        let s0 = i * step
+        let s1 = if i == count - 1 { total } else { (i + 1) * step }
+        self.slices[i] = s0
+        self.slice_count += 1
+        let _ = self.add_region(SampleRegion {
+            sample_idx: sample_idx,
+            key_lo: base_key + i,
+            key_hi: base_key + i,
+            root_key: base_key + i,
+            start_frame: s0,
+            end_frame: s1,
+            loop_mode: LoopMode.OneShot,
+        })
+    }
+}
+
+/// Select matching region for (key, vel) with deterministic round-robin cycling.
+/// Returns region index or -1 if none matched.
+up fn SampleBank.select_region(self: *SampleBank, key: i64, vel: f64) -> i64 {
+    var matches: [16]i64 = [0; 16]
+    var n: i64 = 0
+    var group: i64 = 0
+    loop i in 0..self.region_count {
+        let r = self.regions[i]
+        if key >= r.key_lo && key <= r.key_hi && vel >= r.vel_lo && vel <= r.vel_hi {
+            if n < 16 {
+                matches[n] = i
+                if n == 0 { group = r.rr_group }
+                n += 1
+            }
+        }
+    }
+    if n == 0 { return -1 }
+    if n == 1 { return matches[0] }
+    let g = if group >= 0 && group < 16 { group } else { 0 }
+    let pick = self.rr_counters[g] % n
+    self.rr_counters[g] += 1
+    return matches[pick]
+}
+
+/// Playback cursor for one active sampler voice.
+up type SamplerCursor = {
+    region_idx: i64 = -1,
+    pos: f64 = 0.0,
+    rate: f64 = 1.0,
+    dir: f64 = 1.0,
+    done: bool = true,
+}
+
+up fn SamplerCursor.start(self: *SamplerCursor, bank: *SampleBank, region_idx: i64, key: i64, output_sr: f64) {
+    if region_idx < 0 || region_idx >= bank.region_count {
+        self.done = true
+        return
+    }
+    let r = bank.regions[region_idx]
+    if r.sample_idx < 0 || r.sample_idx >= bank.sample_count {
+        self.done = true
+        return
+    }
+    let sd = &bank.samples[r.sample_idx]
+    let semi = (key - r.root_key) as f64 + r.tune_cents / 100.0
+    self.region_idx = region_idx
+    self.pos = r.start_frame as f64
+    self.rate = m.pow_f64(2.0, semi / 12.0) * (sd.sample_rate as f64) / output_sr
+    self.dir = 1.0
+    self.done = false
+}
+
+up fn SamplerCursor.next(self: *SamplerCursor, bank: *SampleBank) -> core.Stereo {
+    if self.done || self.region_idx < 0 { return core.Stereo {} }
+    let r = bank.regions[self.region_idx]
+    let sd = &bank.samples[r.sample_idx]
+    let end_f = if r.end_frame > 0 && r.end_frame <= sd.frames { r.end_frame } else { sd.frames }
+    let out = sd.read_interp(self.pos)
+    self.pos += self.rate * self.dir
+    if r.loop_mode == LoopMode.OneShot {
+        if self.pos >= (end_f - 1) as f64 { self.done = true }
+    } else if r.loop_mode == LoopMode.Forward {
+        let ls = r.loop_start as f64
+        let le = if r.loop_end > r.loop_start && r.loop_end <= end_f { r.loop_end as f64 } else { (end_f - 1) as f64 }
+        if le > ls && self.pos >= le {
+            self.pos = ls + (self.pos - le)
+        }
+    } else {
+        // PingPong
+        let ls = r.loop_start as f64
+        let le = if r.loop_end > r.loop_start && r.loop_end <= end_f { r.loop_end as f64 } else { (end_f - 1) as f64 }
+        if le > ls {
+            if self.dir > 0.0 && self.pos >= le {
+                self.pos = le - (self.pos - le)
+                self.dir = -1.0
+            } else if self.dir < 0.0 && self.pos <= ls {
+                self.pos = ls + (ls - self.pos)
+                self.dir = 1.0
+            }
+        }
+    }
+    return core.Stereo { l: out.l * r.gain, r: out.r * r.gain }
+}
+
+// -----------------------------------------------------------------------------
+// Paged Sample Stream (bounded memory page cache for large samples)
+
+up let PAGE_FRAMES: i64 = 1024
+
+up type PagedStream = {
+    source: ?*SampleData = null, // backing store (e.g., disk/memory asset)
+    page_buf: ?*f32 = null,      // 2 * PAGE_FRAMES stereo window
+    loaded_page: i64 = -1,
+    page_misses: i64 = 0,
+    page_hits: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn PagedStream.init(alloc: mem.Allocator, src: *SampleData) -> PagedStream {
+    let buf = mem.alloc_array[f32](alloc, PAGE_FRAMES * 2)
+    loop i in 0..(PAGE_FRAMES * 2) { buf[i] = 0.0 }
+    return PagedStream {
+        source: src, page_buf: buf, loaded_page: -1, page_misses: 0, page_hits: 0, alloc: alloc,
+    }
+}
+
+up fn PagedStream.free(self: *PagedStream) {
+    let b = self.page_buf
+    if b != null {
+        mem.free_array[f32](self.alloc, b, PAGE_FRAMES * 2)
+        self.page_buf = null
+    }
+}
+
+up fn PagedStream.read_frame(self: *PagedStream, frame: i64) -> core.Stereo {
+    let src = self.source
+    let pb = self.page_buf
+    if src == null || pb == null || frame < 0 || frame >= src.frames { return core.Stereo {} }
+    let page = frame / PAGE_FRAMES
+    let off = frame - page * PAGE_FRAMES
+    if page != self.loaded_page {
+        self.page_misses += 1
+        let base = page * PAGE_FRAMES
+        loop i in 0..PAGE_FRAMES {
+            let f = base + i
+            if f < src.frames {
+                let s = src.read_interp(f as f64)
+                pb[i * 2] = s.l as f32
+                pb[i * 2 + 1] = s.r as f32
+            } else {
+                pb[i * 2] = 0.0
+                pb[i * 2 + 1] = 0.0
+            }
+        }
+        self.loaded_page = page
+    } else {
+        self.page_hits += 1
+    }
+    return core.Stereo { l: pb[off * 2] as f64, r: pb[off * 2 + 1] as f64 }
+}
+
+// -----------------------------------------------------------------------------
+// Granular Engine with Rolling Live Capture Buffer
+
+up let MAX_GRAINS: i64 = 128
+
+up type GrainWindow = | Hann | Tukey | Triangle
+
+type Grain = {
+    active: bool = false,
+    age: i64 = 0,
+    length: i64 = 1,
+    pos: f64 = 0.0,
+    rate: f64 = 1.0,
+    gain_l: f64 = 0.0,
+    gain_r: f64 = 0.0,
+}
+
+up type GranularParams = {
+    position: f64 = 0.25,       // normalized [0..1] in source buffer
+    scan_speed: f64 = 0.0,      // normalized buffers/sec (can be negative or 0/frozen)
+    pos_jitter: f64 = 0.04,     // random offset [0..0.5]
+    pitch_ratio: f64 = 1.0,     // playback rate (1.0 = original, 0.5 = -1 oct, 2.0 = +1 oct)
+    pitch_jitter: f64 = 0.005,  // random pitch scatter
+    reverse_prob: f64 = 0.25,   // probability [0..1] a grain plays backwards
+    grain_size_s: f64 = 0.14,   // grain duration in seconds
+    density_hz: f64 = 14.0,     // grains spawned per second
+    pan_spread: f64 = 0.75,     // stereo scatter [0..1]
+    window: GrainWindow = GrainWindow.Hann,
+    freeze: bool = false,       // freezes rolling capture & scan position
+    max_grains: i64 = 64,       // bounded polyphony cap <= MAX_GRAINS
+    gain: f64 = 0.5,
+}
+
+up type GranularEngine = {
+    sr: f64 = 48000.0,
+    buf_l: ?*f32 = null,
+    buf_r: ?*f32 = null,
+    cap: i64 = 0,
+    wr: i64 = 0,
+    using_capture: bool = false,
+    grains: [128]Grain = [Grain {}; 128],
+    active_count: i64 = 0,
+    spawn_accum: f64 = 0.0,
+    scan_pos: f64 = 0.0,
+    rng: core.NoiseGen = core.NoiseGen {},
+    params: GranularParams = GranularParams {},
+    alloc: mem.Allocator,
+}
+
+up fn GranularEngine.init(alloc: mem.Allocator, sr: i64, buffer_frames: i64, seed: u64) -> GranularEngine {
+    var cap = buffer_frames
+    if cap < 4096 { cap = 4096 }
+    let bl = mem.alloc_array[f32](alloc, cap)
+    let br = mem.alloc_array[f32](alloc, cap)
+    loop i in 0..cap { bl[i] = 0.0; br[i] = 0.0 }
+    return GranularEngine {
+        sr: sr as f64,
+        buf_l: bl,
+        buf_r: br,
+        cap: cap,
+        wr: 0,
+        using_capture: false,
+        rng: core.NoiseGen.init(seed),
+        alloc: alloc,
+    }
+}
+
+up fn GranularEngine.free(self: *GranularEngine) {
+    let bl = self.buf_l
+    if bl != null { mem.free_array[f32](self.alloc, bl, self.cap); self.buf_l = null }
+    let br = self.buf_r
+    if br != null { mem.free_array[f32](self.alloc, br, self.cap); self.buf_r = null }
+}
+
+up fn GranularEngine.load_sample(self: *GranularEngine, sd: *SampleData) {
+    let bl = self.buf_l
+    let br = self.buf_r
+    if bl == null || br == null || sd.frames <= 0 { return }
+    let n = if sd.frames < self.cap { sd.frames } else { self.cap }
+    loop i in 0..self.cap {
+        if i < n {
+            let s = sd.read_interp(i as f64)
+            bl[i] = s.l as f32
+            br[i] = s.r as f32
+        } else {
+            bl[i] = 0.0
+            br[i] = 0.0
+        }
+    }
+    self.using_capture = false
+}
+
+/// Push one live stereo frame into the rolling capture ring (no-op when frozen).
+up fn GranularEngine.capture_frame(self: *GranularEngine, inp: core.Stereo) {
+    self.using_capture = true
+    if self.params.freeze { return }
+    let bl = self.buf_l
+    let br = self.buf_r
+    if bl == null || br == null { return }
+    bl[self.wr] = inp.l as f32
+    br[self.wr] = inp.r as f32
+    self.wr += 1
+    if self.wr >= self.cap { self.wr = 0 }
+}
+
+fn eval_window(win: GrainWindow, t: f64) -> f64 {
+    let x = core.clamp(t, 0.0, 1.0)
+    if win == GrainWindow.Hann {
+        return 0.5 - 0.5 * m.cos(core.TAU * x)
+    } else if win == GrainWindow.Triangle {
+        return 1.0 - m.abs_f64(2.0 * x - 1.0)
+    } else {
+        // Tukey (alpha = 0.4)
+        if x < 0.2 { return 0.5 * (1.0 - m.cos(core.PI * x / 0.2)) }
+        if x > 0.8 { return 0.5 * (1.0 - m.cos(core.PI * (1.0 - x) / 0.2)) }
+        return 1.0
+    }
+}
+
+fn GranularEngine.spawn_grain(self: *GranularEngine) {
+    var cap_g = self.params.max_grains
+    if cap_g < 1 { cap_g = 1 }
+    if cap_g > MAX_GRAINS { cap_g = MAX_GRAINS }
+    var slot: i64 = -1
+    loop i in 0..cap_g {
+        if !self.grains[i].active {
+            slot = i
+            break
+        }
+    }
+    if slot < 0 { return } // bounded grain storm protection
+
+    var len = (core.clamp(self.params.grain_size_s, 0.005, 1.5) * self.sr) as i64
+    if len < 32 { len = 32 }
+    var base_norm = self.params.position + self.scan_pos + self.rng.white() * self.params.pos_jitter
+    base_norm = base_norm - m.floor(base_norm)
+    let start_pos = base_norm * (self.cap as f64)
+    let rev = self.rng.unit() < core.clamp(self.params.reverse_prob, 0.0, 1.0)
+    var rate = core.clamp(self.params.pitch_ratio, 0.125, 4.0) * (1.0 + self.rng.white() * self.params.pitch_jitter)
+    if rev { rate = -rate }
+    let pan = self.rng.white() * core.clamp(self.params.pan_spread, 0.0, 1.0)
+    let pg = core.pan_gains(pan)
+
+    self.grains[slot] = Grain {
+        active: true,
+        age: 0,
+        length: len,
+        pos: start_pos,
+        rate: rate,
+        gain_l: pg.l,
+        gain_r: pg.r,
+    }
+}
+
+/// Process one stereo frame of granular output (allocation-free).
+up fn GranularEngine.process(self: *GranularEngine) -> core.Stereo {
+    let bl = self.buf_l
+    let br = self.buf_r
+    if bl == null || br == null { return core.Stereo {} }
+
+    let dt = 1.0 / self.sr
+    if !self.params.freeze {
+        self.scan_pos += self.params.scan_speed * dt
+        self.scan_pos = self.scan_pos - m.floor(self.scan_pos)
+    }
+
+    let dens = core.clamp(self.params.density_hz, 0.0, 4000.0)
+    self.spawn_accum += dens * dt
+    loop self.spawn_accum >= 1.0 {
+        self.spawn_accum -= 1.0
+        self.spawn_grain()
+    }
+
+    var out_l = 0.0
+    var out_r = 0.0
+    var act: i64 = 0
+    let cap_f = self.cap as f64
+    var cap_g = self.params.max_grains
+    if cap_g > MAX_GRAINS { cap_g = MAX_GRAINS }
+    loop i in 0..cap_g {
+        if !self.grains[i].active { continue }
+        act += 1
+        let g = &self.grains[i]
+        let t = (g.age as f64) / (g.length as f64)
+        let w = eval_window(self.params.window, t)
+        var p = g.pos
+        p = p - m.floor(p / cap_f) * cap_f
+        let i0 = p as i64
+        let i1 = if i0 + 1 >= self.cap { 0 } else { i0 + 1 }
+        let frac = p - (i0 as f64)
+        let sl = (bl[i0] as f64) + ((bl[i1] as f64) - (bl[i0] as f64)) * frac
+        let sr_v = (br[i0] as f64) + ((br[i1] as f64) - (br[i0] as f64)) * frac
+        out_l += sl * w * g.gain_l
+        out_r += sr_v * w * g.gain_r
+
+        g.pos += g.rate
+        g.age += 1
+        if g.age >= g.length { g.active = false }
+    }
+    self.active_count = act
+    // Mild density-aware gain compensation so dense clouds stay controlled
+    let norm = self.params.gain / m.sqrt(1.0 + (act as f64) * 0.25)
+    return core.Stereo { l: out_l * norm, r: out_r * norm }
+}

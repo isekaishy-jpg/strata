@@ -1,0 +1,709 @@
+//! Ed25519 signatures (RFC 8032) over Edwards25519, in 16-limb signed `i64` arithmetic modulo
+//! 2^255 - 19, with scalar multiplication by a constant-time ladder.
+//!
+//!     let public = ed25519.Key32.public_key(seed)
+//!     let sig = ed25519.Key32.sign(seed, message)
+//!     let good = ed25519.Key32.verify(public, message, sig)
+
+use kit.crypto.sha2
+test use kit.data.codec
+test use std.mem
+test use std.str
+test use std.testing
+
+up type Ed25519Err =
+    | InvalidLength
+
+up type Key32 = {
+    bytes: [32]u8,
+}
+
+up type Sig64 = {
+    bytes: [64]u8,
+}
+
+type Fe = {
+    v: [16]i64,
+}
+
+type Point = {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    t: Fe,
+}
+
+fn fe_zero() -> Fe {
+    return Fe { v: [0; 16] }
+}
+
+fn fe_one() -> Fe {
+    var r = fe_zero()
+    r.v[0] = 1
+    return r
+}
+
+fn fe_d() -> Fe {
+    return Fe {
+        v: [
+            0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+            0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
+        ],
+    }
+}
+
+fn fe_d2() -> Fe {
+    return Fe {
+        v: [
+            0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
+            0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406,
+        ],
+    }
+}
+
+fn fe_bx() -> Fe {
+    return Fe {
+        v: [
+            0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
+            0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169,
+        ],
+    }
+}
+
+fn fe_by() -> Fe {
+    return Fe {
+        v: [
+            0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+            0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+        ],
+    }
+}
+
+fn fe_sqrtm1() -> Fe {
+    return Fe {
+        v: [
+            0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
+            0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83,
+        ],
+    }
+}
+
+fn fe_from_bytes(b: [32]u8) -> Fe {
+    var r = fe_zero()
+    loop i in 0..16 {
+        r.v[i] = (b[2 * i] as i64) + ((b[2 * i + 1] as i64) << 8)
+    }
+    r.v[15] &= 0x7FFF
+    return r
+}
+
+fn fe_carry(o: *Fe) {
+    loop i in 0..16 {
+        o.v[i] += 65536
+        let c = o.v[i] >> 16
+        if i < 15 {
+            o.v[i + 1] += c - 1
+        } else {
+            o.v[0] += (c - 1) * 38
+        }
+        o.v[i] -= c << 16
+    }
+}
+
+fn fe_cswap(p: *Fe, q: *Fe, b: i64) {
+    let mask = 0 - (b & 1)
+    loop i in 0..16 {
+        let t = mask & (p.v[i] ^ q.v[i])
+        p.v[i] ^= t
+        q.v[i] ^= t
+    }
+}
+
+fn fe_add(a: *Fe, b: *Fe) -> Fe {
+    var r = fe_zero()
+    loop i in 0..16 {
+        r.v[i] = a.v[i] + b.v[i]
+    }
+    return r
+}
+
+fn fe_sub(a: *Fe, b: *Fe) -> Fe {
+    var r = fe_zero()
+    loop i in 0..16 {
+        r.v[i] = a.v[i] - b.v[i]
+    }
+    return r
+}
+
+fn fe_mul(a: *Fe, b: *Fe) -> Fe {
+    var t: [31]i64 = [0; 31]
+    loop i in 0..16 {
+        loop j in 0..16 {
+            t[i + j] += a.v[i] * b.v[j]
+        }
+    }
+    loop i in 0..15 {
+        t[i] += 38 * t[i + 16]
+    }
+    var r = fe_zero()
+    loop i in 0..16 {
+        r.v[i] = t[i]
+    }
+    fe_carry(&r)
+    fe_carry(&r)
+    return r
+}
+
+fn fe_sq(a: *Fe) -> Fe {
+    return fe_mul(a, a)
+}
+
+fn fe_inv(z: *Fe) -> Fe {
+    var c = z.*
+    var a: i64 = 253
+    loop a >= 0 {
+        c = fe_sq(&c)
+        if a != 2 && a != 4 {
+            c = fe_mul(&c, z)
+        }
+        a -= 1
+    }
+    return c
+}
+
+fn fe_pow2523(z: *Fe) -> Fe {
+    var c = z.*
+    var a: i64 = 250
+    loop a >= 0 {
+        c = fe_sq(&c)
+        if a != 1 {
+            c = fe_mul(&c, z)
+        }
+        a -= 1
+    }
+    return c
+}
+
+fn fe_to_bytes(n: *Fe) -> [32]u8 {
+    var t = n.*
+    fe_carry(&t)
+    fe_carry(&t)
+    fe_carry(&t)
+
+    var m = fe_zero()
+    loop pass in 0..2 {
+        m.v[0] = t.v[0] - 0xFFED
+        loop i in 1..15 {
+            m.v[i] = t.v[i] - 0xFFFF - ((m.v[i - 1] >> 16) & 1)
+            m.v[i - 1] &= 0xFFFF
+        }
+        m.v[15] = t.v[15] - 0x7FFF - ((m.v[14] >> 16) & 1)
+        let b = (m.v[15] >> 16) & 1
+        m.v[14] &= 0xFFFF
+        fe_cswap(&t, &m, 1 - b)
+    }
+
+    var out: [32]u8 = [0; 32]
+    loop i in 0..16 {
+        out[2 * i] = (t.v[i] & 0xFF) as u8
+        out[2 * i + 1] = ((t.v[i] >> 8) & 0xFF) as u8
+    }
+    return out
+}
+
+fn fe_neq(a: *Fe, b: *Fe) -> bool {
+    let c = fe_to_bytes(a)
+    let d = fe_to_bytes(b)
+    var diff: u8 = 0
+    loop i in 0..32 {
+        diff |= c[i] ^ d[i]
+    }
+    return diff != 0
+}
+
+fn fe_par(a: *Fe) -> i64 {
+    let d = fe_to_bytes(a)
+    return (d[0] & 1) as i64
+}
+
+fn point_neutral() -> Point {
+    return Point {
+        x: fe_zero(),
+        y: fe_one(),
+        z: fe_one(),
+        t: fe_zero(),
+    }
+}
+
+fn point_base() -> Point {
+    let bx = fe_bx()
+    let by = fe_by()
+    let bt = fe_mul(&bx, &by)
+    return Point {
+        x: bx,
+        y: by,
+        z: fe_one(),
+        t: bt,
+    }
+}
+
+fn point_cswap(p: *Point, q: *Point, b: i64) {
+    fe_cswap(&p.x, &q.x, b)
+    fe_cswap(&p.y, &q.y, b)
+    fe_cswap(&p.z, &q.z, b)
+    fe_cswap(&p.t, &q.t, b)
+}
+
+fn point_add(p: *Point, q: *Point) {
+    let d2 = fe_d2()
+    let py_mx = fe_sub(&p.y, &p.x)
+    let qy_mx = fe_sub(&q.y, &q.x)
+    let a = fe_mul(&py_mx, &qy_mx)
+
+    let py_px = fe_add(&p.y, &p.x)
+    let qy_px = fe_add(&q.y, &q.x)
+    let b = fe_mul(&py_px, &qy_px)
+
+    let tt = fe_mul(&p.t, &q.t)
+    let c = fe_mul(&tt, &d2)
+
+    let zz = fe_mul(&p.z, &q.z)
+    let d = fe_add(&zz, &zz)
+
+    let e = fe_sub(&b, &a)
+    let f = fe_sub(&d, &c)
+    let g = fe_add(&d, &c)
+    let h = fe_add(&b, &a)
+
+    p.x = fe_mul(&e, &f)
+    p.y = fe_mul(&h, &g)
+    p.z = fe_mul(&g, &f)
+    p.t = fe_mul(&e, &h)
+}
+
+fn point_scalarmult(q: *Point, s: [32]u8) -> Point {
+    var p = point_neutral()
+    var cur = q.*
+    var i: i64 = 255
+    loop i >= 0 {
+        let b = ((s[i >> 3] >> (i & 7)) & 1) as i64
+        point_cswap(&p, &cur, b)
+        point_add(&cur, &p)
+        var p_copy = p
+        point_add(&p, &p_copy)
+        point_cswap(&p, &cur, b)
+        i -= 1
+    }
+    return p
+}
+
+fn point_scalarbase(s: [32]u8) -> Point {
+    let base = point_base()
+    return point_scalarmult(&base, s)
+}
+
+fn point_pack(p: *Point) -> [32]u8 {
+    let zi = fe_inv(&p.z)
+    let tx = fe_mul(&p.x, &zi)
+    let ty = fe_mul(&p.y, &zi)
+    var r = fe_to_bytes(&ty)
+    r[31] ^= (fe_par(&tx) << 7) as u8
+    return r
+}
+
+/// Whether little-endian `a` is below little-endian `b`.
+fn le_below(a: [32]u8, b: [32]u8) -> bool {
+    var i: i64 = 31
+    loop i >= 0 {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+        i -= 1
+    }
+    return false
+}
+
+/// The field prime p = 2^255 - 19, little-endian.
+fn field_prime() -> [32]u8 {
+    var p: [32]u8 = [0xff; 32]
+    p[0] = 0xed
+    p[31] = 0x7f
+    return p
+}
+
+/// The group order L = 2^252 + 27742317777372353535851937790883648493, little-endian.
+fn group_order() -> [32]u8 {
+    return [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ]
+}
+
+fn point_unpack_neg(r: [32]u8) -> ?Point {
+    // RFC 8032 5.1.3: the y coordinate (all but the top bit) must be below p. A larger
+    // value is another encoding of a smaller one, and accepting it lets one key be written
+    // two ways.
+    var y_bytes = r
+    y_bytes[31] &= 0x7f
+    if !le_below(y_bytes, field_prime()) {
+        return null
+    }
+    let zero = fe_zero()
+    let one = fe_one()
+    let d = fe_d()
+    let sqrtm1 = fe_sqrtm1()
+
+    let y = fe_from_bytes(r)
+    let y2 = fe_sq(&y)
+    let num = fe_sub(&y2, &one)
+    let dy2 = fe_mul(&y2, &d)
+    let den = fe_add(&dy2, &one)
+
+    let den2 = fe_sq(&den)
+    let den4 = fe_sq(&den2)
+    let den3 = fe_mul(&den2, &den)
+    let den7 = fe_mul(&den4, &den3)
+    let t = fe_mul(&den7, &num)
+
+    let pow = fe_pow2523(&t)
+    let num_den3 = fe_mul(&num, &den3)
+    var x = fe_mul(&pow, &num_den3)
+
+    let x2 = fe_sq(&x)
+    let chk = fe_mul(&x2, &den)
+    if fe_neq(&chk, &num) {
+        x = fe_mul(&x, &sqrtm1)
+    }
+    let x2b = fe_sq(&x)
+    let chkb = fe_mul(&x2b, &den)
+    if fe_neq(&chkb, &num) {
+        return null
+    }
+
+    // x = 0 has no negative, so a sign bit asking for one is not an encoding (RFC 8032).
+    let x_bytes = fe_to_bytes(&x)
+    var x_is_zero = true
+    loop i in 0..32 {
+        if x_bytes[i] != 0 {
+            x_is_zero = false
+        }
+    }
+    if x_is_zero && (r[31] >> 7) == 1 {
+        return null
+    }
+    if fe_par(&x) == ((r[31] >> 7) as i64) {
+        x = fe_sub(&zero, &x)
+    }
+    let pt_t = fe_mul(&x, &y)
+    return Point { x: x, y: y, z: one, t: pt_t }
+}
+
+/// Reduce 64-byte little-endian integer modulo group order L = 2^252 + 27742317777372353535851937790883648493.
+fn mod_l(x_in: [64]i64) -> [32]u8 {
+    let l_bytes: [32]i64 = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ]
+    var x = x_in
+
+    var i: i64 = 63
+    loop i >= 32 {
+        var carry: i64 = 0
+        var j: i64 = i - 32
+        let k_end = i - 12
+        loop j < k_end {
+            x[j] += carry - 16 * x[i] * l_bytes[j - (i - 32)]
+            carry = (x[j] + 128) >> 8
+            x[j] -= carry << 8
+            j += 1
+        }
+        x[j] += carry
+        x[i] = 0
+        i -= 1
+    }
+
+    var carry: i64 = 0
+    loop j in 0..32 {
+        x[j] += carry - (x[31] >> 4) * l_bytes[j]
+        carry = x[j] >> 8
+        x[j] &= 255
+    }
+    loop j in 0..32 {
+        x[j] -= carry * l_bytes[j]
+    }
+    var out: [32]u8 = [0; 32]
+    loop j in 0..32 {
+        if j < 31 {
+            x[j + 1] += x[j] >> 8
+        }
+        out[j] = (x[j] & 255) as u8
+    }
+    return out
+}
+
+fn reduce_64(b: [64]u8) -> [32]u8 {
+    var x: [64]i64 = [0; 64]
+    loop i in 0..64 {
+        x[i] = b[i] as i64
+    }
+    return mod_l(x)
+}
+
+/// Derive a 32-byte Ed25519 public key from a 32-byte secret seed.
+up fn Key32.public_key(seed: Key32) -> Key32 {
+    let h = sha2.sha512_bytes(seed.bytes[0..32])
+    var a: [32]u8 = [0; 32]
+    loop i in 0..32 {
+        a[i] = h.bytes[i]
+    }
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    let pt = point_scalarbase(a)
+    return Key32 { bytes: point_pack(&pt) }
+}
+
+/// Sign `msg` using RFC 8032 Ed25519 with 32-byte `seed`, returning a 64-byte signature `(R || S)`.
+up fn Key32.sign(seed: Key32, msg: []u8) -> Sig64 {
+    let az = sha2.sha512_bytes(seed.bytes[0..32])
+    var a: [32]u8 = [0; 32]
+    loop i in 0..32 {
+        a[i] = az.bytes[i]
+    }
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+
+    let pub_pt = point_scalarbase(a)
+    let pub_bytes = point_pack(&pub_pt)
+
+    // r = SHA512(az[32..64] || msg) mod L
+    var rh = sha2.Sha512.new()
+    rh.update(az.bytes[32..64])
+    rh.update(msg)
+    let r_hash = rh.finish()
+    let r_scalar = reduce_64(r_hash.bytes)
+
+    // R = r * B
+    let big_r_pt = point_scalarbase(r_scalar)
+    let big_r = point_pack(&big_r_pt)
+
+    // hram = SHA512(R || pub || msg) mod L
+    var kh = sha2.Sha512.new()
+    kh.update(big_r[0..32])
+    kh.update(pub_bytes[0..32])
+    kh.update(msg)
+    let k_hash = kh.finish()
+    let k_scalar = reduce_64(k_hash.bytes)
+
+    // S = (r + k * a) mod L
+    var x: [64]i64 = [0; 64]
+    loop i in 0..32 {
+        x[i] = r_scalar[i] as i64
+    }
+    loop i in 0..32 {
+        loop j in 0..32 {
+            x[i + j] += (k_scalar[i] as i64) * (a[j] as i64)
+        }
+    }
+    let s_bytes = mod_l(x)
+
+    var sig = Sig64 { bytes: [0; 64] }
+    loop i in 0..32 {
+        sig.bytes[i] = big_r[i]
+        sig.bytes[32 + i] = s_bytes[i]
+    }
+    return sig
+}
+
+/// Verify an RFC 8032 Ed25519 signature `(R || S)` against `pub_key` and `msg`.
+up fn Key32.verify(pub_key: Key32, msg: []u8, sig: Sig64) -> bool {
+    let unpacked = point_unpack_neg(pub_key.bytes)
+    if unpacked == null {
+        return false
+    }
+    let neg_a: Point = unpacked
+
+    // k = SHA512(R || pub_key || msg) mod L
+    var kh = sha2.Sha512.new()
+    kh.update(sig.bytes[0..32])
+    kh.update(pub_key.bytes[0..32])
+    kh.update(msg)
+    let k_hash = kh.finish()
+    let k_scalar = reduce_64(k_hash.bytes)
+
+    var s_scalar: [32]u8 = [0; 32]
+    loop i in 0..32 {
+        s_scalar[i] = sig.bytes[32 + i]
+    }
+    // RFC 8032 5.1.7: S must be below the group order L. S + L passes the equation below as
+    // well as S does, so without this one signature could be turned into another.
+    if !le_below(s_scalar, group_order()) {
+        return false
+    }
+
+    // Check R == s * B + k * (-A)
+    var p = point_scalarmult(&neg_a, k_scalar)
+    let sb = point_scalarbase(s_scalar)
+    point_add(&p, &sb)
+    let check_r = point_pack(&p)
+
+    var diff: u8 = 0
+    loop i in 0..32 {
+        diff |= check_r[i] ^ sig.bytes[i]
+    }
+    return diff == 0
+}
+
+/// Construct a `Key32` from a 32-byte slice.
+up fn Key32.from_slice(s: []u8) -> Key32 ! Ed25519Err {
+    if s.len != 32 {
+        return err(Ed25519Err.InvalidLength)
+    }
+    var k = Key32 { bytes: [0; 32] }
+    loop i in 0..32 {
+        k.bytes[i] = s[i]
+    }
+    return ok(k)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// Tests of `kit.crypto.ed25519` that use other kit modules as well.
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test fn hex_to_key(a: *mem.Arena, hex: str) -> Key32 {
+    let raw = codec.hex_decode(hex, a) catch { return Key32 { bytes: [0; 32] } }
+    return Key32.from_slice(raw) catch { return Key32 { bytes: [0; 32] } }
+}
+
+test "ed25519" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+
+    // 1. RFC 8032 §7.1 Test Vector 1 (empty message)
+    let seed1 = hex_to_key(&arena, "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let pub1 = seed1.public_key()
+    assert(str.eq(
+        codec.hex_encode(pub1.bytes[0..32], &arena),
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    ))
+    let empty_msg: [1]u8 = [0]
+    let sig1 = seed1.sign(empty_msg[0..0])
+    assert(str.eq(
+        codec.hex_encode(sig1.bytes[0..64], &arena),
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    ))
+    assert(pub1.verify(empty_msg[0..0], sig1))
+
+    // 2. RFC 8032 §7.1 Test Vector 2 (1-byte message 0x72)
+    let seed2 = hex_to_key(&arena, "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let pub2 = seed2.public_key()
+    assert(str.eq(
+        codec.hex_encode(pub2.bytes[0..32], &arena),
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    ))
+    let msg2: [1]u8 = [0x72]
+    let sig2 = seed2.sign(msg2[0..1])
+    assert(str.eq(
+        codec.hex_encode(sig2.bytes[0..64], &arena),
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    ))
+    assert(pub2.verify(msg2[0..1], sig2))
+
+    // 3. Tampered message & tampered signature must fail verification
+    let bad_msg: [1]u8 = [0x73]
+    assert(!pub2.verify(bad_msg[0..1], sig2))
+    var bad_sig = sig2
+    bad_sig.bytes[63] ^= 1
+    assert(!pub2.verify(msg2[0..1], bad_sig))
+}
+
+test "bug216 ed25519 signs messages across hash blocks without copying" {
+    // RFC 8032 section 7.1, test 1: the empty message. The codec gives its bytes from an arena.
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let seed_bytes = codec.hex_decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", &arena) catch { assert(false)
+    return }
+    let seed = Key32.from_slice(seed_bytes) catch { assert(false)
+    return }
+    let public = Key32.public_key(seed)
+    assert(str.eq(codec.hex_encode(public.bytes[0..32], &arena), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+    let empty = seed_bytes[0..0]
+    let sig = Key32.sign(seed, empty)
+    assert(str.eq(codec.hex_encode(sig.bytes[0..64], &arena), "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"))
+    // Messages either side of SHA-512's 128-byte block, with the 32- and 64-byte prefixes.
+    var msg: [300]u8 = [0; 300]
+    loop i in 0..300 { msg[i] = (i * 17 + 5) as u8 }
+    let lens: [9]i64 = [1, 31, 32, 63, 64, 95, 96, 129, 300]
+    loop n in lens[0..9] {
+        let s = Key32.sign(seed, msg[0..n])
+        assert(Key32.verify(public, msg[0..n], s))
+        msg[n - 1] ^= 1
+        assert(!(Key32.verify(public, msg[0..n], s)))
+        msg[n - 1] ^= 1
+    }
+}
+
+test "bug123 ed25519 refuses a malleable signature" {
+    let pk = Key32 { bytes: [0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a] }
+    let good = Sig64 { bytes: [0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82, 0x8a, 0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55, 0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e, 0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b, 0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b] }
+    let forged = Sig64 { bytes: [0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82, 0x8a, 0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55, 0x4c, 0x8c, 0x78, 0x72, 0xaa, 0x06, 0x4e, 0x04, 0x9d, 0xbb, 0x30, 0x13, 0xfb, 0xf2, 0x93, 0x80, 0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x1b] }
+    let msg: str = ""
+    outln(if pk.verify(msg, good) { "genuine signature: accepted" } else { "genuine signature: REJECTED" })
+    outln(if pk.verify(msg, forged) { "S+L signature: ACCEPTED (bug)" } else { "S+L signature: rejected" })
+    let shown = printed()
+    assert(same_text(shown, "genuine signature: accepted\nS+L signature: rejected\n"))
+}

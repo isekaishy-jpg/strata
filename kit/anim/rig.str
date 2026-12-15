@@ -1,0 +1,502 @@
+//! Immutable hierarchical rigs, topological evaluation order, reusable Pose buffers,
+//! attachment sockets, and skinning matrix palettes (Stage 4).
+//!
+//! Pure Strata, zero Win32/GPU/filesystem dependencies.
+use kit.anim.math as am
+use kit.anim.clip as ac
+use kit.math.linalg as la
+use std.mem
+use std.vec
+
+up type RigError: u8 =
+    | EmptyRig = 0
+    | InvalidParent = 1
+    | CycleDetected = 2
+    | NonFiniteTransform = 3
+    | SingularBindPose = 4
+    | InvalidJointIndex = 5
+    | InvalidSocket = 6
+    | DuplicateJointName = 7
+
+up type Joint = {
+    name_off: i64 = 0,
+    name_len: i64 = 0,
+    parent: i32 = -1,       // parent index in eval order (-1 for root); always < self index
+    authored_id: i32 = 0,   // original authored index in RigBuilder
+    rest: am.Trs = am.Trs {},
+}
+
+up type Socket = {
+    name_off: i64 = 0,
+    name_len: i64 = 0,
+    joint: i32 = 0,         // joint index in eval order
+    local: am.Trs = am.Trs {},
+}
+
+type BuilderJoint = {
+    name_off: i64 = 0,
+    name_len: i64 = 0,
+    parent_authored: i32 = -1,
+    rest: am.Trs = am.Trs {},
+    inv_bind: la.Mat4 = la.Mat4.identity(),
+    has_inv_bind: bool = false,
+}
+
+type BuilderSocket = {
+    name_off: i64 = 0,
+    name_len: i64 = 0,
+    joint_authored: i32 = 0,
+    local: am.Trs = am.Trs {},
+}
+
+up type Rig = {
+    alloc: mem.Allocator,
+    joints: vec.Vec[Joint],             // stored in topological eval order (parent < child)
+    authored_to_eval: vec.Vec[i32],     // authored_id -> eval index
+    skin_joints: vec.Vec[i32],          // skin palette index -> eval joint index
+    skin_inv_binds: vec.Vec[la.Mat4],   // skin palette index -> inverse bind matrix
+    sockets: vec.Vec[Socket],
+    names: vec.Vec[u8],
+}
+
+up fn Rig.destroy(self: *Rig) {
+    self.joints.free()
+    self.authored_to_eval.free()
+    self.skin_joints.free()
+    self.skin_inv_binds.free()
+    self.sockets.free()
+    self.names.free()
+}
+
+up fn Rig.joint_count(self: *Rig) -> i64 {
+    return self.joints.len
+}
+
+up fn Rig.skin_count(self: *Rig) -> i64 {
+    return self.skin_joints.len
+}
+
+up fn Rig.socket_count(self: *Rig) -> i64 {
+    return self.sockets.len
+}
+
+up fn Rig.eval_index(self: *Rig, authored_id: i32) -> i32 {
+    if authored_id < 0 || authored_id as i64 >= self.authored_to_eval.len { return -1 }
+    return self.authored_to_eval.ptr[authored_id as i64]
+}
+
+up fn Rig.joint_name(self: *Rig, eval_idx: i32) -> str {
+    if eval_idx < 0 || eval_idx as i64 >= self.joints.len { return "" }
+    let j = self.joints.ptr[eval_idx as i64]
+    if j.name_len <= 0 { return "" }
+    return self.names.ptr[j.name_off..(j.name_off + j.name_len)] as str
+}
+
+up fn Rig.socket_name(self: *Rig, socket_idx: i32) -> str {
+    if socket_idx < 0 || socket_idx as i64 >= self.sockets.len { return "" }
+    let s = self.sockets.ptr[socket_idx as i64]
+    if s.name_len <= 0 { return "" }
+    return self.names.ptr[s.name_off..(s.name_off + s.name_len)] as str
+}
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+/// Finds a joint's eval-order index by name, or -1 if not found.
+up fn Rig.find_joint(self: *Rig, name: str) -> i32 {
+    loop i in 0..self.joints.len {
+        if str_eq(self.joint_name(i as i32), name) { return i as i32 }
+    }
+    return -1
+}
+
+/// Finds a socket index by name, or -1 if not found.
+up fn Rig.find_socket(self: *Rig, name: str) -> i32 {
+    loop i in 0..self.sockets.len {
+        if str_eq(self.socket_name(i as i32), name) { return i as i32 }
+    }
+    return -1
+}
+
+// ===========================================================================
+// RigBuilder (offline construction & topological validation)
+// ===========================================================================
+
+up type RigBuilder = {
+    alloc: mem.Allocator,
+    joints: vec.Vec[BuilderJoint],
+    skin_authored: vec.Vec[i32],
+    sockets: vec.Vec[BuilderSocket],
+    names: vec.Vec[u8],
+}
+
+up fn RigBuilder.new(alloc: mem.Allocator) -> RigBuilder {
+    return RigBuilder {
+        alloc: alloc,
+        joints: vec.Vec.new[BuilderJoint](alloc),
+        skin_authored: vec.Vec.new[i32](alloc),
+        sockets: vec.Vec.new[BuilderSocket](alloc),
+        names: vec.Vec.new[u8](alloc),
+    }
+}
+
+up fn RigBuilder.destroy(self: *RigBuilder) {
+    self.joints.free()
+    self.skin_authored.free()
+    self.sockets.free()
+    self.names.free()
+}
+
+fn push_name(names: *vec.Vec[u8], s: str) -> i64 {
+    let off = names.len
+    loop i in 0..s.len { names.push(s[i]) }
+    return off
+}
+
+/// Adds a joint in arbitrary authored order. `parent_authored` may be -1 (root) or any
+/// authored joint index, even one added later. Returns the new joint's authored index.
+up fn RigBuilder.add_joint(self: *RigBuilder, name: str, parent_authored: i32, rest: am.Trs) -> i32 {
+    let off = push_name(&self.names, name)
+    let id = self.joints.len as i32
+    self.joints.push(BuilderJoint {
+        name_off: off,
+        name_len: name.len,
+        parent_authored: parent_authored,
+        rest: rest,
+        inv_bind: la.Mat4.identity(),
+        has_inv_bind: false,
+    })
+    return id
+}
+
+/// Sets an explicit inverse bind matrix for an authored joint (for skinning where bind != rest).
+up fn RigBuilder.set_inv_bind(self: *RigBuilder, authored_id: i32, inv_bind: la.Mat4) {
+    if authored_id < 0 || authored_id as i64 >= self.joints.len { return }
+    self.joints.ptr[authored_id as i64].inv_bind = inv_bind
+    self.joints.ptr[authored_id as i64].has_inv_bind = true
+}
+
+/// Appends an authored joint to the ordered skin palette. If never called, all joints become
+/// skin joints in authored order.
+up fn RigBuilder.add_skin_joint(self: *RigBuilder, authored_id: i32) {
+    self.skin_authored.push(authored_id)
+}
+
+/// Adds a named attachment socket relative to `joint_authored`.
+up fn RigBuilder.add_socket(self: *RigBuilder, name: str, joint_authored: i32, local: am.Trs) {
+    let off = push_name(&self.names, name)
+    self.sockets.push(BuilderSocket {
+        name_off: off,
+        name_len: name.len,
+        joint_authored: joint_authored,
+        local: local,
+    })
+}
+
+fn is_valid_trs(x: am.Trs) -> bool {
+    return am.is_finite_vec3(x.t) && am.is_finite_quat(x.r) && am.is_finite_vec3(x.s)
+}
+
+/// Validates hierarchy (bounds, finiteness, acyclicity), computes topological evaluation order,
+/// and builds an immutable owned `Rig`.
+up fn RigBuilder.build(self: *RigBuilder, out_alloc: mem.Allocator) -> Rig ! RigError {
+    let n = self.joints.len
+    if n == 0 { return err(RigError.EmptyRig) }
+
+    // 1. Validate transforms, parents, and duplicate non-empty names.
+    loop i in 0..n {
+        let j = self.joints.ptr[i]
+        if !is_valid_trs(j.rest) { return err(RigError.NonFiniteTransform) }
+        if j.has_inv_bind && !am.is_finite_mat4(j.inv_bind) { return err(RigError.NonFiniteTransform) }
+        if j.parent_authored < -1 || j.parent_authored as i64 >= n {
+            return err(RigError.InvalidParent)
+        }
+        if j.parent_authored as i64 == i { return err(RigError.CycleDetected) }
+        if j.name_len > 0 {
+            let ni = self.names.ptr[j.name_off..(j.name_off + j.name_len)] as str
+            loop k in 0..i {
+                let jk = self.joints.ptr[k]
+                if jk.name_len == j.name_len {
+                    let nk = self.names.ptr[jk.name_off..(jk.name_off + jk.name_len)] as str
+                    if str_eq(ni, nk) { return err(RigError.DuplicateJointName) }
+                }
+            }
+        }
+    }
+
+    // 2. Topological sort (Kahn-style iterative passes — no recursion, handles arbitrary depth).
+    var placed = vec.Vec.new[i32](self.alloc)
+    defer placed.free()
+    loop _ in 0..n { placed.push(-1) }
+
+    var eval_to_authored = vec.Vec.new[i32](self.alloc)
+    defer eval_to_authored.free()
+
+    // Roots first (deterministic ascending authored order).
+    loop i in 0..n {
+        if self.joints.ptr[i].parent_authored < 0 {
+            placed.ptr[i] = eval_to_authored.len as i32
+            eval_to_authored.push(i as i32)
+        }
+    }
+
+    // Repeatedly place children whose parent is already placed.
+    var progress = true
+    loop progress && eval_to_authored.len < n {
+        progress = false
+        loop i in 0..n {
+            if placed.ptr[i] < 0 {
+                let p = self.joints.ptr[i].parent_authored
+                if placed.ptr[p as i64] >= 0 {
+                    placed.ptr[i] = eval_to_authored.len as i32
+                    eval_to_authored.push(i as i32)
+                    progress = true
+                }
+            }
+        }
+    }
+
+    if eval_to_authored.len < n {
+        return err(RigError.CycleDetected)
+    }
+
+    // 3. Validate sockets and skin joint indices before allocating final Rig.
+    loop i in 0..self.sockets.len {
+        let s = self.sockets.ptr[i]
+        if s.joint_authored < 0 || s.joint_authored as i64 >= n { return err(RigError.InvalidSocket) }
+        if !is_valid_trs(s.local) { return err(RigError.NonFiniteTransform) }
+    }
+    loop i in 0..self.skin_authored.len {
+        let aid = self.skin_authored.ptr[i]
+        if aid < 0 || aid as i64 >= n { return err(RigError.InvalidJointIndex) }
+    }
+
+    // 4. Compute rest globals in eval order so missing inv_bind matrices can be derived.
+    var rest_globals = vec.Vec.new[la.Mat4](self.alloc)
+    defer rest_globals.free()
+    loop e in 0..n {
+        let aid = eval_to_authored.ptr[e] as i64
+        let bj = self.joints.ptr[aid]
+        let lm = bj.rest.to_mat4()
+        let gm = if bj.parent_authored < 0 {
+            lm
+        } else {
+            let pe = placed.ptr[bj.parent_authored as i64] as i64
+            rest_globals.ptr[pe].mul(lm)
+        }
+        rest_globals.push(gm)
+    }
+
+    // 5. Build immutable output Rig.
+    var out = Rig {
+        alloc: out_alloc,
+        joints: vec.Vec.new[Joint](out_alloc),
+        authored_to_eval: vec.Vec.new[i32](out_alloc),
+        skin_joints: vec.Vec.new[i32](out_alloc),
+        skin_inv_binds: vec.Vec.new[la.Mat4](out_alloc),
+        sockets: vec.Vec.new[Socket](out_alloc),
+        names: vec.Vec.new[u8](out_alloc),
+    }
+
+    loop i in 0..self.names.len { out.names.push(self.names.ptr[i]) }
+    loop i in 0..n { out.authored_to_eval.push(placed.ptr[i]) }
+
+    loop e in 0..n {
+        let aid = eval_to_authored.ptr[e]
+        let bj = self.joints.ptr[aid as i64]
+        let pe = if bj.parent_authored < 0 { -1 as i32 } else { placed.ptr[bj.parent_authored as i64] }
+        out.joints.push(Joint {
+            name_off: bj.name_off,
+            name_len: bj.name_len,
+            parent: pe,
+            authored_id: aid,
+            rest: am.Trs {
+                t: bj.rest.t,
+                r: bj.rest.r.normalize(),
+                s: bj.rest.s,
+            },
+        })
+    }
+
+    // Skin palette
+    let use_explicit = self.skin_authored.len > 0
+    let skin_len = if use_explicit { self.skin_authored.len } else { n }
+    loop s in 0..skin_len {
+        let aid = if use_explicit { self.skin_authored.ptr[s] } else { s as i32 }
+        let e = placed.ptr[aid as i64]
+        let bj = self.joints.ptr[aid as i64]
+        let ib = if bj.has_inv_bind {
+            bj.inv_bind
+        } else {
+            let inv = am.mat4_inverse(rest_globals.ptr[e as i64])
+            if inv == null {
+                out.destroy()
+                return err(RigError.SingularBindPose)
+            }
+            inv
+        }
+        out.skin_joints.push(e)
+        out.skin_inv_binds.push(ib)
+    }
+
+    // Sockets
+    loop i in 0..self.sockets.len {
+        let bs = self.sockets.ptr[i]
+        out.sockets.push(Socket {
+            name_off: bs.name_off,
+            name_len: bs.name_len,
+            joint: placed.ptr[bs.joint_authored as i64],
+            local: am.Trs {
+                t: bs.local.t,
+                r: bs.local.r.normalize(),
+                s: bs.local.s,
+            },
+        })
+    }
+
+    return ok(out)
+}
+
+// ===========================================================================
+// Reusable Per-Instance Pose Buffer (zero allocations during evaluation)
+// ===========================================================================
+
+up type Pose = {
+    alloc: mem.Allocator,
+    local: vec.Vec[am.Trs],     // indexed by eval joint index
+    global: vec.Vec[la.Mat4],   // indexed by eval joint index
+    dirty: vec.Vec[u8],         // 1 = local changed or ancestor dirty
+}
+
+/// Evaluates all global matrices in topological order (`global[i] = global[parent] * local[i]`).
+/// Exact affine multiplication preserves shear under rotated nonuniform parent scales.
+up fn Pose.eval_globals(self: *Pose, rig: *Rig) {
+    let n = rig.joints.len
+    loop i in 0..n {
+        let lm = self.local.ptr[i].to_mat4()
+        let p = rig.joints.ptr[i].parent
+        if p < 0 {
+            self.global.ptr[i] = lm
+        } else {
+            self.global.ptr[i] = self.global.ptr[p as i64].mul(lm)
+        }
+        self.dirty.ptr[i] = 0
+    }
+}
+
+up fn Pose.new(alloc: mem.Allocator, rig: *Rig) -> Pose {
+    var p = Pose {
+        alloc: alloc,
+        local: vec.Vec.new[am.Trs](alloc),
+        global: vec.Vec.new[la.Mat4](alloc),
+        dirty: vec.Vec.new[u8](alloc),
+    }
+    loop i in 0..rig.joints.len {
+        p.local.push(rig.joints.ptr[i].rest)
+        p.global.push(la.Mat4.identity())
+        p.dirty.push(1)
+    }
+    p.eval_globals(rig)
+    return p
+}
+
+up fn Pose.destroy(self: *Pose) {
+    self.local.free()
+    self.global.free()
+    self.dirty.free()
+}
+
+up fn Pose.reset_to_rest(self: *Pose, rig: *Rig) {
+    let n = rig.joints.len
+    loop i in 0..n {
+        self.local.ptr[i] = rig.joints.ptr[i].rest
+        self.dirty.ptr[i] = 1
+    }
+}
+
+up fn Pose.set_local(self: *Pose, eval_idx: i32, trs: am.Trs) {
+    if eval_idx < 0 || eval_idx as i64 >= self.local.len { return }
+    self.local.ptr[eval_idx as i64] = trs
+    self.dirty.ptr[eval_idx as i64] = 1
+}
+
+up fn Pose.set_local_authored(self: *Pose, rig: *Rig, authored_id: i32, trs: am.Trs) {
+    let e = rig.eval_index(authored_id)
+    if e >= 0 { self.set_local(e, trs) }
+}
+
+/// Evaluates only dirty joints and their descendants. Returns the number of joints recomputed.
+up fn Pose.eval_dirty(self: *Pose, rig: *Rig) -> i64 {
+    let n = rig.joints.len
+    var count: i64 = 0
+    loop i in 0..n {
+        let p = rig.joints.ptr[i].parent
+        let is_dirty = self.dirty.ptr[i] != 0 || (p >= 0 && self.dirty.ptr[p as i64] != 0)
+        if is_dirty {
+            self.dirty.ptr[i] = 1
+            let lm = self.local.ptr[i].to_mat4()
+            if p < 0 {
+                self.global.ptr[i] = lm
+            } else {
+                self.global.ptr[i] = self.global.ptr[p as i64].mul(lm)
+            }
+            count += 1
+        }
+    }
+    loop i in 0..n { self.dirty.ptr[i] = 0 }
+    return count
+}
+
+/// Returns the world/model-space transform of `socket_idx`.
+up fn Pose.socket_global(self: *Pose, rig: *Rig, socket_idx: i32) -> la.Mat4 {
+    if socket_idx < 0 || socket_idx as i64 >= rig.sockets.len { return la.Mat4.identity() }
+    let s = rig.sockets.ptr[socket_idx as i64]
+    return self.global.ptr[s.joint as i64].mul(s.local.to_mat4())
+}
+
+/// Computes `out[s] = mesh_global_inv * global[skin_joints[s]] * inv_bind[s]` into caller memory.
+/// Returns the number of palette entries written.
+up fn Pose.compute_skin_palette(self: *Pose, rig: *Rig, mesh_global_inv: la.Mat4, out: []la.Mat4) -> i64 {
+    let count = if rig.skin_joints.len < out.len { rig.skin_joints.len } else { out.len }
+    loop s in 0..count {
+        let j = rig.skin_joints.ptr[s] as i64
+        out[s] = mesh_global_inv.mul(self.global.ptr[j]).mul(rig.skin_inv_binds.ptr[s])
+    }
+    return count
+}
+
+/// Computes skin palette directly into column-major `[16]f32` matrices (glTF/Vulkan layout).
+up fn Pose.compute_skin_palette_col_f32(self: *Pose, rig: *Rig, mesh_global_inv: la.Mat4, out: [][16]f32) -> i64 {
+    let count = if rig.skin_joints.len < out.len { rig.skin_joints.len } else { out.len }
+    loop s in 0..count {
+        let j = rig.skin_joints.ptr[s] as i64
+        let m = mesh_global_inv.mul(self.global.ptr[j]).mul(rig.skin_inv_binds.ptr[s])
+        out[s] = am.mat4_to_col_f32(m)
+    }
+    return count
+}
+
+/// Samples a `Clip` directly into `pose.local` (mapping clip `target` as authored joint index),
+/// resetting all unkeyed channels to `rig` rest values first, and marks affected joints dirty.
+up fn sample_clip_to_pose(clip: *ac.Clip, rig: *Rig, cursor: ?*ac.Cursor, t: f64, pose: *Pose) {
+    pose.reset_to_rest(rig)
+    var buf = [0.0; 4]
+    loop i in 0..clip.tracks.len {
+        let tr = clip.tracks.ptr[i]
+        let e = rig.eval_index(tr.target as i32)
+        if e < 0 { continue }
+        ac.eval_track(clip, i, t, cursor, &buf)
+        if tr.kind == ac.ChannelKind.Translation {
+            pose.local.ptr[e as i64].t = la.vec3(buf[0], buf[1], buf[2])
+        } else if tr.kind == ac.ChannelKind.Rotation {
+            pose.local.ptr[e as i64].r = am.quat(buf[0], buf[1], buf[2], buf[3]).normalize()
+        } else if tr.kind == ac.ChannelKind.Scale {
+            pose.local.ptr[e as i64].s = la.vec3(buf[0], buf[1], buf[2])
+        }
+    }
+}

@@ -1,0 +1,236 @@
+//! Milestone 08 — Typed traversal link contract, host-owned platform state, deterministic
+//! FIFO reservation queue (acquire, board, in-transit, disembark, release, timeout, cancel),
+//! and explicit wait-vs-reroute policy.
+//!
+//! Pure Strata, zero global state. Authoritative platform transforms live in the host.
+use kit.nav.types as nt
+use kit.nav.mesh as nm
+use kit.math.linalg as la
+use std.mem
+use std.vec
+
+up type ReservationState: u8 =
+    | None = 0
+    | Queued = 1
+    | Acquired = 2
+    | Boarding = 3
+    | InTransit = 4
+    | Disembark = 5
+    | Released = 6
+    | TimedOut = 7
+    | Cancelled = 8
+
+up type WaitDecision: u8 =
+    | Proceed = 0
+    | Wait = 1
+    | Reroute = 2
+
+/// Host-owned authoritative state for an animated/actuated traversal resource (bridge, lift, shutter).
+up type PlatformState = {
+    resource_id: u32 = 0,
+    locked: bool = false,       // bridge locked at deck height / shutter fully open
+    docked_end: i32 = -1,       // -1 = in transit, 0 = start/bottom, 1 = end/top
+    open_width: f64 = 0.0,      // clear doorway width in metres (for shutters/doors)
+    est_ready_sec: f64 = 0.0,   // host estimate until ready for boarding
+    pos: la.Vec3 = la.Vec3 {},
+    vel: la.Vec3 = la.Vec3 {},
+}
+
+up type Reservation = {
+    agent_id: u32 = 0,
+    resource_id: u32 = 0,
+    state: ReservationState = ReservationState.None,
+    enqueue_tick: u64 = 0,
+    acquire_tick: u64 = 0,
+    timeout_ticks: u64 = 600,
+    capacity: i32 = 1,
+}
+
+up type ReservationTable = {
+    alloc: mem.Allocator,
+    entries: vec.Vec[Reservation],
+}
+
+up fn ReservationTable.new(alloc: mem.Allocator) -> ReservationTable {
+    return ReservationTable {
+        alloc: alloc,
+        entries: vec.Vec.new[Reservation](alloc),
+    }
+}
+
+up fn ReservationTable.destroy(rt: *ReservationTable) { rt.entries.free() }
+
+fn find_entry(rt: *ReservationTable, agent_id: u32, resource_id: u32) -> i64 {
+    loop i in 0..rt.entries.len {
+        let e = rt.entries.ptr[i]
+        if e.agent_id == agent_id && e.resource_id == resource_id &&
+           e.state != ReservationState.Released && e.state != ReservationState.TimedOut && e.state != ReservationState.Cancelled {
+            return i
+        }
+    }
+    return -1
+}
+
+fn active_holders(rt: *ReservationTable, resource_id: u32) -> i32 {
+    var count: i32 = 0
+    loop i in 0..rt.entries.len {
+        let e = rt.entries.ptr[i]
+        if e.resource_id == resource_id &&
+           (e.state == ReservationState.Acquired || e.state == ReservationState.Boarding ||
+            e.state == ReservationState.InTransit || e.state == ReservationState.Disembark) {
+            count += 1
+        }
+    }
+    return count
+}
+
+/// Promotes the earliest queued agent `(enqueue_tick, agent_id)` if resource capacity permits.
+fn promote_queue(rt: *ReservationTable, resource_id: u32, capacity: i32, now_tick: u64) {
+    loop active_holders(rt, resource_id) < capacity {
+        var best: i64 = -1
+        var best_tick: u64 = 0xffffffffffffffff
+        var best_agent: u32 = 0xffffffff
+        loop i in 0..rt.entries.len {
+            let e = rt.entries.ptr[i]
+            if e.resource_id == resource_id && e.state == ReservationState.Queued {
+                if e.enqueue_tick < best_tick || (e.enqueue_tick == best_tick && e.agent_id < best_agent) {
+                    best = i
+                    best_tick = e.enqueue_tick
+                    best_agent = e.agent_id
+                }
+            }
+        }
+        if best < 0 { break }
+        rt.entries.ptr[best].state = ReservationState.Acquired
+        rt.entries.ptr[best].acquire_tick = now_tick
+    }
+}
+
+/// Enqueues or returns the existing active reservation for `(agent_id, resource_id)`.
+up fn ReservationTable.request(
+    rt: *ReservationTable,
+    agent_id: u32,
+    resource_id: u32,
+    capacity: i32,
+    now_tick: u64,
+    timeout_ticks: u64,
+) -> ReservationState {
+    let cap = if capacity < 1 { 1 as i32 } else { capacity }
+    let ex = find_entry(rt, agent_id, resource_id)
+    if ex >= 0 { return rt.entries.ptr[ex].state }
+    rt.entries.push(Reservation {
+        agent_id: agent_id,
+        resource_id: resource_id,
+        state: ReservationState.Queued,
+        enqueue_tick: now_tick,
+        acquire_tick: 0,
+        timeout_ticks: timeout_ticks,
+        capacity: cap,
+    })
+    promote_queue(rt, resource_id, cap, now_tick)
+    let idx = find_entry(rt, agent_id, resource_id)
+    if idx < 0 { return ReservationState.None }
+    return rt.entries.ptr[idx].state
+}
+
+up fn ReservationTable.state_of(rt: *ReservationTable, agent_id: u32, resource_id: u32) -> ReservationState {
+    let idx = find_entry(rt, agent_id, resource_id)
+    if idx < 0 { return ReservationState.None }
+    return rt.entries.ptr[idx].state
+}
+
+up fn ReservationTable.confirm_boarding(rt: *ReservationTable, agent_id: u32, resource_id: u32) -> nt.NavStatus {
+    let idx = find_entry(rt, agent_id, resource_id)
+    if idx < 0 { return nt.NavStatus.InvalidInput }
+    if rt.entries.ptr[idx].state != ReservationState.Acquired { return nt.NavStatus.BusyLink }
+    rt.entries.ptr[idx].state = ReservationState.Boarding
+    return nt.NavStatus.Ok
+}
+
+up fn ReservationTable.begin_transit(rt: *ReservationTable, agent_id: u32, resource_id: u32) -> nt.NavStatus {
+    let idx = find_entry(rt, agent_id, resource_id)
+    if idx < 0 { return nt.NavStatus.InvalidInput }
+    if rt.entries.ptr[idx].state != ReservationState.Boarding && rt.entries.ptr[idx].state != ReservationState.Acquired {
+        return nt.NavStatus.BusyLink
+    }
+    rt.entries.ptr[idx].state = ReservationState.InTransit
+    return nt.NavStatus.Ok
+}
+
+up fn ReservationTable.begin_disembark(rt: *ReservationTable, agent_id: u32, resource_id: u32) -> nt.NavStatus {
+    let idx = find_entry(rt, agent_id, resource_id)
+    if idx < 0 { return nt.NavStatus.InvalidInput }
+    if rt.entries.ptr[idx].state != ReservationState.InTransit { return nt.NavStatus.BusyLink }
+    rt.entries.ptr[idx].state = ReservationState.Disembark
+    return nt.NavStatus.Ok
+}
+
+up fn ReservationTable.release(rt: *ReservationTable, agent_id: u32, resource_id: u32, now_tick: u64) -> nt.NavStatus {
+    let idx = find_entry(rt, agent_id, resource_id)
+    if idx < 0 { return nt.NavStatus.InvalidInput }
+    let cap = rt.entries.ptr[idx].capacity
+    rt.entries.ptr[idx].state = ReservationState.Released
+    promote_queue(rt, resource_id, cap, now_tick)
+    return nt.NavStatus.Ok
+}
+
+/// Cancels a reservation BEFORE boarding. Refuses to abandon an agent already `InTransit` (`BusyLink`)!
+up fn ReservationTable.cancel(rt: *ReservationTable, agent_id: u32, resource_id: u32, now_tick: u64) -> nt.NavStatus {
+    let idx = find_entry(rt, agent_id, resource_id)
+    if idx < 0 { return nt.NavStatus.Ok }
+    let st = rt.entries.ptr[idx].state
+    if st == ReservationState.InTransit || st == ReservationState.Disembark {
+        return nt.NavStatus.BusyLink // safety: never abandon an agent mid-transit!
+    }
+    let cap = rt.entries.ptr[idx].capacity
+    rt.entries.ptr[idx].state = ReservationState.Cancelled
+    promote_queue(rt, resource_id, cap, now_tick)
+    return nt.NavStatus.Ok
+}
+
+/// Advances reservation timeouts (times out stale `Queued`/`Acquired` entries, NEVER `InTransit`).
+up fn ReservationTable.tick(rt: *ReservationTable, now_tick: u64) {
+    loop i in 0..rt.entries.len {
+        let e = &rt.entries.ptr[i]
+        if e.state == ReservationState.Queued && now_tick > e.enqueue_tick && (now_tick - e.enqueue_tick) >= e.timeout_ticks {
+            e.state = ReservationState.TimedOut
+        } else if e.state == ReservationState.Acquired && now_tick > e.acquire_tick && (now_tick - e.acquire_tick) >= e.timeout_ticks {
+            let rid = e.resource_id
+            let cap = e.capacity
+            e.state = ReservationState.TimedOut
+            promote_queue(rt, rid, cap, now_tick)
+        }
+    }
+}
+
+/// Checks whether an agent with `caps` and `agent_diam` may enter `link` given authoritative `plat` state.
+up fn can_enter_link(link: *nm.NavLink, plat: PlatformState, agent_diam: f64, caps: u32, expected_dock: i32) -> nt.NavStatus {
+    if !link.enabled { return nt.NavStatus.BusyLink }
+    if (link.required_cap & caps) != link.required_cap { return nt.NavStatus.Unreachable }
+    if link.kind == nm.LinkKind.ExtendingBridge {
+        return if plat.locked { nt.NavStatus.Ok } else { nt.NavStatus.BusyLink }
+    }
+    if link.kind == nm.LinkKind.Shutter {
+        return if plat.open_width >= agent_diam + 0.05 { nt.NavStatus.Ok } else { nt.NavStatus.BusyLink }
+    }
+    if link.kind == nm.LinkKind.Lift {
+        return if plat.docked_end == expected_dock { nt.NavStatus.Ok } else { nt.NavStatus.BusyLink }
+    }
+    return nt.NavStatus.Ok
+}
+
+/// Explicit wait-vs-reroute decision comparing direct link wait cost against alternate route cost.
+up fn decide_wait_or_reroute(
+    direct_cost: f64,
+    est_delay_sec: f64,
+    agent_speed: f64,
+    alt_cost: f64,
+    alt_reachable: bool,
+) -> WaitDecision {
+    if est_delay_sec <= 1e-6 { return WaitDecision.Proceed }
+    let wait_equiv = direct_cost + est_delay_sec * agent_speed
+    if alt_reachable && alt_cost < wait_equiv {
+        return WaitDecision.Reroute
+    }
+    return WaitDecision.Wait
+}

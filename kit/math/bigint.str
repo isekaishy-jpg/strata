@@ -1,0 +1,410 @@
+//! Pure-Strata arbitrary-precision signed integers (`BigInt`) using little-endian base-2^32 limbs.
+//! Zero external dependencies; supports addition, subtraction, multiplication, comparison,
+//! and Arena-backed hexadecimal & decimal formatting.
+
+use std.mem
+use std.vec
+use std.str
+test use std.testing
+
+/// A signed integer of any size. Its limbs are in memory from the allocator it was made with
+/// (`BigInt.zero`, `BigInt.from_u64`, `BigInt.from_i64`); an operation's result is in memory
+/// from its first operand's allocator.
+up type BigInt = {
+    limbs: vec.Vec[u32],
+    neg: bool,
+}
+
+fn trim(a: *BigInt) {
+    loop a.limbs.len > 0 && a.limbs.ptr[a.limbs.len - 1] == 0 {
+        let _ = a.limbs.pop()
+    }
+    if a.limbs.len == 0 {
+        a.neg = false
+    }
+}
+
+up fn BigInt.zero(alloc: mem.Allocator) -> BigInt {
+    return BigInt {
+        limbs: vec.Vec.new[u32](alloc),
+        neg: false,
+    }
+}
+
+up fn BigInt.from_u64(alloc: mem.Allocator, v: u64) -> BigInt {
+    var out = BigInt.zero(alloc)
+    if v == 0 {
+        return out
+    }
+    let lo = (v & 0xffffffff) as u32
+    let hi = (v >> 32) as u32
+    out.limbs.push(lo)
+    if hi != 0 {
+        out.limbs.push(hi)
+    }
+    return out
+}
+
+up fn BigInt.from_i64(alloc: mem.Allocator, v: i64) -> BigInt {
+    if v == 0 {
+        return BigInt.zero(alloc)
+    }
+    if v > 0 {
+        return BigInt.from_u64(alloc, v as u64)
+    }
+    // Safe negation for all negative i64 including i64::MIN
+    let mag = (0 as u64) -% (v as u64)
+    var out = BigInt.from_u64(alloc, mag)
+    out.neg = true
+    return out
+}
+
+up fn BigInt.clone(a: *BigInt) -> BigInt {
+    var limbs = vec.Vec.new[u32](a.limbs.alloc)
+    if a.limbs.len > 0 {
+        limbs.reserve(a.limbs.len)
+        var i: i64 = 0
+        loop i < a.limbs.len {
+            limbs.push(a.limbs.ptr[i])
+            i += 1
+        }
+    }
+    return BigInt { limbs: limbs, neg: a.neg }
+}
+
+up fn BigInt.free(a: *BigInt) {
+    a.limbs.free()
+    a.neg = false
+}
+
+up fn BigInt.is_zero(a: *BigInt) -> bool {
+    return a.limbs.len == 0
+}
+
+up fn BigInt.is_neg(a: *BigInt) -> bool {
+    return a.neg && a.limbs.len > 0
+}
+
+up fn BigInt.neg(a: *BigInt) -> BigInt {
+    var out = a.clone()
+    if out.limbs.len > 0 {
+        out.neg = !out.neg
+    }
+    return out
+}
+
+fn cmp_mag(a: *BigInt, b: *BigInt) -> i64 {
+    if a.limbs.len < b.limbs.len {
+        return -1
+    }
+    if a.limbs.len > b.limbs.len {
+        return 1
+    }
+    var i = a.limbs.len - 1
+    loop i >= 0 {
+        let la = a.limbs.ptr[i]
+        let lb = b.limbs.ptr[i]
+        if la < lb {
+            return -1
+        }
+        if la > lb {
+            return 1
+        }
+        i -= 1
+    }
+    return 0
+}
+
+/// Compare two `BigInt` values: returns `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+up fn BigInt.cmp(a: *BigInt, b: *BigInt) -> i64 {
+    if a.neg != b.neg {
+        return if a.neg { -1 } else { 1 }
+    }
+    let m = cmp_mag(a, b)
+    return if a.neg { -m } else { m }
+}
+
+up fn BigInt.eq(a: *BigInt, b: *BigInt) -> bool {
+    return a.cmp(b) == 0
+}
+
+fn add_mag(a: *BigInt, b: *BigInt) -> vec.Vec[u32] {
+    let n = if a.limbs.len > b.limbs.len { a.limbs.len } else { b.limbs.len }
+    var res = vec.Vec.new[u32](a.limbs.alloc)
+    res.reserve(n + 1)
+    var carry: u64 = 0
+    var i: i64 = 0
+    loop i < n {
+        let la: u64 = if i < a.limbs.len { a.limbs.ptr[i] as u64 } else { 0 }
+        let lb: u64 = if i < b.limbs.len { b.limbs.ptr[i] as u64 } else { 0 }
+        let sum = la + lb + carry
+        res.push((sum & 0xffffffff) as u32)
+        carry = sum >> 32
+        i += 1
+    }
+    if carry != 0 {
+        res.push(carry as u32)
+    }
+    return res
+}
+
+// Assumes |a| >= |b|.
+fn sub_mag(a: *BigInt, b: *BigInt) -> vec.Vec[u32] {
+    var res = vec.Vec.new[u32](a.limbs.alloc)
+    res.reserve(a.limbs.len)
+    var borrow: u64 = 0
+    var i: i64 = 0
+    loop i < a.limbs.len {
+        let la = a.limbs.ptr[i] as u64
+        let lb: u64 = if i < b.limbs.len { b.limbs.ptr[i] as u64 } else { 0 }
+        let sub = lb + borrow
+        if la >= sub {
+            res.push((la - sub) as u32)
+            borrow = 0
+        } else {
+            res.push((((1 as u64) << 32) + la - sub) as u32)
+            borrow = 1
+        }
+        i += 1
+    }
+    return res
+}
+
+up fn BigInt.add(a: *BigInt, b: *BigInt) -> BigInt {
+    if a.neg == b.neg {
+        var out = BigInt { limbs: add_mag(a, b), neg: a.neg }
+        trim(&out)
+        return out
+    }
+    let c = cmp_mag(a, b)
+    if c == 0 {
+        return BigInt.zero(a.limbs.alloc)
+    }
+    if c > 0 {
+        var out = BigInt { limbs: sub_mag(a, b), neg: a.neg }
+        trim(&out)
+        return out
+    }
+    var out = BigInt { limbs: sub_mag(b, a), neg: b.neg }
+    trim(&out)
+    return out
+}
+
+up fn BigInt.sub(a: *BigInt, b: *BigInt) -> BigInt {
+    var nb = b.neg()
+    defer nb.free()
+    return a.add(&nb)
+}
+
+/// Multiply a `BigInt` by an unsigned 32-bit scalar `m`.
+up fn BigInt.mul_u32(a: *BigInt, m: u32) -> BigInt {
+    if a.limbs.len == 0 || m == 0 {
+        return BigInt.zero(a.limbs.alloc)
+    }
+    var res = vec.Vec.new[u32](a.limbs.alloc)
+    res.reserve(a.limbs.len + 1)
+    let mul = m as u64
+    var carry: u64 = 0
+    var i: i64 = 0
+    loop i < a.limbs.len {
+        let prod = (a.limbs.ptr[i] as u64) * mul + carry
+        res.push((prod & 0xffffffff) as u32)
+        carry = prod >> 32
+        i += 1
+    }
+    if carry != 0 {
+        res.push(carry as u32)
+    }
+    var out = BigInt { limbs: res, neg: a.neg }
+    trim(&out)
+    return out
+}
+
+/// Multiply two arbitrary-precision `BigInt` values.
+up fn BigInt.mul(a: *BigInt, b: *BigInt) -> BigInt {
+    if a.limbs.len == 0 || b.limbs.len == 0 {
+        return BigInt.zero(a.limbs.alloc)
+    }
+    let out_n = a.limbs.len + b.limbs.len
+    var res = vec.Vec.new[u32](a.limbs.alloc)
+    res.reserve(out_n)
+    var k: i64 = 0
+    loop k < out_n {
+        res.push(0)
+        k += 1
+    }
+
+    var i: i64 = 0
+    loop i < a.limbs.len {
+        let la = a.limbs.ptr[i] as u64
+        var carry: u64 = 0
+        var j: i64 = 0
+        loop j < b.limbs.len {
+            let cur = res.ptr[i + j] as u64
+            let prod = la * (b.limbs.ptr[j] as u64) + cur + carry
+            res.ptr[i + j] = (prod & 0xffffffff) as u32
+            carry = prod >> 32
+            j += 1
+        }
+        if carry != 0 {
+            res.ptr[i + b.limbs.len] = ((res.ptr[i + b.limbs.len] as u64) + carry) as u32
+        }
+        i += 1
+    }
+
+    var out = BigInt { limbs: res, neg: a.neg != b.neg }
+    trim(&out)
+    return out
+}
+
+fn divmod_u32_inplace(limbs: *vec.Vec[u32], d: u32) -> u32 {
+    let div = d as u64
+    var rem: u64 = 0
+    var i = limbs.len - 1
+    loop i >= 0 {
+        let cur = (rem << 32) | (limbs.ptr[i] as u64)
+        limbs.ptr[i] = (cur / div) as u32
+        rem = cur % div
+        i -= 1
+    }
+    loop limbs.len > 0 && limbs.ptr[limbs.len - 1] == 0 {
+        let _ = limbs.pop()
+    }
+    return rem as u32
+}
+
+/// `len` bytes from `arena` for text, followed by a NUL.
+fn text(arena: mem.Allocator, len: i64) -> []u8 {
+    let out = mem.alloc_bytes(arena, len + 1)
+    out[len] = 0
+    return out[0..len]
+}
+
+/// Format `a` in lowercase hexadecimal (with leading `'-'` if negative) into `arena`, written in
+/// place in one block.
+up fn BigInt.to_hex(a: *BigInt, arena: mem.Allocator) -> str {
+    if a.limbs.len == 0 {
+        let z = text(arena, 1)
+        z[0] = '0'
+        return z
+    }
+    let hex = "0123456789abcdef"
+    let top = a.limbs.ptr[a.limbs.len - 1]
+    var top_digits: i64 = 8
+    loop ((top >> ((top_digits - 1) * 4) as u32) & 0xf) == 0 { top_digits -= 1 }
+    let sign: i64 = if a.neg { 1 } else { 0 }
+    let out = text(arena, sign + top_digits + (a.limbs.len - 1) * 8)
+    if a.neg { out[0] = '-' }
+    // From the last digit back: every limb but the top one gives eight.
+    var at = out.len - 1
+    loop i in 0..a.limbs.len {
+        var w = a.limbs.ptr[i]
+        let digits = if i == a.limbs.len - 1 { top_digits } else { 8 }
+        loop _ in 0..digits {
+            out[at] = hex[(w & 0xf) as i64]
+            w >>= 4
+            at -= 1
+        }
+    }
+    return out
+}
+
+/// Format `a` in base-10 decimal (with leading `'-'` if negative) into `arena`, written in place
+/// in one block; the base-10^9 digits it works out on the way are scratch from `arena`.
+up fn BigInt.to_dec(a: *BigInt, arena: mem.Allocator) -> str {
+    if a.limbs.len == 0 {
+        let z = text(arena, 1)
+        z[0] = '0'
+        return z
+    }
+    var copy = a.clone()
+    defer copy.free()
+    var chunks = vec.Vec.new[u32](arena)
+    defer chunks.free()
+    loop copy.limbs.len > 0 {
+        chunks.push(divmod_u32_inplace(&copy.limbs, 1000000000))
+    }
+    // The top chunk without leading zeros, every other one as nine digits.
+    var top_digits: i64 = 1
+    var tv = chunks.ptr[chunks.len - 1]
+    loop tv >= 10 {
+        tv /= 10
+        top_digits += 1
+    }
+    let sign: i64 = if a.neg { 1 } else { 0 }
+    let out = text(arena, sign + top_digits + (chunks.len - 1) * 9)
+    if a.neg { out[0] = '-' }
+    var at = out.len - 1
+    loop i, chunk in chunks.slice() {
+        var cv = chunk
+        let digits = if i == chunks.len - 1 { top_digits } else { 9 }
+        loop _ in 0..digits {
+            out[at] = ('0' as u32 + cv % 10) as u8
+            cv /= 10
+            at -= 1
+        }
+    }
+    return out
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "bigint" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    // 1. Signed add, sub, cmp, hex, dec
+    var a = BigInt.from_i64(&testing.alloc, 1000000000000)
+    var b = BigInt.from_i64(&testing.alloc, -350000000000)
+    defer a.free()
+    defer b.free()
+    assert(a.cmp(&b) == 1)
+
+    var sum = a.add(&b)
+    defer sum.free()
+    assert(str.eq(sum.to_dec(&arena), "650000000000"))
+
+    var diff = b.sub(&a)
+    defer diff.free()
+    assert(str.eq(diff.to_dec(&arena), "-1350000000000"))
+
+    // 2. 2^64 * 2^64 = 2^128 = 0x100000000000000000000000000000000
+    var p64 = BigInt.from_u64(&testing.alloc, 0xffffffffffffffff)
+    var one = BigInt.from_i64(&testing.alloc, 1)
+    var two64 = p64.add(&one)
+    var two128 = two64.mul(&two64)
+    defer p64.free()
+    defer one.free()
+    defer two64.free()
+    defer two128.free()
+    assert(str.eq(two128.to_hex(&arena), "100000000000000000000000000000000"))
+    assert(str.eq(two128.to_dec(&arena), "340282366920938463463374607431768211456"))
+
+    // 3. 50! and 100! exact arbitrary-precision factorials
+    var acc = BigInt.from_i64(&testing.alloc, 1)
+    var k: u32 = 2
+    loop k <= 50 {
+        let next = acc.mul_u32(k)
+        acc.free()
+        acc = next
+        k += 1
+    }
+    assert(str.eq(
+        acc.to_dec(&arena),
+        "30414093201713378043612608166064768844377641568960512000000000000"
+    ))
+
+    loop k <= 100 {
+        let next = acc.mul_u32(k)
+        acc.free()
+        acc = next
+        k += 1
+    }
+    assert(str.eq(
+        acc.to_dec(&arena),
+        "93326215443944152681699238856266700490715968264381621468592963895217599993229915608941463976156518286253697920827223758251185210916864000000000000000000000000"
+    ))
+    acc.free()
+}

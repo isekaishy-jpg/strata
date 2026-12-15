@@ -1,0 +1,267 @@
+// Windows software renderer for compact desktop controls. Colors are 0xRRGGBB.
+use kit.ui.controls as model
+use kit.text.font as fonts
+use kit.text.paragraph
+use kit.text.typography as ty
+up use kit.ui.controls
+use kit.window.app
+use kit.window.sys
+use kit.pixelbuffer.presenter
+use std.mem
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+
+up type Theme = {
+    background: u32 = 0x202124, sidebar: u32 = 0x191A1C, panel: u32 = 0x1B1C1E,
+    control: u32 = 0x292A2D, hover: u32 = 0x303134, pressed: u32 = 0x393B3F,
+    line: u32 = 0x353639, text: u32 = 0xEAE9E6, muted: u32 = 0xA09F9C,
+    accent: u32 = 0xE6AF87, accent_text: u32 = 0x261E17, selected: u32 = 0x39322E,
+}
+up fn light_theme() -> Theme {
+    return Theme { background: 0xF8F7F5, sidebar: 0xEFEEED, panel: 0xFFFFFF,
+        control: 0xE9E7E8, hover: 0xE3DFE9, pressed: 0xDAD4E4, line: 0xD6D3D9,
+        text: 0x272625, muted: 0x62615F, accent: 0x92512A, accent_text: 0xFFFFFF, selected: 0xEFE4DB }
+}
+
+up type Font = | Body | Title | Small | Code | Strong
+up type Painter = {
+    surface: presenter.GdiSurface = presenter.GdiSurface {}, scale: f64 = 0.0,
+    body: fonts.Face, title: fonts.Face, small: fonts.Face,
+    code: fonts.Face, strong: fonts.Face,
+    alloc: mem.Allocator,
+}
+
+/// A painter whose faces and layouts will come from `alloc`.
+up fn Painter.new(alloc: mem.Allocator) -> Painter {
+    return Painter { body: fonts.Face.new(alloc), title: fonts.Face.new(alloc), small: fonts.Face.new(alloc),
+        code: fonts.Face.new(alloc), strong: fonts.Face.new(alloc), alloc: alloc }
+}
+
+fn release_fonts(p: *Painter) {
+    p.body.free()
+    p.title.free()
+    p.small.free()
+    p.code.free()
+    p.strong.free()
+}
+
+up fn Painter.begin(self: *Painter, target: app.PaintCanvas) -> bool {
+    if !self.surface.resize(target.width, target.height) { return false }
+    if self.scale != target.scale || self.body.handle == null {
+        let dc = self.surface.dc
+        self.scale = 0.0
+        if !self.body.load(dc, fonts.Spec {}, target.scale) ||
+            !self.title.load(dc, fonts.Spec { size: 27.0, weight: 600 }, target.scale) ||
+            !self.strong.load(dc, fonts.Spec { weight: 600 }, target.scale) ||
+            !self.small.load(dc, fonts.Spec { size: 13.0, weight: 500 }, target.scale) ||
+            !self.code.load(dc, fonts.Spec { family: "Consolas" }, target.scale) { return false }
+        self.scale = target.scale
+    }
+    gdi.SetBkMode(self.surface.dc, gdi.TRANSPARENT as i32)
+    return true
+}
+
+up fn Painter.present(self: *Painter, target: app.PaintCanvas) -> bool {
+    return self.surface.present(target)
+}
+
+up fn Painter.free(self: *Painter) {
+    release_fonts(self)
+    self.surface.free()
+    self.* = Painter.new(self.alloc)
+}
+
+fn native_rect(b: model.Rect, scale: f64) -> fnd.RECT {
+    return fnd.RECT { left: model.px(b.x, scale), top: model.px(b.y, scale),
+        right: model.px(b.x + b.w, scale), bottom: model.px(b.y + b.h, scale) }
+}
+
+fn colorref(rgb: u32) -> u32 { return ((rgb & 255) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 255) }
+
+up fn Painter.fill(self: *Painter, b: model.Rect, color: u32) {
+    var box = native_rect(b, self.scale)
+    gdi.SetDCBrushColor(self.surface.dc, colorref(color))
+    gdi.FillRect(self.surface.dc, &box, gdi.GetStockObject(gdi.DC_BRUSH))
+}
+
+up fn Painter.rounded(p: *Painter, b: model.Rect, radius: i32, color: u32) {
+    let dc = p.surface.dc
+    let box = native_rect(b, p.scale)
+    let brush = gdi.SelectObject(dc, gdi.GetStockObject(gdi.DC_BRUSH))
+    let pen = gdi.SelectObject(dc, gdi.GetStockObject(gdi.NULL_PEN))
+    gdi.SetDCBrushColor(dc, colorref(color))
+    let d = model.px(radius * 2, p.scale)
+    gdi.RoundRect(dc, box.left, box.top, box.right, box.bottom, d, d)
+    gdi.SelectObject(dc, pen)
+    gdi.SelectObject(dc, brush)
+}
+
+up fn Painter.line(self: *Painter, x: i32, y: i32, end_x: i32, end_y: i32, color: u32) {
+    let dc = self.surface.dc
+    let pen = gdi.CreatePen(gdi.PS_SOLID, model.px(1, self.scale), colorref(color))
+    if pen == null { return }
+    let old = gdi.SelectObject(dc, pen)
+    gdi.MoveToEx(dc, model.px(x, self.scale), model.px(y, self.scale), null)
+    gdi.LineTo(dc, model.px(end_x, self.scale), model.px(end_y, self.scale))
+    gdi.SelectObject(dc, old)
+    gdi.DeleteObject(pen)
+}
+
+fn typeface(p: *Painter, style: Font) -> *fonts.Face {
+    match style {
+        Font.Title => return &p.title
+        Font.Small => return &p.small
+        Font.Code => return &p.code
+        Font.Strong => return &p.strong
+        _ => return &p.body
+    }
+}
+
+// Fall back to DrawText if a native analysis cannot be created.
+fn native_label(p: *Painter, box: *fnd.RECT, s: str, face: *fonts.Face, flags: gdi.DRAW_TEXT_FORMAT) {
+    if s.len == 0 || s.len >= 2147483647 { return }
+    var local: [128]u16 = [0; 128]
+    var buf = &local[0]
+    if s.len >= 128 {
+        buf = mem.heap_alloc(((s.len + 1) * 2) as u64) as *u16
+    }
+    let n = sys.utf8_to_wide(s, buf, s.len + 1)
+    let old = gdi.SelectObject(p.surface.dc, face.handle)
+    if old != null {
+        gdi.DrawTextW(p.surface.dc, buf, n as i32, box, flags)
+        gdi.SelectObject(p.surface.dc, old)
+    }
+    if s.len >= 128 { mem.heap_free(buf as ?*u8) }
+}
+
+up fn Painter.label(self: *Painter, b: model.Rect, s: str, style: Font, color: u32, centered: bool) {
+    if b.w <= 0 || b.h <= 0 || s.len == 0 { return }
+    var box = native_rect(b, self.scale)
+    let face = typeface(self, style)
+    var layout = paragraph.Layout.new(self.alloc)
+    defer layout.free()
+    let format = ty.Format { width: box.right - box.left, height: box.bottom - box.top,
+        wrap: false, max_lines: 1, overflow: ty.Overflow.Ellipsis, vertical: ty.Vertical.Middle,
+        align: if centered { ty.Align.Center } else { ty.Align.Start } }
+    if layout.format(self.surface.dc, face, s, format) && layout.draw(box.left, box.top, color, box, 0, 0) { return }
+    var flags = gdi.DT_SINGLELINE | gdi.DT_VCENTER | gdi.DT_END_ELLIPSIS | gdi.DT_NOPREFIX
+    if centered { flags = flags | gdi.DT_CENTER }
+    gdi.SetTextColor(self.surface.dc, colorref(color))
+    native_label(self, &box, s, face, flags)
+}
+
+up fn Painter.text_width(self: *Painter, s: str, style: Font) -> i32 {
+    if self.scale <= 0.0 { return 0 }
+    let face = typeface(self, style)
+    var line = fonts.Line.new(self.alloc)
+    defer line.free()
+    var pixels: i32 = 0
+    if line.shape(self.surface.dc, face, s, fonts.Direction.LeftToRight) { pixels = line.width } else {
+        var box = fnd.RECT {}
+        native_label(self, &box, s, face, gdi.DT_CALCRECT | gdi.DT_SINGLELINE | gdi.DT_NOPREFIX)
+        pixels = box.right
+    }
+    return (pixels as f64 / self.scale + 0.999) as i32
+}
+
+/// Render a choice with a miniature of the palette it selects.
+up fn Painter.theme_choice(self: *Painter, c: model.Control, state: *model.State, t: Theme, sample: Theme) {
+    let b = c.bounds
+    let hot = c.enabled && state.hovers(c.id)
+    let pressed = (hot && state.presses(c.id)) || state.holds(c.id)
+    let focused = c.enabled && state.focuses(c.id) && state.keyboard_focus
+    let edge = if c.selected { t.accent } else if hot { t.muted } else { t.line }
+    if focused { self.rounded(model.rect(b.x - 3, b.y - 3, b.w + 6, b.h + 6), 10, t.accent) }
+    self.rounded(b, 8, edge)
+    self.rounded(model.rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2), 7,
+        if pressed { t.pressed } else if c.selected { t.selected } else if hot { t.hover } else { t.sidebar })
+    let sample_box = model.rect(b.x + 8, b.y + 8, b.w - 16, b.h - 45)
+    if sample_box.w > 45 && sample_box.h >= 28 {
+        self.fill(sample_box, sample.panel)
+        let rail = sample_box.w / 4
+        let x = sample_box.x
+        let y = sample_box.y
+        self.fill(model.rect(x, y, sample_box.w, 9), sample.sidebar)
+        self.fill(model.rect(x + 4, y + 3, 4, 3), sample.accent)
+        self.fill(model.rect(x + sample_box.w / 3, y + 2, rail, 5), sample.control)
+        self.fill(model.rect(x, y + 9, rail, sample_box.h - 9), sample.sidebar)
+        self.fill(model.rect(x + 3, y + 16, rail - 6, 6), sample.selected)
+        self.fill(model.rect(x + 6, y + 18, rail / 2, 2), sample.muted)
+        self.fill(model.rect(x + 6, y + 26, rail / 3, 2), sample.line)
+        let start = x + rail + 9
+        let unit = (sample_box.w - rail - 18) / 9
+        self.fill(model.rect(start, y + 15, unit, 3), sample.accent)
+        self.fill(model.rect(start + unit + 3, y + 15, unit * 3, 3), sample.muted)
+        self.fill(model.rect(start + 4, y + 23, unit * 2, 3), sample.muted)
+        if sample_box.h >= 40 {
+            self.fill(model.rect(start, y + 31, unit * 2, 3), sample.accent)
+            self.fill(model.rect(start + unit * 2 + 3, y + 31, unit * 2, 3), sample.line)
+        }
+        if sample_box.h >= 58 {
+            self.fill(model.rect(x + 6, y + 35, rail * 2 / 3, 2), sample.line)
+            self.fill(model.rect(start + 4, y + 39, unit * 3, 3), sample.muted)
+            self.fill(model.rect(start + unit * 3 + 8, y + 39, unit, 3), sample.accent)
+            self.fill(model.rect(start, y + 50, unit, 3), sample.muted)
+        }
+    }
+    self.label(model.rect(b.x + 12, b.y + b.h - 35, b.w - 45, 30), c.label, Font.Strong,
+        if c.enabled { t.text } else { t.muted }, false)
+    let cx = b.x + b.w - 24
+    let cy = b.y + b.h - 27
+    self.rounded(model.rect(cx, cy, 14, 14), 7, edge)
+    if c.selected {
+        self.line(cx + 3, cy + 7, cx + 6, cy + 10, t.accent_text)
+        self.line(cx + 5, cy + 9, cx + 11, cy + 3, t.accent_text)
+    } else {
+        self.rounded(model.rect(cx + 1, cy + 1, 12, 12), 6, t.sidebar)
+    }
+}
+
+up fn Painter.control(self: *Painter, c: model.Control, state: *model.State, theme: Theme) {
+    let b = c.bounds
+    let hot = c.enabled && state.hovers(c.id)
+    let down = c.enabled && ((hot && state.presses(c.id)) || state.holds(c.id))
+    let focus = c.enabled && state.focuses(c.id) && state.keyboard_focus
+    let ink = if c.enabled { theme.text } else { theme.muted }
+    if c.kind == model.Kind.Tab {
+        if focus || hot || down {
+            self.rounded(model.rect(b.x + 2, b.y + 8, b.w - 4, b.h - 16), 6,
+                if down { theme.pressed } else { theme.hover })
+        }
+        self.label(b, c.label, if c.selected { Font.Strong } else { Font.Body },
+            if c.selected || hot || focus { theme.text } else { theme.muted }, true)
+        if c.selected || focus {
+            self.fill(model.rect(b.x + 10, b.y + b.h - 3, b.w - 20, 2), if focus { theme.text } else { theme.accent })
+        }
+        return
+    }
+    if focus { self.rounded(model.rect(b.x - 2, b.y - 2, b.w + 4, b.h + 4), 6, theme.accent) }
+    var bg = theme.control
+    match c.kind {
+        model.Kind.Navigation => bg = theme.sidebar
+        model.Kind.Caption => bg = theme.sidebar
+        model.Kind.Switch => bg = theme.background
+        _ => {}
+    }
+    if c.selected && c.enabled && c.kind != model.Kind.Switch { bg = theme.selected }
+    if hot { bg = theme.hover }
+    if down { bg = theme.pressed }
+    self.rounded(b, 4, bg)
+    if c.kind == model.Kind.Switch {
+        let track = model.rect(b.x + b.w - 44, b.y + (b.h - 18) / 2, 34, 18)
+        self.rounded(track, 9, if c.selected && c.enabled { theme.accent } else { theme.line })
+        let offset = if c.selected { 18 as i32 } else { 2 as i32 }
+        self.rounded(model.rect(track.x + offset, track.y + 2, 14, 14), 7,
+            if c.selected { theme.accent_text } else { theme.text })
+        self.label(model.rect(b.x + 10, b.y, b.w - 60, b.h), c.label, Font.Body, ink, false)
+    } else if c.kind == model.Kind.Navigation {
+        if c.selected { self.fill(model.rect(b.x + 2, b.y + 8, 3, b.h - 16), theme.accent) }
+        self.label(model.rect(b.x + 15, b.y, b.w - 20, b.h), c.label, Font.Body, ink, false)
+    } else {
+        let text = if c.selected && c.enabled { theme.accent } else { ink }
+        self.label(b, c.label, Font.Body, text, true)
+        if c.kind == model.Kind.Choice && c.selected && c.enabled {
+            self.fill(model.rect(b.x + b.w / 2 - 6, b.y + b.h - 3, 12, 2), theme.accent)
+        }
+    }
+}

@@ -1,0 +1,221 @@
+//! Audio buffers: `BufferRef` over memory the caller owns (`ma_audio_buffer_ref`) and
+//! `AudioBuffer`, which can own its copy (`ma_audio_buffer`). Both are data sources.
+//!
+//! Ported from miniaudio 0.11.26. The paged buffer lives in `paged_buffer.str`.
+//!
+//! Notes:
+//! - A short read means the end was reached, as miniaudio's `onRead` returns `AT_END`
+//!   when it reads fewer frames than asked.
+//! - `ma_audio_buffer_alloc_and_init` (one allocation holding the struct and its data)
+//!   has no counterpart: `init_copy` allocates the data and `free` releases it.
+//! - The sample rate is zero on a `BufferRef`, as in miniaudio (it is a TODO there for
+//!   0.12). An `AudioBuffer` takes it from its config.
+
+use std.mem
+use core
+use util
+
+up type BufferRef = {
+    fmt: core.Format,
+    ch: i64,
+    rate: i64,
+    data: ?*u8,
+    size: i64,
+    cursor_pos: i64,
+}
+
+/// A buffer over `frames` frames at `data`. The memory is borrowed.
+up fn BufferRef.ref(format: core.Format, channels: i64, data: ?*u8, frames: i64) -> BufferRef {
+    return BufferRef { fmt: format, ch: channels, rate: 0, data: data, size: frames, cursor_pos: 0 }
+}
+
+/// Point at different memory and rewind (`ma_audio_buffer_ref_set_data`).
+up fn BufferRef.set_data(self: *BufferRef, data: *u8, frames: i64) {
+    self.cursor_pos = 0
+    self.size = frames
+    self.data = data
+}
+
+/// Copy up to `frames` frames to `out` (null skips) and advance. With `looping` the
+/// cursor wraps and the read can run past the end of the data
+/// (`ma_audio_buffer_ref_read_pcm_frames`).
+up fn BufferRef.read_frames(self: *BufferRef, out: ?*u8, frames: i64, looping: bool) -> i64 {
+    if frames <= 0 { return 0 }
+    var total: i64 = 0
+    loop total < frames {
+        let available = self.size - self.cursor_pos
+        var n = frames - total
+        if n > available { n = available }
+        let data = self.data
+        if out != null && data != null {
+            util.copy_frames(util.offset_frames(out, total, self.fmt, self.ch), util.offset_frames(data, self.cursor_pos, self.fmt, self.ch), n, self.fmt, self.ch)
+        }
+        total += n
+        self.cursor_pos += n
+        if self.cursor_pos == self.size {
+            if looping {
+                self.cursor_pos = 0
+            } else {
+                // The end, and not looping: done.
+                break
+            }
+        }
+        // An empty buffer would loop forever.
+        if self.size == 0 { break }
+    }
+    return total
+}
+
+up fn BufferRef.seek_to_frame(self: *BufferRef, frame: i64) -> void ! core.AudioErr {
+    if frame < 0 || frame > self.size { return err(core.AudioErr.InvalidArgs) }
+    self.cursor_pos = frame
+    return ok()
+}
+
+/// A window onto the frames not yet read; `ptr` is null for a buffer with no data.
+up type Mapped = { ptr: ?*u8, frames: i64 }
+
+/// Direct access to up to `frames` of the remaining frames (`ma_audio_buffer_ref_map`).
+/// Follow with `unmap` for the number actually used.
+up fn BufferRef.map(self: *BufferRef, frames: i64) -> Mapped {
+    var n = frames
+    let available = self.size - self.cursor_pos
+    if n > available { n = available }
+    if n < 0 { n = 0 }
+    let data = self.data
+    if data == null { return Mapped { ptr: null, frames: 0 } }
+    return Mapped { ptr: util.offset_frames(data, self.cursor_pos, self.fmt, self.ch), frames: n }
+}
+
+/// Advance past `frames` mapped frames. Succeeds by returning `AtEnd` when that lands
+/// on the end of the data, so the caller knows it can loop (`ma_audio_buffer_ref_unmap`).
+up fn BufferRef.unmap(self: *BufferRef, frames: i64) -> void ! core.AudioErr {
+    if frames < 0 || frames > self.size - self.cursor_pos { return err(core.AudioErr.InvalidArgs) }
+    self.cursor_pos += frames
+    if self.cursor_pos == self.size { return err(core.AudioErr.AtEnd) }
+    return ok()
+}
+
+up fn BufferRef.at_end(self: *BufferRef) -> bool {
+    return self.cursor_pos == self.size
+}
+
+up fn BufferRef.available_frames(self: *BufferRef) -> i64 {
+    if self.size <= self.cursor_pos { return 0 }
+    return self.size - self.cursor_pos
+}
+
+// `DataSource`.
+
+up fn BufferRef.read(self: *BufferRef, out: ?*u8, frames: i64) -> i64 ! core.AudioErr {
+    if frames <= 0 { return err(core.AudioErr.InvalidArgs) }
+    let n = self.read_frames(out, frames, false)
+    if n == 0 { return err(core.AudioErr.AtEnd) }
+    return ok(n)
+}
+
+up fn BufferRef.seek(self: *BufferRef, frame: i64) -> void ! core.AudioErr {
+    return self.seek_to_frame(frame)
+}
+
+up fn BufferRef.format(self: *BufferRef) -> core.Format { return self.fmt }
+up fn BufferRef.channels(self: *BufferRef) -> i64 { return self.ch }
+up fn BufferRef.sample_rate(self: *BufferRef) -> i64 { return self.rate }
+up fn BufferRef.cursor(self: *BufferRef) -> i64 ! core.AudioErr { return ok(self.cursor_pos) }
+up fn BufferRef.length(self: *BufferRef) -> i64 ! core.AudioErr { return ok(self.size) }
+up fn BufferRef.set_looping(self: *BufferRef, looping: bool) -> void ! core.AudioErr { return ok() }
+
+// ---------------------------------------------------------------------------------
+
+up type BufferConfig = {
+    format: core.Format,
+    channels: i64,
+    /// Zero by default, as `ma_audio_buffer_config_init` sets it.
+    sample_rate: i64 = 0,
+    frames: i64,
+    /// Null means silence (for `init_copy`).
+    data: ?*u8,
+}
+
+/// `data` null: no frames yet (a copying buffer starts silent).
+up fn BufferConfig.config(format: core.Format, channels: i64, frames: i64, data: ?*u8) -> BufferConfig {
+    return BufferConfig { format: format, channels: channels, sample_rate: 0, frames: frames, data: data }
+}
+
+/// A buffer that may own its data. `free` releases it when it does.
+up type AudioBuffer = {
+    ref: BufferRef,
+    owns_data: bool,
+    /// Where the buffer's own copy came from; null for a buffer over the caller's memory.
+    alloc: ?mem.Allocator = null,
+}
+
+fn buffer_make(alloc: ?mem.Allocator, cfg: BufferConfig, copy: bool) -> AudioBuffer ! core.AudioErr {
+    if cfg.frames <= 0 { return err(core.AudioErr.InvalidArgs) }   // 0-frame buffers are not allowed
+    if cfg.channels <= 0 { return err(core.AudioErr.InvalidArgs) }
+    var b = AudioBuffer { ref: BufferRef.ref(cfg.format, cfg.channels, null, 0), owns_data: false }
+    b.ref.rate = cfg.sample_rate
+    let owner = alloc
+    if copy && owner != null {
+        let bytes = cfg.frames * core.bytes_per_frame(cfg.format, cfg.channels)
+        let p = mem.alloc_bytes(owner, bytes)
+        let data_ = cfg.data
+        if data_ != null {
+            util.copy_frames(p, data_, cfg.frames, cfg.format, cfg.channels)
+        } else {
+            util.silence_frames(p, cfg.frames, cfg.format, cfg.channels)
+        }
+        b.ref.set_data(p, cfg.frames)
+        b.owns_data = true
+        b.alloc = owner
+    } else {
+        // A borrowed buffer reads its frames from `data`.
+        let data = cfg.data
+        if data == null { return err(core.AudioErr.InvalidArgs) }
+        b.ref.set_data(data, cfg.frames)
+    }
+    return ok(b)
+}
+
+/// A buffer over the caller's memory (`ma_audio_buffer_init`).
+up fn BufferConfig.init(cfg: BufferConfig) -> AudioBuffer ! core.AudioErr {
+    return buffer_make(null, cfg, false)
+}
+
+/// A buffer holding its own copy of the data, or silence if `cfg.data` is null
+/// (`ma_audio_buffer_init_copy`), the copy in memory from `alloc`.
+up fn BufferConfig.init_copy(cfg: BufferConfig, alloc: mem.Allocator) -> AudioBuffer ! core.AudioErr {
+    return buffer_make(alloc, cfg, true)
+}
+
+up fn AudioBuffer.free(self: *AudioBuffer) {
+    let owner = self.alloc
+    let data = self.ref.data
+    if self.owns_data && owner != null && data != null {
+        mem.free_array[u8](owner, data, self.ref.size * core.bytes_per_frame(self.ref.fmt, self.ref.ch))
+    }
+    self.ref.data = null
+    self.owns_data = false
+}
+
+up fn AudioBuffer.read_frames(self: *AudioBuffer, out: *u8, frames: i64, looping: bool) -> i64 {
+    return self.ref.read_frames(out, frames, looping)
+}
+
+up fn AudioBuffer.seek_to_frame(self: *AudioBuffer, frame: i64) -> void ! core.AudioErr {
+    return self.ref.seek_to_frame(frame)
+}
+
+up fn AudioBuffer.map(self: *AudioBuffer, frames: i64) -> Mapped { return self.ref.map(frames) }
+up fn AudioBuffer.unmap(self: *AudioBuffer, frames: i64) -> void ! core.AudioErr { return self.ref.unmap(frames) }
+up fn AudioBuffer.at_end(self: *AudioBuffer) -> bool { return self.ref.at_end() }
+up fn AudioBuffer.available_frames(self: *AudioBuffer) -> i64 { return self.ref.available_frames() }
+
+up fn AudioBuffer.read(self: *AudioBuffer, out: ?*u8, frames: i64) -> i64 ! core.AudioErr { return self.ref.read(out, frames) }
+up fn AudioBuffer.seek(self: *AudioBuffer, frame: i64) -> void ! core.AudioErr { return self.ref.seek(frame) }
+up fn AudioBuffer.format(self: *AudioBuffer) -> core.Format { return self.ref.fmt }
+up fn AudioBuffer.channels(self: *AudioBuffer) -> i64 { return self.ref.ch }
+up fn AudioBuffer.sample_rate(self: *AudioBuffer) -> i64 { return self.ref.rate }
+up fn AudioBuffer.cursor(self: *AudioBuffer) -> i64 ! core.AudioErr { return ok(self.ref.cursor_pos) }
+up fn AudioBuffer.length(self: *AudioBuffer) -> i64 ! core.AudioErr { return ok(self.ref.size) }
+up fn AudioBuffer.set_looping(self: *AudioBuffer, looping: bool) -> void ! core.AudioErr { return ok() }

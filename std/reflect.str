@@ -1,0 +1,512 @@
+//! Values of any type through descriptions built when compiling:
+//! `type_info(T)` gives `T`'s `TypeInfo`, and an `Any` is a value seen through its, walked with
+//! ordinary loops, so one procedure can print or serialise any value. Also layout helpers that
+//! write into any `std.io.Writer`.
+
+use std.io
+test use std.fmt
+test use std.buf
+test use std.str as sutil
+test use std.testing
+
+/// What kind of type a `TypeInfo` describes.
+up type Kind =
+    | Void
+    | Bool
+    | Int
+    | Uint
+    | Float
+    | Pointer
+    | Optional
+    | Slice
+    | Array
+    | Record
+    | Tuple
+    | Overlay
+    | Choice
+    | ErrorUnion
+    | Interface
+    | Function
+
+/// One field of a record, or one value carried by a choice's variant (with no name).
+/// `offset` counts from the start of the value holding it. A bit field's `offset` is its
+/// unit's, and `bit_width` is not 0.
+up type Field = {
+    name: str,
+    offset: i64,
+    info: *TypeInfo,
+    bit_offset: i64,
+    bit_width: i64,
+}
+
+/// One variant of a choice or an error union (`ok`, tag 0, and `err`, tag 1).
+up type Variant = {
+    name: str,
+    tag: i64,
+    fields: []Field,
+}
+
+/// A type, described when compiling: read-only data in the program. `elem` is a pointer's,
+/// optional's, slice's or array's element; `len` an array's length; `tag_size` the bytes of a
+/// choice's or error union's tag, at the start; `flag_at` where an optional's byte saying
+/// whether there is a value sits, or -1 for `?*T` and `?fn`, which are null for nothing.
+/// `str` is `[]u8`: a description cannot tell them apart.
+up type TypeInfo = {
+    kind: Kind,
+    name: str,
+    size: i64,
+    align: i64,
+    fields: []Field,
+    variants: []Variant,
+    elem: ?*TypeInfo,
+    len: i64,
+    tag_size: i64,
+    // Whether the tag is read as a signed number (a choice with negative values).
+    tag_signed: bool,
+    flag_at: i64,
+}
+
+/// A value of any type, seen through its description: `reflect.of(&x)`.
+up type Any = {
+    ptr: *u8,
+    info: *TypeInfo,
+}
+
+/// Write a single reflected struct field descriptor line into any `io.Writer`.
+up fn write_field_line(w: io.Writer, name: str, offset: i64, size: i64) {
+    let _ = w.write_str("  ")
+    let _ = w.write_str(name)
+    let _ = w.write_str(": @")
+    io.write_i64(w, offset)
+    let _ = w.write_str(" (")
+    io.write_i64(w, size)
+    let _ = w.write_str("B)\n")
+}
+
+/// Write a compile-time struct layout summary (`sizeof`, `alignof`, `field_count`) into any `io.Writer`.
+up fn write_type_summary[T](w: io.Writer, type_name: str) {
+    let _ = w.write_str("type ")
+    let _ = w.write_str(type_name)
+    let _ = w.write_str(" { size=")
+    io.write_i64(w, sizeof(T))
+    let _ = w.write_str("B, align=")
+    io.write_i64(w, alignof(T))
+    let _ = w.write_str("B, fields=")
+    io.write_i64(w, field_count(T))
+    let _ = w.write_str(" }\n")
+}
+
+/// Zero-overhead monomorphized write helper constrained by the `Writer` interface bound.
+up fn write_bounded[W: io.Writer](dst: *W, msg: str) -> i64 {
+    return dst.write_str(msg)
+}
+
+/// Automatically write a struct layout summary using comptime `type_name(T)` (no manual name arg).
+up fn write_struct_info[T](w: io.Writer) {
+    write_type_summary[T](w, type_name(T))
+}
+
+/// Write size and alignment info for any type (primitive, pointer, slice, struct, union, interface).
+up fn write_type_info[T](w: io.Writer) {
+    let _ = w.write_str(type_name(T))
+    let _ = w.write_str(" (size=")
+    io.write_i64(w, sizeof(T))
+    let _ = w.write_str("B, align=")
+    io.write_i64(w, alignof(T))
+    let _ = w.write_str("B)\n")
+}
+
+/// Zero-overhead monomorphized struct reflection combining `type_name(T)` and `[W: io.Writer]`.
+up fn write_struct_info_bounded[T, W: io.Writer](dst: *W) {
+    write_struct_info[T](dst)
+}
+
+/// `p`'s value as an `Any`: a view of it, good while it is.
+up fn of[T](p: *T) -> Any {
+    return Any { ptr: p as *u8, info: type_info(T) }
+}
+
+fn at(p: *u8, offset: i64) -> *u8 {
+    return (p as i64 + offset) as *u8
+}
+
+/// A record's field (or a variant's value) `f` of `a`. For a bit field this is its unit: read
+/// it with `bit_field`.
+up fn Any.field(a: Any, f: *Field) -> Any {
+    return Any { ptr: at(a.ptr, f.offset), info: f.info }
+}
+
+/// The number of elements of an array or slice, or 0.
+up fn Any.len(a: Any) -> i64 {
+    if a.info.kind == Kind.Array { return a.info.len }
+    if a.info.kind == Kind.Slice { return (at(a.ptr, 8) as *i64).* }
+    return 0
+}
+
+/// Element `i` of an array or slice, or `null` past the end or for anything else.
+up fn Any.element(a: Any, i: i64) -> ?Any {
+    let elem = a.info.elem
+    if elem == null || i < 0 || i >= a.len() { return null }
+    if a.info.kind == Kind.Array {
+        return Any { ptr: at(a.ptr, i * elem.size), info: elem }
+    }
+    if a.info.kind == Kind.Slice {
+        let data = (a.ptr as *i64).*
+        return Any { ptr: (data + i * elem.size) as *u8, info: elem }
+    }
+    return null
+}
+
+/// What a pointer points at, or an optional's value (for `?*T`, the pointer): `null` for a
+/// null pointer, an empty optional, or anything else.
+up fn Any.target(a: Any) -> ?Any {
+    let elem = a.info.elem
+    if elem == null { return null }
+    if a.info.kind == Kind.Pointer {
+        let p = (a.ptr as *i64).*
+        if p == 0 { return null }
+        return Any { ptr: p as *u8, info: elem }
+    }
+    if a.info.kind == Kind.Optional {
+        // A value is stored where the optional starts, as its element holds it: `?*T` is
+        // the pointer itself, null for nothing; any other has a flag byte after the value.
+        let present = if a.info.flag_at < 0 { (a.ptr as *i64).* != 0 } else { at(a.ptr, a.info.flag_at).* != 0 }
+        if !present { return null }
+        return Any { ptr: a.ptr, info: elem }
+    }
+    return null
+}
+
+/// The variant a choice or error union holds, or `null` for anything else.
+up fn Any.variant(a: Any) -> ?*Variant {
+    if a.info.kind != Kind.Choice && a.info.kind != Kind.ErrorUnion { return null }
+    var tag: i64 = 0
+    let signed = a.info.tag_signed
+    if a.info.tag_size == 1 {
+        tag = if signed { (a.ptr as *i8).* as i64 } else { a.ptr.* as i64 }
+    } else if a.info.tag_size == 2 {
+        tag = if signed { (a.ptr as *i16).* as i64 } else { (a.ptr as *u16).* as i64 }
+    } else if a.info.tag_size == 4 {
+        tag = if signed { (a.ptr as *i32).* as i64 } else { (a.ptr as *u32).* as i64 }
+    } else {
+        tag = (a.ptr as *i64).*
+    }
+    loop i in 0..a.info.variants.len {
+        if a.info.variants[i].tag == tag { return &a.info.variants[i] }
+    }
+    return null
+}
+
+/// An integer, `bool` or (by its code) character's value, widened to `i64`: a `u64` above the
+/// largest `i64` comes back wrapped round. `null` for anything else.
+up fn Any.int(a: Any) -> ?i64 {
+    let k = a.info.kind
+    if k == Kind.Bool { return a.ptr.* as i64 }
+    if k != Kind.Int && k != Kind.Uint { return null }
+    let signed = k == Kind.Int
+    if a.info.size == 1 { return if signed { (a.ptr as *i8).* as i64 } else { a.ptr.* as i64 } }
+    if a.info.size == 2 { return if signed { (a.ptr as *i16).* as i64 } else { (a.ptr as *u16).* as i64 } }
+    if a.info.size == 4 { return if signed { (a.ptr as *i32).* as i64 } else { (a.ptr as *u32).* as i64 } }
+    return (a.ptr as *i64).*
+}
+
+/// A floating-point value, or `null` for anything else.
+up fn Any.float(a: Any) -> ?f64 {
+    if a.info.kind != Kind.Float { return null }
+    if a.info.size == 4 { return (a.ptr as *f32).* as f64 }
+    return (a.ptr as *f64).*
+}
+
+/// A `bool`'s value, or `null` for anything else.
+up fn Any.bool(a: Any) -> ?bool {
+    if a.info.kind != Kind.Bool { return null }
+    return a.ptr.* != 0
+}
+
+/// A `str` (or `[]u8`) as text, or `null` for anything else.
+up fn Any.text(a: Any) -> ?str {
+    let elem = a.info.elem
+    if a.info.kind != Kind.Slice || elem == null || elem.kind != Kind.Uint || elem.size != 1 { return null }
+    return (a.ptr as *str).*
+}
+
+/// The value of the bit field `f` of record `a`, sign-extended for a signed field.
+up fn bit_field(a: Any, f: *Field) -> i64 {
+    let unit = a.field(f).int()
+    if unit == null { return 0 }
+    var v = ((unit as u64) >> (f.bit_offset as u64)) as i64
+    if f.bit_width < 64 {
+        let mask = ((1 as u64) << (f.bit_width as u64)) -% 1
+        v = ((v as u64) & mask) as i64
+        if f.info.kind == Kind.Int && f.bit_width > 0 && ((v >> (f.bit_width - 1)) & 1) == 1 {
+            v = (v as u64 | ~mask) as i64
+        }
+    }
+    return v
+}
+
+// Text built up before it is written.
+type Small = { bytes: [64]u8, len: i64 }
+
+fn Small.write_str(self: *Small, s: str) -> i64 {
+    loop i in 0..s.len {
+        if self.len < 64 {
+            self.bytes[self.len] = s[i]
+            self.len += 1
+        }
+    }
+    return s.len
+}
+
+// A float as Strata writes one: a whole one keeps its `.0`, so it does not read as an integer.
+fn write_float_literal(w: io.Writer, x: f64) {
+    var s = Small { bytes: [0; 64], len: 0 }
+    io.write_float(&s, x)
+    let text = (&s.bytes[0])[0..s.len]
+    let _ = w.write_str(text)
+    loop i in 0..text.len {
+        let c = text[i]
+        if c == '.' || c == 'e' || c == 'n' || c == 'i' { return }
+    }
+    let _ = w.write_str(".0")
+}
+
+fn write_quoted(w: io.Writer, s: str) {
+    let _ = w.write_str("\"")
+    var start: i64 = 0
+    loop i in 0..s.len {
+        let c = s[i]
+        let esc = if c == '"' { "\\\"" } else if c == '\\' { "\\\\" } else if c == '\n' { "\\n" } else if c == '\t' { "\\t" } else { "" }
+        if esc.len > 0 {
+            let _ = w.write_str(s[start..i])
+            let _ = w.write_str(esc)
+            start = i + 1
+        }
+    }
+    let _ = w.write_str(s[start..s.len])
+    let _ = w.write_str("\"")
+}
+
+// Pointers are followed this many levels deep, so that a value pointing back at itself ends.
+let MAX_DEPTH: i64 = 8
+
+// Writing a value and writing its fields call each other.
+snode printing {
+    fn write_fields(w: io.Writer, a: Any, fields: []Field, named: bool, depth: i64) {
+        loop i in 0..fields.len {
+            if i > 0 { let _ = w.write_str(", ") }
+            let f = &fields[i]
+            if named {
+                let _ = w.write_str(f.name)
+                let _ = w.write_str(": ")
+            }
+            if f.bit_width > 0 {
+                io.write_i64(w, bit_field(a, f))
+            } else {
+                write_at(w, a.field(f), depth)
+            }
+        }
+    }
+
+    fn write_at(w: io.Writer, a: Any, depth: i64) {
+        let k = a.info.kind
+        if k == Kind.Bool {
+            let _ = w.write_str(if a.ptr.* != 0 { "true" } else { "false" })
+            return
+        }
+        if k == Kind.Int {
+            let v = a.int()
+            if v != null { io.write_i64(w, v) }
+            return
+        }
+        if k == Kind.Uint {
+            let v = a.int()
+            if v != null { io.write_u64(w, v as u64) }
+            return
+        }
+        if k == Kind.Float {
+            let v = a.float()
+            if v != null { write_float_literal(w, v) }
+            return
+        }
+        let text = a.text()
+        if text != null {
+            write_quoted(w, text)
+            return
+        }
+        if k == Kind.Array || k == Kind.Slice {
+            let _ = w.write_str("[")
+            loop i in 0..a.len() {
+                if i > 0 { let _ = w.write_str(", ") }
+                let e = a.element(i)
+                if e != null { write_at(w, e, depth) }
+            }
+            let _ = w.write_str("]")
+            return
+        }
+        if k == Kind.Record || k == Kind.Overlay {
+            let _ = w.write_str(a.info.name)
+            if a.info.fields.len == 0 {
+                let _ = w.write_str(" {}")
+                return
+            }
+            let _ = w.write_str(" { ")
+            write_fields(w, a, a.info.fields, true, depth)
+            let _ = w.write_str(" }")
+            return
+        }
+        if k == Kind.Tuple {
+            let _ = w.write_str("(")
+            write_fields(w, a, a.info.fields, false, depth)
+            let _ = w.write_str(if a.info.fields.len == 1 { ",)" } else { ")" })
+            return
+        }
+        if k == Kind.Choice || k == Kind.ErrorUnion {
+            let v = a.variant()
+            if v == null {
+                let _ = w.write_str("?")
+                return
+            }
+            if k == Kind.Choice {
+                let _ = w.write_str(a.info.name)
+                let _ = w.write_str(".")
+            }
+            let _ = w.write_str(v.name)
+            if v.fields.len > 0 || k == Kind.ErrorUnion {
+                let _ = w.write_str("(")
+                write_fields(w, a, v.fields, false, depth)
+                let _ = w.write_str(")")
+            }
+            return
+        }
+        if k == Kind.Pointer || k == Kind.Optional {
+            let t = a.target()
+            if t == null {
+                let _ = w.write_str("null")
+                return
+            }
+            if k == Kind.Optional {
+                write_at(w, t, depth)
+                return
+            }
+            if depth <= 0 {
+                let _ = w.write_str("&...")
+                return
+            }
+            let _ = w.write_str("&")
+            write_at(w, t, depth - 1)
+            return
+        }
+        let _ = w.write_str("<")
+        let _ = w.write_str(a.info.name)
+        let _ = w.write_str(">")
+    }
+}
+
+/// Write any value, as it would be written in Strata where it can be: numbers, `true` and
+/// `false`, quoted text, `[a, b]`, `Point { x: 1, y: 2 }`, `Shape.Circle(1.5)`, `ok(3)`,
+/// `null`, and `&` before what a pointer points at, to a depth of 8.
+up fn write(w: io.Writer, a: Any) {
+    write_at(w, a, MAX_DEPTH)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test type Packet = {
+    kind: u8,
+    seq: i64,
+    crc: u32,
+}
+
+test "reflect and writer interface" {
+    // 1. Both StringBuilder and ByteBuf satisfy io.Writer with zero glue!
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    var bb = buf.ByteBuf.new(&testing.alloc, 128)
+    defer bb.free()
+
+    write_type_summary[Packet](&sb, "Packet")
+    write_field_line(&sb, field_name(Packet, 0), field_offset(Packet, 0), field_size(Packet, 0))
+    write_field_line(&sb, field_name(Packet, 1), field_offset(Packet, 1), field_size(Packet, 1))
+    write_field_line(&sb, field_name(Packet, 2), field_offset(Packet, 2), field_size(Packet, 2))
+
+    let expected = "type Packet { size=24B, align=8B, fields=3 }\n  kind: @0 (1B)\n  seq: @8 (8B)\n  crc: @16 (4B)\n"
+    assert(sutil.eq(sb.as_str(), expected))
+
+    // 2. Same generic reflection function writing into a ByteBuf via fat-pointer Writer!
+    write_type_summary[Packet](&bb, "Packet")
+    assert(sutil.eq(bb.peek_str(), "type Packet { size=24B, align=8B, fields=3 }\n"))
+
+    // 3. Monomorphized bounded generic [W: Writer] on both concrete types
+    assert(write_bounded(&sb, "!") == 1)
+    assert(write_bounded(&bb, "ok") == 2)
+
+    outln("reflect_iface_ok")
+    assert(same_text(printed(), "reflect_iface_ok\n"))
+}
+
+test var vals: [2]i64 = [-9223372036854775807, 1]
+
+test "bug105 reflection reads the smallest i64" {
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    io.write_i64(&sb, vals[0] - vals[1])
+    out("got ")
+    out(sb.as_str())
+    outln(" expected -9223372036854775808")
+    let shown = printed()
+    assert(same_text(shown, "got -9223372036854775808 expected -9223372036854775808\n"))
+}

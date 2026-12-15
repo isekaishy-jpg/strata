@@ -1,0 +1,941 @@
+use kit.text.edit
+use kit.text.font
+use kit.text.runs
+use kit.pixelbuffer.buffer
+use kit.text.fontbook
+use kit.text.blocks
+use kit.text.paragraph
+use kit.text.typography as ty
+use kit.pixelbuffer.presenter
+use kit.ui.textarea
+use kit.ui.textinput
+use kit.window.clipboard
+use kit.window.event
+use std.str as strings
+use std.fmt
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.mem
+use std.testing
+
+// The value of a `?T` the test expects to be there.
+fn some(v: ?i64) -> i64 {
+    assert(v != null)
+    return v
+}
+fn some32(v: ?i32) -> i32 {
+    assert(v != null)
+    return v
+}
+fn some_point(v: ?paragraph.Point) -> paragraph.Point {
+    assert(v != null)
+    return v
+}
+fn some_caret(v: ?paragraph.Caret) -> paragraph.Caret {
+    assert(v != null)
+    return v
+}
+// Whether two `?T`s are both null or hold the same value.
+fn same(a: ?i64, b: ?i64) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+fn same32(a: ?i32, b: ?i32) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+
+
+fn send(a: *textarea.TextArea, kind: event.EventKind, mods: event.Mods) -> textinput.Response {
+    return a.handle(event.Event { window: 1, kind: kind, mods: mods }, null)
+}
+fn key(a: *textarea.TextArea, code: event.Key, mods: event.Mods) -> textinput.Response {
+    return send(a, event.EventKind.KeyDown(code, 0, false), mods)
+}
+fn prepare(a: *textarea.TextArea, dc: ?*u8, f: *font.Face, width: i32) -> bool {
+    return a.prepare(dc, f, fnd.RECT { right: width, bottom: 60 }, 2, font.Direction.LeftToRight)
+}
+
+// Compare with a fresh shape, including metrics and caret geometry.
+fn verify_reflow(a: *textarea.TextArea, dc: *u8, f: *font.Face, width: i32) {
+    assert(prepare(a, dc, f, width))
+    let live = &a.layout
+    var cold = paragraph.Layout.new(&testing.alloc)
+    defer cold.free()
+    assert(cold.shape(dc, f, a.editor.display().text, width, 2, font.Direction.LeftToRight))
+    assert(live.count == cold.count && live.height == cold.height && live.width == cold.width && live.bytes == cold.bytes)
+    loop i in 0..cold.count {
+        let actual = &live.rows_of()[i]
+        let expected = &cold.rows_of()[i]
+        assert(actual.start == expected.start && actual.end == expected.end && actual.logical_line == expected.logical_line)
+        assert(actual.y == expected.y && actual.line.width == expected.line.width && actual.line.height == expected.line.height)
+        loop j in 0..expected.end - expected.start + 1 { assert(same32(actual.line.caret_x(j), expected.line.caret_x(j))) }
+    }
+}
+
+test "typing across the viewport threshold retains face styles, fallback and undo" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var base = font.Face.new(&testing.alloc)
+    var large = font.Face.new(&testing.alloc)
+    defer base.free()
+    defer large.free()
+    assert(base.load(dc, font.Spec { family: "Consolas", size: 15.0 }, 1.0))
+    assert(large.load(dc, font.Spec { family: "Segoe UI", size: 32.0 }, 1.0))
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    loop i in 0..1023 { doc.push_str("abcdefg\n") }
+    doc.push_str("abcdefg")
+    assert(doc.len() == 8191)
+    var area = textarea.TextArea.new(&testing.alloc)
+    defer area.free()
+    assert(area.editor.load_buffered(doc.as_str()))
+    let styles: [1]font.FaceSpan = [font.FaceSpan { start: 0, end: 3, face: &large }]
+    let fallback: [1]*font.Face = [&large]
+    let clip = fnd.RECT { right: 240, bottom: 100 }
+    assert(area.prepare_fallback(dc, &base, clip, 2, font.Direction.LeftToRight, styles[0..1], fallback[0..1]))
+    area.focus()
+    let height = area.layout.rows_of()[0].line.height
+    assert(height >= large.metrics.height && area.layout.viewport == 0)
+    area.editor.value.anchor = 5
+    area.editor.value.caret = 5
+    assert(send(&area, event.EventKind.Char(120), 0).changed)
+    assert(area.caret_rect().bottom > 0 && area.layout.viewport == 100)
+    assert(area.layout.face_count == 1 && area.layout.rows_of()[0].line.height == height && area.layout.chain_count == 1)
+    assert(key(&area, event.Z, event.MOD_CTRL).changed && area.layout.viewport == 0)
+    assert(area.layout.face_count == 1 && area.layout.rows_of()[0].line.height == height && area.layout.chain_count == 1)
+}
+
+test "local reflow retains native rows across an edit, undo, redo and IME" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.25))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    let original = "prefix\nleft\r\nchange here\nright\ntail"
+    assert(a.editor.load(original))
+    verify_reflow(&a, dc, &f, 90)
+    let head = a.layout.rows_of()[0].line.analysis
+    let tail = a.layout.rows_of()[a.layout.count - 1].line.analysis
+    assert(head != null && tail != null)
+    a.editor.value.anchor = 14
+    a.editor.value.caret = 19
+    assert(a.editor.insert("é😀 é wrap אבג many words\r\nnext"))
+    verify_reflow(&a, dc, &f, 90)
+    assert(a.layout.rows_of()[0].line.analysis == head && a.layout.rows_of()[a.layout.count - 1].line.analysis == tail)
+    assert(a.editor.undo())
+    verify_reflow(&a, dc, &f, 90)
+    assert(a.layout.rows_of()[0].line.analysis == head && a.layout.rows_of()[a.layout.count - 1].line.analysis == tail)
+    assert(a.editor.redo())
+    verify_reflow(&a, dc, &f, 90)
+    assert(a.editor.preedit("仮\n名", 3))
+    verify_reflow(&a, dc, &f, 90)
+    assert(a.editor.preedit("かな", 3))
+    verify_reflow(&a, dc, &f, 90)
+    a.editor.cancel_composition()
+    verify_reflow(&a, dc, &f, 90)
+    assert(a.editor.preedit("に", 3))
+    verify_reflow(&a, dc, &f, 90)
+    assert(a.editor.insert("日本語"))
+    verify_reflow(&a, dc, &f, 90)
+    assert(a.layout.rows_of()[0].line.analysis == head && a.layout.rows_of()[a.layout.count - 1].line.analysis == tail)
+    // Recover from skipped revisions, then rewrap the resulting text.
+    assert(a.editor.insert("a") && a.editor.insert("b"))
+    verify_reflow(&a, dc, &f, 90)
+    verify_reflow(&a, dc, &f, 40)
+}
+
+test "incremental reflow handles forming CRLF, growth, shrinkage and the trailing empty row" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load("a\rX\nb\n\n"))
+    verify_reflow(&a, dc, &f, 32)
+    assert(a.editor.replace_range(2, 3, ""))
+    verify_reflow(&a, dc, &f, 32)
+    assert(a.editor.replace_range(3, 3, "\n"))
+    verify_reflow(&a, dc, &f, 32)
+    assert(a.editor.replace_range(0, 0, "ab\ncd\nef\ngh\nij\nkl\nmn\nop\nqr\nst\nuv\n"))
+    verify_reflow(&a, dc, &f, 32)
+    assert(a.editor.undo())
+    verify_reflow(&a, dc, &f, 32)
+    let n = a.editor.value.text.len
+    assert(a.editor.replace_range(n - 1, n, "last words"))
+    verify_reflow(&a, dc, &f, 32)
+    a.editor.select_all()
+    assert(a.editor.insert(""))
+    verify_reflow(&a, dc, &f, 32)
+}
+
+test "mixed local replacements match full shaping at every step" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load("one two three\r\nfour\nfive\n\nsix and seven\n"))
+    let inserts: [8]str = ["\r", "\n", "\r\n", "é", "😀", "אבג", "long wrapped words", ""]
+    var seed: i64 = 153
+    loop i in 0..96 {
+        verify_reflow(&a, dc, &f, 42)
+        seed = (seed * 48271) % 2147483647
+        let at = a.layout.snap_forward(seed % (a.layout.bytes + 1))
+        seed = (seed * 48271) % 2147483647
+        let stop = a.layout.snap_forward(at + seed % 5)
+        let insert = inserts[(seed / 37) % 8]
+        if at != stop || insert.len > 0 { assert(a.editor.replace_range(at, stop, insert)) }
+    }
+    verify_reflow(&a, dc, &f, 42)
+    let n = a.layout.count
+    let h = a.layout.height
+    var broken: [4]u8 = [65, 10, 66, 255]
+    assert(!a.layout.reshape_edit(&f, broken[0..4], 0, 0))
+    assert(a.layout.count == n && a.layout.height == h)
+    verify_reflow(&a, dc, &f, 42)
+}
+
+test "width changes match cold shaping across word, cluster and tab thresholds" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec { size: 14.0 }, 1.25))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load("a  b cdefgh\n\nsuperlongwordאבג か な\né  😀 😀\n\tone\ttwo\r\nالعربية text\n"))
+    loop i in 1..165 { verify_reflow(&a, dc, &f, i as i32) }
+    loop i in 0..164 { verify_reflow(&a, dc, &f, (164 - i) as i32) }
+    a.editor.value.anchor = 1
+    a.editor.value.caret = 7
+    assert(a.editor.insert("wrap\nat a different position "))
+    verify_reflow(&a, dc, &f, 1)
+    verify_reflow(&a, dc, &f, 190)
+    assert(a.editor.undo())
+    verify_reflow(&a, dc, &f, 190)
+    verify_reflow(&a, dc, &f, 60)
+}
+
+test "resizing reuses the full-line analysis and preserves the selection and undo history" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load("fixed\nsome long words here\nend"))
+    assert(a.editor.replace_range(15, 15, "x"))
+    verify_reflow(&a, dc, &f, 450)
+    let fixed = a.layout.rows_of()[0].line.analysis
+    let whole = a.layout.rows_of()[1].line.analysis
+    a.editor.value.caret = 2
+    a.editor.value.anchor = 23
+    verify_reflow(&a, dc, &f, 48)
+    assert(a.layout.count > 3 && a.layout.rows_of()[0].line.analysis == fixed && a.layout.rows_of()[1].unwrapped.analysis == whole)
+    verify_reflow(&a, dc, &f, 450)
+    assert(a.layout.count == 3 && a.layout.rows_of()[1].line.analysis == whole)
+    assert(a.editor.value.caret == 2 && a.editor.value.anchor == 23)
+    assert(a.editor.undo() && strings.eq(a.editor.value.text, "fixed\nsome long words here\nend"))
+}
+
+test "multiline range edits preserve delimiters and reject partial UTF-8 and CRLF" {
+    var e = edit.Editor.new(&testing.alloc, true)
+    defer e.free()
+    assert(e.load("é\r\nx"))
+    assert(!e.undo() && !e.replace_range(1, 2, "bad") && !e.replace_range(2, 3, ""))
+    assert(e.replace_range(2, 4, "\n\n") && strings.eq(e.value.text, "é\n\nx"))
+    assert(e.undo() && strings.eq(e.value.text, "é\r\nx"))
+    var invalid: [1]u8 = [255]
+    assert(!e.load(invalid[0..1]) && e.redo())
+    assert(e.load("\n") && e.insert("\r") && e.value.caret == 2)
+    assert(e.undo() && e.value.caret == 0)
+}
+
+test "paste over a soft wrap and hard break then resize and restore the selection" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec { family: "Consolas" }, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    let original = "alpha beta gamma\r\ndelta epsilon"
+    assert(a.editor.load(original) && prepare(&a, dc, &f, 58))
+    a.focus()
+    assert(a.layout.count >= 4)
+    // Backward selection from the second logical line, beginning on the first visual row.
+    a.editor.value.anchor = 21
+    a.editor.value.caret = 2
+    let block = clipboard.encode_block("one\ntwo")
+    assert(block != null)
+    defer fnd.GlobalFree(block)
+    var text = clipboard.Text.new(&testing.alloc)
+    defer text.free()
+    assert(clipboard.decode_block(block, &text) && textinput.paste(&a.editor, &text))
+    assert(strings.eq(a.editor.value.text, "alone\r\ntwota epsilon"))
+    assert(prepare(&a, dc, &f, 450) && a.layout.count == 2)
+    assert(key(&a, event.Z, event.MOD_CTRL).changed)
+    assert(strings.eq(a.editor.value.text, original))
+    assert(a.editor.value.anchor == 21 && a.editor.value.caret == 2)
+    assert(key(&a, event.Y, event.MOD_CTRL).changed && a.layout.count == 2)
+}
+
+test "Enter, joining from either side, and deletion at soft wraps consume one editing stop" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load("é😀\r\nC") && prepare(&a, dc, &f, 200))
+    a.focus()
+    a.editor.value.caret = 8
+    a.editor.value.anchor = 8
+    assert(key(&a, event.BACKSPACE, 0).changed && strings.eq(a.editor.value.text, "é😀C"))
+    assert(key(&a, event.ENTER, 0).changed && strings.eq(a.editor.value.text, "é😀\nC"))
+    send(&a, event.EventKind.Char(13), 0)
+    assert(strings.eq(a.editor.value.text, "é😀\nC"))
+    assert(key(&a, event.Z, event.MOD_CTRL).changed && key(&a, event.Z, event.MOD_CTRL).changed)
+    a.editor.value.caret = 6
+    a.editor.value.anchor = 6
+    assert(key(&a, event.DELETE, 0).changed && strings.eq(a.editor.value.text, "é😀C"))
+    assert(a.editor.load("AéB") && prepare(&a, dc, &f, 1))
+    a.editor.value.caret = 4
+    a.editor.value.anchor = 4
+    assert(key(&a, event.BACKSPACE, 0).changed && strings.eq(a.editor.value.text, "AB"))
+}
+
+test "word shortcuts select and erase a wrapped identifier and cross CRLF separately" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    let original = "prefix\nsupercalifragilistic\r\nsuffix"
+    let word = "supercalifragilistic"
+    assert(a.editor.load(original) && prepare(&a, dc, &f, 15))
+    a.focus()
+    a.editor.value.anchor = 7
+    a.editor.value.caret = 7
+    let ctrl = event.MOD_CTRL
+    assert(key(&a, event.ARROW_RIGHT, ctrl | event.MOD_SHIFT).handled)
+    assert(strings.eq(a.editor.value.selection(), word))
+    assert(key(&a, event.ARROW_RIGHT, 0).handled && a.editor.value.caret == 7 + word.len)
+    assert(key(&a, event.BACKSPACE, ctrl).changed && strings.eq(a.editor.value.text, "prefix\n\r\nsuffix"))
+    assert(key(&a, event.Z, ctrl).changed && key(&a, event.ARROW_LEFT, ctrl).handled)
+    assert(a.editor.value.caret == 7 && key(&a, event.DELETE, ctrl).changed)
+    assert(strings.eq(a.editor.value.text, "prefix\n\r\nsuffix"))
+    assert(key(&a, event.Z, ctrl).changed && strings.eq(a.editor.value.text, original))
+    assert(key(&a, event.ARROW_RIGHT, ctrl).handled && a.editor.value.caret == 7 + word.len)
+    assert(key(&a, event.DELETE, ctrl).changed && strings.eq(a.editor.value.text, "prefix\nsupercalifragilisticsuffix"))
+}
+
+test "double-click selects the wrapped word and dragging in either direction keeps whole words" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    let original = "a\r\nsupercalifragilistic\n\nend"
+    assert(a.editor.load(original))
+    assert(a.prepare(dc, &f, fnd.RECT { right: 37, bottom: 800 }, 2, font.Direction.LeftToRight))
+    let y = a.layout.rows_of()[2].y as i64 + 1
+    let mouse = event.MouseButton.Left
+    assert(a.handle(event.Event { window: 1, mods: 0, double_click: true, kind: event.EventKind.MouseDown(mouse, 1, y) }, null).handled)
+    assert(strings.eq(a.editor.value.selection(), "supercalifragilistic"))
+    let bottom = a.layout.rows_of()[a.layout.count - 1].y as i64 + 1
+    send(&a, event.EventKind.MouseMoved(1, bottom), 0)
+    assert(strings.eq(a.editor.value.selection(), "supercalifragilistic\n\nend"))
+    send(&a, event.EventKind.MouseMoved(1, 1), 0)
+    assert(a.editor.value.caret == 0 && strings.eq(a.editor.value.selection(), "a\r\nsupercalifragilistic"))
+    send(&a, event.EventKind.MouseUp(mouse, 1, y), 0)
+    assert(!a.dragging && strings.eq(a.editor.value.selection(), "supercalifragilistic"))
+    assert(send(&a, event.EventKind.Char(120), 0).changed && strings.eq(a.editor.value.text, "a\r\nx\n\nend"))
+    assert(a.editor.undo() && strings.eq(a.editor.value.text, original))
+}
+
+test "page keys preserve the screen row, preferred column and shift anchor" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec { family: "Consolas" }, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load("abcd\nabcd\nx\n\nabcd\nabcd\nabcd\nabcd\nabcd\nabcd"))
+    assert(prepare(&a, dc, &f, 120))
+    let pitch = a.layout.rows_of()[1].y
+    var clip = fnd.RECT { right: 120, bottom: 3 * pitch - 2 }
+    assert(a.prepare(dc, &f, clip, 2, font.Direction.LeftToRight))
+    a.focus()
+    a.editor.value.anchor = 8
+    a.editor.value.caret = 8
+    let original = a.caret_rect()
+    assert(key(&a, event.PAGE_DOWN, event.MOD_SHIFT).handled)
+    assert(a.editor.value.anchor == 8 && a.editor.value.caret == a.layout.rows_of()[3].start)
+    assert(a.scroll == 2 * pitch && a.caret_rect().top == original.top)
+    assert(key(&a, event.PAGE_DOWN, event.MOD_SHIFT).handled)
+    assert(a.editor.value.anchor == 8 && a.editor.value.caret == a.layout.rows_of()[5].start + 3)
+    assert(a.caret_rect().left == original.left && a.caret_rect().top == original.top)
+    assert(key(&a, event.PAGE_UP, event.MOD_SHIFT).handled && key(&a, event.PAGE_UP, event.MOD_SHIFT).handled)
+    assert(a.editor.value.caret == 8 && a.editor.value.anchor == 8 && a.scroll == 0)
+    assert(!key(&a, event.PAGE_DOWN, event.MOD_CTRL).handled)
+    clip.bottom = 1
+    assert(a.prepare(dc, &f, clip, 2, font.Direction.LeftToRight))
+    assert(key(&a, event.PAGE_DOWN, 0).handled && a.editor.value.caret == a.layout.rows_of()[2].end)
+    loop i in 0..12 { assert(key(&a, event.PAGE_DOWN, 0).handled) }
+    assert(a.editor.value.caret == a.layout.rows_of()[9].start + 3 && a.editor.value.anchor == a.editor.value.caret)
+    loop i in 0..12 { assert(key(&a, event.PAGE_UP, 0).handled) }
+    assert(a.editor.value.caret == 3 && a.scroll == 0)
+}
+
+test "editing mixed fonts preserves outside rows, caret placement and the host's spans after undo" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var base = font.Face.new(&testing.alloc)
+    var large = font.Face.new(&testing.alloc)
+    defer base.free()
+    defer large.free()
+    assert(base.load(dc, font.Spec { size: 14.0 }, 1.0) && large.load(dc, font.Spec { size: 30.0 }, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    let original = "top\na BIG z\nbottom"
+    assert(a.editor.load(original))
+    let clip = fnd.RECT { right: 230, bottom: 160 }
+    var spans: [1]font.FaceSpan = [font.FaceSpan { start: 6, end: 9, face: &large }]
+    assert(a.prepare_faces(dc, &base, clip, 1, font.Direction.LeftToRight, spans[0..1]))
+    a.focus()
+    let head = a.layout.rows_of()[0].line.analysis
+    let tail = a.layout.rows_of()[2].line.analysis
+    a.editor.value.anchor = 7
+    a.editor.value.caret = 7
+    assert(send(&a, event.EventKind.Char(88), 0).changed)
+    spans[0].end = 10
+    assert(a.prepare_faces(dc, &base, clip, 1, font.Direction.LeftToRight, spans[0..1]))
+    assert(a.layout.rows_of()[0].line.analysis == head && a.layout.rows_of()[2].line.analysis == tail)
+    let rect = a.caret_rect()
+    assert(rect.bottom - rect.top >= large.metrics.height && some_caret(a.layout.hit_test(rect.left, rect.top)).byte == 8)
+    assert(key(&a, event.Z, event.MOD_CTRL).changed && strings.eq(a.editor.value.text, original))
+    spans[0].end = 9
+    assert(a.prepare_faces(dc, &base, clip, 1, font.Direction.LeftToRight, spans[0..1]))
+    assert(a.layout.face_count == 1 && a.layout.faces()[0].end == 9)
+    assert(a.prepare(dc, &base, clip, 1, font.Direction.LeftToRight))
+    assert(a.layout.face_count == 0 && a.caret_rect().bottom - a.caret_rect().top < large.metrics.height)
+}
+
+test "styled text keeps the focused caret visible and preserves IME highlighting" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(160, 64))
+    defer surface.free()
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(surface.dc, font.Spec { size: 20.0 }, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load("ab") && prepare(&a, surface.dc, &face, 156))
+    a.focus()
+    a.editor.value.anchor = 1
+    a.editor.value.caret = 1
+    send(&a, event.EventKind.ImePreedit("XY", 1), 0)
+    assert(a.editor.has_preview && strings.eq(a.editor.display().text, "aXYb"))
+    let spans: [1]font.PaintSpan = [font.PaintSpan { start: 0, end: 4, rgb: 0xFF0000, underline: true }]
+    let caret_color: u32 = 0x22CC77
+    assert(a.draw(caret_color))
+    gdi.GdiFlush()
+    let row = &a.layout.rows_of()[0]
+    let y = row.line.ascent + 1
+    let preview_x = (some32(row.line.caret_x(1)) + some32(row.line.caret_x(2))) / 2
+    let highlight = surface.pixels.data_of()[y as i64 * 160 + preview_x as i64]
+    loop i in 0..160 * 64 { surface.pixels.data_of()[i] = 0 }
+    assert(a.draw_spans(caret_color, spans[0..1]))
+    gdi.GdiFlush()
+    assert(surface.pixels.data_of()[y as i64 * 160 + preview_x as i64] == highlight && highlight != 0xFF0000)
+    assert(surface.pixels.data_of()[y as i64 * 160 + 1] == 0xFF0000)
+    let rect = a.caret_rect()
+    assert(surface.pixels.data_of()[y as i64 * 160 + rect.left as i64] == caret_color)
+    assert(strings.eq(a.editor.value.text, "ab"))
+}
+
+test "software editor retains paint-only snapshots and updates IME, caret and selection geometry" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Consolas", size: 22.0 }, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    var snapshot = runs.Paragraph.new(&testing.alloc)
+    defer snapshot.free()
+    var image = buffer.PixelBuffer.new(&testing.alloc)
+    defer image.free()
+    assert(image.resize(200, 95))
+    let clip = fnd.RECT { left: 8, top: 5, right: 180, bottom: 85 }
+    assert(a.editor.load("ab") && a.prepare(dc, &face, clip, 2, font.Direction.LeftToRight))
+    a.focus()
+    a.editor.value.anchor = 1
+    a.editor.value.caret = 1
+    let p = runs.Paint { rgb: 0x11AA33, selection_bg: 0x234567, ime_rgb: 0xAA66FF }
+    let none = alignof(font.PaintSpan) as *font.PaintSpan // no spans: `none[0..0]`
+    assert(a.draw_pixels(&snapshot, image.pixels, p, none[0..0]))
+    let rows = snapshot.rows
+    let pixels = image.pixels.data
+    assert(pixels != null)
+    let x = a.caret_rect().left as i64
+    assert(pixels[5 * 200 + x] == p.rgb)
+    image.pixels.clear(0)
+    a.editor.value.caret = 0
+    assert(a.draw_pixels(&snapshot, image.pixels, p, none[0..0]))
+    assert(snapshot.rows == rows && pixels[5 * 200 + 9] == p.selection_bg && pixels[5 * 200 + 7] == 0)
+    a.editor.value.caret = 1
+    assert(send(&a, event.EventKind.ImePreedit("XY", 1), 0).handled)
+    let style: [1]font.PaintSpan = [font.PaintSpan { start: 0, end: 4, rgb: 0xFF0000, underline: true }]
+    image.pixels.clear(0)
+    assert(a.draw_pixels(&snapshot, image.pixels, p, style[0..1]))
+    assert(snapshot.bytes == 4 && a.editor.has_preview)
+    let row = &a.layout.rows_of()[0].line
+    let under = (5 + row.ascent as i64 + 1) * 200
+    assert(pixels[under + 9] == 0xFF0000 && pixels[under + x + 1] == p.ime_rgb)
+    assert(pixels[under + 8 + some32(row.caret_x(3)) as i64 + 1] == 0xFF0000)
+    assert(pixels[5 * 200 + a.caret_rect().left as i64] == p.rgb)
+    assert(send(&a, event.EventKind.ImeEnded, 0).handled)
+    image.pixels.clear(0)
+    assert(a.draw_pixels(&snapshot, image.pixels, p, none[0..0]))
+    assert(snapshot.bytes == 2 && pixels[under + x + 1] != p.ime_rgb)
+    assert(send(&a, event.EventKind.ImeCommit("Z"), 0).changed)
+    assert(a.draw_pixels(&snapshot, image.pixels, p, none[0..0]) && snapshot.bytes == 3)
+}
+
+test "software editor retains neighboring glyphs through preview, cancellation, commit and undo" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Consolas", size: 18.0 }, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    var ink = runs.Paragraph.new(&testing.alloc)
+    defer ink.free()
+    var image = buffer.PixelBuffer.new(&testing.alloc)
+    defer image.free()
+    assert(image.resize(260, 150))
+    let clip = fnd.RECT { right: 260, bottom: 150 }
+    assert(a.editor.load("one\r\ntwo\r\nthree"))
+    a.editor.value.anchor = 6
+    a.editor.value.caret = 6
+    assert(a.prepare(dc, &face, clip, 2, font.Direction.LeftToRight))
+    a.focus()
+    let none = alignof(font.PaintSpan) as *font.PaintSpan // no spans: `none[0..0]`
+    let paint = runs.Paint {}
+    assert(a.draw_pixels(&ink, image.pixels, paint, none[0..0]) && ink.reused == 0)
+    let tail = (&ink.rows_of()[2].line).of()[0].glyphs
+    assert(tail != null)
+    assert(tail[0].start == 10)
+    assert(send(&a, event.EventKind.ImePreedit("é", 2), 0).handled)
+    assert(a.draw_pixels(&ink, image.pixels, paint, none[0..0]) && ink.reused == 2)
+    assert((&ink.rows_of()[2].line).of()[0].glyphs == tail && tail[0].start == 12)
+    assert(send(&a, event.EventKind.ImeEnded, 0).handled)
+    assert(a.draw_pixels(&ink, image.pixels, paint, none[0..0]) && ink.reused == 2)
+    assert((&ink.rows_of()[2].line).of()[0].glyphs == tail && tail[0].start == 10)
+    assert(send(&a, event.EventKind.ImeCommit("X"), 0).changed)
+    assert(a.draw_pixels(&ink, image.pixels, paint, none[0..0]) && ink.reused == 2)
+    assert((&ink.rows_of()[2].line).of()[0].glyphs == tail && tail[0].start == 11)
+    assert(key(&a, event.Z, event.MOD_CTRL).changed)
+    assert(a.draw_pixels(&ink, image.pixels, paint, none[0..0]) && ink.reused == 2)
+    assert((&ink.rows_of()[2].line).of()[0].glyphs == tail && tail[0].start == 10)
+}
+
+test "Backspace, Delete and undo treat an emoji sequence as one edit across a soft wrap" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Segoe UI Emoji", size: 23.0 }, 1.0))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    let text = "a👨🏿‍🚀b"
+    let end = text.len - 1
+    assert(a.editor.load_buffered(text))
+    a.editor.value.caret = end
+    a.editor.value.anchor = end
+    assert(prepare(&a, dc, &face, 1) && a.layout.count == 3)
+    a.focus()
+    assert(key(&a, event.BACKSPACE, 0).changed && strings.eq(a.editor.value.contents(), "ab"))
+    assert(key(&a, event.Z, event.MOD_CTRL).changed && strings.eq(a.editor.value.contents(), text))
+    assert(key(&a, event.ARROW_LEFT, 0).handled && a.editor.value.caret == 1)
+    assert(key(&a, event.DELETE, 0).changed && strings.eq(a.editor.value.contents(), "ab"))
+    assert(key(&a, event.Z, event.MOD_CTRL).changed && a.editor.value.caret == 1)
+    assert(key(&a, event.ARROW_RIGHT, event.MOD_SHIFT).handled && a.editor.value.caret == end)
+    assert(strings.eq(a.editor.value.selection(), "👨🏿‍🚀"))
+}
+
+test "multiline IME preview is temporary and a commit is one undo step" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec {}, 1.25))
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load("a\nb") && prepare(&a, dc, &f, 120))
+    a.focus()
+    a.editor.select_all()
+    send(&a, event.EventKind.ImePreedit("日本", 3), 0)
+    assert(strings.eq(a.editor.display().text, "日本") && strings.eq(a.editor.value.text, "a\nb"))
+    assert(a.caret_rect().bottom > 0)
+    a.blur()
+    assert(strings.eq(a.editor.value.selection(), "a\nb"))
+    a.focus()
+    assert(send(&a, event.EventKind.ImeCommit("本"), 0).changed)
+    assert(key(&a, event.Z, event.MOD_CTRL).changed && strings.eq(a.editor.value.selection(), "a\nb"))
+}
+
+test "clipboard export writes exactly one CRLF per Windows line ending" {
+    let block = clipboard.encode_block("a\rb\nc\r\n\n😀\r")
+    assert(block != null)
+    defer fnd.GlobalFree(block)
+    var text = clipboard.Text.new(&testing.alloc)
+    defer text.free()
+    assert(clipboard.decode_block(block, &text))
+    assert(strings.eq(text.value, "a\r\nb\r\nc\r\n\r\n😀\r\n"))
+}
+
+fn compare_window(a: *textarea.TextArea, full: *paragraph.Layout) -> i32 {
+    let p = &a.layout
+    assert(p.count > 0 && p.count < 100 && p.bytes == full.bytes)
+    let first = some_point(full.point(paragraph.Caret { byte: p.rows_of()[0].start })).row
+    assert(first >= 0 && first + p.count <= full.count)
+    let origin = full.rows_of()[first].y
+    loop i in 0..p.count {
+        let r = &p.rows_of()[i]
+        let expected = &full.rows_of()[first + i]
+        assert(r.start == expected.start && r.end == expected.end && r.logical_line == expected.logical_line)
+        assert(r.y + origin == expected.y && r.line.width == expected.line.width && r.line.height == expected.line.height)
+    }
+    return origin + a.scroll
+}
+
+test "large styled views scroll continuously and keep global hits, selection and resize anchors" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(320, 160))
+    defer surface.free()
+    var base = font.Face.new(&testing.alloc)
+    var big = font.Face.new(&testing.alloc)
+    defer base.free()
+    defer big.free()
+    assert(base.load(surface.dc, font.Spec { family: "Consolas", size: 14.0 }, 1.0))
+    assert(big.load(surface.dc, font.Spec { family: "Segoe UI", size: 21.0 }, 1.0))
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    loop i in 0..400 {
+        doc.push_str("hello שלום — é sample text\r\n\n")
+    }
+    let source = doc.as_str()
+    let spans: [1]font.FaceSpan = [font.FaceSpan { start: 30, end: source.len / 2, face: &big }]
+    var full = paragraph.Layout.new(&testing.alloc)
+    defer full.free()
+    var area = textarea.TextArea.new(&testing.alloc)
+    defer area.free()
+    let dir = font.Direction.LeftToRight
+    assert(full.shape_faces(surface.dc, &base, source, 146, 2, dir, spans[0..1]))
+    var clip = fnd.RECT { right: 146, bottom: 100 }
+    assert(area.editor.load(source) && area.prepare_faces(surface.dc, &base, clip, 2, dir, spans[0..1]))
+    area.focus()
+    assert(compare_window(&area, &full) == 0)
+    let wheel = event.EventKind.Wheel(0.0, -1.0)
+    loop i in 0..40 {
+        let before = compare_window(&area, &full)
+        let delta = 3 * area.layout.rows_of()[some(area.layout.row_at_y(area.scroll))].line.height
+        assert(send(&area, wheel, 0).handled)
+        assert(compare_window(&area, &full) == before + delta)
+    }
+    assert(!area.layout.contains(0) && area.draw(0xFFFFFF))
+    let top = area.layout.rows_of()[some(area.layout.row_at_y(area.scroll))].start
+    clip.right = 262
+    clip.bottom = 145
+    assert(area.prepare_faces(surface.dc, &base, clip, 2, dir, spans[0..1]))
+    assert(full.resize_width(&base, source, clip.right))
+    let y = compare_window(&area, &full)
+    assert(area.layout.rows_of()[some(area.layout.row_at_y(area.scroll))].start <= top)
+    assert(area.layout.rows_of()[some(area.layout.row_at_y(area.scroll))].end >= top)
+    let hit = some_caret(full.hit_test(22, y + 31))
+    let mouse = event.MouseButton.Left
+    assert(send(&area, event.EventKind.MouseDown(mouse, 22, 31), 0).handled)
+    assert(send(&area, event.EventKind.MouseUp(mouse, 22, 31), 0).handled)
+    assert(area.editor.value.caret == hit.byte)
+    assert(key(&area, event.A, event.MOD_CTRL).handled && area.editor.value.caret == source.len)
+    assert(compare_window(&area, &full) == full.height - clip.bottom)
+    loop i in 0..18 { assert(send(&area, event.EventKind.Wheel(0.0, 1.0), 0).handled) }
+    assert(!area.layout.contains(0) && !area.layout.contains(source.len) && area.draw(0xFFFFFF))
+    compare_window(&area, &full)
+    assert(key(&area, event.HOME, event.MOD_CTRL).handled && compare_window(&area, &full) == 0)
+    let jump = area.layout.rows_of()[0].line.height * 81
+    assert(send(&area, event.EventKind.Wheel(0.0, -27.0), 0).handled)
+    assert(compare_window(&area, &full) == jump)
+    area.full_layout = true
+    assert(area.prepare_faces(surface.dc, &base, clip, 2, dir, spans[0..1]))
+    assert(area.layout.count == full.count && area.layout.height == full.height)
+}
+
+test "paged navigation, edits and undo retain logical line numbers across checkpoints" {
+    let dc = gdi.CreateCompatibleDC(null)
+    assert(dc != null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec { family: "Consolas" }, 1.0))
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    loop i in 0..2100 { doc.push_str("hello\r\n") }
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load(doc.as_str()) && prepare(&a, dc, &f, 180))
+    a.focus()
+    let pitch = a.layout.rows_of()[1].y
+    let clip = fnd.RECT { right: 180, bottom: 4 * pitch - 2 }
+    assert(a.prepare(dc, &f, clip, 2, font.Direction.LeftToRight))
+    loop i in 0..260 {
+        assert(key(&a, event.PAGE_DOWN, event.MOD_SHIFT).handled)
+        assert(a.editor.value.caret == (i + 1) * 21 && a.editor.value.anchor == 0)
+    }
+    assert(key(&a, event.DELETE, 0).changed && prepare(&a, dc, &f, 180))
+    assert(key(&a, event.END, event.MOD_CTRL).handled)
+    assert(a.layout.rows_of()[a.layout.count - 1].logical_line == 1320)
+    assert(key(&a, event.Z, event.MOD_CTRL).changed)
+    assert(key(&a, event.END, event.MOD_CTRL).handled)
+    assert(a.layout.rows_of()[a.layout.count - 1].logical_line == 2100)
+    assert(key(&a, event.HOME, event.MOD_CTRL).handled)
+    assert(a.editor.insert(doc.as_str()) && prepare(&a, dc, &f, 180))
+    assert(key(&a, event.END, event.MOD_CTRL).handled)
+    assert(a.layout.rows_of()[a.layout.count - 1].logical_line == 4200)
+    assert(key(&a, event.BACKSPACE, 0).changed && prepare(&a, dc, &f, 180))
+    assert(a.layout.rows_of()[a.layout.count - 1].logical_line == 4199)
+    assert(key(&a, event.HOME, event.MOD_CTRL).handled)
+    assert(key(&a, event.END, event.MOD_CTRL).handled)
+    assert(a.layout.rows_of()[a.layout.count - 1].logical_line == 4199)
+}
+
+test "buffered layout shares offscreen blocks through IME, edits, resizing and distant navigation" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(320, 160))
+    defer surface.free()
+    var base = font.Face.new(&testing.alloc)
+    var large = font.Face.new(&testing.alloc)
+    defer base.free()
+    defer large.free()
+    assert(base.load(surface.dc, font.Spec { family: "Consolas" }, 1.0))
+    assert(large.load(surface.dc, font.Spec { family: "Segoe UI", size: 20.0 }, 1.0))
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    loop i in 0..1350 { doc.push_str("a longer line with café\r\n") }
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    let e = &a.editor
+    assert(e.load_buffered(doc.as_str()) && e.value.storage.source.count > 4)
+    let at = e.value.storage.source.of()[2].start
+    let saved = e.value.storage.source.of()[0].data.ptr
+    e.value.anchor = at - 2
+    e.value.caret = at + 2
+    let dir = font.Direction.LeftToRight
+    var clip = fnd.RECT { right: 144, bottom: 110 }
+    let faces: [1]font.FaceSpan = [font.FaceSpan { start: at - 9, end: at + 9, face: &large }]
+    var full = paragraph.Layout.new(&testing.alloc)
+    defer full.free()
+    assert(full.shape_faces(surface.dc, &base, doc.as_str(), clip.right, 2, dir, faces[0..1]))
+    assert(a.prepare_faces(surface.dc, &base, clip, 2, dir, faces[0..1]))
+    a.focus()
+    compare_window(&a, &full)
+    assert(a.draw(0xFFFFFF) && strings.eq(e.value.selection(), "\r\na "))
+    assert(send(&a, event.EventKind.ImePreedit("仮", 3), 0).handled)
+    assert(e.preview.storage.source.of()[0].data.ptr == saved)
+    assert(!a.go_to_line(0, false) && e.has_preview && e.value.anchor == at - 2)
+    assert(send(&a, event.EventKind.ImePreedit("仮名", 6), 0).handled)
+    assert(a.draw(0xFFFFFF) && strings.eq(e.display().read(at - 2, at + 4), "仮名"))
+    assert(strings.eq(e.value.selection(), "\r\na "))
+    assert(send(&a, event.EventKind.ImeEnded, 0).handled)
+    assert(a.prepare_faces(surface.dc, &base, clip, 2, dir, faces[0..1]))
+    compare_window(&a, &full)
+    assert(send(&a, event.EventKind.ImeCommit("仮名"), 0).changed)
+    assert(a.draw(0xFFFFFF) && e.value.caret == at + 4)
+    assert(key(&a, event.Z, event.MOD_CTRL).changed && strings.eq(e.value.selection(), "\r\na "))
+    clip.right = 260
+    assert(a.prepare_faces(surface.dc, &base, clip, 2, dir, faces[0..1]))
+    assert(full.resize_width(&base, doc.as_str(), clip.right))
+    compare_window(&a, &full)
+    assert(key(&a, event.END, event.MOD_CTRL).handled && e.value.caret == doc.len())
+    assert(compare_window(&a, &full) == full.height - clip.bottom)
+    assert(key(&a, event.HOME, event.MOD_CTRL).handled && compare_window(&a, &full) == 0)
+    assert(e.line_count() == 1351 && a.go_to_line(937, true))
+    assert(e.value.anchor == 0 && e.value.caret == 937 * (doc.len() / 1350))
+    let rect = a.caret_rect()
+    assert(rect.top >= 0 && rect.bottom <= clip.bottom && a.draw(0xFFFFFF))
+    assert(!a.go_to_line(1351, false) && e.value.anchor == 0 && e.value.caret == some(e.line_start(937)))
+    assert(a.go_to_line(1350, false) && e.value.anchor == doc.len() && e.value.caret == doc.len())
+    assert(e.value.storage.scratch_size < 100)
+    a.full_layout = true
+    assert(a.prepare_faces(surface.dc, &base, clip, 2, dir, faces[0..1]))
+    assert(a.layout.count == full.count && a.layout.height == full.height)
+    assert(e.value.storage.scratch_size < 100)
+}
+
+test "formatted text area follows alignment and scrolls to edited text with a live baseline range" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(300, 160))
+    defer surface.free()
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(surface.dc, font.Spec { family: "Consolas" }, 1.0))
+    var area = textarea.TextArea.new(&testing.alloc)
+    defer area.free()
+    assert(area.editor.load_buffered("H2O"))
+    let clip = fnd.RECT { left: 12, top: 4, right: 212, bottom: 84 }
+    let spans: [1]font.FaceSpan = [
+        font.FaceSpan { start: 1, end: 2, face: &face, baseline: font.Baseline.Subscript }]
+    var f = ty.Format { align: ty.Align.Center, vertical: ty.Vertical.Middle, line_height: 26, letter_spacing: 2 }
+    assert(area.prepare_formatted(surface.dc, &face, clip, f, spans[0..1]))
+    area.focus()
+    let shape = area.layout.rows_of()[0].line.analysis
+    let rect = area.caret_rect()
+    assert(rect.left > 65 && rect.top > 20)
+    assert(area.prepare_formatted(surface.dc, &face, clip, f, spans[0..1]))
+    assert(area.layout.rows_of()[0].line.analysis == shape)
+    let x = some_point(area.layout.point(paragraph.Caret { byte: 2 })).x + clip.left
+    assert(send(&area, event.EventKind.MouseDown(event.MouseButton.Left, x as i64, rect.top as i64), 0).handled)
+    assert(send(&area, event.EventKind.MouseUp(event.MouseButton.Left, x as i64, rect.top as i64), 0).handled)
+    assert(area.editor.value.caret == 2)
+    assert(key(&area, event.END, 0).handled)
+    assert(area.editor.insert("\none\ntwo\nthree\nfour"))
+    assert(area.draw(0xFFFFFF) && area.scroll > 0 && area.caret_rect().bottom <= clip.bottom)
+    assert(area.layout.style.align == ty.Align.Center && area.layout.faces()[0].baseline == font.Baseline.Subscript)
+    assert(key(&area, event.Z, event.MOD_CTRL).changed && area.scroll == 0)
+    f.align = ty.Align.Left
+    assert(area.prepare_formatted(surface.dc, &face, clip, f, spans[0..1]))
+    assert(area.layout.rows_of()[0].x == 0)
+    f.max_lines = 1
+    assert(!area.prepare_formatted(surface.dc, &face, clip, f, spans[0..1]))
+    assert(area.prepare(surface.dc, &face, clip, 0, font.Direction.LeftToRight) && !area.layout.formatted)
+}
+
+test "viewport fallback defers offscreen coverage and matches fully resolved styled wraps" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(340, 160))
+    defer surface.free()
+    let dc = surface.dc
+    var base = font.Face.new(&testing.alloc)
+    var other = font.Face.new(&testing.alloc)
+    defer base.free()
+    defer other.free()
+    assert(base.load_file(dc, "tests/fixtures/strata-fixture.ttf", font.Spec { family: "Strata Fixture TT" }, 1.0))
+    assert(other.load(dc, font.Spec { family: "Segoe UI", size: 29.0 }, 1.0))
+    var doc = fmt.StringBuilder.new(&testing.alloc)
+    defer doc.free()
+    loop i in 0..1800 { doc.push_str("ABA\r\n") }
+    let at = doc.len()
+    doc.push_str("ACDéÁBéCDAB\r\n")
+    loop i in 0..80 { doc.push_str("ABA\r\n") }
+    let styles: [1]font.FaceSpan = [font.FaceSpan { start: at - 1, end: at + 5, face: &base, baseline: font.Baseline.Superscript }]
+    var chain: [1]*font.Face = [&other]
+    let dir = font.Direction.LeftToRight
+    var clip = fnd.RECT { right: 65, bottom: 122 }
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load_buffered(doc.as_str()))
+    a.editor.value.caret = 0
+    a.editor.value.anchor = 0
+    assert(a.prepare_fallback(dc, &base, clip, 2, dir, styles[0..1], chain[0..1]))
+    a.focus()
+    assert(a.layout.viewport > 0 && !a.layout.contains(at) && other.coverage.data == null)
+    chain[0] = &base
+    assert(a.go_to_line(1800, false) && a.layout.contains(at) && other.coverage.data != null)
+    assert(a.layout.chain_of()[0] == &other && a.layout.face_count == 1)
+    chain[0] = &other
+    var plan = fontbook.Fallback.new(&testing.alloc)
+    defer plan.free()
+    assert(plan.resolve_source(dc, &base, a.editor.display().source(), styles[0..1], chain[0..1]))
+    var full = paragraph.Layout.new(&testing.alloc)
+    defer full.free()
+    assert(full.shape_faces(dc, &base, doc.as_str(), clip.right, 2, dir, plan.spans()))
+    compare_window(&a, &full)
+    let rows = a.layout.rows
+    assert(a.prepare_fallback(dc, &base, clip, 2, dir, styles[0..1], chain[0..1]) && a.layout.rows == rows)
+    clip.right = 119
+    assert(a.prepare_fallback(dc, &base, clip, 2, dir, styles[0..1], chain[0..1]))
+    assert(full.resize_width(&base, doc.as_str(), clip.right))
+    compare_window(&a, &full)
+    assert(a.draw(0xFFFFFF) && a.editor.value.storage.scratch_size == 0)
+    assert(a.go_to_line(23, false) && a.go_to_line(1800, false))
+    compare_window(&a, &full)
+    // A face that was never loaded has no handle.
+    var hollow = font.Face.new(&testing.alloc)
+    let invalid: [1]*font.Face = [&hollow]
+    assert(!a.prepare_fallback(dc, &base, clip, 2, dir, styles[0..1], invalid[0..1]))
+    assert(a.layout.chain_of()[0] == &other && a.draw(0xFFFFFF))
+    assert(a.prepare_faces(dc, &base, clip, 2, dir, styles[0..1]) && a.layout.chain_count == 0)
+}
+
+test "fallback follows composition, commit, undo and chain order without another prepare" {
+    var surface = presenter.GdiSurface {}
+    assert(surface.resize(420, 240))
+    defer surface.free()
+    let dc = surface.dc
+    var base = font.Face.new(&testing.alloc)
+    var small = font.Face.new(&testing.alloc)
+    var large = font.Face.new(&testing.alloc)
+    defer base.free()
+    defer small.free()
+    defer large.free()
+    assert(base.load_file(dc, "tests/fixtures/strata-fixture.ttf", font.Spec { family: "Strata Fixture TT" }, 1.0))
+    assert(small.load(dc, font.Spec { family: "Consolas", size: 15.0 }, 1.0))
+    assert(large.load(dc, font.Spec { family: "Segoe UI", size: 42.0 }, 1.0))
+    let chain: [2]*font.Face = [&large, &small]
+    let reverse: [2]*font.Face = [&small, &large]
+    let none = alignof(font.FaceSpan) as *font.FaceSpan // no spans: `none[0..0]`
+    var a = textarea.TextArea.new(&testing.alloc)
+    defer a.free()
+    assert(a.editor.load("AB\r\nAB\r\nAB"))
+    a.editor.value.caret = 5
+    a.editor.value.anchor = 5
+    let dir = font.Direction.LeftToRight
+    let clip = fnd.RECT { right: 410, bottom: 230 }
+    assert(a.prepare_fallback(dc, &base, clip, 1, dir, none[0..0], chain[0..2]))
+    a.focus()
+    let saved = a.layout.rows_of()[2].line.analysis
+    let normal = a.layout.rows_of()[1].line.width
+    assert(send(&a, event.EventKind.ImePreedit("CD", 2), 0).handled && a.draw(0xFFFFFF))
+    let wide = a.layout.rows_of()[1].line.width
+    assert(wide > normal && a.layout.rows_of()[1].line.height >= large.metrics.height)
+    assert(send(&a, event.EventKind.ImeEnded, 0).handled && a.draw(0xFFFFFF) && a.layout.rows_of()[1].line.width == normal)
+    assert(send(&a, event.EventKind.ImeCommit("CD"), 0).changed && a.draw(0xFFFFFF) && a.layout.rows_of()[1].line.width == wide)
+    assert(a.layout.rows_of()[2].line.analysis == saved)
+    assert(key(&a, event.Z, event.MOD_CTRL).changed && a.draw(0xFFFFFF) && a.layout.rows_of()[1].line.width == normal)
+    assert(key(&a, event.Y, event.MOD_CTRL).changed && a.draw(0xFFFFFF) && a.layout.rows_of()[1].line.width == wide)
+    assert(a.prepare_fallback(dc, &base, clip, 1, dir, none[0..0], reverse[0..2]))
+    assert(a.layout.rows_of()[1].line.width < wide && a.layout.rows_of()[1].line.width > normal)
+    assert(a.editor.load("CD") && a.draw(0xFFFFFF))
+    var expected = font.Line.new(&testing.alloc)
+    defer expected.free()
+    assert(expected.shape(dc, &small, "CD", dir) && a.layout.width == expected.width)
+}

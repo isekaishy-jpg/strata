@@ -1,0 +1,204 @@
+//! Where things are, and how a path is shown to a person.
+//!
+//! This is the only module that knows where the standard library and the shipped kits live.
+//! Library code comes from the toolchain's folder and nowhere else: the current directory and
+//! the folders above a source file are never searched, so what a program is built from does not
+//! depend on where the command was run.
+
+use std::env;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Environment variable naming the toolchain's folder: the one holding `std` and `kit`.
+/// When set it is used as given, with no search.
+pub const HOME_VAR: &str = "STRATA_HOME";
+
+/// Environment variable naming the folder installed kits are kept in. Without it they are kept
+/// in the user's own application data folder.
+pub const STORE_VAR: &str = "STRATA_KITSTORE";
+
+/// The folder installed kits are kept in: `STRATA_KITSTORE` if set, otherwise
+/// `%LOCALAPPDATA%\Strata\kitstore`. It need not exist yet.
+pub fn kit_store() -> Option<PathBuf> {
+    let set = |var: &str| env::var_os(var).filter(|value| !value.is_empty()).map(PathBuf::from);
+    set(STORE_VAR).or_else(|| set("LOCALAPPDATA").map(|data| data.join("Strata").join("kitstore")))
+}
+
+/// The folders library code is loaded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Libraries {
+    /// `std.name` is `<std>/name.str`.
+    pub std: PathBuf,
+    /// The shipped kits: `kit.name.module` is `<kit>/name/module.str`.
+    pub kit: PathBuf,
+    /// Kits that do not ship with the toolchain: members of a workspace and installed kits.
+    /// Each is a name and the folder its modules are in, so `kit.name.module` is
+    /// `<folder>/module.str`. A name here is never also a shipped kit's.
+    pub kits: Vec<(String, PathBuf)>,
+}
+
+impl Libraries {
+    /// The libraries of the toolchain this compiler belongs to.
+    pub fn find() -> Option<Self> {
+        toolchain_root().map(|root| Self::in_root(&root))
+    }
+
+    pub fn in_root(root: &Path) -> Self {
+        Self {
+            std: root.join("std"),
+            kit: root.join("kit"),
+            kits: Vec::new(),
+        }
+    }
+
+    /// The libraries for a standard library folder named outright. Shipped kits sit beside it.
+    pub fn beside(std_dir: &Path) -> Self {
+        let kit = match std_dir.parent() {
+            Some(parent) => parent.join("kit"),
+            None => PathBuf::from("kit"),
+        };
+        Self {
+            std: std_dir.to_path_buf(),
+            kit,
+            kits: Vec::new(),
+        }
+    }
+}
+
+/// How far above the compiler program's own folder the toolchain's folder may be. Three covers
+/// a program in `bin`, in `target/release`, and a test program in `target/release/deps`. The
+/// search stops there so that a `std` folder near the top of a drive is never taken for it.
+const LEVELS_ABOVE_PROGRAM: usize = 3;
+
+/// The toolchain's folder: `STRATA_HOME` if set, otherwise the nearest folder holding a `std`
+/// folder, looking in the compiler program's folder and a few above it.
+pub fn toolchain_root() -> Option<PathBuf> {
+    if let Some(home) = env::var_os(HOME_VAR)
+        && !home.is_empty() {
+            return Some(PathBuf::from(home));
+        }
+    root_above(&env::current_exe().ok()?)
+}
+
+fn root_above(program: &Path) -> Option<PathBuf> {
+    program
+        .ancestors()
+        .skip(1)
+        .take(LEVELS_ABOVE_PROGRAM + 1)
+        .find(|dir| dir.join("std").is_dir())
+        .map(Path::to_path_buf)
+}
+
+/// The form of a path used to tell whether two names mean the same file. Not for showing to
+/// a person: on Windows it carries a `\\?\` prefix.
+pub fn identity(path: &Path) -> io::Result<PathBuf> {
+    path.canonicalize()
+}
+
+/// A path as a person should see it: relative to the current directory when it lies inside,
+/// otherwise in full, and never with the `\\?\` prefix.
+pub fn display(path: &Path) -> String {
+    match env::current_dir() {
+        Ok(cwd) => display_from(path, &cwd),
+        Err(_) => plain(path).display().to_string(),
+    }
+}
+
+/// [`display`] with the current directory given.
+pub fn display_from(path: &Path, cwd: &Path) -> String {
+    let path = plain(path);
+    let cwd = plain(&cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()));
+    match path.strip_prefix(&cwd) {
+        Ok(rest) if rest.as_os_str().is_empty() => ".".to_string(),
+        Ok(rest) => rest.display().to_string(),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// A path without the Windows `\\?\` prefix: `\\?\C:\a` is `C:\a`, and `\\?\UNC\host\share` is
+/// `\\host\share`. Any other path is returned unchanged.
+pub fn plain(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(rest);
+        }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_removes_only_the_long_path_prefix() {
+        assert_eq!(plain(Path::new(r"\\?\C:\work\a.str")), PathBuf::from(r"C:\work\a.str"));
+        assert_eq!(plain(Path::new(r"\\?\UNC\host\share\a.str")), PathBuf::from(r"\\host\share\a.str"));
+        assert_eq!(plain(Path::new(r"C:\work\a.str")), PathBuf::from(r"C:\work\a.str"));
+        assert_eq!(plain(Path::new(r"src\a.str")), PathBuf::from(r"src\a.str"));
+        assert_eq!(plain(Path::new(r"\\?\Volume{1234}\a.str")), PathBuf::from(r"\\?\Volume{1234}\a.str"));
+    }
+
+    #[test]
+    fn display_is_relative_inside_the_current_directory_and_full_outside() {
+        let cwd = Path::new(r"C:\no_such_folder_for_strata_tests\work");
+        assert_eq!(display_from(Path::new(r"\\?\C:\no_such_folder_for_strata_tests\work\src\a.str"), cwd), r"src\a.str");
+        assert_eq!(display_from(Path::new(r"C:\no_such_folder_for_strata_tests\work"), cwd), ".");
+        assert_eq!(
+            display_from(Path::new(r"\\?\C:\no_such_folder_for_strata_tests\other\a.str"), cwd),
+            r"C:\no_such_folder_for_strata_tests\other\a.str"
+        );
+        // A folder whose name merely starts the same way is not inside.
+        assert_eq!(
+            display_from(Path::new(r"C:\no_such_folder_for_strata_tests\workshop\a.str"), cwd),
+            r"C:\no_such_folder_for_strata_tests\workshop\a.str"
+        );
+        // A path given relative is shown as given.
+        assert_eq!(display_from(Path::new(r"src\a.str"), cwd), r"src\a.str");
+    }
+
+    #[test]
+    fn display_matches_a_real_directory_whatever_form_it_is_given_in() {
+        let dir = env::temp_dir().join(format!("strata_locate_display_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let file = dir.join("src").join("a.str");
+        std::fs::write(&file, "").unwrap();
+        let canonical = identity(&file).unwrap();
+        assert_eq!(display_from(&canonical, &dir), r"src\a.str");
+        assert_eq!(display_from(&canonical, &identity(&dir).unwrap()), r"src\a.str");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_toolchain_folder_is_the_nearest_one_above_the_program_holding_std() {
+        let base = env::temp_dir().join(format!("strata_locate_root_{}", std::process::id()));
+        let program = base.join("outer").join("inner").join("bin").join("strata.exe");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        assert_eq!(root_above(&program).filter(|r| r.starts_with(&base)), None);
+        std::fs::create_dir_all(base.join("outer").join("std")).unwrap();
+        assert_eq!(root_above(&program), Some(base.join("outer")));
+        std::fs::create_dir_all(base.join("outer").join("inner").join("std")).unwrap();
+        assert_eq!(root_above(&program), Some(base.join("outer").join("inner")));
+
+        // The search is short: a `std` folder far above the program is not the toolchain's.
+        let deep = base.join("far").join("a").join("b").join("c").join("d").join("strata.exe");
+        std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(base.join("far").join("std")).unwrap();
+        assert_eq!(root_above(&deep), None);
+        assert_eq!(root_above(&base.join("far").join("a").join("b").join("c").join("strata.exe")), Some(base.join("far")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shipped_kits_sit_beside_the_standard_library() {
+        let libs = Libraries::beside(Path::new(r"C:\strata\std"));
+        assert_eq!(libs.kit, PathBuf::from(r"C:\strata\kit"));
+        assert_eq!(Libraries::beside(Path::new("std")).kit, PathBuf::from("kit"));
+        assert_eq!(Libraries::in_root(Path::new(r"C:\strata")), libs);
+    }
+}

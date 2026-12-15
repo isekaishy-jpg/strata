@@ -1,0 +1,154 @@
+//! Stage 1 Minimal Complete Screen Runtime Example.
+//!
+//! Uses only public imports: loads an authored XML/CSS screen with a panel, icon, heading,
+//! wrapped objective, progress bar, and clickable button with caption. Renders Frame 1 via
+//! real software replay of the DrawList, clicks the button through `Session.dispatch`, drains
+//! the typed action, updates the view model, and renders Frame 2 (saving both PNGs).
+use kit.text.atlas
+use kit.text.label
+use kit.ui.draw
+use kit.ui.input
+use kit.ui.layout as lo
+use kit.ui.replay
+use kit.ui.runtime
+use kit.ui.template
+use kit.vector.cache
+use kit.vector.fixtures
+use kit.vector.path
+use kit.vector.raster
+use std.fmt
+use std.fs
+use std.mem
+use std.str as strings
+
+fn resolve_img(ctx: ?*u8, name: str) -> ?template.ImageRef {
+    let _ = ctx
+    if strings.eq(name, "bolt") {
+        return template.ImageRef {
+            spec: draw.ImageSpec { id: 1 as draw.ImageId, width: 64, height: 64 },
+            src: draw.tex_rect(2, 2, 24, 24),
+        }
+    }
+    return null
+}
+
+fn validate_act(ctx: ?*u8, name: str) -> bool {
+    let _ = ctx
+    return strings.eq(name, "advance_objective")
+}
+
+fn drain_atlas(pages: *atlas.Atlas) {
+    loop i in 0..pages.count as i64 {
+        var u = atlas.Upload {}
+        if pages.pending(i as i32, &u) { _ = pages.ack(u) }
+    }
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    _ = fs.mkdir_all("examples/out/game_ui_3")
+
+    // 1. Build real vector icon sprite sheet (image ID 1)
+    var rast = raster.Rasterizer.new(alloc)
+    defer rast.free()
+    var ic = cache.IconCache.new(alloc, 262144)
+    defer ic.free()
+    var sheet_opt = cache.SpriteSheet.new(alloc, 64, 64, 2)
+    if sheet_opt == null { return 1 }
+    var sheet = sheet_opt
+    defer sheet.free()
+    var vp = path.Path.new(alloc)
+    defer vp.free()
+    let def = fixtures.build_fixture(0, &vp)
+    let key = cache.IconKey { geom_id: 0, geom_rev: 1, style_hash: 1, width_px: 24, height_px: 24, scale_q: 100 }
+    let entry = ic.get_or_rasterize(&rast, key, &vp, fixtures.VIEWBOX, def.fill, def.rule, def.stroke, def.stroke_style)
+    if entry == null || sheet.pack_mask(&entry.mask) == null { return 1 }
+
+    var img_tbl = replay.ImageTable.new(alloc)
+    defer img_tbl.free()
+    img_tbl.bind(1 as draw.ImageId, &sheet.surface)
+
+    // 2. Host-owned text context, glyph atlas & DrawList
+    var lctx = label.Context.new(alloc)
+    defer lctx.free()
+    assert(lctx.init())
+    var pages = atlas.Atlas.new(alloc)
+    defer pages.free()
+    assert(pages.init(512, 512, 2))
+    var mirror = replay.AtlasMirror.new(alloc)
+    defer mirror.free()
+    var dl = draw.DrawList.new(alloc)
+    defer dl.free()
+
+    // 3. Authored screen (panel, icon, heading, wrapped objective, progress bar, button with caption)
+    let xml_src = "<Panel id=\"root\" class=\"card\"><Row class=\"hdr\"><Icon id=\"ico\" source=\"bolt\"/><Label id=\"heading\" class=\"eyebrow\" text=\"RELAY 07\"/></Row><Label id=\"obj\" class=\"body\" text=\"{mission.title}\"/><Panel class=\"track\"><Progress id=\"prog\" class=\"fill\" value=\"{mission.progress}\"/></Panel><Button id=\"btn\" class=\"cta\" action=\"advance_objective\" text=\"Advance Stage\"/></Panel>"
+    let css_src = ".card { display: flex; flex-direction: column; width: 340px; padding: 16px; gap: 10px; background: #161e2a; } .hdr { display: flex; flex-direction: row; gap: 8px; align-items: center; } .eyebrow { color: #ffc258; font-size: 13px; font-weight: 700; } .body { color: #e6edf3; font-size: 15px; } .track { width: 300px; height: 10px; background: #2b384c; } .fill { width: 300px; height: 10px; color: #56d4ff; } .cta { width: 160px; height: 32px; padding: 6px; background: #284b63; color: #ffffff; font-size: 14px; font-weight: 700; } .cta:hover { background: #3a6b8c; }"
+
+    var data = template.DataStore.new(alloc)
+    defer data.free()
+    data.set_str("mission.title", "Restore auxiliary cooling pump in Bay 04")
+    data.set_num("mission.progress", 0.25)
+
+    let hr = template.HostResolver { resolve_image: resolve_img, validate_action: validate_act }
+    var sess = runtime.Session.new(alloc, 1)
+    defer sess.free()
+    sess.load(xml_src, css_src, hr, &data) catch { return 2 }
+    sess.set_viewport(480, 260, 1.25, lo.edges_all(12.0))
+
+    // Frame 1: layout, paint, replay to Surface -> PNG
+    assert(sess.prepare_layout(&lctx))
+    assert(pages.begin_frame())
+    assert(dl.begin(480, 260, 1.25))
+    sess.paint(&lctx, &pages, &dl)
+    _ = mirror.sync(&pages, true)
+
+    var s1 = raster.Surface.new(alloc)
+    defer s1.free()
+    assert(s1.resize(480, 260, 480 * 4))
+    s1.clear(raster.Rgba { r: 10, g: 14, b: 20, a: 255 })
+    replay.replay(&dl, &img_tbl, &mirror, &s1)
+    pages.end_frame()
+    assert(dl.text_quads.len > 20)
+    assert(replay.save_png(&s1, "examples/out/game_ui_3/runtime_min_frame1.png", alloc))
+
+    // Click button at its actual laid-out physical center
+    let btn_sn = sess.screen.find_by_id("btn")
+    assert(btn_sn != null)
+    let btn_ln = sess.screen.tree.node(btn_sn.layout_id)
+    assert(btn_ln != null)
+    let bx = (btn_ln.px_rect.left + btn_ln.px_rect.right) / 2
+    let by = (btn_ln.px_rect.top + btn_ln.px_rect.bottom) / 2
+
+    let r_dn = sess.dispatch(input.InputEvent { kind: input.InputKind.PointerDown, px: bx, py: by })
+    let r_up = sess.dispatch(input.InputEvent { kind: input.InputKind.PointerUp, px: bx, py: by })
+    assert(r_dn.consumed && r_up.consumed)
+
+    let acts = sess.actions()
+    assert(acts.len == 1 && strings.eq(acts[0].action, "advance_objective"))
+    fmt.println("Action received: screen={} node={} action={}", acts[0].screen_id, acts[0].node_id, acts[0].action)
+    sess.clear_actions()
+
+    // Update view model in place & render Frame 2
+    data.set_str("mission.title", "Cooling pressure stabilized - proceed to airlock")
+    data.set_num("mission.progress", 0.85)
+    sess.sync_data(&data)
+
+    assert(sess.prepare_layout(&lctx))
+    assert(pages.begin_frame())
+    assert(dl.begin(480, 260, 1.25))
+    sess.paint(&lctx, &pages, &dl)
+    _ = mirror.sync(&pages, true)
+
+    var s2 = raster.Surface.new(alloc)
+    defer s2.free()
+    assert(s2.resize(480, 260, 480 * 4))
+    s2.clear(raster.Rgba { r: 10, g: 14, b: 20, a: 255 })
+    replay.replay(&dl, &img_tbl, &mirror, &s2)
+    pages.end_frame()
+    assert(replay.save_png(&s2, "examples/out/game_ui_3/runtime_min_frame2.png", alloc))
+
+    let changed_px = replay.diff_pixels(&s1, &s2, 4)
+    assert(changed_px > 200)
+    fmt.println("Stage 1 minimal runtime OK: cmds={}, text_quads={}, diff_pixels={}", dl.commands().len, dl.text_quads.len, changed_px)
+    return 0
+}

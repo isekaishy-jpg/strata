@@ -1,0 +1,573 @@
+//! The built-in nodes of miniaudio's node graph (miniaudio.h 75697-76799): data source,
+//! splitter, biquad, low/high/band-pass, notch, peaking, low/high shelf and delay.
+//! Each is a `graph.NodeBase` plus the DSP object from `filter.str` / `effects.str`
+//! that does the work; the node's callback only passes the cached buffers to it.
+//!
+//! All nodes are `f32`. A node struct must stay where `*_node_init` put it (the graph
+//! points at it); init takes the destination by pointer. Every node's `base` is its
+//! `graph.NodeBase`: use `&node.base` to attach it and to set volumes, states and times.
+//!
+//! The DSP here is ordinary code. The graph wiring (`NodeBase`, buses, attach/detach)
+//! is the hand-built part, in `graph.str`; see its GRAPH-REWRITE notes.
+//!
+//! The data source node reads a `source.DataSource` that must produce `f32`. To loop,
+//! range or chain what it plays, wrap the source in `source_base` first and pass the
+//! wrapper. `DataSourceNode.set_looping` forwards to the source's `set_looping` and
+//! remembers the flag for `is_looping` (the `DataSource` interface has no getter).
+
+use std.mem
+use core
+use util
+use source
+use filter
+use effects
+use graph
+
+/// The node config pieces every built-in node takes (`ma_node_config`): only the
+/// initial state is meaningful here; the vtable and channel counts belong to the node.
+fn base_config(owner: *u8, vt: graph.NodeVtable, state: graph.NodeState) -> graph.NodeConfig {
+    var nc = graph.NodeConfig.init()
+    nc.vtable = vt
+    nc.owner = owner
+    nc.initial_state = state
+    return nc
+}
+
+// GRAPH-REWRITE: declaring a node's bus shape (here "one input and one output, same
+// channel count") is hand-written per node; a language-level graph would declare it in
+// the node's type.
+/// One input bus and one output bus with the same channel count: the shape of every
+/// filter node.
+fn init_one_in_one_out(g: *graph.NodeGraph, owner: *u8, on_process: fn(*u8, ?*(?*f32), *i64, *(?*f32), *i64), flags: graph.NodeFlags, state: graph.NodeState, channels: i64, base: *graph.NodeBase) -> void ! core.AudioErr {
+    var chs: [1]i64 = [channels]
+    var nc = base_config(owner, graph.node_vtable_init(on_process, 1, 1, flags), state)
+    nc.input_channels = &chs[0]
+    nc.output_channels = &chs[0]
+    return graph.node_init(g, &nc, base)
+}
+
+// ---------------------------------------------------------------------------------
+// Data source node: 0 inputs, 1 output.
+
+up type DataSourceNodeConfig = {
+    initial_state: graph.NodeState,
+    src: source.DataSource,
+}
+
+up fn DataSourceNodeConfig.init(src: source.DataSource) -> DataSourceNodeConfig {
+    return DataSourceNodeConfig { initial_state: graph.NodeState.Started, src: src }
+}
+
+up type DataSourceNode = {
+    base: graph.NodeBase,
+    src: source.DataSource,
+    looping: bool,
+}
+
+fn data_source_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    let n = owner as *DataSourceNode
+    // Read from the data source, not from the (absent) input; a null output (a seek)
+    // moves the source on. A source that fails or has ended produces no frames.
+    let got = n.src.read(fout[0] as ?*u8, cout.*) catch |e| { 0 }
+    cout.* = got
+}
+
+/// `ma_data_source_node_init`. The source must be `f32`; the output bus has the source's
+/// channel count (`InvalidArgs` otherwise).
+up fn data_source_node_init(g: ?*graph.NodeGraph, cfg: DataSourceNodeConfig, node: ?*DataSourceNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    if cfg.src.format() != core.Format.F32 { return err(core.AudioErr.InvalidArgs) }
+    let channels = cfg.src.channels()
+    if channels <= 0 { return err(core.AudioErr.InvalidArgs) }
+    var chs: [1]i64 = [channels]
+    var nc = base_config(node as *u8, graph.node_vtable_init(data_source_node_process, 0, 1, 0), cfg.initial_state)
+    nc.output_channels = &chs[0]
+    try graph.node_init(g, &nc, &node.base)
+    node.src = cfg.src
+    node.looping = false
+    return ok()
+}
+
+up fn DataSourceNode.uninit(self: *DataSourceNode) -> void ! core.AudioErr {
+    return self.base.uninit()
+}
+
+up fn DataSourceNode.set_looping(self: *DataSourceNode, looping: bool) -> void ! core.AudioErr {
+    try self.src.set_looping(looping)
+    self.looping = looping
+    return ok()
+}
+
+up fn DataSourceNode.is_looping(self: *DataSourceNode) -> bool {
+    return self.looping
+}
+
+// ---------------------------------------------------------------------------------
+// Splitter node: 1 input, N outputs, each with the same channel count. Used to feed one
+// stream to several places.
+
+up type SplitterNodeConfig = {
+    initial_state: graph.NodeState,
+    channels: i64,
+    output_bus_count: i64,
+}
+
+/// Two outputs by default, as miniaudio.
+up fn SplitterNodeConfig.init(channels: i64) -> SplitterNodeConfig {
+    return SplitterNodeConfig { initial_state: graph.NodeState.Started, channels: channels, output_bus_count: 2 }
+}
+
+up type SplitterNode = { base: graph.NodeBase }
+
+fn splitter_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *SplitterNode
+    // The input and output frame counts are the same and everything is processed. All
+    // buses have the same channel count (checked in init).
+    let channels = n.base.get_input_channels(0)
+    loop o in 0..n.base.get_output_bus_count() {
+        let out = fout[o]
+        if out != null { util.copy_frames(out as *u8, in0 as *u8, cout.*, core.Format.F32, channels) }
+    }
+}
+
+up fn splitter_node_init(g: ?*graph.NodeGraph, cfg: SplitterNodeConfig, node: ?*SplitterNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    if cfg.output_bus_count < 0 || cfg.output_bus_count > graph.MAX_NODE_BUS_COUNT { return err(core.AudioErr.InvalidArgs) }
+    var in_chs: [1]i64 = [cfg.channels]
+    // The output channel array is as long as the output bus count, which is at most 254
+    // (init-time allocation only).
+    var n_out = cfg.output_bus_count
+    if n_out < 1 { n_out = 1 }
+    var outs: [254]i64 = [0; 254]
+    let out_chs = &outs[0]
+    loop o in 0..n_out { out_chs[o] = cfg.channels }
+    var nc = base_config(node as *u8, graph.node_vtable_init(splitter_node_process, 1, null, 0), cfg.initial_state)
+    nc.output_bus_count = cfg.output_bus_count
+    nc.input_channels = &in_chs[0]
+    nc.output_channels = out_chs
+    return graph.node_init(g, &nc, &node.base)
+}
+
+up fn SplitterNode.uninit(self: *SplitterNode) -> void ! core.AudioErr {
+    return self.base.uninit()
+}
+
+// ---------------------------------------------------------------------------------
+// Biquad node.
+
+up type BiquadNodeConfig = {
+    initial_state: graph.NodeState,
+    biquad: filter.BiquadConfig,
+}
+
+/// `ma_biquad_node_config_init`: the coefficients are `f32` here, as in miniaudio.
+up fn BiquadNodeConfig.init(channels: i64, b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> BiquadNodeConfig {
+    return BiquadNodeConfig {
+        initial_state: graph.NodeState.Started,
+        biquad: filter.BiquadConfig.init(core.Format.F32, channels, b0 as f64, b1 as f64, b2 as f64, a0 as f64, a1 as f64, a2 as f64),
+    }
+}
+
+up type BiquadNode = { base: graph.NodeBase, biquad: filter.Biquad }
+
+fn biquad_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *BiquadNode
+    n.biquad.process(out0 as *u8, in0 as *u8, cout.*) catch |e| { }
+}
+
+up fn biquad_node_init(g: ?*graph.NodeGraph, cfg: BiquadNodeConfig, node: ?*BiquadNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    if cfg.biquad.format != core.Format.F32 { return err(core.AudioErr.InvalidArgs) }
+    node.biquad = try filter.Biquad.init(g.alloc, cfg.biquad)
+    init_one_in_one_out(g, node as *u8, biquad_node_process, 0, cfg.initial_state, cfg.biquad.channels, &node.base) catch |e| {
+        node.biquad.free()
+        return err(e)
+    }
+    return ok()
+}
+
+up fn BiquadNode.reinit(self: *BiquadNode, cfg: filter.BiquadConfig) -> void ! core.AudioErr {
+    return self.biquad.reinit(cfg)
+}
+
+up fn BiquadNode.uninit(self: *BiquadNode) -> void ! core.AudioErr {
+    try self.base.uninit()
+    self.biquad.free()
+    return ok()
+}
+
+// ---------------------------------------------------------------------------------
+// Low pass, high pass and band pass filter nodes (cascaded biquads of the given order).
+
+up type LpfNodeConfig = { initial_state: graph.NodeState, lpf: filter.LpfConfig }
+
+up fn LpfNodeConfig.init(channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64) -> LpfNodeConfig {
+    return LpfNodeConfig {
+        initial_state: graph.NodeState.Started,
+        lpf: filter.LpfConfig.init(core.Format.F32, channels, sample_rate, cutoff_frequency, order),
+    }
+}
+
+up type LpfNode = { base: graph.NodeBase, lpf: filter.Lpf }
+
+fn lpf_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *LpfNode
+    n.lpf.process(out0 as *u8, in0 as *u8, cout.*) catch |e| { }
+}
+
+up fn lpf_node_init(g: ?*graph.NodeGraph, cfg: LpfNodeConfig, node: ?*LpfNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    if cfg.lpf.format != core.Format.F32 { return err(core.AudioErr.InvalidArgs) }
+    node.lpf = try filter.Lpf.init(g.alloc, cfg.lpf)
+    init_one_in_one_out(g, node as *u8, lpf_node_process, 0, cfg.initial_state, cfg.lpf.channels, &node.base) catch |e| {
+        node.lpf.free()
+        return err(e)
+    }
+    return ok()
+}
+
+up fn LpfNode.reinit(self: *LpfNode, cfg: filter.LpfConfig) -> void ! core.AudioErr {
+    return self.lpf.reinit(cfg)
+}
+
+up fn LpfNode.uninit(self: *LpfNode) -> void ! core.AudioErr {
+    try self.base.uninit()
+    self.lpf.free()
+    return ok()
+}
+
+up type HpfNodeConfig = { initial_state: graph.NodeState, hpf: filter.HpfConfig }
+
+up fn HpfNodeConfig.init(channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64) -> HpfNodeConfig {
+    return HpfNodeConfig {
+        initial_state: graph.NodeState.Started,
+        hpf: filter.HpfConfig.init(core.Format.F32, channels, sample_rate, cutoff_frequency, order),
+    }
+}
+
+up type HpfNode = { base: graph.NodeBase, hpf: filter.Hpf }
+
+fn hpf_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *HpfNode
+    n.hpf.process(out0 as *u8, in0 as *u8, cout.*) catch |e| { }
+}
+
+up fn hpf_node_init(g: ?*graph.NodeGraph, cfg: HpfNodeConfig, node: ?*HpfNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    if cfg.hpf.format != core.Format.F32 { return err(core.AudioErr.InvalidArgs) }
+    node.hpf = try filter.Hpf.init(g.alloc, cfg.hpf)
+    init_one_in_one_out(g, node as *u8, hpf_node_process, 0, cfg.initial_state, cfg.hpf.channels, &node.base) catch |e| {
+        node.hpf.free()
+        return err(e)
+    }
+    return ok()
+}
+
+up fn HpfNode.reinit(self: *HpfNode, cfg: filter.HpfConfig) -> void ! core.AudioErr {
+    return self.hpf.reinit(cfg)
+}
+
+up fn HpfNode.uninit(self: *HpfNode) -> void ! core.AudioErr {
+    try self.base.uninit()
+    self.hpf.free()
+    return ok()
+}
+
+up type BpfNodeConfig = { initial_state: graph.NodeState, bpf: filter.BpfConfig }
+
+up fn BpfNodeConfig.init(channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64) -> BpfNodeConfig {
+    return BpfNodeConfig {
+        initial_state: graph.NodeState.Started,
+        bpf: filter.BpfConfig.init(core.Format.F32, channels, sample_rate, cutoff_frequency, order),
+    }
+}
+
+up type BpfNode = { base: graph.NodeBase, bpf: filter.Bpf }
+
+fn bpf_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *BpfNode
+    n.bpf.process(out0 as *u8, in0 as *u8, cout.*) catch |e| { }
+}
+
+up fn bpf_node_init(g: ?*graph.NodeGraph, cfg: BpfNodeConfig, node: ?*BpfNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    if cfg.bpf.format != core.Format.F32 { return err(core.AudioErr.InvalidArgs) }
+    node.bpf = try filter.Bpf.init(g.alloc, cfg.bpf)
+    init_one_in_one_out(g, node as *u8, bpf_node_process, 0, cfg.initial_state, cfg.bpf.channels, &node.base) catch |e| {
+        node.bpf.free()
+        return err(e)
+    }
+    return ok()
+}
+
+up fn BpfNode.reinit(self: *BpfNode, cfg: filter.BpfConfig) -> void ! core.AudioErr {
+    return self.bpf.reinit(cfg)
+}
+
+up fn BpfNode.uninit(self: *BpfNode) -> void ! core.AudioErr {
+    try self.base.uninit()
+    self.bpf.free()
+    return ok()
+}
+
+// ---------------------------------------------------------------------------------
+// Notch, peaking and shelving filter nodes (one biquad each).
+
+up type NotchNodeConfig = { initial_state: graph.NodeState, notch: filter.Notch2Config }
+
+up fn NotchNodeConfig.init(channels: i64, sample_rate: i64, q: f64, frequency: f64) -> NotchNodeConfig {
+    return NotchNodeConfig {
+        initial_state: graph.NodeState.Started,
+        notch: filter.Notch2Config.init(core.Format.F32, channels, sample_rate, q, frequency),
+    }
+}
+
+up type NotchNode = { base: graph.NodeBase, notch: filter.Notch2 }
+
+fn notch_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *NotchNode
+    n.notch.process(out0 as *u8, in0 as *u8, cout.*) catch |e| { }
+}
+
+up fn notch_node_init(g: ?*graph.NodeGraph, cfg: NotchNodeConfig, node: ?*NotchNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    if cfg.notch.format != core.Format.F32 { return err(core.AudioErr.InvalidArgs) }
+    node.notch = try filter.Notch2.init(g.alloc, cfg.notch)
+    init_one_in_one_out(g, node as *u8, notch_node_process, 0, cfg.initial_state, cfg.notch.channels, &node.base) catch |e| {
+        node.notch.free()
+        return err(e)
+    }
+    return ok()
+}
+
+up fn NotchNode.reinit(self: *NotchNode, cfg: filter.Notch2Config) -> void ! core.AudioErr {
+    return self.notch.reinit(cfg)
+}
+
+up fn NotchNode.uninit(self: *NotchNode) -> void ! core.AudioErr {
+    try self.base.uninit()
+    self.notch.free()
+    return ok()
+}
+
+up type PeakNodeConfig = { initial_state: graph.NodeState, peak: filter.Peak2Config }
+
+up fn PeakNodeConfig.init(channels: i64, sample_rate: i64, gain_db: f64, q: f64, frequency: f64) -> PeakNodeConfig {
+    return PeakNodeConfig {
+        initial_state: graph.NodeState.Started,
+        peak: filter.Peak2Config.init(core.Format.F32, channels, sample_rate, gain_db, q, frequency),
+    }
+}
+
+up type PeakNode = { base: graph.NodeBase, peak: filter.Peak2 }
+
+fn peak_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *PeakNode
+    n.peak.process(out0 as *u8, in0 as *u8, cout.*) catch |e| { }
+}
+
+up fn peak_node_init(g: ?*graph.NodeGraph, cfg: PeakNodeConfig, node: ?*PeakNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    if cfg.peak.format != core.Format.F32 { return err(core.AudioErr.InvalidArgs) }
+    node.peak = try filter.Peak2.init(g.alloc, cfg.peak)
+    init_one_in_one_out(g, node as *u8, peak_node_process, 0, cfg.initial_state, cfg.peak.channels, &node.base) catch |e| {
+        node.peak.free()
+        return err(e)
+    }
+    return ok()
+}
+
+up fn PeakNode.reinit(self: *PeakNode, cfg: filter.Peak2Config) -> void ! core.AudioErr {
+    return self.peak.reinit(cfg)
+}
+
+up fn PeakNode.uninit(self: *PeakNode) -> void ! core.AudioErr {
+    try self.base.uninit()
+    self.peak.free()
+    return ok()
+}
+
+up type LoshelfNodeConfig = { initial_state: graph.NodeState, loshelf: filter.Loshelf2Config }
+
+up fn LoshelfNodeConfig.init(channels: i64, sample_rate: i64, gain_db: f64, q: f64, frequency: f64) -> LoshelfNodeConfig {
+    return LoshelfNodeConfig {
+        initial_state: graph.NodeState.Started,
+        loshelf: filter.Loshelf2Config.init(core.Format.F32, channels, sample_rate, gain_db, q, frequency),
+    }
+}
+
+up type LoshelfNode = { base: graph.NodeBase, loshelf: filter.Loshelf2 }
+
+fn loshelf_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *LoshelfNode
+    n.loshelf.process(out0 as *u8, in0 as *u8, cout.*) catch |e| { }
+}
+
+up fn loshelf_node_init(g: ?*graph.NodeGraph, cfg: LoshelfNodeConfig, node: ?*LoshelfNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    if cfg.loshelf.format != core.Format.F32 { return err(core.AudioErr.InvalidArgs) }
+    node.loshelf = try filter.Loshelf2.init(g.alloc, cfg.loshelf)
+    init_one_in_one_out(g, node as *u8, loshelf_node_process, 0, cfg.initial_state, cfg.loshelf.channels, &node.base) catch |e| {
+        node.loshelf.free()
+        return err(e)
+    }
+    return ok()
+}
+
+up fn LoshelfNode.reinit(self: *LoshelfNode, cfg: filter.Loshelf2Config) -> void ! core.AudioErr {
+    return self.loshelf.reinit(cfg)
+}
+
+up fn LoshelfNode.uninit(self: *LoshelfNode) -> void ! core.AudioErr {
+    try self.base.uninit()
+    self.loshelf.free()
+    return ok()
+}
+
+up type HishelfNodeConfig = { initial_state: graph.NodeState, hishelf: filter.Hishelf2Config }
+
+up fn HishelfNodeConfig.init(channels: i64, sample_rate: i64, gain_db: f64, q: f64, frequency: f64) -> HishelfNodeConfig {
+    return HishelfNodeConfig {
+        initial_state: graph.NodeState.Started,
+        hishelf: filter.Hishelf2Config.init(core.Format.F32, channels, sample_rate, gain_db, q, frequency),
+    }
+}
+
+up type HishelfNode = { base: graph.NodeBase, hishelf: filter.Hishelf2 }
+
+fn hishelf_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *HishelfNode
+    n.hishelf.process(out0 as *u8, in0 as *u8, cout.*) catch |e| { }
+}
+
+up fn hishelf_node_init(g: ?*graph.NodeGraph, cfg: HishelfNodeConfig, node: ?*HishelfNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    if cfg.hishelf.format != core.Format.F32 { return err(core.AudioErr.InvalidArgs) }
+    node.hishelf = try filter.Hishelf2.init(g.alloc, cfg.hishelf)
+    init_one_in_one_out(g, node as *u8, hishelf_node_process, 0, cfg.initial_state, cfg.hishelf.channels, &node.base) catch |e| {
+        node.hishelf.free()
+        return err(e)
+    }
+    return ok()
+}
+
+up fn HishelfNode.reinit(self: *HishelfNode, cfg: filter.Hishelf2Config) -> void ! core.AudioErr {
+    return self.hishelf.reinit(cfg)
+}
+
+up fn HishelfNode.uninit(self: *HishelfNode) -> void ! core.AudioErr {
+    try self.base.uninit()
+    self.hishelf.free()
+    return ok()
+}
+
+// ---------------------------------------------------------------------------------
+// Delay node. It runs with continuous processing so the echo tail is produced after the
+// input has stopped.
+
+up type DelayNodeConfig = { initial_state: graph.NodeState, delay: effects.DelayConfig }
+
+up fn DelayNodeConfig.init(channels: i64, sample_rate: i64, delay_in_frames: i64, decay: f32) -> DelayNodeConfig {
+    return DelayNodeConfig {
+        initial_state: graph.NodeState.Started,
+        delay: effects.DelayConfig.init(channels, sample_rate, delay_in_frames, decay),
+    }
+}
+
+up type DelayNode = { base: graph.NodeBase, delay: effects.Delay }
+
+fn delay_node_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    // Read only to move it on (a seek): nothing to write.
+    let out0 = fout[0]
+    if out0 == null { return }
+    // A node with an input bus is always given its input.
+    if fin == null { return }
+    let in0 = fin[0]
+    if in0 == null { return }
+    let n = owner as *DelayNode
+    n.delay.process(out0 as *u8, in0 as *u8, cout.*) catch |e| { }
+}
+
+up fn delay_node_init(g: ?*graph.NodeGraph, cfg: DelayNodeConfig, node: ?*DelayNode) -> void ! core.AudioErr {
+    if node == null || g == null { return err(core.AudioErr.InvalidArgs) }
+    node.delay = try effects.Delay.init(g.alloc, cfg.delay)
+    init_one_in_one_out(g, node as *u8, delay_node_process, graph.NODE_FLAG_CONTINUOUS_PROCESSING, cfg.initial_state, cfg.delay.channels, &node.base) catch |e| {
+        node.delay.free()
+        return err(e)
+    }
+    return ok()
+}
+
+up fn DelayNode.uninit(self: *DelayNode) -> void ! core.AudioErr {
+    // The base node goes first: nothing may be reading the delay line afterwards.
+    try self.base.uninit()
+    self.delay.free()
+    return ok()
+}
+
+up fn DelayNode.set_wet(self: *DelayNode, value: f32) { self.delay.set_wet(value) }
+up fn DelayNode.get_wet(self: *DelayNode) -> f32 { return self.delay.get_wet() }
+up fn DelayNode.set_dry(self: *DelayNode, value: f32) { self.delay.set_dry(value) }
+up fn DelayNode.get_dry(self: *DelayNode) -> f32 { return self.delay.get_dry() }
+up fn DelayNode.set_decay(self: *DelayNode, value: f32) { self.delay.set_decay(value) }
+up fn DelayNode.get_decay(self: *DelayNode) -> f32 { return self.delay.get_decay() }

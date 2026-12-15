@@ -1,0 +1,2228 @@
+//! A job runtime with three execution classes (High, Mid, Low), each with its own workers and
+//! ready queue, urgency bands inside each class, owned tasks with bounded admission, and
+//! explicit handles. See `DESIGN.md` for the full contract.
+//!
+//! ```
+//! var rt = runtime.Runtime.create(&mem.heap, runtime.Config {}) catch { ... }
+//! defer rt.destroy()
+//! let t = rt.try_spawn(runtime.Class.Mid, runtime.Desc { run: work, ctx: (&data) as *u8 }) catch |why| { ... }
+//! _ = rt.wait(t)
+//! let out = rt.take(t) catch { ... }
+//! _ = rt.release(t)
+//! ```
+use kit.jobs.pool as jp
+use std.atomic
+use std.mem
+use std.sync
+use std.sys
+use std.time
+
+extern "kernel32.dll" fn SetThreadPriority(thread: ?*u8, priority: i32) -> i32
+
+// ---------------------------------------------------------------------------
+// Public vocabulary
+// ---------------------------------------------------------------------------
+
+/// Which worker set runs a task. A capacity choice, independent of urgency and OS priority.
+up type Class: u8 =
+    | High = 0
+    | Mid = 1
+    | Low = 2
+
+/// Order among ready tasks of one class: weighted 8/4/1 rounds (see `DESIGN.md`).
+up type Urgency: u8 =
+    | Urgent = 0
+    | Normal = 1
+    | Background = 2
+
+/// Who may run a task's body: only its class's workers, or also a caller using
+/// `submit_or_run` under pressure.
+up type Eligibility: u8 =
+    | WorkerOnly = 0
+    | CallerSafe = 1
+
+/// Why admission refused a task. The caller still owns everything it passed in.
+up type Reject: u8 =
+    | Full = 0             // this class's records (or edges, owner slots) are in use right now
+    | TooLarge = 1         // exceeds a fixed ceiling: retrying cannot succeed
+    | Closed = 2           // the runtime stopped admitting work
+    | UnsupportedLane = 3  // no worker can run this class in this configuration
+    | InvalidDependency = 4
+    | BudgetExceeded = 5   // declared retained bytes would pass the configured budget
+    | InvalidGroup = 6     // the group is stale, sealed or cancelled
+
+up type StartError: u8 =
+    | InvalidConfig = 0
+    | StartupFailed = 1
+
+/// A task's terminal outcome, or `Pending` before publication.
+up type Status: u8 =
+    | Pending = 0
+    | Succeeded = 1
+    | Failed = 2        // the body returned an error code (see `Outcome.code`)
+    | Cancelled = 3     // cancelled before its body ran, or its body reported `CANCELLED`
+    | PrereqFailed = 4  // an all-success prerequisite did not succeed; the body never ran
+
+/// Problems with a handle.
+up type HandleError: u8 =
+    | Stale = 0       // released, reused slot, or another runtime's handle
+    | NotReady = 1    // not published yet
+    | Taken = 2       // the result was already taken
+    | WrongThread = 3 // the operation is not allowed on this thread
+
+/// What `cancel` found.
+up type CancelResult: u8 =
+    | Stale = 0
+    | Suppressed = 1  // the body will never run; cleanup runs once
+    | Requested = 2   // the body is running; it may poll `Exec.cancelled`
+    | TooLate = 3     // already published; the outcome stands
+
+/// A body's return value meaning "I noticed cancellation and stopped". Any other nonzero value
+/// is an application error code.
+up let CANCELLED: i64 = -7378697629483820647
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+up type ClassConfig = {
+    workers: i64 = -1,     // -1: decided by the budget split
+    max_tasks: i64 = 1024, // task records reserved for this class
+    os_priority: i32 = 0,  // -1 below normal, 0 normal, 1 above normal
+}
+
+/// Test-only fault injection. Inert at its defaults.
+up type TestHooks = {
+    fail_worker_spawn_at: i64 = -1, // pretend the Nth worker thread could not start
+}
+
+up type Config = {
+    budget: i64 = -1,                // total workers for an automatic split (-1: logical CPUs - 1)
+    high: ClassConfig = ClassConfig {},
+    mid: ClassConfig = ClassConfig {},
+    low: ClassConfig = ClassConfig {},
+    alias_low_to_mid: bool = false,  // with Low disabled, route Low submissions to Mid workers
+    shared_single_worker: bool = false, // budget 1: one worker serves all classes (no isolation)
+    max_edges: i64 = 8192,
+    max_groups: i64 = 1024,
+    max_owner_backlog: i64 = 1024,
+    max_retained_bytes: i64 = 268435456,
+    weights: [3]i64 = [8, 4, 1],    // claims per round for Urgent, Normal, Background
+    trace_capacity: i64 = 0,        // trace ring entries; 0 disables tracing
+    spin_us: i64 = 50,              // an idle worker (and `wait`) polls this long before sleeping; 0: sleep at once
+    hooks: TestHooks = TestHooks {},
+}
+
+/// What the runtime actually started with.
+up type Effective = {
+    budget: i64 = 0,
+    workers: [3]i64 = [0; 3],      // per class (High, Mid, Low)
+    route: [3]i64 = [-1; 3],       // queue serving each class; -1 when the class is disabled
+    shared: bool = false,
+    priority_requested: [3]i32 = [0; 3],
+    priority_applied: [3]bool = [true; 3],
+    max_tasks: [3]i64 = [0; 3],
+}
+
+let MAX_WORKERS: i64 = 64
+
+/// Worker counts for `budget` workers: one per class, then Mid, High, Mid, ...
+up fn split_budget(budget: i64) -> [3]i64 {
+    var w = [0 as i64; 3]
+    if budget <= 0 { return w }
+    if budget == 1 { w[0] = 1; return w }
+    if budget == 2 { w[0] = 1; w[1] = 1; return w }
+    w = [1 as i64, 1, 1]
+    var extra = budget - 3
+    var k: i64 = 0
+    loop extra > 0 {
+        let c = if k % 3 == 1 { 0 as i64 } else { 1 as i64 } // Mid, High, Mid, Mid, High, Mid...
+        w[c] += 1
+        extra -= 1
+        k += 1
+    }
+    return w
+}
+
+fn resolve(cfg: Config) -> Effective ! StartError {
+    var e = Effective {}
+    let explicit = cfg.high.workers >= 0 || cfg.mid.workers >= 0 || cfg.low.workers >= 0
+    if explicit {
+        e.workers = [if cfg.high.workers > 0 { cfg.high.workers } else { 0 as i64 },
+                     if cfg.mid.workers > 0 { cfg.mid.workers } else { 0 as i64 },
+                     if cfg.low.workers > 0 { cfg.low.workers } else { 0 as i64 }]
+        e.budget = e.workers[0] + e.workers[1] + e.workers[2]
+        if cfg.budget >= 0 && e.budget > cfg.budget { return err(StartError.InvalidConfig) }
+    } else {
+        var b = cfg.budget
+        if b < 0 { b = sys.cpu_count() - 1 }
+        if b < 0 { b = 0 }
+        if b > MAX_WORKERS { b = MAX_WORKERS }
+        e.budget = b
+        e.workers = split_budget(b)
+    }
+    if e.budget > MAX_WORKERS { return err(StartError.InvalidConfig) }
+    loop c in 0..3 { e.route[c] = if e.workers[c] > 0 { c } else { -1 as i64 } }
+    if cfg.shared_single_worker && e.budget == 1 {
+        e.route = [0 as i64, 0, 0]
+        e.shared = true
+    }
+    if cfg.alias_low_to_mid && e.route[2] < 0 && e.route[1] >= 0 { e.route[2] = e.route[1] }
+    let cc = [cfg.high, cfg.mid, cfg.low]
+    loop c in 0..3 {
+        if cc[c].max_tasks < 1 { return err(StartError.InvalidConfig) }
+        if cc[c].os_priority < -1 || cc[c].os_priority > 1 { return err(StartError.InvalidConfig) }
+        e.max_tasks[c] = cc[c].max_tasks
+        e.priority_requested[c] = cc[c].os_priority
+    }
+    loop b in 0..3 { if cfg.weights[b] < 1 { return err(StartError.InvalidConfig) } }
+    if cfg.spin_us < 0 || cfg.spin_us > 100000 { return err(StartError.InvalidConfig) }
+    if cfg.max_edges < 0 || cfg.max_groups < 0 || cfg.max_owner_backlog < 0 || cfg.max_retained_bytes < 0 {
+        return err(StartError.InvalidConfig)
+    }
+    return ok(e)
+}
+
+// ---------------------------------------------------------------------------
+// Records and queues
+// ---------------------------------------------------------------------------
+
+let ST_FREE: u8 = 0
+let ST_WAITING: u8 = 1   // admitted, prerequisites pending
+let ST_READY: u8 = 2     // in its queue
+let ST_RUNNING: u8 = 3   // claimed by a thread
+let ST_PUBLISHED: u8 = 4 // outcome visible; delivery or settlement still to come
+let ST_SETTLED: u8 = 5
+
+/// Where a body writes its result. Owned by the running thread until publication.
+up type Out = {
+    value: u64 = 0,
+    payload: ?*u8 = null,
+    payload_bytes: i64 = 0,
+    payload_drop: ?fn(*u8, i64) = null,
+}
+
+/// Per-class figures since creation (all under the scheduler lock, so mutually consistent).
+up type ClassMetrics = {
+    submitted: i64 = 0,
+    admitted: i64 = 0,
+    rejected: [7]i64 = [0; 7],      // by Reject
+    completed: i64 = 0,             // published
+    succeeded: i64 = 0,
+    failed: i64 = 0,
+    cancelled: i64 = 0,
+    prereq_failed: i64 = 0,
+    claimed_by_band: [3]i64 = [0; 3],
+    reprioritized: i64 = 0,
+    queue_wait_ns_total: i64 = 0,   // ready -> claimed
+    queue_wait_ns_max: i64 = 0,
+    blocked_ns_total: i64 = 0,      // admitted -> ready, for tasks with prerequisites (dependency-blocked time)
+    blocked_ns_max: i64 = 0,
+    start_delay_ns_total: i64 = 0,  // admitted -> claimed (submit-to-start)
+    start_delay_ns_max: i64 = 0,
+    run_ns_total: i64 = 0,          // claimed -> published
+    run_ns_max: i64 = 0,
+    peak_ready: i64 = 0,            // deepest the ready queue of this class's lane got
+    peak_records: i64 = 0,          // most records of this class in use at once
+}
+
+up type LockMetrics = {
+    acquired: i64 = 0,              // scheduler-lock acquisitions through the runtime's API paths
+    contended: i64 = 0,             // ...that found the lock taken
+    wait_ns_total: i64 = 0,         // time spent waiting for it
+    wait_ns_max: i64 = 0,
+}
+
+up type TraceKind: u8 =
+    | Admit = 0
+    | Ready = 1
+    | Claim = 2
+    | Publish = 3
+    | Settle = 4
+    | Reject = 5      // `band` holds the Reject reason; index -1
+    | Cancel = 6
+    | Deliver = 7
+    | Stale = 8
+    | Reprioritize = 9
+    | Depend = 10     // a dependency was registered: `index` waits on `dep` (a task, or a group if `dep_group`)
+
+up type TraceEvent = {
+    t_ns: i64 = 0,
+    kind: TraceKind = TraceKind.Admit,
+    class: u8 = 0,
+    band: u8 = 0,
+    index: i32 = -1,
+    gen: u32 = 0,
+    thread: u32 = 0,
+    dep: i32 = -1,
+    dep_gen: u32 = 0,
+    dep_group: bool = false,
+}
+
+type Rec = {
+    gen: u32 = 1,
+    state: u8 = 0,
+    class: u8 = 0,
+    queue: u8 = 0,
+    urgency: u8 = 1,
+    elig: u8 = 0,
+    suppressed: bool = false, // body must not run (cancelled or prerequisite failed)
+    has_handle: bool = false,
+    taken: bool = false,
+    next: i32 = -1,           // ready-band link or free-list link
+    prev: i32 = -1,           // ready-band back link (O(1) unlink)
+    run: ?fn(*u8, *Exec) -> i64 = null,
+    cleanup: ?fn(*u8) = null,
+    ctx: ?*u8 = null,
+    status: Status = Status.Pending,
+    code: i64 = 0,
+    out: Out = Out {},
+    declared_bytes: i64 = 0,
+    cancel: u32 = 0,          // atomic flag a running body polls
+    refs: i64 = 0,            // successor edges still reading this record
+    t_admit: i64 = 0,
+    t_start: i64 = 0,
+    t_ready: i64 = 0,
+    pending: i64 = 0,         // prerequisites not yet complete
+    failed_inputs: i64 = 0,   // prerequisites that completed without success
+    policy: u8 = 0,           // Policy as u8
+    out_head: i32 = -1,       // edges to successors (until this record publishes)
+    in_head: i32 = -1,        // edges from prerequisites (until this record is freed)
+    in_tail: i32 = -1,
+    in_count: i64 = 0,
+    group: i32 = -1,          // group this task belongs to
+    deliver: ?fn(*u8, *Delivery) = null, // owner callback, run by `pump`
+    deliver_ctx: ?*u8 = null,
+    owner_cleanup: bool = false, // the capture cleanup runs on the owner thread
+    rev_cell: ?*u64 = null,   // owner-owned revision; a mismatch at pump time makes the result stale
+    revision: u64 = 0,
+}
+
+/// A dependency edge. On the producer's out-list until it publishes, and on the successor's
+/// in-list until the successor is freed (so all-settled successors can read every input).
+type Edge = {
+    from_task: i32 = -1,
+    from_group: i32 = -1,
+    to: i32 = -1,
+    next_out: i32 = -1,
+    next_in: i32 = -1,
+}
+
+let G_FREE: u8 = 0
+let G_OPEN: u8 = 1
+let G_SEALED: u8 = 2
+let G_SETTLED: u8 = 3
+
+type Grp = {
+    gen: u32 = 1,
+    state: u8 = 0,
+    has_handle: bool = false,
+    cancel: u32 = 0,          // atomic: members not yet started are suppressed, running ones see it
+    total: i64 = 0,
+    pending: i64 = 0,         // members not yet published
+    succeeded: i64 = 0,
+    failed: i64 = 0,
+    cancelled: i64 = 0,
+    prereq_failed: i64 = 0,
+    out_head: i32 = -1,       // edges to successors (until the group settles)
+    refs: i64 = 0,            // successor edges still reading this group
+    next: i32 = -1,           // free list
+}
+
+type DropItem = { p: ?*u8 = null, n: i64 = 0, f: ?fn(*u8, i64) = null }
+
+type Queue = {
+    cv: sync.Cond = sync.Cond {},
+    head: [3]i32 = [-1; 3],
+    tail: [3]i32 = [-1; 3],
+    count: [3]i64 = [0; 3],
+    credit: [3]i64 = [0; 3],
+    workers: i64 = 0,
+    active: i64 = 0,
+    claimed_by_band: [3]i64 = [0; 3],
+    ready_hint: i64 = 0,      // atomic mirror of the queue length, for spinning workers
+    spinners: i64 = 0,        // atomic: idle workers currently polling (at most one polls)
+}
+
+/// A handle to an owned task: plain data, valid only with the runtime that issued it.
+up type Task = {
+    rt_id: u64 = 0,
+    index: i32 = -1,
+    gen: u32 = 0,
+}
+
+/// What `take` hands over: the outcome, and ownership of any payload.
+up type Outcome = {
+    status: Status = Status.Pending,
+    code: i64 = 0,
+    value: u64 = 0,
+    payload: ?*u8 = null,
+    payload_bytes: i64 = 0,
+    payload_drop: ?fn(*u8, i64) = null,
+}
+
+/// A handle to a group: plain data, valid only with the runtime that issued it.
+up type Group = {
+    rt_id: u64 = 0,
+    index: i32 = -1,
+    gen: u32 = 0,
+}
+
+/// A prerequisite: a task, or a sealed group's completion.
+up type Dep =
+    | OnTask(Task)
+    | OnGroup(Group)
+
+/// When a dependent task's body runs.
+up type Policy: u8 =
+    | AllSuccess = 0 // only if every prerequisite succeeded; otherwise PrereqFailed (cleanup only)
+    | AllSettled = 1 // once every prerequisite completed, whatever its outcome
+
+up type GroupState: u8 =
+    | Open = 0
+    | Sealed = 1
+    | Settled = 2
+
+up type GroupCounts = {
+    state: GroupState = GroupState.Open,
+    total: i64 = 0,
+    pending: i64 = 0,
+    succeeded: i64 = 0,
+    failed: i64 = 0,
+    cancelled: i64 = 0,
+    prereq_failed: i64 = 0,
+}
+
+/// What a dependent body may read about one prerequisite (never its payload: a completion
+/// dependency grants no ownership).
+up type InputView = {
+    is_group: bool = false,
+    status: Status = Status.Pending,   // a group: Succeeded only if every member succeeded
+    code: i64 = 0,
+    value: u64 = 0,
+    group_total: i64 = 0,
+    group_failed: i64 = 0,             // members that did not succeed
+}
+
+/// What an owner callback sees: the published outcome. `Delivery.take` moves the payload out
+/// (once; a later `Runtime.take` then gives `Taken`).
+up type Delivery = {
+    task: Task,
+    status: Status,
+    code: i64,
+    value: u64,
+    rt: *Runtime,
+}
+
+/// A task description. The runtime owns `ctx` from acceptance until `cleanup` (if any) has run;
+/// on rejection nothing has been called and the caller still owns it.
+up type Desc = {
+    run: fn(*u8, *Exec) -> i64,
+    ctx: ?*u8 = null,
+    cleanup: ?fn(*u8) = null,      // destroys the capture once, after the body or on suppression
+    urgency: Urgency = Urgency.Normal,
+    elig: Eligibility = Eligibility.WorkerOnly,
+    result_bytes: i64 = 0,         // declared payload size charged against max_retained_bytes
+    group: Group = Group {},       // an open group to join (index -1: none)
+    // Owner delivery. Any of these makes the task owner-bound: it reserves one owner slot at
+    // admission and settles only after `pump` has served it on the owner thread.
+    deliver: ?fn(*u8, *Delivery) = null, // called on the owner thread with `deliver_ctx`
+    deliver_ctx: ?*u8 = null,            // owner-owned, never cleaned by the runtime
+    owner_cleanup: bool = false,         // run `cleanup` on the owner (also when suppressed)
+    rev_cell: ?*u64 = null,              // owner-owned; read only by `pump`
+    revision: u64 = 0,                   // the result is stale if `rev_cell.*` differs at pump time
+}
+
+/// What a running body may use: cancellation polling and its output slot.
+up type Exec = {
+    out: *Out,
+    cancel: *u32,
+    task: Task,
+    on_worker: bool,
+    group_cancel: ?*u32 = null,
+    rt: ?*Runtime = null,
+    rec: i32 = -1,
+}
+
+up fn Exec.cancelled(x: *Exec) -> bool {
+    if atomic.load[u32](x.cancel, atomic.Order.Acquire) != 0 { return true }
+    let g = x.group_cancel
+    return g != null && atomic.load[u32](g, atomic.Order.Acquire) != 0
+}
+
+up fn Exec.set_value(x: *Exec, v: u64) {
+    x.out.value = v
+}
+
+/// Hands a payload to the result. Whoever takes the result owns it; if nobody does, `drop`
+/// runs once when the task is released (or the runtime is destroyed).
+up fn Exec.set_payload(x: *Exec, p: *u8, bytes: i64, drop: fn(*u8, i64)) {
+    x.out.payload = p
+    x.out.payload_bytes = bytes
+    x.out.payload_drop = drop
+}
+
+// ---------------------------------------------------------------------------
+// Runtime
+// ---------------------------------------------------------------------------
+
+up type Runtime = {
+    alloc: mem.Allocator,
+    id: u64,
+    owner_thread: u32,
+    mu: sync.Mutex = sync.Mutex {},
+    state_cv: sync.Cond = sync.Cond {},
+    queues: [3]Queue = [Queue {}; 3],
+    eff: Effective = Effective {},
+    cfg: Config,
+    recs: *Rec,
+    rec_total: i64 = 0,
+    class_base: [3]i64 = [0; 3],
+    free_head: [3]i32 = [-1; 3],
+    class_live: [3]i64 = [0; 3],
+    live: i64 = 0,                 // admitted, not yet settled
+    retained_bytes: i64 = 0,
+    peak_retained_bytes: i64 = 0,
+    closed: bool = false,
+    stopping: bool = false,
+    threads: [64]sync.Thread,
+    thread_count: i64 = 0,
+    started: i64 = 0,              // workers that reached their loop
+    // counters (Gate 6 adds the rest)
+    submitted: i64 = 0,
+    admitted: i64 = 0,
+    rejected: [7]i64 = [0; 7],
+    settled: i64 = 0,
+    inline_runs: i64 = 0,
+    cancelled: i64 = 0,
+    scope_helpers: i64 = 0,
+    scope_helpers_reclaimed: i64 = 0,
+    edges: *Edge,
+    edge_cap: i64 = 0,
+    edge_free: i32 = -1,
+    edges_used: i64 = 0,
+    groups: *Grp,
+    group_cap: i64 = 0,
+    group_free: i32 = -1,
+    groups_live: i64 = 0,
+    drops: *DropItem,              // payloads to drop once the lock is released
+    drop_len: i64 = 0,
+    free_stack: *i32,              // worklist for freeing chains without recursion
+    // owner delivery
+    owner_ring: *i32,
+    owner_cap: i64 = 0,
+    owner_head: i64 = 0,
+    owner_len: i64 = 0,            // published, waiting for `pump`
+    owner_reserved: i64 = 0,       // admitted owner-bound tasks not yet served
+    pumping: bool = false,         // owner thread is inside `pump` (or a callback from it)
+    delivered: i64 = 0,
+    stale_suppressed: i64 = 0,
+    owner_cleanups: i64 = 0,
+    producers: i64 = 0,            // attached external producers (see attach_producer)
+    joined: bool = false,
+    pub_epoch: u64 = 0,            // atomic: bumped at every publication, for spinning waiters
+    // metrics and trace
+    cm: [3]ClassMetrics = [ClassMetrics {}; 3],
+    lockm: LockMetrics = LockMetrics {},
+    trace: *TraceEvent,
+    trace_cap: i64 = 0,
+    trace_head: i64 = 0,
+    trace_len: i64 = 0,
+    trace_dropped: i64 = 0,
+}
+
+var NEXT_RUNTIME_ID: u64 = 1
+
+threadlocal var WORKER_RT: ?*Runtime = null
+threadlocal var WORKER_QUEUE: i64 = -1
+
+type Start = { rt: *Runtime, queue: i64 }
+
+fn now() -> i64 { return time.now_ns() }
+
+fn rec_at(rt: *Runtime, i: i32) -> *Rec { return &rt.recs[i as i64] }
+
+// Takes the scheduler lock, counting contention (the evidence Gate 6 asks for before any
+// finer-grained locking is considered).
+fn lk(rt: *Runtime) {
+    if rt.mu.try_lock() {
+        rt.lockm.acquired += 1
+        return
+    }
+    let t = now()
+    rt.mu.lock()
+    let w = now() - t
+    rt.lockm.acquired += 1
+    rt.lockm.contended += 1
+    rt.lockm.wait_ns_total += w
+    if w > rt.lockm.wait_ns_max { rt.lockm.wait_ns_max = w }
+}
+
+// Appends a trace event (caller holds mu); the oldest entry is overwritten when full.
+fn tr(rt: *Runtime, kind: TraceKind, class: i64, band: i64, i: i32) {
+    if rt.trace_cap == 0 { return }
+    var gen: u32 = 0
+    if i >= 0 { gen = rec_at(rt, i).gen }
+    let e = TraceEvent { t_ns: now(), kind: kind, class: class as u8, band: band as u8, index: i, gen: gen, thread: sync.thread_id() }
+    if rt.trace_len < rt.trace_cap {
+        rt.trace[(rt.trace_head + rt.trace_len) % rt.trace_cap] = e
+        rt.trace_len += 1
+    } else {
+        rt.trace[rt.trace_head] = e
+        rt.trace_head = (rt.trace_head + 1) % rt.trace_cap
+        rt.trace_dropped += 1
+    }
+}
+
+// Records that task `i` now waits on `dep`: a task, or a group when `group` (caller holds mu).
+fn tr_dep(rt: *Runtime, i: i32, dep: i32, dep_gen: u32, group: bool) {
+    if rt.trace_cap == 0 { return }
+    tr(rt, TraceKind.Depend, rec_at(rt, i).class as i64, rec_at(rt, i).urgency as i64, i)
+    let last = (rt.trace_head + rt.trace_len - 1) % rt.trace_cap
+    rt.trace[last].dep = dep
+    rt.trace[last].dep_gen = dep_gen
+    rt.trace[last].dep_group = group
+}
+
+fn edge_at(rt: *Runtime, e: i32) -> *Edge { return &rt.edges[e as i64] }
+
+fn grp_at(rt: *Runtime, g: i32) -> *Grp { return &rt.groups[g as i64] }
+
+/// Number of prerequisites of the running task, in the order they were given.
+up fn Exec.input_count(x: *Exec) -> i64 {
+    let rt = x.rt
+    if rt == null || x.rec < 0 { return 0 }
+    return rec_at(rt, x.rec).in_count
+}
+
+/// Prerequisite `k`'s outcome (immutable once this task is running).
+up fn Exec.input(x: *Exec, k: i64) -> InputView {
+    let rt = x.rt
+    if rt == null || x.rec < 0 { return InputView {} }
+    var e = rec_at(rt, x.rec).in_head
+    var j: i64 = 0
+    loop e >= 0 && j < k { e = edge_at(rt, e).next_in; j += 1 }
+    if e < 0 { return InputView {} }
+    let ed = edge_at(rt, e)
+    if ed.from_task >= 0 {
+        let p = rec_at(rt, ed.from_task)
+        return InputView { status: p.status, code: p.code, value: p.out.value }
+    }
+    let g = grp_at(rt, ed.from_group)
+    let bad = g.total - g.succeeded
+    return InputView {
+        is_group: true, status: if bad == 0 { Status.Succeeded } else { Status.PrereqFailed },
+        group_total: g.total, group_failed: bad,
+    }
+}
+
+fn on_worker(rt: *Runtime) -> bool {
+    let w = WORKER_RT
+    return w != null && (w as u64) == (rt as u64)
+}
+
+// ---- ready queue (caller holds mu) ----
+
+fn queue_len(q: *Queue) -> i64 { return q.count[0] + q.count[1] + q.count[2] }
+
+fn push_ready(rt: *Runtime, i: i32) {
+    let r = rec_at(rt, i)
+    let q = &rt.queues[r.queue as i64]
+    let b = r.urgency as i64
+    r.next = -1
+    r.prev = q.tail[b]
+    r.state = ST_READY
+    if q.tail[b] < 0 { q.head[b] = i } else { rec_at(rt, q.tail[b]).next = i }
+    q.tail[b] = i
+    q.count[b] += 1
+    atomic.store[i64](&q.ready_hint, queue_len(q), atomic.Order.Release)
+    r.t_ready = now()
+    if r.in_count > 0 {
+        let blocked = r.t_ready - r.t_admit
+        let bm = &rt.cm[r.class as i64]
+        bm.blocked_ns_total += blocked
+        if blocked > bm.blocked_ns_max { bm.blocked_ns_max = blocked }
+    }
+    let depth = queue_len(q)
+    let cm = &rt.cm[r.class as i64]
+    if depth > cm.peak_ready { cm.peak_ready = depth }
+    tr(rt, TraceKind.Ready, r.class as i64, b, i)
+    q.cv.signal()
+}
+
+// Weighted round claim (caller holds mu): a band is eligible while it has credit; when no
+// non-empty band has credit, a new round starts. Empty bands bank nothing. Within a band, FIFO.
+fn claim(rt: *Runtime, qi: i64) -> i32 {
+    let q = &rt.queues[qi]
+    loop attempt in 0..2 {
+        loop b in 0..3 {
+            if q.count[b] > 0 && q.credit[b] > 0 {
+                let i = q.head[b]
+                let r = rec_at(rt, i)
+                q.head[b] = r.next
+                if q.head[b] < 0 { q.tail[b] = -1 } else { rec_at(rt, q.head[b]).prev = -1 }
+                q.count[b] -= 1
+                atomic.store[i64](&q.ready_hint, queue_len(q), atomic.Order.Release)
+                q.credit[b] -= 1
+                q.claimed_by_band[b] += 1
+                let cm = &rt.cm[r.class as i64]
+                cm.claimed_by_band[b] += 1
+                let sd = now() - r.t_admit
+                cm.start_delay_ns_total += sd
+                if sd > cm.start_delay_ns_max { cm.start_delay_ns_max = sd }
+                let w = now() - r.t_ready
+                cm.queue_wait_ns_total += w
+                if w > cm.queue_wait_ns_max { cm.queue_wait_ns_max = w }
+                tr(rt, TraceKind.Claim, r.class as i64, b, i)
+                r.next = -1
+                r.prev = -1
+                return i
+            }
+        }
+        loop b in 0..3 { q.credit[b] = rt.cfg.weights[b] }
+    }
+    return -1
+}
+
+// Removes a READY record from its band (caller holds mu).
+fn unlink_ready(rt: *Runtime, i: i32) {
+    let r = rec_at(rt, i)
+    let q = &rt.queues[r.queue as i64]
+    let b = r.urgency as i64
+    if r.prev >= 0 { rec_at(rt, r.prev).next = r.next } else { q.head[b] = r.next }
+    if r.next >= 0 { rec_at(rt, r.next).prev = r.prev } else { q.tail[b] = r.prev }
+    q.count[b] -= 1
+    atomic.store[i64](&q.ready_hint, queue_len(q), atomic.Order.Release)
+    r.next = -1
+    r.prev = -1
+}
+
+// ---- records (caller holds mu) ----
+
+fn alloc_rec(rt: *Runtime, class: i64) -> i32 {
+    let i = rt.free_head[class]
+    if i < 0 { return -1 }
+    let r = rec_at(rt, i)
+    rt.free_head[class] = r.next
+    rt.class_live[class] += 1
+    return i
+}
+
+// Returns the record to its class's free list (caller holds mu). The generation moves on, so
+// every old handle to it is stale from now on.
+fn free_rec(rt: *Runtime, i: i32) {
+    let r = rec_at(rt, i)
+    let class = r.class as i64
+    let g = r.gen +% 1
+    r.* = Rec { gen: if g == 0 { 1 as u32 } else { g }, class: r.class }
+    r.next = rt.free_head[class]
+    rt.free_head[class] = i
+    rt.class_live[class] -= 1
+}
+
+fn valid(rt: *Runtime, t: Task) -> bool {
+    if t.rt_id != rt.id || t.index < 0 || (t.index as i64) >= rt.rec_total { return false }
+    let r = rec_at(rt, t.index)
+    return r.gen == t.gen && r.state != ST_FREE && r.has_handle
+}
+
+// ---- graph bookkeeping (caller holds mu) ----
+
+fn alloc_edge(rt: *Runtime) -> i32 {
+    let e = rt.edge_free
+    if e < 0 { return -1 }
+    rt.edge_free = edge_at(rt, e).next_out
+    rt.edges_used += 1
+    edge_at(rt, e).* = Edge {}
+    return e
+}
+
+fn free_edge(rt: *Runtime, e: i32) {
+    edge_at(rt, e).* = Edge { next_out: rt.edge_free }
+    rt.edge_free = e
+    rt.edges_used -= 1
+}
+
+// All prerequisites of a waiting task are complete: decide whether its body runs, then queue it
+// (a suppressed task is queued too, so its cleanup runs once on a worker).
+fn activate(rt: *Runtime, si: i32) {
+    let s = rec_at(rt, si)
+    if !s.suppressed {
+        if s.group >= 0 && atomic.load[u32](&grp_at(rt, s.group).cancel, atomic.Order.Acquire) != 0 {
+            s.suppressed = true
+        } else if s.policy == Policy.AllSuccess as u8 && s.failed_inputs > 0 {
+            s.suppressed = true
+            s.status = Status.PrereqFailed
+        }
+    }
+    push_ready(rt, si)
+}
+
+// A prerequisite of `s` completed (successfully or not). Makes `s` ready once nothing is left.
+fn input_done(rt: *Runtime, si: i32, ok_: bool) {
+    let s = rec_at(rt, si)
+    if !ok_ { s.failed_inputs += 1 }
+    s.pending -= 1
+    if s.pending == 0 { activate(rt, si) }
+}
+
+fn maybe_free_group(rt: *Runtime, gi: i32) {
+    let g = grp_at(rt, gi)
+    if g.state == G_SETTLED && !g.has_handle && g.refs == 0 {
+        let ng = g.gen +% 1
+        g.* = Grp { gen: if ng == 0 { 1 as u32 } else { ng }, next: rt.group_free }
+        rt.group_free = gi
+        rt.groups_live -= 1
+    }
+}
+
+fn group_settle(rt: *Runtime, gi: i32) {
+    let g = grp_at(rt, gi)
+    g.state = G_SETTLED
+    let good = g.succeeded == g.total
+    var e = g.out_head
+    g.out_head = -1
+    loop e >= 0 {
+        let ed = edge_at(rt, e)
+        let nx = ed.next_out
+        input_done(rt, ed.to, good)
+        e = nx
+    }
+    rt.state_cv.broadcast()
+    maybe_free_group(rt, gi) // a group released while open is reused once it settles
+}
+
+// Runs at publication: wakes successors and counts the task into its group.
+fn on_published(rt: *Runtime, i: i32) {
+    let r = rec_at(rt, i)
+    let good = r.status == Status.Succeeded
+    var e = r.out_head
+    r.out_head = -1
+    loop e >= 0 {
+        let ed = edge_at(rt, e)
+        let nx = ed.next_out
+        input_done(rt, ed.to, good)
+        e = nx
+    }
+    if r.group >= 0 {
+        let g = grp_at(rt, r.group)
+        g.pending -= 1
+        if r.status == Status.Succeeded {
+            g.succeeded += 1
+        } else if r.status == Status.Failed {
+            g.failed += 1
+        } else if r.status == Status.Cancelled {
+            g.cancelled += 1
+        } else {
+            g.prereq_failed += 1
+        }
+        if g.state == G_SEALED && g.pending == 0 { group_settle(rt, r.group) }
+    }
+}
+
+fn settle(rt: *Runtime, i: i32) {
+    let r = rec_at(rt, i)
+    tr(rt, TraceKind.Settle, r.class as i64, r.urgency as i64, i)
+    r.state = ST_SETTLED
+    rt.live -= 1
+    rt.settled += 1
+    rt.state_cv.broadcast()
+}
+
+fn queue_drop(rt: *Runtime, r: *Rec) {
+    let p = r.out.payload
+    let f = r.out.payload_drop
+    if p != null && f != null && !r.taken {
+        rt.drops[rt.drop_len] = DropItem { p: p, n: r.out.payload_bytes, f: f }
+        rt.drop_len += 1
+    }
+    r.out.payload = null
+}
+
+// Frees `start` if nothing refers to it any more, then every prerequisite that becomes free as a
+// result: an explicit worklist, so a long chain cannot overflow the stack (caller holds mu).
+fn maybe_free(rt: *Runtime, start: i32) {
+    var top: i64 = 0
+    rt.free_stack[0] = start
+    top = 1
+    loop top > 0 {
+        top -= 1
+        let i = rt.free_stack[top]
+        let r = rec_at(rt, i)
+        if r.state != ST_SETTLED || r.has_handle || r.refs != 0 { continue }
+        queue_drop(rt, r)
+        rt.retained_bytes -= r.declared_bytes
+        var e = r.in_head
+        loop e >= 0 {
+            let ed = edge_at(rt, e)
+            let nx = ed.next_in
+            if ed.from_task >= 0 {
+                let p = rec_at(rt, ed.from_task)
+                p.refs -= 1
+                if p.refs == 0 && p.state == ST_SETTLED && !p.has_handle {
+                    rt.free_stack[top] = ed.from_task
+                    top += 1
+                }
+            } else if ed.from_group >= 0 {
+                let g = grp_at(rt, ed.from_group)
+                g.refs -= 1
+                maybe_free_group(rt, ed.from_group)
+            }
+            free_edge(rt, e)
+            e = nx
+        }
+        r.in_head = -1
+        free_rec(rt, i)
+    }
+}
+
+// Runs queued payload drops with the lock released. Any thread that freed records calls it.
+fn flush_drops(rt: *Runtime) {
+    loop {
+        lk(rt)
+        if rt.drop_len == 0 { rt.mu.unlock(); return }
+        rt.drop_len -= 1
+        let d = rt.drops[rt.drop_len]
+        rt.mu.unlock()
+        let p = d.p
+        let f = d.f
+        if p != null && f != null { f(p, d.n) }
+    }
+}
+
+// ---- running a claimed record (mu NOT held) ----
+
+fn execute(rt: *Runtime, i: i32, on_worker_thread: bool) {
+    let r = rec_at(rt, i)
+    var code: i64 = 0
+    var status = Status.Succeeded
+    var gcancel: ?*u32 = null
+    if r.group >= 0 { gcancel = &grp_at(rt, r.group).cancel }
+    if !r.suppressed && gcancel != null && atomic.load[u32](gcancel, atomic.Order.Acquire) != 0 { r.suppressed = true }
+    if r.suppressed {
+        status = if r.status == Status.PrereqFailed { Status.PrereqFailed } else { Status.Cancelled }
+    } else {
+        let run = r.run
+        var x = Exec {
+            out: &r.out, cancel: &r.cancel, task: Task { rt_id: rt.id, index: i, gen: r.gen },
+            on_worker: on_worker_thread, group_cancel: gcancel, rt: rt, rec: i,
+        }
+        var sc = jp.scratch_begin()
+        if run != null {
+            let ctx = r.ctx
+            code = run(if ctx != null { ctx } else { (&x) as *u8 }, &x)
+        }
+        sc.end()
+        if code == CANCELLED { status = Status.Cancelled } else if code != 0 { status = Status.Failed }
+    }
+    // Capture cleanup comes before publication, unless it belongs to the owner
+    let cleanup = r.cleanup
+    let ctx = r.ctx
+    if cleanup != null && ctx != null && !r.owner_cleanup { cleanup(ctx) }
+    lk(rt)
+    r.status = status
+    r.code = code
+    if status == Status.Cancelled { rt.cancelled += 1 }
+    r.state = ST_PUBLISHED
+    _ = atomic.fetch_add[u64](&rt.pub_epoch, 1, atomic.Order.AcqRel)
+    let cm = &rt.cm[r.class as i64]
+    cm.completed += 1
+    if status == Status.Succeeded {
+        cm.succeeded += 1
+    } else if status == Status.Failed {
+        cm.failed += 1
+    } else if status == Status.Cancelled {
+        cm.cancelled += 1
+    } else {
+        cm.prereq_failed += 1
+    }
+    if r.t_start > 0 {
+        let rn = now() - r.t_start
+        cm.run_ns_total += rn
+        if rn > cm.run_ns_max { cm.run_ns_max = rn }
+    }
+    tr(rt, TraceKind.Publish, r.class as i64, r.urgency as i64, i)
+    on_published(rt, i)
+    if r.deliver != null || r.owner_cleanup {
+        // the slot was reserved at admission, so this never waits or fails
+        rt.owner_ring[(rt.owner_head + rt.owner_len) % rt.owner_cap] = i
+        rt.owner_len += 1
+        rt.state_cv.broadcast()
+        rt.mu.unlock()
+        return
+    }
+    settle(rt, i)
+    maybe_free(rt, i)
+    rt.mu.unlock()
+    flush_drops(rt)
+}
+
+// Polls (without the lock) until the queue has work or `us` microseconds pass. Waking a parked
+// thread costs tens of microseconds on Windows; a short poll keeps a busy-then-briefly-idle
+// worker responsive. Correctness never depends on it: work is still claimed under the lock.
+fn spin_for_work(q: *Queue, us: i64) {
+    let deadline = now() + us * 1000
+    var k: i64 = 0
+    loop atomic.load[i64](&q.ready_hint, atomic.Order.Acquire) == 0 {
+        atomic.spin_hint()
+        k += 1
+        if k % 32 == 0 && now() >= deadline { return }
+    }
+}
+
+fn worker_main(arg: *u8) -> u32 {
+    let st = arg as *Start
+    let rt = st.rt
+    let qi = st.queue
+    mem.free_array[Start](rt.alloc, st, 1)
+    WORKER_RT = rt
+    WORKER_QUEUE = qi
+    let q = &rt.queues[qi]
+    lk(rt)
+    rt.started += 1
+    rt.state_cv.broadcast()
+    loop {
+        var i = claim(rt, qi)
+        // one idle worker per queue polls briefly; the rest park at once, so a submission
+        // never wakes a crowd of pollers onto the lock
+        if i < 0 && !rt.stopping && rt.cfg.spin_us > 0 && atomic.fetch_add[i64](&q.spinners, 1, atomic.Order.AcqRel) == 0 {
+            rt.mu.unlock()
+            spin_for_work(q, rt.cfg.spin_us)
+            _ = atomic.fetch_add[i64](&q.spinners, -1, atomic.Order.AcqRel)
+            lk(rt)
+            i = claim(rt, qi)
+        } else if i < 0 && rt.cfg.spin_us > 0 && !rt.stopping {
+            _ = atomic.fetch_add[i64](&q.spinners, -1, atomic.Order.AcqRel)
+        }
+        loop i < 0 && !rt.stopping {
+            q.cv.wait(&rt.mu)
+            i = claim(rt, qi)
+        }
+        if i < 0 { break } // stopping and nothing left
+        let r = rec_at(rt, i)
+        r.state = ST_RUNNING
+        r.t_start = now()
+        q.active += 1
+        rt.mu.unlock()
+        execute(rt, i, true)
+        lk(rt)
+        q.active -= 1
+    }
+    rt.mu.unlock()
+    jp.scratch_release_thread_public()
+    return 0
+}
+
+// Frees everything `create` allocated; workers must already be joined.
+fn release_storage(rt: *Runtime) {
+    let alloc = rt.alloc
+    if rt.rec_total > 0 {
+        mem.free_array[Rec](alloc, rt.recs, rt.rec_total)
+        mem.free_array[DropItem](alloc, rt.drops, rt.rec_total)
+        mem.free_array[i32](alloc, rt.free_stack, rt.rec_total)
+    }
+    if rt.edge_cap > 0 { mem.free_array[Edge](alloc, rt.edges, rt.edge_cap) }
+    if rt.group_cap > 0 { mem.free_array[Grp](alloc, rt.groups, rt.group_cap) }
+    if rt.owner_cap > 0 { mem.free_array[i32](alloc, rt.owner_ring, rt.owner_cap) }
+    mem.free_array[TraceEvent](alloc, rt.trace, if rt.trace_cap > 0 { rt.trace_cap } else { 1 as i64 })
+    mem.free_array[Runtime](alloc, rt, 1)
+}
+
+fn stop_and_join(rt: *Runtime) {
+    lk(rt)
+    rt.stopping = true
+    loop qi in 0..3 { rt.queues[qi].cv.broadcast() }
+    rt.mu.unlock()
+    loop k in 0..rt.thread_count { rt.threads[k].join() }
+    rt.thread_count = 0
+}
+
+/// Starts a runtime owned by the calling thread (its owner thread). Either every worker starts,
+/// or every started worker is joined and everything is freed before `StartupFailed` returns.
+/// `alloc` must be thread-safe and outlive the runtime.
+up fn Runtime.create(alloc: mem.Allocator, cfg: Config) -> *Runtime ! StartError {
+    let e = resolve(cfg) catch |why| { return err(why) }
+    let rt = mem.alloc_array[Runtime](alloc, 1)
+    var total: i64 = 0
+    loop c in 0..3 { total += e.max_tasks[c] }
+    rt.* = Runtime {
+        alloc: alloc,
+        id: atomic.fetch_add[u64](&NEXT_RUNTIME_ID, 1, atomic.Order.AcqRel),
+        owner_thread: sync.thread_id(),
+        cfg: cfg,
+        eff: e,
+        recs: mem.alloc_array[Rec](alloc, total),
+        rec_total: total,
+        threads: [sync.Thread { handle: null }; 64],
+        edges: mem.alloc_array[Edge](alloc, if cfg.max_edges > 0 { cfg.max_edges } else { 1 as i64 }),
+        edge_cap: if cfg.max_edges > 0 { cfg.max_edges } else { 1 as i64 },
+        groups: mem.alloc_array[Grp](alloc, if cfg.max_groups > 0 { cfg.max_groups } else { 1 as i64 }),
+        group_cap: if cfg.max_groups > 0 { cfg.max_groups } else { 1 as i64 },
+        drops: mem.alloc_array[DropItem](alloc, total),
+        free_stack: mem.alloc_array[i32](alloc, total),
+        owner_ring: mem.alloc_array[i32](alloc, if cfg.max_owner_backlog > 0 { cfg.max_owner_backlog } else { 1 as i64 }),
+        owner_cap: if cfg.max_owner_backlog > 0 { cfg.max_owner_backlog } else { 1 as i64 },
+        trace: mem.alloc_array[TraceEvent](alloc, if cfg.trace_capacity > 0 { cfg.trace_capacity } else { 1 as i64 }),
+        trace_cap: if cfg.trace_capacity > 0 { cfg.trace_capacity } else { 0 as i64 },
+    }
+    loop k in 0..rt.edge_cap { rt.edges[k] = Edge { next_out: if k + 1 < rt.edge_cap { (k + 1) as i32 } else { -1 as i32 } } }
+    rt.edge_free = if cfg.max_edges > 0 { 0 as i32 } else { -1 as i32 }
+    loop k in 0..rt.group_cap { rt.groups[k] = Grp { next: if k + 1 < rt.group_cap { (k + 1) as i32 } else { -1 as i32 } } }
+    rt.group_free = if cfg.max_groups > 0 { 0 as i32 } else { -1 as i32 }
+    // Per-class free lists over one fixed array
+    var base: i64 = 0
+    loop c in 0..3 {
+        rt.class_base[c] = base
+        let n = e.max_tasks[c]
+        loop k in 0..n {
+            let i = base + k
+            rt.recs[i] = Rec { class: c as u8, next: if k + 1 < n { (i + 1) as i32 } else { -1 as i32 } }
+        }
+        rt.free_head[c] = base as i32
+        base += n
+    }
+    // Workers, class by class; any failure unwinds everything already started
+    var spawned: i64 = 0
+    loop qi in 0..3 {
+        rt.queues[qi].workers = e.workers[qi]
+        loop k in 0..e.workers[qi] {
+            if cfg.hooks.fail_worker_spawn_at >= 0 && spawned == cfg.hooks.fail_worker_spawn_at {
+                stop_and_join(rt)
+                release_storage(rt)
+                return err(StartError.StartupFailed)
+            }
+            let st = mem.alloc_array[Start](alloc, 1)
+            st.* = Start { rt: rt, queue: qi }
+            let t = sync.spawn(worker_main, st as *u8)
+            if t.handle == null {
+                mem.free_array[Start](alloc, st, 1)
+                stop_and_join(rt)
+                release_storage(rt)
+                return err(StartError.StartupFailed)
+            }
+            rt.threads[rt.thread_count] = t
+            rt.thread_count += 1
+            spawned += 1
+            if cfg.high.os_priority != 0 || cfg.mid.os_priority != 0 || cfg.low.os_priority != 0 {
+                let p = e.priority_requested[qi]
+                if p != 0 && SetThreadPriority(t.handle, p) == 0 { rt.eff.priority_applied[qi] = false }
+            }
+        }
+    }
+    // Staged: publish the runtime only once every worker is in its loop
+    lk(rt)
+    loop rt.started < rt.thread_count { rt.state_cv.wait(&rt.mu) }
+    rt.mu.unlock()
+    return ok(rt)
+}
+
+/// What the runtime started with: worker counts, routing, priorities.
+up fn Runtime.effective(rt: *Runtime) -> Effective {
+    return rt.eff
+}
+
+// ---------------------------------------------------------------------------
+// Owner delivery
+// ---------------------------------------------------------------------------
+
+/// Moves the payload out of a delivered result (once). Owner callbacks only.
+up fn Delivery.take(d: *Delivery) -> Outcome ! HandleError {
+    let rt = d.rt
+    lk(rt)
+    defer rt.mu.unlock()
+    let r = rec_at(rt, d.task.index)
+    if r.gen != d.task.gen { return err(HandleError.Stale) }
+    if r.taken { return err(HandleError.Taken) }
+    r.taken = true
+    let o = Outcome {
+        status: r.status, code: r.code, value: r.out.value,
+        payload: r.out.payload, payload_bytes: r.out.payload_bytes, payload_drop: r.out.payload_drop,
+    }
+    r.out.payload = null
+    return ok(o)
+}
+
+up type PumpError: u8 =
+    | WrongThread = 0 // only the owner thread (the one that created the runtime) may pump
+    | Reentrant = 1   // called from inside an owner callback
+
+up type PumpReport = {
+    served: i64 = 0,       // entries taken off the owner queue
+    delivered: i64 = 0,    // callbacks run
+    stale: i64 = 0,        // results suppressed because their revision moved on
+    cleanups: i64 = 0,     // owner-side capture cleanups run
+    remaining: i64 = 0,    // still queued when the pump returned
+}
+
+fn is_owner(rt: *Runtime) -> bool { return sync.thread_id() == rt.owner_thread }
+
+// Serves one owner entry (mu NOT held, owner thread, pumping set).
+fn serve_owner(rt: *Runtime, i: i32, rep: *PumpReport) {
+    let r = rec_at(rt, i)
+    let rc = r.rev_cell
+    let stale = rc != null && rc.* != r.revision
+    let deliver = r.deliver
+    if stale {
+        rep.stale += 1
+    } else if deliver != null {
+        var d = Delivery { task: Task { rt_id: rt.id, index: i, gen: r.gen }, status: r.status, code: r.code, value: r.out.value, rt: rt }
+        let dctx = r.deliver_ctx
+        deliver(if dctx != null { dctx } else { (&d) as *u8 }, &d)
+        rep.delivered += 1
+    }
+    if r.owner_cleanup {
+        let cleanup = r.cleanup
+        let ctx = r.ctx
+        if cleanup != null && ctx != null { cleanup(ctx); rep.cleanups += 1 }
+    }
+    lk(rt)
+    rt.owner_reserved -= 1
+    if stale {
+        rt.stale_suppressed += 1
+        tr(rt, TraceKind.Stale, r.class as i64, r.urgency as i64, i)
+    } else if deliver != null {
+        rt.delivered += 1
+        tr(rt, TraceKind.Deliver, r.class as i64, r.urgency as i64, i)
+    }
+    if r.owner_cleanup { rt.owner_cleanups += 1 }
+    settle(rt, i)
+    maybe_free(rt, i)
+    rt.mu.unlock()
+    flush_drops(rt)
+}
+
+/// Serves published owner-bound results in FIFO order, on the owner thread only: delivery
+/// callbacks (skipped for stale revisions), then owner-side cleanups, then settlement. Callbacks
+/// run with no lock held and may submit new work under normal admission. One pump serves at most
+/// `max_items` entries and never more than were queued when it started, so callbacks that keep
+/// producing more cannot extend it; `max_ns > 0` also bounds elapsed time, checked between
+/// entries. Never called implicitly: `wait` returns at publication and does not need it.
+up fn Runtime.pump(rt: *Runtime, max_items: i64, max_ns: i64) -> PumpReport ! PumpError {
+    if !is_owner(rt) { return err(PumpError.WrongThread) }
+    if rt.pumping { return err(PumpError.Reentrant) }
+    rt.pumping = true
+    var rep = PumpReport {}
+    let t0 = now()
+    lk(rt)
+    let limit = if max_items < rt.owner_len { max_items } else { rt.owner_len }
+    loop rep.served < limit && rt.owner_len > 0 {
+        if rep.served > 0 && max_ns > 0 && now() - t0 >= max_ns { break }
+        let i = rt.owner_ring[rt.owner_head]
+        rt.owner_head = (rt.owner_head + 1) % rt.owner_cap
+        rt.owner_len -= 1
+        rep.served += 1
+        rt.mu.unlock()
+        serve_owner(rt, i, &rep)
+        lk(rt)
+    }
+    rep.remaining = rt.owner_len
+    rt.mu.unlock()
+    rt.pumping = false
+    return ok(rep)
+}
+
+/// Blocks the owner until at least one published result is waiting for `pump`, or until
+/// `timeout_ms` passes (`0`: just look). Returns the backlog. For an owner event loop:
+/// `loop { rt.wait_owner_work(16); rt.pump(64, budget) ... }`. Any thread may call it.
+up fn Runtime.wait_owner_work(rt: *Runtime, timeout_ms: i64) -> i64 {
+    let deadline = now() + timeout_ms * 1000000
+    lk(rt)
+    loop rt.owner_len == 0 && timeout_ms > 0 {
+        let left = deadline - now()
+        if left <= 0 { break }
+        let ms = (left / 1000000) + 1
+        _ = rt.state_cv.wait_ms(&rt.mu, (if ms > 1000 { 1000 as i64 } else { ms }) as u32)
+    }
+    let n = rt.owner_len
+    rt.mu.unlock()
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Close, drain, shutdown, destroy
+// ---------------------------------------------------------------------------
+//
+// Phases: close (no new admissions) -> optionally cancel what has not started -> drain (settle
+// everything admitted, serving owner delivery meanwhile) -> wait for attached producers to detach
+// -> join workers -> destroy (drop untaken payloads, free storage). Every phase is bounded by the
+// caller's deadline except `destroy`, which waits as long as it takes.
+
+/// Registers an external thread that will call into the runtime. Returns false once closed.
+/// `shutdown` does not finish (and `destroy` does not free) until every producer has detached,
+/// so a producer that attached may keep using the runtime pointer until it detaches.
+up fn Runtime.attach_producer(rt: *Runtime) -> bool {
+    lk(rt)
+    defer rt.mu.unlock()
+    if rt.closed { return false }
+    rt.producers += 1
+    return true
+}
+
+up fn Runtime.detach_producer(rt: *Runtime) {
+    lk(rt)
+    rt.producers -= 1
+    rt.state_cv.broadcast()
+    rt.mu.unlock()
+}
+
+/// Stops admission: every later submission is rejected `Closed` with the caller keeping
+/// ownership. Admitted work still runs. Any thread; repeatable.
+up fn Runtime.close(rt: *Runtime) {
+    lk(rt)
+    rt.closed = true
+    rt.state_cv.broadcast()
+    rt.mu.unlock()
+}
+
+up fn Runtime.is_closed(rt: *Runtime) -> bool {
+    lk(rt)
+    defer rt.mu.unlock()
+    return rt.closed
+}
+
+up type DrainError: u8 =
+    | WrongThread = 0 // a worker of this runtime
+    | Reentrant = 1   // from inside an owner callback
+
+up type ShutdownMode: u8 =
+    | Finish = 0          // run everything admitted
+    | CancelPending = 1   // suppress what has not started (cleanup only); running bodies see cancelled()
+
+/// Where things stand after `drain` / `shutdown`. When `complete` is false nothing was freed:
+/// handles stay valid and a later call may finish the job.
+up type DrainReport = {
+    complete: bool = false,
+    waiting: i64 = 0,          // admitted, prerequisites outstanding
+    ready: i64 = 0,            // queued for a worker
+    running: i64 = 0,
+    awaiting_owner: i64 = 0,   // published, owner delivery not yet served
+    producers: i64 = 0,        // still attached
+    unresolved: [16]Task = [Task {}; 16], // first unsettled records found (by index)
+    unresolved_count: i64 = 0, // total unsettled
+    elapsed_ns: i64 = 0,
+    joined: bool = false,      // workers have been joined (shutdown only)
+}
+
+fn report(rt: *Runtime, rep: *DrainReport) {
+    loop k in 0..rt.rec_total {
+        let r = &rt.recs[k]
+        if r.state == ST_FREE || r.state == ST_SETTLED { continue }
+        if r.state == ST_WAITING {
+            rep.waiting += 1
+        } else if r.state == ST_READY {
+            rep.ready += 1
+        } else if r.state == ST_RUNNING {
+            rep.running += 1
+        } else {
+            rep.awaiting_owner += 1
+        }
+        if rep.unresolved_count < 16 { rep.unresolved[rep.unresolved_count] = Task { rt_id: rt.id, index: k as i32, gen: r.gen } }
+        rep.unresolved_count += 1
+    }
+    rep.producers = rt.producers
+    rep.joined = rt.joined
+}
+
+// Waits (mu held on entry and exit) until nothing admitted is unsettled and, if `producers`, no
+// producer is attached; serves owner delivery meanwhile when on the owner thread. `deadline` is
+// an absolute time in ns, or 0 for none. Returns true when done.
+fn settle_all(rt: *Runtime, deadline: i64, producers: bool) -> bool {
+    let owner = is_owner(rt)
+    loop {
+        if rt.live == 0 && rt.owner_len == 0 && (!producers || rt.producers == 0) { return true }
+        if owner && rt.owner_len > 0 {
+            rt.mu.unlock()
+            _ = rt.pump(rt.owner_cap, 0) catch { lk(rt); return false }
+            lk(rt)
+            continue
+        }
+        if !owner && rt.owner_reserved > 0 && rt.live == rt.owner_reserved && rt.owner_len == rt.owner_reserved {
+            return false // only owner delivery is left, and this thread cannot serve it
+        }
+        if deadline > 0 {
+            let left = deadline - now()
+            if left <= 0 { return false }
+            let ms = (left / 1000000) + 1
+            _ = rt.state_cv.wait_ms(&rt.mu, (if ms > 1000 { 1000 as i64 } else { ms }) as u32)
+        } else {
+            rt.state_cv.wait(&rt.mu)
+        }
+    }
+    return false
+}
+
+fn deadline_after(ms: i64) -> i64 { return if ms < 0 { 0 as i64 } else { now() + ms * 1000000 } }
+
+/// Waits until everything admitted so far has settled, serving owner delivery when called on the
+/// owner thread. Does not close: a drain is a barrier, and may be repeated. `timeout_ms < 0`
+/// waits without a deadline; on timeout the report lists what is unresolved.
+up fn Runtime.drain(rt: *Runtime, timeout_ms: i64) -> DrainReport ! DrainError {
+    if on_worker(rt) { return err(DrainError.WrongThread) }
+    if rt.pumping && is_owner(rt) { return err(DrainError.Reentrant) }
+    let t0 = now()
+    lk(rt)
+    var rep = DrainReport {}
+    rep.complete = settle_all(rt, deadline_after(timeout_ms), false)
+    report(rt, &rep)
+    rt.mu.unlock()
+    rep.elapsed_ns = now() - t0
+    return ok(rep)
+}
+
+/// Phased shutdown: close; in `CancelPending` mode suppress every task that has not started; drain
+/// (serving owner delivery); wait for producers to detach; join the workers. On the deadline it
+/// returns an incomplete report and keeps everything alive (workers too), so it can be called
+/// again. Only `destroy` frees storage. Refused on a worker and inside an owner callback.
+up fn Runtime.shutdown(rt: *Runtime, timeout_ms: i64, mode: ShutdownMode) -> DrainReport ! DrainError {
+    if on_worker(rt) { return err(DrainError.WrongThread) }
+    if rt.pumping && is_owner(rt) { return err(DrainError.Reentrant) }
+    let t0 = now()
+    lk(rt)
+    rt.closed = true
+    if mode == ShutdownMode.CancelPending {
+        loop k in 0..rt.rec_total {
+            let r = &rt.recs[k]
+            if r.state == ST_WAITING || r.state == ST_READY || r.state == ST_RUNNING {
+                atomic.store[u32](&r.cancel, 1, atomic.Order.Release)
+                if r.state != ST_RUNNING { r.suppressed = true }
+            }
+        }
+    }
+    var rep = DrainReport {}
+    let done = settle_all(rt, deadline_after(timeout_ms), true)
+    rt.mu.unlock()
+    if done && !rt.joined {
+        stop_and_join(rt)
+        rt.joined = true
+    }
+    lk(rt)
+    rep.complete = done
+    report(rt, &rep)
+    rt.mu.unlock()
+    rep.elapsed_ns = now() - t0
+    return ok(rep)
+}
+
+/// Shuts down without a deadline (`Finish`), drops untaken payloads and frees the runtime. Returns
+/// false and changes nothing on one of its own workers, inside an owner callback, or off the owner
+/// thread while owner delivery is outstanding. (Off the owner thread, owner-bound work admitted
+/// after the check makes the shutdown incomplete: then it returns false, closed but intact.)
+up fn Runtime.destroy(rt: *Runtime) -> bool {
+    if on_worker(rt) { return false }
+    if rt.pumping && is_owner(rt) { return false }
+    lk(rt)
+    if rt.owner_reserved > 0 && !is_owner(rt) { rt.mu.unlock(); return false } // refused: not even closed
+    rt.closed = true
+    rt.mu.unlock()
+    let rep = rt.shutdown(-1, ShutdownMode.Finish) catch { return false }
+    if !rep.complete { return false }
+    flush_drops(rt)
+    loop i in 0..rt.rec_total {
+        let r = &rt.recs[i]
+        if r.state != ST_FREE {
+            let p = r.out.payload
+            let f = r.out.payload_drop
+            if p != null && f != null && !r.taken { f(p, r.out.payload_bytes) }
+        }
+    }
+    release_storage(rt)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Admission
+// ---------------------------------------------------------------------------
+
+fn valid_group(rt: *Runtime, g: Group) -> bool {
+    if g.rt_id != rt.id || g.index < 0 || (g.index as i64) >= rt.group_cap { return false }
+    let gr = grp_at(rt, g.index)
+    return gr.gen == g.gen && gr.state != G_FREE && gr.has_handle
+}
+
+fn admit_inner(rt: *Runtime, class: Class, d: Desc, check_only: bool) -> i32 ! Reject {
+    let c = class as i64
+    rt.submitted += 1
+    if rt.closed { rt.rejected[Reject.Closed as i64] += 1; return err(Reject.Closed) }
+    let qi = rt.eff.route[c]
+    if qi < 0 { rt.rejected[Reject.UnsupportedLane as i64] += 1; return err(Reject.UnsupportedLane) }
+    if d.result_bytes < 0 || d.result_bytes > rt.cfg.max_retained_bytes {
+        rt.rejected[Reject.TooLarge as i64] += 1
+        return err(Reject.TooLarge)
+    }
+    if rt.retained_bytes + d.result_bytes > rt.cfg.max_retained_bytes {
+        rt.rejected[Reject.BudgetExceeded as i64] += 1
+        return err(Reject.BudgetExceeded)
+    }
+    var gi: i32 = -1
+    if d.group.index >= 0 {
+        if !valid_group(rt, d.group) { rt.rejected[Reject.InvalidGroup as i64] += 1; return err(Reject.InvalidGroup) }
+        let g = grp_at(rt, d.group.index)
+        if g.state != G_OPEN || atomic.load[u32](&g.cancel, atomic.Order.Acquire) != 0 {
+            rt.rejected[Reject.InvalidGroup as i64] += 1
+            return err(Reject.InvalidGroup)
+        }
+        gi = d.group.index
+    }
+    let owner_bound = d.deliver != null || d.owner_cleanup
+    if owner_bound {
+        if rt.cfg.max_owner_backlog <= 0 { rt.rejected[Reject.TooLarge as i64] += 1; return err(Reject.TooLarge) }
+        if rt.owner_reserved >= rt.cfg.max_owner_backlog { rt.rejected[Reject.Full as i64] += 1; return err(Reject.Full) }
+    }
+    if rt.free_head[c] < 0 { rt.rejected[Reject.Full as i64] += 1; return err(Reject.Full) }
+    if check_only { return ok(-1) }
+    let i = alloc_rec(rt, c)
+    let r = rec_at(rt, i)
+    let g = r.gen
+    r.* = Rec {
+        gen: g, state: ST_WAITING, class: c as u8, queue: qi as u8,
+        urgency: d.urgency as u8, elig: d.elig as u8, has_handle: true,
+        run: d.run, cleanup: d.cleanup, ctx: d.ctx, declared_bytes: d.result_bytes,
+        t_admit: now(),
+        deliver: d.deliver, deliver_ctx: d.deliver_ctx, owner_cleanup: d.owner_cleanup,
+        rev_cell: d.rev_cell, revision: d.revision,
+    }
+    if owner_bound { rt.owner_reserved += 1 }
+    rt.retained_bytes += d.result_bytes
+    if rt.retained_bytes > rt.peak_retained_bytes { rt.peak_retained_bytes = rt.retained_bytes }
+    rt.live += 1
+    rt.admitted += 1
+    if gi >= 0 {
+        r.group = gi
+        let g = grp_at(rt, gi)
+        g.total += 1
+        g.pending += 1
+    }
+    return ok(i)
+}
+
+fn admit(rt: *Runtime, class: Class, d: Desc, check_only: bool) -> i32 ! Reject {
+    let c = class as i64
+    rt.cm[c].submitted += 1
+    let i = admit_inner(rt, class, d, check_only) catch |why| {
+        rt.cm[c].rejected[why as i64] += 1
+        tr(rt, TraceKind.Reject, c, why as i64, -1)
+        return err(why)
+    }
+    if i >= 0 {
+        rt.cm[c].admitted += 1
+        if rt.class_live[c] > rt.cm[c].peak_records { rt.cm[c].peak_records = rt.class_live[c] }
+        tr(rt, TraceKind.Admit, c, d.urgency as i64, i)
+    }
+    return ok(i)
+}
+
+/// Admits `d` into `class` without blocking and without ever running user code here. On
+/// rejection nothing was called and the caller still owns `d.ctx`.
+up fn Runtime.try_spawn(rt: *Runtime, class: Class, d: Desc) -> Task ! Reject {
+    lk(rt)
+    let i = admit(rt, class, d, false) catch |why| { rt.mu.unlock(); return err(why) }
+    let r = rec_at(rt, i)
+    let t = Task { rt_id: rt.id, index: i, gen: r.gen }
+    push_ready(rt, i)
+    rt.mu.unlock()
+    return ok(t)
+}
+
+/// What `submit_or_run` did.
+up type Submitted =
+    | Accepted(Task)
+    | RanInline(Outcome)
+    | Rejected(Reject)
+
+/// Like `try_spawn`, but when the class is `Full` and `d` is `CallerSafe`, runs it right here
+/// through the same body, cleanup and outcome path, and hands back the outcome.
+up fn Runtime.submit_or_run(rt: *Runtime, class: Class, d: Desc) -> Submitted {
+    lk(rt)
+    let i = admit(rt, class, d, false) catch |why| {
+        rt.mu.unlock()
+        // A group member is never run inline: the group must count its completion.
+        // Nor an owner-bound task: its delivery and owner cleanup belong to `pump`.
+        if why != Reject.Full || d.elig != Eligibility.CallerSafe || d.group.index >= 0 || d.deliver != null || d.owner_cleanup {
+            return Submitted.Rejected(why)
+        }
+        lk(rt)
+        rt.inline_runs += 1
+        rt.mu.unlock()
+        var out = Out {}
+        var cancel: u32 = 0
+        var x = Exec { out: &out, cancel: &cancel, task: Task {}, on_worker: false }
+        var sc = jp.scratch_begin()
+        let ctx = d.ctx
+        let code = d.run(if ctx != null { ctx } else { (&x) as *u8 }, &x)
+        sc.end()
+        let cleanup = d.cleanup
+        if cleanup != null && ctx != null { cleanup(ctx) }
+        let st = if code == CANCELLED { Status.Cancelled } else if code != 0 { Status.Failed } else { Status.Succeeded }
+        return Submitted.RanInline(Outcome {
+            status: st, code: code, value: out.value,
+            payload: out.payload, payload_bytes: out.payload_bytes, payload_drop: out.payload_drop,
+        })
+    }
+    let r = rec_at(rt, i)
+    let t = Task { rt_id: rt.id, index: i, gen: r.gen }
+    push_ready(rt, i)
+    rt.mu.unlock()
+    return Submitted.Accepted(t)
+}
+
+// ---------------------------------------------------------------------------
+// Handles
+// ---------------------------------------------------------------------------
+
+/// The task's status: `Pending` until published, then its terminal outcome.
+up fn Runtime.status(rt: *Runtime, t: Task) -> Status ! HandleError {
+    lk(rt)
+    defer rt.mu.unlock()
+    if !valid(rt, t) { return err(HandleError.Stale) }
+    let r = rec_at(rt, t.index)
+    if r.state < ST_PUBLISHED { return ok(Status.Pending) }
+    return ok(r.status)
+}
+
+/// Blocks until the task's outcome is published. Refused on this runtime's own workers, where
+/// waiting can strand the worker the task needs (use dependencies instead).
+up fn Runtime.wait(rt: *Runtime, t: Task) -> Status ! HandleError {
+    if on_worker(rt) { return err(HandleError.WrongThread) }
+    lk(rt)
+    defer rt.mu.unlock()
+    if !valid(rt, t) { return err(HandleError.Stale) }
+    let r = rec_at(rt, t.index)
+    if r.state < ST_PUBLISHED && rt.cfg.spin_us > 0 {
+        // a short poll on the publication counter before sleeping (the handle keeps `r` alive)
+        let deadline = now() + rt.cfg.spin_us * 1000
+        rt.mu.unlock()
+        var seen = atomic.load[u64](&rt.pub_epoch, atomic.Order.Acquire)
+        var k: i64 = 0
+        loop {
+            let e = atomic.load[u64](&rt.pub_epoch, atomic.Order.Acquire)
+            if e != seen {
+                seen = e
+                lk(rt)
+                if r.state >= ST_PUBLISHED { break }
+                rt.mu.unlock()
+            }
+            atomic.spin_hint()
+            k += 1
+            if k % 32 == 0 && now() >= deadline { lk(rt); break }
+        }
+    }
+    loop r.state < ST_PUBLISHED { rt.state_cv.wait(&rt.mu) }
+    return ok(r.status)
+}
+
+/// Takes the outcome once, with ownership of any payload. A second take gives `Taken`.
+up fn Runtime.take(rt: *Runtime, t: Task) -> Outcome ! HandleError {
+    lk(rt)
+    defer rt.mu.unlock()
+    if !valid(rt, t) { return err(HandleError.Stale) }
+    let r = rec_at(rt, t.index)
+    if r.state < ST_PUBLISHED { return err(HandleError.NotReady) }
+    if r.taken { return err(HandleError.Taken) }
+    r.taken = true
+    let o = Outcome {
+        status: r.status, code: r.code, value: r.out.value,
+        payload: r.out.payload, payload_bytes: r.out.payload_bytes, payload_drop: r.out.payload_drop,
+    }
+    rt.retained_bytes -= r.declared_bytes
+    r.declared_bytes = 0
+    r.out.payload = null
+    return ok(o)
+}
+
+/// Gives the handle back. An untaken payload is dropped once the task settles (now, if it has).
+/// The handle and every copy of it are stale afterwards. Releasing does not cancel the task.
+up fn Runtime.release(rt: *Runtime, t: Task) -> bool {
+    lk(rt)
+    if !valid(rt, t) { rt.mu.unlock(); return false }
+    let r = rec_at(rt, t.index)
+    r.has_handle = false
+    maybe_free(rt, t.index)
+    rt.mu.unlock()
+    flush_drops(rt)
+    return true
+}
+
+/// Requests cancellation. Before a thread claims the task its body is suppressed (cleanup still
+/// runs once); while it runs, the body may notice through `Exec.cancelled`; after publication
+/// the outcome stands.
+up fn Runtime.cancel(rt: *Runtime, t: Task) -> CancelResult {
+    lk(rt)
+    defer rt.mu.unlock()
+    if !valid(rt, t) { return CancelResult.Stale }
+    let r = rec_at(rt, t.index)
+    if r.state >= ST_PUBLISHED { return CancelResult.TooLate }
+    atomic.store[u32](&r.cancel, 1, atomic.Order.Release)
+    tr(rt, TraceKind.Cancel, r.class as i64, r.urgency as i64, t.index)
+    if r.state == ST_RUNNING { return CancelResult.Requested }
+    r.suppressed = true
+    return CancelResult.Suppressed
+}
+
+// ---------------------------------------------------------------------------
+// Dependencies
+// ---------------------------------------------------------------------------
+
+fn same_dep(a: Dep, b: Dep) -> bool {
+    match a {
+        Dep.OnTask(x) => {
+            match b {
+                Dep.OnTask(y) => return x.index == y.index && x.gen == y.gen && x.rt_id == y.rt_id,
+                _ => return false,
+            }
+        },
+        Dep.OnGroup(x) => {
+            match b {
+                Dep.OnGroup(y) => return x.index == y.index && x.gen == y.gen && x.rt_id == y.rt_id,
+                _ => return false,
+            }
+        },
+    }
+    return false
+}
+
+fn reject(rt: *Runtime, why: Reject) -> Reject {
+    rt.submitted += 1
+    rt.rejected[why as i64] += 1
+    tr(rt, TraceKind.Reject, 0, why as i64, -1)
+    return why
+}
+
+fn reject_in(rt: *Runtime, class: Class, why: Reject) -> Reject {
+    rt.cm[class as i64].submitted += 1
+    rt.cm[class as i64].rejected[why as i64] += 1
+    rt.submitted += 1
+    rt.rejected[why as i64] += 1
+    tr(rt, TraceKind.Reject, class as i64, why as i64, -1)
+    return why
+}
+
+/// Admits `d` to run once every prerequisite in `deps` has completed, under `policy`. Never
+/// occupies a worker while waiting. Each prerequisite must be a live handle of this runtime (a
+/// task, or a sealed group), listed once. Everything (record and one edge per prerequisite) is
+/// reserved here or nothing is: a rejection leaves no partial registration and the caller still
+/// owns `d.ctx`. Prerequisites that already completed count at once, so no activation is lost.
+up fn Runtime.after(rt: *Runtime, class: Class, d: Desc, deps: []Dep, policy: Policy) -> Task ! Reject {
+    lk(rt)
+    if (deps.len as i64) > rt.edge_cap { let w = reject_in(rt, class, Reject.TooLarge); rt.mu.unlock(); return err(w) }
+    loop k in 0..deps.len {
+        var good = true
+        match deps[k] {
+            Dep.OnTask(t) => { good = valid(rt, t) },
+            Dep.OnGroup(g) => {
+                good = valid_group(rt, g)
+                if good { let st = grp_at(rt, g.index).state; good = st == G_SEALED || st == G_SETTLED }
+            },
+        }
+        loop j in 0..k { if same_dep(deps[j], deps[k]) { good = false } }
+        if !good { let w = reject_in(rt, class, Reject.InvalidDependency); rt.mu.unlock(); return err(w) }
+    }
+    if rt.edge_cap - rt.edges_used < (deps.len as i64) { let w = reject_in(rt, class, Reject.Full); rt.mu.unlock(); return err(w) }
+    let i = admit(rt, class, d, false) catch |why| { rt.mu.unlock(); return err(why) }
+    let r = rec_at(rt, i)
+    r.policy = policy as u8
+    loop k in 0..deps.len {
+        let e = alloc_edge(rt)
+        let ed = edge_at(rt, e)
+        ed.to = i
+        if r.in_tail < 0 { r.in_head = e } else { edge_at(rt, r.in_tail).next_in = e }
+        r.in_tail = e
+        r.in_count += 1
+        match deps[k] {
+            Dep.OnTask(t) => {
+                let p = rec_at(rt, t.index)
+                ed.from_task = t.index
+                tr_dep(rt, i, t.index, t.gen, false)
+                p.refs += 1
+                if p.state >= ST_PUBLISHED {
+                    if p.status != Status.Succeeded { r.failed_inputs += 1 }
+                } else {
+                    ed.next_out = p.out_head
+                    p.out_head = e
+                    r.pending += 1
+                }
+            },
+            Dep.OnGroup(g) => {
+                let gr = grp_at(rt, g.index)
+                ed.from_group = g.index
+                tr_dep(rt, i, g.index, g.gen, true)
+                gr.refs += 1
+                if gr.state == G_SETTLED {
+                    if gr.succeeded != gr.total { r.failed_inputs += 1 }
+                } else {
+                    ed.next_out = gr.out_head
+                    gr.out_head = e
+                    r.pending += 1
+                }
+            },
+        }
+    }
+    let t = Task { rt_id: rt.id, index: i, gen: r.gen }
+    if r.pending == 0 { activate(rt, i) }
+    rt.mu.unlock()
+    return ok(t)
+}
+
+/// `after` with `Policy.AllSettled`: the body runs once every prerequisite completed, whatever
+/// its outcome, and reads them through `Exec.input`.
+up fn Runtime.when_all(rt: *Runtime, class: Class, d: Desc, deps: []Dep) -> Task ! Reject {
+    return rt.after(class, d, deps, Policy.AllSettled)
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+
+/// Opens a group: tasks join it through `Desc.group` until it is sealed.
+up fn Runtime.group_open(rt: *Runtime) -> Group ! Reject {
+    lk(rt)
+    defer rt.mu.unlock()
+    if rt.closed { return err(reject(rt, Reject.Closed)) }
+    let gi = rt.group_free
+    if gi < 0 { return err(reject(rt, Reject.Full)) }
+    let g = grp_at(rt, gi)
+    rt.group_free = g.next
+    rt.groups_live += 1
+    let gen = g.gen
+    g.* = Grp { gen: gen, state: G_OPEN, has_handle: true }
+    return ok(Group { rt_id: rt.id, index: gi, gen: gen })
+}
+
+/// Ends admission to the group. Its completion (usable as a prerequisite from now on) follows
+/// once every member has completed; an empty sealed group completes at once.
+up fn Runtime.group_seal(rt: *Runtime, g: Group) -> bool {
+    lk(rt)
+    defer rt.mu.unlock()
+    if !valid_group(rt, g) { return false }
+    let gr = grp_at(rt, g.index)
+    if gr.state != G_OPEN { return false }
+    gr.state = G_SEALED
+    if gr.pending == 0 { group_settle(rt, g.index) }
+    return true
+}
+
+fn counts_of(gr: *Grp) -> GroupCounts {
+    return GroupCounts {
+        state: if gr.state == G_OPEN { GroupState.Open } else if gr.state == G_SEALED { GroupState.Sealed } else { GroupState.Settled },
+        total: gr.total, pending: gr.pending, succeeded: gr.succeeded, failed: gr.failed,
+        cancelled: gr.cancelled, prereq_failed: gr.prereq_failed,
+    }
+}
+
+/// Members by outcome so far.
+up fn Runtime.group_counts(rt: *Runtime, g: Group) -> GroupCounts ! HandleError {
+    lk(rt)
+    defer rt.mu.unlock()
+    if !valid_group(rt, g) { return err(HandleError.Stale) }
+    return ok(counts_of(grp_at(rt, g.index)))
+}
+
+/// Blocks until a sealed group settles. `NotReady` for a group still open (it could never
+/// settle); refused on this runtime's workers.
+up fn Runtime.group_wait(rt: *Runtime, g: Group) -> GroupCounts ! HandleError {
+    if on_worker(rt) { return err(HandleError.WrongThread) }
+    lk(rt)
+    defer rt.mu.unlock()
+    if !valid_group(rt, g) { return err(HandleError.Stale) }
+    let gr = grp_at(rt, g.index)
+    if gr.state == G_OPEN { return err(HandleError.NotReady) }
+    loop gr.state != G_SETTLED { rt.state_cv.wait(&rt.mu) }
+    return ok(counts_of(gr))
+}
+
+/// Cooperative cancellation of every member: those not started yet are suppressed (cleanup
+/// runs once), running ones see `Exec.cancelled`. No further members are admitted.
+up fn Runtime.group_cancel(rt: *Runtime, g: Group) -> bool {
+    lk(rt)
+    defer rt.mu.unlock()
+    if !valid_group(rt, g) { return false }
+    atomic.store[u32](&grp_at(rt, g.index).cancel, 1, atomic.Order.Release)
+    return true
+}
+
+/// Gives the group handle back (sealing it if still open, so it can settle); the record is reused
+/// once it settled and no successor reads it.
+up fn Runtime.group_release(rt: *Runtime, g: Group) -> bool {
+    lk(rt)
+    defer rt.mu.unlock()
+    if !valid_group(rt, g) { return false }
+    let gr = grp_at(rt, g.index)
+    if gr.state == G_OPEN {
+        gr.state = G_SEALED
+        if gr.pending == 0 { group_settle(rt, g.index) }
+    }
+    gr.has_handle = false
+    maybe_free_group(rt, g.index)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Inspection (tests and diagnostics)
+// ---------------------------------------------------------------------------
+
+up type Counts = {
+    submitted: i64 = 0,
+    admitted: i64 = 0,
+    rejected: [7]i64 = [0; 7],
+    settled: i64 = 0,
+    live: i64 = 0,
+    inline_runs: i64 = 0,
+    cancelled: i64 = 0,
+    records_in_use: [3]i64 = [0; 3],
+    ready: [3]i64 = [0; 3],
+    active: [3]i64 = [0; 3],
+    retained_bytes: i64 = 0,
+    claimed_by_band: [3][3]i64 = [[0; 3]; 3],
+    edges_in_use: i64 = 0,
+    groups_in_use: i64 = 0,
+    owner_backlog: i64 = 0,    // published, waiting for `pump`
+    owner_reserved: i64 = 0,   // owner slots held by admitted owner-bound tasks
+    delivered: i64 = 0,
+    stale_suppressed: i64 = 0,
+    owner_cleanups: i64 = 0,
+    producers: i64 = 0,
+    closed: bool = false,
+    peak_retained_bytes: i64 = 0,
+}
+
+up fn Runtime.counts(rt: *Runtime) -> Counts {
+    lk(rt)
+    defer rt.mu.unlock()
+    var c = Counts {
+        submitted: rt.submitted, admitted: rt.admitted, rejected: rt.rejected,
+        settled: rt.settled, live: rt.live, inline_runs: rt.inline_runs, cancelled: rt.cancelled,
+        records_in_use: rt.class_live, retained_bytes: rt.retained_bytes,
+        edges_in_use: rt.edges_used, groups_in_use: rt.groups_live,
+        owner_backlog: rt.owner_len, owner_reserved: rt.owner_reserved, delivered: rt.delivered,
+        stale_suppressed: rt.stale_suppressed, owner_cleanups: rt.owner_cleanups,
+        producers: rt.producers, closed: rt.closed, peak_retained_bytes: rt.peak_retained_bytes,
+    }
+    loop qi in 0..3 {
+        c.ready[qi] = queue_len(&rt.queues[qi])
+        c.active[qi] = rt.queues[qi].active
+        c.claimed_by_band[qi] = rt.queues[qi].claimed_by_band
+    }
+    return c
+}
+
+/// The allocator the runtime was created with (thread-safe, outlives the runtime).
+up fn Runtime.allocator(rt: *Runtime) -> mem.Allocator { return rt.alloc }
+
+/// Per-class metrics (index with `Class as i64`).
+up fn Runtime.class_metrics(rt: *Runtime) -> [3]ClassMetrics {
+    lk(rt)
+    defer rt.mu.unlock()
+    return rt.cm
+}
+
+/// Scheduler-lock contention since creation.
+up fn Runtime.lock_metrics(rt: *Runtime) -> LockMetrics {
+    lk(rt)
+    defer rt.mu.unlock()
+    return rt.lockm
+}
+
+/// Copies the newest trace events, oldest first, into `out`; returns how many. `dropped` gives
+/// how many were overwritten since creation. Tracing is off unless `Config.trace_capacity > 0`.
+up fn Runtime.trace_read(rt: *Runtime, out: []TraceEvent) -> i64 {
+    lk(rt)
+    defer rt.mu.unlock()
+    let n = if (out.len as i64) < rt.trace_len { out.len as i64 } else { rt.trace_len }
+    let skip = rt.trace_len - n
+    loop k in 0..n { out[k] = rt.trace[(rt.trace_head + skip + k) % rt.trace_cap] }
+    return n
+}
+
+up fn Runtime.trace_dropped(rt: *Runtime) -> i64 {
+    lk(rt)
+    defer rt.mu.unlock()
+    return rt.trace_dropped
+}
+
+/// Moves a task that no worker has claimed yet to another urgency band of its class: a queued
+/// task goes to the back of its new band, a waiting one takes the band when it becomes ready.
+/// Returns false once it has been claimed (or the handle is stale): urgency never changes under
+/// a running body.
+up fn Runtime.reprioritize(rt: *Runtime, t: Task, urgency: Urgency) -> bool {
+    lk(rt)
+    defer rt.mu.unlock()
+    if !valid(rt, t) { return false }
+    let r = rec_at(rt, t.index)
+    if r.state == ST_WAITING {
+        r.urgency = urgency as u8
+    } else if r.state == ST_READY {
+        if r.urgency == urgency as u8 { return true }
+        unlink_ready(rt, t.index)
+        r.urgency = urgency as u8
+        push_ready(rt, t.index)
+    } else {
+        return false
+    }
+    rt.cm[r.class as i64].reprioritized += 1
+    tr(rt, TraceKind.Reprioritize, r.class as i64, urgency as i64, t.index)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Borrowed (scoped) work: parallel_for, parallel_ranges, join_with_owner
+// ---------------------------------------------------------------------------
+//
+// Only the synchronous call borrows the caller's data: on every return path all accesses to
+// `ctx`, inputs and outputs have ended. Helpers are offered as ordinary records of the scope's
+// class without blocking; when none is free the caller does the work. A waiting caller only
+// ever runs items of its own scope. Shared loop state is heap-allocated and reference-counted,
+// so a helper that starts after the call returned touches only that state (one allocation per
+// call, none per item).
+
+/// How a scoped call ended.
+up type ScopeStatus: u8 =
+    | Done = 0
+    | UnsupportedLane = 1 // WorkerOnly work for a class with no workers
+    | WrongContext = 2    // WorkerOnly from a thread that would have to block across classes
+    | Full = 3            // WorkerOnly, the caller may not run items, and no helper record was free
+
+/// Options for scoped calls.
+up type ScopeOpts = {
+    elig: Eligibility = Eligibility.CallerSafe, // CallerSafe: the caller runs items too
+    grain: i64 = 0,              // items per range; 0 picks one (about 4 ranges per thread)
+    serial_below: i64 = 2,       // fewer items than this run serially on the caller
+    urgency: Urgency = Urgency.Normal,
+}
+
+let KIND_ITEMS: u8 = 0
+let KIND_RANGES: u8 = 1
+let KIND_BRANCH: u8 = 2
+
+type ScopeState = {
+    alloc: mem.Allocator,
+    kind: u8,
+    item: ?fn(i64, *u8) = null,
+    range: ?fn(i64, i64, *u8) = null,
+    branch: ?fn(*u8) = null,
+    ctx: *u8,
+    n: i64,           // items, or ranges for KIND_RANGES, or 1 for a branch
+    total: i64 = 0,   // items in all ranges (KIND_RANGES)
+    grain: i64 = 1,
+    next: i64 = 0,
+    finished: i64 = 0,
+    refs: i64 = 1,
+    mu: sync.Mutex = sync.Mutex {},
+    cv: sync.Cond = sync.Cond {},
+    helper_idx: [64]i32 = [-1; 64],
+    helper_gen: [64]u32 = [0; 64],
+    helpers: i64 = 0,
+}
+
+fn scope_release(s: *ScopeState) {
+    if atomic.fetch_sub[i64](&s.refs, 1, atomic.Order.AcqRel) == 1 {
+        mem.free_array[ScopeState](s.alloc, s, 1)
+    }
+}
+
+// Runs one claimed unit inside its own nested scratch scope. A body that leaves its own scope
+// open makes `end` stop the program instead of corrupting the scope around it.
+fn scope_run_unit(s: *ScopeState, u: i64) {
+    var sc = jp.scratch_begin()
+    if s.kind == KIND_ITEMS {
+        let f = s.item
+        if f != null { f(u, s.ctx) }
+    } else if s.kind == KIND_RANGES {
+        let lo = u * s.grain
+        var hi = lo + s.grain
+        if hi > s.total { hi = s.total }
+        let f = s.range
+        if f != null { f(lo, hi, s.ctx) }
+    } else {
+        let f = s.branch
+        if f != null { f(s.ctx) }
+    }
+    sc.end()
+}
+
+// Claims and runs units of this scope until none are left.
+fn scope_work(s: *ScopeState) {
+    loop {
+        let u = atomic.fetch_add[i64](&s.next, 1, atomic.Order.AcqRel)
+        if u >= s.n { return }
+        scope_run_unit(s, u)
+        if atomic.fetch_add[i64](&s.finished, 1, atomic.Order.AcqRel) + 1 == s.n {
+            s.mu.lock()
+            s.cv.broadcast()
+            s.mu.unlock()
+        }
+    }
+}
+
+fn scope_helper(ctx: *u8, x: *Exec) -> i64 {
+    let s = ctx as *ScopeState
+    scope_work(s)
+    scope_release(s)
+    return 0
+}
+
+// Offers up to `want` helpers for `s` in `qi`'s class without blocking (caller holds nothing).
+// Each queued helper holds one reference. Returns how many were queued.
+fn offer_helpers(rt: *Runtime, class: i64, s: *ScopeState, want: i64, urgency: Urgency) -> i64 {
+    var queued: i64 = 0
+    lk(rt)
+    let qi = rt.eff.route[class]
+    loop queued < want && !rt.closed && qi >= 0 {
+        let i = alloc_rec(rt, class)
+        if i < 0 { break }
+        let r = rec_at(rt, i)
+        let g = r.gen
+        r.* = Rec {
+            gen: g, state: ST_WAITING, class: class as u8, queue: qi as u8, urgency: urgency as u8,
+            has_handle: false, run: scope_helper, ctx: s as *u8, t_admit: now(),
+        }
+        _ = atomic.fetch_add[i64](&s.refs, 1, atomic.Order.AcqRel)
+        rt.live += 1
+        rt.scope_helpers += 1
+        push_ready(rt, i)
+        if s.helpers < 64 { s.helper_idx[s.helpers] = i; s.helper_gen[s.helpers] = r.gen; s.helpers += 1 }
+        queued += 1
+    }
+    rt.mu.unlock()
+    return queued
+}
+
+fn scope_wait_done(s: *ScopeState) {
+    s.mu.lock()
+    loop atomic.load[i64](&s.finished, atomic.Order.Acquire) < s.n { s.cv.wait(&s.mu) }
+    s.mu.unlock()
+}
+
+// After the scope is done: helpers no thread has claimed yet are unlinked and their records
+// freed at once, so a finished call does not keep its class's records until a worker comes by.
+// Helpers already claimed finish on their own and drop their reference.
+fn scope_reclaim(rt: *Runtime, s: *ScopeState) {
+    if s.helpers == 0 { return }
+    lk(rt)
+    loop k in 0..s.helpers {
+        let i = s.helper_idx[k]
+        let r = rec_at(rt, i)
+        if r.gen == s.helper_gen[k] && r.state == ST_READY && (r.ctx as u64) == (s as u64) {
+            unlink_ready(rt, i)
+            rt.live -= 1
+            rt.scope_helpers_reclaimed += 1
+            free_rec(rt, i)
+            _ = atomic.fetch_sub[i64](&s.refs, 1, atomic.Order.AcqRel) // never the last: the caller holds one
+        }
+    }
+    rt.state_cv.broadcast()
+    rt.mu.unlock()
+}
+
+// Common driver. `units` is the number of claimable units.
+fn run_scope(rt: *Runtime, class: Class, s: *ScopeState, opts: ScopeOpts) -> ScopeStatus {
+    let c = class as i64
+    let qi = rt.eff.route[c]
+    let my_q = if on_worker(rt) { WORKER_QUEUE } else { -1 as i64 }
+    if opts.elig == Eligibility.WorkerOnly {
+        if qi < 0 { scope_release(s); return ScopeStatus.UnsupportedLane }
+        // A thread of another class would block on this class's progress
+        if my_q >= 0 && my_q != qi { scope_release(s); return ScopeStatus.WrongContext }
+    }
+    let workers = if qi >= 0 { rt.queues[qi].workers } else { 0 as i64 }
+    var want = workers
+    if want > s.n - 1 && opts.elig == Eligibility.CallerSafe { want = s.n - 1 }
+    if want > s.n { want = s.n }
+    var queued: i64 = 0
+    if want > 0 { queued = offer_helpers(rt, c, s, want, opts.urgency) }
+    let caller_may_run = opts.elig == Eligibility.CallerSafe || my_q == qi
+    if !caller_may_run && queued == 0 {
+        // Nobody could ever run these units: refuse rather than wait forever
+        scope_release(s)
+        return ScopeStatus.Full
+    }
+    if caller_may_run { scope_work(s) }
+    scope_wait_done(s)
+    scope_reclaim(rt, s)
+    scope_release(s)
+    return ScopeStatus.Done
+}
+
+fn new_scope(rt: *Runtime, kind: u8, ctx: *u8, n: i64) -> *ScopeState {
+    let s = mem.alloc_array[ScopeState](rt.alloc, 1)
+    s.* = ScopeState { alloc: rt.alloc, kind: kind, ctx: ctx, n: n }
+    return s
+}
+
+/// Calls `body(i, ctx)` for every `i` in `0..n` on `class`'s workers and (for CallerSafe, the
+/// default) this thread; returns when all have returned. Bodies may write only their own
+/// outputs; results then equal a serial loop's. Safe to nest from any thread.
+up fn Runtime.parallel_for(rt: *Runtime, class: Class, n: i64, body: fn(i64, *u8), ctx: *u8, opts: ScopeOpts) -> ScopeStatus {
+    if n <= 0 { return ScopeStatus.Done }
+    let qi = rt.eff.route[class as i64]
+    if opts.elig == Eligibility.CallerSafe && (n < opts.serial_below || qi < 0) {
+        loop i in 0..n {
+            var sc = jp.scratch_begin()
+            body(i, ctx)
+            sc.end()
+        }
+        return ScopeStatus.Done
+    }
+    let s = new_scope(rt, KIND_ITEMS, ctx, n)
+    s.item = body
+    return run_scope(rt, class, s, opts)
+}
+
+/// Calls `body(lo, hi, ctx)` over disjoint ranges covering `0..n` (each at most `opts.grain`
+/// items; automatic when 0). Ranges are fixed by `n`, the grain and the worker count, not by
+/// timing, so a per-range reduction is reproducible.
+up fn Runtime.parallel_ranges(rt: *Runtime, class: Class, n: i64, body: fn(i64, i64, *u8), ctx: *u8, opts: ScopeOpts) -> ScopeStatus {
+    if n <= 0 { return ScopeStatus.Done }
+    let qi = rt.eff.route[class as i64]
+    var grain = opts.grain
+    if grain <= 0 {
+        let threads = (if qi >= 0 { rt.queues[qi].workers } else { 0 as i64 }) + 1
+        grain = n / (threads * 16) // enough ranges that uneven items still balance
+        if grain < 1 { grain = 1 }
+    }
+    if opts.elig == Eligibility.CallerSafe && (n < opts.serial_below || qi < 0) {
+        var lo: i64 = 0
+        loop lo < n {
+            var hi = lo + grain
+            if hi > n { hi = n }
+            var sc = jp.scratch_begin()
+            body(lo, hi, ctx)
+            sc.end()
+            lo = hi
+        }
+        return ScopeStatus.Done
+    }
+    let s = new_scope(rt, KIND_RANGES, ctx, (n + grain - 1) / grain)
+    s.range = body
+    s.total = n
+    s.grain = grain
+    return run_scope(rt, class, s, opts)
+}
+
+/// The partition `parallel_ranges` uses for `n` items with these options: (grain, ranges).
+up fn Runtime.range_plan(rt: *Runtime, class: Class, n: i64, opts: ScopeOpts) -> (i64, i64) {
+    let qi = rt.eff.route[class as i64]
+    var grain = opts.grain
+    if grain <= 0 {
+        let threads = (if qi >= 0 { rt.queues[qi].workers } else { 0 as i64 }) + 1
+        grain = n / (threads * 16) // enough ranges that uneven items still balance
+        if grain < 1 { grain = 1 }
+    }
+    return (grain, if n <= 0 { 0 as i64 } else { (n + grain - 1) / grain })
+}
+
+/// Runs `worker(worker_ctx)` on a `class` worker while this thread runs `caller(caller_ctx)`,
+/// and returns once both are done. `caller` runs exactly once, on this thread, first. If no
+/// worker has taken `worker` by then (or none could be offered), this thread runs it too: the
+/// serial order is caller, then worker.
+up fn Runtime.join_with_owner(rt: *Runtime, class: Class, worker: fn(*u8), worker_ctx: *u8, caller: fn(*u8), caller_ctx: *u8) {
+    let s = new_scope(rt, KIND_BRANCH, worker_ctx, 1)
+    s.branch = worker
+    let qi = rt.eff.route[class as i64]
+    if qi >= 0 { _ = offer_helpers(rt, class as i64, s, 1, Urgency.Urgent) }
+    var sc = jp.scratch_begin()
+    caller(caller_ctx)
+    sc.end()
+    scope_work(s)        // runs the worker branch here if nobody claimed it yet
+    scope_wait_done(s)
+    scope_reclaim(rt, s)
+    scope_release(s)
+}

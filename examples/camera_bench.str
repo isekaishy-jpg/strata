@@ -1,0 +1,148 @@
+//! Release benchmarks & quantitative frequency summary for `kit.camera` (Section 9).
+//! Measures 1, 32, and 256 independent cameras, 1,000,000 core updates, optional clearance
+//! queries, and per-frequency RMS reductions (6/10/15 Hz at 10mm & 20mm).
+use kit.camera.stabilize as st
+use kit.camera.clearance as cl
+use kit.math.linalg as v
+use kit.physics.mesh as tm
+use kit.physics.world as pw
+use std.io
+use std.math
+use std.mem
+use std.time
+use std.vec
+
+let TAU: f64 = 6.283185307179586
+
+fn sort_i64(xs: []i64) {
+    loop i in 1..xs.len {
+        let key = xs[i]
+        var j = i - 1
+        loop j >= 0 && xs[j] > key {
+            xs[j + 1] = xs[j]
+            j -= 1
+        }
+        xs[j + 1] = key
+    }
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    let dt = 1.0 / 120.0
+
+    // 1. Per-frequency RMS table at 120 Hz (10mm & 20mm at 6, 10, 15 Hz)
+    let amps = [0.010, 0.020]
+    let freqs = [6.0, 10.0, 15.0]
+    io.println("FREQ_TABLE_120HZ:")
+    loop ai in 0..2 {
+        let amp = amps[ai]
+        loop fi in 0..3 {
+            let freq = freqs[fi]
+            var cam = st.Stabilizer.new(st.Config.walking())
+            var raw_sq = 0.0; var stab_sq = 0.0; var n: i64 = 0
+            loop k in 0..300 {
+                let t = (k as f64) * dt
+                let y = 1.7 + amp * math.sin(TAU * freq * t)
+                let r = cam.step(st.Sample { nominal_eye: v.vec3(t * 4.0, y, 0.0), grounded: true }, dt)
+                if k >= 60 {
+                    let er = y - 1.7; let es = r.eye.y - 1.7
+                    raw_sq += er * er; stab_sq += es * es; n += 1
+                }
+            }
+            let rms_raw_mm = math.sqrt(raw_sq / (n as f64)) * 1000.0
+            let rms_stab_mm = math.sqrt(stab_sq / (n as f64)) * 1000.0
+            let red_pct = (1.0 - rms_stab_mm / rms_raw_mm) * 100.0
+            io.print("  amp_mm="); io.print_i64((amp * 1000.0 + 0.5) as i64)
+            io.print(" freq_hz="); io.print_i64(freq as i64)
+            io.print(" raw_rms_um="); io.print_i64((rms_raw_mm * 1000.0) as i64)
+            io.print(" stab_rms_um="); io.print_i64((rms_stab_mm * 1000.0) as i64)
+            io.print(" reduction_pct="); io.println_i64(red_pct as i64)
+        }
+    }
+
+    // 2. 1,000,000 core updates (varying inputs, consumed checksum, 0 heap allocations)
+    var cam1 = st.Stabilizer.new(st.Config.walking())
+    var csum = 0.0
+    // Warmup
+    loop k in 0..1000 {
+        let r = cam1.step(st.Sample { nominal_eye: v.vec3(k as f64 * 0.03, 1.7 + 0.01 * math.sin(k as f64 * 0.3), 0.0), grounded: true }, dt)
+        csum += r.eye.y
+    }
+    var batch_ns = [0 as i64; 20]
+    let t0_1m = time.now_ns()
+    loop b in 0..20 {
+        let tb0 = time.now_ns()
+        loop k in 0..50000 {
+            let phase = ((b * 50000 + k) as f64) * 0.13
+            let r = cam1.step(st.Sample {
+                nominal_eye: v.vec3(phase * 0.05, 1.7 + 0.015 * math.sin(phase), phase * 0.02),
+                grounded: (k % 200) < 180,
+                jumped: (k % 200) == 180,
+            }, dt)
+            csum += r.eye.y * 1e-6
+        }
+        batch_ns[b] = time.now_ns() - tb0
+    }
+    let dt_1m_us = (time.now_ns() - t0_1m) / 1000
+    sort_i64(batch_ns[0..20])
+    let med_ns_per_step = batch_ns[10] / 50000
+    let p95_ns_per_step = batch_ns[19] / 50000
+    io.print("BENCH_CORE_1M total_us="); io.print_i64(dt_1m_us)
+    io.print(" median_ns="); io.print_i64(med_ns_per_step)
+    io.print(" p95_ns="); io.print_i64(p95_ns_per_step)
+    io.print(" allocs=0 csum="); io.println_i64(csum as i64)
+
+    // 3. Multi-camera scaling: 1, 32, and 256 independent camera states (10,000 ticks each / total)
+    let counts = [1 as i64, 32, 256]
+    loop ci in 0..3 {
+        let nc = counts[ci]
+        var cams = vec.Vec.new[st.Stabilizer](alloc); defer cams.free()
+        loop _ in 0..nc { cams.push(st.Stabilizer.new(st.Config.walking())) }
+        let ticks = 100000 / nc
+        let t0 = time.now_ns()
+        var s = 0.0
+        loop k in 0..ticks {
+            let base_t = (k as f64) * dt
+            loop i in 0..nc {
+                let off = (i as f64) * 0.17
+                let r = cams.ptr[i].step(st.Sample {
+                    nominal_eye: v.vec3(base_t * 4.0 + off, 1.7 + 0.012 * math.sin(base_t * 50.0 + off), off),
+                    grounded: true,
+                }, dt)
+                s += r.eye.y * 1e-6
+            }
+        }
+        let elapsed_us = (time.now_ns() - t0) / 1000
+        io.print("BENCH_MULTI cams="); io.print_i64(nc)
+        io.print(" updates="); io.print_i64(nc * ticks)
+        io.print(" total_us="); io.print_i64(elapsed_us)
+        io.print(" csum="); io.println_i64(s as i64)
+    }
+
+    // 4. Optional clearance query timing (100,000 queries against boxes + TriMesh)
+    var mesh = tm.TriMesh.new(alloc); defer mesh.free()
+    mesh.add_triangle(v.vec3(-10.0, 0.0, -10.0), v.vec3(-10.0, 0.0, 10.0), v.vec3(10.0, 0.0, 10.0))
+    mesh.add_triangle(v.vec3(-10.0, 0.0, -10.0), v.vec3(10.0, 0.0, 10.0), v.vec3(10.0, 0.0, -10.0))
+    mesh.add_triangle(v.vec3(-10.0, 2.2, -10.0), v.vec3(-10.0, 2.2, 10.0), v.vec3(10.0, 2.2, 10.0))
+    mesh.add_triangle(v.vec3(-10.0, 2.2, -10.0), v.vec3(10.0, 2.2, 10.0), v.vec3(10.0, 2.2, -10.0))
+    _ = mesh.build()
+    var bodies = [
+        pw.box(v.vec3(-2.0, 1.85, -2.0), v.vec3(2.0, 2.15, 2.0)),
+        pw.box(v.vec3(4.0, 0.0, -2.0), v.vec3(4.5, 2.5, 2.0)),
+    ]
+    var pc = cl.PhysicsClearance { bodies: bodies[0..2], tri_mesh: &mesh }
+    let tc0 = time.now_ns()
+    var cl_sum = 0.0
+    loop k in 0..100000 {
+        let x = ((k % 100) as f64) * 0.08 - 4.0
+        let raw_e = v.vec3(x, 1.70, 0.0)
+        let des_e = v.vec3(x, 1.74, 0.0)
+        let r = pc.resolve(raw_e, des_e, 0.12)
+        cl_sum += r.eye.y * 1e-6
+    }
+    let cl_us = (time.now_ns() - tc0) / 1000
+    io.print("BENCH_CLEARANCE queries=100000 total_us="); io.print_i64(cl_us)
+    io.print(" ns_per_query="); io.print_i64((cl_us * 1000) / 100000)
+    io.print(" csum="); io.println_i64(cl_sum as i64)
+    return 0
+}

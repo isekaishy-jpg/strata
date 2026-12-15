@@ -1,0 +1,89 @@
+//! Game-design fairness policies layered over keyed rolls:
+//! - Progressive Probability (PRD): chance escalates as `c * (misses + 1)` and resets on hit,
+//!   with `prd_c_for(target_p)` solving the exact constant `c` for any desired long-run rate.
+//! - Fixed-Limit Pity: guarantees a hit after `limit` misses, with `pity_base_for(target_p, limit)`
+//!   solving the adjusted base chance so the consolidated rate equals `target_p` (no silent inflation).
+//! All state is plain caller-owned integers (`misses: i64`), trivially saved and replicated.
+use kit.random.key as rk
+use kit.random.stream as rs
+use std.math
+
+fn prd_expected_rate(c: f64) -> f64 {
+    if c <= 0.0 { return 0.0 }
+    if c >= 1.0 { return 1.0 }
+    var survive = 1.0
+    var e_trials = 0.0
+    var k: i64 = 1
+    loop survive > 1e-12 && k < 10000 {
+        let p = math.min_f64(1.0, c * k as f64)
+        e_trials += k as f64 * survive * p
+        survive *= 1.0 - p
+        k += 1
+    }
+    return if e_trials > 0.0 { 1.0 / e_trials } else { 1.0 }
+}
+
+/// Solve the PRD increment `c` whose long-run hit rate equals `target_p` in `(0, 1)`.
+/// Example: `prd_c_for(0.20)` ~= `0.055704`.
+up fn prd_c_for(target_p: f64) -> f64 {
+    if target_p <= 0.0 { return 0.0 }
+    if target_p >= 1.0 { return 1.0 }
+    var lo = 0.0
+    var hi = target_p
+    loop _ in 0..60 {
+        let mid = 0.5 * (lo + hi)
+        if prd_expected_rate(mid) < target_p { lo = mid } else { hi = mid }
+    }
+    return 0.5 * (lo + hi)
+}
+
+/// Evaluate one keyed PRD roll at `trial_id`, updating caller-owned `misses` (`0` on hit, `+1` on miss).
+up fn prd_roll(k: rk.Key, trial_id: u64, c: f64, misses: *i64) -> bool {
+    let p = math.min_f64(1.0, c * (misses.* + 1) as f64)
+    var s = rs.Stream.at(k, trial_id)
+    if s.chance_f64(p) {
+        misses.* = 0
+        return true
+    }
+    misses.* += 1
+    return false
+}
+
+fn pity_consolidated_rate(base_p: f64, limit: i64) -> f64 {
+    if limit <= 1 || base_p >= 1.0 { return 1.0 }
+    if base_p <= 0.0 { return 1.0 / limit as f64 }
+    let q = 1.0 - base_p
+    var q_pow = 1.0
+    loop _ in 0..limit { q_pow *= q }
+    let e_trials = (1.0 - q_pow) / base_p
+    return 1.0 / e_trials
+}
+
+/// Solve the adjusted base probability so that a fixed pity ceiling at `limit` trials yields
+/// an exact consolidated long-run rate of `target_p`. (If `target_p <= 1/limit`, returns `0.0`.)
+up fn pity_base_for(target_p: f64, limit: i64) -> f64 {
+    if limit <= 1 || target_p >= 1.0 { return 1.0 }
+    if target_p <= 1.0 / limit as f64 { return 0.0 }
+    var lo = 0.0
+    var hi = target_p
+    loop _ in 0..60 {
+        let mid = 0.5 * (lo + hi)
+        if pity_consolidated_rate(mid, limit) < target_p { lo = mid } else { hi = mid }
+    }
+    return 0.5 * (lo + hi)
+}
+
+/// Evaluate one keyed fixed-limit pity roll at `trial_id`. Guarantees a hit when `misses + 1 >= limit`.
+up fn pity_roll(k: rk.Key, trial_id: u64, base_p: f64, limit: i64, misses: *i64) -> bool {
+    if limit <= 1 || misses.* + 1 >= limit {
+        misses.* = 0
+        return true
+    }
+    var s = rs.Stream.at(k, trial_id)
+    if s.chance_f64(base_p) {
+        misses.* = 0
+        return true
+    }
+    misses.* += 1
+    return false
+}

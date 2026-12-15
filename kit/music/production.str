@@ -1,0 +1,227 @@
+//! Stereo production chain for kit.synth.club sessions at 48 kHz.
+//! Empty automation lanes use sensible defaults. Lane positions are sample frames.
+use std.mem
+use std.fs
+use std.math as m
+use kit.synth.core as dsp
+use kit.synth.club as club
+use kit.synth.fx as fx
+use kit.music.mix as mix
+
+let SR = 48000.0
+let TAU = 6.283185307179586
+
+up type Rides = {
+    echo: mix.AutoLane = mix.AutoLane {},
+    open: mix.AutoLane = mix.AutoLane {},
+    width: mix.AutoLane = mix.AutoLane {},
+    wash: mix.AutoLane = mix.AutoLane {},
+    fade_frames: i64 = 0,
+}
+
+up fn render(a: *club.Session, out: club.Bus, rides: *Rides) {
+    let frames = a.drums.n
+    let delay_len = club.frame(a,3.0)+1
+    let offset = delay_len-club.frame(a,2.0)
+
+    var hall = fx.StereoReverb.init(&mem.heap,48000)
+    defer hall.free()
+    hall.mix = 1.0
+    hall.wet_only = true
+    hall.decay = 0.922
+    hall.width = 1.21
+    hall.damp = 0.51
+    var room = fx.StereoReverb.init(&mem.heap,22600)
+    defer room.free()
+    room.mix = 1.0
+    room.wet_only = true
+    room.decay = 0.53
+    room.damp = 0.44
+    let delay = club.bus(delay_len)
+    defer club.free_bus(delay)
+    let taps = delay.a
+    let key = a.key
+    let dr = a.drums.a
+    let hi = a.tops.a
+    let low = a.sub.a
+    let growl = a.growl.a
+    let sky = a.sky.a
+    let hook = a.hook.a
+    let air = a.air.a
+    var lpf = [0.0; 2]
+    var dl = [0.0; 2]
+    var dh = [0.0; 2]
+    var rh = [0.0; 2]
+    var clean = [0.0; 2]
+    var lr = [0.0; 2]
+    var room_in = [0.0; 2]
+    var hall_in = [0.0; 2]
+    var eq = fx.StereoEq {}
+    eq.configure(SR,96.0,-0.8,340.0,0.83,-1.37,6300.0,1.8)
+    var send = 0.30
+    var g = 1.0
+    var w = 1.0
+    var wet = 1.0
+    loop i in 0..frames {
+        if i%16 == 0 {
+            if rides.echo.count>0 { send = rides.echo.eval(i) }
+            if rides.open.count>0 { g = rides.open.eval(i) }
+            if rides.width.count>0 { w = rides.width.eval(i) }
+            if rides.wash.count>0 { wet = rides.wash.eval(i) }
+        }
+        let duck = key[i] as f64
+        let line = (i%delay_len)*2
+        let tap_l = (i+offset)%delay_len
+        let tap_r = (i+1)%delay_len
+        let left = taps[2*tap_l] as f64
+        let right = taps[2*tap_r+1] as f64
+        loop c in 0..2 {
+            let j = 2*i+c
+            let melo = hook[j] as f64
+            let pad = 0.90*(sky[j] as f64)
+            let metal = 1.10*(hi[j] as f64)
+            let hit = dr[j] as f64
+            let fx_air = air[j] as f64
+            let read = if c==0 { left } else { right }
+            dl[c] += 0.355*(read-dl[c])
+            dh[c] += 0.033*(dl[c]-dh[c])
+            let echo_out = dl[c]-dh[c]
+            taps[line+1-c] = dsp.soft_clip(send*melo + 0.107*metal + 0.48*echo_out) as f32
+            lpf[c] += g*((growl[j] as f64)-lpf[c])
+            let back = pad + lpf[c] + wet*echo_out
+            let harmonics = back*(1.0-0.66*duck)+melo*(1.0-0.29*duck)
+            let dry = hit + metal + (low[j] as f64)*(1.0-0.94*duck)
+            lr[c] = dry + harmonics + fx_air
+            clean[c] += 0.028*(hit-clean[c])
+            room_in[c] = 0.32*(hit-clean[c])+0.49*metal+0.21*lpf[c]
+            let feed = 0.84*melo+0.46*pad+0.34*echo_out+0.28*fx_air+0.09*metal
+            rh[c] += 0.024*(feed-rh[c])
+            hall_in[c] = feed-rh[c]
+        }
+        let near = room.process(dsp.Stereo {l:room_in[0],r:room_in[1]})
+        let far = hall.process(dsp.Stereo {l:hall_in[0],r:hall_in[1]})
+        let gain = wet*(1.0-0.47*duck)
+        let l = lr[0]+gain*far.l+near.l
+        let r = lr[1]+gain*far.r+near.r
+        let mid = (l+r)*0.5
+        let side = (l-r)*0.5*w
+        let mixed = eq.process(dsp.Stereo {l:mid+side,r:mid-side})
+        let fade = if rides.fade_frames>0 { dsp.smoothstep(((frames-i) as f64)/(rides.fade_frames as f64)) } else { 1.0 }
+        club.put(out,i,fade*mixed.l,fade*mixed.r)
+    }
+}
+
+// Stereo-linked peak control. Estimate peaks at 4x with a 16-tap
+// windowed sinc, anticipate them by 4 ms, then recover over ~65 ms.
+up fn master(out: club.Bus) -> bool {
+    let frames = out.n
+    let buf = out.a
+    var dc = [0.0; 2]
+    var dc2 = [0.0; 2]
+    loop i in 0..frames {
+        loop c in 0..2 {
+            let j = i*2+c
+            let x = buf[j] as f64
+            if !dsp.is_finite(x) { return false }
+            dc[c] += 0.00165*(x-dc[c])
+            let y = 0.93*dsp.soft_clip(1.24*(x-dc[c]))
+            dc2[c] += 0.00051*(y-dc2[c])
+            buf[j] = (y-dc2[c]) as f32
+        }
+    }
+    var taps = [0.0; 48]
+    loop phase in 0..3 {
+        var sum = 0.0
+        loop k in 0..16 {
+            let x = (k as f64)-7.0-0.25*((phase+1) as f64)
+            let z = x*TAU*0.5
+            let f = m.sin(z)/z*(0.5+0.5*m.cos(z/8.0))
+            taps[phase*16+k] = f
+            sum += f
+        }
+        loop k in 0..16 { taps[phase*16+k] /= sum }
+    }
+    let blocks = (frames+47)/48
+    let reduction = mem.alloc_array[f64](&mem.heap,blocks+2)
+    defer mem.free_array[f64](&mem.heap,reduction,blocks+2)
+    reduction[blocks] = 0.0
+    reduction[blocks+1] = 0.0
+    loop b in 0..blocks {
+        var pk = 0.0
+        loop j in 0..96 {
+            let i = 96*b+j
+            if i>=frames*2 { break }
+            pk = m.max_f64(pk,m.abs_f64(buf[i] as f64))
+            if i<14 || i+16>=frames*2 { continue }
+            // Only steep edges need the extra measurements at this ceiling.
+            if m.abs_f64((buf[i] as f64)-(buf[i+2] as f64)) < 0.024 && m.abs_f64(buf[i] as f64)<0.54 { continue }
+            loop phase in 0..3 {
+                var v = 0.0
+                loop k in 0..16 {
+                    v += (buf[i-14+2*k] as f64)*taps[phase*16+k]
+                }
+                pk = m.max_f64(pk,m.abs_f64(v))
+            }
+        }
+        reduction[b] = if pk>0.841 { 1.0-0.841/pk } else { 0.0 }
+    }
+    var release = 0.0
+    loop b in 0..blocks {
+        release = m.max_f64(reduction[b],release*0.9847)
+        reduction[b] = release
+    }
+    loop k in 0..blocks {
+        let b = blocks-k-1
+        reduction[b] = m.max_f64(reduction[b],reduction[b+1]-0.040)
+    }
+    loop b in 0..blocks {
+        let start = 1.0-m.max_f64(reduction[b],reduction[if b==0 { 0 } else { b-1 }])
+        let end = 1.0-m.max_f64(reduction[b],reduction[b+1])
+        loop j in 0..48 {
+            let g = dsp.lerp(start,end,(j as f64)/48.0)
+            let i = b*96+2*j
+            if i>=frames*2 { break }
+            buf[i] *= g as f32
+            buf[i+1] *= g as f32
+        }
+    }
+    return true
+}
+
+// PCM24 for the distribution master. Keep quantization noise independent
+// of the signal with deterministic triangular dither at one LSB.
+fn word(buf: *u8, i: i64, n: i64) {
+    loop j in 0..4 { buf[i+j] = ((n >> (j*8)) & 255) as u8 }
+}
+
+up fn write_master(out: club.Bus, path: str) -> bool {
+    let frames = out.n
+    let buf = out.a
+    let bytes = 6*frames
+    let data = mem.alloc_array[u8](&mem.heap,bytes+44)
+    defer mem.free_array[u8](&mem.heap,data,bytes+44)
+    word(data,0,0x46464952) // RIFF
+    word(data,4,bytes+36)
+    word(data,8,0x45564157) // WAVE
+    word(data,12,0x20746D66) // fmt
+    word(data,16,16)
+    word(data,20,0x00020001) // stereo PCM
+    word(data,24,48000)
+    word(data,28,288000)
+    word(data,32,0x00180006) // six-byte frames, 24 bits
+    word(data,36,0x61746164) // data
+    word(data,40,bytes)
+    var rng = dsp.NoiseGen.init(20441)
+    loop i in 0..(2*frames) {
+        let x = buf[i] as f64
+        if !dsp.is_finite(x) || m.abs_f64(x)>0.99999 { return false }
+        let r1 = rng.unit()
+        let r2 = rng.unit()
+        let n = m.floor(x*8388608.0+0.5+r1-r2) as i64
+        data[44+3*i] = (n & 255) as u8
+        data[45+3*i] = ((n >> 8) & 255) as u8
+        data[46+3*i] = ((n >> 16) & 255) as u8
+    }
+    let wrote = fs.write_file(path,data[0..(bytes+44)]) catch { return false }
+    return wrote==bytes+44
+}

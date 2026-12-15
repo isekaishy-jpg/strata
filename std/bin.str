@@ -1,0 +1,727 @@
+//! Zero-copy little-endian & big-endian binary Reader and dynamic Writer, for integers, `f32` and `f64` (as their IEEE 754 bits), bytes, strings and LEB128.
+//! Designed for parsing/emitting PE32+, COFF, and binary network protocols in Strata.
+
+use std.vec
+use std.mem
+use std.math
+test use std.str as s
+test use std.testing
+
+up type BinErr =
+    | Eof
+    | InvalidSeek
+    | Overflow
+
+up type Reader = {
+    ptr: *u8,
+    len: i64,
+    pos: i64 = 0,
+}
+
+up fn Reader.new(data: []u8) -> Reader {
+    return Reader { ptr: data.ptr, len: data.len, pos: 0 }
+}
+
+up fn Reader.from_str(s: str) -> Reader {
+    return Reader { ptr: s.ptr, len: s.len, pos: 0 }
+}
+
+up fn Reader.remaining(r: *Reader) -> i64 {
+    return r.len - r.pos
+}
+
+// Every length check below compares against `r.len - r.pos`, never `r.pos + n`: a length
+// taken from untrusted input can be large enough for that sum to wrap round and pass.
+
+up fn Reader.seek(r: *Reader, offset: i64) -> i64 ! BinErr {
+    if offset < 0 || offset > r.len {
+        return err(BinErr.InvalidSeek)
+    }
+    r.pos = offset
+    return ok(r.pos)
+}
+
+up fn Reader.skip(r: *Reader, n: i64) -> i64 ! BinErr {
+    if n < 0 || n > r.len - r.pos {
+        return err(BinErr.Eof)
+    }
+    r.pos += n
+    return ok(r.pos)
+}
+
+up fn Reader.read_u8(r: *Reader) -> u8 ! BinErr {
+    if r.len - r.pos < 1 {
+        return err(BinErr.Eof)
+    }
+    let v = r.ptr[r.pos]
+    r.pos += 1
+    return ok(v)
+}
+
+up fn Reader.read_u16_le(r: *Reader) -> u16 ! BinErr {
+    if r.len - r.pos < 2 {
+        return err(BinErr.Eof)
+    }
+    let b0 = r.ptr[r.pos] as u64
+    let b1 = r.ptr[r.pos + 1] as u64
+    r.pos += 2
+    return ok((b0 | (b1 << 8)) as u16)
+}
+
+up fn Reader.read_u32_le(r: *Reader) -> u32 ! BinErr {
+    if r.len - r.pos < 4 {
+        return err(BinErr.Eof)
+    }
+    let b0 = r.ptr[r.pos] as u64
+    let b1 = r.ptr[r.pos + 1] as u64
+    let b2 = r.ptr[r.pos + 2] as u64
+    let b3 = r.ptr[r.pos + 3] as u64
+    r.pos += 4
+    return ok((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) as u32)
+}
+
+up fn Reader.read_u64_le(r: *Reader) -> u64 ! BinErr {
+    if r.len - r.pos < 8 {
+        return err(BinErr.Eof)
+    }
+    let lo = (try r.read_u32_le()) as u64
+    let hi = (try r.read_u32_le()) as u64
+    return ok(lo | (hi << 32))
+}
+
+up fn Reader.read_u16_be(r: *Reader) -> u16 ! BinErr {
+    if r.len - r.pos < 2 {
+        return err(BinErr.Eof)
+    }
+    let b0 = r.ptr[r.pos] as u64
+    let b1 = r.ptr[r.pos + 1] as u64
+    r.pos += 2
+    return ok(((b0 << 8) | b1) as u16)
+}
+
+up fn Reader.read_u32_be(r: *Reader) -> u32 ! BinErr {
+    if r.len - r.pos < 4 {
+        return err(BinErr.Eof)
+    }
+    let b0 = r.ptr[r.pos] as u64
+    let b1 = r.ptr[r.pos + 1] as u64
+    let b2 = r.ptr[r.pos + 2] as u64
+    let b3 = r.ptr[r.pos + 3] as u64
+    r.pos += 4
+    return ok(((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) as u32)
+}
+
+up fn Reader.read_u64_be(r: *Reader) -> u64 ! BinErr {
+    if r.len - r.pos < 8 {
+        return err(BinErr.Eof)
+    }
+    let hi = (try r.read_u32_be()) as u64
+    let lo = (try r.read_u32_be()) as u64
+    return ok((hi << 32) | lo)
+}
+
+// Floats are their IEEE 754 bits, read as the integer of their size: the value exactly as it
+// was written, `-0.0` and a NaN's payload too.
+
+/// The `f32` whose bits are the next four bytes, least significant first.
+up fn Reader.read_f32_le(r: *Reader) -> f32 ! BinErr {
+    return ok(math.f32_from_bits(try r.read_u32_le()))
+}
+
+/// The `f32` whose bits are the next four bytes, most significant first.
+up fn Reader.read_f32_be(r: *Reader) -> f32 ! BinErr {
+    return ok(math.f32_from_bits(try r.read_u32_be()))
+}
+
+/// The `f64` whose bits are the next eight bytes, least significant first.
+up fn Reader.read_f64_le(r: *Reader) -> f64 ! BinErr {
+    return ok(math.f64_from_bits(try r.read_u64_le()))
+}
+
+/// The `f64` whose bits are the next eight bytes, most significant first.
+up fn Reader.read_f64_be(r: *Reader) -> f64 ! BinErr {
+    return ok(math.f64_from_bits(try r.read_u64_be()))
+}
+
+up fn Reader.read_bytes(r: *Reader, n: i64) -> []u8 ! BinErr {
+    if n < 0 || n > r.len - r.pos {
+        return err(BinErr.Eof)
+    }
+    let start = r.pos
+    r.pos += n
+    return ok(r.ptr[start..r.pos])
+}
+
+up fn Reader.read_str(r: *Reader, n: i64) -> str ! BinErr {
+    if n < 0 || n > r.len - r.pos {
+        return err(BinErr.Eof)
+    }
+    let start = r.pos
+    r.pos += n
+    return ok(r.ptr[start..r.pos])
+}
+
+// Reads a fixed-size N-byte field and trims at the first NUL byte (e.g. COFF/PE section names).
+up fn Reader.read_cstr_fixed(r: *Reader, n: i64) -> str ! BinErr {
+    if n < 0 || n > r.len - r.pos {
+        return err(BinErr.Eof)
+    }
+    let start = r.pos
+    var end = start
+    loop end < start + n && r.ptr[end] != 0 {
+        end += 1
+    }
+    r.pos += n
+    return ok(r.ptr[start..end])
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Binary Writer
+// ---------------------------------------------------------------------------
+
+up type Writer = {
+    buf: vec.Vec[u8],
+}
+
+up fn Writer.new(alloc: mem.Allocator, cap: i64) -> Writer {
+    var b = vec.Vec.new[u8](alloc)
+    if cap > 0 {
+        b.reserve(cap)
+    }
+    return Writer { buf: b }
+}
+
+up fn Writer.free(w: *Writer) {
+    w.buf.free()
+}
+
+up fn Writer.len(w: *Writer) -> i64 {
+    return w.buf.len
+}
+
+up fn Writer.bytes(w: *Writer) -> []u8 {
+    return w.buf.slice()
+}
+
+up fn Writer.write_u8(w: *Writer, v: u8) {
+    w.buf.push(v)
+}
+
+/// Make room for `n` more bytes and give where they start (BUG 203: a byte at a time, each
+/// checking for room, took two and a half times as long; BUG 244: so did the integers).
+fn Writer.extend(w: *Writer, n: i64) -> *u8 {
+    w.buf.reserve(n)
+    let at = &w.buf.ptr[w.buf.len]
+    w.buf.len += n
+    return at
+}
+
+up fn Writer.write_u16_le(w: *Writer, v: u16) {
+    let x = v as u64
+    let p = w.extend(2)
+    p[0] = (x & 0xff) as u8
+    p[1] = ((x >> 8) & 0xff) as u8
+}
+
+up fn Writer.write_u32_le(w: *Writer, v: u32) {
+    let x = v as u64
+    let p = w.extend(4)
+    p[0] = (x & 0xff) as u8
+    p[1] = ((x >> 8) & 0xff) as u8
+    p[2] = ((x >> 16) & 0xff) as u8
+    p[3] = ((x >> 24) & 0xff) as u8
+}
+
+up fn Writer.write_u64_le(w: *Writer, v: u64) {
+    let x = v
+    let p = w.extend(8)
+    p[0] = (x & 0xff) as u8
+    p[1] = ((x >> 8) & 0xff) as u8
+    p[2] = ((x >> 16) & 0xff) as u8
+    p[3] = ((x >> 24) & 0xff) as u8
+    p[4] = ((x >> 32) & 0xff) as u8
+    p[5] = ((x >> 40) & 0xff) as u8
+    p[6] = ((x >> 48) & 0xff) as u8
+    p[7] = ((x >> 56) & 0xff) as u8
+}
+
+up fn Writer.write_u16_be(w: *Writer, v: u16) {
+    let x = v as u64
+    let p = w.extend(2)
+    p[0] = ((x >> 8) & 0xff) as u8
+    p[1] = (x & 0xff) as u8
+}
+
+up fn Writer.write_u32_be(w: *Writer, v: u32) {
+    let x = v as u64
+    let p = w.extend(4)
+    p[0] = ((x >> 24) & 0xff) as u8
+    p[1] = ((x >> 16) & 0xff) as u8
+    p[2] = ((x >> 8) & 0xff) as u8
+    p[3] = (x & 0xff) as u8
+}
+
+up fn Writer.write_u64_be(w: *Writer, v: u64) {
+    let x = v
+    let p = w.extend(8)
+    p[0] = ((x >> 56) & 0xff) as u8
+    p[1] = ((x >> 48) & 0xff) as u8
+    p[2] = ((x >> 40) & 0xff) as u8
+    p[3] = ((x >> 32) & 0xff) as u8
+    p[4] = ((x >> 24) & 0xff) as u8
+    p[5] = ((x >> 16) & 0xff) as u8
+    p[6] = ((x >> 8) & 0xff) as u8
+    p[7] = (x & 0xff) as u8
+}
+
+/// `v`'s four bytes of IEEE 754 bits, least significant first.
+up fn Writer.write_f32_le(w: *Writer, v: f32) {
+    w.write_u32_le(math.f32_to_bits(v))
+}
+
+/// `v`'s four bytes of IEEE 754 bits, most significant first.
+up fn Writer.write_f32_be(w: *Writer, v: f32) {
+    w.write_u32_be(math.f32_to_bits(v))
+}
+
+/// `v`'s eight bytes of IEEE 754 bits, least significant first.
+up fn Writer.write_f64_le(w: *Writer, v: f64) {
+    w.write_u64_le(math.f64_to_bits(v))
+}
+
+/// `v`'s eight bytes of IEEE 754 bits, most significant first.
+up fn Writer.write_f64_be(w: *Writer, v: f64) {
+    w.write_u64_be(math.f64_to_bits(v))
+}
+
+up fn Writer.write_bytes(w: *Writer, data: []u8) {
+    if data.len == 0 { return }
+    mem.copy_bytes(w.extend(data.len), data.ptr, data.len)
+}
+
+up fn Writer.write_str(w: *Writer, s: str) {
+    if s.len == 0 { return }
+    mem.copy_bytes(w.extend(s.len), s.ptr, s.len)
+}
+
+up fn Writer.write_zeros(w: *Writer, count: i64) {
+    if count <= 0 { return }
+    let at = w.extend(count)
+    loop i in 0..count { at[i] = 0 }
+}
+
+// ---------------------------------------------------------------------------
+// ZigZag & LEB128 Variable-Length Integer Encoding (DWARF / WASM / Protobuf)
+// ---------------------------------------------------------------------------
+
+/// ZigZag-encode a signed 64-bit integer to an unsigned 64-bit integer
+/// (`0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, ...`).
+up fn zigzag_encode(v: i64) -> u64 {
+    return ((v << 1) ^ (v >> 63)) as u64
+}
+
+/// ZigZag-decode an unsigned 64-bit integer back to a signed 64-bit integer.
+up fn zigzag_decode(v: u64) -> i64 {
+    return ((v >> 1) as i64) ^ (-((v & 1) as i64))
+}
+
+/// Write an unsigned 64-bit integer in ULEB128 varint encoding (1..10 bytes).
+up fn Writer.write_uleb128(w: *Writer, v: u64) {
+    var x = v
+    loop {
+        var b = (x & 0x7f) as u8
+        x = x >> 7
+        if x != 0 {
+            b = b | 0x80
+        }
+        w.write_u8(b)
+        if x == 0 {
+            break
+        }
+    }
+}
+
+/// Read an unsigned 64-bit ULEB128 varint. Returns `BinErr.Overflow` if > 64 bits.
+up fn Reader.read_uleb128(r: *Reader) -> u64 ! BinErr {
+    var result: u64 = 0
+    var shift: u64 = 0
+    loop {
+        let b = try r.read_u8()
+        if shift == 63 && b > 1 {
+            return err(BinErr.Overflow)
+        }
+        result = result | (((b & 0x7f) as u64) << shift)
+        if (b & 0x80) == 0 {
+            return ok(result)
+        }
+        shift += 7
+        if shift > 63 {
+            return err(BinErr.Overflow)
+        }
+    }
+    return ok(result)
+}
+
+/// Write a signed 64-bit integer in SLEB128 varint encoding (1..10 bytes).
+up fn Writer.write_sleb128(w: *Writer, v: i64) {
+    var x = v
+    loop {
+        var b = (x & 0x7f) as u8
+        x = x >> 7
+        let sign_bit = (b & 0x40) != 0
+        let done = (x == 0 && !sign_bit) || (x == -1 && sign_bit)
+        if !done {
+            b = b | 0x80
+        }
+        w.write_u8(b)
+        if done {
+            break
+        }
+    }
+}
+
+/// Read a signed 64-bit SLEB128 varint. Returns `BinErr.Overflow` if > 64 bits.
+up fn Reader.read_sleb128(r: *Reader) -> i64 ! BinErr {
+    var result: u64 = 0
+    var shift: u64 = 0
+    loop {
+        let b = try r.read_u8()
+        if shift == 63 {
+            // Final 10th byte must be 0x00 (positive) or 0x7f (negative)
+            if b != 0 && b != 0x7f {
+                return err(BinErr.Overflow)
+            }
+        }
+        result = result | (((b & 0x7f) as u64) << shift)
+        shift += 7
+        if (b & 0x80) == 0 {
+            if shift < 64 && (b & 0x40) != 0 {
+                result = result | (~(0 as u64) << shift)
+            }
+            return ok(result as i64)
+        }
+        if shift > 63 {
+            return err(BinErr.Overflow)
+        }
+    }
+    return ok(result as i64)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+// The error `r` ended with, or null when it succeeded.
+test fn error_of[T](r: void ! T) -> ?T {
+    r catch |e| { return e }
+    return null
+}
+
+test fn roundtrip() -> void ! BinErr {
+    var w = Writer.new(&testing.alloc, 64)
+    defer w.free()
+
+    w.write_u8(0x4d)
+    w.write_u8(0x5a)
+    w.write_u16_le(0x8664)
+    w.write_u32_le(0x00004550)
+    w.write_u64_le(0x0102030405060708)
+    w.write_u16_be(0x1234)
+    w.write_u32_be(0xdeadbeef)
+    w.write_u64_be(0x1122334455667788)
+    w.write_str(".text")
+    w.write_zeros(3)
+
+    let data = w.bytes()
+    var r = Reader.new(data)
+
+    let m0 = try r.read_u8()
+    let m1 = try r.read_u8()
+    assert(m0 == 0x4d && m1 == 0x5a)
+    assert((try r.read_u16_le()) == 0x8664)
+    assert((try r.read_u32_le()) == 0x00004550)
+    assert((try r.read_u64_le()) == 0x0102030405060708)
+    assert((try r.read_u16_be()) == 0x1234)
+    assert((try r.read_u32_be()) == 0xdeadbeef)
+    assert((try r.read_u64_be()) == 0x1122334455667788)
+
+    let sec = try r.read_cstr_fixed(8)
+    assert(s.eq(sec, ".text"))
+    assert(r.remaining() == 0)
+
+    // Verify EOF error on past-the-end read
+    let eof_hit = r.read_u8() catch { 255 as u8 }
+    assert(eof_hit == 255)
+
+    // Seek back to offset 2 and re-read u16_le
+    let _ = try r.seek(2)
+    assert((try r.read_u16_le()) == 0x8664)
+
+    out(sec)
+    out(" len=")
+    outln_i64(data.len)
+    return ok()
+}
+
+test "bin reader writer le be" {
+    assert(error_of(roundtrip()) == null)
+    assert(same_text(printed(), ".text len=38\n"))
+}
+
+test "bin leb128 and zigzag" {
+    // 1. ZigZag canonical mappings & round-trip
+    assert(zigzag_encode(0) == 0 && zigzag_decode(0) == 0)
+    assert(zigzag_encode(-1) == 1 && zigzag_decode(1) == -1)
+    assert(zigzag_encode(1) == 2 && zigzag_decode(2) == 1)
+    assert(zigzag_encode(-2) == 3 && zigzag_decode(3) == -2)
+    assert(zigzag_decode(zigzag_encode(9876543210123)) == 9876543210123)
+    assert(zigzag_decode(zigzag_encode(-9876543210123)) == -9876543210123)
+
+    // 2. ULEB128 exact DWARF vector (624485 -> E5 8E 26) & boundaries
+    var wu = Writer.new(&testing.alloc, 64)
+    defer wu.free()
+    wu.write_uleb128(624485)
+    let u3 = wu.bytes()
+    assert(u3.len == 3 && u3[0] == 0xe5 && u3[1] == 0x8e && u3[2] == 0x26)
+    wu.write_uleb128(0)
+    wu.write_uleb128(127)
+    wu.write_uleb128(128)
+    wu.write_uleb128(0xffffffffffffffff)
+
+    var ru = Reader.new(wu.bytes())
+    assert((ru.read_uleb128() catch { assert(false)
+    return }) == 624485)
+    assert((ru.read_uleb128() catch { assert(false)
+    return }) == 0)
+    assert((ru.read_uleb128() catch { assert(false)
+    return }) == 127)
+    assert((ru.read_uleb128() catch { assert(false)
+    return }) == 128)
+    assert((ru.read_uleb128() catch { assert(false)
+    return }) == 0xffffffffffffffff)
+    assert(ru.remaining() == 0)
+
+    // 3. SLEB128 exact DWARF vector (-123456 -> C0 BB 78) & boundaries
+    var ws = Writer.new(&testing.alloc, 64)
+    defer ws.free()
+    ws.write_sleb128(-123456)
+    let s3 = ws.bytes()
+    assert(s3.len == 3 && s3[0] == 0xc0 && s3[1] == 0xbb && s3[2] == 0x78)
+    ws.write_sleb128(0)
+    ws.write_sleb128(-1)
+    ws.write_sleb128(63)
+    ws.write_sleb128(-64)
+    ws.write_sleb128(64)
+    ws.write_sleb128(-65)
+    ws.write_sleb128(0x7fffffffffffffff)
+    ws.write_sleb128(-0x7fffffffffffffff)
+
+    var rs = Reader.new(ws.bytes())
+    assert((rs.read_sleb128() catch { assert(false)
+    return }) == -123456)
+    assert((rs.read_sleb128() catch { assert(false)
+    return }) == 0)
+    assert((rs.read_sleb128() catch { assert(false)
+    return }) == -1)
+    assert((rs.read_sleb128() catch { assert(false)
+    return }) == 63)
+    assert((rs.read_sleb128() catch { assert(false)
+    return }) == -64)
+    assert((rs.read_sleb128() catch { assert(false)
+    return }) == 64)
+    assert((rs.read_sleb128() catch { assert(false)
+    return }) == -65)
+    assert((rs.read_sleb128() catch { assert(false)
+    return }) == 0x7fffffffffffffff)
+    assert((rs.read_sleb128() catch { assert(false)
+    return }) == -0x7fffffffffffffff)
+    assert(rs.remaining() == 0)
+
+    // 4. Error handling: Eof & Overflow
+    var errs: i64 = 0
+    var trunc: [2]u8 = [0x80, 0x80]
+    var rt = Reader.new(trunc[0..2])
+    let _ = rt.read_uleb128() catch |e| {
+        if e == BinErr.Eof { errs += 1 }
+        0
+    }
+    var ovf: [10]u8 = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]
+    var ro = Reader.new(ovf[0..10])
+    let _ = ro.read_uleb128() catch |e| {
+        if e == BinErr.Overflow { errs += 1 }
+        0
+    }
+    assert(errs == 2)
+
+    outln("leb128_ok")
+    assert(same_text(printed(), "leb128_ok\n"))
+}
+
+test fn report(label: str, failed: bool, r: *Reader) {
+    out(label)
+    out(if failed { " Eof pos " } else { " ok pos " })
+    outln_i64(r.pos)
+}
+
+test fn bytes_fail(r: *Reader, n: i64) -> bool {
+    let _ = r.read_bytes(n) catch { return true }
+    return false
+}
+
+test fn str_fail(r: *Reader, n: i64) -> bool {
+    let _ = r.read_str(n) catch { return true }
+    return false
+}
+
+test fn cstr_fail(r: *Reader, n: i64) -> bool {
+    let _ = r.read_cstr_fixed(n) catch { return true }
+    return false
+}
+
+test fn skip_fail(r: *Reader, n: i64) -> bool {
+    let _ = r.skip(n) catch { return true }
+    return false
+}
+
+test fn u8_fail(r: *Reader) -> bool {
+    let _ = r.read_u8() catch { return true }
+    return false
+}
+
+test fn u16_le_fail(r: *Reader) -> bool {
+    let _ = r.read_u16_le() catch { return true }
+    return false
+}
+
+test fn u32_le_fail(r: *Reader) -> bool {
+    let _ = r.read_u32_le() catch { return true }
+    return false
+}
+
+test fn u64_be_fail(r: *Reader) -> bool {
+    let _ = r.read_u64_be() catch { return true }
+    return false
+}
+
+test "bug64 bin reader rejects lengths that overflow" {
+    var r = Reader.from_str("ABCDEFGH")
+    let _ = r.read_u8() catch { assert(false)
+    return }
+    // i64 max, a length whose sum with the position is exactly i64 min, and one too many.
+    let sizes: [3]i64 = [0x7fffffffffffffff, 0x7fffffffffffffff - 1, 8]
+    loop i in 0..3 {
+        let n = sizes[i]
+        report("read_bytes", bytes_fail(&r, n), &r)
+        report("read_str", str_fail(&r, n), &r)
+        report("read_cstr_fixed", cstr_fail(&r, n), &r)
+        report("skip", skip_fail(&r, n), &r)
+    }
+    report("read_bytes -1", bytes_fail(&r, -1), &r)
+
+    // What is really there can still be read, up to the last byte.
+    let rest = r.read_bytes(7) catch { assert(false)
+    return }
+    out("rest ")
+    out_i64(rest.len)
+    out(" ")
+    outln(rest)
+    report("read_u8 at end", u8_fail(&r), &r)
+    report("read_bytes 0 at end", bytes_fail(&r, 0), &r)
+
+    var short = Reader.from_str("xyz")
+    report("read_u32_le of 3", u32_le_fail(&short), &short)
+    report("read_u64_be of 3", u64_be_fail(&short), &short)
+    let w = short.read_u16_be() catch { assert(false)
+    return }
+    out("read_u16_be ")
+    outln_i64(w as i64)
+    report("read_u16_le of 1", u16_le_fail(&short), &short)
+    assert(same_text(printed(), "read_bytes Eof pos 1\nread_str Eof pos 1\nread_cstr_fixed Eof pos 1\nskip Eof pos 1\nread_bytes Eof pos 1\nread_str Eof pos 1\nread_cstr_fixed Eof pos 1\nskip Eof pos 1\nread_bytes Eof pos 1\nread_str Eof pos 1\nread_cstr_fixed Eof pos 1\nskip Eof pos 1\nread_bytes -1 Eof pos 1\nrest 7 BCDEFGH\nread_u8 at end Eof pos 8\nread_bytes 0 at end ok pos 8\nread_u32_le of 3 Eof pos 0\nread_u64_be of 3 Eof pos 0\nread_u16_be 30841\nread_u16_le of 1 Eof pos 2\n"))
+}
+
+test "bin floats are written and read as their bits" {
+    var w = Writer.new(&testing.alloc, 8)
+    defer w.free()
+    let one: f32 = 1.0
+    w.write_f32_le(one)
+    w.write_f32_be(one)
+    w.write_f64_le(math.PI)
+    w.write_f64_be(-2.5)
+    // A NaN with a payload and a negative zero, which only their bits tell apart.
+    w.write_f64_le(math.f64_from_bits(0x7FF8000000000123))
+    w.write_f32_be(math.f32_from_bits(0x80000000))
+    let b = w.bytes()
+    assert(b.len == 4 + 4 + 8 + 8 + 8 + 4)
+    // 1.0 is 0x3F800000; pi is 0x400921FB54442D18; -2.5 is 0xC004000000000000.
+    assert(b[0] == 0x00 && b[1] == 0x00 && b[2] == 0x80 && b[3] == 0x3F)
+    assert(b[4] == 0x3F && b[5] == 0x80 && b[6] == 0x00 && b[7] == 0x00)
+    assert(b[8] == 0x18 && b[15] == 0x40)
+    assert(b[16] == 0xC0 && b[17] == 0x04 && b[23] == 0x00)
+    var r = Reader.new(b)
+    assert((r.read_f32_le() catch { 0.0 }) == one)
+    assert((r.read_f32_be() catch { 0.0 }) == one)
+    assert((r.read_f64_le() catch { 0.0 }) == math.PI)
+    assert((r.read_f64_be() catch { 0.0 }) == -2.5)
+    assert(math.f64_to_bits(r.read_f64_le() catch { 0.0 }) == 0x7FF8000000000123)
+    assert(math.f32_to_bits(r.read_f32_be() catch { 0.0 }) == 0x80000000)
+    assert(r.remaining() == 0)
+    // Too few bytes left is the end of the input (the reads' only error), and reads nothing.
+    var short = Reader.new(b[0..3])
+    let none: f32 = 99.0
+    assert((short.read_f32_le() catch { none }) == none)
+    assert(short.remaining() == 3)
+    var seven = Reader.new(b[0..7])
+    assert((seven.read_f64_be() catch { 99.0 }) == 99.0)
+    assert(seven.remaining() == 7)
+}

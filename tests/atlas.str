@@ -1,0 +1,402 @@
+use std.mem
+use kit.text.atlas
+use kit.ui.textarea
+use kit.window.event
+use kit.text.glyph
+use kit.text.font
+use kit.text.runs
+use kit.text.paragraph
+use kit.text.typography as ty
+use kit.pixelbuffer.buffer
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.windows.Win32.Foundation as fnd
+use std.testing
+
+// The value of a `?T` the test expects to be there.
+fn some(v: ?i64) -> i64 {
+    assert(v != null)
+    return v
+}
+fn some32(v: ?i32) -> i32 {
+    assert(v != null)
+    return v
+}
+// Whether two `?T`s are both null or hold the same value.
+fn same(a: ?i64, b: ?i64) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+fn same32(a: ?i32, b: ?i32) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return a == b
+}
+
+
+// The page a region or quad is on, which the test expects it to have.
+fn on_page(page: ?i32) -> i32 {
+    assert(page != null)
+    return page
+}
+
+test "padded A8 masks pack across shelves and dirty uploads are revision checked" {
+    var a = atlas.Atlas.new(&testing.alloc)
+    defer a.free()
+    assert(a.init(12, 8, 1) && a.count == 0)
+    var bytes: [8]u8 = [1, 2, 99, 99, 3, 4, 99, 99]
+    var m = glyph.Mask { data: &bytes[0], width: 2, height: 2, stride: 4, left: -2, top: 5, advance_x: 6 }
+    var r = atlas.Region {}
+    assert(a.put(1, 1, &m, &r) && a.valid(r))
+    assert(r.x == 1 && r.y == 1 && on_page(r.page) == 0 && r.left == -2 && r.advance_x == 6)
+    assert(r.u1 == 0.25 as f32 && r.v0 == 0.125 as f32)
+    var u = atlas.Upload {}
+    assert(a.pending(0, &u) && u.stride == 12 && u.bounds.right == 12 && u.bounds.bottom == 8)
+    assert(u.data_of()[13] == 1 && u.data_of()[14] == 2 && u.data_of()[25] == 3 && u.data_of()[26] == 4)
+    assert(u.data_of()[0] == 0 && u.data_of()[12] == 0 && u.data_of()[15] == 0 && u.data_of()[38] == 0)
+    assert(a.ack(u) && !a.ack(u) && !a.pending(0, &u))
+    var view = glyph.Mask {}
+    assert(a.mask(r, &view) && view.stride == 12 && view.data_of()[13] == 4)
+    var next = atlas.Region {}
+    assert(a.put(1, 2, &m, &next) && a.pending(0, &u))
+    assert(u.bounds.left == 4 && u.bounds.right == 8 && u.bounds.bottom == 4 && u.data_of()[13] == 1)
+    assert(a.put(1, 3, &m, &next) && !a.ack(u))
+    assert(a.pending(0, &u) && u.bounds.left == 4 && u.bounds.right == 12 && a.ack(u))
+    assert(a.put(1, 4, &m, &next) && next.x == 1 && next.y == 5)
+    assert(a.pending(0, &u) && u.bounds.top == 4 && u.bounds.bottom == 8 && a.ack(u))
+    assert(a.put(1, 1, &m, &next) && next.x == r.x && a.hits == 1 && !a.pending(0, &u))
+    a.invalidate_uploads()
+    assert(a.pending(0, &u) && u.bounds.top == 0 && u.bounds.right == 12 && a.valid(r))
+}
+
+test "least recently used pages recycle safely across pinned frames and stale uploads" {
+    var a = atlas.Atlas.new(&testing.alloc)
+    defer a.free()
+    assert(!a.init(2, 4, 1) && a.init(4, 4, 2))
+    var bytes: [4]u8 = [33, 44, 55, 66]
+    var m = glyph.Mask { data: &bytes[0], width: 2, height: 2, stride: 2 }
+    var first = atlas.Region {}
+    var second = atlas.Region {}
+    var third = atlas.Region {}
+    assert(a.put(1, 1, &m, &first) && a.put(1, 514, &m, &second))
+    var u = atlas.Upload {}
+    assert(a.pending(on_page(second.page), &u))
+    assert(a.begin_frame() && !a.begin_frame() && !a.init(8, 8, 1))
+    assert(a.retain(first) && a.retain(second))
+    assert(!a.put(1, 3, &m, &third) && a.evictions == 0 && a.entries == 2)
+    a.end_frame()
+    assert(a.put(1, 1, &m, &first))
+    var alias = glyph.Mask {}
+    assert(a.mask(second, &alias) && a.put(1, 3, &alias, &third))
+    assert(a.evictions == 1 && a.entries == 2 && on_page(third.page) == on_page(second.page))
+    assert(a.valid(first) && !a.valid(second) && a.valid(third) && !a.ack(u))
+    assert(!a.mask(second, &alias) && a.mask(third, &alias) && alias.data_of()[5] == 66)
+    assert(a.pending(on_page(third.page), &u) && u.bounds.right == 4 && u.bounds.bottom == 4)
+    assert(a.begin_frame() && !a.retain(second) && a.retain(first))
+    var fourth = atlas.Region {}
+    assert(a.put(3, 3, &m, &fourth) && !a.valid(third) && a.valid(first))
+    a.end_frame()
+    var bad = glyph.Mask { data: &bytes[0], width: 3, height: 2, stride: 3 }
+    assert(!a.put(1, 9, &bad, &third) && a.valid(first) && a.valid(fourth))
+    assert(a.init(4, 4, 1) && a.put(1, 1, &m, &third) && !a.valid(first) && !a.valid(fourth))
+}
+
+test "native glyph pages preserve mask metrics and distinguish reloaded fonts and sizes" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    var a = atlas.Atlas.new(&testing.alloc)
+    defer a.free()
+    assert(a.init(128, 128, 2))
+    let spec = font.Spec { family: "Segoe UI", size: 28.0 }
+    assert(face.load(dc, spec, 1.0))
+    var space = atlas.Region {}
+    assert(a.get(dc, &face, some32(face.glyph_index(dc, 32)), &space))
+    assert(space.page == null && space.advance_x > 0 && a.count == 0)
+    let id = some32(face.glyph_index(dc, 65))
+    var original = atlas.Region {}
+    assert(a.get(dc, &face, id, &original))
+    let native = face.rasterize(dc, id)
+    assert(native != null)
+    var view = glyph.Mask {}
+    assert(a.mask(original, &view) && view.width == native.width && view.height == native.height)
+    assert(view.left == native.left && view.top == native.top && view.advance_x == native.advance_x)
+    loop y in 0..view.height as i64 {
+        loop x in 0..view.width as i64 {
+            assert(view.data_of()[y * view.stride as i64 + x] == native.data_of()[y * native.stride as i64 + x])
+        }
+    }
+    let calls = face.glyphs.hits + face.glyphs.misses
+    var same = atlas.Region {}
+    assert(a.get(dc, &face, id, &same) && a.hits == 1 && face.glyphs.hits + face.glyphs.misses == calls)
+    assert(!face.load(dc, font.Spec { size: 0.0 }, 1.0) && a.get(dc, &face, id, &same) && a.hits == 2)
+    assert(face.load(dc, spec, 1.5))
+    var big = atlas.Region {}
+    assert(a.get(dc, &face, id, &big) && big.height > original.height && a.entries == 2)
+    assert(a.valid(original) && a.valid(big))
+}
+
+// Simulate a renderer using only upload data and public texture coordinates.
+fn compare_pixels(a: *atlas.Atlas, batch: *atlas.Batch, ink: *runs.Paragraph, clip: atlas.Rect) {
+    var reference = buffer.PixelBuffer.new(&testing.alloc)
+    var drawn = buffer.PixelBuffer.new(&testing.alloc)
+    defer reference.free()
+    defer drawn.free()
+    assert(reference.resize(210, 135) && drawn.resize(210, 135))
+    let rgb: u32 = 0xDCF3A8
+    let box = fnd.RECT { left: clip.left, top: clip.top, right: clip.right, bottom: clip.bottom }
+    assert(ink.draw(reference.pixels, -3, 4, rgb, 255, box))
+    loop i in 0..batch.count {
+        let q = batch.quads_of()[i]
+        var u = atlas.Upload {}
+        assert(a.pending(on_page(q.page), &u) && u.generation == q.generation && u.bounds.left == 0 && u.bounds.top == 0)
+        let tx = (q.u0 * a.width as f32) as i64
+        let ty0 = (q.v0 * a.height as f32) as i64
+        assert((q.u1 * a.width as f32) as i64 - tx == (q.right - q.left) as i64)
+        assert((q.v1 * a.height as f32) as i64 - ty0 == (q.bottom - q.top) as i64)
+        assert(q.left >= clip.left && q.top >= clip.top && q.right <= clip.right && q.bottom <= clip.bottom)
+        loop y in q.top as i64..q.bottom as i64 {
+            loop x in q.left as i64..q.right as i64 {
+                let alpha = u.data_of()[(ty0 + y - q.top as i64) * u.stride as i64 + tx + x - q.left as i64]
+                let at = 210 * y + x
+                drawn.pixels.data_of()[at] = glyph.blend(drawn.pixels.data_of()[at], rgb, alpha)
+            }
+        }
+    }
+    var inked: i64 = 0
+    loop i in 0..28350 {
+        assert(drawn.pixels.data_of()[i] == reference.pixels.data_of()[i])
+        if drawn.pixels.data_of()[i] != 0 { inked += 1 }
+    }
+    assert(inked > 100)
+}
+
+test "clipped visual quads reproduce software ink including RTL, baseline changes and ellipsis" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Segoe UI", size: 25.0 }, 1.0))
+    var layout = paragraph.Layout.new(&testing.alloc)
+    defer layout.free()
+    let f = ty.Format { width: 185, height: 122, wrap: false, overflow: ty.Overflow.Ellipsis }
+    let styles: [1]font.FaceSpan = [font.FaceSpan { start: 1, end: 2, face: &face, baseline: font.Baseline.Superscript }]
+    assert(layout.format_faces(dc, &face, "X2  café\tB\nשָׁלוֹם\nA long line that must truncate", f, styles[0..1]))
+    var ink = runs.Paragraph.new(&testing.alloc)
+    defer ink.free()
+    assert(ink.extract(&layout) && ink.marker.count > 0)
+    var a = atlas.Atlas.new(&testing.alloc)
+    defer a.free()
+    assert(a.init(64, 64, 8))
+    var batch = atlas.Batch.new(&testing.alloc)
+    defer batch.free()
+    let clip = atlas.Rect { left: 2, top: 12, right: 184, bottom: 120 }
+    assert(!batch.build(&a, &ink, -3, 4, clip))
+    assert(a.begin_frame() && batch.build(&a, &ink, -3, 4, clip))
+    assert(batch.count > 10 && a.count > 1)
+    compare_pixels(&a, &batch, &ink, clip)
+    a.end_frame()
+    assert(a.begin_frame() && batch.retain(&a))
+    a.end_frame()
+    assert(a.init(16, 16, 1) && a.begin_frame() && !batch.retain(&a))
+    assert(!batch.build(&a, &ink, -3, 4, clip) && batch.count == 0)
+    a.end_frame()
+}
+
+test "offscreen glyphs neither allocate nor pin pages needed for visible ink" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec { family: "Consolas", size: 30.0 }, 1.0))
+    var line = font.Line.new(&testing.alloc)
+    defer line.free()
+    assert(line.shape(dc, &f, "A  B  C", font.Direction.LeftToRight))
+    var ink = runs.GlyphLine.new(&testing.alloc)
+    defer ink.free()
+    assert(ink.extract(&line, 0))
+    let b = f.rasterize_scalar(dc, 66)
+    assert(b != null)
+    let c = f.rasterize_scalar(dc, 67)
+    assert(c != null)
+    let width = if b.width > c.width { b.width } else { c.width }
+    let height = if b.height > c.height { b.height } else { c.height }
+    var a = atlas.Atlas.new(&testing.alloc)
+    defer a.free()
+    assert(a.init(width + 2, height + 2, 1))
+    var batch = atlas.Batch.new(&testing.alloc)
+    defer batch.free()
+    let left = some32(line.caret_x(3))
+    let right = some32(line.caret_x(6))
+    let middle = atlas.Rect { left: left, right: right, bottom: 90 }
+    assert(a.begin_frame() && batch.build_line(&a, &ink, 0, 0, middle))
+    assert(batch.count == 1 && a.entries == 1 && a.evictions == 0)
+    a.end_frame()
+    let last = atlas.Rect { left: right, right: 250, bottom: 90 }
+    assert(a.begin_frame() && batch.build_line(&a, &ink, 0, 0, last))
+    assert(batch.count == 1 && a.evictions == 1)
+    a.end_frame()
+}
+
+// Emulate the backend using just page uploads and ordered commands. Leave uploads
+// pending so the same texture bytes can be sampled across several editor states.
+fn replay(a: *atlas.Atlas, batch: *atlas.Batch, dst: buffer.Pixels, clip: fnd.RECT) {
+    loop i in 0..batch.count {
+        let q = &batch.quads_of()[i]
+        assert(q.left >= clip.left && q.top >= clip.top && q.right <= clip.right && q.bottom <= clip.bottom)
+        assert(q.left < q.right && q.top < q.bottom)
+        var u = atlas.Upload {}
+        var tx: i64 = 0
+        var ty0: i64 = 0
+        if q.page != null {
+            assert(a.pending(on_page(q.page), &u) && u.generation == q.generation && u.bounds.left == 0 && u.bounds.top == 0)
+            tx = (q.u0 * a.width as f32 + 0.5 as f32) as i64
+            ty0 = (q.v0 * a.height as f32 + 0.5 as f32) as i64
+        } else { assert(q.page == null && q.generation == 0) }
+        loop y in q.top as i64..q.bottom as i64 {
+            loop x in q.left as i64..q.right as i64 {
+                var alpha = q.opacity
+                if q.page != null {
+                    let coverage = u.data_of()[(ty0 + y - q.top as i64) * u.stride as i64 + tx + x - q.left as i64]
+                    alpha = ((coverage as u32 * q.opacity as u32 + 127) / 255) as u8
+                }
+                let at = y * dst.stride as i64 + x
+                dst.data_of()[at] = glyph.blend(dst.data_of()[at], q.rgb, alpha)
+            }
+        }
+    }
+}
+
+fn compare_editor(area: *textarea.TextArea, a: *atlas.Atlas, batch: *atlas.Batch, snapshot: *runs.Paragraph,
+    p: runs.Paint, spans: []font.PaintSpan) {
+    var direct = buffer.PixelBuffer.new(&testing.alloc)
+    var replayed = buffer.PixelBuffer.new(&testing.alloc)
+    defer direct.free()
+    defer replayed.free()
+    assert(direct.resize(310, 165) && replayed.resize(310, 165))
+    direct.pixels.clear(0x212733)
+    replayed.pixels.clear(0x212733)
+    assert(area.draw_pixels(snapshot, direct.pixels, p, spans))
+    assert(a.begin_frame() && area.build_batch(snapshot, a, batch, p, spans))
+    assert(batch.count > 0 && batch.retain(a))
+    replay(a, batch, replayed.pixels, area.clip)
+    a.end_frame()
+    loop i in 0..51150 { assert(direct.pixels.data_of()[i] == replayed.pixels.data_of()[i]) }
+}
+
+test "ordered commands reproduce styled editor pixels, reversed selection, IME and the caret" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Segoe UI", size: 24.0 }, 1.0))
+    var area = textarea.TextArea.new(&testing.alloc)
+    defer area.free()
+    var ink = runs.Paragraph.new(&testing.alloc)
+    defer ink.free()
+    var a = atlas.Atlas.new(&testing.alloc)
+    defer a.free()
+    var batch = atlas.Batch.new(&testing.alloc)
+    defer batch.free()
+    assert(a.init(64, 64, 8))
+    let clip = fnd.RECT { left: 7, top: 9, right: 258, bottom: 132 }
+    assert(area.editor.load("ab\tCDE\r\nאב áZ"))
+    assert(area.prepare(dc, &face, clip, 3, font.Direction.LeftToRight))
+    area.focus()
+    let paint = runs.Paint { rgb: 0xFFD399, opacity: 177, selection_bg: 0x843956,
+        selection_rgb: 0x66FF88, ime_rgb: 0xC090FF }
+    let styles: [3]font.PaintSpan = [
+        font.PaintSpan { start: 0, end: 3, rgb: 0x00DDFF, underline: true, background: 0x334455 },
+        font.PaintSpan { start: 3, end: 6, rgb: 0xF233FF, strike: true, background: 0x433764 },
+        font.PaintSpan { start: 8, end: 10, rgb: 0xFFCDAA, underline: true }]
+    area.editor.value.anchor = 12
+    area.editor.value.caret = 4
+    compare_editor(&area, &a, &batch, &ink, paint, styles[0..3])
+    // The selected CRLF contributes the first solid, followed by the merged background through the tab.
+    assert(batch.quads_of()[0].page == null && batch.quads_of()[0].left == clip.left + area.layout.rows_of()[0].line.width)
+    assert(batch.quads_of()[1].page == null && batch.quads_of()[1].rgb == 0x334455)
+    assert(batch.quads_of()[1].right == clip.left + some32(area.layout.rows_of()[0].line.caret_x(3)))
+    var selected_ink = false
+    var selected_bg = false
+    var strike = false
+    loop i in 0..batch.count {
+        let q = batch.quads_of()[i]
+        assert(q.opacity == 177)
+        if q.page != null && q.rgb == paint.selection_rgb { selected_ink = true }
+        if q.page == null && q.rgb == paint.selection_bg { selected_bg = true }
+        if q.page == null && q.rgb == 0xF233FF { strike = true }
+    }
+    assert(selected_ink && selected_bg && strike)
+    area.editor.value.anchor = 1
+    area.editor.value.caret = 1
+    let ev = event.Event { window: 1, mods: 0, kind: event.EventKind.ImePreedit("XY", 1) }
+    assert(area.handle(ev, null).handled)
+    compare_editor(&area, &a, &batch, &ink, paint, styles[0..2])
+    let last = &batch.quads_of()[batch.count - 1]
+    assert(last.page == null && last.rgb == paint.rgb && last.left == area.caret_rect().left)
+    var ime = false
+    loop i in 0..batch.count {
+        if batch.quads_of()[i].page == null && batch.quads_of()[i].rgb == paint.ime_rgb { ime = true }
+    }
+    assert(ime)
+    assert(a.begin_frame() && batch.retain(&a))
+    let invalid: [2]font.PaintSpan = [styles[1], styles[0]]
+    assert(!area.build_batch(&ink, &a, &batch, paint, invalid[0..2]) && batch.count == 0)
+    a.end_frame()
+}
+
+test "paint spans cannot recolor part of an emoji split across native glyphs" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var f = font.Face.new(&testing.alloc)
+    defer f.free()
+    assert(f.load(dc, font.Spec { family: "Segoe UI Emoji", size: 24.0 }, 1.0))
+    var line = font.Line.new(&testing.alloc)
+    defer line.free()
+    var ink = runs.GlyphLine.new(&testing.alloc)
+    defer ink.free()
+    assert(line.shape(dc, &f, "🇺🇸", font.Direction.LeftToRight) && ink.extract(&line, 20))
+    var pages = atlas.Atlas.new(&testing.alloc)
+    defer pages.free()
+    var batch = atlas.Batch.new(&testing.alloc)
+    defer batch.free()
+    assert(pages.init(256, 128, 1) && pages.begin_frame())
+    let styles: [2]font.PaintSpan = [
+        font.PaintSpan { start: 20, end: 24, rgb: 0xFF0000, background: 0x112233 },
+        font.PaintSpan { start: 24, end: 28, rgb: 0x00FF00, background: 0x556677 }]
+    let clip = atlas.Rect { right: 256, bottom: 128 }
+    assert(batch.build_line_spans(&pages, &ink, 0, 0, clip, runs.Paint {}, styles[0..2]))
+    assert(batch.count >= 2 && batch.quads_of()[0].right == line.width)
+    loop i in 0..batch.count {
+        let q = batch.quads_of()[i]
+        assert(q.rgb == 0xFF0000 || q.rgb == 0x112233)
+    }
+    pages.end_frame()
+}
+
+test "solid commands need no page and a failed glyph allocation leaves no partial batch" {
+    let dc = gdi.CreateCompatibleDC(null)
+    defer gdi.DeleteDC(dc)
+    var face = font.Face.new(&testing.alloc)
+    defer face.free()
+    assert(face.load(dc, font.Spec { family: "Consolas", size: 28.0 }, 1.0))
+    var source = font.Line.new(&testing.alloc)
+    defer source.free()
+    var line = runs.GlyphLine.new(&testing.alloc)
+    defer line.free()
+    var a = atlas.Atlas.new(&testing.alloc)
+    defer a.free()
+    var batch = atlas.Batch.new(&testing.alloc)
+    defer batch.free()
+    let clip = atlas.Rect { left: 4, top: 2, right: 125, bottom: 52 }
+    let spans: [1]font.PaintSpan = [font.PaintSpan { start: 20, end: 23, rgb: 0xAA3388, background: 0xEE3300 }]
+    assert(a.init(3, 3, 1) && a.begin_frame())
+    assert(source.shape(dc, &face, "   ", font.Direction.LeftToRight) && line.extract(&source, 20))
+    assert(batch.build_line_spans(&a, &line, 0, 0, clip, runs.Paint {}, spans[0..1]))
+    assert(batch.count == 1 && batch.quads_of()[0].page == null && batch.quads_of()[0].left == 4 && a.count == 0)
+    assert(batch.retain(&a))
+    assert(source.shape(dc, &face, " A ", font.Direction.LeftToRight) && line.extract(&source, 20))
+    assert(!batch.build_line_spans(&a, &line, 0, 0, clip, runs.Paint {}, spans[0..1]) && batch.count == 0)
+    assert(batch.build_line_spans(&a, &line, 0, 0, clip, runs.Paint { opacity: 0 }, spans[0..1]))
+    assert(batch.count == 0 && a.count == 0)
+    a.end_frame()
+}

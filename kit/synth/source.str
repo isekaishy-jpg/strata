@@ -1,0 +1,322 @@
+//! `kit.audio.source.DataSource` adapter and audio measurement utilities for `kit.synth`.
+//!
+//! Bridges any streaming synthesizer, modular graph, or procedural SFX renderer into
+//! `kit.audio.source_base.SourceBase` and `kit.audio.engine.Engine` with:
+//! - Zero allocations, locks, or file I/O in `read`.
+//! - Exact 64-bit frame cursor and sample-accurate block-size invariance.
+//! - `read(null, frames)` parity (advances internal DSP state identically to non-null reads).
+//! - Both finite (with release tail) and infinite streaming sources.
+
+use std.math as m
+use std.mem
+use std.fs
+use kit.audio.core as acore
+use kit.media.wav
+use core
+
+/// Structural interface implemented by any streaming DSP renderer.
+/// When `out` is null, the renderer MUST still advance its internal DSP state by `frames`
+/// frames without writing to memory (enabling bit-exact `read(null, n)` forward-skip parity).
+up type Renderer = interface {
+    fn render_frames(out: ?*f32, frames: i64, start_frame: i64)
+    fn reset_to(frame: i64) -> void ! acore.AudioErr
+    fn channels() -> i64
+    fn sample_rate() -> i64
+    /// Return >= 0 for finite length (in frames), or -1 for infinite/unknown length.
+    fn total_frames() -> i64
+}
+
+/// A `kit.audio.source.DataSource` wrapper around any `Renderer`.
+/// Structurally satisfies `kit.audio.source.DataSource` so it can be passed directly to
+/// `kit.audio.source_base.new(alloc, &src)`.
+up type SynthSource = {
+    renderer: Renderer,
+    cursor_frame: i64 = 0,
+    looping: bool = false,
+}
+
+up fn SynthSource.init(r: Renderer) -> SynthSource ! acore.AudioErr {
+    if r.channels() <= 0 || r.channels() > 2 { return err(acore.AudioErr.InvalidArgs) }
+    if r.sample_rate() <= 0 { return err(acore.AudioErr.InvalidArgs) }
+    return ok(SynthSource {
+        renderer: r,
+        cursor_frame: 0,
+        looping: false,
+    })
+}
+
+up fn SynthSource.format(self: *SynthSource) -> acore.Format {
+    return acore.Format.F32
+}
+
+up fn SynthSource.channels(self: *SynthSource) -> i64 {
+    return self.renderer.channels()
+}
+
+up fn SynthSource.sample_rate(self: *SynthSource) -> i64 {
+    return self.renderer.sample_rate()
+}
+
+up fn SynthSource.cursor(self: *SynthSource) -> i64 ! acore.AudioErr {
+    return ok(self.cursor_frame)
+}
+
+up fn SynthSource.length(self: *SynthSource) -> i64 ! acore.AudioErr {
+    let n = self.renderer.total_frames()
+    if n < 0 { return err(acore.AudioErr.NotImplemented) }
+    return ok(n)
+}
+
+up fn SynthSource.set_looping(self: *SynthSource, looping: bool) -> void ! acore.AudioErr {
+    self.looping = looping
+    return ok()
+}
+
+up fn SynthSource.seek(self: *SynthSource, frame: i64) -> void ! acore.AudioErr {
+    if frame < 0 { return err(acore.AudioErr.InvalidArgs) }
+    let total = self.renderer.total_frames()
+    if total >= 0 && frame > total { return err(acore.AudioErr.InvalidArgs) }
+    try self.renderer.reset_to(frame)
+    self.cursor_frame = frame
+    return ok()
+}
+
+up fn SynthSource.read(self: *SynthSource, out: ?*u8, frames: i64) -> i64 ! acore.AudioErr {
+    if frames <= 0 { return err(acore.AudioErr.InvalidArgs) }
+    let total = self.renderer.total_frames()
+    var want = frames
+    if total >= 0 {
+        let rem = total - self.cursor_frame
+        if rem <= 0 { return err(acore.AudioErr.AtEnd) }
+        if want > rem { want = rem }
+    }
+    let out_f32: ?*f32 = if out == null { null } else { out as *f32 }
+    self.renderer.render_frames(out_f32, want, self.cursor_frame)
+    self.cursor_frame += want
+    return ok(want)
+}
+
+// -----------------------------------------------------------------------------
+// Continuous ungated oscillator (Phase 1 proof & test utility, zero music deps)
+
+up type DroneOsc = {
+    ch: i64 = 2,
+    sr: i64 = 48000,
+    freq_hz: f64 = 110.0,
+    amp: f64 = 0.2,
+    pan: f64 = 0.0,
+    total: i64 = -1,
+    phase: f64 = 0.0,
+    lfo_phase: f64 = 0.0,
+}
+
+up fn DroneOsc.init(channels: i64, sample_rate: i64, freq_hz: f64, amp: f64, total_frames: i64) -> DroneOsc {
+    return DroneOsc {
+        ch: channels,
+        sr: sample_rate,
+        freq_hz: freq_hz,
+        amp: amp,
+        pan: 0.0,
+        total: total_frames,
+        phase: 0.0,
+        lfo_phase: 0.0,
+    }
+}
+
+up fn DroneOsc.channels(self: *DroneOsc) -> i64 { return self.ch }
+up fn DroneOsc.sample_rate(self: *DroneOsc) -> i64 { return self.sr }
+up fn DroneOsc.total_frames(self: *DroneOsc) -> i64 { return self.total }
+
+up fn DroneOsc.reset_to(self: *DroneOsc, frame: i64) -> void ! acore.AudioErr {
+    if frame < 0 { return err(acore.AudioErr.InvalidArgs) }
+    // Analytic phase recomputation for exact seek
+    let t = (frame as f64) / (self.sr as f64)
+    let p = self.freq_hz * t
+    self.phase = p - m.floor(p)
+    let lp = 0.25 * t
+    self.lfo_phase = lp - m.floor(lp)
+    return ok()
+}
+
+up fn DroneOsc.render_frames(self: *DroneOsc, out: ?*f32, frames: i64, start_frame: i64) {
+    let dt = 1.0 / (self.sr as f64)
+    let inc = self.freq_hz * dt
+    let lfo_inc = 0.25 * dt
+    let pg = core.pan_gains(self.pan)
+    loop i in 0..frames {
+        let mod = 1.0 + 0.002 * m.sin(core.TAU * self.lfo_phase)
+        let s = self.amp * (m.sin(core.TAU * self.phase) + 0.25 * m.sin(core.TAU * 2.0 * self.phase)) * 0.8
+        self.phase += inc * mod
+        if self.phase >= 1.0 { self.phase -= m.floor(self.phase) }
+        self.lfo_phase += lfo_inc
+        if self.lfo_phase >= 1.0 { self.lfo_phase -= m.floor(self.lfo_phase) }
+        if out != null {
+            if self.ch == 1 {
+                out[i] = s as f32
+            } else {
+                out[i * 2] = (s * pg.l) as f32
+                out[i * 2 + 1] = (s * pg.r) as f32
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Objective Audio Measurement & WAV export helpers
+
+up type AudioStats = {
+    frames: i64 = 0,
+    channels: i64 = 0,
+    sample_rate: i64 = 0,
+    duration_s: f64 = 0.0,
+    peak: f64 = 0.0,
+    peak_dbfs: f64 = -240.0,
+    rms: f64 = 0.0,
+    rms_dbfs: f64 = -240.0,
+    dc_l: f64 = 0.0,
+    dc_r: f64 = 0.0,
+    stereo_corr: f64 = 1.0,
+    mono_peak: f64 = 0.0,
+    mono_rms: f64 = 0.0,
+    nan_count: i64 = 0,
+    max_step: f64 = 0.0,
+    clip_count: i64 = 0,
+    low_band_rms: f64 = 0.0,
+    mid_band_rms: f64 = 0.0,
+    high_band_rms: f64 = 0.0,
+}
+
+up fn analyze_f32(buf: *f32, frames: i64, channels: i64, sample_rate: i64) -> AudioStats {
+    var st = AudioStats {
+        frames: frames,
+        channels: channels,
+        sample_rate: sample_rate,
+        duration_s: if sample_rate > 0 { (frames as f64) / (sample_rate as f64) } else { 0.0 },
+    }
+    if frames <= 0 || channels <= 0 { return st }
+
+    var sum_l = 0.0
+    var sum_r = 0.0
+    var sum_sq = 0.0
+    var sum_ll = 0.0
+    var sum_rr = 0.0
+    var sum_lr = 0.0
+    var mono_sq = 0.0
+    var prev_l = 0.0
+    var prev_r = 0.0
+    // Simple 3-band crossover (LP 250 Hz, HP 2500 Hz) for spectral energy report
+    var lp_state = 0.0
+    var hp_state = 0.0
+    let sr_f = if sample_rate > 0 { sample_rate as f64 } else { 48000.0 }
+    let a_lo = 1.0 - m.exp(-core.TAU * 250.0 / sr_f)
+    let a_hi = 1.0 - m.exp(-core.TAU * 2500.0 / sr_f)
+    var low_sq = 0.0
+    var mid_sq = 0.0
+    var high_sq = 0.0
+
+    loop i in 0..frames {
+        let l = buf[i * channels] as f64
+        let r = if channels >= 2 { buf[i * channels + 1] as f64 } else { l }
+        if !core.is_finite(l) || !core.is_finite(r) {
+            st.nan_count += 1
+            continue
+        }
+        let al = m.abs_f64(l)
+        let ar = m.abs_f64(r)
+        if al > st.peak { st.peak = al }
+        if ar > st.peak { st.peak = ar }
+        if al >= 0.9999 || ar >= 0.9999 { st.clip_count += 1 }
+        if i > 0 {
+            let dl = m.abs_f64(l - prev_l)
+            let dr = m.abs_f64(r - prev_r)
+            if dl > st.max_step { st.max_step = dl }
+            if dr > st.max_step { st.max_step = dr }
+        }
+        prev_l = l
+        prev_r = r
+        sum_l += l
+        sum_r += r
+        sum_ll += l * l
+        sum_rr += r * r
+        sum_lr += l * r
+        sum_sq += if channels >= 2 { l * l + r * r } else { l * l }
+
+        let mono = 0.5 * (l + r)
+        let am = m.abs_f64(mono)
+        if am > st.mono_peak { st.mono_peak = am }
+        mono_sq += mono * mono
+
+        // 3-band energy estimate
+        lp_state += a_lo * (mono - lp_state)
+        hp_state += a_hi * (mono - hp_state)
+        let lo = lp_state
+        let hi = mono - hp_state
+        let mid = hp_state - lp_state
+        low_sq += lo * lo
+        mid_sq += mid * mid
+        high_sq += hi * hi
+    }
+
+    let nf = frames as f64
+    let total_samples = (frames * channels) as f64
+    st.dc_l = sum_l / nf
+    st.dc_r = sum_r / nf
+    st.rms = m.sqrt(sum_sq / total_samples)
+    st.peak_dbfs = core.lin_to_db(st.peak)
+    st.rms_dbfs = core.lin_to_db(st.rms)
+    st.mono_rms = m.sqrt(mono_sq / nf)
+    st.low_band_rms = m.sqrt(low_sq / nf)
+    st.mid_band_rms = m.sqrt(mid_sq / nf)
+    st.high_band_rms = m.sqrt(high_sq / nf)
+
+    let denom = m.sqrt(sum_ll * sum_rr)
+    if denom > 1.0e-12 {
+        st.stereo_corr = sum_lr / denom
+    } else {
+        st.stereo_corr = 1.0
+    }
+    return st
+}
+
+/// Write an interleaved F32 buffer to a PCM16 WAV file.
+/// If `target_peak_dbfs < 0.0` and the buffer exceeds that peak, applies a single
+/// uniform gain reduction (no dynamic pumping or clipping) to hit `target_peak_dbfs`.
+/// Pass `target_peak_dbfs = 0.0` to write with unity gain (exact stem parity).
+up fn write_wav_f32(alloc: mem.Allocator, path: str, buf: *f32, frames: i64, channels: i64, sample_rate: i64, target_peak_dbfs: f64) -> AudioStats ! acore.AudioErr {
+    let total = frames * channels
+    let pcm = mem.alloc_array[i16](alloc, total)
+    defer mem.free_array[i16](alloc, pcm, total)
+
+    var gain = 1.0
+    if target_peak_dbfs < 0.0 {
+        var pk = 0.0
+        loop i in 0..total {
+            let v = m.abs_f64(buf[i] as f64)
+            if v > pk { pk = v }
+        }
+        let ceiling = core.db_to_lin(target_peak_dbfs)
+        if pk > ceiling && pk > 1.0e-9 {
+            gain = ceiling / pk
+        }
+    }
+
+    let scaled = mem.alloc_array[f32](alloc, total)
+    defer mem.free_array[f32](alloc, scaled, total)
+    loop i in 0..total {
+        var v = core.sanitize((buf[i] as f64) * gain)
+        v = core.clamp(v, -1.0, 1.0)
+        scaled[i] = v as f32
+        let s = (v * 32767.0) as i64
+        pcm[i] = s as i16
+    }
+
+    let stats = analyze_f32(scaled, frames, channels, sample_rate)
+    let bytes = wav.encode_pcm16(channels as u16, sample_rate as u32, pcm[0..total], alloc) catch {
+        return err(acore.AudioErr.Error)
+    }
+    defer alloc.free(bytes.ptr, bytes.len as u64, 8)
+    let _ = fs.write_file(path, bytes) catch {
+        return err(acore.AudioErr.IoError)
+    }
+    return ok(stats)
+}

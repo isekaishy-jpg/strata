@@ -1,0 +1,2047 @@
+// kit.audio engine: engine.str (Engine, Sound, SoundGroup, the engine node).
+//
+// The main tests run scripts (tests/fixtures/audio/eng_<name>.txt) with a small interpreter that
+// drives the Strata port, and compare what it renders and records with what the real miniaudio
+// 0.11.26 engine produced for the same script (tests/fixtures/audio/refengine.c, run by
+// gen_engine.py; outputs checked in). The samples are compared BIT FOR BIT (as 32-bit integers,
+// so a NaN or a -0.0 cannot hide) and so are the integers the script recorded: frames read per
+// block, engine time, query results, result codes. A block is pre-filled with 7.0, so a frame the
+// engine forgets to write shows up. The script language is described in refengine.c; the
+// interpreter below is the same program written for Strata, command by command.
+//
+// Floating point values in a script are hex bit patterns, so no text conversion can differ.
+//
+// The tests after the scripts have no miniaudio reference (they check what a C build cannot be
+// asked in a fixture): configuration errors, the real device and loopback, uninit while the audio
+// thread runs, recycled `play_sound` sounds, and lifetime and error handling.
+//
+// Convention for error cases: a `catch |e| { ...; return }` handler returns from the enclosing
+// function, so an `assert` written after it would never run. Expected errors are collected by
+// small helpers that return the error as a number or a bool.
+
+use kit.audio.core as core
+use kit.audio.source as source
+use kit.audio.source_base as sb
+use kit.audio.audio_buffer as abuf
+use kit.audio.gen as gen
+use kit.audio.graph as graph
+use kit.audio.spatial as spatial
+use kit.audio.effects as effects
+use kit.audio.channels as chan
+use kit.audio.convert as convert
+use kit.audio.resource as res
+use kit.audio.engine as eng
+use kit.audio.device as dev
+use kit.audio.wasapi as wasapi
+use kit.audio.job as job
+use std.fs as fs
+use std.io as io
+use std.mem as mem
+use std.math as math
+use std.sync as sync
+use std.atomic
+use std.testing
+
+// =================================================================================
+// Helpers
+// =================================================================================
+
+fn check(what: str, cond: bool) {
+    if !cond { io.eprintln(what) }
+    assert(cond)
+}
+
+fn alloc[T]() -> *T {
+    return mem.heap_alloc(sizeof(T) as u64) as *T
+}
+
+fn must(r: void ! core.AudioErr) {
+    r catch |e| { assert(false) }
+}
+
+fn streq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+/// 0 for success, -1 for any error (what the reference records for a result code).
+fn code(r: void ! core.AudioErr) -> i64 {
+    r catch |e| { return -1 }
+    return 0
+}
+
+fn fbits(f: f32) -> i64 {
+    var x = f
+    let p = &x as *u32
+    return p.* as i64
+}
+
+fn bitsf(u: i64) -> f32 {
+    var x: u32 = (u & 0xFFFFFFFF) as u32
+    let p = &x as *f32
+    return p.*
+}
+
+// =================================================================================
+// The script interpreter
+// =================================================================================
+
+type Obj = {
+    used: bool,
+    is_group: bool,
+    endcount: i64,
+    sound: *eng.Sound,
+    buf: *abuf.AudioBuffer,
+    wave: *gen.Waveform,
+    base: *sb.SourceBase,
+    // Whether `base` was made, and is to be given back once its sound is gone.
+    has_base: bool,
+}
+
+type Rec = {
+    f: *f32,
+    nf: i64,
+    ints: *i64,
+    ni: i64,
+}
+
+type Run = {
+    // Null until the script's `engine` line makes it.
+    e: ?*eng.Engine,
+    objs: *Obj,
+    rec: *Rec,
+    toks: [16]str,
+    ntok: i64,
+    /// Number of blocks rendered.
+    pause_ms: i64,
+}
+
+// The object's source base, given back if it has one.
+fn free_base(o: *Obj) {
+    if o.has_base {
+        o.base.free()
+        o.has_base = false
+    }
+}
+
+fn eng_of(r: *Run) -> *eng.Engine {
+    let e = r.e
+    assert(e != null)
+    return e
+}
+
+fn rec_i(r: *Run, v: i64) {
+    r.rec.ints[r.rec.ni] = v
+    r.rec.ni += 1
+}
+
+fn rec_fb(r: *Run, f: f32) {
+    rec_i(r, fbits(f))
+}
+
+fn rec_r(r: *Run, v: void ! core.AudioErr) {
+    rec_i(r, code(v))
+}
+
+fn rec_v(r: *Run, v: spatial.Vec3) {
+    rec_fb(r, v.x)
+    rec_fb(r, v.y)
+    rec_fb(r, v.z)
+}
+
+fn parse_int(s: str) -> i64 {
+    var i: i64 = 0
+    var neg = false
+    if s.len > 0 && s[0] == 45 {
+        neg = true
+        i = 1
+    }
+    var v: i64 = 0
+    // Like C's atoll: digits up to the first other character (so a hex float reads as 0).
+    loop i < s.len && s[i] >= 48 && s[i] <= 57 {
+        v = v * 10 + ((s[i] - 48) as i64)
+        i += 1
+    }
+    if neg { return 0 - v }
+    return v
+}
+
+fn hexval(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48) as i64 }
+    if c >= 97 && c <= 102 { return (c - 97) as i64 + 10 }
+    return (c - 65) as i64 + 10
+}
+
+/// `0x3f000000` as the f32 with that bit pattern.
+fn parse_f32(s: str) -> f32 {
+    var v: i64 = 0
+    var i: i64 = 2
+    loop i < s.len {
+        v = v * 16 + hexval(s[i])
+        i += 1
+    }
+    return bitsf(v)
+}
+
+fn starts_with_key(tok: str, key: str) -> bool {
+    if tok.len <= key.len { return false }
+    loop i in 0..key.len {
+        if tok[i] != key[i] { return false }
+    }
+    return tok[key.len] == 61
+}
+
+fn kv(r: *Run, key: str, def: i64) -> i64 {
+    loop i in 1..r.ntok {
+        if starts_with_key(r.toks[i], key) {
+            let t = r.toks[i]
+            return parse_int(t[key.len + 1..t.len])
+        }
+    }
+    return def
+}
+
+fn kvs(r: *Run, key: str) -> str {
+    loop i in 1..r.ntok {
+        if starts_with_key(r.toks[i], key) {
+            let t = r.toks[i]
+            return t[key.len + 1..t.len]
+        }
+    }
+    return ""
+}
+
+fn fl(r: *Run, i: i64) -> f32 {
+    return parse_f32(r.toks[i])
+}
+
+fn num(r: *Run, i: i64) -> i64 {
+    return parse_int(r.toks[i])
+}
+
+fn group_of(r: *Run, id: i64) -> ?*eng.SoundGroup {
+    if id < 0 { return null }
+    return r.objs[id].sound
+}
+
+fn end_cb(user: ?*u8, s: *eng.Sound) {
+    let o = user as ?*Obj
+    if o == null { return }
+    let _ = atomic.fetch_add(&o.endcount, 1, atomic.Order.SeqCst)
+}
+
+fn mono_mode(n: i64) -> chan.MonoExpansionMode {
+    if n == 1 { return chan.MonoExpansionMode.Average }
+    if n == 2 { return chan.MonoExpansionMode.StereoOnly }
+    return chan.MonoExpansionMode.Duplicate
+}
+
+fn atten_of(n: i64) -> spatial.AttenuationModel {
+    if n == 1 { return spatial.AttenuationModel.Inverse }
+    if n == 2 { return spatial.AttenuationModel.Linear }
+    if n == 3 { return spatial.AttenuationModel.Exponential }
+    return spatial.AttenuationModel.None
+}
+
+fn atten_id(m: spatial.AttenuationModel) -> i64 {
+    return match m {
+        spatial.AttenuationModel.None => 0,
+        spatial.AttenuationModel.Inverse => 1,
+        spatial.AttenuationModel.Linear => 2,
+        spatial.AttenuationModel.Exponential => 3,
+    }
+}
+
+fn pos_of(n: i64) -> spatial.Positioning {
+    if n == 1 { return spatial.Positioning.Relative }
+    return spatial.Positioning.Absolute
+}
+
+fn pos_id(p: spatial.Positioning) -> i64 {
+    return match p {
+        spatial.Positioning.Absolute => 0,
+        spatial.Positioning.Relative => 1,
+    }
+}
+
+fn panmode_of(n: i64) -> effects.PanMode {
+    if n == 1 { return effects.PanMode.Pan }
+    return effects.PanMode.Balance
+}
+
+fn panmode_id(p: effects.PanMode) -> i64 {
+    return match p {
+        effects.PanMode.Balance => 0,
+        effects.PanMode.Pan => 1,
+    }
+}
+
+fn format_id(f: core.Format) -> i64 {
+    return match f {
+        core.Format.U8 => 1,
+        core.Format.S16 => 2,
+        core.Format.S24 => 3,
+        core.Format.S32 => 4,
+        core.Format.F32 => 5,
+    }
+}
+
+/// Fill the config fields shared by every kind of sound.
+// The pinned listener as miniaudio's recordings hold it: 255 for the closest.
+fn pinned_word(s: *eng.Sound) -> i64 {
+    let p = s.get_pinned_listener_index()
+    return if p == null { 255 } else { p }
+}
+
+// A sound's output channels as miniaudio's recordings give them: 0 for the engine's,
+// 0xFFFFFFFF for the data source's, else the count.
+fn channels_of_word(w: i64) -> eng.SoundChannels {
+    if w == 0 { return eng.SoundChannels.Engine }
+    if w == 0xFFFFFFFF { return eng.SoundChannels.Source }
+    return eng.SoundChannels.Count(w)
+}
+
+// A range or loop end as miniaudio's recordings give it: -1 (all bits set) for none.
+fn end_of_word(w: i64) -> ?i64 {
+    if w == -1 { return null }
+    return w
+}
+
+fn common_cfg(r: *Run, c: *eng.SoundConfig, o: *Obj) {
+    c.flags = (kv(r, "flags", 0) as u32) as eng.SoundFlags
+    let g = group_of(r, kv(r, "group", -1))
+    if g != null { c.initial_attachment = &g.node.base }
+    c.volume_smooth_time_in_pcm_frames = kv(r, "smooth", 0)
+    c.initial_seek_point_in_pcm_frames = kv(r, "seek", 0)
+    c.range_beg_in_pcm_frames = kv(r, "rb", 0)
+    c.range_end_in_pcm_frames = end_of_word(kv(r, "re", -1))
+    c.loop_point_beg_in_pcm_frames = kv(r, "lb", 0)
+    c.loop_point_end_in_pcm_frames = end_of_word(kv(r, "le", -1))
+    c.is_looping = kv(r, "loop", 0) != 0
+    c.channels_out = channels_of_word(kv(r, "chout", 0))
+    c.end_callback = end_cb
+    c.end_callback_user_data = o as *u8
+}
+
+fn make_buf(r: *Run, o: *Obj, frames: i64, ch: i64, salt: i64, rate: i64) {
+    let data = mem.heap_alloc((frames * ch * 4) as u64) as *f32
+    loop n in 0..frames {
+        loop c in 0..ch {
+            let v = (n * 7 + c * 131 + salt * 29) % 211 - 105
+            let d: f32 = 128.0
+            data[n * ch + c] = (v as f32) / d
+        }
+    }
+    var bc = abuf.BufferConfig.config(core.Format.F32, ch, frames, data as *u8)
+    bc.sample_rate = rate
+    o.buf = alloc[abuf.AudioBuffer]()
+    o.buf.* = bc.init() catch |e| {
+        assert(false)
+        return
+    }
+    let ds: source.DataSource = o.buf
+    o.base = alloc[sb.SourceBase]()
+    o.base.* = sb.new(&testing.alloc, ds) catch |e| {
+        assert(false)
+        return
+    }
+    o.has_base = true
+}
+
+fn run_op(r: *Run, op: str) {
+    let id = if r.ntok > 1 { num(r, 1) } else { 0 }
+    let s = r.objs[if id < 0 { 0 } else { id }].sound
+    if streq(op, "start") { rec_r(r, s.start()) } else if streq(op, "stop") { rec_r(r, s.stop()) } else if streq(op, "stopfade") { rec_r(r, s.stop_with_fade_in_pcm_frames(num(r, 2))) } else if streq(op, "stopfade_ms") { rec_r(r, s.stop_with_fade_in_milliseconds(num(r, 2))) } else if streq(op, "reset_start") { s.reset_start_time() } else if streq(op, "reset_stop") { s.reset_stop_time() } else if streq(op, "reset_fade") { s.reset_fade() } else if streq(op, "reset_stopfade") { s.reset_stop_time_and_fade() } else if streq(op, "vol") { s.set_volume(fl(r, 2)) } else if streq(op, "pan") { s.set_pan(fl(r, 2)) } else if streq(op, "panmode") { s.set_pan_mode(panmode_of(num(r, 2))) } else if streq(op, "pitch") { s.set_pitch(fl(r, 2)) } else if streq(op, "spat") { s.set_spatialization_enabled(num(r, 2) != 0) } else if streq(op, "pin") { s.set_pinned_listener_index(num(r, 2)) } else if streq(op, "pos") { s.set_position(fl(r, 2), fl(r, 3), fl(r, 4)) } else if streq(op, "dir") { s.set_direction(fl(r, 2), fl(r, 3), fl(r, 4)) } else if streq(op, "vel") { s.set_velocity(fl(r, 2), fl(r, 3), fl(r, 4)) } else if streq(op, "atten") { s.set_attenuation_model(atten_of(num(r, 2))) } else if streq(op, "positioning") { s.set_positioning(pos_of(num(r, 2))) } else if streq(op, "rolloff") { s.set_rolloff(fl(r, 2)) } else if streq(op, "mingain") { s.set_min_gain(fl(r, 2)) } else if streq(op, "maxgain") { s.set_max_gain(fl(r, 2)) } else if streq(op, "mindist") { s.set_min_distance(fl(r, 2)) } else if streq(op, "maxdist") { s.set_max_distance(fl(r, 2)) } else if streq(op, "cone") { s.set_cone(fl(r, 2), fl(r, 3), fl(r, 4)) } else if streq(op, "doppler") { s.set_doppler_factor(fl(r, 2)) } else if streq(op, "dirfac") { s.set_directional_attenuation_factor(fl(r, 2)) } else if streq(op, "fade") { s.set_fade_in_pcm_frames(fl(r, 2), fl(r, 3), num(r, 4)) } else if streq(op, "fade_ms") { s.set_fade_in_milliseconds(fl(r, 2), fl(r, 3), num(r, 4)) } else if streq(op, "fadestart") { s.set_fade_start_in_pcm_frames(fl(r, 2), fl(r, 3), num(r, 4), num(r, 5)) } else if streq(op, "fadestart_ms") { s.set_fade_start_in_milliseconds(fl(r, 2), fl(r, 3), num(r, 4), num(r, 5)) } else if streq(op, "starttime") { s.set_start_time_in_pcm_frames(num(r, 2)) } else if streq(op, "starttime_ms") { s.set_start_time_in_milliseconds(num(r, 2)) } else if streq(op, "stoptime") { s.set_stop_time_in_pcm_frames(num(r, 2)) } else if streq(op, "stoptime_ms") { s.set_stop_time_in_milliseconds(num(r, 2)) } else if streq(op, "stopfadetime") { s.set_stop_time_with_fade_in_pcm_frames(num(r, 2), num(r, 3)) } else if streq(op, "stopfadetime_ms") { s.set_stop_time_with_fade_in_milliseconds(num(r, 2), num(r, 3)) } else if streq(op, "loop") { s.set_looping(num(r, 2) != 0) } else if streq(op, "seek") { rec_r(r, s.seek_to_pcm_frame(num(r, 2))) } else if streq(op, "seeksec") { rec_r(r, s.seek_to_second(fl(r, 2))) } else if streq(op, "uninit") {
+        must(s.uninit())
+        r.objs[id].used = false
+        free_base(&r.objs[id])
+    } else {
+        io.eprintln(op)
+        assert(false)
+    }
+}
+
+fn run_eop(r: *Run, op: str) {
+    let li = if r.ntok > 1 { num(r, 1) } else { 0 }
+    let e = eng_of(r)
+    if streq(op, "evol") { rec_r(r, e.set_volume(fl(r, 1))) } else if streq(op, "egain") { rec_r(r, e.set_gain_db(fl(r, 1))) } else if streq(op, "etime") { rec_r(r, e.set_time_in_pcm_frames(num(r, 1))) } else if streq(op, "etime_ms") { rec_r(r, e.set_time_in_milliseconds(num(r, 1))) } else if streq(op, "lpos") { e.listener_set_position(li, fl(r, 2), fl(r, 3), fl(r, 4)) } else if streq(op, "ldir") { e.listener_set_direction(li, fl(r, 2), fl(r, 3), fl(r, 4)) } else if streq(op, "lvel") { e.listener_set_velocity(li, fl(r, 2), fl(r, 3), fl(r, 4)) } else if streq(op, "lcone") { e.listener_set_cone(li, fl(r, 2), fl(r, 3), fl(r, 4)) } else if streq(op, "lup") { e.listener_set_world_up(li, fl(r, 2), fl(r, 3), fl(r, 4)) } else if streq(op, "lenable") { e.listener_set_enabled(li, num(r, 2) != 0) } else {
+        io.eprintln(op)
+        assert(false)
+    }
+}
+
+fn run_query(r: *Run) {
+    let w = r.toks[1]
+    let id = if r.ntok > 2 { num(r, 2) } else { 0 }
+    let s = r.objs[if id < 0 { 0 } else { id }].sound
+    let e = eng_of(r)
+    if streq(w, "playing") { rec_i(r, if s.is_playing() { 1 } else { 0 }) } else if streq(w, "atend") { rec_i(r, if s.at_end() { 1 } else { 0 }) } else if streq(w, "stime") { rec_i(r, s.get_time_in_pcm_frames()) } else if streq(w, "stime_ms") { rec_i(r, s.get_time_in_milliseconds()) } else if streq(w, "cursor") {
+        var v: i64 = 0
+        var c: i64 = 0
+        v = s.get_cursor_in_pcm_frames() catch |er| {
+            c = -1
+            0
+        }
+        rec_i(r, c)
+        rec_i(r, v)
+    } else if streq(w, "length") {
+        var v: i64 = 0
+        var c: i64 = 0
+        v = s.get_length_in_pcm_frames() catch |er| {
+            c = -1
+            0
+        }
+        rec_i(r, c)
+        rec_i(r, v)
+    } else if streq(w, "cursor_s") {
+        var v: f32 = 0.0
+        var c: i64 = 0
+        v = s.get_cursor_in_seconds() catch |er| {
+            c = -1
+            0.0
+        }
+        rec_i(r, c)
+        rec_fb(r, v)
+    } else if streq(w, "length_s") {
+        var v: f32 = 0.0
+        var c: i64 = 0
+        v = s.get_length_in_seconds() catch |er| {
+            c = -1
+            0.0
+        }
+        rec_i(r, c)
+        rec_fb(r, v)
+    } else if streq(w, "format") {
+        var c: i64 = 0
+        let f = s.get_data_format() catch |er| {
+            c = -1
+            eng.SoundFormat { format: core.Format.F32, channels: 0, sample_rate: 0 }
+        }
+        rec_i(r, c)
+        rec_i(r, if c == 0 { format_id(f.format) } else { 0 })
+        rec_i(r, f.channels)
+        rec_i(r, f.sample_rate)
+    } else if streq(w, "loop") { rec_i(r, if s.is_looping() { 1 } else { 0 }) } else if streq(w, "vol") { rec_fb(r, s.get_volume()) } else if streq(w, "pan") { rec_fb(r, s.get_pan()) } else if streq(w, "panmode") { rec_i(r, panmode_id(s.get_pan_mode())) } else if streq(w, "pitch") { rec_fb(r, s.get_pitch()) } else if streq(w, "fadevol") { rec_fb(r, s.get_current_fade_volume()) } else if streq(w, "spat") { rec_i(r, if s.is_spatialization_enabled() { 1 } else { 0 }) } else if streq(w, "pinned") { rec_i(r, pinned_word(s)) } else if streq(w, "listener") { rec_i(r, s.get_listener_index()) } else if streq(w, "dirlis") { rec_v(r, s.get_direction_to_listener()) } else if streq(w, "pos") { rec_v(r, s.get_position()) } else if streq(w, "dir") { rec_v(r, s.get_direction()) } else if streq(w, "vel") { rec_v(r, s.get_velocity()) } else if streq(w, "atten") { rec_i(r, atten_id(s.get_attenuation_model())) } else if streq(w, "positioning") { rec_i(r, pos_id(s.get_positioning())) } else if streq(w, "rolloff") { rec_fb(r, s.get_rolloff()) } else if streq(w, "mingain") { rec_fb(r, s.get_min_gain()) } else if streq(w, "maxgain") { rec_fb(r, s.get_max_gain()) } else if streq(w, "mindist") { rec_fb(r, s.get_min_distance()) } else if streq(w, "maxdist") { rec_fb(r, s.get_max_distance()) } else if streq(w, "cone") {
+        let c = s.get_cone()
+        rec_fb(r, c.inner)
+        rec_fb(r, c.outer)
+        rec_fb(r, c.outer_gain)
+    } else if streq(w, "doppler") { rec_fb(r, s.get_doppler_factor()) } else if streq(w, "dirfac") { rec_fb(r, s.get_directional_attenuation_factor()) } else if streq(w, "endcount") { rec_i(r, r.objs[id].endcount) } else if streq(w, "etime") { rec_i(r, e.get_time_in_pcm_frames()) } else if streq(w, "etime_ms") { rec_i(r, e.get_time_in_milliseconds()) } else if streq(w, "evol") { rec_fb(r, e.get_volume()) } else if streq(w, "egain") { rec_fb(r, e.get_gain_db()) } else if streq(w, "echannels") { rec_i(r, e.get_channels()) } else if streq(w, "erate") { rec_i(r, e.get_sample_rate()) } else if streq(w, "lcount") { rec_i(r, e.get_listener_count()) } else if streq(w, "lpos") { rec_v(r, e.listener_get_position(id)) } else if streq(w, "ldir") { rec_v(r, e.listener_get_direction(id)) } else if streq(w, "lvel") { rec_v(r, e.listener_get_velocity(id)) } else if streq(w, "lup") { rec_v(r, e.listener_get_world_up(id)) } else if streq(w, "lcone") {
+        let c = e.listener_get_cone(id)
+        rec_fb(r, c.inner)
+        rec_fb(r, c.outer)
+        rec_fb(r, c.outer_gain)
+    } else if streq(w, "lenabled") { rec_i(r, if e.listener_is_enabled(id) { 1 } else { 0 }) } else if streq(w, "closest") { rec_i(r, e.find_closest_listener(fl(r, 2), fl(r, 3), fl(r, 4))) } else if streq(w, "inlined") { rec_i(r, e.inlined_sound_count()) } else {
+        io.eprintln(w)
+        assert(false)
+    }
+}
+
+fn render_blocks(r: *Run) {
+    let ch = eng_of(r).get_channels()
+    loop i in 1..r.ntok {
+        let sz = num(r, i)
+        let cap = sz * ch + 65536
+        let buf = mem.heap_alloc((cap * 4) as u64) as *f32
+        job.sleep_ms(r.pause_ms)
+        loop k in 0..cap { buf[k] = 7.0 }
+        let rd = eng_of(r).read_pcm_frames(buf, sz)
+        loop k in 0..sz * ch { r.rec.f[r.rec.nf + k] = buf[k] }
+        r.rec.nf += sz * ch
+        rec_i(r, rd)
+        rec_i(r, eng_of(r).get_time_in_pcm_frames())
+        mem.heap_free(buf as ?*u8)
+    }
+}
+
+fn wait_load(s: ?*eng.Sound) {
+    if s == null { return }
+    let start = job.now_ms()
+    loop {
+        var busy = false
+        s.load_result() catch |er| {
+            if er == core.AudioErr.Busy { busy = true }
+        }
+        if !busy { return }
+        if job.now_ms() - start > 5000 { return }
+        job.sleep_ms(1)
+    }
+}
+
+/// Engine operations: evol, egain, etime, etime_ms and the listener operations.
+fn is_eop(c: str) -> bool {
+    if c[0] == 101 && !streq(c, "engine") { return true }
+    return streq(c, "lpos") || streq(c, "ldir") || streq(c, "lvel") || streq(c, "lcone") || streq(c, "lup") || streq(c, "lenable")
+}
+
+fn run_line(r: *Run) {
+    let cmd = r.toks[0]
+    let id = if r.ntok > 1 && r.toks[1][0] >= 48 && r.toks[1][0] <= 57 { num(r, 1) } else { 0 }
+    if streq(cmd, "engine") {
+        var c = eng.EngineConfig.init()
+        c.no_device = true
+        c.channels = kv(r, "ch", 2)
+        c.sample_rate = kv(r, "rate", 48000)
+        c.period_size_in_frames = kv(r, "period", 0)
+        c.listener_count = kv(r, "listeners", 1)
+        c.gain_smooth_time_in_frames = kv(r, "gainfr", 0)
+        c.gain_smooth_time_in_milliseconds = kv(r, "gainms", 0)
+        c.default_volume_smooth_time_in_pcm_frames = kv(r, "vsmooth", 0)
+        c.mono_expansion_mode = mono_mode(kv(r, "mono", 0))
+        c.resource_manager_config.page_size_ms = 100
+        r.e = eng.engine_init(&testing.alloc, c) catch |er| {
+            assert(false)
+            return
+        }
+    } else if streq(cmd, "group") {
+        let o = &r.objs[id]
+        var c = (eng_of(r)).sound_group_config_init()
+        c.flags = (kv(r, "flags", 0) as u32) as eng.SoundFlags
+        let p = group_of(r, kv(r, "parent", -1))
+        if p != null { c.initial_attachment = &p.node.base }
+        c.volume_smooth_time_in_pcm_frames = kv(r, "smooth", 0)
+        o.sound = eng.sound_group_init_ex(eng_of(r), &c) catch |er| {
+            assert(false)
+            return
+        }
+        o.is_group = true
+        o.used = true
+    } else if streq(cmd, "sound") {
+        let o = &r.objs[id]
+        var c = eng.SoundConfig.init(eng_of(r))
+        c.file_path = kvs(r, "file")
+        common_cfg(r, &c, o)
+        o.sound = eng.sound_init_ex(eng_of(r), &c) catch |er| {
+            assert(false)
+            return
+        }
+        o.used = true
+    } else if streq(cmd, "buf") {
+        let o = &r.objs[id]
+        make_buf(r, o, kv(r, "frames", 1000), kv(r, "ch", 2), kv(r, "salt", 0), kv(r, "rate", 48000))
+        var c = eng.SoundConfig.init(eng_of(r))
+        c.data_source = o.base
+        common_cfg(r, &c, o)
+        o.sound = eng.sound_init_ex(eng_of(r), &c) catch |er| {
+            assert(false)
+            return
+        }
+        o.used = true
+    } else if streq(cmd, "wave") {
+        let o = &r.objs[id]
+        let amp = (kv(r, "amp_m", 500) as f64) / 1000.0
+        let freq = (kv(r, "freq_m", 440000) as f64) / 1000.0
+        var t = gen.WaveformType.Square
+        let tn = kv(r, "type", 1)
+        if tn == 0 { t = gen.WaveformType.Sine }
+        if tn == 2 { t = gen.WaveformType.Triangle }
+        if tn == 3 { t = gen.WaveformType.Sawtooth }
+        o.wave = alloc[gen.Waveform]()
+        o.wave.* = gen.Waveform.init(gen.WaveformConfig.init(core.Format.F32, kv(r, "ch", 2), kv(r, "rate", 48000), t, amp, freq)) catch |er| {
+            assert(false)
+            return
+        }
+        let ds: source.DataSource = o.wave
+        o.base = alloc[sb.SourceBase]()
+        o.base.* = sb.new(&testing.alloc, ds) catch |er| {
+            assert(false)
+            return
+        }
+        o.has_base = true
+        var c = eng.SoundConfig.init(eng_of(r))
+        c.data_source = o.base
+        common_cfg(r, &c, o)
+        o.sound = eng.sound_init_ex(eng_of(r), &c) catch |er| {
+            assert(false)
+            return
+        }
+        o.used = true
+    } else if streq(cmd, "copy") {
+        let o = &r.objs[id]
+        o.sound = eng.sound_init_copy(eng_of(r), r.objs[kv(r, "from", 0)].sound, (kv(r, "flags", 0) as u32) as eng.SoundFlags, group_of(r, kv(r, "group", -1))) catch |er| {
+            assert(false)
+            return
+        }
+        o.used = true
+    } else if streq(cmd, "play") {
+        rec_r(r, eng_of(r).play_sound(r.toks[1], group_of(r, kv(r, "group", -1))))
+    } else if streq(cmd, "waitload") {
+        wait_load(r.objs[id].sound)
+    } else if streq(cmd, "waitplay") {
+        wait_load(eng_of(r).inlined_sound_head())
+    } else if streq(cmd, "q") {
+        run_query(r)
+    } else if streq(cmd, "render") {
+        render_blocks(r)
+    } else if is_eop(cmd) {
+        run_eop(r, cmd)
+    } else {
+        run_op(r, cmd)
+    }
+}
+
+fn is_ws(c: u8) -> bool {
+    return c == 32 || c == 9 || c == 13
+}
+
+/// Run the script text; return the recording.
+fn run_script(text: str, pause_ms: i64) -> *Run {
+    let r = alloc[Run]()
+    r.objs = mem.heap_alloc((64 * sizeof(Obj)) as u64) as *Obj
+    r.rec = alloc[Rec]()
+    r.rec.f = mem.heap_alloc(8388608 * 4) as *f32
+    r.rec.ints = mem.heap_alloc(262144 * 8) as *i64
+    r.pause_ms = pause_ms
+    var i: i64 = 0
+    loop i < text.len {
+        // One line.
+        var j = i
+        loop j < text.len && text[j] != 10 { j += 1 }
+        var end = j
+        // Cut a comment.
+        var k = i
+        loop k < j {
+            if text[k] == 35 {
+                end = k
+                break
+            }
+            k += 1
+        }
+        r.ntok = 0
+        var p = i
+        loop p < end {
+            loop p < end && is_ws(text[p]) { p += 1 }
+            if p >= end { break }
+            var q = p
+            loop q < end && !is_ws(text[q]) { q += 1 }
+            if r.ntok < 16 {
+                r.toks[r.ntok] = text[p..q]
+                r.ntok += 1
+            }
+            p = q
+        }
+        if r.ntok > 0 { run_line(r) }
+        i = j + 1
+    }
+    // Tear down: sounds, then the engine, then what the sounds read.
+    loop n in 0..64 {
+        if r.objs[n].used { must(r.objs[n].sound.uninit()) }
+    }
+    if r.e != null { must(eng_of(r).uninit()) }
+    loop n in 0..64 {
+        free_base(&r.objs[n])
+    }
+    return r
+}
+
+// =================================================================================
+// Comparing with the miniaudio fixtures
+// =================================================================================
+
+fn fixture_path(name: str, ext: str, arena: *mem.Arena) -> str {
+    let pre = "tests/fixtures/audio/eng_"
+    let n = pre.len + name.len + ext.len
+    let b = mem.alloc_bytes(arena, n + 1)
+    loop i in 0..pre.len { b[i] = pre[i] }
+    loop i in 0..name.len { b[pre.len + i] = name[i] }
+    loop i in 0..ext.len { b[pre.len + name.len + i] = ext[i] }
+    b[n] = 0
+    return b[0..n]
+}
+
+fn report(name: str, what: str, idx: i64) {
+    io.print("MISMATCH ")
+    io.print(name)
+    io.print(" ")
+    io.print(what)
+    io.print(" at ")
+    io.println_i64(idx)
+}
+
+/// True if what the script recorded equals the miniaudio fixture. Floats must match bit for bit
+/// unless `tol` is above 0 (see `RAMP_TOL`), integers always. `worst` gets the largest
+/// difference seen between two floats.
+fn same(r: *Run, name: str, arena: *mem.Arena, tol: f32, worst: *f32) -> bool {
+    let fd = fs.read_file(fixture_path(name, ".f32", arena), arena) catch |e| {
+        report(name, "missing .f32 fixture", 0)
+        return false
+    }
+    let id = fs.read_file(fixture_path(name, ".i64", arena), arena) catch |e| {
+        report(name, "missing .i64 fixture", 0)
+        return false
+    }
+    let nf = fd.len / 4
+    if nf != r.rec.nf {
+        report(name, "float count", nf)
+        return false
+    }
+    let a = r.rec.f as *u32
+    let b = fd.ptr as *u32
+    var bad: i64 = 0
+    loop i in 0..nf {
+        if a[i] != b[i] {
+            let got = bitsf(a[i] as i64)
+            let want = bitsf(b[i] as i64)
+            var d = got - want
+            if d < 0.0 { d = 0.0 - d }
+            if d > worst.* { worst.* = d }
+            if tol == 0.0 || !(d <= tol) {
+                if bad == 0 {
+                    report(name, "float", i)
+                    io.print("  got ")
+                    io.println_i64(a[i] as i64)
+                    io.print("  want ")
+                    io.println_i64(b[i] as i64)
+                }
+                bad += 1
+            }
+        }
+    }
+    if bad > 0 {
+        io.print("  floats off: ")
+        io.println_i64(bad)
+        return false
+    }
+    let ni = id.len / 8
+    if ni != r.rec.ni {
+        report(name, "int count", ni)
+        return false
+    }
+    let c = id.ptr as *i64
+    loop i in 0..ni {
+        if c[i] != r.rec.ints[i] {
+            report(name, "int", i)
+            io.print("  got ")
+            io.println_i64(r.rec.ints[i])
+            io.print("  want ")
+            io.println_i64(c[i])
+            return false
+        }
+    }
+    return true
+}
+
+/// Run the script `eng_<name>.txt` and compare with `eng_<name>.f32` / `.i64`.
+fn scenario(name: str, tol: f32) -> bool {
+    var arena = mem.Arena.pages(8388608)
+    defer arena.destroy()
+    let text = fs.read_file(fixture_path(name, ".txt", &arena), &arena) catch |e| {
+        report(name, "missing script", 0)
+        return false
+    }
+    let r = run_script(text, 15)
+    var worst: f32 = 0.0
+    let good = same(r, name, &arena, tol, &worst)
+    if worst > 0.0 && good {
+        io.print("  ")
+        io.print(name)
+        io.print(": largest difference ")
+        io.print_i64((worst * 100000000.0) as i64)
+        io.println(" e-8 (gainer ramps, see RAMP_TOL)")
+    }
+    return good
+}
+
+/// Exact scenarios: every float equal to miniaudio's bit for bit. All are run, then the test
+/// fails if any did not match.
+fn scenarios(names: []str) {
+    var failed: i64 = 0
+    loop i in 0..names.len {
+        if !scenario(names[i], 0.0) {
+            io.print("scenario failed: ")
+            io.println(names[i])
+            failed += 1
+        }
+    }
+    assert(failed == 0)
+}
+
+/// Gainer ramps. miniaudio's gainer steps the stereo ramp two frames at a time (the running gain
+/// advances by 2*delta per pair), so its ramp differs from effects.Gainer's frame-by-frame one in
+/// the last bits of the gain: up to a few thousandths of a percent of full scale. Scenarios with a
+/// ramp are compared to within `RAMP_TOL` (and report the largest difference seen); everything
+/// else, including every integer, is exact. Set it to 0 when effects.str steps the same way.
+let RAMP_TOL: f32 = 0.0
+
+fn ramp_scenarios(names: []str) {
+    var failed: i64 = 0
+    loop i in 0..names.len {
+        if !scenario(names[i], RAMP_TOL) {
+            io.print("scenario failed: ")
+            io.println(names[i])
+            failed += 1
+        }
+    }
+    assert(failed == 0)
+}
+
+// =================================================================================
+// Scenario tests (see gen_engine.py for what each script does)
+// =================================================================================
+
+test "files: decoded, encoded and streamed loads render like miniaudio" {
+    let names: [9]str = ["file_st44_dec", "file_m22_dec", "file_s48_dec", "file_st44_enc", "file_m22_enc", "file_s48_enc", "file_st44_str", "file_m22_str", "file_s48_str"]
+    scenarios(names[0..9])
+}
+
+test "files: no spatialization, six channels, no pitch, periods" {
+    let names: [8]str = ["file_st44_dec_nospat", "file_m22_dec_nospat", "file_6ch_dec", "file_6ch_dec_nospat", "file_st44_nopitch", "file_s48_nopitch", "file_period256", "file_period1000"]
+    scenarios(names[0..8])
+}
+
+test "engines of other sample rates and channel counts" {
+    let names: [3]str = ["engine_44k", "engine_6ch", "engine_1ch"]
+    scenarios(names[0..3])
+}
+
+test "data sources: audio buffers and waveforms" {
+    let names: [5]str = ["buf_basic", "buf_mono_modes", "buf_mono_stereoonly", "buf_mono_avg2", "wave_types"]
+    scenarios(names[0..5])
+}
+
+test "volume, engine volume and gain" {
+    let names: [2]str = ["volume", "volume_smooth_mono"]
+    scenarios(names[0..2])
+}
+
+test "volume smoothing (gainer ramps)" {
+    let names: [2]str = ["volume_smooth", "volume_smooth_default"]
+    ramp_scenarios(names[0..2])
+}
+
+test "pan and pan modes" {
+    let names: [2]str = ["pan", "pan_6ch"]
+    scenarios(names[0..2])
+}
+
+test "pitch" {
+    let names: [3]str = ["pitch", "pitch_file", "pitch_period"]
+    scenarios(names[0..3])
+}
+
+test "looping, loop points, ranges and initial seeks" {
+    let names: [4]str = ["looping", "loop_points", "loop_file", "initial_seek_range"]
+    scenarios(names[0..4])
+}
+
+test "seeking and the sound's cursor" {
+    let names: [2]str = ["seek", "seek_file"]
+    scenarios(names[0..2])
+}
+
+test "at end and the end callback" {
+    let names: [1]str = ["at_end"]
+    scenarios(names[0..1])
+}
+
+test "start and stop times and scheduled stops" {
+    let names: [3]str = ["start_stop", "stop_fade", "start_time_engine"]
+    scenarios(names[0..3])
+}
+
+test "fades" {
+    let names: [1]str = ["fades"]
+    scenarios(names[0..1])
+}
+
+test "groups, nested groups, timing and uninit" {
+    let names: [7]str = ["groups", "groups_timed", "groups_smooth", "groups_period", "groups_6ch", "group_sound_attach", "uninit_order"]
+    scenarios(names[0..7])
+}
+
+test "3D: toggling, doppler, six channels (no gain ramps)" {
+    let names: [6]str = ["spatial_doppler", "spatial_toggle", "spatial_6ch", "spatial_static_models", "spatial_static_cones", "spatial_static_listener"]
+    scenarios(names[0..6])
+}
+
+test "3D: attenuation models, rolloff, distances and gains (gain ramps)" {
+    let names: [5]str = ["spatial_models", "spatial_stereo", "spatial_gain_smooth", "spatial_gain_smooth_frames", "spatial_group"]
+    ramp_scenarios(names[0..5])
+}
+
+test "3D: cones and listener pose (gain ramps)" {
+    let names: [2]str = ["spatial_cones", "spatial_listener"]
+    ramp_scenarios(names[0..2])
+}
+
+test "3D: several listeners and pinned listeners (gain ramps)" {
+    let names: [2]str = ["spatial_listeners2", "spatial_listeners4"]
+    ramp_scenarios(names[0..2])
+}
+
+test "engine queries and setters" {
+    let names: [1]str = ["engine_queries"]
+    scenarios(names[0..1])
+}
+
+test "many simultaneous sounds" {
+    let names: [2]str = ["many", "many_files"]
+    scenarios(names[0..2])
+}
+
+test "period sizes" {
+    let names: [3]str = ["period_sizes", "period_64", "period_480_stream"]
+    scenarios(names[0..3])
+}
+
+test "play_sound and copies" {
+    let names: [2]str = ["play_sound", "copy"]
+    scenarios(names[0..2])
+}
+
+test "async loading" {
+    let names: [2]str = ["async_load", "start_without_load"]
+    scenarios(names[0..2])
+}
+
+// =================================================================================
+// Tests without a miniaudio reference
+// =================================================================================
+
+// The error `r` ended with, or null when it succeeded.
+fn error_of(r: void ! core.AudioErr) -> ?core.AudioErr {
+    r catch |e| { return e }
+    return null
+}
+
+// The error `x` holds; stops the test when there is none, as when a call that should fail succeeds.
+fn failed(x: ?core.AudioErr) -> core.AudioErr {
+    if x == null { panic("it succeeded where an error was expected") }
+    return x
+}
+
+let SOUND_DECODE: eng.SoundFlags = eng.SOUND_FLAG_DECODE
+let SOUND_STREAM: eng.SoundFlags = eng.SOUND_FLAG_STREAM
+
+fn base_config(ch: i64, rate: i64) -> eng.EngineConfig {
+    var c = eng.EngineConfig.init()
+    c.no_device = true
+    c.channels = ch
+    c.sample_rate = rate
+    c.resource_manager_config.page_size_ms = 100
+    return c
+}
+
+fn mk_engine(ch: i64, rate: i64) -> *eng.Engine {
+    return eng.engine_init(&testing.alloc, base_config(ch, rate)) catch |e| {
+        unreachable()
+    }
+}
+
+// The source bases the helpers below made for sounds, given back by `fin` once the engine, and
+// every sound in it, is gone.
+var kept: [512]?*sb.SourceBase = [null; 512]
+var kept_count: i64 = 0
+
+// A source base over `ds`, kept to be given back by `fin`.
+fn kept_base(ds: source.DataSource) -> *sb.SourceBase {
+    let base = alloc[sb.SourceBase]()
+    base.* = sb.new(&testing.alloc, ds) catch |e| { panic("sb.new failed") }
+    assert(kept_count < 512)
+    kept[kept_count] = base
+    kept_count += 1
+    return base
+}
+
+fn fin(e: *eng.Engine) {
+    must(e.uninit())
+    loop i in 0..kept_count {
+        let base = kept[i]
+        if base != null { base.free() }
+        kept[i] = null
+    }
+    kept_count = 0
+}
+
+/// A deterministic data source (the ramp of the scripts), on the heap.
+fn ramp_source(frames: i64, ch: i64, salt: i64, rate: i64) -> *sb.SourceBase {
+    let data = mem.heap_alloc((frames * ch * 4) as u64) as *f32
+    loop n in 0..frames {
+        loop c in 0..ch {
+            let v = (n * 7 + c * 131 + salt * 29) % 211 - 105
+            let d: f32 = 128.0
+            data[n * ch + c] = (v as f32) / d
+        }
+    }
+    var bc = abuf.BufferConfig.config(core.Format.F32, ch, frames, data as *u8)
+    bc.sample_rate = rate
+    let b = alloc[abuf.AudioBuffer]()
+    b.* = bc.init() catch |e| {
+        unreachable()
+    }
+    let ds: source.DataSource = b
+    let base = kept_base(ds)
+    return base
+}
+
+fn mk_sound(e: *eng.Engine, frames: i64, ch: i64, salt: i64, rate: i64, flags: eng.SoundFlags, group: ?*eng.SoundGroup) -> *eng.Sound {
+    return eng.sound_init_from_data_source(e, ramp_source(frames, ch, salt, rate), flags, group) catch |er| {
+        unreachable()
+    }
+}
+
+fn mk_group(e: *eng.Engine, parent: ?*eng.SoundGroup) -> *eng.SoundGroup {
+    return eng.sound_group_init(e, 0, parent) catch |er| {
+        unreachable()
+    }
+}
+
+/// Render `frames` frames; the caller owns the result.
+fn render_buf(e: *eng.Engine, frames: i64) -> *f32 {
+    let ch = e.get_channels()
+    let buf = mem.heap_alloc((frames * ch * 4) as u64) as *f32
+    let n = e.read_pcm_frames(buf, frames)
+    assert(n == frames)
+    return buf
+}
+
+fn count_nonzero(p: *f32, n: i64) -> i64 {
+    var c: i64 = 0
+    loop i in 0..n {
+        if p[i] != 0.0 { c += 1 }
+    }
+    return c
+}
+
+fn max_abs(p: *f32, n: i64) -> f32 {
+    var m: f32 = 0.0
+    loop i in 0..n {
+        var v = p[i]
+        if v < 0.0 { v = 0.0 - v }
+        if v > m { m = v }
+    }
+    return m
+}
+
+fn same_bits(a: *f32, b: *f32, n: i64) -> bool {
+    let x = a as *u32
+    let y = b as *u32
+    loop i in 0..n {
+        if x[i] != y[i] { return false }
+    }
+    return true
+}
+
+fn near(a: f32, b: f32, tol: f32) -> bool {
+    var d = a - b
+    if d < 0.0 { d = 0.0 - d }
+    return d <= tol
+}
+
+// --- configuration -----------------------------------------------------------------
+
+fn init_error(c: eng.EngineConfig) -> ?core.AudioErr {
+    let e = eng.engine_init(&testing.alloc, c) catch |er| { return er }
+    must(e.uninit())
+    return null
+}
+
+test "engine configuration: errors and miniaudio's defaults" {
+    // No device and no channel count or sample rate: nothing to decide them.
+    assert(failed(init_error(base_config(0, 48000))) == core.AudioErr.InvalidArgs)
+    assert(failed(init_error(base_config(2, 0))) == core.AudioErr.InvalidArgs)
+    var c = base_config(2, 48000)
+    c.listener_count = 5
+    assert(failed(init_error(c)) == core.AudioErr.InvalidArgs)
+    c.listener_count = 4
+    assert(init_error(c) == null)
+    c.listener_count = 0
+    assert(init_error(c) == null)
+    var e = eng.engine_init(&testing.alloc, c) catch |er| {
+        assert(false)
+        return
+    }
+    // 0 listeners means 1.
+    assert(e.get_listener_count() == 1)
+    // Gain smoothing: 8 ms unless set, or a frame count.
+    assert(e.gain_smooth_time_in_frames == 384)
+    assert(e.get_channels() == 2 && e.get_sample_rate() == 48000)
+    assert(e.get_device() == null)
+    assert(e.get_volume() == 1.0)
+    assert(e.get_time_in_pcm_frames() == 0)
+    fin(e)
+    c.gain_smooth_time_in_milliseconds = 20
+    e = eng.engine_init(&testing.alloc, c) catch |er| {
+        assert(false)
+        return
+    }
+    assert(e.gain_smooth_time_in_frames == 960)
+    fin(e)
+    c.gain_smooth_time_in_frames = 100
+    e = eng.engine_init(&testing.alloc, c) catch |er| {
+        assert(false)
+        return
+    }
+    assert(e.gain_smooth_time_in_frames == 100)
+    fin(e)
+    // The graph's processing size is the period.
+    c.period_size_in_frames = 256
+    e = eng.engine_init(&testing.alloc, c) catch |er| {
+        assert(false)
+        return
+    }
+    assert(e.get_node_graph().get_processing_size_in_frames() == 256)
+    assert(e.get_endpoint() == e.get_node_graph().get_endpoint())
+    fin(e)
+    // Four listeners with miniaudio's defaults.
+    var c4 = base_config(2, 48000)
+    c4.listener_count = 4
+    e = eng.engine_init(&testing.alloc, c4) catch |er| {
+        assert(false)
+        return
+    }
+    assert(e.get_listener_count() == 4)
+    loop i in 0..4 {
+        let p = e.listener_get_direction(i)
+        assert(p.x == 0.0 && p.y == 0.0 && p.z == -1.0)
+        let u = e.listener_get_world_up(i)
+        assert(u.y == 1.0 && e.listener_is_enabled(i))
+    }
+    assert(!e.listener_is_enabled(4) && !e.listener_is_enabled(-1))
+    e.listener_set_position(7, 1.0, 1.0, 1.0)
+    let p9 = e.listener_get_position(9)
+    assert(p9.x == 0.0 && p9.y == 0.0 && p9.z == 0.0)
+    let cone = e.listener_get_cone(0)
+    assert(cone.inner > 6.28 && cone.outer > 6.28 && cone.outer_gain == 0.0)
+    fin(e)
+}
+
+fn count_frames(user: ?*u8, out: *f32, frames: i64) {
+    let p = user as ?*i64
+    if p != null { p.* += frames }
+}
+
+test "engine without a device: start and stop are invalid, time advances, on_process fires" {
+    var frames_seen: i64 = 0
+    var c = base_config(2, 48000)
+    c.on_process = count_frames
+    c.process_user_data = (&frames_seen) as *u8
+    let e = eng.engine_init(&testing.alloc, c) catch |er| {
+        assert(false)
+        return
+    }
+    assert(failed(error_of(e.start())) == core.AudioErr.InvalidOperation)
+    assert(failed(error_of(e.stop())) == core.AudioErr.InvalidOperation)
+    // Nothing is attached to the endpoint: nothing is read (as in miniaudio, the clock does not
+    // move either), and what the caller gave is silenced.
+    let buf = mem.heap_alloc(1000 * 2 * 4) as *f32
+    loop i in 0..2000 { buf[i] = 7.0 }
+    assert(e.read_pcm_frames(buf, 500) == 0)
+    assert(count_nonzero(buf, 1000) == 0 && e.get_time_in_pcm_frames() == 0 && frames_seen == 0)
+    // Once something is attached, even a sound that is not playing, the clock runs.
+    let idle = mk_sound(e, 100, 2, 0, 48000, 0, null)
+    let b = render_buf(e, 777)
+    assert(count_nonzero(b, 777 * 2) == 0)
+    let b2 = render_buf(e, 23)
+    assert(e.get_time_in_pcm_frames() == 800)
+    assert(frames_seen == 800)
+    assert(e.get_time_in_milliseconds() == 16)
+    must(e.set_time_in_milliseconds(1000))
+    assert(e.get_time_in_pcm_frames() == 48000)
+    must(e.set_time_in_pcm_frames(5))
+    assert(e.get_time_in_pcm_frames() == 5)
+    must(idle.uninit())
+    fin(e)
+    mem.heap_free(b as ?*u8)
+    mem.heap_free(b2 as ?*u8)
+    mem.heap_free(buf as ?*u8)
+}
+
+test "an engine can use a resource manager of the caller's and does not free it" {
+    var rc = res.Config.default()
+    rc.page_size_ms = 100
+    let m = rc.manager_init(&testing.alloc) catch |er| {
+        assert(false)
+        return
+    }
+    var c = base_config(2, 48000)
+    c.resource_manager = m
+    let e = eng.engine_init(&testing.alloc, c) catch |er| {
+        assert(false)
+        return
+    }
+    assert(e.get_resource_manager() == m)
+    // This manager keeps the file's own rate, so the engine node resamples the sound.
+    let s = eng.sound_init_from_file(e, "tests/fixtures/audio/eng_m22.wav", SOUND_DECODE, null, null) catch |er| {
+        assert(false)
+        return
+    }
+    let f = s.get_data_format() catch |er| {
+        assert(false)
+        return
+    }
+    assert(f.sample_rate == 22050 && f.channels == 1)
+    must(s.start())
+    let b = render_buf(e, 6000)
+    assert(count_nonzero(b, 12000) > 3000)
+    must(s.uninit())
+    fin(e)
+    // The manager is still ours and still works.
+    assert(m.node_count() == 0)
+    must(m.uninit())
+}
+
+// --- sounds and groups ---------------------------------------------------------------
+
+fn sound_error(e: *eng.Engine, path: str, flags: eng.SoundFlags) -> ?core.AudioErr {
+    let s = eng.sound_init_from_file(e, path, flags, null, null) catch |er| { return er }
+    must(s.uninit())
+    return null
+}
+
+fn data_source_error(e: *eng.Engine) -> ?core.AudioErr {
+    let s = eng.sound_init_from_data_source(e, null, 0, null) catch |er| { return er }
+    must(s.uninit())
+    return null
+}
+
+fn copy_error(e: *eng.Engine, existing: *eng.Sound) -> ?core.AudioErr {
+    let s = eng.sound_init_copy(e, existing, 0, null) catch |er| { return er }
+    must(s.uninit())
+    return null
+}
+
+fn chout_error(e: *eng.Engine, flags: eng.SoundFlags) -> ?core.AudioErr {
+    var c = eng.SoundConfig.init(e)
+    c.data_source = ramp_source(500, 1, 1, 48000)
+    c.channels_out = eng.SoundChannels.Source
+    c.flags = flags
+    let s = eng.sound_init_ex(e, &c) catch |er| { return er }
+    must(s.uninit())
+    return null
+}
+
+test "sound initialisation errors" {
+    let e = mk_engine(2, 48000)
+    assert(sound_error(e, "tests/fixtures/audio/eng_nothing_here.wav", SOUND_DECODE) != null)
+    assert(sound_error(e, "tests/fixtures/audio/eng_nothing_here.wav", SOUND_STREAM) != null)
+    assert(failed(sound_error(e, "", 0)) == core.AudioErr.InvalidArgs)
+    assert(failed(data_source_error(e)) == core.AudioErr.InvalidArgs)
+    // Only sounds loaded by the resource manager and not streamed can be copied.
+    let ds = mk_sound(e, 500, 2, 1, 48000, 0, null)
+    assert(failed(copy_error(e, ds)) == core.AudioErr.InvalidOperation)
+    let stream = eng.sound_init_from_file(e, "tests/fixtures/audio/eng_m22.wav", SOUND_STREAM, null, null) catch |er| {
+        assert(false)
+        return
+    }
+    assert(copy_error(e, stream) != null)
+    must(stream.uninit())
+    let dec = eng.sound_init_from_file(e, "tests/fixtures/audio/eng_m22.wav", SOUND_DECODE, null, null) catch |er| {
+        assert(false)
+        return
+    }
+    assert(copy_error(e, dec) == null)
+    must(dec.uninit())
+    // The output channel count of the source is not the graph's: attaching to the endpoint fails
+    // (miniaudio's graph has no channel conversion); without the default attachment it works.
+    assert(failed(chout_error(e, 0)) == core.AudioErr.InvalidOperation)
+    assert(chout_error(e, eng.SOUND_FLAG_NO_DEFAULT_ATTACHMENT) == null)
+    must(ds.uninit())
+    fin(e)
+}
+
+fn no_end_cb(user: ?*u8, s: *eng.Sound) {}
+
+test "sound and group queries and setters that have rules" {
+    var c = base_config(2, 48000)
+    c.listener_count = 2
+    let e = eng.engine_init(&testing.alloc, c) catch |er| {
+        assert(false)
+        return
+    }
+    let g = mk_group(e, null)
+    // A group is a sound without a data source.
+    assert(g.get_data_source() == null && g.get_engine() == e)
+    assert(failed(error_of(g.seek_to_pcm_frame(0))) == core.AudioErr.InvalidOperation)
+    var cursor_error: ?core.AudioErr = null
+    let _ = g.get_cursor_in_pcm_frames() catch |er| {
+        cursor_error = er
+        0
+    }
+    assert(failed(cursor_error) == core.AudioErr.InvalidOperation)
+    var length_error: ?core.AudioErr = null
+    let _ = g.get_length_in_pcm_frames() catch |er| {
+        length_error = er
+        0
+    }
+    assert(failed(length_error) == core.AudioErr.InvalidOperation)
+    assert(failed(error_of(g.set_end_callback(no_end_cb, null))) == core.AudioErr.InvalidOperation)
+    assert(!g.at_end() && !g.is_looping())
+    g.set_looping(true)
+    assert(!g.is_looping())
+    let gf = g.get_data_format() catch |er| {
+        assert(false)
+        return
+    }
+    assert(gf.format == core.Format.F32 && gf.channels == 2 && gf.sample_rate == 48000)
+    // Groups are started and not spatialized.
+    assert(g.is_playing() && !g.is_spatialization_enabled())
+
+    let s = mk_sound(e, 500, 1, 1, 22050, 0, g)
+    assert(!s.is_playing() && s.is_spatialization_enabled())
+    assert(s.get_pitch() == 1.0 && s.get_volume() == 1.0 && s.get_pan() == 0.0)
+    s.set_pitch(0.0)
+    s.set_pitch(-2.0)
+    assert(s.get_pitch() == 1.0)
+    s.set_pitch(1.5)
+    assert(s.get_pitch() == 1.5)
+    s.set_pan(3.0)
+    assert(s.get_pan() == 1.0)
+    s.set_pan(-3.0)
+    assert(s.get_pan() == -1.0)
+    let sf = s.get_data_format() catch |er| {
+        assert(false)
+        return
+    }
+    assert(sf.channels == 1 && sf.sample_rate == 22050 && sf.format == core.Format.F32)
+    // The pinned listener starts at 0 (not "closest": see engine.str) and an index must be
+    // below the listener count.
+    let first = s.get_pinned_listener_index()
+    assert(first != null && first == 0)
+    s.set_pinned_listener_index(1)
+    let one = s.get_pinned_listener_index()
+    assert(one != null && one == 1)
+    assert(s.get_listener_index() == 1)
+    // Indices from the listener count up, miniaudio's "closest" (255) among them, are ignored.
+    s.set_pinned_listener_index(2)
+    s.set_pinned_listener_index(255)
+    let still = s.get_pinned_listener_index()
+    assert(still != null && still == 1)
+    // The closest listener of a position, when one is looked for.
+    e.listener_set_position(0, -10.0, 0.0, 0.0)
+    e.listener_set_position(1, 10.0, 0.0, 0.0)
+    assert(e.find_closest_listener(9.0, 0.0, 0.0) == 1)
+    assert(e.find_closest_listener(-9.0, 0.0, 0.0) == 0)
+    e.listener_set_enabled(1, false)
+    assert(e.find_closest_listener(9.0, 0.0, 0.0) == 0)
+    // Seeks and cursor.
+    assert(error_of(s.seek_to_pcm_frame(123)) == null)
+    let cur = s.get_cursor_in_pcm_frames() catch |er| {
+        assert(false)
+        return
+    }
+    assert(cur == 123)
+    let len = s.get_length_in_pcm_frames() catch |er| {
+        assert(false)
+        return
+    }
+    assert(len == 500)
+    must(s.uninit())
+    must(g.uninit())
+    fin(e)
+}
+
+test "a group that is uninitialised detaches its sounds; sounds can go first or last" {
+    let e = mk_engine(2, 48000)
+    let g1 = mk_group(e, null)
+    let g2 = mk_group(e, g1)
+    let a = mk_sound(e, 5000, 2, 1, 48000, 0, g2)
+    let b = mk_sound(e, 5000, 2, 2, 48000, 0, g1)
+    let c = mk_sound(e, 5000, 2, 3, 48000, 0, null)
+    must(a.start())
+    must(b.start())
+    must(c.start())
+    let r1 = render_buf(e, 1000)
+    assert(count_nonzero(r1, 2000) > 1500)
+    // The middle group goes: its sound is cut off, the others carry on.
+    must(g2.uninit())
+    let r2 = render_buf(e, 1000)
+    assert(count_nonzero(r2, 2000) > 1500)
+    // Remove the outer group: b is cut off too; only c is left.
+    must(g1.uninit())
+    let r3 = render_buf(e, 1000)
+    must(c.uninit())
+    // Nothing is attached now: nothing is read, and the block is silent.
+    let r4 = mem.heap_alloc(1000 * 2 * 4) as *f32
+    loop i in 0..2000 { r4[i] = 7.0 }
+    assert(e.read_pcm_frames(r4, 1000) == 0)
+    assert(count_nonzero(r4, 2000) == 0)
+    // The detached sounds can still be used and freed afterwards.
+    must(a.stop())
+    must(a.uninit())
+    must(b.uninit())
+    fin(e)
+}
+
+// --- streams with a range ----------------------------------------------------------
+
+/// The largest difference between two blocks of `n` floats starting at float `from`.
+fn max_diff(a: *f32, b: *f32, from: i64, n: i64) -> f32 {
+    var m: f32 = 0.0
+    loop i in from..n {
+        var d = a[i] - b[i]
+        if d < 0.0 { d = 0.0 - d }
+        if d > m { m = d }
+    }
+    return m
+}
+
+test "a streamed file sound with a range plays like the decoded one (miniaudio's never plays)" {
+    // A range, and an initial seek inside it. The decoded sound plays out of a buffer decoded in one
+    // go; the stream decodes from the seek point, with the decoder's resampler started afresh there
+    // (a different filter state and a different phase of its interpolation), so the two differ by
+    // about the noise in the file (0.03) but follow the same waveform (0.27).
+    var out_a: ?*f32 = null
+    var out_b: ?*f32 = null
+    loop i in 0..2 {
+        let e = mk_engine(2, 48000)
+        var c = eng.SoundConfig.init(e)
+        c.file_path = "tests/fixtures/audio/eng_m22.wav"
+        c.flags = if i == 0 { SOUND_DECODE } else { SOUND_STREAM }
+        c.range_beg_in_pcm_frames = 500
+        c.range_end_in_pcm_frames = 6000
+        c.initial_seek_point_in_pcm_frames = 700
+        let s = eng.sound_init_ex(e, &c) catch |er| {
+            assert(false)
+            return
+        }
+        let len = s.get_length_in_pcm_frames() catch |er| { -1 }
+        assert(len == 5500)
+        let cur = s.get_cursor_in_pcm_frames() catch |er| { -1 }
+        assert(cur == 200)
+        must(s.start())
+        let b = render_buf(e, 8000)
+        if i == 0 { out_a = b } else { out_b = b }
+        // 5300 frames remain after the seek, then the sound is at its end.
+        assert(s.at_end())
+        must(s.uninit())
+        fin(e)
+    }
+    // Played to the end of the range and no further (the resampler's latency makes the first
+    // frame silent).
+    let a = out_a
+    let b = out_b
+    assert(a != null && b != null)
+    assert(count_nonzero(a, 16000) > 10000)
+    assert(count_nonzero(b, 16000) > 10000)
+    assert(max_abs(b, 16000) > 0.1)
+    assert(max_diff(a, b, 1000, 10000) < 0.1)
+    assert(count_nonzero(((b as i64) + 10800 * 4) as *f32, 5000) == 0)
+}
+
+// --- play_sound -----------------------------------------------------------------------
+
+fn inlined_len(e: *eng.Engine) -> i64 {
+    var n: i64 = 0
+    var it = e.inlined_head
+    loop it != null {
+        n += 1
+        it = it.next
+    }
+    return n
+}
+
+fn wait_inlined(e: *eng.Engine) {
+    var it = e.inlined_head
+    loop it != null {
+        wait_load(it.sound)
+        it = it.next
+    }
+}
+
+test "play_sound: sounds that have ended are recycled, errors leave no trace" {
+    let e = mk_engine(2, 48000)
+    let path = "tests/fixtures/audio/eng_s48.wav"
+    assert(error_of(e.play_sound(path, null)) == null)
+    wait_inlined(e)
+    assert(inlined_len(e) == 1 && e.inlined_sound_count() == 1)
+    let first = e.inlined_sound_head()
+    assert(first != null)
+    assert(first.is_playing())
+    // Playing while the first is still going adds another.
+    let b0 = render_buf(e, 1000)
+    assert(count_nonzero(b0, 2000) > 1500)
+    assert(error_of(e.play_sound(path, null)) == null)
+    wait_inlined(e)
+    assert(inlined_len(e) == 2 && e.inlined_sound_count() == 2)
+    // A file that is not there.
+    assert(error_of(e.play_sound("tests/fixtures/audio/eng_nothing_here.wav", null)) != null)
+    assert(inlined_len(e) == 2 && e.inlined_sound_count() == 2)
+    assert(failed(error_of(e.play_sound("", null))) == core.AudioErr.InvalidArgs)
+    // Let both end (14400 frames each; the end is noticed on the step after).
+    let b1 = render_buf(e, 16000)
+    let b2 = render_buf(e, 1000)
+    var ended = 0
+    var it = e.inlined_head
+    loop it != null {
+        let s = it.sound
+        if s != null && s.at_end() && !s.is_playing() { ended += 1 }
+        it = it.next
+    }
+    assert(ended == 2)
+    // A third sound reuses one of them: there are still two.
+    assert(error_of(e.play_sound(path, null)) == null)
+    wait_inlined(e)
+    assert(inlined_len(e) == 2)
+    assert(e.inlined_sound_count() == 2)
+    let b3 = render_buf(e, 1000)
+    assert(count_nonzero(b3, 2000) > 1500)
+    // A group as the target.
+    let g = mk_group(e, null)
+    g.set_volume(0.0)
+    assert(error_of(e.play_sound(path, g)) == null)
+    wait_inlined(e)
+    must(g.uninit())
+    // The engine frees the inlined sounds.
+    fin(e)
+}
+
+// --- gain in decibels -----------------------------------------------------------------
+
+test "engine gain in decibels" {
+    let e = mk_engine(2, 48000)
+    must(e.set_gain_db(0.0))
+    assert(e.get_volume() == 1.0 && e.get_gain_db() == 0.0)
+    must(e.set_gain_db(-6.0))
+    assert(near(e.get_volume(), 0.50118726, 0.0000001))
+    assert(near(e.get_gain_db(), -6.0, 0.00001))
+    must(e.set_gain_db(-20.0))
+    assert(e.get_volume() == 0.1)
+    must(e.set_gain_db(6.0))
+    assert(near(e.get_volume(), 1.9952624, 0.000001))
+    must(e.set_volume(0.0))
+    assert(e.get_gain_db() < -1000000.0)
+    // A negative volume is clamped to 0 by the graph.
+    must(e.set_volume(-1.0))
+    assert(e.get_volume() == 0.0)
+    fin(e)
+}
+
+// --- the audio thread -------------------------------------------------------------------
+
+type Render = {
+    e: *eng.Engine,
+    stop: i64,
+    blocks: i64,
+    bad: i64,
+    peak: f32,
+}
+
+fn render_main(arg: *u8) -> u32 {
+    let r = arg as *Render
+    let buf = mem.heap_alloc(256 * 2 * 4 + 64) as *f32
+    loop job.aload(&r.stop) == 0 {
+        let n = r.e.read_pcm_frames(buf, 256)
+        if n != 256 { let _ = job.aadd(&r.bad, 1) }
+        loop i in 0..512 {
+            let v = buf[i]
+            if !(v == v) || v > 1000.0 || v < -1000.0 { let _ = job.aadd(&r.bad, 1) }
+            var a = v
+            if a < 0.0 { a = 0.0 - a }
+            if a > r.peak { r.peak = a }
+        }
+        let _ = job.aadd(&r.blocks, 1)
+        job.sleep_ms(1)
+    }
+    mem.heap_free(buf as ?*u8)
+    return 0
+}
+
+test "sounds and groups are made, played, changed and removed while another thread renders" {
+    let e = mk_engine(2, 48000)
+    // Something stays attached, so every block is a whole one.
+    let idle = mk_sound(e, 100, 2, 0, 48000, 0, null)
+    let r = alloc[Render]()
+    r.e = e
+    let t = sync.spawn(render_main, r as *u8)
+    var failed = false
+    loop i in 0..120 {
+        let g = mk_group(e, null)
+        let g2 = mk_group(e, g)
+        let a = mk_sound(e, 4000, 2, i, 48000, 0, g)
+        let b = mk_sound(e, 4000, 1, i + 1, 44100, 0, g2)
+        let c = mk_sound(e, 4000, 2, i + 2, 48000, eng.SOUND_FLAG_NO_SPATIALIZATION, null)
+        c.set_looping(true)
+        if error_of(a.start()) != null { failed = true }
+        if error_of(b.start()) != null { failed = true }
+        if error_of(c.start()) != null { failed = true }
+        a.set_volume(0.5)
+        b.set_pitch(1.0 + ((i % 5) as f32) * 0.1)
+        b.set_pan(0.25)
+        c.set_fade_in_pcm_frames(0.0, 1.0, 200)
+        g.set_volume(0.7)
+        g2.set_pitch(1.1)
+        a.set_position((i % 7) as f32, 0.0, -2.0)
+        if i % 3 == 0 { job.sleep_ms(2) }
+        if i % 4 == 0 {
+            if error_of(a.seek_to_pcm_frame(100)) != null { failed = true }
+        }
+        // Sounds, then groups, in different orders.
+        if i % 2 == 0 {
+            if error_of(a.uninit()) != null { failed = true }
+            if error_of(g2.uninit()) != null { failed = true }
+            if error_of(b.uninit()) != null { failed = true }
+            if error_of(g.uninit()) != null { failed = true }
+        } else {
+            if error_of(g.uninit()) != null { failed = true }
+            if error_of(b.uninit()) != null { failed = true }
+            if error_of(g2.uninit()) != null { failed = true }
+            if error_of(a.uninit()) != null { failed = true }
+        }
+        if error_of(c.uninit()) != null { failed = true }
+    }
+    job.astore(&r.stop, 1)
+    t.join()
+    assert(!failed)
+    assert(r.bad == 0)
+    assert(r.blocks > 20)
+    // Something was audible, and nothing was wild.
+    assert(r.peak > 0.0 && r.peak < 20.0)
+    must(idle.uninit())
+    fin(e)
+}
+
+// --- an engine with a device (the null backend: no hardware) ---------------------------
+
+type Seen = {
+    started: i64,
+    stopped: i64,
+    lost: i64,
+    other: i64,
+    ends: i64,
+    frames: i64,
+}
+
+fn seen_note(n: *dev.Notification) {
+    let e = n.device.user_data as ?*eng.Engine
+    if e == null { return }
+    let s = e.process_user_data as ?*Seen
+    if s == null { return }
+    if n.kind == dev.NotificationType.Started {
+        let _ = job.aadd(&s.started, 1)
+    } else if n.kind == dev.NotificationType.Stopped {
+        let _ = job.aadd(&s.stopped, 1)
+    } else if n.kind == dev.NotificationType.DeviceLost {
+        let _ = job.aadd(&s.lost, 1)
+    } else {
+        let _ = job.aadd(&s.other, 1)
+    }
+}
+
+fn seen_process(user: ?*u8, out: *f32, frames: i64) {
+    let s = user as ?*Seen
+    if s != null { let _ = job.aadd(&s.frames, frames) }
+}
+
+fn seen_end(user: ?*u8, s: *eng.Sound) {
+    let c = user as ?*Seen
+    if c == null { return }
+    let _ = job.aadd(&c.ends, 1)
+}
+
+fn null_ctx() -> *dev.Context {
+    let ctx = alloc[dev.Context]()
+    var cc = dev.ContextConfig.init()
+    cc.control_timeout_ms = 3000
+    var bs: [1]dev.Backend = [dev.Backend.Null]
+    dev.context_init(&testing.alloc, bs[0..1], &cc, ctx) catch |er| { assert(false) }
+    return ctx
+}
+
+fn wait_ge(p: *i64, n: i64, ms: i64) -> bool {
+    let start = job.now_ms()
+    loop {
+        if job.aload(p) >= n { return true }
+        if job.now_ms() - start > ms { return false }
+        job.sleep_ms(2)
+    }
+    return false
+}
+
+fn wait_state(d: *dev.Device, want: dev.DeviceState, ms: i64) -> bool {
+    let start = job.now_ms()
+    loop {
+        if d.get_state() == want { return true }
+        if job.now_ms() - start > ms { return false }
+        job.sleep_ms(2)
+    }
+    return false
+}
+
+test "engine with a device: plays, ends, forwards notifications, stops, starts, frees quickly" {
+    let ctx = null_ctx()
+    let seen = alloc[Seen]()
+    var c = eng.EngineConfig.init()
+    c.context = ctx
+    c.process_user_data = seen as *u8
+    c.on_process = seen_process
+    c.notification_callback = seen_note
+    c.resource_manager_config.page_size_ms = 100
+    let e = eng.engine_init(&testing.alloc, c) catch |er| {
+        assert(false)
+        return
+    }
+    // The device decided: the null backend is 48 kHz stereo, and the engine started it.
+    assert(e.get_channels() == 2 && e.get_sample_rate() == 48000)
+    let d = e.get_device()
+    assert(d != null)
+    // Something attached, so the engine's clock runs.
+    let idle = mk_sound(e, 100, 2, 0, 48000, 0, null)
+    assert(wait_ge(&seen.started, 1, 2000))
+    assert(wait_ge(&seen.frames, 960, 2000))
+    // A short sound with an end callback.
+    var sc = eng.SoundConfig.init(e)
+    sc.data_source = ramp_source(4800, 2, 1, 48000)
+    sc.end_callback = seen_end
+    sc.end_callback_user_data = seen as *u8
+    let s = eng.sound_init_ex(e, &sc) catch |er| {
+        assert(false)
+        return
+    }
+    must(s.start())
+    assert(wait_ge(&seen.ends, 1, 3000))
+    assert(s.at_end() && !s.is_playing())
+    // Only once, however long we wait.
+    job.sleep_ms(80)
+    assert(job.aload(&seen.ends) == 1)
+    // Stop: the clock stops. Start: it goes on.
+    must(e.stop())
+    assert(d.get_state() == dev.DeviceState.Stopped)
+    let t0 = e.get_time_in_pcm_frames()
+    job.sleep_ms(60)
+    assert(e.get_time_in_pcm_frames() == t0)
+    assert(wait_ge(&seen.stopped, 1, 1000))
+    must(e.start())
+    let want = t0 + 960
+    let start = job.now_ms()
+    loop e.get_time_in_pcm_frames() < want && job.now_ms() - start < 2000 { job.sleep_ms(2) }
+    assert(e.get_time_in_pcm_frames() >= want)
+    // Restarting the sound that ended plays it again.
+    must(s.start())
+    assert(wait_ge(&seen.ends, 2, 3000))
+    must(s.uninit())
+    must(idle.uninit())
+    let t1 = job.now_ms()
+    fin(e)
+    assert(job.now_ms() - t1 < 2000)
+    ctx.free()
+}
+
+test "engine with a device: no_auto_start waits for start; a lost device is a state" {
+    let ctx = null_ctx()
+    let seen = alloc[Seen]()
+    var c = eng.EngineConfig.init()
+    c.context = ctx
+    c.no_auto_start = true
+    c.process_user_data = seen as *u8
+    c.on_process = seen_process
+    c.notification_callback = seen_note
+    let e = eng.engine_init(&testing.alloc, c) catch |er| {
+        assert(false)
+        return
+    }
+    let idle = mk_sound(e, 100, 2, 0, 48000, 0, null)
+    job.sleep_ms(80)
+    assert(e.get_time_in_pcm_frames() == 0 && job.aload(&seen.frames) == 0)
+    must(e.start())
+    assert(wait_ge(&seen.frames, 960, 2000))
+    // The device is lost: DeviceLost reaches the engine's callback, the engine stays valid,
+    // and nothing hangs.
+    let device = e.get_device()
+    assert(device != null)
+    device.inject_fault(dev.Fault.Lost, 0)
+    assert(wait_ge(&seen.lost, 1, 3000))
+    assert(wait_state(device, dev.DeviceState.Stopped, 3000))
+    assert(device.is_lost())
+    let t0 = e.get_time_in_pcm_frames()
+    job.sleep_ms(60)
+    assert(e.get_time_in_pcm_frames() == t0)
+    // Offline rendering still works on the same engine.
+    let buf = mem.heap_alloc(960 * 2 * 4) as *f32
+    assert(e.read_pcm_frames(buf, 960) == 960)
+    assert(e.get_time_in_pcm_frames() == t0 + 960)
+    // Start reopens the device.
+    must(e.start())
+    let want = e.get_time_in_pcm_frames() + 960
+    let start = job.now_ms()
+    loop e.get_time_in_pcm_frames() < want && job.now_ms() - start < 2000 { job.sleep_ms(2) }
+    assert(e.get_time_in_pcm_frames() >= want)
+    assert(!device.is_lost())
+    must(idle.uninit())
+    let t1 = job.now_ms()
+    fin(e)
+    assert(job.now_ms() - t1 < 2000)
+    ctx.free()
+}
+
+fn manual_cb(d: *dev.Device, out: ?*u8, inp: ?*u8, frames: i64) {
+}
+
+test "an engine can be given a device and does not free it" {
+    let ctx = null_ctx()
+    var cc = dev.DeviceConfig.init(dev.DeviceType.Playback)
+    cc.playback.native_format = false
+    cc.playback.format = core.Format.F32
+    cc.data_callback = manual_cb
+    let d = dev.init(ctx, &cc) catch |er| {
+        assert(false)
+        return
+    }
+    var c = eng.EngineConfig.init()
+    c.dev = d
+    c.no_auto_start = true
+    let e = eng.engine_init(&testing.alloc, c) catch |er| {
+        assert(false)
+        return
+    }
+    assert(e.get_device() == d && e.get_channels() == 2 && e.get_sample_rate() == 48000)
+    assert(e.get_node_graph().get_processing_size_in_frames() > 0)
+    // The engine does not own it: uninit stops it, and the caller frees it.
+    must(d.start())
+    fin(e)
+    assert(d.get_state() == dev.DeviceState.Stopped)
+    d.free()
+    ctx.free()
+}
+
+// --- real hardware: quiet ---------------------------------------------------------------
+
+type Tap = {
+    buf: *f32,
+    cap: i64,
+    len: i64,
+}
+
+fn tap_cb(d: *dev.Device, out: ?*u8, input: ?*u8, frames: i64) {
+    let t = d.user_data as ?*Tap
+    let inp = input as ?*f32
+    if t == null || inp == null { return }
+    let ch = d.capture.channels
+    loop i in 0..frames {
+        if t.len < t.cap {
+            t.buf[t.len] = inp[i * ch]
+            t.len += 1
+        }
+    }
+}
+
+/// The amplitude of a `freq` Hz sinusoid in `x[0..n]` (Goertzel).
+fn tone_amplitude(x: *f32, n: i64, rate: i64, freq: f64) -> f64 {
+    let w = 6.283185307179586 * freq / (rate as f64)
+    let coeff = 2.0 * math.cos(w)
+    var s1 = 0.0
+    var s2 = 0.0
+    loop i in 0..n {
+        let s0 = (x[i] as f64) + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+    }
+    let power = s1 * s1 + s2 * s2 - coeff * s1 * s2
+    return 2.0 * math.sqrt(power) / (n as f64)
+}
+
+test "wasapi: the engine plays a quiet tone and it comes back through loopback; it fades out and stops" {
+    var ctx = dev.Context {}
+    var cc = dev.ContextConfig.init()
+    cc.control_timeout_ms = 3000
+    var bs: [1]dev.Backend = [dev.Backend.Wasapi]
+    dev.context_init(&testing.alloc, bs[0..1], &cc, &ctx) catch |er| { ctx.backend = dev.Backend.Null }
+    if ctx.backend != dev.Backend.Wasapi {
+        io.println("  (no WASAPI, skipped)")
+        return
+    }
+    var good = true
+    var info = ctx.get_device_info(dev.DeviceType.Playback, null) catch |er| {
+        good = false
+        wasapi.DeviceInfo { flow: wasapi.Flow.Render }
+    }
+    if !good {
+        io.println("  (no default output, skipped)")
+        return
+    }
+    let f32ok = info.has_format && info.format == core.Format.F32
+    info.free()
+    if !f32ok {
+        io.println("  (output is not an f32 stream, skipped)")
+        return
+    }
+
+    // The loopback (only the playback device's output; no input device is opened).
+    let tap = alloc[Tap]()
+    var lcfg = dev.DeviceConfig.init(dev.DeviceType.Loopback)
+    lcfg.data_callback = tap_cb
+    lcfg.user_data = tap as *u8
+    let ld = dev.init(&ctx, &lcfg) catch |er| {
+        io.println("  (no loopback, skipped)")
+        return
+    }
+    if ld.capture.format != core.Format.F32 {
+        ld.free()
+        io.println("  (loopback is not f32, skipped)")
+        return
+    }
+    let rate = ld.capture.internal_sample_rate
+    tap.cap = rate * 3 / 2
+    tap.buf = mem.heap_alloc((tap.cap * 4) as u64) as *f32
+
+    // The engine on the default device, at the device's rate; the sine is 997 Hz at 0.02.
+    var c = eng.EngineConfig.init()
+    c.context = &ctx
+    c.no_auto_start = true
+    let e = eng.engine_init(&testing.alloc, c) catch |er| {
+        ld.free()
+        io.println("  (engine failed to open the default device, skipped)")
+        return
+    }
+    if e.get_sample_rate() != rate || e.get_channels() != 2 {
+        fin(e)
+        ld.free()
+        io.println("  (the device is not stereo at the loopback's rate, skipped)")
+        return
+    }
+    let w = alloc[gen.Waveform]()
+    w.* = gen.Waveform.init(gen.WaveformConfig.init(core.Format.F32, 2, rate, gen.WaveformType.Sine, 0.02, 997.0)) catch |er| {
+        assert(false)
+        return
+    }
+    let ds: source.DataSource = w
+    let base = kept_base(ds)
+    // Not spatialized: the stereo tone goes straight to the stereo device.
+    let s = eng.sound_init_from_data_source(e, base, eng.SOUND_FLAG_NO_SPATIALIZATION, null) catch |er| {
+        assert(false)
+        return
+    }
+    ld.start() catch |er| {
+        assert(false)
+        return
+    }
+    must(s.start())
+    e.start() catch |er| {
+        assert(false)
+        return
+    }
+    // Half a second of tone, then a fade out over 200 ms, then silence.
+    let t0 = job.now_ms()
+    loop tap.len < rate / 2 + rate / 4 && job.now_ms() - t0 < 4000 { job.sleep_ms(5) }
+    assert(tap.len >= rate / 2)
+    must(s.stop_with_fade_in_milliseconds(200))
+    loop tap.len < tap.cap && job.now_ms() - t0 < 6000 { job.sleep_ms(5) }
+    let t1 = job.now_ms()
+    e.stop() catch |er| { assert(false) }
+    ld.stop() catch |er| { assert(false) }
+    assert(job.now_ms() - t1 < 3000)
+    assert(tap.len >= rate)
+    assert(!s.is_playing())
+
+    // The tone, once the stream has settled: the level it was asked for.
+    let skip = rate / 5
+    let tone = tone_amplitude(((tap.buf as i64) + skip * 4) as *f32, rate / 5, rate, 997.0)
+    io.print("  loopback amplitude of the engine's tone (x1e6): ")
+    io.println_i64((tone * 1000000.0) as i64)
+    assert(tone > 0.02 * 0.5 && tone < 0.02 * 1.5)
+    // The end: the last quarter second holds nothing.
+    let tail = max_abs(((tap.buf as i64) + (tap.len - rate / 4) * 4) as *f32, rate / 4)
+    assert(tail < 0.002)
+
+    must(s.uninit())
+    let t2 = job.now_ms()
+    fin(e)
+    assert(job.now_ms() - t2 < 3000)
+    ld.free()
+}
+
+// --- data sources in other formats ------------------------------------------------------
+
+/// A source of `frames` frames of `fmt` in the shape of the scripts' ramp, and the same data
+/// converted to f32 by `convert` for the expected output.
+fn format_source(fmt: core.Format, frames: i64, ch: i64, f32_out: *f32) -> *sb.SourceBase {
+    let bps = core.bytes_per_sample(fmt)
+    let data = mem.heap_alloc((frames * ch * bps) as u64)
+    loop n in 0..frames {
+        loop c in 0..ch {
+            let v = (n * 7 + c * 131) % 211 - 105
+            let i = n * ch + c
+            if fmt == core.Format.U8 {
+                data[i] = (v + 128) as u8
+            } else if fmt == core.Format.S16 {
+                (data as *i16)[i] = (v * 250) as i16
+            } else if fmt == core.Format.S24 {
+                let w = v * 60000
+                data[i * 3] = (w & 0xFF) as u8
+                data[i * 3 + 1] = ((w >> 8) & 0xFF) as u8
+                data[i * 3 + 2] = ((w >> 16) & 0xFF) as u8
+            } else if fmt == core.Format.S32 {
+                (data as *i32)[i] = (v * 15000000) as i32
+            } else {
+                (data as *f32)[i] = (v as f32) / 128.0
+            }
+        }
+    }
+    convert.pcm_convert(f32_out as *u8, core.Format.F32, data, fmt, frames * ch, convert.Dither.None)
+    var bc = abuf.BufferConfig.config(fmt, ch, frames, data)
+    bc.sample_rate = 48000
+    let b = alloc[abuf.AudioBuffer]()
+    b.* = bc.init() catch |e| {
+        unreachable()
+    }
+    let ds: source.DataSource = b
+    let base = kept_base(ds)
+    return base
+}
+
+fn play_format(fmt: core.Format, ch: i64, frames: i64, expected: *f32, out: *f32, flags: eng.SoundFlags) {
+    let e = mk_engine(2, 48000)
+    let ds = format_source(fmt, frames, ch, expected)
+    let s = eng.sound_init_from_data_source(e, ds, flags, null) catch |er| {
+        assert(false)
+        return
+    }
+    let f = s.get_data_format() catch |er| {
+        assert(false)
+        return
+    }
+    assert(f.format == fmt && f.channels == ch)
+    must(s.start())
+    let b = render_buf(e, frames + 100)
+    loop i in 0..(frames + 100) * 2 { out[i] = b[i] }
+    must(s.uninit())
+    fin(e)
+}
+
+/// The same sound with an f32 source holding `expected`.
+fn play_expected(ch: i64, frames: i64, expected: *f32, out: *f32, flags: eng.SoundFlags) {
+    let e = mk_engine(2, 48000)
+    var bc = abuf.BufferConfig.config(core.Format.F32, ch, frames, expected as *u8)
+    bc.sample_rate = 48000
+    let b = alloc[abuf.AudioBuffer]()
+    b.* = bc.init() catch |er| {
+        assert(false)
+        return
+    }
+    let ds: source.DataSource = b
+    let base = kept_base(ds)
+    let s = eng.sound_init_from_data_source(e, base, flags, null) catch |er| {
+        assert(false)
+        return
+    }
+    must(s.start())
+    let r = render_buf(e, frames + 100)
+    loop i in 0..(frames + 100) * 2 { out[i] = r[i] }
+    must(s.uninit())
+    fin(e)
+}
+
+test "data sources in u8, s16, s24, s32 and f32 play as their f32 conversion does" {
+    let frames: i64 = 2000
+    let a = mem.heap_alloc(((frames + 100) * 2 * 4) as u64) as *f32
+    let b = mem.heap_alloc(((frames + 100) * 2 * 4) as u64) as *f32
+    let exp = mem.heap_alloc((frames * 2 * 4) as u64) as *f32
+    let fmts: [5]core.Format = [core.Format.U8, core.Format.S16, core.Format.S24, core.Format.S32, core.Format.F32]
+    loop k in 0..5 {
+        // Stereo, spatialized and not; and mono (expanded).
+        play_format(fmts[k], 2, frames, exp, a, 0)
+        play_expected(2, frames, exp, b, 0)
+        assert(count_nonzero(a, frames * 2) > 3000)
+        assert(same_bits(a, b, (frames + 100) * 2))
+        play_format(fmts[k], 2, frames, exp, a, eng.SOUND_FLAG_NO_SPATIALIZATION)
+        play_expected(2, frames, exp, b, eng.SOUND_FLAG_NO_SPATIALIZATION)
+        assert(same_bits(a, b, (frames + 100) * 2))
+        play_format(fmts[k], 1, frames, exp, a, 0)
+        play_expected(1, frames, exp, b, 0)
+        assert(count_nonzero(a, frames * 2) > 3000)
+        assert(same_bits(a, b, (frames + 100) * 2))
+    }
+}

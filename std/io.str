@@ -1,0 +1,318 @@
+//! Console I/O built bottom-up on std.win32.
+//! Note: std.win32 is NOT re-lifted here, so importers of std.io only see the clean io API.
+
+use std.win32
+
+fn write_raw(handle_id: i32, ptr: *u8, len: i64) {
+    if len <= 0 {
+        return
+    }
+    let h = win32.GetStdHandle(handle_id)
+    var written: u32 = 0
+    win32.WriteFile(h, ptr, len as u32, &written, null)
+}
+
+up fn print(s: str) {
+    write_raw(win32.STD_OUTPUT_HANDLE, s.ptr, s.len)
+}
+
+up fn println(s: str) {
+    print(s)
+    print("\n")
+}
+
+up fn eprintln(s: str) {
+    write_raw(win32.STD_ERROR_HANDLE, s.ptr, s.len)
+    let nl = "\n"
+    write_raw(win32.STD_ERROR_HANDLE, nl.ptr, nl.len)
+}
+
+up fn print_i64(n: i64) {
+    var buf: [32]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0
+    ]
+    // Work on the magnitude as a u64: `-n` overflows for the minimum i64.
+    var v: u64 = n as u64
+    var neg = false
+    if n == 0 {
+        print("0")
+        return
+    }
+    if n < 0 {
+        neg = true
+        v = 0 -% v
+    }
+    var idx: i64 = 31
+    loop v > 0 {
+        let d = (v % 10) as u8
+        buf[idx] = 48 + d
+        idx -= 1
+        v /= 10
+    }
+    if neg {
+        buf[idx] = 45 // '-'
+        idx -= 1
+    }
+    let start = idx + 1
+    let slice = buf[start..32]
+    write_raw(win32.STD_OUTPUT_HANDLE, slice.ptr, slice.len)
+}
+
+up fn println_i64(n: i64) {
+    print_i64(n)
+    print("\n")
+}
+
+/// A text sink: anything with `write_str`, such as `std.fmt.StringBuilder`,
+/// `std.buf.ByteBuf` and any type of your own with `fn write_str(self: *T, s: str) -> i64`.
+/// A structural interface: a type with a matching `write_str` is a `Writer` without saying so.
+up type Writer = interface {
+    fn write_str(self, s: str) -> i64
+}
+
+/// Format a signed 64-bit integer directly into any `Writer`.
+up fn write_i64(w: Writer, n: i64) {
+    if n == 0 {
+        let _ = w.write_str("0")
+        return
+    }
+    var buf: [24]u8 = [0; 24]
+    var pos: i64 = 24
+    var neg = false
+    var v: u64 = 0
+    if n < 0 {
+        neg = true
+        // Wrapping: the lowest i64 has no positive counterpart, but its bits as a u64 are
+        // its magnitude.
+        v = (0 -% n) as u64
+    } else {
+        v = n as u64
+    }
+    loop v > 0 {
+        pos -= 1
+        buf[pos] = ('0' as u64 + (v % 10)) as u8
+        v /= 10
+    }
+    if neg {
+        pos -= 1
+        buf[pos] = '-'
+    }
+    let _ = w.write_str(buf[pos..24])
+}
+
+/// Format an unsigned 64-bit integer into any `Writer`.
+up fn write_u64(w: Writer, n: u64) {
+    var buf: [20]u8 = [0; 20]
+    var pos: i64 = 20
+    var v = n
+    loop {
+        pos -= 1
+        buf[pos] = ('0' as u64 + v % 10) as u8
+        v /= 10
+        if v == 0 { break }
+    }
+    let _ = w.write_str(buf[pos..20])
+}
+
+type F64Bits = union { word: u64, value: f64 }
+
+// The decimal digits of a finite `v` of 2^63 or more, which no i64 holds. Every such double
+// is a whole number, mantissa * 2^shift, worked out exactly in limbs of nine decimal digits,
+// least significant first (the largest double has 309 digits).
+fn write_huge_integer(w: Writer, v: f64) {
+    let b = F64Bits { value: v }
+    let mantissa = (b.word & 0x000FFFFFFFFFFFFF) | 0x0010000000000000
+    var shift = (((b.word >> 52) & 0x7FF) as i64) - 1075
+    var limbs: [36]u64 = [0; 36]
+    limbs[0] = mantissa % 1000000000
+    limbs[1] = mantissa / 1000000000
+    var used: i64 = 2
+    loop shift > 0 {
+        // 29 bits at a time: a limb below 10^9 shifted by 29 plus a carry fits a u64.
+        let step = if shift > 29 { 29 } else { shift }
+        var carry: u64 = 0
+        loop i in 0..used {
+            let t = (limbs[i] << step) + carry
+            limbs[i] = t % 1000000000
+            carry = t / 1000000000
+        }
+        if carry != 0 {
+            limbs[used] = carry
+            used += 1
+        }
+        shift -= step
+    }
+    write_u64(w, limbs[used - 1])
+    var digits: [9]u8 = [0; 9]
+    var k = used - 2
+    loop k >= 0 {
+        var x = limbs[k]
+        var i: i64 = 8
+        loop i >= 0 {
+            digits[i] = ('0' as u64 + x % 10) as u8
+            x /= 10
+            i -= 1
+        }
+        let _ = w.write_str(digits[0..9])
+        k -= 1
+    }
+}
+
+fn write_zeros(w: Writer, n: i64) {
+    loop i in 0..n {
+        let _ = w.write_str("0")
+    }
+}
+
+/// Format `x` with `decimals` digits after the point, rounded to the nearest. The rounding is
+/// of `x` scaled in floating point, so a value just below a decimal tie in binary, as 2.675 is,
+/// may round up. NaN is written as `nan` and the infinities as `inf` and `-inf`.
+up fn write_f64(w: Writer, x: f64, decimals: i64) {
+    if x != x {
+        let _ = w.write_str("nan")
+        return
+    }
+    var v = x
+    if v < 0.0 {
+        let _ = w.write_str("-")
+        v = -v
+    }
+    if v - v != 0.0 {
+        let _ = w.write_str("inf")
+        return
+    }
+    let d = if decimals < 0 { 0 } else { decimals }
+    var scale: u64 = 1
+    var fits = d <= 18
+    if fits {
+        loop i in 0..d { scale *= 10 }
+        fits = v * (scale as f64) < 9223372036854775807.0
+    }
+    if fits {
+        // Round once, on the scaled value: exact for every result an i64 holds.
+        let r = (v * (scale as f64) + 0.5) as u64
+        write_u64(w, r / scale)
+        if d > 0 {
+            let _ = w.write_str(".")
+            let frac = r % scale
+            var shown: u64 = 10
+            var width: i64 = 1
+            loop width < d && frac >= shown {
+                shown *= 10
+                width += 1
+            }
+            write_zeros(w, d - width)
+            write_u64(w, frac)
+        }
+        return
+    }
+    // More decimals than an i64 can carry: the whole part exactly, then the digits as they
+    // come.
+    var whole = v
+    if v >= 9223372036854775808.0 {
+        write_huge_integer(w, v)
+        whole = v
+    } else {
+        write_u64(w, v as u64)
+        whole = (v as u64) as f64
+    }
+    if d > 0 {
+        let _ = w.write_str(".")
+        var frac = v - whole
+        var digit: [1]u8 = [0]
+        loop i in 0..d {
+            frac = frac * 10.0
+            var n = frac as i64
+            if n < 0 { n = 0 }
+            if n > 9 { n = 9 }
+            digit[0] = ('0' as i64 + n) as u8
+            let _ = w.write_str(digit[0..1])
+            frac = frac - (n as f64)
+        }
+    }
+}
+
+// Text built up for trimming before it is written.
+type Digits = { bytes: [96]u8, len: i64 }
+
+fn Digits.write_str(self: *Digits, s: str) -> i64 {
+    loop i in 0..s.len {
+        if self.len < 96 {
+            self.bytes[self.len] = s[i]
+            self.len += 1
+        }
+    }
+    return s.len
+}
+
+// `d`'s text without trailing zeros after a point, nor the point itself when nothing follows.
+fn Digits.trimmed(self: *Digits) -> str {
+    var has_point = false
+    loop i in 0..self.len { if self.bytes[i] == '.' { has_point = true } }
+    var n = self.len
+    if has_point {
+        loop n > 0 && self.bytes[n - 1] == '0' { n -= 1 }
+        if n > 0 && self.bytes[n - 1] == '.' { n -= 1 }
+    }
+    return (&self.bytes[0])[0..n]
+}
+
+/// Format `x` as briefly as 15 significant digits allow: `0.1`, `1.5`, `-2`, `0.333333333333333`,
+/// whole numbers of 10^16 and more in full, and below 10^-5 as `1.5e-7`. NaN and the
+/// infinities as `write_f64` writes them.
+up fn write_float(w: Writer, x: f64) {
+    if x != x || x - x != 0.0 {
+        write_f64(w, x, 0)
+        return
+    }
+    if x == 0.0 {
+        let _ = w.write_str("0")
+        return
+    }
+    var v = x
+    if v < 0.0 {
+        let _ = w.write_str("-")
+        v = -v
+    }
+    if v >= 10000000000000000.0 {
+        write_f64(w, v, 0)
+        return
+    }
+    var out = Digits { bytes: [0; 96], len: 0 }
+    if v >= 0.00001 {
+        // Decimals enough for 15 significant digits.
+        var digits: i64 = 0
+        var p = 1.0
+        loop v >= p && digits < 17 {
+            p *= 10.0
+            digits += 1
+        }
+        var zeros: i64 = 0
+        var q = 0.1
+        loop digits == 0 && v < q {
+            q /= 10.0
+            zeros += 1
+        }
+        write_f64(&out, v, if digits > 0 { 15 - digits } else { 15 + zeros })
+        let _ = w.write_str(out.trimmed())
+        return
+    }
+    // Scientific: a mantissa from 1 to 10 and the exponent.
+    var e: i64 = 0
+    loop v < 1.0 {
+        v *= 10.0
+        e += 1
+    }
+    // A mantissa that rounds up to 10 is 1 of the next power.
+    if v + 0.000000000000005 >= 10.0 {
+        v /= 10.0
+        e -= 1
+    }
+    write_f64(&out, v, 14)
+    let _ = w.write_str(out.trimmed())
+    let _ = w.write_str("e-")
+    write_i64(w, e)
+}

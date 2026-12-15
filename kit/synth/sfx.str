@@ -1,0 +1,327 @@
+//! Procedural Game SFX and Harbour Soundscape library for `kit.synth` (Phase 7).
+//!
+//! Zero external samples, zero allocations during audio rendering, zero `kit.music` dependency.
+//! Covers:
+//! - Material-aware impacts (`Metal`, `Pipe`, `Wood`, `Stone`, `Glass`) scaled by physical
+//!   impulse strength (`0..1`), size/mass, and deterministic seed (for variation per hit).
+//! - Footsteps & landings (`DeckMetal`, `Concrete`, `WoodPlank`, `Gravel`)
+//! - Machinery (`PumpHum`, `SteamHiss`, `ValveClank`, `CraneCreak`)
+//! - Continuous Harbour Soundscape (`HarbourAmbience`: ocean surf, wind gusts, hull creaks,
+//!   distant foghorn, rigging chimes — implements `source.Renderer`).
+
+use std.math as m
+use kit.audio.core as acore
+use core
+
+up type SurfaceKind = | Metal | Pipe | Wood | Stone | Glass | Gravel
+
+/// Active procedural SFX voice (modal bank + filtered noise burst + optional pitch sweep).
+up type SfxVoice = {
+    active: bool = false,
+    sr: f64 = 48000.0,
+    age_s: f64 = 0.0,
+    dur_s: f64 = 0.5,
+    gain: f64 = 0.5,
+    pan: f64 = 0.0,
+    // 6 damped modes
+    freqs: [6]f64 = [220.0; 6],
+    amps: [6]f64 = [0.0; 6],
+    decays: [6]f64 = [10.0; 6],
+    phases: [6]f64 = [0.0; 6],
+    // Noise transient / steam hiss
+    noise_amp: f64 = 0.0,
+    noise_decay: f64 = 30.0,
+    noise_cut: f64 = 1800.0,
+    noise_q: f64 = 1.0,
+    svf: core.Svf = core.Svf {},
+    rng: core.NoiseGen = core.NoiseGen {},
+}
+
+up fn SfxVoice.trigger_impact(self: *SfxVoice, kind: SurfaceKind, impulse: f64, size: f64, pan: f64, sr: f64, seed: u64) {
+    let imp = core.clamp(impulse, 0.05, 1.0)
+    let sz = core.clamp(size, 0.25, 4.0)
+    self.active = true
+    self.sr = sr
+    self.age_s = 0.0
+    self.gain = 0.18 + 0.62 * imp
+    self.pan = core.clamp(pan, -1.0, 1.0)
+    self.svf.reset()
+    self.rng = core.NoiseGen.init(seed +% 17)
+    let jitter = 0.94 + 0.12 * self.rng.unit()
+    loop k in 0..6 { self.phases[k] = 0.0; self.amps[k] = 0.0 }
+
+    if kind == SurfaceKind.Metal {
+        let f0 = (310.0 / sz) * jitter
+        let r = [1.0, 1.58, 2.24, 3.17, 4.41, 5.83]
+        let a = [0.9, 0.65, 0.48, 0.35, 0.22, 0.14]
+        loop k in 0..6 {
+            self.freqs[k] = f0 * r[k]
+            self.amps[k] = a[k] * (0.6 + 0.4 * imp)
+            self.decays[k] = (2.8 + (k as f64) * 1.4) / m.sqrt(sz)
+        }
+        self.noise_amp = 0.45 * imp
+        self.noise_decay = 65.0
+        self.noise_cut = 3200.0
+        self.noise_q = 1.6
+        self.dur_s = 1.4
+    } else if kind == SurfaceKind.Pipe {
+        let f0 = (195.0 / sz) * jitter
+        let r = [1.0, 2.756, 5.404, 8.93, 13.34, 18.64]
+        let a = [1.0, 0.72, 0.50, 0.32, 0.18, 0.10]
+        loop k in 0..6 {
+            self.freqs[k] = f0 * r[k]
+            self.amps[k] = a[k]
+            self.decays[k] = (1.6 + (k as f64) * 0.9) / m.sqrt(sz)
+        }
+        self.noise_amp = 0.35 * imp
+        self.noise_decay = 80.0
+        self.noise_cut = 2400.0
+        self.noise_q = 2.2
+        self.dur_s = 1.8
+    } else if kind == SurfaceKind.Wood {
+        let f0 = (160.0 / sz) * jitter
+        let r = [1.0, 1.42, 2.08, 2.91, 3.85, 5.1]
+        let a = [1.0, 0.55, 0.32, 0.16, 0.08, 0.04]
+        loop k in 0..6 {
+            self.freqs[k] = f0 * r[k]
+            self.amps[k] = a[k]
+            self.decays[k] = 16.0 + (k as f64) * 9.0
+        }
+        self.noise_amp = 0.55 * imp
+        self.noise_decay = 55.0
+        self.noise_cut = 950.0
+        self.noise_q = 1.2
+        self.dur_s = 0.45
+    } else if kind == SurfaceKind.Stone {
+        let f0 = (125.0 / sz) * jitter
+        let r = [1.0, 1.68, 2.55, 3.72, 5.15, 7.0]
+        let a = [0.8, 0.45, 0.30, 0.18, 0.10, 0.06]
+        loop k in 0..6 {
+            self.freqs[k] = f0 * r[k]
+            self.amps[k] = a[k]
+            self.decays[k] = 24.0 + (k as f64) * 14.0
+        }
+        self.noise_amp = 0.85 * imp
+        self.noise_decay = 42.0
+        self.noise_cut = 1400.0
+        self.noise_q = 0.9
+        self.dur_s = 0.38
+    } else if kind == SurfaceKind.Glass {
+        let f0 = (980.0 / sz) * jitter
+        let r = [1.0, 2.32, 3.85, 5.62, 7.91, 10.4]
+        let a = [0.9, 0.72, 0.52, 0.36, 0.24, 0.14]
+        loop k in 0..6 {
+            self.freqs[k] = f0 * r[k]
+            self.amps[k] = a[k]
+            self.decays[k] = 3.5 + (k as f64) * 2.2
+        }
+        self.noise_amp = 0.35 * imp
+        self.noise_decay = 95.0
+        self.noise_cut = 5400.0
+        self.noise_q = 2.0
+        self.dur_s = 1.1
+    } else {
+        // Gravel / footstep crunch
+        self.freqs[0] = 95.0 * jitter; self.amps[0] = 0.45; self.decays[0] = 28.0
+        self.freqs[1] = 240.0 * jitter; self.amps[1] = 0.25; self.decays[1] = 36.0
+        self.noise_amp = 0.95 * imp
+        self.noise_decay = 19.0
+        self.noise_cut = 2100.0
+        self.noise_q = 0.8
+        self.dur_s = 0.28
+    }
+}
+
+/// Trigger a procedural steam hiss / pneumatic valve release.
+up fn SfxVoice.trigger_steam(self: *SfxVoice, dur_s: f64, intensity: f64, pan: f64, sr: f64, seed: u64) {
+    self.active = true
+    self.sr = sr
+    self.age_s = 0.0
+    self.dur_s = core.clamp(dur_s, 0.1, 4.0)
+    self.gain = core.clamp(intensity, 0.05, 1.0) * 0.45
+    self.pan = core.clamp(pan, -1.0, 1.0)
+    self.svf.reset()
+    self.rng = core.NoiseGen.init(seed +% 9001)
+    loop k in 0..6 { self.amps[k] = 0.0 }
+    self.noise_amp = 1.0
+    self.noise_decay = 2.2 / self.dur_s
+    self.noise_cut = 3800.0
+    self.noise_q = 1.4
+}
+
+up fn SfxVoice.process(self: *SfxVoice) -> core.Stereo {
+    if !self.active { return core.Stereo {} }
+    let dt = 1.0 / self.sr
+    let t = self.age_s
+    self.age_s += dt
+    if self.age_s >= self.dur_s {
+        self.active = false
+        return core.Stereo {}
+    }
+
+    var sum = 0.0
+    loop k in 0..6 {
+        if self.amps[k] > 1.0e-5 && self.freqs[k] < self.sr * 0.45 {
+            self.phases[k] += self.freqs[k] * dt
+            if self.phases[k] >= 1.0 { self.phases[k] -= 1.0 }
+            sum += self.amps[k] * m.exp(-self.decays[k] * t) * m.sin(core.TAU * self.phases[k])
+        }
+    }
+    if self.noise_amp > 1.0e-5 {
+        let nz = self.rng.white()
+        let flt = self.svf.process(nz, self.noise_cut, self.noise_q, self.sr, core.FilterMode.Bandpass)
+        sum += flt * self.noise_amp * m.exp(-self.noise_decay * t)
+    }
+
+    let atk = core.clamp(t / 0.0012, 0.0, 1.0)
+    let rel = core.clamp((self.dur_s - t) / 0.03, 0.0, 1.0)
+    let s = core.soft_clip(sum * self.gain * atk * rel)
+    let pg = core.pan_gains(self.pan)
+    return core.Stereo { l: s * pg.l, r: s * pg.r }
+}
+
+// -----------------------------------------------------------------------------
+// Polyphonic SFX Soundboard (16 voices, zero callback allocations)
+
+up type SfxBank = {
+    sr: i64 = 48000,
+    voices: [16]SfxVoice = [SfxVoice {}; 16],
+    next_slot: i64 = 0,
+    seed_seq: u64 = 1,
+}
+
+up fn SfxBank.init(sr: i64) -> SfxBank {
+    return SfxBank { sr: sr }
+}
+
+up fn SfxBank.play_impact(self: *SfxBank, kind: SurfaceKind, impulse: f64, size: f64, pan: f64) {
+    let slot = self.next_slot % 16
+    self.next_slot += 1
+    self.seed_seq += 1
+    self.voices[slot].trigger_impact(kind, impulse, size, pan, self.sr as f64, self.seed_seq *% 0x9E3779B97F4A7C15)
+}
+
+up fn SfxBank.play_steam(self: *SfxBank, dur_s: f64, intensity: f64, pan: f64) {
+    let slot = self.next_slot % 16
+    self.next_slot += 1
+    self.seed_seq += 1
+    self.voices[slot].trigger_steam(dur_s, intensity, pan, self.sr as f64, self.seed_seq *% 0xBF58476D1CE4E5B9)
+}
+
+up fn SfxBank.render_frames(self: *SfxBank, out: *f32, frames: i64) {
+    loop i in 0..frames {
+        var l = 0.0
+        var r = 0.0
+        loop k in 0..16 {
+            if self.voices[k].active {
+                let s = self.voices[k].process()
+                l += s.l
+                r += s.r
+            }
+        }
+        out[i * 2] = core.soft_clip(l) as f32
+        out[i * 2 + 1] = core.soft_clip(r) as f32
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Continuous Procedural Harbour Soundscape (`source.Renderer`)
+
+up type HarbourAmbience = {
+    sr: i64 = 48000,
+    total_len: i64 = -1,
+    time_s: f64 = 0.0,
+    rng_surf: core.NoiseGen = core.NoiseGen {},
+    rng_wind: core.NoiseGen = core.NoiseGen {},
+    svf_surf_l: core.Svf = core.Svf {},
+    svf_surf_r: core.Svf = core.Svf {},
+    svf_wind_l: core.Svf = core.Svf {},
+    svf_wind_r: core.Svf = core.Svf {},
+    horn_phase: f64 = 0.0,
+    mach_phase: f64 = 0.0,
+    sfx: SfxBank = SfxBank {},
+    next_event_s: f64 = 2.5,
+}
+
+up fn HarbourAmbience.init(sr: i64, total_frames: i64, seed: u64) -> HarbourAmbience {
+    return HarbourAmbience {
+        sr: sr,
+        total_len: total_frames,
+        rng_surf: core.NoiseGen.init(seed +% 101),
+        rng_wind: core.NoiseGen.init(seed +% 202),
+        sfx: SfxBank.init(sr),
+    }
+}
+
+up fn HarbourAmbience.channels(self: *HarbourAmbience) -> i64 { return 2 }
+up fn HarbourAmbience.sample_rate(self: *HarbourAmbience) -> i64 { return self.sr }
+up fn HarbourAmbience.total_frames(self: *HarbourAmbience) -> i64 { return self.total_len }
+up fn HarbourAmbience.reset_to(self: *HarbourAmbience, frame: i64) -> void ! acore.AudioErr {
+    if frame != 0 { return err(acore.AudioErr.NotImplemented) }
+    self.time_s = 0.0
+    self.next_event_s = 2.5
+    return ok()
+}
+
+up fn HarbourAmbience.render_frames(self: *HarbourAmbience, out: ?*f32, frames: i64, start_frame: i64) {
+    let sr_f = self.sr as f64
+    let dt = 1.0 / sr_f
+    var sfx_tmp: [2]f32 = [0.0; 2]
+
+    loop i in 0..frames {
+        let t = self.time_s
+        self.time_s += dt
+
+        // 1. Ocean surf swells (slowly lapping filtered pink noise)
+        let wave_l = 0.35 + 0.65 * (0.5 + 0.5 * m.sin(0.55 * t))
+        let wave_r = 0.35 + 0.65 * (0.5 + 0.5 * m.sin(0.55 * t + 0.7))
+        let ns = self.rng_surf.pink()
+        let sl = self.svf_surf_l.process(ns, 180.0 + 520.0 * wave_l, 0.85, sr_f, core.FilterMode.Lowpass) * wave_l * 0.28
+        let sr_v = self.svf_surf_r.process(ns * 0.95, 190.0 + 500.0 * wave_r, 0.85, sr_f, core.FilterMode.Lowpass) * wave_r * 0.28
+
+        // 2. Coastal wind gusts (bandpass pink noise drifting in stereo)
+        let gust = 0.3 + 0.7 * (0.5 + 0.5 * m.sin(0.21 * t + 0.4 * m.sin(0.11 * t)))
+        let nw = self.rng_wind.pink()
+        let wl = self.svf_wind_l.process(nw, 420.0 + 780.0 * gust, 2.2, sr_f, core.FilterMode.Bandpass) * gust * 0.14
+        let wr = self.svf_wind_r.process(nw, 460.0 + 720.0 * gust, 2.2, sr_f, core.FilterMode.Bandpass) * gust * 0.14
+
+        // 3. Distant harbour pump / diesel machinery hum (58 Hz + 116 Hz)
+        self.mach_phase += 58.0 * dt
+        if self.mach_phase >= 1.0 { self.mach_phase -= 1.0 }
+        let mach = (m.sin(core.TAU * self.mach_phase) + 0.35 * m.sin(core.TAU * 2.0 * self.mach_phase)) * 0.045
+
+        // 4. Periodic distant foghorn (every 18 seconds, 3.5s swell, low A2 = 110 Hz + 165 Hz)
+        let h_mod = t - m.floor(t / 18.0) * 18.0
+        var horn = 0.0
+        if h_mod >= 6.0 && h_mod < 9.5 {
+            let ht = h_mod - 6.0
+            let henv = core.smoothstep(ht / 0.7) * core.smoothstep((3.5 - ht) / 1.1)
+            self.horn_phase += 110.0 * dt
+            if self.horn_phase >= 1.0 { self.horn_phase -= 1.0 }
+            horn = (m.sin(core.TAU * self.horn_phase) + 0.45 * m.sin(core.TAU * 1.5 * self.horn_phase) + 0.22 * m.sin(core.TAU * 3.0 * self.horn_phase)) * henv * 0.11
+        }
+
+        // 5. Sporadic rigging clanks, pipe knocks, and steam releases
+        if t >= self.next_event_s {
+            let idx = (t as i64) % 4
+            if idx == 0 {
+                self.sfx.play_impact(SurfaceKind.Pipe, 0.45, 1.4, -0.55)
+            } else if idx == 1 {
+                self.sfx.play_steam(0.85, 0.38, 0.42)
+            } else if idx == 2 {
+                self.sfx.play_impact(SurfaceKind.Metal, 0.35, 1.1, 0.60)
+            } else {
+                self.sfx.play_impact(SurfaceKind.Wood, 0.42, 1.8, -0.30)
+            }
+            self.next_event_s = t + 3.8 + 2.5 * self.rng_wind.unit()
+        }
+        self.sfx.render_frames(&sfx_tmp[0], 1)
+
+        let l = core.soft_clip(sl + wl + mach + horn * 0.65 + (sfx_tmp[0] as f64))
+        let r = core.soft_clip(sr_v + wr + mach + horn * 0.85 + (sfx_tmp[1] as f64))
+        if out != null {
+            out[i * 2] = l as f32
+            out[i * 2 + 1] = r as f32
+        }
+    }
+}

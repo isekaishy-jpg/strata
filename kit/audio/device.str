@@ -1,0 +1,1823 @@
+//! `ma_context` and `ma_device` for `kit.audio`: backend selection, device lists, the
+//! device state machine, the audio thread and the data callback model. Ported from
+//! miniaudio 0.11.26 (`ma_context_init` 43359, `ma_device_init` 43792,
+//! `ma_device_start` 44456, `ma_device_stop` 44525, the worker thread 42948, the
+//! default blocking read/write loop 20813, notifications 20264, master volume 44616).
+//!
+//! # Thread model
+//!
+//! There are two kinds of thread and exactly one of each per device:
+//!
+//! * the **control thread**: whoever calls `init`, `start`, `stop`, `free` and the
+//!   volume setters. One control thread at a time is assumed (miniaudio takes a lock
+//!   for start/stop; here the caller serialises). `free` must not run on the audio
+//!   thread; `start` and `stop` may (from a notification callback) and then do not
+//!   wait.
+//! * the **audio thread** (miniaudio's worker thread). It opens the backend stream,
+//!   runs the data loop, fires the data and notification callbacks and closes the
+//!   stream. COM objects never leave it, so nothing has to be handed over on release.
+//!
+//! The device state (`DeviceState`) is one atomic word. The control thread moves it
+//! Stopped to Starting, Started to Stopping, and any state to Uninitialized (`free`);
+//! the audio thread moves Starting to Started and Stopping or Started to Stopped. Every
+//! move is a compare-and-swap, so a loss on the audio thread racing a `stop` on the
+//! control thread resolves to Stopped either way. Control calls wait for the audio
+//! thread in 20 ms slices on an event, re-reading the state each time, and give up
+//! after `control_timeout_ms` with `Timeout`. They never wait on the event alone.
+//!
+//! # Device loss
+//!
+//! Loss is a state, not a hang. When the backend reports the device invalid, the
+//! endpoint is disabled or removed, or the engine stops signalling for five seconds
+//! (miniaudio.h 24800), the audio thread fires `DeviceLost`, tears the stream down,
+//! fires `Stopped`, and parks in Stopped with `is_lost()` true. `stop`, `free` and
+//! `get_state` keep working. `start` after a loss reopens the device first (the
+//! default device again, or the same id), so a device that came back can be used
+//! again. A device opened as the default (no id) is re-opened and restarted by
+//! itself when a default device appears again (`detached`, miniaudio.h 22486).
+//!
+//! If the audio thread itself is stuck inside a driver call, `stop` returns `Timeout`
+//! and `free` abandons the device: the thread, its memory and the COM objects it holds
+//! are leaked and its callbacks are disabled, instead of blocking the caller. This is
+//! the only case in which `free` does not release everything.
+//!
+//! # What the audio thread does not do
+//!
+//! After the stream is open it allocates nothing, takes no lock and does no file I/O.
+//! It calls the data callback and the notification callback and nothing else that
+//! can block. Everything it needs is allocated by `init`: the converter, its scratch
+//! buffers, the staging buffers, the stream's name, id and channel map.
+//!
+//! The one exception is `reopen` after a default-device change or a loss. The audio is
+//! not running then, and what it allocates is what COM allocates (the enumerator, the
+//! endpoint, the audio client and their strings; COM objects must be created on the
+//! thread that releases them), plus a new data converter only if the new device's
+//! format, channel layout or rate differs from the old one's.
+//!
+//! # Data conversion
+//!
+//! The application asks for any format, channel count, channel map and sample rate
+//! (`DeviceConfigSide`, `DeviceConfig.sample_rate`); zero channels, zero rate and
+//! `native_format` mean "the device's". The device opens its stream in the device's
+//! native shared-mode format and puts a `dataconv.DataConverter` between the two
+//! (`setup_converters`): application to device for playback, device to application for
+//! capture and loopback. The converter is a pass-through when nothing differs.
+//!
+//! The sample rate is converted by the data converter, not by the audio engine
+//! (`wasapi.no_auto_convert_src` defaults to true; set it false for miniaudio's
+//! behaviour, where `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` does it). One resampler is
+//! then in the path, and a reroute to a device with another mix rate or format only
+//! rebuilds the converter. A reopen keeps the converter when the new device's format,
+//! channel layout and rate are the same as the old one's.
+//!
+//! The data callback always sees the application's format. Its size is fixed unless
+//! `no_fixed_sized_callback`: the intermediary buffer of miniaudio (`on_data`) is in the
+//! application's format, so the converter changes the frame counts between the device
+//! period and the callback, not the callback's size.
+//!
+//! The converter's resampler is the built-in linear one (`dataconv.str`); there is no
+//! resampling algorithm or filter order option, and no dither.
+//!
+//! # Deviations from miniaudio
+//!
+//! * `init` returns a library-owned `*Device` instead of filling caller storage, and
+//!   control calls have timeouts (`ContextConfig.control_timeout_ms`).
+//! * New notification `DeviceLost`, fired before `Stopped`; any hard backend error or
+//!   five silent seconds count as a loss.
+//! * A capture packet flagged silent is delivered as zeros (miniaudio passes the bytes).
+//! * Only the console role of a default-device change reroutes (miniaudio reroutes once
+//!   per role); a disabled or removed endpoint is a loss for explicit ids as well.
+//! * The stream is opened at the device's rate and the data converter does the rate
+//!   conversion (see above); miniaudio defaults to the audio engine doing it.
+//! * The null backend has a fixed native format (32-bit float, stereo, 48 kHz) and
+//!   converts like a real device; miniaudio's null device takes whatever is asked.
+//! * Not ported: duplex, exclusive mode, process loopback, hardware offloading,
+//!   denormal control, the `onStop` callback.
+
+use std.mem
+use std.vec
+use std.sync
+use std.math
+use std.time
+use core
+use util
+use wasapi
+use channels as chan
+use dataconv
+use std.atomic
+
+extern "kernel32.dll" fn GetCurrentThreadId() -> u32
+
+// ---------------------------------------------------------------------------------
+// Vocabulary (`ma_backend`, `ma_device_type`, `ma_share_mode`, ...)
+
+up type Backend = | Wasapi | Null
+
+up type DeviceType = | Playback | Capture | Duplex | Loopback
+
+up type ShareMode = | Shared | Exclusive
+
+up type PerformanceProfile = | LowLatency | Conservative
+
+up type WasapiUsage = | Default | Games | ProAudio
+
+up type DeviceState = | Uninitialized | Stopped | Started | Starting | Stopping
+
+/// `ma_device_notification_type`, plus `DeviceLost` (a deviation: miniaudio reports a
+/// lost device only as `Stopped`).
+up type NotificationType =
+    | Started
+    | Stopped
+    | Rerouted
+    | InterruptionBegan
+    | InterruptionEnded
+    | Unlocked
+    | DeviceLost
+
+/// Passed to the notification callback on the audio thread (every notification comes
+/// from there).
+up type Notification = {
+    device: *Device,
+    kind: NotificationType,
+}
+
+/// `ma_device_data_proc`: `output` is null for capture and loopback, `input` is null
+/// for playback; `frames` is the number of frames in whichever is not null. Runs on
+/// the audio thread: do not allocate, block or do I/O in it.
+// `(device, output, input, frames)`: output is null for a capture device, input for playback.
+up type DataCallback = fn(*Device, ?*u8, ?*u8, i64)
+
+/// `ma_device_notification_proc`. Runs on the audio thread.
+up type NotificationCallback = fn(*Notification)
+
+fn no_data(d: *Device, output: ?*u8, input: ?*u8, frames: i64) {}
+
+fn no_notification(n: *Notification) {}
+
+// ---------------------------------------------------------------------------------
+// Context (`ma_context`)
+
+up type ContextConfig = {
+    user_data: ?*u8 = null,
+    /// How long `init`, `start`, `stop` and `free` wait on the audio thread before
+    /// giving up with `Timeout`. miniaudio has no timeouts here (the deviation that
+    /// makes loss safe).
+    control_timeout_ms: i64 = 5000,
+}
+
+up fn ContextConfig.init() -> ContextConfig {
+    return ContextConfig {}
+}
+
+up type Context = {
+    /// Where the context's devices and device infos take their memory; set by
+    /// `context_init`. The audio threads use it too, as the heap allows.
+    alloc: ?mem.Allocator = null,
+    backend: Backend = Backend.Null,
+    user_data: ?*u8 = null,
+    control_timeout_ms: i64 = 5000,
+    initialized: bool = false,
+}
+
+/// Does the WASAPI backend work on this machine (`ma_context_init__wasapi`)?
+fn wasapi_works() -> bool {
+    var good = true
+    wasapi.probe() catch |e| { good = false }
+    return good
+}
+
+/// Initialise a context on the first backend in `backends` that works (miniaudio.h
+/// 43359). An empty list means WASAPI, then the null backend. Devices and device infos
+/// made from the context take their memory from `alloc`.
+up fn context_init(alloc: mem.Allocator, backends: []Backend, config: ?*ContextConfig, ctx: ?*Context) -> void ! core.AudioErr {
+    if ctx == null { return err(core.AudioErr.InvalidArgs) }
+    ctx.* = Context { alloc: alloc }
+    if config != null {
+        ctx.user_data = config.user_data
+        if config.control_timeout_ms > 0 { ctx.control_timeout_ms = config.control_timeout_ms }
+    }
+    if backends.len == 0 {
+        ctx.backend = if wasapi_works() { Backend.Wasapi } else { Backend.Null }
+        ctx.initialized = true
+        return ok()
+    }
+    loop i in 0..backends.len {
+        if backends[i] == Backend.Wasapi {
+            if wasapi_works() {
+                ctx.backend = Backend.Wasapi
+                ctx.initialized = true
+                return ok()
+            }
+        } else {
+            ctx.backend = Backend.Null
+            ctx.initialized = true
+            return ok()
+        }
+    }
+    return err(core.AudioErr.NoBackend)
+}
+
+/// `ma_context_uninit`. Devices must be freed first.
+up fn Context.free(self: *Context) {
+    self.initialized = false
+}
+
+// The context's allocator. Only an initialised context is used.
+fn Context.memory(self: *Context) -> mem.Allocator {
+    let alloc = self.alloc
+    if alloc == null { panic("a device context used before context_init") }
+    return alloc
+}
+
+fn flow_of(t: DeviceType) -> wasapi.Flow {
+    if t == DeviceType.Capture { return wasapi.Flow.Capture }
+    return wasapi.Flow.Render
+}
+
+/// A NUL-terminated copy of a literal from `alloc`, so it can sit in a `DeviceInfo`.
+fn copy_name(alloc: mem.Allocator, s: str) -> str {
+    let buf = mem.alloc_bytes(alloc, s.len + 1)
+    mem.copy_bytes(buf, s.ptr, s.len)
+    buf[s.len] = 0
+    return buf[0..s.len]
+}
+
+fn null_info(alloc: mem.Allocator, flow: wasapi.Flow) -> wasapi.DeviceInfo {
+    var info = wasapi.DeviceInfo { flow: flow, alloc: alloc }
+    info.name = copy_name(alloc, if flow == wasapi.Flow.Render { "NULL Playback Device" } else { "NULL Capture Device" })
+    info.is_default = true
+    info.has_format = true
+    info.format = core.Format.F32
+    info.channels = 2
+    info.sample_rate = 48000
+    return info
+}
+
+/// `ma_context_enumerate_devices`: playback devices first, then capture. Return false
+/// from the callback to stop. The `DeviceInfo` is only valid during the call.
+up fn Context.enumerate_devices(self: *Context, cb: wasapi.EnumCallback, user: *u8) -> void ! core.AudioErr {
+    if self.backend == Backend.Wasapi {
+        return wasapi.enumerate(self.memory(), cb, user)
+    }
+    var p = null_info(self.memory(), wasapi.Flow.Render)
+    cb(&p, user)
+    p.free()
+    var c = null_info(self.memory(), wasapi.Flow.Capture)
+    cb(&c, user)
+    c.free()
+    return ok()
+}
+
+fn vec_new_info(alloc: mem.Allocator) -> vec.Vec[wasapi.DeviceInfo] {
+    return vec.Vec.new[wasapi.DeviceInfo](alloc)
+}
+
+/// `ma_context_get_devices`: copies, owned by the list, which allocates from `alloc`.
+up fn Context.get_devices(self: *Context, alloc: mem.Allocator) -> wasapi.DeviceList ! core.AudioErr {
+    if self.backend == Backend.Wasapi {
+        return wasapi.get_devices(alloc)
+    }
+    var list = wasapi.DeviceList { playback: vec_new_info(alloc), capture: vec_new_info(alloc) }
+    list.playback.push(null_info(alloc, wasapi.Flow.Render))
+    list.capture.push(null_info(alloc, wasapi.Flow.Capture))
+    return ok(list)
+}
+
+/// `ma_context_get_device_info`: `id` null means the default device. Includes the
+/// native shared-mode format. Its strings are the context's; `DeviceInfo.free` them.
+up fn Context.get_device_info(self: *Context, device_type: DeviceType, id: ?*u16) -> wasapi.DeviceInfo ! core.AudioErr {
+    if device_type == DeviceType.Duplex { return err(core.AudioErr.InvalidArgs) }
+    if self.backend == Backend.Wasapi {
+        return wasapi.get_device_info(self.memory(), flow_of(device_type), id)
+    }
+    return ok(null_info(self.memory(), flow_of(device_type)))
+}
+
+// ---------------------------------------------------------------------------------
+// Device configuration (`ma_device_config`)
+
+/// The `playback` or `capture` half of the config. Loopback uses `capture`:
+/// `device_id` then names the *playback* device to listen to.
+up type DeviceConfigSide = {
+    /// Wide, NUL-terminated endpoint id from a `DeviceInfo`; null for the default.
+    device_id: ?*u16 = null,
+    /// miniaudio: `format = ma_format_unknown`. True means "whatever the device uses";
+    /// `format` is then ignored.
+    native_format: bool = true,
+    format: core.Format = core.Format.F32,
+    /// 0 means the device's own channel count.
+    channels: i64 = 0,
+    /// `channels` bytes, or null for the standard layout of that many channels. The data
+    /// converter routes between this and the device's layout.
+    channel_map: ?*core.Channel = null,
+    share_mode: ShareMode = ShareMode.Shared,
+    /// How the data converter mixes channels when the application's count differs from
+    /// the device's (`ma_device_config.playback.channelMixMode`).
+    channel_mix_mode: chan.ChannelMixMode = chan.ChannelMixMode.Rectangular,
+    calculate_lfe_from_spatial_channels: bool = false,
+}
+
+// `device_id` of a `DeviceConfigSide` whose `device_id` is set: using one without is a bug.
+fn device_id_of(owner: *DeviceConfigSide) -> *u16 {
+    let p = owner.device_id
+    if p == null {
+        panic("a DeviceConfigSide used without its device_id")
+    }
+    return p
+}
+
+// `channel_map` of a `DeviceConfigSide` whose `channel_map` is set: using one without is a bug.
+fn channel_map_of(owner: *DeviceConfigSide) -> *core.Channel {
+    let p = owner.channel_map
+    if p == null {
+        panic("a DeviceConfigSide used without its channel_map")
+    }
+    return p
+}
+
+up type WasapiConfig = {
+    usage: WasapiUsage = WasapiUsage.Default,
+    /// miniaudio asks the audio engine to convert the sample rate (false). Here the
+    /// default is true: the stream is opened at the device's own rate and the data
+    /// converter does it, which keeps one resampler in the path and lets a reroute to
+    /// a device with another rate work. Set false to get miniaudio's behaviour.
+    no_auto_convert_src: bool = true,
+    no_default_quality_src: bool = false,
+    no_auto_stream_routing: bool = false,
+    /// Accepted for source compatibility; hardware offloading is not attempted.
+    no_hardware_offloading: bool = false,
+    /// Process loopback is not supported: must be 0.
+    loopback_process_id: i64 = 0,
+    loopback_process_exclude: bool = false,
+}
+
+up type DeviceConfig = {
+    device_type: DeviceType = DeviceType.Playback,
+    /// 0 means the device's own rate. Otherwise the audio engine converts to it.
+    sample_rate: i64 = 0,
+    period_size_in_frames: i64 = 0,
+    period_size_in_milliseconds: i64 = 0,
+    periods: i64 = 0,
+    performance_profile: PerformanceProfile = PerformanceProfile.LowLatency,
+    no_pre_silenced_output_buffer: bool = false,
+    no_clip: bool = false,
+    /// Accepted; the audio thread does not change the FPU denormal mode.
+    no_disable_denormals: bool = false,
+    no_fixed_sized_callback: bool = false,
+    data_callback: DataCallback = no_data,
+    notification_callback: NotificationCallback = no_notification,
+    user_data: ?*u8 = null,
+    playback: DeviceConfigSide = DeviceConfigSide {},
+    capture: DeviceConfigSide = DeviceConfigSide {},
+    wasapi: WasapiConfig = WasapiConfig {},
+}
+
+/// `ma_device_config_init`.
+up fn DeviceConfig.init(device_type: DeviceType) -> DeviceConfig {
+    return DeviceConfig { device_type: device_type }
+}
+
+// ---------------------------------------------------------------------------------
+// The device (`ma_device`)
+
+/// One direction of a device: the application's side (`format`, `channels`) and the
+/// device's side (`internal_*`). Loopback uses the capture side.
+up type DeviceSide = {
+    device_id: ?*u16,
+    share_mode: ShareMode,
+    native_format: bool,
+    format_resolved: bool,
+    format: core.Format,
+    channels: i64,
+    /// `core.MAX_CHANNELS` bytes each.
+    channel_map: ?*core.Channel,
+    channel_map_set: bool,
+    mix_mode: chan.ChannelMixMode,
+    calculate_lfe: bool,
+    internal_format: core.Format,
+    internal_channels: i64,
+    internal_sample_rate: i64,
+    internal_period_size_in_frames: i64,
+    internal_periods: i64,
+    internal_channel_map: ?*core.Channel,
+    /// `name` is a slice of `name_buf` (256 bytes).
+    name: str,
+    name_buf: ?*u8,
+    /// The data converter between the application's format and the device's
+    /// (`ma_device.playback.converter`), and the two channel maps it was built with
+    /// (`MAX_CHANNELS` bytes each, client then device) so a reopen can tell whether it
+    /// still fits.
+    converter: ?*dataconv.DataConverter,
+    conv_maps: ?*core.Channel,
+    /// The fixed-size callback buffer (miniaudio's `pIntermediaryBuffer`).
+    intermediary: ?*u8,
+    intermediary_cap: i64,
+    intermediary_len: i64,
+}
+
+// The application's channel map of a side that has been set up: init gives it one.
+fn side_channel_map(side: *DeviceSide) -> *core.Channel {
+    let m = side.channel_map
+    if m == null {
+        panic("a device side used before init")
+    }
+    return m
+}
+
+// `name_buf` of a `DeviceSide` whose `name_buf` is set: using one without is a bug.
+fn name_buf_of(owner: *DeviceSide) -> *u8 {
+    let p = owner.name_buf
+    if p == null {
+        panic("a DeviceSide used without its name_buf")
+    }
+    return p
+}
+
+// `converter` of a `DeviceSide` whose `converter` is set: using one without is a bug.
+up fn DeviceSide.converter_of(owner: *DeviceSide) -> *dataconv.DataConverter {
+    let p = owner.converter
+    if p == null {
+        panic("a DeviceSide used without its converter")
+    }
+    return p
+}
+
+// `internal_channel_map` of a `DeviceSide` whose `internal_channel_map` is set: using one without is a bug.
+fn internal_channel_map_of(owner: *DeviceSide) -> *core.Channel {
+    let p = owner.internal_channel_map
+    if p == null {
+        panic("a DeviceSide used without its internal_channel_map")
+    }
+    return p
+}
+
+// `conv_maps` of a `DeviceSide` whose `conv_maps` is set: using one without is a bug.
+fn conv_maps_of(owner: *DeviceSide) -> *core.Channel {
+    let p = owner.conv_maps
+    if p == null {
+        panic("a DeviceSide used without its conv_maps")
+    }
+    return p
+}
+
+// `intermediary` of a `DeviceSide` whose `intermediary` is set: using one without is a bug.
+fn intermediary_of(owner: *DeviceSide) -> *u8 {
+    let p = owner.intermediary
+    if p == null {
+        panic("a DeviceSide used without its intermediary")
+    }
+    return p
+}
+
+/// A device. Created by `init`, owned by the caller until `free`, and pinned: the audio
+/// thread keeps its address. Fields above `internals` are miniaudio's; read them freely
+/// from the data callback, write them from nowhere.
+up type Device = {
+    context: *Context,
+    /// The context's allocator, which the device and its buffers came from.
+    alloc: mem.Allocator,
+    device_type: DeviceType,
+    sample_rate: i64,
+    data_callback: DataCallback,
+    notification_callback: NotificationCallback,
+    user_data: ?*u8,
+    playback: DeviceSide,
+    capture: DeviceSide,
+    no_pre_silenced_output_buffer: bool,
+    no_clip: bool,
+    no_fixed_sized_callback: bool,
+    /// Linear factor applied to the output (or the input of a capture device). Written
+    /// by the control thread, read by the audio thread; an aligned 32-bit access.
+    master_volume: f32,
+
+    // ---- internals ----
+    backend: Backend,
+    /// `DeviceState` as an atomic word (`ST_*`).
+    state: i64,
+    lost: i64,
+    detached: i64,
+    exited: i64,
+    orphaned: i64,
+    fault: i64,
+    fault_arg: i64,
+    timeout_ms: i64,
+    thread: sync.Thread,
+    thread_id: i64,
+    ev_wake: ?*u8,
+    ev_start: ?*u8,
+    ev_stop: ?*u8,
+    init_error: core.AudioErr,
+    start_error: core.AudioErr,
+    params: wasapi.OpenParams,
+    stream: wasapi.Stream,
+    notify: ?*wasapi.Notify,
+    follow_default: bool,
+    usage: i64,
+    mmcss: ?*u8,
+    /// Zeroes handed to the data callback for a silent capture packet, and a staging
+    /// buffer for volume on the input side. 4096 bytes each.
+    zeros: ?*u8,
+    stage: ?*u8,
+    /// Client-format scratch for the converter (4096 bytes).
+    conv_buf: ?*u8,
+    null_buf: ?*u8,
+    null_buf_size: i64,
+    /// Null backend capture signal (`set_null_input`): a sine in the device's format.
+    null_amp: f64,
+    null_step: f64,
+    null_phase: f64,
+}
+
+// `ev_start` of a `Device` whose `ev_start` is set: using one without is a bug.
+fn ev_start_of(owner: *Device) -> *u8 {
+    let p = owner.ev_start
+    if p == null {
+        panic("a Device used without its ev_start")
+    }
+    return p
+}
+
+// `ev_stop` of a `Device` whose `ev_stop` is set: using one without is a bug.
+fn ev_stop_of(owner: *Device) -> *u8 {
+    let p = owner.ev_stop
+    if p == null {
+        panic("a Device used without its ev_stop")
+    }
+    return p
+}
+
+// `ev_wake` of a `Device` whose `ev_wake` is set: using one without is a bug.
+fn ev_wake_of(owner: *Device) -> *u8 {
+    let p = owner.ev_wake
+    if p == null {
+        panic("a Device used without its ev_wake")
+    }
+    return p
+}
+
+// `null_buf` of a `Device` whose `null_buf` is set: using one without is a bug.
+fn null_buf_of(owner: *Device) -> *u8 {
+    let p = owner.null_buf
+    if p == null {
+        panic("a Device used without its null_buf")
+    }
+    return p
+}
+
+// `notify` of a `Device` whose `notify` is set: using one without is a bug.
+up fn Device.notify_of(owner: *Device) -> *wasapi.Notify {
+    let p = owner.notify
+    if p == null {
+        panic("a Device used without its notify")
+    }
+    return p
+}
+
+// `zeros` of a `Device` whose `zeros` is set: using one without is a bug.
+fn zeros_of(owner: *Device) -> *u8 {
+    let p = owner.zeros
+    if p == null {
+        panic("a Device used without its zeros")
+    }
+    return p
+}
+
+// `conv_buf` of a `Device` whose `conv_buf` is set: using one without is a bug.
+fn conv_buf_of(owner: *Device) -> *u8 {
+    let p = owner.conv_buf
+    if p == null {
+        panic("a Device used without its conv_buf")
+    }
+    return p
+}
+
+// `stage` of a `Device` whose `stage` is set: using one without is a bug.
+fn stage_of(owner: *Device) -> *u8 {
+    let p = owner.stage
+    if p == null {
+        panic("a Device used without its stage")
+    }
+    return p
+}
+
+let ST_UNINIT: i64 = 0
+let ST_STOPPED: i64 = 1
+let ST_STARTED: i64 = 2
+let ST_STARTING: i64 = 3
+let ST_STOPPING: i64 = 4
+
+let STAGE_BYTES: i64 = 4096
+// The size of a side's `name_buf`.
+let NAME_BYTES: i64 = 256
+
+/// Faults the test hook can inject (`inject_fault`).
+up type Fault = | NoFault | Lost | Hang | Reroute | EndpointGone | EndpointBack
+
+let FAULT_LOST: i64 = 1
+let FAULT_HANG: i64 = 2
+let FAULT_REROUTE: i64 = 3
+
+fn load(p: *i64) -> i64 {
+    return atomic.fetch_add(p, 0, atomic.Order.SeqCst)
+}
+
+fn store(p: *i64, v: i64) {
+    loop {
+        let old = atomic.fetch_add(p, 0, atomic.Order.SeqCst)
+        if atomic.compare_exchange(p, old, v, atomic.Order.SeqCst) == old { return }
+    }
+}
+
+fn cas(p: *i64, expect: i64, desired: i64) -> bool {
+    return atomic.compare_exchange(p, expect, desired, atomic.Order.SeqCst) == expect
+}
+
+fn state_of(n: i64) -> DeviceState {
+    if n == ST_STOPPED { return DeviceState.Stopped }
+    if n == ST_STARTED { return DeviceState.Started }
+    if n == ST_STARTING { return DeviceState.Starting }
+    if n == ST_STOPPING { return DeviceState.Stopping }
+    return DeviceState.Uninitialized
+}
+
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    return b
+}
+
+fn now_ms() -> i64 {
+    return time.now_ns() / 1000000
+}
+
+fn on_audio_thread(dev: *Device) -> bool {
+    return (GetCurrentThreadId() as i64) == load(&dev.thread_id)
+}
+
+/// The side the device streams on: playback, or capture for capture and loopback.
+fn active_side(dev: *Device) -> *DeviceSide {
+    if dev.device_type == DeviceType.Playback { return &dev.playback }
+    return &dev.capture
+}
+
+// ---------------------------------------------------------------------------------
+// Notifications (miniaudio.h 20264-20313)
+
+fn fire(dev: *Device, kind: NotificationType) {
+    if load(&dev.orphaned) != 0 { return }
+    var n = Notification { device: dev, kind: kind }
+    dev.notification_callback(&n)
+}
+
+// ---------------------------------------------------------------------------------
+// Volume and clipping (`ma_apply_volume_factor_pcm_frames`, `ma_clip_samples_f32`)
+
+fn apply_volume(p: *u8, frames: i64, format: core.Format, channels: i64, factor: f32) {
+    let n = frames * channels
+    match format {
+        core.Format.F32 => {
+            let s = p as *f32
+            loop i in 0..n { s[i] = s[i] * factor }
+        }
+        core.Format.S16 => {
+            let s = p as *i16
+            loop i in 0..n {
+                var v = (s[i] as f64) * (factor as f64)
+                if v > 32767.0 { v = 32767.0 }
+                if v < -32768.0 { v = -32768.0 }
+                s[i] = v as i16
+            }
+        }
+        core.Format.S32 => {
+            let s = p as *i32
+            loop i in 0..n {
+                var v = (s[i] as f64) * (factor as f64)
+                if v > 2147483647.0 { v = 2147483647.0 }
+                if v < -2147483648.0 { v = -2147483648.0 }
+                s[i] = v as i32
+            }
+        }
+        core.Format.U8 => {
+            loop i in 0..n {
+                var v = ((p[i] as f64) - 128.0) * (factor as f64) + 128.0
+                if v > 255.0 { v = 255.0 }
+                if v < 0.0 { v = 0.0 }
+                p[i] = v as u8
+            }
+        }
+        core.Format.S24 => {
+            loop i in 0..n {
+                let o = i * 3
+                var v = (p[o] as i64) | ((p[o + 1] as i64) << 8) | ((p[o + 2] as i64) << 16)
+                if v >= 0x800000 { v = v - 0x1000000 }
+                var f = (v as f64) * (factor as f64)
+                if f > 8388607.0 { f = 8388607.0 }
+                if f < -8388608.0 { f = -8388608.0 }
+                let r = (f as i64) & 0xFFFFFF
+                p[o] = (r & 0xFF) as u8
+                p[o + 1] = ((r >> 8) & 0xFF) as u8
+                p[o + 2] = ((r >> 16) & 0xFF) as u8
+            }
+        }
+    }
+}
+
+fn clip_f32(p: *f32, count: i64) {
+    loop i in 0..count {
+        let v = p[i]
+        if v > 1.0 { p[i] = 1.0 }
+        if v < -1.0 { p[i] = -1.0 }
+    }
+}
+
+/// `ma_volume_db_to_linear`.
+up fn volume_db_to_linear(gain_db: f32) -> f32 {
+    return math.pow_f32(10.0, gain_db / 20.0)
+}
+
+/// `ma_volume_linear_to_db`.
+up fn volume_linear_to_db(factor: f32) -> f32 {
+    return 20.0 * math.ln_f32(factor) / math.ln_f32(10.0)
+}
+
+// ---------------------------------------------------------------------------------
+// The data callback path (miniaudio.h 20321-20486)
+
+fn on_data_inner(dev: *Device, out: ?*u8, input: ?*u8, frames: i64) {
+    // An abandoned device (see `Device.free`) never calls the application again.
+    if load(&dev.orphaned) != 0 { return }
+    if !dev.no_pre_silenced_output_buffer && out != null {
+        util.silence_frames(out, frames, dev.playback.format, dev.playback.channels)
+    }
+    dev.data_callback(dev, out, input, frames)
+}
+
+/// `ma_device__on_data`: split or gather device-sized chunks into fixed-size calls.
+/// Duplex is not supported, so only the capture-only and playback-only branches exist.
+fn on_data(dev: *Device, out: ?*u8, input: ?*u8, frames: i64) {
+    // Don't read more data from the client if we're in the process of stopping.
+    if load(&dev.state) == ST_STOPPING { return }
+    if dev.no_fixed_sized_callback {
+        on_data_inner(dev, out, input, frames)
+        return
+    }
+    var total: i64 = 0
+    loop total < frames {
+        let remaining = frames - total
+        var step: i64 = 0
+        if input != null {
+            let c = &dev.capture
+            if c.intermediary_len < c.intermediary_cap {
+                step = min_i64(remaining, c.intermediary_cap - c.intermediary_len)
+                util.copy_frames(util.offset_frames(intermediary_of(c), c.intermediary_len, c.format, c.channels), util.offset_frames(input, total, c.format, c.channels), step, c.format, c.channels)
+                c.intermediary_len += step
+            }
+            if c.intermediary_len == c.intermediary_cap {
+                on_data_inner(dev, null, c.intermediary, c.intermediary_cap)
+                c.intermediary_len = 0
+            }
+        }
+        if out != null {
+            let pb = &dev.playback
+            if pb.intermediary_len > 0 {
+                step = min_i64(remaining, pb.intermediary_len)
+                util.copy_frames(util.offset_frames(out, total, pb.format, pb.channels), util.offset_frames(intermediary_of(pb), pb.intermediary_cap - pb.intermediary_len, pb.format, pb.channels), step, pb.format, pb.channels)
+                pb.intermediary_len -= step
+            }
+            if pb.intermediary_len == 0 {
+                on_data_inner(dev, pb.intermediary, null, pb.intermediary_cap)
+                pb.intermediary_len = pb.intermediary_cap
+            }
+        }
+        total += step
+    }
+}
+
+/// `ma_device__handle_data_callback`: master volume and clipping around `on_data`.
+fn handle_data_callback(dev: *Device, out: ?*u8, input: ?*u8, frames: i64) {
+    let vol = dev.master_volume
+    if input != null && vol != 1.0 {
+        // The input is read-only, so volume goes through a staging buffer.
+        let c = &dev.capture
+        let bpf = core.bytes_per_frame(c.format, c.channels)
+        let per = STAGE_BYTES / bpf
+        var done: i64 = 0
+        loop done < frames {
+            let n = min_i64(frames - done, per)
+            util.copy_frames(stage_of(dev), util.offset_frames(input, done, c.format, c.channels), n, c.format, c.channels)
+            apply_volume(stage_of(dev), n, c.format, c.channels, vol)
+            on_data(dev, null, dev.stage, n)
+            done += n
+        }
+    } else {
+        on_data(dev, out, input, frames)
+    }
+    if out != null {
+        let pb = &dev.playback
+        if vol != 1.0 && input == null {
+            apply_volume(out, frames, pb.format, pb.channels, vol)
+        }
+        if !dev.no_clip && pb.format == core.Format.F32 {
+            clip_f32(out as *f32, frames * pb.channels)
+        }
+    }
+}
+
+/// Playback: produce `frames` device frames at `out` (`ma_device__read_frames_from_client`,
+/// miniaudio.h 20491). With a pass-through converter the data callback fills the device
+/// buffer directly. Otherwise the application's data is asked for in client format, in
+/// pieces that fit the scratch buffer and no more than the converter needs, and
+/// converted into `out`.
+fn read_frames_from_client(dev: *Device, frames: i64, out: *u8) {
+    let pb = &dev.playback
+    let conv = pb.converter
+    // No converter: the client's format is the device's.
+    if conv == null || conv.is_passthrough {
+        handle_data_callback(dev, out, null, frames)
+        return
+    }
+    let cap = STAGE_BYTES / core.bytes_per_frame(pb.format, pb.channels)
+    var total: i64 = 0
+    var dst = out
+    loop total < frames {
+        let want_out = frames - total
+        var want_in = min_i64(want_out, cap)
+        let required = conv.get_required_input_frame_count(want_out)
+        if want_in > required { want_in = required }
+        // Even with no input needed, the converter may still have cached frames to give.
+        if want_in > 0 { handle_data_callback(dev, dev.conv_buf, null, want_in) }
+        var in_n = want_in
+        var out_n = want_out
+        var good = true
+        conv.process_pcm_frames(dev.conv_buf, &in_n, dst, &out_n) catch |e| { good = false }
+        if !good { break }
+        total += out_n
+        dst = util.offset_frames(dst, out_n, pb.internal_format, pb.internal_channels)
+        if in_n == 0 && out_n == 0 { break }
+    }
+    // Whatever could not be produced is silence.
+    if total < frames {
+        util.silence_frames(dst, frames - total, pb.internal_format, pb.internal_channels)
+    }
+}
+
+/// Capture and loopback: hand `frames` device frames at `input` to the application
+/// (`ma_device__send_frames_to_client`, miniaudio.h 20595), converted to its format.
+fn send_frames_to_client(dev: *Device, frames: i64, input: ?*u8) {
+    let c = &dev.capture
+    let conv = c.converter
+    // No converter: the device's format is the client's.
+    if conv == null || conv.is_passthrough {
+        handle_data_callback(dev, null, input, frames)
+        return
+    }
+    let cap = STAGE_BYTES / core.bytes_per_frame(c.format, c.channels)
+    var done: i64 = 0
+    let first = input
+    if first == null { return }
+    var src: *u8 = first
+    loop {
+        var in_n = frames - done
+        var out_n = cap
+        var good = true
+        conv.process_pcm_frames(src, &in_n, dev.conv_buf, &out_n) catch |e| { good = false }
+        if !good { break }
+        if out_n > 0 { handle_data_callback(dev, null, dev.conv_buf, out_n) }
+        src = util.offset_frames(src, in_n, c.internal_format, c.internal_channels)
+        done += in_n
+        if in_n == 0 && out_n == 0 { break }
+    }
+}
+
+fn maps_equal(a: *core.Channel, b: *core.Channel, n: i64) -> bool {
+    loop i in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Free `side`'s converter, if it has one.
+fn free_converter(alloc: mem.Allocator, side: *DeviceSide) {
+    let c = side.converter
+    if c == null { return }
+    c.free()
+    mem.free_array[dataconv.DataConverter](alloc, c, 1)
+    side.converter = null
+}
+
+/// Does the converter on `side` already do what `cfg` asks (same formats, counts, rates
+/// and maps)? Then a reopen can keep it, and allocates nothing.
+fn converter_fits(side: *DeviceSide, cfg: *dataconv.DataConverterConfig) -> bool {
+    let c = side.converter
+    if c == null { return false }
+    if c.format_in != cfg.format_in || c.format_out != cfg.format_out { return false }
+    if c.channels_in != cfg.channels_in || c.channels_out != cfg.channels_out { return false }
+    if c.sample_rate_in != cfg.sample_rate_in || c.sample_rate_out != cfg.sample_rate_out { return false }
+    if !maps_equal(conv_maps_of(side), cfg.channel_map_in.ptr, cfg.channels_in) { return false }
+    let out_maps = ((side.conv_maps as i64) + core.MAX_CHANNELS) as *core.Channel
+    if !maps_equal(out_maps, cfg.channel_map_out.ptr, cfg.channels_out) { return false }
+    return true
+}
+
+/// `ma_device__post_init_setup` (miniaudio.h 42681): resolve what the application left
+/// to the device (`native_format`, `channels = 0`, `sample_rate = 0`, no channel map),
+/// then build the data converter between the application's format and the device's.
+/// Playback converts application to device; capture and loopback device to application.
+/// After a reroute the same function runs again; the converter is rebuilt only if the
+/// new device differs.
+fn setup_converters(dev: *Device) -> void ! core.AudioErr {
+    let side = active_side(dev)
+    let playback = dev.device_type == DeviceType.Playback
+    if !side.format_resolved {
+        if side.native_format { side.format = side.internal_format }
+        if side.channels == 0 { side.channels = side.internal_channels }
+        side.format_resolved = true
+    }
+    if !side.channel_map_set {
+        // The application took the device's channel count, so it takes its layout too.
+        loop i in 0..side.channels { side_channel_map(side)[i] = internal_channel_map_of(side)[i] }
+        side.channel_map_set = true
+    }
+    if dev.sample_rate == 0 { dev.sample_rate = side.internal_sample_rate }
+
+    var cfg = dataconv.DataConverterConfig.init(side.format, side.internal_format, side.channels, side.internal_channels, dev.sample_rate, side.internal_sample_rate)
+    cfg.channel_map_in = mem.view(side.channel_map, side.channels)
+    cfg.channel_map_out = mem.view(side.internal_channel_map, side.internal_channels)
+    if !playback {
+        cfg = dataconv.DataConverterConfig.init(side.internal_format, side.format, side.internal_channels, side.channels, side.internal_sample_rate, dev.sample_rate)
+        cfg.channel_map_in = mem.view(side.internal_channel_map, side.internal_channels)
+        cfg.channel_map_out = mem.view(side.channel_map, side.channels)
+    }
+    cfg.channel_mix_mode = side.mix_mode
+    cfg.calculate_lfe_from_spatial_channels = side.calculate_lfe
+    if converter_fits(side, &cfg) { return ok() }
+
+    let fresh = try dataconv.DataConverter.init(dev.alloc, &cfg)
+    let holder = mem.alloc_array[dataconv.DataConverter](dev.alloc, 1)
+    holder.* = fresh
+    free_converter(dev.alloc, side)
+    side.converter = holder
+    // Remember the maps it was built with, client first.
+    let out_maps = ((side.conv_maps as i64) + core.MAX_CHANNELS) as *core.Channel
+    loop i in 0..cfg.channels_in { conv_maps_of(side)[i] = cfg.channel_map_in[i] }
+    loop i in 0..cfg.channels_out { out_maps[i] = cfg.channel_map_out[i] }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------------
+// Backend glue (audio thread only)
+
+/// Copy a name into the side's fixed buffer (no allocation).
+fn set_name(side: *DeviceSide, name: *u8, n: i64) {
+    var len = n
+    if len > 255 { len = 255 }
+    loop i in 0..len { name_buf_of(side)[i] = name[i] }
+    name_buf_of(side)[len] = 0
+    side.name = mem.view(side.name_buf, len)
+}
+
+/// Silence in the device's format, for a capture packet the engine flags as silent.
+fn refresh_zeros(dev: *Device) {
+    let side = active_side(dev)
+    util.silence_frames(zeros_of(dev), STAGE_BYTES / core.bytes_per_frame(side.internal_format, side.internal_channels), side.internal_format, side.internal_channels)
+}
+
+/// Copy what an open stream reports into the device (`ma_device_post_init`, the
+/// descriptor half). Allocates nothing.
+fn adopt_stream(dev: *Device) {
+    let side = active_side(dev)
+    let s = &dev.stream
+    side.internal_format = s.format
+    side.internal_channels = s.channels
+    side.internal_sample_rate = s.sample_rate
+    side.internal_period_size_in_frames = s.period_frames
+    side.internal_periods = s.periods
+    let map = s.channel_map
+    if map != null {
+        loop i in 0..s.channels { internal_channel_map_of(side)[i] = map[i] }
+    }
+    set_name(side, s.name.ptr, s.name.len)
+    refresh_zeros(dev)
+    if dev.notify != null { dev.notify_of().set_id(s.id) }
+}
+
+/// The null backend: a virtual device with a fixed native format, 32-bit float, stereo,
+/// 48 kHz, that makes time with a timer (miniaudio.h 21012). Whatever the application
+/// asks for is converted to and from that, like for a real device.
+fn null_open(dev: *Device) -> void ! core.AudioErr {
+    let side = active_side(dev)
+    side.internal_format = core.Format.F32
+    side.internal_channels = 2
+    side.internal_sample_rate = 48000
+    var frames = dev.params.period_frames_in
+    if frames == 0 {
+        var ms = dev.params.period_ms_in
+        if ms == 0 { ms = if dev.params.low_latency { 10 } else { 100 } }
+        frames = ms * side.internal_sample_rate / 1000
+    }
+    if frames <= 0 { frames = 1 }
+    side.internal_period_size_in_frames = frames
+    side.internal_periods = if dev.params.periods_in != 0 { dev.params.periods_in } else { 3 }
+    loop i in 0..side.internal_channels { internal_channel_map_of(side)[i] = wasapi.microsoft_channel(side.internal_channels, i) }
+    if dev.device_type == DeviceType.Playback {
+        set_name(side, "NULL Playback Device".ptr, 20)
+    } else {
+        set_name(side, "NULL Capture Device".ptr, 19)
+    }
+    if dev.null_buf == null {
+        let bytes = frames * core.bytes_per_frame(side.internal_format, side.internal_channels)
+        dev.null_buf = mem.alloc_zeroed(dev.alloc, bytes as u64, 16)
+        if dev.null_buf == null { return err(core.AudioErr.OutOfMemory) }
+        dev.null_buf_size = bytes
+        util.silence_frames(null_buf_of(dev), frames, side.internal_format, side.internal_channels)
+    }
+    refresh_zeros(dev)
+    return ok()
+}
+
+/// Open (or reopen) the backend stream and bring the device fields and the converter up
+/// to date.
+fn backend_open(dev: *Device) -> void ! core.AudioErr {
+    if dev.backend == Backend.Wasapi {
+        try dev.stream.open(dev.alloc, &dev.params)
+        adopt_stream(dev)
+    } else {
+        try null_open(dev)
+    }
+    return setup_converters(dev)
+}
+
+fn backend_close(dev: *Device) {
+    wasapi.mmcss_end(dev.mmcss)
+    dev.mmcss = null
+    if dev.notify != null {
+        wasapi.notify_free(dev.notify)
+        dev.notify = null
+    }
+    dev.stream.close()
+    dev.stream.free_buffers(dev.alloc)
+}
+
+/// The device is gone: remember it, say so once (`DeviceLost`) and let the caller leave
+/// the data loop.
+fn lose(dev: *Device) {
+    store(&dev.lost, 1)
+    if dev.follow_default { store(&dev.detached, 1) }
+    fire(dev, NotificationType.DeviceLost)
+}
+
+/// Throw the stream away and open a new one, on the default device again. Runs
+/// inside the audio thread, between data callbacks. It allocates what COM allocates
+/// (the enumerator, the endpoint, the client and their strings), and a new data
+/// converter only if the new device's format, channel layout or rate differs from the
+/// old one's. Everything else was made by `init`.
+fn reopen(dev: *Device) -> void ! core.AudioErr {
+    try backend_open(dev)
+    store(&dev.lost, 0)
+    return ok()
+}
+
+/// The drain of miniaudio.h 24721: let what was written finish playing, but never wait
+/// longer than the buffer holds.
+fn drain_playback(dev: *Device) {
+    let s = &dev.stream
+    let max_ms = s.buffer_frames * 1000 / max_i64(1, s.sample_rate) + 20
+    var waited: i64 = 0
+    loop waited < max_ms {
+        if load(&dev.state) == ST_UNINIT { return }
+        let q = s.render_queued() catch |e| { return }
+        if q <= 0 { return }
+        wasapi.sleep_ms(5)
+        waited += 5
+    }
+}
+
+/// `ma_device_stop__wasapi_nolock`. A lost device skips the drain and the stop calls;
+/// its objects are released so that the next `start` opens a fresh stream.
+fn backend_stop(dev: *Device) {
+    wasapi.mmcss_end(dev.mmcss)
+    dev.mmcss = null
+    if dev.backend != Backend.Wasapi { return }
+    if dev.stream.client == null { return }
+    if load(&dev.lost) != 0 {
+        dev.stream.close()
+        return
+    }
+    if dev.device_type == DeviceType.Playback { drain_playback(dev) }
+    dev.stream.stop() catch |e| { }
+}
+
+/// `ma_device_start__wasapi_nolock` plus the reopen a lost or rerouted device needs.
+fn backend_start(dev: *Device) -> void ! core.AudioErr {
+    var flags: i64 = 0
+    if dev.notify != null { flags = dev.notify_of().take_flags() }
+    if dev.backend == Backend.Wasapi {
+        let need = load(&dev.lost) != 0 || dev.stream.client == null || (flags & wasapi.NF_REROUTE) != 0
+        if need {
+            try reopen(dev)
+            if (flags & wasapi.NF_REROUTE) != 0 { fire(dev, NotificationType.Rerouted) }
+        }
+        if dev.usage != 0 { dev.mmcss = wasapi.mmcss_begin(dev.usage) }
+        try dev.stream.start()
+    } else {
+        if load(&dev.lost) != 0 { store(&dev.lost, 0) }
+    }
+    store(&dev.detached, 0)
+    return ok()
+}
+
+/// Process a pending test fault. False if it ended the data loop.
+fn take_fault(dev: *Device) -> bool {
+    let f = load(&dev.fault)
+    if f == 0 { return true }
+    store(&dev.fault, 0)
+    if f == FAULT_LOST {
+        lose(dev)
+        return false
+    }
+    if f == FAULT_HANG {
+        // A driver that does not return: ignore stop requests for a while.
+        wasapi.sleep_ms(load(&dev.fault_arg))
+        return true
+    }
+    if f == FAULT_REROUTE {
+        // Only the null backend gets here (see `inject_fault`).
+        fire(dev, NotificationType.Rerouted)
+    }
+    return true
+}
+
+/// A default-device change while running (miniaudio.h 22594-22651): stop the old
+/// stream, open the new one, start it. False if that failed (the device is lost).
+fn reroute_running(dev: *Device) -> bool {
+    dev.stream.stop() catch |e| { }
+    var good = true
+    reopen(dev) catch |e| { good = false }
+    if !good {
+        lose(dev)
+        return false
+    }
+    dev.stream.start() catch |e| { good = false }
+    if !good {
+        lose(dev)
+        return false
+    }
+    fire(dev, NotificationType.Rerouted)
+    return true
+}
+
+/// Act on what the endpoint notification client saw. False if the data loop must end.
+fn service_flags(dev: *Device) -> bool {
+    if dev.notify == null { return true }
+    let f = dev.notify_of().take_flags()
+    if f == 0 { return true }
+    if (f & wasapi.NF_REROUTE) != 0 { return reroute_running(dev) }
+    if (f & wasapi.NF_LOST) != 0 {
+        lose(dev)
+        return false
+    }
+    return true
+}
+
+/// One pass over the render buffer: fill every period that has room. -1 on error,
+/// otherwise the number of periods written.
+fn pump_playback(dev: *Device) -> i64 {
+    let s = &dev.stream
+    var good = true
+    var avail = s.render_available() catch |e| {
+        good = false
+        0
+    }
+    if !good { return -1 }
+    var periods: i64 = 0
+    loop avail >= s.period_frames && load(&dev.state) == ST_STARTED {
+        let p: ?*u8 = s.render_get(s.period_frames) catch |e| {
+            good = false
+            null
+        }
+        if !good { return -1 }
+        if p == null { break }
+        read_frames_from_client(dev, s.period_frames, p)
+        s.render_release(s.period_frames, false) catch |e| { good = false }
+        if !good { return -1 }
+        avail -= s.period_frames
+        periods += 1
+    }
+    return periods
+}
+
+/// Drain the capture buffer. -1 on error, otherwise the frames delivered.
+fn pump_capture(dev: *Device) -> i64 {
+    let s = &dev.stream
+    var good = true
+    var total: i64 = 0
+    loop load(&dev.state) == ST_STARTED {
+        let pk = s.capture_get() catch |e| {
+            good = false
+            wasapi.Packet { ptr: null, frames: 0, silent: false, discontinuity: false }
+        }
+        if !good { return -1 }
+        if pk.frames == 0 { break }
+        let c = &dev.capture
+        if pk.silent {
+            // The engine says this packet is silence; do not trust its bytes.
+            let bpf = core.bytes_per_frame(c.internal_format, c.internal_channels)
+            let per = STAGE_BYTES / bpf
+            var done: i64 = 0
+            loop done < pk.frames {
+                let n = min_i64(pk.frames - done, per)
+                send_frames_to_client(dev, n, dev.zeros)
+                done += n
+            }
+        } else {
+            send_frames_to_client(dev, pk.frames, pk.ptr)
+        }
+        s.capture_release(pk.frames) catch |e| { good = false }
+        if !good { return -1 }
+        total += pk.frames
+    }
+    return total
+}
+
+/// The WASAPI data loop: miniaudio.h 20843 with `ma_device_read__wasapi` and
+/// `ma_device_write__wasapi` inlined. Waits on the engine's event or the device's wake
+/// event in slices, so a stop or a notification is never more than a slice away, and
+/// treats five seconds without an event as a dead device (miniaudio.h 24800).
+fn wasapi_loop(dev: *Device) {
+    var idle: i64 = 0
+    let loopback = dev.device_type == DeviceType.Loopback
+    loop load(&dev.state) == ST_STARTED {
+        if !take_fault(dev) { break }
+        if !service_flags(dev) { break }
+        var moved: i64 = 0
+        if dev.device_type == DeviceType.Playback {
+            moved = pump_playback(dev)
+        } else {
+            moved = pump_capture(dev)
+        }
+        if moved < 0 {
+            lose(dev)
+            break
+        }
+        if moved > 0 { idle = 0 }
+        if load(&dev.state) != ST_STARTED { break }
+        // Loopback sees no event while nothing plays, so it polls (miniaudio.h 24957).
+        let slice: i64 = if loopback { 10 } else { 50 }
+        let w = dev.stream.wait(ev_wake_of(dev), slice)
+        if w == -2 {
+            lose(dev)
+            break
+        }
+        if w == -1 {
+            idle += slice
+            if idle >= 5000 && !loopback {
+                lose(dev)
+                break
+            }
+        }
+        if w == 0 { idle = 0 }
+    }
+}
+
+/// What the null capture device "hears": silence, or the sine set by `set_null_input`
+/// (the device's format is always 32-bit float).
+fn null_input(dev: *Device, frames: i64) {
+    let side = active_side(dev)
+    let ch = side.internal_channels
+    if dev.null_amp == 0.0 {
+        util.silence_frames(null_buf_of(dev), frames, side.internal_format, ch)
+        return
+    }
+    let o = null_buf_of(dev) as *f32
+    loop i in 0..frames {
+        let v = (dev.null_amp * math.sin(dev.null_phase)) as f32
+        loop c in 0..ch { o[i * ch + c] = v }
+        dev.null_phase += dev.null_step
+        if dev.null_phase > 6.283185307179586 { dev.null_phase -= 6.283185307179586 }
+    }
+}
+
+/// The null backend's loop: a period of nothing, then one callback.
+fn null_loop(dev: *Device) {
+    let side = active_side(dev)
+    let frames = side.internal_period_size_in_frames
+    let ms = max_i64(1, frames * 1000 / side.internal_sample_rate)
+    loop load(&dev.state) == ST_STARTED {
+        if !take_fault(dev) { break }
+        wasapi.ev_wait(dev.ev_wake, ms)
+        if load(&dev.state) != ST_STARTED { break }
+        if dev.device_type == DeviceType.Playback {
+            read_frames_from_client(dev, frames, null_buf_of(dev))
+        } else {
+            null_input(dev, frames)
+            send_frames_to_client(dev, frames, dev.null_buf)
+        }
+    }
+}
+
+/// Move to Stopped from whichever state the loop ended in, unless the device is being
+/// freed. Then wake whoever waits for the stop.
+fn finish_stop(dev: *Device) {
+    loop {
+        let cur = load(&dev.state)
+        if cur == ST_UNINIT { return }
+        if cas(&dev.state, cur, ST_STOPPED) { break }
+    }
+    wasapi.ev_set(dev.ev_stop)
+}
+
+/// The Starting state on the audio thread: start the backend, publish Started, run the
+/// data loop until the state leaves Started, stop the backend (miniaudio.h 42990-43045).
+fn run_started(dev: *Device) {
+    var good = true
+    var failure = core.AudioErr.Error
+    backend_start(dev) catch |e| {
+        good = false
+        failure = e
+    }
+    if !good {
+        dev.start_error = failure
+        // The control side asked for Starting; put the state back (unless it gave up).
+        cas(&dev.state, ST_STARTING, ST_STOPPED)
+        wasapi.ev_set(dev.ev_start)
+        return
+    }
+    if !cas(&dev.state, ST_STARTING, ST_STARTED) {
+        // The control side stopped waiting (timeout) or the device is being freed.
+        backend_stop(dev)
+        return
+    }
+    wasapi.ev_set(dev.ev_start)
+    fire(dev, NotificationType.Started)
+    if dev.backend == Backend.Wasapi { wasapi_loop(dev) } else { null_loop(dev) }
+    backend_stop(dev)
+    if load(&dev.state) != ST_UNINIT { fire(dev, NotificationType.Stopped) }
+    finish_stop(dev)
+}
+
+/// A flag seen while stopped: remember a lost device; for a device that was running
+/// when it vanished, come back when a default device appears (miniaudio.h 22498).
+fn idle_flags(dev: *Device) {
+    if dev.notify == null { return }
+    let f = dev.notify_of().take_flags()
+    if f == 0 { return }
+    let again = (f & (wasapi.NF_REROUTE | wasapi.NF_REACTIVATED)) != 0
+    if again && load(&dev.detached) != 0 {
+        var good = true
+        reopen(dev) catch |e| { good = false }
+        if good {
+            store(&dev.detached, 0)
+            fire(dev, NotificationType.Rerouted)
+            // It was running when it was lost, so run again.
+            cas(&dev.state, ST_STOPPED, ST_STARTING)
+        }
+        return
+    }
+    if (f & wasapi.NF_REROUTE) != 0 {
+        // The default changed while stopped: switch now so the next start is quick.
+        var good = true
+        reopen(dev) catch |e| { good = false }
+        if good { fire(dev, NotificationType.Rerouted) }
+        return
+    }
+    if (f & wasapi.NF_LOST) != 0 { store(&dev.lost, 1) }
+}
+
+/// `ma_worker_thread`.
+fn audio_main(dev: *Device) {
+    loop {
+        let st = load(&dev.state)
+        if st == ST_UNINIT { break }
+        if st == ST_STARTING {
+            run_started(dev)
+            continue
+        }
+        if st == ST_STOPPING {
+            finish_stop(dev)
+            continue
+        }
+        idle_flags(dev)
+        if load(&dev.state) == ST_STARTING { continue }
+        wasapi.ev_wait(dev.ev_wake, 250)
+    }
+}
+
+fn worker_main(p: *u8) -> u32 {
+    let dev = p as *Device
+    store(&dev.thread_id, GetCurrentThreadId() as i64)
+    let owed = wasapi.com_enter()
+    var good = true
+    backend_open(dev) catch |e| {
+        good = false
+        dev.init_error = e
+    }
+    if good && dev.backend == Backend.Wasapi {
+        // Endpoint notifications are optional: without them there is no stream
+        // routing, but the device works (miniaudio.h 24525).
+        var reg = true
+        let n: ?*wasapi.Notify = wasapi.notify_new(dev.alloc, dev.params.flow, dev.follow_default, ev_wake_of(dev)) catch |e| {
+            reg = false
+            null
+        }
+        if reg {
+            dev.notify = n
+            dev.notify_of().set_id(dev.stream.id)
+        }
+    }
+    if !good {
+        backend_close(dev)
+        store(&dev.exited, 1)
+        wasapi.ev_set(dev.ev_stop)
+        wasapi.com_leave(owed)
+        return 1
+    }
+    cas(&dev.state, ST_UNINIT, ST_STOPPED)
+    wasapi.ev_set(dev.ev_stop)
+    audio_main(dev)
+    backend_close(dev)
+    store(&dev.exited, 1)
+    wasapi.com_leave(owed)
+    return 0
+}
+
+// ---------------------------------------------------------------------------------
+// Control API
+
+// Give back a side's memory: each piece is set or null, as `init` left it.
+fn side_free(alloc: mem.Allocator, side: *DeviceSide) {
+    wasapi.wide_free(alloc, side.device_id)
+    side.device_id = null
+    let map = side.channel_map
+    if map != null { mem.free_array[core.Channel](alloc, map, core.MAX_CHANNELS) }
+    side.channel_map = null
+    let imap = side.internal_channel_map
+    if imap != null { mem.free_array[core.Channel](alloc, imap, core.MAX_CHANNELS) }
+    side.internal_channel_map = null
+    let name = side.name_buf
+    if name != null { alloc.free(name, NAME_BYTES as u64, 1) }
+    side.name_buf = null
+    let inter = side.intermediary
+    if inter != null { alloc.free(inter, (side.intermediary_cap * core.bytes_per_frame(side.format, side.channels)) as u64, 16) }
+    side.intermediary = null
+    free_converter(alloc, side)
+    let maps = side.conv_maps
+    if maps != null { mem.free_array[core.Channel](alloc, maps, core.MAX_CHANNELS * 2) }
+    side.conv_maps = null
+}
+
+// Give back one of the device's staging blocks.
+fn free_block(alloc: mem.Allocator, p: ?*u8, size: i64) {
+    if p != null { alloc.free(p, size as u64, 16) }
+}
+
+/// Stop the audio thread and release everything. False if the thread did not stop in
+/// `wait_ms` (nothing is freed then and the device is marked abandoned).
+fn destroy(dev: *Device, wait_ms: i64) -> bool {
+    store(&dev.state, ST_UNINIT)
+    wasapi.ev_set(dev.ev_wake)
+    if dev.thread.handle != null {
+        if !wasapi.ev_wait(dev.thread.handle, wait_ms) {
+            store(&dev.orphaned, 1)
+            return false
+        }
+        wasapi.ev_free(dev.thread.handle)
+        dev.thread.handle = null
+    }
+    wasapi.ev_free(dev.ev_wake)
+    wasapi.ev_free(dev.ev_start)
+    wasapi.ev_free(dev.ev_stop)
+    let alloc = dev.alloc
+    side_free(alloc, &dev.playback)
+    side_free(alloc, &dev.capture)
+    free_block(alloc, dev.zeros, STAGE_BYTES)
+    free_block(alloc, dev.stage, STAGE_BYTES)
+    free_block(alloc, dev.conv_buf, STAGE_BYTES)
+    free_block(alloc, dev.null_buf, dev.null_buf_size)
+    mem.free_array[Device](alloc, dev, 1)
+    return true
+}
+
+/// Wait until the state is not `st` (or the audio thread is gone, or time is up).
+/// True if the state changed.
+fn wait_not(dev: *Device, st: i64, ev: *u8, timeout_ms: i64) -> bool {
+    let deadline = now_ms() + timeout_ms
+    loop {
+        if load(&dev.state) != st { return true }
+        if load(&dev.exited) != 0 { return load(&dev.state) != st }
+        if now_ms() >= deadline { return false }
+        wasapi.ev_wait(ev, 20)
+    }
+    return false
+}
+
+/// `ma_device_init`. Opens the device on its audio thread and returns when it is in
+/// the Stopped state. The result is a pointer because the audio thread keeps the
+/// address (miniaudio's `ma_device` is caller storage that must not move; here the
+/// library owns it and `free` releases it).
+up fn init(ctx: ?*Context, config: ?*DeviceConfig) -> *Device ! core.AudioErr {
+    if ctx == null || config == null { return err(core.AudioErr.InvalidArgs) }
+    if !ctx.initialized { return err(core.AudioErr.InvalidOperation) }
+    let t = config.device_type
+    if t == DeviceType.Duplex { return err(core.AudioErr.DeviceTypeNotSupported) }
+    var cs: *DeviceConfigSide = &config.playback
+    if t != DeviceType.Playback { cs = &config.capture }
+    if cs.channels < 0 || cs.channels > core.MAX_CHANNELS { return err(core.AudioErr.InvalidArgs) }
+    if cs.share_mode == ShareMode.Exclusive {
+        if t == DeviceType.Loopback { return err(core.AudioErr.InvalidDeviceConfig) }
+        return err(core.AudioErr.ShareModeNotSupported)
+    }
+    if config.wasapi.loopback_process_id != 0 { return err(core.AudioErr.InvalidDeviceConfig) }
+    if config.sample_rate < 0 || config.periods < 0 { return err(core.AudioErr.InvalidArgs) }
+
+    // Zeroed: every pointer starts null, so `destroy` can run at any point below.
+    let alloc = ctx.memory()
+    let raw = mem.alloc_zeroed(alloc, sizeof(Device) as u64, alignof(Device) as u64)
+    if raw == null { return err(core.AudioErr.OutOfMemory) }
+    let dev = raw as *Device
+    dev.alloc = alloc
+    dev.context = ctx
+    dev.backend = ctx.backend
+    dev.device_type = t
+    dev.sample_rate = config.sample_rate
+    dev.data_callback = config.data_callback
+    dev.notification_callback = config.notification_callback
+    dev.user_data = config.user_data
+    dev.no_pre_silenced_output_buffer = config.no_pre_silenced_output_buffer
+    dev.no_clip = config.no_clip
+    dev.no_fixed_sized_callback = config.no_fixed_sized_callback
+    dev.master_volume = 1.0
+    dev.timeout_ms = ctx.control_timeout_ms
+    dev.state = ST_UNINIT
+    dev.init_error = core.AudioErr.Error
+    dev.start_error = core.AudioErr.Error
+    dev.usage = match config.wasapi.usage {
+        WasapiUsage.Default => 0,
+        WasapiUsage.Games => 1,
+        WasapiUsage.ProAudio => 2,
+    }
+
+    let side = active_side(dev)
+    side.device_id = wasapi.wide_dup(alloc, cs.device_id)
+    side.share_mode = cs.share_mode
+    side.native_format = cs.native_format
+    side.format = cs.format
+    side.channels = cs.channels
+    side.mix_mode = cs.channel_mix_mode
+    side.calculate_lfe = cs.calculate_lfe_from_spatial_channels
+    side.channel_map = mem.alloc_array[core.Channel](alloc, core.MAX_CHANNELS)
+    side.internal_channel_map = mem.alloc_array[core.Channel](alloc, core.MAX_CHANNELS)
+    side.name_buf = mem.alloc_zeroed(alloc, NAME_BYTES as u64, 1)
+    side.conv_maps = mem.alloc_array[core.Channel](alloc, core.MAX_CHANNELS * 2)
+    dev.zeros = mem.alloc_zeroed(alloc, STAGE_BYTES as u64, 16)
+    dev.stage = mem.alloc_zeroed(alloc, STAGE_BYTES as u64, 16)
+    dev.conv_buf = mem.alloc_zeroed(alloc, STAGE_BYTES as u64, 16)
+    if side.channel_map == null || side.internal_channel_map == null || side.name_buf == null || side.conv_maps == null || dev.zeros == null || dev.stage == null || dev.conv_buf == null {
+        destroy(dev, 1000)
+        return err(core.AudioErr.OutOfMemory)
+    }
+    // The application's channel map: the one it gave, or the standard layout for the
+    // count it asked for. With `channels = 0` it takes the device's, once that is known.
+    if cs.channels != 0 {
+        let channel_map_ = cs.channel_map
+        if channel_map_ != null {
+            loop i in 0..cs.channels { side_channel_map(side)[i] = channel_map_[i] }
+        } else {
+            chan.channel_map_init_standard(chan.StandardChannelMap.Microsoft, mem.view(side.channel_map, cs.channels), cs.channels)
+        }
+        side.channel_map_set = true
+    }
+
+    dev.params = wasapi.OpenParams {
+        flow: flow_of(t),
+        loopback: t == DeviceType.Loopback,
+        device_id: side.device_id,
+        sample_rate_in: config.sample_rate,
+        period_frames_in: config.period_size_in_frames,
+        period_ms_in: config.period_size_in_milliseconds,
+        periods_in: config.periods,
+        low_latency: config.performance_profile == PerformanceProfile.LowLatency,
+        no_auto_convert_src: config.wasapi.no_auto_convert_src,
+        no_default_quality_src: config.wasapi.no_default_quality_src,
+    }
+    dev.follow_default = side.device_id == null && !config.wasapi.no_auto_stream_routing
+
+    dev.ev_wake = wasapi.ev_new(false, false)
+    dev.ev_start = wasapi.ev_new(false, false)
+    dev.ev_stop = wasapi.ev_new(false, false)
+    if dev.ev_wake == null || dev.ev_start == null || dev.ev_stop == null {
+        destroy(dev, 1000)
+        return err(core.AudioErr.Error)
+    }
+
+    dev.thread = sync.spawn(worker_main, dev as *u8)
+    if dev.thread.handle == null {
+        destroy(dev, 1000)
+        return err(core.AudioErr.FailedToInitBackend)
+    }
+
+    // Wait for the audio thread to report. Opening a device can take a while, so this
+    // wait is longer than a start or stop.
+    let init_wait = max_i64(dev.timeout_ms, 10000)
+    let deadline = now_ms() + init_wait
+    loop {
+        if load(&dev.state) != ST_UNINIT { break }
+        if load(&dev.exited) != 0 { break }
+        if now_ms() >= deadline { break }
+        wasapi.ev_wait(dev.ev_stop, 20)
+    }
+    if load(&dev.state) == ST_UNINIT {
+        if load(&dev.exited) != 0 {
+            let why = dev.init_error
+            destroy(dev, 2000)
+            return err(why)
+        }
+        // The audio thread never came back: abandon it rather than hang.
+        destroy(dev, 100)
+        return err(core.AudioErr.Timeout)
+    }
+
+    // The fixed-size callback buffer (miniaudio.h 44055-44108). The audio thread is
+    // idle in Stopped, so nothing reads these yet.
+    if !dev.no_fixed_sized_callback {
+        var cap = config.period_size_in_frames
+        if cap == 0 { cap = config.period_size_in_milliseconds * dev.sample_rate / 1000 }
+        if cap == 0 { cap = side.internal_period_size_in_frames }
+        let bytes = cap * core.bytes_per_frame(side.format, side.channels)
+        side.intermediary = mem.alloc_zeroed(alloc, bytes as u64, 16)
+        if side.intermediary == null {
+            destroy(dev, 2000)
+            return err(core.AudioErr.OutOfMemory)
+        }
+        side.intermediary_cap = cap
+        util.silence_frames(intermediary_of(side), cap, side.format, side.channels)
+        // A capture side starts full so the first period goes straight to the client.
+        side.intermediary_len = if t == DeviceType.Playback { 0 } else { cap }
+    }
+    return ok(dev)
+}
+
+/// `ma_device_uninit`. Stops the device, joins the audio thread and frees the device.
+/// Must not be called from a callback. After a lost device it still returns promptly.
+/// If the audio thread is stuck in a driver call the device is abandoned (leaked) after
+/// the context's timeout; see the module comment.
+up fn Device.free(self: *Device) {
+    if on_audio_thread(self) { return }
+    destroy(self, self.timeout_ms)
+}
+
+/// `ma_device_start`. Waits for the audio thread to start the stream. Returns
+/// `Timeout` if it does not answer in time and the start error if it failed (for
+/// example `NoDevice` when a lost device has not come back).
+up fn Device.start(self: *Device) -> void ! core.AudioErr {
+    let st = load(&self.state)
+    if st == ST_UNINIT { return err(core.AudioErr.InvalidOperation) }
+    if st == ST_STARTED { return ok() }
+    if load(&self.exited) != 0 { return err(core.AudioErr.InvalidOperation) }
+    if on_audio_thread(self) { return err(core.AudioErr.InvalidOperation) }
+    if st == ST_STOPPING || st == ST_STARTING {
+        if !wait_not(self, st, ev_stop_of(self), self.timeout_ms) { return err(core.AudioErr.Timeout) }
+    }
+    if !cas(&self.state, ST_STOPPED, ST_STARTING) {
+        if load(&self.state) == ST_STARTED { return ok() }
+        return err(core.AudioErr.InvalidOperation)
+    }
+    store(&self.detached, 0)
+    wasapi.ev_reset(self.ev_start)
+    wasapi.ev_set(self.ev_wake)
+    if !wait_not(self, ST_STARTING, ev_start_of(self), self.timeout_ms) {
+        // Give up on it; if it comes back late it will see the state and undo itself.
+        cas(&self.state, ST_STARTING, ST_STOPPED)
+        store(&self.lost, 1)
+        return err(core.AudioErr.Timeout)
+    }
+    if load(&self.state) == ST_STARTED { return ok() }
+    if load(&self.exited) != 0 { return err(core.AudioErr.DeviceNotInitialized) }
+    return err(self.start_error)
+}
+
+/// `ma_device_stop`. Works in every state, including after the device was lost or the
+/// audio thread exited. From a callback (on the audio thread) it only requests the
+/// stop. Returns `Timeout` if the audio thread does not finish in time; the device is
+/// then still stopping and `free` is still safe.
+up fn Device.stop(self: *Device) -> void ! core.AudioErr {
+    var st = load(&self.state)
+    if st == ST_UNINIT { return err(core.AudioErr.InvalidOperation) }
+    store(&self.detached, 0)
+    if st == ST_STOPPED { return ok() }
+    if load(&self.exited) != 0 {
+        store(&self.state, ST_STOPPED)
+        return ok()
+    }
+    if on_audio_thread(self) {
+        cas(&self.state, ST_STARTED, ST_STOPPING)
+        return ok()
+    }
+    if st == ST_STARTING {
+        if !wait_not(self, ST_STARTING, ev_start_of(self), self.timeout_ms) { return err(core.AudioErr.Timeout) }
+        st = load(&self.state)
+    }
+    if st == ST_STARTED {
+        cas(&self.state, ST_STARTED, ST_STOPPING)
+    }
+    wasapi.ev_reset(self.ev_stop)
+    wasapi.ev_set(self.ev_wake)
+    if !wait_not(self, ST_STOPPING, ev_stop_of(self), self.timeout_ms) { return err(core.AudioErr.Timeout) }
+    let after = load(&self.state)
+    if after == ST_STOPPED || after == ST_UNINIT {
+        self.playback.intermediary_len = 0
+        return ok()
+    }
+    return err(core.AudioErr.Timeout)
+}
+
+up fn Device.get_state(self: *Device) -> DeviceState {
+    return state_of(load(&self.state))
+}
+
+up fn Device.is_started(self: *Device) -> bool {
+    return self.get_state() == DeviceState.Started
+}
+
+/// True from the moment the backend reported the device gone until a `start` reopens
+/// it.
+up fn Device.is_lost(self: *Device) -> bool {
+    return load(&self.lost) != 0
+}
+
+up fn Device.get_context(self: *Device) -> *Context {
+    return self.context
+}
+
+/// The device's friendly name, as reported by the backend.
+up fn Device.get_name(self: *Device, device_type: DeviceType) -> str {
+    if device_type == DeviceType.Playback { return self.playback.name }
+    return self.capture.name
+}
+
+/// `ma_device_set_master_volume`: a linear factor, 0 or more.
+up fn Device.set_master_volume(self: *Device, volume: f32) -> void ! core.AudioErr {
+    if volume < 0.0 { return err(core.AudioErr.InvalidArgs) }
+    self.master_volume = volume
+    return ok()
+}
+
+up fn Device.get_master_volume(self: *Device) -> f32 ! core.AudioErr {
+    return ok(self.master_volume)
+}
+
+/// `ma_device_set_master_volume_db`: 0 dB or less.
+up fn Device.set_master_volume_db(self: *Device, gain_db: f32) -> void ! core.AudioErr {
+    if gain_db > 0.0 { return err(core.AudioErr.InvalidArgs) }
+    return self.set_master_volume(volume_db_to_linear(gain_db))
+}
+
+up fn Device.get_master_volume_db(self: *Device) -> f32 ! core.AudioErr {
+    let v = try self.get_master_volume()
+    return ok(volume_linear_to_db(v))
+}
+
+/// TEST HOOK. Make the audio thread believe something happened to the device:
+/// `Lost` behaves as an `AUDCLNT_E_DEVICE_INVALIDATED` from the backend, `Hang`
+/// blocks the audio thread for `arg` milliseconds without looking at the state (a stuck
+/// driver), `Reroute` behaves as a default-device change. The fault is taken by the
+/// audio thread's next pass through its data loop.
+up fn Device.inject_fault(self: *Device, fault: Fault, arg: i64) {
+    store(&self.fault_arg, arg)
+    if fault == Fault.Lost { store(&self.fault, FAULT_LOST) }
+    if fault == Fault.Hang { store(&self.fault, FAULT_HANG) }
+    if self.notify != null {
+        // These go through the same callbacks the audio service calls, so a running, a
+        // stopped and a lost device all react as they would to the real event.
+        if fault == Fault.Reroute { self.notify_of().simulate_default_changed(self.notify_of().current_id()) }
+        if fault == Fault.EndpointGone { self.notify_of().simulate_state_change(self.notify_of().current_id(), 4) }
+        if fault == Fault.EndpointBack { self.notify_of().simulate_state_change(self.notify_of().current_id(), 1) }
+    } else {
+        if fault == Fault.Reroute { store(&self.fault, FAULT_REROUTE) }
+        if fault == Fault.EndpointGone { store(&self.fault, FAULT_LOST) }
+    }
+    wasapi.ev_set(self.ev_wake)
+}
+
+/// `ma_device_get_info`: what the context reports for the device in use (its id, or the
+/// default when it was opened as the default), with the native format.
+up fn Device.get_info(self: *Device, device_type: DeviceType) -> wasapi.DeviceInfo ! core.AudioErr {
+    var id: ?*u16 = self.playback.device_id
+    if device_type != DeviceType.Playback { id = self.capture.device_id }
+    return self.context.get_device_info(device_type, id)
+}
+
+/// TEST HOOK. Make the null capture device hear a sine of `freq` Hz at amplitude `amp`
+/// (0 for silence) on every channel. Has no effect on a WASAPI device.
+up fn Device.set_null_input(self: *Device, freq: f64, amp: f64) {
+    self.null_step = 6.283185307179586 * freq / (self.capture.internal_sample_rate as f64)
+    self.null_amp = amp
+}
+
+/// Frames per period the device runs at.
+up fn Device.period_frames(self: *Device) -> i64 {
+    return active_side(self).internal_period_size_in_frames
+}

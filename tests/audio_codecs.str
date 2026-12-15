@@ -1,0 +1,2496 @@
+// kit.audio codecs: WAV (dr_wav), FLAC (dr_flac), MP3 (dr_mp3), the decoder front end
+// (ma_decoder) and the WAV encoder (ma_encoder).
+//
+// Every expected output is what the real miniaudio 0.11.26 produces for the same file (an
+// MSVC build of miniaudio.h, see tests/fixtures/audio/gen_codecs.py and the refdec.c /
+// refenc.c wrappers), not something typed in by hand. Fixtures are regenerated with
+// `python tests/fixtures/audio/gen_codecs.py`.
+//
+// Note on style: a `catch` handler that ends in `return` returns from the *enclosing*
+// function, so checks after it would be skipped. Handlers here either assert inside and
+// return deliberately, or end in a value.
+
+use kit.audio.core as core
+use kit.audio.source as source
+use kit.audio.wav as wav
+use kit.audio.flac as flac
+use kit.audio.mp3 as mp3
+use kit.audio.decoder as decoder
+use kit.audio.channels as channels
+use kit.audio.convert as convert
+use kit.audio.encoder as encoder
+use std.fs as fs
+use std.io as io
+use std.mem as mem
+use std.testing
+
+fn load(path: str) -> []u8 {
+    var arena = mem.Arena.pages(1048576)
+    let data = fs.read_file(path, &arena) catch { assert(false)
+        return "x".ptr[0..0] }
+    return data.ptr[0..data.len]
+}
+
+// =================================================================================
+// WAV
+// =================================================================================
+
+/// "tests/fixtures/audio/" + name + ext, NUL terminated.
+fn fx(name: str, ext: str) -> str {
+    let prefix = "tests/fixtures/audio/"
+    // Leaked: a test reads its fixtures until it ends.
+    let p = mem.heap_alloc((prefix.len + name.len + ext.len + 1) as u64)
+    var n: i64 = 0
+    loop i in 0..prefix.len {
+        p[n] = prefix[i]
+        n += 1
+    }
+    loop i in 0..name.len {
+        p[n] = name[i]
+        n += 1
+    }
+    loop i in 0..ext.len {
+        p[n] = ext[i]
+        n += 1
+    }
+    p[n] = 0
+    return p[0..n]
+}
+
+/// Report the failing fixture, then fail.
+fn w_check(name: str, what: str, cond: bool) {
+    if !cond {
+        io.eprintln(name)
+        io.eprintln(what)
+    }
+    assert(cond)
+}
+
+fn w_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+/// Read every frame of `ds`, `chunk` frames at a time, into a fresh buffer.
+fn w_drain(ds: source.DataSource, chunk: i64, cap: i64) -> []u8 {
+    let bpf = core.bytes_per_frame(ds.format(), ds.channels())
+    let buf = mem.heap_alloc(cap as u64)
+    var total: i64 = 0
+    loop total + chunk * bpf <= cap {
+        let n = ds.read(&buf[total], chunk) catch |e| {
+            assert(e == core.AudioErr.AtEnd)
+            return buf[0..total]
+        }
+        assert(n > 0 && n <= chunk)
+        total += n * bpf
+    }
+    assert(false)
+    return buf[0..total]
+}
+
+fn w_fmt_of(code: i64) -> core.Format {
+    if code == 1 { return core.Format.U8 }
+    if code == 2 { return core.Format.S16 }
+    if code == 3 { return core.Format.S24 }
+    if code == 4 { return core.Format.S32 }
+    return core.Format.F32
+}
+
+/// One conversion check: decode `name` as `fmt` and compare with `<name>.<tag>.raw`.
+fn w_conv(name: str, data: []u8, fmt: core.Format, tag: str, ch: i64) {
+    var w = wav.open_memory_as(&testing.alloc, data, fmt) catch |e| {
+        w_check(name, "open_as", false)
+        return
+    }
+    defer w.free()
+    let ds: source.DataSource = &w
+    w_check(name, "format", ds.format() == fmt)
+    let ref = load(fx(name, tag))
+    let got = w_drain(ds, 77, 300000)
+    w_check(name, tag, w_eq(got, ref))
+}
+
+fn w_case(name: str, fcode: i64, ch: i64, rate: i64, frames: i64, conv: i64) {
+    let data = load(fx(name, ""))
+    let ref = load(fx(name, ".raw"))
+    var w = wav.open_memory(&testing.alloc, data) catch |e| {
+        w_check(name, "open", false)
+        return
+    }
+    defer w.free()
+    let ds: source.DataSource = &w
+    let fmt = w_fmt_of(fcode)
+    w_check(name, "format", ds.format() == fmt)
+    w_check(name, "channels", ds.channels() == ch)
+    w_check(name, "rate", ds.sample_rate() == rate)
+    let bpf = core.bytes_per_frame(fmt, ch)
+    w_check(name, "ref size", ref.len == frames * bpf)
+    let len = ds.length() catch |e| {
+        w_check(name, "length", false)
+        return
+    }
+    w_check(name, "length", len == frames)
+    let c0 = ds.cursor() catch |e| {
+        w_check(name, "cursor", false)
+        return
+    }
+    w_check(name, "cursor 0", c0 == 0)
+
+    // Whole file, in chunks that do not divide the length.
+    let got = w_drain(ds, 61, 300000)
+    w_check(name, "decode", w_eq(got, ref))
+    let c1 = ds.cursor() catch |e| {
+        w_check(name, "cursor", false)
+        return
+    }
+    w_check(name, "cursor end", c1 == frames)
+    // The end stays the end.
+    var again = false
+    let _ = ds.read(&got[0], 4) catch |e| {
+        again = e == core.AudioErr.AtEnd
+        0 - 1
+    }
+    w_check(name, "AtEnd", again)
+
+    // Back to the start and in one big read.
+    ds.seek(0) catch |e| { w_check(name, "seek 0", false) }
+    let c2 = ds.cursor() catch |e| {
+        w_check(name, "cursor", false)
+        return
+    }
+    w_check(name, "cursor after seek 0", c2 == 0)
+    let got2 = w_drain(ds, 5000, 300000)
+    w_check(name, "decode 2", w_eq(got2, ref))
+
+    // Seek into the middle, then a short read must equal the same slice of the reference.
+    if frames >= 100 {
+        let at = frames / 3
+        ds.seek(at) catch |e| { w_check(name, "seek mid", false) }
+        let c3 = ds.cursor() catch |e| {
+            w_check(name, "cursor", false)
+            return
+        }
+        w_check(name, "cursor mid", c3 == at)
+        let buf = mem.heap_alloc((bpf * 40) as u64)
+        let n = ds.read(buf, 40) catch |e| {
+            w_check(name, "read mid", false)
+            return
+        }
+        w_check(name, "read mid n", n == 40)
+        w_check(name, "mid slice", w_eq(buf[0..bpf * 40], ref[at * bpf..at * bpf + bpf * 40]))
+        // And backward.
+        let back = frames / 10
+        ds.seek(back) catch |e| { w_check(name, "seek back", false) }
+        let n2 = ds.read(buf, 40) catch |e| {
+            w_check(name, "read back", false)
+            return
+        }
+        w_check(name, "back n", n2 == 40)
+        w_check(name, "back slice", w_eq(buf[0..bpf * 40], ref[back * bpf..back * bpf + bpf * 40]))
+    }
+
+    if (conv & 1) != 0 { w_conv(name, data, core.Format.F32, ".f32.raw", ch) }
+    if (conv & 2) != 0 { w_conv(name, data, core.Format.S16, ".s16.raw", ch) }
+    if (conv & 4) != 0 { w_conv(name, data, core.Format.S32, ".s32.raw", ch) }
+}
+
+// BEGIN WAV CASES (generated by gen_codecs.py from wav_cases.txt)
+test "wav: every fixture decodes bit-exact to miniaudio (native format, seeks, conversions)" {
+    w_case("wav_u8_mono.wav", 1, 1, 11025, 400, 7)
+    w_case("wav_s16_stereo.wav", 2, 2, 44100, 400, 7)
+    w_case("wav_s24_stereo.wav", 3, 2, 48000, 400, 7)
+    w_case("wav_s32_mono.wav", 4, 1, 22050, 400, 7)
+    w_case("wav_f32_stereo.wav", 5, 2, 44100, 400, 7)
+    w_case("wav_f64_mono.wav", 5, 1, 32000, 400, 7)
+    w_case("wav_alaw_mono.wav", 5, 1, 8000, 400, 7)
+    w_case("wav_ulaw_stereo.wav", 5, 2, 8000, 400, 7)
+    w_case("wav_msadpcm_mono.wav", 5, 1, 8000, 3000, 7)
+    w_case("wav_msadpcm_stereo.wav", 5, 2, 22050, 2000, 2)
+    w_case("wav_ima_mono.wav", 5, 1, 8000, 3030, 7)
+    w_case("wav_ima_stereo.wav", 5, 2, 22050, 2041, 2)
+    w_case("wav_ext_s24_3ch.wav", 3, 3, 48000, 300, 1)
+    w_case("wav_rf64_s16.wav", 2, 2, 44100, 400, 0)
+    w_case("wav_w64_s16.w64", 2, 2, 44100, 400, 0)
+    w_case("wav_w64_f32.w64", 5, 1, 48000, 400, 2)
+    w_case("wav_rifx_s16.wav", 2, 2, 44100, 400, 1)
+    w_case("wav_rifx_s24.wav", 3, 1, 44100, 400, 0)
+    w_case("wav_aiff_s16.aiff", 2, 2, 44100, 400, 1)
+    w_case("wav_aiff_s8.aiff", 1, 1, 22050, 400, 2)
+    w_case("wav_aiff_s24.aiff", 3, 2, 48000, 400, 0)
+    w_case("wav_aiff_s32.aiff", 4, 1, 44100, 400, 0)
+    w_case("wav_aifc_f32.aifc", 5, 2, 44100, 400, 0)
+    w_case("wav_aifc_f64.aifc", 5, 1, 44100, 400, 2)
+    w_case("wav_aifc_alaw.aifc", 5, 1, 8000, 400, 2)
+    w_case("wav_aifc_ulaw.aifc", 5, 1, 8000, 400, 0)
+    w_case("wav_aifc_sowt.aifc", 2, 2, 44100, 400, 2)
+    w_case("wav_oddchunk.wav", 2, 1, 16000, 400, 0)
+    w_case("wav_streaming.wav", 2, 1, 16000, 400, 0)
+    w_case("wav_oversize.wav", 2, 1, 16000, 250, 0)
+    w_case("wav_midframe.wav", 2, 2, 16000, 100, 0)
+    w_case("wav_pcm12.wav", 5, 1, 16000, 400, 2)
+    w_case("wav_pcm40.wav", 5, 1, 16000, 120, 6)
+}
+// END WAV CASES
+
+/// A byte stream over a slice, for the callback tests.
+type WFeed = { data: []u8, pos: i64 }
+
+fn wf_read(user: *u8, buf: *u8, n: i64) -> i64 {
+    let f = user as *WFeed
+    var k = f.data.len - f.pos
+    if k > n { k = n }
+    if k <= 0 { return 0 }
+    mem.copy_bytes(buf, &f.data[f.pos], k)
+    f.pos += k
+    return k
+}
+
+fn wf_seek(user: *u8, off: i64, origin: i64) -> bool {
+    let f = user as *WFeed
+    var p: i64 = 0
+    if origin == 0 {
+        p = f.pos + off
+    } else if origin == 1 {
+        p = off
+    } else {
+        p = f.data.len + off
+    }
+    if p < 0 { return false }
+    if p > f.data.len { p = f.data.len }
+    f.pos = p
+    return true
+}
+
+fn wf_tell(user: *u8) -> i64 {
+    let f = user as *WFeed
+    return f.pos
+}
+
+fn w_callbacks(name: str, with_tell: bool) {
+    let data = load(fx(name, ""))
+    let ref = load(fx(name, ".raw"))
+    var feed = WFeed { data: data, pos: 0 }
+    var w = if with_tell { wav.open_with_tell(&testing.alloc, wf_read, wf_seek, wf_tell, &feed as *u8, core.Format.F32, false) catch |e| {
+        w_check(name, "open_with_tell", false)
+        return
+    } } else { wav.open(&testing.alloc, wf_read, wf_seek, &feed as *u8) catch |e| {
+        w_check(name, "open", false)
+        return
+    } }
+    defer w.free()
+    let ds: source.DataSource = &w
+    let got = w_drain(ds, 53, 300000)
+    w_check(name, "callback decode", w_eq(got, ref))
+    ds.seek(7) catch |e| { w_check(name, "callback seek", false) }
+    let bpf = core.bytes_per_frame(ds.format(), ds.channels())
+    let buf = mem.heap_alloc((bpf * 20) as u64)
+    let n = ds.read(buf, 20) catch |e| {
+        w_check(name, "callback read", false)
+        return
+    }
+    w_check(name, "callback n", n == 20)
+    w_check(name, "callback slice", w_eq(buf[0..bpf * 20], ref[7 * bpf..27 * bpf]))
+}
+
+test "wav: a callback stream decodes and seeks like the memory stream" {
+    w_callbacks("wav_s16_stereo.wav", false)
+    w_callbacks("wav_s16_stereo.wav", true)
+    w_callbacks("wav_ima_stereo.wav", false)
+    w_callbacks("wav_msadpcm_mono.wav", true)
+    w_callbacks("wav_aiff_s16.aiff", false)
+    w_callbacks("wav_aifc_f64.aifc", true)
+    w_callbacks("wav_w64_s16.w64", false)
+    w_callbacks("wav_rf64_s16.wav", true)
+    w_callbacks("wav_rifx_s24.wav", false)
+    w_callbacks("wav_oddchunk.wav", true)
+    w_callbacks("wav_streaming.wav", false)
+}
+
+test "wav: a stream that can tell clips an over-long data chunk; one that cannot trusts the header" {
+    let data = load(fx("wav_oversize.wav", ""))
+    let ref = load(fx("wav_oversize.wav", ".raw"))
+    // The header says 100000 data bytes, so 50000 frames; the file holds 250.
+    var feed = WFeed { data: data, pos: 0 }
+    var a = wav.open(&testing.alloc, wf_read, wf_seek, &feed as *u8) catch |e| {
+        assert(false)
+        return
+    }
+    defer a.free()
+    let la = a.length() catch |e| {
+        assert(false)
+        return
+    }
+    assert(la == 50000)
+    let ga = w_drain(&a, 40, 300000)
+    assert(w_eq(ga, ref))
+
+    var feed2 = WFeed { data: data, pos: 0 }
+    var b = wav.open_with_tell(&testing.alloc, wf_read, wf_seek, wf_tell, &feed2 as *u8, core.Format.F32, false) catch |e| {
+        assert(false)
+        return
+    }
+    defer b.free()
+    let lb = b.length() catch |e| {
+        assert(false)
+        return
+    }
+    assert(lb == 250)
+}
+
+fn w_expect_invalid(name: str, data: []u8) {
+    var w = wav.open_memory(&testing.alloc, data) catch |e| {
+        w_check(name, "InvalidFile", e == core.AudioErr.InvalidFile)
+        return
+    }
+    w.free()
+    w_check(name, "should not open", false)
+}
+
+test "wav: input that is not a usable WAV is InvalidFile" {
+    w_expect_invalid("garbage", load(fx("wav_garbage.bin", "")))
+    w_expect_invalid("no data chunk", load(fx("wav_nodata.wav", "")))
+    w_expect_invalid("zero channels", load(fx("wav_zero_channels.wav", "")))
+    w_expect_invalid("aifc ima4", load(fx("wav_aifc_ima4.aifc", "")))
+    let good = load(fx("wav_s16_stereo.wav", ""))
+    w_expect_invalid("empty", good[0..0])
+    w_expect_invalid("three bytes", good[0..3])
+    w_expect_invalid("riff only", good[0..12])
+    w_expect_invalid("cut in fmt", good[0..30])
+    w_expect_invalid("cut after fmt", good[0..36])
+    // A FLAC file is not a WAV.
+    w_expect_invalid("flac", load(fx("flac_sf_s16_stereo.flac", "")))
+}
+
+test "wav: an unknown format tag opens but has nothing to read" {
+    let data = load(fx("wav_unknown_tag.wav", ""))
+    var w = wav.open_memory(&testing.alloc, data) catch |e| {
+        assert(false)
+        return
+    }
+    defer w.free()
+    let ds: source.DataSource = &w
+    assert(ds.format() == core.Format.F32 && ds.channels() == 2 && ds.sample_rate() == 44100)
+    let len = ds.length() catch |e| {
+        assert(false)
+        return
+    }
+    assert(len == 16)
+    var buf: [64]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var ended = false
+    let _ = ds.read(&buf[0], 4) catch |e| {
+        ended = e == core.AudioErr.AtEnd
+        0 - 1
+    }
+    assert(ended)
+}
+
+test "wav: read rejects a zero frame count" {
+    let data = load(fx("wav_s16_stereo.wav", ""))
+    var w = wav.open_memory(&testing.alloc, data) catch |e| {
+        assert(false)
+        return
+    }
+    defer w.free()
+    var bad = false
+    let _ = w.read(null, 0) catch |e| {
+        bad = e == core.AudioErr.InvalidArgs
+        0 - 1
+    }
+    assert(bad)
+}
+
+/// Skip `skip` frames with a null buffer, then read `count` and compare with the reference.
+fn w_skip(name: str, fmt: core.Format, tag: str, skip: i64, count: i64) {
+    let data = load(fx(name, ""))
+    let ref = load(fx(name, tag))
+    var w = wav.open_memory_as(&testing.alloc, data, fmt) catch |e| {
+        w_check(name, "open", false)
+        return
+    }
+    defer w.free()
+    let ds: source.DataSource = &w
+    let bpf = core.bytes_per_frame(fmt, ds.channels())
+    let skipped = ds.read(null, skip) catch |e| {
+        w_check(name, "skip", false)
+        return
+    }
+    w_check(name, "skip n", skipped == skip)
+    let c = ds.cursor() catch |e| {
+        w_check(name, "cursor", false)
+        return
+    }
+    w_check(name, "cursor after skip", c == skip)
+    let buf = mem.heap_alloc((bpf * count) as u64)
+    let n = ds.read(buf, count) catch |e| {
+        w_check(name, "read after skip", false)
+        return
+    }
+    w_check(name, "n", n == count)
+    w_check(name, "data after skip", w_eq(buf[0..bpf * count], ref[skip * bpf..(skip + count) * bpf]))
+    // Skipping past the end gives what is left, then AtEnd.
+    let total = ref.len / bpf
+    let rest = ds.read(null, total) catch |e| {
+        w_check(name, "skip rest", false)
+        return
+    }
+    w_check(name, "skip rest n", rest == total - skip - count)
+    var ended = false
+    let _ = ds.read(null, 5) catch |e| {
+        ended = e == core.AudioErr.AtEnd
+        0 - 1
+    }
+    w_check(name, "AtEnd after skip", ended)
+}
+
+test "wav: a read with a null buffer skips frames, for every kind of data" {
+    w_skip("wav_s16_stereo.wav", core.Format.S16, ".raw", 100, 50)
+    w_skip("wav_s24_stereo.wav", core.Format.S24, ".raw", 33, 60)
+    w_skip("wav_f32_stereo.wav", core.Format.F32, ".raw", 3, 20)
+    w_skip("wav_msadpcm_mono.wav", core.Format.S16, ".s16.raw", 1000, 200)
+    w_skip("wav_ima_mono.wav", core.Format.S16, ".s16.raw", 1500, 200)
+    w_skip("wav_alaw_mono.wav", core.Format.F32, ".f32.raw", 150, 30)
+    w_skip("wav_aiff_s16.aiff", core.Format.F32, ".f32.raw", 10, 70)
+    w_skip("wav_u8_mono.wav", core.Format.S32, ".s32.raw", 20, 300)
+}
+
+test "wav: seeking past the end clamps, and the cursor and length agree" {
+    let data = load(fx("wav_s16_stereo.wav", ""))
+    var w = wav.open_memory(&testing.alloc, data) catch |e| {
+        assert(false)
+        return
+    }
+    defer w.free()
+    let ds: source.DataSource = &w
+    ds.seek(1000000) catch |e| { assert(false) }
+    let c = ds.cursor() catch |e| {
+        assert(false)
+        return
+    }
+    assert(c == 400)
+    var buf: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
+    var ended = false
+    let _ = ds.read(&buf[0], 1) catch |e| {
+        ended = e == core.AudioErr.AtEnd
+        0 - 1
+    }
+    assert(ended)
+    ds.seek(399) catch |e| { assert(false) }
+    let n = ds.read(&buf[0], 5) catch |e| {
+        assert(false)
+        return
+    }
+    assert(n == 1)
+}
+
+test "wav: only F32, S16 and S32 are honoured as the wanted format" {
+    let s16 = load(fx("wav_s16_stereo.wav", ""))
+    var a = wav.open_memory_as(&testing.alloc, s16, core.Format.U8) catch |e| {
+        assert(false)
+        return
+    }
+    defer a.free()
+    assert(a.format() == core.Format.S16)
+    let u8d = load(fx("wav_u8_mono.wav", ""))
+    var b = wav.open_memory_as(&testing.alloc, u8d, core.Format.S24) catch |e| {
+        assert(false)
+        return
+    }
+    defer b.free()
+    assert(b.format() == core.Format.U8)
+    let f64d = load(fx("wav_f64_mono.wav", ""))
+    var c = wav.open_memory_as(&testing.alloc, f64d, core.Format.S16) catch |e| {
+        assert(false)
+        return
+    }
+    defer c.free()
+    assert(c.format() == core.Format.S16)
+    var d = wav.open_memory(&testing.alloc, f64d) catch |e| {
+        assert(false)
+        return
+    }
+    defer d.free()
+    assert(d.format() == core.Format.F32)
+}
+
+/// Open whatever `data` is, read it through in odd-sized chunks and seek around in it.
+/// There is nothing to compare with: damaged input must end in an error or in some audio,
+/// never in a crash or a hang.
+fn w_poke(data: []u8) {
+    var w = wav.open_memory(&testing.alloc, data) catch |e| { return }
+    let ds: source.DataSource = &w
+    let bpf = core.bytes_per_frame(ds.format(), ds.channels())
+    let buf = mem.heap_alloc((bpf * 64 + 64) as u64)
+    var total: i64 = 0
+    loop total < 200000 {
+        let n = ds.read(buf, 64) catch |e| { break }
+        total += n
+    }
+    var span = ds.length() catch |e| { 0 - 1 }
+    // A damaged header can claim any length, up to i64's largest.
+    if span < 0 || span > 100000000 { span = 100000 }
+    var k: i64 = 0
+    loop k < 6 {
+        let at = (k * 977) % (span + 1)
+        let _ = ds.seek(at) catch |e| { 0 }
+        let _ = ds.read(buf, 17) catch |e| { 0 - 1 }
+        k += 1
+    }
+    w.free()
+}
+
+test "wav: truncated and damaged files never crash the reader" {
+    let names = ["wav_s16_stereo.wav", "wav_msadpcm_stereo.wav", "wav_ima_mono.wav", "wav_aiff_s16.aiff", "wav_w64_s16.w64", "wav_rf64_s16.wav", "wav_ext_s24_3ch.wav", "wav_aifc_alaw.aifc", "wav_rifx_s24.wav", "wav_oddchunk.wav"]
+    loop i in 0..10 {
+        let data = load(fx(names[i], ""))
+        // Every cut of the header region, and a few beyond it.
+        loop cut in 0..130 { w_poke(data[0..cut]) }
+        let mut = mem.heap_alloc((data.len + 8) as u64)
+        let vals = [0, 255, 128, 3]
+        // Every header byte replaced by a few extreme values, then a block header deeper in.
+        loop pos in 0..120 {
+            loop v in 0..4 {
+                mem.copy_bytes(mut, data.ptr, data.len)
+                mut[pos] = vals[v] as u8
+                w_poke(mut[0..data.len])
+            }
+        }
+        loop pos in 120..400 {
+            if pos < data.len {
+                mem.copy_bytes(mut, data.ptr, data.len)
+                mut[pos] = 255
+                w_poke(mut[0..data.len])
+            }
+        }
+    }
+}
+
+// =================================================================================
+// FLAC
+// =================================================================================
+//
+// Reference output (`<name>.flac.s32.raw`) is what the real miniaudio 0.11.26 decodes from
+// the same file (see tests/fixtures/audio/gen_flac.py). The S16 and F32 outputs are
+// exact functions of it: `s32 >> 16` and `s32 * 2^-31`.
+
+/// "tests/fixtures/audio/" + name + ext, NUL terminated.
+fn fpath(name: str, ext: str) -> str {
+    let prefix = "tests/fixtures/audio/"
+    // Leaked: a test reads its fixtures until it ends.
+    let p = mem.heap_alloc((prefix.len + name.len + ext.len + 1) as u64)
+    var n: i64 = 0
+    loop i in 0..prefix.len {
+        p[n] = prefix[i]
+        n += 1
+    }
+    loop i in 0..name.len {
+        p[n] = name[i]
+        n += 1
+    }
+    loop i in 0..ext.len {
+        p[n] = ext[i]
+        n += 1
+    }
+    p[n] = 0
+    return p[0..n]
+}
+
+fn fixture(i: i64) -> str {
+    if i == 0 { return "flac_sf_s16_stereo" }
+    if i == 1 { return "flac_sf_s24_mono" }
+    if i == 2 { return "flac_sf_s8_mono" }
+    if i == 3 { return "flac_my_seek" }
+    if i == 4 { return "flac_my_unknown_length" }
+    if i == 5 { return "flac_my_noseektable" }
+    if i == 6 { return "flac_my_s24_var" }
+    if i == 7 { return "flac_my_s32" }
+    if i == 8 { return "flac_my_6ch_s20" }
+    if i == 9 { return "flac_my_s12_mono" }
+    return "flac_my_id3"
+}
+
+let FIXTURES: i64 = 11
+
+fn fix_channels(i: i64) -> i64 {
+    if i == 1 || i == 2 || i == 9 { return 1 }
+    if i == 8 { return 6 }
+    return 2
+}
+
+fn fix_rate(i: i64) -> i64 {
+    if i == 0 { return 44100 }
+    if i == 1 { return 48000 }
+    if i == 2 { return 8000 }
+    if i == 3 { return 44100 }
+    if i == 4 { return 22050 }
+    if i == 5 { return 48000 }
+    if i == 6 { return 11025 }
+    if i == 7 { return 96000 }
+    if i == 8 { return 48000 }
+    if i == 9 { return 12000 }
+    return 44100
+}
+
+/// Frames in the file. Fixture 4 declares no length (0 in STREAMINFO).
+fn fix_frames(i: i64) -> i64 {
+    if i == 0 || i == 1 || i == 2 { return 1500 }
+    if i == 3 { return 1636 }
+    if i == 4 { return 1168 }
+    if i == 5 { return 1074 }
+    if i == 6 { return 1133 }
+    if i == 7 { return 612 }
+    if i == 8 { return 320 }
+    if i == 9 { return 437 }
+    return 768
+}
+
+fn expect_ok(r: i64 ! core.AudioErr) -> i64 {
+    return r catch |e| {
+        assert(false)
+        -1
+    }
+}
+
+/// Decode a whole fixture in `fmt` with an awkward chunk size and compare every sample.
+fn flac_check_decode(name: str, fmt: core.Format, chunk: i64) {
+    let data = load(fpath(name, ".flac"))
+    let raw = load(fpath(name, ".flac.s32.raw"))
+    let refp = raw.ptr as *i32
+    var f = flac.open_memory_as(&testing.alloc, data, fmt) catch |e| { assert(false)
+        return }
+    defer f.free()
+    let ch = f.channels()
+    let total = raw.len / (4 * ch)
+    let bps = core.bytes_per_sample(fmt)
+    let out = mem.heap_alloc((chunk * ch * bps) as u64)
+    defer mem.heap_free(out)
+    let factor: f32 = (1.0 as f32) / (2147483648.0 as f32)
+    var pos: i64 = 0
+    var done = false
+    loop !done {
+        let n = f.read(out, chunk) catch |e| {
+            assert(e == core.AudioErr.AtEnd)
+            done = true
+            0
+        }
+        if n > 0 {
+            assert(pos + n <= total)
+            loop k in 0..(n * ch) {
+                let want = refp[pos * ch + k]
+                if fmt == core.Format.S32 {
+                    assert((out as *i32)[k] == want)
+                } else if fmt == core.Format.S16 {
+                    assert((out as *i16)[k] == ((want >> 16) as i16))
+                } else {
+                    assert((out as *f32)[k] == (want as f32) * factor)
+                }
+            }
+            pos += n
+        }
+    }
+    assert(pos == total)
+    assert(expect_ok(f.cursor()) == total)
+}
+
+test "flac: every fixture decodes bit-exact to miniaudio in S32" {
+    loop i in 0..FIXTURES { flac_check_decode(fixture(i), core.Format.S32, 333) }
+}
+
+test "flac: every fixture decodes bit-exact to miniaudio in S16" {
+    loop i in 0..FIXTURES { flac_check_decode(fixture(i), core.Format.S16, 101) }
+}
+
+test "flac: every fixture decodes bit-exact to miniaudio in F32 (the default)" {
+    loop i in 0..FIXTURES { flac_check_decode(fixture(i), core.Format.F32, 777) }
+    // open_memory without a format is F32.
+    let data = load(fpath("flac_sf_s16_stereo", ".flac"))
+    var f = flac.open_memory(&testing.alloc, data) catch |e| { assert(false)
+        return }
+    defer f.free()
+    assert(f.format() == core.Format.F32)
+}
+
+test "flac: reads of one frame at a time cross every kind of frame boundary" {
+    flac_check_decode("flac_my_seek", core.Format.S32, 1)
+    flac_check_decode("flac_my_6ch_s20", core.Format.S16, 1)
+}
+
+test "flac: format, channels, rate and length come from STREAMINFO" {
+    loop i in 0..FIXTURES {
+        let data = load(fpath(fixture(i), ".flac"))
+        var f = flac.open_memory_as(&testing.alloc, data, core.Format.S16) catch |e| { assert(false)
+            return }
+        assert(f.format() == core.Format.S16)
+        assert(f.channels() == fix_channels(i))
+        assert(f.sample_rate() == fix_rate(i))
+        assert(expect_ok(f.cursor()) == 0)
+        if i == 4 {
+            var unknown = false
+            let _ = f.length() catch |e| {
+                unknown = e == core.AudioErr.NotImplemented
+                0
+            }
+            assert(unknown)
+        } else {
+            assert(expect_ok(f.length()) == fix_frames(i))
+        }
+        f.free()
+    }
+}
+
+test "flac: the 32-bit file is decoded through the 64-bit path" {
+    // Sanity on the content too: a 96 kHz 32-bit stereo file with real signal.
+    let data = load(fpath("flac_my_s32", ".flac"))
+    var f = flac.open_memory_as(&testing.alloc, data, core.Format.S32) catch |e| { assert(false)
+        return }
+    defer f.free()
+    let out = mem.heap_alloc(64 * 2 * 4)
+    defer mem.heap_free(out)
+    let n = expect_ok(f.read(out, 64))
+    assert(n == 64)
+    var big = false
+    loop k in 0..128 {
+        let v = (out as *i32)[k]
+        if v > 100000000 || v < -100000000 { big = true }
+    }
+    assert(big)
+}
+
+test "flac: seeking forward, backward, to the start and near the end gives the reference samples" {
+    loop i in 0..FIXTURES {
+        let name = fixture(i)
+        let data = load(fpath(name, ".flac"))
+        let raw = load(fpath(name, ".flac.s32.raw"))
+        let refp = raw.ptr as *i32
+        var f = flac.open_memory_as(&testing.alloc, data, core.Format.S32) catch |e| { assert(false)
+            return }
+        let ch = f.channels()
+        let len = fix_frames(i)
+        let out = mem.heap_alloc((97 * ch * 4) as u64)
+        var s: i64 = 0
+        loop s < 12 {
+            var pos: i64 = 0
+            if s == 0 { pos = (len * 3) / 5 }
+            if s == 1 { pos = len / 7 }
+            if s == 2 { pos = 0 }
+            if s == 3 { pos = len - 1 }
+            if s == 4 { pos = (len * 2) / 5 }
+            if s == 5 { pos = (len * 2) / 5 + 1 }
+            if s == 6 { pos = 5 }
+            if s == 7 { pos = len - 3 }
+            if s == 8 { pos = expect_ok(f.cursor()) }
+            if s == 9 { pos = expect_ok(f.cursor()) + 3 }
+            if s == 10 { pos = (len * 4) / 5 }
+            if s == 11 { pos = 1 }
+            if pos >= len { pos = len - 1 }
+            f.seek(pos) catch |e| { assert(false) }
+            assert(expect_ok(f.cursor()) == pos)
+            var want = len - pos
+            if want > 97 { want = 97 }
+            let n = expect_ok(f.read(out, 97))
+            assert(n == want)
+            loop k in 0..(n * ch) {
+                assert((out as *i32)[k] == refp[pos * ch + k])
+            }
+            assert(expect_ok(f.cursor()) == pos + n)
+            s += 1
+        }
+        mem.heap_free(out)
+        f.free()
+    }
+}
+
+test "flac: seeking to the end and past it" {
+    // With a known length, dr_flac clamps; with an unknown one the seek fails.
+    let data = load(fpath("flac_my_seek", ".flac"))
+    var f = flac.open_memory_as(&testing.alloc, data, core.Format.S32) catch |e| { assert(false)
+        return }
+    defer f.free()
+    let out = mem.heap_alloc(16 * 2 * 4)
+    defer mem.heap_free(out)
+    f.seek(1636) catch |e| { assert(false) }
+    var atend = false
+    let _ = f.read(out, 16) catch |e| {
+        atend = e == core.AudioErr.AtEnd
+        0
+    }
+    assert(atend)
+    f.seek(100000) catch |e| { assert(false) }
+    assert(expect_ok(f.cursor()) == 1636)
+    f.seek(10) catch |e| { assert(false) }
+    assert(expect_ok(f.read(out, 16)) == 16)
+
+    let data2 = load(fpath("flac_my_unknown_length", ".flac"))
+    var g = flac.open_memory_as(&testing.alloc, data2, core.Format.S32) catch |e| { assert(false)
+        return }
+    defer g.free()
+    g.seek(1168) catch |e| { assert(false) }
+    var failed = false
+    g.seek(5000) catch |e| { failed = e == core.AudioErr.Error }
+    assert(failed)
+    // A failed seek leaves the decoder where it was.
+    assert(expect_ok(g.cursor()) == 1168)
+    g.seek(3) catch |e| { assert(false) }
+    assert(expect_ok(g.read(out, 16)) == 16)
+}
+
+test "flac: a read with a null buffer skips frames" {
+    let data = load(fpath("flac_my_noseektable", ".flac"))
+    let raw = load(fpath("flac_my_noseektable", ".flac.s32.raw"))
+    let refp = raw.ptr as *i32
+    var f = flac.open_memory_as(&testing.alloc, data, core.Format.S32) catch |e| { assert(false)
+        return }
+    defer f.free()
+    assert(expect_ok(f.read(null, 300)) == 300)
+    assert(expect_ok(f.cursor()) == 300)
+    let out = mem.heap_alloc(50 * 2 * 4)
+    defer mem.heap_free(out)
+    assert(expect_ok(f.read(out, 50)) == 50)
+    loop k in 0..100 { assert((out as *i32)[k] == refp[300 * 2 + k]) }
+    // Skipping past the end returns what was there, then AtEnd.
+    assert(expect_ok(f.read(null, 100000)) == 1074 - 350)
+    var atend = false
+    let _ = f.read(null, 10) catch |e| {
+        atend = e == core.AudioErr.AtEnd
+        0
+    }
+    assert(atend)
+}
+
+test "flac: a truncated file yields its whole frames, then AtEnd" {
+    flac_check_decode("flac_my_truncated", core.Format.S32, 200)
+    flac_check_decode("flac_my_truncated", core.Format.S16, 64)
+    let data = load(fpath("flac_my_truncated", ".flac"))
+    var f = flac.open_memory_as(&testing.alloc, data, core.Format.S32) catch |e| { assert(false)
+        return }
+    defer f.free()
+    // STREAMINFO still says 1636, but only 1024 frames survive (miniaudio agrees).
+    assert(expect_ok(f.length()) == 1636)
+    let out = mem.heap_alloc(2000 * 2 * 4)
+    defer mem.heap_free(out)
+    assert(expect_ok(f.read(out, 2000)) == 1024)
+    var atend = false
+    let _ = f.read(out, 10) catch |e| {
+        atend = e == core.AudioErr.AtEnd
+        0
+    }
+    assert(atend)
+    // Seeking inside the surviving part works; seeking beyond it fails and the
+    // decoder returns to where it was (miniaudio: "seek failed" for 1100).
+    f.seek(1000) catch |e| { assert(false) }
+    assert(expect_ok(f.read(out, 100)) == 24)
+    f.seek(500) catch |e| { assert(false) }
+    var failed = false
+    f.seek(1100) catch |e| { failed = e == core.AudioErr.Error }
+    assert(failed)
+    assert(expect_ok(f.cursor()) == 500)
+    let raw = load(fpath("flac_my_truncated", ".flac.s32.raw"))
+    let refp = raw.ptr as *i32
+    assert(expect_ok(f.read(out, 10)) == 10)
+    loop k in 0..20 { assert((out as *i32)[k] == refp[500 * 2 + k]) }
+}
+
+test "flac: a frame that fails its CRC-16 is skipped, as miniaudio does" {
+    // Frame 3 of 7 (256 frames) is corrupted: 1636 - 256 = 1380 frames come out.
+    flac_check_decode("flac_my_badcrc", core.Format.S32, 300)
+    flac_check_decode("flac_my_badcrc", core.Format.F32, 128)
+    let data = load(fpath("flac_my_badcrc", ".flac"))
+    let raw = load(fpath("flac_my_badcrc", ".flac.s32.raw"))
+    assert(raw.len == 1380 * 2 * 4)
+    var f = flac.open_memory_as(&testing.alloc, data, core.Format.S32) catch |e| { assert(false)
+        return }
+    defer f.free()
+    let out = mem.heap_alloc(1700 * 2 * 4)
+    defer mem.heap_free(out)
+    assert(expect_ok(f.read(out, 1700)) == 1380)
+    // The same file, seeking past the damage with the seek table.
+    f.seek(1200) catch |e| { assert(false) }
+    assert(expect_ok(f.read(out, 100)) == 100)
+    // Fewer frames than the header claims: the length is still the nominal one.
+    assert(expect_ok(f.length()) == 1636)
+}
+
+/// True if opening `data` fails with exactly `want` (a handler that returns would skip the
+/// checks after it, so the comparison is done in a function of its own).
+fn flac_fails(data: []u8, want: core.AudioErr) -> bool {
+    var f = flac.open_memory(&testing.alloc, data) catch |e| { return e == want }
+    f.free()
+    return false
+}
+
+fn flac_fails_as(data: []u8, fmt: core.Format, want: core.AudioErr) -> bool {
+    var f = flac.open_memory_as(&testing.alloc, data, fmt) catch |e| { return e == want }
+    f.free()
+    return false
+}
+
+fn flac_fails_stream(rd: flac.ReadFn, sk: flac.SeekFn, user: *u8, want: core.AudioErr) -> bool {
+    var f = flac.open(&testing.alloc, rd, sk, user) catch |e| { return e == want }
+    f.free()
+    return false
+}
+
+test "flac: bad input is rejected with InvalidFile and leaks nothing" {
+    var junk: [64]u8 = [82, 73, 70, 70, 0, 0, 0, 0, 87, 65, 86, 69, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert(flac_fails(junk[0..64], core.AudioErr.InvalidFile))
+    // Nothing at all, and a header cut short.
+    assert(flac_fails(junk[0..0], core.AudioErr.InvalidFile))
+    let good = load(fpath("flac_my_seek", ".flac"))
+    assert(flac_fails(good[0..30], core.AudioErr.InvalidFile))
+    // "fLaC" followed by a block that is not STREAMINFO.
+    var notinfo: [8]u8 = [102, 76, 97, 67, 4, 0, 0, 34]
+    assert(flac_fails(notinfo[0..8], core.AudioErr.InvalidFile))
+    // Output formats other than F32, S16 and S32 are refused.
+    assert(flac_fails_as(good, core.Format.S24, core.AudioErr.InvalidArgs))
+}
+
+test "flac: read rejects a zero frame count" {
+    let data = load(fpath("flac_my_s12_mono", ".flac"))
+    var f = flac.open_memory(&testing.alloc, data) catch |e| { assert(false)
+        return }
+    defer f.free()
+    var bad = false
+    let _ = f.read(null, 0) catch |e| {
+        bad = e == core.AudioErr.InvalidArgs
+        0
+    }
+    assert(bad)
+    f.set_looping(true) catch |e| { assert(false) }
+}
+
+// ---- callbacks: the same decoder fed through ReadFn / SeekFn ----
+
+type Feed = { data: []u8, pos: i64, step: i64 }
+
+fn feed_read(user: *u8, buf: *u8, n: i64) -> i64 {
+    let c = user as *Feed
+    var m = c.data.len - c.pos
+    if m > n { m = n }
+    if m > c.step { m = c.step }
+    if m <= 0 { return 0 }
+    loop i in 0..m { buf[i] = c.data[c.pos + i] }
+    c.pos += m
+    return m
+}
+
+fn feed_seek(user: *u8, off: i64, origin: i64) -> bool {
+    let c = user as *Feed
+    var np = off
+    if origin == 0 { np = c.pos + off }
+    if np < 0 || np > c.data.len { return false }
+    c.pos = np
+    return true
+}
+
+test "flac: a callback stream decodes and seeks like the memory stream, even with short reads" {
+    loop i in 0..FIXTURES {
+        let name = fixture(i)
+        let data = load(fpath(name, ".flac"))
+        let raw = load(fpath(name, ".flac.s32.raw"))
+        let refp = raw.ptr as *i32
+        var feed = Feed { data: data, pos: 0, step: 7 }
+        var f = flac.open_as(&testing.alloc, feed_read, feed_seek, (&feed) as *u8, core.Format.S32) catch |e| { assert(false)
+            return }
+        let ch = f.channels()
+        let len = fix_frames(i)
+        let out = mem.heap_alloc((len * ch * 4) as u64)
+        assert(expect_ok(f.read(out, len)) == len)
+        loop k in 0..(len * ch) { assert((out as *i32)[k] == refp[k]) }
+        f.seek(len / 3) catch |e| { assert(false) }
+        let n = expect_ok(f.read(out, 40))
+        assert(n == 40)
+        loop k in 0..(40 * ch) { assert((out as *i32)[k] == refp[(len / 3) * ch + k]) }
+        f.seek(0) catch |e| { assert(false) }
+        assert(expect_ok(f.read(out, 10)) == 10)
+        loop k in 0..(10 * ch) { assert((out as *i32)[k] == refp[k]) }
+        mem.heap_free(out)
+        f.free()
+    }
+}
+
+test "flac: a callback stream opens a file with an ID3 tag, a seek table and extra metadata" {
+    let data = load(fpath("flac_my_id3", ".flac"))
+    var feed = Feed { data: data, pos: 0, step: 1000000 }
+    var f = flac.open(&testing.alloc, feed_read, feed_seek, (&feed) as *u8) catch |e| { assert(false)
+        return }
+    defer f.free()
+    assert(f.format() == core.Format.F32)
+    assert(f.channels() == 2 && expect_ok(f.length()) == 768)
+}
+
+test "flac: Flac satisfies source.DataSource" {
+    let data = load(fpath("flac_sf_s16_stereo", ".flac"))
+    var f = flac.open_memory_as(&testing.alloc, data, core.Format.S16) catch |e| { assert(false)
+        return }
+    defer f.free()
+    let ds: source.DataSource = &f
+    assert(ds.channels() == 2 && ds.sample_rate() == 44100 && ds.format() == core.Format.S16)
+    assert(expect_ok(ds.length()) == 1500)
+    let out = mem.heap_alloc(32 * 2 * 2)
+    defer mem.heap_free(out)
+    assert(expect_ok(ds.read(out, 32)) == 32)
+    assert(expect_ok(ds.cursor()) == 32)
+    ds.seek(700) catch |e| { assert(false) }
+    assert(expect_ok(ds.cursor()) == 700)
+    ds.set_looping(false) catch |e| { assert(false) }
+}
+
+test "flac: a PADDING block longer than the file is recovered from by finding the first frame" {
+    // miniaudio does the same when it knows the file size. Through a callback stream
+    // with no known size the over-long skip fails to seek and the open is refused.
+    flac_check_decode("flac_my_badmeta", core.Format.S32, 250)
+    let data = load(fpath("flac_my_badmeta", ".flac"))
+    let raw = load(fpath("flac_my_badmeta", ".flac.s32.raw"))
+    let refp = raw.ptr as *i32
+    var f = flac.open_memory_as(&testing.alloc, data, core.Format.S32) catch |e| { assert(false)
+        return }
+    defer f.free()
+    f.seek(900) catch |e| { assert(false) }
+    let out = mem.heap_alloc(60 * 2 * 4)
+    defer mem.heap_free(out)
+    assert(expect_ok(f.read(out, 60)) == 60)
+    loop k in 0..120 { assert((out as *i32)[k] == refp[900 * 2 + k]) }
+    var feed = Feed { data: data, pos: 0, step: 64 }
+    assert(flac_fails_stream(feed_read, feed_seek, (&feed) as *u8, core.AudioErr.InvalidFile))
+}
+
+// =================================================================================
+// MP3
+// =================================================================================
+
+fn fs_join(a: str, b: str, c: str) -> str {
+    // Leaked: a test reads its fixtures until it ends.
+    let n = a.len + b.len + c.len
+    let p = mem.heap_alloc((n + 1) as u64)
+    loop i in 0..a.len { p[i] = a.ptr[i] }
+    loop i in 0..b.len { p[a.len + i] = b.ptr[i] }
+    loop i in 0..c.len { p[a.len + b.len + i] = c.ptr[i] }
+    p[n] = 0
+    return p[0..n]
+}
+
+/// A decoded file and the bytes it should decode to, as miniaudio produced them.
+fn path_mp3(name: str) -> str {
+    return fs_join("tests/fixtures/audio/mp3_", name, ".mp3")
+}
+
+/// Decode until the end into `buf` (`cap` frames of `bpf` bytes), `chunk` frames at a time.
+/// Returns the frames read, or -1 on an unexpected error.
+fn drain(m: *mp3.Mp3, buf: *u8, bpf: i64, cap: i64, chunk: i64) -> i64 {
+    var total: i64 = 0
+    loop total < cap {
+        var want = cap - total
+        if want > chunk { want = chunk }
+        let n = m.read(&buf[total * bpf], want) catch |e| {
+            if e == core.AudioErr.AtEnd { return total }
+            return -1
+        }
+        total += n
+    }
+    return total
+}
+
+/// First index at which `a[0..n]` and `b[0..n]` differ, or -1.
+fn first_diff(a: *u8, b: *u8, n: i64) -> i64 {
+    loop i in 0..n {
+        if a[i] != b[i] { return i }
+    }
+    return -1
+}
+
+fn mp3_check_decode(name: str, ch: i64, rate: i64, len: i64) {
+    let data = load(path_mp3(name))
+    let ref = load(fs_join("tests/fixtures/audio/mp3_", name, ".s16.raw"))
+    assert(ref.len == len * ch * 2)
+    var m = mp3.open_memory_as(&testing.alloc, data, core.Format.S16) catch |e| { assert(false)
+        return }
+    defer m.free()
+    assert(m.channels() == ch && m.sample_rate() == rate && m.format() == core.Format.S16)
+    let buf = mem.heap_alloc((len * ch * 2 + 4096) as u64)
+    let got = drain(&m, buf, ch * 2, len + 100, 777)
+    assert(got == len)
+    assert(first_diff(buf, ref.ptr, len * ch * 2) == -1)
+    let cur = m.cursor() catch |e| { assert(false)
+        return }
+    assert(cur == len)
+    mem.heap_free(buf)
+}
+
+test "mp3: S16 output is bit exact with miniaudio for real, synthetic and damaged files" {
+    mp3_check_decode("m22", 1, 22050, 6615)
+    mp3_check_decode("s44", 2, 44100, 5292)
+    mp3_check_decode("s44v", 2, 44100, 5292)
+    mp3_check_decode("m8", 1, 8000, 4800)
+    mp3_check_decode("m11", 1, 11025, 4410)
+    mp3_check_decode("s32", 2, 32000, 3840)
+    mp3_check_decode("s48", 2, 48000, 4800)
+    mp3_check_decode("s44_noxing", 2, 44100, 6912)
+    mp3_check_decode("m22_noxing", 1, 22050, 8064)
+    mp3_check_decode("m8long_noxing", 1, 8000, 14400)
+    mp3_check_decode("s44_id3", 2, 44100, 5292)
+    mp3_check_decode("m22_id3v2", 1, 22050, 6615)
+    mp3_check_decode("syn_l2_stereo", 2, 44100, 6912)
+    mp3_check_decode("syn_l2_joint", 2, 48000, 6912)
+    mp3_check_decode("syn_l2_mono_lowrate", 1, 32000, 9216)
+    mp3_check_decode("syn_l2_mpeg2", 2, 22050, 9216)
+    mp3_check_decode("syn_l1_stereo", 2, 44100, 3072)
+    mp3_check_decode("syn_l1_joint", 2, 48000, 3072)
+    mp3_check_decode("syn_l1_mono", 1, 32000, 3072)
+    mp3_check_decode("syn_l3_mono1", 1, 44100, 6912)
+    mp3_check_decode("syn_l3_stereo1", 2, 48000, 4608)
+    mp3_check_decode("syn_l3_ms1", 2, 44100, 4608)
+    mp3_check_decode("syn_l3_is1", 2, 44100, 4608)
+    mp3_check_decode("syn_l3_isms1", 2, 32000, 4608)
+    mp3_check_decode("syn_l3_mono2", 1, 22050, 4608)
+    mp3_check_decode("syn_l3_is2", 2, 24000, 4608)
+    mp3_check_decode("syn_l3_ms2", 2, 16000, 4608)
+    mp3_check_decode("syn_l3_mpeg25", 1, 11025, 5760)
+    mp3_check_decode("syn_l3_freefmt", 1, 44100, 9216)
+    mp3_check_decode("s44_noxing_corrupt", 2, 44100, 6912)
+    mp3_check_decode("m22_junkprefix", 1, 22050, 8640)
+}
+
+/// S16 sample `i` of a little-endian reference.
+fn ref_s16(ref: []u8, i: i64) -> i64 {
+    let v = (ref[2 * i] as i64) | ((ref[2 * i + 1] as i64) << 8)
+    if v >= 32768 { return v - 65536 }
+    return v
+}
+
+test "mp3: F32 output is exactly the S16 output times 2^-15" {
+    let names = ["s44", "m22", "syn_l2_joint", "syn_l1_stereo", "syn_l3_is1"]
+    let chans = [2, 1, 2, 2, 2]
+    let lens = [5292, 6615, 6912, 3072, 4608]
+    loop k in 0..5 {
+        let data = load(path_mp3(names[k]))
+        let ref = load(fs_join("tests/fixtures/audio/mp3_", names[k], ".s16.raw"))
+        var m = mp3.open_memory(&testing.alloc, data) catch |e| { assert(false)
+            return }
+        assert(m.format() == core.Format.F32)
+        let n = lens[k] * chans[k]
+        let buf = mem.heap_alloc((n * 4 + 64) as u64)
+        let got = drain(&m, buf, chans[k] * 4, lens[k] + 50, 1000)
+        assert(got == lens[k])
+        let f = buf as *f32
+        let scale: f32 = 0.000030517578125
+        loop i in 0..n {
+            let want: f32 = (ref_s16(ref, i) as f32) * scale
+            assert(f[i] == want)
+        }
+        m.free()
+        mem.heap_free(buf)
+    }
+}
+
+/// F32 decode of fixture `name`: the real scalar build of miniaudio (dr_mp3 without FLOAT_OUTPUT)
+/// makes F32 by scaling its S16 output by 2^-15, and gen_mp3.py asserts that against the real
+/// F32 output for every fixture, so the S16 reference is the F32 reference. Checked on the
+/// backend directly and through the decoder with its default format (which is what the engine
+/// asks for). Note: the default SSE2 build of miniaudio differs from the scalar one by one
+/// level in a few samples in both formats (m8: samples 183, 1203, 2206, 3600), because its
+/// DCT sums in a different order; the port follows the scalar code.
+fn mp3_check_f32(name: str, ch: i64, len: i64) {
+    let data = load(path_mp3(name))
+    let ref = load(fs_join("tests/fixtures/audio/mp3_", name, ".s16.raw"))
+    let n = len * ch
+    w_check(name, "ref size", ref.len == n * 2)
+    let scale: f32 = 0.000030517578125
+    var m = mp3.open_memory(&testing.alloc, data) catch |e| {
+        w_check(name, "open", false)
+        return
+    }
+    let buf = mem.heap_alloc((n * 4 + 64) as u64)
+    let got = drain(&m, buf, ch * 4, len + 50, 777)
+    w_check(name, "frames", got == len)
+    let f = buf as *f32
+    var bad: i64 = 0
+    loop i in 0..n {
+        let want: f32 = (ref_s16(ref, i) as f32) * scale
+        if f[i] != want { bad += 1 }
+    }
+    w_check(name, "backend F32", bad == 0)
+    m.free()
+    var d = decoder.open_memory(&testing.alloc, data, decoder.Config.default()) catch |e| {
+        w_check(name, "open decoder", false)
+        return
+    }
+    w_check(name, "decoder format", d.format() == core.Format.F32)
+    let got2 = w_drain(&d, 500, n * 4 + 4096)
+    w_check(name, "decoder size", got2.len == n * 4)
+    let f2 = got2.ptr as *f32
+    var bad2: i64 = 0
+    loop i in 0..n {
+        let want: f32 = (ref_s16(ref, i) as f32) * scale
+        if f2[i] != want { bad2 += 1 }
+    }
+    w_check(name, "decoder F32", bad2 == 0)
+    d.free()
+    mem.heap_free(buf)
+}
+
+test "mp3: F32 output is the real decoder's, bit for bit, for every fixture (backend and decoder)" {
+    mp3_check_f32("m22", 1, 6615)
+    mp3_check_f32("s44", 2, 5292)
+    mp3_check_f32("s44v", 2, 5292)
+    mp3_check_f32("m8", 1, 4800)
+    mp3_check_f32("m11", 1, 4410)
+    mp3_check_f32("s32", 2, 3840)
+    mp3_check_f32("s48", 2, 4800)
+    mp3_check_f32("s44_noxing", 2, 6912)
+    mp3_check_f32("m22_noxing", 1, 8064)
+    mp3_check_f32("m8long_noxing", 1, 14400)
+    mp3_check_f32("s44_id3", 2, 5292)
+    mp3_check_f32("m22_id3v2", 1, 6615)
+    mp3_check_f32("syn_l2_stereo", 2, 6912)
+    mp3_check_f32("syn_l2_joint", 2, 6912)
+    mp3_check_f32("syn_l2_mono_lowrate", 1, 9216)
+    mp3_check_f32("syn_l2_mpeg2", 2, 9216)
+    mp3_check_f32("syn_l1_stereo", 2, 3072)
+    mp3_check_f32("syn_l1_joint", 2, 3072)
+    mp3_check_f32("syn_l1_mono", 1, 3072)
+    mp3_check_f32("syn_l3_mono1", 1, 6912)
+    mp3_check_f32("syn_l3_stereo1", 2, 4608)
+    mp3_check_f32("syn_l3_ms1", 2, 4608)
+    mp3_check_f32("syn_l3_is1", 2, 4608)
+    mp3_check_f32("syn_l3_isms1", 2, 4608)
+    mp3_check_f32("syn_l3_mono2", 1, 4608)
+    mp3_check_f32("syn_l3_is2", 2, 4608)
+    mp3_check_f32("syn_l3_ms2", 2, 4608)
+    mp3_check_f32("syn_l3_mpeg25", 1, 5760)
+    mp3_check_f32("syn_l3_freefmt", 1, 9216)
+    mp3_check_f32("s44_noxing_corrupt", 2, 6912)
+    mp3_check_f32("m22_junkprefix", 1, 8640)
+}
+
+test "mp3: the decoder is a DataSource and reports length, cursor and the end" {
+    let data = load(path_mp3("s44"))
+    var m = mp3.open_memory_as(&testing.alloc, data, core.Format.S16) catch |e| { assert(false)
+        return }
+    defer m.free()
+    let ds: source.DataSource = &m
+    assert(ds.channels() == 2 && ds.sample_rate() == 44100 && ds.format() == core.Format.S16)
+    let len = ds.length() catch |e| { assert(false)
+        return }
+    assert(len == 5292)
+    let c0 = ds.cursor() catch |e| { assert(false)
+        return }
+    assert(c0 == 0)
+    let buf = mem.heap_alloc(8192 * 4)
+    let n = ds.read(buf, 1000) catch |e| { assert(false)
+        return }
+    assert(n == 1000)
+    let c1 = ds.cursor() catch |e| { assert(false)
+        return }
+    assert(c1 == 1000)
+    // The last read is short and the one after it is AtEnd.
+    ds.seek(5000) catch |e| { assert(false) }
+    let tail = ds.read(buf, 1000) catch |e| { assert(false)
+        return }
+    assert(tail == 292)
+    var at_end = false
+    let _ = ds.read(buf, 10) catch |e| {
+        at_end = e == core.AudioErr.AtEnd
+        0 - 1
+    }
+    assert(at_end)
+    var bad = false
+    let _ = ds.read(buf, 0) catch |e| {
+        bad = e == core.AudioErr.InvalidArgs
+        0 - 1
+    }
+    assert(bad)
+    ds.set_looping(true) catch |e| { assert(false) }
+}
+
+/// Decode `count` frames starting at `start` into a new buffer after seeking, and compare to
+/// the reference file.
+fn check_seek(m: *mp3.Mp3, ref: []u8, start: i64, count: i64, ch: i64) {
+    m.seek(start) catch |e| { assert(false)
+        return }
+    let cur = m.cursor() catch |e| { assert(false)
+        return }
+    assert(cur == start)
+    let buf = mem.heap_alloc((count * ch * 2 + 16) as u64)
+    let got = drain(m, buf, ch * 2, count, 333)
+    assert(got == count)
+    assert(first_diff(buf, &ref[start * ch * 2], count * ch * 2) == -1)
+    mem.heap_free(buf)
+}
+
+test "mp3: seeking forward, backward and to the start reproduces the linear decode" {
+    let data = load(path_mp3("s44"))
+    let ref = load("tests/fixtures/audio/mp3_s44.s16.raw")
+    var m = mp3.open_memory_as(&testing.alloc, data, core.Format.S16) catch |e| { assert(false)
+        return }
+    defer m.free()
+    check_seek(&m, ref, 1500, 200, 2)
+    check_seek(&m, ref, 3000, 500, 2)
+    check_seek(&m, ref, 700, 1000, 2)
+    check_seek(&m, ref, 1, 50, 2)
+    check_seek(&m, ref, 5200, 92, 2)
+    check_seek(&m, ref, 0, 300, 2)
+    check_seek(&m, ref, 1152, 10, 2)
+    // Seeking to where the cursor already is is free.
+    check_seek(&m, ref, 1162, 10, 2)
+    // To the very end is fine, then there is nothing to read.
+    m.seek(5292) catch |e| { assert(false) }
+    var at_end = false
+    let tmp = mem.heap_alloc(64)
+    let _ = m.read(tmp, 4) catch |e| {
+        at_end = e == core.AudioErr.AtEnd
+        0 - 1
+    }
+    assert(at_end)
+    // Past the end fails.
+    var failed = false
+    m.seek(5293) catch |e| { failed = e == core.AudioErr.Error }
+    assert(failed)
+    var neg = false
+    m.seek(-1) catch |e| { neg = e == core.AudioErr.InvalidArgs }
+    assert(neg)
+    // And the decoder recovers.
+    check_seek(&m, ref, 100, 100, 2)
+}
+
+test "mp3: length of a file without a Xing header is found by scanning and keeps the position" {
+    let data = load(path_mp3("s44_noxing"))
+    let ref = load("tests/fixtures/audio/mp3_s44_noxing.s16.raw")
+    var m = mp3.open_memory_as(&testing.alloc, data, core.Format.S16) catch |e| { assert(false)
+        return }
+    defer m.free()
+    let buf = mem.heap_alloc(4096 * 4)
+    let n = m.read(buf, 1700) catch |e| { assert(false)
+        return }
+    assert(n == 1700)
+    let len = m.length() catch |e| { assert(false)
+        return }
+    assert(len == 6912)
+    let cur = m.cursor() catch |e| { assert(false)
+        return }
+    assert(cur == 1700)
+    let n2 = m.read(buf, 600) catch |e| { assert(false)
+        return }
+    assert(n2 == 600)
+    assert(first_diff(buf, &ref[1700 * 4], 600 * 4) == -1)
+}
+
+test "mp3: skipping with a null buffer keeps the decoder in step" {
+    let data = load(path_mp3("syn_l3_ms1"))
+    let ref = load("tests/fixtures/audio/mp3_syn_l3_ms1.s16.raw")
+    var m = mp3.open_memory_as(&testing.alloc, data, core.Format.S16) catch |e| { assert(false)
+        return }
+    defer m.free()
+    let skipped = m.read(null, 1300) catch |e| { assert(false)
+        return }
+    assert(skipped == 1300)
+    let cur = m.cursor() catch |e| { assert(false)
+        return }
+    assert(cur == 1300)
+    let buf = mem.heap_alloc(2000 * 4)
+    let n = m.read(buf, 500) catch |e| { assert(false)
+        return }
+    assert(n == 500)
+    assert(first_diff(buf, &ref[1300 * 4], 500 * 4) == -1)
+    // The same through the float path.
+    var f = mp3.open_memory(&testing.alloc, data) catch |e| { assert(false)
+        return }
+    defer f.free()
+    let fs2 = f.read(null, 1300) catch |e| { assert(false)
+        return }
+    assert(fs2 == 1300)
+    let fb = mem.heap_alloc(2000 * 8)
+    let n3 = f.read(fb, 100) catch |e| { assert(false)
+        return }
+    assert(n3 == 100)
+    let ff = fb as *f32
+    let scale: f32 = 0.000030517578125
+    loop i in 0..200 { assert(ff[i] == (ref_s16(ref, 1300 * 2 + i) as f32) * scale) }
+}
+
+test "mp3: seek table seeking gives the same samples as brute force" {
+    let data = load(path_mp3("m8long_noxing"))
+    let ref = load("tests/fixtures/audio/mp3_m8long_noxing.s16.raw")
+    var m = mp3.open_memory_as(&testing.alloc, data, core.Format.S16) catch |e| { assert(false)
+        return }
+    defer m.free()
+    let buf = mem.heap_alloc(64)
+    let skipped = m.read(buf, 5) catch |e| { assert(false)
+        return }
+    assert(skipped == 5)
+    let count = m.build_seek_table(6) catch |e| { assert(false)
+        return }
+    assert(count == 6)
+    // Building the table put the decoder back where it was.
+    let cur = m.cursor() catch |e| { assert(false)
+        return }
+    assert(cur == 5)
+    check_seek(&m, ref, 9000, 300, 1)
+    check_seek(&m, ref, 3000, 700, 1)
+    check_seek(&m, ref, 14000, 400, 1)
+    check_seek(&m, ref, 1200, 100, 1)
+    check_seek(&m, ref, 1, 100, 1)
+    check_seek(&m, ref, 7000, 1000, 1)
+    var bad_count = false
+    let _ = m.build_seek_table(0) catch |e| {
+        bad_count = e == core.AudioErr.InvalidArgs
+        0 - 1
+    }
+    assert(bad_count)
+    // A short file gets a single point at the start.
+    let d2 = load(path_mp3("s44_noxing"))
+    var m2 = mp3.open_memory_as(&testing.alloc, d2, core.Format.S16) catch |e| { assert(false)
+        return }
+    defer m2.free()
+    let c2 = m2.build_seek_table(4) catch |e| { assert(false)
+        return }
+    assert(c2 == 1)
+    let ref2 = load("tests/fixtures/audio/mp3_s44_noxing.s16.raw")
+    check_seek(&m2, ref2, 3000, 100, 2)
+}
+
+// ---- callbacks
+
+type Ctx = { data: []u8, pos: i64, reads: i64 }
+
+fn cb_read(user: *u8, buf: *u8, n: i64) -> i64 {
+    let c = user as *Ctx
+    var want = n
+    let left = c.data.len - c.pos
+    if want > left { want = left }
+    if want <= 0 { return 0 }
+    loop i in 0..want { buf[i] = c.data.ptr[c.pos + i] }
+    c.pos += want
+    c.reads += 1
+    return want
+}
+
+fn cb_seek(user: *u8, off: i64, origin: i64) -> bool {
+    let c = user as *Ctx
+    var p = off
+    if origin == 0 { p = c.pos + off }
+    if origin == 2 { p = c.data.len + off }
+    if p < 0 || p > c.data.len { return false }
+    c.pos = p
+    return true
+}
+
+fn cb_tell(user: *u8) -> i64 {
+    let c = user as *Ctx
+    return c.pos
+}
+
+fn open_cb(ctx: *Ctx, with_tell: bool) -> mp3.Mp3 ! core.AudioErr {
+    if with_tell {
+        return mp3.open_with_tell(&testing.alloc, cb_read, cb_seek, cb_tell, ctx as *u8, core.Format.S16)
+    }
+    return mp3.open_as(&testing.alloc, cb_read, cb_seek, ctx as *u8, core.Format.S16)
+}
+
+fn check_callbacks(name: str, ch: i64, len: i64, with_tell: bool) {
+    let data = load(path_mp3(name))
+    let ref = load(fs_join("tests/fixtures/audio/mp3_", name, ".s16.raw"))
+    var ctx = Ctx { data: data, pos: 0, reads: 0 }
+    var m = open_cb(&ctx, with_tell) catch |e| { assert(false)
+        return }
+    defer m.free()
+    assert(m.channels() == ch)
+    let buf = mem.heap_alloc((len * ch * 2 + 4096) as u64)
+    let got = drain(&m, buf, ch * 2, len + 100, 500)
+    assert(got == len)
+    assert(first_diff(buf, ref.ptr, len * ch * 2) == -1)
+    assert(ctx.reads > 0)
+    // Seek back into the middle and read again.
+    check_seek(&m, ref, len / 3, 100, ch)
+    mem.heap_free(buf)
+}
+
+test "mp3: callback mode decodes the same as memory mode" {
+    check_callbacks("m22", 1, 6615, false)
+    check_callbacks("s44", 2, 5292, false)
+    check_callbacks("s44_noxing", 2, 6912, false)
+    check_callbacks("m22_id3v2", 1, 6615, false)
+    check_callbacks("syn_l2_stereo", 2, 6912, false)
+    check_callbacks("syn_l1_joint", 2, 3072, false)
+    check_callbacks("syn_l3_isms1", 2, 4608, false)
+    // A trailing ID3v1 tag needs `tell` and an end seek to be excluded from a short file.
+    check_callbacks("s44_id3", 2, 5292, true)
+    check_callbacks("m22", 1, 6615, true)
+}
+
+test "mp3: callback mode finds the length by scanning too" {
+    let data = load(path_mp3("m22_noxing"))
+    var ctx = Ctx { data: data, pos: 0, reads: 0 }
+    var m = mp3.open(&testing.alloc, cb_read, cb_seek, &ctx as *u8) catch |e| { assert(false)
+        return }
+    defer m.free()
+    let len = m.length() catch |e| { assert(false)
+        return }
+    assert(len == 8064)
+    assert(m.format() == core.Format.F32)
+}
+
+// ---- damaged and non-MP3 input
+
+fn expect_invalid(data: []u8) {
+    var m = mp3.open_memory(&testing.alloc, data) catch |e| {
+        assert(e == core.AudioErr.InvalidFile)
+        return
+    }
+    m.free()
+    assert(false)
+}
+
+fn mp3_fails_as(data: []u8, fmt: core.Format, want: core.AudioErr) -> bool {
+    var m = mp3.open_memory_as(&testing.alloc, data, fmt) catch |e| { return e == want }
+    m.free()
+    return false
+}
+
+test "mp3: input that is not an MP3 is InvalidFile and arguments are checked" {
+    expect_invalid("".ptr[0..0])
+    expect_invalid("tiny".ptr[0..4])
+    let zeros = mem.heap_alloc(6000)
+    expect_invalid(zeros[0..6000])
+    // Pseudo random bytes.
+    let noise = mem.heap_alloc(8000)
+    var x: i64 = 88172645463325252
+    loop i in 0..8000 {
+        x = x ^ ((x << 13) & 0x7FFFFFFFFFFFFFFF)
+        x = x ^ (x >> 7)
+        x = x ^ ((x << 17) & 0x7FFFFFFFFFFFFFFF)
+        noise[i] = (x & 255) as u8
+    }
+    expect_invalid(noise[0..8000])
+    // An ID3v2 tag that claims to be larger than the file.
+    let tag = mem.heap_alloc(64)
+    tag[0] = 73
+    tag[1] = 68
+    tag[2] = 51
+    tag[3] = 3
+    tag[6] = 0x7F
+    tag[7] = 0x7F
+    tag[8] = 0x7F
+    tag[9] = 0x7F
+    expect_invalid(tag[0..64])
+    // A file that is only a tag.
+    let d = load(path_mp3("m22_id3v2"))
+    expect_invalid(d[0..60])
+    assert(mp3_fails_as(d, core.Format.S24, core.AudioErr.InvalidArgs))
+}
+
+test "mp3: a truncated file decodes the whole frames it has" {
+    let data = load(path_mp3("s44_noxing"))
+    let ref = load("tests/fixtures/audio/mp3_s44_noxing.s16.raw")
+    // Cut in the middle of the 4th frame: three whole frames remain.
+    let cut = 3 * 417 + 100
+    var m = mp3.open_memory_as(&testing.alloc, data[0..cut], core.Format.S16) catch |e| { assert(false)
+        return }
+    defer m.free()
+    let buf = mem.heap_alloc(8192 * 4)
+    let got = drain(&m, buf, 4, 6000, 700)
+    // The cut file holds three 417 or 418 byte frames, so three frames of 1152.
+    assert(got > 0 && got < 6912)
+    assert(got % 1152 == 0)
+    assert(first_diff(buf, ref.ptr, got * 4) == -1)
+    let len = m.length() catch |e| { assert(false)
+        return }
+    assert(len == got)
+    // Too short for a single frame.
+    expect_invalid(data[0..200])
+}
+
+test "mp3: a Xing file cut short ends early and stays consistent" {
+    let data = load(path_mp3("s44"))
+    let ref = load("tests/fixtures/audio/mp3_s44.s16.raw")
+    var m = mp3.open_memory_as(&testing.alloc, data[0..2500], core.Format.S16) catch |e| { assert(false)
+        return }
+    defer m.free()
+    let buf = mem.heap_alloc(8192 * 4)
+    let got = drain(&m, buf, 4, 6000, 900)
+    assert(got > 1000 && got < 5292)
+    assert(first_diff(buf, ref.ptr, got * 4) == -1)
+}
+
+test "mp3: ID3v2 in front and ID3v1 behind do not change the audio" {
+    let a = load(path_mp3("s44"))
+    let b = load(path_mp3("s44_id3"))
+    assert(b.len > a.len + 100)
+    var m = mp3.open_memory_as(&testing.alloc, b, core.Format.S16) catch |e| { assert(false)
+        return }
+    defer m.free()
+    // Memory mode finds the ID3v1 tag at the end and excludes it from the stream.
+    assert(m.stream_length == b.len - 128)
+    assert(m.stream_start_offset > 0)
+    let len = m.length() catch |e| { assert(false)
+        return }
+    assert(len == 5292)
+    let ref = load("tests/fixtures/audio/mp3_s44.s16.raw")
+    check_seek(&m, ref, 0, 5292, 2)
+}
+
+// =================================================================================
+// Decoder
+// =================================================================================
+
+/// A byte stream over a slice, for the callback tests.
+type DFeed = { data: []u8, pos: i64, rewinds: i64 }
+
+fn df_read(user: *u8, buf: *u8, n: i64) -> i64 {
+    let f = user as *DFeed
+    var k = f.data.len - f.pos
+    if k > n { k = n }
+    if k <= 0 { return 0 }
+    mem.copy_bytes(buf, &f.data[f.pos], k)
+    f.pos += k
+    return k
+}
+
+fn df_seek(user: *u8, off: i64, origin: i64) -> bool {
+    let f = user as *DFeed
+    var p: i64 = 0
+    if origin == 0 {
+        p = f.pos + off
+    } else if origin == 1 {
+        p = off
+        if off == 0 { f.rewinds += 1 }
+    } else {
+        p = f.data.len + off
+    }
+    if p < 0 { return false }
+    if p > f.data.len { p = f.data.len }
+    f.pos = p
+    return true
+}
+
+fn df_tell(user: *u8) -> i64 {
+    let f = user as *DFeed
+    return f.pos
+}
+
+test "decoder: finds WAV, FLAC and MP3 by trial and error" {
+    var cfg = decoder.Config.default()
+    let wavd = load(fx("wav_s16_stereo.wav", ""))
+    var a = decoder.open_memory(&testing.alloc, wavd, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer a.free()
+    assert(a.encoding() == decoder.Encoding.Wav)
+    assert(a.format() == core.Format.S16 && a.channels() == 2 && a.sample_rate() == 44100)
+
+    let flacd = load(fx("flac_sf_s16_stereo.flac", ""))
+    var b = decoder.open_memory(&testing.alloc, flacd, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer b.free()
+    assert(b.encoding() == decoder.Encoding.Flac)
+    assert(b.format() == core.Format.F32 && b.channels() == 2 && b.sample_rate() == 44100)
+
+    let mp3d = load(fx("mp3_s44.mp3", ""))
+    var c = decoder.open_memory(&testing.alloc, mp3d, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer c.free()
+    assert(c.encoding() == decoder.Encoding.Mp3)
+    assert(c.format() == core.Format.F32 && c.channels() == 2 && c.sample_rate() == 44100)
+}
+
+test "decoder: output equals the backend's own, length and cursor included" {
+    let cfg = decoder.Config.default()
+    let wavd = load(fx("wav_ima_stereo.wav", ""))
+    var d = decoder.open_memory(&testing.alloc, wavd, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer d.free()
+    let ds: source.DataSource = &d
+    let len = ds.length() catch |e| {
+        assert(false)
+        return
+    }
+    assert(len == 2041)
+    let got = w_drain(ds, 100, 300000)
+    let ref = load(fx("wav_ima_stereo.wav", ".raw"))
+    assert(w_eq(got, ref))
+    let cur = ds.cursor() catch |e| {
+        assert(false)
+        return
+    }
+    assert(cur == 2041)
+    let avail = d.available_frames() catch |e| {
+        assert(false)
+        return
+    }
+    assert(avail == 0)
+
+    let flacd = load(fx("flac_my_seek.flac", ""))
+    var f = decoder.open_memory(&testing.alloc, flacd, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer f.free()
+    var fb = flac.open_memory(&testing.alloc, flacd) catch |e| {
+        assert(false)
+        return
+    }
+    defer fb.free()
+    let g1 = w_drain(&f, 333, 600000)
+    let g2 = w_drain(&fb, 333, 600000)
+    assert(g1.len > 0 && w_eq(g1, g2))
+}
+
+test "decoder: the wanted format is passed to the backend" {
+    // S16 from a FLAC.
+    let flacd = load(fx("flac_sf_s16_stereo.flac", ""))
+    var d = decoder.open_memory(&testing.alloc, flacd, decoder.Config.init(core.Format.S16, 0, 0)) catch |e| {
+        assert(false)
+        return
+    }
+    defer d.free()
+    assert(d.format() == core.Format.S16)
+    var direct = flac.open_memory_as(&testing.alloc, flacd, core.Format.S16) catch |e| {
+        assert(false)
+        return
+    }
+    defer direct.free()
+    assert(w_eq(w_drain(&d, 128, 600000), w_drain(&direct, 128, 600000)))
+
+    // S16 from an MP3 is miniaudio's own S16 reference.
+    let mp3d = load(fx("mp3_s44.mp3", ""))
+    var m = decoder.open_memory(&testing.alloc, mp3d, decoder.Config.init(core.Format.S16, 0, 0)) catch |e| {
+        assert(false)
+        return
+    }
+    defer m.free()
+    assert(m.format() == core.Format.S16)
+    assert(w_eq(w_drain(&m, 500, 600000), load(fx("mp3_s44.s16.raw", ""))))
+
+    // S32 from a WAV, and a format a backend cannot make falls back to its own.
+    let wavd = load(fx("wav_u8_mono.wav", ""))
+    var w = decoder.open_memory(&testing.alloc, wavd, decoder.Config.init(core.Format.S32, 0, 0)) catch |e| {
+        assert(false)
+        return
+    }
+    defer w.free()
+    assert(w.format() == core.Format.S32)
+    assert(w_eq(w_drain(&w, 64, 600000), load(fx("wav_u8_mono.wav", ".s32.raw"))))
+    var m2 = decoder.open_memory(&testing.alloc, mp3d, decoder.Config.init(core.Format.S32, 0, 0)) catch |e| {
+        assert(false)
+        return
+    }
+    defer m2.free()
+    // The MP3 backend cannot make S32, so the converter does.
+    assert(m2.format() == core.Format.S32)
+}
+
+test "decoder: seeking, skipping and the cursor" {
+    let wavd = load(fx("wav_s16_stereo.wav", ""))
+    let ref = load(fx("wav_s16_stereo.wav", ".raw"))
+    var d = decoder.open_memory(&testing.alloc, wavd, decoder.Config.default()) catch |e| {
+        assert(false)
+        return
+    }
+    defer d.free()
+    let ds: source.DataSource = &d
+    let buf = mem.heap_alloc(400)
+    // Skip 50, read 10: frames 50..60.
+    let s = ds.read(null, 50) catch |e| {
+        assert(false)
+        return
+    }
+    assert(s == 50)
+    let n = ds.read(buf, 10) catch |e| {
+        assert(false)
+        return
+    }
+    assert(n == 10 && w_eq(buf[0..40], ref[200..240]))
+    var cur = ds.cursor() catch |e| {
+        assert(false)
+        return
+    }
+    assert(cur == 60)
+    // Backward and forward seeks.
+    ds.seek(5) catch |e| { assert(false) }
+    cur = ds.cursor() catch |e| {
+        assert(false)
+        return
+    }
+    assert(cur == 5)
+    let n2 = ds.read(buf, 10) catch |e| {
+        assert(false)
+        return
+    }
+    assert(n2 == 10 && w_eq(buf[0..40], ref[20..60]))
+    // Seeking to where it already is changes nothing.
+    ds.seek(15) catch |e| { assert(false) }
+    cur = ds.cursor() catch |e| {
+        assert(false)
+        return
+    }
+    assert(cur == 15)
+    ds.seek(399) catch |e| { assert(false) }
+    let n3 = ds.read(buf, 10) catch |e| {
+        assert(false)
+        return
+    }
+    assert(n3 == 1 && w_eq(buf[0..4], ref[1596..1600]))
+    var ended = false
+    let _ = ds.read(buf, 1) catch |e| {
+        ended = e == core.AudioErr.AtEnd
+        0 - 1
+    }
+    assert(ended)
+    var bad = false
+    let _ = ds.read(buf, 0) catch |e| {
+        bad = e == core.AudioErr.InvalidArgs
+        0 - 1
+    }
+    assert(bad)
+    ds.seek(0) catch |e| { assert(false) }
+    assert(w_eq(w_drain(ds, 77, 300000), ref))
+    ds.set_looping(true) catch |e| { assert(false) }
+}
+
+test "decoder: seeking works the same through every backend" {
+    let cfg = decoder.Config.default()
+    let names = ["flac_sf_s16_stereo.flac", "mp3_s44.mp3", "wav_msadpcm_stereo.wav"]
+    loop i in 0..3 {
+        let data = load(fx(names[i], ""))
+        var d = decoder.open_memory(&testing.alloc, data, cfg) catch |e| {
+            assert(false)
+            return
+        }
+        defer d.free()
+        let ds: source.DataSource = &d
+        let bpf = core.bytes_per_frame(ds.format(), ds.channels())
+        let all = w_drain(ds, 256, 2000000)
+        let total = all.len / bpf
+        assert(total > 1000)
+        let at = [0, 1, 777, total / 2, total - 5]
+        loop j in 0..5 {
+            ds.seek(at[j]) catch |e| { assert(false) }
+            let c = ds.cursor() catch |e| {
+                assert(false)
+                return
+            }
+            assert(c == at[j])
+            let buf = mem.heap_alloc((bpf * 4) as u64)
+            let n = ds.read(buf, 4) catch |e| {
+                assert(false)
+                return
+            }
+            assert(n == 4)
+            assert(w_eq(buf[0..bpf * 4], all[at[j] * bpf..(at[j] + 4) * bpf]))
+        }
+    }
+}
+
+/// True if opening `data` fails with exactly `want`.
+fn d_fails(data: []u8, cfg: decoder.Config, want: core.AudioErr) -> bool {
+    var d = decoder.open_memory(&testing.alloc, data, cfg) catch |e| { return e == want }
+    d.free()
+    return false
+}
+
+test "decoder: a named encoding tries only that backend" {
+    let wavd = load(fx("wav_s16_stereo.wav", ""))
+    var cfg = decoder.Config.default()
+    cfg.encoding = decoder.Encoding.Wav
+    var a = decoder.open_memory(&testing.alloc, wavd, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    a.free()
+    cfg.encoding = decoder.Encoding.Flac
+    assert(d_fails(wavd, cfg, core.AudioErr.NoBackend))
+    cfg.encoding = decoder.Encoding.Mp3
+    let zeros = mem.heap_alloc(300)[0..300]
+    assert(d_fails(zeros, cfg, core.AudioErr.NoBackend))
+    // The right name for the data works for FLAC and MP3 too.
+    cfg.encoding = decoder.Encoding.Flac
+    var f = decoder.open_memory(&testing.alloc, load(fx("flac_sf_s16_stereo.flac", "")), cfg) catch |e| {
+        assert(false)
+        return
+    }
+    f.free()
+    cfg.encoding = decoder.Encoding.Mp3
+    var m = decoder.open_memory(&testing.alloc, load(fx("mp3_s44.mp3", "")), cfg) catch |e| {
+        assert(false)
+        return
+    }
+    m.free()
+}
+
+test "decoder: data nobody recognises is InvalidFile, empty data is InvalidArgs" {
+    let zeros = mem.heap_alloc(300)[0..300]
+    let cfg = decoder.Config.default()
+    assert(d_fails(zeros, cfg, core.AudioErr.InvalidFile))
+    assert(d_fails(zeros[0..0], cfg, core.AudioErr.InvalidArgs))
+    // Text is no better.
+    let text = "this is definitely not audio, it is a sentence of plain English"
+    assert(d_fails(text.ptr[0..text.len], cfg, core.AudioErr.InvalidFile))
+}
+
+fn d_callbacks(name: str, with_tell: bool, expect: decoder.Encoding) {
+    let data = load(fx(name, ""))
+    var feed = DFeed { data: data, pos: 0, rewinds: 0 }
+    let cfg = decoder.Config.default()
+    var d = if with_tell { decoder.open_with_tell(&testing.alloc, df_read, df_seek, df_tell, &feed as *u8, cfg) catch |e| {
+        w_check(name, "open_with_tell", false)
+        return
+    } } else { decoder.open(&testing.alloc, df_read, df_seek, &feed as *u8, cfg) catch |e| {
+        w_check(name, "open", false)
+        return
+    } }
+    defer d.free()
+    w_check(name, "encoding", d.encoding() == expect)
+    var mem_d = decoder.open_memory(&testing.alloc, data, cfg) catch |e| {
+        w_check(name, "open_memory", false)
+        return
+    }
+    defer mem_d.free()
+    let a = w_drain(&d, 211, 2000000)
+    let b = w_drain(&mem_d, 211, 2000000)
+    w_check(name, "same output", a.len > 0 && w_eq(a, b))
+}
+
+test "decoder: callback streams are rewound between attempts and decode like memory" {
+    d_callbacks("wav_s16_stereo.wav", false, decoder.Encoding.Wav)
+    d_callbacks("wav_s16_stereo.wav", true, decoder.Encoding.Wav)
+    d_callbacks("flac_my_seek.flac", false, decoder.Encoding.Flac)
+    d_callbacks("flac_sf_s16_stereo.flac", true, decoder.Encoding.Flac)
+    d_callbacks("mp3_s44.mp3", false, decoder.Encoding.Mp3)
+    d_callbacks("mp3_s44_id3.mp3", true, decoder.Encoding.Mp3)
+    d_callbacks("mp3_m22_noxing.mp3", true, decoder.Encoding.Mp3)
+}
+
+fn d_stream_fails(feed: *DFeed, want: core.AudioErr) -> bool {
+    var d = decoder.open(&testing.alloc, df_read, df_seek, feed as *u8, decoder.Config.default()) catch |e| { return e == want }
+    d.free()
+    return false
+}
+
+test "decoder: a failed attempt seeks a callback stream back to the start" {
+    let data = load(fx("mp3_s44.mp3", ""))
+    var feed = DFeed { data: data, pos: 0, rewinds: 0 }
+    var d = decoder.open(&testing.alloc, df_read, df_seek, &feed as *u8, decoder.Config.default()) catch |e| {
+        assert(false)
+        return
+    }
+    defer d.free()
+    // WAV and FLAC failed first: two rewinds before MP3 took the stream.
+    assert(feed.rewinds >= 2)
+    var junk = DFeed { data: mem.heap_alloc(300)[0..300], pos: 0, rewinds: 0 }
+    assert(d_stream_fails(&junk, core.AudioErr.InvalidFile))
+    assert(junk.rewinds >= 3)
+}
+
+// ---------------------------------------------------------------------------------
+// Decoder conversions. The expected output is miniaudio's own (refcv.exe, see
+// tests/fixtures/audio/gen_conv.py), so these are bit-exact comparisons of the whole data
+// converter path: format, channels, channel map, mix mode and sample rate.
+
+fn cv_config(fcode: i64, ch: i64, rate: i64, mix: i64, map: i64) -> decoder.Config {
+    var cfg = decoder.Config.default()
+    if fcode != 0 {
+        cfg.format = w_fmt_of(fcode)
+        cfg.has_format = true
+    }
+    cfg.channels = ch
+    cfg.sample_rate = rate
+    if mix == 1 { cfg.channel_mix_mode = channels.ChannelMixMode.Simple }
+    if map == 1 {
+        let m = mem.alloc_array[core.Channel](&testing.alloc, 2)
+        m[0] = core.CHANNEL_FRONT_RIGHT
+        m[1] = core.CHANNEL_FRONT_LEFT
+        cfg.channel_map = m[0..2]
+    }
+    return cfg
+}
+
+// The channel map `cv_config` made when `map` is 1, given back.
+fn free_channel_map(cfg: decoder.Config, map: i64) {
+    if map == 1 { mem.free_array[core.Channel](&testing.alloc, cfg.channel_map.ptr, 2) }
+}
+
+/// One conversion case. `base` names the reference files; `seek` > 0 adds a seek test.
+fn cv_case(src: str, base: str, fcode: i64, ch: i64, rate: i64, mix: i64, map: i64, seek: i64, ef: i64, ech: i64, erate: i64, elen: i64, eframes: i64, skip: i64) {
+    let data = load(fx(src, ""))
+    let ref = load(fx(base, ".raw"))
+    let cfg = cv_config(fcode, ch, rate, mix, map)
+    // After every decoder below is freed: defers run last first.
+    defer free_channel_map(cfg, map)
+    var d = decoder.open_memory(&testing.alloc, data, cfg) catch |e| {
+        w_check(base, "open", false)
+        return
+    }
+    defer d.free()
+    w_check(base, "format", d.format() == w_fmt_of(ef))
+    w_check(base, "channels", d.channels() == ech)
+    w_check(base, "rate", d.sample_rate() == erate)
+    let bpf = core.bytes_per_frame(w_fmt_of(ef), ech)
+    w_check(base, "ref size", ref.len == eframes * bpf)
+    if elen >= 0 {
+        let len = d.length() catch |e| {
+            w_check(base, "length", false)
+            return
+        }
+        w_check(base, "length", len == elen)
+    }
+    let got = w_drain(&d, 61, 400000)
+    w_check(base, "decode", w_eq(got, ref))
+    let c = d.cursor() catch |e| {
+        w_check(base, "cursor", false)
+        return
+    }
+    w_check(base, "cursor", c == eframes)
+    // Back to the start and read in one go.
+    d.seek(0) catch |e| { w_check(base, "seek 0", false) }
+    let got2 = w_drain(&d, 4096, 400000)
+    w_check(base, "decode after seek 0", w_eq(got2, ref))
+    if seek > 0 {
+        var d2 = decoder.open_memory(&testing.alloc, data, cfg) catch |e| {
+            w_check(base, "open 2", false)
+            return
+        }
+        defer d2.free()
+        d2.seek(seek) catch |e| { w_check(base, "seek", false) }
+        let c2 = d2.cursor() catch |e| {
+            w_check(base, "cursor 2", false)
+            return
+        }
+        w_check(base, "cursor after seek", c2 == seek)
+        let buf = mem.heap_alloc((bpf * 90 + 8) as u64)
+        var total: i64 = 0
+        loop total < 90 {
+            let n = d2.read(&buf[total * bpf], 30) catch |e| { break }
+            total += n
+        }
+        let sref = load(fx(base, ".seek.raw"))
+        w_check(base, "seek decode", w_eq(buf[0..total * bpf], sref))
+    }
+    if skip > 0 {
+        // A forward seek by reading with a NULL output buffer, then 90 frames.
+        var d3 = decoder.open_memory(&testing.alloc, data, cfg) catch |e| {
+            w_check(base, "open 3", false)
+            return
+        }
+        defer d3.free()
+        let sk = d3.read(null, skip) catch |e| {
+            w_check(base, "skip", false)
+            return
+        }
+        w_check(base, "skip n", sk == skip)
+        let buf3 = mem.heap_alloc((bpf * 90 + 8) as u64)
+        var total3: i64 = 0
+        loop total3 < 90 {
+            let n = d3.read(&buf3[total3 * bpf], 30) catch |e| { break }
+            total3 += n
+        }
+        let kref = load(fx(base, ".skip.raw"))
+        w_check(base, "skip decode", w_eq(buf3[0..total3 * bpf], kref))
+    }
+}
+
+
+test "decoder: stereo to mono in S16 is the integer average (miniaudio's C divides negative sums as unsigned)" {
+    // In miniaudio the S16 mono-out path divides a signed sum by the unsigned channel count,
+    // so a negative sum comes out as floor(sum / 2) instead of sum / 2 (and garbage for three
+    // channels). channels.str does the arithmetic the code meant, so this is checked against
+    // the source samples rather than against miniaudio.
+    let data = load(fx("wav_s16_stereo.wav", ""))
+    let ref = load(fx("wav_s16_stereo.wav", ".raw"))
+    var cfg = decoder.Config.default()
+    cfg.channels = 1
+    var d = decoder.open_memory(&testing.alloc, data, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer d.free()
+    assert(d.format() == core.Format.S16 && d.channels() == 1)
+    let got = w_drain(&d, 50, 100000)
+    assert(got.len == 800)
+    let src = ref.ptr as *i16
+    let mono = got.ptr as *i16
+    var neg = 0
+    loop i in 0..400 {
+        let s = (src[i * 2] as i64) + (src[i * 2 + 1] as i64)
+        assert((mono[i] as i64) == s / 2)
+        if s < 0 { neg += 1 }
+    }
+    assert(neg > 50)
+}
+
+test "decoder: a forward seek by reading with a null buffer moves the cursor" {
+    // The content after a skip is checked against miniaudio in the conversion table (the
+    // `.skip.raw` references): with a resampler it is not the same as reading and discarding.
+    let data = load(fx("wav_s16_stereo.wav", ""))
+    var cfg = decoder.Config.default()
+    cfg.sample_rate = 48000
+    var d = decoder.open_memory(&testing.alloc, data, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer d.free()
+    let skipped = d.read(null, 120) catch |e| {
+        assert(false)
+        return
+    }
+    assert(skipped == 120)
+    let c = d.cursor() catch |e| {
+        assert(false)
+        return
+    }
+    assert(c == 120)
+}
+
+test "decoder: length, cursor and seeks are in output frames" {
+    let data = load(fx("wav_s16_stereo.wav", ""))
+    var cfg = decoder.Config.default()
+    cfg.sample_rate = 22050
+    var d = decoder.open_memory(&testing.alloc, data, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer d.free()
+    let len = d.length() catch |e| {
+        assert(false)
+        return
+    }
+    // 400 frames at 44100 are 200 at 22050; miniaudio's length formula says 201 (refcv agrees).
+    assert(len == 201)
+    d.seek(100) catch |e| { assert(false) }
+    let c = d.cursor() catch |e| {
+        assert(false)
+        return
+    }
+    assert(c == 100)
+    let left = d.available_frames() catch |e| {
+        assert(false)
+        return
+    }
+    assert(left == 101)
+    var map = mem.alloc_array[core.Channel](&testing.alloc, 2)[0..2]
+    defer mem.free_array[core.Channel](&testing.alloc, map.ptr, 2)
+    d.channel_map(map)
+    assert(map[0] == core.CHANNEL_FRONT_LEFT && map[1] == core.CHANNEL_FRONT_RIGHT)
+}
+
+fn cv_fails(data: []u8, cfg: decoder.Config, want: core.AudioErr) -> bool {
+    var d = decoder.open_memory(&testing.alloc, data, cfg) catch |e| { return e == want }
+    d.free()
+    return false
+}
+
+test "decoder: impossible conversions are refused and nothing leaks" {
+    let data = load(fx("wav_s16_stereo.wav", ""))
+    var cfg = decoder.Config.default()
+    cfg.channels = 300
+    assert(cv_fails(data, cfg, core.AudioErr.InvalidArgs))
+    // A custom-weights mix needs weights the decoder config cannot carry.
+    var cfg2 = decoder.Config.default()
+    cfg2.channels = 3
+    cfg2.channel_mix_mode = channels.ChannelMixMode.CustomWeights
+    assert(cv_fails(data, cfg2, core.AudioErr.InvalidArgs))
+}
+
+test "decoder: dither mode reaches the converter and moves U8 output by one level" {
+    // S16 to U8 is done by the converter (the WAV backend only makes F32, S16 and S32), and
+    // dither there adds up to half a level of noise before the shift.
+    let data = load(fx("wav_s16_stereo.wav", ""))
+    var plain = decoder.Config.init(core.Format.U8, 0, 0)
+    var dith = decoder.Config.init(core.Format.U8, 0, 0)
+    dith.dither_mode = convert.Dither.Triangle
+    var a = decoder.open_memory(&testing.alloc, data, plain) catch |e| {
+        assert(false)
+        return
+    }
+    defer a.free()
+    var b = decoder.open_memory(&testing.alloc, data, dith) catch |e| {
+        assert(false)
+        return
+    }
+    defer b.free()
+    let ga = w_drain(&a, 77, 100000)
+    let gb = w_drain(&b, 77, 100000)
+    assert(ga.len == 800 && gb.len == 800)
+    var differ = 0
+    loop i in 0..800 {
+        var diff = (ga[i] as i64) - (gb[i] as i64)
+        if diff < 0 { diff = 0 - diff }
+        assert(diff <= 1)
+        if diff != 0 { differ += 1 }
+    }
+    assert(differ > 50)
+}
+
+test "decoder: the MP3 seek table is built when seek points are asked for" {
+    let data = load(fx("mp3_s44.mp3", ""))
+    var cfg = decoder.Config.default()
+    cfg.seek_point_count = 20
+    var d = decoder.open_memory(&testing.alloc, data, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer d.free()
+    var plain = decoder.open_memory(&testing.alloc, data, decoder.Config.default()) catch |e| {
+        assert(false)
+        return
+    }
+    defer plain.free()
+    d.seek(3000) catch |e| { assert(false) }
+    plain.seek(3000) catch |e| { assert(false) }
+    let a = w_drain(&d, 100, 400000)
+    let b = w_drain(&plain, 100, 400000)
+    assert(a.len > 0 && w_eq(a, b))
+}
+
+// BEGIN CONV CASES (generated by gen_codecs.py from conv_cases.txt)
+test "decoder: conversions match miniaudio's decoder bit for bit" {
+    cv_case("wav_s16_stereo.wav", "cv_wav_s16_stereo_f32", 5, 0, 0, 0, 0, 0, 5, 2, 44100, 400, 400, 150)
+    cv_case("wav_s16_stereo.wav", "cv_wav_s16_stereo_s32", 4, 0, 0, 0, 0, 0, 4, 2, 44100, 400, 400, 0)
+    cv_case("wav_s16_stereo.wav", "cv_wav_s16_stereo_u8", 1, 0, 0, 0, 0, 0, 1, 2, 44100, 400, 400, 0)
+    cv_case("wav_s16_stereo.wav", "cv_wav_s16_stereo_s24", 3, 0, 0, 0, 0, 0, 3, 2, 44100, 400, 400, 0)
+    cv_case("wav_f32_stereo.wav", "cv_wav_f32_stereo_s16", 2, 0, 0, 0, 0, 0, 2, 2, 44100, 400, 400, 0)
+    cv_case("wav_f32_stereo.wav", "cv_wav_f32_stereo_u8", 1, 0, 0, 0, 0, 0, 1, 2, 44100, 400, 400, 0)
+    cv_case("wav_f32_stereo.wav", "cv_wav_f32_stereo_s24", 3, 0, 0, 0, 0, 0, 3, 2, 44100, 400, 400, 0)
+    cv_case("wav_u8_mono.wav", "cv_wav_u8_mono_s16", 2, 0, 0, 0, 0, 0, 2, 1, 11025, 400, 400, 0)
+    cv_case("wav_u8_mono.wav", "cv_wav_u8_mono_ch2", 2, 2, 0, 0, 0, 0, 2, 2, 11025, 400, 400, 0)
+    cv_case("wav_u8_mono.wav", "cv_wav_u8_mono_ch2f", 5, 2, 0, 0, 0, 0, 5, 2, 11025, 400, 400, 0)
+    cv_case("wav_u8_mono.wav", "cv_wav_u8_mono_r22", 2, 0, 22050, 0, 0, 0, 2, 1, 22050, 800, 800, 0)
+    cv_case("wav_s24_stereo.wav", "cv_wav_s24_stereo_ch1f", 5, 1, 0, 0, 0, 0, 5, 1, 48000, 400, 400, 0)
+    cv_case("wav_s24_stereo.wav", "cv_wav_s24_stereo_r44", 2, 0, 44100, 0, 0, 0, 2, 2, 44100, 367, 368, 200)
+    cv_case("wav_s16_stereo.wav", "cv_wav_s16_stereo_ch1f", 5, 1, 0, 0, 0, 0, 5, 1, 44100, 400, 400, 0)
+    cv_case("wav_s16_stereo.wav", "cv_wav_s16_stereo_ch1sf", 5, 1, 0, 1, 0, 0, 5, 1, 44100, 400, 400, 0)
+    cv_case("wav_s16_stereo.wav", "cv_wav_s16_stereo_r48", 0, 0, 48000, 0, 0, 130, 2, 2, 48000, 435, 436, 120)
+    cv_case("wav_s16_stereo.wav", "cv_wav_s16_stereo_r22ch1f", 5, 1, 22050, 0, 0, 100, 5, 1, 22050, 201, 200, 0)
+    cv_case("wav_s16_stereo.wav", "cv_wav_s16_stereo_swap", 0, 0, 0, 0, 1, 0, 2, 2, 44100, 400, 400, 0)
+    cv_case("wav_s16_stereo.wav", "cv_wav_s16_stereo_ch3", 2, 3, 0, 0, 0, 0, 2, 3, 44100, 400, 400, 0)
+    cv_case("wav_alaw_mono.wav", "cv_wav_alaw_mono_ch2r44", 0, 2, 44100, 0, 0, 0, 5, 2, 44100, 2205, 2205, 0)
+    cv_case("conv_src_6ch.wav", "cv_conv_src_6ch_ch2", 0, 2, 0, 0, 0, 0, 2, 2, 48000, 360, 360, 0)
+    cv_case("conv_src_6ch.wav", "cv_conv_src_6ch_ch2s", 0, 2, 0, 1, 0, 0, 2, 2, 48000, 360, 360, 0)
+    cv_case("conv_src_6ch.wav", "cv_conv_src_6ch_ch2r44f", 5, 2, 44100, 0, 0, 90, 5, 2, 44100, 330, 331, 100)
+    cv_case("conv_src_6ch.wav", "cv_conv_src_6ch_ch1", 5, 1, 0, 0, 0, 0, 5, 1, 48000, 360, 360, 0)
+    cv_case("flac_sf_s16_stereo.flac", "cv_flac_sf_s16_stereo_s16", 2, 0, 0, 0, 0, 0, 2, 2, 44100, 1500, 1500, 0)
+    cv_case("flac_sf_s16_stereo.flac", "cv_flac_sf_s16_stereo_s32", 4, 0, 0, 0, 0, 0, 4, 2, 44100, 1500, 1500, 0)
+    cv_case("flac_sf_s16_stereo.flac", "cv_flac_sf_s16_stereo_u8", 1, 0, 0, 0, 0, 0, 1, 2, 44100, 1500, 1500, 0)
+    cv_case("flac_sf_s16_stereo.flac", "cv_flac_sf_s16_stereo_s24", 3, 0, 0, 0, 0, 0, 3, 2, 44100, 1500, 1500, 0)
+    cv_case("flac_sf_s16_stereo.flac", "cv_flac_sf_s16_stereo_ch1", 0, 1, 0, 0, 0, 0, 5, 1, 44100, 1500, 1500, 250)
+    cv_case("flac_sf_s16_stereo.flac", "cv_flac_sf_s16_stereo_r48", 0, 0, 48000, 0, 0, 200, 5, 2, 48000, 1632, 1633, 333)
+    cv_case("flac_sf_s16_stereo.flac", "cv_flac_sf_s16_stereo_r48ch1f", 5, 1, 48000, 0, 0, 0, 5, 1, 48000, 1632, 1633, 0)
+    cv_case("flac_my_6ch_s20.flac", "cv_flac_my_6ch_s20_ch2", 0, 2, 0, 0, 0, 0, 5, 2, 48000, 320, 320, 0)
+    cv_case("flac_my_6ch_s20.flac", "cv_flac_my_6ch_s20_ch2r22s", 2, 2, 22050, 0, 0, 111, 2, 2, 22050, 147, 147, 0)
+    cv_case("flac_sf_s24_mono.flac", "cv_flac_sf_s24_mono_r22", 0, 0, 22050, 0, 0, 77, 5, 1, 22050, 689, 690, 0)
+    cv_case("flac_sf_s24_mono.flac", "cv_flac_sf_s24_mono_ch2s", 2, 2, 0, 0, 0, 0, 2, 2, 48000, 1500, 1500, 0)
+    cv_case("mp3_s44.mp3", "cv_mp3_s44_s16", 2, 0, 0, 0, 0, 0, 2, 2, 44100, 5292, 5292, 400)
+    cv_case("mp3_s44.mp3", "cv_mp3_s44_s32", 4, 0, 0, 0, 0, 0, 4, 2, 44100, 5292, 5292, 0)
+    cv_case("mp3_s44.mp3", "cv_mp3_s44_ch1", 0, 1, 0, 0, 0, 0, 5, 1, 44100, 5292, 5292, 0)
+    cv_case("mp3_s44.mp3", "cv_mp3_s44_r48", 0, 0, 48000, 0, 0, 500, 5, 2, 48000, 5760, 5760, 0)
+    cv_case("mp3_s44.mp3", "cv_mp3_s44_r22", 0, 0, 22050, 0, 0, 0, 5, 2, 22050, 2647, 2646, 700)
+    cv_case("mp3_s44.mp3", "cv_mp3_s44_ch1r48f", 5, 1, 48000, 0, 0, 321, 5, 1, 48000, 5760, 5760, 0)
+    cv_case("mp3_s48.mp3", "cv_mp3_s48_r22", 0, 0, 22050, 0, 0, 400, 5, 2, 22050, 2205, 2205, 0)
+    cv_case("mp3_m22.mp3", "cv_mp3_m22_ch2", 0, 2, 0, 0, 0, 0, 5, 2, 22050, 6615, 6615, 0)
+    cv_case("mp3_m22.mp3", "cv_mp3_m22_ch2r48", 0, 2, 48000, 0, 0, 1000, 5, 2, 48000, 14400, 14400, 0)
+}
+// END CONV CASES
+
+// =================================================================================
+// Encoder
+// =================================================================================
+
+fn e_format(code: i64) -> core.Format {
+    if code == 0 { return core.Format.U8 }
+    if code == 1 { return core.Format.S16 }
+    if code == 2 { return core.Format.S24 }
+    if code == 3 { return core.Format.S32 }
+    return core.Format.F32
+}
+
+/// Encode `input` into an encoder `chunk` frames per call; the finished file.
+fn e_encode(enc: *encoder.Encoder, input: []u8, bpf: i64, chunk: i64) -> i64 {
+    let frames = input.len / bpf
+    var off: i64 = 0
+    loop off < frames {
+        var n = frames - off
+        if n > chunk { n = chunk }
+        let w = enc.write_pcm_frames(&input[off * bpf], n) catch |e| { return -1 }
+        if w != n { return -1 }
+        off += n
+    }
+    return off
+}
+
+/// One encoder fixture: format code, channels, rate, frames.
+fn e_case(name: str, fcode: i64, ch: i64, rate: i64, frames: i64) {
+    let fmt = e_format(fcode)
+    let input = load(fx(name, ".in"))
+    let expect = load(fx(name, ".wav"))
+    let bpf = core.bytes_per_frame(fmt, ch)
+    w_check(name, "input size", input.len == frames * bpf)
+    let cfg = encoder.Config { format: fmt, channels: ch, sample_rate: rate }
+    // Memory sink, a few frames at a time and all at once.
+    var chunks: [3]i64 = [7, 1000000, 1]
+    loop k in 0..3 {
+        var enc = cfg.init_memory(&testing.alloc) catch |e| {
+            w_check(name, "init_memory", false)
+            return
+        }
+        w_check(name, "encode", e_encode(&enc, input, bpf, chunks[k]) == frames)
+        w_check(name, "frames written", enc.frames_written() == frames)
+        w_check(name, "file bytes", w_eq(enc.bytes(), expect))
+        // The file reads back as the input.
+        if frames > 0 {
+            var w = wav.open_memory(&testing.alloc, enc.bytes()) catch |e| {
+                w_check(name, "reopen", false)
+                return
+            }
+            let ds: source.DataSource = &w
+            w_check(name, "reopen format", ds.format() == fmt && ds.channels() == ch && ds.sample_rate() == rate)
+            let len = ds.length() catch |e| {
+                w_check(name, "length", false)
+                return
+            }
+            w_check(name, "reopen length", len == frames)
+            let back = w_drain(ds, 64, 100000)
+            w_check(name, "round trip", w_eq(back, input))
+            w.free()
+        }
+        enc.free()
+    }
+}
+
+test "encoder: output is byte-identical to miniaudio's ma_encoder, whatever the write size" {
+    e_case("enc_u8_odd", 0, 1, 8000, 301)
+    e_case("enc_s16_stereo", 1, 2, 44100, 250)
+    e_case("enc_s24_odd", 2, 1, 48000, 101)
+    e_case("enc_s32_stereo", 3, 2, 96000, 77)
+    e_case("enc_f32_mono", 4, 1, 44100, 123)
+    e_case("enc_s16_one", 1, 1, 22050, 1)
+    e_case("enc_s16_empty", 1, 1, 22050, 0)
+}
+
+/// A seekable callback sink with a capacity, for the callback tests.
+type Sink = { data: *u8, cap: i64, len: i64, pos: i64, writes: i64, seeks: i64 }
+
+fn sink_write(user: *u8, data: *u8, n: i64) -> i64 {
+    let s = user as *Sink
+    s.writes += 1
+    var k = n
+    if s.pos + k > s.cap { k = s.cap - s.pos }
+    if k <= 0 { return 0 }
+    mem.copy_bytes(&s.data[s.pos], data, k)
+    s.pos += k
+    if s.pos > s.len { s.len = s.pos }
+    return k
+}
+
+fn sink_seek(user: *u8, off: i64, origin: i64) -> bool {
+    let s = user as *Sink
+    s.seeks += 1
+    var p: i64 = 0
+    if origin == 0 {
+        p = s.pos + off
+    } else if origin == 1 {
+        p = off
+    } else {
+        p = s.len + off
+    }
+    if p < 0 || p > s.len { return false }
+    s.pos = p
+    return true
+}
+
+test "encoder: a callback sink gets the same file and is sought to patch the header" {
+    let input = load(fx("enc_s16_stereo", ".in"))
+    let expect = load(fx("enc_s16_stereo", ".wav"))
+    var sink = Sink { data: mem.heap_alloc(4096), cap: 4096, len: 0, pos: 0, writes: 0, seeks: 0 }
+    let cfg = encoder.Config { format: core.Format.S16, channels: 2, sample_rate: 44100 }
+    var enc = encoder.init(&testing.alloc, sink_write, sink_seek, &sink as *u8, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer enc.free()
+    assert(sink.len == 44)
+    assert(e_encode(&enc, input, 4, 50) == 250)
+    assert(sink.seeks > 0 && sink.writes > 5)
+    assert(w_eq(sink.data[0..sink.len], expect))
+    // After each write the stream is a complete file: the header sizes are current.
+    assert(sink.data[4] == 0x0C && sink.data[5] == 0x04)
+}
+
+test "encoder: a sink that stops accepting data gives a short write" {
+    let input = load(fx("enc_s16_stereo", ".in"))
+    var sink = Sink { data: mem.heap_alloc(100), cap: 100, len: 0, pos: 0, writes: 0, seeks: 0 }
+    let cfg = encoder.Config { format: core.Format.S16, channels: 2, sample_rate: 44100 }
+    var enc = encoder.init(&testing.alloc, sink_write, sink_seek, &sink as *u8, cfg) catch |e| {
+        assert(false)
+        return
+    }
+    defer enc.free()
+    // 56 bytes of room after the header: 14 frames of 4 bytes.
+    let n = enc.write_pcm_frames(&input[0], 250) catch |e| {
+        assert(false)
+        return
+    }
+    assert(n == 14)
+}
+
+fn e_init_fails(cfg: encoder.Config, want: core.AudioErr) -> bool {
+    var enc = cfg.init_memory(&testing.alloc) catch |e| { return e == want }
+    enc.free()
+    return false
+}
+
+test "encoder: arguments are checked" {
+    assert(e_init_fails(encoder.Config { format: core.Format.S16, channels: 0, sample_rate: 44100 }, core.AudioErr.InvalidArgs))
+    assert(e_init_fails(encoder.Config { format: core.Format.S16, channels: 2, sample_rate: 0 }, core.AudioErr.InvalidArgs))
+    assert(e_init_fails(encoder.Config { format: core.Format.S16, channels: 70000, sample_rate: 44100 }, core.AudioErr.InvalidArgs))
+    var enc = (encoder.Config { format: core.Format.S16, channels: 1, sample_rate: 8000 }).init_memory(&testing.alloc) catch |e| {
+        assert(false)
+        return
+    }
+    defer enc.free()
+    var bad = false
+    let _ = enc.write_pcm_frames(null, 10) catch |e| {
+        bad = e == core.AudioErr.InvalidArgs
+        0 - 1
+    }
+    assert(bad)
+    // The header alone is a valid, empty WAV of 44 bytes.
+    assert(enc.bytes().len == 44)
+}
+
+test "encoder: write calls of odd total size leave the pad byte for the next write to replace" {
+    // One u8 frame at a time: after every call the file is complete and even-sized.
+    let cfg = encoder.Config { format: core.Format.U8, channels: 1, sample_rate: 8000 }
+    var enc = cfg.init_memory(&testing.alloc) catch |e| {
+        assert(false)
+        return
+    }
+    defer enc.free()
+    var one: [1]u8 = [10]
+    loop i in 0..5 {
+        one[0] = (10 + i) as u8
+        let n = enc.write_pcm_frames(&one[0], 1) catch |e| {
+            assert(false)
+            return
+        }
+        assert(n == 1)
+        let b = enc.bytes()
+        assert(b.len == 44 + i + 1 + ((i + 1) % 2))
+        // data size and RIFF size
+        assert(b[40] == (i + 1) as u8)
+        assert(b[4] == (36 + i + 1 + ((i + 1) % 2)) as u8)
+    }
+    var w = wav.open_memory(&testing.alloc, enc.bytes()) catch |e| {
+        assert(false)
+        return
+    }
+    defer w.free()
+    let got = w_drain(&w, 3, 100)
+    assert(got.len == 5 && got[0] == 10 && got[4] == 14)
+}

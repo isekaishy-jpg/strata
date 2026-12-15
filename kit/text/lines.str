@@ -1,0 +1,165 @@
+//! Sparse logical line starts for large UTF-8 documents.
+use std.mem
+use std.utf8
+
+/// Length of the hard line break at a UTF-8 byte offset, or zero for ordinary text.
+up fn hard_break_bytes(s: str, at: i64) -> i64 {
+    if at < 0 || at >= s.len { return 0 }
+    let c = s[at]
+    if c == 10 { return 1 }
+    if c == 13 { return if at + 1 < s.len && s[at + 1] == 10 { 2 as i64 } else { 1 as i64 } }
+    if c == 194 && at + 1 < s.len && s[at + 1] == 133 { return 2 }
+    if c == 226 && at + 2 < s.len && s[at + 1] == 128 && (s[at + 2] == 168 || s[at + 2] == 169) { return 3 }
+    return 0
+}
+
+let STRIDE: i64 = 4096
+up type Mark = { byte: i64 = 0, number: i64 = 0 }
+/// Line starts every 4 KiB or so of a document, in memory from the allocator it is made with.
+up type Index = { marks: ?*Mark = null, count: i64 = 0, capacity: i64 = 0, alloc: mem.Allocator }
+
+/// An empty index whose marks will come from `alloc`.
+up fn Index.new(alloc: mem.Allocator) -> Index {
+    return Index { alloc: alloc }
+}
+
+// `marks` of a `Index` whose `marks` is set: using one without is a bug.
+up fn Index.marks_of(owner: *Index) -> *Mark {
+    let p = owner.marks
+    if p == null {
+        panic("a Index used without its marks")
+    }
+    return p
+}
+
+/// Give the marks back. The index is empty afterwards, and may be loaded again.
+up fn Index.free(self: *Index) {
+    let marks = self.marks
+    if marks != null { mem.free_array[Mark](self.alloc, marks, self.capacity) }
+    self.marks = null
+    self.count = 0
+    self.capacity = 0
+}
+
+fn reserve(index: *Index, want: i64) -> bool {
+    if want <= index.capacity { return true }
+    let cap = want + 8
+    let marks = index.marks
+    index.marks = if marks != null { mem.realloc_array[Mark](index.alloc, marks, index.capacity, cap) } else { mem.alloc_array[Mark](index.alloc, cap) }
+    index.capacity = cap
+    return true
+}
+
+// Locate the last checkpoint strictly before a byte, keeping a preceding CR in the edit region.
+fn preceding(index: *Index, byte: i64) -> i64 {
+    var lo: i64 = 0
+    var hi = index.count
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if index.marks_of()[mid].byte < byte { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+
+up fn Index.before(self: *Index, byte: i64) -> Mark {
+    let n = preceding(self, byte)
+    if n == 0 { return Mark {} }
+    return self.marks_of()[n - 1]
+}
+
+// Validate once during load. ASCII text needs no scalar decoding.
+up fn Index.scan(self: *Index, text: str, multiline: bool, breaks: ?*i64) -> bool {
+    var at: i64 = 0
+    var number: i64 = 0
+    var last: i64 = 0
+    self.count = 0
+    let high: u64 = 0x8080808080808080
+    if multiline && text.len >= STRIDE && !reserve(self, text.len / STRIDE) { return false }
+    loop at < text.len {
+        // Each lane must be in 32..126. With the high bits clear neither addition
+        // carries into its neighbor. Fall back to scalar validation at any exception.
+        loop at + 8 <= text.len && (&text.ptr[at] as u64 & 7) == 0 {
+            let word = (&text.ptr[at] as *u64)[0]
+            if (word & high) != 0 || ((word + 0x6060606060606060) & high) != high ||
+                ((word + 0x0101010101010101) & high) != 0 { break }
+            at += 8
+        }
+        if at == text.len { break }
+        let b = text[at]
+        if b >= 32 && b < 127 { at += 1
+            continue }
+        if b >= 128 {
+            let (_, size) = utf8.decode_at(text, at) catch { return false }
+            at += size
+            if (b != 194 && b != 226) || hard_break_bytes(text, at - size) == 0 { continue }
+            if !multiline { return false }
+        } else {
+            if !multiline { return false }
+            if b == 9 { at += 1
+                continue }
+            let skip = hard_break_bytes(text, at)
+            if skip == 0 { return false }
+            at += skip
+        }
+        number += 1
+        if at - last >= STRIDE {
+            self.marks_of()[self.count] = Mark { byte: at, number: number }
+            self.count += 1
+            last = at
+        }
+    }
+    if breaks != null { breaks.* = number }
+    return true
+}
+
+up fn Index.load(self: *Index, text: str, multiline: bool) -> bool {
+    return self.scan(text, multiline, null)
+}
+
+// Recount only the blocks touching the edit. The first unaffected line start anchors the suffix.
+up fn Index.update(self: *Index, text: str, first: i64, old_end: i64, new_end: i64) {
+    if self.count == 0 && text.len < STRIDE { return }
+    let left = preceding(self, first)
+    let right = preceding(self, old_end + 1)
+    let shift = new_end - old_end
+    let head = if left > 0 { self.marks_of()[left - 1] } else { Mark {} }
+    let stop = if right < self.count { self.marks_of()[right].byte + shift } else { text.len }
+    let room = (stop - head.byte) / STRIDE
+    let tail = self.count - right
+    if !reserve(self, left + room + tail) {
+        // Losing the optional index only costs a scan on the next jump.
+        self.free()
+        return
+    }
+    var base = right
+    if left + room > right {
+        base = left + room
+        var i = tail
+        loop i > 0 { i -= 1
+            self.marks_of()[base + i] = self.marks_of()[right + i] }
+    }
+    self.count = left
+    var at = head.byte
+    var last = at
+    var number = head.number
+    loop at < stop {
+        let skip = hard_break_bytes(text, at)
+        if skip == 0 { at += 1
+            continue }
+        number += 1
+        at += skip
+        if at - last >= STRIDE && (tail == 0 || stop - at >= STRIDE / 2) {
+            self.marks_of()[self.count] = Mark { byte: at, number: number }
+            self.count += 1
+            last = at
+        }
+    }
+    if tail > 0 {
+        let delta = number - self.marks_of()[base].number
+        loop i in 0..tail {
+            let mark = self.marks_of()[base + i]
+            self.marks_of()[self.count + i] = Mark { byte: mark.byte + shift, number: mark.number + delta }
+        }
+        self.count += tail
+    }
+}

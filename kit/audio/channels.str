@@ -1,0 +1,1010 @@
+//! Channel maps and the channel converter (`ma_channel_map_*`, `ma_channel_converter`,
+//! and the spatializer's `ma_channel_map_apply_f32`).
+//!
+//! Ported from miniaudio 0.11.26 ("Channel Conversion" and "Channel Maps"). A channel
+//! map is a `[]u8` of `core.CHANNEL_*` values. As in miniaudio an empty map means "the
+//! default map for this channel count" (miniaudio's `NULL`), which is the Microsoft
+//! layout. Frames are addressed by raw pointer, as everywhere in `kit.audio`.
+//!
+//! Differences from miniaudio, all deliberate and all fixes of clear bugs in the C:
+//! - `u8` mono-out divided the summed samples by the output channel count (1) instead of
+//!   the input count, so it summed instead of averaging. Here it averages, like `s16`.
+//! - The `s24` shuffle in C has a brace slip that zeroes the middle byte of every sample
+//!   and writes one byte past each frame. Here a mapped sample is copied whole and an
+//!   unmapped one is zero.
+//! - The `u8` weights path starts from zero bytes, which is -128 as a sample, not
+//!   silence. Here it starts from `0x80`.
+//! - Custom weights come as a flat `*f32` of `channels_in * channels_out` values,
+//!   indexed `[in * channels_out + out]`, instead of `float**`.
+//! - `channel_map_apply_f32` works out each rectangular weight when it is needed
+//!   instead of caching a 32 x 32 table, so there is no limit on channel counts there.
+//!   The sums are the same, term for term.
+
+use std.mem
+use core
+use util
+
+/// `MA_CHANNEL_INDEX_NULL`: "no input channel" in a shuffle table.
+up let CHANNEL_INDEX_NULL: i64 = 255
+
+/// `ma_standard_channel_map`. The default is `Microsoft`; miniaudio's `webaudio` is `Flac`.
+up type StandardChannelMap: u8 = | Microsoft = 0 | Alsa = 1 | Rfc3551 = 2 | Flac = 3 | Vorbis = 4 | Sound4 = 5 | Sndio = 6
+
+/// `ma_channel_mix_mode`. The default is `Rectangular`.
+up type ChannelMixMode = | Rectangular | Simple | CustomWeights
+
+/// `ma_mono_expansion_mode`. The default is `Duplicate`.
+up type MonoExpansionMode = | Duplicate | Average | StereoOnly
+
+/// `ma_channel_conversion_path`.
+up type ChannelConversionPath = | Passthrough | MonoOut | MonoIn | Shuffle | Weights
+
+/// `MA_CHANNEL_CONVERTER_FIXED_POINT_SHIFT`.
+let FIXED_POINT_SHIFT: i64 = 12
+
+// ---------------------------------------------------------------------------------
+// Tables, generated from miniaudio.h.
+
+/// `[kind][count - 1][index]`: the first eight positions of each standard map for
+/// 1 to 8 channels, as `core.CHANNEL_*` values (0 where undefined). Kinds are in the
+/// order of `StandardChannelMap`. Counts above the row (8, or 6 for `Rfc3551` and
+/// `Sndio`) continue with the AUX channels.
+let MAP_TABLE: [448]core.Channel = [
+    1, 0, 0, 0, 0, 0, 0, 0,
+    2, 3, 0, 0, 0, 0, 0, 0,
+    2, 3, 4, 0, 0, 0, 0, 0,
+    2, 3, 4, 10, 0, 0, 0, 0,
+    2, 3, 4, 6, 7, 0, 0, 0,
+    2, 3, 4, 5, 11, 12, 0, 0,
+    2, 3, 4, 5, 10, 11, 12, 0,
+    2, 3, 4, 5, 6, 7, 11, 12,
+    1, 0, 0, 0, 0, 0, 0, 0,
+    2, 3, 0, 0, 0, 0, 0, 0,
+    2, 3, 4, 0, 0, 0, 0, 0,
+    2, 3, 6, 7, 0, 0, 0, 0,
+    2, 3, 6, 7, 4, 0, 0, 0,
+    2, 3, 6, 7, 4, 5, 0, 0,
+    2, 3, 6, 7, 4, 5, 10, 0,
+    2, 3, 6, 7, 4, 5, 11, 12,
+    1, 0, 0, 0, 0, 0, 0, 0,
+    2, 3, 0, 0, 0, 0, 0, 0,
+    2, 3, 4, 0, 0, 0, 0, 0,
+    2, 3, 4, 10, 0, 0, 0, 0,
+    2, 3, 4, 6, 7, 0, 0, 0,
+    2, 11, 4, 3, 12, 10, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0,
+    2, 3, 0, 0, 0, 0, 0, 0,
+    2, 3, 4, 0, 0, 0, 0, 0,
+    2, 3, 6, 7, 0, 0, 0, 0,
+    2, 3, 4, 6, 7, 0, 0, 0,
+    2, 3, 4, 5, 6, 7, 0, 0,
+    2, 3, 4, 5, 10, 11, 12, 0,
+    2, 3, 4, 5, 6, 7, 11, 12,
+    1, 0, 0, 0, 0, 0, 0, 0,
+    2, 3, 0, 0, 0, 0, 0, 0,
+    2, 4, 3, 0, 0, 0, 0, 0,
+    2, 3, 6, 7, 0, 0, 0, 0,
+    2, 4, 3, 6, 7, 0, 0, 0,
+    2, 4, 3, 6, 7, 5, 0, 0,
+    2, 4, 3, 11, 12, 10, 5, 0,
+    2, 4, 3, 11, 12, 6, 7, 5,
+    1, 0, 0, 0, 0, 0, 0, 0,
+    2, 3, 0, 0, 0, 0, 0, 0,
+    2, 3, 4, 0, 0, 0, 0, 0,
+    2, 3, 6, 7, 0, 0, 0, 0,
+    2, 3, 4, 6, 7, 0, 0, 0,
+    2, 4, 3, 6, 7, 5, 0, 0,
+    2, 4, 3, 11, 12, 10, 5, 0,
+    2, 4, 3, 11, 12, 6, 7, 5,
+    1, 0, 0, 0, 0, 0, 0, 0,
+    2, 3, 0, 0, 0, 0, 0, 0,
+    2, 3, 4, 0, 0, 0, 0, 0,
+    2, 3, 6, 7, 0, 0, 0, 0,
+    2, 3, 6, 7, 4, 0, 0, 0,
+    2, 3, 6, 7, 4, 5, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// `g_maChannelPlaneRatios`: for each channel position, how its volume is spread over
+/// the left, right, front, back, bottom and top planes.
+let PLANE_RATIOS: [312]f32 = [
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // NONE
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // MONO
+    0.5, 0.0, 0.5, 0.0, 0.0, 0.0,  // FRONT_LEFT
+    0.0, 0.5, 0.5, 0.0, 0.0, 0.0,  // FRONT_RIGHT
+    0.0, 0.0, 1.0, 0.0, 0.0, 0.0,  // FRONT_CENTER
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // LFE
+    0.5, 0.0, 0.0, 0.5, 0.0, 0.0,  // BACK_LEFT
+    0.0, 0.5, 0.0, 0.5, 0.0, 0.0,  // BACK_RIGHT
+    0.25, 0.0, 0.75, 0.0, 0.0, 0.0,  // FRONT_LEFT_CENTER
+    0.0, 0.25, 0.75, 0.0, 0.0, 0.0,  // FRONT_RIGHT_CENTER
+    0.0, 0.0, 0.0, 1.0, 0.0, 0.0,  // BACK_CENTER
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // SIDE_LEFT
+    0.0, 1.0, 0.0, 0.0, 0.0, 0.0,  // SIDE_RIGHT
+    0.0, 0.0, 0.0, 0.0, 0.0, 1.0,  // TOP_CENTER
+    0.33, 0.0, 0.33, 0.0, 0.0, 0.34,  // TOP_FRONT_LEFT
+    0.0, 0.0, 0.5, 0.0, 0.0, 0.5,  // TOP_FRONT_CENTER
+    0.0, 0.33, 0.33, 0.0, 0.0, 0.34,  // TOP_FRONT_RIGHT
+    0.33, 0.0, 0.0, 0.33, 0.0, 0.34,  // TOP_BACK_LEFT
+    0.0, 0.0, 0.0, 0.5, 0.0, 0.5,  // TOP_BACK_CENTER
+    0.0, 0.33, 0.0, 0.33, 0.0, 0.34,  // TOP_BACK_RIGHT
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_0
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_1
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_2
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_3
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_4
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_5
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_6
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_7
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_8
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_9
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_10
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_11
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_12
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_13
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_14
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_15
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_16
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_17
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_18
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_19
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_20
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_21
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_22
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_23
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_24
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_25
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_26
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_27
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_28
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_29
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_30
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // AUX_31
+]
+
+/// `ma_channel_position_to_string`.
+up fn channel_position_to_string(channel: core.Channel) -> str {
+    return match channel {
+        0 => "CHANNEL_NONE",
+        1 => "CHANNEL_MONO",
+        2 => "CHANNEL_FRONT_LEFT",
+        3 => "CHANNEL_FRONT_RIGHT",
+        4 => "CHANNEL_FRONT_CENTER",
+        5 => "CHANNEL_LFE",
+        6 => "CHANNEL_BACK_LEFT",
+        7 => "CHANNEL_BACK_RIGHT",
+        8 => "CHANNEL_FRONT_LEFT_CENTER",
+        9 => "CHANNEL_FRONT_RIGHT_CENTER",
+        10 => "CHANNEL_BACK_CENTER",
+        11 => "CHANNEL_SIDE_LEFT",
+        12 => "CHANNEL_SIDE_RIGHT",
+        13 => "CHANNEL_TOP_CENTER",
+        14 => "CHANNEL_TOP_FRONT_LEFT",
+        15 => "CHANNEL_TOP_FRONT_CENTER",
+        16 => "CHANNEL_TOP_FRONT_RIGHT",
+        17 => "CHANNEL_TOP_BACK_LEFT",
+        18 => "CHANNEL_TOP_BACK_CENTER",
+        19 => "CHANNEL_TOP_BACK_RIGHT",
+        20 => "CHANNEL_AUX_0",
+        21 => "CHANNEL_AUX_1",
+        22 => "CHANNEL_AUX_2",
+        23 => "CHANNEL_AUX_3",
+        24 => "CHANNEL_AUX_4",
+        25 => "CHANNEL_AUX_5",
+        26 => "CHANNEL_AUX_6",
+        27 => "CHANNEL_AUX_7",
+        28 => "CHANNEL_AUX_8",
+        29 => "CHANNEL_AUX_9",
+        30 => "CHANNEL_AUX_10",
+        31 => "CHANNEL_AUX_11",
+        32 => "CHANNEL_AUX_12",
+        33 => "CHANNEL_AUX_13",
+        34 => "CHANNEL_AUX_14",
+        35 => "CHANNEL_AUX_15",
+        36 => "CHANNEL_AUX_16",
+        37 => "CHANNEL_AUX_17",
+        38 => "CHANNEL_AUX_18",
+        39 => "CHANNEL_AUX_19",
+        40 => "CHANNEL_AUX_20",
+        41 => "CHANNEL_AUX_21",
+        42 => "CHANNEL_AUX_22",
+        43 => "CHANNEL_AUX_23",
+        44 => "CHANNEL_AUX_24",
+        45 => "CHANNEL_AUX_25",
+        46 => "CHANNEL_AUX_26",
+        47 => "CHANNEL_AUX_27",
+        48 => "CHANNEL_AUX_28",
+        49 => "CHANNEL_AUX_29",
+        50 => "CHANNEL_AUX_30",
+        51 => "CHANNEL_AUX_31",
+        _ => "UNKNOWN",
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Channel maps.
+
+fn std_channel(kind: i64, count: i64, idx: i64) -> core.Channel {
+    if count <= 0 || idx < 0 || idx >= count { return core.CHANNEL_NONE }
+    // Rfc3551 (2) and Sndio (6) define maps for up to 6 channels, the others for 8.
+    var base: i64 = 8
+    if kind == 2 || kind == 6 { base = 6 }
+    var row = count
+    if row > base { row = base }
+    if idx < row { return MAP_TABLE[(kind * 8 + (row - 1)) * 8 + idx] }
+    if count > base {
+        // We have 32 AUX channels.
+        if idx < 32 { return (core.CHANNEL_AUX_0 as i64 + (idx - base)) as core.Channel }
+    }
+    return core.CHANNEL_NONE
+}
+
+/// The position of channel `index` in a standard map of `count` channels
+/// (`ma_channel_map_init_standard_channel`).
+up fn standard_channel(kind: StandardChannelMap, count: i64, index: i64) -> core.Channel {
+    return std_channel(kind as i64, count, index)
+}
+
+fn mp(m: []core.Channel) -> ?*core.Channel {
+    if m.len == 0 { return null }
+    return m.ptr
+}
+
+/// `ma_channel_map_get_channel` over a raw pointer; null is the default map.
+fn ch_get(map: ?*core.Channel, count: i64, idx: i64) -> core.Channel {
+    if map == null { return std_channel(0, count, idx) }
+    if idx < 0 || idx >= count { return core.CHANNEL_NONE }
+    return map[idx]
+}
+
+fn ch_is_equal(a: ?*core.Channel, b: ?*core.Channel, channels: i64) -> bool {
+    if a == b { return true }
+    loop i in 0..channels {
+        if ch_get(a, channels, i) != ch_get(b, channels, i) { return false }
+    }
+    return true
+}
+
+fn ch_find(channels: i64, map: ?*core.Channel, pos: core.Channel) -> ?i64 {
+    loop i in 0..channels {
+        if ch_get(map, channels, i) == pos { return i }
+    }
+    return null
+}
+
+/// The channel at `index`; an empty map is the default map (`ma_channel_map_get_channel`).
+up fn channel_map_get_channel(map: []core.Channel, channel_count: i64, index: i64) -> core.Channel {
+    return ch_get(mp(map), channel_count, index)
+}
+
+/// Set the first `channels` entries to `CHANNEL_NONE` (`ma_channel_map_init_blank`).
+up fn channel_map_init_blank(map: []core.Channel, channels: i64) {
+    loop i in 0..channels {
+        if i >= map.len { break }
+        map[i] = core.CHANNEL_NONE
+    }
+}
+
+/// Fill `map` (at most `map.len` entries) with the standard layout for `channels`
+/// (`ma_channel_map_init_standard`).
+up fn channel_map_init_standard(kind: StandardChannelMap, map: []core.Channel, channels: i64) {
+    if map.len == 0 || channels <= 0 { return }
+    let k = kind as i64
+    loop i in 0..channels {
+        if i >= map.len { break }
+        map[i] = std_channel(k, channels, i)
+    }
+}
+
+/// `ma_channel_map_copy`.
+up fn channel_map_copy(out: []core.Channel, inp: []core.Channel, channels: i64) {
+    if out.len == 0 || inp.len == 0 { return }
+    loop i in 0..channels {
+        if i >= out.len || i >= inp.len { break }
+        out[i] = inp[i]
+    }
+}
+
+/// Copy `inp`, or write the default map when `inp` is empty
+/// (`ma_channel_map_copy_or_default`).
+up fn channel_map_copy_or_default(out: []core.Channel, inp: []core.Channel, channels: i64) {
+    if out.len == 0 || channels <= 0 { return }
+    if inp.len != 0 {
+        channel_map_copy(out, inp, channels)
+    } else {
+        channel_map_init_standard(StandardChannelMap.Microsoft, out, channels)
+    }
+}
+
+fn ch_is_valid(map: ?*core.Channel, channels: i64) -> bool {
+    if channels <= 0 { return false }
+    // It does not make sense to have a mono channel when there is more than one channel.
+    if channels > 1 {
+        loop i in 0..channels {
+            if ch_get(map, channels, i) == core.CHANNEL_MONO { return false }
+        }
+    }
+    return true
+}
+
+/// `ma_channel_map_is_valid`: at least one channel, and no mono among several.
+up fn channel_map_is_valid(map: []core.Channel, channels: i64) -> bool {
+    return ch_is_valid(mp(map), channels)
+}
+
+/// `ma_channel_map_is_equal`.
+up fn channel_map_is_equal(a: []core.Channel, b: []core.Channel, channels: i64) -> bool {
+    return ch_is_equal(mp(a), mp(b), channels)
+}
+
+/// Every position is `CHANNEL_NONE`. An empty map is the default map, so not blank
+/// (`ma_channel_map_is_blank`).
+up fn channel_map_is_blank(map: []core.Channel, channels: i64) -> bool {
+    if map.len == 0 { return false }
+    loop i in 0..channels {
+        if map[i] != core.CHANNEL_NONE { return false }
+    }
+    return true
+}
+
+/// `ma_channel_map_contains_channel_position`.
+up fn channel_map_contains_channel_position(channels: i64, map: []core.Channel, position: core.Channel) -> bool {
+    return ch_find(channels, mp(map), position) != null
+}
+
+/// The index of `position`, or null when the map has none (`ma_channel_map_find_channel_position`).
+up fn channel_map_find_channel_position(channels: i64, map: []core.Channel, position: core.Channel) -> ?i64 {
+    return ch_find(channels, mp(map), position)
+}
+
+/// Write the names of the channels, separated by spaces and ending in a zero byte, into
+/// `buf`, as much as fits. Returns the length the full string needs, not counting the
+/// zero (`ma_channel_map_to_string`). Pass an empty `buf` to just measure.
+up fn channel_map_to_string(map: []core.Channel, channels: i64, buf: []u8) -> i64 {
+    var len: i64 = 0
+    let cap = buf.len
+    loop c in 0..channels {
+        let s = channel_position_to_string(ch_get(mp(map), channels, c))
+        let sl = s.len
+        if cap > len + sl {
+            loop j in 0..sl { buf[len + j] = s[j] }
+        }
+        len += sl
+        // A space if it is not the last item.
+        if c + 1 < channels {
+            if cap > len + 1 { buf[len] = 32 }
+            len += 1
+        }
+    }
+    if cap > 0 {
+        if cap > len {
+            buf[len] = 0
+        } else {
+            buf[cap - 1] = 0
+        }
+    }
+    return len
+}
+
+// ---------------------------------------------------------------------------------
+// Weights.
+
+fn plane(pos: core.Channel, k: i64) -> f32 {
+    let p = pos as i64
+    if p >= 52 { return 0.0 }
+    return PLANE_RATIOS[p * 6 + k]
+}
+
+/// `ma_calculate_channel_position_rectangular_weight`: how much of channel position `a`
+/// reaches `b`, the sum over planes of what `a` gives times what `b` takes.
+up fn calculate_channel_position_rectangular_weight(a: core.Channel, b: core.Channel) -> f32 {
+    return plane(a, 0) * plane(b, 0) + plane(a, 1) * plane(b, 1) + plane(a, 2) * plane(b, 2) + plane(a, 3) * plane(b, 3) + plane(a, 4) * plane(b, 4) + plane(a, 5) * plane(b, 5)
+}
+
+/// `ma_is_spatial_channel_position`: anything that sits on a plane (not none, mono,
+/// LFE or AUX).
+up fn is_spatial_channel_position(pos: core.Channel) -> bool {
+    if pos == core.CHANNEL_NONE || pos == core.CHANNEL_MONO || pos == core.CHANNEL_LFE { return false }
+    if pos >= core.CHANNEL_AUX_0 { return false }
+    loop k in 0..6 {
+        if plane(pos, k) != 0.0 { return true }
+    }
+    return false
+}
+
+fn spatial_count(map: *core.Channel, channels: i64) -> i64 {
+    var n: i64 = 0
+    loop i in 0..channels {
+        if is_spatial_channel_position(ch_get(map, channels, i)) { n += 1 }
+    }
+    return n
+}
+
+fn float_to_fixed(x: f32) -> i64 {
+    return (x * 4096.0) as i64
+}
+
+fn path_is_passthrough(mi: ?*core.Channel, ci: i64, mo: ?*core.Channel, co: i64) -> bool {
+    if co != ci { return false }
+    return ch_is_equal(mo, mi, co)
+}
+
+fn conversion_path(mi: ?*core.Channel, ci: i64, mo: ?*core.Channel, co: i64, mode: ChannelMixMode) -> ChannelConversionPath {
+    if path_is_passthrough(mi, ci, mo, co) { return ChannelConversionPath.Passthrough }
+    if co == 1 {
+        if mo == null { return ChannelConversionPath.MonoOut }
+        if mo[0] == core.CHANNEL_MONO { return ChannelConversionPath.MonoOut }
+    }
+    if ci == 1 {
+        if mi == null { return ChannelConversionPath.MonoIn }
+        if mi[0] == core.CHANNEL_MONO { return ChannelConversionPath.MonoIn }
+    }
+    if mode == ChannelMixMode.CustomWeights { return ChannelConversionPath.Weights }
+    // A simple shuffle will do if both maps have the same count and every input position
+    // is in the output.
+    if ci == co {
+        var all = true
+        loop i in 0..ci {
+            if ch_find(co, mo, ch_get(mi, ci, i)) == null {
+                all = false
+                break
+            }
+        }
+        if all { return ChannelConversionPath.Shuffle }
+    }
+    return ChannelConversionPath.Weights
+}
+
+/// The path a conversion between these maps would take (`ma_channel_map_get_conversion_path`).
+up fn channel_map_get_conversion_path(map_in: []core.Channel, channels_in: i64, map_out: []core.Channel, channels_out: i64, mode: ChannelMixMode) -> ChannelConversionPath {
+    return conversion_path(mp(map_in), channels_in, mp(map_out), channels_out, mode)
+}
+
+/// Out channel `o` takes input channel `table[o]` (`CHANNEL_INDEX_NULL` for none).
+fn build_shuffle_table(mi: ?*core.Channel, cin: i64, mo: ?*core.Channel, cout: i64, table: *u8) {
+    loop o in 0..cout {
+        table[o] = CHANNEL_INDEX_NULL as u8
+        let chout = ch_get(mo, cout, o)
+        loop i in 0..cin {
+            let chin = ch_get(mi, cin, i)
+            if chout == chin {
+                table[o] = i as u8
+                break
+            }
+            // Relaxed matching: front and side left/right stand in for each other, but an
+            // exact match later in the map still wins.
+            if chout == core.CHANNEL_FRONT_LEFT || chout == core.CHANNEL_SIDE_LEFT {
+                if chin == core.CHANNEL_FRONT_LEFT || chin == core.CHANNEL_SIDE_LEFT { table[o] = i as u8 }
+            }
+            if chout == core.CHANNEL_FRONT_RIGHT || chout == core.CHANNEL_SIDE_RIGHT {
+                if chin == core.CHANNEL_FRONT_RIGHT || chin == core.CHANNEL_SIDE_RIGHT { table[o] = i as u8 }
+            }
+        }
+    }
+}
+
+fn apply_shuffle_table(out: *u8, cout: i64, inp: *u8, cin: i64, frames: i64, table: *u8, format: core.Format) {
+    let bps = core.bytes_per_sample(format)
+    loop f in 0..frames {
+        loop o in 0..cout {
+            let i = table[o] as i64
+            let d = (f * cout + o) * bps
+            if i < cin {
+                let s = (f * cin + i) * bps
+                loop b in 0..bps { out[d + b] = inp[s + b] }
+            } else {
+                loop b in 0..bps { out[d + b] = 0 }
+            }
+        }
+    }
+}
+
+// --- packed 24-bit samples ---
+
+fn get_s24(p: *u8, i: i64) -> i64 {
+    let v = (p[i * 3] as i64) | ((p[i * 3 + 1] as i64) << 8) | ((p[i * 3 + 2] as i64) << 16)
+    if v >= 0x800000 { return v - 0x1000000 }
+    return v
+}
+
+fn put_s24(p: *u8, i: i64, v: i64) {
+    p[i * 3] = (v & 0xFF) as u8
+    p[i * 3 + 1] = ((v >> 8) & 0xFF) as u8
+    p[i * 3 + 2] = ((v >> 16) & 0xFF) as u8
+}
+
+fn clamp_i(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+// ---------------------------------------------------------------------------------
+// The converter.
+
+// An empty channel map, which stands for the default map of its count.
+up let NO_MAP: []core.Channel = (alignof(core.Channel) as *core.Channel)[0..0]
+
+/// `ma_channel_converter_config`. An empty map means the default map for its count.
+/// `weights` is only read in `CustomWeights` mode: `channels_in * channels_out` floats,
+/// `weights[in * channels_out + out]` being how much of input `in` goes to output `out`.
+up type ChannelConverterConfig = {
+    format: core.Format,
+    channels_in: i64,
+    channels_out: i64,
+    map_in: []core.Channel = NO_MAP,
+    map_out: []core.Channel = NO_MAP,
+    mixing_mode: ChannelMixMode = ChannelMixMode.Rectangular,
+    /// When an output LFE channel is present but no input LFE, set the output LFE to
+    /// the average of all spatial channels.
+    calculate_lfe_from_spatial_channels: bool = false,
+    weights: ?*f32 = null,
+}
+
+up fn ChannelConverterConfig.init(format: core.Format, channels_in: i64, map_in: []core.Channel, channels_out: i64, map_out: []core.Channel, mixing_mode: ChannelMixMode) -> ChannelConverterConfig {
+    return ChannelConverterConfig {
+        format: format,
+        channels_in: channels_in,
+        channels_out: channels_out,
+        map_in: map_in,
+        map_out: map_out,
+        mixing_mode: mixing_mode,
+    }
+}
+
+/// `ma_channel_converter`. Call `free` when done.
+up type ChannelConverter = {
+    format: core.Format,
+    channels_in: i64,
+    channels_out: i64,
+    mixing_mode: ChannelMixMode,
+    path: ChannelConversionPath,
+    /// Always materialised (the default map when the config had none).
+    /// These point into `mem`, which init allocates, and are read only while it is held.
+    map_in: *core.Channel,
+    map_out: *core.Channel,
+    /// Indexed by output channel; only for the `Shuffle` path.
+    shuffle: *u8,
+    /// `[in * channels_out + out]`; only for the `Weights` path. `weights_f` is used for
+    /// `F32`, `weights_i` (12-bit fixed point) for every other format. Same memory.
+    weights_f: *f32,
+    weights_i: *i32,
+    /// Null once uninitialised; `mem_size` bytes from `alloc`.
+    mem: ?*u8,
+    mem_size: i64,
+    alloc: mem.Allocator,
+}
+
+fn ChannelConverter.set_weight(self: *ChannelConverter, i: i64, o: i64, w: f32) {
+    let idx = i * self.channels_out + o
+    if self.format == core.Format.F32 {
+        self.weights_f[idx] = w
+    } else {
+        self.weights_i[idx] = float_to_fixed(w) as i32
+    }
+}
+
+/// Set the weight unless the pair already has a contribution.
+fn ChannelConverter.set_weight_if_zero(self: *ChannelConverter, i: i64, o: i64, w: f32) {
+    let idx = i * self.channels_out + o
+    if self.format == core.Format.F32 {
+        if self.weights_f[idx] == 0.0 { self.weights_f[idx] = w }
+    } else {
+        if self.weights_i[idx] == 0 { self.weights_i[idx] = float_to_fixed(w) as i32 }
+    }
+}
+
+up fn ChannelConverter.free(self: *ChannelConverter) {
+    util.aligned_free(self.alloc, self.mem, self.mem_size, util.SIMD_ALIGNMENT)
+    self.mem = null
+}
+
+/// A converter for `cfg`, its maps and weights in one block from `alloc`.
+up fn ChannelConverter.init(alloc: mem.Allocator, cfg: *ChannelConverterConfig) -> ChannelConverter ! core.AudioErr {
+    let cin = cfg.channels_in
+    let cout = cfg.channels_out
+    if cin <= 0 || cout <= 0 { return err(core.AudioErr.InvalidArgs) }
+    if cfg.map_in.len != 0 && cfg.map_in.len < cin { return err(core.AudioErr.InvalidArgs) }
+    if cfg.map_out.len != 0 && cfg.map_out.len < cout { return err(core.AudioErr.InvalidArgs) }
+    if !ch_is_valid(mp(cfg.map_in), cin) { return err(core.AudioErr.InvalidArgs) }
+    if !ch_is_valid(mp(cfg.map_out), cout) { return err(core.AudioErr.InvalidArgs) }
+
+    // Layout: map_in, map_out, shuffle, then the weights, 8-aligned.
+    let off_out = cin
+    let off_shuffle = off_out + cout
+    let off_weights = util.align_up(off_shuffle + cout, 8)
+    let total = off_weights + cin * cout * 4
+    let block = util.aligned_alloc(alloc, total, util.SIMD_ALIGNMENT)
+
+    var c = ChannelConverter {
+        format: cfg.format,
+        channels_in: cin,
+        channels_out: cout,
+        mixing_mode: cfg.mixing_mode,
+        path: ChannelConversionPath.Passthrough,
+        map_in: block as *core.Channel,
+        map_out: util.offset_frames(block, off_out, core.Format.U8, 1) as *core.Channel,
+        shuffle: util.offset_frames(block, off_shuffle, core.Format.U8, 1),
+        weights_f: util.offset_frames(block, off_weights, core.Format.U8, 1) as *f32,
+        weights_i: util.offset_frames(block, off_weights, core.Format.U8, 1) as *i32,
+        mem: block,
+        mem_size: total,
+        alloc: alloc,
+    }
+    loop i in 0..cin { c.map_in[i] = ch_get(mp(cfg.map_in), cin, i) }
+    loop i in 0..cout { c.map_out[i] = ch_get(mp(cfg.map_out), cout, i) }
+
+    c.path = conversion_path(c.map_in, cin, c.map_out, cout, cfg.mixing_mode)
+
+    if c.path == ChannelConversionPath.Shuffle {
+        build_shuffle_table(c.map_in, cin, c.map_out, cout, c.shuffle)
+    }
+
+    if c.path == ChannelConversionPath.Weights {
+        // Weights start at zero (the allocation is zeroed). In every mode, channels that
+        // are present in both maps get a 1:1 mapping.
+        loop i in 0..cin {
+            let pin = c.map_in[i]
+            loop o in 0..cout {
+                if pin == c.map_out[o] { c.set_weight(i, o, 1.0) }
+            }
+        }
+
+        if cfg.mixing_mode == ChannelMixMode.CustomWeights {
+            let weights = cfg.weights
+            if weights == null {
+                c.free()
+                return err(core.AudioErr.InvalidArgs)
+            }
+            loop i in 0..cin {
+                loop o in 0..cout { c.set_weight(i, o, weights[i * cout + o]) }
+            }
+        } else if cfg.mixing_mode == ChannelMixMode.Rectangular {
+            // Unmapped input channels.
+            loop i in 0..cin {
+                let pin = c.map_in[i]
+                if is_spatial_channel_position(pin) {
+                    if ch_find(cout, c.map_out, pin) == null {
+                        loop o in 0..cout {
+                            let pout = c.map_out[o]
+                            if is_spatial_channel_position(pout) {
+                                c.set_weight_if_zero(i, o, calculate_channel_position_rectangular_weight(pin, pout))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Unmapped output channels.
+            loop o in 0..cout {
+                let pout = c.map_out[o]
+                if is_spatial_channel_position(pout) {
+                    if ch_find(cin, c.map_in, pout) == null {
+                        loop i in 0..cin {
+                            let pin = c.map_in[i]
+                            if is_spatial_channel_position(pin) {
+                                c.set_weight_if_zero(i, o, calculate_channel_position_rectangular_weight(pin, pout))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // An output LFE with no input LFE: the average of the spatial channels.
+            if cfg.calculate_lfe_from_spatial_channels {
+                if ch_find(cin, c.map_in, core.CHANNEL_LFE) == null {
+                    let spatial = spatial_count(c.map_in, cin)
+                    let lfe = ch_find(cout, c.map_out, core.CHANNEL_LFE)
+                    if spatial > 0 && lfe != null {
+                        let w: f32 = (1.0 as f32) / (spatial as f32)
+                        loop i in 0..cin {
+                            if is_spatial_channel_position(c.map_in[i]) { c.set_weight_if_zero(i, lfe, w) }
+                        }
+                    }
+                }
+            }
+        }
+        // `Simple`: only the 1:1 mappings above.
+    }
+
+    return ok(c)
+}
+
+fn ChannelConverter.process_mono_in(self: *ChannelConverter, out: *u8, inp: *u8, frames: i64) {
+    let bps = core.bytes_per_sample(self.format)
+    let co = self.channels_out
+    loop f in 0..frames {
+        loop o in 0..co {
+            let d = (f * co + o) * bps
+            let s = f * bps
+            loop b in 0..bps { out[d + b] = inp[s + b] }
+        }
+    }
+}
+
+fn ChannelConverter.process_mono_out(self: *ChannelConverter, out: *u8, inp: *u8, frames: i64) {
+    let ci = self.channels_in
+    match self.format {
+        core.Format.U8 => {
+            loop f in 0..frames {
+                var t: i64 = 0
+                loop c in 0..ci { t += (inp[f * ci + c] as i64) - 128 }
+                out[f] = (clamp_i(t / ci, -128, 127) + 128) as u8
+            }
+        },
+        core.Format.S16 => {
+            let s = inp as *i16
+            let d = out as *i16
+            loop f in 0..frames {
+                var t: i64 = 0
+                loop c in 0..ci { t += s[f * ci + c] as i64 }
+                d[f] = (t / ci) as i16
+            }
+        },
+        core.Format.S24 => {
+            loop f in 0..frames {
+                var t: i64 = 0
+                loop c in 0..ci { t += get_s24(inp, f * ci + c) }
+                put_s24(out, f, t / ci)
+            }
+        },
+        core.Format.S32 => {
+            let s = inp as *i32
+            let d = out as *i32
+            loop f in 0..frames {
+                var t: i64 = 0
+                loop c in 0..ci { t += s[f * ci + c] as i64 }
+                d[f] = (t / ci) as i32
+            }
+        },
+        core.Format.F32 => {
+            let s = inp as *f32
+            let d = out as *f32
+            let n = ci as f32
+            loop f in 0..frames {
+                var t: f32 = 0.0
+                loop c in 0..ci { t = t + s[f * ci + c] }
+                d[f] = t / n
+            }
+        },
+    }
+}
+
+fn ChannelConverter.process_weights(self: *ChannelConverter, out: *u8, inp: *u8, frames: i64) {
+    let ci = self.channels_in
+    let co = self.channels_out
+    // Clear. Unsigned 8-bit silence is 0x80.
+    util.silence_frames(out, frames, self.format, co)
+    match self.format {
+        core.Format.U8 => {
+            loop f in 0..frames {
+                loop i in 0..ci {
+                    loop o in 0..co {
+                        let uo = (out[f * co + o] as i64) - 128
+                        let ui = (inp[f * ci + i] as i64) - 128
+                        let s = clamp_i(uo + ((ui * (self.weights_i[i * co + o] as i64)) >> FIXED_POINT_SHIFT), -128, 127)
+                        out[f * co + o] = (s + 128) as u8
+                    }
+                }
+            }
+        },
+        core.Format.S16 => {
+            let s = inp as *i16
+            let d = out as *i16
+            loop f in 0..frames {
+                loop i in 0..ci {
+                    loop o in 0..co {
+                        var v = d[f * co + o] as i64
+                        v += ((s[f * ci + i] as i64) * (self.weights_i[i * co + o] as i64)) >> FIXED_POINT_SHIFT
+                        d[f * co + o] = clamp_i(v, -32768, 32767) as i16
+                    }
+                }
+            }
+        },
+        core.Format.S24 => {
+            loop f in 0..frames {
+                loop i in 0..ci {
+                    loop o in 0..co {
+                        let so = get_s24(out, f * co + o)
+                        let si = get_s24(inp, f * ci + i)
+                        let v = clamp_i(so + ((si * (self.weights_i[i * co + o] as i64)) >> FIXED_POINT_SHIFT), -8388608, 8388607)
+                        put_s24(out, f * co + o, v)
+                    }
+                }
+            }
+        },
+        core.Format.S32 => {
+            let s = inp as *i32
+            let d = out as *i32
+            loop f in 0..frames {
+                loop i in 0..ci {
+                    loop o in 0..co {
+                        var v = d[f * co + o] as i64
+                        v += ((s[f * ci + i] as i64) * (self.weights_i[i * co + o] as i64)) >> FIXED_POINT_SHIFT
+                        d[f * co + o] = clamp_i(v, -2147483648, 2147483647) as i32
+                    }
+                }
+            }
+        },
+        core.Format.F32 => {
+            let s = inp as *f32
+            let d = out as *f32
+            loop f in 0..frames {
+                loop i in 0..ci {
+                    loop o in 0..co {
+                        d[f * co + o] = d[f * co + o] + s[f * ci + i] * self.weights_f[i * co + o]
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Convert `frames` frames from `inp` to `out` (`ma_channel_converter_process_pcm_frames`).
+/// Both are in the converter's format, `channels_in` and `channels_out` wide. A null
+/// `inp` produces zero bytes.
+up fn ChannelConverter.process_pcm_frames(self: *ChannelConverter, out: ?*u8, inp: ?*u8, frames: i64) -> void ! core.AudioErr {
+    if out == null { return err(core.AudioErr.InvalidArgs) }
+    if frames <= 0 { return ok() }
+    if inp == null {
+        let n = frames * core.bytes_per_frame(self.format, self.channels_out)
+        loop i in 0..n { out[i] = 0 }
+        return ok()
+    }
+    match self.path {
+        ChannelConversionPath.Passthrough => {
+            let n = frames * core.bytes_per_frame(self.format, self.channels_out)
+            loop i in 0..n { out[i] = inp[i] }
+        },
+        ChannelConversionPath.MonoOut => self.process_mono_out(out, inp, frames),
+        ChannelConversionPath.MonoIn => self.process_mono_in(out, inp, frames),
+        ChannelConversionPath.Shuffle => apply_shuffle_table(out, self.channels_out, inp, self.channels_in, frames, self.shuffle, self.format),
+        ChannelConversionPath.Weights => self.process_weights(out, inp, frames),
+    }
+    return ok()
+}
+
+/// Copy the input channel map into `out` (`ma_channel_converter_get_input_channel_map`).
+up fn ChannelConverter.get_input_channel_map(self: *ChannelConverter, out: []core.Channel) {
+    loop i in 0..self.channels_in {
+        if i >= out.len { break }
+        out[i] = self.map_in[i]
+    }
+}
+
+up fn ChannelConverter.get_output_channel_map(self: *ChannelConverter, out: []core.Channel) {
+    loop i in 0..self.channels_out {
+        if i >= out.len { break }
+        out[i] = self.map_out[i]
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// `ma_channel_map_apply_f32`: the f32-only converter the spatializer and engine use,
+// working straight from two maps with no state.
+
+fn apply_mono_out_f32(out: *f32, inp: *f32, map_in: ?*core.Channel, cin: i64, frames: i64) {
+    // The output is the average of all channels, ignoring NONE.
+    var count: i64 = 0
+    loop i in 0..cin {
+        if ch_get(map_in, cin, i) != core.CHANNEL_NONE { count += 1 }
+    }
+    if count > 0 {
+        let n = count as f32
+        loop f in 0..frames {
+            var acc: f32 = 0.0
+            loop i in 0..cin {
+                if ch_get(map_in, cin, i) != core.CHANNEL_NONE { acc = acc + inp[f * cin + i] }
+            }
+            out[f] = acc / n
+        }
+    } else {
+        loop f in 0..frames { out[f] = 0.0 }
+    }
+}
+
+fn apply_mono_in_duplicate(out: *f32, map_out: ?*core.Channel, cout: i64, inp: *f32, frames: i64) {
+    loop f in 0..frames {
+        loop o in 0..cout {
+            if ch_get(map_out, cout, o) != core.CHANNEL_NONE { out[f * cout + o] = inp[f] }
+        }
+    }
+}
+
+fn apply_mono_in_f32(out: *f32, map_out: ?*core.Channel, cout: i64, inp: *f32, frames: i64, mode: MonoExpansionMode) {
+    // The NONE channel must be ignored in all cases.
+    if mode == MonoExpansionMode.Average {
+        var valid: i64 = 0
+        loop o in 0..cout {
+            if ch_get(map_out, cout, o) != core.CHANNEL_NONE { valid += 1 }
+        }
+        if valid > 0 {
+            let w: f32 = (1.0 as f32) / (valid as f32)
+            loop f in 0..frames {
+                loop o in 0..cout {
+                    if ch_get(map_out, cout, o) != core.CHANNEL_NONE { out[f * cout + o] = inp[f] * w }
+                }
+            }
+        }
+        return
+    }
+    if mode == MonoExpansionMode.StereoOnly {
+        if cout >= 2 {
+            // Prefer front left/right, else side left/right.
+            var left: i64 = -1
+            var right: i64 = -1
+            loop o in 0..cout {
+                let ch = ch_get(map_out, cout, o)
+                if ch == core.CHANNEL_SIDE_LEFT { left = o }
+                if ch == core.CHANNEL_SIDE_RIGHT { right = o }
+            }
+            loop o in 0..cout {
+                let ch = ch_get(map_out, cout, o)
+                if ch == core.CHANNEL_FRONT_LEFT { left = o }
+                if ch == core.CHANNEL_FRONT_RIGHT { right = o }
+            }
+            if left >= 0 && right >= 0 {
+                loop f in 0..frames {
+                    loop o in 0..cout {
+                        if ch_get(map_out, cout, o) != core.CHANNEL_NONE {
+                            if o == left || o == right {
+                                out[f * cout + o] = inp[f]
+                            } else {
+                                out[f * cout + o] = 0.0
+                            }
+                        }
+                    }
+                }
+                return
+            }
+        }
+    }
+    apply_mono_in_duplicate(out, map_out, cout, inp, frames)
+}
+
+/// Convert f32 frames between two channel maps without keeping any state
+/// (`ma_channel_map_apply_f32`). `mode` `Simple` shuffles; anything else mixes by the
+/// rectangular weights. Mono expansion only matters when the input is a single mono
+/// channel.
+up fn channel_map_apply_f32(out: *f32, map_out: []core.Channel, channels_out: i64, inp: *f32, map_in: []core.Channel, channels_in: i64, frames: i64, mode: ChannelMixMode, mono_expansion: MonoExpansionMode) {
+    let mo = mp(map_out)
+    let mi = mp(map_in)
+    let path = conversion_path(mi, channels_in, mo, channels_out, mode)
+    if path == ChannelConversionPath.Passthrough {
+        loop k in 0..frames * channels_out { out[k] = inp[k] }
+        return
+    }
+    if path == ChannelConversionPath.MonoOut {
+        apply_mono_out_f32(out, inp, mi, channels_in, frames)
+        return
+    }
+    if path == ChannelConversionPath.MonoIn {
+        apply_mono_in_f32(out, mo, channels_out, inp, frames, mono_expansion)
+        return
+    }
+    if channels_out > core.MAX_CHANNELS {
+        // Fall back to silence. If you hit this, what are you doing with so many channels?
+        loop k in 0..frames * channels_out { out[k] = 0.0 }
+        return
+    }
+    if mode == ChannelMixMode.Simple {
+        // The shuffle table holds a byte per output channel, at most `MAX_CHANNELS` of them.
+        var table: [254]u8 = [0; 254]
+        build_shuffle_table(mi, channels_in, mo, channels_out, &table[0])
+        apply_shuffle_table(out as *u8, channels_out, inp as *u8, channels_in, frames, &table[0], core.Format.F32)
+        return
+    }
+    loop k in 0..frames * channels_out { out[k] = 0.0 }
+    loop o in 0..channels_out {
+        let chout = ch_get(mo, channels_out, o)
+        loop i in 0..channels_in {
+            let w = calculate_channel_position_rectangular_weight(chout, ch_get(mi, channels_in, i))
+            loop f in 0..frames {
+                out[f * channels_out + o] = out[f * channels_out + o] + inp[f * channels_in + i] * w
+            }
+        }
+    }
+}

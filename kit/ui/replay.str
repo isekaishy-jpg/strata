@@ -1,0 +1,294 @@
+//! Software DrawList replay renderer for headless verification, pixel probes, and PNG export.
+//!
+//! Executes the exact `kit.ui.draw` contract (`Solid`, `Image` RGBA8 straight alpha, and
+//! `Text` A8 glyph pages with generation validation and scissor clipping) onto a
+//! `kit.vector.raster.Surface` so visual evidence is rendered directly from issued commands.
+//!
+//! Sampling note: Uses nearest-texel UV sampling for `Image` and `Text` (differing slightly
+//! from bilinear GPU filtering at subpixel boundaries; exact on integer-aligned pixels).
+use kit.media.png
+use kit.text.atlas
+use kit.ui.draw
+use kit.vector.raster
+use std.fs
+use std.math
+use std.mem
+use std.vec
+
+up type ImageBinding = {
+    id: draw.ImageId,
+    width: i32,
+    height: i32,
+    stride: i32,
+    rgba: *u8,
+}
+
+up type ImageTable = {
+    items: vec.Vec[ImageBinding],
+}
+
+up fn ImageTable.new(alloc: mem.Allocator) -> ImageTable {
+    return ImageTable { items: vec.Vec.new[ImageBinding](alloc) }
+}
+
+up fn ImageTable.free(t: *ImageTable) {
+    t.items.free()
+}
+
+up fn ImageTable.bind(t: *ImageTable, id: draw.ImageId, surf: *raster.Surface) {
+    loop i in 0..t.items.len {
+        if t.items.ptr[i].id == id {
+            t.items.ptr[i] = ImageBinding { id: id, width: surf.width, height: surf.height, stride: surf.stride, rgba: surf.rgba.ptr }
+            return
+        }
+    }
+    t.items.push(ImageBinding { id: id, width: surf.width, height: surf.height, stride: surf.stride, rgba: surf.rgba.ptr })
+}
+
+fn ImageTable.find(t: *ImageTable, id: draw.ImageId) -> ?*ImageBinding {
+    loop i in 0..t.items.len {
+        if t.items.ptr[i].id == id { return &t.items.ptr[i] }
+    }
+    return null
+}
+
+/// Straight-alpha sRGB source-over blend onto destination RGBA8 pixel.
+fn blend_over(dst: *u8, sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 0 { return }
+    if sa == 255 {
+        dst[0] = sr; dst[1] = sg; dst[2] = sb; dst[3] = 255
+        return
+    }
+    let a = sa as f64 / 255.0
+    let da = dst[3] as f64 / 255.0
+    let inv_a = 1.0 - a
+    let oa = a + da * inv_a
+    if oa <= 1e-9 { return }
+    let inv_oa = 1.0 / oa
+    let r = (sr as f64 * a + dst[0] as f64 * da * inv_a) * inv_oa
+    let g = (sg as f64 * a + dst[1] as f64 * da * inv_a) * inv_oa
+    let b = (sb as f64 * a + dst[2] as f64 * da * inv_a) * inv_oa
+    dst[0] = math.clamp_f64(r + 0.5, 0.0, 255.0) as u8
+    dst[1] = math.clamp_f64(g + 0.5, 0.0, 255.0) as u8
+    dst[2] = math.clamp_f64(b + 0.5, 0.0, 255.0) as u8
+    dst[3] = math.clamp_f64(oa * 255.0 + 0.5, 0.0, 255.0) as u8
+}
+
+up type MirrorPage = {
+    width: i32 = 0,
+    height: i32 = 0,
+    generation: i64 = 0,
+    pixels: vec.Vec[u8],
+}
+
+/// Software mirror of GPU A8 glyph atlas pages, populated strictly via the public
+/// `atlas.Atlas.pending` upload protocol (just like a real GPU renderer).
+up type AtlasMirror = {
+    pages: vec.Vec[MirrorPage],
+    total_dirty_bytes: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn AtlasMirror.new(alloc: mem.Allocator) -> AtlasMirror {
+    return AtlasMirror { pages: vec.Vec.new[MirrorPage](alloc), alloc: alloc }
+}
+
+up fn AtlasMirror.free(am: *AtlasMirror) {
+    loop i in 0..am.pages.len { am.pages.ptr[i].pixels.free() }
+    am.pages.free()
+}
+
+/// Reads all pending uploads from `src` using full row `u.stride` and copies them into
+/// the mirrored A8 pages. Calls `src.ack(u)` only when `ack` is true.
+up fn AtlasMirror.sync(am: *AtlasMirror, src: *atlas.Atlas, ack: bool) -> i64 {
+    var uploaded: i64 = 0
+    loop i in 0..(src.count as i64) {
+        var u = atlas.Upload {}
+        if !src.pending(i as i32, &u) { continue }
+        loop am.pages.len <= i {
+            am.pages.push(MirrorPage { pixels: vec.Vec.new[u8](am.alloc) })
+        }
+        let mp = &am.pages.ptr[i]
+        let pw = src.width as i64
+        let ph = src.height as i64
+        if mp.width != src.width || mp.height != src.height || mp.generation != u.generation {
+            mp.pixels.len = 0
+            mp.pixels.reserve(pw * ph)
+            loop _ in 0..(pw * ph) { mp.pixels.push(0 as u8) }
+            mp.width = src.width
+            mp.height = src.height
+            mp.generation = u.generation
+        }
+        let bw = (u.bounds.right - u.bounds.left) as i64
+        let bh = (u.bounds.bottom - u.bounds.top) as i64
+        if bw > 0 && bh > 0 && u.data != null {
+            let sptr = u.data_of()
+            loop r in 0..bh {
+                let srow = r * u.stride as i64
+                let drow = (u.bounds.top as i64 + r) * pw + u.bounds.left as i64
+                loop c in 0..bw {
+                    mp.pixels.ptr[drow + c] = sptr[srow + c]
+                }
+            }
+            uploaded += bw * bh
+            am.total_dirty_bytes += bw * bh
+        }
+        if ack { _ = src.ack(u) }
+    }
+    return uploaded
+}
+
+/// Replays every command in `dl` strictly in order onto `dst`, sampling images from `images`
+/// and glyph A8 pages from `mirror` (validating page generations and scissoring to `cmd.clip`).
+up fn replay(
+    dl: *draw.DrawList,
+    images: ?*ImageTable,
+    mirror: ?*AtlasMirror,
+    dst: *raster.Surface,
+) {
+    if dst.width <= 0 || dst.height <= 0 { return }
+    let cmds = dl.commands()
+    loop ci in 0..cmds.len {
+        let cmd = &cmds[ci]
+        let x0 = if cmd.bounds.left > 0 { cmd.bounds.left } else { 0 as i32 }
+        let y0 = if cmd.bounds.top > 0 { cmd.bounds.top } else { 0 as i32 }
+        let x1 = if cmd.bounds.right < dst.width { cmd.bounds.right } else { dst.width }
+        let y1 = if cmd.bounds.bottom < dst.height { cmd.bounds.bottom } else { dst.height }
+        if x0 >= x1 || y0 >= y1 { continue }
+
+        if cmd.kind == draw.CmdKind.Solid {
+            let sr = ((cmd.color.rgb >> 16) & 0xFF) as u8
+            let sg = ((cmd.color.rgb >> 8) & 0xFF) as u8
+            let sb = (cmd.color.rgb & 0xFF) as u8
+            let sa = cmd.color.a
+            loop y in (y0 as i64)..(y1 as i64) {
+                let row = y * dst.stride as i64
+                loop x in (x0 as i64)..(x1 as i64) {
+                    blend_over(&dst.rgba.ptr[row + x * 4], sr, sg, sb, sa)
+                }
+            }
+        } else if cmd.kind == draw.CmdKind.Image {
+            if images == null { continue }
+            let img = images.find(cmd.image)
+            if img == null || img.width <= 0 || img.height <= 0 { continue }
+            let bw = (cmd.bounds.right - cmd.bounds.left) as f64
+            let bh = (cmd.bounds.bottom - cmd.bounds.top) as f64
+            if bw <= 0.0 || bh <= 0.0 { continue }
+            let tr = ((cmd.color.rgb >> 16) & 0xFF) as i64
+            let tg = ((cmd.color.rgb >> 8) & 0xFF) as i64
+            let tb = (cmd.color.rgb & 0xFF) as i64
+            let ta = cmd.color.a as i64
+            loop y in (y0 as i64)..(y1 as i64) {
+                let v = cmd.v0 as f64 + ((y as f64 + 0.5 - cmd.bounds.top as f64) / bh) * (cmd.v1 - cmd.v0) as f64
+                var ty = math.floor(v * img.height as f64) as i64
+                if ty < 0 { ty = 0 }
+                if ty >= img.height as i64 { ty = img.height as i64 - 1 }
+                let srow = ty * img.stride as i64
+                let drow = y * dst.stride as i64
+                loop x in (x0 as i64)..(x1 as i64) {
+                    let u = cmd.u0 as f64 + ((x as f64 + 0.5 - cmd.bounds.left as f64) / bw) * (cmd.u1 - cmd.u0) as f64
+                    var tx = math.floor(u * img.width as f64) as i64
+                    if tx < 0 { tx = 0 }
+                    if tx >= img.width as i64 { tx = img.width as i64 - 1 }
+                    let sp = srow + tx * 4
+                    let sr = ((img.rgba[sp] as i64 * tr + 127) / 255) as u8
+                    let sg = ((img.rgba[sp + 1] as i64 * tg + 127) / 255) as u8
+                    let sb = ((img.rgba[sp + 2] as i64 * tb + 127) / 255) as u8
+                    let sa = ((img.rgba[sp + 3] as i64 * ta + 127) / 255) as u8
+                    blend_over(&dst.rgba.ptr[drow + x * 4], sr, sg, sb, sa)
+                }
+            }
+        } else if cmd.kind == draw.CmdKind.Text {
+            let qs = dl.quads(cmd)
+            let cl = if cmd.clip.left > 0 { cmd.clip.left } else { 0 as i32 }
+            let ct = if cmd.clip.top > 0 { cmd.clip.top } else { 0 as i32 }
+            let cr = if cmd.clip.right < dst.width { cmd.clip.right } else { dst.width }
+            let cb = if cmd.clip.bottom < dst.height { cmd.clip.bottom } else { dst.height }
+            loop q in qs {
+                let ql = if q.left > cl { q.left } else { cl }
+                let qt = if q.top > ct { q.top } else { ct }
+                let qr = if q.right < cr { q.right } else { cr }
+                let qb = if q.bottom < cb { q.bottom } else { cb }
+                if ql >= qr || qt >= qb { continue }
+                let sr = ((q.rgb >> 16) & 0xFF) as u8
+                let sg = ((q.rgb >> 8) & 0xFF) as u8
+                let sb = (q.rgb & 0xFF) as u8
+                let pg_opt = q.page
+                if pg_opt == null {
+                    // Null-page solid text decoration quad
+                    loop y in (qt as i64)..(qb as i64) {
+                        let drow = y * dst.stride as i64
+                        loop x in (ql as i64)..(qr as i64) {
+                            blend_over(&dst.rgba.ptr[drow + x * 4], sr, sg, sb, q.opacity)
+                        }
+                    }
+                } else if mirror != null {
+                    let pg_idx = pg_opt as i64
+                    if pg_idx < 0 || pg_idx >= mirror.pages.len { continue }
+                    let pg = &mirror.pages.ptr[pg_idx]
+                    if pg.generation != q.generation || pg.pixels.len == 0 { continue }
+                    let qw = (q.right - q.left) as f64
+                    let qh = (q.bottom - q.top) as f64
+                    if qw <= 0.0 || qh <= 0.0 { continue }
+                    loop y in (qt as i64)..(qb as i64) {
+                        let v = q.v0 as f64 + ((y as f64 + 0.5 - q.top as f64) / qh) * (q.v1 - q.v0) as f64
+                        var ty = math.floor(v * pg.height as f64) as i64
+                        if ty < 0 { ty = 0 }
+                        if ty >= pg.height as i64 { ty = pg.height as i64 - 1 }
+                        let srow = ty * pg.width as i64
+                        let drow = y * dst.stride as i64
+                        loop x in (ql as i64)..(qr as i64) {
+                            let u = q.u0 as f64 + ((x as f64 + 0.5 - q.left as f64) / qw) * (q.u1 - q.u0) as f64
+                            var tx = math.floor(u * pg.width as f64) as i64
+                            if tx < 0 { tx = 0 }
+                            if tx >= pg.width as i64 { tx = pg.width as i64 - 1 }
+                            let cov = pg.pixels.ptr[srow + tx] as i64
+                            if cov == 0 { continue }
+                            let sa = ((cov * q.opacity as i64 + 127) / 255) as u8
+                            blend_over(&dst.rgba.ptr[drow + x * 4], sr, sg, sb, sa)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Samples RGBA8 pixel at `(x, y)` from `surf`.
+up fn pixel_at(surf: *raster.Surface, x: i32, y: i32) -> raster.Rgba {
+    if x < 0 || y < 0 || x >= surf.width || y >= surf.height { return raster.Rgba {} }
+    let o = y as i64 * surf.stride as i64 + x as i64 * 4
+    return raster.Rgba { r: surf.rgba.ptr[o], g: surf.rgba.ptr[o + 1], b: surf.rgba.ptr[o + 2], a: surf.rgba.ptr[o + 3] }
+}
+
+/// Counts pixels that differ between `a` and `b` by more than `tol` on any channel.
+up fn diff_pixels(a: *raster.Surface, b: *raster.Surface, tol: i32) -> i64 {
+    if a.width != b.width || a.height != b.height { return -1 }
+    var diff: i64 = 0
+    loop y in 0..(a.height as i64) {
+        let ra = y * a.stride as i64
+        let rb = y * b.stride as i64
+        loop x in 0..(a.width as i64) {
+            let oa = ra + x * 4
+            let ob = rb + x * 4
+            var changed = false
+            loop c in 0..4 {
+                let d = (a.rgba.ptr[oa + c] as i32) - (b.rgba.ptr[ob + c] as i32)
+                if d > tol || d < -tol { changed = true; break }
+            }
+            if changed { diff += 1 }
+        }
+    }
+    return diff
+}
+
+/// Saves `surf` as a PNG file to `path` (creating parent directories if needed).
+up fn save_png(surf: *raster.Surface, path_str: str, alloc: mem.Allocator) -> bool {
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    let encoded = png.encode_rgba(surf.width as i64, surf.height as i64, surf.rgba.ptr[0..surf.rgba.len], &arena) catch {
+        return false
+    }
+    let written = fs.write_file(path_str, encoded) catch { return false }
+    return written == encoded.len
+}

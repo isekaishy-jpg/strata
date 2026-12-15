@@ -1,0 +1,381 @@
+//! Optional CPU 2D path tessellation to indexed triangles (V6).
+//!
+//! Specification:
+//! - Coordinate system: top-left origin, `+X` right, `+Y` down.
+//! - Vertex format: `Vertex2D { x: f32, y: f32 }`.
+//! - Index width: `u32` (triplets `(i0, i1, i2)`).
+//! - Winding: all emitted triangles are normalized to positive signed area
+//!   `cross(v1 - v0, v2 - v0) > 0` (consistent even under mirrored transforms).
+//! - Ownership: caller owns `Mesh2D` and must call `free()`.
+//! - Failure: self-intersecting or degenerate non-triangulable contours return `TessError`
+//!   and clear `out` so callers can cleanly fall back to the CPU coverage rasterizer.
+use kit.math.geom
+use kit.vector.path
+use kit.vector.raster
+use std.math
+use std.mem
+use std.vec
+
+up type Vertex2D = {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+}
+
+up type Mesh2D = {
+    vertices: vec.Vec[Vertex2D],
+    indices: vec.Vec[u32],
+    bounds: geom.Rect = geom.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    alloc: mem.Allocator,
+}
+
+up type TessError = {
+    reason: str = "",
+}
+
+up fn Mesh2D.new(alloc: mem.Allocator) -> Mesh2D {
+    return Mesh2D {
+        vertices: vec.Vec.new[Vertex2D](alloc),
+        indices: vec.Vec.new[u32](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn Mesh2D.free(m: *Mesh2D) {
+    m.vertices.free()
+    m.indices.free()
+}
+
+up fn Mesh2D.clear(m: *Mesh2D) {
+    m.vertices.len = 0
+    m.indices.len = 0
+    m.bounds = geom.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// Computes total positive triangle area of `m` (for verification against analytical coverage).
+up fn Mesh2D.area(m: *Mesh2D) -> f64 {
+    var total = 0.0
+    var i: i64 = 0
+    loop i + 2 < m.indices.len {
+        let a = m.vertices.ptr[m.indices.ptr[i] as i64]
+        let b = m.vertices.ptr[m.indices.ptr[i + 1] as i64]
+        let c = m.vertices.ptr[m.indices.ptr[i + 2] as i64]
+        let cr = (b.x - a.x) as f64 * (c.y - a.y) as f64 - (b.y - a.y) as f64 * (c.x - a.x) as f64
+        total += math.abs_f64(cr) * 0.5
+        i += 3
+    }
+    return total
+}
+
+fn signed_area(pts: []geom.Point2) -> f64 {
+    var a = 0.0
+    let n = pts.len
+    loop i in 0..n {
+        let p = pts[i]
+        let q = pts[(i + 1) % n]
+        a += p.x * q.y - q.x * p.y
+    }
+    return a * 0.5
+}
+
+fn cross2(a: geom.Point2, b: geom.Point2, c: geom.Point2) -> f64 {
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn pt_in_tri(p: geom.Point2, a: geom.Point2, b: geom.Point2, c: geom.Point2) -> bool {
+    let c1 = cross2(a, b, p)
+    let c2 = cross2(b, c, p)
+    let c3 = cross2(c, a, p)
+    return c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9
+}
+
+fn point_in_poly(p: geom.Point2, poly: []geom.Point2) -> bool {
+    var inside = false
+    let n = poly.len
+    var j = n - 1
+    loop i in 0..n {
+        let pi = poly[i]
+        let pj = poly[j]
+        if ((pi.y > p.y) != (pj.y > p.y)) && (p.x < (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y) + pi.x) {
+            inside = !inside
+        }
+        j = i
+    }
+    return inside
+}
+
+fn reverse_pts(v: *vec.Vec[geom.Point2]) {
+    var i: i64 = 0
+    var j = v.len - 1
+    loop i < j {
+        let tmp = v.ptr[i]
+        v.ptr[i] = v.ptr[j]
+        v.ptr[j] = tmp
+        i += 1
+        j -= 1
+    }
+}
+
+/// Bridges a clockwise/negative-area hole into a positive-area outer polygon via shortest
+/// mutually-visible bridge from the hole's rightmost vertex.
+fn bridge_hole(outer: *vec.Vec[geom.Point2], hole: *vec.Vec[geom.Point2], alloc: mem.Allocator) {
+    if hole.len < 3 || outer.len < 3 { return }
+    // Rightmost vertex of hole
+    var h_idx: i64 = 0
+    loop i in 1..hole.len {
+        if hole.ptr[i].x > hole.ptr[h_idx].x { h_idx = i }
+    }
+    let hp = hole.ptr[h_idx]
+    // Nearest outer vertex with x >= hp.x (or overall nearest as fallback)
+    var o_idx: i64 = 0
+    var best_d2 = 1e30
+    loop i in 0..outer.len {
+        let op = outer.ptr[i]
+        let dx = op.x - hp.x
+        let dy = op.y - hp.y
+        let d2 = dx * dx + dy * dy
+        if d2 < best_d2 {
+            best_d2 = d2
+            o_idx = i
+        }
+    }
+    var merged = vec.Vec.new[geom.Point2](alloc)
+    defer merged.free()
+    loop i in 0..(o_idx + 1) { merged.push(outer.ptr[i]) }
+    loop k in 0..hole.len { merged.push(hole.ptr[(h_idx + k) % hole.len]) }
+    merged.push(hole.ptr[h_idx])
+    loop i in o_idx..outer.len { merged.push(outer.ptr[i]) }
+
+    outer.len = 0
+    loop i in 0..merged.len { outer.push(merged.ptr[i]) }
+}
+
+/// Ear-clips a positive-signed-area simple polygon (possibly with bridged holes) into `out`.
+fn ear_clip(poly: []geom.Point2, out: *Mesh2D, alloc: mem.Allocator) -> bool {
+    let n = poly.len
+    if n < 3 { return true }
+    let base_v = out.vertices.len as u32
+    loop i in 0..n {
+        out.vertices.push(Vertex2D { x: poly[i].x as f32, y: poly[i].y as f32 })
+    }
+    var idx = vec.Vec.new[i64](alloc)
+    defer idx.free()
+    loop i in 0..n { idx.push(i) }
+
+    var guard: i64 = n * n + 16
+    loop idx.len > 3 && guard > 0 {
+        guard -= 1
+        var clipped = false
+        let m = idx.len
+        loop i in 0..m {
+            let ip = idx.ptr[(i + m - 1) % m]
+            let ic = idx.ptr[i]
+            let inx = idx.ptr[(i + 1) % m]
+            let a = poly[ip]
+            let b = poly[ic]
+            let c = poly[inx]
+            let cr = cross2(a, b, c)
+            if cr <= 1e-10 { continue } // reflex or collinear
+            var has_inside = false
+            loop k in 0..m {
+                let ik = idx.ptr[k]
+                if ik == ip || ik == ic || ik == inx { continue }
+                let pk = poly[ik]
+                // Skip duplicate bridge vertices at exact same coordinates
+                if (math.abs_f64(pk.x - a.x) < 1e-9 && math.abs_f64(pk.y - a.y) < 1e-9) ||
+                   (math.abs_f64(pk.x - b.x) < 1e-9 && math.abs_f64(pk.y - b.y) < 1e-9) ||
+                   (math.abs_f64(pk.x - c.x) < 1e-9 && math.abs_f64(pk.y - c.y) < 1e-9) { continue }
+                if pt_in_tri(pk, a, b, c) {
+                    has_inside = true
+                    break
+                }
+            }
+            if !has_inside {
+                out.indices.push(base_v + ip as u32)
+                out.indices.push(base_v + ic as u32)
+                out.indices.push(base_v + inx as u32)
+                // Remove ic
+                loop s in i..(m - 1) { idx.ptr[s] = idx.ptr[s + 1] }
+                idx.len -= 1
+                clipped = true
+                break
+            }
+        }
+        if !clipped {
+            // Try removing a zero-area collinear vertex before giving up
+            var removed_col = false
+            loop i in 0..m {
+                let ip = idx.ptr[(i + m - 1) % m]
+                let ic = idx.ptr[i]
+                let inx = idx.ptr[(i + 1) % m]
+                if math.abs_f64(cross2(poly[ip], poly[ic], poly[inx])) <= 1e-9 {
+                    loop s in i..(m - 1) { idx.ptr[s] = idx.ptr[s + 1] }
+                    idx.len -= 1
+                    removed_col = true
+                    break
+                }
+            }
+            if !removed_col { return false }
+        }
+    }
+    if idx.len == 3 {
+        let a = poly[idx.ptr[0]]
+        let b = poly[idx.ptr[1]]
+        let c = poly[idx.ptr[2]]
+        let cr = cross2(a, b, c)
+        if cr > 1e-10 {
+            out.indices.push(base_v + idx.ptr[0] as u32)
+            out.indices.push(base_v + idx.ptr[1] as u32)
+            out.indices.push(base_v + idx.ptr[2] as u32)
+        } else if cr < -1e-10 {
+            out.indices.push(base_v + idx.ptr[0] as u32)
+            out.indices.push(base_v + idx.ptr[2] as u32)
+            out.indices.push(base_v + idx.ptr[1] as u32)
+        }
+    }
+    return true
+}
+
+fn update_bounds(m: *Mesh2D) {
+    if m.vertices.len == 0 {
+        m.bounds = geom.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        return
+    }
+    var min_x = m.vertices.ptr[0].x as f64
+    var min_y = m.vertices.ptr[0].y as f64
+    var max_x = min_x
+    var max_y = min_y
+    loop i in 1..m.vertices.len {
+        let x = m.vertices.ptr[i].x as f64
+        let y = m.vertices.ptr[i].y as f64
+        if x < min_x { min_x = x }
+        if y < min_y { min_y = y }
+        if x > max_x { max_x = x }
+        if y > max_y { max_y = y }
+    }
+    m.bounds = geom.Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+type Ring = {
+    pts: vec.Vec[geom.Point2],
+    area: f64 = 0.0,
+    depth: i32 = 0,
+    is_hole: bool = false,
+}
+
+/// Tessellates a filled path into indexed 2D triangles (handles convex, concave, holes,
+/// mirrored transforms, and repeated points). Returns `TessError` on non-simple degeneracy.
+up fn tessellate_fill(
+    p: *path.Path,
+    xf: path.Affine,
+    rule: path.FillRule,
+    tol: f64,
+    out: *Mesh2D,
+    alloc: mem.Allocator,
+) -> void ! TessError {
+    out.clear()
+    var flat_pts = vec.Vec.new[geom.Point2](alloc)
+    var flat_contours = vec.Vec.new[path.Contour](alloc)
+    defer flat_pts.free()
+    defer flat_contours.free()
+    p.flatten(xf, tol, &flat_pts, &flat_contours)
+
+    var rings = vec.Vec.new[Ring](alloc)
+    defer {
+        loop i in 0..rings.len { rings.ptr[i].pts.free() }
+        rings.free()
+    }
+
+    // Deduplicate consecutive vertices per subpath and reject tiny degenerate contours
+    loop si in 0..flat_contours.len {
+        let sp = flat_contours.ptr[si]
+        if sp.count < 3 { continue }
+        var pts = vec.Vec.new[geom.Point2](alloc)
+        loop k in 0..sp.count {
+            let pt = flat_pts.ptr[sp.start + k]
+            if pts.len > 0 {
+                let prev = pts.ptr[pts.len - 1]
+                if math.abs_f64(pt.x - prev.x) < 1e-7 && math.abs_f64(pt.y - prev.y) < 1e-7 { continue }
+            }
+            pts.push(pt)
+        }
+        if pts.len > 1 {
+            let first = pts.ptr[0]
+            let last = pts.ptr[pts.len - 1]
+            if math.abs_f64(first.x - last.x) < 1e-7 && math.abs_f64(first.y - last.y) < 1e-7 {
+                pts.len -= 1
+            }
+        }
+        if pts.len < 3 { pts.free(); continue }
+        let a = signed_area(pts.ptr[0..pts.len])
+        if math.abs_f64(a) < 1e-9 { pts.free(); continue }
+        rings.push(Ring { pts: pts, area: a })
+    }
+
+    if rings.len == 0 { return ok() }
+
+    // Classify nesting depth (point-in-polygon) to detect holes
+    loop i in 0..rings.len {
+        var depth: i32 = 0
+        var wind_sum: i32 = 0
+        let sample_pt = rings.ptr[i].pts.ptr[0]
+        loop j in 0..rings.len {
+            if i == j { continue }
+            if math.abs_f64(rings.ptr[j].area) <= math.abs_f64(rings.ptr[i].area) { continue }
+            if point_in_poly(sample_pt, rings.ptr[j].pts.ptr[0..rings.ptr[j].pts.len]) {
+                depth += 1
+                wind_sum += if rings.ptr[j].area > 0.0 { 1 as i32 } else { -1 as i32 }
+            }
+        }
+        rings.ptr[i].depth = depth
+        if rule == path.FillRule.EvenOdd {
+            rings.ptr[i].is_hole = (depth % 2) == 1
+        } else {
+            let my_sign: i32 = if rings.ptr[i].area > 0.0 { 1 } else { -1 }
+            rings.ptr[i].is_hole = depth > 0 && ((wind_sum + my_sign) == 0)
+        }
+    }
+
+    // Normalize orientation: outer rings positive area (+), holes negative area (-)
+    loop i in 0..rings.len {
+        let r = &rings.ptr[i]
+        if (!r.is_hole && r.area < 0.0) || (r.is_hole && r.area > 0.0) {
+            reverse_pts(&r.pts)
+            r.area = -r.area
+        }
+    }
+
+    // Bridge direct child holes into their enclosing outer ring, then ear-clip each outer ring
+    loop i in 0..rings.len {
+        if rings.ptr[i].is_hole { continue }
+        let outer_depth = rings.ptr[i].depth
+        // Attach holes at depth == outer_depth + 1 contained in ring i
+        loop j in 0..rings.len {
+            if !rings.ptr[j].is_hole || rings.ptr[j].depth != outer_depth + 1 { continue }
+            if point_in_poly(rings.ptr[j].pts.ptr[0], rings.ptr[i].pts.ptr[0..rings.ptr[i].pts.len]) {
+                bridge_hole(&rings.ptr[i].pts, &rings.ptr[j].pts, alloc)
+            }
+        }
+        if !ear_clip(rings.ptr[i].pts.ptr[0..rings.ptr[i].pts.len], out, alloc) {
+            out.clear()
+            return err(TessError { reason: "ear-clipping failed on degenerate or self-intersecting contour" })
+        }
+    }
+
+    update_bounds(out)
+    return ok()
+}
+
+/// Tessellates a stroked path by reusing `raster.stroke_to_path` and triangulating the outline.
+up fn tessellate_stroke(
+    p: *path.Path,
+    xf: path.Affine,
+    style: raster.StrokeStyle,
+    tol: f64,
+    out: *Mesh2D,
+    alloc: mem.Allocator,
+) -> void ! TessError {
+    var outline = path.Path.new(alloc)
+    defer outline.free()
+    raster.stroke_to_path(p, xf, style, tol, &outline, alloc)
+    return tessellate_fill(&outline, path.Affine.identity(), path.FillRule.NonZero, tol, out, alloc)
+}

@@ -1,0 +1,157 @@
+// kit/window/run.str — Optional application loop on top of `app`.
+//
+// `app` gives you the primitives (`poll`, `wait`, windows, input state). This layer is the
+// convenience most programs want: implement three methods on your own type, hand it to
+// `run`, and get a ready -> events -> frame loop with timing and sensible close handling.
+// It re-lifts all of `app`, so `use kit.window.run` is the only import you need.
+//
+//     type Game = { win: run.WindowId, x: f64 }
+//
+//     fn Game.ready(self: *Game, cx: *run.Context) { ... create windows here ... }
+//     fn Game.event(self: *Game, cx: *run.Context, ev: run.Event) { ... }
+//     fn Game.frame(self: *Game, cx: *run.Context) { ... cx.dt seconds since last frame ... }
+//
+//     up fn main() -> i64 {
+//         var a = run.App.new(&mem.heap) catch { return 1 }
+//         defer a.free()
+//         var g = Game { win: 0, x: 0.0 }
+//         run.run(a, &g, run.ControlFlow.Poll)
+//         return 0
+//     }
+//
+// Defaults: a `CloseRequested` event closes that window after your `event` method has
+// seen it, and the loop ends when the last window is gone. Both can be switched off on
+// the `Context`.
+
+use kit.window.sys
+use kit.window.app
+
+up use kit.window.app
+
+/// How the loop paces itself.
+up type ControlFlow =
+    /// Run `frame` continuously (games, animation).
+    | Poll
+    /// Sleep until an event arrives; `frame` runs once per batch of events (tools, editors).
+    | Wait
+    /// Like `Wait`, but also run `frame` at least every N milliseconds (timers, blinking).
+    | WaitMs(i64)
+
+/// Passed to every handler method. Change the fields to steer the loop.
+up type Context = {
+    app: *app.App,
+    flow: ControlFlow,
+    /// Set (or call `quit`) to leave the loop after the current iteration.
+    exit: bool,
+    /// Close a window automatically after `event` has seen its `CloseRequested`.
+    close_on_request: bool,
+    /// End the loop once every window has been destroyed.
+    exit_when_no_windows: bool,
+    /// Frames delivered so far.
+    frame: i64,
+    /// Seconds between this frame and the previous one (0 on the first).
+    dt: f64,
+    /// Seconds since the loop started.
+    time: f64,
+}
+
+/// Implement these three methods on your own type; every one is required.
+up type Handler = interface {
+    /// Called once before the first event. Create windows here.
+    fn ready(self, cx: *Context)
+    /// Called for every event, in order.
+    fn event(self, cx: *Context, ev: app.Event)
+    /// Called once per loop iteration according to `cx.flow`.
+    fn frame(self, cx: *Context)
+}
+
+up fn Context.quit(self: *Context) {
+    self.exit = true
+}
+
+fn deliver(cx: *Context, h: Handler, ev: app.Event) {
+    h.event(cx, ev)
+    if cx.close_on_request {
+        match ev.kind {
+            app.EventKind.CloseRequested => cx.app.close_window(ev.window)
+            _ => {}
+        }
+    }
+}
+
+/// Pull every event that is already available.
+fn drain(cx: *Context, h: Handler) {
+    var ev = app.Event { window: 0, mods: 0, kind: app.EventKind.RedrawRequested }
+    // Bound a batch so continuous input cannot starve a frame or a flow change.
+    var delivered: i64 = 0
+    loop delivered < 1024 && !cx.exit && !cx.app.should_exit() && cx.app.poll(&ev) {
+        deliver(cx, h, ev)
+        delivered += 1
+    }
+}
+
+fn gather(cx: *Context, h: Handler) -> bool {
+    var ev = app.Event { window: 0, mods: 0, kind: app.EventKind.RedrawRequested }
+    match cx.flow {
+        ControlFlow.Poll => {
+            drain(cx, h)
+            return true
+        }
+        ControlFlow.Wait => {
+            if !cx.app.wait(&ev, -1) {
+                return false
+            }
+            deliver(cx, h, ev)
+            drain(cx, h)
+            return true
+        }
+        ControlFlow.WaitMs(ms) => {
+            if !cx.app.wait(&ev, ms) {
+                return true
+            }
+            deliver(cx, h, ev)
+            drain(cx, h)
+            return true
+        }
+    }
+}
+
+/// Run the loop until `cx.exit`, `App.request_exit`, or (by default) the last window closes.
+up fn run(a: *app.App, h: Handler, flow: ControlFlow) {
+    var cx = Context {
+        app: a,
+        flow: flow,
+        exit: false,
+        close_on_request: true,
+        exit_when_no_windows: true,
+        frame: 0,
+        dt: 0.0,
+        time: 0.0,
+    }
+    let start = sys.now_micros()
+    var last = start
+    h.ready(&cx)
+    loop !cx.exit && !a.should_exit() {
+        if cx.exit_when_no_windows && a.window_count() == 0 && a.count == 0 {
+            break
+        }
+        let wake = gather(&cx, h)
+        if cx.exit || a.should_exit() {
+            break
+        }
+        if cx.exit_when_no_windows && a.window_count() == 0 {
+            if a.count > 0 { continue }
+            break
+        }
+        if wake {
+            let now = sys.now_micros()
+            if cx.frame > 0 {
+                cx.dt = (now - last) as f64 / 1000000.0
+            }
+            cx.time = (now - start) as f64 / 1000000.0
+            last = now
+            h.frame(&cx)
+            cx.frame += 1
+        }
+    }
+}

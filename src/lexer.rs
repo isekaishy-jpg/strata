@@ -1,0 +1,914 @@
+use crate::diag::{Diagnostic, Span};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    // Literals & Identifiers
+    Ident(String),
+    Int(i64),
+    /// A decimal literal above the signed 64-bit range. Only a `u64` can hold it.
+    UInt(u64),
+    Float(f64),
+    Str(String),
+    Char(u8),
+
+    // Keywords
+    Up,
+    Use,
+    Extern,
+    Fn,
+    Type,
+    Let,
+    Var,
+    /// `threadlocal`, before a module-level `var` each thread has its own copy of.
+    Threadlocal,
+    If,
+    Else,
+    Loop,
+    In,
+    Match,
+    Defer,
+    ErrDefer,
+    Return,
+    Break,
+    Continue,
+    Try,
+    Catch,
+    Ok,
+    Err,
+    As,
+    True,
+    False,
+    Null,
+
+    // Operators
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Shl,
+    Shr,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    AmpAmp,
+    PipePipe,
+    Bang,
+    /// `?`, which makes a type optional: `?T`.
+    Question,
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    /// `+%`, `-%`, `*%`: arithmetic that wraps round on overflow.
+    PlusPercent,
+    MinusPercent,
+    StarPercent,
+    /// `+%=`, `-%=`, `*%=`.
+    PlusPercentEq,
+    MinusPercentEq,
+    StarPercentEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
+
+    // Punctuation
+    Arrow,    // ->
+    FatArrow, // =>
+    DotDotDot, // ...
+    DotDotEq, // ..=
+    DotDot,   // ..
+    DotStar,  // .*
+    Dot,
+    Comma,
+    Colon,
+    Semi,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+
+    Label(String),
+    Newline,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+/// A comment, which the token list leaves out. `text` is the comment as written, from its
+/// `//` or `/*` to its end.
+#[derive(Debug, Clone)]
+pub struct Comment {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+pub struct Lexer<'a> {
+    comments: Vec<Comment>,
+    src: &'a [u8],
+    pos: usize,
+    line: usize,
+    col: usize,
+    file_id: usize,
+    file_name: String,
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(src: &'a str, file_id: usize, file_name: impl Into<String>) -> Self {
+        Self {
+            comments: Vec::new(),
+            src: src.as_bytes(),
+            pos: 0,
+            line: 1,
+            col: 1,
+            file_id,
+            file_name: file_name.into(),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.src.get(self.pos + offset).copied()
+    }
+
+    fn advance(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        if b == b'\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        Some(b)
+    }
+
+    pub fn tokenize(mut self) -> Result<Vec<Token>, Diagnostic> {
+        self.tokenize_inner()
+    }
+
+    /// As `tokenize`, and also the comments, in the order they appear.
+    pub fn tokenize_with_comments(mut self) -> Result<(Vec<Token>, Vec<Comment>), Diagnostic> {
+        let tokens = self.tokenize_inner()?;
+        Ok((tokens, self.comments))
+    }
+
+    fn note_comment(&mut self, start: usize) {
+        let text = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
+        self.comments.push(Comment { start, end: self.pos, text });
+    }
+
+    fn tokenize_inner(&mut self) -> Result<Vec<Token>, Diagnostic> {
+        let mut tokens = Vec::new();
+        while let Some(b) = self.peek() {
+            match b {
+                b' ' | b'\t' | b'\r' => {
+                    self.advance();
+                }
+                b'\n' => {
+                    let start = self.pos;
+                    let line = self.line;
+                    let col = self.col;
+                    self.advance();
+                    // Collapse consecutive newlines
+                    if !matches!(tokens.last().map(|t: &Token| &t.kind), Some(TokenKind::Newline)) {
+                        tokens.push(Token {
+                            kind: TokenKind::Newline,
+                            span: Span::new(self.file_id, start, self.pos, line, col),
+                        });
+                    }
+                }
+                b'/' if self.peek_at(1) == Some(b'/') => {
+                    let start = self.pos;
+                    while let Some(c) = self.peek() {
+                        if c == b'\n' {
+                            break;
+                        }
+                        self.advance();
+                    }
+                    self.note_comment(start);
+                }
+                b'/' if self.peek_at(1) == Some(b'*') => {
+                    let start = self.pos;
+                    let line = self.line;
+                    let col = self.col;
+                    self.advance();
+                    self.advance();
+                    let mut depth = 1;
+                    while depth > 0 {
+                        match (self.peek(), self.peek_at(1)) {
+                            (Some(b'/'), Some(b'*')) => {
+                                self.advance();
+                                self.advance();
+                                depth += 1;
+                            }
+                            (Some(b'*'), Some(b'/')) => {
+                                self.advance();
+                                self.advance();
+                                depth -= 1;
+                            }
+                            (Some(_), _) => {
+                                self.advance();
+                            }
+                            (None, _) => {
+                                return Err(Diagnostic::new(
+                                    Span::new(self.file_id, start, self.pos, line, col),
+                                    &self.file_name,
+                                    "unterminated block comment",
+                                ));
+                            }
+                        }
+                    }
+                    self.note_comment(start);
+                }
+                b'"' => {
+                    tokens.push(self.lex_string()?);
+                }
+                b'r' if self.is_raw_string_start() => {
+                    tokens.push(self.lex_raw_string()?);
+                }
+                b'\'' if self.is_label_start() => {
+                    tokens.push(self.lex_label());
+                }
+                b'\'' => {
+                    tokens.push(self.lex_char()?);
+                }
+                b'0'..=b'9' => {
+                    tokens.push(self.lex_number()?);
+                }
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                    tokens.push(self.lex_ident());
+                }
+                _ => {
+                    tokens.push(self.lex_punct()?);
+                }
+            }
+        }
+        tokens.push(Token {
+            kind: TokenKind::Eof,
+            span: Span::new(self.file_id, self.pos, self.pos, self.line, self.col),
+        });
+        Ok(tokens)
+    }
+
+    fn lex_string(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        let line = self.line;
+        let col = self.col;
+        self.advance(); // opening "
+        let mut s = String::new();
+        while let Some(b) = self.advance() {
+            match b {
+                b'"' => {
+                    return Ok(Token {
+                        kind: TokenKind::Str(s),
+                        span: Span::new(self.file_id, start, self.pos, line, col),
+                    });
+                }
+                b'\\' => {
+                    let esc = self.advance().ok_or_else(|| {
+                        Diagnostic::new(
+                            Span::new(self.file_id, start, self.pos, line, col),
+                            &self.file_name,
+                            "unterminated escape sequence in string literal",
+                        )
+                    })?;
+                    match esc {
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        b'\\' => s.push('\\'),
+                        b'"' => s.push('"'),
+                        b'0' => s.push('\0'),
+                        b'x' => {
+                            let h1 = self.advance();
+                            let h2 = self.advance();
+                            let hex_val = |opt: Option<u8>| -> Option<u8> {
+                                match opt? {
+                                    b'0'..=b'9' => Some(opt? - b'0'),
+                                    b'a'..=b'f' => Some(opt? - b'a' + 10),
+                                    b'A'..=b'F' => Some(opt? - b'A' + 10),
+                                    _ => None,
+                                }
+                            };
+                            if let (Some(a), Some(b)) = (hex_val(h1), hex_val(h2)) {
+                                s.push(((a << 4) | b) as char);
+                            } else {
+                                return Err(Diagnostic::new(
+                                    Span::new(self.file_id, start, self.pos, line, col),
+                                    &self.file_name,
+                                    "invalid \\xHH hex escape in string literal",
+                                ));
+                            }
+                        }
+                        other => {
+                            return Err(Diagnostic::new(
+                                // The backslash's column: two to the left of where reading stopped.
+                                Span::new(self.file_id, self.pos - 2, self.pos, self.line, self.col.saturating_sub(2)),
+                                &self.file_name,
+                                format!("unknown escape sequence '\\{}'", other as char),
+                            ));
+                        }
+                    }
+                }
+                other => s.push(other as char),
+            }
+        }
+        Err(Diagnostic::new(
+            Span::new(self.file_id, start, self.pos, line, col),
+            &self.file_name,
+            "unterminated string literal",
+        ))
+    }
+
+    fn is_raw_string_start(&self) -> bool {
+        if self.peek() != Some(b'r') {
+            return false;
+        }
+        let mut offset = 1;
+        while self.peek_at(offset) == Some(b'#') {
+            offset += 1;
+        }
+        self.peek_at(offset) == Some(b'"')
+    }
+
+    fn lex_raw_string(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        let line = self.line;
+        let col = self.col;
+        self.advance(); // 'r'
+        let mut hashes = 0usize;
+        while self.peek() == Some(b'#') {
+            self.advance();
+            hashes += 1;
+        }
+        self.advance(); // opening '"'
+        let mut s = String::new();
+        while let Some(b) = self.advance() {
+            if b == b'"' {
+                let mut matched = true;
+                for i in 0..hashes {
+                    if self.peek_at(i) != Some(b'#') {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    for _ in 0..hashes {
+                        self.advance();
+                    }
+                    return Ok(Token {
+                        kind: TokenKind::Str(s),
+                        span: Span::new(self.file_id, start, self.pos, line, col),
+                    });
+                }
+            }
+            s.push(b as char);
+        }
+        Err(Diagnostic::new(
+            Span::new(self.file_id, start, self.pos, line, col),
+            &self.file_name,
+            "unterminated raw string literal",
+        ))
+    }
+
+    fn is_label_start(&self) -> bool {
+        if self.peek() != Some(b'\'') {
+            return false;
+        }
+        let first = match self.peek_at(1) {
+            Some(c) if c.is_ascii_alphabetic() || c == b'_' => c,
+            _ => return false,
+        };
+        let _ = first;
+        self.peek_at(2) != Some(b'\'')
+    }
+
+    fn lex_label(&mut self) -> Token {
+        let start = self.pos;
+        let line = self.line;
+        let col = self.col;
+        self.advance(); // '\''
+        let name_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        let name = String::from_utf8_lossy(&self.src[name_start..self.pos]).to_string();
+        Token {
+            kind: TokenKind::Label(name),
+            span: Span::new(self.file_id, start, self.pos, line, col),
+        }
+    }
+
+    fn lex_char(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        let line = self.line;
+        let col = self.col;
+        self.advance(); // opening '
+        let ch = match self.advance() {
+            Some(b'\\') => match self.advance() {
+                Some(b'n') => b'\n',
+                Some(b'r') => b'\r',
+                Some(b't') => b'\t',
+                Some(b'\\') => b'\\',
+                Some(b'\'') => b'\'',
+                Some(b'"') => b'"',
+                Some(b'0') => b'\0',
+                // `\xHH`: any byte, written as two hex digits, as in a string literal.
+                Some(b'x') => {
+                    let hex = |b: Option<u8>| -> Option<u8> {
+                        match b? {
+                            c @ b'0'..=b'9' => Some(c - b'0'),
+                            c @ b'a'..=b'f' => Some(c - b'a' + 10),
+                            c @ b'A'..=b'F' => Some(c - b'A' + 10),
+                            _ => None,
+                        }
+                    };
+                    let high = hex(self.advance());
+                    let low = hex(self.advance());
+                    match (high, low) {
+                        (Some(a), Some(b)) => (a << 4) | b,
+                        _ => {
+                            return Err(Diagnostic::new(
+                                Span::new(self.file_id, start, self.pos, line, col),
+                                &self.file_name,
+                                "invalid \\xHH hex escape in character literal",
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        Span::new(self.file_id, start, self.pos, line, col),
+                        &self.file_name,
+                        "invalid character escape",
+                    ));
+                }
+            },
+            Some(c) => c,
+            None => {
+                return Err(Diagnostic::new(
+                    Span::new(self.file_id, start, self.pos, line, col),
+                    &self.file_name,
+                    "unterminated character literal",
+                ));
+            }
+        };
+        if self.advance() != Some(b'\'') {
+            return Err(Diagnostic::new(
+                Span::new(self.file_id, start, self.pos, line, col),
+                &self.file_name,
+                "expected closing quote for character literal",
+            ));
+        }
+        Ok(Token {
+            kind: TokenKind::Char(ch),
+            span: Span::new(self.file_id, start, self.pos, line, col),
+        })
+    }
+
+    /// The error for a hex, binary or octal literal with more than 64 bits of digits, in
+    /// the words used for a decimal one.
+    fn literal_too_large(&self, start: usize, line: usize, col: usize) -> Diagnostic {
+        let text = String::from_utf8_lossy(&self.src[start..self.pos]);
+        Diagnostic::new(
+            Span::new(self.file_id, start, self.pos, line, col),
+            &self.file_name,
+            format!("integer literal '{text}' is too large for any integer type"),
+        )
+    }
+
+    fn lex_number(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        let tok = self.lex_number_digits()?;
+        // A number runs into nothing: `0b102`, `0x1fz` and `12abc` are mistakes, not a
+        // number followed by more.
+        if let Some(b) = self.peek()
+            && b.is_ascii_alphanumeric()
+        {
+            let binary = matches!(self.src.get(start..start + 2), Some(b"0b" | b"0B"));
+            let message = if binary && b.is_ascii_digit() {
+                format!("invalid binary digit '{}'", b as char)
+            } else {
+                format!("invalid character '{}' in number literal", b as char)
+            };
+            return Err(Diagnostic::new(
+                Span::new(self.file_id, self.pos, self.pos + 1, self.line, self.col),
+                &self.file_name,
+                message,
+            ));
+        }
+        Ok(tok)
+    }
+
+    fn lex_number_digits(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        let line = self.line;
+        let col = self.col;
+        if self.peek() == Some(b'0') && matches!(self.peek_at(1), Some(b'x' | b'X')) {
+            self.advance();
+            self.advance();
+            let mut val: u64 = 0;
+            let mut digits = 0;
+            let mut overflow = false;
+            while let Some(b) = self.peek() {
+                if b == b'_' {
+                    self.advance();
+                    continue;
+                }
+                let d = match b {
+                    b'0'..=b'9' => (b - b'0') as u64,
+                    b'a'..=b'f' => (b - b'a' + 10) as u64,
+                    b'A'..=b'F' => (b - b'A' + 10) as u64,
+                    _ => break,
+                };
+                // A digit that would not fit in 64 bits is counted, not dropped: the literal
+                // is refused below once all of it has been read.
+                overflow |= val >> 60 != 0;
+                val = (val << 4) | d;
+                digits += 1;
+                self.advance();
+            }
+            if overflow {
+                return Err(self.literal_too_large(start, line, col));
+            }
+            if digits == 0 {
+                return Err(Diagnostic::new(
+                    Span::new(self.file_id, start, self.pos, line, col),
+                    &self.file_name,
+                    "expected hex digits after 0x",
+                ));
+            }
+            return Ok(Token {
+                kind: int_token(val),
+                span: Span::new(self.file_id, start, self.pos, line, col),
+            });
+        }
+        if self.peek() == Some(b'0') && matches!(self.peek_at(1), Some(b'b' | b'B')) {
+            self.advance();
+            self.advance();
+            let mut val: u64 = 0;
+            let mut digits = 0;
+            let mut overflow = false;
+            while let Some(b) = self.peek() {
+                if b == b'_' {
+                    self.advance();
+                    continue;
+                }
+                match b {
+                    b'0' | b'1' => {
+                        overflow |= val >> 63 != 0;
+                        val = (val << 1) | ((b - b'0') as u64);
+                        digits += 1;
+                        self.advance();
+                    }
+                    _ => break,
+                }
+            }
+            if overflow {
+                return Err(self.literal_too_large(start, line, col));
+            }
+            if digits == 0 {
+                return Err(Diagnostic::new(
+                    Span::new(self.file_id, start, self.pos, line, col),
+                    &self.file_name,
+                    "expected binary digits after 0b",
+                ));
+            }
+            return Ok(Token {
+                kind: int_token(val),
+                span: Span::new(self.file_id, start, self.pos, line, col),
+            });
+        }
+        if self.peek() == Some(b'0') && matches!(self.peek_at(1), Some(b'o' | b'O')) {
+            self.advance();
+            self.advance();
+            let mut val: u64 = 0;
+            let mut digits = 0;
+            let mut overflow = false;
+            while let Some(b) = self.peek() {
+                if b == b'_' {
+                    self.advance();
+                    continue;
+                }
+                match b {
+                    b'0'..=b'7' => {
+                        overflow |= val >> 61 != 0;
+                        val = (val << 3) | ((b - b'0') as u64);
+                        digits += 1;
+                        self.advance();
+                    }
+                    b'8' | b'9' => {
+                        return Err(Diagnostic::new(
+                            Span::new(self.file_id, self.pos, self.pos + 1, self.line, self.col),
+                            &self.file_name,
+                            format!("invalid octal digit '{}'", b as char),
+                        ));
+                    }
+                    _ => break,
+                }
+            }
+            if overflow {
+                return Err(self.literal_too_large(start, line, col));
+            }
+            if digits == 0 {
+                return Err(Diagnostic::new(
+                    Span::new(self.file_id, start, self.pos, line, col),
+                    &self.file_name,
+                    "expected octal digits after 0o",
+                ));
+            }
+            return Ok(Token {
+                kind: int_token(val),
+                span: Span::new(self.file_id, start, self.pos, line, col),
+            });
+        }
+
+        let mut buf = String::new();
+        let mut is_float = false;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                buf.push(b as char);
+                self.advance();
+            } else if b == b'_' {
+                self.advance();
+            } else if b == b'.' && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                if is_float {
+                    break;
+                }
+                is_float = true;
+                buf.push('.');
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        // Optional scientific exponent: `e`/`E` followed by optional `+`/`-` and 1+ digits
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            buf.push('e');
+            self.advance();
+            if let Some(sign @ (b'+' | b'-')) = self.peek() {
+                buf.push(sign as char);
+                self.advance();
+            }
+            let mut exp_digits = 0usize;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    buf.push(b as char);
+                    exp_digits += 1;
+                    self.advance();
+                } else if b == b'_' {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if exp_digits == 0 {
+                return Err(Diagnostic::new(
+                    Span::new(self.file_id, start, self.pos, line, col),
+                    &self.file_name,
+                    "expected exponent digits in float literal",
+                ));
+            }
+        }
+        let span = Span::new(self.file_id, start, self.pos, line, col);
+        if is_float {
+            let v: f64 = buf.parse().map_err(|_| {
+                Diagnostic::new(span, &self.file_name, format!("invalid float literal '{buf}'"))
+            })?;
+            Ok(Token { kind: TokenKind::Float(v), span })
+        } else {
+            let kind = match buf.parse::<i64>() {
+                Ok(v) => TokenKind::Int(v),
+                Err(_) => TokenKind::UInt(buf.parse::<u64>().map_err(|_| {
+                    Diagnostic::new(
+                        span,
+                        &self.file_name,
+                        format!("integer literal '{buf}' is too large for any integer type"),
+                    )
+                })?),
+            };
+            Ok(Token { kind, span })
+        }
+    }
+
+    fn lex_ident(&mut self) -> Token {
+        let start = self.pos;
+        let line = self.line;
+        let col = self.col;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        let text = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
+        let kind = match text {
+            "up" => TokenKind::Up,
+            "use" => TokenKind::Use,
+            "extern" => TokenKind::Extern,
+            "fn" => TokenKind::Fn,
+            "type" => TokenKind::Type,
+            "let" => TokenKind::Let,
+            "var" => TokenKind::Var,
+            "threadlocal" => TokenKind::Threadlocal,
+            "if" => TokenKind::If,
+            "else" => TokenKind::Else,
+            "loop" => TokenKind::Loop,
+            "in" => TokenKind::In,
+            "match" => TokenKind::Match,
+            "defer" => TokenKind::Defer,
+            "errdefer" => TokenKind::ErrDefer,
+            "return" => TokenKind::Return,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
+            "try" => TokenKind::Try,
+            "catch" => TokenKind::Catch,
+            "ok" => TokenKind::Ok,
+            "err" => TokenKind::Err,
+            "as" => TokenKind::As,
+            "true" => TokenKind::True,
+            "false" => TokenKind::False,
+            "null" => TokenKind::Null,
+            _ => TokenKind::Ident(text.to_string()),
+        };
+        Token {
+            kind,
+            span: Span::new(self.file_id, start, self.pos, line, col),
+        }
+    }
+
+    /// How a reserved word is written, for the token it is lexed as; `None` for any other token.
+    pub fn reserved_word(kind: &TokenKind) -> Option<&'static str> {
+        Some(match kind {
+            TokenKind::Up => "up",
+            TokenKind::Use => "use",
+            TokenKind::Extern => "extern",
+            TokenKind::Fn => "fn",
+            TokenKind::Type => "type",
+            TokenKind::Let => "let",
+            TokenKind::Var => "var",
+            TokenKind::Threadlocal => "threadlocal",
+            TokenKind::If => "if",
+            TokenKind::Else => "else",
+            TokenKind::Loop => "loop",
+            TokenKind::In => "in",
+            TokenKind::Match => "match",
+            TokenKind::Defer => "defer",
+            TokenKind::ErrDefer => "errdefer",
+            TokenKind::Return => "return",
+            TokenKind::Break => "break",
+            TokenKind::Continue => "continue",
+            TokenKind::Try => "try",
+            TokenKind::Catch => "catch",
+            TokenKind::Ok => "ok",
+            TokenKind::Err => "err",
+            TokenKind::As => "as",
+            TokenKind::True => "true",
+            TokenKind::False => "false",
+            TokenKind::Null => "null",
+            _ => return None,
+        })
+    }
+
+    fn lex_punct(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        let line = self.line;
+        let col = self.col;
+        let b = self.advance().unwrap();
+        let next = self.peek();
+        let kind = match (b, next) {
+            (b'-', Some(b'>')) => { self.advance(); TokenKind::Arrow }
+            (b'=', Some(b'>')) => { self.advance(); TokenKind::FatArrow }
+            (b'=', Some(b'=')) => { self.advance(); TokenKind::EqEq }
+            (b'!', Some(b'=')) => { self.advance(); TokenKind::BangEq }
+            (b'<', Some(b'=')) => { self.advance(); TokenKind::LtEq }
+            (b'>', Some(b'=')) => { self.advance(); TokenKind::GtEq }
+            (b'<', Some(b'<')) => {
+                self.advance();
+                if self.peek() == Some(b'=') {
+                    self.advance();
+                    TokenKind::ShlEq
+                } else {
+                    TokenKind::Shl
+                }
+            }
+            (b'>', Some(b'>')) => {
+                self.advance();
+                if self.peek() == Some(b'=') {
+                    self.advance();
+                    TokenKind::ShrEq
+                } else {
+                    TokenKind::Shr
+                }
+            }
+            (b'&', Some(b'&')) => { self.advance(); TokenKind::AmpAmp }
+            (b'|', Some(b'|')) => { self.advance(); TokenKind::PipePipe }
+            (b'&', Some(b'=')) => { self.advance(); TokenKind::AmpEq }
+            (b'|', Some(b'=')) => { self.advance(); TokenKind::PipeEq }
+            (b'^', Some(b'=')) => { self.advance(); TokenKind::CaretEq }
+            (b'+', Some(b'%')) => {
+                self.advance();
+                if self.peek() == Some(b'=') { self.advance(); TokenKind::PlusPercentEq } else { TokenKind::PlusPercent }
+            }
+            (b'-', Some(b'%')) => {
+                self.advance();
+                if self.peek() == Some(b'=') { self.advance(); TokenKind::MinusPercentEq } else { TokenKind::MinusPercent }
+            }
+            (b'*', Some(b'%')) => {
+                self.advance();
+                if self.peek() == Some(b'=') { self.advance(); TokenKind::StarPercentEq } else { TokenKind::StarPercent }
+            }
+            (b'+', Some(b'=')) => { self.advance(); TokenKind::PlusEq }
+            (b'-', Some(b'=')) => { self.advance(); TokenKind::MinusEq }
+            (b'*', Some(b'=')) => { self.advance(); TokenKind::StarEq }
+            (b'/', Some(b'=')) => { self.advance(); TokenKind::SlashEq }
+            (b'%', Some(b'=')) => { self.advance(); TokenKind::PercentEq }
+            (b'.', Some(b'.')) => {
+                self.advance();
+                if self.peek() == Some(b'.') {
+                    self.advance();
+                    TokenKind::DotDotDot
+                } else if self.peek() == Some(b'=') {
+                    self.advance();
+                    TokenKind::DotDotEq
+                } else {
+                    TokenKind::DotDot
+                }
+            }
+            (b'.', Some(b'*')) => { self.advance(); TokenKind::DotStar }
+            (b'+', _) => TokenKind::Plus,
+            (b'-', _) => TokenKind::Minus,
+            (b'*', _) => TokenKind::Star,
+            (b'/', _) => TokenKind::Slash,
+            (b'%', _) => TokenKind::Percent,
+            (b'&', _) => TokenKind::Amp,
+            (b'|', _) => TokenKind::Pipe,
+            (b'^', _) => TokenKind::Caret,
+            (b'~', _) => TokenKind::Tilde,
+            (b'<', _) => TokenKind::Lt,
+            (b'>', _) => TokenKind::Gt,
+            (b'!', _) => TokenKind::Bang,
+            (b'?', _) => TokenKind::Question,
+            (b'=', _) => TokenKind::Eq,
+            (b'.', _) => TokenKind::Dot,
+            (b',', _) => TokenKind::Comma,
+            (b':', _) => TokenKind::Colon,
+            (b';', _) => TokenKind::Semi,
+            (b'(', _) => TokenKind::LParen,
+            (b')', _) => TokenKind::RParen,
+            (b'[', _) => TokenKind::LBracket,
+            (b']', _) => TokenKind::RBracket,
+            (b'{', _) => TokenKind::LBrace,
+            (b'}', _) => TokenKind::RBrace,
+            _ => {
+                return Err(Diagnostic::new(
+                    Span::new(self.file_id, start, self.pos, line, col),
+                    &self.file_name,
+                    format!("unexpected character '{}'", b as char),
+                ));
+            }
+        };
+        Ok(Token {
+            kind,
+            span: Span::new(self.file_id, start, self.pos, line, col),
+        })
+    }
+}
+
+/// The token for an integer literal written in hex, binary or octal. A value above the
+/// signed 64-bit range keeps its own kind, as a decimal one does, so that what was written
+/// is not mistaken for a negative number.
+fn int_token(value: u64) -> TokenKind {
+    match i64::try_from(value) {
+        Ok(v) => TokenKind::Int(v),
+        Err(_) => TokenKind::UInt(value),
+    }
+}

@@ -1,0 +1,406 @@
+// examples/self_compiler.str — Self-Hosting Milestone V:
+// End-to-End Native Expression Compiler written 100% in Strata!
+// Pipeline: Source String -> Lexer -> Pratt Parser (Arena AST) -> x86_64 Codegen -> Windows PE32+ .exe
+// Then executes the newly compiled native Windows .exe via std.proc and verifies the computed exit code.
+
+use std.io
+use std.mem
+use std.vec
+use std.bin
+use std.fs
+use std.proc
+use std.fmt
+use std.env
+use std.path
+
+// ---------------------------------------------------------------------------
+// 1. Lexer
+// ---------------------------------------------------------------------------
+
+type Tok =
+    | Num(i64)
+    | Op(u8)
+    | LParen
+    | RParen
+    | Eof
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn lex(src: str) -> vec.Vec[Tok] {
+    var out = vec.Vec.new[Tok](&mem.heap)
+    var i: i64 = 0
+    loop i < src.len {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if is_digit(c) {
+            var val: i64 = 0
+            loop i < src.len && is_digit(src[i]) {
+                val = val * 10 + ((src[i] - '0') as i64)
+                i += 1
+            }
+            out.push(Tok.Num(val))
+            continue
+        }
+        if c == '(' {
+            out.push(Tok.LParen)
+            i += 1
+            continue
+        }
+        if c == ')' {
+            out.push(Tok.RParen)
+            i += 1
+            continue
+        }
+        out.push(Tok.Op(c))
+        i += 1
+    }
+    out.push(Tok.Eof)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Arena-Allocated AST + Pratt Parser
+// ---------------------------------------------------------------------------
+
+type Expr =
+    | Num(i64)
+    | Neg(*Expr)
+    | Bin(u8, *Expr, *Expr)
+
+type Parser = {
+    toks: []Tok,
+    pos: i64,
+    arena: *mem.Arena,
+}
+
+fn alloc_expr(arena: *mem.Arena, e: Expr) -> *Expr {
+    let p = mem.alloc_bytes(arena, sizeof(Expr)) as *Expr
+    p.* = e
+    return p
+}
+
+fn op_prec(c: u8) -> i64 {
+    if c == '+' || c == '-' {
+        return 10
+    }
+    if c == '*' || c == '/' {
+        return 20
+    }
+    return 0
+}
+
+fn parse_expr(p: *Parser, min_prec: i64) -> *Expr {
+    // Prefix / primary
+    var prefix: ?*Expr = null
+    let tok = p.toks[p.pos]
+    match tok {
+        Tok.Num(v) => {
+            p.pos += 1
+            prefix = alloc_expr(p.arena, Expr.Num(v))
+        }
+        Tok.Op(c) => {
+            if c == '-' {
+                p.pos += 1
+                let inner = parse_expr(p, 30)
+                prefix = alloc_expr(p.arena, Expr.Neg(inner))
+            } else {
+                prefix = alloc_expr(p.arena, Expr.Num(0))
+            }
+        }
+        Tok.LParen => {
+            p.pos += 1
+            prefix = parse_expr(p, 1)
+            match p.toks[p.pos] {
+                Tok.RParen => { p.pos += 1 }
+                _ => {}
+            }
+        }
+        _ => {
+            prefix = alloc_expr(p.arena, Expr.Num(0))
+        }
+    }
+    // Every prefix form above sets it.
+    if prefix == null { unreachable() }
+    var lhs: *Expr = prefix
+
+    // Infix loop
+    loop {
+        let next = p.toks[p.pos]
+        var op_ch: u8 = 0
+        var prec: i64 = 0
+        match next {
+            Tok.Op(c) => {
+                op_ch = c
+                prec = op_prec(c)
+            }
+            _ => { break }
+        }
+        if prec < min_prec {
+            break
+        }
+        p.pos += 1
+        let rhs = parse_expr(p, prec + 1)
+        lhs = alloc_expr(p.arena, Expr.Bin(op_ch, lhs, rhs))
+    }
+    return lhs
+}
+
+// ---------------------------------------------------------------------------
+// 3. x86_64 Machine-Code Generator (evaluates AST into RAX)
+// ---------------------------------------------------------------------------
+
+fn emit_expr(w: *bin.Writer, e: *Expr) {
+    match e.* {
+        Expr.Num(v) => {
+            // mov rax, imm64 (48 B8 <u64>)
+            w.write_u8(0x48)
+            w.write_u8(0xb8)
+            w.write_u64_le(v as u64)
+        }
+        Expr.Neg(inner) => {
+            emit_expr(w, inner)
+            // neg rax (48 F7 D8)
+            w.write_u8(0x48)
+            w.write_u8(0xf7)
+            w.write_u8(0xd8)
+        }
+        Expr.Bin(op, lhs, rhs) => {
+            emit_expr(w, lhs)
+            w.write_u8(0x50) // push rax
+            emit_expr(w, rhs)
+            // mov rcx, rax (48 89 C1)
+            w.write_u8(0x48)
+            w.write_u8(0x89)
+            w.write_u8(0xc1)
+            w.write_u8(0x58) // pop rax
+
+            if op == '+' {
+                // add rax, rcx (48 01 C8)
+                w.write_u8(0x48)
+                w.write_u8(0x01)
+                w.write_u8(0xc8)
+            } else if op == '-' {
+                // sub rax, rcx (48 29 C8)
+                w.write_u8(0x48)
+                w.write_u8(0x29)
+                w.write_u8(0xc8)
+            } else if op == '*' {
+                // imul rax, rcx (48 0F AF C1)
+                w.write_u8(0x48)
+                w.write_u8(0x0f)
+                w.write_u8(0xaf)
+                w.write_u8(0xc1)
+            } else if op == '/' {
+                // cqo (48 99); idiv rcx (48 F7 F9)
+                w.write_u8(0x48)
+                w.write_u8(0x99)
+                w.write_u8(0x48)
+                w.write_u8(0xf7)
+                w.write_u8(0xf9)
+            }
+        }
+    }
+}
+
+fn compile_to_x86_64(ast: *Expr) -> bin.Writer {
+    var code = bin.Writer.new(&mem.heap, 256)
+    emit_expr(&code, ast)
+
+    // mov rcx, rax (pass result as ExitProcess uExitCode)
+    code.write_u8(0x48)
+    code.write_u8(0x89)
+    code.write_u8(0xc1)
+    // sub rsp, 40 (Win64 shadow space + 16-byte stack alignment)
+    code.write_u8(0x48)
+    code.write_u8(0x83)
+    code.write_u8(0xec)
+    code.write_u8(40)
+    // call qword ptr [rip + disp32] -> IAT[0] at RVA 0x2000
+    let next_rva = 0x1000 + code.len() + 6
+    let disp = (0x2000 - next_rva) as u32
+    code.write_u8(0xff)
+    code.write_u8(0x15)
+    code.write_u32_le(disp)
+    // ret
+    code.write_u8(0xc3)
+    return code
+}
+
+// ---------------------------------------------------------------------------
+// 4. Native Windows PE32+ Linker
+// ---------------------------------------------------------------------------
+
+fn write_pad_to(w: *bin.Writer, target_len: i64) {
+    let cur = w.len()
+    if cur < target_len {
+        w.write_zeros(target_len - cur)
+    }
+}
+
+fn write_sec_name(w: *bin.Writer, name: str) {
+    w.write_str(name)
+    if name.len < 8 {
+        w.write_zeros(8 - name.len)
+    }
+}
+
+fn link_pe64(text_bytes: []u8) -> bin.Writer {
+    var w = bin.Writer.new(&mem.heap, 1536)
+
+    // DOS Header + PE Signature + COFF Header
+    w.write_u16_le(0x5a4d)
+    w.write_zeros(58)
+    w.write_u32_le(0x40)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x0022)
+
+    // PE32+ Optional Header
+    w.write_u16_le(0x020b)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x140000000)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x200)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0)
+    w.write_u16_le(3)
+    w.write_u16_le(0x0100)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+
+    // Data Directories: [1] Import Table (0x2020, 40), [12] IAT (0x2000, 16)
+    w.write_zeros(8)
+    w.write_u32_le(0x2020)
+    w.write_u32_le(40)
+    w.write_zeros(80)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(16)
+    w.write_zeros(24)
+
+    // Section Table: .text & .rdata
+    write_sec_name(&w, ".text")
+    w.write_u32_le(text_bytes.len as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0x200)
+    w.write_zeros(12)
+    w.write_u32_le(0x60000020)
+
+    write_sec_name(&w, ".rdata")
+    w.write_u32_le(0x80)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0x400)
+    w.write_zeros(12)
+    w.write_u32_le(0x40000040)
+
+    write_pad_to(&w, 0x200)
+
+    // .text
+    w.write_bytes(text_bytes)
+    write_pad_to(&w, 0x400)
+
+    // .rdata (IAT + ILT + Import Directory for kernel32.dll!ExitProcess)
+    w.write_u64_le(0x2060)
+    w.write_u64_le(0)
+    w.write_u64_le(0x2060)
+    w.write_u64_le(0)
+    w.write_u32_le(0x2010)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x2050)
+    w.write_u32_le(0x2000)
+    write_pad_to(&w, 0x450)
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    write_pad_to(&w, 0x460)
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+    write_pad_to(&w, 0x600)
+    return w
+}
+
+up fn main() -> i64 {
+    var arena = mem.Arena.pages(32768)
+    defer arena.destroy()
+
+    let expr_src = "(10 + 4) * 3 + (100 - 40) / 6"
+    var toks = lex(expr_src)
+    defer toks.free()
+
+    var parser = Parser {
+        toks: toks.slice(),
+        pos: 0,
+        arena: &arena,
+    }
+    let ast = parse_expr(&parser, 1)
+
+    var code = compile_to_x86_64(ast)
+    defer code.free()
+
+    let text = code.bytes()
+    var pe = link_pe64(text)
+    defer pe.free()
+
+    let exe_bytes = pe.bytes()
+    // Written to the temporary folder and started by its full path, so it does not
+    // depend on Windows searching the current folder for programs.
+    var out_arena = mem.Arena.pages(4096)
+    defer out_arena.destroy()
+    let out_dir = fs.temp_dir(&out_arena) catch {
+        io.eprintln("failed to find the temporary folder")
+        return 9
+    }
+    var out_name = fmt.StringBuilder.new(&mem.heap)
+    defer out_name.free()
+    out_name.push_str("strata_self_compiled_52_")
+    out_name.push_i64(env.pid() as i64)
+    out_name.push_str(".exe")
+    let out_path = path.join(out_dir, out_name.as_str(), &out_arena)
+    let _ = fs.write_file(out_path, exe_bytes.ptr[0..exe_bytes.len]) catch {
+        io.eprintln("failed to write compiled exe")
+        return 1
+    }
+    defer fs.delete_file(out_path)
+
+    let exit_code = proc.run(out_path) catch {
+        io.eprintln("failed to run compiled exe")
+        return 2
+    }
+
+    assert(exit_code == 52)
+    io.print("Self-compiled ")
+    io.print_i64(text.len)
+    io.print(" bytes x86_64 -> exit code ")
+    io.println_i64(exit_code)
+    return 0
+}

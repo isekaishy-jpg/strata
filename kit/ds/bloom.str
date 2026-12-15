@@ -1,0 +1,155 @@
+//! Space-efficient probabilistic Bloom filter built on `std.bitset` and `std.hash.siphash24`.
+//! Uses Kirsch-Mitzenmacher double hashing (`h_i = (h1 + i * h2) % m`) with two independent SipHash-2-4 passes.
+
+use std.bitset
+use std.hash
+use std.mem
+use std.fmt
+test use std.testing
+
+up type BloomFilter = {
+    bits: bitset.BitSet,
+    num_hashes: i64,
+    k0: u64,
+    k1: u64,
+    count: i64,
+}
+
+/// Create a Bloom filter with `num_bits` bits, `num_hashes` hash probes, and explicit 128-bit SipHash seed.
+up fn BloomFilter.new_seeded(alloc: mem.Allocator, num_bits: i64, num_hashes: i64, k0: u64, k1: u64) -> BloomFilter {
+    let m = if num_bits < 64 { 64 } else { num_bits }
+    let k = if num_hashes < 1 { 1 } else { num_hashes }
+    return BloomFilter {
+        bits: bitset.BitSet.new(alloc, m),
+        num_hashes: k,
+        k0: k0,
+        k1: k1,
+        count: 0,
+    }
+}
+
+/// Create a Bloom filter with `num_bits` bits and `num_hashes` hash probes using default SipHash keys.
+up fn BloomFilter.new(alloc: mem.Allocator, num_bits: i64, num_hashes: i64) -> BloomFilter {
+    return BloomFilter.new_seeded(alloc, num_bits, num_hashes, 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9)
+}
+
+/// Free the underlying bitset memory.
+up fn BloomFilter.free(bf: *BloomFilter) {
+    bf.bits.free()
+    bf.count = 0
+}
+
+/// Reset all bits to zero and reset inserted item count.
+up fn BloomFilter.clear(bf: *BloomFilter) {
+    bf.bits.clear()
+    bf.count = 0
+}
+
+/// Insert a raw byte slice into the Bloom filter.
+up fn BloomFilter.add_bytes(bf: *BloomFilter, data: []u8) {
+    let m = bf.bits.num_bits as u64
+    let h1 = hash.siphash24(bf.k0, bf.k1, data)
+    let h2 = hash.siphash24(bf.k0 ^ 0x5555555555555555, bf.k1 ^ 0xaaaaaaaaaaaaaaaa, data) | 1
+    loop i in 0..bf.num_hashes {
+        bf.bits.insert(((h1 +% (i as u64) *% h2) % m) as i64)
+    }
+    bf.count += 1
+}
+
+/// Insert a string into the Bloom filter.
+up fn BloomFilter.add(bf: *BloomFilter, s: str) {
+    bf.add_bytes(s.ptr[0..s.len])
+}
+
+/// Query whether a raw byte slice may be in the set (false = definitely absent, true = probably present).
+up fn BloomFilter.contains_bytes(bf: *BloomFilter, data: []u8) -> bool {
+    let m = bf.bits.num_bits as u64
+    let h1 = hash.siphash24(bf.k0, bf.k1, data)
+    let h2 = hash.siphash24(bf.k0 ^ 0x5555555555555555, bf.k1 ^ 0xaaaaaaaaaaaaaaaa, data) | 1
+    loop i in 0..bf.num_hashes {
+        if !bf.bits.contains(((h1 +% (i as u64) *% h2) % m) as i64) { return false }
+    }
+    return true
+}
+
+/// Query whether a string may be in the set.
+up fn BloomFilter.contains(bf: *BloomFilter, s: str) -> bool {
+    return bf.contains_bytes(s.ptr[0..s.len])
+}
+
+/// Count the number of set bits (hardware `popcnt` accelerated via `std.bitset`).
+up fn BloomFilter.bits_set(bf: *BloomFilter) -> i64 {
+    return bf.bits.len()
+}
+
+/// Merge `src` into `dst` via bitwise OR. Returns `false` if bit lengths or hash counts differ.
+up fn BloomFilter.union(dst: *BloomFilter, src: *BloomFilter) -> bool {
+    if dst.bits.num_bits != src.bits.num_bits || dst.num_hashes != src.num_hashes {
+        return false
+    }
+    dst.bits.union_with(&src.bits)
+    dst.count += src.count
+    return true
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "bloom" {
+    var bf = BloomFilter.new(&testing.alloc, 2048, 5)
+    defer bf.free()
+
+    assert(bf.bits_set() == 0)
+    assert(!bf.contains("strata"))
+
+    // Insert 50 keys -> zero false negatives
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    loop i in 0..50 {
+        sb.clear()
+        sb.push_str("key_")
+        sb.push_i64(i)
+        bf.add(sb.as_str())
+    }
+    assert(bf.count == 50)
+    assert(bf.bits_set() > 100)
+
+    loop i in 0..50 {
+        sb.clear()
+        sb.push_str("key_")
+        sb.push_i64(i)
+        assert(bf.contains(sb.as_str()))
+    }
+
+    // Check 50 disjoint keys -> expect near-zero false positives (< 2)
+    var fp: i64 = 0
+    loop i in 1000..1050 {
+        sb.clear()
+        sb.push_str("absent_")
+        sb.push_i64(i)
+        if bf.contains(sb.as_str()) {
+            fp += 1
+        }
+    }
+    assert(fp <= 2)
+
+    // Union of two filters
+    var bf2 = BloomFilter.new(&testing.alloc, 2048, 5)
+    defer bf2.free()
+    bf2.add("alpha_union")
+    assert(!bf.contains("alpha_union"))
+    assert(bf.union(&bf2))
+    assert(bf.contains("alpha_union"))
+    assert(bf.contains("key_0"))
+
+    // Mismatched union rejected
+    var small = BloomFilter.new(&testing.alloc, 128, 3)
+    defer small.free()
+    assert(!bf.union(&small))
+
+    // Clear resets state completely
+    bf.clear()
+    assert(bf.count == 0 && bf.bits_set() == 0)
+    assert(!bf.contains("key_0"))
+}

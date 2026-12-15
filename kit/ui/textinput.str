@@ -1,0 +1,100 @@
+//! Shared commands, committed character input and inline composition for focused editors.
+use kit.text.edit
+use kit.text.font
+use kit.window.event
+use kit.window.clipboard
+use std.utf8
+use std.mem
+use kit.text.lines
+
+up type Response = { handled: bool = false, changed: bool = false }
+
+/// The original word stays selected when a drag reverses direction. `revision` is the
+/// editor's revision when the drag began, null before any.
+up type WordDrag = {
+    origin: font.ByteRange = font.ByteRange {}, revision: ?i64 = null, x: i64 = 0, y: i64 = 0,
+}
+/// Whether a word drag began on `e` and nothing has edited it since.
+up fn WordDrag.following(self: *WordDrag, e: *edit.Editor) -> bool {
+    let began = self.revision
+    return began != null && began == e.revision
+}
+up fn WordDrag.select(self: *WordDrag, e: *edit.Editor, word: ?font.ByteRange, x: i64, y: i64, begin: bool) -> bool {
+    let span = word
+    if span == null { return false }
+    if begin {
+        self.origin = span
+        self.revision = e.revision
+    } else if !self.following(e) || (x == self.x && y == self.y) { return false }
+    self.x = x
+    self.y = y
+    let backward = span.start < self.origin.start
+    e.value.anchor = if backward { self.origin.end } else { self.origin.start }
+    e.value.caret = if backward { span.start } else { span.end }
+    e.value.upstream = !backward
+    return true
+}
+
+/// Insert decoded clipboard text as one edit. Single-line fields take the first line.
+up fn paste(e: *edit.Editor, text: *clipboard.Text) -> bool {
+    if e.multiline { return text.value.len > 0 && e.insert(text.value) }
+    var n: i64 = 0
+    var tabs = false
+    loop n < text.value.len && lines.hard_break_bytes(text.value, n) == 0 {
+        if text.value[n] == 9 { tabs = true }
+        n += 1
+    }
+    if n == 0 { return false }
+    if !tabs { return e.insert(text.value.ptr[0..n]) }
+    let copy = mem.alloc_temp(n)
+    defer mem.free_temp(copy as ?*u8)
+    loop i in 0..n { copy[i] = if text.value[i] == 9 { 32 as u8 } else { text.value[i] } }
+    return e.insert(copy[0..n])
+}
+
+up fn shortcut(e: *edit.Editor, key: event.Key, mods: event.Mods, hwnd: ?*u8) -> Response {
+    if (mods & (event.MOD_ALT | event.MOD_SUPER)) != 0 { return Response {} }
+    let ctrl = (mods & event.MOD_CTRL) != 0
+    let shift = (mods & event.MOD_SHIFT) != 0
+    var r = Response { handled: true }
+    if ctrl && key == event.A { e.select_all()
+        return r }
+    if ctrl && key == event.Z {
+        r.changed = if shift { e.redo() } else { e.undo() }
+        return r
+    }
+    if ctrl && key == event.Y { r.changed = e.redo()
+        return r }
+    if ctrl && (key == event.C || key == event.X) {
+        let s = e.value.selection()
+        if s.len > 0 && clipboard.write(hwnd, s) && key == event.X { r.changed = e.insert("") }
+        return r
+    }
+    if ctrl && key == event.V {
+        var text = clipboard.Text.new(&mem.heap)
+        defer text.free()
+        if clipboard.read(hwnd, &text) { r.changed = paste(e, &text) }
+        return r
+    }
+    return Response {}
+}
+
+up fn text_event(e: *edit.Editor, ev: event.Event) -> Response {
+    var r = Response { handled: true }
+    match ev.kind {
+        event.EventKind.ImeStarted => e.composing = true
+        event.EventKind.ImePreedit(s, cursor) => e.preedit(s, cursor)
+        event.EventKind.ImeCommit(s) => { if s.len > 0 { r.changed = e.insert(s) }
+            e.cancel_composition() }
+        event.EventKind.ImeEnded => e.cancel_composition()
+        event.EventKind.Char(cp) => {
+            if !e.composing && cp >= 32 && cp != 127 && ((ev.mods & event.MOD_CTRL) == 0 || (ev.mods & event.MOD_ALT) != 0) {
+                var bytes: [4]u8 = [0; 4]
+                let n = utf8.encode_cp(cp, &bytes[0]) catch { return r }
+                r.changed = e.insert(bytes[0..n])
+            }
+        }
+        _ => return Response {}
+    }
+    return r
+}

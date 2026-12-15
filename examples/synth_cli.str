@@ -1,0 +1,109 @@
+//! Offline CLI tool for `kit.synth` and `kit.music` (Phase 8).
+//!
+//! Commands:
+//!   strata run examples/synth_cli.str -- list
+//!   strata run examples/synth_cli.str -- audition <PresetName> <out.wav>
+//!   strata run examples/synth_cli.str -- generate <seed> <out.wav>
+//!   strata run examples/synth_cli.str -- regen-melody <seed> <melody_seed> <out.wav>
+//!   strata run examples/synth_cli.str -- render-score <in.sscore> <out.wav>
+
+use std.mem
+use std.env
+use std.fmt
+use std.fs
+use std.str as sstr
+use kit.synth.engines as seng
+use kit.synth.source as ssrc
+use kit.music.score as msc
+use kit.music.gen as mgen
+use kit.music.player as mplay
+use kit.music.midi as mmidi
+
+fn parse_u64(s: str, fb: u64) -> u64 {
+    if s.len == 0 { return fb }
+    var v: u64 = 0
+    var ok_d = false
+    loop i in 0..s.len {
+        let c = s[i]
+        if c >= 48 && c <= 57 {
+            v = v * 10 + ((c - 48) as u64)
+            ok_d = true
+        } else { break }
+    }
+    return if ok_d { v } else { fb }
+}
+
+up fn main() -> i64 {
+    var args = env.args(&mem.heap)
+    defer args.free()
+    if args.len < 2 {
+        fmt.println("Usage: synth_cli <list | audition <name> <out.wav> | generate <seed> <out.wav> | regen-melody <seed> <mseed> <out.wav> | render-score <in.sscore> <out.wav>>")
+        return 0
+    }
+    let cmd = args.ptr[1]
+    if sstr.eq(cmd, "list") {
+        fmt.println("Built-in presets ({}):", seng.PRESET_COUNT)
+        loop i in 0..seng.PRESET_COUNT {
+            let p = seng.preset_by_index(i)
+            fmt.println("  {:2}: {} [{}]", i, p.name, seng.engine_kind_name(p.engine))
+        }
+        return 0
+    } else if sstr.eq(cmd, "audition") && args.len >= 4 {
+        let pname = args.ptr[2]
+        let out_path = args.ptr[3]
+        let maybe = seng.preset_by_name(pname)
+        if maybe == null {
+            fmt.println("Unknown preset: {}", pname)
+            return 1
+        }
+        let sr: i64 = 48000
+        let total = sr * 2
+        let buf = mem.alloc_array[f32](&mem.heap, total * 2)
+        defer mem.free_array[f32](&mem.heap, buf, total * 2)
+        var synth = seng.PolySynth.init(&mem.heap, sr, 16)
+        defer synth.free()
+        synth.active_patch = maybe
+        synth.note_on(62, 0.85, -0.15)
+        synth.render_frames(buf, 24000, 0)
+        synth.note_on(65, 0.80, 0.05)
+        synth.render_frames(&buf[24000 * 2], 24000, 24000)
+        synth.note_on(69, 0.90, 0.15)
+        synth.render_frames(&buf[48000 * 2], 24000, 48000)
+        synth.all_notes_off()
+        synth.render_frames(&buf[72000 * 2], 24000, 72000)
+        let st = ssrc.write_wav_f32(&mem.heap, out_path, buf, total, 2, sr, -1.2) catch { return 2 }
+        fmt.println("Auditioned {} -> {} (peak_dbfs={} rms_dbfs={})", pname, out_path, st.peak_dbfs, st.rms_dbfs)
+        return 0
+    } else if sstr.eq(cmd, "generate") && args.len >= 4 {
+        let seed = parse_u64(args.ptr[2], 1001)
+        let out_path = args.ptr[3]
+        let br = mgen.MusicBrief { title: "CliGenerated", seed: seed, bars: 16 }
+        var sc = mgen.generate(&mem.heap, br)
+        defer sc.free()
+        let st = mplay.render_score_to_wav(&mem.heap, &sc, out_path, 48000, 2.0, -1, 0.25, 0.12, true, -1.2)
+        fmt.println("Generated seed={} -> {} (dur={}s peak_dbfs={})", seed, out_path, st.duration_s, st.peak_dbfs)
+        return 0
+    } else if sstr.eq(cmd, "regen-melody") && args.len >= 5 {
+        let seed = parse_u64(args.ptr[2], 1001)
+        let mseed = parse_u64(args.ptr[3], 7777)
+        let out_path = args.ptr[4]
+        let br = mgen.MusicBrief { title: "CliRegenMelody", seed: seed, melody_seed: mseed, bars: 16 }
+        var sc = mgen.generate(&mem.heap, br)
+        defer sc.free()
+        let st = mplay.render_score_to_wav(&mem.heap, &sc, out_path, 48000, 2.0, -1, 0.25, 0.12, true, -1.2)
+        fmt.println("Regenerated melody (seed={} mseed={}) -> {} (dur={}s peak_dbfs={})", seed, mseed, out_path, st.duration_s, st.peak_dbfs)
+        return 0
+    } else if sstr.eq(cmd, "render-score") && args.len >= 4 {
+        let in_path = args.ptr[2]
+        let out_path = args.ptr[3]
+        let txt = fs.read_file(in_path, &mem.heap) catch { fmt.println("Cannot read {}", in_path); return 3 }
+        defer mem.heap.free(txt.ptr, txt.len as u64, 8)
+        var sc = msc.Score.from_text(&mem.heap, txt as str)
+        defer sc.free()
+        let st = mplay.render_score_to_wav(&mem.heap, &sc, out_path, 48000, 2.5, -1, 0.25, 0.12, true, -1.2)
+        fmt.println("Rendered {} -> {} (notes={} dur={}s peak_dbfs={})", in_path, out_path, sc.notes.len, st.duration_s, st.peak_dbfs)
+        return 0
+    }
+    fmt.println("Unknown command or missing args: {}", cmd)
+    return 1
+}

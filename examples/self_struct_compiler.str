@@ -1,0 +1,866 @@
+// examples/self_struct_compiler.str — Self-Hosting Milestone XI:
+// Struct-Capable Native x86_64 PE32+ Compiler written 100% in Strata!
+// Compiles user-defined `type Struct = { f0, f1, ... }` declarations, stack-allocated
+// struct locals (`var p = Point { x: 10, y: 20 }`), `p.field` reads and writes,
+// functions, `if`, `loop`, and arithmetic directly into a standalone runnable Windows PE32+ `.exe`!
+
+use std.io
+use std.mem
+use std.vec
+use std.map
+use std.fmt
+use std.str as sutil
+use std.bin
+use std.fs
+use std.proc
+use std.env
+use std.path
+
+// ---------------------------------------------------------------------------
+// 1. Lexer
+// ---------------------------------------------------------------------------
+
+type Tok =
+    | Num(i64)
+    | Ident(str)
+    | KwType
+    | KwFn
+    | KwVar
+    | KwIf
+    | KwLoop
+    | KwReturn
+    | Plus
+    | Minus
+    | Star
+    | Slash
+    | Eq
+    | EqEq
+    | Ne
+    | Lt
+    | Le
+    | Gt
+    | Ge
+    | Dot
+    | Colon
+    | Comma
+    | LParen
+    | RParen
+    | LBrace
+    | RBrace
+    | Eof
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_alpha(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn lex(src: str) -> vec.Vec[Tok] {
+    var out = vec.Vec.new[Tok](&mem.heap)
+    var i: i64 = 0
+    loop i < src.len {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if is_digit(c) {
+            var v: i64 = 0
+            loop i < src.len && is_digit(src[i]) {
+                v = v * 10 + ((src[i] - '0') as i64)
+                i += 1
+            }
+            out.push(Tok.Num(v))
+            continue
+        }
+        if is_alpha(c) {
+            let start = i
+            loop i < src.len && (is_alpha(src[i]) || is_digit(src[i])) {
+                i += 1
+            }
+            let word = src[start..i]
+            if sutil.eq(word, "type") {
+                out.push(Tok.KwType)
+            } else if sutil.eq(word, "fn") {
+                out.push(Tok.KwFn)
+            } else if sutil.eq(word, "var") {
+                out.push(Tok.KwVar)
+            } else if sutil.eq(word, "if") {
+                out.push(Tok.KwIf)
+            } else if sutil.eq(word, "loop") {
+                out.push(Tok.KwLoop)
+            } else if sutil.eq(word, "return") {
+                out.push(Tok.KwReturn)
+            } else {
+                out.push(Tok.Ident(word))
+            }
+            continue
+        }
+        let next: u8 = if i + 1 < src.len { src[i + 1] } else { 0 }
+        if c == '=' && next == '=' {
+            out.push(Tok.EqEq)
+            i += 2
+        } else if c == '!' && next == '=' {
+            out.push(Tok.Ne)
+            i += 2
+        } else if c == '<' && next == '=' {
+            out.push(Tok.Le)
+            i += 2
+        } else if c == '>' && next == '=' {
+            out.push(Tok.Ge)
+            i += 2
+        } else if c == '=' {
+            out.push(Tok.Eq)
+            i += 1
+        } else if c == '<' {
+            out.push(Tok.Lt)
+            i += 1
+        } else if c == '>' {
+            out.push(Tok.Gt)
+            i += 1
+        } else if c == '+' {
+            out.push(Tok.Plus)
+            i += 1
+        } else if c == '-' {
+            out.push(Tok.Minus)
+            i += 1
+        } else if c == '*' {
+            out.push(Tok.Star)
+            i += 1
+        } else if c == '/' {
+            out.push(Tok.Slash)
+            i += 1
+        } else if c == '.' {
+            out.push(Tok.Dot)
+            i += 1
+        } else if c == ':' {
+            out.push(Tok.Colon)
+            i += 1
+        } else if c == ',' {
+            out.push(Tok.Comma)
+            i += 1
+        } else if c == '(' {
+            out.push(Tok.LParen)
+            i += 1
+        } else if c == ')' {
+            out.push(Tok.RParen)
+            i += 1
+        } else if c == '{' {
+            out.push(Tok.LBrace)
+            i += 1
+        } else if c == '}' {
+            out.push(Tok.RBrace)
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    out.push(Tok.Eof)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Struct-Capable x86_64 Compiler
+// ---------------------------------------------------------------------------
+
+type Compiler = {
+    toks: []Tok,
+    pos: i64,
+    code: bin.Writer,
+    arena: *mem.Arena,
+    struct_fields: map.StrMap[i64],
+    field_offsets: map.StrMap[i64],
+    fns: map.StrMap[i64],
+    vars: map.StrMap[i64],
+    var_type: map.StrMap[str],
+    next_slot: i64,
+}
+
+fn make_field_key(arena: *mem.Arena, sname: str, fname: str) -> str {
+    let total = sname.len + 1 + fname.len
+    let buf = mem.alloc_bytes(arena, total + 1)
+    mem.copy_bytes(buf, sname.ptr, sname.len)
+    buf[sname.len] = '.'
+    mem.copy_bytes(&buf[sname.len + 1], fname.ptr, fname.len)
+    buf[total] = 0
+    return buf[0..total]
+}
+
+fn patch_i32_le(c: *Compiler, off: i64, val: i64) {
+    let v = val as u64
+    let ptr = c.code.buf.ptr
+    ptr[off + 0] = (v & 0xff) as u8
+    ptr[off + 1] = ((v >> 8) & 0xff) as u8
+    ptr[off + 2] = ((v >> 16) & 0xff) as u8
+    ptr[off + 3] = ((v >> 24) & 0xff) as u8
+}
+
+fn emit_load_rbp(c: *Compiler, disp: i64) {
+    // mov rax, [rbp + disp32] (48 8B 85 <disp32>)
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x8b)
+    c.code.write_u8(0x85)
+    c.code.write_u32_le(disp as u32)
+}
+
+fn emit_store_rbp(c: *Compiler, disp: i64) {
+    // mov [rbp + disp32], rax (48 89 85 <disp32>)
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x89)
+    c.code.write_u8(0x85)
+    c.code.write_u32_le(disp as u32)
+}
+
+fn emit_epilogue(c: *Compiler) {
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x89)
+    c.code.write_u8(0xec)
+    c.code.write_u8(0x5d)
+    c.code.write_u8(0xc3)
+}
+
+fn emit_call_rel32(c: *Compiler, target_off: i64) {
+    c.code.write_u8(0xe8)
+    let patch_off = c.code.len()
+    c.code.write_u32_le(0)
+    patch_i32_le(c, patch_off, target_off - (patch_off + 4))
+}
+
+fn bin_prec(tok: Tok) -> i64 {
+    return match tok {
+        Tok.EqEq | Tok.Ne | Tok.Lt | Tok.Le | Tok.Gt | Tok.Ge => 5
+        Tok.Plus | Tok.Minus => 10
+        Tok.Star | Tok.Slash => 20
+        _ => 0
+    }
+}
+
+fn is_dot(t: Tok) -> bool {
+    return match t {
+        Tok.Dot => true
+        _ => false
+    }
+}
+
+fn is_lbrace(t: Tok) -> bool {
+    return match t {
+        Tok.LBrace => true
+        _ => false
+    }
+}
+
+fn is_rbrace(t: Tok) -> bool {
+    return match t {
+        Tok.RBrace => true
+        _ => false
+    }
+}
+
+fn is_lparen(t: Tok) -> bool {
+    return match t {
+        Tok.LParen => true
+        _ => false
+    }
+}
+
+fn is_rparen(t: Tok) -> bool {
+    return match t {
+        Tok.RParen => true
+        _ => false
+    }
+}
+
+fn is_comma(t: Tok) -> bool {
+    return match t {
+        Tok.Comma => true
+        _ => false
+    }
+}
+
+fn compile_expr(c: *Compiler, min_prec: i64) {
+    match c.toks[c.pos] {
+        Tok.Num(v) => {
+            c.pos += 1
+            c.code.write_u8(0x48)
+            c.code.write_u8(0xb8)
+            c.code.write_u64_le(v as u64)
+        }
+        Tok.Ident(name) => {
+            c.pos += 1
+            if is_dot(c.toks[c.pos]) {
+                // Struct field read: `name.field`
+                c.pos += 1
+                let fname = match c.toks[c.pos] {
+                    Tok.Ident(s) => s
+                    _ => ""
+                }
+                c.pos += 1
+                let base_disp_found = c.vars.get(name)
+                let base_disp = if base_disp_found != null { base_disp_found } else { -8 }
+                let sname_found = c.var_type.get(name)
+                let sname = if sname_found != null { sname_found } else { "" }
+                let fkey = make_field_key(c.arena, sname, fname)
+                let foff_found = c.field_offsets.get(fkey)
+                let foff = if foff_found != null { foff_found } else { 0 }
+                emit_load_rbp(c, base_disp + foff)
+            } else if is_lparen(c.toks[c.pos]) {
+                c.pos += 1
+                var argc: i64 = 0
+                if !is_rparen(c.toks[c.pos]) {
+                    loop {
+                        compile_expr(c, 1)
+                        c.code.write_u8(0x50)
+                        argc += 1
+                        if is_comma(c.toks[c.pos]) {
+                            c.pos += 1
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if is_rparen(c.toks[c.pos]) {
+                    c.pos += 1
+                }
+                if argc >= 2 {
+                    c.code.write_u8(0x5a)
+                }
+                if argc >= 1 {
+                    c.code.write_u8(0x59)
+                }
+                let target_found = c.fns.get(name)
+                let target = if target_found != null { target_found } else { 0 }
+                emit_call_rel32(c, target)
+            } else {
+                let disp_found = c.vars.get(name)
+                let disp = if disp_found != null { disp_found } else { -8 }
+                emit_load_rbp(c, disp)
+            }
+        }
+        Tok.LParen => {
+            c.pos += 1
+            compile_expr(c, 1)
+            if is_rparen(c.toks[c.pos]) {
+                c.pos += 1
+            }
+        }
+        _ => {}
+    }
+
+    loop {
+        let op = c.toks[c.pos]
+        let prec = bin_prec(op)
+        if prec < min_prec {
+            break
+        }
+        c.pos += 1
+        c.code.write_u8(0x50)
+        compile_expr(c, prec + 1)
+        c.code.write_u8(0x48)
+        c.code.write_u8(0x89)
+        c.code.write_u8(0xc1)
+        c.code.write_u8(0x58)
+
+        match op {
+            Tok.Plus => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x01)
+                c.code.write_u8(0xc8)
+            }
+            Tok.Minus => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x29)
+                c.code.write_u8(0xc8)
+            }
+            Tok.Star => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0xaf)
+                c.code.write_u8(0xc1)
+            }
+            Tok.Slash => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x99)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0xf7)
+                c.code.write_u8(0xf9)
+            }
+            Tok.EqEq | Tok.Ne | Tok.Lt | Tok.Le | Tok.Gt | Tok.Ge => {
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x39)
+                c.code.write_u8(0xc8)
+                let setcc: u8 = match op {
+                    Tok.EqEq => 0x94
+                    Tok.Ne => 0x95
+                    Tok.Lt => 0x9c
+                    Tok.Le => 0x9e
+                    Tok.Gt => 0x9f
+                    _ => 0x9d
+                }
+                c.code.write_u8(0x0f)
+                c.code.write_u8(setcc)
+                c.code.write_u8(0xc0)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0xb6)
+                c.code.write_u8(0xc0)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compile_stmts(c: *Compiler) {
+    loop {
+        match c.toks[c.pos] {
+            Tok.Eof => {
+                break
+            }
+            Tok.RBrace => {
+                c.pos += 1
+                break
+            }
+            Tok.KwVar => {
+                c.pos += 1
+                let vname = match c.toks[c.pos] {
+                    Tok.Ident(s) => s
+                    _ => ""
+                }
+                c.pos += 2 // vname + '='
+
+                // Check for struct literal: `StructName { f: expr, ... }`
+                let maybe_sname = match c.toks[c.pos] {
+                    Tok.Ident(s) => s
+                    _ => ""
+                }
+                if maybe_sname.len > 0 && is_lbrace(c.toks[c.pos + 1]) {
+                    let fcount_found = c.struct_fields.get(maybe_sname)
+                    let fcount = if fcount_found != null { fcount_found } else { 1 }
+                    let base_disp = c.next_slot - (fcount - 1) * 8
+                    c.next_slot -= fcount * 8
+                    c.vars.insert(vname, base_disp)
+                    c.var_type.insert(vname, maybe_sname)
+
+                    c.pos += 2 // StructName + '{'
+                    loop !is_rbrace(c.toks[c.pos]) {
+                        let fname = match c.toks[c.pos] {
+                            Tok.Ident(s) => s
+                            _ => ""
+                        }
+                        c.pos += 2 // fname + ':'
+                        compile_expr(c, 1)
+                        let fkey = make_field_key(c.arena, maybe_sname, fname)
+                        let foff_found = c.field_offsets.get(fkey)
+                        let foff = if foff_found != null { foff_found } else { 0 }
+                        emit_store_rbp(c, base_disp + foff)
+                        if is_comma(c.toks[c.pos]) {
+                            c.pos += 1
+                        }
+                    }
+                    c.pos += 1 // '}'
+                } else {
+                    compile_expr(c, 1)
+                    let disp = c.next_slot
+                    c.next_slot -= 8
+                    c.vars.insert(vname, disp)
+                    emit_store_rbp(c, disp)
+                }
+            }
+            Tok.Ident(name) => {
+                if is_dot(c.toks[c.pos + 1]) {
+                    // Struct field assignment: `name.field = expr`
+                    c.pos += 2 // name + '.'
+                    let fname = match c.toks[c.pos] {
+                        Tok.Ident(s) => s
+                        _ => ""
+                    }
+                    c.pos += 2 // fname + '='
+                    compile_expr(c, 1)
+                    let base_disp_found = c.vars.get(name)
+                    let base_disp = if base_disp_found != null { base_disp_found } else { -8 }
+                    let sname_found = c.var_type.get(name)
+                    let sname = if sname_found != null { sname_found } else { "" }
+                    let fkey = make_field_key(c.arena, sname, fname)
+                    let foff_found = c.field_offsets.get(fkey)
+                    let foff = if foff_found != null { foff_found } else { 0 }
+                    emit_store_rbp(c, base_disp + foff)
+                } else {
+                    c.pos += 2 // name + '='
+                    compile_expr(c, 1)
+                    let disp_found = c.vars.get(name)
+                    let disp = if disp_found != null { disp_found } else { -8 }
+                    emit_store_rbp(c, disp)
+                }
+            }
+            Tok.KwIf => {
+                c.pos += 1
+                compile_expr(c, 1)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x85)
+                c.code.write_u8(0xc0)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0x84)
+                let jz_patch = c.code.len()
+                c.code.write_u32_le(0)
+                if is_lbrace(c.toks[c.pos]) {
+                    c.pos += 1
+                }
+                compile_stmts(c)
+                let after_if = c.code.len()
+                patch_i32_le(c, jz_patch, after_if - (jz_patch + 4))
+            }
+            Tok.KwLoop => {
+                c.pos += 1
+                let loop_hdr = c.code.len()
+                compile_expr(c, 1)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x85)
+                c.code.write_u8(0xc0)
+                c.code.write_u8(0x0f)
+                c.code.write_u8(0x84)
+                let jz_patch = c.code.len()
+                c.code.write_u32_le(0)
+                if is_lbrace(c.toks[c.pos]) {
+                    c.pos += 1
+                }
+                compile_stmts(c)
+                c.code.write_u8(0xe9)
+                let jmp_patch = c.code.len()
+                c.code.write_u32_le(0)
+                patch_i32_le(c, jmp_patch, loop_hdr - (jmp_patch + 4))
+                let after_loop = c.code.len()
+                patch_i32_le(c, jz_patch, after_loop - (jz_patch + 4))
+            }
+            Tok.KwReturn => {
+                c.pos += 1
+                compile_expr(c, 1)
+                emit_epilogue(c)
+            }
+            _ => {
+                c.pos += 1
+            }
+        }
+    }
+}
+
+fn compile_program(c: *Compiler) {
+    // Entrypoint stub at RVA 0x1000
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x83)
+    c.code.write_u8(0xec)
+    c.code.write_u8(0x28)
+    c.code.write_u8(0xe8)
+    let main_call_patch = c.code.len()
+    c.code.write_u32_le(0)
+    c.code.write_u8(0x48)
+    c.code.write_u8(0x89)
+    c.code.write_u8(0xc1)
+    let next_rva = 0x1000 + c.code.len() + 6
+    let iat_disp = (0x2000 - next_rva) as u32
+    c.code.write_u8(0xff)
+    c.code.write_u8(0x15)
+    c.code.write_u32_le(iat_disp)
+
+    loop {
+        match c.toks[c.pos] {
+            Tok.Eof => {
+                break
+            }
+            Tok.KwType => {
+                // type Name = { f0, f1, ... }
+                c.pos += 1
+                let sname = match c.toks[c.pos] {
+                    Tok.Ident(s) => s
+                    _ => ""
+                }
+                c.pos += 3 // Name + '=' + '{'
+                var fidx: i64 = 0
+                loop !is_rbrace(c.toks[c.pos]) {
+                    let fname = match c.toks[c.pos] {
+                        Tok.Ident(s) => s
+                        _ => ""
+                    }
+                    c.pos += 1
+                    let fkey = make_field_key(c.arena, sname, fname)
+                    c.field_offsets.insert(fkey, fidx * 8)
+                    fidx += 1
+                    if is_comma(c.toks[c.pos]) {
+                        c.pos += 1
+                    }
+                }
+                c.pos += 1 // '}'
+                c.struct_fields.insert(sname, fidx)
+            }
+            Tok.KwFn => {
+                c.pos += 1
+                let fn_name = match c.toks[c.pos] {
+                    Tok.Ident(s) => s
+                    _ => ""
+                }
+                c.pos += 1
+
+                let fn_off = c.code.len()
+                c.fns.insert(fn_name, fn_off)
+
+                c.vars.free()
+                c.vars = map.StrMap.new[i64](&mem.heap, 16)
+                c.var_type.free()
+                c.var_type = map.StrMap.new[str](&mem.heap, 16)
+                c.next_slot = -8
+
+                // Prologue: push rbp; mov rbp, rsp; sub rsp, 256
+                c.code.write_u8(0x55)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x89)
+                c.code.write_u8(0xe5)
+                c.code.write_u8(0x48)
+                c.code.write_u8(0x81)
+                c.code.write_u8(0xec)
+                c.code.write_u32_le(256)
+
+                if is_lparen(c.toks[c.pos]) {
+                    c.pos += 1
+                    var pidx: i64 = 0
+                    loop !is_rparen(c.toks[c.pos]) {
+                        let pname = match c.toks[c.pos] {
+                            Tok.Ident(s) => s
+                            _ => ""
+                        }
+                        c.pos += 1
+                        let disp = c.next_slot
+                        c.next_slot -= 8
+                        c.vars.insert(pname, disp)
+                        if pidx == 0 {
+                            c.code.write_u8(0x48)
+                            c.code.write_u8(0x89)
+                            c.code.write_u8(0x8d)
+                            c.code.write_u32_le(disp as u32)
+                        } else if pidx == 1 {
+                            c.code.write_u8(0x48)
+                            c.code.write_u8(0x89)
+                            c.code.write_u8(0x95)
+                            c.code.write_u32_le(disp as u32)
+                        }
+                        pidx += 1
+                        if is_comma(c.toks[c.pos]) {
+                            c.pos += 1
+                        }
+                    }
+                    c.pos += 1
+                }
+                if is_lbrace(c.toks[c.pos]) {
+                    c.pos += 1
+                }
+
+                compile_stmts(c)
+
+                c.code.write_u8(0x31)
+                c.code.write_u8(0xc0)
+                emit_epilogue(c)
+            }
+            _ => {
+                c.pos += 1
+            }
+        }
+    }
+
+    let main_off_found = c.fns.get("main")
+    let main_off = if main_off_found != null { main_off_found } else { 0 }
+    patch_i32_le(c, main_call_patch, main_off - (main_call_patch + 4))
+}
+
+// ---------------------------------------------------------------------------
+// 3. PE32+ Linker
+// ---------------------------------------------------------------------------
+
+fn write_pad_to(w: *bin.Writer, target_len: i64) {
+    let cur = w.len()
+    if cur < target_len {
+        w.write_zeros(target_len - cur)
+    }
+}
+
+fn write_sec_name(w: *bin.Writer, name: str) {
+    w.write_str(name)
+    if name.len < 8 {
+        w.write_zeros(8 - name.len)
+    }
+}
+
+fn link_pe64(text_bytes: []u8) -> bin.Writer {
+    var w = bin.Writer.new(&mem.heap, 3072)
+
+    w.write_u16_le(0x5a4d)
+    w.write_zeros(58)
+    w.write_u32_le(0x40)
+    w.write_u32_le(0x00004550)
+    w.write_u16_le(0x8664)
+    w.write_u16_le(2)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u16_le(240)
+    w.write_u16_le(0x0022)
+
+    w.write_u16_le(0x020b)
+    w.write_u8(1)
+    w.write_u8(0)
+    w.write_u32_le(0x800)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x1000)
+    w.write_u64_le(0x140000000)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x200)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(0)
+    w.write_u16_le(6)
+    w.write_u16_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x3000)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0)
+    w.write_u16_le(3)
+    w.write_u16_le(0x0100)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u64_le(0x100000)
+    w.write_u64_le(0x1000)
+    w.write_u32_le(0)
+    w.write_u32_le(16)
+
+    w.write_zeros(8)
+    w.write_u32_le(0x2020)
+    w.write_u32_le(40)
+    w.write_zeros(80)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(16)
+    w.write_zeros(24)
+
+    write_sec_name(&w, ".text")
+    w.write_u32_le(text_bytes.len as u32)
+    w.write_u32_le(0x1000)
+    w.write_u32_le(0x800)
+    w.write_u32_le(0x200)
+    w.write_zeros(12)
+    w.write_u32_le(0x60000020)
+
+    write_sec_name(&w, ".rdata")
+    w.write_u32_le(0x80)
+    w.write_u32_le(0x2000)
+    w.write_u32_le(0x200)
+    w.write_u32_le(0xa00)
+    w.write_zeros(12)
+    w.write_u32_le(0x40000040)
+
+    write_pad_to(&w, 0x200)
+    w.write_bytes(text_bytes)
+    write_pad_to(&w, 0xa00)
+
+    w.write_u64_le(0x2060)
+    w.write_u64_le(0)
+    w.write_u64_le(0x2060)
+    w.write_u64_le(0)
+    w.write_u32_le(0x2010)
+    w.write_u32_le(0)
+    w.write_u32_le(0)
+    w.write_u32_le(0x2050)
+    w.write_u32_le(0x2000)
+    write_pad_to(&w, 0xa50)
+    w.write_str("kernel32.dll")
+    w.write_u8(0)
+    write_pad_to(&w, 0xa60)
+    w.write_u16_le(0)
+    w.write_str("ExitProcess")
+    w.write_u8(0)
+    write_pad_to(&w, 0xc00)
+    return w
+}
+
+up fn main() -> i64 {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+
+    let program_src = r#"
+type Point = { x, y, z }
+type Box = { w, h }
+
+fn area(a, b) {
+    return a * b
+}
+
+fn main() {
+    var p = Point { x: 10, y: 20, z: 30 }
+    var b = Box { w: 3, h: 4 }
+    p.x = p.x + 5
+    p.z = p.y * 2 + 5
+    return p.x + p.y + p.z + area(b.w, b.h)
+}
+"#
+
+    var toks = lex(program_src)
+    defer toks.free()
+
+    var comp = Compiler {
+        toks: toks.slice(),
+        pos: 0,
+        code: bin.Writer.new(&mem.heap, 1024),
+        arena: &arena,
+        struct_fields: map.StrMap.new[i64](&mem.heap, 16),
+        field_offsets: map.StrMap.new[i64](&mem.heap, 32),
+        fns: map.StrMap.new[i64](&mem.heap, 16),
+        vars: map.StrMap.new[i64](&mem.heap, 16),
+        var_type: map.StrMap.new[str](&mem.heap, 16),
+        next_slot: -8,
+    }
+    defer comp.code.free()
+    defer comp.struct_fields.free()
+    defer comp.field_offsets.free()
+    defer comp.fns.free()
+    defer comp.vars.free()
+    defer comp.var_type.free()
+
+    compile_program(&comp)
+
+    let text = comp.code.bytes()
+    var pe = link_pe64(text)
+    defer pe.free()
+
+    let exe_bytes = pe.bytes()
+    // Written to the temporary folder and started by its full path, so it does not
+    // depend on Windows searching the current folder for programs.
+    var out_arena = mem.Arena.pages(4096)
+    defer out_arena.destroy()
+    let out_dir = fs.temp_dir(&out_arena) catch {
+        io.eprintln("failed to find the temporary folder")
+        return 9
+    }
+    var out_name = fmt.StringBuilder.new(&mem.heap)
+    defer out_name.free()
+    out_name.push_str("strata_self_struct_92_")
+    out_name.push_i64(env.pid() as i64)
+    out_name.push_str(".exe")
+    let out_path = path.join(out_dir, out_name.as_str(), &out_arena)
+    let _ = fs.write_file(out_path, exe_bytes.ptr[0..exe_bytes.len]) catch {
+        io.eprintln("failed to write exe")
+        return 1
+    }
+    defer fs.delete_file(out_path)
+
+    let exit_code = proc.run(out_path) catch {
+        io.eprintln("failed to run exe")
+        return 2
+    }
+
+    // p.x=15, p.y=20, p.z=45, area(3,4)=12 -> 15 + 20 + 45 + 12 = 92
+    assert(exit_code == 92)
+    io.print("Self-struct compiler emitted ")
+    io.print_i64(text.len)
+    io.print(" bytes x86_64 -> exit code ")
+    io.println_i64(exit_code)
+    return 0
+}

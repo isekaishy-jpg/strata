@@ -1,0 +1,579 @@
+//! Milestone 06 — Zero-allocation resumable weighted A* over multi-layer navmesh corridors
+//! (supporting directed traversal links, area costs, admissible heuristics, node budgets,
+//! partial paths) and robust funnel string-pulling with corridor validation & safe fallback.
+//!
+//! Pure Strata, zero global state, caller-owned reusable scratch.
+use kit.nav.types as nt
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use kit.math.linalg as la
+use std.math
+use std.mem
+use std.vec
+
+up type PlanStep = {
+    poly: nt.PolyRef = nt.INVALID_POLY,
+    link_idx: i32 = -1,            // -1 = normal walking portal, >=0 = traversal link index
+    portal_left: la.Vec3 = la.Vec3 {},
+    portal_right: la.Vec3 = la.Vec3 {},
+}
+
+up type PlanResult = {
+    status: nt.NavStatus = nt.NavStatus.Unreachable,
+    total_cost: f64 = nt.INF_COST,
+    corridor_len: i64 = 0,
+    nodes_expanded: i64 = 0,
+}
+
+up type WayPoint = {
+    pos: la.Vec3 = la.Vec3 {},
+    poly: nt.PolyRef = nt.INVALID_POLY,
+    link_idx: i32 = -1,
+}
+
+up type SmoothResult = {
+    status: nt.NavStatus = nt.NavStatus.Ok,
+    count: i64 = 0,
+    fallback_count: i64 = 0,
+}
+
+type HeapEntry = {
+    slot: i32 = 0,
+    f: f64 = 0.0,
+}
+
+/// Caller-owned reusable scratch buffer for A* planning (zero allocations after warmup).
+up type PlannerScratch = {
+    alloc: mem.Allocator,
+    tile_base: vec.Vec[i32],       // tile_id -> flat slot offset
+    slot_poly: vec.Vec[nt.PolyRef],
+    g_score: vec.Vec[f64],
+    f_score: vec.Vec[f64],
+    parent_slot: vec.Vec[i32],
+    parent_link: vec.Vec[i32],
+    parent_left: vec.Vec[la.Vec3],
+    parent_right: vec.Vec[la.Vec3],
+    stamp_arr: vec.Vec[u32],
+    closed_arr: vec.Vec[u8],
+    heap: vec.Vec[HeapEntry],
+    cur_stamp: u32 = 1,
+    total_slots: i64 = 0,
+    indexed_version: u64 = 0,
+    // Resumable search state
+    active: bool = false,
+    start_slot: i32 = -1,
+    goal_slot: i32 = -1,
+    goal_pos: la.Vec3 = la.Vec3 {},
+    best_slot: i32 = -1,
+    best_h: f64 = nt.INF_COST,
+    heur_scale: f64 = 1.0,
+    nodes_expanded: i64 = 0,
+}
+
+up fn PlannerScratch.new(alloc: mem.Allocator) -> PlannerScratch {
+    return PlannerScratch {
+        alloc: alloc,
+        tile_base: vec.Vec.new[i32](alloc),
+        slot_poly: vec.Vec.new[nt.PolyRef](alloc),
+        g_score: vec.Vec.new[f64](alloc),
+        f_score: vec.Vec.new[f64](alloc),
+        parent_slot: vec.Vec.new[i32](alloc),
+        parent_link: vec.Vec.new[i32](alloc),
+        parent_left: vec.Vec.new[la.Vec3](alloc),
+        parent_right: vec.Vec.new[la.Vec3](alloc),
+        stamp_arr: vec.Vec.new[u32](alloc),
+        closed_arr: vec.Vec.new[u8](alloc),
+        heap: vec.Vec.new[HeapEntry](alloc),
+    }
+}
+
+up fn PlannerScratch.destroy(sc: *PlannerScratch) {
+    sc.tile_base.free()
+    sc.slot_poly.free()
+    sc.g_score.free()
+    sc.f_score.free()
+    sc.parent_slot.free()
+    sc.parent_link.free()
+    sc.parent_left.free()
+    sc.parent_right.free()
+    sc.stamp_arr.free()
+    sc.closed_arr.free()
+    sc.heap.free()
+}
+
+/// Prepares scratch slot tables for `mesh`. Allocates only when `mesh` grows beyond capacity;
+/// subsequent calls on the same `mesh.version` perform zero allocations!
+up fn PlannerScratch.prepare(sc: *PlannerScratch, mesh: *nm.NavMesh) {
+    if sc.indexed_version == mesh.version && sc.tile_base.len == mesh.tiles.len { return }
+    sc.tile_base.len = 0
+    sc.slot_poly.len = 0
+    var total: i64 = 0
+    loop ti in 0..mesh.tiles.len {
+        sc.tile_base.push(total as i32)
+        let t = &mesh.tiles.ptr[ti]
+        if t.active {
+            loop pi in 0..t.polys.len {
+                sc.slot_poly.push(nt.PolyRef { tile_id: t.tile_id, poly_idx: pi as u16, gen: t.gen })
+                total += 1
+            }
+        }
+    }
+    sc.total_slots = total
+    loop sc.g_score.len < total {
+        sc.g_score.push(nt.INF_COST)
+        sc.f_score.push(nt.INF_COST)
+        sc.parent_slot.push(-1)
+        sc.parent_link.push(-1)
+        sc.parent_left.push(la.Vec3 {})
+        sc.parent_right.push(la.Vec3 {})
+        sc.stamp_arr.push(0)
+        sc.closed_arr.push(0)
+    }
+    sc.indexed_version = mesh.version
+}
+
+fn ref_to_slot(sc: *PlannerScratch, mesh: *nm.NavMesh, r: nt.PolyRef) -> i32 {
+    if !mesh.is_ref_valid(r) { return -1 }
+    let tid = r.tile_id as i64
+    if tid < 0 || tid >= sc.tile_base.len { return -1 }
+    let slot = sc.tile_base.ptr[tid] + (r.poly_idx as i32)
+    if slot < 0 || slot as i64 >= sc.total_slots { return -1 }
+    return slot
+}
+
+fn heap_less(a: HeapEntry, b: HeapEntry) -> bool {
+    if math.abs_f64(a.f - b.f) > nt.EPS_COST { return a.f < b.f }
+    return a.slot < b.slot
+}
+
+fn heap_push(h: *vec.Vec[HeapEntry], item: HeapEntry) {
+    var i = h.len
+    h.push(item)
+    loop i > 0 {
+        let p = (i - 1) / 2
+        if !heap_less(h.ptr[i], h.ptr[p]) { break }
+        let tmp = h.ptr[p]; h.ptr[p] = h.ptr[i]; h.ptr[i] = tmp
+        i = p
+    }
+}
+
+fn heap_pop(h: *vec.Vec[HeapEntry]) -> HeapEntry {
+    let top = h.ptr[0]
+    let last = h.ptr[h.len - 1]
+    h.len -= 1
+    if h.len > 0 {
+        h.ptr[0] = last
+        var i: i64 = 0
+        loop {
+            let l = i * 2 + 1
+            let r = l + 1
+            var sm = i
+            if l < h.len && heap_less(h.ptr[l], h.ptr[sm]) { sm = l }
+            if r < h.len && heap_less(h.ptr[r], h.ptr[sm]) { sm = r }
+            if sm == i { break }
+            let tmp = h.ptr[i]; h.ptr[i] = h.ptr[sm]; h.ptr[sm] = tmp
+            i = sm
+        }
+    }
+    return top
+}
+
+/// Computes an admissible heuristic scale (accounts for minimum area cost AND cheap long links!).
+fn compute_admissible_scale(mesh: *nm.NavMesh, filter: nt.QueryFilter) -> f64 {
+    var min_scale = 1.0
+    loop a in 1..16 {
+        let aid = if a == 1 { nt.AreaId.Walkable } else if a == 2 { nt.AreaId.Road } else if a == 3 { nt.AreaId.HighCost } else if a == 4 { nt.AreaId.Ramp } else if a == 5 { nt.AreaId.Stairs } else if a == 6 { nt.AreaId.Tunnel } else if a == 7 { nt.AreaId.Bridge } else { nt.AreaId.Lift }
+        if filter.allows_area(aid) {
+            let c = filter.area_costs[a]
+            if c >= 0.0 && c < min_scale { min_scale = c }
+        }
+    }
+    // If any enabled link has cost < dist * min_scale, reduce scale to stay strictly admissible!
+    loop i in 0..mesh.links.len {
+        let lk = mesh.links.ptr[i]
+        if !lk.enabled || (lk.required_cap & filter.required_caps) != lk.required_cap { continue }
+        let d = lk.end_pos.sub(lk.start_pos).length()
+        if d > 1e-6 {
+            let ratio = lk.cost / d
+            if ratio < min_scale { min_scale = ratio }
+        }
+    }
+    if min_scale < 0.0 { return 0.0 }
+    return min_scale
+}
+
+/// Begins a resumable A* search on `mesh`.
+up fn plan_begin(
+    sc: *PlannerScratch,
+    mesh: *nm.NavMesh,
+    start_ref: nt.PolyRef,
+    goal_ref: nt.PolyRef,
+    filter: nt.QueryFilter,
+) -> nt.NavStatus {
+    sc.prepare(mesh)
+    let ss = ref_to_slot(sc, mesh, start_ref)
+    let gs = ref_to_slot(sc, mesh, goal_ref)
+    if ss < 0 || gs < 0 { sc.active = false; return nt.NavStatus.StaleData }
+    let ps = mesh.resolve_poly(start_ref)
+    let pg = mesh.resolve_poly(goal_ref)
+    if ps == null || pg == null { sc.active = false; return nt.NavStatus.StaleData }
+    if !filter.allows_area(ps.area) || !filter.allows_area(pg.area) {
+        sc.active = false
+        return nt.NavStatus.Outside
+    }
+
+    sc.cur_stamp += 1
+    if sc.cur_stamp == 0 {
+        loop i in 0..sc.stamp_arr.len { sc.stamp_arr.ptr[i] = 0 }
+        sc.cur_stamp = 1
+    }
+    sc.heap.len = 0
+    sc.start_slot = ss
+    sc.goal_slot = gs
+    sc.goal_pos = pg.center
+    sc.best_slot = ss
+    sc.heur_scale = compute_admissible_scale(mesh, filter)
+    let h0 = ps.center.sub(pg.center).length() * sc.heur_scale
+    sc.best_h = h0
+    sc.nodes_expanded = 0
+    sc.active = true
+
+    sc.stamp_arr.ptr[ss as i64] = sc.cur_stamp
+    sc.closed_arr.ptr[ss as i64] = 0
+    sc.g_score.ptr[ss as i64] = 0.0
+    sc.f_score.ptr[ss as i64] = h0
+    sc.parent_slot.ptr[ss as i64] = -1
+    sc.parent_link.ptr[ss as i64] = -1
+    heap_push(&sc.heap, HeapEntry { slot: ss, f: h0 })
+    return nt.NavStatus.Ok
+}
+
+up fn plan_cancel(sc: *PlannerScratch) {
+    sc.active = false
+    sc.heap.len = 0
+}
+
+fn reconstruct_corridor(sc: *PlannerScratch, end_slot: i32, out: []PlanStep, status: nt.NavStatus) -> PlanResult {
+    // Count length
+    var len: i64 = 0
+    var cur = end_slot
+    loop cur >= 0 && len <= sc.total_slots {
+        len += 1
+        if cur == sc.start_slot { break }
+        cur = sc.parent_slot.ptr[cur as i64]
+    }
+    if len > out.len {
+        return PlanResult { status: nt.NavStatus.InsufficientOutput, total_cost: sc.g_score.ptr[end_slot as i64], corridor_len: len, nodes_expanded: sc.nodes_expanded }
+    }
+    cur = end_slot
+    var idx = len - 1
+    loop idx >= 0 {
+        out[idx] = PlanStep {
+            poly: sc.slot_poly.ptr[cur as i64],
+            link_idx: sc.parent_link.ptr[cur as i64],
+            portal_left: sc.parent_left.ptr[cur as i64],
+            portal_right: sc.parent_right.ptr[cur as i64],
+        }
+        cur = sc.parent_slot.ptr[cur as i64]
+        idx -= 1
+    }
+    return PlanResult {
+        status: status,
+        total_cost: sc.g_score.ptr[end_slot as i64],
+        corridor_len: len,
+        nodes_expanded: sc.nodes_expanded,
+    }
+}
+
+/// Advances an active A* search by at most `node_budget` expanded nodes (`<= 0` means unlimited).
+/// Returns `BudgetExhausted` if still searching, `Ok` when goal reached, `Partial` if unreachable.
+up fn plan_step(
+    sc: *PlannerScratch,
+    mesh: *nm.NavMesh,
+    filter: nt.QueryFilter,
+    node_budget: i64,
+    out_corridor: []PlanStep,
+) -> PlanResult {
+    if !sc.active { return PlanResult { status: nt.NavStatus.InvalidInput } }
+    if sc.indexed_version != mesh.version {
+        sc.active = false
+        return PlanResult { status: nt.NavStatus.StaleData }
+    }
+
+    var expanded_this_call: i64 = 0
+    loop sc.heap.len > 0 {
+        if node_budget > 0 && expanded_this_call >= node_budget {
+            return PlanResult { status: nt.NavStatus.BudgetExhausted, nodes_expanded: sc.nodes_expanded }
+        }
+        let top = heap_pop(&sc.heap)
+        let u = top.slot
+        if sc.closed_arr.ptr[u as i64] != 0 { continue }
+        sc.closed_arr.ptr[u as i64] = 1
+        sc.nodes_expanded += 1
+        expanded_this_call += 1
+
+        if u == sc.goal_slot {
+            sc.active = false
+            return reconstruct_corridor(sc, u, out_corridor, nt.NavStatus.Ok)
+        }
+
+        let u_ref = sc.slot_poly.ptr[u as i64]
+        let pu = mesh.resolve_poly(u_ref)
+        if pu == null { continue }
+        let tile = &mesh.tiles.ptr[u_ref.tile_id as i64]
+        let gu = sc.g_score.ptr[u as i64]
+
+        // 1. Expand walking portals
+        loop k in 0..(pu.portal_count as i64) {
+            let prt = tile.portals.ptr[(pu.portal_start as i64) + k]
+            let pv = mesh.resolve_poly(prt.target)
+            if pv == null || !filter.allows_area(pv.area) { continue }
+            let v = ref_to_slot(sc, mesh, prt.target)
+            if v < 0 { continue }
+
+            let dist = pv.center.sub(pu.center).length()
+            let avg_cost = (filter.area_cost(pu.area) + filter.area_cost(pv.area)) * 0.5
+            let ng = gu + dist * avg_cost
+
+            let visited = sc.stamp_arr.ptr[v as i64] == sc.cur_stamp
+            if !visited || ng < sc.g_score.ptr[v as i64] - nt.EPS_COST {
+                let h = pv.center.sub(sc.goal_pos).length() * sc.heur_scale
+                sc.stamp_arr.ptr[v as i64] = sc.cur_stamp
+                sc.closed_arr.ptr[v as i64] = 0 // reopen if improved
+                sc.g_score.ptr[v as i64] = ng
+                sc.f_score.ptr[v as i64] = ng + h
+                sc.parent_slot.ptr[v as i64] = u
+                sc.parent_link.ptr[v as i64] = -1
+                sc.parent_left.ptr[v as i64] = prt.left
+                sc.parent_right.ptr[v as i64] = prt.right
+                heap_push(&sc.heap, HeapEntry { slot: v, f: ng + h })
+                if h < sc.best_h { sc.best_h = h; sc.best_slot = v }
+            }
+        }
+
+        // 2. Expand directed/bidirectional traversal links originating at `u_ref`
+        loop li in 0..mesh.links.len {
+            let lk = mesh.links.ptr[li]
+            if !lk.enabled || (lk.required_cap & filter.required_caps) != lk.required_cap { continue }
+            var dst_ref = nt.INVALID_POLY
+            var p_from = lk.start_pos
+            var p_to = lk.end_pos
+            if nt.PolyRef.eq(lk.start_poly, u_ref) {
+                dst_ref = lk.end_poly
+            } else if lk.bidirectional && nt.PolyRef.eq(lk.end_poly, u_ref) {
+                dst_ref = lk.start_poly
+                p_from = lk.end_pos
+                p_to = lk.start_pos
+            } else {
+                continue
+            }
+            let pv = mesh.resolve_poly(dst_ref)
+            if pv == null || !filter.allows_area(pv.area) { continue }
+            let v = ref_to_slot(sc, mesh, dst_ref)
+            if v < 0 { continue }
+
+            let ng = gu + lk.cost
+            let visited = sc.stamp_arr.ptr[v as i64] == sc.cur_stamp
+            if !visited || ng < sc.g_score.ptr[v as i64] - nt.EPS_COST {
+                let h = pv.center.sub(sc.goal_pos).length() * sc.heur_scale
+                sc.stamp_arr.ptr[v as i64] = sc.cur_stamp
+                sc.closed_arr.ptr[v as i64] = 0
+                sc.g_score.ptr[v as i64] = ng
+                sc.f_score.ptr[v as i64] = ng + h
+                sc.parent_slot.ptr[v as i64] = u
+                sc.parent_link.ptr[v as i64] = li as i32
+                sc.parent_left.ptr[v as i64] = p_from
+                sc.parent_right.ptr[v as i64] = p_to
+                heap_push(&sc.heap, HeapEntry { slot: v, f: ng + h })
+                if h < sc.best_h { sc.best_h = h; sc.best_slot = v }
+            }
+        }
+    }
+
+    sc.active = false
+    // Unreachable: return explicit Partial path to best reachable slot
+    if sc.best_slot >= 0 && sc.best_slot != sc.start_slot {
+        return reconstruct_corridor(sc, sc.best_slot, out_corridor, nt.NavStatus.Partial)
+    }
+    return PlanResult { status: nt.NavStatus.Unreachable, nodes_expanded: sc.nodes_expanded }
+}
+
+/// One-shot convenience planner (unlimited node budget).
+up fn plan_path(
+    sc: *PlannerScratch,
+    mesh: *nm.NavMesh,
+    start_ref: nt.PolyRef,
+    goal_ref: nt.PolyRef,
+    filter: nt.QueryFilter,
+    out_corridor: []PlanStep,
+) -> PlanResult {
+    let bst = plan_begin(sc, mesh, start_ref, goal_ref, filter)
+    if bst != nt.NavStatus.Ok { return PlanResult { status: bst } }
+    return plan_step(sc, mesh, filter, 0, out_corridor)
+}
+
+// ===========================================================================
+// Robust 2D Funnel String-Pulling (splits at traversal links, validates segments)
+// ===========================================================================
+
+/// 2D signed cross product `(b - a) x (c - a)` in XZ plane (>0 means c is to the left of a->b).
+fn tri_area2_xz(a: la.Vec3, b: la.Vec3, c: la.Vec3) -> f64 {
+    return (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z)
+}
+
+fn eq_xz(a: la.Vec3, b: la.Vec3) -> bool {
+    return math.abs_f64(a.x - b.x) <= 1e-6 && math.abs_f64(a.z - b.z) <= 1e-6
+}
+
+fn push_wp(out: []WayPoint, count: *i64, wp: WayPoint) -> bool {
+    if count.* > 0 && out[count.* - 1].link_idx < 0 && wp.link_idx < 0 && eq_xz(out[count.* - 1].pos, wp.pos) {
+        return true
+    }
+    if count.* >= out.len { return false }
+    out[count.*] = wp
+    count.* += 1
+    return true
+}
+
+/// Smooths a walking sub-corridor `corridor[sub0..sub1]` from `p_start` to `p_end` using
+/// the Simple Stupid Funnel Algorithm, with surface-raycast validation & safe midpoint fallback.
+fn smooth_walk_segment(
+    mesh: *nm.NavMesh,
+    corridor: []PlanStep,
+    sub0: i64,
+    sub1: i64, // inclusive
+    p_start: la.Vec3,
+    p_end: la.Vec3,
+    filter: nt.QueryFilter,
+    out: []WayPoint,
+    out_n: *i64,
+    fallbacks: *i64,
+) -> nt.NavStatus {
+    if !push_wp(out, out_n, WayPoint { pos: p_start, poly: corridor[sub0].poly, link_idx: -1 }) {
+        return nt.NavStatus.InsufficientOutput
+    }
+    if sub0 == sub1 {
+        if !push_wp(out, out_n, WayPoint { pos: p_end, poly: corridor[sub1].poly, link_idx: -1 }) {
+            return nt.NavStatus.InsufficientOutput
+        }
+        return nt.NavStatus.Ok
+    }
+
+    let portal_n = (sub1 - sub0) + 1 // portals sub0+1..sub1 plus final point portal
+    var apex = p_start
+    var p_left = p_start
+    var p_right = p_start
+    var apex_idx: i64 = 0
+    var left_idx: i64 = 0
+    var right_idx: i64 = 0
+
+    var i: i64 = 1
+    loop i <= portal_n {
+        let is_end = i == portal_n
+        let left = if is_end { p_end } else { corridor[sub0 + i].portal_left }
+        let right = if is_end { p_end } else { corridor[sub0 + i].portal_right }
+        let cur_poly = corridor[sub0 + (if is_end { sub1 - sub0 } else { i })].poly
+
+        // Update right vertex
+        if tri_area2_xz(apex, p_right, right) <= 0.0 {
+            if eq_xz(apex, p_right) || tri_area2_xz(apex, p_left, right) > 0.0 {
+                p_right = right
+                right_idx = i
+            } else {
+                // Right crossed over left -> emit p_left as new apex!
+                let poly_l = corridor[sub0 + (if left_idx >= portal_n { sub1 - sub0 } else { left_idx })].poly
+                if !push_wp(out, out_n, WayPoint { pos: p_left, poly: poly_l, link_idx: -1 }) {
+                    return nt.NavStatus.InsufficientOutput
+                }
+                apex = p_left
+                apex_idx = left_idx
+                p_left = apex; p_right = apex
+                left_idx = apex_idx; right_idx = apex_idx
+                i = apex_idx + 1
+                continue
+            }
+        }
+        // Update left vertex
+        if tri_area2_xz(apex, p_left, left) >= 0.0 {
+            if eq_xz(apex, p_left) || tri_area2_xz(apex, p_right, left) < 0.0 {
+                p_left = left
+                left_idx = i
+            } else {
+                // Left crossed over right -> emit p_right as new apex!
+                let poly_r = corridor[sub0 + (if right_idx >= portal_n { sub1 - sub0 } else { right_idx })].poly
+                if !push_wp(out, out_n, WayPoint { pos: p_right, poly: poly_r, link_idx: -1 }) {
+                    return nt.NavStatus.InsufficientOutput
+                }
+                apex = p_right
+                apex_idx = right_idx
+                p_left = apex; p_right = apex
+                left_idx = apex_idx; right_idx = apex_idx
+                i = apex_idx + 1
+                continue
+            }
+        }
+        _ = cur_poly
+        i += 1
+    }
+
+    if !push_wp(out, out_n, WayPoint { pos: p_end, poly: corridor[sub1].poly, link_idx: -1 }) {
+        return nt.NavStatus.InsufficientOutput
+    }
+
+    // Validate smoothed segments against surface raycast; if any segment clips outside corridor, fall back safely!
+    var crossed = [nt.INVALID_POLY; 64]
+    var all_clear = true
+    loop k in 0..(out_n.* - 1) {
+        let a = out[k]
+        let b = out[k + 1]
+        if a.link_idx >= 0 || b.link_idx >= 0 { continue }
+        let r = nq.raycast_surface(mesh, a.poly, a.pos, b.pos, filter, crossed[0..64], 64)
+        if r.t < 0.98 { all_clear = false; break }
+    }
+    if !all_clear {
+        fallbacks.* += 1
+        // Safe midpoint fallback guaranteed inside corridor
+        out_n.* = 0
+        _ = push_wp(out, out_n, WayPoint { pos: p_start, poly: corridor[sub0].poly, link_idx: -1 })
+        loop k in (sub0 + 1)..(sub1 + 1) {
+            let mid = corridor[k].portal_left.lerp(corridor[k].portal_right, 0.5)
+            _ = push_wp(out, out_n, WayPoint { pos: mid, poly: corridor[k].poly, link_idx: -1 })
+        }
+        _ = push_wp(out, out_n, WayPoint { pos: p_end, poly: corridor[sub1].poly, link_idx: -1 })
+    }
+    return nt.NavStatus.Ok
+}
+
+/// String-pulls a full corridor (splitting cleanly at any traversal action links).
+up fn smooth_corridor(
+    mesh: *nm.NavMesh,
+    corridor: []PlanStep,
+    start_pos: la.Vec3,
+    goal_pos: la.Vec3,
+    filter: nt.QueryFilter,
+    out: []WayPoint,
+) -> SmoothResult {
+    if corridor.len == 0 { return SmoothResult { status: nt.NavStatus.InvalidInput } }
+    var count: i64 = 0
+    var fallbacks: i64 = 0
+    var seg_start: i64 = 0
+    var cur_p = start_pos
+
+    loop i in 1..corridor.len {
+        if corridor[i].link_idx >= 0 {
+            let link_entry = corridor[i].portal_left
+            let link_exit = corridor[i].portal_right
+            let st = smooth_walk_segment(mesh, corridor, seg_start, i - 1, cur_p, link_entry, filter, out, &count, &fallbacks)
+            if st != nt.NavStatus.Ok { return SmoothResult { status: st, count: count, fallback_count: fallbacks } }
+            // Emit explicit traversal action waypoint
+            if !push_wp(out, &count, WayPoint { pos: link_exit, poly: corridor[i].poly, link_idx: corridor[i].link_idx }) {
+                return SmoothResult { status: nt.NavStatus.InsufficientOutput, count: count, fallback_count: fallbacks }
+            }
+            seg_start = i
+            cur_p = link_exit
+        }
+    }
+
+    let st_last = smooth_walk_segment(mesh, corridor, seg_start, corridor.len - 1, cur_p, goal_pos, filter, out, &count, &fallbacks)
+    return SmoothResult { status: st_last, count: count, fallback_count: fallbacks }
+}

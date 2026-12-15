@@ -1,0 +1,262 @@
+//! Checkpoint B tests: all 8 synth families, 28 presets, non-ET tuning, patch text round-trip,
+//! modular signal graph (cycle rejection, delay feedback, hot-swap), sampler (regions, RR,
+//! loops, slices, paged stream), granular (scan, freeze, capture, storm cap), and FX rack.
+
+use std.mem
+use std.math as m
+use std.testing
+use std.str as sstr
+use kit.synth.core as sc
+use kit.synth.source as ssrc
+use kit.synth.fx as sfx
+use kit.synth.sampler as ssamp
+use kit.synth.engines as seng
+use kit.synth.graph as sgraph
+
+test "synth envelopes, tuning (12-TET, Just, Pythagorean) and band-limited wavetable" {
+    // 1. Envelope exact endpoints
+    let ep = sc.EnvParams { delay_s: 0.01, attack_s: 0.02, hold_s: 0.01, decay_s: 0.02, sustain: 0.5, release_s: 0.02, curve: 1.0 }
+    var env = sc.Env {}
+    env.trigger(ep, true)
+    assert(env.is_active())
+    let dt = 0.001
+    // During delay: 0
+    loop i in 0..9 { let v = env.next(ep, dt); assert(v == 0.0) }
+    // Through delay + attack -> reaches 1.0
+    var max_v = 0.0
+    loop i in 0..25 {
+        let v = env.next(ep, dt)
+        if v > max_v { max_v = v }
+    }
+    assert(m.abs_f64(max_v - 1.0) < 1.0e-6)
+    // Through hold + decay -> settles at sustain 0.5
+    loop i in 0..35 { let _ = env.next(ep, dt) }
+    assert(m.abs_f64(env.value - 0.5) < 1.0e-6)
+    // Release -> returns to 0 and Idle
+    env.release(ep)
+    loop i in 0..25 { let _ = env.next(ep, dt) }
+    assert(!env.is_active())
+    assert(env.value == 0.0)
+
+    // 2. Tuning accuracy: A4 = 440 Hz, Just 5/4 major third = 550 Hz, Pythagorean 3/2 fifth = 660 Hz
+    var eq = sc.Tuning.equal(12, 440.0)
+    assert(m.abs_f64(eq.hz(69) - 440.0) < 1.0e-6)
+    assert(m.abs_f64(eq.hz(81) - 880.0) < 1.0e-6)
+    var ji = sc.Tuning.just_5limit(69, 440.0)
+    assert(m.abs_f64(ji.hz(73) - 550.0) < 1.0e-4) // 440 * 5/4
+    var pyth = sc.Tuning.pythagorean(69, 440.0)
+    assert(m.abs_f64(pyth.hz(76) - 660.0) < 1.0e-4) // 440 * 3/2
+
+    // 3. Single-cycle DFT wavetable import + mip selection at high pitch
+    var wf = sc.WaveFrame.init(&testing.alloc)
+    defer wf.free()
+    var cyc: [256]f64 = [0.0; 256]
+    loop i in 0..256 {
+        let p = sc.TAU * (i as f64) / 256.0
+        cyc[i] = m.sin(p) + 0.5 * m.sin(2.0 * p) + 0.25 * m.sin(4.0 * p)
+    }
+    wf.build_from_cycle(cyc[0..256])
+    let s_lo = wf.sample(0.25, 220.0, 48000.0)
+    let s_hi = wf.sample(0.25, 14000.0, 48000.0)
+    assert(sc.is_finite(s_lo) && sc.is_finite(s_hi))
+    assert(m.abs_f64(s_hi) <= 1.1)
+}
+
+test "synth all 28 presets, choke groups, sustain, voice stealing and patch text round-trip" {
+    var synth = seng.PolySynth.init(&testing.alloc, 48000, 8)
+    defer synth.free()
+    synth.fx_enabled = false
+
+    // Attach a tiny sample bank so preset 20 (SamplerVoice) also renders audio
+    var bank = ssamp.SampleBank.init(&testing.alloc)
+    defer bank.free()
+    var sd = ssamp.SampleData.init_zeros(&testing.alloc, 4800, 1, 48000)
+    let sp = sd.samples
+    if sp != null {
+        loop i in 0..4800 { sp[i] = (0.5 * m.sin(sc.TAU * 440.0 * (i as f64) / 48000.0)) as f32 }
+    }
+    let sidx = bank.add_sample(sd)
+    let _ = bank.add_region(ssamp.SampleRegion { sample_idx: sidx, root_key: 60 })
+    synth.sample_bank = &bank
+
+    let frames: i64 = 2400
+    let buf = mem.alloc_array[f32](&testing.alloc, frames * 2)
+    defer mem.free_array[f32](&testing.alloc, buf, frames * 2)
+
+    // Audition every single preset (all 28 presets across all 8 families + drums)
+    loop pi in 0..seng.PRESET_COUNT {
+        synth.reset()
+        synth.active_patch = seng.preset_by_index(pi)
+        synth.note_on(60, 0.85, 0.0)
+        synth.render_frames(buf, frames, 0)
+        let st = ssrc.analyze_f32(buf, frames, 2, 48000)
+        assert(st.nan_count == 0)
+        assert(st.peak > 0.005)
+    }
+
+    // Sustain pedal holds note until released
+    synth.reset()
+    synth.active_patch = seng.preset_by_index(0)
+    synth.set_sustain(true)
+    synth.note_on(64, 0.8, 0.0)
+    synth.note_off(64)
+    synth.render_frames(buf, 512, 0)
+    assert(synth.active_voice_count == 1)
+    synth.set_sustain(false)
+    // Voice enters release and eventually finishes
+    loop k in 0..60 { synth.render_frames(buf, 512, 0) }
+    assert(synth.active_voice_count == 0)
+
+    // Voice stealing beyond max_voices = 8 increments stolen_count without NaNs
+    synth.reset()
+    synth.stolen_count = 0
+    loop n in 0..14 { synth.note_on(48 + n, 0.7, 0.0) }
+    assert(synth.stolen_count == 6)
+    synth.render_frames(buf, 512, 0)
+    let st_steal = ssrc.analyze_f32(buf, 512, 2, 48000)
+    assert(st_steal.nan_count == 0)
+
+    // Patch text serialization round-trip
+    var p0 = seng.preset_by_index(4)
+    let txt = p0.to_text(&testing.alloc)
+    defer testing.alloc.free(txt.ptr, txt.len as u64, 8)
+    let p1 = seng.Patch.from_text(txt)
+    assert(sstr.eq(p1.name, "PolyBrass"))
+    assert(p1.engine == seng.EngineKind.Subtractive)
+    assert(m.abs_f64(p1.cutoff_hz - p0.cutoff_hz) < 1.0)
+}
+
+test "modular graph compiler: cycle rejection, positive-delay feedback, and hot-swap" {
+    // 1. Zero-delay algebraic cycle must be rejected
+    var bad = sgraph.GraphBuilder.init()
+    let a = bad.add(sgraph.NodeSpec { kind: sgraph.NodeKind.Gain, in0: 1, v0: 0.5 }) catch { assert(false); return }
+    let b = bad.add(sgraph.NodeSpec { kind: sgraph.NodeKind.Gain, in0: a, v0: 0.5 }) catch { assert(false); return }
+    let _ = bad.add(sgraph.NodeSpec { kind: sgraph.NodeKind.OutStereo, in0: b, in1: b }) catch { assert(false); return }
+    var caught_cycle = false
+    let _ = sgraph.compile(&testing.alloc, &bad, 48000) catch |e| {
+        if e == sgraph.GraphErr.CycleDetected { caught_cycle = true }
+        sgraph.Plan { alloc: &testing.alloc }
+    }
+    assert(caught_cycle)
+
+    // 2. Positive-delay feedback loop compiles cleanly and stays bounded even with high feedback
+    var g1 = sgraph.GraphBuilder.init()
+    let p_bright = g1.add(sgraph.NodeSpec { kind: sgraph.NodeKind.Param, param_idx: 0 }) catch { assert(false); return }
+    let lfo = g1.add(sgraph.NodeSpec { kind: sgraph.NodeKind.Lfo, v0: 0.5 }) catch { assert(false); return }
+    let osc = g1.add(sgraph.NodeSpec { kind: sgraph.NodeKind.Osc, osc_shape: sc.OscShape.Saw, in0: lfo, v0: 110.0, v1: 2.0 }) catch { assert(false); return }
+    // Delay node feeds back into Add -> Filter -> Delay (valid because Delay breaks the zero-delay cycle!)
+    let dly = g1.add(sgraph.NodeSpec { kind: sgraph.NodeKind.Delay, in0: 5, v0: 85.0, v1: 0.72, v2: 0.35 }) catch { assert(false); return }
+    let mix = g1.add(sgraph.NodeSpec { kind: sgraph.NodeKind.Add, in0: osc, in1: dly }) catch { assert(false); return }
+    let flt = g1.add(sgraph.NodeSpec { kind: sgraph.NodeKind.Filter, in0: mix, in1: p_bright, v0: 600.0, v1: 1.5, v2: 2400.0 }) catch { assert(false); return }
+    let pan = g1.add(sgraph.NodeSpec { kind: sgraph.NodeKind.Pan, in0: flt, in1: lfo, v0: 0.0, v1: 0.6 }) catch { assert(false); return }
+    let _ = g1.add(sgraph.NodeSpec { kind: sgraph.NodeKind.OutStereo, in0: pan, in1: pan }) catch { assert(false); return }
+    var plan1 = sgraph.compile(&testing.alloc, &g1, 48000) catch { assert(false); return }
+    defer plan1.free()
+
+    // Second plan for hot-swap test
+    var g2 = sgraph.GraphBuilder.init()
+    let o2 = g2.add(sgraph.NodeSpec { kind: sgraph.NodeKind.Osc, osc_shape: sc.OscShape.Sine, v0: 220.0 }) catch { assert(false); return }
+    let _ = g2.add(sgraph.NodeSpec { kind: sgraph.NodeKind.OutStereo, in0: o2, in1: o2 }) catch { assert(false); return }
+    var plan2 = sgraph.compile(&testing.alloc, &g2, 48000) catch { assert(false); return }
+    defer plan2.free()
+
+    var mod = sgraph.ModularSynth.init(&plan1)
+    mod.set_param_immediate(0, 0.5)
+    let buf = mem.alloc_array[f32](&testing.alloc, 4096 * 2)
+    defer mem.free_array[f32](&testing.alloc, buf, 4096 * 2)
+
+    mod.render_frames(buf, 2048, 0)
+    mod.swap_plan(&plan2)
+    mod.render_frames(&buf[2048 * 2], 2048, 2048)
+    assert(mod.swaps_completed == 1)
+
+    let st = ssrc.analyze_f32(buf, 4096, 2, 48000)
+    assert(st.nan_count == 0)
+    assert(st.peak > 0.05 && st.peak <= 1.05)
+}
+
+test "sampler (velocity, round-robin, loops, slices, paged) and granular (scan, freeze, capture)" {
+    var bank = ssamp.SampleBank.init(&testing.alloc)
+    defer bank.free()
+    var sd = ssamp.SampleData.init_zeros(&testing.alloc, 4096, 1, 48000)
+    let sp = sd.samples
+    if sp != null {
+        loop i in 0..4096 { sp[i] = (0.6 * m.sin(sc.TAU * 330.0 * (i as f64) / 48000.0)) as f32 }
+    }
+    let sidx = bank.add_sample(sd)
+
+    // Two round-robin regions on key 60, plus a PingPong loop region on key 62
+    let r0 = bank.add_region(ssamp.SampleRegion { sample_idx: sidx, key_lo: 60, key_hi: 60, root_key: 60, rr_group: 0, gain: 0.5 })
+    let r1 = bank.add_region(ssamp.SampleRegion { sample_idx: sidx, key_lo: 60, key_hi: 60, root_key: 60, rr_group: 0, gain: 0.9 })
+    let rpp = bank.add_region(ssamp.SampleRegion { sample_idx: sidx, key_lo: 62, key_hi: 62, root_key: 62, loop_mode: ssamp.LoopMode.PingPong, loop_start: 100, loop_end: 500 })
+    assert(bank.select_region(60, 0.8) == r0)
+    assert(bank.select_region(60, 0.8) == r1)
+    assert(bank.select_region(60, 0.8) == r0)
+
+    // PingPong loop never terminates and reverses direction cleanly
+    var cur = ssamp.SamplerCursor {}
+    cur.start(&bank, rpp, 62, 48000.0)
+    var saw_rev = false
+    loop i in 0..1000 {
+        let _ = cur.next(&bank)
+        if cur.dir < 0.0 { saw_rev = true }
+    }
+    assert(!cur.done && saw_rev)
+
+    // Equal slices
+    bank.add_equal_slices(sidx, 72, 4)
+    assert(bank.slice_count == 4)
+
+    // PagedStream hit/miss tracking
+    var ps = ssamp.PagedStream.init(&testing.alloc, &bank.samples[sidx])
+    defer ps.free()
+    loop i in 0..2048 { let _ = ps.read_frame(i) }
+    assert(ps.page_misses == 2)
+    assert(ps.page_hits == 2046)
+
+    // GranularEngine: rolling capture + freeze + negative scan + bounded grain storm
+    var gr = ssamp.GranularEngine.init(&testing.alloc, 48000, 8192, 42)
+    defer gr.free()
+    gr.params.density_hz = 180.0 // grain storm stress test
+    gr.params.max_grains = 32
+    gr.params.scan_speed = -0.25 // negative scan speed
+    loop i in 0..4096 {
+        let s = 0.5 * m.sin(sc.TAU * 293.66 * (i as f64) / 48000.0)
+        gr.capture_frame(sc.Stereo { l: s, r: s })
+        let out = gr.process()
+        assert(sc.is_finite(out.l) && sc.is_finite(out.r))
+        assert(gr.active_count <= 32)
+    }
+    gr.params.freeze = true
+    let wr_before = gr.wr
+    gr.capture_frame(sc.Stereo { l: 1.0, r: 1.0 })
+    assert(gr.wr == wr_before)
+}
+
+test "fx rack: EQ, delay, chorus, phaser, reverb, sidechain compressor and safety limiter" {
+    var rack = sfx.FxRack.init(&testing.alloc, 48000)
+    defer rack.free()
+    rack.eq.configure(48000.0, 120.0, 2.0, 1200.0, 1.0, -1.5, 6500.0, 2.5)
+    rack.drive = 1.2
+    rack.chorus.mix = 0.25
+    rack.phaser.mix = 0.2
+    rack.delay.mix = 0.3
+    rack.reverb.mix = 0.28
+    rack.comp.enabled = true
+    rack.comp.threshold_db = -18.0
+    rack.comp.ratio = 4.0
+    rack.use_limiter = true
+
+    var max_out = 0.0
+    loop i in 0..4800 {
+        let t = (i as f64) / 48000.0
+        // Intentionally hot input (2.5x) to verify safety limiter clamps <= -1 dBFS (~0.8913)
+        let x = 2.5 * m.sin(sc.TAU * 220.0 * t)
+        let sc_lvl = if i < 2400 { 0.8 } else { 0.0 }
+        let out = rack.process(sc.Stereo { l: x, r: x * 0.8 }, sc_lvl)
+        assert(sc.is_finite(out.l) && sc.is_finite(out.r))
+        let pk = m.max_f64(m.abs_f64(out.l), m.abs_f64(out.r))
+        if pk > max_out { max_out = pk }
+    }
+    assert(max_out <= 0.892 && max_out > 0.2)
+}

@@ -1,0 +1,887 @@
+//! Single-line text for Windows GDI drawing surfaces. All coordinates are physical pixels.
+//! Faces and lines own native resources and memory from the allocator each is made with.
+//! Pass them by pointer and `free` each owner once.
+use kit.text.cmap
+use kit.text.glyph
+use kit.text.grapheme
+use kit.pixelbuffer.buffer
+use std.mem
+use std.utf8
+use std.windows.Win32.Globalization as script
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Storage.FileSystem as files
+
+up type Spec = { family: str = "Segoe UI", size: f64 = 15.0, weight: i32 = 400, italic: bool = false }
+up type Metrics = { ascent: i32 = 0, descent: i32 = 0, height: i32 = 0, line_gap: i32 = 0 }
+up type Face = {
+    handle: ?*u8 = null, metrics: Metrics = Metrics {}, resource: ?*u8 = null,
+    em: f64 = 0.0, weight: i32 = 400, italic: bool = false,
+    name: [128]u8 = [0; 128], name_len: i64 = 0,
+    coverage: cmap.Map, glyphs: glyph.Cache,
+    // Assigned lazily by the atlas. A replacement face starts with a fresh identity.
+    atlas_id: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+/// No font loaded yet; its tables and glyph cache will come from `alloc`.
+up fn Face.new(alloc: mem.Allocator) -> Face {
+    return Face { coverage: cmap.Map.new(alloc), glyphs: glyph.Cache.new(alloc), alloc: alloc }
+}
+
+/// UTF-8 family actually selected by Windows. Borrowed until this face is reloaded or destroyed.
+up fn Face.family_name(self: *Face) -> str { return self.name[0..self.name_len] }
+
+/// Nominal glyph ID for a Unicode scalar, zero if missing; null for invalid input or a failed query.
+up fn Face.glyph_index(self: *Face, dc: ?*u8, cp: u32) -> ?i32 {
+    return self.coverage.lookup(dc, self.handle, cp)
+}
+up fn Face.has_glyph(self: *Face, dc: ?*u8, cp: u32) -> bool {
+    let index = self.glyph_index(dc, cp)
+    return index != null && index > 0
+}
+
+/// Borrow a grayscale mask for a glyph ID. Index zero explicitly requests the missing-glyph shape.
+up fn Face.rasterize(self: *Face, dc: ?*u8, index: i32) -> ?*glyph.Mask {
+    return self.glyphs.get(dc, self.handle, index)
+}
+
+/// Single nominal character, without shaping or system fallback.
+up fn Face.rasterize_scalar(self: *Face, dc: ?*u8, cp: u32) -> ?*glyph.Mask {
+    let index = self.glyph_index(dc, cp)
+    if (index == null || index <= 0) { return null }
+    return self.rasterize(dc, index)
+}
+
+/// Positions are absolute pixel origins supplied by the caller. Stop at the first failed glyph.
+up fn Face.draw_glyphs(self: *Face, dc: ?*u8, pixels: buffer.Pixels, items: []glyph.Placement,
+    rgb: u32, opacity: u8, clip: fnd.RECT) -> bool {
+    if dc == null || self.handle == null || !pixels.valid() { return false }
+    loop i in 0..items.len {
+        let item = items[i]
+        let mask = self.rasterize(dc, item.index)
+        if mask == null || !mask.draw(pixels, item.x, item.baseline, rgb, opacity, clip) { return false }
+    }
+    return true
+}
+
+/// Release the font and everything read from it. The face is empty afterwards, and may be
+/// loaded again.
+up fn Face.free(self: *Face) {
+    self.glyphs.clear()
+    self.coverage.free()
+    if self.handle != null { gdi.DeleteObject(self.handle) }
+    if self.resource != null { gdi.RemoveFontMemResourceEx(self.resource) }
+    self.* = Face.new(self.alloc)
+}
+
+/// Resolve a system font at a logical em size and DPI scale. Windows may substitute a family.
+/// A failed load preserves the previous face. Finish using its lines before reloading it.
+up fn Face.load(self: *Face, dc: ?*u8, spec: Spec, scale: f64) -> bool {
+    let height = spec.size * scale
+    if dc == null || !(scale > 0.0 && height >= 0.5 && height < 2147483647.0) ||
+        spec.weight < 1 || spec.weight > 1000 || spec.family.len == 0 || spec.family.len > 124 { return false }
+    loop i in 0..spec.family.len { if spec.family[i] == 0 { return false } }
+    var name: [32]u16 = [0; 32]
+    if script.MultiByteToWideChar(script.CP_UTF8, script.MB_ERR_INVALID_CHARS, spec.family.ptr,
+        spec.family.len as i32, &name[0], 31) == 0 { return false }
+    let face = gdi.CreateFontW(-((height + 0.5) as i32), 0, 0, 0, spec.weight,
+        if spec.italic { 1 as u32 } else { 0 as u32 }, 0, 0, gdi.DEFAULT_CHARSET as u32,
+        0, 0, gdi.CLEARTYPE_QUALITY as u32, 0, &name[0])
+    if face == null { return false }
+    let old = gdi.SelectObject(dc, face)
+    var tm = gdi.TEXTMETRICW {}
+    var next = Face.new(self.alloc)
+    next.handle = face
+    next.em = height
+    next.weight = spec.weight
+    next.italic = spec.italic
+    if old != null {
+        if gdi.GetTextMetricsW(dc, &tm) != 0 && gdi.GetTextFaceW(dc, 32, &name[0]) > 0 {
+            let n = script.WideCharToMultiByte(script.CP_UTF8, 0, &name[0], -1,
+                &next.name[0], 128, null, null)
+            if n > 0 { next.name_len = n as i64 - 1 }
+        }
+        gdi.SelectObject(dc, old)
+    }
+    if next.name_len == 0 { next.free()
+        return false }
+    next.metrics = Metrics { ascent: tm.tmAscent, descent: tm.tmDescent, height: tm.tmHeight, line_gap: tm.tmExternalLeading }
+    next.glyphs.budget = self.glyphs.budget
+    self.free()
+    self.* = next
+    return true
+}
+
+// Family names can collide. Compare the selected GDI font image with the supplied asset.
+fn matches_asset(dc: ?*u8, face: *Face, data: []u8, family: str) -> bool {
+    let old = gdi.SelectObject(dc, face.handle)
+    if old == null { return false }
+    defer gdi.SelectObject(dc, old)
+    var actual: [32]u16 = [0; 32]
+    var wanted: [32]u16 = [0; 32]
+    if gdi.GetTextFaceW(dc, 32, &actual[0]) <= 0 ||
+        script.MultiByteToWideChar(script.CP_UTF8, script.MB_ERR_INVALID_CHARS, family.ptr,
+        family.len as i32, &wanted[0], 31) <= 0 { return false }
+    if script.CompareStringOrdinal(&actual[0], -1, &wanted[0], -1, 1) != script.CSTR_EQUAL { return false }
+
+    // GDI uses the 'ttcf' table tag to return the entire collection, including its header.
+    var table: u32 = 0
+    if data.len >= 4 && data[0] == 116 && data[1] == 116 && data[2] == 99 && data[3] == 102 { table = 0x66637474 }
+    if gdi.GetFontData(dc, table, 0, null, 0) != data.len as u32 { return false }
+    var chunk: [4096]u8 = [0; 4096]
+    var at: i64 = 0
+    loop at < data.len {
+        let n = if data.len - at < 4096 { data.len - at } else { 4096 as i64 }
+        if gdi.GetFontData(dc, table, at as u32, &chunk[0], n as u32) != n as u32 { return false }
+        loop i in 0..n { if chunk[i] != data[at + i] { return false } }
+        at += n
+    }
+    return true
+}
+
+/// Load a process-private font. Use the font's internal GDI family name in spec.
+/// The caller may release the input bytes immediately. Failed loads preserve the previous face.
+up fn Face.load_bytes(self: *Face, dc: ?*u8, data: []u8, spec: Spec, scale: f64) -> bool {
+    if dc == null || data.len <= 0 || data.len >= 0xFFFFFFFF { return false }
+    var count: u32 = 0
+    let resource = gdi.AddFontMemResourceEx(data.ptr, data.len as u32, null, &count)
+    if resource == null { return false }
+    var next = Face.new(self.alloc)
+    if count == 0 || !next.load(dc, spec, scale) || !matches_asset(dc, &next, data, spec.family) {
+        next.free()
+        gdi.RemoveFontMemResourceEx(resource)
+        return false
+    }
+    next.resource = resource
+    next.glyphs.budget = self.glyphs.budget
+    self.free()
+    self.* = next
+    return true
+}
+
+/// Read a font from a UTF-8 path and retain the same private registration as load_bytes.
+up fn Face.load_file(self: *Face, dc: ?*u8, path: str, spec: Spec, scale: f64) -> bool {
+    if dc == null || path.len <= 0 || path.len > 2147483647 { return false }
+    loop i in 0..path.len { if path[i] == 0 { return false } }
+    let units = script.MultiByteToWideChar(script.CP_UTF8, script.MB_ERR_INVALID_CHARS,
+        path.ptr, path.len as i32, null, 0)
+    if units <= 0 { return false }
+    let name = mem.alloc_temp((units as i64 + 1) * 2) as *u16
+    defer mem.free_temp(name as ?*u8)
+    if script.MultiByteToWideChar(script.CP_UTF8, script.MB_ERR_INVALID_CHARS,
+        path.ptr, path.len as i32, name, units) != units { return false }
+    name[units] = 0
+    let file = files.CreateFileW(name, fnd.GENERIC_READ, files.FILE_SHARE_READ,
+        null, files.OPEN_EXISTING, files.FILE_ATTRIBUTE_NORMAL, null)
+    if file == fnd.INVALID_HANDLE_VALUE { return false }
+    defer fnd.CloseHandle(file)
+    var size: i64 = 0
+    if files.GetFileSizeEx(file, &size) == 0 || size <= 0 || size >= 0xFFFFFFFF { return false }
+    let buf = mem.alloc_array[u8](self.alloc, size)
+    defer mem.free_array[u8](self.alloc, buf, size)
+    var at: i64 = 0
+    loop at < size {
+        var got: u32 = 0
+        if files.ReadFile(file, &buf[at], (size - at) as u32, &got, null) == 0 || got == 0 { return false }
+        at += got as i64
+    }
+    return self.load_bytes(dc, buf[0..size], spec, scale)
+}
+
+up type Direction = | LeftToRight | RightToLeft
+up type Baseline = | Normal | Superscript | Subscript
+/// A loaded face for a half-open UTF-8 range. The caller owns the face.
+up type FaceSpan = { start: i64, end: i64, face: *Face, baseline: Baseline = Baseline.Normal }
+up fn valid_face_spans(spans: []FaceSpan, bytes: i64) -> bool {
+    var previous: i64 = 0
+    loop i in 0..spans.len {
+        let span = spans[i]
+        if span.start < previous || span.end < span.start || span.end > bytes ||
+            span.face.handle == null { return false }
+        previous = span.end
+    }
+    return true
+}
+up type Line = {
+    // Keep the actual selected face and reading direction for explicit glyph extraction.
+    selected: ?*Face = null, direction: Direction = Direction.LeftToRight,
+    width: i32 = 0, height: i32 = 0, ascent: i32 = 0, dc: ?*u8 = null, face: ?*u8 = null, analysis: ?*u8 = null,
+    wide: ?*u16 = null, offsets: ?*i32 = null, units: i32 = 0, bytes: i32 = 0,
+    // Only allocated for multi-scalar graphemes. Nonzero entries hold the first UTF-16 unit plus one.
+    joined: ?*i32 = null,
+    advances: ?*i32 = null, owners: ?*i64 = null, runs: ?*FaceRun = null, run_count: i32 = 0,
+    // How many runs `runs` has room for. The other arrays' sizes follow from `bytes` and
+    // `units`, which do not change once they are made.
+    runs_n: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+/// No text shaped yet; its arrays will come from `alloc`.
+up fn Line.new(alloc: mem.Allocator) -> Line {
+    return Line { alloc: alloc }
+}
+
+// `advances` of a `Line` whose `advances` is set: using one without is a bug.
+fn advances_of(owner: *Line) -> *i32 {
+    let p = owner.advances
+    if p == null {
+        panic("a Line used without its advances")
+    }
+    return p
+}
+
+// `wide` of a `Line` whose `wide` is set: using one without is a bug.
+up fn Line.wide_of(owner: *Line) -> *u16 {
+    let p = owner.wide
+    if p == null {
+        panic("a Line used without its wide")
+    }
+    return p
+}
+
+// `offsets` of a `Line` whose `offsets` is set: using one without is a bug.
+up fn Line.offsets_of(owner: *Line) -> *i32 {
+    let p = owner.offsets
+    if p == null {
+        panic("a Line used without its offsets")
+    }
+    return p
+}
+
+// `joined` of a `Line` whose `joined` is set: using one without is a bug.
+fn joined_of(owner: *Line) -> *i32 {
+    let p = owner.joined
+    if p == null {
+        panic("a Line used without its joined")
+    }
+    return p
+}
+
+// `runs` of a `Line` whose `runs` is set: using one without is a bug.
+up fn Line.runs_of(owner: *Line) -> *FaceRun {
+    let p = owner.runs
+    if p == null {
+        panic("a Line used without its runs")
+    }
+    return p
+}
+
+// `owners` of a `Line` whose `owners` is set: using one without is a bug.
+fn owners_of(owner: *Line) -> *i64 {
+    let p = owner.owners
+    if p == null {
+        panic("a Line used without its owners")
+    }
+    return p
+}
+// Runs keep full-context native shaping so a style boundary does not interrupt joining or bidi resolution.
+type FaceRun = { native: Line, first: i32, last: i32, left: i32, width: i32, x: i32, level: u8, face: *Face,
+    baseline: Baseline, shift: i32 = 0, reduced: ?*Face = null }
+
+// `reduced` of a `FaceRun` whose `reduced` is set: using one without is a bug.
+fn reduced_of(owner: *FaceRun) -> *Face {
+    let p = owner.reduced
+    if p == null {
+        panic("a FaceRun used without its reduced")
+    }
+    return p
+}
+
+fn drop_owner(self: *Line) -> bool {
+    if self.owners != null {
+        owners_of(self)[0] -= 1
+        if owners_of(self)[0] > 0 { self.* = Line.new(self.alloc)
+            return false }
+        mem.free_array[i64](self.alloc, owners_of(self), 1)
+    }
+    return true
+}
+fn free_native(self: *Line) {
+    if self.analysis != null { script.ScriptStringFree(&self.analysis) }
+    let a = self.alloc
+    let advances = self.advances
+    if advances != null { mem.free_array[i32](a, advances, self.units as i64) }
+    let offsets = self.offsets
+    if offsets != null { mem.free_array[i32](a, offsets, self.bytes as i64 + 1) }
+    let joined = self.joined
+    if joined != null { mem.free_array[i32](a, joined, self.bytes as i64) }
+    let wide = self.wide
+    if wide != null { mem.free_array[u16](a, wide, self.bytes as i64 + 1) }
+    self.* = Line.new(a)
+}
+
+/// Release the shaped text. The line is empty afterwards, and may be shaped again.
+up fn Line.free(self: *Line) {
+    // An empty line, as a moved-from row's is, holds nothing.
+    if self.analysis == null && self.wide == null && self.runs == null && self.owners == null { return }
+    if !drop_owner(self) { return }
+    loop i in 0..self.run_count as i64 {
+        let child = &self.runs_of()[i].native
+        // Base runs borrow the parent analysis, which is freed after all runs.
+        if child.analysis != self.analysis && drop_owner(child) { free_native(child) }
+    }
+    loop i in 0..self.run_count as i64 {
+        let small = self.runs_of()[i].reduced
+        if small != null {
+            small.free()
+            mem.free_array[Face](self.alloc, small, 1)
+        }
+    }
+    let runs = self.runs
+    if runs != null { mem.free_array[FaceRun](self.alloc, runs, self.runs_n) }
+    free_native(self)
+}
+
+/// Give another owner the same immutable glyph analysis on the drawing thread.
+up fn Line.share_to(self: *Line, out: ?*Line) -> bool {
+    if out == null { return false }
+    if self == out { return true }
+    if self.analysis != null {
+        if self.owners == null {
+            self.owners = mem.alloc_array[i64](self.alloc, 1)
+            owners_of(self)[0] = 1
+        }
+        owners_of(self)[0] += 1
+    }
+    out.free()
+    out.* = self.*
+    return true
+}
+
+fn analyse(line: *Line, source: str, direction: Direction, advances: ?*i32) -> bool {
+    if source.len == 0 { return true }
+    // The native glyph capacity and every UTF-8 byte offset must fit a signed 32-bit index.
+    if source.len > 1431655754 { return false }
+    line.bytes = source.len as i32
+    // Zeroed, as the process heap gave them: nothing past the last unit is left unset.
+    let wide = mem.alloc_zeroed(line.alloc, ((source.len + 1) * 2) as u64, 2)
+    let offsets = mem.alloc_zeroed(line.alloc, ((source.len + 1) * 4) as u64, 4)
+    if wide == null || offsets == null { return false }
+    line.wide = wide as *u16
+    line.offsets = offsets as *i32
+    var pos: i64 = 0
+    var state = grapheme.State {}
+    var first: i32 = 0
+    loop pos < source.len {
+        let decoded = utf8.decode_at(source, pos) catch { return false }
+        let cp = decoded.0
+        if cp == 10 || cp == 13 { return false }
+        if state.boundary(cp) { first = line.units } else {
+            if line.joined == null {
+                // Zero for every unit not inside a multi-scalar grapheme.
+                let raw = mem.alloc_zeroed(line.alloc, (source.len * 4) as u64, 4)
+                if raw == null { return false }
+                line.joined = raw as *i32
+            }
+            joined_of(line)[line.units] = first + 1
+        }
+        line.offsets_of()[line.units] = pos as i32
+        if cp <= 65535 { line.wide_of()[line.units] = cp as u16 } else {
+            let v = cp - 65536
+            line.wide_of()[line.units] = (55296 + (v >> 10)) as u16
+            line.units += 1
+            line.offsets_of()[line.units] = pos as i32
+            line.wide_of()[line.units] = (56320 + (v & 1023)) as u16
+        }
+        line.units += 1
+        pos += decoded.1
+    }
+    line.offsets_of()[line.units] = line.bytes
+    let old = gdi.SelectObject(line.dc, line.face)
+    if old == null { return false }
+    defer gdi.SelectObject(line.dc, old)
+    var flags = script.SSA_GLYPHS | script.SSA_FALLBACK | script.SSA_LINK | script.SSA_BREAK | script.SSA_TAB
+    if direction == Direction.RightToLeft { flags = flags | script.SSA_RTL }
+    if script.ScriptStringAnalyse(line.dc, line.wide_of() as *u8, line.units, line.units + line.units / 2 + 16,
+        -1, flags, 0, null, null, advances, null, null, &line.analysis) < 0 { return false }
+    let size = script.ScriptString_pSize(line.analysis)
+    if size == null { return false }
+    line.width = size.cx
+    // Uniscribe reports natural size even when CPtoX and painting use requested advances.
+    if advances != null {
+        line.advances = mem.alloc_array[i32](line.alloc, line.units as i64)
+        var width: i64 = 0
+        loop i in 0..line.units as i64 {
+            advances_of(line)[i] = advances[i]
+            width += advances[i] as i64
+        }
+        if width < 0 || width > 2147483647 { return false }
+        line.width = width as i32
+    }
+    line.height = size.cy
+    return true
+}
+
+/// Shape one UTF-8 line. Source storage can be released immediately. The DC and face
+/// must outlive the layout. A failed reshape leaves the previous layout usable.
+fn Line.shape_native(self: *Line, dc: ?*u8, face: ?*Face, source: str, direction: Direction, advances: ?*i32) -> bool {
+    if dc == null || face == null || face.handle == null { return false }
+    var next = Line { dc: dc, face: face.handle, selected: face, direction: direction,
+        height: face.metrics.height, ascent: face.metrics.ascent, alloc: self.alloc }
+    if !analyse(&next, source, direction, advances) { next.free()
+        return false }
+    self.free()
+    self.* = next
+    return true
+}
+
+up fn Line.shape(self: *Line, dc: ?*u8, face: *Face, source: str, direction: Direction) -> bool {
+    return self.shape_native(dc, face, source, direction, null)
+}
+
+/// Native editing stops may split an extended grapheme, especially on older Windows versions.
+up fn Line.caret_stop(line: *Line, attrs: ?*script.SCRIPT_LOGATTR, cp: i32) -> bool {
+    if cp == 0 || cp == line.units { return true }
+    if line.offsets_of()[cp] == line.offsets_of()[cp - 1] || (line.joined != null && joined_of(line)[cp] != 0) { return false }
+    // SCRIPT_LOGATTR.fCharStop is bit 2.
+    return attrs != null && (attrs[cp]._bitfield & 4) != 0
+}
+
+// Find font and bidi boundaries on native cursor clusters. Each face shapes the whole row so
+// neighboring Arabic characters and ligatures retain the same context on either side of a span.
+fn compose(line: *Line, base: *Face, source: str, direction: Direction, origin: i64, spans: []FaceSpan, advances: ?*i32) -> bool {
+    let items = mem.alloc_temp((line.units as i64 + 2) * sizeof(script.SCRIPT_ITEM)) as *script.SCRIPT_ITEM
+    defer mem.free_temp(items as ?*u8)
+    var control = script.SCRIPT_CONTROL {}
+    var state = script.SCRIPT_STATE {}
+    if direction == Direction.RightToLeft { state._bitfield = 1 }
+    var item_count: i32 = 0
+    if script.ScriptItemize(line.wide, line.units, line.units + 1, &control, &state, items, &item_count) < 0 { return false }
+    let attrs = script.ScriptString_pLogAttr(line.analysis)
+    var item: i32 = 0
+    var span: i64 = 0
+    var capacity: i64 = 0
+    loop i in 0..line.units as i64 {
+        let cp = i as i32
+        if !line.caret_stop(attrs, cp) { continue }
+        let byte = origin + line.offsets_of()[cp] as i64
+        loop span < spans.len && spans[span].end <= byte { span += 1 }
+        loop item + 1 < item_count && items[item + 1].iCharPos <= cp { item += 1 }
+        let styled = span < spans.len && spans[span].start <= byte
+        let face = if styled { spans[span].face } else { base }
+        let baseline = if styled { spans[span].baseline } else { Baseline.Normal }
+        let level = (items[item].a.s._bitfield & 31) as u8
+        let n = line.run_count
+        if n > 0 && line.runs_of()[n - 1].face == face && line.runs_of()[n - 1].baseline == baseline && line.runs_of()[n - 1].level == level { continue }
+        if n as i64 == capacity {
+            capacity = if capacity == 0 { 4 as i64 } else { capacity * 2 }
+            let runs = line.runs
+            line.runs = if runs != null { mem.realloc_array[FaceRun](line.alloc, runs, line.runs_n, capacity) } else { mem.alloc_array[FaceRun](line.alloc, capacity) }
+            line.runs_n = capacity
+        }
+        if n > 0 { line.runs_of()[n - 1].last = cp }
+        line.runs_of()[n] = FaceRun { native: Line.new(line.alloc), first: cp, last: line.units, face: face, baseline: baseline, level: level, x: 0, width: 0, left: 0 }
+        line.run_count += 1
+    }
+
+    let levels = mem.alloc_temp(line.run_count as i64)
+    defer mem.free_temp(levels)
+    let order = mem.alloc_temp(line.run_count as i64 * 4) as *i32
+    defer mem.free_temp(order as ?*u8)
+    var ascent: i32 = 0
+    var descent: i32 = 0
+    loop i in 0..line.run_count as i64 {
+        let r = &line.runs_of()[i]
+        levels[i] = r.level
+        var j: i64 = 0
+        loop j < i && (line.runs_of()[j].face != r.face || line.runs_of()[j].baseline != r.baseline) { j += 1 }
+        if r.baseline == Baseline.Superscript { r.shift = r.face.metrics.ascent / 3 }
+        if r.baseline == Baseline.Subscript { r.shift = -(r.face.metrics.height / 5) }
+        if r.face == base && r.baseline == Baseline.Normal {
+            // Capture the base metrics before replacing them with the composite metrics.
+            r.native = line.*
+            r.native.runs = null
+            r.native.run_count = 0
+        } else if j < i {
+            if !line.runs_of()[j].native.share_to(&r.native) { return false }
+        } else {
+            var chosen = r.face
+            if r.baseline != Baseline.Normal {
+                r.reduced = mem.alloc_array[Face](line.alloc, 1)
+                reduced_of(r).* = Face.new(line.alloc)
+                let spec = Spec { family: r.face.family_name(), size: r.face.em * 0.7, weight: r.face.weight, italic: r.face.italic }
+                if !reduced_of(r).load(line.dc, spec, 1.0) { return false }
+                chosen = reduced_of(r)
+            }
+            if !r.native.shape_native(line.dc, chosen, source, direction, advances) { return false }
+        }
+        var a: i32 = 0
+        var b: i32 = 0
+        if script.ScriptStringCPtoX(r.native.analysis, r.first, 0, &a) < 0 ||
+            script.ScriptStringCPtoX(r.native.analysis, r.last - 1, 1, &b) < 0 { return false }
+        r.left = if a < b { a } else { b }
+        r.width = if a < b { b - a } else { a - b }
+        let above = r.native.ascent + r.shift
+        if above > ascent { ascent = above }
+        let below = r.native.height - above
+        if below > descent { descent = below }
+    }
+    if script.ScriptLayout(line.run_count, levels, order, null) < 0 { return false }
+    var width: i64 = 0
+    loop i in 0..line.run_count as i64 {
+        let r = &line.runs_of()[order[i]]
+        r.x = width as i32
+        width += r.width as i64
+        if width > 2147483647 { return false }
+    }
+    if ascent as i64 + descent as i64 > 2147483647 { return false }
+    line.width = width as i32
+    line.height = ascent + descent
+    line.ascent = ascent
+    return true
+}
+
+/// Return the part of a sorted span list intersecting [origin, stop), borrowing its storage.
+up fn face_spans_in(spans: []FaceSpan, origin: i64, stop: i64) -> []FaceSpan {
+    var start: i64 = 0
+    var hi = spans.len
+    loop start < hi {
+        let mid = start + (hi - start) / 2
+        if spans[mid].end <= origin { start = mid + 1 } else { hi = mid }
+    }
+    var end = start
+    loop end < spans.len && spans[end].start < stop { end += 1 }
+    return spans.ptr[start..end]
+}
+
+/// Shape a row with document-relative face ranges. The caller supplies sorted, nonoverlapping
+/// ranges and keeps all faces live. A cluster takes the face at its first UTF-8 byte.
+up fn Line.shape_advances(self: *Line, dc: ?*u8, base: *Face, source: str, direction: Direction,
+    origin: i64, spans: []FaceSpan, advances: ?*i32) -> bool {
+    let local = face_spans_in(spans, origin, origin + source.len)
+    if local.len == 0 || source.len == 0 { return self.shape_native(dc, base, source, direction, advances) }
+    loop i in 0..local.len { if local[i].face.handle == null { return false } }
+    if local[0].baseline == Baseline.Normal && local[0].start <= origin && local[0].end >= origin + source.len {
+        return self.shape_native(dc, local[0].face, source, direction, advances)
+    }
+    var next = Line.new(self.alloc)
+    if !next.shape_native(dc, base, source, direction, advances) { return false }
+    if !compose(&next, base, source, direction, origin, local, advances) { next.free()
+        return false }
+    self.free()
+    self.* = next
+    return true
+}
+
+up fn Line.shape_faces(self: *Line, dc: ?*u8, base: *Face, source: str, direction: Direction,
+    origin: i64, spans: []FaceSpan) -> bool {
+    return self.shape_advances(dc, base, source, direction, origin, spans, null)
+}
+
+/// Native logical advances for the currently selected faces, one entry per UTF-16 unit.
+up fn Line.logical_widths(self: *Line, out: *i32) -> bool {
+    if self.advances != null {
+        loop i in 0..self.units as i64 { out[i] = advances_of(self)[i] }
+        return true
+    }
+    if self.run_count == 0 { return script.ScriptStringGetLogicalWidths(self.analysis, out) >= 0 }
+    let buf = mem.alloc_temp(self.units as i64 * 4) as *i32
+    defer mem.free_temp(buf as ?*u8)
+    loop i in 0..self.run_count as i64 {
+        let r = &self.runs_of()[i]
+        if script.ScriptStringGetLogicalWidths(r.native.analysis, buf) < 0 { return false }
+        loop cp in r.first as i64..r.last as i64 { out[cp] = buf[cp] }
+    }
+    return true
+}
+
+// First UTF-16 unit whose source position is at or after byte.
+fn unit_at(self: *Line, byte: i64) -> i32 {
+    var lo: i32 = 0
+    var hi = self.units
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if self.offsets_of()[mid] < byte as i32 { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+
+/// Return the paint origin of a glyph whose native cluster begins at a scalar boundary.
+up fn Line.grapheme_start(self: *Line, byte: i64) -> i64 {
+    if self.joined == null || byte <= 0 || byte >= self.bytes as i64 { return byte }
+    let cp = unit_at(self, byte)
+    if cp >= self.units || joined_of(self)[cp] == 0 { return byte }
+    return self.offsets_of()[joined_of(self)[cp] - 1] as i64
+}
+
+/// Move to an adjacent logical cursor or word boundary, expressed in UTF-8 bytes.
+up fn Line.step(self: *Line, byte: i64, forward: bool, word: bool) -> i64 {
+    if self.units == 0 { return 0 }
+    var cp = unit_at(self, byte)
+    let attrs = script.ScriptString_pLogAttr(self.analysis)
+    if forward {
+        if self.offsets_of()[cp] as i64 <= byte && cp < self.units { cp += 1 }
+    } else if cp > 0 { cp -= 1 }
+    loop cp > 0 && cp < self.units {
+        // Without the attributes every caret stop counts as a word boundary.
+        if self.caret_stop(attrs, cp) && (!word || attrs == null || (attrs[cp]._bitfield & 8) != 0) { break }
+        if forward { cp += 1 } else { cp -= 1 }
+    }
+    return self.offsets_of()[cp] as i64
+}
+
+/// Leading-edge x for a logical UTF-8 byte offset; null for an invalid caret stop.
+up fn Line.caret_x(self: *Line, byte: i64) -> ?i32 {
+    if self.dc == null || byte < 0 || byte > self.bytes as i64 { return null }
+    if self.units == 0 { return 0 }
+    let lo = unit_at(self, byte)
+    if self.offsets_of()[lo] != byte as i32 || !self.caret_stop(script.ScriptString_pLogAttr(self.analysis), lo) { return null }
+    var x: i32 = 0
+    let end = lo == self.units
+    let cp = if end { lo - 1 } else { lo }
+    var analysis = self.analysis
+    var shift: i32 = 0
+    if self.run_count > 0 {
+        var i: i32 = 0
+        loop cp >= self.runs_of()[i].last { i += 1 }
+        let r = &self.runs_of()[i]
+        analysis = r.native.analysis
+        shift = r.x - r.left
+    }
+    if script.ScriptStringCPtoX(analysis, cp, if end { 1 as i32 } else { 0 as i32 }, &x) < 0 { return null }
+    return x + shift
+}
+
+fn run_at_x(line: *Line, x: i32) -> *FaceRun {
+    let px = if x < 0 { 0 as i32 } else if x >= line.width { line.width - 1 } else { x }
+    loop i in 0..line.run_count as i64 {
+        let r = &line.runs_of()[i]
+        if px >= r.x && px < r.x + r.width { return r }
+    }
+    return &line.runs_of()[0]
+}
+
+/// Nearest native caret stop in UTF-8 byte offsets. x is relative to the line origin.
+up fn Line.hit_test(self: *Line, x: i32) -> ?i64 {
+    if self.dc == null { return null }
+    if self.units == 0 { return 0 }
+    var cp: i32 = 0
+    var trailing: i32 = 0
+    if self.run_count > 0 {
+        let r = run_at_x(self, x)
+        if x <= r.x { cp = if (r.level & 1) == 0 { r.first } else { r.last }
+        } else if x >= r.x + r.width { cp = if (r.level & 1) == 0 { r.last } else { r.first }
+        } else {
+            if script.ScriptStringXtoCP(r.native.analysis, r.left + (x - r.x), &cp, &trailing) < 0 { return null }
+            cp += trailing
+            if cp < r.first { cp = r.first }
+            if cp > r.last { cp = r.last }
+        }
+    } else {
+        if script.ScriptStringXtoCP(self.analysis, x, &cp, &trailing) < 0 { return null }
+        cp += trailing
+    }
+    if cp < 0 { cp = 0 }
+    if cp > self.units { cp = self.units }
+    let attrs = script.ScriptString_pLogAttr(self.analysis)
+    if !self.caret_stop(attrs, cp) {
+        var first = cp
+        var last = cp
+        loop !self.caret_stop(attrs, first) { first -= 1 }
+        loop !self.caret_stop(attrs, last) { last += 1 }
+        // Compare both visual edges. Native trailing flags can alternate inside one emoji.
+        var analysis = self.analysis
+        var local = x as i64
+        if self.run_count > 0 {
+            let r = run_at_x(self, x)
+            analysis = r.native.analysis
+            local += r.left as i64 - r.x as i64
+        }
+        var a: i32 = 0
+        var b: i32 = 0
+        if script.ScriptStringCPtoX(analysis, first, 0, &a) < 0 ||
+            script.ScriptStringCPtoX(analysis, last - 1, 1, &b) < 0 { return null }
+        let mid = a as i64 + b as i64
+        cp = if (a <= b && local * 2 < mid) || (a > b && local * 2 > mid) { first } else { last }
+    }
+    return self.offsets_of()[cp] as i64
+}
+
+/// A half-open range of UTF-8 bytes.
+up type ByteRange = { start: i64 = 0, end: i64 = 0 }
+
+/// Start of the glyph cluster under x, clamped to the first or last visible cluster.
+up fn Line.cluster_at(self: *Line, x: i32) -> ?i64 {
+    if self.dc == null { return null }
+    if self.units == 0 { return 0 }
+    let pixel = if x < 0 || self.width == 0 { 0 as i32 } else if x >= self.width { self.width - 1 } else { x }
+    var cp: i32 = 0
+    var trailing: i32 = 0
+    if self.run_count > 0 {
+        let r = run_at_x(self, pixel)
+        if script.ScriptStringXtoCP(r.native.analysis, r.left + (pixel - r.x), &cp, &trailing) < 0 { return null }
+        if cp < r.first || cp >= r.last {
+            cp = if (r.level & 1) == 0 { r.first } else { r.last - 1 }
+        }
+    } else if script.ScriptStringXtoCP(self.analysis, pixel, &cp, &trailing) < 0 { return null }
+    if cp >= self.units { cp = self.units - 1 }
+    if cp < 0 { cp = 0 }
+    let attrs = script.ScriptString_pLogAttr(self.analysis)
+    loop !self.caret_stop(attrs, cp) { cp -= 1 }
+    return self.offsets_of()[cp] as i64
+}
+
+fn selection_space(line: *Line, attrs: *script.SCRIPT_LOGATTR, cp: i32) -> bool {
+    // Native breaks can treat expanded tabs and nonbreaking spaces separately from ordinary spaces.
+    let unit = line.wide_of()[cp]
+    return (attrs[cp]._bitfield & 2) != 0 || unit == 9 || unit == 0xA0 || unit == 0x202F
+}
+fn selection_break(line: *Line, attrs: *script.SCRIPT_LOGATTR, cp: i32) -> bool {
+    if cp == 0 || cp == line.units { return true }
+    if !line.caret_stop(attrs, cp) { return false }
+    // SCRIPT_LOGATTR.fWhiteSpace is bit 1 and fWordStop is bit 3.
+    let space = selection_space(line, attrs, cp)
+    var prev = cp - 1
+    loop !line.caret_stop(attrs, prev) { prev -= 1 }
+    let previous_space = selection_space(line, attrs, prev)
+    return space != previous_space || (!space && (attrs[cp]._bitfield & 8) != 0)
+}
+
+/// Half-open UTF-8 range containing a cluster start. Adjacent whitespace forms its own selection.
+/// Null when the line is not shaped or `byte` is not a cluster start.
+up fn Line.word_at(self: *Line, byte: i64) -> ?ByteRange {
+    if self.dc == null || byte < 0 || byte > self.bytes as i64 { return null }
+    if byte == self.bytes as i64 { return ByteRange { start: byte, end: byte } }
+    let cp = unit_at(self, byte)
+    let attrs = script.ScriptString_pLogAttr(self.analysis)
+    if attrs == null || self.offsets_of()[cp] as i64 != byte || !self.caret_stop(attrs, cp) { return null }
+    var first = cp
+    var last = cp + 1
+    loop !selection_break(self, attrs, first) { first -= 1 }
+    loop !selection_break(self, attrs, last) { last += 1 }
+    return ByteRange { start: self.offsets_of()[first] as i64, end: self.offsets_of()[last] as i64 }
+}
+
+/// Draw the same glyph positions used for measurement and hit testing. Color is 0xRRGGBB.
+fn Line.draw_native(self: *Line, x: i32, y: i32, rgb: u32, clip: fnd.RECT, start: i64, end: i64) -> bool {
+    if start < 0 || end < start || end > self.bytes as i64 { return false }
+    if self.dc == null { return false }
+    if self.units == 0 { return true }
+    let old = gdi.SelectObject(self.dc, self.face)
+    if old == null { return false }
+    defer gdi.SelectObject(self.dc, old)
+    let color = ((rgb & 255) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 255)
+    let previous = gdi.SetTextColor(self.dc, color)
+    defer gdi.SetTextColor(self.dc, previous)
+    let mode = gdi.SetBkMode(self.dc, gdi.TRANSPARENT as i32)
+    defer gdi.SetBkMode(self.dc, mode)
+    var bounds = clip
+    return script.ScriptStringOut(self.analysis, x, y, gdi.ETO_CLIPPED, &bounds, unit_at(self, start), unit_at(self, end), 0) >= 0
+}
+
+
+/// Paint attributes over a half-open UTF-8 byte range in the document.
+up type PaintSpan = {
+    start: i64, end: i64, rgb: u32, underline: bool = false, strike: bool = false,
+    background: u32 = 0xFFFFFFFF,
+}
+type Band = {
+    left: i32 = 0, right: i32 = 0, rgb: u32 = 0, underline: bool = false, strike: bool = false,
+    background: u32 = 0xFFFFFFFF,
+}
+
+fn fill_band(line: *Line, x: i32, top: i32, height: i32, clip: fnd.RECT, band: Band, rgb: u32) -> bool {
+    var bounds = clip
+    if bounds.top < top { bounds.top = top }
+    if bounds.bottom > top + height { bounds.bottom = top + height }
+    if bounds.left < x + band.left { bounds.left = x + band.left }
+    if bounds.right > x + band.right { bounds.right = x + band.right }
+    if bounds.left >= bounds.right || bounds.top >= bounds.bottom { return true }
+    let old = gdi.SetDCBrushColor(line.dc, ((rgb & 255) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 255))
+    defer gdi.SetDCBrushColor(line.dc, old)
+    return gdi.FillRect(line.dc, &bounds, gdi.GetStockObject(gdi.DC_BRUSH)) != 0
+}
+
+fn draw_band(line: *Line, x: i32, y: i32, clip: fnd.RECT, band: Band, a: i64, b: i64) -> bool {
+    var bounds = clip
+    if band.left > 0 && bounds.left < x + band.left { bounds.left = x + band.left }
+    if band.right < line.width && bounds.right > x + band.right { bounds.right = x + band.right }
+    if bounds.left >= bounds.right { return true }
+    if band.background != 0xFFFFFFFF && !fill_band(line, x, y, line.height, bounds, band, band.background) { return false }
+    if !line.draw_native(x, y, band.rgb, bounds, a, b) { return false }
+    let thick = if line.height >= 32 { line.height / 16 } else { 1 as i32 }
+    if band.strike && !fill_band(line, x, y + line.ascent * 2 / 3, thick, bounds, band, band.rgb) { return false }
+    if band.underline {
+        let offset = if line.ascent + thick < line.height { line.ascent + 1 } else { line.height - thick }
+        return fill_band(line, x, y + offset, thick, bounds, band, band.rgb)
+    }
+    return true
+}
+
+/// Draw sorted, nonoverlapping document spans on a row beginning at byte offset origin.
+/// The selection is row-relative. A cluster takes the style of its first byte.
+fn Line.native_spans(self: *Line, x: i32, y: i32, rgb: u32, clip: fnd.RECT, a: i64, b: i64,
+    origin: i64, spans: []PaintSpan, first_unit: i32, last_unit: i32) -> bool {
+    if a < 0 || b < a || b > self.bytes as i64 || self.dc == null { return false }
+    if spans.len == 0 || self.width == 0 { return self.draw_native(x, y, rgb, clip, a, b) }
+    if spans.len == 1 && !spans[0].underline && !spans[0].strike && spans[0].background == 0xFFFFFFFF && spans[0].start <= origin && spans[0].end >= origin + self.bytes as i64 {
+        return self.draw_native(x, y, spans[0].rgb, clip, a, b)
+    }
+    let attrs = script.ScriptString_pLogAttr(self.analysis)
+    if attrs == null { return false }
+    var band = Band {}
+    var cp = first_unit
+    var i: i64 = 0
+    loop cp < last_unit {
+        let first = cp
+        cp += 1
+        loop !self.caret_stop(attrs, cp) { cp += 1 }
+        let local = self.offsets_of()[first] as i64
+        let byte = origin + local
+        loop i < spans.len && spans[i].end <= byte { i += 1 }
+        var next = Band { rgb: rgb }
+        if i < spans.len && spans[i].start <= byte && !(a <= local && local < b) {
+            next.rgb = spans[i].rgb
+            next.underline = spans[i].underline
+            next.strike = spans[i].strike
+            next.background = spans[i].background
+        }
+        // Each cluster has two physical edges even when logical text changes direction.
+        var lead: i32 = 0
+        var trail: i32 = 0
+        if script.ScriptStringCPtoX(self.analysis, first, 0, &lead) < 0 ||
+            script.ScriptStringCPtoX(self.analysis, cp - 1, 1, &trail) < 0 { return false }
+        if lead == trail { continue }
+        next.left = if lead < trail { lead } else { trail }
+        next.right = if lead > trail { lead } else { trail }
+        if next.rgb == band.rgb && next.underline == band.underline && next.strike == band.strike &&
+            next.background == band.background && band.left < band.right {
+            if next.left == band.right { band.right = next.right
+                continue }
+            if next.right == band.left { band.left = next.left
+                continue }
+        }
+        if band.left < band.right && !draw_band(self, x, y, clip, band, a, b) { return false }
+        band = next
+    }
+    if band.left == band.right { return self.draw_native(x, y, rgb, clip, a, b) }
+    return draw_band(self, x, y, clip, band, a, b)
+}
+
+up fn Line.draw_spans(self: *Line, x: i32, y: i32, rgb: u32, clip: fnd.RECT, a: i64, b: i64,
+    origin: i64, spans: []PaintSpan) -> bool {
+    if self.run_count == 0 { return self.native_spans(x, y, rgb, clip, a, b, origin, spans, 0, self.units) }
+    if a < 0 || b < a || b > self.bytes as i64 { return false }
+    loop i in 0..self.run_count as i64 {
+        let r = &self.runs_of()[i]
+        var bounds = clip
+        if (r.left > 0 || r.x > 0) && bounds.left < x + r.x { bounds.left = x + r.x }
+        if (r.left + r.width < r.native.width || r.x + r.width < self.width) && bounds.right > x + r.x + r.width {
+            bounds.right = x + r.x + r.width
+        }
+        if r.width == 0 || bounds.right <= bounds.left { continue }
+        if !r.native.native_spans(x + r.x - r.left, y + self.ascent - r.native.ascent - r.shift,
+            rgb, bounds, a, b, origin, spans, r.first, r.last) { return false }
+    }
+    return true
+}
+
+up fn Line.draw_selected(self: *Line, x: i32, y: i32, rgb: u32, clip: fnd.RECT, start: i64, end: i64) -> bool {
+    let none: ?*PaintSpan = null
+    return self.draw_spans(x, y, rgb, clip, start, end, 0, mem.view(none, 0))
+}
+
+up fn Line.draw(self: *Line, x: i32, y: i32, rgb: u32, clip: fnd.RECT) -> bool {
+    return self.draw_selected(x, y, rgb, clip, 0, 0)
+}

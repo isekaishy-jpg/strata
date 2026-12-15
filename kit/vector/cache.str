@@ -1,0 +1,254 @@
+//! Bounded caller-owned vector icon cache and padded RGBA8 sprite sheet builder (V2).
+//!
+//! - Monochrome A8 masks are keyed by `(geom_id, geom_rev, style_hash, width_px, height_px, scale_q)`:
+//!   tint-only changes reuse the cached monochrome mask with zero rerasterization.
+//! - `SpriteSheet` packs padded white-RGBA8 icons (`pad_px >= 1` transparent gutter) into an
+//!   immutable sheet with normalized UVs and a monotonically increasing `generation` so hosts can
+//!   detect replacement and submit ordinary tinted `kit.ui.draw.CmdKind.Image` commands.
+use kit.math.geom
+use kit.vector.path
+use kit.vector.raster
+use std.math
+use std.mem
+use std.vec
+
+up type IconKey = {
+    geom_id: u64 = 0,
+    geom_rev: u64 = 0,
+    style_hash: u64 = 0,
+    width_px: i32 = 0,
+    height_px: i32 = 0,
+    scale_q: i32 = 100, // scale * 100 rounded
+}
+
+fn key_eq(a: IconKey, b: IconKey) -> bool {
+    return a.geom_id == b.geom_id &&
+           a.geom_rev == b.geom_rev &&
+           a.style_hash == b.style_hash &&
+           a.width_px == b.width_px &&
+           a.height_px == b.height_px &&
+           a.scale_q == b.scale_q
+}
+
+up type IconEntry = {
+    key: IconKey = IconKey {},
+    width: i32 = 0,
+    height: i32 = 0,
+    stride: i32 = 0,
+    bounds: geom.Rect = geom.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    pivot_x: f64 = 0.0,
+    pivot_y: f64 = 0.0,
+    generation: u64 = 0,
+    last_used: u64 = 0,
+    mask: raster.Mask,
+}
+
+/// Bounded LRU cache for rasterized monochrome vector icon masks.
+up type IconCache = {
+    entries: vec.Vec[IconEntry],
+    max_bytes: i64 = 4194304,
+    used_bytes: i64 = 0,
+    clock: u64 = 0,
+    next_gen: u64 = 1,
+    hits: i64 = 0,
+    misses: i64 = 0,
+    evictions: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn IconCache.new(alloc: mem.Allocator, max_bytes: i64) -> IconCache {
+    return IconCache {
+        entries: vec.Vec.new[IconEntry](alloc),
+        max_bytes: if max_bytes > 0 { max_bytes } else { 4194304 },
+        alloc: alloc,
+    }
+}
+
+up fn IconCache.free(c: *IconCache) {
+    loop i in 0..c.entries.len { c.entries.ptr[i].mask.free() }
+    c.entries.free()
+    c.used_bytes = 0
+}
+
+/// Looks up a cached monochrome icon mask by key (does not depend on tint color).
+up fn IconCache.get(c: *IconCache, key: IconKey) -> ?*IconEntry {
+    loop i in 0..c.entries.len {
+        if key_eq(c.entries.ptr[i].key, key) {
+            c.clock += 1
+            c.entries.ptr[i].last_used = c.clock
+            c.hits += 1
+            return &c.entries.ptr[i]
+        }
+    }
+    return null
+}
+
+fn IconCache.evict_one(c: *IconCache) -> bool {
+    if c.entries.len == 0 { return false }
+    var victim: i64 = 0
+    loop i in 1..c.entries.len {
+        if c.entries.ptr[i].last_used < c.entries.ptr[victim].last_used { victim = i }
+    }
+    let bytes = c.entries.ptr[victim].mask.pixels.len
+    c.entries.ptr[victim].mask.free()
+    let last = c.entries.len - 1
+    if victim != last { c.entries.ptr[victim] = c.entries.ptr[last] }
+    c.entries.len -= 1
+    c.used_bytes -= bytes
+    c.evictions += 1
+    return true
+}
+
+/// Rasterizes (on cache miss) or reuses (on cache hit) a monochrome icon mask for `p`.
+/// Fits `viewbox` into `(width_px, height_px)` preserving aspect ratio and centering.
+up fn IconCache.get_or_rasterize(
+    c: *IconCache,
+    rast: *raster.Rasterizer,
+    key: IconKey,
+    p: *path.Path,
+    viewbox: geom.Rect,
+    fill: bool,
+    rule: path.FillRule,
+    stroke: bool,
+    stroke_style: raster.StrokeStyle,
+) -> ?*IconEntry {
+    let existing = c.get(key)
+    if existing != null { return existing }
+    if key.width_px <= 0 || key.height_px <= 0 || viewbox.w <= 0.0 || viewbox.h <= 0.0 { return null }
+
+    let need_bytes = key.width_px as i64 * key.height_px as i64
+    if need_bytes > c.max_bytes { return null }
+    loop c.used_bytes + need_bytes > c.max_bytes {
+        if !c.evict_one() { return null }
+    }
+
+    var m = raster.Mask.new(c.alloc)
+    if !m.resize(key.width_px, key.height_px, key.width_px) { return null }
+
+    let sx = key.width_px as f64 / viewbox.w
+    let sy = key.height_px as f64 / viewbox.h
+    let s = if sx < sy { sx } else { sy }
+    let ox = (key.width_px as f64 - viewbox.w * s) * 0.5 - viewbox.x * s
+    let oy = (key.height_px as f64 - viewbox.h * s) * 0.5 - viewbox.y * s
+    let xf = path.Affine { a: s, b: 0.0, c: 0.0, d: s, e: ox, f: oy }
+    let clip = raster.clip_rect(0, 0, key.width_px, key.height_px)
+
+    if fill { rast.fill_mask(p, xf, rule, clip, &m) }
+    if stroke {
+        var scaled_st = stroke_style
+        scaled_st.width = stroke_style.width * s
+        rast.stroke_mask(p, xf, scaled_st, clip, &m)
+    }
+
+    c.clock += 1
+    c.misses += 1
+    let gen = c.next_gen
+    c.next_gen += 1
+    c.used_bytes += need_bytes
+    c.entries.push(IconEntry {
+        key: key,
+        width: key.width_px,
+        height: key.height_px,
+        stride: m.stride,
+        bounds: geom.Rect.new(0.0, 0.0, key.width_px as f64, key.height_px as f64),
+        pivot_x: key.width_px as f64 * 0.5,
+        pivot_y: key.height_px as f64 * 0.5,
+        generation: gen,
+        last_used: c.clock,
+        mask: m,
+    })
+    return &c.entries.ptr[c.entries.len - 1]
+}
+
+// ===========================================================================
+// Padded Immutable Sprite Sheet (RGBA8 straight alpha, transparent gutters)
+// ===========================================================================
+
+up type SheetRegion = {
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    u0: f32 = 0.0,
+    v0: f32 = 0.0,
+    u1: f32 = 0.0,
+    v1: f32 = 0.0,
+    generation: u64 = 0,
+}
+
+up type SpriteSheet = {
+    surface: raster.Surface,
+    pad: i32 = 1,
+    cursor_x: i32 = 1,
+    cursor_y: i32 = 1,
+    shelf_h: i32 = 0,
+    generation: u64 = 1,
+}
+
+up fn SpriteSheet.new(alloc: mem.Allocator, width: i32, height: i32, pad: i32) -> ?SpriteSheet {
+    if width <= 4 || height <= 4 || pad < 1 { return null }
+    var surf = raster.Surface.new(alloc)
+    if !surf.resize(width, height, width * 4) { return null }
+    return SpriteSheet {
+        surface: surf,
+        pad: pad,
+        cursor_x: pad,
+        cursor_y: pad,
+        shelf_h: 0,
+        generation: 1,
+    }
+}
+
+up fn SpriteSheet.free(sh: *SpriteSheet) {
+    sh.surface.free()
+}
+
+up fn SpriteSheet.reset(sh: *SpriteSheet) {
+    sh.surface.clear(raster.Rgba { r: 0, g: 0, b: 0, a: 0 })
+    sh.cursor_x = sh.pad
+    sh.cursor_y = sh.pad
+    sh.shelf_h = 0
+    sh.generation += 1
+}
+
+/// Packs an A8 mask as white RGBA8 `(255, 255, 255, cov)` with a `pad`-pixel transparent gutter
+/// on all sides so adjacent regions never bleed under bilinear filtering.
+up fn SpriteSheet.pack_mask(sh: *SpriteSheet, m: *raster.Mask) -> ?SheetRegion {
+    if m.width <= 0 || m.height <= 0 { return null }
+    if sh.cursor_x + m.width + sh.pad > sh.surface.width {
+        sh.cursor_x = sh.pad
+        sh.cursor_y += sh.shelf_h + sh.pad
+        sh.shelf_h = 0
+    }
+    if sh.cursor_x + m.width + sh.pad > sh.surface.width || sh.cursor_y + m.height + sh.pad > sh.surface.height {
+        return null
+    }
+    let rx = sh.cursor_x
+    let ry = sh.cursor_y
+    loop y in 0..(m.height as i64) {
+        let mrow = y * m.stride as i64
+        let drow = (ry as i64 + y) * sh.surface.stride as i64
+        loop x in 0..(m.width as i64) {
+            let p = drow + (rx as i64 + x) * 4
+            sh.surface.rgba.ptr[p] = 255 as u8
+            sh.surface.rgba.ptr[p + 1] = 255 as u8
+            sh.surface.rgba.ptr[p + 2] = 255 as u8
+            sh.surface.rgba.ptr[p + 3] = m.pixels.ptr[mrow + x]
+        }
+    }
+    sh.cursor_x += m.width + sh.pad
+    if m.height > sh.shelf_h { sh.shelf_h = m.height }
+    let inv_w = 1.0 / sh.surface.width as f64
+    let inv_h = 1.0 / sh.surface.height as f64
+    return SheetRegion {
+        x: rx,
+        y: ry,
+        w: m.width,
+        h: m.height,
+        u0: (rx as f64 * inv_w) as f32,
+        v0: (ry as f64 * inv_h) as f32,
+        u1: ((rx + m.width) as f64 * inv_w) as f32,
+        v1: ((ry + m.height) as f64 * inv_h) as f32,
+        generation: sh.generation,
+    }
+}

@@ -1,0 +1,261 @@
+//! Structured CLI flag & positional argument parser.
+//! Supports --flag, -f, --key=value, --key value, -k value, and `--` end-of-flags.
+
+use std.mem
+use std.vec
+use std.map
+use std.str as sutil
+use std.env
+test use std.str as s
+test use std.testing
+
+up type CliErr =
+    | MissingValue(str)
+    | InvalidInt(str)
+
+up type ParsedArgs = {
+    program: str,
+    flags: map.StrMap[str],
+    positionals: vec.Vec[str],
+}
+
+fn is_value_flag(name: str, value_flags: []str) -> bool {
+    var i: i64 = 0
+    loop i < value_flags.len {
+        if sutil.eq(name, value_flags[i]) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn find_eq(s: str) -> ?i64 {
+    var i: i64 = 0
+    loop i < s.len {
+        if s[i] == '=' {
+            return i
+        }
+        i += 1
+    }
+    return null
+}
+
+up fn parse_slice(argv: []str, value_flags: []str, alloc: mem.Allocator) -> ParsedArgs ! CliErr {
+    let prog = if argv.len > 0 { argv[0] } else { "" }
+    var flags = map.StrMap.new[str](alloc, 16)
+    var pos = vec.Vec.new[str](alloc)
+    var only_pos = false
+
+    var i: i64 = 1
+    loop i < argv.len {
+        let arg = argv[i]
+        if only_pos {
+            pos.push(arg)
+            i += 1
+            continue
+        }
+        if sutil.eq(arg, "--") {
+            only_pos = true
+            i += 1
+            continue
+        }
+        // Long flag: --key=val or --key [val]
+        if arg.len > 2 && arg[0] == '-' && arg[1] == '-' {
+            let body = arg[2..arg.len]
+            let eq = find_eq(body)
+            if eq != null {
+                let k = body[0..eq]
+                let v = body[(eq + 1)..body.len]
+                flags.insert(k, v)
+            } else if is_value_flag(body, value_flags) {
+                if i + 1 >= argv.len {
+                    flags.free()
+                    pos.free()
+                    return err(CliErr.MissingValue(body))
+                }
+                flags.insert(body, argv[i + 1])
+                i += 1
+            } else {
+                flags.insert(body, "true")
+            }
+            i += 1
+            continue
+        }
+        // Short flag: -k [val] or -k=val
+        if arg.len > 1 && arg[0] == '-' {
+            let body = arg[1..arg.len]
+            let eq = find_eq(body)
+            if eq != null {
+                let k = body[0..eq]
+                let v = body[(eq + 1)..body.len]
+                flags.insert(k, v)
+            } else if is_value_flag(body, value_flags) {
+                if i + 1 >= argv.len {
+                    flags.free()
+                    pos.free()
+                    return err(CliErr.MissingValue(body))
+                }
+                flags.insert(body, argv[i + 1])
+                i += 1
+            } else {
+                flags.insert(body, "true")
+            }
+            i += 1
+            continue
+        }
+        pos.push(arg)
+        i += 1
+    }
+
+    return ok(ParsedArgs {
+        program: prog,
+        flags: flags,
+        positionals: pos,
+    })
+}
+
+up fn parse_env(arena: mem.Allocator, value_flags: []str) -> ParsedArgs ! CliErr {
+    var argv = env.args(arena)
+    defer argv.free()
+    return parse_slice(argv.slice(), value_flags, arena)
+}
+
+up fn ParsedArgs.free(p: *ParsedArgs) {
+    p.flags.free()
+    p.positionals.free()
+}
+
+up fn ParsedArgs.has_flag(p: *ParsedArgs, name: str) -> bool {
+    return p.flags.contains(name)
+}
+
+up fn ParsedArgs.get_str(p: *ParsedArgs, name: str, fallback: str) -> str {
+    let v = p.flags.get(name)
+    if v == null { return fallback }
+    return v
+}
+
+up fn ParsedArgs.get_i64(p: *ParsedArgs, name: str, fallback: i64) -> i64 ! CliErr {
+    let raw = p.flags.get(name)
+    if raw == null { return ok(fallback) }
+    let parsed = sutil.parse_i64(raw) catch { return err(CliErr.InvalidInt(name)) }
+    return ok(parsed)
+}
+
+up fn ParsedArgs.positional_count(p: *ParsedArgs) -> i64 {
+    return p.positionals.len
+}
+
+up fn ParsedArgs.positional(p: *ParsedArgs, idx: i64) -> str {
+    return p.positionals.ptr[idx]
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+// The error `r` ended with, or null when it succeeded.
+test fn error_of[T](r: void ! T) -> ?T {
+    r catch |e| { return e }
+    return null
+}
+
+test fn run_cli() -> void ! CliErr {
+    let argv: [10]str = [
+        "strata.exe",
+        "--verbose",
+        "-o",
+        "out.exe",
+        "--port=8080",
+        "-j",
+        "4",
+        "main.str",
+        "--",
+        "--not-a-flag",
+    ]
+    let vflags: [2]str = ["o", "j"]
+
+    var parsed = try parse_slice(argv[0..10], vflags[0..2], &testing.alloc)
+    defer parsed.free()
+
+    assert(s.eq(parsed.program, "strata.exe"))
+    assert(parsed.has_flag("verbose"))
+    assert(!parsed.has_flag("quiet"))
+    assert(s.eq(parsed.get_str("o", "a.exe"), "out.exe"))
+    assert((try parsed.get_i64("port", 80)) == 8080)
+    assert((try parsed.get_i64("j", 1)) == 4)
+    assert((try parsed.get_i64("threads", 16)) == 16)
+    assert(parsed.positional_count() == 2)
+    assert(s.eq(parsed.positional(0), "main.str"))
+    assert(s.eq(parsed.positional(1), "--not-a-flag"))
+
+    // Missing value error check
+    let bad_argv: [2]str = ["app", "-o"]
+    let missing = parse_slice(bad_argv[0..2], vflags[0..2], &testing.alloc) catch {
+        out("ok:")
+        out(parsed.get_str("o", ""))
+        out(":")
+        outln_i64(try parsed.get_i64("port", 0))
+        return ok()
+    }
+    var m = missing
+    m.free()
+    panic("parse_slice accepted `-o` with no value after it")
+}
+
+test "cli flag and positional parser" {
+    assert(error_of(run_cli()) == null)
+    assert(same_text(printed(), "ok:out.exe:8080\n"))
+}

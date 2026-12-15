@@ -1,0 +1,205 @@
+//! High-resolution Windows performance counter timer.
+
+use std.win32
+
+up fn now_ticks() -> i64 {
+    var t: i64 = 0
+    win32.QueryPerformanceCounter(&t)
+    return t
+}
+
+up fn ticks_per_sec() -> i64 {
+    var f: i64 = 1
+    win32.QueryPerformanceFrequency(&f)
+    return f
+}
+
+// `ticks * unit / freq`, with whole seconds and the remainder scaled separately:
+// multiplying first overflows once the ticks span more than a few days
+// (10.7 days for microseconds at the usual 10 MHz counter).
+fn scale_ticks(ticks: i64, freq: i64, unit: i64) -> i64 {
+    let secs = ticks / freq
+    let rem = ticks % freq
+    return secs * unit + (rem * unit) / freq
+}
+
+up fn elapsed_us(start_ticks: i64, end_ticks: i64) -> i64 {
+    return scale_ticks(end_ticks - start_ticks, ticks_per_sec(), 1000000)
+}
+
+up fn elapsed_ms(start_ticks: i64, end_ticks: i64) -> i64 {
+    return scale_ticks(end_ticks - start_ticks, ticks_per_sec(), 1000)
+}
+
+/// Overflow-safe conversion of QPC ticks to nanoseconds.
+up fn ticks_to_ns(ticks: i64, freq: i64) -> i64 {
+    let secs = ticks / freq
+    let rem = ticks % freq
+    return secs * 1000000000 + (rem * 1000000000) / freq
+}
+
+/// Monotonic nanosecond timestamp from Win32 `QueryPerformanceCounter`.
+up fn now_ns() -> i64 {
+    return ticks_to_ns(now_ticks(), ticks_per_sec())
+}
+
+/// Elapsed nanoseconds between two QPC tick readings.
+up fn elapsed_ns(start_ticks: i64, end_ticks: i64) -> i64 {
+    return ticks_to_ns(end_ticks - start_ticks, ticks_per_sec())
+}
+
+/// High-resolution QPC stopwatch caching the counter frequency.
+up type Stopwatch = {
+    start_ticks: i64,
+    freq: i64,
+}
+
+up fn Stopwatch.start() -> Stopwatch {
+    return Stopwatch {
+        start_ticks: now_ticks(),
+        freq: ticks_per_sec(),
+    }
+}
+
+up fn Stopwatch.reset(sw: *Stopwatch) {
+    sw.start_ticks = now_ticks()
+}
+
+up fn Stopwatch.elapsed_ns(sw: *Stopwatch) -> i64 {
+    return ticks_to_ns(now_ticks() - sw.start_ticks, sw.freq)
+}
+
+up fn Stopwatch.elapsed_us(sw: *Stopwatch) -> i64 {
+    return sw.elapsed_ns() / 1000
+}
+
+up fn Stopwatch.elapsed_ms(sw: *Stopwatch) -> i64 {
+    return sw.elapsed_ns() / 1000000
+}
+
+up fn Stopwatch.elapsed_sec_f64(sw: *Stopwatch) -> f64 {
+    let delta = (now_ticks() - sw.start_ticks) as f64
+    return delta / (sw.freq as f64)
+}
+
+/// Return elapsed nanoseconds since start/last lap and restart the stopwatch.
+up fn Stopwatch.lap_ns(sw: *Stopwatch) -> i64 {
+    let cur = now_ticks()
+    let ns = ticks_to_ns(cur - sw.start_ticks, sw.freq)
+    sw.start_ticks = cur
+    return ns
+}
+
+up fn sleep_ms(ms: u32) {
+    win32.Sleep(ms)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20])
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// Whether `a` and `b` are the same text.
+test fn same_text(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = (&printed_bytes[0])[0..printed_len]
+    printed_len = 0
+    return s
+}
+
+test "time qpc stopwatch" {
+    // Overflow-safe ticks_to_ns: 100,000.5 seconds at 10 MHz
+    let ns_calc = ticks_to_ns(1000005000000, 10000000)
+    assert(ns_calc == 100000500000000)
+
+    let t1 = now_ns()
+    var sw = Stopwatch.start()
+    sleep_ms(15)
+    let t2 = now_ns()
+
+    assert(t1 > 0 && t2 > t1)
+    let ens = sw.elapsed_ns()
+    let eus = sw.elapsed_us()
+    let ems = sw.elapsed_ms()
+    let esec = sw.elapsed_sec_f64()
+
+    assert(ens >= 10000000)
+    assert(eus >= 10000)
+    assert(ems >= 10)
+    assert(esec >= 0.01)
+
+    let lap1 = sw.lap_ns()
+    assert(lap1 >= 10000000)
+    let lap2 = sw.lap_ns()
+    assert(lap2 >= 0 && lap2 < lap1)
+
+    sw.reset()
+    assert(sw.elapsed_ns() >= 0)
+
+    outln("time_ok")
+    assert(same_text(printed(), "time_ok\n"))
+}
+
+test "bug74 elapsed us and ms do not overflow" {
+    // Whole seconds of ticks, so the answers do not depend on the counter's frequency.
+    let f = ticks_per_sec()
+    let day = f * 86400
+    outln_i64(elapsed_us(0, day * 11))
+    outln_i64(elapsed_us(day * 3, day * 400))
+    outln_i64(elapsed_us(day * 11, 0))
+    outln_i64(elapsed_ms(5, 5 + day * 3650))
+    outln_i64(elapsed_ms(day * 3650, 0))
+    outln_i64(elapsed_ns(0, day * 11))
+    outln_i64(elapsed_us(7, 7 + f * 2))
+    outln_i64(elapsed_ms(7, 7 + f * 2))
+    outln_i64(elapsed_us(0, 0))
+    // Less than a second is still measured, and a real interval is not negative.
+    let part = elapsed_us(0, f - 1)
+    outln(if part > 990000 && part < 1000000 { "part ok" } else { "part wrong" })
+    let t0 = now_ticks()
+    let t1 = now_ticks()
+    outln(if elapsed_us(t0, t1) >= 0 && elapsed_ms(t0, t1) >= 0 { "now ok" } else { "now wrong" })
+    assert(same_text(printed(), "950400000000\n34300800000000\n-950400000000\n315360000000\n-315360000000\n950400000000000\n2000000\n2000\n0\npart ok\nnow ok\n"))
+}
