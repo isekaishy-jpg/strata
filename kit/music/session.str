@@ -1,0 +1,86 @@
+//! Offline bridge from scores or preprinted club buses to the general mixer.
+//! Preallocate every destination and use one destination per tap.
+use std.mem
+use kit.synth.core as d
+use kit.synth.club as c
+use player
+use performance
+use score
+use mix
+
+up fn print_score(sc: *score.Score, bank: performance.Bank, mask: i64, tail: f64, bus: c.Bus, offset: i64, gain: f64) {
+    var n: i64 = 0
+    let buf = player.render_score_bank(&mem.heap, sc, 48000, tail, mask, 0.0, 0.0, false, &n, bank)
+    defer mem.free_array[f32](&mem.heap, buf, n * 2)
+    loop i in 0..n {
+        if offset + i >= bus.n {
+            break
+        }
+        c.put(bus, offset + i, buf[2 * i] as f64 * gain, buf[2 * i + 1] as f64 * gain)
+    }
+}
+
+up type Print = {
+    inputs: [16]?*c.Bus = [null; 16],
+    strips: [16]?*c.Bus = [null; 16],
+    groups: [4]?*c.Bus = [null; 4],
+    returns: [4]?*c.Bus = [null; 4],
+}
+
+up fn Print.bind_club(self: *Print, s: *c.Session) {
+    self.inputs[0] = &s.drums
+    self.inputs[1] = &s.tops
+    self.inputs[2] = &s.sub
+    self.inputs[3] = &s.growl
+    self.inputs[4] = &s.sky
+    self.inputs[5] = &s.hook
+    self.inputs[6] = &s.air
+}
+
+fn save(dest: ?*c.Bus, i: i64, v: d.Stereo) {
+    if dest != null && i < dest.n {
+        dest.a[2 * i] = v.l as f32
+        dest.a[2 * i + 1] = v.r as f32
+    }
+}
+
+// Stem taps are post-fader, before their next bus. A return includes its
+// return gain. A nonlinear group is a separate print, never summed twice.
+up fn Print.render(self: *Print, mixer: *mix.Mixer, dest: c.Bus) -> void ! mix.MixErr {
+    if mixer.sr != 48000 {
+        return err(mix.MixErr.InvalidRoute)
+    }
+    loop i in 0..16 {
+        mixer.strips[i].active = self.inputs[i] != null
+    }
+    mixer.compile_routing() catch |e| {
+        return err(e)
+    }
+    mixer.clear_state()
+    var ins = [d.Stereo {  }; 16]
+    var out = d.Stereo {  }
+    loop i in 0..dest.n + mixer.latency_frames {
+        loop j in 0..16 {
+            let b = self.inputs[j]
+            ins[j] = d.Stereo {  }
+            if b != null && i < b.n {
+                ins[j] = d.Stereo { l: b.a[i * 2] as f64, r: b.a[i * 2 + 1] as f64 }
+            }
+        }
+        mixer.process_sample(&ins[0], &out, null)
+        let at = i - mixer.latency_frames
+        if at < 0 {
+            continue
+        }
+        dest.a[at * 2] = out.l as f32
+        dest.a[at * 2 + 1] = out.r as f32
+        loop j in 0..16 {
+            save(self.strips[j], at, mixer.strip_tap[j])
+        }
+        loop j in 0..4 {
+            save(self.groups[j], at, mixer.group_tap[j])
+            save(self.returns[j], at, mixer.return_print[j])
+        }
+    }
+    return ok()
+}

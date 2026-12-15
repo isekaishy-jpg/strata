@@ -1,0 +1,1192 @@
+//! A playable, seeded event with independent start, movement and stop cues.
+//! Time is in milliseconds. A move cue runs until stop or its duration.
+use std.mem
+use world
+use kit.music.timeline as tl
+use kit.music.score
+use kit.music.performance as perf
+use kit.synth.instrument as ins
+use kit.synth.catalog
+use std.math as m
+use std.fs
+use std.fmt
+use std.vec
+use std.str as s
+use kit.audio.core as audio
+use kit.synth.core as d
+use kit.synth.values as v
+use kit.synth.sfx as synth
+use kit.synth.sampler as sm
+use kit.synth.archive
+use kit.dsp.chain as fx
+
+up fn name(i: i64) -> str {
+    let names = ["metal", "pipe", "wood", "stone", "glass", "gravel", "steam", "motor", "wind", "rain", "water", "fire", "electric", "tone", "rise", "sample", "scrape", "roll", "rattle", "bounce", "footstep", "drive", "valve", "drop", "bubble", "weather", "instrument"]
+    return if i >= 0 && i < 27 { names[i] } else { "" }
+}
+
+up fn parameter(kind: i64) -> str {
+    if kind == 26 {
+        return "MIDI key"
+    }
+    if kind == 21 {
+        return "Shaft (Hz)"
+    }
+    if kind >= 22 {
+        return "Resonance (Hz)"
+    }
+    if kind < 5 {
+        return "Resonance (Hz)"
+    }
+    if kind == 5 {
+        return "Crunch filter (Hz)"
+    }
+    if kind == 6 {
+        return "Nozzle (Hz)"
+    }
+    if kind == 7 {
+        return "Shaft (Hz)"
+    }
+    if kind <= 11 {
+        return "Color (Hz)"
+    }
+    if kind == 15 {
+        return "Playback rate (%)"
+    }
+    return "Pitch (Hz)"
+}
+
+up type Curve = {
+    target: i64 = 0,
+    source: i64 = 0,
+    a: f64 = 0.0,
+    b: f64 = 1.0,
+    power: f64 = 1.0,
+}
+
+up type Cue = {
+    id: i64 = 0,
+    group: i64 = 0,
+    weight: f64 = 1.0,
+    min_force: f64 = 0.0,
+    max_force: f64 = 1.0,
+    policy: i64 = 0,
+    attack: f64 = -1.0,
+    release: f64 = 42.0,
+    send: f64 = 1.0,
+    offset: i64 = 0,
+    end: i64 = 0,
+    repeat: bool = false,
+    rate: f64 = 1.0,
+    model: world.Model = world.Model {  },
+    curves: [6]Curve = [Curve {  }; 6],
+    n: i64 = 0,
+    effect: fx.Spec = fx.Spec {  },
+    insert: bool = false,
+    kind: i64 = 0,
+    stop: bool = false,
+    at: f64 = 0.0,
+    ms: f64 = 500.0,
+    hz: f64 = 120.0,
+    gain: f64 = 0.35,
+    pan: f64 = 0.0,
+    asset: str = "",
+}
+
+up type Controls = {
+    speed: f64 = 1.0,
+    wear: f64 = 0.35,
+    force: f64 = 0.76,
+    direction: f64 = 1.0,
+}
+
+up type Event = {
+    revision: i64 = 2,
+    seed: i64 = 7,
+    duration: f64 = 1350.0,
+    tail: f64 = 800.0,
+    params: Controls = Controls {  },
+    cues: [24]Cue = [Cue {  }; 24],
+    count: i64 = 0,
+    inserts: fx.Recipe = fx.Recipe {  },
+}
+
+fn rules(c: *Cue) -> bool {
+    if !(c.id >= 0 && c.id <= 1000000000 && c.group >= 0 && c.group <= 24 && c.weight >= 0.0 && c.weight <= 1000.0 && c.min_force >= 0.0 && c.max_force <= 1.0 && c.min_force <= c.max_force && c.policy >= 0 && c.policy <= 2 && c.attack >= -1.0 && c.attack <= 60000.0 && c.release > 0.0 && c.release <= 60000.0 && c.send >= 0.0 && c.send <= 1.0 && c.offset >= 0 && c.end >= 0 && c.rate >= 0.01 && c.rate <= 8.0 && c.n >= 0 && c.n <= 6 && c.model.valid()) {
+        return false
+    }
+    loop i in 0..c.n {
+        let q = &c.curves[i]
+        if !(q.target >= 0 && q.target <= 9 && q.source >= 0 && q.source <= 5 && q.a >= -96.0 && q.a <= 96.0 && q.b >= -96.0 && q.b <= 96.0 && q.power >= 0.01 && q.power <= 16.0) {
+            return false
+        }
+    }
+    return !c.insert || fx.valid(c.effect)
+}
+
+up fn Event.add(self: *Event, c: Cue) -> bool {
+    if self.count >= 24 || c.kind < 0 || c.kind >= 27 || (c.kind == 15 || c.kind == 26) && !v.token(c.asset) || !rules(&c) || !(c.at >= 0.0 && c.at <= 600000.0 && c.ms >= 0.0 && c.ms <= 600000.0 && c.hz >= 0.05 && c.hz <= 24000.0 && c.gain >= 0.0 && c.gain <= 4.0 && c.pan >= -1.0 && c.pan <= 1.0) {
+        return false
+    }
+    if c.id > 0 {
+        loop i in 0..self.count {
+            if self.cues[i].id == c.id {
+                return false
+            }
+        }
+    }
+    self.cues[self.count] = c
+    self.count += 1
+    return true
+}
+
+up fn Event.beats(self: *Event, c: Cue, beat: f64, bpm: f64) -> bool {
+    if !(bpm > 0.0) {
+        return false
+    }
+    var x = c
+    x.at = 60000.0 * beat / bpm
+    return self.add(x)
+}
+
+up fn valid(c: Controls) -> bool {
+    return c.speed >= 0.1 && c.speed <= 4.0 && c.wear >= 0.0 && c.wear <= 1.0 && c.force >= 0.0 && c.force <= 1.0 && c.direction >= -1.0 && c.direction <= 1.0
+}
+
+fn parse(e: *Event, row: str) -> bool {
+    var t = [""; 24]
+    let n = v.split(row, 44, &t[0], 24)
+    if n < 2 {
+        return false
+    }
+    if s.eq(t[0], "FX") {
+        return e.inserts.parse(&t[1], n - 1)
+    }
+    if e.count > 0 && e.revision >= 2 {
+        let c = &e.cues[e.count - 1]
+        if s.eq(t[0], "INSERT") {
+            var recipe = fx.Recipe {  }
+            if c.insert || !recipe.parse(&t[1], n - 1) {
+                return false
+            }
+            c.insert = true
+            c.effect = recipe.slots[0]
+            return true
+        }
+        if v.one_of(t[0], "RULE MODEL CURVE") {
+            var z = [0.0; 24]
+            loop j in 1..n {
+                let y = v.number(t[j])
+                if y == null || !(y >= -1000000000.0 && y <= 1000000000.0) {
+                    return false
+                }
+                z[j] = y
+            }
+            if s.eq(t[0], "RULE") && n == 14 {
+                loop j in 1..14 {
+                    if (j == 1 || j == 2 || j == 6 || j >= 10 && j <= 12) && m.floor(z[j]) != z[j] {
+                        return false
+                    }
+                }
+                if !v.one_of(t[12], "0 1") {
+                    return false
+                }
+                c.id = z[1] as i64
+                c.group = z[2] as i64
+                c.weight = z[3]
+                c.min_force = z[4]
+                c.max_force = z[5]
+                c.policy = z[6] as i64
+                c.attack = z[7]
+                c.release = z[8]
+                c.send = z[9]
+                c.offset = z[10] as i64
+                c.end = z[11] as i64
+                c.repeat = z[12] > 0.0
+                c.rate = z[13]
+                loop i in 0..e.count - 1 {
+                    if c.id > 0 && e.cues[i].id == c.id {
+                        return false
+                    }
+                }
+            } else if s.eq(t[0], "MODEL") && n == 15 {
+                c.model = world.Model { hardness: z[1], mass: z[2], contact: z[3], friction: z[4], inertia: z[5], load: z[6], slip: z[7], engage: z[8], brake: z[9], valve: z[10], loss: z[11], shelter: z[12], density: z[13], distance: z[14] }
+            } else if s.eq(t[0], "CURVE") && n == 6 && c.n < 6 && m.floor(z[1]) == z[1] && m.floor(z[2]) == z[2] {
+                c.curves[c.n] = Curve { target: z[1] as i64, source: z[2] as i64, a: z[3], b: z[4], power: z[5] }
+                c.n += 1
+            } else {
+                return false
+            }
+            return rules(c)
+        }
+    }
+    let header = s.eq(t[0], "EVENT")
+    if header && n != 8 || !header && (n < 7 || n > 8 || !v.one_of(t[0], "start stop")) {
+        return false
+    }
+    var x = [0.0; 8]
+    loop i in if header { 1 } else { 2 }..if header { 8 } else { 7 } {
+        let a = v.number(t[i])
+        if a == null {
+            return false
+        }
+        x[i] = a
+    }
+    if header {
+        if !(x[1] >= 1.0 && x[1] <= 2147483647.0 && x[1] == m.floor(x[1]) && x[2] >= 0.0 && x[2] <= 600000.0 && x[3] >= 0.0 && x[3] <= 60000.0) {
+            return false
+        }
+        e.seed = x[1] as i64
+        e.duration = x[2]
+        e.tail = x[3]
+        e.params = Controls { speed: x[4], wear: x[5], force: x[6], direction: x[7] }
+        return valid(e.params)
+    }
+    loop k in 0..27 {
+        if s.eq(t[1], name(k)) && n == (if k == 15 || k == 26 { 8 } else { 7 }) {
+            return e.add(Cue { kind: k, stop: s.eq(t[0], "stop"), at: x[2], ms: x[3], hz: x[4], gain: x[5], pan: x[6], asset: t[7] })
+        }
+    }
+    return false
+}
+
+/// Parsed asset filenames borrow text. Keep it through prepare and save.
+up fn checked(text: str, issue: *v.Problem) -> ?Event {
+    issue.* = v.Problem {  }
+    var pos = 0
+    var line = 0
+    var e = Event {  }
+    loop pos < text.len {
+        let start = pos
+        loop pos < text.len && text[pos] != 10 {
+            pos += 1
+        }
+        let row = s.trim(text[start..pos])
+        pos += 1
+        line += 1
+        if line == 1 && (s.eq(row, "SSFX 1") || s.eq(row, "SSFX 2")) {
+            e.revision = if s.eq(row, "SSFX 1") { 1 } else { 2 }
+            continue
+        }
+        if line == 1 || line == 2 && (row.len < 6 || !s.eq(row[0..6], "EVENT,")) || line > 2 && row.len >= 6 && s.eq(row[0..6], "EVENT,") || !parse(&e, row) {
+            let _ = issue.fail(line, "Invalid event or cue")
+            return null
+        }
+    }
+    if e.count == 0 {
+        let _ = issue.fail(line, "Missing sound cues")
+        return null
+    }
+    return e
+}
+
+fn add_text(out: *vec.Vec[u8], text: str) {
+    loop i in 0..text.len {
+        out.push(text[i])
+    }
+}
+
+up fn Event.snapshot(self: *Event, a: mem.Allocator) -> str {
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    var out = vec.Vec.new[u8](&temp)
+    let p = self.params
+    add_text(&out, fmt.format(&temp, "SSFX {}\nEVENT,{},{},{},{},{},{},{}\n", self.revision, self.seed, self.duration, self.tail, p.speed, p.wear, p.force, p.direction))
+    loop i in 0..self.count {
+        let x = self.cues[i]
+        add_text(&out, fmt.format(&temp, "{},{},{},{},{},{},{}{}{}\n", if x.stop { "stop" } else { "start" }, name(x.kind), x.at, x.ms, x.hz, x.gain, x.pan, if x.kind == 15 || x.kind == 26 { "," } else { "" }, x.asset))
+        if self.revision >= 2 {
+            add_text(&out, fmt.format(&temp, "RULE,{},{},{},{},{},{},{},{},{},{},{},{},{}\n", x.id, x.group, x.weight, x.min_force, x.max_force, x.policy, x.attack, x.release, x.send, x.offset, x.end, if x.repeat { 1 } else { 0 }, x.rate))
+            let model = x.model
+            add_text(&out, fmt.format(&temp, "MODEL,{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", model.hardness, model.mass, model.contact, model.friction, model.inertia, model.load, model.slip, model.engage, model.brake, model.valve, model.loss, model.shelter, model.density, model.distance))
+            loop j in 0..x.n {
+                let q = x.curves[j]
+                add_text(&out, fmt.format(&temp, "CURVE,{},{},{},{},{}\n", q.target, q.source, q.a, q.b, q.power))
+            }
+            if x.insert {
+                add_text(&out, "INSERT,")
+                add_text(&out, fx.describe_row(&temp, x.effect))
+            }
+        }
+    }
+    loop i in 0..self.inserts.n {
+        let x = self.inserts.slots[i]
+        add_text(&out, fmt.format(&temp, "FX,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", fx.name(x.kind), x.a, x.b, x.wet, if x.bypass { 1 } else { 0 }, if x.link { 1 } else { 0 }, x.revision, x.q, x.quality, x.id, x.placement, x.slope, x.attack, x.release, x.knee, x.range_db, x.makeup, if x.rms { 1 } else { 0 }, x.key_hz, x.lookahead))
+    }
+    return fmt.format(a, "{}", out.ptr[0..out.len] as str)
+}
+
+up fn Event.save(self: *Event, a: mem.Allocator, path: str) -> bool {
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    let out = self.snapshot(&temp)
+    var issue = v.Problem {  }
+    if checked(out, &issue) == null {
+        return false
+    }
+    let pending = fmt.format(&temp, "{}.writing", path)
+    let n = fs.write_file(pending, out.ptr[0..out.len]) catch {
+        return false
+    }
+    if n != out.len {
+        return false
+    }
+    fs.rename_file(pending, path) catch {
+        return false
+    }
+    return true
+}
+
+type Part = {
+    lib: catalog.Library,
+    plan: tl.Plan,
+}
+
+fn part(a: mem.Allocator, p: *ins.Program, sr: i64) -> ?*Part {
+    var lib = catalog.Library.init(a)
+    lib.programs.push(p)
+    var piece = score.Score.init(a, "Cue", 120.0, 4, 4)
+    defer piece.free()
+    let _ = piece.add_instrument("Source", p.id, 1.0, 0.0)
+    let plan = tl.prepare(a, &piece, sr, -1, perf.Bank { library: &lib }) catch {
+        lib.programs.free()
+        return null
+    }
+    let ptr = mem.alloc_array[Part](a, 1)
+    ptr.* = Part { lib: lib, plan: plan }
+    return ptr
+}
+
+type State = {
+    world_state: world.Source = world.Source {  },
+    rejected: bool = false,
+    modern: bool = false,
+    hit: synth.SfxVoice = synth.SfxVoice {  },
+    rng: d.NoiseGen = d.NoiseGen {  },
+    left: d.Svf = d.Svf {  },
+    right: d.Svf = d.Svf {  },
+    phase: f64 = 0.0,
+    age: i64 = 0,
+    active: bool = false,
+    started: bool = false,
+    pulse: f64 = 0.0,
+    sample: f64 = 0.0,
+}
+
+up type Player = {
+    alloc: mem.Allocator,
+    event: Event,
+    sr: i64,
+    live: Controls,
+    // Absolute cursor of the hosting source. Retriggers only reset event time.
+    source_frame: i64 = 0,
+    time: f64 = 0.0,
+    released: bool = false,
+    release_ms: f64 = 0.0,
+    manual: bool = false,
+    effect: ?*fx.Chain = null,
+    states: [24]State = [State {  }; 24],
+    owners: ?*i64 = null,
+    selected: bool = false,
+    solo: i64 = -1,
+    previous: [25]i64 = [-1; 25],
+    programs: [24]?*ins.Program = [null; 24],
+    parts: [24]?*Part = [null; 24],
+    effects: [24]?*fx.Chain = [null; 24],
+    assets: [24]str = [""; 24],
+    samples: [24]?*sm.SampleData = [null; 24],
+}
+
+up fn Player.free(self: *Player) {
+    let a = self.alloc
+    let chain = self.effect
+    if chain != null {
+        chain.free()
+    }
+    loop i in 0..self.event.count {
+        let f = self.effects[i]
+        if f != null {
+            f.free()
+        }
+        let t = self.parts[i]
+        if t != null {
+            t.plan.free()
+            t.lib.programs.free()
+            mem.free_array[Part](a, t, 1)
+        }
+    }
+    let refs = self.owners
+    if refs != null {
+        refs[0] -= 1
+        if refs[0] > 0 {
+            mem.free_array[Player](a, self, 1)
+            return
+        }
+        mem.free_array[i64](a, refs, 1)
+    }
+    loop i in 0..self.event.count {
+        let program = self.programs[i]
+        if program != null {
+            program.free()
+        }
+        let asset = self.assets[i]
+        if asset.len > 0 {
+            a.free(asset.ptr, asset.len as u64, 8)
+        }
+        let sd = self.samples[i]
+        if sd != null {
+            sd.free()
+            mem.free_array[sm.SampleData](a, sd, 1)
+        }
+    }
+    mem.free_array[Player](a, self, 1)
+}
+
+fn Player.compile(self: *Player) -> bool {
+    loop i in 0..self.event.count {
+        let cue = &self.event.cues[i]
+        if cue.insert {
+            var r = fx.Recipe {  }
+            if !r.add(cue.effect) {
+                return false
+            }
+            self.effects[i] = fx.prepare(self.alloc, r, self.sr)
+            if self.effects[i] == null {
+                return false
+            }
+        }
+        let program = self.programs[i]
+        if program != null {
+            self.parts[i] = part(self.alloc, program, self.sr)
+            if self.parts[i] == null {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+up fn prepare(a: mem.Allocator, e: Event, sr: i64, folder: str) -> ?*Player {
+    if !(e.duration >= 0.0 && e.duration <= 600000.0 && e.tail >= 0.0 && e.tail <= 60000.0 && e.revision >= 1 && e.revision <= 2) || !valid(e.params) || sr < 8000 || sr > 384000 || e.count <= 0 || e.count > 24 {
+        return null
+    }
+    var checked_event = Event {  }
+    loop i in 0..e.count {
+        if !checked_event.add(e.cues[i]) {
+            return null
+        }
+    }
+    let p = mem.alloc_array[Player](a, 1)
+    p[0] = Player { alloc: a, event: e, sr: sr, live: e.params, effect: fx.prepare(a, e.inserts, sr) }
+    if e.inserts.n > 0 && p.effect == null {
+        p.free()
+        return null
+    }
+    loop i in 0..e.count {
+        let c = e.cues[i]
+        if !rules(&c) {
+            p.free()
+            return null
+        }
+        if c.asset.len > 0 {
+            p.assets[i] = fmt.format(a, "{}", c.asset)
+            p.event.cues[i].asset = p.assets[i]
+        }
+        if c.kind == 26 {
+            var issue = v.Problem {  }
+            p.programs[i] = ins.load(a, folder, c.asset, &issue)
+            if p.programs[i] == null {
+                p.free()
+                return null
+            }
+        }
+        if c.kind == 15 {
+            if !v.token(c.asset) {
+                p.free()
+                return null
+            }
+            let path = fmt.format(a, "{}/{}", folder, c.asset)
+            defer a.free(path.ptr, path.len as u64, 8)
+            let sd = sm.SampleData.load(a, path) catch {
+                p.free()
+                return null
+            }
+            let ptr = mem.alloc_array[sm.SampleData](a, 1)
+            ptr[0] = sd
+            p.samples[i] = ptr
+            if c.offset >= sd.frames || c.end > sd.frames || c.end > 0 && c.end <= c.offset {
+                p.free()
+                return null
+            }
+        }
+    }
+    if !p.compile() {
+        p.free()
+        return null
+    }
+    return p
+}
+
+/// Create a second renderer on the control thread. PCM lives until the last instance retires.
+up fn Player.instance(self: *Player) -> ?*Player {
+    let a = self.alloc
+    let effect = fx.prepare(a, self.event.inserts, self.sr)
+    if self.event.inserts.n > 0 && effect == null {
+        return null
+    }
+    if self.owners == null {
+        let refs = mem.alloc_array[i64](a, 1)
+        refs[0] = 1
+        self.owners = refs
+    }
+    let refs = self.owners
+    if refs != null {
+        refs[0] += 1
+    }
+    let p = mem.alloc_array[Player](a, 1)
+    p[0] = Player { alloc: a, event: self.event, sr: self.sr, live: self.event.params, effect: effect, manual: self.manual, samples: self.samples, owners: refs, programs: self.programs, assets: self.assets }
+    if !p.compile() {
+        p.free()
+        return null
+    }
+    return p
+}
+
+up fn Player.trigger(self: *Player, seed: i64) {
+    self.time = 0.0
+    self.released = false
+    self.release_ms = 0.0
+    self.selected = false
+    self.event.seed = seed
+    self.live = self.event.params
+    loop i in 0..self.event.count {
+        self.states[i] = State {  }
+        let f = self.effects[i]
+        if f != null {
+            f.clear()
+        }
+        let t = self.parts[i]
+        if t != null {
+            t.plan.rewind(true)
+        }
+    }
+    let fxbus = self.effect
+    if fxbus != null {
+        fxbus.clear()
+    }
+}
+
+up fn Player.stop(self: *Player) {
+    self.released = true
+}
+
+up fn Player.set(self: *Player, c: Controls) -> bool {
+    if !valid(c) {
+        return false
+    }
+    self.event.params = c
+    return true
+}
+
+fn State.start(self: *State, c: *Cue, sr: f64, seed: u64) {
+    self.active = true
+    self.started = true
+    self.sample = c.offset as f64
+    self.rng = d.NoiseGen.init(seed)
+    let kinds = [synth.SurfaceKind.Metal, synth.SurfaceKind.Pipe, synth.SurfaceKind.Wood, synth.SurfaceKind.Stone, synth.SurfaceKind.Glass, synth.SurfaceKind.Gravel]
+    if c.kind < 6 {
+        self.hit.trigger_impact(kinds[c.kind], 0.85, 120.0 / c.hz, 0.0, sr, seed)
+        if self.modern {
+            if c.kind < 5 {
+                let ratio = c.hz / m.max_f64(1.0, self.hit.freqs[0])
+                loop i in 0..6 {
+                    self.hit.freqs[i] *= ratio
+                }
+            }
+            self.hit.noise_cut = d.clamp(c.hz * (if c.kind == 5 { 1.0 } else { 2.25 }), 30.0, sr * 0.44)
+        }
+    }
+    if c.kind == 6 {
+        self.hit.trigger_steam(m.max_f64(0.01, c.ms * 0.001), 1.0, 0.0, sr, seed)
+        if self.modern {
+            self.hit.noise_cut = c.hz
+            if c.ms == 0.0 {
+                self.hit.noise_decay = 0.0
+                self.hit.dur_s = 1.0e12
+            }
+        }
+    }
+}
+
+fn State.sample_rate(self: *State, c: *Cue, speed: f64, sr: f64, sd: *sm.SampleData) -> f64 {
+    return (if self.modern { d.clamp(c.hz / 100.0 * c.rate, 0.01, 8.0) } else { speed }) * sd.sample_rate as f64 / sr
+}
+
+fn State.advance_sample(self: *State, c: *Cue, end: i64, distance: f64) {
+    self.sample += distance
+    if self.sample >= end as f64 {
+        if c.repeat || c.ms == 0.0 {
+            let span = (end - c.offset) as f64
+            self.sample -= m.floor((self.sample - c.offset as f64) / span) * span
+        } else {
+            self.active = false
+        }
+    }
+}
+
+fn State.next(self: *State, c: *Cue, ctl: Controls, sr: f64, sd: ?*sm.SampleData) -> d.Stereo {
+    let t = self.age as f64 / sr
+    self.age += 1
+    let k = c.kind
+    let noise = self.rng.white()
+    if k >= 16 && k <= 25 {
+        return self.world_state.next(c.model, k, c.hz, sr, t, ctl.speed, ctl.direction, noise, self.rng.white())
+    }
+    if k <= 6 {
+        let y = self.hit.process()
+        self.active = self.hit.active
+        return y
+    }
+    if k == 15 && sd != null {
+        let rate = self.sample_rate(c, ctl.speed, sr, sd)
+        let end = if c.end > 0 { c.end } else { sd.frames }
+        let wrap = c.repeat || c.ms == 0.0
+        let y = if c.end > 0 || c.offset > 0 || c.repeat { sd.slice(self.sample, rate, 1, c.offset, end, wrap) } else { sd.read_rate(self.sample, rate, 1) }
+        self.advance_sample(c, end, rate)
+        return y
+    }
+    let hz = c.hz * ctl.speed * (1.0 + 0.008 * ctl.wear * noise)
+    let sweep = if k == 14 { m.pow_f64(2.0, ctl.direction * 3.0 * t * 1000.0 / m.max_f64(1.0, c.ms)) } else { 1.0 }
+    self.phase += m.min_f64(0.44, hz * sweep / sr)
+    self.phase -= m.floor(self.phase)
+    let phase = d.TAU * self.phase
+    var out = m.sin(phase)
+    if k == 7 || k == 12 {
+        let gear = m.sin(phase * 3.0 + ctl.wear * m.sin(phase * 7.0))
+        let friction = self.left.process(noise, if k == 7 { 830.0 } else { 4600.0 }, 2.1, sr, d.FilterMode.Bandpass)
+        out = 0.58 * out + 0.26 * gear + friction * (0.24 + ctl.wear) * (1.0 + 0.77 * gear) + 0.13 * m.sin(phase * 9.0)
+    } else if k >= 8 && k <= 11 {
+        let gust = 0.61 + 0.25 * m.sin(1.41 * t) + 0.12 * m.sin(3.13 * t)
+        if noise > 1.0 - (if k == 9 { 1400.0 } else { 83.0 }) / sr {
+            self.pulse = 1.0
+        }
+        self.pulse *= 1.0 - 420.0 / sr
+        let cut = if k == 8 { hz * gust } else if k == 10 { hz * (1.0 + self.pulse) } else { hz }
+        let drive = if k == 8 { gust } else if k == 11 { 0.43 + 3.0 * self.pulse } else { 0.34 + 1.4 * self.pulse }
+        return d.Stereo { l: self.left.process(noise, cut, 1.4, sr, d.FilterMode.Bandpass) * drive, r: self.right.process(self.rng.white(), cut * 1.083, 1.36, sr, d.FilterMode.Bandpass) * drive }
+    } else if k == 13 {
+        out *= m.exp(-4.0 * t)
+    } else if k == 14 {
+        out *= d.clamp(t * 1000.0 / m.max_f64(1.0, c.ms), 0.0, 1.0)
+    }
+    return d.Stereo { l: out, r: out }
+}
+
+fn identity(c: *Cue) -> i64 {
+    if c.id > 0 {
+        return c.id
+    }
+    return 1 + (c.kind * 321701 + (c.at * 10.0) as i64 * 31 + (c.hz * 10.0) as i64) % 1000000000
+}
+
+/// Compile a reusable child gesture into the parent's cue budget before
+/// preparing. Each placement has its own id space and choice groups. An
+/// unbounded voice releases at the end of the child, and stop cues start
+/// there. Assets share the parent's folder. Master FX stay on the parent.
+/// Failure (including an id collision) never leaves a partial placement.
+up fn Event.place(self: *Event, child: *Event, instance: i64, at: f64, gain: f64, pan: f64) -> bool {
+    if self == child || self.count < 0 || child.count <= 0 || child.count > 24 || self.count + child.count > 24 || child.inserts.n != 0 {
+        return false
+    }
+    if !(instance >= 1 && instance <= 1000000000 && at >= 0.0 && gain >= 0.0 && gain <= 4.0 && pan >= -1.0 && pan <= 1.0 && child.duration > 0.0 && child.duration <= 600000.0 && child.tail >= 0.0 && child.tail <= 60000.0) {
+        return false
+    }
+    var next = self.*
+    next.revision = 2
+    var used = [false; 25]
+    var groups = [0; 25]
+    loop i in 0..next.count {
+        let n = next.cues[i].group
+        if n < 0 || n > 24 {
+            return false
+        }
+        used[n] = true
+    }
+    loop i in 0..child.count {
+        var c = child.cues[i]
+        if !rules(&c) || !(c.at >= 0.0 && c.at <= 600000.0 && c.hz >= 0.05 && c.hz <= 24000.0) {
+            return false
+        }
+        // Identical unlabeled doubles get different, reproducible seeds.
+        let id = identity(&c)
+        c.id = 1 + (id * 65537 + instance * 1000003) % 1000000000
+        if child.cues[i].id == 0 {
+            loop j in 0..i {
+                if identity(&child.cues[j]) == id {
+                    c.id = 1 + c.id % 1000000000
+                }
+            }
+        }
+        if c.group > 0 {
+            if groups[c.group] == 0 {
+                loop j in 1..25 {
+                    if !used[j] {
+                        groups[c.group] = j
+                        used[j] = true
+                        break
+                    }
+                }
+                if groups[c.group] == 0 {
+                    return false
+                }
+            }
+            c.group = groups[c.group]
+        }
+        let available = if c.stop { child.tail - c.at } else { child.duration - c.at }
+        if available <= 0.0 {
+            return false
+        }
+        if c.ms == 0.0 || c.ms > available && c.policy != 2 {
+            c.ms = available
+        }
+        c.at += at + (if c.stop { child.duration } else { 0.0 })
+        c.stop = false
+        c.gain *= gain
+        c.pan = d.clamp(c.pan + pan, -1.0, 1.0)
+        if !next.add(c) {
+            return false
+        }
+    }
+    next.duration = m.max_f64(next.duration, at + child.duration + child.tail)
+    if next.duration > 600000.0 {
+        return false
+    }
+    self.* = next
+    return true
+}
+
+// Weighted reservoir choice per group, seeded independently of declaration order.
+fn Player.choose(self: *Player) {
+    var first = [-1; 25]
+    var second = [-1; 25]
+    var best = [-1.0; 25]
+    var next = [-1.0; 25]
+    loop i in 0..self.event.count {
+        let c = &self.event.cues[i]
+        let group = c.group
+        let eligible = self.live.force >= c.min_force && self.live.force <= c.max_force && c.weight > 0.0
+        self.states[i].rejected = !eligible || group != 0
+        if group == 0 || !eligible {
+            continue
+        }
+        var rng = d.NoiseGen.init(self.event.seed as u64 + identity(c) as u64 * 17713)
+        let val = m.pow_f64(m.max_f64(0.0000001, rng.unit()), 1.0 / c.weight)
+        if val > best[group] {
+            second[group] = first[group]
+            next[group] = best[group]
+            best[group] = val
+            first[group] = i
+        } else if val > next[group] {
+            next[group] = val
+            second[group] = i
+        }
+    }
+    loop j in 1..25 {
+        var index = first[j]
+        if index < 0 {
+            continue
+        }
+        if identity(&self.event.cues[index]) == self.previous[j] && second[j] >= 0 {
+            index = second[j]
+        }
+        self.previous[j] = identity(&self.event.cues[index])
+        self.states[index].rejected = false
+    }
+    self.selected = true
+}
+
+fn automate(c: *Cue, age: f64, progress: f64, ctl: Controls) {
+    let values = [d.clamp(age / m.max_f64(1.0, c.ms), 0.0, 1.0), progress, ctl.speed / 4.0, ctl.force, ctl.wear, 0.5 + 0.5 * ctl.direction]
+    loop j in 0..c.n {
+        let q = &c.curves[j]
+        let x = d.lerp(q.a, q.b, m.pow_f64(values[q.source], q.power))
+        let t = q.target
+        let u = d.clamp(x, 0.0, 1.0)
+        if t == 0 {
+            c.gain *= d.clamp(x, 0.0, 4.0)
+        }
+        if t == 1 {
+            c.hz = if c.kind == 26 { d.clamp(c.hz + x, 0.0, 127.0) } else { d.clamp(c.hz * m.pow_f64(2.0, x / 12.0), 0.05, 24000.0) }
+        }
+        if t == 2 {
+            c.pan = d.clamp(x, -1.0, 1.0)
+        }
+        if t == 3 {
+            c.send = u
+        }
+        if t == 4 {
+            c.model.hardness = u
+        }
+        if t == 5 {
+            c.model.valve = u
+        }
+        if t == 6 {
+            c.model.load = u
+        }
+        if t == 7 {
+            c.model.brake = u
+        }
+        if t == 8 {
+            c.model.shelter = u
+        }
+        if t == 9 {
+            c.model.density = u
+        }
+    }
+}
+
+up fn Player.tick(self: *Player) -> d.Stereo {
+    if !self.selected {
+        self.choose()
+    }
+    let sr = self.sr as f64
+    let dt = 1000.0 / sr
+    let p = self.event.params
+    let ctl = &self.live
+    ctl.speed += (p.speed - ctl.speed) * 70.0 / sr
+    ctl.force += (p.force - ctl.force) * 70.0 / sr
+    ctl.wear += (p.wear - ctl.wear) * 70.0 / sr
+    ctl.direction += (p.direction - ctl.direction) * 70.0 / sr
+    if !self.manual && self.time >= self.event.duration {
+        self.released = true
+    }
+    var sum = d.Stereo {  }
+    var direct = d.Stereo {  }
+    loop i in 0..self.event.count {
+        let st = &self.states[i]
+        if st.rejected || self.solo >= 0 && self.solo != i {
+            continue
+        }
+        var c = &self.event.cues[i]
+        let layer = self.parts[i]
+        let effect = self.effects[i]
+        if !st.started {
+            if c.stop {
+                if !self.released || self.release_ms < c.at {
+                    continue
+                }
+            } else if self.released || self.time < c.at {
+                continue
+            }
+            st.modern = self.event.revision >= 2
+            let stream = if st.modern { identity(c) } else { i }
+            let skipped = st.age
+            st.start(c, sr, self.event.seed as u64 + 8191 * stream as u64)
+            st.age = skipped
+            if layer != null {
+                let key = d.clamp(c.hz, 0.0, 127.0) as i64
+                layer.plan.key(perf.Bank { library: &layer.lib }, 0, 1, key, d.clamp(ctl.force, 0.001, 1.0), true)
+            }
+        }
+        let age = st.age as f64 * dt
+        let left = if c.ms > 0.0 { c.ms - age } else { 1.0e12 }
+        let release = if !c.stop && self.released && c.policy != 2 { if c.policy == 1 { 0.0 } else { 1.0 - self.release_ms / c.release } } else { 1.0 }
+        if !st.active || left <= 0.0 || release <= 0.0 {
+            st.active = false
+            // A cue envelope closes the insert input. The return lives
+            // until the enclosing event reaches its declared tail.
+            if effect != null {
+                let echo = effect.tick(d.Stereo {  }, -1.0)
+                sum.l += echo.l * c.send
+                sum.r += echo.r * c.send
+                direct.l += echo.l * (1.0 - c.send)
+                direct.r += echo.r * (1.0 - c.send)
+            }
+            continue
+        }
+        var animated = Cue {  }
+        if c.n > 0 {
+            animated = c.*
+            automate(&animated, age, d.clamp(self.time / m.max_f64(self.event.duration, 1.0), 0.0, 1.0), ctl.*)
+            c = &animated
+        }
+        let fade = if c.attack >= 0.0 { if c.attack == 0.0 { 1.0 } else { d.smoothstep(age / c.attack) } } else if c.kind < 7 || c.kind >= 16 && c.kind <= 20 { 1.0 } else { d.smoothstep(age / (if c.kind == 8 { 300.0 } else { 7.0 })) }
+        let g = ctl.force * c.gain * fade * release * d.smoothstep(left / 26.0)
+        var y = d.Stereo {  }
+        if layer != null {
+            let bank = perf.Bank { library: &layer.lib }
+            if st.age % 16 == 0 {
+                layer.plan.track_expression(0, 1, (c.hz - d.clamp(self.event.cues[i].hz, 0.0, 127.0) as i64 as f64) * 100.0, ctl.force, ctl.wear)
+            }
+            if (self.released && !c.stop && c.policy != 2 || left <= m.min_f64(c.ms * 0.4, c.release)) && layer.plan.used > 0 {
+                layer.plan.key(bank, 0, 1, d.clamp(self.event.cues[i].hz, 0.0, 127.0) as i64, 0.0, false)
+            }
+            y = layer.plan.tick(bank, null, true)
+            st.age += 1
+        } else {
+            y = st.next(c, ctl.*, sr, self.samples[i])
+        }
+        let pan = c.pan * ctl.direction
+        var l = y.l * g * (1.0 - m.max_f64(0.0, pan))
+        var r = y.r * g * (1.0 + m.min_f64(0.0, pan))
+        if effect != null {
+            let wet = effect.tick(d.Stereo { l: l, r: r }, -1.0)
+            l = wet.l
+            r = wet.r
+        }
+        sum.l += l * c.send
+        sum.r += r * c.send
+        direct.l += l * (1.0 - c.send)
+        direct.r += r * (1.0 - c.send)
+    }
+    self.time += dt * ctl.speed
+    if self.released {
+        self.release_ms += dt
+    }
+    let chain = self.effect
+    if chain != null {
+        sum = chain.tick(sum, -1.0)
+    }
+    return d.Stereo { l: direct.l + sum.l, r: direct.r + sum.r }
+}
+
+/// Advance clocks and PCM cursors without reading samples or running effects.
+/// Constant-rate cues use one cursor update per block, including loop wraps.
+fn Player.park(self: *Player, frames: i64) {
+    let sr = self.sr as f64
+    let dt = 1000.0 / sr
+    let speed = self.live.speed
+    let start = self.time
+    let stop = self.release_ms
+    let was_released = self.released
+    self.time += dt * frames as f64 * speed
+    if was_released {
+        self.release_ms += frames as f64 * dt
+    } else if !self.manual && self.time >= self.event.duration {
+        self.released = true
+        let until = m.ceil((self.event.duration - start) / (dt * speed) - 1.0e-8)
+        self.release_ms = m.max_f64(0.0, frames as f64 - until) * dt
+    }
+    loop i in 0..self.event.count {
+        let st = &self.states[i]
+        if st.rejected || st.started && !st.active || self.solo >= 0 && self.solo != i { continue }
+        let c = &self.event.cues[i]
+        var first = 0
+        if !st.started && st.age == 0 {
+            if c.stop {
+                if !self.released { continue }
+                let base = if was_released { stop } else { self.release_ms - dt * frames as f64 }
+                first = m.ceil((c.at - base) / dt - 1.0e-8) as i64
+            } else {
+                if was_released || !self.manual && c.at >= self.event.duration { continue }
+                first = m.ceil((c.at - start) / (dt * speed) - 1.0e-8) as i64
+            }
+            if first >= frames { continue }
+            if first < 0 { first = 0 }
+        }
+        let n = frames - first
+        let sd = self.samples[i]
+        if c.kind == 15 && sd != null {
+            if !st.started {
+                st.modern = self.event.revision >= 2
+                st.start(c, sr, self.event.seed as u64)
+            }
+            let end = if c.end > 0 { c.end } else { sd.frames }
+            var pitch = false
+            loop j in 0..c.n { if c.curves[j].target == 1 { pitch = true } }
+            if pitch && st.modern {
+                loop j in 0..n {
+                    if !st.active { break }
+                    var animated = c.*
+                    let at = start + dt * speed * (first + j) as f64
+                    automate(&animated, (st.age + j) as f64 * dt, d.clamp(at / m.max_f64(1.0, self.event.duration), 0.0, 1.0), self.live)
+                    st.advance_sample(c, end, st.sample_rate(&animated, speed, sr, sd))
+                }
+            } else {
+                st.advance_sample(c, end, st.sample_rate(c, speed, sr, sd) * n as f64)
+            }
+        }
+        st.age += n
+    }
+}
+
+up fn Player.skip(self: *Player, frames: i64) {
+    if frames <= 0 { return }
+    if !self.selected { self.choose() }
+    let p = self.event.params
+    let ctl = &self.live
+    let k = 70.0 / self.sr as f64
+    loop i in 0..frames {
+        if m.abs_f64(p.speed - ctl.speed) + m.abs_f64(p.force - ctl.force) + m.abs_f64(p.wear - ctl.wear) + m.abs_f64(p.direction - ctl.direction) < 1.0e-10 {
+            self.live = p
+            self.park(frames - i)
+            return
+        }
+        ctl.speed += (p.speed - ctl.speed) * k
+        ctl.force += (p.force - ctl.force) * k
+        ctl.wear += (p.wear - ctl.wear) * k
+        ctl.direction += (p.direction - ctl.direction) * k
+        self.park(1)
+    }
+}
+
+up fn Player.channels(self: *Player) -> i64 {
+    return 2
+}
+
+up fn Player.sample_rate(self: *Player) -> i64 {
+    return self.sr
+}
+
+up fn Player.total_frames(self: *Player) -> i64 {
+    if self.manual { return -1 }
+    let sr = self.sr as f64
+    let tail = m.max_f64(0.0, self.event.tail - self.release_ms) * sr * 0.001
+    var left = 0.0
+    if !self.released && self.time < self.event.duration {
+        let distance = (self.event.duration - self.time) * sr * 0.001
+        let target = self.event.params.speed
+        left = distance / target
+        let delta = self.live.speed - target
+        if m.abs_f64(delta) > 1.0e-10 {
+            // Integrate the same one-pole speed ramp as tick, then solve
+            // for the first frame at which event time crosses duration.
+            let k = 70.0 / sr
+            let decay = 1.0 - k
+            var lo = distance / m.max_f64(target, self.live.speed)
+            var hi = distance / m.min_f64(target, self.live.speed)
+            loop j in 0..48 {
+                if hi - lo < 1.0e-7 { break }
+                let mid = (hi + lo) * 0.5
+                let elapsed = target * mid + delta * decay * (1.0 - m.pow_f64(decay, mid)) / k
+                if elapsed < distance { lo = mid } else { hi = mid }
+            }
+            left = hi
+        }
+    }
+    return self.source_frame + m.ceil(left - 1.0e-6) as i64 + m.ceil(tail - 1.0e-6) as i64
+}
+
+up fn Player.reset_to(self: *Player, frame: i64) -> void ! audio.AudioErr {
+    if frame != 0 {
+        return err(audio.AudioErr.InvalidArgs)
+    }
+    self.source_frame = 0
+    self.previous = [-1; 25]
+    self.trigger(self.event.seed)
+    return ok()
+}
+
+up fn Player.render_frames(self: *Player, out: ?*f32, n: i64, start: i64) {
+    self.source_frame = start + n
+    loop i in 0..n {
+        let y = self.tick()
+        if out != null {
+            out[2 * i] = y.l as f32
+            out[2 * i + 1] = y.r as f32
+        }
+    }
+}
+
+type Change = {
+    frame: i64 = 0,
+    value: Controls = Controls {  },
+}
+
+up type Movement = {
+    points: [512]Change = [Change {  }; 512],
+    n: i64 = 0,
+    index: i64 = 0,
+    frame: i64 = 0,
+    recording: bool = false,
+    playing: bool = false,
+    full: bool = false,
+}
+
+up fn Movement.log(self: *Movement, c: Controls) {
+    if !self.recording || !valid(c) {
+        return
+    }
+    if self.n > 0 && self.points[self.n - 1].frame == self.frame {
+        self.n -= 1
+    }
+    if self.n >= 512 {
+        self.full = true
+        self.recording = false
+        return
+    }
+    self.points[self.n] = Change { frame: self.frame, value: c }
+    self.n += 1
+}
+
+up fn Movement.begin(self: *Movement, p: *Player, record: bool) {
+    if record {
+        self.n = 0
+        self.full = false
+    }
+    self.recording = record
+    self.playing = !record
+    self.index = 0
+    self.frame = 0
+    if self.n > 0 {
+        let _ = p.set(self.points[0].value)
+    }
+    self.log(p.event.params)
+    p.previous = [-1; 25]
+    p.trigger(p.event.seed)
+}
+
+up fn Movement.tick(self: *Movement, p: *Player) -> d.Stereo {
+    loop self.playing && self.index < self.n && self.points[self.index].frame <= self.frame {
+        let _ = p.set(self.points[self.index].value)
+        self.index += 1
+    }
+    self.frame += 1
+    return p.tick()
+}
+
+up fn Movement.seek(self: *Movement, p: *Player, frame: i64) -> bool {
+    if frame < 0 || frame > p.sr * 600 {
+        return false
+    }
+    self.begin(p, false)
+    loop i in 0..frame {
+        let _ = self.tick(p)
+    }
+    return true
+}
+
+/// Save as a portable event, keeping the original relative instrument names.
+up fn Event.save_as(self: *Event, a: mem.Allocator, folder: str, path: str, issue: *v.Problem) -> bool {
+    var off = path.len
+    loop off > 0 && path[off - 1] != 47 && path[off - 1] != 92 {
+        off -= 1
+    }
+    let dir = if off > 0 { path[0..off] } else { "." }
+    if self.count < 0 || self.count > 24 {
+        return false
+    }
+    loop i in 0..self.count {
+        let c = self.cues[i]
+        if c.kind == 15 && !archive.dependency(a, folder, c.asset, dir, issue) {
+            return false
+        }
+        if c.kind == 26 {
+            let src = ins.load_mode(a, folder, c.asset, issue, true)
+            if src == null {
+                return false
+            }
+            let copied = archive.relocate(src, dir, issue)
+            src.free()
+            if !copied {
+                return false
+            }
+        }
+    }
+    let check = prepare(a, self.*, 48000, dir)
+    if check == null {
+        return issue.fail(0, "Cannot reopen event dependencies")
+    }
+    check.free()
+    return self.save(a, path)
+}

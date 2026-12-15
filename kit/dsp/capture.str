@@ -1,0 +1,224 @@
+//! Capture to a bounded preallocated buffer. Only copy on the callback.
+//! The device converter presents requested interleaved float sample frames.
+use std.mem
+use std.atomic as a
+use kit.audio.device as dev
+use kit.synth.sampler as sm
+
+up type Recorder = {
+    ctx: dev.Context = dev.Context {  },
+    device: ?*dev.Device = null,
+    mode: i64 = 0,
+    index: i64 = -1,
+    label: [512]u8 = [0; 512],
+    label_len: i64 = 0,
+    selected: [1024]u16 = [0; 1024],
+    selected_len: i64 = 0,
+    channels: i64 = 2,
+    sr: i64 = 48000,
+    capacity: i64 = 0,
+    storage: ?*f32 = null,
+    total: i64 = 0,
+    frames: i64 = 0,
+    drops: i64 = 0,
+    monitor: i64 = 0,
+    trim: i64 = 0,
+}
+
+up fn Recorder.position(self: *Recorder) -> i64 {
+    return a.load(&self.frames, a.Order.Acquire)
+}
+
+up fn Recorder.errors(self: *Recorder) -> i64 {
+    return a.load(&self.drops, a.Order.Acquire)
+}
+
+up fn Recorder.feed(self: *Recorder, input: ?*f32, output: ?*f32, n: i64) {
+    let dest = self.storage
+    if dest == null || n <= 0 {
+        return
+    }
+    let cursor = self.position()
+    let available = self.total - cursor
+    let take = if n < available { n } else { available }
+    if input == null || take < n {
+        a.store(&self.drops, self.errors() + 1, a.Order.Release)
+    }
+    let listen = a.load(&self.monitor, a.Order.Acquire) != 0
+    loop j in 0..n * self.channels {
+        let x = if input == null { 0.0 as f32 } else { input[j] }
+        if j < take * self.channels {
+            dest[cursor * self.channels + j] = x
+        }
+        if output != null {
+            output[j] = if listen { x * 0.5 } else { 0.0 }
+        }
+    }
+    a.store(&self.frames, cursor + take, a.Order.Release)
+}
+
+fn receive(d: *dev.Device, out: ?*u8, input: ?*u8, n: i64) {
+    let ptr = d.user_data
+    if ptr != null {
+        let r = ptr as *Recorder
+        r.feed(input as ?*f32, out as ?*f32, n)
+    }
+}
+
+up fn Recorder.stop(self: *Recorder) {
+    let device = self.device
+    if device != null {
+        if device.is_lost() {
+            a.store(&self.drops, self.errors() + 1, a.Order.Release)
+        }
+        device.free()
+        self.device = null
+    }
+    if self.ctx.initialized {
+        self.ctx.free()
+        self.ctx = dev.Context {  }
+    }
+}
+
+up fn Recorder.free(self: *Recorder) {
+    self.stop()
+    let ptr = self.storage
+    if ptr != null {
+        mem.free_array[f32](&mem.heap, ptr, self.capacity)
+        self.storage = null
+    }
+}
+
+up fn Recorder.reserve(self: *Recorder, frames: i64, channels: i64) -> bool {
+    if frames < 1 || frames > 57600000 || channels < 1 || channels > 2 || self.device != null {
+        return false
+    }
+    self.free()
+    self.total = frames
+    self.channels = channels
+    self.capacity = frames * channels
+    self.storage = mem.alloc_array[f32](&mem.heap, frames * channels)
+    self.frames = 0
+    self.drops = 0
+    return true
+}
+
+/// Resolve the selected device by its endpoint id again when recording
+/// starts, so a hot unplug cannot silently change which input is captured.
+up fn Recorder.choose(self: *Recorder) {
+    if self.device != null {
+        return
+    }
+    let next = self.index + 1
+    self.index = -1
+    self.label_len = 0
+    self.selected_len = 0
+    var bs = [dev.Backend.Wasapi]
+    var ctx = dev.Context {  }
+    dev.context_init(&mem.heap, bs[0..1], null, &ctx) catch {
+        return
+    }
+    defer ctx.free()
+    var list = ctx.get_devices(&mem.heap) catch {
+        return
+    }
+    defer list.free()
+    let sources = if self.mode == 2 { &list.playback } else { &list.capture }
+    if next >= sources.len {
+        return
+    }
+    let item = &sources.ptr[next]
+    let id = item.id
+    if id == null || item.name.len > 512 {
+        return
+    }
+    var n = 0
+    loop n < 1023 && id[n] != 0 {
+        self.selected[n] = id[n]
+        n += 1
+    }
+    if n == 0 || id[n] != 0 {
+        return
+    }
+    self.selected[n] = 0
+    self.selected_len = n
+    self.label_len = item.name.len
+    mem.copy_bytes(&self.label[0], item.name.ptr, item.name.len)
+    self.index = next
+}
+
+up fn Recorder.start(self: *Recorder, seconds: i64) -> bool {
+    if self.sr < 8000 || self.sr > 192000 || seconds < 1 || seconds > 300 || !self.reserve(seconds * self.sr, self.channels) {
+        return false
+    }
+    var bs = [dev.Backend.Wasapi]
+    dev.context_init(&mem.heap, bs[0..1], null, &self.ctx) catch {
+        return false
+    }
+    var list = self.ctx.get_devices(&mem.heap) catch {
+        self.stop()
+        return false
+    }
+    defer list.free()
+    var cfg = dev.DeviceConfig.init(if self.mode == 2 { dev.DeviceType.Loopback } else if self.mode == 1 { dev.DeviceType.Duplex } else { dev.DeviceType.Capture })
+    if self.index >= 0 {
+        let sources = if self.mode == 2 { &list.playback } else { &list.capture }
+        var index = self.index
+        if self.selected_len > 0 {
+            index = -1
+            loop i in 0..sources.len {
+                let candidate = sources.ptr[i].id
+                if candidate == null {
+                    continue
+                }
+                var n = 0
+                loop n < self.selected_len && candidate[n] == self.selected[n] {
+                    n += 1
+                }
+                if n == self.selected_len && candidate[n] == 0 {
+                    index = i
+                    break
+                }
+            }
+        }
+        if index < 0 || index >= sources.len {
+            self.stop()
+            return false
+        }
+        cfg.capture.device_id = sources.ptr[index].id
+    }
+    cfg.capture.channels = self.channels
+    cfg.capture.native_format = false
+    cfg.playback.channels = self.channels
+    cfg.playback.native_format = false
+    cfg.sample_rate = self.sr
+    cfg.data_callback = receive
+    cfg.user_data = self as *u8
+    let device = dev.init(&self.ctx, &cfg) catch {
+        self.stop()
+        return false
+    }
+    self.device = device
+    device.start() catch {
+        self.stop()
+        return false
+    }
+    return true
+}
+
+up fn Recorder.finish(self: *Recorder, alloc: mem.Allocator) -> ?sm.SampleData {
+    self.stop()
+    let ptr = self.storage
+    let n = self.position()
+    if ptr == null || n <= self.trim || self.trim < 0 {
+        return null
+    }
+    var data = sm.SampleData.init_zeros(alloc, n - self.trim, self.channels, self.sr)
+    let dest = data.samples
+    if dest != null {
+        loop j in 0..data.frames * self.channels {
+            dest[j] = ptr[j + self.trim * self.channels]
+        }
+    }
+    return data
+}

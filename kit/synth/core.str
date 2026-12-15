@@ -41,6 +41,7 @@ up fn sanitize(x: f64) -> f64 {
 }
 
 up fn db_to_lin(db: f64) -> f64 {
+    if db==0.0{return 1.0}
     return m.pow_f64(10.0, db / 20.0)
 }
 
@@ -336,7 +337,7 @@ up fn WaveFrame.build_harmonics(self: *WaveFrame, amps: []f64, phases: []f64) {
     let max_h = amps.len
     loop mip in 0..WT_MIPS {
         var cap = max_h
-        let shift_cap = 256 >> mip
+        let shift_cap = if mip == WT_MIPS - 1 { 1 } else { 256 >> mip }
         if cap > shift_cap { cap = shift_cap }
         if cap < 1 { cap = 1 }
         if cap > max_h { cap = max_h }
@@ -368,24 +369,32 @@ up fn atan2_f64(y: f64, x: f64) -> f64 {
     let ay = m.abs_f64(y)
     let swap = ay > ax
     let z = if swap { ax / ay } else { ay / ax }
-    let z2 = z * z
-    // Minimax rational approximation for atan(z) on [0, 1] (< 1e-6 error)
-    let num = z * (0.9999993329 + z2 * (0.4955807249 + z2 * 0.0367916826))
-    let den = 1.0 + z2 * (0.8289310996 + z2 * 0.1636210945)
-    var r = num / den
+    // Reduce around pi/4 to keep the series argument below tan(pi/8).
+    let reduce = z > 0.414213562373095
+    let u = if reduce { (z - 1.0) / (z + 1.0) } else { z }
+    var term = u
+    var r = u
+    loop i in 1..14 {
+        term *= -u * u
+        r += term / ((2 * i + 1) as f64)
+    }
+    if reduce { r += PI * 0.25 }
     if swap { r = PI * 0.5 - r }
     if x < 0.0 { r = PI - r }
     if y < 0.0 { r = -r }
     return r
 }
 
-/// Build a band-limited WaveFrame from an arbitrary single-cycle waveform slice
-/// using DFT analysis (up to 128 harmonics) and band-limited mip reconstruction.
-up fn WaveFrame.build_from_cycle(self: *WaveFrame, cycle: []f64) {
-    if cycle.len <= 0 { return }
+/// Offline editable sinusoidal spectrum. Index zero is the fundamental.
+up type Spectrum = {
+    amps: [128]f64 = [0.0; 128],
+    phases: [128]f64 = [0.0; 128],
+}
+
+up fn Spectrum.from_cycle(cycle: []f64) -> Spectrum {
+    var out = Spectrum {}
+    if cycle.len <= 0 { return out }
     let max_h: i64 = 128
-    var amps: [128]f64 = [0.0; 128]
-    var phases: [128]f64 = [0.0; 128]
     let n = cycle.len as f64
     let inv_n = 2.0 / n
     loop h in 0..max_h {
@@ -401,13 +410,39 @@ up fn WaveFrame.build_from_cycle(self: *WaveFrame, cycle: []f64) {
         re *= inv_n
         im *= inv_n
         let mag = m.sqrt(re * re + im * im)
-        amps[h] = mag
+        out.amps[h] = mag
         // a*cos(x) + b*sin(x) = mag*sin(x + phi) where sin(phi)=re/mag, cos(phi)=im/mag
         if mag > 1.0e-9 {
-            phases[h] = atan2_f64(re, im)
+            out.phases[h] = atan2_f64(re, im)
         }
     }
-    self.build_harmonics(amps[0..max_h], phases[0..max_h])
+    return out
+}
+
+/// Interpolate magnitudes and travel the shorter phase arc. A disappearing
+/// partial keeps its phase, even when the opposite endpoint has no energy.
+up fn Spectrum.morph(self: *Spectrum, other: *Spectrum, position: f64) -> Spectrum {
+    let t = clamp(position, 0.0, 1.0)
+    var out = Spectrum {}
+    loop i in 0..128 {
+        out.amps[i] = lerp(self.amps[i], other.amps[i], t)
+        let a = if self.amps[i] > 1.0e-9 { self.phases[i] } else { other.phases[i] }
+        let b = if other.amps[i] > 1.0e-9 { other.phases[i] } else { a }
+        let delta = b - a
+        out.phases[i] = a + t * (delta - TAU * m.floor((delta + PI) / TAU))
+    }
+    return out
+}
+
+up fn WaveFrame.build_spectrum(self: *WaveFrame, s: *Spectrum) {
+    self.build_harmonics(s.amps[0..128], s.phases[0..128])
+}
+
+/// Analyze a single cycle before mip reconstruction. Prepare off the audio thread.
+up fn WaveFrame.build_from_cycle(self: *WaveFrame, cycle: []f64) {
+    if cycle.len <= 0 { return }
+    var s = Spectrum.from_cycle(cycle)
+    self.build_spectrum(&s)
 }
 
 /// Sample mip-selected wavetable at `phase` in [0, 1) and `freq_hz` / `sample_rate`.
@@ -444,6 +479,10 @@ up type EnvParams = {
     decay_s: f64 = 0.15,
     sustain: f64 = 0.7,
     release_s: f64 = 0.2,
+    decay_curve: f64 = 0.0,
+    release_curve: f64 = 0.0,
+    looping: bool = false,
+    beats: bool = false,
     curve: f64 = 1.0, // 1.0 = linear, >1.0 = exponential/snappy, <1.0 = convex
 }
 
@@ -496,9 +535,11 @@ up fn Env.is_active(self: *Env) -> bool {
     return self.stage != EnvStage.Idle
 }
 
-up fn Env.next(self: *Env, params: EnvParams, dt: f64) -> f64 {
+/// For prepared voices the same segment settings live across many frames.
+up fn advance_envelope(self: *Env, params: *EnvParams, dt: f64) -> f64 {
     let sus = clamp(params.sustain, 0.0, 1.0)
-    let curve = clamp(params.curve, 0.25, 4.0)
+    let shape=if self.stage==EnvStage.Decay {params.decay_curve}else if self.stage==EnvStage.Release {params.release_curve}else{0.0}
+    let curve=clamp(if shape>0.0 {shape}else{params.curve},0.25,4.0)
     if self.stage == EnvStage.Idle {
         self.value = 0.0
         return 0.0
@@ -559,6 +600,10 @@ up fn Env.next(self: *Env, params: EnvParams, dt: f64) -> f64 {
         }
         return self.value
     } else if self.stage == EnvStage.Sustain {
+        if params.looping && params.attack_s+params.hold_s+params.decay_s>0.0 {
+            self.trigger(params.*,false)
+            return self.value
+        }
         self.value = sus
         return self.value
     } else {
@@ -574,6 +619,10 @@ up fn Env.next(self: *Env, params: EnvParams, dt: f64) -> f64 {
         }
         return self.value
     }
+}
+
+up fn Env.next(self: *Env, params: EnvParams, dt: f64) -> f64 {
+    return advance_envelope(self, &params, dt)
 }
 
 // -----------------------------------------------------------------------------
@@ -626,6 +675,7 @@ up type FilterMode = | Lowpass | Highpass | Bandpass | Notch | Peak | LadderLP
 up type Svf = {
     ic1eq: f64 = 0.0,
     ic2eq: f64 = 0.0,
+    last_sr: f64 = -1.0,
     last_fc: f64 = -1.0,
     last_g: f64 = 0.0,
 }
@@ -633,6 +683,7 @@ up type Svf = {
 up fn Svf.reset(self: *Svf) {
     self.ic1eq = 0.0
     self.ic2eq = 0.0
+    self.last_sr = -1.0
     self.last_fc = -1.0
     self.last_g = 0.0
 }
@@ -642,7 +693,8 @@ up fn Svf.reset(self: *Svf) {
 up fn Svf.process(self: *Svf, x: f64, cutoff_hz: f64, q: f64, sample_rate: f64, mode: FilterMode) -> f64 {
     let fc = clamp(cutoff_hz, 15.0, sample_rate * 0.45)
     var g = self.last_g
-    if m.abs_f64(fc - self.last_fc) > 0.25 {
+    if sample_rate != self.last_sr || m.abs_f64(fc - self.last_fc) > 0.25 {
+        self.last_sr = sample_rate
         g = m.tan(PI * fc / sample_rate)
         self.last_fc = fc
         self.last_g = g

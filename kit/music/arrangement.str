@@ -1,0 +1,343 @@
+//! A reusable score region. Copy notes and automation into a destination track.
+use score
+use std.str as strings
+use std.mem
+use kit.synth.core as d
+
+fn lane_key(p: score.ControlPoint) -> i64 {
+    var h = p.track * 53 + p.layer + 3
+    loop i in 0..p.layer_id.len {
+        h = h * 131 + p.layer_id[i] as i64 & 2147483647
+    }
+    loop i in 0..p.name.len {
+        h = h * 131 + p.name[i] as i64 & 2147483647
+    }
+    return h
+}
+
+fn same(a: score.ControlPoint, b: score.ControlPoint) -> bool {
+    return a.track == b.track && a.layer == b.layer && strings.eq(a.layer_id, b.layer_id) && strings.eq(a.name, b.name)
+}
+
+// Insert by time. At a shared boundary the incoming segment owns the value.
+up fn put(dest: *score.Score, point: score.ControlPoint) {
+    let list = &dest.controls
+    var j = list.len
+    loop k in 0..list.len {
+        let q = list.ptr[k]
+        if same(q, point) && q.tick == point.tick {
+            list.ptr[k] = point
+            return
+        }
+        if same(q, point) && q.tick > point.tick && j == list.len {
+            j = k
+        }
+    }
+    list.push(point)
+    var i = list.len - 1
+    loop i > j {
+        list.ptr[i] = list.ptr[i - 1]
+        i -= 1
+    }
+    list.ptr[j] = point
+}
+
+// Stable merge by tick, then keep the incoming point at each shared edge.
+fn normalize(dest: *score.Score) {
+    let list = &dest.controls
+    let n = list.len
+    if n < 2 {
+        return
+    }
+    let tmp = mem.alloc_array[score.ControlPoint](dest.alloc, n)
+    defer mem.free_array[score.ControlPoint](dest.alloc, tmp, n)
+    var span = 1
+    loop span < n {
+        var block = 0
+        loop block < n {
+            let mid = if block + span < n { block + span } else { n }
+            let end = if mid + span < n { mid + span } else { n }
+            var left = block
+            var right = mid
+            loop i in block..end {
+                if right >= end || left < mid && list.ptr[left].tick <= list.ptr[right].tick {
+                    tmp[i] = list.ptr[left]
+                    left += 1
+                } else {
+                    tmp[i] = list.ptr[right]
+                    right += 1
+                }
+            }
+            block = end
+        }
+        loop i in 0..n {
+            list.ptr[i] = tmp[i]
+        }
+        span *= 2
+    }
+    var size = 8
+    loop size < 2 * n {
+        size *= 2
+    }
+    let idx = mem.alloc_array[i64](dest.alloc, size)
+    defer mem.free_array[i64](dest.alloc, idx, size)
+    loop i in 0..size {
+        idx[i] = -1
+    }
+    list.len = 0
+    loop i in 0..n {
+        let c = tmp[i]
+        var h = lane_key(c) & size - 1
+        loop idx[h] >= 0 && !same(list.ptr[idx[h]], c) {
+            h = h + 1 & size - 1
+        }
+        if idx[h] >= 0 && list.ptr[idx[h]].tick == c.tick {
+            list.ptr[idx[h]] = c
+        } else {
+            idx[h] = list.len
+            list.ptr[list.len] = c
+            list.len += 1
+        }
+    }
+}
+
+up type Clip = {
+    source: *score.Score,
+    track: i64,
+    start: i64 = 0,
+    length: i64,
+}
+
+up type Placement = {
+    track: i64,
+    start: i64,
+    transpose: i64 = 0,
+    repeats: i64 = 1,
+    ending: i64 = 0,
+    offset: f64 = 0.0,
+    automation: bool = true,
+    velocity: f64 = 1.0,
+    numerator: i64 = 1,
+    denominator: i64 = 1,
+}
+
+up fn Clip.place(self: *Clip, dest: *score.Score, p: Placement) -> bool {
+    if self.length <= 0 || self.start < 0 || p.repeats < 1 || p.start < 0 || p.numerator < 1 || p.denominator < 1 || self.track < 0 || self.track >= self.source.tracks.len || p.track < 0 || p.track >= dest.tracks.len || p.velocity < 0.0 {
+        return false
+    }
+    let notes = self.source.notes.len
+    let touches = self.source.touches.len
+    let pedals = self.source.pedals.len
+    var next_id = 1
+    loop i in 0..dest.notes.len {
+        if dest.notes.ptr[i].id >= next_id {
+            next_id = dest.notes.ptr[i].id + 1
+        }
+    }
+    let params = if p.automation { self.source.controls.len } else { 0 }
+    let alloc = dest.alloc
+    let points = mem.alloc_array[score.ControlPoint](alloc, params + 1)
+    defer mem.free_array[score.ControlPoint](alloc, points, params + 1)
+    loop i in 0..params {
+        points[i] = self.source.controls.ptr[i]
+    }
+    // A source lane is chronological. Compute the successor of each point once.
+    if p.repeats > 1024 || p.numerator > 64 || p.denominator > 64 || p.repeats * (params + notes + touches + pedals) > 8000000 {
+        return false
+    }
+    var cap = 8
+    loop cap < 2 * params {
+        cap *= 2
+    }
+    let heads = mem.alloc_array[i64](alloc, cap)
+    defer mem.free_array[i64](alloc, heads, cap)
+    let after = mem.alloc_array[i64](alloc, params + 1)
+    defer mem.free_array[i64](alloc, after, params + 1)
+    loop i in 0..cap {
+        heads[i] = -1
+    }
+    loop i in 0..params {
+        let j = params - i - 1
+        var slot = lane_key(points[j]) & cap - 1
+        loop heads[slot] >= 0 && !same(points[heads[slot]], points[j]) {
+            slot = slot + 1 & cap - 1
+        }
+        after[j] = heads[slot]
+        heads[slot] = j
+    }
+    let top = p.numerator * dest.ppq
+    let bottom = p.denominator * self.source.ppq
+    if top <= 0 || bottom <= 0 {
+        return false
+    }
+    // Index each source gesture once, even for long repeated clips.
+    var size = 8
+    loop size < touches * 2 {
+        size *= 2
+    }
+    let ids = mem.alloc_array[i64](alloc, size)
+    defer mem.free_array[i64](alloc, ids, size)
+    let next = mem.alloc_array[i64](alloc, touches + 1)
+    defer mem.free_array[i64](alloc, next, touches + 1)
+    loop i in 0..size {
+        ids[i] = -1
+    }
+    loop i in 0..touches {
+        let k = touches - i - 1
+        let t = self.source.touches.ptr[k]
+        if t.track != self.track {
+            continue
+        }
+        var h = t.id & size - 1
+        loop ids[h] >= 0 && self.source.touches.ptr[ids[h]].id != t.id {
+            h = h + 1 & size - 1
+        }
+        next[k] = ids[h]
+        ids[h] = k
+    }
+    // Snapshot controller state before appending (source and destination may alias).
+    let finish = p.start + p.repeats * self.length * top / bottom
+    var initial = [0.0; 3]
+    var prior = [-1; 3]
+    var restore = [0.0; 3]
+    var last = [-1; 3]
+    var changed = [false; 3]
+    loop j in 0..pedals {
+        let e = self.source.pedals.ptr[j]
+        if e.track != self.track || e.kind < 0 || e.kind >= 3 { continue }
+        if e.tick < self.start && e.tick >= prior[e.kind] {
+            initial[e.kind] = e.depth
+            prior[e.kind] = e.tick
+        }
+        if e.tick >= self.start && e.tick < self.start + self.length { changed[e.kind] = true }
+    }
+    loop j in 0..dest.pedals.len {
+        let e = dest.pedals.ptr[j]
+        if e.track == p.track && e.kind >= 0 && e.kind < 3 && e.tick <= finish && e.tick >= last[e.kind] {
+            restore[e.kind] = e.depth
+            last[e.kind] = e.tick
+        }
+    }
+    loop r in 0..p.repeats {
+        let offset = r * self.length
+        loop j in 0..notes {
+            var n = self.source.notes.ptr[j]
+            var t = n.start_tick - self.start
+            if t < 0 {
+                n.dur_tick += t
+                t = 0
+            }
+            if n.track != self.track || n.dur_tick <= 0 || t >= self.length {
+                continue
+            }
+            n.pitch += p.transpose + (if r == p.repeats - 1 { p.ending } else { 0 })
+            if n.pitch < 0 || n.pitch > 127 {
+                continue
+            }
+            n.track = p.track
+            n.velocity *= p.velocity
+            if n.velocity > 1.0 {
+                n.velocity = 1.0
+            }
+            let length = if t + n.dur_tick > self.length { self.length - t } else { n.dur_tick }
+            n.start_tick = p.start + (offset + t) * top / bottom
+            n.dur_tick = p.start + (offset + t + length) * top / bottom - n.start_tick
+            if t + length >= self.length {
+                n.slide = false
+            }
+            if n.dur_tick > 0 && n.velocity > 0.0 {
+                if n.id > 0 {
+                    let original = n.id
+                    n.id = next_id
+                    next_id += 1
+                    var h = original & size - 1
+                    loop ids[h] >= 0 && self.source.touches.ptr[ids[h]].id != original {
+                        h = h + 1 & size - 1
+                    }
+                    var k = ids[h]
+                    loop k >= 0 {
+                        var touch = self.source.touches.ptr[k]
+                        k = next[k]
+                        if touch.track != self.track || touch.id != original || touch.tick >= self.start + self.length {
+                            continue
+                        }
+                        touch.track = p.track
+                        touch.id = n.id
+                        touch.tick = p.start + (offset + touch.tick - self.start) * top / bottom
+                        if touch.tick < n.start_tick {
+                            touch.tick = n.start_tick
+                        }
+                        if touch.tick <= n.start_tick + n.dur_tick {
+                            dest.touches.push(touch)
+                        }
+                    }
+                }
+                dest.add_note(n)
+            }
+        }
+        loop k in 0..3 {
+            if initial[k] > 0.0 {
+                dest.pedals.push(score.Pedal { track: p.track, tick: p.start + offset * top / bottom, kind: k, depth: initial[k] })
+            }
+        }
+        loop j in 0..pedals {
+            var pedal = self.source.pedals.ptr[j]
+            if pedal.track != self.track || pedal.tick < self.start || pedal.tick >= self.start + self.length {
+                continue
+            }
+            pedal.track = p.track
+            pedal.tick = p.start + (offset + pedal.tick - self.start) * top / bottom
+            dest.pedals.push(pedal)
+        }
+        let boundary = p.start + (offset + self.length) * top / bottom
+        loop k in 0..3 {
+            if initial[k] > 0.0 || changed[k] {
+                let depth = if r + 1 == p.repeats { restore[k] } else { 0.0 }
+                dest.pedals.push(score.Pedal { track: p.track, tick: boundary, kind: k, depth: depth })
+            }
+        }
+        loop j in 0..params {
+            var point = points[j]
+            if point.track != self.track {
+                continue
+            }
+            loop edge in 0..2 {
+                let at = self.start + edge * self.length
+                if point.tick >= at {
+                    continue
+                }
+                let nearest = after[j]
+                if nearest >= 0 && points[nearest].tick <= at {
+                    continue
+                }
+                var cut = point
+                if nearest >= 0 {
+                    let end = points[nearest]
+                    let u = (at - point.tick) as f64 / (end.tick - point.tick) as f64
+                    cut.value = if point.hold { point.value } else { d.lerp(point.value, end.value, if point.smooth { d.smoothstep(u) } else { u }) }
+                } else if edge == 1 {
+                    continue
+                }
+                if cut.layer == -1 {
+                    cut.value = d.clamp(cut.value + p.offset, 0.0, 1.0)
+                }
+                cut.tick = p.start + (offset + edge * self.length) * top / bottom
+                cut.track = p.track
+                dest.controls.push(cut)
+            }
+            let t = point.tick - self.start
+            if point.track == self.track && t >= 0 && t <= self.length {
+                if point.layer == -1 {
+                    point.value = d.clamp(point.value + p.offset, 0.0, 1.0)
+                }
+                point.track = p.track
+                point.tick = p.start + (offset + t) * top / bottom
+                dest.controls.push(point)
+            }
+        }
+    }
+    if params > 0 {
+        normalize(dest)
+    }
+    return true
+}

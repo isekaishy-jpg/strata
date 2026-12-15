@@ -1,0 +1,226 @@
+//! Copy only declared assets. Turn numeric compatibility slots into frozen
+//! local patches, preserving overrides, graph nodes, modulation and ordering.
+use std.fs
+use std.mem
+use assets
+use std.str as s
+use std.vec
+use std.fmt
+use instrument as ins
+use factory
+use values as v
+
+fn append(out: *vec.Vec[u8], text: str) {
+    loop i in 0..text.len {
+        out.push(text[i])
+    }
+    out.push(10)
+}
+
+up type Variation = {
+    bundle: str = "",
+    phrase: str = "",
+    tags: str = "",
+    id: str = "",
+    name: str = "",
+    macros: bool = false,
+    values: [8]f64 = [0.0; 8],
+    layer: i64 = -1,
+    attack: f64 = -1.0,
+    release: f64 = -1.0,
+    cutoff: f64 = -1.0,
+    gain: f64 = -1.0,
+}
+
+fn apply(out: *vec.Vec[u8], edit: Variation, a: mem.Allocator) {
+    if edit.attack >= 0.0 {
+        append(out, fmt.format(a, "set=attack={}", edit.attack))
+    }
+    if edit.release >= 0.0 {
+        append(out, fmt.format(a, "set=release={}", edit.release))
+    }
+    if edit.cutoff >= 0.0 {
+        append(out, fmt.format(a, "set=cutoff={}", edit.cutoff))
+    }
+    if edit.gain >= 0.0 {
+        append(out, fmt.format(a, "set=gain={}", edit.gain))
+    }
+}
+
+up fn copy(p: *ins.Program, dest: str, edit: Variation, issue: *v.Problem) -> bool {
+    if edit.id.len > 0 && !v.token(edit.id) || s.eq(p.folder, dest) || s.find_byte(edit.name, 10) != null || s.find_byte(edit.name, 13) != null {
+        return issue.fail(0, "Invalid asset name or destination")
+    }
+    var arena = mem.Arena.new(p.alloc)
+    defer arena.destroy()
+    let a = &arena
+    fs.mkdir_all(dest) catch {
+        return issue.fail(0, "Cannot create instrument folder")
+    }
+    var out = vec.Vec.new[u8](a)
+    var pos = 0
+    var layer = -1
+    var macro = 0
+    loop pos < p.text.len {
+        let start = pos
+        loop pos < p.text.len && p.text[pos] != 10 {
+            pos += 1
+        }
+        var row = s.trim(p.text[start..pos])
+        pos += 1
+        let cut = s.find_byte(row, 61)
+        if cut != null {
+            let tag = row[0..cut]
+            let value = row[cut + 1..row.len]
+            var t = [""; 28]
+            let n = v.split(value, 44, &t[0], 28)
+            var asset = ""
+            if s.eq(tag, "parent") && edit.id.len > 0 || s.eq(tag, "tags") && edit.tags.len > 0 {
+                continue
+            }
+            if s.eq(tag, "id") && edit.id.len > 0 {
+                append(&out, fmt.format(a, "parent={}", p.id))
+                if edit.tags.len > 0 {
+                    append(&out, fmt.format(a, "tags={}", edit.tags))
+                }
+                row = fmt.format(a, "id={}", edit.id)
+            }
+            if s.eq(tag, "name") && edit.name.len > 0 {
+                row = fmt.format(a, "name={}", edit.name)
+            }
+            if s.eq(tag, "macro") && edit.macros {
+                row = fmt.format(a, "macro={},{},{}", p.names[macro], edit.values[macro], p.labels[macro])
+                macro += 1
+            }
+            if s.eq(tag, "layer") && n >= 2 {
+                if edit.layer >= 0 && layer == edit.layer {
+                    apply(&out, edit, a)
+                }
+                layer += 1
+                let index = v.number(t[1])
+                if index != null {
+                    var patch = factory.preset_by_index(index as i64)
+                    let file = fmt.format(a, "slot-{}.spatch", layer)
+                    let path = fmt.format(a, "{}/{}", dest, file)
+                    let _ = fs.write_file(path, patch.to_text(a)) catch {
+                        return issue.fail(0, "Cannot freeze voice")
+                    }
+                    row = fmt.format(a, "layer={},{},{}", t[0], file, p.layers[layer].label)
+                } else if !s.eq(t[1], "graph") && !s.starts_with(t[1], "init.") {
+                    asset = t[1]
+                }
+            }
+            if v.one_of(tag, "sample stream table cycles") {
+                asset = t[0]
+            }
+            if asset.len > 0 {
+                if !v.token(asset) {
+                    return issue.fail(0, "Unsafe asset path")
+                }
+                let source = assets.path(a, p.folder, asset)
+                if edit.bundle.len > 0 {
+                    var dot = asset.len
+                    loop dot > 0 && asset[dot - 1] != 46 {
+                        dot -= 1
+                    }
+                    let ext = if dot == 0 { "bin" } else { asset[dot..asset.len] }
+                    let object = assets.put(a, edit.bundle, source, ext)
+                    if object.len == 0 {
+                        return issue.fail(0, "Cannot store dependency")
+                    }
+                    let offset = if s.eq(tag, "layer") { tag.len + t[0].len + 2 } else { tag.len + 1 }
+                    if offset + asset.len > row.len {
+                        return issue.fail(0, "Invalid declaration")
+                    }
+                    row = fmt.format(a, "{}{}{}", row[0..offset], object, row[offset + asset.len..row.len])
+                    append(&out, row)
+                    continue
+                }
+                fs.copy_file(source, fmt.format(a, "{}/{}", dest, asset)) catch {
+                    return issue.fail(0, "Cannot copy sample, patch or table")
+                }
+            }
+        }
+        append(&out, row)
+    }
+    if edit.layer >= 0 && layer == edit.layer {
+        apply(&out, edit, a)
+    }
+    if edit.phrase.len > 0 {
+        let n = fs.write_file(fmt.format(a, "{}/audition.sscore", dest), edit.phrase) catch {
+            return issue.fail(0, "Cannot store audition")
+        }
+        if n != edit.phrase.len {
+            return issue.fail(0, "Truncated audition")
+        }
+    }
+    let pending = fmt.format(a, "{}/pending.sinst", dest)
+    let _ = fs.write_file(pending, out.ptr[0..out.len]) catch {
+        return issue.fail(0, "Cannot write manifest")
+    }
+    let check = ins.load(p.alloc, dest, "pending.sinst", issue)
+    if check == null {
+        return false
+    }
+    check.free()
+    fs.rename_file(pending, fmt.format(a, "{}/instrument.sinst", dest)) catch {
+        return issue.fail(0, "Cannot publish instrument")
+    }
+    return true
+}
+
+/// Copy a declared dependency only if a same-name destination is identical.
+up fn dependency(a: mem.Allocator, folder: str, file: str, dir: str, issue: *v.Problem) -> bool {
+    if !v.token(file) {
+        return issue.fail(0, "Invalid dependency name")
+    }
+    var tmp = mem.Arena.new(a)
+    defer tmp.destroy()
+    let src = assets.path(&tmp, folder, file)
+    let dest = fmt.format(&tmp, "{}/{}", dir, file)
+    let content = assets.digest(&tmp, src)
+    if content.len != 64 {
+        return issue.fail(0, "Missing or unreadable dependency")
+    }
+    if !fs.exists(dest) {
+        fs.copy_file(src, dest) catch {
+            return issue.fail(0, "Cannot copy dependency")
+        }
+    }
+    if !s.eq(content, assets.digest(&tmp, dest)) {
+        return issue.fail(0, "Destination name has different content")
+    }
+    return true
+}
+
+up fn relocate(p: *ins.Program, dir: str, issue: *v.Problem) -> bool {
+    var rows = s.split(p.text, "\n")
+    var line = 0
+    loop {
+        let next = rows.next()
+        if next == null {
+            break
+        }
+        line += 1
+        let row = s.trim(next)
+        let cut = s.find_byte(row, 61)
+        if cut == null {
+            continue
+        }
+        let tag = s.trim(row[0..cut])
+        var t = [""; 32]
+        let n = v.split(row[cut + 1..row.len], 44, &t[0], 32)
+        var file = ""
+        if v.one_of(tag, "sample stream table cycles") && n > 0 {
+            file = t[0]
+        }
+        if s.eq(tag, "layer") && n >= 2 && v.number(t[1]) == null && !s.eq(t[1], "graph") && !s.starts_with(t[1], "init.") {
+            file = t[1]
+        }
+        if file.len > 0 && !dependency(p.alloc, p.folder, file, dir, issue) {
+            issue.line = line
+            return false
+        }
+    }
+    return dependency(p.alloc, p.folder, p.file, dir, issue)
+}

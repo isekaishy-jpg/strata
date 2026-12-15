@@ -1,0 +1,168 @@
+//! Musical range editing. Note ids and expression move as a unit.
+//! Ranges are half-open in score ticks, non-selected tracks are left alone.
+use score
+use kit.synth.core as d
+
+up type Range = {
+    track: i64,
+    start: i64,
+    end: i64,
+    low: i64 = 0,
+    high: i64 = 127,
+}
+
+up fn Range.contains(self: *Range, q: score.NoteEvent) -> bool {
+    return (self.track < 0 || q.track == self.track) && self.start <= q.start_tick && q.start_tick < self.end && q.pitch >= self.low && q.pitch <= self.high
+}
+
+up fn next_id(s: *score.Score) -> i64 {
+    var id = 1
+    loop i in 0..s.notes.len {
+        if s.notes.ptr[i].id >= id {
+            id = s.notes.ptr[i].id + 1
+        }
+    }
+    return id
+}
+
+up fn remove(s: *score.Score, r: Range, pedals: bool) {
+    var n = 0
+    loop i in 0..s.notes.len {
+        let q = s.notes.ptr[i]
+        if r.contains(q) {
+            if q.id > 0 {
+                var w = 0
+                loop j in 0..s.touches.len {
+                    let t = s.touches.ptr[j]
+                    if t.track != q.track || t.id != q.id {
+                        s.touches.ptr[w] = t
+                        w += 1
+                    }
+                }
+                s.touches.len = w
+            }
+        } else {
+            s.notes.ptr[n] = q
+            n += 1
+        }
+    }
+    s.notes.len = n
+    if pedals {
+        var w = 0
+        loop j in 0..s.pedals.len {
+            let t = s.pedals.ptr[j]
+            if r.track >= 0 && t.track != r.track || t.tick < r.start || t.tick >= r.end {
+                s.pedals.ptr[w] = t
+                w += 1
+            }
+        }
+        s.pedals.len = w
+    }
+}
+
+up type Change = {
+    move: i64 = 0,
+    resize: i64 = 0,
+    semitones: i64 = 0,
+    gain: f64 = 1.0,
+    pressure: f64 = -1.0,
+    swing: f64 = 0.0,
+    grid: i64 = 0,
+    strength: f64 = 1.0,
+    duplicate: bool = false,
+    art: i64 = -1,
+    bend: f64 = 0.0,
+    slide: i64 = -1,
+}
+
+up fn apply(s: *score.Score, r: Range, change: Change) {
+    var id = next_id(s)
+    let count = s.notes.len
+    let points = s.touches.len
+    loop i in 0..count {
+        let old = s.notes.ptr[i]
+        if !r.contains(old) {
+            continue
+        }
+        var q = old
+        q.start_tick += change.move
+        if change.grid > 0 {
+            if q.start_tick / change.grid % 2 == 1 {
+                q.start_tick += (change.grid as f64 * change.swing) as i64
+            }
+            let snap = (q.start_tick + change.grid / 2) / change.grid * change.grid
+            q.start_tick += ((snap - q.start_tick) as f64 * change.strength) as i64
+        }
+        if q.start_tick < 0 {
+            q.start_tick = 0
+        }
+        q.dur_tick += change.resize
+        if q.dur_tick < 1 {
+            q.dur_tick = 1
+        }
+        q.pitch = d.clamp((q.pitch + change.semitones) as f64, 0.0, 127.0) as i64
+        q.velocity = d.clamp(q.velocity * change.gain, 0.001, 1.0)
+        q.bend_cents = d.clamp(q.bend_cents + change.bend, -4800.0, 4800.0)
+        if change.art >= 0 {
+            q.articulation = if change.art == 128 { (q.articulation + 1) % 128 } else { change.art }
+        }
+        if change.slide >= 0 {
+            q.slide = if change.slide == 2 { !q.slide } else { change.slide != 0 }
+        }
+        if !change.duplicate && change.pressure >= 0.0 && q.id <= 0 {
+            q.id = id
+            id += 1
+        }
+        if change.duplicate {
+            q.id = id
+            id += 1
+            s.notes.push(q)
+        } else {
+            s.notes.ptr[i] = q
+        }
+        if old.id > 0 {
+            loop j in 0..points {
+                var t = s.touches.ptr[j]
+                if t.track != old.track || t.id != old.id {
+                    continue
+                }
+                t.id = q.id
+                t.tick += q.start_tick - old.start_tick
+                if t.tick > q.start_tick + q.dur_tick {
+                    t.tick = q.start_tick + q.dur_tick
+                }
+                if change.duplicate {
+                    s.touches.push(t)
+                } else {
+                    s.touches.ptr[j] = t
+                }
+            }
+        }
+        if change.pressure >= 0.0 {
+            // Preserve simultaneous pitch and timbre. Repeated pressure
+            // edits at the same tick replace the point rather than stacking it.
+            let tick = q.start_tick + q.dur_tick / 2
+            var point = score.Touch { track: q.track, id: q.id, tick: tick }
+            var latest = -1
+            var exact = -1
+            loop j in 0..s.touches.len {
+                let t = s.touches.ptr[j]
+                if t.track == q.track && t.id == q.id && t.tick <= tick && t.tick >= latest {
+                    latest = t.tick
+                    point.cents = t.cents
+                    point.timbre = t.timbre
+                    if t.tick == tick {
+                        exact = j
+                    }
+                }
+            }
+            point.pressure = d.clamp(change.pressure, 0.0, 1.0)
+            if exact >= 0 {
+                s.touches.ptr[exact] = point
+            } else {
+                s.touches.push(point)
+            }
+        }
+    }
+    s.sort_notes()
+}

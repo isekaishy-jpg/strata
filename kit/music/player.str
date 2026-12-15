@@ -9,106 +9,30 @@
 //! - Pre-master additive stem parity (when `fx_enabled = false`)
 
 use std.mem
-use std.vec
-use kit.synth.core as sc
 use kit.synth.source as ssrc
-use kit.synth.engines as seng
 use score
-
-type SchedEv = {
-    frame: i64 = 0,
-    is_on: bool = true,
-    note_id: i64 = 0,
-    track: i64 = 0,
-    pitch: i64 = 60,
-    vel: f64 = 0.8,
-    pan: f64 = 0.0,
-    cutoff_override: f64 = -1.0,
-    slide: bool = false,
-}
-
-fn sort_events(evs: *vec.Vec[SchedEv]) {
-    let n = evs.len
-    if n <= 1 { return }
-    var gap = n / 2
-    loop gap > 0 {
-        loop i in gap..n {
-            let tmp = evs.ptr[i]
-            var j = i
-            loop j >= gap {
-                let prev = evs.ptr[j - gap]
-                // Note-off before note-on on the exact same frame
-                let less = (tmp.frame < prev.frame) || (tmp.frame == prev.frame && !tmp.is_on && prev.is_on)
-                if !less { break }
-                evs.ptr[j] = prev
-                j -= gap
-            }
-            evs.ptr[j] = tmp
-        }
-        gap /= 2
-    }
-}
+use timeline
+use kit.music.performance as perf
 
 /// Render a `score.Score` into an interleaved stereo F32 buffer at `sample_rate`.
 /// - `tail_seconds`: extra decay room after the last note ends (e.g. 2.5s).
 /// - `track_mask`: bitmask of tracks to include (`-1` = all unmuted tracks).
 /// - `reverb_mix` / `delay_mix`: shared master bus sends.
 /// Returns the allocated `*f32` buffer and total frame count via `out_frames`.
-up fn render_score_f32(
-    alloc: mem.Allocator,
-    sc_in: *score.Score,
-    sample_rate: i64,
-    tail_seconds: f64,
-    track_mask: i64,
-    reverb_mix: f64,
-    delay_mix: f64,
-    use_fx: bool,
-    out_frames: *i64,
-) -> *f32 {
+up fn render_score_bank(alloc: mem.Allocator, sc_in: *score.Score, sample_rate: i64, tail_seconds: f64, track_mask: i64, reverb_mix: f64, delay_mix: f64, use_fx: bool, out_frames: *i64, bank: perf.Bank) -> *f32 {
     let total_ticks = sc_in.total_ticks()
     let end_sec = sc_in.tick_to_seconds(total_ticks) + tail_seconds
-    var total_f = (end_sec * (sample_rate as f64) + 0.5) as i64
-    if total_f < sample_rate { total_f = sample_rate }
+    var total_f = (end_sec * sample_rate as f64 + 0.5) as i64
+    if total_f < sample_rate {
+        total_f = sample_rate
+    }
     out_frames.* = total_f
 
-    // Build sorted frame-accurate event list
-    var evs = vec.Vec.new[SchedEv](alloc)
-    defer evs.free()
-    loop i in 0..sc_in.notes.len {
-        let n = sc_in.notes.ptr[i]
-        if n.track < 0 || n.track >= sc_in.tracks.len { continue }
-        let tr = sc_in.tracks.ptr[n.track]
-        if tr.muted { continue }
-        if track_mask >= 0 && ((track_mask & (1 << n.track)) == 0) { continue }
-        let f_on = sc_in.tick_to_frame(n.start_tick, sample_rate)
-        let f_off = sc_in.tick_to_frame(n.start_tick + n.dur_tick, sample_rate)
-        let nid = i + 1
-        evs.push(SchedEv {
-            frame: f_on,
-            is_on: true,
-            note_id: nid,
-            track: n.track,
-            pitch: n.pitch,
-            vel: n.velocity * tr.gain,
-            pan: sc.clamp(n.pan + tr.pan, -1.0, 1.0),
-            cutoff_override: n.cutoff_override,
-            slide: n.slide,
-        })
-        evs.push(SchedEv {
-            frame: f_off,
-            is_on: false,
-            note_id: nid,
-            track: n.track,
-            pitch: n.pitch,
-        })
+    var plan = timeline.prepare(alloc, sc_in, sample_rate, track_mask, bank) catch {
+        panic("Invalid score, instrument or control. Preflight with timeline.prepare.")
     }
-    sort_events(&evs)
-
-    let buf = mem.alloc_array[f32](alloc, total_f * 2)
-    loop i in 0..(total_f * 2) { buf[i] = 0.0 }
-
-    var synth = seng.PolySynth.init(alloc, sample_rate, 64)
-    defer synth.free()
+    defer plan.free()
+    let synth = &plan.synth
     synth.fx_enabled = use_fx
     synth.rack.reverb.mix = reverb_mix
     synth.rack.reverb.decay = 0.80
@@ -118,53 +42,23 @@ up fn render_score_f32(
     synth.rack.delay.time_r_s = 0.46875
     synth.rack.delay.feedback = 0.32
     synth.rack.use_limiter = use_fx
-
-    var pos: i64 = 0
-    var ev_i: i64 = 0
-    let max_block: i64 = 256
-    loop pos < total_f {
-        // Dispatch all events at `pos`
-        loop ev_i < evs.len && evs.ptr[ev_i].frame <= pos {
-            let e = evs.ptr[ev_i]
-            if e.is_on {
-                let tr = sc_in.tracks.ptr[e.track]
-                var p = seng.preset_by_index(tr.patch_idx)
-                if e.cutoff_override > 0.0 { p.cutoff_hz = e.cutoff_override }
-                if e.slide { p.play_mode = seng.PlayMode.Legato; p.glide_s = 0.055 }
-                let _ = synth.note_on_id(p, e.track, e.note_id, e.pitch, e.vel, e.pan)
-            } else {
-                synth.note_off_id(e.note_id)
-            }
-            ev_i += 1
-        }
-        // Step up to next event or max_block (sample-accurate timing!)
-        var step = max_block
-        if ev_i < evs.len {
-            let until = evs.ptr[ev_i].frame - pos
-            if until > 0 && until < step { step = until }
-        }
-        if pos + step > total_f { step = total_f - pos }
-        synth.render_frames(&buf[pos * 2], step, pos)
-        pos += step
+    let buf = mem.alloc_array[f32](alloc, total_f * 2)
+    loop i in 0..total_f {
+        let y = plan.tick(bank, null, true)
+        buf[i * 2] = y.l as f32
+        buf[i * 2 + 1] = y.r as f32
     }
     return buf
 }
 
+up fn render_score_f32(alloc: mem.Allocator, sc_in: *score.Score, sample_rate: i64, tail_seconds: f64, track_mask: i64, reverb_mix: f64, delay_mix: f64, use_fx: bool, out_frames: *i64) -> *f32 {
+    return render_score_bank(alloc, sc_in, sample_rate, tail_seconds, track_mask, reverb_mix, delay_mix, use_fx, out_frames, perf.Bank {  })
+}
+
 /// Convenience helper: render score and write PCM16 WAV with objective stats.
-up fn render_score_to_wav(
-    alloc: mem.Allocator,
-    sc_in: *score.Score,
-    path: str,
-    sample_rate: i64,
-    tail_seconds: f64,
-    track_mask: i64,
-    reverb_mix: f64,
-    delay_mix: f64,
-    use_fx: bool,
-    target_peak_dbfs: f64,
-) -> ssrc.AudioStats {
+up fn render_score_to_wav(alloc: mem.Allocator, sc_in: *score.Score, path: str, sample_rate: i64, tail_seconds: f64, track_mask: i64, reverb_mix: f64, delay_mix: f64, use_fx: bool, target_peak_dbfs: f64) -> ssrc.AudioStats {
     var nframes: i64 = 0
     let buf = render_score_f32(alloc, sc_in, sample_rate, tail_seconds, track_mask, reverb_mix, delay_mix, use_fx, &nframes)
     defer mem.free_array[f32](alloc, buf, nframes * 2)
-    return ssrc.write_wav_f32(alloc, path, buf, nframes, 2, sample_rate, target_peak_dbfs) catch { ssrc.AudioStats {} }
+    return ssrc.write_wav_f32(alloc, path, buf, nframes, 2, sample_rate, target_peak_dbfs) catch ssrc.AudioStats {  }
 }

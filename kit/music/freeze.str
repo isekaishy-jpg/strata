@@ -1,0 +1,233 @@
+//! Offline, pre-strip capture. Conservative invalidation includes the entire
+//! detector graph. The document is never modified. Reprepare to unfreeze.
+use std.mem
+use std.str as s
+use std.fmt
+use kit.crypto.sha2
+use kit.synth.assets
+use kit.synth.values as v
+use kit.synth.core as d
+use kit.synth.catalog
+use kit.synth.instrument
+use performance as perf
+use transport
+use project
+
+up type Cache = {
+    alloc: mem.Allocator,
+    // The first selected track retains the single-track API. Additional
+    // pre-strip prints share the same signature and capture pass.
+    pcm: *f32,
+    extra: [16]?*f32 = [null; 16],
+    frames: i64,
+    track: i64,
+    signature: str,
+}
+
+up fn Cache.free(self: *Cache) {
+    mem.free_array[f32](self.alloc, self.pcm, 2 * self.frames)
+    loop i in 0..16 {
+        let data = self.extra[i]
+        if data != null { mem.free_array[f32](self.alloc, data, 2 * self.frames) }
+    }
+    self.alloc.free(self.signature.ptr, self.signature.len as u64, 8)
+}
+
+fn key(p: *project.Document, b: perf.Bank, sr: i64) -> str {
+    if b.samples != null || b.slots != null || b.program != null {
+        return ""
+    }
+    var tmp = mem.Arena.new(p.alloc)
+    defer tmp.destroy()
+    let a = &tmp
+    var h = sha2.Sha256.new()
+    let text = fmt.format(a, "F1 {} {} {} {}\n{}", sr, b.layer_mask, b.monitor_track, b.dry, p.snapshot(a))
+    h.update(text.ptr[0..text.len])
+    loop i in 0..p.audio.len {
+        let hash = assets.digest(a, p.media(a, p.audio.ptr[i].file))
+        if hash.len != 64 {
+            return ""
+        }
+        h.update(hash.ptr[0..hash.len])
+    }
+    let lib = b.library
+    loop i in 0..p.piece.tracks.len {
+        let id = p.piece.tracks.ptr[i].instrument
+        if id.len == 0 {
+            continue
+        }
+        if lib == null {
+            return ""
+        }
+        let q = lib.find(id)
+        if q == null {
+            return ""
+        }
+        h.update(q.text.ptr[0..q.text.len])
+        let def = assets.digest(a, fmt.format(a, "{}/{}", q.folder, q.file))
+        if !s.eq(def, sha2.sha256_hex(sha2.sha256(q.text), a)) {
+            return ""
+        }
+        var rows = s.split(q.text, "\n")
+        loop {
+            let next = rows.next()
+            if next == null {
+                break
+            }
+            let row = s.trim(next)
+            let eq = s.find_byte(row, 61)
+            if eq == null {
+                continue
+            }
+            let tag = s.trim(row[0..eq])
+            var tokens = [""; 32]
+            let n = v.split(row[eq + 1..row.len], 44, &tokens[0], 32)
+            var file = ""
+            if v.one_of(tag, "sample stream table cycles") && n > 0 {
+                file = tokens[0]
+            }
+            if s.eq(tag, "layer") && n >= 2 && !s.starts_with(tokens[1], "init.") && !s.eq(tokens[1], "graph") && v.number(tokens[1]) == null {
+                file = tokens[1]
+            }
+            if file.len == 0 {
+                continue
+            }
+            let hash = assets.digest(a, assets.path(a, q.folder, file))
+            if hash.len != 64 {
+                return ""
+            }
+            h.update(hash.ptr[0..hash.len])
+        }
+    }
+    return sha2.sha256_hex(h.finish(), p.alloc)
+}
+
+up fn Cache.matches(self: *Cache, p: *project.Document, b: perf.Bank, sr: i64) -> bool {
+    let k = key(p, b, sr)
+    if k.len == 0 {
+        return false
+    }
+    defer p.alloc.free(k.ptr, k.len as u64, 8)
+    return s.eq(k, self.signature)
+}
+
+/// Print a selected set on a loading thread, preserving shared voice
+/// allocation and all timing from one performance. Bit zero is track one.
+up fn capture_mask(doc: *project.Document, b: perf.Bank, mask: i64, sr: i64, issue: *v.Problem) -> ?Cache {
+    let a = doc.alloc
+    if mask <= 0 || mask > 65535 || doc.piece.tracks.len > 16 || mask >> doc.piece.tracks.len != 0 {
+        return null
+    }
+    var selected = [0; 16]
+    var count = 0
+    loop i in 0..16 {
+        if (mask & 1 << i) != 0 { selected[count] = i; count += 1 }
+    }
+    let track = selected[0]
+    let signature = key(doc, b, sr)
+    if signature.len == 0 {
+        let _ = issue.fail(0, "Commit or reload the instrument before freezing")
+        return null
+    }
+    var done = false
+    defer {
+        if !done {
+            a.free(signature.ptr, signature.len as u64, 8)
+        }
+    }
+    var copy = catalog.Library.init(a)
+    defer copy.free()
+    var bank = b
+    let lib = b.library
+    if lib != null {
+        loop i in 0..doc.piece.tracks.len {
+            let id = doc.piece.tracks.ptr[i].instrument
+            if id.len == 0 || copy.find(id) != null {
+                continue
+            }
+            let p = lib.find(id)
+            if p == null {
+                return null
+            }
+            let src = instrument.load_mode(a, p.folder, p.file, issue, true)
+            if src == null {
+                return null
+            }
+            copy.programs.push(src)
+        }
+        bank.library = &copy
+    }
+    let player = transport.prepare_mode(a, doc, bank, sr, issue, true)
+    if player == null {
+        return null
+    }
+    defer {
+        if player != null {
+            player.free()
+        }
+    }
+    let n = player.total_frames() + player.console.latency_frames
+    if n <= 0 || n > 32000000 / count {
+        return null
+    }
+    let pcm = mem.alloc_array[f32](a, 2 * n)
+    var cache = Cache { alloc: a, signature: signature, pcm: pcm, frames: n, track: track }
+    loop j in 1..count {
+        cache.extra[selected[j]] = mem.alloc_array[f32](a, 2 * n)
+    }
+    loop i in 0..n {
+        var bus = [d.Stereo {  }; 16]
+        if i == player.length {
+            player.plan.panic_keys()
+        }
+        let _ = player.plan.tick(bank, &bus[0], i < player.length)
+        if i < player.length && player.tape.events.len > 0 {
+            player.tape.mix(&bus[0], i)
+        }
+        pcm[2 * i] = bus[track].l as f32
+        pcm[2 * i + 1] = bus[track].r as f32
+        loop j in 1..count {
+            let t = selected[j]
+            let data = cache.extra[t]
+            if data != null {
+                data[2 * i] = bus[t].l as f32
+                data[2 * i + 1] = bus[t].r as f32
+            }
+        }
+    }
+    done = true
+    if !cache.matches(doc, b, sr) {
+        cache.free()
+        return null
+    }
+    return cache
+}
+
+up fn capture(doc: *project.Document, b: perf.Bank, track: i64, sr: i64, issue: *v.Problem) -> ?Cache {
+    if track < 0 || track >= 16 { return null }
+    return capture_mask(doc, b, 1 << track, sr, issue)
+}
+
+/// Use only on a newly prepared player and retain this cache for its lifetime.
+up fn Cache.attach(self: *Cache, p: *transport.Player, doc: *project.Document) -> bool {
+    if p.position != 0 || p.primed || self.track < 0 || self.track >= p.plan.count || p.length + p.tail + p.console.latency_frames != self.frames || !self.matches(doc, p.bank, p.sample_rate()) {
+        return false
+    }
+    var mask = 1 << self.track
+    loop i in 0..16 {
+        if self.extra[i] != null {
+            if i >= p.plan.count || i == self.track { return false }
+            mask |= 1 << i
+        }
+    }
+    if (p.frozen_mask & mask) != 0 { return false }
+    p.frozen[self.track] = self.pcm
+    loop i in 0..16 {
+        if self.extra[i] != null { p.frozen[i] = self.extra[i] }
+    }
+    p.frozen_mask |= mask
+    p.tape.frozen_mask = p.frozen_mask
+    p.plan.frozen_mask = p.frozen_mask
+    p.plan.listen_mask &= ~p.frozen_mask
+    return true
+}

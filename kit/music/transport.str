@@ -1,0 +1,625 @@
+//! Prepared project player. One render owner. Borrow the instrument bank until free().
+//! All control functions on Player are render-thread operations.
+use std.time
+use std.sync
+use std.mem
+use std.math as m
+use std.vec
+use kit.audio.core as audio
+use kit.synth.core as d
+use kit.synth.values as v
+use kit.dsp.chain as fx
+use project as doc
+use mix
+use score
+use timeline
+use media
+use performance as perf
+
+type Ride = {
+    initial: f64 = 0.0,
+    bus: i64,
+    slot: i64,
+    param: i64,
+    curve: mix.AutoLane = mix.AutoLane {  },
+}
+
+up type Player = {
+    alloc: mem.Allocator,
+    bank: perf.Bank,
+    tape: media.Tape,
+    plan: timeline.Plan,
+    console: mix.Mixer,
+    ret: [4]f64 = [1.0; 4],
+    levels: [4]f64 = [0.0; 4],
+    chains: [25]?*fx.Chain = [null; 25],
+    rides: vec.Vec[Ride],
+    touched: i64 = 0,
+    sections: vec.Vec[i64],
+    length: i64,
+    tail: i64,
+    position: i64 = 0,
+    looping: bool = false,
+    playing: bool = true,
+    pending: i64 = -1,
+    boundary: i64 = 0,
+    stem: i64 = -1,
+    // Immutable pre-strip sources borrowed from freeze.Cache until player teardown.
+    frozen: [16]?*f32 = [null; 16],
+    frozen_mask: i64 = 0,
+    faults: i64 = 0,
+    routing_ns: i64 = 0,
+    primed: bool = false,
+    loop_start: i64 = 0,
+    loop_end: i64 = 0,
+    passes: i64 = 0,
+    jump_policy: i64 = 0,
+    fade_frames: i64 = 0,
+    fade_left: i64 = 0,
+    previous: d.Stereo = d.Stereo {  },
+    origin: d.Stereo = d.Stereo {  },
+}
+
+up fn Player.free(self: *Player) {
+    let a = self.alloc
+    loop i in 0..25 {
+        let f = self.chains[i]
+        if f != null {
+            f.free()
+        }
+    }
+    self.tape.free()
+    self.plan.free()
+    self.console.free()
+    loop i in 0..self.rides.len {
+        let c = &self.rides.ptr[i].curve
+        let data = c.storage
+        if data != null {
+            mem.free_array[mix.AutoPoint](a, data, c.capacity)
+        }
+    }
+    self.rides.free()
+    self.sections.free()
+    mem.free_array[Player](a, self, 1)
+}
+
+up fn Player.fader(self: *Player, bus: i64, value: f64) {
+    if bus < 0 || bus > 24 || !d.is_finite(value) {
+        return
+    }
+    let db = d.clamp(value, -96.0, 24.0)
+    if bus < 16 {
+        self.console.strips[bus].fader_db = db
+    } else if bus < 20 {
+        self.console.groups[bus - 16].fader_db = db
+    } else {
+        if bus > 20 {
+            self.levels[bus - 21] = db
+            self.console.ret_gain[bus - 21] = self.ret[bus - 21] * mix.db_to_fader(db)
+        } else {
+            self.console.master_fader_db = db
+        }
+    }
+}
+
+fn Player.add(self: *Player, x: doc.Point, frame: i64) -> bool {
+    if x.bus < 0 || x.bus > 24 || x.param < 0 || x.param > 2 {
+        return false
+    }
+    var initial = 0.0
+    if x.slot < 0 {
+        if x.bus < 16 {
+            let b = &self.console.strips[x.bus]
+            initial = if x.param == 0 { b.fader_db } else if x.param == 1 { b.pan } else { b.width - 1.0 }
+        } else {
+            initial = if x.bus < 20 { self.console.groups[x.bus - 16].fader_db } else if x.bus > 20 { self.levels[x.bus - 21] } else { self.console.master_fader_db }
+        }
+        if x.param == 0 && (x.value < -96.0 || x.value > 24.0) || x.param != 0 && (x.bus >= 16 || x.value < -1.0 || x.value > 1.0) {
+            return false
+        }
+    } else {
+        let chain = self.chains[x.bus]
+        if chain == null || x.slot >= chain.recipe.n {
+            return false
+        }
+        var spec = chain.recipe.slots[x.slot]
+        initial = if x.param == 0 { spec.a } else if x.param == 1 { spec.b } else { spec.wet }
+        if x.param == 0 {
+            spec.a = x.value
+        } else if x.param == 1 {
+            spec.b = x.value
+        } else {
+            spec.wet = x.value
+        }
+        if !fx.valid(spec) {
+            return false
+        }
+    }
+    loop i in 0..self.rides.len {
+        let a = &self.rides.ptr[i]
+        if a.bus == x.bus && a.slot == x.slot && a.param == x.param {
+            if a.curve.count >= a.curve.capacity {
+                let c = &a.curve
+                if c.capacity >= 65536 {
+                    return false
+                }
+                let data = mem.alloc_array[mix.AutoPoint](self.alloc, 2 * c.capacity)
+                let old = c.storage
+                if old != null {
+                    loop j in 0..c.count {
+                        data[j] = old[j]
+                    }
+                    mem.free_array[mix.AutoPoint](self.alloc, old, c.capacity)
+                } else {
+                    loop j in 0..c.count {
+                        data[j] = c.points[j]
+                    }
+                }
+                c.capacity *= 2
+                c.storage = data
+            }
+            return a.curve.try_add(frame, x.value, if x.shape == 0 { mix.CurveKind.Step } else if x.shape == 1 { mix.CurveKind.Linear } else { mix.CurveKind.Smooth })
+        }
+    }
+    var r = Ride { initial: initial, bus: x.bus, slot: x.slot, param: x.param }
+    if !r.curve.try_add(frame, x.value, if x.shape == 0 { mix.CurveKind.Step } else if x.shape == 1 { mix.CurveKind.Linear } else { mix.CurveKind.Smooth }) {
+        return false
+    }
+    self.rides.push(r)
+    return true
+}
+
+up fn prepare_mode(a: mem.Allocator, p: *doc.Document, bank: perf.Bank, sr: i64, issue: *v.Problem, offline: bool) -> ?*Player {
+    issue.* = v.Problem {  }
+    if sr < 8000 || sr > 384000 {
+        let _ = issue.fail(0, "Invalid sample rate")
+        return null
+    }
+    let placed = p.arrange()
+    if placed == null {
+        let _ = issue.fail(0, "Invalid arrangement")
+        return null
+    }
+    var song: score.Score = placed
+    defer song.free()
+    let plan = timeline.prepare(a, &song, sr, -1, bank) catch {
+        let _ = issue.fail(0, "Invalid score, instrument binding or automation")
+        return null
+    }
+    var end = if p.end_tick > 0 { p.end_tick } else { song.loop_ticks() }
+    if p.end_tick == 0 {
+        loop i in 0..p.audio.len {
+            let q = &p.audio.ptr[i]
+            if q.start + q.length > end {
+                end = q.start + q.length
+            }
+        }
+    }
+    let len = song.tick_to_frame(end, sr)
+    let t = mem.alloc_array[Player](a, 1)
+    t[0] = Player { tape: media.Tape.init(a, sr), alloc: a, bank: bank, plan: plan, console: mix.Mixer.init(a, sr), rides: vec.Vec.new[Ride](a), sections: vec.Vec.new[i64](a), length: len, tail: (p.tail * sr as f64) as i64 }
+    var done = false
+    defer {
+        if !done {
+            t.free()
+        }
+    }
+    if len <= 0 || p.tail < 0.0 || p.tail > 60.0 {
+        let _ = issue.fail(0, "Invalid playback duration")
+        return null
+    }
+    if !t.tape.load(p, &song, offline, issue) {
+        return null
+    }
+    let mx = &t.console
+    mx.ret_gain = p.returns
+    t.ret = p.returns
+    mx.ret_delay.time_l_s = p.delay
+    mx.ret_delay.time_r_s = p.delay * 1.5
+    mx.ret_delay.feedback = p.feedback
+    mx.ret_hall.decay = p.decay
+    mx.master_limiter_on = p.limiter
+    loop i in 0..25 {
+        let b = &p.buses[i]
+        let chain = fx.prepare(a, b.inserts, sr)
+        if b.inserts.n > 0 && chain == null {
+            let _ = issue.fail(i + 1, "Invalid insert")
+            return null
+        }
+        t.chains[i] = chain
+        if i < 16 {
+            if b.key >= song.tracks.len {
+                let _ = issue.fail(i + 1, "Missing sidechain strip")
+                return null
+            }
+            let c = &mx.strips[i]
+            c.active = i < song.tracks.len
+            c.fader_db = b.fader
+            c.pan = b.pan
+            c.width = b.width
+            c.mute = b.mute
+            c.solo = b.solo
+            c.send_lvl = b.send
+            loop j in 0..4 {
+                c.send_pre[j] = (b.pre & 1 << j) != 0
+            }
+            c.group_idx = b.parent
+            c.sidechain_strip = b.key
+            c.silent_key_only = b.key_only
+            c.comp_enabled = b.compress
+            c.comp_threshold_db = b.threshold
+            c.comp_ratio = b.ratio
+            c.comp_attack_s = b.attack
+            c.comp_release_s = b.release
+            c.effects = chain
+        } else if i < 20 {
+            let g = &mx.groups[i - 16]
+            g.parent_group = b.parent
+            g.fader_db = b.fader
+            g.mute = b.mute
+            g.solo = b.solo
+            g.comp_enabled = b.compress
+            g.comp_threshold_db = b.threshold
+            g.comp_ratio = b.ratio
+            g.effects = chain
+        } else if i > 20 {
+            mx.ret_fx[i - 21] = chain
+            if b.mute {
+                t.ret[i - 21] = 0.0
+            }
+            t.fader(i, b.fader)
+        } else {
+            mx.master_fader_db = b.fader
+            mx.effects = chain
+        }
+    }
+    mx.compile_routing() catch {
+        let _ = issue.fail(0, "Invalid or cyclic bus routing")
+        return null
+    }
+    loop i in 0..p.points.len {
+        let x = p.points.ptr[i]
+        if !t.add(x, song.tick_to_frame(x.tick, sr)) {
+            let _ = issue.fail(i + 1, "Invalid, unordered or full insert lane")
+            return null
+        }
+    }
+    loop i in 0..song.markers.len {
+        let f = song.tick_to_frame(song.markers.ptr[i].tick, sr)
+        if f < 0 || f >= len || i > 0 && f <= t.sections.ptr[i - 1] {
+            let _ = issue.fail(i + 1, "Invalid section boundary")
+            return null
+        }
+        t.sections.push(f)
+    }
+    done = true
+    return t
+}
+
+up fn prepare(a: mem.Allocator, p: *doc.Document, bank: perf.Bank, sr: i64, issue: *v.Problem) -> ?*Player {
+    return prepare_mode(a, p, bank, sr, issue, false)
+}
+
+up fn Player.touch(self: *Player, bus: i64, down: bool, db: f64) {
+    if bus < 0 || bus >= 25 {
+        return
+    }
+    if down {
+        self.touched = self.touched | 1 << bus
+        self.fader(bus, db)
+    } else {
+        self.touched = self.touched & ~(1 << bus)
+    }
+}
+
+fn Player.ride(self: *Player, reset: bool, frame: i64) {
+    loop i in 0..self.rides.len {
+        let a = &self.rides.ptr[i]
+        let value = if reset { a.initial } else { a.curve.eval(frame) }
+        if a.slot < 0 {
+            if a.param == 0 {
+                if reset || (self.touched & 1 << a.bus) == 0 {
+                    self.fader(a.bus, value)
+                }
+            } else if a.param == 1 {
+                self.console.strips[a.bus].pan = value
+            } else {
+                self.console.strips[a.bus].width = 1.0 + value
+            }
+        } else {
+            let f = self.chains[a.bus]
+            if f != null {
+                let spec = &f.recipe.slots[a.slot]
+                if a.param == 0 {
+                    spec.a = value
+                } else if a.param == 1 {
+                    spec.b = value
+                } else {
+                    spec.wet = value
+                }
+            }
+        }
+    }
+}
+
+up fn Player.restart(self: *Player, hard: bool) {
+    self.plan.rewind(hard)
+    if hard {
+        self.previous = d.Stereo {  }
+        self.fade_left = 0
+        self.passes = 0
+        self.touched = 0
+        self.primed = false
+        self.ride(true, self.position)
+        self.console.clear_state()
+        self.faults = 0
+    }
+    self.position = 0
+    self.pending = -1
+    self.playing = true
+}
+
+/// Queue a jump at the next phrase marker. Existing releases and sends ring out.
+up fn Player.section(self: *Player, index: i64) -> bool {
+    if index < 0 || index >= self.sections.len {
+        return false
+    }
+    self.pending = index
+    self.boundary = self.length
+    loop i in 0..self.sections.len {
+        if self.sections.ptr[i] > self.position {
+            self.boundary = self.sections.ptr[i]
+            break
+        }
+    }
+    return true
+}
+
+up fn Player.locate(self: *Player, target: i64, policy: i64) -> bool {
+    if target < 0 || target >= self.length || policy < 0 || policy > 2 {
+        return false
+    }
+    self.origin = self.previous
+    self.fade_left = self.fade_frames
+    self.plan.locate(self.bank, target, policy)
+    if policy == 1 {
+        self.console.clear_state()
+    }
+    self.position = target
+    self.pending = -1
+    self.ride(false, self.position)
+    return true
+}
+
+// The source stage owns the plan, tape and transport cursor. The mixer
+// receives the frame that produced each sample, including tempo changes.
+fn Player.sources(self: *Player, bus: *d.Stereo) {
+    let cursor = self.plan.frame
+    let _ = self.plan.tick(self.bank, bus, self.playing && self.position < self.length)
+    if self.playing && self.tape.events.len > 0 && self.position < self.length {
+        self.tape.mix(bus, self.position)
+    }
+    if self.frozen_mask != 0 && self.playing && self.position >= 0 && self.position < self.length + self.tail + self.console.latency_frames {
+        loop i in 0..16 {
+            let data = self.frozen[i]
+            if data != null {
+                // The cache already includes the scheduled instrument and
+                // tape. Add it to any live keyboard input before the strip.
+                bus[i].l += data[2 * self.position] as f64
+                bus[i].r += data[2 * self.position + 1] as f64
+            }
+        }
+    }
+    if !self.playing {
+        self.plan.monitor_frames += self.plan.frame - cursor
+        self.plan.frame = cursor
+    }
+}
+
+fn Player.mix_frame(self: *Player, bus: *d.Stereo, frame: i64, cursor: i64, bpm: f64, sampled: bool) -> d.Stereo {
+    if self.playing && frame % 16 == 0 {
+        self.ride(false, frame)
+    }
+    var out = d.Stereo {  }
+    let mark = if sampled { time.now_ns() } else { 0 }
+    if cursor % 16 == 0 {
+        loop i in 0..25 {
+            let chain = self.chains[i]
+            if chain != null {
+                chain.bpm = bpm
+            }
+        }
+    }
+    self.console.process_sample(bus, &out, null)
+    if sampled {
+        self.routing_ns += time.now_ns() - mark
+    }
+    if self.stem >= 0 && self.stem < 16 {
+        out = self.console.strip_tap[self.stem]
+    } else if self.stem >= 16 && self.stem < 20 {
+        out = self.console.group_tap[self.stem - 16]
+    } else if self.stem >= 21 && self.stem <= 24 {
+        let k = self.stem - 21
+        out = self.console.return_print[k]
+    }
+    if !d.is_finite(out.l) || !d.is_finite(out.r) {
+        self.faults += 1
+        return d.Stereo {  }
+    }
+    if self.fade_left > 0 && self.fade_frames > 0 {
+        let blend = self.fade_left as f64 / self.fade_frames as f64
+        out.l += (self.origin.l - out.l) * blend
+        out.r += (self.origin.r - out.r) * blend
+        self.fade_left -= 1
+    }
+    self.previous = out
+    return out
+}
+
+fn Player.step(self: *Player) -> d.Stereo {
+    if self.playing && self.pending >= 0 && self.position >= self.boundary {
+        let target = self.sections.ptr[self.pending]
+        let _ = self.locate(target, self.jump_policy)
+    }
+    if self.playing && self.looping && self.loop_end > self.loop_start && self.position >= self.loop_end {
+        self.passes += 1
+        let _ = self.locate(self.loop_start, self.jump_policy)
+    }
+    if self.playing && self.position >= self.length {
+        if self.looping {
+            self.passes += 1
+            self.restart(false)
+        } else if self.position == self.length {
+            self.plan.panic_keys()
+        }
+    }
+    var bus = [d.Stereo {  }; 16]
+    if self.position % 32 == 0 && self.playing {
+        self.plan.demand = self.console.demand()
+    }
+    let cursor = self.plan.frame
+    self.sources(&bus[0])
+    let sampled = self.plan.profile && (cursor + self.plan.monitor_frames) % 64 == 0
+    let out = self.mix_frame(&bus[0], self.position, cursor, self.plan.tempos.ptr[self.plan.tempo].bpm, sampled)
+    if self.playing { self.position += 1 }
+    return out
+}
+
+/// Offline or parked renderer. Replay reconstructs DSP, tied notes and controllers exactly.
+up fn Player.seek(self: *Player, frame: i64) -> bool {
+    if frame < 0 || frame >= self.length {
+        return false
+    }
+    self.restart(true)
+    loop i in 0..frame + self.console.latency_frames {
+        let _ = self.step()
+    }
+    self.primed = true
+    return true
+}
+
+up fn Player.tick(self: *Player) -> d.Stereo {
+    if !self.primed && self.playing {
+        self.primed = true
+        loop i in 0..self.console.latency_frames {
+            let _ = self.step()
+        }
+    }
+    return self.step()
+}
+
+up fn Player.channels(self: *Player) -> i64 {
+    return 2
+}
+
+up fn Player.sample_rate(self: *Player) -> i64 {
+    return self.console.sr
+}
+
+up fn Player.total_frames(self: *Player) -> i64 {
+    return if self.looping { -1 } else { self.length + self.tail }
+}
+
+up fn Player.reset_to(self: *Player, frame: i64) -> void ! audio.AudioErr {
+    if frame != 0 {
+        return err(audio.AudioErr.InvalidArgs)
+    }
+    self.restart(true)
+    return ok()
+}
+
+up fn Player.render_frames(self: *Player, out: ?*f32, n: i64, start: i64) {
+    loop i in 0..n {
+        let y = self.tick()
+        if out != null {
+            out[2 * i] = y.l as f32
+            out[2 * i + 1] = y.r as f32
+        }
+    }
+}
+
+type Packet = {
+    bus: [16]d.Stereo = [d.Stereo { }; 16],
+    tap: d.Stereo = d.Stereo { },
+    output: d.Stereo = d.Stereo { },
+    cursor: i64 = 0,
+    tempo: f64 = 0.0,
+}
+
+/// Optional worker for buffered producers. Never invoke on the device
+/// callback. Keep this object at a stable address from begin through free.
+/// Commands and structural edits can run only between completed blocks.
+up type Pipeline = {
+    worker: sync.Thread = sync.Thread { handle: null },
+    queue: sync.Semaphore = sync.Semaphore { },
+    done: sync.Event = sync.Event { auto_reset: true },
+    player: ?*Player = null,
+    first: i64 = 0,
+    frames: [256]Packet = [Packet { }; 256],
+}
+
+fn mix_worker(arg: *u8) -> u32 {
+    let work = arg as *Pipeline
+    var offset = 0
+    loop {
+        work.queue.acquire()
+        let p = work.player
+        if p == null { break }
+        loop j in offset..offset + 64 {
+            let frame = &work.frames[j]
+            let sampled = p.plan.profile && (frame.cursor + p.plan.monitor_frames) % 64 == 0
+            frame.output = p.mix_frame(&frame.bus[0], work.first + j, frame.cursor, frame.tempo, sampled)
+        }
+        offset += 64
+        if offset == 256 {
+            offset = 0
+            work.done.set()
+        }
+    }
+    return 0
+}
+
+up fn Pipeline.begin(self: *Pipeline) -> bool {
+    if self.worker.handle == null {
+        self.worker = sync.spawn(mix_worker, self as *u8)
+    }
+    return self.worker.handle != null
+}
+
+up fn Pipeline.free(self: *Pipeline) {
+    if self.worker.handle != null {
+        self.player = null
+        self.queue.release(1)
+        self.worker.join()
+        self.worker.handle = null
+    }
+}
+
+/// A jump, loop edge or priming pass can reset both stages. Return false
+/// before touching either stage so the caller can use ordinary tick().
+up fn Pipeline.render(self: *Pipeline, p: *Player) -> bool {
+    if self.worker.handle == null || !p.playing || !p.primed || !p.plan.primed { return false }
+    let end = p.position + 256
+    if end > p.length || p.pending >= 0 && end > p.boundary || p.looping && p.loop_end > p.loop_start && end > p.loop_end { return false }
+    self.player = p
+    self.first = p.position
+    // Controls which affect demand are fixed between producer commands.
+    // Respect the same 32-frame update boundary as the scalar player.
+    let demand = p.console.demand()
+    loop group in 0..4 {
+        loop k in 0..64 {
+            let frame = &self.frames[group * 64 + k]
+            frame.bus = [d.Stereo { }; 16]
+            frame.cursor = p.plan.frame
+            if p.position % 32 == 0 { p.plan.demand = demand }
+            p.sources(&frame.bus[0])
+            frame.tempo = p.plan.tempos.ptr[p.plan.tempo].bpm
+            frame.tap = p.plan.tap
+            p.position += 1
+        }
+        self.queue.release(1)
+    }
+    self.done.wait()
+    self.player = null
+    return true
+}

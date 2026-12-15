@@ -1,0 +1,497 @@
+//! A portable score plus a non-destructive arrangement and production graph.
+//! The document owns all parsed strings. Prepared players borrow only the bank.
+use std.mem
+use kit.synth.assets
+use std.math as m
+use std.fs
+use std.str as s
+use std.fmt
+use std.vec
+use kit.synth.values as v
+use kit.synth.core as d
+use kit.dsp.chain as fx
+use arrangement as ar
+use score
+
+up let MASTER: i64 = 20
+
+up let GROUP: i64 = 16
+
+up type Bus = {
+    fader: f64 = 0.0,
+    pan: f64 = 0.0,
+    width: f64 = 1.0,
+    parent: i64 = -1,
+    key: i64 = -1,
+    mute: bool = false,
+    solo: bool = false,
+    compress: bool = false,
+    threshold: f64 = -18.0,
+    ratio: f64 = 4.0,
+    attack: f64 = 0.004,
+    release: f64 = 0.13,
+    send: [4]f64 = [0.0; 4],
+    pre: i64 = 0,
+    key_only: bool = false,
+    inserts: fx.Recipe = fx.Recipe {  },
+}
+
+up type Clip = {
+    track: i64,
+    start: i64,
+    length: i64,
+    to: ar.Placement,
+}
+
+up type Point = {
+    shape: i64 = 2,
+    bus: i64,
+    slot: i64,
+    param: i64,
+    tick: i64,
+    value: f64,
+}
+
+up type Audio = {
+    anchors: i64 = 0,
+    source: [16]i64 = [0; 16],
+    tick: [16]i64 = [0; 16],
+    file: str,
+    track: i64,
+    start: i64,
+    length: i64,
+    offset: i64 = 0,
+    frames: i64 = 0,
+    gain: f64 = 1.0,
+    fade_in: i64 = 0,
+    fade_out: i64 = 0,
+    repeat: bool = false,
+    stretch: i64 = 0,
+}
+
+up fn directory(path: str) -> str {
+    var n = path.len
+    loop n > 0 {
+        n -= 1
+        if path[n] == 47 || path[n] == 92 {
+            return path[0..n]
+        }
+    }
+    return "."
+}
+
+up type Document = {
+    audio: vec.Vec[Audio],
+    root: str = "",
+    alloc: mem.Allocator,
+    raw: str = "",
+    piece: score.Score,
+    clips: vec.Vec[Clip],
+    points: vec.Vec[Point],
+    buses: [25]Bus = [Bus {  }; 25],
+    end_tick: i64 = 0,
+    tail: f64 = 2.0,
+    limiter: bool = true,
+    returns: [4]f64 = [1.0, 1.0, 1.0, 0.35],
+    delay: f64 = 0.3,
+    feedback: f64 = 0.38,
+    decay: f64 = 0.84,
+}
+
+up fn create(a: mem.Allocator, piece: score.Score) -> *Document {
+    let p = mem.alloc_array[Document](a, 1)
+    p[0] = Document { audio: vec.Vec.new[Audio](a), alloc: a, piece: piece, clips: vec.Vec.new[Clip](a), points: vec.Vec.new[Point](a) }
+    return p
+}
+
+up fn Document.free(self: *Document) {
+    let a = self.alloc
+    self.audio.free()
+    if self.root.len > 0 {
+        a.free(self.root.ptr, self.root.len as u64, 8)
+    }
+    self.piece.free()
+    self.clips.free()
+    self.points.free()
+    if self.raw.len > 0 {
+        a.free(self.raw.ptr, (self.raw.len + 1) as u64, 8)
+    }
+    mem.free_array[Document](a, self, 1)
+}
+
+up fn Document.locate(self: *Document, folder: str) {
+    let name = fmt.format(self.alloc, "{}", if folder.len > 0 { folder } else { "." })
+    if self.root.len > 0 {
+        self.alloc.free(self.root.ptr, self.root.len as u64, 8)
+    }
+    self.root = name
+}
+
+up fn Document.media(self: *Document, a: mem.Allocator, file: str) -> str {
+    return fmt.format(a, "{}/{}", if self.root.len > 0 { self.root } else { "." }, file)
+}
+
+fn between(x: f64, lo: f64, hi: f64) -> bool {
+    return x >= lo && x <= hi
+}
+
+fn integer(x: f64, lo: i64, hi: i64) -> bool {
+    return between(x, lo as f64, hi as f64) && x == m.floor(x)
+}
+
+fn bit(x: bool) -> i64 {
+    return if x { 1 } else { 0 }
+}
+
+fn parse_line(p: *Document, line: str) -> bool {
+    var t = [""; 24]
+    let n = v.split(line, 44, &t[0], 24)
+    if n < 2 {
+        return false
+    }
+    var x = [0.0; 24]
+    let audio = s.eq(t[0], "AUDIO")
+    loop i in 1..n {
+        if audio && i == 11 {
+            continue
+        }
+        let val = v.number(t[i])
+        if val == null {
+            return false
+        }
+        x[i] = val
+        if i == 1 && s.eq(t[0], "FX") {
+            return integer(x[1], 0, 24) && p.buses[x[1] as i64].inserts.parse(&t[2], n - 2)
+        }
+    }
+    if s.eq(t[0], "ANCHOR") && n == 4 && integer(x[1], 0, p.audio.len - 1) && integer(x[2], 1, 2147483647) && integer(x[3], 1, 2147483647) {
+        let clip = &p.audio.ptr[x[1] as i64]
+        let j = clip.anchors
+        if j >= 16 || x[3] >= clip.length as f64 || j > 0 && (x[2] <= clip.source[j - 1] as f64 || x[3] <= clip.tick[j - 1] as f64) {
+            return false
+        }
+        clip.source[j] = x[2] as i64
+        clip.tick[j] = x[3] as i64
+        clip.anchors += 1
+        return true
+    }
+    if audio && n == 12 {
+        if !v.token(t[11]) || !integer(x[1], 0, 15) || !integer(x[2], 0, 2147483647) || !integer(x[3], 1, 2147483647) || !integer(x[4], 0, 2147483647) || !integer(x[5], 0, 2147483647) || !between(x[6], 0.0, 16.0) || !integer(x[7], 0, 2147483647) || !integer(x[8], 0, 2147483647) || !integer(x[9], 0, 1) || !integer(x[10], 0, 2) || p.audio.len >= 1024 {
+            return false
+        }
+        p.audio.push(Audio { track: x[1] as i64, start: x[2] as i64, length: x[3] as i64, offset: x[4] as i64, frames: x[5] as i64, gain: x[6], fade_in: x[7] as i64, fade_out: x[8] as i64, repeat: x[9] > 0.0, stretch: x[10] as i64, file: t[11] })
+        return true
+    }
+    if s.eq(t[0], "OUTPUT") && n == 11 {
+        if !integer(x[1], 0, 2147483647) || !between(x[2], 0.0, 60.0) || !integer(x[3], 0, 1) || !between(x[4], 0.001, 1.2) || !between(x[5], 0.0, 0.95) || !between(x[6], 0.1, 0.94) {
+            return false
+        }
+        p.end_tick = x[1] as i64
+        p.tail = x[2]
+        p.limiter = x[3] > 0.0
+        p.delay = x[4]
+        p.feedback = x[5]
+        p.decay = x[6]
+        loop i in 0..4 {
+            if !between(x[7 + i], 0.0, 4.0) {
+                return false
+            }
+            p.returns[i] = x[7 + i]
+        }
+        return true
+    }
+    if s.eq(t[0], "BUS") && n == 20 && integer(x[1], 0, 24) {
+        if !between(x[2], -96.0, 24.0) || !between(x[3], -1.0, 1.0) || !between(x[4], 0.0, 2.0) || !integer(x[5], -1, 3) || !integer(x[6], -1, 15) {
+            return false
+        }
+        if !integer(x[7], 0, 1) || !integer(x[8], 0, 1) || !integer(x[9], 0, 1) || !between(x[10], -96.0, 0.0) || !between(x[11], 1.0, 100.0) || !between(x[12], 0.0005, 0.5) || !between(x[13], 0.001, 5.0) || !integer(x[18], 0, 15) || !integer(x[19], 0, 1) {
+            return false
+        }
+        let b = &p.buses[x[1] as i64]
+        b.fader = x[2]
+        b.pan = x[3]
+        b.width = x[4]
+        b.parent = x[5] as i64
+        b.key = x[6] as i64
+        b.mute = x[7] > 0.0
+        b.solo = x[8] > 0.0
+        b.compress = x[9] > 0.0
+        b.threshold = x[10]
+        b.ratio = x[11]
+        b.attack = x[12]
+        b.release = x[13]
+        b.pre = x[18] as i64
+        b.key_only = x[19] > 0.0
+        loop i in 0..4 {
+            if !between(x[i + 14], 0.0, 4.0) {
+                return false
+            }
+            b.send[i] = x[i + 14]
+        }
+        return true
+    }
+    if s.eq(t[0], "CLIP") && (n == 11 || (n == 12 || n == 14 && integer(x[12], -127, 127) && between(x[13], -1.0, 1.0)) && integer(x[11], 0, 1)) {
+        if !integer(x[1], 0, 15) || !integer(x[2], 0, 2147483647) || !integer(x[3], 1, 2147483647) || !integer(x[4], 0, 15) || !integer(x[5], 0, 2147483647) || !integer(x[6], -127, 127) || !integer(x[7], 1, 1024) || !between(x[8], 0.0, 4.0) || !integer(x[9], 1, 64) || !integer(x[10], 1, 64) {
+            return false
+        }
+        p.clips.push(Clip { track: x[1] as i64, start: x[2] as i64, length: x[3] as i64, to: ar.Placement { ending: x[12] as i64, offset: x[13], automation: n == 11 || x[11] > 0.0, track: x[4] as i64, start: x[5] as i64, transpose: x[6] as i64, repeats: x[7] as i64, velocity: x[8], numerator: x[9] as i64, denominator: x[10] as i64 } })
+        return true
+    }
+    if s.eq(t[0], "RIDE") && (n == 6 || n == 7 && integer(x[6], 0, 2)) && integer(x[1], 0, 24) && integer(x[2], -1, 11) && integer(x[3], 0, 2) && integer(x[4], 0, 2147483647) {
+        p.points.push(Point { shape: if n == 6 { 2 } else { x[6] as i64 }, bus: x[1] as i64, slot: x[2] as i64, param: x[3] as i64, tick: x[4] as i64, value: x[5] })
+        return true
+    }
+    return false
+}
+
+/// Parse an owned, NUL-terminated buffer. On error ownership is also consumed.
+fn parse(a: mem.Allocator, text: str, problem: *v.Problem) -> ?*Document {
+    problem.* = v.Problem {  }
+    if text.len == 0 {
+        a.free(text.ptr, 1, 8)
+        let _ = problem.fail(1, "Empty project")
+        return null
+    }
+    let p = create(a, score.Score.init(a, "", 120.0, 4, 4))
+    p.raw = text
+    var done = false
+    defer {
+        if !done {
+            p.free()
+        }
+    }
+    var pos = 0
+    var line = 0
+    loop pos < text.len {
+        line += 1
+        let start = pos
+        loop pos < text.len && text[pos] != 10 {
+            pos += 1
+        }
+        let row = s.trim(text[start..pos])
+        pos += 1
+        if line == 1 {
+            if !s.eq(row, "SAUDIO 1") {
+                let _ = problem.fail(line, "Expected SAUDIO 1")
+                return null
+            }
+            continue
+        }
+        if s.eq(row, "SCORE") && pos < text.len {
+            let song = score.checked(a, text[pos..text.len], problem)
+            if song == null {
+                problem.line += line
+                return null
+            }
+            p.piece.free()
+            p.piece = song
+            done = true
+            return p
+        }
+        if row.len > 0 && !parse_line(p, row) {
+            let _ = problem.fail(line, "Unknown project directive or value outside range")
+            return null
+        }
+    }
+    let _ = problem.fail(line, "Missing score")
+    return null
+}
+
+up fn open(a: mem.Allocator, path: str, problem: *v.Problem) -> ?*Document {
+    problem.* = v.Problem {  }
+    let text = fs.read_file(path, a) catch {
+        let _ = problem.fail(0, "Cannot read project")
+        return null
+    }
+    let doc = parse(a, text, problem)
+    if doc != null {
+        doc.locate(directory(path))
+    }
+    return doc
+}
+
+up fn decode(a: mem.Allocator, text: str, problem: *v.Problem) -> ?*Document {
+    let p = mem.alloc_bytes(a, text.len + 1)
+    mem.copy_bytes(p, text.ptr, text.len)
+    p[text.len] = 0
+    return parse(a, p[0..text.len] as str, problem)
+}
+
+fn append(out: *vec.Vec[u8], text: str) {
+    loop i in 0..text.len {
+        out.push(text[i])
+    }
+}
+
+up fn Document.snapshot(self: *Document, a: mem.Allocator) -> str {
+    var temp = mem.Arena.new(self.alloc)
+    defer temp.destroy()
+    var out = vec.Vec.new[u8](&temp)
+    let r = self.returns
+    append(&out, fmt.format(&temp, "SAUDIO 1\nOUTPUT,{},{},{},{},{},{},{},{},{},{}\n", self.end_tick, self.tail, bit(self.limiter), self.delay, self.feedback, self.decay, r[0], r[1], r[2], r[3]))
+    loop i in 0..25 {
+        let b = &self.buses[i]
+        append(&out, fmt.format(&temp, "BUS,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", i, b.fader, b.pan, b.width, b.parent, b.key, bit(b.mute), bit(b.solo), bit(b.compress), b.threshold, b.ratio, b.attack, b.release, b.send[0], b.send[1], b.send[2], b.send[3], b.pre, bit(b.key_only)))
+        loop j in 0..b.inserts.n {
+            let x = b.inserts.slots[j]
+            append(&out, fmt.format(&temp, "FX,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", i, fx.name(x.kind), x.a, x.b, x.wet, bit(x.bypass), bit(x.link), x.revision, x.q, x.quality, x.id, x.placement, x.slope, x.attack, x.release, x.knee, x.range_db, x.makeup, if x.rms { 1 } else { 0 }, x.key_hz, x.lookahead))
+        }
+    }
+    loop i in 0..self.audio.len {
+        let q = self.audio.ptr[i]
+        append(&out, fmt.format(&temp, "AUDIO,{},{},{},{},{},{},{},{},{},{},{}\n", q.track, q.start, q.length, q.offset, q.frames, q.gain, q.fade_in, q.fade_out, bit(q.repeat), q.stretch, q.file))
+        loop k in 0..q.anchors {
+            append(&out, fmt.format(&temp, "ANCHOR,{},{},{}\n", i, q.source[k], q.tick[k]))
+        }
+    }
+    loop i in 0..self.clips.len {
+        let c = self.clips.ptr[i]
+        let t = c.to
+        append(&out, fmt.format(&temp, "CLIP,{},{},{},{},{},{},{},{},{},{},{},{},{}\n", c.track, c.start, c.length, t.track, t.start, t.transpose, t.repeats, t.velocity, t.numerator, t.denominator, bit(t.automation), t.ending, t.offset))
+    }
+    loop i in 0..self.points.len {
+        let x = self.points.ptr[i]
+        append(&out, fmt.format(&temp, "RIDE,{},{},{},{},{},{}\n", x.bus, x.slot, x.param, x.tick, x.value, x.shape))
+    }
+    append(&out, "SCORE\n")
+    append(&out, self.piece.to_text(&temp))
+    let buf = mem.alloc_bytes(a, out.len)
+    mem.copy_bytes(buf, out.ptr, out.len)
+    return buf[0..out.len] as str
+}
+
+up fn Document.save(self: *Document, path: str) -> bool {
+    var temp = mem.Arena.new(self.alloc)
+    defer temp.destroy()
+    loop i in 0..self.audio.len {
+        let file = self.audio.ptr[i].file
+        if !v.token(file) {
+            return false
+        }
+        let from = self.media(&temp, file)
+        let to = fmt.format(&temp, "{}/{}", directory(path), file)
+        if !fs.exists(from) {
+            return false
+        }
+        if !s.eq(from, to) {
+            if fs.exists(to) {
+                let hash = assets.digest(&temp, from)
+                if hash.len == 0 || !s.eq(hash, assets.digest(&temp, to)) {
+                    return false
+                }
+            } else {
+                fs.copy_file(from, to) catch {
+                    return false
+                }
+            }
+        }
+    }
+    let out = self.snapshot(&temp)
+    var issue = v.Problem {  }
+    let verified = decode(&temp, out, &issue)
+    if verified == null {
+        return false
+    }
+    verified.free()
+    let pending = fmt.format(&temp, "{}.writing", path)
+    let n = fs.write_file(pending, out.ptr[0..out.len] as str) catch {
+        return false
+    }
+    if n != out.len {
+        return false
+    }
+    fs.rename_file(pending, path) catch {
+        return false
+    }
+    return true
+}
+
+/// Expand every placement against the original score. Clips never feed back
+/// into their sources. The returned score borrows the document's labels.
+up fn Document.arrange(self: *Document) -> ?score.Score {
+    let src = &self.piece
+    if src.tracks.len < 1 || src.tracks.len > 16 || src.ppq < 1 || src.ppq > 32767 {
+        return null
+    }
+    var song = score.Score.init(self.alloc, src.title, 120.0, 4, 4)
+    song.tempos.len = 0
+    song.meters.len = 0
+    song.ppq = src.ppq
+    loop i in 0..src.tempos.len {
+        song.tempos.push(src.tempos.ptr[i])
+    }
+    loop i in 0..src.meters.len {
+        song.meters.push(src.meters.ptr[i])
+    }
+    loop i in 0..src.tracks.len {
+        song.tracks.push(src.tracks.ptr[i])
+    }
+    loop i in 0..src.notes.len {
+        song.notes.push(src.notes.ptr[i])
+    }
+    loop i in 0..src.markers.len {
+        song.markers.push(src.markers.ptr[i])
+    }
+    loop i in 0..src.controls.len {
+        song.controls.push(src.controls.ptr[i])
+    }
+    loop i in 0..src.touches.len {
+        song.touches.push(src.touches.ptr[i])
+    }
+    loop i in 0..src.pedals.len {
+        song.pedals.push(src.pedals.ptr[i])
+    }
+    var work = 0
+    loop i in 0..self.clips.len {
+        let c = self.clips.ptr[i]
+        var clip = ar.Clip { source: src, track: c.track, start: c.start, length: c.length }
+        work += c.to.repeats * (1 + src.notes.len + src.controls.len + src.touches.len + src.pedals.len)
+        if work > 8000000 || c.to.repeats > 1024 || c.length > 2147483647 || c.to.numerator > 64 || !clip.place(&song, c.to) {
+            song.free()
+            return null
+        }
+    }
+    return song
+}
+
+up fn Document.detach(self: *Document, index: i64) -> bool {
+    if index < 0 || index >= self.clips.len {
+        return false
+    }
+    let c = self.clips.ptr[index]
+    var region = ar.Clip { source: &self.piece, track: c.track, start: c.start, length: c.length }
+    if !region.place(&self.piece, c.to) {
+        return false
+    }
+    self.clips.len -= 1
+    loop i in index..self.clips.len {
+        self.clips.ptr[i] = self.clips.ptr[i + 1]
+    }
+    self.piece.sort_notes()
+    return true
+}
+
+up fn Document.ride(self: *Document, x: Point) {
+    var i = self.points.len
+    loop j in 0..self.points.len {
+        let y = self.points.ptr[j]
+        if y.bus != x.bus || y.param != x.param || y.slot != x.slot {
+            continue
+        }
+        if y.tick == x.tick {
+            self.points.ptr[j] = x
+            return
+        }
+        if y.tick > x.tick {
+            i = j
+            break
+        }
+    }
+    self.points.push(x)
+    var k = self.points.len - 1
+    loop k > i {
+        self.points.ptr[k] = self.points.ptr[k - 1]
+        k -= 1
+    }
+    self.points.ptr[i] = x
+}

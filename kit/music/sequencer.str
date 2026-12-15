@@ -21,6 +21,8 @@ up type Step = {
     accent: bool = false,
     tie: bool = false,
     slide: bool = false,
+    bend_cents: f64 = 0.0,
+    macro_end: f64 = 0.0,
     gate: f64 = 0.75,            // fraction of step duration [0.1..1.0]
     probability: f64 = 1.0,      // [0..1] deterministic trig probability
     cutoff_lock: f64 = -1.0,     // >0 overrides filter cutoff on this step
@@ -30,6 +32,9 @@ up type Step = {
 up type SeqLane = {
     track_idx: i64 = 0,
     length: i64 = 16,            // polymetric length 1..64
+    // Repeating timing/gain pattern, separate from the note pattern.
+    groove_ticks: [16]i64 = [0;16],
+    groove_gain: [16]f64 = [1.0;16],
     step_ticks: i64 = 240,       // default 16th note (PPQ / 4)
     steps: [64]Step = [Step {}; 64],
 }
@@ -85,6 +90,8 @@ up fn SeqLane.emit_to_score(self: *SeqLane, sc: *score.Score, start_tick: i64, t
     let base_key = rkey.Key.derive(rkey.Key.derive_name(rkey.Key.from_seed(seed), "seq_lane"), self.track_idx as u64)
     let num_steps = total_ticks / self.step_ticks
     var s: i64 = 0
+    var connect:i64= -1
+    var previous:i64= -1
     loop s < num_steps {
         let idx = s % self.length
         let st = self.steps[idx]
@@ -94,29 +101,47 @@ up fn SeqLane.emit_to_score(self: *SeqLane, sc: *score.Score, start_tick: i64, t
             if pass {
                 // Extend duration across any consecutive tied steps
                 var dur = ((self.step_ticks as f64) * st.gate) as i64
-                if st.tie || st.slide {
+                if st.tie || st.slide || (s+1<num_steps && self.steps[(s+1)%self.length].tie) {
                     dur = self.step_ticks
                     var t_s = s + 1
                     loop t_s < num_steps && self.steps[t_s % self.length].tie {
                         dur += self.step_ticks
                         t_s += 1
                     }
-                    if st.slide { dur += self.step_ticks / 4 }
+                    // Link only after the target passes probability and its timing offset is known.
                 }
                 if dur < 10 { dur = 10 }
-                var v = st.velocity
+                let phase=s%16
+                let limit=self.step_ticks/2
+                var offset=self.groove_ticks[phase]
+                if offset>limit {offset=limit}
+                if offset < -limit {offset= -limit}
+                if start_tick+s*self.step_ticks+offset<0 {offset=0}
+                let onset=start_tick+s*self.step_ticks+offset
+                if previous>=0 && s==connect {
+                    let prior=&sc.notes.ptr[previous]
+                    prior.dur_tick=onset-prior.start_tick+self.step_ticks/4
+                    prior.slide=true
+                }
+                previous=sc.notes.len
+                connect= -1
+                var v = st.velocity*self.groove_gain[phase]
                 if st.accent { v *= 1.15 }
                 if v > 1.0 { v = 1.0 }
                 sc.add_note(score.NoteEvent {
                     track: self.track_idx,
-                    start_tick: start_tick + s * self.step_ticks,
+                    start_tick: onset,
                     dur_tick: dur,
                     pitch: st.pitch,
                     velocity: v,
                     pan: st.pan_lock,
                     cutoff_override: st.cutoff_lock,
-                    slide: st.slide,
+                    slide: false, accent: if st.accent { 1.0 } else { 0.0 },
+                    bend_cents: st.bend_cents, macro_end: st.macro_end,
                 })
+                // Consumed tie steps cannot retrigger the same note.
+                loop s+1<num_steps && self.steps[(s+1)%self.length].tie { s += 1 }
+                if st.slide {connect=s+1}
             }
         }
         s += 1
@@ -182,5 +207,17 @@ up fn emit_arp(sc: *score.Score, track: i64, chord: []i64, start_tick: i64, tota
             velocity: v,
             pan: pan,
         })
+    }
+}
+
+// Render a repeating phrase with a separately seeded final-bar variation.
+up fn emit_variation(base:*SeqLane, fill:*SeqLane, sc:*score.Score, start:i64, bar_ticks:i64, bars:i64, every:i64, seed:u64) {
+    if bars<=0 || bar_ticks<=0 {return}
+    loop i in 0..bars {
+        if every>0 && (i+1)%every==0 {
+            fill.emit_to_score(sc,start+i*bar_ticks,bar_ticks,seed+% (i as u64))
+        } else {
+            base.emit_to_score(sc,start+i*bar_ticks,bar_ticks,seed+% (i as u64))
+        }
     }
 }

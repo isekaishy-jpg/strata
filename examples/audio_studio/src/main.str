@@ -1,0 +1,940 @@
+//! Native Strata Audio Studio. Run from the Strata root.
+use std.mem
+use kit.synth.assets
+use std.env
+use std.str as s
+use std.fmt
+use std.fs
+use std.math as m
+use std.atomic as a
+use std.time
+use kit.media.png
+use kit.window.run
+use kit.ui.workbench as ui
+use kit.audio.source_base as sb
+use kit.audio.engine as eng
+use kit.audio.device as endpoint
+use kit.audio.job
+use kit.synth.source
+use kit.synth.catalog
+use kit.synth.sampler as sm
+use kit.synth.values as v
+use kit.music.bounce
+use kit.music.transport
+use kit.music.project
+use kit.music.performance as perf
+use kit.sfx.event as sound
+use kit.synth.core as d
+use kit.dsp.chain as fx
+use host
+use session
+use panel
+use actions
+
+type Window = {
+    id: run.WindowId = 0,
+    studio: *session.Studio,
+    painter: ui.Painter = ui.Painter.new(&mem.heap),
+    view: panel.View = panel.View {  },
+    smoke: bool = false,
+    frame_no: i64 = 0,
+    saved: i64 = 0,
+}
+
+fn shot(p: *ui.Painter, index: i64) -> bool {
+    let pixels = p.surface.pixels
+    let data = pixels.data
+    if data == null {
+        return false
+    }
+    let w = pixels.width as i64
+    let h = pixels.height as i64
+    var temp = mem.Arena.new(&mem.heap)
+    defer temp.destroy()
+    let rgba = mem.alloc_array[u8](&temp, 4 * w * h)
+    loop i in 0..h * w {
+        let x = data[i]
+        rgba[4 * i] = (x >> 16 & 255) as u8
+        rgba[4 * i + 1] = (x >> 8 & 255) as u8
+        rgba[4 * i + 2] = (x & 255) as u8
+        rgba[4 * i + 3] = 255
+    }
+    let bytes = png.encode_rgba(w, h, rgba[0..4 * w * h], &temp) catch {
+        return false
+    }
+    let path = fmt.format(&temp, "{}/page-{}.png", session.output, index)
+    let _ = fs.write_file(path, bytes) catch {
+        return false
+    }
+    return true
+}
+
+fn paint(data: *u8, target: run.PaintCanvas) {
+    let w = data as *Window
+    var t = target
+    t.scale = m.min_f64(target.width as f64 / 1280.0, target.height as f64 / 800.0)
+    if t.scale <= 0.0 || !w.painter.begin(t) {
+        return
+    }
+    w.view.scale = t.scale
+    w.painter.fill(ui.rect(0, 0, (t.width as f64 / t.scale) as i32 + 1, (t.height as f64 / t.scale) as i32 + 1), 0x101318)
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    panel.draw(&w.painter, &w.view, w.studio, &arena)
+    if target.dc != null {
+        let _ = w.painter.present(t)
+    }
+}
+
+fn Window.ready(self: *Window, cx: *run.Context) {
+    self.id = cx.app.create_window(run.WindowConfig { title: "Strata Audio Studio", width: 1280, height: 800, min_width: 880, min_height: 550, visible: !self.smoke }) catch {
+        cx.quit()
+        return
+    }
+    cx.app.set_paint_handler(self.id, paint, self as *u8)
+}
+
+fn pitch(k: u32) -> i64 {
+    let keys = "ZSXDCVGBHNJM"
+    loop i in 0..12 {
+        if keys[i] as u32 == k {
+            return i
+        }
+    }
+    return -1
+}
+
+fn Window.event(self: *Window, cx: *run.Context, ev: run.Event) {
+    if ev.window != self.id {
+        return
+    }
+    let w = self.studio
+    let view = &self.view
+    let scale = view.scale
+    let owner = cx.app.native_handle(self.id)
+    match ev.kind {
+        run.EventKind.MouseDown(button, x, y) => {
+            if button != run.MouseButton.Left {
+                return
+            }
+            let px = (x as f64 / scale) as i32
+            let hit = view.hit(px, (y as f64 / scale) as i32)
+            view.pressed = hit
+            if w.mode == 0 && (hit.id >= 200 && hit.id < 208 || hit.id == 220 || hit.id >= 304 && hit.id <= 306 || hit.id >= 680 && hit.id <= 695 || hit.id >= 740 && hit.id <= 744) {
+                w.mark()
+            }
+            if w.mode == 2 && (hit.id >= 233 && hit.id <= 239 || hit.id == 247 || hit.id == 248 || hit.id >= 302 && hit.id <= 309 || hit.id == 325 || hit.id == 3220 || hit.id >= 3204 && hit.id <= 3213 || hit.id == 3217 || hit.id >= 3801 && hit.id <= 3813) {
+                w.sample_mark()
+            }
+            if w.mode == 1 && (hit.id >= 286 && hit.id < 295 || hit.id >= 296 && hit.id <= 298 || hit.id >= 3102 && hit.id <= 3109 && hit.id != 3106 || hit.id >= 3120 && hit.id < 3130 || hit.id >= 302 && hit.id <= 309) {
+                w.event_mark()
+            }
+            if hit.id == 3220 {
+                let n = w.sample.frames
+                let span = if n / view.zoom > 0 { n / view.zoom } else { n }
+                view.anchor = if w.edit.first + span > n { n - span } else { w.edit.first }
+                let pos = view.anchor + (px - hit.x) as i64 * span / 950
+                view.handle = if pos < (w.edit.first + w.edit.end) / 2 { 0 } else { 1 }
+            }
+            if hit.drag {
+                actions.drag(view, w, hit, px)
+            } else if hit.id > 0 {
+                actions.click(view, w, hit.id, owner)
+            }
+        }
+        run.EventKind.MouseMoved(x, y) => {
+            let px = (x as f64 / scale) as i32
+            view.hover = view.hit(px, (y as f64 / scale) as i32).id
+            if view.pressed.drag {
+                actions.drag(view, w, view.pressed, px)
+            }
+        }
+        run.EventKind.MouseUp(button, x, y) => {
+            let id = view.pressed.id
+            if view.modifying {
+                actions.commit(view, w)
+            }
+            actions.end_touch(view, w)
+            if id == 3301 || id == 3324 {
+                let h = w.engine
+                let frame = w.doc.piece.tick_to_frame(view.playhead, 48000)
+                h.suspend()
+                h.music.fade_frames = 240
+                let _ = h.music.locate(frame, 2)
+                h.resume()
+                view.playhead = -1
+            }
+            if id == 3130 {
+                let b = view.pressed
+                let u = d.clamp(((x as f64 / scale) as i32 - b.x - 4) as f64 / (b.w - 8) as f64, 0.0, 1.0)
+                let engine = w.engine
+                let frame = (u * (w.event.duration + w.event.tail) * 48.0) as i64
+                engine.suspend()
+                if engine.motion.seek(engine.event, frame) {
+                    engine.index = frame
+                    engine.moving = true
+                }
+                engine.resume()
+            }
+            if id >= 800 && id < 928 {
+                actions.key(view, w, id - 800, false)
+            }
+            view.pressed = panel.Hit {  }
+        }
+        run.EventKind.MouseCaptureLost => {
+            actions.end_touch(view, w)
+            actions.release(view, w)
+            view.pressed = panel.Hit {  }
+        }
+        run.EventKind.Focused(on) => if !on {
+            actions.release(view, w)
+            view.pressed = panel.Hit {  }
+        }
+        run.EventKind.Wheel(dx, dy) => actions.scroll(view, w, if dy > 0.0 { -2 } else { 2 })
+        run.EventKind.KeyDown(key, scan, repeat) => {
+            if repeat {
+                return
+            }
+            let k = key as u32
+            if view.searching {
+                if k == 27 {
+                    view.query_n = 0
+                    view.searching = false
+                }
+                if k == 13 {
+                    view.searching = false
+                }
+                if k == 8 && view.query_n > 0 {
+                    view.query_n -= 1
+                }
+                if (k >= 65 && k <= 90 || k >= 48 && k <= 57 || k == 32) && view.query_n < 32 {
+                    view.query[view.query_n] = k as u8
+                    view.query_n += 1
+                }
+                view.scroll = 0
+                return
+            }
+            if view.typing {
+                actions.numeric(view, w, k)
+                return
+            }
+            if key == run.SPACE {
+                actions.click(view, w, 1, owner)
+            } else if key == run.ESCAPE {
+                actions.click(view, w, 2, owner)
+            } else if (ev.mods & run.MOD_CTRL) != 0 {
+                if k == 90 {
+                    if view.designing && view.page == 0 {
+                        w.recall_design(false)
+                    } else {
+                        w.history(false)
+                    }
+                    actions.page(view, w, view.page)
+                }
+                if k == 89 {
+                    if view.designing && view.page == 0 {
+                        w.recall_design(true)
+                    } else {
+                        w.history(true)
+                    }
+                    actions.page(view, w, view.page)
+                }
+                if k == 78 {
+                    w.blank()
+                    actions.page(view, w, 4)
+                }
+                if k == 79 {
+                    actions.click(view, w, 4, owner)
+                }
+                if k == 83 {
+                    actions.click(view, w, 5, owner)
+                }
+            } else if pitch(k) >= 0 {
+                actions.key(view, w, w.base + pitch(k), true)
+            }
+        }
+        run.EventKind.KeyUp(key, scan) => {
+            let n = pitch(key as u32)
+            if n >= 0 {
+                actions.key(view, w, w.base + n, false)
+            }
+        }
+        _ => return
+    }
+    if cx.app.window_alive(self.id) {
+        cx.app.request_redraw(self.id)
+    }
+}
+
+fn Window.frame(self: *Window, cx: *run.Context) {
+    let w = self.studio
+    let h = w.engine
+    let i = self.frame_no
+    if self.smoke {
+        if i == 9 {
+            cx.app.close_window(self.id)
+            cx.quit()
+            return
+        }
+        actions.page(&self.view, w, i)
+        if i == 0 || i == 1 || i == 2 || i == 4 {
+            actions.click(&self.view, w, 1, null)
+        }
+        if i == 0 {
+            actions.key(&self.view, w, 29, true)
+        }
+        if i == 1 {
+            actions.release(&self.view, w)
+        }
+        h.preview(40)
+        h.snapshot(&w.monitor)
+        paint(self as *u8, run.PaintCanvas { width: 1280, height: 800, scale: 1.0, dc: null, maximized: false })
+        if i == 0 || i == 1 || i == 2 || i == 4 || i == 7 {
+            self.view.designing = i == 0
+            self.view.repair = i == 1
+            self.view.cue_detail = i == 2
+            self.view.ranges = i == 4
+            self.view.devices = i == 7
+            paint(self as *u8, run.PaintCanvas { width: 1280, height: 800, scale: 1.0, dc: null, maximized: false })
+            let _ = shot(&self.painter, i + 10)
+            self.view.designing = false
+            self.view.repair = false
+            self.view.cue_detail = false
+            self.view.ranges = false
+            self.view.devices = false
+            paint(self as *u8, run.PaintCanvas { width: 1280, height: 800, scale: 1.0, dc: null, maximized: false })
+        }
+        if shot(&self.painter, i) {
+            self.saved += 1
+        }
+    } else {
+        if !self.view.device {
+            h.preview(6)
+        }
+        h.snapshot(&w.monitor)
+        let rendering = w.render_job
+        if rendering != null && rendering.progress.finished() {
+            rendering.wait()
+            let stats = rendering.stats
+            if stats != null {
+                w.stats = stats
+                w.status = "Rendered WAV and measurements"
+            } else {
+                w.status = if rendering.issue.reason.len > 0 { rendering.issue.reason } else { "Export failed" }
+            }
+            rendering.free()
+            w.render_job = null
+        }
+        let recording = h.recorder.device
+        if recording != null && (recording.is_lost() || h.recorder.position() >= h.recorder.total) {
+            w.device_take()
+        }
+        if h.port.handle != null && i % 30 == 0 {
+            h.suspend()
+            h.port.poll()
+            h.resume()
+        }
+        self.view.underruns = a.load(&h.underruns, a.Order.Relaxed)
+        cx.app.request_redraw(self.id)
+    }
+    self.frame_no += 1
+}
+
+fn window(w: *session.Studio, smoke: bool, probe: bool, full: bool) -> i64 {
+    let app = run.App.new(&mem.heap) catch {
+        return 11
+    }
+    defer app.free()
+    let h = w.engine
+    var win = Window { studio: w, smoke: smoke }
+    win.view.octave = w.base
+    actions.page(&win.view, w, if w.mode == 1 { 2 } else { 0 })
+    defer win.painter.free()
+    var src = source.SynthSource.init(h) catch {
+        return 12
+    }
+    var base = sb.new(&mem.heap, &src) catch {
+        return 13
+    }
+    defer base.free()
+    var device: ?*eng.Engine = null
+    var stream: ?*eng.Sound = null
+    defer {
+        let snd = stream
+        if snd != null {
+            snd.uninit() catch {
+            }
+        }
+        let driver = device
+        if driver != null {
+            driver.uninit() catch {
+            }
+        }
+    }
+    if !smoke {
+        var cfg = eng.EngineConfig.init()
+        cfg.wasapi_usage = endpoint.WasapiUsage.ProAudio
+        cfg.channels = 2
+        cfg.sample_rate = 48000
+        let driver: ?*eng.Engine = eng.engine_init(&mem.heap, cfg) catch null
+        if driver != null {
+            device = driver
+            let snd: ?*eng.Sound = eng.sound_init_from_data_source(driver, &base, eng.SOUND_FLAG_NO_SPATIALIZATION, null) catch null
+            if snd != null {
+                stream = snd
+                if probe {
+                    h.trace = true
+                    h.volume = 0.0
+                    h.send(host.PLAY, 0, 0, 0.0, 0.0)
+                }
+                if !h.begin() {
+                    return 14
+                }
+                let prime = if probe && w.mode == 0 { 4352 } else { 1536 }
+                loop a.load(&h.tail, a.Order.Acquire) < prime {
+                    job.sleep_ms(1)
+                }
+                snd.start() catch {
+                    return 15
+                }
+                win.view.device = true
+            }
+        }
+    }
+    if probe {
+        if !win.view.device {
+            return 16
+        }
+        if h.port.monitor != null {
+            let started = time.now_ns()
+            let length = if full { h.music.length / 48 + 1200 } else { 4000 }
+            let runs = if full && length >= 12000 { 3 } else { 1 }
+            let track = w.track
+            let key = if h.music.plan.count > 2 { 48 } else { w.base }
+            loop pass in 0..runs {
+                let offset = if pass == 0 { 0 } else if pass == 1 { length / 3 } else { length * 4 / 5 }
+                let delay = offset - (time.now_ns() - started) / 1000000
+                if delay > 0 { job.sleep_ms(delay) }
+                if pass == 0 { a.store(&h.probe_start, time.now_ns(), a.Order.Release) }
+                loop i in 0..8 {
+                    h.key(track, key + i, true, 0.8)
+                    job.sleep_ms(180)
+                    if i == 3 {
+                        // Exercise the same parked handoff as an editor
+                        // action, including a nested track selection.
+                        h.suspend()
+                        w.select(track)
+                        h.resume()
+                    }
+                    h.key(track, key + i, false, 0.0)
+                    job.sleep_ms(120)
+                }
+            }
+            let rest = length - (time.now_ns() - started) / 1000000
+            if rest > 0 { job.sleep_ms(rest) }
+        } else {
+            job.sleep_ms(if full { h.music.length / 48 + 1200 } else { 4000 })
+        }
+        fmt.println("Device read {} frames. Underruns {}", a.load(&h.head, a.Order.Acquire), a.load(&h.underruns, a.Order.Acquire))
+        h.snapshot(&w.monitor)
+        fmt.println("Transport frame {} after looping, worker committed {} frames", w.monitor.position, a.load(&h.tail, a.Order.Acquire))
+        if h.port.monitor != null {
+            fmt.println("First key to callback {} us (software)", a.load(&h.probe_elapsed, a.Order.Acquire) / 1000)
+            fmt.println("Concurrent keyboard jobs {}, missing active monitor frames {}", a.load(&h.paired, a.Order.Relaxed), a.load(&h.key_missing, a.Order.Acquire))
+            fmt.println("Fast keys queue {} frames vs arrangement {}, late blocks {}", w.monitor.key_delay, w.monitor.queued, w.monitor.key_late)
+        }
+        fmt.println("sec song_ms key_ms input_us worst_us min_frames callbacks gap_us underruns missing_frames key_min key_worst_us key_missing")
+        loop i in 0..64 {
+            let st = &h.stats[i]
+            let calls = a.load(&st.calls, a.Order.Relaxed)
+            if calls > 0 {
+                fmt.println("{} {} {} {} {} {} {} {} {} {} {} {} {}", i, a.load(&st.song, a.Order.Relaxed) / 1000000, a.load(&st.keys, a.Order.Relaxed) / 1000000, a.load(&st.commands, a.Order.Relaxed) / 1000, a.load(&st.worst, a.Order.Relaxed) / 1000, a.load(&st.min_queue, a.Order.Relaxed), calls, a.load(&st.gap, a.Order.Relaxed) / 1000, a.load(&st.missed, a.Order.Relaxed), a.load(&st.deficit, a.Order.Relaxed), a.load(&st.min_keys, a.Order.Relaxed), a.load(&st.key_worst, a.Order.Relaxed) / 1000, a.load(&st.absent, a.Order.Relaxed))
+            }
+        }
+        if h.port.monitor != null && (a.load(&h.key_missing, a.Order.Acquire) != 0 || a.load(&h.probe_elapsed, a.Order.Acquire) <= 0) { return 93 }
+        let required = if full { h.music.length } else { 144000 }
+        return if a.load(&h.head, a.Order.Acquire) >= required && a.load(&h.underruns, a.Order.Acquire) == 0 && w.monitor.playing { 0 } else { 17 }
+    }
+    run.run(app, &win, if smoke { run.ControlFlow.Poll } else { run.ControlFlow.WaitMs(32) })
+    if smoke {
+        fmt.println("Rendered {} of nine workspaces", win.saved)
+    }
+    return if win.id == 0 || smoke && win.saved != 9 { 18 } else { 0 }
+}
+
+/// Exercise the same commands as the editor. Run in a disposable package.
+fn exercise(w: *session.Studio) -> i64 {
+    var view = panel.View {  }
+    let v = &view
+    let h = w.engine
+    let bundle = "examples/out/audio_studio/editor-bundle"
+    var issue = v.Problem {  }
+    if !fs.exists(bundle) && !bounce.bundle(w.doc, w.lib, bundle, &issue) {
+        return 49
+    }
+    if !w.open("examples/out/audio_studio/editor-bundle/project.saudio") || w.lib == w.primary || !w.open(session.home) || w.lib != w.primary {
+        return 50
+    }
+    let original = w.doc
+    let count = w.lib.programs.len
+    loop i in 0..count {
+        if !w.audition(i) {
+            fmt.println("Cannot audition {} {}", i, w.status)
+            return 31
+        }
+        h.send(host.PLAY, 0, 0, 0.0, 0.0)
+        h.preview(16)
+        if h.music.plan.faults + h.music.faults > 0 {
+            return 32
+        }
+    }
+    w.back()
+    if w.doc != original {
+        return 33
+    }
+    w.select(2)
+    actions.page(v, w, 0)
+    actions.click(v, w, 3400, null)
+    v.source = 1
+    actions.click(v, w, 3402, null)
+    let next = w.draft
+    if next == null {
+        fmt.println("FM add failed {} line {}", w.status, w.notice.line)
+        return 80
+    }
+    w.toggle_monitor()
+    h.key(w.track, 60, true, 0.8)
+    h.preview(4)
+    let monitor = h.port.monitor
+    if monitor == null || monitor.plan.used != 1 || monitor.plan.monitor_frames < 1024 {
+        return 87
+    }
+    let count_before = next.count
+    actions.drag(v, w, panel.Hit { id: 3516, w: 108 }, 44)
+    actions.commit(v, w)
+    h.key(w.track, 60, false, 0.0)
+    h.preview(1)
+    let reloaded = h.port.monitor
+    if reloaded == null || reloaded.plan.used != 0 {
+        return 88
+    }
+    w.toggle_monitor()
+    let q = w.program()
+    if q == null || q.layers[w.layer].voice.routing.edge[0] < 4.7 {
+        fmt.println("Routing {}", w.status)
+        return 81
+    }
+    // Park and resume an edited production with a take and a primed mixer.
+    let saved_layer = w.layer
+    let recipe = w.doc.buses[20].inserts
+    if !w.doc.buses[20].inserts.add(fx.Spec { kind: 15, a: -1.0, b: 0.1, wet: 1.0, lookahead: 31, revision: 2 }) || !w.replace(w.doc) {
+        return 91
+    }
+    w.mark()
+    let edits = w.undo.count
+    let designs = w.draft_undo.count
+    w.record()
+    h.port.dispatch(h.music, 0x643C90, 0, 0)
+    h.port.dispatch(h.music, 0x003C80, 2400, 0)
+    w.record()
+    h.music.restart(true)
+    h.music.render_frames(null, 1000, 0)
+    let pos = h.music.position
+    loop j in 0..3 {
+        if !w.replace(w.doc) { return 92 }
+        let _ = h.music.tick()
+        if h.music.position != pos + j + 1 { return 93 }
+    }
+    let saved_player = h.music
+    if !w.audition(0) || h.port.n != 0 || !w.audition(1) { return 94 }
+    w.back()
+    if w.draft != q || w.draft_undo.count != designs || w.undo.count != edits || w.track != 2 || w.layer != saved_layer || !w.dirty { return 95 }
+    if h.music != saved_player || h.music.position != pos + 3 || !h.music.playing || h.port.n != 2 { return 96 }
+    w.doc.buses[20].inserts = recipe
+    h.music.restart(true)
+    h.music.playing = false
+    if !w.replace(w.doc) { return 97 }
+    if w.layer != saved_layer { return 99 }
+    w.clear_history()
+    actions.click(v, w, 3407, null)
+    actions.click(v, w, 3408, null)
+    actions.drag(v, w, panel.Hit { id: 5053, w: 108 }, 54)
+    actions.commit(v, w)
+    actions.drag(v, w, panel.Hit { id: 5059, w: 108 }, 29)
+    actions.commit(v, w)
+    let op = w.program()
+    if op == null || op.layers[w.layer].mod.operators[0].index < 5.99 || op.layers[w.layer].mod.operators[0].envelope.decay_s < 1.99 {
+        return 86
+    }
+    actions.click(v, w, 3458, null)
+    v.source = 13
+    actions.click(v, w, 3403, null)
+    actions.drag(v, w, panel.Hit { id: 5107, w: 108 }, 54)
+    actions.commit(v, w)
+    actions.click(v, w, 3452, null)
+    let stack = w.program()
+    if stack == null || stack.layers[w.layer].voice.stack_a.voices != 4 || !stack.layers[w.layer].voice.sync_b {
+        fmt.println("Stack {}", w.status)
+        return 87
+    }
+    v.source = 12
+    actions.click(v, w, 3403, null)
+    let modular = w.program()
+    if modular == null || modular.layers[w.layer].nodes == null {
+        fmt.println("Graph {}", w.status)
+        return 82
+    }
+    v.node = 2
+    v.port = 0
+    v.wire = 2
+    actions.click(v, w, 3440, null)
+    if w.program() != modular {
+        return 83
+    }
+    actions.click(v, w, 3404, null)
+    let duplicate = w.program()
+    if duplicate == null || duplicate.count != count_before + 1 {
+        fmt.println("Duplicate {}", w.status)
+        return 84
+    }
+    actions.click(v, w, 3405, null)
+    actions.click(v, w, 3410, null)
+    actions.click(v, w, 3413, null)
+    h.preview(6)
+    actions.click(v, w, 3409, null)
+    actions.click(v, w, 3400, null)
+    if w.draft != null || h.music.plan.faults != 0 {
+        return 85
+    }
+    actions.drag(v, w, panel.Hit { id: 221, w: 108 }, 11)
+    if !w.new_instrument(false, 20) {
+        fmt.println("Variation {}", w.notice.reason)
+        return 34
+    }
+    actions.click(v, w, 53, null)
+    actions.click(v, w, 340, null)
+    actions.click(v, w, 400, null)
+    if w.doc.piece.notes.len != 1 || w.doc.piece.tempos.ptr[0].bpm != 121.0 {
+        return 35
+    }
+    w.history(false)
+    if w.doc.piece.notes.len != 0 {
+        return 36
+    }
+    w.history(true)
+    if w.doc.piece.notes.len != 1 {
+        return 37
+    }
+    actions.click(v, w, 337, null)
+    w.add_track(0)
+    if w.doc.piece.tracks.len != 2 || w.doc.clips.len != 1 {
+        return 38
+    }
+    actions.page(v, w, 3)
+    actions.click(v, w, 302, null)
+    actions.click(v, w, 302, null)
+    actions.click(v, w, 307, null)
+    actions.click(v, w, 322, null)
+    if w.chain().n != 2 || w.doc.points.len != 1 {
+        return 39
+    }
+    actions.click(v, w, 323, null)
+    actions.click(v, w, 309, null)
+    if w.chain().n != 1 || w.doc.points.len != 0 {
+        return 40
+    }
+    let path = "examples/out/audio_studio/editor.saudio"
+    if !w.doc.save(path) || !w.load(path) || !w.smf("examples/out/audio_studio/editor.mid") {
+        return 41
+    }
+    if h.port.n != 0 { return 98 }
+    actions.page(v, w, 2)
+    actions.click(v, w, 286, null)
+    actions.click(v, w, 288, null)
+    actions.click(v, w, 289, null)
+    let cue = "examples/out/audio_studio/editor.ssfx"
+    if !w.save_event(cue) || !w.load_event(cue) {
+        return 42
+    }
+    let ncue = w.event.count
+    if !w.attach_cue("examples/audio_studio/instruments/cinder/instrument.sinst") {
+        fmt.println("Attach failed {} {}", w.status, w.notice.reason)
+        return 83
+    }
+    w.history(false)
+    if w.event.count != ncue {
+        return 84
+    }
+    w.history(true)
+    if w.event.count != ncue + 1 || w.event.cues[ncue].kind != 26 {
+        return 85
+    }
+    if !w.save_event(cue) || !w.load_event(cue) {
+        return 86
+    }
+    w.capture()
+    if w.mode != 2 {
+        return 43
+    }
+    actions.page(v, w, 1)
+    actions.click(v, w, 241, null)
+    actions.click(v, w, 239, null)
+    actions.click(v, w, 238, null)
+    actions.drag(v, w, panel.Hit { id: 234, w: 108 }, 76)
+    let chain_path = "examples/audio_studio/projects/Restoration.schain"
+    let preset = fx.read(&mem.heap, chain_path)
+    if preset == null {
+        return 47
+    }
+    w.post = preset
+    if !w.apply_chain() {
+        return 48
+    }
+    if !w.bake() {
+        return 44
+    }
+    loop i in 0..4 {
+        w.loop_mode = i
+        if !w.new_instrument(true, 20) {
+            fmt.println("Sample mode {} {}", i, w.notice.reason)
+            return 45
+        }
+        if !w.audition(w.lib.programs.len - 1) {
+            return 46
+        }
+    }
+    if !w.audition(count) {
+        fmt.println("Variant audition {}", w.status)
+        return 88
+    }
+    let prior = w.starred("studio.keys.cinder")
+    w.star("studio.keys.cinder")
+    if w.starred("studio.keys.cinder") == prior {
+        return 89
+    }
+    w.star("studio.keys.cinder")
+    if w.starred("studio.keys.cinder") != prior {
+        return 90
+    }
+    fmt.println("Auditioned {} instruments, edited a project, recalled MIDI and event assets, captured and restored PCM, built five instruments", count)
+    return 0
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    var paths = mem.Arena.new(alloc)
+    defer paths.destroy()
+    var args = env.args(alloc)
+    defer args.free()
+    var root = "kit/synth/factory"
+    var start = session.home
+    var render = ""
+    var pack = ""
+    var fast = false
+    var frozen = 0
+    var full = false
+    var exercise_ui = false
+    var smoke = false
+    var probe = false
+    var stems = false
+    var events = ""
+    var i = 1
+    loop i < args.len {
+        let arg = args.ptr[i]
+        i += 1
+        if s.eq(arg, "--fast-keys") {
+            fast = true
+        } else if s.eq(arg, "--full") {
+            full = true
+        } else if s.eq(arg, "--exercise") {
+            exercise_ui = true
+        } else if s.eq(arg, "--smoke") {
+            smoke = true
+        } else if s.eq(arg, "--device-test") {
+            probe = true
+        } else if s.eq(arg, "--stems") {
+            stems = true
+        } else if i < args.len {
+            let value = args.ptr[i]
+            i += 1
+            if s.eq(arg, "--freeze") {
+                let track = v.number(value)
+                if track == null || track < 1.0 || track > 16.0 || (track as i64) as f64 != track {
+                    return 1
+                }
+                frozen = track as i64
+            } else if s.eq(arg, "--bank") {
+                root = value
+            } else if s.eq(arg, "--project") {
+                start = value
+            } else if s.eq(arg, "--render") {
+                render = value
+            } else if s.eq(arg, "--bundle") {
+                pack = value
+            } else if s.eq(arg, "--event") {
+                events = value
+            } else {
+                return 1
+            }
+        } else {
+            return 1
+        }
+    }
+    if !fs.exists(session.home) && (s.eq(start, session.home) || !fs.exists(start)) {
+        let exe = env.exe_path(&paths) catch {
+            return 2
+        }
+        let base = session.folder(exe)
+        let source = fmt.format(&paths, "{}/../../../..", base)
+        let dir = if fs.exists(fmt.format(&paths, "{}/{}", base, session.home)) { base } else if fs.exists(fmt.format(&paths, "{}/{}", source, session.home)) { source } else if fs.exists(fmt.format(&paths, "../../{}", session.home)) { "../.." } else { "." }
+        env.set_cwd(dir) catch {
+            return 2
+        }
+    }
+    if s.eq(root, "kit/synth/factory") && !s.eq(start, session.home) {
+        let local = fmt.format(&paths, "{}/instruments", session.folder(start))
+        if fs.is_dir(local) {
+            root = local
+        }
+    }
+    fs.mkdir_all(session.output) catch {
+        return 2
+    }
+    var issue = v.Problem {  }
+    var lib = catalog.Library.init(alloc)
+    defer lib.free()
+    if !assets.verify(alloc, session.folder(start), &issue) {
+        fmt.println("Asset inventory line {} / {}", issue.line, issue.reason)
+        return 3
+    }
+    if !lib.scan(root, &issue) {
+        fmt.println("Library line {} / {} {}", issue.line, issue.patch_line, issue.reason)
+        return 3
+    }
+    if s.eq(root, "kit/synth/factory") && fs.is_dir("examples/audio_studio/instruments") {
+        if !lib.scan("examples/audio_studio/instruments", &issue) {
+            fmt.println("Studio bank {}", issue.reason)
+            return 3
+        }
+    }
+    if s.eq(root, "kit/synth/factory") && fs.is_dir("examples/out/audio_studio/library") {
+        if !lib.scan("examples/out/audio_studio/library", &issue) {
+            fmt.println("Custom library {} {}", issue.line, issue.reason)
+        }
+    }
+    let bank = perf.Bank { library: &lib }
+    let doc = project.open(alloc, start, &issue)
+    if doc == null {
+        fmt.println("Document {} {}", issue.line, issue.reason)
+        return 4
+    }
+    var adopted = false
+    defer {
+        if !adopted && doc != null {
+            doc.free()
+        }
+    }
+    if pack.len > 0 && !bounce.bundle(doc, &lib, pack, &issue) {
+        fmt.println("Bundle {}", issue.reason)
+        return 5
+    }
+    if render.len > 0 && events.len == 0 {
+        let stats = bounce.render(doc, bank, render, 24, stems, &issue)
+        if stats == null {
+            fmt.println("Render {} {}", issue.line, issue.reason)
+            return 6
+        }
+        fmt.println("{}  peak {}  reconstructed {}  loudness {} LUFS  stereo correlation {}", doc.piece.title, stats.peak, stats.true_peak, stats.lufs, stats.correlation)
+        return 0
+    }
+    if pack.len > 0 {
+        return 0
+    }
+    let music = transport.prepare(alloc, doc, bank, 48000, &issue)
+    if music == null {
+        fmt.println("Transport {} {}", issue.line, issue.reason)
+        return 7
+    }
+    defer {
+        if !adopted && music != null {
+            music.free()
+        }
+    }
+    let raw = fs.read_file(session.door, alloc) catch {
+        return 8
+    }
+    defer {
+        if !adopted {
+            alloc.free(raw.ptr, (raw.len + 1) as u64, 8)
+        }
+    }
+    let event = sound.checked(raw, &issue)
+    if event == null {
+        fmt.println("Event {} {}", issue.line, issue.reason)
+        return 9
+    }
+    let player = sound.prepare(alloc, event, 48000, session.root)
+    if player == null {
+        return 10
+    }
+    var h = host.Host.init(music, player)
+    var sd = sm.SampleData.init_zeros(alloc, 0, 2, 48000)
+    var w = session.Studio { lib: &lib, primary: &lib, doc: doc, engine: &h, sample: &sd, event: event, source: raw, stem: stems }
+    w.load_stars()
+    defer w.clear_stars()
+    adopted = true
+    defer {
+        h.free()
+        w.unfreeze()
+        defer w.close_bank()
+        if w.dirty {
+            session.recover(w.doc)
+        }
+        let rendering = w.render_job
+        if rendering != null {
+            rendering.free()
+        }
+        w.discard_takes()
+        w.clear_history()
+        if w.owned_dir {
+            mem.heap.free(w.event_dir.ptr, w.event_dir.len as u64, 8)
+        }
+        sd.free()
+        w.doc.free()
+        w.drop_parked()
+        alloc.free(w.source.ptr, (w.source.len + 1) as u64, 8)
+    }
+    if !w.audio("kit/synth/factory/keys/atrium/forte-54.wav") {
+        return 19
+    }
+    w.mode_to(0)
+    w.select(if doc.piece.tracks.len > 2 { 2 } else { 0 })
+    w.status = "Select a sound to preview   /   Back returns to the current project"
+    if events.len > 0 {
+        if !w.load_event(events) {
+            return 20
+        }
+        if render.len > 0 {
+            return if w.export(render) { 0 } else { 21 }
+        }
+    }
+    if exercise_ui {
+        return exercise(&w)
+    }
+    if frozen > 0 {
+        if frozen > w.doc.piece.tracks.len { return 91 }
+        let selected = w.track
+        w.select(frozen - 1)
+        w.freeze_track()
+        w.select(selected)
+        if w.cache == null { return 92 }
+        fmt.println("Frozen track {} before its mixer strip", frozen)
+    }
+    if fast {
+        w.toggle_monitor()
+        if w.engine.port.monitor == null {
+            return 90
+        }
+    }
+    return window(&w, smoke, probe, full)
+}

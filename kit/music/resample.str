@@ -1,0 +1,150 @@
+//! Offline prints. Source definitions remain editable. Use a prepared offline
+//! transport for a bus, a prepared event player for SFX, or build a keyboard set.
+use std.mem
+use std.fs
+use std.str as s
+use std.fmt
+use kit.dsp.recording as rec
+use kit.synth.assets
+use kit.synth.instrument
+use kit.synth.values as v
+use kit.synth.mapping
+use kit.synth.catalog
+use kit.sfx.event
+use score
+use timeline
+use transport
+use performance as perf
+
+up type Print = {
+    key: i64 = 60,
+    velocity: i64 = 100,
+    cents: f64 = 0.0,
+    frames: i64 = 48000,
+    tail: i64 = 12000,
+    seed: i64 = 1,
+    source: str = "",
+}
+
+fn publish(a: mem.Allocator, file: str, pcm: *f32, n: i64, sr: i64, x: Print) -> bool {
+    if x.key < 0 || x.key > 127 || x.velocity < 1 || x.velocity > 127 || !(x.cents >= -2400.0 && x.cents <= 2400.0) || s.find_byte(x.source, 10) != null || s.find_byte(x.source, 13) != null {
+        return false
+    }
+    var tmp = mem.Arena.new(a)
+    defer tmp.destroy()
+    let meta = fmt.format(&tmp, "{}.print", file)
+    if fs.exists(file) || fs.exists(meta) || !rec.write(a, file, pcm, n, sr, 32) {
+        return false
+    }
+    let hash = assets.digest(&tmp, file)
+    let text = fmt.format(&tmp, "STRATA_PRINT 1\nsource={}\nkey={}\nvelocity={}\ncents={}\nframes={}\ntail={}\nseed={}\nrate={}\nsha256={}\n", x.source, x.key, x.velocity, x.cents, x.frames, x.tail, x.seed, sr, hash)
+    let wrote = fs.write_file(meta, text) catch -1
+    if hash.len != 64 || wrote != text.len {
+        let _ = fs.delete_file(meta)
+        let _ = fs.delete_file(file)
+        return false
+    }
+    return true
+}
+
+fn valid(x: Print) -> bool {
+    return x.frames > 0 && x.frames <= 16000000 && x.tail >= 0 && x.tail <= 3000000 && x.seed > 0
+}
+
+/// Pass a dedicated parked renderer. Sends and detector sources stay connected.
+up fn bus(p: *transport.Player, index: i64, file: str, x: Print) -> bool {
+    if !valid(x) || index < 0 || index > 24 || index < 16 && index >= p.plan.count || p.looping || p.position != 0 || p.primed || !p.playing || x.frames + x.tail > p.total_frames() {
+        return false
+    }
+    let prev = p.stem
+    p.stem = index
+    defer {
+        p.stem = prev
+    }
+    let n = x.frames + x.tail
+    let pcm = mem.alloc_array[f32](p.alloc, 2 * n)
+    defer mem.free_array[f32](p.alloc, pcm, 2 * n)
+    loop i in 0..n {
+        let y = p.tick()
+        pcm[2 * i] = y.l as f32
+        pcm[2 * i + 1] = y.r as f32
+    }
+    return publish(p.alloc, file, pcm, n, p.sample_rate(), x)
+}
+
+up fn effect(a: mem.Allocator, p: *event.Player, file: str, x: Print) -> bool {
+    if !valid(x) {
+        return false
+    }
+    let n = x.frames + x.tail
+    let pcm = mem.alloc_array[f32](a, 2 * n)
+    defer mem.free_array[f32](a, pcm, 2 * n)
+    p.reset_to(0) catch {
+        return false
+    }
+    p.trigger(x.seed)
+    p.render_frames(pcm, x.frames, 0)
+    p.stop()
+    p.render_frames(&pcm[2 * x.frames], x.tail, x.frames)
+    return publish(a, file, pcm, n, p.sr, x)
+}
+
+/// layer -1 prints the full voice. Load streamed programs in offline mode.
+up fn voice(a: mem.Allocator, p: *instrument.Program, layer: i64, dry: bool, file: str, x: Print) -> bool {
+    if !valid(x) || layer < -1 || layer >= p.count || x.key < 0 || x.key > 127 || x.velocity < 1 || x.velocity > 127 {
+        return false
+    }
+    var lib = catalog.Library.init(a)
+    defer lib.programs.free()
+    lib.programs.push(p)
+    let bank = perf.Bank { library: &lib, monitor_track: 0, layer_mask: if layer < 0 { 255 } else { 1 << layer }, dry: dry }
+    var song = score.Score.init(a, "Resample", 120.0, 4, 4)
+    defer song.free()
+    let _ = song.add_instrument(p.name, p.id, 1.0, 0.0)
+    var q = timeline.prepare(a, &song, 48000, -1, bank) catch {
+        return false
+    }
+    defer q.free()
+    let n = x.frames + x.tail
+    let pcm = mem.alloc_array[f32](a, 2 * n)
+    defer mem.free_array[f32](a, pcm, 2 * n)
+    let handle = 1 + (x.seed - 1) % 1000000
+    q.key(bank, 0, handle, x.key, x.velocity as f64 / 127.0, true)
+    loop i in 0..n {
+        if i == x.frames {
+            q.key(bank, 0, handle, x.key, 0.0, false)
+        }
+        let y = q.tick(bank, null, true)
+        pcm[2 * i] = y.l as f32
+        pcm[2 * i + 1] = y.r as f32
+    }
+    return publish(a, file, pcm, n, 48000, x)
+}
+
+/// A deterministic set can be rebuilt into another directory from the same recipe.
+up fn keyboard(a: mem.Allocator, p: *instrument.Program, layer: i64, dir: str, id: str, low: i64, high: i64, step: i64, x: Print, rights: str, issue: *v.Problem) -> bool {
+    if !v.token(id) || id.len > 64 || low < 0 || high > 127 || low > high || step < 1 || step > 128 || (high - low) / step >= 32 || rights.len == 0 || !valid(x) {
+        return false
+    }
+    var tmp = mem.Arena.new(a)
+    defer tmp.destroy()
+    fs.mkdir_all(dir) catch {
+        return false
+    }
+    var takes = [mapping.Take {  }; 32]
+    var count = 0
+    var k = low
+    loop k <= high {
+        var t = x
+        t.key = k
+        t.source = fmt.format(&tmp, "{} layer {}", p.id, layer)
+        let file = fmt.format(&tmp, "{}_k{}.wav", id, k)
+        if !voice(a, p, layer, false, fmt.format(&tmp, "{}/{}", dir, file), t) {
+            return issue.fail(count + 1, "Cannot print note or destination already exists")
+        }
+        takes[count] = mapping.Take { file: file, origin: t.source, rights: rights, root: k, low: if count == 0 { k } else { takes[count - 1].high + 1 }, high: if k + step > high { high } else { k + step / 2 }, tune: t.cents }
+        count += 1
+        k += step
+    }
+    return mapping.build(a, dir, id, takes[0..count], low, high, issue)
+}

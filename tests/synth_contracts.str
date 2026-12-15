@@ -1,0 +1,308 @@
+use kit.synth.patch_io
+use kit.synth.values
+use std.testing
+use std.mem
+use kit.synth.sampler as sm
+use kit.synth.studio as st
+use std.fmt
+use std.math as m
+use kit.synth.engines as e
+use kit.synth.core as d
+use kit.music.score
+use kit.music.player
+use kit.music.performance as perf
+
+fn render(s: *e.PolySynth, p: e.Patch, buf: *f32, key: i64) {
+    s.reset()
+    let _ = s.note_on_id(p, 0, 44, key, 0.81, 0.0)
+    s.render_frames(buf, 48000, 0)
+}
+
+fn peak(x: *f32, n: i64) -> f64 {
+    var pk = 0.0
+    loop i in 0..n {
+        pk = m.max_f64(pk, m.abs_f64(x[i] as f64))
+    }
+    return pk
+}
+
+fn diff(x: *f32, y: *f32, n: i64) -> f64 {
+    var pk = 0.0
+    loop i in 0..n {
+        pk = m.max_f64(pk, m.abs_f64(x[i] as f64 - y[i] as f64))
+    }
+    return pk
+}
+
+fn track(gain: f64) {
+    var sc = score.Score.init(&mem.heap, "Test", 120.0, 4, 4)
+    defer sc.free()
+    let t = sc.add_track("Test", 50, 0, gain, 0.0)
+    sc.add_note(score.NoteEvent { track: t, start_tick: 0, dur_tick: 960, pitch: 30, velocity: 0.82 })
+    var n: i64 = 0
+    let buf = player.render_score_f32(&mem.heap, &sc, 48000, 0.3, -1, 0.0, 0.0, false, &n)
+    defer mem.free_array[f32](&mem.heap, buf, 2 * n)
+    assert(gain == 0.0 == (peak(buf, 2 * n) == 0.0))
+}
+
+fn hat(s: *e.PolySynth, other: i64, x: *f32) {
+    s.reset()
+    let _ = s.note_on_id(e.preset_by_index(65), 0, 1, 60, 0.94, 0.0)
+    s.render_frames(x, 2400, 0)
+    let _ = s.note_on_id(e.preset_by_index(64), other, 2, 60, 0.94, 0.0)
+    s.render_frames(x, 960, 2400)
+    assert(s.active_voice_count == 1)
+}
+
+fn bass(f: f64) {
+    var full = st.Rack {  }
+    var body = st.Rack {  }
+    var mono = st.Rack {  }
+    body.bands[0].gain = 0.0
+    body.bands[2].gain = 0.0
+    mono.bands[0].width = 0.0
+    var ref = 0.0
+    var sub = 0.0
+    var residual = 0.0
+    var error = 0.0
+    loop i in 0..48000 {
+        let a = m.sin(d.TAU * f * i as f64 / 48000.0)
+        let x = d.Stereo { l: a, r: -a }
+        let y = body.process(x, 48000.0)
+        let z = mono.process(x, 48000.0)
+        let w = full.process(x, 48000.0)
+        if i >= 24000 {
+            ref += a * a
+            sub += y.l * y.l
+            residual += z.l * z.l
+            error = m.max_f64(error, m.abs_f64(w.l - a))
+        }
+    }
+    assert(error < 1.0e-10)
+}
+
+fn future(s: *e.PolySynth, x: *f32, count: i64) {
+    s.reset()
+    s.active_patch = e.preset_by_index(50)
+    let _ = s.cmd_ring.push(d.SynthCmd { kind: d.CmdKind.NoteOn, a: 30, b: 1234, x: 0.84 })
+    loop i in 0..count {
+        let _ = s.cmd_ring.push(d.SynthCmd { kind: d.CmdKind.SetParam, frame_offset: 500 + i, a: 1, x: 0.4 })
+    }
+    let accepted = s.cmd_ring.push(d.SynthCmd { kind: d.CmdKind.NoteOff, frame_offset: 1200, a: 30, b: 1234 })
+    s.render_frames(x, 48000, 0)
+    assert(accepted && s.active_voice_count == 0)
+}
+
+test "factory route response, scheduling, kit choke, sampler and patch recall" {
+    var s = e.PolySynth.init(&mem.heap, 48000, 8)
+    defer s.free()
+    s.fx_enabled = false
+    let x = mem.alloc_array[f32](&mem.heap, 96000)
+    let y = mem.alloc_array[f32](&mem.heap, 96000)
+    defer mem.free_array[f32](&mem.heap, x, 96000)
+    defer mem.free_array[f32](&mem.heap, y, 96000)
+    var total = 0
+    var idle = 0
+    loop i in 0..e.PRESET_COUNT {
+        var p = e.preset_by_index(i)
+        if p.design.matrix.count == 0 {
+            continue
+        }
+        p.accent = 0.65
+        p.design.macro = 0.32
+        var delta = [0.0; 8]
+        let keys = [30, 45, 60]
+        loop k in 0..3 {
+            render(&s, p, x, keys[k])
+            loop j in 0..p.design.matrix.count {
+                var q = p
+                q.design.matrix.routes[j].depth = 0.0
+                render(&s, q, y, keys[k])
+                delta[j] = m.max_f64(delta[j], diff(x, y, 96000))
+            }
+        }
+        loop j in 0..p.design.matrix.count {
+            total += 1
+            if delta[j] == 0.0 {
+                idle += 1
+                let r = p.design.matrix.routes[j]
+                fmt.println("Identical audio {} {} route {} source {} target {} depth {}", i, p.name, j, r.source, r.target, r.depth)
+            }
+        }
+    }
+    assert(total >= 70 && idle == 0)
+    let unknown = perf.resolve(perf.Bank {  }, 80, perf.Gesture {  })
+    assert(unknown.gain == 0.0)
+    let invalid = e.Patch.from_text("SPATCH=2\npatch=MyPatch\nengine=mistyped\ncutof=500\nattack=1e-3\n")
+    assert(m.abs_f64(invalid.amp_env.attack_s - 0.001) < 0.000001)
+    let ids = [71, 75, 72]
+    loop i in 0..3 {
+        var p = e.preset_by_index(ids[i])
+        p.filter_mode = d.FilterMode.Peak
+        render(&s, p, x, 48)
+        p.filter_mode = d.FilterMode.LadderLP
+        render(&s, p, y, 48)
+        assert(diff(x, y, 96000) > 0.001)
+    }
+    var samples = sm.SampleBank.init(&mem.heap)
+    defer samples.free()
+    let sd = sm.SampleData.init_zeros(&mem.heap, 48000, 1, 48000)
+    let data = sd.samples
+    if data != null {
+        loop i in 0..48000 {
+            data[i] = (0.5 * m.sin(d.TAU * 200.0 * i as f64 / 48000.0)) as f32
+        }
+    }
+    let idx = samples.add_sample(sd)
+    let _ = samples.add_region(sm.SampleRegion { sample_idx: idx, root_key: 60 })
+    s.sample_bank = &samples
+    var sample = e.preset_by_index(20)
+    render(&s, sample, x, 60)
+    sample.bend_seconds = 0.5
+    sample.bend_end = 1200.0
+    render(&s, sample, y, 60)
+    assert(diff(x, y, 96000) > 0.001)
+    let _ = samples.add_region(sm.SampleRegion { sample_idx: idx, root_key: 60, rr_group: 2 })
+    // Other groups must not join this rotation.
+    loop i in 0..4 {
+        let reg = samples.select_region(60, 0.9)
+        assert(reg == 0)
+    }
+    s.sample_bank = null
+    track(1.0)
+    track(0.0)
+    hat(&s, 0, x)
+    hat(&s, 1, x)
+    s.reset()
+    let _ = s.cmd_ring.push(d.SynthCmd { kind: d.CmdKind.NoteOn, a: 52, x: 0.84 })
+    let _ = s.cmd_ring.push(d.SynthCmd { kind: d.CmdKind.NoteOff, a: 52 })
+    s.render_frames(x, 48000, 0)
+    assert(s.active_voice_count == 0)
+    s.reset()
+    let _ = s.cmd_ring.push(d.SynthCmd { kind: d.CmdKind.NoteOn, frame_offset: 200, a: 52, x: 0.84 })
+    s.render_frames(x, 64, 0)
+    s.reset()
+    s.render_frames(x, 2048, 64)
+    assert(peak(x, 4096) == 0.0)
+    s.reset()
+    future(&s, x, 255)
+    future(&s, x, 256)
+    bass(40.0)
+    bass(55.0)
+    bass(80.0)
+    bass(115.0)
+    bass(200.0)
+    var slot = e.preset_by_index(52)
+    slot.name = "Project Bass"
+    slot.design.drive = 3.0
+    let bank = perf.Bank { first: 80, count: 1, slots: &slot }
+    let slotText = slot.to_text(&mem.heap)
+    defer mem.heap.free(slotText.ptr, slotText.len as u64, 8)
+    let round = e.Patch.from_text(slotText)
+    let resolved = perf.resolve(bank, 80, perf.Gesture {  })
+    render(&s, resolved, x, 30)
+    render(&s, round, y, 30)
+    assert(diff(x, y, 96000) == 0.0)
+    loop i in 0..257 {
+        let _ = s.cmd_ring.push(d.SynthCmd { kind: d.CmdKind.SetParam, frame_offset: 500 + i, a: 1, x: 0.4 })
+    }
+    s.render_frames(x, 64, 0)
+    assert(s.pending_count + s.pending_dropped == 257)
+}
+
+test "checked legacy parsing, line diagnostics and all factory names" {
+    var problem = values.Problem {  }
+    assert(patch_io.checked("SPATCH=2\nengine=typo", &problem) == null && problem.line == 2)
+    assert(patch_io.checked("cutof=500", &problem) == null)
+    assert(patch_io.checked("attack=0.1s", &problem) == null)
+    assert(patch_io.checked("gain=1..2", &problem) == null)
+    assert(patch_io.checked("SPATCH=90", &problem) == null)
+    loop i in 0..e.PRESET_COUNT {
+        var p = e.preset_by_index(i)
+        let text = p.to_text(&testing.alloc)
+        defer testing.alloc.free(text.ptr, text.len as u64, 8)
+        let q = patch_io.checked(text, &problem)
+        if q == null {
+            fmt.println("preset {} line {} {}", i, problem.line, problem.reason)
+        }
+        assert(q != null)
+    }
+}
+
+test "phase matched split and post drive mono protection" {
+    let rates = [44100.0, 48000.0, 96000.0]
+    let hz = [40.0, 55.0, 80.0, 115.0, 1800.0, 6200.0]
+    loop k in 0..3 {
+        let sr = rates[k]
+        loop j in 0..2 {
+            let mode = if j == 0 { st.Crossover.LR4 } else { st.Crossover.LR8 }
+            loop h in 0..6 {
+                var rack = st.Rack { crossover: mode }
+                var mono = st.Rack { crossover: mode, mono_hz: 115.0 }
+                mono.bands[0].width = 0.0
+                var input = 0.0
+                var sum = 0.0
+                var side = 0.0
+                let n = sr as i64 / 5
+                loop i in 0..n * 2 {
+                    let a = m.sin(d.TAU * hz[h] * i as f64 / sr)
+                    let x = d.Stereo { l: a, r: -a }
+                    let y = rack.process(x, sr)
+                    let z = mono.process(x, sr)
+                    if i >= n {
+                        input += a * a
+                        sum += y.l * y.l
+                        side += z.l * z.l
+                    }
+                }
+                if k == 1 && j == 1 {
+                    fmt.println("LR8 {} Hz sum {} dB side {} dB", hz[h], d.lin_to_db(m.sqrt(sum / input)), d.lin_to_db(m.sqrt(side / input)))
+                }
+                assert(m.abs_f64(sum / input - 1.0) < 0.001)
+                if h <= 2 {
+                    assert(side / input < 0.002)
+                }
+            }
+        }
+    }
+}
+
+test "soloed bands agree in phase at the low split and reject sub energy" {
+    let rates = [44100.0, 48000.0, 96000.0]
+    loop k in 0..3 {
+        let sr = rates[k]
+        loop j in 0..2 {
+            let mode = if j == 0 { st.Crossover.LR4 } else { st.Crossover.LR8 }
+            loop h in 0..2 {
+                var low = st.Rack { crossover: mode, monitor: 0 }
+                var mid = st.Rack { crossover: mode, monitor: 1 }
+                var high = st.Rack { crossover: mode, monitor: 2 }
+                let freq = if h == 0 { 115.0 } else { 55.0 }
+                var a = 0.0
+                var b = 0.0
+                var c = 0.0
+                var phase = 0.0
+                let n = sr as i64 / 5
+                loop i in 0..n * 2 {
+                    let x = m.sin(d.TAU * freq * i as f64 / sr)
+                    let pair = d.Stereo { l: x, r: x }
+                    let l = low.process(pair, sr).l
+                    let m1 = mid.process(pair, sr).l
+                    let hi = high.process(pair, sr).l
+                    if i >= n {
+                        a += l * l
+                        b += m1 * m1
+                        c += hi * hi
+                        phase += l * m1
+                    }
+                }
+                assert(c / a < 0.000001)
+                if h == 0 {
+                    assert(phase / m.sqrt(a * b) > 0.999 && m.abs_f64(a / b - 1.0) < 0.001)
+                } else {
+                    assert(b / a < 0.004)
+                }
+            }
+        }
+    }
+}

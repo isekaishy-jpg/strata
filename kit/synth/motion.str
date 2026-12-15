@@ -1,0 +1,311 @@
+//! Performance controls, harmonic banks and layered oscillator voices.
+//! Route identifiers are stable across text patches. Zero is a disabled slot.
+use std.math as m
+use core as d
+
+up let AMP: i64 = 1
+
+up let ENV: i64 = 2
+
+up let LFO: i64 = 3
+
+up let VELOCITY: i64 = 4
+
+up let KEY: i64 = 5
+
+up let MACRO: i64 = 6
+
+up let ACCENT: i64 = 7
+
+up let STRIKE: i64 = 8
+
+up let LFO2: i64 = 9
+
+up let PITCH: i64 = 1
+
+up let CUTOFF: i64 = 2
+
+up let DRIVE: i64 = 3
+
+up let SCAN: i64 = 4
+
+up let SPREAD: i64 = 5
+
+up let WARP: i64 = 6
+
+up let LEVEL: i64 = 7
+
+up let PAN: i64 = 8
+
+up let RESONANCE: i64 = 9
+
+up type Route = {
+    source: i64 = 0,
+    target: i64 = 0,
+    depth: f64 = 0.0,
+}
+
+up type Matrix = {
+    routes: [8]Route = [Route {  }; 8],
+    count: i64 = 0,
+}
+
+up fn Matrix.connect(self: *Matrix, source: i64, target: i64, depth: f64) -> bool {
+    if self.count >= 8 || source < 1 || source > 9 || target < 1 || target > 9 || !d.is_finite(depth) {
+        return false
+    }
+    self.routes[self.count] = Route { source: source, target: target, depth: depth }
+    self.count += 1
+    return true
+}
+
+up type Controls = {
+    value: [48]f64 = [0.0; 48],
+}
+
+up fn Matrix.eval(self: *Matrix, src: *Controls) -> Controls {
+    var dst = Controls {  }
+    loop i in 0..self.count {
+        let r = self.routes[i]
+        dst.value[r.target] += src.value[r.source] * r.depth
+    }
+    return dst
+}
+
+// Caller owns these phase-aligned, mipmapped frames. Build before playing.
+// A table can be filled with WaveFrame.build_harmonics or build_from_cycle.
+up type Frames = {
+    data: *d.WaveFrame,
+    count: i64,
+}
+
+up fn Frames.read(self: *Frames, scan: f64, phase: f64, hz: f64, sr: f64) -> f64 {
+    if self.count < 1 {
+        return 0.0
+    }
+    let u = d.clamp(scan, 0.0, 1.0) * (self.count - 1) as f64
+    let i = u as i64
+    let a = self.data[i].sample(phase, hz, sr)
+    if i + 1 >= self.count {
+        return a
+    }
+    return d.lerp(a, self.data[i + 1].sample(phase, hz, sr), u - i as f64)
+}
+
+up type Settings = {
+    model: i64 = 0,
+    drive: f64 = 1.8,
+    warp: f64 = 0.0,
+    spread: f64 = 0.7,
+    phase: f64 = 0.13,
+    sync_ratio: f64 = 1.0,
+    macro: f64 = 0.0,
+    rate2: f64 = 0.37,
+    feedback: f64 = 0.3,
+    transient: f64 = 0.5,
+    // Bits 1, 2 and 4 select foundation, texture and strike.
+    layers: i64 = 7,
+    tables: ?*Frames = null,
+    matrix: Matrix = Matrix {  },
+}
+
+up type Voice = {
+    p: f64 = 0.0,
+    left: f64 = 0.0,
+    right: f64 = 0.0,
+    carrier: f64 = 0.0,
+    prev: f64 = 0.0,
+    lp: f64 = 0.0,
+    last: f64 = 0.0,
+    write: i64 = 0,
+    count: i64 = 0,
+    seed: f64 = 0.0,
+    cut: [2]d.Svf = [d.Svf {  }; 2],
+    hp: [2]d.Svf = [d.Svf {  }; 2],
+    form: [2]d.Svf = [d.Svf {  }; 2],
+    notch: [2]d.Svf = [d.Svf {  }; 2],
+    ladder: d.LadderFilter = d.LadderFilter {  },
+    mono: d.Svf = d.Svf {  },
+    focus: d.Svf = d.Svf {  },
+    cleanup: d.DcBlocker = d.DcBlocker {  },
+}
+
+fn wrap(p: f64) -> f64 {
+    return p - m.floor(p)
+}
+
+fn sin(p: f64) -> f64 {
+    return m.sin(d.TAU * p)
+}
+
+fn saw(p: f64, dt: f64) -> f64 {
+    let x = wrap(p)
+    return 2.0 * x - 1.0 - d.poly_blep(x, dt)
+}
+
+fn pulse(p: f64, dt: f64, width: f64) -> f64 {
+    return saw(p, dt) - saw(p + width, dt)
+}
+
+up fn Voice.start(self: *Voice, cfg: *Settings, variation: f64) {
+    self.* = Voice {  }
+    self.seed = variation
+    self.left = wrap(cfg.phase + 0.038 * variation)
+    self.right = wrap(0.52 - cfg.phase - 0.026 * variation)
+}
+
+// Fractional delay. Guard unfilled samples on voice reuse.
+fn Voice.memory(self: *Voice, buf: *f32, delay: f64, input: f64, feedback: f64, damp: f64) -> f64 {
+    let n = d.clamp(delay, 2.0, 2046.0)
+    let i = n as i64
+    var v = 0.0
+    if self.count > i {
+        let index = 2048 + self.write - i
+        v = d.lerp(buf[index & 2047] as f64, buf[index - 1 & 2047] as f64, n - i as f64)
+    }
+    self.lp += (v - self.lp) * damp
+    buf[self.write] = d.clamp(input + feedback * self.lp, -2.0, 2.0) as f32
+    self.write = self.write + 1 & 2047
+    if self.count < 2048 {
+        self.count += 1
+    }
+    return v
+}
+
+// model 0 Reese, 1 acid, 2 industrial, 3 sub, 4 torn Reese,
+// 5 resampled comb, 6 string, 7 FM, 8 hard sync, 9 rumble.
+up fn Voice.play(self: *Voice, cfg: *Settings, buf: *f32, hz: f64, sr: f64, cut: f64, q: f64, cents: f64, drive: f64, warp: f64, scan: f64, amount: f64, strike: f64, age: f64, noise: f64, lfo: f64, accent: f64, velocity: f64) -> d.Stereo {
+    let id = cfg.model
+    let speed = d.clamp(hz / sr, 0.00001, 0.22)
+    let w = d.clamp(warp, 0.0, 1.0)
+    let depth = d.clamp(drive, 0.1, 12.0)
+    let fb = d.clamp(cfg.feedback, 0.0, 0.995)
+    let delta = d.cents_to_ratio(d.clamp(cents, -96.0, 96.0))
+    let dtl = speed / delta
+    let dtr = speed * delta
+    self.left = wrap(self.left + dtl)
+    self.right = wrap(self.right + dtr)
+    let ratio = d.clamp(cfg.sync_ratio, 1.0, 8.0)
+    self.carrier = wrap(self.carrier + ratio * speed)
+    self.p += speed
+    if self.p >= 1.0 {
+        self.p -= 1.0
+        self.carrier = self.p * ratio
+    }
+    let p = self.p
+    let s = sin(p)
+    let body = sin(p * 2.0 - 0.06)
+    let air = cfg.transient * strike * (0.25 + 0.75 * velocity)
+    let layers = cfg.layers
+    var bass = 0.54 * s + 0.135 * body
+    var mid = 0.0
+    var side = 0.0
+    var hit = air * (0.14 * noise + 0.25 * sin(6.0 * p))
+    var tilt = cut
+    if id == 1 {
+        // Resonant ladder evaluated twice per sample. Accent charges
+        // the filter independently of the sustained amplitude envelope.
+        var total = 0.0
+        let width = 0.38 + w * 0.19
+        let fc = d.clamp(cut + accent * strike * 2170.0, 48.0, sr * 0.36)
+        loop j in 0..2 {
+            let t = wrap(p - speed * 0.5 * (1 - j) as f64)
+            let x = d.lerp(saw(t, speed * 0.5), pulse(t, speed * 0.5, width), w)
+            let y = self.ladder.process(x * (0.7 + 0.65 * accent), fc, q, sr * 2.0)
+            total += 0.5 * d.soft_clip(y * depth * (1.0 + 0.62 * accent))
+        }
+        bass = 0.12 * s
+        mid = total * 1.55
+        hit *= 0.29
+    } else if id == 0 || id == 4 {
+        let l = saw(self.left, dtl) + 0.55 * pulse(2.0 * self.left, dtl * 2.0, 0.24 + 0.23 * w)
+        let r = saw(self.right, dtr) + 0.55 * pulse(2.0 * self.right, dtr * 2.0, 0.27 + 0.21 * w)
+        mid = 0.48 * (l + r) + 0.31 * saw(p, speed)
+        side = 0.48 * (l - r)
+        if id == 4 {
+            let bite = self.memory(buf, sr / (245.0 + 154.0 * w + 54.0 * lfo), mid, fb, 0.76)
+            mid += 0.65 * bite + 0.23 * sin(5.0 * p + mid * 0.23)
+        }
+    } else if id == 2 || id == 5 {
+        // Phase modulation with feedback and a short moving resonator.
+        // The native PM bank scans between hollow and bright spectra.
+        // With an external bank scan controls its frame instead.
+        let color = if cfg.tables == null { d.clamp(scan, 0.0, 1.0) - 0.30 } else { 0.0 }
+        let index = 0.12 + 0.31 * w + 0.09 * strike + 0.26 * color
+        let modulator = sin(p * 3.0 + 0.18 * sin(p * 7.0) + 0.12 * fb * self.prev)
+        self.prev = sin(p * 2.0 + index * modulator)
+        let source = self.prev + (0.48 + 0.38 * color) * sin(5.0 * p + 0.21 * sin(11.0 * p + 0.18 * modulator))
+        let ring = self.memory(buf, sr / (236.0 + 178.0 * w + 101.0 * lfo), source, fb, 0.62)
+        mid = if id == 5 { 0.52 * source - 0.69 * ring } else { 0.78 * source + 0.34 * ring }
+        side = 0.28 * (sin(self.left * 4.0 + 0.14 * modulator) - sin(self.right * 4.0 + 0.18 * modulator))
+        bass = 0.61 * s + 0.138 * body
+        hit = air * (0.38 * sin(3.0 * p + 0.3 * modulator) + 0.16 * noise)
+    } else if id == 3 {
+        bass = 0.86 * d.soft_clip(1.42 * s + 0.19 * body)
+        mid = 0.29 * sin(p * 3.0 + w * 0.11 * s)
+        hit *= 0.31
+    } else if id == 6 {
+        let excite = if age < 1.0 / hz { noise * (0.34 + 0.39 * velocity) } else { 0.0 }
+        let string = self.memory(buf, sr / hz - 0.48, excite, fb, 0.68 + 0.24 * w)
+        let pickup = string - self.last
+        self.last = string
+        mid = d.soft_clip(1.88 * string + 1.02 * pickup + 0.24 * body)
+        bass = 0.46 * s * m.exp(-age * 1.7)
+        hit += air * pickup * 0.34
+    } else if id == 7 {
+        let op = sin(2.0 * p + 0.17 * sin(5.0 * p + fb * 0.24 * self.prev))
+        self.prev = sin(p + (0.14 + 0.36 * strike + 0.12 * w) * op)
+        mid = self.prev + 0.21 * sin(4.0 * p + op * 0.19)
+    } else if id == 8 {
+        // Window the retrigger edge to keep the slave discontinuity small.
+        let win = d.smoothstep(p * 22.0) * d.smoothstep((1.0 - p) * 22.0)
+        mid = saw(self.carrier, speed * ratio) * win + 0.55 * pulse(p, speed, 0.21 + 0.27 * w)
+        side = 0.22 * (saw(self.left, dtl) - saw(self.right, dtr))
+    } else {
+        let dark = self.memory(buf, sr / (72.0 + 18.0 * lfo + 13.0 * (w - 0.37)), 0.6 * s + 0.18 * noise, fb, 0.09)
+        bass = 0.47 * s + 0.38 * dark
+        mid = dark + 0.31 * body
+    }
+    if (layers & 2) == 0 {
+        let y = self.cleanup.process((if (layers & 1) != 0 { bass } else { 0.0 }) + (if (layers & 4) != 0 { hit } else { 0.0 }))
+        return d.Stereo { l: y, r: y }
+    }
+    let tables = cfg.tables
+    if tables != null {
+        mid = d.lerp(mid, tables.read(scan, p + 0.055 * w * sin(p * 2.0), hz, sr), 0.64)
+    }
+    if (layers & 1) == 0 {
+        bass = 0.0
+    }
+    if (layers & 4) == 0 {
+        hit = 0.0
+    }
+    if id == 1 {
+        let y = self.cleanup.process(bass + mid + hit)
+        return d.Stereo { l: y, r: y }
+    }
+    var out = d.Stereo {  }
+    loop j in 0..2 {
+        let dir = if j == 0 { -1.0 } else { 1.0 }
+        let x = mid + side * dir * d.clamp(amount, 0.0, 1.5)
+        var raw = self.hp[j].process(x, if id == 6 { 76.0 } else { 142.0 }, 0.71, sr, d.FilterMode.Highpass)
+        if id == 2 || id == 4 || id == 5 {
+            let form = self.form[j].process(raw, 412.0 + w * 1152.0 + dir * 47.0, 1.95, sr, d.FilterMode.Bandpass)
+            let notch = self.notch[j].process(raw, 2100.0 - 980.0 * w, 1.15, sr, d.FilterMode.Notch)
+            raw = 0.64 * notch + 0.72 * form
+        }
+        let y = self.cut[j].process(d.soft_clip(raw * depth), tilt, q, sr, d.FilterMode.Lowpass)
+        let v = bass + 0.68 * y + hit
+        if j == 0 {
+            out.l = v
+        } else {
+            out.r = v
+        }
+    }
+    // Distortion can regenerate low sidebands even after pre-filtering.
+    let center = self.cleanup.process((out.l + out.r) * 0.5)
+    let diff = (out.l - out.r) * 0.5
+    let upper = self.mono.process(diff, 174.0, 0.71, sr, d.FilterMode.Highpass)
+    let stereo = self.focus.process(upper, 155.0, 0.71, sr, d.FilterMode.Highpass)
+    return d.Stereo { l: center + stereo, r: center - stereo }
+}

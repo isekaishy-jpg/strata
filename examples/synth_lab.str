@@ -2,7 +2,7 @@
 //!
 //! Modes:
 //! - Default (no args): Live Win32 window with real-time WASAPI audio (`kit.audio.engine`),
-//!   QWERTY piano (Z..M = C4..B4), Left/Right preset switcher (28 presets), Up/Down cutoff,
+//!   QWERTY piano (Z..M = C4..B4), Left/Right preset switcher, Up/Down cutoff,
 //!   [ / ] reverb mix, Space sustain, Esc quit.
 //! - `--smoke`: Unattended live Win32 window smoke test; exercises real event loop,
 //!   renders live oscilloscope/meters/controls, saves `examples/out/synth_music/synth_lab_screenshot.png`,
@@ -74,8 +74,11 @@ type LabState = {
     window: run.WindowId = 0,
     smoke: bool = false,
     frame_idx: i64 = 0,
-    preset_idx: i64 = 0,
-    cutoff_norm: f64 = 0.55,
+    preset_idx: i64 = 50,
+    octave: i64 = 36,
+    macro: f64 = 0.0,
+    notes: [12]i64 = [0;12],
+    cutoff_norm: f64 = -1.0,
     reverb_norm: f64 = 0.25,
     delay_norm: f64 = 0.15,
     sustain: bool = false,
@@ -97,7 +100,8 @@ fn LabState.apply_controls(self: *LabState) {
     // Thread-safe: NEVER write self.synth.active_patch directly while WASAPI audio thread reads it!
     let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.SetPatch, a: self.preset_idx })
     let cut = 180.0 * m.pow_f64(80.0, sc.clamp(self.cutoff_norm, 0.0, 1.0))
-    let _ = self.synth.cmd_ring.push(core_cmd_param(2, cut))
+    if self.cutoff_norm>=0.0 {let _ = self.synth.cmd_ring.push(core_cmd_param(2, cut))}
+    let _ = self.synth.cmd_ring.push(core_cmd_param(5,self.macro))
     let _ = self.synth.cmd_ring.push(core_cmd_param(3, self.reverb_norm))
     let _ = self.synth.cmd_ring.push(core_cmd_param(4, self.delay_norm))
 }
@@ -109,13 +113,14 @@ fn LabState.draw_ui(self: *LabState) {
     fill_rect(b, 0, 0, LAB_W, LAB_H, 18, 22, 30)
     // Header bar
     fill_rect(b, 0, 0, LAB_W, 44, 28, 36, 52)
-    // Preset indicator strip (28 segments)
+    // Preset indicator strip
     loop i in 0..seng.PRESET_COUNT {
-        let x = 20 + (i as i32) * 27
+        let step=(LAB_W-40)/(seng.PRESET_COUNT as i32)
+        let x = 20 + (i as i32) * step
         if i == self.preset_idx {
-            fill_rect(b, x, 12, 22, 20, 64, 208, 240)
+            fill_rect(b, x, 12, step-2, 20, 64, 208, 240)
         } else {
-            fill_rect(b, x, 14, 22, 16, 46, 58, 78)
+            fill_rect(b, x, 14, step-2, 16, 46, 58, 78)
         }
     }
 
@@ -137,7 +142,8 @@ fn LabState.draw_ui(self: *LabState) {
     fill_rect(b, 705, 210 - mr, 45, mr, 64, 220, 130)
 
     // Parameter sliders: Cutoff, Reverb, Delay, Sustain
-    let bars = [self.cutoff_norm, self.reverb_norm, self.delay_norm, if self.sustain { 1.0 } else { 0.0 }]
+    let cutoff=if self.cutoff_norm<0.0 {m.ln(seng.preset_by_index(self.preset_idx).cutoff_hz/180.0)/m.ln(80.0)} else {self.cutoff_norm}
+    let bars = [cutoff, self.reverb_norm, self.delay_norm, if self.sustain { 1.0 } else { 0.0 }]
     loop k in 0..4 {
         let y = 248 + (k as i32) * 24
         fill_rect(b, 20, y, 260, 16, 28, 34, 46)
@@ -176,7 +182,7 @@ fn LabState.ready(self: *LabState, cx: *run.Context) {
     }
     self.has_pix = true
     self.window = cx.app.create_window(run.WindowConfig {
-        title: "Strata Synth Instrument & Performance Lab — Z..M play, Left/Right preset, Esc quit",
+        title: "Strata Synth Instrument & Performance Lab — Z..M play, arrows preset/filter, -/+ octave, ,/. macro, F5/F9 save/load",
         width: LAB_W as i64,
         height: LAB_H as i64,
     }) catch {
@@ -217,16 +223,47 @@ fn LabState.event(self: *LabState, cx: *run.Context, ev: run.Event) {
             if key == run.SPACE {
                 self.sustain = !self.sustain
                 let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.Sustain, a: if self.sustain { 1 } else { 0 } })
+            } else if k==189 && self.octave>=24 {
+                self.octave-=12
+            } else if k==187 && self.octave<=84 {
+                self.octave+=12
+            } else if k==188 || k==190 {
+                self.macro=sc.clamp(self.macro+if k==188 {-0.1} else {0.1},-1.0,1.0)
+                self.apply_controls()
+            } else if k==116 {
+                var p=seng.preset_by_index(self.preset_idx)
+                p.design.macro=self.macro
+                if self.cutoff_norm>=0.0 {p.cutoff_hz=180.0*m.pow_f64(80.0,self.cutoff_norm)}
+                let text=p.to_text(&mem.heap)
+                defer mem.heap.free(text.ptr,text.len as u64,8)
+                let _=fs.write_file("synth_lab.spatch",text) catch {0}
+            } else if k==120 {
+                let bytes=fs.read_file("synth_lab.spatch",&mem.heap) catch {return}
+                defer mem.heap.free(bytes.ptr,bytes.len as u64,8)
+                let p=seng.Patch.from_text(bytes)
+                loop i in 0..seng.PRESET_COUNT {
+                    if sstr.eq(seng.preset_by_index(i).name,p.name) {
+                        self.preset_idx=i
+                        self.macro=p.design.macro
+                        self.cutoff_norm=sc.clamp(m.ln(p.cutoff_hz/180.0)/m.ln(80.0),0.0,1.0)
+                        self.apply_controls()
+                        break
+                    }
+                }
             } else if k == 37 { // Left
+                self.cutoff_norm= -1.0
                 self.preset_idx = (self.preset_idx + seng.PRESET_COUNT - 1) % seng.PRESET_COUNT
                 self.apply_controls()
             } else if k == 39 { // Right
+                self.cutoff_norm= -1.0
                 self.preset_idx = (self.preset_idx + 1) % seng.PRESET_COUNT
                 self.apply_controls()
             } else if k == 38 { // Up
+                if self.cutoff_norm<0.0 {self.cutoff_norm=sc.clamp(m.ln(seng.preset_by_index(self.preset_idx).cutoff_hz/180.0)/m.ln(80.0),0.0,1.0)}
                 self.cutoff_norm = sc.clamp(self.cutoff_norm + 0.08, 0.0, 1.0)
                 self.apply_controls()
             } else if k == 40 { // Down
+                if self.cutoff_norm<0.0 {self.cutoff_norm=sc.clamp(m.ln(seng.preset_by_index(self.preset_idx).cutoff_hz/180.0)/m.ln(80.0),0.0,1.0)}
                 self.cutoff_norm = sc.clamp(self.cutoff_norm - 0.08, 0.0, 1.0)
                 self.apply_controls()
             } else if k == 219 { // [
@@ -239,7 +276,8 @@ fn LabState.event(self: *LabState, cx: *run.Context, ev: run.Event) {
                 let s = key_to_semi(k)
                 if s >= 0 {
                     self.key_down[s] = true
-                    let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.NoteOn, a: 60 + s, x: 0.85, y: 0.0 })
+                    self.notes[s]=self.octave+s
+                    let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.NoteOn, a: self.notes[s], x: 0.85, y: 0.0 })
                 }
             }
             self.draw_ui()
@@ -249,7 +287,7 @@ fn LabState.event(self: *LabState, cx: *run.Context, ev: run.Event) {
             let s = key_to_semi(key as u32)
             if s >= 0 {
                 self.key_down[s] = false
-                let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.NoteOff, a: 60 + s })
+                let _ = self.synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.NoteOff, a: self.notes[s] })
                 self.draw_ui()
                 cx.app.request_redraw(self.window)
             }

@@ -1,0 +1,356 @@
+//! Offline rendering. The live mix and every pre-master tap come from the
+//! same pass, so a sidechain or round robin cannot diverge between stems.
+use std.mem
+use std.atomic as atom
+use std.sync
+use std.fs
+use std.time
+use std.fmt
+use std.str as s
+use kit.synth.catalog
+use kit.synth.instrument
+use kit.synth.archive
+use kit.synth.assets
+use kit.synth.values as v
+use kit.dsp.recording as rec
+use project
+use performance
+use transport
+
+up fn bundle(doc: *project.Document, lib: *catalog.Library, dir: str, issue: *v.Problem) -> bool {
+    var temp = mem.Arena.new(doc.alloc)
+    defer temp.destroy()
+    let root = fmt.format(&temp, "{}/instruments", dir)
+    if fs.exists(dir) {
+        return issue.fail(0, "Choose a new bundle directory")
+    }
+    fs.mkdir_all(root) catch {
+        return issue.fail(0, "Cannot create bundle")
+    }
+    loop i in 0..doc.piece.tracks.len {
+        let id = doc.piece.tracks.ptr[i].instrument
+        if id.len == 0 {
+            continue
+        }
+        var seen = false
+        loop j in 0..i {
+            if s.eq(doc.piece.tracks.ptr[j].instrument, id) {
+                seen = true
+            }
+        }
+        if seen {
+            continue
+        }
+        let p = lib.find(id)
+        if p == null {
+            return issue.fail(i + 1, "Missing instrument")
+        }
+        if !archive.copy(p, fmt.format(&temp, "{}/{}", root, id), archive.Variation { bundle: dir }, issue) {
+            return false
+        }
+    }
+    return doc.save(fmt.format(&temp, "{}/project.saudio", dir)) && assets.seal(doc.alloc, dir, issue) && assets.verify(doc.alloc, dir, issue)
+}
+
+up type Progress = {
+    frames: i64 = 0,
+    total: i64 = 0,
+    stop: i64 = 0,
+    done: i64 = 0,
+    target: rec.Target = rec.Target {  },
+    report: bool = false,
+}
+
+fn Progress.update(self: *Progress, n: i64) -> bool {
+    atom.store(&self.frames, n, atom.Order.Release)
+    return atom.load(&self.stop, atom.Order.Acquire) == 0
+}
+
+up fn Progress.percent(self: *Progress) -> i64 {
+    let n = atom.load(&self.total, atom.Order.Acquire)
+    if n <= 0 {
+        return 0
+    }
+    return atom.load(&self.frames, atom.Order.Acquire) * 100 / n
+}
+
+up fn Progress.cancel(self: *Progress) {
+    atom.store(&self.stop, 1, atom.Order.Release)
+}
+
+up fn Progress.finished(self: *Progress) -> bool {
+    return atom.load(&self.done, atom.Order.Acquire) != 0
+}
+
+up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i64, stems: bool, issue: *v.Problem, job: *Progress) -> ?rec.Stats {
+    defer atom.store(&job.done, 1, atom.Order.Release)
+    let a = doc.alloc
+    // An offline clock can run faster than disk prefetch. Keep live stream
+    // caches independent, including when exporting during playback.
+    var lookup = catalog.Library.init(a)
+    defer lookup.programs.free()
+    var owned = catalog.Library.init(a)
+    defer owned.free()
+    var resolved = bank
+    let lib = bank.library
+    if lib != null {
+        loop i in 0..doc.piece.tracks.len {
+            let id = doc.piece.tracks.ptr[i].instrument
+            if id.len == 0 || lookup.find(id) != null {
+                continue
+            }
+            let src = lib.find(id)
+            if src == null {
+                let _ = issue.fail(i + 1, "Missing instrument")
+                return null
+            }
+            if src.streaming && !s.eq(src.file, "draft.sinst") {
+                let copy = instrument.load_mode(a, src.folder, src.file, issue, true)
+                if copy == null {
+                    return null
+                }
+                owned.programs.push(copy)
+                lookup.programs.push(copy)
+            } else {
+                lookup.programs.push(src)
+            }
+        }
+        resolved.library = &lookup
+    }
+    let p = transport.prepare_mode(a, doc, resolved, 48000, issue, true)
+    if p == null {
+        return null
+    }
+    defer {
+        if p != null {
+            p.free()
+        }
+    }
+    let n = p.total_frames()
+    if n <= 0 || n > 128000000 || bits != 16 && bits != 24 && bits != 32 {
+        let _ = issue.fail(0, "Invalid duration or export format")
+        return null
+    }
+    var tmp = mem.Arena.new(a)
+    defer tmp.destroy()
+    let audio = mem.alloc_array[f32](a, n * 2)
+    defer mem.free_array[f32](a, audio, n * 2)
+    atom.store(&job.total, n, atom.Order.Release)
+    let outputs = if stems { 8 + p.plan.count } else { 0 }
+    var files = [""; 26]
+    var work = [""; 26]
+    var opened = 0
+    defer {
+        loop k in 0..opened {
+            if work[k].len > 0 {
+                let _ = fs.delete_file(work[k])
+            }
+        }
+    }
+    let id = time.now_ns()
+    loop k in 0..outputs {
+        let kind = if k < 4 { "group" } else if k < 8 { "return" } else { "track" }
+        let index = if k < 4 { k } else if k < 8 { k - 4 } else { k - 8 }
+        files[k] = fmt.format(&tmp, "{}.{}-{}.wav", path, kind, index + 1)
+        work[k] = fmt.format(&tmp, "{}.{}.writing", files[k], id)
+        if !rec.start_float(work[k], n, 48000) {
+            let _ = issue.fail(k + 1, "Cannot create stem")
+            return null
+        }
+        opened += 1
+    }
+    if !stems {
+        var pos = 0
+        loop pos < n {
+            if !job.update(pos) {
+                let _ = issue.fail(0, "Cancelled")
+                return null
+            }
+            let length = if n - pos > 4096 { 4096 } else { n - pos }
+            p.render_frames(&audio[2 * pos], length, pos)
+            pos += length
+        }
+    } else {
+        // Each stereo float chunk occupies 64 KiB per stem.
+        let chunk = 8192
+        let data = mem.alloc_array[f32](a, outputs * chunk * 2)
+        defer mem.free_array[f32](a, data, outputs * chunk * 2)
+        var base = 0
+        loop base < n {
+            if !job.update(base) {
+                let _ = issue.fail(0, "Cancelled")
+                return null
+            }
+            let count = if n - base > chunk { chunk } else { n - base }
+            loop j in 0..count {
+                let i = base + j
+                let y = p.tick()
+                audio[2 * i] = y.l as f32
+                audio[2 * i + 1] = y.r as f32
+                loop k in 0..outputs {
+                    let sample = if k < 4 { p.console.group_tap[k] } else if k < 8 { p.console.return_print[k - 4] } else { p.console.strip_tap[k - 8] }
+                    let pos = (k * chunk + j) * 2
+                    data[pos] = sample.l as f32
+                    data[pos + 1] = sample.r as f32
+                }
+            }
+            loop k in 0..outputs {
+                if !rec.push_float(work[k], &data[k * chunk * 2], count) {
+                    let _ = issue.fail(k + 1, "Cannot append stem")
+                    return null
+                }
+            }
+            base += count
+        }
+    }
+    if p.plan.faults + p.faults > 0 {
+        let _ = issue.fail(0, "Non-finite signal during render")
+        return null
+    }
+    if !job.update(n - 1) {
+        let _ = issue.fail(0, "Cancelled")
+        return null
+    }
+    let stats = rec.master(a, audio, n, job.target)
+    files[opened] = path
+    work[opened] = fmt.format(&tmp, "{}.{}.master", path, id)
+    opened += 1
+    if stats.invalid != 0 || !rec.write(a, work[opened - 1], audio, n, 48000, bits) {
+        let _ = issue.fail(0, "Cannot export master")
+        return null
+    }
+    if job.report {
+        let report = fmt.format(&tmp, "STRATA_RENDER 1\nframes={}\nrate=48000\nbits={}\npeak_quality=4\ntarget_enabled={}\ntarget_lufs={}\nceiling_dbtp={}\nmono={}\nlufs={}\ntrue_peak_linear={}\nmono_peak={}\novers={}\nfloat_stage_taps={}\n", n, bits, job.target.enabled, job.target.lufs, job.target.ceiling, job.target.mono, stats.lufs, stats.true_peak, stats.mono_peak, stats.overs, outputs)
+        files[opened] = fmt.format(&tmp, "{}.render", path)
+        work[opened] = fmt.format(&tmp, "{}.{}.writing", files[opened], id)
+        opened += 1
+        let size = fs.write_file(work[opened - 1], report) catch {
+            return null
+        }
+        if size != report.len {
+            return null
+        }
+    }
+    if !job.update(n - 1) {
+        let _ = issue.fail(0, "Cancelled")
+        return null
+    }
+    var backup = [""; 26]
+    var published = false
+    defer {
+        loop k in 0..opened {
+            if published {
+                if backup[k].len > 0 {
+                    let _ = fs.delete_file(backup[k])
+                }
+            } else {
+                if work[k].len == 0 {
+                    let _ = fs.delete_file(files[k])
+                }
+                if backup[k].len > 0 {
+                    fs.rename_file(backup[k], files[k]) catch {
+                    }
+                }
+            }
+        }
+    }
+    loop k in 0..opened {
+        if fs.is_dir(files[k]) {
+            let _ = issue.fail(k + 1, "Output is a directory")
+            return null
+        }
+        if fs.exists(files[k]) {
+            let old = fmt.format(&tmp, "{}.{}.previous", files[k], id)
+            fs.rename_file(files[k], old) catch {
+                let _ = issue.fail(k + 1, "Cannot replace output")
+                return null
+            }
+            backup[k] = old
+        }
+        fs.rename_file(work[k], files[k]) catch {
+            let _ = issue.fail(k + 1, "Cannot publish output")
+            return null
+        }
+        work[k] = ""
+    }
+    published = true
+    let _ = job.update(n)
+    return stats
+}
+
+up fn render(doc: *project.Document, bank: performance.Bank, path: str, bits: i64, stems: bool, issue: *v.Problem) -> ?rec.Stats {
+    var progress = Progress {  }
+    return deliver(doc, bank, path, bits, stems, issue, &progress)
+}
+
+up type Job = {
+    doc: *project.Document,
+    library: catalog.Library,
+    path: str,
+    bits: i64,
+    stems: bool,
+    issue: v.Problem = v.Problem {  },
+    progress: Progress = Progress {  },
+    stats: ?rec.Stats = null,
+    worker: sync.Thread = sync.Thread { handle: null },
+}
+
+up fn Job.wait(self: *Job) {
+    if self.worker.handle != null {
+        self.worker.join()
+        self.worker = sync.Thread { handle: null }
+    }
+}
+
+up fn Job.free(self: *Job) {
+    if self.worker.handle != null {
+        self.progress.cancel()
+        self.worker.join()
+    }
+    self.library.free()
+    self.doc.free()
+    (&mem.heap).free(self.path.ptr, self.path.len as u64, 8)
+    mem.free_array[Job](&mem.heap, self, 1)
+}
+
+fn run(ptr: *u8) -> u32 {
+    let job = ptr as *Job
+    job.stats = deliver(job.doc, performance.Bank { library: &job.library }, job.path, job.bits, job.stems, &job.issue, &job.progress)
+    return 0
+}
+
+up fn start(doc: *project.Document, lib: *catalog.Library, path: str, bits: i64, stems: bool, target: rec.Target, issue: *v.Problem) -> ?*Job {
+    let a = &mem.heap
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    let copy = project.decode(a, doc.snapshot(&temp), issue)
+    if copy == null {
+        return null
+    }
+    copy.locate(doc.root)
+    let job = mem.alloc_array[Job](a, 1)
+    job.* = Job { doc: copy, library: catalog.Library.init(a), path: fmt.format(a, "{}", path), bits: bits, stems: stems, progress: Progress { target: target, report: true } }
+    loop i in 0..doc.piece.tracks.len {
+        let id = doc.piece.tracks.ptr[i].instrument
+        if id.len == 0 || job.library.find(id) != null {
+            continue
+        }
+        let src = lib.find(id)
+        if src == null {
+            job.free()
+            return null
+        }
+        let p = instrument.load_mode(a, src.folder, src.file, issue, true)
+        if p == null {
+            job.free()
+            return null
+        }
+        job.library.programs.push(p)
+    }
+    job.worker = sync.spawn(run, job as *u8)
+    if job.worker.handle == null {
+        job.free()
+        return null
+    }
+    return job
+}

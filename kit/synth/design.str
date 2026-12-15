@@ -1,0 +1,472 @@
+//! Edit a manifest without modifying any of its dependencies. The output is
+//! always fed back through instrument.compile_text before publication.
+use std.mem
+use std.vec
+use std.str as s
+use std.fmt
+use kit.synth.control as knob
+use std.math as m
+use instrument as ins
+use modes
+use values as v
+use parameters as par
+use core as d
+
+up let SET: i64 = 0
+
+up let ADD: i64 = 1
+
+up let DUPLICATE: i64 = 2
+
+up let REPLACE: i64 = 3
+
+up let MOVE: i64 = 4
+
+up let DELETE: i64 = 5
+
+up type Edit = {
+    op: i64 = 0,
+    layer: i64 = 0,
+    other: i64 = 0,
+    engine: str = "subtractive",
+    // Replace the matching declaration or append if absent. Index counts
+    // declarations of the same kind, useful for repeated nodes and samples.
+    prefix: str = "",
+    row: str = "",
+    index: i64 = 0,
+}
+
+fn append(out: *vec.Vec[u8], row: str) {
+    if row.len == 0 {
+        return
+    }
+    loop i in 0..row.len {
+        out.push(row[i])
+    }
+    out.push(10)
+}
+
+fn global(row: str) -> bool {
+    let end = s.find_byte(row, 61)
+    if end == null {
+        return false
+    }
+    return v.one_of(row[0..end], "SINSTRUMENT id parent revision tags name category macro bind insert rack band bell compress chain fxmap switch articulations")
+}
+
+up fn engine(index: i64) -> str {
+    let names = ["subtractive", "fm4op", "additive", "wavetable", "pluck", "modal", "bowed_ensemble", "grand_piano", "supersaw", "phasedist", "drum", "hybrid", "graph", "stack", "motion"]
+    if index < 0 || index >= 15 {
+        return ""
+    }
+    return names[index]
+}
+
+fn fresh(out: *vec.Vec[u8], a: mem.Allocator, name: str, engine: str) {
+    if s.eq(engine, "graph") {
+        append(out, fmt.format(a, "layer={},graph", name))
+        append(out, "node=param,-1,-1,-1,0,0,0\nnode=sine,0,-1,-1,0,1,0\nnode=lowpass,1,-1,-1,3600,0.7,0\nnode=out,2,-1,-1,0,0,0")
+    } else {
+        append(out, fmt.format(a, "layer={},init.{}", name, engine))
+        append(out, "set=gain=0.28")
+    }
+}
+
+up fn rewrite(a: mem.Allocator, p: *ins.Program, edit: Edit) -> str {
+    let l = edit.layer
+    if l < 0 || l >= p.count || edit.op < 0 || edit.op > 5 || edit.op == DELETE && p.count == 1 || edit.op == MOVE && (edit.other < 0 || edit.other >= p.count) {
+        return ""
+    }
+    if (edit.op == ADD || edit.op == DUPLICATE) && p.count >= 8 {
+        return ""
+    }
+    var out = vec.Vec.new[u8](a)
+    var starts = [0; 9]
+    var pos = 0
+    var layers = 0
+    loop pos < p.text.len {
+        let at = pos
+        loop pos < p.text.len && p.text[pos] != 10 {
+            pos += 1
+        }
+        let row = s.trim(p.text[at..pos])
+        pos += 1
+        if s.starts_with(row, "layer=") {
+            starts[layers] = at
+            layers += 1
+        }
+        if layers == 0 || global(row) {
+            append(&out, row)
+        }
+    }
+    if layers != p.count {
+        return ""
+    }
+    if p.revision < 2 && !s.contains(p.text, "revision=") {
+        append(&out, "revision=2")
+    }
+    starts[layers] = p.text.len
+    var tag = "Voice"
+    loop k in 0..9 {
+        tag = fmt.format(a, "Voice{}", k + 1)
+        var found = false
+        loop i in 0..layers {
+            if s.eq(tag, p.layers[i].name) {
+                found = true
+            }
+        }
+        if !found {
+            break
+        }
+    }
+    let count = layers + (if edit.op == ADD || edit.op == DUPLICATE { 1 } else { 0 })
+    loop i in 0..count {
+        var src = i
+        if edit.op == MOVE {
+            if src == l {
+                src = edit.other
+            } else if src == edit.other {
+                src = l
+            }
+        }
+        if edit.op == DELETE && i == l {
+            continue
+        }
+        if edit.op == ADD && i == layers {
+            fresh(&out, a, tag, edit.engine)
+            continue
+        }
+        if edit.op == REPLACE && i == l {
+            fresh(&out, a, p.layers[i].name, edit.engine)
+            continue
+        }
+        let duplicate = edit.op == DUPLICATE && i == layers
+        if duplicate {
+            src = l
+        }
+        var cursor = starts[src]
+        var matches = 0
+        loop cursor < starts[src + 1] {
+            let begin = cursor
+            loop cursor < starts[src + 1] && p.text[cursor] != 10 {
+                cursor += 1
+            }
+            let row = s.trim(p.text[begin..cursor])
+            cursor += 1
+            if global(row) {
+                continue
+            }
+            if duplicate && s.starts_with(row, "layer=") {
+                let comma = s.find_byte(row, 44)
+                if comma == null {
+                    return ""
+                }
+                var t = [""; 3]
+                if v.split(row, 44, &t[0], 3) < 2 {
+                    return ""
+                }
+                append(&out, fmt.format(a, "layer={},{}", tag, t[1]))
+            } else if edit.op == SET && i == l && edit.prefix.len > 0 && s.starts_with(row, edit.prefix) {
+                matches += 1
+                if matches - 1 == edit.index {
+                    append(&out, edit.row)
+                } else {
+                    append(&out, row)
+                }
+            } else {
+                append(&out, row)
+            }
+        }
+        if edit.op == SET && i == l && matches <= edit.index {
+            append(&out, edit.row)
+        }
+    }
+    let result = fmt.format(a, "{}", out.ptr[0..out.len] as str)
+    out.free()
+    return result
+}
+
+up type Field = {
+    name: str,
+    unit: str = "",
+    key: str = "",
+    low: f64 = 0.0,
+    high: f64 = 1.0,
+    initial: f64 = 0.0,
+    value: f64 = 0.0,
+}
+
+up fn field(l: *ins.Layer, index: i64) -> Field {
+    let p = &l.voice
+    if index == 0 {
+        return Field { name: "Gain", key: "gain", initial: 0.3, high: 2.0, value: p.gain }
+    }
+    if index == 1 {
+        return Field { name: "Pan", key: "pan", low: -1.0, value: p.pan }
+    }
+    if index == 2 {
+        let param = knob.cutoff()
+        return Field { name: param.name, unit: param.unit, key: param.key, low: param.low, high: m.max_f64(20000.0, p.cutoff_hz), initial: param.initial, value: p.cutoff_hz }
+    }
+    if index == 3 {
+        return Field { name: "Resonance", unit: "Q", key: "resonance", low: 0.1, high: 12.0, initial: 0.71, value: p.resonance }
+    }
+    if index == 4 {
+        return Field { name: "Attack", unit: "s", key: "attack", high: 4.0, initial: 0.005, value: p.amp_env.attack_s }
+    }
+    if index == 5 {
+        return Field { name: "Decay", unit: "s", key: "decay", high: 6.0, initial: 0.15, value: p.amp_env.decay_s }
+    }
+    if index == 6 {
+        return Field { name: "Sustain", key: "sustain", initial: 0.7, value: p.amp_env.sustain }
+    }
+    if index == 7 {
+        return Field { name: "Release", unit: "s", key: "release", high: 8.0, initial: 0.2, value: p.amp_env.release_s }
+    }
+    if index == 8 {
+        return Field { name: "Key low", high: 127.0, value: l.key_lo as f64 }
+    }
+    if index == 9 {
+        return Field { name: "Key high", high: 127.0, value: l.key_hi as f64, initial: 127.0 }
+    }
+    if index == 10 {
+        return Field { name: "Velocity low", value: l.vel_lo }
+    }
+    if index == 11 {
+        return Field { name: "Velocity high", value: l.vel_hi, initial: 1.0 }
+    }
+    if index == 12 {
+        return Field { name: "Start", value: l.mod.start }
+    }
+    if index == 13 {
+        return Field { name: "Spread", value: l.mod.spread }
+    }
+    if index == 14 {
+        return Field { name: "Fine", unit: "ct", low: -100.0, high: 100.0, value: l.mod.cents }
+    }
+    if index == 15 {
+        return Field { name: "Drift", unit: "ct", high: 40.0, value: l.mod.drift }
+    }
+    return Field { name: "" }
+}
+
+up fn zone(a: mem.Allocator, i: i64, l: *ins.Layer, direct: bool) -> Edit {
+    return Edit { layer: i, prefix: "zone=", row: fmt.format(a, "zone={},{},{},{},{},{}", l.key_lo, l.key_hi, l.vel_lo, l.vel_hi, l.transpose, if direct { "direct" } else { "rack" }) }
+}
+
+up fn phase(a: mem.Allocator, i: i64, l: *ins.Layer, mode: i64) -> Edit {
+    let q = &l.mod
+    let modes = ["reset", "reset", "random", "free", "legato"]
+    return Edit { layer: i, prefix: "phase=", row: fmt.format(a, "phase={},{},{},{},{}", modes[mode], q.start, q.spread, q.cents, q.drift) }
+}
+
+up fn set(a: mem.Allocator, p: *ins.Program, i: i64, index: i64, value: f64) -> Edit {
+    var l = p.layers[i]
+    let f = field(&l, index)
+    let x = d.clamp(value, f.low, f.high)
+    if index < 8 {
+        return Edit { layer: i, prefix: fmt.format(a, "set={}=", f.key), row: fmt.format(a, "set={}={}", f.key, x) }
+    }
+    if index < 12 {
+        if index == 8 {
+            l.key_lo = m.round(x) as i64
+        }
+        if index == 9 {
+            l.key_hi = m.round(x) as i64
+        }
+        if index == 10 {
+            l.vel_lo = x
+        }
+        if index == 11 {
+            l.vel_hi = x
+        }
+        return zone(a, i, &l, l.direct)
+    }
+    if index == 12 {
+        l.mod.start = x
+    }
+    if index == 13 {
+        l.mod.spread = x
+    }
+    if index == 14 {
+        l.mod.cents = x
+    }
+    if index == 15 {
+        l.mod.drift = x
+    }
+    return phase(a, i, &l, l.mod.phase_mode)
+}
+
+up fn node_row(p: *ins.Program, layer: i64, node: i64) -> str {
+    var cur = -1
+    var n = 0
+    var it = s.lines(p.text)
+    loop {
+        let line = it.next()
+        if line == null {
+            break
+        }
+        let row = s.trim(line)
+        if s.starts_with(row, "layer=") {
+            cur += 1
+        }
+        if cur == layer && s.starts_with(row, "node=") {
+            if n == node {
+                return row[5..row.len]
+            }
+            n += 1
+        }
+    }
+    return ""
+}
+
+up fn connect(a: mem.Allocator, p: *ins.Program, layer: i64, node: i64, port: i64, source: i64) -> Edit {
+    var t = [""; 7]
+    if v.split(node_row(p, layer, node), 44, &t[0], 7) != 7 || port < 0 || port >= 3 {
+        return Edit { op: -1 }
+    }
+    t[port + 1] = fmt.format(a, "{}", source)
+    return Edit { layer: layer, index: node, prefix: "node=", row: fmt.format(a, "node={},{},{},{},{},{},{}", t[0], t[1], t[2], t[3], t[4], t[5], t[6]) }
+}
+
+up fn fm(a: mem.Allocator, p: *ins.Program, op: i64, k: i64) -> Field {
+    let patch = &p.layers[op].voice
+    let labels = ["2 to 1", "3 to 1", "4 to 1", "3 to 2", "4 to 2", "4 to 3"]
+    if k < 6 {
+        return Field { name: labels[k], key: fmt.format(a, "routing.edge[{}]", k), high: 12.0, value: patch.routing.edge[k] }
+    }
+    if k < 10 {
+        return Field { name: fmt.format(a, "Carrier {}", k - 5), key: fmt.format(a, "routing.output[{}]", k - 6), high: 2.0, value: patch.routing.output[k - 6] }
+    }
+    if k < 14 {
+        return Field { name: fmt.format(a, "Feedback {}", k - 9), key: fmt.format(a, "routing.feedback[{}]", k - 10), high: 3.0, value: patch.routing.feedback[k - 10] }
+    }
+    return Field { name: fmt.format(a, "Ratio {}", k - 13), key: fmt.format(a, "fm_r{}", k - 14), low: 0.01, high: 16.0, value: patch.fm_ratios[k - 14], initial: 1.0 }
+}
+
+up fn parameter(a: mem.Allocator, p: *ins.Program, i: i64, k: i64, zone_index: i64) -> Field {
+    let l = &p.layers[i]
+    if k >= 51 && k < 107 {
+        let op = (k - 51) / 14
+        let n = (k - 51) % 14
+        let q = l.mod.operators[op]
+        let e = q.envelope
+        if n == 2 {
+            let param = knob.index(op)
+            return Field { name: param.name, unit: param.unit, low: param.low, high: param.high, initial: param.initial, value: q.index }
+        }
+        let names = ["Fixed Hz", "Fine (ct)", "Index", "Output gain", "Velocity", "Key scale", "Attack", "Hold", "Decay", "Sustain", "Release", "Attack curve", "Decay curve", "Release curve"]
+        let vals = [q.hz, q.fine, q.index, q.carrier, l.mod.sensitivity[op], l.mod.key_scale[op], e.attack_s, e.hold_s, e.decay_s, e.sustain, e.release_s, e.curve, e.decay_curve, e.release_curve]
+        let highs = [20000.0, 1200.0, 12.0, 4.0, 2.0, 2.0, 4.0, 4.0, 8.0, 1.0, 8.0, 4.0, 4.0, 4.0]
+        let init = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.001, 0.0, 0.15, 0.7, 0.2, 1.0, 1.0, 1.0]
+        return Field { name: names[n], value: vals[n], low: if n == 1 { -1200.0 } else if n == 4 || n == 5 { -2.0 } else if n >= 11 { 0.25 } else { 0.0 }, high: highs[n], initial: init[n] }
+    }
+    if k >= 107 && k < 121 {
+        let second = k >= 114
+        let n = (k - 107) % 7
+        let q = if second { l.voice.stack_b } else { l.voice.stack_a }
+        let names = ["voices", "cents", "spread", "ratio", "phase", "scan", "warp"]
+        let values = [q.voices as f64, q.cents, q.spread, q.ratio, q.phase, q.scan, q.warp]
+        let lows = [1.0, -100.0, 0.0, 0.125, 0.0, 0.0, -1.0]
+        let highs = [7.0, 100.0, 1.0, 16.0, 1.0, 1.0, 1.0]
+        return Field { name: names[n], key: fmt.format(a, "stack_{}.{}", if second { "b" } else { "a" }, names[n]), value: values[n], low: lows[n], high: highs[n], initial: if n == 3 || n == 0 { 1.0 } else { 0.0 } }
+    }
+    if k < 16 {
+        return field(l, k)
+    }
+    if k < 34 {
+        return fm(a, p, i, k - 16)
+    }
+    if k == 34 {
+        return Field { name: "Amp hold", high: 2.0, value: l.voice.amp_env.hold_s }
+    }
+    if k == 35 {
+        return Field { name: "Attack curve", low: 0.25, high: 4.0, value: l.voice.amp_env.curve, initial: 1.0 }
+    }
+    if k == 36 {
+        return Field { name: "Decay curve", low: 0.25, high: 4.0, value: l.voice.amp_env.decay_curve, initial: 1.0 }
+    }
+    if k == 37 {
+        return Field { name: "Release curve", low: 0.25, high: 4.0, value: l.voice.amp_env.release_curve, initial: 1.0 }
+    }
+    let b = l.samples
+    if k >= 38 && k < 46 && b != null && zone_index >= 0 && zone_index < b.region_count {
+        let r = &b.regions[zone_index]
+        let names = ["Low key", "High key", "Min velocity", "Max velocity", "Fade in", "Fade out", "Tune (ct)", "Group"]
+        let values = [r.key_lo as f64, r.key_hi as f64, r.vel_lo, r.vel_hi, r.blend_in, r.blend_out, r.tune_cents, r.group as f64]
+        return Field { name: names[k - 38], low: if k == 44 { -1200.0 } else { 0.0 }, high: if k == 44 { 1200.0 } else if k == 45 { 7.0 } else if k < 40 { 127.0 } else { 1.0 }, value: values[k - 38] }
+    }
+    if k == 46 {
+        return Field { name: "Sub gain", high: 1.0, value: l.mod.sub }
+    }
+    if k == 47 {
+        return Field { name: "High pass (Hz)", high: 600.0, value: l.mod.crossover }
+    }
+    if k == 48 {
+        return Field { name: "Sub ratio", low: 0.125, high: 2.0, initial: 0.5, value: l.mod.sub_ratio }
+    }
+    if k == 49 {
+        return Field { name: "Sub phase", value: l.mod.sub_phase }
+    }
+    return Field { name: "" }
+}
+
+up fn change(a: mem.Allocator, p: *ins.Program, i: i64, k: i64, index: i64, value: f64) -> Edit {
+    let f = parameter(a, p, i, k, index)
+    let l = &p.layers[i]
+    let x = d.clamp(value, f.low, f.high)
+    if k == 50 || k >= 121 || k < 0 || f.name.len == 0 {
+        return Edit { layer: i }
+    }
+    if k >= 107 && k < 121 {
+        let prefix = fmt.format(a, "set={}=", f.key)
+        return Edit { layer: i, prefix: prefix, row: if (k - 107) % 7 == 0 { fmt.format(a, "{}{}", prefix, m.round(x) as i64) } else { fmt.format(a, "{}{}", prefix, x) } }
+    }
+    if k >= 51 && k < 107 {
+        let op = (k - 51) / 14
+        let n = (k - 51) % 14
+        let q = l.mod.operators[op]
+        let e = q.envelope
+        var z = [q.hz, q.fine, q.index, q.carrier, l.mod.sensitivity[op], l.mod.key_scale[op], e.attack_s, e.hold_s, e.decay_s, e.sustain, e.release_s, e.curve, e.decay_curve, e.release_curve]
+        z[n] = x
+        if n < 6 {
+            let prefix = fmt.format(a, "fm={},", op + 1)
+            return Edit { layer: i, prefix: prefix, row: fmt.format(a, "{}{},{},{},{},{},{}", prefix, z[0], z[1], z[2], z[3], z[4], z[5]) }
+        }
+        loop j in 11..14 {
+            if z[j] < 0.25 {
+                z[j] = d.clamp(z[11], 0.25, 4.0)
+            }
+        }
+        let prefix = fmt.format(a, "envelope=op{},", op + 1)
+        return Edit { layer: i, prefix: prefix, row: fmt.format(a, "{}{},{},{},{},{},{},{},{},{},{}", prefix, if e.beats { "beats" } else { "seconds" }, z[6], z[7], z[8], z[9], z[10], z[11], z[12], z[13], if e.looping { "loop" } else { "once" }) }
+    }
+    if k >= 4 && k < 8 || k >= 34 && k <= 37 {
+        let e = &l.voice.amp_env
+        var z = [e.attack_s, e.decay_s, e.sustain, e.release_s, e.hold_s, e.curve, e.decay_curve, e.release_curve]
+        z[if k < 8 { k - 4 } else { k - 30 }] = x
+        loop j in 5..8 {
+            if z[j] < 0.25 {
+                z[j] = d.clamp(z[5], 0.25, 4.0)
+            }
+        }
+        return Edit { layer: i, prefix: "envelope=amp,", row: fmt.format(a, "envelope=amp,{},{},{},{},{},{},{},{},{},{}", if e.beats { "beats" } else { "seconds" }, z[0], z[4], z[1], z[2], z[3], z[5], z[6], z[7], if e.looping { "loop" } else { "once" }) }
+    }
+    if k < 16 {
+        return set(a, p, i, k, x)
+    }
+    if k < 34 {
+        return Edit { layer: i, prefix: fmt.format(a, "set={}=", f.key), row: fmt.format(a, "set={}={}", f.key, x) }
+    }
+    if k < 46 {
+        var z = [0.0; 8]
+        loop j in 0..8 {
+            z[j] = parameter(a, p, i, j + 38, index).value
+        }
+        z[k - 38] = x
+        return Edit { layer: i, prefix: fmt.format(a, "edit_zone={},", index), row: fmt.format(a, "edit_zone={},{},{},{},{},{},{},{},{}", index, m.round(z[0]) as i64, m.round(z[1]) as i64, z[2], z[3], z[4], z[5], z[6], m.round(z[7]) as i64) }
+    }
+    var z = [l.mod.sub, l.mod.crossover, l.mod.sub_ratio, l.mod.sub_phase]
+    z[k - 46] = x
+    return Edit { layer: i, prefix: "foundation=", row: fmt.format(a, "foundation={},{},{},{}", z[0], z[2], z[3], z[1]) }
+}

@@ -1,0 +1,1503 @@
+//! A prepared instrument owns its manifest, patches and PCM. Use one stable
+//! allocation per instrument. All strings are views into those owned files.
+use kit.dsp.chain as dsp
+use std.mem
+use assets
+use kit.audio.stream_pool as shared
+use std.str as s
+use kit.synth.control as knob
+use std.math as m
+use std.fs
+use std.fmt
+use core as d
+use sampler as sm
+use motion
+use parameters as par
+use studio as st
+use patch
+use factory
+use patch_io
+use graph
+use modes
+use values as v
+use kit.synth.modes.EngineKind
+
+up let MAX_LAYERS: i64 = 8
+
+up type Layer = {
+    name: str = "",
+    label: str = "",
+    fade_in: f64 = 0.0,
+    fade_out: f64 = 0.0,
+    release_only: bool = false,
+    mechanical: bool = false,
+    min_hold: f64 = 0.0,
+    max_hold: f64 = 86400.0,
+    min_lift: f64 = 0.0,
+    max_lift: f64 = 1.0,
+    min_pedal: f64 = 0.0,
+    max_pedal: f64 = 1.0,
+    transition: i64 = 0,
+    min_interval: i64 = -127,
+    max_interval: i64 = 127,
+    articulation: i64 = 0,
+    voice: patch.Patch = patch.Patch {  },
+    nodes: ?*graph.GraphBuilder = null,
+    file: str = "",
+    file_owned: bool = false,
+    samples: ?*sm.SampleBank = null,
+    tables: [2]?*motion.Frames = [null; 2],
+    key_lo: i64 = 0,
+    key_hi: i64 = 127,
+    vel_lo: f64 = 0.0,
+    vel_hi: f64 = 1.0,
+    transpose: i64 = 0,
+    direct: bool = false,
+    group: i64 = 0,
+    budget: i64 = 0,
+    delay_ms: f64 = 0.0,
+    send: f64 = -1.0,
+    bypass_send: f64 = 0.0,
+    choke: i64 = 0,
+    chokes: i64 = 0,
+    choke_ms: f64 = 4.0,
+    inserts: dsp.Recipe = dsp.Recipe {  },
+    mod: par.Modulators = par.Modulators {  },
+}
+
+up type Binding = {
+    macro: i64 = 0,
+    owner: str = "",
+    bus: i64 = 8,
+    slot: i64 = 0,
+    id: i64 = 0,
+    field: i64 = 0,
+    range: par.Range = par.Range {  },
+    base: f64 = 0.0,
+}
+
+up type Program = {
+    pool: ?*shared.Pool = null,
+    bindings: [32]Binding = [Binding {  }; 32],
+    bound: i64 = 0,
+    folder: str = "",
+    file: str = "",
+    streaming: bool = false,
+    id: str = "",
+    name: str = "",
+    category: str = "",
+    tags: str = "",
+    parent: str = "",
+    revision: i64 = 1,
+    text: str = "",
+    exclusive: bool = false,
+    switches: [128]i64 = [-1; 128],
+    layers: [8]Layer = [Layer {  }; 8],
+    count: i64 = 0,
+    labels: [8]str = [""; 8],
+    names: [8]str = [""; 8],
+    defaults: [8]f64 = [0.0; 8],
+    macros: i64 = 0,
+    fxmaps: [12]par.Mapping = [par.Mapping {  }; 12],
+    fxcount: i64 = 0,
+    rack: st.Rack = st.Rack {  },
+    inserts: dsp.Recipe = dsp.Recipe {  },
+    processed: bool = false,
+    alloc: mem.Allocator,
+}
+
+up fn Program.free(self: *Program) {
+    let a = self.alloc
+    if self.file.len > 0 {
+        a.free(self.file.ptr, self.file.len as u64, 8)
+    }
+    loop i in 0..self.count {
+        let l = &self.layers[i]
+        let nodes = l.nodes
+        if nodes != null {
+            mem.free_array[graph.GraphBuilder](a, nodes, 1)
+        }
+        let b = l.samples
+        if b != null {
+            b.free()
+            mem.free_array[sm.SampleBank](a, b, 1)
+        }
+        loop j in 0..2 {
+            let frames = l.tables[j]
+            if frames != null {
+                loop k in 0..frames.count {
+                    frames.data[k].free()
+                }
+                mem.free_array[d.WaveFrame](a, frames.data, frames.count)
+                mem.free_array[motion.Frames](a, frames, 1)
+            }
+        }
+        if l.file_owned {
+            a.free(l.file.ptr, (l.file.len + 1) as u64, 8)
+        }
+    }
+    if self.folder.len > 0 {
+        a.free(self.folder.ptr, self.folder.len as u64, 8)
+    }
+    a.free(self.text.ptr, (self.text.len + 1) as u64, 8)
+    mem.free_array[Program](a, self, 1)
+}
+
+fn num(t: str) -> f64 {
+    let x = v.number(t)
+    if x == null {
+        return -1.0e12
+    }
+    return x
+}
+
+fn within(x: f64, min: f64, max: f64) -> bool {
+    return x >= min && x <= max
+}
+
+fn integer(x: f64, min: i64, max: i64) -> bool {
+    return within(x, min as f64, max as f64) && m.floor(x) == x
+}
+
+fn eq(a: str, b: str) -> bool {
+    return s.eq(a, b)
+}
+
+fn load_table(p: *Program, l: *Layer, path: str, which: i64, n: i64) -> bool {
+    if l.tables[which] != null {
+        return false
+    }
+    let a = p.alloc
+    var wav = sm.SampleData.load_wav(a, path) catch {
+        return false
+    }
+    defer wav.free()
+    let samples = wav.samples
+    if samples == null || wav.frames % n != 0 {
+        return false
+    }
+    let size = wav.frames / n
+    if size < 16 || size > 8192 {
+        return false
+    }
+    let frames = mem.alloc_array[motion.Frames](a, 1)
+    let data = mem.alloc_array[d.WaveFrame](a, n)
+    frames[0] = motion.Frames { data: data, count: n }
+    l.tables[which] = frames
+    let cycle = mem.alloc_array[f64](a, size)
+    defer mem.free_array[f64](a, cycle, size)
+    loop j in 0..n {
+        loop i in 0..size {
+            cycle[i] = samples[(j * size + i) * wav.channels] as f64
+        }
+        data[j] = d.WaveFrame.init(a)
+        data[j].build_from_cycle(cycle[0..size])
+    }
+    if which == 0 {
+        l.voice.design.tables = frames
+        l.voice.stack_a.table = frames
+    } else {
+        l.voice.stack_b.table = frames
+    }
+    return true
+}
+
+/// Unequal contiguous cycles. Align fundamentals and normalize spectral power
+/// before morphing in polar coordinates. The spectrum excludes DC.
+fn cycles(p: *Program, l: *Layer, path: str, which: i64, steps: i64, x: *f64, n: i64) -> bool {
+    if l.tables[which] != null || n < 2 || n > 17 || (n - 2) * steps + 1 > 64 {
+        return false
+    }
+    let a = p.alloc
+    var wave = sm.SampleData.load_wav(a, path) catch {
+        return false
+    }
+    defer wave.free()
+    let pcm = wave.samples
+    if pcm == null {
+        return false
+    }
+    let spectra = mem.alloc_array[d.Spectrum](a, n - 1)
+    defer mem.free_array[d.Spectrum](a, spectra, n - 1)
+    let tmp = mem.alloc_array[f64](a, 8192)
+    defer mem.free_array[f64](a, tmp, 8192)
+    loop j in 0..n - 1 {
+        if !integer(x[j], 0, wave.frames) || !integer(x[j + 1], 0, wave.frames) {
+            return false
+        }
+        let begin = x[j] as i64
+        let size = x[j + 1] as i64 - begin
+        if size < 16 || size > 8192 {
+            return false
+        }
+        var peak = 0.0
+        var mean = 0.0
+        loop i in 0..size {
+            tmp[i] = pcm[(begin + i) * wave.channels] as f64
+            mean += tmp[i]
+        }
+        loop i in 0..size {
+            tmp[i] -= mean / size as f64
+            peak = m.max_f64(peak, m.abs_f64(tmp[i]))
+        }
+        if peak < 0.00001 || m.abs_f64(tmp[0] - tmp[size - 1]) > peak * 1.8 {
+            return false
+        }
+        var spec = d.Spectrum.from_cycle(tmp[0..size])
+        var power = 0.0
+        loop k in 0..128 {
+            power += spec.amps[k] * spec.amps[k]
+        }
+        if !(power > 0.00000001) || spec.amps[0] < 0.03 * m.sqrt(power) {
+            return false
+        }
+        let phase = spec.phases[0]
+        loop k in 0..128 {
+            spec.phases[k] -= phase * (k + 1) as f64
+            spec.amps[k] /= m.sqrt(power)
+        }
+        spectra[j] = spec
+    }
+    let total = (n - 2) * steps + 1
+    let frames = mem.alloc_array[motion.Frames](a, 1)
+    let data = mem.alloc_array[d.WaveFrame](a, total)
+    frames[0] = motion.Frames { data: data, count: total }
+    loop j in 0..total {
+        let i = j / steps
+        var spec = spectra[i]
+        if i < n - 2 {
+            spec = spectra[i].morph(&spectra[i + 1], (j % steps) as f64 / steps as f64)
+        }
+        data[j] = d.WaveFrame.init(a)
+        data[j].build_spectrum(&spec)
+    }
+    l.tables[which] = frames
+    if which == 0 {
+        l.voice.design.tables = frames
+        l.voice.stack_a.table = frames
+    } else {
+        l.voice.stack_b.table = frames
+    }
+    return true
+}
+
+fn add_sample(p: *Program, l: *Layer, path: str, x: *f64, stream: bool, offline: bool) -> bool {
+    if l.voice.engine != EngineKind.Sampler || !integer(x[1], 0, 127) || !within(x[2], 0.0, 1.0) || !within(x[3], x[2], 1.0) || !integer(x[4], 0, 15) || !integer(x[5], 0, 31) {
+        return false
+    }
+    if l.samples == null {
+        let bank = mem.alloc_array[sm.SampleBank](p.alloc, 1)
+        bank[0] = sm.SampleBank.init(p.alloc)
+        l.samples = bank
+    }
+    let b = l.samples
+    if b == null || b.sample_count >= sm.MAX_SAMPLES {
+        return false
+    }
+    let pool = p.pool
+    var wav = sm.SampleData { alloc: p.alloc }
+    if stream && pool != null && !offline {
+        var temp = mem.Arena.new(p.alloc)
+        defer temp.destroy()
+        let file = pool.acquire(path, assets.digest(&temp, path))
+        if file == null {
+            return false
+        }
+        wav = sm.SampleData { alloc: p.alloc, stream: file, frames: file.frames, channels: file.ch, sample_rate: file.sr }
+    } else {
+        wav = if stream { sm.SampleData.disk_file(p.alloc, path, offline) catch {
+            return false
+        } } else { sm.SampleData.load(p.alloc, path) catch {
+            return false
+        } }
+    }
+    if wav.frames <= 0 {
+        wav.free()
+        return false
+    }
+    wav.prepare(3)
+    let idx = b.add_sample(wav)
+    return b.add_region(sm.SampleRegion { sample_idx: idx, root_key: x[1] as i64, vel_lo: x[2], vel_hi: x[3], rr_group: x[4] as i64, rr_index: x[5] as i64 }) >= 0
+}
+
+fn effect(p: *Program, k: str, t: *str, x: *f64, n: i64) -> bool {
+    let r = &p.rack
+    if eq(k, "chain") {
+        if n != 4 {
+            return false
+        }
+        let stages = ["transient", "split", "cabinet", "eq"]
+        var used = 0
+        loop i in 0..4 {
+            var j = 0
+            loop j < 4 && !eq(t[i], stages[j]) {
+                j += 1
+            }
+            if j == 4 || (used & 1 << j) != 0 {
+                return false
+            }
+            used = used | 1 << j
+            r.order[i] = j
+        }
+    } else if eq(k, "fxmap") {
+        if n != 3 || p.fxcount >= 12 {
+            return false
+        }
+        let dest = par.find_effect(t[1])
+        if dest < 0 || m.abs_f64(x[2]) > par.effect(dest).limit {
+            return false
+        }
+        var j = 0
+        loop j < p.macros && !eq(t[0], p.names[j]) {
+            j += 1
+        }
+        if j == p.macros {
+            return false
+        }
+        p.fxmaps[p.fxcount] = par.Mapping { macro: j, target: dest, depth: x[2] }
+        p.fxcount += 1
+    } else if eq(k, "rack") {
+        if n != 8 || !v.one_of(t[0], "1 2 4") || !v.one_of(t[1], "lr4 lr8 residual") || !within(x[2], 35.0, 500.0) || !within(x[3], x[2] + 50.0, 16000.0) || !within(x[4], 0.0, 800.0) || !within(x[5], 0.0, 1.0) || !within(x[6], -1.0, 2.0) || !within(x[7], 0.0, 4.0) {
+            return false
+        }
+        r.factor = x[0] as i64
+        r.crossover = if eq(t[1], "lr8") { st.Crossover.LR8 } else if eq(t[1], "lr4") { st.Crossover.LR4 } else { st.Crossover.Residual }
+        r.low_hz = x[2]
+        r.high_hz = x[3]
+        r.mono_hz = x[4]
+        r.cabinet = x[5]
+        r.attack = x[6]
+        r.output = x[7]
+    } else if eq(k, "bell") {
+        if n != 6 || !integer(x[0], 0, 3) || !within(x[1], 20.0, 20000.0) || !within(x[2], 0.5, 16.0) || !within(x[3], -24.0, 24.0) || !within(x[4], -24.0, 24.0) || !within(x[5], -96.0, 0.0) {
+            return false
+        }
+        r.bells[x[0] as i64] = st.Bell { hz: x[1], q: x[2], db: x[3], range_db: x[4], threshold_db: x[5] }
+    } else if eq(k, "band") {
+        if n != 7 || !integer(x[0], 0, 2) || !v.one_of(t[1], "tape fold hard diode harmonic") || !within(x[2], 0.0, 24.0) || !within(x[3], 0.0, 1.0) || !within(x[4], 0.0, 4.0) || !within(x[5], 0.0, 2.0) || !within(x[6], 0.0, 4.0) {
+            return false
+        }
+        let b = &r.bands[x[0] as i64]
+        b.drive = st.Drive { amount: x[2], mix: x[3], output: x[4] }
+        if eq(t[1], "fold") {
+            b.drive.shape = st.Shape.Fold
+        }
+        if eq(t[1], "diode") {
+            b.drive.shape = st.Shape.Diode
+        }
+        if eq(t[1], "harmonic") {
+            b.drive.shape = st.Shape.Harmonic
+        }
+        if eq(t[1], "hard") {
+            b.drive.shape = st.Shape.Hard
+        }
+        b.width = x[5]
+        b.gain = x[6]
+    } else if eq(k, "compress") {
+        if n != 6 || !integer(x[0], 0, 2) || !within(x[1], -96.0, 0.0) || !within(x[2], 1.0, 50.0) || !within(x[3], 0.0001, 1.0) || !within(x[4], 0.001, 5.0) || !within(x[5], 0.0, 1.0) {
+            return false
+        }
+        let b = &r.bands[x[0] as i64]
+        b.comp.enabled = true
+        b.comp.threshold_db = x[1]
+        b.comp.ratio = x[2]
+        b.comp.attack_s = x[3]
+        b.comp.release_s = x[4]
+        b.parallel = x[5]
+    } else {
+        return false
+    }
+    p.processed = true
+    return true
+}
+
+// Note graphs intentionally exclude variable-size delay buffers. Each
+// compiled voice resets in bounded time, independently of the other voices.
+fn node(b: *graph.GraphBuilder, t: *str, x: *f64, n: i64) -> bool {
+    if n != 7 {
+        return false
+    }
+    loop i in 1..4 {
+        if !integer(x[i], -1, 63) {
+            return false
+        }
+    }
+    loop i in 4..7 {
+        if m.abs_f64(x[i]) > 100000.0 {
+            return false
+        }
+    }
+    let names = ["param", "sine", "saw", "pulse", "noise", "add", "mul", "pm", "fold", "lowpass", "ladder", "morph", "clip", "pan", "out", "constant", "slew", "lfo", "gain", "highpass", "bandpass", "notch"]
+    let kinds = [graph.NodeKind.Param, graph.NodeKind.Osc, graph.NodeKind.Osc, graph.NodeKind.Osc, graph.NodeKind.Noise, graph.NodeKind.Add, graph.NodeKind.Multiply, graph.NodeKind.CrossPhase, graph.NodeKind.Wavefold, graph.NodeKind.Filter, graph.NodeKind.Filter, graph.NodeKind.FilterMorph, graph.NodeKind.SoftClip, graph.NodeKind.Pan, graph.NodeKind.OutStereo, graph.NodeKind.Const, graph.NodeKind.Slew, graph.NodeKind.Lfo, graph.NodeKind.Gain, graph.NodeKind.Filter, graph.NodeKind.Filter, graph.NodeKind.Filter]
+    loop i in 0..22 {
+        if eq(t[0], names[i]) {
+            if i == 0 && !integer(x[4], 0, 15) {
+                return false
+            }
+            var spec = graph.NodeSpec { kind: kinds[i], in0: x[1] as i64, in1: x[2] as i64, in2: x[3] as i64, v0: x[4], v1: x[5], v2: x[6] }
+            if i == 0 {
+                spec.param_idx = x[4] as i64
+            }
+            if i == 2 {
+                spec.osc_shape = d.OscShape.Saw
+            }
+            if i == 3 {
+                spec.osc_shape = d.OscShape.Pulse
+            }
+            if i == 19 {
+                spec.filter_mode = d.FilterMode.Highpass
+            }
+            if i == 20 {
+                spec.filter_mode = d.FilterMode.Bandpass
+            }
+            if i == 21 {
+                spec.filter_mode = d.FilterMode.Notch
+            }
+            if i == 10 {
+                spec.filter_mode = d.FilterMode.LadderLP
+            }
+            let _ = b.add(spec) catch {
+                return false
+            }
+            return true
+        }
+    }
+    return false
+}
+
+fn directive(resident: bool, p: *Program, dir: str, k: str, value: str, issue: *v.Problem, line: i64) -> bool {
+    if eq(k, "parent") && v.token(value) {
+        p.parent = value
+        return true
+    }
+    if eq(k, "tags") && value.len <= 256 {
+        p.tags = value
+        return true
+    }
+    if eq(k, "revision") && v.one_of(value, "1 2") {
+        p.revision = value[0] as i64 - 48
+        return true
+    }
+    if eq(k, "id") && p.id.len == 0 && v.token(value) {
+        p.id = value
+        return true
+    }
+    if eq(k, "name") && p.name.len == 0 && value.len > 0 && value.len < 96 {
+        p.name = value
+        return true
+    }
+    if eq(k, "category") && p.category.len == 0 && v.token(value) {
+        p.category = value
+        return true
+    }
+    var t = [""; 28]
+    let n = v.split(value, 44, &t[0], 28)
+    if n < 1 {
+        return false
+    }
+    var x = [0.0; 28]
+    loop i in 0..n {
+        x[i] = num(t[i])
+    }
+    // Resolved after all layers have been read. No name lookup while rendering.
+    if eq(k, "bind") && n == 10 && p.bound < 32 && integer(x[2], 1, 999999999) && v.one_of(t[3], "a b wet q") && v.one_of(t[4], "absolute offset") && within(x[5], -96000.0, 96000.0) && within(x[6], -96000.0, 96000.0) && within(x[7], 0.0, 1.0) && within(x[8], 0.0, 1.0) && x[8] > x[7] && within(x[9], 0.1, 8.0) {
+        loop j in 0..p.macros {
+            if eq(t[0], p.names[j]) {
+                let field = if eq(t[3], "a") { 0 } else if eq(t[3], "b") { 1 } else if eq(t[3], "wet") { 2 } else { 3 }
+                p.bindings[p.bound] = Binding { macro: j, owner: t[1], id: x[2] as i64, field: field, range: par.Range { lo: x[5], hi: x[6], start: x[7], end: x[8], power: x[9], absolute: eq(t[4], "absolute") } }
+                p.bound += 1
+                return true
+            }
+        }
+        return false
+    }
+    if eq(k, "articulations") && v.one_of(value, "exclusive additive") {
+        p.exclusive = eq(value, "exclusive")
+        return true
+    }
+    if eq(k, "switch") && n == 2 && integer(x[0], 0, 127) && integer(x[1], 0, 127) {
+        p.switches[x[0] as i64] = x[1] as i64
+        return true
+    }
+    if eq(k, "insert") {
+        return p.inserts.parse(&t[0], n)
+    }
+    if eq(k, "layer_fx") && p.count > 0 {
+        return p.layers[p.count - 1].inserts.parse(&t[0], n)
+    }
+    if eq(k, "macro") {
+        if n != 2 && n != 3 || p.macros >= 8 || !v.token(t[0]) || !within(x[1], 0.0, 1.0) {
+            return false
+        }
+        loop i in 0..p.macros {
+            if eq(t[0], p.names[i]) {
+                return false
+            }
+        }
+        p.labels[p.macros] = if n == 3 { t[2] } else { t[0] }
+        p.names[p.macros] = t[0]
+        p.defaults[p.macros] = x[1]
+        p.macros += 1
+        return true
+    }
+    if v.one_of(k, "rack band bell compress chain fxmap") {
+        return effect(p, k, &t[0], &x[0], n)
+    }
+    if eq(k, "layer") {
+        if n != 2 && n != 3 || p.count >= MAX_LAYERS || !v.token(t[0]) {
+            return false
+        }
+        loop i in 0..p.count {
+            if eq(p.layers[i].name, t[0]) {
+                return false
+            }
+        }
+        let l = &p.layers[p.count]
+        l.name = t[0]
+        l.label = if n == 3 { t[2] } else { t[0] }
+        p.count += 1
+        if s.starts_with(t[1], "init.") && t[1].len > 5 {
+            let eng = t[1][5..t[1].len]
+            let kind = modes.parse_engine_kind(eng)
+            if !eq(modes.engine_kind_name(kind), eng) {
+                return false
+            }
+            l.voice.engine = kind
+            if kind == EngineKind.Fm4Op {
+                l.voice.fm_algo = 6
+            }
+            return true
+        }
+        if eq(t[1], "graph") {
+            let b = mem.alloc_array[graph.GraphBuilder](p.alloc, 1)
+            b[0] = graph.GraphBuilder.init()
+            l.nodes = b
+            return true
+        }
+        if integer(x[1], 0, factory.PRESET_COUNT - 1) {
+            l.voice = factory.preset_by_index(x[1] as i64)
+            return true
+        }
+        if !v.token(t[1]) || t[1].len < 8 || !eq(t[1][t[1].len - 7..t[1].len], ".spatch") {
+            return false
+        }
+        let path = assets.path(p.alloc, dir, t[1])
+        defer p.alloc.free(path.ptr, path.len as u64, 8)
+        l.file = fs.read_file(path, p.alloc) catch {
+            return false
+        }
+        l.file_owned = true
+        var detail = v.Problem {  }
+        let q = patch_io.checked(l.file, &detail)
+        if q == null {
+            issue.patch_line = detail.line
+            return issue.fail(line, detail.reason)
+        }
+        l.voice = q
+        return true
+    }
+    if p.count == 0 {
+        return false
+    }
+    let l = &p.layers[p.count - 1]
+    if eq(k, "node") {
+        let b = l.nodes
+        if b == null {
+            return false
+        }
+        if n == 7 && v.one_of(t[0], "delay tableA tableB") {
+            loop j in 1..4 {
+                if !integer(x[j], -1, 63) {
+                    return false
+                }
+            }
+            loop j in 4..7 {
+                if !within(x[j], -96000.0, 96000.0) {
+                    return false
+                }
+            }
+            let delay = eq(t[0], "delay")
+            var spec = graph.NodeSpec { kind: if delay { graph.NodeKind.Delay } else { graph.NodeKind.Wavetable }, in0: x[1] as i64, in1: x[2] as i64, in2: x[3] as i64, v0: x[4], v1: x[5], v2: x[6] }
+            if delay {
+                var total = spec.v0
+                loop j in 0..b.count {
+                    if b.nodes[j].kind == graph.NodeKind.Delay {
+                        total += b.nodes[j].v0
+                    }
+                }
+                if spec.v0 <= 0.0 || total > 1000.0 || m.abs_f64(spec.v1) >= 1.0 {
+                    return false
+                }
+            } else {
+                spec.frames = l.tables[if eq(t[0], "tableA") { 0 } else { 1 }]
+            }
+            let _ = b.add(spec) catch {
+                return false
+            }
+            return true
+        }
+        return node(b, &t[0], &x[0], n)
+    }
+    if eq(k, "set") {
+        var pair = [""; 2]
+        if v.split(value, 61, &pair[0], 2) != 2 || v.one_of(pair[0], "SPATCH patch base engine") {
+            return false
+        }
+        var detail = v.Problem {  }
+        if !patch_io.apply(&l.voice, value, &detail) {
+            return issue.fail(line, detail.reason)
+        }
+        return true
+    }
+    if eq(k, "transition") && n == 3 && v.one_of(t[0], "all detached legato") && integer(x[1], -127, 127) && integer(x[2], x[1] as i64, 127) {
+        l.transition = if eq(t[0], "detached") { 1 } else if eq(t[0], "legato") { 2 } else { 0 }
+        l.min_interval = x[1] as i64
+        l.max_interval = x[2] as i64
+        return true
+    }
+    if eq(k, "trigger") && n == 4 && v.one_of(t[0], "press release keyup") && integer(x[1], 0, 127) && within(x[2], 0.0, 1.0) && within(x[3], 0.0, 1.0) {
+        l.mechanical = eq(t[0], "keyup")
+        l.release_only = !eq(t[0], "press")
+        l.articulation = x[1] as i64
+        l.fade_in = x[2]
+        l.fade_out = x[3]
+        return true
+    }
+    if eq(k, "layer_bus") && n == 5 && integer(x[0], 0, 7) && integer(x[1], 0, 64) && within(x[2], 0.0, 500.0) && within(x[3], 0.0, 2.0) && within(x[4], 0.0, 2.0) {
+        l.group = x[0] as i64
+        l.budget = x[1] as i64
+        l.delay_ms = x[2]
+        l.send = x[3]
+        l.bypass_send = x[4]
+        return true
+    }
+    if eq(k, "choke") && n == 3 && integer(x[0], 0, 15) && integer(x[1], 0, 65535) && within(x[2], 0.5, 500.0) {
+        l.choke = x[0] as i64
+        l.chokes = x[1] as i64
+        l.choke_ms = x[2]
+        return true
+    }
+    if eq(k, "zone") {
+        if n != 6 || !integer(x[0], 0, 127) || !integer(x[1], x[0] as i64, 127) || !within(x[2], 0.0, 1.0) || !within(x[3], x[2], 1.0) || !integer(x[4], -48, 48) || !v.one_of(t[5], "direct rack") {
+            return false
+        }
+        l.key_lo = x[0] as i64
+        l.key_hi = x[1] as i64
+        l.vel_lo = x[2]
+        l.vel_hi = x[3]
+        l.transpose = x[4] as i64
+        l.direct = eq(t[5], "direct")
+        return true
+    }
+    if eq(k, "cycles") && n >= 5 && v.token(t[0]) && integer(x[1], 0, 1) && integer(x[2], 1, 8) {
+        let path = assets.path(p.alloc, dir, t[0])
+        defer p.alloc.free(path.ptr, path.len as u64, 8)
+        return cycles(p, l, path, x[1] as i64, x[2] as i64, &x[3], n - 3)
+    }
+    if eq(k, "table") || v.one_of(k, "sample stream") {
+        if !v.token(t[0]) {
+            return false
+        }
+        let path = assets.path(p.alloc, dir, t[0])
+        defer p.alloc.free(path.ptr, path.len as u64, 8)
+        if v.one_of(k, "sample stream") {
+            let stream = eq(k, "stream")
+            if stream && !resident {
+                p.streaming = true
+            }
+            return n == 6 && add_sample(p, l, path, &x[0], stream, resident)
+        }
+        if n != 3 || !integer(x[1], 1, 16) || !integer(x[2], 0, 1) {
+            return false
+        }
+        let eng = l.voice.engine
+        if l.nodes == null && eng != EngineKind.Stack && (x[2] > 0.0 || eng != EngineKind.Motion && eng != EngineKind.Wavetable) {
+            return false
+        }
+        return load_table(p, l, path, x[2] as i64, x[1] as i64)
+    }
+    // A region refines the preceding sample. Key bounds are post-transpose.
+    if eq(k, "region") && n == 5 {
+        let samples = l.samples
+        if samples == null || samples.region_count < 1 {
+            return false
+        }
+        if !integer(x[0], 0, 127) || !integer(x[1], x[0] as i64, 127) || !within(x[2], -2400.0, 2400.0) || !within(x[3], 0.0, 4.0) || !within(x[4], -1.0, 1.0) {
+            return false
+        }
+        let r = &samples.regions[samples.region_count - 1]
+        r.key_lo = x[0] as i64
+        r.key_hi = x[1] as i64
+        r.tune_cents = x[2]
+        r.gain = x[3]
+        r.pan = x[4]
+        return true
+    }
+    if eq(k, "loop") && n == 3 {
+        let samples = l.samples
+        if samples == null || samples.region_count < 1 || !v.one_of(t[0], "forward pingpong") {
+            return false
+        }
+        let r = &samples.regions[samples.region_count - 1]
+        let frames = samples.samples[r.sample_idx].frames
+        if !within(x[1], 0.0, (frames - 2) as f64) || !within(x[2], x[1] + 2.0, frames as f64) {
+            return false
+        }
+        r.loop_mode = if eq(t[0], "forward") { sm.LoopMode.Forward } else { sm.LoopMode.PingPong }
+        r.loop_start = x[1] as i64
+        r.loop_end = m.ceil(x[2]) as i64
+        r.leading = x[1] - r.loop_start as f64
+        r.trailing = r.loop_end as f64 - x[2]
+        return true
+    }
+    if eq(k, "release_when") && n == 6 {
+        if !within(x[0], 0.0, 86400.0) || !within(x[1], x[0], 86400.0) || !within(x[2], 0.0, 1.0) || !within(x[3], x[2], 1.0) || !within(x[4], 0.0, 1.0) || !within(x[5], x[4], 1.0) {
+            return false
+        }
+        l.min_hold = x[0]
+        l.max_hold = x[1]
+        l.min_lift = x[2]
+        l.max_lift = x[3]
+        l.min_pedal = x[4]
+        l.max_pedal = x[5]
+        return true
+    }
+    if eq(k, "edit_zone") && n == 9 {
+        let b = l.samples
+        if b == null || !integer(x[0], 0, b.region_count - 1) || !integer(x[1], 0, 127) || !integer(x[2], x[1] as i64, 127) || !within(x[3], 0.0, 1.0) || !within(x[4], x[3], 1.0) || !within(x[5], 0.0, 1.0) || !within(x[6], 0.0, 1.0) || !within(x[7], -2400.0, 2400.0) || !integer(x[8], 0, 7) {
+            return false
+        }
+        let r = &b.regions[x[0] as i64]
+        r.key_lo = x[1] as i64
+        r.key_hi = x[2] as i64
+        r.vel_lo = x[3]
+        r.vel_hi = x[4]
+        r.blend_in = x[5]
+        r.blend_out = x[6]
+        r.tune_cents = x[7]
+        r.group = x[8] as i64
+        b.layered = true
+        return true
+    }
+    if eq(k, "take") && n == 2 {
+        let b = l.samples
+        if b == null || b.region_count < 1 || !v.one_of(t[0], "round weighted unique") || !v.one_of(t[1], "linked single") {
+            return false
+        }
+        b.layered = true
+        let r = &b.regions[b.region_count - 1]
+        r.unique = eq(t[0], "unique")
+        r.weighted = !eq(t[0], "round")
+        r.linked = eq(t[1], "linked")
+        return true
+    }
+    if eq(k, "region") && n == 15 {
+        let b = l.samples
+        if b == null || b.region_count < 1 || !integer(x[0], 0, 7) || !integer(x[1], 0, 127) || !integer(x[2], x[1] as i64, 127) || !within(x[3], -2400.0, 2400.0) || !within(x[4], 0.0, 2.0) || !within(x[5], 0.0, 4.0) || !within(x[6], -1.0, 1.0) || !within(x[7], 0.0, 24000.0) || !within(x[8], 0.0, 10.0) || !within(x[9], 0.0, 30.0) || !within(x[10], 0.0, 1.0) || !within(x[11], 0.0, 1.0) || !v.one_of(t[12], "forward reverse") || !v.one_of(t[13], "always sustain") || !within(x[14], 0.01, 50.0) {
+            return false
+        }
+        let r = &b.regions[b.region_count - 1]
+        b.layered = true
+        r.group = x[0] as i64
+        r.key_lo = x[1] as i64
+        r.key_hi = x[2] as i64
+        r.tune_cents = x[3]
+        r.tracking = x[4]
+        r.gain = x[5]
+        r.pan = x[6]
+        r.filter_hz = x[7]
+        r.attack = x[8]
+        r.release = x[9]
+        r.blend_in = x[10]
+        r.blend_out = x[11]
+        r.reverse = eq(t[12], "reverse")
+        r.sustain = eq(t[13], "sustain")
+        r.weight = x[14]
+        return true
+    }
+    if eq(k, "playback") && n == 4 {
+        let b = l.samples
+        if b == null || b.region_count == 0 {
+            return false
+        }
+        let r = &b.regions[b.region_count - 1]
+        let end = b.samples[r.sample_idx].frames
+        if !integer(x[0], 0, 3) || !integer(x[1], 0, end - 1) || !integer(x[2], x[1] as i64 + 1, end) || !integer(x[3], 0, (r.loop_end - r.loop_start) / 2) {
+            return false
+        }
+        if r.loop_mode != sm.LoopMode.OneShot && (x[1] as i64 > r.loop_start || x[2] as i64 < r.loop_end) {
+            return false
+        }
+        if x[3] > 0.0 && r.loop_mode != sm.LoopMode.Forward {
+            return false
+        }
+        r.quality = x[0] as i64
+        r.start_frame = x[1] as i64
+        r.end_frame = x[2] as i64
+        r.crossfade = x[3] as i64
+        return true
+    }
+    let cfg = &l.mod
+    let tone = &cfg.tone
+    if eq(k, "resonator") && n == 8 && within(x[0], 0.0, 1.0) && within(x[1], 0.125, 16.0) && within(x[2], 0.0, 0.5) && within(x[3], 0.01, 30.0) {
+        loop i in 4..8 {
+            if !within(x[i], 0.0, 1.0) {
+                return false
+            }
+        }
+        let a = &cfg.shell
+        a.mix = x[0]
+        a.ratio = x[1]
+        a.spread = x[2]
+        a.decay = x[3]
+        a.strike = x[4]
+        a.pickup = x[5]
+        a.hardness = x[6]
+        a.friction = x[7]
+        return true
+    }
+    if eq(k, "strike") && n == 7 && l.voice.engine == EngineKind.Drum && l.voice.drum_kind >= 9 && within(x[0], 0.0001, 0.08) && within(x[1], 0.0, 1.0) && within(x[2], 0.001, 1.0) && within(x[3], 0.0, 12.0) && within(x[4], 0.0, 1.0) && within(x[5], 0.0, 1.0) && within(x[6], 0.0, 1.0) {
+        let a = &l.voice.kit
+        a.expressive = true
+        a.contact = x[0]
+        a.hardness = x[1]
+        a.fall = x[2]
+        a.depth = x[3]
+        a.damping = x[4]
+        a.rim = x[5]
+        a.open = x[6]
+        return true
+    }
+    if eq(k, "course") && n == 3 && l.voice.engine == EngineKind.PluckString && within(x[0], -50.0, 50.0) && within(x[1], 0.0, 1.0) && within(x[2], 0.0, 0.8) {
+        cfg.course = x[0]
+        cfg.bridge = x[1]
+        cfg.stiffness = x[2]
+        return true
+    }
+    if eq(k, "section") && n == 4 && l.voice.engine == EngineKind.BowedEnsemble && integer(x[0], 1, 12) && within(x[1], 0.0, 1.0) && within(x[2], 0.0, 0.25) && within(x[3], 0.0, 50.0) {
+        cfg.players = x[0] as i64
+        cfg.seats = x[1]
+        cfg.human = x[2]
+        cfg.tune = x[3]
+        return true
+    }
+    if eq(k, "player") && n == 8 && l.voice.engine == EngineKind.BowedEnsemble && within(x[0], -3.0, 3.0) && within(x[1], 0.01, 4.0) && within(x[2], 0.0, 1.0) && within(x[3], 0.1, 2.0) && within(x[4], 0.0, 4.0) && within(x[5], 0.1, 2.0) && within(x[6], 0.0, 30.0) && within(x[7], 0.0, 5.0) {
+        let a = &cfg.physical
+        a.speed = x[0]
+        a.friction = x[1]
+        a.threshold = x[2]
+        a.embouchure = x[3]
+        a.air = x[4]
+        a.register = x[5]
+        a.tremolo = x[6]
+        a.vibrato = x[7]
+        return true
+    }
+    if eq(k, "piano") && n == 2 && l.voice.engine == EngineKind.GrandPiano && within(x[0], 0.0, 3.0) && within(x[1], 0.0, 1.0) {
+        cfg.hammer = x[0]
+        cfg.pedal_body = x[1]
+        return true
+    }
+    if eq(k, "motion") && n == 10 && tone.used < 3 && v.one_of(t[0], "sine triangle hold drift follower") && v.one_of(t[1], "note common") && v.one_of(t[2], "seconds beats") && within(x[3], 0.001, 128.0) && within(x[4], 0.0, 1.0) && within(x[5], 0.0, 120.0) && within(x[6], 0.0, 120.0) && within(x[7], 0.0, 10.0) && integer(x[8], 1, 2147483647) && v.one_of(t[9], "reset continue") {
+        let g = &tone.modes[tone.used]
+        tone.used += 1
+        g.shape = if eq(t[0], "sine") { 0 } else if eq(t[0], "triangle") { 1 } else if eq(t[0], "hold") { 2 } else if eq(t[0], "drift") { 3 } else { 4 }
+        g.common = eq(t[1], "common")
+        g.beats = eq(t[2], "beats")
+        g.rate = x[3]
+        g.phase = x[4]
+        g.delay = x[5]
+        g.fade = x[6]
+        g.slew = x[7]
+        g.seed = x[8] as i64
+        g.restart = eq(t[9], "reset")
+        return true
+    }
+    if eq(k, "variation") && n == 4 && integer(x[0], 1, 2147483647) && within(x[1], 0.0, 100.0) && within(x[2], 0.0, 1.0) && within(x[3], 0.0, 0.25) {
+        tone.seed = x[0] as i64
+        tone.detune = x[1]
+        tone.pan = x[2]
+        tone.delay = x[3]
+        return true
+    }
+    if eq(k, "filter") && n == 10 && tone.filters < 2 && within(x[0], 0.0, 2.0) && integer(x[1], 1, 2) && within(x[2], 15.0, 24000.0) && within(x[3], 0.5, 16.0) && within(x[4], -2.0, 2.0) && within(x[5], -24000.0, 24000.0) && within(x[6], 0.0, 16.0) && within(x[7], 0.0, 16.0) && within(x[8], 0.0, 1.0) && within(x[9], 0.0, 1.5) {
+        let f = &tone.poles[tone.filters]
+        tone.filters += 1
+        f.mode = x[0]
+        f.stages = x[1] as i64
+        f.hz = x[2]
+        f.q = x[3]
+        f.tracking = x[4]
+        f.depth = x[5]
+        f.pre = x[6]
+        f.post = x[7]
+        f.mix = x[8]
+        f.feedback = x[9]
+        return true
+    }
+    if eq(k, "parallel") && tone.filters == 2 && n == 1 && within(x[0], 0.0, 1.0) {
+        tone.parallel = x[0]
+        return true
+    }
+    if eq(k, "vowel") && n == 10 && within(x[0], 0.0, 1.0) && within(x[1], 0.0, 2.0) && within(x[2], 0.001, 5.0) && within(x[3], 0.001, 5.0) {
+        let b = &tone.vowel
+        b.mix = x[0]
+        b.noise = x[1]
+        b.decay = x[2]
+        b.attack = x[3]
+        loop i in 0..3 {
+            if !within(x[i + 4], 30.0, 20000.0) || !within(x[i + 7], 30.0, 20000.0) {
+                return false
+            }
+            b.start[i] = x[i + 4]
+            b.end[i] = x[i + 7]
+        }
+        return true
+    }
+    if eq(k, "partial") && n == 8 && l.voice.engine == EngineKind.Additive && integer(x[0], 1, 12) && within(x[1], 0.05, 64.0) && within(x[2], 0.0, 1.0) && within(x[3], 0.0, 4.0) && within(x[4], 0.0, 4.0) && within(x[5], 0.0, 80.0) && within(x[6], 0.0, 10.0) && within(x[7], 0.0, 1.0) {
+        let b = &tone.partials[x[0] as i64 - 1]
+        tone.spectral = true
+        b.ratio = x[1]
+        b.phase = x[2]
+        b.level = x[3]
+        b.destination = x[4]
+        b.decay = x[5]
+        b.attack = x[6]
+        b.noise = x[7]
+        return true
+    }
+    if eq(k, "envelope") && n == 11 && v.one_of(t[0], "amp mod op1 op2 op3 op4") && v.one_of(t[1], "beats seconds") && v.one_of(t[10], "loop once") {
+        loop i in 2..7 {
+            if !within(x[i], 0.0, 120.0) {
+                return false
+            }
+        }
+        loop i in 7..10 {
+            if !within(x[i], 0.25, 4.0) {
+                return false
+            }
+        }
+        if x[5] > 1.0 || eq(t[10], "loop") && x[2] + x[3] + x[4] <= 0.0 {
+            return false
+        }
+        let env = d.EnvParams { beats: eq(t[1], "beats"), attack_s: x[2], hold_s: x[3], decay_s: x[4], sustain: x[5], release_s: x[6], curve: x[7], decay_curve: x[8], release_curve: x[9], looping: eq(t[10], "loop") }
+        if eq(t[0], "amp") {
+            l.voice.amp_env = env
+        } else if eq(t[0], "mod") {
+            l.voice.mod_env = env
+        } else {
+            if l.voice.engine != EngineKind.Fm4Op || l.voice.fm_algo != 6 {
+                return false
+            }
+            let i = t[0][2] as i64 - 49
+            cfg.operators[i].enabled = true
+            cfg.operators[i].envelope = env
+        }
+        return true
+    }
+    if eq(k, "fm") && n == 7 && l.voice.engine == EngineKind.Fm4Op && l.voice.fm_algo == 6 && integer(x[0], 1, 4) && within(x[1], 0.0, 20000.0) && within(x[2], -1200.0, 1200.0) && within(x[3], knob.index(0).low, knob.index(0).high) && within(x[4], 0.0, 4.0) && within(x[5], -2.0, 2.0) && within(x[6], -2.0, 2.0) {
+        let i = x[0] as i64 - 1
+        let op = &cfg.operators[i]
+        op.enabled = true
+        op.hz = x[1]
+        op.fine = x[2]
+        op.index = x[3]
+        op.carrier = x[4]
+        cfg.sensitivity[i] = x[5]
+        cfg.key_scale[i] = x[6]
+        return true
+    }
+    if eq(k, "phase") && n == 5 && v.one_of(t[0], "reset random free legato") && within(x[1], 0.0, 1.0) && within(x[2], 0.0, 1.0) && within(x[3], -1200.0, 1200.0) && within(x[4], 0.0, 100.0) {
+        cfg.phase_mode = if eq(t[0], "reset") { 1 } else if eq(t[0], "random") { 2 } else if eq(t[0], "free") { 3 } else { 4 }
+        cfg.start = x[1]
+        cfg.spread = x[2]
+        cfg.cents = x[3]
+        cfg.drift = x[4]
+        return true
+    }
+    if eq(k, "foundation") && n == 4 && within(x[0], 0.0, 2.0) && within(x[1], 0.125, 4.0) && within(x[2], 0.0, 1.0) && within(x[3], 0.0, 600.0) {
+        cfg.foundation = true
+        cfg.sub = x[0]
+        cfg.sub_ratio = x[1]
+        cfg.sub_phase = x[2]
+        cfg.crossover = x[3]
+        l.voice.sub_mix = 0.0
+        return true
+    }
+    if eq(k, "response") && n == 4 && within(x[0], 0.05, 5.0) && within(x[1], 0.05, 5.0) && within(x[2], 0.0, 2.0) && within(x[3], 0.0, 48.0) {
+        l.voice.vel_curve = x[0]
+        cfg.color_curve = x[1]
+        cfg.tracking = x[2]
+        cfg.bend = x[3]
+        return true
+    }
+    if eq(k, "quality") && n == 1 && v.one_of(value, "1 2 4") {
+        cfg.quality = x[0] as i64
+        return true
+    }
+    if eq(k, "physical") && n == 5 && v.one_of(t[0], "bow reed lip") && l.voice.engine == EngineKind.BowedEnsemble && within(x[1], 0.0, 1.0) && within(x[2], 0.0, 1.0) && within(x[3], 0.001, 0.9) && within(x[4], 0.01, 0.99) {
+        let b = &cfg.physical
+        b.kind = if eq(t[0], "bow") { 1 } else if eq(t[0], "reed") { 2 } else { 3 }
+        b.blend = x[1]
+        b.pressure = x[2]
+        b.loss = x[3]
+        b.position = x[4]
+        return true
+    }
+    if eq(k, "mod") && (n == 4 || n == 5) && cfg.used < 16 {
+        let source = par.source(t[0])
+        let target = par.find(t[1])
+        if source < 0 || target <= 0 || !within(x[2], -par.describe(target).limit, par.describe(target).limit) {
+            return false
+        }
+        let r = &cfg.sources[cfg.used]
+        let shapes = ["linear", "square", "root", "absolute", "bipolar"]
+        var curve = -1
+        loop i in 0..5 {
+            if eq(t[3], shapes[i]) {
+                curve = i
+            }
+        }
+        if curve < 0 {
+            return false
+        }
+        r.source = source
+        r.target = target
+        r.depth = x[2]
+        r.shape = curve
+        if n == 5 {
+            loop j in 0..p.macros {
+                if eq(t[4], p.names[j]) {
+                    r.via = j
+                }
+            }
+            if r.via < 0 {
+                return false
+            }
+        }
+        cfg.used += 1
+        return true
+    }
+    if eq(k, "operator") && n == 5 && l.voice.engine == EngineKind.Fm4Op && integer(x[0], 1, 4) && within(x[1], 0.0, 10.0) && within(x[2], 0.0, 20.0) && within(x[3], -2.0, 2.0) && within(x[4], -2.0, 2.0) {
+        let op = x[0] as i64 - 1
+        cfg.attack[op] = x[1]
+        cfg.release[op] = x[2]
+        cfg.sensitivity[op] = x[3]
+        cfg.key_scale[op] = x[4]
+        return true
+    }
+    if eq(k, "grains_mode") && n == 4 && cfg.cloud && v.one_of(t[0], "hann tukey triangle") && within(x[1], 0.0, 1.0) && within(x[2], 0.0, 1200.0) && v.one_of(t[3], "freeze scan") {
+        cfg.window = if eq(t[0], "hann") { 0 } else if eq(t[0], "tukey") { 1 } else { 2 }
+        cfg.reverse = x[1]
+        cfg.pitch_random = x[2]
+        cfg.freeze = eq(t[3], "freeze")
+        return true
+    }
+    if eq(k, "cloud") && n == 4 && cfg.grain_ms > 0.0 && within(x[0], 1.0, 180.0) && within(x[1], 0.0, 500.0) && within(x[2], 0.0, 1.0) && within(x[3], 0.0, 1.0) {
+        cfg.cloud = true
+        cfg.density = x[0]
+        cfg.jitter = x[1]
+        cfg.scatter = x[2]
+        cfg.position = x[3]
+        return true
+    }
+    if eq(k, "grains") && n == 2 && l.voice.engine == EngineKind.Sampler && within(x[0], 4.0, 240.0) && within(x[1], 0.0, 4.0) {
+        cfg.grain_ms = x[0]
+        cfg.speed = x[1]
+        return true
+    }
+    if eq(k, "lfo") && n == 3 && within(x[0], 0.015625, 64.0) && within(x[1], 0.0, 1.0) && v.one_of(t[2], "sync note") {
+        cfg.lfo_beats = x[0]
+        cfg.phase = x[1]
+        cfg.sync = eq(t[2], "sync")
+        return true
+    }
+    if eq(k, "range") && n == 8 && cfg.routes < 12 && v.one_of(t[2], "absolute offset") && within(x[5], 0.0, 1.0) && within(x[6], 0.0, 1.0) && x[6] > x[5] && within(x[7], 0.1, 8.0) {
+        let dest = par.find(t[1])
+        let limit = par.describe(dest).limit
+        if dest == 0 || !within(x[3], -limit, limit) || !within(x[4], -limit, limit) {
+            return false
+        }
+        let absolute = eq(t[2], "absolute")
+        if absolute && dest != 2 && dest != 9 && dest != 8 && dest != 16 && dest != 17 && dest != 18 && dest != 46 && (dest < 32 || dest > 45) {
+            return false
+        }
+        loop j in 0..p.macros {
+            if eq(t[0], p.names[j]) {
+                cfg.maps[cfg.routes] = par.Mapping { macro: j, target: dest, ranged: true, range: par.Range { absolute: absolute, lo: x[3], hi: x[4], start: x[5], end: x[6], power: x[7] } }
+                cfg.routes += 1
+                return true
+            }
+        }
+        return false
+    }
+    if eq(k, "map") && n == 3 && cfg.routes < 12 {
+        let dest = par.find(t[1])
+        if dest == 0 || m.abs_f64(x[2]) > par.describe(dest).limit {
+            return false
+        }
+        loop j in 0..p.macros {
+            if eq(t[0], p.names[j]) {
+                cfg.maps[cfg.routes] = par.Mapping { macro: j, target: dest, depth: x[2] }
+                cfg.routes += 1
+                return true
+            }
+        }
+    }
+    if eq(k, "curve") && n >= 7 && n % 2 == 1 && cfg.count < 4 {
+        let dest = par.find(t[0])
+        if dest == 0 || m.abs_f64(x[1]) > par.describe(dest).limit || !v.one_of(t[2], "once loop sync") {
+            return false
+        }
+        let curve = &cfg.curves[cfg.count]
+        curve.target = dest
+        curve.depth = x[1]
+        curve.looping = !eq(t[2], "once")
+        curve.global = eq(t[2], "sync")
+        loop j in 0..(n - 3) / 2 {
+            if !curve.add(x[3 + j * 2], x[4 + j * 2]) {
+                return false
+            }
+        }
+        cfg.count += 1
+        return true
+    }
+    return false
+}
+
+up fn compatible(l: *Layer, target: i64) -> bool {
+    if target >= 26 && target <= 31 && (l.mod.grain_ms == 0.0 || target >= 29 && !l.mod.cloud) {
+        return false
+    }
+    if target == 47 {
+        return l.mod.tone.vowel.mix > 0.0 || l.mod.tone.spectral
+    }
+    if l.mod.tone.filters > 0 && (target == motion.CUTOFF || target == motion.RESONANCE) {
+        return true
+    }
+    let b = l.nodes
+    if b != null && (target == motion.PITCH || target == motion.CUTOFF || target == motion.RESONANCE) {
+        let index = if target == motion.PITCH { 0 } else if target == motion.CUTOFF { 3 } else { 8 }
+        loop i in 0..b.count {
+            if b.nodes[i].kind == graph.NodeKind.Param && b.nodes[i].param_idx == index {
+                return true
+            }
+        }
+        return false
+    }
+    if l.voice.engine == EngineKind.Motion && (l.voice.design.layers & 2) == 0 {
+        return target == motion.PITCH || target == motion.LEVEL || target == motion.PAN
+    }
+    if target == 46 {
+        return l.mod.foundation || l.mod.sub > 0.0
+    }
+    if target >= 32 && target <= 45 && l.voice.fm_algo != 6 {
+        return false
+    }
+    return par.supports(l.voice.engine, l.voice.design.model, l.tables[0] != null, target)
+}
+
+/// Preparation diagnostics. Conditions such as key switches and pedal depth
+/// are intentionally not silence tests. They can be met by a performer.
+up type Report = {
+    unused: i64 = 0,
+    static_count: i64 = 0,
+    clipped: i64 = 0,
+    silent: i64 = 0,
+    unsupported: i64 = 0,
+}
+
+up fn Program.audit(self: *Program) -> Report {
+    var r = Report {  }
+    var used = [false; 8]
+    loop i in 0..self.bound {
+        let b = &self.bindings[i]
+        used[b.macro] = true
+        if b.range.lo == b.range.hi {
+            r.static_count += 1
+        }
+        var recipe = &self.inserts
+        if b.bus < 8 {
+            recipe = &self.layers[b.bus].inserts
+        }
+        let x = recipe.slots[b.slot]
+        if x.bypass || x.wet == 0.0 && b.field != 2 {
+            r.silent += 1
+        }
+    }
+    loop j in 0..self.fxcount {
+        let b = &self.fxmaps[j]
+        used[b.macro] = true
+        if b.depth == 0.0 {
+            r.static_count += 1
+        }
+    }
+    loop i in 0..self.count {
+        let l = &self.layers[i]
+        if l.voice.gain == 0.0 || l.send == 0.0 && l.bypass_send == 0.0 {
+            r.silent += 1
+        }
+        let cfg = &l.mod
+        loop j in 0..cfg.used {
+            let src = &cfg.sources[j]
+            if src.via >= 0 {
+                used[src.via] = true
+            }
+            if src.depth == 0.0 {
+                r.static_count += 1
+            }
+            if !compatible(l, src.target) {
+                r.unsupported += 1
+            }
+        }
+        loop j in 0..cfg.routes {
+            let b = &cfg.maps[j]
+            used[b.macro] = true
+            if !compatible(l, b.target) {
+                r.unsupported += 1
+            }
+            if b.ranged && b.range.lo == b.range.hi || !b.ranged && b.depth == 0.0 {
+                r.static_count += 1
+            }
+            if !b.ranged || !b.range.absolute {
+                continue
+            }
+            let lo = m.min_f64(b.range.lo, b.range.hi)
+            let hi = m.max_f64(b.range.lo, b.range.hi)
+            if b.target == 8 && (lo >= 1.0 || hi <= -1.0) || b.target == 46 && (lo >= 2.0 || hi <= 0.0) || b.target == 2 && hi <= 0.0 {
+                r.clipped += 1
+            }
+        }
+    }
+    loop i in 0..self.macros {
+        if !used[i] {
+            r.unused += 1
+        }
+    }
+    return r
+}
+
+fn compile_owned(a: mem.Allocator, dir: str, file: str, text: str, issue: *v.Problem, resident: bool, pool: ?*shared.Pool) -> ?*Program {
+    issue.* = v.Problem {  }
+    let p = mem.alloc_array[Program](a, 1)
+    p[0] = Program { pool: pool, alloc: a, text: text, folder: fmt.format(a, "{}", dir), file: fmt.format(a, "{}", file) }
+    var keep = false
+    defer {
+        if !keep {
+            p.free()
+        }
+    }
+    var pos = 0
+    var line = 0
+    loop pos < text.len {
+        line += 1
+        let begin = pos
+        loop pos < text.len && text[pos] != 10 {
+            pos += 1
+        }
+        let last = if pos > begin && text[pos - 1] == 13 { pos - 1 } else { pos }
+        let entry = text[begin..last]
+        pos += 1
+        if line == 1 {
+            if !eq(entry, "SINSTRUMENT=1") {
+                let _ = issue.fail(line, "Expected SINSTRUMENT=1")
+                return null
+            }
+            continue
+        }
+        if entry.len == 0 || entry[0] == 35 {
+            continue
+        }
+        var j = 0
+        loop j < entry.len && entry[j] != 61 {
+            j += 1
+        }
+        if j == 0 || j + 1 >= entry.len {
+            let _ = issue.fail(line, "Expected key=value")
+            return null
+        }
+        let k = entry[0..j]
+        if !directive(resident, p, dir, k, entry[j + 1..entry.len], issue, line) {
+            let _ = issue.fail(line, if v.one_of(k, "layer sample table") { "Missing or invalid patch, sample, table or layer" } else { "Unknown directive, unsupported setting or invalid value" })
+            return null
+        }
+    }
+    if p.id.len == 0 || p.name.len == 0 || p.category.len == 0 || p.count == 0 {
+        let _ = issue.fail(line, "Require id, name, category and a layer")
+        return null
+    }
+    loop i in 0..p.count {
+        let l = &p.layers[i]
+        loop j in 0..i {
+            let sibling = &p.layers[j]
+            if sibling.group == l.group && sibling.budget != l.budget {
+                let _ = issue.fail(line, "Layers in a voice group must agree on its note limit")
+                return null
+            }
+        }
+        if l.voice.engine == EngineKind.Sampler && l.samples == null {
+            let _ = issue.fail(line, "Sampler layer needs at least one sample")
+            return null
+        }
+        let samples = l.samples
+        if samples != null && samples.layered && l.mod.grain_ms > 0.0 {
+            let _ = issue.fail(line, "Use separate layers for granular and grouped regions")
+            return null
+        }
+        if samples != null && l.mod.grain_ms > 0.0 {
+            loop j in 0..samples.region_count {
+                if samples.regions[j].loop_mode != sm.LoopMode.OneShot {
+                    let _ = issue.fail(line, "Granular layers require one-shot samples")
+                    return null
+                }
+            }
+        }
+        let b = l.nodes
+        if b != null {
+            if p.revision >= 2 && !b.ports() {
+                let _ = issue.fail(line, "Invalid graph connection or channel count")
+                return null
+            }
+            var plan = graph.compile(a, b, 48000) catch {
+                let _ = issue.fail(line, "Invalid or cyclic modular graph")
+                return null
+            }
+            plan.free()
+        }
+        let matrix = &l.voice.design.matrix
+        loop j in 0..matrix.count {
+            if !compatible(l, matrix.routes[j].target) {
+                let _ = issue.fail(line, "Unsupported patch route")
+                return null
+            }
+        }
+        loop j in 0..l.mod.used {
+            if l.mod.sources[j].source >= 13 + l.mod.tone.used || !compatible(l, l.mod.sources[j].target) {
+                let _ = issue.fail(line, "Unsupported modulation destination")
+                return null
+            }
+        }
+        if l.mod.physical.kind > 0 && l.voice.engine != EngineKind.BowedEnsemble {
+            let _ = issue.fail(line, "Physical driver requires a bowed or wind voice")
+            return null
+        }
+        loop j in 0..l.mod.routes {
+            if !compatible(l, l.mod.maps[j].target) {
+                let _ = issue.fail(line, "Unsupported macro destination")
+                return null
+            }
+        }
+        loop j in 0..l.mod.count {
+            if !compatible(l, l.mod.curves[j].target) {
+                let _ = issue.fail(line, "Unsupported curve destination")
+                return null
+            }
+        }
+    }
+    loop i in 0..p.count {
+        let l = &p.layers[i]
+        loop j in 0..l.mod.routes {
+            let r = &l.mod.maps[j]
+            let t = r.target
+            if !r.range.absolute {
+                continue
+            }
+            if t == 2 {
+                r.base = l.voice.cutoff_hz
+            }
+            if t == 8 {
+                r.base = l.voice.pan
+            }
+            if t == 9 {
+                r.base = l.voice.resonance
+            }
+            if t == 16 {
+                r.base = l.voice.osc2_mix
+            }
+            if t == 17 {
+                r.base = l.voice.ring_mix
+            }
+            if t == 18 {
+                r.base = l.voice.cross_pm
+            }
+            if t >= 32 && t < 38 {
+                r.base = l.voice.routing.edge[t - 32]
+            }
+            if t >= 38 && t < 42 {
+                r.base = l.voice.routing.output[t - 38]
+            }
+            if t >= 42 && t < 46 {
+                r.base = l.voice.routing.feedback[t - 42]
+            }
+            if t == 46 {
+                r.base = l.mod.sub
+            }
+        }
+    }
+    loop i in 0..p.bound {
+        let r = &p.bindings[i]
+        var recipe = &p.inserts
+        if !eq(r.owner, "master") {
+            loop j in 0..p.count {
+                if eq(p.layers[j].name, r.owner) {
+                    r.bus = j
+                    recipe = &p.layers[j].inserts
+                }
+            }
+            if r.bus == 8 {
+                let _ = issue.fail(line, "Unknown bind layer")
+                return null
+            }
+        }
+        var found = false
+        loop j in 0..recipe.n {
+            let slot = recipe.slots[j]
+            if slot.id != r.id {
+                continue
+            }
+            let limits = dsp.limits(slot.kind)
+            let lo = if r.field == 0 { limits[0] } else if r.field == 1 { limits[2] } else if r.field == 2 { 0.0 } else { 0.1 }
+            let hi = if r.field == 0 { limits[1] } else if r.field == 1 { limits[3] } else if r.field == 2 { 1.0 } else { 16.0 }
+            r.slot = j
+            r.base = if r.field == 0 { slot.a } else if r.field == 1 { slot.b } else if r.field == 2 { slot.wet } else { slot.q }
+            let base = if r.range.absolute { 0.0 } else { r.base }
+            found = hi > lo && (r.field != 3 || slot.kind == 3 && slot.revision == 2) && within(r.range.lo + base, lo, hi) && within(r.range.hi + base, lo, hi)
+        }
+        if !found {
+            let _ = issue.fail(line, "Unknown insert ID or invalid bind field/range")
+            return null
+        }
+    }
+    keep = true
+    return p
+}
+
+up fn compile_text(a: mem.Allocator, dir: str, source: str, issue: *v.Problem) -> ?*Program {
+    let raw = mem.alloc_bytes(a, source.len + 1)
+    mem.copy_bytes(raw, source.ptr, source.len)
+    raw[source.len] = 0
+    return compile_owned(a, dir, "draft.sinst", raw[0..source.len] as str, issue, false, null)
+}
+
+up fn load_shared(a: mem.Allocator, dir: str, file: str, issue: *v.Problem, resident: bool, pool: ?*shared.Pool) -> ?*Program {
+    issue.* = v.Problem {  }
+    if !v.token(file) {
+        let _ = issue.fail(0, "Use a filename relative to the instrument directory")
+        return null
+    }
+    let path = fmt.format(a, "{}/{}", dir, file)
+    defer a.free(path.ptr, path.len as u64, 8)
+    let text = fs.read_file(path, a) catch {
+        let _ = issue.fail(0, "Cannot read instrument")
+        return null
+    }
+    return compile_owned(a, dir, file, text, issue, resident, pool)
+}
+
+up fn load_mode(a: mem.Allocator, dir: str, file: str, issue: *v.Problem, resident: bool) -> ?*Program {
+    return load_shared(a, dir, file, issue, resident, null)
+}
+
+up fn load(a: mem.Allocator, dir: str, file: str, issue: *v.Problem) -> ?*Program {
+    return load_mode(a, dir, file, issue, false)
+}

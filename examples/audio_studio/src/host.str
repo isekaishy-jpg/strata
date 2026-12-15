@@ -1,0 +1,894 @@
+//! The device only copies stereo frames. A producer owns the live players,
+//! applies commands between blocks and publishes scope snapshots. Destructive
+//! edits swap prepared objects at a block boundary on the control thread.
+use std.mem
+use std.time
+use std.math as m
+use std.atomic as a
+use std.sync
+use kit.audio.job
+use kit.audio.wasapi
+use kit.music.input
+use kit.dsp.capture
+use kit.audio.core as audio
+use kit.music.transport as tr
+use kit.sfx.event as sound
+use kit.synth.core as d
+use kit.synth.sampler as sm
+use kit.dsp.chain as fx
+
+extern "kernel32.dll" fn SetThreadPriority(thread: ?*u8, priority: i32) -> i32
+
+up let PLAY: i64 = 1
+
+up let STOP: i64 = 2
+
+up let MACRO: i64 = 3
+
+up let LEVEL: i64 = 4
+
+up let MUTE: i64 = 5
+
+up let SOLO: i64 = 6
+
+up let SEND: i64 = 7
+
+up let SECTION: i64 = 8
+
+up let EFFECT: i64 = 9
+
+up let PARAM: i64 = 10
+
+up let MODE: i64 = 11
+
+up let REGION: i64 = 12
+
+up let END: i64 = 13
+
+up let OFFSET: i64 = 14
+
+up let ART: i64 = 15
+
+up let PEDAL: i64 = 16
+
+up let PAN: i64 = 17
+
+up let MONO: i64 = 18
+
+up let LISTEN: i64 = 19
+
+up let ENV: i64 = 20
+
+up let CUE: i64 = 21
+
+up let SEED: i64 = 22
+
+up type Monitor = {
+    key_late: i64 = 0,
+    key_delay: i64 = 0,
+    before: [1024]f32 = [0.0; 1024],
+    regions: [8]i64 = [0; 8],
+    macro: [8]f64 = [0.0; 8],
+    wave: [1024]f32 = [0.0; 1024],
+    cursor: i64 = 0,
+    left: f64 = 0.0,
+    right: f64 = 0.0,
+    track: [16]f64 = [0.0; 16],
+    gr: [16]f64 = [0.0; 16],
+    levels: [16]f64 = [0.0; 16],
+    position: i64 = 0,
+    playing: bool = false,
+    taken: i64 = 0,
+    overflow: bool = false,
+    pass: i64 = 0,
+    armed: bool = false,
+    queued: i64 = 0,
+    lag: i64 = 0,
+    cost: [4]i64 = [0; 4],
+    voices: i64 = 0,
+    stolen: i64 = 0,
+    skipped: i64 = 0,
+}
+
+// Device test telemetry, one bucket per second of delivered sound. Single
+// writer per counter. The main thread reads these after playback.
+up type Slice = {
+    song: i64 = 0,
+    keys: i64 = 0,
+    commands: i64 = 0,
+    worst: i64 = 0,
+    min_queue: i64 = 8192,
+    min_keys: i64 = 8192,
+    absent: i64 = 0,
+    key_worst: i64 = 0,
+    gap: i64 = 0,
+    missed: i64 = 0,
+    calls: i64 = 0,
+    deficit: i64 = 0,
+}
+
+up type Host = {
+    trace: bool = false,
+    last_callback: i64 = 0,
+    stats: [64]Slice = [Slice { }; 64],
+    motion: sound.Movement = sound.Movement {  },
+    port: input.Input,
+    recorder: capture.Recorder = capture.Recorder {  },
+    count_in: i64 = 0,
+    pulse: i64 = 24000,
+    music: *tr.Player,
+    event: *sound.Player,
+    sample: ?*sm.SampleData = null,
+    insert: ?*fx.Chain = null,
+    audition: ?*sm.SampleData = null,
+    audition_pos: i64 = 0,
+    listening: bool = false,
+    repeat: bool = false,
+    mode: i64 = 0,
+    moving: bool = false,
+    index: i64 = 0,
+    first: i64 = 0,
+    end: i64 = 0,
+    mono: bool = false,
+    volume: f64 = 0.66,
+    ring: d.CmdRing,
+    lock: i64 = 0,
+    live: Monitor = Monitor {  },
+    view: Monitor = Monitor {  },
+    worker: sync.Thread = sync.Thread { handle: null },
+    pipeline: tr.Pipeline = tr.Pipeline { },
+    keyboard: sync.Thread = sync.Thread { handle: null },
+    key_request: sync.Event = sync.Event { auto_reset: true },
+    // Separate auto-reset events prevent an idle worker from consuming
+    // its sibling's wakeup. Each FIFO has only one producer at a time.
+    wake: ?*u8 = null,
+    key_wake: ?*u8 = null,
+    key_join: ?*u8 = null,
+    key_active: i64 = 0,
+    key_missing: i64 = 0,
+    key_done: sync.Event = sync.Event { auto_reset: true },
+    key_read: i64 = 0,
+    key_pending: bool = false,
+    paired: i64 = 0,
+    stop: i64 = 0,
+    pause: i64 = 0,
+    park_depth: i64 = 0,
+    parked: sync.Event = sync.Event { auto_reset: true },
+    restart: sync.Event = sync.Event { auto_reset: true },
+    key_tap: [1024]f32 = [0.0; 1024],
+    key_cursor: i64 = 0,
+    keys: [16384]f32 = [0.0; 16384],
+    key_tail: i64 = 0,
+    probe_start: i64 = 0,
+    probe_onset: i64 = 0,
+    probe_elapsed: i64 = 0,
+    key_release: i64 = 0,
+    key_late: i64 = 0,
+    audio: [16384]f32 = [0.0; 16384],
+    head: i64 = 0,
+    tail: i64 = 0,
+    underruns: i64 = 0,
+    cancel: i64 = 0,
+}
+
+up fn Host.init(music: *tr.Player, event: *sound.Player) -> Host {
+    music.playing = false
+    music.looping = true
+    music.plan.profile = true
+    return Host { port: input.Input.init(), music: music, event: event, ring: d.CmdRing.init(&mem.heap) }
+}
+
+up fn Host.send(self: *Host, op: i64, track: i64, index: i64, value: f64, extra: f64) {
+    if !self.ring.push(d.SynthCmd { kind: d.CmdKind.SetParam, a: op, channel: track, b: index, x: value, y: extra }) {
+        a.store(&self.cancel, 1, a.Order.Release)
+    }
+}
+
+up fn Host.key(self: *Host, track: i64, note: i64, down: bool, level: f64) {
+    if !self.ring.push(d.SynthCmd { kind: if down { d.CmdKind.NoteOn } else { d.CmdKind.NoteOff }, a: note, channel: track, b: 1 + track * 128 + note, x: level }) {
+        a.store(&self.cancel, 1, a.Order.Release)
+    }
+}
+
+up fn Host.listen(self: *Host, sd: sm.SampleData) {
+    let prev = self.audition
+    if prev != null {
+        prev.free()
+        mem.free_array[sm.SampleData](&mem.heap, prev, 1)
+    }
+    let buf = mem.alloc_array[sm.SampleData](&mem.heap, 1)
+    buf[0] = sd
+    self.audition = buf
+    self.audition_pos = 0
+    self.listening = true
+    self.moving = false
+}
+
+fn Host.command(self: *Host, c: d.SynthCmd) {
+    let p = self.music
+    let t = c.channel
+    let b = c.b
+    let k = c.a
+    let x = c.x
+    if c.kind == d.CmdKind.NoteOn || c.kind == d.CmdKind.NoteOff {
+        let monitor = self.port.output(p)
+        monitor.plan.key(monitor.bank, t, b, k, x, c.kind == d.CmdKind.NoteOn)
+        return
+    }
+    let live = self.port.monitor
+    if live != null && (c.kind == d.CmdKind.AllNotesOff || k == STOP || k == MODE || k == PLAY && p.playing) {
+        live.plan.panic_keys()
+    }
+    if c.kind == d.CmdKind.AllNotesOff {
+        self.port.clear(p, p.position)
+        p.plan.panic_keys()
+        return
+    }
+    if k == STOP || k == MODE {
+        self.port.armed = false
+        self.count_in = 0
+        self.port.clear(p, p.position)
+    }
+    if k == MODE || k == STOP || k == PLAY {
+        self.listening = false
+    }
+    if k == MODE {
+        self.mode = b
+        self.moving = false
+        self.index = self.first
+        p.playing = false
+        p.plan.panic_keys()
+        return
+    }
+    if k == PLAY {
+        if self.mode == 0 {
+            p.playing = !p.playing
+            if !p.playing {
+                p.plan.sustain(p.bank, false)
+                p.plan.panic_keys()
+            }
+        } else {
+            self.moving = !self.moving
+            if self.moving {
+                self.index = self.first
+                self.event.trigger(self.event.event.seed)
+                let f = self.insert
+                if f != null {
+                    f.clear()
+                }
+            }
+        }
+        return
+    }
+    if k == STOP {
+        self.moving = false
+        self.index = self.first
+        p.restart(false)
+        p.playing = false
+        p.plan.sustain(p.bank, false)
+        return
+    }
+    if k == END {
+        self.event.stop()
+        return
+    }
+    if k == CUE && b >= 0 && b < self.event.event.count {
+        let cue = &self.event.event.cues[b]
+        if t == 0 {
+            cue.gain = x
+        } else if t == 1 {
+            cue.at = x
+        } else {
+            cue.hz = x
+        }
+        return
+    }
+    if k == SEED {
+        self.event.trigger(b)
+        self.moving = true
+        self.index = 0
+        return
+    }
+    if k == ENV {
+        if live != null {
+            live.plan.envelope(t, b, x, c.y)
+        }
+        p.plan.envelope(t, b, x, c.y)
+        return
+    }
+    if k == PARAM {
+        var ctl = self.event.event.params
+        if b == 0 {
+            ctl.speed = x
+        } else if b == 1 {
+            ctl.wear = x
+        } else if b == 2 {
+            ctl.force = x
+        } else {
+            ctl.direction = x
+        }
+        self.motion.log(ctl)
+        let _ = self.event.set(ctl)
+        return
+    }
+    if k == REGION {
+        self.first = b
+        self.end = x as i64
+        self.index = self.first
+        return
+    }
+    if k == MONO {
+        self.mono = x > 0.0
+        return
+    }
+    if k == LISTEN {
+        self.volume = x
+        return
+    }
+    if k == EFFECT {
+        let f = if self.mode == 2 { self.insert } else if self.mode == 1 { self.event.effect } else if t >= 0 && t <= 24 { p.chains[t] } else { null }
+        if f != null && b >= 0 && b < f.recipe.n {
+            var spec = f.recipe.slots[b]
+            if c.y == 0.0 {
+                spec.a = x
+            } else if c.y == 1.0 {
+                spec.b = x
+            } else if c.y == 2.0 {
+                spec.wet = x
+            } else {
+                spec.bypass = x > 0.0
+            }
+            let _ = f.set(b, spec)
+        }
+        return
+    }
+    if k == SECTION {
+        let _ = p.section(b)
+        return
+    }
+    if k == LEVEL {
+        if b == 1 {
+            p.touch(t, true, x)
+        } else if b == 2 {
+            p.touch(t, false, x)
+        } else {
+            p.fader(t, x)
+        }
+        return
+    }
+    if k == PEDAL {
+        let performer = self.port.output(p)
+        performer.plan.sustain(performer.bank, x > 0.0)
+        return
+    }
+    if t < 0 || t >= p.plan.count {
+        return
+    }
+    if k == MACRO {
+        if live != null {
+            let _ = live.plan.initial(t, -1, b, x)
+        }
+        let _ = p.plan.initial(t, -1, b, x)
+    }
+    if k == OFFSET {
+        if live != null {
+            let _ = live.plan.initial(t, b, c.y as i64, x)
+        }
+        let _ = p.plan.initial(t, b, c.y as i64, x)
+    }
+    if k == ART {
+        if live != null {
+            live.plan.articulation(t, b)
+        }
+        p.plan.articulation(t, b)
+    }
+    let strip = &p.console.strips[t]
+    if k == PAN {
+        strip.pan = x
+    }
+    if k == MUTE {
+        strip.mute = x > 0.0
+    }
+    if k == SOLO {
+        strip.solo = x > 0.0
+    }
+    if k == SEND && b >= 0 && b < 4 {
+        strip.send_lvl[b] = x
+    }
+}
+
+fn Host.commands(self: *Host, start: i64) {
+    var cmd = d.SynthCmd {  }
+    loop self.ring.pop(&cmd) {
+        self.command(cmd)
+    }
+    let p = self.music
+    if a.exchange(&self.cancel, 0, a.Order.AcqRel) != 0 {
+        self.port.clear(p, p.position)
+        p.plan.sustain(p.bank, false)
+        p.plan.panic_keys()
+    }
+    let ahead = start - a.load(&self.head, a.Order.Acquire)
+    if self.mode == 0 {
+        self.port.drain(p, ahead + p.console.latency_frames + p.plan.latency, 48000)
+    }
+}
+
+// Commands stay ordered on the producer. Once dispatched, the two players
+// have private voice, graph, rack and cursor state. Shared sample pages are
+// pinned by each reader. The device only reads published FIFO spans.
+fn Host.key_commands(self: *Host, read: i64, write: i64) {
+    let before = if self.trace { time.now_ns() } else { 0 }
+    self.commands(write)
+    if self.trace {
+        let _ = a.fetch_add(&self.stats[read / 48000 & 63].commands, time.now_ns() - before, a.Order.Relaxed)
+    }
+}
+
+fn Host.render_keys(self: *Host, read: i64) {
+    let p = self.port.monitor
+    if p == null { return }
+    let key_start = if self.trace { time.now_ns() } else { 0 }
+    var start = a.load(&self.key_tail, a.Order.Relaxed)
+    if start < read {
+        if self.key_release > 0 {
+            self.key_late += 1
+        }
+        start = read
+    }
+    p.plan.tap_track = self.port.track
+    loop j in 0..256 {
+        let i = 2 * (start + j & 8191)
+        var y = d.Stereo {  }
+        p.plan.tap = d.Stereo {  }
+        if self.mode == 0 && (p.plan.synth.active_voice_count > 0 || self.key_release > 0) {
+            // Observe the instrument output, including its own rack. Replaying
+            // the song bus graph here would add latency and double the CPU cost.
+            let cursor = p.plan.frame
+            y = p.plan.tick(p.bank, null, false)
+            p.plan.monitor_frames += p.plan.frame - cursor
+            p.plan.frame = cursor
+            if p.plan.synth.active_voice_count > 0 {
+                self.key_release = 96000
+            } else if self.key_release > 0 {
+                self.key_release -= 1
+            }
+            if self.mono {
+                y.l = 0.5 * (y.l + y.r)
+                y.r = y.l
+            }
+        }
+        self.key_tap[self.key_cursor] = ((p.plan.tap.l + p.plan.tap.r) * 0.5) as f32
+        self.key_cursor = self.key_cursor + 1 & 1023
+        if a.load(&self.probe_start, a.Order.Relaxed) > 0 && a.load(&self.probe_onset, a.Order.Relaxed) == 0 && m.abs_f64(y.l) + m.abs_f64(y.r) > 0.0001 {
+            a.store(&self.probe_onset, start + j + 1, a.Order.Release)
+        }
+        self.keys[i] = (y.l * self.volume) as f32
+        self.keys[i + 1] = (y.r * self.volume) as f32
+    }
+    a.store(&self.key_tail, start + 256, a.Order.Release)
+    if self.trace {
+        a.store(&self.key_active, if self.key_release > 0 { 1 } else { 0 }, a.Order.Release)
+        let stat = &self.stats[read / 48000 & 63]
+        let spent = time.now_ns() - key_start
+        let _ = a.fetch_add(&stat.keys, spent, a.Order.Relaxed)
+        if spent > a.load(&stat.key_worst, a.Order.Relaxed) {
+            a.store(&stat.key_worst, spent, a.Order.Relaxed)
+        }
+    }
+}
+
+up fn Host.monitor_block(self: *Host, read: i64, write: i64) {
+    if self.port.monitor != null {
+        self.key_commands(read, write)
+        self.render_keys(read)
+    }
+}
+
+// A single job may overlap an arrangement block. Join it before reading
+// voice meters, accepting commands, parking for an edit, or swapping players.
+fn keyboard_worker(arg: *u8) -> u32 {
+    let h = arg as *Host
+    loop {
+        h.key_request.wait()
+        if h.key_read < 0 { break }
+        // Refill for the whole duration of the arrangement block. A
+        // preempted mixer must not leave the independent monitor stranded.
+        // An auto-reset join request ends polling immediately on completion.
+        loop {
+            let read = a.load(&h.head, a.Order.Acquire)
+            loop i in 0..5 {
+                if a.load(&h.key_tail, a.Order.Relaxed) >= read + 1280 { break }
+                h.render_keys(read)
+            }
+            if wasapi.ev_wait2(h.key_join, h.key_wake, 10) == 0 { break }
+        }
+        h.key_done.set()
+    }
+    return 0
+}
+
+fn Host.block(self: *Host, start: i64) {
+    if self.port.monitor == null {
+        self.commands(start)
+    }
+    let p = self.music
+    let mon = &self.live
+    p.plan.tap_track = self.port.track
+    let piped = self.mode == 0 && self.count_in == 0 && self.pipeline.render(p)
+    loop j in 0..256 {
+        var y = d.Stereo {  }
+        p.plan.tap = d.Stereo {  }
+        let preview = self.audition
+        if self.listening && preview != null && self.mode == 2 {
+            y = preview.read_interp(self.audition_pos as f64)
+            self.audition_pos += 1
+            if self.audition_pos >= preview.frames {
+                self.listening = false
+            }
+        } else if self.mode == 0 {
+            if self.count_in > 0 {
+                let pos = (self.pulse - self.count_in % self.pulse) % self.pulse
+                y.l = m.sin(pos as f64 * 0.15) * 0.15 * m.exp(-0.004 * pos as f64)
+                y.r = y.l
+                self.count_in -= 1
+                if self.count_in == 0 {
+                    p.playing = true
+                    self.port.armed = true
+                }
+            } else if p.playing || p.plan.synth.active_voice_count > 0 || self.index > 0 {
+                if piped {
+                    y = self.pipeline.frames[j].output
+                    p.plan.tap = self.pipeline.frames[j].tap
+                } else {
+                    y = p.tick()
+                }
+                if p.playing || p.plan.synth.active_voice_count > 0 {
+                    self.index = 96000
+                } else {
+                    self.index -= 1
+                }
+            }
+        } else if self.moving {
+            if self.mode == 1 {
+                y = self.motion.tick(self.event)
+                self.index += 1
+                if self.event.released && self.event.release_ms >= self.event.event.tail {
+                    self.moving = false
+                }
+            } else {
+                let sample = self.sample
+                if sample != null && self.index >= 0 && self.index < self.end && self.index < sample.frames {
+                    y = sample.read_interp(self.index as f64)
+                }
+                let f = self.insert
+                if f != null {
+                    y = f.tick(y, -1.0)
+                }
+                self.index += 1
+                if self.repeat && self.index >= self.end {
+                    self.index = self.first
+                }
+                if self.index >= self.end + 48000 {
+                    self.moving = false
+                }
+            }
+        }
+        if self.mono {
+            y.l = 0.5 * (y.l + y.r)
+            y.r = y.l
+        }
+        mon.left = m.max_f64(mon.left * 0.99984, m.abs_f64(y.l))
+        mon.right = m.max_f64(mon.right * 0.99984, m.abs_f64(y.r))
+        mon.before[mon.cursor] = (0.5 * (p.plan.tap.l + p.plan.tap.r)) as f32
+        mon.wave[mon.cursor] = (0.5 * (y.l + y.r)) as f32
+        mon.cursor = mon.cursor + 1 & 1023
+        let i = (start + j & 8191) * 2
+        self.audio[i] = d.clamp(y.l * self.volume, -1.0, 1.0) as f32
+        self.audio[i + 1] = d.clamp(y.r * self.volume, -1.0, 1.0) as f32
+    }
+    if self.key_pending {
+        wasapi.ev_set(self.key_join)
+        self.key_done.wait()
+        self.key_pending = false
+    }
+    let performer = self.port.output(p)
+    if self.key_release > 0 && self.port.monitor != null {
+        loop i in 0..1024 {
+            mon.before[mon.cursor + i & 1023] = self.key_tap[self.key_cursor + i & 1023]
+        }
+    }
+    mon.regions = [0; 8]
+    mon.macro = [0.0; 8]
+    let track = self.port.track
+    if track >= 0 && track < p.plan.count {
+        let state = p.plan.tracks[track].state
+        if state != null {
+            mon.macro = state.macro
+        }
+        let voices = performer.plan.synth.voices
+        if voices != null {
+            loop i in 0..performer.plan.synth.max_voices {
+                let voice = &voices[i]
+                let b = voice.patch.source
+                if !voice.active || b == null || voice.track_id < 0 || voice.track_id / 8 != track {
+                    continue
+                }
+                let layer = voice.track_id % 8
+                if b.layered {
+                    loop j in 0..voice.zones.count {
+                        let head = &voice.zones.voices[j].head
+                        if !head.done && head.region_idx >= 0 {
+                            mon.regions[layer] |= 1 << head.region_idx
+                        }
+                    }
+                } else if !voice.samp_cur.done && voice.samp_cur.region_idx >= 0 {
+                    mon.regions[layer] |= 1 << voice.samp_cur.region_idx
+                }
+            }
+        }
+    }
+    mon.taken = self.port.n
+    mon.overflow = self.port.full
+    mon.armed = self.port.armed || self.count_in > 0
+    mon.pass = p.passes
+    mon.queued = start - a.load(&self.head, a.Order.Acquire)
+    mon.key_delay = a.load(&self.key_tail, a.Order.Acquire) - a.load(&self.head, a.Order.Acquire)
+    mon.key_late = self.key_late
+    mon.lag = p.console.latency_frames + p.plan.latency
+    mon.voices = p.plan.synth.active_voice_count
+    let monitor = self.port.monitor
+    if monitor != null {
+        mon.voices += monitor.plan.synth.active_voice_count
+    }
+    mon.stolen = p.plan.synth.stolen_notes
+    mon.skipped = p.plan.skipped
+    let count = p.plan.profiled
+    if count > 0 {
+        mon.cost = [p.plan.control_ns / count, p.plan.voices_ns / count, p.plan.layers_ns / count, p.routing_ns / count]
+    }
+    mon.position = if self.mode == 0 { p.position } else { self.index }
+    mon.playing = if self.mode == 0 { p.playing } else { self.moving || self.listening }
+    loop i in 0..16 {
+        mon.track[i] = p.console.rt[i].meter.peak_l
+        mon.levels[i] = p.console.strips[i].fader_db
+        mon.gr[i] = -p.console.rt[i].meter.gr_db
+        let inserts = p.chains[i]
+        if inserts != null {
+            loop j in 0..inserts.recipe.n {
+                if !inserts.recipe.slots[j].bypass {
+                    mon.gr[i] += inserts.reduction(j)
+                }
+            }
+        }
+    }
+    if a.compare_exchange(&self.lock, 0, 1, a.Order.AcqRel) == 0 {
+        self.view = mon.*
+        a.store(&self.lock, 0, a.Order.Release)
+    }
+}
+
+fn producer(arg: *u8) -> u32 {
+    let h = arg as *Host
+    loop a.load(&h.stop, a.Order.Acquire) == 0 {
+        if a.load(&h.pause, a.Order.Acquire) != 0 {
+            h.parked.set()
+            h.restart.wait()
+            continue
+        }
+        let write = a.load(&h.tail, a.Order.Relaxed)
+        let read = a.load(&h.head, a.Order.Acquire)
+        let monitor = h.port.monitor
+        let need_keys = monitor != null && a.load(&h.key_tail, a.Order.Relaxed) - read < (if h.music.playing { 1280 } else { 768 })
+        // The helper may have topped up the key FIFO during a busy song
+        // block. Still drain controls before the next block in that case.
+        if monitor != null && (need_keys || write - read < (if h.music.playing { 4608 } else { 1536 })) {
+            h.key_commands(read, write)
+        }
+        let ahead = if monitor == null && (h.port.handle != null || h.port.armed || h.count_in > 0) { 768 } else if h.mode == 0 && h.music.playing { 4608 } else { 1536 }
+        if monitor != null && h.keyboard.handle != null && h.mode == 0 && h.music.playing && write - read < ahead && (h.key_release > 0 || monitor.plan.synth.active_voice_count > 0) {
+            h.key_read = read
+            h.key_pending = true
+            let _ = a.fetch_add(&h.paired, 1, a.Order.Relaxed)
+            h.key_request.set()
+        } else if need_keys {
+            h.render_keys(read)
+            continue
+        }
+        if write - read >= ahead {
+            // A callback or a park request wakes us. A timeout also lets
+            // the producer notice control changes after device loss.
+            if h.wake != null {
+                let _ = wasapi.ev_wait(h.wake, 10)
+            } else {
+                job.sleep_ms(1)
+            }
+            continue
+        }
+        let before = if h.trace { time.now_ns() } else { 0 }
+        h.block(write)
+        a.store(&h.tail, write + 256, a.Order.Release)
+        if h.trace {
+            let stat = &h.stats[read / 48000 & 63]
+            let elapsed = time.now_ns() - before
+            let _ = a.fetch_add(&stat.song, elapsed, a.Order.Relaxed)
+            if elapsed > a.load(&stat.worst, a.Order.Relaxed) {
+                a.store(&stat.worst, elapsed, a.Order.Relaxed)
+            }
+        }
+    }
+    return 0
+}
+
+up fn Host.begin(self: *Host) -> bool {
+    // A failed helper spawn leaves the serial path usable.
+    let _ = self.pipeline.begin()
+    self.wake = wasapi.ev_new(false, false)
+    self.key_wake = wasapi.ev_new(false, false)
+    self.key_join = wasapi.ev_new(false, false)
+    if self.key_join != null && self.key_wake != null {
+        self.keyboard = sync.spawn(keyboard_worker, self as *u8)
+    }
+    self.worker = sync.spawn(producer, self as *u8)
+    // One level above normal for the three short-lived DSP jobs. Reserve
+    // the Pro Audio class for the endpoint. Leave process priority alone.
+    if self.worker.handle != null { let _ = SetThreadPriority(self.worker.handle, 1) }
+    if self.keyboard.handle != null { let _ = SetThreadPriority(self.keyboard.handle, 1) }
+    if self.pipeline.worker.handle != null { let _ = SetThreadPriority(self.pipeline.worker.handle, 1) }
+    return self.worker.handle != null
+}
+
+up fn Host.suspend(self: *Host) {
+    self.park_depth += 1
+    if self.park_depth > 1 { return }
+    if self.worker.handle != null {
+        a.store(&self.pause, 1, a.Order.Release)
+        wasapi.ev_set(self.wake)
+        self.parked.wait()
+    }
+    // Structural edits own the consumer while the worker is parked.
+    // Never discard a queued note-off or a pending controller release.
+    var pending = d.SynthCmd {  }
+    loop self.ring.pop(&pending) {
+        self.command(pending)
+    }
+}
+
+up fn Host.resume(self: *Host) {
+    if self.park_depth == 0 { return }
+    self.park_depth -= 1
+    if self.park_depth == 0 && self.worker.handle != null {
+        a.store(&self.pause, 0, a.Order.Release)
+        self.restart.set()
+    }
+}
+
+up fn Host.snapshot(self: *Host, mon: *Monitor) {
+    if a.compare_exchange(&self.lock, 0, 1, a.Order.AcqRel) == 0 {
+        mon.* = self.view
+        a.store(&self.lock, 0, a.Order.Release)
+    }
+}
+
+up fn Host.free(self: *Host) {
+    if self.worker.handle != null {
+        a.store(&self.stop, 1, a.Order.Release)
+        self.restart.set()
+        wasapi.ev_set(self.wake)
+        self.worker.join()
+    }
+    self.pipeline.free()
+    if self.keyboard.handle != null {
+        self.key_read = -1
+        self.key_request.set()
+        self.keyboard.join()
+    }
+    wasapi.ev_free(self.key_join)
+    wasapi.ev_free(self.key_wake)
+    wasapi.ev_free(self.wake)
+    let preview = self.audition
+    if preview != null {
+        preview.free()
+        mem.free_array[sm.SampleData](&mem.heap, preview, 1)
+    }
+    let monitor = self.port.monitor
+    if monitor != null {
+        monitor.free()
+        self.port.monitor = null
+    }
+    self.port.free()
+    self.recorder.free()
+    self.music.free()
+    self.event.free()
+    let insert = self.insert
+    if insert != null {
+        insert.free()
+    }
+    self.ring.free()
+}
+
+up fn Host.channels(self: *Host) -> i64 {
+    return 2
+}
+
+up fn Host.sample_rate(self: *Host) -> i64 {
+    return 48000
+}
+
+up fn Host.total_frames(self: *Host) -> i64 {
+    return -1
+}
+
+up fn Host.reset_to(self: *Host, frame: i64) -> void ! audio.AudioErr {
+    return ok()
+}
+
+up fn Host.render_frames(self: *Host, out: ?*f32, n: i64, start: i64) {
+    let h = a.load(&self.head, a.Order.Relaxed)
+    let t = a.load(&self.tail, a.Order.Acquire)
+    let keys = a.load(&self.key_tail, a.Order.Acquire)
+    let len = if t - h < n { t - h } else { n }
+    if self.trace {
+        let now = time.now_ns()
+        let stat = &self.stats[h / 48000 & 63]
+        let _ = a.fetch_add(&stat.calls, 1, a.Order.Relaxed)
+        if self.last_callback > 0 && now - self.last_callback > a.load(&stat.gap, a.Order.Relaxed) {
+            a.store(&stat.gap, now - self.last_callback, a.Order.Relaxed)
+        }
+        self.last_callback = now
+        if t - h < a.load(&stat.min_queue, a.Order.Relaxed) {
+            a.store(&stat.min_queue, t - h, a.Order.Relaxed)
+        }
+        if a.load(&self.key_active, a.Order.Acquire) != 0 {
+            if keys - h < a.load(&stat.min_keys, a.Order.Relaxed) {
+                a.store(&stat.min_keys, keys - h, a.Order.Relaxed)
+            }
+            if keys < h + len {
+                let missing = if keys <= h { len } else { h + len - keys }
+                let _ = a.fetch_add(&self.key_missing, missing, a.Order.Relaxed)
+                let _ = a.fetch_add(&stat.absent, missing, a.Order.Relaxed)
+            }
+        }
+        if len < n {
+            let _ = a.fetch_add(&stat.missed, 1, a.Order.Relaxed)
+            let _ = a.fetch_add(&stat.deficit, n - len, a.Order.Relaxed)
+        }
+    }
+    if len < n {
+        let _ = a.fetch_add(&self.underruns, 1, a.Order.Relaxed)
+    }
+    if out != null {
+        loop j in 0..len {
+            let i = 2 * (h + j & 8191)
+            out[2 * j] = self.audio[i]
+            out[2 * j + 1] = self.audio[i + 1]
+            if h + j < keys {
+                out[2 * j] = d.clamp((out[2 * j] + self.keys[i]) as f64, -1.0, 1.0) as f32
+                out[2 * j + 1] = d.clamp((out[2 * j + 1] + self.keys[i + 1]) as f64, -1.0, 1.0) as f32
+            }
+        }
+        loop j in len * 2..n * 2 {
+            out[j] = 0.0
+        }
+    }
+    let onset = a.load(&self.probe_onset, a.Order.Acquire)
+    if onset > 0 && onset <= h + len && onset <= keys && a.load(&self.probe_elapsed, a.Order.Relaxed) == 0 {
+        a.store(&self.probe_elapsed, time.now_ns() - a.load(&self.probe_start, a.Order.Acquire), a.Order.Release)
+    }
+    a.store(&self.head, h + len, a.Order.Release)
+    // Never lock or wait in the callback. SetEvent preserves a wakeup
+    // even when it races the producer's transition into the idle wait.
+    wasapi.ev_set(self.wake)
+    wasapi.ev_set(self.key_wake)
+}
+
+/// Synchronous preview for the window smoke test and machines with no device.
+up fn Host.preview(self: *Host, n: i64) {
+    loop j in 0..n {
+        if self.port.monitor != null {
+            self.monitor_block(0, 0)
+            a.store(&self.key_tail, 0, a.Order.Release)
+        }
+        self.block(0)
+    }
+}

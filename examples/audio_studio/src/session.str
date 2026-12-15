@@ -1,0 +1,1758 @@
+//! Studio documents and exports. No window or device dependencies.
+use std.mem
+use kit.music.input
+use std.fs
+use std.fmt
+use std.str as s
+use std.time
+use std.math as m
+use kit.synth.catalog
+use kit.synth.design
+use kit.synth.instrument as ins
+use kit.synth.archive
+use kit.synth.assets
+use kit.synth.values as v
+use kit.synth.sampler as sm
+use kit.synth.parameters as par
+use kit.synth.factory
+use kit.synth.core as d
+use kit.music.score
+use kit.music.midi
+use kit.music.arrangement as ar
+use kit.music.project
+use kit.music.bounce
+use kit.music.freeze
+use kit.music.timeline
+use kit.music.transport
+use kit.music.performance as perf
+use kit.dsp.recording as rec
+use kit.synth.mapping
+use kit.dsp.chain as fx
+use kit.sfx.event as sound
+use host
+
+up let root = "examples/audio_studio/projects"
+
+up let output = "examples/out/audio_studio"
+
+up let home = "examples/audio_studio/projects/Foundry.saudio"
+
+up let door = "examples/audio_studio/projects/Bulkhead.ssfx"
+
+up let rain = "examples/audio_studio/projects/Rain.ssfx"
+
+up fn folder(path: str) -> str {
+    var i = path.len
+    loop i > 0 {
+        i -= 1
+        if path[i] == 47 || path[i] == 92 {
+            return path[0..i]
+        }
+    }
+    return "."
+}
+
+type Stack = {
+    items: [24]str = [""; 24],
+    count: i64 = 0,
+}
+
+fn Stack.clear(self: *Stack) {
+    loop i in 0..self.count {
+        let x = self.items[i]
+        mem.free_array[u8](&mem.heap, x.ptr, x.len)
+    }
+    self.count = 0
+}
+
+fn Stack.store(self: *Stack, raw: str) {
+    if self.count == 24 {
+        let old = self.items[0]
+        mem.free_array[u8](&mem.heap, old.ptr, old.len)
+        loop i in 1..24 {
+            self.items[i - 1] = self.items[i]
+        }
+        self.count -= 1
+    }
+    self.items[self.count] = raw
+    self.count += 1
+}
+
+fn Stack.push(self: *Stack, doc: *project.Document) {
+    self.store(doc.snapshot(&mem.heap))
+}
+
+fn Stack.event(self: *Stack, e: *sound.Event) {
+    var temp = mem.Arena.new(&mem.heap)
+    defer temp.destroy()
+    let raw = e.snapshot(&temp)
+    let p = mem.alloc_array[u8](&mem.heap, raw.len)
+    mem.copy_bytes(p, raw.ptr, raw.len)
+    self.store(p[0..raw.len] as str)
+}
+
+type Take = {
+    settings: bool = false,
+    pcm: sm.SampleData,
+    edit: rec.Edit,
+    post: fx.Recipe,
+}
+
+type Takes = {
+    n: i64 = 0,
+    items: [6]?*Take = [null; 6],
+}
+
+fn Takes.drop(self: *Takes) {
+    if self.n == 0 {
+        return
+    }
+    let old = self.items[0]
+    if old != null {
+        if !old.settings {
+            old.pcm.free()
+        }
+        mem.free_array[Take](&mem.heap, old, 1)
+    }
+    self.n -= 1
+    loop i in 0..self.n {
+        self.items[i] = self.items[i + 1]
+    }
+}
+
+fn Takes.push(self: *Takes, data: sm.SampleData, edit: rec.Edit, post: fx.Recipe) {
+    if self.n == 6 {
+        self.drop()
+    }
+    let t = mem.alloc_array[Take](&mem.heap, 1)
+    t.* = Take { pcm: data, edit: edit, post: post }
+    self.items[self.n] = t
+    self.n += 1
+}
+
+// Temporary auditions own a separate document, renderer, histories and MIDI log.
+// Keep the production renderer intact, including its delay lines and loop state.
+type Parked = {
+    doc: *project.Document,
+    player: *transport.Player,
+    monitor: ?*transport.Player,
+    cache: ?freeze.Cache,
+    draft: ?*ins.Program,
+    editing: i64, compare: bool, dry: bool, mask: i64, trim: f64,
+    draft_undo: Stack, draft_redo: Stack, undo: Stack, redo: Stack, dirty: bool,
+    track: i64, bar: i64, layer: i64, bus: i64, slot: i64, base: i64, mode: i64,
+    macro: [8]f64, variation: archive.Variation,
+    punch: input.Punch, log: *input.Message, n: i64, full: bool,
+    route: [16]i64,
+}
+
+up type Studio = {
+    favorites: [96]str = [""; 96],
+    favorite_count: i64 = 0,
+    cache: ?freeze.Cache = null,
+    takes: Takes = Takes {  },
+    future: Takes = Takes {  },
+    draft: ?*ins.Program = null,
+    editing: i64 = -1,
+    draft_undo: Stack = Stack {  },
+    draft_redo: Stack = Stack {  },
+    compare: bool = false,
+    dry: bool = false,
+    mask: i64 = 255,
+    trim: f64 = 0.0,
+    effects_undo: Stack = Stack {  },
+    effects_redo: Stack = Stack {  },
+    solo_cue: i64 = -1,
+    undo: Stack = Stack {  },
+    redo: Stack = Stack {  },
+    restoring: bool = false,
+    dirty: bool = false,
+    punch: input.Punch = input.Punch {  },
+    count_in: bool = false,
+    punch_bar: bool = false,
+    channel: i64 = 0,
+    device_id: i64 = 0,
+    route: [16]i64 = [-1; 16],
+    loop_mode: i64 = 0,
+    root_key: i64 = 60,
+    analysis: mapping.Analysis = mapping.Analysis {  },
+    event_dir: str = root,
+    owned_dir: bool = false,
+    parked: ?*Parked = null,
+    preview: bool = false,
+    lib: *catalog.Library,
+    primary: *catalog.Library,
+    doc: *project.Document,
+    engine: *host.Host,
+    sample: *sm.SampleData,
+    preview_frames: i64 = 0,
+    edit: rec.Edit = rec.Edit {  },
+    post: fx.Recipe = fx.Recipe {  },
+    event: sound.Event,
+    source: str,
+    track: i64 = 2,
+    layer: i64 = 0,
+    bus: i64 = 2,
+    slot: i64 = 0,
+    bar: i64 = 0,
+    mode: i64 = 0,
+    status: str = "Ready",
+    render_job: ?*bounce.Job = null,
+    target: rec.Target = rec.Target {  },
+    bits: i64 = 24,
+    stem: bool = false,
+    stats: rec.Stats = rec.Stats {  },
+    monitor: host.Monitor = host.Monitor {  },
+    macro: [8]f64 = [0.0; 8],
+    notice: v.Problem = v.Problem {  },
+    base: i64 = 36,
+    variation: archive.Variation = archive.Variation {  },
+}
+
+up fn Studio.starred(self: *Studio, id: str) -> bool {
+    loop i in 0..self.favorite_count {
+        if s.eq(self.favorites[i], id) {
+            return true
+        }
+    }
+    return false
+}
+
+up fn Studio.clear_stars(self: *Studio) {
+    loop i in 0..self.favorite_count {
+        let t = self.favorites[i]
+        mem.heap.free(t.ptr, t.len as u64, 8)
+    }
+    self.favorite_count = 0
+}
+
+up fn Studio.load_stars(self: *Studio) {
+    self.clear_stars()
+    var tmp = mem.Arena.new(&mem.heap)
+    defer tmp.destroy()
+    let raw = fs.read_file("examples/out/audio_studio/favorites.txt", &tmp) catch {
+        return
+    }
+    var rows = s.split(raw, "\n")
+    loop self.favorite_count < 96 {
+        let row = rows.next()
+        if row == null {
+            break
+        }
+        let id = s.trim(row)
+        if !v.token(id) || self.starred(id) {
+            continue
+        }
+        self.favorites[self.favorite_count] = fmt.format(&mem.heap, "{}", id)
+        self.favorite_count += 1
+    }
+}
+
+up fn Studio.star(self: *Studio, id: str) {
+    if !v.token(id) || self.favorite_count >= 96 && !self.starred(id) {
+        return
+    }
+    var tmp = mem.Arena.new(&mem.heap)
+    defer tmp.destroy()
+    var text = ""
+    loop i in 0..self.favorite_count {
+        let current = self.favorites[i]
+        if !s.eq(current, id) {
+            text = fmt.format(&tmp, "{}{}\n", text, current)
+        }
+    }
+    if !self.starred(id) {
+        text = fmt.format(&tmp, "{}{}\n", text, id)
+    }
+    fs.mkdir_all(output) catch {
+        return
+    }
+    let dest = "examples/out/audio_studio/favorites.txt"
+    let part = "examples/out/audio_studio/favorites.writing"
+    let n = fs.write_file(part, text) catch {
+        return
+    }
+    if n != text.len {
+        return
+    }
+    fs.rename_file(part, dest) catch {
+        return
+    }
+    self.load_stars()
+}
+
+up fn Studio.clear_history(self: *Studio) {
+    self.undo.clear()
+    self.redo.clear()
+    self.dirty = false
+}
+
+up fn Studio.mark(self: *Studio) {
+    self.undo.push(self.doc)
+    self.redo.clear()
+    self.dirty = true
+}
+
+up fn Studio.program(self: *Studio) -> ?*ins.Program {
+    if self.track < 0 || self.track >= self.doc.piece.tracks.len {
+        return null
+    }
+    let draft = self.draft
+    if draft != null && self.track == self.editing && s.eq(self.doc.piece.tracks.ptr[self.track].instrument, draft.id) {
+        return draft
+    }
+    return self.lib.find(self.doc.piece.tracks.ptr[self.track].instrument)
+}
+
+up fn Studio.layer_value(self: *Studio, name: str) -> f64 {
+    let p = self.program()
+    if p == null {
+        return 0.0
+    }
+    let list = &self.doc.piece.controls
+    loop i in 0..list.len {
+        let c = list.ptr[i]
+        if c.track == self.track && c.tick == 0 && s.eq(c.name, name) && (s.eq(c.layer_id, p.layers[self.layer].name) || c.layer_id.len == 0 && c.layer == self.layer) {
+            return c.value
+        }
+    }
+    return 0.0
+}
+
+up fn Studio.select(self: *Studio, track: i64) {
+    self.track = track
+    self.engine.suspend()
+    self.engine.port.track = track
+    self.engine.resume()
+    self.bus = track
+    self.layer = 0
+    self.slot = 0
+    let p = self.program()
+    if p == null {
+        return
+    }
+    self.base = if s.eq(p.category, "Bass") { 24 } else if s.eq(p.category, "Drums") { 36 } else { 48 }
+    self.macro = p.defaults
+    let list = &self.doc.piece.controls
+    loop i in 0..list.len {
+        let c = list.ptr[i]
+        if c.track == track && c.layer == -1 && c.tick == 0 {
+            loop j in 0..p.macros {
+                if s.eq(c.name, p.names[j]) {
+                    self.macro[j] = c.value
+                }
+            }
+        }
+    }
+    self.variation = archive.Variation {  }
+}
+
+up fn Studio.bank(self: *Studio) -> perf.Bank {
+    let draft = self.draft
+    if draft != null && self.editing >= 0 && self.editing < self.doc.piece.tracks.len && s.eq(self.doc.piece.tracks.ptr[self.editing].instrument, draft.id) {
+        return perf.Bank { library: self.lib, override_track: self.editing, program: if self.compare { null } else { draft }, monitor_track: self.editing, layer_mask: self.mask, dry: self.dry }
+    }
+    return perf.Bank { library: self.lib }
+}
+
+up fn Studio.mode_to(self: *Studio, k: i64) {
+    if self.mode != k {
+        self.mode = k
+        self.slot = 0
+        self.engine.send(host.MODE, 0, k, 0.0, 0.0)
+    }
+}
+
+up fn recover(doc: *project.Document) {
+    let path = fmt.format(&mem.heap, "{}/recovery-{}.saudio", output, time.now_ns())
+    defer mem.heap.free(path.ptr, path.len as u64, 8)
+    let _ = doc.save(path)
+}
+
+up fn Studio.clear_draft(self: *Studio) {
+    let draft = self.draft
+    if draft != null {
+        draft.free()
+        self.draft = null
+    }
+    self.editing = -1
+    self.compare = false
+    self.mask = 255
+    self.dry = false
+    self.trim = 0.0
+    self.draft_undo.clear()
+    self.draft_redo.clear()
+}
+
+fn transfer(old: *transport.Player, ptr: *transport.Player) {
+    ptr.playing = old.playing
+    ptr.looping = old.looping
+    ptr.loop_start = old.loop_start
+    ptr.loop_end = if old.loop_end <= ptr.length { old.loop_end } else { 0 }
+    ptr.previous = old.previous
+    ptr.fade_frames = 240
+    ptr.passes = old.passes
+    // position is the next source frame, ahead of the audible output by
+    // the OLD mixer's latency. The new mixer primes itself on its first tick.
+    var at = old.position
+    if old.primed { at -= old.console.latency_frames }
+    let region = old.loop_end > old.loop_start
+    let first = if region { old.loop_start } else { 0 }
+    let span = if region { old.loop_end - first } else { old.length }
+    if old.looping && span > 0 && at < first && ptr.passes > 0 {
+        var wraps = (first - at + span - 1) / span
+        if wraps > ptr.passes { wraps = ptr.passes }
+        at += wraps * span
+        ptr.passes -= wraps
+    }
+    if at < 0 { at = 0 }
+    if at >= ptr.length { at = if ptr.looping { 0 } else { ptr.length - 1 } }
+    let _ = ptr.locate(at, if old.playing { 2 } else { 1 })
+    ptr.plan.restore_live(&old.plan, ptr.bank)
+}
+
+up fn Studio.unfreeze(self: *Studio) {
+    let c = self.cache
+    if c != null {
+        c.free()
+        self.cache = null
+    }
+}
+
+/// Independent live strip. The second renderer shares programs and samples
+/// but never runs the arrangement, tape or arrangement automation playhead.
+up fn Studio.toggle_monitor(self: *Studio) {
+    let h = self.engine
+    let current = h.port.monitor
+    if current != null {
+        h.suspend()
+        h.port.clear(h.music, h.music.position)
+        h.port.monitor = null
+        h.key_release = 0
+        h.resume()
+        current.free()
+        self.status = "Monitoring through the arrangement"
+        return
+    }
+    let p = transport.prepare(&mem.heap, self.doc, self.bank(), 48000, &self.notice)
+    if p == null {
+        self.status = self.notice.reason
+        return
+    }
+    p.playing = false
+    p.plan.listen_mask = 0
+    h.suspend()
+    h.port.clear(h.music, h.music.position)
+    h.port.monitor = p
+    h.key_release = 0
+    h.key_late = 0
+    h.resume()
+    self.status = "Separate keyboard monitor enabled"
+}
+
+fn Studio.rebuild_monitor(self: *Studio, doc: *project.Document, ptr: *transport.Player) -> ?*transport.Player {
+    if self.engine.port.monitor == null {
+        return null
+    }
+    let p = transport.prepare(&mem.heap, doc, ptr.bank, 48000, &self.notice)
+    if p != null {
+        p.playing = false
+        p.plan.listen_mask = 0
+        p.plan.trim = ptr.plan.trim
+    }
+    return p
+}
+
+up fn Studio.listen_program(self: *Studio) -> bool {
+    let h = self.engine
+    let ptr = transport.prepare(&mem.heap, self.doc, self.bank(), 48000, &self.notice)
+    if ptr == null {
+        self.status = self.notice.reason
+        return false
+    }
+    ptr.plan.profile = true
+    if self.editing >= 0 && self.draft != null && !self.compare {
+        ptr.plan.trim[self.editing] = d.db_to_lin(self.trim)
+    }
+    let before = h.port.monitor
+    let after = self.rebuild_monitor(self.doc, ptr)
+    if before != null && after == null {
+        ptr.free()
+        self.status = self.notice.reason
+        return false
+    }
+    h.suspend()
+    let old = h.music
+    transfer(old, ptr)
+    if before != null && after != null {
+        after.plan.restore_live(&before.plan, after.bank)
+    }
+    h.port.monitor = after
+    h.music = ptr
+    h.resume()
+    if before != null {
+        before.free()
+    }
+    old.free()
+    self.unfreeze()
+    return true
+}
+
+up fn Studio.freeze_track(self: *Studio) {
+    if self.cache != null {
+        let _ = self.listen_program()
+        return
+    }
+    if self.draft != null {
+        self.status = "Save or discard the instrument draft first"
+        return
+    }
+    let next = freeze.capture(self.doc, self.bank(), self.track, 48000, &self.notice)
+    if next == null {
+        self.status = "Could not capture track"
+        return
+    }
+    let ptr = transport.prepare(&mem.heap, self.doc, self.bank(), 48000, &self.notice)
+    if ptr == null {
+        next.free()
+        return
+    }
+    if !next.attach(ptr, self.doc) {
+        ptr.free()
+        next.free()
+        self.status = "Dependencies changed"
+        return
+    }
+    let h = self.engine
+    h.suspend()
+    let old = h.music
+    transfer(old, ptr)
+    h.music = ptr
+    h.resume()
+    old.free()
+    self.cache = next
+    self.status = "Track frozen before inserts. Rebuilding the song restores synthesis."
+}
+
+fn measure(p: *ins.Program, key: i64, mask: i64, dry: bool) -> f64 {
+    let a = &mem.heap
+    var lib = catalog.Library.init(a)
+    defer lib.programs.free()
+    lib.programs.push(p)
+    var song = score.Score.init(a, "Compare", 120.0, 4, 4)
+    defer song.free()
+    let _ = song.add_instrument(p.name, p.id, 1.0, 0.0)
+    let b = perf.Bank { library: &lib, monitor_track: 0, layer_mask: mask, dry: dry }
+    var plan = timeline.prepare(a, &song, 48000, -1, b) catch {
+        return 0.0
+    }
+    defer plan.free()
+    var sum = 0.0
+    loop j in 0..2 {
+        plan.key(b, 0, j + 1, key, if j == 0 { 0.47 } else { 0.91 }, true)
+        loop i in 0..18000 {
+            if i == 13200 {
+                plan.key(b, 0, j + 1, key, 0.0, false)
+            }
+            let x = plan.tick(b, null, true)
+            sum += x.l * x.l + x.r * x.r
+        }
+    }
+    return sum
+}
+
+/// Constant trim only. No compressor, project automation or gain changes.
+up fn Studio.match_level(self: *Studio) {
+    let q = self.draft
+    if q == null || self.editing != self.track {
+        self.status = "Edit the sound first"
+        return
+    }
+    let p = self.lib.find(q.id)
+    if p == null {
+        return
+    }
+    let l = q.layers[self.layer]
+    let key = d.clamp((self.base + 12) as f64, l.key_lo as f64, l.key_hi as f64) as i64
+    let left = measure(p, key, self.mask, self.dry)
+    let right = measure(q, key, self.mask, self.dry)
+    if left < 0.00001 || right < 0.00001 {
+        self.status = "No common signal. Check the solo and key range."
+        return
+    }
+    self.trim = d.clamp(10.0 * m.ln(left / right) / m.ln(10.0), -24.0, 12.0)
+    self.compare = false
+    if self.listen_program() {
+        self.status = "Draft matched by energy over two velocities"
+    }
+}
+
+fn Studio.install(self: *Studio, p: *ins.Program) -> bool {
+    let old = self.draft
+    let track = self.editing
+    let was = self.compare
+    self.draft = p
+    self.editing = self.track
+    self.compare = false
+    if !self.listen_program() {
+        self.draft = old
+        self.editing = track
+        self.compare = was
+        p.free()
+        return false
+    }
+    if old != null {
+        old.free()
+    }
+    if self.layer >= p.count {
+        self.layer = p.count - 1
+    }
+    self.status = "Auditioning draft"
+    return true
+}
+
+up fn Studio.design(self: *Studio, change: design.Edit) -> bool {
+    let src = self.program()
+    if src == null {
+        return false
+    }
+    if self.draft != null && self.editing != self.track {
+        self.status = "Save or discard the other track draft"
+        return false
+    }
+    var temp = mem.Arena.new(&mem.heap)
+    defer temp.destroy()
+    let text = design.rewrite(&temp, src, change)
+    if text.len == 0 {
+        self.status = "Check layer count and routing"
+        return false
+    }
+    let p = ins.compile_text(&mem.heap, src.folder, text, &self.notice)
+    if p == null {
+        self.status = self.notice.reason
+        return false
+    }
+    let saved = mem.alloc_array[u8](&mem.heap, src.text.len)
+    let n = src.text.len
+    mem.copy_bytes(saved, src.text.ptr, n)
+    if !self.install(p) {
+        mem.free_array[u8](&mem.heap, saved, n)
+        return false
+    }
+    self.draft_undo.store(saved[0..n] as str)
+    self.draft_redo.clear()
+    return true
+}
+
+up fn Studio.recall_design(self: *Studio, forward: bool) {
+    let src = if forward { &self.draft_redo } else { &self.draft_undo }
+    let target = if forward { &self.draft_undo } else { &self.draft_redo }
+    let draft = self.draft
+    if draft == null || self.track != self.editing || src.count == 0 {
+        return
+    }
+    let raw = src.items[src.count - 1]
+    let p = ins.compile_text(&mem.heap, draft.folder, raw, &self.notice)
+    if p == null {
+        return
+    }
+    let n = draft.text.len
+    let saved = mem.alloc_array[u8](&mem.heap, n)
+    mem.copy_bytes(saved, draft.text.ptr, n)
+    if !self.install(p) {
+        mem.free_array[u8](&mem.heap, saved, n)
+        return
+    }
+    target.store(saved[0..n] as str)
+    src.count -= 1
+    mem.free_array[u8](&mem.heap, raw.ptr, raw.len)
+}
+
+up fn Studio.discard(self: *Studio) {
+    let draft = self.draft
+    self.draft = null
+    if !self.listen_program() {
+        self.draft = draft
+        return
+    }
+    self.draft = draft
+    self.clear_draft()
+    self.layer = 0
+}
+
+fn Studio.park(self: *Studio) {
+    let h = self.engine
+    let saved = mem.alloc_array[Parked](&mem.heap, 1)
+    saved.* = Parked {
+        doc: self.doc, player: h.music, monitor: h.port.monitor, cache: self.cache,
+        draft: self.draft, editing: self.editing, compare: self.compare, dry: self.dry,
+        mask: self.mask, trim: self.trim, draft_undo: self.draft_undo, draft_redo: self.draft_redo,
+        undo: self.undo, redo: self.redo, dirty: self.dirty, track: self.track, bar: self.bar,
+        layer: self.layer, bus: self.bus, slot: self.slot, base: self.base, mode: self.mode,
+        macro: self.macro, variation: self.variation, punch: self.punch, log: h.port.log,
+        n: h.port.n, full: h.port.full, route: self.route,
+    }
+    self.parked = saved
+    h.port.log = mem.alloc_array[input.Message](&mem.heap, 65536)
+    self.cache = null
+    self.draft = null
+    self.draft_undo = Stack {}
+    self.draft_redo = Stack {}
+    self.undo = Stack {}
+    self.redo = Stack {}
+    self.dirty = false
+}
+
+up fn Studio.drop_parked(self: *Studio) {
+    let saved = self.parked
+    if saved == null { return }
+    if saved.dirty { recover(saved.doc) }
+    saved.player.free()
+    let monitor = saved.monitor
+    if monitor != null { monitor.free() }
+    let cache = saved.cache
+    if cache != null { cache.free() }
+    let draft = saved.draft
+    if draft != null { draft.free() }
+    saved.draft_undo.clear()
+    saved.draft_redo.clear()
+    saved.undo.clear()
+    saved.redo.clear()
+    saved.doc.free()
+    mem.free_array[input.Message](&mem.heap, saved.log, 65536)
+    mem.free_array[Parked](&mem.heap, saved, 1)
+    self.parked = null
+}
+
+up fn Studio.replace(self: *Studio, next: *project.Document) -> bool {
+    let draft = self.draft
+    let keep = next == self.doc || self.restoring && draft != null && self.editing >= 0 && self.editing < next.piece.tracks.len && s.eq(next.piece.tracks.ptr[self.editing].instrument, draft.id)
+    let bank = if keep { self.bank() } else { perf.Bank { library: self.lib } }
+    let ptr = transport.prepare(&mem.heap, next, bank, 48000, &self.notice)
+    if ptr == null {
+        self.status = self.notice.reason
+        return false
+    }
+    let e = self.engine
+    let other = self.doc != next
+    let parking = other && self.preview && self.parked == null
+    ptr.playing = false
+    ptr.looping = true
+    if bank.program != null && self.editing >= 0 {
+        ptr.plan.trim[self.editing] = d.db_to_lin(self.trim)
+    }
+    let before = e.port.monitor
+    let after = self.rebuild_monitor(next, ptr)
+    if before != null && after == null {
+        ptr.free()
+        self.status = self.notice.reason
+        return false
+    }
+    e.suspend()
+    e.listening = false
+    let old = e.music
+    ptr.plan.profile = true
+    if other {
+        e.port.clear(old, old.position)
+        e.key_release = 0
+        if parking { self.park() }
+        if !self.restoring {
+            e.port.n = 0
+            e.port.full = false
+            e.port.track = 0
+            self.punch = input.Punch {}
+        }
+    }
+    if !other || self.restoring { transfer(old, ptr) }
+    e.count_in = 0
+    e.port.armed = false
+    if !other && before != null && after != null {
+        after.plan.restore_live(&before.plan, after.bank)
+    }
+    e.port.monitor = after
+    e.music = ptr
+    e.mode = 0
+    e.index = 0
+    e.moving = false
+    e.resume()
+    if !parking {
+        if before != null { before.free() }
+        old.free()
+        self.unfreeze()
+    }
+    if other {
+        if !keep { self.clear_draft() }
+        if !parking {
+            if self.dirty && !self.restoring { recover(self.doc) }
+            self.doc.free()
+            if !self.restoring && !self.preview { self.drop_parked() }
+        }
+        if !self.restoring {
+            self.clear_history()
+        }
+        self.doc = next
+        self.bar = 0
+    }
+    self.mode = 0
+    if other || self.track >= self.doc.piece.tracks.len {
+        self.select(0)
+    } else {
+        // A rebuild of the active document is not a track selection.
+        let program = self.program()
+        if program == null || self.layer >= program.count { self.layer = 0 }
+    }
+    self.status = "Project ready"
+    return true
+}
+
+up fn Studio.discard_takes(self: *Studio) {
+    self.clear_draft()
+    self.effects_undo.clear()
+    self.effects_redo.clear()
+    loop self.takes.n > 0 {
+        self.takes.drop()
+    }
+    loop self.future.n > 0 {
+        self.future.drop()
+    }
+}
+
+fn Studio.archive_pcm(self: *Studio) {
+    loop self.future.n > 0 {
+        self.future.drop()
+    }
+    self.takes.push(self.sample.*, self.edit, self.post)
+}
+
+up fn Studio.sample_mark(self: *Studio) {
+    loop self.future.n > 0 {
+        self.future.drop()
+    }
+    self.takes.push(sm.SampleData { alloc: &mem.heap }, self.edit, self.post)
+    let t = self.takes.items[self.takes.n - 1]
+    if t != null {
+        t.settings = true
+    }
+    self.preview_frames = 0
+}
+
+up fn Studio.recall_pcm(self: *Studio, forward: bool) {
+    let src = if forward { &self.future } else { &self.takes }
+    let dest = if forward { &self.takes } else { &self.future }
+    if src.n == 0 {
+        return
+    }
+    let t = src.items[src.n - 1]
+    if t == null {
+        return
+    }
+    let fresh = fx.prepare(&mem.heap, t.post, 48000)
+    if fresh == null && t.post.n != 0 {
+        self.status = "Cannot restore insert chain"
+        return
+    }
+    let h = self.engine
+    if t.settings {
+        dest.push(sm.SampleData { alloc: &mem.heap }, self.edit, self.post)
+        let snap = dest.items[dest.n - 1]
+        if snap != null {
+            snap.settings = true
+        }
+    } else {
+        dest.push(self.sample.*, self.edit, self.post)
+    }
+    h.suspend()
+    let prior = h.insert
+    h.insert = fresh
+    if !t.settings {
+        self.sample.* = t.pcm
+        self.analysis = mapping.Analysis {  }
+    }
+    self.edit = t.edit
+    self.post = t.post
+    src.n -= 1
+    mem.free_array[Take](&mem.heap, t, 1)
+    h.sample = self.sample
+    h.first = self.edit.first
+    h.end = self.edit.end
+    h.moving = false
+    h.listening = false
+    self.preview_frames = 0
+    h.resume()
+    if prior != null {
+        prior.free()
+    }
+    self.slot = 0
+    self.status = "Take restored"
+}
+
+up fn Studio.event_mark(self: *Studio) {
+    self.effects_undo.event(&self.event)
+    self.effects_redo.clear()
+}
+
+up fn Studio.event_history(self: *Studio, forward: bool) {
+    let src = if forward { &self.effects_redo } else { &self.effects_undo }
+    let dest = if forward { &self.effects_undo } else { &self.effects_redo }
+    if src.count <= 0 {
+        return
+    }
+    let raw = src.items[src.count - 1]
+    let p = mem.alloc_bytes(&mem.heap, raw.len + 1)
+    mem.copy_bytes(p, raw.ptr, raw.len)
+    p[raw.len] = 0
+    var keep = false
+    defer {
+        if !keep {
+            mem.heap.free(p, (raw.len + 1) as u64, 8)
+        }
+    }
+    let next = sound.checked(p[0..raw.len] as str, &self.notice)
+    if next == null {
+        return
+    }
+    let voice = sound.prepare(&mem.heap, next, 48000, self.event_dir)
+    if voice == null {
+        return
+    }
+    dest.event(&self.event)
+    let h = self.engine
+    h.suspend()
+    let old = h.event
+    h.event = voice
+    h.moving = false
+    h.motion = sound.Movement {  }
+    h.resume()
+    old.free()
+    self.slot = 0
+    self.solo_cue = -1
+    self.event = next
+    mem.heap.free(self.source.ptr, (self.source.len + 1) as u64, 8)
+    self.source = p[0..raw.len] as str
+    keep = true
+    src.count -= 1
+    mem.free_array[u8](&mem.heap, raw.ptr, raw.len)
+    self.status = "Cue edit restored"
+}
+
+up fn Studio.history(self: *Studio, forward: bool) {
+    if self.mode == 1 {
+        self.event_history(forward)
+        return
+    }
+    if self.mode == 2 {
+        self.recall_pcm(forward)
+        return
+    }
+    let src = if forward { &self.redo } else { &self.undo }
+    let dest = if forward { &self.undo } else { &self.redo }
+    if src.count == 0 {
+        return
+    }
+    let raw = src.items[src.count - 1]
+    let next = project.decode(&mem.heap, raw, &self.notice)
+    if next == null {
+        self.status = self.notice.reason
+        return
+    }
+    next.locate(self.doc.root)
+    let bar = self.bar
+    let track = self.track
+    self.restoring = true
+    defer {
+        self.restoring = false
+    }
+    let saved = self.doc.snapshot(&mem.heap)
+    if !self.replace(next) {
+        mem.free_array[u8](&mem.heap, saved.ptr, saved.len)
+        next.free()
+        return
+    }
+    dest.store(saved)
+    src.count -= 1
+    mem.free_array[u8](&mem.heap, raw.ptr, raw.len)
+    if track < self.doc.piece.tracks.len {
+        self.select(track)
+    }
+    self.dirty = true
+    self.bar = bar
+    self.status = if forward { "Edit restored" } else { "Edit undone" }
+}
+
+up fn Studio.blank(self: *Studio) {
+    let p = self.program()
+    if p == null {
+        return
+    }
+    var song = score.Score.init(&mem.heap, "New production", 120.0, 4, 4)
+    let _ = song.add_instrument(song.intern(p.name), song.intern(p.id), 0.83, 0.0)
+    let doc = project.create(&mem.heap, song)
+    doc.end_tick = 15360
+    if !self.replace(doc) {
+        doc.free()
+    }
+}
+
+up fn Studio.load(self: *Studio, path: str) -> bool {
+    let p = project.open(&mem.heap, path, &self.notice)
+    if p == null {
+        self.status = self.notice.reason
+        return false
+    }
+    if !self.replace(p) {
+        p.free()
+        return false
+    }
+    return true
+}
+
+up fn Studio.audition(self: *Studio, index: i64) -> bool {
+    self.preview = true
+    defer {
+        self.preview = false
+    }
+    let p = self.lib.programs.ptr[index]
+    let path = fmt.format(&mem.heap, "{}/preview.saudio", p.folder)
+    defer mem.heap.free(path.ptr, path.len as u64, 8)
+    if fs.exists(path) {
+        return self.load(path)
+    }
+    var tmp = mem.Arena.new(&mem.heap)
+    defer tmp.destroy()
+    let score_file = fmt.format(&tmp, "{}/audition.sscore", p.folder)
+    if fs.exists(score_file) {
+        let raw = fs.read_file(score_file, &mem.heap) catch {
+            return false
+        }
+        let checked = score.checked(&mem.heap, raw, &self.notice)
+        if checked == null {
+            mem.heap.free(raw.ptr, (raw.len + 1) as u64, 8)
+            return false
+        }
+        let doc = project.create(&mem.heap, checked)
+        doc.raw = raw
+        doc.locate(p.folder)
+        if !self.replace(doc) {
+            doc.free()
+            return false
+        }
+        return true
+    }
+    var song = score.Score.init(&mem.heap, p.name, 120.0, 4, 4)
+    let t = song.add_instrument(p.name, p.id, 0.86, 0.0)
+    song.add_note(score.NoteEvent { track: t, pitch: 60, dur_tick: 2960, velocity: 0.85 })
+    let next = project.create(&mem.heap, song)
+    if !self.replace(next) {
+        next.free()
+        return false
+    }
+    return true
+}
+
+up fn Studio.back(self: *Studio) {
+    let saved = self.parked
+    if saved == null { return }
+    let h = self.engine
+    h.suspend()
+    let old = h.music
+    let monitor = h.port.monitor
+    let log = h.port.log
+    h.port.clear(old, old.position)
+    h.port.armed = false
+    h.count_in = 0
+    h.key_release = 0
+    h.listening = false
+    h.moving = false
+    h.music = saved.player
+    h.port.monitor = saved.monitor
+    h.port.log = saved.log
+    h.port.n = saved.n
+    h.port.full = saved.full
+    h.port.track = saved.track
+    h.port.channels = saved.route
+    h.mode = saved.mode
+    h.resume()
+    if monitor != null { monitor.free() }
+    old.free()
+    mem.free_array[input.Message](&mem.heap, log, 65536)
+    self.unfreeze()
+    self.clear_draft()
+    if self.dirty { recover(self.doc) }
+    self.clear_history()
+    self.doc.free()
+    self.doc = saved.doc
+    self.cache = saved.cache
+    self.draft = saved.draft
+    self.editing = saved.editing
+    self.compare = saved.compare
+    self.dry = saved.dry
+    self.mask = saved.mask
+    self.trim = saved.trim
+    self.draft_undo = saved.draft_undo
+    self.draft_redo = saved.draft_redo
+    self.undo = saved.undo
+    self.redo = saved.redo
+    self.dirty = saved.dirty
+    self.track = saved.track
+    self.bar = saved.bar
+    self.layer = saved.layer
+    self.bus = saved.bus
+    self.slot = saved.slot
+    self.base = saved.base
+    self.mode = saved.mode
+    self.macro = saved.macro
+    self.variation = saved.variation
+    self.punch = saved.punch
+    self.route = saved.route
+    self.parked = null
+    mem.free_array[Parked](&mem.heap, saved, 1)
+    self.status = "Production restored"
+}
+
+up fn Studio.add_track(self: *Studio, index: i64) {
+    self.back()
+    let song = &self.doc.piece
+    if song.tracks.len >= 16 {
+        self.status = "All sixteen strips in use"
+        return
+    }
+    let p = self.lib.programs.ptr[index]
+    self.mark()
+    let i = song.add_instrument(p.name, p.id, 0.87, 0.0)
+    if !self.replace(self.doc) {
+        song.tracks.len -= 1
+        return
+    }
+    self.select(i)
+}
+
+up fn Studio.load_event(self: *Studio, path: str) -> bool {
+    let raw = fs.read_file(path, &mem.heap) catch {
+        self.status = "Cannot read event"
+        return false
+    }
+    var keep = false
+    defer {
+        if !keep {
+            mem.heap.free(raw.ptr, (raw.len + 1) as u64, 8)
+        }
+    }
+    let event = sound.checked(raw, &self.notice)
+    if event == null {
+        self.status = self.notice.reason
+        return false
+    }
+    let next = sound.prepare(&mem.heap, event, 48000, folder(path))
+    if next == null {
+        self.status = "Missing cue sample"
+        return false
+    }
+    let h = self.engine
+    h.suspend()
+    h.listening = false
+    let old = h.event
+    h.event = next
+    h.motion = sound.Movement {  }
+    h.mode = 1
+    h.moving = false
+    h.music.playing = false
+    h.music.plan.panic_keys()
+    h.resume()
+    old.free()
+    mem.heap.free(self.source.ptr, (self.source.len + 1) as u64, 8)
+    if self.owned_dir {
+        mem.heap.free(self.event_dir.ptr, self.event_dir.len as u64, 8)
+    }
+    self.event_dir = fmt.format(&mem.heap, "{}", folder(path))
+    self.owned_dir = true
+    self.effects_undo.clear()
+    self.effects_redo.clear()
+    self.solo_cue = -1
+    self.source = raw
+    self.event = event
+    self.mode = 1
+    self.slot = 0
+    keep = true
+    self.status = "Event loaded"
+    return true
+}
+
+/// Add an asset to a working copy. Keep the previous document and its
+/// dependencies usable for undo. Never publish into an opened source folder.
+up fn Studio.attach_cue(self: *Studio, path: str) -> bool {
+    if self.event.count >= 24 {
+        return false
+    }
+    self.notice = v.Problem {  }
+    var tmp = mem.Arena.new(&mem.heap)
+    defer tmp.destroy()
+    let a = &tmp
+    let stamp = time.now_ns()
+    let dir = fmt.format(a, "{}/cues-{}", output, stamp)
+    if !fs.mkdir(dir) {
+        return false
+    }
+    let scratch = fmt.format(a, "{}/event.ssfx", dir)
+    if !self.event.save_as(&mem.heap, self.event_dir, scratch, &self.notice) {
+        return false
+    }
+    var next = self.event
+    next.revision = 2
+    var q = sound.Cue { kind: 15, hz: 100.0, ms: next.duration }
+    if s.ends_with(path, ".sinst") {
+        let base = folder(path)
+        let p = ins.load_mode(&mem.heap, base, path[base.len + 1..path.len], &self.notice, true)
+        if p == null {
+            return false
+        }
+        let stage = fmt.format(a, "{}/source/{}", dir, stamp)
+        let archived = archive.copy(p, stage, archive.Variation { bundle: dir }, &self.notice)
+        p.free()
+        if !archived {
+            return false
+        }
+        q.kind = 26
+        q.hz = 60.0
+        q.asset = fmt.format(a, "voice-{}.sinst", stamp)
+        fs.rename_file(fmt.format(a, "{}/instrument.sinst", stage), fmt.format(a, "{}/{}", stage, q.asset)) catch {
+            return false
+        }
+        let check = ins.load_mode(&mem.heap, stage, q.asset, &self.notice, true)
+        if check == null {
+            return false
+        }
+        let copied = archive.relocate(check, dir, &self.notice)
+        check.free()
+        if !copied {
+            return false
+        }
+    } else {
+        q.asset = fmt.format(a, "sample-{}.wav", stamp)
+        fs.copy_file(path, fmt.format(a, "{}/{}", dir, q.asset)) catch {
+            return false
+        }
+    }
+    if !next.add(q) || !next.save(&mem.heap, scratch) {
+        return false
+    }
+    var undo = Stack {  }
+    undo.event(&self.event)
+    if !self.load_event(scratch) {
+        undo.clear()
+        return false
+    }
+    self.effects_undo = undo
+    self.status = "Added cue to a working copy"
+    return true
+}
+
+up fn Studio.save_event(self: *Studio, path: str) -> bool {
+    return self.event.save_as(&mem.heap, self.event_dir, path, &self.notice)
+}
+
+up fn Studio.update_event(self: *Studio) -> bool {
+    let next = sound.prepare(&mem.heap, self.event, 48000, self.event_dir)
+    if next == null {
+        return false
+    }
+    let h = self.engine
+    h.suspend()
+    let old = h.event
+    h.event = next
+    next.solo = self.solo_cue
+    h.moving = false
+    h.index = 0
+    h.resume()
+    old.free()
+    return true
+}
+
+up fn Studio.chain(self: *Studio) -> *fx.Recipe {
+    if self.mode == 2 {
+        return &self.post
+    }
+    if self.mode == 1 {
+        return &self.event.inserts
+    }
+    return &self.doc.buses[self.bus].inserts
+}
+
+up fn Studio.apply_chain(self: *Studio) -> bool {
+    if self.mode == 0 {
+        let bus = self.bus
+        let slot = self.slot
+        let ok_load = self.replace(self.doc)
+        self.bus = bus
+        self.slot = slot
+        return ok_load
+    }
+    let chain = self.chain()
+    let next = fx.prepare(&mem.heap, chain.*, 48000)
+    if next == null && chain.n != 0 {
+        return false
+    }
+    let e = self.engine
+    e.suspend()
+    e.listening = false
+    let old = if self.mode == 1 { e.event.effect } else { e.insert }
+    if self.mode == 1 {
+        e.event.effect = next
+    } else {
+        e.insert = next
+    }
+    e.resume()
+    if old != null {
+        old.free()
+    }
+    return true
+}
+
+up fn Studio.audio(self: *Studio, path: str) -> bool {
+    var data = sm.SampleData.load(&mem.heap, path) catch {
+        self.status = "Unreadable recording"
+        return false
+    }
+    let h = self.engine
+    let result = rec.edit(&mem.heap, &data, rec.Edit {  }, fx.Recipe {  }, 48000)
+    data.free()
+    if result == null {
+        self.status = "Cannot convert recording"
+        return false
+    }
+    h.suspend()
+    h.listening = false
+    self.archive_pcm()
+    self.analysis = mapping.Analysis {  }
+    self.sample.* = result
+    self.post = fx.Recipe {  }
+    h.sample = self.sample
+    h.first = 0
+    h.end = self.sample.frames
+    h.mode = 2
+    h.moving = false
+    h.music.playing = false
+    h.music.plan.panic_keys()
+    let prior_insert = h.insert
+    h.insert = null
+    h.resume()
+    if prior_insert != null {
+        prior_insert.free()
+    }
+    self.mode = 2
+    self.preview_frames = 0
+    self.edit = rec.Edit { end: self.sample.frames }
+    self.slot = 0
+    self.status = "Recording loaded"
+    return true
+}
+
+up fn Studio.swap_take(self: *Studio, data: sm.SampleData) {
+    let h = self.engine
+    h.suspend()
+    self.archive_pcm()
+    self.sample.* = data
+    self.edit = rec.Edit { end: data.frames }
+    self.preview_frames = 0
+    self.post = fx.Recipe {  }
+    self.analysis = mapping.Analysis {  }
+    h.sample = self.sample
+    h.first = 0
+    h.end = data.frames
+    h.moving = false
+    h.listening = false
+    let f = h.insert
+    h.insert = null
+    h.resume()
+    if f != null {
+        f.free()
+    }
+    self.status = "Take ready • Undo to compare"
+}
+
+up fn Studio.bake(self: *Studio) -> bool {
+    let result = rec.edit(&mem.heap, self.sample, self.edit, self.post, 48000)
+    if result == null {
+        self.status = "Check selection and noise print"
+        return false
+    }
+    let h = self.engine
+    h.suspend()
+    h.listening = false
+    self.archive_pcm()
+    self.analysis = mapping.Analysis {  }
+    self.sample.* = result
+    h.first = 0
+    h.end = self.sample.frames
+    h.moving = false
+    let f = h.insert
+    h.insert = null
+    h.resume()
+    if f != null {
+        f.free()
+    }
+    self.post = fx.Recipe {  }
+    self.preview_frames = 0
+    self.edit = rec.Edit { end: self.sample.frames }
+    self.status = "Rendered selection in memory"
+    return true
+}
+
+up fn Studio.save_sample(self: *Studio, path: str) -> bool {
+    let result = rec.edit(&mem.heap, self.sample, self.edit, self.post, 48000)
+    if result == null {
+        return false
+    }
+    var sd: sm.SampleData = result
+    defer sd.free()
+    let pcm = sd.samples
+    if pcm == null {
+        return false
+    }
+    self.stats = rec.analyze48(&mem.heap, pcm, sd.frames, true)
+    return rec.write(&mem.heap, path, pcm, sd.frames, 48000, self.bits)
+}
+
+up fn Studio.export(self: *Studio, path: str) -> bool {
+    if self.mode == 2 {
+        return self.save_sample(path)
+    }
+    if self.mode == 1 {
+        let p = sound.prepare(&mem.heap, self.event, 48000, self.event_dir)
+        if p == null {
+            return false
+        }
+        defer {
+            if p != null {
+                p.free()
+            }
+        }
+        let n = p.total_frames()
+        if n < 1 || n > 64000000 {
+            return false
+        }
+        let buf = mem.alloc_array[f32](&mem.heap, 2 * n)
+        defer mem.free_array[f32](&mem.heap, buf, 2 * n)
+        p.render_frames(buf, n, 0)
+        self.stats = rec.analyze48(&mem.heap, buf, n, true)
+        return rec.write(&mem.heap, path, buf, n, 48000, self.bits)
+    }
+    let stats = bounce.render(self.doc, self.bank(), path, self.bits, self.stem, &self.notice)
+    if stats == null {
+        return false
+    }
+    self.stats = stats
+    return true
+}
+
+up fn Studio.capture(self: *Studio) {
+    let path = "examples/out/audio_studio/capture.wav"
+    if self.export(path) {
+        let _ = self.audio(path)
+    } else {
+        self.status = "Capture failed"
+    }
+}
+
+up fn Studio.new_instrument(self: *Studio, from_sample: bool, slot: i64) -> bool {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let a = &arena
+    let id = fmt.format(a, "studio.take-{}", time.now_ns())
+    let path = fmt.format(a, "{}/library/{}", output, id)
+    fs.mkdir_all(path) catch {
+        return false
+    }
+    if from_sample {
+        if !self.save_sample(fmt.format(a, "{}/take.wav", path)) {
+            return false
+        }
+        let index = if slot >= 0 && slot < factory.PRESET_COUNT { slot } else { 20 }
+        var patch = factory.preset_by_index(index)
+        let _ = fs.write_file(fmt.format(a, "{}/voice.spatch", path), patch.to_text(a)) catch {
+            return false
+        }
+        let frames = self.edit.end - self.edit.first
+        let loop_text = if self.loop_mode == 1 && frames >= 8 { fmt.format(a, "loop=forward,0,{}\nplayback=2,0,{},{}\n", frames, frames, if frames < 4096 { frames / 8 } else { 512 }) } else if self.loop_mode == 2 && frames >= 8 { fmt.format(a, "loop=pingpong,0,{}\n", frames) } else if self.loop_mode == 3 { "grains=94,0.12\ncloud=27,38,0.36,0.19\nmap=Drive,position,0.41\n" } else { "" }
+        let text = fmt.format(a, "SINSTRUMENT=1\nid={}\nname=Take {}\ncategory=Samples\nmacro=Drive,0.2\nlayer=PCM,voice.spatch\nsample=take.wav,{},0,1,0,0\n{}set=attack=0.0005\nset=release=0.28\nmap=Drive,drive,2\n", id, self.lib.programs.len + 1, self.root_key, loop_text)
+        let _ = fs.write_file(fmt.format(a, "{}/instrument.sinst", path), text) catch {
+            return false
+        }
+    } else {
+        let p = self.program()
+        if p == null {
+            return false
+        }
+        var variant = self.variation
+        variant.layer = self.layer
+        variant.id = id
+        variant.name = fmt.format(a, "{} v{}", p.name, self.lib.programs.len + 1)
+        // Keep only this instrument's performance. The variant remains playable
+        // in a library containing no other programs from this production.
+        let src = &self.doc.piece
+        var phrase = score.Score.init(a, variant.name, 120.0, 4, 4)
+        phrase.ppq = src.ppq
+        phrase.tempos.len = 0
+        phrase.meters.len = 0
+        loop j in 0..src.tempos.len {
+            phrase.tempos.push(src.tempos.ptr[j])
+        }
+        loop j in 0..src.meters.len {
+            phrase.meters.push(src.meters.ptr[j])
+        }
+        let _ = phrase.add_instrument(variant.name, id, 1.0, 0.0)
+        var clip = ar.Clip { source: src, track: self.track, length: if src.total_ticks() > 0 { src.total_ticks() } else { src.bar(1) } }
+        if !clip.place(&phrase, ar.Placement { track: 0, start: 0 }) {
+            return false
+        }
+        if phrase.notes.len == 0 {
+            phrase.add_note(score.NoteEvent { pitch: self.base + 12, dur_tick: src.ppq })
+        }
+        variant.phrase = phrase.to_text(a)
+        variant.macros = true
+        variant.values = self.macro
+        if !archive.copy(p, path, variant, &self.notice) {
+            return false
+        }
+    }
+    if !self.lib.add(path, "instrument.sinst", &self.notice) {
+        return false
+    }
+    if !from_sample {
+        let old = self.doc.piece.tracks.ptr[self.track].instrument
+        self.mark()
+        self.doc.piece.tracks.ptr[self.track].instrument = self.lib.programs.ptr[self.lib.programs.len - 1].id
+        if !self.replace(self.doc) {
+            self.doc.piece.tracks.ptr[self.track].instrument = old
+            return false
+        }
+        if self.track == self.editing {
+            self.clear_draft()
+        }
+    }
+    return true
+}
+
+up fn Studio.control(self: *Studio, k: i64, val: f64) {
+    let p = self.program()
+    if p == null || k < 0 || k >= p.macros {
+        return
+    }
+    self.macro[k] = val
+    ar.put(&self.doc.piece, score.ControlPoint { track: self.track, tick: 0, name: self.doc.piece.intern(p.names[k]), value: val })
+    self.engine.send(host.MACRO, self.track, k, val, 0.0)
+}
+
+up fn Studio.step(self: *Studio, col: i64, key: i64, vel: f64, length: i64) {
+    let song = &self.doc.piece
+    let tick = song.grid(self.bar, col)
+    let grid = song.grid(self.bar, col + 1) - tick
+    let end = song.grid(self.bar, col + length)
+    if end <= tick {
+        return
+    }
+    loop i in 0..song.notes.len {
+        let n = &song.notes.ptr[i]
+        if n.track == self.track && n.pitch == key && n.start_tick >= tick && n.start_tick < tick + grid {
+            if n.id > 0 {
+                var k = 0
+                loop j in 0..song.touches.len {
+                    let t = song.touches.ptr[j]
+                    if t.id != n.id || t.track != n.track {
+                        song.touches.ptr[k] = t
+                        k += 1
+                    }
+                }
+                song.touches.len = k
+            }
+            loop j in i..song.notes.len - 1 {
+                song.notes.ptr[j] = song.notes.ptr[j + 1]
+            }
+            song.notes.len -= 1
+            let _ = self.replace(self.doc)
+            return
+        }
+    }
+    song.add_note(score.NoteEvent { track: self.track, start_tick: tick, dur_tick: end - tick, pitch: key, velocity: vel })
+    if self.doc.end_tick < end {
+        self.doc.end_tick = song.loop_ticks()
+    }
+    let _ = self.replace(self.doc)
+}
+
+up fn Studio.smf(self: *Studio, path: str) -> bool {
+    let arranged = self.doc.arrange()
+    if arranged == null {
+        return false
+    }
+    var sc: score.Score = arranged
+    defer sc.free()
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let bytes = midi.export_smf(&arena, &sc)
+    let n = fs.write_file(path, bytes) catch {
+        return false
+    }
+    return n == bytes.len
+}
+
+fn Studio.release_bank(self: *Studio, lib: *catalog.Library) {
+    if lib == self.primary {
+        return
+    }
+    lib.free()
+    mem.free_array[catalog.Library](&mem.heap, lib, 1)
+}
+
+up fn Studio.close_bank(self: *Studio) {
+    self.release_bank(self.lib)
+    self.lib = self.primary
+}
+
+/// Prepare an isolated library first, then install it along with the new
+/// transport. The current player may still be rendering against the old one.
+up fn Studio.open_project(self: *Studio, path: str) -> bool {
+    var tmp = mem.Arena.new(&mem.heap)
+    defer tmp.destroy()
+    self.notice = v.Problem {  }
+    if !assets.verify(&tmp, folder(path), &self.notice) {
+        self.status = self.notice.reason
+        return false
+    }
+    let root = fmt.format(&tmp, "{}/instruments", folder(path))
+    let old = self.lib
+    var next = self.primary
+    if fs.is_dir(root) {
+        next = mem.alloc_array[catalog.Library](&mem.heap, 1)
+        next[0] = catalog.Library.init(&mem.heap)
+        if !next.scan(root, &self.notice) {
+            self.release_bank(next)
+            return false
+        }
+    }
+    self.lib = next
+    if !self.load(path) {
+        self.lib = old
+        self.release_bank(next)
+        return false
+    }
+    if old != next {
+        self.release_bank(old)
+    }
+    return true
+}
+
+up fn Studio.open(self: *Studio, path: str) -> bool {
+    self.notice = v.Problem {  }
+    if s.ends_with(path, ".saudio") {
+        return self.open_project(path)
+    }
+    if s.ends_with(path, ".ssfx") {
+        return self.load_event(path)
+    }
+    if s.ends_with(path, ".sinst") {
+        let dir = folder(path)
+        if !self.lib.add(dir, path[dir.len + 1..path.len], &self.notice) {
+            self.status = self.notice.reason
+            return false
+        }
+        return self.audition(self.lib.programs.len - 1)
+    }
+    if s.ends_with(path, ".mid") {
+        let data = fs.read_file(path, &mem.heap) catch {
+            return false
+        }
+        defer mem.heap.free(data.ptr, (data.len + 1) as u64, 8)
+        let sc = midi.import_smf(&mem.heap, data) catch {
+            return false
+        }
+        let doc = project.create(&mem.heap, sc)
+        if !self.replace(doc) {
+            doc.free()
+            return false
+        }
+        if sc.lost_metadata > 0 {
+            self.status = "MIDI edits superseded some embedded gestures"
+        }
+        return true
+    }
+    return self.audio(path)
+}
+
+up fn Studio.device_take(self: *Studio) {
+    let h = self.engine
+    let r = &h.recorder
+    if r.device == null {
+        self.status = if r.start(180) { "Recording device input" } else { "Input unavailable" }
+        return
+    }
+    let recorded = r.finish(&mem.heap)
+    if recorded == null {
+        self.status = "No captured frames"
+        return
+    }
+    var src: sm.SampleData = recorded
+    defer src.free()
+    let data = rec.edit(&mem.heap, &src, rec.Edit {  }, fx.Recipe {  }, 48000)
+    if data == null {
+        self.status = "No captured frames"
+        return
+    }
+    self.swap_take(data)
+    self.mode_to(2)
+    self.status = if r.errors() > 0 { "Take captured with gaps" } else { "New take in Sampler" }
+}
+
+up fn Studio.record(self: *Studio) {
+    let h = self.engine
+    let p = h.music
+    h.suspend()
+    defer h.resume()
+    if h.port.armed || h.count_in > 0 {
+        h.port.armed = false
+        h.count_in = 0
+        h.port.clear(p, p.position)
+        p.playing = false
+        self.punch.pass = p.passes
+        self.status = "Take stopped"
+        return
+    }
+    let song = &self.doc.piece
+    self.punch.start = if self.punch_bar { song.bar(self.bar) } else { 0 }
+    self.punch.end = if self.punch_bar { song.bar(self.bar + 1) } else { song.frame_tick(p.length, 48000) }
+    self.mode = 0
+    h.mode = 0
+    h.moving = false
+    h.listening = false
+    h.port.clear(p, p.position)
+    h.port.n = 0
+    h.port.full = false
+    h.port.track = self.track
+    p.restart(true)
+    h.pulse = (2880000.0 / song.tempos.ptr[0].bpm) as i64
+    h.count_in = if self.count_in { 4 * h.pulse } else { 0 }
+    p.playing = h.count_in == 0
+    h.port.armed = p.playing
+    self.status = "Recording MIDI"
+}
+
+up fn Studio.keep_take(self: *Studio) {
+    let h = self.engine
+    h.suspend()
+    if h.port.armed || h.port.full || h.port.n == 0 {
+        h.resume()
+        self.status = "Stop a valid take first"
+        return
+    }
+    self.mark()
+    let count = h.port.commit(&self.doc.piece, self.punch, 48000)
+    h.resume()
+    if count == 0 {
+        self.status = "No onsets in punch range"
+        return
+    }
+    if !self.replace(self.doc) {
+        self.history(false)
+        return
+    }
+    self.status = "Performance added"
+}

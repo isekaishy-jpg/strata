@@ -1,6 +1,13 @@
 # `kit.synth` — Pure-Strata Modular Synthesis, Instruments & Procedural SFX
 
+Start with [Strata Audio Studio](../../examples/audio_studio/README.md) for the native Windows editor, factory library, portable projects and render checks.
+
+See [Portable instruments and Instrument Studio](INSTRUMENTS.md) to design layered sounds, bind them to a score and audition the same performance in Strata3D.
+
 Zero external dependencies, zero `kit.music` or MIDI dependency, zero heap allocations in audio render callbacks.
+
+See the [production and audition guide](STUDIO.md) for the 80-preset bank,
+modulation, wavetable editing, mixer inserts, stem printing and listening tests.
 
 ### Offline instruments in `kit.synth.club`
 
@@ -17,7 +24,10 @@ Print a growl into the tape bus before calling `cut`, and record the hook before
 - `kit.synth.source` — `Renderer` interface & `SynthSource` (`kit.audio.source.DataSource` bridge with exact 64-bit cursor, `read(null, n)` parity, finite/infinite streams), `AudioStats` analyzer & PCM16 WAV exporter.
 - `kit.synth.fx` — 3-band `StereoEq`, ping-pong/stereo `StereoDelay`, `StereoChorus`, 4-stage `StereoPhaser`, 4-line Hadamard FDN `StereoReverb`, sidechain `Compressor`, `SafetyLimiter`, and reusable `FxRack`.
 - `kit.synth.sampler` — Immutable `SampleData` (WAV loader), multi-region `SampleBank` (velocity layers, round-robin, forward/ping-pong loops, equal slice maps), `PagedStream`, and bounded 128-grain `GranularEngine` with rolling live capture & freeze.
-- `kit.synth.engines` — `PolySynth` (1–64 pre-allocated voices, 8 synthesis families + drum synthesis, 28 named presets, poly/mono/legato, portamento, sustain, choke groups, de-click voice stealing, text patch serialization).
+- `kit.synth.engines` — `PolySynth` (1–64 pre-allocated voices, 80 named presets including layered basses, scanning dual oscillators and percussion, poly/mono/legato, portamento, sustain, choke groups, de-click voice stealing, text patch serialization).
+- `kit.synth.motion` and `kit.synth.stack` — layered bass models, modulation routes, scanning wavetable banks, unison and four-operator FM routing.
+- `kit.synth.percussion` — tunable electronic drums, cymbals and transitions.
+- `kit.synth.studio` — latency-aware multiband drive, compression, dynamic EQ, transient shaping and stereo control.
 - `kit.synth.graph` — Off-callback modular signal graph compiler (topological sort, zero-delay cycle rejection, positive-delay feedback loops, click-free crossfaded `Plan` hot-swap).
 - `kit.synth.sfx` — Material-aware procedural impacts (`Metal`, `Pipe`, `Wood`, `Stone`, `Glass`, `Gravel`), steam hiss, 16-voice `SfxBank`, and continuous `HarbourAmbience`.
 

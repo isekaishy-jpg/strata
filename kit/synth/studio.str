@@ -1,0 +1,449 @@
+//! Prepared studio inserts. No allocations during processing. All times in seconds.
+//! Choose factor before playback. Reported latency includes both half-band stages.
+use std.math as m
+use core as d
+use fx
+
+up type Shape =
+    | Tape
+    | Hard
+    | Fold
+    | Diode
+    | Harmonic
+
+up type Drive = {
+    shape: Shape = Shape.Tape,
+    amount: f64 = 0.0,
+    mix: f64 = 1.0,
+    output: f64 = 1.0,
+}
+
+up fn latency(factor: i64) -> i64 {
+    return if factor == 4 { 24 } else if factor == 2 { 16 } else { 0 }
+}
+
+up type Delay = {
+    line: [32]d.Stereo = [d.Stereo {  }; 32],
+    pos: i64 = 0,
+}
+
+up fn Delay.tick(self: *Delay, x: d.Stereo, frames: i64) -> d.Stereo {
+    if frames <= 0 {
+        return x
+    }
+    self.line[self.pos] = x
+    let y = self.line[self.pos - frames + 32 & 31]
+    self.pos = self.pos + 1 & 31
+    return y
+}
+
+// 33-tap Kaiser-windowed sinc, beta 7, centre tap 1/2. Half the
+// coefficients vanish. The remaining pairs sum to exactly 1/2.
+type Half = {
+    line: [64]d.Stereo = [d.Stereo {  }; 64],
+    pos: i64 = 0,
+}
+
+fn Half.push(self: *Half, x: d.Stereo) {
+    self.pos = self.pos + 1 & 63
+    self.line[self.pos] = x
+}
+
+fn Half.read(self: *Half) -> d.Stereo {
+    let a = [-0.0003943973965, 0.0017602997184, -0.0050374647958, 0.0116248430267, -0.0237425495363, 0.046059050321, -0.0946032249925, 0.314333443655]
+    let i = self.pos + 64
+    let center = self.line[i - 16 & 63]
+    var y = d.Stereo { l: 0.5 * center.l, r: 0.5 * center.r }
+    // Process the two channels of each symmetric FIR pair in parallel.
+    // Keep the original summation order so old bounces remain identical.
+    let acc = (&y) as *u8
+    var pair = d.Stereo {  }
+    let tmp = (&pair) as *u8
+    loop j in 0..8 {
+        let p = &self.line[i - 1 - 2 * j & 63]
+        let q = &self.line[i - 31 + 2 * j & 63]
+        let gain = [a[j], a[j]]
+        simd_f64x2_add(tmp, p as *u8, q as *u8)
+        simd_f64x2_mul(tmp, tmp, (&gain[0]) as *u8)
+        simd_f64x2_add(acc, acc, tmp)
+    }
+    return y
+}
+
+fn shape(x: f64, mode: Shape) -> f64 {
+    if mode == Shape.Hard {
+        return d.clamp(x, -1.0, 1.0)
+    }
+    if mode == Shape.Fold {
+        let z = x - 4.0 * m.floor((x + 1.0) * 0.25)
+        return if z > 1.0 { 2.0 - z } else { z }
+    }
+    if mode == Shape.Diode {
+        return if x >= 0.0 { 0.84 * d.soft_clip(1.38 * x) } else { d.soft_clip(0.86 * x) }
+    }
+    if mode == Shape.Harmonic {
+        let v = d.soft_clip(x)
+        return v + 0.34 * v * v - 0.18 * v * v * v
+    }
+    return d.soft_clip(x)
+}
+
+fn bend(x: d.Stereo, p: Drive) -> d.Stereo {
+    let g = 1.0 + d.clamp(p.amount, 0.0, 24.0)
+    return d.Stereo { l: shape(g * x.l, p.shape), r: shape(g * x.r, p.shape) }
+}
+
+up type Shaper = {
+    first: Half = Half {  },
+    second: Half = Half {  },
+    dec1: Half = Half {  },
+    dec2: Half = Half {  },
+    dry: Delay = Delay {  },
+    warm: i64 = 0,
+}
+
+fn Shaper.inner(self: *Shaper, x: d.Stereo, p: Drive) -> d.Stereo {
+    self.second.push(d.Stereo { l: 2.0 * x.l, r: 2.0 * x.r })
+    self.dec2.push(bend(self.second.read(), p))
+    let y = self.dec2.read()
+    self.second.push(d.Stereo {  })
+    self.dec2.push(bend(self.second.read(), p))
+    return y
+}
+
+up fn Shaper.process(self: *Shaper, x: d.Stereo, p: Drive, factor: i64) -> d.Stereo {
+    let dry = self.dry.tick(x, latency(factor))
+    if p.amount <= 0.0 || p.mix <= 0.0 {
+        if self.warm > 0 {
+            self.first = Half {  }
+            self.second = Half {  }
+            self.dec1 = Half {  }
+            self.dec2 = Half {  }
+            self.warm = 0
+        }
+        return dry
+    }
+    var wet = d.Stereo {  }
+    if factor == 2 || factor == 4 {
+        loop j in 0..2 {
+            self.first.push(if j == 0 { d.Stereo { l: 2.0 * x.l, r: 2.0 * x.r } } else { d.Stereo {  } })
+            let a = if j == 0 {
+                let sample = self.first.line[self.first.pos + 48 & 63]
+                d.Stereo { l: sample.l * 0.5, r: sample.r * 0.5 }
+            } else {
+                self.first.read()
+            }
+            self.dec1.push(if factor == 4 { self.inner(a, p) } else { bend(a, p) })
+            if j == 0 {
+                wet = self.dec1.read()
+            }
+        }
+    } else {
+        wet = bend(x, p)
+    }
+    let lag = latency(factor)
+    let fade = if lag == 0 { 1.0 } else { d.smoothstep((self.warm - lag) as f64 / 32.0) }
+    if self.warm < 96 {
+        self.warm += 1
+    }
+    let k = d.clamp(p.mix, 0.0, 1.0) * d.smoothstep(p.amount * 10.0) * fade
+    return d.Stereo { l: d.lerp(dry.l, wet.l * p.output, k), r: d.lerp(dry.r, wet.r * p.output, k) }
+}
+
+// Parallel residual bands sum exactly before nonlinear processing. Each
+// band shares its detector across both channels, including parallel blend.
+up type Band = {
+    drive: Drive = Drive {  },
+    width: f64 = 1.0,
+    gain: f64 = 1.0,
+    comp: fx.Compressor = fx.Compressor {  },
+    parallel: f64 = 1.0,
+}
+
+// Linkwitz-Riley 4/8. The low branch receives the upper split's
+// all-pass so the three outputs sum with flat magnitude.
+up type Crossover =
+    | Residual
+    | LR4
+    | LR8
+
+type Pair = {
+    lo: [4]fx.Biquad = [fx.Biquad {  }; 4],
+    hi: [4]fx.Biquad = [fx.Biquad {  }; 4],
+    hz: f64 = 0.0,
+    sr: f64 = 0.0,
+    n: i64 = 0,
+}
+
+fn q_value(i: i64, n: i64) -> f64 {
+    if n == 2 {
+        return 0.7071067811865476
+    }
+    return if i % 2 == 0 { 0.541196100146197 } else { 1.306562964876377 }
+}
+
+// A Linkwitz-Riley pair uses the same poles in both arms. Prepare
+// coefficients only on a rate, slope or frequency change.
+fn Pair.configure(self: *Pair, hz: f64, sr: f64, n: i64, align: ?*fx.Biquad) {
+    if self.sr == sr && self.hz == hz && self.n == n {
+        return
+    }
+    self.sr = sr
+    self.hz = hz
+    self.n = n
+    let g = m.tan(d.PI * d.clamp(hz, 15.0, sr * 0.45) / sr)
+    loop i in 0..n {
+        let k = g / q_value(i, n)
+        let scale = 1.0 / (1.0 + k + g * g)
+        let a1 = 2.0 * (g * g - 1.0) * scale
+        let a2 = (1.0 - k + g * g) * scale
+        let l = &self.lo[i]
+        let h = &self.hi[i]
+        l.b0 = g * g * scale
+        l.b1 = 2.0 * l.b0
+        l.b2 = l.b0
+        h.b0 = scale
+        h.b1 = -2.0 * scale
+        h.b2 = scale
+        l.a1 = a1
+        l.a2 = a2
+        h.a1 = a1
+        h.a2 = a2
+        if align != null && i < n / 2 {
+            let a = &align[i]
+            a.b0 = a2
+            a.b1 = a1
+            a.b2 = 1.0
+            a.a1 = a1
+            a.a2 = a2
+        }
+    }
+}
+
+fn Pair.tick(self: *Pair, x: f64) -> d.Stereo {
+    var a = x
+    var b = x
+    loop i in 0..self.n {
+        a = self.lo[i].process(a)
+        b = self.hi[i].process(b)
+    }
+    return d.Stereo { l: a, r: b }
+}
+
+type Split = {
+    first: Pair = Pair {  },
+    second: Pair = Pair {  },
+    align: [2]fx.Biquad = [fx.Biquad {  }; 2],
+    lo: d.Svf = d.Svf {  },
+    hi: d.Svf = d.Svf {  },
+}
+
+up type Bell = {
+    hz: f64 = 1000.0,
+    q: f64 = 0.7,
+    db: f64 = 0.0,
+    range_db: f64 = 0.0,
+    threshold_db: f64 = -24.0,
+    attack: f64 = 0.009,
+    release: f64 = 0.11,
+}
+
+type BellState = {
+    l: fx.Biquad = fx.Biquad {  },
+    r: fx.Biquad = fx.Biquad {  },
+    dl: d.Svf = d.Svf {  },
+    dr: d.Svf = d.Svf {  },
+    peak: f64 = 0.0,
+    frame: i64 = 0,
+}
+
+fn BellState.tick(self: *BellState, x: d.Stereo, b: *Bell, sr: f64) -> d.Stereo {
+    if b.db == 0.0 && b.range_db == 0.0 {
+        return x
+    }
+    if b.range_db != 0.0 {
+        let l = self.dl.process(x.l, b.hz, b.q, sr, d.FilterMode.Bandpass)
+        let r = self.dr.process(x.r, b.hz, b.q, sr, d.FilterMode.Bandpass)
+        let v = m.max_f64(m.abs_f64(l), m.abs_f64(r)) / d.clamp(b.q, 0.5, 16.0)
+        let tau = if v > self.peak { b.attack } else { b.release }
+        self.peak += (v - self.peak) * (1.0 - m.exp(-1.0 / (sr * d.clamp(tau, 0.0002, 3.0))))
+    }
+    if self.frame % 16 == 0 {
+        let amt = d.smoothstep((d.lin_to_db(self.peak) - b.threshold_db) / 12.0)
+        let gain = d.clamp(b.db + amt * b.range_db, -30.0, 24.0)
+        self.l.set_peak(b.hz, b.q, gain, sr)
+        self.r.set_peak(b.hz, b.q, gain, sr)
+    }
+    self.frame += 1
+    return d.Stereo { l: self.l.process(x.l), r: self.r.process(x.r) }
+}
+
+up let TRANSIENT: i64 = 0
+
+up let SPLIT: i64 = 1
+
+up let CABINET: i64 = 2
+
+up let EQ: i64 = 3
+
+up type Rack = {
+    order: [4]i64 = [TRANSIENT, SPLIT, CABINET, EQ],
+    monitor: i64 = -1,
+    factor: i64 = 1,
+    crossover: Crossover = Crossover.Residual,
+    mono_hz: f64 = 0.0,
+    side: [2]d.Svf = [d.Svf {  }; 2],
+    low_hz: f64 = 115.0,
+    high_hz: f64 = 1800.0,
+    bands: [3]Band = [Band {  }; 3],
+    bells: [4]Bell = [Bell {  }; 4],
+    attack: f64 = 0.0,
+    sustain: f64 = 0.0,
+    cabinet: f64 = 0.0,
+    output: f64 = 1.0,
+    split: [2]Split = [Split {  }; 2],
+    processors: [3]Shaper = [Shaper {  }; 3],
+    filters: [4]BellState = [BellState {  }; 4],
+    hp: [2]d.Svf = [d.Svf {  }; 2],
+    lp: [2]d.Svf = [d.Svf {  }; 2],
+    fast: f64 = 0.0,
+    slow: f64 = 0.0,
+    transient_sr: f64 = 0.0,
+    fast_coef: f64 = 0.0,
+    slow_coef: f64 = 0.0,
+}
+
+up fn Rack.clear(self: *Rack) {
+    self.fast = 0.0
+    self.slow = 0.0
+    loop i in 0..2 {
+        self.split[i] = Split {  }
+        self.side[i].reset()
+        self.hp[i].reset()
+        self.lp[i].reset()
+    }
+    loop i in 0..3 {
+        self.processors[i] = Shaper {  }
+        self.bands[i].comp.env = 0.0
+    }
+    loop i in 0..4 {
+        self.filters[i] = BellState {  }
+    }
+}
+
+fn Rack.transient(self: *Rack, input: d.Stereo, sr: f64) -> d.Stereo {
+    var x = input
+    if self.attack != 0.0 || self.sustain != 0.0 {
+        let v = m.max_f64(m.abs_f64(x.l), m.abs_f64(x.r))
+        if self.transient_sr != sr {
+            self.transient_sr = sr
+            self.fast_coef = 1.0 - m.exp(-700.0 / sr)
+            self.slow_coef = 1.0 - m.exp(-32.0 / sr)
+        }
+        self.fast += (v - self.fast) * self.fast_coef
+        self.slow += (v - self.slow) * self.slow_coef
+        let at = d.clamp((self.fast - self.slow) / (self.fast + 0.0001), 0.0, 1.0)
+        let g = d.clamp(1.0 + at * self.attack + (1.0 - at) * self.sustain, 0.0, 4.0)
+        x.l *= g
+        x.r *= g
+    }
+    return x
+}
+
+fn Rack.multiband(self: *Rack, x: d.Stereo, sr: f64) -> d.Stereo {
+    var bands = [d.Stereo {  }; 3]
+    loop ch in 0..2 {
+        let s = if ch == 0 { x.l } else { x.r }
+        let sp = &self.split[ch]
+        var low = 0.0
+        var hi = 0.0
+        var body = 0.0
+        if self.crossover == Crossover.Residual {
+            low = sp.lo.process(s, self.low_hz, 0.707, sr, d.FilterMode.Lowpass)
+            hi = sp.hi.process(s, self.high_hz, 0.707, sr, d.FilterMode.Highpass)
+            body = s - low - hi
+        } else {
+            let n = if self.crossover == Crossover.LR4 { 2 } else { 4 }
+            sp.first.configure(self.low_hz, sr, n, null)
+            sp.second.configure(self.high_hz, sr, n, &sp.align[0])
+            let a = sp.first.tick(s)
+            let b = sp.second.tick(a.r)
+            hi = b.r
+            body = b.l
+            low = a.l
+            loop i in 0..n / 2 {
+                low = sp.align[i].process(low)
+            }
+        }
+        if ch == 0 {
+            bands[0].l = low
+            bands[1].l = body
+            bands[2].l = hi
+        } else {
+            bands[0].r = low
+            bands[1].r = body
+            bands[2].r = hi
+        }
+    }
+    var out = d.Stereo {  }
+    loop i in 0..3 {
+        let b = &self.bands[i]
+        let a = fx.stereo_widen(bands[i], b.width)
+        let wet = b.comp.process(a, -1.0, sr)
+        let k = d.clamp(b.parallel, 0.0, 1.0)
+        let src = d.Stereo { l: d.lerp(a.l, wet.l, k), r: d.lerp(a.r, wet.r, k) }
+        let y = self.processors[i].process(src, b.drive, self.factor)
+        if self.monitor >= 0 && self.monitor != i {
+            continue
+        }
+        out.l += b.gain * y.l
+        out.r += b.gain * y.r
+    }
+    return out
+}
+
+fn Rack.color(self: *Rack, input: d.Stereo, sr: f64) -> d.Stereo {
+    var out = input
+    if self.cabinet > 0.0 {
+        loop i in 0..2 {
+            let s = if i == 0 { out.l } else { out.r }
+            let a = self.hp[i].process(s, 78.0, 1.2, sr, d.FilterMode.Highpass)
+            let t = self.lp[i].process(a, 4130.0, 0.91, sr, d.FilterMode.Lowpass)
+            let y = d.lerp(s, t, d.clamp(self.cabinet, 0.0, 1.0))
+            if i == 0 {
+                out.l = y
+            } else {
+                out.r = y
+            }
+        }
+    }
+    return out
+}
+
+up fn Rack.process(self: *Rack, input: d.Stereo, sr: f64) -> d.Stereo {
+    var out = input
+    loop stage in 0..4 {
+        let id = self.order[stage]
+        if id == TRANSIENT {
+            out = self.transient(out, sr)
+        } else if id == SPLIT {
+            out = self.multiband(out, sr)
+        } else if id == CABINET {
+            out = self.color(out, sr)
+        } else {
+            loop i in 0..4 {
+                out = self.filters[i].tick(out, &self.bells[i], sr)
+            }
+        }
+    }
+    if self.mono_hz >= 15.0 {
+        let mid = 0.5 * (out.l + out.r)
+        var side = 0.5 * (out.l - out.r)
+        loop i in 0..2 {
+            side = self.side[i].process(side, self.mono_hz, 0.7071067811865476, sr, d.FilterMode.Highpass)
+        }
+        out.l = mid + side
+        out.r = mid - side
+    }
+    return d.Stereo { l: out.l * self.output, r: out.r * self.output }
+}

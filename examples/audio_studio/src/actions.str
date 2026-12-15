@@ -1,0 +1,1848 @@
+use std.mem
+use std.atomic as atomic
+use kit.music.input
+use kit.music.edit as notes
+use kit.sfx.event as sound
+use std.math as m
+use std.str as s
+use std.fs
+use std.fmt
+use std.time
+use std.windows.Win32.UI.Controls.Dialogs as dialog
+use kit.synth.instrument as ins
+use kit.synth.design
+use kit.synth.values
+use kit.synth.archive
+use kit.synth.assets
+use kit.synth.parameters as par
+use kit.synth.core as d
+use kit.dsp.chain as fx
+use kit.dsp.recording as rec
+use kit.dsp.space
+use kit.dsp.edits
+use kit.dsp.warp
+use kit.synth.mapping
+use kit.music.bounce
+use kit.music.project
+use kit.music.arrangement as ar
+use kit.music.score
+use session
+use panel
+use host
+
+fn choose(a: mem.Allocator, owner: ?*u8, ext: str) -> str {
+    var buf = [0 as u16; 32768]
+    let suffix = mem.wide_temp(ext)
+    defer mem.free_temp(suffix as ?*u8)
+    var cfg = dialog.OPENFILENAMEW { lStructSize: sizeof(dialog.OPENFILENAMEW) as u32, hwndOwner: owner, lpstrFile: &buf[0], nMaxFile: 32768, lpstrDefExt: suffix, Flags: dialog.OFN_NOCHANGEDIR | dialog.OFN_EXPLORER | dialog.OFN_PATHMUSTEXIST }
+    if ext.len == 0 {
+        cfg.Flags |= dialog.OFN_FILEMUSTEXIST
+        if dialog.GetOpenFileNameW(&cfg) == 0 {
+            return ""
+        }
+    } else {
+        cfg.Flags |= dialog.OFN_OVERWRITEPROMPT
+        if dialog.GetSaveFileNameW(&cfg) == 0 {
+            return ""
+        }
+    }
+    return mem.utf8_from_wide(&buf[0], -1, a)
+}
+
+fn target(v: *panel.View, w: *session.Studio, next: bool) {
+    let p = w.program()
+    if p == null {
+        return
+    }
+    loop i in 0..47 {
+        if next || i > 0 {
+            v.target = v.target % 47 + 1
+        }
+        if ins.compatible(&p.layers[w.layer], v.target) {
+            break
+        }
+    }
+}
+
+up fn page(v: *panel.View, w: *session.Studio, n: i64) {
+    v.page = n
+    if n == 0 || n >= 4 && n <= 6 {
+        w.mode_to(0)
+    }
+    if n == 4 {
+        v.octave = w.base
+    }
+    if n == 1 {
+        w.mode_to(2)
+    }
+    if n == 2 {
+        w.mode_to(1)
+    }
+    target(v, w, false)
+}
+
+up fn scroll(v: *panel.View, w: *session.Studio, delta: i64) {
+    v.scroll = d.clamp((v.scroll + delta) as f64, 0.0, m.max_f64(0.0, (v.matches - 12) as f64)) as i64
+}
+
+up fn release(v: *panel.View, w: *session.Studio) {
+    loop i in 0..128 {
+        if v.hold[i] {
+            w.engine.key(w.track, i, false, v.velocity)
+            v.hold[i] = false
+        }
+    }
+}
+
+up fn key(v: *panel.View, w: *session.Studio, n: i64, down: bool) {
+    if n < 0 || n >= 128 || v.hold[n] == down {
+        return
+    }
+    if w.mode != 0 {
+        page(v, w, 0)
+    }
+    v.hold[n] = down
+    w.engine.key(w.track, n, down, v.velocity)
+}
+
+fn tune(w: *session.Studio, field: i64, x: f64) {
+    let r = w.chain()
+    if w.slot >= r.n {
+        return
+    }
+    let p = &r.slots[w.slot]
+    if field == 0 {
+        p.a = x
+    } else if field == 1 {
+        p.b = x
+    } else if field == 2 {
+        p.wet = x
+    } else {
+        p.bypass = x > 0.0
+    }
+    w.engine.send(host.EFFECT, w.bus, w.slot, x, field as f64)
+}
+
+up fn drag(v: *panel.View, w: *session.Studio, b: panel.Hit, x: i32) {
+    let u = d.clamp((x - b.x - 4) as f64 / (b.w - 8) as f64, 0.0, 1.0)
+    let id = b.id
+    let h = w.engine
+    if id >= 3500 && id < 3550 || id >= 5051 && id < 5121 {
+        let p = w.program()
+        if p == null {
+            return
+        }
+        var temp = mem.Arena.new(&mem.heap)
+        defer temp.destroy()
+        v.field = if id >= 5051 { id - 5000 } else { id - 3500 }
+        let f = design.parameter(&temp, p, w.layer, v.field, v.zone)
+        v.modifying = true
+        v.pending = d.lerp(f.low, f.high, u)
+        return
+    }
+    if id == 3550 {
+        v.depth = u * 2.0 - 1.0
+        return
+    }
+    if id == 3301 || id == 3324 {
+        let song = &w.doc.piece
+        let start = if id == 3301 { song.grid(w.bar, v.page_cell) } else { 0 }
+        let end = if id == 3301 { if v.page_cell + v.window_steps() < song.cells(w.bar) { song.grid(w.bar, v.page_cell + v.window_steps()) } else { song.bar(w.bar + 1) } } else if w.doc.end_tick > 0 { w.doc.end_tick } else { song.loop_ticks() }
+        v.playhead = start + (u * (end - start) as f64) as i64
+        return
+    }
+    if id == 54 {
+        v.volume = u
+        h.send(host.LISTEN, 0, 0, u, 0.0)
+    }
+    if id >= 200 && id < 208 {
+        w.control(id - 200, u)
+    }
+    if id == 220 {
+        let p = w.program()
+        if p == null {
+            return
+        }
+        let desc = par.describe(v.target)
+        let limit = if v.target == 2 { 4800.0 } else { desc.limit }
+        let val = (2.0 * u - 1.0) * limit
+        let lane = p.layers[w.layer].name
+        let list = &w.doc.piece.controls
+        loop i in 0..list.len {
+            let point = &list.ptr[i]
+            if point.track == w.track && s.eq(point.name, desc.name) && (s.eq(point.layer_id, lane) || point.layer_id.len == 0 && point.layer == w.layer) {
+                point.layer = w.layer
+                point.layer_id = lane
+            }
+        }
+        ar.put(&w.doc.piece, score.ControlPoint { track: w.track, layer_id: lane, layer: w.layer, name: desc.name, tick: 0, value: val })
+        h.send(host.OFFSET, w.track, w.layer, val, v.target as f64)
+    }
+    if id == 221 || id == 222 {
+        if id == 221 {
+            w.variation.attack = 0.001 + 1.499 * u
+        } else {
+            w.variation.release = 0.002 + 2.498 * u
+        }
+        h.send(host.ENV, w.track, w.layer, w.variation.attack, w.variation.release)
+        w.status = "Envelope audition   /   Save variation to keep these voice settings"
+    }
+    let e = &w.edit
+    if id == 3221 {
+        v.stretch = 0.5 + u * 1.5
+    }
+    if id == 3220 {
+        let n = w.sample.frames
+        let span = if n / v.zoom > 0 { n / v.zoom } else { n }
+        var at = v.anchor + (u * span as f64) as i64
+        if v.snap {
+            var best = 2.0
+            let pcm = w.sample.samples
+            if pcm != null {
+                let center = at
+                loop j in 0..129 {
+                    let i = center + j - 64
+                    if i < 1 || i >= n {
+                        continue
+                    }
+                    let x = pcm[i * w.sample.channels] as f64
+                    if m.abs_f64(x) < best && x * pcm[(i - 1) * w.sample.channels] as f64 <= 0.0 {
+                        at = i
+                        best = m.abs_f64(x)
+                    }
+                }
+            }
+        }
+        if v.handle == 0 && at < e.end {
+            e.first = at
+        }
+        if v.handle == 1 && at > e.first && at <= n {
+            e.end = at
+        }
+        h.send(host.REGION, 0, e.first, e.end as f64, 0.0)
+    }
+    if id == 233 || id == 234 {
+        let pos = (u * w.sample.frames as f64) as i64
+        if id == 233 && pos < e.end {
+            e.first = pos
+        }
+        if id == 234 && pos > e.first {
+            e.end = pos
+        }
+        h.send(host.REGION, 0, e.first, e.end as f64, 0.0)
+    }
+    if id == 235 {
+        e.fade_in = (u * 24000.0) as i64
+    }
+    if id == 236 {
+        e.fade_out = (u * 24000.0) as i64
+    }
+    if id == 237 {
+        e.gain_db = 36.0 * u - 24.0
+    }
+    if id >= 3120 && id <= 3130 {
+        let q = &w.event.cues[v.cue]
+        if id == 3120 {
+            q.ms = u * m.max_f64(1000.0, w.event.duration + w.event.tail)
+        }
+        if id == 3121 {
+            q.attack = u * 500.0
+        }
+        if id == 3122 {
+            q.release = 1.0 + 1499.0 * u
+        }
+        if id == 3123 {
+            q.send = u
+        }
+        if id == 3124 {
+            q.min_force = m.min_f64(u, q.max_force)
+        }
+        if id == 3125 {
+            q.max_force = m.max_f64(u, q.min_force)
+        }
+        if id == 3126 {
+            q.weight = u * 4.0
+        }
+        if q.n > 0 {
+            let t = &q.curves[v.curve_index % q.n]
+            let value = (2.0 * u - 1.0) * (if t.target == 1 { 24.0 } else { 1.0 })
+            if id == 3127 {
+                t.a = value
+            }
+            if id == 3128 {
+                t.b = value
+            }
+            if id == 3129 {
+                t.power = 0.1 + u * 4.9
+            }
+        }
+        if id != 3130 {
+            w.event.revision = 2
+            h.suspend()
+            h.event.event.cues[v.cue] = q.*
+            h.event.event.cues[v.cue].asset = h.event.assets[v.cue]
+            h.event.event.revision = 2
+            h.resume()
+        }
+        return
+    }
+    if id >= 290 && id <= 293 {
+        let p = &w.event.params
+        let value = if id == 290 { 0.3 + u * 2.2 } else if id == 293 { 2.0 * u - 1.0 } else { u }
+        if id == 290 {
+            p.speed = value
+        } else if id == 291 {
+            p.wear = value
+        } else if id == 292 {
+            p.force = value
+        } else {
+            p.direction = value
+        }
+        h.send(host.PARAM, 0, id - 290, value, 0.0)
+    }
+    if id >= 296 && id <= 298 {
+        let cue = &w.event.cues[v.cue]
+        let val = if id == 297 { u * (if cue.stop { w.event.tail } else { w.event.duration }) } else if id == 298 { 20.0 + (if cue.kind == 26 { 107.0 } else if cue.kind == 15 { 380.0 } else if w.event.revision == 1 && cue.kind < 5 { 460.0 } else { 7480.0 }) * u } else { u }
+        if id == 296 {
+            cue.gain = val
+        } else if id == 297 {
+            cue.at = val
+        } else {
+            cue.hz = val
+        }
+        h.send(host.CUE, id - 296, v.cue, val, 0.0)
+    }
+    if id >= 304 && id <= 306 {
+        let r = w.chain()
+        if w.slot >= r.n {
+            return
+        }
+        let control = fx.parameter(r.slots[w.slot].kind, id - 304)
+        let value = control.value(u)
+        tune(w, id - 304, value)
+    }
+    if id == 335 {
+        v.velocity = 0.05 + 0.95 * u
+    }
+    if id == 336 {
+        v.length = 1 + (u * 15.0 + 0.5) as i64
+    }
+    if id >= 680 && id < 696 {
+        let i = id - 680
+        let db = 45.0 * u - 36.0
+        if v.writing > 0 {
+            if v.touch_bus < 0 {
+                v.touch_bus = i
+                v.before = w.monitor.levels[i]
+            }
+            let frame = if w.monitor.position > w.monitor.queued { w.monitor.position - w.monitor.queued } else { 0 }
+            let tick = w.doc.piece.frame_tick(frame, 48000)
+            w.doc.ride(project.Point { bus: i, slot: -1, param: 0, tick: tick, value: db, shape: 1 })
+            h.send(host.LEVEL, i, 1, db, 0.0)
+        } else {
+            w.doc.buses[i].fader = db
+            h.send(host.LEVEL, i, 0, db, 0.0)
+        }
+    }
+    if id == 740 {
+        w.doc.buses[w.track].pan = 2.0 * u - 1.0
+        h.send(host.PAN, w.track, 0, 2.0 * u - 1.0, 0.0)
+    }
+    if id >= 741 && id < 745 {
+        w.doc.buses[w.track].send[id - 741] = u
+        h.send(host.SEND, w.track, id - 741, u, 0.0)
+    }
+}
+
+fn switch_bus(w: *session.Studio) {
+    if w.mode != 0 {
+        return
+    }
+    w.bus += 1
+    if w.bus >= w.doc.piece.tracks.len && w.bus < 16 {
+        w.bus = 16
+    }
+    if w.bus > 24 {
+        w.bus = 0
+    }
+    w.slot = 0
+}
+
+fn rack(v: *panel.View, w: *session.Studio, id: i64) {
+    let r = w.chain()
+    if id == 300 {
+        switch_bus(w)
+        return
+    }
+    if id == 301 {
+        v.kind = (v.kind + 1) % fx.count
+        return
+    }
+    if id >= 310 && id < 322 {
+        w.slot = id - 310
+        return
+    }
+    if (id == 322 || id == 323) && w.mode == 0 && w.slot < r.n {
+        w.mark()
+        let points = &w.doc.points
+        let tick = w.doc.piece.bar(w.bar)
+        var pos = points.len
+        var written = false
+        var n = 0
+        loop i in 0..points.len {
+            var x = points.ptr[i]
+            if x.bus == w.bus && x.slot == w.slot {
+                if id == 323 {
+                    continue
+                }
+                if x.param == 0 {
+                    n += 1
+                    if x.tick == tick {
+                        x.value = r.slots[w.slot].a
+                        written = true
+                    }
+                    if x.tick > tick && pos == points.len {
+                        pos = i
+                    }
+                }
+            }
+            if id == 322 {
+                points.ptr[i] = x
+            }
+        }
+        if id == 323 {
+            var count = 0
+            loop j in 0..points.len {
+                let x = points.ptr[j]
+                if x.bus == w.bus && x.slot == w.slot {
+                    continue
+                }
+                points.ptr[count] = x
+                count += 1
+            }
+            points.len = count
+        } else if !written {
+            if n >= 32 {
+                w.status = "Automation lane full"
+                return
+            }
+            let x = project.Point { bus: w.bus, slot: w.slot, param: 0, tick: tick, value: r.slots[w.slot].a }
+            points.push(x)
+            var k = points.len - 1
+            loop k > pos {
+                points.ptr[k] = points.ptr[k - 1]
+                k -= 1
+            }
+            points.ptr[pos] = x
+        }
+        if !w.apply_chain() {
+            w.history(false)
+            w.status = "Automation edit rejected"
+        } else {
+            w.status = if id == 323 { "Insert automation cleared" } else { "First parameter written at selected bar" }
+        }
+        return
+    }
+    if id == 303 && w.slot < r.n {
+        tune(w, 3, if r.slots[w.slot].bypass { 0.0 } else { 1.0 })
+        return
+    }
+    let old = r.*
+    let prev = w.slot
+    if id == 302 {
+        let first = fx.parameter(v.kind, 0)
+        let second = fx.parameter(v.kind, 1)
+        if !r.add(fx.Spec { kind: v.kind, a: first.initial, b: second.initial, wet: if v.kind >= 10 { 0.25 } else { 0.72 } }) {
+            w.status = "Insert chain full"
+            return
+        }
+        w.slot = r.n - 1
+    } else if id >= 307 && id <= 309 {
+        if w.slot >= r.n {
+            return
+        }
+        let to = if id == 307 { w.slot - 1 } else if id == 308 { w.slot + 1 } else { r.n - 1 }
+        if to < 0 || to >= r.n {
+            return
+        }
+        if w.mode == 0 {
+            let points = &w.doc.points
+            loop i in 0..points.len {
+                let x = &points.ptr[i]
+                if x.bus == w.bus && x.slot == prev && id == 309 {
+                    w.status = "Remove this insert's automation before deleting it"
+                    return
+                }
+            }
+            loop i in 0..points.len {
+                let x = &points.ptr[i]
+                if x.bus != w.bus {
+                    continue
+                }
+                if x.slot == prev {
+                    x.slot = to
+                } else if x.slot > prev && x.slot <= to {
+                    x.slot -= 1
+                } else if x.slot < prev && x.slot >= to {
+                    x.slot += 1
+                }
+            }
+        }
+        let _ = r.move(w.slot, to)
+        w.slot = to
+        if id == 309 {
+            r.n -= 1
+            if w.slot > 0 {
+                w.slot -= 1
+            }
+        }
+    } else {
+        return
+    }
+    if !w.apply_chain() {
+        r.* = old
+        w.slot = prev
+        w.status = "Insert change rejected"
+    }
+}
+
+fn route(w: *session.Studio, id: i64) {
+    let i = if id >= 720 { id - 720 } else { id - 700 }
+    let b = &w.doc.buses[i]
+    let old = b.*
+    if id < 720 {
+        b.parent = if b.parent == 3 { -1 } else { b.parent + 1 }
+    } else {
+        b.key += 1
+        if b.key == i {
+            b.key += 1
+        }
+        if b.key >= w.doc.piece.tracks.len {
+            b.key = -1
+        }
+        b.compress = b.key >= 0
+        loop j in 0..b.inserts.n {
+            if b.inserts.slots[j].kind == 7 {
+                b.compress = false
+            }
+        }
+    }
+    if !w.replace(w.doc) {
+        b.* = old
+    }
+}
+
+up fn commit(v: *panel.View, w: *session.Studio) {
+    v.modifying = false
+    let p = w.program()
+    if p == null || v.field < 0 || v.field >= 121 || v.field == 50 {
+        return
+    }
+    var temp = mem.Arena.new(&mem.heap)
+    defer temp.destroy()
+    let change = design.change(&temp, p, w.layer, v.field, v.zone, v.pending)
+    let _ = w.design(change)
+}
+
+up fn numeric(v: *panel.View, w: *session.Studio, k: u32) {
+    if k == 27 {
+        v.typing = false
+        return
+    }
+    if k == 13 {
+        v.typing = false
+        let x = values.number(v.digits[0..v.typed] as str)
+        if x != null {
+            v.pending = x
+            commit(v, w)
+        } else {
+            w.status = "Invalid number"
+        }
+        return
+    }
+    if k == 8 && v.typed > 0 {
+        v.typed -= 1
+        return
+    }
+    if v.typed >= 19 {
+        return
+    }
+    let code = if k >= 96 && k <= 105 { k - 48 } else if k == 190 || k == 110 { 46 as u32 } else if k == 189 || k == 109 { 45 as u32 } else { k }
+    if code >= 48 && code <= 57 || code == 46 || code == 45 {
+        v.digits[v.typed] = code as u8
+        v.typed += 1
+    }
+}
+
+fn modify(v: *panel.View, w: *session.Studio, id: i64, a: mem.Allocator) {
+    let p = w.program()
+    if p == null {
+        return
+    }
+    let i = w.layer
+    let l = &p.layers[i]
+    if id == 3458 {
+        w.match_level()
+        return
+    }
+    if id == 3450 {
+        v.tables = !v.tables
+        v.field = -1
+        return
+    }
+    if id == 3451 {
+        v.second = !v.second
+        v.field = -1
+        return
+    }
+    if id == 3452 {
+        let _ = w.design(design.Edit { layer: i, prefix: "set=sync_b=", row: if l.voice.sync_b { "set=sync_b=0" } else { "set=sync_b=1" } })
+        return
+    }
+    if id >= 3453 && id <= 3457 {
+        v.operator = id - 3453
+        v.field = -1
+        return
+    }
+    if id == 3400 {
+        v.designing = !v.designing
+        v.typing = false
+        return
+    }
+    if id == 3401 {
+        v.source = (v.source + 1) % 15
+        return
+    }
+    if id >= 3402 && id <= 3406 {
+        let codes = [design.ADD, design.REPLACE, design.DUPLICATE, design.MOVE, design.DELETE]
+        let other = (i + 1) % p.count
+        if w.design(design.Edit { op: codes[id - 3402], layer: i, engine: design.engine(v.source), other: other }) {
+            let draft = w.program()
+            if draft != null {
+                if id == 3402 || id == 3404 {
+                    w.layer = draft.count - 1
+                }
+                if id == 3405 {
+                    w.layer = other
+                }
+            }
+            v.field = -1
+            v.zone = 0
+            v.node = 0
+            target(v, w, false)
+        }
+        return
+    }
+    if id == 3407 || id == 3408 {
+        w.recall_design(id == 3408)
+        return
+    }
+    if id == 3409 {
+        w.discard()
+        return
+    }
+    if id >= 3410 && id <= 3415 {
+        if w.draft == null {
+            if !w.design(design.Edit { layer: i }) {
+                return
+            }
+        }
+        if w.editing != w.track {
+            return
+        }
+        if id == 3410 {
+            w.mask = if w.mask == 1 << i { 255 } else { 1 << i }
+        }
+        if id == 3411 {
+            w.mask = w.mask ^ 1 << i
+        }
+        if id == 3412 {
+            w.dry = !w.dry
+        }
+        if id == 3413 {
+            w.compare = !w.compare
+        }
+        if id == 3414 || id == 3415 {
+            w.trim = d.clamp(w.trim + (if id == 3414 { -0.5 } else { 0.5 }), -24.0, 12.0)
+        }
+        let _ = w.listen_program()
+        return
+    }
+    if id >= 3420 && id <= 3425 {
+        v.editor = id - 3420
+        v.field = -1
+        v.typing = false
+        return
+    }
+    if id == 3430 {
+        let _ = w.design(design.phase(a, i, l, l.mod.phase_mode % 4 + 1))
+        return
+    }
+    if id == 3431 {
+        let _ = w.design(design.zone(a, i, l, !l.direct))
+        return
+    }
+    if id == 3432 {
+        let k = if l.mod.quality == 4 { 1 } else { l.mod.quality * 2 }
+        let _ = w.design(design.Edit { layer: i, prefix: "quality=", row: fmt.format(a, "quality={}", k) })
+        return
+    }
+    if id == 3433 {
+        let state = if l.mechanical { "press" } else if l.release_only { "keyup" } else { "release" }
+        let _ = w.design(design.Edit { layer: i, prefix: "trigger=", row: fmt.format(a, "trigger={},{},{},{}", state, l.articulation, l.fade_in, l.fade_out) })
+        return
+    }
+    if id == 3434 && p.macros > 0 {
+        v.route = (v.route + 1) % p.macros
+        return
+    }
+    if id == 3435 && p.macros > 0 {
+        let key = p.names[v.route % p.macros]
+        let desc = par.describe(v.target)
+        if v.depth == 0.0 {
+            w.status = "Choose a nonzero amount"
+            return
+        }
+        let prefix = fmt.format(a, "map={},{},", key, desc.name)
+        let _ = w.design(design.Edit { layer: i, prefix: prefix, row: fmt.format(a, "{}{}", prefix, v.depth * desc.limit) })
+        return
+    }
+    let b = l.samples
+    if id == 3436 && b != null && b.region_count > 0 {
+        v.zone = (v.zone + 1) % b.region_count
+        return
+    }
+    if id >= 3600 && id < 3664 {
+        v.zone = id - 3600
+        return
+    }
+    let nodes = l.nodes
+    if nodes != null && nodes.count > 0 {
+        if id >= 3700 && id < 3764 {
+            v.node = id - 3700
+            return
+        }
+        if id == 3437 {
+            v.node = (v.node + 1) % nodes.count
+        }
+        if id == 3438 {
+            v.port = (v.port + 1) % 3
+        }
+        if id == 3439 {
+            v.wire = (v.wire + 2) % (nodes.count + 1) - 1
+        }
+        if id == 3440 {
+            let _ = w.design(design.connect(a, p, i, v.node, v.port, v.wire))
+            return
+        }
+        if id == 3441 {
+            v.node_kind = (v.node_kind + 1) % 10
+        }
+        if id == 3442 {
+            let kinds = ["delay,36,0.36,0.12", "saw,0,1,0", "gain,0.5,0,0", "lowpass,3000,0.7,0", "mul,0,0,0", "lfo,1.0,0,0", "param,1,0,0", "add,0,0,0", "noise,0.4,0,0", "pan,0,0,0"]
+            let spec = kinds[v.node_kind]
+            let cut = s.find_byte(spec, 44)
+            if cut == null {
+                return
+            }
+            let source = if v.node_kind == 5 || v.node_kind == 6 || v.node_kind == 8 { -1 } else { v.wire }
+            let row = fmt.format(a, "node={},{},-1,-1,{}", spec[0..cut], source, spec[cut + 1..spec.len])
+            let count = nodes.count
+            if w.design(design.Edit { layer: i, row: row }) {
+                v.node = count
+            }
+            return
+        }
+    }
+    if id >= 3443 && id <= 3446 && v.field >= 0 {
+        let f = design.parameter(a, p, i, v.field, v.zone)
+        if id == 3446 {
+            v.typing = true
+            v.typed = 0
+            return
+        }
+        v.pending = if id == 3443 { f.initial } else { f.value + (f.high - f.low) * (if id == 3444 { -0.001 } else { 0.001 }) }
+        commit(v, w)
+    }
+}
+
+up fn click(v: *panel.View, w: *session.Studio, id: i64, owner: ?*u8) {
+    var temp = mem.Arena.new(&mem.heap)
+    defer temp.destroy()
+    let a = &temp
+    let h = w.engine
+    let song = &w.doc.piece
+    if id == 3900 {
+        release(v, w)
+        v.searching = !v.searching
+        return
+    }
+    v.searching = false
+    if id == 3901 {
+        v.stars = !v.stars
+        v.scroll = 0
+        return
+    }
+    if id >= 4000 && id - 4000 < w.lib.programs.len {
+        w.star(w.lib.programs.ptr[id - 4000].id)
+        return
+    }
+    if id >= 3400 && id < 3800 {
+        modify(v, w, id, a)
+        return
+    }
+    if id >= 3327 && id <= 3329 {
+        if id == 3327 {
+            v.zoom_grid = !v.zoom_grid
+            v.page_cell = v.page_cell / v.window_steps() * v.window_steps()
+        }
+        if id == 3328 && v.page_cell >= v.window_steps() {
+            v.page_cell -= v.window_steps()
+        }
+        if id == 3329 && v.page_cell + v.window_steps() < song.cells(w.bar) {
+            v.page_cell += v.window_steps()
+        }
+        return
+    }
+    if id == 3300 {
+        v.ranges = !v.ranges
+        v.picking = false
+        v.low = 0
+        v.high = 127
+        v.start_cell = 0
+        v.last_cell = song.cells(w.bar) - 1
+        return
+    }
+    if id >= 400 && id < 608 && v.ranges {
+        let col = v.page_cell + (id - 400) % 16
+        let key = v.octave + 12 - (id - 400) / 16
+        if !v.picking {
+            v.anchor_cell = col
+            v.anchor_key = key
+        }
+        v.picking = !v.picking
+        v.start_cell = if col < v.anchor_cell { col } else { v.anchor_cell }
+        v.last_cell = col + v.anchor_cell - v.start_cell
+        v.low = if key < v.anchor_key { key } else { v.anchor_key }
+        v.high = key + v.anchor_key - v.low
+        return
+    }
+    if id >= 3302 && id <= 3323 {
+        let first = song.grid(w.bar, v.start_cell)
+        let last = song.grid(w.bar, v.last_cell + 1)
+        let r = notes.Range { track: w.track, start: first, end: last, low: v.low, high: v.high }
+        let grid = song.grid(w.bar, v.start_cell + 1) - first
+        if id == 3302 {
+            v.low = 0
+            v.high = 127
+            v.start_cell = 0
+            v.last_cell = song.cells(w.bar) - 1
+            v.picking = false
+            return
+        }
+        if id == 3319 {
+            let start = song.tick_to_frame(first, 48000)
+            let end = song.tick_to_frame(last, 48000)
+            h.suspend()
+            if h.music.loop_end == end || end > h.music.length {
+                h.music.loop_end = 0
+                h.music.loop_start = 0
+                w.status = "Full loop"
+            } else {
+                h.music.loop_start = start
+                h.music.loop_end = end
+                h.music.jump_policy = 2
+                let _ = h.music.locate(start, 2)
+                w.status = "Selection loop"
+            }
+            h.resume()
+            return
+        }
+        w.mark()
+        var change = notes.Change {  }
+        if id == 3303 || id == 3304 {
+            change.move = if id == 3303 { -grid } else { grid }
+        }
+        if id == 3305 || id == 3306 {
+            change.resize = if id == 3305 { -grid } else { grid }
+        }
+        if id == 3307 || id == 3308 {
+            change.semitones = if id == 3307 { -1 } else { 1 }
+        }
+        if id == 3309 || id == 3310 {
+            change.gain = if id == 3309 { 0.86 } else { 1.16 }
+        }
+        if id == 3311 {
+            change.duplicate = true
+            change.move = last - first
+        }
+        if id == 3312 {
+            change.grid = grid
+        }
+        if id == 3313 {
+            change.swing = 0.18
+            change.grid = grid
+            change.strength = 0.0
+        }
+        if id == 3314 {
+            change.bend = 100.0
+        }
+        if id == 3315 {
+            change.pressure = 0.75
+        }
+        if id == 3316 {
+            change.slide = 2
+        }
+        if id == 3317 {
+            change.art = 128
+        }
+        if id <= 3317 {
+            notes.apply(song, r, change)
+        }
+        if id == 3318 {
+            song.pedals.push(score.Pedal { track: w.track, tick: first, depth: 1.0 })
+            song.pedals.push(score.Pedal { track: w.track, tick: last })
+        }
+        if id >= 3320 && id <= 3322 && w.doc.clips.len > 0 {
+            let index = w.doc.clips.len - 1
+            let c = &w.doc.clips.ptr[index]
+            if id == 3320 {
+                let _ = w.doc.detach(index)
+            }
+            if id == 3321 {
+                c.to.ending = if c.to.ending == 0 { -5 } else { 0 }
+            }
+            if id == 3322 {
+                c.to.repeats += 1
+                let end = c.to.start + c.length * c.to.repeats * c.to.numerator / c.to.denominator
+                if end > w.doc.end_tick {
+                    w.doc.end_tick = end
+                }
+            }
+        }
+        if id == 3323 {
+            notes.remove(song, r, false)
+        }
+        if song.total_ticks() > w.doc.end_tick {
+            w.doc.end_tick = song.loop_ticks()
+        }
+        if !w.replace(w.doc) {
+            w.history(false)
+        }
+        return
+    }
+    if id == 3325 || id == 3326 {
+        if id == 3325 {
+            let name = fmt.format(&mem.heap, "take-{}.wav", time.now_ns())
+            song.owned.push(name)
+            let path = w.doc.media(a, name)
+            let pcm = w.sample.samples
+            if pcm == null || !rec.write(a, path, pcm, w.sample.frames, 48000, 32) {
+                w.status = "Could not store take"
+                return
+            }
+            w.mark()
+            let first = song.bar(w.bar)
+            let end = song.frame_tick(song.tick_to_frame(first, 48000) + w.edit.end - w.edit.first, 48000)
+            w.doc.audio.push(project.Audio { file: name, track: w.track, start: first, length: end - first, offset: w.edit.first, frames: w.edit.end - w.edit.first, fade_in: w.edit.fade_in, fade_out: w.edit.fade_out, gain: d.db_to_lin(w.edit.gain_db) })
+            if end > w.doc.end_tick {
+                w.doc.end_tick = end
+            }
+        } else {
+            if w.doc.audio.len == 0 {
+                return
+            }
+            w.mark()
+            let q = &w.doc.audio.ptr[w.doc.audio.len - 1]
+            q.stretch = (q.stretch + 1) % 3
+        }
+        if !w.replace(w.doc) {
+            w.history(false)
+        }
+        return
+    }
+    if id >= 3200 && id < 3220 {
+        let e = &w.edit
+        if id == 3200 {
+            v.repair = !v.repair
+        }
+        if id == 3201 {
+            v.zoom = if v.zoom >= 1024 { 1 } else { v.zoom * 4 }
+        }
+        if id == 3202 {
+            v.snap = !v.snap
+        }
+        if id == 3203 {
+            h.suspend()
+            h.repeat = !h.repeat
+            h.resume()
+        }
+        if id == 3204 && e.first > 0 {
+            e.first -= 1
+        }
+        if id == 3205 && e.end < w.sample.frames {
+            e.end += 1
+        }
+        if id == 3206 {
+            w.analysis = mapping.analyze(w.sample, 0.001)
+        }
+        if id == 3207 && w.analysis.key >= 0 {
+            w.root_key = w.analysis.key
+        }
+        if id == 3208 && w.analysis.hi > w.analysis.lo && w.analysis.hi <= w.sample.frames {
+            e.first = w.analysis.lo
+            e.end = w.analysis.hi
+            w.loop_mode = 1
+        }
+        if id == 3209 {
+            if e.end - e.first >= 1024 {
+                e.noise_first = e.first
+                e.noise_frames = e.end - e.first
+                e.reduction = 0.82
+                e.protect = 0.91
+                e.first = 0
+                e.end = w.sample.frames
+            } else {
+                w.status = "Select at least 1024 frames"
+            }
+        }
+        if id == 3210 {
+            e.removed = !e.removed
+        }
+        if id == 3211 {
+            e.click = if e.click > 0.0 { 0.0 } else { 0.23 }
+        }
+        if id == 3212 {
+            e.hum = if e.hum == 0.0 { 50.0 } else if e.hum == 50.0 { 60.0 } else { 0.0 }
+        }
+        if id == 3213 {
+            e.band_low = if e.band_low < 12000.0 { e.band_low + 2000.0 } else { 0.0 }
+        }
+        if id == 3214 {
+            v.rhythm = !v.rhythm
+        }
+        if id == 3215 {
+            let data = warp.stretch(&mem.heap, w.sample, v.stretch, v.rhythm)
+            if data != null {
+                w.swap_take(data)
+            } else {
+                w.status = "Check stretch range"
+            }
+        }
+        if id == 3216 {
+            let path = choose(a, owner, "")
+            if path.len == 0 {
+                return
+            }
+            let ir = space.load(&mem.heap, path, 48000)
+            if ir == null {
+                w.status = "Unsupported impulse"
+                return
+            }
+            let data = ir.render(&mem.heap, w.sample)
+            ir.free()
+            if data != null {
+                w.swap_take(data)
+            }
+        }
+        if id == 3217 && w.analysis.end > w.analysis.first && w.analysis.end <= w.sample.frames {
+            e.first = w.analysis.first
+            e.end = w.analysis.end
+        }
+        if id == 3218 {
+            let file = choose(a, owner, "sedit")
+            if file.len == 0 {
+                return
+            }
+            var list = edits.List.init(a)
+            list.steps.push(edits.Step { settings: e.*, post: w.post })
+            w.status = if list.save(a, file) { "Saved processing settings" } else { "Failed to save edits" }
+        }
+        if id == 3219 {
+            let file = choose(a, owner, "")
+            if file.len == 0 {
+                return
+            }
+            let loaded = edits.load(a, file)
+            if loaded == null {
+                w.status = "Invalid edit list"
+                return
+            }
+            var list: edits.List = loaded
+            let data = list.render(&mem.heap, w.sample)
+            if data != null {
+                w.swap_take(data)
+            } else {
+                w.status = "Cannot apply edits"
+            }
+        }
+        h.send(host.REGION, 0, e.first, e.end as f64, 0.0)
+        return
+    }
+    if id == 3113 {
+        let path = choose(a, owner, "")
+        if path.len > 0 {
+            if !s.ends_with(path, ".sinst") && !s.ends_with(path, ".wav") {
+                w.status = "Choose a WAV or SINST file"
+                return
+            }
+            if w.attach_cue(path) {
+                v.cue = w.event.count - 1
+            } else {
+                w.status = if w.notice.reason.len > 0 { w.notice.reason } else { "Could not prepare cue" }
+            }
+        }
+        return
+    }
+    if id == 3114 && v.cue < w.event.count {
+        let q = &w.event.cues[v.cue]
+        w.event_mark()
+        q.repeat = !q.repeat
+        w.event.revision = 2
+        if !w.update_event() {
+            q.repeat = !q.repeat
+        }
+        return
+    }
+    if id >= 3100 && id <= 3112 {
+        if id == 3100 {
+            v.cue_detail = !v.cue_detail
+            return
+        }
+        let q = &w.event.cues[v.cue]
+        if id == 3101 {
+            w.solo_cue = if w.solo_cue == v.cue { -1 } else { v.cue }
+            h.suspend()
+            h.event.solo = w.solo_cue
+            h.event.trigger(w.event.seed)
+            h.index = 0
+            h.moving = true
+            h.resume()
+            return
+        }
+        if id >= 3110 {
+            h.suspend()
+            if id == 3112 {
+                h.motion = sound.Movement {  }
+                h.moving = false
+            } else {
+                h.motion.begin(h.event, id == 3110)
+                h.index = 0
+                h.moving = true
+            }
+            h.resume()
+            return
+        }
+        if id == 3106 {
+            if q.n > 0 {
+                v.curve_index = (v.curve_index + 1) % q.n
+            }
+            return
+        }
+        w.event.revision = 2
+        if id == 3102 {
+            q.stop = !q.stop
+        }
+        if id == 3103 {
+            q.group = (q.group + 1) % 25
+        }
+        if id == 3104 {
+            q.policy = (q.policy + 1) % 3
+        }
+        if id == 3105 && q.n < 6 {
+            v.curve_index = q.n
+            q.curves[q.n] = sound.Curve {  }
+            q.n += 1
+        }
+        if q.n > 0 {
+            let t = &q.curves[v.curve_index % q.n]
+            if id == 3107 {
+                t.source = (t.source + 1) % 6
+            }
+            if id == 3108 {
+                t.target = (t.target + 1) % 10
+            }
+            if id == 3109 {
+                q.n -= 1
+                loop j in v.curve_index..q.n {
+                    q.curves[j] = q.curves[j + 1]
+                }
+                v.curve_index = 0
+            }
+        }
+        if !w.update_event() {
+            w.event_history(false)
+        }
+        return
+    }
+    if id == 3022 {
+        release(v, w)
+        w.toggle_monitor()
+        return
+    }
+    if id == 3021 {
+        v.pre_fx = !v.pre_fx
+        return
+    }
+    if id >= 3000 && id <= 3020 {
+        if id == 3000 {
+            v.devices = !v.devices
+        }
+        if id == 3001 && input.devices() > 0 {
+            w.device_id = (w.device_id + 1) % input.devices()
+        }
+        if id == 3002 {
+            h.suspend()
+            if h.port.handle != null {
+                h.port.close()
+                w.status = "MIDI disconnected"
+            } else {
+                w.status = if h.port.open(w.device_id) { "MIDI connected" } else { "No MIDI input" }
+            }
+            h.resume()
+        }
+        if id == 3003 {
+            w.channel = (w.channel + 1) % 16
+        }
+        if id == 3004 {
+            var mapped = w.route[w.channel] + 1
+            if mapped >= song.tracks.len {
+                mapped = -1
+            }
+            w.route[w.channel] = mapped
+            h.suspend()
+            h.port.channels = w.route
+            h.resume()
+        }
+        if id == 3005 {
+            h.suspend()
+            h.port.range = if h.port.range == 200.0 { 1200.0 } else if h.port.range == 1200.0 { 4800.0 } else { 200.0 }
+            h.resume()
+        }
+        if id == 3006 {
+            w.count_in = !w.count_in
+        }
+        if id == 3007 {
+            w.record()
+        }
+        if id == 3008 {
+            w.punch_bar = !w.punch_bar
+        }
+        if id == 3009 {
+            w.punch.replace = !w.punch.replace
+        }
+        if id == 3010 {
+            w.punch.grid = if w.punch.grid > 0 { 0 } else { song.ppq / 4 }
+        }
+        if id == 3011 {
+            w.punch.pass = (w.punch.pass + 1) % (w.monitor.pass + 1)
+        }
+        if id == 3012 {
+            w.keep_take()
+        }
+        if id == 3013 {
+            w.history(false)
+        }
+        let r = &h.recorder
+        if r.device == null {
+            if id == 3014 {
+                r.mode = (r.mode + 1) % 3
+                r.index = -1
+                r.selected_len = 0
+                r.label_len = 0
+                r.monitor = 0
+            }
+            if id == 3015 {
+                r.choose()
+            }
+            if id == 3016 {
+                r.channels = 3 - r.channels
+            }
+            if id == 3018 {
+                r.trim = (r.trim + 240) % 5040
+            }
+        }
+        if id == 3017 && r.mode == 1 {
+            atomic.store(&r.monitor, 1 - r.monitor, atomic.Order.Release)
+        }
+        if id == 3019 {
+            w.device_take()
+        }
+        if id == 3020 {
+            w.mode_to(2)
+            w.recall_pcm(false)
+        }
+        return
+    }
+    if w.mode == 0 && (id == 303 || id == 302 || id >= 307 && id <= 309 || id == 337 || id == 338 || id == 350 || id == 351 || id >= 400 && id < 608 || id >= 640 && id < 680 || id >= 700 && id < 736) {
+        w.mark()
+    }
+    if id == 53 {
+        w.blank()
+        page(v, w, 4)
+        v.octave = w.base
+        return
+    }
+    if id == 55 || id == 56 {
+        if w.mode >= 0 {
+            w.history(id == 56)
+            page(v, w, v.page)
+        }
+        return
+    }
+    if id >= 800 && id < 928 {
+        key(v, w, id - 800, true)
+        return
+    }
+    if id == 1 {
+        h.send(host.PLAY, 0, 0, 0.0, 0.0)
+        return
+    }
+    if id == 2 {
+        release(v, w)
+        h.send(host.STOP, 0, 0, 0.0, 0.0)
+        v.sustain = false
+    }
+    if id == 3 {
+        v.mono = !v.mono
+        h.send(host.MONO, 0, 0, if v.mono { 1.0 } else { 0.0 }, 0.0)
+    }
+    if id == 3800 {
+        v.detail = !v.detail
+        return
+    }
+    if id > 3800 && id <= 3813 {
+        let chain = w.chain()
+        if w.slot < 0 || w.slot >= chain.n {
+            return
+        }
+        if w.mode == 0 {
+            w.mark()
+        } else if w.mode == 1 {
+            w.event_mark()
+        }
+        let p = &chain.slots[w.slot]
+        let old = p.*
+        if id == 3801 {
+            p.revision = 3 - p.revision
+        }
+        if id == 3802 {
+            p.placement = (p.placement + 1) % 3
+        }
+        if id == 3803 {
+            p.quality = if p.quality >= 4 { 1 } else { 2 * p.quality }
+        }
+        if id == 3804 {
+            p.slope = 3 - p.slope
+        }
+        if id == 3805 {
+            p.lookahead = if p.lookahead >= 24 { 0 } else { p.lookahead + 8 }
+        }
+        if id == 3806 {
+            p.q = if p.q >= 7.9 { 0.25 } else { p.q * 2.0 }
+        }
+        if id == 3807 {
+            p.attack = if p.attack >= 0.1 { 0.001 } else { p.attack * 2.0 }
+        }
+        if id == 3808 {
+            p.release = if p.release >= 0.9 { 0.015 } else { p.release * 2.0 }
+        }
+        if id == 3809 {
+            p.knee = if p.knee >= 18.0 { 0.0 } else { p.knee + 3.0 }
+        }
+        if id == 3810 {
+            p.range_db = if p.range_db >= 36.0 { 3.0 } else { p.range_db * 2.0 }
+        }
+        if id == 3811 {
+            p.makeup = if p.makeup >= 12.0 { 0.0 } else { p.makeup + 2.0 }
+        }
+        if id == 3812 {
+            p.rms = !p.rms
+        }
+        if id == 3813 {
+            p.key_hz = if p.key_hz >= 500.0 { 0.0 } else { p.key_hz + 50.0 }
+        }
+        if !w.apply_chain() {
+            p.* = old
+            w.status = "Insert change rejected"
+        }
+        return
+    }
+    if id == 324 {
+        let path = choose(a, owner, "schain")
+        if path.len > 0 {
+            w.status = if w.chain().save(a, path) { "Saved processor preset" } else { "Cannot save empty or invalid chain" }
+        }
+        return
+    }
+    if id == 325 {
+        let chain = w.chain()
+        if w.slot + 1 >= chain.n {
+            return
+        }
+        if w.mode == 0 {
+            w.mark()
+        }
+        let item = &chain.slots[w.slot]
+        item.link = !item.link
+        if !w.apply_chain() {
+            item.link = !item.link
+        }
+        return
+    }
+    if id == 4 || id == 230 {
+        let path = choose(a, owner, "")
+        if path.len > 0 {
+            release(v, w)
+            if s.ends_with(path, ".schain") {
+                let preset = fx.read(a, path)
+                if preset == null {
+                    w.status = "Invalid effect chain"
+                    return
+                }
+                if w.mode == 0 {
+                    loop j in 0..w.doc.points.len {
+                        let x = w.doc.points.ptr[j]
+                        if x.bus == w.bus && x.slot >= 0 {
+                            w.status = "Clear insert automation on this channel before replacing its chain"
+                            return
+                        }
+                    }
+                    w.mark()
+                }
+                let dest = w.chain()
+                let old = dest.*
+                dest.* = preset
+                if !w.apply_chain() {
+                    dest.* = old
+                    w.status = "Cannot load chain"
+                    return
+                }
+                w.slot = 0
+                v.page = 3
+                w.status = "Loaded processor preset"
+                return
+            }
+            var opened = w.open(path)
+            if !opened && s.ends_with(path, ".saudio") && s.eq(w.notice.reason, "Missing bundled dependency") {
+                let candidate = choose(a, owner, "")
+                if candidate.len > 0 {
+                    w.notice = values.Problem {  }
+                    if assets.relink(a, session.folder(path), candidate, &w.notice) {
+                        opened = w.open(path)
+                    }
+                }
+            }
+            if opened {
+                v.scroll = 0
+                v.cue = 0
+                v.page = if w.mode == 2 { 1 } else if w.mode == 1 { 2 } else { 0 }
+                target(v, w, false)
+            } else {
+                w.status = if w.notice.reason.len > 0 { w.notice.reason } else { "Cannot open file. Check type, assets and routing." }
+            }
+        }
+        return
+    }
+    if id == 5 || id == 754 || id == 756 {
+        let ext = if id == 756 { "mid" } else if id == 754 || w.mode == 2 { "wav" } else if w.mode == 1 { "ssfx" } else { "saudio" }
+        let path = choose(a, owner, ext)
+        if path.len == 0 {
+            return
+        }
+        if id == 754 && w.mode == 0 {
+            if w.render_job != null {
+                w.status = "Render already running"
+                return
+            }
+            w.render_job = bounce.start(w.doc, w.lib, path, w.bits, w.stem, w.target, &w.notice)
+            w.status = if w.render_job == null { "Could not prepare render" } else { "Rendering snapshot" }
+            return
+        }
+        let ok_file = if id == 756 { w.smf(path) } else if id == 754 || w.mode == 2 { w.export(path) } else if w.mode == 1 { w.save_event(path) } else { w.doc.save(path) }
+        if ok_file && id == 5 && w.mode == 0 {
+            w.dirty = false
+        }
+        w.status = if ok_file { "Saved" } else { "Write failed. Check the file path and export settings." }
+        return
+    }
+    if id == 6 {
+        release(v, w)
+        if w.parked != null {
+            w.back()
+        } else {
+            w.preview = true
+            let _ = w.load(session.home)
+            w.preview = false
+        }
+        page(v, w, 0)
+        return
+    }
+    if id >= 10 && id <= 18 {
+        release(v, w)
+        page(v, w, id - 10)
+        return
+    }
+    if id == 40 {
+        v.add = !v.add
+        w.status = if v.add { "Select a library item to append a track" } else { "Select to audition. Back restores the project." }
+    }
+    if id == 41 || id == 42 {
+        scroll(v, w, if id == 41 { -6 } else { 6 })
+    }
+    if id >= 1000 && id - 1000 < w.lib.programs.len {
+        release(v, w)
+        if v.add {
+            w.add_track(id - 1000)
+        } else {
+            let _ = w.audition(id - 1000)
+        }
+        page(v, w, 0)
+        v.octave = w.base
+        return
+    }
+    if id == 43 || id == 232 {
+        if w.new_instrument(id == 232, 20) {
+            scroll(v, w, 100000)
+            w.status = "Added to your library in examples/out/audio_studio/library"
+        } else {
+            w.status = "Could not save instrument"
+        }
+        return
+    }
+    if id == 44 {
+        v.selected = 1 - v.selected
+        h.send(host.ART, w.track, v.selected, 0.0, 0.0)
+    }
+    if id == 50 || id == 51 {
+        release(v, w)
+        w.base = d.clamp(w.base as f64 + (if id == 50 { -12.0 } else { 12.0 }), 0.0, 84.0) as i64
+    }
+    if id == 52 {
+        v.sustain = !v.sustain
+        h.send(host.PEDAL, 0, 0, if v.sustain { 1.0 } else { 0.0 }, 0.0)
+    }
+    if id >= 210 && id <= 217 {
+        v.zone = 0
+        v.field = -1
+        v.node = 0
+        w.layer = id - 210
+        w.variation = archive.Variation {  }
+        target(v, w, false)
+    }
+    if id == 223 {
+        target(v, w, true)
+    }
+    if id == 231 {
+        let _ = w.bake()
+    }
+    if id == 247 {
+        w.edit.tail = (w.edit.tail + 1) % 4
+        w.preview_frames = 0
+    }
+    if id == 248 {
+        w.edit.seconds = if w.edit.seconds >= 16.0 { 0.5 } else { w.edit.seconds * 2.0 }
+        w.preview_frames = 0
+    }
+    if id == 244 {
+        w.loop_mode = (w.loop_mode + 1) % 4
+    }
+    if id == 245 && w.root_key > 0 {
+        w.root_key -= 1
+    }
+    if id == 246 && w.root_key < 127 {
+        w.root_key += 1
+    }
+    if id == 238 {
+        w.edit.reverse = !w.edit.reverse
+    }
+    if id == 239 {
+        w.edit.normalize = !w.edit.normalize
+    }
+    if id == 240 {
+        w.edit.dc = !w.edit.dc
+    }
+    if id == 241 {
+        w.edit.reduction = if w.edit.reduction == 0.0 { 0.83 } else { 0.0 }
+        if w.edit.noise_first < 0 {
+            w.edit.noise_frames = 4800
+        }
+    }
+    if id == 242 {
+        let result = rec.edit(&mem.heap, w.sample, w.edit, w.post, 48000)
+        if result == null {
+            w.status = "Check selection length"
+            return
+        }
+        w.preview_frames = result.frames
+        h.suspend()
+        h.listen(result)
+        h.resume()
+    }
+    if id == 243 {
+        w.edit = rec.Edit { end: w.sample.frames }
+        h.send(host.REGION, 0, 0, w.sample.frames as f64, 0.0)
+    }
+    if id >= 250 && id <= 253 {
+        let files = [session.door, session.rain, "examples/audio_studio/projects/Signal.ssfx", "examples/audio_studio/projects/Surge.ssfx"]
+        if w.load_event(files[id - 250]) {
+            v.cue = 0
+            v.preset = id - 250
+        }
+    }
+    if id >= 260 && id < 284 {
+        v.cue = id - 260
+    }
+    if id == 284 || id == 285 {
+        let n = v.cue + (if id == 284 { -10 } else { 10 })
+        if n >= 0 && n < w.event.count {
+            v.cue = n
+        } else if id == 285 {
+            v.cue = w.event.count - 1
+        } else {
+            v.cue = 0
+        }
+    }
+    if id >= 286 && id <= 289 {
+        let before = w.event
+        let index = v.cue
+        let cue = &w.event.cues[index]
+        if id == 286 {
+            if w.event.count >= 24 {
+                return
+            }
+            w.event.cues[w.event.count] = cue.*
+            w.event.cues[w.event.count].id = 0
+            v.cue = w.event.count
+            w.event.count += 1
+        } else if id == 287 {
+            if w.event.count <= 1 {
+                return
+            }
+            loop j in index..w.event.count - 1 {
+                w.event.cues[j] = w.event.cues[j + 1]
+            }
+            w.event.count -= 1
+            if v.cue >= w.event.count {
+                v.cue -= 1
+            }
+        } else if id == 288 {
+            cue.kind = (cue.kind + 1) % 26
+            if cue.kind == 15 {
+                cue.kind = 16
+            }
+            if cue.kind >= 16 {
+                w.event.revision = 2
+            }
+            cue.asset = ""
+        } else {
+            cue.stop = !cue.stop
+            cue.at = 0.0
+        }
+        if !w.update_event() {
+            w.event = before
+            v.cue = index
+            w.status = "Cannot update cue"
+        }
+    }
+    if id == 294 {
+        w.event.seed = w.event.seed % 2147483646 + 1
+        h.send(host.SEED, 0, w.event.seed, 0.0, 0.0)
+    }
+    if id == 295 {
+        h.send(host.END, 0, 0, 0.0, 0.0)
+    }
+    if id >= 300 && id <= 323 {
+        rack(v, w, id)
+        return
+    }
+    if id == 339 || id == 340 {
+        if song.tempos.len == 0 {
+            return
+        }
+        w.mark()
+        let t = &song.tempos.ptr[0]
+        let prev = t.bpm
+        t.bpm = d.clamp(prev + (if id == 339 { -1.0 } else { 1.0 }), 20.0, 320.0)
+        if !w.replace(w.doc) {
+            t.bpm = prev
+        }
+        return
+    }
+    if id == 330 {
+        release(v, w)
+        w.select((w.track + 1) % song.tracks.len)
+        v.octave = w.base
+    }
+    if id == 331 && w.bar > 0 {
+        w.bar -= 1
+    }
+    if id == 332 && w.bar < 1023 {
+        w.bar += 1
+    }
+    if id == 333 && v.octave >= 12 {
+        v.octave -= 12
+    }
+    if id == 334 && v.octave < 108 {
+        v.octave += 12
+    }
+    if id == 331 || id == 332 {
+        v.picking = false
+        v.page_cell = 0
+        v.start_cell = 0
+        v.last_cell = song.cells(w.bar) - 1
+    }
+    let begin = song.bar(w.bar)
+    let following = song.bar(w.bar + 1)
+    let length = following - begin
+    if id == 337 {
+        let clip = project.Clip { track: w.track, start: begin, length: length, to: ar.Placement { track: w.track, start: following } }
+        w.doc.clips.push(clip)
+        let end = w.doc.end_tick
+        if end < following + length {
+            w.doc.end_tick = following + length
+        }
+        if !w.replace(w.doc) {
+            w.doc.clips.len -= 1
+            w.doc.end_tick = end
+        }
+    }
+    if id == 338 {
+        let p = w.program()
+        if p != null && p.macros > 0 {
+            loop i in 0..2 {
+                ar.put(song, score.ControlPoint { track: w.track, tick: song.bar(w.bar + i), name: song.intern(p.names[0]), value: if i == 0 { 0.12 } else { 0.88 } })
+            }
+            let _ = w.replace(w.doc)
+        }
+    }
+    if id == 350 {
+        let tick = begin
+        if song.markers.len >= 8 || song.markers.len > 0 && song.markers.ptr[song.markers.len - 1].tick >= tick {
+            w.status = "Choose a later bar in the piano roll"
+            return
+        }
+        song.add_marker(tick, "Section")
+        if !w.replace(w.doc) {
+            song.markers.len -= 1
+        }
+    }
+    if id == 351 && w.doc.clips.len > 0 {
+        w.doc.clips.len -= 1
+        let _ = w.replace(w.doc)
+    }
+    if id >= 360 && id < 368 {
+        h.send(host.SECTION, 0, id - 360, 0.0, 0.0)
+        w.status = "Jump queued for next marker"
+    }
+    if id >= 370 && id < 386 {
+        release(v, w)
+        w.select(id - 370)
+        v.octave = w.base
+        page(v, w, 4)
+    }
+    if id >= 400 && id < 608 {
+        w.step(v.page_cell + (id - 400) % 16, v.octave + 12 - (id - 400) / 16, v.velocity, v.length)
+    }
+    if id == 613 {
+        v.writing = (v.writing + 1) % 3
+        return
+    }
+    if id >= 614 && id <= 618 {
+        w.mark()
+        let b = &w.doc.buses[w.track]
+        if id == 614 {
+            b.key_only = !b.key_only
+        } else {
+            b.pre = b.pre ^ 1 << id - 615
+        }
+        if !w.replace(w.doc) {
+            w.history(false)
+        }
+        return
+    }
+    if id == 611 {
+        w.freeze_track()
+        return
+    }
+    if id == 612 {
+        w.bus = 16
+        w.slot = 0
+        page(v, w, 3)
+        return
+    }
+    if id == 610 {
+        w.bus = 20
+        w.slot = 0
+        page(v, w, 3)
+    }
+    if id >= 620 && id < 636 {
+        release(v, w)
+        w.select(id - 620)
+        page(v, w, 3)
+    }
+    if id >= 640 && id < 656 {
+        let b = &w.doc.buses[id - 640]
+        b.mute = !b.mute
+        h.send(host.MUTE, id - 640, 0, if b.mute { 1.0 } else { 0.0 }, 0.0)
+    }
+    if id >= 660 && id < 676 {
+        let b = &w.doc.buses[id - 660]
+        b.solo = !b.solo
+        h.send(host.SOLO, id - 660, 0, if b.solo { 1.0 } else { 0.0 }, 0.0)
+    }
+    if id >= 700 && id < 716 || id >= 720 && id < 736 {
+        route(w, id)
+    }
+    if id >= 750 && id <= 752 {
+        w.bits = 16 + (id - 750) * 8
+    }
+    if id == 753 {
+        w.stem = !w.stem
+    }
+    if id == 755 {
+        w.capture()
+        if w.mode == 2 {
+            page(v, w, 1)
+        }
+    }
+    if id == 758 {
+        w.target.enabled = !w.target.enabled
+    }
+    if id == 759 {
+        w.target.lufs = if w.target.lufs >= -7.0 { -24.0 } else { w.target.lufs + 1.0 }
+    }
+    if id == 760 {
+        w.target.ceiling = if w.target.ceiling >= -0.5 { -3.0 } else { w.target.ceiling + 0.5 }
+    }
+    if id == 761 {
+        w.target.mono = !w.target.mono
+    }
+    if id == 762 {
+        let job = w.render_job
+        if job != null {
+            job.progress.cancel()
+        }
+    }
+    if id == 757 {
+        let dir = fmt.format(a, "{}/bundle-{}", session.output, time.now_ns())
+        w.status = if bounce.bundle(w.doc, w.lib, dir, &w.notice) { "Bundle saved in examples/out/audio_studio" } else { "Bundle failed" }
+    }
+}
+
+up fn end_touch(v: *panel.View, w: *session.Studio) {
+    let i = v.touch_bus
+    if i < 0 {
+        return
+    }
+    v.touch_bus = -1
+    if v.writing == 2 {
+        let now = w.monitor.position - w.monitor.queued
+        let tick = w.doc.piece.frame_tick(if now > 0 { now } else { 0 }, 48000)
+        w.doc.ride(project.Point { bus: i, slot: -1, param: 0, tick: tick + w.doc.piece.ppq / 4 + 1, value: v.before, shape: 1 })
+    }
+    w.engine.send(host.LEVEL, i, 2, 0.0, 0.0)
+    if !w.listen_program() {
+        w.history(false)
+    }
+}

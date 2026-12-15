@@ -1,0 +1,162 @@
+//! Reusable, ordered sample edits. The source is borrowed, never overwritten.
+use std.mem
+use std.fs
+use std.fmt
+use std.str as s
+use std.math as m
+use std.vec
+use kit.synth.values as v
+use kit.synth.sampler as sm
+use recording as rec
+use chain
+use warp
+
+up type Step = {
+    settings: rec.Edit = rec.Edit {  },
+    post: chain.Recipe = chain.Recipe {  },
+    stretch: f64 = 1.0,
+    rhythm: bool = false,
+}
+
+up type List = {
+    steps: vec.Vec[Step],
+}
+
+up fn List.init(a: mem.Allocator) -> List {
+    return List { steps: vec.Vec.new[Step](a) }
+}
+
+up fn List.free(self: *List) {
+    self.steps.free()
+}
+
+up fn List.render(self: *List, a: mem.Allocator, input: *sm.SampleData) -> ?sm.SampleData {
+    if self.steps.len == 0 {
+        return null
+    }
+    var current = sm.SampleData { alloc: a }
+    var src = input
+    var complete = false
+    defer {
+        if !complete {
+            current.free()
+        }
+    }
+    loop i in 0..self.steps.len {
+        let step = &self.steps.ptr[i]
+        let result = rec.edit(a, src, step.settings, step.post, src.sample_rate)
+        if result == null {
+            return null
+        }
+        current.free()
+        current = result
+        if step.stretch != 1.0 {
+            let stretched = warp.stretch(a, &current, step.stretch, step.rhythm)
+            if stretched == null {
+                return null
+            }
+            current.free()
+            current = stretched
+        }
+        src = &current
+    }
+    complete = true
+    return current
+}
+
+up fn load(a: mem.Allocator, path: str) -> ?List {
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    let text = fs.read_file(path, &temp) catch {
+        return null
+    }
+    var list = List.init(a)
+    var success = false
+    defer {
+        if !success {
+            list.free()
+        }
+    }
+    var it = s.lines(text)
+    let first = it.next()
+    if first == null || !s.eq(first, "SEDIT 1") {
+        return null
+    }
+    loop {
+        let row = it.next()
+        if row == null {
+            break
+        }
+        let line: str = row
+        if line.len == 0 {
+            continue
+        }
+        var t = [""; 26]
+        let n = v.split(line, 44, &t[0], 26)
+        if n == 23 && s.eq(t[0], "edit") {
+            if list.steps.len >= 128 {
+                return null
+            }
+            var x = [0.0; 23]
+            loop j in 1..23 {
+                let q = v.number(t[j])
+                if q == null || !(q >= -1000000000.0 && q <= 1000000000.0) {
+                    return null
+                }
+                x[j] = q
+            }
+            let e = rec.Edit { first: x[1] as i64, end: x[2] as i64, reverse: x[3] != 0.0, fade_in: x[4] as i64, fade_out: x[5] as i64, dc: x[6] != 0.0, normalize: x[7] != 0.0, gain_db: x[8], noise_first: x[9] as i64, noise_frames: x[10] as i64, reduction: x[11], removed: x[12] != 0.0, click: x[13], hum: x[14], band_low: x[15], band_high: x[16], protect: x[17], quality: x[18] as i64, tail: x[19] as i64, seconds: x[20] }
+            if e.first < 0 || e.quality < 0 || e.quality > 3 || x[21] < 0.25 || x[21] > 4.0 {
+                return null
+            }
+            list.steps.push(Step { settings: e, stretch: x[21], rhythm: x[22] != 0.0 })
+        } else if list.steps.len == 0 || !list.steps.ptr[list.steps.len - 1].post.parse(&t[0], n) {
+            return null
+        }
+    }
+    if list.steps.len < 1 {
+        return null
+    }
+    success = true
+    return list
+}
+
+fn put(out: *vec.Vec[u8], x: str) {
+    loop j in 0..x.len {
+        out.push(x[j])
+    }
+}
+
+fn bit(x: bool) -> i64 {
+    return if x { 1 } else { 0 }
+}
+
+up fn List.save(self: *List, a: mem.Allocator, path: str) -> bool {
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    var out = vec.Vec.new[u8](&temp)
+    put(&out, "SEDIT 1\n")
+    loop i in 0..self.steps.len {
+        let step = &self.steps.ptr[i]
+        let e = &step.settings
+        put(&out, fmt.format(&temp, "edit,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", e.first, e.end, bit(e.reverse), e.fade_in, e.fade_out, bit(e.dc), bit(e.normalize), e.gain_db, e.noise_first, e.noise_frames, e.reduction, bit(e.removed), e.click, e.hum, e.band_low, e.band_high, e.protect, e.quality, e.tail, e.seconds, step.stretch, bit(step.rhythm)))
+        loop j in 0..step.post.n {
+            put(&out, chain.describe_row(&temp, step.post.slots[j]))
+        }
+    }
+    let pending = fmt.format(&temp, "{}.writing", path)
+    let n = fs.write_file(pending, out.ptr[0..out.len]) catch {
+        return false
+    }
+    if n != out.len {
+        return false
+    }
+    let check = load(&temp, pending)
+    if check == null {
+        return false
+    }
+    fs.rename_file(pending, path) catch {
+        return false
+    }
+    return true
+}

@@ -1,0 +1,170 @@
+//! Optional stages shared by graph, oscillator, acoustic and recorded voices.
+use std.math as m
+use core as d
+
+up type Motion = {
+    restart: bool = false,
+    shape: i64 = 0,
+    rate: f64 = 1.0,
+    beats: bool = false,
+    common: bool = false,
+    delay: f64 = 0.0,
+    fade: f64 = 0.0,
+    phase: f64 = 0.0,
+    slew: f64 = 0.0,
+    seed: i64 = 1,
+}
+
+up type Generator = {
+    value: f64 = 0.0,
+}
+
+up fn random(seed: u64, step: i64) -> f64 {
+    var x = (step as u64 +% seed *% 0x9e3779b97f4a7c15) *% 0xbf58476d1ce4e5b9
+    x = (x ^ x >> 30) *% 0x94d049bb133111eb
+    return ((x ^ x >> 27) & 0xffffff) as f64 / 8388607.5 - 1.0
+}
+
+up fn Generator.next(self: *Generator, p: *Motion, seconds: f64, beats: f64, seed: u64, level: f64, dt: f64) -> f64 {
+    let age = seconds - p.delay
+    if age < 0.0 {
+        return 0.0
+    }
+    let phase = p.phase + (if p.beats { beats / p.rate } else { age * p.rate })
+    let cycle = m.floor(phase)
+    let t = phase - cycle
+    var y = 0.0
+    if p.shape == 0 {
+        y = m.sin(d.TAU * t)
+    }
+    if p.shape == 1 {
+        y = 1.0 - 4.0 * m.abs_f64(t - 0.5)
+    }
+    if p.shape == 2 || p.shape == 3 {
+        let k = p.seed as u64 +% (if p.common { 0 as u64 } else { seed })
+        y = random(k, cycle as i64)
+        if p.shape == 3 {
+            y = d.lerp(y, random(k, cycle as i64 + 1), d.smoothstep(t))
+        }
+    }
+    if p.shape == 4 {
+        y = d.clamp(level, 0.0, 1.0)
+    }
+    let alpha = if p.slew > 0.0 { dt / (dt + p.slew) } else { 1.0 }
+    self.value += alpha * (y - self.value)
+    return self.value * (if p.fade > 0.0 { d.smoothstep(age / p.fade) } else { 1.0 })
+}
+
+up type Filter = {
+    mode: f64 = 0.0,
+    stages: i64 = 1,
+    hz: f64 = 1000.0,
+    q: f64 = 0.707,
+    tracking: f64 = 0.0,
+    depth: f64 = 0.0,
+    pre: f64 = 0.0,
+    post: f64 = 0.0,
+    mix: f64 = 1.0,
+    feedback: f64 = 0.0,
+}
+
+up type Pole = {
+    sv: [2]d.Svf = [d.Svf {  }; 2],
+    previous: f64 = 0.0,
+    cut: f64 = 0.0,
+}
+
+fn saturate(x: f64, gain: f64) -> f64 {
+    return if gain > 0.0 { d.soft_clip(x * (1.0 + gain)) / m.sqrt(1.0 + gain) } else { x }
+}
+
+up fn Pole.run(self: *Pole, p: *Filter, input: f64, sr: f64, hz: f64, offset: f64, q_offset: f64, env: f64) -> f64 {
+    let frequency = d.clamp((p.hz + offset + p.depth * env) * (if p.tracking == 0.0 { 1.0 } else { m.pow_f64(hz / 261.625565, p.tracking) }), 15.0, sr * 0.43)
+    if self.cut == 0.0 {
+        self.cut = frequency
+    }
+    self.cut += (frequency - self.cut) * d.clamp(3000.0 / sr, 0.0, 1.0)
+    let q = d.clamp(p.q + q_offset, 0.5, 16.0)
+    var y = saturate(input, p.pre)
+    if p.feedback > 0.0 {
+        y += p.feedback * d.soft_clip(self.previous)
+    }
+    loop j in 0..p.stages {
+        let state = &self.sv[j]
+        let prev = state.ic1eq
+        let low = state.process(y, self.cut, q, sr, d.FilterMode.Lowpass)
+        let band = (prev + state.ic1eq) * 0.5 / q
+        let high = y - low - band
+        y = if p.mode < 1.0 { d.lerp(low, band, p.mode) } else { d.lerp(band, high, p.mode - 1.0) }
+    }
+    self.previous = d.clamp(y, -4.0, 4.0)
+    if p.feedback > 0.0 {
+        y = d.soft_clip(y)
+    }
+    return d.lerp(input, saturate(y, p.post), p.mix)
+}
+
+up type Vowel = {
+    mix: f64 = 0.0,
+    noise: f64 = 0.0,
+    decay: f64 = 0.04,
+    attack: f64 = 0.015,
+    start: [3]f64 = [730.0, 1090.0, 2440.0],
+    end: [3]f64 = [270.0, 2290.0, 3010.0],
+}
+
+up type Mouth = {
+    bands: [3]d.Svf = [d.Svf {  }; 3],
+}
+
+up fn Mouth.run(self: *Mouth, p: *Vowel, x: f64, age: f64, color: f64, noise: f64, sr: f64) -> f64 {
+    let consonant = noise * p.noise * m.exp(-age / p.decay)
+    let source = x * d.smoothstep(age / p.attack) + consonant
+    var y = 0.0
+    loop k in 0..3 {
+        let f = d.lerp(p.start[k], p.end[k], d.clamp(color, 0.0, 1.0))
+        y += self.bands[k].process(source, f, 6.0, sr, d.FilterMode.Bandpass) * (0.36 - 0.093 * k as f64)
+    }
+    return d.lerp(x, y, p.mix)
+}
+
+up type Partial = {
+    ratio: f64 = 0.0,
+    phase: f64 = 0.0,
+    level: f64 = 0.0,
+    destination: f64 = 0.0,
+    decay: f64 = 0.0,
+    attack: f64 = 0.0,
+    noise: f64 = 0.0,
+}
+
+up type Design = {
+    modes: [3]Motion = [Motion {  }; 3],
+    used: i64 = 0,
+    poles: [2]Filter = [Filter {  }; 2],
+    filters: i64 = 0,
+    parallel: f64 = -1.0,
+    vowel: Vowel = Vowel {  },
+    partials: [12]Partial = [Partial {  }; 12],
+    spectral: bool = false,
+    seed: i64 = 0,
+    pan: f64 = 0.0,
+    detune: f64 = 0.0,
+    delay: f64 = 0.0,
+}
+
+up type State = {
+    modulation: [3]Generator = [Generator {  }; 3],
+    filters: [4]Pole = [Pole {  }; 4],
+    mouth: [2]Mouth = [Mouth {  }; 2],
+}
+
+up fn State.process(self: *State, p: *Design, x: f64, side: i64, sr: f64, hz: f64, cut: f64, q: f64, env: f64) -> f64 {
+    var y = x
+    loop i in 0..p.filters {
+        let source = if i == 1 && p.parallel >= 0.0 { x } else { y }
+        let z = self.filters[2 * i + side].run(&p.poles[i], source, sr, hz, cut, q, env)
+        y = if i == 1 && p.parallel >= 0.0 { d.lerp(y, z, p.parallel) } else { z }
+    }
+    return y
+}

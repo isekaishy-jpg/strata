@@ -14,6 +14,7 @@ use std.math as m
 use std.fmt
 use std.str as sstr
 use kit.random.key as rkey
+use kit.synth.values as numbers
 use kit.random.stream as rstream
 
 up let PPQ: i64 = 960 // ticks per quarter note
@@ -32,13 +33,30 @@ up type MeterEvent = {
 up type TrackInfo = {
     name: str = "Track",
     patch_idx: i64 = 0,
+    instrument:str="",
+    // Legacy TRACK records fold gain into velocity. New tracks can use a true fader.
+    audio_gain:bool=false,
     channel: i64 = 0,
     gain: f64 = 1.0,
     pan: f64 = 0.0,
     muted: bool = false,
 }
 
+up type Touch={
+    track:i64,
+    id:i64,
+    tick:i64,
+    cents:f64=0.0,
+    pressure:f64=0.0,
+    timbre:f64=0.0,
+}
+up type Pedal={track:i64,tick:i64,kind:i64=0,depth:f64=0.0}
+
 up type NoteEvent = {
+    id:i64=0,
+    release_velocity:f64=0.0,
+    articulation:i64=0,
+    channel:i64= -1,
     track: i64 = 0,
     start_tick: i64 = 0,
     dur_tick: i64 = 480,
@@ -47,6 +65,9 @@ up type NoteEvent = {
     pan: f64 = 0.0,
     cutoff_override: f64 = -1.0, // >0 = per-note p-lock cutoff
     slide: bool = false,
+    accent: f64 = 0.0,
+    bend_cents: f64 = 0.0,
+    macro_end: f64 = 0.0,
 }
 
 up type SectionMarker = {
@@ -54,7 +75,19 @@ up type SectionMarker = {
     name: str = "A",
 }
 
+up type ControlPoint={
+    track:i64, name:str, tick:i64, value:f64,layer_id:str="",
+    layer:i64= -1, // -2 = rack offset, -1 = named macro, otherwise a layer parameter offset
+    smooth:bool=true,hold:bool=false,
+}
 up type Score = {
+    // Backing store for metadata decoded from a transient MIDI byte slice.
+    metadata:str="",
+    owned:vec.Vec[str],
+    touches:vec.Vec[Touch],
+    pedals:vec.Vec[Pedal],
+    lost_metadata:i64=0,
+    controls:vec.Vec[ControlPoint],
     title: str = "Untitled",
     ppq: i64 = PPQ,
     tempos: vec.Vec[TempoEvent],
@@ -74,6 +107,10 @@ up fn Score.init(alloc: mem.Allocator, title: str, bpm: f64, num: i64, den: i64)
         tracks: vec.Vec.new[TrackInfo](alloc),
         notes: vec.Vec.new[NoteEvent](alloc),
         markers: vec.Vec.new[SectionMarker](alloc),
+        controls:vec.Vec.new[ControlPoint](alloc),
+        owned:vec.Vec.new[str](alloc),
+        touches:vec.Vec.new[Touch](alloc),
+        pedals:vec.Vec.new[Pedal](alloc),
         alloc: alloc,
     }
     sc.tempos.push(TempoEvent { tick: 0, bpm: bpm })
@@ -81,18 +118,41 @@ up fn Score.init(alloc: mem.Allocator, title: str, bpm: f64, num: i64, den: i64)
     return sc
 }
 
+up fn Score.intern(self:*Score,value:str)->str{
+    if value.len==0{return ""}
+    loop i in 0..self.owned.len{if sstr.eq(self.owned.ptr[i],value){return self.owned.ptr[i]}}
+    let text=fmt.format(self.alloc,"{}",value)
+    self.owned.push(text)
+    return text
+}
 up fn Score.free(self: *Score) {
     self.tempos.free()
     self.meters.free()
     self.tracks.free()
     self.notes.free()
     self.markers.free()
+    self.controls.free()
+    self.touches.free()
+    self.pedals.free()
+    loop i in 0..self.owned.len {
+        let t=self.owned.ptr[i]
+        self.alloc.free(t.ptr,t.len as u64,8)
+    }
+    self.owned.free()
+    if self.metadata.len>0 {self.alloc.free(self.metadata.ptr,self.metadata.len as u64,8)}
 }
 
 up fn Score.add_track(self: *Score, name: str, patch_idx: i64, channel: i64, gain: f64, pan: f64) -> i64 {
     let idx = self.tracks.len
     self.tracks.push(TrackInfo { name: name, patch_idx: patch_idx, channel: channel, gain: gain, pan: pan })
     return idx
+}
+
+up fn Score.add_instrument(self:*Score,name:str,id:str,gain:f64,pan:f64)->i64{
+    let t=self.add_track(name,-1,0,gain,pan)
+    self.tracks.ptr[t].instrument=id
+    self.tracks.ptr[t].audio_gain=true
+    return t
 }
 
 up fn Score.add_tempo(self: *Score, tick: i64, bpm: f64) {
@@ -280,37 +340,47 @@ fn parse_i64_s(s: str, fb: i64) -> i64 {
 }
 
 fn parse_f64_s(s: str, fb: f64) -> f64 {
-    if s.len == 0 { return fb }
-    var i: i64 = 0
-    var neg = false
-    if s[0] == 45 { neg = true; i = 1 }
-    var val = 0.0
-    var frac = 0.0
-    var div = 1.0
-    var in_f = false
-    var ok_d = false
-    loop i < s.len {
-        let c = s[i]
-        if c == 46 {
-            in_f = true
-        } else if c >= 48 && c <= 57 {
-            let d = (c - 48) as f64
-            if !in_f { val = val * 10.0 + d } else { div *= 10.0; frac += d / div }
-            ok_d = true
-        } else { break }
-        i += 1
-    }
-    if !ok_d { return fb }
-    let r = val + frac
-    return if neg { -r } else { r }
+    let x=numbers.number(s)
+    if x==null {return fb}
+    return x
 }
 
 /// Serialize score into a human-readable, lossless `.sscore` v2 text string.
+// Encoded records are distinct tags so legacy literal paths stay literal.
+fn escape(a:mem.Allocator,t:str)->str {
+    var needed=t.len==0
+    loop i in 0..t.len {if t[i]<32 || t[i]==34 || t[i]==92 {needed=true}}
+    if !needed {return t}
+    let digits="0123456789ABCDEF"
+    let b=mem.alloc_bytes(a,t.len*2+1)
+    b[0]=35
+    loop i in 0..t.len {
+        b[1+2*i]=digits[(t[i]>>4) as i64]
+        b[2+2*i]=digits[(t[i]&15) as i64]
+    }
+    return b[0..t.len*2+1] as str
+}
+
+fn encoded(t:str)->bool {
+    if t.len%2!=1 || t[0]!=35 {return false}
+    loop i in 1..t.len {let c=t[i];if c<48 || c>57 && c<65 || c>70 {return false}}
+    return true
+}
+fn digit(c:u8)->u8 {return if c<=57 {c-48}else{c-55}}
+fn unescape(alloc:mem.Allocator,t:str)->str{
+    if !encoded(t) || t.len==1 {return ""}
+    let b=mem.alloc_bytes(alloc,t.len/2)
+    loop i in 0..t.len/2 {b[i]=digit(t[1+2*i])*16+digit(t[2+2*i])}
+    let name=b[0..t.len/2] as str
+    return name
+}
 /// Quotes track and marker names so spaces never split fields, and preserves
 /// muted flags, section markers, slides, and cutoff overrides.
 up fn Score.to_text(self: *Score, alloc: mem.Allocator) -> str {
     var out = vec.Vec.new[u8](alloc)
-    let hdr = fmt.format(alloc, "SSCORE 2\nTITLE {}\nPPQ {}\n", self.title, self.ppq)
+    let label=escape(alloc,self.title)
+    let hdr = fmt.format(alloc, "SSCORE 2\nTITLE{} {}\nPPQ {}\n", if label.len!=self.title.len {"X"}else{""}, label, self.ppq)
+    if label.len!=self.title.len {alloc.free(label.ptr,label.len as u64,8)}
     loop i in 0..hdr.len { out.push(hdr[i]) }
     alloc.free(hdr.ptr, hdr.len as u64, 8)
 
@@ -328,23 +398,55 @@ up fn Score.to_text(self: *Score, alloc: mem.Allocator) -> str {
     }
     loop i in 0..self.markers.len {
         let mk = self.markers.ptr[i]
-        let line = fmt.format(alloc, "MARKER {} \"{}\"\n", mk.tick, mk.name)
+        let name=escape(alloc,mk.name)
+        let line=fmt.format(alloc,"MARKER{} {} \"{}\"\n",if name.len!=mk.name.len {"X"}else{""},mk.tick,name)
+        if name.len!=mk.name.len {alloc.free(name.ptr,name.len as u64,8)}
         loop j in 0..line.len { out.push(line[j]) }
         alloc.free(line.ptr, line.len as u64, 8)
     }
     loop i in 0..self.tracks.len {
         let tr = self.tracks.ptr[i]
         let mflag: i64 = if tr.muted { 1 } else { 0 }
-        let line = fmt.format(alloc, "TRACK \"{}\" {} {} {} {} {}\n", tr.name, tr.patch_idx, tr.channel, tr.gain, tr.pan, mflag)
+        let name=escape(alloc,tr.name)
+        defer {if name.len!=tr.name.len {alloc.free(name.ptr,name.len as u64,8)}}
+        let line = fmt.format(alloc, "TRACK{} \"{}\" {} {} {} {} {}\n", if name.len!=tr.name.len {"X"}else{""},name, tr.patch_idx, tr.channel, tr.gain, tr.pan, mflag)
         loop j in 0..line.len { out.push(line[j]) }
         alloc.free(line.ptr, line.len as u64, 8)
+        if tr.audio_gain || tr.instrument.len>0{
+            let bind=fmt.format(alloc,"BIND {} \"{}\"\n",i,tr.instrument)
+            loop j in 0..bind.len {out.push(bind[j])}
+            alloc.free(bind.ptr,bind.len as u64,8)
+        }
+    }
+    loop i in 0..self.controls.len{
+        let c=self.controls.ptr[i]
+        let line=if c.layer_id.len>0{fmt.format(alloc,"CONTROL {} {} {} {} {} {} {}\n",c.track,c.layer,c.name,c.tick,c.value,if c.hold{2}else if c.smooth{1}else{0},c.layer_id)}else{fmt.format(alloc,"CONTROL {} {} {} {} {} {}\n",c.track,c.layer,c.name,c.tick,c.value,if c.hold{2}else if c.smooth {1}else{0})}
+        loop j in 0..line.len {out.push(line[j])}
+        alloc.free(line.ptr,line.len as u64,8)
     }
     loop i in 0..self.notes.len {
         let n = self.notes.ptr[i]
         let sflag: i64 = if n.slide { 1 } else { 0 }
-        let line = fmt.format(alloc, "NOTE {} {} {} {} {} {} {} {}\n", n.track, n.start_tick, n.dur_tick, n.pitch, n.velocity, n.pan, sflag, n.cutoff_override)
+        let line = fmt.format(alloc, "NOTE {} {} {} {} {} {} {} {} {} {} {}\n", n.track, n.start_tick, n.dur_tick, n.pitch, n.velocity, n.pan, sflag, n.cutoff_override, n.accent, n.bend_cents, n.macro_end)
         loop j in 0..line.len { out.push(line[j]) }
         alloc.free(line.ptr, line.len as u64, 8)
+        if n.id>0 || n.release_velocity!=0.0 || n.articulation!=0 || n.channel>=0 {
+            let row=fmt.format(alloc,"PERFORM {} {} {} {}\n",n.id,n.release_velocity,n.articulation,n.channel)
+            loop j in 0..row.len {out.push(row[j])}
+            alloc.free(row.ptr,row.len as u64,8)
+        }
+    }
+    loop i in 0..self.touches.len {
+        let t=self.touches.ptr[i]
+        let row=fmt.format(alloc,"TOUCH {} {} {} {} {} {}\n",t.track,t.id,t.tick,t.cents,t.pressure,t.timbre)
+        loop j in 0..row.len {out.push(row[j])}
+        alloc.free(row.ptr,row.len as u64,8)
+    }
+    loop i in 0..self.pedals.len {
+        let t=self.pedals.ptr[i]
+        let row=fmt.format(alloc,"PEDAL {} {} {} {}\n",t.track,t.tick,t.kind,t.depth)
+        loop j in 0..row.len {out.push(row[j])}
+        alloc.free(row.ptr,row.len as u64,8)
     }
     let buf = mem.alloc_bytes(alloc, out.len)
     loop i in 0..out.len { buf[i] = out.ptr[i] }
@@ -387,6 +489,10 @@ up fn Score.from_text(alloc: mem.Allocator, text: str) -> Score {
         tracks: vec.Vec.new[TrackInfo](alloc),
         notes: vec.Vec.new[NoteEvent](alloc),
         markers: vec.Vec.new[SectionMarker](alloc),
+        controls:vec.Vec.new[ControlPoint](alloc),
+        owned:vec.Vec.new[str](alloc),
+        touches:vec.Vec.new[Touch](alloc),
+        pedals:vec.Vec.new[Pedal](alloc),
         alloc: alloc,
     }
     var pos: i64 = 0
@@ -399,6 +505,22 @@ up fn Score.from_text(alloc: mem.Allocator, text: str) -> Score {
         let line = text[pos..le]
         let nt = split_tokens(line, &toks[0], 12)
         if nt >= 2 {
+            if sstr.eq(toks[0],"TRACKX"){toks[0]="TRACK";toks[1]=unescape(alloc,toks[1]);if toks[1].len>0 {sc.owned.push(toks[1])}}
+            if sstr.eq(toks[0],"MARKERX") && nt>=3 {toks[0]="MARKER";toks[2]=unescape(alloc,toks[2]);if toks[2].len>0 {sc.owned.push(toks[2])}}
+            if sstr.eq(toks[0],"TITLEX"){sc.title=unescape(alloc,toks[1]);if sc.title.len>0 {sc.owned.push(sc.title)}}
+            if sstr.eq(toks[0],"PERFORM") && nt==5 && sc.notes.len>0{
+                let q=&sc.notes.ptr[sc.notes.len-1]
+                q.id=parse_i64_s(toks[1],0)
+                q.release_velocity=parse_f64_s(toks[2],0.0)
+                q.articulation=parse_i64_s(toks[3],0)
+                q.channel=parse_i64_s(toks[4],-1)
+            }
+            if sstr.eq(toks[0],"TOUCH") && nt==7{
+                sc.touches.push(Touch{track:parse_i64_s(toks[1],0),id:parse_i64_s(toks[2],0),tick:parse_i64_s(toks[3],0),cents:parse_f64_s(toks[4],0.0),pressure:parse_f64_s(toks[5],0.0),timbre:parse_f64_s(toks[6],0.0)})
+            }
+            if sstr.eq(toks[0],"PEDAL") && nt==5{
+                sc.pedals.push(Pedal{track:parse_i64_s(toks[1],0),tick:parse_i64_s(toks[2],0),kind:parse_i64_s(toks[3],0),depth:parse_f64_s(toks[4],0.0)})
+            }
             if sstr.eq(toks[0], "TITLE") {
                 sc.title = line[6..line.len]
             } else if sstr.eq(toks[0], "PPQ") {
@@ -419,6 +541,11 @@ up fn Score.from_text(alloc: mem.Allocator, text: str) -> Score {
                     pan: parse_f64_s(toks[5], 0.0),
                     muted: muted,
                 })
+            } else if sstr.eq(toks[0],"BIND") && nt>=3 {
+                let t=parse_i64_s(toks[1],-1)
+                if t>=0 && t<sc.tracks.len {sc.tracks.ptr[t].instrument=toks[2] sc.tracks.ptr[t].audio_gain=true}
+            } else if sstr.eq(toks[0],"CONTROL") && (nt==7 || nt==8) {
+                sc.controls.push(ControlPoint{layer_id:if nt==8{toks[7]}else{""},track:parse_i64_s(toks[1],-1),layer:parse_i64_s(toks[2],-1),name:toks[3],tick:parse_i64_s(toks[4],0),value:parse_f64_s(toks[5],0.0),hold:parse_i64_s(toks[6],1)==2,smooth:parse_i64_s(toks[6],1)==1})
             } else if sstr.eq(toks[0], "NOTE") && nt >= 7 {
                 let slide = if nt >= 8 { parse_i64_s(toks[7], 0) != 0 } else { false }
                 let cut_ov = if nt >= 9 { parse_f64_s(toks[8], -1.0) } else { -1.0 }
@@ -431,6 +558,9 @@ up fn Score.from_text(alloc: mem.Allocator, text: str) -> Score {
                     pan: parse_f64_s(toks[6], 0.0),
                     cutoff_override: cut_ov,
                     slide: slide,
+                    accent: if nt>=10 { parse_f64_s(toks[9],0.0) } else { 0.0 },
+                    bend_cents: if nt>=11 { parse_f64_s(toks[10],0.0) } else { 0.0 },
+                    macro_end: if nt>=12 { parse_f64_s(toks[11],0.0) } else { 0.0 },
                 })
             }
         }
@@ -439,4 +569,130 @@ up fn Score.from_text(alloc: mem.Allocator, text: str) -> Score {
     if sc.tempos.len == 0 { sc.tempos.push(TempoEvent { tick: 0, bpm: 120.0 }) }
     if sc.meters.len == 0 { sc.meters.push(MeterEvent { tick: 0, numerator: 4, denominator: 4 }) }
     return sc
+}
+
+// Parse authoring files strictly. The v1/v2 compatibility reader remains
+// available for old embedded score fragments. The caller owns the text.
+fn range(text:str,lo:i64,hi:i64,integer:bool)->bool{
+    let x=numbers.number(text)
+    if x==null{return false}
+    let a:f64=x
+    if integer {
+        loop i in 0..text.len {if (text[i]<48 || text[i]>57) && !(i==0 && text[i]==45){return false}}
+    }
+    return a>=lo as f64 && a<=hi as f64 && (!integer || m.floor(a)==a)
+}
+fn record(t:*str,n:i64,tracks:i64)->bool{
+    let tag=t[0]
+    if sstr.eq(tag,"TITLE"){return true}
+    if sstr.eq(tag,"TITLEX"){return n==2 && encoded(t[1])}
+    if sstr.eq(tag,"PERFORM"){return n==5 && range(t[1],0,2147483647,true) && range(t[2],0,1,false) && range(t[3],0,127,true) && range(t[4],-1,15,true)}
+    if sstr.eq(tag,"PPQ"){return n==2 && range(t[1],1,32767,true)}
+    if sstr.eq(tag,"TRACK"){return (n==6 || n==7) && range(t[2],-1,1000000,true) && range(t[3],0,15,true) && range(t[4],0,16,false) && range(t[5],-1,1,false) && (n==6 || range(t[6],0,1,true))}
+    if n<3 || !range(t[1],0,2147483647,true){return false}
+    if sstr.eq(tag,"TEMPO"){return n==3 && range(t[2],1,4000,false)}
+    if sstr.eq(tag,"METER"){return n==4 && range(t[2],1,1024,true) && range(t[3],1,1024,true)}
+    if sstr.eq(tag,"MARKER"){return n==3}
+    if parse_i64_s(t[1],-1)>=tracks{return false}
+    if sstr.eq(tag,"TOUCH"){return n==7 && range(t[2],1,2147483647,true) && range(t[3],0,2147483647,true) && range(t[4],-4800,4800,false) && range(t[5],0,1,false) && range(t[6],-1,1,false)}
+    if sstr.eq(tag,"PEDAL"){return n==5 && range(t[2],0,2147483647,true) && range(t[3],0,2,true) && range(t[4],0,1,false)}
+    if sstr.eq(tag,"BIND"){return n==3 && (t[2].len==0 || numbers.token(t[2]))}
+    if sstr.eq(tag,"CONTROL"){
+        return (n==7 || n==8 && numbers.token(t[7])) && range(t[2],-2,7,true) && numbers.token(t[3]) && range(t[4],0,2147483647,true) && range(t[5],-96000,96000,false) && range(t[6],0,2,true)
+    }
+    if !sstr.eq(tag,"NOTE") || n<7 || n>12{return false}
+    if !range(t[2],0,2147483647,true) || !range(t[3],1,2147483647,true) || !range(t[4],0,127,true) || !range(t[5],0,1,false) || !range(t[6],-1,1,false){return false}
+    return (n<8 || range(t[7],0,1,true)) && (n<9 || range(t[8],-1,96000,false)) && (n<10 || range(t[9],0,1,false)) && (n<11 || range(t[10],-4800,4800,false)) && (n<12 || range(t[11],-1,1,false))
+}
+up fn checked(a:mem.Allocator,text:str,issue:*numbers.Problem)->?Score{
+    issue.*=numbers.Problem{}
+    var pos=0
+    var line=0
+    var tracks=0
+    loop pos<text.len{
+        let start=pos
+        loop pos<text.len && text[pos]!=10{pos+=1}
+        let last=if pos>start && text[pos-1]==13 {pos-1}else{pos}
+        let part=text[start..last]
+        pos+=1
+        line+=1
+        if line==1{
+            if !sstr.eq(part,"SSCORE 2") && !sstr.eq(part,"SSCORE 1"){let _=issue.fail(line,"Unsupported score header") return null}
+            continue
+        }
+        if part.len==0{continue}
+        var toks=["";13]
+        let n=split_tokens(part,&toks[0],13)
+        if n>=2 && sstr.eq(toks[0],"TRACKX") && encoded(toks[1]){toks[0]="TRACK"}
+        if n>=3 && sstr.eq(toks[0],"MARKERX") && encoded(toks[2]){toks[0]="MARKER"}
+        var quote=false
+        loop j in 0..part.len{if part[j]==34{quote=!quote}}
+        if n==0 || quote || !record(&toks[0],n,tracks){let _=issue.fail(line,"Invalid score record or value") return null}
+        if sstr.eq(toks[0],"TRACK"){tracks+=1}
+    }
+    if line==0{let _=issue.fail(1,"Empty score") return null}
+    return Score.from_text(a,text)
+}
+
+/// Meter changes establish downbeats. A short first segment is a pickup.
+/// Multiply before division to retain fractional PPQ across successive bars.
+up fn Score.bar(self:*Score,index:i64)->i64{
+    if index<=0 {return 0}
+    var left=index
+    var meter=MeterEvent{}
+    loop i in 0..self.meters.len {
+        let change=self.meters.ptr[i]
+        let top=self.ppq*4*meter.numerator
+        if change.tick>meter.tick && top>0 {
+            let span=change.tick-meter.tick
+            let bars=(span*meter.denominator+top-1)/top
+            if left<bars {return meter.tick+left*top/meter.denominator}
+            left-=bars
+        }
+        meter=change
+    }
+    return meter.tick+left*self.ppq*4*meter.numerator/meter.denominator
+}
+up fn Score.cells(self:*Score,index:i64)->i64{
+    let span=self.bar(index+1)-self.bar(index)
+    let steps=(span*4+self.ppq/2)/self.ppq
+    return if steps<=0 {1}else{steps}
+}
+up fn Score.grid(self:*Score,index:i64,step:i64)->i64{
+    var i=index
+    var k=step
+    var cells=self.cells(i)
+    loop k>=cells {
+        k-=cells
+        i+=1
+        cells=self.cells(i)
+    }
+    let start=self.bar(i)
+    return start+k*(self.bar(i+1)-start)/cells
+}
+up fn Score.loop_ticks(self:*Score)->i64{
+    let last=self.total_ticks()
+    if last<=0 {return 0}
+    var meter=MeterEvent{}
+    var next= -1
+    loop i in 0..self.meters.len {
+        let mt=self.meters.ptr[i]
+        if mt.tick<last {meter=mt}else{next=mt.tick;break}
+    }
+    let size=self.ppq*4*meter.numerator
+    if size<=0 || meter.denominator<=0 {return last}
+    let bars=((last-meter.tick)*meter.denominator+size-1)/size
+    let end=meter.tick+bars*size/meter.denominator
+    return if next>=last && next<end {next}else{end}
+}
+
+up fn Score.frame_tick(self:*Score,frame:i64,sr:i64)->i64{
+    if frame<=0 || sr<=0{return 0}
+    var lo=0;var hi=self.ppq
+    loop hi<1000000000 && self.tick_to_frame(hi,sr)<frame {hi*=2}
+    loop hi-lo>1 {
+        let mid=(hi+lo)/2
+        if self.tick_to_frame(mid,sr)<frame {lo=mid}else{hi=mid}
+    }
+    return if frame-self.tick_to_frame(lo,sr)<self.tick_to_frame(hi,sr)-frame {lo}else{hi}
 }

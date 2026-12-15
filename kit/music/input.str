@@ -1,0 +1,459 @@
+//! One producer per input, one render owner. Device callbacks never touch a player.
+//! frame is the position heard by the performer, independent of synth lookahead.
+use std.mem
+use std.atomic as a
+use std.spsc
+use std.time
+use score
+use edit
+use transport as tr
+
+extern "winmm.dll" fn midiInOpen(h: *?*u8, index: u32, callback: fn(*u8, u32, *u8, u64, u64), context: *u8, flags: u32) -> u32
+extern "winmm.dll" fn midiInGetNumDevs() -> u32
+extern "winmm.dll" fn midiInStart(h: *u8) -> u32
+extern "winmm.dll" fn midiInStop(h: *u8) -> u32
+extern "winmm.dll" fn midiInReset(h: *u8) -> u32
+extern "winmm.dll" fn midiInClose(h: *u8) -> u32
+extern "winmm.dll" fn midiInGetID(h: *u8, id: *u32) -> u32
+extern "winmm.dll" fn midiInGetDevCapsW(index: u64, info: *u16, size: u32) -> u32
+
+up fn device_name(a: mem.Allocator, index: i64) -> str {
+    var info = [0 as u16; 38]
+    if index < 0 || midiInGetDevCapsW(index as u64, &info[0], 76) != 0 {
+        return ""
+    }
+    info[35] = 0
+    return mem.utf8_from_wide(&info[4], -1, a)
+}
+
+up fn devices() -> i64 {
+    return midiInGetNumDevs() as i64
+}
+
+up type Packet = {
+    ns: i64,
+    data: i64,
+}
+
+type Held = {
+    track: i64 = 0,
+    ch: i64 = 0,
+    key: i64 = 0,
+    id: i64 = 0,
+    velocity: f64 = 0.0,
+}
+
+up type Message = {
+    frame: i64,
+    pass: i64,
+    track: i64,
+    kind: i64,
+    id: i64 = 0,
+    key: i64 = 0,
+    ch: i64 = 0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    z: f64 = 0.0,
+}
+
+up type Input = {
+    // Optional monitor transport, borrowed. Timestamp against the arrangement
+    // even when live notes go to a shorter output queue.
+    monitor: ?*tr.Player = null,
+    queue: spsc.Spsc[Packet],
+    handle: ?*u8 = null,
+    index: i64 = -1,
+    dropped: i64 = 0,
+    panic: i64 = 0,
+    serial: i64 = 0,
+    // Each controller stays routed to its original track until released.
+    pedal_track: [48]i64 = [-1; 48],
+    pedal_depth: [48]f64 = [0.0; 48],
+    count: i64 = 0,
+    held: [256]Held = [Held {  }; 256],
+    channels: [16]i64 = [-1; 16],
+    track: i64 = 0,
+    bend: [16]f64 = [0.0; 16],
+    pressure: [16]f64 = [0.0; 16],
+    color: [16]f64 = [0.0; 16],
+    range: f64 = 200.0,
+    log: *Message,
+    n: i64 = 0,
+    armed: bool = false,
+    full: bool = false,
+}
+
+up fn Input.init() -> Input {
+    return Input { queue: spsc.Spsc.new[Packet](&mem.heap, 2048), log: mem.alloc_array[Message](&mem.heap, 65536) }
+}
+
+up fn Input.push(self: *Input, data: i64, ns: i64) {
+    if !self.queue.push(Packet { data: data, ns: ns }) {
+        a.store(&self.panic, 1, a.Order.Release)
+        a.store(&self.dropped, 1, a.Order.Release)
+    }
+}
+
+fn receive(h: *u8, msg: u32, user: *u8, data: u64, stamp: u64) {
+    let port = user as *Input
+    if msg == 963 || msg == 972 {
+        port.push(data as i64, time.now_ns())
+    }
+    if msg == 962 || msg == 965 {
+        a.store(&port.panic, 1, a.Order.Release)
+    }
+}
+
+up fn Input.close(self: *Input) {
+    let h = self.handle
+    if h != null {
+        let _ = midiInStop(h)
+        let _ = midiInReset(h)
+        let _ = midiInClose(h)
+        self.handle = null
+        self.index = -1
+        a.store(&self.panic, 1, a.Order.Release)
+    }
+}
+
+up fn Input.open(self: *Input, index: i64) -> bool {
+    self.close()
+    if index < 0 || index >= devices() {
+        return false
+    }
+    if midiInOpen(&self.handle, index as u32, receive, self as *u8, 196608) != 0 {
+        self.handle = null
+        return false
+    }
+    let h = self.handle
+    if h == null {
+        return false
+    }
+    if midiInStart(h) != 0 {
+        self.close()
+        return false
+    }
+    self.index = index
+    return true
+}
+
+up fn Input.poll(self: *Input) {
+    let h = self.handle
+    var id: u32 = 0
+    if h != null && (self.index >= devices() || midiInGetID(h, &id) != 0 || id as i64 != self.index) {
+        self.close()
+    }
+}
+
+up fn Input.free(self: *Input) {
+    self.close()
+    self.queue.free()
+    mem.free_array[Message](&mem.heap, self.log, 65536)
+}
+
+up fn Message.play(msg: *Message, p: *tr.Player) {
+    if msg.kind < 2 {
+        p.plan.live_key(p.bank, msg.track, msg.id, msg.key, msg.x, msg.kind == 1, msg.y)
+    } else if msg.kind == 2 {
+        p.plan.track_expression(msg.track, msg.id, msg.x, msg.y, msg.z)
+    } else {
+        p.plan.pedal_depth(p.bank, msg.track, msg.key, msg.x)
+    }
+}
+
+up fn Input.output(self: *Input, p: *tr.Player) -> *tr.Player {
+    let monitor = self.monitor
+    if monitor != null {
+        return monitor
+    }
+    return p
+}
+
+fn Input.send(self: *Input, p: *tr.Player, q: Message) {
+    var msg = q
+    msg.play(self.output(p))
+    if self.armed {
+        if self.n < 65536 {
+            self.log[self.n] = q
+            self.n += 1
+        } else {
+            self.full = true
+            self.armed = false
+        }
+    }
+}
+
+fn Input.touch(self: *Input, p: *tr.Player, key: Held, frame: i64, pass: i64, pressure: f64) {
+    self.send(p, Message { kind: 2, id: key.id, frame: frame, pass: pass, track: key.track, x: self.bend[key.ch], y: pressure, z: self.color[key.ch] })
+}
+
+fn Input.off(self: *Input, p: *tr.Player, i: i64, frame: i64, pass: i64, lift: f64) {
+    let q = self.held[i]
+    self.send(p, Message { kind: 0, frame: frame, pass: pass, track: q.track, id: q.id, ch: q.ch, x: q.velocity, y: lift, key: q.key })
+    self.count -= 1
+    loop j in i..self.count {
+        self.held[j] = self.held[j + 1]
+    }
+}
+
+fn Input.pedal(self: *Input, p: *tr.Player, ch: i64, k: i64, route: i64, x: f64, frame: i64, pass: i64) {
+    let slot = k * 16 + ch
+    let t = if self.pedal_track[slot] >= 0 { self.pedal_track[slot] } else { route }
+    self.pedal_track[slot] = if x > 0.0 && t >= 0 && t < p.plan.count { t } else { -1 }
+    self.pedal_depth[slot] = x
+    if t < 0 || t >= p.plan.count { return }
+    var depth = x
+    loop j in 0..16 {
+        let other = k * 16 + j
+        if self.pedal_track[other] == t && self.pedal_depth[other] > depth {
+            depth = self.pedal_depth[other]
+        }
+    }
+    self.send(p, Message { kind: 3, frame: frame, pass: pass, track: t, key: k, ch: ch, x: depth })
+}
+
+up fn Input.clear(self: *Input, p: *tr.Player, frame: i64) {
+    loop self.count > 0 {
+        self.off(p, self.count - 1, frame, p.passes, 0.0)
+    }
+    loop ch in 0..16 {
+        loop k in 0..3 {
+            if self.pedal_track[k * 16 + ch] >= 0 {
+                self.pedal(p, ch, k, -1, 0.0, frame, p.passes)
+            }
+        }
+        self.bend[ch] = 0.0
+        self.pressure[ch] = 0.0
+        self.color[ch] = 0.0
+    }
+    let player = self.output(p)
+    player.plan.release_live(player.bank)
+}
+
+up fn Input.dispatch(self: *Input, p: *tr.Player, data: i64, frame: i64, pass: i64) {
+    let op = data & 240
+    let ch = data & 15
+    let k = data >> 8 & 127
+    let v = data >> 16 & 127
+    let x = v as f64 / 127.0
+    let t = if self.channels[ch] >= 0 { self.channels[ch] } else { self.track }
+    if op == 128 || op == 144 && v == 0 {
+        loop i in 0..self.count {
+            if self.held[i].ch == ch && self.held[i].key == k {
+                self.off(p, i, frame, pass, x)
+                return
+            }
+        }
+        return
+    }
+    if op == 176 && (k == 120 || k == 123) {
+        self.clear(p, frame)
+        return
+    }
+    if op == 176 && (k == 64 || k == 67 || k == 66) {
+        self.pedal(p, ch, if k == 64 { 0 } else if k == 67 { 1 } else { 2 }, t, x, frame, pass)
+        return
+    }
+    if t < 0 || t >= p.plan.count {
+        return
+    }
+    if op == 144 {
+        if self.count == 256 {
+            self.off(p, 0, frame, pass, 0.0)
+        }
+        self.serial = self.serial % 900000 + 1
+        let key = Held { track: t, ch: ch, id: self.serial + 4096, key: k, velocity: x }
+        self.held[self.count] = key
+        self.count += 1
+        self.send(p, Message { kind: 1, id: key.id, frame: frame, pass: pass, track: t, key: k, ch: ch, x: x })
+        if self.bend[ch] != 0.0 || self.pressure[ch] != 0.0 || self.color[ch] != 0.0 {
+            self.touch(p, key, frame, pass, self.pressure[ch])
+        }
+        return
+    }
+    if op == 224 {
+        self.bend[ch] = (v * 128 + k - 8192) as f64 * self.range / 8192.0
+    } else if op == 208 {
+        self.pressure[ch] = k as f64 / 127.0
+    } else if op == 176 && (k == 1 || k == 74) {
+        self.color[ch] = if k == 1 { x } else { 2.0 * x - 1.0 }
+    } else if op != 160 {
+        return
+    }
+    loop i in 0..self.count {
+        let key = self.held[i]
+        if key.ch == ch && (op != 160 || key.key == k) {
+            self.touch(p, key, frame, pass, if op == 160 { x } else { self.pressure[ch] })
+        }
+    }
+}
+
+up fn Input.drain(self: *Input, p: *tr.Player, behind: i64, sr: i64) {
+    let now = time.now_ns()
+    let reset = a.exchange(&self.panic, 0, a.Order.AcqRel) != 0
+    loop i in 0..2048 {
+        let item = self.queue.pop()
+        if item == null {
+            break
+        }
+        if reset {
+            continue
+        }
+        let q: Packet = item
+        let age = now - q.ns
+        var frame = p.position - behind - (if age > 0 && age < 1000000000 { age * sr / 1000000000 } else { 0 })
+        var pass = p.passes
+        let region = p.loop_end > p.loop_start
+        let first = if region { p.loop_start } else { 0 }
+        let span = if region { p.loop_end - p.loop_start } else { p.length }
+        if frame < first && pass > 0 && span > 0 {
+            var loops = (first - frame + span - 1) / span
+            if loops > pass {
+                loops = pass
+            }
+            frame += loops * span
+            pass -= loops
+        }
+        self.dispatch(p, q.data, if frame < 0 { 0 } else { frame }, pass)
+    }
+    if reset {
+        self.clear(p, p.position)
+    }
+}
+
+up type Punch = {
+    pass: i64 = 0,
+    start: i64 = 0,
+    end: i64 = 0,
+    grid: i64 = 0,
+    replace: bool = false,
+}
+
+up fn Input.commit(self: *Input, s: *score.Score, take: Punch, sr: i64) -> i64 {
+    if self.armed || self.full || sr <= 0 || take.start >= take.end {
+        return 0
+    }
+    var id = edit.next_id(s)
+    var tracks = [false; 16]
+    var n = 0
+    var keys = [0; 256]
+    var indices = [0; 256]
+    var shifts = [0; 256]
+    var active = 0
+    // Snapshot before replace can remove the last recorded transition.
+    var prior = [-1; 48]
+    var restore = [0.0; 48]
+    loop j in 0..s.pedals.len {
+        let e = s.pedals.ptr[j]
+        if e.track < 0 || e.track >= 16 || e.kind < 0 || e.kind >= 3 || e.tick > take.end { continue }
+        let lane = e.track * 3 + e.kind
+        if e.tick >= prior[lane] {
+            prior[lane] = e.tick
+            restore[lane] = e.depth
+        }
+    }
+    var initial = [0.0; 48]
+    var recorded = [false; 48]
+    loop i in 0..self.n {
+        let q = self.log[i]
+        if q.track < 0 || q.track >= 16 || q.track >= s.tracks.len || q.pass != take.pass {
+            continue
+        }
+        let tick = s.frame_tick(q.frame, sr)
+        if tick >= take.end { continue }
+        if q.kind == 3 && q.key >= 0 && q.key < 3 {
+            let lane = q.track * 3 + q.key
+            if tick < take.start { initial[lane] = q.x }
+            recorded[lane] = true
+        }
+        if tick < take.start { continue }
+        if q.kind == 1 && !tracks[q.track] {
+            tracks[q.track] = true
+            if take.replace {
+                edit.remove(s, edit.Range { track: q.track, start: take.start, end: take.end }, true)
+            }
+        }
+    }
+    loop t in 0..16 {
+        if !tracks[t] { continue }
+        loop k in 0..3 {
+            let lane = t * 3 + k
+            if recorded[lane] || take.replace && prior[lane] >= 0 {
+                s.pedals.push(score.Pedal { track: t, tick: take.start, kind: k, depth: initial[lane] })
+            }
+        }
+    }
+    loop i in 0..self.n {
+        let q = self.log[i]
+        if q.track < 0 || q.track >= 16 || !tracks[q.track] || q.pass != take.pass {
+            continue
+        }
+        let tick = s.frame_tick(q.frame, sr)
+        if tick < take.start || tick >= take.end {
+            continue
+        }
+        if q.kind == 3 {
+            s.pedals.push(score.Pedal { track: q.track, tick: tick, depth: q.x, kind: q.key })
+            continue
+        }
+        if q.kind == 1 {
+            if active >= 256 {
+                continue
+            }
+            var start = tick
+            if take.grid > 0 {
+                start = (tick + take.grid / 2) / take.grid * take.grid
+            }
+            if start < take.start {
+                start = take.start
+            }
+            if start >= take.end {
+                start = take.end - 1
+            }
+            keys[active] = q.id
+            indices[active] = s.notes.len
+            shifts[active] = start - tick
+            active += 1
+            s.notes.push(score.NoteEvent { track: q.track, id: id, channel: q.ch, start_tick: start, dur_tick: take.end - start, pitch: q.key, velocity: q.x })
+            id += 1
+            n += 1
+        } else {
+            loop j in 0..active {
+                if keys[j] != q.id {
+                    continue
+                }
+                let note = &s.notes.ptr[indices[j]]
+                var at = tick + shifts[j]
+                if at > take.end {
+                    at = take.end
+                }
+                if at < note.start_tick {
+                    at = note.start_tick
+                }
+                if q.kind == 2 {
+                    s.touches.push(score.Touch { track: q.track, tick: at, id: note.id, cents: q.x, pressure: q.y, timbre: q.z })
+                } else {
+                    note.release_velocity = q.y
+                    note.dur_tick = if at > note.start_tick { at - note.start_tick } else { 1 }
+                    active -= 1
+                    keys[j] = keys[active]
+                    indices[j] = indices[active]
+                    shifts[j] = shifts[active]
+                }
+                break
+            }
+        }
+    }
+    loop t in 0..16 {
+        if tracks[t] {
+            loop k in 0..3 {
+                let lane = t * 3 + k
+                if recorded[lane] || take.replace && prior[lane] >= 0 {
+                    s.pedals.push(score.Pedal { track: t, tick: take.end, kind: k, depth: restore[lane] })
+                }
+            }
+        }
+    }
+    s.sort_notes()
+    return n
+}

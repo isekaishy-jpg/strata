@@ -1,0 +1,190 @@
+//! Stereo uniform partitioned overlap-add. 256 frames of algorithmic latency.
+//! Inputs are independent real channels. All spectra and twiddles are prepared
+//! ahead of playback, including the storage for past input partitions.
+use std.mem
+use std.math as m
+use kit.synth.core as d
+use kit.synth.sampler as sm
+use kit.synth.fx as fx
+
+type Bin = {
+    r: f64 = 0.0,
+    i: f64 = 0.0,
+}
+
+up type Convolver = {
+    alloc: mem.Allocator,
+    parts: i64,
+    tail: i64,
+    latency: i64 = 256,
+    taps: *Bin,
+    history: *Bin,
+    roots: [256]Bin = [Bin {  }; 256],
+    scratch: [512]Bin = [Bin {  }; 512],
+    input: [256]d.Stereo = [d.Stereo {  }; 256],
+    output: [256]d.Stereo = [d.Stereo {  }; 256],
+    overlap: [256]d.Stereo = [d.Stereo {  }; 256],
+    slot: i64 = 0,
+    pos: i64 = 0,
+}
+
+fn Convolver.transform(self: *Convolver, p: *Bin, inv: bool) {
+    var j = 0
+    loop i in 1..512 {
+        var bit = 256
+        loop (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            let a = p[i]
+            p[i] = p[j]
+            p[j] = a
+        }
+    }
+    var step = 1
+    loop step < 512 {
+        let stride = 256 / step
+        var base = 0
+        loop base < 512 {
+            loop i in 0..step {
+                let w = self.roots[i * stride]
+                let im = if inv { -w.i } else { w.i }
+                let a = p[base + i]
+                let b = p[base + i + step]
+                let r = w.r * b.r - im * b.i
+                let v = w.r * b.i + im * b.r
+                p[base + i] = Bin { r: a.r + r, i: a.i + v }
+                p[base + i + step] = Bin { r: a.r - r, i: a.i - v }
+            }
+            base += step * 2
+        }
+        step *= 2
+    }
+}
+
+up fn Convolver.clear(self: *Convolver) {
+    self.pos = 0
+    self.slot = 0
+    loop i in 0..self.parts * 1024 {
+        self.history[i] = Bin {  }
+    }
+    loop i in 0..256 {
+        self.output[i] = d.Stereo {  }
+        self.overlap[i] = d.Stereo {  }
+    }
+}
+
+up fn prepare(a: mem.Allocator, ir: *sm.SampleData, sr: i64) -> ?*Convolver {
+    if sr < 8000 || sr > 384000 || ir.frames < 1 || ir.frames > ir.sample_rate * 30 || ir.sample_rate <= 0 || ir.samples == null {
+        return null
+    }
+    let n = (ir.frames * sr + ir.sample_rate - 1) / ir.sample_rate
+    if n > 1048576 {
+        return null
+    }
+    let k = (n + 255) / 256
+    let p = mem.alloc_array[Convolver](a, 1)
+    p.* = Convolver { alloc: a, parts: k, tail: n - 1, taps: mem.alloc_array[Bin](a, k * 1024), history: mem.alloc_array[Bin](a, k * 1024) }
+    p.clear()
+    loop i in 0..256 {
+        let arg = -d.TAU * i as f64 / 512.0
+        p.roots[i] = Bin { r: m.cos(arg), i: m.sin(arg) }
+    }
+    let rate = ir.sample_rate as f64 / sr as f64
+    loop j in 0..k {
+        let left = &p.taps[j * 1024]
+        let right = &p.taps[j * 1024 + 512]
+        loop i in 0..512 {
+            let t = 256 * j + i
+            let x = if i < 256 && t < n { ir.read_interp(t as f64 * rate) } else { d.Stereo {  } }
+            left[i] = Bin { r: d.sanitize(x.l) }
+            right[i] = Bin { r: d.sanitize(x.r) }
+        }
+        p.transform(left, false)
+        p.transform(right, false)
+    }
+    return p
+}
+
+up fn load(a: mem.Allocator, path: str, sr: i64) -> ?*Convolver {
+    var ir = sm.SampleData.load(a, path) catch {
+        return null
+    }
+    defer ir.free()
+    return prepare(a, &ir, sr)
+}
+
+up fn Convolver.free(self: *Convolver) {
+    let a = self.alloc
+    mem.free_array[Bin](a, self.taps, self.parts * 1024)
+    mem.free_array[Bin](a, self.history, self.parts * 1024)
+    mem.free_array[Convolver](a, self, 1)
+}
+
+up fn Convolver.tick(self: *Convolver, x: d.Stereo) -> d.Stereo {
+    let y = self.output[self.pos]
+    self.input[self.pos] = x
+    self.pos += 1
+    if self.pos < 256 {
+        return y
+    }
+    self.pos = 0
+    loop ch in 0..2 {
+        let signal = &self.history[1024 * self.slot + 512 * ch]
+        let out = &self.scratch[0]
+        loop i in 0..512 {
+            out[i] = Bin {  }
+            signal[i] = Bin { r: if i >= 256 { 0.0 } else if ch == 0 { self.input[i].l } else { self.input[i].r } }
+        }
+        self.transform(signal, false)
+        loop j in 0..self.parts {
+            let pos = (self.slot + self.parts - j) % self.parts
+            let h = &self.taps[1024 * j + 512 * ch]
+            let a = &self.history[1024 * pos + 512 * ch]
+            loop i in 0..257 {
+                out[i].r += a[i].r * h[i].r - a[i].i * h[i].i
+                out[i].i += a[i].i * h[i].r + a[i].r * h[i].i
+            }
+        }
+        loop i in 1..256 {
+            out[512 - i] = Bin { r: out[i].r, i: -out[i].i }
+        }
+        self.transform(out, true)
+        loop i in 0..256 {
+            let z = out[i].r / 512.0
+            let next = out[i + 256].r / 512.0
+            if ch == 0 {
+                self.output[i].l = z + self.overlap[i].l
+                self.overlap[i].l = next
+            } else {
+                self.output[i].r = z + self.overlap[i].r
+                self.overlap[i].r = next
+            }
+        }
+    }
+    self.slot = (self.slot + 1) % self.parts
+    return y
+}
+
+up fn Convolver.render(self: *Convolver, a: mem.Allocator, sample: *sm.SampleData) -> ?sm.SampleData {
+    if sample.frames <= 0 {
+        return null
+    }
+    self.clear()
+    var result = sm.SampleData.init_zeros(a, sample.frames + self.tail, 2, sample.sample_rate)
+    let dest = result.samples
+    if dest == null {
+        return null
+    }
+    loop i in 0..result.frames + self.latency {
+        let y = self.tick(if i < sample.frames { sample.read_interp(i as f64) } else { d.Stereo {  } })
+        if i >= self.latency {
+            let j = (i - self.latency) * 2
+            dest[j] = y.l as f32
+            dest[j + 1] = y.r as f32
+        }
+    }
+    return result
+}

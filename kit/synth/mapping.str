@@ -1,0 +1,329 @@
+//! Non-destructive analysis of a single pitched take and batch zone checks.
+use std.math as m
+use std.mem
+use std.str as s
+use std.fs
+use std.fmt
+use std.vec
+use sampler as sm
+use core as d
+use values as v
+use assets
+use instrument
+
+up type Analysis = {
+    first: i64 = 0,
+    end: i64 = 0,
+    attack: i64 = 0,
+    peak: f64 = 0.0,
+    hz: f64 = 0.0,
+    key: i64 = -1,
+    cents: f64 = 0.0,
+    confidence: f64 = 0.0,
+    lo: i64 = 0,
+    hi: i64 = 0,
+    seam: f64 = 2.0,
+}
+
+fn level(p: *f32, i: i64, ch: i64) -> f64 {
+    return if ch == 1 { m.abs_f64(p[i] as f64) } else { m.max_f64(m.abs_f64(p[i * 2] as f64), m.abs_f64(p[i * 2 + 1] as f64)) }
+}
+
+up fn analyze(src: *sm.SampleData, gate: f64) -> Analysis {
+    var out = Analysis {  }
+    let p = src.samples
+    let ch = src.channels
+    let sr = src.sample_rate
+    if p == null || src.frames < 16 || ch < 1 || ch > 2 || sr < 8000 || sr > 384000 {
+        return out
+    }
+    var rising = 0.0
+    var avg = 0.0
+    loop i in 0..src.frames {
+        let x = level(p, i, ch)
+        if x > out.peak {
+            out.peak = x
+        }
+        if x > gate {
+            if out.end == 0 {
+                out.first = i
+            }
+            out.end = i + 1
+        }
+        if x - avg > rising {
+            out.attack = i
+            rising = x - avg
+        }
+        avg += 0.01 * (x - avg)
+    }
+    let length = out.end - out.first
+    let start = out.first + length / 5
+    let stride = if sr > 16000 { sr / 12000 } else { 1 }
+    let window = if length / 3 < 2048 * stride { length / 3 } else { 2048 * stride }
+    if window < 64 || out.peak < 0.00001 {
+        return out
+    }
+    var scores = [0.0; 1025]
+    var best = 0.0
+    var lag = 0
+    let max = if window / stride < 1024 { window / stride } else { 1024 }
+    let min = sr / stride / 2200
+    loop i in 1..max {
+        var diff = 0.0
+        var sum = 0.000000000001
+        var j = 0
+        loop j < window {
+            loop k in 0..ch {
+                let x = p[(start + j) * ch + k] as f64
+                let y = p[(start + j + i * stride) * ch + k] as f64
+                diff += (x - y) * (x - y)
+                sum += x * x + y * y
+            }
+            j += stride
+        }
+        scores[i] = 1.0 - diff / sum
+        if i > min && scores[i - 1] > scores[i - 2] && scores[i - 1] >= scores[i] && scores[i - 1] > best + 0.015 {
+            best = scores[i - 1]
+            lag = i - 1
+            if best > 0.97 {
+                break
+            }
+        }
+    }
+    if lag < 2 || best < 0.5 {
+        return out
+    }
+    let a = scores[lag - 1]
+    let b = scores[lag + 1]
+    let period = (lag as f64 + 0.5 * (b - a) / m.max_f64(0.000001, 2.0 * best - a - b)) * stride as f64
+    out.hz = sr as f64 / period
+    let midi = 69.0 + m.ln(out.hz / 440.0) * 12.0 / m.ln(2.0)
+    out.key = d.clamp(m.round(midi), 0.0, 127.0) as i64
+    out.cents = 100.0 * (midi - out.key as f64)
+    out.confidence = best
+    let lo = out.first + length / 3
+    let beats = m.floor((out.end - lo - 64) as f64 / period)
+    if beats < 2.0 || lo < 64 {
+        return out
+    }
+    let center = lo + m.round(beats * period) as i64
+    loop i in 0..65 {
+        let hi = center + i - 32
+        if hi <= lo + 32 || hi + 32 >= src.frames {
+            continue
+        }
+        var diff = 0.0
+        var sum = 0.000000000001
+        loop j in 0..64 {
+            loop k in 0..ch {
+                let x = p[(lo + j - 32) * ch + k] as f64
+                let y = p[(hi + j - 32) * ch + k] as f64
+                diff += (x - y) * (x - y)
+                sum += x * x + y * y
+            }
+        }
+        if diff / sum < out.seam {
+            out.lo = lo
+            out.hi = hi
+            out.seam = diff / sum
+        }
+    }
+    return out
+}
+
+up type Take = {
+    file: str = "",
+    origin: str = "",
+    rights: str = "",
+    hash: str = "",
+    root: i64 = -1,
+    low: i64 = 0,
+    high: i64 = 127,
+    soft: i64 = 1,
+    hard: i64 = 127,
+    tune: f64 = 0.0,
+    rr: i64 = 0,
+    channels: i64 = 0,
+}
+
+// Example: pad_k60_v32-90_r2.wav. Explicit maps can override each field.
+up fn infer(file: str) -> Take {
+    var t = Take { file: file }
+    var parts = s.split(file, "_")
+    loop {
+        let field = parts.next()
+        if field == null {
+            break
+        }
+        let word: str = field
+        let dot = s.find_byte(word, 46)
+        let part = if dot == null { word } else { word[0..dot] }
+        if part.len < 2 {
+            continue
+        }
+        let n = part[1..part.len]
+        if part[0] == 107 {
+            t.root = s.parse_i64(n) catch -1
+        }
+        if part[0] == 114 {
+            t.rr = s.parse_i64(n) catch 0
+        }
+        if part[0] == 118 {
+            let mid = s.find_byte(n, 45)
+            if mid != null {
+                t.soft = s.parse_i64(n[0..mid]) catch -1
+                t.hard = s.parse_i64(n[mid + 1..n.len]) catch -1
+            }
+        }
+    }
+    if t.root >= 0 {
+        t.low = t.root
+        t.high = t.root
+    }
+    return t
+}
+
+up type Audit = {
+    missing: i64 = 0,
+    conflicts: i64 = 0,
+    holes: i64 = 0,
+    duplicates: i64 = 0,
+    mixed: bool = false,
+    unlicensed: i64 = 0,
+}
+
+up fn audit(a: mem.Allocator, dir: str, items: []Take, low: i64, high: i64) -> Audit {
+    var result = Audit {  }
+    var keys = [0; 16384]
+    var channels = 0
+    loop i in 0..items.len {
+        let t = &items[i]
+        if t.rights.len == 0 || t.origin.len == 0 {
+            result.unlicensed += 1
+        }
+        if !v.token(t.file) || t.root < 0 || t.root > 127 || t.low < 0 || t.high > 127 || t.low > t.high || t.soft < 1 || t.hard > 127 || t.soft > t.hard || t.rr < 0 || t.rr > 31 {
+            result.missing += 1
+            continue
+        }
+        let path = fmt.format(a, "{}/{}", dir, t.file)
+        defer a.free(path.ptr, path.len as u64, 8)
+        let hash = assets.digest(a, path)
+        if hash.len == 0 {
+            result.missing += 1
+            continue
+        }
+        if t.hash.len > 0 && !s.eq(t.hash, hash) {
+            result.conflicts += 1
+        }
+        t.hash = hash
+        var data = sm.SampleData.load(a, path) catch {
+            result.missing += 1
+            continue
+        }
+        t.channels = data.channels
+        data.free()
+        if channels != 0 && channels != t.channels {
+            result.mixed = true
+        }
+        channels = t.channels
+        loop j in 0..i {
+            if s.eq(t.hash, items[j].hash) {
+                result.duplicates += 1
+                break
+            }
+        }
+        loop k in t.low..t.high + 1 {
+            loop vel in t.soft..t.hard + 1 {
+                let index = 128 * k + vel
+                if (keys[index] & 1 << t.rr) != 0 {
+                    result.conflicts += 1
+                }
+                keys[index] = keys[index] | 1 << t.rr
+            }
+        }
+    }
+    if low >= 0 && high < 128 {
+        loop k in low..high + 1 {
+            loop vel in 1..128 {
+                if keys[k * 128 + vel] == 0 {
+                    result.holes += 1
+                }
+            }
+        }
+    }
+    return result
+}
+
+fn append(out: *vec.Vec[u8], text: str) {
+    loop i in 0..text.len {
+        out.push(text[i])
+    }
+}
+
+fn single(value: str) -> bool {
+    return value.len > 0 && s.find_byte(value, 10) == null && s.find_byte(value, 13) == null && s.find_byte(value, 9) == null
+}
+
+/// Build beside the recordings, only after auditing and compiling the whole map.
+/// Take records may come from infer() or an explicit, hand-edited manifest.
+up fn build(a: mem.Allocator, dir: str, id: str, items: []Take, low: i64, high: i64, issue: *v.Problem) -> bool {
+    if !v.token(id) || id.len > 80 || low < 0 || high > 127 || low > high || items.len == 0 || items.len > sm.MAX_SAMPLES {
+        return issue.fail(0, "Invalid sample set")
+    }
+    var tmp = mem.Arena.new(a)
+    defer tmp.destroy()
+    let dest = fmt.format(&tmp, "{}/{}.sinst", dir, id)
+    let info = fmt.format(&tmp, "{}/{}.sources", dir, id)
+    if fs.exists(dest) || fs.exists(info) {
+        return issue.fail(0, "Choose a new set ID")
+    }
+    let takes = mem.alloc_array[Take](&tmp, items.len)
+    loop i in 0..items.len {
+        takes[i] = items[i]
+        if !single(takes[i].origin) || !single(takes[i].rights) {
+            return issue.fail(i + 1, "Missing origin or recording rights")
+        }
+    }
+    let r = audit(&tmp, dir, takes[0..items.len], low, high)
+    if r.holes > 0 || r.missing > 0 || r.conflicts > 0 || r.mixed || r.duplicates > 0 {
+        return issue.fail(0, "Inspect missing roots, coverage, channels, hashes and duplicate takes")
+    }
+    var text = vec.Vec.new[u8](&tmp)
+    var refs = vec.Vec.new[u8](&tmp)
+    append(&text, fmt.format(&tmp, "SINSTRUMENT=1\nid={}\nname={}\ncategory=Samples\nrevision=2\nlayer=Recorded,init.sampler\nset=attack=0.0005\nset=release=0.08\n", id, id))
+    append(&refs, "STRATA_SOURCES 1\n")
+    loop i in 0..items.len {
+        let t = takes[i]
+        let min = if t.soft == 1 { 0.0 } else { (t.soft as f64 - 0.5) / 127.0 }
+        let max = if t.hard == 127 { 1.0 } else { (t.hard as f64 + 0.5) / 127.0 }
+        append(&text, fmt.format(&tmp, "sample={},{},{},{},{},{}\nregion={},{},{},1,0\n", t.file, t.root, min, max, t.root % 16, t.rr, t.low, t.high, t.tune))
+        append(&refs, fmt.format(&tmp, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", t.file, t.hash, t.origin, t.rights, t.channels, t.root, t.low, t.high, t.soft, t.hard, t.rr, t.tune))
+    }
+    let q = instrument.compile_text(a, dir, text.ptr[0..text.len] as str, issue)
+    if q == null {
+        return false
+    }
+    q.free()
+    let work = fmt.format(&tmp, "{}.writing", dest)
+    defer {
+        let _ = fs.delete_file(work)
+    }
+    let n = fs.write_file(work, text.ptr[0..text.len]) catch {
+        return false
+    }
+    if n != text.len {
+        return false
+    }
+    let count = fs.write_file(info, refs.ptr[0..refs.len]) catch {
+        return false
+    }
+    if count != refs.len {
+        let _ = fs.delete_file(info)
+        return false
+    }
+    fs.rename_file(work, dest) catch {
+        let _ = fs.delete_file(info)
+        return false
+    }
+    return true
+}

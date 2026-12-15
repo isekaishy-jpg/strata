@@ -1,0 +1,207 @@
+//! Complementary three-band or full-range parallel insert network.
+//! Keys tap the unprocessed split only. No path can feed its output back.
+use std.mem
+use std.math as m
+use std.fs
+use std.fmt
+use std.str as s
+use std.vec
+use kit.synth.core as d
+use kit.synth.values as v
+use chain
+
+up type Branch = {
+    gain: f64 = 1.0,
+    invert: bool = false,
+    key: i64 = -1,
+    recipe: chain.Recipe = chain.Recipe {  },
+}
+
+up type Layout = {
+    split: bool = true,
+    low: f64 = 150.0,
+    high: f64 = 3100.0,
+    branches: [3]Branch = [Branch {  }; 3],
+}
+
+up fn Layout.valid(self: *Layout) -> bool {
+    if !(self.low >= 10.0 && self.low < self.high && self.high <= 24000.0) {
+        return false
+    }
+    loop i in 0..3 {
+        let b = &self.branches[i]
+        if b.key < -1 || b.key > 3 || !(b.gain >= 0.0 && b.gain <= 8.0) || b.recipe.n < 0 || b.recipe.n > 12 {
+            return false
+        }
+        loop j in 0..b.recipe.n {
+            if !chain.valid(b.recipe.slots[j]) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+up type Rack = {
+    a: mem.Allocator,
+    layout: Layout,
+    chains: [3]?*chain.Chain = [null; 3],
+    align: [3]chain.Alignment = [chain.Alignment {  }; 3],
+    latency: i64 = 0,
+    slow: d.Stereo = d.Stereo {  },
+    fast: d.Stereo = d.Stereo {  },
+    lo: f64,
+    hi: f64,
+}
+
+up fn Rack.free(self: *Rack) {
+    loop i in 0..3 {
+        self.align[i].resize(self.a, 0)
+        let fx = self.chains[i]
+        if fx != null {
+            fx.free()
+        }
+    }
+    mem.free_array[Rack](self.a, self, 1)
+}
+
+up fn prepare(a: mem.Allocator, layout: Layout, sr: i64) -> ?*Rack {
+    if !layout.valid() || sr < 8000 || sr > 384000 || layout.high >= sr as f64 * 0.5 {
+        return null
+    }
+    let p = mem.alloc_array[Rack](a, 1)
+    p.* = Rack { a: a, layout: layout, lo: 1.0 - m.exp(-d.TAU * layout.low / sr as f64), hi: 1.0 - m.exp(-d.TAU * layout.high / sr as f64) }
+    loop i in 0..3 {
+        let r = &layout.branches[i].recipe
+        if r.n == 0 {
+            continue
+        }
+        let f = chain.prepare(a, r.*, sr)
+        if f == null {
+            p.free()
+            return null
+        }
+        p.chains[i] = f
+        if f.latency > p.latency {
+            p.latency = f.latency
+        }
+    }
+    loop i in 0..3 {
+        let f = p.chains[i]
+        p.align[i].resize(a, p.latency - (if f == null { 0 } else { f.latency }))
+    }
+    return p
+}
+
+up fn Rack.tick(self: *Rack, x: d.Stereo, external: f64) -> d.Stereo {
+    var taps = [x; 3]
+    if self.layout.split {
+        self.slow.l += self.lo * (x.l - self.slow.l)
+        self.slow.r += self.lo * (x.r - self.slow.r)
+        self.fast.l += self.hi * (x.l - self.fast.l)
+        self.fast.r += self.hi * (x.r - self.fast.r)
+        taps[0] = self.slow
+        taps[1] = d.Stereo { l: self.fast.l - self.slow.l, r: self.fast.r - self.slow.r }
+        taps[2] = d.Stereo { l: x.l - self.fast.l, r: x.r - self.fast.r }
+    }
+    var out = d.Stereo {  }
+    loop i in 0..3 {
+        let b = &self.layout.branches[i]
+        let f = self.chains[i]
+        var detector = if b.key == 3 { external } else { -1.0 }
+        if b.key >= 0 && b.key < 3 {
+            let t = taps[b.key]
+            detector = m.max_f64(m.abs_f64(t.l), m.abs_f64(t.r))
+        }
+        let y = self.align[i].tick(if f == null { taps[i] } else { f.tick(taps[i], detector) })
+        let g = if b.invert { -b.gain } else { b.gain }
+        out.l += y.l * g
+        out.r += y.r * g
+    }
+    return out
+}
+
+fn append(out: *vec.Vec[u8], text: str) {
+    loop i in 0..text.len {
+        out.push(text[i])
+    }
+}
+
+up fn read(a: mem.Allocator, path: str) -> ?Layout {
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    let text = fs.read_file(path, &temp) catch {
+        return null
+    }
+    var slot = -1
+    var pos = 0
+    var r = Layout {  }
+    loop pos < text.len {
+        let start = pos
+        loop pos < text.len && text[pos] != 10 {
+            pos += 1
+        }
+        let row = s.trim(text[start..pos])
+        pos += 1
+        var t = [""; 22]
+        let n = v.split(row, 44, &t[0], 22)
+        if start == 0 {
+            if n != 4 || !s.eq(t[0], "SRACK 1") || !v.one_of(t[1], "0 1") {
+                return null
+            }
+            let lo = v.number(t[2])
+            let hi = v.number(t[3])
+            if lo == null || hi == null {
+                return null
+            }
+            r.low = lo
+            r.high = hi
+            r.split = s.eq(t[1], "1")
+        } else if n == 4 && s.eq(t[0], "branch") {
+            slot += 1
+            if slot >= 3 || !v.one_of(t[2], "0 1") || !v.one_of(t[3], "-1 0 1 2 3") {
+                return null
+            }
+            let gain = v.number(t[1])
+            let key = v.number(t[3])
+            if gain == null || key == null {
+                return null
+            }
+            r.branches[slot] = Branch { gain: gain, invert: s.eq(t[2], "1"), key: key as i64 }
+        } else if slot < 0 || !r.branches[slot].recipe.parse(&t[0], n) {
+            return null
+        }
+    }
+    if slot != 2 || !r.valid() {
+        return null
+    }
+    return r
+}
+
+up fn Layout.save(self: *Layout, a: mem.Allocator, path: str) -> bool {
+    if !self.valid() {
+        return false
+    }
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    var out = vec.Vec.new[u8](&temp)
+    append(&out, fmt.format(&temp, "SRACK 1,{},{},{}\n", if self.split { 1 } else { 0 }, self.low, self.high))
+    loop i in 0..3 {
+        let b = &self.branches[i]
+        append(&out, fmt.format(&temp, "branch,{},{},{}\n", b.gain, if b.invert { 1 } else { 0 }, b.key))
+        loop j in 0..b.recipe.n {
+            append(&out, chain.describe_row(&temp, b.recipe.slots[j]))
+        }
+    }
+    let pending = fmt.format(&temp, "{}.writing", path)
+    let n = fs.write_file(pending, out.ptr[0..out.len] as str) catch {
+        return false
+    }
+    if n != out.len || read(a, pending) == null {
+        return false
+    }
+    fs.rename_file(pending, path) catch {
+        return false
+    }
+    return true
+}

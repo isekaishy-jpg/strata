@@ -1,0 +1,225 @@
+//! Regression checks for ownership and timing across kit boundaries.
+use std.testing
+use std.mem
+use std.fmt
+use std.fs
+use std.math as m
+use kit.synth.core as d
+use kit.synth.sampler as sm
+use kit.synth.values
+use kit.music.project
+use kit.music.score
+use kit.music.performance as perf
+use kit.music.transport
+use kit.music.input
+use kit.music.arrangement as ar
+use kit.music.bounce
+use kit.dsp.chain as fx
+use kit.dsp.recording as rec
+use kit.sfx.event
+
+test "pedal routes survive track changes and panic without depressed keys" {
+    let a = &testing.alloc
+    var song = score.Score.init(a, "Live", 120.0, 4, 4)
+    let _ = song.add_track("A", 0, 0, 1.0, 0.0)
+    let _ = song.add_track("B", 0, 1, 1.0, 0.0)
+    let doc = project.create(a, song)
+    defer doc.free()
+    doc.end_tick = 480
+    var issue = values.Problem {}
+    let p = transport.prepare(a, doc, perf.Bank {}, 48000, &issue)
+    if p == null { assert(false); return }
+    defer { if p != null { p.free() } }
+    var port = input.Input.init()
+    defer port.free()
+    port.dispatch(p, 0x7F40B0, 0, 0)
+    port.dispatch(p, 0x643C90, 0, 0)
+    port.dispatch(p, 0x003C80, 10, 0)
+    assert(p.plan.deferred == 1)
+    port.track = 1
+    port.dispatch(p, 0x0040B0, 20, 0)
+    assert(p.plan.tracks[0].sustain == 0.0 && p.plan.deferred == 0 && p.plan.used == 0)
+    port.dispatch(p, 0x7F40B0, 40, 0)
+    port.dispatch(p, 0x7F40B1, 41, 0)
+    port.dispatch(p, 0x0040B0, 42, 0)
+    assert(p.plan.tracks[1].sustain == 1.0)
+    port.dispatch(p, 0x7F42B1, 43, 0)
+    port.dispatch(p, 0x7F43B1, 44, 0)
+    port.clear(p, 45)
+    assert(p.plan.tracks[1].sustain == 0.0 && !p.plan.tracks[1].sostenuto && p.plan.tracks[1].soft == 0.0)
+}
+
+test "clips chase pedal depth across repeats and restore the destination at the cut" {
+    let a = &testing.alloc
+    var song = score.Score.init(a, "Destination", 120.0, 4, 4)
+    let _ = song.add_track("Keys", 0, 0, 1.0, 0.0)
+    song.pedals.push(score.Pedal { track: 0, tick: 0, depth: 0.2 })
+    var src = score.Score.init(a, "Source", 120.0, 4, 4)
+    defer src.free()
+    let _ = src.add_track("Keys", 0, 0, 1.0, 0.0)
+    src.add_note(score.NoteEvent { track: 0, start_tick: 20, dur_tick: 60, pitch: 59 })
+    src.pedals.push(score.Pedal { track: 0, tick: 5, depth: 1.0 })
+    src.pedals.push(score.Pedal { track: 0, tick: 110, depth: 0.0 })
+    var clip = ar.Clip { source: &src, track: 0, start: 10, length: 100 }
+    assert(clip.place(&song, ar.Placement { track: 0, start: 10, repeats: 2 }))
+    let doc = project.create(a, song)
+    defer doc.free()
+    doc.end_tick = 480
+    var issue = values.Problem {}
+    let p = transport.prepare(a, doc, perf.Bank {}, 48000, &issue)
+    if p == null { assert(false); return }
+    defer { if p != null { p.free() } }
+    loop i in 0..3 {
+        let at = doc.piece.tick_to_frame(100 + i * 100, 48000)
+        loop p.position < at { let _ = p.tick() }
+        if i < 2 {
+            assert(p.plan.tracks[0].sustain == 1.0 && p.plan.used == 1)
+        } else {
+            assert(p.plan.tracks[0].sustain == 0.2 && p.plan.used == 0)
+        }
+    }
+}
+
+fn lookahead(n: i64) -> fx.Spec {
+    return fx.Spec { kind: 15, a: -1.0, b: 0.1, wet: 1.0, lookahead: n, revision: 2 }
+}
+
+test "nested groups, return and track prints retain frame zero under master lookahead" {
+    let a = &testing.alloc
+    var tmp = mem.Arena.new(a)
+    defer tmp.destroy()
+    var song = score.Score.init(a, "Impulse", 120.0, 4, 4)
+    let _ = song.add_track("Track", 0, 0, 1.0, 0.0)
+    let doc = project.create(a, song)
+    defer doc.free()
+    doc.end_tick = 80
+    doc.tail = 0.0
+    doc.limiter = false
+    let path = "continuity-mix.wav"
+    let sample = "continuity-impulse.wav"
+    var data = [0.0 as f32; 4000]
+    data[0] = 0.25
+    assert(rec.write(a, sample, &data[0], 2000, 48000, 32))
+    defer {
+        let _ = fs.delete_file(sample)
+        let _ = fs.delete_file(path)
+        loop i in 0..9 {
+            let kind = if i < 4 { "group" } else if i < 8 { "return" } else { "track" }
+            let _ = fs.delete_file(fmt.format(&tmp, "{}.{}-{}.wav", path, kind, i % 4 + 1))
+        }
+    }
+    doc.audio.push(project.Audio { file: sample, track: 0, start: 0, length: 80 })
+    doc.buses[0].parent = 0
+    doc.buses[16].parent = 1
+    doc.buses[0].send[3] = 0.5
+    doc.returns[3] = 0.5
+    assert(doc.buses[16].inserts.add(lookahead(7)))
+    assert(doc.buses[17].inserts.add(lookahead(13)))
+    assert(doc.buses[20].inserts.add(lookahead(31)))
+    assert(doc.buses[24].inserts.add(lookahead(29)))
+    var issue = values.Problem {}
+    let result = bounce.render(doc, perf.Bank {}, path, 24, true, &issue)
+    assert(result != null)
+    let prints = ["track-1", "group-1", "group-2", "return-4"]
+    loop i in 0..4 {
+        var wav = sm.SampleData.load(a, fmt.format(&tmp, "{}.{}.wav", path, prints[i])) catch { assert(false); return }
+        defer wav.free()
+        let pcm = wav.samples
+        if pcm == null { assert(false); return }
+        assert(pcm[0] > 0.01 && pcm[2] == 0.0)
+        if i < 3 { assert(pcm[0] == 0.25) }
+    }
+    let p = transport.prepare(a, doc, perf.Bank {}, 48000, &issue)
+    if p == null { assert(false); return }
+    defer { if p != null { p.free() } }
+    p.stem = 0
+    assert(p.tick().l == 0.25)
+    p.console.clear_state()
+    var bus = [d.Stereo {}; 16]
+    var out = d.Stereo {}
+    bus[0].l = 0.25
+    p.console.strips[0].send_lvl[3] = 0.0
+    p.console.process_sample(&bus[0], &out, null)
+    bus[0].l = 0.0
+    p.console.strips[0].mute = true
+    loop j in 0..120 { p.console.process_sample(&bus[0], &out, null) }
+    p.console.strips[0].mute = false
+    loop j in 0..120 {
+        p.console.process_sample(&bus[0], &out, null)
+        assert(m.abs_f64(out.l) < 0.00001)
+    }
+}
+
+test "virtual sample cues advance offset, fractional loops, onset and exhaustion" {
+    let a = &testing.alloc
+    var data = [0.0 as f32; 256]
+    loop i in 0..128 { data[2*i] = (i + 1) as f32 / 128.0 }
+    let asset = "continuity-ramp.wav"
+    assert(rec.write(a, asset, &data[0], 128, 48000, 32))
+    defer { let _ = fs.delete_file(asset) }
+    loop i in 0..3 {
+        var e = event.Event { duration: 1000.0, tail: 50.0 }
+        var cue = event.Cue { kind: 15, asset: asset, ms: 100.0, hz: 100.0, gain: 1.0, attack: 0.0, at: 1.0 }
+        if i > 0 { cue.offset = 13; cue.end = 67; cue.repeat = true; cue.rate = 1.25 }
+        if i == 2 {
+            cue.n = 1
+            cue.curves[0] = event.Curve { target: 1, a: -7.0, b: 12.0 }
+        }
+        assert(e.add(cue))
+        let q = event.prepare(a, e, 48000, ".")
+        if q == null { assert(false); return }
+        defer { if q != null { q.free() } }
+        q.skip(12)
+        q.skip(948)
+        let parked = q.tick()
+        q.trigger(7)
+        loop j in 0..960 { let _ = q.tick() }
+        let continuous = q.tick()
+        assert(m.abs_f64(parked.l - continuous.l) < 0.00001)
+        if i == 0 { assert(parked.l == 0.0) } else { assert(parked.l > 0.0) }
+    }
+}
+
+test "reverse and forward loops default to the selected slice, never the parent sample" {
+    let a = &testing.alloc
+    var bank = sm.SampleBank.init(a)
+    defer bank.free()
+    let data = sm.SampleData.init_zeros(a, 16, 1, 48000)
+    let pcm = data.samples
+    if pcm == null { assert(false); return }
+    loop j in 0..16 { pcm[j] = j as f32 / 16.0 }
+    let _ = bank.add_sample(data)
+    loop i in 0..2 {
+        let idx = bank.add_region(sm.SampleRegion { start_frame: 4, end_frame: 12, loop_mode: sm.LoopMode.Forward, reverse: i == 0 })
+        var cursor = sm.SamplerCursor {}
+        cursor.start(&bank, idx, 60, 48000.0)
+        loop j in 0..24 {
+            let expected = if i == 0 { 11 - j % 8 } else { 4 + j % 8 }
+            let y = cursor.next(&bank)
+            assert(!cursor.done && y.l == expected as f64 / 16.0)
+        }
+    }
+}
+
+test "punch chases a held pedal and restores the existing performance after recording" {
+    let a = &testing.alloc
+    var song = score.Score.init(a, "Punch", 120.0, 4, 4)
+    defer song.free()
+    let _ = song.add_track("Keys", 0, 0, 1.0, 0.0)
+    song.pedals.push(score.Pedal { track: 0, tick: 75, depth: 0.25 })
+    var port = input.Input.init()
+    defer port.free()
+    port.log[0] = input.Message { track: 0, pass: 0, kind: 3, frame: 0, key: 0, x: 1.0 }
+    port.log[1] = input.Message { track: 0, pass: 0, kind: 1, frame: song.tick_to_frame(60,48000), key: 61, id: 2, x: 0.7 }
+    port.log[2] = input.Message { track: 0, pass: 0, kind: 0, frame: song.tick_to_frame(70,48000), key: 61, id: 2 }
+    port.n = 3
+    assert(port.commit(&song, input.Punch { start: 50, end: 100, replace: true }, 48000) == 1)
+    var start = false
+    var stop = false
+    loop j in 0..song.pedals.len {
+        let p = song.pedals.ptr[j]
+        if p.kind == 0 && p.tick == 50 && p.depth == 1.0 { start = true }
+        if p.kind == 0 && p.tick == 100 && p.depth == 0.25 { stop = true }
+    }
+    assert(start && stop)
+}

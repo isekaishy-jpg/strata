@@ -1,0 +1,1417 @@
+//! Compile the score once. The same event order, voice pool, controls,
+//! sampler rotations and layer buses drive live, dry and mixed outputs.
+use kit.dsp.chain as dsp
+use std.time
+use std.mem
+use std.math as m
+use std.str as s
+use std.vec
+use kit.synth.engines as e
+use kit.synth.core as d
+use kit.synth.studio as st
+use kit.synth.parameters as par
+use kit.synth.instrument as inst
+use kit.synth.motion as mo
+use kit.dsp.material
+use kit.synth.graph
+use score
+use performance as perf
+
+up type Error =
+    | MissingInstrument
+    | InvalidControl
+    | InvalidScore
+
+up type Event = {
+    order: i64 = 0,
+    stolen: bool = false,
+    until: i64 = 0,
+    held_seconds: f64 = 0.0,
+    depth: f64 = 0.0,
+    kind: i64 = 0,
+    art: i64 = -1,
+    lift: f64 = 0.0,
+    a: f64 = 0.0,
+    b: f64 = 0.0,
+    c: f64 = 0.0,
+    held: bool = false,
+    captured: bool = false,
+    overlap: bool = false,
+    interval: i64 = 0,
+    frame: i64,
+    on: bool = true,
+    id: i64,
+    track: i64,
+    pitch: i64 = 60,
+    velocity: f64 = 0.8,
+    pan: f64 = 0.0,
+    gesture: perf.Gesture = perf.Gesture {  },
+}
+
+type Point = {
+    frame: i64,
+    value: f64,
+    smooth: bool,
+    hold: bool = false,
+}
+
+type Lane = {
+    initial: ?f64 = null,
+    layer: i64,
+    target: i64,
+    points: vec.Vec[Point],
+    index: i64 = 0,
+}
+
+type Tempo = {
+    frame: i64,
+    bpm: f64,
+    beat: f64,
+}
+
+type State = {
+    p: *inst.Program,
+    inserts: [9]?*dsp.Chain = [null; 9],
+    pools: [8]?*graph.Plan = [null; 8],
+    rack: st.Rack,
+    controls: ?*par.Controls = null,
+    rr: [128]i64 = [0; 128],
+    macro: [8]f64 = [0.0; 8],
+    live_target: [8]f64 = [-1.0; 8],
+    saved: [8]mo.Controls = [mo.Controls {  }; 8],
+    defaults: [8]f64 = [0.0; 8],
+    edits: [8]mo.Controls = [mo.Controls {  }; 8],
+    attack: [8]f64 = [-1.0; 8],
+    release: [8]f64 = [-1.0; 8],
+    insert_bpm:f64= -1.0,
+    cached: bool = false,
+    returning: [8]bool = [false; 8],
+    live_value: [8]f64 = [0.0; 8],
+    slew: f64 = 0.0,
+    lanes: vec.Vec[Lane],
+    lag: i64 = 0,
+    direct: st.Delay = st.Delay {  },
+    layers: [10]dsp.Alignment = [dsp.Alignment {  }; 10],
+    rack_lag: i64 = 0,
+    piano: f64 = 0.0,
+    soundboard: material.Shell = material.Shell {  },
+}
+
+type Track = {
+    idx: i64 = 0,
+    gain: f64 = 1.0,
+    enabled: bool = true,
+    articulation: i64 = 0,
+    sustain: f64 = 0.0,
+    soft: f64 = 0.0,
+    sostenuto: bool = false,
+    tail: i64 = 0,
+    state: ?*State = null,
+    align: dsp.Alignment = dsp.Alignment {  },
+}
+
+up type Plan = {
+    // The optional scope is tapped before layer, instrument and mixer FX.
+    // Separate the score position from the live performance clock when
+    // auditioning on a stationary playhead.
+    chasing: bool = false,
+    monitor_frames: i64 = 0,
+    // Monitor plans may skip silent tracks. The full arrangement always
+    // keeps its normal demand and sidechain rules.
+    listen_mask: i64 = -1,
+    // Omit printed score voices, including notes chased on seek. A live
+    // key can independently re-enable the track without replaying its score.
+    frozen_mask: i64 = 0,
+    tap_track: i64 = -1,
+    tap: d.Stereo = d.Stereo {  },
+    events: vec.Vec[Event],
+    tempos: vec.Vec[Tempo],
+    tracks: *Track,
+    count: i64,
+    bus: *d.Stereo,
+    synth: e.PolySynth,
+    frame: i64 = 0,
+    next: i64 = 0,
+    tempo: i64 = 0,
+    latency: i64 = 0,
+    primed: bool = false,
+    demand: i64 = -1,
+    skipped: i64 = 0,
+    trim: [16]f64 = [1.0; 16],
+    profile: bool = false,
+    profiled: i64 = 0,
+    control_ns: i64 = 0,
+    voices_ns: i64 = 0,
+    layers_ns: i64 = 0,
+    faults: i64 = 0,
+    keys: *Event,
+    used: i64 = 0,
+    overflows: i64 = 0,
+    deferred: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn Plan.free(self: *Plan) {
+    loop i in 0..self.count {
+        self.tracks[i].align.resize(self.alloc, 0)
+        let state = self.tracks[i].state
+        if state != null {
+            loop j in 0..10 {
+                state.layers[j].resize(self.alloc, 0)
+            }
+            loop j in 0..state.lanes.len {
+                state.lanes.ptr[j].points.free()
+            }
+            state.lanes.free()
+            loop j in 0..9 {
+                let proc = state.inserts[j]
+                if proc != null {
+                    proc.free()
+                }
+            }
+            loop j in 0..8 {
+                let pool = state.pools[j]
+                if pool != null {
+                    loop k in 0..e.MAX_VOICES {
+                        pool[k].free()
+                    }
+                    mem.free_array[graph.Plan](self.alloc, pool, e.MAX_VOICES)
+                }
+            }
+            let ct = state.controls
+            if ct != null {
+                mem.free_array[par.Controls](self.alloc, ct, state.p.count)
+            }
+            mem.free_array[State](self.alloc, state, 1)
+        }
+    }
+    self.events.free()
+    self.tempos.free()
+    self.synth.free()
+    mem.free_array[Event](self.alloc, self.keys, 256)
+    mem.free_array[Track](self.alloc, self.tracks, self.count + 1)
+    mem.free_array[d.Stereo](self.alloc, self.bus, 10 * self.count + 1)
+}
+
+fn before(a: Event, b: Event) -> bool {
+    if a.frame != b.frame {
+        return a.frame < b.frame
+    }
+    if a.kind != b.kind {
+        if a.kind == 2 || b.kind == 2 {
+            return a.kind == 2
+        }
+        return a.kind == 0
+    }
+    if a.on != b.on {
+        return !a.on
+    }
+    // Controller resets must precede the next repetition's initial state.
+    if a.kind == 2 && a.id == b.id { return a.order < b.order }
+    return a.id < b.id
+}
+
+fn sort(events: *vec.Vec[Event]) {
+    var gap = events.len / 2
+    loop gap > 0 {
+        loop i in gap..events.len {
+            let a = events.ptr[i]
+            var j = i
+            loop j >= gap && before(a, events.ptr[j - gap]) {
+                events.ptr[j] = events.ptr[j - gap]
+                j -= gap
+            }
+            events.ptr[j] = a
+        }
+        gap /= 2
+    }
+}
+
+fn State.add(self: *State, a: mem.Allocator, c: score.ControlPoint, frame: i64) -> bool {
+    let p = self.p
+    if !d.is_finite(c.value) || c.layer < -2 || c.layer >= p.count || c.tick < 0 {
+        return false
+    }
+    var target = -1
+    if c.layer == -2 {
+        target = par.find_effect(c.name)
+        if !p.processed || target < 0 || m.abs_f64(c.value) > par.effect(target).limit {
+            return false
+        }
+    } else if c.layer < 0 {
+        loop j in 0..p.macros {
+            if s.eq(p.names[j], c.name) {
+                target = j
+            }
+        }
+        if target < 0 || c.value < 0.0 || c.value > 1.0 {
+            return false
+        }
+    } else {
+        target = par.find(c.name)
+        let l = &p.layers[c.layer]
+        if !inst.compatible(l, target) || m.abs_f64(c.value) > par.describe(target).limit {
+            return false
+        }
+    }
+    var idx = self.lanes.len
+    loop i in 0..idx {
+        let lane = &self.lanes.ptr[i]
+        if lane.layer == c.layer && lane.target == target {
+            idx = i
+            break
+        }
+    }
+    if idx == self.lanes.len {
+        self.lanes.push(Lane { layer: c.layer, target: target, points: vec.Vec.new[Point](a) })
+    }
+    let points = &self.lanes.ptr[idx].points
+    if points.len > 0 && points.ptr[points.len - 1].frame >= frame {
+        return false
+    }
+    points.push(Point { frame: frame, value: c.value, smooth: c.smooth, hold: c.hold })
+    return true
+}
+
+up fn prepare(a: mem.Allocator, piece: *score.Score, sr: i64, mask: i64, bank: perf.Bank) -> Plan ! Error {
+    if sr <= 0 || piece.ppq <= 0 || piece.tempos.len == 0 || piece.meters.len == 0 {
+        return err(Error.InvalidScore)
+    }
+    loop i in 0..piece.meters.len {
+        let meter = piece.meters.ptr[i]
+        if meter.numerator < 1 || meter.numerator > 1024 || meter.denominator < 1 || meter.denominator > 1024 {
+            return err(Error.InvalidScore)
+        }
+    }
+    let n = piece.tracks.len
+    let tracks = mem.alloc_array[Track](a, n + 1)
+    loop i in 0..n {
+        tracks[i] = Track {  }
+    }
+    var plan = Plan { keys: mem.alloc_array[Event](a, 256), alloc: a, synth: e.PolySynth.init(a, sr, 64), events: vec.Vec.new[Event](a), tempos: vec.Vec.new[Tempo](a), bus: mem.alloc_array[d.Stereo](a, 10 * n + 1), tracks: tracks, count: n }
+    var complete = false
+    defer {
+        if !complete {
+            plan.free()
+        }
+    }
+    plan.synth.fx_enabled = false
+    loop i in 0..piece.tempos.len {
+        let t = piece.tempos.ptr[i]
+        if t.bpm <= 0.0 || !d.is_finite(t.bpm) || i > 0 && t.tick < piece.tempos.ptr[i - 1].tick {
+            return err(Error.InvalidScore)
+        }
+        plan.tempos.push(Tempo { frame: piece.tick_to_frame(t.tick, sr), beat: t.tick as f64 / piece.ppq as f64, bpm: t.bpm })
+    }
+    loop i in 0..n {
+        let tr = piece.tracks.ptr[i]
+        if !d.is_finite(tr.gain) || !d.is_finite(tr.pan) {
+            return err(Error.InvalidScore)
+        }
+        tracks[i].idx = tr.patch_idx
+        tracks[i].enabled = !tr.muted && tr.gain > 0.0 && (mask < 0 || i < 63 && (mask & 1 << i) != 0)
+        if tr.audio_gain || tr.instrument.len > 0 {
+            tracks[i].gain = tr.gain
+        }
+        if tr.instrument.len == 0 {
+            let valid = tr.patch_idx >= 0 && tr.patch_idx < e.PRESET_COUNT
+            let override = bank.slots != null && tr.patch_idx >= bank.first && tr.patch_idx - bank.first < bank.count
+            if !valid && !override && !tr.muted {
+                return err(Error.MissingInstrument)
+            }
+            continue
+        }
+        let library = bank.library
+        if library == null {
+            return err(Error.MissingInstrument)
+        }
+        let p = if bank.override_track == i && bank.program != null { bank.program } else { library.find(tr.instrument) }
+        if p == null {
+            return err(Error.MissingInstrument)
+        }
+        let ct = mem.alloc_array[par.Controls](a, p.count)
+        loop j in 0..p.count {
+            ct[j] = par.Controls { spec: &p.layers[j].mod }
+        }
+        let state = mem.alloc_array[State](a, 1)
+        state[0] = State { p: p, rack: p.rack, controls: ct, lanes: vec.Vec.new[Lane](a), macro: p.defaults, defaults: p.defaults, live_value: p.defaults, slew: 1.0 - m.exp(-1.0 / (0.006 * sr as f64)) }
+        tracks[i].state = state
+        if (!bank.dry || bank.monitor_track >= 0 && bank.monitor_track != i) && tracks[i].enabled {
+            state.inserts[8] = dsp.prepare(a, p.inserts, sr)
+            loop k in 0..p.count {
+                state.inserts[k] = dsp.prepare(a, p.layers[k].inserts, sr)
+            }
+        }
+        loop j in 0..p.count {
+            state.piano = m.max_f64(state.piano, p.layers[j].mod.pedal_body)
+            let nodes = p.layers[j].nodes
+            if nodes != null {
+                let pool = mem.alloc_array[graph.Plan](a, e.MAX_VOICES)
+                loop k in 0..e.MAX_VOICES {
+                    pool[k] = graph.compile(a, nodes, sr) catch {
+                        loop h in 0..k {
+                            pool[h].free()
+                        }
+                        mem.free_array[graph.Plan](a, pool, e.MAX_VOICES)
+                        return err(Error.InvalidScore)
+                    }
+                }
+                state.pools[j] = pool
+            }
+        }
+        if tracks[i].enabled && p.processed && (!bank.dry || bank.monitor_track >= 0 && bank.monitor_track != i) {
+            state.rack_lag = st.latency(p.rack.factor)
+        }
+        var longest = 0
+        loop j in 0..p.count {
+            let chain = state.inserts[j]
+            if chain != null && chain.latency > longest {
+                longest = chain.latency
+            }
+        }
+        loop j in 0..p.count {
+            let chain = state.inserts[j]
+            let layer = &p.layers[j]
+            if chain != null || layer.send >= 0.0 {
+                state.layers[j].resize(a, longest - (if chain == null { 0 } else { chain.latency }) + (layer.delay_ms * sr as f64 * 0.001) as i64)
+            }
+        }
+        state.layers[8].resize(a, longest)
+        state.layers[9].resize(a, longest)
+        let master = state.inserts[8]
+        state.lag = longest + state.rack_lag + (if master != null { master.latency } else { 0 })
+        if state.lag > plan.latency {
+            plan.latency = state.lag
+        }
+    }
+    loop i in 0..n {
+        let state = tracks[i].state
+        tracks[i].align.resize(a, plan.latency - (if state != null { state.lag } else { 0 }))
+    }
+    loop i in 0..piece.controls.len {
+        var c = piece.controls.ptr[i]
+        if c.track < 0 || c.track >= n {
+            return err(Error.InvalidControl)
+        }
+        let state = tracks[c.track].state
+        if state != null && c.layer_id.len > 0 {
+            c.layer = state.p.count
+            loop j in 0..state.p.count {
+                if s.eq(state.p.layers[j].name, c.layer_id) {
+                    c.layer = j
+                }
+            }
+        }
+        if state == null || !state.add(a, c, piece.tick_to_frame(c.tick, sr)) {
+            return err(Error.InvalidControl)
+        }
+    }
+    loop i in 0..piece.notes.len {
+        let note = piece.notes.ptr[i]
+        if !d.is_finite(note.velocity) || !d.is_finite(note.pan) || note.pitch < 0 || note.pitch > 127 {
+            return err(Error.InvalidScore)
+        }
+        if note.track < 0 || note.track >= n || note.dur_tick <= 0 || note.start_tick < 0 {
+            return err(Error.InvalidScore)
+        }
+        let tr = piece.tracks.ptr[note.track]
+        if !d.is_finite(note.accent) || !d.is_finite(note.bend_cents) || !d.is_finite(note.cutoff_override) || !d.is_finite(note.macro_end) {
+            return err(Error.InvalidScore)
+        }
+        if !tracks[note.track].enabled || note.velocity <= 0.0 {
+            continue
+        }
+        let start = piece.tick_to_frame(note.start_tick, sr)
+        var end = piece.tick_to_frame(note.start_tick + note.dur_tick, sr)
+        if end <= start {
+            end = start + 1
+        }
+        let vel = if tr.audio_gain || tr.instrument.len > 0 { note.velocity } else { note.velocity * tr.gain }
+        plan.events.push(Event { until: end, art: note.articulation, frame: start, id: i + 1, track: note.track, pitch: note.pitch, velocity: vel, pan: d.clamp(tr.pan + note.pan, -1.0, 1.0), gesture: perf.gesture(note, end - start, sr) })
+        plan.events.push(Event { lift: note.release_velocity, frame: end, on: false, id: i + 1, track: note.track, pitch: note.pitch, velocity: vel, pan: tr.pan + note.pan })
+    }
+    var capacity = 8
+    loop capacity < 2 * piece.notes.len {
+        capacity *= 2
+    }
+    let ids = mem.alloc_array[i64](a, capacity)
+    defer mem.free_array[i64](a, ids, capacity)
+    loop i in 0..capacity {
+        ids[i] = -1
+    }
+    loop i in 0..piece.notes.len {
+        let q = piece.notes.ptr[i]
+        if q.id <= 0 {
+            continue
+        }
+        var slot = q.id + q.track * 2654435761 & capacity - 1
+        loop ids[slot] >= 0 {
+            let other = piece.notes.ptr[ids[slot]]
+            if other.id == q.id && other.track == q.track {
+                return err(Error.InvalidControl)
+            }
+            slot = slot + 1 & capacity - 1
+        }
+        ids[slot] = i
+    }
+    loop j in 0..piece.touches.len {
+        let t = piece.touches.ptr[j]
+        var slot = t.id + t.track * 2654435761 & capacity - 1
+        loop ids[slot] >= 0 {
+            let q = piece.notes.ptr[ids[slot]]
+            if q.id == t.id && q.track == t.track {
+                break
+            }
+            slot = slot + 1 & capacity - 1
+        }
+        let found = ids[slot]
+        if found < 0 || !d.is_finite(t.cents) || !d.is_finite(t.timbre) || !d.is_finite(t.pressure) {
+            return err(Error.InvalidControl)
+        }
+        let q = piece.notes.ptr[found]
+        if t.tick < q.start_tick || t.tick > q.start_tick + q.dur_tick {
+            return err(Error.InvalidControl)
+        }
+        plan.events.push(Event { kind: 1, frame: piece.tick_to_frame(t.tick, sr), track: t.track, id: found + 1, a: t.cents, b: t.pressure, c: t.timbre })
+    }
+    loop j in 0..piece.pedals.len {
+        let p = piece.pedals.ptr[j]
+        if p.track < 0 || p.track >= n || p.kind < 0 || p.kind > 2 || !(p.depth >= 0.0 && p.depth <= 1.0) {
+            return err(Error.InvalidControl)
+        }
+        plan.events.push(Event { kind: 2, order: j, frame: piece.tick_to_frame(p.tick, sr), track: p.track, id: p.kind, a: p.depth })
+    }
+    sort(&plan.events)
+    complete = true
+    return ok(plan)
+}
+
+/// Call on the render thread, or forward a command there. A negative value
+/// returns the macro to its score lane or instrument default.
+up fn Plan.set_macro(self: *Plan, track: i64, macro: i64, value: f64) -> bool {
+    if track < 0 || track >= self.count || !d.is_finite(value) {
+        return false
+    }
+    let state = self.tracks[track].state
+    if state == null || macro < 0 || macro >= state.p.macros {
+        return false
+    }
+    if state.live_target[macro] < 0.0 {
+        state.live_value[macro] = state.macro[macro]
+    }
+    state.cached = false
+    state.returning[macro] = value < 0.0 && state.live_target[macro] >= 0.0
+    state.live_target[macro] = d.clamp(value, -1.0, 1.0)
+    return true
+}
+
+/// Add a live offset relative to the score. Use with an edit snapshot on the control thread.
+up fn Plan.offset(self: *Plan, track: i64, layer: i64, target: i64, x: f64) -> bool {
+    if track < 0 || track >= self.count || !d.is_finite(x) {
+        return false
+    }
+    let state = self.tracks[track].state
+    if state == null || layer < 0 || layer >= state.p.count || !inst.compatible(&state.p.layers[layer], target) || m.abs_f64(x) > par.describe(target).limit {
+        return false
+    }
+    state.edits[layer].value[target] = x
+    state.cached = false
+    return true
+}
+
+/// Edit the leading point on the render thread without resizing a lane.
+up fn Plan.initial(self: *Plan, track: i64, layer: i64, target: i64, x: f64) -> bool {
+    if track < 0 || track >= self.count || layer < -1 || !d.is_finite(x) {
+        return false
+    }
+    let state = self.tracks[track].state
+    if state == null || layer >= state.p.count {
+        return false
+    }
+    if layer == -1 {
+        if target < 0 || target >= state.p.macros || x < 0.0 || x > 1.0 {
+            return false
+        }
+    } else if !inst.compatible(&state.p.layers[layer], target) || m.abs_f64(x) > par.describe(target).limit {
+        return false
+    }
+    loop i in 0..state.lanes.len {
+        let lane = &state.lanes.ptr[i]
+        if lane.layer != layer || lane.target != target {
+            continue
+        }
+        let first = &lane.points.ptr[0]
+        if first.frame == 0 {
+            first.value = x
+        } else {
+            lane.initial = x
+        }
+        state.cached = false
+        return true
+    }
+    if layer == -1 {
+        state.defaults[target] = x
+        state.cached = false
+        return true
+    }
+    state.saved[layer].value[target] = x
+    return self.offset(track, layer, target, x)
+}
+
+fn State.update(self: *State, beat: f64, bpm: f64, frame: i64) {
+    if self.insert_bpm != bpm {
+        self.insert_bpm = bpm
+        loop i in 0..9 {
+            let chain = self.inserts[i]
+            if chain != null {chain.bpm = bpm}
+        }
+    }
+    let ct = self.controls
+    if ct == null {
+        return
+    }
+    if self.cached {
+        loop i in 0..self.p.count {
+            ct[i].bpm = bpm
+            ct[i].frame = frame
+            ct[i].beat = beat
+        }
+        return
+    }
+    self.cached = self.lanes.len == 0
+    loop i in 0..self.p.count {
+        ct[i].frame = frame
+        ct[i].beat = beat
+        ct[i].bpm = bpm
+        ct[i].offsets = self.edits[i]
+    }
+    var fx = [0.0; 13]
+    var changed = 0
+    self.macro = self.defaults
+    loop i in 0..self.lanes.len {
+        let lane = &self.lanes.ptr[i]
+        let pts = lane.points.ptr
+        loop lane.index + 1 < lane.points.len && pts[lane.index + 1].frame <= frame {
+            lane.index += 1
+        }
+        let a = pts[lane.index]
+        var value = a.value
+        let initial = lane.initial
+        if initial != null && frame < a.frame && a.frame > 0 {
+            value = d.lerp(initial, a.value, frame as f64 / a.frame as f64)
+        } else if !a.hold && lane.index + 1 < lane.points.len {
+            let b = pts[lane.index + 1]
+            let t = d.clamp((frame - a.frame) as f64 / (b.frame - a.frame) as f64, 0.0, 1.0)
+            value = d.lerp(a.value, b.value, if a.smooth { d.smoothstep(t) } else { t })
+        }
+        if lane.layer == -2 {
+            fx[lane.target] = value
+            changed = changed | 1 << lane.target
+        } else if lane.layer < 0 {
+            self.macro[lane.target] = value
+        } else {
+            ct[lane.layer].offsets.value[lane.target] += value
+        }
+    }
+    loop j in 0..self.p.macros {
+        if self.live_target[j] >= 0.0 {
+            self.cached = false
+            self.live_value[j] += (self.live_target[j] - self.live_value[j]) * self.slew
+            self.macro[j] = self.live_value[j]
+        } else if self.returning[j] {
+            self.cached = false
+            let diff = self.macro[j] - self.live_value[j]
+            self.live_value[j] += diff * self.slew
+            if m.abs_f64(diff) < 0.00001 {
+                self.returning[j] = false
+            }
+            self.macro[j] = self.live_value[j]
+        }
+    }
+    loop i in 0..self.p.fxcount {
+        let x = self.p.fxmaps[i]
+        fx[x.target] += self.macro[x.macro] * x.depth
+        changed = changed | 1 << x.target
+    }
+    if changed != 0 {
+        loop i in 0..13 {
+            if (changed & 1 << i) != 0 {
+                par.adjust(&self.rack, &self.p.rack, i, fx[i])
+            }
+        }
+    }
+    loop i in 0..self.p.count {
+        ct[i].macro = self.macro
+        let spec = ct[i].spec
+        loop j in 0..spec.routes {
+            let route = &spec.maps[j]
+            let value = self.macro[route.macro]
+            if route.ranged {
+                let y = route.range.eval(value) - route.base
+                if route.range.absolute {
+                    ct[i].offsets.value[route.target] = y
+                } else {
+                    ct[i].offsets.value[route.target] += y
+                }
+            } else {
+                ct[i].offsets.value[route.target] += route.depth * value
+            }
+        }
+    }
+    loop i in 0..self.p.bound {
+        let r = &self.p.bindings[i]
+        let chain = self.inserts[r.bus]
+        if chain != null {
+            let slot = &chain.recipe.slots[r.slot]
+            let x = r.range.eval(self.macro[r.macro]) + (if r.range.absolute { 0.0 } else { r.base })
+            if r.field == 0 {
+                slot.a = x
+            } else if r.field == 1 {
+                slot.b = x
+            } else if r.field == 2 {
+                slot.wet = x
+            } else {
+                slot.q = x
+            }
+        }
+    }
+}
+
+fn Plan.retired(self: *Plan) {
+    let id = self.synth.last_stolen
+    if id <= 0 || id >= 1000000000 {
+        return
+    }
+    loop j in 0..self.used {
+        if self.keys[j].id == id {
+            self.keys[j].stolen = true
+            break
+        }
+    }
+}
+
+fn Plan.sound(self: *Plan, ev: Event, bank: perf.Bank, mechanical: bool) {
+    if self.chasing || ev.stolen {
+        return
+    }
+    let tr = &self.tracks[ev.track]
+    let state = tr.state
+    if state == null {
+        if !ev.on {
+            return
+        }
+        var p = perf.resolve(bank, tr.idx, ev.gesture)
+        if ev.id >= 10000000 && p.priority == 0 {
+            p.priority = 1
+        }
+        p.bus = ev.track * 2
+        let _ = self.synth.note_on_id(p, ev.track * 8, ev.id, ev.pitch, ev.velocity, ev.pan)
+        self.retired()
+        return
+    }
+    let ctl = state.controls
+    if ctl == null {
+        return
+    }
+    loop i in 0..state.p.count {
+        let layer = &state.p.layers[i]
+        if (bank.monitor_track < 0 || bank.monitor_track == ev.track) && (bank.layer_mask & 1 << i) == 0 || ev.pitch < layer.key_lo || ev.pitch > layer.key_hi || ev.velocity < layer.vel_lo || ev.velocity > layer.vel_hi {
+            continue
+        }
+        if layer.release_only == ev.on || layer.mechanical != mechanical || (state.p.exclusive || layer.articulation > 0) && layer.articulation != ev.art {
+            continue
+        }
+        if !ev.on && (ev.held_seconds < layer.min_hold || ev.held_seconds > layer.max_hold || ev.lift < layer.min_lift || ev.lift > layer.max_lift || ev.depth < layer.min_pedal || ev.depth > layer.max_pedal) {
+            continue
+        }
+        if layer.transition == 1 && ev.overlap || layer.transition == 2 && !ev.overlap || ev.interval < layer.min_interval || ev.interval > layer.max_interval {
+            continue
+        }
+        let pitch = ev.pitch + layer.transpose
+        if pitch < 0 || pitch > 127 {
+            continue
+        }
+        var p = perf.apply(layer.voice, ev.gesture)
+        if state.attack[i] >= 0.0 {
+            p.amp_env.attack_s = state.attack[i]
+        }
+        if state.release[i] >= 0.0 {
+            p.amp_env.release_s = state.release[i]
+        }
+        if layer.fade_in > 0.0 {
+            p.gain *= m.sqrt(d.clamp((ev.velocity - layer.vel_lo) / layer.fade_in, 0.0, 1.0))
+        }
+        if layer.fade_out > 0.0 {
+            p.gain *= m.sqrt(d.clamp((layer.vel_hi - ev.velocity) / layer.fade_out, 0.0, 1.0))
+        }
+        if p.gain <= 0.0 {
+            continue
+        }
+        p.controls = &ctl[i]
+        p.graph_pool = state.pools[i]
+        if ev.id >= 10000000 && p.priority == 0 {
+            p.priority = 1
+        }
+        p.bus = ev.track * 2 + (if layer.direct { 1 } else { 0 })
+        if state.inserts[i] != null || layer.send >= 0.0 {
+            p.bus = self.count * 2 + ev.track * 8 + i
+        }
+        // Each portable kit has a private choke domain. Raw numeric hat
+        // tracks can still share a positive scope across score tracks.
+        if p.choke_group > 0 {
+            p.kit_scope = 1000001 + ev.track * 1000001 + p.kit_scope
+        }
+        if !ev.on {
+            p.play_mode = e.PlayMode.Poly
+            p.auto_release = d.clamp(p.amp_env.attack_s + 0.04, 0.04, 2.0)
+        }
+        if ev.on {
+            p.voice_group = ev.track * 8 + layer.group
+            p.group_limit = layer.budget
+            p.choke_tag = layer.choke
+            let voices = self.synth.voices
+            if layer.chokes != 0 && voices != null {
+                loop j in 0..self.synth.max_voices {
+                    let other = &voices[j]
+                    if other.active && other.track_id / 8 == ev.track && other.note_id != ev.id && other.patch.choke_tag >= 0 && (layer.chokes & 1 << other.patch.choke_tag) != 0 {
+                        if other.stolen_fade <= 0.0 {
+                            other.stolen_fade = 1.0
+                        }
+                        other.stolen_step = 1000.0 / (self.synth.sr as f64 * layer.choke_ms)
+                    }
+                }
+            }
+        }
+        p.source = layer.samples
+        p.rotation = &state.rr[i * 16]
+        let _ = self.synth.note_on_id(p, ev.track * 8 + i, if ev.on { ev.id } else { ev.id + (if mechanical { 2000000000 } else { 1000000000 }) }, pitch, if !ev.on && ev.lift > 0.0 { ev.lift } else { ev.velocity }, ev.pan)
+        self.retired()
+    }
+}
+
+fn Plan.remove(self: *Plan, i: i64) {
+    self.used -= 1
+    loop k in i..self.used {
+        self.keys[k] = self.keys[k + 1]
+    }
+}
+
+fn Plan.damp(self: *Plan, i: i64, bank: perf.Bank) {
+    var key = self.keys[i]
+    if self.chasing {
+        if !key.held {
+            self.deferred -= 1
+        }
+        self.remove(i)
+        return
+    }
+    key.on = false
+    let tr = &self.tracks[key.track]
+    let v = self.synth.voices
+    if v != null {
+        loop k in 0..self.synth.max_voices {
+            if v[k].active && v[k].note_id == key.id {
+                v[k].sustained = false
+                v[k].patch.amp_env.release_s *= 1.0 + tr.sustain * 4.0
+            }
+        }
+    }
+    self.synth.note_off_id(key.id)
+    self.sound(key, bank, false)
+    if !key.held {
+        self.deferred -= 1
+    }
+    self.remove(i)
+}
+
+/// 0 sustain, 1 una corda, 2 sostenuto. Sostenuto captures only depressed keys.
+up fn Plan.pedal_depth(self: *Plan, bank: perf.Bank, track: i64, kind: i64, x: f64) {
+    if track < 0 || track >= self.count || !(x >= 0.0 && x <= 1.0) {
+        return
+    }
+    let tr = &self.tracks[track]
+    if kind == 1 {
+        tr.soft = x
+        return
+    }
+    let down = x >= 0.5
+    if kind == 0 {
+        if !self.chasing && down && tr.sustain < 0.5 {
+            let voices = self.synth.voices
+            if voices != null {
+                loop i in 0..self.synth.max_voices {
+                    let v = &voices[i]
+                    if v.active && v.releasing && v.track_id / 8 == track && v.patch.auto_release <= 0.0 && v.amp_env.value > 0.0001 {
+                        v.patch.amp_env.release_s = m.max_f64(v.patch.amp_env.release_s, 3.0)
+                        v.amp_env.release(v.patch.amp_env)
+                        v.sustained = true
+                    }
+                }
+            }
+        }
+        if !self.chasing && !down {
+            let voices = self.synth.voices
+            if voices != null {
+                loop i in 0..self.synth.max_voices {
+                    let v = &voices[i]
+                    if v.active && v.releasing && v.sustained && v.track_id / 8 == track {
+                        v.sustained = false
+                        v.patch.amp_env.release_s = 0.08 + 0.5 * x
+                        v.amp_env.release(v.patch.amp_env)
+                    }
+                }
+            }
+        }
+        tr.sustain = x
+    }
+    if kind == 2 {
+        if tr.sostenuto == down {
+            return
+        }
+        tr.sostenuto = down
+    }
+    var i = 0
+    loop i < self.used {
+        let key = &self.keys[i]
+        if key.track == track {
+            if kind == 2 {
+                key.captured = down && key.held
+            }
+            if !key.held && tr.sustain < 0.5 && !key.captured {
+                self.damp(i, bank)
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+up fn Plan.sustain(self: *Plan, bank: perf.Bank, down: bool) {
+    loop i in 0..self.count {
+        self.pedal_depth(bank, i, 0, if down { 1.0 } else { 0.0 })
+    }
+}
+
+fn Plan.dispatch(self: *Plan, input: Event, bank: perf.Bank) {
+    var ev = input
+    if ev.kind == 2 {
+        self.pedal_depth(bank, ev.track, ev.id, ev.a)
+        return
+    }
+    if ev.kind == 1 {
+        if self.chasing {
+            loop i in 0..self.used {
+                let key = &self.keys[i]
+                if key.id == ev.id && key.track == ev.track {
+                    key.a = ev.a
+                    key.b = ev.b
+                    key.c = ev.c
+                    break
+                }
+            }
+        } else {
+            self.synth.express(ev.id, d.cents_to_ratio(ev.a), ev.b, ev.c)
+        }
+        return
+    }
+    let tr = &self.tracks[ev.track]
+    let state = tr.state
+    if state != null && state.p.switches[ev.pitch] >= 0 {
+        if ev.on {
+            tr.articulation = state.p.switches[ev.pitch]
+        }
+        return
+    }
+    loop i in 0..self.used {
+        let key = &self.keys[i]
+        if key.id != ev.id || key.track != ev.track {
+            continue
+        }
+        if ev.on {
+            if !key.held {
+                self.deferred -= 1
+            }
+            self.synth.note_off_id(key.id)
+            self.remove(i)
+            break
+        }
+        if !key.held {
+            return
+        }
+        key.held_seconds = (self.frame + (if key.id > 10000000 { self.monitor_frames } else { 0 }) - key.frame) as f64 / self.synth.sr as f64
+        key.depth = tr.sustain
+        key.lift = ev.lift
+        key.on = false
+        self.sound(key.*, bank, true)
+        if tr.sustain >= 0.5 || key.captured {
+            key.held = false
+            self.deferred += 1
+            if self.chasing {
+                return
+            }
+            self.synth.sustain_down = true
+            self.synth.note_off_id(key.id)
+            self.synth.sustain_down = false
+        } else {
+            self.damp(i, bank)
+        }
+        return
+    }
+    if !ev.on {
+        return
+    }
+    if self.used >= 256 {
+        self.overflows += 1
+        var victim = 0
+        loop i in 0..self.used {
+            if !self.keys[i].held {
+                victim = i
+                break
+            }
+        }
+        self.damp(victim, bank)
+    }
+    if ev.art <= 0 {
+        ev.art = tr.articulation
+    }
+    ev.velocity *= 1.0 - tr.soft * 0.37
+    loop i in 0..self.used {
+        if self.keys[i].track == ev.track && self.keys[i].held {
+            ev.overlap = true
+            ev.interval = ev.pitch - self.keys[i].pitch
+        }
+    }
+    ev.held = true
+    self.keys[self.used] = ev
+    self.used += 1
+    self.sound(ev, bank, false)
+}
+
+up fn Plan.live_key(self: *Plan, bank: perf.Bank, track: i64, handle: i64, key: i64, velocity: f64, down: bool, lift: f64) {
+    if track < 0 || track >= self.count || !self.tracks[track].enabled || key < 0 || key > 127 || handle < 1 || handle > 1000000 || !d.is_finite(velocity) || !d.is_finite(lift) {
+        return
+    }
+    if track < 63 {
+        self.listen_mask |= 1 << track
+    }
+    self.dispatch(Event { frame: self.frame + self.monitor_frames, track: track, id: 10000000 + handle + track * 1000000, lift: d.clamp(lift, 0.0, 1.0), pitch: key, velocity: d.clamp(velocity, 0.0, 1.0), on: down && velocity > 0.0 }, bank)
+}
+
+/// Render-thread MIDI input. Pass the same positive handle and attack velocity at key-up.
+up fn Plan.key(self: *Plan, bank: perf.Bank, track: i64, handle: i64, key: i64, velocity: f64, down: bool) {
+    if track < 0 || track >= self.count || !self.tracks[track].enabled || key < 0 || key > 127 || handle < 1 || handle > 1000000 || !d.is_finite(velocity) {
+        return
+    }
+    self.live_key(bank, track, handle, key, velocity, down, 0.0)
+}
+
+up fn Plan.envelope(self: *Plan, track: i64, layer: i64, attack: f64, release: f64) {
+    if track < 0 || track >= self.count || layer < 0 || layer >= 8 {
+        return
+    }
+    let state = self.tracks[track].state
+    if state == null || layer >= state.p.count {
+        return
+    }
+    if attack >= 0.0 && attack <= 20.0 {
+        state.attack[layer] = attack
+    }
+    if release >= 0.0 && release <= 30.0 {
+        state.release[layer] = release
+    }
+    let v = self.synth.voices
+    if v != null {
+        loop i in 0..self.synth.max_voices {
+            if v[i].active && v[i].track_id == track * 8 + layer {
+                if attack >= 0.0 && attack <= 20.0 {
+                    v[i].patch.amp_env.attack_s = attack
+                }
+                if release >= 0.0 && release <= 30.0 {
+                    v[i].patch.amp_env.release_s = release
+                }
+            }
+        }
+    }
+}
+
+up fn Plan.articulation(self: *Plan, track: i64, value: i64) {
+    if track >= 0 && track < self.count && value >= 0 && value <= 127 {
+        self.tracks[track].articulation = value
+    }
+}
+
+up fn Plan.track_expression(self: *Plan, track: i64, handle: i64, cents: f64, pressure: f64, timbre: f64) {
+    if track < 0 || track >= self.count || handle < 1 || handle > 1000000 || !d.is_finite(cents) || !d.is_finite(pressure) || !d.is_finite(timbre) {
+        return
+    }
+    let id = 10000000 + handle + track * 1000000
+    loop i in 0..self.used {
+        let q = &self.keys[i]
+        if q.id == id && q.track == track {
+            q.a = cents
+            q.b = pressure
+            q.c = timbre
+            break
+        }
+    }
+    self.synth.express(id, d.cents_to_ratio(d.clamp(cents, -4800.0, 4800.0)), d.clamp(pressure, 0.0, 1.0), d.clamp(timbre, -1.0, 1.0))
+}
+
+/// After locating an edited score, reconstruct live inputs without firing
+/// key-up layers or applying the soft pedal twice. The host crossfades.
+up fn Plan.restore_live(self: *Plan, old: *Plan, bank: perf.Bank) {
+    loop i in 0..self.count {
+        if i >= old.count {
+            break
+        }
+        let dst = &self.tracks[i]
+        let src = &old.tracks[i]
+        dst.sustain = src.sustain
+        dst.soft = src.soft
+        dst.sostenuto = src.sostenuto
+        dst.articulation = src.articulation
+    }
+    loop i in 0..old.used {
+        var q = old.keys[i]
+        if q.id <= 10000000 || q.track >= self.count || !self.tracks[q.track].enabled || q.stolen {
+            continue
+        }
+        if self.used >= 256 {
+            self.overflows += 1
+            break
+        }
+        if q.track < 63 {
+            self.listen_mask |= 1 << q.track
+        }
+        q.frame = self.frame + self.monitor_frames - (old.frame + old.monitor_frames - q.frame)
+        let held = q.held
+        q.on = true
+        self.sound(q, bank, false)
+        q.on = held
+        self.keys[self.used] = q
+        self.used += 1
+        self.track_expression(q.track, q.id - 10000000 - q.track * 1000000, q.a, q.b, q.c)
+        if !held {
+            self.deferred += 1
+            self.synth.sustain_down = true
+            self.synth.note_off_id(q.id)
+            self.synth.sustain_down = false
+        }
+    }
+}
+
+up fn Plan.expression(self: *Plan, handle: i64, cents: f64, pressure: f64, timbre: f64) {
+    if !d.is_finite(cents) || !d.is_finite(pressure) || !d.is_finite(timbre) {
+        return
+    }
+    if handle < 1 || handle > 1000000 {
+        return
+    }
+    loop i in 0..self.count {
+        self.track_expression(i, handle, cents, pressure, timbre)
+    }
+}
+
+up fn Plan.release_live(self: *Plan, bank: perf.Bank) {
+    var i = 0
+    loop i < self.used {
+        let key = &self.keys[i]
+        if key.id <= 10000000 {
+            i += 1
+            continue
+        }
+        let tr = &self.tracks[key.track]
+        tr.sustain = 0.0
+        tr.soft = 0.0
+        tr.sostenuto = false
+        self.damp(i, bank)
+    }
+}
+
+up fn Plan.panic_keys(self: *Plan) {
+    self.used = 0
+    loop i in 0..self.count {
+        self.tracks[i].sustain = 0.0
+        self.tracks[i].soft = 0.0
+        self.tracks[i].sostenuto = false
+        self.tracks[i].articulation = 0
+    }
+    self.deferred = 0
+    self.synth.all_notes_off()
+}
+
+up fn Plan.rewind(self: *Plan, hard: bool) {
+    self.panic_keys()
+    self.next = 0
+    self.frame = 0
+    self.monitor_frames = 0
+    self.tempo = 0
+    if hard {
+        self.synth.reset()
+        self.listen_mask &= ~self.frozen_mask
+        self.primed = false
+    }
+    loop i in 0..self.count {
+        let tr = &self.tracks[i]
+        if hard {
+            tr.tail = 0
+            tr.align.clear()
+        }
+        let state = tr.state
+        if state != null {
+            if hard {
+                state.rack.clear()
+                state.soundboard = material.Shell {  }
+                state.cached = false
+                state.edits = state.saved
+                state.direct = st.Delay {  }
+                loop j in 0..10 {
+                    state.layers[j].clear()
+                }
+                state.rr = [0; 128]
+                loop k in 0..9 {
+                    let fx = state.inserts[k]
+                    if fx != null {
+                        fx.clear()
+                    }
+                }
+                state.macro = state.defaults
+                state.live_value = state.defaults
+                state.live_target = [-1.0; 8]
+                state.returning = [false; 8]
+            }
+            loop j in 0..state.lanes.len {
+                state.lanes.ptr[j].index = 0
+            }
+        }
+    }
+}
+
+fn Plan.score_event(self: *Plan, ev: Event, bank: perf.Bank) {
+    if self.frozen_mask != 0 && ev.track < 16 && (self.frozen_mask & 1 << ev.track) != 0 && ev.kind != 2 {
+        let state = self.tracks[ev.track].state
+        if ev.kind != 0 || state == null || state.p.switches[ev.pitch] < 0 {
+            if ev.kind == 0 && ev.on { self.skipped += 1 }
+            return
+        }
+    }
+    self.dispatch(ev, bank)
+}
+
+// Chase events without rendering elapsed samples. 0 releases tails, 1 cuts,
+// 2 restarts crossing notes. Exact continuation is Player.seek on a parked player.
+up fn Plan.locate(self: *Plan, bank: perf.Bank, target: i64, policy: i64) {
+    self.rewind(policy == 1)
+    self.frame = target
+    loop self.tempo + 1 < self.tempos.len && self.tempos.ptr[self.tempo + 1].frame <= target {
+        self.tempo += 1
+    }
+    let tempo = self.tempos.ptr[self.tempo]
+    loop i in 0..self.count {
+        let state = self.tracks[i].state
+        if state != null {
+            state.update(tempo.beat + (target - tempo.frame) as f64 * tempo.bpm / (60.0 * self.synth.sr as f64), tempo.bpm, target)
+        }
+    }
+    // Chase the key ledger without touching retiring voices. Notes released
+    // into a pedal stay in the ledger, even if their key-up predates the jump.
+    self.chasing = true
+    loop self.next < self.events.len {
+        let ev = self.events.ptr[self.next]
+        if ev.frame >= target {
+            break
+        }
+        self.frame = ev.frame
+        let state = self.tracks[ev.track].state
+        if policy == 2 || ev.kind == 2 || ev.kind == 0 && state != null && state.p.switches[ev.pitch] >= 0 {
+            self.score_event(ev, bank)
+        }
+        self.next += 1
+    }
+    self.frame = target
+    self.chasing = false
+    loop i in 0..self.used {
+        var key = self.keys[i]
+        if key.stolen {
+            continue
+        }
+        key.on = true
+        self.sound(key, bank, false)
+        self.synth.express(key.id, d.cents_to_ratio(key.a), key.b, key.c)
+        if !key.held {
+            self.synth.sustain_down = true
+            self.synth.note_off_id(key.id)
+            self.synth.sustain_down = false
+        }
+    }
+}
+
+fn Plan.step(self: *Plan, bank: perf.Bank, outputs: ?*d.Stereo, playing: bool) -> d.Stereo {
+    let clock = self.frame + self.monitor_frames
+    let sampled = self.profile && clock % 64 == 0
+    var mark = if sampled { time.now_ns() } else { 0 }
+    loop self.tempo + 1 < self.tempos.len && self.tempos.ptr[self.tempo + 1].frame <= self.frame {
+        self.tempo += 1
+    }
+    let t = self.tempos.ptr[self.tempo]
+    let sr = self.synth.sr as f64
+    let beat = t.beat + (self.frame - t.frame) as f64 * t.bpm / (60.0 * sr)
+    loop i in 0..self.count {
+        if i < 63 && (self.listen_mask & 1 << i) == 0 {
+            continue
+        }
+        self.bus[2 * i] = d.Stereo {  }
+        self.bus[2 * i + 1] = d.Stereo {  }
+        let state = self.tracks[i].state
+        if state != null && self.tracks[i].enabled {
+            loop k in 0..state.p.count {
+                if state.inserts[k] != null || state.p.layers[k].send >= 0.0 {
+                    self.bus[self.count * 2 + i * 8 + k] = d.Stereo {  }
+                }
+            }
+            state.update(beat, t.bpm, self.frame)
+            let ct = state.controls
+            if self.monitor_frames > 0 && !playing && ct != null {
+                loop j in 0..state.p.count {
+                    ct[j].frame = clock
+                    ct[j].beat = beat + self.monitor_frames as f64 * t.bpm / (60.0 * sr)
+                }
+            }
+        }
+    }
+    if playing {
+        loop self.next < self.events.len && self.events.ptr[self.next].frame <= self.frame {
+            let ev = self.events.ptr[self.next]
+            if ev.kind == 0 && ev.on && ev.track < 63 && (self.demand & 1 << ev.track) == 0 {
+                self.skipped += 1
+            } else {
+                self.score_event(ev, bank)
+            }
+            self.next += 1
+        }
+    }
+    self.frame += 1
+    if sampled {
+        let now = time.now_ns()
+        self.control_ns += now - mark
+        mark = now
+    }
+    self.tap = d.Stereo {  }
+    self.synth.render_buses(self.bus, self.count * 10)
+    if sampled {
+        let now = time.now_ns()
+        self.voices_ns += now - mark
+        mark = now
+    }
+    var sum = d.Stereo {  }
+    loop i in 0..self.count {
+        let tr = &self.tracks[i]
+        if !tr.enabled || i < 63 && (self.listen_mask & 1 << i) == 0 {
+            if outputs != null {
+                outputs[i] = d.Stereo {  }
+            }
+            continue
+        }
+        let state = tr.state
+        var x = self.bus[i * 2]
+        if i == self.tap_track {
+            self.tap.l = x.l + self.bus[i * 2 + 1].l
+            self.tap.r = x.r + self.bus[i * 2 + 1].r
+        }
+        var lag = 0
+        if state != null {
+            x = state.layers[8].tick(x)
+            self.bus[i * 2 + 1] = state.layers[9].tick(self.bus[i * 2 + 1])
+            loop k in 0..state.p.count {
+                let effect = state.inserts[k]
+                let layer = &state.p.layers[k]
+                if effect != null || layer.send >= 0.0 {
+                    let raw = self.bus[self.count * 2 + i * 8 + k]
+                    if i == self.tap_track {
+                        self.tap.l += raw.l
+                        self.tap.r += raw.r
+                    }
+                    let y = state.layers[k].tick(if effect != null { effect.tick(raw, -1.0) } else { raw })
+                    if layer.send >= 0.0 {
+                        x.l += y.l * layer.send
+                        x.r += y.r * layer.send
+                        self.bus[i * 2 + 1].l += y.l * layer.bypass_send
+                        self.bus[i * 2 + 1].r += y.r * layer.bypass_send
+                    } else if state.p.layers[k].direct {
+                        self.bus[i * 2 + 1].l += y.l
+                        self.bus[i * 2 + 1].r += y.r
+                    } else {
+                        x.l += y.l
+                        x.r += y.r
+                    }
+                }
+            }
+            lag = state.lag
+            if state.p.processed && (!bank.dry || bank.monitor_track >= 0 && bank.monitor_track != i) {
+                if x.l != 0.0 || x.r != 0.0 {
+                    tr.tail = self.synth.sr * 2
+                }
+                if tr.tail > 0 {
+                    x = state.rack.process(x, sr)
+                    tr.tail -= 1
+                    if tr.tail == 0 {
+                        state.rack.clear()
+                    }
+                }
+            }
+            let direct = state.direct.tick(self.bus[i * 2 + 1], state.rack_lag)
+            x.l += direct.l
+            x.r += direct.r
+            if state.piano > 0.0 {
+                let model = material.Resonance { ratio: 1.0, decay: 1.8, spread: 0.004 }
+                let y = state.soundboard.tick(&model, 110.0, sr, 0.01 * (x.l + x.r) * tr.sustain, 0.0)
+                x.l += state.piano * y
+                x.r += state.piano * y
+            }
+            let master = state.inserts[8]
+            if master != null {
+                x = master.tick(x, -1.0)
+            }
+        }
+        if lag < self.latency {
+            x = tr.align.tick(x)
+        }
+        if i < 16 {
+            x.l *= self.trim[i]
+            x.r *= self.trim[i]
+        }
+        if !d.is_finite(x.l) || !d.is_finite(x.r) {
+            self.faults += 1
+            x = d.Stereo {  }
+            if state != null {
+                state.rack.clear()
+            }
+        }
+        x.l *= tr.gain
+        x.r *= tr.gain
+        if outputs != null {
+            outputs[i] = x
+        }
+        sum.l += x.l
+        sum.r += x.r
+    }
+    if sampled {
+        self.layers_ns += time.now_ns() - mark
+        self.profiled += 1
+    }
+    if self.synth.fx_enabled {
+        return self.synth.rack.process(sum, -1.0)
+    }
+    return sum
+}
+
+up fn Plan.tick(self: *Plan, bank: perf.Bank, outputs: ?*d.Stereo, playing: bool) -> d.Stereo {
+    self.synth.sample_bank = bank.samples
+    if !self.primed {
+        loop i in 0..self.latency {
+            let _ = self.step(bank, null, playing)
+        }
+        self.primed = true
+    }
+    return self.step(bank, outputs, playing)
+}

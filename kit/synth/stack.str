@@ -1,0 +1,137 @@
+//! Dual scanning wavetable oscillator. Each side can bind a different frame bank.
+//! Unison ratios, stereo position and start phase are prepared at note-on.
+use std.math as m
+use core as d
+use motion as mo
+
+up type Osc = {
+    voices: i64 = 1,
+    cents: f64 = 8.0,
+    phase: f64 = 0.0,
+    spread: f64 = 0.55,
+    ratio: f64 = 1.0,
+    scan: f64 = 0.35,
+    warp: f64 = 0.0,
+    table: ?*mo.Frames = null,
+}
+
+up type State = {
+    phase: [7]f64 = [0.0; 7],
+    ratio: [7]f64 = [1.0; 7],
+    pan: [7]f64 = [0.0; 7],
+    previous_pm: f64 = 0.0,
+    enhanced: bool = false,
+    last: [7]f64 = [0.0; 7],
+    correction: [7]f64 = [0.0; 7],
+    n: i64 = 1,
+    gain: f64 = 1.0,
+}
+
+up fn State.start(self: *State, p: *Osc) {
+    self.enhanced = false
+    self.n = if p.voices < 1 { 1 } else if p.voices > 7 { 7 } else { p.voices }
+    self.gain = 1.0 / m.sqrt(self.n as f64)
+    loop i in 0..self.n {
+        let pos = if self.n > 1 { 2.0 * i as f64 / (self.n - 1) as f64 - 1.0 } else { 0.0 }
+        let x = p.phase + 0.381966011 * i as f64
+        self.phase[i] = x - m.floor(x)
+        self.ratio[i] = d.clamp(p.ratio, 0.125, 16.0) * d.cents_to_ratio(d.clamp(p.cents, -100.0, 100.0) * pos)
+        self.pan[i] = pos
+    }
+}
+
+up fn State.render(self: *State, p: *Osc, hz: f64, sr: f64, scan: f64, warp: f64, width: f64, phase_mod: f64, master_phase: f64, sync: bool, a: *d.WaveFrame, b: *d.WaveFrame) -> d.Stereo {
+    var sum = d.Stereo {  }
+    let index = d.clamp(p.scan + scan, 0.0, 1.0)
+    let amount = d.clamp(p.warp + warp, -1.0, 1.0)
+    let spread = d.clamp(p.spread + width, 0.0, 1.0)
+    let frames = p.table
+    let speed = if self.enhanced { m.abs_f64(phase_mod - self.previous_pm) * sr } else { 0.0 }
+    self.previous_pm = phase_mod
+    loop i in 0..self.n {
+        let f = d.clamp(hz * self.ratio[i], 1.0, sr * 0.45)
+        if sync {
+            self.phase[i] = p.phase + master_phase * self.ratio[i]
+        }
+        let t = self.phase[i]
+        let next = t + f / sr
+        self.phase[i] = next - m.floor(next)
+        let u = t + phase_mod + 0.148 * amount * m.sin(d.TAU * t)
+        let estimate = f * (1.0 + 0.93 * m.abs_f64(amount)) + speed
+        let y = if frames != null { frames.read(index, u, estimate, sr) } else { d.lerp(a.sample(u, estimate, sr), b.sample(u, estimate, sr), index) }
+        var x = self.gain * y
+        if self.enhanced {
+            if sync {
+                self.correction[i] = self.last[i] - x
+            }
+            x += self.correction[i]
+            self.correction[i] *= 0.55
+            self.last[i] = x
+        }
+        sum.l += x * (1.0 - self.pan[i] * spread)
+        sum.r += x * (1.0 + self.pan[i] * spread)
+    }
+    return sum
+}
+
+// Programmable four-operator FM. Higher numbered operators feed lower ones
+// in the same frame. Each operator can feed itself through one sample of delay.
+// Edges are 2→1, 3→1, 4→1, 3→2, 4→2, 4→3. Depths are in radians.
+up type Algorithm = {
+    edge: [6]f64 = [1.0, 0.0, 0.0, 1.0, 0.0, 1.0],
+    feedback: [4]f64 = [0.0; 4],
+    output: [4]f64 = [1.0, 0.0, 0.0, 0.0],
+}
+
+up fn Algorithm.run(self: *Algorithm, phases: *f64, levels: *f64, history: *f64) -> f64 {
+    var y = 0.0
+    loop j in 0..4 {
+        let i = 3 - j
+        var phi = d.TAU * phases[i] + history[i] * self.feedback[i]
+        let first = if i == 0 { 0 } else if i == 1 { 3 } else { 5 }
+        loop k in i + 1..4 {
+            phi += history[k] * self.edge[first + k - i - 1]
+        }
+        history[i] = levels[i] * m.sin(phi)
+        y += history[i] * self.output[i]
+    }
+    return y
+}
+
+/// Two polyphase allpass branches per channel. No block lookahead. The
+/// fractional group delay stays within the oscillator, before amplitude.
+up type Decimator = {
+    memory: [12]f64 = [0.0; 12],
+}
+
+up fn Decimator.pair(q: *Decimator, early: f64, late: f64) -> f64 {
+    let coefficients = [0.036681502163648, 0.274631759379454, 0.561098969787919, 0.769741833862266, 0.892260818003879, 0.962094548378084, 0.136547624631958, 0.423138617436567, 0.677540049974162, 0.839889624849638, 0.931541959963183, 0.987816370732897]
+    var x = late
+    var y = early
+    loop i in 0..6 {
+        let a = coefficients[i] * x + q.memory[i]
+        let b = coefficients[i + 6] * y + q.memory[i + 6]
+        q.memory[i] = x - coefficients[i] * a
+        q.memory[i + 6] = y - coefficients[i + 6] * b
+        x = a
+        y = b
+    }
+    return 0.5 * (x + y)
+}
+
+up type Down = {
+    high: Decimator = Decimator {  },
+    base: Decimator = Decimator {  },
+}
+
+up fn Down.process(q: *Down, src: *f64, quality: i64) -> f64 {
+    if quality == 4 {
+        let early = q.high.pair(src[0], src[1])
+        let late = q.high.pair(src[2], src[3])
+        return q.base.pair(early, late)
+    }
+    if quality == 2 {
+        return q.base.pair(src[0], src[1])
+    }
+    return src[0]
+}

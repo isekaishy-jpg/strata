@@ -1,0 +1,326 @@
+//! A disk-backed random-access cache for pitched voices. One pinned attack,
+//! five associative pages with FIR guards. The audio thread never waits for I/O.
+use std.mem
+use std.atomic as a
+use std.sync
+use core
+use resource as res
+use decoder
+use job
+use bandlimit as sinc
+
+extern "kernel32.dll" fn CreateEventA(attrs: ?*u8, manual: i32, initial: i32, name: ?*u8) -> ?*u8
+extern "kernel32.dll" fn SetEvent(h: ?*u8) -> i32
+extern "kernel32.dll" fn CloseHandle(h: ?*u8) -> i32
+
+let page: i64 = 32768
+
+let guard: i64 = 256
+
+let span: i64 = 33280
+
+up type Stream = {
+    alloc: mem.Allocator,
+    file: *res.FileDec,
+    data: *f32,
+    frames: i64,
+    ch: i64,
+    sr: i64,
+    worker: sync.Thread = sync.Thread { handle: null },
+    wake: ?*u8 = null,
+    stop: i64 = 0,
+    tag: [6]i64 = [-1; 6],
+    lock: [6]i64 = [0; 6],
+    age: [6]i64 = [0; 6],
+    want: [16]i64 = [-1; 16],
+    // Replacement mailboxes hold speculative work only. A seek supersedes
+    // the earlier hint without cancelling another cursor's urgent read.
+    ahead: [64]i64 = [-1; 64],
+    next_reader: i64 = 0,
+    served: i64 = 0,
+    stamp: i64 = 1,
+    dropped: i64 = 0,
+    loads: i64 = 0,
+    refs: i64 = 1,
+    shared: bool = false,
+    offline: bool = false,
+    misses: i64 = 0,
+    errors: i64 = 0,
+}
+
+fn Stream.lookup(self: *Stream, k: i64) -> i64 {
+    loop i in 0..6 {
+        if a.load(&self.tag[i], a.Order.Acquire) == k {
+            return i
+        }
+    }
+    return -1
+}
+
+fn Stream.fill(self: *Stream, k: i64, i: i64) -> bool {
+    let first = if k == 0 { 0 } else { k * page - guard }
+    let end = if (k + 1) * page + guard < self.frames { (k + 1) * page + guard } else { self.frames }
+    if first >= end {
+        return false
+    }
+    let offset = i * span * self.ch
+    self.file.dec.seek(first) catch {
+        return false
+    }
+    var cursor = first
+    loop cursor < end {
+        let count = self.file.dec.read(&self.data[offset + (cursor - first) * self.ch] as *u8, end - cursor) catch {
+            return false
+        }
+        if count <= 0 {
+            return false
+        }
+        cursor += count
+    }
+    loop j in 0..(end - first) * self.ch {
+        let x = self.data[offset + j]
+        if !(x >= -65536.0 && x <= 65536.0) {
+            return false
+        }
+    }
+    return true
+}
+
+up fn Stream.serve(p: *Stream) -> bool {
+    var work = false
+    loop q in 0..80 {
+        let slot = if q < 16 { &p.want[q] } else { &p.ahead[q - 16 + p.served & 63] }
+        let k = a.load(slot, a.Order.Acquire)
+        if k < 0 {
+            continue
+        }
+        if p.lookup(k) < 0 {
+            var victim = -1
+            var oldest = 9223372036854775807
+            loop i in 1..6 {
+                let age = a.load(&p.age[i], a.Order.Acquire)
+                if age < oldest && a.load(&p.lock[i], a.Order.Acquire) == 0 {
+                    victim = i
+                    oldest = age
+                }
+            }
+            work = true
+            if victim < 0 || a.compare_exchange(&p.lock[victim], 0, -1, a.Order.AcqRel) != 0 {
+                continue
+            }
+            a.store(&p.tag[victim], -1, a.Order.Release)
+            if p.fill(k, victim) {
+                a.store(&p.age[victim], a.fetch_add(&p.stamp, 1, a.Order.Relaxed), a.Order.Release)
+                a.store(&p.tag[victim], k, a.Order.Release)
+                let _ = a.fetch_add(&p.loads, 1, a.Order.Relaxed)
+            } else {
+                let _ = a.fetch_add(&p.errors, 1, a.Order.Relaxed)
+            }
+            a.store(&p.lock[victim], 0, a.Order.Release)
+        }
+        let _ = a.compare_exchange(slot, k, -1, a.Order.AcqRel)
+        if q >= 16 && work {
+            p.served = q - 15 + p.served & 63
+        }
+        if work {
+            break
+        }
+    }
+    return work
+}
+
+fn service(arg: *u8) -> u32 {
+    let p = arg as *Stream
+    loop a.load(&p.stop, a.Order.Acquire) == 0 {
+        let work = p.serve()
+        if !work {
+            let _ = job.wait_handle(p.wake, -1)
+        }
+    }
+    return 0
+}
+
+up fn Stream.retain(self: *Stream) {
+    let _ = a.fetch_add(&self.refs, 1, a.Order.AcqRel)
+}
+
+up fn Stream.free(self: *Stream) {
+    if a.fetch_add(&self.refs, -1, a.Order.AcqRel) > 1 {
+        return
+    }
+    let alloc = self.alloc
+    if self.worker.handle != null {
+        a.store(&self.stop, 1, a.Order.Release)
+        let _ = SetEvent(self.wake)
+        self.worker.join()
+    }
+    if self.wake != null && !self.shared {
+        let _ = CloseHandle(self.wake)
+    }
+    res.filedec_free(self.file)
+    mem.free_array[f32](alloc, self.data, 6 * span * self.ch)
+    mem.free_array[Stream](alloc, self, 1)
+}
+
+up fn open_mode(alloc: mem.Allocator, path: str, offline: bool) -> ?*Stream {
+    let fd = res.file_decoder(alloc, path, decoder.Config.init(core.Format.F32, 0, 0)) catch {
+        return null
+    }
+    let n = fd.dec.length() catch {
+        res.filedec_free(fd)
+        return null
+    }
+    let ch = fd.dec.channels()
+    if n < 1 || n > 2147483647 || ch < 1 || ch > 2 || fd.dec.sample_rate() < 1000 {
+        res.filedec_free(fd)
+        return null
+    }
+    let p = mem.alloc_array[Stream](alloc, 1)
+    p[0] = Stream { offline: offline, alloc: alloc, file: fd, data: mem.alloc_array[f32](alloc, 6 * span * ch), frames: n, ch: ch, sr: fd.dec.sample_rate() }
+    loop i in 0..2 {
+        if i * page >= n {
+            break
+        }
+        if !p.fill(i, i) {
+            p.free()
+            return null
+        }
+        p.tag[i] = i
+        p.age[i] = 1
+    }
+    if !offline && n > 2 * page {
+        p.wake = CreateEventA(null, 0, 0, null)
+        if p.wake == null {
+            p.free()
+            return null
+        }
+        p.worker = sync.spawn(service, p as *u8)
+        if p.worker.handle == null {
+            p.free()
+            return null
+        }
+    }
+    return p
+}
+
+up fn open(a: mem.Allocator, path: str) -> ?*Stream {
+    return open_mode(a, path, false)
+}
+
+fn Stream.enqueue(self: *Stream, frame: i64, urgent: bool) {
+    if self.offline || frame < 0 || frame >= self.frames {
+        return
+    }
+    let k = frame / page
+    if self.lookup(k) >= 0 {
+        return
+    }
+    let start = if urgent { 0 } else { 8 }
+    loop i in start..start + 8 {
+        let old = a.compare_exchange(&self.want[i], -1, k, a.Order.AcqRel)
+        if old == k {
+            return
+        }
+        if old == -1 {
+            let _ = SetEvent(self.wake)
+            return
+        }
+    }
+    if !urgent {
+        let i = 8 + frame / page % 8
+        a.store(&self.want[i], k, a.Order.Release)
+        let _ = SetEvent(self.wake)
+    }
+    let _ = a.fetch_add(&self.dropped, 1, a.Order.Relaxed)
+}
+
+up fn Stream.request(self: *Stream, frame: i64) {
+    self.enqueue(frame, true)
+}
+
+up fn Stream.hint(self: *Stream, frame: i64, direction: f64, lo: i64, hi: i64, wrap: bool) {
+    let upcoming = frame + (if direction < 0.0 { -8192 } else { 8192 })
+    if upcoming < lo || upcoming >= hi {
+        if wrap {
+            self.enqueue(if direction < 0.0 { hi - 1 } else { lo }, false)
+        }
+    } else if upcoming / page != frame / page {
+        self.enqueue(upcoming, false)
+    }
+}
+
+up fn Stream.reader(self: *Stream) -> i64 {
+    return a.fetch_add(&self.next_reader, 1, a.Order.Relaxed) & 63
+}
+
+up fn Stream.follow(self: *Stream, reader: i64, frame: i64, direction: f64, lo: i64, hi: i64, wrap: bool) {
+    if reader < 0 || self.offline {
+        return
+    }
+    let distance = if direction < -2.0 || direction > 2.0 { 16384 } else { 8192 }
+    var upcoming = frame + (if direction < 0.0 { -distance } else { distance })
+    if upcoming < lo || upcoming >= hi {
+        upcoming = if wrap { if direction < 0.0 { hi - 1 } else { lo } } else { frame }
+    }
+    let slot = &self.ahead[reader & 63]
+    let k = if upcoming / page == frame / page || self.lookup(upcoming / page) >= 0 { -1 } else { upcoming / page }
+    if a.load(slot, a.Order.Relaxed) == k {
+        return
+    }
+    a.store(slot, k, a.Order.Release)
+    if k >= 0 {
+        let _ = SetEvent(self.wake)
+    }
+}
+
+up fn Stream.ready(self: *Stream, frame: i64) -> bool {
+    return self.lookup(frame / page) >= 0
+}
+
+up fn Stream.read(self: *Stream, pos: f64, rate: f64, quality: i64, lo: i64, hi: i64) -> sinc.Pair {
+    if !(pos >= lo as f64 && pos < hi as f64 && lo >= 0 && hi <= self.frames) {
+        return sinc.Pair {  }
+    }
+    let k = pos as i64 / page
+    var i = self.lookup(k)
+    // Private offline streams have no worker, queues or competing readers.
+    if self.offline && i < 0 {
+        var slot = 1
+        loop j in 2..6 {
+            if self.age[j] < self.age[slot] {
+                slot = j
+            }
+        }
+        self.tag[slot] = -1
+        if self.fill(k, slot) {
+            i = slot
+            self.tag[i] = k
+            self.loads += 1
+        } else {
+            self.errors += 1
+        }
+    }
+    if i >= 0 {
+        // A second reader changing the pin count is not an I/O miss.
+        // Retry boundedly, never wait for the writer or an evicted page.
+        loop attempt in 0..8 {
+            let pins = a.load(&self.lock[i], a.Order.Acquire)
+            if pins < 0 { break }
+            if a.compare_exchange(&self.lock[i], pins, pins + 1, a.Order.AcqRel) != pins { continue }
+            defer {
+                let _ = a.fetch_add(&self.lock[i], -1, a.Order.Release)
+            }
+            if a.load(&self.tag[i], a.Order.Acquire) == k {
+                a.store(&self.age[i], a.fetch_add(&self.stamp, 1, a.Order.Relaxed), a.Order.Release)
+                let first = if k == 0 { 0 } else { k * page - guard }
+                let beg = if lo > first { lo } else { first }
+                let end = if hi < (k + 1) * page + guard { hi } else { (k + 1) * page + guard }
+                return sinc.read(&self.data[(i * span + beg - first) * self.ch], end - beg, self.ch, pos - beg as f64, rate, quality, false)
+            }
+            break
+        }
+    }
+    self.request(pos as i64)
+    let _ = a.fetch_add(&self.misses, 1, a.Order.Relaxed)
+    return sinc.Pair {  }
+}

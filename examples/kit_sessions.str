@@ -1,0 +1,329 @@
+//! Render the same four bars at 100 BPM into dry, layered and mixed PCM24 stems.
+//! Run in a dedicated output directory. See examples/kit_lab.py for packaging.
+use std.mem
+use std.fmt
+use std.math as m
+use std.fs
+use kit.music.score
+use kit.music.sequencer as seq
+use kit.music.session
+use kit.music.performance as perf
+use kit.music.production as prod
+use kit.music.mix as mix
+use kit.synth.club as c
+use kit.synth.core as d
+use kit.synth.sampler as sm
+use kit.synth.engines as e
+use kit.synth.studio as st
+
+let FRAMES: i64 = 460800
+
+fn print(b: c.Bus, name: str, suffix: str) -> bool {
+    let path = fmt.format(&mem.heap, "{}-{}.wav", name, suffix)
+    defer mem.heap.free(path.ptr, path.len as u64, 8)
+    var peak = 0.0
+    loop i in 0..b.n * 2 {
+        peak = m.max_f64(peak, m.abs_f64(b.a[i] as f64))
+    }
+    fmt.println("{} peak {}", path, peak)
+    if peak < 0.0001 {
+        return false
+    }
+    if peak > 0.94 {
+        loop i in 0..b.n * 2 {
+            b.a[i] *= (0.94 / peak) as f32
+        }
+    }
+    return prod.write_master(b, path)
+}
+
+fn phrase(s: *score.Score) {
+    let t = s.add_track("Bass", 50, 0, 1.0, 0.0)
+    var a = seq.SeqLane.init(t, 16, 240)
+    let hits = [0, 3, 5, 7, 10, 13, 14]
+    let key = [30, 30, 30, 42, 30, 33, 28]
+    let vel = [0.99, 0.72, 0.89, 0.68, 0.94, 0.77, 0.83]
+    loop i in 0..7 {
+        let j = hits[i]
+        a.steps[j] = seq.Step { active: true, pitch: key[i], velocity: vel[i], accent: j == 0 || j == 10, gate: 0.84, slide: j == 13 }
+        if j % 2 == 1 {
+            a.groove_ticks[j] = 9
+        }
+    }
+    a.steps[1].tie = true
+    a.steps[6].tie = true
+    a.steps[11].tie = true
+    var b = a
+    b.steps[3].pitch = 33
+    b.steps[7].pitch = 37
+    b.steps[13].pitch = 28
+    b.steps[14].pitch = 30
+    seq.emit_variation(&a, &b, s, 0, 3840, 2, 2, 72)
+    s.add_note(score.NoteEvent { track: t, pitch: 30, velocity: 0.93, accent: 1.0, start_tick: 7680, dur_tick: 2880, macro_end: 0.55 })
+    s.add_note(score.NoteEvent { track: t, pitch: 28, velocity: 0.89, start_tick: 10560, dur_tick: 890, bend_cents: 200.0 })
+    b.emit_to_score(s, 11520, 3840, 9)
+}
+
+// Prepare four original ride samples and two velocity layers.
+fn cymbals(bank: *sm.SampleBank) {
+    var source = e.PolySynth.init(&mem.heap, 48000, 2)
+    defer source.free()
+    source.fx_enabled = false
+    loop i in 0..4 {
+        let hit = sm.SampleData.init_zeros(&mem.heap, 48000, 2, 48000)
+        var p = e.preset_by_index(66)
+        p.kit.pitch = 0.93 + i as f64 * 0.039
+        p.kit.snap = if i < 2 { 0.55 } else { 1.19 }
+        p.drum_decay = 0.21
+        source.note_on_patch(p, 60, 0.88, 0.0)
+        source.render_frames(hit.samples, 48000, i * 48000)
+        source.reset()
+        let idx = bank.add_sample(hit)
+        let _ = bank.add_region(sm.SampleRegion { sample_idx: idx, root_key: 60, rr_group: if i < 2 { 1 } else { 2 }, rr_index: i % 2, vel_lo: if i < 2 { 0.0 } else { 0.70 }, vel_hi: if i < 2 { 0.69999 } else { 1.0 } })
+    }
+}
+
+fn backing(a: *c.Session) {
+    a.pump = c.Pump { lookahead: 150, hold: 550, recovery: 4058 }
+    var sc = score.Score.init(&mem.heap, "Backing", 100.0, 4, 4)
+    defer sc.free()
+    var samples = sm.SampleBank.init(&mem.heap)
+    defer samples.free()
+    cymbals(&samples)
+    let bank = perf.Bank { samples: &samples }
+    let k = sc.add_track("Kick", 61, 0, 0.93, 0.0)
+    let s = sc.add_track("Snare", 62, 1, 0.76, 0.0)
+    let clap = sc.add_track("Clap", 63, 2, 0.61, 0.0)
+    let closed = sc.add_track("Closed", 64, 3, 0.84, -0.24)
+    let open = sc.add_track("Open", 65, 4, 0.94, 0.2)
+    let ride = sc.add_track("Round robin", 20, 5, 0.91, 0.34)
+    let beats = a.drums.n / 28800
+    loop i in 0..beats {
+        let t = i * 960
+        c.key_trigger(a, i as f64 * 4.0, 1.0)
+        sc.add_note(score.NoteEvent { track: k, start_tick: t, dur_tick: 480, pitch: 30, velocity: 0.97 })
+        if i % 2 == 1 {
+            sc.add_note(score.NoteEvent { track: s, start_tick: t + 7, dur_tick: 360, pitch: 53, velocity: 0.89 })
+            sc.add_note(score.NoteEvent { track: clap, start_tick: t + 24, dur_tick: 420, pitch: 55, velocity: 0.73 })
+        }
+        sc.add_note(score.NoteEvent { track: if i % 2 == 0 { open } else { closed }, start_tick: t + 480, dur_tick: 240, pitch: 60, velocity: 0.93 })
+        if i % 4 != 0 {
+            sc.add_note(score.NoteEvent { track: closed, start_tick: t + 737, dur_tick: 120, pitch: 60, velocity: 0.53 })
+        }
+        if i % 4 == 0 || i % 4 == 2 {
+            sc.add_note(score.NoteEvent { track: ride, start_tick: t + 224, dur_tick: 729, pitch: 60, velocity: if i % 4 == 0 { 0.9 } else { 0.58 } })
+        }
+    }
+    session.print_score(&sc, bank, 7, 0.8, a.drums, 0, 0.83)
+    session.print_score(&sc, bank, 56, 0.8, a.tops, 0, 1.1)
+}
+
+fn audition(sc: *score.Score, id: i64, name: str) -> bool {
+    var a = c.Session.init(FRAMES, 100.0, 64.0)
+    defer a.free()
+    var slot = e.preset_by_index(id)
+    let bank = perf.Bank { slots: &slot, first: 50, count: 1 }
+    let txt = slot.to_text(&mem.heap)
+    defer mem.heap.free(txt.ptr, txt.len as u64, 8)
+    let path = fmt.format(&mem.heap, "{}.spatch", name)
+    defer mem.heap.free(path.ptr, path.len as u64, 8)
+    let _ = fs.write_file(path, txt) catch {
+        return false
+    }
+    let labels = ["low", "body", "attack", "dry"]
+    let bits = [1, 2, 4, 7]
+    loop j in 0..4 {
+        slot.design.layers = bits[j]
+        loop i in 0..FRAMES * 2 {
+            a.growl.a[i] = 0.0
+        }
+        session.print_score(sc, bank, -1, 0.2, a.growl, 0, 1.0)
+        if !print(a.growl, name, labels[j]) {
+            return false
+        }
+    }
+    backing(&a)
+    var mixer = mix.Mixer.init(&mem.heap, 48000)
+    defer mixer.free()
+    mixer.master_limiter_on = false
+    var rack = st.Rack { factor: 4, attack: 0.15 }
+    rack.bands[0].width = 0.0
+    rack.bands[1].drive = st.Drive { amount: if id == 51 { 0.85 } else { 1.75 }, shape: st.Shape.Tape, mix: 0.62, output: 0.73 }
+    rack.bands[2].drive = st.Drive { amount: 1.37, shape: st.Shape.Diode, mix: 0.34, output: 0.87 }
+    rack.bands[1].comp.enabled = true
+    rack.bands[1].comp.threshold_db = -19.0
+    rack.bands[1].parallel = 0.47
+    rack.bells[0] = st.Bell { hz: 2500.0, q: 1.15, threshold_db: -29.0, range_db: -3.5 }
+    mixer.strips[3].fader_db = if id == 50 { 1.6 } else { -0.35 }
+    mixer.strips[3].insert = &rack
+    mixer.strips[3].send_lvl[0] = 0.095
+    mixer.strips[3].send_lvl[2] = 0.067
+    mixer.strips[3].group_idx = 1
+    mixer.strips[0].group_idx = 0
+    mixer.strips[1].group_idx = 0
+    mixer.strips[3].comp_enabled = true
+    mixer.strips[3].sidechain_strip = 7
+    mixer.strips[3].comp_threshold_db = -10.0
+    mixer.strips[3].comp_ratio = 3.0
+    mixer.strips[3].comp_attack_s = 0.002
+    mixer.strips[3].comp_release_s = 0.033
+    mixer.strips[7].silent_key_only = true
+    loop i in 0..FRAMES {
+        c.put(a.tape, i, a.key[i] as f64, a.key[i] as f64)
+    }
+    var bus = a.tape
+    var io = session.Print {  }
+    io.bind_club(&a)
+    io.inputs[7] = &bus
+    var drums = c.bus(FRAMES)
+    defer c.free_bus(drums)
+    var wet = c.bus(FRAMES)
+    defer c.free_bus(wet)
+    var room = c.bus(FRAMES)
+    defer c.free_bus(room)
+    var delay = c.bus(FRAMES)
+    defer c.free_bus(delay)
+    let out = c.bus(FRAMES)
+    defer c.free_bus(out)
+    io.groups[0] = &drums
+    io.groups[1] = &wet
+    io.returns[0] = &room
+    io.returns[2] = &delay
+    io.render(&mixer, out) catch {
+        return false
+    }
+    loop i in 0..FRAMES * 2 {
+        room.a[i] += delay.a[i]
+    }
+    if !print(wet, name, "processed") || !print(room, name, "fx") || !print(drums, name, "drums") {
+        return false
+    }
+    if !prod.master(out) {
+        return false
+    }
+    return print(out, name, "mix")
+}
+
+fn gallery() -> bool {
+    // Each patch gets exactly two seconds. The tail is faded before the next onset.
+    let out = c.bus(30 * 96000)
+    defer c.free_bus(out)
+    var synth = e.PolySynth.init(&mem.heap, 48000, 8)
+    defer synth.free()
+    synth.fx_enabled = false
+    loop i in 0..30 {
+        let p = e.preset_by_index(50 + i)
+        let off = i * 192000
+        synth.reset()
+        loop j in 0..4 {
+            let note = if i < 10 { if j == 2 { 37 } else { 30 } } else if i < 12 || i == 19 { 30 } else if i < 20 { 54 } else { 49 }
+            if i == 18 || i >= 20 {
+                if j == 0 {
+                    synth.note_on_patch(p, note, 0.83, 0.0)
+                    if i < 25 && i >= 20 {
+                        synth.note_on_patch(p, note + 7, 0.66, 0.0)
+                    }
+                }
+                if j == 3 {
+                    synth.all_notes_off()
+                }
+            } else {
+                synth.note_on_patch(p, note, if j % 2 == 0 { 0.95 } else { 0.72 }, 0.0)
+            }
+            synth.render_frames(&out.a[off + j * 48000], 24000, j * 24000)
+        }
+        loop j in 0..7200 {
+            let g = (j as f64 / 7200.0) as f32
+            out.a[off + 191999 - j * 2] *= g
+            out.a[off + 191998 - j * 2] *= g
+        }
+    }
+    if !prod.master(out) {
+        return false
+    }
+    return print(out, "bank", "gallery")
+}
+
+fn scene() -> bool {
+    let n = FRAMES * 4
+    var a = c.Session.init(n, 100.0, 0.0)
+    defer a.free()
+    backing(&a)
+    var sc = score.Score.init(&mem.heap, "Switch test", 100.0, 4, 4)
+    defer sc.free()
+    let chords = sc.add_track("Air", 70, 1, 0.56, 0.0)
+    let stab = sc.add_track("Stab", 76, 2, 0.67, -0.24)
+    let lift = sc.add_track("Swell", 68, 3, 0.41, 0.3)
+    let tom = sc.add_track("Pickup", 67, 4, 0.69, 0.08)
+    let roots = [30, 30, 26, 28]
+    loop bar in 0..16 {
+        let t = bar * 3840
+        let root = roots[bar % 4]
+        sc.add_note(score.NoteEvent { track: chords, pitch: root + 24, start_tick: t, dur_tick: 3520 })
+        sc.add_note(score.NoteEvent { track: chords, pitch: root + 31, start_tick: t, dur_tick: 3430 })
+        if bar % 4 == 3 {
+            sc.add_note(score.NoteEvent { track: lift, start_tick: t + 1540, pitch: 60, dur_tick: 2300 })
+            sc.add_note(score.NoteEvent { track: tom, start_tick: t + 3360, pitch: 43, dur_tick: 360 })
+            sc.add_note(score.NoteEvent { track: tom, start_tick: t + 3600, pitch: 38, dur_tick: 180 })
+        }
+        if bar >= 4 && bar % 2 == 0 {
+            sc.add_note(score.NoteEvent { track: stab, pitch: root + 19, start_tick: t + 710, dur_tick: 453 })
+            sc.add_note(score.NoteEvent { track: stab, pitch: root + 12, start_tick: t + 1700, dur_tick: 320 })
+        }
+        let ids = [50, 52, 51, 54]
+        let b = sc.add_track("Riff", ids[bar / 4], 0, 0.96, 0.0)
+        let steps = [0, 3, 6, 8, 11, 14]
+        loop j in 0..6 {
+            if bar % 4 == 3 && j >= 4 {
+                break
+            }
+            let step = steps[j]
+            let slide = bar >= 8 && (j == 1 || j == 4)
+            let pitch = root + (if j == 2 { 7 } else if j == 5 && bar % 2 == 0 { 12 } else { 0 })
+            sc.add_note(score.NoteEvent { track: b, pitch: pitch, start_tick: t + 240 * step, dur_tick: if slide { 790 } else if j % 3 == 2 { 391 } else { 620 }, velocity: if j % 3 == 0 { 0.99 } else { 0.82 }, accent: if j == 2 { 1.0 } else { 0.0 }, slide: slide, macro_end: if bar % 4 == 2 { 0.5 } else { 0.0 } })
+        }
+    }
+    session.print_score(&sc, perf.Bank {  }, 1, 1.0, a.sky, 0, 1.0)
+    session.print_score(&sc, perf.Bank {  }, 14, 1.0, a.hook, 0, 1.0)
+    session.print_score(&sc, perf.Bank {  }, 1048560, 1.0, a.growl, 0, 1.15)
+    let out = c.bus(n)
+    defer c.free_bus(out)
+    var rack = st.Rack { factor: 2, attack: 0.22 }
+    rack.bands[0].width = 0.0
+    rack.bands[1].drive = st.Drive { amount: 1.54, mix: 0.52, output: 0.76 }
+    loop i in 0..n + 16 {
+        let j = i * 2
+        let x = if i < n { d.Stereo { l: a.growl.a[j] as f64, r: a.growl.a[j + 1] as f64 } } else { d.Stereo {  } }
+        let y = rack.process(x, 48000.0)
+        if i >= 16 {
+            a.growl.a[j - 32] = y.l as f32
+            a.growl.a[j - 31] = y.r as f32
+        }
+    }
+    var rides = prod.Rides { duck: prod.Duck { body: 0.44, pad: 0.38 }, fade_frames: 72000 }
+    rides.open.add(0, 0.14, mix.CurveKind.Smooth)
+    rides.open.add(FRAMES, 0.84, mix.CurveKind.Smooth)
+    rides.open.add(2 * FRAMES, 0.61, mix.CurveKind.Smooth)
+    rides.open.add(3 * FRAMES, 0.92, mix.CurveKind.Smooth)
+    prod.render(&a, out, &rides)
+    if !prod.master(out) {
+        return false
+    }
+    return print(out, "switch", "test")
+}
+
+up fn main() -> i64 {
+    var s = score.Score.init(&mem.heap, "Four bar test", 100.0, 4, 4)
+    defer s.free()
+    phrase(&s)
+    let names = ["reese", "acid", "midtempo"]
+    loop i in 0..3 {
+        if !audition(&s, 50 + i, names[i]) {
+            return 1
+        }
+    }
+    if !gallery() || !scene() {
+        return 2
+    }
+    return 0
+}

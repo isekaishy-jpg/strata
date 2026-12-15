@@ -1,0 +1,205 @@
+//! Editor renderer. Use the exact game timeline. The compiler and filesystem
+//! are never used on an audio callback. Run with no arguments for syntax.
+use std.env
+use std.mem
+use std.fs
+use std.fmt
+use std.math as m
+use std.str as s
+use kit.synth.core as d
+use kit.synth.catalog
+use kit.synth.parameters
+use kit.synth.instrument
+use kit.synth.motion
+use kit.synth.modes.EngineKind
+use kit.synth.values
+use kit.synth.source
+use kit.music.performance as perf
+use kit.music.score
+use kit.music.timeline
+use kit.music.arrangement as ar
+
+fn number(v: str) -> i64 {
+    let x = values.number(v)
+    if x == null {
+        return 0
+    }
+    let y: f64 = x
+    return d.clamp(y, -1000.0, 1000.0) as i64
+}
+
+fn play(sc: *score.Score, t: i64, n: i64, start: i64, len: i64, v: f64) {
+    sc.add_note(score.NoteEvent { track: t, pitch: n, start_tick: start, dur_tick: len, velocity: v, accent: if v > 0.9 { 0.8 } else { 0.0 } })
+}
+
+fn phrase(sc: *score.Score, id: str, category: str, mode: str, root: i64) {
+    let t = sc.add_instrument("Audition", id, 1.0, 0.0)
+    let kit = s.eq(category, "Drums")
+    if kit {
+        loop j in 0..4 {
+            if s.eq(mode, "pulse") {
+                play(sc, t, 36, j * 960, 300, 0.47 + j as f64 * 0.17)
+                play(sc, t, 38, j * 960 + 480, 300, 0.47 + j as f64 * 0.17)
+                continue
+            }
+            let pos = j * 960
+            play(sc, t, 36, pos, 460, 0.93)
+            if s.eq(mode, "kick") {
+                continue
+            }
+            if j % 2 == 1 {
+                play(sc, t, 38, pos + 12, 480, 0.83)
+            }
+            play(sc, t, if j % 2 == 0 { 46 } else { 42 }, pos + 480, 270, 0.78)
+            play(sc, t, 42, pos + 720, 100, 0.54)
+        }
+    } else if s.eq(mode, "hold") || s.eq(category, "Pad") && !s.eq(mode, "pulse") {
+        play(sc, t, root, 0, 3140, 0.85)
+        if s.eq(category, "Pad") && !s.eq(mode, "hold") {
+            play(sc, t, root + 7, 14, 3130, 0.74)
+            play(sc, t, root + 15, 39, 3050, 0.67)
+        }
+    } else if s.eq(mode, "pulse") {
+        loop j in 0..8 {
+            play(sc, t, root + (if j == 7 { 12 } else { 0 }), j * 480, 315, 0.44 + 0.074 * j as f64)
+        }
+    } else {
+        let hits = [0, 3, 5, 7, 10, 13, 14]
+        let key = [0, 0, 0, 12, 0, 3, -2]
+        let length = [480, 200, 450, 190, 450, 330, 348]
+        let vel = [0.99, 0.65, 0.89, 0.59, 0.94, 0.77, 0.83]
+        loop j in 0..7 {
+            play(sc, t, root + key[j], hits[j] * 240, length[j], vel[j])
+        }
+        sc.notes.ptr[5].slide = true
+    }
+    var clip = ar.Clip { source: sc, track: t, length: 3840 }
+    let _ = clip.place(sc, ar.Placement { track: t, start: 3840, transpose: if kit || s.eq(mode, "pulse") { 0 } else { 3 } })
+}
+
+up fn main() -> i64 {
+    var args = env.args(&mem.heap)
+    defer args.free()
+    if args.len == 2 && s.eq(args.ptr[1], "controls") {
+        loop i in 1..10 {
+            let spec = parameters.describe(i)
+            fmt.println("{} {} {} {}", spec.name, spec.unit, spec.limit, spec.smooth_ms)
+        }
+        loop i in 0..13 {
+            let spec = parameters.effect(i)
+            fmt.println("{} {} {} {}", spec.name, spec.unit, spec.limit, spec.smooth_ms)
+        }
+        return 0
+    }
+    if args.len != 8 && args.len != 9 {
+        fmt.println("instrument_render directory out.wav riff|pulse|hold|kick|score root layerMask dryFlag bpm [soloBand]")
+        return 1
+    }
+    let a = &mem.heap
+    var lib = catalog.Library.init(a)
+    defer lib.free()
+    var issue = values.Problem {  }
+    if !lib.add(args.ptr[1], "instrument.sinst", &issue) {
+        if issue.patch_line > 0 {
+            fmt.println("Manifest line {}, patch line {}. {}", issue.line, issue.patch_line, issue.reason)
+        } else {
+            fmt.println("Manifest line {}. {}", issue.line, issue.reason)
+        }
+        return 2
+    }
+    let p = lib.programs.ptr[0]
+    var mask = number(args.ptr[5])
+    if args.len == 9 {
+        let monitor = number(args.ptr[8])
+        if monitor < -1 || monitor > 2 {
+            return 3
+        }
+        p.rack.monitor = monitor
+        if monitor >= 0 {
+            // Solo only signals entering the crossover, excluding direct layers.
+            loop i in 0..p.count {
+                if p.layers[i].direct {
+                    mask = mask & 15 - (1 << i)
+                }
+            }
+        }
+    }
+    let mode = args.ptr[3]
+    let bank = perf.Bank { library: &lib, layer_mask: mask, dry: s.eq(args.ptr[6], "1") }
+    let tempo = number(args.ptr[7])
+    let root = number(args.ptr[4])
+    if tempo < 50 || tempo > 220 || root < 12 || root > 94 {
+        return 3
+    }
+    var sc = score.Score.init(a, p.name, tempo as f64, 4, 4)
+    defer sc.free()
+    var text: str = ""
+    if s.eq(mode, "score") {
+        let file = fmt.format(a, "{}/audition.sscore", args.ptr[1])
+        defer a.free(file.ptr, file.len as u64, 8)
+        text = fs.read_file(file, a) catch {
+            return 4
+        }
+        sc.free()
+        let checked=score.checked(a,text,&issue)
+        if checked==null {fmt.println("Score line {} {}",issue.line,issue.reason) return 4}
+        sc=checked
+    } else {
+        phrase(&sc, p.id, p.category, mode, root)
+    }
+    defer {
+        if text.len > 0 {
+            a.free(text.ptr, (text.len + 1) as u64, 8)
+        }
+    }
+    var plan = timeline.prepare(a, &sc, 48000, -1, bank) catch {
+        fmt.println("Invalid instrument binding or automation")
+        return 5
+    }
+    defer plan.free()
+    let n = sc.tick_to_frame(7680, 48000)
+    let out = mem.alloc_array[f32](a, 2 * n)
+    defer mem.free_array[f32](a, out, 2 * n)
+    var peak = 0.0
+    loop i in 0..n {
+        let y = plan.tick(bank, null, true)
+        if !d.is_finite(y.l) || !d.is_finite(y.r) {
+            return 6
+        }
+        let g = d.smoothstep((n - i) as f64 / 1920.0)
+        out[i * 2] = (y.l * g) as f32
+        out[i * 2 + 1] = (y.r * g) as f32
+        peak = m.max_f64(peak, m.max_f64(m.abs_f64(y.l), m.abs_f64(y.r)))
+    }
+    let _ = source.write_wav_f32(a, args.ptr[2], out, n, 2, 48000, -1.0) catch {
+        return 7
+    }
+    loop i in 0..p.count {
+        let layer = &p.layers[i]
+        let v = &layer.voice
+        fmt.println("param {} gain {}", i, v.gain)
+        fmt.println("param {} pan {}", i, v.pan)
+        if v.engine == EngineKind.Drum {
+            if v.drum_kind >= 9 {
+                fmt.println("param {} kit.body {}", i, v.kit.body)
+                fmt.println("param {} kit.snap {}", i, v.kit.snap)
+                fmt.println("param {} kit.tail {}", i, v.kit.tail)
+                fmt.println("param {} kit.pitch {}", i, v.kit.pitch)
+            }
+            fmt.println("param {} drum_decay {}", i, v.drum_decay)
+        } else {
+            fmt.println("param {} attack {}", i, v.amp_env.attack_s)
+            fmt.println("param {} decay {}", i, v.amp_env.decay_s)
+            fmt.println("param {} sustain {}", i, v.amp_env.sustain)
+            fmt.println("param {} release {}", i, v.amp_env.release_s)
+            if instrument.compatible(layer, motion.CUTOFF) {
+                fmt.println("param {} cutoff {}", i, v.cutoff_hz)
+            }
+            if instrument.compatible(layer, motion.RESONANCE) {
+                fmt.println("param {} resonance {}", i, v.resonance)
+            }
+        }
+    }
+    fmt.println("{} frames {} raw peak {} latency {}", p.name, n, peak, plan.latency)
+    return 0
+}

@@ -1,0 +1,224 @@
+//! Portable content store. Only a digest and a single file extension can
+//! address a shared object. A detached variation materializes it locally.
+use std.mem
+use std.win32 as w
+use std.str as s
+use std.fs
+use std.fmt
+use std.vec
+use kit.crypto.sha2
+use values as v
+
+extern "kernel32.dll" fn CreateFileW(path: ?*u16, mode: u32, share: u32, security: ?*u8, disposition: u32, flags: u32, template: ?*u8) -> ?*u8
+
+up fn digest(a: mem.Allocator, path: str) -> str {
+    let wide = mem.wide_temp(path)
+    if wide == null {
+        return ""
+    }
+    defer mem.free_temp(wide as ?*u8)
+    let h = CreateFileW(wide, w.GENERIC_READ, w.FILE_SHARE_READ, null, w.OPEN_EXISTING, w.FILE_ATTRIBUTE_NORMAL, null)
+    if h == null || h as i64 == -1 {
+        return ""
+    }
+    defer w.CloseHandle(h)
+    var hash = sha2.Sha256.new()
+    let bytes = mem.alloc_bytes(&mem.heap, 65536)
+    defer (&mem.heap).free(bytes, 65536, 8)
+    loop {
+        var n: u32 = 0
+        if w.ReadFile(h, bytes, 65536, &n, null) == 0 {
+            return ""
+        }
+        if n == 0 {
+            break
+        }
+        hash.update(bytes[0..n as i64])
+    }
+    return sha2.sha256_hex(hash.finish(), a)
+}
+
+fn address(file: str) -> bool {
+    if file.len < 73 || !v.token(file) || !s.starts_with(file, "sha256-") || file[71] != 46 {
+        return false
+    }
+    loop i in 7..71 {
+        let x = file[i]
+        if !(x >= 48 && x <= 57 || x >= 97 && x <= 102) {
+            return false
+        }
+    }
+    return true
+}
+
+up fn path(a: mem.Allocator, dir: str, file: str) -> str {
+    let local = fmt.format(a, "{}/{}", dir, file)
+    if !address(file) || fs.exists(local) {
+        return local
+    }
+    a.free(local.ptr, local.len as u64, 8)
+    return fmt.format(a, "{}/../../assets/{}", dir, file)
+}
+
+up fn put(a: mem.Allocator, root: str, source: str, ext: str) -> str {
+    let hash = digest(a, source)
+    if hash.len != 64 || !v.token(ext) {
+        return ""
+    }
+    let file = fmt.format(a, "sha256-{}.{}", hash, ext)
+    let dir = fmt.format(a, "{}/assets", root)
+    fs.mkdir_all(dir) catch {
+        return ""
+    }
+    let dest = fmt.format(a, "{}/{}", dir, file)
+    if fs.exists(dest) {
+        return if s.eq(digest(a, dest), hash) { file } else { "" }
+    }
+    fs.copy_file(source, dest) catch {
+        return ""
+    }
+    return file
+}
+
+fn safe(file: str) -> bool {
+    var items = s.split(file, "/")
+    var count = 0
+    loop {
+        let x = items.next()
+        if x == null {
+            break
+        }
+        if !v.token(x) {
+            return false
+        }
+        count += 1
+    }
+    return count > 0 && count <= 16
+}
+
+fn append(out: *vec.Vec[u8], text: str) {
+    loop i in 0..text.len {
+        out.push(text[i])
+    }
+}
+
+up fn seal(a: mem.Allocator, root: str, issue: *v.Problem) -> bool {
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    let files = fs.walk_dir(root, &temp) catch {
+        return issue.fail(0, "Cannot enumerate dependencies")
+    }
+    var out = vec.Vec.new[u8](&temp)
+    append(&out, "STRATA_ASSETS 1\n")
+    loop i in 0..files.len {
+        let f = files.ptr[i]
+        if f.is_dir {
+            continue
+        }
+        let name = s.replace(f.rel_path, "\\", "/", &temp)
+        if s.eq(name, "assets.sha256") || s.ends_with(name, ".saudio") {
+            continue
+        }
+        if !safe(name) {
+            return issue.fail(i + 1, "Unsafe dependency name")
+        }
+        let hash = digest(&temp, f.path)
+        if hash.len != 64 {
+            return issue.fail(i + 1, "Cannot hash asset")
+        }
+        append(&out, fmt.format(&temp, "{} {}\n", hash, name))
+    }
+    let dest = fmt.format(&temp, "{}/assets.sha256", root)
+    let pending = fmt.format(&temp, "{}.writing", dest)
+    let n = fs.write_file(pending, out.ptr[0..out.len]) catch {
+        return issue.fail(0, "Cannot write inventory")
+    }
+    if n != out.len {
+        return issue.fail(0, "Truncated inventory")
+    }
+    fs.rename_file(pending, dest) catch {
+        return issue.fail(0, "Cannot publish inventory")
+    }
+    return true
+}
+
+extern "kernel32.dll" fn CopyFileW(existing: ?*u16, dest: ?*u16, exclusive: i32) -> i32
+
+/// Repair only a missing entry, never overwrite a conflicting dependency.
+/// A replacement must be byte-identical to the inventory. Recheck the copy.
+fn restore(a: mem.Allocator, root: str, name: str, src: str, want: str) -> bool {
+    if !s.ends_with(name, ".wav") && !s.ends_with(name, ".spatch") && !s.ends_with(name, ".sinst") && !s.ends_with(name, ".sscore") && !s.ends_with(name, ".flac") && !s.ends_with(name, ".ogg") {
+        return false
+    }
+    if !s.eq(digest(a, src), want) {
+        return false
+    }
+    let dest = fmt.format(a, "{}/{}", root, name)
+    let from = mem.wide_temp(src)
+    defer mem.free_temp(from as ?*u8)
+    let to = mem.wide_temp(dest)
+    defer mem.free_temp(to as ?*u8)
+    if from == null || to == null || CopyFileW(from, to, 1) == 0 {
+        return false
+    }
+    if s.eq(digest(a, dest), want) {
+        return true
+    }
+    let _ = fs.delete_file(dest)
+    return false
+}
+
+up fn relink(a: mem.Allocator, root: str, candidate: str, issue: *v.Problem) -> bool {
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    let file = fmt.format(&temp, "{}/assets.sha256", root)
+    if !fs.exists(file) {
+        return candidate.len == 0
+    }
+    let raw = fs.read_file(file, &temp) catch {
+        return issue.fail(0, "Cannot read inventory")
+    }
+    if !s.starts_with(raw, "STRATA_ASSETS 1\n") {
+        return issue.fail(1, "Invalid inventory")
+    }
+    var pos = 16
+    var line = 1
+    var seen = vec.Vec.new[str](&temp)
+    loop pos < raw.len {
+        let start = pos
+        loop pos < raw.len && raw[pos] != 10 {
+            pos += 1
+        }
+        let row = raw[start..pos]
+        pos += 1
+        line += 1
+        if row.len < 66 || row[64] != 32 || !safe(row[65..row.len]) {
+            return issue.fail(line, "Invalid inventory entry")
+        }
+        let name = row[65..row.len]
+        loop j in 0..seen.len {
+            if s.eq(name, seen.ptr[j]) {
+                return issue.fail(line, "Duplicate inventory entry")
+            }
+        }
+        seen.push(name)
+        let actual = digest(&temp, fmt.format(&temp, "{}/{}", root, name))
+        if actual.len == 0 {
+            if candidate.len > 0 {
+                if !restore(&temp, root, name, candidate, row[0..64]) {
+                    return issue.fail(line, "Replacement does not match missing asset")
+                }
+                continue
+            }
+            return issue.fail(line, "Missing bundled dependency")
+        }
+        if !s.eq(actual, row[0..64]) {
+            return issue.fail(line, "Conflicting bundled dependency")
+        }
+    }
+    return true
+}
+
+up fn verify(a: mem.Allocator, root: str, issue: *v.Problem) -> bool {
+    return relink(a, root, "", issue)
+}

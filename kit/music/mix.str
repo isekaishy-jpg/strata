@@ -11,13 +11,15 @@
 //! - Reusable `AutoLane` (stepped, linear, smooth segments) and `MixSnapshot` crossfading.
 //! - Sample-aligned additive pre-master stem export (`< 1e-5` float residual vs pre-master).
 
+use kit.dsp.chain as dsp
 use std.mem
 use std.math as m
-use std.vec
+use timeline
 use kit.synth.core as sc
 use kit.synth.fx as sfx
-use kit.synth.engines as seng
+use kit.synth.studio as studio
 use score
+use kit.music.performance as perf
 
 up let MAX_STRIPS: i64 = 16
 up let MAX_GROUPS: i64 = 4
@@ -39,32 +41,61 @@ up type AutoPoint = {
 up type AutoLane = {
     points: [32]AutoPoint = [AutoPoint {}; 32],
     count: i64 = 0,
+    // Optional caller-owned storage. Bind before adding points and retain through playback.
+    storage: ?*AutoPoint = null,
+    capacity: i64 = 32,
+}
+
+up fn AutoLane.external(data: *AutoPoint, capacity: i64) -> AutoLane {
+    return AutoLane { storage:data, capacity:capacity }
+}
+
+fn AutoLane.at(self: *AutoLane, i: i64) -> AutoPoint {
+    let data = self.storage
+    if data != null { return data[i] }
+    return self.points[i]
+}
+
+up fn AutoLane.try_add(self: *AutoLane, frame: i64, value: f64, curve: CurveKind) -> bool {
+    if frame<0 || !sc.is_finite(value) { return false }
+    var i = self.count
+    if i>0 {
+        let prev=self.at(i-1)
+        if frame < prev.frame { return false }
+        if frame == prev.frame { i-=1 }
+    }
+    let data=self.storage
+    if i>=self.capacity || (data==null && i>=32) { return false }
+    let v = AutoPoint {frame:frame,value:value,curve:curve}
+    if data != null { data[i]=v } else { self.points[i]=v }
+    self.count=i+1
+    return true
 }
 
 up fn AutoLane.add(self: *AutoLane, frame: i64, value: f64, curve: CurveKind) {
-    if self.count >= 32 { return }
-    self.points[self.count] = AutoPoint { frame: frame, value: value, curve: curve }
-    self.count += 1
+    if !self.try_add(frame,value,curve) { panic("Automation needs ordered finite points and enough storage. Use AutoLane.external for long lanes.") }
 }
 
 up fn AutoLane.eval(self: *AutoLane, frame: i64) -> f64 {
-    if self.count == 0 { return 0.0 }
-    if frame <= self.points[0].frame { return self.points[0].value }
-    if frame >= self.points[self.count - 1].frame { return self.points[self.count - 1].value }
-    loop i in 0..(self.count - 1) {
-        let a = self.points[i]
-        let b = self.points[i + 1]
-        if frame >= a.frame && frame <= b.frame {
-            if a.curve == CurveKind.Step || b.frame <= a.frame { return a.value }
-            let t = ((frame - a.frame) as f64) / ((b.frame - a.frame) as f64)
-            let u = if a.curve == CurveKind.Smooth { sc.smoothstep(t) } else { t }
-            return sc.lerp(a.value, b.value, u)
-        }
+    if self.count==0 { return 0.0 }
+    var lo:i64=0
+    var hi=self.count-1
+    if frame<=self.at(lo).frame {return self.at(lo).value}
+    if frame>=self.at(hi).frame {return self.at(hi).value}
+    loop hi-lo>1 {
+        let mid=(lo+hi)/2
+        if frame<self.at(mid).frame {hi=mid} else {lo=mid}
     }
-    return self.points[self.count - 1].value
+    let a=self.at(lo)
+    let b=self.at(hi)
+    if a.curve==CurveKind.Step {return a.value}
+    let t=(frame-a.frame) as f64/(b.frame-a.frame) as f64
+    let u=if a.curve==CurveKind.Smooth {sc.smoothstep(t)} else {t}
+    return sc.lerp(a.value,b.value,u)
 }
 
 up type StripConfig = {
+    effects:?*dsp.Chain=null,
     id: i64 = 0,
     name: str = "Strip",
     active: bool = false,
@@ -78,6 +109,8 @@ up type StripConfig = {
     solo: bool = false,
     solo_safe: bool = false,
     silent_key_only: bool = false, // feeds sidechain detectors only, zero audible master bleed!
+    // Prepared and owned by the caller. Use a separate rack per active strip.
+    insert: ?*studio.Rack = null,
     // Inserts
     hpf_hz: f64 = 0.0,            // >0 enables strip pre-drive high-pass (e.g. 105 Hz on mid-bass)
     post_lpf_hz: f64 = 0.0,       // >0 enables post-distortion low-pass (tames harsh diode fizz!)
@@ -118,6 +151,8 @@ up type StripMeter = {
 }
 
 type StripRuntime = {
+    align: studio.Delay = studio.Delay {},
+    delay: i64 = 0,
     eq: sfx.StereoEq = sfx.StereoEq {},
     hpf_l: sc.Svf = sc.Svf {},
     hpf_r: sc.Svf = sc.Svf {},
@@ -131,6 +166,7 @@ type StripRuntime = {
 }
 
 up type GroupConfig = {
+    effects:?*dsp.Chain=null,
     name: str = "Group",
     parent_group: i64 = -1, // -1 = Master, 0..3 = nested group (cycle-checked!)
     fader_db: f64 = 0.0,
@@ -163,11 +199,26 @@ up type MixSnapshot = {
 // Production Mixer
 
 up fn db_to_fader(db: f64) -> f64 {
+    if db==0.0 {return 1.0}
     if db <= -96.0 { return 0.0 }
     return sc.db_to_lin(db)
 }
 
 up type Mixer = {
+    smooth_rate: f64 = 0.0,
+    smooth_gain: f64 = 0.0,
+    ret_fx:[4]?*dsp.Chain=[null;4],
+    effects:?*dsp.Chain=null,
+    bank: perf.Bank = perf.Bank {},
+    latency_frames: i64 = 0,
+    compensation:[36]dsp.Alignment=[dsp.Alignment{};36],
+    // Synchronous pre-master taps, after group dynamics or return processing.
+    // Residual delay from each print point to the master output.
+    tap_delay: [24]dsp.Alignment = [dsp.Alignment {};24],
+    return_print: [4]sc.Stereo = [sc.Stereo {};4],
+    strip_tap: [16]sc.Stereo = [sc.Stereo {};16],
+    group_tap: [4]sc.Stereo = [sc.Stereo {};4],
+    return_tap: [4]sc.Stereo = [sc.Stereo {};4],
     sr: i64 = 48000,
     strips: [16]StripConfig = [StripConfig {}; 16],
     rt: [16]StripRuntime = [StripRuntime {}; 16],
@@ -225,22 +276,36 @@ up fn Mixer.init(alloc: mem.Allocator, sr: i64) -> Mixer {
 }
 
 up fn Mixer.free(self: *Mixer) {
+    loop i in 0..24 {self.tap_delay[i].resize(self.alloc,0)}
+    loop i in 0..36 {self.compensation[i].resize(self.alloc,0)}
     self.ret_room.free()
     self.ret_hall.free()
     self.ret_delay.free()
 }
 
 up fn Mixer.clear_state(self: *Mixer) {
+    loop i in 0..24 {self.tap_delay[i].clear()}
+    loop i in 0..36 {self.compensation[i].clear()}
+    let master=self.effects;if master!=null{master.clear()}
+    loop i in 0..16{let chain=self.strips[i].effects;if chain!=null{chain.clear()}}
+    loop i in 0..4{let chain=self.groups[i].effects;if chain!=null{chain.clear()}}
+    loop i in 0..4{let chain=self.ret_fx[i];if chain!=null{chain.clear()}}
     self.ret_room.clear()
     self.ret_hall.clear()
     self.ret_delay.clear()
     self.ret_hpf_l.reset()
     self.ret_hpf_r.reset()
+    self.master_meter = StripMeter {}
     self.master_limiter.gain = 1.0
     self.master_dc_l = sc.DcBlocker {}
     self.master_dc_r = sc.DcBlocker {}
     self.frame_cursor = 0
     loop i in 0..MAX_STRIPS {
+        self.rt[i].align = studio.Delay {}
+        let rack = self.strips[i].insert
+        if rack != null { rack.clear() }
+        self.rt[i].eq.clear()
+        self.rt[i].fader_lin = db_to_fader(self.strips[i].fader_db)
         self.rt[i].hpf_l.reset()
         self.rt[i].hpf_r.reset()
         self.rt[i].lpf_l.reset()
@@ -287,7 +352,7 @@ up fn Mixer.compile_routing(self: *Mixer) -> void ! MixErr {
     // 2. Validate strip routes & sidechain DAG (detect sidechain cycles!)
     var s_indeg: [16]i64 = [0; 16]
     loop s in 0..MAX_STRIPS {
-        let cfg = self.strips[s]
+        let cfg = &self.strips[s]
         if cfg.group_idx < -1 || cfg.group_idx >= MAX_GROUPS { return err(MixErr.InvalidRoute) }
         if cfg.sidechain_strip < -1 || cfg.sidechain_strip >= MAX_STRIPS { return err(MixErr.InvalidRoute) }
         if cfg.sidechain_strip == s { return err(MixErr.CycleDetected) }
@@ -309,10 +374,30 @@ up fn Mixer.compile_routing(self: *Mixer) -> void ! MixErr {
     }
     if s_out != MAX_STRIPS { return err(MixErr.CycleDetected) }
 
+    self.latency_frames=0
+    loop i in 0..MAX_STRIPS {
+        let insert=self.strips[i].insert
+        if insert!=null && self.strips[i].active {
+            if insert.factor!=1 && insert.factor!=2 && insert.factor!=4 {return err(MixErr.InvalidRoute)}
+            loop j in 0..i {
+                if self.strips[j].active && self.strips[j].insert==insert {return err(MixErr.InvalidRoute)}
+            }
+        }
+        let chain=self.strips[i].effects
+        let lag=(if insert!=null {studio.latency(insert.factor)}else{0})+(if chain!=null {chain.latency}else{0})
+        if self.strips[i].active && lag>self.latency_frames {self.latency_frames=lag}
+    }
+
     // 3. Configure per-strip EQ, compressor, and smooth fader initial gain
     let sr_f = self.sr as f64
     loop s in 0..MAX_STRIPS {
-        let cfg = self.strips[s]
+        let cfg = &self.strips[s]
+        let insert=cfg.insert
+        self.rt[s].delay=self.latency_frames
+        if insert!=null {self.rt[s].delay-=studio.latency(insert.factor)}
+        let chain=cfg.effects
+        if chain!=null {self.rt[s].delay-=chain.latency}
+        self.compensation[s].resize(self.alloc,if cfg.active {self.rt[s].delay}else{0})
         self.rt[s].eq.configure(sr_f, 110.0, cfg.eq_low_db, cfg.eq_mid_hz, 1.1, cfg.eq_mid_db, 6500.0, cfg.eq_hi_db)
         self.rt[s].comp.enabled = cfg.comp_enabled
         self.rt[s].comp.threshold_db = cfg.comp_threshold_db
@@ -327,7 +412,52 @@ up fn Mixer.compile_routing(self: *Mixer) -> void ! MixErr {
         self.group_comp[g].threshold_db = self.groups[g].comp_threshold_db
         self.group_comp[g].ratio = self.groups[g].comp_ratio
     }
+    // Strips reach sends together. Delay each group input by the difference
+    // between its downstream path and the longest path to the master.
+    var paths=[0;4]
+    var longest=0
+    loop i in 0..4{let r=self.ret_fx[i];if r!=null && r.latency>longest{longest=r.latency}}
+    loop i in 0..4 {
+        let g=self.group_order[3-i]
+        let parent=self.groups[g].parent_group
+        let chain=self.groups[g].effects
+        paths[g]=(if chain!=null {chain.latency}else{0})+(if parent>=0 {paths[parent]}else{0})
+        if paths[g]>longest {longest=paths[g]}
+        self.compensation[32+g].resize(self.alloc,0)
+    }
+    loop i in 0..16 {
+        let g=self.strips[i].group_idx
+        self.compensation[i+16].resize(self.alloc,if self.strips[i].active {longest-(if g>=0 {paths[g]}else{0})}else{0})
+    }
+    loop i in 0..4 {let r=self.ret_fx[i];self.compensation[32+i].resize(self.alloc,longest-(if r!=null{r.latency}else{0}))}
+    let master=self.effects
+    let final_delay=if master!=null {master.latency}else{0}
+    loop i in 0..16 {
+        self.tap_delay[i].resize(self.alloc,if self.strips[i].active {longest+final_delay}else{0})
+    }
+    loop g in 0..4 {
+        let parent=self.groups[g].parent_group
+        self.tap_delay[16+g].resize(self.alloc,final_delay+(if parent>=0 {paths[parent]}else{0}))
+        self.tap_delay[20+g].resize(self.alloc,final_delay)
+    }
+    self.latency_frames+=longest+final_delay
     return ok()
+}
+
+/// Back-propagate downstream demand over the compiled detector DAG.
+/// Mute cuts sends but never disables a key required by a sounding strip.
+up fn Mixer.demand(self:*Mixer)->i64{
+    var mask=0
+    var solo=false
+    loop i in 0..16 {if self.strips[i].active && self.strips[i].solo {solo=true}}
+    loop j in 0..16 {
+        let i=self.strip_order[15-j]
+        let strip=&self.strips[i]
+        if !strip.active {continue}
+        if self.monitor.pfl_strip==i || !strip.mute && !strip.silent_key_only && (!solo || strip.solo || strip.solo_safe) {mask=mask | (1<<i)}
+        if (mask & (1<<i))!=0 && strip.sidechain_strip>=0 {mask=mask | (1<<strip.sidechain_strip)}
+    }
+    return mask
 }
 
 /// Process one stereo sample across all 16 input strips (`inputs[0..16]`), groups, returns,
@@ -335,7 +465,11 @@ up fn Mixer.compile_routing(self: *Mixer) -> void ! MixErr {
 /// monitor audition sample to `out_monitor` (optional). Zero heap allocations!
 up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Stereo, out_monitor: ?*sc.Stereo) {
     let sr_f = self.sr as f64
-    let fader_smooth = 1.0 - m.exp(-1.0 / (0.008 * sr_f))
+    if self.smooth_rate != sr_f {
+        self.smooth_rate = sr_f
+        self.smooth_gain = 1.0 - m.exp(-1.0 / (0.008 * sr_f))
+    }
+    let fader_smooth = self.smooth_gain
 
     // Check if any strip is soloed (solo-in-place)
     var any_solo = false
@@ -343,6 +477,8 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
         if self.strips[s].active && self.strips[s].solo { any_solo = true; break }
     }
 
+    var solo_groups=0
+    loop g in 0..4{if self.groups[g].solo{solo_groups=solo_groups | (1<<g)}}
     var grp_bus: [4]sc.Stereo = [sc.Stereo {}; 4]
     var ret_in: [4]sc.Stereo = [sc.Stereo {}; 4]
     var master_dry = sc.Stereo {}
@@ -351,12 +487,13 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
     // 1. Process strips in topological order (sidechain detectors BEFORE dependents!)
     loop oi in 0..MAX_STRIPS {
         let s = self.strip_order[oi]
-        let cfg = self.strips[s]
+        self.strip_tap[s]=sc.Stereo {}
+        let cfg = &self.strips[s]
         if !cfg.active { continue }
         let rt = &self.rt[s]
 
         // Trim + polarity
-        let trim = sc.db_to_lin(cfg.trim_db) * (if cfg.polarity_invert { -1.0 } else { 1.0 })
+        let trim = (if cfg.trim_db==0.0 {1.0} else {sc.db_to_lin(cfg.trim_db)}) * (if cfg.polarity_invert { -1.0 } else { 1.0 })
         var sig = sc.Stereo { l: inputs[s].l * trim, r: inputs[s].r * trim }
 
         // Optional HPF (e.g. 105 Hz on RelayTeeth so sub stays uncluttered)
@@ -375,6 +512,12 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
             sig.l = rt.lpf_l.process(sig.l, p_lpf, cfg.post_lpf_q, sr_f, sc.FilterMode.Lowpass)
             sig.r = rt.lpf_r.process(sig.r, p_lpf, cfg.post_lpf_q, sr_f, sc.FilterMode.Lowpass)
         }
+
+        let chain=cfg.effects
+        if chain!=null{sig=chain.tick(sig,if cfg.sidechain_strip>=0{self.rt[cfg.sidechain_strip].det_level}else{-1.0})}
+        let rack=cfg.insert
+        if rack!=null {sig=rack.process(sig,sr_f)}
+        if rt.delay>0 {sig=self.compensation[s].tick(sig)}
 
         // Capture detector level BEFORE mute/fader so silent triggers & soloed bass work!
         rt.det_level = m.max_f64(m.abs_f64(sig.l), m.abs_f64(sig.r))
@@ -395,10 +538,20 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
 
         // Stem isolation mask (keeps sidechains & detectors 100% active while muting audible contribution!)
         let audible_in_stem = !self.stem_only_returns && ((self.stem_strip_mask < 0) || ((self.stem_strip_mask & (1 << s)) != 0))
-        let muted = cfg.mute || cfg.silent_key_only || (any_solo && !cfg.solo && !cfg.solo_safe)
+        var muted = cfg.mute || cfg.silent_key_only || (any_solo && !cfg.solo && !cfg.solo_safe)
+        if solo_groups!=0 && !cfg.solo_safe{
+            var group=cfg.group_idx
+            var keep=false
+            loop hop in 0..4{
+                if group<0{break}
+                if (solo_groups & (1<<group))!=0{keep=true;break}
+                group=self.groups[group].parent_group
+            }
+            if !keep{muted=true}
+        }
 
-        // Pre-fader aux sends (active even when fader is at -inf, suppressed only if silent_key_only or muted)
-        if !cfg.silent_key_only && !cfg.mute {
+        // Pre-fader aux sends (active even when fader is at -inf, respect solo isolation and silent keys)
+        if !muted {
             loop r in 0..MAX_RETURNS {
                 if cfg.send_pre[r] && cfg.send_lvl[r] > 1.0e-5 {
                     ret_in[r].l += sig.l * cfg.send_lvl[r]
@@ -427,6 +580,10 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
         rt.meter.rms_l = rt.meter.rms_l * 0.995 + (post.l * post.l) * 0.005
         rt.meter.rms_r = rt.meter.rms_r * 0.995 + (post.r * post.r) * 0.005
 
+        // Muted time must still drain both delay lines.
+        let print_in=if muted {sc.Stereo {}} else {post}
+        let routed=self.compensation[16+s].tick(print_in)
+        self.strip_tap[s]=self.tap_delay[s].tick(print_in)
         if !muted {
             // Post-fader aux sends (with optional continuous automation lane!)
             loop r in 0..MAX_RETURNS {
@@ -444,11 +601,11 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
             }
             if audible_in_stem {
                 if cfg.group_idx >= 0 {
-                    grp_bus[cfg.group_idx].l += post.l
-                    grp_bus[cfg.group_idx].r += post.r
+                    grp_bus[cfg.group_idx].l += routed.l
+                    grp_bus[cfg.group_idx].r += routed.r
                 } else {
-                    master_dry.l += post.l
-                    master_dry.r += post.r
+                    master_dry.l += routed.l
+                    master_dry.r += routed.r
                 }
             }
         }
@@ -458,12 +615,14 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
     loop oi in 0..MAX_GROUPS {
         let g = self.group_order[oi]
         let gcfg = self.groups[g]
-        if gcfg.mute { continue }
-        var gs = grp_bus[g]
+        var gs = if gcfg.mute {sc.Stereo {}} else {grp_bus[g]}
+        let chain=gcfg.effects;if chain!=null{gs=chain.tick(gs,-1.0)}
         if gcfg.drive > 0.001 { gs = sfx.saturate(gs, gcfg.drive) }
         if gcfg.comp_enabled { gs = self.group_comp[g].process(gs, -1.0, sr_f) }
         let gf = db_to_fader(gcfg.fader_db)
         gs.l *= gf; gs.r *= gf
+        self.group_tap[g]=self.tap_delay[16+g].tick(if gcfg.mute {sc.Stereo {}} else {gs})
+        if gcfg.mute { continue }
         self.group_meter[g].peak_l = m.max_f64(m.abs_f64(gs.l), self.group_meter[g].peak_l * 0.9995)
         self.group_meter[g].peak_r = m.max_f64(m.abs_f64(gs.r), self.group_meter[g].peak_r * 0.9995)
         if gcfg.parent_group >= 0 {
@@ -476,6 +635,7 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
     }
 
     // 3. Process 4 shared 100%-wet stereo returns (with 120 Hz HPF on reverb returns to keep low end clean!)
+    loop i in 0..4 {ret_in[i]=self.compensation[32+i].tick(ret_in[i])}
     var wet = sc.Stereo {}
     let r0 = self.ret_room.process(ret_in[0])
     let r1_raw = self.ret_hall.process(ret_in[1])
@@ -485,14 +645,22 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
     }
     let r2 = self.ret_delay.process(ret_in[2])
     let r3 = sfx.saturate(ret_in[3], 2.5)
-    if self.stem_include_returns {
-        wet.l = r0.l * self.ret_gain[0] + r1.l * self.ret_gain[1] + r2.l * self.ret_gain[2] + r3.l * self.ret_gain[3]
-        wet.r = r0.r * self.ret_gain[0] + r1.r * self.ret_gain[1] + r2.r * self.ret_gain[2] + r3.r * self.ret_gain[3]
+    self.return_tap=[r0,r1,r2,r3]
+    loop i in 0..4 {
+        let r=self.ret_fx[i]
+        if r!=null {self.return_tap[i]=r.tick(self.return_tap[i],-1.0)}
+        let send=sc.Stereo {l:self.return_tap[i].l*self.ret_gain[i],r:self.return_tap[i].r*self.ret_gain[i]}
+        self.return_print[i]=self.tap_delay[20+i].tick(send)
+        if self.stem_include_returns {
+            wet.l+=send.l
+            wet.r+=send.r
+        }
     }
 
     // 4. Master sum + optional nonlinear safety limiter (kept separate from pre-master additive stems!)
     let mf = db_to_fader(self.master_fader_db)
     var m_out = sc.Stereo { l: (master_dry.l + wet.l) * mf, r: (master_dry.r + wet.r) * mf }
+    let master=self.effects;if master!=null{m_out=master.tick(m_out,-1.0)}
     if self.master_limiter_on {
         m_out.l = self.master_dc_l.process(m_out.l)
         m_out.r = self.master_dc_r.process(m_out.r)
@@ -517,52 +685,14 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
 }
 
 // -----------------------------------------------------------------------------
-// Score-to-Mixer Bridge (each track renders to its own isolated PolySynth strip!)
+// Score-to-mixer bridge with a shared synth and isolated strip buses.
 
-type MixSchedEv = {
-    frame: i64 = 0,
-    is_on: bool = true,
-    note_id: i64 = 0,
-    track: i64 = 0,
-    pitch: i64 = 60,
-    vel: f64 = 0.8,
-    pan: f64 = 0.0,
-    cutoff_override: f64 = -1.0,
-    slide: bool = false,
-}
-
-fn sort_mix_evs(evs: *vec.Vec[MixSchedEv]) {
-    let n = evs.len
-    if n <= 1 { return }
-    var gap = n / 2
-    loop gap > 0 {
-        loop i in gap..n {
-            let tmp = evs.ptr[i]
-            var j = i
-            loop j >= gap {
-                let prev = evs.ptr[j - gap]
-                let less = (tmp.frame < prev.frame) || (tmp.frame == prev.frame && !tmp.is_on && prev.is_on)
-                if !less { break }
-                evs.ptr[j] = prev
-                j -= gap
-            }
-            evs.ptr[j] = tmp
-        }
-        gap /= 2
-    }
-}
-
-/// Render a multi-track `score.Score` through a configured `Mixer` where each track `0..15`
-/// drives its own isolated `PolySynth` into `Mixer` strip `t`.
-/// Enables real per-strip EQ, drive, external kick-to-bass sidechain ducking, shared wet
-/// returns, and exact additive pre-master stems!
-up fn render_score_mixed(
-    alloc: mem.Allocator,
-    sc_in: *score.Score,
-    mx: *Mixer,
-    tail_seconds: f64,
-    out_frames: *i64,
-) -> *f32 {
+/// Shared score performance into isolated tracks, followed by strip compensation.
+up fn render_score_checked(alloc: mem.Allocator, sc_in: *score.Score, mx: *Mixer, tail_seconds: f64, out_frames: *i64) -> *f32 ! MixErr {
+    out_frames.* = 0
+    if sc_in.tracks.len > MAX_STRIPS { return err(MixErr.InvalidStrip) }
+    loop i in 0..sc_in.tracks.len { mx.strips[i].active=true }
+    mx.compile_routing() catch |e| { return err(e) }
     let sr = mx.sr
     let total_ticks = sc_in.total_ticks()
     let end_sec = sc_in.tick_to_seconds(total_ticks) + tail_seconds
@@ -570,71 +700,27 @@ up fn render_score_mixed(
     if total_f < sr { total_f = sr }
     out_frames.* = total_f
 
-    let ntracks = if sc_in.tracks.len < MAX_STRIPS { sc_in.tracks.len } else { MAX_STRIPS }
-    let synths = mem.alloc_array[seng.PolySynth](alloc, MAX_STRIPS)
-    loop t in 0..MAX_STRIPS {
-        synths[t] = seng.PolySynth.init(alloc, sr, if t < ntracks { 16 } else { 1 })
-        synths[t].fx_enabled = false
-        if t < ntracks { mx.strips[t].active = true }
-    }
-    defer {
-        loop t in 0..MAX_STRIPS { synths[t].free() }
-        mem.free_array[seng.PolySynth](alloc, synths, MAX_STRIPS)
-    }
-
-    mx.compile_routing() catch {}
+    var plan=timeline.prepare(alloc,sc_in,sr,-1,mx.bank) catch {out_frames.*=0 return err(MixErr.InvalidRoute)}
+    defer plan.free()
     mx.clear_state()
-
-    var evs = vec.Vec.new[MixSchedEv](alloc)
-    defer evs.free()
-    loop i in 0..sc_in.notes.len {
-        let n = sc_in.notes.ptr[i]
-        if n.track < 0 || n.track >= ntracks { continue }
-        let tr = sc_in.tracks.ptr[n.track]
-        if tr.muted { continue }
-        let f_on = sc_in.tick_to_frame(n.start_tick, sr)
-        let f_off = sc_in.tick_to_frame(n.start_tick + n.dur_tick, sr)
-        let nid = i + 1
-        evs.push(MixSchedEv {
-            frame: f_on, is_on: true, note_id: nid, track: n.track,
-            pitch: n.pitch, vel: n.velocity * tr.gain, pan: sc.clamp(n.pan + tr.pan, -1.0, 1.0),
-            cutoff_override: n.cutoff_override, slide: n.slide,
-        })
-        evs.push(MixSchedEv { frame: f_off, is_on: false, note_id: nid, track: n.track, pitch: n.pitch })
-    }
-    sort_mix_evs(&evs)
-
-    let out = mem.alloc_array[f32](alloc, total_f * 2)
-    var tmp: [2]f32 = [0.0; 2]
-    var ins: [16]sc.Stereo = [sc.Stereo {}; 16]
-    var m_s = sc.Stereo {}
-    var ev_i: i64 = 0
-
-    loop f in 0..total_f {
-        loop ev_i < evs.len && evs.ptr[ev_i].frame <= f {
-            let e = evs.ptr[ev_i]
-            if e.is_on {
-                let tr = sc_in.tracks.ptr[e.track]
-                var p = seng.preset_by_index(tr.patch_idx)
-                if e.cutoff_override > 0.0 { p.cutoff_hz = e.cutoff_override }
-                if e.slide { p.play_mode = seng.PlayMode.Legato; p.glide_s = 0.055 }
-                let _ = synths[e.track].note_on_id(p, e.track, e.note_id, e.pitch, e.vel, e.pan)
-            } else {
-                synths[e.track].note_off_id(e.note_id)
-            }
-            ev_i += 1
-        }
-        loop t in 0..ntracks {
-            if synths[t].active_voice_count > 0 {
-                synths[t].render_frames(&tmp[0], 1, f)
-                ins[t] = sc.Stereo { l: tmp[0] as f64, r: tmp[1] as f64 }
-            } else {
-                ins[t] = sc.Stereo {}
-            }
-        }
+    let out=mem.alloc_array[f32](alloc,total_f*2)
+    var ins=[sc.Stereo{};16]
+    var m_s=sc.Stereo{}
+    loop f in 0..total_f+mx.latency_frames {
+        let _=plan.tick(mx.bank,&ins[0],true)
         mx.process_sample(&ins[0], &m_s, null)
-        out[f * 2] = m_s.l as f32
-        out[f * 2 + 1] = m_s.r as f32
+        let w=f-mx.latency_frames
+        if w>=0 {out[w*2]=m_s.l as f32; out[w*2+1]=m_s.r as f32}
     }
-    return out
+    return ok(out)
+}
+
+up fn render_score_mixed(
+    alloc: mem.Allocator,
+    sc_in: *score.Score,
+    mx: *Mixer,
+    tail_seconds: f64,
+    out_frames: *i64,
+) -> *f32 {
+    return render_score_checked(alloc,sc_in,mx,tail_seconds,out_frames) catch { panic("Invalid score mix. Use render_score_checked for recoverable errors.") }
 }

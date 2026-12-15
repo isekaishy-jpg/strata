@@ -1,0 +1,200 @@
+//! Playback state for arranged audio. A source file is decoded once per
+//! player, even when repeated or used by multiple overlapping regions.
+use std.mem
+use std.vec
+use std.fs
+use std.str as s
+use std.math as m
+use kit.synth.sampler as sm
+use kit.synth.core as d
+use kit.synth.values as v
+use kit.dsp.warp
+use kit.audio.stream_pool
+use kit.synth.assets
+use kit.dsp.recording as rec
+use kit.dsp.chain as fx
+use project
+use score
+
+type Source = {
+    parked: bool = false,
+    file: str = "",
+    pcm: sm.SampleData,
+}
+
+type Play = {
+    reader: i64 = -1,
+    held: d.Stereo = d.Stereo {  },
+    fade: f64 = 1.0,
+    source: i64,
+    first: i64,
+    end: i64,
+    rate: f64,
+    region: project.Audio,
+}
+
+up type Tape = {
+    frozen_mask: i64 = 0,
+    pool: ?*stream_pool.Pool = null,
+    alloc: mem.Allocator,
+    sources: vec.Vec[Source],
+    events: vec.Vec[Play],
+    rate: i64 = 48000,
+}
+
+up fn Tape.init(a: mem.Allocator, sr: i64) -> Tape {
+    return Tape { alloc: a, rate: sr, sources: vec.Vec.new[Source](a), events: vec.Vec.new[Play](a) }
+}
+
+up fn Tape.free(self: *Tape) {
+    loop i in 0..self.sources.len {
+        self.sources.ptr[i].pcm.free()
+    }
+    self.sources.free()
+    self.events.free()
+    let pool = self.pool
+    if pool != null {
+        pool.free()
+        self.pool = null
+    }
+}
+
+up fn Tape.load(self: *Tape, doc: *project.Document, song: *score.Score, offline: bool, issue: *v.Problem) -> bool {
+    let a = self.alloc
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    loop i in 0..doc.audio.len {
+        var q = doc.audio.ptr[i]
+        if !v.token(q.file) || q.track < 0 || q.track >= song.tracks.len || q.length <= 0 || q.start < 0 || q.offset < 0 || q.frames < 0 || q.fade_in < 0 || q.fade_out < 0 || !(q.gain >= 0.0 && q.gain <= 16.0) || q.stretch < 0 || q.stretch > 2 {
+            return issue.fail(i + 1, "Invalid audio region")
+        }
+        let begin = song.tick_to_frame(q.start, self.rate)
+        let end = song.tick_to_frame(q.start + q.length, self.rate)
+        var source = -1
+        loop k in 0..self.sources.len {
+            if self.sources.ptr[k].parked == (offline || q.stretch > 0) && s.eq(self.sources.ptr[k].file, q.file) {
+                source = k
+                break
+            }
+        }
+        if source < 0 {
+            let path = doc.media(&temp, q.file)
+            let size = fs.file_size(path) catch {
+                return issue.fail(i + 1, "Missing recorded take")
+            }
+            let pcm = if size > 8388608 && !offline && q.stretch == 0 {
+                if self.pool == null {
+                    self.pool = stream_pool.create(a)
+                }
+                let pool = self.pool
+                if pool == null {
+                    return false
+                }
+                let file = pool.acquire(path, assets.digest(&temp, path))
+                if file == null {
+                    return issue.fail(i + 1, "Cannot prepare streaming recording")
+                }
+                sm.SampleData { alloc: a, stream: file, frames: file.frames, channels: file.ch, sample_rate: file.sr }
+            } else if size > 8388608 { sm.SampleData.disk_file(a, path, true) catch {
+                return issue.fail(i + 1, "Cannot stream recording")
+            } } else { sm.SampleData.load(a, path) catch {
+                return issue.fail(i + 1, "Cannot read recording")
+            } }
+            source = self.sources.len
+            self.sources.push(Source { file: q.file, pcm: pcm, parked: offline || q.stretch > 0 })
+        }
+        let pcm = &self.sources.ptr[source].pcm
+        if q.frames == 0 {
+            q.frames = pcm.frames - q.offset
+        }
+        if q.frames <= 0 || q.frames > pcm.frames - q.offset || end <= begin {
+            return issue.fail(i + 1, "Recording range exceeds source")
+        }
+        var rate = pcm.sample_rate as f64 / self.rate as f64
+        if q.stretch > 0 {
+            let original = pcm
+            let extract = rec.edit(a, original, rec.Edit { first: q.offset, end: q.offset + q.frames }, fx.Recipe {  }, self.rate)
+            if extract == null {
+                return issue.fail(i + 1, "Cannot extract warp source")
+            }
+            var part: sm.SampleData = extract
+            defer part.free()
+            var map = warp.Map { rhythm: q.stretch == 2 }
+            if q.anchors < 0 || q.anchors > 16 {
+                return issue.fail(i + 1, "Too many region anchors")
+            }
+            loop j in 0..q.anchors {
+                let pos = q.source[j] * self.rate / pcm.sample_rate
+                let dest = song.tick_to_frame(q.start + q.tick[j], self.rate) - begin
+                if !map.add(pos, dest) {
+                    return issue.fail(i + 1, "Invalid warp marker")
+                }
+            }
+            if !map.add(part.frames, end - begin) {
+                return issue.fail(i + 1, "Invalid end anchor")
+            }
+            let rendered = map.render(a, &part)
+            if rendered == null {
+                return issue.fail(i + 1, "Time ratio outside stretch range")
+            }
+            source = self.sources.len
+            self.sources.push(Source { pcm: rendered })
+            q.offset = 0
+            q.frames = end - begin
+            rate = 1.0
+        }
+        let stream = self.sources.ptr[source].pcm.stream
+        self.events.push(Play { reader: if stream == null { -1 } else { stream.reader() }, source: source, first: begin, end: end, rate: rate, region: q })
+    }
+    return true
+}
+
+up fn Tape.mix(self: *Tape, bus: *d.Stereo, frame: i64) {
+    loop i in 0..self.events.len {
+        let e = &self.events.ptr[i]
+        if (self.frozen_mask & 1 << e.region.track) != 0 { continue }
+        if frame < e.first || frame >= e.end {
+            if frame >= e.first - 8192 && frame < e.first && (frame & 255) == 0 {
+                let disk = self.sources.ptr[e.source].pcm.stream
+                if disk != null {
+                    disk.request(e.region.offset)
+                }
+            }
+            continue
+        }
+        let src = &self.sources.ptr[e.source].pcm
+        let q = &e.region
+        var t = (frame - e.first) as f64 * e.rate
+        if t >= q.frames as f64 {
+            if !q.repeat {
+                continue
+            }
+            t -= m.floor(t / q.frames as f64) * q.frames as f64
+        }
+        let stream = src.stream
+        if stream != null {
+            stream.follow(e.reader, q.offset + t as i64, e.rate, q.offset, q.offset + q.frames, q.repeat)
+        }
+        var y = src.slice(q.offset as f64 + t, e.rate, 2, q.offset, q.offset + q.frames, q.repeat)
+        if stream != null {
+            if !stream.ready(q.offset + t as i64) {
+                e.fade = m.max_f64(0.0, e.fade - 0.015625)
+                y = e.held
+            } else {
+                e.fade = m.min_f64(1.0, e.fade + 0.015625)
+                e.held = y
+            }
+            y.l *= e.fade
+            y.r *= e.fade
+        }
+        var gain = q.gain
+        if q.fade_in > 0 && frame - e.first < q.fade_in {
+            gain *= m.sin(0.5 * d.PI * (frame - e.first) as f64 / q.fade_in as f64)
+        }
+        if q.fade_out > 0 && e.end - frame <= q.fade_out {
+            gain *= m.sin(0.5 * d.PI * (e.end - 1 - frame) as f64 / q.fade_out as f64)
+        }
+        bus[q.track].l += gain * y.l
+        bus[q.track].r += gain * y.r
+    }
+}

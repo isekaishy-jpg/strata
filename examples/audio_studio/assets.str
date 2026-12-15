@@ -1,0 +1,116 @@
+//! Generate original acoustic models at several strike energies and keys.
+//! Production builds ship the PCM, so auditioning does not rely on regeneration.
+use std.mem
+use std.math as m
+use std.fmt
+use std.fs
+use kit.synth.core as d
+use kit.synth.source as file
+use kit.synth.factory
+
+fn acoustic(a: mem.Allocator, x: *f32, key: i64, hard: bool) {
+    let sr = 48000.0
+    let f = 440.0 * m.pow_f64(2.0, (key as f64 - 69.0) / 12.0)
+    let body = if hard { 0.026 } else { 0.012 }
+    let name = if hard { "forte" } else { "felt" }
+    let length = 115200
+    var rng = d.NoiseGen.init(key as u64 + 17)
+    var action = d.Svf {  }
+    loop i in 0..length {
+        let t = i as f64 / sr
+        let click = action.process(rng.white(), if hard { 3150.0 } else { 950.0 }, 1.1, sr, d.FilterMode.Bandpass) * m.exp(-68.0 * t)
+        x[i] = (click * body) as f32
+    }
+    loop j in 1..27 {
+        let k = j as f64
+        let partial = f * k * m.sqrt(1.0 + 0.00022 * k * k)
+        if partial > 18500.0 {
+            break
+        }
+        let amplitude = m.sin(0.394 * k) * 0.56 / m.pow_f64(k, if hard { 1.08 } else { 1.56 })
+        let decay = 0.8 + f * 0.0016 + k * (if hard { 0.22 } else { 0.39 })
+        var g = amplitude
+        let fall = m.exp(-decay / sr)
+        var phase = 0.0
+        let step = d.TAU * partial / sr
+        loop i in 0..length {
+            let pulse = m.sin(phase) + 0.48 * m.sin(phase * 0.9991) + 0.31 * m.sin(phase * 1.0013)
+            x[i] = (x[i] as f64 + pulse * g) as f32
+            phase += step
+            g *= fall
+        }
+    }
+    loop i in 0..length {
+        x[i] = (x[i] as f64 * d.smoothstep(i as f64 / (if hard { 94.0 } else { 290.0 })) * d.smoothstep((length - i) as f64 / 9100.0)) as f32
+    }
+    let path = fmt.format(a, "kit/synth/factory/keys/atrium/{}-{}.wav", name, key)
+    let _ = file.write_wav_f32(a, path, x, length, 1, 48000, -2.0) catch {
+        panic("Cannot write piano asset")
+    }
+}
+
+// Evolving vowel formants over a detuned three-voice cluster.
+fn choir(a: mem.Allocator, x: *f32) {
+    let n = 115200
+    loop i in 0..n {
+        x[i] = 0.0
+    }
+    loop j in 1..56 {
+        let k = j as f64
+        let hz = k * 184.9972
+        let a1 = (hz - 780.0) / 126.0
+        let a2 = (hz - 1130.0) / 177.0
+        let b1 = (hz - 340.0) / 99.0
+        let b2 = (hz - 1980.0) / 195.0
+        let c = (hz - 2850.0) / 208.0
+        let air = 0.58 / k + 0.23 * m.exp(-c * c)
+        let low = (air + m.exp(-a1 * a1) + 0.55 * m.exp(-a2 * a2)) / m.sqrt(k)
+        let high = (air + m.exp(-b1 * b1) + 0.63 * m.exp(-b2 * b2)) / m.sqrt(k)
+        loop i in 0..n {
+            let t = i as f64 / 48000.0
+            let phase = d.TAU * hz * (t + 0.00012 * m.sin(30.7 * t)) + k * k
+            let v = m.sin(phase) + 0.49 * m.sin(phase * 1.0041 + 1.7) + 0.39 * m.sin(phase * 0.9945 + 3.0)
+            let blend = 0.5 - 0.5 * m.cos(d.TAU * t / 2.4)
+            x[i] = (x[i] as f64 + v * (low + (high - low) * blend)) as f32
+        }
+    }
+    loop i in 0..n {
+        x[i] = (x[i] as f64 * d.smoothstep(i as f64 / 7500.0) * d.smoothstep((n - i) as f64 / 14000.0)) as f32
+    }
+    let _ = file.write_wav_f32(a, "kit/synth/factory/pads/vapour/vowel.wav", x, n, 1, 48000, -2.0) catch {
+        panic("Cannot write choir asset")
+    }
+}
+
+up fn main() -> i64 {
+    var temp = mem.Arena.new(&mem.heap)
+    defer temp.destroy()
+    let a = &temp
+    let buf = mem.alloc_array[f32](a, 115200)
+    choir(a, buf)
+    loop i in 0..6 {
+        acoustic(a, buf, 36 + i * 9, false)
+        acoustic(a, buf, 36 + i * 9, true)
+    }
+    let names = ["skin-a", "skin-b", "wire-a", "wire-b", "shut", "open", "damper"]
+    loop j in 0..7 {
+        var rng = d.NoiseGen.init(880 + j as u64)
+        let n = if j == 6 { 4800 } else { 36000 }
+        var drum = d.Svf {  }
+        let f = if j < 2 { 61.0 + j as f64 } else { 188.0 + j as f64 }
+        loop i in 0..n {
+            let t = i as f64 / 48000.0
+            let pitch = d.TAU * (f * t + (1.0 - m.exp(-102.0 * t)) * 0.96)
+            let a0 = m.sin(pitch) * m.exp(-t * 10.0) + 0.35 * m.sin(1.593 * pitch) * m.exp(-t * 23.0) + 0.22 * m.sin(pitch * 2.135) * m.exp(-t * 40.0)
+            let noise = drum.process(rng.white(), if j < 2 { 1640.0 } else if j < 4 { 2560.0 } else if j == 6 { 870.0 } else { 7200.0 }, 0.95, 48000.0, d.FilterMode.Bandpass)
+            let air = if j < 2 { 0.29 * m.exp(-t * 118.0) } else if j < 4 { 1.4 * m.exp(-t * 16.0) } else if j == 5 { m.exp(-t * 6.0) } else { m.exp(-t * 56.0) }
+            let hit = if j < 4 { a0 } else if j == 6 { 0.4 * m.sin(pitch * 0.44) * m.exp(-t * 48.0) } else { 0.12 * (m.sin(55541.0 * t) + m.sin(48530.0 * t)) * air }
+            buf[i] = ((hit + noise * air) * d.smoothstep(i as f64 / 24.0) * d.smoothstep((n - i) as f64 / 720.0)) as f32
+        }
+        let path = if j == 6 { "kit/synth/factory/keys/atrium/damper.wav" } else { fmt.format(a, "kit/synth/factory/drums/room/{}.wav", names[j]) }
+        let _ = file.write_wav_f32(a, path, buf, n, 1, 48000, -1.0) catch {
+            panic("Cannot write drum asset")
+        }
+    }
+    return 0
+}

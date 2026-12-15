@@ -1,0 +1,1163 @@
+//! Per-note state and DSP. Allocate voices before rendering.
+use std.math as m
+use kit.dsp.material
+use core
+use sampler
+use graph
+use motion as mo
+use stack
+use timbre
+use percussion as drum
+use kit.synth.patch.Patch
+use kit.synth.patch.EngineKind
+use kit.synth.patch.PlayMode
+
+let KS_MAX: i64 = 2048 // supports down to ~23 Hz at 48 kHz
+
+up type Voice = {
+    shell: material.Shell = material.Shell {  },
+    partner: [2048]f32 = [0.0; 2048],
+    bridge: f64 = 0.0,
+    dispersion: f64 = 0.0,
+    second: f64 = 1.0,
+    timing: [12]f64 = [0.0; 12],
+    tone: timbre.State = timbre.State {  },
+    wait_frames: i64 = 0,
+    note_seed: u64 = 0,
+    op_segments: [4]core.Env = [core.Env {  }; 4],
+    op_tune: [4]f64 = [1.0; 4],
+    base_ratio: f64 = 1.0,
+    hp: [2]f64 = [0.0; 2],
+    hp_alpha: f64 = 0.0,
+    foundation: f64 = 0.0,
+    slot: i64 = 0,
+    active: bool = false,
+    body: material.Body = material.Body {  },
+    note_random: f64 = 0.0,
+    tuning: f64 = 1.0,
+    glide_left: i64 = 0,
+    glide_mul: f64 = 1.0,
+    pressure: f64 = 0.0,
+    timbre: f64 = 0.0,
+    cloud: sampler.Cloud = sampler.Cloud {  },
+    releasing: bool = false,
+    sustained: bool = false,
+    motion_voice: mo.Voice = mo.Voice {  },
+    down: [2]stack.Down = [stack.Down {  }; 2],
+    fm_memory: [4]f64 = [0.0; 4],
+    stack_a: stack.State = stack.State {  },
+    stack_b: stack.State = stack.State {  },
+    master_phase: f64 = 0.0,
+    note_time: f64 = 0.0,
+    last_out: core.Stereo = core.Stereo {  },
+    tail: core.Stereo = core.Stereo {  },
+    tail_gain: f64 = 0.0,
+    stolen_fade: f64 = 0.0,
+    stolen_step: f64 = 0.0,
+    age: i64 = 0,
+    track_id: i64 = 0,
+    note_id: i64 = 0,
+    generation: u64 = 0,
+    note: i64 = 60,
+    vel: f64 = 0.8,
+    vel_gain: f64 = 0.8,
+    pan: f64 = 0.0,
+    pan_offset: f64 = 0.0,
+    pan_l: f64 = 0.7071,
+    pan_r: f64 = 0.7071,
+    osc2_ratio: f64 = 1.0,
+    target_hz: f64 = 261.63,
+    cur_hz: f64 = 261.63,
+    patch: Patch = Patch {  },
+    amp_env: core.Env = core.Env {  },
+    mod_env: core.Env = core.Env {  },
+    lfo: core.Lfo = core.Lfo {  },
+    osc1: core.Osc = core.Osc {  },
+    osc2: core.Osc = core.Osc {  },
+    foundation_osc: core.Osc = core.Osc{},
+    sub_osc: core.Osc = core.Osc {  },
+    rng: core.NoiseGen = core.NoiseGen {  },
+    svf: core.Svf = core.Svf {  },
+    svf_r: core.Svf = core.Svf {  },
+    ladder_r: core.LadderFilter = core.LadderFilter {  },
+    sample_rate_base: f64 = 1.0,
+    sample_root: f64 = 440.0,
+    grain_phase: f64 = 0.0,
+    grain_a: f64 = 0.0,
+    grain_b: f64 = 0.0,
+    grain_time: f64 = 0.0,
+    beat_age: f64 = 0.0,
+    ladder: core.LadderFilter = core.LadderFilter {  },
+    // FM / Additive / Modal phases & states
+    op_phase: [4]f64 = [0.0; 4],
+    op_env: [4]f64 = [0.0; 4],
+    op_mul: [4]f64 = [1.0; 4],
+    op4_prev: f64 = 0.0,
+    part_phase: [12]f64 = [0.0; 12],
+    part_env: [12]f64 = [0.0; 12],
+    part_mul: [12]f64 = [1.0; 12],
+    part_ratio: [12]f64 = [1.0; 12],
+    time_s: f64 = 0.0,
+    // Karplus-Strong circular delay line
+    ks_buf: [2048]f32 = [0.0; 2048],
+    ks_wr: i64 = 0,
+    ks_len: i64 = 128,
+    ks_lp: f64 = 0.0,
+    // Sampler cursor
+    zones: sampler.Zones = sampler.Zones {  },
+    samp_cur: sampler.SamplerCursor = sampler.SamplerCursor {  },
+    // Drum filter state
+    drum_lp: f64 = 0.0,
+    hit: drum.Hit = drum.Hit {  },
+}
+
+up fn Voice.trigger(self: *Voice, patch: Patch, note: i64, hz: f64, vel: f64, pan: f64, sr: f64, seed: u64, bank: ?*sampler.SampleBank, counters: *i64, legato_from_active: bool) {
+    self.patch = patch
+    self.active = true
+    self.releasing = false
+    self.sustained = false
+    self.stolen_fade = 0.0
+    self.age = 0
+    self.note = note
+    self.vel = core.clamp(vel, 0.01, 1.0)
+    self.vel_gain = m.pow_f64(self.vel, patch.vel_curve)
+    self.pan = core.clamp(pan + patch.pan, -1.0, 1.0)
+    let config = patch.controls
+    if !legato_from_active {
+        self.tone = timbre.State {  }
+        self.shell = material.Shell {  }
+        self.bridge = 0.0
+        self.dispersion = 0.0
+        self.wait_frames = 0
+        self.note_seed = seed
+        if config != null && config.spec.tone.seed > 0 {
+            self.note_seed = seed +% config.spec.tone.seed as u64
+            self.pan = core.clamp(self.pan + config.spec.tone.pan * timbre.random(self.note_seed, 11), -1.0, 1.0)
+            self.wait_frames = (config.spec.tone.delay * sr * (0.5 + 0.5 * timbre.random(self.note_seed, 17))) as i64
+        }
+    } else if config != null {
+        loop j in 0..config.spec.tone.used {
+            if config.spec.tone.modes[j].restart {
+                self.tone.modulation[j] = timbre.Generator {  }
+            }
+        }
+    }
+    let pg = core.pan_gains(self.pan)
+    self.pan_offset = 0.0
+    self.tuning = 1.0
+    self.pressure = 0.0
+    self.timbre = 0.0
+    self.pan_l = pg.l
+    self.pan_r = pg.r
+    self.base_ratio = 1.0
+    let settings = patch.controls
+    if settings != null {
+        let s = settings.spec
+        if s.tone.seed > 0 {
+            self.base_ratio = core.cents_to_ratio(s.tone.detune * timbre.random(self.note_seed, 31))
+        }
+        if s.color_curve != 1.0 {
+            self.vel = m.pow_f64(self.vel, s.color_curve)
+        }
+        self.base_ratio *= core.cents_to_ratio(s.cents + (s.tracking - 1.0) * (note as f64 - 60.0) * 100.0)
+    }
+    self.osc2_ratio = m.pow_f64(2.0, patch.osc2_semi / 12.0) * core.cents_to_ratio(patch.osc2_detune_cents)
+    self.glide_left = 0
+    self.target_hz = hz
+    self.note_time = 0.0
+    self.beat_age = 0.0
+    if !legato_from_active || patch.glide_s <= 0.0001 {
+        self.cur_hz = hz
+    }
+    if !legato_from_active {
+        self.time_s = 0.0
+        let nodes = patch.graph_pool
+        if nodes != null {
+            nodes[self.slot].reset()
+        }
+        self.rng = core.NoiseGen.init(seed)
+        let ctl = patch.controls
+        self.note_random = (seed & 65535) as f64 / 32767.5 - 1.0
+        if ctl != null && ctl.spec.physical.kind > 0 {
+            self.body = material.Body {  }
+            loop j in 0..KS_MAX {
+                self.ks_buf[j] = 0.0
+            }
+        }
+        var phase = 0.0
+        if ctl != null {
+            phase = ctl.spec.phase
+            if ctl.spec.sync && ctl.spec.lfo_beats > 0.0 {
+                phase += ctl.beat / ctl.spec.lfo_beats
+            }
+        }
+        self.lfo = core.Lfo.init(seed +% 1337, phase)
+        if patch.engine == EngineKind.Motion {
+            self.motion_voice.start(&self.patch.design, self.rng.unit())
+        }
+        self.osc1.reset(0.0)
+        self.osc2.reset(0.17)
+        self.sub_osc.reset(0.0)
+        self.svf.reset()
+        self.svf_r.reset()
+        self.ladder.reset()
+        self.ladder_r.reset()
+        loop k in 0..4 {
+            self.op_phase[k] = 0.0
+            self.op_env[k] = patch.fm_levels[k]
+            if ctl != null {
+                self.op_env[k] *= core.clamp(1.0 + ctl.spec.sensitivity[k] * (self.vel - 1.0) + ctl.spec.key_scale[k] * (note as f64 - 60.0) / 24.0, 0.0, 4.0)
+            }
+            self.op_mul[k] = m.exp(-patch.fm_decays[k] / sr)
+        }
+        self.op4_prev = 0.0
+        self.fm_memory = [0.0; 4]
+        self.down = [stack.Down {  }; 2]
+        if patch.engine == EngineKind.Stack {
+            self.stack_a.start(&self.patch.stack_a)
+            self.stack_b.start(&self.patch.stack_b)
+            self.master_phase = 0.0
+        }
+        let modal_base_ratios = [1.0, 2.0, 2.756, 3.98, 5.404, 6.95, 8.93, 11.2]
+        let modal_base_amps = [1.0, 0.55, 0.36, 0.24, 0.16, 0.11, 0.07, 0.04]
+        loop k in 0..12 {
+            self.part_phase[k] = 0.0
+            if patch.engine == EngineKind.Additive {
+                let harm = if patch.add_odd_only { (k * 2 + 1) as f64 } else { (k + 1) as f64 }
+                self.part_ratio[k] = harm * m.sqrt(m.max_f64(0.0, 1.0 + patch.add_inharm * harm * harm))
+                self.part_env[k] = 1.0 / m.pow_f64(harm, patch.add_tilt)
+                self.part_mul[k] = m.exp(-patch.add_decay_slope * k as f64 / sr)
+            } else if patch.engine == EngineKind.Modal && k < 8 {
+                self.part_ratio[k] = 1.0 + (modal_base_ratios[k] - 1.0) * patch.modal_spread
+                self.part_env[k] = modal_base_amps[k]
+                let dec = (1.0 + k as f64 * 0.65) / core.clamp(patch.modal_decay_s, 0.05, 8.0)
+                self.part_mul[k] = m.exp(-dec / sr)
+            } else if patch.engine == EngineKind.GrandPiano {
+                // Stiff-string inharmonic piano partials: f(n) = n * f0 * sqrt((1 + B*n^2)/(1 + B))
+                let n = (k + 1) as f64
+                let b_stiff = 0.00018 + 0.000012 * core.clamp((note - 36) as f64, 0.0, 60.0)
+                self.part_ratio[k] = n * m.sqrt((1.0 + b_stiff * n * n) / (1.0 + b_stiff))
+                let vel_tilt = core.lerp(2.1, 1.05, self.vel)
+                self.part_env[k] = 1.0 / m.pow_f64(n, vel_tilt)
+                let reg_scale = 0.65 + 0.025 * core.clamp((note - 36) as f64, 0.0, 54.0)
+                let dec = (0.42 + 0.45 * n * n * 0.14) * reg_scale
+                self.part_mul[k] = m.exp(-dec / sr)
+            } else if patch.engine == EngineKind.BowedEnsemble && k < 6 {
+                // 6-voice/harmonic bowed/breath ensemble with scattered initial phases (no attack spike!)
+                let dets = [-9.0, -3.5, 0.0, 3.8, 9.5, 1200.0]
+                self.part_phase[k] = self.rng.unit()
+                self.part_ratio[k] = core.cents_to_ratio(dets[k] * (0.4 + 0.6 * patch.add_tilt))
+                self.part_env[k] = if k == 5 { 0.12 } else { 0.28 }
+                self.part_mul[k] = 1.0
+            } else if patch.engine == EngineKind.Supersaw && k < 7 {
+                // 7-voice stereo supersaw with scattered phases (silky unison spread, no t=0 peak spike!)
+                let dets = [-22.0, -13.0, -5.5, 0.0, 5.5, 13.0, 22.0]
+                self.part_phase[k] = self.rng.unit()
+                self.part_ratio[k] = core.cents_to_ratio(dets[k] * (0.4 + 0.6 * patch.osc2_detune_cents / 12.0))
+                self.part_env[k] = if k == 3 { 0.34 } else { 0.22 }
+                self.part_mul[k] = 1.0
+            } else {
+                self.part_ratio[k] = 1.0
+                self.part_env[k] = 0.0
+                self.part_mul[k] = 1.0
+            }
+        }
+        self.foundation = 0.0
+        self.hp = [0.0; 2]
+        if ctl != null {
+            let cfg = ctl.spec
+            self.hp_alpha = 1.0 - m.exp(-core.TAU * cfg.crossover / sr)
+            self.foundation_osc.reset(cfg.sub_phase)
+            loop k in 0..4 {
+                let op = &cfg.operators[k]
+                if op.enabled {
+                    self.op_segments[k].trigger(op.envelope, true)
+                    self.op_tune[k] = core.cents_to_ratio(op.fine)
+                }
+            }
+            if cfg.phase_mode > 0 {
+                var start = cfg.start
+                if cfg.phase_mode == 2 {
+                    start += self.rng.unit()
+                }
+                if cfg.phase_mode == 3 {
+                    start += ctl.frame as f64 * hz / sr
+                }
+                start -= m.floor(start)
+                self.osc1.reset(start)
+                self.osc2.reset(start + cfg.spread * 0.5)
+                self.master_phase = start
+                loop k in 0..12 {
+                    let phase = start + cfg.spread * k as f64 * 0.381966011
+                    let wrapped = phase - m.floor(phase)
+                    if k < 4 {
+                        self.op_phase[k] = wrapped
+                    }
+                    if k < 7 {
+                        self.stack_a.phase[k] = wrapped
+                        self.stack_b.phase[k] = wrapped + patch.stack_b.phase
+                    }
+                    self.part_phase[k] = wrapped
+                }
+            }
+            if cfg.players > 0 {
+                loop j in 0..cfg.players {
+                    let u = timbre.random(self.note_seed, 100 + j)
+                    self.part_ratio[j] = core.cents_to_ratio(cfg.tune * u)
+                    self.timing[j] = cfg.human * (timbre.random(self.note_seed, 200 + j) + 1.0) * 0.5
+                    self.part_phase[j] = 0.5 * (1.0 + timbre.random(self.note_seed, 300 + j))
+                }
+            }
+            if cfg.tone.spectral {
+                loop j in 0..12 {
+                    let partial = &cfg.tone.partials[j]
+                    self.part_phase[j] = partial.phase
+                    self.part_ratio[j] = partial.ratio
+                    self.part_env[j] = 1.0
+                    self.part_mul[j] = m.exp(-partial.decay / sr)
+                }
+            }
+            if cfg.quality > 1 {
+                self.stack_a.enhanced = true
+                self.stack_b.enhanced = true
+                self.stack_a.previous_pm = 0.0
+                self.stack_b.previous_pm = 0.0
+                self.stack_b.last = [0.0; 7]
+                self.stack_b.correction = [0.0; 7]
+            }
+        }
+        self.drum_lp = 0.0
+        self.hit = drum.Hit { index: (seed & 3) as i64 }
+        self.amp_env.trigger(patch.amp_env, true)
+        self.mod_env.trigger(patch.mod_env, true)
+
+        // Initialize Karplus-Strong string excitation (band-limited noise burst + pick comb)
+        if patch.engine == EngineKind.PluckString {
+            var dlen = (sr / core.clamp(hz, 26.0, sr * 0.25)) as i64
+            if dlen < 8 {
+                dlen = 8
+            }
+            if dlen >= KS_MAX {
+                dlen = KS_MAX - 1
+            }
+            // Fractional reads and pitch bends may reach before the excitation.
+            loop i in dlen..KS_MAX {
+                self.ks_buf[i] = 0.0
+            }
+            self.ks_len = dlen
+            self.ks_wr = dlen
+            self.ks_lp = 0.0
+            let pick_off = core.clamp(patch.pluck_pick, 0.05, 0.5)
+            let comb_d = (dlen as f64 * pick_off) as i64
+            var prev = 0.0
+            let bright = core.clamp(patch.pluck_bright, 0.1, 0.99)
+            loop i in 0..dlen {
+                let n = self.rng.white()
+                prev = prev + bright * (n - prev)
+                self.ks_buf[i] = prev as f32
+            }
+            if comb_d > 0 && comb_d < dlen {
+                loop i in 0..dlen {
+                    let j = (i + dlen - comb_d) % dlen
+                    self.ks_buf[i] = (self.ks_buf[i] as f64 - 0.6 * self.ks_buf[j] as f64) as f32
+                }
+            }
+        }
+
+        if patch.engine == EngineKind.PluckString && ctl != null && ctl.spec.bridge > 0.0 {
+            self.second = core.cents_to_ratio(ctl.spec.course)
+            loop i in 0..KS_MAX {
+                self.partner[i] = self.ks_buf[i]
+            }
+        }
+
+        // Initialize Sampler cursor
+        let source = if patch.source != null { patch.source } else { bank }
+        if patch.engine == EngineKind.Sampler && source == null {
+            self.samp_cur.done = true
+        }
+        if patch.engine == EngineKind.Sampler && source != null {
+            let rr = patch.rotation
+            if source.layered {
+                if rr != null {
+                    self.zones.start(source, note, self.vel, sr, rr)
+                } else {
+                    self.zones.start(source, note, self.vel, sr, counters)
+                }
+                self.sample_root = hz
+                return
+            }
+            let ridx = if rr != null { source.select_with(note, self.vel, rr) } else { source.select_with(note, self.vel, counters) }
+            self.samp_cur.start(source, ridx, note, sr)
+            self.grain_a = self.samp_cur.pos
+            self.grain_b = self.grain_a
+            self.grain_time = self.grain_a
+            self.grain_phase = 0.0
+            self.cloud = sampler.Cloud {  }
+            if ctl != null {
+                self.cloud.window = ctl.spec.window
+                self.cloud.reverse = ctl.spec.reverse
+                self.cloud.pitch_random = ctl.spec.pitch_random
+                self.cloud.freeze = ctl.spec.freeze
+            }
+            self.sample_rate_base = self.samp_cur.rate
+            self.sample_root = hz
+        }
+    }
+}
+
+fn filter(s: *core.Svf, l: *core.LadderFilter, x: f64, hz: f64, q: f64, sr: f64, mode: core.FilterMode) -> f64 {
+    if mode == core.FilterMode.LadderLP {
+        return l.process(x, hz, q, sr)
+    }
+    return s.process(x, hz, q, sr, mode)
+}
+
+up fn Voice.render_sample(self: *Voice, sr: f64, pitch_bend_ratio: f64, mod_wheel: f64, wt_a: *core.WaveFrame, wt_b: *core.WaveFrame, bank: ?*sampler.SampleBank) -> core.Stereo {
+    let dt = 1.0 / sr
+    self.age += 1
+    self.foundation = 0.0
+    if self.wait_frames > 0 {
+        self.wait_frames -= 1
+        return core.Stereo {  }
+    }
+    self.time_s += dt
+
+    // Portamento glide
+    if self.glide_left > 0 {
+        self.cur_hz *= self.glide_mul
+        self.glide_left -= 1
+        if self.glide_left == 0 {
+            self.cur_hz = self.target_hz
+        }
+    } else if self.patch.glide_s > 0.0005 && m.abs_f64(self.cur_hz - self.target_hz) > 0.01 {
+        let g = 1.0 - m.exp(-dt / self.patch.glide_s)
+        self.cur_hz += (self.target_hz - self.cur_hz) * g
+    } else {
+        self.cur_hz = self.target_hz
+    }
+
+    let ctl = self.patch.controls
+    var rate = self.patch.lfo_rate_hz
+    if ctl != null {
+        self.beat_age += dt * ctl.bpm / 60.0
+        if ctl.spec.lfo_beats > 0.0 {
+            rate = ctl.bpm / (60.0 * ctl.spec.lfo_beats)
+        }
+    }
+    let lfo_val = if ctl != null && ctl.spec.used > 0 || self.patch.graph_pool != null || self.patch.design.matrix.count > 0 || self.patch.engine == EngineKind.Motion || self.patch.lfo_to_pitch_cents != 0.0 || self.patch.lfo_to_cutoff != 0.0 || self.patch.lfo_to_morph != 0.0 || mod_wheel > 0.001 { self.lfo.next(self.patch.lfo_shape, rate, dt) } else { 0.0 }
+    let vib_cents = (if self.patch.engine == EngineKind.BowedEnsemble { 0.0 } else { self.patch.lfo_to_pitch_cents }) + mod_wheel * 35.0
+    let vib_ratio = if vib_cents != 0.0 { 1.0 + lfo_val * vib_cents * 0.0005777895 } else { 1.0 }
+    let progress = if self.patch.bend_seconds > 0.0 { core.smoothstep(self.note_time / self.patch.bend_seconds) } else { 0.0 }
+    self.note_time += dt
+    let bend = if self.patch.bend_end != 0.0 { core.cents_to_ratio(progress * self.patch.bend_end) } else { 1.0 }
+    var hz = self.cur_hz * self.tuning * pitch_bend_ratio * vib_ratio * bend
+    let movement = progress * self.patch.macro_end
+    var cutoff_motion = lfo_val * self.patch.lfo_to_cutoff + movement * 1600.0 + self.patch.accent * 620.0
+    if self.patch.auto_release > 0.0 && self.note_time >= self.patch.auto_release && !self.releasing {
+        self.releasing = true
+        self.amp_env.release(self.patch.amp_env)
+        self.mod_env.release(self.patch.mod_env)
+    }
+    let beat_dt = if ctl != null { dt * ctl.bpm / 60.0 } else { dt * 2.0 }
+    let env = core.advance_envelope(&self.amp_env, &self.patch.amp_env, if self.patch.amp_env.beats { beat_dt } else { dt })
+    let menv = core.advance_envelope(&self.mod_env, &self.patch.mod_env, if self.patch.mod_env.beats { beat_dt } else { dt })
+    hz *= self.base_ratio
+    let root_hz = hz
+    if ctl != null && ctl.spec.drift > 0.0 {
+        hz *= core.cents_to_ratio(ctl.spec.drift * m.sin(self.time_s * 2.17 + self.note_random * 3.14))
+    }
+    let vel_gain = self.vel_gain * (1.0 + self.pressure * 0.6)
+    cutoff_motion += self.timbre * 2400.0
+
+    var sig_l = 0.0
+    var sig_r = 0.0
+
+    let eng = self.patch.engine
+    let cfg = &self.patch.design
+    var mod = mo.Controls {  }
+    var strike = 0.0
+    if ctl != null || cfg.matrix.count > 0 || eng == EngineKind.Motion {
+        if cfg.matrix.count > 0 || eng == EngineKind.Motion || self.patch.graph_pool != null {
+            strike = m.exp(-self.note_time * 27.0)
+        }
+        if cfg.matrix.count > 0 {
+            let src = mo.Controls { value: [0.0, env, menv, lfo_val, self.vel, (self.note as f64 - 48.0) / 24.0, cfg.macro + movement, self.patch.accent, strike, m.sin(core.TAU * self.time_s * cfg.rate2), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+            mod = cfg.matrix.eval(&src)
+        }
+        if ctl != null {
+            ctl.apply(&mod, self.beat_age)
+            if ctl.spec.used > 0 {
+                var source = [self.vel, (self.note as f64 - 60.0) / 48.0, env, menv, lfo_val, self.pressure, self.timbre, self.note_random, self.patch.accent, if self.releasing { 0.0 } else { 1.0 }, mod_wheel, if self.releasing { 1.0 } else { 0.0 }, m.sin(core.TAU * ctl.beat), 0.0, 0.0, 0.0]
+                loop j in 0..ctl.spec.tone.used {
+                    let g = &ctl.spec.tone.modes[j]
+                    let seconds = if g.common { ctl.frame as f64 * dt } else if g.restart { self.note_time } else { self.time_s }
+                    let beats = if g.common { ctl.beat } else { self.beat_age }
+                    source[13 + j] = self.tone.modulation[j].next(g, seconds, beats, self.note_seed, m.abs_f64(self.last_out.l) + m.abs_f64(self.last_out.r), dt)
+                }
+                ctl.route(&mod, &source[0])
+            }
+        }
+        if mod.value[mo.PITCH] != 0.0 {
+            hz *= core.cents_to_ratio(core.clamp(mod.value[mo.PITCH], -4800.0, 4800.0))
+        }
+        cutoff_motion += mod.value[mo.CUTOFF]
+    }
+    let res = core.clamp(self.patch.resonance + mod.value[mo.RESONANCE], 0.0, 16.0)
+    let nodes = self.patch.graph_pool
+    if nodes != null {
+        var params = [0.0; 16]
+        params[0] = hz
+        params[1] = env
+        params[2] = self.vel
+        params[3] = self.patch.cutoff_hz + menv * self.patch.filter_env_amt + cutoff_motion
+        params[4] = if self.releasing { 0.0 } else { 1.0 }
+        params[5] = menv
+        params[6] = self.note as f64
+        params[7] = strike
+        params[8] = res
+        params[9] = lfo_val
+        params[10] = self.patch.accent
+        params[11] = self.pressure
+        params[12] = self.timbre
+        params[13] = self.note_random
+        params[14] = mod_wheel
+        if ctl != null {
+            params[15] = ctl.beat
+        }
+        let x = graph.eval_plan_sample(&nodes[self.slot], &params[0])
+        sig_l = x.l * env
+        sig_r = x.r * env
+    } else if eng == EngineKind.Motion {
+        let cut = self.patch.cutoff_hz + menv * self.patch.filter_env_amt + self.patch.vel_to_cutoff * self.vel + cutoff_motion
+        let x = self.motion_voice.play(cfg, &self.ks_buf[0], hz, sr, cut, res, self.patch.osc2_detune_cents, cfg.drive + mod.value[mo.DRIVE], cfg.warp + mod.value[mo.WARP], self.patch.wt_morph + mod.value[mo.SCAN], cfg.spread + mod.value[mo.SPREAD], strike, self.time_s, self.rng.white(), lfo_val, self.patch.accent, self.vel)
+        // Motion's internal colour is intrinsic. A non-default mode
+        // selects an independent post-filter, including for the acid model.
+        if self.patch.filter_mode == core.FilterMode.Lowpass {
+            sig_l = x.l * env
+            sig_r = x.r * env
+        } else {
+            sig_l = filter(&self.svf, &self.ladder, x.l, cut, res, sr, self.patch.filter_mode) * env
+            sig_r = filter(&self.svf_r, &self.ladder_r, x.r, cut, res, sr, self.patch.filter_mode) * env
+        }
+    } else if eng == EngineKind.Subtractive || eng == EngineKind.PhaseDist {
+        let pw = if eng == EngineKind.PhaseDist { core.clamp(self.patch.pw * (0.25 + 0.75 * menv), 0.02, 0.98) } else { core.clamp(self.patch.pw + lfo_val * self.patch.lfo_to_morph * 0.3, 0.08, 0.92) }
+        let s1 = self.osc1.next(self.patch.osc1, hz, sr, pw)
+        let hz2 = hz * self.osc2_ratio
+        let s2 = if self.patch.osc2_mix > 0.001 { self.osc2.next(self.patch.osc2, hz2, sr, pw) } else { 0.0 }
+        let sub = if self.patch.sub_mix > 0.001 { self.sub_osc.next(core.OscShape.Sine, hz * 0.5, sr, 0.5) * self.patch.sub_mix } else { 0.0 }
+        let nz = if self.patch.noise_mix > 0.001 { self.rng.pink() * self.patch.noise_mix } else { 0.0 }
+        let raw = s1 * (1.0 - self.patch.osc2_mix * 0.5) + s2 * self.patch.osc2_mix + sub + nz
+        let track_hz = hz * self.patch.key_track * 2.0
+        let cut = core.clamp(self.patch.cutoff_hz + track_hz + menv * self.patch.filter_env_amt + self.vel * self.patch.vel_to_cutoff + cutoff_motion, 40.0, sr * 0.44)
+        var flt = raw
+        if self.patch.filter_mode == core.FilterMode.LadderLP {
+            flt = self.ladder.process(raw, cut, res, sr)
+        } else {
+            flt = self.svf.process(raw, cut, res, sr, self.patch.filter_mode)
+        }
+        sig_l = flt * env
+        sig_r = sig_l
+    } else if eng == EngineKind.Additive {
+        var sum = 0.0
+        var power = 0.0
+        loop k in 0..12 {
+            let p_hz = hz * self.part_ratio[k]
+            if p_hz >= sr * 0.45 || p_hz <= 0.0 {
+                continue
+            }
+            self.part_phase[k] += p_hz * dt
+            if self.part_phase[k] >= 1.0 {
+                self.part_phase[k] -= 1.0
+            }
+            let amp = self.part_env[k]
+            self.part_env[k] = amp * self.part_mul[k]
+            var y = m.sin(core.TAU * self.part_phase[k])
+            if ctl != null && ctl.spec.tone.spectral {
+                let p = &ctl.spec.tone.partials[k]
+                let g = core.lerp(p.level, p.destination, core.clamp(menv + mod.value[47], 0.0, 1.0))
+                power += g * g
+                y = core.lerp(y, self.rng.white(), p.noise) * g * (if p.attack > 0.0 { core.smoothstep(self.note_time / p.attack) } else { 1.0 })
+            }
+            sum += amp * y
+        }
+        if power > 0.0 {
+            sum /= m.sqrt(m.max_f64(0.25, power))
+        }
+        sig_l = sum * env * 0.75
+        sig_r = sig_l
+    } else if eng == EngineKind.Fm4Op {
+        var e: [4]f64 = [0.0; 4]
+        var delta = [0.0; 4]
+        loop k in 0..4 {
+            delta[k] = hz * self.patch.fm_ratios[k] * dt
+            if ctl != null && ctl.spec.operators[k].enabled {
+                let op = &ctl.spec.operators[k]
+                delta[k] = (if op.hz > 0.0 { op.hz * dt } else { delta[k] }) * self.op_tune[k]
+            }
+            self.op_phase[k] += delta[k]
+            if self.op_phase[k] >= 1.0 {
+                self.op_phase[k] -= m.floor(self.op_phase[k])
+            }
+            e[k] = self.op_env[k]
+            if ctl == null || !ctl.spec.operators[k].enabled {
+                self.op_env[k] = e[k] * self.op_mul[k]
+            }
+            if ctl != null {
+                e[k] *= core.clamp(1.0 + mod.value[19 + k], 0.0, 9.0)
+                if ctl.spec.operators[k].enabled {
+                    let op = &ctl.spec.operators[k]
+                    let seg = &self.op_segments[k]
+                    if self.releasing && seg.stage != core.EnvStage.Release {
+                        seg.release(op.envelope)
+                    }
+                    e[k] *= core.advance_envelope(seg, &op.envelope, if op.envelope.beats { beat_dt } else { dt })
+                    continue
+                }
+                if ctl.spec.attack[k] > 0.0 {
+                    e[k] *= core.smoothstep(self.note_time / ctl.spec.attack[k])
+                }
+                if self.releasing && ctl.spec.release[k] > 0.0 {
+                    self.op_env[k] *= m.exp(-6.0 * dt / ctl.spec.release[k])
+                }
+            }
+        }
+        let op4 = m.sin(core.TAU * self.op_phase[3] + (self.patch.fm_feedback + mod.value[23]) * self.op4_prev) * e[3]
+        self.op4_prev = op4
+        let algo = self.patch.fm_algo
+        var out = 0.0
+        if algo == 6 {
+            var routing = self.patch.routing
+            if mod.value[23] != 0.0 {
+                loop i in 0..4 {
+                    routing.feedback[i] += mod.value[23]
+                }
+            }
+            var quality = 1
+            if ctl != null {
+                quality = ctl.spec.quality
+                loop i in 0..6 {
+                    let op = if i == 0 { 1 } else if i == 1 || i == 3 { 2 } else { 3 }
+                    routing.edge[i] = core.clamp((routing.edge[i] + mod.value[32 + i]) * ctl.spec.operators[op].index, -48.0, 48.0)
+                }
+                loop i in 0..4 {
+                    routing.output[i] = core.clamp((routing.output[i] + mod.value[38 + i]) * ctl.spec.operators[i].carrier, -12.0, 12.0)
+                    routing.feedback[i] = core.clamp(routing.feedback[i] + mod.value[42 + i], -12.0, 12.0)
+                }
+            }
+            if quality == 1 {
+                out = routing.run(&self.op_phase[0], &e[0], &self.fm_memory[0])
+            } else {
+                var samples = [0.0; 4]
+                loop j in 0..quality {
+                    var phi = self.op_phase
+                    loop i in 0..4 {
+                        phi[i] -= delta[i] * (quality - 1 - j) as f64 / quality as f64
+                    }
+                    samples[j] = routing.run(&phi[0], &e[0], &self.fm_memory[0])
+                }
+                out = self.down[0].process(&samples[0], quality)
+            }
+        } else if algo == 0 {
+            // Stack: 4 -> 3 -> 2 -> 1
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1] + op3) * e[1]
+            out = m.sin(core.TAU * self.op_phase[0] + op2) * e[0]
+        } else if algo == 1 {
+            // Dual-pair: (4 -> 3) + (2 -> 1)
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1]) * e[1]
+            let op1 = m.sin(core.TAU * self.op_phase[0] + op2) * e[0]
+            out = (op1 + op3) * 0.65
+        } else if algo == 2 {
+            // E-Piano: (4 -> 3) + (2 -> 1) with warm blend
+            let op2 = m.sin(core.TAU * self.op_phase[1]) * e[1]
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4) * e[2]
+            out = m.sin(core.TAU * self.op_phase[0] + op2 + op3) * e[0]
+        } else if algo == 3 {
+            // Bell: (4 -> 2) + (3 -> 1)
+            let op2 = m.sin(core.TAU * self.op_phase[1] + op4) * e[1]
+            let op3 = m.sin(core.TAU * self.op_phase[2]) * e[2]
+            let op1 = m.sin(core.TAU * self.op_phase[0] + op3) * e[0]
+            out = (op1 + op2 * 0.6) * 0.7
+        } else if algo == 4 {
+            // Organ: all parallel
+            let op3 = m.sin(core.TAU * self.op_phase[2]) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1]) * e[1]
+            let op1 = m.sin(core.TAU * self.op_phase[0]) * e[0]
+            out = (op1 + op2 + op3 + op4) * 0.35
+        } else {
+            // Bass: 4 -> 3 -> 2 -> 1 with lowpass warmth
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4 * 1.4) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1] + op3) * e[1]
+            out = self.svf.process(m.sin(core.TAU * self.op_phase[0] + op2) * e[0], self.patch.cutoff_hz, 0.9, sr, core.FilterMode.Lowpass)
+        }
+        sig_l = out * env
+        sig_r = sig_l
+    } else if eng == EngineKind.Stack {
+        let scan = menv * self.patch.wt_env_morph + lfo_val * self.patch.lfo_to_morph + mod.value[mo.SCAN]
+        let warp = mod.value[mo.WARP]
+        let width = mod.value[mo.SPREAD]
+        let freq_a = if mod.value[14] == 0.0 { hz } else { hz * core.cents_to_ratio(core.clamp(mod.value[14], -2400.0, 2400.0)) }
+        let freq_b = if mod.value[15] == 0.0 { hz } else { hz * core.cents_to_ratio(core.clamp(mod.value[15], -2400.0, 2400.0)) }
+        let quality = if ctl != null { ctl.spec.quality } else { 1 }
+        let rate = sr * quality as f64
+        var left = [0.0; 4]
+        var right = [0.0; 4]
+        loop j in 0..quality {
+            let a = self.stack_a.render(&self.patch.stack_a, freq_a, rate, scan + mod.value[10], warp + mod.value[12], width, 0.0, 0.0, false, wt_a, wt_b)
+            let sync = self.master_phase >= 1.0
+            if sync {
+                self.master_phase -= m.floor(self.master_phase)
+            }
+            let cross = (a.l + a.r) * 0.5 * core.clamp(self.patch.cross_pm + mod.value[18], -1.0, 1.0)
+            let b = self.stack_b.render(&self.patch.stack_b, freq_b, rate, scan + mod.value[11], warp + mod.value[13], width, cross, self.master_phase, sync && self.patch.sync_b, wt_a, wt_b)
+            self.master_phase += freq_a / rate
+            let mix = core.clamp(self.patch.osc2_mix + mod.value[16], 0.0, 1.0)
+            let ring = core.clamp(self.patch.ring_mix + mod.value[17], 0.0, 1.0)
+            left[j] = core.lerp(core.lerp(a.l, b.l, mix), a.l * b.l, ring)
+            right[j] = core.lerp(core.lerp(a.r, b.r, mix), a.r * b.r, ring)
+        }
+        let l = self.down[0].process(&left[0], quality)
+        let r = self.down[1].process(&right[0], quality)
+        let cutoff = self.patch.cutoff_hz + menv * self.patch.filter_env_amt + cutoff_motion + self.vel * self.patch.vel_to_cutoff
+        sig_l = env * filter(&self.svf, &self.ladder, l, cutoff, res, sr, self.patch.filter_mode)
+        sig_r = env * filter(&self.svf_r, &self.ladder_r, r, cutoff, res, sr, self.patch.filter_mode)
+    } else if eng == EngineKind.Wavetable {
+        let dt_p = core.clamp(hz * dt, 0.0, 0.45)
+        let p1 = self.osc1.phase
+        self.osc1.phase += dt_p
+        if self.osc1.phase >= 1.0 {
+            self.osc1.phase -= 1.0
+        }
+        let p2 = self.osc2.phase
+        self.osc2.phase += dt_p * core.cents_to_ratio(self.patch.osc2_detune_cents)
+        if self.osc2.phase >= 1.0 {
+            self.osc2.phase -= 1.0
+        }
+        let morph = core.clamp(self.patch.wt_morph + menv * self.patch.wt_env_morph + lfo_val * self.patch.lfo_to_morph + mod.value[mo.SCAN], 0.0, 1.0)
+        let a1 = wt_a.sample(p1, hz, sr)
+        let b1 = wt_b.sample(p1, hz, sr)
+        let a2 = wt_a.sample(p2, hz, sr)
+        let b2 = wt_b.sample(p2, hz, sr)
+        var w1 = core.lerp(a1, b1, morph)
+        var w2 = core.lerp(a2, b2, morph)
+        let tables = cfg.tables
+        if tables != null {
+            let amount = core.clamp(cfg.warp + mod.value[mo.WARP], 0.0, 1.0)
+            let effective = if ctl != null && ctl.spec.quality > 1 { hz * (1.0 + amount * 0.7) } else { hz }
+            w1 = tables.read(morph, p1 + amount * 0.11 * m.sin(core.TAU * p1), effective, sr)
+            w2 = tables.read(morph, p2 + amount * 0.11 * m.sin(core.TAU * p2), effective * core.cents_to_ratio(self.patch.osc2_detune_cents), sr)
+        }
+        let cut = core.clamp(self.patch.cutoff_hz + menv * self.patch.filter_env_amt + cutoff_motion, 60.0, sr * 0.44)
+        let f1 = filter(&self.svf, &self.ladder, w1 * 0.65 + w2 * 0.35, cut, res, sr, self.patch.filter_mode)
+        sig_l = f1 * env
+        sig_r = (f1 * 0.85 + w2 * 0.15) * env
+    } else if eng == EngineKind.PluckString {
+        // Karplus-Strong fractional delay line with LP damping
+        let exact_len = core.clamp(sr / core.clamp(hz, 26.0, sr * 0.25), 4.0, (KS_MAX - 2) as f64)
+        let d_int = exact_len as i64
+        let frac = exact_len - d_int as f64
+        var i0 = self.ks_wr - d_int
+        if i0 < 0 {
+            i0 += KS_MAX
+        }
+        var i1 = i0 - 1
+        if i1 < 0 {
+            i1 += KS_MAX
+        }
+        let raw = self.ks_buf[i0] as f64 + (self.ks_buf[i1] as f64 - self.ks_buf[i0] as f64) * frac
+        let damp = core.clamp(self.patch.pluck_damp + mod.value[24], 0.02, 0.90)
+        self.ks_lp = core.sanitize(self.ks_lp + (1.0 - damp) * (raw - self.ks_lp))
+        let fb = if self.releasing { 0.975 } else { 0.9965 }
+        self.ks_buf[self.ks_wr] = core.clamp(self.ks_lp * fb + (if mod.value[25] != 0.0 { self.rng.white() * mod.value[25] * 0.025 } else { 0.0 }), -4.0, 4.0) as f32
+        if ctl != null && ctl.spec.bridge > 0.0 {
+            let span = core.clamp(exact_len / self.second, 4.0, (KS_MAX - 2) as f64)
+            let k = (self.ks_wr + KS_MAX - span as i64) % KS_MAX
+            let picked = core.lerp(self.partner[k] as f64, self.partner[(k + KS_MAX - 1) % KS_MAX] as f64, span - m.floor(span))
+            let s = ctl.spec.stiffness
+            let wave = self.dispersion - s * picked
+            self.dispersion = picked + s * wave
+            self.bridge += (1.0 - damp) * (wave - self.bridge)
+            let exchange = 0.045 * ctl.spec.bridge * (self.bridge - self.ks_lp)
+            self.partner[self.ks_wr] = core.clamp((self.bridge - exchange) * 0.996, -4.0, 4.0) as f32
+            self.ks_buf[self.ks_wr] += exchange as f32
+        }
+        self.ks_wr += 1
+        if self.ks_wr >= KS_MAX {
+            self.ks_wr = 0
+        }
+        sig_l = self.ks_lp * env * 1.4
+        sig_r = sig_l
+        if ctl != null && ctl.spec.bridge > 0.0 {
+            sig_l += self.bridge * env * ctl.spec.bridge * 0.52
+            sig_r += self.bridge * env * ctl.spec.bridge * 0.74
+        }
+        if self.time_s > 4.5 && m.abs_f64(self.ks_lp) < 1.0e-5 {
+            self.active = false
+        }
+    } else if eng == EngineKind.Modal {
+        // 8-mode damped resonator bank (glass, marimba, metal, bell, wood)
+        let t = self.time_s
+        var sum = 0.0
+        loop k in 0..8 {
+            let mhz = hz * self.part_ratio[k]
+            if mhz >= sr * 0.45 {
+                break
+            }
+            self.part_phase[k] += mhz * dt
+            if self.part_phase[k] >= 1.0 {
+                self.part_phase[k] -= 1.0
+            }
+            let amp = self.part_env[k]
+            self.part_env[k] = amp * self.part_mul[k]
+            if mod.value[24] != 0.0 {
+                self.part_env[k] = amp * core.clamp(1.0 - (1.0 - self.part_mul[k]) * core.clamp(1.0 + mod.value[24] * 5.0, 0.02, 12.0), 0.0, 1.0)
+            }
+            sum += amp * m.sin(core.TAU * self.part_phase[k])
+        }
+        // Short mallet transient click
+        let click = if t < 0.006 { self.rng.white() * (1.0 - t * 166.0) * 0.35 } else { 0.0 }
+        sig_l = (sum * 0.6 + click * (1.0 + mod.value[25])) * env
+        sig_r = sig_l
+    } else if eng == EngineKind.Sampler {
+        let source = if self.patch.source != null { self.patch.source } else { bank }
+        if source != null && source.layered {
+            let y = self.zones.next(source, hz / self.sample_root, sr, self.releasing)
+            sig_l = y.l * env
+            sig_r = y.r * env
+            if self.zones.done {
+                self.active = false
+            }
+        } else if source != null && !self.samp_cur.done {
+            self.samp_cur.rate = self.sample_rate_base * (hz / self.sample_root)
+            var st = core.Stereo {  }
+            if ctl != null && ctl.spec.cloud {
+                let reg = &source.regions[self.samp_cur.region_idx]
+                let data = &source.samples[reg.sample_idx]
+                let g = ctl.spec
+                st = self.cloud.next(data, reg, sr, self.samp_cur.rate, g.grain_ms + mod.value[26], g.speed + mod.value[27], g.position + mod.value[28], g.jitter + mod.value[29], g.scatter + mod.value[30], g.density + mod.value[31], self.rng.white(), self.rng.white())
+            } else if ctl != null && ctl.spec.grain_ms > 0.0 {
+                // Two overlapping Hann grains. Position advances independently
+                // of read pitch. The sampler owns immutable PCM.
+                let reg = &source.regions[self.samp_cur.region_idx]
+                let data = &source.samples[reg.sample_idx]
+                let step = 1.0 / (0.001 * core.clamp(ctl.spec.grain_ms + mod.value[26], 4.0, 480.0) * sr)
+                let u = self.grain_phase
+                let weight = 0.5 - 0.5 * m.cos(core.TAU * u)
+                let end = if reg.end_frame > 0 && reg.end_frame <= data.frames { reg.end_frame } else { data.frames }
+                let length = (end - reg.start_frame) as f64
+                let a = if self.grain_a < end as f64 { data.slice(self.grain_a, self.samp_cur.rate, reg.quality, reg.start_frame, end, false) } else { core.Stereo {  } }
+                let b = if self.grain_b < end as f64 { data.slice(self.grain_b, self.samp_cur.rate, reg.quality, reg.start_frame, end, false) } else { core.Stereo {  } }
+                st = core.Stereo { l: core.lerp(b.l, a.l, weight) * reg.gain * (1.0 - m.max_f64(reg.pan, 0.0)), r: core.lerp(b.r, a.r, weight) * reg.gain * (1.0 + m.min_f64(reg.pan, 0.0)) }
+                self.grain_a += self.samp_cur.rate
+                self.grain_b += self.samp_cur.rate
+                self.grain_time += core.clamp(ctl.spec.speed + mod.value[27], 0.0, 8.0) * data.sample_rate as f64 / sr
+                self.grain_phase += step
+                if u < 0.5 && self.grain_phase >= 0.5 {
+                    self.grain_b = core.clamp(self.grain_time + mod.value[28] * length, reg.start_frame as f64, end as f64)
+                }
+                if self.grain_phase >= 1.0 {
+                    self.grain_a = core.clamp(self.grain_time + mod.value[28] * length, reg.start_frame as f64, end as f64)
+                    self.grain_phase -= 1.0
+                }
+                if self.grain_time >= end as f64 && self.grain_a >= end as f64 && self.grain_b >= end as f64 {
+                    self.samp_cur.done = true
+                }
+            } else {
+                st = self.samp_cur.next(source)
+            }
+            sig_l = st.l * env
+            sig_r = st.r * env
+        } else {
+            self.active = false
+        }
+    } else if eng == EngineKind.Hybrid {
+        // Hybrid: modal/noise strike transient + warm subtractive/wavetable body
+        let t = self.time_s
+        let strike = (m.sin(core.TAU * hz * 3.01 * t) * 0.4 + self.rng.pink() * 0.35) * m.exp(-32.0 * t)
+        let s1 = self.osc1.next(self.patch.osc1, hz, sr, self.patch.pw)
+        let s2 = wt_b.sample(self.osc2.phase, hz, sr)
+        self.osc2.phase += hz * core.cents_to_ratio(self.patch.osc2_detune_cents) * dt
+        if self.osc2.phase >= 1.0 {
+            self.osc2.phase -= 1.0
+        }
+        let cut = core.clamp(self.patch.cutoff_hz + menv * self.patch.filter_env_amt + cutoff_motion, 60.0, sr * 0.44)
+        let body = filter(&self.svf, &self.ladder, s1 * 0.55 + s2 * 0.45, cut, res, sr, self.patch.filter_mode)
+        sig_l = (body + strike * 0.6) * env
+        sig_r = (body * 0.92 + s2 * 0.08 + strike * 0.6) * env
+    } else if eng == EngineKind.GrandPiano {
+        // Concert Grand Piano: 12 stiff-string inharmonic partials + second detuned unison string
+        // + velocity-dependent felt hammer thump + soundboard resonance filter
+        let t = self.time_s
+        var sum_l = 0.0
+        var sum_r = 0.0
+        loop k in 0..12 {
+            let p_hz = hz * self.part_ratio[k]
+            if p_hz >= sr * 0.44 {
+                break
+            }
+            self.part_phase[k] += p_hz * dt
+            if self.part_phase[k] >= 1.0 {
+                self.part_phase[k] -= 1.0
+            }
+            let amp = self.part_env[k]
+            self.part_env[k] = amp * self.part_mul[k]
+            let s1 = m.sin(core.TAU * self.part_phase[k])
+            // Subtle second detuned string beating (0.9 cents) on lower 6 partials
+            let beat = if k < 6 { m.sin(core.TAU * (self.part_phase[k] + 0.00052 * (k + 1) as f64 * t)) } else { s1 }
+            sum_l += amp * (s1 * 0.65 + beat * 0.35)
+            sum_r += amp * (s1 * 0.35 + beat * 0.65)
+        }
+        // Felt hammer transient (velocity-brightened short lowpass noise + woody knock)
+        var hammer = if t < 0.018 {
+            let hn = self.rng.pink() * (0.18 + 0.55 * self.vel) * m.exp(-t * 240.0)
+            let knock = m.sin(core.TAU * (180.0 + self.vel * 260.0) * t) * 0.16 * m.exp(-t * 180.0)
+            hn + knock
+        } else {
+            0.0
+        }
+        if ctl != null {
+            hammer *= ctl.spec.hammer
+        }
+        let sb_cut = core.clamp(1400.0 + self.vel * 5200.0 + hz * 1.4, 400.0, sr * 0.44)
+        let flt_l = self.svf.process(sum_l * 0.85 + hammer, sb_cut, 0.78, sr, core.FilterMode.Lowpass)
+        let flt_r = self.svf_r.process(sum_r * 0.85 + hammer, sb_cut, 0.78, sr, core.FilterMode.Lowpass)
+        sig_l = flt_l * env
+        sig_r = flt_r * env
+    } else if eng == EngineKind.BowedEnsemble {
+        // Expressive bowed string / solo woodwind / French horn ensemble
+        let t = self.time_s
+        let vib_ramp = core.smoothstep((t - (if ctl != null { ctl.spec.physical.vibrato } else { 0.22 })) / 0.45)
+        let vib = m.sin(core.TAU * self.patch.lfo_rate_hz * t) * self.patch.lfo_to_pitch_cents * vib_ramp
+        let bhz = hz * (1.0 + vib * 0.0005777895)
+        var bl = 0.0
+        var br = 0.0
+        let count = if ctl != null && ctl.spec.players > 0 { ctl.spec.players } else { 5 }
+        loop k in 0..count {
+            var ph_hz = bhz * self.part_ratio[k]
+            if ctl != null && ctl.spec.players > 0 {
+                if t < self.timing[k] {
+                    continue
+                }
+                ph_hz *= 1.0 + 0.0017 * vib_ramp * m.sin((26.0 + k as f64) * t + k as f64)
+            }
+            self.part_phase[k] += ph_hz * dt
+            if self.part_phase[k] >= 1.0 {
+                self.part_phase[k] -= 1.0
+            }
+            let p = self.part_phase[k]
+            // Warm bowed saw/odd-harmonic blend (odd_only => hollow reed/woodwind!)
+            let w = if self.patch.add_odd_only { m.sin(core.TAU * p) + 0.34 * m.sin(core.TAU * 3.0 * p) + 0.14 * m.sin(core.TAU * 5.0 * p) } else { (2.0 * p - 1.0) * 0.55 + m.sin(core.TAU * p) * 0.55 + 0.22 * m.sin(core.TAU * 2.0 * p) }
+            if ctl != null && ctl.spec.players > 0 {
+                let seat = if count > 1 { ctl.spec.seats * (2.0 * k as f64 / (count - 1) as f64 - 1.0) } else { 0.0 }
+                let gain = core.smoothstep((t - self.timing[k]) / 0.012) * 0.52 / m.sqrt(count as f64)
+                bl += w * gain * (1.0 - seat)
+                br += w * gain * (1.0 + seat)
+                continue
+            }
+            let a = self.part_env[k]
+            if k % 2 == 0 {
+                bl += w * a
+            } else {
+                br += w * a
+            }
+        }
+        // Subtle bow-hair / breath chiff noise
+        let breath = self.rng.pink() * (self.patch.noise_mix + mod.value[25]) * (0.45 + 0.55 * m.exp(-t * 6.0))
+        let cut = core.clamp(self.patch.cutoff_hz + self.vel * self.patch.vel_to_cutoff + menv * self.patch.filter_env_amt + cutoff_motion, 180.0, sr * 0.42)
+        let fl = filter(&self.svf, &self.ladder, bl + br * 0.45 + breath, cut, res, sr, self.patch.filter_mode)
+        let fr = filter(&self.svf_r, &self.ladder_r, br + bl * 0.45 + breath, cut, res, sr, self.patch.filter_mode)
+        sig_l = fl * env
+        sig_r = fr * env
+    } else if eng == EngineKind.Supersaw {
+        // 7-voice stereo unison supersaw with mono center retention + ZDF filter
+        var sl = 0.0
+        var sr_v = 0.0
+        loop k in 0..7 {
+            let uhz = hz * self.part_ratio[k]
+            let dt_u = core.clamp(uhz * dt, 0.0, 0.45)
+            let p = self.part_phase[k]
+            self.part_phase[k] += dt_u
+            if self.part_phase[k] >= 1.0 {
+                self.part_phase[k] -= 1.0
+            }
+            var saw = 2.0 * p - 1.0 - core.poly_blep(p, dt_u)
+            let a = self.part_env[k]
+            if k == 3 {
+                sl += saw * a
+                sr_v += saw * a
+            } else if k < 3 {
+                sl += saw * a * 1.15
+                sr_v += saw * a * 0.55
+            } else {
+                sl += saw * a * 0.55
+                sr_v += saw * a * 1.15
+            }
+        }
+        let sub = if self.patch.sub_mix > 0.001 { self.sub_osc.next(core.OscShape.Sine, hz * 0.5, sr, 0.5) * self.patch.sub_mix } else { 0.0 }
+        let cut = core.clamp(self.patch.cutoff_hz + menv * self.patch.filter_env_amt + self.vel * self.patch.vel_to_cutoff + cutoff_motion, 120.0, sr * 0.44)
+        let fl = filter(&self.svf, &self.ladder, sl + sub, cut, res, sr, self.patch.filter_mode)
+        let fr = filter(&self.svf_r, &self.ladder_r, sr_v + sub, cut, res, sr, self.patch.filter_mode)
+        sig_l = fl * env
+        sig_r = fr * env
+    } else if self.patch.drum_kind >= 9 {
+        let x = self.hit.render(&self.patch.kit, self.patch.drum_kind - 9, hz, self.time_s, sr, self.rng.white(), self.vel, self.patch.drum_decay)
+        sig_l = x.l
+        sig_r = x.r
+        if self.time_s > self.patch.drum_decay * 6.5 {
+            self.active = false
+        }
+    } else {
+        // Drum synthesis
+        let t = self.time_s
+        let dk = self.patch.drum_kind
+        let dec = core.clamp(self.patch.drum_decay, 0.03, 2.5)
+        let nz = self.rng.white()
+        self.drum_lp += (nz - self.drum_lp) * (0.15 + 0.6 * self.patch.drum_tone)
+        var d = 0.0
+        if dk == 0 {
+            // Kick: tuned sub body + tight 28ms pitch drop + crisp 2.5ms transient click + soft-clip punch
+            let f_base = 44.0 + self.patch.drum_tone * 22.0
+            let sweep = 1.0 + 3.6 * m.exp(-52.0 * t) + 1.2 * m.exp(-160.0 * t)
+            self.op_phase[0] += f_base * sweep * dt
+            let body = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t / dec) * 1.25
+            let click_nz = self.svf.process(nz, 3400.0 + self.patch.drum_tone * 1800.0, 1.1, sr, core.FilterMode.Bandpass)
+            let click = (click_nz * 0.55 + m.sin(core.TAU * 1850.0 * t) * 0.25) * m.exp(-t * 420.0)
+            d = core.soft_clip((body + click) * 1.12)
+        } else if dk == 1 {
+            // Snare: tuned 190 Hz body + 2.2 kHz band-passed crack + tight gated snap
+            self.op_phase[0] += (185.0 + 75.0 * m.exp(-55.0 * t)) * dt
+            let body = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t * 24.0) * 0.62
+            let crack = self.svf.process(nz, 2200.0 + self.patch.drum_tone * 1200.0, 1.35, sr, core.FilterMode.Bandpass) * m.exp(-t / (dec * 0.85)) * 0.95
+            let air = (nz - self.drum_lp * 0.65) * m.exp(-t / dec) * 0.42
+            d = core.soft_clip((body + crack + air) * 1.08)
+        } else if dk == 2 {
+            // Brush snare
+            self.op_phase[0] += 190.0 * dt
+            d = (self.drum_lp * 1.1 + 0.3 * nz) * m.exp(-t / dec) + 0.32 * m.sin(core.TAU * self.op_phase[0]) * m.exp(-24.0 * t)
+        } else if dk == 3 || dk == 4 {
+            // Closed (3) / Open (4) Hi-Hat: 6-ratio metallic cymbal shimmer + 7 kHz HPF crisp noise
+            let hp = self.svf.process(nz, 6800.0 + self.patch.drum_tone * 1800.0, 0.85, sr, core.FilterMode.Highpass)
+            let metal = (m.sin(core.TAU * 800.0 * t) + m.sin(core.TAU * 1180.0 * t) + m.sin(core.TAU * 1690.0 * t) + m.sin(core.TAU * 2340.0 * t) + m.sin(core.TAU * 3190.0 * t) + m.sin(core.TAU * 4410.0 * t)) * 0.085
+            d = (hp * 0.78 + metal * 0.72) * m.exp(-t / dec)
+        } else if dk == 5 {
+            // Rimshot / Woodblock
+            d = (m.sin(core.TAU * 780.0 * t) * 0.6 + m.sin(core.TAU * 1580.0 * t) * 0.4 + nz * 0.25) * m.exp(-t / (dec * 0.4))
+        } else if dk == 6 {
+            // Tom
+            let f_tom = hz * (1.0 + 0.85 * m.exp(-26.0 * t))
+            self.op_phase[0] += f_tom * dt
+            d = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t / dec)
+        } else if dk == 8 {
+            // Transition FX: drum_tone >= 0.5 => Riser sweep; drum_tone < 0.5 => Cinematic SubDrop
+            if self.patch.drum_tone >= 0.5 {
+                let p = core.clamp(t / dec, 0.0, 1.0)
+                let sweep_hz = 260.0 + p * p * 5400.0
+                let env_r = (0.12 + 0.88 * p * p) * core.clamp(t / 0.015, 0.0, 1.0) * (1.0 - core.clamp((t - dec) / 0.03, 0.0, 1.0))
+                let bp = self.svf.process(nz, sweep_hz, 2.6, sr, core.FilterMode.Bandpass)
+                self.op_phase[0] += (180.0 + p * p * 920.0) * dt
+                let shimmer = m.sin(core.TAU * self.op_phase[0]) * 0.18
+                d = core.soft_clip((bp * 0.92 + shimmer) * env_r)
+                if t > dec + 0.035 {
+                    self.active = false
+                }
+            } else {
+                let p = core.clamp(t / dec, 0.0, 1.0)
+                let f_drop = 26.0 + 52.0 * m.exp(-t * 3.8)
+                self.op_phase[0] += f_drop * dt
+                let sub = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t / (dec * 0.72)) * 1.15
+                let impact = self.svf.process(nz, 1200.0, 0.9, sr, core.FilterMode.Lowpass) * m.exp(-t * 28.0) * 0.45
+                d = core.soft_clip(sub + impact) * (1.0 - 0.1 * p)
+            }
+        } else {
+            // Clap: multi-tap burst noise
+            let burst = if t < 0.012 { 1.0 } else if t < 0.024 { 0.85 } else if t < 0.036 { 0.95 } else { m.exp(-(t - 0.036) / dec) }
+            d = (nz - self.drum_lp * 0.4) * burst * 0.85
+        }
+        sig_l = d * core.clamp(t / 0.0008, 0.0, 1.0)
+        sig_r = sig_l
+        if t > dec * 6.5 {
+            self.active = false
+        }
+    }
+
+    if ctl != null && ctl.spec.physical.kind > 0 {
+        var mat = ctl.spec.physical
+        if mat.tremolo > 0.0 {
+            mat.speed *= m.sin(core.TAU * mat.tremolo * self.time_s)
+        }
+        let body = self.body.process(mat, &self.ks_buf[0], KS_MAX, hz, sr, self.pressure + mod.value[25], 0.5 * (sig_l + sig_r), self.rng.white()) * env
+        sig_l = core.lerp(sig_l, body, mat.blend)
+        sig_r = core.lerp(sig_r, body, mat.blend)
+    }
+    if ctl != null {
+        let shell = &ctl.spec.shell
+        if shell.mix > 0.0 {
+            let source = 0.5 * (sig_l + sig_r)
+            let drive = if self.age == 1 { self.vel } else { source * 0.025 }
+            let y = self.shell.tick(shell, hz, sr, drive, self.rng.white() * env * 0.02)
+            sig_l = core.lerp(sig_l, y * env, shell.mix)
+            sig_r = core.lerp(sig_r, y * env, shell.mix)
+        }
+        let tone = &ctl.spec.tone
+        if tone.vowel.mix > 0.0 {
+            let noise = self.rng.white() * env
+            sig_l = self.tone.mouth[0].run(&tone.vowel, sig_l, self.note_time, menv + mod.value[47], noise, sr)
+            sig_r = self.tone.mouth[1].run(&tone.vowel, sig_r, self.note_time, menv + mod.value[47], noise, sr)
+        }
+        if tone.filters > 0 {
+            sig_l = self.tone.process(tone, sig_l, 0, sr, hz, cutoff_motion, mod.value[9], menv)
+            sig_r = self.tone.process(tone, sig_r, 1, sr, hz, cutoff_motion, mod.value[9], menv)
+        }
+    }
+    // Apply de-click steal fade if voice is being stolen
+    var fade = 1.0
+    if self.stolen_fade > 0.0 {
+        fade = self.stolen_fade
+        self.stolen_fade -= self.stolen_step
+        if self.stolen_fade <= 0.0 {
+            self.active = false
+            return core.Stereo {  }
+        }
+    }
+    if !self.amp_env.is_active() && eng != EngineKind.Drum {
+        self.active = false
+    }
+
+    if mod.value[mo.DRIVE] != 0.0 && eng != EngineKind.Motion {
+        let boost = core.clamp(1.0 + mod.value[mo.DRIVE], 0.0, 18.0)
+        // Crossfade from unity to avoid a level step when modulation crosses zero.
+        let wet = core.clamp(m.abs_f64(mod.value[mo.DRIVE]), 0.0, 1.0)
+        sig_l = core.lerp(sig_l, core.soft_clip(sig_l * boost), wet)
+        sig_r = core.lerp(sig_r, core.soft_clip(sig_r * boost), wet)
+    }
+    if ctl != null && (ctl.spec.foundation || ctl.spec.sub > 0.0) {
+        self.hp[0] += self.hp_alpha * (sig_l - self.hp[0])
+        self.hp[1] += self.hp_alpha * (sig_r - self.hp[1])
+        sig_l -= self.hp[0]
+        sig_r -= self.hp[1]
+        self.foundation = self.foundation_osc.next(core.OscShape.Sine, core.clamp(root_hz * ctl.spec.sub_ratio, 1.0, sr * 0.45), sr, 0.5) * env * core.clamp(ctl.spec.sub + mod.value[46], 0.0, 2.0)
+    }
+    if mod.value[mo.PAN] != self.pan_offset {
+        self.pan_offset = mod.value[mo.PAN]
+        let pg = core.pan_gains(core.clamp(self.pan + mod.value[mo.PAN], -1.0, 1.0))
+        self.pan_l = pg.l
+        self.pan_r = pg.r
+    }
+    let g = self.patch.gain * vel_gain * fade * core.clamp(1.0 + mod.value[mo.LEVEL], 0.0, 3.0)
+    self.foundation *= g * 0.7071067811865476
+    var out = core.Stereo { l: sig_l * g * self.pan_l, r: sig_r * g * self.pan_r }
+    if self.tail_gain > 0.0 {
+        let t = core.smoothstep(self.tail_gain)
+        out.l += t * self.tail.l
+        out.r += t * self.tail.r
+        self.tail_gain -= 1.0 / (0.002 * sr)
+    }
+    if !core.is_finite(out.l) || !core.is_finite(out.r) {
+        self.active = false
+        out = core.Stereo {  }
+    }
+    self.last_out = out
+    return out
+}

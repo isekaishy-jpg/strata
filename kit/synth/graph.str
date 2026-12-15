@@ -12,6 +12,7 @@ use std.math as m
 use std.mem
 use kit.audio.core as acore
 use core
+use motion
 
 up type GraphErr = | InvalidNode | TooManyNodes | CycleDetected | InvalidParam | NoOutput
 
@@ -29,6 +30,10 @@ up type NodeKind =
     | SoftClip
     | Slew
     | Pan
+    | Wavetable
+    | FilterMorph
+    | CrossPhase
+    | Wavefold
     | OutStereo
 
 up let MAX_GRAPH_NODES: i64 = 64
@@ -39,6 +44,7 @@ up type NodeSpec = {
     in0: i64 = -1,
     in1: i64 = -1,
     in2: i64 = -1,
+    frames: ?*motion.Frames = null,
     osc_shape: core.OscShape = core.OscShape.Sine,
     lfo_shape: core.LfoShape = core.LfoShape.Sine,
     filter_mode: core.FilterMode = core.FilterMode.Lowpass,
@@ -71,6 +77,8 @@ type NodeState = {
     lfo: core.Lfo = core.Lfo {},
     rng: core.NoiseGen = core.NoiseGen {},
     svf: core.Svf = core.Svf {},
+    high: core.Svf = core.Svf {},
+    ladder: core.LadderFilter = core.LadderFilter {},
     slew_val: f64 = 0.0,
     delay_buf: ?*f32 = null,
     delay_cap: i64 = 0,
@@ -84,6 +92,8 @@ type NodeState = {
 up type Plan = {
     sr: i64 = 48000,
     node_count: i64 = 0,
+    delay_count:i64=0,
+    delays:[64]i64=[0;64],
     specs: [64]NodeSpec = [NodeSpec {}; 64],
     order: [64]i64 = [0; 64],
     states: ?*NodeState = null,
@@ -110,16 +120,65 @@ up fn Plan.free(self: *Plan) {
 /// Rejects out-of-range node references and zero-delay cycles.
 /// Edges *into* a `Delay` node are treated as 1+ sample delayed feedback edges, so
 /// intentional feedback loops through `Delay` compile cleanly!
+// Control ports accept mono modulation at audio rate. Stereo cannot be
+// connected to a mono input without an explicit downmix.
+up type Port=|Unused|Control|Mono|Stereo
+up fn inlet(k:NodeKind,i:i64)->Port{
+    if i<0 || i>2 || k==NodeKind.Const || k==NodeKind.Noise || k==NodeKind.Param{return Port.Unused}
+    if k==NodeKind.Add || k==NodeKind.OutStereo && i<2 || k==NodeKind.Multiply && i<2 || (k==NodeKind.Gain || k==NodeKind.SoftClip) && i==0{return Port.Stereo}
+    if i==0{
+        if k==NodeKind.Osc || k==NodeKind.Lfo || k==NodeKind.Wavetable || k==NodeKind.CrossPhase || k==NodeKind.Slew{return Port.Control}
+        return Port.Mono
+    }
+    if i==1 && (k==NodeKind.Filter || k==NodeKind.FilterMorph || k==NodeKind.Osc || k==NodeKind.Gain || k==NodeKind.Pan || k==NodeKind.CrossPhase || k==NodeKind.Wavetable || k==NodeKind.Wavefold) || i==2 && k==NodeKind.FilterMorph{return Port.Control}
+    return Port.Unused
+}
+up fn GraphBuilder.ports(self:*GraphBuilder)->bool{
+    if self.count<1 || self.count>64{return false}
+    var stereo=[false;64];var n=0
+    loop i in 0..self.count{
+        let sp=&self.nodes[i]
+        if sp.kind==NodeKind.OutStereo{n+=1;if sp.in0<0{return false}}
+        if sp.kind==NodeKind.Pan{stereo[i]=true}
+    }
+    if n!=1{return false}
+    loop step in 0..self.count{
+        var changed=false
+        loop i in 0..self.count{
+           let spec=&self.nodes[i]
+           let refs=[spec.in0,spec.in1,spec.in2]
+           loop j in 0..3{
+              let src=refs[j]
+              if src<0{continue}
+              let port=inlet(spec.kind,j)
+              if src>=self.count || port==Port.Unused || self.nodes[src].kind==NodeKind.OutStereo || stereo[src] && port!=Port.Stereo{return false}
+              if stereo[src] && !stereo[i]{stereo[i]=true;changed=true}
+           }
+        }
+        if !changed{break}
+    }
+    return true
+}
+
 up fn compile(alloc: mem.Allocator, b: *GraphBuilder, sample_rate: i64) -> Plan ! GraphErr {
     if b.count <= 0 || sample_rate <= 0 { return err(GraphErr.InvalidParam) }
     let n = b.count
     var out_node: i64 = -1
     var in_deg: [64]i64 = [0; 64]
 
+    var delay_count=0
+    var delays=[0;64]
     // Validate references and compute topological in-degrees (excluding Delay inputs)
     loop i in 0..n {
         let sp = b.nodes[i]
+        if !core.is_finite(sp.v0) || !core.is_finite(sp.v1) || !core.is_finite(sp.v2){return err(GraphErr.InvalidParam)}
+        if sp.kind==NodeKind.Param && (sp.param_idx<0 || sp.param_idx>=MAX_GRAPH_PARAMS){return err(GraphErr.InvalidParam)}
+        if sp.kind==NodeKind.Delay{
+           if sp.v0>4000.0{return err(GraphErr.InvalidParam)}
+           delays[delay_count]=i;delay_count+=1
+        }
         if sp.kind == NodeKind.OutStereo { out_node = i }
+        if sp.kind==NodeKind.Wavetable && sp.frames==null {return err(GraphErr.InvalidParam)}
         if sp.kind == NodeKind.Delay && sp.v0 <= 0.0 { return err(GraphErr.InvalidParam) }
         let ins = [sp.in0, sp.in1, sp.in2]
         loop k in 0..3 {
@@ -191,7 +250,7 @@ up fn compile(alloc: mem.Allocator, b: *GraphBuilder, sample_rate: i64) -> Plan 
 
     return ok(Plan {
         sr: sample_rate,
-        node_count: n,
+        node_count: n,delay_count:delay_count,delays:delays,
         specs: b.nodes,
         order: order,
         states: states,
@@ -200,7 +259,7 @@ up fn compile(alloc: mem.Allocator, b: *GraphBuilder, sample_rate: i64) -> Plan 
     })
 }
 
-fn eval_plan_sample(plan: *Plan, params: *f64) -> core.Stereo {
+up fn eval_plan_sample(plan: *Plan, params: *f64) -> core.Stereo {
     let st = plan.states
     if st == null { return core.Stereo {} }
     let sr_f = plan.sr as f64
@@ -209,7 +268,7 @@ fn eval_plan_sample(plan: *Plan, params: *f64) -> core.Stereo {
     // Step 1: evaluate all nodes in topological order (Delay nodes emit their delayed sample)
     loop oi in 0..plan.node_count {
         let id = plan.order[oi]
-        let sp = plan.specs[id]
+        let sp = &plan.specs[id]
         let ns = &st[id]
         let a = if sp.in0 >= 0 { st[sp.in0].out_l } else { 0.0 }
         let b = if sp.in1 >= 0 { st[sp.in1].out_l } else { 0.0 }
@@ -228,6 +287,28 @@ fn eval_plan_sample(plan: *Plan, params: *f64) -> core.Stereo {
             let s = ns.osc.next(sp.osc_shape, freq, sr_f, pw)
             ns.out_l = s
             ns.out_r = s
+        } else if sp.kind==NodeKind.Wavetable || sp.kind==NodeKind.CrossPhase {
+            // in0 tunes the carrier, in1 scans or phase-modulates.
+            let freq=core.clamp(sp.v0+a*sp.v1,0.5,sr_f*0.45)
+            let p=ns.osc.phase
+            ns.osc.phase+=freq/sr_f
+            if ns.osc.phase>=1.0 {ns.osc.phase-=1.0}
+            let frames=sp.frames
+            if sp.kind==NodeKind.Wavetable && frames!=null {
+                ns.out_l=frames.read(sp.v2+b,p,freq,sr_f)
+            } else {ns.out_l=m.sin(core.TAU*(p+b*sp.v2))}
+            ns.out_r=ns.out_l
+        } else if sp.kind==NodeKind.FilterMorph {
+            let fc=core.clamp(sp.v0+b*sp.v2,20.0,sr_f*0.44)
+            let low=ns.svf.process(a,fc,sp.v1,sr_f,core.FilterMode.Lowpass)
+            let high=ns.high.process(a,fc,sp.v1,sr_f,core.FilterMode.Highpass)
+            ns.out_l=core.lerp(low,high,core.clamp(c,0.0,1.0))
+            ns.out_r=ns.out_l
+        } else if sp.kind==NodeKind.Wavefold {
+            let x=a*core.clamp(sp.v0+b,0.0,24.0)
+            let z=x-4.0*m.floor((x+1.0)*0.25)
+            ns.out_l=if z>1.0 {2.0-z} else {z}
+            ns.out_r=ns.out_l
         } else if sp.kind == NodeKind.Lfo {
             let rate = core.clamp(sp.v0 + a * sp.v1, 0.0, 100.0)
             let s = ns.lfo.next(sp.lfo_shape, rate, dt)
@@ -240,7 +321,7 @@ fn eval_plan_sample(plan: *Plan, params: *f64) -> core.Stereo {
         } else if sp.kind == NodeKind.Filter {
             let cut = core.clamp(sp.v0 + b * sp.v2, 20.0, sr_f * 0.44)
             let q = core.clamp(sp.v1, 0.5, 12.0)
-            let s = ns.svf.process(a, cut, q, sr_f, sp.filter_mode)
+            let s = if sp.filter_mode==core.FilterMode.LadderLP {ns.ladder.process(a,cut,q,sr_f)} else {ns.svf.process(a, cut, q, sr_f, sp.filter_mode)}
             ns.out_l = s
             ns.out_r = s
         } else if sp.kind == NodeKind.Delay {
@@ -270,7 +351,7 @@ fn eval_plan_sample(plan: *Plan, params: *f64) -> core.Stereo {
                        (if sp.in2 >= 0 { st[sp.in2].out_r } else { 0.0 })
         } else if sp.kind == NodeKind.Multiply {
             ns.out_l = a * b
-            ns.out_r = ns.out_l
+            ns.out_r = if sp.in0>=0 && sp.in1>=0{st[sp.in0].out_r*st[sp.in1].out_r}else{0.0}
         } else if sp.kind == NodeKind.SoftClip {
             let drv = core.clamp(sp.v0, 0.5, 10.0)
             ns.out_l = core.soft_clip(a * drv)
@@ -294,9 +375,9 @@ fn eval_plan_sample(plan: *Plan, params: *f64) -> core.Stereo {
     }
 
     // Step 2: write inputs into all Delay nodes (supports arbitrary feedback loops safely!)
-    loop i in 0..plan.node_count {
-        let sp = plan.specs[i]
-        if sp.kind != NodeKind.Delay { continue }
+    loop j in 0..plan.delay_count {
+        let i=plan.delays[j]
+        let sp = &plan.specs[i]
         let ns = &st[i]
         let db = ns.delay_buf
         if db != null && ns.delay_cap > 4 {

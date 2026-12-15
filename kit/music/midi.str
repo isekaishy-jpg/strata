@@ -6,9 +6,12 @@
 //! - Imports SMF Type 0 and Type 1 with bounds-checked VLQ decoding and malformed-input
 //!   rejection (`MidiErr`).
 
+use kit.synth.core
 use std.mem
 use std.vec
 use score
+use std.str as strings
+use kit.synth.values
 
 up type MidiErr = | InvalidHeader | Truncated | UnsupportedFormat | InvalidTrack | Overflow
 
@@ -45,12 +48,112 @@ fn push_vlq(out: *vec.Vec[u8], val_in: i64) {
 }
 
 type MidiEv = {
+    index:i64=0,
     tick: i64 = 0,
     status: u8 = 0,
     d1: u8 = 0,
     d2: u8 = 0,
 }
 
+fn expression(sc:*score.Score,ti:i64,ch:u8,evs:*vec.Vec[MidiEv]){
+        if sc.touches.len==0{return}
+        var size=8;loop size<2*sc.notes.len{size*=2}
+        let map=mem.alloc_array[i64](sc.alloc,size);defer mem.free_array[i64](sc.alloc,map,size)
+        loop i in 0..size{map[i]= -1}
+        loop i in 0..sc.notes.len{
+            let note=sc.notes.ptr[i]
+            if note.track!=ti || note.id<=0{continue}
+            var slot=note.id&(size-1)
+            loop map[slot]>=0{slot=(slot+1)&(size-1)}
+            map[slot]=i
+        }
+        loop k in 0..sc.touches.len {
+            let t=sc.touches.ptr[k]
+            if t.track!=ti {continue}
+            var slot=t.id&(size-1)
+            loop map[slot]>=0{
+                let note=sc.notes.ptr[map[slot]]
+                if note.id!=t.id{slot=(slot+1)&(size-1);continue}
+                let channel=if note.channel>=0 {(note.channel&15) as u8}else{ch}
+                evs.push(MidiEv{tick:t.tick,status:0xa0|channel,d1:note.pitch as u8,d2:(t.pressure*127.0+0.5) as u8})
+                let bend=core.clamp(8192.0+t.cents*40.96,0.0,16383.0) as i64
+                evs.push(MidiEv{tick:t.tick,status:0xe0|channel,d1:(bend&127) as u8,d2:(bend>>7) as u8})
+                evs.push(MidiEv{tick:t.tick,status:0xb0|channel,d1:74,d2:((t.timbre+1.0)*63.5+0.5) as u8})
+                break
+            }
+        }
+}
+
+// Use full precision private data only while its standard MIDI projection agrees.
+fn intact(meta:*score.Score,actual:*vec.Vec[MidiEv])->bool{
+ var expected=vec.Vec.new[MidiEv](meta.alloc)
+ defer expected.free()
+ expression(meta,0,(meta.tracks.ptr[0].channel&15) as u8,&expected)
+ if expected.len!=actual.len{return false}
+ var size=8
+ loop size<expected.len*2{size*=2}
+ let entries=mem.alloc_array[i64](meta.alloc,size);defer mem.free_array[i64](meta.alloc,entries,size)
+ let counts=mem.alloc_array[i64](meta.alloc,size);defer mem.free_array[i64](meta.alloc,counts,size)
+ loop i in 0..size{entries[i]= -1;counts[i]=0}
+ loop pass in 0..2{
+    loop i in 0..actual.len{
+        let e=if pass==0{expected.ptr[i]}else{actual.ptr[i]}
+        var h=(e.tick*1031+e.status as i64*97+e.d1 as i64*193+e.d2 as i64*631)&(size-1)
+        loop entries[h]>=0{
+            let q=expected.ptr[entries[h]]
+            if q.tick==e.tick && q.status==e.status && q.d1==e.d1 && q.d2==e.d2{break}
+            h=(h+1)&(size-1)
+        }
+        if pass==0{entries[h]=i;counts[h]+=1}else{
+            if counts[h]<=0{return false}
+            counts[h]-=1
+        }
+    }
+ }
+ return true
+}
+type Match={pitch:i64=0,start:i64=0,length:i64=0,ch:i64=0,vel:i64=0,lift:i64=0,saved:i64= -1,seen:i64=0}
+fn identify(map:*Match,size:i64,q:score.NoteEvent,ch:i64)->i64{
+    let channel=if q.channel<0{ch}else{q.channel}
+    let vel=core.clamp(q.velocity*127.0+0.5,1.0,127.0) as i64
+    let lift=core.clamp(q.release_velocity*127.0+0.5,0.0,127.0) as i64
+    let mixed=(q.start_tick as u64 *% 0x9E3779B97F4A7C15)
+    var h=((mixed>>32) as i64+q.pitch*97+channel*17+vel+lift*67+q.dur_tick)&(size-1)
+    loop map[h].seen!=0 || map[h].saved!= -1{
+        let t=&map[h]
+        if t.pitch==q.pitch && t.start==q.start_tick && t.length==q.dur_tick && t.ch==channel && t.vel==vel && t.lift==lift{return h}
+        h=(h+1)&(size-1)
+    }
+    map[h]=Match{pitch:q.pitch,start:q.start_tick,length:q.dur_tick,ch:channel,vel:vel,lift:lift}
+    return h
+}
+fn standard(s:*score.Score,base:i64,messages:*vec.Vec[MidiEv]){
+ if messages.len==0{return}
+ var next=1
+ loop i in base..s.notes.len{if s.notes.ptr[i].id>=next{next=s.notes.ptr[i].id+1}}
+ loop i in base..s.notes.len{
+    let q=&s.notes.ptr[i]
+    var t=score.Touch{track:q.track,id:q.id,tick:q.start_tick}
+    let ch=if q.channel>=0{q.channel}else{s.tracks.ptr[q.track].channel}
+    var changed=false
+    loop j in 0..messages.len{
+       let e=messages.ptr[j]
+       if e.tick>q.start_tick+q.dur_tick{break}
+       if (e.status&15) as i64!=ch{continue}
+       let op=e.status&240
+       if op==160 && (e.d1 as i64!=q.pitch || e.tick<q.start_tick){continue}
+       let tick=if e.tick<q.start_tick{q.start_tick}else{e.tick}
+       if t.id<=0{q.id=next;t.id=next;next+=1}
+       if changed && tick!=t.tick{s.touches.push(t)}
+       t.tick=tick;changed=true
+       if op==224{t.cents=(e.d1 as i64+128*e.d2 as i64-8192) as f64/40.96}
+       if op==208{t.pressure=e.d1 as f64/127.0}
+       if op==160{t.pressure=e.d2 as f64/127.0}
+       if op==176{t.timbre=if e.d1==1{e.d2 as f64/127.0}else{e.d2 as f64/63.5-1.0}}
+    }
+    if changed{s.touches.push(t)}
+ }
+}
 fn sort_midi_evs(evs: *vec.Vec[MidiEv]) {
     let n = evs.len
     if n <= 1 { return }
@@ -99,32 +202,33 @@ up fn export_smf(alloc: mem.Allocator, sc: *score.Score) -> []u8 {
     push_vlq(&tr0, sc.title.len)
     loop i in 0..sc.title.len { tr0.push(sc.title[i]) }
 
-    // Initial meter
-    if sc.meters.len > 0 {
-        let mt = sc.meters.ptr[0]
-        var den_pow: u8 = 2
-        if mt.denominator == 8 {
-            den_pow = 3
-        } else if mt.denominator == 2 {
-            den_pow = 1
-        } else if mt.denominator == 16 {
-            den_pow = 4
+    // Merge conductor events on one clock, including changes after tick zero.
+    var conductor=vec.Vec.new[MidiEv](alloc)
+    defer conductor.free()
+    loop i in 0..sc.meters.len {conductor.push(MidiEv{tick:sc.meters.ptr[i].tick,status:0x58,index:i})}
+    loop i in 0..sc.tempos.len {conductor.push(MidiEv{tick:sc.tempos.ptr[i].tick,status:0x51,index:i})}
+    loop i in 0..sc.markers.len {conductor.push(MidiEv{tick:sc.markers.ptr[i].tick,status:6,index:i})}
+    sort_midi_evs(&conductor)
+    var last=0
+    loop i in 0..conductor.len {
+        let e=conductor.ptr[i]
+        push_vlq(&tr0,e.tick-last)
+        last=e.tick
+        tr0.push(0xff)
+        tr0.push(e.status)
+        if e.status==0x58 {
+            let mt=sc.meters.ptr[e.index]
+            var power:u8=0
+            loop power<10 && 1<<(power as i64)<mt.denominator {power+=1}
+            tr0.push(4);tr0.push(mt.numerator as u8);tr0.push(power);tr0.push(24);tr0.push(8)
+        }else if e.status==0x51 {
+            let us=core.clamp(60000000.0/sc.tempos.ptr[e.index].bpm+0.5,1.0,16777215.0) as i64
+            tr0.push(3);tr0.push((us>>16) as u8);tr0.push(((us>>8)&255) as u8);tr0.push((us&255) as u8)
+        }else{
+            let text=sc.markers.ptr[e.index].name
+            push_vlq(&tr0,text.len)
+            loop j in 0..text.len {tr0.push(text[j])}
         }
-        push_vlq(&tr0, 0); tr0.push(0xFF); tr0.push(0x58); tr0.push(4)
-        tr0.push(mt.numerator as u8); tr0.push(den_pow); tr0.push(24); tr0.push(8)
-    }
-
-    // Tempo events
-    var last_tick: i64 = 0
-    loop i in 0..sc.tempos.len {
-        let t = sc.tempos.ptr[i]
-        let dt = if t.tick > last_tick { t.tick - last_tick } else { 0 }
-        last_tick = t.tick
-        let us_per_q = (60000000.0 / t.bpm + 0.5) as i64
-        push_vlq(&tr0, dt); tr0.push(0xFF); tr0.push(0x51); tr0.push(3)
-        tr0.push(((us_per_q >> 16) & 0xFF) as u8)
-        tr0.push(((us_per_q >> 8) & 0xFF) as u8)
-        tr0.push((us_per_q & 0xFF) as u8)
     }
     // End of track
     push_vlq(&tr0, 0); tr0.push(0xFF); tr0.push(0x2F); tr0.push(0)
@@ -139,22 +243,57 @@ up fn export_smf(alloc: mem.Allocator, sc: *score.Score) -> []u8 {
         push_vlq(&tr, 0); tr.push(0xFF); tr.push(0x03)
         push_vlq(&tr, info.name.len)
         loop k in 0..info.name.len { tr.push(info.name[k]) }
+        // Sequencer-specific metadata keeps portable bindings and curves.
+        // Use the non-commercial manufacturer byte and a versioned prefix.
+        // Notes stay in MIDI so another sequencer can still edit them.
+        if info.instrument.len>0 || info.audio_gain || sc.notes.len>0 || sc.controls.len>0 {
+            var meta=score.Score.init(alloc,"Strata",120.0,4,4)
+            defer meta.free()
+            meta.tracks.push(info)
+            loop k in 0..sc.controls.len{
+                var c=sc.controls.ptr[k]
+                if c.track==ti {c.track=0 meta.controls.push(c)}
+            }
+            loop k in 0..sc.notes.len {
+                var note=sc.notes.ptr[k]
+                if note.track==ti && note.velocity>0.0 {note.track=0;meta.notes.push(note)}
+            }
+            loop k in 0..sc.touches.len {
+                var touch=sc.touches.ptr[k]
+                if touch.track==ti {touch.track=0;meta.touches.push(touch)}
+            }
+            let text=meta.to_text(alloc)
+            defer alloc.free(text.ptr,text.len as u64,8)
+            let prefix="STRATA1"
+            push_vlq(&tr,0)
+            tr.push(0xff) tr.push(0x7f)
+            push_vlq(&tr,1+prefix.len+text.len)
+            tr.push(0x7d)
+            loop k in 0..prefix.len{tr.push(prefix[k])}
+            loop k in 0..text.len{tr.push(text[k])}
+        }
         // Program change
-        push_vlq(&tr, 0); tr.push(0xC0 | ch); tr.push((info.patch_idx & 0x7F) as u8)
+        push_vlq(&tr, 0); tr.push(0xC0 | ch); tr.push((if info.patch_idx<0 {0}else{info.patch_idx & 0x7F}) as u8)
 
         var evs = vec.Vec.new[MidiEv](alloc)
         loop ni in 0..sc.notes.len {
             let n = sc.notes.ptr[ni]
-            if n.track != ti { continue }
+            if n.track != ti || n.velocity<=0.0 { continue }
             var p = n.pitch
             if p < 0 { p = 0 }
             if p > 127 { p = 127 }
             var v = (n.velocity * 127.0 + 0.5) as i64
             if v < 1 { v = 1 }
             if v > 127 { v = 127 }
-            evs.push(MidiEv { tick: n.start_tick, status: 0x90 | ch, d1: p as u8, d2: v as u8 })
-            evs.push(MidiEv { tick: n.start_tick + n.dur_tick, status: 0x80 | ch, d1: p as u8, d2: 0 })
+            let channel=if n.channel>=0 {(n.channel&15) as u8}else{ch}
+            evs.push(MidiEv { tick: n.start_tick, status: 0x90 | channel, d1: p as u8, d2: v as u8 })
+            evs.push(MidiEv { tick: n.start_tick + n.dur_tick, status: 0x80 | channel, d1: p as u8, d2: (n.release_velocity*127.0+0.5) as u8 })
         }
+        loop k in 0..sc.pedals.len {
+            let pedal=sc.pedals.ptr[k]
+            if pedal.track==ti {evs.push(MidiEv{tick:pedal.tick,status:0xb0|ch,d1:if pedal.kind==0 {64}else if pedal.kind==1 {67}else{66},d2:(pedal.depth*127.0+0.5) as u8})}
+        }
+        expression(sc,ti,ch,&evs)
         sort_midi_evs(&evs)
         var prev_t: i64 = 0
         loop ei in 0..evs.len {
@@ -213,6 +352,9 @@ up fn import_smf(alloc: mem.Allocator, data: []u8) -> score.Score ! MidiErr {
     if div <= 0 || (div & 0x8000) != 0 { return err(MidiErr.UnsupportedFormat) }
 
     var sc = score.Score.init(alloc, "ImportedMIDI", 120.0, 4, 4)
+    let buf=mem.alloc_bytes(alloc,data.len)
+    loop i in 0..data.len {buf[i]=data[i]}
+    sc.metadata=buf[0..data.len] as str
     sc.ppq = div
     sc.tempos.len = 0
     sc.meters.len = 0
@@ -231,11 +373,23 @@ up fn import_smf(alloc: mem.Allocator, data: []u8) -> score.Score ! MidiErr {
 
         var tick: i64 = 0
         var running_status: u8 = 0
-        var active_on_tick: [128]i64 = [-1; 128]
-        var active_on_vel: [128]f64 = [0.0; 128]
+        // Each track/channel/key has a FIFO of pending attacks, indexed into onsets.
+        var head=[-1;2048]
+        var tail=[-1;2048]
+        var onsets=vec.Vec.new[MidiEv](alloc)
+        defer onsets.free()
+        var messages=vec.Vec.new[MidiEv](alloc)
+        defer messages.free()
+        var exact=false
+        let touch_base=sc.touches.len
+        let base=sc.notes.len
+        let pedal_base=sc.pedals.len
+        var label="MidiTrack"
         var tr_prog: i64 = 0
         var tr_ch: i64 = 0
         var has_notes = false
+        var meta_offset=0
+        var meta_len=0
         let this_track = out_track_idx
 
         loop pos < tr_end {
@@ -257,11 +411,20 @@ up fn import_smf(alloc: mem.Allocator, data: []u8) -> score.Score ! MidiErr {
                 pos += 1
                 let mlen = read_vlq(data, &pos, tr_end) catch |e| { sc.free(); return err(e) }
                 if pos + mlen > tr_end { sc.free(); return err(MidiErr.Truncated) }
-                if mtype == 0x51 && mlen == 3 {
+                if mtype==3 {
+                    label=sc.metadata[pos..pos+mlen]
+                    if ti==0 {sc.title=label}
+                }else if mtype==6 {
+                    sc.add_marker(tick,sc.metadata[pos..pos+mlen])
+                }else if mtype==0x7f && mlen>8 && data[pos]==0x7d && strings.eq(data[pos+1..pos+8] as str,"STRATA1"){
+                    meta_offset=pos+8
+                    meta_len=mlen-8
+                } else if mtype == 0x51 && mlen == 3 {
                     let us = ((data[pos] as i64) << 16) | ((data[pos + 1] as i64) << 8) | (data[pos + 2] as i64)
                     if us > 0 { sc.tempos.push(score.TempoEvent { tick: tick, bpm: 60000000.0 / (us as f64) }) }
                 } else if mtype == 0x58 && mlen >= 2 {
                     let num = data[pos] as i64
+                    if num==0 || data[pos+1]>10 {sc.free();return err(MidiErr.InvalidTrack)}
                     let den = 1 << (data[pos + 1] as i64)
                     sc.meters.push(score.MeterEvent { tick: tick, numerator: num, denominator: den })
                 }
@@ -277,36 +440,93 @@ up fn import_smf(alloc: mem.Allocator, data: []u8) -> score.Score ! MidiErr {
                     if pos + 1 > tr_end { sc.free(); return err(MidiErr.Truncated) }
                     let d1 = data[pos] as i64
                     pos += 1
+                    if hi==208{messages.push(MidiEv{status:status,tick:tick,d1:d1 as u8})}
                     if hi == 0xC0 { tr_prog = d1; tr_ch = ch }
                 } else {
                     if pos + 2 > tr_end { sc.free(); return err(MidiErr.Truncated) }
                     let d1 = (data[pos] & 0x7F) as i64
                     let d2 = (data[pos + 1] & 0x7F) as i64
                     pos += 2
+                    if hi==160 || hi==224 || hi==176 && (d1==74 || d1==1){messages.push(MidiEv{tick:tick,status:status,d1:d1 as u8,d2:d2 as u8})}
+                    let key=ch*128+d1
+                    if hi==0xb0 && (d1==64 || d1==67 || d1==66){
+                        sc.pedals.push(score.Pedal{track:this_track,tick:tick,kind:if d1==64 {0}else if d1==67 {1}else{2},depth:d2 as f64/127.0})
+                    }
                     if hi == 0x90 && d2 > 0 {
-                        active_on_tick[d1] = tick
-                        active_on_vel[d1] = (d2 as f64) / 127.0
+                        if tail[key]<0 {head[key]=onsets.len}else{onsets.ptr[tail[key]].index=onsets.len}
+                        tail[key]=onsets.len
+                        onsets.push(MidiEv{tick:tick,d2:d2 as u8,index:-1})
                         tr_ch = ch
                         has_notes = true
                     } else if hi == 0x80 || (hi == 0x90 && d2 == 0) {
-                        if active_on_tick[d1] >= 0 {
-                            var dur = tick - active_on_tick[d1]
+                        if head[key]>=0 {
+                            let attack=onsets.ptr[head[key]]
+                            head[key]=attack.index
+                            if head[key]<0 {tail[key]= -1}
+                            var dur=tick-attack.tick
                             if dur <= 0 { dur = 1 }
                             sc.add_note(score.NoteEvent {
                                 track: this_track,
-                                start_tick: active_on_tick[d1],
+                                start_tick:attack.tick,channel:ch,release_velocity:d2 as f64/127.0,
                                 dur_tick: dur,
                                 pitch: d1,
-                                velocity: active_on_vel[d1],
+                                velocity:attack.d2 as f64/127.0,
                             })
-                            active_on_tick[d1] = -1
+
                         }
                     }
                 }
             }
         }
-        if has_notes {
-            let _ = sc.add_track("MidiTrack", tr_prog, tr_ch, 1.0, 0.0)
+        if has_notes || meta_len>0 || pedal_base<sc.pedals.len {
+            if meta_len>0{
+                var issue=values.Problem{}
+                let parsed=score.checked(alloc,sc.metadata[meta_offset..meta_offset+meta_len],&issue)
+                if parsed==null{sc.free() return err(MidiErr.InvalidTrack)}
+                var meta:score.Score=parsed
+                defer meta.free()
+                if meta.tracks.len!=1{sc.free() return err(MidiErr.InvalidTrack)}
+                exact=intact(&meta,&messages)
+                if !exact{sc.lost_metadata+=1}
+                var info=meta.tracks.ptr[0]
+                info.name=label
+                sc.tracks.push(info)
+                // Treat MIDI timing, pitch, velocity and channel as authoritative.
+                // Ambiguous duplicates never inherit an arbitrary gesture.
+                var size=8
+                loop size<2*(meta.notes.len+sc.notes.len-base){size*=2}
+                let map=mem.alloc_array[Match](alloc,size);defer mem.free_array[Match](alloc,map,size)
+                loop j in 0..size{map[j]=Match{}}
+                loop j in 0..meta.notes.len{
+                    let h=identify(map,size,meta.notes.ptr[j],info.channel)
+                    map[h].saved=if map[h].saved== -1{j}else{ -2}
+                }
+                loop j in base..sc.notes.len{
+                    let h=identify(map,size,sc.notes.ptr[j],info.channel)
+                    map[h].seen+=1
+                }
+                if meta.notes.len!=sc.notes.len-base{sc.lost_metadata+=1;exact=false}
+                loop j in base..sc.notes.len{
+                    let q=&sc.notes.ptr[j]
+                    let h=identify(map,size,q.*,info.channel)
+                    if map[h].saved>=0 && map[h].seen==1{
+                        q.*=meta.notes.ptr[map[h].saved];q.track=this_track
+                    }else{sc.lost_metadata+=1;exact=false}
+                }
+                if exact{
+                    loop k in 0..meta.touches.len{
+                        var t=meta.touches.ptr[k];t.track=this_track;sc.touches.push(t)
+                    }
+                }
+                loop k in 0..meta.controls.len{
+                    var c=meta.controls.ptr[k]
+                    c.track=this_track
+                    sc.controls.push(c)
+                }
+            } else {
+                let _=sc.add_track(label,tr_prog,tr_ch,1.0,0.0)
+            }
+            if !exact{sc.touches.len=touch_base;standard(&sc,base,&messages)}
             out_track_idx += 1
         }
         pos = tr_end
