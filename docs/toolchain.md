@@ -1,0 +1,115 @@
+# Working with the Strata toolchain
+
+[Strata](../README.md) · [Language reference](../REFERENCE.md)
+
+Follow the [build instructions](../README.md#get-started) first. Run these examples from the repository root unless indicated otherwise. Use `strata --help` for the complete command list.
+
+## Find the libraries
+
+`strata where` shows which toolchain, standard library and kits are active. If you move the executables away from the checkout, keep `strata.exe` and `strata-rails.exe` together and set `STRATA_HOME` to the directory containing `std/` and `kit/`.
+
+## Build a program or library
+
+~~~powershell
+strata check examples/uptime.str
+strata run examples/uptime.str --debug
+strata build examples/uptime.str --debug -o uptime.exe
+strata build examples/color_mixer
+strata build examples/mathlib.str --dll -o mathlib.dll
+strata build examples/hello.str --obj -o hello.obj
+~~~
+
+Debug builds include runtime checks and a PDB for source-level debugging. The [Color Mixer manifest](../examples/color_mixer/strata.toml) sets `kind = "gui"`. For a single source file, use `--gui`. The `--stack` option sets the stack size, for example `--stack 8MiB`.
+
+If you already have AMD64 COFF objects, package them in a static library and link it with your entry point.
+
+~~~powershell
+strata ar create libmath.lib a.obj b.obj
+strata ar list libmath.lib
+strata link main.obj libmath.lib -o app.exe
+~~~
+
+## Inspect a build
+
+~~~powershell
+strata ir examples/uptime.str
+strata disasm examples/uptime.str --debug
+strata dump examples/uptime.str
+strata inspect uptime.exe
+strata bench examples/bench_sieve.str --runs 5
+~~~
+
+Use `ir` to see the optimizer's output, `disasm` to read the instructions alongside source lines, and `inspect` to check the executable's sections and imports. The sieve benchmark reports compile time, executable size and runtime on your machine.
+
+## Work on a module
+
+~~~powershell
+strata fmt examples/uptime.str --check
+strata lint examples/uptime.str
+strata symbols examples/uptime.str
+strata doc std/vec.str -o vec_api.md
+~~~
+
+`strata fmt FILE --write` formats in place. Configure your editor to start `strata lsp` for the language server. To scaffold a library in a directory of your choice, run `strata new mykit --kit`. Use `strata kit install mykit` to add it to the local store and `strata kit list` to check the installation.
+
+## Tests beside the code
+
+Save the following module as `stack.str`. Its test-only import and helper stay out of normal builds.
+
+```strata
+//! A stack of numbers.
+
+use std.mem
+test use std.testing
+
+up type Stack = { items: *i64, len: i64, cap: i64, alloc: mem.Allocator }
+
+up fn Stack.new(alloc: mem.Allocator, cap: i64) -> Stack {
+    return Stack { items: mem.alloc_array[i64](alloc, cap), len: 0, cap: cap, alloc: alloc }
+}
+
+up fn Stack.push(self: *Stack, v: i64) {
+    assert(self.len < self.cap)
+    self.items[self.len] = v
+    self.len += 1
+}
+
+up fn Stack.free(self: *Stack) {
+    mem.free_array[i64](self.alloc, self.items, self.cap)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn filled(n: i64) -> Stack {
+    var s = Stack.new(&testing.alloc, n)
+    loop i in 0..n { s.push(i * i) }
+    return s
+}
+
+test "a stack keeps what is pushed" {
+    var s = filled(4)
+    defer s.free()
+    assert(s.len == 4 && s.items[3] == 9)
+}
+
+test "a full stack refuses another" expects panic("assert(self.len < self.cap) failed") {
+    var s = filled(2)
+    s.push(5)
+}
+```
+
+Run `strata test stack.str --both` for release and debug builds. To select one test by name, run `strata test stack.str refuses`. The testing allocator reports leaks. See the [testing reference](../REFERENCE.md#11-testing) for output comparisons, caches and test isolation.
+
+## Work on the compiler
+
+Run `cargo test --release` from the repository root for the Rust suites and Strata test blocks. [Rails](../RAILS.md) provides additional checks. The [Python tools](../tools/check/) can fuzz the compiler, compare output against an earlier run and measure build times.
+
+~~~powershell
+python tools/check/check.py fuzz target/release/strata.exe
+python tools/check/check.py examples target/release/strata.exe --save runs/new --against runs/old
+python tools/check/check.py ctime old/strata.exe target/release/strata.exe
+~~~
+
+The comparison commands assume that you have saved a baseline in `runs/old` and kept the older compiler in `old/strata.exe`.
