@@ -26,7 +26,7 @@ import soundfile as sf
 HERE = os.path.dirname(os.path.abspath(__file__))
 REFCV = os.environ.get(
     "REFCV",
-    r"C:\Users\Weaver\AppData\Local\Temp\claude\s\970699706117\scratchpad\ref\refcv.exe",
+    os.path.join(HERE, "refcv.exe"),
 )
 if len(sys.argv) > 1:
     REFCV = sys.argv[1]

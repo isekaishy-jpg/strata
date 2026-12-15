@@ -1,7 +1,7 @@
 # Strata Navigation 1 — Progress Ledger
 
-- **Start Compiler**: `strata 1.7.0` (`C:\Users\Weaver\.gemini\antigravity\scratch\strata\target\release\strata.exe`)
-- **Finish Compiler**: `strata 1.7.0` (`C:\Users\Weaver\.gemini\antigravity\scratch\strata\target\release\strata.exe`)
+- **Start Compiler**: `strata 1.7.0` (`target/release/strata.exe`)
+- **Finish Compiler**: `strata 1.7.0` (`target/release/strata.exe`)
 - **Output Directory**: `examples/out/nav/`
 - **Design Note on `kit.ds` Inspection**:
   - `kit.ds.astar` is a 2D 4-connected integer grid (`i64` costs, allocates per call, no multi-layer/directed links or resumable budget).

@@ -26,7 +26,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 REFDEC = os.environ.get(
     "REFDEC",
-    r"C:\Users\Weaver\AppData\Local\Temp\claude\s\970699706117\scratchpad\ref\refdec.exe",
+    os.path.join(HERE, "refdec.exe"),
 )
 if len(sys.argv) > 1:
     REFDEC = sys.argv[1]

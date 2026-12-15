@@ -31,7 +31,7 @@ import sys
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_H = r"C:\Users\Weaver\AppData\Local\Temp\claude\s\970699706117\scratchpad\ma_src\miniaudio.h"
+DEFAULT_H = os.path.join(HERE, "miniaudio.h")
 HEADER = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("MINIAUDIO_H", DEFAULT_H)
 
 f32 = np.float32

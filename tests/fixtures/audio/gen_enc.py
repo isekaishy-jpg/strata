@@ -18,7 +18,7 @@ import soundfile as sf
 HERE = os.path.dirname(os.path.abspath(__file__))
 REFENC = os.environ.get(
     "REFENC",
-    r"C:\Users\Weaver\AppData\Local\Temp\claude\s\970699706117\scratchpad\ref\refenc.exe",
+    os.path.join(HERE, "refenc.exe"),
 )
 if len(sys.argv) > 1:
     REFENC = sys.argv[1]

@@ -1,7 +1,7 @@
 # kit.synth & kit.music — Progress Ledger
 
-**Compiler**: `strata 1.7.0` (`C:\Users\Weaver\.gemini\antigravity\scratch\strata\target\release\strata.exe`)  
-**Workspace**: `C:\Users\Weaver\.gemini\antigravity\scratch\strata`  
+**Compiler**: `strata 1.7.0` (`target/release/strata.exe`)\
+**Workspace**: Strata repository root\
 **Output directory**: `examples/out/synth_music/`  
 
 ## Checkpoints

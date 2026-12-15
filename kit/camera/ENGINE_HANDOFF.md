@@ -1,6 +1,6 @@
 # Strata3D Integration Handoff — `kit.camera`
 
-> **Read-only boundary**: No files in `C:/Users/Weaver/Documents/GitHub/Strata3D` were modified during Camera 1. This guide documents the exact wiring for Codex/host integration against `src/engine/camera.str`, `clock.str`, `host.str`, `render.str`, `terrain_session.str`, `tide_world.str`, `pogo_lab.str`, and `bay.str`.
+> **Read-only boundary**: No files in `Strata3D` were modified during Camera 1. This guide documents the exact wiring for Codex/host integration against `src/engine/camera.str`, `clock.str`, `host.str`, `render.str`, `terrain_session.str`, `tide_world.str`, `pogo_lab.str`, and `bay.str`.
 
 ## Ownership & Lifetimes
 - **Caller/Game state owns**: `st.Stabilizer` (value), `pa.PogoAdapter` (value), and `engine.camera.Motion` (value). Zero heap teardown required.

@@ -1,7 +1,7 @@
 # Strata Animation 1 — Progress Log
 
-- **Start Compiler**: `strata 1.7.0` (`C:\Users\Weaver\.gemini\antigravity\scratch\strata\target\release\strata.exe`)
-- **Finish Compiler**: `strata 1.7.0` (`C:\Users\Weaver\.gemini\antigravity\scratch\strata\target\release\strata.exe`)
+- **Start Compiler**: `strata 1.7.0` (`target/release/strata.exe`)
+- **Finish Compiler**: `strata 1.7.0` (`target/release/strata.exe`)
 - **Generated Outputs**: `examples/out/anim/`
 
 | Stage | Title | Status | API / Evidence Paths | Command & Result | Key Measurement / Notes |

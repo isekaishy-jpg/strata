@@ -1,7 +1,7 @@
 # kit.jobs Jobs 2: progress ledger
 
 Owner: Claude (Opus), working from the Jobs 2 handoff.
-Strata root: `C:/Users/Weaver/.gemini/antigravity/scratch/strata`. Engine: `C:/Users/Weaver/Documents/GitHub/Strata3D`.
+Strata and Strata3D are separate checkouts.
 Backups of every changed file: `Strata3D/build/jobs2_backups/<gate>/` (git-ignored; this checkout has no Git).
 
 ## Gate 0: baseline and API sketch (done)

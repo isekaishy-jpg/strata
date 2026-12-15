@@ -1,7 +1,7 @@
 # kit/camera — Camera 1 Progress & Evidence Ledger
 
-- **Compiler**: `strata 1.7.0` (`C:\Users\Weaver\.gemini\antigravity\scratch\strata\target\release\strata.exe`)
-- **Workspace**: `C:\Users\Weaver\.gemini\antigravity\scratch\strata` (`Strata3D` kept strictly read-only)
+- **Compiler**: `strata 1.7.0` (`target/release/strata.exe`)
+- **Workspace**: Strata repository root (`Strata3D` kept strictly read-only)
 - **Runner**: `powershell -ExecutionPolicy Bypass -File tests/run_camera.ps1` (supports `-Quick`)
 
 ## Stage & Evidence Table
