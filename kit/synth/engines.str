@@ -38,7 +38,20 @@ type Held = {
     tuning: f64 = 1.0,
 }
 
+// A retiring layer owns its original body and direct routes. Its lifetime is
+// measured in output samples, independent of when a slot is next allocated.
+type Fade = {
+    channel: i64,
+    body: core.Stereo,
+    sub: f64,
+    bus: i64,
+    direct: i64,
+    gain: f64 = 1.0,
+}
+
 up type PolySynth = {
+    fades: *Fade,
+    fading: i64 = 0,
     held: *Held,
     keys: i64 = 0,
     rejected_keys: i64 = 0,
@@ -65,6 +78,7 @@ up type PolySynth = {
     pending_cmds: [320]core.SynthCmd = [core.SynthCmd {  }; 320],
     pending_dropped: i64 = 0,
     pending_count: i64 = 0,
+    next_due: i64 = 0,
     note_counter: u64 = 1,
     active_voice_count: i64 = 0,
     stolen_count: i64 = 0,
@@ -99,7 +113,7 @@ up fn PolySynth.init(alloc: mem.Allocator, sample_rate: i64, max_voices: i64) ->
     wta.build_harmonics(amps_a[0..6], ph0[0..6])
     wtb.build_harmonics(amps_b[0..12], ph0[0..12])
 
-    return PolySynth { held: mem.alloc_array[Held](alloc, 256), sr: sample_rate, ch: 2, max_voices: mv, voices: vbuf, active_patch: preset_by_index(0), tuning: core.Tuning.equal(12, 440.0), rack: fx.FxRack.init(alloc, sample_rate), wt_a: wta, wt_b: wtb, cmd_ring: core.CmdRing.init(alloc), alloc: alloc }
+    return PolySynth { fades: mem.alloc_array[Fade](alloc, MAX_VOICES), held: mem.alloc_array[Held](alloc, 256), sr: sample_rate, ch: 2, max_voices: mv, voices: vbuf, active_patch: preset_by_index(0), tuning: core.Tuning.equal(12, 440.0), rack: fx.FxRack.init(alloc, sample_rate), wt_a: wta, wt_b: wtb, cmd_ring: core.CmdRing.init(alloc), alloc: alloc }
 }
 
 up fn PolySynth.free(self: *PolySynth) {
@@ -108,6 +122,8 @@ up fn PolySynth.free(self: *PolySynth) {
         mem.free_array[Voice](self.alloc, v, self.max_voices)
         self.voices = null
         mem.free_array[Held](self.alloc, self.held, 256)
+        mem.free_array[Fade](self.alloc, self.fades, MAX_VOICES)
+        self.fading = 0
     }
     self.rack.free()
     self.wt_a.free()
@@ -121,11 +137,12 @@ fn reset_state(self: *PolySynth) {
     if v != null {
         loop i in 0..self.max_voices {
             v[i].active = false
-            v[i].tail_gain = 0.0
+            v[i].last_out = core.Stereo {}
         }
     }
     self.rack.clear()
     self.keys = 0
+    self.fading = 0
     self.rr = [0; 16]
     self.note_counter = 1
     self.sustain_down = false
@@ -151,6 +168,12 @@ fn PolySynth.forget(self: *PolySynth, track: i64, id: i64) {
     }
 }
 
+// Only mono/legato layers own a held-key priority stack. Live input may
+// assign a nonzero priority even to a polyphonic or key-up layer.
+fn uses_priority(p: *Patch) -> bool {
+    return p.priority > 0 && p.play_mode != PlayMode.Poly
+}
+
 fn PolySynth.winner(self: *PolySynth, track: i64, priority: i64) -> i64 {
     var pick = -1
     loop i in 0..self.keys {
@@ -164,21 +187,120 @@ fn PolySynth.winner(self: *PolySynth, track: i64, priority: i64) -> i64 {
     return pick
 }
 
+fn PolySynth.fade_voice(self: *PolySynth, v: *Voice) {
+    if v.last_out.l == 0.0 && v.last_out.r == 0.0 && v.foundation == 0.0 { return }
+    var slot = self.fading
+    if slot == MAX_VOICES {
+        slot = 0
+        loop i in 1..MAX_VOICES {
+            if self.fades[i].gain < self.fades[slot].gain { slot = i }
+        }
+    } else {
+        self.fading += 1
+    }
+    self.fades[slot] = Fade { channel: v.patch.input_channel, body: v.last_out, sub: v.foundation, bus: v.patch.bus, direct: v.track_id / 8 * 2 + 1 }
+}
+
+fn PolySynth.render_fades(self: *PolySynth, buses: ?*core.Stereo, count: i64) -> core.Stereo {
+    var sum = core.Stereo {}
+    let step = 1.0 / (0.002 * self.sr as f64)
+    var n = 0
+    loop i in 0..self.fading {
+        var f = self.fades[i]
+        let g = core.smoothstep(f.gain)
+        if buses == null {
+            sum.l += (f.body.l + f.sub) * g
+            sum.r += (f.body.r + f.sub) * g
+        } else {
+            if f.bus >= 0 && f.bus < count {
+                buses[f.bus].l += f.body.l * g
+                buses[f.bus].r += f.body.r * g
+            }
+            if f.direct >= 0 && f.direct < count {
+                buses[f.direct].l += f.sub * g
+                buses[f.direct].r += f.sub * g
+            }
+        }
+        f.gain -= step
+        if f.gain > 0.000000001 {
+            self.fades[n] = f
+            n += 1
+        }
+    }
+    self.fading = n
+    return sum
+}
+
+fn glide(v: *Voice, from: f64, sr: i64) {
+    let to = v.target_hz
+    let seconds = v.patch.glide_s
+    if seconds <= 0.0005 || from <= 0.0 || to <= 0.0 { return }
+    v.cur_hz = from
+    if v.patch.travel > 0 {
+        let distance = if v.patch.travel == 2 { m.abs_f64(m.ln(to / from) / 0.6931471805599453) } else { 1.0 }
+        v.glide_left = m.max_f64(1.0, distance * seconds * sr as f64 + 0.5) as i64
+        v.glide_mul = m.pow_f64(to / from, 1.0 / v.glide_left as f64)
+    }
+}
+
+// A choke ends this layer's entire mono gesture. Other layers may share
+// its note ID and still need their own fallback keys.
+fn PolySynth.choke_voice(self: *PolySynth, voice: *Voice, step: f64) {
+    if !voice.active { return }
+    if !voice.releasing && uses_priority(&voice.patch) {
+        var n = 0
+        loop i in 0..self.keys {
+            if self.held[i].track == voice.track_id { continue }
+            if n != i { self.held[n] = self.held[i] }
+            n += 1
+        }
+        self.keys = n
+    }
+    voice.releasing = true
+    if voice.wait_frames > 0 {
+        voice.active = false
+        self.active_voice_count -= 1
+        return
+    }
+    if voice.stolen_fade <= 0.0 {
+        voice.stolen_fade = 1.0
+        voice.stolen_step = step
+    } else if step > voice.stolen_step {
+        voice.stolen_step = step
+    }
+}
+
+fn PolySynth.choke(self: *PolySynth, v: *Voice, incoming: *Voice) {
+    let patch = &incoming.patch
+    if patch.choke_group <= 0 && patch.choke_mask == 0 { return }
+    loop i in 0..self.max_voices {
+        let other = &v[i]
+        if !other.active || other.note_id == incoming.note_id { continue }
+        let group = patch.choke_group > 0 && other.patch.choke_group == patch.choke_group && other.patch.kit_scope == patch.kit_scope && (patch.kit_scope > 0 || other.track_id == incoming.track_id)
+        let tag = other.patch.choke_tag
+        let tagged = tag >= 0 && tag < 64 && (patch.choke_mask & (1 << tag)) != 0 && other.track_id / 8 == incoming.track_id / 8
+        if group || tagged {
+            var ms = 4.0
+            if tagged && patch.choke_ms > 0.0 && (!group || patch.choke_ms < ms) { ms = patch.choke_ms }
+            self.choke_voice(other, 1000.0 / (self.sr as f64 * ms))
+        }
+    }
+}
+
 fn PolySynth.connect(self: *PolySynth, v: *Voice, h: *Held) {
     var p = h.patch
     let slide = v.patch.slide_out
     if slide {
         p.glide_s = if v.patch.glide_s > 0.0005 { v.patch.glide_s } else { 0.055 }
     }
-    let keep = v.patch.engine == p.engine && (slide || p.restart == 3 || p.restart == 0 && p.play_mode == PlayMode.Legato)
+    let compatible = v.can_continue(&p, self.sample_bank, h.key, h.vel)
+    let keep = compatible && (slide || p.restart == 3 || p.restart == 0 && p.play_mode == PlayMode.Legato)
     let from = v.cur_hz
     let to = self.tuning.hz(h.key)
     let amp = v.amp_env.value
     let motion = v.mod_env.value
-    if !keep {
-        v.tail = v.last_out
-        v.tail_gain = 1.0
-    }
+    let restart_level = !keep && p.restart == 2 && (p.engine != EngineKind.Sampler || compatible)
+    if !keep { self.fade_voice(v) }
     self.note_counter += 1
     v.note_id = h.id
     v.generation = self.note_counter
@@ -187,6 +309,7 @@ fn PolySynth.connect(self: *PolySynth, v: *Voice, h: *Held) {
     let first = v.osc1
     let second = v.osc2
     let sub = v.sub_osc
+    let foundation = v.foundation_osc
     let carrier = v.master_phase
     let operators = v.op_phase
     let partials = v.part_phase
@@ -197,32 +320,32 @@ fn PolySynth.connect(self: *PolySynth, v: *Voice, h: *Held) {
         v.osc1 = first
         v.osc2 = second
         v.sub_osc = sub
+        v.foundation_osc = foundation
         v.master_phase = carrier
         v.op_phase = operators
         v.part_phase = partials
         v.stack_a.phase = a
         v.stack_b.phase = b
     }
-    if !keep && p.restart == 2 {
+    if restart_level {
+        // Match the outgoing fade even when the envelopes restart above zero.
+        v.note_gain = 0.0
+        v.note_ramp.begin(0.0, v.note_target)
         v.amp_env.value = amp
         v.mod_env.value = motion
         v.amp_env.trigger(p.amp_env, false)
         v.mod_env.trigger(p.mod_env, false)
-        v.tail_gain = 0.0
     }
     v.pressure = h.pressure
     v.timbre = h.timbre
     let ctl = p.controls
     let limit = if ctl == null { 16.0 } else { core.cents_to_ratio(ctl.spec.bend * 100.0) }
     v.tuning = core.clamp(h.tuning, 1.0 / limit, limit)
-    if p.glide_s > 0.0005 && from > 0.0 && to > 0.0 {
-        v.cur_hz = from
-        if p.travel > 0 {
-            let distance = if p.travel == 2 { m.abs_f64(m.ln(to / from) / 0.6931471805599453) } else { 1.0 }
-            v.glide_left = m.max_f64(1.0, distance * p.glide_s * self.sr as f64) as i64
-            v.glide_mul = m.pow_f64(to / from, 1.0 / v.glide_left as f64)
-        }
-    }
+    glide(v, from, self.sr)
+    // A note-off or channel mute can also promote a new audible winner.
+    // Choking may compact held keys, so it must follow the last use of h.
+    let voices = self.voices
+    if voices != null { self.choke(voices, v) }
 }
 
 up fn PolySynth.express(self: *PolySynth, id: i64, tuning: f64, pressure: f64, timbre: f64) {
@@ -263,7 +386,7 @@ up fn PolySynth.note_off_id(self: *PolySynth, note_id: i64) {
     }
     loop i in 0..self.max_voices {
         if v[i].active && !v[i].releasing && v[i].note_id == note_id {
-            if v[i].patch.priority > 0 {
+            if uses_priority(&v[i].patch) {
                 let pick = self.winner(v[i].track_id, v[i].patch.priority)
                 if pick >= 0 {
                     self.connect(&v[i], &self.held[pick])
@@ -306,20 +429,53 @@ up fn PolySynth.note_off(self: *PolySynth, note: i64) {
     }
 }
 
-// Stealing a mono voice retires its subordinate fingers. A future
-// note cannot resurrect a finger belonging to the displaced voice.
-fn PolySynth.retire(self: *PolySynth, t: i64, id: i64, incoming: i64) {
-    let v = self.voices
-    if v == null {
-        return
+// A generated ID must not alias an explicit layer ID, including a held
+// finger hidden by mono priority. At most 64 voices and 256 fingers own IDs.
+fn PolySynth.automatic_id(self: *PolySynth, voices: *Voice) -> i64 {
+    let first = (self.note_counter & 0x3FFFFFFFFFFFFFFF) as i64 + 1
+    var used = [false; 321]
+    loop i in 0..self.max_voices {
+        if voices[i].active {
+            let offset = voices[i].note_id - first
+            if offset >= 0 && offset < 321 { used[offset] = true }
+        }
     }
+    loop i in 0..self.keys {
+        let offset = self.held[i].id - first
+        if offset >= 0 && offset < 321 { used[offset] = true }
+    }
+    loop i in 0..321 {
+        if !used[i] {
+            self.note_counter += i as u64
+            return first + i
+        }
+    }
+    return 0
+}
+
+// Only accepted layers can become fallback candidates. A repeated press
+// replaces its previous entry even when the held-key table is full.
+fn PolySynth.remember(self: *PolySynth, patch: *Patch, track: i64, id: i64, key: i64, vel: f64, pan: f64) -> bool {
+    self.forget(track, id)
+    if self.keys >= 256 {
+        self.rejected_keys += 1
+        return false
+    }
+    self.held[self.keys] = Held { patch: patch.*, track: track, id: id, key: key, vel: vel, pan: pan }
+    self.keys += 1
+    return true
+}
+
+// Remove the victim even on layers now playing a different winner.
+// Stealing a mono voice also displaces its subordinate fingers.
+fn PolySynth.retire(self: *PolySynth, voice: *Voice, incoming: i64) {
+    let mono = !voice.releasing && uses_priority(&voice.patch)
     var n = 0
     loop i in 0..self.keys {
         let h = &self.held[i]
-        if h.track != t || h.id != id && h.id == incoming {
-            self.held[n] = h.*
-            n += 1
-        }
+        if h.id == voice.note_id || mono && h.track == voice.track_id && h.id != incoming { continue }
+        if n != i { self.held[n] = h.* }
+        n += 1
     }
     self.keys = n
 }
@@ -341,22 +497,15 @@ up fn PolySynth.note_on_id(self: *PolySynth, patch: Patch, track_id: i64, note_i
     let hz = self.tuning.hz(note)
     let sr_f = self.sr as f64
 
-    var supplied = note_id
-    if patch.priority > 0 && patch.play_mode != PlayMode.Poly {
-        if supplied <= 0 {
-            self.note_counter += 1
-            supplied = self.note_counter as i64
-        }
-        self.forget(track_id, supplied)
-        if self.keys >= 256 {
-            self.rejected_keys += 1
-            return 0
-        }
-        self.held[self.keys] = Held { patch: patch, track: track_id, id: supplied, key: note, vel: vel, pan: pan }
-        self.keys += 1
-        let pick = self.winner(track_id, patch.priority)
+    let supplied = if note_id > 0 { note_id } else { self.automatic_id(v) }
+    let priority = uses_priority(&patch)
+    // A lower priority finger can be accepted without triggering a voice.
+    if priority && note_id <= 0 { self.note_counter += 1 }
+    if priority {
         loop i in 0..self.max_voices {
             if v[i].active && !v[i].releasing && v[i].track_id == track_id && v[i].patch.play_mode != PlayMode.Poly {
+                if !self.remember(&patch, track_id, supplied, note, vel, pan) { return 0 }
+                let pick = self.winner(track_id, patch.priority)
                 if pick == self.keys - 1 || self.held[pick].id != v[i].note_id {
                     self.connect(&v[i], &self.held[pick])
                 }
@@ -365,51 +514,33 @@ up fn PolySynth.note_on_id(self: *PolySynth, patch: Patch, track_id: i64, note_i
         }
     }
 
-    // Choke group enforcement (scoped to same track or global choke)
-    if patch.choke_group > 0 {
-        loop i in 0..self.max_voices {
-            if v[i].active && v[i].patch.choke_group == patch.choke_group && v[i].patch.kit_scope == patch.kit_scope && (patch.kit_scope > 0 || v[i].track_id == track_id) {
-                v[i].stolen_fade = 1.0
-                v[i].stolen_step = 1.0 / (0.004 * sr_f)
-            }
-        }
-    }
-
     // A slide is an outgoing link. Only the next overlapping note on
     // this track inherits it. The old note ID can safely release later.
     loop i in 0..self.max_voices {
         if v[i].active && !v[i].releasing && v[i].track_id == track_id && v[i].patch.slide_out && v[i].patch.engine == patch.engine {
+            if priority && !self.remember(&patch, track_id, supplied, note, vel, pan) { return 0 }
+            let previous = v[i].cur_hz
             var next = patch
             next.glide_s = if v[i].patch.glide_s > 0.0005 { v[i].patch.glide_s } else { 0.055 }
             self.note_counter += 1
-            let nid = if supplied > 0 { supplied } else { self.note_counter as i64 }
-            v[i].note_id = nid
+            v[i].note_id = supplied
             v[i].generation = self.note_counter
-            v[i].trigger(next, note, hz, vel, pan, sr_f, self.note_counter, self.sample_bank, &self.rr[0], true)
-            return nid
+            let keep = v[i].can_continue(&next, self.sample_bank, note, vel)
+            if !keep { self.fade_voice(&v[i]) }
+            v[i].trigger(next, note, hz, vel, pan, sr_f, self.note_counter, self.sample_bank, &self.rr[0], keep)
+            glide(&v[i], previous, self.sr)
+            self.choke(v, &v[i])
+            return supplied
         }
     }
 
     // Mono / Legato reuse (strictly scoped by track_id so independent tracks never hijack each other!)
-    if patch.play_mode == PlayMode.Mono || patch.play_mode == PlayMode.Legato {
+    if !priority && (patch.play_mode == PlayMode.Mono || patch.play_mode == PlayMode.Legato) {
         loop i in 0..self.max_voices {
             if v[i].active && !v[i].releasing && v[i].track_id == track_id && v[i].patch.play_mode == patch.play_mode {
-                let previous = v[i].cur_hz
-                let leg = patch.play_mode == PlayMode.Legato && v[i].patch.engine == patch.engine
-                if !leg {
-                    v[i].tail = v[i].last_out
-                    v[i].tail_gain = 1.0
-                }
-                self.note_counter += 1
-                let nid = if supplied > 0 { supplied } else { self.note_counter as i64 }
-                v[i].track_id = track_id
-                v[i].note_id = nid
-                v[i].generation = self.note_counter
-                v[i].trigger(patch, note, hz, vel, pan, sr_f, nid as u64 *% 0x9E3779B97F4A7C15, self.sample_bank, &self.rr[0], leg)
-                if !leg && patch.glide_s > 0.0005 {
-                    v[i].cur_hz = previous
-                }
-                return nid
+                var next = Held { patch: patch, track: track_id, id: supplied, key: note, vel: vel, pan: pan }
+                self.connect(&v[i], &next)
+                return supplied
             }
         }
     }
@@ -425,7 +556,7 @@ up fn PolySynth.note_on_id(self: *PolySynth, patch: Patch, track_id: i64, note_i
             if !v[i].active || v[i].patch.voice_group != patch.voice_group || v[i].patch.group_limit == 0 {
                 continue
             }
-            if supplied > 0 && v[i].note_id == supplied {
+            if v[i].note_id == supplied {
                 exists = true
                 break
             }
@@ -464,7 +595,7 @@ up fn PolySynth.note_on_id(self: *PolySynth, patch: Patch, track_id: i64, note_i
         var best_rel = false
         loop i in 0..self.max_voices {
             let is_rel = v[i].releasing
-            if supplied > 0 && v[i].note_id == supplied {
+            if v[i].note_id == supplied {
                 continue
             }
             if is_rel && !best_rel || is_rel == best_rel && v[i].age > best_age {
@@ -477,41 +608,39 @@ up fn PolySynth.note_on_id(self: *PolySynth, patch: Patch, track_id: i64, note_i
     if slot < 0 {
         return 0
     }
+    if priority && !self.remember(&patch, track_id, supplied, note, vel, pan) { return 0 }
     if v[slot].active {
         // Retire every sibling of the displaced note. Reuse these slots
         // before stealing again, keeping the previous output for the fade.
         let victim = v[slot].note_id
         self.last_stolen = victim
         self.stolen_notes += 1
-        if !v[slot].releasing && v[slot].patch.priority > 0 {
-            self.retire(v[slot].track_id, victim, supplied)
-        }
+        self.retire(&v[slot], supplied)
         loop j in 0..self.max_voices {
             if j != slot && v[j].active && v[j].note_id == victim {
-                if !v[j].releasing && v[j].patch.priority > 0 {
-                    self.retire(v[j].track_id, victim, supplied)
+                if !v[j].releasing && uses_priority(&v[j].patch) {
+                    self.retire(&v[j], supplied)
                 }
                 v[j].active = false
                 self.active_voice_count -= 1
                 self.stolen_count += 1
-                v[j].tail_gain = 1.0
+                self.fade_voice(&v[j])
             }
         }
         self.stolen_count += 1
     }
     self.note_counter += 1
-    let nid = if supplied > 0 { supplied } else { self.note_counter as i64 }
     let was_active = v[slot].active
-    v[slot].tail = v[slot].last_out
-    v[slot].tail_gain = if was_active || v[slot].tail_gain == 1.0 { 1.0 } else { 0.0 }
+    if was_active { self.fade_voice(&v[slot]) }
     v[slot].track_id = track_id
-    v[slot].note_id = nid
+    v[slot].note_id = supplied
     v[slot].generation = self.note_counter
-    v[slot].trigger(patch, note, hz, vel, pan, sr_f, nid as u64 *% 0x9E3779B97F4A7C15, self.sample_bank, &self.rr[0], false)
+    v[slot].trigger(patch, note, hz, vel, pan, sr_f, supplied as u64 *% 0x9E3779B97F4A7C15, self.sample_bank, &self.rr[0], false)
+    self.choke(v, &v[slot])
     if !was_active {
         self.active_voice_count += 1
     }
-    return nid
+    return supplied
 }
 
 up fn PolySynth.note_on_patch(self: *PolySynth, patch: Patch, note: i64, vel: f64, pan: f64) {
@@ -538,6 +667,46 @@ up fn PolySynth.set_sustain(self: *PolySynth, down: bool) {
             }
         }
     }
+}
+
+// Called after channel key-ups. Stop sustained voices, release samples
+// and retired tails from this input, including notes on earlier routes.
+up fn PolySynth.silence_channel(self: *PolySynth, ch: i64) {
+    let v = self.voices
+    if v == null || ch < 0 || ch >= 16 { return }
+    var n = 0
+    loop i in 0..self.keys {
+        if self.held[i].patch.input_channel != ch {
+            self.held[n] = self.held[i]
+            n += 1
+        }
+    }
+    self.keys = n
+    loop i in 0..self.max_voices {
+        if v[i].active && v[i].patch.input_channel == ch {
+            let pick = if !v[i].releasing && uses_priority(&v[i].patch) { self.winner(v[i].track_id, v[i].patch.priority) } else { -1 }
+            if pick < 0 {
+                v[i].active = false
+            } else {
+                self.connect(&v[i], &self.held[pick])
+            }
+        }
+    }
+    // A promoted key can cancel a delayed attack in an earlier slot.
+    n = 0
+    loop i in 0..self.max_voices {
+        if v[i].active { n += 1 }
+    }
+    self.active_voice_count = n
+    // Include any outgoing fade produced by mono fallback.
+    n = 0
+    loop i in 0..self.fading {
+        if self.fades[i].channel != ch {
+            self.fades[n] = self.fades[i]
+            n += 1
+        }
+    }
+    self.fading = n
 }
 
 up fn PolySynth.all_notes_off(self: *PolySynth) {
@@ -611,15 +780,17 @@ fn PolySynth.apply_cmd(self: *PolySynth, cmd: core.SynthCmd) {
 
 fn PolySynth.pull_commands(self: *PolySynth, cur_frame: i64) {
     var cmd = core.SynthCmd {  }
-    var budget: i64 = 512
+    var budget: i64 = core.CMD_STORAGE
     loop budget > 0 && self.cmd_ring.pop(&cmd) {
         budget -= 1
         if cmd.frame_offset <= cur_frame {
+            if cmd.overflow_panic { self.pending_count = 0 }
             self.apply_cmd(cmd)
         } else {
-            let critical = cmd.kind == core.CmdKind.NoteOff || cmd.kind == core.CmdKind.AllNotesOff || cmd.kind == core.CmdKind.Reset || cmd.kind == core.CmdKind.Sustain && cmd.a == 0
+            let critical = core.critical(cmd)
             let limit = if critical { 320 } else { 256 }
             if self.pending_count < limit {
+                if self.pending_count == 0 || cmd.frame_offset < self.next_due { self.next_due = cmd.frame_offset }
                 self.pending_cmds[self.pending_count] = cmd
                 self.pending_count += 1
             } else {
@@ -634,19 +805,19 @@ fn PolySynth.pull_commands(self: *PolySynth, cur_frame: i64) {
 }
 
 fn PolySynth.dispatch_due_pending(self: *PolySynth, cur_frame: i64) {
-    if self.pending_count == 0 {
-        return
-    }
+    if self.pending_count == 0 || self.next_due > cur_frame { return }
     var write: i64 = 0
-    loop i in 0..self.pending_count {
+    let count = self.pending_count
+    loop i in 0..count {
         let cmd = self.pending_cmds[i]
         if cmd.frame_offset <= cur_frame {
             self.apply_cmd(cmd)
-            if cmd.kind == core.CmdKind.Reset {
-                return
-            }
+            // Reset cancels pending events submitted before it. Keep scanning
+            // later submissions just as pull_commands does for a due reset.
+            if cmd.kind == core.CmdKind.Reset { write = 0 }
         } else {
-            self.pending_cmds[write] = cmd
+            if write == 0 || cmd.frame_offset < self.next_due { self.next_due = cmd.frame_offset }
+            if write != i { self.pending_cmds[write] = cmd }
             write += 1
         }
     }
@@ -677,6 +848,8 @@ up fn PolySynth.reset_to(self: *PolySynth, frame: i64) -> void ! acore.AudioErr 
 }
 
 up fn PolySynth.render_frames(self: *PolySynth, out: ?*f32, frames: i64, start_frame: i64) {
+    // Commands accepted during the previous block win ties with new input.
+    self.dispatch_due_pending(start_frame)
     self.pull_commands(start_frame)
     let v = self.voices
     if v == null {
@@ -689,7 +862,7 @@ up fn PolySynth.render_frames(self: *PolySynth, out: ?*f32, frames: i64, start_f
 
     loop i in 0..frames {
         let cur_f = start_frame + i
-        if self.pending_count > 0 {
+        if self.pending_count > 0 && self.next_due <= cur_f {
             self.dispatch_due_pending(cur_f)
             pb_ratio = if self.pitch_bend_semi == 0.0 { 1.0 } else { m.pow_f64(2.0, self.pitch_bend_semi / 12.0) }
         }
@@ -698,11 +871,16 @@ up fn PolySynth.render_frames(self: *PolySynth, out: ?*f32, frames: i64, start_f
         var act: i64 = 0
         loop vi in 0..self.max_voices {
             if v[vi].active {
-                act += 1
                 let s = v[vi].render_sample(sr_f, pb_ratio, self.mod_wheel, &self.wt_a, &self.wt_b, self.sample_bank)
+                if v[vi].active { act += 1 }
                 mix_l += s.l + v[vi].foundation
                 mix_r += s.r + v[vi].foundation
             }
+        }
+        if self.fading > 0 {
+            let fading = self.render_fades(null, 0)
+            mix_l += fading.l
+            mix_r += fading.r
         }
         self.active_voice_count = act
         var st = core.Stereo { l: mix_l * self.master_gain, r: mix_r * self.master_gain }
@@ -737,9 +915,9 @@ up fn PolySynth.render_buses(self: *PolySynth, buses: *core.Stereo, count: i64) 
     var active = 0
     loop i in 0..self.max_voices {
         if v[i].active {
-            active += 1
             let idx = v[i].patch.bus
             let y = v[i].render_sample(self.sr as f64, 1.0, 0.0, &self.wt_a, &self.wt_b, self.sample_bank)
+            if v[i].active { active += 1 }
             let direct = v[i].track_id / 8 * 2 + 1
             if direct >= 0 && direct < count && v[i].foundation != 0.0 {
                 buses[direct].l += v[i].foundation
@@ -751,5 +929,6 @@ up fn PolySynth.render_buses(self: *PolySynth, buses: *core.Stereo, count: i64) 
             }
         }
     }
+    if self.fading > 0 { let _ = self.render_fades(buses, count) }
     self.active_voice_count = active
 }

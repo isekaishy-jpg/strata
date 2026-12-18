@@ -62,7 +62,39 @@ test "world and Space 3D raycast on boxes, rotated boxes, planes and masks" {
     assert(sp.moving_ids.len == 0)
     assert(sp.static_ids.len == 2)
     let sr1 = sp.raycast(bodies[0..3], v.vec3(-4.0, 1.0, 0.0), v.vec3(1.0, 0.0, 0.0), 10.0, 0.0, 1)
+    let inside = w.raycast(bodies[..], v.vec3(5.75, 1.0, 0.0), v.vec3(-1.0, 0.0, 0.0), 1.0, 0.0, 2)
+    assert(inside != null && inside.depth == 0.25 && inside.normal.x == 1.0 && inside.fraction == 0.0)
+    let scales = [1e-300, 1e300]
+    loop scale in scales[..] {
+        let origin = v.vec3(4.0, 1.0, 0.0)
+        let dir = v.vec3(scale, 0.0, 0.0)
+        let slow = w.raycast(bodies[..], origin, dir, 1.0, 0.0, 2)
+        let fast = sp.raycast(bodies[..], origin, dir, 1.0, 0.0, 2)
+        assert(slow != null && fast != null && slow.fraction == 1.0 && fast.fraction == 1.0 && slow.normal.x == -1.0)
+    }
+    let grazing = v.vec3(1.0, -1e-13, 0.0)
+    let above = v.vec3(4.0, 2.0 + 1.2e-13, 0.0)
+    let edge = sp.raycast(bodies[..], above, grazing, 2.0, 0.0, 2)
+    assert(edge != null && edge.normal.y == 1.0 && edge.fraction > 0.59 && edge.fraction < 0.61)
     assert(sr1 != null && sr1.index == r1.index && math.abs_f64(sr1.fraction - r1.fraction) < 1e-6)
+}
+
+test "broadphase allocation refusal retains the old tree and slow movers stay queryable" {
+    var storage = [0 as u8; 4096]
+    var arena = mem.FixedArena.new(storage[..])
+    var space = bp.Space.new(&arena)
+    defer space.free()
+    let cube = w.box(v.Vec3 {}, v.vec3(1.0, 1.0, 1.0))
+    var bodies = [cube; 128]
+    bodies[1].velocity.x = 1e-10
+    space.try_build(bodies[0..2]) catch { panic("initial space") }
+    assert(space.moving_ids.len == 1)
+    var refused = false
+    space.try_build(bodies[..]) catch { refused = true }
+    assert(refused && space.builds == 1)
+    let origin = v.vec3(2.5, 2.0, 0.5)
+    let hit = space.raycast(bodies[0..2], origin, v.vec3(0.0,-1.0,0.0), 1.0, 2e10, 1)
+    assert(hit != null && hit.index == 1 && hit.fraction == 1.0)
 }
 
 test "world and Space capsule overlap queries" {
@@ -81,6 +113,21 @@ test "world and Space capsule overlap queries" {
     var out2 = [0 as i64; 8]
     let n2 = sp.overlap(bodies[0..3], w.Capsule {}, v.vec3(0.0, 1.0, 0.0), 0.0, 1, out2[0..8])
     assert(n2 == 2)
+}
+
+test "a receding door face cannot hide an impact later in the same sweep" {
+    var door = w.box(v.vec3(-0.1,-1.0,-2.0), v.vec3(0.1,1.0,2.0))
+    door.angular_velocity = 1.0
+    var bodies = [door]
+    let mover = w.Capsule { radius: 0.1, half: 0.4 }
+    let start = v.vec3(3.0,0.0,-2.0)
+    let delta = v.vec3(-2.0,0.0,4.0)
+    // At t=0.81 the local center (0.0534,0,1.8545) lies inside.
+    let hit = w.cast(bodies[..], mover, start, delta, 0.0, 1.0, 1)
+    assert(hit != null && hit.fraction > 0.75 && hit.fraction < 0.81)
+    let t = hit.fraction
+    let p = start.add(delta.scale(t))
+    assert(math.abs_f64(p.x * math.cos(t) - p.z * math.sin(t) - 0.2) < 1e-6)
 }
 
 test "TriMesh BVH raycast matches linear oracle on ramp and double-sided walls" {
@@ -105,6 +152,12 @@ test "TriMesh BVH raycast matches linear oracle on ramp and double-sided walls" 
     assert(h_bvh != null && h_lin != null)
     assert(h_bvh.index == h_lin.index && math.abs_f64(h_bvh.fraction - h_lin.fraction) < 1e-6)
     assert(h_bvh.normal.y > 0.9)
+
+    let scales = [1e-300, 1e300]
+    loop scale in scales[..] {
+        let scaled = m.raycast(o1, d1.scale(scale), 20.0, 1)
+        assert(scaled != null && math.abs_f64(scaled.fraction - h_lin.fraction) < 1e-12)
+    }
 
     // Underside ray hits double-sided with downward-oriented normal
     let h_under = m.raycast(v.vec3(0.0, -2.0, 4.5), v.vec3(0.0, 1.0, 0.0), 10.0, 1)
@@ -303,4 +356,16 @@ test "TriMesh BVH depth stays bounded on a pathologically skewed mesh and still 
         if fast != null && slow != null { assert(fast.fraction == slow.fraction); agree += 1 }
     }
     assert(agree > 0)
+}
+
+test "refresh reuses static geometry and detects in-place edits and reclassification" {
+    var space=bp.Space.new(&mem.heap);defer space.free()
+    var bodies=[w.box(v.Vec3 {},v.vec3(1.0,1.0,1.0))]
+    space.refresh(bodies[0..1]);space.refresh(bodies[0..1])
+    assert(space.builds==1)
+    bodies[0].hi.x=3.0;space.refresh(bodies[0..1])
+    assert(space.builds==2)
+    bodies[0].velocity.z=1.0;space.refresh(bodies[0..1])
+    bodies[0].velocity.z=3.0;space.refresh(bodies[0..1])
+    assert(space.builds==3 && space.moving_ids.len==1)
 }

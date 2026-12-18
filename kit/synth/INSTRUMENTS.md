@@ -2,6 +2,8 @@
 
 A playable sound lives in a directory. Copy the whole directory to move its voices, processing, controls and assets. The score binds to the ID inside the manifest, so renaming a directory or changing the display name preserves the binding.
 
+See [Playing and authoring performer instruments](PERFORMER.md) for bass and vocal sources, sample maps, articulations, vocoding and keyed mix processing.
+
 ## Native editor
 
 Build [Audio Studio](../../examples/audio_studio/README.md) with `./examples/audio_studio/build.ps1 -Check`. Use Instrument to audition the factory preview scores, change macros and save variations. Each instrument has a stable `id`. Label a macro with `macro=Rust,0.2,Edge` or a layer with `layer=Core,core.spatch,Mid body`. Keep the first field stable when relabeling. New full patch files use `SPATCH=3`. An explicit `base` selects an inherited preset. The patch name is display text. Legacy permissive loaders keep their older behavior.

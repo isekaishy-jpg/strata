@@ -1,5 +1,5 @@
 //! A function's IR decoded once for running: its instructions in one flat list, each terminator
-//! with the places it goes to as positions in that list (RAILS.md, "Speed: two engines").
+//! with the places it goes to as positions in that list (REFERENCE.md §12, "Speed: two engines").
 
 use std::rc::Rc;
 

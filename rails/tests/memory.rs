@@ -1,4 +1,4 @@
-//! `memory` (RAILS.md, R1) run as rails runs it: a program on the exact engine, and what it finds.
+//! `memory` (REFERENCE.md §12) run as rails runs it: a program on the exact engine, and what it finds.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ fn rails(name: &str, source: &str, extra: &[&str]) -> (i32, String, String) {
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("p.str"), source).unwrap();
     let out = Command::new(RAILS)
-        .args(["--memory", "p.str"])
+        .args(["--memory", "--exact", "p.str"])
         .args(extra)
         .current_dir(&dir)
         .env("STRATA_HOME", home())

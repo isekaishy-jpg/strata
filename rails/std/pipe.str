@@ -1,7 +1,7 @@
 //! Native Windows Named Pipes IPC (`\\.\pipe\...`) built on `kernel32.dll`.
 //! Provides duplex byte-stream server & client pipes for fast local Windows IPC.
 
-// RAILS' COPY, for its `native` check (RAILS.md, R3; M327): built in place of `std.pipe` when
+// RAILS' COPY, for its `native` check (REFERENCE.md §12; M327): built in place of `std.pipe` when
 // rails runs a program for real. Every handle it closes goes through `rails_close`, so closing one
 // that is not open (closed before, or never opened) stops the program, writing `rails native:
 // ...` and the stack. Everything else is `std.pipe`'s, and rails' tests check that every `up`
@@ -45,9 +45,22 @@ up type PipeErr =
     | ReadFailed
     | WriteFailed
 
+// Rails native: a handle `std` opened, counted until it is closed, so the test runner reports
+// the handles a test leaves open and not those Windows opens for the process on first use
+// (BUG 265).
+fn rails_opened(h: ?*u8) -> ?*u8 {
+    if h != null && (h as u64) != 0xFFFF_FFFF_FFFF_FFFF {
+        mem.rails_open(1)
+    }
+    return h
+}
+
 // Rails native: close `h`, stopping the program if it was not open.
 fn rails_close(h: ?*u8) -> i32 {
     let r = win32.CloseHandle(h)
+    if r != 0 {
+        mem.rails_shut()
+    }
     if r == 0 && GetLastError() == 6 {
         var wrote: u32 = 0
         let msg = "rails native: the program closes a handle that is not open: closed before, or never opened\n"
@@ -76,7 +89,7 @@ fn to_cstr(s: str) -> *u8 {
 up fn create_server(name: str, buf_size: u32) -> Pipe ! PipeErr {
     let cname = to_cstr(name)
     defer mem.free_pages(cname)
-    let h = CreateNamedPipeA(
+    let h = rails_opened(CreateNamedPipeA(
         cname,
         PIPE_ACCESS_DUPLEX,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
@@ -85,7 +98,7 @@ up fn create_server(name: str, buf_size: u32) -> Pipe ! PipeErr {
         buf_size,
         0,
         null,
-    )
+    ))
     if is_invalid_handle(h) {
         return err(PipeErr.CreateFailed)
     }
@@ -105,7 +118,7 @@ up fn Pipe.accept(p: Pipe) -> void ! PipeErr {
 up fn connect(name: str) -> Pipe ! PipeErr {
     let cname = to_cstr(name)
     defer mem.free_pages(cname)
-    let h = win32.CreateFileA(
+    let h = rails_opened(win32.CreateFileA(
         cname,
         win32.GENERIC_READ | win32.GENERIC_WRITE,
         0,
@@ -113,7 +126,7 @@ up fn connect(name: str) -> Pipe ! PipeErr {
         win32.OPEN_EXISTING,
         0,
         null,
-    )
+    ))
     if is_invalid_handle(h) {
         return err(PipeErr.OpenFailed)
     }
@@ -228,8 +241,7 @@ test type ClientArg = {
     ok_flag: i64,
 }
 
-test fn client_worker(raw: *u8) -> u32 {
-    let arg = raw as *ClientArg
+test fn client_worker(arg: *ClientArg) -> u32 {
     var arena = mem.Arena.pages(4096)
     defer arena.destroy()
 
@@ -260,7 +272,7 @@ test "pipe" {
     defer srv.close()
 
     var carg = ClientArg { pipe_name: pname, ok_flag: 0 }
-    let t = sync.spawn(client_worker, (&carg) as *u8)
+    let t = sync.spawn(client_worker, &carg)
 
     let _ = srv.accept() catch { assert(false)
     return }

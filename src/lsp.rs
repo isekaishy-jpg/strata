@@ -2,9 +2,17 @@
 //! Supports `initialize`, `textDocument/didOpen`, `textDocument/didChange`,
 //! `textDocument/didClose`, `textDocument/publishDiagnostics`,
 //! `textDocument/documentSymbol`, `shutdown`, and `exit`.
+//!
+//! A syntax error is shown as soon as an edit makes it. The rest of what `strata check` finds
+//! (types, names, escapes, warnings) and the lint hints come from a thread of their own, which
+//! checks the open documents with their imports and the editor's unsaved text once the edits
+//! pause; meanwhile requests are answered, and a check an edit has overtaken is not shown.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
 use crate::ast::{ItemKind, TypeDefBody};
 use crate::ide::escape_json;
@@ -18,20 +26,79 @@ pub fn run_stdio_lsp() -> io::Result<()> {
 
 pub fn run_stdio_lsp_with_lints(lints: bool) -> io::Result<()> {
     let stdin = io::stdin();
-    let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+    // Not locked here: the checker's thread writes too, each message whole under `Shared::out`.
+    let mut writer = io::stdout();
     serve_lsp_with_lints(&mut reader, &mut writer, lints)
 }
 
 /// Serve LSP messages over arbitrary `BufRead` / `Write` streams (used by CLI and tests).
-pub fn serve_lsp<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
+pub fn serve_lsp<R: BufRead, W: Write + Send>(reader: &mut R, writer: &mut W) -> io::Result<()> {
     serve_lsp_with_lints(reader, writer, false)
 }
 
-pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, lints: bool) -> io::Result<()> {
+/// How long the server waits after an edit, for another, before it checks the code.
+const PAUSE: Duration = Duration::from_millis(150);
+
+/// What the thread answering requests and the checker's thread share.
+struct Shared<'w, W> {
+    out: Mutex<&'w mut W>,
+    /// The edits so far: a check made for an earlier count is not shown.
+    edits: AtomicU64,
+    /// After `shutdown`, nothing more is checked or shown.
+    stopped: AtomicBool,
+    /// Each open document's lint hints, with the count of edits they were found at.
+    hints: Mutex<HashMap<String, (u64, Vec<crate::lint::Hint>)>>,
+}
+
+impl<W: Write> Shared<'_, W> {
+    fn send(&self, json: &str) -> io::Result<()> {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        write_lsp_message(&mut **out, json)
+    }
+
+    fn current(&self, edit: u64) -> bool {
+        !self.stopped.load(Ordering::SeqCst) && self.edits.load(Ordering::SeqCst) == edit
+    }
+}
+
+/// The open documents as an edit left them, for the checker.
+struct Job {
+    edit: u64,
+    docs: HashMap<String, String>,
+    /// The document edited, checked first.
+    first: Option<String>,
+    /// The document edited, if its syntax error is shown already.
+    broken: Option<String>,
+}
+
+pub fn serve_lsp_with_lints<R: BufRead, W: Write + Send>(reader: &mut R, writer: &mut W, lints: bool) -> io::Result<()> {
+    let shared = Shared {
+        out: Mutex::new(writer),
+        edits: AtomicU64::new(0),
+        stopped: AtomicBool::new(false),
+        hints: Mutex::new(HashMap::new()),
+    };
+    let shared = &shared;
+    std::thread::scope(|scope| {
+        let (jobs, queue) = mpsc::channel();
+        // The checker recurses as a build does, so it has a build's stack.
+        let checker = std::thread::Builder::new()
+            .name("strata-lsp-check".to_string())
+            .stack_size(crate::stack::COMMAND_STACK_BYTES)
+            .spawn_scoped(scope, move || check_documents(queue, shared, lints))?;
+        let served = serve_messages(reader, shared, &jobs, lints);
+        // With the input ended, the checker finishes the last check and stops.
+        drop(jobs);
+        if let Err(panic) = checker.join() {
+            std::panic::resume_unwind(panic);
+        }
+        served
+    })
+}
+
+fn serve_messages<R: BufRead, W: Write>(reader: &mut R, shared: &Shared<'_, W>, jobs: &mpsc::Sender<Job>, lints: bool) -> io::Result<()> {
     let mut docs: HashMap<String, String> = HashMap::new();
-    let mut hints = HashMap::new();
     let mut shutdown_requested = false;
 
     while let Some(body) = read_lsp_message(reader)? {
@@ -45,7 +112,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     env!("CARGO_PKG_VERSION")
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "initialized" => {}
             "textDocument/didOpen" | "textDocument/didChange" => {
@@ -58,31 +125,28 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                 };
                 if let (Some(uri), Some(text)) = (json_get_string(&body, "uri"), text) {
                     docs.insert(uri.clone(), text);
-                    refresh_diagnostics(writer, &docs, &uri, lints, &mut hints)?;
+                    schedule(shared, jobs, &docs, Some(&uri))?;
                 }
             }
             "textDocument/didClose" => {
                 if let Some(uri) = json_get_string(&body, "uri") {
                     docs.remove(&uri);
-                    hints.remove(&uri);
-                    let notif = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[]}}}}",
-                        escape_json(&uri)
-                    );
-                    write_lsp_message(writer, &notif)?;
-                    if lints {
-                        refresh_diagnostics(writer, &docs, &uri, true, &mut hints)?;
-                    }
+                    shared.hints.lock().unwrap_or_else(|e| e.into_inner()).remove(&uri);
+                    // Counted first: a check under way then shows nothing after the empty list
+                    // (it compares the count under the lock the list is written under). The
+                    // documents left read the closed one's file from disk now.
+                    schedule(shared, jobs, &docs, None)?;
+                    shared.send(&publish(&uri, &[]))?;
                 }
             }
             "textDocument/codeAction" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
-                let actions = match (docs.get(&uri), hints.get(&uri)) {
-                    (Some(src), Some(items)) => lint_actions(&uri, src, items, &body),
+                let actions = match docs.get(&uri) {
+                    Some(src) if lints => lint_actions(&uri, src, &current_hints(shared, &docs, &uri), &body),
                     _ => Vec::new(),
                 };
                 let id = id.unwrap_or_else(|| "null".into());
-                write_lsp_message(writer, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{}]}}", actions.join(",")))?;
+                shared.send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{}]}}", actions.join(",")))?;
             }
             "textDocument/documentSymbol" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
@@ -95,7 +159,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     syms
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "textDocument/formatting" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
@@ -108,7 +172,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     edits
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "textDocument/hover" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
@@ -123,7 +187,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     hover
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "textDocument/definition" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
@@ -138,7 +202,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     def
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "textDocument/completion" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
@@ -153,7 +217,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     items
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "textDocument/references" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
@@ -168,7 +232,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     refs
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "textDocument/rename" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
@@ -184,7 +248,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     edit
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "textDocument/signatureHelp" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
@@ -199,7 +263,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     sig
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "workspace/symbol" => {
                 let query = json_get_string(&body, "query").unwrap_or_default();
@@ -209,7 +273,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     syms
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "textDocument/inlayHint" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
@@ -222,15 +286,16 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                     id.unwrap_or_else(|| "null".to_string()),
                     hints_json
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "shutdown" => {
                 shutdown_requested = true;
+                shared.stopped.store(true, Ordering::SeqCst);
                 let resp = format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}",
                     id.unwrap_or_else(|| "null".to_string())
                 );
-                write_lsp_message(writer, &resp)?;
+                shared.send(&resp)?;
             }
             "exit" => {
                 let _ = shutdown_requested;
@@ -244,7 +309,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write>(reader: &mut R, writer: &mut W
                         req_id,
                         escape_json(&method)
                     );
-                    write_lsp_message(writer, &resp)?;
+                    shared.send(&resp)?;
                 }
             }
         }
@@ -279,24 +344,192 @@ fn buffer_path(uri: &str) -> Option<std::path::PathBuf> {
     }).unwrap_or(path))
 }
 
-fn refresh_diagnostics<W: Write>(
-    writer: &mut W, docs: &HashMap<String, String>, changed: &str, lints: bool,
-    hints: &mut HashMap<String, Vec<crate::lint::Hint>>,
-) -> io::Result<()> {
-    // An edit to an imported buffer can change method resolution in an open snode.
-    for (uri, src) in docs {
-        let candidate = lints && src.contains("snode");
-        if uri != changed && !candidate { continue; }
-        let mut items = Vec::new();
-        if candidate
-            && let Some(path) = buffer_path(uri) {
-                let buffers = docs.iter().filter_map(|(u, s)| Some((buffer_path(u)?, s.as_str()))).collect();
-                items = crate::lint::lint_buffer(&path, src, buffers).unwrap_or_default();
-            }
-        write_lsp_message(writer, &build_diagnostics_notification(uri, src, &items))?;
-        hints.insert(uri.clone(), items);
+/// Count an edit, show the edited document's syntax error if it has one, and give the checker
+/// the documents as they are now. `changed` is the document edited, if one was.
+fn schedule<W: Write>(shared: &Shared<'_, W>, jobs: &mpsc::Sender<Job>, docs: &HashMap<String, String>, changed: Option<&str>) -> io::Result<()> {
+    let edit = shared.edits.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut broken = None;
+    if let Some(uri) = changed
+        && let Some(src) = docs.get(uri)
+        && let Some(error) = parse_error(uri, src)
+    {
+        shared.send(&publish(uri, &[diagnostic_entry(src, &error, 1)]))?;
+        broken = Some(uri.to_string());
     }
+    // A checker that has stopped has no queue; nothing is lost by not checking.
+    let _ = jobs.send(Job { edit, docs: docs.clone(), first: changed.map(str::to_string), broken });
     Ok(())
+}
+
+/// A document's lint hints: the checker's, if found since the last edit; else found now.
+fn current_hints<W: Write>(shared: &Shared<'_, W>, docs: &HashMap<String, String>, uri: &str) -> Vec<crate::lint::Hint> {
+    let edit = shared.edits.load(Ordering::SeqCst);
+    if let Some((at, hints)) = shared.hints.lock().unwrap_or_else(|e| e.into_inner()).get_mut(uri)
+        && *at == edit
+    {
+        return hints.clone();
+    }
+    let (Some(src), Some(path)) = (docs.get(uri), buffer_path(uri)) else { return Vec::new() };
+    let buffers = docs.iter().filter_map(|(u, s)| Some((buffer_path(u)?, s.as_str()))).collect();
+    crate::stack::with_room(|| crate::lint::lint_buffer(&path, src, buffers)).unwrap_or_default()
+}
+
+/// The checker's thread: wait for a pause in the edits, each newer one taking the place of the
+/// one before, then check the documents as the last left them; until the input ends.
+fn check_documents<W: Write>(queue: mpsc::Receiver<Job>, shared: &Shared<'_, W>, lints: bool) {
+    // For each document, the file its last check showed an error in when that file is not open.
+    let mut elsewhere: HashMap<String, String> = HashMap::new();
+    while let Ok(mut job) = queue.recv() {
+        while let Ok(newer) = queue.recv_timeout(PAUSE) {
+            job = newer;
+        }
+        check_job(&job, shared, lints, &mut elsewhere);
+    }
+}
+
+fn check_job<W: Write>(job: &Job, shared: &Shared<'_, W>, lints: bool, elsewhere: &mut HashMap<String, String>) {
+    let path_of = |uri: &str| buffer_path(uri).map(|p| identity_or_self(&p));
+    let buffers: HashMap<_, _> = job.docs.iter().filter_map(|(u, s)| Some((buffer_path(u)?, s.as_str()))).collect();
+    let open: HashMap<_, _> = job.docs.keys().filter_map(|u| Some((path_of(u)?, u.as_str()))).collect();
+    let mut order: Vec<&String> = job.docs.keys().filter(|u| Some(*u) != job.first.as_ref()).collect();
+    order.sort();
+    if let Some(first) = job.first.as_ref().filter(|u| job.docs.contains_key(*u)) {
+        order.insert(0, first);
+    }
+    // A closed document's error shown in another file goes with it.
+    let closed: Vec<String> = elsewhere.keys().filter(|u| !job.docs.contains_key(*u)).cloned().collect();
+    for uri in closed {
+        let file = elsewhere.remove(&uri).unwrap_or_default();
+        if !elsewhere.values().any(|v| *v == file) && shared.current(job.edit) {
+            let _ = shared.send(&publish(&file, &[]));
+        }
+    }
+    for uri in order {
+        if !shared.current(job.edit) {
+            return;
+        }
+        if job.broken.as_ref() == Some(uri) {
+            continue;
+        }
+        let src = &job.docs[uri];
+        // A document with no file (an untitled one) has only its syntax checked.
+        let Some(path) = buffer_path(uri) else {
+            let entries: Vec<_> = parse_error(uri, src).iter().map(|e| diagnostic_entry(src, e, 1)).collect();
+            if shared.current(job.edit) {
+                let _ = shared.send(&publish(uri, &entries));
+            }
+            continue;
+        };
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::lint::check_buffer(&path, src, buffers.clone())
+        }));
+        // A failure of the compiler's own has been reported on standard error; the editor goes on.
+        let Ok(checked) = checked else { continue };
+        let here = identity_or_self(&path);
+        let mut entries = Vec::new();
+        let mut hints = Vec::new();
+        let mut other = None;
+        match checked {
+            Ok(found) => {
+                for warning in &found.warnings {
+                    if identity_or_self(std::path::Path::new(&warning.file_name)) == here {
+                        entries.push(diagnostic_entry(src, warning, 2));
+                    }
+                }
+                if lints {
+                    entries.extend(found.hints.iter().map(|hint| hint_entry(src, hint)));
+                    hints = found.hints;
+                }
+            }
+            Err(error) => {
+                let file = identity_or_self(std::path::Path::new(&error.file_name));
+                if file == here || error.file_name.is_empty() {
+                    entries.push(diagnostic_entry(src, &error, 1));
+                } else if !open.contains_key(&file) {
+                    // An open document shows its own errors; another file's is shown in it.
+                    let text = std::fs::read_to_string(&file).unwrap_or_default();
+                    other = Some((path_uri(&file), diagnostic_entry(&text, &error, 1)));
+                }
+            }
+        }
+        let mut out = shared.out.lock().unwrap_or_else(|e| e.into_inner());
+        if !shared.current(job.edit) {
+            return;
+        }
+        let mut messages = vec![publish(uri, &entries)];
+        let before = match other {
+            Some((file, entry)) => {
+                messages.push(publish(&file, &[entry]));
+                elsewhere.insert(uri.clone(), file)
+            }
+            None => elsewhere.remove(uri),
+        };
+        if let Some(old) = before
+            && !elsewhere.values().any(|v| *v == old)
+        {
+            messages.push(publish(&old, &[]));
+        }
+        if lints {
+            shared.hints.lock().unwrap_or_else(|e| e.into_inner()).insert(uri.clone(), (job.edit, hints));
+        }
+        for message in messages {
+            // An editor gone away reads nothing more; there is nothing else to do.
+            if write_lsp_message(&mut **out, &message).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+fn identity_or_self(path: &std::path::Path) -> std::path::PathBuf {
+    crate::locate::identity(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// A `file:` URI for a path, as editors read one.
+fn path_uri(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
+    let mut uri = String::from(if text.starts_with('/') { "file://" } else { "file:///" });
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+fn parse_error(uri: &str, src: &str) -> Option<crate::diag::Diagnostic> {
+    Lexer::new(src, 0, uri).tokenize().and_then(|toks| Parser::new(toks, uri).parse_module()).err()
+}
+
+/// A diagnostic in `src` as the protocol has one: `severity` 1 an error, 2 a warning.
+fn diagnostic_entry(src: &str, diag: &crate::diag::Diagnostic, severity: u8) -> String {
+    let line0 = diag.span.line.saturating_sub(1);
+    let byte0 = diag.span.col.saturating_sub(1);
+    let byte_end = byte0 + (diag.span.end.saturating_sub(diag.span.start)).max(1);
+    let col0 = utf16_col(src, line0, byte0);
+    let end_col = utf16_col(src, line0, byte_end).max(col0 + 1);
+    format!(
+        "{{\"range\":{{\"start\":{{\"line\":{line0},\"character\":{col0}}},\"end\":{{\"line\":{line0},\"character\":{end_col}}}}},\"severity\":{severity},\"source\":\"strata\",\"message\":\"{}\"}}",
+        escape_json(&diag.message)
+    )
+}
+
+fn hint_entry(src: &str, hint: &crate::lint::Hint) -> String {
+    format!(
+        "{{\"range\":{},\"severity\":4,\"source\":\"strata\",\"code\":\"{}\",\"message\":\"{}\"}}",
+        lint_range(src, hint.span.start, hint.span.end), hint.code, escape_json(hint.message)
+    )
+}
+
+fn publish(uri: &str, entries: &[String]) -> String {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{}]}}}}",
+        escape_json(uri),
+        entries.join(",")
+    )
 }
 
 /// The text of line `line`, counting from zero, without its line end.
@@ -428,52 +661,17 @@ fn lint_actions(uri: &str, src: &str, hints: &[crate::lint::Hint], request: &str
         Some((position(object_member(range, "start")?)?, position(object_member(range, "end")?)?))
     };
     let Some((start, end)) = selection() else { return Vec::new() };
-    hints.iter().filter(|hint| {
+    hints.iter().filter(|hint| !hint.edits.is_empty()).filter(|hint| {
         let a = lint_position(src, hint.span.start);
         let b = lint_position(src, hint.span.end);
         if start == end { a <= start && start <= b } else { start < b && a < end }
     }).map(|hint| {
-        let edits: Vec<_> = hint.deletions.iter().map(|edit| format!(
-            "{{\"range\":{},\"newText\":\"\"}}", lint_range(src, edit.start, edit.end)
+        let edits: Vec<_> = hint.edits.iter().map(|(range, text)| format!(
+            "{{\"range\":{},\"newText\":\"{}\"}}", lint_range(src, range.start, range.end), escape_json(text)
         )).collect();
-        format!("{{\"title\":\"Remove the snode wrapper\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{}]}}}}}}",
-            escape_json(uri), edits.join(","))
+        format!("{{\"title\":\"{}\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{}]}}}}}}",
+            escape_json(hint.fix), escape_json(uri), edits.join(","))
     }).collect()
-}
-
-fn build_diagnostics_notification(uri: &str, src: &str, hints: &[crate::lint::Hint]) -> String {
-    let diags_json = match Lexer::new(src, 0, uri)
-        .tokenize()
-        .and_then(|toks| Parser::new(toks, uri).parse_module())
-    {
-        Ok(_) => {
-            let entries: Vec<_> = hints.iter().map(|hint| format!(
-                "{{\"range\":{},\"severity\":4,\"source\":\"strata\",\"code\":\"{}\",\"message\":\"{}\"}}",
-                lint_range(src, hint.span.start, hint.span.end), crate::lint::CODE, crate::lint::MESSAGE
-            )).collect();
-            format!("[{}]", entries.join(","))
-        }
-        Err(diag) => {
-            let line0 = diag.span.line.saturating_sub(1);
-            let byte0 = diag.span.col.saturating_sub(1);
-            let byte_end = byte0 + (diag.span.end.saturating_sub(diag.span.start)).max(1);
-            let col0 = utf16_col(src, line0, byte0);
-            let end_col = utf16_col(src, line0, byte_end).max(col0 + 1);
-            format!(
-                "[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"source\":\"strata\",\"message\":\"{}\"}}]",
-                line0,
-                col0,
-                line0,
-                end_col,
-                escape_json(&diag.message)
-            )
-        }
-    };
-    format!(
-        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":{}}}}}",
-        escape_json(uri),
-        diags_json
-    )
 }
 
 fn build_document_symbols(uri: &str, src: &str) -> String {

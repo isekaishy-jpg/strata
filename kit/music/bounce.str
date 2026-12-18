@@ -8,16 +8,20 @@ use std.time
 use std.fmt
 use std.str as s
 use kit.synth.catalog
-use kit.synth.instrument
 use kit.synth.archive
 use kit.synth.assets
 use kit.synth.values as v
 use kit.dsp.recording as rec
 use project
+use score
 use performance
 use transport
 
-up fn bundle(doc: *project.Document, lib: *catalog.Library, dir: str, issue: *v.Problem) -> bool {
+fn bind_alias(piece: *score.Score, track: i64, id: str) {
+    piece.tracks.ptr[track].instrument = piece.intern(id)
+}
+
+up fn bundle_bank(doc: *project.Document, bank: performance.Bank, dir: str, issue: *v.Problem) -> bool {
     var temp = mem.Arena.new(doc.alloc)
     defer temp.destroy()
     let root = fmt.format(&temp, "{}/instruments", dir)
@@ -27,32 +31,54 @@ up fn bundle(doc: *project.Document, lib: *catalog.Library, dir: str, issue: *v.
     fs.mkdir_all(root) catch {
         return issue.fail(0, "Cannot create bundle")
     }
+    let print = project.decode(&temp, doc.snapshot(&temp), issue)
+    if print == null { return false }
+    defer { if print != null { print.free() } }
+    print.locate(doc.root)
     loop i in 0..doc.piece.tracks.len {
         let id = doc.piece.tracks.ptr[i].instrument
         if id.len == 0 {
             continue
         }
+        var edit = archive.Variation { bundle: dir }
+        if bank.program != null && i == bank.override_track {
+            // Give only this binding a private ID. The original instrument
+            // may also be in use on a different track.
+            var suffix = 0
+            loop {
+                edit.id = fmt.format(&temp, "studio.draft-{}-{}", i, suffix)
+                var clash = false
+                loop j in 0..doc.piece.tracks.len {
+                    if s.eq(doc.piece.tracks.ptr[j].instrument, edit.id) { clash = true }
+                }
+                if !clash { break }
+                suffix += 1
+            }
+            bind_alias(&print.piece, i, edit.id)
+        }
+        let name = print.piece.tracks.ptr[i].instrument
         var seen = false
         loop j in 0..i {
-            if s.eq(doc.piece.tracks.ptr[j].instrument, id) {
-                seen = true
-            }
+            if s.eq(print.piece.tracks.ptr[j].instrument, name) { seen = true }
         }
-        if seen {
-            continue
-        }
-        let p = lib.find(id)
+        if seen { continue }
+        let p = bank.binding(i, id)
         if p == null {
             return issue.fail(i + 1, "Missing instrument")
         }
-        if !archive.copy(p, fmt.format(&temp, "{}/{}", root, id), archive.Variation { bundle: dir }, issue) {
+        if !archive.copy(p, fmt.format(&temp, "{}/{}", root, name), edit, issue) {
             return false
         }
     }
-    return doc.save(fmt.format(&temp, "{}/project.saudio", dir)) && assets.seal(doc.alloc, dir, issue) && assets.verify(doc.alloc, dir, issue)
+    return print.save(fmt.format(&temp, "{}/project.saudio", dir)) && assets.seal(doc.alloc, dir, issue) && assets.verify(doc.alloc, dir, issue)
+}
+
+up fn bundle(doc: *project.Document, lib: *catalog.Library, dir: str, issue: *v.Problem) -> bool {
+    return bundle_bank(doc, performance.Bank { library: lib }, dir, issue)
 }
 
 up type Progress = {
+    isolated: bool = false,
     frames: i64 = 0,
     total: i64 = 0,
     stop: i64 = 0,
@@ -85,37 +111,23 @@ up fn Progress.finished(self: *Progress) -> bool {
 up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i64, stems: bool, issue: *v.Problem, job: *Progress) -> ?rec.Stats {
     defer atom.store(&job.done, 1, atom.Order.Release)
     let a = doc.alloc
-    // An offline clock can run faster than disk prefetch. Keep live stream
-    // caches independent, including when exporting during playback.
-    var lookup = catalog.Library.init(a)
-    defer lookup.programs.free()
+    // Async jobs already own all bindings. A synchronous print only needs
+    // private readers if a live binding streams from disk.
     var owned = catalog.Library.init(a)
     defer owned.free()
     var resolved = bank
-    let lib = bank.library
-    if lib != null {
+    if !job.isolated {
         loop i in 0..doc.piece.tracks.len {
             let id = doc.piece.tracks.ptr[i].instrument
-            if id.len == 0 || lookup.find(id) != null {
-                continue
-            }
-            let src = lib.find(id)
-            if src == null {
-                let _ = issue.fail(i + 1, "Missing instrument")
-                return null
-            }
-            if src.streaming && !s.eq(src.file, "draft.sinst") {
-                let copy = instrument.load_mode(a, src.folder, src.file, issue, true)
-                if copy == null {
-                    return null
-                }
-                owned.programs.push(copy)
-                lookup.programs.push(copy)
-            } else {
-                lookup.programs.push(src)
+            if id.len == 0 { continue }
+            let src = bank.binding(i, id)
+            if src != null && src.streaming {
+                let copy = bank.snapshot(&doc.piece, &owned, issue)
+                if copy == null { return null }
+                resolved = copy
+                break
             }
         }
-        resolved.library = &lookup
     }
     let p = transport.prepare_mode(a, doc, resolved, 48000, issue, true)
     if p == null {
@@ -286,6 +298,7 @@ up fn render(doc: *project.Document, bank: performance.Bank, path: str, bits: i6
 up type Job = {
     doc: *project.Document,
     library: catalog.Library,
+    bank: performance.Bank = performance.Bank {},
     path: str,
     bits: i64,
     stems: bool,
@@ -315,11 +328,15 @@ up fn Job.free(self: *Job) {
 
 fn run(ptr: *u8) -> u32 {
     let job = ptr as *Job
-    job.stats = deliver(job.doc, performance.Bank { library: &job.library }, job.path, job.bits, job.stems, &job.issue, &job.progress)
+    job.stats = deliver(job.doc, job.bank, job.path, job.bits, job.stems, &job.issue, &job.progress)
     return 0
 }
 
-up fn start(doc: *project.Document, lib: *catalog.Library, path: str, bits: i64, stems: bool, target: rec.Target, issue: *v.Problem) -> ?*Job {
+up fn start_bank(doc: *project.Document, bank: performance.Bank, path: str, bits: i64, stems: bool, target: rec.Target, issue: *v.Problem) -> ?*Job {
+    if bank.samples != null || bank.slots != null {
+        let _ = issue.fail(0, "Background export requires portable instrument bindings")
+        return null
+    }
     let a = &mem.heap
     var temp = mem.Arena.new(a)
     defer temp.destroy()
@@ -330,27 +347,21 @@ up fn start(doc: *project.Document, lib: *catalog.Library, path: str, bits: i64,
     copy.locate(doc.root)
     let job = mem.alloc_array[Job](a, 1)
     job.* = Job { doc: copy, library: catalog.Library.init(a), path: fmt.format(a, "{}", path), bits: bits, stems: stems, progress: Progress { target: target, report: true } }
-    loop i in 0..doc.piece.tracks.len {
-        let id = doc.piece.tracks.ptr[i].instrument
-        if id.len == 0 || job.library.find(id) != null {
-            continue
-        }
-        let src = lib.find(id)
-        if src == null {
-            job.free()
-            return null
-        }
-        let p = instrument.load_mode(a, src.folder, src.file, issue, true)
-        if p == null {
-            job.free()
-            return null
-        }
-        job.library.programs.push(p)
+    let frozen = bank.snapshot(&copy.piece, &job.library, issue)
+    if frozen == null {
+        job.free()
+        return null
     }
+    job.bank = frozen
+    job.progress.isolated = true
     job.worker = sync.spawn(run, job as *u8)
     if job.worker.handle == null {
         job.free()
         return null
     }
     return job
+}
+
+up fn start(doc: *project.Document, lib: *catalog.Library, path: str, bits: i64, stems: bool, target: rec.Target, issue: *v.Problem) -> ?*Job {
+    return start_bank(doc, performance.Bank { library: lib }, path, bits, stems, target, issue)
 }

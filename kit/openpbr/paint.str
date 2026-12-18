@@ -1,0 +1,463 @@
+//! Reusable indexed-mesh 4-layer vertex paint layer for OpenPBR workflows (Section 06).
+//!
+//! Independent of any editor or GPU backend:
+//! - 4 normalized weights per vertex, per-layer lock, Replace/Add/Erase/Smooth/Flood
+//! - Brush picking with backface rejection and connected-surface BFS restriction
+//!   (prevents painting an arch roof from bleeding onto its underside!)
+//! - Welded-position UV-seam propagation so duplicated vertices at seams stay continuous
+//! - Exact-sum-255 UNORM8 quantization, undo/redo snapshots, mesh identity/revision checks,
+//!   explicit distance+normal reprojection for LOD transfer, and portable text persistence.
+
+use std.mem
+use std.math as m
+use std.vec
+use std.str as sstr
+use std.fmt
+use kit.math.linalg as la
+use color as col
+use texture as tex
+
+up type BrushMode = | Replace | Add | Erase | Smooth | Flood
+
+up type BrushParams = {
+    mode: BrushMode = BrushMode.Replace,
+    layer: i64 = 0,       // 0..3
+    radius: f64 = 0.25,
+    strength: f64 = 0.65,
+    falloff: f64 = 0.5,   // 0 = hard, 1 = smooth cubic
+    connected_only: bool = true,
+    reject_backface: bool = true,
+    weld_eps: f64 = 1.0e-4,
+}
+
+up type PaintSnapshot = {
+    weights: vec.Vec[[4]f64],
+}
+
+up type PaintLayer = {
+    mesh_id: u64 = 0,
+    mesh_rev: u64 = 0,
+    vertex_count: i64 = 0,
+    weights: vec.Vec[[4]f64],
+    locked: [4]bool = [false; 4],
+    undo_stack: vec.Vec[PaintSnapshot],
+    redo_stack: vec.Vec[PaintSnapshot],
+    alloc: mem.Allocator,
+}
+
+up fn PaintLayer.init(alloc: mem.Allocator, mesh_id: u64, mesh_rev: u64, vcount: i64) -> PaintLayer {
+    var w = vec.Vec.new[[4]f64](alloc)
+    loop i in 0..vcount {
+        w.push([1.0, 0.0, 0.0, 0.0])
+    }
+    return PaintLayer {
+        mesh_id: mesh_id,
+        mesh_rev: mesh_rev,
+        vertex_count: vcount,
+        weights: w,
+        undo_stack: vec.Vec.new[PaintSnapshot](alloc),
+        redo_stack: vec.Vec.new[PaintSnapshot](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn PaintLayer.free(p: *PaintLayer) {
+    p.weights.free()
+    loop i in 0..p.undo_stack.len { p.undo_stack.ptr[i].weights.free() }
+    p.undo_stack.free()
+    loop i in 0..p.redo_stack.len { p.redo_stack.ptr[i].weights.free() }
+    p.redo_stack.free()
+    p.vertex_count = 0
+}
+
+fn clone_weights(alloc: mem.Allocator, src: *vec.Vec[[4]f64]) -> PaintSnapshot {
+    var out = vec.Vec.new[[4]f64](alloc)
+    loop i in 0..src.len { out.push(src.ptr[i]) }
+    return PaintSnapshot { weights: out }
+}
+
+up fn PaintLayer.push_undo(p: *PaintLayer) {
+    // Clear redo history on new edit
+    loop i in 0..p.redo_stack.len { p.redo_stack.ptr[i].weights.free() }
+    p.redo_stack.len = 0
+    // Bound undo history to 32 snapshots
+    if p.undo_stack.len >= 32 {
+        p.undo_stack.ptr[0].weights.free()
+        loop i in 1..p.undo_stack.len { p.undo_stack.ptr[i - 1] = p.undo_stack.ptr[i] }
+        p.undo_stack.len -= 1
+    }
+    p.undo_stack.push(clone_weights(p.alloc, &p.weights))
+}
+
+up fn PaintLayer.undo(p: *PaintLayer) -> bool {
+    if p.undo_stack.len == 0 { return false }
+    p.redo_stack.push(clone_weights(p.alloc, &p.weights))
+    let last = p.undo_stack.len - 1
+    p.weights.free()
+    p.weights = p.undo_stack.ptr[last].weights
+    p.undo_stack.len = last
+    return true
+}
+
+up fn PaintLayer.redo(p: *PaintLayer) -> bool {
+    if p.redo_stack.len == 0 { return false }
+    p.undo_stack.push(clone_weights(p.alloc, &p.weights))
+    let last = p.redo_stack.len - 1
+    p.weights.free()
+    p.weights = p.redo_stack.ptr[last].weights
+    p.redo_stack.len = last
+    return true
+}
+
+/// Renormalize vertex weights while strictly preserving all locked channels!
+fn normalize_respecting_locks(w_in: [4]f64, locked: [4]bool) -> [4]f64 {
+    var w = w_in
+    var locked_sum: f64 = 0.0
+    var free_sum: f64 = 0.0
+    var free_cnt: i64 = 0
+    loop k in 0..4 {
+        if w[k] < 0.0 { w[k] = 0.0 }
+        if locked[k] {
+            locked_sum += w[k]
+        } else {
+            free_sum += w[k]
+            free_cnt += 1
+        }
+    }
+    if locked_sum >= 1.0 - 1.0e-9 || free_cnt == 0 {
+        return tex.normalize_weights4(w)
+    }
+    let avail = 1.0 - locked_sum
+    if free_sum > 1.0e-12 {
+        let sc = avail / free_sum
+        loop k in 0..4 {
+            if !locked[k] { w[k] *= sc }
+        }
+    } else {
+        let eq = avail / (free_cnt as f64)
+        loop k in 0..4 {
+            if !locked[k] { w[k] = eq }
+        }
+    }
+    return w
+}
+
+up fn PaintLayer.flood(p: *PaintLayer, layer: i64) {
+    if layer < 0 || layer >= 4 || p.locked[layer] { return }
+    p.push_undo()
+    loop i in 0..p.vertex_count {
+        var w = p.weights.ptr[i]
+        loop k in 0..4 {
+            if !p.locked[k] { w[k] = if k == layer { 1.0 } else { 0.0 } }
+        }
+        p.weights.ptr[i] = normalize_respecting_locks(w, p.locked)
+    }
+}
+
+/// Apply a brush stroke on an indexed mesh (`positions`, `normals`, `indices`).
+/// Supports backface rejection, connected-surface BFS restriction from `hit_vertex`,
+/// UV-seam welded-position propagation, and per-layer locks. Returns count of affected vertices.
+fn weld_bucket(x: i64,y: i64,z: i64,n: i64) -> i64 {
+    let h = (x as u64 *% 73856093) ^ (y as u64 *% 19349663) ^ (z as u64 *% 83492791)
+    return (h % n as u64) as i64
+}
+
+up fn PaintLayer.apply_stroke(
+    p: *PaintLayer,
+    positions: *la.Vec3,
+    normals: *la.Vec3,
+    vcount: i64,
+    indices: *u32,
+    icount: i64,
+    hit_pos: la.Vec3,
+    hit_normal: la.Vec3,
+    hit_vertex: i64,
+    brush: BrushParams,
+) -> i64 {
+    if vcount != p.vertex_count || vcount <= 0 { return 0 }
+    if brush.layer < 0 || brush.layer >= 4 || p.locked[brush.layer] { return 0 }
+    if brush.mode == BrushMode.Flood {
+        p.flood(brush.layer)
+        return vcount
+    }
+    if brush.connected_only && (hit_vertex < 0 || hit_vertex >= vcount || icount < 3 || icount % 3 != 0) { return 0 }
+    if brush.connected_only && brush.reject_backface && normals[hit_vertex].dot(hit_normal) <= 0.05 { return 0 }
+    if brush.radius <= 1.0e-9 || brush.strength <= 1.0e-9 { return 0 }
+
+    p.push_undo()
+
+    // Determine eligible vertices via connected-surface BFS + seam-weld propagation
+    let visited = mem.alloc_array[u8](p.alloc, vcount)
+    defer mem.free_array[u8](p.alloc, visited, vcount)
+    loop i in 0..vcount { visited[i] = 0 }
+
+    let r2 = brush.radius * brush.radius
+    let weld2 = brush.weld_eps * brush.weld_eps
+
+    if brush.connected_only && hit_vertex >= 0 && hit_vertex < vcount && icount >= 3 {
+        let queue = mem.alloc_array[i64](p.alloc, vcount)
+        defer mem.free_array[i64](p.alloc, queue, vcount)
+        var qh: i64 = 0
+        var qt: i64 = 0
+        visited[hit_vertex] = 1
+        queue[qt] = hit_vertex; qt += 1
+        // Build vertex-to-corner lists and a spatial hash once per stroke.
+        // Probe neighbouring cells too, including across negative coordinates.
+        let count = 3*vcount + icount
+        let work = mem.alloc_array[i64](p.alloc,count)
+        defer mem.free_array[i64](p.alloc,work,count)
+        let cell = m.max_f64(m.abs_f64(brush.weld_eps),1.0e-8)
+        loop i in 0..(2*vcount) { work[i] = -1 }
+        loop i in 0..vcount {
+            let d = positions[i]
+            let slot = vcount + weld_bucket(m.floor(d.x/cell) as i64,m.floor(d.y/cell) as i64,m.floor(d.z/cell) as i64,vcount)
+            work[2*vcount+i] = work[slot]
+            work[slot] = i
+        }
+        loop k in 0..icount {
+            let v = indices[k] as i64
+            if v >= vcount { continue }
+            work[3*vcount+k] = work[v]
+            work[v] = k
+        }
+        loop qh < qt {
+            let cur = queue[qh]; qh += 1
+            var edge = work[cur]
+            loop edge >= 0 {
+                let start = edge - edge%3
+                edge = work[3*vcount+edge]
+                if indices[start] as i64 >= vcount || indices[start+1] as i64 >= vcount || indices[start+2] as i64 >= vcount { continue }
+                loop k in 0..3 {
+                    let j = indices[start+k] as i64
+                    if visited[j] != 0 { continue }
+                    let d = positions[j].sub(hit_pos)
+                    if d.dot(d) > r2*1.25 || (brush.reject_backface && normals[j].dot(hit_normal) <= 0.05) { continue }
+                    visited[j] = 1
+                    queue[qt] = j; qt += 1
+                }
+            }
+            let src = positions[cur]
+            let x = m.floor(src.x/cell) as i64
+            let y = m.floor(src.y/cell) as i64
+            let z = m.floor(src.z/cell) as i64
+            loop k in 0..27 {
+                var next = work[vcount+weld_bucket(x+k%3-1,y+(k/3)%3-1,z+k/9-1,vcount)]
+                loop next >= 0 {
+                    let j = next
+                    next = work[2*vcount+j]
+                    if visited[j] != 0 || (brush.reject_backface && normals[j].dot(hit_normal) <= 0.05) { continue }
+                    let delta = positions[j].sub(src)
+                    let d = positions[j].sub(hit_pos)
+                    if delta.dot(delta) > weld2 || d.dot(d) > r2*1.25 { continue }
+                    visited[j] = 1
+                    queue[qt] = j; qt += 1
+                }
+            }
+        }
+    } else {
+        loop i in 0..vcount {
+            let d = positions[i].sub(hit_pos)
+            if d.dot(d) <= r2 {
+                if !brush.reject_backface || normals[i].dot(hit_normal) > 0.05 {
+                    visited[i] = 1
+                }
+            }
+        }
+    }
+
+    // For Smooth mode, compute neighborhood average first
+    var avg_w: [4]f64 = [0.0; 4]
+    var avg_cnt: f64 = 0.0
+    if brush.mode == BrushMode.Smooth {
+        loop i in 0..vcount {
+            if visited[i] == 1 {
+                let wi = p.weights.ptr[i]
+                loop k in 0..4 { avg_w[k] += wi[k] }
+                avg_cnt += 1.0
+            }
+        }
+        if avg_cnt > 0.0 {
+            loop k in 0..4 { avg_w[k] /= avg_cnt }
+        }
+    }
+
+    var affected: i64 = 0
+    loop i in 0..vcount {
+        if visited[i] == 0 { continue }
+        let dist = m.sqrt(positions[i].sub(hit_pos).dot(positions[i].sub(hit_pos)))
+        if dist > brush.radius { continue }
+        let u = 1.0 - dist / brush.radius
+        let fall = if brush.falloff > 0.01 { u * u * (3.0 - 2.0 * u) } else { 1.0 }
+        let amt = col.clamp_f64(brush.strength * fall, 0.0, 1.0)
+        var w = p.weights.ptr[i]
+        let ch = brush.layer
+        if brush.mode == BrushMode.Replace {
+            w[ch] = w[ch] + (1.0 - w[ch]) * amt
+            loop k in 0..4 {
+                if k != ch && !p.locked[k] { w[k] *= (1.0 - amt) }
+            }
+        } else if brush.mode == BrushMode.Add {
+            w[ch] = col.clamp_f64(w[ch] + amt, 0.0, 1.0)
+        } else if brush.mode == BrushMode.Erase {
+            let old_v = w[ch]
+            let new_v = m.max_f64(0.0, old_v - amt)
+            let freed = old_v - new_v
+            w[ch] = new_v
+            if freed > 1.0e-12 {
+                var other_sum: f64 = 0.0
+                var fallback_k: i64 = -1
+                loop k in 0..4 {
+                    if k != ch && !p.locked[k] {
+                        other_sum += w[k]
+                        if fallback_k < 0 { fallback_k = k }
+                    }
+                }
+                if other_sum > 1.0e-12 {
+                    loop k in 0..4 {
+                        if k != ch && !p.locked[k] { w[k] += freed * (w[k] / other_sum) }
+                    }
+                } else if fallback_k >= 0 {
+                    w[fallback_k] += freed
+                }
+            }
+        } else if brush.mode == BrushMode.Smooth && avg_cnt > 0.0 {
+            loop k in 0..4 {
+                if !p.locked[k] { w[k] = w[k] + (avg_w[k] - w[k]) * amt }
+            }
+        }
+        p.weights.ptr[i] = normalize_respecting_locks(w, p.locked)
+        affected += 1
+    }
+    return affected
+}
+
+/// Export all vertex weights as exact-sum-255 UNORM8 quads.
+up fn PaintLayer.quantize_unorm8(p: *PaintLayer, out: *[4]u8) {
+    loop i in 0..p.vertex_count {
+        out[i] = tex.quantize_weights_unorm8(p.weights.ptr[i])
+    }
+}
+
+/// Check mesh identity and revision compatibility (rejects stale paint data!).
+up fn PaintLayer.matches_mesh(p: *PaintLayer, mesh_id: u64, mesh_rev: u64, vcount: i64) -> bool {
+    return p.mesh_id == mesh_id && p.mesh_rev == mesh_rev && p.vertex_count == vcount
+}
+
+/// Explicit reprojection onto a target mesh (e.g. LOD transfer or revised topology)
+/// with max distance and normal alignment checks. Returns count of matched vertices.
+up fn PaintLayer.reproject(
+    src: *PaintLayer,
+    src_pos: *la.Vec3,
+    src_nrm: *la.Vec3,
+    dst_mesh_id: u64,
+    dst_mesh_rev: u64,
+    dst_pos: *la.Vec3,
+    dst_nrm: *la.Vec3,
+    dst_vcount: i64,
+    max_dist: f64,
+    min_normal_dot: f64,
+    matched_out: *i64,
+) -> PaintLayer {
+    var dst = PaintLayer.init(src.alloc, dst_mesh_id, dst_mesh_rev, dst_vcount)
+    let md2 = max_dist * max_dist
+    var matched: i64 = 0
+    loop di in 0..dst_vcount {
+        let dp = dst_pos[di]
+        let dn = dst_nrm[di]
+        var best: i64 = -1
+        var best_d2 = md2
+        loop si in 0..src.vertex_count {
+            if src_nrm[si].dot(dn) < min_normal_dot { continue }
+            let d = src_pos[si].sub(dp)
+            let d2 = d.dot(d)
+            if d2 <= best_d2 {
+                best_d2 = d2
+                best = si
+            }
+        }
+        if best >= 0 {
+            dst.weights.ptr[di] = src.weights.ptr[best]
+            matched += 1
+        }
+    }
+    matched_out.* = matched
+    return dst
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic Text Persistence (versioned, validates counts & bounds before allocation)
+
+fn append_str(buf: *vec.Vec[u8], s: str) {
+    loop i in 0..s.len { buf.push(s.ptr[i]) }
+}
+
+up fn PaintLayer.to_text(p: *PaintLayer, alloc: mem.Allocator) -> str {
+    var buf = vec.Vec.new[u8](alloc)
+    let hdr = fmt.format(alloc, "OPBR_PAINT 1 {} {} {}\n", p.mesh_id, p.mesh_rev, p.vertex_count)
+    append_str(&buf, hdr)
+    alloc.free(hdr.ptr, hdr.len as u64, 1)
+    loop i in 0..p.vertex_count {
+        let q = tex.quantize_weights_unorm8(p.weights.ptr[i])
+        let ln = fmt.format(alloc, "{} {} {} {}\n", q[0] as i64, q[1] as i64, q[2] as i64, q[3] as i64)
+        append_str(&buf, ln)
+        alloc.free(ln.ptr, ln.len as u64, 1)
+    }
+    let out = mem.alloc_array[u8](alloc, buf.len)
+    loop i in 0..buf.len { out[i] = buf.ptr[i] }
+    let len = buf.len
+    buf.free()
+    return out[0..len]
+}
+
+fn parse_u64_token(s: str, pos: *i64) -> ?u64 {
+    let n = s.len
+    var i = pos.*
+    loop i < n && (s.ptr[i] == 32 || s.ptr[i] == 10 || s.ptr[i] == 13 || s.ptr[i] == 9) { i += 1 }
+    if i >= n { return null }
+    if i >= n || s.ptr[i] < 48 || s.ptr[i] > 57 { return null }
+    var val: u64 = 0
+    loop i < n && s.ptr[i] >= 48 && s.ptr[i] <= 57 {
+        let digit = (s.ptr[i]-48) as u64
+        if val > 1844674407370955161 || (val == 1844674407370955161 && digit > 5) { return null }
+        val = val*10 + digit
+        i += 1
+    }
+    pos.* = i
+    return val
+}
+
+up fn PaintLayer.from_text(alloc: mem.Allocator, data: str) -> ?PaintLayer {
+    if !sstr.starts_with(data, "OPBR_PAINT ") { return null }
+    var pos: i64 = 11
+    let ver = parse_u64_token(data, &pos)
+    if ver == null || ver != 1 { return null }
+    let mid = parse_u64_token(data, &pos)
+    let mrev = parse_u64_token(data, &pos)
+    let vc = parse_u64_token(data, &pos)
+    if mid == null || mrev == null || vc == null { return null }
+    let vcount = vc as i64
+    if vcount <= 0 || vcount > 2000000 || vcount*8 > data.len-pos { return null }
+    var pl = PaintLayer.init(alloc, mid as u64, mrev as u64, vcount)
+    loop i in 0..vcount {
+        let a = parse_u64_token(data, &pos)
+        let b = parse_u64_token(data, &pos)
+        let c = parse_u64_token(data, &pos)
+        let d = parse_u64_token(data, &pos)
+        if a == null || b == null || c == null || d == null {
+            pl.free()
+            return null
+        }
+        let sa = a; let sb = b; let sc = c; let sd = d
+        if sa > 255 || sb > 255 || sc > 255 || sd > 255 || (sa + sb + sc + sd) != 255 {
+            pl.free()
+            return null
+        }
+        pl.weights.ptr[i] = [(sa as f64) / 255.0, (sb as f64) / 255.0, (sc as f64) / 255.0, (sd as f64) / 255.0]
+    }
+    loop pos < data.len {
+        let ch = data.ptr[pos]
+        if ch != 32 && ch != 10 && ch != 13 && ch != 9 { pl.free(); return null }
+        pos += 1
+    }
+    return pl
+}

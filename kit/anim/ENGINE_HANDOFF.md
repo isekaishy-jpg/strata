@@ -26,3 +26,17 @@ This document defines the exact integration boundary between `kit.anim` (pure St
 - Decode glTF JSON/GLB buffers in `Strata3D/src/engine/gltf.str` and pass flat slices into `interchange.import_gltf_rig` and `interchange.import_gltf_clip`.
 - Offline-bake clips with `bake.reduce_clip` + `bake.bake_clip` (or `anim_tool.exe bake <out.sanim> --reduce`).
 - Load at runtime with `bake.load_clip(alloc, bytes)` — validates magic `"SANM"`, version `1`, hard counts, exact byte length, and FNV-1a checksum before allocating.
+
+## Checked ingestion
+
+Decode all glTF joint and weight sets together. Pass one vertex at a time
+to `skin.influences`. Use `InfluencePolicy.Strict` unless explicitly
+accepting top-four reduction. The returned number is discarded weight,
+and null means the source was rejected. Supply the number of morph
+targets for every source node to `interchange.import_scene_clip`.
+For `deform_mesh` use one weight per complete target-major delta span
+and one matrix per skin joint. A morph-only mesh can use a one-entry
+identity palette. A failed preflight leaves output unchanged and the
+returned bounds invalid. A negative blended determinant flips tangent
+handedness once in mesh space.
+

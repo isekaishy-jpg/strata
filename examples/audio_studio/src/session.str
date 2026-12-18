@@ -355,6 +355,13 @@ up fn Studio.bank(self: *Studio) -> perf.Bank {
     return perf.Bank { library: self.lib }
 }
 
+/// Print edited sound definitions. A/B, solo, dry and level-match are
+/// temporary monitoring choices and stay on the preview renderer.
+up fn Studio.production_bank(self: *Studio) -> perf.Bank {
+    let b = self.bank()
+    return perf.Bank { library: self.lib, override_track: b.override_track, program: if b.override_track >= 0 { self.draft } else { null } }
+}
+
 up fn Studio.mode_to(self: *Studio, k: i64) {
     if self.mode != k {
         self.mode = k
@@ -534,7 +541,7 @@ up fn Studio.freeze_track(self: *Studio) {
     self.status = "Track frozen before inserts. Rebuilding the song restores synthesis."
 }
 
-fn measure(p: *ins.Program, key: i64, mask: i64, dry: bool) -> f64 {
+fn measure(p: *ins.Program, key: i64, mask: i64, dry: bool, phrase: bool, other: i64) -> f64 {
     let a = &mem.heap
     var lib = catalog.Library.init(a)
     defer lib.programs.free()
@@ -548,6 +555,23 @@ fn measure(p: *ins.Program, key: i64, mask: i64, dry: bool) -> f64 {
     }
     defer plan.free()
     var sum = 0.0
+    if phrase {
+        // Short, repeated, overlapped and released, using the actual program
+        // and layer mask. Retain the same pitch on single-key regions.
+        loop i in 0..52800 {
+            if i == 0 { plan.key(b, 0, 1, key, 0.53, true) }
+            if i == 5400 { plan.key(b, 0, 1, key, 0.0, false) }
+            if i == 9000 { plan.key(b, 0, 2, key, 0.93, true) }
+            if i == 19680 { plan.key(b, 0, 3, other, 0.76, true) }
+            if i == 21120 { plan.key(b, 0, 2, key, 0.0, false) }
+            if i == 28080 { plan.key(b, 0, 4, key, 0.82, true) }
+            if i == 29800 { plan.key(b, 0, 3, other, 0.0, false) }
+            if i == 37200 { plan.key(b, 0, 4, key, 0.0, false) }
+            let x = plan.tick(b, null, true)
+            sum += x.l * x.l + x.r * x.r
+        }
+        return sum
+    }
     loop j in 0..2 {
         plan.key(b, 0, j + 1, key, if j == 0 { 0.47 } else { 0.91 }, true)
         loop i in 0..18000 {
@@ -562,7 +586,7 @@ fn measure(p: *ins.Program, key: i64, mask: i64, dry: bool) -> f64 {
 }
 
 /// Constant trim only. No compressor, project automation or gain changes.
-up fn Studio.match_level(self: *Studio) {
+up fn Studio.match_level(self: *Studio, phrase: bool) {
     let q = self.draft
     if q == null || self.editing != self.track {
         self.status = "Edit the sound first"
@@ -574,8 +598,9 @@ up fn Studio.match_level(self: *Studio) {
     }
     let l = q.layers[self.layer]
     let key = d.clamp((self.base + 12) as f64, l.key_lo as f64, l.key_hi as f64) as i64
-    let left = measure(p, key, self.mask, self.dry)
-    let right = measure(q, key, self.mask, self.dry)
+    let other = if key+7 <= l.key_hi { key+7 } else if key-7 >= l.key_lo { key-7 } else { key }
+    let left = measure(p, key, self.mask, self.dry, phrase, other)
+    let right = measure(q, key, self.mask, self.dry, phrase, other)
     if left < 0.00001 || right < 0.00001 {
         self.status = "No common signal. Check the solo and key range."
         return
@@ -583,7 +608,7 @@ up fn Studio.match_level(self: *Studio) {
     self.trim = d.clamp(10.0 * m.ln(left / right) / m.ln(10.0), -24.0, 12.0)
     self.compare = false
     if self.listen_program() {
-        self.status = "Draft matched by energy over two velocities"
+        self.status = if phrase { "Draft matched over attacks, overlap and release" } else { "Draft matched by energy over two velocities" }
     }
 }
 
@@ -1286,6 +1311,8 @@ up fn Studio.apply_chain(self: *Studio) -> bool {
         self.slot = slot
         return ok_load
     }
+    // Rebuild the event's send and compensation lines together.
+    if self.mode == 1 { return self.update_event() }
     let chain = self.chain()
     let next = fx.prepare(&mem.heap, chain.*, 48000)
     if next == null && chain.n != 0 {
@@ -1294,12 +1321,8 @@ up fn Studio.apply_chain(self: *Studio) -> bool {
     let e = self.engine
     e.suspend()
     e.listening = false
-    let old = if self.mode == 1 { e.event.effect } else { e.insert }
-    if self.mode == 1 {
-        e.event.effect = next
-    } else {
-        e.insert = next
-    }
+    let old = e.insert
+    e.insert = next
     e.resume()
     if old != null {
         old.free()
@@ -1436,7 +1459,7 @@ up fn Studio.export(self: *Studio, path: str) -> bool {
         self.stats = rec.analyze48(&mem.heap, buf, n, true)
         return rec.write(&mem.heap, path, buf, n, 48000, self.bits)
     }
-    let stats = bounce.render(self.doc, self.bank(), path, self.bits, self.stem, &self.notice)
+    let stats = bounce.render(self.doc, self.production_bank(), path, self.bits, self.stem, &self.notice)
     if stats == null {
         return false
     }
@@ -1573,9 +1596,6 @@ up fn Studio.step(self: *Studio, col: i64, key: i64, vel: f64, length: i64) {
         }
     }
     song.add_note(score.NoteEvent { track: self.track, start_tick: tick, dur_tick: end - tick, pitch: key, velocity: vel })
-    if self.doc.end_tick < end {
-        self.doc.end_tick = song.loop_ticks()
-    }
     let _ = self.replace(self.doc)
 }
 

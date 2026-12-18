@@ -13,3 +13,16 @@ Pure-Strata deterministic procedural generation kit (zero OS dependencies, expli
 ```powershell
 .\target\release\strata.exe test tests\procgen.str --both --no-cache
 ```
+
+### Independent sampling cells
+
+`sample.Cells.query` writes a caller-owned slice in row-major cell order.
+Reserve width × height entries. A null result leaves the output untouched.
+One candidate per signed cell competes with every lower-priority-number
+candidate within the separation radius, including neighbours beyond the
+requested region. `halo()` reports that support in cells. Density thins
+the surviving set without moving existing points. Keep seed and spacing
+fixed across neighbouring queries. Radius is bounded to four cells.
+`poisson_disk_2d` retains its sequential generator and output order.
+See `tests/procgen_cells.str` for parallel replay and border tests.
+

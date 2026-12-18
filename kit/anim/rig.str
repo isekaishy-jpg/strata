@@ -7,6 +7,7 @@ use kit.anim.clip as ac
 use kit.math.linalg as la
 use std.mem
 use std.vec
+use std.map
 
 up type RigError: u8 =
     | EmptyRig = 0
@@ -208,6 +209,7 @@ up fn RigBuilder.build(self: *RigBuilder, out_alloc: mem.Allocator) -> Rig ! Rig
     let n = self.joints.len
     if n == 0 { return err(RigError.EmptyRig) }
 
+    var names=map.HashMap.new[str,bool](self.alloc,16); defer names.free()
     // 1. Validate transforms, parents, and duplicate non-empty names.
     loop i in 0..n {
         let j = self.joints.ptr[i]
@@ -219,17 +221,11 @@ up fn RigBuilder.build(self: *RigBuilder, out_alloc: mem.Allocator) -> Rig ! Rig
         if j.parent_authored as i64 == i { return err(RigError.CycleDetected) }
         if j.name_len > 0 {
             let ni = self.names.ptr[j.name_off..(j.name_off + j.name_len)] as str
-            loop k in 0..i {
-                let jk = self.joints.ptr[k]
-                if jk.name_len == j.name_len {
-                    let nk = self.names.ptr[jk.name_off..(jk.name_off + jk.name_len)] as str
-                    if str_eq(ni, nk) { return err(RigError.DuplicateJointName) }
-                }
-            }
+            if names.insert(ni,true)!=null {return err(RigError.DuplicateJointName)}
         }
     }
 
-    // 2. Topological sort (Kahn-style iterative passes — no recursion, handles arbitrary depth).
+    // 2. Topological sort (iterative parent walks followed by stable counting sort).
     var placed = vec.Vec.new[i32](self.alloc)
     defer placed.free()
     loop _ in 0..n { placed.push(-1) }
@@ -245,24 +241,37 @@ up fn RigBuilder.build(self: *RigBuilder, out_alloc: mem.Allocator) -> Rig ! Rig
         }
     }
 
-    // Repeatedly place children whose parent is already placed.
-    var progress = true
-    loop progress && eval_to_authored.len < n {
-        progress = false
-        loop i in 0..n {
-            if placed.ptr[i] < 0 {
-                let p = self.joints.ptr[i].parent_authored
-                if placed.ptr[p as i64] >= 0 {
-                    placed.ptr[i] = eval_to_authored.len as i32
-                    eval_to_authored.push(i as i32)
-                    progress = true
-                }
-            }
+    // Compute the pass in which each node would be placed by the original
+    // ascending scan, then counting-sort by pass to preserve evaluation IDs.
+    var work=mem.Arena.new(self.alloc);defer work.destroy()
+    let rounds=mem.alloc_array[i64](&work,n)
+    let offsets=mem.alloc_array[i64](&work,n+1)
+    let path=mem.alloc_array[i64](&work,n)
+    loop i in 0..n {rounds[i]=if placed.ptr[i]>=0 {0} else {-1};offsets[i]=0}
+    offsets[n]=0
+    loop i in 0..n {
+        if rounds[i]>=0 {continue}
+        var at=i;var depth=0
+        loop rounds[at]== -1 {
+            rounds[at]= -2; path[depth]=at;depth+=1
+            at=self.joints.ptr[at].parent_authored as i64
+        }
+        if rounds[at]== -2 {return err(RigError.CycleDetected)}
+        loop depth>0 {
+            depth-=1
+            let child=path[depth]
+            let pass=rounds[at]+(if rounds[at]==0 || child<at {1} else {0})
+            rounds[child]=pass;offsets[pass]+=1;at=child
         }
     }
-
-    if eval_to_authored.len < n {
-        return err(RigError.CycleDetected)
+    var cursor=eval_to_authored.len
+    loop i in 1..n {let count=offsets[i];offsets[i]=cursor;cursor+=count}
+    eval_to_authored.reserve(n-eval_to_authored.len);eval_to_authored.len=n
+    loop i in 0..n {
+        let pass=rounds[i]
+        if pass==0 {continue}
+        let pos=offsets[pass];offsets[pass]+=1
+        eval_to_authored.ptr[pos]=i as i32;placed.ptr[i]=pos as i32
     }
 
     // 3. Validate sockets and skin joint indices before allocating final Rig.

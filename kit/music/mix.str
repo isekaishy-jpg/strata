@@ -162,6 +162,8 @@ type StripRuntime = {
     comp: sfx.Compressor = sfx.Compressor {},
     fader_lin: f64 = 1.0,
     meter: StripMeter = StripMeter {},
+    key_input: dsp.Alignment = dsp.Alignment {},
+    insert_key: f64 = 0.0,
     det_level: f64 = 0.0, // instantaneous post-trim / pre-fader detector amplitude
 }
 
@@ -276,6 +278,7 @@ up fn Mixer.init(alloc: mem.Allocator, sr: i64) -> Mixer {
 }
 
 up fn Mixer.free(self: *Mixer) {
+    loop i in 0..MAX_STRIPS { self.rt[i].key_input.resize(self.alloc, 0) }
     loop i in 0..24 {self.tap_delay[i].resize(self.alloc,0)}
     loop i in 0..36 {self.compensation[i].resize(self.alloc,0)}
     self.ret_room.free()
@@ -312,6 +315,8 @@ up fn Mixer.clear_state(self: *Mixer) {
         self.rt[i].lpf_r.reset()
         self.rt[i].crusher.reset()
         self.rt[i].comp.env = 0.0
+        self.rt[i].key_input.clear()
+        self.rt[i].insert_key = 0.0
         self.rt[i].det_level = 0.0
         self.rt[i].meter = StripMeter {}
     }
@@ -374,8 +379,13 @@ up fn Mixer.compile_routing(self: *Mixer) -> void ! MixErr {
     }
     if s_out != MAX_STRIPS { return err(MixErr.CycleDetected) }
 
-    self.latency_frames=0
-    loop i in 0..MAX_STRIPS {
+    self.latency_frames = 0
+    // Key strips precede their consumers. Align the insert input to the
+    // key's actual output time, then align all strip outputs for sends.
+    var arrival = [0; 16]
+    var wait = [0; 16]
+    loop order in 0..MAX_STRIPS {
+        let i = self.strip_order[order]
         let insert=self.strips[i].insert
         if insert!=null && self.strips[i].active {
             if insert.factor!=1 && insert.factor!=2 && insert.factor!=4 {return err(MixErr.InvalidRoute)}
@@ -385,18 +395,24 @@ up fn Mixer.compile_routing(self: *Mixer) -> void ! MixErr {
         }
         let chain=self.strips[i].effects
         let lag=(if insert!=null {studio.latency(insert.factor)}else{0})+(if chain!=null {chain.latency}else{0})
-        if self.strips[i].active && lag>self.latency_frames {self.latency_frames=lag}
+        if self.strips[i].active {
+            let source = self.strips[i].sidechain_strip
+            if source >= 0 && chain != null && chain.uses_key() {
+                wait[i] = arrival[source]
+            }
+            arrival[i] = wait[i] + lag
+            if arrival[i] > self.latency_frames { self.latency_frames = arrival[i] }
+        }
     }
 
     // 3. Configure per-strip EQ, compressor, and smooth fader initial gain
     let sr_f = self.sr as f64
     loop s in 0..MAX_STRIPS {
         let cfg = &self.strips[s]
-        let insert=cfg.insert
-        self.rt[s].delay=self.latency_frames
-        if insert!=null {self.rt[s].delay-=studio.latency(insert.factor)}
-        let chain=cfg.effects
-        if chain!=null {self.rt[s].delay-=chain.latency}
+        self.rt[s].key_input.resize(self.alloc, wait[s])
+        self.rt[s].insert_key = 0.0
+        self.rt[s].det_level = 0.0
+        self.rt[s].delay = self.latency_frames - arrival[s]
         self.compensation[s].resize(self.alloc,if cfg.active {self.rt[s].delay}else{0})
         self.rt[s].eq.configure(sr_f, 110.0, cfg.eq_low_db, cfg.eq_mid_hz, 1.1, cfg.eq_mid_db, 6500.0, cfg.eq_hi_db)
         self.rt[s].comp.enabled = cfg.comp_enabled
@@ -514,9 +530,14 @@ up fn Mixer.process_sample(self: *Mixer, inputs: *sc.Stereo, out_master: *sc.Ste
         }
 
         let chain=cfg.effects
-        if chain!=null{sig=chain.tick(sig,if cfg.sidechain_strip>=0{self.rt[cfg.sidechain_strip].det_level}else{-1.0})}
+        if chain != null {
+            if rt.key_input.n > 0 { sig = rt.key_input.tick(sig) }
+            let key = if cfg.sidechain_strip >= 0 { self.rt[cfg.sidechain_strip].insert_key } else { -1.0 }
+            sig = chain.tick(sig, key)
+        }
         let rack=cfg.insert
         if rack!=null {sig=rack.process(sig,sr_f)}
+        rt.insert_key = m.max_f64(m.abs_f64(sig.l), m.abs_f64(sig.r))
         if rt.delay>0 {sig=self.compensation[s].tick(sig)}
 
         // Capture detector level BEFORE mute/fader so silent triggers & soloed bass work!

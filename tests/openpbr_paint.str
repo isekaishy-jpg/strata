@@ -1,0 +1,104 @@
+//! OpenPBR Indexed-Mesh 4-Layer Vertex Paint Tests (Section 06).
+//! Covers: UV-seam welded continuity, backface & connected-surface isolation (arch roof vs underside),
+//! layer locks, undo/redo, UNORM8 quantization, stale revision rejection, LOD reprojection, and save/load.
+
+use std.mem
+use std.math as m
+use std.testing
+use kit.math.linalg as la
+use kit.openpbr.paint as pnt
+
+test "connected-surface isolation, UV-seam continuity, locks, undo/redo, reproject & persistence" {
+    // Build a 2-sheet test mesh:
+    // Top sheet (y = 0.0, normal +Y): verts 0,1,2,3 + UV-seam duplicate vert 4 at exact pos of vert 0!
+    // Underside sheet (y = -0.05, normal -Y): verts 5,6,7,8 (physically close, disconnected, opposite normal!)
+    var pos: [9]la.Vec3 = [
+        la.vec3(0.0, 0.0, 0.0), la.vec3(0.2, 0.0, 0.0), la.vec3(0.2, 0.0, 0.2), la.vec3(0.0, 0.0, 0.2),
+        la.vec3(0.0, 0.0, 0.0), // seam duplicate of vert 0!
+        la.vec3(0.0, -0.05, 0.0), la.vec3(0.2, -0.05, 0.0), la.vec3(0.2, -0.05, 0.2), la.vec3(0.0, -0.05, 0.2),
+    ]
+    var nrm: [9]la.Vec3 = [
+        la.vec3(0.0, 1.0, 0.0), la.vec3(0.0, 1.0, 0.0), la.vec3(0.0, 1.0, 0.0), la.vec3(0.0, 1.0, 0.0),
+        la.vec3(0.0, 1.0, 0.0),
+        la.vec3(0.0, -1.0, 0.0), la.vec3(0.0, -1.0, 0.0), la.vec3(0.0, -1.0, 0.0), la.vec3(0.0, -1.0, 0.0),
+    ]
+    var idx: [12]u32 = [
+        0, 1, 2,  0, 2, 3,
+        5, 6, 7,  5, 7, 8,
+    ]
+
+    var pl = pnt.PaintLayer.init(&testing.alloc, 1001, 7, 9)
+    defer pl.free()
+    assert(pl.matches_mesh(1001, 7, 9))
+    assert(!pl.matches_mesh(1001, 8, 9)) // rejects stale revision!
+
+    // Paint layer 1 (worn aluminium) on top sheet at vert 0 with radius 0.35 (reaches underside in 3D!)
+    let b = pnt.BrushParams { mode: pnt.BrushMode.Replace, layer: 1, radius: 0.35, strength: 0.85, falloff: 0.5, connected_only: true, reject_backface: true }
+    let aff = pl.apply_stroke(&pos[0], &nrm[0], 9, &idx[0], 12, pos[0], nrm[0], 0, b)
+    assert(aff >= 4)
+    // UV seam duplicate vert 4 MUST match vert 0!
+    assert(m.abs_f64(pl.weights.ptr[0][1] - pl.weights.ptr[4][1]) < 1.0e-9)
+    assert(pl.weights.ptr[0][1] > 0.7)
+    // Underside sheet verts 5..8 MUST NOT bleed!
+    assert(pl.weights.ptr[5][1] == 0.0 && pl.weights.ptr[6][1] == 0.0)
+
+    // Undo restores original layer 0, Redo reapplies exact weights
+    let saved_w1 = pl.weights.ptr[0][1]
+    assert(pl.undo())
+    assert(pl.weights.ptr[0][1] == 0.0)
+    assert(pl.redo())
+    assert(m.abs_f64(pl.weights.ptr[0][1] - saved_w1) < 1.0e-9)
+
+    // Per-layer lock protects layer 1 while painting layer 2
+    pl.locked[1] = true
+    let b2 = pnt.BrushParams { mode: pnt.BrushMode.Replace, layer: 2, radius: 0.35, strength: 1.0, falloff: 0.0 }
+    let _ = pl.apply_stroke(&pos[0], &nrm[0], 9, &idx[0], 12, pos[0], nrm[0], 0, b2)
+    assert(m.abs_f64(pl.weights.ptr[0][1] - saved_w1) < 1.0e-6)
+
+    // Erase mode on a single-layer [1,0,0,0] vertex (vert 5) MUST actually reduce layer 0!
+    pl.locked[1] = false
+    let b_erase = pnt.BrushParams { mode: pnt.BrushMode.Erase, layer: 0, radius: 0.10, strength: 0.6, falloff: 0.0 }
+    let _ = pl.apply_stroke(&pos[0], &nrm[0], 9, &idx[0], 12, pos[5], nrm[5], 5, b_erase)
+    assert(pl.weights.ptr[5][0] < 0.45 && pl.weights.ptr[5][1] > 0.55)
+    assert(pl.undo()) // restore vert 5 back to [1,0,0,0] for reproject test below!
+
+    // Quantization sums to exact 255 for every vertex
+    var qbuf: [9][4]u8 = [[0; 4]; 9]
+    pl.quantize_unorm8(&qbuf[0])
+    loop i in 0..9 {
+        assert(((qbuf[i][0] as i64) + (qbuf[i][1] as i64) + (qbuf[i][2] as i64) + (qbuf[i][3] as i64)) == 255)
+    }
+
+    // Save & reload persistence round-trip
+    let txt = pl.to_text(&testing.alloc)
+    defer testing.alloc.free(txt.ptr, txt.len as u64, 8)
+    let reloaded_opt = pnt.PaintLayer.from_text(&testing.alloc, txt)
+    assert(reloaded_opt != null)
+    var reloaded = reloaded_opt
+    defer reloaded.free()
+    assert(reloaded.matches_mesh(1001, 7, 9))
+    assert(m.abs_f64(reloaded.weights.ptr[0][1] - pl.weights.ptr[0][1]) < 0.01)
+
+    // Explicit LOD reprojection onto a coarser 2-vertex target mesh
+    var dst_pos: [2]la.Vec3 = [la.vec3(0.01, 0.0, 0.01), la.vec3(0.01, -0.05, 0.01)]
+    var dst_nrm: [2]la.Vec3 = [la.vec3(0.0, 1.0, 0.0), la.vec3(0.0, -1.0, 0.0)]
+    var matched: i64 = 0
+    var reproj = pl.reproject(&pos[0], &nrm[0], 1001, 8, &dst_pos[0], &dst_nrm[0], 2, 0.08, 0.7, &matched)
+    defer reproj.free()
+    assert(matched == 2)
+    assert(reproj.weights.ptr[0][1] > 0.7 && reproj.weights.ptr[1][1] == 0.0)
+}
+
+test "paint persistence preserves unsigned identity and rejects malformed weights" {
+    var pl = pnt.PaintLayer.init(&mem.heap,0xffffffffffffffff,0x8000000000000000,1)
+    defer pl.free()
+    let encoded = pl.to_text(&mem.heap)
+    defer mem.heap.free(encoded.ptr,encoded.len as u64,1)
+    let restored = pnt.PaintLayer.from_text(&mem.heap,encoded)
+    assert(restored != null)
+    var copy = restored
+    defer copy.free()
+    assert(copy.matches_mesh(pl.mesh_id,pl.mesh_rev,1))
+    assert(pnt.PaintLayer.from_text(&mem.heap,"OPBR_PAINT 1 1 1 1\n255 0 0 0 junk") == null)
+    assert(pnt.PaintLayer.from_text(&mem.heap,"OPBR_PAINT 1 1 1 1\n18446744073709551616 0 0 0") == null)
+}

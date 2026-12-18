@@ -1,5 +1,6 @@
 //! Visual glyph runs extracted from a shaped line. All positions use physical pixels.
 use kit.text.font
+use kit.text.storage as store
 use kit.text.glyph
 use kit.text.paragraph
 use kit.text.typography
@@ -212,7 +213,8 @@ fn shape_part(out: *GlyphLine, run: *Run, part: *Part, widths: *i32, origin: i64
         if hr < 0 || run.count <= 0 || run.count > capacity || (a._bitfield & 0x8000) != 0 { return false }
         var abc = gdi.ABC {}
         if script.ScriptPlace(line.dc, &cache, w.ids, run.count, w.attrs, &a, w.advances, w.offsets, &abc) < 0 { return false }
-        run.glyphs = mem.alloc_array[Glyph](out.source.alloc, run.count as i64)
+        run.glyphs = store.array[Glyph](out.source.alloc, run.count as i64)
+        if run.glyphs == null { return false }
         return emit(out, run, part, w, widths, origin)
     }
 }
@@ -573,8 +575,13 @@ fn dc_of(owner: *Primitive) -> *u8 {
 }
 up type Sink = { context: *u8, emit: fn(*u8, *Primitive) -> bool }
 
-fn paint_pixel(context: *u8, item: *Primitive) -> bool {
-    let pixels = context as *buffer.Pixels
+/// A sink calling `emit(context, primitive)` for each primitive, `emit` taking a pointer to what
+/// `context` points at, so a context of the wrong type is a compile error.
+up fn Sink.of[T](context: *T, emit: fn(*T, *Primitive) -> bool) -> Sink {
+    return Sink { context: context as *u8, emit: (emit as *u8) as fn(*u8, *Primitive) -> bool }
+}
+
+fn paint_pixel(pixels: *buffer.Pixels, item: *Primitive) -> bool {
     let face = item.face
     if face != null {
         let mask = face.rasterize(item.dc, item.index)
@@ -602,7 +609,7 @@ fn paint_pixel(context: *u8, item: *Primitive) -> bool {
 }
 
 fn pixel_sink(pixels: *buffer.Pixels) -> Sink {
-    return Sink { context: pixels as *u8, emit: paint_pixel }
+    return Sink.of(pixels, paint_pixel)
 }
 
 fn rect(sink: *Sink, clip: fnd.RECT, x: i64, y: i64, right: i64, bottom: i64, rgb: u32, alpha: u8) -> bool {
@@ -647,6 +654,36 @@ fn plain_line(line: *GlyphLine, sink: *Sink, x: i32, y: i32, rgb: u32, opacity: 
     return true
 }
 
+/// One visual advance interval and its logical document bytes. A grapheme
+/// spanning script items can contribute several intervals with the same start.
+up type Cluster = { start: i64, end: i64, left: i64, right: i64 }
+
+/// Start each run with cursor zero and pen at run.x. A tab has one interval
+/// even though it owns no glyphs. The pen may include a drawing translation.
+up fn GlyphLine.next_cluster(line: *GlyphLine, run: *Run, cursor: *i64, pen: *i64) -> ?Cluster {
+    let left = pen.*
+    var k = cursor.*
+    if run.tab {
+        if k != 0 { return null }
+        cursor.* = 1
+        pen.* += run.width as i64
+        return Cluster { start: run.start, end: run.end, left: left, right: pen.* }
+    }
+    if k < 0 || k >= run.count as i64 { return null }
+    let glyphs = run.glyphs_of()
+    let at = glyphs[k].start
+    let end = glyphs[k].end
+    var x = left
+    loop k < run.count as i64 && glyphs[k].start == at {
+        x += glyphs[k].advance as i64
+        k += 1
+    }
+    cursor.* = k
+    pen.* = x
+    let start = line.origin + line.source.grapheme_start(at - line.origin)
+    return Cluster { start: start, end: end, left: left, right: x }
+}
+
 // Backgrounds must precede every glyph, including overhangs from adjacent clusters.
 // Decorations use the actual face's baseline and are painted after the ink.
 fn paint_line(line: *GlyphLine, sink: *Sink, x: i32, y: i32, clip: fnd.RECT,
@@ -664,21 +701,12 @@ fn paint_line(line: *GlyphLine, sink: *Sink, x: i32, y: i32, clip: fnd.RECT,
             let thick = if height >= 32 { height / 16 } else { 1 as i64 }
             var pen = x as i64 + run.x as i64
             var k: i64 = 0
-            loop k < run.count as i64 || (run.tab && k == 0) {
+            loop {
                 let first = k
-                let at = if run.tab { run.start } else { run.glyphs_of()[k].start }
-                let left = pen
-                if run.tab {
-                    pen += run.width as i64
-                    k += 1
-                } else {
-                    loop k < run.count as i64 && run.glyphs_of()[k].start == at {
-                        pen += run.glyphs_of()[k].advance as i64
-                        k += 1
-                    }
-                }
-                // A single user-visible character can span several native script items.
-                let origin = line.origin + line.source.grapheme_start(at - line.origin)
+                let cluster = line.next_cluster(run, &k, &pen)
+                if cluster == null { break }
+                let left = cluster.left
+                let origin = cluster.start
                 let s = style_at(p, spans, origin)
                 if pass == 0 {
                     if s.background != 0xFFFFFFFF {

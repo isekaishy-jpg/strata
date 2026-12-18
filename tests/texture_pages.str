@@ -1,0 +1,210 @@
+use kit.jobs.runtime as rt
+use kit.texture.stream
+use kit.texture.recipe
+use kit.texture.blocks
+use std.math as m
+use kit.texture.pages as page
+use kit.texture.bake
+use std.mem
+
+test "BC4 and BC5 crop partial blocks, retain endpoints and distinguish RG" {
+    var bytes=[0 as u8;64]
+    var pixels=[0 as u8;140]
+    var out=[0 as u8;140]
+    loop j in 0..35 {
+        pixels[j*4]=(j*7) as u8;pixels[j*4+1]=if j%2==0 {255 as u8} else {0 as u8}
+    }
+    loop n in 1..3 {
+        let k=blocks.size(7,5,n)
+        assert(k==32*n)
+        assert(blocks.encode(pixels[0..140],7,5,n,bytes[0..k]))
+        assert(blocks.decode(bytes[0..k],7,5,n,out[0..140]))
+        loop j in 0..35 {
+            let d=out[j*4] as i64-pixels[j*4] as i64
+            assert(d>= -12 && d<=12)
+            if n==2 {assert(out[j*4+1]==pixels[j*4+1])}
+        }
+    }
+    assert(!blocks.decode(bytes[0..63],7,5,2,out[0..140]))
+    assert(!blocks.encode(pixels[0..140],7,5,3,bytes[0..64]))
+    // Independently authored selectors 0,1,2,3,4,5,6,7 (little endian).
+    let block=[10 as u8,110,136,198,250,136,198,250]
+    let expected=[10 as u8,110,30,50,70,90,0,255]
+    assert(blocks.decode(block[0..8],4,4,1,out[0..64]))
+    loop i in 0..16 {assert(out[4*i]==expected[i%8])}
+}
+
+test "BC5 tangent normal XY stays within four degrees on a shallow ramp" {
+    var bytes=[0 as u8;16];var pixels=[0 as u8;64];var out=[0 as u8;64]
+    loop j in 0..16 {
+        pixels[j*4]=(80+32*(j%4)) as u8;pixels[j*4+1]=(95+22*(j/4)) as u8
+    }
+    assert(blocks.encode(pixels[0..64],4,4,2,bytes[0..16]))
+    assert(blocks.decode(bytes[0..16],4,4,2,out[0..64]))
+    loop j in 0..16 {
+        let x=pixels[j*4] as f64/127.5-1.0;let y=pixels[j*4+1] as f64/127.5-1.0
+        let u=out[j*4] as f64/127.5-1.0;let v=out[j*4+1] as f64/127.5-1.0
+        assert(x*u+y*v+m.sqrt(1.0-x*x-y*y)*m.sqrt(1.0-u*u-v*v)>0.997564)
+    }
+}
+
+fn seal(bytes:[]u8,end:i64) {
+    let digest=bake.digest(bytes.ptr[8..end])
+    loop k in 0..8 {bytes[k]=((digest>>((k*8) as u64))&255) as u8}
+}
+test "independent slice and level reads, bounded prefixes and checksums" {
+    var data=[0 as u8;1024]
+    var raw=[0 as u8;256]
+    var raw2=[177 as u8;256]
+    let modes=[page.RGBA8,page.BC3,page.BC4,page.BC5]
+    let roles=[page.NORMAL_ANISO,page.BASE_HEIGHT,page.MASK,page.NORMAL_XY]
+    loop w in 1..6 {
+        loop k in 0..4 {
+            var spec=page.Spec {width:w,height:7,role:roles[k],format:modes[k],source:888,slices:2}
+            let size=spec.bytes()
+            assert(size>0 && size<=1024 && spec.srgb()==(k==1))
+            let n=bake.plane_size(w,7)
+            var inputs=[raw[0..n],raw2[0..n]]
+            assert(page.cook(spec,inputs[0..2],data[0..size]))
+            let dir=page.open(data[0..size],size)
+            assert(dir!=null && dir.spec.source==888 && dir.count==6)
+            let end=page.HEADER+6*page.ENTRY
+            let prefix=page.inspect(data[0..end],size,size)
+            assert(prefix!=null && prefix.page(2,0)==null && prefix.page(1,3)==null)
+            let last=prefix.page(1,2)
+            assert(last!=null && last.width==1 && last.height==1 && last.offset+last.length==size)
+            assert(last.verify(data[last.offset..size]) && last.read(data[0..end])==null)
+            if k==0 {assert(data[last.offset+3]==177)}
+            assert(page.open(data[0..size],size-1)==null)
+            loop j in 0..size {assert(page.open(data[0..j],size)==null)}
+            data[size-1]=data[size-1]^1
+            assert(page.open(data[0..size],size)==null)
+            data[size-1]=data[size-1]^1
+            data[24]=data[24]^1
+            assert(page.open(data[0..size],size)==null)
+            data[24]=data[24]^1
+            // A malicious but correctly checksummed overlap or integer
+            // overflow must be rejected before any payload is accessed.
+            let off=page.HEADER+page.ENTRY+16
+            loop j in 0..8 {data[off+j]=data[off+j-page.ENTRY]}
+            seal(data[0..size],end)
+            assert(page.inspect(data[0..end],size,size)==null)
+            loop j in 0..8 {data[off+j]=255}
+            seal(data[0..size],end)
+            assert(page.inspect(data[0..end],size,size)==null)
+        }
+    }
+}
+test "lossy XY may not swallow anisotropy or packed material channels" {
+    var s=page.Spec {width:4,height:4,source:5,role:page.NORMAL_ANISO,format:page.BC5}
+    assert(s.bytes()==0)
+    s.role=page.ORM_COAT;s.format=page.BC3
+    assert(s.bytes()==0)
+    s.format=page.RGBA8;s.slices=2049
+    assert(s.bytes()==0)
+    s.slices=1;s.width=9223372036854775807
+    assert(s.bytes()==0)
+}
+
+test "owner delivery preserves leases across cancellation, duplication and stale revision" {
+    let runtime=rt.Runtime.create(&mem.heap,rt.Config {budget:1,shared_single_worker:true}) catch {panic("runtime")}
+    defer {assert(runtime.destroy())}
+    var q=stream.Queue.new(runtime,4000000)
+    defer {assert(q.destroy())}
+    let p=recipe.Recipe {kind:recipe.STEEL,seed:73}
+    assert(q.request(9,2,p,256,256,false))
+    let charged=q.used
+    assert(q.request(9,2,p,256,256,true) && q.duplicates==1 && q.used==charged)
+    assert(!q.request(9,3,p,256,256,true) && !q.request(10,2,p,1024,1024,false))
+    assert(q.cancel(9) && q.used==charged && !q.release(9))
+    assert(q.request(11,5,p,7,3,true))
+    let item=q.find(11)
+    assert(item!=null)
+    let status=runtime.wait(item.task) catch {panic("wait")}
+    assert(status==rt.Status.Succeeded && q.result(11,5)==null)
+    loop !item.delivered {
+        _=runtime.wait_owner_work(10)
+        _=runtime.pump(8,0) catch {panic("pump")}
+    }
+    let maps=q.result(11,5)
+    assert(maps!=null && q.result(11,4)==null && q.result(9,2)==null)
+    var a=mem.Arena.new(&mem.heap);defer a.destroy()
+    let ref=bake.generate(&p,7,3,&a,null)
+    assert(ref!=null && bake.digest(ref.data.ptr[0..ref.data.len])==bake.digest(maps.data.ptr[0..maps.data.len]))
+    assert(q.cancel(11) && q.result(11,5)==null && q.release(11) && q.used==charged)
+}
+test "disabled Low refuses without charging, shared owner survives shutdown" {
+    let runtime=rt.Runtime.create(&mem.heap,rt.Config {budget:2,low:rt.ClassConfig {workers:0}}) catch {panic("runtime")}
+    defer {assert(runtime.destroy())}
+    var q=stream.Queue.new(runtime,1000000)
+    assert(!q.request(1,0,recipe.Recipe {},4,4,false) && q.used==0)
+    assert(q.destroy() && !runtime.is_closed())
+}
+
+type Range={data:[]u8,read_bytes:i64=0,reads:i64=0,limit:i64=2}
+up fn Range.read(r:*Range,offset:i64,out:[]u8) -> bool {
+    if offset<0 || offset>r.data.len-out.len || r.reads>=r.limit {return false}
+    mem.copy_bytes(out.ptr,&r.data[offset],out.len)
+    r.reads+=1;r.read_bytes+=out.len
+    return true
+}
+test "paged tail rebases multiple slices with two reads and no recompression" {
+    var src=[0 as u8;4096];var dst=[0 as u8;4096]
+    var a=[42 as u8;1024];var b=[242 as u8;1024]
+    let formats=[page.RGBA8,page.BC3,page.BC4,page.BC5]
+    let roles=[page.NORMAL_ANISO,page.BASE_HEIGHT,page.MASK,page.NORMAL_XY]
+    loop k in 0..4 {
+        var spec=page.Spec {width:11,height:7,role:roles[k],format:formats[k],slices:2,source:193}
+        let n=bake.plane_size(11,7);let total=spec.bytes()
+        var input=[a[0..n],b[0..n]]
+        assert(page.cook(spec,input[0..2],src[0..total]))
+        let dir=page.inspect(src[0..(page.HEADER+page.ENTRY*2*spec.levels())],total,total)
+        assert(dir!=null)
+        var d:page.Directory=dir
+        let smaller=d.tail_spec(1)
+        assert(smaller!=null && smaller.width==5 && smaller.height==3 && d.tail_spec(-1)==null)
+        let length=smaller.bytes()
+        var r=Range {data:src[0..total]}
+        assert(page.tail(&d,1,&r,dst[0..length]))
+        let out=page.open(dst[0..length],length)
+        assert(out!=null && r.reads==2 && r.read_bytes==length-out.table.len)
+        loop i in 0..2 {
+            loop j in 0..smaller.levels() {
+                let x=d.page(i,j+1);let y=out.page(i,j)
+                assert(x!=null && y!=null && x.checksum==y.checksum)
+            }
+        }
+        r.reads=0;r.limit=1
+        assert(!page.tail(&d,1,&r,dst[0..length]))
+        r.reads=0;r.limit=2
+        src[total-1]=src[total-1]^1
+        assert(!page.tail(&d,1,&r,dst[0..length]))
+    }
+}
+
+fn striped(p:*recipe.Recipe,x:f64,y:f64) -> recipe.Sample {
+    let c=if x<0.5 {0.0} else {1.0}
+    var t=recipe.Sample {height:c,rough:0.2,aniso:0.4,coat:c,metal:c}
+    t.base.r=c;t.emission.b=c
+    return t
+}
+test "normal variance, periodic derivatives and colour transfer are independent of packed alpha" {
+    var a=mem.Arena.pages(4096);defer a.destroy()
+    var p=recipe.Recipe {relief:0.5}
+    let maps=bake.run(striped,&p,4,2,&a,null)
+    assert(maps!=null)
+    let n=maps.plane
+    let z=maps.data
+    // The first and last derivatives straddle the repeat boundary.
+    assert(z[n]>198 && z[n+4]<57 && z[n]==z[n+12])
+    let last=n-4
+    assert(z[last]>=187 && z[last]<=189 && z[last+3]==128)
+    assert(z[n*3+last+2]==z[last] && z[n+last+3]==102 && z[n*2+last+3]==128)
+    // Unit normals at +/-45 degrees. Filtering reduces the mean
+    // length to sqrt(1/2) while the roughness grows in squared space.
+    assert(z[n+last+2]>=254 && z[n*2+last+1]>=108 && z[n*2+last+1]<=112)
+    p.relief=0.0
+    let smooth=bake.run(striped,&p,4,2,&a,null)
+    assert(smooth!=null && smooth.data[n*2+last+1]==51)
+}
+

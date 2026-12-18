@@ -1,5 +1,4 @@
-//! A prepared instrument owns its manifest, patches and PCM. Use one stable
-//! allocation per instrument. All strings are views into those owned files.
+//! Instrument manifest compiler and asset preparation.
 use kit.dsp.chain as dsp
 use std.mem
 use assets
@@ -21,127 +20,12 @@ use graph
 use modes
 use values as v
 use kit.synth.modes.EngineKind
-
-up let MAX_LAYERS: i64 = 8
-
-up type Layer = {
-    name: str = "",
-    label: str = "",
-    fade_in: f64 = 0.0,
-    fade_out: f64 = 0.0,
-    release_only: bool = false,
-    mechanical: bool = false,
-    min_hold: f64 = 0.0,
-    max_hold: f64 = 86400.0,
-    min_lift: f64 = 0.0,
-    max_lift: f64 = 1.0,
-    min_pedal: f64 = 0.0,
-    max_pedal: f64 = 1.0,
-    transition: i64 = 0,
-    min_interval: i64 = -127,
-    max_interval: i64 = 127,
-    articulation: i64 = 0,
-    voice: patch.Patch = patch.Patch {  },
-    nodes: ?*graph.GraphBuilder = null,
-    file: str = "",
-    file_owned: bool = false,
-    samples: ?*sm.SampleBank = null,
-    tables: [2]?*motion.Frames = [null; 2],
-    key_lo: i64 = 0,
-    key_hi: i64 = 127,
-    vel_lo: f64 = 0.0,
-    vel_hi: f64 = 1.0,
-    transpose: i64 = 0,
-    direct: bool = false,
-    group: i64 = 0,
-    budget: i64 = 0,
-    delay_ms: f64 = 0.0,
-    send: f64 = -1.0,
-    bypass_send: f64 = 0.0,
-    choke: i64 = 0,
-    chokes: i64 = 0,
-    choke_ms: f64 = 4.0,
-    inserts: dsp.Recipe = dsp.Recipe {  },
-    mod: par.Modulators = par.Modulators {  },
-}
-
-up type Binding = {
-    macro: i64 = 0,
-    owner: str = "",
-    bus: i64 = 8,
-    slot: i64 = 0,
-    id: i64 = 0,
-    field: i64 = 0,
-    range: par.Range = par.Range {  },
-    base: f64 = 0.0,
-}
-
-up type Program = {
-    pool: ?*shared.Pool = null,
-    bindings: [32]Binding = [Binding {  }; 32],
-    bound: i64 = 0,
-    folder: str = "",
-    file: str = "",
-    streaming: bool = false,
-    id: str = "",
-    name: str = "",
-    category: str = "",
-    tags: str = "",
-    parent: str = "",
-    revision: i64 = 1,
-    text: str = "",
-    exclusive: bool = false,
-    switches: [128]i64 = [-1; 128],
-    layers: [8]Layer = [Layer {  }; 8],
-    count: i64 = 0,
-    labels: [8]str = [""; 8],
-    names: [8]str = [""; 8],
-    defaults: [8]f64 = [0.0; 8],
-    macros: i64 = 0,
-    fxmaps: [12]par.Mapping = [par.Mapping {  }; 12],
-    fxcount: i64 = 0,
-    rack: st.Rack = st.Rack {  },
-    inserts: dsp.Recipe = dsp.Recipe {  },
-    processed: bool = false,
-    alloc: mem.Allocator,
-}
-
-up fn Program.free(self: *Program) {
-    let a = self.alloc
-    if self.file.len > 0 {
-        a.free(self.file.ptr, self.file.len as u64, 8)
-    }
-    loop i in 0..self.count {
-        let l = &self.layers[i]
-        let nodes = l.nodes
-        if nodes != null {
-            mem.free_array[graph.GraphBuilder](a, nodes, 1)
-        }
-        let b = l.samples
-        if b != null {
-            b.free()
-            mem.free_array[sm.SampleBank](a, b, 1)
-        }
-        loop j in 0..2 {
-            let frames = l.tables[j]
-            if frames != null {
-                loop k in 0..frames.count {
-                    frames.data[k].free()
-                }
-                mem.free_array[d.WaveFrame](a, frames.data, frames.count)
-                mem.free_array[motion.Frames](a, frames, 1)
-            }
-        }
-        if l.file_owned {
-            a.free(l.file.ptr, (l.file.len + 1) as u64, 8)
-        }
-    }
-    if self.folder.len > 0 {
-        a.free(self.folder.ptr, self.folder.len as u64, 8)
-    }
-    a.free(self.text.ptr, (self.text.len + 1) as u64, 8)
-    mem.free_array[Program](a, self, 1)
-}
+up use kit.synth.instrument_model.MAX_LAYERS as MAX_LAYERS
+up use kit.synth.instrument_model.Layer as Layer
+up use kit.synth.instrument_model.Binding as Binding
+up use kit.synth.instrument_model.Program as Program
+up use kit.synth.instrument_model.Report as Report
+up use kit.synth.instrument_model.compatible as compatible
 
 fn num(t: str) -> f64 {
     let x = v.number(t)
@@ -839,6 +723,43 @@ fn directive(resident: bool, p: *Program, dir: str, k: str, value: str, issue: *
     }
     let cfg = &l.mod
     let tone = &cfg.tone
+    if eq(k,"perform") && n==5 && tone.source.family==0 && within(x[1],0.0,1.0) && within(x[2],0.0,1.0) && within(x[3],0.012,8.0) && integer(x[4],1,2) {
+        let families=["reese","pulse","shear","piston","mist","jaw","wire","singer","sync","stack","friction","pickup","spark","felt","ribbon","motor","finger","tine","prism","duet","rupture"]
+        loop i in 0..21 {
+            if eq(t[0],families[i]) && (i<3 || i>=8 && i!=19 || x[4]==1.0) {
+                tone.source.family=i+1
+                tone.source.movement=x[1]
+                tone.source.bite=x[2]
+                tone.source.decay=x[3]
+                tone.source.quality=x[4] as i64
+                return true
+            }
+        }
+        return false
+    }
+    if tone.source.family==6 || tone.source.family==8 || tone.source.family==20 {
+        let word=&tone.source.word
+        if eq(k,"syllable") && n==10 && integer(x[0],0,7) && integer(x[1],0,7) && integer(x[2],0,7) && integer(x[3],0,7) && within(x[4],0.001,1.0) && within(x[5],0.0,12.0) && within(x[6],0.001,12.0) && within(x[7],0.56,1.65) && within(x[8],0.0,1.0) && within(x[9],0.0,1.0) {
+            word.onset=x[0] as i64
+            word.from_v=x[1] as i64
+            word.to_v=x[2] as i64
+            word.coda=x[3] as i64
+            word.attack=x[4]
+            word.change=x[5]
+            word.glide=x[6]
+            word.tract=x[7]
+            word.breath=x[8]
+            word.tension=x[9]
+            return true
+        }
+        if eq(k,"formant") && (n==3 || (n==4 && within(x[3],0.5,2.0))) && integer(x[0],1,5) && within(x[1],0.0,2.0) && within(x[2],30.0,2000.0) {
+            let j=x[0] as i64-1
+            word.gain[j]=x[1]
+            word.bw[j]=x[2]
+            word.tuning[j]=if n==4 { x[3] } else { 1.0 }
+            return true
+        }
+    }
     if eq(k, "resonator") && n == 8 && within(x[0], 0.0, 1.0) && within(x[1], 0.125, 16.0) && within(x[2], 0.0, 0.5) && within(x[3], 0.01, 30.0) {
         loop i in 4..8 {
             if !within(x[i], 0.0, 1.0) {
@@ -1165,118 +1086,6 @@ fn directive(resident: bool, p: *Program, dir: str, k: str, value: str, issue: *
     return false
 }
 
-up fn compatible(l: *Layer, target: i64) -> bool {
-    if target >= 26 && target <= 31 && (l.mod.grain_ms == 0.0 || target >= 29 && !l.mod.cloud) {
-        return false
-    }
-    if target == 47 {
-        return l.mod.tone.vowel.mix > 0.0 || l.mod.tone.spectral
-    }
-    if l.mod.tone.filters > 0 && (target == motion.CUTOFF || target == motion.RESONANCE) {
-        return true
-    }
-    let b = l.nodes
-    if b != null && (target == motion.PITCH || target == motion.CUTOFF || target == motion.RESONANCE) {
-        let index = if target == motion.PITCH { 0 } else if target == motion.CUTOFF { 3 } else { 8 }
-        loop i in 0..b.count {
-            if b.nodes[i].kind == graph.NodeKind.Param && b.nodes[i].param_idx == index {
-                return true
-            }
-        }
-        return false
-    }
-    if l.voice.engine == EngineKind.Motion && (l.voice.design.layers & 2) == 0 {
-        return target == motion.PITCH || target == motion.LEVEL || target == motion.PAN
-    }
-    if target == 46 {
-        return l.mod.foundation || l.mod.sub > 0.0
-    }
-    if target >= 32 && target <= 45 && l.voice.fm_algo != 6 {
-        return false
-    }
-    return par.supports(l.voice.engine, l.voice.design.model, l.tables[0] != null, target)
-}
-
-/// Preparation diagnostics. Conditions such as key switches and pedal depth
-/// are intentionally not silence tests. They can be met by a performer.
-up type Report = {
-    unused: i64 = 0,
-    static_count: i64 = 0,
-    clipped: i64 = 0,
-    silent: i64 = 0,
-    unsupported: i64 = 0,
-}
-
-up fn Program.audit(self: *Program) -> Report {
-    var r = Report {  }
-    var used = [false; 8]
-    loop i in 0..self.bound {
-        let b = &self.bindings[i]
-        used[b.macro] = true
-        if b.range.lo == b.range.hi {
-            r.static_count += 1
-        }
-        var recipe = &self.inserts
-        if b.bus < 8 {
-            recipe = &self.layers[b.bus].inserts
-        }
-        let x = recipe.slots[b.slot]
-        if x.bypass || x.wet == 0.0 && b.field != 2 {
-            r.silent += 1
-        }
-    }
-    loop j in 0..self.fxcount {
-        let b = &self.fxmaps[j]
-        used[b.macro] = true
-        if b.depth == 0.0 {
-            r.static_count += 1
-        }
-    }
-    loop i in 0..self.count {
-        let l = &self.layers[i]
-        if l.voice.gain == 0.0 || l.send == 0.0 && l.bypass_send == 0.0 {
-            r.silent += 1
-        }
-        let cfg = &l.mod
-        loop j in 0..cfg.used {
-            let src = &cfg.sources[j]
-            if src.via >= 0 {
-                used[src.via] = true
-            }
-            if src.depth == 0.0 {
-                r.static_count += 1
-            }
-            if !compatible(l, src.target) {
-                r.unsupported += 1
-            }
-        }
-        loop j in 0..cfg.routes {
-            let b = &cfg.maps[j]
-            used[b.macro] = true
-            if !compatible(l, b.target) {
-                r.unsupported += 1
-            }
-            if b.ranged && b.range.lo == b.range.hi || !b.ranged && b.depth == 0.0 {
-                r.static_count += 1
-            }
-            if !b.ranged || !b.range.absolute {
-                continue
-            }
-            let lo = m.min_f64(b.range.lo, b.range.hi)
-            let hi = m.max_f64(b.range.lo, b.range.hi)
-            if b.target == 8 && (lo >= 1.0 || hi <= -1.0) || b.target == 46 && (lo >= 2.0 || hi <= 0.0) || b.target == 2 && hi <= 0.0 {
-                r.clipped += 1
-            }
-        }
-    }
-    loop i in 0..self.macros {
-        if !used[i] {
-            r.unused += 1
-        }
-    }
-    return r
-}
-
 fn compile_owned(a: mem.Allocator, dir: str, file: str, text: str, issue: *v.Problem, resident: bool, pool: ?*shared.Pool) -> ?*Program {
     issue.* = v.Problem {  }
     let p = mem.alloc_array[Program](a, 1)
@@ -1377,6 +1186,10 @@ fn compile_owned(a: mem.Allocator, dir: str, file: str, text: str, issue: *v.Pro
                 return null
             }
         }
+        if l.mod.tone.source.family>0 && (l.voice.engine!=EngineKind.Subtractive || l.nodes!=null) {
+            let _=issue.fail(line,"Perform sources require a subtractive layer")
+            return null
+        }
         if l.mod.physical.kind > 0 && l.voice.engine != EngineKind.BowedEnsemble {
             let _ = issue.fail(line, "Physical driver requires a bowed or wind voice")
             return null
@@ -1470,6 +1283,16 @@ fn compile_owned(a: mem.Allocator, dir: str, file: str, text: str, issue: *v.Pro
     }
     keep = true
     return p
+}
+
+/// Compile a private offline copy from the active definition, including
+/// unsaved edits. Stream readers belong to the copy, never the live voice.
+up fn snapshot(self: *Program, a: mem.Allocator, issue: *v.Problem) -> ?*Program {
+    let source = self.text
+    let raw = mem.alloc_bytes(a, source.len + 1)
+    mem.copy_bytes(raw, source.ptr, source.len)
+    raw[source.len] = 0
+    return compile_owned(a, self.folder, self.file, raw[0..source.len] as str, issue, true, null)
 }
 
 up fn compile_text(a: mem.Allocator, dir: str, source: str, issue: *v.Problem) -> ?*Program {

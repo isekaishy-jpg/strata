@@ -1,6 +1,12 @@
-//! Native Windows child process spawning, waiting, and stdout pipe capture.
+//! Native Windows child processes: a command as a list of arguments, quoted as `env.args` reads
+//! them back; its standard streams inherited, piped or sent nowhere; its working directory and
+//! environment; waiting with a time limit, killing, and capturing its output and errors apart.
+//! The older functions taking one command line (`spawn`, `run`, `capture`) pass it as it is.
 
 use std.mem
+use std.sort
+use std.sync
+use std.utf8
 use std.vec
 test use std.str as s
 
@@ -13,8 +19,8 @@ extern "kernel32.dll" fn CreateProcessW(
     thread_attrs: ?*u8,
     inherit_handles: i32,
     creation_flags: u32,
-    env: ?*u8,
-    cur_dir: ?*u8,
+    env: ?*u16,
+    cur_dir: ?*u16,
     startup_info: ?*u8,
     proc_info: ?*u8,
 ) -> i32
@@ -36,10 +42,32 @@ extern "kernel32.dll" fn ReadFile(
     read: ?*u32,
     overlapped: ?*u8,
 ) -> i32
+extern "kernel32.dll" fn WriteFile(handle: ?*u8, buf: ?*u8, len: u32, written: ?*u32, overlapped: ?*u8) -> i32
+extern "kernel32.dll" fn CreateFileW(
+    name: ?*u16,
+    access: u32,
+    share: u32,
+    attrs: ?*u8,
+    disposition: u32,
+    flags: u32,
+    template: ?*u8,
+) -> ?*u8
+extern "kernel32.dll" fn ResumeThread(thread: ?*u8) -> u32
+extern "kernel32.dll" fn TerminateProcess(process: ?*u8, exit_code: u32) -> i32
+extern "kernel32.dll" fn CreateJobObjectW(attrs: ?*u8, name: ?*u16) -> ?*u8
+extern "kernel32.dll" fn AssignProcessToJobObject(job: ?*u8, process: ?*u8) -> i32
+extern "kernel32.dll" fn TerminateJobObject(job: ?*u8, exit_code: u32) -> i32
+extern "kernel32.dll" fn GetEnvironmentStringsW() -> ?*u16
+extern "kernel32.dll" fn FreeEnvironmentStringsW(block: ?*u16) -> i32
 
 let INFINITE: u32 = 0xFFFFFFFF
+let WAIT_TIMEOUT: u32 = 0x102
 let HANDLE_FLAG_INHERIT: u32 = 1
 let STARTF_USESTDHANDLES: u64 = 0x100
+let CREATE_SUSPENDED: u32 = 0x4
+let CREATE_UNICODE_ENVIRONMENT: u32 = 0x400
+// The exit code of a child that was killed.
+let KILLED: u32 = 1
 
 type ProcessInfo = {
     h_process: ?*u8 = null,
@@ -52,18 +80,458 @@ up type ProcErr =
     | SpawnFailed
     | WaitFailed
     | PipeFailed
+    // No program, a program name holding a quote, or text Windows cannot be given: a NUL in an
+    // argument, the directory or an environment entry, or bytes that are not UTF-8.
+    | BadCommand
+    | KillFailed
 
 up type Output = {
     exit_code: i64,
     stdout: str,
+    // What the child wrote to its standard error, when it was captured apart (`Command.capture`).
+    stderr: str = "",
+    // Whether the child ran past its time limit and was killed.
+    timed_out: bool = false,
 }
 
 up type Child = {
     h_process: ?*u8,
     h_thread: ?*u8,
     pid: u32,
+    // This side's ends of the pipes the command asked for, null for a stream not piped or a pipe
+    // read to its end; and the job holding the child and every process it starts, for `kill`.
+    stdin: ?*u8 = null,
+    stdout: ?*u8 = null,
+    stderr: ?*u8 = null,
+    job: ?*u8 = null,
 }
 
+/// Where a child's standard input, output or error goes: the parent's own, a pipe this side
+/// writes or reads through the `Child`, or nowhere (the `NUL` device: nothing to read, and what
+/// is written is dropped).
+up type Stdio =
+    | Inherit
+    | Pipe
+    | Discard
+
+/// A program to run and how: `args` is the program first, then its arguments, each passed
+/// whole. `dir` is its working directory (null: this one's). `env` changes this process's
+/// environment for it: `NAME=value` sets a variable, `NAME` alone takes one away, and the rest
+/// are passed on (null: all passed on as they are).
+up type Command = {
+    args: []str,
+    dir: ?str = null,
+    env: ?[]str = null,
+    stdin: Stdio = Stdio.Inherit,
+    stdout: Stdio = Stdio.Inherit,
+    stderr: Stdio = Stdio.Inherit,
+}
+
+// Every handle this module opens is counted by `opened`, and every one it closes is closed by
+// `shut`: rails' copy checks them there (REFERENCE.md §12), and differs from this file only there.
+fn opened(n: i64) {
+    assert(n > 0)
+}
+
+fn shut(h: ?*u8) -> i32 {
+    return CloseHandle(h)
+}
+
+fn at(p: *u8, offset: i64) -> *u8 {
+    return (p as i64 + offset) as *u8
+}
+
+// ---------------------------------------------------------------------------------
+// The command line
+// ---------------------------------------------------------------------------------
+
+// Whether an argument must be quoted to arrive whole: empty, or holding what ends or quotes one.
+fn needs_quotes(a: str) -> bool {
+    if a.len == 0 {
+        return true
+    }
+    loop i in 0..a.len {
+        let c = a[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == 11 || c == '"' {
+            return true
+        }
+    }
+    return false
+}
+
+fn put(dst: ?*u8, n: i64, c: u8) -> i64 {
+    if dst != null {
+        dst[n] = c
+    }
+    return n + 1
+}
+
+fn put_backslashes(dst: ?*u8, n: i64, count: i64) -> i64 {
+    var k = n
+    loop _ in 0..count {
+        k = put(dst, k, '\\')
+    }
+    return k
+}
+
+// The command line for `args`, written to `dst` unless that is null; its length. The inverse of
+// `env.args`' rules: backslashes are doubled before a quote and before the closing quote, and a
+// quote in an argument is escaped; the program's name has no escapes, only quotes around it.
+fn quote_into(args: []str, dst: ?*u8) -> i64 {
+    var n: i64 = 0
+    loop k in 0..args.len {
+        let a = args[k]
+        if k > 0 {
+            n = put(dst, n, ' ')
+        }
+        let quoted = needs_quotes(a)
+        if quoted {
+            n = put(dst, n, '"')
+        }
+        if k == 0 || !quoted {
+            loop i in 0..a.len {
+                n = put(dst, n, a[i])
+            }
+        } else {
+            var i: i64 = 0
+            loop i < a.len {
+                var slashes: i64 = 0
+                loop i < a.len && a[i] == '\\' {
+                    slashes += 1
+                    i += 1
+                }
+                if i == a.len {
+                    // Before the closing quote: each doubled.
+                    n = put_backslashes(dst, n, slashes * 2)
+                } else if a[i] == '"' {
+                    // Before a quote: each doubled, and one more for the quote itself.
+                    n = put_backslashes(dst, n, slashes * 2 + 1)
+                    n = put(dst, n, '"')
+                    i += 1
+                } else {
+                    n = put_backslashes(dst, n, slashes)
+                    n = put(dst, n, a[i])
+                    i += 1
+                }
+            }
+        }
+        if quoted {
+            n = put(dst, n, '"')
+        }
+    }
+    return n
+}
+
+fn has_nul(t: str) -> bool {
+    loop i in 0..t.len {
+        if t[i] == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+/// `args` as one Windows command line, from `alloc`, each quoted so that the program's
+/// `env.args` (or a C program's `argv`) reads it back whole, a space, tab, quote or backslash
+/// in it kept, and an empty one kept as empty. Null when there is no program, when its name
+/// holds a quote (a name has no escapes), or when any argument holds a NUL.
+up fn command_line(args: []str, alloc: mem.Allocator) -> ?str {
+    if args.len == 0 {
+        return null
+    }
+    loop i in 0..args[0].len {
+        if args[0][i] == '"' {
+            return null
+        }
+    }
+    loop k in 0..args.len {
+        if has_nul(args[k]) {
+            return null
+        }
+    }
+    let n = quote_into(args, null)
+    let buf = mem.alloc_bytes(alloc, n + 1)
+    let _ = quote_into(args, buf)
+    buf[n] = 0
+    return buf[0..n]
+}
+
+// ---------------------------------------------------------------------------------
+// The environment
+// ---------------------------------------------------------------------------------
+
+// The name of an entry, up to its `=`: a name may begin with `=`, as Windows' own `=C:` do.
+fn env_name(e: str) -> str {
+    var i: i64 = if e.len > 0 { 1 } else { 0 }
+    loop i < e.len && e[i] != '=' {
+        i += 1
+    }
+    return e[0..i]
+}
+
+fn upper(c: u8) -> u8 {
+    return if c >= 'a' && c <= 'z' { c - 32 } else { c }
+}
+
+// Entries in the order Windows keeps them: by name, ASCII letters without regard to case.
+fn env_order(a: str, b: str) -> i64 {
+    let x = env_name(a)
+    let y = env_name(b)
+    var i: i64 = 0
+    loop i < x.len && i < y.len {
+        let d = (upper(x[i]) as i64) - (upper(y[i]) as i64)
+        if d != 0 {
+            return d
+        }
+        i += 1
+    }
+    return x.len - y.len
+}
+
+fn same_name(a: str, b: str) -> bool {
+    return env_order(a, b) == 0
+}
+
+// Whether `changes` holds an entry named as `e` is, from `from` on.
+fn named(changes: []str, from: i64, e: str) -> bool {
+    loop k in from..changes.len {
+        if same_name(changes[k], e) {
+            return true
+        }
+    }
+    return false
+}
+
+// `t` as UTF-16 with a NUL after it, from `a`; null for a NUL in it or bytes that are not UTF-8.
+fn wide(t: str, a: mem.Allocator) -> ?*u16 {
+    if has_nul(t) {
+        return null
+    }
+    let w = utf8.to_utf16(t, a) catch { return null }
+    let out = mem.alloc_array[u16](a, w.len + 1)
+    loop i in 0..w.len {
+        out[i] = w[i]
+    }
+    out[w.len] = 0
+    return out
+}
+
+// This process's environment with `changes` made, sorted, as the UTF-16 block CreateProcessW
+// takes, from `a`; null when an entry cannot be given to Windows. Of two changes to one name,
+// the later wins.
+fn env_block(changes: []str, a: mem.Allocator) -> ?*u16 {
+    var all = vec.Vec.new[str](a)
+    let parent = GetEnvironmentStringsW()
+    if parent != null {
+        var p = parent as *u16
+        loop p[0] != 0 {
+            var n: i64 = 0
+            loop p[n] != 0 {
+                n += 1
+            }
+            let e = mem.utf8_from_wide(p, n, a)
+            if !named(changes, 0, e) {
+                all.push(e)
+            }
+            p = &p[n + 1]
+        }
+        let _ = FreeEnvironmentStringsW(parent)
+    }
+    loop k in 0..changes.len {
+        let e = changes[k]
+        if has_nul(e) {
+            return null
+        }
+        // `NAME` alone takes the variable away; a later change to the same name wins.
+        if env_name(e).len < e.len && !named(changes, k + 1, e) {
+            all.push(e)
+        }
+    }
+    sort.stable[str](all.slice(), env_order, a)
+    var units: i64 = 1
+    loop k in 0..all.len {
+        let n = utf8.utf16_len(all.ptr[k]) catch { return null }
+        units += n + 1
+    }
+    if units < 2 {
+        units = 2
+    }
+    let block = mem.alloc_array[u16](a, units)
+    var at_unit: i64 = 0
+    loop k in 0..all.len {
+        let w = utf8.to_utf16(all.ptr[k], a) catch { return null }
+        loop i in 0..w.len {
+            block[at_unit + i] = w[i]
+        }
+        block[at_unit + w.len] = 0
+        at_unit += w.len + 1
+    }
+    loop at_unit < units {
+        block[at_unit] = 0
+        at_unit += 1
+    }
+    return block
+}
+
+// ---------------------------------------------------------------------------------
+// Starting a child
+// ---------------------------------------------------------------------------------
+
+// The child's ends of its three streams, and whether each was opened here (and so is closed
+// here once the child has its own).
+type Ends = {
+    theirs: [3]?*u8 = [null, null, null],
+    owned: [3]bool = [false, false, false],
+}
+
+fn close_ends(e: *Ends) {
+    loop i in 0..3 {
+        if e.owned[i] && e.theirs[i] != null {
+            let _ = shut(e.theirs[i])
+            e.owned[i] = false
+        }
+    }
+}
+
+// Close this side's pipe ends of a child that did not start.
+fn close_mine(c: *Child) {
+    if c.stdin != null { let _ = shut(c.stdin) }
+    if c.stdout != null { let _ = shut(c.stdout) }
+    if c.stderr != null { let _ = shut(c.stderr) }
+    c.stdin = null
+    c.stdout = null
+    c.stderr = null
+}
+
+// Make stream `i` (0 input, 1 output, 2 errors) as `how` says, the child's end in `e` and a
+// pipe's other end in `mine`. False when Windows refuses.
+fn make_stream(how: Stdio, i: i64, e: *Ends, mine: *?*u8) -> bool {
+    // SECURITY_ATTRIBUTES (24 bytes): nLength = 24, no descriptor, inherited.
+    var sa: [3]u64 = [24, 0, 1]
+    match how {
+        Stdio.Inherit => {
+            e.theirs[i] = GetStdHandle((-10 - i) as i32)
+        }
+        Stdio.Discard => {
+            var name: [4]u16 = ['N', 'U', 'L', 0]
+            // GENERIC_READ | GENERIC_WRITE, shared both ways, OPEN_EXISTING.
+            let h = CreateFileW(&name[0], 0xC0000000, 3, (&sa[0]) as *u8, 3, 0, null)
+            if h == null || (h as i64) == -1 {
+                return false
+            }
+            opened(1)
+            e.theirs[i] = h
+            e.owned[i] = true
+        }
+        Stdio.Pipe => {
+            var r: ?*u8 = null
+            var w: ?*u8 = null
+            if CreatePipe(&r, &w, (&sa[0]) as *u8, 0) == 0 {
+                return false
+            }
+            opened(2)
+            // The child reads its input and writes the rest; this side's end is not inherited,
+            // so the pipe ends when the child's does.
+            if i == 0 {
+                e.theirs[i] = r
+                mine.* = w
+            } else {
+                e.theirs[i] = w
+                mine.* = r
+            }
+            e.owned[i] = true
+            let _ = SetHandleInformation(mine.*, HANDLE_FLAG_INHERIT, 0)
+        }
+    }
+    return true
+}
+
+// Start the program of command line `line` (UTF-16 with a NUL, which Windows may change) with
+// working directory `dir` and environment block `env` (null for this process's), its streams as
+// `how` says. The child runs in a job of its own, so that `kill` stops what it starts too.
+fn launch(line: *u16, dir: ?*u16, env: ?*u16, how: [3]Stdio) -> Child ! ProcErr {
+    var child = Child { h_process: null, h_thread: null, pid: 0 }
+    var e = Ends {}
+    if !make_stream(how[0], 0, &e, &child.stdin) || !make_stream(how[1], 1, &e, &child.stdout) || !make_stream(how[2], 2, &e, &child.stderr) {
+        close_ends(&e)
+        close_mine(&child)
+        return err(ProcErr.PipeFailed)
+    }
+    // STARTUPINFOW (104 bytes): cb = 104, dwFlags at offset 60 (the high half of si[7]),
+    // hStdInput at si[10], hStdOutput at si[11], hStdError at si[12].
+    var si: [13]u64 = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    si[7] = STARTF_USESTDHANDLES << 32
+    si[10] = e.theirs[0] as u64
+    si[11] = e.theirs[1] as u64
+    si[12] = e.theirs[2] as u64
+    var pi = ProcessInfo {}
+    var flags = CREATE_SUSPENDED
+    if env != null {
+        flags = flags | CREATE_UNICODE_ENVIRONMENT
+    }
+    let started = CreateProcessW(null, line, null, null, 1, flags, env, dir, (&si[0]) as *u8, (&pi) as *u8)
+    // The child has its own copies of its ends now.
+    close_ends(&e)
+    if started == 0 {
+        close_mine(&child)
+        return err(ProcErr.SpawnFailed)
+    }
+    // The process's handle and its first thread's (BUG 265).
+    opened(2)
+    child.h_process = pi.h_process
+    child.h_thread = pi.h_thread
+    child.pid = pi.pid
+    // Into a job before it runs, so nothing it starts escapes one. Where Windows will not have it
+    // in one, `kill` stops the child alone.
+    let job = CreateJobObjectW(null, null)
+    if job != null {
+        opened(1)
+        if AssignProcessToJobObject(job, pi.h_process) != 0 {
+            child.job = job
+        } else {
+            let _ = shut(job)
+        }
+    }
+    let _ = ResumeThread(pi.h_thread)
+    return ok(child)
+}
+
+/// Start `c`, its streams as it says: a `Pipe` is written with `write_input` and read with
+/// `read_output` and `read_errors`. Wait for it with `wait` or `wait_for`, which give its handles
+/// back.
+up fn Command.spawn(c: *Command) -> Child ! ProcErr {
+    var scratch = mem.Arena.new(&mem.heap)
+    defer scratch.destroy()
+    let text = command_line(c.args, &scratch)
+    if text == null {
+        return err(ProcErr.BadCommand)
+    }
+    let line = wide(text, &scratch)
+    if line == null {
+        return err(ProcErr.BadCommand)
+    }
+    var dir: ?*u16 = null
+    let wanted_dir = c.dir
+    if wanted_dir != null {
+        dir = wide(wanted_dir, &scratch)
+        if dir == null {
+            return err(ProcErr.BadCommand)
+        }
+    }
+    var env: ?*u16 = null
+    let changes = c.env
+    if changes != null {
+        env = env_block(changes, &scratch)
+        if env == null {
+            return err(ProcErr.BadCommand)
+        }
+    }
+    var how: [3]Stdio = [c.stdin, c.stdout, c.stderr]
+    return launch(line, dir, env, how)
+}
+
+/// Start the program of command line `cmd`, passed to Windows as it is (quote it yourself, or use
+/// a `Command`), with this process's standard streams, directory and environment.
 up fn spawn(cmd: str) -> Child ! ProcErr {
     // A mutable NUL-terminated UTF-16 copy of the command line, as CreateProcessW asks for.
     let buf = mem.wide_temp(cmd)
@@ -71,44 +539,139 @@ up fn spawn(cmd: str) -> Child ! ProcErr {
         return err(ProcErr.SpawnFailed)
     }
     defer mem.free_temp(buf as ?*u8)
-
-    // STARTUPINFOA is 104 bytes on Win64 (13 * u64), with cb = 104 at offset 0
-    var si: [13]u64 = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    var pi = ProcessInfo {}
-
-    let ok_flag = CreateProcessW(
-        null,
-        buf,
-        null,
-        null,
-        1,
-        0,
-        null,
-        null,
-        (&si[0]) as *u8,
-        (&pi) as *u8,
-    )
-    if ok_flag == 0 {
-        return err(ProcErr.SpawnFailed)
-    }
-    return ok(Child {
-        h_process: pi.h_process,
-        h_thread: pi.h_thread,
-        pid: pi.pid,
-    })
+    var how: [3]Stdio = [Stdio.Inherit, Stdio.Inherit, Stdio.Inherit]
+    return launch(buf, null, null, how)
 }
 
-up fn Child.wait(c: Child) -> i64 ! ProcErr {
-    defer CloseHandle(c.h_process)
-    defer CloseHandle(c.h_thread)
+// ---------------------------------------------------------------------------------
+// A running child
+// ---------------------------------------------------------------------------------
 
-    let w = WaitForSingleObject(c.h_process, INFINITE)
+/// Write `t` to the child's standard input (a `Pipe`): how many bytes it took, fewer when the
+/// child has stopped reading, 0 when its input is not a pipe or was closed.
+up fn Child.write_input(c: *Child, t: str) -> i64 {
+    if c.stdin == null {
+        return 0
+    }
+    var done: i64 = 0
+    loop done < t.len {
+        var wrote: u32 = 0
+        let part = if t.len - done > 0x40000000 { 0x40000000 } else { t.len - done }
+        if WriteFile(c.stdin, at(t.ptr, done), part as u32, &wrote, null) == 0 || wrote == 0 {
+            break
+        }
+        done += wrote as i64
+    }
+    return done
+}
+
+/// Close the child's standard input, so that it reads to its end.
+up fn Child.close_input(c: *Child) {
+    if c.stdin != null {
+        let _ = shut(c.stdin)
+        c.stdin = null
+    }
+}
+
+// Read from the pipe at `h` into `buf`: how many bytes, 0 at its end, when it is closed and
+// `h` made null.
+fn read_pipe(h: *?*u8, buf: []u8) -> i64 {
+    if h.* == null || buf.len == 0 {
+        return 0
+    }
+    var got: u32 = 0
+    let want = if buf.len > 0x40000000 { 0x40000000 } else { buf.len }
+    if ReadFile(h.*, buf.ptr, want as u32, &got, null) == 0 || got == 0 {
+        let _ = shut(h.*)
+        h.* = null
+        return 0
+    }
+    return got as i64
+}
+
+/// Read what the child wrote to its standard output (a `Pipe`) into `buf`: how many bytes, and 0
+/// at its end, once the child and everything it started have closed it. Read a pipe to its end,
+/// which gives it back.
+up fn Child.read_output(c: *Child, buf: []u8) -> i64 {
+    return read_pipe(&c.stdout, buf)
+}
+
+/// As `read_output`, from the child's standard error.
+up fn Child.read_errors(c: *Child, buf: []u8) -> i64 {
+    return read_pipe(&c.stderr, buf)
+}
+
+/// Stop the child and every process it started; the child ends with exit code 1. Wait for it
+/// afterwards, to give its handles back.
+up fn Child.kill(c: *Child) -> void ! ProcErr {
+    var done: i32 = 0
+    if c.job != null {
+        done = TerminateJobObject(c.job, KILLED)
+    } else {
+        done = TerminateProcess(c.h_process, KILLED)
+    }
+    if done == 0 {
+        return err(ProcErr.KillFailed)
+    }
+    return ok()
+}
+
+// Give back the handles of a child that has ended: its process, thread, job and input. Pipes
+// from it are left to be read to their end, which gives them back.
+fn release(c: *Child) {
+    let _ = shut(c.h_process)
+    let _ = shut(c.h_thread)
+    if c.job != null {
+        let _ = shut(c.job)
+        c.job = null
+    }
+    c.close_input()
+    c.h_process = null
+    c.h_thread = null
+}
+
+fn exit_code(c: *Child) -> i64 {
+    var code: u32 = 0
+    let _ = GetExitCodeProcess(c.h_process, &code)
+    return code as i64
+}
+
+/// Wait up to `ms` milliseconds for the child to end: its exit code, its handles given back as
+/// `wait` gives them, or null when it is still running, its handles kept, to wait again or kill.
+up fn Child.wait_for(c: *Child, ms: i64) -> ?i64 ! ProcErr {
+    let limit = if ms < 0 { 0 } else if ms >= 0xFFFFFFFE { 0xFFFFFFFE } else { ms }
+    let w = WaitForSingleObject(c.h_process, limit as u32)
+    if w == WAIT_TIMEOUT {
+        return ok(null)
+    }
     if w != 0 {
         return err(ProcErr.WaitFailed)
     }
-    var code: u32 = 0
-    GetExitCodeProcess(c.h_process, &code)
-    return ok(code as i64)
+    let code = exit_code(c)
+    release(c)
+    return ok(code)
+}
+
+/// Wait for the child to end: its exit code. Gives back its handles and closes its input; pipes
+/// from it are left to be read to their end.
+up fn Child.wait(c: Child) -> i64 ! ProcErr {
+    var k = c
+    let w = WaitForSingleObject(k.h_process, INFINITE)
+    if w != 0 {
+        release(&k)
+        return err(ProcErr.WaitFailed)
+    }
+    let code = exit_code(&k)
+    release(&k)
+    return ok(code)
+}
+
+/// Run `c` to its end, its streams as it says (a `Pipe` here is read and written by nobody, and
+/// its input is closed at once): its exit code.
+up fn Command.run(c: *Command) -> i64 ! ProcErr {
+    var child = try c.spawn()
+    child.close_input()
+    return child.wait()
 }
 
 up fn run(cmd: str) -> i64 ! ProcErr {
@@ -116,93 +679,135 @@ up fn run(cmd: str) -> i64 ! ProcErr {
     return child.wait()
 }
 
-up fn capture(cmd: str, arena: mem.Allocator) -> Output ! ProcErr {
-    // SECURITY_ATTRIBUTES (24 bytes): nLength=24, lpSecurityDescriptor=null, bInheritHandle=1
-    var sa: [3]u64 = [24, 0, 1]
-    var h_read: ?*u8 = null
-    var h_write: ?*u8 = null
-    if CreatePipe(&h_read, &h_write, (&sa[0]) as *u8, 0) == 0 {
-        return err(ProcErr.PipeFailed)
-    }
-    // Prevent child from inheriting the read end so EOF arrives when child exits
-    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0)
+// ---------------------------------------------------------------------------------
+// Capturing
+// ---------------------------------------------------------------------------------
 
-    // A mutable NUL-terminated UTF-16 copy of the command line, as CreateProcessW asks for.
+// All that comes through the pipe at `h` to its end, straight into a buffer from `a` grown in
+// place where it can be, with a NUL after it. The pipe is given back.
+fn read_into(h: *?*u8, a: mem.Allocator) -> str {
+    var cap: i64 = 4096
+    var buf = mem.alloc_bytes(a, cap)
+    var len: i64 = 0
+    loop {
+        if cap - len < 1024 {
+            let bigger = cap * 2
+            if !a.resize(buf, cap as u64, bigger as u64, 8) {
+                let moved = mem.alloc_bytes(a, bigger)
+                mem.copy_bytes(moved, buf, len)
+                a.free(buf, cap as u64, 8)
+                buf = moved
+            }
+            cap = bigger
+        }
+        // One byte kept for the NUL.
+        let got = read_pipe(h, mem.view[u8](at(buf, len), cap - len - 1))
+        if got == 0 {
+            break
+        }
+        len += got
+    }
+    buf[len] = 0
+    return buf[0..len]
+}
+
+// A child's errors read on a thread of their own, into an arena only that thread uses.
+type Drain = {
+    h: ?*u8,
+    space: mem.Arena,
+    text: str = "",
+}
+
+fn drain(d: *Drain) -> u32 {
+    d.text = read_into(&d.h, &d.space)
+    return 0
+}
+
+// A child's input written on a thread of its own, then closed.
+type Feed = {
+    child: *Child,
+    input: str,
+}
+
+fn feed(f: *Feed) -> u32 {
+    let _ = f.child.write_input(f.input)
+    f.child.close_input()
+    return 0
+}
+
+// A child killed when it runs past its limit.
+type Watch = {
+    child: *Child,
+    ms: i64,
+    killed: bool = false,
+}
+
+fn watch(w: *Watch) -> u32 {
+    let limit = if w.ms >= 0xFFFFFFFE { 0xFFFFFFFE } else { w.ms }
+    if WaitForSingleObject(w.child.h_process, limit as u32) == WAIT_TIMEOUT {
+        w.child.kill() catch { return 1 }
+        w.killed = true
+    }
+    return 0
+}
+
+/// Run `c` to its end, feeding it `input` and collecting its standard output and standard error
+/// apart, as text from `arena` (the command's own `stdin`, `stdout` and `stderr` are not used:
+/// all three are pipes here). Past `limit_ms` milliseconds (none when 0) the child and what it
+/// started are killed and `timed_out` set, with what they wrote until then. Its output is read
+/// until every process holding it has closed it.
+up fn Command.capture(c: *Command, input: str, limit_ms: i64, arena: mem.Allocator) -> Output ! ProcErr {
+    var cmd = c.*
+    cmd.stdin = Stdio.Pipe
+    cmd.stdout = Stdio.Pipe
+    cmd.stderr = Stdio.Pipe
+    var child = try cmd.spawn()
+    // Its errors and its input on threads of their own, so that neither pipe filling up stops
+    // the other; its output read here.
+    var errors = Drain { h: child.stderr, space: mem.Arena.new(&mem.heap) }
+    defer errors.space.destroy()
+    child.stderr = null
+    let te = sync.spawn[Drain](drain, &errors)
+    var f = Feed { child: &child, input: input }
+    let tf = sync.spawn[Feed](feed, &f)
+    var w = Watch { child: &child, ms: limit_ms }
+    var tw = sync.Thread { handle: null }
+    if limit_ms > 0 {
+        tw = sync.spawn[Watch](watch, &w)
+    }
+    let out = read_into(&child.stdout, arena)
+    te.join()
+    tf.join()
+    if limit_ms > 0 {
+        tw.join()
+    }
+    let code = try child.wait()
+    let err_text = mem.alloc_bytes(arena, errors.text.len + 1)
+    mem.copy_bytes(err_text, errors.text.ptr, errors.text.len)
+    err_text[errors.text.len] = 0
+    return ok(Output {
+        exit_code: code,
+        stdout: out,
+        stderr: err_text[0..errors.text.len],
+        timed_out: w.killed,
+    })
+}
+
+/// Run the program of command line `cmd` (passed as it is) to its end, collecting its standard
+/// output as text from `arena`; its errors go to this process's.
+up fn capture(cmd: str, arena: mem.Allocator) -> Output ! ProcErr {
     let buf = mem.wide_temp(cmd)
     if buf == null {
-        CloseHandle(h_read)
-        CloseHandle(h_write)
         return err(ProcErr.SpawnFailed)
     }
     defer mem.free_temp(buf as ?*u8)
-
-    // STARTUPINFOW (104 bytes): cb=104, dwFlags at offset 60 (high u32 of si[7]),
-    // hStdInput at si[10], hStdOutput at si[11], hStdError at si[12]
-    var si: [13]u64 = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    si[7] = STARTF_USESTDHANDLES << 32
-    si[10] = GetStdHandle(-10) as u64
-    si[11] = h_write as u64
-    si[12] = GetStdHandle(-12) as u64
-
-    var pi = ProcessInfo {}
-    let ok_flag = CreateProcessW(
-        null,
-        buf,
-        null,
-        null,
-        1,
-        0,
-        null,
-        null,
-        (&si[0]) as *u8,
-        (&pi) as *u8,
-    )
-    // Close parent's write handle immediately regardless of spawn outcome
-    CloseHandle(h_write)
-    if ok_flag == 0 {
-        CloseHandle(h_read)
-        return err(ProcErr.SpawnFailed)
-    }
-
-    var acc = vec.Vec.new[u8](&mem.heap)
-    defer acc.free()
-
-    let chunk = mem.alloc_temp(4096)
-    defer mem.free_temp(chunk)
-
-    loop {
-        var got: u32 = 0
-        let rd = ReadFile(h_read, chunk, 4096, &got, null)
-        if rd == 0 || got == 0 {
-            break
-        }
-        var i: i64 = 0
-        let n = got as i64
-        loop i < n {
-            acc.push(chunk[i])
-            i += 1
-        }
-    }
-    CloseHandle(h_read)
-
-    let child = Child {
-        h_process: pi.h_process,
-        h_thread: pi.h_thread,
-        pid: pi.pid,
-    }
+    var how: [3]Stdio = [Stdio.Inherit, Stdio.Pipe, Stdio.Inherit]
+    var child = try launch(buf, null, null, how)
+    let out = read_into(&child.stdout, arena)
     let code = try child.wait()
-
-    let out_buf = mem.alloc_bytes(arena, acc.len + 1)
-    var k: i64 = 0
-    loop k < acc.len {
-        out_buf[k] = acc.ptr[k]
-        k += 1
-    }
-    out_buf[acc.len] = 0
-
     return ok(Output {
         exit_code: code,
-        stdout: out_buf[0..acc.len],
+        stdout: out,
     })
 }
 
@@ -287,4 +892,88 @@ test "proc capture stdout pipe" {
     defer arena.destroy()
     assert(error_of(run_cap(&arena)) == null)
     assert(same_text(printed(), "hello_from_pipe\n"))
+}
+
+test "a command line keeps every argument whole" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    // A backslash stands for itself unless a quote follows it: in a quoted argument the closing
+    // quote does, so a trailing one is doubled there and not where nothing is quoted.
+    var args: [8]str = ["C:\\Program Files\\x.exe", "plain", "a b", "", "say \"hi\"", "end\\", "end \\", "mid\\\"q"]
+    let line = command_line(args[0..8], &arena)
+    assert(line != null)
+    let want = "\"C:\\Program Files\\x.exe\" plain \"a b\" \"\" \"say \\\"hi\\\"\" end\\ \"end \\\\\" \"mid\\\\\\\"q\""
+    assert(s.eq(line, want))
+    var none: [1]str = ["a\"b"]
+    assert(command_line(args[0..0], &arena) == null && command_line(none[0..1], &arena) == null)
+}
+
+test fn capture_of(c: *Command, input: str, ms: i64, arena: *mem.Arena) -> Output {
+    return c.capture(input, ms, arena) catch { Output { exit_code: -1, stdout: "" } }
+}
+
+test "a command's output, errors and input apart" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var a: [3]str = ["cmd.exe", "/c", "echo out& echo err 1>&2& exit 5"]
+    var c = Command { args: a[0..3] }
+    let o = capture_of(&c, "", 0, &arena)
+    assert(o.exit_code == 5 && !o.timed_out)
+    assert(s.eq(s.trim(o.stdout), "out") && s.eq(s.trim(o.stderr), "err"))
+    var f: [2]str = ["findstr.exe", "x"]
+    var fc = Command { args: f[0..2] }
+    let found = capture_of(&fc, "ax\r\nb\r\ncx\r\n", 0, &arena)
+    assert(found.exit_code == 0 && s.eq(found.stdout, "ax\r\ncx\r\n"))
+}
+
+test "a command's directory and environment" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var a: [3]str = ["cmd.exe", "/c", "cd"]
+    var c = Command { args: a[0..3], dir: "C:\\Windows" }
+    assert(s.eq(s.trim(capture_of(&c, "", 0, &arena).stdout), "C:\\Windows"))
+    var e: [3]str = ["cmd.exe", "/c", "echo [%STRATA_PROC_TEST%]"]
+    var set: [1]str = ["STRATA_PROC_TEST=hello there"]
+    var ec = Command { args: e[0..3], env: set[0..1] }
+    assert(s.eq(s.trim(capture_of(&ec, "", 0, &arena).stdout), "[hello there]"))
+    // Set, then taken away: the later change wins, and cmd leaves the name as it is.
+    var gone: [2]str = ["STRATA_PROC_TEST=1", "STRATA_PROC_TEST"]
+    ec.env = gone[0..2]
+    assert(s.eq(s.trim(capture_of(&ec, "", 0, &arena).stdout), "[%STRATA_PROC_TEST%]"))
+}
+
+test "a child past its limit is killed, with what it started" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    // cmd starts ping, which would hold the output open for 30 seconds if it were left running.
+    var a: [3]str = ["cmd.exe", "/c", "echo started& ping -n 30 127.0.0.1 >nul"]
+    var c = Command { args: a[0..3] }
+    let o = capture_of(&c, "", 300, &arena)
+    assert(o.timed_out && o.exit_code == 1 && s.eq(s.trim(o.stdout), "started"))
+    c.stdout = Stdio.Discard
+    var child = c.spawn() catch { return }
+    let early = child.wait_for(50) catch { -2 }
+    assert(early == null)
+    child.kill() catch { assert(false) }
+    let code = child.wait() catch { -1 }
+    assert(code == 1)
+}
+
+test "a command that cannot be given to Windows is refused" {
+    var one: [1]str = ["cmd.exe"]
+    var c = Command { args: one[0..0] }
+    var refused = false
+    let _ = c.run() catch |e| {
+        refused = e == ProcErr.BadCommand
+        0
+    }
+    assert(refused)
+    var a: [2]str = ["cmd.exe", "a\x00b"]
+    c.args = a[0..2]
+    refused = false
+    let _ = c.run() catch |e| {
+        refused = e == ProcErr.BadCommand
+        0
+    }
+    assert(refused)
 }

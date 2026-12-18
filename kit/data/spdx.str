@@ -1,0 +1,888 @@
+//! SPDX licence expressions, as SPDX's specification gives them (its annex on licence
+//! expressions): `MIT`, `MIT OR Apache-2.0`, `GPL-2.0-or-later WITH Classpath-exception-2.0`,
+//! `(MIT OR Apache-2.0) AND BSD-3-Clause`, `LGPL-2.1+`, `LicenseRef-mine`.
+//!
+//! - `parse(text, alloc)` reads an expression into an `Expr`, checking every licence and
+//!   exception against the SPDX License List (`kit.data.spdx_data`, made by `tools/gen_spdx.py`)
+//!   and writing each as the list does (`mit` is `MIT`). `WITH` binds tighter than `AND`, and
+//!   `AND` tighter than `OR`; the operators are written in upper or lower case, not mixed.
+//! - `Expr.format(alloc)` writes an expression back, in that form, with only the parentheses it
+//!   needs.
+//! - `license(id)` and `exception(id)` say what the list knows of one: its name, and whether it
+//!   is deprecated, approved by the OSI, or free by the FSF.
+//! - `permits(allowed, used)`: whether a project that accepts any licence of `allowed` may use
+//!   code offered under `used`, choosing among its `OR`s. A licence with `+` or `-or-later` stands
+//!   for its version and every later one of the same licence; an exception must be accepted as
+//!   written. This is what the expressions say, not legal advice on combining licences.
+
+use std.mem
+use std.str
+use std.vec
+use kit.data.spdx_data as data
+test use std.testing
+
+/// What went wrong reading an expression.
+up type Why =
+    | Empty
+    | Expected
+    | UnknownLicense
+    | UnknownException
+    | MixedCase
+    | TooDeep
+
+/// Why an expression could not be read, and the byte of the text where.
+up type SpdxError = {
+    why: Why,
+    at: i64,
+}
+
+/// The error said in words.
+up fn SpdxError.describe(e: SpdxError) -> str {
+    return match e.why {
+        Why.Empty => "the expression is empty"
+        Why.Expected => "a licence, an operator or a parenthesis was expected here"
+        Why.UnknownLicense => "this is not a licence on the SPDX License List"
+        Why.UnknownException => "this is not an exception on the SPDX License List"
+        Why.MixedCase => "an operator is written in upper case or lower case, not mixed"
+        Why.TooDeep => "parentheses are nested more than 100 deep"
+    }
+}
+
+/// What a node of an expression is.
+up type Kind =
+    | License
+    | And
+    | Or
+
+/// A node of an expression: a licence, with `plus` for `+` or `-or-later` written as `+`, and the
+/// exception after `WITH` (empty for none); or `AND` or `OR` of the nodes `left` and `right`.
+up type Node = {
+    kind: Kind,
+    id: str = "",
+    plus: bool = false,
+    exception: str = "",
+    left: i64 = -1,
+    right: i64 = -1,
+}
+
+/// A licence expression: its nodes, and which is the whole. Its text is the table's or the text
+/// it was read from, which must outlive it.
+up type Expr = {
+    nodes: vec.Vec[Node],
+    root: i64,
+}
+
+/// Give back the expression's nodes.
+up fn Expr.free(e: *Expr) {
+    e.nodes.free()
+}
+
+/// What the SPDX License List says of a licence.
+up type License = {
+    id: str,
+    name: str,
+    deprecated: bool,
+    osi: bool,
+    fsf: bool,
+}
+
+/// What the SPDX License List says of an exception.
+up type Exception = {
+    id: str,
+    name: str,
+    deprecated: bool,
+}
+
+/// The version of the SPDX License List this kit knows, and its date.
+up fn list_version() -> str {
+    return data.list_version
+}
+
+up fn list_date() -> str {
+    return data.list_date
+}
+
+// ------------------------------------------------------------------ the list
+
+fn lower(c: u8) -> u8 {
+    return if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+// `a` against `b`, upper and lower case alike: negative, zero or positive.
+fn cmp_ci(a: str, b: str) -> i64 {
+    var i: i64 = 0
+    loop i < a.len && i < b.len {
+        let x = lower(a[i])
+        let y = lower(b[i])
+        if x != y {
+            return if x < y { -1 } else { 1 }
+        }
+        i += 1
+    }
+    return a.len - b.len
+}
+
+// Entry `i` of a table of `count` words run together in `words`, starting where `at` says.
+fn license_word(words: str, i: i64) -> str {
+    return words[data.license_ids_at[i] as i64..data.license_ids_at[i + 1] as i64]
+}
+
+fn license_name_of(i: i64) -> str {
+    return data.license_names[data.license_names_at[i] as i64..data.license_names_at[i + 1] as i64]
+}
+
+fn exception_word(i: i64) -> str {
+    return data.exception_ids[data.exception_ids_at[i] as i64..data.exception_ids_at[i + 1] as i64]
+}
+
+fn exception_name_of(i: i64) -> str {
+    return data.exception_names[data.exception_names_at[i] as i64..data.exception_names_at[i + 1] as i64]
+}
+
+// The index of licence `id` in the list, upper and lower case alike, or -1.
+fn license_index(id: str) -> i64 {
+    var lo: i64 = 0
+    var hi = data.license_count
+    loop lo < hi {
+        let mid = (lo + hi) / 2
+        let c = cmp_ci(license_word(data.license_ids, mid), id)
+        if c == 0 {
+            return mid
+        }
+        if c < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return -1
+}
+
+// The index of exception `id` in the list, upper and lower case alike, or -1.
+fn exception_index(id: str) -> i64 {
+    var lo: i64 = 0
+    var hi = data.exception_count
+    loop lo < hi {
+        let mid = (lo + hi) / 2
+        let c = cmp_ci(exception_word(mid), id)
+        if c == 0 {
+            return mid
+        }
+        if c < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return -1
+}
+
+/// What the list says of licence `id` (upper and lower case alike), or null if it is not on it.
+up fn license(id: str) -> ?License {
+    let i = license_index(id)
+    if i < 0 {
+        return null
+    }
+    let f = data.license_flags[i]
+    return License { id: license_word(data.license_ids, i), name: license_name_of(i), deprecated: (f & 1) != 0, osi: (f & 2) != 0, fsf: (f & 4) != 0 }
+}
+
+/// What the list says of exception `id` (upper and lower case alike), or null if it is not on it.
+up fn exception(id: str) -> ?Exception {
+    let i = exception_index(id)
+    if i < 0 {
+        return null
+    }
+    return Exception { id: exception_word(i), name: exception_name_of(i), deprecated: (data.exception_flags[i] & 1) != 0 }
+}
+
+// ------------------------------------------------------------------ reading
+
+type Reader = {
+    text: str,
+    pos: i64,
+    nodes: *vec.Vec[Node],
+    depth: i64 = 0,
+}
+
+// How deep parentheses may nest: enough for any licence, and far from the end of the stack.
+let MAX_DEPTH: i64 = 100
+
+fn is_id_char(c: u8) -> bool {
+    return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == ':'
+}
+
+fn skip_spaces(r: *Reader) {
+    loop r.pos < r.text.len && (r.text[r.pos] == ' ' || r.text[r.pos] == '\t' || r.text[r.pos] == '\n' || r.text[r.pos] == '\r') {
+        r.pos += 1
+    }
+}
+
+// The word at the reader, after any spaces, taken.
+fn take_word(r: *Reader) -> str {
+    skip_spaces(r)
+    let start = r.pos
+    loop r.pos < r.text.len && is_id_char(r.text[r.pos]) {
+        r.pos += 1
+    }
+    return r.text[start..r.pos]
+}
+
+// Whether the word at the reader is the operator `upper` (or its lower case), taking it if so;
+// an error if it is the operator in mixed case.
+fn take_operator(r: *Reader, upper: str) -> bool ! SpdxError {
+    let back = r.pos
+    let w = take_word(r)
+    if cmp_ci(w, upper) != 0 {
+        r.pos = back
+        return ok(false)
+    }
+    var all_upper = true
+    var all_lower = true
+    loop i, c in w {
+        if c >= 'a' && c <= 'z' {
+            all_upper = false
+        }
+        if c >= 'A' && c <= 'Z' {
+            all_lower = false
+        }
+    }
+    if !all_upper && !all_lower {
+        return err(SpdxError { why: Why.MixedCase, at: r.pos - w.len })
+    }
+    return ok(true)
+}
+
+fn is_operator(w: str) -> bool {
+    return cmp_ci(w, "AND") == 0 || cmp_ci(w, "OR") == 0 || cmp_ci(w, "WITH") == 0
+}
+
+fn add(r: *Reader, n: Node) -> i64 {
+    r.nodes.push(n)
+    return r.nodes.len - 1
+}
+
+// The part of a `DocumentRef-…:` reference after the colon, or the word itself.
+fn after_document(w: str) -> str {
+    if !str.starts_with(w, "DocumentRef-") {
+        return w
+    }
+    loop i, c in w {
+        if c == ':' {
+            return w[i + 1..w.len]
+        }
+    }
+    return ""
+}
+
+// The three readers call one another, for parentheses.
+snode reader {
+    // A licence, with any `+` and `WITH`, or an expression in parentheses.
+    fn read_simple(r: *Reader) -> i64 ! SpdxError {
+        skip_spaces(r)
+        if r.pos < r.text.len && r.text[r.pos] == '(' {
+            if r.depth >= MAX_DEPTH {
+                return err(SpdxError { why: Why.TooDeep, at: r.pos })
+            }
+            r.pos += 1
+            r.depth += 1
+            let inner = try read_or(r)
+            r.depth -= 1
+            skip_spaces(r)
+            if r.pos >= r.text.len || r.text[r.pos] != ')' {
+                return err(SpdxError { why: Why.Expected, at: r.pos })
+            }
+            r.pos += 1
+            return ok(inner)
+        }
+        let start = r.pos
+        let w = take_word(r)
+        if w.len == 0 || is_operator(w) {
+            return err(SpdxError { why: Why.Expected, at: start })
+        }
+        var node = Node { kind: Kind.License }
+        if str.starts_with(after_document(w), "LicenseRef-") && after_document(w).len > 11 {
+            node.id = w
+        } else {
+            let i = license_index(w)
+            if i < 0 {
+                return err(SpdxError { why: Why.UnknownLicense, at: start })
+            }
+            node.id = license_word(data.license_ids, i)
+            if r.pos < r.text.len && r.text[r.pos] == '+' {
+                node.plus = true
+                r.pos += 1
+            }
+        }
+        if try take_operator(r, "WITH") {
+            skip_spaces(r)
+            let at = r.pos
+            let x = take_word(r)
+            if x.len == 0 || is_operator(x) {
+                return err(SpdxError { why: Why.Expected, at: at })
+            }
+            if str.starts_with(after_document(x), "AdditionRef-") && after_document(x).len > 12 {
+                node.exception = x
+            } else {
+                let j = exception_index(x)
+                if j < 0 {
+                    return err(SpdxError { why: Why.UnknownException, at: at })
+                }
+                node.exception = exception_word(j)
+            }
+        }
+        return ok(add(r, node))
+    }
+
+    fn read_and(r: *Reader) -> i64 ! SpdxError {
+        var left = try read_simple(r)
+        loop try take_operator(r, "AND") {
+            let right = try read_simple(r)
+            left = add(r, Node { kind: Kind.And, left: left, right: right })
+        }
+        return ok(left)
+    }
+
+    fn read_or(r: *Reader) -> i64 ! SpdxError {
+        var left = try read_and(r)
+        loop try take_operator(r, "OR") {
+            let right = try read_and(r)
+            left = add(r, Node { kind: Kind.Or, left: left, right: right })
+        }
+        return ok(left)
+    }
+}
+
+/// The expression in `text`, its nodes from `alloc`; `text` must outlive it.
+up fn parse(text: str, alloc: mem.Allocator) -> Expr ! SpdxError {
+    var nodes = vec.Vec.new[Node](alloc)
+    var r = Reader { text: text, pos: 0, nodes: &nodes }
+    skip_spaces(&r)
+    if r.pos >= text.len {
+        return err(SpdxError { why: Why.Empty, at: 0 })
+    }
+    let root = read_or(&r) catch |e| {
+        nodes.free()
+        return err(e)
+    }
+    skip_spaces(&r)
+    if r.pos < text.len {
+        nodes.free()
+        return err(SpdxError { why: Why.Expected, at: r.pos })
+    }
+    return ok(Expr { nodes: nodes, root: root })
+}
+
+// ------------------------------------------------------------------ writing
+
+// Write `s` at `out[at..]` when there is an `out`; the position after it either way.
+fn put(out: ?*u8, at: i64, s: str) -> i64 {
+    if out != null {
+        loop i, c in s {
+            out[at + i] = c
+        }
+    }
+    return at + s.len
+}
+
+// Node `i` written at `out[at..]` (only measured without an `out`); the position after it.
+fn emit(e: *Expr, i: i64, out: ?*u8, at: i64) -> i64 {
+    let n = e.nodes.ptr[i]
+    return match n.kind {
+        Kind.License => {
+            var p = put(out, at, n.id)
+            if n.plus {
+                p = put(out, p, "+")
+            }
+            if n.exception.len > 0 {
+                p = put(out, p, " WITH ")
+                p = put(out, p, n.exception)
+            }
+            p
+        }
+        Kind.And => {
+            // An `OR` inside an `AND` keeps its parentheses.
+            var p = at
+            let l_or = match e.nodes.ptr[n.left].kind {
+                Kind.Or => true
+                _ => false
+            }
+            let r_or = match e.nodes.ptr[n.right].kind {
+                Kind.Or => true
+                _ => false
+            }
+            if l_or {
+                p = put(out, p, "(")
+            }
+            p = emit(e, n.left, out, p)
+            if l_or {
+                p = put(out, p, ")")
+            }
+            p = put(out, p, " AND ")
+            if r_or {
+                p = put(out, p, "(")
+            }
+            p = emit(e, n.right, out, p)
+            if r_or {
+                p = put(out, p, ")")
+            }
+            p
+        }
+        Kind.Or => {
+            var p = emit(e, n.left, out, at)
+            p = put(out, p, " OR ")
+            // A right-hand `OR` was written in parentheses, as `OR` groups from the left.
+            let r_or = match e.nodes.ptr[n.right].kind {
+                Kind.Or => true
+                _ => false
+            }
+            if r_or {
+                p = put(out, p, "(")
+            }
+            p = emit(e, n.right, out, p)
+            if r_or {
+                p = put(out, p, ")")
+            }
+            p
+        }
+    }
+}
+
+/// The expression written as the list writes its licences, with only the parentheses it needs,
+/// in exactly as many bytes as it takes from `alloc`: give it back with
+/// `mem.free_array[u8](alloc, s.ptr, s.len)`.
+up fn Expr.format(e: *Expr, alloc: mem.Allocator) -> str {
+    let n = emit(e, e.root, null, 0)
+    let out = mem.alloc_array[u8](alloc, n)
+    let _ = emit(e, e.root, out, 0)
+    return out[0..n]
+}
+
+/// Whether the expression names a licence or exception the list has deprecated, such as
+/// `GPL-2.0` (now `GPL-2.0-only`).
+up fn Expr.uses_deprecated(e: *Expr) -> bool {
+    loop i in 0..e.nodes.len {
+        let n = e.nodes.ptr[i]
+        let is_license = match n.kind {
+            Kind.License => true
+            _ => false
+        }
+        if is_license {
+            let l = license(n.id)
+            if l != null && l.deprecated {
+                return true
+            }
+            if n.exception.len > 0 {
+                let x = exception(n.exception)
+                if x != null && x.deprecated {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// ------------------------------------------------------------------ permitting
+
+// A licence as a family and a version: `GPL-2.0-or-later` is `GPL`, `2.0` and later ones;
+// `Apache-2.0` is `Apache`, `2.0`; `MIT` has no version.
+type Versioned = {
+    family: str,
+    version: str,
+    later: bool,
+}
+
+fn is_version(s: str) -> bool {
+    if s.len == 0 || s[0] < '0' || s[0] > '9' {
+        return false
+    }
+    loop i, c in s {
+        if !(c >= '0' && c <= '9' || c == '.') {
+            return false
+        }
+    }
+    return true
+}
+
+fn versioned(id: str, plus: bool) -> Versioned {
+    var base = id
+    var later = plus
+    if base.len > 9 && cmp_ci(base[base.len - 9..base.len], "-or-later") == 0 {
+        base = base[0..base.len - 9]
+        later = true
+    } else if base.len > 5 && cmp_ci(base[base.len - 5..base.len], "-only") == 0 {
+        base = base[0..base.len - 5]
+    }
+    var cut: i64 = -1
+    loop i, c in base {
+        if c == '-' {
+            cut = i
+        }
+    }
+    if cut > 0 && is_version(base[cut + 1..base.len]) {
+        return Versioned { family: base[0..cut], version: base[cut + 1..base.len], later: later }
+    }
+    return Versioned { family: base, version: "", later: later }
+}
+
+// The next number of a dotted version at `*at`, moving past it and its dot; 0 past the end.
+fn next_number(v: str, at: *i64) -> i64 {
+    var n: i64 = 0
+    loop at.* < v.len && v[at.*] != '.' {
+        n = n * 10 + (v[at.*] - '0') as i64
+        at.* += 1
+    }
+    if at.* < v.len {
+        at.* += 1
+    }
+    return n
+}
+
+// Dotted version `a` against `b`, by number: negative, zero or positive.
+fn cmp_version(a: str, b: str) -> i64 {
+    var i: i64 = 0
+    var j: i64 = 0
+    loop i < a.len || j < b.len {
+        let x = next_number(a, &i)
+        let y = next_number(b, &j)
+        if x != y {
+            return x - y
+        }
+    }
+    return 0
+}
+
+// Whether accepting licence `a` lets code under licence `u` be used: the same licence, or a
+// version both allow, with the same exception.
+fn leaf_permits(a: Node, u: Node) -> bool {
+    if !str.eq(a.exception, u.exception) {
+        return false
+    }
+    let va = versioned(a.id, a.plus)
+    let vu = versioned(u.id, u.plus)
+    if !str.eq(va.family, vu.family) {
+        return false
+    }
+    if va.version.len == 0 || vu.version.len == 0 {
+        return va.version.len == vu.version.len
+    }
+    let c = cmp_version(va.version, vu.version)
+    if va.later && vu.later {
+        return true
+    }
+    if vu.later {
+        return c >= 0
+    }
+    if va.later {
+        return c <= 0
+    }
+    return c == 0
+}
+
+fn node_permits(allowed: *Expr, used: *Expr, i: i64) -> bool {
+    let n = used.nodes.ptr[i]
+    return match n.kind {
+        Kind.And => node_permits(allowed, used, n.left) && node_permits(allowed, used, n.right)
+        Kind.Or => node_permits(allowed, used, n.left) || node_permits(allowed, used, n.right)
+        Kind.License => {
+            var found = false
+            loop j in 0..allowed.nodes.len {
+                let a = allowed.nodes.ptr[j]
+                let is_license = match a.kind {
+                    Kind.License => true
+                    _ => false
+                }
+                if is_license && leaf_permits(a, n) {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+    }
+}
+
+/// Whether a project that accepts any licence of `allowed` (its licences, whatever joins them)
+/// may use code offered under `used`, choosing one side of each of its `OR`s and keeping every
+/// side of each `AND`.
+up fn permits(allowed: *Expr, used: *Expr) -> bool {
+    return node_permits(allowed, used, used.root)
+}
+
+// ------------------------------------------------------------------ Tests
+
+// `text` read and written back.
+test fn round(text: str) -> str {
+    var e = parse(text, &testing.alloc) catch |x| {
+        panic(x.describe())
+    }
+    defer e.free()
+    return e.format(&testing.alloc)
+}
+
+test fn same(text: str, want: str) {
+    let got = round(text)
+    assert(str.eq(got, want))
+    mem.free_array[u8](&testing.alloc, got.ptr, got.len)
+}
+
+// Why `text` cannot be read, and where.
+test fn refused(text: str) -> SpdxError {
+    var e = parse(text, &testing.alloc) catch |x| {
+        return x
+    }
+    e.free()
+    panic("it was read")
+}
+
+test fn refused_as(text: str, why: str, at: i64) {
+    let e = refused(text)
+    assert(str.eq(e.describe(), why) && e.at == at)
+}
+
+test fn allows(allowed: str, used: str) -> bool {
+    var a = parse(allowed, &testing.alloc) catch |x| {
+        panic(x.describe())
+    }
+    defer a.free()
+    var u = parse(used, &testing.alloc) catch |x| {
+        panic(x.describe())
+    }
+    defer u.free()
+    return permits(&a, &u)
+}
+
+test "a licence is written as the list writes it" {
+    same("0bsd", "0BSD")
+    same("kazlib", "Kazlib")
+    same("arphic-1999", "Arphic-1999")
+    same("(GPL-2.0+)", "GPL-2.0+")
+    same("MIT WITH 389-exception", "MIT WITH 389-exception")
+    same("MIT", "MIT")
+    same("mit", "MIT")
+    same("  apache-2.0  ", "Apache-2.0")
+    same("lgpl-2.1+", "LGPL-2.1+")
+    same("GPL-2.0-or-later with classpath-exception-2.0", "GPL-2.0-or-later WITH Classpath-exception-2.0")
+}
+
+test "AND binds tighter than OR, and parentheses are kept only where they are needed" {
+    same("MIT OR Apache-2.0 AND BSD-3-Clause", "MIT OR Apache-2.0 AND BSD-3-Clause")
+    same("(MIT OR Apache-2.0) AND BSD-3-Clause", "(MIT OR Apache-2.0) AND BSD-3-Clause")
+    same("((MIT)) or (ISC and Zlib)", "MIT OR ISC AND Zlib")
+    same("MIT AND (ISC OR Zlib)", "MIT AND (ISC OR Zlib)")
+    same("MIT OR (ISC OR Zlib)", "MIT OR (ISC OR Zlib)")
+    var e = parse("MIT OR Apache-2.0 AND BSD-3-Clause", &testing.alloc) catch |x| {
+        panic(x.describe())
+    }
+    defer e.free()
+    let root = e.nodes.ptr[e.root]
+    assert(match root.kind {
+        Kind.Or => true
+        _ => false
+    })
+}
+
+test "references of a project's own are read as written" {
+    same("MIT WITH AdditionRef-x", "MIT WITH AdditionRef-x")
+    same("LicenseRef-a", "LicenseRef-a")
+    same("LicenseRef-mine", "LicenseRef-mine")
+    same("DocumentRef-spdx-tool-1.2:LicenseRef-MIT-Style-2", "DocumentRef-spdx-tool-1.2:LicenseRef-MIT-Style-2")
+    same("MIT WITH AdditionRef-extra", "MIT WITH AdditionRef-extra")
+}
+
+test "what cannot be read says why and where" {
+    refused_as("MIT WITH", "a licence, an operator or a parenthesis was expected here", 8)
+    refused_as("MIT WITH AdditionRef-", "this is not an exception on the SPDX License List", 9)
+    refused_as("WITH", "a licence, an operator or a parenthesis was expected here", 0)
+    refused_as("OR MIT", "a licence, an operator or a parenthesis was expected here", 0)
+    refused_as("MIT WITH AND", "a licence, an operator or a parenthesis was expected here", 9)
+    refused_as("", "the expression is empty", 0)
+    refused_as("   ", "the expression is empty", 0)
+    refused_as("MIT OR", "a licence, an operator or a parenthesis was expected here", 6)
+    refused_as("NotALicense", "this is not a licence on the SPDX License List", 0)
+    refused_as("MIT WITH Nope-1.0", "this is not an exception on the SPDX License List", 9)
+    refused_as("MIT And ISC", "an operator is written in upper case or lower case, not mixed", 4)
+    refused_as("(MIT OR ISC", "a licence, an operator or a parenthesis was expected here", 11)
+    refused_as("(MIT OR ISC) WITH Classpath-exception-2.0", "a licence, an operator or a parenthesis was expected here", 13)
+    refused_as("MIT ISC", "a licence, an operator or a parenthesis was expected here", 4)
+    refused_as("LicenseRef-", "this is not a licence on the SPDX License List", 0)
+    refused_as("DocumentRef-spdx-tool", "this is not a licence on the SPDX License List", 0)
+    var deep: [300]u8 = [0; 300]
+    loop i in 0..150 {
+        deep[i] = '('
+    }
+    refused_as(deep[0..150], "parentheses are nested more than 100 deep", 100)
+}
+
+test "the list says what it knows of a licence" {
+    // Deprecated, and neither approved by the OSI nor free by the FSF: each flag read alone.
+    let old_bzip = license("bzip2-1.0.5")
+    assert(old_bzip != null && old_bzip.deprecated && !old_bzip.osi && !old_bzip.fsf)
+    let zero = license("0bsd")
+    assert(zero != null && str.eq(zero.id, "0BSD") && str.eq(zero.name, "BSD Zero Clause License"))
+    let classpath = exception("Classpath-exception-2.0")
+    assert(classpath != null && str.eq(classpath.name, "Classpath exception 2.0"))
+    let beer = license("Beerware")
+    assert(beer != null && !beer.osi && !beer.fsf && str.eq(beer.name, "Beerware License"))
+    let wtf = license("WTFPL")
+    assert(wtf != null && !wtf.osi && wtf.fsf)
+    let first = exception("389-exception")
+    assert(first != null && str.eq(first.name, "389 Directory Server Exception"))
+    let nokia = exception("Nokia-Qt-exception-1.1")
+    assert(nokia != null && nokia.deprecated)
+    assert(exception("Nope-exception") == null)
+    let mit = license("mit")
+    assert(mit != null && str.eq(mit.id, "MIT") && str.eq(mit.name, "MIT License") && mit.osi && !mit.deprecated)
+    let old = license("GPL-2.0")
+    assert(old != null && old.deprecated)
+    assert(license("Not-A-License") == null)
+    let cp = exception("classpath-exception-2.0")
+    assert(cp != null && str.eq(cp.id, "Classpath-exception-2.0") && !cp.deprecated)
+    assert(list_version().len > 0 && list_date().len == 10)
+}
+
+test "every licence and exception on the list is found by its own name, in either case" {
+    loop i in 0..data.license_count {
+        let id = license_word(data.license_ids, i)
+        assert(license_index(id) == i)
+        if i > 0 {
+            assert(cmp_ci(license_word(data.license_ids, i - 1), id) < 0)
+        }
+    }
+    loop i in 0..data.exception_count {
+        assert(exception_index(exception_word(i)) == i)
+    }
+}
+
+test "a deprecated identifier is noticed" {
+    var x = parse("LGPL-2.1-only WITH Nokia-Qt-exception-1.1", &testing.alloc) catch |e| {
+        panic(e.describe())
+    }
+    defer x.free()
+    assert(x.uses_deprecated())
+    var e = parse("MIT OR GPL-2.0", &testing.alloc) catch |x| {
+        panic(x.describe())
+    }
+    defer e.free()
+    assert(e.uses_deprecated())
+    var f = parse("MIT OR GPL-2.0-only", &testing.alloc) catch |x| {
+        panic(x.describe())
+    }
+    defer f.free()
+    assert(!f.uses_deprecated())
+}
+
+test "a project permits code whose expression it can meet" {
+    assert(allows("MIT OR Apache-2.0", "MIT"))
+    assert(allows("MIT OR Apache-2.0", "Apache-2.0 AND MIT"))
+    assert(allows("MIT OR Apache-2.0", "MIT OR GPL-3.0-only"))
+    assert(!allows("MIT OR Apache-2.0", "GPL-3.0-only"))
+    assert(!allows("MIT OR Apache-2.0", "MIT AND GPL-3.0-only"))
+    assert(allows("ISC", "(MIT AND GPL-3.0-only) OR ISC"))
+}
+
+test "a later version is permitted where the expression allows one" {
+    assert(allows("GPL-2.0-or-later", "GPL-2.0-only"))
+    assert(allows("GPL-2.0-only", "GPL-2.0-or-later"))
+    assert(allows("NTP", "NTP"))
+    assert(!allows("NTP", "NTP-0"))
+    assert(!allows("NTP-0", "NTP"))
+    assert(allows("GPL-3.0-only", "GPL-2.0-or-later"))
+    assert(allows("GPL-3.0-only", "GPL-2.0+"))
+    assert(!allows("GPL-3.0-only", "GPL-2.0-only"))
+    assert(allows("GPL-2.0-or-later", "GPL-3.0-only"))
+    assert(!allows("GPL-2.0-or-later", "GPL-1.0-only"))
+    assert(allows("GPL-2.0-or-later", "GPL-3.0-or-later"))
+    assert(!allows("LGPL-2.1-only", "GPL-2.0-or-later"))
+    assert(allows("Apache-2.0", "Apache-2.0"))
+    assert(!allows("Apache-1.1", "Apache-2.0"))
+}
+
+test "an exception is permitted only as written" {
+    assert(!allows("GPL-2.0-only", "GPL-2.0-only WITH Classpath-exception-2.0"))
+    assert(allows("GPL-2.0-only WITH Classpath-exception-2.0", "GPL-2.0-only WITH Classpath-exception-2.0"))
+    assert(!allows("GPL-2.0-only WITH Classpath-exception-2.0", "GPL-2.0-only"))
+}
+
+test "parentheses may nest 100 deep, and any number may follow one another" {
+    var t: [700]u8 = [0; 700]
+    loop i in 0..100 {
+        t[i] = '('
+    }
+    t[100] = 'M'
+    t[101] = 'I'
+    t[102] = 'T'
+    loop i in 0..100 {
+        t[103 + i] = ')'
+    }
+    var deep = parse(t[0..203], &testing.alloc) catch |e| {
+        panic(e.describe())
+    }
+    deep.free()
+    // Sixty groups side by side, each one deep: `(MIT) OR (MIT) OR ...`.
+    var n: i64 = 0
+    loop i in 0..60 {
+        if i > 0 {
+            loop c in " OR " {
+                t[n] = c
+                n += 1
+            }
+        }
+        loop c in "(MIT)" {
+            t[n] = c
+            n += 1
+        }
+    }
+    var wide = parse(t[0..n], &testing.alloc) catch |e| {
+        panic(e.describe())
+    }
+    wide.free()
+    // A group closed gives back its depth: 101 deep after one is still too deep.
+    n = 0
+    loop c in "(MIT) OR " {
+        t[n] = c
+        n += 1
+    }
+    loop i in 0..101 {
+        t[n] = '('
+        n += 1
+    }
+    refused_as(t[0..n], "parentheses are nested more than 100 deep", 109)
+}
+
+test "identifiers compare letter by letter, upper and lower case alike" {
+    assert(cmp_ci("ab", "aa") > 0)
+    assert(cmp_ci("aa", "ab") < 0)
+    assert(cmp_ci("b", "A") > 0)
+    assert(cmp_ci("MIT", "mit") == 0)
+    assert(cmp_ci("MIT", "MIT-0") < 0)
+}
+
+test "a licence's version is read from its identifier" {
+    let g = versioned("GPL-2.0-or-later", false)
+    assert(str.eq(g.family, "GPL") && str.eq(g.version, "2.0") && g.later)
+    let o = versioned("GPL-2.0-only", false)
+    assert(str.eq(o.family, "GPL") && str.eq(o.version, "2.0") && !o.later)
+    let a = versioned("Apache-2.0", true)
+    assert(str.eq(a.family, "Apache") && str.eq(a.version, "2.0") && a.later)
+    let c = versioned("CC-BY-4.0", false)
+    assert(str.eq(c.family, "CC-BY") && str.eq(c.version, "4.0"))
+    let n = versioned("NTP-0", false)
+    assert(str.eq(n.family, "NTP") && str.eq(n.version, "0"))
+    let m = versioned("MIT", false)
+    assert(str.eq(m.family, "MIT") && m.version.len == 0 && !m.later)
+    let b = versioned("BSD-3-Clause", false)
+    assert(str.eq(b.family, "BSD-3-Clause") && b.version.len == 0)
+    assert(is_version("0") && is_version("9.9") && is_version("2.0.1"))
+    assert(!is_version("") && !is_version("a1") && !is_version("1a") && !is_version("/") && !is_version(":"))
+}
+
+test "versions compare by number, part by part" {
+    assert(cmp_version("1.10", "1.9") > 0)
+    assert(cmp_version("1.9", "1.10") < 0)
+    assert(cmp_version("10", "9") > 0)
+    assert(cmp_version("2.0", "2") == 0)
+    assert(cmp_version("2.0.1", "2.0") > 0)
+    assert(cmp_version("0", "0") == 0)
+}

@@ -1,0 +1,188 @@
+//! Offline monophonic lines in club sixteenth-note units.
+//! All connections are explicit. The incoming articulation determines
+//! whether its predecessor keeps oscillating through the edit.
+use kit.synth.core as d
+use kit.synth.club as c
+use kit.synth.performer as ps
+use std.math as m
+
+up type Touch =
+    | Strike
+    | Join
+    | Accent
+    | Slide
+    | Repeat
+    | Hold
+    | Tail
+    | Fall
+
+up type Note = {
+    start: f64,
+    length: f64,
+    key: f64,
+    level: f64 = 1.0,
+    shape: Touch = Touch.Strike,
+    bend: f64 = 0.0,
+    glide: f64 = 0.096,
+    color: f64 = 0.0,
+    end_color: f64 = 0.0,
+    // Negative indices inherit the corresponding syllable from the patch.
+    onset: i64 = -1,
+    vowel: i64 = -1,
+    into: i64 = -1,
+    coda: i64 = -1,
+}
+
+up type Line = {
+    notes: [768]Note = [Note { start: 0.0, length: 0.0, key: 0.0 }; 768],
+    n: i64 = 0,
+    sound: ps.Patch = ps.Patch {  },
+    seed: u64 = 11,
+    fundamental: f64 = 0.0,
+    // The sub has independent level, pitch and saturation. It follows
+    // glides in phase, unaffected by stereo spread or the body filter.
+    sub_octave: bool = false,
+    sub_drive: f64 = 1.27,
+    sub_harmonic: f64 = 0.143,
+    crossover: f64 = 115.0,
+    accent_db: f64 = 0.0,
+    gain: f64 = 0.5,
+    pan: f64 = 0.0,
+    width: f64 = 0.14,
+    release: f64 = 0.033,
+    attack: f64 = 0.003,
+    bridge: f64 = 0.23,
+}
+
+up fn Line.add(self: *Line, n: Note) -> bool {
+    if self.n >= 768 || !(n.start >= 0.0 && n.start < 1000000.0 && n.length > 0.0 && n.length < 100000.0 && n.key >= 0.0 && n.key <= 127.0 && n.level >= 0.0 && n.level <= 4.0 && n.glide >= 0.0 && n.glide <= 20.0 && n.bend >= -48.0 && n.bend <= 48.0 && n.color >= -2.0 && n.color <= 2.0 && n.end_color >= -2.0 && n.end_color <= 2.0) {
+        return false
+    }
+    if n.onset < -1 || n.onset > 7 || n.vowel < -1 || n.vowel > 7 || n.into < -1 || n.into > 7 || n.coda < -1 || n.coda > 7 {
+        return false
+    }
+    if self.n > 0 && self.notes[self.n - 1].start >= n.start {
+        return false
+    }
+    self.notes[self.n] = n
+    self.n += 1
+    return true
+}
+
+fn connected(self: *Line, i: i64) -> bool {
+    if i <= 0 || i >= self.n {
+        return false
+    }
+    let n = self.notes[i]
+    let a = self.notes[i - 1]
+    if n.start - a.start - a.length > self.bridge {
+        return false
+    }
+    return n.shape == Touch.Join || n.shape == Touch.Slide || n.shape == Touch.Hold || n.shape == Touch.Tail || n.shape == Touch.Fall
+}
+
+up fn Line.render(self: *Line, a: *c.Session, out: c.Bus) {
+    var player = ps.State {  }
+    var rng = d.NoiseGen.init(self.seed)
+    var line = [0.0 as f32; 2048]
+    var phase = 0.0
+    var last = 0.0
+    var old_level = 0.0
+    var old_color = 0.0
+    var since_attack = 0
+    var accented = false
+    var side = d.Svf {  }
+    var hp = d.Svf {  }
+    let rate = 48000.0
+    let drive=d.clamp(d.sanitize(self.sub_drive),0.0,5.0)
+    let octave=if self.sub_octave{0.5}else{1.0}
+    let overtone=d.clamp(d.sanitize(self.sub_harmonic),-0.55,0.55)
+    let freq=d.clamp(d.sanitize(self.crossover),15.0,1300.0)
+    let emphasis=d.db_to_lin(d.clamp(d.sanitize(self.accent_db),-12.0,12.0))
+    loop k in 0..self.n {
+        let n = self.notes[k]
+        var patch = self.sound
+        if n.onset >= 0 {
+            patch.word.onset = n.onset
+        }
+        if n.vowel >= 0 {
+            patch.word.from_v = n.vowel
+        }
+        if n.into >= 0 {
+            patch.word.to_v = n.into
+        }
+        if n.coda >= 0 {
+            patch.word.coda = n.coda
+        }
+        let join = connected(self, k)
+        let hold = connected(self, k + 1)
+        let at = c.frame(a, n.start)
+        if at >= out.n {
+            break
+        }
+        let next = if k + 1 < self.n { c.frame(a, self.notes[k + 1].start) } else { out.n }
+        let stop = if hold { next } else { c.frame(a, n.start + n.length) }
+        let tail = if n.shape == Touch.Tail { self.release * 3.2 } else { self.release }
+        let limit = stop + (tail * rate) as i64
+        let end = if hold || next < limit { next } else { limit }
+        let size = if end < out.n { end - at } else { out.n - at }
+        if size <= 0 {
+            continue
+        }
+        if !join {
+            since_attack = 0
+            accented = n.shape == Touch.Accent
+            player = ps.State {  }
+            if self.sound.family == 1 || self.sound.family == 7 {
+                loop j in 0..2048 {
+                    line[j] = 0.0
+                }
+            }
+            phase = 0.0
+            side = d.Svf {  }
+            hp = d.Svf {  }
+        }
+        let hz = d.pitch_to_hz(n.key)
+        let f0 = if join { last } else { hz }
+        let target = d.pitch_to_hz(n.key + n.bend + (if n.shape == Touch.Fall { -4.0 } else { 0.0 }))
+        let time = m.max_f64((stop - at) as f64 / rate, 0.0001)
+        let slide = if n.shape == Touch.Slide { n.glide } else { 0.011 }
+        let punch = if n.shape == Touch.Accent { 1.27 } else if n.shape == Touch.Repeat { 0.91 + 0.058 * rng.white() } else { 1.0 }
+        let repeat = if n.shape == Touch.Repeat { rng.white() * 0.071 } else { 0.0 }
+        let prev = old_level
+        let prior = old_color
+        let bend_len = m.min_f64(time * 0.51, 0.18)
+        loop i in 0..size {
+            let t = i as f64 / rate
+            let u = d.clamp(t / time, 0.0, 1.0)
+            let transit = if join { d.smoothstep(t / 0.018) } else { 1.0 }
+            let from = d.lerp(f0, hz, d.smoothstep(t / m.max_f64(0.0001, slide)))
+            // A zero bend must leave the requested slide duration intact.
+            let f = from * d.lerp(1.0, target / hz, d.smoothstep(1.0 - (time - t) / bend_len))
+            last = f
+            let color = n.color + (n.end_color - n.color) * d.smoothstep(u) + repeat
+            old_color = d.lerp(prior, color, transit)
+            old_level = d.lerp(prev, n.level, transit)
+            let rel = t >= time && !hold
+            let src = player.tick(&patch, &line[0], f, rate, t, old_level * punch, old_color, rng.white(), join, rel)
+            let left = (size - i) as f64 / rate
+            // The gain envelope belongs to the strike. A tie may arrive
+            // before either its attack or its accent has finished.
+            let age = since_attack as f64 / rate
+            since_attack += 1
+            let start = d.smoothstep(age / m.max_f64(self.attack, 0.0001))
+            let fade = if hold { 1.0 } else { d.smoothstep(left / m.max_f64(0.007, m.min_f64(tail, (end - stop) as f64 / rate))) }
+            let accent = if accented { d.lerp(1.0, emphasis, 1.0 - d.smoothstep(age / 0.072)) } else { 1.0 }
+            let env = start * fade * old_level * accent
+            phase += f * octave / rate
+            phase -= m.floor(phase)
+            let x = if self.fundamental > 0.0 { hp.process(src, freq, 0.72, rate, d.FilterMode.Highpass) } else { src }
+            let spread = side.process(x, 510.0, 0.81, rate, d.FilterMode.Highpass) * self.width * c.s(player.age * 2.04)
+            c.put(out, at + i, env * self.gain * (x * (1.0 - self.pan) + spread), env * self.gain * (x * (1.0 + self.pan) - spread))
+            if self.fundamental > 0.0 {
+                let low = d.soft_clip(drive * c.s(phase) + overtone * c.s(phase * 2.0)) * env * self.fundamental
+                c.put(a.sub, at + i, low, low)
+            }
+        }
+    }
+}

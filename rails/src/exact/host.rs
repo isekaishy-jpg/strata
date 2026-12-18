@@ -1,4 +1,4 @@
-//! The world a program sees under rails (RAILS.md, R1): its environment, its current directory, its
+//! The world a program sees under rails (REFERENCE.md §12): its environment, its current directory, its
 //! files and its clock. They are the host's, the real machine's, unless `--isolate` gives it an
 //! empty one, as Miri's default does: no variables, a directory of its own in a file system held
 //! in memory that starts empty, and a clock that starts at a fixed time and moves only as the

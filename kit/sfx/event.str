@@ -2,6 +2,8 @@
 //! Time is in milliseconds. A move cue runs until stop or its duration.
 use std.mem
 use world
+use routing
+use speed as timing
 use kit.music.timeline as tl
 use kit.music.score
 use kit.music.performance as perf
@@ -385,6 +387,8 @@ up type Player = {
     release_ms: f64 = 0.0,
     manual: bool = false,
     effect: ?*fx.Chain = null,
+    paths: routing.Routing = routing.Routing{},
+    ahead: i64 = 0,
     states: [24]State = [State {  }; 24],
     owners: ?*i64 = null,
     selected: bool = false,
@@ -399,6 +403,7 @@ up type Player = {
 
 up fn Player.free(self: *Player) {
     let a = self.alloc
+    self.paths.free(a,self.event.count)
     let chain = self.effect
     if chain != null {
         chain.free()
@@ -462,6 +467,14 @@ fn Player.compile(self: *Player) -> bool {
                 return false
             }
         }
+        let insert = self.effects[i]
+        if insert != null && insert.latency > self.paths.longest {
+            self.paths.longest = insert.latency
+        }
+    }
+    self.paths.prepare(self.alloc,self.effect)
+    loop i in 0..self.event.count {
+        self.paths.branch(self.alloc,i,self.effects[i],self.event.cues[i].n > 0)
     }
     return true
 }
@@ -553,6 +566,8 @@ up fn Player.instance(self: *Player) -> ?*Player {
 }
 
 up fn Player.trigger(self: *Player, seed: i64) {
+    self.paths.clear(self.event.count)
+    self.ahead = 0
     self.time = 0.0
     self.released = false
     self.release_ms = 0.0
@@ -845,7 +860,7 @@ fn automate(c: *Cue, age: f64, progress: f64, ctl: Controls) {
     }
 }
 
-up fn Player.tick(self: *Player) -> d.Stereo {
+fn Player.step(self: *Player) -> d.Stereo {
     if !self.selected {
         self.choose()
     }
@@ -857,7 +872,7 @@ up fn Player.tick(self: *Player) -> d.Stereo {
     ctl.force += (p.force - ctl.force) * 70.0 / sr
     ctl.wear += (p.wear - ctl.wear) * 70.0 / sr
     ctl.direction += (p.direction - ctl.direction) * 70.0 / sr
-    if !self.manual && self.time >= self.event.duration {
+    if !self.manual && self.time >= self.event.duration - dt*ctl.speed*1.0e-6 {
         self.released = true
     }
     var sum = d.Stereo {  }
@@ -895,12 +910,8 @@ up fn Player.tick(self: *Player) -> d.Stereo {
             st.active = false
             // A cue envelope closes the insert input. The return lives
             // until the enclosing event reaches its declared tail.
-            if effect != null {
-                let echo = effect.tick(d.Stereo {  }, -1.0)
-                sum.l += echo.l * c.send
-                sum.r += echo.r * c.send
-                direct.l += echo.l * (1.0 - c.send)
-                direct.r += echo.r * (1.0 - c.send)
+            if effect != null || self.paths.longest > 0 {
+                self.paths.mix(i,effect,d.Stereo{},c.send,&sum,&direct)
             }
             continue
         }
@@ -927,44 +938,66 @@ up fn Player.tick(self: *Player) -> d.Stereo {
             y = st.next(c, ctl.*, sr, self.samples[i])
         }
         let pan = c.pan * ctl.direction
-        var l = y.l * g * (1.0 - m.max_f64(0.0, pan))
-        var r = y.r * g * (1.0 + m.min_f64(0.0, pan))
-        if effect != null {
-            let wet = effect.tick(d.Stereo { l: l, r: r }, -1.0)
-            l = wet.l
-            r = wet.r
-        }
-        sum.l += l * c.send
-        sum.r += r * c.send
-        direct.l += l * (1.0 - c.send)
-        direct.r += r * (1.0 - c.send)
+        let l = y.l * g * (1.0 - m.max_f64(0.0, pan))
+        let r = y.r * g * (1.0 + m.min_f64(0.0, pan))
+        self.paths.mix(i,effect,d.Stereo{l:l,r:r},c.send,&sum,&direct)
     }
     self.time += dt * ctl.speed
     if self.released {
         self.release_ms += dt
+    } else if !self.manual && self.time >= self.event.duration - dt*ctl.speed*1.0e-6 {
+        // Enter the tail at the same rounded sample used by total_frames,
+        // including a zero-length tail ending exactly on a block edge.
+        self.released = true
     }
     let chain = self.effect
     if chain != null {
         sum = chain.tick(sum, -1.0)
     }
+    direct = self.paths.direct.tick(direct)
     return d.Stereo { l: direct.l + sum.l, r: direct.r + sum.r }
 }
 
-/// Advance clocks and PCM cursors without reading samples or running effects.
-/// Constant-rate cues use one cursor update per block, including loop wraps.
+// Advance the renderer once per trigger so sample zero remains sample zero.
+// The hosting source counts only audible frames, including the final drain.
+up fn Player.tick(self:*Player)->d.Stereo {
+    loop self.ahead < self.paths.latency {
+        let _ = self.step()
+        self.ahead += 1
+    }
+    return self.step()
+}
+
+up fn Player.finished(self:*Player)->bool {
+    return self.released && (self.release_ms - self.event.tail) * self.sr as f64 * 0.001 >= self.ahead as f64 - 1.0e-6
+}
+
+fn Controls.after(self:*Controls,p:Controls,decay:f64)->Controls {
+    return Controls{
+        speed:p.speed+(self.speed-p.speed)*decay,
+        force:p.force+(self.force-p.force)*decay,
+        wear:p.wear+(self.wear-p.wear)*decay,
+        direction:p.direction+(self.direction-p.direction)*decay,
+    }
+}
+
+// Advance each cue once per skipped block. Only an automated sample
+// pitch needs per-frame integration, confined to that one cue.
 fn Player.park(self: *Player, frames: i64) {
     let sr = self.sr as f64
     let dt = 1000.0 / sr
-    let speed = self.live.speed
+    let p = self.event.params
+    let ramp = timing.Ramp{initial:self.live.speed,target:p.speed,k:70.0/sr}
+    let distance = ramp.distance(frames)
     let start = self.time
     let stop = self.release_ms
     let was_released = self.released
-    self.time += dt * frames as f64 * speed
+    self.time += dt * distance
     if was_released {
         self.release_ms += frames as f64 * dt
-    } else if !self.manual && self.time >= self.event.duration {
+    } else if !self.manual && self.time >= self.event.duration - dt*p.speed*1.0e-6 {
         self.released = true
-        let until = m.ceil((self.event.duration - start) / (dt * speed) - 1.0e-8)
+        let until = m.ceil(ramp.frames((self.event.duration-start)/dt) - 1.0e-6)
         self.release_ms = m.max_f64(0.0, frames as f64 - until) * dt
     }
     loop i in 0..self.event.count {
@@ -979,7 +1012,7 @@ fn Player.park(self: *Player, frames: i64) {
                 first = m.ceil((c.at - base) / dt - 1.0e-8) as i64
             } else {
                 if was_released || !self.manual && c.at >= self.event.duration { continue }
-                first = m.ceil((c.at - start) / (dt * speed) - 1.0e-8) as i64
+                first = m.ceil(ramp.frames((c.at-start)/dt) - 1.0e-8) as i64
             }
             if first >= frames { continue }
             if first < 0 { first = 0 }
@@ -995,38 +1028,53 @@ fn Player.park(self: *Player, frames: i64) {
             var pitch = false
             loop j in 0..c.n { if c.curves[j].target == 1 { pitch = true } }
             if pitch && st.modern {
+                let decay = 1.0-ramp.k
+                var live = self.live.after(p,m.pow_f64(decay,first as f64))
+                var at = start + dt*ramp.distance(first)
                 loop j in 0..n {
                     if !st.active { break }
+                    live = live.after(p,decay)
                     var animated = c.*
-                    let at = start + dt * speed * (first + j) as f64
-                    automate(&animated, (st.age + j) as f64 * dt, d.clamp(at / m.max_f64(1.0, self.event.duration), 0.0, 1.0), self.live)
-                    st.advance_sample(c, end, st.sample_rate(&animated, speed, sr, sd))
+                    automate(&animated, (st.age+j) as f64*dt, d.clamp(at/m.max_f64(1.0,self.event.duration),0.0,1.0),live)
+                    st.advance_sample(c,end,st.sample_rate(&animated,live.speed,sr,sd))
+                    at += dt*live.speed
                 }
             } else {
-                st.advance_sample(c, end, st.sample_rate(c, speed, sr, sd) * n as f64)
+                let travel = if st.modern {n as f64} else {distance-ramp.distance(first)}
+                st.advance_sample(c,end,st.sample_rate(c,1.0,sr,sd)*travel)
             }
         }
         st.age += n
     }
 }
 
-up fn Player.skip(self: *Player, frames: i64) {
-    if frames <= 0 { return }
-    if !self.selected { self.choose() }
-    let p = self.event.params
-    let ctl = &self.live
-    let k = 70.0 / self.sr as f64
-    loop i in 0..frames {
-        if m.abs_f64(p.speed - ctl.speed) + m.abs_f64(p.force - ctl.force) + m.abs_f64(p.wear - ctl.wear) + m.abs_f64(p.direction - ctl.direction) < 1.0e-10 {
-            self.live = p
-            self.park(frames - i)
+up fn Player.skip(self: *Player, count: i64) {
+    if count <= 0 { return }
+    var frames = count
+    // Drop already buffered samples before parking. For tiny skips retain
+    // a continuous filter history. Longer gaps invalidate the lines once.
+    if self.ahead > 0 {
+        if frames < self.ahead {
+            loop i in 0..frames {let _ = self.step()}
             return
         }
-        ctl.speed += (p.speed - ctl.speed) * k
-        ctl.force += (p.force - ctl.force) * k
-        ctl.wear += (p.wear - ctl.wear) * k
-        ctl.direction += (p.direction - ctl.direction) * k
-        self.park(1)
+        frames -= self.ahead
+        self.ahead = 0
+        self.paths.clear(self.event.count)
+        let chain = self.effect
+        if chain != null {chain.clear()}
+        loop i in 0..self.event.count {
+            let insert = self.effects[i]
+            if insert != null {insert.clear()}
+        }
+        if frames == 0 {return}
+    }
+    if !self.selected { self.choose() }
+    self.park(frames)
+    let p = self.event.params
+    let ctl = &self.live
+    if ctl.speed!=p.speed || ctl.force!=p.force || ctl.wear!=p.wear || ctl.direction!=p.direction {
+        self.live = ctl.after(p,m.pow_f64(1.0-70.0/self.sr as f64,frames as f64))
     }
 }
 
@@ -1041,30 +1089,14 @@ up fn Player.sample_rate(self: *Player) -> i64 {
 up fn Player.total_frames(self: *Player) -> i64 {
     if self.manual { return -1 }
     let sr = self.sr as f64
-    let tail = m.max_f64(0.0, self.event.tail - self.release_ms) * sr * 0.001
+    let tail = (self.event.tail - self.release_ms) * sr * 0.001 + self.ahead as f64
     var left = 0.0
     if !self.released && self.time < self.event.duration {
         let distance = (self.event.duration - self.time) * sr * 0.001
-        let target = self.event.params.speed
-        left = distance / target
-        let delta = self.live.speed - target
-        if m.abs_f64(delta) > 1.0e-10 {
-            // Integrate the same one-pole speed ramp as tick, then solve
-            // for the first frame at which event time crosses duration.
-            let k = 70.0 / sr
-            let decay = 1.0 - k
-            var lo = distance / m.max_f64(target, self.live.speed)
-            var hi = distance / m.min_f64(target, self.live.speed)
-            loop j in 0..48 {
-                if hi - lo < 1.0e-7 { break }
-                let mid = (hi + lo) * 0.5
-                let elapsed = target * mid + delta * decay * (1.0 - m.pow_f64(decay, mid)) / k
-                if elapsed < distance { lo = mid } else { hi = mid }
-            }
-            left = hi
-        }
+        let ramp = timing.Ramp{initial:self.live.speed,target:self.event.params.speed,k:70.0/sr}
+        left = ramp.frames(distance)
     }
-    return self.source_frame + m.ceil(left - 1.0e-6) as i64 + m.ceil(tail - 1.0e-6) as i64
+    return self.source_frame + m.ceil(left - 1.0e-6) as i64 + m.ceil(m.max_f64(0.0,tail) - 1.0e-6) as i64
 }
 
 up fn Player.reset_to(self: *Player, frame: i64) -> void ! audio.AudioErr {

@@ -1,5 +1,5 @@
 //! What a command line asks rails for: a level, checks of their own, a file, and the options that
-//! shape the run (RAILS.md, "Levels").
+//! shape the run (REFERENCE.md §12, "Levels").
 
 use std::path::PathBuf;
 
@@ -34,7 +34,7 @@ impl Level {
         }
     }
 
-    fn named(word: &str) -> Option<Level> {
+    pub fn named(word: &str) -> Option<Level> {
         Level::ALL.into_iter().find(|l| l.name() == word)
     }
 }
@@ -70,7 +70,7 @@ impl Check {
             Check::Threads => "memory, with threads in an order from a seed: races, lock-order cycles, deadlocks",
             Check::Native => "the real program on rails' std: guard pages, handles and locks checked",
             Check::Static => "what can be seen without running: certain findings, and hints",
-            Check::Audit => "what a release needs: coverage, kits' interfaces against their last versions, pinned dependencies",
+            Check::Audit => "what a release needs: coverage, a build made twice alike, a kit's interface against its last version, dependencies and licences",
             Check::Mutate => "mutation testing: the small changes to the code that no test notices",
         }
     }
@@ -81,7 +81,7 @@ impl Check {
 }
 
 /// One command line, read.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Request {
     pub level: Option<Level>,
     /// Checks asked for by their flags, in the order of [`Check::ALL`], each once.
@@ -101,6 +101,8 @@ pub struct Request {
     pub exhaustive: bool,
     /// `--max-memory <GB>`: the most memory rails takes checking one run.
     pub max_memory: Option<u64>,
+    /// `--against <version>`: the installed version of a kit whose interface `audit` compares it with.
+    pub against: Option<String>,
     /// What follows `--`: the program's own command line.
     pub args: Vec<String>,
 }
@@ -158,6 +160,11 @@ pub fn read(args: &[String]) -> Result<Line, String> {
                     Ok(n) if n > 0 => request.max_memory = Some(n << 30),
                     _ => return Err(format!("--max-memory takes a number of gigabytes, 1 or more, not '{text}'")),
                 }
+            }
+            "--against" => {
+                let Some(text) = args.get(i) else { return Err("--against takes the version of the kit to compare with".into()) };
+                i += 1;
+                request.against = Some(text.clone());
             }
             "--seed" => {
                 let Some(text) = args.get(i) else { return Err("--seed takes the number of a thread order".into()) };
@@ -222,7 +229,8 @@ pub fn choices() -> String {
          --seeds <n>     how many thread orders threads tries (8 when not given)\n  \
          --seed <n>      the one thread order to run, as a replay gives it (0: in turn)\n  \
          --max-memory <GB>  the most memory rails takes for one run (half the machine's when not given)\n  \
-         --exhaustive    every thread order, for small tests\n\n\
+         --exhaustive    every thread order, for small tests\n  \
+         --against <version>  the installed version of a kit that audit compares its interface with\n\n\
          rails reports what it finds; the exit code says only whether it could run.\n",
     );
     text
@@ -267,6 +275,8 @@ mod tests {
         assert!(line(&["--seeds", "0"]).unwrap_err().contains("1 or more, not '0'"));
         let Ok(Line::Run(r)) = line(&["--memory", "--max-memory", "3", "a.str"]) else { panic!() };
         assert_eq!(r.max_memory, Some(3 << 30));
+        let Ok(Line::Run(r)) = line(&["--audit", "--against", "1.2.0", "kit.str"]) else { panic!() };
+        assert_eq!(r.against.as_deref(), Some("1.2.0"));
         assert!(line(&["--max-memory", "lots"]).unwrap_err().contains("a number of gigabytes, 1 or more, not 'lots'"));
         assert!(line(&["medium"]).unwrap_err().contains("'medium' is neither"));
         assert_eq!(line(&["--version"]), Ok(Line::Version));

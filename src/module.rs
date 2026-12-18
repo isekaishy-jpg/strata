@@ -18,6 +18,11 @@ pub const TRACE_ALIAS: &str = "$trace";
 /// say what it compared.
 pub const ASSERT_ALIAS: &str = "$assert";
 
+/// The name under which a module that needs `std.reflect` without importing it sees it: for
+/// `type_info`'s descriptions, and for the `eq` a `==` on records, tuples, arrays and choices
+/// calls. The checker gives a module the name the first time it needs it.
+pub const REFLECT_ALIAS: &str = "$reflect";
+
 pub type ModuleId = usize;
 
 #[derive(Debug, Clone)]
@@ -60,6 +65,8 @@ pub struct ProgramModules {
     pub inputs: Inputs,
     /// Whether the build is a `--debug` one: the value of `debug_build()`, in constants too.
     pub debug_build: bool,
+    /// `std.reflect`, when it is loaded: known by its place in `std`, not by its file's name.
+    pub reflect: Option<ModuleId>,
 }
 
 /// What a program was loaded from: enough to tell later whether loading it again would give the
@@ -100,6 +107,8 @@ pub struct ModuleLoader<'a> {
     /// A test program: the entry module imports `std.testrun`, which runs its tests.
     test_runner: bool,
     trace: bool,
+    /// `std.reflect`'s module, once loaded.
+    reflect: Option<ModuleId>,
     /// The test entry's tests, set aside while the rest of its file loads: its module's id, the
     /// test items, and whether the file has an `assert`.
     set_aside: Option<(ModuleId, ModuleAst, bool)>,
@@ -157,6 +166,7 @@ impl<'a> ModuleLoader<'a> {
             missed: Vec::new(),
             test_runner: false,
             trace: false,
+            reflect: None,
             set_aside: None,
             test_entry: None,
         }
@@ -189,9 +199,12 @@ impl<'a> ModuleLoader<'a> {
             self.test_entry = Some(path.to_path_buf());
             let name = self.library_name(path).unwrap_or_else(|| "main".to_string());
             let file_id = self.load_file(path, &name, Span::default(), "", ast)?;
+            self.load_reflect()?;
             self.load_tests(path, file_id)?
         } else {
-            self.load_file(path, "main", Span::default(), "", ast)?
+            let id = self.load_file(path, "main", Span::default(), "", ast)?;
+            self.load_reflect()?;
+            id
         };
 
         // Re-index modules in topological order so dependencies always have smaller IDs
@@ -233,7 +246,22 @@ impl<'a> ModuleLoader<'a> {
                 missed,
             },
             debug_build: false,
+            reflect: self.reflect.map(|id| old_to_new[&id]),
         })
+    }
+
+    /// `std.reflect`, read after the program's own modules when none imports it, so that their
+    /// numbers, which their functions' names carry, are what they would be without it. The
+    /// checker checks it only when the program needs it (`type_info`, `==` on a record), from
+    /// wherever it is needed; it imports nothing, so nothing in the program comes after it.
+    fn load_reflect(&mut self) -> Result<(), Diagnostic> {
+        if let Some(libs) = &self.libs
+            && let Ok(reflect) = locate::identity(&libs.std.join("reflect.str"))
+            && !self.path_to_id.contains_key(&reflect)
+        {
+            self.load_file(&reflect, "reflect", Span::default(), "", None)?;
+        }
+        Ok(())
     }
 
     /// The name an import gives a file of `std` or a kit (`std.fmt`, `kit.crypto.jwt`), if it is one.
@@ -295,9 +323,17 @@ impl<'a> ModuleLoader<'a> {
             "std" => Some(libs.map(|l| (l.std.as_path(), 1))),
             // A kit of the workspace or the store is a folder of its own; a shipped kit is a
             // folder inside the toolchain's.
-            "kit" => Some(libs.map(|l| match l.kits.iter().find(|(name, _)| *name == segments[1]) {
-                Some((_, modules)) if segments.len() >= 3 => (modules.as_path(), 2),
-                _ => (l.kit.as_path(), 1),
+            // A megakit's member is a kit named `<megakit>.<member>` (MEGAKITS.md), its modules
+            // `kit.<megakit>.<member>.<module>`.
+            "kit" => Some(libs.map(|l| {
+                let member = (segments.len() >= 4).then(|| format!("{}.{}", segments[1], segments[2]));
+                match member.and_then(|m| l.kits.iter().find(|(name, _)| *name == m)) {
+                    Some((_, modules)) => (modules.as_path(), 3),
+                    None => match l.kits.iter().find(|(name, _)| *name == segments[1]) {
+                        Some((_, modules)) if segments.len() >= 3 => (modules.as_path(), 2),
+                        _ => (l.kit.as_path(), 1),
+                    },
+                }
             })),
             _ => None,
         }
@@ -426,6 +462,15 @@ impl<'a> ModuleLoader<'a> {
                 .as_ref()
                 .and_then(|libs| locate::identity(&libs.std).ok())
                 .is_some_and(|std_dir| !canon_path.starts_with(&std_dir));
+        // `std.reflect` itself, known by its place in `std`.
+        let std_reflect = self
+            .libs
+            .as_ref()
+            .and_then(|libs| locate::identity(&libs.std.join("reflect.str")).ok())
+            .is_some_and(|reflect| reflect == canon_path);
+        if std_reflect {
+            self.reflect = Some(id);
+        }
         // Added at the end: an `snode` names its members by their place among the items.
         if needs_helper {
             ast.items.push(hidden_use("assertion", ASSERT_ALIAS));

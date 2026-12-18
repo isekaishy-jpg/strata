@@ -15,6 +15,7 @@ up type ZlibErr =
     | UnsupportedBlockType
     | CorruptBlock
     | ChecksumMismatch
+    | Allocation
 
 /// Compute RFC 1950 Adler-32 checksum over raw bytes.
 up fn adler32_bytes(data: []u8) -> u32 {
@@ -43,12 +44,14 @@ up fn adler32(s: str) -> u32 {
 
 /// Wrap `data` into a valid RFC 1950 Zlib stream using RFC 1951 stored blocks (BTYPE=00).
 /// Automatically chunks payloads larger than 65,535 bytes and appends big-endian Adler-32.
-up fn wrap_stored(data: []u8, arena: mem.Allocator) -> []u8 {
+up fn try_wrap_stored(data: []u8, arena: mem.Allocator) -> []u8 ! ZlibErr {
     // A header, five bytes for each block of up to 65,535 bytes (one empty block for no
     // data) and a four-byte trailer, written in place in one block from `arena`.
     let blocks = if data.len == 0 { 1 as i64 } else { (data.len + 65534) / 65535 }
     let size = 2 + blocks * 5 + data.len + 4
-    let out = mem.alloc_bytes(arena, size)[0..size]
+    let bytes = mem.try_alloc_bytes(arena, size)
+    if bytes == null { return err(ZlibErr.Allocation) }
+    let out = bytes[0..size]
     // RFC 1950 header: CMF=0x78 (DEFLATE, 32K window), FLG=0x01 (FCHECK valid, no dict)
     out[0] = 0x78
     out[1] = 0x01
@@ -73,7 +76,11 @@ up fn wrap_stored(data: []u8, arena: mem.Allocator) -> []u8 {
     out[at + 1] = ((sum >> 16) & 0xFF) as u8
     out[at + 2] = ((sum >> 8) & 0xFF) as u8
     out[at + 3] = (sum & 0xFF) as u8
-    return out
+    return ok(out)
+}
+
+up fn wrap_stored(data: []u8, arena: mem.Allocator) -> []u8 {
+    return try_wrap_stored(data, arena) catch { panic("zlib allocation") }
 }
 
 /// Convenience wrapper to encode a string into an RFC 1950 Zlib stored-block stream.
@@ -169,7 +176,7 @@ up fn compress(data: []u8, level: i64, alloc: mem.Allocator) -> vec.Vec[u8] {
 }
 
 /// Decode an RFC 1950 zlib stream of any DEFLATE blocks and check its Adler-32.
-up fn decompress(stream: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! ZlibErr {
+fn decode(stream: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! ZlibErr {
     if stream.len < 6 {
         return err(ZlibErr.Truncated)
     }
@@ -182,9 +189,18 @@ up fn decompress(stream: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! ZlibErr {
         return err(ZlibErr.UnsupportedDict)
     }
     var out = vec.Vec.new[u8](alloc)
-    let used = deflate.inflate_into(stream[2..stream.len], &out) catch |e| {
+    if size > 0 {
+        out.try_reserve(size) catch { return err(ZlibErr.Allocation) }
+    }
+    let limit: i64 = if size < 0 { 0x7fffffffffffffff } else { size }
+    let used = deflate.inflate_bounded(stream[2..stream.len], &out, limit) catch |e| {
         out.free()
+        if e == deflate.DeflateErr.Allocation { return err(ZlibErr.Allocation) }
         return err(if e == deflate.DeflateErr.Truncated { ZlibErr.Truncated } else { ZlibErr.CorruptBlock })
+    }
+    if size >= 0 && out.len != size {
+        out.free()
+        return err(ZlibErr.CorruptBlock)
     }
     let at = 2 + used
     if at + 4 > stream.len {
@@ -198,6 +214,17 @@ up fn decompress(stream: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! ZlibErr {
     }
     return ok(out)
 }
+
+up fn decompress(stream: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! ZlibErr {
+    return decode(stream, -1, alloc)
+}
+
+/// Decode exactly the declared number of bytes, bounding expansion before every write.
+up fn decompress_exact(stream: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! ZlibErr {
+    if size < 0 { return err(ZlibErr.CorruptBlock) }
+    return decode(stream, size, alloc)
+}
+
 
 // =================================================================================
 // Tests

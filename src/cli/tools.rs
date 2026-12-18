@@ -28,6 +28,8 @@ pub(super) fn new(inv: &Invocation) -> Outcome {
     let dir = PathBuf::from(name);
     let (what, created) = if inv.flag("--kit") {
         ("kit", crate::project::scaffold_kit(&dir, name))
+    } else if inv.flag("--megakit") {
+        ("megakit", crate::project::scaffold_megakit(&dir, name))
     } else {
         ("project", crate::project::scaffold_project(&dir, name))
     };
@@ -60,14 +62,19 @@ pub(super) fn lint(inv: &Invocation) -> Outcome {
     let src = fs::read_to_string(&input).map_err(|e| Failure::failed(format!("{}: {e}", input.display())))?;
     let hints = crate::lint::lint_source(&input, &src).map_err(Failure::failed)?;
     for hint in hints {
+        let about = match hint.code {
+            crate::lint::CODE => format!("snode '{}'", hint.name),
+            crate::lint::CAST_CODE => format!("cast to {}", hint.name),
+            _ => hint.name.clone(),
+        };
         println!(
-            "{}:{}:{}: hint[{}]: snode '{}': {}",
+            "{}:{}:{}: hint[{}]: {}: {}",
             input.display(),
             hint.span.line,
             hint.span.col,
-            crate::lint::CODE,
-            hint.name,
-            crate::lint::MESSAGE
+            hint.code,
+            about,
+            hint.message
         );
     }
     Ok(())
@@ -370,8 +377,27 @@ pub(super) fn kit(inv: &Invocation) -> Outcome {
             if inv.args.len() > 1 {
                 return Err(Failure::misuse("'strata kit list' takes nothing more"));
             }
-            for (name, version) in Store::open().map_err(Failure::failed)?.installed() {
+            let store = Store::open().map_err(Failure::failed)?;
+            for (name, version) in store.installed() {
                 println!("{name} {version}");
+                // A megakit's members, with the siblings each brings (M336).
+                let path = store.kit_dir(&name, &version).join(crate::project::MANIFEST_NAME);
+                if let Ok(m) = crate::project::Manifest::load(&path)
+                    && m.package.as_ref().is_some_and(|p| p.kind == crate::project::TargetKind::Megakit)
+                {
+                    for member in m.members.iter().flatten() {
+                        let member = member.to_string_lossy().replace('\\', "/");
+                        let siblings = m.member_siblings.iter().find(|(n, _)| *n == member).map(|(_, s)| s.join(", ")).unwrap_or_default();
+                        let kits = m.member_kits.iter().find(|(n, _)| *n == member).map(|(_, k)| k.join(", ")).unwrap_or_default();
+                        let with = match (siblings.is_empty(), kits.is_empty()) {
+                            (true, true) => String::new(),
+                            (false, true) => format!(" (with {siblings})"),
+                            (true, false) => format!(" (with kits {kits})"),
+                            (false, false) => format!(" (with {siblings}; kits {kits})"),
+                        };
+                        println!("  {name}.{member}{with}");
+                    }
+                }
             }
             Ok(())
         }
@@ -404,7 +430,10 @@ pub(super) fn where_(_inv: &Invocation) -> Outcome {
         Ok(Some(found)) => {
             for project in &found.projects {
                 let package = &project.package;
-                println!("  project  {} {} in {}", package.name, package.version, plain(&project.root));
+                match &project.megakit {
+                    Some(mega) => println!("  project  {}, a member of megakit {mega}, in {}", project.shown_name(), plain(&project.root)),
+                    None => println!("  project  {} {} in {}", package.name, package.version, plain(&project.root)),
+                }
                 println!("   output  {}", plain(&project.build_dir));
             }
             if found.projects.is_empty() {

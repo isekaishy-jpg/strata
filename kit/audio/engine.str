@@ -144,6 +144,7 @@ let SOURCE_CHANNELS: i64 = 0xFFFFFFFF
 
 /// `MA_SEEK_TARGET_NONE`.
 let SEEK_TARGET_NONE: i64 = -1
+let SEEK_TARGET_REUSE: i64 = -2
 
 /// Bytes of the on-stack temporaries in miniaudio (`MA_DATA_CONVERTER_STACK_BUFFER_SIZE`).
 let STACK_BUFFER_SIZE: i64 = 4096
@@ -251,6 +252,27 @@ up type EngineNodeConfig = {
     resampling: resample.ResamplerConfig,
 }
 
+// A control thread can queue a timed change before the first render of
+// an immediate fade. Keep both requests until the mixer has seen them.
+up type FadeRequest = {
+    at: i64 = -1,
+    length: i64 = 0,
+    beg: f32 = 1.0,
+    end: f32 = 1.0,
+}
+
+up type FadeSchedule = {
+    revision: i64 = 0,
+    immediate_id: i64 = 0,
+    immediate: FadeRequest = FadeRequest {},
+    scheduled: FadeRequest = FadeRequest {},
+    stop: bool = false,
+    // Mixer-owned snapshot. A consumed event never writes into the producer's slot.
+    seen: i64 = 0,
+    applied: i64 = 0,
+    next: FadeRequest = FadeRequest {},
+}
+
 /// `ma_engine_node`: the base of a sound or a group. `base` is first, so the node's
 /// address is the `graph.NodeBase`'s.
 up type EngineNode = {
@@ -274,12 +296,7 @@ up type EngineNode = {
     is_pitch_disabled: i64,
     is_spatialization_disabled: i64,
     pinned_listener_index: i64,
-    /// A fade requested by `set_fade_start_in_pcm_frames`, applied by the audio thread.
-    /// `fade_length` of -1 (`~0`) means none pending; it is stored last.
-    fade_volume_beg: f32,
-    fade_volume_end: f32,
-    fade_length: i64,
-    fade_start_time: i64,
+    fades: FadeSchedule,
     /// 1024 floats of scratch for the "channel counts differ" path.
     temp: ?*f32,
     /// `ma_channel_map_apply_f32`'s `Simple` shuffle, built once: the path (a
@@ -737,10 +754,99 @@ fn path_index(p: chan.ChannelConversionPath) -> i64 {
     }
 }
 
+// Only setters serialize. The render thread never waits for a writer or
+// clears a newer request when it finishes consuming an older one.
+fn FadeSchedule.begin_write(q: *FadeSchedule) -> i64 {
+    loop {
+        let rev = job.aload(&q.revision)
+        if (rev & 1) == 0 && job.acas(&q.revision, rev, rev +% 1) { return rev +% 2 }
+    }
+}
+
+// The version check protects the whole snapshot. Transfer each field
+// atomically as well, including the IEEE-754 bits of the two gains.
+fn FadeRequest.write(r: *FadeRequest, value: FadeRequest) {
+    atomic.store(&r.at, value.at, atomic.Order.Relaxed)
+    atomic.store(&r.length, value.length, atomic.Order.Relaxed)
+    atomic.store((&r.beg) as *u32, math.f32_to_bits(value.beg), atomic.Order.Relaxed)
+    atomic.store((&r.end) as *u32, math.f32_to_bits(value.end), atomic.Order.Relaxed)
+}
+
+fn FadeRequest.read(r: *FadeRequest) -> FadeRequest {
+    return FadeRequest {
+        at: atomic.load(&r.at, atomic.Order.Relaxed),
+        length: atomic.load(&r.length, atomic.Order.Relaxed),
+        beg: math.f32_from_bits(atomic.load((&r.beg) as *u32, atomic.Order.Relaxed)),
+        end: math.f32_from_bits(atomic.load((&r.end) as *u32, atomic.Order.Relaxed)),
+    }
+}
+
+fn FadeSchedule.publish(q: *FadeSchedule, request: FadeRequest, stop: bool) {
+    let rev = q.begin_write()
+    // An explicit starting gain requests miniaudio's unity lead-in.
+    // Only "from current" needs the previous envelope to keep running.
+    if request.at == -1 || request.beg >= 0.0 {
+        q.immediate.write(request)
+        atomic.store(&q.immediate_id, rev, atomic.Order.Relaxed)
+        atomic.store(&q.scheduled.at, -1, atomic.Order.Relaxed)
+    } else {
+        q.scheduled.write(request)
+    }
+    q.stop = stop
+    job.astore(&q.revision, rev)
+}
+
+fn FadeSchedule.cancel(q: *FadeSchedule, only_stop: bool) {
+    let rev = q.begin_write()
+    if only_stop && !q.stop {
+        job.astore(&q.revision, rev -% 2)
+        return
+    }
+    atomic.store(&q.scheduled.at, -1, atomic.Order.Relaxed)
+    q.stop = false
+    job.astore(&q.revision, rev)
+}
+
+fn EngineNode.read_fades(n: *EngineNode, now: i64) {
+    let q = &n.fades
+    let rev = atomic.load(&q.revision, atomic.Order.Acquire)
+    if rev == q.seen || (rev & 1) != 0 { return }
+    let id = atomic.load(&q.immediate_id, atomic.Order.Relaxed)
+    let immediate = q.immediate.read()
+    let scheduled = q.scheduled.read()
+    if job.aload(&q.revision) != rev { return }
+    q.seen = rev
+    if id != q.applied {
+        let offset = if immediate.at == -1 { 0 } else { immediate.at - now }
+        n.fader.set_fade_ex(immediate.beg, immediate.end, immediate.length, offset)
+        q.applied = id
+    }
+    q.next = scheduled
+}
+
+// Evaluate "from current" only after rendering the prefix of the block.
+fn EngineNode.apply_fades(n: *EngineNode, dst: *f32, src: *f32, frames: i64, channels: i64, now: i64) {
+    let next = &n.fades.next
+    var prefix = 0
+    if next.at != -1 && next.at < now + frames {
+        if next.at > now {
+            prefix = next.at - now
+            n.fader.process(dst as *u8, src as *u8, prefix) catch |e| { }
+        }
+        // A zero-length reset has already reached its end level, even
+        // when no sample has been rendered since the reset.
+        let beg = if next.beg < 0.0 && n.fader.length == 0 { n.fader.volume_end } else { next.beg }
+        n.fader.set_fade_ex(beg, next.end, next.length, next.at - now - prefix)
+        next.at = -1
+    }
+    let offset = prefix * channels
+    n.fader.process(fp(dst, offset) as *u8, fp(src, offset) as *u8, frames - prefix) catch |e| { }
+}
+
 /// `ma_engine_node_process_pcm_frames__general`: the effects chain. `fin` holds
 /// `*count_in` frames of the node's input channels, `fout` room for `*count_out` frames
 /// of its output channels. On return the counts are the frames consumed and produced.
-fn engine_node_process_general(n: *EngineNode, fin: *f32, count_in: *i64, fout: *f32, count_out: *i64) {
+fn engine_node_process_general(n: *EngineNode, block_offset: i64, fin: *f32, count_in: *i64, fout: *f32, count_out: *i64) {
     let frame_count_in = count_in.*
     let frame_count_out = count_out.*
     let channels_in = n.spatializer.get_input_channels()
@@ -748,25 +854,10 @@ fn engine_node_process_general(n: *EngineNode, fin: *f32, count_in: *i64, fout: 
     var total_in: i64 = 0
     var total_out: i64 = 0
 
-    // Take a fade the control thread asked for. The length is stored last, so the rest
-    // is complete when it is seen.
-    let fade_length = job.aload(&n.fade_length)
-    if fade_length != -1 {
-        let beg = n.fade_volume_beg
-        let end = n.fade_volume_end
-        var start_offset = job.aload(&n.fade_start_time)
-        if start_offset == -1 {
-            start_offset = 0
-        } else {
-            start_offset -= node_engine(n).get_time_in_pcm_frames()
-        }
-        n.fader.set_fade_ex(beg, end, fade_length, start_offset)
-        // Reset the length so the fade is not applied again.
-        job.astore(&n.fade_length, -1)
-    }
-
+    let now = n.base.process_time + block_offset
+    n.read_fades(now)
     let pitching = job.aload(&n.is_pitch_disabled) == 0
-    let fading = n.fader.volume_beg != 1.0 || n.fader.volume_end != 1.0
+    let fading = n.fades.next.at != -1 && n.fades.next.at < now + frame_count_out || n.fader.volume_beg != 1.0 || n.fader.volume_end != 1.0
     let spatializing = job.aload(&n.is_spatialization_disabled) == 0
     let panning = n.panner.pan != 0.0 && channels_out != 1
     let smoothing = n.volume_smooth_time_in_pcm_frames > 0
@@ -815,12 +906,8 @@ fn engine_node_process_general(n: *EngineNode, fin: *f32, count_in: *i64, fout: 
         }
 
         if fading {
-            if valid {
-                n.fader.process(working as *u8, working as *u8, just_out) catch |e| { }
-            } else {
-                n.fader.process(working as *u8, run_in as *u8, just_out) catch |e| { }
-                valid = true
-            }
+            n.apply_fades(working, if valid { working } else { run_in }, just_out, channels_in, now + total_out)
+            valid = true
         }
 
         // With smoothing the volume is applied by the gainer, not the spatializer.
@@ -924,12 +1011,21 @@ fn engine_node_process_sound(s: *Sound, fout: *f32, cout: *i64) {
     }
 
     // A seek is done here, on the audio thread, before reading.
-    let seek_target = job.aload(&s.seek_target)
-    if seek_target != SEEK_TARGET_NONE {
-        ds.seek(seek_target) catch |e| { }
-        // Time-dependent effects need their time updated.
-        node.base.set_time(seek_target) catch |e| { }
-        job.astore(&s.seek_target, SEEK_TARGET_NONE)
+    if job.aload(&s.seek_target) != SEEK_TARGET_NONE {
+        // Claim this seek before applying it. A later request must remain pending.
+        let request = atomic.exchange(&s.seek_target, SEEK_TARGET_NONE, atomic.Order.AcqRel)
+        let reuse = request == SEEK_TARGET_REUSE
+        let target = if reuse { 0 } else { request }
+        if reuse {
+            s.cache_remaining = 0
+            node.resampler.reset()
+            node.spatializer.gainer.reset()
+            node.spatializer.doppler = 1.0
+            if node.volume_smooth_time_in_pcm_frames > 0 { node.volume_gainer.reset() }
+            node.old_volume = 1.0
+        }
+        ds.seek(target) catch |e| { }
+        node.base.set_time(target) catch |e| { }
     }
 
     // The pitch is updated once per call (see `engine_node_update_pitch_if_required`).
@@ -950,7 +1046,7 @@ fn engine_node_process_sound(s: *Sound, fout: *f32, cout: *i64) {
             var count_in = s.cache_remaining
             var count_out = remaining
             let run_out = fp(fout, total * out_channels)
-            engine_node_process_general(node, cache_of(s), &count_in, run_out, &count_out)
+            engine_node_process_general(node, total, cache_of(s), &count_in, run_out, &count_out)
             s.cache_remaining -= count_in
 
             // Move what is left down.
@@ -1033,7 +1129,7 @@ fn engine_node_process_group(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f3
     // `engine_node_update_pitch_if_required`).
     engine_node_update_pitch_if_required(n)
     // The input has already been read: only the effects are applied.
-    engine_node_process_general(n, in0, cin, out0, cout)
+    engine_node_process_general(n, 0, in0, cin, out0, cout)
 }
 
 /// `ma_engine_node_init`. `owner` is what the graph hands to the process callbacks: the
@@ -1078,10 +1174,7 @@ up fn engine_node_init(cfg: ?*EngineNodeConfig, node: ?*EngineNode, owner: *u8) 
     node.is_pitch_disabled = if cfg.is_pitch_disabled { 1 } else { 0 }
     node.is_spatialization_disabled = if cfg.is_spatialization_disabled { 1 } else { 0 }
     node.pinned_listener_index = if pin == null { LISTENER_INDEX_CLOSEST } else { pin }
-    node.fade_volume_beg = 1.0
-    node.fade_volume_end = 1.0
-    node.fade_length = -1
-    node.fade_start_time = -1 // Indicates that the fade should start immediately.
+    node.fades = FadeSchedule {}
 
     // If the sound's rate differs from the engine's, pitching must stay on or the sound
     // would not be resampled.
@@ -1217,16 +1310,13 @@ up fn Sound.start(self: *Sound) -> void ! core.AudioErr {
 }
 
 fn Sound.set_fade_start_internal(self: *Sound, volume_beg: f32, volume_end: f32, length: i64, start_time: i64) {
-    // Deferred to the audio thread, which knows the engine's time. Length goes last.
-    self.node.fade_volume_beg = volume_beg
-    self.node.fade_volume_end = volume_end
-    job.astore(&self.node.fade_start_time, start_time)
-    job.astore(&self.node.fade_length, length)
+    self.node.fades.publish(FadeRequest { beg: volume_beg, end: volume_end, length: length, at: start_time }, false)
 }
 
 /// `ma_sound_set_fade_start_in_pcm_frames`: fade from `volume_beg` to `volume_end` over
 /// `fade_length` frames starting at the engine time `start_time` (-1 for now). A negative
-/// `volume_beg` fades from the current volume.
+/// `volume_beg` continues the active envelope until the start time and fades from
+/// its level at that frame. An explicit start volume uses a unity lead-in.
 up fn Sound.set_fade_start_in_pcm_frames(self: *Sound, volume_beg: f32, volume_end: f32, fade_length_in_frames: i64, absolute_global_time_in_frames: i64) {
     self.set_fade_start_internal(volume_beg, volume_end, fade_length_in_frames, absolute_global_time_in_frames)
 }
@@ -1242,6 +1332,11 @@ up fn Sound.set_fade_in_milliseconds(self: *Sound, volume_beg: f32, volume_end: 
 up fn Sound.set_fade_start_in_milliseconds(self: *Sound, volume_beg: f32, volume_end: f32, fade_length_in_milliseconds: i64, absolute_global_time_in_milliseconds: i64) {
     let rate = node_engine(&self.node).get_sample_rate()
     self.set_fade_start_in_pcm_frames(volume_beg, volume_end, (fade_length_in_milliseconds * rate) / 1000, (absolute_global_time_in_milliseconds * rate) / 1000)
+}
+
+/// Withdraw a timed "from current" request without changing the current envelope.
+up fn Sound.cancel_scheduled_fade(self: *Sound) {
+    self.node.fades.cancel(false)
 }
 
 /// `ma_sound_get_current_fade_volume`.
@@ -1265,7 +1360,9 @@ up fn Sound.set_stop_time_with_fade_in_pcm_frames(self: *Sound, stop_absolute_gl
     var fade = fade_length_in_frames
     if fade > 0 {
         if ugt(fade, stop_absolute_global_time_in_frames) { fade = stop_absolute_global_time_in_frames }
-        self.set_fade_start_in_pcm_frames(-1.0, 0.0, fade, stop_absolute_global_time_in_frames -% fade)
+        self.node.fades.publish(FadeRequest { beg: -1.0, end: 0.0, length: fade, at: stop_absolute_global_time_in_frames -% fade }, true)
+    } else {
+        self.node.fades.cancel(true)
     }
     self.node.base.set_state_time(graph.NodeState.Stopped, stop_absolute_global_time_in_frames) catch |e| { }
 }
@@ -1822,6 +1919,14 @@ up fn Sound.get_direction_to_listener(self: *Sound) -> spatial.Vec3 {
 // ---------------------------------------------------------------------------------
 // Sound state: position in the data
 
+/// Start an independent playback on a stopped, pooled sound. The callback
+/// retires read-ahead PCM, resampler memory and old gain ramps together.
+up fn Sound.rewind_for_reuse(self:*Sound) {
+    if self.data_source == null {return}
+    self.set_at_end(false)
+    job.astore(&self.seek_target,SEEK_TARGET_REUSE)
+}
+
 /// `ma_sound_seek_to_pcm_frame`: the audio thread does the seek before its next read.
 up fn Sound.seek_to_pcm_frame(self: *Sound, frame_index: i64) -> void ! core.AudioErr {
     if self.data_source == null { return err(core.AudioErr.InvalidOperation) }
@@ -1858,6 +1963,7 @@ up fn Sound.seek_to_second(self: *Sound, seek_point_in_seconds: f32) -> void ! c
 up fn Sound.get_cursor_in_pcm_frames(self: *Sound) -> i64 ! core.AudioErr {
     if self.data_source == null { return err(core.AudioErr.InvalidOperation) }
     let target = job.aload(&self.seek_target)
+    if target == SEEK_TARGET_REUSE {return ok(0)}
     if target != SEEK_TARGET_NONE { return ok(target) }
     return sound_source(self).cursor()
 }

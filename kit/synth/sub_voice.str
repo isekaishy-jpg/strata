@@ -1,0 +1,74 @@
+//! Phase-continuous mono bass reinforcement. Supply frequency in Hz.
+//! Start the ramp only on a control change. Continue ticking through rests.
+use core as d
+use std.math as m
+
+// Fold octave accents into [floor_hz, 2 * floor_hz). Pass zero as the
+// floor to retain the input register. Invalid pitch requests are silent.
+up fn register(hz: f64, floor_hz: f64) -> f64 {
+    if !d.is_finite(hz) || hz < 1.0 || hz > 40000.0 {
+        return 0.0
+    }
+    if !d.is_finite(floor_hz) || floor_hz <= 0.0 {
+        return hz
+    }
+    let lo = d.clamp(floor_hz, 10.0, 240.0)
+    var f = hz
+    loop f < lo {
+        f *= 2.0
+    }
+    loop f >= 2.0 * lo {
+        f *= 0.5
+    }
+    return f
+}
+
+up type Voice = {
+    phase: f64 = 0.0,
+    hz: f64 = 0.0,
+    level: f64 = 0.0,
+    from_hz: f64 = 0.0,
+    to_hz: f64 = 0.0,
+    from_level: f64 = 0.0,
+    to_level: f64 = 0.0,
+    elapsed: i64 = 0,
+    duration: i64 = 0,
+    second: f64 = 0.0,
+    third: f64 = 0.0,
+}
+
+// Call once per transition. For a rest keep the last pitch and ramp
+// level to zero. The duration is in frames at the caller's sample rate.
+up fn Voice.ramp(v: *Voice, hz: f64, gain: f64, frames: i64) {
+    let f = register(hz, 0.0)
+    if v.hz == 0.0 {
+        v.hz = f
+    }
+    v.from_hz = v.hz
+    v.to_hz = if f == 0.0 { v.hz } else { f }
+    v.from_level = v.level
+    v.to_level = if f == 0.0 { 0.0 } else { d.clamp(d.sanitize(gain), 0.0, 2.0) }
+    v.elapsed = 0
+    v.duration = if frames < 1 { 1 } else { frames }
+}
+
+up fn Voice.tick(v: *Voice, sr: f64) -> f64 {
+    if sr < 8000.0 || !d.is_finite(sr) {
+        return 0.0
+    }
+    if v.elapsed < v.duration {
+        v.elapsed += 1
+        let t = d.smoothstep(v.elapsed as f64 / v.duration as f64)
+        v.hz = d.lerp(v.from_hz, v.to_hz, t)
+        v.level = d.lerp(v.from_level, v.to_level, t)
+    }
+    if v.hz <= 0.0 || v.hz >= sr * 0.45 {
+        return 0.0
+    }
+    v.phase += v.hz / sr
+    v.phase -= m.floor(v.phase)
+    let x = m.sin(d.TAU * v.phase)
+    let h2 = if 2.0 * v.hz < sr * 0.45 { d.clamp(d.sanitize(v.second), -0.5, 0.5) * m.sin(2.0 * d.TAU * v.phase) } else { 0.0 }
+    let h3 = if 3.0 * v.hz < sr * 0.45 { d.clamp(d.sanitize(v.third), -0.5, 0.5) * x * (3.0 - 4.0 * x * x) } else { 0.0 }
+    return (x + h2 + h3) * v.level
+}

@@ -104,7 +104,7 @@ Run `strata test stack.str --both` for release and debug builds. To select one t
 
 ## Work on the compiler
 
-Run `cargo test --release` from the repository root for the Rust suites and Strata test blocks. [Rails](../RAILS.md) provides additional checks. The [Python tools](../tools/check/) can fuzz the compiler, compare output against an earlier run and measure build times.
+Run `cargo test --release` from the repository root for the Rust suites and Strata test blocks. [Rails](../REFERENCE.md#12-rails-strata-rails) provides additional checks. The [Python tools](../tools/check/) can fuzz the compiler, compare output against an earlier run and measure build times.
 
 ~~~powershell
 python tools/check/check.py fuzz target/release/strata.exe

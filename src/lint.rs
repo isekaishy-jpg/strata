@@ -1,5 +1,6 @@
-//! Opt-in declaration-order hints.
-use std::cell::Cell;
+//! `strata lint`'s hints: an `snode` wrapper declaration order does not need, a cast to the type a
+//! value already has, and a `catch` that only returns the error, which is `try`.
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -13,11 +14,31 @@ use crate::sema::Sema;
 
 pub const CODE: &str = "redundant_snode";
 pub const MESSAGE: &str = "The snode wrapper is unnecessary for declaration order.";
+pub const CAST_CODE: &str = "redundant_cast";
+pub const CAST_MESSAGE: &str = "The value already has the type it is cast to.";
+pub const TRY_CODE: &str = "catch_is_try";
+pub const TRY_MESSAGE: &str = "A catch that only returns the error is `try`.";
 
+#[derive(Clone)]
 pub struct Hint {
+    pub code: &'static str,
+    /// What the hint is about: the group's name, the type cast to, or `catch`.
     pub name: String,
+    pub message: &'static str,
+    /// The quick fix's title in an editor.
+    pub fix: &'static str,
     pub span: Span,
-    pub deletions: Vec<Range<usize>>,
+    /// The fix: each range of the source replaced by its text, in order, none overlapping.
+    pub edits: Vec<(Range<usize>, String)>,
+}
+
+/// What `Sema` finds while checking the entry module, for `lint_buffer` to confirm in the source.
+pub(crate) enum Found {
+    /// `operand as T` whose operand already has the type `ty`: the cast's span and where the
+    /// operand ends.
+    Cast { span: Span, operand_end: usize, ty: String },
+    /// `operand catch |e| { return err(e) }`, in a function whose error type is `e`'s.
+    Catch { span: Span, operand: Span },
 }
 
 pub(crate) struct GroupUses {
@@ -25,6 +46,7 @@ pub(crate) struct GroupUses {
     // Each member is visible early only from its own group's start to its declaration.
     early: HashMap<String, Vec<(Range<usize>, usize)>>,
     needed: Vec<Cell<bool>>,
+    found: RefCell<Vec<Found>>,
 }
 
 impl GroupUses {
@@ -37,6 +59,13 @@ impl GroupUses {
                     }
                 }
             }
+    }
+
+    /// Note a hint found in `module`, kept only for the module being linted.
+    pub(crate) fn note(&self, module: ModuleId, found: Found) {
+        if module == self.module {
+            self.found.borrow_mut().push(found);
+        }
     }
 }
 
@@ -54,21 +83,45 @@ pub(crate) fn lint_buffer(
     src: &str,
     buffers: HashMap<PathBuf, &str>,
 ) -> Result<Vec<Hint>, Diagnostic> {
+    check_buffer(path, src, buffers).map(|checked| checked.hints)
+}
+
+/// What checking a file finds when it has no error: its hints, and the checker's warnings.
+pub(crate) struct Checked {
+    pub hints: Vec<Hint>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// Check the file at `path`, whose text is `src`, with its imports and `buffers` (an editor's
+/// unsaved files, read in place of the files at their paths): the first error, or its hints and
+/// warnings. Its tests are checked too.
+pub(crate) fn check_buffer(
+    path: &Path,
+    src: &str,
+    buffers: HashMap<PathBuf, &str>,
+) -> Result<Checked, Diagnostic> {
     let file = path.display().to_string();
     let tokens = Lexer::new(src, 0, &file).tokenize()?;
     let ast = Parser::new(tokens.clone(), &file).parse_module()?;
     let path = crate::locate::identity(path).unwrap_or_else(|_| path.to_owned());
-    let loader = ModuleLoader::with_libraries(&path, crate::project::libraries_for(&path));
+    let libraries = crate::project::libraries_for(&path).map_err(|message| Diagnostic::new(crate::diag::Span::default(), file.clone(), message))?;
+    let loader = ModuleLoader::with_libraries(&path, libraries);
     let loader = match crate::project::import_root_for(&path) {
         Some(root) => loader.with_root(root),
         None => loader,
     };
-    let program = loader.with_buffers(buffers).load_entry(&path, Some(ast))?;
+    // Read by the loader as any other file is, from the text given, so it sees what the
+    // module needs loaded for it (`std.reflect` for a `type_info`).
+    let mut buffers = buffers;
+    buffers.insert(path.clone(), src);
+    drop(ast);
+    let program = loader.with_buffers(buffers).load_entry(&path, None)?;
     let ast = &program.modules[program.entry_id].ast;
     let mut uses = GroupUses {
         module: program.entry_id,
         early: HashMap::new(),
         needed: vec![Cell::new(false); ast.snodes.len()],
+        found: RefCell::new(Vec::new()),
     };
     let mut hints = Vec::new();
     let interface_methods: HashSet<&str> = program
@@ -118,17 +171,65 @@ pub(crate) fn lint_buffer(
         let close = header.last().unwrap();
         let delimiters = [header[0].span, group.name_span, open.span, close.span];
         hints.push(Hint {
+            code: CODE,
             name: group.name.clone(),
+            message: MESSAGE,
+            fix: "Remove the snode wrapper",
             span: group.name_span,
-            deletions: wrapper_deletions(src, &delimiters),
+            edits: wrapper_deletions(src, &delimiters).into_iter().map(|r| (r, String::new())).collect(),
         });
     }
-    Sema::analyze_lints(program, &uses)?;
-    Ok(hints
+    let warnings = Sema::analyze_lints(program, &uses)?;
+    let mut hints: Vec<Hint> = hints
         .into_iter()
         .zip(uses.needed)
         .filter_map(|(hint, used)| (!used.get()).then_some(hint))
-        .collect())
+        .collect();
+    // An expression may be checked more than once (an argument tried against overloads of an
+    // inference, say): one hint each.
+    let mut seen = HashSet::new();
+    for found in uses.found.into_inner() {
+        match found {
+            Found::Cast { span, operand_end, ty } => {
+                // Only a cast written as one: the checker makes casts of its own.
+                let written = src.get(operand_end..span.end).is_some_and(|t| t.trim_start().starts_with("as"));
+                if written && seen.insert((CAST_CODE, span.start)) {
+                    hints.push(Hint {
+                        code: CAST_CODE,
+                        name: ty,
+                        message: CAST_MESSAGE,
+                        fix: "Remove the cast",
+                        span,
+                        edits: vec![(operand_end..span.end, String::new())],
+                    });
+                }
+            }
+            Found::Catch { span, operand } => {
+                let handler = src.get(operand.end..span.end).unwrap_or("");
+                if handler.trim_start().starts_with("catch") && seen.insert((TRY_CODE, span.start)) {
+                    // A comment in the handler would go with it: the hint stands, with no fix.
+                    let edits = if handler.contains("//") || handler.contains("/*") {
+                        Vec::new()
+                    } else {
+                        vec![
+                            (operand.start..operand.start, "try ".to_string()),
+                            (operand.end..span.end, String::new()),
+                        ]
+                    };
+                    hints.push(Hint {
+                        code: TRY_CODE,
+                        name: "catch".to_string(),
+                        message: TRY_MESSAGE,
+                        fix: "Use try",
+                        span,
+                        edits,
+                    });
+                }
+            }
+        }
+    }
+    hints.sort_by_key(|h| h.span.start);
+    Ok(Checked { hints, warnings })
 }
 
 fn tokens_in(tokens: &[Token], span: Span) -> &[Token] {

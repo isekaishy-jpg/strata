@@ -1,4 +1,4 @@
-//! The exact engine's memory (RAILS.md, R1): every value the program can reach is a block of its
+//! The exact engine's memory (REFERENCE.md §12): every value the program can reach is a block of its
 //! own, and an address is the block's number in its top 32 bits and an offset in the bottom 32.
 //! Arithmetic on an address stays in its block, so every access is checked against the one block
 //! it was made from: that it is still live, that the bytes lie inside it, and that each has been

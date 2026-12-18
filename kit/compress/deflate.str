@@ -21,6 +21,8 @@ up type DeflateErr =
     | BadSymbol
     // A distance reaching back before the start of the output.
     | BadDistance
+    | OutputLimit
+    | Allocation
 
 // The first length and distance of each code, and how many extra bits follow it.
 let LEN_BASE: [29]i64 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
@@ -126,6 +128,10 @@ fn huff_build(h: *Huff, lens: []u8) -> bool {
             return false
         }
     }
+    // Only a one-bit singleton or an unused distance alphabet may be incomplete.
+    if left > 0 && (h.count[0] + h.count[1] != lens.len) {
+        return false
+    }
     var offs: [16]i64 = [0; 16]
     loop len in 1..15 {
         offs[len + 1] = offs[len] + h.count[len]
@@ -197,7 +203,15 @@ fn huff_decode(r: *BitIn, h: *Huff) -> i64 ! DeflateErr {
     return err(DeflateErr.BadSymbol)
 }
 
-fn inflate_stored(r: *BitIn, out: *vec.Vec[u8]) -> void ! DeflateErr {
+fn room(out: *vec.Vec[u8], count: i64, limit: i64) -> void ! DeflateErr {
+    if count > limit - out.len { return err(DeflateErr.OutputLimit) }
+    if count > out.cap - out.len {
+        out.try_reserve(count) catch { return err(DeflateErr.Allocation) }
+    }
+    return ok()
+}
+
+fn inflate_stored(r: *BitIn, out: *vec.Vec[u8], limit: i64) -> void ! DeflateErr {
     // A stored block starts at the next byte.
     let _ = try take(r, r.cnt % 8)
     let len = try take(r, 16)
@@ -205,7 +219,7 @@ fn inflate_stored(r: *BitIn, out: *vec.Vec[u8]) -> void ! DeflateErr {
     if len != (nlen ^ 0xFFFF) {
         return err(DeflateErr.BadStoredLength)
     }
-    out.reserve(len)
+    try room(out, len, limit)
     var i: i64 = 0
     // The bytes already read into the buffer, then the rest straight from the data.
     loop i < len && r.cnt > 0 {
@@ -215,10 +229,10 @@ fn inflate_stored(r: *BitIn, out: *vec.Vec[u8]) -> void ! DeflateErr {
     if r.pos + (len - i) > r.data.len {
         return err(DeflateErr.Truncated)
     }
-    loop i < len {
-        out.push(r.data[r.pos])
-        r.pos += 1
-        i += 1
+    if i < len {
+        mem.copy_bytes(&out.ptr[out.len], &r.data[r.pos], len - i)
+        r.pos += len - i
+        out.len += len - i
     }
     return ok()
 }
@@ -232,8 +246,8 @@ fn fixed_tables(lit: *Huff, dist: *Huff) {
         lens[i] = 7
     }
     let _ = huff_build(lit, lens[0..288])
-    var d: [30]u8 = [5; 30]
-    let _ = huff_build(dist, d[0..30])
+    var d: [32]u8 = [5; 32]
+    let _ = huff_build(dist, d[0..32])
 }
 
 fn dynamic_tables(r: *BitIn, lit: *Huff, dist: *Huff) -> void ! DeflateErr {
@@ -248,7 +262,7 @@ fn dynamic_tables(r: *BitIn, lit: *Huff, dist: *Huff) -> void ! DeflateErr {
         cl_lens[CL_ORDER[i]] = (try take(r, 3)) as u8
     }
     var cl = huff_empty()
-    if !huff_build(&cl, cl_lens[0..19]) {
+    if !huff_build(&cl, cl_lens[0..19]) || cl.count[0] >= 18 {
         return err(DeflateErr.BadCodeLengths)
     }
     var lens: [316]u8 = [0; 316]
@@ -292,11 +306,13 @@ fn dynamic_tables(r: *BitIn, lit: *Huff, dist: *Huff) -> void ! DeflateErr {
     return ok()
 }
 
-fn inflate_codes(r: *BitIn, out: *vec.Vec[u8], lit: *Huff, dist: *Huff) -> void ! DeflateErr {
+fn inflate_codes(r: *BitIn, out: *vec.Vec[u8], lit: *Huff, dist: *Huff, limit: i64) -> void ! DeflateErr {
     loop {
         let sym = try huff_decode(r, lit)
         if sym < 256 {
-            out.push(sym as u8)
+            try room(out, 1, limit)
+            out.ptr[out.len] = sym as u8
+            out.len += 1
             continue
         }
         if sym == 256 {
@@ -316,18 +332,21 @@ fn inflate_codes(r: *BitIn, out: *vec.Vec[u8], lit: *Huff, dist: *Huff) -> void 
             return err(DeflateErr.BadDistance)
         }
         // The copy may overlap what it writes, repeating the last `d` bytes.
-        out.reserve(len)
+        try room(out, len, limit)
         let from = out.len - d
-        loop k in 0..len {
-            out.push(out.ptr[from + k])
+        if d >= len {
+            mem.copy_bytes(&out.ptr[out.len], &out.ptr[from], len)
+        } else {
+            loop k in 0..len { out.ptr[out.len + k] = out.ptr[from + k] }
         }
+        out.len += len
     }
     return ok()
 }
 
-/// Decode the DEFLATE stream at the start of `data`, appending what it holds to `out`. Gives
-/// how many bytes of `data` the stream took, so that a wrapper can read what follows it.
-up fn inflate_into(data: []u8, out: *vec.Vec[u8]) -> i64 ! DeflateErr {
+/// As inflate_into, with a ceiling on total output length including any prefix.
+up fn inflate_bounded(data: []u8, out: *vec.Vec[u8], limit: i64) -> i64 ! DeflateErr {
+    if limit < out.len { return err(DeflateErr.OutputLimit) }
     var r = BitIn { data: data, pos: 0, buf: 0, cnt: 0 }
     var lit = huff_empty()
     var dist = huff_empty()
@@ -335,13 +354,13 @@ up fn inflate_into(data: []u8, out: *vec.Vec[u8]) -> i64 ! DeflateErr {
         let last = try take(&r, 1)
         let kind = try take(&r, 2)
         if kind == 0 {
-            try inflate_stored(&r, out)
+            try inflate_stored(&r, out, limit)
         } else if kind == 1 {
             fixed_tables(&lit, &dist)
-            try inflate_codes(&r, out, &lit, &dist)
+            try inflate_codes(&r, out, &lit, &dist, limit)
         } else if kind == 2 {
             try dynamic_tables(&r, &lit, &dist)
-            try inflate_codes(&r, out, &lit, &dist)
+            try inflate_codes(&r, out, &lit, &dist, limit)
         } else {
             return err(DeflateErr.BadBlockType)
         }
@@ -351,6 +370,12 @@ up fn inflate_into(data: []u8, out: *vec.Vec[u8]) -> i64 ! DeflateErr {
     }
     // Whole bytes still in the buffer were read ahead and are not the stream's.
     return ok(r.pos - r.cnt / 8)
+}
+
+/// Decode the DEFLATE stream at the start of `data`, appending what it holds to `out`. Gives
+/// how many bytes of `data` the stream took, so that a wrapper can read what follows it.
+up fn inflate_into(data: []u8, out: *vec.Vec[u8]) -> i64 ! DeflateErr {
+    return inflate_bounded(data, out, 0x7fffffffffffffff)
 }
 
 /// Decode a raw DEFLATE stream.
@@ -881,6 +906,16 @@ test "deflate says where a stream ends, for a wrapper to read what follows" {
     defer e.free()
     let used = inflate_into(ZL[2..ZL.len], &e) catch { panic("inflate_into failed") }
     assert(used == ZL.len - 2 - 4)
+    let size = e.len
+    e.len = 0
+    _ = inflate_bounded(ZL[2..ZL.len], &e, size) catch { panic("exact bound") }
+    assert(e.len == size)
+    e.len = 0
+    _ = inflate_bounded(ZL[2..ZL.len], &e, size - 1) catch |why| {
+        assert(why == DeflateErr.OutputLimit && e.len < size)
+        return
+    }
+    panic("expanded beyond bound")
 }
 
 test "deflate at level 9 is no larger than zlib's own output" {

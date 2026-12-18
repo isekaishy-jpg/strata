@@ -238,6 +238,10 @@ impl ValueSet {
         self.words[v / 64] &= !(1 << (v % 64));
     }
 
+    pub(super) fn has(&self, v: VReg) -> bool {
+        self.words[v / 64] >> (v % 64) & 1 == 1
+    }
+
     pub(super) fn union_with(&mut self, other: &ValueSet) {
         for (a, b) in self.words.iter_mut().zip(&other.words) {
             *a |= *b;
@@ -362,6 +366,9 @@ pub(super) fn assign_registers(f: &IrFn, never: &[bool]) -> Assignment {
     let mut weight = vec![0f64; n];
     let mut written = vec![false; n];
     let mut small_constant = vec![false; n];
+    // A value whose single write is a 64-bit constant: the emitter writes it again wherever it
+    // is used when it has no register (`find_remat`).
+    let mut constant = vec![false; n];
     for &(p, _) in &f.params {
         written[p] = true;
     }
@@ -383,6 +390,7 @@ pub(super) fn assign_registers(f: &IrFn, never: &[bool]) -> Assignment {
                 // Only a value whose single write is a constant counts as one.
                 small_constant[d] = !written[d]
                     && matches!(ins, Instr::ConstInt { val, .. } if i32::try_from(*val).is_ok());
+                constant[d] = !written[d] && matches!(ins, Instr::ConstInt { .. }) && f.vreg_types[d] == IrTy::I64;
                 written[d] = true;
             }
         }
@@ -443,6 +451,75 @@ pub(super) fn assign_registers(f: &IrFn, never: &[bool]) -> Assignment {
             break;
         }
     }
+
+    // A constant written again where it is used costs one instruction, so a register is worth
+    // giving it only over a short reach, such as a loop it bounds. One that stays live across
+    // more writes than that is left to be written at each use, and kept out of the conflicts:
+    // sharing one constant over a long function would otherwise give it a conflict with every
+    // value written in between (BUG 269).
+    let mut reach = vec![0usize; n];
+    let mut seen_in = vec![usize::MAX; n];
+    let mut def_at = vec![usize::MAX; n];
+    let mut last_at = vec![0usize; n];
+    let mut seen: Vec<VReg> = Vec::new();
+    let mut writes_before: Vec<usize> = Vec::new();
+    for (i, bb) in f.blocks.iter().enumerate() {
+        writes_before.clear();
+        let mut count = 0;
+        for ins in &bb.instrs {
+            writes_before.push(count);
+            count += usize::from(instr_def(ins).is_some());
+        }
+        writes_before.push(count);
+        seen.clear();
+        // The first mention of `v` in block `i`: where it is written and last read start empty.
+        fn note(v: VReg, i: usize, seen_in: &mut [usize], def_at: &mut [usize], last_at: &mut [usize], seen: &mut Vec<VReg>) {
+            if seen_in[v] != i {
+                seen_in[v] = i;
+                def_at[v] = usize::MAX;
+                last_at[v] = 0;
+                seen.push(v);
+            }
+        }
+        for (k, ins) in bb.instrs.iter().enumerate() {
+            for_each_use(ins, |u| {
+                if constant[u] {
+                    note(u, i, &mut seen_in, &mut def_at, &mut last_at, &mut seen);
+                    last_at[u] = k;
+                }
+            });
+            if let Some(d) = instr_def(ins)
+                && constant[d]
+            {
+                note(d, i, &mut seen_in, &mut def_at, &mut last_at, &mut seen);
+                def_at[d] = k;
+                last_at[d] = last_at[d].max(k);
+            }
+        }
+        for_each_term_use(&bb.term, |u| {
+            if constant[u] {
+                note(u, i, &mut seen_in, &mut def_at, &mut last_at, &mut seen);
+                last_at[u] = bb.instrs.len();
+            }
+        });
+        let live_after = |v: VReg| global_of[v].is_some_and(|g| live_out[i].has(g));
+        for &c in &seen {
+            let start = if def_at[c] == usize::MAX { 0 } else { def_at[c] };
+            let end = if live_after(c) { bb.instrs.len() } else { last_at[c].max(start) };
+            reach[c] += writes_before[end] - writes_before[start];
+        }
+        // Live through the block without being mentioned in it.
+        for g in live_out[i].members() {
+            let c = globals[g];
+            if constant[c] && seen_in[c] != i && live_in[i].has(g) {
+                reach[c] += count;
+            }
+        }
+    }
+    const CONSTANT_REACH: usize = 512;
+    let never: Vec<bool> =
+        (0..n).map(|v| never[v] || (constant[v] && reach[v] > CONSTANT_REACH)).collect();
+    let never = &never[..];
 
     // Conflicts, and the volatile registers each value has to stay out of.
     let mut conflicts: Vec<Vec<VReg>> = vec![Vec::new(); n];
@@ -975,6 +1052,35 @@ mod tests {
 
     fn assign(f: &IrFn) -> Assignment {
         assign_registers(f, &vec![false; f.vreg_types.len()])
+    }
+
+    // ---- constants
+
+    /// v0 = a 64-bit constant, then `between` values written, each from the one before, then
+    /// v0 read once more.
+    fn constant_across(between: usize) -> IrFn {
+        let n = between + 3;
+        let mut instrs = vec![constant(0, 0x1234_5678_9ABC), constant(1, 1)];
+        for k in 0..between {
+            instrs.push(add(k + 2, k + 1, k + 1));
+        }
+        instrs.push(add(n - 1, between + 1, 0));
+        function(n, vec![block(0, instrs, ret(n - 1))])
+    }
+
+    #[test]
+    fn a_constant_kept_over_a_short_reach_may_have_a_register() {
+        let a = assign(&constant_across(20));
+        assert!(a.regs[0].is_some());
+        assert!(a.conflicts[0].len() >= 20);
+    }
+
+    #[test]
+    fn a_constant_kept_over_a_long_reach_is_written_where_it_is_used() {
+        // BUG 269: it would conflict with every value written in between.
+        let a = assign(&constant_across(2000));
+        assert!(a.regs[0].is_none());
+        assert!(a.conflicts[0].is_empty());
     }
 
     // ---- the check

@@ -81,9 +81,48 @@ up fn decode_at(s: str, pos: i64) -> (u32, i64) ! Utf8Err {
     return err(Utf8Err.InvalidByte)
 }
 
+// The byte `offset` past `p`. Made a `*u64` from this pointer (not from an integer), a word may
+// be read at any address, as x86-64 reads it; `--debug` checks only integers made pointers.
+fn at(p: *u8, offset: i64) -> *u8 {
+    return (p as i64 + offset) as *u8
+}
+
+// The high bit of every byte of a word: none is set in plain ASCII.
+let HIGH_BITS: u64 = 0x8080_8080_8080_8080
+
+// Where the plain ASCII from `pos` ends: four words a step, then one, then a byte. x86-64 reads
+// eight bytes at any address.
+fn ascii_end(s: str, pos: i64) -> i64 {
+    var i = pos
+    loop i + 32 <= s.len {
+        let p = at(s.ptr, i) as *u64
+        if ((p[0] | p[1] | p[2] | p[3]) & HIGH_BITS) != 0 {
+            break
+        }
+        i += 32
+    }
+    loop i + 8 <= s.len {
+        if ((at(s.ptr, i) as *u64).* & HIGH_BITS) != 0 {
+            break
+        }
+        i += 8
+    }
+    loop i < s.len && s[i] < 0x80 {
+        i += 1
+    }
+    return i
+}
+
+/// Whether `s` is UTF-8: no byte out of place, nothing cut off, no overlong form, no surrogate,
+/// nothing past U+10FFFF. Plain ASCII is passed over eight bytes at a time (M350: a byte at a
+/// time, 197 MB a second).
 up fn is_valid(s: str) -> bool {
     var pos: i64 = 0
     loop pos < s.len {
+        if s[pos] < 0x80 {
+            pos = ascii_end(s, pos)
+            continue
+        }
         let (_, n) = decode_at(s, pos) catch { return false }
         pos += n
     }
@@ -179,6 +218,85 @@ up fn encode_to_str(cp: u32, arena: mem.Allocator) -> str ! Utf8Err {
     let n = try encode_cp(cp, buf)
     buf[n] = 0
     return ok(buf[0..n])
+}
+
+
+// ---------------------------------------------------------------------------------
+// UTF-16, as Windows and the Language Server Protocol count text: exactly, both ways.
+// ---------------------------------------------------------------------------------
+
+/// How many UTF-16 code units `s` takes: one for each code point below U+10000, two above.
+up fn utf16_len(s: str) -> i64 ! Utf8Err {
+    var n: i64 = 0
+    var i: i64 = 0
+    loop i < s.len {
+        let (cp, len) = try decode_at(s, i)
+        n += if cp >= 0x10000 { 2 } else { 1 }
+        i += len
+    }
+    return ok(n)
+}
+
+/// `s` as UTF-16, from `alloc` (`utf16_len(s)` units, no NUL after them): a code point above
+/// U+FFFF as a surrogate pair. An error for text that is not UTF-8.
+up fn to_utf16(s: str, alloc: mem.Allocator) -> []u16 ! Utf8Err {
+    let n = try utf16_len(s)
+    let out = mem.alloc_array[u16](alloc, if n > 0 { n } else { 1 })
+    var k: i64 = 0
+    var i: i64 = 0
+    loop i < s.len {
+        let (cp, len) = try decode_at(s, i)
+        if cp >= 0x10000 {
+            let v = cp - 0x10000
+            out[k] = (0xD800 + (v >> 10)) as u16
+            out[k + 1] = (0xDC00 + (v & 0x3FF)) as u16
+            k += 2
+        } else {
+            out[k] = cp as u16
+            k += 1
+        }
+        i += len
+    }
+    return ok(out[0..n])
+}
+
+/// UTF-16 `w` as UTF-8 text, from `alloc`; a surrogate pair as the code point it stands for.
+/// `Surrogate` for half of a pair alone.
+up fn from_utf16(w: []u16, alloc: mem.Allocator) -> str ! Utf8Err {
+    // The bytes first, then the text.
+    var bytes: i64 = 0
+    var i: i64 = 0
+    loop i < w.len {
+        let u = w[i] as u32
+        if u >= 0xD800 && u < 0xDC00 {
+            if i + 1 >= w.len || (w[i + 1] as u32) < 0xDC00 || (w[i + 1] as u32) >= 0xE000 {
+                return err(Utf8Err.Surrogate)
+            }
+            bytes += 4
+            i += 2
+            continue
+        }
+        if u >= 0xDC00 && u < 0xE000 {
+            return err(Utf8Err.Surrogate)
+        }
+        bytes += encode_len(u)
+        i += 1
+    }
+    let out = mem.alloc_bytes(alloc, bytes + 1)
+    var k: i64 = 0
+    i = 0
+    loop i < w.len {
+        var cp = w[i] as u32
+        if cp >= 0xD800 && cp < 0xDC00 {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + ((w[i + 1] as u32) - 0xDC00)
+            i += 1
+        }
+        let n = try encode_cp(cp, (out as i64 + k) as *u8)
+        k += n
+        i += 1
+    }
+    out[bytes] = 0
+    return ok(out[0..bytes])
 }
 
 // =================================================================================
@@ -308,4 +426,42 @@ test "str and utf8 iterators walk text in place" {
     loop p in parts { show(p) }
     outln("")
     assert(same_text(printed(), "0[a]1[]2[b]\n[][abc][x][y][]\n[one][two][][four][last]\n97 233 8364 128512 65533 33 \n[3][4]\n"))
+}
+
+test "utf-16 both ways, exactly" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    // a, é (2 bytes), 中 (3 bytes), 😀 (4 bytes: a surrogate pair)
+    let text = "a\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80"
+    let n = utf16_len(text) catch { -1 }
+    assert(n == 5)
+    let w = to_utf16(text, &arena) catch { mem.view[u16](null, 0) }
+    assert(w.len == 5 && w[0] == 'a' && w[1] == 0xE9 && w[2] == 0x4E2D && w[3] == 0xD83D && w[4] == 0xDE00)
+    let back = from_utf16(w, &arena) catch { "" }
+    assert(back.len == text.len)
+    loop i in 0..text.len { assert(back[i] == text[i]) }
+    var lone: [2]u16 = [0xD83D, 'x']
+    var refused = false
+    let _ = from_utf16(lone[0..2], &arena) catch |e| {
+        refused = e == Utf8Err.Surrogate
+        ""
+    }
+    assert(refused)
+}
+
+test "is_valid finds a bad byte wherever it is among plain ASCII" {
+    var b: [100]u8 = [0; 100]
+    loop i in 0..100 { b[i] = ('a' as i64 + i % 26) as u8 }
+    assert(is_valid(b[0..100]))
+    loop at in 0..100 {
+        b[at] = 0xFF
+        assert(!is_valid(b[0..100]) && is_valid(b[0..at]))
+        b[at] = 'q'
+    }
+    // A two-byte sequence among ASCII, then one cut off at the end.
+    b[40] = 0xC3
+    b[41] = 0xA9
+    assert(is_valid(b[0..100]))
+    b[99] = 0xC3
+    assert(!is_valid(b[0..100]))
 }

@@ -6,7 +6,7 @@
 test use std.atomic
 test use std.time
 
-// RAILS' COPY, for its `native` check (RAILS.md, R3; M327): built in place of `std.sync` when
+// RAILS' COPY, for its `native` check (REFERENCE.md §12; M327): built in place of `std.sync` when
 // rails runs a program for real. A `Mutex` knows its owner: released by another thread, or taken
 // while holding locks that some thread took the other way round (a cycle in the order locks are
 // taken, a deadlock waiting to happen), the program stops; so it does on a wait for a thread whose
@@ -15,6 +15,7 @@ test use std.time
 // `std.sync`'s.
 
 use std.atomic
+use std.mem
 use std.trace
 use std.win32
 
@@ -154,9 +155,53 @@ fn rails_given(m: u64) {
     }
 }
 
-up fn spawn(entry: fn(*u8) -> u32, arg: *u8) -> Thread {
-    let h = CreateThread(null, 0, entry as *u8, arg, 0, null)
+// Rails native: a handle `std` opened, counted until it is closed, so the test runner reports
+// the handles a test leaves open and not those Windows opens for the process on first use
+// (BUG 265).
+fn rails_opened(h: ?*u8) -> ?*u8 {
+    if h != null && (h as u64) != 0xFFFF_FFFF_FFFF_FFFF {
+        mem.rails_open(1)
+    }
+    return h
+}
+
+// Rails compiled (M339): what a thread starts with, so that it knows who it is first.
+type Start = {
+    entry: fn(*u8) -> u32,
+    arg: *u8,
+    id: u64,
+}
+
+extern fn rails_thread_start(p: *u8) -> u32 {
+    let s = p as *Start
+    mem.rails_race_started(s.id)
+    let entry = s.entry
+    let arg = s.arg
+    mem.heap_free(p)
+    return entry(arg)
+}
+
+// Start `entry(arg)` with `stack` bytes (0: the program's) and `flags`: through
+// `rails_thread_start` when races are checked, so that its clock starts from the starter's.
+fn rails_start(entry: fn(*u8) -> u32, arg: *u8, stack: u64, flags: u32) -> Thread {
+    let id = mem.rails_race_spawn()
+    if id >= 64 {
+        return Thread { handle: rails_opened(CreateThread(null, stack, entry as *u8, arg, flags, null)) }
+    }
+    let s = mem.heap_alloc(24) as *Start
+    s.entry = entry
+    s.arg = arg
+    s.id = id
+    let h = rails_opened(CreateThread(null, stack, rails_thread_start as *u8, s as *u8, flags, null))
+    mem.rails_race_spawned(h as u64, id)
     return Thread { handle: h }
+}
+
+/// Start a thread running `entry(arg)`. The context is typed as `stack.run`'s is: `entry` takes
+/// a pointer to what `arg` points at, so a context of the wrong type is a compile error. What
+/// `arg` points at must outlive the thread: keep it until `join`.
+up fn spawn[T](entry: fn(*T) -> u32, arg: *T) -> Thread {
+    return rails_start((entry as *u8) as fn(*u8) -> u32, arg as *u8, 0, 0)
 }
 
 // Without it, CreateThread takes the size as memory to commit at once, not as the most the
@@ -167,9 +212,8 @@ let STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x00010000
 /// (2 MiB unless `stack` in strata.toml or `--stack` says otherwise). Like the program's,
 /// the size is only reserved: memory backs the stack as the thread grows into it. Windows
 /// rounds the size up to a multiple of 64 KiB; 0 gives the program's size.
-up fn spawn_with_stack(entry: fn(*u8) -> u32, arg: *u8, stack_bytes: u64) -> Thread {
-    let h = CreateThread(null, stack_bytes, entry as *u8, arg, STACK_SIZE_PARAM_IS_A_RESERVATION, null)
-    return Thread { handle: h }
+up fn spawn_with_stack[T](entry: fn(*T) -> u32, arg: *T, stack_bytes: u64) -> Thread {
+    return rails_start((entry as *u8) as fn(*u8) -> u32, arg as *u8, stack_bytes, STACK_SIZE_PARAM_IS_A_RESERVATION)
 }
 
 up fn Thread.join(t: Thread) {
@@ -177,9 +221,11 @@ up fn Thread.join(t: Thread) {
         if WaitForSingleObject(t.handle, INFINITE) == 0xFFFFFFFF {
             rails_stop("waits for a thread whose handle was closed (joined before?)")
         }
+        mem.rails_race_joined(t.handle as u64)
         if CloseHandle(t.handle) == 0 {
             rails_stop("closes a thread's handle that was closed before")
         }
+        mem.rails_shut()
     }
 }
 
@@ -190,7 +236,10 @@ up fn Thread.join_ms(t: *Thread, ms: u32) -> bool {
     let h = t.handle
     if h == null { return true }
     if WaitForSingleObject(h, ms) != WAIT_OBJECT_0 { return false }
-    CloseHandle(h)
+    mem.rails_race_joined(h as u64)
+    if CloseHandle(h) != 0 {
+        mem.rails_shut()
+    }
     t.handle = null
     return true
 }
@@ -220,6 +269,7 @@ up fn Mutex.lock(m: *Mutex) {
     }
     rails_taken(m as u64)
     AcquireSRWLockExclusive((&m.srw) as *u8)
+    mem.rails_race_acquire(m as u64)
     m.owner = me
 }
 
@@ -233,6 +283,7 @@ up fn Mutex.unlock(m: *Mutex) {
     }
     m.owner = 0
     rails_given(m as u64)
+    mem.rails_race_release(m as u64)
     ReleaseSRWLockExclusive((&m.srw) as *u8)
 }
 
@@ -240,6 +291,7 @@ up fn Mutex.unlock(m: *Mutex) {
 /// holds it already gets false: it is not taken twice.
 up fn Mutex.try_lock(m: *Mutex) -> bool {
     if TryAcquireSRWLockExclusive((&m.srw) as *u8) == 0 { return false }
+    mem.rails_race_acquire(m as u64)
     m.owner = GetCurrentThreadId()
     if HELD_COUNT < 32 {
         HELD[HELD_COUNT] = m as u64
@@ -261,7 +313,9 @@ up fn Cond.wait(c: *Cond, m: *Mutex) {
         rails_stop("waits on a condition variable without holding the lock it names")
     }
     m.owner = 0
+    mem.rails_race_release(m as u64)
     let _ = SleepConditionVariableSRW((&c.cv) as *u8, (&m.srw) as *u8, INFINITE, 0)
+    mem.rails_race_acquire(m as u64)
     m.owner = GetCurrentThreadId()
 }
 
@@ -272,7 +326,9 @@ up fn Cond.wait_ms(c: *Cond, m: *Mutex, ms: u32) -> bool {
         rails_stop("waits on a condition variable without holding the lock it names")
     }
     m.owner = 0
+    mem.rails_race_release(m as u64)
     let woke = SleepConditionVariableSRW((&c.cv) as *u8, (&m.srw) as *u8, ms, 0) != 0
+    mem.rails_race_acquire(m as u64)
     m.owner = GetCurrentThreadId()
     return woke
 }
@@ -478,8 +534,7 @@ test type Shared = {
     mu: Mutex = Mutex {},
 }
 
-test fn worker(arg: *u8) -> u32 {
-    let st = arg as *Shared
+test fn worker(st: *Shared) -> u32 {
     loop i in 0..10000 {
         atomic.fetch_add(&st.atomic_count, 1, atomic.Order.SeqCst)
         st.mu.lock()
@@ -493,10 +548,10 @@ test "sync threads mutex and x86 atomics" {
     var st = Shared {}
     st.mu.init()
 
-    let t1 = spawn(worker, (&st) as *u8)
-    let t2 = spawn(worker, (&st) as *u8)
-    let t3 = spawn(worker, (&st) as *u8)
-    let t4 = spawn(worker, (&st) as *u8)
+    let t1 = spawn(worker, &st)
+    let t2 = spawn(worker, &st)
+    let t3 = spawn(worker, &st)
+    let t4 = spawn(worker, &st)
 
     t1.join()
     t2.join()
@@ -528,8 +583,7 @@ test type Board = {
 }
 
 // Count itself done under the mutex and wake the waiter; record its thread id.
-test fn finisher(arg: *u8) -> u32 {
-    let b = arg as *Board
+test fn finisher(b: *Board) -> u32 {
     b.mu.lock()
     b.ids[b.next] = thread_id()
     b.next += 1
@@ -540,8 +594,7 @@ test fn finisher(arg: *u8) -> u32 {
 }
 
 // Wait for the event, then release one job.
-test fn gated(arg: *u8) -> u32 {
-    let b = arg as *Board
+test fn gated(b: *Board) -> u32 {
     b.go.wait()
     b.jobs.release(1)
     return 0
@@ -550,7 +603,7 @@ test fn gated(arg: *u8) -> u32 {
 test "a condition variable waits for threads to finish, each with its own id" {
     var b = Board {}
     var ts: [4]Thread = [Thread { handle: null }; 4]
-    loop i in 0..4 { ts[i] = spawn(finisher, (&b) as *u8) }
+    loop i in 0..4 { ts[i] = spawn(finisher, &b) }
     b.mu.lock()
     loop b.done < 4 { b.cv.wait(&b.mu) }
     b.mu.unlock()
@@ -579,7 +632,7 @@ test "a condition variable waits for threads to finish, each with its own id" {
 test "an event lets threads go, and a semaphore counts the jobs they finish" {
     var b = Board {}
     var ts: [4]Thread = [Thread { handle: null }; 4]
-    loop i in 0..4 { ts[i] = spawn(gated, (&b) as *u8) }
+    loop i in 0..4 { ts[i] = spawn(gated, &b) }
     // Nothing has finished before the event is set, and a wait for one runs out.
     assert(!b.jobs.acquire_ms(30))
     assert(!b.jobs.try_acquire() && !b.go.is_set())

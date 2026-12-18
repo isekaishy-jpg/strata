@@ -1,0 +1,282 @@
+//! OpenPBR Surface colour-space utilities, units, and robust shading frames.
+//!
+//! Conventions:
+//! - Right-handed world space, Y up, metres by default (`unit_meters = 1.0`).
+//! - Directions `wo` (view) and `wi` (light) point AWAY from the shading point.
+//! - Local shading frame: `t` (+X tangent), `b` (+Y bitangent), `n` (+Z normal).
+//! - All BSDF math operates in scene-linear RGB (`Color3`). Transfer functions
+//!   are applied ONLY to colour-encoded textures, never to scalar data maps
+//!   (roughness, metalness, opacity, masks, normals, thickness).
+
+use std.math as m
+use kit.math.linalg as la
+
+up let PI: f64 = 3.14159265358979323846
+up let INV_PI: f64 = 0.31830988618379067154
+up let TWO_PI: f64 = 6.28318530717958647692
+
+up type ColorSpace = | LinearSrgb | LinearRec2020 | AcesCg
+
+up type Color3 = {
+    r: f64 = 0.0,
+    g: f64 = 0.0,
+    b: f64 = 0.0,
+}
+
+up fn rgb(r: f64, g: f64, b: f64) -> Color3 {
+    return Color3 { r: r, g: g, b: b }
+}
+
+up fn gray(v: f64) -> Color3 {
+    return Color3 { r: v, g: v, b: v }
+}
+
+up fn is_finite_f64(x: f64) -> bool {
+    return (m.f64_to_bits(x) & 0x7ff0000000000000) != 0x7ff0000000000000
+}
+
+up fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+up fn Color3.is_finite(c: Color3) -> bool {
+    return is_finite_f64(c.r) && is_finite_f64(c.g) && is_finite_f64(c.b)
+}
+
+up fn Color3.add(a: Color3, b: Color3) -> Color3 {
+    return Color3 { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b }
+}
+
+up fn Color3.sub(a: Color3, b: Color3) -> Color3 {
+    return Color3 { r: a.r - b.r, g: a.g - b.g, b: a.b - b.b }
+}
+
+up fn Color3.mul(a: Color3, b: Color3) -> Color3 {
+    return Color3 { r: a.r * b.r, g: a.g * b.g, b: a.b * b.b }
+}
+
+up fn Color3.scale(a: Color3, s: f64) -> Color3 {
+    return Color3 { r: a.r * s, g: a.g * s, b: a.b * s }
+}
+
+up fn Color3.lerp(a: Color3, b: Color3, t: f64) -> Color3 {
+    return Color3 {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+    }
+}
+
+up fn Color3.clamp(c: Color3, lo: f64, hi: f64) -> Color3 {
+    return Color3 {
+        r: clamp_f64(c.r, lo, hi),
+        g: clamp_f64(c.g, lo, hi),
+        b: clamp_f64(c.b, lo, hi),
+    }
+}
+
+up fn Color3.max_comp(c: Color3) -> f64 {
+    return m.max_f64(c.r, m.max_f64(c.g, c.b))
+}
+
+up fn Color3.min_comp(c: Color3) -> f64 {
+    return m.min_f64(c.r, m.min_f64(c.g, c.b))
+}
+
+up fn Color3.luminance(c: Color3) -> f64 {
+    // Rec.709 / sRGB linear luminance
+    return 0.2126729 * c.r + 0.7151522 * c.g + 0.0721750 * c.b
+}
+
+up fn Color3.pow_scalar(c: Color3, e: f64) -> Color3 {
+    let er = if c.r <= 0.0 { 0.0 } else { m.pow_f64(c.r, e) }
+    let eg = if c.g <= 0.0 { 0.0 } else { m.pow_f64(c.g, e) }
+    let eb = if c.b <= 0.0 { 0.0 } else { m.pow_f64(c.b, e) }
+    return Color3 { r: er, g: eg, b: eb }
+}
+
+// -----------------------------------------------------------------------------
+// Exact IEC 61966-2-1 sRGB transfer functions
+
+up fn srgb_to_linear_scalar(s: f64) -> f64 {
+    let x = clamp_f64(s, 0.0, 1.0)
+    if x <= 0.04045 { return x / 12.92 }
+    return m.pow_f64((x + 0.055) / 1.055, 2.4)
+}
+
+up fn linear_to_srgb_scalar(l: f64) -> f64 {
+    let x = clamp_f64(l, 0.0, 1.0)
+    if x <= 0.0031308 { return x * 12.92 }
+    return 1.055 * m.pow_f64(x, 1.0 / 2.4) - 0.055
+}
+
+up fn srgb_to_linear(c: Color3) -> Color3 {
+    return Color3 {
+        r: srgb_to_linear_scalar(c.r),
+        g: srgb_to_linear_scalar(c.g),
+        b: srgb_to_linear_scalar(c.b),
+    }
+}
+
+up fn linear_to_srgb(c: Color3) -> Color3 {
+    return Color3 {
+        r: linear_to_srgb_scalar(c.r),
+        g: linear_to_srgb_scalar(c.g),
+        b: linear_to_srgb_scalar(c.b),
+    }
+}
+
+// Color-space primary conversions (D65 Bradford-adapted matrices)
+up fn convert_color_space(c: Color3, src: ColorSpace, dst: ColorSpace) -> Color3 {
+    if src == dst { return c }
+    // First convert src -> LinearSrgb
+    var srgb = c
+    if src == ColorSpace.LinearRec2020 {
+        srgb = Color3 {
+            r:  1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+            g: -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+            b: -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b,
+        }
+    } else if src == ColorSpace.AcesCg {
+        srgb = Color3 {
+            r:  1.7050510 * c.r - 0.6217921 * c.g - 0.0832589 * c.b,
+            g: -0.1302564 * c.r + 1.1408047 * c.g - 0.0105483 * c.b,
+            b: -0.0240034 * c.r - 0.1289690 * c.g + 1.1529724 * c.b,
+        }
+    }
+    if dst == ColorSpace.LinearSrgb { return srgb }
+    if dst == ColorSpace.LinearRec2020 {
+        return Color3 {
+            r: 0.6274039 * srgb.r + 0.3292830 * srgb.g + 0.0433131 * srgb.b,
+            g: 0.0690973 * srgb.r + 0.9195404 * srgb.g + 0.0113623 * srgb.b,
+            b: 0.0163914 * srgb.r + 0.0880133 * srgb.g + 0.8955953 * srgb.b,
+        }
+    }
+    // AcesCg
+    return Color3 {
+        r: 0.6130974 * srgb.r + 0.3395231 * srgb.g + 0.0473795 * srgb.b,
+        g: 0.0701937 * srgb.r + 0.9163539 * srgb.g + 0.0134524 * srgb.b,
+        b: 0.0206156 * srgb.r + 0.1095698 * srgb.g + 0.8698146 * srgb.b,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Robust Orthonormal Frame & Resolved Shading Point
+
+up type Frame = {
+    t: la.Vec3 = la.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+    b: la.Vec3 = la.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+    n: la.Vec3 = la.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+    handedness: f64 = 1.0,
+    degenerate_tangent: bool = false,
+}
+
+up fn vec3_is_finite(v: la.Vec3) -> bool {
+    return is_finite_f64(v.x) && is_finite_f64(v.y) && is_finite_f64(v.z)
+}
+
+/// Frisvad-style branchless orthonormal basis from a unit normal `n`.
+up fn frame_from_normal(n_in: la.Vec3) -> Frame {
+    var n = n_in
+    let nlen2 = n.dot(n)
+    if !vec3_is_finite(n) || nlen2 < 1.0e-18 {
+        n = la.vec3(0.0, 1.0, 0.0)
+    } else {
+        n = n.scale(1.0 / m.sqrt(nlen2))
+    }
+    var t = la.Vec3 {}
+    if m.abs_f64(n.z) < 0.999999 {
+        t = la.vec3(-n.y, n.x, 0.0).normalize()
+    } else {
+        t = la.vec3(1.0, 0.0, 0.0)
+    }
+    let b = n.cross(t)
+    return Frame { t: t, b: b, n: n, handedness: 1.0, degenerate_tangent: false }
+}
+
+/// Construct a robust orthonormal tangent frame from `n_in`, optional `t_in`, and
+/// tangent handedness sign (`+1.0` or `-1.0` for mirrored UVs). Falls back cleanly
+/// if `t_in` is zero, non-finite, or collinear with `n_in`.
+up fn frame_from_nt(n_in: la.Vec3, t_in: la.Vec3, sign_in: f64) -> Frame {
+    let sign = if sign_in < 0.0 { -1.0 } else { 1.0 }
+    var n = n_in
+    let nlen2 = n.dot(n)
+    if !vec3_is_finite(n) || nlen2 < 1.0e-18 {
+        var fb = frame_from_normal(la.vec3(0.0, 1.0, 0.0))
+        fb.handedness = sign
+        fb.degenerate_tangent = true
+        return fb
+    }
+    n = n.scale(1.0 / m.sqrt(nlen2))
+
+    if !vec3_is_finite(t_in) {
+        var fb = frame_from_normal(n)
+        fb.handedness = sign
+        fb.b = fb.b.scale(sign)
+        fb.degenerate_tangent = true
+        return fb
+    }
+    // Gram-Schmidt orthogonalize T against N
+    let proj = t_in.sub(n.scale(n.dot(t_in)))
+    let plen2 = proj.dot(proj)
+    if plen2 < 1.0e-12 {
+        var fb = frame_from_normal(n)
+        fb.handedness = sign
+        fb.b = fb.b.scale(sign)
+        fb.degenerate_tangent = true
+        return fb
+    }
+    let t = proj.scale(1.0 / m.sqrt(plen2))
+    let b = n.cross(t).scale(sign)
+    return Frame { t: t, b: b, n: n, handedness: sign, degenerate_tangent: false }
+}
+
+up fn Frame.to_local(f: Frame, w: la.Vec3) -> la.Vec3 {
+    return la.vec3(w.dot(f.t), w.dot(f.b), w.dot(f.n))
+}
+
+up fn Frame.to_world(f: Frame, l: la.Vec3) -> la.Vec3 {
+    return f.t.scale(l.x).add(f.b.scale(l.y)).add(f.n.scale(l.z))
+}
+
+/// Typed resolved shading point passed to OpenPBR preparation and evaluation.
+/// Contains NO scene transforms, texture handles, or renderer draw flags.
+up type ShadingPoint = {
+    position: la.Vec3 = la.Vec3 {},
+    geo_normal: la.Vec3 = la.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+    shading_frame: Frame = Frame {},
+    coat_frame: Frame = Frame {},
+    wo: la.Vec3 = la.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, // outgoing/view direction in world space (unit)
+    front_facing: bool = true,                         // true if incident from exterior (dot(wo, geo_normal) >= 0)
+    unit_meters: f64 = 1.0,                            // world-unit scale in metres (for transmission_depth / subsurface_radius)
+    color_space: ColorSpace = ColorSpace.LinearSrgb,
+    uv: [2]f64 = [0.0, 0.0],
+}
+
+up fn ShadingPoint.make(
+    pos: la.Vec3,
+    geo_n: la.Vec3,
+    shade_n: la.Vec3,
+    shade_t: la.Vec3,
+    tangent_sign: f64,
+    wo_world: la.Vec3,
+) -> ShadingPoint {
+    let gn = if vec3_is_finite(geo_n) && geo_n.dot(geo_n) > 1.0e-18 { geo_n.normalize() } else { la.vec3(0.0, 1.0, 0.0) }
+    let wo = if vec3_is_finite(wo_world) && wo_world.dot(wo_world) > 1.0e-18 { wo_world.normalize() } else { gn }
+    let front = wo.dot(gn) >= 0.0
+    let sn_eff = if front { shade_n } else { shade_n.scale(-1.0) }
+    let sf = frame_from_nt(sn_eff, shade_t, tangent_sign)
+    return ShadingPoint {
+        position: pos,
+        geo_normal: if front { gn } else { gn.scale(-1.0) },
+        shading_frame: sf,
+        coat_frame: sf,
+        wo: wo,
+        front_facing: front,
+        unit_meters: 1.0,
+        color_space: ColorSpace.LinearSrgb,
+        uv: [0.0, 0.0],
+    }
+}

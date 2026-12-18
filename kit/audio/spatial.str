@@ -48,8 +48,7 @@ fn load(p: *i64) -> i64 {
 }
 
 fn store(p: *i64, v: i64) {
-    let old = atomic.fetch_add(p, 0, atomic.Order.SeqCst)
-    let _ = atomic.fetch_add(p, v - old, atomic.Order.SeqCst)
+    atomic.store(p, v, atomic.Order.SeqCst)
 }
 
 // ---------------------------------------------------------------------------------
@@ -101,8 +100,10 @@ up fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
 }
 
 /// A vector one thread writes and another reads without tearing: two copies and an index.
-/// The reader copies the current one and checks that fewer than two writes happened
-/// meanwhile (a second write would reuse the slot being read), retrying a few times.
+/// A write counts twice on `seq`: once before it touches the idle copy and once after it has
+/// made that copy current. A reader can only be overwritten once one write has finished and
+/// the next has started (two counts after its first look, or three), so a copy taken while at
+/// most one count went by is whole. Otherwise it retries, up to 16 times. One writer per cell.
 type VecCell = { seq: i64, idx: i64, a: Vec3, b: Vec3 }
 
 fn cell_new(v: Vec3) -> VecCell {
@@ -110,6 +111,7 @@ fn cell_new(v: Vec3) -> VecCell {
 }
 
 fn VecCell.set(self: *VecCell, v: Vec3) {
+    let _ = atomic.fetch_add(&self.seq, 1, atomic.Order.SeqCst)
     if load(&self.idx) == 0 {
         self.b = v
         store(&self.idx, 1)
@@ -123,11 +125,12 @@ fn VecCell.set(self: *VecCell, v: Vec3) {
 fn VecCell.get(self: *VecCell) -> Vec3 {
     var v = self.a
     var tries: i64 = 0
-    loop tries < 4 {
+    // Bounded for the audio thread. Only a writer storing without pause can use up the tries.
+    loop tries < 16 {
         let s1 = load(&self.seq)
         if load(&self.idx) == 0 { v = self.a } else { v = self.b }
         let s2 = load(&self.seq)
-        if s2 - s1 < 2 { return v }
+        if s2 - s1 <= 1 { return v }
         tries += 1
     }
     return v

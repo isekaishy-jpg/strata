@@ -136,7 +136,9 @@ impl<'a> Lexer<'a> {
         Self {
             comments: Vec::new(),
             src: src.as_bytes(),
-            pos: 0,
+            // A UTF-8 byte order mark, as some Windows editors write, is not part of the code
+            // (BUG 268); offsets still count it, so spans index the text as read.
+            pos: if src.starts_with('\u{feff}') { 3 } else { 0 },
             line: 1,
             col: 1,
             file_id,

@@ -1,6 +1,8 @@
 //! Console I/O built bottom-up on std.win32.
 //! Note: std.win32 is NOT re-lifted here, so importers of std.io only see the clean io API.
 
+use std.mem
+use std.num
 use std.win32
 
 fn write_raw(handle_id: i32, ptr: *u8, len: i64) {
@@ -16,15 +18,31 @@ up fn print(s: str) {
     write_raw(win32.STD_OUTPUT_HANDLE, s.ptr, s.len)
 }
 
-up fn println(s: str) {
-    print(s)
-    print("\n")
+// `s` and a line end in one write, so that another thread's text cannot land between them.
+fn write_line(handle_id: i32, s: str) {
+    if s.len < 256 {
+        var line: [256]u8 = [0; 256]
+        mem.copy_bytes(&line[0], s.ptr, s.len)
+        line[s.len] = '\n'
+        write_raw(handle_id, &line[0], s.len + 1)
+        return
+    }
+    let line = mem.alloc_temp(s.len + 1)
+    defer mem.free_temp(line)
+    mem.copy_bytes(line, s.ptr, s.len)
+    line[s.len] = '\n'
+    write_raw(handle_id, line, s.len + 1)
 }
 
+/// Write `s` and a line end to standard output, in one write.
+up fn println(s: str) {
+    write_line(win32.STD_OUTPUT_HANDLE, s)
+}
+
+/// Write `s` and a line end to standard error, in one write, so that threads printing at once
+/// do not split each other's lines.
 up fn eprintln(s: str) {
-    write_raw(win32.STD_ERROR_HANDLE, s.ptr, s.len)
-    let nl = "\n"
-    write_raw(win32.STD_ERROR_HANDLE, nl.ptr, nl.len)
+    write_line(win32.STD_ERROR_HANDLE, s)
 }
 
 up fn print_i64(n: i64) {
@@ -71,6 +89,216 @@ up fn println_i64(n: i64) {
 /// A structural interface: a type with a matching `write_str` is a `Writer` without saying so.
 up type Writer = interface {
     fn write_str(self, s: str) -> i64
+}
+
+/// Standard output or standard error as a `Writer`: `io.stdout` and `io.stderr`, so that
+/// `io.Buffered` can be put over them and `fmt` can write to them. Each write is one call to
+/// Windows.
+up type Stream = {
+    handle: i32,
+}
+
+up fn Stream.write_str(self: *Stream, s: str) -> i64 {
+    write_raw(self.handle, s.ptr, s.len)
+    return s.len
+}
+
+up var stdout: Stream = Stream { handle: win32.STD_OUTPUT_HANDLE }
+
+up var stderr: Stream = Stream { handle: win32.STD_ERROR_HANDLE }
+
+// ---------------------------------------------------------------------------------
+// Standard input, read through one buffer, so that lines and exact counts can be taken from it
+// in any order (as a language server reads a header line, then a body of a given length). One
+// thread reads it at a time.
+// ---------------------------------------------------------------------------------
+
+let INPUT_SIZE: i64 = 65536
+
+var INPUT: [65536]u8 = [0; 65536]
+var input_start: i64 = 0
+var input_end: i64 = 0
+var input_done: bool = false
+
+// The byte `offset` past `p`, as a pointer (`--debug` checks only integers made pointers).
+fn at(p: *u8, offset: i64) -> *u8 {
+    return (p as i64 + offset) as *u8
+}
+
+// One read from standard input into `p` (at most `n` bytes): how many, 0 at its end.
+fn read_raw(p: *u8, n: i64) -> i64 {
+    if input_done || n <= 0 {
+        return 0
+    }
+    var got: u32 = 0
+    let want = if n > 0x40000000 { 0x40000000 } else { n }
+    if win32.ReadFile(win32.GetStdHandle(win32.STD_INPUT_HANDLE), p, want as u32, &got, null) == 0 || got == 0 {
+        input_done = true
+        return 0
+    }
+    return got as i64
+}
+
+// More of standard input into the buffer, after what is not read yet (moved to its front): false
+// at its end.
+fn fill() -> bool {
+    if input_start == input_end {
+        input_start = 0
+        input_end = 0
+    } else if input_start > 0 {
+        let left = input_end - input_start
+        mem.move_bytes(&INPUT[0], &INPUT[input_start], left)
+        input_start = 0
+        input_end = left
+    }
+    let got = read_raw(&INPUT[input_end], INPUT_SIZE - input_end)
+    input_end += got
+    return got > 0
+}
+
+// `p`, holding `len` bytes of `cap` from `a`, with room for `more`: grown in place where it can
+// be, moved where it cannot. Its new capacity.
+fn room(a: mem.Allocator, p: **u8, len: i64, cap: i64, more: i64) -> i64 {
+    if len + more <= cap {
+        return cap
+    }
+    var bigger = if cap < 256 { 256 } else { cap * 2 }
+    loop bigger < len + more {
+        bigger *= 2
+    }
+    if !a.resize(p.*, cap as u64, bigger as u64, 8) {
+        let moved = mem.alloc_bytes(a, bigger)
+        mem.copy_bytes(moved, p.*, len)
+        a.free(p.*, cap as u64, 8)
+        p.* = moved
+    }
+    return bigger
+}
+
+/// Up to `buf.len` bytes of standard input into `buf`: how many, and 0 at its end.
+up fn read(buf: []u8) -> i64 {
+    if buf.len == 0 {
+        return 0
+    }
+    if input_start < input_end {
+        let n = if input_end - input_start < buf.len { input_end - input_start } else { buf.len }
+        mem.copy_bytes(buf.ptr, &INPUT[input_start], n)
+        input_start += n
+        return n
+    }
+    return read_raw(buf.ptr, buf.len)
+}
+
+/// All of standard input that is left, as text from `arena`, with a NUL after its end: what is
+/// buffered, then the rest read straight into what is returned.
+up fn read_all(arena: mem.Allocator) -> str {
+    var cap: i64 = 4096
+    var buf = mem.alloc_bytes(arena, cap)
+    var len: i64 = 0
+    loop {
+        cap = room(arena, &buf, len, cap, 1024)
+        // One byte kept for the NUL.
+        let got = read(mem.view[u8](at(buf, len), cap - len - 1))
+        if got == 0 {
+            break
+        }
+        len += got
+    }
+    buf[len] = 0
+    return buf[0..len]
+}
+
+/// Exactly `n` bytes of standard input, as text from `arena` with a NUL after its end, or null
+/// when it ends first (what there was is taken all the same).
+up fn read_exact(n: i64, arena: mem.Allocator) -> ?str {
+    assert(n >= 0)
+    let buf = mem.alloc_bytes(arena, n + 1)
+    var len: i64 = 0
+    loop len < n {
+        let got = read(mem.view[u8](at(buf, len), n - len))
+        if got == 0 {
+            return null
+        }
+        len += got
+    }
+    buf[n] = 0
+    return buf[0..n]
+}
+
+/// The next line of standard input without its `\n` or `\r\n`, as text from `arena` with a NUL
+/// after its end; null at the end of input. A last line with no line end is a line all the same.
+up fn read_line(arena: mem.Allocator) -> ?str {
+    var cap: i64 = 0
+    var buf = mem.alloc_bytes(arena, 1)
+    cap = 1
+    var len: i64 = 0
+    var any = false
+    loop {
+        if input_start == input_end && !fill() {
+            if !any {
+                return null
+            }
+            break
+        }
+        any = true
+        var stop = input_start
+        loop stop < input_end && INPUT[stop] != '\n' {
+            stop += 1
+        }
+        let n = stop - input_start
+        cap = room(arena, &buf, len, cap, n + 1)
+        mem.copy_bytes(at(buf, len), &INPUT[input_start], n)
+        len += n
+        input_start = stop
+        if stop < input_end {
+            input_start += 1
+            break
+        }
+    }
+    if len > 0 && buf[len - 1] == '\r' {
+        len -= 1
+    }
+    buf[len] = 0
+    return buf[0..len]
+}
+
+/// A `Writer` over another, holding what is written in `buf` and passing it on when `buf` is full
+/// or when the program calls `flush`: what a program writes is written when it says, not behind
+/// its back. Text as long as the buffer or longer goes straight through, after what is held.
+/// What is held when the program stops is lost, so make one with a `flush` beside it:
+///
+///     var space: [4096]u8 = [0; 4096]
+///     var out = io.Buffered.new(w, space[0..4096])
+///     defer out.flush()
+up type Buffered = {
+    inner: Writer,
+    buf: []u8,
+    len: i64,
+}
+
+/// A `Buffered` writing to `inner` through `buf`, which must outlive it.
+up fn Buffered.new(inner: Writer, buf: []u8) -> Buffered {
+    return Buffered { inner: inner, buf: buf, len: 0 }
+}
+
+/// Pass on what is held, if anything.
+up fn Buffered.flush(self: *Buffered) {
+    if self.len > 0 {
+        let _ = self.inner.write_str(self.buf[0..self.len])
+        self.len = 0
+    }
+}
+
+up fn Buffered.write_str(self: *Buffered, s: str) -> i64 {
+    if self.len + s.len > self.buf.len {
+        self.flush()
+        if s.len >= self.buf.len {
+            return self.inner.write_str(s)
+        }
+    }
+    mem.copy_bytes((self.buf.ptr as i64 + self.len) as *u8, s.ptr, s.len)
+    self.len += s.len
+    return s.len
 }
 
 /// Format a signed 64-bit integer directly into any `Writer`.
@@ -235,84 +463,44 @@ up fn write_f64(w: Writer, x: f64, decimals: i64) {
     }
 }
 
-// Text built up for trimming before it is written.
-type Digits = { bytes: [96]u8, len: i64 }
+/// Format `x` as the shortest text that reads back as it: `0.1`, `0.30000000000000004`, `1.5`,
+/// `-2`, whole numbers of 10^16 and more in full, below 10^-5 as `1.5e-7`; `nan`, `inf`, `-inf`,
+/// and `-0` for negative zero (`std.num.format_f64`).
+up fn write_float(w: Writer, x: f64) {
+    var buf: [330]u8 = [0; 330]
+    let n = num.format_f64(x, buf[0..330])
+    let _ = w.write_str(buf[0..n])
+}
 
-fn Digits.write_str(self: *Digits, s: str) -> i64 {
+test type Taken = { text: [64]u8, len: i64, writes: i64 }
+
+test fn Taken.write_str(self: *Taken, s: str) -> i64 {
     loop i in 0..s.len {
-        if self.len < 96 {
-            self.bytes[self.len] = s[i]
-            self.len += 1
-        }
+        self.text[self.len + i] = s[i]
     }
+    self.len += s.len
+    self.writes += 1
     return s.len
 }
 
-// `d`'s text without trailing zeros after a point, nor the point itself when nothing follows.
-fn Digits.trimmed(self: *Digits) -> str {
-    var has_point = false
-    loop i in 0..self.len { if self.bytes[i] == '.' { has_point = true } }
-    var n = self.len
-    if has_point {
-        loop n > 0 && self.bytes[n - 1] == '0' { n -= 1 }
-        if n > 0 && self.bytes[n - 1] == '.' { n -= 1 }
-    }
-    return (&self.bytes[0])[0..n]
-}
-
-/// Format `x` as briefly as 15 significant digits allow: `0.1`, `1.5`, `-2`, `0.333333333333333`,
-/// whole numbers of 10^16 and more in full, and below 10^-5 as `1.5e-7`. NaN and the
-/// infinities as `write_f64` writes them.
-up fn write_float(w: Writer, x: f64) {
-    if x != x || x - x != 0.0 {
-        write_f64(w, x, 0)
-        return
-    }
-    if x == 0.0 {
-        let _ = w.write_str("0")
-        return
-    }
-    var v = x
-    if v < 0.0 {
-        let _ = w.write_str("-")
-        v = -v
-    }
-    if v >= 10000000000000000.0 {
-        write_f64(w, v, 0)
-        return
-    }
-    var out = Digits { bytes: [0; 96], len: 0 }
-    if v >= 0.00001 {
-        // Decimals enough for 15 significant digits.
-        var digits: i64 = 0
-        var p = 1.0
-        loop v >= p && digits < 17 {
-            p *= 10.0
-            digits += 1
-        }
-        var zeros: i64 = 0
-        var q = 0.1
-        loop digits == 0 && v < q {
-            q /= 10.0
-            zeros += 1
-        }
-        write_f64(&out, v, if digits > 0 { 15 - digits } else { 15 + zeros })
-        let _ = w.write_str(out.trimmed())
-        return
-    }
-    // Scientific: a mantissa from 1 to 10 and the exponent.
-    var e: i64 = 0
-    loop v < 1.0 {
-        v *= 10.0
-        e += 1
-    }
-    // A mantissa that rounds up to 10 is 1 of the next power.
-    if v + 0.000000000000005 >= 10.0 {
-        v /= 10.0
-        e -= 1
-    }
-    write_f64(&out, v, 14)
-    let _ = w.write_str(out.trimmed())
-    let _ = w.write_str("e-")
-    write_i64(w, e)
+test "buffered output is passed on when full or flushed, and not before" {
+    var t = Taken { text: [0; 64], len: 0, writes: 0 }
+    var space: [8]u8 = [0; 8]
+    var out = Buffered.new(&t, space[0..8])
+    let _ = out.write_str("abc")
+    let _ = out.write_str("def")
+    assert(t.writes == 0)
+    // "gh" would not fit: "abcdef" goes on first.
+    let _ = out.write_str("gh!")
+    assert(t.writes == 1 && t.len == 6)
+    // Longer than the buffer: what is held, then the text itself.
+    let _ = out.write_str("0123456789")
+    assert(t.writes == 3 && t.len == 19)
+    write_i64(&out, -42)
+    assert(t.len == 19)
+    out.flush()
+    out.flush()
+    assert(t.writes == 4 && t.len == 22)
+    let want = "abcdefgh!0123456789-42"
+    loop i in 0..want.len { assert(t.text[i] == want[i]) }
 }

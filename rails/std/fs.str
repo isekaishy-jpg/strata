@@ -1,6 +1,6 @@
 //! Native Windows file I/O built on std.win32 + std.mem with defer & error unions.
 
-// RAILS' COPY, for its `native` check (RAILS.md, R3; M327): built in place of `std.fs` when
+// RAILS' COPY, for its `native` check (REFERENCE.md §12; M327): built in place of `std.fs` when
 // rails runs a program for real. Every handle it closes goes through `rails_close`, so closing one
 // that is not open (closed before, or never opened) stops the program, writing `rails native:
 // ...` and the stack. Everything else is `std.fs`'s, and rails' tests check that every `up`
@@ -49,9 +49,22 @@ let FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400
 
 extern "kernel32.dll" fn GetLastError() -> u32
 
+// Rails native: a handle `std` opened, counted until it is closed, so the test runner reports
+// the handles a test leaves open and not those Windows opens for the process on first use
+// (BUG 265).
+fn rails_opened(h: ?*u8) -> ?*u8 {
+    if h != null && (h as u64) != 0xFFFF_FFFF_FFFF_FFFF {
+        mem.rails_open(1)
+    }
+    return h
+}
+
 // Rails native: close `h`, stopping the program if it was not open.
 fn rails_close(h: ?*u8) -> i32 {
     let r = win32.CloseHandle(h)
+    if r != 0 {
+        mem.rails_shut()
+    }
     if r == 0 && GetLastError() == 6 {
         var wrote: u32 = 0
         let msg = "rails native: the program closes a handle that is not open: closed before, or never opened\n"
@@ -108,7 +121,7 @@ up fn write_file(path: str, data: str) -> i64 ! FsErr {
         return err(FsErr.OpenFailed)
     }
     defer free_path(cpath)
-    let h = CreateFileW(
+    let h = rails_opened(CreateFileW(
         cpath,
         win32.GENERIC_WRITE,
         0,
@@ -116,7 +129,7 @@ up fn write_file(path: str, data: str) -> i64 ! FsErr {
         win32.CREATE_ALWAYS,
         win32.FILE_ATTRIBUTE_NORMAL,
         null,
-    )
+    ))
     if is_invalid_handle(h) {
         return err(FsErr.OpenFailed)
     }
@@ -130,7 +143,7 @@ up fn read_file(path: str, arena: mem.Allocator) -> str ! FsErr {
         return err(FsErr.OpenFailed)
     }
     defer free_path(cpath)
-    let h = CreateFileW(
+    let h = rails_opened(CreateFileW(
         cpath,
         win32.GENERIC_READ,
         win32.FILE_SHARE_READ,
@@ -138,7 +151,7 @@ up fn read_file(path: str, arena: mem.Allocator) -> str ! FsErr {
         win32.OPEN_EXISTING,
         win32.FILE_ATTRIBUTE_NORMAL,
         null,
-    )
+    ))
     if is_invalid_handle(h) {
         return err(FsErr.OpenFailed)
     }
@@ -217,7 +230,7 @@ up fn file_size(path: str) -> i64 ! FsErr {
         return err(FsErr.OpenFailed)
     }
     defer free_path(cpath)
-    let h = CreateFileW(
+    let h = rails_opened(CreateFileW(
         cpath,
         win32.GENERIC_READ,
         win32.FILE_SHARE_READ,
@@ -225,7 +238,7 @@ up fn file_size(path: str) -> i64 ! FsErr {
         win32.OPEN_EXISTING,
         win32.FILE_ATTRIBUTE_NORMAL,
         null,
-    )
+    ))
     if is_invalid_handle(h) {
         return err(FsErr.OpenFailed)
     }
@@ -425,7 +438,7 @@ up fn append_file(path: str, data: str) -> i64 ! FsErr {
     }
     defer free_path(cpath)
     // OPEN_ALWAYS = 4
-    let h = CreateFileW(
+    let h = rails_opened(CreateFileW(
         cpath,
         win32.GENERIC_WRITE,
         0,
@@ -433,7 +446,7 @@ up fn append_file(path: str, data: str) -> i64 ! FsErr {
         4,
         win32.FILE_ATTRIBUTE_NORMAL,
         null,
-    )
+    ))
     if is_invalid_handle(h) {
         return err(FsErr.OpenFailed)
     }
@@ -697,6 +710,50 @@ up fn remove_dir_all(path: str, arena: mem.Allocator) -> void ! FsErr {
         return err(FsErr.WriteFailed)
     }
     return ok()
+}
+
+
+// `std.fs`'s own, unchanged here: neither opens a handle for rails to watch.
+extern "kernel32.dll" fn GetFullPathNameW(name: ?*u16, length: u32, buffer: ?*u16, file_part: ?*u8) -> u32
+extern "kernel32.dll" fn GetFileAttributesExW(name: ?*u16, level: i32, info: *u8) -> i32
+
+/// `path` as a full path, as Windows makes one: from the drive, with `.` and `..` worked out
+/// against the working folder, in memory from `arena`. The file need not exist.
+up fn full_path(path: str, arena: mem.Allocator) -> str ! FsErr {
+    let wide = mem.wide_temp(path)
+    if wide == null {
+        return err(FsErr.OpenFailed)
+    }
+    defer mem.free_temp(wide as ?*u8)
+    let need = GetFullPathNameW(wide, 0, null, null)
+    if need == 0 {
+        return err(FsErr.OpenFailed)
+    }
+    let buf = mem.alloc_temp((need as i64) * 2) as *u16
+    defer mem.free_temp(buf as ?*u8)
+    let got = GetFullPathNameW(wide, need, buf, null)
+    if got == 0 || got >= need {
+        return err(FsErr.OpenFailed)
+    }
+    return ok(mem.utf8_from_wide(buf, got as i64, arena))
+}
+
+// 100-nanosecond ticks from 1601 to 1970, where Windows and Unix time begin.
+let EPOCH_DIFFERENCE: i64 = 116444736000000000
+
+/// When the file or folder at `path` was last written, in nanoseconds since 1970 (UTC).
+up fn modified(path: str) -> i64 ! FsErr {
+    let wide = mem.wide_temp(path)
+    if wide == null {
+        return err(FsErr.ReadFailed)
+    }
+    defer mem.free_temp(wide as ?*u8)
+    var info: [9]u32 = [0; 9]
+    if GetFileAttributesExW(wide, 0, (&info[0]) as *u8) == 0 {
+        return err(FsErr.ReadFailed)
+    }
+    let ticks = ((info[6] as u64) << 32 | (info[5] as u64)) as i64
+    return ok((ticks - EPOCH_DIFFERENCE) * 100)
 }
 
 // =================================================================================

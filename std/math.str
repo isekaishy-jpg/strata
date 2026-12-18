@@ -1,4 +1,5 @@
-//! Hardware sqrtsd, integer/float math, and bit-manipulation utilities.
+//! Floating-point and integer math and bit counting, the floating-point results the same bits on every machine, in every build and when compiling (SPEC.md, "Floating point").
+use std.reflect
 
 test use std.str
 test use std.fmt
@@ -118,9 +119,9 @@ fn nan_f64() -> f64 {
     return f64_from_bits(0x7FF8000000000000)
 }
 
-/// Round toward zero. Values of 2^52 and up, infinities and NaN have no fraction and
-/// are returned as they are (they need not fit an i64).
-fn trunc(x: f64) -> f64 {
+/// Round toward zero: -0.5 gives -0.0. Values of 2^52 and up, infinities and NaN have no
+/// fraction and are returned as they are (they need not fit an i64).
+up fn trunc(x: f64) -> f64 {
     if !(x > -4503599627370496.0 && x < 4503599627370496.0) { return x }
     let t = (x as i64) as f64
     // A negative value that rounds to zero rounds to -0.0, and -0.0 stays -0.0.
@@ -150,166 +151,710 @@ up fn round(x: f64) -> f64 {
     return t
 }
 
-// pi/2 in three parts, each with few enough bits that a multiple of it by any quadrant
-// count up to 2^20 is exact; with the three, `x - k*pi/2` keeps its digits for |x| up to
-// about 1e6. Beyond that the reduction loses accuracy as `x` grows.
-let PIO2_1: f64 = 1.57079632673412561417e+00
-let PIO2_2: f64 = 6.07710050630396597660e-11
-let PIO2_3: f64 = 2.02226624879595063154e-21
-let INV_PIO2: f64 = 6.36619772367581382433e-01
+// ---------------------------------------------------------------- double-double arithmetic
+// A value held as two doubles, hi + lo, |lo| no more than half an ulp of hi: about 106 bits.
 
-/// sin(r) for |r| <= pi/4 (the fdlibm kernel's polynomial).
-fn sin_kernel(r: f64) -> f64 {
-    let z = r * r
-    let v = z * r
-    let p = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))
-    return r + v * (-1.66666666666666324348e-01 + z * p)
+/// a + b exactly: the rounded sum and what rounding lost (Knuth).
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let bb = s - a
+    return (s, (a - (s - bb)) + (b - bb))
 }
 
-/// cos(r) for |r| <= pi/4 (the fdlibm kernel's polynomial). 1 - z/2 is formed so that
-/// its rounding error is added back.
-fn cos_kernel(r: f64) -> f64 {
-    let z = r * r
-    let p = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))))
-    let hz = 0.5 * z
-    let w = 1.0 - hz
-    return w + (((1.0 - w) - hz) + z * p)
+/// a + b exactly when |a| >= |b|, or a is zero (Dekker).
+fn fast_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    return (s, b - (s - a))
 }
 
-/// `x` reduced to [-pi/4, pi/4], and which quarter turn it was in (0 to 3).
-fn reduce_pio2(x: f64) -> (f64, i64) {
-    var k = round(x * INV_PIO2)
-    var r = ((x - k * PIO2_1) - k * PIO2_2) - k * PIO2_3
-    // The quarter count's low two bits, taken from the float without converting all of it.
-    var q = (k - floor(k * 0.25) * 4.0) as i64
-    // Far beyond 1e6 the products above are no longer exact and `r` can be well outside a
-    // quarter turn. Reducing what is left again keeps the result a sine or cosine of some
-    // angle, between -1 and 1, though for such `x` its digits mean little.
-    var tries: i64 = 0
-    loop (r > 0.7853981633974483 || r < -0.7853981633974483) && tries < 8 {
-        k = round(r * INV_PIO2)
-        r = ((r - k * PIO2_1) - k * PIO2_2) - k * PIO2_3
-        q = (q + ((k - floor(k * 0.25) * 4.0) as i64)) & 3
-        tries += 1
+/// a * b exactly: the rounded product and what rounding lost (Dekker's product, each factor
+/// split into its top 26 bits and the rest by Veltkamp's method, so that a product of halves is
+/// exact; no fused multiply-add). The splits are written out, not called, so it costs no call.
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b
+    let ca = 134217729.0 * a
+    let ah = ca - (ca - a)
+    let al = a - ah
+    let cb = 134217729.0 * b
+    let bh = cb - (cb - b)
+    let bl = b - bh
+    return (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
+}
+
+/// a * c exactly, for c of 26 bits or fewer: only a needs splitting.
+fn two_prod_short(a: f64, c: f64) -> (f64, f64) {
+    let p = a * c
+    let ca = 134217729.0 * a
+    let ah = ca - (ca - a)
+    return (p, (ah * c - p) + (a - ah) * c)
+}
+
+// The double-double operations below write their two-sums and products out rather than call
+// them: the inliner takes one level of calls, so a helper's own helpers would stay calls.
+
+fn dd_add(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    let s = ah + bh
+    let sb = s - ah
+    let e = (ah - (s - sb)) + (bh - sb)
+    let t = al + bl
+    let tb = t - al
+    let f = (al - (t - tb)) + (bl - tb)
+    let s2 = s + (e + t)
+    let e2 = (e + t) - (s2 - s)
+    let h = s2 + (e2 + f)
+    return (h, (e2 + f) - (h - s2))
+}
+
+fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    let p = ah * bh
+    let ca = 134217729.0 * ah
+    let ahh = ca - (ca - ah)
+    let ahl = ah - ahh
+    let cb = 134217729.0 * bh
+    let bhh = cb - (cb - bh)
+    let bhl = bh - bhh
+    let e = (((ahh * bhh - p) + ahh * bhl + ahl * bhh) + ahl * bhl) + (ah * bl + al * bh)
+    let h = p + e
+    return (h, e - (h - p))
+}
+
+fn dd_div(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    let q1 = ah / bh
+    let (p, e) = dd_mul(q1, 0.0, bh, bl)
+    let (rh, rl) = dd_add(ah, al, -p, -e)
+    let q2 = rh / bh
+    let (p2, e2) = dd_mul(q2, 0.0, bh, bl)
+    let (r2h, r2l) = dd_add(rh, rl, -p2, -e2)
+    let q3 = r2h / bh
+    let (s, t) = fast_two_sum(q1, q2)
+    return dd_add(s, t, q3, 0.0)
+}
+
+fn dd_sqrt(ah: f64, al: f64) -> (f64, f64) {
+    let s = sqrt(ah)
+    let (p, e) = two_prod(s, s)
+    return fast_two_sum(s, (((ah - p) - e) + al) / (2.0 * s))
+}
+
+/// x rounded to the nearest integer, ties to even, for |x| < 2^51: adding 1.5 * 2^52 leaves
+/// no fraction, and taking it away again leaves the integer, exactly.
+let ROUNDER: f64 = 6755399441055744.0
+
+fn nearest(x: f64) -> (f64, i64) {
+    let k = (x + ROUNDER) - ROUNDER
+    return (k, k as i64)
+}
+
+// ---------------------------------------------------------------- constants worked out when compiling
+
+/// What ln 2 is beyond `LN2`, so that `LN2 + LN2_TAIL` is ln 2 to 106 bits.
+let LN2_TAIL: f64 = 2.3190468138462996e-17
+
+/// ln 2's leading 32 bits: k times it is exact for |k| < 2^21.
+let LN2_HI32: f64 = f64_from_bits(f64_to_bits(LN2) & 0xFFFFFFFFFFE00000)
+/// The rest of ln 2.
+let LN2_REST: f64 = (LN2 - LN2_HI32) + LN2_TAIL
+
+/// 2^(j/128) for j from 0 to 127, each a double-double (hi at 2j, lo at 2j + 1): the 128th
+/// root of 2 by seven square roots, then its powers.
+fn exp_table() -> [256]f64 {
+    var uh = 2.0
+    var ul = 0.0
+    loop i in 0..7 {
+        let (h, l) = dd_sqrt(uh, ul)
+        uh = h
+        ul = l
     }
-    return (r, q)
-}
-
-/// Sine in radians: about 1e-16 relative error for |x| up to 1e6, less accurate beyond.
-/// Infinity and NaN give NaN.
-up fn sin(x: f64) -> f64 {
-    if x - x != 0.0 { return nan_f64() }
-    if x > -0.7853981633974483 && x < 0.7853981633974483 { return sin_kernel(x) }
-    let (r, q) = reduce_pio2(x)
-    return match q {
-        0 => sin_kernel(r)
-        1 => cos_kernel(r)
-        2 => -sin_kernel(r)
-        _ => -cos_kernel(r)
+    var t: [256]f64 = [0.0; 256]
+    var h = 1.0
+    var l = 0.0
+    loop j in 0..128 {
+        t[2 * j] = h
+        t[2 * j + 1] = l
+        let (nh, nl) = dd_mul(h, l, uh, ul)
+        h = nh
+        l = nl
     }
+    return t
 }
 
-/// Cosine in radians: about 1e-16 relative error for |x| up to 1e6, less accurate beyond.
-/// Infinity and NaN give NaN.
-up fn cos(x: f64) -> f64 {
-    if x - x != 0.0 { return nan_f64() }
-    if x > -0.7853981633974483 && x < 0.7853981633974483 { return cos_kernel(x) }
-    let (r, q) = reduce_pio2(x)
-    return match q {
-        0 => cos_kernel(r)
-        1 => -sin_kernel(r)
-        2 => -cos_kernel(r)
-        _ => sin_kernel(r)
+let EXP_T: [256]f64 = exp_table()
+let INV_LN2_128: f64 = 128.0 / LN2
+let LN2_128_HI: f64 = LN2_HI32 / 128.0
+let LN2_128_LO: f64 = LN2_REST / 128.0
+
+/// 1/3 as a double-double.
+let THIRD_HI: f64 = 1.0 / 3.0
+let THIRD_LO: f64 = (1.0 - 3.0 * THIRD_HI) / 3.0
+
+/// 2 atanh(1/m) = ln((m + 1)/(m - 1)) as a double-double, for an odd m of 191 or more:
+/// 2(u + u^3/3 + u^5/5 + ...) with u = 1/m. u and u^3/3 are carried in two doubles; the rest,
+/// below 2^-40, needs only one, and stops at u^11/11, past which the terms are below 2^-100.
+fn ln_ratio(m: f64) -> (f64, f64) {
+    let uh = 1.0 / m
+    let (p, pe) = two_prod(uh, m)
+    let ul = ((1.0 - p) - pe) / m
+    let (u2h, u2l) = dd_mul(uh, ul, uh, ul)
+    let (u3h, u3l) = dd_mul(u2h, u2l, uh, ul)
+    let (th, tl) = dd_mul(u3h, u3l, THIRD_HI, THIRD_LO)
+    let rest = u3h * u2h * (0.2 + u2h * (0.14285714285714285 + u2h * (0.1111111111111111 + u2h * 0.09090909090909091)))
+    let (sh, sl) = dd_add(uh, ul, th, tl)
+    let (rh, rl) = dd_add(sh, sl, rest, 0.0)
+    return (2.0 * rh, 2.0 * rl)
+}
+
+/// The centres c = (96 + j)/128 for j from 0 to 96, with 1/c rounded and ln c as a
+/// double-double. ln 1 = 0 at j = 32, and each neighbour differs by ln((96 + j)/(95 + j)).
+fn log_table() -> [291]f64 {
+    var t: [291]f64 = [0.0; 291]
+    loop j in 0..97 {
+        t[3 * j] = 128.0 / ((96 + j) as f64)
     }
-}
-
-/// Tangent in radians.
-up fn tan(x: f64) -> f64 {
-    return sin(x) / cos(x)
-}
-
-/// 2^k for k from -1022 to 1023, exactly.
-fn pow2(k: i64) -> f64 {
-    return f64_from_bits(((k + 1023) as u64) << 52)
-}
-
-/// `val` times 2^exp2, in at most two exact steps, so a result that fits is never lost
-/// to an intermediate power of two that does not.
-fn scale_pow2(val: f64, exp2: i64) -> f64 {
-    if exp2 > 1023 {
-        return val * pow2(1023) * pow2(exp2 - 1023)
+    var h = 0.0
+    var l = 0.0
+    var j: i64 = 33
+    loop j < 97 {
+        let (rh, rl) = ln_ratio((2 * (95 + j) + 1) as f64)
+        let (nh, nl) = dd_add(h, l, rh, rl)
+        h = nh
+        l = nl
+        t[3 * j + 1] = h
+        t[3 * j + 2] = l
+        j += 1
     }
-    if exp2 < -1022 {
-        return val * pow2(-1022) * pow2(exp2 + 1022)
+    h = 0.0
+    l = 0.0
+    j = 31
+    loop j >= 0 {
+        let (rh, rl) = ln_ratio((2 * (96 + j) + 1) as f64)
+        let (nh, nl) = dd_add(h, l, -rh, -rl)
+        h = nh
+        l = nl
+        t[3 * j + 1] = h
+        t[3 * j + 2] = l
+        j -= 1
     }
-    return val * pow2(exp2)
+    return t
 }
 
-// ln 2 in two parts: the first has few enough bits that k * LN2_HI is exact.
-let LN2_HI: f64 = 6.93147180369123816490e-01
-let LN2_LO: f64 = 1.90821492927058770002e-10
+let LOG_T: [291]f64 = log_table()
 
-/// Natural exponential e^x (range-reduced via 2^k * e^r, ~1e-15 accuracy).
-/// Above the largest f64 the result is +infinity, below the smallest it is 0; NaN gives NaN.
+// ---------------------------------------------------------------- exp
+
+/// 2^e as a double, for e from -1022 to 1023.
+fn pow2(e: i64) -> f64 {
+    return f64_from_bits(((e + 1023) as u64) << 52)
+}
+
+/// y * 2^e, y near 1, rounding once more where the result is below the normal range.
+fn scale(y: f64, e: i64) -> f64 {
+    if e > -1022 && e < 1023 { return y * pow2(e) }
+    if e >= 1023 { return y * pow2(1023) * pow2(e - 1023) }
+    return (y * pow2(e + 1000)) * pow2(-1000)
+}
+
+/// e^(x + xl) for x + xl a double-double, |x| below 746.
+fn exp_dd(x: f64, xl: f64) -> f64 {
+    let (kf, k) = nearest(x * INV_LN2_128)
+    let r = ((x - kf * LN2_128_HI) - kf * LN2_128_LO) + xl
+    let j = k & 127
+    let e = (k - j) / 128
+    let p = r + r * r * (0.5 + r * (0.16666666666666666 + r * (0.041666666666666664 + r * (0.008333333333333333 + r * 0.001388888888888889))))
+    let th = EXP_T[2 * j]
+    let tl = EXP_T[2 * j + 1]
+    return scale(th + (tl + th * p), e)
+}
+
+/// e^x, within 1 ulp: 2^(k/128) from a table worked out when compiling, times a short series
+/// for what is left. Above the largest f64 the result is +infinity, below the smallest 0; NaN
+/// gives NaN.
 up fn exp(x: f64) -> f64 {
     if x != x { return x }
     if x > 709.782712893384 { return inf_f64() }
     if x < -745.1332191019412 { return 0.0 }
-    let kf = round(x / LN2)
-    let k = kf as i64
-    let r = (x - kf * LN2_HI) - kf * LN2_LO
-    var term = 1.0
-    var sum = 1.0
-    var i: i64 = 1
-    loop i <= 14 {
-        term = term * r / (i as f64)
-        sum = sum + term
-        i += 1
-    }
-    return scale_pow2(sum, k)
+    return exp_dd(x, 0.0)
 }
 
-/// Natural logarithm ln(x) for x > 0 (range-reduced to [sqrt(0.5), sqrt(2)], ~1e-15 accuracy).
-/// Zero gives -infinity, negative values give NaN, +infinity gives +infinity and NaN gives NaN.
+// ---------------------------------------------------------------- ln
+
+/// ln x as a double-double, for x positive and finite.
+fn ln_dd(x: f64) -> (f64, f64) {
+    var w = f64_to_bits(x)
+    var k: i64 = 0
+    if w < 0x0010000000000000 {
+        w = f64_to_bits(x * 4503599627370496.0)
+        k = -52
+    }
+    k += ((w >> 52) as i64) - 1023
+    var z = f64_from_bits((w & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000)
+    if z >= 1.5 {
+        z = z * 0.5
+        k += 1
+    }
+    let j = ((z - 0.75) * 128.0 + 0.5) as i64
+    let c = 0.75 + (j as f64) * 0.0078125
+    let t = z - c
+    let invc = LOG_T[3 * j]
+    // r = t / c as q + ql.
+    let q = t * invc
+    let (p, pe) = two_prod_short(q, c)
+    let ql = ((t - p) - pe) * invc
+    // ln(1 + r) = r - r^2/2 + r^3/3 - ...
+    let (q2, q2l) = two_prod(q, q)
+    let poly = q * q2 * (0.3333333333333333 - q * (0.25 - q * (0.2 - q * (0.16666666666666666 - q * (0.14285714285714285 - q * (0.125 - q * (0.1111111111111111 - q * 0.1)))))))
+    let (s, se) = two_sum(q, -0.5 * q2)
+    let low = se + ((ql - 0.5 * q2l) - q * ql + poly)
+    let kf = k as f64
+    let (a, ae) = two_sum(kf * LN2_HI32, LOG_T[3 * j + 1])
+    let (b, be) = two_sum(a, s)
+    return fast_two_sum(b, ((ae + be) + (kf * LN2_REST + LOG_T[3 * j + 2])) + low)
+}
+
+/// The natural logarithm, within 1 ulp: ln c for the nearest of 97 points c from a table worked
+/// out when compiling, plus a series for ln(x/c). Zero gives -infinity, negative values NaN,
+/// +infinity +infinity, and NaN NaN.
 up fn ln(x: f64) -> f64 {
-    // None of these can be brought into range by halving or doubling.
     if x != x { return x }
     if x < 0.0 { return nan_f64() }
     if x == 0.0 { return -inf_f64() }
     if x - x != 0.0 { return x }
-    var m = x
-    var k: i64 = 0
-    loop m >= 1.4142135623730951 {
-        m = m * 0.5
-        k += 1
-    }
-    loop m < 0.7071067811865476 {
-        m = m * 2.0
-        k -= 1
-    }
-    let y = (m - 1.0) / (m + 1.0)
-    let y2 = y * y
-    var yp = y
-    var sum = y
-    var i: i64 = 1
-    loop i <= 9 {
-        yp = yp * y2
-        sum = sum + yp / ((2 * i + 1) as f64)
-        i += 1
-    }
-    return 2.0 * sum + (k as f64) * LN2
+    let (h, l) = ln_dd(x)
+    return h
 }
 
-/// Floating-point power base^exponent for base > 0 (or exponent == 0).
-up fn pow_f64(base: f64, exponent: f64) -> f64 {
-    // 1 to any power, infinity and NaN included, is 1, as in C; exp(inf * ln 1) is not.
-    if exponent == 0.0 || base == 1.0 {
-        return 1.0
-    }
-    if base == 0.0 {
+// ---------------------------------------------------------------- pow
+
+/// `x` to the power `y`, within 1 ulp: e^(y ln x), with ln x carried to 106 bits so that
+/// multiplying by `y` loses nothing. Special values as C's Annex F has them: `x^0` and `1^y` are 1
+/// (even for NaN); a negative `x` takes an integer `y` (the sign from `y`'s parity) and gives NaN
+/// for any other; zero and infinity give zero or infinity with the sign Annex F gives them.
+up fn pow_f64(x: f64, y: f64) -> f64 {
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if x != x || y != y { return x + y }
+    let ay = if y < 0.0 { -y } else { y }
+    let ax = if x < 0.0 { -x } else { x }
+    if ay - ay != 0.0 {
+        // y is infinite.
+        if ax == 1.0 { return 1.0 }
+        if (ax < 1.0) == (y < 0.0) { return inf_f64() }
         return 0.0
     }
-    return exp(exponent * ln(base))
+    let whole = trunc(y) == y
+    let odd = whole && ay < 9007199254740992.0 && trunc(y * 0.5) != y * 0.5
+    if x == 0.0 {
+        if y < 0.0 { return if odd { 1.0 / x } else { inf_f64() } }
+        return if odd { x } else { 0.0 }
+    }
+    if ax - ax != 0.0 {
+        if x > 0.0 { return if y < 0.0 { 0.0 } else { x } }
+        if y < 0.0 { return if odd { -0.0 } else { 0.0 } }
+        return if odd { x } else { inf_f64() }
+    }
+    if x < 0.0 && !whole { return nan_f64() }
+    let (lh, ll) = ln_dd(ax)
+    let (ph, pe) = two_prod(y, lh)
+    var r = 0.0
+    if ph > 710.0 {
+        r = inf_f64()
+    } else if ph < -746.0 {
+        r = 0.0
+    } else {
+        r = exp_dd(ph, pe + y * ll)
+    }
+    return if x < 0.0 && odd { -r } else { r }
+}
+
+// ---------------------------------------------------------------- pi, worked out when compiling
+
+// Numbers of 38 limbs of 32 bits, least significant first, read as fixed point with 1184 bits
+// after the point: enough for the 1152 bits of 2/pi that the reduction reads, with 30 to spare.
+let LIMBS: i64 = 38
+let FRAC_BITS: i64 = 1184
+
+/// a /= d for limbs 0 to top, d below 2^32; returns the new top limb (the highest nonzero).
+fn big_div_small(a: []u64, top: i64, d: u64) -> i64 {
+    var rem: u64 = 0
+    var i = top
+    loop i >= 0 {
+        let cur = (rem << 32) | a[i]
+        a[i] = cur / d
+        rem = cur % d
+        i -= 1
+    }
+    var t = top
+    loop t > 0 && a[t] == 0 { t -= 1 }
+    return t
+}
+
+/// a = a * m + 0, m below 2^32.
+fn big_mul_small(a: []u64, m: u64) {
+    var carry: u64 = 0
+    loop i in 0..a.len {
+        let cur = a[i] * m + carry
+        a[i] = cur & 0xFFFFFFFF
+        carry = cur >> 32
+    }
+}
+
+/// a += b, over limbs 0 to top of b and the carry above.
+fn big_add(a: []u64, b: []u64, top: i64) {
+    var carry: u64 = 0
+    var i: i64 = 0
+    loop i <= top || (carry != 0 && i < a.len) {
+        let cur = a[i] + b[i] + carry
+        a[i] = cur & 0xFFFFFFFF
+        carry = cur >> 32
+        i += 1
+    }
+}
+
+/// a -= b (a at least b), over limbs 0 to top of b and the borrow above.
+fn big_sub(a: []u64, b: []u64, top: i64) {
+    var borrow: u64 = 0
+    var i: i64 = 0
+    loop i <= top || (borrow != 0 && i < a.len) {
+        let sub = b[i] + borrow
+        if a[i] >= sub {
+            a[i] = a[i] - sub
+            borrow = 0
+        } else {
+            a[i] = a[i] + 0x100000000 - sub
+            borrow = 1
+        }
+        i += 1
+    }
+}
+
+fn big_ge(a: []u64, b: []u64) -> bool {
+    var i = a.len - 1
+    loop i >= 0 {
+        if a[i] != b[i] { return a[i] > b[i] }
+        i -= 1
+    }
+    return true
+}
+
+/// atan(1/n) * 2^FRAC_BITS, by Euler's series: with y = 1/(n^2 + 1), atan(1/n) is the sum of
+/// t_k, where t_0 = n y and t_k = t_(k-1) * 2k / ((2k + 1)(n^2 + 1)). Every term is positive and
+/// each is found from the last by one multiplication and one division (two where the divisor
+/// would not fit 32 bits).
+fn atan_inv(n: u64) -> [38]u64 {
+    let d = n * n + 1
+    var term: [38]u64 = [0; 38]
+    term[37] = n
+    var top = big_div_small(term[0..38], 37, d)
+    var sum = term
+    var k: u64 = 1
+    loop {
+        let end = if top + 2 < 38 { top + 2 } else { 38 }
+        big_mul_small(term[0..end], 2 * k)
+        if (2 * k + 1) * d <= 0xFFFFFFFF {
+            top = big_div_small(term[0..38], end - 1, (2 * k + 1) * d)
+        } else {
+            top = big_div_small(term[0..38], end - 1, d)
+            top = big_div_small(term[0..38], top, 2 * k + 1)
+        }
+        if top == 0 && term[0] == 0 { break }
+        big_add(sum[0..38], term[0..38], top)
+        k += 1
+    }
+    return sum
+}
+
+/// a = a * m, then the result added to or taken from `into`.
+fn big_mul_into(into: []u64, a: [38]u64, m: u64, add: bool) {
+    var b = a
+    big_mul_small(b[0..38], m)
+    if add { big_add(into, b[0..38], 37) } else { big_sub(into, b[0..38], 37) }
+}
+
+/// pi * 2^FRAC_BITS, by Stormer's formula: pi/4 = 44 atan(1/57) + 7 atan(1/239)
+/// - 12 atan(1/682) + 24 atan(1/12943), whose four series need fewer terms in all than Machin's two.
+fn pi_fixed() -> [38]u64 {
+    var sum: [38]u64 = [0; 38]
+    big_mul_into(sum[0..38], atan_inv(57), 44, true)
+    big_mul_into(sum[0..38], atan_inv(239), 7, true)
+    big_mul_into(sum[0..38], atan_inv(12943), 24, true)
+    big_mul_into(sum[0..38], atan_inv(682), 12, false)
+    big_mul_small(sum[0..38], 4)
+    return sum
+}
+
+let PI_FIXED: [38]u64 = pi_fixed()
+
+/// 2/pi's first 1152 bits after the point, 32 to a word: long division a word at a time, each
+/// quotient word estimated from the leading limbs in floating point and then corrected.
+fn two_over_pi() -> [36]u64 {
+    var r: [39]u64 = [0; 39]
+    r[37] = 2
+    var d: [39]u64 = [0; 39]
+    loop i in 0..38 { d[i] = PI_FIXED[i] }
+    let dtop = (d[37] as f64) * 18446744073709551616.0 + (d[36] as f64) * 4294967296.0 + (d[35] as f64)
+    var words: [36]u64 = [0; 36]
+    loop w in 0..36 {
+        // r = r * 2^32
+        var i: i64 = 38
+        loop i > 0 {
+            r[i] = r[i - 1]
+            i -= 1
+        }
+        r[0] = 0
+        let rtop = (r[38] as f64) * 79228162514264337593543950336.0 + (r[37] as f64) * 18446744073709551616.0 + (r[36] as f64) * 4294967296.0 + (r[35] as f64)
+        var q = (rtop / dtop) as u64
+        if q > 0xFFFFFFFF { q = 0xFFFFFFFF }
+        var t = d
+        big_mul_small(t[0..39], q)
+        loop !big_ge(r[0..39], t[0..39]) {
+            big_sub(t[0..39], d[0..39], 38)
+            q -= 1
+        }
+        big_sub(r[0..39], t[0..39], 38)
+        loop big_ge(r[0..39], d[0..39]) {
+            big_sub(r[0..39], d[0..39], 38)
+            q += 1
+        }
+        words[w] = q
+    }
+    return words
+}
+
+let TWO_OVER_PI: [36]u64 = two_over_pi()
+
+/// pi/2's bits from weight 2^-from to 2^-(to - 1), as a double (exact for 53 bits or fewer).
+fn pio2_bits(from: i64, to: i64) -> f64 {
+    var v: u64 = 0
+    var j = from
+    loop j < to {
+        // pi/2's bit of weight 2^-j is pi's of weight 2^(1 - j): limb bit FRAC_BITS + 1 - j.
+        let p = FRAC_BITS + 1 - j
+        let bit = (PI_FIXED[p / 32] >> ((p % 32) as u64)) & 1
+        v = (v << 1) | bit
+        j += 1
+    }
+    // v holds bits 2^-from .. 2^-(to-1): its unit is 2^-(to-1).
+    var s = v as f64
+    var e = to - 1
+    loop e > 0 {
+        let step = if e > 600 { 600 } else { e }
+        s = s * pow2(-step)
+        e -= step
+    }
+    return s
+}
+
+let PIO2_1: f64 = pio2_bits(0, 33)
+let PIO2_2: f64 = pio2_bits(33, 66)
+let PIO2_3: f64 = pio2_bits(66, 99)
+let PIO2_4: f64 = pio2_bits(99, 152)
+/// pi/2 as a double-double: the four parts added one at a time, each to a normalised sum.
+fn pio2_dd() -> (f64, f64) {
+    let (a, b) = dd_add(PIO2_1, 0.0, PIO2_2, 0.0)
+    let (c, e) = dd_add(a, b, PIO2_3, 0.0)
+    return dd_add(c, e, PIO2_4, 0.0)
+}
+let PIO2_HI: f64 = pio2_dd().0
+let PIO2_LO: f64 = pio2_dd().1
+let INV_PIO2: f64 = (TWO_OVER_PI[0] as f64) * 2.3283064365386963e-10 + (TWO_OVER_PI[1] as f64) * 5.421010862427522e-20
+
+// ---------------------------------------------------------------- reduction
+
+/// x - n*pi/2 as r + rl, |r| about pi/4 at most, and n's low two bits; |x| below 1.6e6.
+fn reduce_near(x: f64) -> (f64, f64, i64) {
+    let (kf, k) = nearest(x * INV_PIO2)
+    let a = x - kf * PIO2_1
+    let (s1, e1) = two_sum(a, -(kf * PIO2_2))
+    let (s2, e2) = two_sum(s1, -(kf * PIO2_3))
+    let (s3, e3) = two_sum(s2, -(kf * PIO2_4))
+    let (r, rl) = fast_two_sum(s3, (e1 + e2) + e3)
+    return (r, rl, k & 3)
+}
+
+/// Bit `p` of a number held in limbs of 32 bits.
+fn bit_of(a: [10]u64, p: i64) -> u64 {
+    return (a[p / 32] >> ((p % 32) as u64)) & 1
+}
+
+/// The same for any finite x of 1.6e6 or more in size, from 2/pi's bits (Payne and Hanek).
+fn reduce_far(x: f64) -> (f64, f64, i64) {
+    let w = f64_to_bits(x)
+    let m = (w & 0x000FFFFFFFFFFFFF) | 0x0010000000000000
+    let e = (((w >> 52) & 0x7FF) as i64) - 1075
+    var i0: i64 = 0
+    if e >= 2 { i0 = (e - 2) / 32 }
+    // P = m times six words of 2/pi, at 32 bits a limb; x * 2/pi = P * 2^-s.
+    var acc: [10]u64 = [0; 10]
+    let mlo = m & 0xFFFFFFFF
+    let mhi = m >> 32
+    loop t in 0..6 {
+        let wv = TWO_OVER_PI[i0 + t]
+        let at = 5 - t
+        let lo = mlo * wv
+        let hi = mhi * wv
+        acc[at] += lo & 0xFFFFFFFF
+        acc[at + 1] += (lo >> 32) + (hi & 0xFFFFFFFF)
+        acc[at + 2] += hi >> 32
+    }
+    var carry: u64 = 0
+    loop i in 0..10 {
+        let cur = acc[i] + carry
+        acc[i] = cur & 0xFFFFFFFF
+        carry = cur >> 32
+    }
+    let s = 32 * (i0 + 6) - e
+    // The quarter turns, mod 4, are the two bits at s.
+    var n = (bit_of(acc, s) | (bit_of(acc, s + 1) << 1)) as i64
+    // The fraction: the bits below s. Past a half it counts from the next quarter turn.
+    var f: [10]u64 = [0; 10]
+    let top = s / 32
+    loop i in 0..top { f[i] = acc[i] }
+    f[top] = acc[top] & ((1 << ((s % 32) as u64)) - 1)
+    var negative = false
+    if bit_of(f, s - 1) == 1 {
+        n += 1
+        negative = true
+        // 2^s - f
+        var full: [10]u64 = [0; 10]
+        full[top] = 1 << ((s % 32) as u64)
+        big_sub(full[0..10], f[0..10], 9)
+        f = full
+    }
+    var t = top
+    loop t > 0 && f[t] == 0 { t -= 1 }
+    var hi = 0.0
+    var lo = 0.0
+    loop i in 0..4 {
+        let idx = t - i
+        if idx >= 0 {
+            let part = (f[idx] as f64) * pow2(32 * (3 - i))
+            let (a, b) = dd_add(hi, lo, part, 0.0)
+            hi = a
+            lo = b
+        }
+    }
+    // f = (hi + lo) * 2^(32(t-3) - s)
+    var sc = 32 * (t - 3) - s
+    loop sc < -1000 {
+        hi = hi * pow2(-1000)
+        lo = lo * pow2(-1000)
+        sc += 1000
+    }
+    hi = hi * pow2(sc)
+    lo = lo * pow2(sc)
+    var (r, rl) = dd_mul(hi, lo, PIO2_HI, PIO2_LO)
+    if negative {
+        r = -r
+        rl = -rl
+    }
+    if x < 0.0 {
+        return (-r, -rl, (4 - (n & 3)) & 3)
+    }
+    return (r, rl, n & 3)
+}
+
+fn reduce(x: f64) -> (f64, f64, i64) {
+    let ax = if x < 0.0 { -x } else { x }
+    if ax < 1600000.0 { return reduce_near(x) }
+    return reduce_far(x)
+}
+
+// ---------------------------------------------------------------- kernels, |r| up to pi/4
+
+/// sin(r + rl) as a double-double (fdlibm's polynomial).
+fn sin_dd(r: f64, rl: f64) -> (f64, f64) {
+    let z = r * r
+    let p = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))
+    let term = z * r * (-1.66666666666666324348e-01 + z * p)
+    let (h, e) = fast_two_sum(r, term)
+    return fast_two_sum(h, e + rl * (1.0 - 0.5 * z))
+}
+
+/// cos(r + rl) as a double-double (fdlibm's polynomial).
+fn cos_dd(r: f64, rl: f64) -> (f64, f64) {
+    let (zh, zl) = two_prod(r, r)
+    let z = zh
+    let q = z * z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))))
+    let (w, we) = fast_two_sum(1.0, -0.5 * zh)
+    return fast_two_sum(w, (we - 0.5 * zl) + (q - r * rl))
+}
+
+/// sin(r + rl), rounded once: `sin_dd`'s two doubles added.
+fn sin_k(r: f64, rl: f64) -> f64 {
+    let z = r * r
+    let p = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))
+    let term = z * r * (-1.66666666666666324348e-01 + z * p)
+    let h = r + term
+    return h + ((term - (h - r)) + rl * (1.0 - 0.5 * z))
+}
+
+/// cos(r + rl), rounded once: `cos_dd`'s two doubles added.
+fn cos_k(r: f64, rl: f64) -> f64 {
+    let (zh, zl) = two_prod(r, r)
+    let q = zh * zh * (4.16666666666666019037e-02 + zh * (-1.38888888888741095749e-03 + zh * (2.48015872894767294178e-05 + zh * (-2.75573143513906633035e-07 + zh * (2.08757232129817482790e-09 + zh * -1.13596475577881948265e-11)))))
+    let hz = 0.5 * zh
+    let w = 1.0 - hz
+    return w + ((((1.0 - w) - hz) - 0.5 * zl) + (q - r * rl))
+}
+
+/// Sine in radians, within 1 ulp for every finite `x`: reduced by pi/2 to 152 bits below 1.6e6
+/// and by 2/pi's bits beyond (Payne and Hanek), then fdlibm's polynomial carried in two doubles.
+/// Infinity gives NaN; NaN gives NaN; -0.0 gives -0.0.
+up fn sin(x: f64) -> f64 {
+    if x != x { return x }
+    if x - x != 0.0 { return nan_f64() }
+    let ax = if x < 0.0 { -x } else { x }
+    if ax < 7.450580596923828e-9 { return x }
+    if ax < 0.7853981633974483 { return sin_k(x, 0.0) }
+    let (r, rl, n) = reduce(x)
+    return match n {
+        0 => sin_k(r, rl)
+        1 => cos_k(r, rl)
+        2 => -sin_k(r, rl)
+        _ => -cos_k(r, rl)
+    }
+}
+
+/// Cosine in radians, within 1 ulp for every finite `x`, as `sin` is. Infinity and NaN give NaN.
+up fn cos(x: f64) -> f64 {
+    if x != x { return x }
+    if x - x != 0.0 { return nan_f64() }
+    let ax = if x < 0.0 { -x } else { x }
+    if ax < 0.7853981633974483 { return cos_k(x, 0.0) }
+    let (r, rl, n) = reduce(x)
+    return match n {
+        0 => cos_k(r, rl)
+        1 => -sin_k(r, rl)
+        2 => -cos_k(r, rl)
+        _ => sin_k(r, rl)
+    }
+}
+
+/// a / b for double-doubles a and b, rounded once.
+fn dd_quot(ah: f64, al: f64, bh: f64, bl: f64) -> f64 {
+    let q = ah / bh
+    let (p, pe) = two_prod(q, bh)
+    return q + ((((ah - p) - pe) + al) - q * bl) / bh
+}
+
+/// Tangent in radians, within 1 ulp for every finite `x`: the sine and cosine in two doubles each,
+/// divided once. Infinity and NaN give NaN; -0.0 gives -0.0.
+up fn tan(x: f64) -> f64 {
+    if x != x { return x }
+    if x - x != 0.0 { return nan_f64() }
+    let ax = if x < 0.0 { -x } else { x }
+    if ax < 7.450580596923828e-9 { return x }
+    var r = x
+    var rl = 0.0
+    var n: i64 = 0
+    if ax >= 0.7853981633974483 {
+        let (a, b, c) = reduce(x)
+        r = a
+        rl = b
+        n = c
+    }
+    let (sh, sl) = sin_dd(r, rl)
+    let (ch, cl) = cos_dd(r, rl)
+    if (n & 1) == 0 { return dd_quot(sh, sl, ch, cl) }
+    return -dd_quot(ch, cl, sh, sl)
 }
 
 // ---------------------------------------------------------------- f32
@@ -353,10 +898,16 @@ up fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
     return x
 }
 
-/// Round toward zero. Values of 2^23 and up, infinities and NaN have no fraction.
-fn trunc_f32(x: f32) -> f32 {
+/// Round toward zero: -0.5 gives -0.0. Values of 2^23 and up, infinities and NaN have no
+/// fraction.
+up fn trunc_f32(x: f32) -> f32 {
     if !(x > -8388608.0 && x < 8388608.0) { return x }
-    return (x as i64) as f32
+    let t = (x as i64) as f32
+    // A negative value that rounds to zero rounds to -0.0, and -0.0 stays -0.0 (BUG 277).
+    if t == 0.0 {
+        return x * 0.0
+    }
+    return t
 }
 
 up fn floor_f32(x: f32) -> f32 {
@@ -378,25 +929,1013 @@ up fn round_f32(x: f32) -> f32 {
     return t
 }
 
-/// Bring a large angle near zero, using f64.
-fn reduce_far(x: f32) -> f32 {
-    // Infinity and NaN give NaN.
-    if x - x != 0.0 { return x - x }
-    // Past 2^50 neighbouring f32 values are billions of turns apart.
-    if !(x > -1.0e15 && x < 1.0e15) { return 0.0 }
-    let wide = x as f64
-    return (wide - round(wide / TAU) * TAU) as f32
+// The f32 functions are the f64 ones, rounded once to f32: the f64 result is within 1 ulp of
+// its own width, which is 2^-29 of an f32 ulp, so the f32 result is the nearest f32 to the
+// exact value but where that value is within 2^-29 ulp of halfway between two f32s.
+
+/// Sine in radians, as `sin`: the nearest f32 to the exact value, but in the rarest cases.
+up fn sin_f32(x: f32) -> f32 {
+    return sin(x as f64) as f32
 }
 
-/// sin of `x` shifted by `turn` quarter circles.
-fn sin_quarters(x: f32, turn: i64) -> f32 {
-    var a = x
-    if !(a > -8192.0 && a < 8192.0) { a = reduce_far(a) }
-    let scaled: f32 = a * 0.6366197723675814
+/// Cosine in radians, as `cos`.
+up fn cos_f32(x: f32) -> f32 {
+    return cos(x as f64) as f32
+}
+
+/// Tangent in radians, as `tan`.
+up fn tan_f32(x: f32) -> f32 {
+    return tan(x as f64) as f32
+}
+
+/// e^x, as `exp`.
+up fn exp_f32(x: f32) -> f32 {
+    return exp(x as f64) as f32
+}
+
+/// The natural logarithm, as `ln`.
+up fn ln_f32(x: f32) -> f32 {
+    return ln(x as f64) as f32
+}
+
+/// `base` to the power `exponent`, as `pow_f64`, special values included.
+up fn pow_f32(base: f32, exponent: f32) -> f32 {
+    return pow_f64(base as f64, exponent as f64) as f32
+}
+
+// ---------------------------------------------------------------------------------
+// Constants, classes and the parts of a float
+// ---------------------------------------------------------------------------------
+
+/// Positive infinity, and the quiet NaN `std.math` gives for an invalid operation.
+up let INF: f64 = f64_from_bits(0x7FF0000000000000)
+up let NAN: f64 = f64_from_bits(0x7FF8000000000000)
+/// The gap between 1.0 and the next larger `f64`, 2^-52.
+up let EPSILON: f64 = f64_from_bits(0x3CB0000000000000)
+/// The largest finite `f64`, and the smallest positive normal one (2^-1022).
+up let MAX: f64 = f64_from_bits(0x7FEFFFFFFFFFFFFF)
+up let MIN_POSITIVE: f64 = f64_from_bits(0x0010000000000000)
+up let INF_F32: f32 = f32_from_bits(0x7F800000)
+up let NAN_F32: f32 = f32_from_bits(0x7FC00000)
+/// 2^-23.
+up let EPSILON_F32: f32 = f32_from_bits(0x34000000)
+up let MAX_F32: f32 = f32_from_bits(0x7F7FFFFF)
+/// 2^-126.
+up let MIN_POSITIVE_F32: f32 = f32_from_bits(0x00800000)
+
+up fn is_nan(x: f64) -> bool { return x != x }
+up fn is_inf(x: f64) -> bool { return x == x && x - x != 0.0 }
+up fn is_finite(x: f64) -> bool { return x - x == 0.0 }
+/// Whether `x`'s sign bit is set: true for -0.0 and for a NaN with its sign set, which `x < 0.0`
+/// is not.
+up fn sign_bit(x: f64) -> bool { return (f64_to_bits(x) >> 63) != 0 }
+up fn is_nan_f32(x: f32) -> bool { return x != x }
+up fn is_inf_f32(x: f32) -> bool { return x == x && x - x != 0.0 }
+up fn is_finite_f32(x: f32) -> bool { return x - x == 0.0 }
+up fn sign_bit_f32(x: f32) -> bool { return (f32_to_bits(x) >> 31) != 0 }
+
+/// `x` with the sign of `sign`, NaN or not.
+up fn copysign(x: f64, sign: f64) -> f64 {
+    let a = F64Bits { value: x }
+    let b = F64Bits { value: sign }
+    let r = F64Bits { word: (a.word & 0x7FFFFFFFFFFFFFFF) | (b.word & 0x8000000000000000) }
+    return r.value
+}
+
+up fn copysign_f32(x: f32, sign: f32) -> f32 {
+    return f32_from_bits((f32_to_bits(x) & 0x7FFFFFFF) | (f32_to_bits(sign) & 0x80000000))
+}
+
+/// `x` as m * 2^e with 0.5 <= |m| < 1, subnormals included. Zero, infinity and NaN give
+/// themselves and 0.
+up fn frexp(x: f64) -> (f64, i64) {
+    if x == 0.0 || x - x != 0.0 { return (x, 0) }
+    var w = f64_to_bits(x)
+    var e: i64 = 0
+    if (w & 0x7FF0000000000000) == 0 {
+        w = f64_to_bits(x * 18014398509481984.0)
+        e = -54
+    }
+    e += (((w >> 52) & 0x7FF) as i64) - 1022
+    return (f64_from_bits((w & 0x800FFFFFFFFFFFFF) | 0x3FE0000000000000), e)
+}
+
+up fn frexp_f32(x: f32) -> (f32, i64) {
+    let (m, e) = frexp(x as f64)
+    return (m as f32, e)
+}
+
+/// x * 2^e, rounded once: below the normal range the scaling is done so that only its last
+/// step rounds (as musl's `scalbn`).
+up fn ldexp(x: f64, e: i64) -> f64 {
+    var n = if e > 3000 { 3000 } else if e < -3000 { -3000 } else { e }
+    var y = x
+    if n > 1023 {
+        y = y * pow2(1023)
+        n -= 1023
+        if n > 1023 {
+            y = y * pow2(1023)
+            n -= 1023
+            if n > 1023 { n = 1023 }
+        }
+    } else if n < -1022 {
+        // 2^-1022 * 2^53: the result's last bits stay normal until the final step.
+        y = y * pow2(-969)
+        n += 969
+        if n < -1022 {
+            y = y * pow2(-969)
+            n += 969
+            if n < -1022 { n = -1022 }
+        }
+    }
+    return y * pow2(n)
+}
+
+up fn ldexp_f32(x: f32, e: i64) -> f32 {
+    // An f32 times a power of two is exact in f64 unless it leaves f64's range; rounded once to f32.
+    let n = if e > 400 { 400 } else if e < -400 { -400 } else { e }
+    return ldexp(x as f64, n) as f32
+}
+
+/// The remainder of x / y with the sign of x, exactly (C's `fmod`): x - n*y for n the quotient
+/// rounded toward zero. A zero or NaN y, or an infinite or NaN x, gives NaN.
+up fn fmod(x: f64, y: f64) -> f64 {
+    var ux = f64_to_bits(x)
+    var uy = f64_to_bits(y)
+    var ex = ((ux >> 52) & 0x7FF) as i64
+    var ey = ((uy >> 52) & 0x7FF) as i64
+    let sx = ux & 0x8000000000000000
+    if (uy << 1) == 0 || y != y || ex == 0x7FF { return (x * y) / (x * y) }
+    if (ux << 1) <= (uy << 1) {
+        if (ux << 1) == (uy << 1) { return 0.0 * x }
+        return x
+    }
+    // The mantissas as integers, subnormals shifted up to normal form.
+    if ex == 0 {
+        var i = ux << 12
+        loop (i >> 63) == 0 {
+            ex -= 1
+            i = i << 1
+        }
+        ux = ux << ((1 - ex) as u64)
+    } else {
+        ux = (ux & 0x000FFFFFFFFFFFFF) | 0x0010000000000000
+    }
+    if ey == 0 {
+        var i = uy << 12
+        loop (i >> 63) == 0 {
+            ey -= 1
+            i = i << 1
+        }
+        uy = uy << ((1 - ey) as u64)
+    } else {
+        uy = (uy & 0x000FFFFFFFFFFFFF) | 0x0010000000000000
+    }
+    // Long division, a bit at a time, keeping the remainder.
+    loop ex > ey {
+        let i = ux -% uy
+        if (i >> 63) == 0 {
+            if i == 0 { return 0.0 * x }
+            ux = i
+        }
+        ux = ux << 1
+        ex -= 1
+    }
+    let i = ux -% uy
+    if (i >> 63) == 0 {
+        if i == 0 { return 0.0 * x }
+        ux = i
+    }
+    loop (ux >> 52) == 0 {
+        ux = ux << 1
+        ex -= 1
+    }
+    if ex > 0 {
+        ux = (ux - 0x0010000000000000) | ((ex as u64) << 52)
+    } else {
+        ux = ux >> ((1 - ex) as u64)
+    }
+    return f64_from_bits(ux | sx)
+}
+
+up fn fmod_f32(x: f32, y: f32) -> f32 {
+    // Exact in f64, so exact as an f32.
+    return fmod(x as f64, y as f64) as f32
+}
+
+// ---------------------------------------------------------------------------------
+// Fused multiply-add, worked out in integers
+// ---------------------------------------------------------------------------------
+
+/// A finite nonzero double as sign, integer mantissa and exponent: |x| = m * 2^e, m < 2^53.
+fn unpack(x: f64) -> (u64, u64, i64) {
+    let w = f64_to_bits(x)
+    let ex = ((w >> 52) & 0x7FF) as i64
+    let m = w & 0x000FFFFFFFFFFFFF
+    if ex == 0 { return (w >> 63, m, -1074) }
+    return (w >> 63, m | 0x0010000000000000, ex - 1075)
+}
+
+/// The number of bits in `x`: 0 for 0.
+fn bit_len(x: u64) -> i64 {
+    if x == 0 { return 0 }
+    return 64 - clz(x)
+}
+
+/// a * b as 128 bits, high word first.
+fn mul_128(a: u64, b: u64) -> (u64, u64) {
+    let al = a & 0xFFFFFFFF
+    let ah = a >> 32
+    let bl = b & 0xFFFFFFFF
+    let bh = b >> 32
+    let ll = al * bl
+    let lh = al * bh
+    let hl = ah * bl
+    let hh = ah * bh
+    let mid = (ll >> 32) + (lh & 0xFFFFFFFF) + (hl & 0xFFFFFFFF)
+    let lo = (ll & 0xFFFFFFFF) | (mid << 32)
+    let hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32)
+    return (hi, lo)
+}
+
+/// (hi, lo) shifted left by s, 0 <= s < 128.
+fn shl_128(hi: u64, lo: u64, s: i64) -> (u64, u64) {
+    if s == 0 { return (hi, lo) }
+    if s >= 64 { return (lo << ((s - 64) as u64), 0) }
+    return ((hi << (s as u64)) | (lo >> ((64 - s) as u64)), lo << (s as u64))
+}
+
+/// (hi, lo) shifted right by s, any s >= 0, with any bit shifted out kept in the lowest bit (a
+/// sticky bit): rounding later still sees that something was there.
+fn shr_128_sticky(hi: u64, lo: u64, s: i64) -> (u64, u64) {
+    if s == 0 { return (hi, lo) }
+    if s >= 128 { return (0, if hi != 0 || lo != 0 { 1 } else { 0 }) }
+    if s >= 64 {
+        let t = s - 64
+        if t == 0 { return (0, hi | (if lo != 0 { 1 } else { 0 })) }
+        let lost = lo | (hi << ((64 - t) as u64))
+        return (0, (hi >> (t as u64)) | (if lost != 0 { 1 } else { 0 }))
+    }
+    let lost = lo << ((64 - s) as u64)
+    return (hi >> (s as u64), ((lo >> (s as u64)) | (hi << ((64 - s) as u64))) | (if lost != 0 { 1 } else { 0 }))
+}
+
+/// Bit p of (hi, lo).
+fn bit_128(hi: u64, lo: u64, p: i64) -> u64 {
+    if p >= 64 { return (hi >> ((p - 64) as u64)) & 1 }
+    return (lo >> (p as u64)) & 1
+}
+
+/// Whether any of bits 0 to p - 1 of (hi, lo) is set.
+fn any_below_128(hi: u64, lo: u64, p: i64) -> bool {
+    if p <= 0 { return false }
+    if p >= 128 { return hi != 0 || lo != 0 }
+    if p > 64 { return lo != 0 || (hi & ((1 << ((p - 64) as u64)) - 1)) != 0 }
+    if p == 64 { return lo != 0 }
+    return (lo & ((1 << (p as u64)) - 1)) != 0
+}
+
+/// The low 64 bits of (hi, lo) shifted right by s, 0 < s < 128.
+fn shr_128(hi: u64, lo: u64, s: i64) -> u64 {
+    if s >= 64 { return hi >> ((s - 64) as u64) }
+    return (lo >> (s as u64)) | (hi << ((64 - s) as u64))
+}
+
+/// The double sign * m * 2^e, for m up to 2^53 and e at least -1074, exactly; a value too large
+/// is an infinity.
+fn pack(sign: u64, m_in: u64, e_in: i64) -> f64 {
+    var m = m_in
+    var e = e_in
+    if m == 0 { return f64_from_bits(sign << 63) }
+    if m >= 0x0020000000000000 {
+        m = m >> 1
+        e += 1
+    }
+    loop m < 0x0010000000000000 && e > -1074 {
+        m = m << 1
+        e -= 1
+    }
+    if m < 0x0010000000000000 { return f64_from_bits((sign << 63) | m) }
+    let biased = e + 1075
+    if biased >= 2047 { return f64_from_bits((sign << 63) | 0x7FF0000000000000) }
+    return f64_from_bits((sign << 63) | ((biased as u64) << 52) | (m & 0x000FFFFFFFFFFFFF))
+}
+
+/// a * b + c, worked out exactly and rounded once to the nearest, ties to even: IEEE 754's
+/// fusedMultiplyAdd, and so the result a processor's FMA instruction gives, on every processor.
+up fn fma(a: f64, b: f64, c: f64) -> f64 {
+    // With an infinite or NaN operand, or a zero factor or addend, the plain expression rounds at
+    // most once and follows the same rules.
+    if a - a != 0.0 || b - b != 0.0 || c - c != 0.0 || a == 0.0 || b == 0.0 || c == 0.0 {
+        return a * b + c
+    }
+    let (sa, ma, ea) = unpack(a)
+    let (sb, mb, eb) = unpack(b)
+    let (sc, mc, ec) = unpack(c)
+    // The product, exactly, its top bit moved to bit 125 of 128; the addend the same way.
+    let (ph0, pl0) = mul_128(ma, mb)
+    let plen = if ph0 != 0 { 64 + bit_len(ph0) } else { bit_len(pl0) }
+    let (ph, pl) = shl_128(ph0, pl0, 126 - plen)
+    let pe = ea + eb - (126 - plen)
+    let clen = bit_len(mc)
+    let (ch, cl) = shl_128(0, mc, 126 - clen)
+    let ce = ec - (126 - clen)
+    // Line them up: the one with the smaller exponent shifts right, what falls off kept sticky.
+    var xh = ph
+    var xl = pl
+    var yh = ch
+    var yl = cl
+    var e = pe
+    if pe >= ce {
+        let (h, l) = shr_128_sticky(ch, cl, pe - ce)
+        yh = h
+        yl = l
+    } else {
+        let (h, l) = shr_128_sticky(ph, pl, ce - pe)
+        xh = h
+        xl = l
+        e = ce
+    }
+    let sp = sa ^ sb
+    var sign = sp
+    var rh: u64 = 0
+    var rl: u64 = 0
+    if sp == sc {
+        rl = xl +% yl
+        rh = (xh +% yh) +% (if rl < xl { 1 } else { 0 })
+    } else if xh > yh || (xh == yh && xl >= yl) {
+        rl = xl -% yl
+        rh = (xh -% yh) -% (if xl < yl { 1 } else { 0 })
+    } else {
+        rl = yl -% xl
+        rh = (yh -% xh) -% (if yl < xl { 1 } else { 0 })
+        sign = sc
+    }
+    // An exact zero is +0.0 in the default rounding.
+    if rh == 0 && rl == 0 { return 0.0 }
+    // |result| = (rh, rl) * 2^e. Keep 53 bits, or fewer where the result is subnormal.
+    let len = if rh != 0 { 64 + bit_len(rh) } else { bit_len(rl) }
+    var drop = len - 53
+    if drop < -1074 - e { drop = -1074 - e }
+    if drop <= 0 { return pack(sign, rl, e) }
+    var m = shr_128(rh, rl, drop)
+    let half = bit_128(rh, rl, drop - 1)
+    if half == 1 && (any_below_128(rh, rl, drop - 1) || (m & 1) == 1) { m += 1 }
+    return pack(sign, m, e + drop)
+}
+
+/// a * b + c for f32, rounded once: the product is exact in f64, and the sum is rounded to f64
+/// by rounding to odd (an inexact sum keeps its last bit set), from which rounding to f32 is the
+/// same as rounding the exact sum.
+up fn fma_f32(a: f32, b: f32, c: f32) -> f32 {
+    let p = (a as f64) * (b as f64)
+    let (s, lost) = two_sum(p, c as f64)
+    if lost == 0.0 || s - s != 0.0 { return s as f32 }
+    var w = f64_to_bits(s)
+    if (w & 1) == 0 {
+        // Step to the neighbour on the lost part's side: away from zero if it has s's sign.
+        if (lost > 0.0) == (s > 0.0) { w += 1 } else { w -= 1 }
+    }
+    return f64_from_bits(w) as f32
+}
+
+// ---------------------------------------------------------------------------------
+// Inverse trigonometry
+// ---------------------------------------------------------------------------------
+
+/// atan(j/64) for j from 0 to 64, each a double-double (hi at 2j, lo at 2j + 1): each from the one
+/// before by atan(c') = atan(c) + atan((c' - c)/(1 + c c')), whose argument, 64/(4096 + j(j+1)),
+/// is below 1/64, so that its series needs two terms in two doubles and the rest in one.
+fn atan_table() -> [130]f64 {
+    var t: [130]f64 = [0.0; 130]
+    var h = 0.0
+    var l = 0.0
+    loop j in 0..64 {
+        let (dh, dl) = dd_div(64.0, 0.0, (4096 + j * (j + 1)) as f64, 0.0)
+        let (d2h, d2l) = dd_mul(dh, dl, dh, dl)
+        let (d3h, d3l) = dd_mul(d2h, d2l, dh, dl)
+        let (th, tl) = dd_mul(d3h, d3l, THIRD_HI, THIRD_LO)
+        let rest = d3h * d2h * (0.2 - d2h * (0.14285714285714285 - d2h * (0.1111111111111111 - d2h * 0.09090909090909091)))
+        let (a, b) = dd_add(dh, dl, -th, -tl)
+        let (c, e) = dd_add(a, b, rest, 0.0)
+        let (nh, nl) = dd_add(h, l, c, e)
+        h = nh
+        l = nl
+        t[2 * j + 2] = h
+        t[2 * j + 3] = l
+    }
+    return t
+}
+
+let ATAN_T: [130]f64 = atan_table()
+
+/// a / b for double-doubles, as a double-double good to about 2^-100: one division and one
+/// correction, where `dd_div` makes three for the tables worked out when compiling.
+fn dd_div_fast(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    let q = ah / bh
+    let p = q * bh
+    let cq = 134217729.0 * q
+    let qh = cq - (cq - q)
+    let ql = q - qh
+    let cb = 134217729.0 * bh
+    let bhh = cb - (cb - bh)
+    let bhl = bh - bhh
+    let pe = ((qh * bhh - p) + qh * bhl + ql * bhh) + ql * bhl
+    let c = ((((ah - p) - pe) + al) - q * bl) / bh
+    let h = q + c
+    return (h, c - (h - q))
+}
+
+/// atan(x) as a double-double for 0 <= x <= 1, x = xh + xl: atan of the nearest j/64 from the
+/// table, plus atan((x - c)/(1 + x c)), whose argument is at most 1/128.
+fn atan_small(xh: f64, xl: f64) -> (f64, f64) {
+    let j = (xh * 64.0 + 0.5) as i64
+    let c = (j as f64) * 0.015625
+    let (ph, pl) = two_prod_short(xh, c)
+    let (dh, dl0) = two_sum(1.0, ph)
+    let (th, tl) = dd_div_fast(xh - c, xl, dh, (dl0 + pl) + xl * c)
+    let t2 = th * th
+    let tail = th * t2 * (-0.3333333333333333 + t2 * (0.2 - t2 * (0.14285714285714285 - t2 * (0.1111111111111111 - t2 * 0.09090909090909091))))
+    let (sh, sl) = dd_add(ATAN_T[2 * j], ATAN_T[2 * j + 1], th, tl)
+    return dd_add(sh, sl, tail, 0.0)
+}
+
+/// atan(x) as a double-double for x = xh + xl >= 0: above 1, pi/2 - atan(1/x).
+fn atan_pos(xh: f64, xl: f64) -> (f64, f64) {
+    if xh <= 1.0 { return atan_small(xh, xl) }
+    // Past 1e290 the double-double division would overflow, and 1/x is below every bit of pi/2.
+    var ih = 1.0 / xh
+    var il = 0.0
+    if xh < 1.0e290 {
+        let (a, b) = dd_div_fast(1.0, 0.0, xh, xl)
+        ih = a
+        il = b
+    }
+    let (ah, al) = atan_small(ih, il)
+    return dd_add(PIO2_HI, PIO2_LO, -ah, -al)
+}
+
+/// Arctangent, in radians, within 1 ulp. Infinity gives pi/2 with its sign; -0.0 gives -0.0.
+up fn atan(x: f64) -> f64 {
+    if x != x { return x }
+    let ax = abs_f64(x)
+    if ax < 7.450580596923828e-9 { return x }
+    if ax - ax != 0.0 { return copysign(PIO2_HI, x) }
+    let (h, l) = atan_pos(ax, 0.0)
+    return copysign(h, x)
+}
+
+/// The angle of the point (x, y) from the positive x axis, in radians, from -pi to pi, within
+/// 1 ulp; the special values C's Annex F gives (atan2(+-0, -0) is +-pi, atan2(+-0, +0) is +-0,
+/// both infinite gives +-pi/4 or +-3pi/4).
+up fn atan2(y: f64, x: f64) -> f64 {
+    if x != x || y != y { return x + y }
+    let pi = 2.0 * PIO2_HI
+    if y == 0.0 {
+        if sign_bit(x) { return copysign(pi, y) }
+        return y
+    }
+    if x == 0.0 { return copysign(PIO2_HI, y) }
+    let yinf = y - y != 0.0
+    if x - x != 0.0 {
+        if yinf {
+            let (qh, ql) = dd_mul(PIO2_HI, PIO2_LO, 0.5, 0.0)
+            if x > 0.0 { return copysign(qh, y) }
+            let (th, tl) = dd_add(PIO2_HI, PIO2_LO, qh, ql)
+            return copysign(th, y)
+        }
+        if x > 0.0 { return copysign(0.0, y) }
+        return copysign(pi, y)
+    }
+    if yinf { return copysign(PIO2_HI, y) }
+    // Both finite and nonzero: scale both by the same power of two, so that the larger is near 1
+    // and the double-double arithmetic cannot overflow.
+    var ay = abs_f64(y)
+    var ax = abs_f64(x)
+    let big = if ay > ax { ay } else { ax }
+    let (_, e) = frexp(big)
+    ay = ldexp(ay, -e)
+    ax = ldexp(ax, -e)
+    var h = 0.0
+    var l = 0.0
+    if ay <= ax {
+        if ay == 0.0 || ay < ax * 1.0e-30 {
+            // atan(t) = t to the last bit, and t is the rounded quotient.
+            h = ay / ax
+        } else {
+            let (qh, ql) = dd_div_fast(ay, 0.0, ax, 0.0)
+            let (a, b) = atan_small(qh, ql)
+            h = a
+            l = b
+        }
+    } else {
+        let (qh, ql) = dd_div_fast(ax, 0.0, ay, 0.0)
+        let (a, b) = atan_small(qh, ql)
+        let (c, d) = dd_add(PIO2_HI, PIO2_LO, -a, -b)
+        h = c
+        l = d
+    }
+    if x < 0.0 {
+        let (c, d) = dd_add(pi, 2.0 * PIO2_LO, -h, -l)
+        h = c
+    }
+    return copysign(h, y)
+}
+
+/// sqrt(1 - x^2) as a double-double, for |x| <= 1: 1 - x^2 is exact in two doubles.
+fn one_minus_square_root(x: f64) -> (f64, f64) {
+    let (p, pe) = two_prod(x, x)
+    let (oh, ol) = two_sum(1.0, -p)
+    let (h, l) = fast_two_sum(oh, ol - pe)
+    return dd_sqrt(h, l)
+}
+
+/// Arcsine, in radians, within 1 ulp: atan(x / sqrt(1 - x^2)), the root and the quotient in two
+/// doubles. Beyond [-1, 1] the result is NaN.
+up fn asin(x: f64) -> f64 {
+    if x != x { return x }
+    let ax = abs_f64(x)
+    if ax > 1.0 { return nan_f64() }
+    if ax < 7.450580596923828e-9 { return x }
+    if ax == 1.0 { return copysign(PIO2_HI, x) }
+    let (sh, sl) = one_minus_square_root(ax)
+    let (qh, ql) = dd_div_fast(ax, 0.0, sh, sl)
+    let (h, l) = atan_pos(qh, ql)
+    return copysign(h, x)
+}
+
+/// Arccosine, in radians, from 0 to pi, within 1 ulp: atan2(sqrt(1 - x^2), x) in two doubles.
+/// Beyond [-1, 1] the result is NaN.
+up fn acos(x: f64) -> f64 {
+    if x != x { return x }
+    let ax = abs_f64(x)
+    if ax > 1.0 { return nan_f64() }
+    if x == 1.0 { return 0.0 }
+    if x == -1.0 { return 2.0 * PIO2_HI }
+    if x == 0.0 { return PIO2_HI }
+    let (sh, sl) = one_minus_square_root(ax)
+    let (qh, ql) = dd_div_fast(sh, sl, ax, 0.0)
+    let (h, l) = atan_pos(qh, ql)
+    if x > 0.0 { return h }
+    let (r, rl) = dd_add(2.0 * PIO2_HI, 2.0 * PIO2_LO, -h, -l)
+    return r
+}
+
+// ---------------------------------------------------------------------------------
+// Hyperbolic functions, from e^x in two doubles
+// ---------------------------------------------------------------------------------
+
+/// e^(x + xl) as (h + l) * 2^e, h + l a double-double between 1/sqrt 2 and sqrt 2, roughly.
+fn exp_parts(x: f64, xl: f64) -> (f64, f64, i64) {
+    let (kf, k) = nearest(x * INV_LN2_128)
+    let r = ((x - kf * LN2_128_HI) - kf * LN2_128_LO) + xl
+    let j = k & 127
+    let e = (k - j) / 128
+    let p = r + r * r * (0.5 + r * (0.16666666666666666 + r * (0.041666666666666664 + r * (0.008333333333333333 + r * 0.001388888888888889))))
+    let th = EXP_T[2 * j]
+    let (h, l) = fast_two_sum(th, EXP_T[2 * j + 1] + th * p)
+    return (h, l, e)
+}
+
+/// e^x as a double-double good to about 2^-78, for |x| below 45: the reduced argument and the
+/// series' first two terms are carried in two doubles, so that e^x - 1 keeps its digits for
+/// small x, as `sinh`, `tanh` and `expm1` need.
+fn exp_whole(x: f64) -> (f64, f64) {
+    let (kf, k) = nearest(x * INV_LN2_128)
+    let a = x - kf * LN2_128_HI
+    let (r, rl) = two_sum(a, -(kf * LN2_128_LO))
+    let (q, qe) = two_prod(r, r)
+    let rest = r * q * (0.16666666666666666 + r * (0.041666666666666664 + r * (0.008333333333333333 + r * (0.001388888888888889 + r * 0.0001984126984126984))))
+    // e^(r + rl) - 1 = r + rl + r^2/2 + r^3/6 + ... + r rl, to 2^-80.
+    let (p1, p1e) = two_sum(r, 0.5 * q)
+    let (ph, pl) = fast_two_sum(p1, p1e + (((rl + 0.5 * qe) + rest) + rl * r))
+    let j = k & 127
+    let e = (k - j) / 128
+    let th = EXP_T[2 * j]
+    let tl = EXP_T[2 * j + 1]
+    let (tp, tpe) = two_prod(th, ph)
+    let (h, l) = dd_add(th, tl, tp, tpe + (th * pl + tl * ph))
+    let s = pow2(e)
+    return (h * s, l * s)
+}
+
+/// Hyperbolic sine, within 1 ulp: (e^x - e^-x)/2 in two doubles, a short series near zero.
+up fn sinh(x: f64) -> f64 {
+    if x != x { return x }
+    let a = abs_f64(x)
+    if a < 1.4901161193847656e-8 { return x }
+    if a < 0.0009765625 {
+        let z = x * x
+        return x + x * z * (0.16666666666666666 + z * (0.008333333333333333 + z * 0.0001984126984126984))
+    }
+    if a > 710.4758600739439 { return copysign(inf_f64(), x) }
+    if a >= 20.0 {
+        // e^-x is below 2^-57 of e^x.
+        let (h, l, e) = exp_parts(a, 0.0)
+        return copysign(scale(h, e - 1), x)
+    }
+    let (eh, el) = exp_whole(a)
+    let (rh, rl) = dd_div_fast(1.0, 0.0, eh, el)
+    let (dh, dl) = dd_add(eh, el, -rh, -rl)
+    return copysign(0.5 * dh, x)
+}
+
+/// Hyperbolic cosine, within 1 ulp: (e^x + e^-x)/2 in two doubles.
+up fn cosh(x: f64) -> f64 {
+    if x != x { return x }
+    let a = abs_f64(x)
+    if a < 1.4901161193847656e-8 { return 1.0 }
+    if a > 710.4758600739439 { return inf_f64() }
+    if a >= 20.0 {
+        let (h, l, e) = exp_parts(a, 0.0)
+        return scale(h, e - 1)
+    }
+    let (eh, el) = exp_whole(a)
+    let (rh, rl) = dd_div_fast(1.0, 0.0, eh, el)
+    let (dh, dl) = dd_add(eh, el, rh, rl)
+    return 0.5 * dh
+}
+
+/// Hyperbolic tangent, within 1 ulp: (e^2x - 1)/(e^2x + 1) in two doubles, a short series near
+/// zero, and +-1 from 22 on.
+up fn tanh(x: f64) -> f64 {
+    if x != x { return x }
+    let a = abs_f64(x)
+    if a < 7.450580596923828e-9 { return x }
+    if a >= 22.0 { return copysign(1.0, x) }
+    if a < 0.0009765625 {
+        let z = x * x
+        return x + x * z * (-0.3333333333333333 + z * (0.13333333333333333 - z * 0.05396825396825397))
+    }
+    let (eh, el) = exp_whole(2.0 * a)
+    let (nh, nl) = dd_add(eh, el, -1.0, 0.0)
+    let (dh, dl) = dd_add(eh, el, 1.0, 0.0)
+    let (qh, ql) = dd_div_fast(nh, nl, dh, dl)
+    return copysign(qh, x)
+}
+
+/// ln(h + l) for a double-double h + l, h positive: ln h in two doubles, plus l/h.
+fn ln_of_dd(h: f64, l: f64) -> (f64, f64) {
+    let (a, b) = ln_dd(h)
+    return fast_two_sum(a, b + l / h)
+}
+
+/// Inverse hyperbolic sine, within 1 ulp: ln(|x| + sqrt(x^2 + 1)) in two doubles.
+up fn asinh(x: f64) -> f64 {
+    if x != x { return x }
+    let a = abs_f64(x)
+    if a < 1.4901161193847656e-8 { return x }
+    if a - a != 0.0 { return x }
+    if a > 268435456.0 {
+        let (h, l) = ln_dd(a)
+        let (r, rl) = dd_add(h, l, LN2, LN2_TAIL)
+        return copysign(r, x)
+    }
+    let (p, pe) = two_prod(a, a)
+    let (qh, ql) = two_sum(p, 1.0)
+    let (sh, sl) = dd_sqrt(qh, ql + pe)
+    let (gh, gl) = dd_add(a, 0.0, sh, sl)
+    let (h, l) = ln_of_dd(gh, gl)
+    return copysign(h, x)
+}
+
+/// Inverse hyperbolic cosine, within 1 ulp: ln(x + sqrt(x^2 - 1)), x^2 - 1 as (x - 1)(x + 1)
+/// in two doubles. Below 1 the result is NaN.
+up fn acosh(x: f64) -> f64 {
+    if x != x { return x }
+    if x < 1.0 { return nan_f64() }
+    if x == 1.0 { return 0.0 }
+    if x - x != 0.0 { return x }
+    if x > 268435456.0 {
+        let (h, l) = ln_dd(x)
+        let (r, rl) = dd_add(h, l, LN2, LN2_TAIL)
+        return r
+    }
+    let (mh, ml) = two_sum(x, -1.0)
+    let (ph, pl) = two_sum(x, 1.0)
+    let (qh, ql) = dd_mul(mh, ml, ph, pl)
+    let (sh, sl) = dd_sqrt(qh, ql)
+    let (gh, gl) = dd_add(x, 0.0, sh, sl)
+    let (h, l) = ln_of_dd(gh, gl)
+    return h
+}
+
+/// Inverse hyperbolic tangent, within 1 ulp: ln((1 + x)/(1 - x))/2 in two doubles. +-1 give
+/// +-infinity; beyond, NaN.
+up fn atanh(x: f64) -> f64 {
+    if x != x { return x }
+    let a = abs_f64(x)
+    if a > 1.0 { return nan_f64() }
+    if a == 1.0 { return copysign(inf_f64(), x) }
+    if a < 7.450580596923828e-9 { return x }
+    if a < 0.0009765625 {
+        let z = x * x
+        return x + x * z * (0.3333333333333333 + z * (0.2 + z * (0.14285714285714285 + z * 0.1111111111111111)))
+    }
+    let (nh, nl) = two_sum(1.0, a)
+    let (dh, dl) = two_sum(1.0, -a)
+    let (qh, ql) = dd_div_fast(nh, nl, dh, dl)
+    let (h, l) = ln_of_dd(qh, ql)
+    return copysign(0.5 * h, x)
+}
+
+// ---------------------------------------------------------------------------------
+// Exponents and logarithms
+// ---------------------------------------------------------------------------------
+
+/// 2^x, within 1 ulp, and exact for an integer x: 2^(k/128) from `exp`'s table times
+/// e^(r ln 2) for what is left, r ln 2 in two doubles.
+up fn exp2(x: f64) -> f64 {
+    if x != x { return x }
+    if x >= 1024.0 { return inf_f64() }
+    if x < -1075.0 { return 0.0 }
+    let (kf, k) = nearest(x * 128.0)
+    let r = x - kf * 0.0078125
+    let (uh, ul0) = two_prod(r, LN2)
+    let ul = ul0 + r * LN2_TAIL
+    let p = uh + uh * uh * (0.5 + uh * (0.16666666666666666 + uh * (0.041666666666666664 + uh * (0.008333333333333333 + uh * 0.001388888888888889)))) + ul
+    let j = k & 127
+    let e = (k - j) / 128
+    let th = EXP_T[2 * j]
+    return scale(th + (EXP_T[2 * j + 1] + th * p), e)
+}
+
+/// e^x - 1, within 1 ulp, without the loss near zero that `exp(x) - 1` has.
+up fn expm1(x: f64) -> f64 {
+    if x != x { return x }
+    if x > 709.782712893384 { return inf_f64() }
+    if x < -38.0 { return -1.0 }
+    let a = abs_f64(x)
+    if a < 5.551115123125783e-17 { return x }
+    if a < 0.0009765625 {
+        return x + x * x * (0.5 + x * (0.16666666666666666 + x * (0.041666666666666664 + x * (0.008333333333333333 + x * (0.001388888888888889 + x * 0.0001984126984126984)))))
+    }
+    if x > 40.0 {
+        let (h, l, e) = exp_parts(x, 0.0)
+        return scale(h, e)
+    }
+    let (eh, el) = exp_whole(x)
+    let (dh, dl) = dd_add(eh, el, -1.0, 0.0)
+    return dh
+}
+
+/// 1/ln 2 and 1/ln 10 as double-doubles.
+let LOG2E_HI: f64 = dd_div_fast(1.0, 0.0, LN2, LN2_TAIL).0
+let LOG2E_LO: f64 = dd_div_fast(1.0, 0.0, LN2, LN2_TAIL).1
+let LOG10E_HI: f64 = dd_div_fast(1.0, 0.0, ln_dd(10.0).0, ln_dd(10.0).1).0
+let LOG10E_LO: f64 = dd_div_fast(1.0, 0.0, ln_dd(10.0).0, ln_dd(10.0).1).1
+
+/// The checks every logarithm makes: NaN, zero, negative and infinite arguments.
+fn log_special(x: f64) -> ?f64 {
+    if x != x { return x }
+    if x < 0.0 { return nan_f64() }
+    if x == 0.0 { return -inf_f64() }
+    if x - x != 0.0 { return x }
+    return null
+}
+
+/// The base-2 logarithm, within 1 ulp, exact for a power of two.
+up fn log2(x: f64) -> f64 {
+    let s = log_special(x)
+    if s != null { return s }
+    let (h, l) = ln_dd(x)
+    let (r, rl) = dd_mul(h, l, LOG2E_HI, LOG2E_LO)
+    return r
+}
+
+/// The base-10 logarithm, within 1 ulp, exact for a power of ten.
+up fn log10(x: f64) -> f64 {
+    let s = log_special(x)
+    if s != null { return s }
+    let (h, l) = ln_dd(x)
+    let (r, rl) = dd_mul(h, l, LOG10E_HI, LOG10E_LO)
+    return r
+}
+
+/// ln(1 + x), within 1 ulp, without the loss near zero that `ln(1.0 + x)` has. -1 gives
+/// -infinity; below, NaN.
+up fn log1p(x: f64) -> f64 {
+    if x != x { return x }
+    if x == -1.0 { return -inf_f64() }
+    if x < -1.0 { return nan_f64() }
+    if x - x != 0.0 { return x }
+    let a = abs_f64(x)
+    if a < 5.551115123125783e-17 { return x }
+    if a < 0.0009765625 {
+        return x + x * x * (-0.5 + x * (0.3333333333333333 + x * (-0.25 + x * (0.2 + x * (-0.16666666666666666 + x * (0.14285714285714285 - x * 0.125))))))
+    }
+    let (sh, sl) = two_sum(1.0, x)
+    let (h, l) = ln_of_dd(sh, sl)
+    return h
+}
+
+/// The cube root, within 1 ulp, exact for a perfect cube: a first guess from the bits, Newton's
+/// method, then a last step with the cube in two doubles.
+up fn cbrt(x: f64) -> f64 {
+    if x != x || x == 0.0 || x - x != 0.0 { return x }
+    var a = abs_f64(x)
+    var shift = 0.0
+    if a < 2.2250738585072014e-308 {
+        a = a * 18014398509481984.0
+        shift = 1.0
+    }
+    var y = f64_from_bits(f64_to_bits(a) / 3 + 0x2A9F7893782DA1CE)
+    loop i in 0..4 {
+        y = y - (y * y * y - a) / (3.0 * y * y)
+    }
+    let (s, se) = two_prod(y, y)
+    let (ch, cl) = dd_mul(s, se, y, 0.0)
+    let (rh, rl) = dd_add(a, 0.0, -ch, -cl)
+    y = y + (rh + rl) / (3.0 * y * y)
+    if shift != 0.0 { y = y * 0.000003814697265625 }
+    return copysign(y, x)
+}
+
+/// sqrt(x^2 + y^2), within 1 ulp, without overflow or underflow on the way: the squares and
+/// their sum in two doubles, of values scaled near 1. An infinite argument gives +infinity
+/// even beside a NaN, as Annex F has it.
+up fn hypot(x: f64, y: f64) -> f64 {
+    var a = abs_f64(x)
+    var b = abs_f64(y)
+    if (a - a != 0.0 && a == a) || (b - b != 0.0 && b == b) { return inf_f64() }
+    if a != a || b != b { return x + y }
+    if a < b {
+        let t = a
+        a = b
+        b = t
+    }
+    if b == 0.0 { return a }
+    let (_, e) = frexp(a)
+    if e - frexp(b).1 > 60 { return a }
+    let sa = ldexp(a, -e)
+    let sb = ldexp(b, -e)
+    let (p, pe) = two_prod(sa, sa)
+    let (q, qe) = two_prod(sb, sb)
+    let (h, l) = dd_add(p, pe, q, qe)
+    let (r, rl) = dd_sqrt(h, l)
+    return ldexp(r, e)
+}
+
+/// The value t of the way from a to b: a at t = 0 and b at t = 1 exactly, monotonic in t, and
+/// between a and b for t between 0 and 1 (as C++20's std::lerp).
+up fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) { return t * b + (1.0 - t) * a }
+    if t == 1.0 { return b }
+    let x = a + t * (b - a)
+    if (t > 1.0) == (b > a) { return if b > x { b } else { x } }
+    return if b < x { b } else { x }
+}
+
+up fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) { return t * b + (1.0 - t) * a }
+    if t == 1.0 { return b }
+    let x = a + t * (b - a)
+    if (t > 1.0) == (b > a) { return if b > x { b } else { x } }
+    return if b < x { b } else { x }
+}
+
+// ---------------------------------------------------------------------------------
+// Fast versions: fewer bits for less time, deterministic all the same
+// ---------------------------------------------------------------------------------
+//
+// Each is written from the same operations as the rest of `std.math`, so it gives the same
+// bits on every machine, in every build and when compiling (SPEC.md, "Floating point"); what it
+// gives up is the second double that makes the accurate functions right to the last bit. Each
+// says how far from the exact result it may be, as measured by tools/math_ulp.py.
+
+/// e^x in one double: within 1 ulp, a little faster than `exp`.
+up fn fast_exp(x: f64) -> f64 {
+    if x != x { return x }
+    if x > 709.782712893384 { return inf_f64() }
+    if x < -745.1332191019412 { return 0.0 }
+    let kf = (x * INV_LN2_128 + ROUNDER) - ROUNDER
+    let k = kf as i64
+    let r = (x - kf * LN2_128_HI) - kf * LN2_128_LO
+    let j = k & 127
+    let e = (k - j) / 128
+    let p = r + r * r * (0.5 + r * (0.16666666666666666 + r * (0.041666666666666664 + r * 0.008333333333333333)))
+    let th = EXP_T[2 * j]
+    let y = th + th * p
+    if e > -1022 && e < 1023 { return y * f64_from_bits(((e + 1023) as u64) << 52) }
+    return scale(y, e)
+}
+
+/// The natural logarithm in one double: within 2 ulp, faster than `ln`.
+up fn fast_ln(x: f64) -> f64 {
+    if !(x > 0.0) || x - x != 0.0 { return ln(x) }
+    var w = f64_to_bits(x)
+    var k: i64 = 0
+    if w < 0x0010000000000000 {
+        w = f64_to_bits(x * 4503599627370496.0)
+        k = -52
+    }
+    k += ((w >> 52) as i64) - 1023
+    var z = f64_from_bits((w & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000)
+    if z >= 1.5 {
+        z = z * 0.5
+        k += 1
+    }
+    let j = ((z - 0.75) * 128.0 + 0.5) as i64
+    let r = (z - (0.75 + (j as f64) * 0.0078125)) * LOG_T[3 * j]
+    let r2 = r * r
+    let poly = r * r2 * (0.3333333333333333 - r * (0.25 - r * (0.2 - r * (0.16666666666666666 - r * 0.14285714285714285))))
+    let kf = k as f64
+    return (kf * LN2_HI32 + LOG_T[3 * j + 1]) + ((kf * LN2_REST + LOG_T[3 * j + 2]) + (r - 0.5 * r2 + poly))
+}
+
+/// `x` to the power `y` as e^(y ln x) in one double each: the error grows with |y ln x|, to
+/// about |y ln x| * 2^-52 of the result, so it suits small exponents and moderate results.
+/// Zero, negative, infinite and NaN arguments go to `pow_f64`, with Annex F's values.
+up fn fast_pow(x: f64, y: f64) -> f64 {
+    if !(x > 0.0) || x - x != 0.0 || y - y != 0.0 { return pow_f64(x, y) }
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    let t = y * fast_ln(x)
+    if t > 710.0 { return inf_f64() }
+    if t < -746.0 { return 0.0 }
+    return fast_exp(t)
+}
+
+/// Sine in radians in one double: within 1 ulp but near a multiple of pi, where the reduction by
+/// pi/2 in one double loses digits, for |x| up to 1e5; beyond, `sin`. NaN and infinity give NaN.
+up fn fast_sin(x: f64) -> f64 {
+    if x != x { return x }
+    if x - x != 0.0 { return nan_f64() }
+    if x == 0.0 { return x }
+    let ax = abs_f64(x)
+    if ax > 100000.0 { return sin(x) }
+    let kf = (x * INV_PIO2 + ROUNDER) - ROUNDER
+    let r = ((x - kf * PIO2_1) - kf * PIO2_2) - kf * PIO2_3
+    let q = (kf as i64) & 3
+    let z = r * r
+    var y = 0.0
+    if (q & 1) == 0 {
+        y = r + r * z * (-1.66666666666666324348e-01 + z * (8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))))
+    } else {
+        y = 1.0 - 0.5 * z + z * z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))))
+    }
+    return if q >= 2 { -y } else { y }
+}
+
+/// Cosine in radians in one double, as `fast_sin`.
+up fn fast_cos(x: f64) -> f64 {
+    if x != x { return x }
+    if x - x != 0.0 { return nan_f64() }
+    let ax = abs_f64(x)
+    if ax > 100000.0 { return cos(x) }
+    let kf = (x * INV_PIO2 + ROUNDER) - ROUNDER
+    let r = ((x - kf * PIO2_1) - kf * PIO2_2) - kf * PIO2_3
+    let q = ((kf as i64) + 1) & 3
+    let z = r * r
+    var y = 0.0
+    if (q & 1) == 0 {
+        y = r + r * z * (-1.66666666666666324348e-01 + z * (8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))))
+    } else {
+        y = 1.0 - 0.5 * z + z * z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))))
+    }
+    return if q >= 2 { -y } else { y }
+}
+
+/// Tangent in radians: `fast_sin` over `fast_cos`, within about 2 ulp for |x| up to 1e5.
+up fn fast_tan(x: f64) -> f64 {
+    if x == 0.0 { return x }
+    return fast_sin(x) / fast_cos(x)
+}
+
+/// Arctangent in one double: within 1 ulp, from `atan`'s table.
+up fn fast_atan(x: f64) -> f64 {
+    if x != x { return x }
+    let ax = abs_f64(x)
+    if ax < 7.450580596923828e-9 { return x }
+    if ax - ax != 0.0 { return copysign(PIO2_HI, x) }
+    let invert = ax > 1.0
+    let t = if invert { 1.0 / ax } else { ax }
+    let j = (t * 64.0 + 0.5) as i64
+    let c = (j as f64) * 0.015625
+    let u = (t - c) / (1.0 + t * c)
+    let u2 = u * u
+    var r = ATAN_T[2 * j] + (ATAN_T[2 * j + 1] + (u + u * u2 * (-0.3333333333333333 + u2 * (0.2 - u2 * 0.14285714285714285))))
+    if invert { r = (PIO2_HI - r) + PIO2_LO }
+    return copysign(r, x)
+}
+
+/// The angle of (x, y) in one double, within 2 ulp; zeros, infinities and NaNs as `atan2`.
+up fn fast_atan2(y: f64, x: f64) -> f64 {
+    if x == 0.0 || y == 0.0 || x - x != 0.0 || y - y != 0.0 { return atan2(y, x) }
+    let a = fast_atan(abs_f64(y) / abs_f64(x))
+    let r = if x < 0.0 { (2.0 * PIO2_HI - a) + 2.0 * PIO2_LO } else { a }
+    return copysign(r, y)
+}
+
+// The fast f32 forms work in f32 where that is enough, and through the fast f64 forms where it
+// is not.
+
+/// sin of `x` shifted by `turn` quarter turns, in f32, for |x| below 8192.
+fn fast_quarters_f32(x: f32, turn: i64) -> f32 {
+    let scaled: f32 = x * 0.6366197723675814
     let k = (if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }) as i64
     let n = k as f32
     // pi/2 in three parts, so the subtraction keeps its low bits.
-    let r: f32 = ((a - n * 1.5703125) - n * 0.0004837512969970703) - n * 0.0000000754978995489188
+    let r: f32 = ((x - n * 1.5703125) - n * 0.0004837512969970703) - n * 0.0000000754978995489188
     let z = r * r
     let quadrant = (k + turn) & 3
     var y: f32 = 0.0
@@ -408,21 +1947,28 @@ fn sin_quarters(x: f32, turn: i64) -> f32 {
     return if quadrant >= 2 { -y } else { y }
 }
 
-/// Sine in radians. Within about 1e-7 for |x| < 8192.
-up fn sin_f32(x: f32) -> f32 {
-    return sin_quarters(x, 0)
+/// Sine in radians in f32: within about 2 ulp for |x| below 8192; beyond, `sin_f32`.
+up fn fast_sin_f32(x: f32) -> f32 {
+    if x == 0.0 { return x }
+    if !(x > -8192.0 && x < 8192.0) { return sin_f32(x) }
+    return fast_quarters_f32(x, 0)
 }
 
-up fn cos_f32(x: f32) -> f32 {
-    return sin_quarters(x, 1)
+/// Cosine in radians in f32, as `fast_sin_f32`.
+up fn fast_cos_f32(x: f32) -> f32 {
+    if !(x > -8192.0 && x < 8192.0) { return cos_f32(x) }
+    return fast_quarters_f32(x, 1)
 }
 
-up fn tan_f32(x: f32) -> f32 {
-    return sin_quarters(x, 0) / sin_quarters(x, 1)
+/// Tangent in radians in f32: `fast_sin_f32` over `fast_cos_f32`, within about 3 ulp.
+up fn fast_tan_f32(x: f32) -> f32 {
+    if x == 0.0 { return x }
+    if !(x > -8192.0 && x < 8192.0) { return tan_f32(x) }
+    return fast_quarters_f32(x, 0) / fast_quarters_f32(x, 1)
 }
 
-/// e^x, with a relative error of about 1e-7.
-up fn exp_f32(x: f32) -> f32 {
+/// e^x in f32: within 1 ulp.
+up fn fast_exp_f32(x: f32) -> f32 {
     if x != x { return x }
     if x > 88.72283 { return f32_from_bits(0x7F800000) }
     if x < -103.97208 { return 0.0 }
@@ -442,8 +1988,8 @@ up fn exp_f32(x: f32) -> f32 {
     return y * f32_from_bits(((k + 127) << 23) as u32)
 }
 
-/// Natural logarithm. Zero gives -infinity and negative values give NaN.
-up fn ln_f32(x: f32) -> f32 {
+/// The natural logarithm in f32: within 1 ulp. Zero gives -infinity and negative values NaN.
+up fn fast_ln_f32(x: f32) -> f32 {
     if x != x { return x }
     if x < 0.0 { return f32_from_bits(0x7FC00000) }
     if x == 0.0 { return f32_from_bits(0xFF800000) }
@@ -451,7 +1997,6 @@ up fn ln_f32(x: f32) -> f32 {
     if word == 0x7F800000 { return x }
     var e: i64 = 0
     if word < 0x00800000 {
-        // Subnormal: scale into the normal range first.
         word = f32_to_bits(x * 8388608.0)
         e = -23
     }
@@ -472,11 +2017,261 @@ up fn ln_f32(x: f32) -> f32 {
     return m + y + n * 0.693359375
 }
 
-/// base^exponent for base > 0 (or exponent == 0), like `pow_f64`.
-up fn pow_f32(base: f32, exponent: f32) -> f32 {
-    if exponent == 0.0 { return 1.0 }
-    if base == 0.0 { return 0.0 }
-    return exp_f32(exponent * ln_f32(base))
+/// `base` to the power `exponent` in f32, through `fast_ln` and `fast_exp` in f64: the nearest
+/// f32 but where the result is within about |y ln x| * 2^-52 of halfway between two.
+up fn fast_pow_f32(base: f32, exponent: f32) -> f32 {
+    return fast_pow(base as f64, exponent as f64) as f32
+}
+
+/// Arctangent in f32, through `fast_atan`.
+up fn fast_atan_f32(x: f32) -> f32 {
+    return fast_atan(x as f64) as f32
+}
+
+/// The angle of (x, y) in f32, through `fast_atan2`.
+up fn fast_atan2_f32(y: f32, x: f32) -> f32 {
+    return fast_atan2(y as f64, x as f64) as f32
+}
+
+// The f32 forms: the f64 functions, rounded once.
+up fn atan_f32(x: f32) -> f32 { return atan(x as f64) as f32 }
+up fn atan2_f32(y: f32, x: f32) -> f32 { return atan2(y as f64, x as f64) as f32 }
+up fn asin_f32(x: f32) -> f32 { return asin(x as f64) as f32 }
+up fn acos_f32(x: f32) -> f32 { return acos(x as f64) as f32 }
+up fn sinh_f32(x: f32) -> f32 { return sinh(x as f64) as f32 }
+up fn cosh_f32(x: f32) -> f32 { return cosh(x as f64) as f32 }
+up fn tanh_f32(x: f32) -> f32 { return tanh(x as f64) as f32 }
+up fn asinh_f32(x: f32) -> f32 { return asinh(x as f64) as f32 }
+up fn acosh_f32(x: f32) -> f32 { return acosh(x as f64) as f32 }
+up fn atanh_f32(x: f32) -> f32 { return atanh(x as f64) as f32 }
+up fn exp2_f32(x: f32) -> f32 { return exp2(x as f64) as f32 }
+up fn expm1_f32(x: f32) -> f32 { return expm1(x as f64) as f32 }
+up fn log2_f32(x: f32) -> f32 { return log2(x as f64) as f32 }
+up fn log10_f32(x: f32) -> f32 { return log10(x as f64) as f32 }
+up fn log1p_f32(x: f32) -> f32 { return log1p(x as f64) as f32 }
+up fn cbrt_f32(x: f32) -> f32 { return cbrt(x as f64) as f32 }
+up fn hypot_f32(x: f32, y: f32) -> f32 { return hypot(x as f64, y as f64) as f32 }
+
+// ---------------------------------------------------------------------------------
+// Checked arithmetic: the exact result, or null when it does not fit the type.
+// ---------------------------------------------------------------------------------
+
+// Whether T is a signed integer type, and its bits; stops the program for any other type. Both
+// are known when compiling, so each `checked_*[T]` keeps only its own type's path.
+fn int_shape[T]() -> (bool, u64) {
+    let t = type_info(T)
+    let signed = t.kind == reflect.Kind.Int
+    assert(signed || t.kind == reflect.Kind.Uint)
+    return (signed, (t.size * 8) as u64)
+}
+
+// Whether `r`, worked out exactly in an i64 (or u64 when unsigned), fits a type of `bits`.
+fn fits_signed(r: i64, bits: u64) -> bool {
+    let half = (1 as i64) << (bits - 1)
+    return r >= -half && r < half
+}
+
+fn fits_unsigned(r: u64, bits: u64) -> bool {
+    return r < ((1 as u64) << bits)
+}
+
+/// `a + b`, or null when the exact sum does not fit `T`, any integer type.
+up fn checked_add[T](a: T, b: T) -> ?T {
+    let (signed, bits) = int_shape[T]()
+    if signed {
+        let x = a as i64
+        let y = b as i64
+        let r = x +% y
+        if bits == 64 {
+            if ((x ^ r) & (y ^ r)) < 0 { return null }
+        } else if !fits_signed(r, bits) {
+            return null
+        }
+        return r as T
+    }
+    let x = a as u64
+    let y = b as u64
+    let r = x +% y
+    if bits == 64 {
+        if r < x { return null }
+    } else if !fits_unsigned(r, bits) {
+        return null
+    }
+    return r as T
+}
+
+/// `a - b`, or null when the exact difference does not fit `T`, any integer type.
+up fn checked_sub[T](a: T, b: T) -> ?T {
+    let (signed, bits) = int_shape[T]()
+    if signed {
+        let x = a as i64
+        let y = b as i64
+        let r = x -% y
+        if bits == 64 {
+            if ((x ^ y) & (x ^ r)) < 0 { return null }
+        } else if !fits_signed(r, bits) {
+            return null
+        }
+        return r as T
+    }
+    let x = a as u64
+    let y = b as u64
+    if y > x { return null }
+    return (x - y) as T
+}
+
+/// `a * b`, or null when the exact product does not fit `T`, any integer type.
+up fn checked_mul[T](a: T, b: T) -> ?T {
+    let (signed, bits) = int_shape[T]()
+    if signed {
+        let x = a as i64
+        let y = b as i64
+        if bits < 64 {
+            // Two values of 32 bits or fewer: the product is exact in an i64.
+            let r = x * y
+            if !fits_signed(r, bits) { return null }
+            return r as T
+        }
+        if x == 0 || y == 0 { return 0 as T }
+        let min = (-9223372036854775807 as i64) - 1
+        if (x == -1 && y == min) || (y == -1 && x == min) { return null }
+        let r = x *% y
+        if r / y != x { return null }
+        return r as T
+    }
+    let x = a as u64
+    let y = b as u64
+    if bits < 64 {
+        let r = x * y
+        if !fits_unsigned(r, bits) { return null }
+        return r as T
+    }
+    if x == 0 { return 0 as T }
+    let r = x *% y
+    if r / x != y { return null }
+    return r as T
+}
+
+/// `-a`, or null when it does not fit `T`: the smallest value of a signed type, or any unsigned
+/// value but zero.
+up fn checked_neg[T](a: T) -> ?T {
+    let (signed, bits) = int_shape[T]()
+    if signed {
+        let x = a as i64
+        let min = if bits == 64 { (-9223372036854775807 as i64) - 1 } else { -((1 as i64) << (bits - 1)) }
+        if x == min { return null }
+        return (0 - x) as T
+    }
+    if (a as u64) != 0 { return null }
+    return a
+}
+
+// ---------------------------------------------------------------------------------
+// Saturating arithmetic, division rounding down, and integer roots and powers
+// ---------------------------------------------------------------------------------
+
+/// T's largest value.
+fn max_of[T]() -> T {
+    let (signed, bits) = int_shape[T]()
+    if signed { return (((1 as u64) << (bits - 1)) - 1) as T }
+    let all: u64 = 0xFFFFFFFFFFFFFFFF
+    if bits == 64 { return all as T }
+    return (((1 as u64) << bits) - 1) as T
+}
+
+/// T's smallest value.
+fn min_of[T]() -> T {
+    let (signed, bits) = int_shape[T]()
+    if !signed { return 0 as T }
+    if bits == 64 { return ((-9223372036854775807 as i64) - 1) as T }
+    return (-((1 as i64) << (bits - 1))) as T
+}
+
+/// `a + b`, held at T's largest or smallest value where the exact sum is beyond it.
+up fn sat_add[T](a: T, b: T) -> T {
+    let r = checked_add[T](a, b)
+    if r != null { return r }
+    let (signed, _) = int_shape[T]()
+    if signed && (b as i64) < 0 { return min_of[T]() }
+    return max_of[T]()
+}
+
+/// `a - b`, held at T's largest or smallest value where the exact difference is beyond it.
+up fn sat_sub[T](a: T, b: T) -> T {
+    let r = checked_sub[T](a, b)
+    if r != null { return r }
+    let (signed, _) = int_shape[T]()
+    if signed && (b as i64) < 0 { return max_of[T]() }
+    return min_of[T]()
+}
+
+/// `a * b`, held at T's largest or smallest value where the exact product is beyond it.
+up fn sat_mul[T](a: T, b: T) -> T {
+    let r = checked_mul[T](a, b)
+    if r != null { return r }
+    let (signed, _) = int_shape[T]()
+    if signed && (((a as i64) < 0) != ((b as i64) < 0)) { return min_of[T]() }
+    return max_of[T]()
+}
+
+/// `a / b` rounded toward negative infinity, where `/` rounds toward zero: -7 / 2 is -4, so that
+/// a grid with negative coordinates divides into cells evenly. Dividing by zero, and the
+/// smallest value by -1, stop the program as `/` does.
+up fn div_floor[T](a: T, b: T) -> T {
+    let (signed, _) = int_shape[T]()
+    if !signed { return a / b }
+    let q = a / b
+    let r = a % b
+    if (r as i64) != 0 && (((r as i64) < 0) != ((b as i64) < 0)) { return q - (1 as T) }
+    return q
+}
+
+/// The remainder of `div_floor`: `a - div_floor(a, b) * b`, which takes the sign of `b` (-7 mod 2
+/// is 1), where `%` takes the sign of `a`.
+up fn mod_floor[T](a: T, b: T) -> T {
+    let (signed, _) = int_shape[T]()
+    let r = a % b
+    if signed && (r as i64) != 0 && (((r as i64) < 0) != ((b as i64) < 0)) { return r + b }
+    return r
+}
+
+/// The integer square root of `a`, rounded down, for `a` of any integer type and not negative.
+up fn isqrt[T](a: T) -> T {
+    let (signed, _) = int_shape[T]()
+    if signed { assert((a as i64) >= 0) }
+    let x = a as u64
+    var y = sqrt(x as f64) as u64
+    if y > 0xFFFFFFFF { y = 0xFFFFFFFF }
+    // The float root may be off by one either way.
+    loop y > 0 && y > x / y { y -= 1 }
+    loop (y + 1) <= x / (y + 1) { y += 1 }
+    return y as T
+}
+
+/// The base-2 logarithm of `a` rounded down: the position of its highest set bit. `a` must be
+/// above zero.
+up fn ilog2[T](a: T) -> i64 {
+    let (signed, _) = int_shape[T]()
+    if signed { assert((a as i64) > 0) } else { assert((a as u64) > 0) }
+    return 63 - clz(a as u64)
+}
+
+/// The smallest power of two at least `a` (1 for `a` of 1 or less), or null where it does not
+/// fit T.
+up fn next_pow2[T](a: T) -> ?T {
+    let (signed, bits) = int_shape[T]()
+    if signed && (a as i64) <= 1 { return 1 as T }
+    let x = a as u64
+    if x <= 1 { return 1 as T }
+    let p = 64 - clz(x - 1)
+    let room = if signed { bits - 1 } else { bits }
+    if (p as u64) >= room { return null }
+    return ((1 as u64) << (p as u64)) as T
+}
+
+/// The full 128-bit product of two u64s, as its high and low words.
+up fn mul_wide(a: u64, b: u64) -> (u64, u64) {
+    return mul_128(a, b)
 }
 
 // =================================================================================
@@ -658,7 +2453,7 @@ test fn eq(label: str, got: f64, want: f64) {
     }
 }
 
-test fn is_nan(label: str, got: f64) {
+test fn shows_nan(label: str, got: f64) {
     if got == got {
         out("not NaN: ")
         outln(label)
@@ -720,9 +2515,9 @@ test "bug66 floor ceil round large values and halves" {
     eq("round inf", round(inf), inf)
     eq("floor -inf", floor(-inf), -inf)
     eq("round -inf", round(-inf), -inf)
-    is_nan("floor NaN", floor(nan))
-    is_nan("ceil NaN", ceil(nan))
-    is_nan("round NaN", round(nan))
+    shows_nan("floor NaN", floor(nan))
+    shows_nan("ceil NaN", ceil(nan))
+    shows_nan("round NaN", round(nan))
 
     // exp and sin reduce their argument with round().
     eq("exp -1e19", exp(-big), 0.0)
@@ -913,4 +2708,659 @@ test "float bits are IEEE 754's and come back exactly" {
         assert(f64_to_bits(f64_from_bits(negative)) == negative)
         e += 1
     }
+}
+
+test fn is[T](r: ?T, want: T) -> bool {
+    return r != null && r == want
+}
+
+test "checked arithmetic is exact or null, at every width" {
+    let big: i8 = 127
+    let one: i8 = 1
+    assert(checked_add[i8](big, one) == null && is[i8](checked_add[i8](big, -one), 126))
+    let lo: i8 = -128
+    assert(checked_sub[i8](lo, one) == null && checked_neg[i8](lo) == null)
+    let n = checked_neg[i8](big)
+    assert(n != null && n == -127)
+    let u: u8 = 200
+    assert(checked_add[u8](u, u) == null && checked_sub[u8](0 as u8, 1 as u8) == null)
+    assert(checked_mul[u8](16 as u8, 16 as u8) == null && is[u8](checked_mul[u8](15 as u8, 17 as u8), 255))
+    let max: i64 = 9223372036854775807
+    let min: i64 = -9223372036854775807 - 1
+    assert(checked_add[i64](max, 1) == null && checked_sub[i64](min, 1) == null && checked_neg[i64](min) == null)
+    assert(checked_mul[i64](min, -1) == null && checked_mul[i64](-1, min) == null && checked_mul[i64](max, 2) == null)
+    let m = checked_mul[i64](-3037000499, 3037000499)
+    assert(m != null && m == -9223372030926249001)
+    let big64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    assert(checked_add[u64](big64, 1 as u64) == null && checked_mul[u64](big64, 2 as u64) == null)
+    assert(is[u64](checked_neg[u64](0 as u64), 0) && checked_neg[u64](1 as u64) == null)
+    assert(checked_mul[i32](65536, 32768) == null && is[i32](checked_mul[i32](-65536, 32768), -2147483648))
+}
+
+// The same bits everywhere (SPEC.md, "Floating point"). Each function's results on a fixed
+// sequence of inputs are hashed into one word, its digest. The sequence runs when compiling (the
+// `test let`s below) and again when the test runs, in a normal build and in a `--debug` one, and
+// both are compared with the word written here: a change anywhere between the source and the
+// machine that moves one bit of one result fails, and a change made on purpose (to fix accuracy)
+// writes the new word here.
+
+// splitmix64: the inputs, the same on every machine.
+test fn next_word(state: *u64) -> u64 {
+    state.* = state.* +% 0x9E3779B97F4A7C15
+    var z = state.*
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+test fn fold(h: u64, word: u64) -> u64 {
+    let m = (h ^ word) *% 0x9E3779B97F4A7C15
+    return m ^ (m >> 29)
+}
+
+// Half the inputs fall in [lo, hi], a quarter near zero, and a quarter are any 64 bits at all:
+// every exponent, infinities and NaNs among them.
+test fn input(state: *u64, lo: f64, hi: f64) -> f64 {
+    let w = next_word(state)
+    let u = ((w >> 11) as f64) * 1.1102230246251565e-16
+    return match w & 3 {
+        0 | 1 => lo + (hi - lo) * u
+        2 => f64_from_bits(next_word(state))
+        _ => u * 4.0 - 2.0
+    }
+}
+
+test let DIGEST_INPUTS: i64 = 1000
+
+test fn digest(f: fn(f64) -> f64, lo: f64, hi: f64) -> u64 {
+    var state: u64 = 1
+    var h: u64 = 0
+    loop i in 0..DIGEST_INPUTS {
+        h = fold(h, f64_to_bits(f(input(&state, lo, hi))))
+    }
+    return h
+}
+
+test fn digest2(f: fn(f64, f64) -> f64, lo: f64, hi: f64, lo2: f64, hi2: f64) -> u64 {
+    var state: u64 = 2
+    var h: u64 = 0
+    loop i in 0..DIGEST_INPUTS {
+        let a = input(&state, lo, hi)
+        h = fold(h, f64_to_bits(f(a, input(&state, lo2, hi2))))
+    }
+    return h
+}
+
+test fn digest32(f: fn(f32) -> f32, lo: f64, hi: f64) -> u64 {
+    var state: u64 = 3
+    var h: u64 = 0
+    loop i in 0..DIGEST_INPUTS {
+        h = fold(h, f32_to_bits(f(input(&state, lo, hi) as f32)) as u64)
+    }
+    return h
+}
+
+test fn digest32_2(f: fn(f32, f32) -> f32, lo: f64, hi: f64, lo2: f64, hi2: f64) -> u64 {
+    var state: u64 = 4
+    var h: u64 = 0
+    loop i in 0..DIGEST_INPUTS {
+        let a = input(&state, lo, hi) as f32
+        h = fold(h, f32_to_bits(f(a, input(&state, lo2, hi2) as f32)) as u64)
+    }
+    return h
+}
+
+// The operations themselves, in both widths: what the optimizer and the backend must leave as
+// written (no fusing, no reordering, the first operand's NaN when both are NaN).
+test fn digest_ops() -> u64 {
+    var state: u64 = 5
+    var h: u64 = 0
+    loop i in 0..DIGEST_INPUTS {
+        let a = input(&state, -1.0e6, 1.0e6)
+        let b = input(&state, -1.0, 1.0)
+        let c = input(&state, -1.0e-6, 1.0e-6)
+        h = fold(h, f64_to_bits(a * b + c))
+        h = fold(h, f64_to_bits((a + b) + c))
+        h = fold(h, f64_to_bits(b + a))
+        h = fold(h, f64_to_bits(a / b - c))
+        h = fold(h, f64_to_bits(sqrt(a * a + b)))
+        let a32 = a as f32
+        let b32 = b as f32
+        let c32 = c as f32
+        h = fold(h, f32_to_bits(a32 * b32 + c32) as u64)
+        h = fold(h, f32_to_bits(b32 * a32) as u64)
+        h = fold(h, f32_to_bits(a32 / b32 - c32) as u64)
+        h = fold(h, f32_to_bits(sqrt_f32(a32)) as u64)
+        h = fold(h, f64_to_bits((a32 as f64) * b))
+        h = fold(h, (a as i64) as u64)
+        h = fold(h, f64_to_bits((a as i64) as f64))
+    }
+    return h
+}
+
+test let AT_COMPILE: [21]u64 = [
+    digest(sqrt, 0.0, 1.0e6),
+    digest(floor, -1.0e6, 1.0e6),
+    digest(ceil, -1.0e6, 1.0e6),
+    digest(round, -1.0e6, 1.0e6),
+    digest(sin, -10.0, 10.0),
+    digest(cos, -10.0, 10.0),
+    digest(tan, -10.0, 10.0),
+    digest(exp, -750.0, 750.0),
+    digest(ln, 0.0, 1.0e6),
+    digest2(pow_f64, 0.0, 50.0, -80.0, 80.0),
+    digest32(sqrt_f32, 0.0, 1.0e6),
+    digest32(floor_f32, -1.0e6, 1.0e6),
+    digest32(ceil_f32, -1.0e6, 1.0e6),
+    digest32(round_f32, -1.0e6, 1.0e6),
+    digest32(sin_f32, -10.0, 10.0),
+    digest32(cos_f32, -10.0, 10.0),
+    digest32(tan_f32, -10.0, 10.0),
+    digest32(exp_f32, -110.0, 110.0),
+    digest32(ln_f32, 0.0, 1.0e6),
+    digest32_2(pow_f32, 0.0, 50.0, -20.0, 20.0),
+    digest_ops(),
+]
+
+test fn at_run() -> [21]u64 {
+    return [
+        digest(sqrt, 0.0, 1.0e6),
+        digest(floor, -1.0e6, 1.0e6),
+        digest(ceil, -1.0e6, 1.0e6),
+        digest(round, -1.0e6, 1.0e6),
+        digest(sin, -10.0, 10.0),
+        digest(cos, -10.0, 10.0),
+        digest(tan, -10.0, 10.0),
+        digest(exp, -750.0, 750.0),
+        digest(ln, 0.0, 1.0e6),
+        digest2(pow_f64, 0.0, 50.0, -80.0, 80.0),
+        digest32(sqrt_f32, 0.0, 1.0e6),
+        digest32(floor_f32, -1.0e6, 1.0e6),
+        digest32(ceil_f32, -1.0e6, 1.0e6),
+        digest32(round_f32, -1.0e6, 1.0e6),
+        digest32(sin_f32, -10.0, 10.0),
+        digest32(cos_f32, -10.0, 10.0),
+        digest32(tan_f32, -10.0, 10.0),
+        digest32(exp_f32, -110.0, 110.0),
+        digest32(ln_f32, 0.0, 1.0e6),
+        digest32_2(pow_f32, 0.0, 50.0, -20.0, 20.0),
+        digest_ops(),
+    ]
+}
+
+// The names of the digests, in order, separated by spaces.
+test let DIGEST_NAMES: str = "sqrt floor ceil round sin cos tan exp ln pow_f64 sqrt_f32 floor_f32 ceil_f32 round_f32 sin_f32 cos_f32 tan_f32 exp_f32 ln_f32 pow_f32 operations"
+
+// The digests, pinned. A change made on purpose writes the new word here and says why in the
+// Progress Log (STD_MATH_NET_FILES.md, decision 3).
+test let PINNED: [21]u64 = [
+    0x3155311649AE3F7B, 0xFC848DCDC3C39568, 0x33C16DDBECDF193C,
+    0xAA3CADBF798D8A56, 0x14FF96C4E6C407A5, 0x843914E6E7C610,
+    0x6807F493B8402CCF, 0x56E3D4F7A729A335, 0x97C1138A966B1132,
+    0x52A84576991E82EB, 0x8105EF7B68635B96, 0xA5B029D90264ECB4,
+    0x93AF17F50C005B03, 0x6B8BA6452A98077, 0xB517E2FB3B39A0CA,
+    0x10B5A17B931950BE, 0xCEBFBC94D56FBC2E, 0x346F320DFE203343,
+    0xF25AEA537F2622F2, 0xF573B00431E17FBD, 0x5621647503CCAE65,
+]
+
+test fn digest_name(i: i64) -> str {
+    var start: i64 = 0
+    var n: i64 = 0
+    loop k in 0..DIGEST_NAMES.len {
+        if DIGEST_NAMES[k] == ' ' as u8 {
+            if n == i { return DIGEST_NAMES[start..k] }
+            n += 1
+            start = k + 1
+        }
+    }
+    return DIGEST_NAMES[start..DIGEST_NAMES.len]
+}
+
+test "math gives the same bits when compiling, when running and as pinned" {
+    let run = at_run()
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    loop i in 0..21 {
+        if run[i] != AT_COMPILE[i] || run[i] != PINNED[i] {
+            sb.push_str(digest_name(i))
+            sb.push_str(": when compiling ")
+            sb.push_hex(AT_COMPILE[i])
+            sb.push_str(", running ")
+            sb.push_hex(run[i])
+            sb.push_str(", pinned ")
+            sb.push_hex(PINNED[i])
+            sb.push_byte('\n' as u8)
+        }
+    }
+    assert(sb.len() == 0, "{}", sb.as_str())
+}
+
+test fn bits_are(x: f64, word: u64) -> bool {
+    return f64_to_bits(x) == word
+}
+
+test fn bits32_are(x: f32, word: u32) -> bool {
+    return f32_to_bits(x) == word
+}
+
+// The inputs a digest could miss: signed zeros, the edges of each function's range, and NaNs
+// that must come out as the NaN they went in as.
+test "math's special inputs give the bits they should" {
+    let nz = f64_from_bits(0x8000000000000000)
+    let inf = inf_f64()
+    let quiet = f64_from_bits(0x7FF8000000000123)
+    assert(bits_are(sqrt(nz), 0x8000000000000000) && bits_are(sqrt(inf), 0x7FF0000000000000))
+    assert(bits_are(sqrt(quiet), 0x7FF8000000000123))
+    assert(bits_are(floor(nz), 0x8000000000000000) && bits_are(ceil(-0.5), 0x8000000000000000))
+    assert(bits_are(round(-0.4), 0x8000000000000000) && bits_are(round(2.5), 0x4008000000000000))
+    assert(bits_are(sin(nz), 0x8000000000000000) && bits_are(sin(0.0), 0) && bits_are(tan(nz), 0x8000000000000000))
+    assert(bits_are(cos(0.0), 0x3FF0000000000000) && bits_are(exp(0.0), 0x3FF0000000000000))
+    assert(bits_are(exp(-inf), 0) && bits_are(exp(inf), 0x7FF0000000000000))
+    assert(bits_are(ln(1.0), 0) && bits_are(ln(0.0), 0xFFF0000000000000) && bits_are(ln(inf), 0x7FF0000000000000))
+    assert(bits_are(pow_f64(1.0, quiet), 0x3FF0000000000000) && bits_are(pow_f64(quiet, 0.0), 0x3FF0000000000000))
+    let nz32 = f32_from_bits(0x80000000)
+    assert(bits32_are(sqrt_f32(nz32), 0x80000000))
+    assert(bits32_are(floor_f32(nz32), 0x80000000))
+    assert(bits32_are(sin_f32(nz32), 0x80000000) && bits32_are(tan_f32(nz32), 0x80000000) && bits32_are(exp_f32(0.0), 0x3F800000))
+    let half: f32 = -0.5
+    let less: f32 = -0.4
+    assert(bits32_are(ceil_f32(half), 0x80000000) && bits32_are(round_f32(less), 0x80000000))
+    // Two NaNs: the first one's comes out, either way round, in every build.
+    let other = f64_from_bits(0xFFF8000000000456)
+    assert(bits_are(quiet + other, 0x7FF8000000000123) && bits_are(other + quiet, 0xFFF8000000000456))
+    assert(bits_are(quiet * other, 0x7FF8000000000123) && bits_are(other * quiet, 0xFFF8000000000456))
+}
+
+// Values each function should give exactly: the nearest double to the exact value, worked out to
+// 80 digits with Python's `decimal` (tools/math_ulp.py), at the hard places: huge angles, angles
+// next to multiples of pi/2, the ends of exp's and ln's ranges, and pow where ln x is tiny.
+test "math rounds hard cases to the nearest double" {
+    assert(bits_are(sin(1.0e22), 0xBFEB453AB76BF397) && bits_are(cos(1.0e22), 0x3FE0BE2CEF01C8F4))
+    assert(bits_are(tan(1.0e22), 0xBFFA0F79C1B6B257) && bits_are(sin(1.0e300), 0xBFEA2C16B010E385))
+    assert(bits_are(cos(1.7976931348623157e308), 0xBFEFFFE62ECFAB75))
+    assert(bits_are(sin(3.141592653589793), 0x3CA1A62633145C07) && bits_are(cos(1.5707963267948966), 0x3C91A62633145C07))
+    assert(bits_are(tan(1.5707963267948966), 0x434D02967C31CDB5))
+    assert(bits_are(exp(1.0), 0x4005BF0A8B145769) && bits_are(exp(-745.0), 0x1))
+    assert(bits_are(exp(709.78), 0x7FEFE9CE5C4C52B4) && bits_are(exp(1.0e-300), 0x3FF0000000000000))
+    assert(bits_are(ln(10.0), 0x40026BB1BBB55516) && bits_are(ln(f64_from_bits(1)), 0xC0874385446D71C3))
+    assert(bits_are(ln(1.7976931348623157e308), 0x40862E42FEFA39EF) && bits_are(ln(1.0000000000000002), 0x3CAFFFFFFFFFFFFF))
+    assert(bits_are(pow_f64(2.0, 0.5), 0x3FF6A09E667F3BCD) && bits_are(pow_f64(-2.0, -3.0), 0xBFC0000000000000))
+    assert(bits_are(pow_f64(10.0, -300.0), 0x01A56E1FC2F8F359) && bits_are(pow_f64(1.0000000000000002, 1.0e15), 0x3FF3FA60615291EE))
+}
+
+// pow's special values, as C's Annex F lists them.
+test "pow_f64 gives Annex F's special values" {
+    let inf = inf_f64()
+    let nz = f64_from_bits(0x8000000000000000)
+    let quiet = f64_from_bits(0x7FF8000000000123)
+    assert(bits_are(pow_f64(nz, -3.0), 0xFFF0000000000000) && bits_are(pow_f64(0.0, -3.0), 0x7FF0000000000000))
+    assert(bits_are(pow_f64(nz, -2.0), 0x7FF0000000000000) && bits_are(pow_f64(nz, -0.5), 0x7FF0000000000000))
+    assert(bits_are(pow_f64(nz, 3.0), 0x8000000000000000) && bits_are(pow_f64(nz, 2.0), 0) && bits_are(pow_f64(nz, 0.5), 0))
+    assert(bits_are(pow_f64(-1.0, inf), 0x3FF0000000000000) && bits_are(pow_f64(-1.0, -inf), 0x3FF0000000000000))
+    assert(bits_are(pow_f64(1.0, quiet), 0x3FF0000000000000) && bits_are(pow_f64(quiet, nz), 0x3FF0000000000000))
+    assert(bits_are(pow_f64(-2.0, 0.5), f64_to_bits(nan_f64())))
+    assert(bits_are(pow_f64(0.5, -inf), 0x7FF0000000000000) && bits_are(pow_f64(2.0, -inf), 0))
+    assert(bits_are(pow_f64(0.5, inf), 0) && bits_are(pow_f64(-2.0, inf), 0x7FF0000000000000))
+    assert(bits_are(pow_f64(-inf, -3.0), 0x8000000000000000) && bits_are(pow_f64(-inf, -2.0), 0))
+    assert(bits_are(pow_f64(-inf, 3.0), 0xFFF0000000000000) && bits_are(pow_f64(-inf, 2.0), 0x7FF0000000000000))
+    assert(bits_are(pow_f64(inf, -1.0), 0) && bits_are(pow_f64(inf, 0.5), 0x7FF0000000000000))
+    assert(bits_are(pow_f64(quiet, 2.0), 0x7FF8000000000123) && bits_are(pow_f64(2.0, quiet), 0x7FF8000000000123))
+    // A negative base with an integer exponent, its sign from the exponent's parity.
+    assert(bits_are(pow_f64(-3.0, 3.0), 0xC03B000000000000) && bits_are(pow_f64(-3.0, 2.0), 0x4022000000000000))
+    assert(bits_are(pow_f64(-0.5, 1.0e20), 0))
+    // Overflow and underflow, with the sign.
+    assert(bits_are(pow_f64(10.0, 400.0), 0x7FF0000000000000) && bits_are(pow_f64(-10.0, 401.0), 0xFFF0000000000000))
+    assert(bits_are(pow_f64(10.0, -400.0), 0) && bits_are(pow_f64(-10.0, -401.0), 0x8000000000000000))
+    // The f32 forms follow, through f64.
+    let m2: f32 = -2.0
+    let e3: f32 = 3.0
+    assert(bits32_are(pow_f32(m2, e3), 0xC1000000))
+}
+
+// The functions M355 added, the fast versions among them, in digests as the others are.
+test fn digest3(f: fn(f64, f64, f64) -> f64, lo: f64, hi: f64) -> u64 {
+    var state: u64 = 6
+    var h: u64 = 0
+    loop i in 0..DIGEST_INPUTS {
+        let a = input(&state, lo, hi)
+        let b = input(&state, lo, hi)
+        h = fold(h, f64_to_bits(f(a, b, input(&state, lo, hi))))
+    }
+    return h
+}
+
+test fn digest32_3(f: fn(f32, f32, f32) -> f32, lo: f64, hi: f64) -> u64 {
+    var state: u64 = 7
+    var h: u64 = 0
+    loop i in 0..DIGEST_INPUTS {
+        let a = input(&state, lo, hi) as f32
+        let b = input(&state, lo, hi) as f32
+        h = fold(h, f32_to_bits(f(a, b, input(&state, lo, hi) as f32)) as u64)
+    }
+    return h
+}
+
+// The exact functions on a float's parts, together.
+test fn digest_parts() -> u64 {
+    var state: u64 = 8
+    var h: u64 = 0
+    loop i in 0..DIGEST_INPUTS {
+        let a = input(&state, -1.0e6, 1.0e6)
+        let b = input(&state, -10.0, 10.0)
+        let n = ((next_word(&state) % 2400) as i64) - 1200
+        h = fold(h, f64_to_bits(fmod(a, b)))
+        h = fold(h, f64_to_bits(copysign(a, b)))
+        let (m, e) = frexp(a)
+        h = fold(h, f64_to_bits(m))
+        h = fold(h, e as u64)
+        h = fold(h, f64_to_bits(ldexp(b, n)))
+        h = fold(h, f64_to_bits(trunc(a)))
+        h = fold(h, f64_to_bits(lerp(a, b, input(&state, -2.0, 2.0))))
+        h = fold(h, (if is_nan(a) { 1 } else { 0 }) | (if is_inf(a) { 2 } else { 0 }) | (if is_finite(a) { 4 } else { 0 }) | (if sign_bit(a) { 8 } else { 0 }))
+        let a32 = a as f32
+        let b32 = b as f32
+        h = fold(h, f32_to_bits(fmod_f32(a32, b32)) as u64)
+        h = fold(h, f32_to_bits(ldexp_f32(b32, n / 8)) as u64)
+        h = fold(h, f32_to_bits(lerp_f32(a32, b32, 0.25)) as u64)
+    }
+    return h
+}
+
+test let AT_COMPILE_M355: [53]u64 = [
+    digest(atan, -2.0, 2.0),
+    digest2(atan2, -10.0, 10.0, -10.0, 10.0),
+    digest(asin, -1.0, 1.0),
+    digest(acos, -1.0, 1.0),
+    digest(sinh, -20.0, 20.0),
+    digest(cosh, -20.0, 20.0),
+    digest(tanh, -3.0, 3.0),
+    digest(asinh, -10.0, 10.0),
+    digest(acosh, 1.0, 1.0e6),
+    digest(atanh, -1.0, 1.0),
+    digest(exp2, -1074.0, 1023.0),
+    digest(expm1, -2.0, 2.0),
+    digest(log2, 0.0, 1.0e6),
+    digest(log10, 0.0, 1.0e6),
+    digest(log1p, -1.0, 10.0),
+    digest(cbrt, -1.0e6, 1.0e6),
+    digest2(hypot, -1.0e6, 1.0e6, -1.0e6, 1.0e6),
+    digest3(fma, -1.0e6, 1.0e6),
+    digest32(atan_f32, -2.0, 2.0),
+    digest32_2(atan2_f32, -10.0, 10.0, -10.0, 10.0),
+    digest32(asin_f32, -1.0, 1.0),
+    digest32(acos_f32, -1.0, 1.0),
+    digest32(sinh_f32, -20.0, 20.0),
+    digest32(cosh_f32, -20.0, 20.0),
+    digest32(tanh_f32, -3.0, 3.0),
+    digest32(asinh_f32, -10.0, 10.0),
+    digest32(acosh_f32, 1.0, 1.0e6),
+    digest32(atanh_f32, -1.0, 1.0),
+    digest32(exp2_f32, -149.0, 127.0),
+    digest32(expm1_f32, -2.0, 2.0),
+    digest32(log2_f32, 0.0, 1.0e6),
+    digest32(log10_f32, 0.0, 1.0e6),
+    digest32(log1p_f32, -1.0, 10.0),
+    digest32(cbrt_f32, -1.0e6, 1.0e6),
+    digest32_2(hypot_f32, -1.0e6, 1.0e6, -1.0e6, 1.0e6),
+    digest32_3(fma_f32, -1.0e3, 1.0e3),
+    digest_parts(),
+    digest(fast_sin, -10.0, 10.0),
+    digest(fast_cos, -10.0, 10.0),
+    digest(fast_tan, -10.0, 10.0),
+    digest(fast_exp, -750.0, 750.0),
+    digest(fast_ln, 0.0, 1.0e6),
+    digest2(fast_pow, 0.0, 50.0, -80.0, 80.0),
+    digest(fast_atan, -2.0, 2.0),
+    digest2(fast_atan2, -10.0, 10.0, -10.0, 10.0),
+    digest32(fast_sin_f32, -10.0, 10.0),
+    digest32(fast_cos_f32, -10.0, 10.0),
+    digest32(fast_tan_f32, -10.0, 10.0),
+    digest32(fast_exp_f32, -110.0, 110.0),
+    digest32(fast_ln_f32, 0.0, 1.0e6),
+    digest32_2(fast_pow_f32, 0.0, 50.0, -20.0, 20.0),
+    digest32(fast_atan_f32, -2.0, 2.0),
+    digest32_2(fast_atan2_f32, -10.0, 10.0, -10.0, 10.0),
+]
+
+test fn at_run_m355() -> [53]u64 {
+    return [
+        digest(atan, -2.0, 2.0),
+        digest2(atan2, -10.0, 10.0, -10.0, 10.0),
+        digest(asin, -1.0, 1.0),
+        digest(acos, -1.0, 1.0),
+        digest(sinh, -20.0, 20.0),
+        digest(cosh, -20.0, 20.0),
+        digest(tanh, -3.0, 3.0),
+        digest(asinh, -10.0, 10.0),
+        digest(acosh, 1.0, 1.0e6),
+        digest(atanh, -1.0, 1.0),
+        digest(exp2, -1074.0, 1023.0),
+        digest(expm1, -2.0, 2.0),
+        digest(log2, 0.0, 1.0e6),
+        digest(log10, 0.0, 1.0e6),
+        digest(log1p, -1.0, 10.0),
+        digest(cbrt, -1.0e6, 1.0e6),
+        digest2(hypot, -1.0e6, 1.0e6, -1.0e6, 1.0e6),
+        digest3(fma, -1.0e6, 1.0e6),
+        digest32(atan_f32, -2.0, 2.0),
+        digest32_2(atan2_f32, -10.0, 10.0, -10.0, 10.0),
+        digest32(asin_f32, -1.0, 1.0),
+        digest32(acos_f32, -1.0, 1.0),
+        digest32(sinh_f32, -20.0, 20.0),
+        digest32(cosh_f32, -20.0, 20.0),
+        digest32(tanh_f32, -3.0, 3.0),
+        digest32(asinh_f32, -10.0, 10.0),
+        digest32(acosh_f32, 1.0, 1.0e6),
+        digest32(atanh_f32, -1.0, 1.0),
+        digest32(exp2_f32, -149.0, 127.0),
+        digest32(expm1_f32, -2.0, 2.0),
+        digest32(log2_f32, 0.0, 1.0e6),
+        digest32(log10_f32, 0.0, 1.0e6),
+        digest32(log1p_f32, -1.0, 10.0),
+        digest32(cbrt_f32, -1.0e6, 1.0e6),
+        digest32_2(hypot_f32, -1.0e6, 1.0e6, -1.0e6, 1.0e6),
+        digest32_3(fma_f32, -1.0e3, 1.0e3),
+        digest_parts(),
+        digest(fast_sin, -10.0, 10.0),
+        digest(fast_cos, -10.0, 10.0),
+        digest(fast_tan, -10.0, 10.0),
+        digest(fast_exp, -750.0, 750.0),
+        digest(fast_ln, 0.0, 1.0e6),
+        digest2(fast_pow, 0.0, 50.0, -80.0, 80.0),
+        digest(fast_atan, -2.0, 2.0),
+        digest2(fast_atan2, -10.0, 10.0, -10.0, 10.0),
+        digest32(fast_sin_f32, -10.0, 10.0),
+        digest32(fast_cos_f32, -10.0, 10.0),
+        digest32(fast_tan_f32, -10.0, 10.0),
+        digest32(fast_exp_f32, -110.0, 110.0),
+        digest32(fast_ln_f32, 0.0, 1.0e6),
+        digest32_2(fast_pow_f32, 0.0, 50.0, -20.0, 20.0),
+        digest32(fast_atan_f32, -2.0, 2.0),
+        digest32_2(fast_atan2_f32, -10.0, 10.0, -10.0, 10.0),
+    ]
+}
+
+test let DIGEST_NAMES_M355: str = "atan atan2 asin acos sinh cosh tanh asinh acosh atanh exp2 expm1 log2 log10 log1p cbrt hypot fma atan_f32 atan2_f32 asin_f32 acos_f32 sinh_f32 cosh_f32 tanh_f32 asinh_f32 acosh_f32 atanh_f32 exp2_f32 expm1_f32 log2_f32 log10_f32 log1p_f32 cbrt_f32 hypot_f32 fma_f32 parts fast_sin fast_cos fast_tan fast_exp fast_ln fast_pow fast_atan fast_atan2 fast_sin_f32 fast_cos_f32 fast_tan_f32 fast_exp_f32 fast_ln_f32 fast_pow_f32 fast_atan_f32 fast_atan2_f32"
+
+test let PINNED_M355: [53]u64 = [
+    0xFB1A5E2098245BC, 0x25E3319187D79BEA, 0x85F5E850366BF1E4,
+    0x9F2679A3E6893848, 0x54C46CABE6A0091D, 0x9FAA951F08737CDA,
+    0xAB7685B6B0D497D5, 0xCF845B4022D4D4F9, 0x4F9BBBDEF191FD3B,
+    0x47DD87D34E4552EB, 0x8414E6D2CA8A5D1B, 0xA4CDB6E57A0A884,
+    0xAC29536DAEC31759, 0xC051044F4A01FC81, 0xD4738EF7DC56E5CC,
+    0x544A98E24E30D445, 0x639A9AC880B1FD2E, 0x9281FB21E189348C,
+    0x614F38CAE85E4E4C, 0xA70B78FC481D2D8A, 0xF11636A4A95FF5CC,
+    0x288DA756C93547F9, 0x44981320CE3B115C, 0xBBACB33F64C5B05B,
+    0x5DFF3D67A0112DFB, 0x8D0A8A2A26104B58, 0x702F5030AE69ECA2,
+    0x234D42B01E77CC4C, 0x79222844099CA2A9, 0x4FCE31A1114DB694,
+    0xA6AED7543143E75C, 0x9B2DCBD2C9CD7BCC, 0x8E08AA07B45315D2,
+    0x74F2AA9D06A0E095, 0x566A079A4BD573DC, 0xF28AC5E21830CB48,
+    0x2580FFD4505ECB3E, 0xF1019981F12DB539, 0x14A7D0960F7DE88D,
+    0x6151B64E5D5C162E, 0x90FD5CF4BC5E763F, 0x8AA8163E5BC8FCA3,
+    0xEC18D4D322C67D87, 0x5D2C6EE98C4DB605, 0x8B190DE94A66D3B,
+    0xBEC0A9B7AD222450, 0xF1787F13081438E7, 0xAE2DCF8CAAF1252C,
+    0xE1EF7D542763C1C6, 0xAFE40CF6C751DFFA, 0xF573B00431E17FBD,
+    0x614F38CAE85E4E4C, 0xA70B78FC481D2D8A,
+]
+
+test fn name_in(names: str, i: i64) -> str {
+    var start: i64 = 0
+    var n: i64 = 0
+    loop k in 0..names.len {
+        if names[k] == ' ' as u8 {
+            if n == i { return names[start..k] }
+            n += 1
+            start = k + 1
+        }
+    }
+    return names[start..names.len]
+}
+
+test "the added math gives the same bits when compiling, when running and as pinned" {
+    let run = at_run_m355()
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    loop i in 0..53 {
+        if run[i] != AT_COMPILE_M355[i] || run[i] != PINNED_M355[i] {
+            sb.push_str(name_in(DIGEST_NAMES_M355, i))
+            sb.push_str(": when compiling ")
+            sb.push_hex(AT_COMPILE_M355[i])
+            sb.push_str(", running ")
+            sb.push_hex(run[i])
+            sb.push_str(", pinned ")
+            sb.push_hex(PINNED_M355[i])
+            sb.push_byte('\n' as u8)
+        }
+    }
+    assert(sb.len() == 0, "{}", sb.as_str())
+}
+
+// The nearest doubles to the exact values, from Python's `decimal` and `fractions`.
+test "the added math rounds hard cases to the nearest double" {
+    assert(bits_are(atan(1.0), 0x3FE921FB54442D18) && bits_are(atan(1.0e300), 0x3FF921FB54442D18))
+    assert(bits_are(atan2(1.0, -1.0), 0x4002D97C7F3321D2) && bits_are(atan2(-1.0e-300, -1.0), 0xC00921FB54442D18))
+    assert(bits_are(asin(0.5), 0x3FE0C152382D7366) && bits_are(acos(-0.5), 0x4000C152382D7366))
+    assert(bits_are(acos(0.9999999999999999), 0x3E50000000000000))
+    assert(bits_are(sinh(1.0), 0x3FF2CD9FC44EB982) && bits_are(cosh(1.0), 0x3FF8B07551D9F550))
+    assert(bits_are(tanh(0.5), 0x3FDD9353D7568AF3) && bits_are(sinh(710.0), 0x7FE3E21A464507F9))
+    assert(bits_are(asinh(1.0), 0x3FEC34366179D427) && bits_are(acosh(2.0), 0x3FF5124271980435))
+    assert(bits_are(atanh(0.5), 0x3FE193EA7AAD030B) && bits_are(exp2(0.5), 0x3FF6A09E667F3BCD))
+    assert(bits_are(expm1(1.0e-5), 0x3EE4F8BC681CDFB6) && bits_are(log1p(1.0e-5), 0x3EE4F8AEA9AE7317))
+    assert(bits_are(log2(10.0), 0x400A934F0979A371) && bits_are(log10(2.0), 0x3FD34413509F79FF))
+    assert(bits_are(cbrt(2.0), 0x3FF428A2F98D728B) && bits_are(hypot(1.0e300, 1.0e300), 0x7E40E4D50F99B211))
+    assert(bits_are(hypot(3.0e-320, 4.0e-320), 0x2788))
+    assert(bits_are(fma(0.1, 10.0, -1.0), 0x3C90000000000000))
+    assert(bits_are(fma(1.7976931348623157e308, 2.0, -1.7976931348623157e308), 0x7FEFFFFFFFFFFFFF))
+    assert(bits_are(fma(1.0000000000000002, 0.9999999999999999, -1.0), 0x3C9FFFFFFFFFFFFE))
+}
+
+test "the added math gives Annex F's special values and exact results" {
+    let inf = INF
+    let nz = f64_from_bits(0x8000000000000000)
+    let pi = f64_from_bits(0x400921FB54442D18)
+    let half_pi = f64_from_bits(0x3FF921FB54442D18)
+    // atan2 at zeros and infinities.
+    assert(bits_are(atan2(0.0, nz), f64_to_bits(pi)) && bits_are(atan2(nz, nz), f64_to_bits(-pi)))
+    assert(bits_are(atan2(0.0, 0.0), 0) && bits_are(atan2(nz, 0.0), 0x8000000000000000))
+    assert(bits_are(atan2(nz, -1.0), f64_to_bits(-pi)) && bits_are(atan2(1.0, 0.0), f64_to_bits(half_pi)))
+    assert(bits_are(atan2(-1.0, nz), f64_to_bits(-half_pi)) && bits_are(atan2(1.0, -inf), f64_to_bits(pi)))
+    assert(bits_are(atan2(-1.0, inf), 0x8000000000000000) && bits_are(atan2(inf, 5.0), f64_to_bits(half_pi)))
+    assert(bits_are(atan2(inf, inf), 0x3FE921FB54442D18) && bits_are(atan2(-inf, -inf), 0xC002D97C7F3321D2))
+    assert(bits_are(atan(-inf), f64_to_bits(-half_pi)) && bits_are(atan(nz), 0x8000000000000000))
+    assert(bits_are(asin(-1.0), f64_to_bits(-half_pi)) && is_nan(asin(1.5)) && bits_are(acos(1.0), 0) && bits_are(acos(-1.0), f64_to_bits(pi)))
+    assert(bits_are(sinh(-inf), f64_to_bits(-inf)) && bits_are(cosh(-inf), f64_to_bits(inf)) && bits_are(tanh(-inf), 0xBFF0000000000000))
+    assert(bits_are(asinh(-inf), f64_to_bits(-inf)) && bits_are(acosh(inf), f64_to_bits(inf)) && is_nan(acosh(0.5)))
+    assert(bits_are(atanh(-1.0), f64_to_bits(-inf)) && is_nan(atanh(1.5)) && bits_are(sinh(nz), 0x8000000000000000))
+    // Exact cases.
+    assert(exp2(10.0) == 1024.0 && bits_are(exp2(-1074.0), 1) && exp2(1024.0) == inf && exp2(-1076.0) == 0.0)
+    assert(log2(8.0) == 3.0 && log2(f64_from_bits(1)) == -1074.0 && log10(1000.0) == 3.0 && log10(1.0e-300) == -300.0)
+    assert(bits_are(log2(0.0), f64_to_bits(-inf)) && is_nan(log10(-1.0)) && bits_are(log1p(-1.0), f64_to_bits(-inf)))
+    assert(expm1(-inf) == -1.0 && expm1(inf) == inf && bits_are(expm1(nz), 0x8000000000000000))
+    assert(cbrt(-27.0) == -3.0 && cbrt(0.125) == 0.5 && bits_are(cbrt(nz), 0x8000000000000000) && cbrt(-inf) == -inf)
+    assert(hypot(3.0, 4.0) == 5.0 && hypot(inf, NAN) == inf && hypot(NAN, -inf) == inf && is_nan(hypot(NAN, 1.0)))
+    // fma's plain cases follow IEEE's rules for infinities and zeros.
+    assert(fma(2.0, 3.0, 4.0) == 10.0 && is_nan(fma(inf, 0.0, 1.0)) && fma(inf, 2.0, 1.0) == inf)
+    assert(bits_are(fma(-1.0, 0.0, 0.0), 0) && bits_are(fma(-1.0, 0.0, nz), 0x8000000000000000))
+    assert(bits_are(fma(1.0e-200, 1.0e-200, nz), 0))
+    let a32: f32 = 0.1
+    let b32: f32 = 10.0
+    let c32: f32 = -1.0
+    assert(bits32_are(fma_f32(a32, b32, c32), 0x32800000))
+    // fmod is exact, with x's sign.
+    assert(fmod(5.5, 2.0) == 1.5 && fmod(-5.5, 2.0) == -1.5 && fmod(5.5, -2.0) == 1.5 && fmod(1.0, inf) == 1.0)
+    assert(is_nan(fmod(1.0, 0.0)) && is_nan(fmod(inf, 1.0)) && bits_are(fmod(nz, 1.0), 0x8000000000000000))
+    assert(fmod(10.0, 3.0) == 1.0 && fmod(f64_from_bits(3), f64_from_bits(2)) == f64_from_bits(1))
+    // The parts of a float.
+    let (m, e) = frexp(8.0)
+    assert(m == 0.5 && e == 4)
+    let (sm, se) = frexp(f64_from_bits(1))
+    assert(sm == 0.5 && se == -1073)
+    assert(bits_are(ldexp(1.0, -1074), 1) && bits_are(ldexp(1.5, -1074), 2) && ldexp(1.0, 1024) == inf && ldexp(3.0, 2) == 12.0)
+    assert(bits_are(ldexp(1.0, -1075), 0) && ldexp(1.0, 5000) == inf && ldexp(1.0, -100000) == 0.0)
+    assert(copysign(3.0, nz) == -3.0 && copysign(-3.0, NAN) == 3.0 && bits_are(trunc(-0.5), 0x8000000000000000))
+    assert(lerp(2.0, 7.0, 0.0) == 2.0 && lerp(2.0, 7.0, 1.0) == 7.0 && lerp(-3.0, 5.0, 0.5) == 1.0 && lerp(1.0e308, 1.7e308, 1.0) == 1.7e308)
+    assert(is_inf(-inf) && !is_inf(NAN) && is_finite(MAX) && !is_finite(NAN) && sign_bit(nz) && !sign_bit(0.0))
+    assert(EPSILON == 2.220446049250313e-16 && MIN_POSITIVE == 2.2250738585072014e-308 && MAX == 1.7976931348623157e308)
+    assert(f32_to_bits(EPSILON_F32) == 0x34000000 && f32_to_bits(MAX_F32) == 0x7F7FFFFF && is_inf_f32(INF_F32) && is_nan_f32(NAN_F32))
+}
+
+test "saturating arithmetic, division rounding down and integer roots" {
+    let a: i8 = 100
+    assert(sat_add[i8](a, a) == 127 && sat_add[i8](-a, -a) == -128 && sat_sub[i8](-a, a) == -128 && sat_sub[i8](a, -a) == 127)
+    assert(sat_sub[u8](3 as u8, 5 as u8) == 0 && sat_add[u8](200 as u8, 100 as u8) == 255 && sat_mul[u8](16 as u8, 16 as u8) == 255)
+    assert(sat_mul[i32](-65536, 65536) == -2147483648 && sat_mul[i32](-65536, -65536) == 2147483647 && sat_add[i64](5, 6) == 11)
+    let big: u64 = 0xFFFFFFFFFFFFFFFF
+    assert(sat_add[u64](big, 1 as u64) == big && sat_mul[i64](9223372036854775807, 2) == 9223372036854775807)
+    assert(div_floor[i64](-7, 2) == -4 && div_floor[i64](7, 2) == 3 && div_floor[i64](-8, 2) == -4 && div_floor[i64](7, -2) == -4)
+    assert(mod_floor[i64](-7, 2) == 1 && mod_floor[i64](7, -2) == -1 && mod_floor[i64](-8, 2) == 0 && mod_floor[i32](-1, 16) == 15)
+    assert(div_floor[u32](7 as u32, 2 as u32) == 3 && mod_floor[u8](7 as u8, 3 as u8) == 1)
+    assert(isqrt[u64](big) == 4294967295 && isqrt[i64](15) == 3 && isqrt[i64](16) == 4 && isqrt[u8](0 as u8) == 0)
+    assert(isqrt[u64](0xFFFFFFFE00000001) == 4294967295 && isqrt[u64](0xFFFFFFFE00000000) == 4294967294)
+    assert(ilog2[i64](1) == 0 && ilog2[u64](1024 as u64) == 10 && ilog2[u64](big) == 63 && ilog2[i8](127) == 6)
+    assert(is[u8](next_pow2[u8](100 as u8), 128) && next_pow2[u8](129 as u8) == null && next_pow2[i8](65) == null)
+    assert(is[i64](next_pow2[i64](0), 1) && is[i64](next_pow2[i64](64), 64) && is[i64](next_pow2[i64](65), 128))
+    let (hi, lo) = mul_wide(big, big)
+    assert(hi == 0xFFFFFFFFFFFFFFFE && lo == 1)
+    let (h2, l2) = mul_wide(0x100000000, 0x100000000)
+    assert(h2 == 1 && l2 == 0)
+}
+
+test fn close_to(a: f64, b: f64, tol: f64) -> bool {
+    if a == b { return true }
+    let diff = abs_f64(a - b)
+    return diff <= tol * abs_f64(b) || diff <= tol
+}
+
+// The fast versions stay near the accurate ones, as their documentation says.
+test "the fast versions stay close to the accurate ones" {
+    var state: u64 = 9
+    loop i in 0..2000 {
+        let x = input(&state, -50.0, 50.0)
+        if is_finite(x) && abs_f64(x) < 1.0e5 {
+            assert(close_to(fast_sin(x), sin(x), 1.0e-15) && close_to(fast_cos(x), cos(x), 1.0e-15))
+            assert(close_to(fast_atan(x), atan(x), 5.0e-16) && close_to(fast_atan2(x, 0.75), atan2(x, 0.75), 5.0e-16))
+        }
+        if is_finite(x) && abs_f64(x) < 700.0 {
+            assert(close_to(fast_exp(x), exp(x), 5.0e-16))
+        }
+        let p = abs_f64(x)
+        if is_finite(p) && p > 0.0 {
+            assert(close_to(fast_ln(p), ln(p), 5.0e-16))
+        }
+        if p > 1.0e-200 && p < 1.0e200 {
+            // The error grows with |y ln x|, as the documentation says.
+            assert(close_to(fast_pow(p, 1.5), pow_f64(p, 1.5), 4.0e-16 * (1.0 + abs_f64(1.5 * ln(p)))))
+        }
+        let f = x as f32
+        if is_finite(x) && abs_f64(x) < 8000.0 {
+            assert(close_to(fast_sin_f32(f) as f64, sin_f32(f) as f64, 3.0e-7))
+        }
+        if is_finite(x) && abs_f64(x) < 80.0 {
+            assert(close_to(fast_exp_f32(f) as f64, exp_f32(f) as f64, 2.0e-7) && close_to(fast_ln_f32(abs_f32(f)) as f64, ln_f32(abs_f32(f)) as f64, 2.0e-7))
+        }
+    }
+    let nz = f64_from_bits(0x8000000000000000)
+    assert(bits_are(fast_sin(nz), 0x8000000000000000) && fast_cos(0.0) == 1.0 && fast_exp(0.0) == 1.0 && fast_ln(1.0) == 0.0)
+    assert(is_nan(fast_sin(INF)) && fast_exp(-INF) == 0.0 && fast_exp(INF) == INF && bits_are(fast_ln(0.0), 0xFFF0000000000000))
+    assert(bits_are(fast_pow(-2.0, 3.0), 0xC020000000000000) && fast_pow(2.0, 0.0) == 1.0 && is_nan(fast_pow(-2.0, 0.5)))
 }

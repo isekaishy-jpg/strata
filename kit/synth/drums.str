@@ -1,0 +1,76 @@
+//! Synthesized transients and percussion. No allocation or voice ownership.
+use std.math as m
+use core
+
+up fn render[T](self:*T,hz:f64,sr:f64,dt:f64)->f64 {
+    // Drum synthesis
+    let t = self.time_s
+    let dk = self.patch.drum_kind
+    let dec = core.clamp(self.patch.drum_decay, 0.03, 2.5)
+    let nz = self.rng.white()
+    self.drum_lp += (nz - self.drum_lp) * (0.15 + 0.6 * self.patch.drum_tone)
+    var d = 0.0
+    if dk == 0 {
+        // Kick: tuned sub body + tight 28ms pitch drop + crisp 2.5ms transient click + soft-clip punch
+        let f_base = 44.0 + self.patch.drum_tone * 22.0
+        let sweep = 1.0 + 3.6 * m.exp(-52.0 * t) + 1.2 * m.exp(-160.0 * t)
+        self.op_phase[0] += f_base * sweep * dt
+        let body = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t / dec) * 1.25
+        let click_nz = self.svf.process(nz, 3400.0 + self.patch.drum_tone * 1800.0, 1.1, sr, core.FilterMode.Bandpass)
+        let click = (click_nz * 0.55 + m.sin(core.TAU * 1850.0 * t) * 0.25) * m.exp(-t * 420.0)
+        d = core.soft_clip((body + click) * 1.12)
+    } else if dk == 1 {
+        // Snare: tuned 190 Hz body + 2.2 kHz band-passed crack + tight gated snap
+        self.op_phase[0] += (185.0 + 75.0 * m.exp(-55.0 * t)) * dt
+        let body = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t * 24.0) * 0.62
+        let crack = self.svf.process(nz, 2200.0 + self.patch.drum_tone * 1200.0, 1.35, sr, core.FilterMode.Bandpass) * m.exp(-t / (dec * 0.85)) * 0.95
+        let air = (nz - self.drum_lp * 0.65) * m.exp(-t / dec) * 0.42
+        d = core.soft_clip((body + crack + air) * 1.08)
+    } else if dk == 2 {
+        // Brush snare
+        self.op_phase[0] += 190.0 * dt
+        d = (self.drum_lp * 1.1 + 0.3 * nz) * m.exp(-t / dec) + 0.32 * m.sin(core.TAU * self.op_phase[0]) * m.exp(-24.0 * t)
+    } else if dk == 3 || dk == 4 {
+        // Closed (3) / Open (4) Hi-Hat: 6-ratio metallic cymbal shimmer + 7 kHz HPF crisp noise
+        let hp = self.svf.process(nz, 6800.0 + self.patch.drum_tone * 1800.0, 0.85, sr, core.FilterMode.Highpass)
+        let metal = (m.sin(core.TAU * 800.0 * t) + m.sin(core.TAU * 1180.0 * t) + m.sin(core.TAU * 1690.0 * t) + m.sin(core.TAU * 2340.0 * t) + m.sin(core.TAU * 3190.0 * t) + m.sin(core.TAU * 4410.0 * t)) * 0.085
+        d = (hp * 0.78 + metal * 0.72) * m.exp(-t / dec)
+    } else if dk == 5 {
+        // Rimshot / Woodblock
+        d = (m.sin(core.TAU * 780.0 * t) * 0.6 + m.sin(core.TAU * 1580.0 * t) * 0.4 + nz * 0.25) * m.exp(-t / (dec * 0.4))
+    } else if dk == 6 {
+        // Tom
+        let f_tom = hz * (1.0 + 0.85 * m.exp(-26.0 * t))
+        self.op_phase[0] += f_tom * dt
+        d = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t / dec)
+    } else if dk == 8 {
+        // Transition FX: drum_tone >= 0.5 => Riser sweep; drum_tone < 0.5 => Cinematic SubDrop
+        if self.patch.drum_tone >= 0.5 {
+            let p = core.clamp(t / dec, 0.0, 1.0)
+            let sweep_hz = 260.0 + p * p * 5400.0
+            let env_r = (0.12 + 0.88 * p * p) * core.clamp(t / 0.015, 0.0, 1.0) * (1.0 - core.clamp((t - dec) / 0.03, 0.0, 1.0))
+            let bp = self.svf.process(nz, sweep_hz, 2.6, sr, core.FilterMode.Bandpass)
+            self.op_phase[0] += (180.0 + p * p * 920.0) * dt
+            let shimmer = m.sin(core.TAU * self.op_phase[0]) * 0.18
+            d = core.soft_clip((bp * 0.92 + shimmer) * env_r)
+            if t > dec + 0.035 {
+                self.active = false
+            }
+        } else {
+            let p = core.clamp(t / dec, 0.0, 1.0)
+            let f_drop = 26.0 + 52.0 * m.exp(-t * 3.8)
+            self.op_phase[0] += f_drop * dt
+            let sub = m.sin(core.TAU * self.op_phase[0]) * m.exp(-t / (dec * 0.72)) * 1.15
+            let impact = self.svf.process(nz, 1200.0, 0.9, sr, core.FilterMode.Lowpass) * m.exp(-t * 28.0) * 0.45
+            d = core.soft_clip(sub + impact) * (1.0 - 0.1 * p)
+        }
+    } else {
+        // Clap: multi-tap burst noise
+        let burst = if t < 0.012 { 1.0 } else if t < 0.024 { 0.85 } else if t < 0.036 { 0.95 } else { m.exp(-(t - 0.036) / dec) }
+        d = (nz - self.drum_lp * 0.4) * burst * 0.85
+    }
+    if t > dec * 6.5 {
+        self.active = false
+    }
+    return d * core.clamp(t / 0.0008, 0.0, 1.0)
+}

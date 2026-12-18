@@ -1,0 +1,114 @@
+//! Ordered forest with borrowed labels. Rebuild after appending or reparenting.
+use std.mem
+use std.vec
+
+up type TreeEntry = {
+    key: u64 = 0,
+    parent_idx: i32 = -1, // -1 for root items
+    label: str = "",
+    first_child: i32 = -1,
+    next_sibling: i32 = -1,
+    visible_row: i32 = -1,
+    has_children: bool = false,
+    expanded: bool = false,
+}
+
+up type FlatRow = {
+    entry_idx: i32 = 0,
+    depth: i32 = 0,
+}
+
+/// Flattened visible-row index over a hierarchical catalog (20,000+ nodes) with cycle protection.
+up type VirtualTree = {
+    entries: vec.Vec[TreeEntry],
+    flat: vec.Vec[FlatRow],
+    cycles_rejected: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn VirtualTree.new(alloc: mem.Allocator) -> VirtualTree {
+    return VirtualTree {
+        entries: vec.Vec.new[TreeEntry](alloc),
+        flat: vec.Vec.new[FlatRow](alloc),
+        alloc: alloc,
+    }
+}
+
+up fn VirtualTree.free(vt: *VirtualTree) {
+    vt.flat.free()
+    vt.entries.free()
+}
+
+up fn VirtualTree.add(vt: *VirtualTree, key: u64, parent_idx: i32, text: str, expanded: bool) -> i32 {
+    if vt.entries.len >= 2147483647 { return -1 }
+    vt.entries.try_reserve(1) catch { return -1 }
+    vt.flat.try_reserve(vt.entries.len + 1 - vt.flat.len) catch { return -1 }
+    let idx = vt.entries.len as i32
+    if parent_idx >= 0 && (parent_idx as i64) < vt.entries.len {
+        vt.entries.ptr[parent_idx as i64].has_children = true
+    }
+    vt.entries.push(TreeEntry { key: key, parent_idx: parent_idx, label: text, expanded: expanded })
+    return idx
+}
+
+/// Reverse insertion preserves sibling order. Each node has one parent, so
+/// cycles and dangling branches are exactly the nodes unreachable from roots.
+up fn VirtualTree.rebuild_flat(vt: *VirtualTree) {
+    vt.flat.len = 0
+    vt.cycles_rejected = vt.entries.len
+    var root: i32 = -1
+    loop i in 0..vt.entries.len {
+        let e = &vt.entries.ptr[i]
+        e.first_child = -1
+        e.visible_row = -1
+        e.has_children = false
+    }
+    var i = vt.entries.len
+    loop i > 0 {
+        i -= 1
+        let e = &vt.entries.ptr[i]
+        let p = e.parent_idx
+        if p == -1 {
+            e.next_sibling = root
+            root = i as i32
+        } else if p >= 0 && p as i64 < vt.entries.len {
+            let parent = &vt.entries.ptr[p as i64]
+            e.next_sibling = parent.first_child
+            parent.first_child = i as i32
+            parent.has_children = true
+        }
+    }
+    var cur = root
+    loop cur >= 0 {
+        vt.cycles_rejected -= 1
+        let e = &vt.entries.ptr[cur as i64]
+        var depth: i32 = 0
+        if e.parent_idx >= 0 {
+            let p = &vt.entries.ptr[e.parent_idx as i64]
+            depth = if p.visible_row >= 0 && p.expanded { vt.flat.ptr[p.visible_row as i64].depth + 1 } else { -1 as i32 }
+        }
+        if depth >= 0 {
+            e.visible_row = vt.flat.len as i32
+            vt.flat.push(FlatRow { entry_idx: cur, depth: depth })
+        }
+        if e.first_child >= 0 {
+            cur = e.first_child
+        } else {
+            loop cur >= 0 {
+                let n = &vt.entries.ptr[cur as i64]
+                if n.next_sibling >= 0 {
+                    cur = n.next_sibling
+                    break
+                }
+                cur = n.parent_idx
+            }
+        }
+    }
+}
+
+up fn VirtualTree.toggle_expand(vt: *VirtualTree, entry_idx: i32) {
+    if entry_idx < 0 || (entry_idx as i64) >= vt.entries.len { return }
+    if !vt.entries.ptr[entry_idx as i64].has_children { return }
+    vt.entries.ptr[entry_idx as i64].expanded = !vt.entries.ptr[entry_idx as i64].expanded
+    vt.rebuild_flat()
+}

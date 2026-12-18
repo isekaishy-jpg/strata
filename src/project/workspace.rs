@@ -23,8 +23,13 @@ pub struct Workspace {
     /// The folder holding the workspace's manifest.
     pub root: PathBuf,
     /// Every member, in the order listed. If the root manifest also has a `[package]`, that
-    /// package is the first member.
+    /// package is the first member, unless it is a megakit's, which has no modules of its own.
     pub members: Vec<Member>,
+    /// The megakit's name, when the root manifest is one (MEGAKITS.md): its kit members are
+    /// `<megakit>.<member>`.
+    pub megakit: Option<String>,
+    /// A megakit's `[dependencies]`: the outside kits of every member.
+    pub dependencies: Vec<(String, String)>,
 }
 
 /// A folder as the one full path it is known by, however it was written (`Kits/Shapes` for
@@ -38,7 +43,8 @@ impl Workspace {
     pub fn load(root: &Path, manifest: &Manifest) -> Result<Self, String> {
         let listed = manifest.members.as_ref().expect("a workspace manifest");
         let mut members: Vec<Member> = Vec::new();
-        if let Some(package) = &manifest.package {
+        let megakit = manifest.package.as_ref().filter(|p| p.kind == TargetKind::Megakit).map(|p| p.name.clone());
+        if let Some(package) = manifest.package.as_ref().filter(|p| p.kind != TargetKind::Megakit) {
             members.push(Member {
                 root: root.to_path_buf(),
                 package: package.clone(),
@@ -54,9 +60,32 @@ impl Workspace {
                     folder.display()
                 ));
             }
-            let Some(package) = Manifest::load(&manifest_path)?.package else {
+            let member_manifest = Manifest::load(&manifest_path)?;
+            let Some(package) = member_manifest.package else {
                 return Err(format!("{}: a workspace member needs a [package]", locate::display(&manifest_path)));
             };
+            // A megakit's kit is released only as part of it: the megakit's version is its, and
+            // its outside kits are the megakit's (MEGAKITS.md).
+            if let Some(mega) = &megakit {
+                if package.kind == TargetKind::Megakit {
+                    return Err(format!("{}: a megakit's member is a kit or a program, not another megakit", locate::display(&manifest_path)));
+                }
+                if package.kind == TargetKind::Kit && package.version_given {
+                    return Err(format!(
+                        "{}: kit {} is a member of megakit {mega} and has no version of its own: it is released as {mega}.{} at the megakit's version",
+                        locate::display(&manifest_path),
+                        package.name,
+                        package.name
+                    ));
+                }
+                if package.kind == TargetKind::Kit && (!member_manifest.dependencies.is_empty() || !member_manifest.dev_dependencies.is_empty()) {
+                    return Err(format!(
+                        "{}: kit {} is a member of megakit {mega}: the kits its members use are named once, in the megakit's own [dependencies]",
+                        locate::display(&manifest_path),
+                        package.name
+                    ));
+                }
+            }
             // A member's name is also the name of its folder under `build`, and Windows takes
             // `Tool` and `tool` for one folder: names that differ only in case are the same name.
             if let Some(other) = members.iter().find(|m| m.package.name.eq_ignore_ascii_case(&package.name)) {
@@ -80,6 +109,8 @@ impl Workspace {
         Ok(Self {
             root: root.to_path_buf(),
             members,
+            dependencies: if megakit.is_some() { manifest.dependencies.clone() } else { Vec::new() },
+            megakit,
         })
     }
 
@@ -107,12 +138,21 @@ impl Workspace {
         Ok(None)
     }
 
-    /// The member kits: each one's name and the folder its modules are in.
+    /// The member kits: each one's name and the folder its modules are in. A megakit's member
+    /// is named `<megakit>.<member>`, its modules `kit.<megakit>.<member>.<module>`.
     pub fn kits(&self) -> Vec<(String, PathBuf)> {
         self.members
             .iter()
             .filter(|m| m.package.kind == TargetKind::Kit)
-            .map(|m| (m.package.name.clone(), m.root.join("src")))
+            .map(|m| (self.kit_name(&m.package.name), m.root.join("src")))
             .collect()
+    }
+
+    /// A member kit's name as imports write it.
+    pub fn kit_name(&self, member: &str) -> String {
+        match &self.megakit {
+            Some(mega) => format!("{mega}.{member}"),
+            None => member.to_string(),
+        }
     }
 }

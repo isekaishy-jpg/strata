@@ -543,6 +543,16 @@ impl<'a> IrLowerer<'a> {
         (global, index * header)
     }
 
+    /// The descriptions' global, once a description has been asked for.
+    pub(crate) fn type_info_global(&self) -> Option<GlobalId> {
+        self.type_info_global
+    }
+
+    /// How many types are described so far, those reached included once finished.
+    pub(crate) fn type_info_count(&self) -> usize {
+        self.type_infos.len()
+    }
+
     fn type_info_index(&mut self, ty: &Ty) -> usize {
         if let Some(&i) = self.type_info_ids.get(ty) {
             return i;
@@ -557,7 +567,7 @@ impl<'a> IrLowerer<'a> {
     /// descriptions' global: the `TypeInfo` headers first, in the order they were asked for,
     /// then the fields, variants and names they point at. Each record is written where
     /// `std.reflect`'s own declaration of it puts each field, found by name.
-    fn finish_type_infos(&mut self) {
+    pub(crate) fn finish_type_infos(&mut self) {
         let (Some(global), Some(r)) = (self.type_info_global, self.prog.reflect) else {
             return;
         };
@@ -573,6 +583,11 @@ impl<'a> IrLowerer<'a> {
         let info = &types.structs[r.type_info];
         let field = &types.structs[r.field];
         let variant = &types.structs[r.variant];
+        let step = &types.structs[r.step];
+        let op_tag_bytes = types.tag_size(&Ty::Union(r.op));
+        let op_tag = |name: &str| -> i64 {
+            types.unions[r.op].variants.iter().find(|v| v.name == name).unwrap_or_else(|| panic!("std.reflect's Op has no `{name}`")).tag
+        };
         let at = |s: &crate::types::StructDef, name: &str| -> usize {
             s.fields.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("std.reflect's {} has no `{name}`", s.name)).offset
         };
@@ -592,10 +607,13 @@ impl<'a> IrLowerer<'a> {
             blob.int(base + at(info, "align"), types.align_of(ty) as i64, 8);
             blob.int(base + at(info, "len"), d.len, 8);
             blob.int(base + at(info, "tag_size"), d.tag_size, 8);
-            blob.int(base + at(info, "tag_signed"), i64::from(types.tag_signed(ty)), 1);
+            blob.int(base + at(info, "tag_signed"), i64::from(types.tag_signed(ty.base())), 1);
             blob.int(base + at(info, "flag_at"), d.flag_at, 8);
             if let Some(e) = &d.elem {
                 blob.ptr(base + at(info, "elem"), header_of(&self.type_info_ids, e));
+            }
+            if let Some(b) = &d.base {
+                blob.ptr(base + at(info, "base"), header_of(&self.type_info_ids, b));
             }
             let write_fields = |blob: &mut Blob, list: &[FieldDesc]| -> usize {
                 let start = blob.reserve(list.len() * field.size);
@@ -609,6 +627,22 @@ impl<'a> IrLowerer<'a> {
                 }
                 start
             };
+            let write_plan = |blob: &mut Blob, list: &[StepDesc]| -> usize {
+                let start = blob.reserve(list.len() * step.size);
+                for (k, s) in list.iter().enumerate() {
+                    let rec = start + k * step.size;
+                    blob.int(rec + at(step, "op"), op_tag(s.op), op_tag_bytes);
+                    blob.int(rec + at(step, "offset"), s.offset as i64, 8);
+                    blob.int(rec + at(step, "len"), s.len as i64, 8);
+                    if let Some(t) = &s.info {
+                        blob.ptr(rec + at(step, "info"), header_of(&self.type_info_ids, t));
+                    }
+                }
+                start
+            };
+            let plan_at = write_plan(&mut blob, &d.plan);
+            blob.slice(base + at(info, "plan"), plan_at, d.plan.len());
+            blob.int(base + at(info, "plain"), i64::from(d.plain), 1);
             let fields_at = write_fields(&mut blob, &d.fields);
             blob.slice(base + at(info, "fields"), fields_at, d.fields.len());
             let variants_at = blob.reserve(d.variants.len() * variant.size);
@@ -618,6 +652,8 @@ impl<'a> IrLowerer<'a> {
                 blob.int(rec + at(variant, "tag"), v.tag, 8);
                 let payload_at = write_fields(&mut blob, &v.fields);
                 blob.slice(rec + at(variant, "fields"), payload_at, v.fields.len());
+                let vplan_at = write_plan(&mut blob, &v.plan);
+                blob.slice(rec + at(variant, "plan"), vplan_at, v.plan.len());
             }
             blob.slice(base + at(info, "variants"), variants_at, d.variants.len());
         }
@@ -3971,15 +4007,8 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         let ir_ty = IrLowerer::ir_ty_of(&expr.ty);
         match &expr.kind {
             TypedExprKind::TypeInfo(ty) => {
-                if self.lowerer.comptime {
-                    // A description is the built program's data: there is none when compiling.
-                    let after = self.new_block();
-                    self.emit_comptime_fault("a type's description (`type_info`) exists only in the built program");
-                    self.cur_bb = after;
-                    let d = self.new_vreg(IrTy::I64);
-                    self.emit(Instr::ConstInt { dst: d, val: 0 });
-                    return d;
-                }
+                // When compiling, the interpreter gives the descriptions' global its contents as
+                // they are when it is read (`Machine::global_addr`).
                 let (global, offset) = self.lowerer.type_info_at(ty);
                 let base = self.new_vreg(IrTy::I64);
                 self.emit(Instr::GlobalAddr { dst: base, global_id: global });
@@ -4760,6 +4789,11 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
 /// A type as `std.reflect` describes it: which `Kind`, and what the description lists.
 struct TypeDesc {
     kind: &'static str,
+    /// How a value is compared and hashed, and whether that is one run over all its bytes.
+    plan: Vec<StepDesc>,
+    plain: bool,
+    /// A distinct type's base, described too.
+    base: Option<Ty>,
     fields: Vec<FieldDesc>,
     variants: Vec<VariantDesc>,
     elem: Option<Ty>,
@@ -4779,18 +4813,137 @@ struct VariantDesc {
     name: String,
     tag: i64,
     fields: Vec<FieldDesc>,
+    plan: Vec<StepDesc>,
+}
+
+/// One step of a comparison plan (`std.reflect.Step`): `op` names the `Op` variant, and `info` is
+/// the type whose description the step points at.
+#[derive(Clone)]
+struct StepDesc {
+    op: &'static str,
+    offset: usize,
+    len: usize,
+    info: Option<Ty>,
+}
+
+// The most bytes a run of a plan is split into steps of 8, 4, 2 and 1 for; a longer one is one
+// step. And the most steps an array's elements are written out into before it is one step.
+const PLAN_SPLIT: usize = 64;
+const PLAN_INLINE: usize = 16;
+
+/// How a value of `ty` is compared and hashed (BOOTSTRAP_STD.md, "A comparison plan in each
+/// description"), and whether that is one run over all its bytes.
+fn plan_of(types: &TypeTable, ty: &Ty) -> (Vec<StepDesc>, bool) {
+    let mut raw = Vec::new();
+    collect_steps(types, ty, 0, &mut raw);
+    plan_from(raw, types.size_of(ty))
+}
+
+/// The plan for steps collected at their offsets: the bytes merged into runs, each split into
+/// steps of 8, 4, 2 and 1 bytes unless longer than `PLAN_SPLIT`.
+fn plan_from(mut raw: Vec<StepDesc>, size: usize) -> (Vec<StepDesc>, bool) {
+    raw.sort_by_key(|s| s.offset);
+    let mut out: Vec<StepDesc> = Vec::new();
+    let mut run: Option<(usize, usize)> = None;
+    let flush = |run: &mut Option<(usize, usize)>, out: &mut Vec<StepDesc>| {
+        let Some((start, end)) = run.take() else { return };
+        let len = end - start;
+        if len > PLAN_SPLIT {
+            out.push(StepDesc { op: "Bytes", offset: start, len, info: None });
+            return;
+        }
+        let mut at = start;
+        while at < end {
+            let width = [8, 4, 2, 1].into_iter().find(|w| *w <= end - at).unwrap_or(1);
+            out.push(StepDesc { op: "Bytes", offset: at, len: width, info: None });
+            at += width;
+        }
+    };
+    for step in raw {
+        if step.op == "Bytes" {
+            match &mut run {
+                Some((_, end)) if step.offset <= *end => *end = (*end).max(step.offset + step.len),
+                _ => {
+                    flush(&mut run, &mut out);
+                    run = Some((step.offset, step.offset + step.len));
+                }
+            }
+        } else {
+            flush(&mut run, &mut out);
+            out.push(step);
+        }
+    }
+    flush(&mut run, &mut out);
+    let mut covered = 0;
+    let plain = out.iter().all(|s| {
+        let next = s.op == "Bytes" && s.offset == covered;
+        covered += s.len;
+        next
+    }) && covered == size;
+    (out, plain)
+}
+
+/// The steps for a value of `ty` at `offset`, before runs are merged.
+fn collect_steps(types: &TypeTable, ty: &Ty, offset: usize, out: &mut Vec<StepDesc>) {
+    let size = types.size_of(ty);
+    let step = |op: &'static str, info: Option<Ty>| StepDesc { op, offset, len: size, info };
+    match ty {
+        Ty::Distinct(_, base) => collect_steps(types, base, offset, out),
+        Ty::Void | Ty::Value(..) => {}
+        Ty::F32 | Ty::F64 => out.push(step("Float", None)),
+        Ty::Slice(_) => out.push(step("Slice", Some(ty.clone()))),
+        // `?*T` and `?fn` are the address, null for nothing.
+        Ty::Optional(_) if ty.is_optional_pointer() => out.push(step("Bytes", None)),
+        Ty::Optional(_) => out.push(step("Optional", Some(ty.clone()))),
+        Ty::Array { elem, len } => {
+            let (inner, plain) = plan_of(types, elem);
+            let stride = types.size_of(elem);
+            if plain {
+                out.push(step("Bytes", None));
+            } else if inner.len() * *len <= PLAN_INLINE {
+                for i in 0..*len {
+                    out.extend(inner.iter().map(|s| StepDesc { offset: offset + i * stride + s.offset, ..s.clone() }));
+                }
+            } else {
+                out.push(step("Array", Some(ty.clone())));
+            }
+        }
+        Ty::Struct(id) => {
+            let s = &types.structs[*id];
+            if s.overlay {
+                out.push(step("Refused", None));
+                return;
+            }
+            for f in &s.fields {
+                // A bit field is its unit's bytes, which its neighbours share.
+                if f.bits.is_some() {
+                    out.push(StepDesc { op: "Bytes", offset: offset + f.offset, len: types.size_of(&f.ty), info: None });
+                } else {
+                    collect_steps(types, &f.ty, offset + f.offset, out);
+                }
+            }
+        }
+        Ty::Union(_) | Ty::ErrorUnion { .. } => out.push(step("Choice", Some(ty.clone()))),
+        Ty::Interface(_) => out.push(step("Refused", None)),
+        Ty::Bool | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Ptr(_) | Ty::Fn { .. } => {
+            out.push(step("Bytes", None))
+        }
+    }
 }
 
 impl TypeDesc {
     fn new(kind: &'static str) -> Self {
-        TypeDesc { kind, fields: Vec::new(), variants: Vec::new(), elem: None, len: 0, tag_size: 0, flag_at: -1 }
+        TypeDesc { kind, plan: Vec::new(), plain: false, base: None, fields: Vec::new(), variants: Vec::new(), elem: None, len: 0, tag_size: 0, flag_at: -1 }
     }
 
     /// The types this description points at, each of which gets a description too.
     fn reaches(&self) -> Vec<Ty> {
         let mut out: Vec<Ty> = self.fields.iter().map(|f| f.ty.clone()).collect();
+        out.extend(self.base.clone());
         out.extend(self.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty.clone())));
         out.extend(self.elem.clone());
+        let plans = self.plan.iter().chain(self.variants.iter().flat_map(|v| v.plan.iter()));
+        out.extend(plans.filter_map(|s| s.info.clone()));
         out
     }
 }
@@ -4799,15 +4952,34 @@ fn unnamed(offset: usize, ty: &Ty) -> FieldDesc {
     FieldDesc { name: String::new(), offset, ty: ty.clone(), bits: None }
 }
 
-/// How `std.reflect` describes `ty`.
+/// How `std.reflect` describes `ty`, with its comparison plans.
 fn describe_type(types: &TypeTable, ty: &Ty) -> TypeDesc {
+    let mut d = describe_shape(types, ty);
+    (d.plan, d.plain) = plan_of(types, ty);
+    let size = types.size_of(ty);
+    for v in &mut d.variants {
+        let mut raw = Vec::new();
+        for f in &v.fields {
+            collect_steps(types, &f.ty, f.offset, &mut raw);
+        }
+        v.plan = plan_from(raw, size).0;
+    }
+    d
+}
+
+fn describe_shape(types: &TypeTable, ty: &Ty) -> TypeDesc {
     match ty {
         Ty::Void | Ty::Value(..) => TypeDesc::new("Void"),
         Ty::Bool => TypeDesc::new("Bool"),
         Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 => TypeDesc::new("Int"),
         Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => TypeDesc::new("Uint"),
         Ty::F32 | Ty::F64 => TypeDesc::new("Float"),
-        Ty::Distinct(_, base) => describe_type(types, base),
+        // As its base is, under its own name, with its base described too.
+        Ty::Distinct(_, base) => {
+            let mut d = describe_shape(types, base);
+            d.base = Some((**base).clone());
+            d
+        }
         Ty::Ptr(e) | Ty::Slice(e) => {
             let mut d = TypeDesc::new(if matches!(ty, Ty::Ptr(_)) { "Pointer" } else { "Slice" });
             d.elem = Some((**e).clone());
@@ -4831,20 +5003,38 @@ fn describe_type(types: &TypeTable, ty: &Ty) -> TypeDesc {
             // A tuple is a record named after its types, with fields named `0`, `1`, ...
             let kind = if s.overlay { "Overlay" } else if s.name.starts_with('(') { "Tuple" } else { "Record" };
             let mut d = TypeDesc::new(kind);
-            d.fields = s.fields.iter().map(|f| FieldDesc { name: f.name.clone(), offset: f.offset, ty: f.ty.clone(), bits: f.bits }).collect();
+            // Each field's type as declared: a distinct one kept.
+            let declared = types.declared_fields.get(*id);
+            d.fields = s
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(k, f)| FieldDesc {
+                    name: f.name.clone(),
+                    offset: f.offset,
+                    ty: declared.and_then(|tys| tys.get(k)).unwrap_or(&f.ty).clone(),
+                    bits: f.bits,
+                })
+                .collect();
             d
         }
         Ty::Union(id) => {
             let u = &types.unions[*id];
             let mut d = TypeDesc::new("Choice");
             d.tag_size = types.tag_size(ty) as i64;
+            let declared = types.declared_payloads.get(*id);
             d.variants = u
                 .variants
                 .iter()
-                .map(|v| VariantDesc {
-                    name: v.name.clone(),
-                    tag: v.tag,
-                    fields: v.payload_tys.iter().zip(&v.payload_offsets).map(|(t, &o)| unnamed(o, t)).collect(),
+                .enumerate()
+                .map(|(k, v)| {
+                    let tys = declared.and_then(|vs| vs.get(k)).unwrap_or(&v.payload_tys);
+                    VariantDesc {
+                        name: v.name.clone(),
+                        tag: v.tag,
+                        fields: tys.iter().zip(&v.payload_offsets).map(|(t, &o)| unnamed(o, t)).collect(),
+                        plan: Vec::new(),
+                    }
                 })
                 .collect();
             d
@@ -4855,8 +5045,8 @@ fn describe_type(types: &TypeTable, ty: &Ty) -> TypeDesc {
             let at = types.error_payload_offset(ty);
             let payload = |t: &Ty| if *t == Ty::Void { Vec::new() } else { vec![unnamed(at, t)] };
             d.variants = vec![
-                VariantDesc { name: "ok".to_string(), tag: 0, fields: payload(ok) },
-                VariantDesc { name: "err".to_string(), tag: 1, fields: payload(err) },
+                VariantDesc { name: "ok".to_string(), tag: 0, fields: payload(ok), plan: Vec::new() },
+                VariantDesc { name: "err".to_string(), tag: 1, fields: payload(err), plan: Vec::new() },
             ];
             d
         }

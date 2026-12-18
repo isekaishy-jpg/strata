@@ -42,7 +42,8 @@ struct Region {
 
 /// One call in progress, for the chain an error names.
 struct Frame {
-    name: String,
+    /// The function, whose name is made readable only if an error names it.
+    func: Rc<IrFn>,
     line: u32,
 }
 
@@ -60,8 +61,12 @@ pub struct Machine<'a> {
     used: usize,
     strings: HashMap<usize, u64>,
     globals: HashMap<GlobalId, u64>,
+    /// How many types the descriptions held when last copied in.
+    described: usize,
     steps: u64,
     frames: Vec<Frame>,
+    /// Register files of finished calls, kept to be used again.
+    spare_regs: Vec<Vec<u64>>,
 }
 
 /// Why running stopped: an error to report, with the chain of calls at the point it happened.
@@ -86,8 +91,10 @@ impl<'a> Machine<'a> {
             used: 0,
             strings: HashMap::new(),
             globals: HashMap::new(),
+            described: 0,
             steps: 0,
             frames: Vec::new(),
+            spare_regs: Vec::new(),
         }
     }
 
@@ -164,14 +171,17 @@ impl<'a> Machine<'a> {
         if self.used > MEMORY_LIMIT {
             return Err(EvalError::Fault(format!("uses more than {} MiB of memory", MEMORY_LIMIT >> 20)));
         }
-        let region = Region { bytes: vec![0; size], writable };
+        // A freed region's buffer is used again, zeroed, so a call's locals cost no allocation.
         let n = match self.free.pop() {
             Some(n) => {
-                self.regions[n] = region;
+                let r = &mut self.regions[n];
+                r.bytes.clear();
+                r.bytes.resize(size, 0);
+                r.writable = writable;
                 n
             }
             None => {
-                self.regions.push(region);
+                self.regions.push(Region { bytes: vec![0; size], writable });
                 self.regions.len() - 1
             }
         };
@@ -181,7 +191,9 @@ impl<'a> Machine<'a> {
     fn release(&mut self, addr: u64) {
         let n = (addr >> 32) as usize;
         self.used -= self.regions[n].bytes.len();
-        self.regions[n] = Region { bytes: Vec::new(), writable: false };
+        let r = &mut self.regions[n];
+        r.bytes.clear();
+        r.writable = false;
         self.free.push(n);
     }
 
@@ -232,11 +244,11 @@ impl<'a> Machine<'a> {
     fn store(&mut self, addr: u64, val: u64, size: MemSize) -> Result<(), EvalError> {
         let len = mem_len(size);
         let (n, off) = self.locate(addr, len, true)?;
-        let bytes = match size {
-            MemSize::F32 => (f64::from_bits(val) as f32).to_bits().to_le_bytes().to_vec(),
-            _ => val.to_le_bytes()[..len].to_vec(),
+        let word = match size {
+            MemSize::F32 => (f64::from_bits(val) as f32).to_bits() as u64,
+            _ => val,
         };
-        self.regions[n].bytes[off..off + len].copy_from_slice(&bytes);
+        self.regions[n].bytes[off..off + len].copy_from_slice(&word.to_le_bytes()[..len]);
         Ok(())
     }
 
@@ -255,6 +267,9 @@ impl<'a> Machine<'a> {
     /// The address of global `gid`. A module-level `var` is refused: it may change before the
     /// program reads it. Globals the compiler makes, such as interface tables, are writable.
     fn global_addr(&mut self, gid: GlobalId) -> Result<u64, EvalError> {
+        if self.lowerer.type_info_global() == Some(gid) {
+            return self.descriptions(gid);
+        }
         if let Some(&a) = self.globals.get(&gid) {
             return Ok(a);
         }
@@ -278,10 +293,40 @@ impl<'a> Machine<'a> {
         Ok(a)
     }
 
+    /// The descriptions `type_info` gives, read-only. Code lowered while running may ask for a
+    /// type not yet described: the descriptions are then written again, into memory of their
+    /// own, and what was read before stays as it was, so a description read then stays good.
+    fn descriptions(&mut self, gid: GlobalId) -> Result<u64, EvalError> {
+        if let Some(&a) = self.globals.get(&gid)
+            && self.lowerer.type_info_count() == self.described
+        {
+            return Ok(a);
+        }
+        self.lowerer.finish_type_infos();
+        let g = self.lowerer.globals()[gid].clone();
+        let a = self.alloc(g.size, false)?;
+        let n = (a >> 32) as usize;
+        self.regions[n].bytes.copy_from_slice(&g.init_bytes);
+        // The words that point into the descriptions point into this copy of them.
+        for &(at, target) in &g.init_self {
+            self.regions[n].bytes[at..at + 8].copy_from_slice(&(a + target as u64).to_le_bytes());
+        }
+        self.globals.insert(gid, a);
+        self.described = self.lowerer.type_info_count();
+        Ok(a)
+    }
+
     // ------------------------------------------------------------------ running
 
     fn stop(&self, error: EvalError) -> Stop {
-        let chain = self.frames.iter().map(|f| if f.line > 0 { format!("{} (line {})", f.name, f.line) } else { f.name.clone() }).collect();
+        let chain = self
+            .frames
+            .iter()
+            .map(|f| {
+                let name = readable(&f.func.name);
+                if f.line > 0 { format!("{name} (line {})", f.line) } else { name }
+            })
+            .collect();
         Stop { chain, error }
     }
 
@@ -312,7 +357,7 @@ impl<'a> Machine<'a> {
         // The wrapper the constant runs in is not a call the programmer wrote.
         let named = f.id < self.view.functions.len();
         if named {
-            self.frames.push(Frame { name: readable(&f.name), line: 0 });
+            self.frames.push(Frame { func: f.clone(), line: 0 });
         }
         let mut slots = Vec::with_capacity(f.slots.len());
         for s in &f.slots {
@@ -346,7 +391,22 @@ impl<'a> Machine<'a> {
     }
 
     fn run_body(&mut self, f: &IrFn, args: &[u64], slots: &[u64], block_at: &HashMap<BlockId, usize>) -> Run<Option<u64>> {
-        let mut regs = vec![0u64; f.vreg_types.len().max(1)];
+        let mut regs = self.spare_regs.pop().unwrap_or_default();
+        regs.clear();
+        regs.resize(f.vreg_types.len().max(1), 0);
+        let result = self.run_blocks(f, args, slots, block_at, &mut regs);
+        self.spare_regs.push(regs);
+        result
+    }
+
+    fn run_blocks(
+        &mut self,
+        f: &IrFn,
+        args: &[u64],
+        slots: &[u64],
+        block_at: &HashMap<BlockId, usize>,
+        regs: &mut [u64],
+    ) -> Run<Option<u64>> {
         for (&(p, _), &a) in f.params.iter().zip(args) {
             regs[p] = a;
         }
@@ -358,7 +418,7 @@ impl<'a> Machine<'a> {
                 if self.steps > STEP_LIMIT {
                     return Err(self.stop(EvalError::Fault(format!("runs more than {STEP_LIMIT} steps"))));
                 }
-                self.step(f, ins, &mut regs, slots)?;
+                self.step(f, ins, regs, slots)?;
             }
             // A block's ending is a step too: a loop with an empty body is only jumps (BUGS 183).
             self.steps += 1;
@@ -379,7 +439,8 @@ impl<'a> Machine<'a> {
                     return Err(self.stop(EvalError::NotConstant("code compile time cannot follow".into())));
                 }
             };
-            bi = block_at[&next];
+            // Blocks are usually numbered by their position; the map is for those that are not.
+            bi = if f.blocks.get(next).is_some_and(|b| b.id == next) { next } else { block_at[&next] };
         }
     }
 
@@ -412,10 +473,17 @@ impl<'a> Machine<'a> {
             Instr::Load { dst, addr, size, signed } => regs[*dst] = check!(self.load(regs[*addr], *size, *signed)),
             Instr::Store { addr, val, size } => check!(self.store(regs[*addr], regs[*val], *size)),
             Instr::MemCopy { dst, src, size } => {
-                let bytes = check!(self.read_bytes(regs[*src], *size));
                 if *size > 0 {
+                    let (sn, soff) = check!(self.locate(regs[*src], *size, false));
                     let (n, off) = check!(self.locate(regs[*dst], *size, true));
-                    self.regions[n].bytes[off..off + size].copy_from_slice(&bytes);
+                    if sn == n {
+                        self.regions[n].bytes.copy_within(soff..soff + size, off);
+                    } else {
+                        // Two regions: borrow both, the lower first.
+                        let (lo, hi) = self.regions.split_at_mut(n.max(sn));
+                        let (from, to) = if sn < n { (&lo[sn], &mut hi[0]) } else { (&hi[0], &mut lo[n]) };
+                        to.bytes[off..off + size].copy_from_slice(&from.bytes[soff..soff + size]);
+                    }
                 }
             }
             Instr::MemZero { dst, size } => {

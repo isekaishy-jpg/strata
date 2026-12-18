@@ -1,0 +1,107 @@
+//! Parallel bass cabinet for 48 kHz club sessions. Process only the body
+//! bus. Preserve the centre sub and preserve delay compensation on bypass.
+use kit.synth.core as d
+use kit.synth.club as c
+use std.math as m
+
+up type Cabinet = {
+    mix: f64 = 0.0,
+    low_cut: f64 = 158.0,
+    focus: f64 = 580.0,
+    drive: f64 = 0.5,
+    attack: f64 = 0.0,
+    spread: f64 = 0.0,
+    rolloff: f64 = 3800.0,
+}
+
+// Centre-aligned 31-tap half-band FIR. Store the dry-grid samples in
+// even slots, clipped half steps in odd slots. A 32-sample ring covers
+// both centred 15-sample lookaheads. Only the stereo return needs to
+// live for the entire print, for the reverse high pass.
+fn half(x: *f32, center: i64) -> f64 {
+    let kernel = [0.627164441546111, -0.18541853757024948, 0.08696931075043307, -0.04219096867983384, 0.018834758767519645, -0.007073902144287755, 0.0019240268709656587, -0.00020912954065822794]
+    var sum = 0.0
+    loop j in 0..8 {
+        let span = 2 * j + 1
+        let left = x[(center + 32 - span) % 32] as f64
+        let right = x[(center + span) % 32] as f64
+        sum += (left + right) * kernel[j]
+    }
+    return sum
+}
+
+fn channel(bus: c.Bus, wet: *f32, ch: i64, drive: f64, center: f64, cut: f64, low: f64) {
+    var pre = d.Svf {  }
+    var body = d.Svf {  }
+    var safe = d.Svf {  }
+    var post = d.Svf {  }
+    var speaker = d.Svf {  }
+    let n = bus.n
+    let src = bus.a
+    var x = [0.0 as f32; 32]
+    let limit = m.min_f64(11200.0, cut * 2.15)
+    loop i in 0..n + 15 {
+        let step = 2 * i
+        x[step % 32] = 0.0
+        if i < n {
+            let v = pre.process(src[step + ch] as f64, low, 0.707, 48000.0, d.FilterMode.Highpass)
+            let color = v + 0.37 * body.process(v, center, 1.13, 48000.0, d.FilterMode.Bandpass)
+            x[step % 32] = safe.process(color, limit, 0.707, 48000.0, d.FilterMode.Lowpass) as f32
+        }
+        if i >= 8 {
+            let odd = step - 15
+            x[odd % 32] = if i < n + 8 { d.soft_clip(half(&x[0], odd) * drive) as f32 } else { 0.0 as f32 }
+        }
+        if i >= 15 {
+            let even = step - 30
+            let v = 0.5 * (d.soft_clip(x[even % 32] as f64 * drive) + half(&x[0], even))
+            wet[even + ch] = speaker.process(v, cut, 0.72, 48000.0, d.FilterMode.Lowpass) as f32
+        }
+    }
+    loop k in 0..n {
+        let i = 2 * (n - 1 - k)
+        wet[i + ch] = post.process(wet[i + ch] as f64, low, 0.707, 48000.0, d.FilterMode.Highpass) as f32
+    }
+}
+
+up fn process(bus: c.Bus, settings: Cabinet) {
+    let mix = d.clamp(d.sanitize(settings.mix), 0.0, 1.0)
+    if mix == 0.0 {
+        return
+    }
+    let g = 1.0 + 6.0 * d.clamp(d.sanitize(settings.drive), 0.0, 1.0)
+    let center = d.clamp(d.sanitize(settings.focus), 170.0, 2800.0)
+    let attack = d.clamp(d.sanitize(settings.attack), -1.0, 1.0)
+    let spread = d.clamp(d.sanitize(settings.spread), 0.0, 1.0)
+    let cut = d.clamp(d.sanitize(settings.rolloff), 450.0, 12000.0)
+    if bus.n < 1 {
+        return
+    }
+    let low = d.clamp(d.sanitize(settings.low_cut), 60.0, 460.0)
+    let layer = c.bus(bus.n)
+    defer c.free_bus(layer)
+    let signal = layer.a
+    loop ch in 0..2 {
+        channel(bus, signal, ch, g, center, cut, low)
+    }
+    var hp = d.Svf {  }
+    var hist = [0.0; 1024]
+    var fast = 0.0
+    var slow = 0.0
+    let buf = bus.a
+    loop i in 0..bus.n {
+        let a = buf[i * 2] as f64
+        let b = buf[i * 2 + 1] as f64
+        let v = m.max_f64(m.abs_f64(a), m.abs_f64(b))
+        fast += (v - fast) * 0.012
+        slow += (v - slow) * 0.00052
+        let tr = 1.0 + attack * d.clamp((fast - slow) / (fast + 0.095), -0.42, 0.65)
+        let l = signal[2 * i] as f64
+        let r = signal[2 * i + 1] as f64
+        hist[i % 1024] = hp.process((l + r) * 0.5, 315.0, 0.71, 48000.0, d.FilterMode.Highpass)
+        let diff = spread * 0.35 * (hist[(i + 1024 - 343) % 1024] - hist[(i + 1024 - 631) % 1024])
+        let wet = tr * mix * 0.34
+        buf[2 * i] = (a * (1.0 - 0.37 * mix) + wet * (l + diff)) as f32
+        buf[2 * i + 1] = (b * (1.0 - 0.37 * mix) + wet * (r - diff)) as f32
+    }
+}

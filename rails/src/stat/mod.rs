@@ -1,4 +1,4 @@
-//! `static` (RAILS.md, R4; M328): what can be seen without running the program, in its own files
+//! `static` (REFERENCE.md §12; M328): what can be seen without running the program, in its own files
 //! (not `std`'s or the shipped kits'), from the compiler's checked program.
 //!
 //! Findings: a value of a must-free type made in a function and dropped on some path without its
@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use strata::driver::{BuildRequest, Product};
+use strata::driver::Product;
 use strata::typed_ast::{TypedBlock, TypedExpr, TypedExprKind, TypedFn, TypedLoopKind, TypedProgram, TypedStmt};
 use strata::types::{FnId, StructId, Ty};
 
@@ -100,7 +100,7 @@ impl Ctx<'_> {
 /// Run `static` on `file`: its program checked, its own files looked at.
 pub fn check(file: &Path, tests: bool) -> Result<Outcome, String> {
     let product = if tests { Product::Tests } else { Product::Program };
-    let program = strata::driver::check_program(&BuildRequest { checks: true, ..BuildRequest::new(file, product) }).map_err(|d| d.to_string())?;
+    let program = strata::driver::check_program(&crate::request_for(file, product)?).map_err(|d| d.to_string())?;
     let libs = strata::locate::Libraries::find();
     let norm = |p: &str| p.replace('/', "\\").to_ascii_lowercase();
     let lib_dirs: Vec<String> = libs.iter().flat_map(|l| [&l.std, &l.kit]).filter_map(|d| std::fs::canonicalize(d).ok()).map(|d| {

@@ -1,0 +1,94 @@
+//! Performance sources. Driven voices run at the oversampled rate.
+//! Continuous motion belongs to the note chain, not the most recent gate.
+use core as d
+use std.math as m
+use phonetics as ph
+
+fn wave(x: f64) -> f64 {
+    return m.sin(d.TAU * x)
+}
+
+up type BankVoice = {
+    resonance: d.Svf = d.Svf {  },
+    notch: d.Svf = d.Svf {  },
+    choir: ph.Throat = ph.Throat {  },
+    current: f64 = 0.0,
+    drift: f64 = 0.0,
+    relief: f64 = 0.0,
+}
+
+up fn BankVoice.source(self: *BankVoice, k: i64, a: *d.Osc, b: *d.Osc, c: *d.Osc, low: *d.Svf, high: *d.Svf, f: f64, hz: f64, sr: f64, t: f64, p: f64, drive: f64, e: f64, noise: f64) -> f64 {
+    self.drift += hz * 0.001 / sr
+    self.drift -= m.floor(self.drift)
+    if k == 16 {
+        // Motor. Lock the octave to the root. Two offset saws drift against
+        // it. A diode stage drives a sliding notch and a closed cabinet.
+        let beating = 0.37 + 1.59 * p
+        let det = beating * (0.84 + 0.16 * wave(t * 0.68))
+        let l = a.next(d.OscShape.Saw, hz - det, sr, 0.5)
+        let r = b.next(d.OscShape.Saw, hz + det, sr, 0.5)
+        let reed = c.next(d.OscShape.Pulse, hz * 2.002, sr, 0.28 + 0.082 * wave(t * 2.5) + 0.09 * p)
+        let iron = wave(f + 0.128 * wave(f * 2.0 + 0.084 * wave(t * 0.72)))
+        let raw = 0.63 * iron + 0.38 * (l + r) + 0.26 * reed + 0.17 * wave(3.0 * f) + 0.064 * e * noise
+        // Detuned saws periodically line up and hit both shapers together.
+        // Retain the moving edge on the attack. Ease the overload on the
+        // hold, letting the phase-locked core carry the middle harmonics.
+        let clean = self.relief
+        let gate = d.soft_clip(raw * d.lerp(2.7 + drive * 6.7, 1.48, clean) + 0.13)
+        let bark = high.process(gate, 318.0 + 282.0 * p + 156.0 * e, 1.71, sr, d.FilterMode.Bandpass)
+        let whine = self.notch.process(gate, 1010.0 + 1210.0 * p + 355.0 * wave(0.64 * t), 1.63, sr, d.FilterMode.Bandpass)
+        let grind = self.resonance.process(gate, 2210.0 + 1160.0 * e, 0.8, sr, d.FilterMode.Highpass)
+        let shaped = d.soft_clip((gate * 0.72 + 0.65 * bark - 0.42 * whine + 0.47 * grind) * d.lerp(1.5 + drive * 1.46, 1.38, clean))
+        let held = d.lerp(shaped, iron + 0.33 * wave(3.0 * f) + 0.23 * wave(4.0 * f), 0.58 * clean)
+        let cutoff = d.lerp(1020.0 + 2240.0 * p + e * 3100.0, 420.0 + 510.0 * p, clean)
+        let body = low.process(held, cutoff, 0.81, sr, d.FilterMode.Lowpass)
+        return body * (0.78 + 0.18 * e)
+    }
+    if k == 17 {
+        // Damped finger bass. Different partial lifetimes and a pickup
+        // comb. A muted attack includes a short burst of fret noise.
+        let x = wave(f + 0.022 * wave(2.0 * f))
+        let pluck = wave(2.0 * f + 2.0 * self.drift + 0.11) * (0.21 + 0.39 * p)
+        let fret = high.process(noise, 882.0 + 2070.0 * p, 0.83, sr, d.FilterMode.Bandpass)
+        let upper = wave(3.0 * f + 3.0 * self.drift + 0.23) * 0.245 + 0.18 * wave(5.0 * f + 10.0 * self.drift) * p + 0.117 * wave(7.0 * f + 29.0 * self.drift)
+        let raw = 0.8 * x + pluck * (0.49 + 0.51 * e) + upper * (0.21 + 0.79 * e) + fret * 0.35 * e * e
+        let amp = d.soft_clip(raw * (1.33 + drive * 1.68))
+        return low.process(amp, 245.0 + hz * 2.1 + 230.0 * p + e * 2450.0, 0.762, sr, d.FilterMode.Lowpass) * (0.57 + 0.43 * m.sqrt(e))
+    }
+    if k == 18 {
+        // Tine and resonator decay independently. The 14th partial rings
+        // only during the hammer hit, with a Nyquist guard on high keys.
+        let hit = e * e
+        let bell = d.smoothstep((sr * 0.43 - 14.11 * hz) / (sr * 0.1))
+        let bar = wave(f + (0.011 + 0.12 * p * e) * wave(2.0 * f + self.drift + 0.074 * wave(3.0 * f)))
+        let tine = wave(f + 3.0 * self.drift + 0.1 * wave(4.0 * f + 2.0 * self.drift) * e)
+        let metal = 0.13 * hit * bell * wave(f * 14.0) + 0.19 * e * wave(4.0 * f)
+        let tap = high.process(noise, 1860.0, 0.77, sr, d.FilterMode.Bandpass) * hit * 0.19
+        let x = bar * 0.65 + 0.3 * tine + metal + tap
+        let env = (0.21 + 0.79 * m.sqrt(e)) * (0.93 + 0.07 * wave(4.71 * t))
+        return env * low.process(d.soft_clip(x * (1.1 + drive * 0.76)), 1060.0 + hz * 3.0 + 2200.0 * e, 0.73, sr, d.FilterMode.Lowpass)
+    }
+    if k == 19 {
+        let x = a.next(d.OscShape.Saw, hz * (0.995 + 0.0017 * wave(t * 0.264)), sr, 0.5)
+        let y = b.next(d.OscShape.Saw, hz * (1.005 + 0.0014 * wave(t * 0.319)), sr, 0.5)
+        let z = c.next(d.OscShape.Pulse, hz * 0.5, sr, 0.49 + 0.16 * wave(t * 0.226))
+        let reed = wave(f + 0.033 * wave(2.0 * f + 0.15 * wave(0.39 * t)))
+        let raw = 0.42 * (x + y) + 0.235 * z + 0.45 * reed
+        let cutoff = 420.0 + hz * 1.2 + 1550.0 * p + 270.0 * wave(t * 0.17)
+        let warm = low.process(raw, cutoff, 0.81, sr, d.FilterMode.Lowpass)
+        let air = high.process(raw, 1620.0 + 521.0 * wave(t * 0.37), 1.3, sr, d.FilterMode.Bandpass)
+        return d.soft_clip((warm + 0.23 * air) * (0.72 + drive)) * (0.91 - 0.34 * e)
+    }
+    // Rupture. A modulated carrier is clipped against a pulse, then
+    // passed through two moving resonances and a DC-blocked feedback path.
+    let pulse = a.next(d.OscShape.Pulse, hz * 1.001, sr, 0.39 + 0.18 * p)
+    let saw = b.next(d.OscShape.Saw, hz * 1.996, sr, 0.5)
+    let side = wave(3.0 * f + 0.31 * wave(2.0 * f + 0.19 * wave(t * 1.1)))
+    let carrier = wave(f + (0.116 + 0.33 * p + 0.12 * e) * side + 0.032 * self.current)
+    let raw = carrier + 0.54 * saw + 0.36 * pulse
+    let mid = low.process(raw, 242.0 + 435.0 * p, 2.27, sr, d.FilterMode.Bandpass)
+    let upper = high.process(raw, 1190.0 + 1670.0 * e + 598.0 * wave(t * 0.81), 1.36, sr, d.FilterMode.Bandpass)
+    let clip = d.soft_clip((raw + 0.69 * mid + 0.45 * upper) * (2.47 + drive * 3.8))
+    self.current = self.notch.process(clip, 126.0, 0.78, sr, d.FilterMode.Highpass)
+    return self.resonance.process(clip, 1120.0 + 2010.0 * p + 2850.0 * e, 0.71, sr, d.FilterMode.Lowpass) * 0.79
+}

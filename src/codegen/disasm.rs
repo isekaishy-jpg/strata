@@ -138,6 +138,19 @@ fn decode_one(
     let mut rex_x = false;
     let mut rex_b = false;
 
+    // A segment prefix (FS or GS, as thread-local storage is reached: `gs:[0x58]`) comes before
+    // REX and changes only the memory operand, so the rest is decoded and the segment named
+    // before its `[` (BUG 275).
+    if let Some(&seg @ (0x64 | 0x65)) = code.get(pos) {
+        let name = if seg == 0x64 { "fs:" } else { "gs:" };
+        let (text, next, note) = decode_one(code, pos + 1, text_rva, fn_by_off, reloc_note);
+        let text = match text.find('[') {
+            Some(at) => format!("{}{name}{}", &text[..at], &text[at..]),
+            None => text,
+        };
+        return (text, next, note);
+    }
+
     loop {
         if pos >= code.len() {
             return ("<eof>".to_string(), pos, None);
@@ -296,7 +309,8 @@ fn decode_one(
                 note,
             );
         }
-        0x88 | 0x89 | 0x8B | 0x8D | 0x63 | 0x01 | 0x29 | 0x21 | 0x09 | 0x31 | 0x39 | 0x85 | 0x86 | 0x87 => {
+        0x88 | 0x89 | 0x8B | 0x8D | 0x63 | 0x01 | 0x29 | 0x21 | 0x09 | 0x31 | 0x39 | 0x85 | 0x86 | 0x87 | 0x03
+        | 0x2B | 0x23 | 0x0B | 0x33 | 0x3B => {
             let modrm_byte = code.get(pos).copied().unwrap_or(0);
             let byte = matches!(op, 0x88 | 0x86);
             let (reg, rm_str, next, rip_disp_off) = decode_modrm(code, rex_x, pos, rex_r, rex_b, rex_w, byte, p66);
@@ -335,6 +349,13 @@ fn decode_one(
                 0x09 => format!("or {rm_str}, {r_s}"),
                 0x31 => format!("xor {rm_str}, {r_s}"),
                 0x39 => format!("cmp {rm_str}, {r_s}"),
+                // The same operations into the register (BUG 275: `add rcx, gs:[0x58]`).
+                0x03 => format!("add {r_s}, {rm_str}"),
+                0x2B => format!("sub {r_s}, {rm_str}"),
+                0x23 => format!("and {r_s}, {rm_str}"),
+                0x0B => format!("or {r_s}, {rm_str}"),
+                0x33 => format!("xor {r_s}, {rm_str}"),
+                0x3B => format!("cmp {r_s}, {rm_str}"),
                 0x85 => format!("test {rm_str}, {r_s}"),
                 0x86 => format!("xchg byte ptr {rm_str}, {r_s}"),
                 0x87 => format!("xchg {rm_str}, {r_s}"),
@@ -647,6 +668,20 @@ fn decode_modrm(
                 format!(" + {}*{scale}", REGS64[index])
             };
         }
+        // A base field of RBP's with no displacement byte means no base at all: a 32-bit
+        // displacement follows, absolute or from a segment's base (`gs:[0x58]`, BUG 275).
+        if md == 0 && (sib & 7) == 5 {
+            let disp = if pos + 4 <= code.len() {
+                i32::from_le_bytes(code[pos..pos + 4].try_into().unwrap())
+            } else {
+                0
+            };
+            pos = (pos + 4).min(code.len());
+            let value = if disp < 0 { format!("-{:#x}", -(disp as i64)) } else { format!("{disp:#x}") };
+            let index = index_part.trim_start_matches(" + ");
+            let mem = if index.is_empty() { format!("[{value}]") } else { format!("[{index} + {value}]") };
+            return (reg, mem, pos, None);
+        }
         REGS64[base]
     } else {
         REGS64[rm]
@@ -719,6 +754,17 @@ mod tests {
         assert_eq!(decode_all(&[0xEB, 0x05]), ["jmp 0x00001007"]);
         assert_eq!(decode_all(&[0x74, 0xFE]), ["je 0x00001000"]);
         assert_eq!(decode_all(&[0x7F, 0x00]), ["jg 0x00001002"]);
+    }
+
+    #[test]
+    fn segment_prefixes_and_operations_into_a_register_decode() {
+        // BUG 275: thread-local storage is reached as `gs:[0x58]`, a SIB byte with neither base
+        // nor index, and added into a register.
+        assert_eq!(decode_all(&[0x65, 0x48, 0x03, 0x0C, 0x25, 0x58, 0, 0, 0]), ["add rcx, gs:[0x58]"]);
+        assert_eq!(decode_all(&[0x64, 0x48, 0x8B, 0x04, 0x25, 0x30, 0, 0, 0]), ["mov rax, fs:[0x30]"]);
+        assert_eq!(decode_all(&[0x48, 0x2B, 0xC1]), ["sub rax, rcx"]);
+        // No base, an index scaled by 4.
+        assert_eq!(decode_all(&[0x48, 0x33, 0x04, 0x8D, 0x10, 0, 0, 0]), ["xor rax, [rcx*4 + 0x10]"]);
     }
 
     #[test]

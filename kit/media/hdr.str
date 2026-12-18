@@ -1,37 +1,27 @@
 //! Pure-Strata Radiance RGBE (`.hdr`) high-dynamic-range image encoder and decoder.
 //! Supports uncompressed and new-style adaptive RLE scanlines into linear RGB f32 buffers.
-use std.fmt
+use std.str as strings
 use std.math
 use std.mem
-use std.vec
+test use std.testing
 
 up type HdrErr =
     | InvalidHeader
     | InvalidDimensions
     | InvalidPixelBuffer
     | CorruptStream
+    | Allocation
 
 up type HdrInfo = {
     width: u32,
     height: u32,
 }
 
-fn pow2_f64(exp: i32) -> f64 {
-    var e = exp
-    var v = 1.0
-    var base = 2.0
-    if e < 0 { base = 0.5; e = -e }
-    loop e > 0 {
-        if (e & 1) != 0 { v *= base }
-        base *= base
-        e = e >> 1
-    }
-    return v
-}
-
 fn rgbe_to_rgb(r: u8, g: u8, b: u8, e: u8) -> (f32, f32, f32) {
-    if e == 0 { return (0.0 as f32, 0.0 as f32, 0.0 as f32) }
-    let scale = pow2_f64(e as i32 - 136)
+    if e == 0 {
+        return (0.0 as f32, 0.0 as f32, 0.0 as f32)
+    }
+    let scale = math.f64_from_bits(e as u64 + 887 << 52)
     let rf = if r == 0 { 0.0 } else { (r as f64 + 0.5) * scale }
     let gf = if g == 0 { 0.0 } else { (g as f64 + 0.5) * scale }
     let bf = if b == 0 { 0.0 } else { (b as f64 + 0.5) * scale }
@@ -43,68 +33,97 @@ fn rgb_to_rgbe(rf: f32, gf: f32, bf: f32) -> (u8, u8, u8, u8) {
     let g = math.max_f64(0.0, gf as f64)
     let b = math.max_f64(0.0, bf as f64)
     var m = r
-    if g > m { m = g }
-    if b > m { m = b }
-    if m < 1e-32 { return (0, 0, 0, 0) }
-    var exp: i32 = 0
-    var mant = m
-    loop mant >= 1.0 { mant *= 0.5; exp += 1 }
-    loop mant < 0.5 { mant *= 2.0; exp -= 1 }
-    let scale = mant * 256.0 / m
+    if g > m {
+        m = g
+    }
+    if b > m {
+        m = b
+    }
+    if m < 2.938735877055719e-39 {
+        return (0, 0, 0, 0)
+    }
+    let (_, exp) = math.frexp(m)
+    let scale = math.ldexp(1.0, 8 - exp)
     let cr = math.clamp_f64(r * scale, 0.0, 255.0) as u8
     let cg = math.clamp_f64(g * scale, 0.0, 255.0) as u8
     let cb = math.clamp_f64(b * scale, 0.0, 255.0) as u8
-    let ce = math.clamp_f64((exp + 128) as f64, 0.0, 255.0) as u8
+    let ce = (exp + 128) as u8
     return (cr, cg, cb, ce)
 }
 
 fn parse_uint_at(data: []u8, pos: *i64) -> ?i64 {
-    loop pos.* < data.len && data[pos.*] == ' ' { pos.* += 1 }
-    if pos.* >= data.len || data[pos.*] < '0' || data[pos.*] > '9' { return null }
+    loop pos.* < data.len && data[pos.*] == ' ' {
+        pos.* += 1
+    }
+    if pos.* >= data.len || data[pos.*] < '0' || data[pos.*] > '9' {
+        return null
+    }
     var v: i64 = 0
     loop pos.* < data.len && data[pos.*] >= '0' && data[pos.*] <= '9' {
         v = v * 10 + (data[pos.*] - '0') as i64
-        if v > 16384 { return null }
+        if v > 16384 {
+            return null
+        }
         pos.* += 1
     }
     return v
 }
 
 fn find_data_start(data: []u8) -> (HdrInfo, i64) ! HdrErr {
-    if data.len < 16 || data[0] != '#' || data[1] != '?' {
+    var lines = strings.lines(data as str)
+    let magic = lines.next()
+    if magic == null || !(strings.eq(magic, "#?RADIANCE") || strings.eq(magic, "#?RGBE")) {
         return err(HdrErr.InvalidHeader)
     }
-    // Scan lines until empty line `\n\n` (or `\r\n\r\n`)
-    var pos: i64 = 0
-    var found_blank = false
-    loop pos + 1 < data.len {
-        if data[pos] == '\n' {
-            if pos + 1 < data.len && data[pos + 1] == '\n' {
-                pos += 2; found_blank = true; break
-            }
-            if pos + 2 < data.len && data[pos + 1] == '\r' && data[pos + 2] == '\n' {
-                pos += 3; found_blank = true; break
-            }
+    var format = false
+    loop {
+        let row = lines.next()
+        if row == null {
+            return err(HdrErr.InvalidHeader)
         }
-        pos += 1
+        if row.len == 0 {
+            break
+        }
+        if strings.starts_with(row, "FORMAT=") {
+            if format || !strings.eq(row, "FORMAT=32-bit_rle_rgbe") {
+                return err(HdrErr.InvalidHeader)
+            }
+            format = true
+        }
     }
-    if !found_blank || pos >= data.len { return err(HdrErr.InvalidHeader) }
+    if !format {
+        return err(HdrErr.InvalidHeader)
+    }
+    var pos = data.len - lines.rest.len
     // Parse resolution string `-Y <height> +X <width>\n`
-    if pos + 8 >= data.len || data[pos] != '-' || data[pos + 1] != 'Y' {
+    if pos + 8 >= data.len || data[pos] != '-' || data[pos + 1] != 'Y' || data[pos + 2] != ' ' {
         return err(HdrErr.InvalidHeader)
     }
     pos += 2
     let h = parse_uint_at(data, &pos)
-    if h == null || h <= 0 { return err(HdrErr.InvalidDimensions) }
-    loop pos < data.len && data[pos] == ' ' { pos += 1 }
-    if pos + 2 >= data.len || data[pos] != '+' || data[pos + 1] != 'X' {
+    if h == null || h <= 0 || pos >= data.len || data[pos] != ' ' {
+        return err(HdrErr.InvalidDimensions)
+    }
+    loop pos < data.len && data[pos] == ' ' {
+        pos += 1
+    }
+    if pos + 2 >= data.len || data[pos] != '+' || data[pos + 1] != 'X' || data[pos + 2] != ' ' {
         return err(HdrErr.InvalidHeader)
     }
     pos += 2
     let w = parse_uint_at(data, &pos)
-    if w == null || w <= 0 { return err(HdrErr.InvalidDimensions) }
-    loop pos < data.len && data[pos] != '\n' { pos += 1 }
-    if pos >= data.len { return err(HdrErr.InvalidHeader) }
+    if w == null || w <= 0 {
+        return err(HdrErr.InvalidDimensions)
+    }
+    loop pos < data.len && data[pos] == ' ' {
+        pos += 1
+    }
+    if pos < data.len && data[pos] == '\r' {
+        pos += 1
+    }
+    if pos >= data.len || data[pos] != '\n' {
+        return err(HdrErr.InvalidHeader)
+    }
     pos += 1
     return ok((HdrInfo { width: w as u32, height: h as u32 }, pos))
 }
@@ -115,6 +134,20 @@ up fn parse_header(data: []u8) -> HdrInfo ! HdrErr {
     return ok(info)
 }
 
+fn dimension(buf: []u8, offset: i64, value: i64) -> i64 {
+    var divisor: i64 = 1
+    loop divisor * 10 <= value {
+        divisor *= 10
+    }
+    var at = offset
+    loop divisor > 0 {
+        buf[at] = (48 + value / divisor % 10) as u8
+        at += 1
+        divisor /= 10
+    }
+    return at
+}
+
 /// Encode linear float RGB (`width * height * 3` f32s) into an uncompressed Radiance `.hdr` file.
 up fn encode_rgbe(width: i64, height: i64, rgb: []f32, alloc: mem.Allocator) -> []u8 ! HdrErr {
     if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
@@ -123,23 +156,38 @@ up fn encode_rgbe(width: i64, height: i64, rgb: []f32, alloc: mem.Allocator) -> 
     if rgb.len != width * height * 3 {
         return err(HdrErr.InvalidPixelBuffer)
     }
-    var out = vec.Vec.new[u8](alloc)
-    let hdr_str = fmt.format(alloc, "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {} +X {}\n", height, width)
-    defer alloc.free(hdr_str.ptr, hdr_str.len as u64, 1)
-    out.reserve(hdr_str.len + width * height * 4)
-    loop i in 0..hdr_str.len { out.push(hdr_str[i]) }
-
-    loop y in 0..height {
-        loop x in 0..width {
-            let p = (y * width + x) * 3
-            let (r, g, b, e) = rgb_to_rgbe(rgb[p], rgb[p + 1], rgb[p + 2])
-            out.push(r); out.push(g); out.push(b); out.push(e)
-        }
+    let prefix = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y "
+    var buf: [64]u8 = [0; 64]
+    mem.copy_bytes(&buf[0], prefix.ptr, prefix.len)
+    var at = dimension(buf[..], prefix.len, height)
+    mem.copy_bytes(&buf[at], " +X ".ptr, 4)
+    at = dimension(buf[..], at + 4, width)
+    buf[at] = '\n'
+    at += 1
+    let size = at + width * height * 4
+    let out_ptr = mem.try_alloc_bytes(alloc, size)
+    if out_ptr == null {
+        return err(HdrErr.Allocation)
     }
-    let res = mem.alloc_bytes(alloc, out.len)[0..out.len]
-    mem.copy_bytes(&res[0], &out.ptr[0], out.len)
-    out.free()
-    return ok(res)
+    let out: *u8 = out_ptr
+    errdefer alloc.free(out, size as u64, 8)
+    mem.copy_bytes(out, &buf[0], at)
+    loop i in 0..width * height {
+        let p = i * 3
+        loop j in 0..3 {
+            let x = rgb[p + j] as f64
+            if !math.is_finite(x) || x >= 1.7014118346046923e38 {
+                return err(HdrErr.InvalidPixelBuffer)
+            }
+        }
+        let (r, g, b, e) = rgb_to_rgbe(rgb[p], rgb[p + 1], rgb[p + 2])
+        out[at] = r
+        out[at + 1] = g
+        out[at + 2] = b
+        out[at + 3] = e
+        at += 4
+    }
+    return ok(out[0..size])
 }
 
 /// Decode a Radiance `.hdr` file (uncompressed or new-style adaptive RLE) into linear RGB f32 (`w * h * 3`).
@@ -147,62 +195,137 @@ up fn decode_rgbf32(data: []u8, alloc: mem.Allocator) -> (HdrInfo, []f32) ! HdrE
     let (info, start) = try find_data_start(data)
     let w = info.width as i64
     let h = info.height as i64
-    if w * h > 67108864 { return err(HdrErr.InvalidDimensions) }
+    if w * h > 67108864 {
+        return err(HdrErr.InvalidDimensions)
+    }
+    // Even maximal 127-byte runs require two bytes per channel.
+    let minimum = if w < 8 { 4 * w } else { 4 + 8 * ((w + 126) / 127) }
+    if data.len - start < minimum * h {
+        return err(HdrErr.CorruptStream)
+    }
     let out_count = w * h * 3
-    let out = mem.alloc_array[f32](alloc, out_count)[0..out_count]
-    let scan = mem.alloc_bytes(alloc, w * 4)
+    let raw_ptr = alloc.alloc((out_count * 4) as u64, 4)
+    if raw_ptr == null {
+        return err(HdrErr.Allocation)
+    }
+    let raw: *u8 = raw_ptr
+    errdefer alloc.free(raw, (out_count * 4) as u64, 4)
+    let out = (raw as *f32)[0..out_count]
+    let scan_ptr = mem.try_alloc_bytes(alloc, w * 4)
+    if scan_ptr == null {
+        return err(HdrErr.Allocation)
+    }
+    let scan: *u8 = scan_ptr
     defer alloc.free(scan, (w * 4) as u64, 8)
 
     var pos = start
     loop y in 0..h {
         if pos + 4 > data.len {
-            alloc.free(out.ptr as *u8, (out_count * 4) as u64, 4)
             return err(HdrErr.CorruptStream)
         }
         // Check for new-style adaptive RLE marker: 2, 2, w_hi, w_lo
-        let is_rle = w >= 8 && w <= 32767 && data[pos] == 2 && data[pos + 1] == 2 &&
-            (((data[pos + 2] as i64) << 8) | data[pos + 3] as i64) == w
+        let is_rle = w >= 8 && data[pos] == 2 && data[pos + 1] == 2 && data[pos + 2] < 128
         if is_rle {
+            if (data[pos + 2] as i64 << 8 | data[pos + 3] as i64) != w {
+                return err(HdrErr.CorruptStream)
+            }
             pos += 4
             loop ch in 0..4 {
                 var x: i64 = 0
                 loop x < w {
                     if pos >= data.len {
-                        alloc.free(out.ptr as *u8, (out_count * 4) as u64, 4)
                         return err(HdrErr.CorruptStream)
                     }
-                    let code = data[pos] as i64; pos += 1
+                    let code = data[pos] as i64
+                    pos += 1
                     if code > 128 {
                         let count = code - 128
                         if pos >= data.len || x + count > w {
-                            alloc.free(out.ptr as *u8, (out_count * 4) as u64, 4)
                             return err(HdrErr.CorruptStream)
                         }
-                        let val = data[pos]; pos += 1
-                        loop _ in 0..count { scan[x * 4 + ch] = val; x += 1 }
+                        let val = data[pos]
+                        pos += 1
+                        loop _ in 0..count {
+                            scan[x * 4 + ch] = val
+                            x += 1
+                        }
                     } else {
                         let count = code
                         if count == 0 || pos + count > data.len || x + count > w {
-                            alloc.free(out.ptr as *u8, (out_count * 4) as u64, 4)
                             return err(HdrErr.CorruptStream)
                         }
-                        loop _ in 0..count { scan[x * 4 + ch] = data[pos]; pos += 1; x += 1 }
+                        loop _ in 0..count {
+                            scan[x * 4 + ch] = data[pos]
+                            pos += 1
+                            x += 1
+                        }
                     }
                 }
             }
         } else {
             if pos + w * 4 > data.len {
-                alloc.free(out.ptr as *u8, (out_count * 4) as u64, 4)
                 return err(HdrErr.CorruptStream)
             }
             mem.copy_bytes(scan, &data[pos], w * 4)
             pos += w * 4
         }
         loop x in 0..w {
+            if !is_rle && scan[x * 4] == 1 && scan[x * 4 + 1] == 1 && scan[x * 4 + 2] == 1 {
+                // Old-style repeats are outside this decoder's supported formats.
+                return err(HdrErr.CorruptStream)
+            }
             let (rf, gf, bf) = rgbe_to_rgb(scan[x * 4], scan[x * 4 + 1], scan[x * 4 + 2], scan[x * 4 + 3])
             let di = (y * w + x) * 3
-            out[di] = rf; out[di + 1] = gf; out[di + 2] = bf
+            out[di] = rf
+            out[di + 1] = gf
+            out[di + 2] = bf
         }
     }
     return ok((info, out))
+}
+
+test fn rejected(bytes: []u8, alloc: mem.Allocator) -> bool {
+    let (_, rgb) = decode_rgbf32(bytes, alloc) catch {
+        return true
+    }
+    mem.free_array[f32](alloc, rgb.ptr, rgb.len)
+    return false
+}
+
+test "adaptive runs, literal channels, exact extents and failures" {
+    let header = "#?RGBE\r\nFORMAT=32-bit_rle_rgbe\r\n\r\n-Y 1 +X 8\r\n"
+    var bytes: [128]u8 = [0; 128]
+    mem.copy_bytes(&bytes[0], header.ptr, header.len)
+    let row: [19]u8 = [2, 2, 0, 8, 136, 128, 8, 1, 2, 3, 4, 5, 6, 7, 8, 136, 0, 136, 130]
+    mem.copy_bytes(&bytes[header.len], &row[0], row.len)
+    let data = bytes[0..header.len + row.len]
+    let (_, rgb) = decode_rgbf32(data, &testing.alloc) catch {
+        panic("decode")
+    }
+    defer mem.free_array[f32](&testing.alloc, rgb.ptr, rgb.len)
+    assert(rgb[0] == 2.0078125 && rgb[22] == 0.1328125 && rgb[23] == 0.0)
+    loop n in 0..data.len {
+        assert(rejected(data[0..n], &testing.alloc))
+    }
+    var scratch: [100]u8 = [0; 100]
+    var fixed = mem.FixedArena.new(scratch[..])
+    assert(rejected(data, &fixed) && fixed.offset == 0)
+    bytes[header.len + 4] = 137
+    assert(rejected(data, &testing.alloc))
+    bytes[header.len + 4] = 136
+    bytes[header.len + 3] = 9
+    assert(rejected(data, &testing.alloc))
+    bytes[header.len + 3] = 8
+    bytes[header.len - 4] = 'Z'
+    assert(rejected(data, &testing.alloc))
+    bytes[header.len - 4] = ' '
+    bytes[header.len - 18] = 'Z'
+    assert(rejected(data, &testing.alloc))
+    var invalid: [3]f32 = [math.f32_from_bits(0x7f800000), 0.0, 0.0]
+    let encoded = encode_rgbe(1, 1, invalid[..], &testing.alloc) catch |why| {
+        assert(why == HdrErr.InvalidPixelBuffer)
+        return
+    }
+    testing.alloc.free(encoded.ptr, encoded.len as u64, 8)
+    panic("nonfinite input")
 }

@@ -1,4 +1,4 @@
-//! The foreign calls rails makes itself (RAILS.md, R1): threads, files, the environment and time,
+//! The foreign calls rails makes itself (REFERENCE.md §12): threads, files, the environment and time,
 //! `--isolate`, and `--native-calls`.
 
 use std::fs;
@@ -23,7 +23,7 @@ fn rails(name: &str, source: &str, extra: &[&str]) -> (i32, String, String) {
 }
 
 fn run_in(dir: &Path, file: &str, extra: &[&str]) -> (i32, String, String) {
-    let mut args = vec!["--memory"];
+    let mut args = vec!["--memory", "--exact"];
     let (before, after): (Vec<&str>, Vec<&str>) = match extra.iter().position(|a| *a == "--") {
         Some(at) => (extra[..at].to_vec(), extra[at..].to_vec()),
         None => (extra.to_vec(), Vec::new()),

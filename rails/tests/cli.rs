@@ -80,8 +80,11 @@ fn a_file_is_built_through_the_compiler_and_the_checks_named() {
     assert!(err.contains("bad.str") && err.contains("nope"), "{err}");
     let out = run(&["moderate", "--audit", "ok.str"]);
     let (_, err) = text(&out);
-    assert_eq!(out.status.code(), Some(1), "{err}");
-    assert_eq!(err, "rails static: 0 findings, 0 hints\nrails native: the program ended with exit code 0\nthis build of strata-rails cannot run `audit` yet\n");
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.starts_with("rails static: 0 findings, 0 hints\nrails native: the program ended with exit code 0\nrails audit: finding: coverage: ok.str has no tests\nrails audit: build: the same "), "{err}");
+    // Then `moderate`'s own steps, and `light`'s below it; a file with no tests has none to run.
+    assert!(err.contains("rails audit: 1 finding\nrails light: no compiler warnings\nrails light: every file as `strata fmt` writes it (1)\nrails moderate: a reproducible build: the same "), "{err}");
+    assert!(err.ends_with("rails moderate: 0 findings beyond the checks\n"), "{err}");
     let out = run(&["--memory"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out).1.contains("needs the .str file to check"));

@@ -1,4 +1,4 @@
-//! `threads` (RAILS.md, R2; M325): races found by happens-before, cycles in the order locks are
+//! `threads` (REFERENCE.md §12; M325): races found by happens-before, cycles in the order locks are
 //! taken, atomics in the order they ask for, and thread orders by seed or every one.
 
 use std::fs;
@@ -46,7 +46,7 @@ const SOURCE: &str = "use std.sync\nuse std.atomic\n\n\
 
 #[test]
 fn races_lock_order_cycles_and_atomics_are_found_and_sound_code_is_clean() {
-    let (code, _, err) = rails("all", &["--threads", "--test"]);
+    let (code, _, err) = rails("all", &["--threads", "--exact", "--test"]);
     assert_eq!(code, 0, "{err}");
     // Two threads add to one count with nothing ordering them.
     assert!(err.contains("rails threads: test \"unlocked\" ... finding: the program races with thread 8: it reads byte 0 of the stack slot of `s`, which thread 8 wrote in bump (t.str:16), with nothing ordering the two (no lock, wait or atomic between them) (on thread 12)"), "{err}");
@@ -65,20 +65,20 @@ fn races_lock_order_cycles_and_atomics_are_found_and_sound_code_is_clean() {
 
 #[test]
 fn an_order_is_replayed_by_its_seed_and_every_order_can_be_tried() {
-    let (code, _, err) = rails("seed", &["--threads", "--seed", "5", "--test", "locked"]);
+    let (code, _, err) = rails("seed", &["--threads", "--exact", "--seed", "5", "--test", "locked"]);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("rails threads: test \"locked\" ... ok\n    thread orders: seed 5"), "{err}");
-    let (code, _, err) = rails("every", &["--threads", "--exhaustive", "--test", "acquire"]);
+    let (code, _, err) = rails("every", &["--threads", "--exact", "--exhaustive", "--test", "acquire"]);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("thread orders: every order, 8 of them, all clean"), "{err}");
-    let (_, out, _) = rails("json", &["--threads", "--json", "--test", "unlocked"]);
+    let (_, out, _) = rails("json", &["--threads", "--exact", "--json", "--test", "unlocked"]);
     assert!(out.contains("\"replay\":\"strata rails --threads --seed 0 --test unlocked t.str\",\"orders\":\"seed 0, in turn, the first tried\""), "{out}");
 }
 
 #[test]
 fn std_sync_is_clean_in_every_order_tried() {
     let out = Command::new(RAILS)
-        .args(["--threads", "--seeds", "3", "--test", "sync.str"])
+        .args(["--threads", "--exact", "--seeds", "3", "--test", "sync.str"])
         .current_dir(home().join("std"))
         .env("STRATA_HOME", home())
         .env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD)

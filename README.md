@@ -36,7 +36,7 @@ test "minutes wrap at the hour" {
 
 ## Get started
 
-On **x86-64 Windows**, install Git, a Rust toolchain with Cargo that supports the 2024 edition and the MSVC build tools. Rust builds the compiler and its companion checker, [Rails](RAILS.md). Both crates build without third-party Rust dependencies.
+On **x86-64 Windows**, install Git, a Rust toolchain with Cargo that supports the 2024 edition and the MSVC build tools. Rust builds the compiler and its companion checker, [Rails](REFERENCE.md#12-rails-strata-rails). Both crates build without third-party Rust dependencies.
 
 Run these commands in PowerShell. The `Path` change lasts for the current session.
 
@@ -66,7 +66,7 @@ To start a project, run `strata new myapp` in a directory of your choice, then `
 - **Visibility follows imports.** Declarations are private by default. `up` exposes a name to direct importers. In the [three-module example](examples/strata_layers/), the [middle layer](examples/strata_layers/mid.str) uses `up use base.base_magic` to pass just one name on to the application.
 - **Memory management is explicit.** You can pass an allocator to a collection and put `defer` next to its creation to release it on scope exit. [Sorting a vector](examples/vec_and_sort.str) shows the whole lifetime.
 - **Errors are part of the type.** `?T` represents an optional value. `T ! E` returns a value or a typed error. Use `try` to propagate an error or `catch` to handle it.
-- **Tests live with the code.** `strata test` runs named test blocks. `--debug` adds runtime checks, including bounds and integer overflow. [Rails](RAILS.md) can check memory access and explore thread schedules.
+- **Tests live with the code.** `strata test` runs named test blocks. `--debug` adds runtime checks, including bounds and integer overflow. [Rails](REFERENCE.md#12-rails-strata-rails) checks memory access, races and lock order, runs the real program against a guarded heap, reads the code for dropped resources and shared state, and finds lines no test would notice changing.
 
 ## Examples
 
@@ -86,7 +86,7 @@ Browse [all examples](examples/), the [standard library](std/) or the [kits](kit
 | If you want to… | Start here |
 | --- | --- |
 | Learn the syntax or look up a type | [Language reference](REFERENCE.md) · [Specification](SPEC.md) |
-| Build, test or inspect a program | [Toolchain guide](docs/toolchain.md) · [Rails](RAILS.md) |
+| Build, test or inspect a program | [Toolchain guide](docs/toolchain.md) · [Rails](REFERENCE.md#12-rails-strata-rails) |
 | Call Windows APIs | [Windows and Vulkan bindings](docs/windows.md) |
 | Build a desktop app | [Windows and controls](docs/desktop.md) · [Fonts, text layout and editing](docs/text.md) |
 | Explore the compiler | [Compiler source](src/) · [Compiler examples in Strata](docs/compiler-examples.md) · [Tooling design](TOOLING.md) |

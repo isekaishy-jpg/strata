@@ -57,7 +57,12 @@ up type AdaptivePlayer = {
     // One PolySynth per layer so pre-master stems sum additively!
     synths: [6]seng.PolySynth,
     alloc: mem.Allocator,
+    // Each layer's block, rendered in one call per synth (stereo, up to BLOCK frames).
+    stems: [6][512]f32 = [[0.0; 512]; 6],
 }
+
+// Frames rendered per synth call at most; blocks also end at each sequencer step.
+let BLOCK: i64 = 256
 
 up fn AdaptivePlayer.init(alloc: mem.Allocator, sr: i64, bpm: f64) -> AdaptivePlayer {
     let g = state_gains(MusicState.Explore)
@@ -199,29 +204,37 @@ fn AdaptivePlayer.dispatch_step(self: *AdaptivePlayer, step: i64) {
 }
 
 /// Render `frames` interleaved stereo F32 frames (exact sample-accurate stepping,
-/// 100% additive across `layer_mask`!).
+/// 100% additive across `layer_mask`!). Each layer's synth renders whole blocks that end at the
+/// next sequencer step, so notes still start on their exact frame; the layer gains glide per sample.
 up fn AdaptivePlayer.render_frames(self: *AdaptivePlayer, out: *f32, frames: i64) {
     let smooth = 1.0 - m.exp(-1.0 / (0.35 * (self.sr as f64)))
-    var tmp: [2]f32 = [0.0; 2]
-    loop i in 0..frames {
+    var done: i64 = 0
+    loop done < frames {
         loop self.sample_cursor >= self.next_step_frame {
             self.dispatch_step(self.step_idx)
             self.step_idx += 1
             self.next_step_frame = self.step_frame(self.step_idx)
         }
-        var sum_l = 0.0
-        var sum_r = 0.0
-        loop k in 0..MAX_LAYERS {
-            self.layer_cur[k] += (self.layer_target[k] - self.layer_cur[k]) * smooth
-            let inc = (self.layer_mask < 0) || ((self.layer_mask & (1 << k)) != 0)
-            self.synths[k].render_frames(&tmp[0], 1, self.sample_cursor)
-            if inc {
-                sum_l += (tmp[0] as f64) * self.layer_cur[k]
-                sum_r += (tmp[1] as f64) * self.layer_cur[k]
+        var n = frames - done
+        let to_step = self.next_step_frame - self.sample_cursor
+        if to_step < n { n = to_step }
+        if n > BLOCK { n = BLOCK }
+        loop k in 0..MAX_LAYERS { self.synths[k].render_frames(&self.stems[k][0], n, self.sample_cursor) }
+        loop i in 0..n {
+            var sum_l = 0.0
+            var sum_r = 0.0
+            loop k in 0..MAX_LAYERS {
+                self.layer_cur[k] += (self.layer_target[k] - self.layer_cur[k]) * smooth
+                let inc = (self.layer_mask < 0) || ((self.layer_mask & (1 << k)) != 0)
+                if inc {
+                    sum_l += (self.stems[k][i * 2] as f64) * self.layer_cur[k]
+                    sum_r += (self.stems[k][i * 2 + 1] as f64) * self.layer_cur[k]
+                }
             }
+            out[(done + i) * 2] = (sum_l * 0.55) as f32
+            out[(done + i) * 2 + 1] = (sum_r * 0.55) as f32
+            self.sample_cursor += 1
         }
-        out[i * 2] = (sum_l * 0.55) as f32
-        out[i * 2 + 1] = (sum_r * 0.55) as f32
-        self.sample_cursor += 1
+        done += n
     }
 }

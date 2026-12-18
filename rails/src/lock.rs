@@ -1,5 +1,5 @@
 //! Rails runs exactly the IR its compiler makes and checks exactly the `std` that compiler uses, so
-//! it refuses a compiler from another build (RAILS.md, "A tool of its own"). Both programs carry
+//! it refuses a compiler from another build (REFERENCE.md §12, "A tool of its own"). Both programs carry
 //! the build of the compiler's library they were made from (`strata::BUILD`, a hash of its source).
 //!
 //! Started by `strata rails`, rails is told that compiler's build. Started on its own, it asks the

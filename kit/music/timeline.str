@@ -23,6 +23,7 @@ up type Error =
     | InvalidScore
 
 up type Event = {
+    input_channel: i64 = -1,
     order: i64 = 0,
     stolen: bool = false,
     until: i64 = 0,
@@ -197,17 +198,10 @@ fn before(a: Event, b: Event) -> bool {
     if a.frame != b.frame {
         return a.frame < b.frame
     }
-    if a.kind != b.kind {
-        if a.kind == 2 || b.kind == 2 {
-            return a.kind == 2
-        }
-        return a.kind == 0
-    }
-    if a.on != b.on {
-        return !a.on
-    }
-    // Controller resets must precede the next repetition's initial state.
-    if a.kind == 2 && a.id == b.id { return a.order < b.order }
+    let left = score.event_priority(a.kind == 2,a.kind == 0,a.on)
+    let right = score.event_priority(b.kind == 2,b.kind == 0,b.on)
+    if left != right { return left < right }
+    if a.kind != 0 { return a.order < b.order }
     return a.id < b.id
 }
 
@@ -279,7 +273,7 @@ up fn prepare(a: mem.Allocator, piece: *score.Score, sr: i64, mask: i64, bank: p
     }
     loop i in 0..piece.meters.len {
         let meter = piece.meters.ptr[i]
-        if meter.numerator < 1 || meter.numerator > 1024 || meter.denominator < 1 || meter.denominator > 1024 {
+        if meter.numerator < 1 || meter.numerator > 1024 || meter.denominator < 1 || meter.denominator > 1024 || meter.tick < 0 || i > 0 && meter.tick < piece.meters.ptr[i-1].tick {
             return err(Error.InvalidScore)
         }
     }
@@ -321,11 +315,7 @@ up fn prepare(a: mem.Allocator, piece: *score.Score, sr: i64, mask: i64, bank: p
             }
             continue
         }
-        let library = bank.library
-        if library == null {
-            return err(Error.MissingInstrument)
-        }
-        let p = if bank.override_track == i && bank.program != null { bank.program } else { library.find(tr.instrument) }
+        let p = bank.binding(i, tr.instrument)
         if p == null {
             return err(Error.MissingInstrument)
         }
@@ -472,7 +462,7 @@ up fn prepare(a: mem.Allocator, piece: *score.Score, sr: i64, mask: i64, bank: p
         if t.tick < q.start_tick || t.tick > q.start_tick + q.dur_tick {
             return err(Error.InvalidControl)
         }
-        plan.events.push(Event { kind: 1, frame: piece.tick_to_frame(t.tick, sr), track: t.track, id: found + 1, a: t.cents, b: t.pressure, c: t.timbre })
+        plan.events.push(Event { kind: 1, order: j, frame: piece.tick_to_frame(t.tick, sr), track: t.track, id: found + 1, a: t.cents, b: t.pressure, c: t.timbre })
     }
     loop j in 0..piece.pedals.len {
         let p = piece.pedals.ptr[j]
@@ -701,6 +691,7 @@ fn Plan.sound(self: *Plan, ev: Event, bank: perf.Bank, mechanical: bool) {
             return
         }
         var p = perf.resolve(bank, tr.idx, ev.gesture)
+        p.input_channel = ev.input_channel
         if ev.id >= 10000000 && p.priority == 0 {
             p.priority = 1
         }
@@ -732,6 +723,7 @@ fn Plan.sound(self: *Plan, ev: Event, bank: perf.Bank, mechanical: bool) {
             continue
         }
         var p = perf.apply(layer.voice, ev.gesture)
+        p.input_channel = ev.input_channel
         if state.attack[i] >= 0.0 {
             p.amp_env.attack_s = state.attack[i]
         }
@@ -769,18 +761,8 @@ fn Plan.sound(self: *Plan, ev: Event, bank: perf.Bank, mechanical: bool) {
             p.voice_group = ev.track * 8 + layer.group
             p.group_limit = layer.budget
             p.choke_tag = layer.choke
-            let voices = self.synth.voices
-            if layer.chokes != 0 && voices != null {
-                loop j in 0..self.synth.max_voices {
-                    let other = &voices[j]
-                    if other.active && other.track_id / 8 == ev.track && other.note_id != ev.id && other.patch.choke_tag >= 0 && (layer.chokes & 1 << other.patch.choke_tag) != 0 {
-                        if other.stolen_fade <= 0.0 {
-                            other.stolen_fade = 1.0
-                        }
-                        other.stolen_step = 1000.0 / (self.synth.sr as f64 * layer.choke_ms)
-                    }
-                }
-            }
+            p.choke_mask = layer.chokes
+            p.choke_ms = layer.choke_ms
         }
         p.source = layer.samples
         p.rotation = &state.rr[i * 16]
@@ -987,14 +969,33 @@ fn Plan.dispatch(self: *Plan, input: Event, bank: perf.Bank) {
     self.sound(ev, bank, false)
 }
 
-up fn Plan.live_key(self: *Plan, bank: perf.Bank, track: i64, handle: i64, key: i64, velocity: f64, down: bool, lift: f64) {
+up fn Plan.silence_channel(self: *Plan, ch: i64) {
+    if ch < 0 || ch >= 16 { return }
+    var n = 0
+    loop i in 0..self.used {
+        if self.keys[i].input_channel == ch {
+            if !self.keys[i].held { self.deferred -= 1 }
+        } else {
+            self.keys[n] = self.keys[i]
+            n += 1
+        }
+    }
+    self.used = n
+    self.synth.silence_channel(ch)
+}
+
+up fn Plan.channel_key(self: *Plan, bank: perf.Bank, track: i64, handle: i64, key: i64, velocity: f64, down: bool, lift: f64, ch: i64) {
     if track < 0 || track >= self.count || !self.tracks[track].enabled || key < 0 || key > 127 || handle < 1 || handle > 1000000 || !d.is_finite(velocity) || !d.is_finite(lift) {
         return
     }
     if track < 63 {
         self.listen_mask |= 1 << track
     }
-    self.dispatch(Event { frame: self.frame + self.monitor_frames, track: track, id: 10000000 + handle + track * 1000000, lift: d.clamp(lift, 0.0, 1.0), pitch: key, velocity: d.clamp(velocity, 0.0, 1.0), on: down && velocity > 0.0 }, bank)
+    self.dispatch(Event { input_channel: ch, frame: self.frame + self.monitor_frames, track: track, id: 10000000 + handle + track * 1000000, lift: d.clamp(lift, 0.0, 1.0), pitch: key, velocity: d.clamp(velocity, 0.0, 1.0), on: down && velocity > 0.0 }, bank)
+}
+
+up fn Plan.live_key(self: *Plan, bank: perf.Bank, track: i64, handle: i64, key: i64, velocity: f64, down: bool, lift: f64) {
+    self.channel_key(bank, track, handle, key, velocity, down, lift, -1)
 }
 
 /// Render-thread MIDI input. Pass the same positive handle and attack velocity at key-up.
@@ -1407,11 +1408,22 @@ fn Plan.step(self: *Plan, bank: perf.Bank, outputs: ?*d.Stereo, playing: bool) -
 
 up fn Plan.tick(self: *Plan, bank: perf.Bank, outputs: ?*d.Stereo, playing: bool) -> d.Stereo {
     self.synth.sample_bank = bank.samples
-    if !self.primed {
+    // A stationary monitor must not consume the arrangement's preroll.
+    if !self.primed && playing {
         loop i in 0..self.latency {
             let _ = self.step(bank, null, playing)
         }
         self.primed = true
     }
     return self.step(bank, outputs, playing)
+}
+
+/// Live keys have their own clock. Keep the arrangement and its preroll
+/// parked even if the monitor is the only renderer running.
+up fn Plan.monitor(self:*Plan,bank:perf.Bank,outputs:?*d.Stereo)->d.Stereo {
+    let cursor = self.frame
+    let y = self.tick(bank,outputs,false)
+    self.monitor_frames += self.frame-cursor
+    self.frame = cursor
+    return y
 }

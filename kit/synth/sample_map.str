@@ -1,0 +1,420 @@
+//! Bank ownership, region selection and per-note playback.
+use std.math as m
+use std.mem
+use core
+use kit.synth.sample_data.SampleData
+
+// -----------------------------------------------------------------------------
+// Sampler Regions, Loop Modes, Slice Maps & Bank
+
+up type LoopMode = | OneShot | Forward | PingPong
+
+up type SampleRegion = {
+    group:i64=0,
+    blend_in:f64=0.0,
+    blend_out:f64=0.0,
+    tracking:f64=1.0,
+    filter_hz:f64=0.0,
+    attack:f64=0.0,
+    release:f64=0.0,
+    reverse:bool=false,
+    sustain:bool=false,
+    weight:f64=1.0,unique:bool=false,weighted:bool=false,linked:bool=false,
+    sample_idx: i64 = 0,
+    key_lo: i64 = 0,
+    key_hi: i64 = 127,
+    root_key: i64 = 60,
+    vel_lo: f64 = 0.0,
+    vel_hi: f64 = 1.0,
+    rr_group: i64 = 0,
+    rr_index: i64 = 0,
+    start_frame: i64 = 0,
+    end_frame: i64 = -1,    // -1 = full sample length
+    loop_mode: LoopMode = LoopMode.OneShot,
+    loop_start: i64 = 0,
+    loop_end: i64 = 0,
+    leading:f64=0.0,trailing:f64=0.0,
+    crossfade:i64=0,
+    quality:i64=1,
+    gain: f64 = 1.0,
+    pan: f64 = 0.0,
+    tune_cents: f64 = 0.0,
+}
+
+up let MAX_SAMPLES: i64 = 32
+up let MAX_REGIONS: i64 = 64
+up let MAX_SLICES: i64 = 64
+
+up type SampleBank = {
+    layered:bool=false,
+    samples: [32]SampleData,
+    sample_count: i64 = 0,
+    regions: [64]SampleRegion = [SampleRegion {}; 64],
+    region_count: i64 = 0,
+    rr_counters: [16]i64 = [0; 16],
+    slices: [64]i64 = [0; 64], // frame offsets for slice map
+    slice_count: i64 = 0,
+    alloc: mem.Allocator,
+}
+
+up fn SampleBank.init(alloc: mem.Allocator) -> SampleBank {
+    var b = SampleBank {
+        samples: [SampleData { alloc: alloc }; 32],
+        alloc: alloc,
+    }
+    return b
+}
+
+up fn SampleBank.free(self: *SampleBank) {
+    loop i in 0..self.sample_count {
+        self.samples[i].free()
+    }
+    self.sample_count = 0
+    self.region_count = 0
+}
+
+up fn SampleBank.add_sample(self: *SampleBank, sd: SampleData) -> i64 {
+    if self.sample_count >= MAX_SAMPLES { return -1 }
+    let idx = self.sample_count
+    self.samples[idx] = sd
+    self.sample_count += 1
+    return idx
+}
+
+up fn SampleBank.add_region(self: *SampleBank, reg: SampleRegion) -> i64 {
+    if self.region_count >= MAX_REGIONS { return -1 }
+    let idx = self.region_count
+    self.regions[idx] = reg
+    self.region_count += 1
+    return idx
+}
+
+/// Automatically slice a sample into `count` equal regions mapped chromatically starting at `base_key`.
+up fn SampleBank.add_equal_slices(self: *SampleBank, sample_idx: i64, base_key: i64, count: i64) {
+    if sample_idx < 0 || sample_idx >= self.sample_count || count <= 0 { return }
+    let total = self.samples[sample_idx].frames
+    let step = total / count
+    self.slice_count = 0
+    loop i in 0..count {
+        if i >= MAX_SLICES || self.region_count >= MAX_REGIONS { break }
+        let s0 = i * step
+        let s1 = if i == count - 1 { total } else { (i + 1) * step }
+        self.slices[i] = s0
+        self.slice_count += 1
+        let _ = self.add_region(SampleRegion {
+            sample_idx: sample_idx,
+            key_lo: base_key + i,
+            key_hi: base_key + i,
+            root_key: base_key + i,
+            start_frame: s0,
+            end_frame: s1,
+            loop_mode: LoopMode.OneShot,
+        })
+    }
+}
+
+// Select in take order for both ordinary voices and mic layers. Equal
+// take numbers keep authoring order. A negative layer uses the first
+// matching round-robin group, as in banks without explicit mic layers.
+fn SampleBank.candidates(self:*SampleBank,key:i64,vel:f64,layer:i64,indices:*i64)->i64 {
+    var count = 0
+    var group = 0
+    loop i in 0..self.region_count {
+        let r = &self.regions[i]
+        if layer >= 0 && r.group != layer {continue}
+        if key < r.key_lo || key > r.key_hi || vel < r.vel_lo || vel > r.vel_hi {continue}
+        if count == 0 {group = r.rr_group}
+        if layer < 0 && r.rr_group != group {continue}
+        var j = count
+        loop j > 0 && self.regions[indices[j-1]].rr_index > r.rr_index {
+            indices[j] = indices[j-1]
+            j -= 1
+        }
+        indices[j] = i
+        count += 1
+    }
+    return count
+}
+
+up fn SampleBank.select_with(self: *SampleBank, key: i64, vel: f64, counters:*i64) -> i64 {
+    var matches: [64]i64 = [0; 64]
+    let n = self.candidates(key,vel,-1,&matches[0])
+    if n == 0 { return -1 }
+    if n == 1 { return matches[0] }
+    let group = self.regions[matches[0]].rr_group
+    let g = if group >= 0 && group < 16 { group } else { 0 }
+    let pick = (counters[g] & 0xFFFFFFFF) % n
+    counters[g] += 1
+    return matches[pick]
+}
+
+up fn SampleBank.select_region(self: *SampleBank, key:i64, vel:f64) -> i64 {
+    return self.select_with(key,vel,&self.rr_counters[0])
+}
+
+/// Playback cursor for one active sampler voice.
+up type SamplerCursor = {
+    held:core.Stereo=core.Stereo{},
+    continuity:f64=1.0,
+    late:i64=0,reader:i64= -1,
+    released:bool=false,
+    region_idx: i64 = -1,
+    pos: f64 = 0.0,
+    rate: f64 = 1.0,
+    dir: f64 = 1.0,
+    done: bool = true,
+}
+
+fn SampleRegion.end_limit(r: *SampleRegion, frames: i64) -> i64 {
+    return if r.end_frame > 0 && r.end_frame <= frames { r.end_frame } else { frames }
+}
+
+fn SampleRegion.loop_first(r: *SampleRegion, end: i64) -> i64 {
+    return if r.loop_start >= r.start_frame && r.loop_start < end { r.loop_start } else { r.start_frame }
+}
+
+fn SampleRegion.loop_stop(r: *SampleRegion, end: i64) -> i64 {
+    return if r.loop_end > r.loop_first(end) && r.loop_end <= end { r.loop_end } else { end }
+}
+
+up fn SamplerCursor.start(self: *SamplerCursor, bank: *SampleBank, region_idx: i64, key: i64, output_sr: f64) {
+    if region_idx < 0 || region_idx >= bank.region_count {
+        self.done = true
+        return
+    }
+    let r = bank.regions[region_idx]
+    if r.sample_idx < 0 || r.sample_idx >= bank.sample_count {
+        self.done = true
+        return
+    }
+    let sd = &bank.samples[r.sample_idx]
+    let end = r.end_limit(sd.frames)
+    if r.start_frame < 0 || r.start_frame >= end || !(output_sr > 0.0) ||
+       r.loop_mode != LoopMode.OneShot && !(r.loop_stop(end) as f64 - r.trailing > r.loop_first(end) as f64 + r.leading) {
+        self.done = true
+        return
+    }
+    let semi = (key - r.root_key) as f64*r.tracking + r.tune_cents / 100.0
+    self.held=core.Stereo{}
+    self.continuity=1.0
+    self.late=0
+    self.released=false
+    self.region_idx = region_idx
+    let disk=sd.stream;self.reader=if disk==null{ -1}else{disk.reader()}
+    self.pos = r.start_frame as f64
+    self.rate = m.pow_f64(2.0, semi / 12.0) * (sd.sample_rate as f64) / output_sr
+    self.dir = 1.0
+    if r.reverse {
+        self.dir= -1.0
+        self.pos = if r.loop_mode == LoopMode.OneShot { (end - 1) as f64 } else { (r.loop_stop(end) - 1) as f64 - r.trailing }
+    }
+    self.done = false
+}
+
+up fn SamplerCursor.next(self: *SamplerCursor, bank: *SampleBank) -> core.Stereo {
+    if self.done || self.region_idx < 0 { return core.Stereo {} }
+    var r = bank.regions[self.region_idx]
+    if self.released && r.sustain {r.loop_mode=LoopMode.OneShot}
+    let sd = &bank.samples[r.sample_idx]
+    let end_f = r.end_limit(sd.frames)
+    if end_f<=0 || self.pos<0.0 || self.pos>=end_f as f64 {self.done=true;return core.Stereo {}}
+    let first = r.loop_first(end_f)
+    let stop = r.loop_stop(end_f)
+    let looping=r.loop_mode!=LoopMode.OneShot
+    let ls=first as f64+r.leading
+    let le=stop as f64-r.trailing
+    let fractional=r.leading!=0.0 || r.trailing!=0.0
+    let start=if looping && self.pos>=first as f64 && first>r.start_frame{first}else{r.start_frame}
+    var out=sd.slice(self.pos,self.rate,r.quality,start,if looping{stop}else{end_f},r.loop_mode==LoopMode.Forward && r.crossfade==0 && start==first && !fractional)
+    let fade=if r.loop_mode==LoopMode.Forward && r.crossfade>0 && r.crossfade as f64<=(le-ls)*0.5{r.crossfade}else{0}
+    if fade>0 && self.dir<0.0 && self.pos<ls+fade as f64 && self.pos>=ls {
+        let t=self.pos-ls
+        let b=sd.slice(le-fade as f64+t,self.rate,r.quality,first,stop,false)
+        let u=core.smoothstep(t/fade as f64)
+        out=core.Stereo{l:core.lerp(b.l,out.l,u),r:core.lerp(b.r,out.r,u)}
+    }else if fade>0 && self.dir>0.0 && self.pos>=le-fade as f64 {
+        let t=self.pos-(le-fade as f64)
+        let b=sd.slice(ls+t,self.rate,r.quality,first,stop,false)
+        let u=core.smoothstep(t/fade as f64)
+        out=core.Stereo{l:core.lerp(out.l,b.l,u),r:core.lerp(out.r,b.r,u)}
+    }
+    let once=r.loop_mode==LoopMode.OneShot
+    let last=if once {(end_f-1) as f64} else {le-1.0}
+    if fade==0 && self.pos>last as f64 {
+        let a=sd.read_interp(last as f64)
+        if r.loop_mode==LoopMode.Forward {
+            let b=sd.read_interp(ls)
+            let k=self.pos-last as f64
+            out=core.Stereo {l:core.lerp(a.l,b.l,k),r:core.lerp(a.r,b.r,k)}
+        } else {out=a}
+    }
+    let stream=sd.stream
+    if stream!=null {
+        stream.follow(self.reader,self.pos as i64,self.dir*self.rate,start,if looping {stop}else{end_f},looping)
+        if !stream.ready(self.pos as i64) {
+            self.late+=1
+            self.continuity=m.max_f64(0.0,self.continuity-0.015625)
+            out=core.Stereo{l:self.held.l*self.continuity,r:self.held.r*self.continuity}
+        }else{
+            self.continuity=m.min_f64(1.0,self.continuity+0.015625)
+            self.held=out
+            out.l*=self.continuity
+            out.r*=self.continuity
+        }
+    }
+    self.pos+=self.rate*self.dir
+    if once {
+        if self.pos>=end_f as f64 || self.pos<r.start_frame as f64 {self.done=true}
+    } else if r.loop_mode==LoopMode.Forward {
+        let span=le-ls-fade as f64
+        if self.dir<0.0 && self.pos<ls {self.pos-=span*m.floor((self.pos-ls)/span)}
+        if self.pos>=le {self.pos-=span*m.floor((self.pos-ls-fade as f64)/span)}
+    } else if self.pos>=last as f64 || (self.dir<0.0 && self.pos<=ls) {
+        let width=last-ls
+        if width<=0.0 {self.pos=ls} else {
+            let travel=(self.pos-ls)*self.dir
+            let u=travel-2.0*width*m.floor(travel/(2.0*width))
+            self.pos=ls+if u<width {u} else {2.0*width-u}
+            self.dir=if u<width {1.0} else {-1.0}
+        }
+    }
+    let pan=core.clamp(r.pan,-1.0,1.0)
+    return core.Stereo {l:out.l*r.gain*(1.0-m.max_f64(pan,0.0)),r:out.r*r.gain*(1.0+m.min_f64(pan,0.0))}
+}
+
+// -----------------------------------------------------------------------------
+/// Release a sustain loop only once the voice envelope is actually released.
+up fn SamplerCursor.play(self: *SamplerCursor, bank: *SampleBank, rate: f64, lift: bool) -> core.Stereo {
+    self.released = lift
+    self.rate = rate
+    return self.next(bank)
+}
+
+/// The same take index is selected across mic positions. Each group has a
+/// private cursor and envelope. A velocity crossfade uses adjacent groups.
+up type Zone={
+    head:SamplerCursor=SamplerCursor{},
+    gain:f64=0.0,
+    target:f64=0.0,
+    blend:core.JoinRamp=core.JoinRamp{},
+    base:f64=1.0,
+    level:f64=0.0,
+    left:core.Svf=core.Svf{},
+    right:core.Svf=core.Svf{},
+}
+up type Zones={
+    voices:[8]Zone=[Zone{};8],
+    count:i64=0,
+    done:bool=false,
+}
+fn blend_gain(r: *SampleRegion, vel: f64) -> f64 {
+    var gain = 1.0
+    if r.blend_in > 0.0 { gain *= m.sqrt(core.clamp((vel-r.vel_lo)/r.blend_in,0.0,1.0)) }
+    if r.blend_out > 0.0 { gain *= m.sqrt(core.clamp((r.vel_hi-vel)/r.blend_out,0.0,1.0)) }
+    return gain
+}
+
+// Keep the selected takes and their playback positions during legato.
+up fn Zones.revoice(self: *Zones, b: *SampleBank, vel: f64) {
+    loop i in 0..self.count {
+        let z = &self.voices[i]
+        if z.head.done { continue }
+        z.target = blend_gain(&b.regions[z.head.region_idx], vel)
+        z.blend.begin(z.gain, z.target)
+    }
+}
+
+up fn Zones.start(self:*Zones,b:*SampleBank,key:i64,vel:f64,sr:f64,rr:*i64){
+    self.count=0
+    self.done=false
+    var used=0
+    var take=[-1;16];var latest=[-1;16]
+    var indices = [0;64]
+    loop group in 0..8 {
+        let count = b.candidates(key,vel,group,&indices[0])
+        if count == 0 {continue}
+        let lead = &b.regions[indices[0]]
+        let id = lead.rr_group
+        if id<0 || id>=16 {continue}
+        let seq = rr[id]&0xFFFFFFFF
+        let prior = (rr[id]>>32)-1
+        var pick = -1
+        if lead.linked && take[id]>=0 {
+            loop j in 0..count {
+                let index = indices[j]
+                if b.regions[index].rr_index==take[id] {pick=index;break}
+            }
+        } else {
+            var weighted = lead.weighted
+            var total = 0.0
+            loop j in 0..count {
+                let index = indices[j]
+                if lead.unique && count>1 && index==prior {continue}
+                let weight = b.regions[index].weight
+                if weight!=1.0 {weighted=true}
+                total+=weight
+            }
+            if weighted && total>0.0 {
+                var rng=core.NoiseGen.init((seq+1) as u64 *% 0x9E3779B97F4A7C15+id as u64)
+                var point=total*rng.unit()
+                loop j in 0..count {
+                    let index = indices[j]
+                    if lead.unique && count>1 && index==prior {continue}
+                    point-=b.regions[index].weight
+                    pick=index
+                    if point<0.0 {break}
+                }
+            } else {
+                pick=indices[seq%count]
+                if lead.unique && count>1 && pick==prior {pick=indices[(seq+1)%count]}
+            }
+        }
+        if pick<0{continue}
+        used=used | (1<<id)
+        let r=&b.regions[pick]
+        if latest[id]<0{latest[id]=pick}
+        if lead.linked{take[id]=r.rr_index}
+        let z=&self.voices[self.count]
+        z.*=Zone{gain:blend_gain(r,vel)}
+        z.head.start(b,pick,key,sr)
+        z.base=z.head.rate
+        z.target=z.gain
+        self.count+=1
+    }
+    loop i in 0..16 {if (used & (1<<i))!=0 {rr[i]=((latest[i]+1)<<32)|((rr[i]+1)&0xFFFFFFFF)}}
+}
+// The cursor base rate already contains the destination key's tracking.
+// Only movement between keys is scaled. Bends and vibrato remain independent.
+up fn SampleRegion.pitch_ratio(self: *SampleRegion, key_ratio: f64, expression: f64) -> f64 {
+    if key_ratio == 1.0 || self.tracking == 0.0 { return expression }
+    if self.tracking == 1.0 { return key_ratio * expression }
+    if self.tracking == 0.5 { return m.sqrt(key_ratio) * expression }
+    return m.pow_f64(key_ratio, self.tracking) * expression
+}
+
+up fn Zones.next_tracked(self:*Zones,b:*SampleBank,key_ratio:f64,expression:f64,sr:f64,lift:bool)->core.Stereo{
+    var out=core.Stereo{}
+    self.done=true
+    loop i in 0..self.count {
+        let z=&self.voices[i]
+        if z.head.done {continue}
+        let r=&b.regions[z.head.region_idx]
+        var y=z.head.play(b,z.base*r.pitch_ratio(key_ratio,expression),lift)
+        if r.filter_hz>0.0 {
+            y.l=z.left.process(y.l,r.filter_hz,0.71,sr,core.FilterMode.Lowpass)
+            y.r=z.right.process(y.r,r.filter_hz,0.71,sr,core.FilterMode.Lowpass)
+        }
+        if lift && r.release>0.0 {z.level=m.max_f64(0.0,z.level-1.0/(sr*r.release))}else{
+            z.level=if r.attack>0.0 {m.min_f64(1.0,z.level+1.0/(sr*r.attack))}else{1.0}
+        }
+        if z.gain != z.target { z.gain = z.blend.next(z.target, sr) }
+        out.l+=y.l*z.gain*z.level
+        out.r+=y.r*z.gain*z.level
+        if !z.head.done { self.done=false }
+    }
+    return out
+}
+
+up fn Zones.next(self:*Zones,b:*SampleBank,pitch:f64,sr:f64,lift:bool)->core.Stereo{
+    return self.next_tracked(b,1.0,pitch,sr,lift)
+}

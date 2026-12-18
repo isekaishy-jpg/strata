@@ -1,0 +1,111 @@
+use std.mem
+use kit.texture.bc3
+use kit.texture.paint
+use kit.texture.stream
+use std.math as m
+use kit.jobs.pool as jobs
+use kit.texture.recipe as r
+use kit.texture.bake as b
+
+test "all finishes repeat and preserve physical ranges" {
+    loop k in 0..r.COUNT {
+        var p=r.Recipe { kind:k,seed:13,repeat:2 }
+        loop i in 0..17 {
+            let x=i as f64/16.0
+            let a=r.evaluate(&p,x,0.125)
+            let q=r.evaluate(&p,x-1.0,1.125)
+            assert(a.base.r==q.base.r && a.height==q.height && a.detail==q.detail)
+            assert(a.rough>=0.045 && a.rough<=1.0 && a.ao>=0.0 && a.ao<=1.0)
+        }
+    }
+}
+
+test "versioned recipes, content hashes, odd rectangular mips and parallel rows" {
+    var a=mem.Arena.pages(65536)
+    defer a.destroy()
+    let pool=jobs.Pool.new(&mem.heap,2)
+    defer pool.destroy()
+    var p=r.Recipe { kind:r.PAINT,seed:72,wear:0.61 }
+    let bytes=b.encode(&p,&a)
+    assert(b.decode(bytes[0..75])==null)
+    let other=b.decode(bytes)
+    assert(other!=null)
+    assert(other.wear==0.61 && other.seed==72)
+    assert(b.plane_size(17,9)==4*(17*9+8*4+4*2+2+1))
+    let x=b.generate(&p,17,9,&a,null)
+    let y=b.generate(&p,17,9,&a,pool)
+    assert(x!=null && y!=null)
+    let h=b.digest(x.data.ptr[0..x.data.len])
+    assert(h==b.digest(y.data.ptr[0..y.data.len]))
+    p.seed=71
+    let z=b.generate(&p,17,9,&a,pool)
+    assert(z!=null)
+    assert(h!=b.digest(z.data.ptr[0..z.data.len]))
+    let n=x.channel(1)
+    loop i in 0..(n.len/4) {
+        let dx=n[4*i] as f64/127.5-1.0
+        let dy=n[4*i+1] as f64/127.5-1.0
+        let dz=n[4*i+2] as f64/127.5-1.0
+        assert(m.abs_f64(dx*dx+dy*dy+dz*dz-1.0)<0.02)
+    }
+    assert(b.generate(&p,0,9,&a,null)==null)
+    p.relief=0.0/0.0
+    assert(b.generate(&p,2,2,&a,null)==null)
+}
+
+fn striped(p:*r.Recipe,x:f64,y:f64) -> r.Sample {
+    var s=r.evaluate(p,x,y)
+    s.base.r=r.line(x,0.2,0.05)
+    return s
+}
+test "custom program, trim sheet gutters and compressed partial blocks" {
+    var a=mem.Arena.pages(8192)
+    defer a.destroy()
+    var p=r.Recipe {}
+    let x=b.run(striped,&p,7,5,&a,null)
+    let y=b.generate(&p,7,5,&a,null)
+    assert(x!=null && y!=null)
+    let tiles=[x,y]
+    let sheet=b.sheet(tiles[0..2],2,2,&a)
+    assert(sheet!=null)
+    assert(sheet.w==22 && sheet.h==9 && sheet.data[0]==x.data[0] && sheet.data[44]==y.data[0])
+    let rect=b.region(1,2,1,7,5,2)
+    assert(rect[0]>0.5 && rect[2]<0.5)
+    var compressed=[0 as u8;64]
+    assert(bc3.encode(sheet.data[0..140],7,5,compressed[0..64]))
+    assert(compressed[0]>=compressed[1])
+    assert(!bc3.encode(sheet.data[0..140],7,5,compressed[0..63]))
+}
+test "stroke grouping and independent channels" {
+    let raw=paint.create(16,12,15)
+    assert(raw!=null)
+    var c=raw
+    defer c.destroy()
+    var br=paint.Brush { strength:1.0,radius:0.2 }
+    c.begin()
+    c.stamp(&br,0.5,0.5)
+    let i=4*(8*16+8)
+    assert(c.bytes[i+1]==255)
+    br.plane=2; br.channel=2
+    c.stamp(&br,0.5,0.5)
+    assert(c.bytes[c.offset(2)+i+2]==255)
+    assert(c.restore(false) && c.bytes[i+1]==0 && c.bytes[c.offset(2)+i+2]==0)
+    assert(c.restore(true) && c.bytes[i+1]==255)
+    loop mode in 0..5 {
+        br.mode=mode
+        c.begin()
+        c.stamp(&br,0.0,0.0)
+    }
+    assert(c.bytes[c.offset(2)+2]==255)
+}
+test "job admission and lifetime" {
+    let pool=jobs.Pool.new(&mem.heap,2)
+    defer pool.destroy()
+    let p=r.Recipe { seed:17 }
+    assert(stream.start(pool,p,1024,1024,"",65536)==null)
+    let t=stream.start(pool,p,32,32,"",1048576)
+    assert(t!=null)
+    let result=t.wait(pool)
+    assert(t.ready() && result!=null)
+    t.release(pool)
+}

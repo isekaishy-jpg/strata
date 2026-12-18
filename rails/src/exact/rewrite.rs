@@ -1,5 +1,5 @@
 //! What rails knows of a program before it runs: its checked program, with a check put in front of
-//! each read the IR could not tell apart (RAILS.md, "Speed: two engines").
+//! each read the IR could not tell apart (REFERENCE.md §12, "Speed: two engines").
 //!
 //! In the IR a `bool` is any byte, a choice's tag any number, and a pointer any address: the facts
 //! that make a value wrong live in the types, which lowering leaves behind. So rails works from the

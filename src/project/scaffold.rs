@@ -39,6 +39,25 @@ pub fn scaffold_project(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(manifest_path)
 }
 
+/// Scaffold a megakit (MEGAKITS.md): its manifest, with `kind = "megakit"` and one member, `core`,
+/// a kit with a starter module and a test, imported as `kit.<name>.core.core`. Returns the
+/// megakit's manifest's path.
+pub fn scaffold_megakit(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    check_kit_name(name)?;
+    let core = dir.join("core");
+    let src = source_folder(&core, "core.str")?;
+    let manifest_path = dir.join("strata.toml");
+    write(&manifest_path, &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nkind = \"megakit\"\n\n[workspace]\nmembers = [\"core\"]\n"))?;
+    write(&core.join("strata.toml"), "[package]\nname = \"core\"\nkind = \"kit\"\n")?;
+    write(
+        &src.join("core.str"),
+        &format!(
+            "/// Add two numbers. Code that uses this megakit writes `use kit.{name}.core.core` and calls `core.add(a, b)`.\nup fn add(a: i64, b: i64) -> i64 {{\n    return a + b\n}}\n\ntest \"add\" {{\n    assert(add(2, 3) == 5)\n}}\n"
+        ),
+    )?;
+    Ok(manifest_path)
+}
+
 /// Scaffold a kit: a manifest with `kind = "kit"` and a starter module with a test. Returns the
 /// manifest's path. The starter module is `src/core.str`, imported as `kit.<name>.core`.
 pub fn scaffold_kit(dir: &Path, name: &str) -> Result<PathBuf, String> {

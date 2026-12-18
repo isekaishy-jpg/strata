@@ -1,0 +1,28 @@
+The audio in this folder is derived from [VSCO 2 Community Edition](https://github.com/sgossner/VSCO-2-CE/tree/440300901dfe9275fd84e0b7763af1f8443ae62e) by Versilian Studios, CC0. The takes are trimmed, filtered, faded and resampled at 48 kHz.
+
+- 1580.wav from Strings/Cello Section/spic/spic_C1_v2_RR1.wav
+- 1581.wav from Strings/Cello Section/spic/spic_C1_v2_RR2.wav
+- 1596.wav from Strings/Cello Section/spic/spic_E1_v2_RR1.wav
+- 1597.wav from Strings/Cello Section/spic/spic_E1_v2_RR2.wav
+- 1612.wav from Strings/Cello Section/spic/spic_G1_v2_RR1.wav
+- 1613.wav from Strings/Cello Section/spic/spic_G1_v2_RR2.wav
+- 1572.wav from Strings/Cello Section/spic/spic_B1_v2_RR1.wav
+- 1573.wav from Strings/Cello Section/spic/spic_B1_v2_RR2.wav
+- 1588.wav from Strings/Cello Section/spic/spic_D2_v2_RR1.wav
+- 1589.wav from Strings/Cello Section/spic/spic_D2_v2_RR2.wav
+- 1604.wav from Strings/Cello Section/spic/spic_F2_v2_RR1.wav
+- 1605.wav from Strings/Cello Section/spic/spic_F2_v2_RR2.wav
+- 1568.wav from Strings/Cello Section/spic/spic_A2_v2_RR1.wav
+- 1569.wav from Strings/Cello Section/spic/spic_A2_v2_RR2.wav
+- 1584.wav from Strings/Cello Section/spic/spic_C3_v2_RR1.wav
+- 1585.wav from Strings/Cello Section/spic/spic_C3_v2_RR2.wav
+- 1600.wav from Strings/Cello Section/spic/spic_E3_v2_RR1.wav
+- 1601.wav from Strings/Cello Section/spic/spic_E3_v2_RR2.wav
+- 1616.wav from Strings/Cello Section/spic/spic_G3_v2_RR1.wav
+- 1617.wav from Strings/Cello Section/spic/spic_G3_v2_RR2.wav
+- 1576.wav from Strings/Cello Section/spic/spic_B3_v2_RR1.wav
+- 1577.wav from Strings/Cello Section/spic/spic_B3_v2_RR2.wav
+- 1592.wav from Strings/Cello Section/spic/spic_D4_v2_RR1.wav
+- 1593.wav from Strings/Cello Section/spic/spic_D4_v2_RR2.wav
+- 1608.wav from Strings/Cello Section/spic/spic_F4_v2_RR1.wav
+- 1609.wav from Strings/Cello Section/spic/spic_F4_v2_RR2.wav

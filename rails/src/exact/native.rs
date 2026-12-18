@@ -1,4 +1,4 @@
-//! `--native-calls` (RAILS.md, R1): a foreign call rails has no shim for, made for real. Rails'
+//! `--native-calls` (REFERENCE.md §12): a foreign call rails has no shim for, made for real. Rails'
 //! memory is its own, so each block the call is handed (an argument that is an address in one) is
 //! copied into real memory for the call, the argument pointing into the copy, and copied back once
 //! it returns; from then on the block counts as written, and the report lists it as handed to

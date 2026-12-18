@@ -1,0 +1,99 @@
+//! Musical grid for runtime scheduling. Only the score's timing is retained.
+//! The renderer publishes jumps in audible frames. Readers never touch the
+//! mutable transport, borrow the source document, or allocate on a query.
+use std.atomic
+use std.mem
+use std.vec
+use kit.music.score
+
+type Segment = { tick:i64, seconds:f64, bpm:f64 }
+
+up type Clock = {
+    alloc: mem.Allocator,
+    ppq: i64,
+    tempos: vec.Vec[Segment],
+    meters: vec.Vec[score.MeterEvent],
+    rate: i64,
+    length: i64,
+    looping: bool,
+    version: i64 = 0,
+    previous: i64 = 0,
+    edge: i64 = 0,
+    offset: i64 = 0,
+}
+
+up fn prepare(a:mem.Allocator, source:*score.Score, rate:i64, length:i64, looping:bool)->*Clock {
+    let clock = mem.alloc_array[Clock](a,1)
+    clock[0] = Clock{alloc:a, ppq:source.ppq, rate:rate, length:length, looping:looping,
+        tempos:vec.Vec.new[Segment](a), meters:vec.Vec.new[score.MeterEvent](a)}
+    var seconds = 0.0
+    var tick = 0
+    var bpm = 120.0
+    loop i in 0..source.tempos.len {
+        let change = source.tempos.ptr[i]
+        if i>0 && change.tick>tick {
+            seconds += score.segment_seconds(change.tick-tick,source.ppq,bpm)
+            tick = change.tick
+        }
+        bpm = change.bpm
+        clock.tempos.push(Segment{tick:tick, seconds:seconds, bpm:bpm})
+    }
+    loop i in 0..source.meters.len {clock.meters.push(source.meters.ptr[i])}
+    return clock
+}
+up fn Clock.free(self:*Clock) {
+    let a = self.alloc
+    self.tempos.free()
+    self.meters.free()
+    mem.free_array[Clock](a,self,1)
+}
+
+// Prefix times remain unrounded until the final conversion. The normal
+// score and the prepared map integrate the same quarter-note segments.
+up fn Clock.tick_to_frame(self:*Clock,tick:i64,sr:i64)->i64 {
+    if tick<=0 || self.tempos.len==0 {return 0}
+    var lo=0
+    var hi=self.tempos.len
+    loop hi-lo>1 {
+        let mid=(hi+lo)/2
+        if self.tempos.ptr[mid].tick<=tick {lo=mid} else {hi=mid}
+    }
+    let t=self.tempos.ptr[lo]
+    let seconds=t.seconds+score.segment_seconds(tick-t.tick,self.ppq,t.bpm)
+    return (seconds*sr as f64+0.5) as i64
+}
+
+// Single writer. Replacing a queued jump retains the currently audible origin.
+up fn Clock.jump(self:*Clock, now:i64, edge:i64, target:i64) {
+    let _ = atomic.fetch_add(&self.version,1,atomic.Order.SeqCst)
+    if edge == 0 {
+        atomic.store(&self.previous,0,atomic.Order.Release)
+    } else if now >= atomic.load(&self.edge,atomic.Order.Acquire) {
+        atomic.store(&self.previous,atomic.load(&self.offset,atomic.Order.Acquire),atomic.Order.Release)
+    }
+    atomic.store(&self.edge,edge,atomic.Order.Release)
+    atomic.store(&self.offset,target-edge,atomic.Order.Release)
+    let _ = atomic.fetch_add(&self.version,1,atomic.Order.SeqCst)
+}
+
+up fn Clock.next(self:*Clock, elapsed:i64, bar:bool)->i64 {
+    if elapsed <= 0 {return 0}
+    var edge = 0
+    var offset = 0
+    loop {
+        let version = atomic.load(&self.version,atomic.Order.SeqCst)
+        if version%2 != 0 {continue}
+        edge = atomic.load(&self.edge,atomic.Order.Acquire)
+        offset = if elapsed < edge {atomic.load(&self.previous,atomic.Order.Acquire)} else {atomic.load(&self.offset,atomic.Order.Acquire)}
+        if version == atomic.load(&self.version,atomic.Order.SeqCst) {break}
+    }
+    if edge == elapsed {return elapsed}
+    var frame = elapsed + offset
+    if self.looping && self.length > 0 {frame = frame % self.length}
+    let tick = score.first_tick[Clock](self,frame,self.rate)
+    let at = score.boundary(&self.meters,self.ppq,tick,bar)
+    var landing = self.tick_to_frame(at,self.rate)
+    if self.looping && landing > self.length {landing = self.length}
+    let next = elapsed + (landing - frame)
+    return if edge > elapsed && edge < next {edge} else {next}
+}

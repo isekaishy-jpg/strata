@@ -5,6 +5,7 @@ use std.math
 use std.mem
 use std.rand
 use std.vec
+use kit.random.key as random_key
 
 up type Point2 = {
     x: f64 = 0.0,
@@ -190,3 +191,70 @@ up fn WeightedTable.draw(wt: *WeightedTable, rng: *rand.Rng) -> i64 {
     }
     return lo
 }
+
+/// One jittered candidate per half-open signed lattice cell. A Matérn
+/// type II thinning compares raw candidates, never their accepted subset.
+/// Filtering by density afterwards gives nested detail levels. Positions
+/// and stable IDs are independent of query order, partitioning and density.
+up type Cells={
+    seed:u64, spacing:f64, separation:f64, density:f64=1.0,
+}
+up type Candidate={id:u64, x:i32,y:i32,point:Point2,rank:u64,level:f64}
+up fn Cells.halo(c:Cells) -> i64 {
+    if !(c.spacing>=1e-9 && c.spacing<=1e12 && c.separation>=0.0 &&
+        c.separation<=c.spacing*4.0 && c.density>=0.0 && c.density<=1.0) {return -1}
+    var width=0
+    loop width as f64*c.spacing<c.separation {width+=1}
+    return width
+}
+fn fraction(bits:u64) -> f64 {
+    // Leave half a 24-bit bin on both sides of the cell boundary.
+    return ((bits>>40) as f64+0.5)/16777216.0
+}
+fn raw_cell(c:Cells,x:i32,y:i32) -> Candidate {
+    let code=x as u32 as u64 | (y as u32 as u64<<32)
+    let id=random_key.Key.from_seed(c.seed).derive(code).value
+    let a=fraction(random_key.mix64(id ^ 0xd6e8feb86659fd93))
+    let b=fraction(random_key.mix64(id ^ 0xa0761d6478bd642f))
+    return Candidate {id:id,x:x,y:y,point:Point2 {x:(x as f64+a)*c.spacing,y:(y as f64+b)*c.spacing},
+        rank:random_key.mix64(id),level:fraction(random_key.mix64(id ^ 0xe7037ed1a0b428db))}
+}
+up fn precedes(a:Candidate,b:Candidate) -> bool {
+    if a.rank!=b.rank {return a.rank<b.rank}
+    return a.x<b.x || (a.x==b.x && a.y<b.y)
+}
+fn winner(c:Cells,a:Candidate,h:i64) -> bool {
+    if a.level>=c.density {return false}
+    let r2=c.separation*c.separation
+    loop j in 0..(h*2+1) {
+        let y=a.y as i64+j-h
+        loop i in 0..(h*2+1) {
+            let x=a.x as i64+i-h
+            if i==h && j==h {continue}
+            let b=raw_cell(c,x as i32,y as i32)
+            if !precedes(b,a) {continue}
+            let dx=a.point.x-b.point.x;let dy=a.point.y-b.point.y
+            if dx*dx+dy*dy<r2 {return false}
+        }
+    }
+    return true
+}
+/// Fails atomically on invalid parameters or insufficient worst-case
+/// capacity. The required halo is sampled on demand and never emitted.
+/// Limiting coordinates to +/- 2^24 cells preserves sub-cell precision.
+up fn Cells.query(c:Cells,x:i64,y:i64,width:i64,height:i64,out:[]Candidate) -> ?i64 {
+    let h=c.halo()
+    if h<0 || width<0 || height<0 || width>16777216 || height>16777216 ||
+        x< -16777216 || y< -16777216 || x>16777216-width || y>16777216-height ||
+        width*height>16777216 || out.len<width*height {return null}
+    if c.density==0.0 || width==0 {return 0}
+    var n=0
+    loop j in 0..height {
+        loop i in 0..width {
+            let a=raw_cell(c,(x+i) as i32,(y+j) as i32)
+            if winner(c,a,h) {out[n]=a;n+=1}
+        }
+    }
+    return n
+}
+

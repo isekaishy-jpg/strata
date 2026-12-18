@@ -5,7 +5,8 @@
 //! - `testing.alloc`, used as `&testing.alloc` wherever a `mem.Allocator` goes, keeps each
 //!   block's size beside it. A free or resize at another size stops the test at once, naming
 //!   both sizes; blocks not given back by the end of the test fail it, with their count and
-//!   bytes. Only the tests that use it pay for the checks.
+//!   bytes. A freed block is held back from the heap until 64 more have been freed or the test
+//!   ends, so a block freed twice is told as such. Only the tests that use it pay for the checks.
 //! - `temp_dir()` gives a folder for the test alone, removed when the test passes and kept, and
 //!   named by `strata test`, when it fails.
 //! - `expect_output(name, got)` compares `got` with `tests/expected/<file>/<name>.txt`, `<file>`
@@ -30,8 +31,8 @@ use std.str
 test use std.sync
 
 // A block's header: its size in the word just below it, the padding before it (at least a
-// header's room, and a multiple of the alignment asked for) in the word below that, and below
-// that whether it is live.
+// header's room, and a multiple of the alignment asked for) in the word below that, below that
+// whether it is live, and below that the alignment asked for.
 let HEADER: u64 = 32
 let LIVE: u64 = 0x5445_5354_4C49_5645
 let FREED: u64 = 0x5445_5354_4652_4545
@@ -55,6 +56,7 @@ up fn Checked.alloc(self: *Checked, size: u64, align: u64) -> ?*u8 {
     ((at - 8) as *u64).* = size
     ((at - 16) as *u64).* = pad
     ((at - 24) as *u64).* = LIVE
+    ((at - 32) as *u64).* = align
     let _ = atomic.fetch_add(&self.blocks, 1, atomic.Order.SeqCst)
     let _ = atomic.fetch_add(&self.bytes, size as i64, atomic.Order.SeqCst)
     return at as *u8
@@ -90,6 +92,29 @@ fn Checked.check(self: *Checked, ptr: *u8, size: u64, what: str) -> u64 {
     return (((ptr as u64) - 16) as *u64).*
 }
 
+// Freed blocks held back from the heap, their headers marked freed, until 64 more have been freed
+// or the test ends (BUG 259): a block given back at once is the heap's to write over, header and
+// all, and a second free of it could not be told from a pointer `testing.alloc` never gave out.
+let HELD: u64 = 64
+var held: [64]u64 = [0; 64]
+var next_held: u64 = 0
+
+// Give a held block back to the heap, by the size, padding and alignment in its header.
+fn release(at: u64) {
+    let size = ((at - 8) as *u64).*
+    let pad = ((at - 16) as *u64).*
+    let align = ((at - 32) as *u64).*
+    mem.heap.free((at - pad) as *u8, size + pad, align)
+}
+
+// Give every held block back to the heap.
+fn release_held() {
+    loop i in 0..64 {
+        let at = atomic.exchange(&held[i], 0 as u64, atomic.Order.SeqCst)
+        if at != 0 { release(at) }
+    }
+}
+
 up fn Checked.resize(self: *Checked, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
     let pad = self.check(ptr, old_size, "resized")
     let base = ((ptr as u64) - pad) as *u8
@@ -100,9 +125,11 @@ up fn Checked.resize(self: *Checked, ptr: *u8, old_size: u64, new_size: u64, ali
 }
 
 up fn Checked.free(self: *Checked, ptr: *u8, size: u64, align: u64) {
-    let pad = self.check(ptr, size, "freed")
+    let _ = self.check(ptr, size, "freed")
     (((ptr as u64) - 24) as *u64).* = FREED
-    mem.heap.free(((ptr as u64) - pad) as *u8, size + pad, align)
+    let slot = atomic.fetch_add(&next_held, 1 as u64, atomic.Order.SeqCst) % HELD
+    let old = atomic.exchange(&held[slot], ptr as u64, atomic.Order.SeqCst)
+    if old != 0 { release(old) }
     let _ = atomic.fetch_sub(&self.blocks, 1, atomic.Order.SeqCst)
     let _ = atomic.fetch_sub(&self.bytes, size as i64, atomic.Order.SeqCst)
 }
@@ -155,6 +182,7 @@ fn read_settings() {
 /// Called by the compiler before test `index` of a program that uses this module.
 up fn begin_test(index: i64) {
     current = index
+    release_held()
     alloc.blocks = 0
     alloc.bytes = 0
     dir_path = null
@@ -163,6 +191,7 @@ up fn begin_test(index: i64) {
 /// Called by the compiler after a test that returned: blocks of `testing.alloc` not given back
 /// fail it, and its folder is removed.
 up fn end_test() {
+    release_held()
     if alloc.blocks != 0 {
         let w = assertion.out()
         let _ = w.write_str("testing.alloc: ")

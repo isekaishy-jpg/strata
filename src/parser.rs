@@ -2170,6 +2170,15 @@ impl Parser {
                 self.advance();
                 // Only a name followed by `(` can be a built-in, so only those look in the table.
                 if matches!(self.kind(), TokenKind::LParen)
+                    && let Some(instead) = crate::builtins::retired(&name)
+                {
+                    return Err(Diagnostic::new(
+                        tok.span,
+                        &self.file_name,
+                        format!("`{name}` is gone: a type's description says it, as {instead}"),
+                    ));
+                }
+                if matches!(self.kind(), TokenKind::LParen)
                     && let Some(def) = crate::builtins::global_named(&name)
                     && def.op != crate::builtins::Builtin::Assert
                 {

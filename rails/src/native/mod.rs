@@ -1,4 +1,4 @@
-//! `native` (RAILS.md, R3; M327): the real program, built with rails' own copies of the `std`
+//! `native` (REFERENCE.md §12; M327): the real program, built with rails' own copies of the `std`
 //! modules that allocate and lock (`rails/std/`, compiled into rails) in place of `std`'s, and
 //! run for real. Rails' `mem` puts every heap block and arena allocation against a guard page and
 //! keeps freed blocks unmapped for a while; rails' `sync` checks who releases a lock and the order
@@ -137,10 +137,11 @@ fn run_exe(exe: &Path, dir: &Path, args: &[String], env: &[(&str, String)], stdi
     Ran { code, out: text(ro.join().unwrap_or_default()), err: text(re.join().unwrap_or_default()) }
 }
 
-/// A run's finding, if rails' `std` stopped it: what the program did, and its stack.
+/// A run's finding, if rails' `std` stopped it (`native`'s, or the compiled engine's): what the
+/// program did, and its stack.
 fn finding(err: &str) -> Option<(String, Vec<Place>)> {
-    let at = err.find("rails native: the program ")?;
-    let line = err[at + "rails native: the program ".len()..].lines().next().unwrap_or("").trim().to_string();
+    let (at, lead) = ["rails native: the program ", "rails compiled: the program "].iter().filter_map(|l| err.find(l).map(|at| (at, l.len()))).min()?;
+    let line = err[at + lead..].lines().next().unwrap_or("").trim().to_string();
     let mut stack = Vec::new();
     if let Some(s) = err[at..].find("the stack, innermost first:") {
         for l in err[at + s..].lines().skip(1) {
@@ -175,13 +176,14 @@ fn report_run(test: Option<(&str, usize, Option<&str>)>, ran: &Ran, replay: Stri
         run.stack = stack;
         return run;
     }
+    // What the test said when it stopped: its last line before the stack `--debug` writes after
+    // it (BUG 263), not the last frame of that stack.
     let said = || {
-        format!("{}{}", ran.out, ran.err)
-            .lines()
-            .rfind(|l| !l.starts_with('\u{2}') && !l.trim().is_empty())
-            .unwrap_or("it stopped the program")
-            .trim()
-            .to_string()
+        let all = format!("{}{}", ran.out, ran.err);
+        let before = all.split("the stack, innermost first:").next().unwrap_or(&all).to_string();
+        // An assert's explanation follows it indented (`  1 + 1: 2`): the line that says what stopped is the last one written at the start of a line.
+        let said = |l: &&str| !l.starts_with('\u{2}') && !l.trim().is_empty();
+        before.lines().filter(said).rfind(|l| !l.starts_with(' ')).or_else(|| before.lines().rfind(said)).unwrap_or("it stopped the program").trim().to_string()
     };
     run.status = match (ran.code, test) {
         (None, _) => Status::Failed("it ran out of time".to_string()),
@@ -200,12 +202,42 @@ fn report_run(test: Option<(&str, usize, Option<&str>)>, ran: &Ran, replay: Stri
     run
 }
 
-/// Run `native` on `file`: the program, or with `tests` each test in a process of its own.
-pub fn check(file: &Path, tests: Option<Option<String>>, args: &[String], shown: &str) -> Result<Vec<Run>, String> {
-    let mut libraries = strata::project::libraries_for(file).ok_or("the toolchain's std was not found")?;
-    libraries.std = overlay(&libraries.std)?;
+/// What a real run checks: `native`, or `memory` or `threads` on the compiled engine (M334, M339),
+/// the same build through the compiled engine's pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Native,
+    Memory,
+    Threads,
+}
+
+/// Run `native` on `file`: the program, or with `tests` each test in a process of its own; or, by
+/// `engine`, `memory` or `threads` on the compiled engine.
+pub fn check(file: &Path, tests: Option<Option<String>>, args: &[String], shown: &str, engine: Engine) -> Result<Vec<Run>, String> {
+    let mut libraries = strata::project::libraries_for(file)?.ok_or("the toolchain's std was not found")?;
+    let original = libraries.std.clone();
+    libraries.std = overlay(&original)?;
+    // A file of the toolchain's `std` that rails does not replace is built from the overlay's link
+    // to it: the same file, so the module it is also imported as (`std.reflect`, which the
+    // compiler loads for `type_info`) is the same module, not a second one.
+    let in_overlay = std::fs::canonicalize(file).ok().zip(std::fs::canonicalize(&original).ok()).and_then(|(f, std)| {
+        let rel = f.strip_prefix(&std).ok()?.to_path_buf();
+        let replaced = MODULES.iter().any(|(name, _)| Path::new(name) == rel);
+        (!replaced).then(|| libraries.std.join(rel))
+    });
+    let file = in_overlay.as_deref().unwrap_or(file);
     let product = if tests.is_some() { Product::Tests } else { Product::Program };
-    let request = BuildRequest { checks: true, libraries: Some(libraries), ..BuildRequest::new(file, product) };
+    let extra_pass = match engine {
+        Engine::Native => None,
+        Engine::Memory => Some(strata::driver::ExtraPass { name: "rails compiled".to_string(), run: std::sync::Arc::new(crate::compiled::pass) }),
+        Engine::Threads => Some(strata::driver::ExtraPass { name: "rails compiled threads".to_string(), run: std::sync::Arc::new(crate::compiled::pass_threads) }),
+    };
+    let request = BuildRequest { libraries: Some(libraries), extra_pass, ..crate::request_for(file, product)? };
+    let flag = match engine {
+        Engine::Native => "--native",
+        Engine::Memory => "--memory",
+        Engine::Threads => "--threads",
+    };
     let built = strata::driver::build(&request).map_err(|d| d.to_string())?;
     let temp = std::env::temp_dir().join(format!("strata_rails_native_{}", std::process::id()));
     std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
@@ -221,7 +253,7 @@ pub fn check(file: &Path, tests: Option<Option<String>>, args: &[String], shown:
             print!("{}", ran.out);
             let quoted: String = args.iter().map(|a| format!(" {a}")).collect();
             let tail = if args.is_empty() { String::new() } else { format!(" --{quoted}") };
-            runs.push(report_run(None, &ran, format!("strata rails --native {shown}{tail}")));
+            runs.push(report_run(None, &ran, format!("strata rails {flag} {shown}{tail}")));
         }
         Some(wanted) => {
             let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -232,7 +264,7 @@ pub fn check(file: &Path, tests: Option<Option<String>>, args: &[String], shown:
                 let env = [("STRATA_TEST_RUNNER", "1".to_string()), ("STRATA_TEST_TEMP", temp.join("t").display().to_string()), ("STRATA_TEST_FILE", stem.clone())];
                 let ran = run_exe(&exe, &root, &[], &env, Some(format!("{i}\n")), Duration::from_secs(600));
                 let name = if t.name.contains(' ') { format!("\"{}\"", t.name) } else { t.name.clone() };
-                runs.push(report_run(Some((&t.name, i, t.expects.as_deref())), &ran, format!("strata rails --native --test {name} {shown}")));
+                runs.push(report_run(Some((&t.name, i, t.expects.as_deref())), &ran, format!("strata rails {flag} --test {name} {shown}")));
             }
             if runs.is_empty() {
                 return Err(format!("{shown} has no test whose name holds \"{}\"", wanted.unwrap_or_default()));
@@ -245,9 +277,11 @@ pub fn check(file: &Path, tests: Option<Option<String>>, args: &[String], shown:
 
 #[cfg(test)]
 mod tests {
-    /// The first line of each `up` declaration in `text`, as written.
+    /// The first line of each `up` declaration in `text`, as written. Rails' own, named `rails_`,
+    /// are its copies' and no program's: the count of handles `std` opened (BUG 265).
     fn ups(text: &str) -> Vec<String> {
-        let mut v: Vec<String> = text.lines().filter(|l| l.starts_with("up ")).map(|l| l.trim_end().to_string()).collect();
+        let ours = |l: &str| ["up fn rails_", "up var rails_", "up let rails_"].iter().any(|p| l.starts_with(p));
+        let mut v: Vec<String> = text.lines().filter(|l| l.starts_with("up ") && !ours(l)).map(|l| l.trim_end().to_string()).collect();
         v.sort();
         v
     }

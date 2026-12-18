@@ -1,0 +1,222 @@
+//! STP1. One texture array per file. Always little-endian, dense slice
+//! then fine-to-coarse mip order. The directory digest covers metadata
+//! including the source key and each independent payload checksum.
+//! Reader views borrow immutable bytes. No allocation while opening.
+use std.bin
+use std.mem
+use kit.texture.bake
+use kit.texture.blocks
+use kit.texture.bc3
+
+up let RGBA8:u32=1
+up let BC3:u32=2
+up let BC4:u32=3
+up let BC5:u32=4
+up let BASE_HEIGHT:u32=1
+up let NORMAL_ANISO:u32=2
+up let ORM_COAT:u32=3
+up let EMISSIVE:u32=4
+up let MASK:u32=5
+up let NORMAL_XY:u32=6
+up let CUTOUT:u32=7
+up let HEADER:i64=56
+up let ENTRY:i64=40
+let MAGIC:u32=0x31505453
+up type Spec={
+    width:i64,height:i64,slices:i64=1,role:u32,format:u32=RGBA8,
+    source:u64,generator:u32=1,
+}
+up fn Spec.srgb(s:*Spec) -> bool {return s.role==BASE_HEIGHT || s.role==EMISSIVE || s.role==CUTOUT}
+up fn Spec.valid(s:*Spec) -> bool {
+    if s.generator==0 || s.role<BASE_HEIGHT || s.role>CUTOUT || s.slices<1 || s.slices>2048 ||
+        bake.plane_size(s.width,s.height)==0 {return false}
+    return s.format==RGBA8 || (s.format==BC3 && s.srgb()) ||
+        (s.format==BC4 && s.role==MASK) || (s.format==BC5 && s.role==NORMAL_XY)
+}
+fn half(n:i64) -> i64 {return if n>1 {n/2} else {1}}
+up fn Spec.levels(s:*Spec) -> i64 {
+    var w=s.width;var h=s.height;var n=1
+    loop w>1 || h>1 {w=half(w);h=half(h);n+=1}
+    return n
+}
+fn size(w:i64,h:i64,format:u32) -> i64 {
+    if format==RGBA8 {return w*h*4}
+    if format==BC3 {return bc3.size(w,h)}
+    return blocks.size(w,h,if format==BC4 {1} else {2})
+}
+up fn Spec.bytes(s:*Spec) -> i64 {
+    if !s.valid() {return 0}
+    var w=s.width;var h=s.height;var n=0
+    loop i in 0..s.levels() {
+        n+=ENTRY+size(w,h,s.format)
+        w=half(w);h=half(h)
+    }
+    return HEADER+s.slices*n
+}
+up type Page={width:i64,height:i64,slice:i64,level:i64,offset:i64,length:i64,checksum:u64}
+up type Directory={spec:Spec,count:i64,total:i64,table:str}
+fn parse(input:str) -> ?Page {
+    var r=bin.Reader.from_str(input)
+    let w=r.read_u32_le() catch {return null}
+    let h=r.read_u32_le() catch {return null}
+    let slice=r.read_u32_le() catch {return null}
+    let level=r.read_u32_le() catch {return null}
+    let pos=r.read_u64_le() catch {return null}
+    let len=r.read_u64_le() catch {return null}
+    let sum=r.read_u64_le() catch {return null}
+    if pos>9223372036854775807 || len>9223372036854775807 {return null}
+    return Page {width:w as i64,height:h as i64,slice:slice as i64,level:level as i64,offset:pos as i64,length:len as i64,checksum:sum}
+}
+up fn Directory.page(d:*Directory,slice:i64,level:i64) -> ?Page {
+    let n=d.spec.levels()
+    if slice<0 || slice>=d.spec.slices || level<0 || level>=n {return null}
+    let pos=HEADER+(slice*n+level)*ENTRY
+    if pos>d.table.len-ENTRY {return null}
+    return parse(d.table[pos..(pos+ENTRY)])
+}
+up fn Page.verify(p:*Page,input:str) -> bool {
+    return input.len==p.length && bake.digest(input)==p.checksum
+}
+up fn Page.read(p:*Page,input:str) -> ?str {
+    if p.offset<0 || p.offset>input.len || p.length<1 || p.length>input.len-p.offset {return null}
+    let data=input[p.offset..(p.offset+p.length)]
+    if !p.verify(data) {return null}
+    return data
+}
+// Only the header and table need to be resident. total is the actual
+// byte length of the containing file. Reject hostile lengths before casts.
+up fn inspect(prefix:str,total:i64,limit:i64) -> ?Directory {
+    if total<HEADER || total>limit || prefix.len<HEADER || prefix.len>total {return null}
+    var r=bin.Reader.from_str(prefix)
+    let hash=r.read_u64_le() catch {return null}
+    let magic=r.read_u32_le() catch {return null}
+    let version=r.read_u32_le() catch {return null}
+    let gen=r.read_u32_le() catch {return null}
+    let fmt=r.read_u32_le() catch {return null}
+    let role=r.read_u32_le() catch {return null}
+    let w=r.read_u32_le() catch {return null}
+    let h=r.read_u32_le() catch {return null}
+    let slices=r.read_u32_le() catch {return null}
+    let source=r.read_u64_le() catch {return null}
+    let length=r.read_u64_le() catch {return null}
+    if magic!=MAGIC || version!=1 || length!=total as u64 {return null}
+    var s=Spec {width:w as i64,height:h as i64,slices:slices as i64,role:role,format:fmt,generator:gen,source:source}
+    if s.bytes()!=total {return null}
+    let levels=s.levels();let count=levels*s.slices
+    var pos=HEADER+count*ENTRY
+    if pos>prefix.len || hash!=bake.digest(prefix[8..pos]) {return null}
+    var d=Directory {spec:s,count:count,total:total,table:prefix[0..pos]}
+    loop i in 0..s.slices {
+        var x=s.width;var y=s.height
+        loop j in 0..levels {
+            let page=d.page(i,j)
+            if page==null || page.width!=x || page.height!=y || page.slice!=i || page.level!=j ||
+                page.offset!=pos || page.length!=size(x,y,s.format) || page.length>total-pos {return null}
+            pos+=page.length
+            x=half(x);y=half(y)
+        }
+    }
+    if pos!=total {return null}
+    return d
+}
+up fn open(input:str,limit:i64) -> ?Directory {
+    let d=inspect(input,input.len,limit)
+    if d==null {return null}
+    loop i in 0..d.count {
+        let k=HEADER+i*ENTRY
+        let p=parse(input[k..(k+ENTRY)])
+        if p==null || p.read(input)==null {return null}
+    }
+    return d
+}
+
+fn metadata(header:*bin.Writer,spec:*Spec,n:i64) {
+    header.write_u64_le(0);header.write_u32_le(MAGIC);header.write_u32_le(1)
+    header.write_u32_le(spec.generator);header.write_u32_le(spec.format);header.write_u32_le(spec.role)
+    header.write_u32_le(spec.width as u32);header.write_u32_le(spec.height as u32)
+    header.write_u32_le(spec.slices as u32);header.write_u64_le(spec.source);header.write_u64_le(n as u64)
+}
+
+// Rebase the level numbering of a complete tail without transcoding.
+// Reader.read(offset,dst) is relative to the source file. Read only the
+// selected slice ranges, checking every page against the pinned table.
+// Discard the entire destination on failure. It must not alias the source.
+up fn Directory.tail_spec(d:*Directory,first:i64) -> ?Spec {
+    let p=d.page(0,first)
+    if p==null {return null}
+    var spec=d.spec
+    spec.width=p.width;spec.height=p.height
+    return spec
+}
+up fn tail[Reader](d:*Directory,first:i64,reader:*Reader,out:[]u8) -> bool {
+    let checked=inspect(d.table,d.total,d.total)
+    if checked==null {return false}
+    let value=checked.tail_spec(first)
+    if value==null {return false}
+    var spec:Spec=value
+    let total=spec.bytes()
+    if total!=out.len {return false}
+    let levels=spec.levels()
+    let start=HEADER+ENTRY*levels*spec.slices
+    var header=bin.Writer.new(&mem.heap,start);defer header.free()
+    metadata(&header,&spec,total)
+    var pos=start
+    let span=(total-start)/spec.slices
+    loop i in 0..spec.slices {
+        let head=checked.page(i,first)
+        if head==null || !reader.read(head.offset,out[pos..(pos+span)]) {return false}
+        loop j in 0..levels {
+            let p=checked.page(i,j+first)
+            if p==null || p.length>total-pos || !p.verify(out.ptr[pos..(pos+p.length)]) {return false}
+            header.write_u32_le(p.width as u32);header.write_u32_le(p.height as u32)
+            header.write_u32_le(i as u32);header.write_u32_le(j as u32)
+            header.write_u64_le(pos as u64);header.write_u64_le(p.length as u64)
+            header.write_u64_le(p.checksum)
+            pos+=p.length
+        }
+    }
+    let bytes=header.bytes()
+    if bytes.len!=start || pos!=total {return false}
+    mem.copy_bytes(out.ptr,bytes.ptr,start)
+    let hash=bake.digest(out.ptr[8..start])
+    loop k in 0..8 {out[k]=(hash>>(k*8) as u64) as u8}
+    return true
+}
+
+// Supply one complete, uncompressed RGBA8 mip chain per slice. No
+// transient copy of payloads. The caller controls the destination budget.
+up fn cook(spec:Spec,chains:[][]u8,out:[]u8) -> bool {
+    let n=spec.bytes()
+    if n==0 || n!=out.len || chains.len!=spec.slices {return false}
+    let plane=bake.plane_size(spec.width,spec.height)
+    loop i in 0..chains.len {if chains[i].len!=plane {return false}}
+    let levels=spec.levels()
+    let start=HEADER+levels*spec.slices*ENTRY
+    var header=bin.Writer.new(&mem.heap,start)
+    defer header.free()
+    metadata(&header,&spec,n)
+    var pos=start
+    loop i in 0..spec.slices {
+        var off=0;var w=spec.width;var h=spec.height
+        loop j in 0..levels {
+            let length=size(w,h,spec.format)
+            let src=chains[i][off..(off+w*h*4)]
+            let dst=out[pos..(pos+length)]
+            if spec.format==RGBA8 {mem.copy_bytes(dst.ptr,src.ptr,length)} else if spec.format==BC3 {
+                if !bc3.encode(src,w,h,dst) {return false}
+            } else if !blocks.encode(src,w,h,if spec.format==BC4 {1} else {2},dst) {return false}
+            header.write_u32_le(w as u32);header.write_u32_le(h as u32)
+            header.write_u32_le(i as u32);header.write_u32_le(j as u32)
+            header.write_u64_le(pos as u64);header.write_u64_le(length as u64)
+            header.write_u64_le(bake.digest(dst.ptr[0..length]))
+            pos+=length;off+=w*h*4
+            w=half(w);h=half(h)
+        }
+    }
+    let bytes=header.bytes()
+    if bytes.len!=start || pos!=n {return false}
+    mem.copy_bytes(out.ptr,bytes.ptr,start)
+    let hash=bake.digest(out.ptr[8..start])
+    loop k in 0..8 {out[k]=((hash>>((k*8) as u64))&255) as u8}
+    return true
+}

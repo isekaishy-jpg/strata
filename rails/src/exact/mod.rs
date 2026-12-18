@@ -1,4 +1,4 @@
-//! The exact engine (RAILS.md, "Speed: two engines", and R1, `memory`): the program run one
+//! The exact engine (REFERENCE.md §12, "Speed: two engines", and R1, `memory`): the program run one
 //! instruction at a time, every access checked.
 //!
 //! It takes the compiler's checked program, puts rails' checks into it (`rewrite`), lowers it with
@@ -18,7 +18,7 @@ mod threads;
 use std::io::Write;
 use std::path::Path;
 
-use strata::driver::{BuildRequest, Product};
+use strata::driver::Product;
 use strata::ir::IrLowerer;
 
 pub use machine::{End, Outcome};
@@ -66,7 +66,7 @@ pub struct Given {
 /// Build `file` as the compiler does (with `options.tests`, its test program) for the exact engine.
 pub fn prepare(file: &Path, options: &Options) -> Result<Prepared, String> {
     let product = if options.tests { Product::Tests } else { Product::Program };
-    let request = BuildRequest { checks: true, ..BuildRequest::new(file, product) };
+    let request = crate::request_for(file, product)?;
     let mut program = strata::driver::check_program(&request).map_err(|d| d.to_string())?;
     let tests = program.tests.iter().map(|t| (t.name.clone(), t.expects.clone())).collect();
     let sites = rewrite::rewrite(&mut program, options.strict);

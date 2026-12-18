@@ -1,8 +1,5 @@
-//! Runtime localization, safe interpolation (XML-escaped), and plural selection (Stage 10).
-//!
-//! Host owns the `Catalog` of locale messages; runtime locale switching updates bound strings
-//! without rebuilding templates. Interpolated values escape `<`, `>`, `&`, and `"` so untrusted
-//! data can never inject markup tags.
+//! Borrowed locale messages indexed by locale and key. Load sorted catalogs
+//! for linear construction. Keep all strings alive until replaced or freed.
 use std.mem
 use std.str as strings
 use std.vec
@@ -24,46 +21,114 @@ up fn Catalog.new(alloc: mem.Allocator) -> Catalog {
     return Catalog { entries: vec.Vec.new[MsgEntry](alloc) }
 }
 
-up fn Catalog.free(c: *Catalog) { c.entries.free() }
+up fn Catalog.free(c: *Catalog) {
+    c.entries.free()
+}
+
+fn order(a: str, b: str) -> i64 {
+    let common = if a.len < b.len { a.len } else { b.len }
+    loop i in 0..common {
+        if a[i] != b[i] {
+            return a[i] as i64 - b[i] as i64
+        }
+    }
+    return a.len - b.len
+}
+
+fn compare(e: *MsgEntry, locale: str, key: str) -> i64 {
+    let d = order(e.locale, locale)
+    if d != 0 {
+        return d
+    }
+    return order(e.key, key)
+}
+
+fn lower(c: *Catalog, locale: str, key: str) -> i64 {
+    var lo: i64 = 0
+    var hi = c.entries.len
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if compare(&c.entries.ptr[mid], locale, key) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+/// Replace an existing message in place. Allocation failure leaves the index intact.
+up fn Catalog.put(c: *Catalog, locale: str, key: str, one: str, other: str) -> void ! mem.AllocError {
+    let entry = MsgEntry { locale: locale, key: key, one: one, other: other }
+    var i = c.entries.len
+    if i > 0 && compare(&c.entries.ptr[i - 1], locale, key) >= 0 {
+        i = lower(c, locale, key)
+        if i < c.entries.len && compare(&c.entries.ptr[i], locale, key) == 0 {
+            c.entries.ptr[i] = entry
+            return ok()
+        }
+    }
+    try c.entries.try_reserve(1)
+    c.entries.insert(i, entry)
+    return ok()
+}
 
 up fn Catalog.add(c: *Catalog, locale: str, key: str, one: str, other: str) {
-    c.entries.push(MsgEntry { locale: locale, key: key, one: one, other: other })
+    c.put(locale, key, one, other) catch {
+        panic("catalog allocation failed")
+    }
 }
 
 up fn Catalog.set_locale(c: *Catalog, locale: str) {
     c.active_locale = locale
 }
 
-/// Looks up `key` for `active_locale` (falling back to `fallback_locale`, then `key` itself)
-/// selecting `one` when `count == 1`, else `other`.
+fn find(c: *Catalog, locale: str, key: str) -> ?*MsgEntry {
+    let i = lower(c, locale, key)
+    if i == c.entries.len || compare(&c.entries.ptr[i], locale, key) != 0 {
+        return null
+    }
+    return &c.entries.ptr[i]
+}
+
+/// Exact locale, configured fallback, then the key. Two-form messages use one for count 1.
 up fn Catalog.lookup(c: *Catalog, key: str, count: i64) -> str {
-    loop i in 0..c.entries.len {
-        let e = &c.entries.ptr[i]
-        if strings.eq(e.locale, c.active_locale) && strings.eq(e.key, key) {
-            return if count == 1 { e.one } else { e.other }
-        }
+    var entry = find(c, c.active_locale, key)
+    if entry == null && !strings.eq(c.active_locale, c.fallback_locale) {
+        entry = find(c, c.fallback_locale, key)
     }
-    loop i in 0..c.entries.len {
-        let e = &c.entries.ptr[i]
-        if strings.eq(e.locale, c.fallback_locale) && strings.eq(e.key, key) {
-            return if count == 1 { e.one } else { e.other }
-        }
+    if entry == null {
+        return key
     }
-    return key
+    return if count == 1 { entry.one } else { entry.other }
 }
 
 fn push_str(out: *vec.Vec[u8], s: str) {
-    loop i in 0..s.len { out.push(s[i]) }
+    loop i in 0..s.len {
+        out.push(s[i])
+    }
 }
 
 fn push_escaped(out: *vec.Vec[u8], s: str) {
     loop i in 0..s.len {
         let b = s[i]
-        if b == '<' { push_str(out, "&lt;") } else if b == '>' { push_str(out, "&gt;") } else if b == '&' { push_str(out, "&amp;") } else if b == '"' { push_str(out, "&quot;") } else { out.push(b) }
+        if b == '<' {
+            push_str(out, "&lt;")
+        } else if b == '>' {
+            push_str(out, "&gt;")
+        } else if b == '&' {
+            push_str(out, "&amp;")
+        } else if b == '"' {
+            push_str(out, "&quot;")
+        } else if b == 39 {
+            push_str(out, "&apos;")
+        } else {
+            out.push(b)
+        }
     }
 }
 
-/// Formats `pattern` replacing `{0}` with XML-escaped `arg0`, writing owned UTF-8 bytes into `out`.
+/// Inputs must not alias the output storage. Formats `pattern` replacing `{0}` with XML-escaped `arg0`, writing owned UTF-8 bytes into `out`.
 up fn format_safe_1(pattern: str, arg0: str, out: *vec.Vec[u8]) -> str {
     out.len = 0
     var i: i64 = 0
@@ -76,6 +141,32 @@ up fn format_safe_1(pattern: str, arg0: str, out: *vec.Vec[u8]) -> str {
             i += 1
         }
     }
-    if out.len == 0 { return "" }
+    if out.len == 0 {
+        return ""
+    }
     return out.ptr[0..out.len] as str
+}
+
+test "out-of-order locale keys, replacement, fallback, failed growth and escaping" {
+    var bytes: [4096]u8 = [0; 4096]
+    var arena = mem.FixedArena.new(bytes[0..1])
+    var c = Catalog.new(&arena)
+    defer c.free()
+    var refused = false
+    c.put("en", "a", "one", "many") catch {
+        refused = true
+    }
+    assert(refused && c.entries.len == 0)
+    arena.buf = bytes[..]
+    c.add("fr", "ab", "ici", "ici")
+    c.add("en", "b", "one", "many")
+    c.add("en", "a", "first", "first")
+    c.add("fr", "a", "old", "old")
+    c.add("fr", "a", "new", "new")
+    c.set_locale("fr")
+    assert(c.entries.len == 4 && strings.eq(c.lookup("a", 1), "new") && strings.eq(c.lookup("ab", 1), "ici"))
+    assert(strings.eq(c.lookup("b", 0), "many") && strings.eq(c.lookup("b", 1), "one") && strings.eq(c.lookup("c", 1), "c"))
+    var out = vec.Vec.new[u8](&arena)
+    defer out.free()
+    assert(strings.eq(format_safe_1("[{0}]", "'\"<>&", &out), "[&apos;&quot;&lt;&gt;&amp;]"))
 }

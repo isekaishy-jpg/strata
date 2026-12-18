@@ -1,4 +1,4 @@
-//! `threads` (RAILS.md, R2) on the exact engine: which accesses are ordered, the order locks are
+//! `threads` (REFERENCE.md §12) on the exact engine: which accesses are ordered, the order locks are
 //! taken in, and which thread runs next.
 //!
 //! **Races.** Each thread has a vector clock, saying how much of every thread's work it has seen;

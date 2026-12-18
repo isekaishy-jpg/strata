@@ -25,16 +25,6 @@ pub enum Builtin {
     Alignof,
     /// `offsetof(S, field)`: a constant.
     Offsetof,
-    /// `field_count(S)`: a constant.
-    FieldCount,
-    /// `type_name(T)`: a constant string.
-    TypeName,
-    /// `field_name(S, i)`: a constant string.
-    FieldName,
-    /// `field_offset(S, i)`: a constant.
-    FieldOffset,
-    /// `field_size(S, i)`: a constant.
-    FieldSize,
     /// A `std.fmt` call with a format checked when compiling: `fmt.print("n = {}", n)`.
     Format(FormatFn),
     /// `type_info(T)`: a `*reflect.TypeInfo`, a read-only description of `T` built when
@@ -95,12 +85,7 @@ impl Builtin {
     pub fn measures_a_type(self) -> bool {
         matches!(
             self,
-            Builtin::Sizeof
-                | Builtin::Alignof
-                | Builtin::Offsetof
-                | Builtin::FieldCount
-                | Builtin::FieldOffset
-                | Builtin::FieldSize
+            Builtin::Sizeof | Builtin::Alignof | Builtin::Offsetof
         )
     }
 }
@@ -443,16 +428,11 @@ pub static TABLE: &[Def] = &[
     global("sizeof", Builtin::Sizeof, Args::Type, Ret::I64, "the size of a type in bytes"),
     global("alignof", Builtin::Alignof, Args::Type, Ret::I64, "the alignment of a type in bytes"),
     global("offsetof", Builtin::Offsetof, Args::TypeAndField, Ret::I64, "a struct field's offset in bytes, by name"),
-    global("field_count", Builtin::FieldCount, Args::Type, Ret::I64, "the number of fields of a struct"),
-    global("type_name", Builtin::TypeName, Args::Type, Ret::Void, "a type's name, as a string"),
     format_fn("print", FormatFn::Print, "write a format to standard output, its places filled with the values after it"),
     format_fn("println", FormatFn::Println, "`fmt.print` and a line end"),
     format_fn("write", FormatFn::Write, "write a format into an `io.Writer`, its places filled with the values after it"),
     format_fn("format", FormatFn::Format, "a format with its places filled, as a new string from an allocator"),
     global("type_info", Builtin::TypeInfo, Args::Type, Ret::Void, "a read-only description of a type, as a `*reflect.TypeInfo`"),
-    global("field_name", Builtin::FieldName, Args::TypeAndIndex, Ret::Void, "a struct field's name, by number"),
-    global("field_offset", Builtin::FieldOffset, Args::TypeAndIndex, Ret::I64, "a struct field's offset in bytes, by number"),
-    global("field_size", Builtin::FieldSize, Args::TypeAndIndex, Ret::I64, "a struct field's size in bytes, by number"),
     global(
         "debug_build",
         Builtin::Intrinsic(Intrinsic::DebugBuild),
@@ -529,6 +509,19 @@ pub fn globals() -> impl Iterator<Item = &'static Def> {
 /// function of that name needs the name in parentheses.
 pub fn parser_reserves(name: &str) -> bool {
     global_named(name).is_some()
+}
+
+/// Built-ins taken out by M345, with the read of a type's description that does what each did:
+/// `type_info` is the one way to ask about a type, beside `sizeof`, `alignof` and `offsetof`.
+pub fn retired(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "type_name" => "`type_info(T).name`",
+        "field_count" => "`type_info(T).fields.len`",
+        "field_name" => "`type_info(T).fields[i].name`",
+        "field_offset" => "`type_info(T).fields[i].offset`",
+        "field_size" => "`type_info(T).fields[i].info.size`",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

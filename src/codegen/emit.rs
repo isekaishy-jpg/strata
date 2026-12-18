@@ -580,7 +580,8 @@ pub(super) fn instr_def(ins: &Instr) -> Option<VReg> {
     }
 }
 
-pub(super) fn for_each_use(ins: &Instr, mut f: impl FnMut(VReg)) {
+/// Call `f` with each value `ins` reads: for code generation, and for a tool that reads the IR.
+pub fn for_each_use(ins: &Instr, mut f: impl FnMut(VReg)) {
     match ins {
         Instr::Pos { .. }
         | Instr::ConstInt { .. }

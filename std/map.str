@@ -1,8 +1,13 @@
-//! Generic open-addressing StrMap[V] hash table with FNV-1a hashing.
+//! Hash maps, open addressing with backward-shift deletion: `StrMap[V]`, from text to `V`, which
+//! owns copies of its keys, and `HashMap[K, V]`, from any `K` `==` can compare to `V`, which holds
+//! its keys by value (a `str` key as a view). `HashMap` compares and hashes keys by their type's
+//! plan, through `std.reflect`'s `eq` and `hash`.
 
 use std.atomic
 use std.mem
+use std.reflect
 use std.str as sutil
+test use std.testing
 
 type Entry[V] = {
     occupied: bool,
@@ -40,13 +45,11 @@ fn leave[V](m: *StrMap[V]) {
     atomic.store(&m.busy, 0 as u32, atomic.Order.Release)
 }
 
-fn fnv1a(s: str) -> u64 {
-    var h: u64 = 1469598103934665603
-    loop i in 0..s.len {
-        h ^= s[i] as u64
-        h *%= 1099511628211
-    }
-    return h
+// Text hashed as `HashMap` hashes it: eight bytes a step, mixed so that every bit reaches the
+// low ones the table goes by (M350: a byte a step).
+fn str_hash(s: str) -> u64 {
+    var k = s
+    return reflect.hash[str](&k)
 }
 
 /// An empty map that will allocate from `alloc`, which must outlive it, starting with room
@@ -78,7 +81,7 @@ fn new_table[V](alloc: mem.Allocator, cap: i64) -> *Entry[V] {
 // The slot holding `key`, or the empty slot where it would go. The table is never full.
 fn slot_of[V](entries: *Entry[V], cap: i64, key: str) -> *Entry[V] {
     let mask = cap - 1
-    var idx = (fnv1a(key) as i64) & mask
+    var idx = (str_hash(key) as i64) & mask
     loop {
         let e = &entries[idx]
         if !e.occupied || sutil.eq(e.key, key) {
@@ -154,7 +157,7 @@ up fn StrMap.get[V](m: *StrMap[V], key: str) -> ?V {
         return null
     }
     let mask = m.cap - 1
-    var idx = (fnv1a(key) as i64) & mask
+    var idx = (str_hash(key) as i64) & mask
     loop {
         let e = &m.entries[idx]
         if !e.occupied {
@@ -173,7 +176,7 @@ up fn StrMap.contains[V](m: *StrMap[V], key: str) -> bool {
         return false
     }
     let mask = m.cap - 1
-    var idx = (fnv1a(key) as i64) & mask
+    var idx = (str_hash(key) as i64) & mask
     loop {
         let e = &m.entries[idx]
         if !e.occupied {
@@ -217,7 +220,7 @@ up fn StrMap.remove[V](m: *StrMap[V], key: str) -> ?V {
     }
     if debug_build() { enter[V](m) }
     let mask = m.cap - 1
-    var i = (fnv1a(key) as i64) & mask
+    var i = (str_hash(key) as i64) & mask
     loop {
         let e = &m.entries[i]
         if !e.occupied {
@@ -242,7 +245,7 @@ up fn StrMap.remove[V](m: *StrMap[V], key: str) -> ?V {
         if !e.occupied {
             break
         }
-        let home = (fnv1a(e.key) as i64) & mask
+        let home = (str_hash(e.key) as i64) & mask
         let stays = if i <= j { i < home && home <= j } else { i < home || home <= j }
         if !stays {
             m.entries[i] = e.*
@@ -361,4 +364,390 @@ up fn StrMap.values[V](m: *StrMap[V]) -> StrMapValues[V] {
 
 up fn StrMap.entries[V](m: *StrMap[V]) -> StrMapEntries[V] {
     return StrMapEntries[V] { it: iter_of[V](m) }
+}
+
+// =================================================================================
+// HashMap[K, V]
+// =================================================================================
+
+type HashSlot[K, V] = {
+    occupied: bool,
+    // The key's hash, kept so that growing and taking out need not hash again, and a probe
+    // compares keys only when their hashes agree.
+    hash: u64,
+    key: K,
+    val: V,
+}
+
+/// A map from `K` to `V`, `K` any type `==` can compare: numbers, records, tuples, arrays,
+/// choices, text and slices (by their contents), pointers (by their address). It holds keys by
+/// value: a `str` or slice key is a view, which must outlive its place in the map (`StrMap` owns
+/// copies). It takes its allocator once, in `HashMap.new`; making one allocates nothing. `--debug`
+/// builds stop the program when two threads use one map at once.
+up type HashMap[K, V] = {
+    slots: *HashSlot[K, V],
+    len: i64,
+    cap: i64,
+    alloc: mem.Allocator,
+    first: i64,
+    changes: u32 = 0,
+    busy: u32 = 0,
+}
+
+fn hm_enter[K, V](m: *HashMap[K, V]) {
+    if atomic.exchange(&m.busy, 1 as u32, atomic.Order.Acquire) != 0 {
+        panic("a HashMap was used from two threads at once")
+    }
+}
+
+fn hm_leave[K, V](m: *HashMap[K, V]) {
+    atomic.store(&m.busy, 0 as u32, atomic.Order.Release)
+}
+
+/// An empty map that will allocate from `alloc`, which must outlive it, starting with room for
+/// about `initial_cap` keys.
+up fn HashMap.new[K, V](alloc: mem.Allocator, initial_cap: i64) -> HashMap[K, V] {
+    var cap: i64 = 16
+    loop cap < initial_cap {
+        cap <<= 1
+    }
+    return HashMap[K, V] { slots: alignof(HashSlot[K, V]) as *HashSlot[K, V], len: 0, cap: 0, alloc: alloc, first: cap }
+}
+
+fn hm_table[K, V](alloc: mem.Allocator, cap: i64) -> *HashSlot[K, V] {
+    let size = sizeof(HashSlot[K, V])
+    assert(cap <= 0x7FFFFFFFFFFFFFFF / size)
+    let raw = alloc.alloc((cap * size) as u64, alignof(HashSlot[K, V]) as u64)
+    if raw == null {
+        panic("out of memory: a HashMap could not grow")
+    }
+    let table = raw as *HashSlot[K, V]
+    loop i in 0..cap {
+        table[i].occupied = false
+    }
+    return table
+}
+
+// The slot holding `key` (whose hash is `h`), or the empty one where it would go.
+fn hm_slot[K, V](slots: *HashSlot[K, V], cap: i64, key: *K, h: u64) -> *HashSlot[K, V] {
+    let mask = cap - 1
+    var idx = (h as i64) & mask
+    loop {
+        let e = &slots[idx]
+        if !e.occupied || (e.hash == h && reflect.eq(&e.key, key)) {
+            return e
+        }
+        idx = (idx + 1) & mask
+    }
+    return &slots[0]
+}
+
+fn hm_grow[K, V](m: *HashMap[K, V]) {
+    let new_cap = if m.cap == 0 { m.first } else { m.cap * 2 }
+    let table = hm_table[K, V](m.alloc, new_cap)
+    let mask = new_cap - 1
+    loop i in 0..m.cap {
+        let e = &m.slots[i]
+        if e.occupied {
+            // Every key is different: the first empty slot from its home is its place.
+            var idx = (e.hash as i64) & mask
+            loop table[idx].occupied {
+                idx = (idx + 1) & mask
+            }
+            table[idx] = e.*
+        }
+    }
+    if m.cap > 0 {
+        m.alloc.free(m.slots as *u8, (m.cap * sizeof(HashSlot[K, V])) as u64, alignof(HashSlot[K, V]) as u64)
+    }
+    m.slots = table
+    m.cap = new_cap
+    if debug_build() {
+        m.changes +%= 1
+    }
+}
+
+/// Set the value under `key`, adding it if it is not there. Gives the value it replaced, or null
+/// when the key is new. Adding a key may grow the map, which ends every view of it.
+up fn HashMap.insert[K, V](m: *HashMap[K, V], key: K, val: V) -> ?V {
+    if debug_build() { hm_enter[K, V](m) }
+    if m.cap == 0 || (m.len + 1) * 10 >= m.cap * 7 {
+        hm_grow[K, V](m)
+    }
+    var k = key
+    let h = reflect.hash(&k)
+    let e = hm_slot[K, V](m.slots, m.cap, &k, h)
+    if e.occupied {
+        let old = e.val
+        e.val = val
+        if debug_build() { hm_leave[K, V](m) }
+        return old
+    }
+    e.occupied = true
+    e.hash = h
+    e.key = k
+    e.val = val
+    m.len += 1
+    if debug_build() {
+        m.changes +%= 1
+        hm_leave[K, V](m)
+    }
+    return null
+}
+
+// The slot holding `key`, or null when it is not there.
+fn hm_find[K, V](m: *HashMap[K, V], key: *K) -> ?*HashSlot[K, V] {
+    if m.cap == 0 {
+        return null
+    }
+    let e = hm_slot[K, V](m.slots, m.cap, key, reflect.hash(key))
+    if !e.occupied {
+        return null
+    }
+    return e
+}
+
+/// The value under `key`, or null when there is none.
+up fn HashMap.get[K, V](m: *HashMap[K, V], key: K) -> ?V {
+    var k = key
+    let e = hm_find[K, V](m, &k)
+    if e == null {
+        return null
+    }
+    return e.val
+}
+
+/// Where the value under `key` is kept, to change it in place, or null when there is none. A
+/// view: it ends when the map changes.
+up fn HashMap.get_ptr[K, V](m: *HashMap[K, V], key: K) -> ?*V {
+    var k = key
+    let e = hm_find[K, V](m, &k)
+    if e == null {
+        return null
+    }
+    return &e.val
+}
+
+up fn HashMap.contains[K, V](m: *HashMap[K, V], key: K) -> bool {
+    var k = key
+    return hm_find[K, V](m, &k) != null
+}
+
+/// Take `key` out of the map, and give the value it had, or null when it was not there. Ends
+/// every view of the map.
+up fn HashMap.remove[K, V](m: *HashMap[K, V], key: K) -> ?V {
+    var k = key
+    let found = hm_find[K, V](m, &k)
+    if found == null {
+        return null
+    }
+    if debug_build() { hm_enter[K, V](m) }
+    let removed = found.val
+    let mask = m.cap - 1
+    var i = ((found as i64) - (m.slots as i64)) / sizeof(HashSlot[K, V])
+    // Shift back the entries after it that would no longer be found past the hole.
+    var j = i
+    loop {
+        j = (j + 1) & mask
+        let e = &m.slots[j]
+        if !e.occupied {
+            break
+        }
+        let home = (e.hash as i64) & mask
+        let stays = if i <= j { i < home && home <= j } else { i < home || home <= j }
+        if !stays {
+            m.slots[i] = e.*
+            i = j
+        }
+    }
+    m.slots[i].occupied = false
+    m.len -= 1
+    if debug_build() {
+        m.changes +%= 1
+        hm_leave[K, V](m)
+    }
+    return removed
+}
+
+/// How many keys the map holds.
+up fn HashMap.len[K, V](m: *HashMap[K, V]) -> i64 {
+    return m.len
+}
+
+up fn HashMap.is_empty[K, V](m: *HashMap[K, V]) -> bool {
+    return m.len == 0
+}
+
+/// Take every key out, and keep the table. Ends every view of the map.
+up fn HashMap.clear[K, V](m: *HashMap[K, V]) {
+    if debug_build() { hm_enter[K, V](m) }
+    loop i in 0..m.cap {
+        m.slots[i].occupied = false
+    }
+    m.len = 0
+    if debug_build() {
+        m.changes +%= 1
+        hm_leave[K, V](m)
+    }
+}
+
+/// Give the table back to the allocator. The map is empty after, and may be used again.
+up fn HashMap.free[K, V](m: *HashMap[K, V]) {
+    if debug_build() { hm_enter[K, V](m) }
+    if m.cap > 0 {
+        m.alloc.free(m.slots as *u8, (m.cap * sizeof(HashSlot[K, V])) as u64, alignof(HashSlot[K, V]) as u64)
+        m.slots = alignof(HashSlot[K, V]) as *HashSlot[K, V]
+        m.cap = 0
+    }
+    m.len = 0
+    if debug_build() {
+        m.changes +%= 1
+        hm_leave[K, V](m)
+    }
+}
+
+/// A key and its value, as `entries` gives them.
+up type HashMapEntry[K, V] = {
+    key: K,
+    value: V,
+}
+
+/// A walk over a map's slots, which `keys`, `values` and `entries` give. A view of the map: it
+/// ends when the map changes, which `--debug` builds check on every step.
+up type HashMapIter[K, V] = {
+    map: *HashMap[K, V],
+    at: i64,
+    changes: u32,
+}
+
+fn hm_step[K, V](it: *HashMapIter[K, V]) -> i64 {
+    if debug_build() && it.changes != it.map.changes {
+        panic("a HashMap changed while it was being walked")
+    }
+    loop it.at < it.map.cap {
+        let i = it.at
+        it.at += 1
+        if it.map.slots[i].occupied {
+            return i
+        }
+    }
+    return -1
+}
+
+fn hm_iter[K, V](m: *HashMap[K, V]) -> HashMapIter[K, V] {
+    return HashMapIter[K, V] { map: m, at: 0, changes: m.changes }
+}
+
+/// The map's keys, in no particular order.
+up type HashMapKeys[K, V] = { it: HashMapIter[K, V] }
+/// The map's values, in the order of `keys`.
+up type HashMapValues[K, V] = { it: HashMapIter[K, V] }
+/// The map's keys with their values.
+up type HashMapEntries[K, V] = { it: HashMapIter[K, V] }
+
+up fn HashMapKeys.next[K, V](self: *HashMapKeys[K, V]) -> ?K {
+    let i = hm_step[K, V](&self.it)
+    if i < 0 {
+        return null
+    }
+    return self.it.map.slots[i].key
+}
+
+up fn HashMapValues.next[K, V](self: *HashMapValues[K, V]) -> ?V {
+    let i = hm_step[K, V](&self.it)
+    if i < 0 {
+        return null
+    }
+    return self.it.map.slots[i].val
+}
+
+up fn HashMapEntries.next[K, V](self: *HashMapEntries[K, V]) -> ?HashMapEntry[K, V] {
+    let i = hm_step[K, V](&self.it)
+    if i < 0 {
+        return null
+    }
+    let e = &self.it.map.slots[i]
+    return HashMapEntry[K, V] { key: e.key, value: e.val }
+}
+
+up fn HashMap.keys[K, V](m: *HashMap[K, V]) -> HashMapKeys[K, V] {
+    return HashMapKeys[K, V] { it: hm_iter[K, V](m) }
+}
+
+up fn HashMap.values[K, V](m: *HashMap[K, V]) -> HashMapValues[K, V] {
+    return HashMapValues[K, V] { it: hm_iter[K, V](m) }
+}
+
+up fn HashMap.entries[K, V](m: *HashMap[K, V]) -> HashMapEntries[K, V] {
+    return HashMapEntries[K, V] { it: hm_iter[K, V](m) }
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test type Name = (i64, str)
+
+test type Shape =
+    | Circle(f64)
+    | Named(str)
+
+test type Key = { at: i64, shape: Shape }
+
+test "a HashMap of numbers keeps every key through growth and removal" {
+    var m = HashMap.new[i64, i64](&testing.alloc, 0)
+    defer m.free()
+    loop i in 0..1000 {
+        assert(m.insert(i * 7919, i) == null)
+    }
+    assert(m.len() == 1000)
+    loop i in 0..1000 {
+        let v = m.get(i * 7919)
+        assert(v != null && v == i)
+    }
+    // Every other key out: what is left is still found past the holes.
+    loop i in 0..500 {
+        let gone = m.remove(i * 2 * 7919)
+        assert(gone != null && gone == i * 2)
+    }
+    assert(m.len() == 500 && m.get(0) == null && !m.contains(2 * 7919))
+    loop i in 0..500 {
+        assert(m.contains((i * 2 + 1) * 7919))
+    }
+    let old = m.insert(7919, 99)
+    assert(old != null && old == 1)
+    let p = m.get_ptr(7919)
+    if p != null { p.* += 1 }
+    let now = m.get(7919)
+    assert(now != null && now == 100)
+    var n: i64 = 0
+    var keys = m.keys()
+    loop {
+        let k = keys.next()
+        if k == null { break }
+        n += 1
+    }
+    assert(n == 500)
+}
+
+test "a HashMap of tuples and records goes by contents" {
+    var m = HashMap.new[Name, i64](&testing.alloc, 4)
+    defer m.free()
+    var text: [3]u8 = ['f', 'm', 't']
+    assert(m.insert((3, "fmt"), 1) == null)
+    assert(m.insert((3, "io"), 2) == null)
+    assert(m.insert((4, "fmt"), 3) == null)
+    // The same key, with its text at another address.
+    let same: Name = (3, text[0..3])
+    let v = m.get(same)
+    assert(v != null && v == 1)
+    let was = m.insert(same, 10)
+    assert(was != null && was == 1 && m.len() == 3)
+    var r = HashMap.new[Key, str](&testing.alloc, 0)
+    defer r.free()
+    assert(r.insert(Key { at: 1, shape: Shape.Circle(0.0) }, "zero") == null)
+    assert(r.insert(Key { at: 1, shape: Shape.Named("x") }, "x") == null)
+    let z = r.get(Key { at: 1, shape: Shape.Circle(-0.0) })
+    assert(z != null && sutil.eq(z, "zero"))
+    assert(r.get(Key { at: 2, shape: Shape.Named("x") }) == null)
 }

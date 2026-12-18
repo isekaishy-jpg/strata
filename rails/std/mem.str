@@ -1,7 +1,7 @@
 //! Manual memory allocation (Win32 HeapAlloc / VirtualAlloc),
 //! structural Allocator interface, and Arena bump allocator.
 //!
-//! RAILS' COPY, for its `native` check (RAILS.md, R3; M327): built in place of `std.mem` when
+//! RAILS' COPY, for its `native` check (REFERENCE.md §12; M327): built in place of `std.mem` when
 //! rails runs a program for real. Every heap block, and every arena allocation, has pages of its
 //! own ending against a guard page that is never mapped, so reading or writing past its end stops
 //! the program at that instruction; a freed block's pages are given back but stay reserved for a
@@ -75,33 +75,54 @@ up fn move_bytes(dst: *u8, src: *u8, len: i64) {
 }
 
 /// Memory that could not be had, for code that asks ahead and copes (`try_reserve`).
+/// Binary data: bytes that are not text. `str` is `[]u8`, and a plain byte slice is text: it is
+/// written as quoted text. A `Bytes` is written as numbers (`[1, 255, 0]`), and is told apart by
+/// what walks descriptions. It converts to and from `[]u8` with `as`, for nothing; equality and
+/// hashing compare both by their contents.
+up type Bytes = distinct []u8
+
 up type AllocError =
     | OutOfMemory
 
 /// Copy `len` bytes from `src` to `dst`, first to last: they may overlap only with `dst` first.
+// The byte `offset` past `p`. Made a `*u64` from this pointer (not from an integer), a word may
+// be read at any address, as x86-64 reads it; `--debug` checks only integers made pointers.
+fn at(p: *u8, offset: i64) -> *u8 {
+    return (p as i64 + offset) as *u8
+}
+
+// Blocks a copy moves whole. An array assigned whole is one block copy, which the compiler makes
+// with 16-byte moves at any address, as `memcpy` makes copies of a medium size.
+type Block64 = [8]u64
+type Block16 = [2]u64
+
 up fn copy_bytes(dst: *u8, src: *u8, len: i64) {
-    // Thirty-two bytes a step, then eight, then one (BUG 209: a byte a step was seven times
-    // slower than the system's copy). x86-64 reads and writes eight bytes at any address.
-    let d = dst as *u64
-    let s = src as *u64
-    let words = len / 8
+    // Sixty-four bytes a step, then sixteen, eight and one (BUG 209: a byte a step was seven
+    // times slower than the system's copy; M350: eight bytes a step, 2.6 times slower than
+    // `memcpy` on 4 KiB). Each block is read before it is written, first to last, so `dst`
+    // may still overlap `src` when it comes first.
     var i: i64 = 0
-    loop i + 4 <= words {
-        let a = s[i]
-        let b = s[i + 1]
-        let c = s[i + 2]
-        let e = s[i + 3]
-        d[i] = a
-        d[i + 1] = b
-        d[i + 2] = c
-        d[i + 3] = e
-        i += 4
+    if len >= 64 {
+        let d = dst as *Block64
+        let s = src as *Block64
+        let blocks = len / 64
+        loop k in 0..blocks {
+            d[k] = s[k]
+        }
+        i = blocks * 64
     }
-    loop i < words {
-        d[i] = s[i]
+    loop i + 16 <= len {
+        (at(dst, i) as *Block16).* = (at(src, i) as *Block16).*
+        i += 16
+    }
+    if i + 8 <= len {
+        (at(dst, i) as *u64).* = (at(src, i) as *u64).*
+        i += 8
+    }
+    loop i < len {
+        dst[i] = src[i]
         i += 1
     }
-    loop k in words * 8..len { dst[k] = src[k] }
 }
 
 /// How memory is had and given back. `alloc` gives `size` bytes aligned to
@@ -286,6 +307,687 @@ fn say(s: str, n: i64) {
     let _ = win32.WriteFile(h, &digits[k], (20 - k) as u32, &wrote, null)
 }
 
+
+// ------------------------------------------------------------------ rails native: handles
+
+// Handles `std` opened and has not closed: rails' copies of `fs`, `mmap`, `pipe`, `proc` and `sync`
+// count them, and the test runner reports those a test leaves open (BUG 265).
+up var rails_open_handles: i64 = 0
+
+up fn rails_open(n: i64) {
+    let _ = atomic.fetch_add(&rails_open_handles, n, atomic.Order.SeqCst)
+}
+
+up fn rails_shut() {
+    let _ = atomic.fetch_sub(&rails_open_handles, 1 as i64, atomic.Order.SeqCst)
+}
+
+// ------------------------------------------------------------------ rails compiled: shadow memory
+
+// The compiled engine (M334): rails' pass gives `rails_compiled` its starting value, true. The
+// heap is then a region of its own, reserved once and committed as it fills, its blocks one after
+// another with a red zone of at least 16 bytes before each, holding its size and its state, and no
+// address given out twice; a second region beside it holds a shadow byte for each byte of the
+// heap: 0 for no block's (a red zone, or not given out), 1 live, 3 live and written, 4 freed. The
+// pass calls `rails_check_*` before each of the program's loads and stores, and they stop the
+// program, as `native` does, at the first that goes outside a live block, after a free, or reads
+// a byte never written.
+var rails_compiled: bool = false
+
+// A free whose size is not known (`heap_free`).
+let NO_SIZE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+let SH_SPAN: u64 = 1 << 40
+let SH_CHUNK: u64 = 1 << 20
+let SH_RED: u64 = 16
+let SH_LIVE: u8 = 1
+let SH_WRITTEN: u8 = 3
+let SH_FREED: u8 = 4
+// The most a report looks back or ahead for the block an address strays from.
+let SH_NEAR: u64 = 1 << 16
+// A freed block waits in quarantine, still known as freed, until the blocks freed after it hold
+// more than `SH_QUARANTINE` bytes or number `SH_RING`; then its room goes to a list for its size,
+// a power of two, from which a block of that size is made again (BUG 264). A block in a reused
+// room is no longer known as freed.
+let SH_QUARANTINE: u64 = 64 << 20
+let SH_RING: u64 = 65536
+// A block's state, in the word before it: live, freed, or its room given back for reuse.
+let SH_RECYCLED: u64 = 0x4B43_4F4C_4245_5243
+
+type Shadowed = {
+    base: u64 = 0,
+    shadow: u64 = 0,
+    next: u64 = 0,
+    committed: u64 = 0,
+    lock: u32 = 0,
+    // The quarantine, oldest first from `oldest`, and the bytes it holds.
+    ring: [65536]u64 = [0; 65536],
+    oldest: u64 = 0,
+    waiting: u64 = 0,
+    held: u64 = 0,
+    // The rooms free for reuse, by the power of two of their size, each a list through its rooms.
+    rooms: [48]u64 = [0; 48],
+}
+var shadowed: Shadowed = Shadowed {}
+
+fn rails_sh_lock() {
+    loop atomic.exchange(&shadowed.lock, 1 as u32, atomic.Order.Acquire) != 0 {
+        atomic.spin_hint()
+    }
+}
+
+fn rails_sh_unlock() {
+    atomic.store(&shadowed.lock, 0 as u32, atomic.Order.Release)
+}
+
+// The shadow byte of heap address `a`.
+fn rails_sh_at(a: u64) -> *u8 {
+    return (shadowed.shadow + (a - shadowed.base)) as *u8
+}
+
+// Set the shadow of `n` bytes from `a` to `v`, eight at a time where the shadow is aligned.
+fn rails_sh_set(a: u64, n: u64, v: u8) {
+    var i: u64 = 0
+    loop i < n && ((rails_sh_at(a + i) as u64) & 7) != 0 {
+        rails_sh_at(a + i).* = v
+        i += 1
+    }
+    let word = (v as u64) * 0x0101_0101_0101_0101
+    loop i + 8 <= n {
+        (rails_sh_at(a + i) as *u64).* = word
+        i += 8
+    }
+    loop i < n {
+        rails_sh_at(a + i).* = v
+        i += 1
+    }
+}
+
+// The power of two a block of `size` bytes takes its room as, at least 16, and which power it is.
+fn rails_sh_class(size: u64) -> u64 {
+    var k: u64 = 4
+    loop (1 as u64 << k) < size {
+        k += 1
+    }
+    return k
+}
+
+// `size` bytes aligned to `align` from the shadowed heap, a red zone before them: a room given
+// back, or a new one after the last.
+fn rails_sh_alloc(size: u64, align: u64) -> ?*u8 {
+    let a = if align > SH_RED { align } else { SH_RED }
+    let k = rails_sh_class(if size == 0 { 1 as u64 } else { size })
+    let room = 1 as u64 << k
+    rails_sh_lock()
+    if shadowed.base == 0 {
+        let b = win32.VirtualAlloc(null, SH_SPAN, win32.MEM_RESERVE, win32.PAGE_READWRITE)
+        let sh = win32.VirtualAlloc(null, SH_SPAN, win32.MEM_RESERVE, win32.PAGE_READWRITE)
+        if b == null || sh == null {
+            rails_sh_unlock()
+            return null
+        }
+        shadowed.base = b as u64
+        shadowed.shadow = sh as u64
+    }
+    var user: u64 = 0
+    if k < 48 && shadowed.rooms[k] != 0 && (shadowed.rooms[k] & (a - 1)) == 0 {
+        user = shadowed.rooms[k]
+        shadowed.rooms[k] = (user as *u64).*
+    } else {
+        user = align_up(shadowed.base + shadowed.next + SH_RED, a)
+        let end = user + room
+        if end + SH_RED - shadowed.base > SH_SPAN {
+            rails_sh_unlock()
+            return null
+        }
+        let want = align_up(end + SH_RED - shadowed.base, SH_CHUNK)
+        if want > shadowed.committed {
+            let from = shadowed.committed
+            let h = win32.VirtualAlloc((shadowed.base + from) as *u8, want - from, win32.MEM_COMMIT, win32.PAGE_READWRITE)
+            let sh = win32.VirtualAlloc((shadowed.shadow + from) as *u8, want - from, win32.MEM_COMMIT, win32.PAGE_READWRITE)
+            if h == null || sh == null {
+                rails_sh_unlock()
+                return null
+            }
+            atomic.store(&shadowed.committed, want, atomic.Order.Release)
+        }
+        shadowed.next = end - shadowed.base
+    }
+    ((user - 16) as *u64).* = size
+    ((user - 8) as *u64).* = LIVE
+    rails_sh_set(user, size, SH_LIVE)
+    rails_sh_unlock()
+    return user as *u8
+}
+
+// The oldest block in quarantine leaves it: its room, no block's now, goes to its list.
+fn rails_sh_recycle() {
+    let old = shadowed.ring[shadowed.oldest]
+    shadowed.oldest = (shadowed.oldest + 1) % SH_RING
+    shadowed.waiting -= 1
+    let n = ((old - 16) as *u64).*
+    let k = rails_sh_class(if n == 0 { 1 as u64 } else { n })
+    let room = 1 as u64 << k
+    shadowed.held -= room
+    rails_sh_set(old, room, 0)
+    ((old - 8) as *u64).* = SH_RECYCLED
+    if k < 48 {
+        (old as *u64).* = shadowed.rooms[k]
+        shadowed.rooms[k] = old
+    }
+}
+
+// Whether `p` is where a block of the shadowed heap starts, live or freed.
+fn rails_sh_starts(p: u64) -> bool {
+    // Every block starts on 16 bytes.
+    if (p & 15) != 0 || p < shadowed.base + SH_RED || p >= shadowed.base + shadowed.next {
+        return false
+    }
+    let state = ((p - 8) as *u64).*
+    return state == LIVE || state == FREED
+}
+
+fn rails_sh_size(ptr: *u8) -> u64 {
+    let p = ptr as u64
+    if !rails_sh_starts(p) || ((p - 8) as *u64).* != LIVE {
+        return 0
+    }
+    return ((p - 16) as *u64).*
+}
+
+fn rails_sh_free(ptr: *u8, size: u64) {
+    let p = ptr as u64
+    rails_sh_lock()
+    if !rails_sh_starts(p) {
+        rails_sh_unlock()
+        say("rails compiled: the program frees an address no heap block starts at\n", -1)
+        trace.stop(1)
+    }
+    let n = ((p - 16) as *u64).*
+    if ((p - 8) as *u64).* == FREED {
+        rails_sh_unlock()
+        say("rails compiled: the program frees a heap block of ", n as i64)
+        say(" bytes a second time\n", -1)
+        trace.stop(1)
+    }
+    if size != NO_SIZE && size != n {
+        rails_sh_unlock()
+        say("rails compiled: the program frees a heap block of ", n as i64)
+        say(" bytes as one of ", size as i64)
+        say(" bytes\n", -1)
+        trace.stop(1)
+    }
+    ((p - 8) as *u64).* = FREED
+    rails_sh_set(p, n, SH_FREED)
+    // Into quarantine; the oldest there leave it while it holds too much.
+    shadowed.ring[(shadowed.oldest + shadowed.waiting) % SH_RING] = p
+    shadowed.waiting += 1
+    shadowed.held += 1 as u64 << rails_sh_class(if n == 0 { 1 as u64 } else { n })
+    loop shadowed.waiting > 0 && (shadowed.held > SH_QUARANTINE || shadowed.waiting == SH_RING) {
+        rails_sh_recycle()
+    }
+    rails_sh_unlock()
+}
+
+// The block whose bytes `a` is among or nearest, as its start, or 0: looking back first, a byte
+// past a block's end being the likelier stray, then ahead.
+fn rails_sh_block_near(a: u64) -> u64 {
+    var back: u64 = 0
+    loop back < SH_NEAR && a - back >= shadowed.base + SH_RED {
+        let at = a - back
+        let v = rails_sh_at(at).*
+        if v != 0 {
+            // Back to where its bytes start.
+            var s = at
+            loop s > shadowed.base && rails_sh_at(s - 1).* != 0 {
+                s -= 1
+            }
+            if rails_sh_starts(s) { return s }
+            return 0
+        }
+        back += 1
+    }
+    var ahead: u64 = 1
+    loop ahead < SH_NEAR && a + ahead < shadowed.base + shadowed.next {
+        if rails_sh_starts(a + ahead) { return a + ahead }
+        ahead += 1
+    }
+    return 0
+}
+
+// Stop the program for its access of `n` bytes at `a`, the first wrong at byte `i`, whose shadow
+// is `v`.
+fn rails_sh_report(a: u64, n: u64, i: u64, v: u8, writes: bool) {
+    let at = a + i
+    say("rails compiled: the program ", -1)
+    say(if writes { "writes" } else { "reads" }, -1)
+    let block = rails_sh_block_near(at)
+    if block == 0 {
+        say(" memory of the heap that is no block's\n", -1)
+        trace.stop(1)
+    }
+    let size = ((block - 16) as *u64).*
+    let freed = ((block - 8) as *u64).* == FREED
+    if at < block {
+        say(" byte -", (block - at) as i64)
+    } else {
+        say(" byte ", (at - block) as i64)
+    }
+    say(" of a heap block of ", size as i64)
+    if v == SH_FREED || (v == 0 && freed) {
+        say(" bytes after it was freed\n", -1)
+    } else if v == SH_LIVE {
+        say(" bytes before it was written\n", -1)
+    } else if at < block {
+        say(" bytes, before its start\n", -1)
+    } else {
+        say(" bytes, past its end\n", -1)
+    }
+    trace.stop(1)
+}
+
+// Whether `a` (for `n` bytes) may be in the shadowed heap at all.
+fn rails_sh_inside(a: u64, n: u64) -> bool {
+    // Written so that no address, a handle of -1 among them, can overflow it.
+    let c = atomic.load(&shadowed.committed, atomic.Order.Acquire)
+    if c == 0 || a < shadowed.base { return false }
+    let off = a - shadowed.base
+    return off < c && n <= c - off
+}
+
+// Before a load of `n` bytes at `a`: every byte live and written.
+fn rails_check_read(a: u64, n: u64) {
+    if !rails_sh_inside(a, n) { return }
+    // Eight bytes whose shadow is one aligned word: one compare.
+    let at = rails_sh_at(a) as u64
+    if n == 8 && (at & 7) == 0 && (at as *u64).* == 0x0303_0303_0303_0303 { return }
+    var i: u64 = 0
+    loop i < n {
+        let v = rails_sh_at(a + i).*
+        if v != SH_WRITTEN { rails_sh_report(a, n, i, v, false) }
+        i += 1
+    }
+}
+
+// Before a store of `n` bytes at `a`: every byte live, then written.
+fn rails_check_write(a: u64, n: u64) {
+    if !rails_sh_inside(a, n) { return }
+    let at = rails_sh_at(a) as u64
+    if n == 8 && (at & 7) == 0 && (at as *u64).* == 0x0303_0303_0303_0303 { return }
+    var i: u64 = 0
+    loop i < n {
+        let v = rails_sh_at(a + i).*
+        if v != SH_LIVE && v != SH_WRITTEN { rails_sh_report(a, n, i, v, true) }
+        rails_sh_at(a + i).* = SH_WRITTEN
+        i += 1
+    }
+}
+
+// Before copying `n` bytes from `src` to `dst`: both live; a byte copied is written where it was
+/// written, so a struct's padding may be copied.
+fn rails_check_copy(dst: u64, src: u64, n: u64) {
+    let from = rails_sh_inside(src, n)
+    let to = rails_sh_inside(dst, n)
+    if !from && !to { return }
+    var i: u64 = 0
+    loop i < n {
+        var written = true
+        if from {
+            let v = rails_sh_at(src + i).*
+            if v != SH_LIVE && v != SH_WRITTEN { rails_sh_report(src, n, i, v, false) }
+            written = v == SH_WRITTEN
+        }
+        if to {
+            let v = rails_sh_at(dst + i).*
+            if v != SH_LIVE && v != SH_WRITTEN { rails_sh_report(dst, n, i, v, true) }
+            rails_sh_at(dst + i).* = if written { SH_WRITTEN } else { SH_LIVE }
+        }
+        i += 1
+    }
+}
+
+// Before zeroing `n` bytes at `a`: every byte live, then written.
+fn rails_check_zero(a: u64, n: u64) {
+    rails_check_write(a, n)
+}
+
+// After a foreign call handed `a`: if it is inside a live block, foreign code may have written any
+// of it, so the whole block counts as written from now on, as the exact engine's `--native-calls`
+// counts a block it hands over.
+fn rails_check_foreign(a: u64) {
+    if !rails_sh_inside(a, 1) { return }
+    let v = rails_sh_at(a).*
+    if v != SH_LIVE && v != SH_WRITTEN { return }
+    let block = rails_sh_block_near(a)
+    if block == 0 { return }
+    // A live block's bytes are each live or written: all written, eight at a time.
+    rails_sh_set(block, ((block - 16) as *u64).*, SH_WRITTEN)
+}
+
+// ------------------------------------------------------------------ rails compiled: races
+
+// `threads` on the compiled engine (M339), as ThreadSanitizer checks: rails' pass gives
+// `rails_race` its starting value, true. Each thread started through `std.sync` has an id (the
+// first thread 0, at most 64) and a vector clock, its own count and what it has learnt of every
+// other's; a lock, an event or an atomic's address has a clock threads release into and acquire
+// from. Each 8 bytes of the heap and of the program's writable data keep the last write and the
+// last read, each as the thread and its count then. An access another thread's earlier one is
+// not ordered before, by anything the two have released and acquired, is a race, and stops the
+// program at it.
+var rails_race: bool = false
+
+extern "kernel32.dll" fn GetModuleHandleW(name: ?*u16) -> ?*u8
+
+let RC_THREADS: u64 = 64
+// Sync objects' clocks, 512 bytes each, in a region reserved for this many and committed as they
+// come; found by an index that doubles when half full (BUG 267).
+let RC_SYNCS: u64 = 1 << 22
+let RC_CLOCK: u64 = 512
+let RC_COUNT: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+type Race = {
+    // Thread t's clock is the 64 words from t * 64.
+    clocks: [4096]u64 = [0; 4096],
+    next: u64 = 1,
+    lock: u32 = 0,
+    ready: bool = false,
+    // Each sync object's clock, in the order they were first released into.
+    syncs: u64 = 0,
+    syncs_used: u64 = 0,
+    syncs_committed: u64 = 0,
+    // The index: pairs of an address and its clock's number plus one, `index_size` of them.
+    index: u64 = 0,
+    index_size: u64 = 0,
+    // The heap's race shadow, 16 bytes for each 8; and the program image's writable data and its.
+    heap_shadow: u64 = 0,
+    heap_committed: u64 = 0,
+    image_lo: u64 = 0,
+    image_hi: u64 = 0,
+    image_shadow: u64 = 0,
+    // The handle of each thread started, to know who a join waits for.
+    handles: [64]u64 = [0; 64],
+}
+var race: Race = Race {}
+
+// This thread's id: 0 for the first thread, and for one `std.sync` did not start.
+threadlocal var rails_me: u64 = 0
+
+fn rails_rc_lock() {
+    loop atomic.exchange(&race.lock, 1 as u32, atomic.Order.Acquire) != 0 {
+        atomic.spin_hint()
+    }
+}
+
+fn rails_rc_unlock() {
+    atomic.store(&race.lock, 0 as u32, atomic.Order.Release)
+}
+
+// The program image's writable sections: the lowest and highest address they span.
+fn rails_rc_image() {
+    let m = GetModuleHandleW(null) as u64
+    let pe = m + (((m + 0x3C) as *u32).* as u64)
+    let sections = ((pe + 6) as *u16).* as i64
+    let optional = ((pe + 20) as *u16).* as u64
+    var at = pe + 24 + optional
+    var lo: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    var hi: u64 = 0
+    loop i in 0..sections {
+        let flags = ((at + 36) as *u32).*
+        if (flags & 0x8000_0000) != 0 {
+            let start = m + (((at + 12) as *u32).* as u64)
+            let end = start + (((at + 8) as *u32).* as u64)
+            if start < lo { lo = start }
+            if end > hi { hi = end }
+        }
+        at += 40
+    }
+    if hi <= lo { return }
+    let sh = win32.VirtualAlloc(null, (hi - lo) / 8 * 16 + 16, win32.MEM_COMMIT | win32.MEM_RESERVE, win32.PAGE_READWRITE)
+    if sh == null { return }
+    race.image_lo = lo
+    race.image_hi = hi
+    race.image_shadow = sh as u64
+}
+
+// The heap's race shadow committed as far as the heap is.
+fn rails_rc_commit_heap() {
+    if race.heap_shadow == 0 { return }
+    let c = atomic.load(&shadowed.committed, atomic.Order.Acquire)
+    if c <= race.heap_committed { return }
+    let from = race.heap_committed * 2
+    let h = win32.VirtualAlloc((race.heap_shadow + from) as *u8, c * 2 - from, win32.MEM_COMMIT, win32.PAGE_READWRITE)
+    if h != null { race.heap_committed = c }
+}
+
+// Where `addr` is, or would go, in an index of `size` pairs at `index` (a power of two).
+fn rails_rc_slot(index: u64, size: u64, addr: u64) -> u64 {
+    var i = ((addr >> 3) *% 0x9E37_79B9_7F4A_7C15) & (size - 1)
+    loop {
+        let key = ((index + i * 16) as *u64).*
+        if key == addr || key == 0 { return index + i * 16 }
+        i = (i + 1) & (size - 1)
+    }
+    return 0
+}
+
+// A new index of `size` pairs, every clock known put in it; the old one given back.
+fn rails_rc_index(size: u64) {
+    let fresh = win32.VirtualAlloc(null, size * 16, win32.MEM_COMMIT | win32.MEM_RESERVE, win32.PAGE_READWRITE)
+    if fresh == null { return }
+    let old = race.index
+    let old_size = race.index_size
+    var i: u64 = 0
+    loop i < old_size {
+        let key = ((old + i * 16) as *u64).*
+        if key != 0 {
+            let at = rails_rc_slot(fresh as u64, size, key)
+            (at as *u64).* = key
+            ((at + 8) as *u64).* = ((old + i * 16 + 8) as *u64).*
+        }
+        i += 1
+    }
+    race.index = fresh as u64
+    race.index_size = size
+    if old != 0 {
+        let _ = win32.VirtualFree(old as *u8, 0, win32.MEM_RELEASE)
+    }
+}
+
+fn rails_rc_init() {
+    rails_rc_lock()
+    if !race.ready {
+        let t = win32.VirtualAlloc(null, RC_SYNCS * RC_CLOCK, win32.MEM_RESERVE, win32.PAGE_READWRITE)
+        if t != null { race.syncs = t as u64 }
+        rails_rc_index(4096)
+        let sh = win32.VirtualAlloc(null, SH_SPAN * 2, win32.MEM_RESERVE, win32.PAGE_READWRITE)
+        if sh != null { race.heap_shadow = sh as u64 }
+        rails_rc_commit_heap()
+        rails_rc_image()
+        race.clocks[0] = 1
+        race.ready = true
+    }
+    rails_rc_unlock()
+}
+
+// The clock of the sync object at `addr`, made if `make` (under the lock), or 0.
+fn rails_rc_sync(addr: u64, make: bool) -> u64 {
+    if race.syncs == 0 || race.index == 0 { return 0 }
+    let at = rails_rc_slot(race.index, race.index_size, addr)
+    if (at as *u64).* == addr {
+        return race.syncs + (((at + 8) as *u64).* - 1) * RC_CLOCK
+    }
+    if !make || race.syncs_used == RC_SYNCS { return 0 }
+    // A new clock, its pages committed as they are reached.
+    let n = race.syncs_used
+    let end = (n + 1) * RC_CLOCK
+    if end > race.syncs_committed {
+        let want = align_up(end, SH_CHUNK)
+        let c = win32.VirtualAlloc((race.syncs + race.syncs_committed) as *u8, want - race.syncs_committed, win32.MEM_COMMIT, win32.PAGE_READWRITE)
+        if c == null { return 0 }
+        race.syncs_committed = want
+    }
+    race.syncs_used += 1
+    (at as *u64).* = addr
+    ((at + 8) as *u64).* = n + 1
+    // Half full: twice the room, before the next.
+    if race.syncs_used * 2 >= race.index_size {
+        rails_rc_index(race.index_size * 2)
+    }
+    return race.syncs + n * RC_CLOCK
+}
+
+/// Before a release (a lock given back, an event set, a release store): the object at `addr`
+/// learns all this thread knows, and this thread's count moves on.
+up fn rails_race_release(addr: u64) {
+    if !rails_race { return }
+    if !race.ready { rails_rc_init() }
+    let row = rails_me * RC_THREADS
+    rails_rc_lock()
+    let sync = rails_rc_sync(addr, true)
+    if sync != 0 {
+        loop u_i in 0..(RC_THREADS as i64) {
+            let u = u_i as u64
+            let mine = race.clocks[row + u]
+            let at = (sync + u * 8) as *u64
+            if mine > at.* { at.* = mine }
+        }
+    }
+    rails_rc_unlock()
+    race.clocks[row + rails_me] += 1
+}
+
+/// After an acquire (a lock taken, a wait woken, an acquire load): this thread learns all the
+/// object at `addr` was released with.
+up fn rails_race_acquire(addr: u64) {
+    if !rails_race { return }
+    if !race.ready { rails_rc_init() }
+    let row = rails_me * RC_THREADS
+    rails_rc_lock()
+    let sync = rails_rc_sync(addr, false)
+    if sync != 0 {
+        loop u_i in 0..(RC_THREADS as i64) {
+            let u = u_i as u64
+            let theirs = ((sync + u * 8) as *u64).*
+            if theirs > race.clocks[row + u] { race.clocks[row + u] = theirs }
+        }
+    }
+    rails_rc_unlock()
+}
+
+/// Before a thread is started: its id, its clock all the starting thread knows; 64 or more
+/// threads are not told apart, and an untracked one gets the id `RC_THREADS`.
+up fn rails_race_spawn() -> u64 {
+    if !rails_race { return RC_THREADS }
+    if !race.ready { rails_rc_init() }
+    rails_rc_lock()
+    let t = race.next
+    if t < RC_THREADS { race.next += 1 }
+    rails_rc_unlock()
+    if t >= RC_THREADS { return RC_THREADS }
+    let from = rails_me * RC_THREADS
+    loop u_i in 0..(RC_THREADS as i64) {
+        let u = u_i as u64
+        race.clocks[t * RC_THREADS + u] = race.clocks[from + u]
+    }
+    race.clocks[t * RC_THREADS + t] = 1
+    race.clocks[from + rails_me] += 1
+    return t
+}
+
+/// In a thread started, first: who it is.
+up fn rails_race_started(t: u64) {
+    if t < RC_THREADS { rails_me = t }
+}
+
+/// The handle of thread `t`, for its join.
+up fn rails_race_spawned(handle: u64, t: u64) {
+    if t < RC_THREADS { race.handles[t] = handle }
+}
+
+/// After a join: this thread learns all the thread joined knew when it ended.
+up fn rails_race_joined(handle: u64) {
+    if !rails_race || handle == 0 { return }
+    let row = rails_me * RC_THREADS
+    loop t_i in 1..(RC_THREADS as i64) {
+        let t = t_i as u64
+        if race.handles[t] == handle {
+            loop u_i in 0..(RC_THREADS as i64) {
+                let u = u_i as u64
+                let theirs = race.clocks[t * RC_THREADS + u]
+                if theirs > race.clocks[row + u] { race.clocks[row + u] = theirs }
+            }
+            race.handles[t] = 0
+            return
+        }
+    }
+}
+
+// The race shadow of the 8 bytes holding `a`: 16 bytes, its last write then its last read, or 0
+// where `a` is in neither the heap nor the program's data.
+fn rails_rc_cell(a: u64) -> u64 {
+    if race.heap_shadow != 0 && a >= shadowed.base && shadowed.base != 0 {
+        let off = a - shadowed.base
+        if off < shadowed.committed {
+            if off >= race.heap_committed {
+                rails_rc_lock()
+                rails_rc_commit_heap()
+                rails_rc_unlock()
+                if off >= race.heap_committed { return 0 }
+            }
+            return race.heap_shadow + (off >> 3) * 16
+        }
+    }
+    if a >= race.image_lo && a < race.image_hi {
+        return race.image_shadow + ((a - race.image_lo) >> 3) * 16
+    }
+    return 0
+}
+
+fn rails_rc_report(writes: bool, other: u64, they_wrote: bool) {
+    say("rails compiled: the program ", -1)
+    say(if writes { "writes" } else { "reads" }, -1)
+    say(" memory that ", -1)
+    if other == 0 {
+        say("the first thread", -1)
+    } else {
+        say("thread ", other as i64)
+    }
+    say(if they_wrote { " wrote" } else { " read" }, -1)
+    say(", with nothing ordering the two: a race\n", -1)
+    trace.stop(1)
+}
+
+// Before an access of `n` bytes at `a`, writing if `writes` is 1: a race with another thread's
+// earlier access stops the program.
+fn rails_check_race(a: u64, n: u64, writes: u64) {
+    if !rails_race { return }
+    if !race.ready { rails_rc_init() }
+    let cell = rails_rc_cell(a)
+    if cell == 0 { return }
+    let me = rails_me
+    let row = me * RC_THREADS
+    let w = (cell as *u64).*
+    if w != 0 {
+        let wt = w >> 56
+        if wt != me && (w & RC_COUNT) > race.clocks[row + wt] {
+            rails_rc_report(writes != 0, wt, true)
+        }
+    }
+    let now = (me << 56) | race.clocks[row + me]
+    if writes != 0 {
+        let r = ((cell + 8) as *u64).*
+        if r != 0 {
+            let rt = r >> 56
+            if rt != me && (r & RC_COUNT) > race.clocks[row + rt] {
+                rails_rc_report(true, rt, false)
+            }
+        }
+        (cell as *u64).* = now
+    } else {
+        ((cell + 8) as *u64).* = now
+    }
+}
+
 // ------------------------------------------------------------------ rails native: the page heap
 
 extern "kernel32.dll" fn VirtualProtect(addr: ?*u8, size: u64, protect: u32, old: *u32) -> i32
@@ -294,8 +996,6 @@ extern "kernel32.dll" fn AddVectoredExceptionHandler(first: u32, handler: extern
 let PAGE: u64 = 4096
 let NO_ACCESS: u32 = 0x01
 let DECOMMIT: u32 = 0x4000
-// A free whose size is not known (`heap_free`).
-let NO_SIZE: u64 = 0xFFFF_FFFF_FFFF_FFFF
 // A region's state: its block live, or freed and its pages kept reserved.
 let R_LIVE: u64 = 1
 let R_FREED: u64 = 2
@@ -416,6 +1116,9 @@ extern fn rails_on_fault(info: *u8) -> i32 {
 
 // `size` bytes (zeroed) aligned to `align` on pages of their own, ending against a guard page.
 fn guard_alloc(size: u64, align: u64) -> ?*u8 {
+    if rails_compiled {
+        return rails_sh_alloc(size, align)
+    }
     let a = if align > HEAP_ALIGN { align } else { HEAP_ALIGN }
     let n = if size == 0 { 1 as u64 } else { size }
     let span = align_up(n, a)
@@ -463,6 +1166,9 @@ fn guard_alloc(size: u64, align: u64) -> ?*u8 {
 
 // The size of the live block starting at `ptr`.
 fn guard_size(ptr: *u8) -> u64 {
+    if rails_compiled {
+        return rails_sh_size(ptr)
+    }
     g_lock()
     let i = g_region(ptr as u64)
     var n: u64 = 0
@@ -476,6 +1182,10 @@ fn guard_size(ptr: *u8) -> u64 {
 // Free the block at `ptr`, of `size` bytes unless `NO_SIZE`: its pages given back but kept
 // reserved, among the last `KEPT` freed; the oldest of those goes back to Windows.
 fn guard_free(ptr: *u8, size: u64) {
+    if rails_compiled {
+        rails_sh_free(ptr, size)
+        return
+    }
     let p = ptr as u64
     g_lock()
     let i = g_region(p)
@@ -530,6 +1240,10 @@ up fn heap_alloc(bytes: u64) -> *u8 {
     if p == null {
         return out_of_memory("out of memory: the heap could not give the bytes asked for")
     }
+    // Zeroed, as `heap_alloc` promises: its bytes are written.
+    if rails_compiled {
+        rails_sh_set(p as u64, bytes, SH_WRITTEN)
+    }
     return p
 }
 
@@ -539,6 +1253,9 @@ up fn heap_realloc(ptr: ?*u8, bytes: u64) -> *u8 {
     let p = guard_alloc(bytes, HEAP_ALIGN)
     if p == null {
         return out_of_memory("out of memory: the heap could not grow a block to the size asked for")
+    }
+    if rails_compiled {
+        rails_sh_set(p as u64, bytes, SH_WRITTEN)
     }
     if ptr != null && is_allocation(ptr) {
         let old = guard_size(ptr)

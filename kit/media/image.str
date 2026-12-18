@@ -4,6 +4,7 @@
 use std.math
 use std.mem
 use std.vec
+use kit.media.mip
 
 up type Image = {
     width: i64 = 0,
@@ -15,13 +16,15 @@ up type Image = {
 up fn Image.new(w: i64, h: i64, alloc: mem.Allocator) -> ?Image {
     if w <= 0 || h <= 0 || w > 16384 || h > 16384 || w * h > 67108864 { return null }
     let n = w * h * 4
-    let buf = mem.alloc_bytes(alloc, n)[0..n]
+    let p = mem.try_alloc_bytes(alloc, n)
+    if p == null { return null }
+    let buf = p[0..n]
     loop i in 0..n { buf[i] = 0 }
     return Image { width: w, height: h, rgba: buf, alloc: alloc }
 }
 
 up fn Image.from_rgba(w: i64, h: i64, src: []u8, alloc: mem.Allocator) -> ?Image {
-    if w <= 0 || h <= 0 || src.len != w * h * 4 { return null }
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 || src.len != w * h * 4 { return null }
     let img = Image.new(w, h, alloc)
     if img == null { return null }
     mem.copy_bytes(&img.rgba[0], &src[0], src.len)
@@ -52,9 +55,7 @@ up fn Image.set_px(img: *Image, x: i64, y: i64, r: u8, g: u8, b: u8, a: u8) {
 
 /// Convert single sRGB channel `[0, 1]` to linear light `[0, 1]`.
 up fn srgb_to_linear(c: f64) -> f64 {
-    let x = math.clamp_f64(c, 0.0, 1.0)
-    if x <= 0.04045 { return x / 12.92 }
-    return math.exp(2.4 * math.ln((x + 0.055) / 1.055))
+    return mip.linear(c)
 }
 
 /// Convert single linear light channel `[0, 1]` to sRGB `[0, 1]`.
@@ -250,56 +251,30 @@ up fn Image.resize_bicubic(img: *Image, nw: i64, nh: i64, alloc: mem.Allocator) 
     return out
 }
 
-/// Generate a complete mipmap chain down to 1x1 using 2x2 box filtering in linear light (if `srgb` is true).
-/// Caller owns the returned `Vec[Image]` and must free each `Image` + the `Vec`.
+/// Complete chain down to 1x1, or an empty vector on failure.
+/// Caller owns the returned Vec and each image.
 up fn Image.generate_mipmaps(img: *Image, srgb: bool, alloc: mem.Allocator) -> vec.Vec[Image] {
     var mips = vec.Vec.new[Image](alloc)
-    var cw = img.width
-    var ch = img.height
-    var prev = Image.from_rgba(cw, ch, img.rgba, alloc)
-    if prev == null { return mips }
-    mips.push(prev)
-    loop cw > 1 || ch > 1 {
-        let nw = if cw > 1 { cw / 2 } else { 1 }
-        let nh = if ch > 1 { ch / 2 } else { 1 }
-        let src = &mips.ptr[mips.len - 1]
-        var next = Image.new(nw, nh, alloc)
-        if next == null { break }
-        loop y in 0..nh {
-            let sy = y * 2
-            loop x in 0..nw {
-                let sx = x * 2
-                var sr = 0.0; var sg = 0.0; var sb = 0.0; var sa = 0.0
-                loop oy in 0..2 {
-                    loop ox in 0..2 {
-                        let (r, g, b, a) = src.get_px(sx + ox, sy + oy)
-                        if srgb {
-                            sr += srgb_to_linear(r as f64 / 255.0)
-                            sg += srgb_to_linear(g as f64 / 255.0)
-                            sb += srgb_to_linear(b as f64 / 255.0)
-                        } else {
-                            sr += r as f64 / 255.0
-                            sg += g as f64 / 255.0
-                            sb += b as f64 / 255.0
-                        }
-                        sa += a as f64 / 255.0
-                    }
-                }
-                sr *= 0.25; sg *= 0.25; sb *= 0.25; sa *= 0.25
-                if srgb {
-                    next.set_px(x, y,
-                        clamp_u8(linear_to_srgb(sr) * 255.0),
-                        clamp_u8(linear_to_srgb(sg) * 255.0),
-                        clamp_u8(linear_to_srgb(sb) * 255.0),
-                        clamp_u8(sa * 255.0))
-                } else {
-                    next.set_px(x, y, clamp_u8(sr * 255.0), clamp_u8(sg * 255.0), clamp_u8(sb * 255.0), clamp_u8(sa * 255.0))
-                }
-            }
-        }
-        mips.push(next)
-        cw = nw; ch = nh
+    let base = Image.from_rgba(img.width, img.height, img.rgba, alloc)
+    if base == null { return mips }
+    var first: Image = base
+    mips.try_reserve(1) catch {
+        first.free()
+        return mips
     }
+    mips.push(first)
+    var filter = mip.Filter.new(srgb)
+    loop {
+        let src = mips.ptr[mips.len - 1]
+        if src.width == 1 && src.height == 1 { return mips }
+        mips.try_reserve(1) catch { break }
+        let next = Image.new(mip.half(src.width), mip.half(src.height), alloc)
+        if next == null { break }
+        mips.push(next)
+        if !filter.reduce(src.rgba, next.rgba, src.width, src.height) { break }
+    }
+    loop i in 0..mips.len { mips.ptr[i].free() }
+    mips.free()
     return mips
 }
 

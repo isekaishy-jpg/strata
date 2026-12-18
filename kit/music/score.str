@@ -19,6 +19,12 @@ use kit.random.stream as rstream
 
 up let PPQ: i64 = 960 // ticks per quarter note
 
+/// Shared order for events at the same instant. Within each group the
+/// original score sequence breaks ties, including consecutive pedal writes.
+up fn event_priority(controller:bool,note:bool,on:bool)->i64 {
+    return if controller {0} else if !note {3} else if on {2} else {1}
+}
+
 up type TempoEvent = {
     tick: i64 = 0,
     bpm: f64 = 120.0, // quarter notes per minute
@@ -179,6 +185,10 @@ up fn bar_ticks(num: i64, den: i64) -> i64 {
     return (PPQ * 4 * num) / den
 }
 
+up fn segment_seconds(ticks:i64, ppq:i64, bpm:f64)->f64 {
+    return (ticks as f64 / ppq as f64) * (60.0 / bpm)
+}
+
 /// Convert an exact integer tick position to exact elapsed seconds using the tempo map.
 /// Piecewise exact integration over tempo segments guarantees zero cumulative drift.
 up fn Score.tick_to_seconds(self: *Score, tick: i64) -> f64 {
@@ -190,15 +200,12 @@ up fn Score.tick_to_seconds(self: *Score, tick: i64) -> f64 {
         let ev = self.tempos.ptr[i]
         if ev.tick >= tick { break }
         if ev.tick > cur_tick {
-            let dticks = (ev.tick - cur_tick) as f64
-            sec += (dticks / (self.ppq as f64)) * (60.0 / cur_bpm)
+            sec += segment_seconds(ev.tick-cur_tick,self.ppq,cur_bpm)
             cur_tick = ev.tick
         }
         cur_bpm = ev.bpm
     }
-    let rem = (tick - cur_tick) as f64
-    sec += (rem / (self.ppq as f64)) * (60.0 / cur_bpm)
-    return sec
+    return sec + segment_seconds(tick-cur_tick,self.ppq,cur_bpm)
 }
 
 /// Convert exact integer tick to exact 64-bit audio frame index at `sample_rate`.
@@ -670,29 +677,46 @@ up fn Score.grid(self:*Score,index:i64,step:i64)->i64{
     let start=self.bar(i)
     return start+k*(self.bar(i+1)-start)/cells
 }
-up fn Score.loop_ticks(self:*Score)->i64{
-    let last=self.total_ticks()
+/// First beat or downbeat on or after a tick. A meter change begins a
+/// new measure, even when the last measure was truncated.
+up fn boundary(meters:*vec.Vec[MeterEvent],ppq:i64,last:i64,bar:bool)->i64{
     if last<=0 {return 0}
-    var meter=MeterEvent{}
-    var next= -1
-    loop i in 0..self.meters.len {
-        let mt=self.meters.ptr[i]
-        if mt.tick<last {meter=mt}else{next=mt.tick;break}
+    var lo=0
+    var hi=meters.len
+    loop lo<hi {
+        let mid=(hi+lo)/2
+        if meters.ptr[mid].tick<last {lo=mid+1} else {hi=mid}
     }
-    let size=self.ppq*4*meter.numerator
+    let meter=if lo>0 {meters.ptr[lo-1]} else {MeterEvent{}}
+    let next=if lo<meters.len {meters.ptr[lo].tick} else {-1}
+    let size=ppq*4*(if bar {meter.numerator}else{1})
     if size<=0 || meter.denominator<=0 {return last}
     let bars=((last-meter.tick)*meter.denominator+size-1)/size
     let end=meter.tick+bars*size/meter.denominator
     return if next>=last && next<end {next}else{end}
 }
 
-up fn Score.frame_tick(self:*Score,frame:i64,sr:i64)->i64{
-    if frame<=0 || sr<=0{return 0}
-    var lo=0;var hi=self.ppq
-    loop hi<1000000000 && self.tick_to_frame(hi,sr)<frame {hi*=2}
+up fn Score.loop_ticks(self:*Score)->i64{
+    return boundary(&self.meters,self.ppq,self.total_ticks(),true)
+}
+
+// Lower bound on rounded audio frames. The editor uses the nearest tick,
+// while scheduling needs the first tick that has not already sounded.
+up fn first_tick[T](map:*T,frame:i64,sr:i64)->i64{
+    if frame<=0 || sr<=0 || map.ppq<=0 {return 0}
+    var lo=0
+    var hi=map.ppq
+    loop hi<1000000000 && map.tick_to_frame(hi,sr)<frame {hi*=2}
     loop hi-lo>1 {
         let mid=(hi+lo)/2
-        if self.tick_to_frame(mid,sr)<frame {lo=mid}else{hi=mid}
+        if map.tick_to_frame(mid,sr)<frame {lo=mid}else{hi=mid}
     }
+    return hi
+}
+
+up fn Score.frame_tick(self:*Score,frame:i64,sr:i64)->i64{
+    let hi=first_tick[Score](self,frame,sr)
+    if hi==0 {return 0}
+    let lo=hi-1
     return if frame-self.tick_to_frame(lo,sr)<self.tick_to_frame(hi,sr)-frame {lo}else{hi}
 }

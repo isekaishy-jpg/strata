@@ -1,4 +1,4 @@
-//! `mutate` (RAILS.md, R6; M322): the mutants no test notices, reported by file, line and change.
+//! `mutate` (REFERENCE.md §12; M322): the mutants no test notices, reported by file, line and change.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -91,4 +91,17 @@ fn a_generic_functions_instances_share_each_mutant_and_its_name() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(err.matches("m.str:2").count(), 1, "{err}");
     assert!(err.contains("rails mutate: not noticed: m.str:2, in bigger: `>` became `>=`; the tests reaching it passed: wide, narrow"), "{err}");
+}
+
+#[test]
+fn the_compilers_own_arithmetic_for_an_index_or_a_slice_is_not_changed() {
+    // BUG 260: `t[i + 1]` and `t[i..i + 2]` on `u16` are `base + (i + 1) * 2` and a slice's
+    // `start * 2`, `base + that` and `end - start`: only the `+` and the `1` and `2` written are
+    // changed, and the tests notice each, so nothing is reported.
+    let src = "fn next(t: []u16, i: i64) -> u16 {\n    return t[i + 1]\n}\n\nfn pair(t: []u16, i: i64) -> []u16 {\n    return t[i..i + 2]\n}\n\n\
+        test \"next and pair\" {\n    var t: [4]u16 = [10, 20, 30, 40]\n    let s = t[0..4]\n    assert(next(s, 0) == 20 && next(s, 2) == 40)\n    let p = pair(s, 1)\n    assert(p.len == 2 && p[0] == 20 && p[1] == 30)\n}\n";
+    let (code, _, err) = rails("arith", src, &["--mutate", "m.str"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("not noticed:") && !err.contains("reached by no test:"), "{err}");
+    assert!(err.contains(" 0 not noticed, 0 reached by no test"), "{err}");
 }

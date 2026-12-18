@@ -1,4 +1,4 @@
-//! `native` (RAILS.md, R3; M327): the real program, built with rails' copies of `std.mem` and
+//! `native` (REFERENCE.md §12; M327): the real program, built with rails' copies of `std.mem` and
 //! `std.sync`, stopped at the instruction that overflows a block, uses one after it was freed,
 //! frees one twice, or takes locks in an order that can deadlock.
 
@@ -39,7 +39,7 @@ fn the_real_program_stops_where_memory_or_locks_are_misused() {
     assert!(err.contains("rails native: 6 tests: 1 clean, 5 with findings"), "{err}");
 }
 
-const HANDLES: &str = "use std.fs\nuse std.mem\nuse std.mmap\n\ntest \"files written, read and mapped\" {\n    let _ = fs.write_file(\"rails_native_probe.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var arena = mem.Arena.new(&mem.heap)\n    defer arena.destroy()\n    let back = fs.read_file(\"rails_native_probe.txt\", &arena) catch |e| {\n        assert(false)\n        return\n    }\n    assert(back.len == 5)\n    var v = mmap.open(\"rails_native_probe.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    assert(v.bytes().len == 5)\n    v.close()\n}\n\ntest \"a mapped file closed through two copies\" {\n    let _ = fs.write_file(\"rails_native_probe2.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var a = mmap.open(\"rails_native_probe2.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    var b = a\n    a.close()\n    b.close()\n}\n\ntest \"a mapped file left open\" {\n    let _ = fs.write_file(\"rails_native_probe3.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var v = mmap.open(\"rails_native_probe3.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    assert(v.bytes().len == 5)\n}\n";
+const HANDLES: &str = "use std.fs\nuse std.mem\nuse std.mmap\nuse std.proc\n\ntest \"processes started and waited for\" {\n    loop i in 0..3 {\n        let rc = proc.run(\"cmd /c exit 0\") catch -1\n        assert(rc == 0)\n    }\n}\n\ntest \"files written, read and mapped\" {\n    let _ = fs.write_file(\"rails_native_probe.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var arena = mem.Arena.new(&mem.heap)\n    defer arena.destroy()\n    let back = fs.read_file(\"rails_native_probe.txt\", &arena) catch |e| {\n        assert(false)\n        return\n    }\n    assert(back.len == 5)\n    var v = mmap.open(\"rails_native_probe.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    assert(v.bytes().len == 5)\n    v.close()\n}\n\ntest \"a mapped file closed through two copies\" {\n    let _ = fs.write_file(\"rails_native_probe2.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var a = mmap.open(\"rails_native_probe2.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    var b = a\n    a.close()\n    b.close()\n}\n\ntest \"a mapped file left open\" {\n    let _ = fs.write_file(\"rails_native_probe3.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var v = mmap.open(\"rails_native_probe3.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    assert(v.bytes().len == 5)\n}\n";
 
 #[test]
 fn handles_closed_twice_or_left_open_are_found() {
@@ -56,7 +56,9 @@ fn handles_closed_twice_or_left_open_are_found() {
         .unwrap();
     let _ = fs::remove_dir_all(&dir);
     let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    // BUG 265: a process started is not a handle left open, though Windows keeps some of its own.
+    assert!(err.contains("rails native: test \"processes started and waited for\" ... ok"), "{err}");
     assert!(err.contains("rails native: test \"files written, read and mapped\" ... ok"), "{err}");
-    assert!(err.contains("rails native: test \"a mapped file closed through two copies\" ... finding: the program closes a handle that is not open: closed before, or never opened\n    in h.str:36"), "{err}");
+    assert!(err.contains("rails native: test \"a mapped file closed through two copies\" ... finding: the program closes a handle that is not open: closed before, or never opened\n    in h.str:44"), "{err}");
     assert!(err.contains("rails native: test \"a mapped file left open\" ... finding: the program leaves 2 handles open: the test opened them and never closed them"), "{err}");
 }

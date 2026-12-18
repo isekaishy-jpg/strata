@@ -35,6 +35,9 @@ pub struct ReflectTypes {
     pub field: StructId,
     pub variant: StructId,
     pub kind: UnionId,
+    /// A comparison plan's step, and what it does.
+    pub step: StructId,
+    pub op: UnionId,
 }
 
 #[derive(Debug, Clone)]

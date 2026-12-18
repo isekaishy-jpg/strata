@@ -11,8 +11,9 @@ use kit.synth.core as d
 use kit.synth.values as v
 use kit.synth.fx as fx
 use kit.synth.studio as st
+use shift
 
-up let count: i64 = 28
+up let count: i64 = 29
 
 up type Effect = {
     name: str = "",
@@ -108,6 +109,9 @@ up fn describe(k: i64) -> Effect {
     if k == 27 {
         return Effect { name: "space", first: "Decay", second: "Damping", a: 0.75, b: 0.4 }
     }
+    if k == 28 {
+        return Effect { name: "shift", first: "Offset (Hz)", second: "Spread (Hz)", a: 0.0, b: 3.5 }
+    }
     return Effect {  }
 }
 
@@ -190,6 +194,7 @@ up fn limits(k: i64) -> [4]f64 {
     if k == 17 {
         return [0.0, 12000.0, 0.0, 1.0]
     }
+    if k == 28 { return [-1200.0, 1200.0, 0.0, 240.0] }
     return [-24.0, 24.0, 0.01, 0.1]
 }
 
@@ -353,49 +358,8 @@ up fn Recipe.move(self: *Recipe, i: i64, j: i64) -> bool {
     return true
 }
 
-/// Prepared compensation line. Only technical latency is included.
-up type Alignment = {
-    data: ?*d.Stereo = null,
-    n: i64 = 0,
-    pos: i64 = 0,
-}
-
-up fn Alignment.clear(self: *Alignment) {
-    let p = self.data
-    if p != null {
-        loop i in 0..self.n {
-            p[i] = d.Stereo {  }
-        }
-    }
-    self.pos = 0
-}
-
-up fn Alignment.resize(self: *Alignment, a: mem.Allocator, n: i64) {
-    let p = self.data
-    if p != null {
-        mem.free_array[d.Stereo](a, p, self.n)
-    }
-    self.data = null
-    self.n = n
-    if n > 0 {
-        self.data = mem.alloc_array[d.Stereo](a, n)
-    }
-    self.clear()
-}
-
-up fn Alignment.tick(self: *Alignment, x: d.Stereo) -> d.Stereo {
-    let p = self.data
-    if p == null {
-        return x
-    }
-    let y = p[self.pos]
-    p[self.pos] = x
-    self.pos += 1
-    if self.pos >= self.n {
-        self.pos = 0
-    }
-    return y
-}
+// Keep the original import path available to existing clients.
+up use kit.dsp.alignment.Alignment as Alignment
 
 up fn delay(x: Spec) -> i64 {
     if x.kind == 15 {
@@ -465,6 +429,7 @@ up fn magnitude(p: Spec, hz: f64, sr: f64) -> f64 {
 }
 
 type Unit = {
+    translator: shift.Shifter = shift.Shifter {  },
     band: Band = Band {  },
     second: [2]d.Svf = [d.Svf {  }; 2],
     detector: d.Svf = d.Svf {  },
@@ -478,6 +443,7 @@ type Unit = {
     clock: f64 = 0.0,
     feed_tmp: d.Stereo = d.Stereo {  },
     unprocessed: st.Delay = st.Delay {  },
+    key_delay: st.Delay = st.Delay {},
     parallel: st.Delay = st.Delay {  },
     local: st.Delay = st.Delay {  },
     left: d.Svf = d.Svf {  },
@@ -611,6 +577,9 @@ fn process(u: *Unit, x: d.Stereo, sr: f64, key: f64, bpm: f64) -> d.Stereo {
     let k = p.kind
     let a = p.a
     let b = p.b
+    if k == 28 {
+        return u.translator.tick(x, sr, a, b)
+    }
     if (k == 0 || k == 8 || k == 15) && a != u.cached_db {
         u.cached_db = a
         u.lin = d.db_to_lin(a)
@@ -844,7 +813,16 @@ up fn Chain.set(self: *Chain, i: i64, x: Spec) -> bool {
     return true
 }
 
-up fn Chain.tick(self: *Chain, input: d.Stereo, key: f64) -> d.Stereo {
+up fn Chain.uses_key(self: *Chain) -> bool {
+    loop i in 0..self.recipe.n {
+        let kind = self.recipe.slots[i].kind
+        if kind == 7 || kind == 8 || kind == 26 { return true }
+    }
+    return false
+}
+
+up fn Chain.tick(self: *Chain, input: d.Stereo, external: f64) -> d.Stereo {
+    var key = external
     var x = input
     var dry = input
     if !d.is_finite(x.l) || !d.is_finite(x.r) {
@@ -879,6 +857,10 @@ up fn Chain.tick(self: *Chain, input: d.Stereo, key: f64) -> d.Stereo {
         // mix control blends the entire branch back into that tap.
         let linked = target.link && i + 1 < self.recipe.n
         let lag = delay(c.*)
+        // The next insert sees audio delayed by this unit even on bypass.
+        if lag > 0 && i + 1 < self.recipe.n && key >= 0.0 {
+            key = u.key_delay.tick(d.Stereo { l: key }, lag).l
+        }
         dry = u.parallel.tick(dry, lag)
         let local = u.local.tick(x, lag)
         let ref = if linked { local } else { dry }

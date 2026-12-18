@@ -1,0 +1,257 @@
+//! Rolling capture and bounded per-note grain engines.
+use std.math as m
+use std.mem
+use core
+use kit.audio.bandlimit as sinc
+use kit.synth.sample_data.SampleData
+use kit.synth.sample_map.SampleRegion
+
+// -----------------------------------------------------------------------------
+// Granular Engine with Rolling Live Capture Buffer
+
+up let MAX_GRAINS: i64 = 128
+
+up type GrainWindow = | Hann | Tukey | Triangle
+
+type Grain = {
+    active: bool = false,
+    age: i64 = 0,
+    length: i64 = 1,
+    pos: f64 = 0.0,
+    rate: f64 = 1.0,
+    gain_l: f64 = 0.0,
+    gain_r: f64 = 0.0,
+}
+
+up type GranularParams = {
+    position: f64 = 0.25,       // normalized [0..1] in source buffer
+    scan_speed: f64 = 0.0,      // normalized buffers/sec (can be negative or 0/frozen)
+    pos_jitter: f64 = 0.04,     // random offset [0..0.5]
+    pitch_ratio: f64 = 1.0,     // playback rate (1.0 = original, 0.5 = -1 oct, 2.0 = +1 oct)
+    pitch_jitter: f64 = 0.005,  // random pitch scatter
+    reverse_prob: f64 = 0.25,   // probability [0..1] a grain plays backwards
+    grain_size_s: f64 = 0.14,   // grain duration in seconds
+    density_hz: f64 = 14.0,     // grains spawned per second
+    pan_spread: f64 = 0.75,     // stereo scatter [0..1]
+    window: GrainWindow = GrainWindow.Hann,
+    freeze: bool = false,       // freezes rolling capture & scan position
+    max_grains: i64 = 64,       // bounded polyphony cap <= MAX_GRAINS
+    gain: f64 = 0.5,
+}
+
+up type GranularEngine = {
+    sr: f64 = 48000.0,
+    buf_l: ?*f32 = null,
+    buf_r: ?*f32 = null,
+    cap: i64 = 0,
+    wr: i64 = 0,
+    using_capture: bool = false,
+    grains: [128]Grain = [Grain {}; 128],
+    active_count: i64 = 0,
+    spawn_accum: f64 = 0.0,
+    scan_pos: f64 = 0.0,
+    rng: core.NoiseGen = core.NoiseGen {},
+    params: GranularParams = GranularParams {},
+    alloc: mem.Allocator,
+}
+
+up fn GranularEngine.init(alloc: mem.Allocator, sr: i64, buffer_frames: i64, seed: u64) -> GranularEngine {
+    var cap = buffer_frames
+    if cap < 4096 { cap = 4096 }
+    let bl = mem.alloc_array[f32](alloc, cap)
+    let br = mem.alloc_array[f32](alloc, cap)
+    loop i in 0..cap { bl[i] = 0.0; br[i] = 0.0 }
+    return GranularEngine {
+        sr: sr as f64,
+        buf_l: bl,
+        buf_r: br,
+        cap: cap,
+        wr: 0,
+        using_capture: false,
+        rng: core.NoiseGen.init(seed),
+        alloc: alloc,
+    }
+}
+
+up fn GranularEngine.free(self: *GranularEngine) {
+    let bl = self.buf_l
+    if bl != null { mem.free_array[f32](self.alloc, bl, self.cap); self.buf_l = null }
+    let br = self.buf_r
+    if br != null { mem.free_array[f32](self.alloc, br, self.cap); self.buf_r = null }
+}
+
+up fn GranularEngine.load_sample(self: *GranularEngine, sd: *SampleData) {
+    let bl = self.buf_l
+    let br = self.buf_r
+    if bl == null || br == null || sd.frames <= 0 { return }
+    let n = if sd.frames < self.cap { sd.frames } else { self.cap }
+    loop i in 0..self.cap {
+        if i < n {
+            let s = sd.read_interp(i as f64)
+            bl[i] = s.l as f32
+            br[i] = s.r as f32
+        } else {
+            bl[i] = 0.0
+            br[i] = 0.0
+        }
+    }
+    self.using_capture = false
+}
+
+/// Push one live stereo frame into the rolling capture ring (no-op when frozen).
+up fn GranularEngine.capture_frame(self: *GranularEngine, inp: core.Stereo) {
+    self.using_capture = true
+    if self.params.freeze { return }
+    let bl = self.buf_l
+    let br = self.buf_r
+    if bl == null || br == null { return }
+    bl[self.wr] = inp.l as f32
+    br[self.wr] = inp.r as f32
+    self.wr += 1
+    if self.wr >= self.cap { self.wr = 0 }
+}
+
+fn eval_window(win: GrainWindow, t: f64) -> f64 {
+    let x = core.clamp(t, 0.0, 1.0)
+    if win == GrainWindow.Hann {
+        return 0.5 - 0.5 * m.cos(core.TAU * x)
+    } else if win == GrainWindow.Triangle {
+        return 1.0 - m.abs_f64(2.0 * x - 1.0)
+    } else {
+        // Tukey (alpha = 0.4)
+        if x < 0.2 { return 0.5 * (1.0 - m.cos(core.PI * x / 0.2)) }
+        if x > 0.8 { return 0.5 * (1.0 - m.cos(core.PI * (1.0 - x) / 0.2)) }
+        return 1.0
+    }
+}
+
+fn GranularEngine.spawn_grain(self: *GranularEngine) {
+    var cap_g = self.params.max_grains
+    if cap_g < 1 { cap_g = 1 }
+    if cap_g > MAX_GRAINS { cap_g = MAX_GRAINS }
+    var slot: i64 = -1
+    loop i in 0..cap_g {
+        if !self.grains[i].active {
+            slot = i
+            break
+        }
+    }
+    if slot < 0 { return } // bounded grain storm protection
+
+    var len = (core.clamp(self.params.grain_size_s, 0.005, 1.5) * self.sr) as i64
+    if len < 32 { len = 32 }
+    var base_norm = self.params.position + self.scan_pos + self.rng.white() * self.params.pos_jitter
+    base_norm = base_norm - m.floor(base_norm)
+    let start_pos = base_norm * (self.cap as f64)
+    let rev = self.rng.unit() < core.clamp(self.params.reverse_prob, 0.0, 1.0)
+    var rate = core.clamp(self.params.pitch_ratio, 0.125, 4.0) * (1.0 + self.rng.white() * self.params.pitch_jitter)
+    if rev { rate = -rate }
+    let pan = self.rng.white() * core.clamp(self.params.pan_spread, 0.0, 1.0)
+    let pg = core.pan_gains(pan)
+
+    self.grains[slot] = Grain {
+        active: true,
+        age: 0,
+        length: len,
+        pos: start_pos,
+        rate: rate,
+        gain_l: pg.l,
+        gain_r: pg.r,
+    }
+}
+
+/// Process one stereo frame of granular output (allocation-free).
+up fn GranularEngine.process(self: *GranularEngine) -> core.Stereo {
+    let bl = self.buf_l
+    let br = self.buf_r
+    if bl == null || br == null { return core.Stereo {} }
+
+    let dt = 1.0 / self.sr
+    if !self.params.freeze {
+        self.scan_pos += self.params.scan_speed * dt
+        self.scan_pos = self.scan_pos - m.floor(self.scan_pos)
+    }
+
+    let dens = core.clamp(self.params.density_hz, 0.0, 4000.0)
+    self.spawn_accum += dens * dt
+    loop self.spawn_accum >= 1.0 {
+        self.spawn_accum -= 1.0
+        self.spawn_grain()
+    }
+
+    var out_l = 0.0
+    var out_r = 0.0
+    var act: i64 = 0
+    let cap_f = self.cap as f64
+    var cap_g = self.params.max_grains
+    if cap_g > MAX_GRAINS { cap_g = MAX_GRAINS }
+    loop i in 0..cap_g {
+        if !self.grains[i].active { continue }
+        act += 1
+        let g = &self.grains[i]
+        let t = (g.age as f64) / (g.length as f64)
+        let w = eval_window(self.params.window, t)
+        var p = g.pos
+        p = p - m.floor(p / cap_f) * cap_f
+        let sl=sinc.read(bl, self.cap,1,p,g.rate,1,true).l
+        let sr_v=sinc.read(br,self.cap,1,p,g.rate,1,true).l
+        out_l += sl * w * g.gain_l
+        out_r += sr_v * w * g.gain_r
+
+        g.pos += g.rate
+        g.age += 1
+        if g.age >= g.length { g.active = false }
+    }
+    self.active_count = act
+    // Mild density-aware gain compensation so dense clouds stay controlled
+    let norm = self.params.gain / m.sqrt(1.0 + (act as f64) * 0.25)
+    return core.Stereo { l: out_l * norm, r: out_r * norm }
+}
+
+
+/// Per-note bounded granular playback. PCM is borrowed, grains keep their
+/// own launch position and duration. Scan speed may be negative or frozen.
+up type Cloud={
+ window:i64=0,reverse:f64=0.0,pitch_random:f64=0.0,freeze:bool=false,
+ tuning:[16]f64=[1.0;16],
+ pos:f64=0.0,
+ due:f64=1.0,
+ head:i64=0,
+ age:[16]f64=[1.0;16],
+ step:[16]f64=[0.0;16],
+ read:[16]f64=[0.0;16],
+ pan:[16]f64=[0.0;16],
+}
+up fn Cloud.next(self:*Cloud,sd:*SampleData,r:*SampleRegion,sr:f64,rate:f64,size:f64,speed:f64,position:f64,jitter:f64,scatter:f64,density:f64,noise:f64,side:f64)->core.Stereo{
+ let first=r.start_frame as f64
+ let length=(if r.end_frame>0{r.end_frame}else{sd.frames}) as f64-first
+ let seconds=core.clamp(size*0.001,0.004,0.48)
+ let hz=core.clamp(density,1.0,m.min_f64(180.0,16.0/seconds))
+ if self.due>=1.0{
+ let i=self.head
+ self.head=(i+1)%16
+ self.due-=1.0
+ self.age[i]=0.0
+ self.tuning[i]=(if noise<self.reverse*2.0-1.0 {-1.0}else{1.0})*(if self.pitch_random>0.0 {core.cents_to_ratio(self.pitch_random*side)}else{1.0})
+ self.step[i]=1.0/(seconds*sr)
+ self.pan[i]=core.clamp(r.pan+side*scatter,-1.0,1.0)
+ self.read[i]=self.pos+position*length+noise*jitter*sd.sample_rate as f64*0.001
+ }
+ self.due+=hz/sr
+ if !self.freeze {self.pos+=speed*sd.sample_rate as f64/sr}
+ self.pos-=length*m.floor(self.pos/length)
+ var sum=core.Stereo{}
+ loop i in 0..16{
+ let t=self.age[i]
+ if t>=1.0{continue}
+ let w=eval_window(if self.window==1 {GrainWindow.Tukey}else if self.window==2 {GrainWindow.Triangle}else{GrainWindow.Hann},t)
+ let p=self.read[i]
+ let y=sd.slice(first+p-length*m.floor(p/length),rate,r.quality,r.start_frame,r.start_frame+length as i64,true)
+ self.read[i]+=rate*self.tuning[i]
+ self.age[i]+=self.step[i]
+ sum.l+=y.l*w*(1.0-self.pan[i])
+ sum.r+=y.r*w*(1.0+self.pan[i])
+ }
+ let gain=r.gain/m.max_f64(1.0,hz*seconds*(if self.window==1 {0.8}else{0.5}))
+ return core.Stereo{l:sum.l*gain,r:sum.r*gain}
+}

@@ -1,4 +1,4 @@
-//! `strata-rails`: Strata's checks beyond the compiler (RAILS.md). It is a program of its own, built
+//! `strata-rails`: Strata's checks beyond the compiler (REFERENCE.md §12). It is a program of its own, built
 //! on the compiler's library, released with `strata.exe` and locked to its build; `strata rails`
 //! starts it.
 //!
@@ -6,7 +6,10 @@
 //! 1 when it could not (a compiler from another build, a program that does not compile, a check
 //! this build does not have), 2 for a command line it cannot read.
 
+mod audit;
 mod command;
+mod compiled;
+mod levels;
 mod exact;
 mod limit;
 mod lock;
@@ -25,25 +28,22 @@ use command::{Check, Level, Line, Request};
 use exact::race::{self, Order};
 use strata::driver::{BuildRequest, Product};
 
-/// The checks a level runs: its own and every lower level's.
-fn checks_of(level: Level) -> Vec<Check> {
-    let mut checks = Vec::new();
-    for l in Level::ALL.into_iter().filter(|l| *l <= level) {
-        checks.extend_from_slice(match l {
-            Level::Light => &[Check::Static][..],
-            Level::Moderate => &[Check::Native],
-            Level::Heavy => &[Check::Memory, Check::Threads, Check::Audit],
-            Level::Full => &[Check::Mutate],
-        });
-    }
-    checks
+/// The request for building `file` as `product`, `--debug`, as `strata` builds one file given by
+/// name: with the libraries and the import root of the project it is in (BUG 261).
+pub fn request_for(file: &Path, product: Product) -> Result<BuildRequest, String> {
+    Ok(BuildRequest {
+        checks: true,
+        libraries: strata::project::libraries_for(file)?,
+        root: strata::project::import_root_for(file),
+        ..BuildRequest::new(file, product)
+    })
 }
 
 /// The program, or with `--test` the file's tests, checked as the compiler checks it: what every
 /// check starts from.
 fn check(file: &Path, tests: bool) -> Result<(), String> {
     let product = if tests { Product::Tests } else { Product::Program };
-    strata::driver::check_program(&BuildRequest { checks: true, ..BuildRequest::new(file, product) }).map_err(|d| d.to_string())?;
+    strata::driver::check_program(&request_for(file, product)?).map_err(|d| d.to_string())?;
     Ok(())
 }
 
@@ -125,8 +125,10 @@ fn report_run(test: Option<&(String, Option<String>)>, index: usize, outcome: &e
     run
 }
 
-/// How many thread orders `threads` tries when `--seeds` does not say.
+/// How many thread orders `threads` tries when `--seeds` does not say, and at `full` beyond every
+/// order of a small test.
 const DEFAULT_SEEDS: u32 = 8;
+const FULL_SEEDS: u32 = 100;
 /// The most orders `--exhaustive` tries before it says there are more.
 const MOST_ORDERS: usize = 2000;
 
@@ -187,11 +189,18 @@ fn exact_check(file: &Path, request: &Request, threads: bool) -> Result<(), Stri
         if noteworthy(&in_turn) {
             return found(in_turn, first.1, first.2, "seed 0, in turn, the first tried".into());
         }
+        // Every order; when there are more than can be tried and seeds are asked for too (`full`),
+        // the seeds go on from there.
+        let mut every = false;
         if request.exhaustive {
             let mut next = Some(Vec::new());
             let mut tried = 0;
             while let Some(f) = next {
                 if tried == MOST_ORDERS {
+                    if request.seeds.is_some() {
+                        every = true;
+                        break;
+                    }
                     return found(in_turn, first.1, first.2, format!("the first {MOST_ORDERS} of every order, all clean; there are more"));
                 }
                 let (o, out, err) = run_once(Some((Order::Every(f), span)), given);
@@ -202,7 +211,9 @@ fn exact_check(file: &Path, request: &Request, threads: bool) -> Result<(), Stri
                 }
                 next = race::next_order(&o.choices);
             }
-            return found(in_turn, first.1, first.2, format!("every order, {tried} of them, all clean"));
+            if !every {
+                return found(in_turn, first.1, first.2, format!("every order, {tried} of them, all clean"));
+            }
         }
         let n = request.seeds.unwrap_or(DEFAULT_SEEDS);
         for seed in 1..=n as u64 {
@@ -212,7 +223,8 @@ fn exact_check(file: &Path, request: &Request, threads: bool) -> Result<(), Stri
                 return found(r, out, err, format!("seed {seed}, after {} clean", seed));
             }
         }
-        found(in_turn, first.1, first.2, format!("in turn and seeds 1 to {n}, all clean"))
+        let tried = if every { format!("the first {MOST_ORDERS} of every order and seeds 1 to {n}") } else { format!("in turn and seeds 1 to {n}") };
+        found(in_turn, first.1, first.2, format!("{tried}, all clean"))
     };
     let mut runs = Vec::new();
     if request.test.is_some() {
@@ -336,38 +348,39 @@ fn mutate(file: &Path, request: &Request) -> Result<(), String> {
     Ok(())
 }
 
-fn run(request: Request) -> ExitCode {
-    if request.is_empty() {
-        print!("{}", command::choices());
-        return ExitCode::SUCCESS;
-    }
-    let Some(file) = &request.file else {
-        eprintln!("strata-rails needs the .str file to check");
-        return ExitCode::from(2);
-    };
-    // Windows refuses rails memory a quarter past its own limit, which it watches itself.
-    let most = request.max_memory.unwrap_or_else(limit::default_limit);
-    limit::cap(most + most / 4);
-    let mut checks = request.level.map(checks_of).unwrap_or_default();
-    checks.extend_from_slice(&request.checks);
-    checks.sort();
-    checks.dedup();
-    let (can, cannot): (Vec<Check>, Vec<Check>) = checks.into_iter().partition(|c| matches!(c, Check::Memory | Check::Threads | Check::Native | Check::Static | Check::Mutate));
+/// The checks `can` over one file: the program, or with `--test` its tests.
+fn run_file(file: &Path, request: &Request, can: &[Check]) -> Result<(), ()> {
     // The program's errors first. A check that runs builds the program itself and reports them
     // alike, so the front end runs here only when none will (BUG 251).
     if can.is_empty()
         && let Err(message) = check(file, request.test.is_some())
     {
         eprintln!("{message}");
-        return ExitCode::from(1);
+        return Err(());
     }
-    // `threads` is `memory` with threads in many orders: it runs instead, not as well.
-    let exact = if can.contains(&Check::Threads) { Some(true) } else { can.contains(&Check::Memory).then_some(false) };
+    // `threads` is `memory` with threads: it runs instead, not as well. Both run on the compiled
+    // engine (M334, M339) unless the exact one is asked for: `--exact`, `full`, or an order of
+    // threads to replay or try (`--seed`, `--exhaustive`), which only the exact engine has.
+    let on_exact = request.exact || request.level == Some(Level::Full) || request.seed.is_some() || request.exhaustive;
+    let threads = can.contains(&Check::Threads);
+    let exact = if !on_exact { None } else if threads { Some(true) } else { can.contains(&Check::Memory).then_some(false) };
+    if !on_exact && (threads || can.contains(&Check::Memory)) {
+        let shown = strata::locate::display(file);
+        let (engine, name) = if threads { (native::Engine::Threads, "threads") } else { (native::Engine::Memory, "memory") };
+        match native::check(file, request.test.clone(), &request.args, &shown, engine) {
+            Ok(runs) if request.json => println!("{}", report::json(&shown, &[name], &runs)),
+            Ok(runs) => report::print(name, &runs),
+            Err(message) => {
+                eprintln!("{message}");
+                return Err(());
+            }
+        }
+    }
     if let Some(threads) = exact
-        && let Err(message) = exact_check(file, &request, threads)
+        && let Err(message) = exact_check(file, request, threads)
     {
         eprintln!("{message}");
-        return ExitCode::from(1);
+        return Err(());
     }
     if can.contains(&Check::Static) {
         let shown = strata::locate::display(file);
@@ -396,33 +409,161 @@ fn run(request: Request) -> ExitCode {
             }
             Err(message) => {
                 eprintln!("{message}");
-                return ExitCode::from(1);
+                return Err(());
             }
         }
     }
     if can.contains(&Check::Native) {
         let shown = strata::locate::display(file);
-        match native::check(file, request.test.clone(), &request.args, &shown) {
+        match native::check(file, request.test.clone(), &request.args, &shown, native::Engine::Native) {
             Ok(runs) if request.json => println!("{}", report::json(&shown, &["native"], &runs)),
             Ok(runs) => report::print("native", &runs),
+            Err(message) => {
+                eprintln!("{message}");
+                return Err(());
+            }
+        }
+    }
+    if can.contains(&Check::Mutate)
+        && let Err(message) = mutate(file, request)
+    {
+        eprintln!("{message}");
+        return Err(());
+    }
+    Ok(())
+}
+
+fn run(request: Request) -> ExitCode {
+    if request.is_empty() {
+        print!("{}", command::choices());
+        return ExitCode::SUCCESS;
+    }
+    // The project the file is in, or with no file the one here.
+    let here = std::env::current_dir().unwrap_or_default();
+    let start = request.file.as_ref().and_then(|f| f.parent()).map(|p| here.join(p)).unwrap_or_else(|| here.clone());
+    let project = match strata::project::Project::find(&start) {
+        Ok(p) => p,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
+    let settings = match &project {
+        Some(p) => match levels::settings(&p.root.join(strata::project::MANIFEST_NAME)) {
+            Ok(s) => s,
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(1);
+            }
+        },
+        None => levels::Settings::default(),
+    };
+    // One file, or every file of the project here with tests (its entry when none has).
+    let files: Vec<std::path::PathBuf> = match (&request.file, &project) {
+        (Some(f), _) => vec![f.clone()],
+        (None, Some(p)) => match p.test_files() {
+            Ok(t) if !t.is_empty() => t,
+            Ok(_) => p.entry().into_iter().collect(),
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(1);
+            }
+        },
+        (None, None) => {
+            eprintln!("strata-rails needs the .str file to check, or to be run in a project's folder");
+            return ExitCode::from(2);
+        }
+    };
+    if files.is_empty() {
+        eprintln!("the project has neither tests nor an entry file for rails to check");
+        return ExitCode::from(1);
+    }
+    // Windows refuses rails memory a quarter past its own limit, which it watches itself.
+    let most = request.max_memory.unwrap_or_else(limit::default_limit);
+    limit::cap(most + most / 4);
+    let mut checks = request.level.map(|l| levels::checks_of(l, &settings)).unwrap_or_default();
+    checks.extend_from_slice(&request.checks);
+    checks.sort();
+    checks.dedup();
+    // A level gives `threads` its seeds: a few at `heavy`, every order for a small test and many
+    // seeds for the rest at `full`; flags given say otherwise.
+    let mut request = request;
+    if let Some(level) = request.level {
+        if request.seeds.is_none() {
+            request.seeds = match level {
+                Level::Full => Some(settings.full_seeds.unwrap_or(FULL_SEEDS)),
+                _ => settings.seeds,
+            };
+        }
+        if level == Level::Full && request.seed.is_none() {
+            request.exhaustive = true;
+        }
+    }
+    let per_file: Vec<Check> = checks.iter().copied().filter(|c| *c != Check::Audit).collect();
+    for file in &files {
+        let mut r = request.clone();
+        r.file = Some(file.clone());
+        // A level runs its checks over the tests, where there are tests.
+        if r.level.is_some() && r.test.is_none() && levels::has_tests(file) {
+            r.test = Some(None);
+        }
+        // The audit and a level's steps build what they need themselves.
+        if !per_file.is_empty() && run_file(file, &r, &per_file).is_err() {
+            return ExitCode::from(1);
+        }
+    }
+    if checks.contains(&Check::Audit) {
+        let file = &files[0];
+        let shown = strata::locate::display(file);
+        match audit::run(file, request.against.as_deref()) {
+            Ok(said) if request.json => {
+                let lines: Vec<String> = said.iter().map(|s| format!("{{\"finding\":{},\"text\":{}}}", s.finding, report::json_str(&s.text))).collect();
+                println!("{{\"file\":{},\"check\":\"audit\",\"lines\":[{}],\"findings\":{}}}", report::json_str(&shown), lines.join(","), said.iter().filter(|s| s.finding).count());
+            }
+            Ok(said) => {
+                for s in &said {
+                    eprintln!("rails audit: {}{}", if s.finding { "finding: " } else { "" }, s.text);
+                }
+                let n = said.iter().filter(|s| s.finding).count();
+                eprintln!("rails audit: {n} finding{}", if n == 1 { "" } else { "s" });
+            }
             Err(message) => {
                 eprintln!("{message}");
                 return ExitCode::from(1);
             }
         }
     }
-    if can.contains(&Check::Mutate)
-        && let Err(message) = mutate(file, &request)
-    {
-        eprintln!("{message}");
-        return ExitCode::from(1);
+    // What the level runs beyond the checks, each step said under the level it belongs to.
+    if let Some(level) = request.level {
+        let root = project.as_ref().map(|p| p.root.clone()).unwrap_or(here);
+        let mut findings = 0;
+        let mut lines: Vec<String> = Vec::new();
+        for step in levels::steps_of(level) {
+            let at = if matches!(step, levels::Step::ReleaseTests | levels::Step::Reproducible) { "moderate" } else { "light" };
+            match levels::run_step(step, &files, project.as_ref(), &root) {
+                Ok(said) => {
+                    for s in said {
+                        findings += s.finding as usize;
+                        if request.json {
+                            lines.push(format!("{{\"level\":\"{at}\",\"finding\":{},\"text\":{}}}", s.finding, report::json_str(&s.text)));
+                        } else {
+                            eprintln!("rails {at}: {}{}", if s.finding { "finding: " } else { "" }, s.text);
+                        }
+                    }
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        if request.json {
+            println!("{{\"level\":\"{}\",\"steps\":[{}],\"findings\":{findings}}}", level.name(), lines.join(","));
+        } else {
+            eprintln!("rails {}: {findings} finding{} beyond the checks", level.name(), if findings == 1 { "" } else { "s" });
+        }
     }
-    if cannot.is_empty() {
-        return ExitCode::SUCCESS;
-    }
-    let names: Vec<String> = cannot.iter().map(|c| format!("`{}`", c.name())).collect();
-    eprintln!("this build of strata-rails cannot run {} yet", names.join(", "));
-    ExitCode::from(1)
+    ExitCode::SUCCESS
 }
 
 /// `static`'s report for tools.
@@ -444,6 +585,11 @@ fn static_json(file: &str, o: &stat::Outcome) -> String {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Rails as the compiler, for the tests a level runs (`levels::AS_COMPILER`).
+    if args.first().is_some_and(|a| a == levels::AS_COMPILER) {
+        let rest: Vec<String> = args[1..].to_vec();
+        return strata::stack::with_room(move || strata::cli::run(rest));
+    }
     let line = match command::read(&args) {
         Ok(line) => line,
         Err(message) => {
@@ -470,14 +616,4 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_level_runs_the_ones_below() {
-        assert_eq!(checks_of(Level::Light), vec![Check::Static]);
-        assert_eq!(checks_of(Level::Moderate), vec![Check::Static, Check::Native]);
-        assert_eq!(checks_of(Level::Full).len(), Check::ALL.len());
-    }
-}
+// Which checks each level runs is `levels`' to test.

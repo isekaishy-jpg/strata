@@ -762,6 +762,23 @@ up fn DcBlocker.process(self: *DcBlocker, x: f64) -> f64 {
     return self.y1
 }
 
+/// A finite 2 ms transition for gains on a continuing note. The first
+// sample retains the old gain, including when retargeted mid-ramp.
+up type JoinRamp = {
+    start: f64 = 0.0,
+    remaining: f64 = 0.0,
+}
+up fn JoinRamp.begin(self: *JoinRamp, gain: f64, target: f64) {
+    self.start = gain
+    self.remaining = if gain == target { 0.0 } else { 1.0 }
+}
+up fn JoinRamp.next(self: *JoinRamp, target: f64, sr: f64) -> f64 {
+    if self.remaining <= 0.0 { return target }
+    let y = lerp(target, self.start, smoothstep(self.remaining))
+    self.remaining -= 1.0 / (0.002 * sr)
+    return y
+}
+
 /// One-pole exponential smoother (for click-free parameter changes).
 up type Smoother = {
     cur: f64 = 0.0,
@@ -785,6 +802,7 @@ up fn Smoother.next(self: *Smoother) -> f64 {
 up type CmdKind = | NoteOn | NoteOff | AllNotesOff | SetParam | PitchBend | Sustain | SetPatch | Reset
 
 up type SynthCmd = {
+    overflow_panic: bool = false,
     kind: CmdKind = CmdKind.Reset,
     frame_offset: i64 = 0, // absolute frame or 0 for immediate
     channel: i64 = 0,
@@ -794,48 +812,35 @@ up type SynthCmd = {
     y: f64 = 0.0,          // detune / aux
 }
 
-up let CMD_RING_CAP: i64 = 2048 // power of two
-let CMD_RING_MASK: i64 = 2047
-let PRIO_RING_CAP: i64 = 256
-let PRIO_RING_MASK: i64 = 255
+up let CMD_RING_CAP: i64 = 2048
+up let CMD_STORAGE: i64 = 2304
 
-/// Single-producer single-consumer lock-free command ring with a dedicated priority
-/// lane for `NoteOff`, `AllNotesOff`, and `Reset` so releases survive queue saturation.
+// A single SPSC FIFO with 256 reserved entries. A priority pop could
+// release a key before the attack that was already waiting in the FIFO.
 up type CmdRing = {
     buf: ?*SynthCmd = null,
-    head: i64 = 0, // read index (audio thread)
-    tail: i64 = 0, // write index (control thread)
-    prio_buf: ?*SynthCmd = null,
-    prio_head: i64 = 0,
-    prio_tail: i64 = 0,
+    head: i64 = 0,
+    tail: i64 = 0,
     panic_flag: i64 = 0,
     dropped: i64 = 0,
     alloc: mem.Allocator,
 }
 
 up fn CmdRing.init(alloc: mem.Allocator) -> CmdRing {
-    let buf = mem.alloc_array[SynthCmd](alloc, CMD_RING_CAP)
-    loop i in 0..CMD_RING_CAP { buf[i] = SynthCmd {} }
-    let pbuf = mem.alloc_array[SynthCmd](alloc, PRIO_RING_CAP)
-    loop i in 0..PRIO_RING_CAP { pbuf[i] = SynthCmd {} }
-    return CmdRing { buf: buf, prio_buf: pbuf, alloc: alloc }
+    return CmdRing { buf: mem.alloc_array[SynthCmd](alloc, CMD_STORAGE), alloc: alloc }
 }
 
 up fn CmdRing.free(self: *CmdRing) {
     let b = self.buf
     if b != null {
-        mem.free_array[SynthCmd](self.alloc, b, CMD_RING_CAP)
+        mem.free_array[SynthCmd](self.alloc, b, CMD_STORAGE)
         self.buf = null
-    }
-    let pb = self.prio_buf
-    if pb != null {
-        mem.free_array[SynthCmd](self.alloc, pb, PRIO_RING_CAP)
-        self.prio_buf = null
     }
 }
 
-fn is_critical_cmd(k: CmdKind) -> bool {
-    return k == CmdKind.NoteOff || k == CmdKind.AllNotesOff || k == CmdKind.Reset
+up fn critical(cmd: SynthCmd) -> bool {
+    return cmd.kind == CmdKind.NoteOff || cmd.kind == CmdKind.AllNotesOff || cmd.kind == CmdKind.Reset ||
+        cmd.kind == CmdKind.Sustain && cmd.a == 0 || cmd.kind == CmdKind.NoteOn && cmd.x == 0.0
 }
 
 up fn CmdRing.push(self: *CmdRing, cmd: SynthCmd) -> bool {
@@ -843,63 +848,41 @@ up fn CmdRing.push(self: *CmdRing, cmd: SynthCmd) -> bool {
     if b == null { return false }
     let t = atomic.load(&self.tail, atomic.Order.Relaxed)
     let h = atomic.load(&self.head, atomic.Order.Acquire)
-    if t - h < CMD_RING_CAP {
-        b[t & CMD_RING_MASK] = cmd
-        atomic.store(&self.tail, t + 1, atomic.Order.Release)
-        return true
-    }
-    // Main ring is saturated: route critical release/panic commands to priority lane!
-    if is_critical_cmd(cmd.kind) {
-        let pb = self.prio_buf
-        if pb != null {
-            let pt = atomic.load(&self.prio_tail, atomic.Order.Relaxed)
-            let ph = atomic.load(&self.prio_head, atomic.Order.Acquire)
-            if pt - ph < PRIO_RING_CAP {
-                pb[pt & PRIO_RING_MASK] = cmd
-                atomic.store(&self.prio_tail, pt + 1, atomic.Order.Release)
-                return true
-            }
+    if t - h >= CMD_RING_CAP {
+        if !critical(cmd) {
+            self.dropped += 1
+            return false
         }
-        // Even priority lane full: latch atomic panic flag so voices still silence
-        atomic.store(&self.panic_flag, 1, atomic.Order.Release)
-        return true
-    }
-    self.dropped += 1
-    return false
-}
-
-up fn CmdRing.pop(self: *CmdRing, out: *SynthCmd) -> bool {
-    // Check atomic panic latch first
-    if atomic.load(&self.panic_flag, atomic.Order.Acquire) != 0 {
-        atomic.store(&self.panic_flag, 0, atomic.Order.Release)
-        out.* = SynthCmd { kind: CmdKind.AllNotesOff }
-        return true
-    }
-    // Drain priority lane ahead of normal traffic
-    let pb = self.prio_buf
-    if pb != null {
-        let ph = atomic.load(&self.prio_head, atomic.Order.Relaxed)
-        let pt = atomic.load(&self.prio_tail, atomic.Order.Acquire)
-        if ph < pt {
-            out.* = pb[ph & PRIO_RING_MASK]
-            atomic.store(&self.prio_head, ph + 1, atomic.Order.Release)
+        if t - h >= CMD_STORAGE {
+            // Publish a cutoff. Only traffic preceding this panic is stale.
+            atomic.store(&self.panic_flag, t, atomic.Order.Release)
             return true
         }
     }
+    b[t % CMD_STORAGE] = cmd
+    atomic.store(&self.tail, t + 1, atomic.Order.Release)
+    return true
+}
+
+up fn CmdRing.pop(self: *CmdRing, out: *SynthCmd) -> bool {
     let b = self.buf
     if b == null { return false }
     let h = atomic.load(&self.head, atomic.Order.Relaxed)
+    if atomic.load(&self.panic_flag, atomic.Order.Acquire) != 0 {
+        let cutoff = atomic.exchange(&self.panic_flag, 0, atomic.Order.AcqRel)
+        if cutoff > h { atomic.store(&self.head, cutoff, atomic.Order.Release) }
+        out.* = SynthCmd { kind: CmdKind.AllNotesOff, overflow_panic: true }
+        return true
+    }
     let t = atomic.load(&self.tail, atomic.Order.Acquire)
     if h >= t { return false }
-    out.* = b[h & CMD_RING_MASK]
+    out.* = b[h % CMD_STORAGE]
     atomic.store(&self.head, h + 1, atomic.Order.Release)
     return true
 }
 
 up fn CmdRing.clear(self: *CmdRing) {
+    atomic.store(&self.panic_flag, 0, atomic.Order.Release)
     let t = atomic.load(&self.tail, atomic.Order.Acquire)
     atomic.store(&self.head, t, atomic.Order.Release)
-    let pt = atomic.load(&self.prio_tail, atomic.Order.Acquire)
-    atomic.store(&self.prio_head, pt, atomic.Order.Release)
-    atomic.store(&self.panic_flag, 0, atomic.Order.Release)
 }

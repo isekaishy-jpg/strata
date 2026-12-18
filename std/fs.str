@@ -31,6 +31,8 @@ extern "kernel32.dll" fn CreateFileW(
     template_file: ?*u8,
 ) -> ?*u8
 extern "kernel32.dll" fn DeleteFileW(file_name: ?*u16) -> i32
+extern "kernel32.dll" fn GetFullPathNameW(name: ?*u16, length: u32, buffer: ?*u16, file_part: ?*u8) -> u32
+extern "kernel32.dll" fn GetFileAttributesExW(name: ?*u16, level: i32, info: *u8) -> i32
 extern "kernel32.dll" fn GetFileAttributesW(file_name: ?*u16) -> u32
 extern "kernel32.dll" fn CreateDirectoryW(path_name: ?*u16, security_attrs: ?*u8) -> i32
 extern "kernel32.dll" fn RemoveDirectoryW(path_name: ?*u16) -> i32
@@ -678,6 +680,50 @@ up fn remove_dir_all(path: str, arena: mem.Allocator) -> void ! FsErr {
     return ok()
 }
 
+
+/// `path` as a full path, as Windows makes one: from the drive, with `.` and `..` worked out
+/// against the working folder, in memory from `arena`. The file need not exist.
+up fn full_path(path: str, arena: mem.Allocator) -> str ! FsErr {
+    let wide = mem.wide_temp(path)
+    if wide == null {
+        return err(FsErr.OpenFailed)
+    }
+    defer mem.free_temp(wide as ?*u8)
+    // The length first (with its NUL), then the path.
+    let need = GetFullPathNameW(wide, 0, null, null)
+    if need == 0 {
+        return err(FsErr.OpenFailed)
+    }
+    let buf = mem.alloc_temp((need as i64) * 2) as *u16
+    defer mem.free_temp(buf as ?*u8)
+    let got = GetFullPathNameW(wide, need, buf, null)
+    if got == 0 || got >= need {
+        return err(FsErr.OpenFailed)
+    }
+    return ok(mem.utf8_from_wide(buf, got as i64, arena))
+}
+
+// 100-nanosecond ticks from 1601 to 1970, where Windows and Unix time begin.
+let EPOCH_DIFFERENCE: i64 = 116444736000000000
+
+/// When the file or folder at `path` was last written, in nanoseconds since 1970 (UTC), to
+/// Windows' 100-nanosecond step: what a build's cache or a store compares to see a file changed.
+up fn modified(path: str) -> i64 ! FsErr {
+    let wide = mem.wide_temp(path)
+    if wide == null {
+        return err(FsErr.ReadFailed)
+    }
+    defer mem.free_temp(wide as ?*u8)
+    // WIN32_FILE_ATTRIBUTE_DATA: attributes, then the creation, access and write times, each
+    // two u32 words, low first; then the size.
+    var info: [9]u32 = [0; 9]
+    if GetFileAttributesExW(wide, 0, (&info[0]) as *u8) == 0 {
+        return err(FsErr.ReadFailed)
+    }
+    let ticks = ((info[6] as u64) << 32 | (info[5] as u64)) as i64
+    return ok((ticks - EPOCH_DIFFERENCE) * 100)
+}
+
 // =================================================================================
 // Tests
 // =================================================================================
@@ -1149,4 +1195,33 @@ test "bug98 mkdir all takes long path prefixes" {
     let shown = printed()
     assert(!str.contains(shown, "FAILED"))
     assert(str.contains(shown, "rm_a\\rm_b\\rm_c exists: yes"))
+}
+
+test "a file's full path and when it was written" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let full = full_path("a\\..\\b.txt", &arena) catch { "" }
+    // `a\..` worked out: the working folder, then `b.txt`.
+    assert(full.len > 6 && full[1] == ':' && full[full.len - 6] == '\\')
+    let here = full_path(".", &arena) catch { "" }
+    assert(here.len >= 3 && here[1] == ':')
+    // In the test's own folder: both builds run at once.
+    let dir = testing.temp_dir()
+    let bytes = mem.alloc_bytes(&arena, dir.len + 13)
+    loop i in 0..dir.len { bytes[i] = dir[i] }
+    let leaf = "\\modified.tx"
+    loop i in 0..leaf.len { bytes[dir.len + i] = leaf[i] }
+    bytes[dir.len + leaf.len] = 't'
+    let name = bytes[0..dir.len + leaf.len + 1]
+    let _ = write_file(name, "x") catch { 0 }
+    defer { let _ = delete_file(name) }
+    let t = modified(name) catch { 0 }
+    // Written in this century, and not in the future by more than a day.
+    assert(t > 1600000000 * 1000000000 && t < 4102444800 * 1000000000)
+    var failed = false
+    let _ = modified("no such file, surely.txt") catch |e| {
+        failed = e == FsErr.ReadFailed
+        0
+    }
+    assert(failed)
 }

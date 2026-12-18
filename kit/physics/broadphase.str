@@ -17,7 +17,18 @@ type Node = {
 
 /// 3D broadphase separating static boxes (BVH), moving bodies (swept bounds), and infinite planes.
 /// Preserves the caller's original slice indices in every returned `world.Hit`.
+type ShapeKey = {kind:i32,lo:v.Vec3=v.Vec3 {},hi:v.Vec3=v.Vec3 {},yaw:f64=0.0}
+fn moving(b: *w.Body) -> bool {
+    return b.velocity.x != 0.0 || b.velocity.y != 0.0 || b.velocity.z != 0.0 || b.angular_velocity != 0.0
+}
+
+fn shape_key(b:*w.Body) -> ShapeKey {
+    if b.normal.dot(b.normal)>0.0 {return ShapeKey {kind:2}}
+    if moving(b) {return ShapeKey {kind:1}}
+    return ShapeKey {kind:0,lo:b.lo,hi:b.hi,yaw:b.yaw}
+}
 up type Space = {
+    keys:vec.Vec[ShapeKey],builds:i64=0,
     nodes: vec.Vec[Node],
     static_ids: vec.Vec[i64],
     moving_ids: vec.Vec[i64],
@@ -29,7 +40,8 @@ up type Space = {
 }
 
 up fn Space.new(alloc: mem.Allocator) -> Space {
-    var s = Space {
+    return Space {
+        keys:vec.Vec.new[ShapeKey](alloc),
         nodes: vec.Vec.new[Node](alloc),
         static_ids: vec.Vec.new[i64](alloc),
         moving_ids: vec.Vec.new[i64](alloc),
@@ -37,12 +49,10 @@ up fn Space.new(alloc: mem.Allocator) -> Space {
         stack: vec.Vec.new[i32](alloc),
         candidates: vec.Vec.new[i64](alloc),
     }
-    s.stack.reserve(128)
-    s.candidates.reserve(64)
-    return s
 }
 
 up fn Space.free(s: *Space) {
+    s.keys.free()
     s.nodes.free()
     s.static_ids.free()
     s.moving_ids.free()
@@ -113,7 +123,8 @@ fn build_node(s: *Space, bodies: []w.Body, start: i64, count: i64) -> i32 {
         }
     }
     var left_cnt = l - start
-    if left_cnt == 0 || left_cnt == count { left_cnt = count / 2 }
+    // Bound traversal depth even for exponentially spaced centers.
+    if left_cnt * 4 < count || (count - left_cnt) * 4 < count { left_cnt = count / 2 }
     let right_cnt = count - left_cnt
     let left_idx = build_node(s, bodies, start, left_cnt)
     let right_idx = build_node(s, bodies, start + left_cnt, right_cnt)
@@ -124,17 +135,46 @@ fn build_node(s: *Space, bodies: []w.Body, start: i64, count: i64) -> i32 {
     return idx
 }
 
-/// Rebuilds static BVH and classifies moving boxes and infinite planes from `bodies`.
-up fn Space.build(s: *Space, bodies: []w.Body) {
+fn capacity[T](items: *vec.Vec[T], n: i64) -> void ! mem.AllocError {
+    if n > items.cap { try items.try_reserve(n - items.len) }
+    return ok()
+}
+
+/// Reserve before replacing any indices. On failure the prior build is
+/// still usable with its original bodies. Queries use only this scratch.
+up fn Space.try_build(s: *Space, bodies: []w.Body) -> void ! mem.AllocError {
+    if bodies.len > 0x3fffffff { return err(mem.AllocError.OutOfMemory) }
+    var planes: i64 = 0
+    var movers: i64 = 0
+    loop i in 0..bodies.len {
+        let b = &bodies[i]
+        if b.normal.dot(b.normal) > 0.0 { planes += 1 } else if moving(b) { movers += 1 }
+    }
+    let boxes = bodies.len - planes - movers
+    try capacity[ShapeKey](&s.keys, bodies.len)
+    try capacity[i64](&s.static_ids, boxes)
+    try capacity[i64](&s.plane_ids, planes)
+    try capacity[i64](&s.moving_ids, movers)
+    try capacity[i64](&s.candidates, bodies.len)
+    if boxes > 0 {
+        // Splits start above four and leave at least two boxes per
+        // child. A binary tree with those leaves uses at most boxes nodes.
+        try capacity[Node](&s.nodes, boxes)
+        try capacity[i32](&s.stack, 128)
+    }
+    s.builds += 1
+    s.last_candidates = 0
+    s.keys.len = 0
     s.nodes.len = 0
     s.static_ids.len = 0
     s.moving_ids.len = 0
     s.plane_ids.len = 0
     loop i in 0..bodies.len {
         let b = &bodies[i]
+        s.keys.push(shape_key(b))
         if b.normal.dot(b.normal) > 0.0 {
             s.plane_ids.push(i)
-        } else if b.velocity.dot(b.velocity) > 1e-18 || math.abs_f64(b.angular_velocity) > 1e-12 {
+        } else if moving(b) {
             s.moving_ids.push(i)
         } else {
             // Static boxes (including yaw-rotated static boxes!) go into the 3D BVH via exact world_aabb
@@ -144,6 +184,36 @@ up fn Space.build(s: *Space, bodies: []w.Body) {
     if s.static_ids.len > 0 {
         _ = build_node(s, bodies, 0, s.static_ids.len)
     }
+    return ok()
+}
+
+up fn Space.build(s: *Space, bodies: []w.Body) {
+    s.try_build(bodies) catch { panic("physics broadphase allocation") }
+}
+
+// Moving bodies and plane data are read directly during queries. Only
+// changes in classification or static shape can invalidate the tree.
+up fn Space.try_refresh(s: *Space, bodies: []w.Body) -> void ! mem.AllocError {
+    if s.keys.len==bodies.len {
+        var i=0
+        loop i<bodies.len {
+            let b=&bodies[i]
+            let old=&s.keys.ptr[i]
+            if b.normal.dot(b.normal)>0.0 {
+                if old.kind!=2 {break}
+            } else if moving(b) {
+                if old.kind!=1 {break}
+            } else if old.kind!=0 || old.yaw!=b.yaw || old.lo.x!=b.lo.x || old.hi.x!=b.hi.x ||
+                old.lo.y!=b.lo.y || old.hi.y!=b.hi.y || old.lo.z!=b.lo.z || old.hi.z!=b.hi.z {break}
+            i+=1
+        }
+        if i == bodies.len { return ok() }
+    }
+    return s.try_build(bodies)
+}
+
+up fn Space.refresh(s: *Space, bodies: []w.Body) {
+    s.try_refresh(bodies) catch { panic("physics broadphase refresh") }
 }
 
 /// Collects candidate body indices whose bounds overlap `[qlo, qhi]` (including planes and swept moving boxes).
@@ -164,7 +234,7 @@ fn Space.query_box(s: *Space, bodies: []w.Body, qlo: v.Vec3, qhi: v.Vec3, time: 
         let piv = b.lo.add(b.hi).scale(0.5)
         let hx = (b.hi.x - b.lo.x) * 0.5
         let hz = (b.hi.z - b.lo.z) * 0.5
-        let r_xz = if math.abs_f64(b.angular_velocity) > 1e-12 || math.abs_f64(b.yaw) > 1e-12 {
+        let r_xz = if b.angular_velocity != 0.0 || b.yaw != 0.0 {
             math.sqrt(hx * hx + hz * hz)
         } else {
             0.0
@@ -272,49 +342,11 @@ up fn Space.down(s: *Space, bodies: []w.Body, origin: v.Vec3, reach: f64, time: 
     return best
 }
 
-/// Exact ray-AABB slab test handling parallel axes (`|dir| <= 1e-12`) and zero-thickness boxes explicitly.
-fn ray_aabb_hit(origin: v.Vec3, dir: v.Vec3, lo: v.Vec3, hi: v.Vec3, max_t: f64) -> bool {
-    var tmin = 0.0
-    var tmax = max_t
-    if math.abs_f64(dir.x) <= 1e-12 {
-        if origin.x < lo.x || origin.x > hi.x { return false }
-    } else {
-        let inv = 1.0 / dir.x
-        let t1 = (lo.x - origin.x) * inv
-        let t2 = (hi.x - origin.x) * inv
-        tmin = math.max_f64(tmin, math.min_f64(t1, t2))
-        tmax = math.min_f64(tmax, math.max_f64(t1, t2))
-        if tmax < tmin { return false }
-    }
-    if math.abs_f64(dir.y) <= 1e-12 {
-        if origin.y < lo.y || origin.y > hi.y { return false }
-    } else {
-        let inv = 1.0 / dir.y
-        let t1 = (lo.y - origin.y) * inv
-        let t2 = (hi.y - origin.y) * inv
-        tmin = math.max_f64(tmin, math.min_f64(t1, t2))
-        tmax = math.min_f64(tmax, math.max_f64(t1, t2))
-        if tmax < tmin { return false }
-    }
-    if math.abs_f64(dir.z) <= 1e-12 {
-        if origin.z < lo.z || origin.z > hi.z { return false }
-    } else {
-        let inv = 1.0 / dir.z
-        let t1 = (lo.z - origin.z) * inv
-        let t2 = (hi.z - origin.z) * inv
-        tmin = math.max_f64(tmin, math.min_f64(t1, t2))
-        tmax = math.min_f64(tmax, math.max_f64(t1, t2))
-        if tmax < tmin { return false }
-    }
-    return tmax >= 0.0 && tmin <= max_t
-}
-
 /// BVH-accelerated general 3D raycast matching `world.raycast` with original slice indices.
 up fn Space.raycast(s: *Space, bodies: []w.Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, time: f64, mask: u32) -> ?w.Hit {
     if max_dist <= 0.0 { return null }
-    let dlen = dir_in.length()
-    if dlen <= 1e-12 { return null }
-    let dir = dir_in.scale(1.0 / dlen)
+    let dir = w.ray_direction(origin, dir_in, max_dist)
+    if dir == null || !math.is_finite(time) { return null }
 
     s.candidates.len = 0
     loop i in 0..s.plane_ids.len {
@@ -328,7 +360,7 @@ up fn Space.raycast(s: *Space, bodies: []w.Body, origin: v.Vec3, dir_in: v.Vec3,
         var blo = v.Vec3 {}
         var bhi = v.Vec3 {}
         b.world_aabb(time, &blo, &bhi)
-        if ray_aabb_hit(origin, dir, blo, bhi, max_dist) { s.candidates.push(id) }
+        if w.ray_bounds(origin, dir, blo, bhi, max_dist) { s.candidates.push(id) }
     }
     if s.nodes.len > 0 {
         s.stack.len = 0
@@ -337,7 +369,7 @@ up fn Space.raycast(s: *Space, bodies: []w.Body, origin: v.Vec3, dir_in: v.Vec3,
             let ni = s.stack.ptr[s.stack.len - 1]
             s.stack.len -= 1
             let n = &s.nodes.ptr[ni as i64]
-            if !ray_aabb_hit(origin, dir, n.lo, n.hi, max_dist) { continue }
+            if !w.ray_bounds(origin, dir, n.lo, n.hi, max_dist) { continue }
             if n.count > 0 {
                 let st = n.start as i64
                 loop k in 0..(n.count as i64) {
@@ -357,7 +389,7 @@ up fn Space.raycast(s: *Space, bodies: []w.Body, origin: v.Vec3, dir_in: v.Vec3,
     var best_id: i64 = -1
     loop k in 0..s.candidates.len {
         let id = s.candidates.ptr[k]
-        let hit = w.raycast(bodies[id..(id + 1)], origin, dir, max_dist, time, mask)
+        let hit = w.raycast_unit(bodies[id..(id + 1)], origin, dir, max_dist, time, mask)
         if hit != null {
             if best == null || hit.fraction < best_frac || (hit.fraction == best_frac && id < best_id) {
                 best = w.Hit { index: id, fraction: hit.fraction, normal: hit.normal, depth: hit.depth }

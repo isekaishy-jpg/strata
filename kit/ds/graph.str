@@ -155,6 +155,7 @@ up fn Graph.topo_sort(g: *Graph, arena: mem.Allocator) -> []i64 ! GraphErr {
         }
     }
     if out_len != n {
+        mem.free_array[i64](arena, out, n)
         return err(GraphErr.CycleDetected)
     }
     return ok(out[0..n])
@@ -162,9 +163,10 @@ up fn Graph.topo_sort(g: *Graph, arena: mem.Allocator) -> []i64 ! GraphErr {
 
 /// Return true if the directed graph contains at least one cycle.
 up fn Graph.has_cycle(g: *Graph, arena: mem.Allocator) -> bool {
-    let _ = g.topo_sort(arena) catch {
+    let order = g.topo_sort(arena) catch {
         return true
     }
+    if order.len > 0 { mem.free_array[i64](arena, order.ptr, order.len) }
     return false
 }
 
@@ -232,6 +234,58 @@ up fn Graph.shortest_path(g: *Graph, src: i64, dst: i64, arena: mem.Allocator) -
     return ok(out[0..plen])
 }
 
+up type WalkError =
+    | InvalidRoot
+    | InvalidEdge(i64, i64)
+    | Cycle(i64, i64)
+    | Allocation
+
+type Visit = {
+    parent: i64 = -1,
+    next: i64 = 0,
+    active: bool = false,
+    done: bool = false,
+}
+
+/// Visit only nodes reachable from root, children before parents, once per node.
+/// Each row lists the targets of one node in traversal order. The error pair
+/// identifies the source node and edge offset within its row. Free the result.
+/// O(nodes + reached edges) time, O(nodes) space. No recursion.
+up fn postorder(rows: [][]i64, root: i64, alloc: mem.Allocator) -> vec.Vec[i64] ! WalkError {
+    if root < 0 || root >= rows.len { return err(WalkError.InvalidRoot) }
+    var state = vec.Vec.new[Visit](alloc)
+    defer state.free()
+    state.try_reserve(rows.len) catch { return err(WalkError.Allocation) }
+    state.resize(rows.len, Visit { })
+    var order = vec.Vec.new[i64](alloc)
+    errdefer order.free()
+    order.try_reserve(rows.len) catch { return err(WalkError.Allocation) }
+    var u = root
+    state.ptr[u].active = true
+    loop u >= 0 {
+        let v = &state.ptr[u]
+        if v.next == rows[u].len {
+            order.push(u)
+            v.active = false
+            v.done = true
+            u = v.parent
+            continue
+        }
+        let at = v.next
+        v.next += 1
+        let child = rows[u][at]
+        if child < 0 || child >= rows.len { return err(WalkError.InvalidEdge(u, at)) }
+        let dest = &state.ptr[child]
+        if dest.active { return err(WalkError.Cycle(u, at)) }
+        if !dest.done {
+            dest.active = true
+            dest.parent = u
+            u = child
+        }
+    }
+    return ok(order)
+}
+
 // =================================================================================
 // Tests
 // =================================================================================
@@ -256,7 +310,7 @@ test "graph" {
     let _ = g.add_edge(2, 4) catch { assert(false)
     return }
     assert(g.edge_count() == 6)
-    assert(!g.has_cycle(&arena))
+    assert(!g.has_cycle(&testing.alloc))
 
     let order = g.topo_sort(&arena) catch { assert(false)
     return }
@@ -284,8 +338,8 @@ test "graph" {
     // 5. Add back-edge 4 -> 1 to create a cycle
     let _ = g.add_edge(4, 1) catch { assert(false)
     return }
-    assert(g.has_cycle(&arena))
-    let _ = g.topo_sort(&arena) catch |e| {
+    assert(g.has_cycle(&testing.alloc))
+    let _ = g.topo_sort(&testing.alloc) catch |e| {
         if e == GraphErr.CycleDetected { errs += 1 }
         order
     }
@@ -329,10 +383,10 @@ test "bug219 graph sorts and searches in linear time with the same results" {
     // A cycle is still found.
     let _ = g.add_edge(n - 1, 0) catch { assert(false)
     return }
-    assert(g.has_cycle(&arena))
+    assert(g.has_cycle(&testing.alloc))
 }
 
-test "neighbors are walked newest first" {
+test "neighbors are walked in insertion order" {
     var g = Graph.new(&testing.alloc, 4)
     defer g.free()
     let _ = g.add_edge(0, 2) catch { assert(false)
@@ -365,4 +419,25 @@ test "a graph changed while it is walked stops the program" expects panic("a Gra
         let _ = g.add_edge(v, 0) catch { assert(false)
             return }
     }
+}
+
+test fn bad_walk(rows: [][]i64, root: i64, alloc: mem.Allocator, expected: WalkError) -> bool {
+    var result = postorder(rows, root, alloc) catch |e| { return e == expected }
+    result.free()
+    return false
+}
+
+test "rooted order, shared children, unreachable and malformed edges, scratch exhaustion" {
+    var edges: [6]i64 = [1, 2, 1, 3, 3, -1]
+    var rows = [edges[0..3], edges[3..4], edges[4..5], edges[0..0], edges[5..6]]
+    var result = postorder(rows[..], 0, &testing.alloc) catch { panic("walk") }
+    defer result.free()
+    assert(result.len == 4 && result.ptr[0] == 3 && result.ptr[1] == 1 && result.ptr[2] == 2 && result.ptr[3] == 0)
+    assert(bad_walk(rows[..], 4, &testing.alloc, WalkError.InvalidEdge(4, 0)))
+    edges[4] = 0
+    assert(bad_walk(rows[..], 0, &testing.alloc, WalkError.Cycle(2, 0)))
+    assert(bad_walk(rows[..], 5, &testing.alloc, WalkError.InvalidRoot))
+    var bytes: [8]u8 = [0; 8]
+    var arena = mem.FixedArena.new(bytes[..])
+    assert(bad_walk(rows[..], 0, &arena, WalkError.Allocation))
 }

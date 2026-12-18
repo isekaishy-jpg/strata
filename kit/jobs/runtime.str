@@ -16,6 +16,7 @@ use std.mem
 use std.sync
 use std.sys
 use std.time
+test use std.testing
 
 extern "kernel32.dll" fn SetThreadPriority(thread: ?*u8, priority: i32) -> i32
 
@@ -146,6 +147,13 @@ up fn split_budget(budget: i64) -> [3]i64 {
 
 fn resolve(cfg: Config) -> Effective ! StartError {
     var e = Effective {}
+    // Validate before summing or narrowing any counts. Record links are signed i32.
+    if cfg.high.workers > MAX_WORKERS || cfg.mid.workers > MAX_WORKERS || cfg.low.workers > MAX_WORKERS {
+        return err(StartError.InvalidConfig)
+    }
+    if cfg.max_edges > 0x7FFFFFFF || cfg.max_groups > 0x7FFFFFFF || cfg.trace_capacity < 0 {
+        return err(StartError.InvalidConfig)
+    }
     let explicit = cfg.high.workers >= 0 || cfg.mid.workers >= 0 || cfg.low.workers >= 0
     if explicit {
         e.workers = [if cfg.high.workers > 0 { cfg.high.workers } else { 0 as i64 },
@@ -164,13 +172,16 @@ fn resolve(cfg: Config) -> Effective ! StartError {
     if e.budget > MAX_WORKERS { return err(StartError.InvalidConfig) }
     loop c in 0..3 { e.route[c] = if e.workers[c] > 0 { c } else { -1 as i64 } }
     if cfg.shared_single_worker && e.budget == 1 {
-        e.route = [0 as i64, 0, 0]
+        let only = if e.workers[0] == 1 { 0 as i64 } else if e.workers[1] == 1 { 1 as i64 } else { 2 as i64 }
+        e.route = [only; 3]
         e.shared = true
     }
     if cfg.alias_low_to_mid && e.route[2] < 0 && e.route[1] >= 0 { e.route[2] = e.route[1] }
     let cc = [cfg.high, cfg.mid, cfg.low]
+    var remaining: i64 = 0x7FFFFFFF
     loop c in 0..3 {
-        if cc[c].max_tasks < 1 { return err(StartError.InvalidConfig) }
+        if cc[c].max_tasks < 1 || cc[c].max_tasks > remaining { return err(StartError.InvalidConfig) }
+        remaining -= cc[c].max_tasks
         if cc[c].os_priority < -1 || cc[c].os_priority > 1 { return err(StartError.InvalidConfig) }
         e.max_tasks[c] = cc[c].max_tasks
         e.priority_requested[c] = cc[c].os_priority
@@ -1037,34 +1048,60 @@ fn stop_and_join(rt: *Runtime) {
     rt.thread_count = 0
 }
 
-/// Starts a runtime owned by the calling thread (its owner thread). Either every worker starts,
-/// or every started worker is joined and everything is freed before `StartupFailed` returns.
-/// `alloc` must be thread-safe and outlive the runtime.
-up fn Runtime.create(alloc: mem.Allocator, cfg: Config) -> *Runtime ! StartError {
-    let e = resolve(cfg) catch |why| { return err(why) }
-    let rt = mem.alloc_array[Runtime](alloc, 1)
+fn reserve_array[T](alloc: mem.Allocator, n: i64) -> *T ! StartError {
+    if n <= 0 || n > 0x7FFFFFFFFFFFFFFF / sizeof(T) { return err(StartError.InvalidConfig) }
+    let p = alloc.alloc((n * sizeof(T)) as u64, alignof(T) as u64)
+    if p == null { return err(StartError.StartupFailed) }
+    return ok(p as *T)
+}
+
+// Transfer ownership only after all tables exist. No workers can observe a partial runtime.
+fn storage(alloc: mem.Allocator, cfg: Config, e: Effective) -> *Runtime ! StartError {
     var total: i64 = 0
     loop c in 0..3 { total += e.max_tasks[c] }
+    let ne = if cfg.max_edges > 0 { cfg.max_edges } else { 1 as i64 }
+    let ng = if cfg.max_groups > 0 { cfg.max_groups } else { 1 as i64 }
+    let no = if cfg.max_owner_backlog > 0 { cfg.max_owner_backlog } else { 1 as i64 }
+    let nt = if cfg.trace_capacity > 0 { cfg.trace_capacity } else { 1 as i64 }
+    let rt = try reserve_array[Runtime](alloc, 1)
+    errdefer mem.free_array[Runtime](alloc, rt, 1)
+    let recs = try reserve_array[Rec](alloc, total)
+    errdefer mem.free_array[Rec](alloc, recs, total)
+    let edges = try reserve_array[Edge](alloc, ne)
+    errdefer mem.free_array[Edge](alloc, edges, ne)
+    let groups = try reserve_array[Grp](alloc, ng)
+    errdefer mem.free_array[Grp](alloc, groups, ng)
+    let drops = try reserve_array[DropItem](alloc, total)
+    errdefer mem.free_array[DropItem](alloc, drops, total)
+    let stack = try reserve_array[i32](alloc, total)
+    errdefer mem.free_array[i32](alloc, stack, total)
+    let ring = try reserve_array[i32](alloc, no)
+    errdefer mem.free_array[i32](alloc, ring, no)
+    let trace = try reserve_array[TraceEvent](alloc, nt)
     rt.* = Runtime {
         alloc: alloc,
         id: atomic.fetch_add[u64](&NEXT_RUNTIME_ID, 1, atomic.Order.AcqRel),
         owner_thread: sync.thread_id(),
         cfg: cfg,
         eff: e,
-        recs: mem.alloc_array[Rec](alloc, total),
+        recs: recs,
         rec_total: total,
         threads: [sync.Thread { handle: null }; 64],
-        edges: mem.alloc_array[Edge](alloc, if cfg.max_edges > 0 { cfg.max_edges } else { 1 as i64 }),
-        edge_cap: if cfg.max_edges > 0 { cfg.max_edges } else { 1 as i64 },
-        groups: mem.alloc_array[Grp](alloc, if cfg.max_groups > 0 { cfg.max_groups } else { 1 as i64 }),
-        group_cap: if cfg.max_groups > 0 { cfg.max_groups } else { 1 as i64 },
-        drops: mem.alloc_array[DropItem](alloc, total),
-        free_stack: mem.alloc_array[i32](alloc, total),
-        owner_ring: mem.alloc_array[i32](alloc, if cfg.max_owner_backlog > 0 { cfg.max_owner_backlog } else { 1 as i64 }),
-        owner_cap: if cfg.max_owner_backlog > 0 { cfg.max_owner_backlog } else { 1 as i64 },
-        trace: mem.alloc_array[TraceEvent](alloc, if cfg.trace_capacity > 0 { cfg.trace_capacity } else { 1 as i64 }),
-        trace_cap: if cfg.trace_capacity > 0 { cfg.trace_capacity } else { 0 as i64 },
+        edges: edges, edge_cap: ne,
+        groups: groups, group_cap: ng,
+        drops: drops, free_stack: stack,
+        owner_ring: ring, owner_cap: no,
+        trace: trace, trace_cap: cfg.trace_capacity,
     }
+    return ok(rt)
+}
+
+/// Starts a runtime owned by the calling thread (its owner thread). Either every worker starts,
+/// or every started worker is joined and everything is freed before `StartupFailed` returns.
+/// `alloc` must be thread-safe and outlive the runtime.
+up fn Runtime.create(alloc: mem.Allocator, cfg: Config) -> *Runtime ! StartError {
+    let e = try resolve(cfg)
+    let rt = try storage(alloc, cfg, e)
     loop k in 0..rt.edge_cap { rt.edges[k] = Edge { next_out: if k + 1 < rt.edge_cap { (k + 1) as i32 } else { -1 as i32 } } }
     rt.edge_free = if cfg.max_edges > 0 { 0 as i32 } else { -1 as i32 }
     loop k in 0..rt.group_cap { rt.groups[k] = Grp { next: if k + 1 < rt.group_cap { (k + 1) as i32 } else { -1 as i32 } } }
@@ -1091,7 +1128,11 @@ up fn Runtime.create(alloc: mem.Allocator, cfg: Config) -> *Runtime ! StartError
                 release_storage(rt)
                 return err(StartError.StartupFailed)
             }
-            let st = mem.alloc_array[Start](alloc, 1)
+            let st = reserve_array[Start](alloc, 1) catch {
+                stop_and_join(rt)
+                release_storage(rt)
+                return err(StartError.StartupFailed)
+            }
             st.* = Start { rt: rt, queue: qi }
             let t = sync.spawn(worker_main, st as *u8)
             if t.handle == null {
@@ -1351,14 +1392,19 @@ fn settle_all(rt: *Runtime, deadline: i64, producers: bool) -> bool {
     return false
 }
 
-fn deadline_after(ms: i64) -> i64 { return if ms < 0 { 0 as i64 } else { now() + ms * 1000000 } }
+fn deadline_after(ms: i64) -> i64 {
+    if ms < 0 { return 0 }
+    let start = now()
+    if ms > (0x7FFFFFFFFFFFFFFF - start) / 1000000 { return 0x7FFFFFFFFFFFFFFF }
+    return start + ms * 1000000
+}
 
 /// Waits until everything admitted so far has settled, serving owner delivery when called on the
 /// owner thread. Does not close: a drain is a barrier, and may be repeated. `timeout_ms < 0`
 /// waits without a deadline; on timeout the report lists what is unresolved.
 up fn Runtime.drain(rt: *Runtime, timeout_ms: i64) -> DrainReport ! DrainError {
     if on_worker(rt) { return err(DrainError.WrongThread) }
-    if rt.pumping && is_owner(rt) { return err(DrainError.Reentrant) }
+    if is_owner(rt) && rt.pumping { return err(DrainError.Reentrant) }
     let t0 = now()
     lk(rt)
     var rep = DrainReport {}
@@ -1375,7 +1421,7 @@ up fn Runtime.drain(rt: *Runtime, timeout_ms: i64) -> DrainReport ! DrainError {
 /// again. Only `destroy` frees storage. Refused on a worker and inside an owner callback.
 up fn Runtime.shutdown(rt: *Runtime, timeout_ms: i64, mode: ShutdownMode) -> DrainReport ! DrainError {
     if on_worker(rt) { return err(DrainError.WrongThread) }
-    if rt.pumping && is_owner(rt) { return err(DrainError.Reentrant) }
+    if is_owner(rt) && rt.pumping { return err(DrainError.Reentrant) }
     let t0 = now()
     lk(rt)
     rt.closed = true
@@ -1409,7 +1455,7 @@ up fn Runtime.shutdown(rt: *Runtime, timeout_ms: i64, mode: ShutdownMode) -> Dra
 /// after the check makes the shutdown incomplete: then it returns false, closed but intact.)
 up fn Runtime.destroy(rt: *Runtime) -> bool {
     if on_worker(rt) { return false }
-    if rt.pumping && is_owner(rt) { return false }
+    if is_owner(rt) && rt.pumping { return false }
     lk(rt)
     if rt.owner_reserved > 0 && !is_owner(rt) { rt.mu.unlock(); return false } // refused: not even closed
     rt.closed = true
@@ -1449,7 +1495,7 @@ fn admit_inner(rt: *Runtime, class: Class, d: Desc, check_only: bool) -> i32 ! R
         rt.rejected[Reject.TooLarge as i64] += 1
         return err(Reject.TooLarge)
     }
-    if rt.retained_bytes + d.result_bytes > rt.cfg.max_retained_bytes {
+    if d.result_bytes > rt.cfg.max_retained_bytes - rt.retained_bytes {
         rt.rejected[Reject.BudgetExceeded as i64] += 1
         return err(Reject.BudgetExceeded)
     }
@@ -1590,14 +1636,15 @@ up fn Runtime.wait(rt: *Runtime, t: Task) -> Status ! HandleError {
     if r.state < ST_PUBLISHED && rt.cfg.spin_us > 0 {
         // a short poll on the publication counter before sleeping (the handle keeps `r` alive)
         let deadline = now() + rt.cfg.spin_us * 1000
-        rt.mu.unlock()
         var seen = atomic.load[u64](&rt.pub_epoch, atomic.Order.Acquire)
+        rt.mu.unlock()
         var k: i64 = 0
         loop {
             let e = atomic.load[u64](&rt.pub_epoch, atomic.Order.Acquire)
             if e != seen {
                 seen = e
                 lk(rt)
+                if !valid(rt, t) { return err(HandleError.Stale) }
                 if r.state >= ST_PUBLISHED { break }
                 rt.mu.unlock()
             }
@@ -1606,7 +1653,11 @@ up fn Runtime.wait(rt: *Runtime, t: Task) -> Status ! HandleError {
             if k % 32 == 0 && now() >= deadline { lk(rt); break }
         }
     }
-    loop r.state < ST_PUBLISHED { rt.state_cv.wait(&rt.mu) }
+    if !valid(rt, t) { return err(HandleError.Stale) }
+    loop r.state < ST_PUBLISHED {
+        rt.state_cv.wait(&rt.mu)
+        if !valid(rt, t) { return err(HandleError.Stale) }
+    }
     return ok(r.status)
 }
 
@@ -2225,4 +2276,57 @@ up fn Runtime.join_with_owner(rt: *Runtime, class: Class, worker: fn(*u8), worke
     scope_wait_done(s)
     scope_reclaim(rt, s)
     scope_release(s)
+}
+
+// Startup is the sole allocator during this test. Workers may free their own Start.
+test type Limited = { left: i64 }
+
+test fn Limited.alloc(a: *Limited, size: u64, align: u64) -> ?*u8 {
+    if a.left == 0 { return null }
+    a.left -= 1
+    return testing.alloc.alloc(size, align)
+}
+
+test fn Limited.resize(a: *Limited, p: *u8, old: u64, size: u64, align: u64) -> bool {
+    return false
+}
+
+test fn Limited.free(a: *Limited, p: *u8, size: u64, align: u64) {
+    testing.alloc.free(p, size, align)
+}
+
+test "every startup allocation unwinds before and after spawning a worker" {
+    loop i in 0..10 {
+        var a = Limited { left: i }
+        let _ = Runtime.create(&a, Config { budget: 2 }) catch |e| {
+            assert(e == StartError.StartupFailed)
+            continue
+        }
+        panic("startup unexpectedly succeeded")
+    }
+}
+
+test fn empty_job(ctx: *u8, x: *Exec) -> i64 { return 0 }
+
+test "explicit shared worker, representable quotas and retained byte limits" {
+    let huge: i64 = 0x7FFFFFFFFFFFFFFF
+    let cfg = Config { shared_single_worker: true, mid: ClassConfig { workers: 1 }, max_retained_bytes: huge }
+    let rt = Runtime.create(&testing.alloc, cfg) catch { panic("start") }
+    defer assert(rt.destroy())
+    let e = rt.effective()
+    assert(e.route[0] == 1 && e.route[1] == 1 && e.route[2] == 1)
+    let t = rt.try_spawn(Class.High, Desc { run: empty_job, result_bytes: huge }) catch { panic("spawn") }
+    var rejected = false
+    let _ = rt.try_spawn(Class.Low, Desc { run: empty_job, result_bytes: 1 }) catch |why| {
+        rejected = why == Reject.BudgetExceeded
+        t
+    }
+    assert(rejected)
+    assert((rt.wait(t) catch { panic("wait") }) == Status.Succeeded && rt.release(t))
+    let invalid = [Config { high: ClassConfig { workers: huge }, mid: ClassConfig { workers: 1 } },
+                   Config { low: ClassConfig { max_tasks: 0x7FFFFFFF } }, Config { trace_capacity: -1 }]
+    loop c in invalid[..] {
+        let _ = resolve(c) catch |why| { assert(why == StartError.InvalidConfig); continue }
+        panic("invalid config accepted")
+    }
 }

@@ -31,7 +31,7 @@ use crate::locate::{self, Libraries};
 use crate::parser::Parser;
 
 pub use manifest::{Manifest, Package, TargetKind, check_kit_name, check_name};
-pub use scaffold::{scaffold_kit, scaffold_project};
+pub use scaffold::{scaffold_kit, scaffold_megakit, scaffold_project};
 pub use store::{Step, Store};
 pub use workspace::{Member, Workspace};
 
@@ -122,6 +122,8 @@ pub struct Project {
     /// The kits of the workspace this project is a member of: each one's name and the folder
     /// its modules are in. Empty outside a workspace.
     pub workspace_kits: Vec<(String, PathBuf)>,
+    /// The megakit this project is a member of (MEGAKITS.md), if it is one's.
+    pub megakit: Option<String>,
 }
 
 /// The projects a command applies to, found from a folder.
@@ -132,6 +134,15 @@ pub struct Found {
 }
 
 impl Project {
+    /// The package's name as imports and messages give it: `<megakit>.<member>` for a megakit's
+    /// member, its own name otherwise.
+    pub fn shown_name(&self) -> String {
+        match &self.megakit {
+            Some(mega) if self.package.kind == TargetKind::Kit => format!("{mega}.{}", self.package.name),
+            _ => self.package.name.clone(),
+        }
+    }
+
     /// The project whose manifest is at `manifest_path`.
     pub fn load(manifest_path: &Path) -> Result<Self, String> {
         let root = root_of(manifest_path)?;
@@ -144,10 +155,25 @@ impl Project {
     }
 
     fn in_workspace(root: PathBuf, package: Package, dependencies: Vec<(String, String)>, dev_dependencies: Vec<(String, PathBuf)>) -> Result<Self, String> {
-        let (build_dir, workspace_kits) = match Workspace::containing(&root)? {
+        let mut dependencies = dependencies;
+        let (build_dir, workspace_kits, megakit) = match Workspace::containing(&root)? {
             // Every member builds into the workspace's one build folder, in a folder of its own.
-            Some(workspace) => (workspace.root.join("build").join(&package.name), workspace.kits()),
-            None => (root.join("build"), Vec::new()),
+            Some(workspace) => {
+                // A megakit's members use the outside kits it names, as one release does.
+                for (n, v) in &workspace.dependencies {
+                    match dependencies.iter().find(|(d, _)| d == n) {
+                        Some((_, had)) if had != v => {
+                            return Err(format!("kit {n} is wanted at {had} by {} and at {v} by megakit {}; a program has one version of a kit", package.name, workspace.megakit.clone().unwrap_or_default()));
+                        }
+                        Some(_) => {}
+                        None => dependencies.push((n.clone(), v.clone())),
+                    }
+                }
+                // The megakit's own manifest is the megakit, a member of nothing.
+                let megakit = workspace.megakit.clone().filter(|_| package.kind != TargetKind::Megakit);
+                (workspace.root.join("build").join(&package.name), workspace.kits(), megakit)
+            }
+            None => (root.join("build"), Vec::new(), None),
         };
         Ok(Self {
             root,
@@ -156,6 +182,7 @@ impl Project {
             dev_dependencies,
             build_dir,
             workspace_kits,
+            megakit,
         })
     }
 
@@ -223,7 +250,7 @@ impl Project {
             TargetKind::Dll => Some(Product::Library {
                 file_name: format!("{}.dll", self.package.name),
             }),
-            TargetKind::Kit => None,
+            TargetKind::Kit | TargetKind::Megakit => None,
         }
     }
 
@@ -232,7 +259,7 @@ impl Project {
         let extension = match self.package.kind {
             TargetKind::Exe | TargetKind::Gui => "exe",
             TargetKind::Dll => "dll",
-            TargetKind::Kit => return None,
+            TargetKind::Kit | TargetKind::Megakit => return None,
         };
         Some(self.build_dir.join(mode.name()).join(format!("{}.{extension}", self.package.name)))
     }
@@ -250,7 +277,9 @@ impl Project {
         // A kit's own modules import one another as `kit.<name>.<module>`, the way code that
         // uses the kit does, so the kit is one of its own kits: the one on disk here.
         let is_kit = self.package.kind == TargetKind::Kit;
-        if is_kit && !libraries.kits.iter().any(|(name, _)| name == who) {
+        // A megakit's member is among the workspace's kits by its full name, `<megakit>.<member>`,
+        // and by no other.
+        if is_kit && self.megakit.is_none() && !libraries.kits.iter().any(|(name, _)| name == who) {
             libraries.kits.push((who.clone(), self.src_dir()));
         }
         // Dev dependencies (M326): kits used from their folders, with the dev dependencies they
@@ -308,8 +337,16 @@ impl Project {
                         "kit {who} is this kit and also an installed kit ({name} {version}) that it depends on; it can be only one"
                     ));
                 }
+                if self.megakit.as_ref() == Some(&name) {
+                    return Err(format!("megakit {name} is the one {who} is a member of, and also an installed kit ({name} {version}); it can be only one"));
+                }
                 libraries.kits.push((name, src));
             }
+        }
+        if let Some(mega) = &self.megakit
+            && libraries.kit.join(mega).is_dir()
+        {
+            return Err(format!("kit {mega} ships with the toolchain, so a megakit cannot have that name"));
         }
         for (name, _) in &libraries.kits {
             if libraries.kit.join(name).is_dir() {
@@ -479,6 +516,12 @@ impl Project {
     /// using installed kits alone, since a kit of this workspace would not travel with it.
     /// Returns the kits packed into `out\deps`, as name and version.
     pub fn pack(&self, out: &Path, base: Option<Libraries>) -> Result<Vec<(String, String)>, ProjectError> {
+        if let Some(mega) = &self.megakit {
+            return Err(format!("{} is a member of megakit {mega} and is released with it, as {mega}.{}, not alone", self.package.name, self.package.name).into());
+        }
+        if self.package.kind == TargetKind::Megakit {
+            return self.pack_megakit(out, base);
+        }
         if let Some(listed) = dev_listed(&self.dev_dependencies) {
             return Err(format!(
                 "{} has dev dependencies ({listed}), folders on this machine and no release: it is packed once each is a version in [dependencies]",
@@ -508,6 +551,120 @@ impl Project {
     }
 }
 
+impl Project {
+    /// Pack a megakit (M336): each kit member's siblings and outside kits worked out from its
+    /// imports, each member checked with only those, and the megakit written with them recorded,
+    /// its kit members and, in `deps`, the outside kits it needs. Its programs stay behind.
+    fn pack_megakit(&self, out: &Path, base: Option<Libraries>) -> Result<Vec<(String, String)>, ProjectError> {
+        use std::collections::BTreeSet;
+        let mega = self.package.name.clone();
+        if out.exists() && fs::read_dir(out).map(|mut entries| entries.next().is_some()).unwrap_or(true) {
+            return Err(format!("{} already exists and is not empty", locate::display(out)).into());
+        }
+        let manifest_path = self.root.join(MANIFEST_NAME);
+        let manifest = Manifest::load(&manifest_path)?;
+        let workspace = Workspace::load(&self.root, &manifest)?;
+        let kits: Vec<&workspace::Member> = workspace.members.iter().filter(|m| m.package.kind == TargetKind::Kit).collect();
+        if kits.is_empty() {
+            return Err(format!("megakit {mega} has no kit members to release").into());
+        }
+        // What the whole workspace sees: every member, and the outside kits.
+        let all = self.libraries(base.clone())?.ok_or_else(|| "the toolchain's std was not found".to_string())?;
+        let outside: Vec<(String, String, PathBuf)> = if self.dependencies.is_empty() { Vec::new() } else { Store::open()?.resolve(&self.dependencies, &mega)? };
+        let plain = |p: &Path| locate::identity(p).map(|p| locate::plain(&p)).unwrap_or_else(|_| p.to_path_buf()).display().to_string().to_ascii_lowercase();
+        let inside = |file: &str, dir: &Path| {
+            let f = plain(Path::new(file));
+            let d = plain(dir);
+            f.starts_with(&format!("{}\\", d.trim_end_matches('\\')))
+        };
+        // Each member's direct siblings and outside kits, from what its modules load.
+        let mut uses: Vec<(String, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
+        for m in &kits {
+            let member = Project::load(&m.root.join(MANIFEST_NAME))?;
+            let (mut siblings, mut kits_used) = (BTreeSet::new(), BTreeSet::new());
+            for module in member.modules()? {
+                let request = BuildRequest {
+                    libraries: Some(all.clone()),
+                    root: member.import_root(),
+                    ..BuildRequest::new(&module, Product::Check { needs_main: false })
+                };
+                let typed = driver::check_program(&request)?;
+                for file in &typed.files {
+                    for other in &kits {
+                        if other.package.name != m.package.name && inside(file, &other.root.join("src")) {
+                            siblings.insert(other.package.name.clone());
+                        }
+                    }
+                    for (name, _, src) in &outside {
+                        if inside(file, src) {
+                            kits_used.insert(name.split('.').next().unwrap_or(name).to_string());
+                        }
+                    }
+                }
+            }
+            uses.push((m.package.name.clone(), siblings, kits_used));
+        }
+        // Each member alone, with only the siblings it reaches and the outside kits they import:
+        // what a program taking that member gets.
+        for (name, ..) in &uses {
+            let mut closure: Vec<String> = vec![name.clone()];
+            let mut i = 0;
+            while i < closure.len() {
+                if let Some((_, sib, _)) = uses.iter().find(|(n, ..)| *n == closure[i]) {
+                    for s in sib {
+                        if !closure.contains(s) {
+                            closure.push(s.clone());
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let needed: BTreeSet<String> = uses.iter().filter(|(n, ..)| closure.contains(n)).flat_map(|(_, _, k)| k.iter().cloned()).collect();
+            let member_root = kits.iter().find(|m| m.package.name == *name).map(|m| m.root.clone()).expect("a member");
+            let member = Project::load(&member_root.join(MANIFEST_NAME))?;
+            let alone = Project {
+                workspace_kits: member.workspace_kits.iter().filter(|(n, _)| closure.iter().any(|c| *n == format!("{mega}.{c}"))).cloned().collect(),
+                dependencies: self.dependencies.iter().filter(|(k, _)| needed.contains(k.split('.').next().unwrap_or(k))).cloned().collect(),
+                ..member
+            };
+            if let Err(e) = alone.check_with(alone.libraries(base.clone())?) {
+                return Err(format!("{mega}.{name} does not check with only the members and kits it imports, so the megakit cannot be packed:\n{e}").into());
+            }
+        }
+        // The megakit as it travels.
+        let list = |v: &BTreeSet<String>| v.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ");
+        let mut text = format!("[package]\nname = \"{mega}\"\nversion = \"{}\"\nkind = \"megakit\"\n", self.package.version);
+        if let Some(l) = &self.package.license {
+            text.push_str(&format!("license = \"{l}\"\n"));
+        }
+        let names: Vec<String> = uses.iter().map(|(n, ..)| format!("\"{n}\"")).collect();
+        text.push_str(&format!("\n[workspace]\nmembers = [{}]\n", names.join(", ")));
+        if !self.dependencies.is_empty() {
+            text.push_str("\n[dependencies]\n");
+            for (k, v) in &self.dependencies {
+                text.push_str(&format!("\"{k}\" = \"{v}\"\n"));
+            }
+        }
+        text.push_str("\n# Written by `strata kit pack`: the members and kits each member imports.\n[member-siblings]\n");
+        for (n, sib, _) in &uses {
+            text.push_str(&format!("{n} = [{}]\n", list(sib)));
+        }
+        text.push_str("\n[member-kits]\n");
+        for (n, _, k) in &uses {
+            text.push_str(&format!("{n} = [{}]\n", list(k)));
+        }
+        fs::create_dir_all(out).map_err(|e| format!("failed to create {}: {e}", locate::display(out)))?;
+        fs::write(out.join(MANIFEST_NAME), text).map_err(|e| format!("failed to write {}: {e}", locate::display(out)))?;
+        for m in &kits {
+            store::copy_kit(&m.root, &out.join(&m.package.name))?;
+        }
+        if self.dependencies.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(Store::open()?.pack_dependencies(&self.dependencies, &mega, out)?)
+    }
+}
+
 /// A folder in its plain form, resolved when it exists: `..` taken away, so two paths to one kit
 /// compare equal.
 fn plain_folder(folder: &Path) -> PathBuf {
@@ -522,11 +679,21 @@ pub fn dev_listed(dev: &[(String, PathBuf)]) -> Option<String> {
 /// Where code comes from for one source file, wherever it is: the libraries of the project it
 /// is in, or the toolchain's alone if it is in none. Building, checking and linting a single
 /// file all ask here, so each resolves an import exactly as a build of the project does.
-pub fn libraries_for(file: &Path) -> Option<Libraries> {
-    let folder = locate::identity(file).ok().and_then(|file| file.parent().map(Path::to_path_buf));
-    let project = folder.and_then(|folder| Project::find(&folder).ok().flatten());
-    let from_project = project.and_then(|project| project.libraries(None).ok().flatten());
-    from_project.or_else(Libraries::find)
+///
+/// A manifest that cannot be read, or a project whose kits cannot be found, is this file's error
+/// as it is the project's (BUG 262): a file of the project sees what the project sees, or nothing
+/// is built. A workspace's own manifest, with no `[package]`, makes no project of the file.
+pub fn libraries_for(file: &Path) -> Result<Option<Libraries>, String> {
+    let Some(folder) = locate::identity(file).ok().and_then(|file| file.parent().map(Path::to_path_buf)) else {
+        return Ok(Libraries::find());
+    };
+    let Some(manifest_path) = nearest_manifest(&folder)? else {
+        return Ok(Libraries::find());
+    };
+    if Manifest::load(&manifest_path)?.package.is_none() {
+        return Ok(Libraries::find());
+    }
+    Project::load(&manifest_path)?.libraries(None)
 }
 
 /// The import root (see [`Project::import_root`]) for one source file, wherever it is: that of

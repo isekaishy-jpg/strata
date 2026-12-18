@@ -1,4 +1,4 @@
-//! `mutate` (RAILS.md, R6): whether the tests would notice a mistake. The tested file's own code is
+//! `mutate` (REFERENCE.md §12): whether the tests would notice a mistake. The tested file's own code is
 //! changed slightly in the IR, through the compiler's one pass before code generation: a
 //! comparison (`<` and `<=`, `>` and `>=`, `==` and `!=`), arithmetic (`+` and `-`, `*` to `+`), a
 //! whole number one more, a condition turned round. Every change is built into one program behind a switch, the mutant the
@@ -82,7 +82,7 @@ fn writes_number(line: &str, n: i64) -> bool {
 }
 
 /// A path as compared: one kind of slash, one case, no `\\?\` before it.
-fn norm(p: &str) -> String {
+pub(crate) fn norm(p: &str) -> String {
     let p = p.replace('/', "\\").to_ascii_lowercase();
     p.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(p)
 }
@@ -214,6 +214,64 @@ fn check_code(f: &strata::ir::IrFn, stops: &HashSet<usize>) -> (HashSet<VReg>, H
     }
 }
 
+/// The arithmetic the compiler made for `a[i]` and `a[lo..hi]` in `f` (BUG 260), recognised by its
+/// shape: an index's `base + i * size`, the product by the element's size, a constant, and the sum
+/// read only as an address; a slice's `start * size`, `base + that` and `end - start`. Each is the
+/// compiler's whatever the line shows, so it is not changed. Arithmetic a program writes for an
+/// address it reads at once, `p + i * 8`, has the same shape and is left too.
+fn compiler_arith(f: &strata::ir::IrFn) -> HashSet<VReg> {
+    let mut consts: HashSet<VReg> = HashSet::new();
+    let mut defs: Vec<(VReg, BinaryOp, VReg, VReg)> = Vec::new();
+    // Each value's reads: all of them, and those as an address.
+    let mut reads: HashMap<VReg, (usize, usize)> = HashMap::new();
+    for b in &f.blocks {
+        for ins in &b.instrs {
+            match ins {
+                Instr::ConstInt { dst, .. } => {
+                    consts.insert(*dst);
+                }
+                Instr::BinOp { dst, op, lhs, rhs, .. } => defs.push((*dst, *op, *lhs, *rhs)),
+                _ => {}
+            }
+            strata::codegen::emit::for_each_use(ins, |v| reads.entry(v).or_default().0 += 1);
+            let mut address = |v: VReg| reads.entry(v).or_default().1 += 1;
+            match ins {
+                Instr::Load { addr, .. } | Instr::Store { addr, .. } => address(*addr),
+                Instr::MemCopy { dst, src, .. } => {
+                    address(*dst);
+                    address(*src);
+                }
+                Instr::MemZero { dst, .. } => address(*dst),
+                Instr::AddImm { src, .. } => address(*src),
+                _ => {}
+            }
+        }
+        if let Terminator::Branch { cond, .. } = b.term {
+            reads.entry(cond).or_default().0 += 1;
+        }
+    }
+    let mut made = HashSet::new();
+    for &(m, op, l, r) in &defs {
+        if op != BinaryOp::Mul || !(consts.contains(&l) || consts.contains(&r)) {
+            continue;
+        }
+        let (start, size) = if consts.contains(&r) { (l, r) } else { (r, l) };
+        for &(a, aop, al, ar) in &defs {
+            if aop != BinaryOp::Add || (al != m && ar != m) {
+                continue;
+            }
+            let (all, as_address) = reads.get(&a).copied().unwrap_or_default();
+            let length = defs.iter().find(|&&(_, sop, _, sr)| sop == BinaryOp::Sub && sr == start).map(|d| d.0);
+            if all > 0 && all == as_address {
+                made.extend([a, m, size]);
+            } else if let Some(len) = length {
+                made.extend([a, m, size, len]);
+            }
+        }
+    }
+    made
+}
+
 /// Put the mutation points into `ir`: every mutable operation and condition of `tested`'s own code
 /// (not its tests', `std`'s or the kits'), recorded in `points`. The program sets up the table
 /// each point marks when it starts.
@@ -261,6 +319,7 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
             .map(|b| b.id)
             .collect();
         let (checking, check_branches) = check_code(f, &stops);
+        let made = compiler_arith(f);
         let name = strata_name(&f.name);
         let mut nth: HashMap<(u32, String), u32> = HashMap::new();
         let mut here: (u32, u32) = (u32::MAX, 0);
@@ -277,7 +336,7 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
                 match ins {
                     // The check's own comparisons are left; the arithmetic it checks is the program's.
                     Instr::BinOp { dst, op, lhs, rhs, ty: IrTy::I64, signed }
-                        if ours && changed(op).is_some() && shows(here.1, op) && (!checking.contains(&dst) || matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)) =>
+                        if ours && changed(op).is_some() && shows(here.1, op) && !made.contains(&dst) && (!checking.contains(&dst) || matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)) =>
                     {
                         let alt = changed(op).unwrap();
                         let k = point_of(&mut found, &mut keys, &mut nth, Point { file: short.clone(), line: here.1, function: name.clone(), change: format!("`{}` became `{}`", op_text(op), op_text(alt)) });
@@ -294,7 +353,7 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
                         e.out.push(Instr::BinOp { dst, op: BinaryOp::BitXor, lhs: o, rhs: y, ty: IrTy::I64, signed: false });
                     }
                     // A whole number the line writes, one more.
-                    Instr::ConstInt { dst, val } if ours && !checking.contains(&dst) && val != i64::MAX && shows_number(here.1, val) => {
+                    Instr::ConstInt { dst, val } if ours && !checking.contains(&dst) && !made.contains(&dst) && val != i64::MAX && shows_number(here.1, val) => {
                         let k = point_of(&mut found, &mut keys, &mut nth, Point { file: short.clone(), line: here.1, function: name.clone(), change: format!("`{val}` became `{}`", val + 1) });
                         let o = e.int(val);
                         let on = e.switch(&g, k, k - 1);
@@ -387,16 +446,16 @@ fn point_of(found: &mut Vec<Point>, keys: &mut HashMap<(String, u32, String, u32
 
 /// What one test did in one run.
 #[derive(Debug, Default, Clone)]
-struct Result1 {
-    passed: bool,
-    time: Duration,
-    reached: Vec<u64>,
+pub(crate) struct Result1 {
+    pub(crate) passed: bool,
+    pub(crate) time: Duration,
+    pub(crate) reached: Vec<u64>,
 }
 
 /// Run `tests` of the program at `exe` through the runner's protocol, as mutant `mutant`, each
 /// process given at most `limit`: each test's result, those that were not run when time ran out
 /// counted as not passed.
-fn run_tests(exe: &Path, root: &Path, temp: &Path, stem: &str, tests: &[usize], isolated: &[bool], mutant: u64, limit: Duration) -> HashMap<usize, Result1> {
+pub(crate) fn run_tests(exe: &Path, root: &Path, temp: &Path, stem: &str, tests: &[usize], isolated: &[bool], mutant: u64, limit: Duration) -> HashMap<usize, Result1> {
     let mut results: HashMap<usize, Result1> = HashMap::new();
     let mut queue: Vec<usize> = tests.to_vec();
     let started = Instant::now();
@@ -522,9 +581,8 @@ pub fn run(file: &Path, only: Option<&str>) -> Result<Outcome, String> {
     // A `--debug` build: its IR keeps where each statement is, which the pass needs to find the
     // tested file's code and name each change's line.
     let request = BuildRequest {
-        checks: true,
         extra_pass: Some(ExtraPass { name: "rails mutate".to_string(), run: Arc::new(move |ir: &mut IrProgram| pass(ir, &t2, &p2)) }),
-        ..BuildRequest::new(file, Product::Tests)
+        ..crate::request_for(file, Product::Tests)?
     };
     let built = strata::driver::build(&request).map_err(|d| d.to_string())?;
     let bytes = built.bytes().ok_or("the test program was not made")?.to_vec();

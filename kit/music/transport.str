@@ -186,16 +186,7 @@ up fn prepare_mode(a: mem.Allocator, p: *doc.Document, bank: perf.Bank, sr: i64,
         let _ = issue.fail(0, "Invalid score, instrument binding or automation")
         return null
     }
-    var end = if p.end_tick > 0 { p.end_tick } else { song.loop_ticks() }
-    if p.end_tick == 0 {
-        loop i in 0..p.audio.len {
-            let q = &p.audio.ptr[i]
-            if q.start + q.length > end {
-                end = q.start + q.length
-            }
-        }
-    }
-    let len = song.tick_to_frame(end, sr)
+    let len = song.tick_to_frame(p.duration_ticks(&song), sr)
     let t = mem.alloc_array[Player](a, 1)
     t[0] = Player { tape: media.Tape.init(a, sr), alloc: a, bank: bank, plan: plan, console: mix.Mixer.init(a, sr), rides: vec.Vec.new[Ride](a), sections: vec.Vec.new[i64](a), length: len, tail: (p.tail * sr as f64) as i64 }
     var done = false
@@ -342,8 +333,11 @@ fn Player.ride(self: *Player, reset: bool, frame: i64) {
     }
 }
 
-up fn Player.restart(self: *Player, hard: bool) {
+// A discontinuity restarts the instrument clock at the destination.
+// Continuous section and loop transitions keep the mixer's queued output.
+fn Player.rewind_sources(self: *Player, hard: bool) {
     self.plan.rewind(hard)
+    self.plan.primed = false
     if hard {
         self.previous = d.Stereo {  }
         self.fade_left = 0
@@ -357,6 +351,11 @@ up fn Player.restart(self: *Player, hard: bool) {
     self.position = 0
     self.pending = -1
     self.playing = true
+}
+
+up fn Player.restart(self: *Player, hard: bool) {
+    self.rewind_sources(hard)
+    self.primed = false
 }
 
 /// Queue a jump at the next phrase marker. Existing releases and sends ring out.
@@ -375,13 +374,14 @@ up fn Player.section(self: *Player, index: i64) -> bool {
     return true
 }
 
-up fn Player.locate(self: *Player, target: i64, policy: i64) -> bool {
+fn Player.jump(self: *Player, target: i64, policy: i64) -> bool {
     if target < 0 || target >= self.length || policy < 0 || policy > 2 {
         return false
     }
     self.origin = self.previous
     self.fade_left = self.fade_frames
     self.plan.locate(self.bank, target, policy)
+    self.plan.primed = false
     if policy == 1 {
         self.console.clear_state()
     }
@@ -391,11 +391,20 @@ up fn Player.locate(self: *Player, target: i64, policy: i64) -> bool {
     return true
 }
 
+up fn Player.locate(self: *Player, target: i64, policy: i64) -> bool {
+    if !self.jump(target,policy) {return false}
+    self.primed = false
+    return true
+}
+
 // The source stage owns the plan, tape and transport cursor. The mixer
 // receives the frame that produced each sample, including tempo changes.
 fn Player.sources(self: *Player, bus: *d.Stereo) {
-    let cursor = self.plan.frame
-    let _ = self.plan.tick(self.bank, bus, self.playing && self.position < self.length)
+    if !self.playing {
+        let _ = self.plan.monitor(self.bank,bus)
+        return
+    }
+    let _ = self.plan.tick(self.bank, bus, self.position < self.length)
     if self.playing && self.tape.events.len > 0 && self.position < self.length {
         self.tape.mix(bus, self.position)
     }
@@ -409,10 +418,6 @@ fn Player.sources(self: *Player, bus: *d.Stereo) {
                 bus[i].r += data[2 * self.position + 1] as f64
             }
         }
-    }
-    if !self.playing {
-        self.plan.monitor_frames += self.plan.frame - cursor
-        self.plan.frame = cursor
     }
 }
 
@@ -459,16 +464,16 @@ fn Player.mix_frame(self: *Player, bus: *d.Stereo, frame: i64, cursor: i64, bpm:
 fn Player.step(self: *Player) -> d.Stereo {
     if self.playing && self.pending >= 0 && self.position >= self.boundary {
         let target = self.sections.ptr[self.pending]
-        let _ = self.locate(target, self.jump_policy)
+        let _ = self.jump(target, self.jump_policy)
     }
     if self.playing && self.looping && self.loop_end > self.loop_start && self.position >= self.loop_end {
         self.passes += 1
-        let _ = self.locate(self.loop_start, self.jump_policy)
+        let _ = self.jump(self.loop_start, self.jump_policy)
     }
     if self.playing && self.position >= self.length {
         if self.looping {
             self.passes += 1
-            self.restart(false)
+            self.rewind_sources(false)
         } else if self.position == self.length {
             self.plan.panic_keys()
         }

@@ -20,6 +20,7 @@ use std.hash
 use std.mem
 use std.sort
 use std.vec
+use std.map
 
 up type DynamicBlocker = {
     id: u32 = 0,
@@ -90,6 +91,7 @@ up type NavWorld = {
     blockers: vec.Vec[DynamicBlocker],
     cost_vols: vec.Vec[DynamicCostVol],
     dirty: vec.Vec[TileCoord],
+    marked:map.HashMap[[2]i32,bool],free_slots:vec.Vec[i64],
     next_id: u32 = 1,
 }
 
@@ -104,6 +106,7 @@ up fn NavWorld.build(alloc: mem.Allocator, scene: *nr.InputScene, cfg: nt.BuildC
         blockers: vec.Vec.new[DynamicBlocker](alloc),
         cost_vols: vec.Vec.new[DynamicCostVol](alloc),
         dirty: vec.Vec.new[TileCoord](alloc),
+        marked:map.HashMap.new[[2]i32,bool](alloc,16),free_slots:vec.Vec.new[i64](alloc),
         next_id: 1,
     })
 }
@@ -114,15 +117,14 @@ up fn NavWorld.destroy(w: *NavWorld) {
     w.mesh.destroy()
     w.blockers.free()
     w.cost_vols.free()
+    w.marked.free();w.free_slots.free()
     w.dirty.free()
 }
 
 // Tiles that do not exist yet are queued too; `commit_dirty` creates them if any geometry
 // reaches them.
 fn mark_dirty_tile(w: *NavWorld, tx: i32, tz: i32) {
-    loop i in 0..w.dirty.len {
-        if w.dirty.ptr[i].tx == tx && w.dirty.ptr[i].tz == tz { return }
-    }
+    if w.marked.insert([tx,tz],true)!=null {return}
     w.dirty.push(TileCoord { tx: tx, tz: tz })
 }
 
@@ -376,6 +378,20 @@ fn compose_tile_scene(w: *NavWorld, sc: *nr.InputScene, tx: i32, tz: i32) {
     }
 }
 
+// Existence probe for recycling. Stop at the first contributing triangle
+// instead of assembling the tile twice on ordinary geometry edits.
+fn has_geometry(w:*NavWorld,tc:TileCoord)->bool {
+    let (x0,x1,z0,z1)=nr.tile_raster_rect(w.mesh.cfg,tc.tx,tc.tz)
+    loop i in 0..w.groups.len {
+        let g=&w.groups.ptr[i]
+        if !g.has_bounds || g.hi.x<x0 || g.lo.x>x1 || g.hi.z<z0 || g.lo.z>z1 {continue}
+        loop j in 0..g.tris.len {
+            if nr.tri_overlaps_xz(&g.tris.ptr[j],x0,x1,z0,z1) {return true}
+        }
+    }
+    return false
+}
+
 /// Cheap O(1) link state toggle (no tile rasterization, zero heap allocations).
 up fn NavWorld.set_link_enabled(w: *NavWorld, link_idx: i64, enabled: bool) -> bool {
     if link_idx < 0 || link_idx >= w.mesh.links.len { return false }
@@ -433,27 +449,39 @@ up fn NavWorld.commit_dirty_with_cfg(w: *NavWorld, build_cfg: nt.BuildConfig) ->
     defer staged_slots.free()
     var new_tiles: i64 = 0
 
+    // Resolve removals first, even if additions were queued first. No live
+    // slot or free list is changed until every replacement has succeeded.
+    var retired=vec.Vec.new[i64](w.alloc);defer retired.free()
+    var tasks=vec.Vec.new[TileCoord](w.alloc);defer tasks.free()
     loop di in 0..n_dirty {
-        let tc = w.dirty.ptr[di]
-        var slot: i64 = -1
-        loop i in 0..w.mesh.tiles.len {
-            if w.mesh.tiles.ptr[i].tx == tc.tx && w.mesh.tiles.ptr[i].tz == tc.tz { slot = i; break }
+        let tc=w.dirty.ptr[di]
+        let prior=w.mesh.coords.get([tc.tx,tc.tz])
+        if prior==null {tasks.push(tc);continue}
+        if has_geometry(w,tc) {tasks.push(tc)} else {retired.push(prior)}
+    }
+    var available=w.free_slots.len
+    loop di in 0..tasks.len {
+        let tc=tasks.ptr[di]
+        compose_tile_scene(w,&sc,tc.tx,tc.tz)
+        if sc.tris.len==0 {continue}
+        let prior=w.mesh.coords.get([tc.tx,tc.tz])
+        var slot:i64= -1
+        var next_gen:u16=1
+        if prior!=null {slot=prior} else if retired.len>0 {
+            retired.len-=1;slot=retired.ptr[retired.len]
+        } else if available>0 {
+            available-=1;slot=w.free_slots.ptr[available]
         }
-        compose_tile_scene(w, &sc, tc.tx, tc.tz)
-        var next_gen: u16 = 1
-        if slot < 0 {
-            // A new tile only when geometry reaches it
-            if sc.tris.len == 0 { continue }
-            if w.mesh.tiles.len + new_tiles >= build_cfg.max_tiles as i64 {
-                loop k in 0..staged.len { staged.ptr[k].destroy() }
+        if slot<0 {
+            if w.mesh.tiles.len+new_tiles>=build_cfg.max_tiles as i64 {
+                loop k in 0..staged.len {staged.ptr[k].destroy()}
                 staged.free()
-                return UpdateStats { status: nt.NavStatus.LimitExceeded, dirty_tiles: n_dirty, rebuilt_tiles: 0 }
+                return UpdateStats {status:nt.NavStatus.LimitExceeded,dirty_tiles:n_dirty,rebuilt_tiles:0}
             }
-            slot = w.mesh.tiles.len + new_tiles
-            new_tiles += 1
+            slot=w.mesh.tiles.len+new_tiles;new_tiles+=1
         } else {
-            next_gen = w.mesh.tiles.ptr[slot].gen + 1
-            if next_gen == 0 { next_gen = 1 }
+            next_gen=w.mesh.tiles.ptr[slot].gen +% 1
+            if next_gen==0 {next_gen=1}
         }
 
         var field = nr.build_tile_field(w.alloc, &sc, build_cfg, tc.tx, tc.tz) catch |e| {
@@ -473,17 +501,29 @@ up fn NavWorld.commit_dirty_with_cfg(w: *NavWorld, build_cfg: nt.BuildConfig) ->
     }
 
     // Atomic publish: swap or append all staged tiles, restitch seams, bump version, rebind links
+    w.free_slots.len=available
+    loop i in 0..retired.len {
+        let slot=retired.ptr[i]
+        let old=&w.mesh.tiles.ptr[slot]
+        _=w.mesh.coords.remove([old.tx,old.tz])
+        old.destroy();old.vacant=true
+        w.free_slots.push(slot)
+    }
     let rebuilt = staged.len
     loop k in 0..rebuilt {
         let slot = staged_slots.ptr[k]
         if slot < w.mesh.tiles.len {
-            w.mesh.tiles.ptr[slot].destroy()
+            let old=&w.mesh.tiles.ptr[slot]
+            if !old.vacant {_=w.mesh.coords.remove([old.tx,old.tz])}
+            old.destroy()
+            let cand=&staged.ptr[k]
+            _=w.mesh.coords.insert([cand.tx,cand.tz],slot)
             w.mesh.tiles.ptr[slot] = staged.ptr[k]
         }
     }
     // New tiles were given consecutive slots in staging order
     loop k in 0..rebuilt {
-        if staged_slots.ptr[k] >= w.mesh.tiles.len { w.mesh.tiles.push(staged.ptr[k]) }
+        if staged_slots.ptr[k] >= w.mesh.tiles.len { w.mesh.append_tile(staged.ptr[k]) }
     }
     staged.free()
     w.mesh.version += 1
@@ -492,8 +532,9 @@ up fn NavWorld.commit_dirty_with_cfg(w: *NavWorld, build_cfg: nt.BuildConfig) ->
         w.mesh.stitch_around(w.dirty.ptr[di].tx, w.dirty.ptr[di].tz)
     }
     w.rebind_links()
+    w.marked.clear()
     w.dirty.len = 0
-    return UpdateStats { status: nt.NavStatus.Ok, dirty_tiles: n_dirty, rebuilt_tiles: rebuilt }
+    return UpdateStats { status: nt.NavStatus.Ok, dirty_tiles: n_dirty, rebuilt_tiles: rebuilt+retired.len }
 }
 
 up fn NavWorld.commit_dirty(w: *NavWorld) -> UpdateStats {
@@ -502,12 +543,8 @@ up fn NavWorld.commit_dirty(w: *NavWorld) -> UpdateStats {
 
 /// Reloads a previously unloaded tile `(tx, tz)` cleanly from current scene + dynamic state.
 up fn NavWorld.reload_tile(w: *NavWorld, tx: i32, tz: i32) -> nt.NavStatus {
-    var slot: i64 = -1
-    loop i in 0..w.mesh.tiles.len {
-        if w.mesh.tiles.ptr[i].tx == tx && w.mesh.tiles.ptr[i].tz == tz { slot = i; break }
-    }
-    if slot < 0 { return nt.NavStatus.Outside }
-    w.dirty.push(TileCoord { tx: tx, tz: tz })
+    if !w.mesh.coords.contains([tx,tz]) {return nt.NavStatus.Outside}
+    mark_dirty_tile(w,tx,tz)
     let st = w.commit_dirty_with_cfg(w.mesh.cfg)
     return st.status
 }

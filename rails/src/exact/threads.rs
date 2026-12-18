@@ -1,4 +1,4 @@
-//! Threads on the exact engine (RAILS.md, R1: one thread at a time). Each thread has its own
+//! Threads on the exact engine (REFERENCE.md §12: one thread at a time). Each thread has its own
 //! stack of calls; one runs until it waits for something another must do, ends, sleeps, spins
 //! (`std.atomic.spin_hint`) or has run a slice of instructions, and then the next that can go on
 //! runs, in turn, so a run is the same every time. A thread's slim reader/writer locks, condition

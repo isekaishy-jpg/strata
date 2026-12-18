@@ -1,0 +1,319 @@
+//! Planar RGBA8 mip chains. Alpha stores height, anisotropy, coat and a
+//! reserved channel respectively. RGB colour planes are sRGB, data linear.
+use std.mem
+use std.math as m
+use std.bin
+use std.fs
+use std.fmt
+use kit.jobs.pool as jobs
+use kit.jobs.runtime as rt
+use kit.openpbr.color as c
+use kit.texture.recipe as r
+
+up type Maps = { w:i64,h:i64,plane:i64,data:[]u8, hit:bool=false }
+up fn Maps.channel(s:*Maps,i:i64) -> []u8 {
+    return s.data[(i*s.plane)..((i+1)*s.plane)]
+}
+
+up fn encode(p:*r.Recipe,a:mem.Allocator) -> str {
+    var w=bin.Writer.new(&mem.heap,76)
+    defer w.free()
+    w.write_u32_le(0x32584d53)
+    w.write_u32_le(p.kind as u32)
+    w.write_u64_le(p.seed)
+    w.write_u32_le(p.repeat as u32)
+    w.write_f64_le(p.tint.r); w.write_f64_le(p.tint.g); w.write_f64_le(p.tint.b)
+    w.write_f64_le(p.wear); w.write_f64_le(p.relief); w.write_f64_le(p.warp); w.write_f64_le(p.light)
+    let bytes=w.bytes()
+    let dst=mem.alloc_array[u8](a,76)
+    mem.copy_bytes(dst,bytes.ptr,76)
+    return dst[0..76]
+}
+up fn decode(data:str) -> ?r.Recipe {
+    if data.len!=76 { return null }
+    var b=bin.Reader.from_str(data)
+    let magic=b.read_u32_le() catch { return null }
+    if magic!=0x32584d53 { return null }
+    var p=r.Recipe {}
+    let k=b.read_u32_le() catch { return null }
+    p.kind=k as i64
+    p.seed=b.read_u64_le() catch { return null }
+    let n=b.read_u32_le() catch { return null }
+    p.repeat=n as i64
+    p.tint.r=b.read_f64_le() catch { return null }
+    p.tint.g=b.read_f64_le() catch { return null }
+    p.tint.b=b.read_f64_le() catch { return null }
+    p.wear=b.read_f64_le() catch { return null }
+    p.relief=b.read_f64_le() catch { return null }
+    p.warp=b.read_f64_le() catch { return null }
+    p.light=b.read_f64_le() catch { return null }
+    if !p.valid() { return null }
+    return p
+}
+
+fn half(n:i64) -> i64 { return if n>1 {n/2} else {1} }
+up fn plane_size(width:i64,height:i64) -> i64 {
+    if width<=0 || height<=0 || width>16384 || height>16384 || width*height>67108864 { return 0 }
+    var w=width; var h=height
+    var size:i64=4
+    loop w>1 || h>1 { size+=4*w*h; w=half(w); h=half(h) }
+    return size
+}
+fn byte(x:f64) -> u8 { return (r.sat(x)*255.0+0.5) as u8 }
+fn rgb(dst:[]u8,i:i64,base:c.Color3) {
+    let b=c.linear_to_srgb(base)
+    dst[i]=byte(b.r); dst[i+1]=byte(b.g); dst[i+2]=byte(b.b)
+}
+type Field = { height:f32,detail:f32 }
+// Pure evaluators may be run concurrently. For custom fields the caller
+// owns program identity and cache invalidation.
+up type Program=fn(*r.Recipe,f64,f64) -> r.Sample
+type Work = { program:Program,p:*r.Recipe, out:*Maps, fields:*Field }
+fn sample_row(y:i64,raw:*u8) {
+    let ctx=raw as *Work
+    let out=ctx.out
+    let data=out.data
+    let plane=out.plane
+    loop x in 0..out.w {
+        let j=y*out.w+x
+        let i=j*4
+        let s=ctx.program(ctx.p,(x as f64+0.5)/out.w as f64,(y as f64+0.5)/out.h as f64)
+        ctx.fields[j]=Field { height:s.height as f32,detail:s.detail as f32 }
+        rgb(data,i,s.base)
+        data[i+3]=byte(s.height)
+        data[plane+i+3]=byte(s.aniso)
+        data[plane*2+i]=byte(s.ao)
+        data[plane*2+i+1]=byte(s.rough)
+        data[plane*2+i+2]=byte(s.metal)
+        data[plane*2+i+3]=byte(s.coat)
+        rgb(data,plane*3+i,s.emission)
+        data[plane*3+i+3]=255
+    }
+}
+fn normals_row(y:i64,raw:*u8) {
+    let ctx=raw as *Work
+    let out=ctx.out
+    let w=out.w; let h=out.h
+    let sx=0.5*w as f64*ctx.p.relief
+    let sy=0.5*h as f64*ctx.p.relief
+    loop x in 0..w {
+        let l=ctx.fields[y*w+(x+w-1)%w]
+        let b=ctx.fields[y*w+(x+1)%w]
+        let d=ctx.fields[((y+h-1)%h)*w+x]
+        let t=ctx.fields[((y+1)%h)*w+x]
+        let n=r.normal((b.height-l.height) as f64*sx,(t.height-d.height) as f64*sy,
+            (b.detail-l.detail) as f64*sx,(t.detail-d.detail) as f64*sy)
+        let i=out.plane+4*(y*w+x)
+        out.data[i]=byte(n.x*0.5+0.5)
+        out.data[i+1]=byte(n.y*0.5+0.5)
+        out.data[i+2]=byte(n.z*0.5+0.5)
+    }
+}
+
+// Area-weighted footprints include the last texel even on odd-sized axes.
+// Lost normal variance broadens the roughness lobe instead of shimmering.
+fn mips(out:*Maps,job:?*rt.Exec) -> bool {
+    var w=out.w; var h=out.h; var src:i64=0
+    let p=out.plane
+    let bytes=out.data
+    loop w>1 || h>1 {
+        let dw=half(w); let dh=half(h)
+        let dst=src+4*w*h
+        loop y in 0..dh {
+            if job!=null && job.cancelled() {return false}
+            loop x in 0..dw {
+                var sum=[0.0;16]
+                loop j in (y*h/dh)..(((y+1)*h+dh-1)/dh) {
+                    let wy=m.min_f64(((j+1)*dh) as f64,((y+1)*h) as f64)-m.max_f64((j*dh) as f64,(y*h) as f64)
+                    loop i in (x*w/dw)..(((x+1)*w+dw-1)/dw) {
+                        let wx=m.min_f64(((i+1)*dw) as f64,((x+1)*w) as f64)-m.max_f64((i*dw) as f64,(x*w) as f64)
+                        let weight=wx*wy/(w*h) as f64
+                        loop k in 0..16 {
+                            var value=bytes[src+4*(j*w+i)+(k/4)*p+k%4] as f64/255.0
+                            if k<3 || (k>=12 && k<15) { value=c.srgb_to_linear_scalar(value) }
+                            if k==9 { value*=value }
+                            sum[k]+=value*weight
+                        }
+                    }
+                }
+                let nx=sum[4]*2.0-1.0; let ny=sum[5]*2.0-1.0; let nz=sum[6]*2.0-1.0
+                let len=m.max_f64(0.00001,m.sqrt(nx*nx+ny*ny+nz*nz))
+                sum[4]=0.5+0.5*nx/len; sum[5]=0.5+0.5*ny/len; sum[6]=0.5+0.5*nz/len
+                sum[9]=m.sqrt(sum[9]+0.5*m.max_f64(0.0,1.0-len))
+                loop k in 0..16 {
+                    if k<3 || (k>=12 && k<15) { sum[k]=c.linear_to_srgb_scalar(sum[k]) }
+                    bytes[dst+4*(y*dw+x)+(k/4)*p+k%4]=byte(sum[k])
+                }
+            }
+        }
+        src=dst; w=dw; h=dh
+    }
+    return true
+}
+
+fn execute(program:Program,p:*r.Recipe,w:i64,h:i64,a:mem.Allocator,pool:?*jobs.Pool,job:?*rt.Exec) -> ?Maps {
+    let size=plane_size(w,h)
+    if size==0 || !p.valid() { return null }
+    let fields=mem.alloc_array[Field](&mem.heap,w*h)
+    defer mem.free_array[Field](&mem.heap,fields,w*h)
+    let data=mem.alloc_array[u8](a,4*size)
+    var result=Maps { w:w,h:h,plane:size,data:data[0..(4*size)] }
+    var ctx=Work { program:program,p:p,out:&result,fields:fields }
+    if pool!=null {
+        jobs.parallel_for(pool,h,sample_row,&ctx as *u8)
+        jobs.parallel_for(pool,h,normals_row,&ctx as *u8)
+    } else {
+        loop y in 0..h { if job!=null && job.cancelled() {return null}; sample_row(y,&ctx as *u8) }
+        loop y in 0..h { if job!=null && job.cancelled() {return null}; normals_row(y,&ctx as *u8) }
+    }
+    if !mips(&result,job) {return null}
+    return result
+}
+
+up fn run(program:Program,p:*r.Recipe,w:i64,h:i64,a:mem.Allocator,pool:?*jobs.Pool) -> ?Maps {
+    return execute(program,p,w,h,a,pool,null)
+}
+up fn cancellable(p:*r.Recipe,w:i64,h:i64,a:mem.Allocator,job:*rt.Exec) -> ?Maps {
+    return execute(r.evaluate,p,w,h,a,null,job)
+}
+up fn generate(p:*r.Recipe,w:i64,h:i64,a:mem.Allocator,pool:?*jobs.Pool) -> ?Maps {
+    return run(r.evaluate,p,w,h,a,pool)
+}
+
+// Fixed-cell sheets include replicated gutters. A single row is a trim
+// sheet. Regions exclude the gutters and can be passed to Finish.region.
+up fn region(index:i64,cols:i64,rows:i64,width:i64,height:i64,pad:i64) -> [4]f32 {
+    if index<0 || cols<=0 || rows<=0 || index>=cols*rows || width<1 || height<1 || pad<0 { return [0.0;4] }
+    let w=width+2*pad; let h=height+2*pad
+    return [((index%cols)*w+pad) as f32/(w*cols) as f32,((index/cols)*h+pad) as f32/(h*rows) as f32,
+        width as f32/(w*cols) as f32,height as f32/(h*rows) as f32]
+}
+
+up fn sheet(tiles:[]Maps,cols:i64,pad:i64,a:mem.Allocator) -> ?Maps {
+    if cols<1 || tiles.len==0 || tiles.len%cols!=0 || pad<0 || pad>512 { return null }
+    let tw=tiles[0].w; let th=tiles[0].h
+    let src=plane_size(tw,th)
+    if src==0 { return null }
+    loop i in 0..tiles.len {
+        let t=&tiles[i]
+        if t.w!=tw || t.h!=th || t.plane!=src || t.data.len!=4*src { return null }
+    }
+    let cw=tw+2*pad; let ch=th+2*pad
+    let w=cw*cols; let h=ch*(tiles.len/cols)
+    let bytes=plane_size(w,h)
+    if bytes==0 { return null }
+    let data=mem.alloc_array[u8](a,4*bytes)
+    var result=Maps { w:w,h:h,plane:bytes,data:data[0..(4*bytes)] }
+    loop y in 0..h {
+        loop x in 0..w {
+            let tile=&tiles[(y/ch)*cols+x/cw]
+            let u=m.max_i64(0,m.min_i64(tw-1,x%cw-pad))
+            let v=m.max_i64(0,m.min_i64(th-1,y%ch-pad))
+            loop i in 0..4 { mem.copy_bytes(&data[i*bytes+4*(y*w+x)],&tile.data[i*src+4*(v*tw+u)],4) }
+        }
+    }
+    _=mips(&result,null)
+    return result
+}
+
+up fn digest(bytes:str) -> u64 {
+    var h:u64=0xcbf29ce484222325
+    loop i in 0..bytes.len { h=(h^bytes[i] as u64)*%1099511628211 }
+    return h
+}
+
+// The caller owns the returned bytes through its allocator. A truncated
+// or stale cache entry is treated as a miss, never as authoritative data.
+up fn cached(p:*r.Recipe,w:i64,h:i64,dir:str,a:mem.Allocator,pool:?*jobs.Pool) -> ?Maps {
+    let size=plane_size(w,h)
+    if size==0 || !p.valid() { return null }
+    if dir.len==0 { return generate(p,w,h,a,pool) }
+    var scratch=mem.Arena.pages(8192)
+    defer scratch.destroy()
+    var key=bin.Writer.new(&scratch,84)
+    key.write_str(encode(p,&scratch))
+    key.write_u32_le(w as u32); key.write_u32_le(h as u32)
+    let k=key.bytes()
+    let id=digest(k.ptr[0..k.len])
+    var path=fmt.StringBuilder.new(&scratch)
+    path.push_str(dir); path.push_str("/"); path.push_hex(id); path.push_str(".smt")
+    let file=path.as_str()
+    let expected=16+4*size
+    let n=fs.file_size(file) catch { 0 }
+    if n==expected {
+        let b=fs.read_file(file,&scratch) catch { "" }
+        var rd=bin.Reader.from_str(b)
+        let stored=rd.read_u64_le() catch { 0 as u64 }
+        let hash=rd.read_u64_le() catch { 0 as u64 }
+        if b.len==expected && stored==id && hash==digest(b[16..expected]) {
+            let data=mem.alloc_array[u8](a,4*size)
+            mem.copy_bytes(data,&b.ptr[16],4*size)
+            return Maps { w:w,h:h,plane:size,data:data[0..(4*size)],hit:true }
+        }
+    }
+    let result=generate(p,w,h,a,pool)
+    if result==null { return null }
+    fs.mkdir_all(dir) catch { return result }
+    var packed=bin.Writer.new(&scratch,expected)
+    packed.write_u64_le(id)
+    let payload=result.data.ptr[0..result.data.len]
+    packed.write_u64_le(digest(payload))
+    packed.write_str(payload)
+    let bytes=packed.bytes()
+    let _=fs.write_file(file,bytes.ptr[0..bytes.len]) catch { 0 }
+    return result
+}
+
+/// Straight-alpha sRGB cutouts. Area filter in linear premultiplied space,
+/// then restore base-level threshold coverage with a histogram quantile.
+/// Never apply this operation to height, anisotropy or blended transparency.
+/// Returns the actual number of surviving texels. Ties are spread evenly
+/// across scan order, with at most half a texel of coverage rounding.
+up fn cutout_mip(src:[]u8,w:i64,h:i64,dst:[]u8,threshold:u8,coverage:f64) -> ?i64 {
+    if plane_size(w,h)==0 || src.len!=w*h*4 || threshold==0 || !(coverage>=0.0 && coverage<=1.0) {return null}
+    let dw=half(w);let dh=half(h)
+    if dst.len!=dw*dh*4 {return null}
+    var histogram=[0 as i64;256]
+    var linear=[0.0;256]
+    loop i in 0..256 {linear[i]=c.srgb_to_linear_scalar(i as f64/255.0)}
+    loop y in 0..dh {
+        loop x in 0..dw {
+            var sum=[0.0;3];var alpha=0.0
+            loop j in (y*h/dh)..(((y+1)*h+dh-1)/dh) {
+                let wy=m.min_i64((j+1)*dh,(y+1)*h)-m.max_i64(j*dh,y*h)
+                loop i in (x*w/dw)..(((x+1)*w+dw-1)/dw) {
+                    let wx=m.min_i64((i+1)*dw,(x+1)*w)-m.max_i64(i*dw,x*w)
+                    let k=4*(j*w+i)
+                    let weight=src[k+3] as f64*(wx*wy) as f64
+                    alpha+=weight
+                    loop ch in 0..3 {sum[ch]+=linear[src[k+ch] as i64]*weight}
+                }
+            }
+            let q=4*(y*dw+x)
+            if alpha>0.0 {rgb(dst,q,c.rgb(sum[0]/alpha,sum[1]/alpha,sum[2]/alpha))} else {loop ch in 0..3 {dst[q+ch]=src[4*((y*h/dh)*w+x*w/dw)+ch]}}
+            let a=m.min_i64(255,(alpha/(w*h) as f64+0.5) as i64)
+            dst[q+3]=a as u8;histogram[a]+=1
+        }
+    }
+    let target=(coverage*(dw*dh) as f64+0.5) as i64
+    var covered=0
+    loop i in (threshold as i64)..256 {covered+=histogram[i]}
+    if covered==target {return target}
+    var higher=0;var pivot=255
+    loop pivot>0 && higher+histogram[pivot]<target {higher+=histogram[pivot];pivot-=1}
+    let needed=target-higher
+    var err_sum=histogram[pivot]/2
+    loop i in 0..(dw*dh) {
+        let at=i*4+3;let a=dst[at] as i64
+        if a==pivot {
+            err_sum+=needed
+            if err_sum>=histogram[pivot] {dst[at]=threshold;err_sum-=histogram[pivot]} else {dst[at]=threshold-1}
+        } else if a<pivot {
+            dst[at]=(a*(threshold as i64-1)/pivot) as u8
+        } else {
+            dst[at]=(threshold as i64+(a-pivot)*(255-threshold as i64)/(255-pivot)) as u8
+        }
+    }
+    return target
+}
+

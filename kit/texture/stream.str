@@ -1,0 +1,154 @@
+//! Background material compilation. Each request owns its allocator. Jobs
+//! only deal in CPU bytes and never reference the renderer or its device.
+use std.mem
+use kit.jobs.pool as jobs
+use kit.jobs.runtime as rt
+use std.vec
+use kit.texture.recipe
+use kit.texture.bake
+
+up type Ticket = {
+    group:jobs.WaitGroup=jobs.WaitGroup {}, arena:mem.Arena, path:str,
+    recipe:recipe.Recipe,w:i64,h:i64,result:?bake.Maps=null,
+}
+fn compile(raw:*u8) {
+    let t=raw as *Ticket
+    t.result=bake.cached(&t.recipe,t.w,t.h,t.path,&t.arena,null)
+}
+// Limit includes temporary fields and the packed file on a cache miss.
+up fn start(pool:*jobs.Pool,p:recipe.Recipe,w:i64,h:i64,path:str,budget:i64) -> ?*Ticket {
+    let size=bake.plane_size(w,h)
+    if size==0 || !p.valid() || size*8+w*h*8+65536+path.len>budget { return null }
+    let t=mem.alloc_array[Ticket](&mem.heap,1)
+    var a=mem.Arena.pages(65536)
+    let name=mem.alloc_array[u8](&a,path.len+1)
+    if path.len>0 { mem.copy_bytes(name,path.ptr,path.len) }
+    t.*=Ticket { arena:a,recipe:p,w:w,h:h,path:name[0..path.len] }
+    t.group.add(1)
+    pool.submit(compile,t as *u8,&t.group)
+    return t
+}
+
+up fn Ticket.ready(t:*Ticket) -> bool {
+    t.group.mu.lock()
+    let done=t.group.count==0
+    t.group.mu.unlock()
+    return done
+}
+up fn Ticket.wait(t:*Ticket,pool:*jobs.Pool) -> ?bake.Maps {
+    pool.wait(&t.group)
+    return t.result
+}
+up fn Ticket.release(t:*Ticket,pool:*jobs.Pool) {
+    pool.wait(&t.group)
+    t.arena.destroy()
+    mem.free_array[Ticket](&mem.heap,t,1)
+}
+
+// The runtime and queue have the same owner. Request IDs belong to the
+// caller and stay leased until release. An identical request is coalesced,
+// a conflicting reuse is rejected. Pump the runtime before reading results.
+up type Request={
+    id:u64,signature:u64,rev:u64,p:recipe.Recipe,w:i64,h:i64,
+    task:rt.Task=rt.Task {},scratch:i64,output:i64,
+    arena:mem.Arena,staged:?bake.Maps=null,
+    delivered:bool=false,discard:bool=false,status:rt.Status=rt.Status.Pending,
+}
+up type Queue={
+    runtime:*rt.Runtime,items:vec.Vec[*Request],limit:i64,used:i64=0,peak:i64=0,
+    scratch:i64=0,output:i64=0,duplicates:i64=0,refused:i64=0,promotions:i64=0,
+}
+up fn Queue.new(runtime:*rt.Runtime,bytes:i64) -> Queue {
+    return Queue {runtime:runtime,limit:bytes,items:vec.Vec.new[*Request](&mem.heap)}
+}
+up fn Queue.find(q:*Queue,id:u64) -> ?*Request {
+    loop i in 0..q.items.len {if q.items.ptr[i].id==id {return q.items.ptr[i]}}
+    return null
+}
+fn work(ctx:*u8,job:*rt.Exec) -> i64 {
+    let item=ctx as *Request
+    let maps=bake.cancellable(&item.p,item.w,item.h,&item.arena,job)
+    if job.cancelled() {return rt.CANCELLED}
+    if maps==null {return 1}
+    item.staged=maps
+    return 0
+}
+fn deliver(ctx:*u8,d:*rt.Delivery) {
+    let item=ctx as *Request
+    item.status=if item.discard {rt.Status.Cancelled} else {d.status}
+    item.delivered=true
+}
+up fn Queue.request(q:*Queue,id:u64,revision:u64,p:recipe.Recipe,w:i64,h:i64,urgent:bool) -> bool {
+    let size=bake.plane_size(w,h)
+    if id==0 || size==0 || !p.valid() {return false}
+    var temp=mem.Arena.new(&mem.heap);defer temp.destroy()
+    let signature=bake.digest(bake.encode(&p,&temp))
+    let prior=q.find(id)
+    if prior!=null {
+        if prior.rev!=revision || prior.w!=w || prior.h!=h || prior.signature!=signature || prior.discard {return false}
+        q.duplicates+=1
+        if urgent && !prior.delivered && q.runtime.reprioritize(prior.task,rt.Urgency.Urgent) {q.promotions+=1}
+        return true
+    }
+    let scratch=8*w*h
+    let output=4*size
+    let charge=scratch+output+sizeof(Request)+65536
+    if q.limit<charge || q.used>q.limit-charge {q.refused+=1;return false}
+    let item=mem.alloc_array[Request](&mem.heap,1)
+    item.*=Request {id:id,rev:revision,signature:signature,p:p,w:w,h:h,
+        scratch:scratch,output:output,arena:mem.Arena.pages(output+4096)}
+    let desc=rt.Desc {ctx:item as *u8,run:work,deliver:deliver,deliver_ctx:item as *u8,
+        result_bytes:output,urgency:if urgent {rt.Urgency.Urgent} else {rt.Urgency.Background}}
+    let task=q.runtime.try_spawn(rt.Class.Low,desc) catch {
+        item.arena.destroy();mem.free_array[Request](&mem.heap,item,1)
+        q.refused+=1;return false
+    }
+    item.task=task
+    q.items.push(item);q.used+=charge;q.scratch+=scratch;q.output+=output
+    if q.used>q.peak {q.peak=q.used}
+    return true
+}
+up fn Queue.result(q:*Queue,id:u64,revision:u64) -> ?bake.Maps {
+    let item=q.find(id)
+    if item==null || item.discard || item.rev!=revision || !item.delivered || item.status!=rt.Status.Succeeded {return null}
+    return item.staged
+}
+up fn Queue.cancel(q:*Queue,id:u64) -> bool {
+    let item=q.find(id)
+    if item==null {return false}
+    item.discard=true
+    if !item.delivered {_=q.runtime.cancel(item.task)}
+    return true
+}
+up fn Queue.release(q:*Queue,id:u64) -> bool {
+    loop i in 0..q.items.len {
+        let item=q.items.ptr[i]
+        if item.id!=id {continue}
+        if !item.delivered || !q.runtime.release(item.task) {return false}
+        q.used-=item.scratch+item.output+sizeof(Request)+65536
+        q.scratch-=item.scratch;q.output-=item.output
+        item.arena.destroy()
+        mem.free_array[Request](&mem.heap,item,1)
+        q.items.len-=1
+        if i<q.items.len {q.items.ptr[i]=q.items.ptr[q.items.len]}
+        return true
+    }
+    return false
+}
+// Owner-thread shutdown, before destroying the shared runtime. Does not
+// close the runtime or cancel another customer's tasks.
+up fn Queue.destroy(q:*Queue) -> bool {
+    loop i in 0..q.items.len {_=q.cancel(q.items.ptr[i].id)}
+    loop q.items.len>0 {
+        let item=q.items.ptr[q.items.len-1]
+        if item.delivered {
+            if !q.release(item.id) {return false}
+        } else {
+            _=q.runtime.wait_owner_work(10)
+            _=q.runtime.pump(64,0) catch {return false}
+        }
+    }
+    q.items.free()
+    return true
+}
+

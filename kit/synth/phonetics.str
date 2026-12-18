@@ -1,0 +1,97 @@
+//! Continuous source-filter voice. A syllable has an onset, two vowel
+//! targets and a final consonant. Age is in seconds, independent of pitch.
+use core as d
+use std.math as m
+
+up type Syllable = {
+    from_v: i64 = 1,
+    to_v: i64 = 3,
+    onset: i64 = 1,
+    coda: i64 = 0,
+    attack: f64 = 0.052,
+    change: f64 = 0.14,
+    glide: f64 = 0.18,
+    tract: f64 = 1.0,
+    breath: f64 = 0.12,
+    tension: f64 = 0.49,
+    gain: [5]f64 = [0.83, 0.59, 0.33, 0.18, 0.093],
+    tuning: [5]f64 = [1.0; 5],
+    bw: [5]f64 = [85.0, 115.0, 148.0, 236.0, 345.0],
+}
+
+up type Throat = {
+    phase: f64 = 0.0,
+    aspiration: d.Svf = d.Svf {  },
+    hiss: d.Svf = d.Svf {  },
+    bands: [5]d.Svf = [d.Svf {  }; 5],
+    pos: [5]f64 = [0.0; 5],
+    transition: f64 = 0.0,
+    released: f64 = 0.0,
+    lip: f64 = 0.0,
+}
+
+// a, e, i, o, u, schwa, open e, nasal m
+fn vowel(id: i64, k: i64) -> f64 {
+    let vowels = [790.0, 1170.0, 2460.0, 3280.0, 4270.0, 480.0, 1940.0, 2570.0, 3350.0, 4180.0, 285.0, 2240.0, 3010.0, 3560.0, 4470.0, 503.0, 850.0, 2350.0, 3280.0, 4130.0, 315.0, 757.0, 2150.0, 3180.0, 3950.0, 495.0, 1485.0, 2460.0, 3470.0, 4500.0, 630.0, 1740.0, 2490.0, 3420.0, 4480.0, 248.0, 1180.0, 2010.0, 3100.0, 3900.0]
+    if id < 0 || id > 7 {
+        return vowels[25 + k]
+    }
+    return vowels[id * 5 + k]
+}
+
+// Consonants 0 open, 1 h, 2 s, 3 sh, 4 t, 5 k, 6 m, 7 f.
+// A tie moves the tract toward its next vowel without starting the onset.
+up fn Throat.tick(self: *Throat, p: *Syllable, hz: f64, sr: f64, age: f64, noise: f64, pressure: f64, shift: f64, tie: bool, release: bool) -> f64 {
+    if sr < 8000.0 || !d.is_finite(hz) || !d.is_finite(sr) {
+        return 0.0
+    }
+    let dt = 1.0 / sr
+    if release {
+        self.released += dt
+    } else {
+        self.released = 0.0
+    }
+    let ending = release && p.coda != 0
+    let id = if ending { p.coda } else if tie { 0 } else { p.onset }
+    let local = if ending { self.released } else { age }
+    let life = if ending { 0.082 } else { m.max_f64(0.001, p.attack) }
+    let u = local / life
+    let stop = id == 4 || id == 5
+    let articulation = if id == 0 { 0.0 } else if ending { d.smoothstep(u * 4.0) } else { 1.0 - d.smoothstep((u - 0.34) / 0.66) }
+    let gate = if id == 6 { 1.0 - 0.39 * articulation } else { 1.0 - articulation }
+    let morph = d.smoothstep((age - p.change) / m.max_f64(p.glide, 0.001))
+    let effort = d.clamp(pressure, 0.0, 1.3)
+    let tight = d.clamp(p.tension + 0.32 * (effort - 0.6), 0.0, 1.0)
+    let jitter = 0.0027 * m.sin(self.transition * 41.01) + 0.0014 * m.sin(self.transition * 67.17)
+    self.transition += dt
+    self.phase += d.clamp(hz, 12.0, sr * 0.36) * (1.0 + jitter) / sr
+    self.phase -= m.floor(self.phase)
+    let q = self.phase
+    let opening = 0.37 + 0.07 * (1.0 - tight)
+    let shut = 0.29 - 0.18 * tight
+    // Flow derivative of a smooth opening and faster closing glottal pulse.
+    let pulse = if q < opening { m.sin(d.PI * q / opening) } else if q < opening + shut { -opening / shut * m.sin(d.PI * (q - opening) / shut) } else { 0.0 }
+    let aspirate = self.aspiration.process(noise, 1680.0, 0.76, sr, d.FilterMode.Bandpass)
+    let raw = gate * pulse * (0.49 + effort * 0.37) + aspirate * (p.breath * (0.48 + q) + (if id == 1 { 1.46 * articulation } else { 0.0 }))
+    let scale = d.clamp(p.tract * shift, 0.55, 1.85)
+    var voice = 0.0
+    loop k in 0..5 {
+        let center = d.lerp(vowel(p.from_v, k), vowel(p.to_v, k), morph)
+        let aim = scale * d.clamp(p.tuning[k], 0.5, 2.0) * (if id == 6 { d.lerp(center, vowel(7, k), articulation) } else { center })
+        if self.pos[k] == 0.0 {
+            self.pos[k] = aim
+        }
+        self.pos[k] += d.clamp(82.0 * dt, 0.0, 1.0) * (aim - self.pos[k])
+        let f = self.pos[k]
+        let resonance = d.clamp(f / m.max_f64(30.0, p.bw[k]), 1.0, 16.0)
+        let band = self.bands[k].process(raw, f, resonance, sr, d.FilterMode.Bandpass)
+        let mix = if id == 6 && k > 0 { 1.0 - 0.85 * articulation } else { 1.0 }
+        voice += p.gain[k] * band * mix / m.sqrt(resonance) * d.smoothstep((sr * 0.46 - f) / (sr * 0.06))
+    }
+    let peak = if id == 2 || id == 4 { 6430.0 } else if id == 5 { 1710.0 } else if id == 7 { 4350.0 } else { 3020.0 }
+    let hiss = self.hiss.process(noise, peak, 1.22, sr, d.FilterMode.Bandpass)
+    let burst = if stop { d.smoothstep((u - 0.25) * 25.0) * m.exp(-m.max_f64(0.0, u - 0.29) * 8.5) } else if id == 2 || id == 3 || id == 7 { articulation * d.smoothstep(u * 6.0) * (if ending { 1.0 - d.smoothstep(u) } else { 1.0 }) } else { 0.0 }
+    let y = 1.44 * voice + 0.098 * raw + burst * hiss * (if stop { 1.35 } else if id == 7 { 0.39 } else { 0.72 })
+    self.lip += d.clamp(0.68 + 0.18 * tight, 0.0, 1.0) * (y - self.lip)
+    return d.soft_clip(self.lip)
+}

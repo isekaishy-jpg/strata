@@ -1,0 +1,63 @@
+//! Offline dual-carrier speech harmonizer. Pitch changes the oscillators,
+//! formant moves the synthesis bank. Neither affects the recording's clock.
+use std.math as m
+use kit.synth.club as c
+use kit.synth.core as d
+use kit.synth.sample_data as sm
+use kit.dsp.vocoder as voc
+
+up type Double = {
+    key: f64 = 48.0,
+    interval: f64 = 7.0,
+    formant: f64 = 1.0,
+    direct: f64 = 0.5,
+    wet: f64 = 0.24,
+    width: f64 = 0.54,
+    tune: f64 = 0.0,
+    decay: f64 = 0.081,
+}
+
+up fn place(a: *c.Session, out: c.Bus, t: f64, steps: f64, s: *sm.SampleData, x: Double) -> bool {
+    if !(t >= 0.0 && t < 1000000.0 && steps > 0.0 && steps < 1000000.0 && x.key >= 0.0 && x.key <= 127.0 && x.interval >= -48.0 && x.interval <= 48.0 && x.key + x.interval >= 0.0 && x.key + x.interval <= 127.0 && x.formant >= 0.5 && x.formant <= 2.0 && x.tune >= -24.0 && x.tune <= 24.0 && x.width >= 0.0 && x.width <= 1.0 && x.direct >= 0.0 && x.direct <= 3.0 && x.wet >= 0.0 && x.wet <= 3.0 && x.decay >= 0.002 && x.decay <= 3.0) || s.frames < 2 || s.sample_rate < 1 {
+        return false
+    }
+    let at = c.frame(a, t)
+    if at >= out.n {
+        return false
+    }
+    let speed = m.pow_f64(2.0, x.tune / 12.0) * s.sample_rate as f64 / 48000.0
+    let n = m.min_f64((out.n - at) as f64, m.min_f64(c.frame(a, steps) as f64, (s.frames - 1) as f64 / speed)) as i64
+    if n < 2 {
+        return false
+    }
+    var lo = voc.Bank {  }
+    var hi = voc.Bank {  }
+    if !lo.prepare(48000.0, 0.003, x.decay) || !hi.prepare(48000.0, 0.004, x.decay * 0.84) {
+        return false
+    }
+    var left = d.Osc {  }
+    var right = d.Osc {  }
+    var core = d.Osc {  }
+    var breath = d.Svf {  }
+    var clean = d.Svf {  }
+    let f = d.pitch_to_hz(x.key)
+    let g = d.pitch_to_hz(x.key + x.interval)
+    let tail = m.min_f64(3.0 * x.decay * 48000.0, (out.n - at - n) as f64) as i64
+    loop i in 0..n + tail {
+        var v = 0.0
+        if i < n {
+            let sample = s.read_rate(i as f64 * speed, speed, 1)
+            v = 0.5 * (sample.l + sample.r) * d.smoothstep(i as f64 / 112.0) * d.smoothstep((n - i) as f64 / 805.0)
+        }
+        let h = core.next(d.OscShape.Pulse, f * 2.006, 48000.0, 0.39)
+        let a0 = left.next(d.OscShape.Saw, f, 48000.0, 0.5) + 0.41 * h
+        let a1 = right.next(d.OscShape.Saw, g, 48000.0, 0.5) + 0.29 * h
+        let l = lo.tick(v, 0.53 * a0, x.formant, 0.12, false)
+        let r = hi.tick(v, 0.48 * a1, x.formant, 0.12, false)
+        let fade = d.smoothstep((n + tail - i) as f64 / 625.0)
+        let diff = breath.process(l - r, 218.0, 0.74, 48000.0, d.FilterMode.Highpass) * x.width * 0.52
+        let center = v * x.direct + x.wet * 0.52 * clean.process(l + r, 234.0, 0.77, 48000.0, d.FilterMode.Highpass)
+        c.put(out, at + i, fade * (center + x.wet * diff), fade * (center - x.wet * diff))
+    }
+    return true
+}

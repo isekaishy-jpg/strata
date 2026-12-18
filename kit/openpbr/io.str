@@ -1,0 +1,470 @@
+//! OpenPBR Surface v1.1.2 — Versioned Portable Persistence (`.opbr`),
+//! MaterialX `open_pbr_surface` Subset Interchange, and glTF PBR Loss-Reporting Adapter (Section 07).
+
+use std.mem
+use std.vec
+use std.str as sstr
+use std.fmt
+use std.math as m
+use kit.math.linalg as la
+use color as col
+use surface as surf
+
+up let DOC_VERSION: i64 = 1
+
+up type IoErr = | InvalidHeader | UnsupportedVersion | MalformedLine | UnknownParam | OutOfRange | Truncated | UnsupportedGraph
+
+up type MaterialDoc = {
+    name: str = "Untitled",
+    id: str = "opbr_default",
+    unit_meters: f64 = 1.0,
+    surface: surf.Surface = surf.Surface {},
+    unknown_field_count: i64 = 0,
+}
+
+/// Extract ONLY the canonical ASWF OpenPBR Surface v1.1.2 record with no tool/authoring metadata.
+up fn MaterialDoc.extract_standard(doc: *MaterialDoc) -> surf.Surface {
+    return doc.surface
+}
+
+// -----------------------------------------------------------------------------
+// Portable Versioned `.opbr` Text Format (deterministic, human-readable, strict validation)
+
+fn parse_f64_str(s: str) -> ?f64 {
+    let n = s.len
+    if n == 0 { return null }
+    var i: i64 = 0
+    loop i < n && (s.ptr[i] == 32 || s.ptr[i] == 9) { i += 1 }
+    if i >= n { return null }
+    var neg = false
+    if s.ptr[i] == 45 { neg = true; i += 1 } else if s.ptr[i] == 43 { i += 1 }
+    var int_part: f64 = 0.0
+    var digits: i64 = 0
+    loop i < n && s.ptr[i] >= 48 && s.ptr[i] <= 57 {
+        int_part = int_part * 10.0 + ((s.ptr[i] - 48) as f64)
+        digits += 1
+        i += 1
+    }
+    var frac: f64 = 0.0
+    var scale: f64 = 0.1
+    if i < n && s.ptr[i] == 46 {
+        i += 1
+        loop i < n && s.ptr[i] >= 48 && s.ptr[i] <= 57 {
+            frac += ((s.ptr[i] - 48) as f64) * scale
+            scale *= 0.1
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { return null }
+    var exp_val: i64 = 0
+    if i < n && (s.ptr[i] == 101 || s.ptr[i] == 69) {
+        i += 1
+        var eneg = false
+        if i < n && s.ptr[i] == 45 { eneg = true; i += 1 } else if i < n && s.ptr[i] == 43 { i += 1 }
+        var ed: i64 = 0
+        loop i < n && s.ptr[i] >= 48 && s.ptr[i] <= 57 {
+            if exp_val > 400 { return null }
+            exp_val = exp_val * 10 + ((s.ptr[i] - 48) as i64)
+            ed += 1; i += 1
+        }
+        if ed == 0 { return null }
+        if eneg { exp_val = -exp_val }
+    }
+    if i != n || exp_val > 308 || exp_val < -324 { return null }
+    var val = int_part + frac
+    if exp_val != 0 { val *= m.pow_f64(10.0, exp_val as f64) }
+    if !col.is_finite_f64(val) { return null }
+    return if neg { -val } else { val }
+}
+
+fn str_slice(s: str, a: i64, b: i64) -> str {
+    if a >= b { return "" }
+    return s.ptr[a..b]
+}
+
+fn trim_str(s: str) -> str {
+    var a: i64 = 0
+    var b: i64 = s.len
+    loop a < b && (s.ptr[a] == 32 || s.ptr[a] == 9 || s.ptr[a] == 13 || s.ptr[a] == 10) { a += 1 }
+    loop b > a && (s.ptr[b - 1] == 32 || s.ptr[b - 1] == 9 || s.ptr[b - 1] == 13 || s.ptr[b - 1] == 10) { b -= 1 }
+    return str_slice(s, a, b)
+}
+
+fn parse_3f64(s: str) -> ?[3]f64 {
+    // Expects "a,b,c" or "a b c"
+    var vals: [3]f64 = [0.0; 3]
+    var k: i64 = 0
+    var i: i64 = 0
+    let n = s.len
+    loop k < 3 {
+        loop i < n && (s.ptr[i] == 32 || s.ptr[i] == 9 || s.ptr[i] == 44) { i += 1 }
+        if i >= n { return null }
+        let start = i
+        loop i < n && s.ptr[i] != 32 && s.ptr[i] != 9 && s.ptr[i] != 44 { i += 1 }
+        let tok = str_slice(s, start, i)
+        let fv = parse_f64_str(tok)
+        if fv == null { return null }
+        vals[k] = fv
+        k += 1
+    }
+    loop i < n && (s.ptr[i] == 32 || s.ptr[i] == 9) { i += 1 }
+    if i != n { return null }
+    return vals
+}
+
+fn append_str(buf: *vec.Vec[u8], s: str) {
+    loop i in 0..s.len { buf.push(s.ptr[i]) }
+}
+
+fn append_owned(buf: *vec.Vec[u8], alloc: mem.Allocator, s: str) {
+    append_str(buf, s)
+    alloc.free(s.ptr, s.len as u64, 1)
+}
+
+fn finish_buf(buf: *vec.Vec[u8], alloc: mem.Allocator) -> str {
+    let out = mem.alloc_array[u8](alloc, buf.len)
+    loop i in 0..buf.len { out[i] = buf.ptr[i] }
+    let len = buf.len
+    buf.free()
+    return out[0..len]
+}
+
+up fn save_opbr(alloc: mem.Allocator, doc: *MaterialDoc) -> str {
+    var buf = vec.Vec.new[u8](alloc)
+    append_str(&buf, "OPBR_DOC 1\n")
+    append_owned(&buf, alloc, fmt.format(alloc, "spec {}\n", surf.SPEC_VERSION))
+    append_owned(&buf, alloc, fmt.format(alloc, "name {}\n", doc.name))
+    append_owned(&buf, alloc, fmt.format(alloc, "id {}\n", doc.id))
+    append_owned(&buf, alloc, fmt.format(alloc, "unit_meters {}\n", doc.unit_meters))
+    let s = &doc.surface
+    loop id in 0..surf.PARAM_COUNT {
+        if !s.is_present(id) { continue }
+        let d = surf.param_desc(id)
+        if d.ty == surf.ParamType.Float {
+            append_owned(&buf, alloc, fmt.format(alloc, "p {} {}\n", d.name, s.get_float(id)))
+        } else if d.ty == surf.ParamType.Color3 {
+            let c = s.get_color(id)
+            append_owned(&buf, alloc, fmt.format(alloc, "p {} {},{},{}\n", d.name, c.r, c.g, c.b))
+        } else if d.ty == surf.ParamType.Bool {
+            append_owned(&buf, alloc, fmt.format(alloc, "p {} {}\n", d.name, if s.geometry_thin_walled { "true" } else { "false" }))
+        } else if d.ty == surf.ParamType.Vec3 {
+            let active = (id == 37 && s.has_geometry_normal) || (id == 38 && s.has_geometry_coat_normal) || (id == 39 && s.has_geometry_tangent) || (id == 40 && s.has_geometry_coat_tangent)
+            if active {
+                let v = if id == 37 { s.geometry_normal } else if id == 38 { s.geometry_coat_normal } else if id == 39 { s.geometry_tangent } else { s.geometry_coat_tangent }
+                append_owned(&buf, alloc, fmt.format(alloc, "p {} {},{},{}\n", d.name, v.x, v.y, v.z))
+            }
+        }
+    }
+    append_str(&buf, "END_OPBR\n")
+    return finish_buf(&buf, alloc)
+}
+
+up fn load_opbr(data: str) -> MaterialDoc ! IoErr {
+    if !sstr.starts_with(data, "OPBR_DOC ") { return err(IoErr.InvalidHeader) }
+    var doc = MaterialDoc {}
+    var saw_end = false
+    var i: i64 = 0
+    let n = data.len
+    var line_no: i64 = 0
+    loop i < n {
+        let start = i
+        loop i < n && data.ptr[i] != 10 { i += 1 }
+        let line = trim_str(str_slice(data, start, i))
+        if i < n { i += 1 }
+        line_no += 1
+        if line.len == 0 || line.ptr[0] == 35 { continue }
+        if line_no == 1 {
+            let vstr = trim_str(str_slice(line, 9, line.len))
+            let vf = parse_f64_str(vstr)
+            if vf == null { return err(IoErr.InvalidHeader) }
+            if vf != 1.0 { return err(IoErr.UnsupportedVersion) }
+            continue
+        }
+        if sstr.eq(line, "END_OPBR") {
+            saw_end = true
+            break
+        }
+        if sstr.starts_with(line, "spec ") {
+            if !sstr.eq(trim_str(str_slice(line,5,line.len)),surf.SPEC_VERSION) { return err(IoErr.UnsupportedVersion) }
+            continue
+        }
+        if sstr.starts_with(line, "name ") { doc.name = trim_str(str_slice(line, 5, line.len)); continue }
+        if sstr.starts_with(line, "id ") { doc.id = trim_str(str_slice(line, 3, line.len)); continue }
+        if sstr.starts_with(line, "unit_meters ") {
+            let um = parse_f64_str(trim_str(str_slice(line, 12, line.len)))
+            if um == null || um <= 0.0 { return err(IoErr.OutOfRange) }
+            doc.unit_meters = um
+            continue
+        }
+        if sstr.starts_with(line, "p ") {
+            let rest = trim_str(str_slice(line, 2, line.len))
+            // Split name and value on first space
+            var sp: i64 = 0
+            loop sp < rest.len && rest.ptr[sp] != 32 { sp += 1 }
+            if sp >= rest.len { return err(IoErr.MalformedLine) }
+            let pname = str_slice(rest, 0, sp)
+            let pval = trim_str(str_slice(rest, sp + 1, rest.len))
+            let pid = surf.find_param_id(pname)
+            if pid < 0 {
+                doc.unknown_field_count += 1
+                continue
+            }
+            if doc.surface.is_present(pid) { return err(IoErr.MalformedLine) }
+            let d = surf.param_desc(pid)
+            if d.ty == surf.ParamType.Float {
+                let fv = parse_f64_str(pval)
+                if fv == null { return err(IoErr.MalformedLine) }
+                let _ = doc.surface.set_float(pid, fv)
+            } else if d.ty == surf.ParamType.Color3 {
+                let cv = parse_3f64(pval)
+                if cv == null { return err(IoErr.MalformedLine) }
+                let arr = cv
+                let _ = doc.surface.set_color(pid, col.rgb(arr[0], arr[1], arr[2]))
+            } else if d.ty == surf.ParamType.Vec3 {
+                let vv = parse_3f64(pval)
+                if vv == null { return err(IoErr.MalformedLine) }
+                let arr = vv
+                let _ = doc.surface.set_vec3(pid, la.vec3(arr[0], arr[1], arr[2]))
+            } else {
+                if sstr.eq(pval, "true") || sstr.eq(pval, "1") {
+                    let _ = doc.surface.set_bool(pid, true)
+                } else if sstr.eq(pval, "false") || sstr.eq(pval, "0") {
+                    let _ = doc.surface.set_bool(pid, false)
+                } else {
+                    return err(IoErr.MalformedLine)
+                }
+            }
+            continue
+        }
+        doc.unknown_field_count += 1
+    }
+    if !saw_end { return err(IoErr.Truncated) }
+    if trim_str(str_slice(data,i,n)).len>0 { return err(IoErr.MalformedLine) }
+    let vr = surf.validate(&doc.surface)
+    if !vr.valid { return err(IoErr.OutOfRange) }
+    return ok(doc)
+}
+
+// -----------------------------------------------------------------------------
+// MaterialX `open_pbr_surface` Subset Writer & Reader
+
+up fn export_materialx(alloc: mem.Allocator, label: str, s: *surf.Surface) -> str {
+    // MaterialX node names are identifiers, not arbitrary XML text.
+    let tmp = mem.alloc_array[u8](alloc,label.len+1)
+    defer mem.free_array[u8](alloc,tmp,label.len+1)
+    var len:i64=0
+    if label.len==0 || (label.ptr[0]>=48 && label.ptr[0]<=57) { tmp[0]=95; len=1 }
+    loop k in 0..label.len {
+        let ch=label.ptr[k]
+        tmp[len]=if (ch>=48 && ch<=57) || (ch>=65 && ch<=90) || (ch>=97 && ch<=122) { ch } else { 95 as u8 }
+        len+=1
+    }
+    let name:str=tmp[0..len]
+    var buf = vec.Vec.new[u8](alloc)
+    append_str(&buf, "<?xml version=\"1.0\"?>\n")
+    append_str(&buf, "<materialx version=\"1.39\">\n")
+    append_owned(&buf, alloc, fmt.format(alloc, "  <open_pbr_surface name=\"{}_shader\" type=\"surfaceshader\">\n", name))
+    loop id in 0..surf.PARAM_COUNT {
+        if !s.is_present(id) { continue }
+        let d = surf.param_desc(id)
+        if d.ty == surf.ParamType.Float {
+            append_owned(&buf, alloc, fmt.format(alloc, "    <input name=\"{}\" type=\"float\" value=\"{}\" />\n", d.name, s.get_float(id)))
+        } else if d.ty == surf.ParamType.Color3 {
+            let c = s.get_color(id)
+            append_owned(&buf, alloc, fmt.format(alloc, "    <input name=\"{}\" type=\"color3\" value=\"{}, {}, {}\" />\n", d.name, c.r, c.g, c.b))
+        } else if d.ty == surf.ParamType.Vec3 {
+            let v = if id==37 { s.geometry_normal } else if id==38 { s.geometry_coat_normal } else if id==39 { s.geometry_tangent } else { s.geometry_coat_tangent }
+            append_owned(&buf,alloc,fmt.format(alloc,"    <input name=\"{}\" type=\"vector3\" value=\"{}, {}, {}\" />\n",d.name,v.x,v.y,v.z))
+        } else if d.ty == surf.ParamType.Bool {
+            append_owned(&buf, alloc, fmt.format(alloc, "    <input name=\"{}\" type=\"boolean\" value=\"{}\" />\n", d.name, if s.geometry_thin_walled { "true" } else { "false" }))
+        }
+    }
+    append_str(&buf, "  </open_pbr_surface>\n")
+    append_owned(&buf, alloc, fmt.format(alloc, "  <surfacematerial name=\"{}\" type=\"material\">\n", name))
+    append_owned(&buf, alloc, fmt.format(alloc, "    <input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"{}_shader\" />\n", name))
+    append_str(&buf, "  </surfacematerial>\n")
+    append_str(&buf, "</materialx>\n")
+    return finish_buf(&buf, alloc)
+}
+
+fn extract_xml_attr(tag: str, attr_eq_quote: str) -> ?str {
+    // Searches for e.g. `name="` inside tag and returns substring up to closing `"`
+    let n = tag.len
+    let mlen = attr_eq_quote.len
+    if mlen == 0 || n < mlen + 1 { return null }
+    loop i in 0..(n - mlen) {
+        if i>0 && tag.ptr[i-1]>32 { continue }
+        var hit = true
+        loop k in 0..mlen {
+            if tag.ptr[i + k] != attr_eq_quote.ptr[k] { hit = false; break }
+        }
+        if hit {
+            let start = i + mlen
+            var j = start
+            loop j < n && tag.ptr[j] != 34 { j += 1 }
+            if j < n { return str_slice(tag, start, j) }
+        }
+    }
+    return null
+}
+
+up type MtlxImportResult = {
+    surface: surf.Surface = surf.Surface {},
+    inputs_loaded: i64 = 0,
+    unsupported_connections: i64 = 0,
+}
+
+up fn import_materialx(xml: str) -> MtlxImportResult ! IoErr {
+    if !sstr.contains(xml, "<open_pbr_surface") { return err(IoErr.InvalidHeader) }
+    var res = MtlxImportResult {}
+    var i: i64 = 0
+    let n = xml.len
+    var in_node = false
+    var found = false
+    loop i < n {
+        if xml.ptr[i] != 60 { i += 1; continue } // '<'
+        let start = i
+        loop i < n && xml.ptr[i] != 62 { i += 1 } // '>'
+        if i >= n { return err(IoErr.Truncated) }
+        let tag = str_slice(xml, start, i + 1)
+        i += 1
+        if sstr.starts_with(tag, "<open_pbr_surface ") || sstr.eq(tag,"<open_pbr_surface>") {
+            if found { return err(IoErr.UnsupportedGraph) }
+            found=true; in_node = !sstr.ends_with(tag,"/>"); continue
+        }
+        if sstr.starts_with(tag, "</open_pbr_surface") { in_node = false; continue }
+        if in_node && sstr.starts_with(tag, "<input ") {
+            let nm_opt = extract_xml_attr(tag, "name=\"")
+            if nm_opt == null { continue }
+            let nm = nm_opt
+            let pid = surf.find_param_id(nm)
+            if pid < 0 { continue }
+            let val_opt = extract_xml_attr(tag, "value=\"")
+            if val_opt == null {
+                // External nodegraph/nodename connection — count explicitly instead of silently ignoring!
+                res.unsupported_connections += 1
+                continue
+            }
+            if res.surface.is_present(pid) { return err(IoErr.MalformedLine) }
+            let val = val_opt
+            let d = surf.param_desc(pid)
+            if d.ty == surf.ParamType.Float {
+                let fv = parse_f64_str(val)
+                if fv == null { return err(IoErr.MalformedLine) }
+                let _ = res.surface.set_float(pid, fv)
+                res.inputs_loaded += 1
+            } else if d.ty == surf.ParamType.Color3 {
+                let cv = parse_3f64(val)
+                if cv == null { return err(IoErr.MalformedLine) }
+                let arr = cv
+                let _ = res.surface.set_color(pid, col.rgb(arr[0], arr[1], arr[2]))
+                res.inputs_loaded += 1
+            } else if d.ty==surf.ParamType.Vec3 {
+                let triplet=parse_3f64(val)
+                if triplet==null { return err(IoErr.MalformedLine) }
+                let vec=triplet
+                let _=res.surface.set_vec3(pid,la.vec3(vec[0],vec[1],vec[2]))
+                res.inputs_loaded+=1
+            } else if d.ty == surf.ParamType.Bool {
+                if !sstr.eq(val,"true") && !sstr.eq(val,"false") && !sstr.eq(val,"0") && !sstr.eq(val,"1") { return err(IoErr.MalformedLine) }
+                let _ = res.surface.set_bool(pid, sstr.eq(val, "true") || sstr.eq(val,"1"))
+                res.inputs_loaded += 1
+            }
+        }
+    }
+    if !found || in_node { return err(IoErr.Truncated) }
+    if !surf.validate(&res.surface).valid { return err(IoErr.OutOfRange) }
+    return ok(res)
+}
+
+// -----------------------------------------------------------------------------
+// glTF 2.0 Metallic-Roughness + KHR Extensions Adapter with Machine-Readable Loss Report
+
+up type LossFlags = {
+    exact_base: bool = true,
+    exact_coat: bool = true,
+    exact_fuzz: bool = true,
+    exact_anisotropy: bool = true,
+    exact_iridescence: bool = true,
+    exact_transmission: bool = true,
+    approx_coat_darkening: bool = false,
+    approx_coat_tint: bool = false,
+    lost_frames: bool = false,
+    lost_diffuse_roughness: bool = false,
+    lost_medium: bool = false,
+    clamped_specular: bool = false,
+    lost_subsurface: bool = false,
+    lost_dispersion: bool = false,
+    lost_thin_walled: bool = false,
+    lost_coat_anisotropy: bool = false,
+    lost_count: i64 = 0,
+    approx_count: i64 = 0,
+}
+
+up type GltfMaterial = {
+    base_color_factor: [4]f64 = [0.8, 0.8, 0.8, 1.0],
+    metallic_factor: f64 = 0.0,
+    roughness_factor: f64 = 0.3,
+    ior: f64 = 1.5,
+    specular_factor: f64 = 1.0,
+    specular_color_factor: [3]f64 = [1.0, 1.0, 1.0],
+    anisotropy_strength: f64 = 0.0,
+    clearcoat_factor: f64 = 0.0,
+    clearcoat_roughness: f64 = 0.0,
+    sheen_color_factor: [3]f64 = [0.0, 0.0, 0.0],
+    sheen_roughness: f64 = 0.0,
+    iridescence_factor: f64 = 0.0,
+    iridescence_ior: f64 = 1.4,
+    iridescence_thickness_nm: f64 = 500.0,
+    transmission_factor: f64 = 0.0,
+    emissive_factor: [3]f64 = [0.0, 0.0, 0.0],
+    emissive_strength: f64 = 1.0,
+    loss: LossFlags = LossFlags {},
+}
+
+up fn to_gltf(s: *surf.Surface) -> GltfMaterial {
+    var g = GltfMaterial {}
+    let bc = s.base_color.scale(s.base_weight)
+    g.base_color_factor = [bc.r, bc.g, bc.b, s.geometry_opacity]
+    g.metallic_factor = s.base_metalness
+    g.roughness_factor = s.specular_roughness
+    g.ior = s.specular_ior
+    g.specular_factor = col.clamp_f64(s.specular_weight, 0.0, 1.0)
+    g.specular_color_factor = [s.specular_color.r, s.specular_color.g, s.specular_color.b]
+    g.anisotropy_strength = s.specular_roughness_anisotropy
+    g.clearcoat_factor = s.coat_weight
+    g.clearcoat_roughness = s.coat_roughness
+    if s.fuzz_weight > 1.0e-6 {
+        g.sheen_color_factor = [s.fuzz_color.r * s.fuzz_weight, s.fuzz_color.g * s.fuzz_weight, s.fuzz_color.b * s.fuzz_weight]
+        g.sheen_roughness = s.fuzz_roughness
+    }
+    g.iridescence_factor = s.thin_film_weight
+    g.iridescence_ior = s.thin_film_ior
+    g.iridescence_thickness_nm = s.thin_film_thickness * 1000.0
+    g.transmission_factor = s.transmission_weight
+    if s.emission_luminance > 1.0e-6 {
+        g.emissive_factor = [s.emission_color.r, s.emission_color.g, s.emission_color.b]
+        g.emissive_strength = s.emission_luminance
+    }
+    if s.specular_weight>1.0 { g.loss.exact_base=false; g.loss.clamped_specular=true; g.loss.approx_count+=1 }
+    if s.base_diffuse_roughness>0.0 { g.loss.exact_base=false; g.loss.lost_diffuse_roughness=true; g.loss.lost_count+=1 }
+    if s.has_geometry_normal || s.has_geometry_coat_normal || s.has_geometry_tangent || s.has_geometry_coat_tangent {
+        g.loss.lost_frames=true; g.loss.exact_base=false; g.loss.lost_count+=1
+    }
+    if s.transmission_weight>0.0 && (s.transmission_depth>0.0 || s.transmission_color.min_comp()<1.0 || s.transmission_scatter.max_comp()>0.0) {
+        g.loss.lost_medium=true; g.loss.exact_transmission=false; g.loss.lost_count+=1
+    }
+    if s.fuzz_weight>0.0 { g.loss.exact_fuzz=false; g.loss.approx_count+=1 }
+    if s.specular_roughness_anisotropy>0.0 { g.loss.exact_anisotropy=false; g.loss.approx_count+=1 }
+    if s.thin_film_weight>0.0 { g.loss.exact_iridescence=false; g.loss.approx_count+=1 }
+    if s.coat_weight > 1.0e-6 {
+        if s.coat_darkening > 1.0e-4 { g.loss.approx_coat_darkening = true; g.loss.exact_coat = false; g.loss.approx_count += 1 }
+        if s.coat_color.min_comp() < 0.999 { g.loss.approx_coat_tint = true; g.loss.exact_coat = false; g.loss.approx_count += 1 }
+        if s.coat_roughness_anisotropy > 1.0e-4 { g.loss.lost_coat_anisotropy = true; g.loss.exact_coat = false; g.loss.lost_count += 1 }
+    }
+    if s.subsurface_weight > 1.0e-6 { g.loss.lost_subsurface = true; g.loss.lost_count += 1 }
+    if s.transmission_dispersion_scale > 1.0e-6 { g.loss.lost_dispersion = true; g.loss.lost_count += 1 }
+    if s.geometry_thin_walled { g.loss.lost_thin_walled = true; g.loss.lost_count += 1 }
+    return g
+}

@@ -79,7 +79,8 @@ up fn normalize_weights_top4(
     out_joints: *[4]u16,
     out_weights: *[4]f32,
 ) -> bool {
-    let n = if joints_in.len < weights_in.len { joints_in.len } else { weights_in.len }
+    if joints_in.len != weights_in.len { return false }
+    let n = joints_in.len
     if n == 0 { return false }
     var top_j = [0 as u16; 4]
     var top_w = [0.0; 4]
@@ -111,12 +112,39 @@ up fn normalize_weights_top4(
     return true
 }
 
+up type InfluencePolicy = | Strict | TopFour
+// glTF 2.0 section 3.7.3. All sets for a single vertex arrive together.
+// TopFour permits only dropping the smallest extra weights. Invalid
+// zero-weight indices, duplicate active joints and zero sums still fail.
+up fn influences(ids:[]u16,weights:[]f32,count:i64,policy:InfluencePolicy,out:*SkinVertex) -> ?f64 {
+    if ids.len!=weights.len || ids.len==0 || ids.len%4!=0 || count<=0 || count>65536 {return null}
+    var active=0;var sum=0.0
+    loop j in 0..ids.len {
+        let w=weights[j] as f64
+        if !am.is_finite(w) || w<0.0 || ids[j] as i64>=count {return null}
+        if w==0.0 {continue}
+        loop k in 0..j {if ids[k]==ids[j] && weights[k]>0.0 {return null}}
+        active+=1;sum+=w
+    }
+    if active==0 || (active>4 && policy==InfluencePolicy.Strict) || math.abs_f64(sum-1.0)>1e-3 {return null}
+    if !normalize_weights_top4(ids,weights,&out.joints,&out.weights) {return null}
+    var discarded=0.0
+    if active>4 {
+        loop i in 0..ids.len {
+            var kept=false
+            loop j in 0..4 {if out.joints[j]==ids[i] {kept=true}}
+            if !kept {discarded+=weights[i] as f64}
+        }
+    }
+    return discarded
+}
+
 /// Validates skin vertices against `skin_joint_count` (finite attributes, valid joint indices
 /// for active weights, non-negative weights summing within `1e-3` of 1.0).
 up fn validate_skin_vertices(verts: []SkinVertex, skin_joint_count: i64) -> bool {
     loop i in 0..verts.len {
         let v = verts[i]
-        if !am.is_finite_vec3(v.pos) || !am.is_finite_vec3(v.normal) || !am.is_finite_vec3(v.tangent) {
+        if (v.tangent_sign!=1.0 && v.tangent_sign!= -1.0) || !am.is_finite_vec3(v.pos) || !am.is_finite_vec3(v.normal) || !am.is_finite_vec3(v.tangent) {
             return false
         }
         var sum = 0.0
@@ -133,6 +161,32 @@ up fn validate_skin_vertices(verts: []SkinVertex, skin_joint_count: i64) -> bool
     return true
 }
 
+// Shared by the deformer and its sampled bounds oracle.
+fn blended_matrix(sv: *SkinVertex, palette: []la.Mat4) -> la.Mat4 {
+    let pal_len = palette.len
+    var m = la.Mat4 { m: [0.0; 16] }
+    var total_w = 0.0
+    loop k in 0..4 {
+        let w = sv.weights[k] as f64
+        if w > 0.0 {
+            let j = sv.joints[k] as i64
+            if j >= 0 && j < pal_len {
+                let pj = palette[j]
+                loop c in 0..12 {
+                    m.m[c] += pj.m[c] * w
+                }
+                total_w += w
+            }
+        }
+    }
+    if total_w <= 1e-12 {
+        m = la.Mat4.identity()
+    } else {
+        m.m[15] = 1.0
+    }
+    return m
+}
+
 /// Deforms `src` into caller-owned `out` with zero heap allocations:
 /// 1. Applies `morph_weights` over `morph_deltas` (layout: `target * vert_count + vert_idx`) BEFORE skinning.
 /// 2. Computes Linear Blend Skinning matrix `M = sum(w_k * palette[j_k])`.
@@ -146,14 +200,18 @@ up fn deform_mesh(
     palette: []la.Mat4,
     out: []DeformedVertex,
 ) -> Aabb {
-    let n = if src.len < out.len { src.len } else { out.len }
-    let target_count = if n > 0 && morph_deltas.len >= n {
-        let max_t = morph_deltas.len / n
-        if morph_weights.len < max_t { morph_weights.len } else { max_t }
-    } else {
-        0 as i64
+    // Target-major stride is always the source vertex count. Partial output
+    // would silently associate the second target with the wrong vertex.
+    let n = src.len
+    if n==0 || out.len<n || morph_deltas.len%n!=0 || !validate_skin_vertices(src,palette.len) {return Aabb.empty()}
+    let target_count=morph_deltas.len/n
+    if morph_weights.len!=target_count {return Aabb.empty()}
+    loop i in 0..palette.len {if !am.is_finite_mat4(palette[i]) {return Aabb.empty()}}
+    loop i in 0..target_count {if !am.is_finite(morph_weights[i]) {return Aabb.empty()}}
+    loop i in 0..morph_deltas.len {
+        let d=&morph_deltas[i]
+        if !am.is_finite_vec3(d.pos) || !am.is_finite_vec3(d.normal) || !am.is_finite_vec3(d.tangent) {return Aabb.empty()}
     }
-    let pal_len = palette.len
     var bounds = Aabb.empty()
 
     loop i in 0..n {
@@ -173,27 +231,7 @@ up fn deform_mesh(
             }
         }
 
-        // 2. Linear Blend Skinning matrix M = sum(w_k * palette[j_k])
-        var m = la.Mat4 { m: [0.0; 16] }
-        var total_w = 0.0
-        loop k in 0..4 {
-            let w = sv.weights[k] as f64
-            if w > 0.0 {
-                let j = sv.joints[k] as i64
-                if j >= 0 && j < pal_len {
-                    let pj = palette[j]
-                    loop c in 0..12 {
-                        m.m[c] += pj.m[c] * w
-                    }
-                    total_w += w
-                }
-            }
-        }
-        if total_w <= 1e-12 {
-            m = la.Mat4.identity()
-        } else {
-            m.m[15] = 1.0
-        }
+        let m = blended_matrix(&sv, palette)
 
         // 3. Transform position, cofactor normal, and Gram-Schmidt tangent
         let dp = la.vec3(
@@ -201,16 +239,20 @@ up fn deform_mesh(
             m.m[4] * p.x + m.m[5] * p.y + m.m[6] * p.z + m.m[7],
             m.m[8] * p.x + m.m[9] * p.y + m.m[10] * p.z + m.m[11],
         )
-        let dn = am.mat4_transform_normal(m, nrm)
+        var dn = am.mat4_transform_normal(m, nrm)
+        if dn.dot(dn)<0.5 {
+            dn=if nrm.dot(nrm)>1e-20 {nrm.normalize()} else {la.vec3(0.0,1.0,0.0)}
+        }
         let dt_raw = am.mat4_transform_dir(m, tan)
         let dt_orth = dt_raw.sub(dn.scale(dn.dot(dt_raw)))
-        let dt = if dt_orth.length() > 1e-12 { dt_orth.normalize() } else { dt_raw.normalize() }
+        let axis=if math.abs_f64(dn.y)<0.9 {la.vec3(0.0,1.0,0.0)} else {la.vec3(0.0,0.0,1.0)}
+        let dt=if dt_orth.dot(dt_orth)>1e-20 {dt_orth.normalize()} else {dn.cross(axis).normalize()}
 
         out[i] = DeformedVertex {
             pos: dp,
             normal: dn,
             tangent: dt,
-            tangent_sign: sv.tangent_sign,
+            tangent_sign: if am.mat4_det3(m)<0.0 {-sv.tangent_sign} else {sv.tangent_sign},
         }
         bounds.expand(dp)
     }
@@ -220,7 +262,9 @@ up fn deform_mesh(
 
 /// Computes a conservative culling AABB across `pose_count` sampled skin palettes
 /// (each of stride `palette_stride`) and worst-case morph target amplitudes `max_abs_morph`.
-/// Adds a small safety padding (`margin`) to enclose intermediate interpolated poses.
+/// Only sampled transforms are enclosed. The caller must evaluate the current
+/// pose or supply a proven swept margin to cull between samples. Invalid data
+/// returns an invalid AABB, which must disable rejection.
 up fn compute_conservative_bounds(
     src: []SkinVertex,
     morph_deltas: []MorphDelta,
@@ -232,49 +276,36 @@ up fn compute_conservative_bounds(
 ) -> Aabb {
     var bounds = Aabb.empty()
     let n = src.len
-    if n == 0 || pose_count <= 0 || palette_stride <= 0 { return bounds }
-    let target_count = if morph_deltas.len >= n {
-        let max_t = morph_deltas.len / n
-        if max_abs_morph.len < max_t { max_abs_morph.len } else { max_t }
-    } else {
-        0 as i64
+    if n == 0 || pose_count <= 0 || palette_stride <= 0 ||
+       pose_count > palettes.len / palette_stride || morph_deltas.len % n != 0 ||
+       margin < 0.0 || !am.is_finite(margin) { return bounds }
+    let targets = morph_deltas.len / n
+    if max_abs_morph.len < targets || !validate_skin_vertices(src,palette_stride) { return bounds }
+    loop i in 0..(pose_count*palette_stride) {if !am.is_finite_mat4(palettes[i]) {return bounds}}
+    loop t in 0..targets {
+        if !am.is_finite(max_abs_morph[t]) { return bounds }
     }
-
-    loop i in 0..n {
-        let sv = src[i]
-        // Compute worst-case morph displacement radius for this vertex
-        var morph_pad = 0.0
-        loop t in 0..target_count {
-            let mw = math.abs_f64(max_abs_morph[t])
-            if mw > 0.0 {
-                morph_pad += morph_deltas[t * n + i].pos.length() * mw
+    loop s in 0..pose_count {
+        let base = s * palette_stride
+        let palette = palettes[base..base + palette_stride]
+        loop i in 0..n {
+            let m = blended_matrix(&src[i], palette)
+            let dp = m.transform_point(src[i].pos)
+            // Each morph can independently take either sign. Sum its
+            // absolute transformed contribution on each axis, including shear.
+            var pad = la.vec3(margin, margin, margin)
+            loop t in 0..targets {
+                let d = am.mat4_transform_dir(m, morph_deltas[t * n + i].pos)
+                let w = math.abs_f64(max_abs_morph[t])
+                pad.x += math.abs_f64(d.x) * w
+                pad.y += math.abs_f64(d.y) * w
+                pad.z += math.abs_f64(d.z) * w
             }
-        }
-
-        loop s in 0..pose_count {
-            let base = s * palette_stride
-            if base + palette_stride > palettes.len { break }
-            var dp = la.vec3(0.0, 0.0, 0.0)
-            var max_scale = 0.0
-            loop k in 0..4 {
-                let w = sv.weights[k] as f64
-                if w > 0.0 {
-                    let j = sv.joints[k] as i64
-                    if j >= 0 && j < palette_stride {
-                        let m = palettes[base + j]
-                        let q = m.transform_point(sv.pos)
-                        dp = dp.add(q.scale(w))
-                        let sx = la.vec3(m.m[0], m.m[4], m.m[8]).length()
-                        let sy = la.vec3(m.m[1], m.m[5], m.m[9]).length()
-                        let sz = la.vec3(m.m[2], m.m[6], m.m[10]).length()
-                        let ms = math.max_f64(sx, math.max_f64(sy, sz))
-                        max_scale += ms * w
-                    }
-                }
-            }
-            let pad = morph_pad * max_scale + margin
-            bounds.expand(la.vec3(dp.x - pad, dp.y - pad, dp.z - pad))
-            bounds.expand(la.vec3(dp.x + pad, dp.y + pad, dp.z + pad))
+            let lo = dp.sub(pad)
+            let hi = dp.add(pad)
+            if !am.is_finite_vec3(lo) || !am.is_finite_vec3(hi) { return Aabb.empty() }
+            bounds.expand(lo)
+            bounds.expand(hi)
         }
     }
     return bounds

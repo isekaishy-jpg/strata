@@ -1,4 +1,4 @@
-//! Rails' report (RAILS.md, "Levels"): what each run found (a program's, or each test's), the
+//! Rails' report (REFERENCE.md §12, "Levels"): what each run found (a program's, or each test's), the
 //! findings apart from what could not be checked, how to replay each, and `--json` for tools.
 //! A report is not a pass or a fail: rails' exit code says only whether it could run.
 

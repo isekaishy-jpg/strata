@@ -20,6 +20,7 @@ use kit.synth.catalog
 use kit.synth.sampler as sm
 use kit.synth.values as v
 use kit.music.bounce
+use kit.music.score
 use kit.music.transport
 use kit.music.project
 use kit.music.performance as perf
@@ -69,8 +70,7 @@ fn shot(p: *ui.Painter, index: i64) -> bool {
     return true
 }
 
-fn paint(data: *u8, target: run.PaintCanvas) {
-    let w = data as *Window
+fn paint(w: *Window, target: run.PaintCanvas) {
     var t = target
     t.scale = m.min_f64(target.width as f64 / 1280.0, target.height as f64 / 800.0)
     if t.scale <= 0.0 || !w.painter.begin(t) {
@@ -91,7 +91,7 @@ fn Window.ready(self: *Window, cx: *run.Context) {
         cx.quit()
         return
     }
-    cx.app.set_paint_handler(self.id, paint, self as *u8)
+    cx.app.set_paint_handler(self.id, paint, self)
 }
 
 fn pitch(k: u32) -> i64 {
@@ -288,21 +288,21 @@ fn Window.frame(self: *Window, cx: *run.Context) {
         }
         h.preview(40)
         h.snapshot(&w.monitor)
-        paint(self as *u8, run.PaintCanvas { width: 1280, height: 800, scale: 1.0, dc: null, maximized: false })
+        paint(self, run.PaintCanvas { width: 1280, height: 800, scale: 1.0, dc: null, maximized: false })
         if i == 0 || i == 1 || i == 2 || i == 4 || i == 7 {
             self.view.designing = i == 0
             self.view.repair = i == 1
             self.view.cue_detail = i == 2
             self.view.ranges = i == 4
             self.view.devices = i == 7
-            paint(self as *u8, run.PaintCanvas { width: 1280, height: 800, scale: 1.0, dc: null, maximized: false })
+            paint(self, run.PaintCanvas { width: 1280, height: 800, scale: 1.0, dc: null, maximized: false })
             let _ = shot(&self.painter, i + 10)
             self.view.designing = false
             self.view.repair = false
             self.view.cue_detail = false
             self.view.ranges = false
             self.view.devices = false
-            paint(self as *u8, run.PaintCanvas { width: 1280, height: 800, scale: 1.0, dc: null, maximized: false })
+            paint(self, run.PaintCanvas { width: 1280, height: 800, scale: 1.0, dc: null, maximized: false })
         }
         if shot(&self.painter, i) {
             self.saved += 1
@@ -463,6 +463,52 @@ fn window(w: *session.Studio, smoke: bool, probe: bool, full: bool) -> i64 {
 }
 
 /// Exercise the same commands as the editor. Run in a disposable package.
+// Run in the disposable exercise workspace. The unedited part deliberately
+// shares the draft's original ID. Compare complete files, including duration.
+fn exercise_export(w:*session.Studio)->bool {
+    let a = &mem.heap
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    let bank = w.production_bank()
+    let draft = bank.program
+    if draft == null || bank.override_track < 0 {return false}
+    var song = score.Score.init(a,"Draft",120.0,4,4)
+    loop i in 0..bank.override_track+2 {
+        let _ = song.add_instrument("Shared",draft.id,0.7,0.0)
+        if i >= bank.override_track {
+            song.add_note(score.NoteEvent{track:i,pitch:60+i,start_tick:(i-bank.override_track)*480,dur_tick:900,velocity:0.8})
+        }
+    }
+    let doc = project.create(a,song)
+    defer doc.free()
+    doc.end_tick = 1920
+    doc.tail = 0.0
+    let issue = &w.notice
+    let dir = fmt.format(&temp,"examples/out/audio_studio/check-{}",time.now_ns())
+    if !bounce.bundle_bank(doc,bank,dir,issue) {return false}
+    if !s.eq(doc.piece.tracks.ptr[bank.override_track].instrument,draft.id) {return false}
+    let direct = "examples/out/audio_studio/direct.wav"
+    let async_path = "examples/out/audio_studio/background.wav"
+    let recall = "examples/out/audio_studio/recall.wav"
+    let base = "examples/out/audio_studio/base.wav"
+    if bounce.render(doc,bank,direct,w.bits,false,issue)==null {return false}
+    let job = bounce.start_bank(doc,bank,async_path,w.bits,false,w.target,issue)
+    if job==null {return false}
+    job.wait()
+    let complete = job.stats!=null
+    job.free()
+    if !complete || bounce.render(doc,perf.Bank{library:w.lib},base,w.bits,false,issue)==null {return false}
+    var lib = catalog.Library.init(a)
+    defer lib.free()
+    if !lib.scan(fmt.format(&temp,"{}/instruments",dir),issue) {return false}
+    let copy = project.open(a,fmt.format(&temp,"{}/project.saudio",dir),issue)
+    if copy==null {return false}
+    defer {if copy!=null {copy.free()}}
+    if bounce.render(copy,perf.Bank{library:&lib},recall,w.bits,false,issue)==null {return false}
+    let hash = assets.digest(&temp,direct)
+    return hash.len>0 && s.eq(hash,assets.digest(&temp,async_path)) && s.eq(hash,assets.digest(&temp,recall)) && !s.eq(hash,assets.digest(&temp,base))
+}
+
 fn exercise(w: *session.Studio) -> i64 {
     var view = panel.View {  }
     let v = &view
@@ -523,6 +569,10 @@ fn exercise(w: *session.Studio) -> i64 {
     if q == null || q.layers[w.layer].voice.routing.edge[0] < 4.7 {
         fmt.println("Routing {}", w.status)
         return 81
+    }
+    if !exercise_export(w) {
+        fmt.println("Draft export mismatch {}",w.notice.reason)
+        return 101
     }
     // Park and resume an edited production with a take and a primed mixer.
     let saved_layer = w.layer
@@ -716,6 +766,15 @@ fn exercise(w: *session.Studio) -> i64 {
     if w.starred("studio.keys.cinder") != prior {
         return 90
     }
+    w.back()
+    w.blank()
+    w.doc.end_tick = 0
+    w.doc.audio.push(project.Audio{file:"direct.wav",track:0,start:0,length:15360,repeat:true})
+    w.doc.locate("examples/out/audio_studio")
+    if !w.replace(w.doc) {return 102}
+    let expected = w.doc.piece.tick_to_frame(15360,48000)
+    w.step(0,60,0.8,1)
+    if w.doc.end_tick != 0 || h.music.length != expected {return 103}
     fmt.println("Auditioned {} instruments, edited a project, recalled MIDI and event assets, captured and restored PCM, built five instruments", count)
     return 0
 }

@@ -237,6 +237,8 @@ pub struct Sema<'a> {
     snode_lint: Option<&'a crate::lint::GroupUses>,
     /// `std.reflect`'s types, found the first time `type_info` is checked.
     reflect: Option<crate::typed_ast::ReflectTypes>,
+    /// Whether `std.reflect` has been checked: only when the program needs it.
+    reflect_checked: bool,
     program: ProgramModules,
     types: TypeTable,
     externs: Vec<ExternFnSig>,
@@ -326,8 +328,9 @@ impl<'lint> Sema<'lint> {
         Self::analyze_full(program, false, true, None)
     }
 
-    pub(crate) fn analyze_lints(program: ProgramModules, uses: &'lint crate::lint::GroupUses) -> Result<(), Diagnostic> {
-        Self::analyze_full(program, false, true, Some(uses)).map(|_| ())
+    /// Check the program as `strata lint` and the language server do, giving its warnings.
+    pub(crate) fn analyze_lints(program: ProgramModules, uses: &'lint crate::lint::GroupUses) -> Result<Vec<Diagnostic>, Diagnostic> {
+        Self::analyze_full(program, false, true, Some(uses)).map(|p| p.warnings)
     }
 
     fn analyze_full(
@@ -366,6 +369,7 @@ impl<'lint> Sema<'lint> {
         let mut sema = Self {
             snode_lint,
             reflect: None,
+            reflect_checked: false,
             program,
             types: TypeTable::default(),
             externs: Vec::new(),
@@ -406,7 +410,15 @@ impl<'lint> Sema<'lint> {
         };
 
         for mod_id in 0..num_mods {
+            // `std.reflect` is checked when first needed, unless a module imports it by name or
+            // it is the file being built.
+            if Some(mod_id) == sema.program.reflect && !sema.reflect_named() {
+                continue;
+            }
             sema.check_module(mod_id)?;
+            if Some(mod_id) == sema.program.reflect {
+                sema.reflect_checked = true;
+            }
         }
 
         // Find entry `main` in entry module (or synthesize test-runner `main` in test mode)
@@ -455,8 +467,11 @@ impl<'lint> Sema<'lint> {
                 f.lower_bit_fields();
             }
         }
-        // Only the checker sees distinct types: from here on each is its base.
+        // Only the checker sees distinct types: from here on each is its base, except in what
+        // `type_info` describes, which keeps them.
         if !sema.types.distincts.is_empty() {
+            sema.types.declared_fields = sema.types.structs.iter().map(|s| s.fields.iter().map(|f| f.ty.clone()).collect()).collect();
+            sema.types.declared_payloads = sema.types.unions.iter().map(|u| u.variants.iter().map(|v| v.payload_tys.clone()).collect()).collect();
             for f in &mut sema.functions {
                 f.erase_distinct();
             }
@@ -516,30 +531,118 @@ impl<'lint> Sema<'lint> {
         Ok(program)
     }
 
-    /// The types `type_info` describes a type with, from the loaded `std/reflect.str`.
+    /// Whether a module imports `std.reflect` by name, or it is the file being built: then it is
+    /// checked in its turn, as any module is.
+    fn reflect_named(&self) -> bool {
+        let Some(r) = self.program.reflect else { return false };
+        r == self.program.entry_id
+            || self.program.modules.iter().any(|m| m.tests_of == Some(r) || m.imports.values().any(|&i| i == r) || m.imported_symbols.values().any(|s| s.0 == r))
+    }
+
+    /// `std.reflect`, checked now if it is not yet, and visible to `mod_id` as `$reflect`; an
+    /// error at `span` when the standard library has none. `why` says what needs it.
+    fn need_reflect(&mut self, mod_id: ModuleId, span: Span, why: &str) -> Result<ModuleId, Diagnostic> {
+        let Some(r) = self.program.reflect else {
+            return Err(self.err(mod_id, span, format!("{why} `std.reflect`: it needs the standard library, and none with it was found")));
+        };
+        if !self.reflect_checked {
+            self.reflect_checked = true;
+            // From the middle of another module's function: none of its state is this one's.
+            let narrowed = std::mem::take(&mut self.narrowed);
+            let addr_taken = std::mem::take(&mut self.addr_taken);
+            let checked = self.with_fresh_fn_context(|s| s.check_module(r));
+            self.narrowed = narrowed;
+            self.addr_taken = addr_taken;
+            checked?;
+        }
+        self.mod_envs[mod_id].imports.entry(crate::module::REFLECT_ALIAS.to_string()).or_insert(r);
+        Ok(r)
+    }
+
+    /// Why values of `ty` cannot be compared, if they cannot: it holds an overlay or an interface,
+    /// whose bytes do not say what they mean. A pointer is compared by its address, so what it
+    /// points at does not matter.
+    fn incomparable(&self, ty: &Ty, seen: &mut HashSet<Ty>) -> Option<String> {
+        match ty {
+            Ty::Distinct(_, base) => self.incomparable(base, seen),
+            Ty::Interface(_) => Some(format!("{} is an interface", self.types.display_ty(ty))),
+            Ty::Struct(id) => {
+                let s = &self.types.structs[*id];
+                if s.overlay {
+                    return Some(format!("{} is an overlay", s.name));
+                }
+                if !seen.insert(ty.clone()) {
+                    return None;
+                }
+                s.fields.iter().find_map(|f| self.incomparable(&f.ty, seen))
+            }
+            Ty::Optional(_) if ty.is_optional_pointer() => None,
+            Ty::Array { elem, .. } | Ty::Slice(elem) | Ty::Optional(elem) => self.incomparable(elem, seen),
+            Ty::Union(id) => {
+                if !seen.insert(ty.clone()) {
+                    return None;
+                }
+                let tys: Vec<Ty> = self.types.unions[*id].variants.iter().flat_map(|v| v.payload_tys.clone()).collect();
+                tys.iter().find_map(|t| self.incomparable(t, seen))
+            }
+            Ty::ErrorUnion { ok, err } => self.incomparable(ok, seen).or_else(|| self.incomparable(err, seen)),
+            _ => None,
+        }
+    }
+
+    /// `a == b` (or `!=`) on a record, tuple, array or choice: `std.reflect`'s `eq(&a, &b)`, which
+    /// compares by the type's plan, as a failed `assert` calls `std.assertion`.
+    #[allow(clippy::too_many_arguments)]
+    fn equality_call(
+        &mut self,
+        mod_id: ModuleId,
+        span: Span,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        ty: &Ty,
+        scopes: &mut Vec<HashMap<String, LocalVar>>,
+        ret_ty: &Ty,
+        type_subst: &HashMap<String, Ty>,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let symbol = binary_op_symbol(op);
+        if let Some(why) = self.incomparable(ty, &mut HashSet::new()) {
+            return Err(self.err(mod_id, span, format!("operator '{symbol}' cannot compare values of type {}: {why}", self.types.display_ty(ty))));
+        }
+        self.need_reflect(mod_id, span, &format!("operator '{symbol}' compares {} through", self.types.display_ty(ty)))?;
+        let at = |kind: ExprKind| Expr { kind, span };
+        let callee = at(ExprKind::Field { base: Box::new(at(ExprKind::Ident(crate::module::REFLECT_ALIAS.to_string()))), name: "eq".to_string() });
+        let call = at(ExprKind::Call {
+            callee: Box::new(callee),
+            type_args: Vec::new(),
+            args: vec![at(ExprKind::AddrOf(Box::new(left.clone()))), at(ExprKind::AddrOf(Box::new(right.clone())))],
+        });
+        let test = if op == BinaryOp::Ne { at(ExprKind::Unary { op: UnaryOp::Not, expr: Box::new(call) }) } else { call };
+        self.check_expr(mod_id, &test, Some(&Ty::Bool), scopes, ret_ty, type_subst)
+    }
+
+    /// The types `type_info` describes a type with, from `std.reflect`, which the loader loads for
+    /// a module that calls `type_info` and knows by its place in `std`.
     fn reflect_types(&mut self, mod_id: ModuleId, span: Span) -> Result<crate::typed_ast::ReflectTypes, Diagnostic> {
         if let Some(found) = self.reflect {
             return Ok(found);
         }
-        let missing = || "`type_info` gives a `*reflect.TypeInfo`: add `use std.reflect`".to_string();
-        let Some(r) = self.program.modules.iter().position(|m| {
-            m.path.file_name().is_some_and(|f| f == "reflect.str")
-                && m.path.parent().and_then(|p| p.file_name()).is_some_and(|d| d == "std")
-        }) else {
-            return Err(self.err(mod_id, span, missing()));
-        };
+        let missing = || "`type_info` gives a `*reflect.TypeInfo`, made of `std.reflect`'s types, which the standard library found does not declare".to_string();
+        let r = self.need_reflect(mod_id, span, "`type_info` describes types with")?;
         let record = |name: &str| match self.mod_envs[r].symbols.get(name) {
             Some(Symbol::Type(Ty::Struct(id))) => Some(*id),
             _ => None,
         };
-        let kind = match self.mod_envs[r].symbols.get("Kind") {
+        let choice = |name: &str| match self.mod_envs[r].symbols.get(name) {
             Some(Symbol::Type(Ty::Union(id))) => Some(*id),
             _ => None,
         };
-        let (Some(type_info), Some(field), Some(variant), Some(kind)) = (record("TypeInfo"), record("Field"), record("Variant"), kind) else {
+        let (Some(type_info), Some(field), Some(variant), Some(kind), Some(step), Some(op)) =
+            (record("TypeInfo"), record("Field"), record("Variant"), choice("Kind"), record("Step"), choice("Op"))
+        else {
             return Err(self.err(mod_id, span, missing()));
         };
-        let found = crate::typed_ast::ReflectTypes { type_info, field, variant, kind };
+        let found = crate::typed_ast::ReflectTypes { type_info, field, variant, kind, step, op };
         self.reflect = Some(found);
         Ok(found)
     }
@@ -3023,6 +3126,18 @@ impl<'lint> Sema<'lint> {
         } else {
             concrete_args
         };
+        // `std.reflect`'s `eq` and `hash` refuse, when compiling, what cannot be compared.
+        if Some(tmpl_mod) == self.program.reflect
+            && (tmpl_name == "eq" || tmpl_name == "hash")
+            && let [ty] = concrete_args.as_slice()
+            && let Some(why) = self.incomparable(ty, &mut HashSet::new())
+        {
+            return Err(self.err(
+                caller_mod,
+                span,
+                format!("`reflect.{tmpl_name}` cannot take values of type {}: {why}", self.types.display_ty(ty)),
+            ));
+        }
         let key = (tmpl_mod, tmpl_name.to_string(), concrete_args.clone());
         if let Some(&existing) = self.mono_fns.get(&key) {
             return Ok(existing);
@@ -4865,6 +4980,12 @@ impl<'lint> Sema<'lint> {
                     ));
                 }
 
+                // `==` and `!=` on a record, tuple or array call `std.reflect`'s `eq` (M345).
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && matches!(tl.ty.base(), Ty::Struct(_) | Ty::Array { .. }) {
+                    let ty = tl.ty.clone();
+                    return self.equality_call(mod_id, expr.span, *op, left, right, &ty, scopes, ret_ty, type_subst);
+                }
+
                 if let Ty::Union(uid) = tl.ty {
                     if !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
                         return Err(self.err(
@@ -4892,16 +5013,8 @@ impl<'lint> Sema<'lint> {
                             (Some(tag), _) => (left, tag),
                             (None, Some(tag)) => (right, tag),
                             _ => {
-                                let u = &self.types.unions[uid];
-                                let hint = match u.variants.iter().find(|v| v.payload_tys.is_empty()) {
-                                    Some(v) => format!("compare it with a variant that carries no values (`x == {}.{}`), or use `match`", u.name, v.name),
-                                    None => "use `match`".to_string(),
-                                };
-                                return Err(self.err(
-                                    mod_id,
-                                    expr.span,
-                                    format!("cannot compare payload-bearing union '{}' with ==/!=; {hint}", u.name),
-                                ));
+                                let ty = tl.ty.clone();
+                                return self.equality_call(mod_id, expr.span, *op, left, right, &ty, scopes, ret_ty, type_subst);
                             }
                         };
                         let vname = self.types.unions[uid].variants.iter().find(|v| v.tag == tag).map(|v| v.name.clone()).unwrap_or_default();
@@ -5166,6 +5279,19 @@ impl<'lint> Sema<'lint> {
                             self.types.display_ty(&target_full)
                         ),
                     ));
+                }
+                // `strata lint` hints at a cast to the type the value already has: not in a
+                // generic function or a generic type's method, where the cast may be to the same
+                // type for some types and to another for the rest.
+                if let Some(lint) = self.snode_lint
+                    && type_subst.is_empty()
+                    && from_full == target_full
+                {
+                    lint.note(mod_id, crate::lint::Found::Cast {
+                        span: expr.span,
+                        operand_end: inner.span.end,
+                        ty: self.types.display_ty(&target_full),
+                    });
                 }
                 // A cast to the type a value already has, or to one with the same base, is the
                 // value (with the type it is cast to).
@@ -5810,6 +5936,20 @@ impl<'lint> Sema<'lint> {
                     Some(t @ Ty::Optional(i)) if **i == *ok && t.is_optional_pointer() => t.clone(),
                     _ => (*ok).clone(),
                 };
+                // `strata lint` hints that `catch |e| { return err(e) }` is `try`, in a function
+                // whose error type is `e`'s, where the two do the same.
+                if let Some(lint) = self.snode_lint
+                    && let Some(bname) = err_binding
+                    && let [only] = handler.stmts.as_slice()
+                    && let StmtKind::Return(Some(ret)) = &only.kind
+                    && let ExprKind::Err(e) = &ret.kind
+                    && let ExprKind::Ident(n) = &e.kind
+                    && n == bname
+                    && let Ty::ErrorUnion { err: fn_err, .. } = ret_ty
+                    && **fn_err == *err
+                {
+                    lint.note(mod_id, crate::lint::Found::Catch { span: expr.span, operand: inner.span });
+                }
                 scopes.push(HashMap::new());
                 let eb = if let Some(bname) = err_binding {
                     self.declare_local(scopes, bname.clone(), LocalVar::new((*err).clone(), false));
@@ -6629,9 +6769,8 @@ impl<'lint> Sema<'lint> {
     /// `bits.shl(x, n)` and the rest: `x` any integer, `n` any integer. A shift by an amount
     /// the compiler can see is negative is refused; a rotation takes any amount.
     #[allow(clippy::too_many_arguments)]
-    /// The number a built-in that measures a type gives (`sizeof`, `alignof`, `offsetof`,
-    /// `field_count`, `field_offset`, `field_size`), for the type checker and the constant
-    /// evaluator alike.
+    /// The number a built-in that measures a type gives (`sizeof`, `alignof`, `offsetof`), for the
+    /// type checker and the constant evaluator alike.
     #[allow(clippy::too_many_arguments)]
     fn measure_type(
         &mut self,
@@ -6640,15 +6779,10 @@ impl<'lint> Sema<'lint> {
         op: crate::builtins::Builtin,
         ty: &TypeExpr,
         field: Option<&str>,
-        args: &[Expr],
         type_subst: &HashMap<String, Ty>,
     ) -> Result<i128, Diagnostic> {
         use crate::builtins::Builtin;
         let name = crate::builtins::def_of(op).name;
-        if matches!(op, Builtin::FieldOffset | Builtin::FieldSize) {
-            let (_, offset, field_ty) = self.resolve_struct_field_by_index(mod_id, span, name, ty, &args[0], type_subst)?;
-            return Ok(if op == Builtin::FieldOffset { offset } else { self.types.size_of(&field_ty) } as i128);
-        }
         let resolved = self.resolve_type(mod_id, ty, type_subst)?;
         match op {
             Builtin::Sizeof => return Ok(self.types.size_of(&resolved) as i128),
@@ -6664,7 +6798,6 @@ impl<'lint> Sema<'lint> {
         };
         let sdef = &self.types.structs[sid];
         match op {
-            Builtin::FieldCount => Ok(sdef.fields.len() as i128),
             Builtin::Offsetof => {
                 let field = field.expect("offsetof names a field");
                 match sdef.fields.iter().find(|f| f.name == field) {
@@ -6699,7 +6832,7 @@ impl<'lint> Sema<'lint> {
         // the type it is given.
         if let Some(t) = ty {
             if op.measures_a_type() {
-                let n = self.measure_type(mod_id, span, op, t, field, args, type_subst)?;
+                let n = self.measure_type(mod_id, span, op, t, field, type_subst)?;
                 return self.typed_int_literal(mod_id, span, n, expected);
             }
             let resolved = self.resolve_type(mod_id, t, type_subst)?;
@@ -6707,15 +6840,11 @@ impl<'lint> Sema<'lint> {
                 let info = self.reflect_types(mod_id, span)?;
                 return Ok(TypedExpr {
                     ty: Ty::Ptr(Box::new(Ty::Struct(info.type_info))),
-                    kind: TypedExprKind::TypeInfo(resolved.erased()),
+                    // A distinct type is described as itself, with its base (M344).
+                    kind: TypedExprKind::TypeInfo(resolved),
                 });
             }
-            let text = match op {
-                Builtin::TypeName => self.types.display_ty(&resolved),
-                Builtin::FieldName => self.resolve_struct_field_by_index(mod_id, span, name, t, &args[0], type_subst)?.0,
-                other => unreachable!("{other:?} takes no type"),
-            };
-            return Ok(TypedExpr { ty: Ty::str_ty(), kind: TypedExprKind::Str(text) });
+            unreachable!("{op:?} takes no type: {}", self.types.display_ty(&resolved));
         }
         let Args::Values(params) = def.args else {
             unreachable!("`{name}` is parsed with its type");
@@ -7443,46 +7572,6 @@ impl<'lint> Sema<'lint> {
             param_idx += 1;
         }
         Ok(out)
-    }
-
-    fn resolve_struct_field_by_index(
-        &mut self,
-        mod_id: ModuleId,
-        span: Span,
-        intrinsic: &str,
-        ty: &TypeExpr,
-        index: &Expr,
-        type_subst: &HashMap<String, Ty>,
-    ) -> Result<(String, usize, Ty), Diagnostic> {
-        let resolved = self.resolve_type(mod_id, ty, type_subst)?;
-        let Ty::Struct(sid) = resolved else {
-            return Err(self.err(
-                mod_id,
-                span,
-                format!(
-                    "{} requires a struct type, found {}",
-                    intrinsic,
-                    self.types.display_ty(&resolved)
-                ),
-            ));
-        };
-        let idx = self.constant_int(mod_id, index, &format!("the index of `{intrinsic}`"), type_subst)?;
-        let sdef = &self.types.structs[sid];
-        if idx < 0 || (idx as usize) >= sdef.fields.len() {
-            return Err(self.err(
-                mod_id,
-                index.span,
-                format!(
-                    "{} index {} out of bounds for struct '{}' with {} field(s)",
-                    intrinsic,
-                    idx,
-                    sdef.name,
-                    sdef.fields.len()
-                ),
-            ));
-        }
-        let f = &sdef.fields[idx as usize];
-        Ok((f.name.clone(), f.offset, f.ty.clone()))
     }
 
     /// The file each module was read from, by the number its spans carry

@@ -26,7 +26,7 @@ It owns its entire compiler stack — lexer, parser, semantic analyzer, monomorp
    - Atomic operations: `std.atomic` gives `load`, `store`, `exchange`, `compare_exchange`, `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or` and `fetch_xor` on integers of 1, 2, 4 or 8 bytes, pointers (`*T`, and `?*T` or `?fn`, held as the pointer) and `bool` (the `fetch_` ones on integers), `fence` and `spin_hint` (`pause`), each naming an `atomic.Order` known when compiling (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`). The compiler makes each one instruction (`mov`, `xchg`, `lock xadd`, `lock cmpxchg`, or a `lock cmpxchg` loop for AND, OR and XOR) that the optimizer never moves, merges or removes.
    - Hardware intrinsics: `sqrt_f64` (`sqrtsd`), `sqrt_f32` (`sqrtss`), `popcnt_u64` (`popcnt`), `ctz_u64` (`bsf`), `clz_u64` (`bsr`), SSE2 SIMD (`simd_f64x2_add`, `_sub`, `_mul`, `_div`; `simd_i32x4_add`, `_sub`) and AVX SIMD (`simd_f64x4_*` and `simd_f32x8_*` add, sub, mul and div; `simd_i32x8_add`, `_sub`), each taking the destination, left and right pointers.
    - The processor: `std.cpu` gives `features()`, a record of the extensions the processor has and the system enables (SSE2 to SSE4.2, POPCNT, LZCNT, BMI1/2, AES-NI, PCLMUL, SHA, RDRAND, RDSEED, ADX, MOVBE, CMPXCHG16B, AVX, AVX2, FMA, F16C, AVX-512 F, BW and VL, each AVX one only where XCR0 says the system saves its registers, and the maker's name), read from `cpuid` on the first call and kept; `cpuid(leaf, subleaf)` and `xcr0()` themselves; `cycles()` (`rdtsc`); and `prefetch(p)` (`prefetcht0`). The compiler makes `cpuid`, `xgetbv`, `rdtsc` and `prefetcht0` one instruction each, which the optimizer never merges or removes; a prefetch changes nothing a program can see, so the optimizer keeps what it knows of memory across one. None runs when compiling. Test `features()` before using the AVX SIMD intrinsics.
-   - Built-ins are written as calls and are listed in one table in the compiler (`src/builtins.rs`), which editor completion reads: `sizeof`, `alignof`, `offsetof`, `field_count`, `type_name`, `field_name`, `field_offset`, `field_size`, `type_info`, `assert`, `panic`, `unreachable`, the intrinsics above, and the `std.bits` and `std.atomic` functions the compiler provides. `type_info(T)` gives a `*reflect.TypeInfo`, a read-only description of `T` written into the program when compiling, only for the types asked for and the types they reach: its kind, name, size and alignment, a record's fields with their names, offsets and descriptions (and a bit field's bits), a choice's or error union's variants with their tags and values, an array's, slice's, pointer's or optional's element, an array's length, and where an optional keeps whether it has a value. It needs `use std.reflect`, and exists only in the built program, not in a constant. `std.reflect`'s `Any` is a value seen through its description (`reflect.of(&x)`), walked with ordinary loops over `a.info.fields` and with `field`, `element`, `target` and `variant`, read with `int`, `float`, `bool` and `text`; `reflect.write(w, a)` writes any value, so one procedure prints every type. Formatted output is built on it: `fmt.print("n = {}, hex {:x}", n, n)`, `fmt.println`, `fmt.write(w, ...)` into any `io.Writer` and `fmt.format(alloc, ...)` for a new string take a format written in the call and any number of values of any type, and the compiler checks the format against them: as many places as values, and each place's format fit for its value. A place is `{}` or `{:[[fill]align][0][width][.decimals][type]}`: `x`, `X`, `b` and `o` write an integer in base 16, 2 or 8, `.N` a float with `N` decimals (rounded), a width pads (numbers to the right, anything else to the left, unless `<`, `>` or `^` says), and `0` pads a number with zeros after its sign; `{{` and `}}` are braces. Text is written as it is; inside a record or array, quoted, as `reflect.write` writes it. A float with no decimals given is written with up to 15 significant digits (`0.1`, `1.5e-7`). `str` is `[]u8`, and a description cannot tell them apart. A built-in's name followed by `(` is the built-in; a function of the same name is called as `(name)(...)`.
+   - Built-ins are written as calls and are listed in one table in the compiler (`src/builtins.rs`), which editor completion reads: `sizeof`, `alignof`, `offsetof`, `type_info`, `assert`, `panic`, `unreachable`, the intrinsics above, and the `std.bits` and `std.atomic` functions the compiler provides. `type_info(T)` gives a `*reflect.TypeInfo`, a read-only description of `T` written into the program when compiling, only for the types asked for and the types they reach: its kind, name, size and alignment, a record's fields with their names, offsets and descriptions (and a bit field's bits), a choice's or error union's variants with their tags and values, an array's, slice's, pointer's or optional's element, an array's length, where an optional keeps whether it has a value, a distinct type's base, and a comparison plan. A type's name and its fields are read from it (`type_info(T).name`, `.fields[i].offset`); `type_name` and the `field_*` queries were retired for it. The compiler loads `std.reflect` for it, and it is read when compiling too, in constants, array lengths and module `assert`s. `std.reflect`'s `Any` is a value seen through its description (`reflect.of(&x)`), walked with ordinary loops over `a.info.fields` and with `field`, `element`, `target` and `variant`, read with `int`, `float`, `bool` and `text`; `fmt.write_any(w, a)` writes any value, so one procedure prints every type. `==` and `!=` compare records, tuples, arrays and choices, through `std.reflect`'s `eq`: by their type's plan, text and slices inside them by their contents, pointers by their address, floats by their value (`0.0` equals `-0.0`), padding left out; an overlay or interface, or a value holding one, is refused when compiling, and `str` itself is compared with `str.eq`. `reflect.hash` hashes alike what `eq` finds equal, and `std.map`'s `HashMap[K, V]` and `std.set`'s `HashSet[K]` hold keys of any type `==` compares. Formatted output is built on it: `fmt.print("n = {}, hex {:x}", n, n)`, `fmt.println`, `fmt.write(w, ...)` into any `io.Writer` and `fmt.format(alloc, ...)` for a new string take a format written in the call and any number of values of any type, and the compiler checks the format against them: as many places as values, and each place's format fit for its value. A place is `{}` or `{:[[fill]align][0][width][.decimals][type]}`: `x`, `X`, `b` and `o` write an integer in base 16, 2 or 8, `.N` a float with `N` decimals (rounded), a width pads (numbers to the right, anything else to the left, unless `<`, `>` or `^` says), and `0` pads a number with zeros after its sign; `{{` and `}}` are braces. Text is written as it is; inside a record or array, quoted, as `fmt.write_any` writes it. A float with no decimals given is written as the shortest text that reads back as it, by its own width (`0.1`, `0.30000000000000004` for `0.1 + 0.2`, `0.1` for an `f32` 0.1, `1.5e-7`, `-0`); `{:.N}` keeps `N` decimals. `std.num` reads floats exactly (the nearest, ties to even) and integers of every width and base (`parse_f64`, `parse_f32`, `parse_int[T]`, and `_prefix` forms that read from the start of a longer text); its table of powers of five is computed when compiling. `str` is `[]u8`, and a description cannot tell them apart. A built-in's name followed by `(` is the built-in; a function of the same name is called as `(name)(...)`.
    - Targets Console `.exe`, GUI `.exe` (`--gui`), native `.dll` (`--dll`), and AMD64 COFF `.obj` (`--obj`) with PE32+ `.reloc` `DIR64` base relocations and `HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT` (`0x8160`).
    - A program starts at `main` in its entry module, which takes no parameters and returns nothing or an integer of any width. The integer is the program's exit code; a `main` that returns nothing exits with 0.
 
@@ -48,9 +48,9 @@ snode parity {
 
 A later function in this module can call `even(4)` or `odd(3)`. A direct importer can call `module_alias.even(4)`. Ordinary functions that the group calls must appear above the group. Calls between members use ordinary function calls and deep mutual recursion can consume stack space.
 
-Run `strata lint file.str` to check the file and see optional style hints. The `redundant_snode` hint identifies groups whose members work in their existing order without the wrapper. An earlier member calling a later one makes the group useful, even when the call goes only one way. Generic bodies are checked conservatively because other modules can instantiate them. Hints exit successfully. Type and syntax errors still fail the command.
+Run `strata lint file.str` to check the file and see optional style hints. The `redundant_snode` hint identifies groups whose members work in their existing order without the wrapper. An earlier member calling a later one makes the group useful, even when the call goes only one way. Generic bodies are checked conservatively because other modules can instantiate them. The `redundant_cast` hint marks a cast to the type the value already has, such as `x as i64` where `x` is an `i64`; a cast in a generic function or a generic type's method is left alone, since it may change the type for some instantiations. The `catch_is_try` hint marks `catch |e| { return err(e) }` in a function whose error type is `e`'s, which is `try`. In an editor, each hint comes with a fix, except a `catch` whose handler holds a comment, which the fix would delete. Hints exit successfully. Type and syntax errors still fail the command.
 
-Start the editor server with `strata lsp --lint` to display these hints. The **Remove the snode wrapper** quick fix edits only the selected group and preserves its members and comments.
+Start the editor server with `strata lsp --lint` to display these hints beside the errors and warnings `strata check` finds, which the server shows with or without `--lint`. The **Remove the snode wrapper** quick fix edits only the selected group and preserves its members and comments.
 
 ## Optimizer & Backend Pipeline
 
@@ -86,20 +86,21 @@ What every program and the language itself need; domain, format, protocol and al
 - `iocp`: Native Windows I/O Completion Ports (IOCP) async event loop.
 - `iter`: The iteration protocol.
 - `log`: Structured leveled logger built on std.fmt, std.time, and std.io.
-- `map`: Generic open-addressing StrMap[V] hash table with FNV-1a hashing.
-- `math`: Hardware sqrtsd, integer/float math, and bit-manipulation utilities.
+- `map`: Hash maps, open addressing with backward-shift deletion: `StrMap[V]`, from text to `V`, which owns copies of its keys, and `HashMap[K, V]`, from any `K` `==` can compare to `V`, which holds its keys by value (a `str` key as a view).
+- `math`: Floating-point and integer math and bit counting, the floating-point results the same bits on every machine, in every build and when compiling (SPEC.md, "Floating point").
 - `mem`: Manual memory allocation (Win32 HeapAlloc / VirtualAlloc), structural Allocator interface, and Arena bump allocator.
 - `mmap`: Native Windows zero-copy memory-mapped files via CreateFileMappingA / MapViewOfFile.
 - `net`: Native Windows TCP & UDP networking built directly on ws2_32.dll.
+- `num`: Numbers as text, and text as numbers, exactly: floats as the shortest text that reads back as them (`format_f64`, `format_f32`), floats read to the nearest (`parse_f64`, `parse_f32`), and integers of every width and base (`parse_int[T]`).
 - `path`: Windows-native path manipulation (handles both '\' and '/').
 - `pipe`: Native Windows Named Pipes IPC (`\\.\pipe\...`) built on `kernel32.dll`.
 - `pool`: Generic O(1) generational handle pool (`Pool[T]`) for ECS, scene graphs, and GUI widgets.
-- `proc`: Native Windows child process spawning, waiting, and stdout pipe capture.
+- `proc`: Native Windows child processes: a command as a list of arguments, quoted as `env.args` reads them back; its standard streams inherited, piped or sent nowhere; its working directory and environment; waiting with a time limit, killing, and capturing its output and errors apart.
 - `rand`: Fast deterministic SplitMix64 + XorShift64* PRNG and generic Fisher-Yates shuffle.
-- `reflect`: Values of any type through descriptions built when compiling: `type_info(T)` gives `T`'s `TypeInfo`, and an `Any` is a value seen through its, walked with ordinary loops, so one procedure can print or serialise any value.
+- `reflect`: Types described when compiling: `type_info(T)` gives `T`'s `TypeInfo`, and an `Any` is a value seen through its description, walked with ordinary loops, so one procedure can read any value.
 - `reg`: Native Windows Registry reader backed directly by `advapi32.dll`.
 - `ring`: Generic power-of-two circular RingBuf[T] with O(1) bitmask wrap-around.
-- `set`: Open-addressing string hash set (`StrSet`) with FNV-1a hashing and tombstone deletion.
+- `set`: Hash sets: `StrSet`, of text, which owns copies of its keys (open addressing with FNV-1a and tombstone deletion; insert, contains, remove, clear, enumeration, union, intersection and subset checks), and `HashSet[K]`, of any `K` `==` can compare, held by value, on `HashMap`.
 - `simd`: Hardware 128-bit SSE2 & 256-bit AVX/AVX2 SIMD vector types & operations.
 - `sort`: Generic in-place quicksort using first-class function pointer comparators.
 - `spsc`: Pure-Strata lock-free single-producer, single-consumer ring queue (`Spsc[T]`).
@@ -112,7 +113,7 @@ What every program and the language itself need; domain, format, protocol and al
 - `testrun`: The runner inside a test program, which the compiler gives every program `strata test` builds.
 - `time`: High-resolution Windows performance counter timer.
 - `trace`: How a `--debug` program stops: the stack, innermost call first, each frame as the file and line of the statement it was in, then the end of the process.
-- `u128`: Pure-Strata 128-bit unsigned integer arithmetic (`U128 { lo: u64, hi: u64 }`).
+- `u128`: Pure-Strata 128-bit integers: unsigned `U128 { lo: u64, hi: u64 }` and signed `I128`, two's complement, with the same methods.
 - `utf8`: RFC 3629 strict UTF-8 validation, decoding, and encoding.
 - `vec`: Generic dynamic array Vec[T], in memory from the allocator it is made with.
 - `win32`: Lowest stratum: direct Windows kernel32.dll & user32.dll FFI bindings.
@@ -193,9 +194,23 @@ The checks a `--debug` build makes are always on: an integer result that does no
 
 A module-level `assert(cond)` is checked when compiling, in source order, and a false one is an error: `assert(sizeof(Header) == 16)`.
 
+## Floating point
+
+`f64` and `f32` are IEEE 754's binary64 and binary32. `+`, `-`, `*`, `/`, `math.sqrt` and `math.sqrt_f32`, and the conversions written with `as`, give the exact result rounded to the nearest (ties to even), as IEEE 754 requires; an `f32` is rounded to single precision at every step.
+
+**Every floating-point operation and every function in `std.math` gives the same bits on every machine Strata runs on, in an optimized build and in a `--debug` one, and when worked out while compiling.** A NaN is included: of two NaN operands, the first operand's comes out, whichever way round they are written. So a replay, a game kept in lockstep across machines, a table computed when compiling and a test's expected output hold everywhere. What keeps it:
+
+- No function chooses its code by the processor for a floating-point result.
+- The compiler never fuses `a * b + c` into one operation, never reorders or regroups floating-point arithmetic, and never vectorises it.
+- No approximate instruction (`rcpss`, `rsqrtss` and their kin, whose results differ between Intel's and AMD's processors), no x87 instruction, and no call to the C runtime or the system is used for a floating-point result.
+- The compile-time interpreter carries out the same operations in the same order.
+- A new target keeps the same rules.
+
+`std.math`'s tests hold, for each function, a digest of its results on a fixed sequence of inputs, worked out when compiling and when running, in both kinds of build, and compared with a value written in the test; a backend test checks that no fused, approximate or x87 instruction is emitted. A function's results change from one version of Strata to the next only to make it more accurate, and the change is named in the roadmap's Progress Log. How close each function is to the exact result is given in its documentation.
+
 ## The stack
 
-Each thread of a program has a stack of **2 MiB**: the main thread, and every thread `std.sync.spawn` starts. Windows only reserves that much address space; memory backs a page of it when the stack first grows into it, so a larger size costs nothing until a thread uses it. A program that needs more sets it with `stack = "8MiB"` under `[package]`, or `--stack 8MiB` for one file. A size is written in KiB, MiB or GiB (powers of 1024) or in bytes, in whole steps of 64 KiB from 64 KiB to 1 GiB. `sync.spawn_with_stack(entry, arg, bytes)` starts one thread with a stack of its own size.
+Each thread of a program has a stack of **2 MiB**: the main thread, and every thread `std.sync.spawn` starts. `sync.spawn(entry, arg)` takes its context typed, as `std.stack.run` does: `entry` is a `fn(*T) -> u32` and `arg` a `*T`, so a context of the wrong type is a compile error; a `fn(*u8) -> u32` with a `*u8` is `spawn[u8]`. Windows only reserves that much address space; memory backs a page of it when the stack first grows into it, so a larger size costs nothing until a thread uses it. A program that needs more sets it with `stack = "8MiB"` under `[package]`, or `--stack 8MiB` for one file. A size is written in KiB, MiB or GiB (powers of 1024) or in bytes, in whole steps of 64 KiB from 64 KiB to 1 GiB. `sync.spawn_with_stack(entry, arg, bytes)` starts one thread with a stack of its own size.
 
 A library or an object file runs on the threads of the program that uses it, so it cannot set a stack; it is checked against the 1 MiB Windows linkers give unless told otherwise.
 
@@ -219,9 +234,30 @@ Where calls do not recurse, the compiler adds up the frames along each chain of 
 - `strata symbols <file.str>` — JSON symbol outline for editor/LSP integration
 - `strata doc <file.str> [--all] [-o out.md]` — Markdown API documentation generator; `strata doc <folder> [-o out.md | --into file.md]` lists the folder's modules with the first sentence of each one's `//!` documentation, `--into` putting the list between the file's `<!-- begin: strata doc NAME -->` and `<!-- end: strata doc NAME -->` lines
 - `strata fmt <file.str> [--write]` — Canonical source formatter
-- `strata rails [level] [--check...] [file.str] [options]` — Starts `strata-rails.exe`, rails, from beside the compiler with the same arguments, and ends as it ends; without it, says how to get it. Rails is a program of its own, built on the compiler's library from the same workspace and released with `strata.exe`; it refuses a compiler from another build, since it must run exactly the IR and check exactly the `std` its compiler makes. Its levels and checks are described in `RAILS.md`
+- `strata rails [level] [--check...] [file.str] [options]` — Starts `strata-rails.exe`, rails, from beside the compiler with the same arguments, and ends as it ends; without it, says how to get it. Rails is a program of its own, built on the compiler's library from the same workspace and released with `strata.exe`; it refuses a compiler from another build, since it must run exactly the IR and check exactly the `std` its compiler makes. Its levels and checks are under *Rails* below, and in detail in REFERENCE.md §12
 - `strata version [--build]` — The compiler's version; with `--build`, the build it is: a hash of its version and source, the same in every program built on the compiler's library from that source (`strata::BUILD`)
 - `strata ir | disasm | dump <file.str>` — Inspect Strata IR, x86_64 disassembly, or PE32+ headers. With `--debug`, the IR and the disassembly show where each statement starts (`; file.str:line:col`), the positions a `--debug` build carries through optimization to its machine code
+
+### Rails
+
+Rails (`strata-rails.exe`, started by `strata rails`) checks what the compiler cannot: memory and
+threads as the program runs, the real program on a guarded heap, the code read for what certainly
+goes wrong, what a release needs, and whether the tests would notice a mistake. It reports; it
+does not pass or fail, and its exit code says only whether it could run (0 it ran, 1 it could not,
+2 a command line it cannot read).
+
+It runs at a level, each running everything the one before it does: `light` (`static`; the tests
+in `--debug`; no compiler warnings; every file as `strata fmt` writes it), `moderate` (`native`;
+the tests in release; the build made twice and compared), `heavy` (`memory`, `threads` with a few
+thread orders, and `audit`) and `full` (`threads` in every order of a small test and many orders of
+the rest; `mutate`). A level runs its checks over the tests of a file that has them. `memory` and
+`threads` run on the compiled engine, their checks compiled into the program, unless `--exact`,
+`full`, `--seed` or `--exhaustive` asks for the exact engine, an interpreter that also checks the
+stack and leaks and tries threads in orders of its own choosing. Each check is
+also a flag: alone, flags run only those checks; with a level, they add to it. With neither, rails
+runs nothing and lists the choices. Given no file, rails checks the project in the current folder,
+each of its files with tests. A project's `[rails]` section moves a check to another level and sets
+the thread orders (see REFERENCE.md §12).
 
 ### Projects, workspaces and kits
 
@@ -233,15 +269,19 @@ A **project** is a folder with a `strata.toml`. `build`, `run`, `test` and `chec
 [package]
 name = "editor"
 version = "0.3.1a"        # any text
-kind = "gui"              # exe (the default), gui, dll or kit
+kind = "gui"              # exe (the default), gui, dll, kit or megakit
 entry = "src/main.str"    # the default; a kit has none
 stack = "8MiB"            # a program's stack; 2MiB when not given
+license = "MIT OR Apache-2.0"   # an SPDX expression, which rails' audit reads
 
 [dependencies]
 json = "1.4.0"            # an installed kit, by exact version
 
 [dev-dependencies]
 engine = "../engine"      # a kit used from its folder, while neither is released
+
+[rails]
+licenses = "MIT OR Apache-2.0 OR BSD-3-Clause"   # the licences accepted in the kits used
 ```
 
 A manifest is a small part of TOML: sections, text, and lists of text. An unknown section or setting is an error naming its line. A path in a manifest stays inside the manifest's folder.
@@ -258,6 +298,10 @@ A **kit** is a package other code imports: every module under its `src` folder, 
 A version is text, compared for equality and never interpreted. A program has one version of a kit: two kits that need different versions of a third stop the build, and both are named.
 
 A **workspace** is a manifest with `[workspace] members = ["app", "kits/shapes"]`. Run in its folder, a command applies to every member, and `-p` picks one. All members build into one `build` folder there.
+
+A **megakit** is a workspace of kits released as one (`MEGAKITS.md`): its manifest's `[package]` has `kind = "megakit"`, the release's name and version, and the `[dependencies]` every member uses, and its `[workspace]` lists the members. A kit member's modules are `kit.<megakit>.<member>.<module>` (`kit.strata3d.render.mesh`), in the workspace, between members and anywhere else, and by no shorter name; its manifest gives only its name and `kind = "kit"`, its version and outside kits being the megakit's. A megakit has no modules of its own. Its program members are worked on beside its kits and are not released. A member is released only with its megakit, never packed alone. `strata new <name> --megakit` makes one with a member `core`.
+
+`strata kit pack` in a megakit's folder works out, from each kit member's imports, the members and the outside kits it uses, checks each member with only those, and packs the megakit whole with them recorded (`[member-siblings]`, `[member-kits]`), its kit members, and its outside kits in `deps`; it is installed whole, as `<megakit>\<version>` in the store. A program takes it whole, `demo = "1.0"`, or by members, `"demo.render" = "1.0"`, which brings that member, the members it imports and only the outside kits they use. Either way it is one installed version: taking two versions of one megakit, by any members, is the error of two versions of one kit. `strata kit list` shows each megakit's members, with what each brings.
 
 `strata kit pack` writes a package with every installed kit it needs in a `deps` folder laid out like the store. `strata kit install` copies into the store whatever it does not hold yet. An installed version is never replaced, and an install that would leave a kit without something it needs copies nothing. Neither command, nor a build, ever runs a project's code.
 

@@ -71,9 +71,9 @@ pub(crate) static COMMANDS: &[Command] = &[
         name: "new",
         args: "<name>",
         takes: (1, 1),
-        opts: &[flag("--kit")],
+        opts: &[flag("--kit"), flag("--megakit")],
         passes_args: false,
-        about: "Scaffold a program, or with --kit a library kit",
+        about: "Scaffold a program, with --kit a library kit, or with --megakit a megakit of kits",
         run: tools::new,
     },
     Command {
@@ -413,7 +413,7 @@ fn help() -> String {
 }
 
 /// `strata rails ...`: start `strata-rails.exe` from beside the compiler with the same arguments,
-/// telling it which compiler started it so that it can refuse another build's (RAILS.md), and end
+/// telling it which compiler started it so that it can refuse another build's (REFERENCE.md §12), and end
 /// as it ends. Without it, say how to get it.
 fn rails(args: &[String]) -> ExitCode {
     let exe = std::env::current_exe().ok();

@@ -6,6 +6,26 @@ This is the engineering map for [the next pass](NEXT_PASS.md). The examples are 
 
 Build [Audio Studio](../../examples/audio_studio/README.md) and open **Cinder** from the library. In FM, listen to operator 2 at two velocities. Then adjust its decay, return to the matrix and vary Drive. The index, output and level envelopes have different purposes. Check the source in Analysis before adding a new processor. Save a variation, reopen it and use it on another track. [The manifest](../../examples/audio_studio/instruments/cinder/instrument.sinst) and [field guide](../../kit/synth/INSTRUMENTS.md) show how to author the same controls outside Studio.
 
+## Extending the kits
+
+| Change | Where to start | Invariant |
+| --- | --- | --- |
+| Add a sound using existing engines | Add a manifest and assets to the library. [Instrument model](../../kit/synth/instrument_model.str) owns layers, bindings, diagnostics and disposal. [Instrument compiler](../../kit/synth/instrument.str) resolves manifest directives and assets. | Compile a private program for editing. The manifest text on the program is the source for offline snapshots. Keep referenced assets available. |
+| Implement an engine | Declare its patch and parameters, validate its controls, initialize state in [Voice.trigger](../../kit/synth/voice.str), and dispatch the sample kernel beside [FM](../../kit/synth/fm.str) or [drums](../../kit/synth/drums.str). | Prepare memory before the callback. Leave envelopes, voice stealing, output protection and post processing in the shared voice path. Add reset, phase, rate and spectral tests. |
+| Extend sampling | Keep [data and interpolation](../../kit/synth/sample_data.str), [mapping and playback](../../kit/synth/sample_map.str) and [granular processing](../../kit/synth/granular.str) independent. Preserve public constructors through [sampler](../../kit/synth/sampler.str). | Both ordinary and layered cursors use take numbers and the same sustain release. Lifting a key under sustain does not release its loop until the voice releases. |
+| Add an insert or a parallel path | Declare fixed delay in [chain](../../kit/dsp/chain.str). Use [Alignment](../../kit/dsp/alignment.str) on the shorter path. See [SFX routing](../../kit/sfx/routing.str). | Budget the delay even in bypass. Keep musical delay and reverb tails separate. Prepare on the control thread and clear at retrigger. Test the sum with an impulse and against a dry reference. |
+| Add an adaptive transition | Use [score](../../kit/music/score.str) for tick conversion and beat or bar boundaries. A prepared [clock](../../kit/music/conductor.str) owns a timing copy until its stream retires. | Tempo is in quarters per minute. A beat uses the meter denominator. A meter change begins a new measure. Publish section offsets in audible frames. The game thread never reads the live playback cursor. |
+
+Studio uses `production_bank()` for capture, export and bundling. It includes the edited track and excludes temporary A/B, solo, dry and level-match controls. `start_bank` takes its own copy before starting a worker. `bundle_bank` gives the draft a private ID in the saved copy. Other tracks retain their bindings. The older library-only entry points still work. Save an instrument variation before using a persistent freeze cache.
+
+An automatic project end uses the arranged score, all repeats including silent space, and recorded regions. A positive `end_tick` remains an explicit cut. Use `Plan.monitor` for stationary input and `Player.seek` for exact replay. A live locate chases controllers and the selected note policy without reconstructing past DSP.
+
+## Widen a bass above the sub
+
+The [shift insert](../../kit/dsp/shift.str) adds a fixed frequency offset to each partial. The left channel uses offset minus spread. The right uses offset plus spread. Both controls use Hz. Start with offset 0 and spread 2–6 on a high-passed return around 200–250 Hz. Keep the sub on a centered dry path. Blend to taste and check the mono sum.
+
+The quadrature filters rotate phase even at zero offset and spread. Use bypass or a zero wet mix for the original waveform. Keep the shifted band away from DC and Nyquist to avoid foldover. A direct caller can retain one `Shifter` per stereo stream, use `tick` per frame, and assign a fresh value at reset.
+
 ## What runs where
 
 | Queue | Entry points | Behavior and boundaries |
@@ -54,5 +74,7 @@ Run from the Strata checkout with the sibling engine checkout available.
 ```
 
 For the console build and disposable-package editor exercise see the [Studio guide](../../examples/audio_studio/README.md). Run device tests separately from compilation and benchmarks. Use `--device-test --fast-keys --full` to play three groups of eight synthetic notes during a muted Foundry pass. The test exercises nested editor parking and reports per-second queue minima, missing frames, callback gaps and worker times. The callback counts missing active keyboard frames even when a producer catches up before its own next check. Repeat with `--freeze 4` to test the lower-cost path on Foundry. The extra offline preparation is outside the device timing window.
+
+[Continuity tests](../../tests/audio_continuity.str) compare equivalent playback paths. The disposable editor exercise compares direct, background and recalled WAV files with a draft on one of two tracks sharing an instrument. Run `./tests/bench_studio.ps1 -Competitors 2` separately to compare an eleven-voice render with three concurrent copies. The deadline is 256 frames at 48 kHz, about 5.33 ms. Misses here measure unbuffered render time. Use the muted device check to measure actual output starvation.
 
 [Cross-kit regressions](../../tests/audio_expression.str) exercise phrasing, synthesis, MIDI, clock recovery, latency, alias energy, tail behavior, convolution, recording, streaming, freeze, portable assets and editor contracts. The game tests in tools/src/audio_checks.str and tools/src/music_checks.str exercise real command sequences and irregular block sizes. They do not substitute for an external MIDI keyboard, calibrated analog loopback, a physical disconnect or a graphics-heavy game run on target hardware.

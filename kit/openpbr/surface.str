@@ -1,0 +1,453 @@
+//! Canonical ASWF OpenPBR Surface v1.1.2 parameter record, descriptors, validation & sanitization.
+//!
+//! Pinned upstream commit:
+//!   ASWF OpenPBR v1.1.2 (`51b14a8afa42441881254d22a5fe807a95f35591`)
+//!   41 inputs: 27 floats, 9 color3 values, 4 vector3 values, 1 boolean.
+//!
+//! Geometry binding semantics:
+//! - `geometry_normal`, `geometry_coat_normal`, `geometry_tangent`, `geometry_coat_tangent`
+//!   default to geometry-bound (`has_* = false`). A zero vector NEVER stands in for missing
+//!   geometry; if `has_* = true` and the vector is zero or non-finite, validation flags it.
+//! - `present_mask: u64` distinguishes an explicitly authored parameter (including explicit `0.0`)
+//!   from an absent/defaulted input.
+
+use std.str as sstr
+use kit.math.linalg as la
+use color as col
+
+up let SPEC_VERSION: str = "1.1.2"
+up let SPEC_COMMIT: str = "51b14a8afa42441881254d22a5fe807a95f35591"
+up let PARAM_COUNT: i64 = 41
+
+up type ParamType = | Float | Color3 | Vec3 | Bool
+up type ColorRole = | Data | SceneLinear | Emission | GeometryVec
+up type UnitKind = | None | Meters | Micrometers | Nits | Ior
+
+// Parameter IDs in exact OpenPBR Surface v1.1.2 group order (0..40)
+up let P_BASE_WEIGHT: i64 = 0
+up let P_BASE_COLOR: i64 = 1
+up let P_BASE_DIFFUSE_ROUGHNESS: i64 = 2
+up let P_BASE_METALNESS: i64 = 3
+up let P_SPECULAR_WEIGHT: i64 = 4
+up let P_SPECULAR_COLOR: i64 = 5
+up let P_SPECULAR_ROUGHNESS: i64 = 6
+up let P_SPECULAR_IOR: i64 = 7
+up let P_SPECULAR_ROUGHNESS_ANISOTROPY: i64 = 8
+up let P_TRANSMISSION_WEIGHT: i64 = 9
+up let P_TRANSMISSION_COLOR: i64 = 10
+up let P_TRANSMISSION_DEPTH: i64 = 11
+up let P_TRANSMISSION_SCATTER: i64 = 12
+up let P_TRANSMISSION_SCATTER_ANISOTROPY: i64 = 13
+up let P_TRANSMISSION_DISPERSION_SCALE: i64 = 14
+up let P_TRANSMISSION_DISPERSION_ABBE_NUMBER: i64 = 15
+up let P_SUBSURFACE_WEIGHT: i64 = 16
+up let P_SUBSURFACE_COLOR: i64 = 17
+up let P_SUBSURFACE_RADIUS: i64 = 18
+up let P_SUBSURFACE_RADIUS_SCALE: i64 = 19
+up let P_SUBSURFACE_SCATTER_ANISOTROPY: i64 = 20
+up let P_FUZZ_WEIGHT: i64 = 21
+up let P_FUZZ_COLOR: i64 = 22
+up let P_FUZZ_ROUGHNESS: i64 = 23
+up let P_COAT_WEIGHT: i64 = 24
+up let P_COAT_COLOR: i64 = 25
+up let P_COAT_ROUGHNESS: i64 = 26
+up let P_COAT_ROUGHNESS_ANISOTROPY: i64 = 27
+up let P_COAT_IOR: i64 = 28
+up let P_COAT_DARKENING: i64 = 29
+up let P_THIN_FILM_WEIGHT: i64 = 30
+up let P_THIN_FILM_THICKNESS: i64 = 31
+up let P_THIN_FILM_IOR: i64 = 32
+up let P_EMISSION_LUMINANCE: i64 = 33
+up let P_EMISSION_COLOR: i64 = 34
+up let P_GEOMETRY_OPACITY: i64 = 35
+up let P_GEOMETRY_THIN_WALLED: i64 = 36
+up let P_GEOMETRY_NORMAL: i64 = 37
+up let P_GEOMETRY_COAT_NORMAL: i64 = 38
+up let P_GEOMETRY_TANGENT: i64 = 39
+up let P_GEOMETRY_COAT_TANGENT: i64 = 40
+
+up type ParamDesc = {
+    id: i64 = 0,
+    name: str = "",
+    group: str = "",
+    ty: ParamType = ParamType.Float,
+    ui_min: f64 = 0.0,
+    ui_max: f64 = 1.0,
+    valid_min: f64 = 0.0,
+    valid_max: f64 = 1.0,
+    strict_min: bool = false, // true when domain is (valid_min, ...] e.g. IOR > 0
+    unbounded_max: bool = false,
+    unit: UnitKind = UnitKind.None,
+    color_role: ColorRole = ColorRole.Data,
+    default_f: f64 = 0.0,
+    default_c: col.Color3 = col.Color3 {},
+    default_b: bool = false,
+    geom_default: bool = false, // true for normal/tangent defaultgeomprop
+    spec_section: str = "",
+}
+
+/// Canonical OpenPBR Surface v1.1.2 parameter record.
+/// Contains ONLY standard material parameters + explicit presence/geometry-binding flags.
+/// Authoring ops, texture handles, scene transforms, alpha policy, and GPU indices stay outside.
+up type Surface = {
+    // Base (4)
+    base_weight: f64 = 1.0,
+    base_color: col.Color3 = col.Color3 { r: 0.8, g: 0.8, b: 0.8 },
+    base_diffuse_roughness: f64 = 0.0,
+    base_metalness: f64 = 0.0,
+    // Specular (5)
+    specular_weight: f64 = 1.0,
+    specular_color: col.Color3 = col.Color3 { r: 1.0, g: 1.0, b: 1.0 },
+    specular_roughness: f64 = 0.3,
+    specular_ior: f64 = 1.5,
+    specular_roughness_anisotropy: f64 = 0.0,
+    // Transmission (7)
+    transmission_weight: f64 = 0.0,
+    transmission_color: col.Color3 = col.Color3 { r: 1.0, g: 1.0, b: 1.0 },
+    transmission_depth: f64 = 0.0,
+    transmission_scatter: col.Color3 = col.Color3 { r: 0.0, g: 0.0, b: 0.0 },
+    transmission_scatter_anisotropy: f64 = 0.0,
+    transmission_dispersion_scale: f64 = 0.0,
+    transmission_dispersion_abbe_number: f64 = 20.0,
+    // Subsurface (5)
+    subsurface_weight: f64 = 0.0,
+    subsurface_color: col.Color3 = col.Color3 { r: 0.8, g: 0.8, b: 0.8 },
+    subsurface_radius: f64 = 1.0,
+    subsurface_radius_scale: col.Color3 = col.Color3 { r: 1.0, g: 0.5, b: 0.25 },
+    subsurface_scatter_anisotropy: f64 = 0.0,
+    // Fuzz (3)
+    fuzz_weight: f64 = 0.0,
+    fuzz_color: col.Color3 = col.Color3 { r: 1.0, g: 1.0, b: 1.0 },
+    fuzz_roughness: f64 = 0.5,
+    // Coat (6)
+    coat_weight: f64 = 0.0,
+    coat_color: col.Color3 = col.Color3 { r: 1.0, g: 1.0, b: 1.0 },
+    coat_roughness: f64 = 0.0,
+    coat_roughness_anisotropy: f64 = 0.0,
+    coat_ior: f64 = 1.6,
+    coat_darkening: f64 = 1.0,
+    // Thin Film (3)
+    thin_film_weight: f64 = 0.0,
+    thin_film_thickness: f64 = 0.5,
+    thin_film_ior: f64 = 1.4,
+    // Emission (2)
+    emission_luminance: f64 = 0.0,
+    emission_color: col.Color3 = col.Color3 { r: 1.0, g: 1.0, b: 1.0 },
+    // Geometry (6)
+    geometry_opacity: f64 = 1.0,
+    geometry_thin_walled: bool = false,
+    geometry_normal: la.Vec3 = la.Vec3 {},
+    geometry_coat_normal: la.Vec3 = la.Vec3 {},
+    geometry_tangent: la.Vec3 = la.Vec3 {},
+    geometry_coat_tangent: la.Vec3 = la.Vec3 {},
+    // Explicit geometry-binding flags: false => resolve from geometry defaultgeomprop!
+    has_geometry_normal: bool = false,
+    has_geometry_coat_normal: bool = false,
+    has_geometry_tangent: bool = false,
+    has_geometry_coat_tangent: bool = false,
+    // Bitmask of explicitly set inputs (bit `id` set => authored, not absent)
+    present_mask: u64 = 0,
+}
+
+up fn Surface.default() -> Surface {
+    return Surface {}
+}
+
+up fn Surface.is_present(s: *Surface, id: i64) -> bool {
+    if id < 0 || id >= PARAM_COUNT { return false }
+    return (s.present_mask & ((1 as u64) << (id as u64))) != 0
+}
+
+up fn Surface.mark_present(s: *Surface, id: i64) {
+    if id < 0 || id >= PARAM_COUNT { return }
+    s.present_mask = s.present_mask | ((1 as u64) << (id as u64))
+}
+
+up fn Surface.clear_present(s: *Surface, id: i64) {
+    if id < 0 || id >= PARAM_COUNT { return }
+    s.present_mask = s.present_mask & ~((1 as u64) << (id as u64))
+}
+
+// -----------------------------------------------------------------------------
+// Offline 41-input descriptor inventory (pinned to OpenPBR Surface v1.1.2)
+
+up fn param_desc(id: i64) -> ParamDesc {
+    if id == 0  { return ParamDesc { id: 0,  name: "base_weight", group: "base", ty: ParamType.Float, ui_min: 0.0, ui_max: 1.0, valid_min: 0.0, valid_max: 1.0, default_f: 1.0, spec_section: "4.1" } }
+    if id == 1  { return ParamDesc { id: 1,  name: "base_color", group: "base", ty: ParamType.Color3, color_role: ColorRole.SceneLinear, default_c: col.rgb(0.8, 0.8, 0.8), spec_section: "4.1" } }
+    if id == 2  { return ParamDesc { id: 2,  name: "base_diffuse_roughness", group: "base", ty: ParamType.Float, default_f: 0.0, spec_section: "4.1" } }
+    if id == 3  { return ParamDesc { id: 3,  name: "base_metalness", group: "base", ty: ParamType.Float, default_f: 0.0, spec_section: "4.1" } }
+    if id == 4  { return ParamDesc { id: 4,  name: "specular_weight", group: "specular", ty: ParamType.Float, ui_min: 0.0, ui_max: 1.0, valid_min: 0.0, valid_max: 1.0e9, unbounded_max: true, default_f: 1.0, spec_section: "4.2" } }
+    if id == 5  { return ParamDesc { id: 5,  name: "specular_color", group: "specular", ty: ParamType.Color3, color_role: ColorRole.SceneLinear, default_c: col.rgb(1.0, 1.0, 1.0), spec_section: "4.2" } }
+    if id == 6  { return ParamDesc { id: 6,  name: "specular_roughness", group: "specular", ty: ParamType.Float, default_f: 0.3, spec_section: "4.2" } }
+    if id == 7  { return ParamDesc { id: 7,  name: "specular_ior", group: "specular", ty: ParamType.Float, ui_min: 1.0, ui_max: 3.0, valid_min: 0.0, valid_max: 1.0e9, strict_min: true, unbounded_max: true, unit: UnitKind.Ior, default_f: 1.5, spec_section: "4.2" } }
+    if id == 8  { return ParamDesc { id: 8,  name: "specular_roughness_anisotropy", group: "specular", ty: ParamType.Float, default_f: 0.0, spec_section: "4.2" } }
+    if id == 9  { return ParamDesc { id: 9,  name: "transmission_weight", group: "transmission", ty: ParamType.Float, default_f: 0.0, spec_section: "4.3" } }
+    if id == 10 { return ParamDesc { id: 10, name: "transmission_color", group: "transmission", ty: ParamType.Color3, color_role: ColorRole.SceneLinear, default_c: col.rgb(1.0, 1.0, 1.0), spec_section: "4.3" } }
+    if id == 11 { return ParamDesc { id: 11, name: "transmission_depth", group: "transmission", ty: ParamType.Float, ui_min: 0.0, ui_max: 10.0, valid_min: 0.0, valid_max: 1.0e9, unbounded_max: true, unit: UnitKind.Meters, default_f: 0.0, spec_section: "4.3" } }
+    if id == 12 { return ParamDesc { id: 12, name: "transmission_scatter", group: "transmission", ty: ParamType.Color3, color_role: ColorRole.SceneLinear, default_c: col.rgb(0.0, 0.0, 0.0), spec_section: "4.3" } }
+    if id == 13 { return ParamDesc { id: 13, name: "transmission_scatter_anisotropy", group: "transmission", ty: ParamType.Float, ui_min: -1.0, ui_max: 1.0, valid_min: -1.0, valid_max: 1.0, default_f: 0.0, spec_section: "4.3" } }
+    if id == 14 { return ParamDesc { id: 14, name: "transmission_dispersion_scale", group: "transmission", ty: ParamType.Float, default_f: 0.0, spec_section: "4.3" } }
+    if id == 15 { return ParamDesc { id: 15, name: "transmission_dispersion_abbe_number", group: "transmission", ty: ParamType.Float, ui_min: 9.0, ui_max: 91.0, valid_min: 0.0, valid_max: 1.0e9, strict_min: true, unbounded_max: true, default_f: 20.0, spec_section: "4.3" } }
+    if id == 16 { return ParamDesc { id: 16, name: "subsurface_weight", group: "subsurface", ty: ParamType.Float, default_f: 0.0, spec_section: "4.4" } }
+    if id == 17 { return ParamDesc { id: 17, name: "subsurface_color", group: "subsurface", ty: ParamType.Color3, color_role: ColorRole.SceneLinear, default_c: col.rgb(0.8, 0.8, 0.8), spec_section: "4.4" } }
+    if id == 18 { return ParamDesc { id: 18, name: "subsurface_radius", group: "subsurface", ty: ParamType.Float, ui_min: 0.0, ui_max: 10.0, valid_min: 0.0, valid_max: 1.0e9, unbounded_max: true, unit: UnitKind.Meters, default_f: 1.0, spec_section: "4.4" } }
+    if id == 19 { return ParamDesc { id: 19, name: "subsurface_radius_scale", group: "subsurface", ty: ParamType.Color3, color_role: ColorRole.SceneLinear, default_c: col.rgb(1.0, 0.5, 0.25), spec_section: "4.4" } }
+    if id == 20 { return ParamDesc { id: 20, name: "subsurface_scatter_anisotropy", group: "subsurface", ty: ParamType.Float, ui_min: -1.0, ui_max: 1.0, valid_min: -1.0, valid_max: 1.0, default_f: 0.0, spec_section: "4.4" } }
+    if id == 21 { return ParamDesc { id: 21, name: "fuzz_weight", group: "fuzz", ty: ParamType.Float, default_f: 0.0, spec_section: "4.5" } }
+    if id == 22 { return ParamDesc { id: 22, name: "fuzz_color", group: "fuzz", ty: ParamType.Color3, color_role: ColorRole.SceneLinear, default_c: col.rgb(1.0, 1.0, 1.0), spec_section: "4.5" } }
+    if id == 23 { return ParamDesc { id: 23, name: "fuzz_roughness", group: "fuzz", ty: ParamType.Float, default_f: 0.5, spec_section: "4.5" } }
+    if id == 24 { return ParamDesc { id: 24, name: "coat_weight", group: "coat", ty: ParamType.Float, default_f: 0.0, spec_section: "4.6" } }
+    if id == 25 { return ParamDesc { id: 25, name: "coat_color", group: "coat", ty: ParamType.Color3, color_role: ColorRole.SceneLinear, default_c: col.rgb(1.0, 1.0, 1.0), spec_section: "4.6" } }
+    if id == 26 { return ParamDesc { id: 26, name: "coat_roughness", group: "coat", ty: ParamType.Float, default_f: 0.0, spec_section: "4.6" } }
+    if id == 27 { return ParamDesc { id: 27, name: "coat_roughness_anisotropy", group: "coat", ty: ParamType.Float, default_f: 0.0, spec_section: "4.6" } }
+    if id == 28 { return ParamDesc { id: 28, name: "coat_ior", group: "coat", ty: ParamType.Float, ui_min: 1.0, ui_max: 3.0, valid_min: 0.0, valid_max: 1.0e9, strict_min: true, unbounded_max: true, unit: UnitKind.Ior, default_f: 1.6, spec_section: "4.6" } }
+    if id == 29 { return ParamDesc { id: 29, name: "coat_darkening", group: "coat", ty: ParamType.Float, default_f: 1.0, spec_section: "4.6" } }
+    if id == 30 { return ParamDesc { id: 30, name: "thin_film_weight", group: "thin_film", ty: ParamType.Float, default_f: 0.0, spec_section: "4.7" } }
+    if id == 31 { return ParamDesc { id: 31, name: "thin_film_thickness", group: "thin_film", ty: ParamType.Float, ui_min: 0.0, ui_max: 2.0, valid_min: 0.0, valid_max: 1.0e9, unbounded_max: true, unit: UnitKind.Micrometers, default_f: 0.5, spec_section: "4.7" } }
+    if id == 32 { return ParamDesc { id: 32, name: "thin_film_ior", group: "thin_film", ty: ParamType.Float, ui_min: 1.0, ui_max: 3.0, valid_min: 0.0, valid_max: 1.0e9, strict_min: true, unbounded_max: true, unit: UnitKind.Ior, default_f: 1.4, spec_section: "4.7" } }
+    if id == 33 { return ParamDesc { id: 33, name: "emission_luminance", group: "emission", ty: ParamType.Float, ui_min: 0.0, ui_max: 1000.0, valid_min: 0.0, valid_max: 1.0e30, unbounded_max: true, unit: UnitKind.Nits, default_f: 0.0, spec_section: "4.8" } }
+    if id == 34 { return ParamDesc { id: 34, name: "emission_color", group: "emission", ty: ParamType.Color3, color_role: ColorRole.Emission, valid_min: 0.0, valid_max: 1.0e30, unbounded_max: true, default_c: col.rgb(1.0, 1.0, 1.0), spec_section: "4.8" } }
+    if id == 35 { return ParamDesc { id: 35, name: "geometry_opacity", group: "geometry", ty: ParamType.Float, default_f: 1.0, spec_section: "4.9" } }
+    if id == 36 { return ParamDesc { id: 36, name: "geometry_thin_walled", group: "geometry", ty: ParamType.Bool, default_b: false, spec_section: "4.9" } }
+    if id == 37 { return ParamDesc { id: 37, name: "geometry_normal", group: "geometry", ty: ParamType.Vec3, color_role: ColorRole.GeometryVec, geom_default: true, spec_section: "4.9" } }
+    if id == 38 { return ParamDesc { id: 38, name: "geometry_coat_normal", group: "geometry", ty: ParamType.Vec3, color_role: ColorRole.GeometryVec, geom_default: true, spec_section: "4.9" } }
+    if id == 39 { return ParamDesc { id: 39, name: "geometry_tangent", group: "geometry", ty: ParamType.Vec3, color_role: ColorRole.GeometryVec, geom_default: true, spec_section: "4.9" } }
+    return ParamDesc { id: 40, name: "geometry_coat_tangent", group: "geometry", ty: ParamType.Vec3, color_role: ColorRole.GeometryVec, geom_default: true, spec_section: "4.9" }
+}
+
+up fn find_param_id(name: str) -> i64 {
+    loop i in 0..PARAM_COUNT {
+        if sstr.eq(param_desc(i).name, name) { return i }
+    }
+    return -1
+}
+
+// -----------------------------------------------------------------------------
+// Typed Getters / Setters (preserve present_mask and geometry-binding flags)
+
+up fn Surface.get_float(s: *Surface, id: i64) -> f64 {
+    if id == 0  { return s.base_weight }
+    if id == 2  { return s.base_diffuse_roughness }
+    if id == 3  { return s.base_metalness }
+    if id == 4  { return s.specular_weight }
+    if id == 6  { return s.specular_roughness }
+    if id == 7  { return s.specular_ior }
+    if id == 8  { return s.specular_roughness_anisotropy }
+    if id == 9  { return s.transmission_weight }
+    if id == 11 { return s.transmission_depth }
+    if id == 13 { return s.transmission_scatter_anisotropy }
+    if id == 14 { return s.transmission_dispersion_scale }
+    if id == 15 { return s.transmission_dispersion_abbe_number }
+    if id == 16 { return s.subsurface_weight }
+    if id == 18 { return s.subsurface_radius }
+    if id == 20 { return s.subsurface_scatter_anisotropy }
+    if id == 21 { return s.fuzz_weight }
+    if id == 23 { return s.fuzz_roughness }
+    if id == 24 { return s.coat_weight }
+    if id == 26 { return s.coat_roughness }
+    if id == 27 { return s.coat_roughness_anisotropy }
+    if id == 28 { return s.coat_ior }
+    if id == 29 { return s.coat_darkening }
+    if id == 30 { return s.thin_film_weight }
+    if id == 31 { return s.thin_film_thickness }
+    if id == 32 { return s.thin_film_ior }
+    if id == 33 { return s.emission_luminance }
+    if id == 35 { return s.geometry_opacity }
+    return 0.0
+}
+
+up fn Surface.set_float(s: *Surface, id: i64, v: f64) -> bool {
+    if id < 0 || id >= PARAM_COUNT || param_desc(id).ty != ParamType.Float { return false }
+    if id == 0  { s.base_weight = v } else if id == 2  { s.base_diffuse_roughness = v } else if id == 3  { s.base_metalness = v } else if id == 4  { s.specular_weight = v } else if id == 6  { s.specular_roughness = v } else if id == 7  { s.specular_ior = v } else if id == 8  { s.specular_roughness_anisotropy = v } else if id == 9  { s.transmission_weight = v } else if id == 11 { s.transmission_depth = v } else if id == 13 { s.transmission_scatter_anisotropy = v } else if id == 14 { s.transmission_dispersion_scale = v } else if id == 15 { s.transmission_dispersion_abbe_number = v } else if id == 16 { s.subsurface_weight = v } else if id == 18 { s.subsurface_radius = v } else if id == 20 { s.subsurface_scatter_anisotropy = v } else if id == 21 { s.fuzz_weight = v } else if id == 23 { s.fuzz_roughness = v } else if id == 24 { s.coat_weight = v } else if id == 26 { s.coat_roughness = v } else if id == 27 { s.coat_roughness_anisotropy = v } else if id == 28 { s.coat_ior = v } else if id == 29 { s.coat_darkening = v } else if id == 30 { s.thin_film_weight = v } else if id == 31 { s.thin_film_thickness = v } else if id == 32 { s.thin_film_ior = v } else if id == 33 { s.emission_luminance = v } else if id == 35 { s.geometry_opacity = v }
+    s.mark_present(id)
+    return true
+}
+
+up fn Surface.get_color(s: *Surface, id: i64) -> col.Color3 {
+    if id == 1  { return s.base_color }
+    if id == 5  { return s.specular_color }
+    if id == 10 { return s.transmission_color }
+    if id == 12 { return s.transmission_scatter }
+    if id == 17 { return s.subsurface_color }
+    if id == 19 { return s.subsurface_radius_scale }
+    if id == 22 { return s.fuzz_color }
+    if id == 25 { return s.coat_color }
+    if id == 34 { return s.emission_color }
+    return col.Color3 {}
+}
+
+up fn Surface.set_color(s: *Surface, id: i64, c: col.Color3) -> bool {
+    if id < 0 || id >= PARAM_COUNT || param_desc(id).ty != ParamType.Color3 { return false }
+    if id == 1  { s.base_color = c } else if id == 5  { s.specular_color = c } else if id == 10 { s.transmission_color = c } else if id == 12 { s.transmission_scatter = c } else if id == 17 { s.subsurface_color = c } else if id == 19 { s.subsurface_radius_scale = c } else if id == 22 { s.fuzz_color = c } else if id == 25 { s.coat_color = c } else if id == 34 { s.emission_color = c }
+    s.mark_present(id)
+    return true
+}
+
+up fn Surface.set_vec3(s: *Surface, id: i64, v: la.Vec3) -> bool {
+    if id == 37 { s.geometry_normal = v; s.has_geometry_normal = true; s.mark_present(id); return true }
+    if id == 38 { s.geometry_coat_normal = v; s.has_geometry_coat_normal = true; s.mark_present(id); return true }
+    if id == 39 { s.geometry_tangent = v; s.has_geometry_tangent = true; s.mark_present(id); return true }
+    if id == 40 { s.geometry_coat_tangent = v; s.has_geometry_coat_tangent = true; s.mark_present(id); return true }
+    return false
+}
+
+up fn Surface.set_bool(s: *Surface, id: i64, b: bool) -> bool {
+    if id == 36 { s.geometry_thin_walled = b; s.mark_present(id); return true }
+    return false
+}
+
+// -----------------------------------------------------------------------------
+// Validation & Optional Sanitization (zero heap allocations!)
+
+up type DiagKind = | None | NonFinite | BelowMin | AboveMax | ZeroGeometryVec
+
+up type FieldDiag = {
+    param_id: i64 = -1,
+    kind: DiagKind = DiagKind.None,
+    bad_value: f64 = 0.0,
+}
+
+up type ValidationReport = {
+    valid: bool = true,
+    count: i64 = 0,
+    diags: [16]FieldDiag = [FieldDiag {}; 16],
+}
+
+fn push_diag(r: *ValidationReport, pid: i64, kind: DiagKind, val: f64) {
+    r.valid = false
+    if r.count < 16 {
+        r.diags[r.count] = FieldDiag { param_id: pid, kind: kind, bad_value: val }
+    }
+    r.count += 1
+}
+
+/// Validate all 41 canonical fields. Preserves legitimate HDR quantities
+/// (`emission_luminance`, `emission_color`, `specular_weight`, `transmission_depth`, etc.).
+up fn validate(s: *Surface) -> ValidationReport {
+    var r = ValidationReport { valid: true, count: 0 }
+    loop id in 0..PARAM_COUNT {
+        let d = param_desc(id)
+        if d.ty == ParamType.Float {
+            let v = s.get_float(id)
+            if !col.is_finite_f64(v) {
+                push_diag(&r, id, DiagKind.NonFinite, v)
+            } else if d.strict_min && v <= d.valid_min {
+                push_diag(&r, id, DiagKind.BelowMin, v)
+            } else if !d.strict_min && v < d.valid_min {
+                push_diag(&r, id, DiagKind.BelowMin, v)
+            } else if !d.unbounded_max && v > d.valid_max {
+                push_diag(&r, id, DiagKind.AboveMax, v)
+            }
+        } else if d.ty == ParamType.Color3 {
+            let c = s.get_color(id)
+            if !c.is_finite() {
+                push_diag(&r, id, DiagKind.NonFinite, 0.0)
+            } else if c.min_comp() < 0.0 {
+                push_diag(&r, id, DiagKind.BelowMin, c.min_comp())
+            } else if !d.unbounded_max && c.max_comp() > 1.0 {
+                push_diag(&r, id, DiagKind.AboveMax, c.max_comp())
+            }
+        } else if d.ty == ParamType.Vec3 {
+            let active = (id == 37 && s.has_geometry_normal) ||
+                         (id == 38 && s.has_geometry_coat_normal) ||
+                         (id == 39 && s.has_geometry_tangent) ||
+                         (id == 40 && s.has_geometry_coat_tangent)
+            if active {
+                let v = if id == 37 { s.geometry_normal } else if id == 38 { s.geometry_coat_normal } else if id == 39 { s.geometry_tangent } else { s.geometry_coat_tangent }
+                if !col.vec3_is_finite(v) {
+                    push_diag(&r, id, DiagKind.NonFinite, 0.0)
+                } else if v.dot(v) < 1.0e-12 {
+                    push_diag(&r, id, DiagKind.ZeroGeometryVec, 0.0)
+                }
+            }
+        }
+    }
+    return r
+}
+
+/// Optional explicit sanitization: repairs non-finite or out-of-domain fields to safe
+/// values while preserving legitimate HDR quantities and geometry-binding semantics.
+up fn sanitize(s: *Surface) -> i64 {
+    var fixed: i64 = 0
+    loop id in 0..PARAM_COUNT {
+        let d = param_desc(id)
+        if d.ty == ParamType.Float {
+            let v = s.get_float(id)
+            var nv = v
+            if !col.is_finite_f64(v) {
+                nv = d.default_f
+            } else {
+                let lo = if d.strict_min { d.valid_min + 1.0e-4 } else { d.valid_min }
+                if nv < lo { nv = lo }
+                if !d.unbounded_max && nv > d.valid_max { nv = d.valid_max }
+            }
+            if nv != v || !col.is_finite_f64(v) {
+                let was_p = s.is_present(id)
+                let _ = s.set_float(id, nv)
+                if !was_p { s.clear_present(id) }
+                fixed += 1
+            }
+        } else if d.ty == ParamType.Color3 {
+            let c = s.get_color(id)
+            var nc = c
+            if !col.is_finite_f64(nc.r) { nc.r = d.default_c.r }
+            if !col.is_finite_f64(nc.g) { nc.g = d.default_c.g }
+            if !col.is_finite_f64(nc.b) { nc.b = d.default_c.b }
+            if nc.r < 0.0 { nc.r = 0.0 }
+            if nc.g < 0.0 { nc.g = 0.0 }
+            if nc.b < 0.0 { nc.b = 0.0 }
+            if !d.unbounded_max {
+                if nc.r > 1.0 { nc.r = 1.0 }
+                if nc.g > 1.0 { nc.g = 1.0 }
+                if nc.b > 1.0 { nc.b = 1.0 }
+            }
+            if nc.r != c.r || nc.g != c.g || nc.b != c.b || !c.is_finite() {
+                let was_p = s.is_present(id)
+                let _ = s.set_color(id, nc)
+                if !was_p { s.clear_present(id) }
+                fixed += 1
+            }
+        } else if d.ty == ParamType.Vec3 {
+            if id == 37 && s.has_geometry_normal && (!col.vec3_is_finite(s.geometry_normal) || s.geometry_normal.dot(s.geometry_normal) < 1.0e-12) {
+                s.has_geometry_normal = false; s.geometry_normal = la.Vec3 {}; fixed += 1
+            } else if id == 38 && s.has_geometry_coat_normal && (!col.vec3_is_finite(s.geometry_coat_normal) || s.geometry_coat_normal.dot(s.geometry_coat_normal) < 1.0e-12) {
+                s.has_geometry_coat_normal = false; s.geometry_coat_normal = la.Vec3 {}; fixed += 1
+            } else if id == 39 && s.has_geometry_tangent && (!col.vec3_is_finite(s.geometry_tangent) || s.geometry_tangent.dot(s.geometry_tangent) < 1.0e-12) {
+                s.has_geometry_tangent = false; s.geometry_tangent = la.Vec3 {}; fixed += 1
+            } else if id == 40 && s.has_geometry_coat_tangent && (!col.vec3_is_finite(s.geometry_coat_tangent) || s.geometry_coat_tangent.dot(s.geometry_coat_tangent) < 1.0e-12) {
+                s.has_geometry_coat_tangent = false; s.geometry_coat_tangent = la.Vec3 {}; fixed += 1
+            }
+        }
+    }
+    return fixed
+}
+
+/// Offline inventory drift check against pinned OpenPBR Surface v1.1.2 counts:
+/// 27 floats, 9 color3, 4 vec3, 1 bool = 41 total inputs.
+up fn check_inventory_integrity() -> bool {
+    var nf: i64 = 0
+    var nc: i64 = 0
+    var nv: i64 = 0
+    var nb: i64 = 0
+    let def = Surface.default()
+    loop id in 0..PARAM_COUNT {
+        let d = param_desc(id)
+        if d.id != id || d.name.len == 0 { return false }
+        if find_param_id(d.name) != id { return false }
+        if d.ty == ParamType.Float {
+            nf += 1
+            if def.get_float(id) != d.default_f { return false }
+        } else if d.ty == ParamType.Color3 {
+            nc += 1
+            let c = def.get_color(id)
+            if c.r != d.default_c.r || c.g != d.default_c.g || c.b != d.default_c.b { return false }
+        } else if d.ty == ParamType.Vec3 {
+            nv += 1
+            if !d.geom_default { return false }
+        } else {
+            nb += 1
+            if def.geometry_thin_walled != d.default_b { return false }
+        }
+    }
+    return nf == 27 && nc == 9 && nv == 4 && nb == 1 && (nf + nc + nv + nb) == 41
+}

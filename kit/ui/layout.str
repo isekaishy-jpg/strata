@@ -101,6 +101,9 @@ up type TextMeasurer = {
 /// Logical-to-physical rounding matching `controls.px`.
 up fn px_f64(value: f64, scale: f64) -> i32 {
     let v = value * scale
+    if v >= 2147483647.0 { return 2147483647 }
+    if v <= -2147483648.0 { return -2147483648 }
+    if !math.is_finite(v) { return 0 }
     return if v < 0.0 { (v - 0.5) as i32 } else { (v + 0.5) as i32 }
 }
 
@@ -194,6 +197,7 @@ up type Node = {
     clip_px: draw.PxRect = draw.PxRect {},
 
     // Separated invalidation flags
+    arranged_scale: f64 = 0.0,
     dirty_measure: bool = true,
     dirty_arrange: bool = true,
     dirty_paint: bool = true,
@@ -201,6 +205,8 @@ up type Node = {
 
 up type Tree = {
     nodes: vec.Vec[Node],
+    scratch: mem.Arena,
+    failed: bool = false,
     root: NodeId = INVALID_NODE,
     scale: f64 = 1.0,
     viewport_w: f64 = 0.0,
@@ -212,15 +218,17 @@ up type Tree = {
 }
 
 up fn Tree.new(alloc: mem.Allocator) -> Tree {
-    return Tree { nodes: vec.Vec.new[Node](alloc), alloc: alloc }
+    return Tree { nodes: vec.Vec.new[Node](alloc), scratch: mem.Arena.new(alloc), alloc: alloc }
 }
 
 up fn Tree.free(t: *Tree) {
+    t.scratch.destroy()
     t.nodes.free()
     t.root = INVALID_NODE
 }
 
 up fn Tree.clear(t: *Tree) {
+    t.failed = false
     t.nodes.len = 0
     t.root = INVALID_NODE
     t.measure_calls = 0
@@ -228,6 +236,8 @@ up fn Tree.clear(t: *Tree) {
 }
 
 up fn Tree.create(t: *Tree, style: LayoutStyle) -> NodeId {
+    if t.nodes.len > 0x7FFFFFFF { return INVALID_NODE }
+    t.nodes.try_reserve(1) catch { return INVALID_NODE }
     let idx = t.nodes.len as i32
     let id = idx as NodeId
     t.nodes.push(Node { id: id, style: style })
@@ -278,7 +288,7 @@ up fn Tree.append_child(t: *Tree, parent_id: NodeId, child_id: NodeId) -> bool {
         anc = t.nodes.ptr[anc as i64].parent
     }
     let ch = &t.nodes.ptr[ci as i64]
-    if ch.parent >= 0 { return false }
+    if child_id == t.root || ch.parent >= 0 { return false }
     let par = &t.nodes.ptr[pi as i64]
     ch.parent = pi
     ch.prev_sibling = par.last_child
@@ -307,6 +317,7 @@ up fn Tree.set_offset(t: *Tree, id: NodeId, ox: f64, oy: f64) {
 up fn Tree.set_scroll(t: *Tree, id: NodeId, sx: f64, sy: f64) {
     let n = t.node(id)
     if n == null { return }
+    if !math.is_finite(sx) || !math.is_finite(sy) || (n.scroll_x == sx && n.scroll_y == sy) { return }
     n.scroll_x = sx
     n.scroll_y = sy
     t.mark_arrange_dirty(id)
@@ -342,6 +353,7 @@ fn measure_node(t: *Tree, idx: i32, avail_w: f64, avail_h: f64, tm: TextMeasurer
     if !n.dirty_measure && math.abs_f64(n.meas_avail_w - avail_w) < 1e-6 && math.abs_f64(n.meas_avail_h - avail_h) < 1e-6 {
         return
     }
+    n.dirty_arrange = true
     t.measure_calls += 1
     n.meas_avail_w = avail_w
     n.meas_avail_h = avail_h
@@ -489,7 +501,7 @@ fn measure_node(t: *Tree, idx: i32, avail_w: f64, avail_h: f64, tm: TextMeasurer
 }
 
 snode arrange_group {
-fn arrange_flex(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip: draw.PxRect, tm: TextMeasurer) {
+fn arrange_flex(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip: draw.PxRect, tm: TextMeasurer, scratch: mem.Allocator) {
     let st = t.nodes.ptr[idx as i64].style
     let horiz = is_row(st.display)
     let rev = is_reverse(st.display)
@@ -498,12 +510,13 @@ fn arrange_flex(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
     let main_gap = if horiz { st.col_gap } else { st.row_gap }
     let cross_gap = if horiz { st.row_gap } else { st.col_gap }
 
-    var kids = vec.Vec.new[i32](t.alloc)
+    var kids = vec.Vec.new[i32](scratch)
     defer kids.free()
     var cur = t.nodes.ptr[idx as i64].first_child
     loop cur >= 0 {
         let kn = &t.nodes.ptr[cur as i64]
         if kn.style.visibility != Visibility.Collapsed && !kn.style.positioned {
+            kids.try_reserve(1) catch { t.failed = true; return }
             kids.push(cur)
         }
         cur = kn.next_sibling
@@ -517,8 +530,8 @@ fn arrange_flex(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
         }
     }
 
-    var sizes = vec.Vec.new[f64](t.alloc)
-    var locked = vec.Vec.new[u8](t.alloc)
+    var sizes = vec.Vec.new[f64](scratch)
+    var locked = vec.Vec.new[u8](scratch)
     defer sizes.free()
     defer locked.free()
 
@@ -546,6 +559,8 @@ fn arrange_flex(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
         let line_cnt = line_end - line_start
         sizes.len = 0
         locked.len = 0
+        sizes.try_reserve(line_cnt) catch { t.failed = true; return }
+        locked.try_reserve(line_cnt) catch { t.failed = true; return }
         var total_margins_gaps = if line_cnt > 1 { main_gap * (line_cnt - 1) as f64 } else { 0.0 }
 
         loop li in 0..line_cnt {
@@ -555,13 +570,15 @@ fn arrange_flex(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
             total_margins_gaps += m_main
             let basis_spec = if kn.style.flex_basis.unit != SizeUnit.Auto { kn.style.flex_basis } else if horiz { kn.style.width } else { kn.style.height }
             let base_sz = resolve_size(basis_spec, main_avail, if horiz { kn.meas_w } else { kn.meas_h })
-            sizes.push(base_sz)
+            let min_size = if horiz { kn.style.min_width } else { kn.style.min_height }
+            let max_size = if horiz { kn.style.max_width } else { kn.style.max_height }
+            sizes.push(clamp_size(base_sz, min_size, max_size))
             locked.push(0 as u8)
         }
 
         // Flex grow / shrink with iterative min/max clamping & redistribution
         let avail_for_items = math.max_f64(0.0, main_avail - total_margins_gaps)
-        loop _ in 0..8 {
+        loop _ in 0..line_cnt {
             var sum_sz = 0.0
             loop li in 0..line_cnt { sum_sz += sizes.ptr[li] }
             let free = avail_for_items - sum_sz
@@ -613,8 +630,7 @@ fn arrange_flex(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
             final_main_sum += resolved_m
             if horiz {
                 let kn = &t.nodes.ptr[ki as i64]
-                if kn.is_text && math.abs_f64(kn.meas_avail_w - resolved_m) > 0.5 {
-                    kn.dirty_measure = true
+                if kn.is_text && math.abs_f64(kn.meas_avail_w - resolved_m) > 1e-6 {
                     measure_node(t, ki, resolved_m, cross_avail, tm)
                 }
             }
@@ -689,7 +705,7 @@ fn arrange_flex(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
                 ry = cy + main_cursor + m.top
                 main_cursor += m.top + rh + m.bottom + main_gap + extra_gap
             }
-            arrange_node(t, ki, geom.Rect.new(rx, ry, rw, rh), eff_clip, tm)
+            arrange_node(t, ki, geom.Rect.new(rx, ry, rw, rh), eff_clip, tm, scratch)
         }
 
         cross_cursor += line_cross + cross_gap
@@ -701,16 +717,17 @@ fn arrange_flex(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
     par.content_h = if horiz { math.max_f64(0.0, cross_cursor - cross_gap) } else { max_main_used }
 }
 
-fn arrange_grid(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip: draw.PxRect, tm: TextMeasurer) {
+fn arrange_grid(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip: draw.PxRect, tm: TextMeasurer, scratch: mem.Allocator) {
     let st = t.nodes.ptr[idx as i64].style
+    if st.grid_col_count > 16 || st.grid_row_count > 16 { t.failed = true; return }
     let ncols = if st.grid_col_count > 0 { st.grid_col_count as i64 } else { 1 as i64 }
     var col_w: [16]f64 = [0.0; 16]
     var col_x: [16]f64 = [0.0; 16]
 
     // 1. Collect grid items and assign (col, row) positions (explicit or auto-placed)
-    var kids = vec.Vec.new[i32](t.alloc)
-    var kcol = vec.Vec.new[i32](t.alloc)
-    var krow = vec.Vec.new[i32](t.alloc)
+    var kids = vec.Vec.new[i32](scratch)
+    var kcol = vec.Vec.new[i32](scratch)
+    var krow = vec.Vec.new[i32](scratch)
     defer kids.free()
     defer kcol.free()
     defer krow.free()
@@ -724,6 +741,7 @@ fn arrange_grid(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
         if kn.style.visibility != Visibility.Collapsed && !kn.style.positioned {
             let cspan = if kn.style.grid_col_span > 0 { kn.style.grid_col_span } else { 1 as i32 }
             let rspan = if kn.style.grid_row_span > 0 { kn.style.grid_row_span } else { 1 as i32 }
+            if cspan > ncols as i32 || rspan > 0x7FFFFFFF - auto_r { t.failed = true; return }
             var gc = kn.style.grid_col
             var gr = kn.style.grid_row
             if gc < 0 || gr < 0 {
@@ -740,9 +758,13 @@ fn arrange_grid(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
                 }
             }
             if gc >= ncols as i32 { gc = ncols as i32 - 1 }
+            kids.try_reserve(1) catch { t.failed = true; return }
             kids.push(cur)
+            kcol.try_reserve(1) catch { t.failed = true; return }
+            krow.try_reserve(1) catch { t.failed = true; return }
             kcol.push(gc)
             krow.push(gr)
+            if gr > 0x7FFFFFFF - rspan { t.failed = true; return }
             if gr + rspan > max_row { max_row = gr + rspan }
         }
         cur = kn.next_sibling
@@ -787,38 +809,34 @@ fn arrange_grid(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
     }
 
     // 3. Resolve row track heights
-    var row_h = vec.Vec.new[f64](t.alloc)
-    var row_y = vec.Vec.new[f64](t.alloc)
+    var row_h = vec.Vec.new[f64](scratch)
+    var row_y = vec.Vec.new[f64](scratch)
     defer row_h.free()
     defer row_y.free()
+    row_h.try_reserve(nrows) catch { t.failed = true; return }
+    row_y.try_reserve(nrows) catch { t.failed = true; return }
     loop r in 0..nrows {
-        if r < st.grid_row_count as i64 && st.grid_rows[r].kind == TrackKind.Fixed {
-            row_h.push(math.max_f64(0.0, st.grid_rows[r].value))
-        } else {
-            var mh = 0.0
-            loop i in 0..kids.len {
-                let ki = kids.ptr[i]
-                let kn = &t.nodes.ptr[ki as i64]
-                if krow.ptr[i] as i64 == r && kn.style.grid_row_span <= 1 {
-                    let c0 = kcol.ptr[i] as i64
-                    var cspan = if kn.style.grid_col_span > 0 { kn.style.grid_col_span as i64 } else { 1 as i64 }
-                    if c0 + cspan > ncols { cspan = ncols - c0 }
-                    var cell_w = 0.0
-                    loop s in 0..cspan {
-                        if s > 0 { cell_w += st.col_gap }
-                        cell_w += col_w[c0 + s]
-                    }
-                    if kn.is_text && math.abs_f64(kn.meas_avail_w - cell_w) > 0.5 {
-                        kn.dirty_measure = true
-                        measure_node(t, ki, cell_w, ch, tm)
-                    }
-                    let c2 = &t.nodes.ptr[ki as i64]
-                    let oh = c2.meas_h + c2.style.margin.top + c2.style.margin.bottom
-                    if oh > mh { mh = oh }
-                }
+        let fixed = r < st.grid_row_count as i64 && st.grid_rows[r].kind == TrackKind.Fixed
+        row_h.push(if fixed { math.max_f64(0.0, st.grid_rows[r].value) } else { 0.0 })
+    }
+    // Accumulate each intrinsic height directly into its track.
+    loop i in 0..kids.len {
+        let r = krow.ptr[i] as i64
+        if r < st.grid_row_count as i64 && st.grid_rows[r].kind == TrackKind.Fixed { continue }
+        let ki = kids.ptr[i]
+        let kn = &t.nodes.ptr[ki as i64]
+        if kn.style.grid_row_span > 1 { continue }
+        let m = kn.style.margin
+        if kn.is_text {
+            let c0 = kcol.ptr[i] as i64
+            let span = math.clamp_i64(kn.style.grid_col_span as i64, 1, ncols - c0)
+            let right = c0 + span - 1
+            let width = math.max_f64(0.0, col_x[right] + col_w[right] - col_x[c0] - m.left - m.right)
+            if math.abs_f64(kn.meas_avail_w - width) > 1e-6 {
+                measure_node(t, ki, width, ch, tm)
             }
-            row_h.push(mh)
         }
+        row_h.ptr[r] = math.max_f64(row_h.ptr[r], kn.meas_h + m.top + m.bottom)
     }
     var y_acc = 0.0
     loop r in 0..nrows {
@@ -847,7 +865,7 @@ fn arrange_grid(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
         let ry = cy + row_y.ptr[r0] + m.top
         let rw = math.max_f64(0.0, cell_w - m.left - m.right)
         let rh = math.max_f64(0.0, cell_h - m.top - m.bottom)
-        arrange_node(t, ki, geom.Rect.new(rx, ry, rw, rh), eff_clip, tm)
+        arrange_node(t, ki, geom.Rect.new(rx, ry, rw, rh), eff_clip, tm, scratch)
     }
 
     let par = &t.nodes.ptr[idx as i64]
@@ -855,9 +873,17 @@ fn arrange_grid(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
     par.content_h = math.max_f64(0.0, y_acc - st.row_gap)
 }
 
-    fn arrange_node(t: *Tree, idx: i32, bounds: geom.Rect, parent_clip: draw.PxRect, tm: TextMeasurer) {
-        t.arrange_calls += 1
+    fn arrange_node(t: *Tree, idx: i32, bounds: geom.Rect, parent_clip: draw.PxRect, tm: TextMeasurer, scratch: mem.Allocator) {
         let n = &t.nodes.ptr[idx as i64]
+        let prev = n.rect
+        let clip = n.clip_px
+        if !n.dirty_arrange && n.arranged_scale == t.scale &&
+                prev.x == bounds.x && prev.y == bounds.y && prev.w == bounds.w && prev.h == bounds.h &&
+                clip.left == parent_clip.left && clip.top == parent_clip.top &&
+                clip.right == parent_clip.right && clip.bottom == parent_clip.bottom { return }
+        t.arrange_calls += 1
+        n.dirty_paint = true
+        n.arranged_scale = t.scale
         n.rect = bounds
         n.px_rect = snap_geom_rect(bounds, t.scale)
         let st = n.style
@@ -871,34 +897,45 @@ fn arrange_grid(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
 
         if st.visibility == Visibility.Collapsed { return }
 
-        let cx = bounds.x + st.padding.left - (if st.overflow == Overflow.Scroll { n.scroll_x } else { 0.0 })
-        let cy = bounds.y + st.padding.top - (if st.overflow == Overflow.Scroll { n.scroll_y } else { 0.0 })
         let cw = math.max_f64(0.0, bounds.w - st.padding.left - st.padding.right)
         let ch = math.max_f64(0.0, bounds.h - st.padding.top - st.padding.bottom)
+        // Content extent is known only after tracks or flex lines are placed.
+        // Reposition once if a resize or a new request crossed the scroll limit.
+        loop pass in 0..2 {
+            let cx = bounds.x + st.padding.left - (if st.overflow == Overflow.Scroll { n.scroll_x } else { 0.0 })
+            let cy = bounds.y + st.padding.top - (if st.overflow == Overflow.Scroll { n.scroll_y } else { 0.0 })
 
-        if is_row(st.display) || is_col(st.display) {
-            arrange_flex(t, idx, cx, cy, cw, ch, eff_clip, tm)
-        } else if st.display == Display.Grid {
-            arrange_grid(t, idx, cx, cy, cw, ch, eff_clip, tm)
-        } else {
-            // Overlay non-positioned children
-            var max_w = 0.0
-            var max_h = 0.0
-            var kid = t.nodes.ptr[idx as i64].first_child
-            loop kid >= 0 {
-                let kn = &t.nodes.ptr[kid as i64]
-                if kn.style.visibility != Visibility.Collapsed && !kn.style.positioned {
-                    let m = kn.style.margin
-                    let rw = clamp_size(resolve_size(kn.style.width, cw - m.left - m.right, kn.meas_w), kn.style.min_width, kn.style.max_width)
-                    let rh = clamp_size(resolve_size(kn.style.height, ch - m.top - m.bottom, kn.meas_h), kn.style.min_height, kn.style.max_height)
-                    arrange_node(t, kid, geom.Rect.new(cx + m.left, cy + m.top, rw, rh), eff_clip, tm)
-                    if rw + m.left + m.right > max_w { max_w = rw + m.left + m.right }
-                    if rh + m.top + m.bottom > max_h { max_h = rh + m.top + m.bottom }
+            if is_row(st.display) || is_col(st.display) {
+                arrange_flex(t, idx, cx, cy, cw, ch, eff_clip, tm, scratch)
+            } else if st.display == Display.Grid {
+                arrange_grid(t, idx, cx, cy, cw, ch, eff_clip, tm, scratch)
+            } else {
+                // Overlay non-positioned children
+                var max_w = 0.0
+                var max_h = 0.0
+                var kid = t.nodes.ptr[idx as i64].first_child
+                loop kid >= 0 {
+                    let kn = &t.nodes.ptr[kid as i64]
+                    if kn.style.visibility != Visibility.Collapsed && !kn.style.positioned {
+                        let m = kn.style.margin
+                        let rw = clamp_size(resolve_size(kn.style.width, cw - m.left - m.right, kn.meas_w), kn.style.min_width, kn.style.max_width)
+                        let rh = clamp_size(resolve_size(kn.style.height, ch - m.top - m.bottom, kn.meas_h), kn.style.min_height, kn.style.max_height)
+                        arrange_node(t, kid, geom.Rect.new(cx + m.left, cy + m.top, rw, rh), eff_clip, tm, scratch)
+                        if rw + m.left + m.right > max_w { max_w = rw + m.left + m.right }
+                        if rh + m.top + m.bottom > max_h { max_h = rh + m.top + m.bottom }
+                    }
+                    kid = t.nodes.ptr[kid as i64].next_sibling
                 }
-                kid = t.nodes.ptr[kid as i64].next_sibling
+                t.nodes.ptr[idx as i64].content_w = max_w
+                t.nodes.ptr[idx as i64].content_h = max_h
             }
-            t.nodes.ptr[idx as i64].content_w = max_w
-            t.nodes.ptr[idx as i64].content_h = max_h
+            if t.failed { return }
+            if st.overflow != Overflow.Scroll { break }
+            let sx = math.clamp_f64(n.scroll_x, 0.0, math.max_f64(0.0, n.content_w - cw))
+            let sy = math.clamp_f64(n.scroll_y, 0.0, math.max_f64(0.0, n.content_h - ch))
+            if n.scroll_x == sx && n.scroll_y == sy { break }
+            n.scroll_x = sx
+            n.scroll_y = sy
         }
 
         // Positioned / anchored children (relative to un-scrolled parent content box)
@@ -912,33 +949,40 @@ fn arrange_grid(t: *Tree, idx: i32, cx: f64, cy: f64, cw: f64, ch: f64, eff_clip
                 let rh = clamp_size(resolve_size(kn.style.height, ch, kn.meas_h), kn.style.min_height, kn.style.max_height)
                 let ax = acx + cw * kn.style.anchor_x + kn.style.offset_x - rw * kn.style.pivot_x
                 let ay = acy + ch * kn.style.anchor_y + kn.style.offset_y - rh * kn.style.pivot_y
-                arrange_node(t, kid, geom.Rect.new(ax, ay, rw, rh), eff_clip, tm)
+                arrange_node(t, kid, geom.Rect.new(ax, ay, rw, rh), eff_clip, tm, scratch)
             }
             kid = t.nodes.ptr[kid as i64].next_sibling
         }
     }
 }
 
-/// Runs measure (only for dirty subtrees) and arrange (only if dirty) for the tree.
-up fn Tree.layout(
+/// Borrow temporary storage for one layout. Caller may reset it on return.
+up fn Tree.layout_with_scratch(
     t: *Tree,
     viewport_w_px: i32,
     viewport_h_px: i32,
     scale: f64,
     safe_insets: Edges,
     tm: TextMeasurer,
+    scratch: mem.Allocator,
 ) -> bool {
     if viewport_w_px <= 0 || viewport_h_px <= 0 || !(scale > 0.0) || t.root == INVALID_NODE { return false }
+    if !math.is_finite(scale) { return false }
     let log_w = viewport_w_px as f64 / scale
     let log_h = viewport_h_px as f64 / scale
+    if !math.is_finite(log_w) || !math.is_finite(log_h) { return false }
     let root_idx = t.root as i32
     let size_changed = math.abs_f64(t.viewport_w - log_w) > 1e-6 ||
                        math.abs_f64(t.viewport_h - log_h) > 1e-6 ||
-                       math.abs_f64(t.scale - scale) > 1e-6 ||
+                       t.scale != scale ||
                        t.safe_insets.left != safe_insets.left ||
                        t.safe_insets.top != safe_insets.top ||
                        t.safe_insets.right != safe_insets.right ||
                        t.safe_insets.bottom != safe_insets.bottom
+    if t.scale != scale {
+        // Text callbacks may use hinted metrics at the new physical scale.
+        loop i in 0..t.nodes.len { t.nodes.ptr[i].dirty_measure = true }
+    }
     if size_changed {
         t.viewport_w = log_w
         t.viewport_h = log_h
@@ -955,38 +999,46 @@ up fn Tree.layout(
         measure_node(t, root_idx, safe_w, safe_h, tm)
     }
     if t.nodes.ptr[root_idx as i64].dirty_arrange {
+        t.failed = false
         let vp_clip = draw.px_rect(0, 0, viewport_w_px, viewport_h_px)
-        arrange_node(t, root_idx, geom.Rect.new(safe_insets.left, safe_insets.top, safe_w, safe_h), vp_clip, tm)
+        arrange_node(t, root_idx, geom.Rect.new(safe_insets.left, safe_insets.top, safe_w, safe_h), vp_clip, tm, scratch)
+        if t.failed {
+            // A partial arrangement must never be reused when retrying.
+            loop i in 0..t.nodes.len { t.nodes.ptr[i].dirty_arrange = true }
+            return false
+        }
     }
     return true
 }
 
+/// Keep the last scratch block across frames. Clean layouts need no storage.
+up fn Tree.layout(t: *Tree, viewport_w_px: i32, viewport_h_px: i32, scale: f64, safe_insets: Edges, tm: TextMeasurer) -> bool {
+    t.scratch.reset()
+    return t.layout_with_scratch(viewport_w_px, viewport_h_px, scale, safe_insets, tm, &t.scratch)
+}
+
 /// Topmost visible node containing physical point `(px, py)` clipped to its `clip_px`.
-/// Uses a 128-entry stack buffer for zero-allocation hit testing on mouse moves.
+/// Walk the intrusive links in reverse paint order. Children may overflow their
+/// parent, so prune by inherited clip only. No allocation or sibling count limit.
 up fn Tree.hit_test(t: *Tree, px: i32, py: i32) -> NodeId {
-    if t.root == INVALID_NODE { return INVALID_NODE }
-    var best = INVALID_NODE
-    var stack = [0 as i32; 128]
-    var sp: i64 = 0
-    stack[0] = t.root as i32
-    sp = 1
-    loop sp > 0 {
-        sp -= 1
-        let idx = stack[sp]
+    if t.failed { return INVALID_NODE }
+    var idx = t.root as i32
+    var ascending = false
+    loop idx >= 0 {
         let n = &t.nodes.ptr[idx as i64]
-        if n.style.visibility != Visibility.Visible { continue }
-        let hit_r = draw.PxRect.intersect(n.px_rect, n.clip_px)
-        if px >= hit_r.left && px < hit_r.right && py >= hit_r.top && py < hit_r.bottom {
-            best = n.id
-        }
-        var ch = n.last_child
-        loop ch >= 0 {
-            if sp < 128 {
-                stack[sp] = ch
-                sp += 1
+        let clip = n.clip_px
+        if ascending || (n.style.visibility == Visibility.Visible &&
+                px >= clip.left && px < clip.right && py >= clip.top && py < clip.bottom) {
+            if !ascending && n.last_child >= 0 {
+                idx = n.last_child
+                continue
             }
-            ch = t.nodes.ptr[ch as i64].prev_sibling
+            let r = n.px_rect
+            if px >= r.left && px < r.right && py >= r.top && py < r.bottom { return n.id }
         }
+        if idx == t.root as i32 { break }
+        ascending = n.prev_sibling < 0
+        idx = if ascending { n.parent } else { n.prev_sibling }
     }
-    return best
+    return INVALID_NODE
 }

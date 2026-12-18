@@ -22,7 +22,7 @@ up type Body = {
 up fn Body.world_aabb(b: *Body, time: f64, out_lo: *v.Vec3, out_hi: *v.Vec3) {
     let disp = b.velocity.scale(time)
     let theta = b.yaw + b.angular_velocity * time
-    if math.abs_f64(theta) <= 1e-12 || b.normal.dot(b.normal) > 0.0 {
+    if theta == 0.0 || b.normal.dot(b.normal) > 0.0 {
         out_lo.* = b.lo.add(disp)
         out_hi.* = b.hi.add(disp)
         return
@@ -41,7 +41,7 @@ up fn Body.world_aabb(b: *Body, time: f64, out_lo: *v.Vec3, out_hi: *v.Vec3) {
 
 /// Velocity of a point on `b` at `world_point` at time `time` (linear + Y-axis angular carry).
 up fn Body.point_velocity(b: *Body, world_point: v.Vec3, time: f64) -> v.Vec3 {
-    if math.abs_f64(b.angular_velocity) <= 1e-12 || b.normal.dot(b.normal) > 0.0 {
+    if b.angular_velocity == 0.0 || b.normal.dot(b.normal) > 0.0 {
         return b.velocity
     }
     let pivot = b.lo.add(b.hi).scale(0.5).add(b.velocity.scale(time))
@@ -115,7 +115,7 @@ fn distance_at(b: *Body, c: Capsule, p: v.Vec3, theta: f64) -> Contact {
     if b.normal.dot(b.normal) > 0.0 {
         return Contact { gap: p.sub(b.lo).dot(b.normal)-c.half*math.abs_f64(b.normal.y)-c.radius, normal: b.normal }
     }
-    if math.abs_f64(theta) <= 1e-12 {
+    if theta == 0.0 {
         return distance(b, c, p)
     }
     let piv = b.lo.add(b.hi).scale(0.5)
@@ -160,7 +160,7 @@ up fn cast(bodies: []Body, c: Capsule, center: v.Vec3, delta: v.Vec3, time: f64,
     loop i, body in bodies {
         let b = &body
         if (b.layer & mask) == 0 { continue }
-        let rotating = math.abs_f64(b.angular_velocity) > 1e-12 && b.normal.dot(b.normal) == 0.0
+        let rotating = dt > 0.0 && b.angular_velocity != 0.0 && b.normal.dot(b.normal) == 0.0
         let p = center.sub(b.velocity.scale(time))
         let d = delta.sub(b.velocity.scale(dt))
         // Upper bound on rotational speed at the box's outer radius for conservative advancement
@@ -181,10 +181,12 @@ up fn cast(bodies: []Body, c: Capsule, center: v.Vec3, delta: v.Vec3, time: f64,
             let theta = b.yaw + b.angular_velocity * t_abs
             let pos_rel = p.add(d.scale(t))
             let contact = distance_at(b, c, pos_rel, theta)
-            let world_p = center.add(delta.scale(t))
-            let b_disp = b.point_velocity(world_p, t_abs).scale(dt)
-            let closing = -delta.sub(b_disp).dot(contact.normal)
+            let approach = -d.dot(contact.normal)
             if contact.gap <= 1e-7 {
+                let closing = if rotating {
+                    let world_p = center.add(delta.scale(t))
+                    -delta.sub(b.point_velocity(world_p, t_abs).scale(dt)).dot(contact.normal)
+                } else { approach }
                 if contact.gap < -1e-7 || closing > 1e-10 {
                     let depth = math.max_f64(0.0, -contact.gap)
                     if best == null || t < first || (t == first && depth > deepest) {
@@ -199,15 +201,17 @@ up fn cast(bodies: []Body, c: Capsule, center: v.Vec3, delta: v.Vec3, time: f64,
                 // Separating contact on a rotating body can re-contact later in [t, first]
                 break
             }
-            // Combined conservative approach bound for translation + rotation
-            let adv_speed = if rotating { math.max_f64(0.0, closing) + rot_bound } else { closing }
+            // Bound motion along the current separating normal. The
+            // instantaneous angular contribution can change sign later,
+            // so it must never cancel the linear approach in this bound.
+            let adv_speed = approach + rot_bound
             if adv_speed <= 1e-10 { break }
             t += contact.gap / adv_speed
             if t > first { break }
         }
 
-        // Conservative bracket-scan + bisection fallback for rotating bodies so transient or
-        // near-pivot impacts are never missed when CA exhausts iterations or separates then re-contacts.
+        // Search for re-contact or a bracket after the iteration limit.
+        // Sampling alone cannot guarantee detection of arbitrarily short intervals.
         if rotating && !hit_found && t < first && dt > 0.0 {
             let segs: i64 = 8
             let span = first - t
@@ -257,7 +261,8 @@ up fn cast(bodies: []Body, c: Capsule, center: v.Vec3, delta: v.Vec3, time: f64,
 up fn down(bodies: []Body, origin: v.Vec3, reach: f64, time: f64, mask: u32) -> ?Hit {
     var best: ?Hit = null
     var nearest = 1.0
-    if reach <= 0.0 { return best }
+    if reach <= 0.0 || !math.is_finite(reach) || !math.is_finite(time) ||
+       !math.is_finite(origin.x) || !math.is_finite(origin.y) || !math.is_finite(origin.z) { return best }
     loop i, body in bodies {
         let b = &body
         if (b.layer & mask) == 0 { continue }
@@ -270,7 +275,7 @@ up fn down(bodies: []Body, origin: v.Vec3, reach: f64, time: f64, mask: u32) -> 
             h = p.sub(b.lo).dot(n)/n.y
         } else {
             let theta = b.yaw + b.angular_velocity * time
-            if math.abs_f64(theta) > 1e-12 {
+            if theta != 0.0 {
                 let piv = b.lo.add(b.hi).scale(0.5)
                 let hx = (b.hi.x - b.lo.x) * 0.5
                 let hz = (b.hi.z - b.lo.z) * 0.5
@@ -294,15 +299,50 @@ up fn down(bodies: []Body, origin: v.Vec3, reach: f64, time: f64, mask: u32) -> 
     return best
 }
 
-// General 3D raycast over `origin + dir * [0, max_dist]` at `time`.
-// `dir` need not be unit length; `Hit.fraction` is in `[0, 1]` along `dir.normalize() * max_dist`.
-// Supports static/moving boxes, Y-axis rotated boxes, and infinite planes.
-up fn raycast(bodies: []Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, time: f64, mask: u32) -> ?Hit {
-    if max_dist <= 0.0 { return null }
-    let dlen = dir_in.length()
-    if dlen <= 1e-12 { return null }
-    let dir = dir_in.scale(1.0 / dlen)
+/// Closed segment against closed bounds, including flat triangle nodes.
+/// Divide offsets directly so a subnormal direction on a face never forms 0 * infinity.
+up fn ray_bounds(origin: v.Vec3, dir: v.Vec3, lo: v.Vec3, hi: v.Vec3, max_t: f64) -> bool {
+    var near = 0.0
+    var far = max_t
+    if dir.x == 0.0 {
+        if origin.x < lo.x || origin.x > hi.x { return false }
+    } else {
+        let a = (lo.x - origin.x) / dir.x
+        let b = (hi.x - origin.x) / dir.x
+        near = math.max_f64(near, math.min_f64(a, b))
+        far = math.min_f64(far, math.max_f64(a, b))
+        if near > far { return false }
+    }
+    if dir.y == 0.0 {
+        if origin.y < lo.y || origin.y > hi.y { return false }
+    } else {
+        let a = (lo.y - origin.y) / dir.y
+        let b = (hi.y - origin.y) / dir.y
+        near = math.max_f64(near, math.min_f64(a, b))
+        far = math.min_f64(far, math.max_f64(a, b))
+        if near > far { return false }
+    }
+    if dir.z == 0.0 {
+        if origin.z < lo.z || origin.z > hi.z { return false }
+    } else {
+        let a = (lo.z - origin.z) / dir.z
+        let b = (hi.z - origin.z) / dir.z
+        near = math.max_f64(near, math.min_f64(a, b))
+        far = math.min_f64(far, math.max_f64(a, b))
+        if near > far { return false }
+    }
+    return true
+}
 
+up fn ray_direction(origin: v.Vec3, direction: v.Vec3, reach: f64) -> ?v.Vec3 {
+    if reach <= 0.0 || !math.is_finite(reach) || !math.is_finite(origin.x) || !math.is_finite(origin.y) || !math.is_finite(origin.z) { return null }
+    let dir = direction.normalize()
+    if !(dir.dot(dir) > 0.0) { return null }
+    return dir
+}
+
+/// For broadphase candidates after a single ray_direction check.
+up fn raycast_unit(bodies: []Body, origin: v.Vec3, dir: v.Vec3, max_dist: f64, time: f64, mask: u32) -> ?Hit {
     var best: ?Hit = null
     var best_t = max_dist
     loop i, body in bodies {
@@ -320,7 +360,7 @@ up fn raycast(bodies: []Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, tim
                 }
                 continue
             }
-            if denom >= -1e-12 { continue }
+            if denom >= 0.0 { continue }
             let t = -signed_d / denom
             if t >= 0.0 && t <= max_dist && (best == null || t < best_t) {
                 best_t = t
@@ -335,8 +375,8 @@ up fn raycast(bodies: []Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, tim
         let hy = (b.hi.y - b.lo.y) * 0.5
         let hz = (b.hi.z - b.lo.z) * 0.5
         let theta = b.yaw + b.angular_velocity * time
-        let ct = math.cos(theta)
-        let st = math.sin(theta)
+        let ct = if theta == 0.0 { 1.0 } else { math.cos(theta) }
+        let st = if theta == 0.0 { 0.0 } else { math.sin(theta) }
         let ro = origin.sub(piv)
         let lo_p = v.vec3(ro.x * ct - ro.z * st, ro.y, ro.x * st + ro.z * ct)
         let ld = v.vec3(dir.x * ct - dir.z * st, dir.y, dir.x * st + dir.z * ct)
@@ -347,12 +387,11 @@ up fn raycast(bodies: []Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, tim
         var hit_ok = true
 
         // X slab
-        if math.abs_f64(ld.x) <= 1e-12 {
+        if ld.x == 0.0 {
             if lo_p.x < -hx || lo_p.x > hx { hit_ok = false }
         } else {
-            let inv = 1.0 / ld.x
-            var t1 = (-hx - lo_p.x) * inv
-            var t2 = (hx - lo_p.x) * inv
+            var t1 = (-hx - lo_p.x) / ld.x
+            var t2 = (hx - lo_p.x) / ld.x
             var nx = -1.0
             if t1 > t2 { let tmp = t1; t1 = t2; t2 = tmp; nx = 1.0 }
             if t1 > tmin { tmin = t1; hit_n = v.vec3(nx, 0.0, 0.0) }
@@ -361,12 +400,11 @@ up fn raycast(bodies: []Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, tim
         }
         // Y slab
         if hit_ok {
-            if math.abs_f64(ld.y) <= 1e-12 {
+            if ld.y == 0.0 {
                 if lo_p.y < -hy || lo_p.y > hy { hit_ok = false }
             } else {
-                let inv = 1.0 / ld.y
-                var t1 = (-hy - lo_p.y) * inv
-                var t2 = (hy - lo_p.y) * inv
+                var t1 = (-hy - lo_p.y) / ld.y
+                var t2 = (hy - lo_p.y) / ld.y
                 var ny = -1.0
                 if t1 > t2 { let tmp = t1; t1 = t2; t2 = tmp; ny = 1.0 }
                 if t1 > tmin { tmin = t1; hit_n = v.vec3(0.0, ny, 0.0) }
@@ -376,12 +414,11 @@ up fn raycast(bodies: []Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, tim
         }
         // Z slab
         if hit_ok {
-            if math.abs_f64(ld.z) <= 1e-12 {
+            if ld.z == 0.0 {
                 if lo_p.z < -hz || lo_p.z > hz { hit_ok = false }
             } else {
-                let inv = 1.0 / ld.z
-                var t1 = (-hz - lo_p.z) * inv
-                var t2 = (hz - lo_p.z) * inv
+                var t1 = (-hz - lo_p.z) / ld.z
+                var t2 = (hz - lo_p.z) / ld.z
                 var nz = -1.0
                 if t1 > t2 { let tmp = t1; t1 = t2; t2 = tmp; nz = 1.0 }
                 if t1 > tmin { tmin = t1; hit_n = v.vec3(0.0, 0.0, nz) }
@@ -391,6 +428,7 @@ up fn raycast(bodies: []Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, tim
         }
 
         if hit_ok && tmin >= 0.0 && tmin <= max_dist && (best == null || tmin < best_t) {
+            var depth = 0.0
             // If origin started inside the box, pick outward normal of nearest face
             if hit_n.dot(hit_n) <= 0.5 {
                 var best_pen = hy - math.abs_f64(lo_p.y)
@@ -398,14 +436,22 @@ up fn raycast(bodies: []Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, tim
                 let px_pen = hx - math.abs_f64(lo_p.x)
                 if px_pen < best_pen { best_pen = px_pen; hit_n = v.vec3(if lo_p.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0) }
                 let pz_pen = hz - math.abs_f64(lo_p.z)
-                if pz_pen < best_pen { hit_n = v.vec3(0.0, 0.0, if lo_p.z >= 0.0 { 1.0 } else { -1.0 }) }
+                if pz_pen < best_pen { best_pen = pz_pen; hit_n = v.vec3(0.0, 0.0, if lo_p.z >= 0.0 { 1.0 } else { -1.0 }) }
+                depth = math.max_f64(0.0, best_pen)
             }
             let wn = v.vec3(hit_n.x * ct + hit_n.z * st, hit_n.y, -hit_n.x * st + hit_n.z * ct)
             best_t = tmin
-            best = Hit { index: i, fraction: tmin / max_dist, normal: wn, depth: 0.0 }
+            best = Hit { index: i, fraction: tmin / max_dist, normal: wn, depth: depth }
         }
     }
     return best
+}
+
+/// Cast over a measured distance. Direction magnitude does not affect reach.
+up fn raycast(bodies: []Body, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64, time: f64, mask: u32) -> ?Hit {
+    let dir = ray_direction(origin, dir_in, max_dist)
+    if dir == null || !math.is_finite(time) { return null }
+    return raycast_unit(bodies, origin, dir, max_dist, time, mask)
 }
 
 /// Tests whether a capsule at `center` overlaps any body at `time`, writing up to `out_ids.len`
@@ -613,8 +659,12 @@ up fn collect_planes(
     let expanded = Capsule { radius: c.radius + math.max_f64(0.0, margin), half: c.half }
     loop i in 0..bodies.len {
         if count >= out_planes.len as i32 { break }
-        if (bodies[i].layer & mask) == 0 { continue }
-        let ct = distance_at(&bodies[i], expanded, center, time)
+        let b = &bodies[i]
+        if (b.layer & mask) == 0 { continue }
+        // The body's pose at `time`: translated by its velocity, turned by its spin.
+        let p = center.sub(b.velocity.scale(time))
+        let theta = b.yaw + b.angular_velocity * time
+        let ct = distance_at(b, expanded, p, theta)
         if ct.gap < 0.0 {
             // Convert gap back to unexpanded capsule offset: positive offset means penetration
             let unexpanded_gap = ct.gap + math.max_f64(0.0, margin)
@@ -622,9 +672,9 @@ up fn collect_planes(
             out_planes[count] = CollisionPlane {
                 normal: ct.normal,
                 offset: -unexpanded_gap,
-                push_limit: bodies[i].push_limit,
+                push_limit: b.push_limit,
                 push: 0.0,
-                clip_velocity: bodies[i].clip_velocity,
+                clip_velocity: b.clip_velocity,
                 body_index: i,
                 point: pt,
             }

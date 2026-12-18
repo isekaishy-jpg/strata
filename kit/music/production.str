@@ -7,9 +7,10 @@ use kit.synth.core as dsp
 use kit.synth.club as club
 use kit.synth.fx as fx
 use kit.music.mix as mix
+use kit.audio.bandlimit as sinc
 
 let SR = 48000.0
-let TAU = 6.283185307179586
+let CEILING = 0.841
 
 up type Duck = {
     sub: f64 = 0.94, body: f64 = 0.66, pad: f64 = 0.66,
@@ -17,6 +18,10 @@ up type Duck = {
 }
 up type Rides = {
     duck: Duck = Duck {},
+    // Short and long taps in sixteenth notes. The default values preserve existing scores.
+    left_steps: f64 = 2.0, right_steps: f64 = 3.0, feedback: f64 = 0.48,
+    hall_decay: f64 = 0.922, hall_damp: f64 = 0.51, hall_width: f64 = 1.21,
+    room_decay: f64 = 0.53, room_level: f64 = 1.0,
     // Optional alternate key envelopes for independently timed recovery.
     sub_key: ?*f32 = null, body_key: ?*f32 = null, space_key: ?*f32 = null,
     echo: mix.AutoLane = mix.AutoLane {},
@@ -28,21 +33,26 @@ up type Rides = {
 
 up fn render(a: *club.Session, out: club.Bus, rides: *Rides) {
     let frames = a.drums.n
-    let delay_len = club.frame(a,3.0)+1
-    let offset = delay_len-club.frame(a,2.0)
+    let early=club.frame(a,dsp.clamp(dsp.sanitize(rides.left_steps),0.125,16.0))
+    let late=club.frame(a,dsp.clamp(dsp.sanitize(rides.right_steps),0.125,16.0))
+    let delay_len=(if early>late {early} else {late})+1
+    let offset=delay_len-early
+    let right_offset=delay_len-late
+    let regen=dsp.clamp(dsp.sanitize(rides.feedback),-0.93,0.93)
+    let room_gain=dsp.clamp(dsp.sanitize(rides.room_level),0.0,2.0)
 
     var hall = fx.StereoReverb.init(&mem.heap,48000)
     defer hall.free()
     hall.mix = 1.0
     hall.wet_only = true
-    hall.decay = 0.922
-    hall.width = 1.21
-    hall.damp = 0.51
+    hall.decay = dsp.clamp(dsp.sanitize(rides.hall_decay),0.0,0.987)
+    hall.width = dsp.clamp(dsp.sanitize(rides.hall_width),0.0,1.8)
+    hall.damp = dsp.clamp(dsp.sanitize(rides.hall_damp),0.0,1.0)
     var room = fx.StereoReverb.init(&mem.heap,22600)
     defer room.free()
     room.mix = 1.0
     room.wet_only = true
-    room.decay = 0.53
+    room.decay = dsp.clamp(dsp.sanitize(rides.room_decay),0.0,0.94)
     room.damp = 0.44
     let delay = club.bus(delay_len)
     defer club.free_bus(delay)
@@ -85,7 +95,7 @@ up fn render(a: *club.Session, out: club.Bus, rides: *Rides) {
         let space_duck=if space_key!=null {space_key[i] as f64} else {duck}
         let line = (i%delay_len)*2
         let tap_l = (i+offset)%delay_len
-        let tap_r = (i+1)%delay_len
+        let tap_r = (i+right_offset)%delay_len
         let left = taps[2*tap_l] as f64
         let right = taps[2*tap_r+1] as f64
         loop c in 0..2 {
@@ -99,7 +109,7 @@ up fn render(a: *club.Session, out: club.Bus, rides: *Rides) {
             dl[c] += 0.355*(read-dl[c])
             dh[c] += 0.033*(dl[c]-dh[c])
             let echo_out = dl[c]-dh[c]
-            taps[line+1-c] = dsp.soft_clip(send*melo + 0.107*metal + 0.48*echo_out) as f32
+            taps[line+1-c] = dsp.soft_clip(send*melo + 0.107*metal + regen*echo_out) as f32
             lpf[c] += g*((growl[j] as f64)-lpf[c])
             // Retain evaluation order for sessions using one shared key.
             let bg=if body_key==null && space_key==null && rides.duck.pad==rides.duck.body && rides.duck.body==rides.duck.echo {
@@ -119,8 +129,8 @@ up fn render(a: *club.Session, out: club.Bus, rides: *Rides) {
         let near = room.process(dsp.Stereo {l:room_in[0],r:room_in[1]})
         let far = hall.process(dsp.Stereo {l:hall_in[0],r:hall_in[1]})
         let gain = wet*(1.0-rides.duck.space*space_duck)
-        let l = lr[0]+gain*far.l+near.l
-        let r = lr[1]+gain*far.r+near.r
+        let l = lr[0]+gain*far.l+room_gain*near.l
+        let r = lr[1]+gain*far.r+room_gain*near.r
         let mid = (l+r)*0.5
         let side = (l-r)*0.5*w
         let mixed = eq.process(dsp.Stereo {l:mid+side,r:mid-side})
@@ -129,8 +139,8 @@ up fn render(a: *club.Session, out: club.Bus, rides: *Rides) {
     }
 }
 
-// Stereo-linked peak control. Estimate peaks at 4x with a 16-tap
-// windowed sinc, anticipate them by 4 ms, then recover over ~65 ms.
+// Stereo-linked peak control. Use the recording meter's 4x peak
+// reconstruction, anticipate peaks by 4 ms, then recover over ~65 ms.
 up fn master(out: club.Bus) -> bool {
     let frames = out.n
     let buf = out.a
@@ -147,18 +157,7 @@ up fn master(out: club.Bus) -> bool {
             buf[j] = (y-dc2[c]) as f32
         }
     }
-    var taps = [0.0; 48]
-    loop phase in 0..3 {
-        var sum = 0.0
-        loop k in 0..16 {
-            let x = (k as f64)-7.0-0.25*((phase+1) as f64)
-            let z = x*TAU*0.5
-            let f = m.sin(z)/z*(0.5+0.5*m.cos(z/8.0))
-            taps[phase*16+k] = f
-            sum += f
-        }
-        loop k in 0..16 { taps[phase*16+k] /= sum }
-    }
+    var kernel = sinc.Peak4.init()
     let blocks = (frames+47)/48
     let reduction = mem.alloc_array[f64](&mem.heap,blocks+2)
     defer mem.free_array[f64](&mem.heap,reduction,blocks+2)
@@ -166,22 +165,12 @@ up fn master(out: club.Bus) -> bool {
     reduction[blocks+1] = 0.0
     loop b in 0..blocks {
         var pk = 0.0
-        loop j in 0..96 {
-            let i = 96*b+j
-            if i>=frames*2 { break }
-            pk = m.max_f64(pk,m.abs_f64(buf[i] as f64))
-            if i<14 || i+16>=frames*2 { continue }
-            // Only steep edges need the extra measurements at this ceiling.
-            if m.abs_f64((buf[i] as f64)-(buf[i+2] as f64)) < 0.024 && m.abs_f64(buf[i] as f64)<0.54 { continue }
-            loop phase in 0..3 {
-                var v = 0.0
-                loop k in 0..16 {
-                    v += (buf[i-14+2*k] as f64)*taps[phase*16+k]
-                }
-                pk = m.max_f64(pk,m.abs_f64(v))
-            }
+        loop j in 0..48 {
+            let frame = b*48+j
+            if frame >= frames { break }
+            pk = m.max_f64(pk, kernel.measure(buf, frames, frame))
         }
-        reduction[b] = if pk>0.841 { 1.0-0.841/pk } else { 0.0 }
+        reduction[b] = if pk > CEILING { 1.0 - CEILING / pk } else { 0.0 }
     }
     var release = 0.0
     loop b in 0..blocks {
@@ -202,6 +191,16 @@ up fn master(out: club.Bus) -> bool {
             buf[i] *= g as f32
             buf[i+1] *= g as f32
         }
+    }
+    // Interpolation and time-varying gain do not commute. Correct any
+    // residual overshoot with a linked trim, preserving the stereo image.
+    var final_peak = 0.0
+    loop i in 0..frames {
+        final_peak = m.max_f64(final_peak, kernel.measure(buf, frames, i))
+    }
+    if final_peak > CEILING {
+        let trim = ((CEILING - 0.0000002) / final_peak) as f32
+        loop i in 0..frames*2 { buf[i] *= trim }
     }
     return true
 }

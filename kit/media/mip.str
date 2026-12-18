@@ -1,0 +1,141 @@
+//! Area-weighted RGBA8 reduction. Color is filtered in linear light.
+//! Alpha and packed data channels are always averaged independently.
+use std.math
+
+up fn linear(c: f64) -> f64 {
+    let x = math.clamp_f64(c, 0.0, 1.0)
+    if x <= 0.04045 {
+        return x / 12.92
+    }
+    return math.exp(2.4 * math.ln((x + 0.055) / 1.055))
+}
+
+up type Filter = {
+    srgb: bool,
+    values: [256]f64 = [0.0; 256],
+    threshold: [256]f64 = [0.0; 256],
+    start: [256]u8 = [0; 256],
+}
+
+// Build once per chain. The coarse inverse lookup starts below the
+// result, then exact half-code thresholds resolve the last few steps.
+up fn Filter.new(srgb: bool) -> Filter {
+    var f = Filter { srgb: srgb }
+    if !srgb {
+        return f
+    }
+    loop i in 0..256 {
+        f.values[i] = linear(i as f64 / 255.0) * 255.0
+        f.threshold[i] = linear((i as f64 + 0.5) / 255.0) * 255.0
+    }
+    var j: i64 = 0
+    loop i in 0..256 {
+        loop j < 255 && f.threshold[j] <= i as f64 {
+            j += 1
+        }
+        f.start[i] = j as u8
+    }
+    return f
+}
+
+fn encode(f: *Filter, c: f64) -> u8 {
+    var j = f.start[c as i64] as i64
+    loop j < 255 && f.threshold[j] <= c {
+        j += 1
+    }
+    return j as u8
+}
+
+up fn half(n: i64) -> i64 {
+    return if n > 1 { n / 2 } else { 1 }
+}
+
+// Each of the four samples covers exactly one quarter of the output.
+fn even(f: *Filter, src: []u8, dst: []u8, w: i64, h: i64) {
+    let row = w * 4
+    loop y in 0..h / 2 {
+        loop x in 0..w / 2 {
+            let a = y * 2 * row + x * 8
+            let b = a + row
+            let o = (y * w / 2 + x) * 4
+            loop k in 0..4 {
+                let p = src[a + k] as i64
+                let q = src[a + 4 + k] as i64
+                let r = src[b + k] as i64
+                let s = src[b + 4 + k] as i64
+                if f.srgb && k < 3 {
+                    dst[o + k] = encode(f, (f.values[p] + f.values[q] + f.values[r] + f.values[s]) * 0.25)
+                } else {
+                    dst[o + k] = ((p + q + r + s + 2) / 4) as u8
+                }
+            }
+        }
+    }
+}
+
+/// The two buffers must be disjoint. Destination dimensions are half of
+/// each input dimension rounded down and clamped to one.
+up fn Filter.reduce(f: *Filter, src: []u8, dst: []u8, w: i64, h: i64) -> bool {
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 || src.len != w * h * 4 {
+        return false
+    }
+    let nw = half(w)
+    let nh = half(h)
+    if dst.len != nw * nh * 4 {
+        return false
+    }
+    if w % 2 == 0 && h % 2 == 0 {
+        even(f, src, dst, w, h)
+        return true
+    }
+    // Scale both grids to a common integer lattice. Overlaps have exact
+    // weights even for a 1-pixel axis or a 3-to-1 reduction.
+    let scale = 1.0 / (w * h) as f64
+    loop y in 0..nh {
+        let top = y * h
+        let bottom = top + h
+        loop x in 0..nw {
+            let left = x * w
+            let right = left + w
+            var sum: [4]f64 = [0.0; 4]
+            loop j in top / nh..(bottom + nh - 1) / nh {
+                let dy = math.min_i64(bottom, (j + 1) * nh) - math.max_i64(top, j * nh)
+                loop i in left / nw..(right + nw - 1) / nw {
+                    let dx = math.min_i64(right, (i + 1) * nw) - math.max_i64(left, i * nw)
+                    let weight = (dx * dy) as f64
+                    let at = (j * w + i) * 4
+                    loop k in 0..4 {
+                        let c = src[at + k]
+                        let v = if f.srgb && k < 3 { f.values[c as i64] } else { c as f64 }
+                        sum[k] += v * weight
+                    }
+                }
+            }
+            loop k in 0..4 {
+                let v = sum[k] * scale
+                dst[(y * nw + x) * 4 + k] = if f.srgb && k < 3 { encode(f, v) } else { (v + 0.5) as u8 }
+            }
+        }
+    }
+    return true
+}
+
+test "sRGB midpoint, independent alpha, odd edges and single axes" {
+    var color = Filter.new(true)
+    var data = Filter.new(false)
+    loop i in 0..256 {
+        assert(encode(&color, color.values[i]) == i as u8)
+    }
+    var src: [20]u8 = [0; 20]
+    loop i in 8..16 {
+        src[i] = 255
+    }
+    var dst: [8]u8 = [0; 8]
+    assert(color.reduce(src[0..16], dst[0..4], 2, 2))
+    assert(dst[0] == 188 && dst[3] == 128)
+    assert(data.reduce(src[..], dst[..], 5, 1))
+    assert(dst[0] == 51 && dst[4] == 153)
+    assert(data.reduce(src[..], dst[..], 1, 5))
+    assert(dst[0] == 51 && dst[4] == 153)
+    assert(!data.reduce(src[..], dst[..], 2, 2))
+}

@@ -17,6 +17,10 @@ use kit.music.bounce
 use kit.dsp.chain as fx
 use kit.dsp.recording as rec
 use kit.sfx.event
+use kit.music.midi
+use kit.music.conductor
+use kit.synth.catalog
+use kit.synth.engines as synth
 
 test "pedal routes survive track changes and panic without depressed keys" {
     let a = &testing.alloc
@@ -62,6 +66,16 @@ test "clips chase pedal depth across repeats and restore the destination at the 
     src.pedals.push(score.Pedal { track: 0, tick: 110, depth: 0.0 })
     var clip = ar.Clip { source: &src, track: 0, start: 10, length: 100 }
     assert(clip.place(&song, ar.Placement { track: 0, start: 10, repeats: 2 }))
+    var tmp = mem.Arena.new(a)
+    defer tmp.destroy()
+    var back = midi.import_smf(a,midi.export_smf(&tmp,&song)) catch {assert(false);return}
+    defer back.free()
+    assert(back.pedals.len == song.pedals.len)
+    loop i in 0..back.pedals.len {
+        let pedal = back.pedals.ptr[i]
+        assert(pedal.tick == song.pedals.ptr[i].tick)
+        assert(m.abs_f64(pedal.depth-song.pedals.ptr[i].depth)<0.005)
+    }
     let doc = project.create(a, song)
     defer doc.free()
     doc.end_tick = 480
@@ -177,6 +191,21 @@ test "virtual sample cues advance offset, fractional loops, onset and exhaustion
         let continuous = q.tick()
         assert(m.abs_f64(parked.l - continuous.l) < 0.00001)
         if i == 0 { assert(parked.l == 0.0) } else { assert(parked.l > 0.0) }
+        let r = q.instance()
+        if r==null {assert(false);return}
+        defer {if r!=null {r.free()}}
+        q.trigger(7)
+        r.trigger(7)
+        loop step in 0..4 {
+            let params = event.Controls{speed:if step%2==0 {4.0}else{0.1},force:0.51,wear:0.9,direction:0.2}
+            assert(q.set(params) && r.set(params))
+            let block = 253 + step*21
+            q.skip(block)
+            loop j in 0..block {let _=r.tick()}
+            assert(m.abs_f64(q.time-r.time)<1.0e-7 && m.abs_f64(q.live.speed-r.live.speed)<1.0e-8)
+            assert(q.total_frames()==r.total_frames())
+            assert(m.abs_f64(q.tick().l-r.tick().l)<1.0e-5)
+        }
     }
 }
 
@@ -222,4 +251,213 @@ test "punch chases a held pedal and restores the existing performance after reco
         if p.kind == 0 && p.tick == 100 && p.depth == 0.25 { stop = true }
     }
     assert(start && stop)
+}
+
+test "release then sustain at a shared MIDI tick is stable for any surrounding note count" {
+
+ let a=&testing.alloc
+ loop count in 1..20 {
+    var song=score.Score.init(a,"Clip",120.0,4,4)
+    defer song.free()
+    let _=song.add_track("Keys",0,0,1.0,0.0)
+    loop i in 0..count {
+        song.add_note(score.NoteEvent {track:0,start_tick:40+100*i,dur_tick:50,pitch:60})
+    }
+    song.pedals.push(score.Pedal{track:0,tick:0,depth:1.0})
+    song.pedals.push(score.Pedal{track:0,tick:100,depth:0.0})
+    song.pedals.push(score.Pedal{track:0,tick:100,depth:1.0})
+    song.pedals.push(score.Pedal{track:0,tick:200,depth:0.0})
+    var tmp=mem.Arena.new(a)
+    defer tmp.destroy()
+    let data=midi.export_smf(&tmp,&song)
+    var back=midi.import_smf(a,data) catch{assert(false);return}
+    defer back.free()
+    assert(back.pedals.len==4)
+    assert(back.pedals.ptr[1].depth==0.0 && back.pedals.ptr[2].depth==1.0)
+ }
+}
+
+test "stationary monitoring, restart and exact seek retain instrument and mix preroll" {
+
+ let a=&testing.alloc
+ var lib=catalog.Library.init(a)
+ defer lib.free()
+ var issue=values.Problem{}
+ if !lib.scan("kit/synth/factory",&issue){assert(false);return}
+ var s=score.Score.init(a,"Clock",120.0,4,4)
+ let _=s.add_instrument("Bass","strata.bass.undertow-ii",0.8,0.0)
+ s.add_note(score.NoteEvent{track:0,pitch:36,start_tick:0,dur_tick:960,velocity:0.8})
+ let doc=project.create(a,s)
+ defer doc.free()
+ assert(doc.buses[24].inserts.add(lookahead(17)))
+ let bank=perf.Bank{library:&lib}
+ let p=transport.prepare(a,doc,bank,48000,&issue)
+ if p==null{assert(false);return}
+ defer {if p!=null{p.free()}}
+ let q=transport.prepare(a,doc,bank,48000,&issue)
+ if q==null{assert(false);return}
+ defer {if q!=null{q.free()}}
+
+ assert(p.plan.latency>0)
+ var audio=[d.Stereo{};2048]
+ loop i in 0..2048 {audio[i]=p.tick()}
+ loop pass in 0..4 {
+    if pass==1 {q.restart(true)}
+    if pass==2 {assert(q.seek(137))}
+    if pass==3 {q.fade_frames=0;assert(q.locate(0,1))}
+    if pass==0 {
+        q.playing=false
+        loop i in 0..512 {let _=q.tick()}
+        q.playing=true
+    }
+    let first=if pass==2{137}else{0}
+    var peak=0.0
+    loop i in first..2048 {
+        let y=q.tick()
+        peak=m.max_f64(peak,m.abs_f64(y.l))
+        assert(m.abs_f64(y.l-audio[i].l)+m.abs_f64(y.r-audio[i].r)<1.0e-8)
+    }
+    assert(peak>0.001)
+ }
+}
+
+test "regular and layered sustain loops exit into the natural sample on note off" {
+
+ var bank=sm.SampleBank.init(&testing.alloc)
+ defer bank.free()
+ var sd=sm.SampleData.init_zeros(&testing.alloc,2000,1,48000)
+ let pcm=sd.samples
+ if pcm==null{assert(false);return}
+ loop i in 0..2000{if i<300 || i>=1000 {pcm[i]=0.5}}
+ let _=bank.add_sample(sd)
+ let _=bank.add_region(sm.SampleRegion{loop_mode:sm.LoopMode.Forward,loop_start:300,loop_end:1000,sustain:true})
+ var player=synth.PolySynth.init(&testing.alloc,48000,4)
+ defer player.free()
+ player.sample_bank=&bank
+ player.fx_enabled=false
+ var patch=synth.preset_by_index(20)
+ patch.amp_env.release_s=1.0
+
+ var reference=[0.0 as f32;4096]
+ loop mode in 0..6 {
+    bank.regions[0].loop_mode=if mode<2 {sm.LoopMode.Forward} else if mode<4 {sm.LoopMode.PingPong} else {sm.LoopMode.OneShot}
+    bank.regions[0].reverse=mode%2==1
+    loop j in 0..2 {
+        bank.layered=j==1
+        player.reset()
+        player.note_on_patch(patch,60,1.0,0.0)
+        var buf=[0.0 as f32;4096]
+        player.render_frames(&buf[0],if mode<4 {1500}else{500},0)
+        player.note_off(60)
+        player.render_frames(&buf[0],2048,1500)
+        var peak=0.0
+        loop i in 0..4096 {
+            peak=m.max_f64(peak,m.abs_f64(buf[i] as f64))
+            if j==0 {reference[i]=buf[i]} else {assert(m.abs_f64((reference[i]-buf[i]) as f64)<0.00001)}
+        }
+        assert(peak>0.01)
+    }
+ }
+}
+
+test "bypassed SFX paths null against dry through cue and event latency at three rates" {
+    let a=&testing.alloc
+    let path="continuity-hit.wav"
+    defer {let _=fs.delete_file(path)}
+    var pcm=[0.0 as f32;512]
+    pcm[0]=0.25
+    pcm[3]= -0.4
+    pcm[508]=0.2
+    let rates=[44100,48000,96000]
+    loop rate in 0..3 {
+        let sr=rates[rate]
+        assert(rec.write(a,path,&pcm[0],256,sr,32))
+        var plain=event.Event{duration:10.0,tail:2.0}
+        assert(plain.add(event.Cue{kind:15,asset:path,ms:100.0,hz:100.0,gain:0.5,attack:0.0,send:0.5}))
+        assert(plain.add(event.Cue{kind:15,asset:path,ms:100.0,hz:100.0,gain:0.25,attack:0.0,send:0.2,at:1.0}))
+        let ref=event.prepare(a,plain,sr,".")
+        if ref==null {assert(false);return}
+        defer {if ref!=null {ref.free()}}
+        loop mode in 0..7 {
+            var parallel=plain
+            var spec=lookahead(31)
+            spec.bypass=true
+            if mode<6 {spec=fx.Spec{kind:4+mode/2,quality:if mode%2==0{2}else{4},a:1.0,b:1.0,bypass:true}}
+            parallel.cues[0].insert=true
+            parallel.cues[0].effect=spec
+            assert(parallel.inserts.add(spec))
+            var master=lookahead(17)
+            master.bypass=true
+            assert(parallel.inserts.add(master))
+            let p=event.prepare(a,parallel,sr,".")
+            if p==null {assert(false);return}
+            defer {if p!=null{p.free()}}
+            assert(p.paths.longest>0)
+            loop pass in 0..2 {
+                ref.trigger(22)
+                p.trigger(22)
+                let n=p.total_frames()
+                assert(n==ref.total_frames())
+                loop i in 0..n {
+                    let x=ref.tick()
+                    let y=p.tick()
+                    if i==0 {assert(x.l>0.01)}
+                    assert(m.abs_f64(x.l-y.l)+m.abs_f64(x.r-y.r)<1.0e-8)
+                }
+                assert(p.finished() && ref.finished())
+            }
+        }
+    }
+}
+
+test "layered and single sampler rotations follow take numbers in an unsorted bank" {
+    let a=&testing.alloc
+    var bank=sm.SampleBank.init(a)
+    defer bank.free()
+    let _=bank.add_sample(sm.SampleData.init_zeros(a,32,1,48000))
+    loop i in 0..3 {let _=bank.add_region(sm.SampleRegion{rr_index:2-i})}
+    var counts=[0;16]
+    var layers=sm.Zones{}
+    loop i in 0..9 {
+        let pick=bank.select_region(60,0.7)
+        layers.start(&bank,60,0.7,48000.0,&counts[0])
+        assert(pick==2-i%3 && layers.count==1 && layers.voices[0].head.region_idx==pick)
+    }
+}
+
+test "automatic project duration counts a stretched repeated clip's silent end" {
+    let a=&testing.alloc
+    var song=score.Score.init(a,"Arrangement",120.0,4,4)
+    let _=song.add_track("Keys",0,0,1.0,0.0)
+    song.add_note(score.NoteEvent{track:0,start_tick:0,dur_tick:120,pitch:60})
+    let doc=project.create(a,song)
+    defer doc.free()
+    doc.clips.push(project.Clip{track:0,start:0,length:3840,to:ar.Placement{track:0,start:3840,repeats:2,numerator:3,denominator:2}})
+    var issue=values.Problem{}
+    let p=transport.prepare(a,doc,perf.Bank{},48000,&issue)
+    if p==null {assert(false);return}
+    defer {if p!=null{p.free()}}
+    assert(p.length==384000 && doc.end_tick==0)
+    doc.end_tick=960
+    assert(doc.duration_ticks(&doc.piece)==960)
+}
+
+test "adaptive clock owns timing after score disposal and rounds each downbeat only once" {
+    let a=&testing.alloc
+    var s=score.Score.init(a,"Time",97.1,6,8)
+    loop i in 1..4096 {s.add_tempo(i*120,85.0+(i%61) as f64)}
+    s.add_meter(48000,7,8)
+    s.add_meter(80000,5,4)
+    let clock=conductor.prepare(a,&s,44100,99900000,true)
+    defer clock.free()
+    var bars=[0;181]
+    loop i in 0..181 {bars[i]=s.tick_to_frame(s.bar(i),44100)}
+    s.free()
+    loop i in 0..180 {
+        let frame=bars[i]
+        let next=bars[i+1]
+        assert(clock.next(frame,true)==frame)
+        assert(clock.next(frame+1,true)==next)
+        assert(clock.next(next-1,true)==next)
+    }
 }

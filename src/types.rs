@@ -221,6 +221,11 @@ pub struct TypeTable {
     pub struct_modules: Vec<String>,
     /// The name of each distinct type, by its number.
     pub distincts: Vec<String>,
+    /// Each record's field types and each choice's payload types as declared, distinct types
+    /// kept, for `type_info`'s descriptions; empty when the program has no distinct type. Filled
+    /// before the checker erases distinct types from everything else.
+    pub declared_fields: Vec<Vec<Ty>>,
+    pub declared_payloads: Vec<Vec<Vec<Ty>>>,
 }
 
 /// The size of the tag that says which of `count` variants a tagged union holds: the

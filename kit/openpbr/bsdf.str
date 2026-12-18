@@ -1,0 +1,1049 @@
+//! OpenPBR Surface v1.1.2 — Deterministic CPU Reference Evaluator, Importance Sampler & Medium Contract.
+//!
+//! Conventions:
+//! - Directions `wo` (outgoing/view) and `wi` (incident/light) are unit world-space vectors
+//!   pointing AWAY from the shading point.
+//! - Solid-angle measure `d_omega` (sr^-1). `EvalResult.f` is BSDF value `f(wo, wi)` WITHOUT
+//!   cosine; `EvalResult.f_cos` is `f(wo, wi) * |dot(N, wi)|`.
+//! - `SampleResult.lobe_pdf` is the conditional PDF of the selected lobe; `SampleResult.pdf`
+//!   is the full mixture PDF. For smooth delta events (`alpha < DELTA_ALPHA`), `is_delta = true`,
+//!   `pdf = 0.0` (not a finite solid-angle density), and `delta_prob` holds the discrete probability.
+//! - Zero heap allocations in `prepare`, `evaluate`, `sample`, `pdf`, and `emission`.
+
+use std.math as m
+use kit.math.linalg as la
+use color as col
+use surface as surf
+
+up let DELTA_ALPHA: f64 = 1.0e-4
+
+// Event flags returned by `sample`
+up let EV_NONE: u32         = 0
+up let EV_DIFFUSE: u32      = 1
+up let EV_SPEC_REFL: u32    = 2
+up let EV_SPEC_TRANS: u32   = 4
+up let EV_COAT: u32         = 8
+up let EV_FUZZ: u32         = 16
+up let EV_SUBSURFACE: u32   = 32
+up let EV_DELTA: u32        = 64
+up let EV_TIR: u32          = 128
+
+// -----------------------------------------------------------------------------
+// Isolated Physical Primitives (exported for independent analytic verification)
+
+/// Exact unpolarized dielectric Fresnel reflectance for interface `eta_i -> eta_t`.
+/// `cos_i` is `|dot(N, w_i)|` in `[0, 1]`. Returns 1.0 on total internal reflection.
+up fn fresnel_dielectric(cos_i_in: f64, eta_i: f64, eta_t: f64) -> f64 {
+    let cos_i = col.clamp_f64(m.abs_f64(cos_i_in), 0.0, 1.0)
+    if eta_i <= 0.0 || eta_t <= 0.0 { return 0.0 }
+    if m.abs_f64(eta_i - eta_t) < 1.0e-12 { return 0.0 }
+    let sin2_i = m.max_f64(0.0, 1.0 - cos_i * cos_i)
+    let ratio = eta_i / eta_t
+    let sin2_t = ratio * ratio * sin2_i
+    if sin2_t >= 1.0 { return 1.0 } // Total internal reflection!
+    let cos_t = m.sqrt(m.max_f64(0.0, 1.0 - sin2_t))
+    let r_par  = (eta_t * cos_i - eta_i * cos_t) / (eta_t * cos_i + eta_i * cos_t)
+    let r_perp = (eta_i * cos_i - eta_t * cos_t) / (eta_i * cos_i + eta_t * cos_t)
+    return 0.5 * (r_par * r_par + r_perp * r_perp)
+}
+
+/// Exact refracted direction in local space (`wo` pointing away from surface, `n = +Z` or `-Z`).
+up type RefractResult = {
+    wt: la.Vec3 = la.Vec3 {},
+    tir: bool = false,
+}
+
+up fn refract_local(wo: la.Vec3, n: la.Vec3, eta_i: f64, eta_t: f64) -> RefractResult {
+    let cos_i = wo.dot(n)
+    let ratio = eta_i / eta_t
+    let sin2_i = m.max_f64(0.0, 1.0 - cos_i * cos_i)
+    let sin2_t = ratio * ratio * sin2_i
+    if sin2_t >= 1.0 {
+        return RefractResult { wt: la.Vec3 {}, tir: true }
+    }
+    let cos_t = m.sqrt(m.max_f64(0.0, 1.0 - sin2_t))
+    let wt = wo.scale(-ratio).add(n.scale(ratio * cos_i - cos_t)).normalize()
+    return RefractResult { wt: wt, tir: false }
+}
+
+/// OpenPBR F82-tint conductor Fresnel (Kutz et al. / OpenPBR §3.3).
+up fn fresnel_conductor_f82(cos_theta: f64, base_c: col.Color3, spec_c: col.Color3, spec_w: f64) -> col.Color3 {
+    let c = col.clamp_f64(cos_theta, 0.0, 1.0)
+    let omc = 1.0 - c
+    let omc5 = omc * omc * omc * omc * omc
+    let omc6 = omc5 * omc
+    // Schlick base from F0 = base_color
+    let f_schlick = col.rgb(
+        base_c.r + (1.0 - base_c.r) * omc5,
+        base_c.g + (1.0 - base_c.g) * omc5,
+        base_c.b + (1.0 - base_c.b) * omc5,
+    )
+    // Edge tint at cos(82 deg) = 1/7
+    let c_bar: f64 = 1.0 / 7.0
+    let om_bar = 1.0 - c_bar
+    let om_bar5 = om_bar * om_bar * om_bar * om_bar * om_bar
+    let om_bar6 = om_bar5 * om_bar
+    let denom = c_bar * om_bar6
+    let tint = spec_c
+    let f_bar_r = base_c.r + (1.0 - base_c.r) * om_bar5
+    let f_bar_g = base_c.g + (1.0 - base_c.g) * om_bar5
+    let f_bar_b = base_c.b + (1.0 - base_c.b) * om_bar5
+    let br = f_bar_r * (1.0 - tint.r) / denom
+    let bg = f_bar_g * (1.0 - tint.g) / denom
+    let bb = f_bar_b * (1.0 - tint.b) / denom
+    return col.rgb(
+        col.clamp_f64(f_schlick.r - br * c * omc6, 0.0, 1.0),
+        col.clamp_f64(f_schlick.g - bg * c * omc6, 0.0, 1.0),
+        col.clamp_f64(f_schlick.b - bb * c * omc6, 0.0, 1.0),
+    ).scale(col.clamp_f64(spec_w,0.0,1.0))
+}
+
+/// Pure Beer-Lambert absorption transmittance for distance `dist` given `trans_color` at `trans_depth`.
+up fn beer_transmittance(trans_color: col.Color3, trans_depth: f64, dist: f64) -> col.Color3 {
+    if trans_depth <= 1.0e-12 || dist <= 0.0 { return col.gray(1.0) }
+    let ratio = dist / trans_depth
+    return col.rgb(
+        if trans_color.r <= 0.0 { 0.0 } else if trans_color.r >= 1.0 { 1.0 } else { m.pow_f64(trans_color.r, ratio) },
+        if trans_color.g <= 0.0 { 0.0 } else if trans_color.g >= 1.0 { 1.0 } else { m.pow_f64(trans_color.g, ratio) },
+        if trans_color.b <= 0.0 { 0.0 } else if trans_color.b >= 1.0 { 1.0 } else { m.pow_f64(trans_color.b, ratio) },
+    )
+}
+
+/// Cauchy/Abbe wavelength-dependent RGB IORs (656 nm Red, 587.6 nm d-line Green, 486.1 nm Blue).
+up fn cauchy_ior_rgb(ior: f64, disp_scale: f64, abbe: f64) -> [3]f64 {
+    if disp_scale <= 1.0e-6 || abbe <= 1.0e-6 { return [ior, ior, ior] }
+    let dn = disp_scale * (ior - 1.0) / abbe
+    let c=1.0/(656.3*656.3)
+    let d=1.0/(587.6*587.6)
+    let f=1.0/(486.1*486.1)
+    let b=dn/(f-c)
+    return [m.max_f64(0.0001,ior+b*(c-d)),ior,m.max_f64(0.0001,ior+b*(f-d))]
+}
+
+/// Airy thin-film RGB interference reflectance (Belcour & Barla / OpenPBR §3.8).
+/// `thickness_um` is in micrometers (default 0.5 um = 500 nm).
+up fn thin_film_fresnel(
+    cos_i: f64,
+    eta_inc: f64,
+    eta_film: f64,
+    thickness_um: f64,
+    f0_base: col.Color3,
+) -> col.Color3 {
+    let ci = col.clamp_f64(m.abs_f64(cos_i), 0.0, 1.0)
+    let om = 1.0 - ci
+    let om5 = om * om * om * om * om
+    let f_bare = col.rgb(
+        col.clamp_f64(f0_base.r + (1.0 - f0_base.r) * om5, 0.0, 1.0),
+        col.clamp_f64(f0_base.g + (1.0 - f0_base.g) * om5, 0.0, 1.0),
+        col.clamp_f64(f0_base.b + (1.0 - f0_base.b) * om5, 0.0, 1.0),
+    )
+    if thickness_um <= 1.0e-6 { return f_bare }
+    let sin2_t = (eta_inc / eta_film) * (eta_inc / eta_film) * m.max_f64(0.0, 1.0 - ci * ci)
+    if sin2_t >= 1.0 { return col.gray(1.0) }
+    let cos_t = m.sqrt(m.max_f64(0.0, 1.0 - sin2_t))
+    let r12 = fresnel_dielectric(ci, eta_inc, eta_film)
+    let sqrt_r12 = m.sqrt(col.clamp_f64(r12, 0.0, 1.0))
+    // Optical path difference in micrometers: 2 * n_film * d * cos_t
+    let opd = 2.0 * eta_film * thickness_um * cos_t
+    // Net relative phase shift between 1->2 and 2->3 reflections:
+    // Both air->film (eta_film > eta_inc) and film->denser-substrate incur pi shift, cancelling to 0!
+    let r12_shift = if eta_film > eta_inc { col.PI } else { 0.0 }
+    let r23_shift = if f0_base.max_comp() > r12 { col.PI } else { 0.0 }
+    let phi_shift = r12_shift - r23_shift
+    // Representative R, G, B wavelengths in micrometers (0.650, 0.540, 0.450 um)
+    let lambdas = [0.650, 0.540, 0.450]
+    let f0s = [f0_base.r, f0_base.g, f0_base.b]
+    var out: [3]f64 = [0.0, 0.0, 0.0]
+    loop k in 0..3 {
+        let r23 = col.clamp_f64(f0s[k] + (1.0 - f0s[k]) * m.pow_f64(1.0 - cos_t, 5.0), 0.0, 1.0)
+        let sqrt_r23 = m.sqrt(r23)
+        let phi = col.TWO_PI * opd / lambdas[k] + phi_shift
+        let cphi = m.cos(phi)
+        // Airy formula: R = (r12 + r23 + 2*sqrt(r12*r23)*cos(phi)) / (1 + r12*r23 + 2*sqrt(r12*r23)*cos(phi))
+        let cross = 2.0 * sqrt_r12 * sqrt_r23 * cphi
+        let num = r12 + r23 + cross
+        let den = 1.0 + r12 * r23 + cross
+        out[k] = col.clamp_f64(if den > 1.0e-12 { num / den } else { r12 }, 0.0, 1.0)
+    }
+    let airy = col.rgb(out[0], out[1], out[2])
+    let blend = col.clamp_f64(thickness_um / 0.02, 0.0, 1.0)
+    return col.Color3.lerp(f_bare, airy, blend)
+}
+
+/// OpenPBR §3.2 anisotropic GGX roughness mapping: `alpha_x, alpha_y`.
+up fn ggx_alpha(roughness: f64, anisotropy: f64) -> [2]f64 {
+    let r = col.clamp_f64(roughness, 0.0, 1.0)
+    let a = col.clamp_f64(anisotropy, 0.0, 0.999)
+    let r2 = r * r
+    let oma = 1.0 - a
+    let ax = r2 * m.sqrt(2.0 / (1.0 + oma * oma))
+    let ay = oma * ax
+    return [ax, ay]
+}
+
+up fn ggx_d_aniso(h: la.Vec3, ax: f64, ay: f64) -> f64 {
+    if h.z <= 0.0 { return 0.0 }
+    let a_x = m.max_f64(ax, DELTA_ALPHA)
+    let a_y = m.max_f64(ay, DELTA_ALPHA)
+    let tx = h.x / a_x
+    let ty = h.y / a_y
+    let e = tx * tx + ty * ty + h.z * h.z
+    return 1.0 / (col.PI * a_x * a_y * e * e)
+}
+
+up fn ggx_lambda_aniso(w: la.Vec3, ax: f64, ay: f64) -> f64 {
+    let az = m.abs_f64(w.z)
+    if az < 1.0e-12 { return 0.0 }
+    let a_x = m.max_f64(ax, DELTA_ALPHA)
+    let a_y = m.max_f64(ay, DELTA_ALPHA)
+    let t2 = (a_x * w.x) * (a_x * w.x) + (a_y * w.y) * (a_y * w.y)
+    return 0.5 * (m.sqrt(1.0 + t2 / (az * az)) - 1.0)
+}
+
+up fn ggx_g1_aniso(w: la.Vec3, ax: f64, ay: f64) -> f64 {
+    return 1.0 / (1.0 + ggx_lambda_aniso(w, ax, ay))
+}
+
+up fn ggx_g2_aniso(wo: la.Vec3, wi: la.Vec3, ax: f64, ay: f64) -> f64 {
+    return 1.0 / (1.0 + ggx_lambda_aniso(wo, ax, ay) + ggx_lambda_aniso(wi, ax, ay))
+}
+
+/// Heitz 2018 VNDF anisotropic GGX half-vector importance sampling.
+up fn ggx_sample_vndf(wo: la.Vec3, ax: f64, ay: f64, u1: f64, u2: f64) -> la.Vec3 {
+    let a_x = m.max_f64(ax, DELTA_ALPHA)
+    let a_y = m.max_f64(ay, DELTA_ALPHA)
+    let vh = la.vec3(a_x * wo.x, a_y * wo.y, wo.z).normalize()
+    let lensq = vh.x * vh.x + vh.y * vh.y
+    let t1 = if lensq > 1.0e-12 { la.vec3(-vh.y, vh.x, 0.0).scale(1.0 / m.sqrt(lensq)) } else { la.vec3(1.0, 0.0, 0.0) }
+    let t2 = vh.cross(t1)
+    let r = m.sqrt(col.clamp_f64(u1, 0.0, 0.9999999))
+    let phi = col.TWO_PI * u2
+    let p1 = r * m.cos(phi)
+    var p2 = r * m.sin(phi)
+    let s = 0.5 * (1.0 + vh.z)
+    p2 = (1.0 - s) * m.sqrt(m.max_f64(0.0, 1.0 - p1 * p1)) + s * p2
+    let nh = t1.scale(p1).add(t2.scale(p2)).add(vh.scale(m.sqrt(m.max_f64(0.0, 1.0 - p1 * p1 - p2 * p2))))
+    return la.vec3(a_x * nh.x, a_y * nh.y, m.max_f64(0.0, nh.z)).normalize()
+}
+
+/// OpenPBR §3.4 qualitative Oren-Nayar / Fujii rough diffuse BRDF (exact albedo/pi when sigma == 0).
+// Portsmouth, Kutz & Hill, EON (2024), directional albedo polynomial.
+// Use the analytic hemispherical average to compensate for missing energy.
+fn eon_loss(mu: f64, r: f64, a: f64) -> f64 {
+    let x = 1.0 - col.clamp_f64(mu,0.0,1.0)
+    let g = x * (0.0571085289 + x * (0.491881867 + x * (-0.332181442 + x * 0.0714429953)))
+    return m.max_f64(0.0,1.0 - a * (1.0 + r*g))
+}
+
+fn eon_channel(rho: f64, single: f64, multi: f64, loss: f64) -> f64 {
+    return rho * (single + multi*rho / m.max_f64(1.0e-8,1.0-rho*loss)) * col.INV_PI
+}
+
+up fn eval_rough_diffuse(albedo: col.Color3, roughness: f64, wo: la.Vec3, wi: la.Vec3) -> col.Color3 {
+    if wo.z <= 0.0 || wi.z <= 0.0 { return col.Color3 {} }
+    let r = col.clamp_f64(roughness,0.0,1.0)
+    if r < 1.0e-8 { return albedo.scale(col.INV_PI) }
+    let a = 1.0 / (1.0 + r*(0.5 - 2.0*col.INV_PI/3.0))
+    let avg = a*(1.0 + r*(2.0/3.0 - 28.0*col.INV_PI/15.0))
+    let q = wo.x*wi.x + wo.y*wi.y
+    let st = if q > 0.0 { q/m.max_f64(wo.z,wi.z) } else { q }
+    let single = a*(1.0 + r*st)
+    let multi = avg*eon_loss(wi.z,r,a)*eon_loss(wo.z,r,a)/(1.0-avg)
+    return col.rgb(eon_channel(albedo.r,single,multi,1.0-avg),
+        eon_channel(albedo.g,single,multi,1.0-avg),eon_channel(albedo.b,single,multi,1.0-avg))
+}
+
+/// Set the normal-incidence reflectivity before computing angular Fresnel and refraction.
+up fn modulated_ratio(eta: f64, weight: f64) -> f64 {
+    let e = col.clamp_f64((eta-1.0)/(eta+1.0)*m.sqrt(m.max_f64(0.0,weight)),-0.999999,0.999999)
+    return (1.0+e)/(1.0-e)
+}
+
+/// Charlie/Zeltner sheen (fuzz) microflake BRDF + directional albedo fit (OpenPBR §3.7).
+up fn fuzz_albedo(cos_theta: f64, roughness: f64) -> f64 {
+    let r = col.clamp_f64(roughness, 0.05, 1.0)
+    let c = col.clamp_f64(cos_theta, 0.0, 1.0)
+    let g = 1.0 - c
+    let base = 0.08 + 0.32 * r
+    return col.clamp_f64(base + (0.78 - base) * m.pow_f64(g, 2.2 + 1.5 * r), 0.0, 0.96)
+}
+
+up fn eval_fuzz_lobe(fuzz_color: col.Color3, roughness: f64, wo: la.Vec3, wi: la.Vec3) -> col.Color3 {
+    if wo.z <= 0.0 || wi.z <= 0.0 { return col.Color3 {} }
+    let hv = wo.add(wi)
+    let hlen2 = hv.dot(hv)
+    if hlen2 < 1.0e-12 { return col.Color3 {} }
+    let h = hv.scale(1.0 / m.sqrt(hlen2))
+    let r = col.clamp_f64(roughness, 0.05, 1.0)
+    let inv_r = 1.0 / (r * r)
+    let sin2_h = m.max_f64(0.0, 1.0 - h.z * h.z)
+    let d_charlie = (2.0 + inv_r) * m.pow_f64(sin2_h, 0.5 * inv_r) * (0.5 * col.INV_PI)
+    let vis = 1.0 / (4.0 * (wo.z + wi.z - wo.z * wi.z))
+    return fuzz_color.scale(d_charlie * vis)
+}
+
+/// Coat transmittance through a tinted coat slab along a refracted angle `cos_ext` (external angle).
+/// OpenPBR v1.1.2: `coat_color` is single-pass normal-incidence transmittance; reflection crosses
+/// the coat slab twice (inward + outward), transmission crosses once on the coat side!
+up fn coat_transmittance_one_way(coat_color: col.Color3, coat_weight: f64, coat_ior: f64, cos_ext: f64) -> col.Color3 {
+    if coat_weight <= 1.0e-9 { return col.gray(1.0) }
+    let c = col.clamp_f64(m.abs_f64(cos_ext), 1.0e-4, 1.0)
+    let sin2_t = (1.0 / (coat_ior * coat_ior)) * m.max_f64(0.0, 1.0 - c * c)
+    let cos_t = m.sqrt(m.max_f64(1.0e-4, 1.0 - sin2_t))
+    let inv_cos = col.clamp_f64(1.0 / cos_t, 1.0, 8.0)
+    let t_full = coat_color.pow_scalar(inv_cos)
+    return col.Color3.lerp(col.gray(1.0), t_full, coat_weight)
+}
+
+// -----------------------------------------------------------------------------
+// Medium Contract & Prepared BSDF
+
+up type MediumContract = {
+    active: bool = false,
+    thin_walled: bool = false,
+    sigma_a: col.Color3 = col.Color3 {},
+    sigma_s: col.Color3 = col.Color3 {},
+    anisotropy_g: f64 = 0.0,
+    ior_rgb: [3]f64 = [1.5, 1.5, 1.5],
+    sss_mfp: col.Color3 = col.Color3 {},
+}
+
+up type FeatureFlags = {
+    has_diffuse: bool = false,
+    has_metal: bool = false,
+    has_dielectric_spec: bool = false,
+    has_anisotropy: bool = false,
+    has_coat: bool = false,
+    has_fuzz: bool = false,
+    has_thin_film: bool = false,
+    has_transmission: bool = false,
+    has_subsurface: bool = false,
+    has_emission: bool = false,
+    is_thin_walled: bool = false,
+}
+
+up type PreparedBsdf = {
+    s: surf.Surface = surf.Surface {},
+    sp: col.ShadingPoint = col.ShadingPoint {},
+    wo_base: la.Vec3 = la.Vec3 {},
+    wo_coat: la.Vec3 = la.Vec3 {},
+    base_ax: f64 = 0.09,
+    base_ay: f64 = 0.09,
+    coat_ax: f64 = 0.0,
+    coat_ay: f64 = 0.0,
+    eta_i: f64 = 1.0,
+    eta_t: f64 = 1.5,
+    eta_coat: f64 = 1.6,
+    // Lobe sampling weights (sum to 1.0)
+    w_fuzz: f64 = 0.0,
+    w_coat: f64 = 0.0,
+    w_metal: f64 = 0.0,
+    w_spec_refl: f64 = 0.0,
+    w_spec_trans: f64 = 0.0,
+    w_diffuse: f64 = 0.0,
+    w_sss_trans: f64 = 0.0,
+    medium: MediumContract = MediumContract {},
+    features: FeatureFlags = FeatureFlags {},
+}
+
+up type EvalResult = {
+    f: col.Color3 = col.Color3 {},      // BSDF value f(wo, wi) (sr^-1)
+    f_cos: col.Color3 = col.Color3 {},  // f(wo, wi) * |dot(N, wi)|
+    pdf: f64 = 0.0,                     // full mixture solid-angle PDF
+    cosine: f64 = 0.0,
+}
+
+up type SampleResult = {
+    wi: la.Vec3 = la.Vec3 {},
+    f: col.Color3 = col.Color3 {},
+    f_cos: col.Color3 = col.Color3 {},
+    weight: col.Color3 = col.Color3 {}, // throughput contribution f_cos / pdf (or discrete weight for delta)
+    pdf: f64 = 0.0,                     // full mixture PDF (0 for delta!)
+    lobe_pdf: f64 = 0.0,                // conditional PDF of chosen lobe
+    delta_prob: f64 = 0.0,              // discrete selection probability for delta events
+    event_flags: u32 = 0,
+    is_delta: bool = false,
+    valid: bool = false,
+}
+
+up fn introspect(s: *surf.Surface) -> FeatureFlags {
+    return FeatureFlags {
+        has_diffuse: (1.0 - s.base_metalness) * (1.0 - s.transmission_weight) * (1.0 - s.subsurface_weight) * s.base_weight > 1.0e-6,
+        has_metal: s.base_metalness > 1.0e-6,
+        has_dielectric_spec: (1.0 - s.base_metalness) * s.specular_weight > 1.0e-6,
+        has_anisotropy: s.specular_roughness_anisotropy > 1.0e-4 || (s.coat_weight > 1.0e-6 && s.coat_roughness_anisotropy > 1.0e-4),
+        has_coat: s.coat_weight > 1.0e-6,
+        has_fuzz: s.fuzz_weight > 1.0e-6,
+        has_thin_film: s.thin_film_weight > 1.0e-6,
+        has_transmission: (1.0 - s.base_metalness) * s.transmission_weight > 1.0e-6,
+        has_subsurface: (1.0 - s.base_metalness) * (1.0 - s.transmission_weight) * s.subsurface_weight > 1.0e-6,
+        has_emission: s.emission_luminance > 1.0e-9 && s.emission_color.max_comp() > 1.0e-9,
+        is_thin_walled: s.geometry_thin_walled,
+    }
+}
+
+up fn emission(s: *surf.Surface) -> col.Color3 {
+    if s.emission_luminance <= 0.0 { return col.Color3 {} }
+    return s.emission_color.scale(s.emission_luminance)
+}
+
+/// Prepare a shading point & canonical OpenPBR Surface for evaluation and sampling.
+/// Zero heap allocations.
+// Outward EDF through the coat and fuzz. Direct-light visibility and AO
+// do not affect self-emission.
+up fn emitted(p: *PreparedBsdf) -> col.Color3 {
+    let e=emission(&p.s)
+    if !p.sp.front_facing || e.max_comp()<=0.0 { return e }
+    let c=m.max_f64(0.0001,p.wo_coat.z)
+    let tint=coat_transmittance_one_way(p.s.coat_color,p.s.coat_weight,p.eta_coat,c)
+    let coat=1.0-p.s.coat_weight*fresnel_dielectric(c,1.0,p.eta_coat)
+    let fuzz=1.0-p.s.fuzz_weight*fuzz_albedo(p.wo_base.z,p.s.fuzz_roughness)
+    return e.mul(tint).scale(coat*fuzz)
+}
+
+// Copy on compilation. Recompile after edits. The semantic key excludes
+// authoring presence bits and unused geometry defaults. Check equality on hits.
+up type CompiledSurface = {
+    surface:surf.Surface, features:FeatureFlags, key:u64=0,
+    base_alpha:[2]f64, coat_alpha:[2]f64,
+    coat_ior:f64, above:f64, spec_ior:f64,
+}
+fn fold(h:u64,v:f64) -> u64 {
+    return (h ^ (if v==0.0 {0 as u64} else {m.f64_to_bits(v)}))*%1099511628211
+}
+fn semantic_key(s:*surf.Surface) -> u64 {
+    var h:u64=1469598103934665603
+    loop i in 0..surf.PARAM_COUNT {
+        let d=surf.param_desc(i)
+        if d.ty==surf.ParamType.Float { h=fold(h,s.get_float(i)) }
+        if d.ty==surf.ParamType.Color3 {
+            let c=s.get_color(i)
+            h=fold(fold(fold(h,c.r),c.g),c.b)
+        }
+    }
+    h=fold(h,if s.geometry_thin_walled {1.0} else {0.0})
+    let active=[s.has_geometry_normal,s.has_geometry_coat_normal,s.has_geometry_tangent,s.has_geometry_coat_tangent]
+    let vectors=[s.geometry_normal,s.geometry_coat_normal,s.geometry_tangent,s.geometry_coat_tangent]
+    loop i in 0..4 {
+        h=fold(h,if active[i] {1.0} else {0.0})
+        if active[i] { let v=vectors[i]; h=fold(fold(fold(h,v.x),v.y),v.z) }
+    }
+    return h
+}
+fn derive(s:*surf.Surface) -> CompiledSurface {
+    let coat=m.max_f64(1.0001,s.coat_ior)
+    let above=1.0/(1.0-s.coat_weight+s.coat_weight/coat)
+    let eta=above*modulated_ratio(m.max_f64(0.0001,s.specular_ior)/above,s.specular_weight)
+    return CompiledSurface {surface:s.*,features:introspect(s),
+        base_alpha:ggx_alpha(s.specular_roughness,s.specular_roughness_anisotropy),
+        coat_alpha:ggx_alpha(s.coat_roughness,s.coat_roughness_anisotropy),
+        coat_ior:coat,above:above,spec_ior:eta}
+}
+up fn compile_surface(s:*surf.Surface) -> ?CompiledSurface {
+    if !surf.validate(s).valid { return null }
+    var c=derive(s)
+    c.key=semantic_key(s)
+    return c
+}
+
+// View direction, frames, medium distance and lobe sampling remain point-dependent.
+up fn prepare_compiled(c:*CompiledSurface,sp_in:col.ShadingPoint) -> PreparedBsdf {
+    let s_in=&c.surface
+    var sp = sp_in
+    // Honor explicit geometry_normal / tangent overrides if authored on Surface
+    if s_in.has_geometry_normal || s_in.has_geometry_tangent {
+        let n_eff = if s_in.has_geometry_normal { s_in.geometry_normal } else { sp.shading_frame.n }
+        let t_eff = if s_in.has_geometry_tangent { s_in.geometry_tangent } else { sp.shading_frame.t }
+        sp.shading_frame = col.frame_from_nt(n_eff, t_eff, sp.shading_frame.handedness)
+    }
+    if s_in.has_geometry_coat_normal || s_in.has_geometry_coat_tangent {
+        let cn = if s_in.has_geometry_coat_normal { s_in.geometry_coat_normal } else { sp.coat_frame.n }
+        let ct = if s_in.has_geometry_coat_tangent { s_in.geometry_coat_tangent } else { sp.coat_frame.t }
+        sp.coat_frame = col.frame_from_nt(cn, ct, sp.coat_frame.handedness)
+    }
+
+    let wo_b = sp.shading_frame.to_local(sp.wo)
+    let wo_c = sp.coat_frame.to_local(sp.wo)
+    let ba=c.base_alpha
+    let ca=c.coat_alpha
+    let coat_ior=c.coat_ior
+    let eta_above_base=c.above
+    let spec_ior=c.spec_ior
+    let eta_i = if sp.front_facing { eta_above_base } else { spec_ior }
+    let eta_t = if sp.front_facing { spec_ior } else { eta_above_base }
+
+    // Build MediumContract for thick transmission / volumetric subsurface
+    var med = MediumContract { thin_walled: s_in.geometry_thin_walled }
+    if !s_in.geometry_thin_walled && (s_in.transmission_weight > 1.0e-6 || s_in.subsurface_weight > 1.0e-6) {
+        med.active = true
+        med.ior_rgb = cauchy_ior_rgb(spec_ior, s_in.transmission_dispersion_scale, s_in.transmission_dispersion_abbe_number)
+        if s_in.transmission_depth > 1.0e-9 {
+            let d_m = s_in.transmission_depth * sp.unit_meters
+            let tc = s_in.transmission_color.clamp(1.0e-6, 1.0)
+            let sig_t = col.rgb(-m.ln(tc.r) / d_m, -m.ln(tc.g) / d_m, -m.ln(tc.b) / d_m)
+            med.sigma_s = s_in.transmission_scatter.scale(1.0 / d_m)
+            med.sigma_a = col.rgb(m.max_f64(0.0, sig_t.r - med.sigma_s.r), m.max_f64(0.0, sig_t.g - med.sigma_s.g), m.max_f64(0.0, sig_t.b - med.sigma_s.b))
+            med.anisotropy_g = s_in.transmission_scatter_anisotropy
+        }
+        if s_in.subsurface_weight > 1.0e-6 {
+            med.sss_mfp = s_in.subsurface_radius_scale.scale(s_in.subsurface_radius * sp.unit_meters)
+        }
+    }
+
+    // Lobe sampling probabilities proportional to expected energy
+    let fz_w = s_in.fuzz_weight * fuzz_albedo(m.max_f64(0.0, wo_b.z), s_in.fuzz_roughness) * s_in.fuzz_color.max_comp()
+    let fz_rem = 1.0 - s_in.fuzz_weight * fuzz_albedo(m.max_f64(0.0, wo_b.z), s_in.fuzz_roughness)
+    let f_coat = if sp.front_facing && s_in.coat_weight > 1.0e-6 { s_in.coat_weight * fresnel_dielectric(m.max_f64(0.0, wo_c.z), 1.0, coat_ior) } else { 0.0 }
+    let ct_rem = fz_rem * (1.0 - f_coat)
+
+    let metal = s_in.base_metalness
+    let diel = 1.0 - metal
+    let f_diel = fresnel_dielectric(m.max_f64(0.0, wo_b.z), eta_i, eta_t)
+    let trans_w = diel * s_in.transmission_weight
+    let opaque_diel = diel * (1.0 - s_in.transmission_weight)
+    let sss_w = opaque_diel * s_in.subsurface_weight
+    let diff_w = opaque_diel * (1.0 - s_in.subsurface_weight)
+
+    var p_fuzz  = fz_w
+    var p_coat  = fz_rem * f_coat
+    var p_metal = ct_rem * metal * col.clamp_f64(s_in.specular_weight,0.0,1.0) * m.max_f64(0.05, s_in.base_color.max_comp())
+    var p_spec  = ct_rem * diel * f_diel * m.max_f64(0.05, s_in.specular_color.max_comp())
+    // Macroscopic TIR need not hold on the visible microfacets. Keep
+    // a transmission proposal for a rough interface viewed from inside.
+    let rough_exit=eta_i>eta_t && !s_in.geometry_thin_walled && (ba[0]>=DELTA_ALPHA || ba[1]>=DELTA_ALPHA)
+    let proposal=if rough_exit {m.max_f64(0.1,1.0-f_diel)} else {1.0-f_diel}
+    var p_trans = ct_rem * trans_w * proposal * m.max_f64(0.05, s_in.transmission_color.max_comp())
+    var p_diff  = ct_rem * (diff_w * m.max_f64(0.05, s_in.base_color.max_comp()) * s_in.base_weight + sss_w * (if s_in.geometry_thin_walled { 0.5 * (1.0 - s_in.subsurface_scatter_anisotropy) } else { 1.0 }) * m.max_f64(0.05, s_in.subsurface_color.max_comp())) * (1.0 - f_diel)
+    var p_ssst  = if s_in.geometry_thin_walled && sss_w > 1.0e-6 { ct_rem * sss_w * 0.5 * (1.0 + s_in.subsurface_scatter_anisotropy) * m.max_f64(0.05, s_in.subsurface_color.max_comp()) * (1.0 - f_diel) } else { 0.0 }
+
+    let sum = p_fuzz + p_coat + p_metal + p_spec + p_trans + p_diff + p_ssst
+    if sum > 1.0e-12 {
+        let inv = 1.0 / sum
+        p_fuzz *= inv; p_coat *= inv; p_metal *= inv; p_spec *= inv; p_trans *= inv; p_diff *= inv; p_ssst *= inv
+    } else {
+        p_diff = 1.0
+    }
+
+    return PreparedBsdf {
+        s: s_in.*, sp: sp, wo_base: wo_b, wo_coat: wo_c,
+        base_ax: ba[0], base_ay: ba[1], coat_ax: ca[0], coat_ay: ca[1],
+        eta_i: eta_i, eta_t: eta_t, eta_coat: coat_ior,
+        w_fuzz: p_fuzz, w_coat: p_coat, w_metal: p_metal, w_spec_refl: p_spec,
+        w_spec_trans: p_trans, w_diffuse: p_diff, w_sss_trans: p_ssst,
+        medium: med, features: c.features,
+    }
+}
+
+up fn prepare(s_in:*surf.Surface,sp_in:col.ShadingPoint) -> PreparedBsdf {
+    let derived=derive(s_in)
+    return prepare_compiled(&derived,sp_in)
+}
+
+/// Evaluate the full layered OpenPBR v1.1.2 BSDF `f(wo, wi)` and mixture PDF.
+/// Handles zero-length half-vectors safely (returns zero cleanly without NaN).
+up fn evaluate(p: *PreparedBsdf, wi_world: la.Vec3) -> EvalResult {
+    if !col.vec3_is_finite(wi_world) || wi_world.dot(wi_world) < 1.0e-12 { return EvalResult {} }
+    let wi_w = wi_world.normalize()
+    let wi_b = p.sp.shading_frame.to_local(wi_w)
+    let wi_c = p.sp.coat_frame.to_local(wi_w)
+    let wo_b = p.wo_base
+    let wo_c = p.wo_coat
+
+    let cos_o = wo_b.z
+    let cos_i = wi_b.z
+    if cos_o <= 1.0e-7 || m.abs_f64(cos_i) <= 1.0e-7 { return EvalResult {} }
+    let same_hemi = cos_i > 0.0
+
+    var total_f = col.Color3 {}
+    var total_pdf: f64 = 0.0
+
+    // --- Layer 1: Topmost Fuzz (Charlie sheen + albedo-scaling energy conservation) ---
+    var fz_atten = 1.0
+    if p.s.fuzz_weight > 1.0e-6 {
+        let e_o = fuzz_albedo(cos_o, p.s.fuzz_roughness)
+        let e_i = if same_hemi { fuzz_albedo(cos_i, p.s.fuzz_roughness) } else { 0.0 }
+        fz_atten = 1.0 - p.s.fuzz_weight * m.max_f64(e_o, e_i)
+        if same_hemi {
+            let f_fz = eval_fuzz_lobe(p.s.fuzz_color, p.s.fuzz_roughness, wo_b, wi_b).scale(p.s.fuzz_weight)
+            total_f = total_f.add(f_fz)
+            total_pdf += p.w_fuzz * (cos_i * col.INV_PI)
+        }
+    }
+
+    // --- Layer 2: Clear Coat (independent coat frame, inward+outward transmittance) ---
+    var coat_atten = col.gray(1.0)
+    if p.s.coat_weight > 1.0e-6 && p.sp.front_facing {
+        let c_o = m.max_f64(1.0e-4, wo_c.z)
+        let f_co = fresnel_dielectric(c_o, 1.0, p.eta_coat)
+        let t_out = coat_transmittance_one_way(p.s.coat_color, p.s.coat_weight, p.eta_coat, c_o)
+        if same_hemi && wi_c.z > 1.0e-7 {
+            let f_ci = fresnel_dielectric(wi_c.z, 1.0, p.eta_coat)
+            let t_in = coat_transmittance_one_way(p.s.coat_color, p.s.coat_weight, p.eta_coat, wi_c.z)
+            // Reflection from base crosses coat BOTH inward and outward (v1.1.2)!
+            let refl_t = 1.0 - p.s.coat_weight * m.max_f64(f_co, f_ci)
+            coat_atten = t_in.mul(t_out).scale(refl_t)
+            // Coat specular lobe (skip continuous eval if delta smooth)
+            if p.coat_ax >= DELTA_ALPHA || p.coat_ay >= DELTA_ALPHA {
+                let hc = wo_c.add(wi_c)
+                let hcl2 = hc.dot(hc)
+                if hcl2 > 1.0e-12 {
+                    let h = hc.scale(1.0 / m.sqrt(hcl2))
+                    let vh = m.max_f64(0.0, wo_c.dot(h))
+                    let f_h = fresnel_dielectric(vh, 1.0, p.eta_coat)
+                    let d = ggx_d_aniso(h, p.coat_ax, p.coat_ay)
+                    let g2 = ggx_g2_aniso(wo_c, wi_c, p.coat_ax, p.coat_ay)
+                    let g1 = ggx_g1_aniso(wo_c, p.coat_ax, p.coat_ay)
+                    let coat_val = p.s.coat_weight * f_h * d * g2 / (4.0 * c_o * wi_c.z)
+                    total_f = total_f.add(col.gray(coat_val * fz_atten))
+                    total_pdf += p.w_coat * (g1 * d / (4.0 * c_o))
+                }
+            }
+        } else {
+            // Transmission crosses coat ONCE on the coat side!
+            coat_atten = t_out.scale(1.0 - p.s.coat_weight * f_co)
+        }
+    }
+
+    let base_scale = coat_atten.scale(fz_atten)
+
+    // --- Layer 3: Base (Metal + Dielectric Specular + Thin Film + Diffuse / Subsurface / Transmission) ---
+    let metal = p.s.base_metalness
+    let diel = 1.0 - metal
+    let is_smooth_base = p.base_ax < DELTA_ALPHA && p.base_ay < DELTA_ALPHA
+
+    if same_hemi {
+        let hb = wo_b.add(wi_b)
+        let hbl2 = hb.dot(hb)
+        if hbl2 > 1.0e-12 {
+            let h = hb.scale(1.0 / m.sqrt(hbl2))
+            let vh = m.max_f64(0.0, wo_b.dot(h))
+
+            // 3a. Conductor (Metal)
+            if metal > 1.0e-6 && !is_smooth_base {
+                var f_m = fresnel_conductor_f82(vh, p.s.base_color.scale(p.s.base_weight), p.s.specular_color, p.s.specular_weight)
+                if p.s.thin_film_weight > 1.0e-6 {
+                    let tf = thin_film_fresnel(vh, p.eta_i, p.s.thin_film_ior, p.s.thin_film_thickness, p.s.base_color.scale(p.s.base_weight))
+                    f_m = col.Color3.lerp(f_m, tf.scale(col.clamp_f64(p.s.specular_weight,0.0,1.0)), p.s.thin_film_weight)
+                }
+                let d = ggx_d_aniso(h, p.base_ax, p.base_ay)
+                let g2 = ggx_g2_aniso(wo_b, wi_b, p.base_ax, p.base_ay)
+                let g1 = ggx_g1_aniso(wo_b, p.base_ax, p.base_ay)
+                let m_brdf = f_m.scale(metal * d * g2 / (4.0 * cos_o * cos_i))
+                total_f = total_f.add(m_brdf.mul(base_scale))
+                total_pdf += p.w_metal * (g1 * d / (4.0 * cos_o))
+            }
+
+            // 3b. Dielectric specular reflection
+            if diel > 1.0e-6 && p.s.specular_weight > 1.0e-6 && !is_smooth_base {
+                let f_d_s = fresnel_dielectric(vh, p.eta_i, p.eta_t)
+                var f_d = p.s.specular_color.scale(f_d_s)
+                if p.s.thin_film_weight > 1.0e-6 {
+                    let f0_d = fresnel_dielectric(1.0, p.eta_i, p.eta_t)
+                    let tf = thin_film_fresnel(vh, p.eta_i, p.s.thin_film_ior, p.s.thin_film_thickness, col.gray(f0_d))
+                    f_d = col.Color3.lerp(f_d, tf.mul(p.s.specular_color), p.s.thin_film_weight)
+                }
+                let d = ggx_d_aniso(h, p.base_ax, p.base_ay)
+                let g2 = ggx_g2_aniso(wo_b, wi_b, p.base_ax, p.base_ay)
+                let g1 = ggx_g1_aniso(wo_b, p.base_ax, p.base_ay)
+                let s_brdf = f_d.scale(diel * d * g2 / (4.0 * cos_o * cos_i))
+                total_f = total_f.add(s_brdf.mul(base_scale))
+                total_pdf += p.w_spec_refl * (g1 * d / (4.0 * cos_o))
+            }
+        }
+
+        // 3c. Diffuse + Subsurface reflection (attenuated by dielectric Fresnel & coat darkening)
+        let opaque_diel = diel * (1.0 - p.s.transmission_weight)
+        if opaque_diel > 1.0e-6 {
+            let f_o = fresnel_dielectric(cos_o, p.eta_i, p.eta_t)
+            let f_i = fresnel_dielectric(cos_i, p.eta_i, p.eta_t)
+            let d_trans = (1.0 - m.max_f64(f_o, f_i))
+            // OpenPBR §3.6 coat darkening via internal diffuse reflection under coat
+            let kr = 1.0 - (1.0 - fresnel_dielectric(1.0, 1.0, p.eta_coat)) / (p.eta_coat * p.eta_coat)
+            let diff_alb = p.s.base_color.scale(p.s.base_weight)
+            let dark_r = (1.0 - kr) / (1.0 - kr * diff_alb.r)
+            let dark_g = (1.0 - kr) / (1.0 - kr * diff_alb.g)
+            let dark_b = (1.0 - kr) / (1.0 - kr * diff_alb.b)
+            let dark_c = col.Color3.lerp(col.gray(1.0), col.rgb(dark_r, dark_g, dark_b), p.s.coat_weight * p.s.coat_darkening)
+
+            let diff_w = opaque_diel * (1.0 - p.s.subsurface_weight)
+            if diff_w > 1.0e-6 {
+                let fd = eval_rough_diffuse(p.s.base_color, p.s.base_diffuse_roughness, wo_b, wi_b).scale(p.s.base_weight * diff_w * d_trans).mul(dark_c)
+                total_f = total_f.add(fd.mul(base_scale))
+            }
+            let sss_w = opaque_diel * p.s.subsurface_weight
+            if sss_w > 1.0e-6 {
+                // OpenPBR v1.1.2 (#321): thin-walled subsurface applies subsurface_color ONCE!
+                let refl_frac = if p.s.geometry_thin_walled { 0.5 * (1.0 - p.s.subsurface_scatter_anisotropy) } else { 1.0 }
+                let f_sss = p.s.subsurface_color.scale(col.INV_PI * sss_w * refl_frac * d_trans).mul(dark_c)
+                total_f = total_f.add(f_sss.mul(base_scale))
+            }
+            total_pdf += p.w_diffuse * (cos_i * col.INV_PI)
+        }
+    } else {
+        // Opposite hemisphere: Transmission & Thin-walled Subsurface transmission!
+        let abs_ci = -cos_i
+        let f_o = fresnel_dielectric(cos_o, p.eta_i, p.eta_t)
+        // 3d. Thin-walled Subsurface diffuse transmission (single application of subsurface_color!)
+        let sss_w = diel * (1.0 - p.s.transmission_weight) * p.s.subsurface_weight
+        if p.s.geometry_thin_walled && sss_w > 1.0e-6 {
+            let trans_frac = 0.5 * (1.0 + p.s.subsurface_scatter_anisotropy)
+            let f_ssst = p.s.subsurface_color.scale(col.INV_PI * sss_w * trans_frac * (1.0 - f_o))
+            total_f = total_f.add(f_ssst.mul(base_scale))
+            total_pdf += p.w_sss_trans * (abs_ci * col.INV_PI)
+        }
+        // 3e. Glossy Dielectric Transmission (Walter et al. rough refraction; smooth handled as delta in sample)
+        let trans_w = diel * p.s.transmission_weight
+        if trans_w > 1.0e-6 && !is_smooth_base && (p.s.geometry_thin_walled || m.abs_f64(p.eta_i-p.eta_t)>1.0e-9) {
+            if p.s.geometry_thin_walled {
+                // Thin-walled glossy transmission mirrors wi across tangent plane
+                let wi_flip = la.vec3(wi_b.x, wi_b.y, abs_ci)
+                let hv = wo_b.add(wi_flip)
+                let hl2 = hv.dot(hv)
+                if hl2 > 1.0e-12 {
+                    let h = hv.scale(1.0 / m.sqrt(hl2))
+                    let d = ggx_d_aniso(h, p.base_ax, p.base_ay)
+                    let g2 = ggx_g2_aniso(wo_b, wi_flip, p.base_ax, p.base_ay)
+                    let g1 = ggx_g1_aniso(wo_b, p.base_ax, p.base_ay)
+                    let ft = p.s.transmission_color.scale(trans_w * (1.0 - f_o) * d * g2 / (4.0 * cos_o * abs_ci))
+                    total_f = total_f.add(ft.mul(base_scale))
+                    total_pdf += p.w_spec_trans * (g1 * d / (4.0 * cos_o))
+                }
+            } else {
+                // Thick Walter et al. rough dielectric refraction
+                let ht_raw = wo_b.scale(p.eta_i).add(wi_b.scale(p.eta_t))
+                let ht_len2 = ht_raw.dot(ht_raw)
+                if ht_len2 > 1.0e-12 {
+                    var ht = ht_raw.scale(-1.0 / m.sqrt(ht_len2))
+                    if ht.z < 0.0 { ht = ht.scale(-1.0) }
+                    let vdh = wo_b.dot(ht)
+                    let ldh = wi_b.dot(ht)
+                    // The VNDF only samples facets facing the outgoing ray.
+                    // The opposite sign pair is a back face, even if the
+                    // refractive Jacobian happens to be finite.
+                    if vdh > 0.0 && ldh < 0.0 {
+                        let f_h = fresnel_dielectric(m.abs_f64(vdh), p.eta_i, p.eta_t)
+                        let d = ggx_d_aniso(ht, p.base_ax, p.base_ay)
+                        let g2 = ggx_g2_aniso(wo_b, la.vec3(wi_b.x, wi_b.y, abs_ci), p.base_ax, p.base_ay)
+                        let g1 = ggx_g1_aniso(wo_b, p.base_ax, p.base_ay)
+                        let denom_sq = (p.eta_i * vdh + p.eta_t * ldh) * (p.eta_i * vdh + p.eta_t * ldh)
+                        if denom_sq > 1.0e-12 {
+                            let jac = (p.eta_t * p.eta_t * m.abs_f64(ldh)) / denom_sq
+                            let tint = if p.s.transmission_depth > 1.0e-9 { col.gray(1.0) } else { p.s.transmission_color }
+                            let ft = tint.scale(trans_w * (1.0 - f_h) * d * g2 * m.abs_f64(vdh) * jac / (cos_o * abs_ci))
+                            total_f = total_f.add(ft.mul(base_scale))
+                            total_pdf += p.w_spec_trans * (g1 * d * m.abs_f64(vdh) * jac / cos_o)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let abs_cos = m.abs_f64(cos_i)
+    return EvalResult { f: total_f, f_cos: total_f.scale(abs_cos), pdf: total_pdf, cosine: abs_cos }
+}
+
+up fn pdf(p: *PreparedBsdf, wi_world: la.Vec3) -> f64 {
+    return evaluate(p, wi_world).pdf
+}
+
+fn sample_cosine_hemi(u1: f64, u2: f64) -> la.Vec3 {
+    let r = m.sqrt(col.clamp_f64(u1, 0.0, 0.9999999))
+    let phi = col.TWO_PI * u2
+    let x = r * m.cos(phi)
+    let y = r * m.sin(phi)
+    let z = m.sqrt(m.max_f64(0.0, 1.0 - x * x - y * y))
+    return la.vec3(x, y, z)
+}
+
+/// Importance sample the prepared OpenPBR BSDF using caller-supplied uniform randoms `u_lobe, u1, u2` in `[0, 1)`.
+up fn sample(p: *PreparedBsdf, u_lobe: f64, u1: f64, u2: f64) -> SampleResult {
+    let wo_b = p.wo_base
+    let wo_c = p.wo_coat
+    if wo_b.z <= 1.0e-7 { return SampleResult {} }
+
+    let is_smooth_base = p.base_ax < DELTA_ALPHA && p.base_ay < DELTA_ALPHA
+    let is_smooth_coat = p.coat_ax < DELTA_ALPHA && p.coat_ay < DELTA_ALPHA
+
+    // Precompute upper-layer attenuation for smooth delta base events (fuzz + coat in/out!)
+    let fz_a_delta = if p.s.fuzz_weight > 1.0e-6 { 1.0 - p.s.fuzz_weight * fuzz_albedo(wo_b.z, p.s.fuzz_roughness) } else { 1.0 }
+    var ct_refl_delta = col.gray(1.0)
+    var ct_trans_delta = col.gray(1.0)
+    if p.s.coat_weight > 1.0e-6 && p.sp.front_facing {
+        let c_o = m.max_f64(1.0e-4, wo_c.z)
+        let f_co = fresnel_dielectric(c_o, 1.0, p.eta_coat)
+        let t_one = coat_transmittance_one_way(p.s.coat_color, p.s.coat_weight, p.eta_coat, c_o)
+        let r_t = 1.0 - p.s.coat_weight * f_co
+        ct_refl_delta = t_one.mul(t_one).scale(r_t)
+        ct_trans_delta = t_one.scale(r_t)
+    }
+    let delta_refl_scale = ct_refl_delta.scale(fz_a_delta)
+    let delta_trans_scale = ct_trans_delta.scale(fz_a_delta)
+
+    var cdf = p.w_fuzz
+    // 1. Fuzz
+    if u_lobe < cdf && p.w_fuzz > 1.0e-9 {
+        let wi_l = sample_cosine_hemi(u1, u2)
+        let wi_w = p.sp.shading_frame.to_world(wi_l)
+        let ev = evaluate(p, wi_w)
+        if ev.pdf <= 1.0e-12 { return SampleResult {} }
+        return SampleResult {
+            wi: wi_w, f: ev.f, f_cos: ev.f_cos, weight: ev.f_cos.scale(1.0 / ev.pdf),
+            pdf: ev.pdf, lobe_pdf: wi_l.z * col.INV_PI, event_flags: EV_FUZZ, valid: true,
+        }
+    }
+    // 2. Coat
+    cdf += p.w_coat
+    if u_lobe < cdf && p.w_coat > 1.0e-9 {
+        if is_smooth_coat {
+            let wi_cl = la.vec3(-wo_c.x, -wo_c.y, wo_c.z).normalize()
+            let wi_w = p.sp.coat_frame.to_world(wi_cl)
+            let f_c = fresnel_dielectric(wo_c.z, 1.0, p.eta_coat) * p.s.coat_weight
+            let fz_a = 1.0 - p.s.fuzz_weight * fuzz_albedo(wo_b.z, p.s.fuzz_roughness)
+            let w_val = col.gray((f_c * fz_a) / p.w_coat)
+            return SampleResult {
+                wi: wi_w, f: col.Color3 {}, f_cos: col.Color3 {}, weight: w_val,
+                pdf: 0.0, lobe_pdf: 0.0, delta_prob: p.w_coat,
+                event_flags: EV_COAT | EV_DELTA, is_delta: true, valid: true,
+            }
+        }
+        let h = ggx_sample_vndf(wo_c, p.coat_ax, p.coat_ay, u1, u2)
+        let wi_cl = h.scale(2.0 * wo_c.dot(h)).sub(wo_c).normalize()
+        if wi_cl.z <= 1.0e-7 { return SampleResult {} }
+        let wi_w = p.sp.coat_frame.to_world(wi_cl)
+        let ev = evaluate(p, wi_w)
+        if ev.pdf <= 1.0e-12 { return SampleResult {} }
+        let lpdf = ggx_g1_aniso(wo_c, p.coat_ax, p.coat_ay) * ggx_d_aniso(h, p.coat_ax, p.coat_ay) / (4.0 * wo_c.z)
+        return SampleResult {
+            wi: wi_w, f: ev.f, f_cos: ev.f_cos, weight: ev.f_cos.scale(1.0 / ev.pdf),
+            pdf: ev.pdf, lobe_pdf: lpdf, event_flags: EV_COAT, valid: true,
+        }
+    }
+    // 3. Metal
+    cdf += p.w_metal
+    if u_lobe < cdf && p.w_metal > 1.0e-9 {
+        if is_smooth_base {
+            let wi_l = la.vec3(-wo_b.x, -wo_b.y, wo_b.z).normalize()
+            let wi_w = p.sp.shading_frame.to_world(wi_l)
+            let base = p.s.base_color.scale(p.s.base_weight)
+            var f_m = fresnel_conductor_f82(wo_b.z,base,p.s.specular_color,p.s.specular_weight)
+            if p.s.thin_film_weight>0.0 {
+                let film=thin_film_fresnel(wo_b.z,p.eta_i,p.s.thin_film_ior,p.s.thin_film_thickness,base)
+                f_m=col.Color3.lerp(f_m,film.scale(col.clamp_f64(p.s.specular_weight,0.0,1.0)),p.s.thin_film_weight)
+            }
+            return SampleResult {
+                wi: wi_w, weight: f_m.mul(delta_refl_scale).scale(p.s.base_metalness / p.w_metal),
+                pdf: 0.0, lobe_pdf: 0.0, delta_prob: p.w_metal,
+                event_flags: EV_SPEC_REFL | EV_DELTA, is_delta: true, valid: true,
+            }
+        }
+        let h = ggx_sample_vndf(wo_b, p.base_ax, p.base_ay, u1, u2)
+        let wi_l = h.scale(2.0 * wo_b.dot(h)).sub(wo_b).normalize()
+        if wi_l.z <= 1.0e-7 { return SampleResult {} }
+        let wi_w = p.sp.shading_frame.to_world(wi_l)
+        let ev = evaluate(p, wi_w)
+        if ev.pdf <= 1.0e-12 { return SampleResult {} }
+        let lpdf = ggx_g1_aniso(wo_b, p.base_ax, p.base_ay) * ggx_d_aniso(h, p.base_ax, p.base_ay) / (4.0 * wo_b.z)
+        return SampleResult {
+            wi: wi_w, f: ev.f, f_cos: ev.f_cos, weight: ev.f_cos.scale(1.0 / ev.pdf),
+            pdf: ev.pdf, lobe_pdf: lpdf, event_flags: EV_SPEC_REFL, valid: true,
+        }
+    }
+    // 4. Dielectric Specular Reflection
+    cdf += p.w_spec_refl
+    if u_lobe < cdf && p.w_spec_refl > 1.0e-9 {
+        if is_smooth_base {
+            let wi_l = la.vec3(-wo_b.x, -wo_b.y, wo_b.z).normalize()
+            let wi_w = p.sp.shading_frame.to_world(wi_l)
+            let fd = fresnel_dielectric(wo_b.z, p.eta_i, p.eta_t)
+            var color=p.s.specular_color.scale(fd)
+            if p.s.thin_film_weight>0.0 {
+                let film=thin_film_fresnel(wo_b.z,p.eta_i,p.s.thin_film_ior,p.s.thin_film_thickness,col.gray(fresnel_dielectric(1.0,p.eta_i,p.eta_t)))
+                color=col.Color3.lerp(color,film.mul(p.s.specular_color),p.s.thin_film_weight)
+            }
+            return SampleResult {
+                wi: wi_w, weight: color.mul(delta_refl_scale).scale((1.0 - p.s.base_metalness) / p.w_spec_refl),
+                pdf: 0.0, lobe_pdf: 0.0, delta_prob: p.w_spec_refl,
+                event_flags: EV_SPEC_REFL | EV_DELTA, is_delta: true, valid: true,
+            }
+        }
+        let h = ggx_sample_vndf(wo_b, p.base_ax, p.base_ay, u1, u2)
+        let wi_l = h.scale(2.0 * wo_b.dot(h)).sub(wo_b).normalize()
+        if wi_l.z <= 1.0e-7 { return SampleResult {} }
+        let wi_w = p.sp.shading_frame.to_world(wi_l)
+        let ev = evaluate(p, wi_w)
+        if ev.pdf <= 1.0e-12 { return SampleResult {} }
+        let lpdf = ggx_g1_aniso(wo_b, p.base_ax, p.base_ay) * ggx_d_aniso(h, p.base_ax, p.base_ay) / (4.0 * wo_b.z)
+        return SampleResult {
+            wi: wi_w, f: ev.f, f_cos: ev.f_cos, weight: ev.f_cos.scale(1.0 / ev.pdf),
+            pdf: ev.pdf, lobe_pdf: lpdf, event_flags: EV_SPEC_REFL, valid: true,
+        }
+    }
+    // 5. Dielectric Transmission (thick refraction + TIR, or thin-walled straight-through)
+    cdf += p.w_spec_trans
+    if u_lobe < cdf && p.w_spec_trans > 1.0e-9 {
+        if is_smooth_base || (!p.s.geometry_thin_walled && m.abs_f64(p.eta_i-p.eta_t)<=1.0e-9) {
+            if p.s.geometry_thin_walled {
+                let wi_l = la.vec3(-wo_b.x, -wo_b.y, -wo_b.z).normalize()
+                let wi_w = p.sp.shading_frame.to_world(wi_l)
+                let fd = fresnel_dielectric(wo_b.z, p.eta_i, p.eta_t)
+                let tw = (1.0 - p.s.base_metalness) * p.s.transmission_weight * (1.0 - fd)
+                return SampleResult {
+                    wi: wi_w, weight: p.s.transmission_color.mul(delta_trans_scale).scale(tw / p.w_spec_trans),
+                    pdf: 0.0, lobe_pdf: 0.0, delta_prob: p.w_spec_trans,
+                    event_flags: EV_SPEC_TRANS | EV_DELTA, is_delta: true, valid: true,
+                }
+            }
+            let rr = refract_local(wo_b, la.vec3(0.0, 0.0, 1.0), p.eta_i, p.eta_t)
+            if rr.tir {
+                let wi_l = la.vec3(-wo_b.x, -wo_b.y, wo_b.z).normalize()
+                return SampleResult {
+                    wi: p.sp.shading_frame.to_world(wi_l),
+                    weight: delta_refl_scale.scale((1.0 - p.s.base_metalness) * p.s.transmission_weight / p.w_spec_trans),
+                    pdf: 0.0, lobe_pdf: 0.0, delta_prob: p.w_spec_trans,
+                    event_flags: EV_SPEC_REFL | EV_DELTA | EV_TIR, is_delta: true, valid: true,
+                }
+            }
+            let fd = fresnel_dielectric(wo_b.z, p.eta_i, p.eta_t)
+            let tint = if p.s.transmission_depth > 1.0e-9 { col.gray(1.0) } else { p.s.transmission_color }
+            let tw = (1.0 - p.s.base_metalness) * p.s.transmission_weight * (1.0 - fd)
+            return SampleResult {
+                wi: p.sp.shading_frame.to_world(rr.wt), weight: tint.mul(delta_trans_scale).scale(tw / p.w_spec_trans),
+                pdf: 0.0, lobe_pdf: 0.0, delta_prob: p.w_spec_trans,
+                event_flags: EV_SPEC_TRANS | EV_DELTA, is_delta: true, valid: true,
+            }
+        }
+        let h = ggx_sample_vndf(wo_b, p.base_ax, p.base_ay, u1, u2)
+        if p.s.geometry_thin_walled {
+            let wi_r = h.scale(2.0 * wo_b.dot(h)).sub(wo_b).normalize()
+            if wi_r.z <= 1.0e-7 { return SampleResult {} }
+            let wi_l = la.vec3(wi_r.x, wi_r.y, -wi_r.z)
+            let wi_w = p.sp.shading_frame.to_world(wi_l)
+            let ev = evaluate(p, wi_w)
+            if ev.pdf <= 1.0e-12 { return SampleResult {} }
+            let lpdf = ggx_g1_aniso(wo_b, p.base_ax, p.base_ay) * ggx_d_aniso(h, p.base_ax, p.base_ay) / (4.0 * wo_b.z)
+            return SampleResult {
+                wi: wi_w, f: ev.f, f_cos: ev.f_cos, weight: ev.f_cos.scale(1.0 / ev.pdf),
+                pdf: ev.pdf, lobe_pdf: lpdf, event_flags: EV_SPEC_TRANS, valid: true,
+            }
+        }
+        let rr = refract_local(wo_b, h, p.eta_i, p.eta_t)
+        if rr.tir || rr.wt.z >= -1.0e-7 { return SampleResult {} }
+        let wi_w = p.sp.shading_frame.to_world(rr.wt)
+        let ev = evaluate(p, wi_w)
+        if ev.pdf <= 1.0e-12 { return SampleResult {} }
+        return SampleResult {
+            wi: wi_w, f: ev.f, f_cos: ev.f_cos, weight: ev.f_cos.scale(1.0 / ev.pdf),
+            pdf: ev.pdf, lobe_pdf: ev.pdf / p.w_spec_trans, event_flags: EV_SPEC_TRANS, valid: true,
+        }
+    }
+    // 6. Thin-walled Subsurface transmission
+    cdf += p.w_sss_trans
+    if u_lobe < cdf && p.w_sss_trans > 1.0e-9 {
+        let wi_u = sample_cosine_hemi(u1, u2)
+        let wi_l = la.vec3(wi_u.x, wi_u.y, -wi_u.z)
+        let wi_w = p.sp.shading_frame.to_world(wi_l)
+        let ev = evaluate(p, wi_w)
+        if ev.pdf <= 1.0e-12 { return SampleResult {} }
+        return SampleResult {
+            wi: wi_w, f: ev.f, f_cos: ev.f_cos, weight: ev.f_cos.scale(1.0 / ev.pdf),
+            pdf: ev.pdf, lobe_pdf: wi_u.z * col.INV_PI, event_flags: EV_SUBSURFACE, valid: true,
+        }
+    }
+    // 7. Diffuse / Subsurface reflection
+    let wi_l = sample_cosine_hemi(u1, u2)
+    let wi_w = p.sp.shading_frame.to_world(wi_l)
+    let ev = evaluate(p, wi_w)
+    if ev.pdf <= 1.0e-12 { return SampleResult {} }
+    return SampleResult {
+        wi: wi_w, f: ev.f, f_cos: ev.f_cos, weight: ev.f_cos.scale(1.0 / ev.pdf),
+        pdf: ev.pdf, lobe_pdf: wi_l.z * col.INV_PI, event_flags: EV_DIFFUSE, valid: true,
+    }
+}
+
+/// Reference BSDF with the raster roughness floors. Useful for isolating
+/// footprint error. Retains CPU transmission and does not model raster
+/// coverage, screen-space transport or the optional multiple-scatter lobe.
+up fn eval_realtime_approx(p: *PreparedBsdf, wi_world: la.Vec3, light_energy: col.Color3) -> col.Color3 {
+    // Use the reference lobe evaluation with the finite highlight footprint of the raster path.
+    var raster = p.*
+    let ba = ggx_alpha(m.max_f64(0.055,p.s.specular_roughness),p.s.specular_roughness_anisotropy)
+    let ca = ggx_alpha(m.max_f64(0.045,p.s.coat_roughness),p.s.coat_roughness_anisotropy)
+    raster.base_ax = ba[0]; raster.base_ay = ba[1]
+    raster.coat_ax = ca[0]; raster.coat_ay = ca[1]
+    return evaluate(&raster,wi_world).f_cos.mul(light_energy)
+}
+
+/// Finite-thickness dielectric slab transport consumer (front interface -> Beer-Lambert medium -> back interface).
+/// Exercises thick transmission, refraction, TIR, dispersion and slab thickness directly on CPU!
+up type SlabResult = {
+    reflected: col.Color3 = col.Color3 {},
+    transmitted: col.Color3 = col.Color3 {},
+    tir_back: bool = false,
+}
+
+up fn eval_slab_transport(s: *surf.Surface, cos_i: f64, thickness_m: f64) -> SlabResult {
+    let ci = col.clamp_f64(cos_i, 1.0e-4, 1.0)
+    let iors = cauchy_ior_rgb(modulated_ratio(s.specular_ior,s.specular_weight), s.transmission_dispersion_scale, s.transmission_dispersion_abbe_number)
+    let sin2_i = m.max_f64(0.0, 1.0 - ci * ci)
+    var refl: [3]f64 = [0.0, 0.0, 0.0]
+    var tran: [3]f64 = [0.0, 0.0, 0.0]
+    let tc = [s.transmission_color.r, s.transmission_color.g, s.transmission_color.b]
+    let scatter = [s.transmission_scatter.r,s.transmission_scatter.g,s.transmission_scatter.b]
+    loop k in 0..3 {
+        let eta = iors[k]
+        let f1 = fresnel_dielectric(ci, 1.0, eta)
+        let sin2_t = sin2_i / (eta * eta)
+        let cos_t = m.sqrt(m.max_f64(1.0e-6, 1.0 - sin2_t))
+        let path_len = m.max_f64(0.0,thickness_m) / cos_t
+        let atten = if s.transmission_depth > 1.0e-9 {
+            let extinction=m.max_f64(-m.ln(m.max_f64(1.0e-12,tc[k])),scatter[k])
+            m.exp(-extinction*path_len/s.transmission_depth)
+        } else {
+            tc[k]
+        }
+        let f2 = fresnel_dielectric(cos_t, eta, 1.0)
+        // Sum all incoherent internal reflections of the parallel interfaces.
+        let inv=1.0/m.max_f64(1.0e-12,1.0-f2*f2*atten*atten)
+        tran[k] = (1.0-f1)*atten*(1.0-f2)*inv
+        refl[k] = f1+tran[k]*atten*f2
+    }
+    return SlabResult {
+        reflected: col.rgb(refl[0], refl[1], refl[2]),
+        transmitted: col.rgb(tran[0], tran[1], tran[2]),
+        tir_back: false,
+    }
+}
+
+// Radiance from a collimated source scattered once along a homogeneous
+// segment. The caller supplies source radiance at the segment, and handles
+// visibility and interface factors. Units are inverse metres and metres.
+up fn single_scatter(medium: *MediumContract,meters: f64,mu: f64,source: col.Color3) -> col.Color3 {
+    if !medium.active || medium.thin_walled || meters<=0.0 { return col.Color3 {} }
+    let g=col.clamp_f64(medium.anisotropy_g,-0.999,0.999)
+    let q=1.0+g*g-2.0*g*col.clamp_f64(mu,-1.0,1.0)
+    let phase=(1.0-g*g)/(4.0*col.PI*q*m.sqrt(q))
+    let t=medium.sigma_s.add(medium.sigma_a)
+    let ext=[t.r,t.g,t.b]
+    var integral:[3]f64=[0.0;3]
+    loop k in 0..3 {
+        integral[k]=if ext[k]*meters<1.0e-7 { meters } else { (1.0-m.exp(-ext[k]*meters))/ext[k] }
+    }
+    return source.mul(medium.sigma_s).mul(col.rgb(integral[0],integral[1],integral[2])).scale(phase)
+}
+
+// Integrated normalized diffusion over a disk. Subtract two evaluations for
+// an annulus, avoiding a singular point sample at radius zero.
+fn disk(radius: f64,d: f64) -> f64 {
+    if radius<=0.0 { return 0.0 }
+    if d<=1.0e-12 { return 1.0 }
+    return 1.0-0.25*m.exp(-radius/d)-0.75*m.exp(-radius/(3.0*d))
+}
+
+up fn diffusion_disk(p: *PreparedBsdf,radius_m: f64) -> col.Color3 {
+    if !p.medium.active || p.medium.thin_walled { return col.Color3 {} }
+    let d=p.medium.sss_mfp
+    let r=radius_m*(1.0-p.s.subsurface_scatter_anisotropy)
+    let result=col.rgb(disk(r,d.r),disk(r,d.g),disk(r,d.b)).mul(p.s.subsurface_color)
+    return result.scale(p.s.subsurface_weight*(1.0-p.s.transmission_weight)*(1.0-p.s.base_metalness))
+}

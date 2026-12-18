@@ -4,8 +4,11 @@
 use std.io
 use std.vec
 use std.mem
+use std.num
 use std.reflect
+use std.utf8
 test use std.fmt
+test use std.buf
 test use std.str
 test use std.testing
 
@@ -229,6 +232,252 @@ up fn no_args() -> []reflect.Any {
     return mem.view[reflect.Any](null, 0)
 }
 
+// =================================================================================
+// Values written through their descriptions (from `std.reflect`)
+// =================================================================================
+
+// Text built up before it is written.
+type Small = { bytes: [64]u8, len: i64 }
+
+fn Small.write_str(self: *Small, s: str) -> i64 {
+    loop i in 0..s.len {
+        if self.len < 64 {
+            self.bytes[self.len] = s[i]
+            self.len += 1
+        }
+    }
+    return s.len
+}
+
+// A float as the shortest text that reads back as it, by its own width: an `f32` as one.
+fn write_shortest(w: io.Writer, a: reflect.Any) -> str {
+    var buf: [330]u8 = [0; 330]
+    let n = if a.info.size == 4 { num.format_f32((a.ptr as *f32).*, buf[0..330]) } else { num.format_f64((a.ptr as *f64).*, buf[0..330]) }
+    let _ = w.write_str(buf[0..n])
+    return ""
+}
+
+// A float as Strata writes one: a whole one keeps its `.0`, so it does not read as an integer.
+fn write_float_literal(w: io.Writer, a: reflect.Any) {
+    var buf: [330]u8 = [0; 330]
+    let n = if a.info.size == 4 { num.format_f32((a.ptr as *f32).*, buf[0..330]) } else { num.format_f64((a.ptr as *f64).*, buf[0..330]) }
+    let text = buf[0..n]
+    let _ = w.write_str(text)
+    loop i in 0..text.len {
+        let c = text[i]
+        if c == '.' || c == 'e' || c == 'n' || c == 'i' { return }
+    }
+    let _ = w.write_str(".0")
+}
+
+// Text as Strata writes it in a literal: `"` and `\` escaped, a line end, a carriage return, a
+// tab and NUL by their letters, any other control byte, and each byte of what is not UTF-8, as
+// `\xHH`; everything else, other languages' letters included, as it is.
+fn write_quoted(w: io.Writer, s: str) {
+    let _ = w.write_str("\"")
+    var start: i64 = 0
+    var i: i64 = 0
+    loop i < s.len {
+        let c = s[i]
+        var n: i64 = 1
+        var esc = ""
+        var hex = false
+        if c == '"' { esc = "\\\"" } else if c == '\\' { esc = "\\\\" } else if c == '\n' { esc = "\\n" } else if c == '\r' { esc = "\\r" } else if c == '\t' { esc = "\\t" } else if c == 0 { esc = "\\0" } else if c < 0x20 || c == 0x7F {
+            hex = true
+        } else if c >= 0x80 {
+            let (_, len) = utf8.decode_at(s, i) catch { (0 as u32, 0) }
+            if len == 0 { hex = true } else { n = len }
+        }
+        if esc.len > 0 || hex {
+            let _ = w.write_str(s[start..i])
+            if hex {
+                let digits = "0123456789ABCDEF"
+                let _ = w.write_str("\\x")
+                let _ = w.write_str(digits[(c >> 4) as i64..(c >> 4) as i64 + 1])
+                let _ = w.write_str(digits[(c & 15) as i64..(c & 15) as i64 + 1])
+            } else {
+                let _ = w.write_str(esc)
+            }
+            start = i + 1
+        }
+        i += n
+    }
+    let _ = w.write_str(s[start..s.len])
+    let _ = w.write_str("\"")
+}
+
+// Pointers are followed this many levels deep, so that a value pointing back at itself ends.
+let MAX_DEPTH: i64 = 8
+
+// Writing a value and writing its fields call each other.
+snode printing {
+    fn write_fields(w: io.Writer, a: reflect.Any, fields: []reflect.Field, named: bool, depth: i64) {
+        loop i in 0..fields.len {
+            if i > 0 { let _ = w.write_str(", ") }
+            let f = &fields[i]
+            if named {
+                let _ = w.write_str(f.name)
+                let _ = w.write_str(": ")
+            }
+            if f.bit_width > 0 {
+                io.write_i64(w, reflect.bit_field(a, f))
+            } else {
+                write_at(w, a.field(f), depth)
+            }
+        }
+    }
+
+    fn write_at(w: io.Writer, a: reflect.Any, depth: i64) {
+        let k = a.info.kind
+        if k == reflect.Kind.Bool {
+            let _ = w.write_str(if a.ptr.* != 0 { "true" } else { "false" })
+            return
+        }
+        if k == reflect.Kind.Int {
+            let v = a.int()
+            if v != null { io.write_i64(w, v) }
+            return
+        }
+        if k == reflect.Kind.Uint {
+            let v = a.int()
+            if v != null { io.write_u64(w, v as u64) }
+            return
+        }
+        if k == reflect.Kind.Float {
+            write_float_literal(w, a)
+            return
+        }
+        // Binary data is written as numbers, a plain byte slice as text.
+        let text: ?str = if a.info == type_info(mem.Bytes) { null } else { a.text() }
+        if text != null {
+            write_quoted(w, text)
+            return
+        }
+        if k == reflect.Kind.Array || k == reflect.Kind.Slice {
+            let _ = w.write_str("[")
+            loop i in 0..a.len() {
+                if i > 0 { let _ = w.write_str(", ") }
+                let e = a.element(i)
+                if e != null { write_at(w, e, depth) }
+            }
+            let _ = w.write_str("]")
+            return
+        }
+        if k == reflect.Kind.Record || k == reflect.Kind.Overlay {
+            let _ = w.write_str(a.info.name)
+            if a.info.fields.len == 0 {
+                let _ = w.write_str(" {}")
+                return
+            }
+            let _ = w.write_str(" { ")
+            write_fields(w, a, a.info.fields, true, depth)
+            let _ = w.write_str(" }")
+            return
+        }
+        if k == reflect.Kind.Tuple {
+            let _ = w.write_str("(")
+            write_fields(w, a, a.info.fields, false, depth)
+            let _ = w.write_str(if a.info.fields.len == 1 { ",)" } else { ")" })
+            return
+        }
+        if k == reflect.Kind.Choice || k == reflect.Kind.ErrorUnion {
+            let v = a.variant()
+            if v == null {
+                let _ = w.write_str("?")
+                return
+            }
+            if k == reflect.Kind.Choice {
+                let _ = w.write_str(a.info.name)
+                let _ = w.write_str(".")
+            }
+            let _ = w.write_str(v.name)
+            if v.fields.len > 0 || k == reflect.Kind.ErrorUnion {
+                let _ = w.write_str("(")
+                write_fields(w, a, v.fields, false, depth)
+                let _ = w.write_str(")")
+            }
+            return
+        }
+        if k == reflect.Kind.Pointer || k == reflect.Kind.Optional {
+            let t = a.target()
+            if t == null {
+                let _ = w.write_str("null")
+                return
+            }
+            if k == reflect.Kind.Optional {
+                write_at(w, t, depth)
+                return
+            }
+            if depth <= 0 {
+                let _ = w.write_str("&...")
+                return
+            }
+            let _ = w.write_str("&")
+            write_at(w, t, depth - 1)
+            return
+        }
+        let _ = w.write_str("<")
+        let _ = w.write_str(a.info.name)
+        let _ = w.write_str(">")
+    }
+}
+
+/// Write any value, as it would be written in Strata where it can be: numbers, `true` and
+/// `false`, quoted text with what is not plain text escaped, `[a, b]`, `Point { x: 1, y: 2 }`,
+/// `Shape.Circle(1.5)`, `ok(3)`, `null`, and `&` before what a pointer points at, to a depth of 8.
+up fn write_any(w: io.Writer, a: reflect.Any) {
+    write_at(w, a, MAX_DEPTH)
+}
+
+/// Write a single reflected struct field descriptor line into any `io.Writer`.
+up fn write_field_line(w: io.Writer, name: str, offset: i64, size: i64) {
+    let _ = w.write_str("  ")
+    let _ = w.write_str(name)
+    let _ = w.write_str(": @")
+    io.write_i64(w, offset)
+    let _ = w.write_str(" (")
+    io.write_i64(w, size)
+    let _ = w.write_str("B)\n")
+}
+
+/// Write a compile-time struct layout summary (`sizeof`, `alignof`, `field_count`) into any `io.Writer`.
+up fn write_type_summary[T](w: io.Writer, type_name: str) {
+    let _ = w.write_str("type ")
+    let _ = w.write_str(type_name)
+    let _ = w.write_str(" { size=")
+    io.write_i64(w, sizeof(T))
+    let _ = w.write_str("B, align=")
+    io.write_i64(w, alignof(T))
+    let _ = w.write_str("B, fields=")
+    io.write_i64(w, type_info(T).fields.len)
+    let _ = w.write_str(" }\n")
+}
+
+/// Zero-overhead monomorphized write helper constrained by the `Writer` interface bound.
+up fn write_bounded[W: io.Writer](dst: *W, msg: str) -> i64 {
+    return dst.write_str(msg)
+}
+
+/// Write a struct layout summary under the type's own name, from its description.
+up fn write_struct_info[T](w: io.Writer) {
+    write_type_summary[T](w, type_info(T).name)
+}
+
+/// Write size and alignment info for any type (primitive, pointer, slice, struct, union, interface).
+up fn write_type_info[T](w: io.Writer) {
+    let _ = w.write_str(type_info(T).name)
+    let _ = w.write_str(" (size=")
+    io.write_i64(w, sizeof(T))
+    let _ = w.write_str("B, align=")
+    io.write_i64(w, alignof(T))
+    let _ = w.write_str("B)\n")
+}
+
+/// `write_struct_info` into a `Writer` known when compiling (`[W: io.Writer]`).
+up fn write_struct_info_bounded[T, W: io.Writer](dst: *W) {
+    write_struct_info[T](dst)
+}
+
 // What follows `:` in a place for a value: `{:[[fill]align][0][width][.precision][type]}`.
 // The compiler has checked it against the value; `kind` is 0 for none, or `x`, `X`, `b`, `o`.
 type Spec = {
@@ -297,9 +546,9 @@ fn write_radix(w: io.Writer, v: i64, kind: u8) {
 }
 
 // One value as `{}` shows it at the top of a format: text as it is, numbers as the place says,
-// and anything else as `reflect.write` writes it (its text quoted).
+// and anything else as `write_any` writes it (its text quoted).
 fn write_value(w: io.Writer, a: reflect.Any, s: Spec) {
-    let text = a.text()
+    let text: ?str = if a.info == type_info(mem.Bytes) { null } else { a.text() }
     if text != null {
         let _ = w.write_str(text)
         return
@@ -313,11 +562,11 @@ fn write_value(w: io.Writer, a: reflect.Any, s: Spec) {
     if k == reflect.Kind.Float {
         let v = a.float()
         if v != null {
-            if s.precision >= 0 { io.write_f64(w, v, s.precision) } else { io.write_float(w, v) }
+            if s.precision >= 0 { io.write_f64(w, v, s.precision) } else { let _ = write_shortest(w, a) }
         }
         return
     }
-    reflect.write(w, a)
+    write_any(w, a)
 }
 
 fn code_points(s: str) -> i64 {
@@ -489,7 +738,7 @@ up fn format_args(alloc: mem.Allocator, f: str, args: []reflect.Any) -> str {
 /// in base 16, 2 or 8, `{:.2}` a float with 2 decimals, and a width pads to it (`{:8}`, with
 /// `<`, `>` or `^` before it to place the value, a fill character before that, and `0` for
 /// zeros after a sign). `{{` and `}}` are `{` and `}`. Text is written as it is; inside a
-/// record or array, as `reflect.write` writes it. The compiler provides this call: it checks
+/// record or array, as `write_any` writes it. The compiler provides this call: it checks
 /// the format, which must be written in the call, against the values.
 up fn print(f: str) {
     print_args(f, no_args())
@@ -718,4 +967,75 @@ test "str parse and fmt padded" {
 
     outln("str_fmt_ok")
     assert(same_text(printed(), "str_fmt_ok\n"))
+}
+
+test type Packet = {
+    kind: u8,
+    seq: i64,
+    crc: u32,
+}
+
+test "reflect and writer interface" {
+    // 1. Both StringBuilder and ByteBuf satisfy io.Writer with zero glue!
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    var bb = buf.ByteBuf.new(&testing.alloc, 128)
+    defer bb.free()
+
+    write_type_summary[Packet](&sb, "Packet")
+    let info = type_info(Packet)
+    write_field_line(&sb, info.fields[0].name, info.fields[0].offset, info.fields[0].info.size)
+    write_field_line(&sb, info.fields[1].name, info.fields[1].offset, info.fields[1].info.size)
+    write_field_line(&sb, info.fields[2].name, info.fields[2].offset, info.fields[2].info.size)
+
+    let expected = "type Packet { size=24B, align=8B, fields=3 }\n  kind: @0 (1B)\n  seq: @8 (8B)\n  crc: @16 (4B)\n"
+    assert(str.eq(sb.as_str(), expected))
+
+    // 2. Same generic reflection function writing into a ByteBuf via fat-pointer Writer!
+    write_type_summary[Packet](&bb, "Packet")
+    assert(str.eq(bb.peek_str(), "type Packet { size=24B, align=8B, fields=3 }\n"))
+
+    // 3. Monomorphized bounded generic [W: Writer] on both concrete types
+    assert(write_bounded(&sb, "!") == 1)
+    assert(write_bounded(&bb, "ok") == 2)
+
+    outln("reflect_iface_ok")
+    assert(same_text(printed(), "reflect_iface_ok\n"))
+}
+
+test var vals: [2]i64 = [-9223372036854775807, 1]
+
+test "bug105 reflection reads the smallest i64" {
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    io.write_i64(&sb, vals[0] - vals[1])
+    out("got ")
+    out(sb.as_str())
+    outln(" expected -9223372036854775808")
+    let shown = printed()
+    assert(same_text(shown, "got -9223372036854775808 expected -9223372036854775808\n"))
+}
+
+test "bug271 text inside a value is written with its control bytes and invalid UTF-8 escaped" {
+    var sb = StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    var bytes: [4]u8 = [1, 65, 0, 200]
+    let t = (bytes[0..4], 7)
+    write_any(&sb, reflect.of(&t))
+    assert(str.eq(sb.as_str(), "(\"\\x01A\\0\\xC8\", 7)"))
+    sb.clear()
+    // A carriage return and DEL; a letter of two bytes, kept; its first byte alone, escaped.
+    var more: [6]u8 = [13, 127, 0xC3, 0xA9, 0xC3, 66]
+    let m = more[0..6]
+    write_any(&sb, reflect.of(&m))
+    assert(str.eq(sb.as_str(), "\"\\r\\x7F\xC3\xA9\\xC3B\""))
+}
+test "binary data is written as numbers, text as text" {
+    var sb = StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    var raw: [3]u8 = [1, 255, 72]
+    let s = raw[0..3]
+    let pair = (s as mem.Bytes, s)
+    write_any(&sb, reflect.of(&pair))
+    assert(str.eq(sb.as_str(), "([1, 255, 72], \"\\x01\\xFFH\")"))
 }

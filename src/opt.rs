@@ -15,6 +15,12 @@ use crate::ir::*;
 use crate::types::{ExternId, FnId, GlobalId};
 
 pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
+    // What nothing reaches is dropped before it is optimized, not after: a program that imports a
+    // large module and calls a little of it optimizes only that little. Optimizing only takes
+    // calls and references away, so what is reachable now is all that can be reachable later.
+    if !keep_all_fns {
+        prune_unreachable(prog);
+    }
     let read_only: HashMap<GlobalId, &IrGlobal> = prog
         .globals
         .iter()
@@ -23,20 +29,14 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
         .collect();
     for f in &mut prog.functions {
         use_callers_copy(f);
-        fold_read_only_global_loads(f, &read_only);
-        optimize_fn(f);
-        // Optimization turns constant indexing (`T[2]`) into constant offsets; fold those too.
-        if fold_read_only_global_loads(f, &read_only) {
-            optimize_fn(f);
-        }
+        fold_and_optimize(f, &read_only);
     }
     if inline_small_functions(prog) {
         // Inlining can bring an interface value's making and its use into one function, where
         // the method it calls becomes known.
         let read_only: HashMap<GlobalId, &IrGlobal> = prog.globals.iter().filter(|g| g.read_only).map(|g| (g.id, g)).collect();
         for f in &mut prog.functions {
-            fold_read_only_global_loads(f, &read_only);
-            optimize_fn(f);
+            fold_and_optimize(f, &read_only);
         }
     }
     if !keep_all_fns {
@@ -44,6 +44,20 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
     }
     form_tail_calls(prog);
     form_switches(prog);
+}
+
+/// Fold reads of read-only data, optimize, and again while folding finds more: optimizing turns
+/// constant indexing (`T[2]`) into constant offsets, and unrolling a loop over read-only data
+/// (a type's plan, M345) makes each copy's reads constant, which a fold then takes.
+fn fold_and_optimize(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGlobal>) {
+    fold_read_only_global_loads(f, read_only);
+    optimize_fn(f);
+    for _ in 0..4 {
+        if !fold_read_only_global_loads(f, read_only) {
+            break;
+        }
+        optimize_fn(f);
+    }
 }
 
 /// Records and arrays above this size passed by value are used where the caller put them.
@@ -124,7 +138,9 @@ fn use_callers_copy(f: &mut IrFn) {
 /// returns whether anything changed.
 /// Those globals live in read-only memory, so their bytes never change after linking. The
 /// relocated `str` pointer at offset 0 of a string global is left as a load; a word holding a
-/// function's address becomes that address, and a call through it a direct call.
+/// function's address becomes that address, and a call through it a direct call; a word holding
+/// an address inside its own global (`init_self`, as type descriptions do) becomes that global's
+/// address plus the offset it points at, so reads through it fold in turn (M345).
 fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGlobal>) -> bool {
     if read_only.is_empty() {
         return false;
@@ -171,8 +187,32 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
     }
 
     let mut folded = false;
-    for bb in &mut f.blocks {
-        for ins in &mut bb.instrs {
+    // Loads of a word pointing into its own global, by block and place: each becomes the
+    // global's address and an add.
+    let mut inner: Vec<(usize, usize, VReg, GlobalId, i64)> = Vec::new();
+    for (bi, bb) in f.blocks.iter_mut().enumerate() {
+        // A few bytes of read-only data just copied into a slot, by the slot's address: a load
+        // from there, before anything else writes memory, reads them (an enum field of a
+        // constant table is read so). Within one block.
+        let mut copied: HashMap<VReg, (GlobalId, i64, usize)> = HashMap::new();
+        for (ii, ins) in bb.instrs.iter_mut().enumerate() {
+            match ins {
+                Instr::MemCopy { dst, src, size } => {
+                    copied.clear();
+                    if *size <= 8
+                        && def_count[*dst] == 1
+                        && let Some(&(gid, off)) = addr_of.get(src)
+                    {
+                        copied.insert(*dst, (gid, off, *size));
+                    }
+                    continue;
+                }
+                Instr::Store { .. } | Instr::Call { .. } | Instr::CallExtern { .. } | Instr::CallIndirect { .. } | Instr::Intrinsic { .. } => {
+                    copied.clear();
+                    continue;
+                }
+                _ => {}
+            }
             let Instr::Load {
                 dst,
                 addr,
@@ -182,7 +222,8 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
             else {
                 continue;
             };
-            let Some(&(gid, off)) = addr_of.get(&addr) else {
+            let from_copy = copied.get(&addr).filter(|c| mem_size_bytes(size) as usize <= c.2).map(|c| (c.0, c.1));
+            let Some((gid, off)) = addr_of.get(&addr).copied().or(from_copy) else {
                 continue;
             };
             let g = read_only[&gid];
@@ -197,6 +238,12 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
                 if size == MemSize::B8 {
                     *ins = Instr::FnAddr { dst, fn_id };
                     folded = true;
+                }
+                continue;
+            }
+            if let Some(&(_, target)) = g.init_self.iter().find(|&&(at, _)| at as i64 == off) {
+                if size == MemSize::B8 {
+                    inner.push((bi, ii, dst, gid, target as i64));
                 }
                 continue;
             }
@@ -230,6 +277,14 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
             };
             folded = true;
         }
+    }
+    // From the last, so that the places of the earlier ones in a block stay right.
+    for &(bi, ii, dst, gid, target) in inner.iter().rev() {
+        let base = f.vreg_types.len();
+        f.vreg_types.push(IrTy::I64);
+        f.blocks[bi].instrs[ii] = Instr::AddImm { dst, src: base, imm: target };
+        f.blocks[bi].instrs.insert(ii, Instr::GlobalAddr { dst: base, global_id: gid });
+        folded = true;
     }
     folded
 }
@@ -1066,15 +1121,275 @@ fn optimize_fn_inner(f: &mut IrFn, allow_unroll: bool) {
     // Pass 3: Iterative Dead Code Elimination (pure instructions with unused dst)
     dce_fn(f);
 
+    // Writes to a slot nothing reads (what is left of a value read through a slot once the read
+    // folds, M345).
+    if remove_writes_to_unread_slots(f) {
+        dce_fn(f);
+    }
+
     // Pass 4: CFG Jump Threading, Empty-Trampoline Folding, Block Merging & Compaction
     if cfg_simplify_and_jump_thread(f) {
         dce_fn(f);
     }
 
-    // Pass 5: Constant-Bound Small Loop Unrolling (<= 8 trips, single-block leaf body)
-    if allow_unroll && unroll_small_loops_fn(f) {
+    // Pass 5: Constant-Bound Small Loop Unrolling (<= 8 trips, single-block leaf body), then
+    // loops of a known small count whose body is several blocks (M345).
+    if allow_unroll && (unroll_small_loops_fn(f) || unroll_known_loops_fn(f)) {
         optimize_fn_inner(f, false);
     }
+}
+
+/// Unroll a loop that runs a small number of times known when compiling and whose body is
+/// several blocks: `loop i in 0..N` with `N` a constant, as a generic `eq[T]` walks its type's
+/// plan (M345). Each copy of the body has its own constant for the counter, so what it reads
+/// through the counter folds, and the branches that test it go; values that live within one
+/// trip are renamed in each copy, values carried from one trip to the next keep their names.
+/// The body may leave the loop (`break`, `return`) from anywhere.
+fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
+    const MAX_TRIPS: i64 = 16;
+    const MAX_UNROLLED_INSTRS: usize = 600;
+    let n = f.blocks.len();
+    let succs = |b: &BasicBlock| -> Vec<BlockId> {
+        match b.term {
+            Terminator::Jump(t) => vec![t],
+            Terminator::Branch { then_bb, else_bb, .. } => vec![then_bb, else_bb],
+            _ => Vec::new(),
+        }
+    };
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    for (b, bb) in f.blocks.iter().enumerate() {
+        for t in succs(bb) {
+            if t < n && !preds[t].contains(&b) {
+                preds[t].push(b);
+            }
+        }
+    }
+    let mut def_count = vec![0usize; f.vreg_types.len()];
+    for &(p, _) in &f.params {
+        def_count[p] += 1;
+    }
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                def_count[d] += 1;
+            }
+        }
+    }
+    let mut consts: HashMap<VReg, i64> = HashMap::new();
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Instr::ConstInt { dst, val } = *ins
+                && def_count[dst] == 1
+            {
+                consts.insert(dst, val);
+            }
+        }
+    }
+    for h in 0..n {
+        // The header: `cond = iv < N` and nothing else, branching into the body or out.
+        let Terminator::Branch { cond, then_bb: body, else_bb: exit } = f.blocks[h].term else { continue };
+        let real: Vec<&Instr> = f.blocks[h].instrs.iter().filter(|i| !matches!(i, Instr::Pos { .. })).collect();
+        let [Instr::BinOp { dst, op: BinaryOp::Lt, lhs: iv, rhs: bound, .. }] = real.as_slice() else { continue };
+        let (iv, bound) = (*iv, *bound);
+        if *dst != cond || body == exit || body >= n || exit >= n || def_count[iv] != 2 {
+            continue;
+        }
+        let Some(&limit) = consts.get(&bound) else { continue };
+        if preds[h].len() != 2 {
+            continue;
+        }
+        // The loop: what the body reaches without passing the header; the latch adds one.
+        let mut in_loop = vec![false; n];
+        let mut stack = vec![body];
+        let mut blocks = Vec::new();
+        let mut bad = false;
+        while let Some(b) = stack.pop() {
+            if b == h || in_loop[b] {
+                continue;
+            }
+            if b == exit {
+                continue;
+            }
+            in_loop[b] = true;
+            blocks.push(b);
+            for t in succs(&f.blocks[b]) {
+                if t >= n {
+                    bad = true;
+                }
+                stack.push(t);
+            }
+        }
+        if bad || blocks.len() < 2 {
+            continue;
+        }
+        let latches: Vec<BlockId> = preds[h].iter().copied().filter(|&p| in_loop[p]).collect();
+        let entries: Vec<BlockId> = preds[h].iter().copied().filter(|&p| !in_loop[p]).collect();
+        let ([latch], [pre]) = (latches.as_slice(), entries.as_slice()) else { continue };
+        let (latch, pre) = (*latch, *pre);
+        // One way in: the header into the body, and no block outside into any other.
+        if preds[body] != [h] || blocks.iter().any(|&b| b != body && preds[b].iter().any(|&p| !in_loop[p])) {
+            continue;
+        }
+        // The counter starts at a constant before the loop and goes up by one in the latch.
+        let start = f.blocks[pre].instrs.iter().rev().find_map(|i| match *i {
+            Instr::ConstInt { dst, val } if dst == iv => Some(Some(val)),
+            _ if instr_def_any(i) == Some(iv) => Some(None),
+            _ => None,
+        });
+        let Some(Some(start)) = start else { continue };
+        let li = &f.blocks[latch].instrs;
+        let steps = li.len() >= 2 && matches!(
+            (&li[li.len() - 2], &li[li.len() - 1]),
+            (Instr::AddImm { dst: t, src, imm: 1 }, Instr::Copy { dst: back, src: t2 }) if *src == iv && *back == iv && t == t2
+        );
+        if !steps || !matches!(f.blocks[latch].term, Terminator::Jump(t) if t == h) {
+            continue;
+        }
+        let trips = limit - start;
+        let size: usize = blocks.iter().map(|&b| f.blocks[b].instrs.len() + 1).sum();
+        if trips <= 0 || trips > MAX_TRIPS || size * trips as usize > MAX_UNROLLED_INSTRS {
+            continue;
+        }
+        // Values defined in the body that live within one trip: used nowhere else, and not
+        // read on entry to the body before the trip defines them.
+        let mut defined: HashSet<VReg> = HashSet::new();
+        for &b in &blocks {
+            for ins in &f.blocks[b].instrs {
+                if let Some(d) = instr_def_any(ins) {
+                    defined.insert(d);
+                }
+            }
+        }
+        let mut used_outside: HashSet<VReg> = HashSet::new();
+        let mut used = HashSet::new();
+        for (b, bb) in f.blocks.iter().enumerate() {
+            if in_loop[b] {
+                continue;
+            }
+            for ins in &bb.instrs {
+                used.clear();
+                collect_used_vregs(ins, &mut used);
+                used_outside.extend(used.iter().copied());
+            }
+            if let Terminator::Branch { cond, .. } = bb.term {
+                used_outside.insert(cond);
+            }
+            if let Terminator::Ret(Some((r, _))) = bb.term {
+                used_outside.insert(r);
+            }
+        }
+        // Liveness over the body's blocks, for what a trip reads before it writes.
+        let index: HashMap<BlockId, usize> = blocks.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+        let mut gens: Vec<HashSet<VReg>> = vec![HashSet::new(); blocks.len()];
+        let mut kill: Vec<HashSet<VReg>> = vec![HashSet::new(); blocks.len()];
+        for (i, &b) in blocks.iter().enumerate() {
+            for ins in &f.blocks[b].instrs {
+                used.clear();
+                collect_used_vregs(ins, &mut used);
+                for &u in &used {
+                    if !kill[i].contains(&u) {
+                        gens[i].insert(u);
+                    }
+                }
+                if let Some(d) = instr_def_any(ins) {
+                    kill[i].insert(d);
+                }
+            }
+            if let Terminator::Branch { cond, .. } = f.blocks[b].term
+                && !kill[i].contains(&cond)
+            {
+                gens[i].insert(cond);
+            }
+            if let Terminator::Ret(Some((r, _))) = f.blocks[b].term
+                && !kill[i].contains(&r)
+            {
+                gens[i].insert(r);
+            }
+        }
+        let mut live_in: Vec<HashSet<VReg>> = gens.clone();
+        loop {
+            let mut grew = false;
+            for i in (0..blocks.len()).rev() {
+                let mut out: HashSet<VReg> = HashSet::new();
+                for t in succs(&f.blocks[blocks[i]]) {
+                    if let Some(&j) = index.get(&t) {
+                        out.extend(live_in[j].iter().copied());
+                    }
+                }
+                for v in out {
+                    if !kill[i].contains(&v) && live_in[i].insert(v) {
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let carried = &live_in[index[&body]];
+        let local: HashSet<VReg> = defined
+            .iter()
+            .copied()
+            .filter(|v| *v != iv && !used_outside.contains(v) && !carried.contains(v))
+            .collect();
+        // The copies, in order: each one's latch goes on to the next, the last's to the exit.
+        let first_new = f.blocks.len();
+        let per = blocks.len();
+        let block_of = |copy: usize, b: BlockId| first_new + copy * per + index[&b];
+        for copy in 0..trips as usize {
+            let counter = f.vreg_types.len();
+            f.vreg_types.push(IrTy::I64);
+            let mut rename: HashMap<VReg, VReg> = HashMap::new();
+            rename.insert(iv, counter);
+            for &v in &local {
+                let fresh = f.vreg_types.len();
+                f.vreg_types.push(f.vreg_types[v]);
+                rename.insert(v, fresh);
+            }
+            for &b in &blocks {
+                let mut instrs = Vec::with_capacity(f.blocks[b].instrs.len() + 1);
+                if b == body {
+                    instrs.push(Instr::ConstInt { dst: counter, val: start + copy as i64 });
+                }
+                for ins in &f.blocks[b].instrs {
+                    let mut ins = ins.clone();
+                    remap_uses(&mut ins, &|v| rename.get(&v).copied().unwrap_or(v));
+                    // The latch's `Copy` back into the counter keeps the counter's own name, so
+                    // that after the loop it holds the count, as it would have.
+                    let keep = matches!(ins, Instr::Copy { dst, .. } if dst == iv);
+                    if !keep {
+                        remap_def_and_slot(&mut ins, &|v| if v == iv { v } else { rename.get(&v).copied().unwrap_or(v) }, 0);
+                    }
+                    instrs.push(ins);
+                }
+                let map_target = |t: BlockId| -> BlockId {
+                    if t == h {
+                        if copy + 1 < trips as usize { block_of(copy + 1, body) } else { exit }
+                    } else if let Some(&i) = index.get(&t) {
+                        first_new + copy * per + i
+                    } else {
+                        t
+                    }
+                };
+                let term = match f.blocks[b].term {
+                    Terminator::Jump(t) => Terminator::Jump(map_target(t)),
+                    Terminator::Branch { cond, then_bb, else_bb } => Terminator::Branch {
+                        cond: rename.get(&cond).copied().unwrap_or(cond),
+                        then_bb: map_target(then_bb),
+                        else_bb: map_target(else_bb),
+                    },
+                    Terminator::Ret(Some((r, ty))) => Terminator::Ret(Some((rename.get(&r).copied().unwrap_or(r), ty))),
+                    ref other => other.clone(),
+                };
+                let id = f.blocks.len();
+                f.blocks.push(BasicBlock { id, instrs, term });
+            }
+        }
+        // Into the first copy; the loop as it was is left unreached, for the clean-up to take.
+        f.blocks[h].term = Terminator::Jump(block_of(0, body));
+        return true;
+    }
+    false
 }
 
 /// The dominator tree of the blocks reachable from block 0.
@@ -2282,16 +2597,15 @@ fn expr_key_of(ins: &Instr) -> Option<(VReg, ExprKey)> {
             if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
                 return None;
             }
-            let commutative = matches!(
-                op,
-                BinaryOp::Add
-                    | BinaryOp::Mul
-                    | BinaryOp::BitAnd
-                    | BinaryOp::BitOr
-                    | BinaryOp::BitXor
-                    | BinaryOp::Eq
-                    | BinaryOp::Ne
-            );
+            // A float `+` or `*` gives the same result either way round except for which NaN
+            // comes out of two (x86 gives the first operand's), so it keeps its order: the same
+            // bits in every build and when compiling (BUG 276).
+            let float = matches!(ty, IrTy::F32 | IrTy::F64);
+            let commutative = match op {
+                BinaryOp::Add | BinaryOp::Mul => !float,
+                BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Eq | BinaryOp::Ne => true,
+                _ => false,
+            };
             let (a, b) = if commutative && *lhs > *rhs {
                 (*rhs, *lhs)
             } else {
@@ -3715,6 +4029,109 @@ fn tag_bytes(tag: u8) -> i64 {
         4 | 5 => 4,
         _ => 8,
     }
+}
+
+/// Take out the stores and copies into a slot whose address is used for nothing but being
+/// written through: nothing reads what they write. Returns whether any went.
+fn remove_writes_to_unread_slots(f: &mut IrFn) -> bool {
+    let mut def_count = vec![0usize; f.vreg_types.len()];
+    for &(p, _) in &f.params {
+        def_count[p] += 1;
+    }
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Some(d) = instr_def_any(ins) {
+                def_count[d] += 1;
+            }
+        }
+    }
+    // Each single-definition value holding an address in a slot, and its slot.
+    let mut slot_of: HashMap<VReg, SlotId> = HashMap::new();
+    loop {
+        let before = slot_of.len();
+        for bb in &f.blocks {
+            for ins in &bb.instrs {
+                match *ins {
+                    Instr::SlotAddr { dst, slot } if def_count[dst] == 1 => {
+                        slot_of.insert(dst, slot);
+                    }
+                    Instr::AddImm { dst, src, .. } if def_count[dst] == 1 => {
+                        if let Some(&slot) = slot_of.get(&src) {
+                            slot_of.insert(dst, slot);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if slot_of.len() == before {
+            break;
+        }
+    }
+    if slot_of.is_empty() {
+        return false;
+    }
+    // A slot is read when an address in it is used for anything but writing through it, or for
+    // working out another address in it.
+    // A named local of a `--debug` build is read by a debugger at any moment: kept, as the other
+    // passes keep it.
+    let mut read: HashSet<SlotId> = f.slots.iter().filter(|s| s.local.is_some()).map(|s| s.id).collect();
+    // Slots some of whose addresses are not known values: left alone.
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Instr::SlotAddr { dst, slot } = *ins
+                && def_count[dst] != 1
+            {
+                read.insert(slot);
+            }
+        }
+    }
+    let mut used = HashSet::new();
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            used.clear();
+            collect_used_vregs(ins, &mut used);
+            match *ins {
+                Instr::Store { addr, .. } => {
+                    used.remove(&addr);
+                }
+                Instr::MemCopy { dst, .. } => {
+                    used.remove(&dst);
+                }
+                Instr::AddImm { dst, src, .. } if slot_of.contains_key(&dst) => {
+                    used.remove(&src);
+                }
+                _ => {}
+            }
+            for u in &used {
+                if let Some(&slot) = slot_of.get(u) {
+                    read.insert(slot);
+                }
+            }
+        }
+        let term_uses: Vec<VReg> = match bb.term {
+            Terminator::Branch { cond, .. } => vec![cond],
+            Terminator::Ret(Some((r, _))) => vec![r],
+            _ => Vec::new(),
+        };
+        for u in term_uses {
+            if let Some(&slot) = slot_of.get(&u) {
+                read.insert(slot);
+            }
+        }
+    }
+    let unread = |v: VReg| slot_of.get(&v).is_some_and(|slot| !read.contains(slot));
+    let mut removed = false;
+    for bb in &mut f.blocks {
+        let before = bb.instrs.len();
+        bb.instrs.retain(|ins| match *ins {
+            Instr::Store { addr, .. } => !unread(addr),
+            Instr::MemCopy { dst, .. } => !unread(dst),
+            _ => true,
+        });
+        removed |= bb.instrs.len() != before;
+    }
+    removed
 }
 
 fn ranges_overlap(a_off: i64, a_sz: i64, b_off: i64, b_sz: i64) -> bool {

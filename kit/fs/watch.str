@@ -1,0 +1,477 @@
+//! Changes to a folder, and its subfolders if asked, as they happen, from Windows'
+//! `ReadDirectoryChangesW`: for tools that rebuild what changed and programs that load again an
+//! asset saved while they run.
+//!
+//! - `open(folder, subtree, alloc)` starts watching at once: what changes from then on is kept
+//!   until it is waited for.
+//! - `Watcher.poll(out)` takes at most one ready batch without waiting. It has the same name
+//!   lifetime and overflow rules as `wait`. A batch spanning more than 64 KiB of records
+//!   reports a single overflow instead of growing without bound.
+//! - `Watcher.wait(ms, out)` waits up to `ms` milliseconds for a change, then goes on gathering
+//!   them until the folder has been quiet for `settle_ms` (50 unless set), so a file still being
+//!   written gives its changes together, each named once. Names are relative to the folder, with
+//!   `\` between folders, and stay good until the next `poll` or `wait`. More changes than Windows keeps
+//!   give one `Overflow`: what the folder holds must be read again.
+//! - `Watcher.stop()`, from any thread, ends a `wait` under way, and every one after, at once.
+//! - `Watcher.close()` ends the watch and gives back what it holds.
+
+use std.mem
+use std.str
+use std.vec
+test use std.fs
+test use std.sync
+test use std.testing
+
+extern "kernel32.dll" fn CreateFileW(name: ?*u16, access: u32, share: u32, security: ?*u8, disposition: u32, flags: u32, template: ?*u8) -> ?*u8
+extern "kernel32.dll" fn ReadDirectoryChangesW(dir: ?*u8, buffer: *u8, length: u32, subtree: i32, filter: u32, returned: ?*u32, overlapped: *u8, routine: ?*u8) -> i32
+extern "kernel32.dll" fn CreateEventW(security: ?*u8, manual: i32, initial: i32, name: ?*u16) -> ?*u8
+extern "kernel32.dll" fn SetEvent(e: ?*u8) -> i32
+extern "kernel32.dll" fn ResetEvent(e: ?*u8) -> i32
+extern "kernel32.dll" fn WaitForMultipleObjects(count: u32, handles: *u64, all: i32, ms: u32) -> u32
+extern "kernel32.dll" fn GetOverlappedResult(file: ?*u8, overlapped: *u8, bytes: *u32, wait: i32) -> i32
+extern "kernel32.dll" fn CancelIoEx(file: ?*u8, overlapped: ?*u8) -> i32
+extern "kernel32.dll" fn GetLastError() -> u32
+extern "kernel32.dll" fn WideCharToMultiByte(cp: u32, flags: u32, w: ?*u16, wlen: i32, out: ?*u8, outlen: i32, def: ?*u8, used: ?*u8) -> i32
+extern "kernel32.dll" fn CloseHandle(h: ?*u8) -> i32
+
+// The most a read takes at once: 64 KiB, the most a folder on another machine may give.
+let BUF: i64 = 65536
+
+// A record needs at least 14 bytes, so 8192 slots always have space. Each
+// UTF-16 unit needs at most three UTF-8 bytes. One allocation stays pinned
+// across moves of the watcher and requires no per-name allocation.
+let SLOTS: i64 = 8192
+let NAMES: i64 = BUF / 2 * 3
+let STORAGE: i64 = 32 + BUF + SLOTS * 2 + NAMES
+
+// File and folder names, size, last write and creation time.
+let FILTER: u32 = 0x01 | 0x02 | 0x08 | 0x10 | 0x40
+
+/// Why a folder could not be watched.
+up type WatchErr =
+    | OpenFailed
+    | ReadFailed
+    | Allocation
+
+/// What happened to a name.
+up type Kind =
+    | Added
+    | Removed
+    | Modified
+    | RenamedFrom
+    | RenamedTo
+    | Overflow
+
+/// One change: what happened, and the name, relative to the folder watched (empty for `Overflow`).
+up type Change = {
+    kind: Kind,
+    name: str,
+}
+
+/// A watch of a folder; see the module's description.
+up type Watcher = {
+    dir: ?*u8 = null,
+    event: ?*u8 = null,
+    stop_event: ?*u8 = null,
+    // The read under way: its OVERLAPPED record and buffer, on the heap, where Windows writes as
+    // changes come, wherever the Watcher itself is moved.
+    over: *u64,
+    buf: *u8,
+    subtree: bool = false,
+    pending: bool = false,
+    lost: bool = false,
+    alloc: mem.Allocator,
+    seen: *u16,
+    names: *u8,
+    used: i64 = 0,
+    /// How long the folder is quiet before a `wait` gives what it gathered, in milliseconds.
+    settle_ms: u32 = 50,
+}
+
+up fn Kind.name(k: Kind) -> str {
+    return match k {
+        Kind.Added => "added"
+        Kind.Removed => "removed"
+        Kind.Modified => "modified"
+        Kind.RenamedFrom => "renamed from"
+        Kind.RenamedTo => "renamed to"
+        Kind.Overflow => "overflow"
+    }
+}
+
+// Ask Windows for the next changes.
+fn arm(w: *Watcher) -> void ! WatchErr {
+    loop i in 0..4 {
+        w.over[i] = 0
+    }
+    w.over[3] = w.event as u64
+    if ResetEvent(w.event) == 0 { return err(WatchErr.ReadFailed) }
+    if ReadDirectoryChangesW(w.dir, w.buf, BUF as u32, if w.subtree { 1 } else { 0 }, FILTER, null, w.over as *u8, null) == 0 {
+        if GetLastError() == 1022 {
+            w.lost = true
+            return ok()
+        }
+        return err(WatchErr.ReadFailed)
+    }
+    w.pending = true
+    return ok()
+}
+
+/// End the watch and give back what it holds.
+up fn Watcher.close(w: *Watcher) {
+    if w.dir == null { return }
+    if w.pending {
+        let _ = CancelIoEx(w.dir, w.over as *u8)
+        var bytes: u32 = 0
+        let _ = GetOverlappedResult(w.dir, w.over as *u8, &bytes, 1)
+        w.pending = false
+    }
+    if w.dir != null {
+        let _ = CloseHandle(w.dir)
+        w.dir = null
+    }
+    if w.event != null {
+        let _ = CloseHandle(w.event)
+        w.event = null
+    }
+    if w.stop_event != null {
+        let _ = CloseHandle(w.stop_event)
+        w.stop_event = null
+    }
+    w.alloc.free(w.over as *u8, STORAGE as u64, 8)
+}
+
+/// Watch `folder`, and its subfolders if `subtree`; what it holds is from `alloc`.
+up fn open(folder: str, subtree: bool, alloc: mem.Allocator) -> Watcher ! WatchErr {
+    let wide = mem.wide_temp(folder)
+    if wide == null {
+        return err(WatchErr.OpenFailed)
+    }
+    // FILE_LIST_DIRECTORY; shared for reading, writing and deleting; OPEN_EXISTING; a folder, read
+    // with OVERLAPPED.
+    let h = CreateFileW(wide, 1, 7, null, 3, 0x0200_0000 | 0x4000_0000, null)
+    mem.free_temp(wide as ?*u8)
+    if h == null || h as u64 == 0xFFFF_FFFF_FFFF_FFFF {
+        return err(WatchErr.OpenFailed)
+    }
+    let block = mem.try_alloc_bytes(alloc, STORAGE)
+    if block == null {
+        let _ = CloseHandle(h)
+        return err(WatchErr.Allocation)
+    }
+    let buf = &block[32]
+    let event = CreateEventW(null, 1, 0, null)
+    let stop = CreateEventW(null, 1, 0, null)
+    var w = Watcher { dir: h, event: event, stop_event: stop, over: block as *u64, buf: buf, subtree: subtree, alloc: alloc, seen: &buf[BUF] as *u16, names: &buf[BUF + SLOTS * 2] }
+    if event == null || stop == null {
+        w.close()
+        return err(WatchErr.OpenFailed)
+    }
+    arm(&w) catch |e| {
+        w.close()
+        return err(e)
+    }
+    return ok(w)
+}
+
+// The first occurrence of each (kind, name) keeps its position.
+fn add(w: *Watcher, out: *vec.Vec[Change], c: Change) -> void ! WatchErr {
+    var hash: u64 = 0
+    loop i in 0..c.name.len { hash = hash *% 131 +% c.name[i] as u64 }
+    var at = (hash & (SLOTS - 1) as u64) as i64
+    loop w.seen[at] != 0 {
+        let o = out.ptr[w.seen[at] as i64 - 1]
+        if o.kind == c.kind && str.eq(o.name, c.name) { return ok() }
+        at = (at + 1) & (SLOTS - 1)
+    }
+    out.try_reserve(1) catch { return err(WatchErr.Allocation) }
+    out.push(c)
+    w.seen[at] = out.len as u16
+    return ok()
+}
+
+// Return false if the batch cannot describe all changes reliably.
+fn read_changes(w: *Watcher, bytes: i64, out: *vec.Vec[Change]) -> bool ! WatchErr {
+    if bytes > BUF { return ok(false) }
+    var at: i64 = 0
+    loop at + 12 <= bytes {
+        let rec = &w.buf[at] as *u32
+        let next = rec[0] as i64
+        let action = rec[1]
+        let len = rec[2] as i64
+        if action < 1 || action > 5 || len == 0 || len % 2 != 0 || len > bytes - at - 12 { return ok(false) }
+        if next != 0 && (next % 4 != 0 || next < len + 12 || next > bytes - at - 12) { return ok(false) }
+        let name = &w.names[w.used]
+        let n = WideCharToMultiByte(65001, 0x80, &w.buf[at + 12] as *u16, (len / 2) as i32, name, (NAMES - w.used) as i32, null, null)
+        if n <= 0 { return ok(false) }
+        loop k in 0..n as i64 { if name[k] == 0 { return ok(false) } }
+        w.used += n as i64
+        let kind = if action == 1 { Kind.Added } else if action == 2 { Kind.Removed } else if action == 3 { Kind.Modified } else if action == 4 { Kind.RenamedFrom } else { Kind.RenamedTo }
+        try add(w, out, Change { kind: kind, name: name[0..n as i64] as str })
+        if next == 0 { return ok(true) }
+        at += next
+    }
+    return ok(false)
+}
+
+fn receive(w: *Watcher, ms: u32, out: *vec.Vec[Change], once: bool) -> bool ! WatchErr {
+    out.clear()
+    errdefer {
+        out.clear()
+        w.lost = true
+    }
+    if w.dir == null { return err(WatchErr.ReadFailed) }
+    var limit = ms
+    var total: i64 = 0
+    loop {
+        if !w.pending && !w.lost { try arm(w) }
+        if w.lost {
+            out.clear()
+            var stop = w.stop_event as u64
+            let state = WaitForMultipleObjects(1, &stop, 0, 0)
+            if state == 0 { return ok(false) }
+            if state != 258 { return err(WatchErr.ReadFailed) }
+            out.try_reserve(1) catch { return err(WatchErr.Allocation) }
+            out.push(Change { kind: Kind.Overflow, name: "" })
+            w.lost = false
+            return ok(true)
+        }
+        // Stop wins even if both events are signalled.
+        var handles: [2]u64 = [w.stop_event as u64, w.event as u64]
+        let r = WaitForMultipleObjects(2, &handles[0], 0, limit)
+        if r == 0 {
+            out.clear()
+            return ok(false)
+        }
+        if r == 258 { return ok(total != 0) }
+        if r != 1 { return err(WatchErr.ReadFailed) }
+        var bytes: u32 = 0
+        let done = GetOverlappedResult(w.dir, w.over as *u8, &bytes, 0)
+        w.pending = false
+        if done == 0 {
+            if GetLastError() != 1022 { return err(WatchErr.ReadFailed) }
+            bytes = 0
+        }
+        if total == 0 {
+            mem.zero_bytes(w.seen as *u8, SLOTS * 2)
+            w.used = 0
+        }
+        total += bytes as i64
+        var valid = false
+        if bytes != 0 && total <= BUF { valid = try read_changes(w, bytes as i64, out) }
+        try arm(w)
+        if !valid { w.lost = true }
+        if w.lost { continue }
+        if once { return ok(true) }
+        limit = w.settle_ms
+    }
+}
+
+/// Take one ready buffer, or return false immediately.
+up fn Watcher.poll(w: *Watcher, out: *vec.Vec[Change]) -> bool ! WatchErr {
+    return receive(w, 0, out, true)
+}
+
+/// Wait up to ms for a change, then gather until quiet or overflow.
+up fn Watcher.wait(w: *Watcher, ms: u32, out: *vec.Vec[Change]) -> bool ! WatchErr {
+    return receive(w, ms, out, false)
+}
+
+/// End a `wait` under way, and every one after, at once; from any thread.
+up fn Watcher.stop(w: *Watcher) {
+    let _ = SetEvent(w.stop_event)
+}
+
+// ------------------------------------------------------------------ Tests
+
+test extern "kernel32.dll" fn Sleep(ms: u32)
+test extern "kernel32.dll" fn GetTickCount64() -> u64
+
+// `folder\name`, in `p`.
+test fn place(p: *vec.Vec[u8], folder: str, name: str) -> str {
+    p.clear()
+    loop i in 0..folder.len {
+        p.push(folder[i])
+    }
+    p.push('\\')
+    loop i in 0..name.len {
+        p.push(name[i])
+    }
+    return p.ptr[0..p.len]
+}
+
+// Whether `out` holds a change of `kind` to `name`.
+test fn saw(out: *vec.Vec[Change], kind: Kind, name: str) -> bool {
+    loop i in 0..out.len {
+        if out.ptr[i].kind == kind && str.eq(out.ptr[i].name, name) {
+            return true
+        }
+    }
+    return false
+}
+
+test "a file made, renamed and removed is seen each time" {
+    let dir = testing.temp_dir()
+    var w = open(dir, false, &testing.alloc) catch |e| {
+        panic("could not watch")
+    }
+    defer w.close()
+    var out = vec.Vec.new[Change](&testing.alloc)
+    defer out.free()
+    var p = vec.Vec.new[u8](&testing.alloc)
+    defer p.free()
+    var q = vec.Vec.new[u8](&testing.alloc)
+    defer q.free()
+    let _ = fs.write_file(place(&p, dir, "a.txt"), "first") catch -1
+    assert(w.wait(5000, &out) catch false)
+    assert(saw(&out, Kind.Added, "a.txt"))
+    fs.rename_file(place(&p, dir, "a.txt"), place(&q, dir, "b.txt")) catch |e| {
+        panic("not renamed")
+    }
+    assert(w.wait(5000, &out) catch false)
+    assert(saw(&out, Kind.RenamedFrom, "a.txt") && saw(&out, Kind.RenamedTo, "b.txt"))
+    assert(fs.delete_file(place(&p, dir, "b.txt")))
+    assert(w.wait(5000, &out) catch false)
+    assert(saw(&out, Kind.Removed, "b.txt"))
+}
+
+test "a file written in several steps gives its changes together, each once" {
+    let dir = testing.temp_dir()
+    var w = open(dir, false, &testing.alloc) catch |e| {
+        panic("could not watch")
+    }
+    defer w.close()
+    var out = vec.Vec.new[Change](&testing.alloc)
+    defer out.free()
+    var p = vec.Vec.new[u8](&testing.alloc)
+    defer p.free()
+    loop i in 0..5 {
+        let _ = fs.write_file(place(&p, dir, "log.txt"), "a line") catch -1
+    }
+    assert(w.wait(5000, &out) catch false)
+    assert(saw(&out, Kind.Added, "log.txt"))
+    // Each change named once, however many times Windows told it.
+    loop i in 0..out.len {
+        loop j in i + 1..out.len {
+            assert(!(out.ptr[i].kind == out.ptr[j].kind && str.eq(out.ptr[i].name, out.ptr[j].name)))
+        }
+    }
+    // Gathered and given: nothing more is waiting.
+    assert(!(w.wait(200, &out) catch true))
+}
+
+test "a wait with nothing to see ends when its time is up" {
+    let dir = testing.temp_dir()
+    var w = open(dir, false, &testing.alloc) catch |e| {
+        panic("could not watch")
+    }
+    defer w.close()
+    var out = vec.Vec.new[Change](&testing.alloc)
+    defer out.free()
+    let t0 = GetTickCount64()
+    assert(!(w.wait(100, &out) catch true) && out.len == 0)
+    assert(GetTickCount64() - t0 < 2000)
+}
+
+test fn stop_soon(w: *Watcher) -> u32 {
+    Sleep(50)
+    w.stop()
+    return 0
+}
+
+test "a watch is ended from another thread at once" {
+    let dir = testing.temp_dir()
+    var w = open(dir, false, &testing.alloc) catch |e| {
+        panic("could not watch")
+    }
+    defer w.close()
+    var out = vec.Vec.new[Change](&testing.alloc)
+    defer out.free()
+    let t0 = GetTickCount64()
+    let t = sync.spawn(stop_soon, &w)
+    assert(!(w.wait(10000, &out) catch true))
+    t.join()
+    assert(GetTickCount64() - t0 < 5000)
+}
+
+test "a folder that is not there is refused, and not made" {
+    let dir = testing.temp_dir()
+    var p = vec.Vec.new[u8](&testing.alloc)
+    defer p.free()
+    let missing = place(&p, dir, "missing")
+    var w = open(missing, false, &testing.alloc) catch |e| {
+        assert(e == WatchErr.OpenFailed && !fs.exists(missing))
+        return
+    }
+    w.close()
+    assert(false)
+}
+
+test "subtree selection, Unicode names and one-buffer polling" {
+    let dir = testing.temp_dir()
+    var p = vec.Vec.new[u8](&testing.alloc)
+    defer p.free()
+    let _ = fs.mkdir(place(&p, dir, "sub"))
+    var w = open(dir, false, &testing.alloc) catch { panic("watch") }
+    defer w.close()
+    var deep = open(dir, true, &testing.alloc) catch { panic("subtree") }
+    defer deep.close()
+    var out = vec.Vec.new[Change](&testing.alloc)
+    defer out.free()
+    let file = "sub\\café.txt"
+    _ = fs.write_file(place(&p, dir, file), "deep") catch { panic("write") }
+    _ = fs.write_file(place(&p, dir, "top.txt"), "top") catch { panic("write") }
+    assert(w.wait(5000, &out) catch false)
+    assert(saw(&out, Kind.Added, "top.txt") && !saw(&out, Kind.Added, file))
+    assert(deep.poll(&out) catch false)
+    assert(saw(&out, Kind.Added, file))
+    deep.stop()
+    deep.lost = true
+    assert(!(deep.poll(&out) catch true) && out.len == 0)
+}
+
+test "each kind of change has its name" {
+    assert(str.eq(Kind.Added.name(), "added") && str.eq(Kind.Removed.name(), "removed") && str.eq(Kind.Modified.name(), "modified"))
+    assert(str.eq(Kind.RenamedFrom.name(), "renamed from") && str.eq(Kind.RenamedTo.name(), "renamed to") && str.eq(Kind.Overflow.name(), "overflow"))
+}
+
+test "allocation failure, overflow recovery and invalid records" {
+    var tiny: [16]u8 = [0; 16]
+    var fixed = mem.FixedArena.new(tiny[..])
+    let dir = testing.temp_dir()
+    var denied = false
+    var unused = open(dir, false, &fixed) catch |e| {
+        denied = e == WatchErr.Allocation
+        open(dir, false, &testing.alloc) catch { panic("watch") }
+    }
+    defer unused.close()
+    assert(denied)
+    var small = vec.Vec.new[Change](&fixed)
+    defer small.free()
+    unused.lost = true
+    var failed = false
+    _ = unused.poll(&small) catch |e| {
+        failed = e == WatchErr.Allocation
+        false
+    }
+    var out = vec.Vec.new[Change](&testing.alloc)
+    defer out.free()
+    assert(failed && (unused.poll(&out) catch false))
+    assert(out.len == 1 && out.ptr[0].kind == Kind.Overflow)
+    assert(!(unused.poll(&out) catch true))
+    // Use separate storage. The actual watch still owns its pending read.
+    var words: [4]u32 = [0, 1, 2, 65]
+    var fixture = unused
+    fixture.buf = &words[0] as *u8
+    mem.zero_bytes(fixture.seen as *u8, SLOTS * 2)
+    assert(read_changes(&fixture, 14, &out) catch false)
+    assert(saw(&out, Kind.Added, "A"))
+    words[0] = 4
+    assert(!(read_changes(&fixture, 16, &out) catch true))
+    words[0] = 0
+    words[2] = 0xFFFFFFFF
+    assert(!(read_changes(&fixture, 16, &out) catch true))
+    words[2] = 2
+    words[3] = 0xD800
+    assert(!(read_changes(&fixture, 16, &out) catch true))
+}

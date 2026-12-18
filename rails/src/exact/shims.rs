@@ -1,4 +1,4 @@
-//! Foreign calls rails makes itself, checking how each is used (RAILS.md, R1): what `std` calls for
+//! Foreign calls rails makes itself, checking how each is used (REFERENCE.md §12): what `std` calls for
 //! memory (the heap, `VirtualAlloc`, `LocalAlloc`, `GlobalAlloc`, `CoTaskMemAlloc`), text (UTF-8 and
 //! UTF-16), time, the environment, files, the console, and threads and their synchronisation
 //! (`threads.rs`). Files, the environment and the clock are the host's, or with `--isolate` an

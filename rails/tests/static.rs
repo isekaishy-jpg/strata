@@ -1,4 +1,4 @@
-//! `static` (RAILS.md, R4; M328): what is found without running the program.
+//! `static` (REFERENCE.md §12; M328): what is found without running the program.
 
 use std::fs;
 use std::path::{Path, PathBuf};

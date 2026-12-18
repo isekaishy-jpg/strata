@@ -29,6 +29,7 @@
 //!  * Alt+F10 style menu activation is suppressed; Alt+F4 and Alt+Space still work.
 
 use std.mem
+test use std.testing
 use std.iter
 use std.vec
 use std.windows.Win32.UI.WindowsAndMessaging as wm
@@ -82,6 +83,7 @@ let INITIAL_QUEUE_CAP: i64 = 1024
 
 /// What draws a window during native painting, and the data it is given.
 type Painter = { draw: paint.PaintHandler, data: *u8 }
+type Automation = { reply: fn(*u8, u64, i64) -> i64, data: *u8 }
 
 type WinState = {
     app: *App,
@@ -94,6 +96,8 @@ type WinState = {
     corners: frame.Corners,
     icons: icon.Handles,
     painter: ?Painter,
+    automation: ?Automation,
+    destroying: bool,
     sizing: bool,
     width: i64,
     height: i64,
@@ -230,8 +234,17 @@ fn push_event(app: *App, ev: event.Event) {
         }
     }
     if app.count == app.capacity {
+        var raw: ?*u8 = null
         let capacity = app.capacity * 2
-        let events = mem.alloc_bytes(app.alloc, capacity * sizeof(event.Event)) as *event.Event
+        if capacity <= 0x7FFFFFFFFFFFFFFF / sizeof(event.Event) {
+            raw = app.alloc.alloc((capacity * sizeof(event.Event)) as u64, alignof(event.Event) as u64)
+        }
+        if raw == null {
+            app.dropped += 1
+            free_text(app, text_of(ev.kind))
+            return
+        }
+        let events = raw as *event.Event
         loop i in 0..app.count {
             events[i] = app.events[(app.head + i) % app.capacity]
         }
@@ -501,6 +514,12 @@ fn composition(st: *WinState, flags: i64) -> bool {
     return true
 }
 
+fn detach_automation(st: *WinState) {
+    let handler = st.automation
+    st.automation = null
+    if handler != null { _ = handler.reply(handler.data, 0, 0) }
+}
+
 fn handle_message(st: *WinState, msg: u32, wp: u64, lp: i64) -> i64 {
     let h = st.hwnd
     let app = st.app
@@ -545,7 +564,13 @@ fn handle_message(st: *WinState, msg: u32, wp: u64, lp: i64) -> i64 {
         emit(st, event.EventKind.CloseRequested)
         return 0
     }
+    if msg == wm.WM_GETOBJECT && lp as i32 == -25 {
+        let handler = st.automation
+        if handler != null { return handler.reply(handler.data, wp, lp) }
+    }
     if msg == sys.MSG_DESTROY {
+        st.destroying = true
+        detach_automation(st)
         end_ime(st)
         release_everything(st)
         emit(st, event.EventKind.Destroyed)
@@ -806,7 +831,13 @@ up fn App.new(alloc: mem.Allocator) -> *App ! WindowErr {
     }
     let app = raw as *App
     app.alloc = alloc
-    app.events = mem.alloc_bytes(alloc, INITIAL_QUEUE_CAP * sizeof(event.Event)) as *event.Event
+    let queue = alloc.alloc((INITIAL_QUEUE_CAP * sizeof(event.Event)) as u64, alignof(event.Event) as u64)
+    if queue == null {
+        mem.free_array[App](alloc, app, 1)
+        sys.unregister_class()
+        return err(WindowErr.OutOfMemory)
+    }
+    app.events = queue as *event.Event
     app.capacity = INITIAL_QUEUE_CAP
     app.delivered_text = ""
     app.windows = vec.Vec.new[*WinState](alloc)
@@ -852,6 +883,10 @@ up fn App.create_window(self: *App, cfg: WindowConfig) -> event.WindowId ! Windo
     st.height = cfg.height
     st.min_w = cfg.min_width
     st.min_h = cfg.min_height
+    self.windows.try_reserve(1) catch {
+        mem.free_array[WinState](self.alloc, st, 1)
+        return err(WindowErr.OutOfMemory)
+    }
     self.windows.push(st)
     let h = sys.create_window(cfg.title, st.style, cfg.x, cfg.y, cfg.width, cfg.height, st as *u8)
     if h == null {
@@ -933,12 +968,31 @@ up fn App.set_titlebar_drag_area(self: *App, id: event.WindowId, height: i64, le
 /// Paint on the UI thread during WM_PAINT, including the native resize loop.
 /// Draw the full canvas. The callback may run during a window operation, so
 /// keep it to rendering. Keep data alive until clear_paint_handler or destruction.
-up fn App.set_paint_handler(self: *App, id: event.WindowId, draw: PaintHandler, data: *u8) -> bool {
+/// Paint window `id` with `draw(data, canvas)` whenever Windows asks, `draw` taking a pointer to
+/// what `data` points at, so a context of the wrong type is a compile error. `data` must outlive
+/// the handler: keep it until `clear_paint_handler` or the window closes.
+up fn App.set_paint_handler[T](self: *App, id: event.WindowId, draw: fn(*T, PaintCanvas), data: *T) -> bool {
     let st = state_of(self, id)
     if st == null { return false }
-    st.painter = Painter { draw: draw, data: data }
+    st.painter = Painter { draw: (draw as *u8) as PaintHandler, data: data as *u8 }
     sys.invalidate(st.hwnd)
     return true
+}
+
+/// UI Automation root requests only. A final (0, 0) releases the borrowed
+/// context on explicit detach or WM_DESTROY. Keep callbacks synchronous.
+up fn App.attach_automation[T](self: *App, id: event.WindowId, reply: fn(*T, u64, i64) -> i64, data: *T) -> bool {
+    let st = state_of(self, id)
+    if st == null || st.destroying || st.automation != null { return false }
+    st.automation = Automation { reply: (reply as *u8) as fn(*u8, u64, i64) -> i64, data: data as *u8 }
+    return true
+}
+
+up fn App.detach_automation(self: *App, id: event.WindowId, data: *u8) {
+    let st = state_of(self, id)
+    if st == null { return }
+    let handler = st.automation
+    if handler != null && handler.data == data { detach_automation(st) }
 }
 
 up fn App.clear_paint_handler(self: *App, id: event.WindowId) {
@@ -1268,4 +1322,51 @@ up fn App.set_cursor_position(self: *App, id: event.WindowId, x: i64, y: i64) {
     if st != null {
         sys.set_cursor_client_pos(st.hwnd, x, y)
     }
+}
+
+test type Allowance = { remaining: i64 }
+
+test fn Allowance.alloc(a: *Allowance, size: u64, align: u64) -> ?*u8 {
+    if a.remaining == 0 { return null }
+    a.remaining -= 1
+    return testing.alloc.alloc(size, align)
+}
+
+test fn Allowance.resize(a: *Allowance, p: *u8, old: u64, size: u64, align: u64) -> bool { return false }
+
+test fn Allowance.free(a: *Allowance, p: *u8, size: u64, align: u64) {
+    testing.alloc.free(p, size, align)
+}
+
+test "allocation refusal during startup, event growth and IME preserves queue ownership" {
+    var a = Allowance { remaining: 0 }
+    loop i in 0..2 {
+        a.remaining = i
+        let _ = App.new(&a) catch |e| { assert(e == WindowErr.OutOfMemory); continue }
+        panic("startup accepted without storage")
+    }
+    a.remaining = 2
+    let app = App.new(&a) catch { panic("start") }
+    defer app.free()
+    loop i in 0..2 {
+        a.remaining = i
+        let _ = app.create_window(WindowConfig { visible: false }) catch |e| {
+            assert(e == WindowErr.OutOfMemory && app.window_count() == 0)
+            continue
+        }
+        panic("window accepted without storage")
+    }
+    loop i in 0..INITIAL_QUEUE_CAP {
+        push_event(app, event.Event { window: i, mods: 0, kind: event.EventKind.CloseRequested })
+    }
+    var wide: [1]u16 = [65]
+    var text = ime.Text {}
+    assert(!ime.convert(&wide[0], 1, 0, &a, &text))
+    a.remaining = 1
+    assert(ime.convert(&wide[0], 1, 0, &a, &text))
+    var ev = event.Event { window: 1, mods: 0, kind: event.EventKind.ImeCommit(text.value) }
+    push_event(app, ev)
+    assert(app.dropped_events() == 1)
+    loop i in 0..INITIAL_QUEUE_CAP { assert(pop_event(app, &ev) && ev.window == i) }
+    assert(!pop_event(app, &ev))
 }

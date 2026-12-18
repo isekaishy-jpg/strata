@@ -1,0 +1,158 @@
+//! Vertex and texture paint share a linear RGBA8 format. A stroke is an
+//! undo unit, independent of pointer sampling frequency. Zero weights mean
+//! "use procedural rules". Plane 1 is tint + coverage, plane 2 is surface data.
+use std.mem
+use std.math as m
+use std.bin
+use std.fs
+use kit.texture.bake
+use kit.texture.recipe
+
+up type Brush = {
+    plane:i64=0, channel:i64=1, mode:i64=0, radius:f64=0.15, strength:f64=0.7,
+    hardness:f64=0.45, color:[4]u8=[255,68,12,255],
+}
+up type Dirty = { x:i64=0,y:i64=0,right:i64=0,bottom:i64=0 }
+up type Canvas = {
+    side:i64, vertices:i64, identity:u64, size:i64,
+    bytes:*u8, temp:*u8, history:*u8, capacity:i64, cursor:i64=0, count:i64=0,
+    dirty:[6]Dirty=[Dirty {};6],
+}
+
+up fn Canvas.invalidate(c:*Canvas) {
+    loop i in 0..6 {
+        c.dirty[i]=Dirty { right:c.side,bottom:if i<3 {c.side} else {(c.vertices+c.side-1)/c.side} }
+    }
+}
+up fn create(side:i64,vertices:i64,identity:u64) -> ?Canvas {
+    if side<1 || side>2048 || vertices<0 || vertices>side*side { return null }
+    let rows=(vertices+side-1)/side
+    let size=12*side*(side+rows)
+    let capacity=m.min_i64(16,m.max_i64(1,16777216/size))
+    let b=mem.alloc_array[u8](&mem.heap,size)
+    loop j in 0..size { b[j]=0 }
+    return Canvas { side:side,vertices:vertices,identity:identity,size:size,bytes:b,
+        temp:mem.alloc_array[u8](&mem.heap,size),history:mem.alloc_array[u8](&mem.heap,size*capacity),capacity:capacity }
+}
+up fn Canvas.destroy(c:*Canvas) {
+    mem.free_array[u8](&mem.heap,c.bytes,c.size)
+    mem.free_array[u8](&mem.heap,c.temp,c.size)
+    mem.free_array[u8](&mem.heap,c.history,c.size*c.capacity)
+}
+up fn Canvas.offset(c:*Canvas,i:i64) -> i64 {
+    if i<3 { return i*c.side*c.side*4 }
+    let base=12*c.side*c.side
+    return base+(i-3)*((c.size-base)/3)
+}
+up fn Canvas.begin(c:*Canvas) {
+    if c.cursor==c.capacity {
+        loop i in 1..c.capacity { mem.copy_bytes(&c.history[(i-1)*c.size],&c.history[i*c.size],c.size) }
+        c.cursor-=1
+    }
+    mem.copy_bytes(&c.history[c.cursor*c.size],c.bytes,c.size)
+    c.cursor+=1
+    c.count=c.cursor
+}
+up fn Canvas.restore(c:*Canvas,redo:bool) -> bool {
+    if (redo && c.cursor==c.count) || (!redo && c.cursor==0) { return false }
+    if !redo { c.cursor-=1 }
+    let other=&c.history[c.cursor*c.size]
+    mem.copy_bytes(c.temp,c.bytes,c.size)
+    mem.copy_bytes(c.bytes,other,c.size)
+    mem.copy_bytes(other,c.temp,c.size)
+    if redo { c.cursor+=1 }
+    c.invalidate()
+    return true
+}
+
+up fn Canvas.save(c:*Canvas,path:str) -> bool {
+    var a=mem.Arena.pages(4096)
+    defer a.destroy()
+    var w=bin.Writer.new(&a,c.size+28)
+    w.write_u32_le(0x31545053)
+    w.write_u32_le(c.side as u32); w.write_u32_le(c.vertices as u32)
+    w.write_u64_le(c.identity)
+    w.write_u64_le(bake.digest(c.bytes[0..c.size]))
+    w.write_str(c.bytes[0..c.size])
+    let b=w.bytes()
+    let n=fs.write_file(path,b.ptr[0..b.len]) catch { return false }
+    return n==b.len
+}
+up fn Canvas.load(c:*Canvas,path:str) -> bool {
+    let len=fs.file_size(path) catch { return false }
+    if len!=c.size+28 { return false }
+    var a=mem.Arena.pages(4096)
+    defer a.destroy()
+    let data=fs.read_file(path,&a) catch { return false }
+    if data.len!=len { return false }
+    var b=bin.Reader.from_str(data)
+    let magic=b.read_u32_le() catch { return false }
+    let side=b.read_u32_le() catch { return false }
+    let vertices=b.read_u32_le() catch { return false }
+    let id=b.read_u64_le() catch { return false }
+    let hash=b.read_u64_le() catch { return false }
+    if magic!=0x31545053 || id!=c.identity || side as i64!=c.side || vertices as i64!=c.vertices ||
+        hash!=bake.digest(data[28..len]) { return false }
+    c.begin()
+    mem.copy_bytes(c.bytes,&data.ptr[28],c.size)
+    c.invalidate()
+    return true
+}
+up fn Canvas.snapshot(c:*Canvas) { mem.copy_bytes(c.temp,c.bytes,c.size) }
+up fn Canvas.mark(c:*Canvas,plane:i64,i:i64) {
+    let d=&c.dirty[plane]
+    let x=i%c.side; let y=i/c.side
+    if d.right==0 { d.x=x; d.y=y }
+    d.x=m.min_i64(d.x,x); d.y=m.min_i64(d.y,y)
+    d.right=m.max_i64(d.right,x+1); d.bottom=m.max_i64(d.bottom,y+1)
+}
+
+// Modes replace, add, erase, smooth and flood. Neighbours come from UV
+// adjacency or the application mesh, never the storage layout of vertices.
+up fn Canvas.dab(c:*Canvas,b:*Brush,vertex:bool,i:i64,dist:f64,near:[]i64) {
+    let limit=if vertex {c.vertices} else {c.side*c.side}
+    if i<0 || i>=limit || b.plane<0 || b.plane>2 || b.channel<0 || b.channel>3 || !(b.radius>0.0) { return }
+    let plane=b.plane+(if vertex {3} else {0})
+    let base=c.offset(plane)
+    let p=base+4*i
+    let amount=if b.mode==4 {1.0} else {recipe.sat(b.strength)*(1.0-recipe.ramp(b.hardness,1.0,dist/b.radius))}
+    if !(amount>0.0) { return }
+    var value=[0.0;4]
+    var sum=0.0
+    loop k in 0..4 {
+        let old=c.bytes[p+k] as f64
+        var target=if b.plane==1 {b.color[k] as f64} else if k==b.channel {255.0} else if b.plane==2 {old} else {0.0}
+        if b.mode==1 { target=if b.plane==1 || k==b.channel {target+old} else {old} }
+        if b.mode==2 { target=if b.plane==1 || k==b.channel {0.0} else {old} }
+        if b.mode==3 {
+            var total=c.temp[p+k] as f64; var n=1.0
+            loop j in 0..near.len {
+                let adj=near[j]
+                if adj>=0 && adj<limit { total+=c.temp[base+4*adj+k] as f64; n+=1.0 }
+            }
+            target=if b.plane==2 && k!=b.channel {old} else {total/n}
+        }
+        value[k]=m.min_f64(255.0,old+(target-old)*amount)
+        sum+=value[k]
+    }
+    loop k in 0..4 {
+        if b.plane==0 && sum>255.0 { value[k]*=255.0/sum }
+        c.bytes[p+k]=(value[k]+0.5) as u8
+    }
+    c.mark(plane,i)
+}
+
+up fn Canvas.stamp(c:*Canvas,b:*Brush,u:f64,v:f64) {
+    if b.mode==3 { c.snapshot() }
+    let n=c.side
+    let x=u*n as f64; let y=v*n as f64
+    let radius=if b.mode==4 {2*n} else {(b.radius*n as f64) as i64+1}
+    loop j in m.max_i64(0,y as i64-radius)..m.min_i64(n,y as i64+radius+1) {
+        loop i in m.max_i64(0,x as i64-radius)..m.min_i64(n,x as i64+radius+1) {
+            let dx=i as f64+0.5-x; let dy=j as f64+0.5-y
+            let k=j*n+i
+            let near=[if i>0 {k-1} else {k},if i+1<n {k+1} else {k},k-n,k+n]
+            c.dab(b,false,k,m.sqrt(dx*dx+dy*dy)/n as f64,near[0..4])
+        }
+    }
+}

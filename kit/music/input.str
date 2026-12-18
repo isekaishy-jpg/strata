@@ -153,7 +153,7 @@ up fn Input.free(self: *Input) {
 
 up fn Message.play(msg: *Message, p: *tr.Player) {
     if msg.kind < 2 {
-        p.plan.live_key(p.bank, msg.track, msg.id, msg.key, msg.x, msg.kind == 1, msg.y)
+        p.plan.channel_key(p.bank, msg.track, msg.id, msg.key, msg.x, msg.kind == 1, msg.y, msg.ch)
     } else if msg.kind == 2 {
         p.plan.track_expression(msg.track, msg.id, msg.x, msg.y, msg.z)
     } else {
@@ -169,9 +169,7 @@ up fn Input.output(self: *Input, p: *tr.Player) -> *tr.Player {
     return p
 }
 
-fn Input.send(self: *Input, p: *tr.Player, q: Message) {
-    var msg = q
-    msg.play(self.output(p))
+fn Input.record(self: *Input, q: Message) {
     if self.armed {
         if self.n < 65536 {
             self.log[self.n] = q
@@ -183,13 +181,20 @@ fn Input.send(self: *Input, p: *tr.Player, q: Message) {
     }
 }
 
+fn Input.send(self: *Input, p: *tr.Player, q: Message) {
+    var msg = q
+    msg.play(self.output(p))
+    self.record(q)
+}
+
 fn Input.touch(self: *Input, p: *tr.Player, key: Held, frame: i64, pass: i64, pressure: f64) {
     self.send(p, Message { kind: 2, id: key.id, frame: frame, pass: pass, track: key.track, x: self.bend[key.ch], y: pressure, z: self.color[key.ch] })
 }
 
-fn Input.off(self: *Input, p: *tr.Player, i: i64, frame: i64, pass: i64, lift: f64) {
+fn Input.off(self: *Input, p: *tr.Player, i: i64, frame: i64, pass: i64, lift: f64, silent: bool) {
     let q = self.held[i]
-    self.send(p, Message { kind: 0, frame: frame, pass: pass, track: q.track, id: q.id, ch: q.ch, x: q.velocity, y: lift, key: q.key })
+    let end = Message { kind: 0, frame: frame, pass: pass, track: q.track, id: q.id, ch: q.ch, x: q.velocity, y: lift, key: q.key }
+    if silent { self.record(end) } else { self.send(p, end) }
     self.count -= 1
     loop j in i..self.count {
         self.held[j] = self.held[j + 1]
@@ -214,7 +219,7 @@ fn Input.pedal(self: *Input, p: *tr.Player, ch: i64, k: i64, route: i64, x: f64,
 
 up fn Input.clear(self: *Input, p: *tr.Player, frame: i64) {
     loop self.count > 0 {
-        self.off(p, self.count - 1, frame, p.passes, 0.0)
+        self.off(p, self.count - 1, frame, p.passes, 0.0, false)
     }
     loop ch in 0..16 {
         loop k in 0..3 {
@@ -240,14 +245,24 @@ up fn Input.dispatch(self: *Input, p: *tr.Player, data: i64, frame: i64, pass: i
     if op == 128 || op == 144 && v == 0 {
         loop i in 0..self.count {
             if self.held[i].ch == ch && self.held[i].key == k {
-                self.off(p, i, frame, pass, x)
+                self.off(p, i, frame, pass, x, false)
                 return
             }
         }
         return
     }
     if op == 176 && (k == 120 || k == 123) {
-        self.clear(p, frame)
+        // Record note ends for both controllers. CC120 must not dispatch
+        // key-up samples or pedal releases that can steal unrelated voices.
+        var i = self.count
+        loop i > 0 {
+            i -= 1
+            if self.held[i].ch == ch { self.off(p, i, frame, pass, 0.0, k == 120) }
+        }
+        if k == 120 {
+            let player = self.output(p)
+            player.plan.silence_channel(ch)
+        }
         return
     }
     if op == 176 && (k == 64 || k == 67 || k == 66) {
@@ -259,7 +274,7 @@ up fn Input.dispatch(self: *Input, p: *tr.Player, data: i64, frame: i64, pass: i
     }
     if op == 144 {
         if self.count == 256 {
-            self.off(p, 0, frame, pass, 0.0)
+            self.off(p, 0, frame, pass, 0.0, false)
         }
         self.serial = self.serial % 900000 + 1
         let key = Held { track: t, ch: ch, id: self.serial + 4096, key: k, velocity: x }

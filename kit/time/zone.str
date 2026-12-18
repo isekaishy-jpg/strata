@@ -1,0 +1,407 @@
+//! Local time and time zones, as Windows keeps them: the zone where the program runs and any zone
+//! by its name, a UTC time read on its clocks and a reading on its clocks as UTC, the offset and
+//! whether daylight saving applies at a moment, and the zone's names. At a change of the clocks a
+//! reading happens twice (they go back) or never (they go forward), and is told as such, not
+//! guessed. `std.date` gives UTC only: this is for logs, schedules and anything a person reads.
+//!
+//!     let z = zone.local()
+//!     let here = z.to_local(date.now_utc()) catch { ... }
+//!     // here.time, here.offset_minutes, here.daylight
+
+use std.date
+use std.mem
+use std.vec
+test use std.str
+
+// A SYSTEMTIME: Windows' date and time, eight u16 fields.
+type SysTime = {
+    year: u16 = 0,
+    month: u16 = 0,
+    weekday: u16 = 0,
+    day: u16 = 0,
+    hour: u16 = 0,
+    minute: u16 = 0,
+    second: u16 = 0,
+    millis: u16 = 0,
+}
+
+extern "kernel32.dll" fn GetDynamicTimeZoneInformation(info: *u8) -> u32
+extern "advapi32.dll" fn EnumDynamicTimeZoneInformation(index: u32, info: *u8) -> u32
+extern "kernel32.dll" fn GetTimeZoneInformationForYear(year: u16, zone: *u8, rules: *u8) -> i32
+extern "kernel32.dll" fn SystemTimeToTzSpecificLocalTimeEx(zone: *u8, utc: *SysTime, local: *SysTime) -> i32
+
+// DYNAMIC_TIME_ZONE_INFORMATION, in u32 words: the bias at 0, the standard name at 4 bytes, the
+// standard date at 68, its bias at 84, the daylight name at 88, the daylight date at 152, its bias
+// at 168, the zone's key at 172 and whether daylight saving was turned off at 428; 432 bytes.
+// TIME_ZONE_INFORMATION is its first 172 bytes.
+let INFO_WORDS: i64 = 108
+let TIME_ZONE_ID_INVALID: u32 = 0xFFFFFFFF
+let ERROR_NO_MORE_ITEMS: u32 = 259
+
+/// A time zone as Windows keeps it: its rules, year by year, and its names.
+up type Zone = {
+    info: [108]u32,
+}
+
+up type ZoneErr =
+    // A year Windows' clock cannot hold (before 1601 or after 30827), or a time it refused.
+    | OutOfRange
+
+/// A moment as it reads on a zone's clocks: the reading, how far it is ahead of UTC (behind when
+/// negative), and whether daylight saving applies.
+up type Local = {
+    time: date.DateTime,
+    offset_minutes: i64,
+    daylight: bool,
+}
+
+/// The two moments a reading means when the clocks go back over it, earlier first.
+up type Both = {
+    earlier: date.DateTime,
+    later: date.DateTime,
+}
+
+/// What a reading on a zone's clocks is in UTC: one moment; two, when the clocks go back over it;
+/// or none, when they go forward over it. For none, `Never` holds the moment the reading would be
+/// by the clocks before the change, which after it read later by as much as they jumped.
+up type Reading =
+    | Once(date.DateTime)
+    | Twice(Both)
+    | Never(date.DateTime)
+
+fn bytes(z: *Zone) -> *u8 {
+    return (&z.info[0]) as *u8
+}
+
+fn word_at(z: *Zone, byte_offset: i64) -> i32 {
+    return z.info[byte_offset / 4] as i32
+}
+
+// The text of the UTF-16 name at `byte_offset`, of at most `units` units, from `arena`.
+fn name_at(z: *Zone, byte_offset: i64, units: i64, arena: mem.Allocator) -> str {
+    let p = ((bytes(z) as i64) + byte_offset) as *u16
+    var n: i64 = 0
+    loop n < units && p[n] != 0 {
+        n += 1
+    }
+    return mem.utf8_from_wide(p, n, arena)
+}
+
+/// The zone where the program runs, as the system is set; daylight saving as the system applies
+/// it, even when the user has turned it off.
+up fn local() -> Zone {
+    var z = Zone { info: [0; 108] }
+    if GetDynamicTimeZoneInformation(bytes(&z)) == TIME_ZONE_ID_INVALID {
+        // No zone the system can say: UTC, all zeros.
+        z.info = [0; 108]
+    }
+    return z
+}
+
+fn same_ascii(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    loop i in 0..a.len {
+        var x = a[i]
+        var y = b[i]
+        if x >= 'A' && x <= 'Z' { x += 32 }
+        if y >= 'A' && y <= 'Z' { y += 32 }
+        if x != y {
+            return false
+        }
+    }
+    return true
+}
+
+/// The zone Windows keeps under `key`, such as `Pacific Standard Time` or `UTC` (its key, not
+/// its display name, which differs by language), letter case aside; null when there is none.
+up fn named(key: str) -> ?Zone {
+    var scratch = mem.Arena.new(&mem.heap)
+    defer scratch.destroy()
+    var z = Zone { info: [0; 108] }
+    var i: u32 = 0
+    loop EnumDynamicTimeZoneInformation(i, bytes(&z)) == 0 {
+        if same_ascii(name_at(&z, 172, 128, &scratch), key) {
+            return z
+        }
+        scratch.reset()
+        i += 1
+    }
+    return null
+}
+
+/// The keys of every zone Windows keeps, each from `arena`, in Windows' order.
+up fn keys(arena: mem.Allocator) -> vec.Vec[str] {
+    var out = vec.Vec.new[str](arena)
+    var z = Zone { info: [0; 108] }
+    var i: u32 = 0
+    loop EnumDynamicTimeZoneInformation(i, bytes(&z)) == 0 {
+        out.push(name_at(&z, 172, 128, arena))
+        i += 1
+    }
+    return out
+}
+
+/// The zone's key: what `named` finds it by, the same in every language.
+up fn Zone.key(z: *Zone, arena: mem.Allocator) -> str {
+    return name_at(z, 172, 128, arena)
+}
+
+/// The zone's name for its standard time, in the system's language.
+up fn Zone.standard_name(z: *Zone, arena: mem.Allocator) -> str {
+    return name_at(z, 4, 32, arena)
+}
+
+/// The zone's name for its daylight saving time, in the system's language.
+up fn Zone.daylight_name(z: *Zone, arena: mem.Allocator) -> str {
+    return name_at(z, 88, 32, arena)
+}
+
+// The offsets the zone's rules give for `year`, in minutes ahead of UTC: standard, and daylight
+// when it has daylight saving that year (null when not). False when Windows has no rules for it.
+fn offsets_for(z: *Zone, year: i64, standard: *i64, daylight: *?i64) -> bool {
+    if year < 1601 || year > 30827 {
+        return false
+    }
+    var rules: [43]u32 = [0; 43]
+    if GetTimeZoneInformationForYear(year as u16, bytes(z), (&rules[0]) as *u8) == 0 {
+        return false
+    }
+    let bias = rules[0] as i32 as i64
+    standard.* = -(bias + (rules[21] as i32 as i64))
+    // The daylight date's month (bytes 154 and 155, after its year) is 0 when there is no daylight
+    // saving.
+    let month = rules[38] >> 16
+    let disabled = (z.info[107] & 0xFF) != 0
+    if month == 0 || disabled {
+        daylight.* = null
+    } else {
+        daylight.* = -(bias + (rules[42] as i32 as i64))
+    }
+    return true
+}
+
+fn to_sys(t: date.DateTime) -> SysTime {
+    return SysTime {
+        year: t.year as u16,
+        month: t.month as u16,
+        day: t.day as u16,
+        hour: t.hour as u16,
+        minute: t.minute as u16,
+        second: t.second as u16,
+        millis: t.millis as u16,
+    }
+}
+
+fn from_sys(s: SysTime) -> date.DateTime {
+    return date.DateTime {
+        year: s.year as i64,
+        month: s.month as i64,
+        day: s.day as i64,
+        hour: s.hour as i64,
+        minute: s.minute as i64,
+        second: s.second as i64,
+        millis: s.millis as i64,
+    }
+}
+
+fn in_range(t: date.DateTime) -> bool {
+    return t.year >= 1601 && t.year <= 30827
+}
+
+/// `utc` as it reads on the zone's clocks, with the offset then and whether daylight saving
+/// applies. `OutOfRange` for a year Windows' clock cannot hold.
+up fn Zone.to_local(z: *Zone, utc: date.DateTime) -> Local ! ZoneErr {
+    if !in_range(utc) {
+        return err(ZoneErr.OutOfRange)
+    }
+    var u = to_sys(utc)
+    var l = SysTime {}
+    if SystemTimeToTzSpecificLocalTimeEx(bytes(z), &u, &l) == 0 {
+        return err(ZoneErr.OutOfRange)
+    }
+    let reading = from_sys(l)
+    let offset = (reading.to_unix_secs() - utc.to_unix_secs()) / 60
+    var standard: i64 = 0
+    var daylight: ?i64 = null
+    var is_daylight = false
+    if offsets_for(z, reading.year, &standard, &daylight) {
+        let d = daylight
+        if d != null {
+            is_daylight = offset != standard && d == offset
+        }
+    }
+    return ok(Local { time: reading, offset_minutes: offset, daylight: is_daylight })
+}
+
+/// How far the zone's clocks are ahead of UTC at `utc`, in minutes (behind when negative).
+up fn Zone.offset_at(z: *Zone, utc: date.DateTime) -> i64 ! ZoneErr {
+    let l = try z.to_local(utc)
+    return ok(l.offset_minutes)
+}
+
+// `reading` less `minutes`, as UTC, its milliseconds kept.
+fn minus(reading: date.DateTime, minutes: i64) -> date.DateTime {
+    var t = date.from_unix_secs(reading.to_unix_secs() - minutes * 60)
+    t.millis = reading.millis
+    return t
+}
+
+fn add_offset(list: []i64, n: *i64, o: i64) {
+    loop i in 0..n.* {
+        if list[i] == o {
+            return
+        }
+    }
+    if n.* < list.len {
+        list[n.*] = o
+        n.* += 1
+    }
+}
+
+/// What `reading`, a time on the zone's clocks, is in UTC: once, twice when the clocks go back
+/// over it, or never when they go forward over it. Every offset the zone's rules give about then
+/// is tried, and a UTC time Windows reads back as `reading` is one it means.
+up fn Zone.from_local(z: *Zone, reading: date.DateTime) -> Reading ! ZoneErr {
+    if !in_range(reading) {
+        return err(ZoneErr.OutOfRange)
+    }
+    var offsets: [8]i64 = [0; 8]
+    var n: i64 = 0
+    loop y in reading.year - 1..reading.year + 2 {
+        var standard: i64 = 0
+        var daylight: ?i64 = null
+        if offsets_for(z, y, &standard, &daylight) {
+            add_offset(offsets[0..8], &n, standard)
+            let d = daylight
+            if d != null {
+                add_offset(offsets[0..8], &n, d)
+            }
+        }
+    }
+    if n == 0 {
+        return err(ZoneErr.OutOfRange)
+    }
+    var found: [2]date.DateTime = [reading, reading]
+    var count: i64 = 0
+    // For a reading that never happens: the tried moment read back nearest after it.
+    var after = reading
+    var after_gap: i64 = 0x7FFFFFFFFFFFFFFF
+    loop i in 0..n {
+        let utc = minus(reading, offsets[i])
+        if !in_range(utc) {
+            continue
+        }
+        let back = try z.to_local(utc)
+        if back.time == reading {
+            if count == 0 || (count == 1 && found[0] != utc) {
+                found[count] = utc
+                count += 1
+            }
+        } else {
+            let gap = back.time.to_unix_secs() - reading.to_unix_secs()
+            if gap > 0 && gap < after_gap {
+                after_gap = gap
+                after = utc
+            }
+        }
+    }
+    if count == 0 {
+        return ok(Reading.Never(after))
+    }
+    if count == 1 {
+        return ok(Reading.Once(found[0]))
+    }
+    if found[0].to_unix_secs() > found[1].to_unix_secs() {
+        return ok(Reading.Twice(Both { earlier: found[1], later: found[0] }))
+    }
+    return ok(Reading.Twice(Both { earlier: found[0], later: found[1] }))
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn at(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> date.DateTime {
+    return date.DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: 0, millis: 0 }
+}
+
+test fn zone_of(key: str) -> Zone {
+    let z = named(key)
+    assert(z != null)
+    return z
+}
+
+test fn read(z: *Zone, utc: date.DateTime) -> Local {
+    return z.to_local(utc) catch { Local { time: utc, offset_minutes: -99999, daylight: false } }
+}
+
+test fn meant(z: *Zone, reading: date.DateTime) -> Reading {
+    return z.from_local(reading) catch { Reading.Never(reading) }
+}
+
+test "a zone found by its key, and its names" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var z = zone_of("pacific standard time")
+    assert(str.eq(z.key(&arena), "Pacific Standard Time"))
+    assert(z.standard_name(&arena).len > 0 && z.daylight_name(&arena).len > 0)
+    assert(named("No Such Zone Anywhere") == null)
+    let all = keys(&arena)
+    var has_utc = false
+    loop i in 0..all.len {
+        if str.eq(all.ptr[i], "UTC") { has_utc = true }
+    }
+    assert(all.len > 50 && has_utc)
+}
+
+test "UTC read on a zone's clocks, either side of a change" {
+    var z = zone_of("Pacific Standard Time")
+    // 2024-03-10, 02:00 PST: the clocks go to 03:00 PDT.
+    let before = read(&z, at(2024, 3, 10, 9, 59))
+    assert(before.time == at(2024, 3, 10, 1, 59) && before.offset_minutes == -480 && !before.daylight)
+    let after = read(&z, at(2024, 3, 10, 10, 0))
+    assert(after.time == at(2024, 3, 10, 3, 0) && after.offset_minutes == -420 && after.daylight)
+    let off = z.offset_at(at(2024, 7, 1, 12, 0)) catch { 0 }
+    assert(off == -420)
+    // No daylight saving, and an offset that is not whole hours.
+    var india = zone_of("India Standard Time")
+    let i = read(&india, at(2024, 7, 1, 12, 0))
+    assert(i.time == at(2024, 7, 1, 17, 30) && i.offset_minutes == 330 && !i.daylight)
+}
+
+test "a reading that happens once, twice, or never" {
+    var z = zone_of("Pacific Standard Time")
+    let once = meant(&z, at(2024, 3, 10, 1, 30))
+    assert(once == Reading.Once(at(2024, 3, 10, 9, 30)))
+    // The hour skipped in March: by the clocks before, 02:30 PST is 10:30 UTC, which reads 03:30.
+    let never = meant(&z, at(2024, 3, 10, 2, 30))
+    assert(never == Reading.Never(at(2024, 3, 10, 10, 30)))
+    // The hour repeated in November: 01:30 PDT, then 01:30 PST.
+    let twice = meant(&z, at(2024, 11, 3, 1, 30))
+    assert(twice == Reading.Twice(Both { earlier: at(2024, 11, 3, 8, 30), later: at(2024, 11, 3, 9, 30) }))
+    // In the south the clocks go back in April: Sydney, 2024-04-07, 03:00 AEDT to 02:00 AEST.
+    var sydney = zone_of("AUS Eastern Standard Time")
+    let south = meant(&sydney, at(2024, 4, 7, 2, 30))
+    assert(south == Reading.Twice(Both { earlier: at(2024, 4, 6, 15, 30), later: at(2024, 4, 6, 16, 30) }))
+}
+
+test "the zone where the program runs reads now back as now" {
+    var z = local()
+    let now = date.now_utc()
+    let here = read(&z, now)
+    assert(here.offset_minutes > -99999)
+    let back = meant(&z, here.time)
+    match back {
+        Reading.Once(t) => { assert(t == now) }
+        Reading.Twice(b) => { assert(b.earlier == now || b.later == now) }
+        Reading.Never(_) => { assert(false) }
+    }
+    var refused = false
+    let _ = z.to_local(at(1500, 1, 1, 0, 0)) catch |e| {
+        refused = e == ZoneErr.OutOfRange
+        Local { time: now, offset_minutes: 0, daylight: false }
+    }
+    assert(refused)
+}

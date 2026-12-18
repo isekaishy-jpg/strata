@@ -1,0 +1,116 @@
+//! Four-operator synthesis. State belongs to one prepared voice.
+use std.math as m
+use core
+use motion as mo
+
+up fn render[T](self:*T,hz:f64,sr:f64,dt:f64,beat_dt:f64,mod:*mo.Controls)->f64 {
+    let ctl = self.patch.controls
+    var e: [4]f64 = [0.0; 4]
+    var delta = [0.0; 4]
+    loop k in 0..4 {
+        delta[k] = hz * self.patch.fm_ratios[k] * dt
+        if ctl != null && ctl.spec.operators[k].enabled {
+            let op = &ctl.spec.operators[k]
+            delta[k] = (if op.hz > 0.0 { op.hz * dt } else { delta[k] }) * self.op_tune[k]
+        }
+        self.op_phase[k] += delta[k]
+        if self.op_phase[k] >= 1.0 {
+            self.op_phase[k] -= m.floor(self.op_phase[k])
+        }
+        e[k] = self.op_env[k]
+        if ctl == null || !ctl.spec.operators[k].enabled {
+            self.op_env[k] = e[k] * self.op_mul[k]
+        }
+        if ctl != null {
+            e[k] *= core.clamp(1.0 + mod.value[19 + k], 0.0, 9.0)
+            if ctl.spec.operators[k].enabled {
+                let op = &ctl.spec.operators[k]
+                let seg = &self.op_segments[k]
+                if self.releasing && seg.stage != core.EnvStage.Release {
+                    seg.release(op.envelope)
+                }
+                e[k] *= core.advance_envelope(seg, &op.envelope, if op.envelope.beats { beat_dt } else { dt })
+                continue
+            }
+            if ctl.spec.attack[k] > 0.0 {
+                e[k] *= core.smoothstep(self.note_time / ctl.spec.attack[k])
+            }
+            if self.releasing && ctl.spec.release[k] > 0.0 {
+                self.op_env[k] *= m.exp(-6.0 * dt / ctl.spec.release[k])
+            }
+        }
+    }
+    let algo = self.patch.fm_algo
+    var out = 0.0
+    if algo == 6 {
+        var routing = self.patch.routing
+        if mod.value[23] != 0.0 {
+            loop i in 0..4 {
+                routing.feedback[i] += mod.value[23]
+            }
+        }
+        var quality = 1
+        if ctl != null {
+            quality = ctl.spec.quality
+            loop i in 0..6 {
+                let op = if i == 0 { 1 } else if i == 1 || i == 3 { 2 } else { 3 }
+                routing.edge[i] = core.clamp((routing.edge[i] + mod.value[32 + i]) * ctl.spec.operators[op].index, -48.0, 48.0)
+            }
+            loop i in 0..4 {
+                routing.output[i] = core.clamp((routing.output[i] + mod.value[38 + i]) * ctl.spec.operators[i].carrier, -12.0, 12.0)
+                routing.feedback[i] = core.clamp(routing.feedback[i] + mod.value[42 + i], -12.0, 12.0)
+            }
+        }
+        if quality == 1 {
+            out = routing.run(&self.op_phase[0], &e[0], &self.fm_memory[0])
+        } else {
+            var samples = [0.0; 4]
+            loop j in 0..quality {
+                var phi = self.op_phase
+                loop i in 0..4 {
+                    phi[i] -= delta[i] * (quality - 1 - j) as f64 / quality as f64
+                }
+                samples[j] = routing.run(&phi[0], &e[0], &self.fm_memory[0])
+            }
+            out = self.down[0].process(&samples[0], quality)
+        }
+    } else {
+        let op4 = m.sin(core.TAU * self.op_phase[3] + (self.patch.fm_feedback + mod.value[23]) * self.op4_prev) * e[3]
+        self.op4_prev = op4
+        if algo == 0 {
+            // Stack: 4 -> 3 -> 2 -> 1
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1] + op3) * e[1]
+            out = m.sin(core.TAU * self.op_phase[0] + op2) * e[0]
+        } else if algo == 1 {
+            // Dual-pair: (4 -> 3) + (2 -> 1)
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1]) * e[1]
+            let op1 = m.sin(core.TAU * self.op_phase[0] + op2) * e[0]
+            out = (op1 + op3) * 0.65
+        } else if algo == 2 {
+            // E-Piano: (4 -> 3) + (2 -> 1) with warm blend
+            let op2 = m.sin(core.TAU * self.op_phase[1]) * e[1]
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4) * e[2]
+            out = m.sin(core.TAU * self.op_phase[0] + op2 + op3) * e[0]
+        } else if algo == 3 {
+            // Bell: (4 -> 2) + (3 -> 1)
+            let op2 = m.sin(core.TAU * self.op_phase[1] + op4) * e[1]
+            let op3 = m.sin(core.TAU * self.op_phase[2]) * e[2]
+            let op1 = m.sin(core.TAU * self.op_phase[0] + op3) * e[0]
+            out = (op1 + op2 * 0.6) * 0.7
+        } else if algo == 4 {
+            // Organ: all parallel
+            let op3 = m.sin(core.TAU * self.op_phase[2]) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1]) * e[1]
+            let op1 = m.sin(core.TAU * self.op_phase[0]) * e[0]
+            out = (op1 + op2 + op3 + op4) * 0.35
+        } else {
+            // Bass: 4 -> 3 -> 2 -> 1 with lowpass warmth
+            let op3 = m.sin(core.TAU * self.op_phase[2] + op4 * 1.4) * e[2]
+            let op2 = m.sin(core.TAU * self.op_phase[1] + op3) * e[1]
+            out = self.svf.process(m.sin(core.TAU * self.op_phase[0] + op2) * e[0], self.patch.cutoff_hz, 0.9, sr, core.FilterMode.Lowpass)
+        }
+    }
+    return out
+}

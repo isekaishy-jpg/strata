@@ -1,0 +1,105 @@
+//! Offline playback for resident mono/stereo samples into a 48 kHz club bus.
+//! Trim in native frames. Fit to a fixed gate with an optional interior landmark.
+//! A borrowed slice limits sinc reads and WSOLA analysis to the selected audio.
+use std.math as m
+use std.mem
+use kit.synth.sample_data as sm
+use kit.synth.core as d
+use kit.synth.club as c
+use kit.dsp.warp
+
+up type Cue = {
+    first: i64 = 0,
+    end: i64 = 0,
+    at: i64 = 0,
+    gate: i64 = 0,
+    tune: f64 = 0.0,
+    gain: f64 = 1.0,
+    pan: f64 = 0.0,
+    attack: f64 = 0.001,
+    release: f64 = 0.014,
+    reverse: bool = false,
+    fit: bool = false,
+    rhythm: bool = false,
+    landmark: i64 = 0,
+    beat: i64 = 0,
+    highpass: f64 = 0.0,
+    lowpass: f64 = 0.0,
+}
+
+fn emit(x: *sm.SampleData, b: c.Bus, p: *Cue, rate: f64, n: i64) {
+    var hp = [d.Svf {  }; 2]
+    var lp = [d.Svf {  }; 2]
+    let fade = m.max_f64(1.0, p.release * 48000.0)
+    let rise = m.max_f64(1.0, p.attack * 48000.0)
+    let frames = if b.n - p.at < n { b.n - p.at } else { n }
+    loop i in 0..frames {
+        let pos = m.min_f64(i as f64 * rate, (x.frames - 1) as f64)
+        let u = if p.reverse { (x.frames - 1) as f64 - pos } else { pos }
+        let value = x.read_rate(u, rate, 2)
+        var y = [value.l, value.r]
+        loop j in 0..2 {
+            if p.highpass > 0.0 {
+                y[j] = hp[j].process(y[j], p.highpass, 0.707, 48000.0, d.FilterMode.Highpass)
+            }
+            if p.lowpass > 0.0 {
+                y[j] = lp[j].process(y[j], p.lowpass, 0.707, 48000.0, d.FilterMode.Lowpass)
+            }
+        }
+        let level = p.gain * d.smoothstep(i as f64 / rise) * d.smoothstep((frames - i - 1) as f64 / fade)
+        c.put(b, p.at + i, y[0] * level * m.sqrt(1.0 - p.pan), y[1] * level * m.sqrt(1.0 + p.pan))
+    }
+}
+
+// landmark is relative to first in forward source frames, beat relative to at
+// in output frames. Return false without writing audio on invalid settings.
+up fn place(a: mem.Allocator, x: *sm.SampleData, b: c.Bus, p: Cue) -> bool {
+    let data = x.samples
+    let stop = if p.end == 0 { x.frames } else { p.end }
+    if data == null || x.stream != null || x.channels < 1 || x.channels > 2 || x.sample_rate < 8000 || x.sample_rate > 384000 || p.first < 0 || stop <= p.first || stop > x.frames || stop - p.first < 3 || p.at < 0 || b.n < 3 || p.at > b.n - 3 || p.gate < 0 || p.gate > 67108864 {
+        return false
+    }
+    if !(p.tune >= -36.0 && p.tune <= 36.0 && p.pan >= -1.0 && p.pan <= 1.0 && p.gain >= 0.0 && p.gain <= 16.0 && p.attack >= 0.0 && p.attack <= 60.0 && p.release >= 0.0 && p.release <= 60.0 && p.highpass >= 0.0 && p.highpass <= 21000.0 && p.lowpass >= 0.0 && p.lowpass <= 21000.0) {
+        return false
+    }
+    let count = stop - p.first
+    let rate = x.sample_rate as f64 / 48000.0 * m.pow_f64(2.0, p.tune / 12.0)
+    var sub = sm.SampleData { alloc: a, samples: &data[p.first * x.channels], frames: count, channels: x.channels, sample_rate: x.sample_rate }
+    let natural = m.ceil(count as f64 / rate) as i64
+    if !p.fit {
+        if p.landmark != 0 || p.beat != 0 {
+            return false
+        }
+        let n = if p.gate > 0 && p.gate < natural { p.gate } else { natural }
+        if n < 3 {
+            return false
+        }
+        emit(&sub, b, &p, rate, n)
+        return true
+    }
+    if p.gate < 3 {
+        return false
+    }
+    let length = (p.gate as f64 * rate + 0.5) as i64
+    var map = warp.Map { rhythm: p.rhythm }
+    if p.landmark != 0 || p.beat != 0 {
+        if p.landmark <= 0 || p.landmark >= count || p.beat <= 0 || p.beat >= p.gate {
+            return false
+        }
+        let dest = if p.reverse { p.gate - p.beat } else { p.beat }
+        if !map.add(p.landmark, (dest as f64 * rate + 0.5) as i64) {
+            return false
+        }
+    }
+    if !map.add(count, length) {
+        return false
+    }
+    var result = map.render(a, &sub)
+    if result == null {
+        return false
+    }
+    var sample: sm.SampleData = result
+    defer sample.free()
+    emit(&sample, b, &p, rate, p.gate)
+    return true
+}

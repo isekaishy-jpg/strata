@@ -11,6 +11,7 @@
 //! Two rules keep a version meaning one thing: an installed version is never replaced, and an
 //! install that would leave anything in the store without something it needs is refused whole.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -79,42 +80,89 @@ impl Store {
     /// Everything `wanted` needs from the store, itself included: each kit's name, version and
     /// the folder its modules are in. `by` names who wants them, for messages. A program has
     /// one version of a kit, so two different versions of one kit are an error naming both.
+    ///
+    /// A megakit (M336) gives its members as kits named `<megakit>.<member>`: all of them for
+    /// `strata3d = "2.0"`, and for `"strata3d.math" = "2.0"` the member and the siblings it
+    /// imports, as its packed manifest records, with only the outside kits those import. A
+    /// member has no version but its megakit's, so the one-version rule is the megakit's.
     pub fn resolve(&self, wanted: &[(String, String)], by: &str) -> Result<Vec<(String, String, PathBuf)>, String> {
-        let mut found: Vec<(String, String, PathBuf, String)> = Vec::new();
-        let mut queue: Vec<(String, String, String)> =
+        let mut versions: Vec<(String, String, String)> = Vec::new();
+        let mut found: Vec<(String, String, PathBuf)> = Vec::new();
+        let mut queue: VecDeque<(String, String, String)> =
             wanted.iter().map(|(name, version)| (name.clone(), version.clone(), by.to_string())).collect();
-        while !queue.is_empty() {
-            let (name, version, by) = queue.remove(0);
-            if let Some((_, other, _, other_by)) = found.iter().find(|(n, ..)| *n == name) {
-                if *other != version {
+        while let Some((name, version, by)) = queue.pop_front() {
+            let (base, member) = match name.split_once('.') {
+                Some((b, m)) => (b.to_string(), Some(m.to_string())),
+                None => (name.clone(), None),
+            };
+            match versions.iter().find(|(n, ..)| *n == base) {
+                Some((_, other, other_by)) if *other != version => {
                     return Err(format!(
-                        "{by} uses kit {name} {version}, but {other_by} uses {name} {other}; a program has one version of a kit"
+                        "{by} uses kit {name} {version}, but {other_by} uses {base} {other}; a program has one version of a kit"
                     ));
                 }
-                continue;
+                Some(_) => {}
+                None => versions.push((base.clone(), version.clone(), by.clone())),
             }
-            let dir = self.kit_dir(&name, &version);
-            if !self.has(&name, &version) {
+            let dir = self.kit_dir(&base, &version);
+            if !self.has(&base, &version) {
                 return Err(format!(
-                    "kit {name} {version}, used by {by}, is not installed (looked in {})",
+                    "kit {base} {version}, used by {by}, is not installed (looked in {})",
                     locate::display(&dir)
                 ));
             }
             let manifest = Manifest::load(&dir.join(MANIFEST_NAME))?;
-            let is_that_kit = manifest
-                .package
-                .as_ref()
-                .is_some_and(|p| p.kind == TargetKind::Kit && p.name == name && p.version == version);
-            if !is_that_kit {
-                return Err(format!("{} does not hold kit {name} {version}", locate::display(&dir)));
-            }
+            let Some(package) = manifest.package.as_ref().filter(|p| p.name == base && p.version == version) else {
+                return Err(format!("{} does not hold kit {base} {version}", locate::display(&dir)));
+            };
             let user = format!("kit {name} {version}");
-            for (dep, dep_version) in manifest.dependencies {
-                queue.push((dep, dep_version, user.clone()));
+            match package.kind {
+                TargetKind::Kit => {
+                    if member.is_some() {
+                        return Err(format!("{by} uses {name}, but {base} {version} is a kit, not a megakit with members"));
+                    }
+                    if found.iter().any(|(n, ..)| *n == base) {
+                        continue;
+                    }
+                    for (dep, dep_version) in &manifest.dependencies {
+                        queue.push_back((dep.clone(), dep_version.clone(), user.clone()));
+                    }
+                    found.push((base, version, dir.join("src")));
+                }
+                TargetKind::Megakit => {
+                    let members: Vec<String> =
+                        manifest.members.iter().flatten().map(|m| m.to_string_lossy().replace('\\', "/")).collect();
+                    let take: Vec<String> = match &member {
+                        None => members.clone(),
+                        Some(m) => {
+                            if !members.contains(m) {
+                                return Err(format!("{by} uses {name}, but megakit {base} {version} has no member {m}"));
+                            }
+                            siblings_of(&manifest, m)
+                        }
+                    };
+                    let mut outside: BTreeSet<String> = BTreeSet::new();
+                    for m in &take {
+                        match (&member, manifest.member_kits.iter().find(|(n, _)| n == m)) {
+                            (Some(_), Some((_, kits))) => outside.extend(kits.iter().cloned()),
+                            _ => outside.extend(manifest.dependencies.iter().map(|(k, _)| k.clone())),
+                        }
+                        let full = format!("{base}.{m}");
+                        if !found.iter().any(|(n, ..)| *n == full) {
+                            found.push((full, version.clone(), dir.join(m).join("src")));
+                        }
+                    }
+                    for kit in outside {
+                        let Some((_, v)) = manifest.dependencies.iter().find(|(k, _)| *k == kit) else {
+                            return Err(format!("{} records that a member uses kit {kit}, which its [dependencies] do not name", locate::display(&dir)));
+                        };
+                        queue.push_back((kit, v.clone(), user.clone()));
+                    }
+                }
+                _ => return Err(format!("{} does not hold kit {base} {version}", locate::display(&dir))),
             }
-            found.push((name, version, dir.join("src"), by));
         }
-        Ok(found.into_iter().map(|(name, version, src, _)| (name, version, src)).collect())
+        Ok(found)
     }
 
     /// Install the kit in `folder`, and every kit in its `deps` folder, that the store does not
@@ -147,9 +195,12 @@ impl Store {
                 let is_that_kit = inner
                     .package
                     .as_ref()
-                    .is_some_and(|p| p.kind == TargetKind::Kit && p.name == name && p.version == version);
+                    .is_some_and(|p| matches!(p.kind, TargetKind::Kit | TargetKind::Megakit) && p.name == name && p.version == version);
                 if !is_that_kit {
                     return Err(format!("{} does not hold kit {name} {version}", locate::display(&dir)));
+                }
+                if inner.package.as_ref().is_some_and(|p| p.kind == TargetKind::Megakit) && !packed_megakit(&inner) {
+                    return Err(refuse_unpacked(&name, &dir));
                 }
                 if dir.join("deps").exists() {
                     return Err(format!(
@@ -165,7 +216,10 @@ impl Store {
                 });
             }
         }
-        if package.kind == TargetKind::Kit {
+        if package.kind == TargetKind::Megakit && !packed_megakit(&manifest) {
+            return Err(refuse_unpacked(&package.name, folder));
+        }
+        if matches!(package.kind, TargetKind::Kit | TargetKind::Megakit) {
             incoming.push(Incoming {
                 name: package.name.clone(),
                 version: package.version.clone(),
@@ -189,13 +243,15 @@ impl Store {
             }
         }
 
-        // Everything arriving, and the package itself, must find what it needs.
+        // Everything arriving, and the package itself, must find what it needs; a member of a
+        // megakit is found with its megakit.
         let available = |name: &str, version: &str| {
+            let name = name.split('.').next().unwrap_or(name);
             incoming.iter().any(|k| k.name == name && k.version == version) || self.has(name, version)
         };
         let mut users: Vec<(String, &[(String, String)])> =
             incoming.iter().map(|k| (format!("kit {} {}", k.name, k.version), k.dependencies.as_slice())).collect();
-        if package.kind != TargetKind::Kit {
+        if !matches!(package.kind, TargetKind::Kit | TargetKind::Megakit) {
             users.push((package.name.clone(), manifest.dependencies.as_slice()));
         }
         for (user, needs) in &users {
@@ -245,10 +301,15 @@ impl Store {
     /// Copy the closure of `dependencies` from the store into `out\deps`. Returns what was
     /// copied, as name and version.
     pub fn pack_dependencies(&self, dependencies: &[(String, String)], by: &str, out: &Path) -> Result<Vec<(String, String)>, String> {
-        let mut packed = Vec::new();
+        let mut packed: Vec<(String, String)> = Vec::new();
         for (name, version, _) in self.resolve(dependencies, by)? {
-            copy_kit(&self.kit_dir(&name, &version), &out.join("deps").join(&name).join(&version))?;
-            packed.push((name, version));
+            // A megakit travels whole, once, whichever of its members are used.
+            let base = name.split('.').next().unwrap_or(&name).to_string();
+            if packed.iter().any(|(n, v)| *n == base && *v == version) {
+                continue;
+            }
+            copy_kit(&self.kit_dir(&base, &version), &out.join("deps").join(&base).join(&version))?;
+            packed.push((base, version));
         }
         Ok(packed)
     }
@@ -268,8 +329,41 @@ fn subfolders(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Whether a megakit's manifest is a pack's: every member's imports recorded (BUG 266). A megakit's
+/// own folder is not installed: its programs would go with it, and nothing would say what each
+/// member needs.
+fn packed_megakit(manifest: &Manifest) -> bool {
+    let members = manifest.members.iter().flatten().count();
+    manifest.member_siblings.len() == members && manifest.member_kits.len() == members
+}
+
+fn refuse_unpacked(name: &str, dir: &Path) -> String {
+    format!(
+        "megakit {name} in {} is its workspace, not a pack: run `strata kit pack` in its folder and install the folder that makes. Nothing was installed",
+        locate::display(dir)
+    )
+}
+
+/// A megakit member and the siblings it imports, closed over, as the packed manifest records them.
+fn siblings_of(manifest: &Manifest, member: &str) -> Vec<String> {
+    let mut take: Vec<String> = vec![member.to_string()];
+    let mut i = 0;
+    while i < take.len() {
+        if let Some((_, uses)) = manifest.member_siblings.iter().find(|(n, _)| *n == take[i]) {
+            for u in uses {
+                if !take.contains(u) {
+                    take.push(u.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+    take
+}
+
 /// A kit's files: its manifest and everything under `src`, as paths within the kit with their
-/// contents, sorted. This is what is installed, packed and compared.
+/// contents, sorted; a megakit's, its manifest and each member's. This is what is installed,
+/// packed and compared.
 pub fn kit_files(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     fn collect(dir: &Path, within: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), String> {
         let entries = fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", locate::display(dir)))?;
@@ -290,6 +384,18 @@ pub fn kit_files(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut files = vec![(PathBuf::from(MANIFEST_NAME), manifest)];
     if dir.join("src").is_dir() {
         collect(&dir.join("src"), Path::new("src"), &mut files)?;
+    }
+    let read = Manifest::load(&manifest_path)?;
+    if read.package.as_ref().is_some_and(|p| p.kind == TargetKind::Megakit) {
+        for member in read.members.iter().flatten() {
+            let at = dir.join(member);
+            let mpath = at.join(MANIFEST_NAME);
+            let bytes = fs::read(&mpath).map_err(|e| format!("failed to read {}: {e}", locate::display(&mpath)))?;
+            files.push((member.join(MANIFEST_NAME), bytes));
+            if at.join("src").is_dir() {
+                collect(&at.join("src"), &member.join("src"), &mut files)?;
+            }
+        }
     }
     files.sort();
     Ok(files)

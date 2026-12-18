@@ -14,6 +14,9 @@ pub enum TargetKind {
     Dll,
     /// A library of modules for other code to import: no `main`, no output file.
     Kit,
+    /// A workspace of kits released as one (MEGAKITS.md): its members' modules are
+    /// `kit.<megakit>.<member>.<module>`, and it has no modules of its own.
+    Megakit,
 }
 
 impl TargetKind {
@@ -28,6 +31,7 @@ impl TargetKind {
             "gui" => Some(TargetKind::Gui),
             "dll" => Some(TargetKind::Dll),
             "kit" => Some(TargetKind::Kit),
+            "megakit" => Some(TargetKind::Megakit),
             _ => None,
         }
     }
@@ -47,6 +51,11 @@ pub struct Package {
     /// `stack`: the stack the program's threads get, in bytes, when it is not the default.
     /// Only a program has one; a library runs on the threads of the program that loads it.
     pub stack: Option<u64>,
+    /// Whether the manifest gave `version`; a megakit's member may not (MEGAKITS.md).
+    pub version_given: bool,
+    /// `license`: the licence the package is offered under, an SPDX expression
+    /// (`"MIT OR Apache-2.0"`). The compiler keeps it as written; rails' `audit` reads it.
+    pub license: Option<String>,
 }
 
 /// A whole manifest. A file may hold a package, a workspace, or both.
@@ -61,6 +70,21 @@ pub struct Manifest {
     pub dev_dependencies: Vec<(String, PathBuf)>,
     /// `[workspace] members`: folders, relative to the manifest's, each holding a package.
     pub members: Option<Vec<PathBuf>>,
+    /// `[rails]`: rails' settings for this project, each name, text and line, in the order
+    /// written. The compiler keeps them for rails, which reads and checks them (M333): rails is
+    /// self-contained, and the compiler carries no knowledge of its checks.
+    pub rails: Vec<(String, String, usize)>,
+    /// A packed megakit's `[member-siblings]` and `[member-kits]`, written by `strata kit pack`
+    /// (M336): for each kit member, the members and the outside kits its modules import.
+    pub member_siblings: Vec<(String, Vec<String>)>,
+    pub member_kits: Vec<(String, Vec<String>)>,
+}
+
+impl Manifest {
+    /// The `[rails]` setting `name`, as written.
+    pub fn rails_setting(&self, name: &str) -> Option<&str> {
+        self.rails.iter().find(|(n, _, _)| n == name).map(|(_, v, _)| v.as_str())
+    }
 }
 
 enum Value {
@@ -79,6 +103,7 @@ impl Manifest {
         let mut manifest = Manifest::default();
         let (mut name, mut version, mut kind, mut entry) = (None, None, None, None);
         let mut stack: Option<(usize, u64)> = None;
+        let mut license: Option<String> = None;
         let mut package_line = None;
         let mut section: Option<String> = None;
         // Each section and each setting already read, with its line: neither is given twice.
@@ -98,8 +123,8 @@ impl Manifest {
                     return Err((line_no, format!("a section is written [name]: {line}")));
                 };
                 let title = title.trim();
-                if !matches!(title, "package" | "dependencies" | "dev-dependencies" | "workspace") {
-                    return Err((line_no, format!("unknown section [{title}]; there are [package], [dependencies], [dev-dependencies] and [workspace]")));
+                if !matches!(title, "package" | "dependencies" | "dev-dependencies" | "workspace" | "rails" | "member-siblings" | "member-kits") {
+                    return Err((line_no, format!("unknown section [{title}]; there are [package], [dependencies], [dev-dependencies], [workspace] and [rails]")));
                 }
                 if let Some((_, first)) = sections.iter().find(|(seen, _)| seen == title) {
                     return Err((line_no, format!("section [{title}] is given twice; it is already on line {first}")));
@@ -131,7 +156,7 @@ impl Manifest {
             };
             // The same setting twice is a mistake, not a choice of the last one. A kit listed
             // twice in [dependencies] is refused below, in words of its own.
-            if section != "dependencies" && section != "dev-dependencies" {
+            if !matches!(section, "dependencies" | "dev-dependencies" | "member-siblings" | "member-kits") {
                 if let Some((_, _, first)) = settings.iter().find(|(s, k, _)| s == section && *k == key) {
                     return Err((line_no, format!("`{key}` is set twice in [{section}]; it is already set on line {first}")));
                 }
@@ -143,7 +168,7 @@ impl Manifest {
                 ("package", "entry", Value::Text(v)) => entry = Some((line_no, v)),
                 ("package", "kind", Value::Text(v)) => {
                     let Some(k) = TargetKind::from_text(&v) else {
-                        return Err((line_no, format!("unknown kind \"{v}\"; a package is \"exe\", \"gui\", \"dll\" or \"kit\"")));
+                        return Err((line_no, format!("unknown kind \"{v}\"; a package is \"exe\", \"gui\", \"dll\", \"kit\" or \"megakit\"")));
                     };
                     kind = Some(k);
                 }
@@ -151,17 +176,34 @@ impl Manifest {
                     let bytes = crate::linker::parse_stack_size(&v).map_err(|message| (line_no, format!("`stack`: {message}")))?;
                     stack = Some((line_no, bytes));
                 }
+                ("package", "license", Value::Text(v)) => {
+                    if v.trim().is_empty() {
+                        return Err((line_no, "`license` is an SPDX expression, such as \"MIT OR Apache-2.0\"".to_string()));
+                    }
+                    license = Some(v);
+                }
+                ("rails", key, Value::Text(v)) => manifest.rails.push((key.to_string(), v, line_no)),
+                ("rails", key, Value::List(_)) => {
+                    return Err((line_no, format!("`{key}` in [rails] is text, written in quotes")));
+                }
                 ("package", "out", _) => {
                     return Err((
                         line_no,
                         "`out` is no longer a setting: a project's output goes to its build folder".to_string(),
                     ));
                 }
-                ("package", "name" | "version" | "entry" | "kind" | "stack", Value::List(_)) => {
+                ("package", "name" | "version" | "entry" | "kind" | "stack" | "license", Value::List(_)) => {
                     return Err((line_no, format!("`{key}` is text, written in quotes")));
                 }
+                ("member-siblings" | "member-kits", member, Value::List(items)) => {
+                    let list = if section == "member-siblings" { &mut manifest.member_siblings } else { &mut manifest.member_kits };
+                    list.push((member.to_string(), items));
+                }
+                ("member-siblings" | "member-kits", member, Value::Text(_)) => {
+                    return Err((line_no, format!("`{member}` in [{section}] is a list of names")));
+                }
                 ("dependencies", kit, Value::Text(v)) => {
-                    check_kit_name(kit).map_err(|message| (line_no, message))?;
+                    check_dependency_name(kit).map_err(|message| (line_no, message))?;
                     if v.is_empty() {
                         return Err((line_no, format!("`{kit}` needs the version it is used at")));
                     }
@@ -201,21 +243,23 @@ impl Manifest {
             }
         }
 
+        let had_license = license.is_some();
         if let Some(line_no) = package_line {
             let Some((name_line, name)) = name else {
                 return Err((line_no, "[package] needs a name".to_string()));
             };
             let kind = kind.unwrap_or(TargetKind::Exe);
+            let version_given = version.is_some();
             let version = match version {
                 Some((version_line, version)) => {
-                    if kind == TargetKind::Kit {
+                    if matches!(kind, TargetKind::Kit | TargetKind::Megakit) {
                         check_kit_version(&version).map_err(|message| (version_line, message))?;
                     }
                     version
                 }
                 None => "0.1.0".to_string(),
             };
-            if kind == TargetKind::Kit {
+            if matches!(kind, TargetKind::Kit | TargetKind::Megakit) {
                 check_kit_name(&name).map_err(|message| (name_line, message))?;
             } else {
                 check_name(&name).map_err(|message| (name_line, message))?;
@@ -228,13 +272,17 @@ impl Manifest {
                     None
                 }
                 (TargetKind::Kit, None) => None,
+                (TargetKind::Megakit, Some((line_no, _))) => {
+                    return Err((line_no, "a megakit has no `entry`: its kits are its members".to_string()));
+                }
+                (TargetKind::Megakit, None) => None,
                 (_, Some((line_no, text))) => {
                     Some(inside_path(&text).map_err(|message| (line_no, format!("`entry`: {message}")))?)
                 }
                 (_, None) => Some(PathBuf::from("src").join("main.str")),
             };
             if let Some((stack_line, _)) = stack
-                && matches!(kind, TargetKind::Dll | TargetKind::Kit)
+                && matches!(kind, TargetKind::Dll | TargetKind::Kit | TargetKind::Megakit)
             {
                 let what = if kind == TargetKind::Dll { "a library" } else { "a kit" };
                 return Err((
@@ -248,7 +296,12 @@ impl Manifest {
                 kind,
                 entry,
                 stack: stack.map(|(_, bytes)| bytes),
+                version_given,
+                license,
             });
+            if kind == TargetKind::Megakit && manifest.members.is_none() {
+                return Err((line_no, "a megakit is a workspace of kits: list them in [workspace] members".to_string()));
+            }
         } else if !manifest.dependencies.is_empty() {
             return Err((1, "[dependencies] belongs to a [package], and there is none".to_string()));
         } else if !manifest.dev_dependencies.is_empty() {
@@ -256,6 +309,9 @@ impl Manifest {
         }
         if let Some((kit, _)) = manifest.dev_dependencies.iter().find(|(n, _)| manifest.dependencies.iter().any(|(d, _)| d == n)) {
             return Err((1, format!("`{kit}` is in both [dependencies] and [dev-dependencies]; a kit comes from one place")));
+        }
+        if package_line.is_none() && had_license {
+            return Err((1, "`license` belongs to a [package], and there is none".to_string()));
         }
         if manifest.package.is_none() && manifest.members.is_none() {
             return Err((1, "a manifest has a [package], a [workspace], or both".to_string()));
@@ -299,6 +355,18 @@ pub fn check_kit_name(name: &str) -> Result<(), String> {
 /// Nothing else is asked of it: `1.4.0` and `0.0.15a build 000098` are both fine. A folder
 /// whose name starts with a dot is the store's own (a kit being copied in), and is not listed
 /// as a version, so a version does not start with one.
+/// A name in `[dependencies]`: a kit's or a megakit's, or one member of a megakit,
+/// `<megakit>.<member>` (MEGAKITS.md).
+pub fn check_dependency_name(name: &str) -> Result<(), String> {
+    match name.split_once('.') {
+        Some((mega, member)) => {
+            check_kit_name(mega)?;
+            check_kit_name(member)
+        }
+        None => check_kit_name(name),
+    }
+}
+
 pub fn check_kit_version(version: &str) -> Result<(), String> {
     let unusable = version.is_empty()
         || version.starts_with([' ', '.'])
@@ -527,6 +595,18 @@ mod tests {
         assert!(one.package.is_none());
         let both = Manifest::parse("[workspace]\nmembers = []\n[package]\nname = \"root\"\n").unwrap();
         assert!(both.package.is_some() && both.members == Some(vec![]));
+    }
+
+    #[test]
+    fn a_licence_and_the_licences_accepted_are_kept_as_written() {
+        let m = Manifest::parse("[package]\nname = \"game\"\nlicense = \"MIT OR Apache-2.0\"\n[rails]\nlicenses = \"MIT OR Apache-2.0 OR BSD-3-Clause\"\n").unwrap();
+        assert_eq!(m.package.as_ref().unwrap().license.as_deref(), Some("MIT OR Apache-2.0"));
+        assert_eq!(m.rails_setting("licenses"), Some("MIT OR Apache-2.0 OR BSD-3-Clause"));
+        assert!(error_of("[package]\nname = \"game\"\nlicense = \"\"\n").1.contains("SPDX expression"));
+        // `[rails]` is rails' to read: the compiler keeps each setting and its line.
+        let r = Manifest::parse("[package]\nname = \"game\"\n[rails]\nseeds = \"20\"\nmemory = \"moderate\"\n").unwrap();
+        assert_eq!(r.rails, vec![("seeds".to_string(), "20".to_string(), 4), ("memory".to_string(), "moderate".to_string(), 5)]);
+        assert!(error_of("[package]\nname = \"game\"\n[rails]\nlicenses = [\"MIT\"]\n").1.contains("is text, written in quotes"));
     }
 
     #[test]

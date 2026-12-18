@@ -122,7 +122,7 @@ pub(super) fn file_request(inv: &Invocation, input: &Path, product: Product) -> 
         source,
         checks: debug,
         debug_info,
-        libraries: project::libraries_for(&entry),
+        libraries: project::libraries_for(&entry).map_err(Failure::failed)?,
         root: project::import_root_for(&entry),
         stack,
         ..BuildRequest::new(&entry, product)
@@ -227,7 +227,7 @@ fn build_file(inv: &Invocation, input: &Path) -> Outcome {
 fn build_project(inv: &Invocation, project: &Project, announce: bool) -> Result<Option<PathBuf>, Failure> {
     let mode = mode(inv);
     let started = Instant::now();
-    let name = &project.package.name;
+    let name = &project.shown_name();
     let mut on_compile = || {
         if announce {
             match project.package.kind {
@@ -851,19 +851,24 @@ pub(super) fn check(inv: &Invocation) -> Outcome {
             // or `gui` project. Any other file may be a kit module.
             let (entry, source) = entry_of(&input)?;
             let needs_main = project::entry_project_kind(&entry).is_some_and(|kind| kind.needs_main());
-            let request = BuildRequest {
-                source,
-                libraries: project::libraries_for(&entry),
-                root: project::import_root_for(&entry),
-                ..BuildRequest::new(&entry, Product::Check { needs_main })
-            };
-            driver::build(&request)
-                .map(|result| checked.push((shown(&input), result.warnings)))
-                .map_err(ProjectError::from)
+            match project::libraries_for(&entry) {
+                Ok(libraries) => {
+                    let request = BuildRequest {
+                        source,
+                        libraries,
+                        root: project::import_root_for(&entry),
+                        ..BuildRequest::new(&entry, Product::Check { needs_main })
+                    };
+                    driver::build(&request)
+                        .map(|result| checked.push((shown(&input), result.warnings)))
+                        .map_err(ProjectError::from)
+                }
+                Err(message) => Err(ProjectError::from(message)),
+            }
         }
         Target::Projects(projects) => projects.iter().try_for_each(|project| {
             let result = project.check(None)?;
-            let name = &project.package.name;
+            let name = &project.shown_name();
             let what = match project.package.kind {
                 TargetKind::Kit => format!("kit {name} ({})", modules(result.modules)),
                 _ => name.clone(),

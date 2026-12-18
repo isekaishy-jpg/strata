@@ -1,0 +1,310 @@
+//! OpenPBR optional CPU texture bindings, normal composition, UNORM8 weight quantization,
+//! and the three distinct layering operations (parameter interpolation, BSDF mixture, physical coat).
+//! Zero GPU or window dependencies.
+
+use std.mem
+use std.math as m
+use kit.math.linalg as la
+use color as col
+use surface as surf
+use bsdf
+
+up type WrapMode = | Repeat | Clamp
+up type FilterMode = | Nearest | Bilinear
+
+up type Texture2D = {
+    width: i64 = 0,
+    height: i64 = 0,
+    pixels: ?*u8 = null, // RGBA8 (width * height * 4 bytes)
+    srgb: bool = false, // true ONLY for colour maps, NEVER for roughness/masks/normals!
+    wrap: WrapMode = WrapMode.Repeat,
+    filter: FilterMode = FilterMode.Bilinear,
+    alloc: mem.Allocator,
+}
+
+up fn Texture2D.init(alloc: mem.Allocator, w: i64, h: i64, srgb: bool) -> Texture2D {
+    let n = w * h * 4
+    let ptr = mem.alloc_array[u8](alloc, n)
+    loop i in 0..n { ptr[i] = 0 }
+    return Texture2D { width: w, height: h, pixels: ptr, srgb: srgb, alloc: alloc }
+}
+
+up fn Texture2D.free(t: *Texture2D) {
+    let px = t.pixels
+    if px != null && t.width > 0 && t.height > 0 {
+        mem.free_array[u8](t.alloc, px, t.width * t.height * 4)
+        t.pixels = null
+        t.width = 0
+        t.height = 0
+    }
+}
+
+up fn Texture2D.set_rgba8(t: *Texture2D, x: i64, y: i64, r: u8, g: u8, b: u8, a: u8) {
+    let px = t.pixels
+    if px == null || x < 0 || y < 0 || x >= t.width || y >= t.height { return }
+    let idx = (y * t.width + x) * 4
+    px[idx] = r
+    px[idx + 1] = g
+    px[idx + 2] = b
+    px[idx + 3] = a
+}
+
+fn fetch_texel(t: *Texture2D, ix: i64, iy: i64) -> [4]f64 {
+    let px = t.pixels
+    if px == null { return [0.0, 0.0, 0.0, 1.0] }
+    var x = ix
+    var y = iy
+    if t.wrap == WrapMode.Repeat {
+        x = ((x % t.width) + t.width) % t.width
+        y = ((y % t.height) + t.height) % t.height
+    } else {
+        x = m.clamp_i64(x, 0, t.width - 1)
+        y = m.clamp_i64(y, 0, t.height - 1)
+    }
+    let idx = (y * t.width + x) * 4
+    var r = (px[idx] as f64) / 255.0
+    var g = (px[idx + 1] as f64) / 255.0
+    var b = (px[idx + 2] as f64) / 255.0
+    let a = (px[idx + 3] as f64) / 255.0
+    if t.srgb {
+        r = col.srgb_to_linear_scalar(r)
+        g = col.srgb_to_linear_scalar(g)
+        b = col.srgb_to_linear_scalar(b)
+    }
+    return [r, g, b, a]
+}
+
+up fn Texture2D.sample(t: *Texture2D, u_in: f64, v_in: f64) -> [4]f64 {
+    if t.pixels == null || t.width <= 0 || t.height <= 0 { return [0.0, 0.0, 0.0, 1.0] }
+    let u = if t.wrap == WrapMode.Repeat { u_in - m.floor(u_in) } else { col.clamp_f64(u_in, 0.0, 1.0) }
+    let v = if t.wrap == WrapMode.Repeat { v_in - m.floor(v_in) } else { col.clamp_f64(v_in, 0.0, 1.0) }
+    if t.filter == FilterMode.Nearest {
+        let ix = m.clamp_i64((u * (t.width as f64)) as i64, 0, t.width - 1)
+        let iy = m.clamp_i64((v * (t.height as f64)) as i64, 0, t.height - 1)
+        return fetch_texel(t, ix, iy)
+    }
+    let fx = u * (t.width as f64) - 0.5
+    let fy = v * (t.height as f64) - 0.5
+    let x0 = m.floor(fx) as i64
+    let y0 = m.floor(fy) as i64
+    let tx = fx - (x0 as f64)
+    let ty = fy - (y0 as f64)
+    let c00 = fetch_texel(t, x0, y0)
+    let c10 = fetch_texel(t, x0 + 1, y0)
+    let c01 = fetch_texel(t, x0, y0 + 1)
+    let c11 = fetch_texel(t, x0 + 1, y0 + 1)
+    var out: [4]f64 = [0.0; 4]
+    loop k in 0..4 {
+        let a = c00[k] + (c10[k] - c00[k]) * tx
+        let b = c01[k] + (c11[k] - c01[k]) * tx
+        out[k] = a + (b - a) * ty
+    }
+    return out
+}
+
+/// Optional binding mapping an upstream OpenPBR `ParamId` to a CPU `Texture2D`.
+up type ParamBinding = {
+    param_id: i64 = -1,
+    tex: ?*Texture2D = null,
+    uv_scale: [2]f64 = [1.0, 1.0],
+    uv_offset: [2]f64 = [0.0, 0.0],
+    channel: i64 = -1, // -1 = RGB Color3, 0..3 = single channel (R/G/B/A)
+    scale: f64 = 1.0,
+    bias: f64 = 0.0,
+}
+
+up fn apply_binding(s: *surf.Surface, b: *ParamBinding, uv: [2]f64, base_frame: col.Frame) {
+    if b.param_id < 0 || b.param_id >= surf.PARAM_COUNT { return }
+    let tex_opt = b.tex
+    if tex_opt == null { return }
+    let tex = tex_opt
+    let u = uv[0] * b.uv_scale[0] + b.uv_offset[0]
+    let v = uv[1] * b.uv_scale[1] + b.uv_offset[1]
+    let rgba = tex.sample(u, v)
+    let desc = surf.param_desc(b.param_id)
+    if desc.ty == surf.ParamType.Float {
+        let ch = m.clamp_i64(if b.channel >= 0 { b.channel } else { 0 }, 0, 3)
+        let val = rgba[ch] * b.scale + b.bias
+        let _ = s.set_float(b.param_id, val)
+    } else if desc.ty == surf.ParamType.Color3 {
+        let c = col.rgb(rgba[0] * b.scale + b.bias, rgba[1] * b.scale + b.bias, rgba[2] * b.scale + b.bias)
+        let _ = s.set_color(b.param_id, c)
+    } else if desc.ty == surf.ParamType.Vec3 {
+        // Tangent-space normal map decoding (linear data map!)
+        let nx = (rgba[0] * 2.0 - 1.0) * b.scale
+        let ny = (rgba[1] * 2.0 - 1.0) * b.scale
+        let nz = m.sqrt(m.max_f64(0.0, 1.0 - col.clamp_f64(nx * nx + ny * ny, 0.0, 1.0)))
+        let wn = base_frame.to_world(la.vec3(nx, ny, nz)).normalize()
+        let _ = s.set_vec3(b.param_id, wn)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Reoriented Normal Mapping (Barré-Brisebois & Hill 2012)
+
+/// Blend a tangent-space detail normal `detail` onto a tangent-space base normal `base`
+/// without flattening curvature (both in tangent space, +Z up).
+up fn rnm_blend(base_in: la.Vec3, detail_in: la.Vec3) -> la.Vec3 {
+    let t = la.vec3(base_in.x, base_in.y, base_in.z + 1.0)
+    let u = la.vec3(-detail_in.x, -detail_in.y, detail_in.z)
+    let d = t.dot(u)
+    if t.z < 1.0e-6 { return detail_in.normalize() }
+    let r = t.scale(d / t.z).sub(u)
+    let len2 = r.dot(r)
+    if len2 < 1.0e-12 { return la.vec3(0.0, 0.0, 1.0) }
+    return r.scale(1.0 / m.sqrt(len2))
+}
+
+// -----------------------------------------------------------------------------
+// Normalized 4-Layer Weights & Exact-Sum-255 UNORM8 Quantization
+
+up fn normalize_weights4(w: [4]f64) -> [4]f64 {
+    var out: [4]f64 = [
+        m.max_f64(0.0, if col.is_finite_f64(w[0]) { w[0] } else { 0.0 }),
+        m.max_f64(0.0, if col.is_finite_f64(w[1]) { w[1] } else { 0.0 }),
+        m.max_f64(0.0, if col.is_finite_f64(w[2]) { w[2] } else { 0.0 }),
+        m.max_f64(0.0, if col.is_finite_f64(w[3]) { w[3] } else { 0.0 }),
+    ]
+    var s = out[0] + out[1] + out[2] + out[3]
+    if !col.is_finite_f64(s) {
+        let scale=m.max_f64(m.max_f64(out[0],out[1]),m.max_f64(out[2],out[3]))
+        loop i in 0..4 { out[i]=out[i]/scale }
+        s=out[0]+out[1]+out[2]+out[3]
+    }
+    if s <= 1.0e-12 { return [1.0, 0.0, 0.0, 0.0] }
+    let inv = 1.0 / s
+    return [out[0] * inv, out[1] * inv, out[2] * inv, out[3] * inv]
+}
+
+/// Largest-remainder quantization of 4 normalized weights to UNORM8 with deterministic tie-break
+/// (lowest channel index wins equal fractional remainders). Guarantees exact sum == 255 and
+/// max per-channel error <= 1 integer step!
+up fn quantize_weights_unorm8(w_in: [4]f64) -> [4]u8 {
+    let w = normalize_weights4(w_in)
+    var q: [4]i64 = [0; 4]
+    var rem: [4]f64 = [0.0; 4]
+    var sum: i64 = 0
+    loop i in 0..4 {
+        let scaled = w[i] * 255.0
+        let fl = m.floor(scaled) as i64
+        q[i] = fl
+        rem[i] = scaled - (fl as f64)
+        sum += fl
+    }
+    var left = 255 - sum
+    var used: [4]bool = [false; 4]
+    loop left > 0 {
+        var best: i64 = -1
+        var best_r: f64 = -1.0
+        loop i in 0..4 {
+            if !used[i] && rem[i] > best_r + 1.0e-12 {
+                best_r = rem[i]
+                best = i
+            }
+        }
+        if best < 0 { break }
+        q[best] += 1
+        used[best] = true
+        left -= 1
+    }
+    return [q[0] as u8, q[1] as u8, q[2] as u8, q[3] as u8]
+}
+
+/// Height-aware 4-layer blend weights (e.g. wet rock / dry stone / grass / soil transitions).
+up fn height_blend_4(w_in: [4]f64, h: [4]f64, contrast: f64) -> [4]f64 {
+    let w = normalize_weights4(w_in)
+    let c = if col.is_finite_f64(contrast) {m.max_f64(0.01, contrast)} else {0.01}
+    var ma = -1.0e9
+    var scores: [4]f64 = [0.0; 4]
+    loop i in 0..4 {
+        scores[i] = if w[i] > 1.0e-6 { (if col.is_finite_f64(h[i]) {h[i]} else {0.0}) + w[i] } else { -1.0e9 }
+        if scores[i] > ma { ma = scores[i] }
+    }
+    var out: [4]f64 = [0.0; 4]
+    loop i in 0..4 {
+        if w[i] > 1.0e-6 {
+            out[i] = m.max_f64(0.0, scores[i] - (ma - c)) * w[i]
+        }
+    }
+    return normalize_weights4(out)
+}
+
+// -----------------------------------------------------------------------------
+// Three Distinct Layering Operations (Section 05)
+// 1. Parameter interpolation (`blend_params`)
+// 2. Weighted mixture of complete BSDFs (`mix_bsdf_eval`, `mix_bsdf_sample`)
+// 3. Physical coating (OpenPBR's native coat layer in `bsdf.str`)
+
+/// Operation 1: Parameter interpolation for a single authored material (continuous fields only;
+/// categorical booleans and explicit geometry vectors are NOT blindly averaged!).
+up fn blend_params(a: *surf.Surface, b: *surf.Surface, t_in: f64) -> surf.Surface {
+    if !col.is_finite_f64(t_in) { return a.* }
+    let t = col.clamp_f64(t_in, 0.0, 1.0)
+    if t <= 0.0 { return a.* }
+    if t >= 1.0 { return b.* }
+    var out = surf.Surface.default()
+    loop id in 0..surf.PARAM_COUNT {
+        let d = surf.param_desc(id)
+        if d.ty == surf.ParamType.Float {
+            let va = a.get_float(id)
+            let vb = b.get_float(id)
+            let _ = out.set_float(id, va + (vb - va) * t)
+        } else if d.ty == surf.ParamType.Color3 {
+            let _ = out.set_color(id, col.Color3.lerp(a.get_color(id), b.get_color(id), t))
+        }
+    }
+    // Preserve categorical thin_walled from dominant side (never average!)
+    out.geometry_thin_walled = if t < 0.5 { a.geometry_thin_walled } else { b.geometry_thin_walled }
+    // Geometry bindings form a frame. Select it atomically to avoid
+    // cancelling opposing tangent vectors or mixing unrelated spaces.
+    let src=if t<0.5 {a} else {b}
+    if src.has_geometry_normal { _=out.set_vec3(surf.P_GEOMETRY_NORMAL,src.geometry_normal) }
+    if src.has_geometry_tangent { _=out.set_vec3(surf.P_GEOMETRY_TANGENT,src.geometry_tangent) }
+    if src.has_geometry_coat_normal { _=out.set_vec3(surf.P_GEOMETRY_COAT_NORMAL,src.geometry_coat_normal) }
+    if src.has_geometry_coat_tangent { _=out.set_vec3(surf.P_GEOMETRY_COAT_TANGENT,src.geometry_coat_tangent) }
+    return out
+}
+
+/// Operation 2: Weighted mixture of two complete BSDFs with consistent mixture PDF!
+up fn mix_bsdf_eval(pa: *bsdf.PreparedBsdf, pb: *bsdf.PreparedBsdf, wa_in: f64, wb_in: f64, wi_world: la.Vec3) -> bsdf.EvalResult {
+    let s = wa_in + wb_in
+    if !col.is_finite_f64(s) || wa_in<0.0 || wb_in<0.0 || s <= 1.0e-12 { return bsdf.EvalResult {} }
+    let wa = wa_in / s
+    let wb = wb_in / s
+    let ea = bsdf.evaluate(pa, wi_world)
+    let eb = bsdf.evaluate(pb, wi_world)
+    return bsdf.EvalResult {
+        f: ea.f.scale(wa).add(eb.f.scale(wb)),
+        f_cos: ea.f_cos.scale(wa).add(eb.f_cos.scale(wb)),
+        pdf: ea.pdf * wa + eb.pdf * wb,
+        cosine: ea.cosine,
+    }
+}
+
+up fn mix_bsdf_sample(
+    pa: *bsdf.PreparedBsdf, pb: *bsdf.PreparedBsdf,
+    wa_in: f64, wb_in: f64,
+    u_mix: f64, u_lobe: f64, u1: f64, u2: f64,
+) -> bsdf.SampleResult {
+    let s = wa_in + wb_in
+    if !col.is_finite_f64(s) || wa_in<0.0 || wb_in<0.0 || s <= 1.0e-12 { return bsdf.SampleResult {} }
+    let wa = wa_in / s
+    let wb = wb_in / s
+    let pick_a = u_mix < wa
+    let samp = if pick_a { bsdf.sample(pa, u_lobe, u1, u2) } else { bsdf.sample(pb, u_lobe, u1, u2) }
+    if !samp.valid { return samp }
+    if samp.is_delta {
+        let p_sel = if pick_a { wa } else { wb }
+        var out = samp
+        out.delta_prob = samp.delta_prob * p_sel
+        return out
+    }
+    let mix_ev = mix_bsdf_eval(pa, pb, wa, wb, samp.wi)
+    if mix_ev.pdf <= 1.0e-12 { return bsdf.SampleResult {} }
+    return bsdf.SampleResult {
+        wi: samp.wi, f: mix_ev.f, f_cos: mix_ev.f_cos,
+        weight: mix_ev.f_cos.scale(1.0 / mix_ev.pdf),
+        pdf: mix_ev.pdf, lobe_pdf: samp.lobe_pdf,
+        event_flags: samp.event_flags, is_delta: false, valid: true,
+    }
+}

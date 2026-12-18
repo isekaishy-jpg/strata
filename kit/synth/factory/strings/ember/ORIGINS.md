@@ -1,0 +1,28 @@
+The audio in this folder is derived from [VSCO 2 Community Edition](https://github.com/sgossner/VSCO-2-CE/tree/440300901dfe9275fd84e0b7763af1f8443ae62e) by Versilian Studios, CC0. The takes are trimmed, filtered, faded and resampled at 48 kHz.
+
+- 1624.wav from Strings/Cello Section/susvib/susvib_C1_v1_1.wav
+- 1625.wav from Strings/Cello Section/susvib/susvib_C1_v3_1.wav
+- 1633.wav from Strings/Cello Section/susvib/susvib_E1_v1_2.wav
+- 1634.wav from Strings/Cello Section/susvib/susvib_E1_v3_1.wav
+- 1641.wav from Strings/Cello Section/susvib/susvib_G1_v1_1.wav
+- 1642.wav from Strings/Cello Section/susvib/susvib_G1_v3_1.wav
+- 1620.wav from Strings/Cello Section/susvib/susvib_B1_v1_1.wav
+- 1621.wav from Strings/Cello Section/susvib/susvib_B1_v3_1.wav
+- 1628.wav from Strings/Cello Section/susvib/susvib_D2_v1_1.wav
+- 1629.wav from Strings/Cello Section/susvib/susvib_D2_v3_1.wav
+- 1637.wav from Strings/Cello Section/susvib/susvib_F2_v1_1.wav
+- 1638.wav from Strings/Cello Section/susvib/susvib_F2_v3_1.wav
+- 1618.wav from Strings/Cello Section/susvib/susvib_A2_v1_1.wav
+- 1619.wav from Strings/Cello Section/susvib/susvib_A2_v3_1.wav
+- 1626.wav from Strings/Cello Section/susvib/susvib_C3_v1_1.wav
+- 1627.wav from Strings/Cello Section/susvib/susvib_C3_v3_1.wav
+- 1635.wav from Strings/Cello Section/susvib/susvib_E3_v1_1.wav
+- 1636.wav from Strings/Cello Section/susvib/susvib_E3_v3_1.wav
+- 1643.wav from Strings/Cello Section/susvib/susvib_G3_v1_1.wav
+- 1644.wav from Strings/Cello Section/susvib/susvib_G3_v3_1.wav
+- 1622.wav from Strings/Cello Section/susvib/susvib_B3_v1_1.wav
+- 1623.wav from Strings/Cello Section/susvib/susvib_B3_v3_1.wav
+- 1630.wav from Strings/Cello Section/susvib/susvib_D4_v1_1.wav
+- 1631.wav from Strings/Cello Section/susvib/susvib_D4_v3_1.wav
+- 1639.wav from Strings/Cello Section/susvib/susvib_F4_v1_1.wav
+- 1640.wav from Strings/Cello Section/susvib/susvib_F4_v3_1.wav

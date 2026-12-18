@@ -1,4 +1,4 @@
-//! Rails' report (RAILS.md, "Levels"; M321): tests under rails, one result each, through the test
+//! Rails' report (REFERENCE.md §12, "Levels"; M321): tests under rails, one result each, through the test
 //! runner's protocol; findings with how to replay them; grouped leaks; and `--json`.
 
 use std::fs;
@@ -40,7 +40,7 @@ const TESTS: &str = "use std.mem\n\n\
 
 #[test]
 fn each_test_runs_on_its_own_and_gets_its_own_result() {
-    let (code, out, err) = rails("tests", TESTS, &["--memory", "--test", "t.str"]);
+    let (code, out, err) = rails("tests", TESTS, &["--memory", "--exact", "--test", "t.str"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "", "{out}");
     assert!(err.contains("rails memory: test \"sound\" ... ok\n"), "{err}");
@@ -56,18 +56,18 @@ fn each_test_runs_on_its_own_and_gets_its_own_result() {
     assert!(err.contains("rails memory: finding: 3 heap blocks of 24 bytes each were never freed; each was made in raw (t.str:7), called from") || err.contains("rails memory: finding: 3 heap blocks of 24 bytes each were never freed; each was made in raw (t.str:7)"), "{err}");
     assert!(err.contains("rails memory: 5 tests: 2 clean, 2 with findings, 1 failed on its own, 0 not checked to the end"), "{err}");
     // One test, by part of its name.
-    let (code, _, err) = rails("one", TESTS, &["--memory", "--test", "past", "t.str"]);
+    let (code, _, err) = rails("one", TESTS, &["--memory", "--exact", "--test", "past", "t.str"]);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("test \"past the end\" ... finding") && !err.contains("test \"sound\""), "{err}");
     assert!(err.contains("rails memory: 1 test: 0 clean, 1 with findings, 0 failed on their own, 0 not checked to the end"), "{err}");
-    let (code, _, err) = rails("none", TESTS, &["--memory", "--test", "nothing like it", "t.str"]);
+    let (code, _, err) = rails("none", TESTS, &["--memory", "--exact", "--test", "nothing like it", "t.str"]);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("t.str has no test whose name holds \"nothing like it\""), "{err}");
 }
 
 #[test]
 fn json_gives_tools_the_same_report() {
-    let (code, out, err) = rails("json", TESTS, &["--memory", "--test", "--json", "t.str"]);
+    let (code, out, err) = rails("json", TESTS, &["--memory", "--exact", "--test", "--json", "t.str"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(err, "", "{err}");
     let j = out.trim();
@@ -77,7 +77,7 @@ fn json_gives_tools_the_same_report() {
     assert!(j.contains("\"leaks\":[{\"what\":\"a heap block\",\"size\":24,\"count\":3,\"made\":{\"function\":\"raw\",\"file\":\"t.str\",\"line\":7"), "{j}");
     assert_eq!(j.lines().count(), 1);
     // A program's output stays out of the JSON.
-    let (code, out, _) = rails("jsonprog", "use std.io\n\nup fn main() -> i64 {\n    io.println(\"hello\")\n    return 3\n}\n", &["--memory", "--json", "t.str"]);
+    let (code, out, _) = rails("jsonprog", "use std.io\n\nup fn main() -> i64 {\n    io.println(\"hello\")\n    return 3\n}\n", &["--memory", "--exact", "--json", "t.str"]);
     assert_eq!(code, 0);
     assert!(out.starts_with("{\"file\":\"t.str\",\"checks\":[\"memory\"],\"runs\":[{\"test\":null,\"status\":\"exited\",\"exit_code\":3,\"leaks\":[]"), "{out}");
     assert!(!out.contains("hello"), "{out}");

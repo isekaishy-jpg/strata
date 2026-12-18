@@ -1,4 +1,4 @@
-//! The exact engine's interpreter (RAILS.md, R1): the program's IR, one instruction at a time,
+//! The exact engine's interpreter (REFERENCE.md §12): the program's IR, one instruction at a time,
 //! with every value carrying which of its bytes were ever written and every access checked by
 //! [`Memory`]. Calls go on a stack of its own, so a program's recursion never reaches rails' own.
 //!
