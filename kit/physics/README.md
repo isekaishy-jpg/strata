@@ -1,6 +1,6 @@
 # `kit.physics`: kinematic bodies, meshes and pogo movement
 
-Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/physics/broadphase.str`).
+Reference for Strata `v1.8.2`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/physics/broadphase.str`).
 
 Pure Strata, Y up, meters and seconds. The caller owns a slice of bodies. Every module runs without a window or GPU, and without heap allocations while ticking.
 

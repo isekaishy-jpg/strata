@@ -1,6 +1,6 @@
 # `kit.camera`: first-person camera stabilization
 
-Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/camera/baselines.str`).
+Reference for Strata `v1.8.2`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/camera/baselines.str`).
 
 Takes the small bumps of lips, seams and uneven ground out of a first-person eye's height, without delaying its look, its walk or its jumps. Metres, seconds, Y up, XZ horizontal.
 

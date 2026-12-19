@@ -104,6 +104,7 @@ use util
 use wasapi
 use channels as chan
 use dataconv
+use ring
 use std.atomic
 
 extern "kernel32.dll" fn GetCurrentThreadId() -> u32
@@ -526,6 +527,10 @@ up type Device = {
     null_amp: f64,
     null_step: f64,
     null_phase: f64,
+    /// Null backend loopback (`set_null_source`): the ring this device listens to, which it
+    /// owns; and, on a playback device, the ring of the device listening to it.
+    null_ring: ?*ring.PcmRb,
+    null_tap: ?*ring.PcmRb,
 }
 
 // `ev_start` of a `Device` whose `ev_start` is set: using one without is a bug.
@@ -1301,6 +1306,31 @@ fn null_input(dev: *Device, frames: i64) {
     }
 }
 
+// Give the device listening to this one (`set_null_source`) the frames just played. What it has
+// no room for is dropped: the audio thread does not wait for a listener.
+fn null_play_to(to: *ring.PcmRb, src: *u8, frames: i64) {
+    let bpf = core.bytes_per_frame(to.format(), to.channels())
+    var done: i64 = 0
+    loop done < frames {
+        let r = to.acquire_write(frames - done) catch |e| { return }
+        if r.size == 0 { return }
+        mem.copy_bytes(r.ptr, ((src as i64) + done * bpf) as *u8, r.size * bpf)
+        to.commit_write(r.size) catch |e| { return }
+        done += r.size
+    }
+}
+
+// Hand the client everything the device it listens to has played since the last look, in
+// pieces of at most `frames`. Nothing played is no callback, as with WASAPI's loopback.
+fn null_hear(dev: *Device, from: *ring.PcmRb, frames: i64) {
+    loop load(&dev.state) == ST_STARTED {
+        let r = from.acquire_read(frames) catch |e| { return }
+        if r.size == 0 { return }
+        send_frames_to_client(dev, r.size, r.ptr)
+        from.commit_read(r.size) catch |e| { return }
+    }
+}
+
 /// The null backend's loop: a period of nothing, then one callback.
 fn null_loop(dev: *Device) {
     let side = active_side(dev)
@@ -1312,9 +1342,16 @@ fn null_loop(dev: *Device) {
         if load(&dev.state) != ST_STARTED { break }
         if dev.device_type == DeviceType.Playback {
             read_frames_from_client(dev, frames, null_buf_of(dev))
+            let tap = dev.null_tap
+            if tap != null { null_play_to(tap, null_buf_of(dev), frames) }
         } else {
-            null_input(dev, frames)
-            send_frames_to_client(dev, frames, dev.null_buf)
+            let heard = dev.null_ring
+            if heard != null {
+                null_hear(dev, heard, frames)
+            } else {
+                null_input(dev, frames)
+                send_frames_to_client(dev, frames, dev.null_buf)
+            }
         }
     }
 }
@@ -1496,6 +1533,11 @@ fn destroy(dev: *Device, wait_ms: i64) -> bool {
     free_block(alloc, dev.stage, STAGE_BYTES)
     free_block(alloc, dev.conv_buf, STAGE_BYTES)
     free_block(alloc, dev.null_buf, dev.null_buf_size)
+    let heard = dev.null_ring
+    if heard != null {
+        heard.free()
+        mem.free_array[ring.PcmRb](alloc, heard, 1)
+    }
     mem.free_array[Device](alloc, dev, 1)
     return true
 }
@@ -1814,6 +1856,24 @@ up fn Device.get_info(self: *Device, device_type: DeviceType) -> wasapi.DeviceIn
 up fn Device.set_null_input(self: *Device, freq: f64, amp: f64) {
     self.null_step = 6.283185307179586 * freq / (self.capture.internal_sample_rate as f64)
     self.null_amp = amp
+}
+
+/// TEST HOOK. Make a null loopback device hear what `from`, a null playback device, plays: the
+/// very samples, in order, where WASAPI's loopback hears the whole machine. Call it while both
+/// are stopped, once for each of the two, and free `from` first. `InvalidOperation` when either
+/// device is of another kind or is already joined.
+up fn Device.set_null_source(self: *Device, from: *Device) -> void ! core.AudioErr {
+    if self.backend != Backend.Null || from.backend != Backend.Null { return err(core.AudioErr.InvalidOperation) }
+    if self.device_type != DeviceType.Loopback || from.device_type != DeviceType.Playback { return err(core.AudioErr.InvalidOperation) }
+    if self.null_ring != null || from.null_tap != null { return err(core.AudioErr.InvalidOperation) }
+    let side = active_side(self)
+    // A second of sound, many times what the listener can fall behind by.
+    let made = try ring.PcmRb.init(self.alloc, side.internal_format, side.internal_channels, side.internal_sample_rate, null)
+    let p = mem.alloc_array[ring.PcmRb](self.alloc, 1)
+    p.* = made
+    self.null_ring = p
+    from.null_tap = p
+    return ok()
 }
 
 /// Frames per period the device runs at.

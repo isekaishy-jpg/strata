@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use strata::ast::{BinaryOp, UnaryOp};
 use strata::builtins::{AtomicRmw, Intrinsic, MemOrder};
+use strata::codegen::processor::set;
 use strata::ir::{Instr, IrProgram, IrTy, MemSize, TailTarget, VReg};
 use strata::types::FnId;
 
@@ -844,6 +845,8 @@ impl<'a> Machine<'a> {
                 let v = self.used(*src)?;
                 self.put(*dst, if *to_f32 { (f64_of(v) as f32).to_bits() as u64 } else { (f32_of(v) as f64).to_bits() });
             }
+            // Formed by the optimizer, after which rails never looks.
+            Instr::Select { .. } => unreachable!("the program is run as lowered"),
             Instr::Trunc { dst, src, size, signed } => {
                 let (v, m) = self.get(*src);
                 let (v, m) = extend(v, m, mem_len(*size), *signed);
@@ -1065,12 +1068,14 @@ impl<'a> Machine<'a> {
             }
             Intrinsic::SpinHint | Intrinsic::Prefetch => None,
             Intrinsic::Cpuid => {
-                // No processor features: code that asks takes its plain path.
-                let at = self.used(args[2])?;
-                self.mem.zero(at, 16)?;
+                let (leaf, at) = (self.used(args[0])? as u32, self.used(args[2])?);
+                for (i, word) in processor(leaf).into_iter().enumerate() {
+                    self.mem.store(at + 4 * i as u64, 4, word as u64, 0xFF)?;
+                }
                 None
             }
-            Intrinsic::Xcr0 => Some(0),
+            // The x87 registers, always there, and those the set needs.
+            Intrinsic::Xcr0 => Some(1 | set::XCR0 as u64),
             Intrinsic::Cycles => Some(self.steps),
             Intrinsic::DebugBuild => Some(0),
             Intrinsic::Simd(op) => {
@@ -1123,6 +1128,21 @@ impl<'a> Machine<'a> {
             self.mem.store(d + at, width, r, 0xFF)?;
         }
         Ok(())
+    }
+}
+
+/// What `cpuid` gives for `leaf` (`eax`, `ebx`, `ecx`, `edx`): a processor with the instructions
+/// the compiler assumes and no others, since a program built by it runs on no less.
+fn processor(leaf: u32) -> [u32; 4] {
+    let letters = |s: &[u8; 4]| u32::from_le_bytes(*s);
+    match leaf {
+        0 => [set::TOP_LEAF, letters(b"Stra"), letters(b"ails"), letters(b"ta R")],
+        // SSE and SSE2, which every 64-bit processor has.
+        1 => [0, 0, set::LEAF_1_ECX, 1 << 25 | 1 << 26],
+        set::TOP_LEAF => [0, set::LEAF_7_EBX, 0, 0],
+        0x8000_0000 => [0x8000_0001, 0, 0, 0],
+        0x8000_0001 => [0, 0, set::EXTENDED_ECX, 0],
+        _ => [0; 4],
     }
 }
 

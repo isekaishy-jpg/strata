@@ -33,13 +33,13 @@ strata link main.obj libmath.lib -o app.exe
 
 ~~~powershell
 strata ir examples/uptime.str
-strata disasm examples/uptime.str --debug
+strata disasm examples/uptime.str --lines
 strata dump examples/uptime.str
 strata inspect uptime.exe
 strata bench examples/bench_sieve.str --runs 5
 ~~~
 
-Use `ir` to see the optimizer's output, `disasm` to read the instructions alongside source lines, and `inspect` to check the executable's sections and imports. The sieve benchmark reports compile time, executable size and runtime on your machine.
+Use `ir` to see the optimizer's output, `disasm` to read the instructions, with `--lines` beside the source line each came from (the program is the same with it; `--debug` shows the lines of a debug build), and `inspect` to check the executable's sections and imports. The sieve benchmark reports compile time, executable size and runtime on your machine.
 
 ## Work on a module
 
@@ -133,3 +133,11 @@ python tools/check/check.py ctime old/strata.exe target/release/strata.exe
 ~~~
 
 The comparison commands assume that you have saved a baseline in `runs/old` and kept the older compiler in `old/strata.exe`.
+
+`tools/measure.py` says how fast what the compiler makes runs, how large it is and how long it takes to make: kernels beside `rustc`'s, particles and culling beside wide instructions written by hand, every function of `std.math` beside the C runtime's, the code size of a fixed set of programs, and a million lines built. Each value is set beside the last recorded on the same machine. A change to the optimizer, the code generator or `std.math` is run through it before and after, and `--record "what changed"` keeps the results in `tests/measure/results.jsonl`.
+
+```powershell
+python -I tools/measure.py kernels layouts
+```
+
+`tests/codegen/` holds Strata files whose comments say which instructions a line or a function must and must not become (`// asm: imul=1, !push*`), read from `strata disasm --lines` by `cargo test`. A change to what is written lands with one. `whole_numbers.str` there says how to write them.

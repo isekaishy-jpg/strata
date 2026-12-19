@@ -10,7 +10,8 @@ in `STD_NET_FILES.md`. Strata is an alpha with no users beyond its authors, so t
 what it needs to; kits and programs are surveyed and mended after it is built.
 
 It is in three parts, then the decisions taken, what is still to design, the order of the work,
-and what was checked and what was not. Nothing here is in ROADMAP.md until the user puts it there.
+and what was checked and what was not. It is in ROADMAP.md as Waves 62 to 69, M363 to M395
+(2026-12-19), built before Waves 60 and 61.
 
 ## What it is for, in order
 
@@ -868,9 +869,11 @@ change here costs it:
 
 ### Documents
 
-- `SPEC.md`, "Floating point": the contract of Part 1.
-- `REFERENCE.md`: the names, the conversions, the NaN rule, the order of evaluation, and the
-  processors a program runs on, by year.
+- `docs/math.md`, written last (M394): what Strata's math is as built, naming the version it
+  was implemented in. The names, the conversions, the NaN rule, the order of evaluation, each
+  function's accuracy, and the processors a program runs on, by year.
+- `REFERENCE.md`: a link to it, in place of its own lines on math.
+- `SPEC.md`, "Floating point": the contract of Part 1, as each milestone makes it true.
 - `STD_MATH_NET_FILES.md` is taken away: its math is in this document, the rest in
   `STD_NET_FILES.md`. `std/math.str`'s comment on its pinned digests names this document.
 - `PERFORMANCE.md`: entries 26, 27, 58 and 59 closed as each part lands.
@@ -1038,21 +1041,29 @@ Taken with the user on 2026-12-18 and 19.
     and not a kit's, which decision 45's list had it: a kit cannot reach the instruction.
 65. **A function of `std.math` that answers yes or no gives a `[N]bool` for an array.**
 66. **The least and the greatest element of an array, and its place, are in `std`.**
+67. **The reference is one document, written last:** `docs/math.md`, saying what Strata's math
+    is as built and naming the version of Strata it was implemented in, with `REFERENCE.md`
+    linking to it. This document is deleted by the milestone that writes it (M394), as the
+    roadmap has a design retired.
+68. **The math is built before networking and files** (Waves 62 to 69 before 60 and 61), and
+    each wave has a kit that leans on its work, the last of them culling against a frustum, the
+    user's measure of throughput.
 
-Decisions 10 to 15 were the open questions of this document's first draft, settled by the user
-on 2026-12-19 as proposed; 16 to 21 were settled the same day after looking at what Odin, C3,
-Zig, D, Swift, Rust, Go and the shading languages do; 22 to 26 after the open items were
-researched and measured (PERFORMANCE.md, entry 60), 27 to 33 the same day. 12 was rewritten and
-34 and 35 added the same day, after which processors lack the set was looked up; 36 to 40 the
-same day, after the fused multiply-add and the newer forms were measured (PERFORMANCE.md, entry
-58); 41 to 45 the same day, after `std` was compared with six other languages' libraries; 46 to
-54 the same day, after this document was read whole and each point checked against other
-languages or tried; 55 to 58 the same day, after each change was made by hand to the instructions
-Strata writes and timed (PERFORMANCE.md, entry 49). 59 and 60 the same day, after the document was
-checked against primary sources and the code ("What was checked", below); 61 and 62 the same
-day, from reading rails and the places that walk the checked program; 63 to 66 the same
-day, after the layouts and a frustum cull were measured with the set's instructions
-(PERFORMANCE.md, entry 60).
+Decisions 10 to 15 were the open questions of this document's first draft, settled by the user on
+2026-12-19 as proposed; 16 to 21 were settled the same day after looking at what Odin, C3, Zig, D,
+Swift, Rust, Go and the shading languages do; 22 to 26 after the open items were researched and
+measured (PERFORMANCE.md, entry 60), 27 to 33 the same day. 12 was rewritten and 34 and 35 added
+the same day, after which processors lack the set was looked up; 36 to 40 the same day, after the
+fused multiply-add and the newer forms were measured (PERFORMANCE.md, entry 58); 41 to 45 the same
+day, after `std` was compared with six other languages' libraries; 46 to 54 the same day, after
+this document was read whole and each point checked against other languages or tried; 55 to 58 the
+same day, after each change was made by hand to the instructions Strata writes and timed
+(PERFORMANCE.md, entry 49). 59 and 60 the same day, after the document was checked against primary
+sources and the code ("What was checked", below); 61 and 62 the same day, from reading rails and
+the places that walk the checked program; 63 to 66 the same day, after the layouts and a frustum
+cull were measured with the set's instructions (PERFORMANCE.md, entry 60); 67 and 68 the same day,
+when the work was put into the roadmap. 67 and 68 were taken the same day, when the work was put
+into the roadmap.
 
 ## Still to decide
 
@@ -1061,13 +1072,29 @@ has, which instruction stands for which body, the wording of each message.
 
 ## The order of the work
 
-Agreed on 2026-12-19. Each step is what the ones after it stand on, so that nothing is built
-twice. Steps 2 to 10 change no result: `std.math`'s digests stay as they are through all of
-them and are the proof of each. Every change is measured when it is built, before and after, on
-the measurements of step 2, and stays only if it gains (decision 58).
+Agreed on 2026-12-19, and in ROADMAP.md as eight waves:
 
-1. **The contract** in SPEC.md and REFERENCE.md, the processors by year, and the comments decision
-   4 asks for.
+| Wave | Milestones | Steps |
+| --- | --- | --- |
+| 62 | M363 to M367 | 1 and 2, with `==` on a record |
+| 63 | M368 to M371 | 3 and 4 |
+| 64 | M372 to M374 | 5 and 6 |
+| 65 | M375 to M378 | 7, 8 and 9 |
+| 66 | M379 to M382 | 10 and 11 |
+| 67 | M383 to M386 | 12 |
+| 68 | M387 to M390 | 13 |
+| 69 | M391 to M395 | 14 and 15, and the reference |
+
+Each step is what the ones after it stand on, so that nothing is built twice. Steps 2 to 10 change
+no result: `std.math`'s digests stay as they are through all of them and are the proof of each.
+Every change is measured when it is built, before and after, on the measurements of step 2, and
+stays only if it gains (decision 58).
+
+1. **What is already true, stated:** the order an expression is worked out in and what a float
+   made a whole number gives, in SPEC.md, each held by a test. The rest of the contract is not
+   written ahead of the code: the roadmap's references say what is. A milestone that makes a
+   line of REFERENCE.md or SPEC.md false mends that line, and the reference is one document
+   written last (decision 67).
 2. **The measurements kept in the repo,** and tests of what the compiler writes. The kernels
    beside `rustc`'s and the C runtime's, the size of a fixed set of programs, the time to build a
    million lines. And, as Go keeps (`test/codegen`), tests that a line compiles to the

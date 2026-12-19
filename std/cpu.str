@@ -15,6 +15,13 @@ use std.atomic
 /// The four registers `cpuid` gives.
 up type Registers = { eax: u32 = 0, ebx: u32 = 0, ecx: u32 = 0, edx: u32 = 0 }
 
+// The bits of `cpuid` the compiler's set is made of, as `src/codegen/processor.rs` has them.
+/// SSE3, SSSE3, FMA, CX16, SSE4.1, SSE4.2, MOVBE, POPCNT, OSXSAVE, AVX and F16C.
+let LEAF_1_ECX: u32 = 0x38D83201
+
+/// BMI1, AVX2 and BMI2.
+let LEAF_7_EBX: u32 = 0x128
+
 /// The extensions a program may use: the processor has each one and, for those that need
 /// larger registers saved on a thread switch (the AVX family), the system saves them.
 up type Features = {
@@ -77,7 +84,40 @@ up fn cycles() -> u64 {
 up fn prefetch[T](p: *T) {
 }
 
+/// Whether this processor and this system can run what the compiler writes: every Strata
+/// program needs the x86-64-v3 instructions (AVX2, FMA, BMI1 and BMI2, LZCNT, MOVBE, F16C and
+/// what comes beneath them) and a system that keeps their registers. A program asks this by
+/// itself before `main`, and a DLL before it loads; code built with `--obj` and linked by
+/// another linker has nothing that asks for it, so its program calls this first, before any
+/// other Strata function. It is made of instructions every 64-bit processor has.
+up fn can_run() -> bool {
+    // Not `Registers {}`: a record is cleared, and copied, with the registers being asked about.
+    var r = Registers { eax: 1, ebx: 2, ecx: 3, edx: 4 }
+    cpuid_into(0, 0, &r)
+    if r.eax < 7 {
+        return false
+    }
+    cpuid_into(1, 0, &r)
+    if (r.ecx & LEAF_1_ECX) != LEAF_1_ECX {
+        return false
+    }
+    if (xcr0() & 6) != 6 {
+        return false
+    }
+    cpuid_into(7, 0, &r)
+    if (r.ebx & LEAF_7_EBX) != LEAF_7_EBX {
+        return false
+    }
+    cpuid_into(0x80000000, 0, &r)
+    if r.eax < 0x80000001 {
+        return false
+    }
+    cpuid_into(0x80000001, 0, &r)
+    return (r.ecx & (1 << 5)) != 0
+}
+
 var KNOWN: Features = Features {}
+
 /// 0 until `KNOWN` is being written, 1 while it is, 2 once it is.
 var STATE: u8 = 0
 
@@ -99,7 +139,9 @@ fn detect() -> Features {
             k += 1
         }
     }
-    if top.eax < 1 { return f }
+    if top.eax < 1 {
+        return f
+    }
     let one = cpuid(1, 0)
     f.sse2 = bit(one.edx, 26)
     f.sse3 = bit(one.ecx, 0)
@@ -115,7 +157,9 @@ fn detect() -> Features {
     // The AVX family needs the system to save the YMM registers (XCR0 bits 1 and 2), and
     // AVX-512 the opmask and ZMM registers too (bits 5 to 7).
     var saved: u64 = 0
-    if bit(one.ecx, 27) { saved = xcr0() }
+    if bit(one.ecx, 27) {
+        saved = xcr0()
+    }
     let ymm = (saved & 0x6) == 0x6
     let zmm = ymm && (saved & 0xE0) == 0xE0
     f.avx = ymm && bit(one.ecx, 28)
@@ -142,7 +186,9 @@ fn detect() -> Features {
 /// What the processor running the program supports, as `Features`. The first call reads
 /// `cpuid`; later ones, on any thread, give what it read.
 up fn features() -> Features {
-    if atomic.load(&STATE, atomic.Order.Acquire) == 2 { return KNOWN }
+    if atomic.load(&STATE, atomic.Order.Acquire) == 2 {
+        return KNOWN
+    }
     let f = detect()
     // One thread keeps what it read; one that finds another writing gives its own.
     if atomic.compare_exchange(&STATE, 0, 1, atomic.Order.AcqRel) == 0 {
@@ -150,4 +196,11 @@ up fn features() -> Features {
         atomic.store(&STATE, 2, atomic.Order.Release)
     }
     return f
+}
+
+test "a program that runs can run" {
+    // The compiler's own check has passed by now, so this one must agree with it.
+    assert(can_run())
+    let f = features()
+    assert(f.avx2 && f.fma && f.bmi1 && f.bmi2 && f.lzcnt && f.movbe && f.f16c && f.sse42 && f.popcnt)
 }

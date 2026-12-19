@@ -57,6 +57,18 @@ fn a_sound_program_runs_as_it_would_natively() {
 }
 
 #[test]
+fn the_processor_is_one_a_program_can_run_on() {
+    // The compiler's whole set and nothing more, so `std` takes the paths it takes when built.
+    let (code, out, err) = rails(
+        "processor",
+        "use std.cpu\nuse std.simd\nuse std.fmt\nfn main() -> i64 {\n    let f = cpu.features()\n    let a = simd.F64x4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }\n    let b = a.add(a)\n    fmt.println(\"{} {} {} {} {} {}\", cpu.can_run(), f.avx2 && f.fma && f.f16c && f.bmi1 && f.bmi2, f.lzcnt && f.movbe && f.sse42 && f.popcnt, f.avx512f || f.aes, f.vendor[0..12], b.w)\n    return 0\n}\n",
+        &[],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("true true true false Strata Rails 8\n"), "{out}{err}");
+}
+
+#[test]
 fn heap_misuse_is_found_with_where_the_block_was_made_and_freed() {
     let cases = [
         ("past_end", "    let p = raw(8)\n    p[8] = 1", "finding: the program writes 1 byte at offset 8 of a heap block, which has 8; it was made in raw (p.str:6)\n    in main (p.str:13)"),

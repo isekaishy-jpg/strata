@@ -1,4 +1,5 @@
-"""Differential fuzzer for f32/f64 arithmetic, compared bit for bit with Python."""
+"""Differential fuzzer for f32/f64 arithmetic, compared bit for bit with Python: NaN, the infinities
+and both zeros among the numbers, and choices short enough to be made with no branch."""
 import math
 import random
 import struct
@@ -30,6 +31,10 @@ def bits(x, t):
 CONSTS = ['0.1', '1.5', '3.0', '0.2', '1e10', '2.5e-3', '7.0', '1e30', '0.333']
 
 
+COMPARE = {'<': lambda p, q: p < q, '<=': lambda p, q: p <= q, '>': lambda p, q: p > q,
+           '>=': lambda p, q: p >= q, '==': lambda p, q: p == q, '!=': lambda p, q: p != q}
+
+
 class Gen:
     def __init__(self, rng, ptypes):
         self.rng, self.ptypes = rng, ptypes
@@ -48,7 +53,17 @@ class Gen:
                 return f'(p{i} as {t})', lambda env, i=i: rnd(float(env[i]), t)
             c = r.choice(CONSTS)
             return f'({c} as {t})', lambda env, c=c: rnd(float(c), t)
-        op = r.choice(['+', '-', '*', '/', '+', '*', 'cast', 'if'])
+        op = r.choice(['+', '-', '*', '/', '+', '*', 'cast', 'if', 'pick', 'neg'])
+        if op == 'neg':
+            a, fa = self.expr(t, d - 1)
+            return f'(-{a})', lambda env: -fa(env)
+        if op == 'pick':
+            # Of two numbers, each compared and each perhaps the answer: the lesser and the greater
+            # among them.
+            two = [self.expr(t, 0), self.expr(t, 0)]
+            (x, fx), (y, fy) = two
+            cmp, (a, fa), (b, fb) = r.choice(list(COMPARE)), r.choice(two), r.choice(two)
+            return f'(if {x} {cmp} {y} {{ {a} }} else {{ {b} }})', lambda env: fa(env) if COMPARE[cmp](fx(env), fy(env)) else fb(env)
         if op == 'cast':
             t2 = 'f64' if t == 'f32' else 'f32'
             a, fa = self.expr(t2, d - 1)
@@ -59,8 +74,7 @@ class Gen:
             x, fx = self.expr(t, d - 2)
             y, fy = self.expr(t, d - 2)
             cmp = r.choice(['<', '<=', '>', '>=', '==', '!='])
-            f = {'<': lambda p, q: p < q, '<=': lambda p, q: p <= q, '>': lambda p, q: p > q,
-                 '>=': lambda p, q: p >= q, '==': lambda p, q: p == q, '!=': lambda p, q: p != q}[cmp]
+            f = COMPARE[cmp]
             return f'(if {x} {cmp} {y} {{ {a} }} else {{ {b} }})', lambda env: fa(env) if f(fx(env), fy(env)) else fb(env)
         a, fa = self.expr(t, d - 1)
         b, fb = self.expr(t, d - 1)
@@ -81,21 +95,54 @@ class Gen:
         return f'({a} {op} {b})', bin
 
 
+def statements(g, t, rng):
+    """A body of statements: a total, and `if`s that add to it, take from it or replace it."""
+    first, ffirst = g.expr(t, 1)
+    lines, steps = [f'    var s = {first}', '    var n = 0'], []
+    for _ in range(rng.randint(1, 5)):
+        (x, fx), (y, fy), (z, fz) = g.expr(t, 1), g.expr(t, 0), g.expr(t, rng.randint(0, 1))
+        if rng.random() < 0.3:
+            x, fx = 's', lambda env: env['s']
+        cmp, how = rng.choice(list(COMPARE)), rng.choice(['+', '-', '=', '=', 'n'])
+        if how == 'n':
+            lines.append(f'    if {x} {cmp} {y} {{ n += 3 }} else {{ n -= 1 }}')
+        elif how == '=':
+            lines.append(f'    if {x} {cmp} {y} {{ s = {z} }}')
+        else:
+            lines.append(f'    if {x} {cmp} {y} {{ s = s {how} {z} }}')
+        steps.append((cmp, how, fx, fy, fz))
+    def run(env):
+        env = dict(enumerate(env))
+        env['s'], n = ffirst(env), 0
+        for cmp, how, fx, fy, fz in steps:
+            holds = COMPARE[cmp](fx(env), fy(env))
+            if how == 'n':
+                n += 3 if holds else -1
+            elif holds:
+                env['s'] = fz(env) if how == '=' else rnd(env['s'] + fz(env) if how == '+' else env['s'] - fz(env), t)
+        return rnd(env['s'] + rnd(float(n), t), t)
+    return '\n'.join(lines + [f'    return s + (n as {t})']), run
+
+
 def program(rng):
     fns, mains, expect, globals_ = [], [], [], []
     for k in range(rng.randint(2, 4)):
         ptypes = [rng.choice(['f32', 'f64', 'i32', 'i64', 'u64']) for _ in range(3)]
         rt = rng.choice(['f32', 'f64'])
         g = Gen(rng, ptypes)
-        body, fn = g.expr(rt, rng.randint(2, 5))
+        if rng.random() < 0.4:
+            body, fn = statements(g, rt, rng)
+        else:
+            body, fn = g.expr(rt, rng.randint(2, 5))
+            body = f'    return {body}'
         params = ', '.join(f'p{i}: {t}' for i, t in enumerate(ptypes))
-        fns.append(f'fn f{k}({params}) -> {rt} {{\n    return {body}\n}}')
+        fns.append(f'fn f{k}({params}) -> {rt} {{\n{body}\n}}')
         rows = []
         for _ in range(rng.randint(3, 6)):
             row = []
             for t in ptypes:
                 if t in ('f32', 'f64'):
-                    v = rng.choice([0.0, -0.0, 1.0, -2.5, 0.1, 1e20, -1e-20, 123.456, 3.4e38, rng.uniform(-1e6, 1e6)])
+                    v = rng.choice([0.0, -0.0, 1.0, -2.5, 0.1, 1e20, -1e-20, 123.456, 3.4e38, math.nan, math.inf, -math.inf, rng.uniform(-1e6, 1e6)])
                     row.append(rnd(v, t))
                 elif t == 'i32':
                     row.append(rng.choice([0, -1, 2147483647, -2147483648, rng.randint(-10**9, 10**9)]))
@@ -165,7 +212,7 @@ def compare(stdout, rc, stderr, expected):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('strata', help='the compiler to check')
-    ap.add_argument('--count', type=int, default=300)
+    ap.add_argument('--count', type=int, default=400)
     ap.add_argument('--seed', type=int, default=5004)
     ap.add_argument('--out', default='fuzz_failures', help='where a failing program is saved')
     a = ap.parse_args()

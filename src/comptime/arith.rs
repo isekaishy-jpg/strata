@@ -185,7 +185,9 @@ pub fn float_to_int(v: f64, bits: u32, signed: bool) -> i64 {
 
 /// An integer of `bits` bits converted to a float as `as` does at run time.
 pub fn int_to_float(v: i64, bits: u32, signed: bool, is_f32: bool) -> f64 {
-    round(exact(v, bits, signed) as f64, is_f32)
+    // Rounded once: through an `f64` a large number may be rounded to halfway and then the wrong way.
+    let v = exact(v, bits, signed);
+    if is_f32 { v as f32 as f64 } else { v as f64 }
 }
 
 #[cfg(test)]

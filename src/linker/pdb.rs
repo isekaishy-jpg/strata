@@ -119,6 +119,7 @@ const S_PROCREF: u16 = 0x1125;
 const S_COMPILE3: u16 = 0x113C;
 /// CodeView's number for RBP.
 const CV_AMD64_RBP: u16 = 334;
+const CV_AMD64_RSP: u16 = 335;
 
 /// The string table `/names`: offset 0 is the empty string.
 struct Names {
@@ -592,14 +593,15 @@ pub fn write_pdb(input: &PdbInput) -> Vec<u8> {
         fp.u32(0);
         fp.u32(0);
         fp.u16(0);
-        // Locals and parameters are found from RBP.
-        fp.u32((2 << 14) | (2 << 16));
+        // What locals and parameters are found from: RSP or RBP.
+        let by = if f.locals.iter().any(|l| l.from_rsp) { 1 } else { 2 };
+        fp.u32((by << 14) | (by << 16));
         syms.bytes(&record(S_FRAMEPROC, &fp.0));
         for l in &f.locals {
             let mut r = Buf::default();
-            r.i32(l.rbp_offset);
+            r.i32(l.offset);
             r.u32(local_types[l.ty]);
-            r.u16(CV_AMD64_RBP);
+            r.u16(if l.from_rsp { CV_AMD64_RSP } else { CV_AMD64_RBP });
             r.cstr(&l.name);
             syms.bytes(&record(S_REGREL32, &r.0));
         }

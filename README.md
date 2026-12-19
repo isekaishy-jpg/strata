@@ -36,7 +36,7 @@ test "minutes wrap at the hour" {
 
 ## Get started
 
-On **x86-64 Windows**, install Git, a Rust toolchain with Cargo that supports the 2024 edition and the MSVC build tools. Rust builds the compiler and its companion checker, [Rails](REFERENCE.md#12-rails-strata-rails). Both crates build without third-party Rust dependencies.
+On **x86-64 Windows**, on a processor with the x86-64-v3 instructions (Intel Core since 2013, AMD Ryzen; a program on any other says so and stops), install Git, a Rust toolchain with Cargo that supports the 2024 edition and the MSVC build tools. Rust builds the compiler and its companion checker, [Rails](REFERENCE.md#12-rails-strata-rails). Both crates build without third-party Rust dependencies.
 
 Run these commands in PowerShell. The `Path` change lasts for the current session.
 

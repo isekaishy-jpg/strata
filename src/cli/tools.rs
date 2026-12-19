@@ -8,7 +8,7 @@ use std::time::Instant;
 use super::build::{compile, file_request};
 use super::report::grouped;
 use super::{Failure, Invocation, Outcome};
-use crate::driver::{BuildResult, Output, Product};
+use crate::driver::{BuildRequest, BuildResult, Output, Product};
 
 fn read_text(path: &Path) -> Result<String, Failure> {
     fs::read_to_string(path).map_err(|e| Failure::failed(format!("failed to read {}: {e}", path.display())))
@@ -262,7 +262,7 @@ fn built(inv: &Invocation, as_dll: bool) -> Result<BuildResult, Failure> {
     } else {
         Product::Program
     };
-    compile(&file_request(inv, &input, product)?)
+    compile(&BuildRequest { lines: inv.flag("--lines"), ..file_request(inv, &input, product)? })
 }
 
 pub(super) fn ir(inv: &Invocation) -> Outcome {

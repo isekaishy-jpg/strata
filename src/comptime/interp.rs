@@ -635,8 +635,7 @@ impl<'a> Machine<'a> {
                 };
             }
             Instr::IntToFloat { dst, src, signed } => {
-                let x = if *signed { regs[*src] as i64 as f64 } else { regs[*src] as f64 };
-                regs[*dst] = arith::round(x, is_f32(*dst)).to_bits();
+                regs[*dst] = arith::int_to_float(regs[*src] as i64, 64, *signed, is_f32(*dst)).to_bits();
             }
             Instr::FloatToInt { dst, src, size, signed } => {
                 regs[*dst] = arith::float_to_int(f64::from_bits(regs[*src]), mem_len(*size) as u32 * 8, *signed) as u64;
@@ -645,6 +644,7 @@ impl<'a> Machine<'a> {
             Instr::Trunc { dst, src, size, signed } => {
                 regs[*dst] = arith::hold(regs[*src] as i64, mem_len(*size) as u32 * 8, *signed) as u64;
             }
+            Instr::Select { dst, cond, yes, no } => regs[*dst] = regs[if regs[*cond] != 0 { *yes } else { *no }],
             Instr::Call { dst, fn_id, args, .. } => {
                 let callee = check!(self.function(*fn_id));
                 let vals: Vec<u64> = args.iter().map(|&(r, _)| regs[r]).collect();

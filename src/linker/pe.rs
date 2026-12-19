@@ -314,6 +314,9 @@ pub fn link_pe64_with_options(obj: &CompiledObject, opts: &LinkOptions) -> LinkR
         rdata.push(0);
     }
 
+    // The constants the code reads from memory, each once.
+    let constants_at = obj.constants.place(&mut rdata);
+
     // 3h. Emit Win64 SEH UNWIND_INFO (.xdata) and sorted RUNTIME_FUNCTION (.pdata) tables
     let mut pdata_rva: u32 = 0;
     let mut pdata_size: u32 = 0;
@@ -494,6 +497,7 @@ pub fn link_pe64_with_options(obj: &CompiledObject, opts: &LinkOptions) -> LinkR
             }
             RelocKind::StringAddr(sid) => string_rvas[sid],
             RelocKind::GlobalAddr(gid) => global_rvas[gid],
+            RelocKind::Constant(id) => rdata_rva + constants_at[id] as u32,
             RelocKind::TlsIndex => tls_index_rva,
             // Not RIP-relative: the offset within the template.
             RelocKind::TlsOffset(gid) => {
@@ -503,7 +507,9 @@ pub fn link_pe64_with_options(obj: &CompiledObject, opts: &LinkOptions) -> LinkR
             }
         };
         let next_ip_rva = text_rva + (reloc.offset as u32) + 4;
-        let disp = (target_rva as i64 - next_ip_rva as i64) as i32;
+        // An instruction with a byte after its displacement says so in it.
+        let after = i32::from_le_bytes(text[reloc.offset..reloc.offset + 4].try_into().unwrap());
+        let disp = (target_rva as i64 - next_ip_rva as i64) as i32 + after;
         text[reloc.offset..reloc.offset + 4].copy_from_slice(&disp.to_le_bytes());
     }
 

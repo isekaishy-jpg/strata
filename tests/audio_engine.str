@@ -35,6 +35,7 @@ use kit.audio.device as dev
 use kit.audio.wasapi as wasapi
 use kit.audio.job as job
 use std.fs as fs
+use std.env as env
 use std.io as io
 use std.mem as mem
 use std.math as math
@@ -1834,16 +1835,11 @@ fn tone_amplitude(x: *f32, n: i64, rate: i64, freq: f64) -> f64 {
     return 2.0 * math.sqrt(power) / (n as f64)
 }
 
-test "wasapi: the engine plays a quiet tone and it comes back through loopback; it fades out and stops" {
-    var ctx = dev.Context {}
-    var cc = dev.ContextConfig.init()
-    cc.control_timeout_ms = 3000
-    var bs: [1]dev.Backend = [dev.Backend.Wasapi]
-    dev.context_init(&testing.alloc, bs[0..1], &cc, &ctx) catch |er| { ctx.backend = dev.Backend.Null }
-    if ctx.backend != dev.Backend.Wasapi {
-        io.println("  (no WASAPI, skipped)")
-        return
-    }
+/// Play the engine's tone on the context's default device for half a second, fade it out, stop,
+/// and listen to it through loopback. That both streams ran, delivered and stopped is always
+/// checked; what was heard, the tone's level and the silence after it, where `heard` says
+/// nothing else can be in it.
+fn plays_fades_and_stops(ctx: *dev.Context, heard: bool) {
     var good = true
     var info = ctx.get_device_info(dev.DeviceType.Playback, null) catch |er| {
         good = false
@@ -1865,7 +1861,7 @@ test "wasapi: the engine plays a quiet tone and it comes back through loopback; 
     var lcfg = dev.DeviceConfig.init(dev.DeviceType.Loopback)
     lcfg.data_callback = tap_cb
     lcfg.user_data = tap as *u8
-    let ld = dev.init(&ctx, &lcfg) catch |er| {
+    let ld = dev.init(ctx, &lcfg) catch |er| {
         io.println("  (no loopback, skipped)")
         return
     }
@@ -1880,7 +1876,7 @@ test "wasapi: the engine plays a quiet tone and it comes back through loopback; 
 
     // The engine on the default device, at the device's rate; the sine is 997 Hz at 0.02.
     var c = eng.EngineConfig.init()
-    c.context = &ctx
+    c.context = ctx
     c.no_auto_start = true
     let e = eng.engine_init(&testing.alloc, c) catch |er| {
         ld.free()
@@ -1892,6 +1888,11 @@ test "wasapi: the engine plays a quiet tone and it comes back through loopback; 
         ld.free()
         io.println("  (the device is not stereo at the loopback's rate, skipped)")
         return
+    }
+    if ctx.backend == dev.Backend.Null {
+        let played = e.get_device()
+        if played == null { panic("the engine has a device") }
+        ld.set_null_source(played) catch |er| { assert(false) }
     }
     let w = alloc[gen.Waveform]()
     w.* = gen.Waveform.init(gen.WaveformConfig.init(core.Format.F32, 2, rate, gen.WaveformType.Sine, 0.02, 997.0)) catch |er| {
@@ -1932,16 +1933,48 @@ test "wasapi: the engine plays a quiet tone and it comes back through loopback; 
     let tone = tone_amplitude(((tap.buf as i64) + skip * 4) as *f32, rate / 5, rate, 997.0)
     io.print("  loopback amplitude of the engine's tone (x1e6): ")
     io.println_i64((tone * 1000000.0) as i64)
-    assert(tone > 0.02 * 0.5 && tone < 0.02 * 1.5)
-    // The end: the last quarter second holds nothing.
-    let tail = max_abs(((tap.buf as i64) + (tap.len - rate / 4) * 4) as *f32, rate / 4)
-    assert(tail < 0.002)
+    if heard {
+        assert(tone > 0.02 * 0.5 && tone < 0.02 * 1.5)
+        // The end: the last quarter second holds nothing.
+        let tail = max_abs(((tap.buf as i64) + (tap.len - rate / 4) * 4) as *f32, rate / 4)
+        assert(tail < 0.002)
+        if ctx.backend == dev.Backend.Null {
+            // Nothing but the engine is in it: the level is right and the silence is silence.
+            assert(tone > 0.02 * 0.999 && tone < 0.02 * 1.001)
+            assert(tail == 0.0)
+        }
+    }
 
     must(s.uninit())
     let t2 = job.now_ms()
     fin(e)
     assert(job.now_ms() - t2 < 3000)
     ld.free()
+}
+
+test "null: the engine plays a tone that comes back at its level; it fades out to silence and stops" {
+    let ctx = null_ctx()
+    plays_fades_and_stops(ctx, true)
+    ctx.free()
+}
+
+// What real loopback hears has everything else the machine plays in it, so it is checked only
+// when a person asks, on a quiet machine (BUGS.md 377):
+// `STRATA_AUDIO_LOOPBACK=1 strata test tests/audio_engine.str --no-cache`.
+test "wasapi: the engine plays a quiet tone and it comes back through loopback; it fades out and stops" {
+    var ctx = dev.Context {}
+    var cc = dev.ContextConfig.init()
+    cc.control_timeout_ms = 3000
+    var bs: [1]dev.Backend = [dev.Backend.Wasapi]
+    dev.context_init(&testing.alloc, bs[0..1], &cc, &ctx) catch |er| { ctx.backend = dev.Backend.Null }
+    if ctx.backend != dev.Backend.Wasapi {
+        io.println("  (no WASAPI, skipped)")
+        return
+    }
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let asked = env.get("STRATA_AUDIO_LOOPBACK", &arena) catch |er| null
+    plays_fades_and_stops(&ctx, asked != null)
 }
 
 // --- data sources in other formats ------------------------------------------------------

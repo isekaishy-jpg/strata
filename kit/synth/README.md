@@ -1,6 +1,6 @@
 # `kit.synth`: synthesizers, samplers, instruments and effects
 
-Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/synth/archive.str`).
+Reference for Strata `v1.8.2`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/synth/archive.str`).
 
 Sound made and shaped in Strata, with nothing allocated while it renders. It does not use `kit.music`, which plays scores through it.
 

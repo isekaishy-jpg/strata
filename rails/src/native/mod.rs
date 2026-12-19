@@ -45,7 +45,9 @@ pub fn overlay(std_dir: &Path) -> Result<PathBuf, String> {
     }
     let root = std::env::temp_dir().join(format!("strata_rails_std_{:016x}", h.finish()));
     let done = root.join("std");
-    if done.join(".complete").is_file() {
+    // What clears a temporary folder takes the files that have not been used for a while, one by one.
+    let whole = || done.join(".complete").is_file() && files.iter().all(|(rel, _)| done.join(rel).is_file());
+    if whole() {
         return Ok(done);
     }
     let building = std::env::temp_dir().join(format!("strata_rails_std_{:016x}_{}", h.finish(), std::process::id()));
@@ -68,11 +70,21 @@ pub fn overlay(std_dir: &Path) -> Result<PathBuf, String> {
         std::fs::write(&to, text).map_err(|e| e.to_string())?;
     }
     std::fs::write(into.join(".complete"), b"").map_err(|e| e.to_string())?;
-    // Another rails may have made it meanwhile: either is the same.
+    // Another rails may have made it meanwhile, or part of one is left: what is not there is put
+    // there, and either is the same.
     if std::fs::rename(&building, &root).is_err() {
+        for rel in files.iter().map(|(rel, _)| rel.as_path()).chain([Path::new(".complete")]) {
+            let to = done.join(rel);
+            if !to.is_file() {
+                if let Some(parent) = to.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::rename(into.join(rel), &to);
+            }
+        }
         let _ = std::fs::remove_dir_all(&building);
     }
-    if done.join(".complete").is_file() { Ok(done) } else { Err(format!("could not make rails' std in {}", root.display())) }
+    if whole() { Ok(done) } else { Err(format!("could not make rails' std in {}", root.display())) }
 }
 
 // Every file under `dir`, relative to `root`, with its size and time.
@@ -319,5 +331,23 @@ mod tests {
         assert_eq!(what, "writes byte 16 of a heap block of 16 bytes, past its end");
         assert_eq!(stack.len(), 1);
         assert_eq!((&*stack[0].file, stack[0].line), ("nat.str", 43));
+    }
+
+    /// BUG 382: a folder of the temporary folder is cleared a file at a time, by Windows when the disk
+    /// is short, and what was left with its mark of being whole was taken for the whole.
+    #[test]
+    fn a_std_that_lost_files_is_mended() {
+        let from = std::env::temp_dir().join(format!("strata_overlay_{}", std::process::id()));
+        std::fs::create_dir_all(from.join("deep")).unwrap();
+        for name in ["one.str", "deep/two.str"] {
+            std::fs::write(from.join(name), format!("// {name} of {}\n", std::process::id())).unwrap();
+        }
+        let made = super::overlay(&from).unwrap();
+        std::fs::remove_file(made.join("one.str")).unwrap();
+        std::fs::remove_dir_all(made.join("deep")).unwrap();
+        assert_eq!(super::overlay(&from).unwrap(), made);
+        assert!(made.join("one.str").is_file() && made.join("deep/two.str").is_file() && made.join("mem.str").is_file());
+        std::fs::remove_dir_all(made.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(&from).unwrap();
     }
 }

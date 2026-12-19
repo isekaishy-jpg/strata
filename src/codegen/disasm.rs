@@ -48,6 +48,7 @@ pub fn disassemble_object(obj: &CompiledObject, text_rva: u32) -> String {
                 format!("str {:?}", preview)
             }
             RelocKind::GlobalAddr(gid) => format!("global {}", obj.globals[gid].name),
+            RelocKind::Constant(id) => obj.constants.get(id).shown(),
             RelocKind::TlsIndex => "_tls_index".to_string(),
             RelocKind::TlsOffset(gid) => format!("thread-local {} (offset)", obj.globals[gid].name),
         };
@@ -72,7 +73,13 @@ pub fn disassemble_object(obj: &CompiledObject, text_rva: u32) -> String {
             while let Some(m) = marks.next_if(|m| sym.offset + m.offset as usize <= start) {
                 let file = obj.files.get(m.file as usize).map_or("?", String::as_str);
                 let short = file.rsplit(['/', '\\']).next().unwrap_or(file);
-                out.push_str(&format!("  ; {short}:{}:{}\n", m.line, m.col));
+                out.push_str(&format!("  ; {short}:{}:{}", m.line, m.col));
+                // Code written in line says which line called for it.
+                if let Some((file, line)) = m.called_from {
+                    let file = obj.files.get(file as usize).map_or("?", String::as_str);
+                    out.push_str(&format!(", in line at {}:{line}", file.rsplit(['/', '\\']).next().unwrap_or(file)));
+                }
+                out.push('\n');
             }
             let (mnemonic, next_pos, note_opt) =
                 decode_one(code, pos, text_rva, &fn_by_off, &reloc_note);
@@ -122,6 +129,14 @@ pub fn disassemble_object(obj: &CompiledObject, text_rva: u32) -> String {
     out
 }
 
+/// The text of the one instruction `code` holds.
+#[cfg(test)]
+pub fn instruction_text(code: &[u8]) -> String {
+    let (text, next, _) = decode_one(code, 0, 0, &HashMap::new(), &HashMap::new());
+    assert_eq!(next, code.len(), "`{text}` is not the whole of {code:02X?}");
+    text
+}
+
 fn decode_one(
     code: &[u8],
     mut pos: usize,
@@ -131,8 +146,8 @@ fn decode_one(
 ) -> (String, usize, Option<String>) {
     let mut lock = false;
     let mut p66 = false;
-    let mut pf2 = false;
     let mut pf3 = false;
+    let start = pos;
     let mut rex_w = false;
     let mut rex_r = false;
     let mut rex_x = false;
@@ -164,10 +179,6 @@ fn decode_one(
                 p66 = true;
                 pos += 1;
             }
-            0xF2 => {
-                pf2 = true;
-                pos += 1;
-            }
             0xF3 => {
                 pf3 = true;
                 pos += 1;
@@ -191,39 +202,21 @@ fn decode_one(
 
     let prefix = if lock { "lock " } else { "" };
 
-    // VEX-encoded AVX: `vzeroupper` and the three-byte-prefix forms `x86_64.rs` emits.
-    if op == 0xC5 && pos + 1 < code.len() && code[pos] == 0xF8 && code[pos + 1] == 0x77 {
-        return ("vzeroupper".to_string(), pos + 2, None);
-    }
-    if op == 0xC4 && pos + 3 < code.len() {
-        let (b1, b2, vop) = (code[pos], code[pos + 1], code[pos + 2]);
-        let vex_r = (b1 & 0x80) == 0;
-        let vex_b = (b1 & 0x20) == 0;
-        let vvvv = ((!(b2 >> 3)) & 0x0F) as usize;
-        let rn = if (b2 & 0x04) != 0 { "ymm" } else { "xmm" };
-        let double = (b2 & 0x03) == 1;
-        let (reg, rm_str, next) = decode_modrm_xmm(code, rex_x, pos + 3, vex_r, vex_b, rn);
-        let s = match vop {
-            0x10 => format!("vmovup{} {rn}{reg}, {rm_str}", if double { "d" } else { "s" }),
-            0x11 => format!("vmovup{} {rm_str}, {rn}{reg}", if double { "d" } else { "s" }),
-            _ => {
-                let name = match (vop, double) {
-                    (0x58, true) => "vaddpd",
-                    (0x5C, true) => "vsubpd",
-                    (0x59, true) => "vmulpd",
-                    (0x5E, true) => "vdivpd",
-                    (0x58, false) => "vaddps",
-                    (0x5C, false) => "vsubps",
-                    (0x59, false) => "vmulps",
-                    (0x5E, false) => "vdivps",
-                    (0xFE, true) => "vpaddd",
-                    (0xFA, true) => "vpsubd",
-                    _ => "vex",
-                };
-                format!("{name} {rn}{reg}, {rn}{vvvv}, {rm_str}")
-            }
+    if matches!(op, 0xC4 | 0xC5) {
+        // The newer family, by the table the assembler writes it from.
+        let note_at = std::cell::Cell::new(None);
+        let operand = |at: usize, [r, x, b]: [bool; 3], general: Option<bool>| {
+            let (reg, text, next, rip) = match general {
+                Some(wide) => decode_modrm(code, x, at, r, b, wide, false, false),
+                None => decode_modrm_xmm(code, x, at, r, b),
+            };
+            note_at.set(rip);
+            (reg, text, next)
         };
-        return (s, next, None);
+        return match super::vex::decode(code, pos - 1, operand) {
+            Some((text, next)) => (text, next, note_at.get().and_then(|o| reloc_note.get(&o).cloned())),
+            None => (format!("db 0x{op:02X}"), pos, None),
+        };
     }
 
     match op {
@@ -363,6 +356,12 @@ fn decode_one(
             };
             return (s, pos, note);
         }
+        // A byte in memory compared with a constant.
+        0x80 if code.get(pos).is_some_and(|m| (m >> 3) & 7 == 7 && m >> 6 != 3) => {
+            let (_, rm_str, next, _) = decode_modrm(code, rex_x, pos, false, rex_b, false, true, false);
+            let imm = code.get(next).copied().unwrap_or(0);
+            return (format!("cmp byte ptr {rm_str}, {imm}"), next + 1, None);
+        }
         0x81 | 0x83 | 0xC7 => {
             let (ext, rm_str, next, _) = decode_modrm(code, rex_x, pos, false, rex_b, rex_w, false, false);
             pos = next;
@@ -425,6 +424,17 @@ fn decode_one(
             }
             return (format!("{mnem} {rm_str}, cl"), pos, None);
         }
+        // `test` with a constant, a byte of it or four.
+        0xF6 | 0xF7 if code.get(pos).is_some_and(|m| (m >> 3) & 7 == 0) => {
+            let byte = op == 0xF6;
+            let (_, rm_str, next, _) = decode_modrm(code, rex_x, pos, false, rex_b, rex_w, byte, false);
+            let width = if byte { 1 } else { 4 };
+            let mut imm = [0u8; 4];
+            for (i, b) in code.iter().skip(next).take(width).enumerate() {
+                imm[i] = *b;
+            }
+            return (format!("test {rm_str}, {}", i32::from_le_bytes(imm)), next + width, None);
+        }
         0xF7 => {
             let (ext, rm_str, next, _) = decode_modrm(code, rex_x, pos, false, rex_b, rex_w, false, false);
             let mnem = match ext & 7 {
@@ -464,6 +474,11 @@ fn decode_one(
                         None,
                     );
                 }
+                // A `nop` of several bytes, with an operand that is not looked at.
+                0x1F => {
+                    let (_, _, next, _) = decode_modrm(code, rex_x, pos, false, rex_b, rex_w, false, false);
+                    return (format!("nop {}", next - start), next, None);
+                }
                 0x90..=0x9F => {
                     let cc = CC_NAMES[(op2 - 0x90) as usize];
                     let (_, rm_str, next, _) = decode_modrm(code, rex_x, pos, false, rex_b, false, true, false);
@@ -488,6 +503,15 @@ fn decode_one(
                 0xB8 if pf3 => {
                     let (reg, rm_str, next, _) = decode_modrm(code, rex_x, pos, rex_r, rex_b, rex_w, false, false);
                     return (format!("popcnt {}, {rm_str}", reg_name(reg, rex_w)), next, None);
+                }
+                0xBC | 0xBD if pf3 => {
+                    let (reg, rm_str, next, _) = decode_modrm(code, rex_x, pos, rex_r, rex_b, rex_w, false, false);
+                    let mnem = if op2 == 0xBC { "tzcnt" } else { "lzcnt" };
+                    return (format!("{mnem} {}, {rm_str}", reg_name(reg, rex_w)), next, None);
+                }
+                0x40..=0x4F => {
+                    let (reg, rm_str, next, _) = decode_modrm(code, rex_x, pos, rex_r, rex_b, rex_w, false, false);
+                    return (format!("cmov{} {}, {rm_str}", CC_NAMES[(op2 - 0x40) as usize], reg_name(reg, rex_w)), next, None);
                 }
                 0xBC | 0xBD => {
                     let (reg, rm_str, next, _) = decode_modrm(code, rex_x, pos, rex_r, rex_b, rex_w, false, false);
@@ -518,64 +542,6 @@ fn decode_one(
                     let (_, rm_str, next, _) = decode_modrm(code, rex_x, pos, false, rex_b, false, true, false);
                     return (format!("prefetcht0 {rm_str}"), next, None);
                 }
-                // XMM to XMM or memory. The prefix picks the form: F2 scalar double, F3 scalar
-                // single, 66 packed double, none packed single.
-                0x10 | 0x11 | 0x28 | 0x2E | 0x51 | 0x57 | 0x58 | 0x59 | 0x5A | 0x5C | 0x5E | 0xFA
-                | 0xFE => {
-                    let (reg, rm_str, next) = decode_modrm_xmm(code, rex_x, pos, rex_r, rex_b, "xmm");
-                    let xm = format!("xmm{reg}");
-                    let packed = if p66 { "pd" } else { "ps" };
-                    let form = if pf2 {
-                        "sd"
-                    } else if pf3 {
-                        "ss"
-                    } else {
-                        packed
-                    };
-                    let mov = if pf2 || pf3 { format!("mov{form}") } else { format!("movu{packed}") };
-                    let s = match op2 {
-                        0x10 => format!("{mov} {xm}, {rm_str}"),
-                        0x11 => format!("{mov} {rm_str}, {xm}"),
-                        0x28 => format!("mova{packed} {xm}, {rm_str}"),
-                        0x2E => format!("ucomis{} {xm}, {rm_str}", if p66 { "d" } else { "s" }),
-                        0x51 => format!("sqrt{form} {xm}, {rm_str}"),
-                        0x57 => format!("xor{packed} {xm}, {rm_str}"),
-                        0x58 => format!("add{form} {xm}, {rm_str}"),
-                        0x59 => format!("mul{form} {xm}, {rm_str}"),
-                        0x5C => format!("sub{form} {xm}, {rm_str}"),
-                        0x5E => format!("div{form} {xm}, {rm_str}"),
-                        0x5A if pf3 => format!("cvtss2sd {xm}, {rm_str}"),
-                        0x5A if pf2 => format!("cvtsd2ss {xm}, {rm_str}"),
-                        0x5A if p66 => format!("cvtpd2ps {xm}, {rm_str}"),
-                        0x5A => format!("cvtps2pd {xm}, {rm_str}"),
-                        0xFA => format!("psubd {xm}, {rm_str}"),
-                        _ => format!("paddd {xm}, {rm_str}"),
-                    };
-                    return (s, next, None);
-                }
-                // Integer to float: the source is a general register or memory.
-                0x2A if pf2 || pf3 => {
-                    let (reg, rm_str, next, _) = decode_modrm(code, rex_x, pos, rex_r, rex_b, rex_w, false, false);
-                    let form = if pf2 { "sd" } else { "ss" };
-                    return (format!("cvtsi2{form} xmm{reg}, {rm_str}"), next, None);
-                }
-                // Float to integer, truncating: the destination is a general register.
-                0x2C if pf2 || pf3 => {
-                    let (reg, rm_str, next) = decode_modrm_xmm(code, rex_x, pos, rex_r, rex_b, "xmm");
-                    let form = if pf2 { "sd" } else { "ss" };
-                    return (format!("cvtt{form}2si {}, {rm_str}", reg_name(reg, rex_w)), next, None);
-                }
-                // Bit copies between an XMM register and a general register.
-                0x6E | 0x7E if p66 => {
-                    let (reg, rm_str, next, _) = decode_modrm(code, rex_x, pos, rex_r, rex_b, rex_w, false, false);
-                    let mnem = if rex_w { "movq" } else { "movd" };
-                    let s = if op2 == 0x6E {
-                        format!("{mnem} xmm{reg}, {rm_str}")
-                    } else {
-                        format!("{mnem} {rm_str}, xmm{reg}")
-                    };
-                    return (s, next, None);
-                }
                 _ => {}
             }
         }
@@ -585,25 +551,14 @@ fn decode_one(
 }
 
 /// Like `decode_modrm`, for instructions whose r/m operand is a vector register or memory.
-/// Returns (reg field, operand text, next position).
-fn decode_modrm_xmm(
-    code: &[u8],
-    rex_x: bool,
-    pos: usize,
-    rex_r: bool,
-    rex_b: bool,
-    reg_prefix: &str,
-) -> (usize, String, usize) {
+fn decode_modrm_xmm(code: &[u8], x: bool, pos: usize, r: bool, b: bool) -> (usize, String, usize, Option<usize>) {
     match code.get(pos) {
         Some(&m) if (m >> 6) == 3 => {
-            let reg = (((m >> 3) & 7) as usize) | if rex_r { 8 } else { 0 };
-            let rm = ((m & 7) as usize) | if rex_b { 8 } else { 0 };
-            (reg, format!("{reg_prefix}{rm}"), pos + 1)
+            let reg = (((m >> 3) & 7) as usize) | if r { 8 } else { 0 };
+            let rm = ((m & 7) as usize) | if b { 8 } else { 0 };
+            (reg, format!("xmm{rm}"), pos + 1, None)
         }
-        _ => {
-            let (reg, mem, next, _) = decode_modrm(code, rex_x, pos, rex_r, rex_b, true, false, false);
-            (reg, mem, next)
-        }
+        _ => decode_modrm(code, x, pos, r, b, true, false, false),
     }
 }
 

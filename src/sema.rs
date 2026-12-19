@@ -663,8 +663,13 @@ impl<'lint> Sema<'lint> {
         }
     }
 
-    /// `a == b` (or `!=`) on a record, tuple, array or choice: `std.reflect`'s `eq(&a, &b)`, which
-    /// compares by the type's plan, as a failed `assert` calls `std.assertion`.
+    /// `a == b` (or `!=`) on a record, tuple, array or choice. One that is a few numbers is compared
+    /// where it stands, number by number (`ir::compared_in_place`): a call and a walk of the type's
+    /// plan cost five times the comparisons. Any other is `std.reflect`'s `eq(&a, &b)`, which
+    /// compares by the same plan, as a failed `assert` calls `std.assertion`.
+    ///
+    /// The operands are compared through their addresses, so a left one that working out the right
+    /// one may change is copied first: each is read when its turn comes (BUG 378).
     #[allow(clippy::too_many_arguments)]
     fn equality_call(
         &mut self,
@@ -683,6 +688,45 @@ impl<'lint> Sema<'lint> {
         if let Some(why) = self.incomparable(ty, &mut HashSet::new()) {
             return Err(self.err(mod_id, span, format!("operator '{symbol}' cannot compare values of type {}: {why}", self.types.display_ty(ty))));
         }
+        let (mut checked_left, checked_right) = checked;
+        let mut before = Vec::new();
+        if checked_left.is_place() && !checked_right.only_reads() {
+            let copy = self.equality_temp();
+            before.push(TypedStmt::Let { name: copy.clone(), ty: ty.clone(), init: checked_left });
+            checked_left = TypedExpr { ty: ty.clone(), kind: TypedExprKind::Local(copy) };
+        }
+        let block = |stmts: Vec<TypedStmt>, value: TypedExpr| {
+            let positions = vec![span; stmts.len()];
+            TypedExpr { ty: Ty::Bool, kind: TypedExprKind::Block { body: TypedBlock { stmts, positions }, value: Box::new(value) } }
+        };
+        if let Some(numbers) = crate::ir::compared_in_place(&self.types, ty) {
+            let to = Ty::Ptr(Box::new(ty.clone()));
+            let mut sides = Vec::new();
+            for side in [checked_left, checked_right] {
+                let name = self.equality_temp();
+                let init = TypedExpr { ty: to.clone(), kind: TypedExprKind::AddrOf(Box::new(side)) };
+                before.push(TypedStmt::Let { name: name.clone(), ty: to.clone(), init });
+                sides.push(TypedExpr { ty: to.clone(), kind: TypedExprKind::Local(name) });
+            }
+            let number = |side: usize, (offset, as_ty): &(usize, Ty)| {
+                let kind = TypedExprKind::Field { base: Box::new(sides[side].clone()), offset: *offset, is_ptr_auto_deref: true };
+                Box::new(TypedExpr { ty: as_ty.clone(), kind })
+            };
+            let test = |op: BinaryOp, left: Box<TypedExpr>, right: Box<TypedExpr>| TypedExpr {
+                ty: Ty::Bool,
+                kind: TypedExprKind::Binary { op, wrapping: false, line: span.line, left, right },
+            };
+            let same = numbers
+                .iter()
+                .map(|n| test(BinaryOp::Eq, number(0, n), number(1, n)))
+                .reduce(|a, b| test(BinaryOp::And, Box::new(a), Box::new(b)))
+                .unwrap_or(TypedExpr { ty: Ty::Bool, kind: TypedExprKind::Bool(true) });
+            let value = match op {
+                BinaryOp::Ne => TypedExpr { ty: Ty::Bool, kind: TypedExprKind::Unary { op: UnaryOp::Not, expr: Box::new(same) } },
+                _ => same,
+            };
+            return Ok(block(before, value));
+        }
         self.need_reflect(mod_id, span, &format!("operator '{symbol}' compares {} through", self.types.display_ty(ty)))?;
         let at = |kind: ExprKind| Expr { kind, span };
         let callee = at(ExprKind::Field { base: Box::new(at(ExprKind::Ident(crate::module::REFLECT_ALIAS.to_string()))), name: "eq".to_string() });
@@ -699,7 +743,7 @@ impl<'lint> Sema<'lint> {
         };
         let mut held = Vec::new();
         if let ExprKind::Call { args, .. } = &written.kind {
-            for (arg, typed) in args.iter().zip([checked.0, checked.1]) {
+            for (arg, typed) in args.iter().zip([checked_left, checked_right]) {
                 if let ExprKind::AddrOf(operand) = &arg.kind {
                     let at = operand.as_ref() as *const Expr as usize;
                     held.push(at);
@@ -709,7 +753,16 @@ impl<'lint> Sema<'lint> {
         }
         let result = self.check_expr(mod_id, &test, Some(&Ty::Bool), scopes, ret_ty, type_subst);
         self.prechecked.retain(|(at, _)| !held.contains(at));
-        result
+        match result {
+            Ok(value) if !before.is_empty() => Ok(block(before, value)),
+            other => other,
+        }
+    }
+
+    /// A name no program can write, for a value `==` keeps while it compares.
+    fn equality_temp(&mut self) -> String {
+        self.assert_temps += 1;
+        format!("$e{}", self.assert_temps - 1)
     }
 
     /// The types `type_info` describes a type with, from `std.reflect`, which the loader loads for

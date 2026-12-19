@@ -1,5 +1,6 @@
 """Differential fuzzer for statements: locals, an array, a record, loops with break/continue,
-ifs and calls, run by a Python interpreter as the oracle."""
+ifs (with `&&`, `||`, `!` and stored `bool`s, and with arms short enough to become a choice with no
+branch) and calls, run by a Python interpreter as the oracle."""
 import argparse
 import os
 import sys
@@ -34,6 +35,7 @@ class Prog:
         self.arr_t = rng.choice(list(TYPES))
         self.fa, self.fb = rng.choice(list(TYPES)), rng.choice(list(TYPES))
         self.loops = []  # loop variable names in scope
+        self.bools = ['q0', 'q1']
 
     # --- expressions: (text, type, eval(env)) ---
     def expr(self, t, d):
@@ -71,7 +73,26 @@ class Prog:
              '&': lambda x, y: x & y, '|': lambda x, y: x | y, '^': lambda x, y: x ^ y}[op]
         return f'({a} {op} {b})', lambda env: wrap(f(fa(env), fb(env)), t)
 
-    def cond(self, d):
+    def cond(self, d, joined=2):
+        r = self.rng
+        k = r.random()
+        if joined and k < 0.4:
+            a, fa = self.cond(min(d, 1), joined - 1)
+            b, fb = self.cond(min(d, 1), joined - 1)
+            if r.random() < 0.5:
+                return f'({a} && {b})', lambda env: fa(env) and fb(env)
+            return f'({a} || {b})', lambda env: fa(env) or fb(env)
+        if k < 0.48:
+            a, fa = self.cond(d, 0)
+            return f'!({a})', lambda env: not fa(env)
+        if k < 0.6:
+            q = r.choice(self.bools)
+            return q, lambda env, q=q: env[q]
+        if k < 0.75:
+            v = r.choice(list(self.vars))
+            c = wrap(r.choice([0, 1, 5, 100]), self.vars[v])
+            op, f = r.choice([('<', lambda x: x < c), ('==', lambda x: x == c), ('!=', lambda x: x != c), ('>=', lambda x: x >= c)])
+            return f'{v} {op} {c}', lambda env, v=v: f(env[v])
         t = self.rng.choice(list(TYPES))
         a, fa = self.expr(t, d)
         b, fb = self.expr(t, d)
@@ -95,6 +116,37 @@ class Prog:
         r = self.rng
         pad = '    ' * ind
         k = r.random()
+        if k < 0.06:
+            q = r.choice(self.bools)
+            c, fc = self.cond(1)
+            def run(env, q=q, fc=fc):
+                env[q] = fc(env)
+            return [f'{pad}{q} = {c}'], run
+        if k < 0.18:
+            # One value, a step at most on either way.
+            v = r.choice(list(self.vars))
+            t = self.vars[v]
+            def step():
+                how, c = r.randrange(5), r.choice([1, 2, 7])
+                w = r.choice(list(self.vars))
+                x, fx = (w if self.vars[w] == t else f'({w} as {t})'), lambda env, w=w: wrap(env[w], t)
+                if how == 0:
+                    return f'{v} = {c}', lambda env: wrap(c, t)
+                if how == 1:
+                    return f'{v} = {x}', fx
+                op, f = r.choice([('+%', lambda a, b: a + b), ('-%', lambda a, b: a - b), ('|', lambda a, b: a | b), ('^', lambda a, b: a ^ b)])
+                if how == 2:
+                    return f'{v} = {v} {op} {c}', lambda env: wrap(f(env[v], c), t)
+                return f'{v} = {v} {op} {x}', lambda env: wrap(f(env[v], fx(env)), t)
+            c, fc = self.cond(1)
+            a, fa = step()
+            b, fb = step() if r.random() < 0.4 else ('', None)
+            def run(env, v=v, fc=fc, fa=fa, fb=fb):
+                if fc(env):
+                    env[v] = fa(env)
+                elif fb:
+                    env[v] = fb(env)
+            return [f'{pad}if {c} {{ {a} }}' + (f' else {{ {b} }}' if b else '')], run
         if k < 0.3 or depth <= 0:
             v = r.choice(list(self.vars))
             e, fe = self.expr(self.vars[v], 3)
@@ -177,13 +229,14 @@ def program(rng):
     lines, run = p.stmts(3, rng.randint(3, 8), 1)
     params = [rng.randint(-1000, 1000) for _ in p.vars]
     env = {v: wrap(x, p.vars[v]) for v, x in zip(p.vars, params)}
+    env['q0'], env['q1'] = params[0] % 2 == 0, False
     env['arr'] = [wrap(k * 7 - 20, p.arr_t) for k in range(8)]
     env['rec'] = {'a': wrap(11, p.fa), 'b': wrap(-3, p.fb)}
     run(env)
-    expect = [env[v] for v in p.vars] + env['arr'] + [env['rec']['a'], env['rec']['b']]
+    expect = [int(env['q0']), int(env['q1'])] + [env[v] for v in p.vars] + env['arr'] + [env['rec']['a'], env['rec']['b']]
     decl = '\n'.join(f'    var {v}: {t} = (P[{k}] as {t})' for k, (v, t) in enumerate(p.vars.items()))
     arr = ', '.join(f'(({k * 7 - 20}) as {p.arr_t})' for k in range(8))
-    prints = '\n'.join(f'    io.println_i64({v} as i64)' for v in p.vars)
+    prints = '    io.println_i64(if q0 { 1 } else { 0 })\n    io.println_i64(if q1 { 1 } else { 0 })\n' + '\n'.join(f'    io.println_i64({v} as i64)' for v in p.vars)
     src = f'''use std.io
 
 type Rec = {{ a: {p.fa}, b: {p.fb} }}
@@ -196,6 +249,8 @@ fn h(x: i64) -> i64 {{
 
 fn main() {{
 {decl}
+    var q0 = P[0] % 2 == 0
+    var q1 = false
     var arr: [8]{p.arr_t} = [{arr}]
     var rec = Rec {{ a: (11 as {p.fa}), b: (0 -% (3 as {p.fb})) }}
 {chr(10).join(lines)}

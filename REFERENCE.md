@@ -1,6 +1,6 @@
-# Strata v1.8.1 — Language, Library & Tooling Reference
+# Strata v1.8.2 — Language, Library & Tooling Reference
 
-Factual inventory of what is available in Strata `v1.8.1` (native Windows x86_64 codegen and PE32+ linker). For exact semantics, edge cases, or full API signatures, inspect the compiler source (`src/`), `std/`/`kit/`, or run `strata doc`.
+Factual inventory of what is available in Strata `v1.8.2` (native Windows x86_64 codegen and PE32+ linker). For exact semantics, edge cases, or full API signatures, inspect the compiler source (`src/`), `std/`/`kit/`, or run `strata doc`.
 
 ---
 
@@ -81,7 +81,7 @@ Factual inventory of what is available in Strata `v1.8.1` (native Windows x86_64
 - **Arithmetic**: `+`, `-`, `*`, `/`, `%`, unary `-`
 - **Wrapping arithmetic**: `+%`, `-%`, `*%`
 - **Bitwise**: `&`, `|`, `^`, `~`, `<<`, `>>`
-- **Comparison**: `==`, `!=`, `<`, `<=`, `>`, `>=`. `==` and `!=` also compare records, tuples, arrays and choices, by contents, through `std.reflect`'s `eq` (an overlay or interface inside is refused when compiling); `str` is compared with `str.eq`
+- **Comparison**: `==`, `!=`, `<`, `<=`, `>`, `>=`. `==` and `!=` also compare records, tuples, arrays and choices, by contents: one of at most eight numbers where it stands, any other through `std.reflect`'s `eq`, by the same plan (an overlay or interface inside is refused when compiling); `str` is compared with `str.eq`
 - **Logical**: `&&`, `||`, `!`
 - **Assignment**: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `+%=`, `-%=`, `*%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
 - **Memory & casting**: `&x` (address-of), `p.*` (dereference), `x as T` (cast), `a[i]` (index), `a[lo..hi]` / `a[lo..]` / `a[..hi]` / `a[..]` (slice)
@@ -161,7 +161,7 @@ Factual inventory of what is available in Strata `v1.8.1` (native Windows x86_64
 | `assert(cond)`, `assert(cond, "fmt {}", args...)` | `void` | Runtime check in functions (a failure shows the condition, the values it compared and the message); compile-time check at module level |
 | `panic(msg)` | `void` | Abort with message, file, and line |
 | `unreachable()` | `void` | Abort with file and line if reached |
-| `sqrt_f64(x)` / `sqrt_f32(x)` | `-> f64` / `-> f32` | Hardware `sqrtsd` / `sqrtss` |
+| `sqrt_f64(x)` / `sqrt_f32(x)` | `-> f64` / `-> f32` | Hardware `vsqrtsd` / `vsqrtss` |
 | `popcnt_u64(x)` / `ctz_u64(x)` / `clz_u64(x)` | `-> i64` | Bit count / trailing zeros / leading zeros |
 | `simd_f64x2_{add,sub,mul,div}(dst, a, b)` | `void` | 128-bit SSE2 packed `f64` |
 | `simd_i32x4_{add,sub}(dst, a, b)` | `void` | 128-bit SSE2 packed `i32` |
@@ -174,6 +174,9 @@ Factual inventory of what is available in Strata `v1.8.1` (native Windows x86_64
 - **`std.bits`**: `bits.shl`, `bits.shr`, `bits.rotl`, `bits.rotr`
 - **`std.atomic`**: `load`, `store`, `exchange`, `compare_exchange`, `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, `fetch_xor`, `fence`, `spin_hint`
 - **`std.cpu`**: `cpuid_into`, `xcr0`, `cycles` (`rdtsc`), `prefetch` (`prefetcht0`)
+
+### The Processor a Program Needs
+- Every program needs the x86-64-v3 instructions (AVX2, FMA, BMI1/2, LZCNT, MOVBE, F16C and those beneath them) and a system that keeps their registers. It asks before `main`: without them it writes what is missing to standard error (a `--gui` program shows it in a message box) and exits with 216. A DLL does not load (`ERROR_DLL_INIT_FAILED`). `--obj` code linked by another linker does not ask by itself: `cpu.can_run()` asks, called before any other Strata function.
 
 ---
 
@@ -205,12 +208,12 @@ A linked kit has a reference of its own: what it holds, and what it expects of i
 | `kit.compress` | DEFLATE and its wrappers, LZ4, archives | `crc`, `deflate`, `gzip`, `huffman`, `lz`, `lz4`, `tar`, `zip` (ZIP archives: `open`, `read`, `extract`, `Writer`, ZIP64), `zlib` |
 | `kit.crypto` | hashes, ciphers, signatures, tokens | `aes`, `blake2`, `chacha`, `ct`, `ed25519`, `hkdf`, `hmac`, `jwt`, `sha2`, `sha3`, `totp`, `x25519` |
 | `kit.data` | text and binary formats | `asn1`, `cbor`, `codec`, `csv`, `ini`, `json`, `msgpack`, `pem`, `protobuf`, `spdx` (licence expressions: `parse`, `format`, `permits`, `license`), `spdx_data`, `toml`, `xml` |
-| `kit.ds` | data structures and graph algorithms | `astar`, `bloom`, `btree`, `bvh`, `dijkstra`, `dsu`, `ecs`, `fenwick`, `flow`, `graph`, `intern`, `interval_tree`, `kdtree`, `lru`, `mpmc`, `quadtree`, `roaring`, `segtree`, `slotmap`, `trie`, `workdeque` |
+| `kit.ds` | data structures and graph algorithms | `astar`, `bloom`, `btree`, `bvh`, `dijkstra`, `dsu`, `ecs`, `fenwick`, `flow`, `graph`, `intern`, `interval_tree`, `kdtree`, `lru`, `mpmc`, `quadtree`, `roaring`, `segtree`, `select` (the smallest few, the middle one or the one at any place, without sorting), `slotmap`, `trie`, `workdeque` |
 | `kit.dsp` | insert effects, recording, time stretching | `alignment`, `capture`, `chain`, `edits`, `material`, `rack`, `recording`, `shift`, `space`, `vocoder`, `warp` |
 | `kit.fs` | safe saving and watching folders | `save`, `watch` (a folder's changes as they happen: `open`, `Watcher.wait`, `stop`, `close`) |
 | [`kit.input`](kit/input/README.md) | actions, bindings, gamepads | `gamepad`, `labels`, `router`, `window_adapter`, `xinput` |
 | [`kit.jobs`](kit/jobs/README.md) | job runtime, parallel algorithms, thread pool | `parallel`, `pool`, `runtime` |
-| `kit.math` | large and fixed-point numbers, geometry, statistics | `bigint`, `complex`, `fixed` (Q32.32 fixed point: exact sums, `mul`/`div`/`sqrt` rounded to the nearest step, `sin`/`cos`/`tan`/`atan2` in integers by CORDIC, `to_text`/`parse`), `geom`, `growth` (`classify`, `at_most`: how measured cost grows with size), `linalg` (`Vec2`/`Vec3`/`Vec4`/`Mat4`), `stats` |
+| `kit.math` | large and fixed-point numbers, geometry, statistics | `bigint`, `complex`, `dual` (a number carried with its slope in each of `N` variables, through arithmetic and `std.math`'s functions: `slope(f, x)`, `gradient(f, at)`, and `root(f, lo, hi)` by Newton's steps), `fixed` (Q32.32 fixed point: exact sums, `mul`/`div`/`sqrt` rounded to the nearest step, `sin`/`cos`/`tan`/`atan2` in integers by CORDIC, `to_text`/`parse`), `geom`, `growth` (`classify`, `at_most`: how measured cost grows with size), `linalg` (`Vec2`/`Vec3`/`Vec4`/`Mat4`), `stats`, `ulp` (how far apart two floats are counted in floats: `within(a, b, 1)`, and a function's worst and average error over a range) |
 | `kit.media` | image and sound files | `bmp`, `hdr`, `image`, `jpeg`, `mip`, `png`, `qoi`, `wav` |
 | [`kit.music`](kit/music/README.md) | scores, sequencing, mixing, adaptive music | `adaptive`, `arrangement`, `bass_bus`, `bounce`, `conductor`, `cuts`, `edit`, `focus`, `freeze`, `gen`, `harmony`, `input`, `media`, `midi`, `mix`, `ostinato`, `performance`, `phrase`, `player`, `production`, `project`, `resample`, `score`, `sequencer`, `session`, `timeline`, `transport` |
 | [`kit.nav`](kit/nav/README.md) | navigation meshes, planning, crowds | `bake`, `crowd`, `dynamic`, `field`, `follow`, `freight_scene`, `links`, `mesh`, `plan`, `query`, `raster`, `types` |
@@ -222,7 +225,7 @@ A linked kit has a reference of its own: what it holds, and what it expects of i
 | [`kit.random`](kit/random/README.md) | keyed randomness and fair draws | `bag`, `feel`, `key`, `pick`, `stream` |
 | `kit.sfx` | playable sound events | `event`, `routing`, `speed`, `world` |
 | [`kit.synth`](kit/synth/README.md) | synthesizers, samplers, instruments | `archive`, `assets`, `bank`, `catalog`, `club`, `control`, `core`, `deep`, `design`, `drums`, `engines`, `factory`, `fm`, `fx`, `granular`, `graph`, `induction`, `instrument`, `instrument_model`, `mapping`, `modes`, `motion`, `parameters`, `patch`, `patch_io`, `percussion`, `performer`, `phonetics`, `sample_data`, `sample_map`, `sampler`, `saw_drive`, `sfx`, `source`, `stack`, `studio`, `sub_voice`, `terminal_sfx`, `timbre`, `values`, `voice` |
-| `kit.testing` | property-based tests | `prop` |
+| `kit.testing` | property-based tests; timing a function, and which of two is faster | `bench`, `prop` |
 | `kit.text` | fonts, layout, editing, parsing | `atlas`, `blocks`, `case`, `cmap`, `diff`, `edit`, `font`, `fontbook`, `fuzzy`, `game`, `glob`, `glyph`, `grapheme`, `grapheme_data`, `label`, `lex`, `lines`, `markdown`, `paragraph`, `regex`, `rope`, `runs`, `semver`, `slug`, `slug_gdi`, `storage`, `table`, `typography`, `uuid` |
 | [`kit.texture`](kit/texture/README.md) | procedural textures and their files | `bake`, `bc3`, `blocks`, `pages`, `paint`, `recipe`, `stream` |
 | `kit.time` | time zones | `zone` |
@@ -264,8 +267,8 @@ All commands accept `--quiet` / `-q`.
 | `strata bench <file.str> [--runs <n>]` | Measure binary size and run time over `n` runs |
 | `strata lsp [--lint]` | Language Server Protocol server (diagnostics, hover, definition, references, completion, signature help, inlay hints, document symbols, formatting, rename, code actions). Its diagnostics are what `strata check` finds, the tests included: a syntax error as the edit makes it; type errors, undefined names, escapes and warnings once the edits pause for 150 ms, checked on a thread of its own with the open documents' unsaved text, so requests are answered meanwhile and a check an edit overtakes is not shown. An error in a file that is not open is shown in that file. A document none of whose program's files changed is not checked again. Hover, definition and completion answer from the last check that found no error: a local's type and declaration, a function's whole signature, a method or field by what its receiver is (in whichever file declares it, `std` included), an item of the module a `use` names, and after `v.` the fields and methods of what `v` is; inlay hints go by syntax. `--lint` adds `strata lint`'s hints and their quick fixes |
 | `strata symbols <file.str>` | Emit JSON symbol outline |
-| `strata ir <file.str> [--debug]` | Print optimized Strata IR |
-| `strata disasm <file.str> [--debug]` | Disassemble compiled x86_64 machine code |
+| `strata ir <file.str> [--debug] [--lines]` | Print optimized Strata IR |
+| `strata disasm <file.str> [--debug] [--lines]` | Disassemble compiled x86_64 machine code; `--lines` shows the source line each piece of an optimized build came from |
 | `strata dump <file.str> [--dll]` | Show sections, imports, exports, and symbols |
 | `strata inspect <file.exe\|dll>` | Inspect any Windows PE32+ binary |
 | `strata link <a.obj> <b.obj>... [-o <out.exe>] [--gui] [--stack <size>]` | Link AMD64 COFF object files into a program that moves when loaded (base relocations, ASLR), as a direct build does. What the program is comes from the command line alone: a console program with a 2 MiB stack unless `--gui` or `--stack` says otherwise |

@@ -755,8 +755,9 @@ fn scale(n: i64) -> i64 {
     return s
 }
 
+var MANY: i64 = 1000
 up fn main() -> i64 {
-    SINK = scale(1000)
+    SINK = scale(MANY)
     return 0
 }
 "#,
@@ -1463,26 +1464,26 @@ up fn main() -> i64 {
 #[test]
 fn test_float_register_copy_is_a_whole_register_move() {
     // Kept in Rust: it calls the compiler's own parts directly.
-    // `movsd xmm, xmm` keeps the destination's upper half, so the CPU has to wait for
+    // `vmovsd` between registers keeps part of the destination, so the CPU has to wait for
     // whatever last wrote that register. Unrelated float code then runs as one long chain.
-    // The copy must stay `movaps` (0F 28 /r), which overwrites the whole register.
+    // The copy must stay `vmovaps` (opcode 28, or 29 from the other end), which overwrites it all.
     use strata::codegen::x86_64::{Asm, Xmm};
 
     let mut asm = Asm::new();
-    asm.movsd_rr(Xmm::Xmm6, Xmm::Xmm7);
-    assert_eq!(asm.code, [0x0F, 0x28, 0xF7]);
+    asm.copy_xmm(Xmm::Xmm6, Xmm::Xmm7);
+    assert_eq!(asm.code, [0xC5, 0xF8, 0x28, 0xF7]);
 
     let mut asm = Asm::new();
-    asm.movsd_rr(Xmm::Xmm8, Xmm::Xmm0);
-    assert_eq!(asm.code, [0x44, 0x0F, 0x28, 0xC0]);
+    asm.copy_xmm(Xmm::Xmm8, Xmm::Xmm0);
+    assert_eq!(asm.code, [0xC5, 0x78, 0x28, 0xC0]);
 
     let mut asm = Asm::new();
-    asm.movsd_rr(Xmm::Xmm1, Xmm::Xmm11);
-    assert_eq!(asm.code, [0x41, 0x0F, 0x28, 0xCB]);
+    asm.copy_xmm(Xmm::Xmm1, Xmm::Xmm11);
+    assert_eq!(asm.code, [0xC5, 0x78, 0x29, 0xD9]);
 
     // Copying a register to itself emits nothing.
     let mut asm = Asm::new();
-    asm.movsd_rr(Xmm::Xmm6, Xmm::Xmm6);
+    asm.copy_xmm(Xmm::Xmm6, Xmm::Xmm6);
     assert!(asm.code.is_empty());
 }
 
@@ -1507,6 +1508,26 @@ fn halve(x: f32, n: i64) -> f32 {
     return halve(x * 0.5, n - 1) + 0.25
 }
 
+// Ten floats kept over a call: more than the registers below xmm8 that a call preserves.
+fn same(a: f64) -> f64 {
+    return a
+}
+var other: fn(f64) -> f64 = same
+fn crowd(a: f64) -> f64 {
+    let b = a * 1.5
+    let c = b * a
+    let d = c + b
+    let e = d * c
+    let f = e - a
+    let g = f * b
+    let h = g + d
+    let i = h * f
+    let j = i - e
+    let k = other(j)
+    return k + a * b * c * d * e * f * g * h * i * j
+}
+var crowded: fn(f64) -> f64 = crowd
+
 up fn main() -> i64 {
     io.println_i64(math.popcnt(bits) + math.ctz(bits) + math.clz(bits))
     let v1 = simd.F64x2 { x: 2.5, y: 4.0 }
@@ -1521,10 +1542,12 @@ up fn main() -> i64 {
     // Single-precision arithmetic of its own: `math.sin_f32` works in f64 since M354.
     let g: f32 = math.sin_f32(start) * 2.5 + math.sqrt_f32(start) - start * 0.5
     let f: f32 = (if g > start { g } else { start }) + ((g * 8.0) as i64) as f32
+    if f > start { io.println("over") }
     let d: f64 = (f as f64) / math.sqrt(m2.y + 9.0)
     io.println_i64((d * 100.0) as i64 + (si.a as i64) + (q.w as i64) + ((d as f32) as i64))
     io.println_i64(math.f32_to_bits(f) as i64)
     let w: f32 = halve(math.f32_from_bits(((bits as u32) & 0x7FFFFF) | 0x3F800000) * f, 3)
+    io.println_i64(crowded(d) as i64)
     io.println_i64((w * 1000.0) as i64)
     return 0
 }
@@ -1544,25 +1567,28 @@ up fn main() -> i64 {
     for func in text.split("\n0x").skip(1) {
         let last = func.lines().rfind(|l| l.starts_with("  ")).unwrap_or("");
         assert!(
-            last.ends_with(" ret") || last.contains(" jmp ") || last.ends_with(" nop"),
-            "function does not end in ret or jmp: {last}"
+            // `int3`: after the call that stops the program, which returns to nothing.
+            last.ends_with(" ret") || last.contains(" jmp ") || last.ends_with(" nop") || last.ends_with(" int3"),
+            "function does not end in ret, jmp or a stop: {last}"
         );
     }
     let expected = [
-        // single precision, through the F3 prefix and the unprefixed compare
-        "mulss xmm", "addss xmm", "subss xmm", "sqrtss xmm", "ucomiss xmm", "cvtsi2ss xmm",
-        "cvttss2si r", "cvtss2sd xmm", "cvtsd2ss xmm",
+        // single precision
+        "vmulss xmm", "vaddss xmm", "vsubss xmm", "vsqrtss xmm", "vucomiss xmm", "vcvtsi2ss xmm",
+        "vcvttss2si r", "vcvtss2sd xmm", "vcvtsd2ss xmm",
         // double precision
-        "mulsd xmm", "divsd xmm", "sqrtsd xmm", "cvttsd2si r",
-        // copies and bit moves name both operands as what they are
-        "movaps xmm", "movq xmm", "movd e",
+        "vmulsd xmm", "vdivsd xmm", "vsqrtsd xmm", "vcvttsd2si r",
+        // a copy names both operands as what they are
+        "vmovaps xmm",
+        // a constant read from memory, with what it is
+        "; 2.5", "; 0.5",
         // registers above xmm7
         "xmm8",
-        // packed SSE2 and AVX
-        "addpd xmm0, xmm1", "paddd xmm0, xmm1", "vaddpd ymm0, ymm0, ymm1", "vmovupd ymm0, [",
+        // several at a time, 128 and 256 bits
+        "vaddpd xmm5, xmm5, [", "vpaddd xmm5, xmm5, [", "vaddpd ymm5, ymm5, [", "vmovups ymm5, [",
         "vzeroupper",
         // bit counting
-        "popcnt r", "bsf r", "bsr r",
+        "popcnt r", "tzcnt r", "lzcnt r",
         // a byte widened into a full register
         "movzx rax, al",
     ];
@@ -1698,8 +1724,8 @@ fn zero{n}() -> i64 {{
     assert_eq!(stdout, "0\n");
     assert_eq!(code, 0);
 
-    // A 24-byte struct copy is two moves through XMM0 and one 8-byte move, with no
-    // pointer stepping. Both structs' addresses are kept in a global, so they stay whole in
+    // A 24-byte struct copy is one move of 16 bytes and one of 8, from where the one is to
+    // where the other is, with no address worked out first. Both structs' addresses are kept in a global, so they stay whole in
     // memory instead of being split into their fields, and the copy is made.
     let dir = write_project(
         "block_copy_shape",
@@ -1711,10 +1737,11 @@ fn zero{n}() -> i64 {{
     let out = compile_file(&dir.join("main.str"), Some(std_dir())).expect("compile");
     let _ = fs::remove_dir_all(&dir);
     let text = strata::codegen::disassemble_object(&out.obj, out.link.text_rva);
-    assert!(text.contains("movups xmm0, [r11]"), "no 16-byte load in:\n{text}");
-    assert!(text.contains("movups [r10], xmm0"), "no 16-byte store in:\n{text}");
-    assert!(text.contains("mov rax, [r11 + 16]"), "no offset tail load in:\n{text}");
-    assert!(!text.contains("add r11, 8"), "source pointer is still stepped:\n{text}");
+    let main = function_disassembly(&text, "main");
+    let copy = main.split_once("vmovups xmm5, [rbp - ").unwrap_or_else(|| panic!("no 16-byte load in:\n{main}")).1;
+    let copy: Vec<&str> = copy.lines().skip(1).take(3).map(|l| l[39..].trim()).collect();
+    assert!(copy[0].starts_with("vmovups [rbp - ") && copy[0].ends_with("], xmm5"), "{copy:?} in:\n{main}");
+    assert!(copy[1].starts_with("mov rax, [rbp - ") && copy[2].starts_with("mov [rbp - "), "{copy:?} in:\n{main}");
     assert!(!text.contains(" db 0x"), "undecoded instruction in:\n{text}");
 }
 
@@ -2004,14 +2031,14 @@ up fn main() -> i64 {{
         ["movsx ", "word ptr [rbp - "],
         ["movzx ", "word ptr [rbp - "],
         ["movsxd ", "dword ptr [rbp - "],
-        ["movss xmm", ", [rbp - "],
-        ["movsd xmm", ", [rbp - "],
+        ["vmovss xmm", ", [rbp - "],
+        ["vmovsd xmm", ", [rbp - "],
     ] {
         assert!(has_line(&parts), "no instruction like {parts:?} in the disassembly");
     }
     // ... and stored straight to it.
     assert!(has_line(&["mov byte ptr [rbp - "]), "no direct byte store to a slot");
-    assert!(has_line(&["movss [rbp - "]), "no direct f32 store to a slot");
+    assert!(has_line(&["vmovss [rbp - "]), "no direct f32 store to a slot");
     // A constant that fits in 32 bits is compared directly; a larger one is not.
     let cmp_with = |imm: &str| {
         text.lines().any(|l| l.contains("cmp r") && l.trim_end().ends_with(&format!(", {imm}")))
@@ -6772,7 +6799,7 @@ fn test_cli_version_flag() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), format!("strata {}", env!("CARGO_PKG_VERSION")));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.2");
 }
 
 #[test]
@@ -9850,7 +9877,8 @@ up fn main() -> i64 {
 }
 "#;
 
-    // 1. Inspect optimized IR: each function should have at most 1 Branch remaining!
+    // 1. In the optimized IR each function asks about `x` once, whether a branch goes by the
+    // answer or a choice does.
     let dir = std::env::temp_dir().join(format!("strata_branch_fold_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -9866,16 +9894,11 @@ up fn main() -> i64 {
             .iter()
             .find(|f| f.name.ends_with(fn_suffix))
             .unwrap_or_else(|| panic!("missing fn {fn_suffix}"));
-        let branches = ir_fn
-            .blocks
-            .iter()
-            .filter(|b| matches!(b.term, strata::ir::Terminator::Branch { .. }))
-            .count();
-        assert_eq!(
-            branches, 1,
-            "expected correlated inner branch to fold in {fn_suffix}, got {branches} branches:\n{:?}",
-            ir_fn.blocks
-        );
+        let branches = ir_fn.blocks.iter().filter(|b| matches!(b.term, strata::ir::Terminator::Branch { .. })).count();
+        let instrs = || ir_fn.blocks.iter().flat_map(|b| &b.instrs);
+        let choices = instrs().filter(|i| matches!(i, strata::ir::Instr::Select { .. })).count();
+        let compares = instrs().filter(|i| matches!(i, strata::ir::Instr::BinOp { op: strata::ast::BinaryOp::Eq | strata::ast::BinaryOp::Ne | strata::ast::BinaryOp::Gt, .. })).count();
+        assert_eq!((compares, branches + choices), (1, 1), "the inner test is still there in {fn_suffix}:\n{:?}", ir_fn.blocks);
     }
 
     // 2. End-to-end native Windows execution
@@ -11682,6 +11705,30 @@ fn test_bug57_link_refuses_a_symbol_defined_twice() {
 }
 
 #[test]
+fn test_constants_read_from_memory_are_found_through_objects() {
+    // Kept in Rust: it links objects, and reads what is in the program.
+    // Each object has constants of its own, of both sizes and the sign's sixteen bytes, some the
+    // same in both. Each is in read-only data once, however often it is used.
+    let lib = "up fn half_less(x: f64, y: f32) -> f64 {\n    return -(x * 0.5 - 1234.5625) + (y * 0.1 + 1234.5625) as f64\n}\n";
+    let app = "use std.io\nextern \"obj\" fn half_less(x: f64, y: f32) -> f64\n\nup fn main() -> i64 {\n    var x = 3.0\n    let a = half_less(x * 1234.5625, 10.0)\n    let b = half_less(x + 1234.5625, 20.0) * 1234.5625\n    io.println_i64(a as i64)\n    io.println_i64(b as i64)\n    return 0\n}\n";
+    let dir = write_project("constants", &[("app.str", app), ("lib.str", lib)]);
+    for name in ["app", "lib"] {
+        let (code, _, stderr) = strata_in(&dir, Some(&repo_root()), &["build", &format!("{name}.str"), "--obj", "-o", &format!("{name}.obj")]);
+        assert_eq!(code, 0, "{stderr}");
+    }
+    let (code, _, stderr) = strata_in(&dir, None, &["link", "app.obj", "lib.obj", "-o", "out.exe"]);
+    assert_eq!(code, 0, "{stderr}");
+    let out = Command::new(dir.join("out.exe")).output().unwrap();
+    let less = |x: f64, y: f32| -(x * 0.5 - 1234.5625) + (y * 0.1 + 1234.5625) as f64;
+    let (a, b) = (less(3.0 * 1234.5625, 10.0), less(3.0 + 1234.5625, 20.0) * 1234.5625);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), format!("{}\n{}\n", a as i64, b as i64));
+    let object = fs::read(dir.join("lib.obj")).unwrap();
+    let times = |bytes: &[u8]| object.windows(bytes.len()).filter(|w| *w == bytes).count();
+    assert_eq!((times(&1234.5625f64.to_le_bytes()), times(&1234.5625f32.to_le_bytes()), times(&0.1f32.to_le_bytes())), (1, 1, 1));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_bug58_extern_obj_is_not_built_straight_into_a_program() {
     // Kept in Rust: what the compiler refuses, and what the programs it accepts do when run.
     let app = "use std.io\nextern \"obj\" fn shared() -> i64\n\nup fn main() -> i64 {\n    io.println_i64(shared())\n    return 0\n}\n";
@@ -12603,7 +12650,7 @@ fn test_error_union_results_are_not_zeroed_before_being_written() {
         "no_zeroing",
         &[(
             "main.str",
-            "type E =\n    | Empty\n    | Bad\nvar g: i64 = 3\nfn pick(n: i64) -> i64 ! E {\n    if n == 0 { return err(E.Empty) }\n    if n > 100 { return err(E.Bad) }\n    if n == 7 { return err(E.Bad) }\n    if n == 9 { return err(E.Bad) }\n    return ok(n * 2)\n}\nup fn main() -> i64 { return pick(g) catch { 0 } }\n",
+            "type E =\n    | Empty\n    | Bad\nvar g: i64 = 3\nfn pick(n: i64) -> i64 ! E {\n    if n == 0 { return err(E.Empty) }\n    if n > 100 { return err(E.Bad) }\n    if n == 7 { return err(E.Bad) }\n    if n == 9 { return err(E.Bad) }\n    return ok(n * 2)\n}\nvar p: fn(i64) -> i64 ! E = pick\nup fn main() -> i64 { return p(g) catch { 0 } }\n",
         )],
     );
     let out = compile_file(&dir.join("main.str"), Some(std_dir())).expect("compile");
@@ -12639,9 +12686,16 @@ fn test_near_jumps_are_short_and_addresses_fold_into_loads_and_stores() {
     // flags[m] = 1 is one store of a constant through base + index.
     assert!(f.contains("mov byte ptr [") && f.contains("], 1"), "no constant store through an index:\n{f}");
     assert!(f.contains("movzx") && f.contains(" + r"), "no load through base + index:\n{f}");
-    // Every jump inside this small function reaches with a one-byte displacement.
+    // Every jump that reaches with a one-byte displacement has one.
+    let could_be_short = |l: &&str| {
+        let (long, hex) = (if l.contains(": E9 ") { 5 } else { 6 }, |s: &str| i64::from_str_radix(s, 16).unwrap());
+        let at = hex(l.trim_start().split(':').next().unwrap());
+        let to = hex(l.rsplit("0x").next().unwrap().trim());
+        let rel = if to > at { to - (at + long) } else { to - (at + 2) };
+        (-128..=127).contains(&rel)
+    };
     let long_jumps: Vec<&str> =
-        f.lines().filter(|l| l.contains(": E9 ") || l.contains(": 0F 8")).collect();
+        f.lines().filter(|l| l.contains(": E9 ") || l.contains(": 0F 8")).filter(could_be_short).collect();
     assert!(long_jumps.is_empty(), "long jumps that could be short:\n{}", long_jumps.join("\n"));
     assert!(f.contains(": EB ") || f.contains(": 7"), "no short jumps:\n{f}");
     assert!(!text.contains(" db 0x"), "undecoded bytes:\n{text}");
@@ -13633,24 +13687,34 @@ fn edge(x: i64) -> i64 {
     }
 }
 
-var COUNT: i64 = 256
+// Called through these, each stays a function to look at.
+var p_by_return: fn(i64) -> i64 = by_return
+var p_by_let: fn(u8) -> i64 = by_let
+var p_pair: fn(i64) -> i64 = pair
+var p_scale: fn(i64) -> f64 = scale
+var p_scale32: fn(i64) -> f32 = scale32
+var p_prime: fn(i64) -> bool = prime
+var p_holes: fn(i64) -> i64 = holes
+var p_edge: fn(i64) -> i64 = edge
 
-fn main() -> i64 {
+var COUNT: i64 = 256
 "#,
     );
+    let names: Vec<String> = (0..widths.len()).map(|k| format!("w{k}")).collect();
+    src.push_str(&format!("var PW: [{}]fn(i64) -> i64 = [{}]\n\nfn main() -> i64 {{\n", names.len(), names.join(", ")));
     for (k, &(base, vals, _)) in widths.iter().enumerate() {
         let n = keys_near(base, vals.len()).len();
-        src.push_str(&format!("    loop i in 0..{n} {{ io.println_i64(w{k}(IN{k}[i])) }}\n"));
+        src.push_str(&format!("    loop i in 0..{n} {{ io.println_i64((PW[{k}])(IN{k}[i])) }}\n"));
     }
     src.push_str(&format!(
-        r#"    loop i in 0..{n} {{ io.println_i64(by_return(SMALL[i])) }}
-    loop i in 0..COUNT {{ io.println_i64(by_let(i as u8)) }}
-    loop i in 0..{n} {{ io.println_i64(pair(SMALL[i])) }}
-    loop i in 0..{n} {{ io.println_i64((scale(SMALL[i]) * 1000.0) as i64) }}
-    loop i in 0..{n} {{ io.println_i64((scale32(SMALL[i]) * 1000.0) as i64) }}
-    loop i in 0..{n} {{ io.println_i64(prime(SMALL[i]) as i64) }}
-    loop i in 0..{n} {{ io.println_i64(holes(SMALL[i])) }}
-    loop i in 0..{n} {{ io.println_i64(edge(SMALL[i])) }}
+        r#"    loop i in 0..{n} {{ io.println_i64(p_by_return(SMALL[i])) }}
+    loop i in 0..COUNT {{ io.println_i64(p_by_let(i as u8)) }}
+    loop i in 0..{n} {{ io.println_i64(p_pair(SMALL[i])) }}
+    loop i in 0..{n} {{ io.println_i64((p_scale(SMALL[i]) * 1000.0) as i64) }}
+    loop i in 0..{n} {{ io.println_i64((p_scale32(SMALL[i]) * 1000.0) as i64) }}
+    loop i in 0..{n} {{ io.println_i64(p_prime(SMALL[i]) as i64) }}
+    loop i in 0..{n} {{ io.println_i64(p_holes(SMALL[i])) }}
+    loop i in 0..{n} {{ io.println_i64(p_edge(SMALL[i])) }}
     return 0
 }}
 "#,
@@ -14498,7 +14562,7 @@ fn test_values_larger_than_two_gib_are_refused() {
     assert!(msg.contains("`T` would take 3000000000 bytes"), "{msg}");
     // Values that fit one by one, but not together: 32-bit frame offsets and RIP-relative
     // addresses would wrap.
-    let msg = build_error("big_frame", "fn main() -> i64 {\n    var a: [600000000]u8 = [0; 600000000]\n    var b: [600000000]u8 = [0; 600000000]\n    a[1] = 1\n    b[1] = 2\n    return a[1] as i64 + b[1] as i64\n}\n");
+    let msg = build_error("big_frame", "var AT: i64 = 1\nfn main() -> i64 {\n    var a: [600000000]u8 = [0; 600000000]\n    var b: [600000000]u8 = [0; 600000000]\n    a[AT] = 1\n    b[AT] = 2\n    return a[AT] as i64 + b[AT] as i64\n}\n");
     assert!(msg.contains("`main` keeps 1200000000 bytes on the stack"), "{msg}");
     let msg = build_error("big_globals", "var A: [700000000]u8 = [0; 700000000]\nvar B: [700000000]u8 = [0; 700000000]\nfn main() -> i64 { return A[0] as i64 + B[0] as i64 }\n");
     assert!(msg.contains("the program's globals take 1400000000 bytes"), "{msg}");
@@ -14748,6 +14812,95 @@ fn test_a_project_sets_its_stack_in_its_manifest() {
         assert_ne!(code, 0, "{name}");
         assert!((out + &stderr).contains(expected), "{name}: {stderr}");
     }
+}
+
+/// `exe` with the first `from` after `after` in it changed to `to`, of the same length: the
+/// processor's answer to the start-up check, as another processor would give it.
+fn answered_as(exe: &[u8], after: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let find = |from_at: usize, what: &[u8]| from_at + exe[from_at..].windows(what.len()).position(|w| w == what).expect("the check is there");
+    let at = find(find(0, after), from);
+    let mut other = exe.to_vec();
+    other[at..at + to.len()].copy_from_slice(to);
+    other
+}
+
+#[test]
+fn test_a_program_says_so_on_a_processor_it_cannot_run_on() {
+    // Kept in Rust: it changes the built program, to have the processor answer as an older one.
+    let dir = write_project("processor", &[
+        ("main.str", "use std.io\nfn main() -> i64 {\n    io.println(\"ran\")\n    return 7\n}\n"),
+        ("lib.str", "up fn one() -> i64 {\n    return 1\n}\n"),
+        ("asks.str", "use std.cpu\nvar ask: fn() -> bool = cpu.can_run\nfn main() -> i64 {\n    if ask() { return 1 }\n    return 0\n}\n"),
+    ]);
+    for args in [&["build", "main.str", "-o", "main.exe"][..], &["build", "lib.str", "--dll", "-o", "lib.dll"]] {
+        let (code, _, stderr) = strata_in(&dir, Some(&repo_root()), args);
+        assert_eq!(code, 0, "{stderr}");
+    }
+    let exe = fs::read(dir.join("main.exe")).unwrap();
+    let run = |name: &str, bytes: &[u8]| {
+        let path = dir.join(format!("{name}.exe"));
+        fs::write(&path, bytes).unwrap();
+        let out = Command::new(&path).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    assert_eq!(run("as_built", &exe), (Some(7), "ran\n".to_string(), String::new()));
+
+    // The check begins by keeping RBX in R9.
+    const START: &[u8] = &[0x49, 0x89, 0xD9, 0x31, 0xC0, 0x31, 0xC9, 0x0F, 0xA2];
+    // `cpuid; not rcx` and `cpuid; not rbx`, made `or rcx, -1; nop` and the like: none of it there.
+    let (leaf_1, leaf_7) = ([0x0F, 0xA2, 0x48, 0xF7, 0xD1], [0x0F, 0xA2, 0x48, 0xF7, 0xD3]);
+    let (none_1, none_7) = ([0x48, 0x83, 0xC9, 0xFF, 0x90], [0x48, 0x83, 0xCB, 0xFF, 0x90]);
+    let all_1 = "SSE3, SSSE3, CMPXCHG16B, SSE4.1, SSE4.2, POPCNT, AVX, AVX's registers, ";
+    let cases: [(&str, Vec<u8>, String); 5] = [
+        // Leaf 0 says there is no leaf 7: nothing of the set, and nothing more is asked.
+        ("too_old", answered_as(&exe, START, &[0x0F, 0xA2], &[0x90, 0x90]), format!("{all_1}AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE")),
+        ("no_leaf_1", answered_as(&exe, START, &leaf_1, &none_1), format!("{all_1}FMA, F16C, MOVBE")),
+        ("no_leaf_7", answered_as(&exe, START, &leaf_7, &none_7), "AVX2, BMI1, BMI2".to_string()),
+        // The last `not rcx` is of what leaf 0x8000_0001 said: `xor ecx, ecx` there first.
+        ("no_lzcnt", answered_as(&exe, &[0xB8, 0x01, 0x00, 0x00, 0x80], &leaf_1, &none_1), "LZCNT".to_string()),
+        // `xgetbv` made `xor eax, eax`: a system that keeps no wide register.
+        ("not_kept", answered_as(&exe, START, &[0x0F, 0x01, 0xD0], &[0x31, 0xC0, 0x90]), "AVX's registers".to_string()),
+    ];
+    for (name, bytes, missing) in &cases {
+        let (code, out, err) = run(name, bytes);
+        assert_eq!((code, out.as_str()), (Some(216), ""), "{name}: {err}");
+        assert!(err.starts_with("\nerror: this program needs a processor with the x86-64-v3 instructions"), "{name}: {err}");
+        assert!(err.ends_with(&format!(" Missing here: {missing}.\n")), "{name}: {err}");
+    }
+
+    // A library answers Windows that it will not load: ERROR_DLL_INIT_FAILED.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut u8;
+        fn GetLastError() -> u32;
+    }
+    let load = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        let wide: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+        unsafe { if LoadLibraryW(wide.as_ptr()).is_null() { GetLastError() } else { 0 } }
+    };
+    let dll = fs::read(dir.join("lib.dll")).unwrap();
+    assert_eq!(load("good.dll", &dll), 0);
+    assert_eq!(load("refused.dll", &answered_as(&dll, START, &leaf_7, &none_7)), 1114);
+
+    // `cpu.can_run` is asked on those processors too, so it has no instruction they lack: none
+    // of the float registers', whichever way the compiler clears and copies a record.
+    let (code, listing, stderr) = strata_in(&dir, Some(&repo_root()), &["disasm", "asks.str"]);
+    assert_eq!(code, 0, "{stderr}");
+    let asks = listing.split_once("_can_run>:").expect("the check is called").1.split("\n\n").next().unwrap();
+    assert!(asks.contains("cpuid") && asks.contains("xgetbv") && asks.contains("ret"), "{asks}");
+    for not_there in ["mm0", "mm1", "mm2", "lzcnt", "tzcnt", "movbe", "call"] {
+        assert!(!asks.contains(not_there), "{not_there}: {asks}");
+    }
+    // A windowed program has no console, so its refusal shows a message as well.
+    for (args, shows) in [(&["build", "main.str", "--gui", "-o", "gui.exe"][..], true), (&["build", "main.str", "-o", "cui.exe"], false)] {
+        assert_eq!(strata_in(&dir, Some(&repo_root()), args).0, 0);
+        let built = fs::read(dir.join(args[args.len() - 1])).unwrap();
+        assert_eq!(built.windows(11).any(|w| w == b"MessageBoxA"), shows);
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -15906,6 +16059,36 @@ fn test_debug_builds_write_a_pdb_debuggers_read() {
     assert!(locals("main").iter().any(|(n, s)| n == "a" && *s == 8), "{:?}", locals("main"));
 }
 
+/// M377: a function that reaches its frame a few times keeps no register for it, and a debugger is
+/// told where each local is from RSP; one that reaches it often keeps RBP.
+#[test]
+fn test_a_local_is_where_the_debugger_is_told_in_either_kind_of_frame() {
+    // Kept in Rust: it reads the machine code the compiler writes.
+    let source = "fn seen(p: *i64) -> i64 { return p.* }\n\
+        var see: fn(*i64) -> i64 = seen\n\
+        fn once(x: i64) -> i64 {\n    var few: i64 = 77\n    return see(&few)\n}\n\
+        fn often(x: i64) -> i64 {\n    var many: i64 = 78\n    var t = x\n    t += see(&many)\n    t += see(&many)\n    t += see(&many)\n    t += see(&many)\n    t += see(&many)\n    return t\n}\n\
+        var f: fn(i64) -> i64 = once\n\
+        var g: fn(i64) -> i64 = often\n\
+        up fn main() -> i64 { return f(1) + g(2) - 463 }\n";
+    let dir = write_project("frames", &[("main.str", source)]);
+    let out = strata::compile_source(&dir.join("main.str"), source, Some(std_dir()), true).expect("compile");
+    let exe = dir.join("main.exe");
+    fs::write(&exe, &out.link.exe_bytes).unwrap();
+    assert_eq!(Command::new(&exe).output().unwrap().status.code(), Some(78 * 5 + 2 + 77 - 463));
+    let _ = fs::remove_dir_all(&dir);
+    let text = strata::codegen::disassemble_object(&out.obj, out.link.text_rva);
+    for (name, local, value, by) in [("once", "few", 77, "rsp"), ("often", "many", 78, "rbp")] {
+        let f = out.obj.fn_symbols.iter().find(|f| f.name.ends_with(&format!("_{name}"))).unwrap();
+        let l = f.locals.iter().find(|l| l.name == local).unwrap_or_else(|| panic!("no `{local}` among the locals of `{name}`"));
+        let body = function_disassembly(&text, name);
+        let at = if l.offset < 0 { format!("- {}", -l.offset) } else { format!("+ {}", l.offset) };
+        assert_eq!(l.from_rsp, by == "rsp", "{body}");
+        assert!(body.contains(&format!("mov qword ptr [{by} {at}], {value}")), "`{local}` is told to be at {by} {at}:\n{body}");
+        assert_eq!(body.contains("push rbp"), by == "rbp", "{body}");
+    }
+}
+
 // ---------------------------------------------------------------- M267: kit bounded MPMC queue
 
 // ---------------------------------------------------------------- BUGS 185: disasm reads atomics
@@ -16285,6 +16468,53 @@ up fn main() -> i64 {
 "#;
 
 #[test]
+fn test_the_compiler_works_out_which_functions_are_pure() {
+    // Kept in Rust: it reads what the optimizer found of each function.
+    // Each is called through a `var`, so that none is written into `main` and lost.
+    let one = "sqrt exp ln sin cos tan trunc floor ceil round abs_f64 atan asin acos sinh cosh tanh asinh acosh atanh exp2 expm1 log2 log10 log1p cbrt \
+        fast_sin fast_cos fast_tan fast_exp fast_ln fast_atan";
+    let two = "pow_f64 atan2 hypot fmod min_f64 max_f64 copysign fast_pow fast_atan2";
+    let (mut src, mut calls) = (String::from("use std.io\nuse std.math\n"), String::new());
+    for (names, params, args) in [(one, "f64", "1.0"), (two, "f64, f64", "1.0, 2.0"), ("fma", "f64, f64, f64", "1.0, 2.0, 3.0")] {
+        for name in names.split_whitespace() {
+            src += &format!("var v_{name}: fn({params}) -> f64 = math.{name}\n");
+            calls += &format!("    t += v_{name}({args})\n");
+        }
+    }
+    // A pair is given in memory of the caller's, and a helper may be handed memory of one's own.
+    let kept = "fn pair(x: f64) -> (f64, f64) {\n    return (x + 1.0, x * 2.0)\n}\n\
+        fn fill(a: []i64) {\n    loop i in 0..a.len { a[i] = i }\n}\n\
+        fn with_own(n: i64) -> i64 {\n    var a: [9]i64 = [0; 9]\n    fill(a[0..9])\n    return a[n & 7]\n}\n";
+    // Each of these does or asks something besides.
+    let not = "var seen = 0\nfn counts(n: i64) -> i64 {\n    seen += 1\n    return n\n}\n\
+        fn asks(n: i64) -> i64 {\n    return seen + n\n}\n\
+        fn stops(n: i64) -> i64 {\n    return 100 / n\n}\n\
+        fn reads(p: *i64) -> i64 {\n    return p.*\n}\n\
+        fn calls(n: i64) -> i64 {\n    if n == 0 { return 0 }\n    loop i in 0..n { counts(i) }\n    return n\n}\n";
+    src += kept;
+    src += not;
+    src += "var p0: fn(f64) -> (f64, f64) = pair\nvar p1: fn(i64) -> i64 = with_own\nvar p2: fn(i64) -> i64 = counts\nvar p3: fn(i64) -> i64 = asks\n\
+        var p4: fn(i64) -> i64 = stops\nvar p5: fn(*i64) -> i64 = reads\nvar p6: fn(i64) -> i64 = calls\n";
+    src += &format!("fn main() {{\n    var t = 0.0\n{calls}    let (a, b) = p0(t)\n    var n = p1(3) + p2(1) + p3(1) + p4(1) + p6(2)\n    io.println_i64(p5(&n) + (a + b) as i64)\n}}\n");
+    let dir = write_project("pure", &[("main.str", &src)]);
+    let out = compile_file(&dir.join("main.str"), Some(std_dir())).expect("compile");
+    let _ = fs::remove_dir_all(&dir);
+    let dump = out.ir.dump();
+    let pure = |name: &str| {
+        let f = out.ir.functions.iter().find(|f| f.name.split_once('_').is_some_and(|(_, n)| n == name)).unwrap_or_else(|| panic!("no {name}"));
+        // `strata ir` says so too.
+        assert_eq!(dump.lines().any(|l| l.starts_with(&format!("fn {}(", f.name)) && l.ends_with(" pure {")), f.pure_fn, "{name}");
+        f.pure_fn
+    };
+    for name in one.split_whitespace().chain(two.split_whitespace()).chain(["fma", "pair", "with_own"]) {
+        assert!(pure(name), "{name} is not found to be pure");
+    }
+    for name in ["counts", "asks", "stops", "reads", "calls"] {
+        assert!(!pure(name), "{name} is taken to be pure");
+    }
+}
+
+#[test]
 fn test_interface_tables_are_read_only_data_and_known_methods_are_called_directly() {
     // Kept in Rust: it reads the machine code or the executable the compiler writes.
     let dir = write_project("m272_tables", &[("main.str", M272_SHAPES)]);
@@ -16302,8 +16532,9 @@ fn test_interface_tables_are_read_only_data_and_known_methods_are_called_directl
     for method in ["Sq__area>", "Sq__sides>", "Tri__area>", "Tri__sides>"] {
         assert!(!main.lines().any(|l| l.contains("lea ") && l.contains(method)), "a method's address is taken:\n{main}");
     }
-    // Where the value's implementation is known, its method is called directly.
-    assert!(main.contains("call") && main.contains("_Sq__area>"), "{main}");
+    // Where the value's implementation is known, its method is too: it is written in where the call
+    // was, and nothing is called through the table.
+    assert!(!main.contains("Sq__area>") && !main.contains("call r") && !main.contains("call ["), "{main}");
     // The same through an object and `strata link`.
     let bin = env!("CARGO_BIN_EXE_strata");
     let obj = dir.join("main.obj");
@@ -17565,9 +17796,10 @@ fn test_bug192_an_iterator_loop_compiles_to_the_loop_written_by_hand() {
         \x20   }\n\
         \x20   return s\n\
         }\n\
+        var MANY: i64 = 1000\n\
         up fn main() -> i64 {\n\
-        \x20   if by_iterator(1000) != by_hand(1000) { return 1 }\n\
-        \x20   return by_iterator(7) - by_hand(7)\n\
+        \x20   if by_iterator(MANY) != by_hand(MANY) { return 1 }\n\
+        \x20   return by_iterator(MANY - 993) - by_hand(MANY - 993)\n\
         }\n";
     fs::write(&src, code).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_strata")).args(["disasm", src.to_str().unwrap()]).output().unwrap();
@@ -17580,9 +17812,10 @@ fn test_bug192_an_iterator_loop_compiles_to_the_loop_written_by_hand() {
     };
     let (iterated, by_hand) = (body("by_iterator"), body("by_hand"));
     assert!(!iterated.contains("sete"), "the optional's flag is still tested:\n{iterated}");
-    // Instructions that can run: a `ret` straight after a `jmp` never does.
+    // Instructions that can run: a `ret` straight after a `jmp` never does, nor what is put before a
+    // loop to place it.
     let live = |f: &str| {
-        let lines: Vec<&str> = f.lines().collect();
+        let lines: Vec<&str> = f.lines().filter(|l| !l.contains(" nop")).collect();
         lines.iter().enumerate().filter(|(i, l)| !(l.ends_with(" ret") && *i > 0 && lines[i - 1].contains(" jmp "))).count()
     };
     assert!(
@@ -20538,9 +20771,9 @@ up fn main() -> i64 {
     for marker in [" db 0x", "sse2 0x", " alu ", "grp3", "grp5", " shift ", " vex ", "<eof>"] {
         assert!(!text.contains(marker), "disassembly contains {marker:?}, so it may hide an instruction");
     }
-    assert!(text.contains("mulsd xmm") && text.contains("sqrtss xmm"), "no float code was disassembled");
+    assert!(text.contains("vmulsd xmm") && text.contains("vsqrtss xmm"), "no float code was disassembled");
     for line in text.lines() {
-        // `  00401000: F2 0F 59 C1    mulsd xmm0, xmm1`: the first word after the bytes.
+        // `  00401000: C5 FB 59 C1    vmulsd xmm0, xmm0, xmm1`: the first word after the bytes.
         let is_byte = |t: &&str| t.len() == 2 && t.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
         let mnemonic = line.split_whitespace().skip(1).find(|t| !is_byte(t)).unwrap_or("");
         let forbidden = mnemonic.starts_with("vfm")
@@ -22171,4 +22404,138 @@ fn test_bug353_a_check_an_edit_overtakes_is_made_again() {
         assert!(shown.iter().any(|m| m.contains("second.str\",\"diagnostics\":[]")), "after {wait_ms} ms: {shown:?}");
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+// --- what the compiler writes (M364) ------------------------------------------------------
+//
+// The files of `tests/codegen/` say in comments which instructions a line or a function must
+// and must not become, as Go's `test/codegen` does; `whole_numbers.str` says how to write one.
+
+/// Whether `text` is what `pattern` describes: `*` stands for anything, `\*` for itself, and a
+/// pattern that does not end in `*` stops at the end of a word.
+fn codegen_matches(pattern: &str, text: &str) -> bool {
+    fn at(p: &[u8], t: &[u8]) -> bool {
+        match p {
+            [] => t.first().is_none_or(|c| !c.is_ascii_alphanumeric()),
+            [b'*'] => true,
+            [b'*', rest @ ..] => (0..=t.len()).any(|i| at(rest, &t[i..])),
+            [b'\\', c, rest @ ..] | [c, rest @ ..] => t.first() == Some(c) && at(rest, &t[1..]),
+        }
+    }
+    at(pattern.as_bytes(), text.as_bytes())
+}
+
+/// One function's instructions, each with the line of this file it is for: its own, or the line
+/// that called for the code when that was written in line. Line 0 before the first statement.
+type CodegenListing = std::collections::HashMap<String, Vec<(usize, String)>>;
+
+fn codegen_listing(file: &str, disasm: &str) -> CodegenListing {
+    let mut functions = CodegenListing::new();
+    let mut name = String::new();
+    let mut line = 0;
+    let line_in = |at: &str| at.strip_prefix(file)?.strip_prefix(':')?.split(':').next()?.trim().parse::<usize>().ok();
+    for text in disasm.lines() {
+        if let Some((_, symbol)) = text.strip_suffix(">:").and_then(|t| t.split_once(" <")) {
+            // `m7_add` is `add` of the seventh module.
+            name = symbol.split_once('_').filter(|(m, _)| m.starts_with('m')).map_or(symbol, |(_, n)| n).to_string();
+            line = 0;
+        } else if let Some(mark) = text.strip_prefix("  ; ") {
+            let (own, caller) = mark.split_once(", in line at ").unwrap_or((mark, ""));
+            line = line_in(caller).or_else(|| line_in(own)).unwrap_or(0);
+        } else if let Some((_, bytes)) = text.split_once(": ") {
+            // The bytes in upper case, then the instruction, then what it refers to.
+            let words = bytes.split(';').next().unwrap_or("").split_whitespace();
+            let instr: Vec<&str> = words.skip_while(|w| w.len() == 2 && w.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))).collect();
+            functions.entry(name.clone()).or_default().push((line, instr.join(" ")));
+        }
+    }
+    functions
+}
+
+/// What `source`'s `// asm:` comments ask for that its code is not: one message each.
+fn codegen_complaints(file: &str, source: &str) -> Vec<String> {
+    use strata::driver::{BuildRequest, Output, Product, build};
+    let built = |lines: bool| {
+        let request = BuildRequest { lines, source: Some(source.to_string()), ..BuildRequest::new(Path::new(file), Product::Program) };
+        let result = build(&request).unwrap_or_else(|e| panic!("{file} does not build: {e}"));
+        let Output::Linked { obj, link } = result.output else { panic!("{file}: no program") };
+        (link.exe_bytes, strata::codegen::disassemble_object(&obj, link.text_rva))
+    };
+    let (marked, listing) = built(true);
+    let mut complaints = Vec::new();
+    // What is read is what a program gets: keeping the lines changes no byte of it.
+    if marked != built(false).0 {
+        complaints.push(format!("{file}: the program built with its lines kept is not the one built without"));
+    }
+    let functions = codegen_listing(file, &listing);
+    let lines: Vec<&str> = source.lines().collect();
+    let mut function = None;
+    let mut asked = 0;
+    for (i, text) in lines.iter().enumerate() {
+        let named = |l: &str| l.trim_start_matches("up ").strip_prefix("fn ").and_then(|r| r.split(['(', '[']).next()).map(str::to_string);
+        if let Some(name) = named(text) {
+            function = Some(name);
+        }
+        let Some(patterns) = text.trim_start().strip_prefix("// asm:") else { continue };
+        let below = (i + 1..lines.len()).find(|&k| !lines[k].trim_start().starts_with("//")).expect("a comment is about the line below it");
+        let (what, name, at) = match named(lines[below]) {
+            Some(name) => (format!("{file}: `{name}`"), Some(name), None),
+            None => (format!("{file}:{}: `{}`", below + 1, lines[below].trim()), function.clone(), Some(below + 1)),
+        };
+        let Some(code) = name.as_ref().and_then(|n| functions.get(n)) else {
+            complaints.push(format!("{what}: no such function in the program: call it through a `var`"));
+            continue;
+        };
+        let code: Vec<&String> = code.iter().filter(|(line, _)| at.is_none_or(|a| a == *line)).map(|(_, t)| t).collect();
+        for pattern in patterns.split(',').map(str::trim) {
+            asked += 1;
+            let (pattern, wanted) = match pattern.strip_prefix('!') {
+                Some(p) => (p, Some(0)),
+                None => match pattern.rsplit_once('=').and_then(|(p, n)| Some((p, n.parse().ok()?))) {
+                    Some((p, n)) => (p, Some(n)),
+                    None => (pattern, None),
+                },
+            };
+            let found = code.iter().filter(|t| codegen_matches(pattern, t)).count();
+            if wanted.map_or(found == 0, |n| found != n) {
+                let want = wanted.map_or("at least one".to_string(), |n| n.to_string());
+                let shown: Vec<&str> = code.iter().map(|t| t.as_str()).collect();
+                complaints.push(format!("{what}: {want} `{pattern}` wanted, {found} written, in:\n    {}", shown.join("\n    ")));
+            }
+        }
+    }
+    if asked == 0 {
+        complaints.push(format!("{file} asks for nothing"));
+    }
+    complaints
+}
+
+#[test]
+fn test_codegen_files_write_what_their_comments_say() {
+    let mut files: Vec<PathBuf> = fs::read_dir(repo_root().join("tests/codegen")).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    assert!(files.len() >= 2, "{files:?}");
+    let complaints: Vec<String> = files
+        .iter()
+        .flat_map(|f| codegen_complaints(f.file_name().unwrap().to_str().unwrap(), &fs::read_to_string(f).unwrap()))
+        .collect();
+    assert!(complaints.is_empty(), "\n{}", complaints.join("\n"));
+}
+
+#[test]
+fn test_codegen_comments_that_are_not_so_are_told() {
+    let source = "use std.io\n\n// asm: !ret, imul=2\nfn f(a: i64) -> i64 {\n    // asm: add, !imul*, xor*\n    return a * 3\n}\n\n// asm: ret\nfn gone(a: i64) -> i64 { return a }\n\nvar g: fn(i64) -> i64 = f\n\nup fn main() -> i64 {\n    io.println_i64(g(2) + gone(1))\n    return 0\n}\n";
+    let told = codegen_complaints("told.str", source);
+    let has = |what: &str| assert!(told.iter().any(|t| t.contains(what)), "`{what}` is not in:\n{}", told.join("\n"));
+    has("told.str: `f`: 0 `ret` wanted, 1 written");
+    has("told.str: `f`: 2 `imul` wanted, 1 written");
+    has("told.str:6: `return a * 3`: at least one `add` wanted, 0 written");
+    has("told.str:6: `return a * 3`: 0 `imul*` wanted, 1 written");
+    has("told.str:6: `return a * 3`: at least one `xor*` wanted, 0 written");
+    has("told.str: `gone`: no such function in the program");
+    assert_eq!(told.len(), 6, "{}", told.join("\n"));
+
+    assert!(codegen_matches("add", "add rax, rcx") && !codegen_matches("add", "addsd xmm0, xmm1"));
+    assert!(codegen_matches("mov*[* + r*\\*8]", "mov rax, [rcx + rdx*8]") && !codegen_matches("mov*[* + r*\\*8]", "mov rax, [rcx + 8]"));
+    assert!(codegen_matches("ret", "ret") && codegen_matches("set*", "setl al") && !codegen_matches("cmp rcx", "cmp rcx2, 1"));
 }

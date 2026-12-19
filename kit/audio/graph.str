@@ -63,6 +63,7 @@ use core
 use util
 use convert
 use std.atomic
+test use std.sync
 
 extern "kernel32.dll" fn GetTickCount64() -> u64
 extern "kernel32.dll" fn SwitchToThread() -> i32
@@ -530,13 +531,17 @@ fn input_bus_detach_no_output_bus_lock(ib: *InputBus, ob: *OutputBus) -> void ! 
     }
     spin_unlock(&ib.lock)
 
-    // The list no longer knows the output bus. Reset it for safety.
-    let _ = xchg(&ob.next, 0)
-    let _ = xchg(&ob.prev, 0)
-
     // Wait for the audio thread to stop referencing the output bus. Part 1: the pass that
     // selects the next bus in the list. Part 2: any read from the bus itself.
-    try wait_until_zero(&ib.next_counter)
+    //
+    // DEVIATION: miniaudio forgets `next` before it waits. A pass that is at this bus and finds
+    // it detached goes on by that `next`, and finding nothing there took the list for finished:
+    // everything after it was left out of the block (BUG 381).
+    var left = true
+    wait_until_zero(&ib.next_counter) catch |e| { left = false }
+    let _ = xchg(&ob.next, 0)
+    let _ = xchg(&ob.prev, 0)
+    if !left { return err(core.AudioErr.Timeout) }
     try wait_until_zero(&ob.ref_count)
 
     // DEVIATION: miniaudio forgets the input node before it waits. Here that happens
@@ -1355,4 +1360,37 @@ up fn NodeGraph.get_processing_size_in_frames(self: *NodeGraph) -> i64 {
 /// True while `read_pcm_frames` is running (`isReading`); for diagnostics and tests.
 up fn NodeGraph.is_reading_now(self: *NodeGraph) -> bool {
     return load(&self.is_reading) != 0
+}
+
+test type Detaching = { from: *InputBus, bus: *OutputBus, failed: bool = false }
+
+test fn detach_it(d: *Detaching) -> u32 {
+    input_bus_detach_no_output_bus_lock(d.from, d.bus) catch |e| { d.failed = true }
+    return 0
+}
+
+test "bug381 a walk that is at a bus while it is detached still finds the rest of the list" {
+    var from = InputBus { head: blank_output_bus(), next_counter: 0, lock: 0, channels: 2 }
+    var going = blank_output_bus()
+    var staying = blank_output_bus()
+    from.head.next = &going as i64
+    going.prev = &from.head as i64
+    going.next = &staying as i64
+    staying.prev = &going as i64
+    set_is_attached(&going, true)
+    set_is_attached(&staying, true)
+    // The audio thread has read `head.next` and is at `going`.
+    from.next_counter = 1
+    var d = Detaching { from: &from, bus: &going }
+    let t = sync.spawn(detach_it, &d)
+    // It leaves the list; what comes after has time to be done as well.
+    loop load(&from.head.next) != &staying as i64 { let _ = SwitchToThread() }
+    let left_at = GetTickCount64()
+    loop GetTickCount64() < left_at + 50 { let _ = SwitchToThread() }
+    assert(!is_attached(&going) && load(&going.next) == &staying as i64)
+    // The walk goes on to `staying`, and the detaching ends.
+    let _ = atomic.fetch_add(&from.next_counter, -1, atomic.Order.SeqCst)
+    t.join()
+    assert(!d.failed && load(&going.next) == 0 && load(&going.prev) == 0)
+    assert(load(&staying.prev) == &from.head as i64)
 }

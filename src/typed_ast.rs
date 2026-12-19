@@ -844,6 +844,35 @@ pub fn bit_field_value(unit: TypedExpr, ty: &Ty, shift: u8, width: u8) -> TypedE
 }
 
 impl TypedExpr {
+    /// Whether working this out only reads: it calls nothing and runs no statement, so nothing
+    /// read before it can have changed after it.
+    pub fn only_reads(&self) -> bool {
+        use TypedExprKind as K;
+        match &self.kind {
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Local(_) | K::Global(_)
+            | K::FnRef(_) | K::ExternRef(_) => true,
+            K::OptWrap(e) | K::OptHas(e) | K::OptValue(e) | K::SlicePtr(e) | K::SliceLen(e) | K::Deref(e) | K::AddrOf(e)
+            | K::Unary { expr: e, .. } | K::Cast { expr: e, .. } | K::Field { base: e, .. } | K::BitField { base: e, .. }
+            | K::ArrayRepeat { val: e, .. } => e.only_reads(),
+            K::Binary { left: a, right: b, .. } | K::Index { base: a, index: b } | K::Bits { x: a, n: b, .. } => a.only_reads() && b.only_reads(),
+            K::ArrayLit(items) => items.iter().all(Self::only_reads),
+            K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => fields.iter().all(|(_, e)| e.only_reads()),
+            _ => false,
+        }
+    }
+
+    /// Whether this names storage that something else can write to, rather than a value made here.
+    pub fn is_place(&self) -> bool {
+        use TypedExprKind as K;
+        match &self.kind {
+            K::Local(_) | K::Global(_) | K::Deref(_) => true,
+            K::Field { base, is_ptr_auto_deref, .. } | K::BitField { base, is_ptr_auto_deref, .. } => *is_ptr_auto_deref || base.is_place(),
+            K::Index { base, .. } => matches!(base.ty.base(), Ty::Ptr(_) | Ty::Slice(_)) || base.is_place(),
+            K::OptValue(e) => e.is_place(),
+            _ => false,
+        }
+    }
+
     /// Rewrite every bit field read into shifts of its unit.
     pub fn lower_bit_fields(&mut self) {
         self.exprs_mut(&mut |e| {

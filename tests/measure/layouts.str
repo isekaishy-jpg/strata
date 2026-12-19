@@ -1,0 +1,189 @@
+// Throughput over many small things: a step of particles in each layout, and spheres culled
+// against a frustum (PERFORMANCE.md, entry 60). The twin, `layouts.rs`, does each with the
+// processor's wide instructions written by hand, which is the mark to reach. Run by
+// `tools/measure.py layouts`; not a test.
+//
+// Each line written is `name|nanoseconds a particle or a sphere|result`. Every row is taken at two
+// sizes: `_in` fits the caches, `_out` does not.
+
+use std.fmt
+use std.mem
+use std.math
+use std.time
+
+type P3 = { p: [3]f32, v: [3]f32 }
+type P4 = { p: [4]f32, v: [4]f32 }
+type Block = { px: [8]f32, py: [8]f32, pz: [8]f32, vx: [8]f32, vy: [8]f32, vz: [8]f32 }
+type Sphere = { c: [3]f32, r: f32 }
+type Plane = { n: [3]f32, d: f32 }
+type Spheres = { x: [8]f32, y: [8]f32, z: [8]f32, r: [8]f32 }
+
+fn step3(ps: *P3, n: i64, dt: f32) {
+    loop i in 0..n {
+        let q = &ps[i]
+        q.p[0] += q.v[0] * dt
+        q.p[1] += q.v[1] * dt
+        q.p[2] += q.v[2] * dt
+    }
+}
+
+fn step4(ps: *P4, n: i64, dt: f32) {
+    loop i in 0..n {
+        let q = &ps[i]
+        q.p[0] += q.v[0] * dt
+        q.p[1] += q.v[1] * dt
+        q.p[2] += q.v[2] * dt
+        q.p[3] += q.v[3] * dt
+    }
+}
+
+fn step_blocks(bs: *Block, n: i64, dt: f32) {
+    loop i in 0..n {
+        let b = &bs[i]
+        loop k in 0..8 {
+            b.px[k] += b.vx[k] * dt
+            b.py[k] += b.vy[k] * dt
+            b.pz[k] += b.vz[k] * dt
+        }
+    }
+}
+
+fn step_slice(p: []f32, v: []f32, dt: f32) {
+    loop i in 0..p.len { p[i] += v[i] * dt }
+}
+
+// A sphere is seen if, for each plane, n.c + d >= -r. One plane at a time, leaving at the
+// first it is behind.
+fn cull_leaving(ss: *Sphere, n: i64, ps: *Plane) -> i64 {
+    var seen: i64 = 0
+    loop i in 0..n {
+        let s = &ss[i]
+        var inside = true
+        loop k in 0..6 {
+            let p = &ps[k]
+            if p.n[0] * s.c[0] + p.n[1] * s.c[1] + p.n[2] * s.c[2] + p.d < -s.r {
+                inside = false
+                break
+            }
+        }
+        if inside { seen += 1 }
+    }
+    return seen
+}
+
+// Eight spheres at a time: the least of (distance + radius) over the planes, then each tested.
+fn cull_blocks(bs: *Spheres, n: i64, ps: *Plane) -> i64 {
+    var seen: i64 = 0
+    loop i in 0..n {
+        let b = &bs[i]
+        var least: [8]f32 = [math.INF_F32; 8]
+        loop k in 0..6 {
+            let p = &ps[k]
+            loop j in 0..8 {
+                let d = b.x[j] * p.n[0] + b.y[j] * p.n[1] + b.z[j] * p.n[2] + p.d + b.r[j]
+                if d < least[j] { least[j] = d }
+            }
+        }
+        loop j in 0..8 { if least[j] >= 0.0 { seen += 1 } }
+    }
+    return seen
+}
+
+fn row(name: str, size: str, ns: i64, turns: i64, result: f64) {
+    fmt.println("{}_{}|{:.4}|{:.4}", name, size, (ns as f64) / (turns as f64), result)
+}
+
+fn particles(size: str, n: i64, reps: i64) {
+    let dt: f32 = 0.016
+    let a = mem.alloc_array[P3](&mem.heap, n)
+    let c = mem.alloc_array[P4](&mem.heap, n)
+    let b = mem.alloc_array[Block](&mem.heap, n / 8)
+    loop i in 0..n {
+        a[i] = P3 { p: [0.0, 1.0, 2.0], v: [0.5, 0.25, 0.125] }
+        c[i] = P4 { p: [0.0, 1.0, 2.0, 0.0], v: [0.5, 0.25, 0.125, 0.0] }
+    }
+    loop i in 0..(n / 8) {
+        b[i] = Block { px: [0.0; 8], py: [1.0; 8], pz: [2.0; 8], vx: [0.5; 8], vy: [0.25; 8], vz: [0.125; 8] }
+    }
+    var t0 = time.now_ns()
+    loop r in 0..reps { step3(a, n, dt) }
+    row("particle_3", size, time.now_ns() - t0, n * reps, a[n - 1].p[2] as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { step4(c, n, dt) }
+    row("particle_4", size, time.now_ns() - t0, n * reps, c[n - 1].p[2] as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { step_blocks(b, n / 8, dt) }
+    row("particle_block8", size, time.now_ns() - t0, n * reps, b[n / 8 - 1].pz[7] as f64)
+    mem.free_array[P3](&mem.heap, a, n)
+    mem.free_array[P4](&mem.heap, c, n)
+    mem.free_array[Block](&mem.heap, b, n / 8)
+
+    let p = mem.alloc_array[f32](&mem.heap, n * 3)
+    let v = mem.alloc_array[f32](&mem.heap, n * 3)
+    loop i in 0..n {
+        p[i] = 0.0
+        p[n + i] = 1.0
+        p[2 * n + i] = 2.0
+        v[i] = 0.5
+        v[n + i] = 0.25
+        v[2 * n + i] = 0.125
+    }
+    t0 = time.now_ns()
+    loop r in 0..reps {
+        loop k in 0..3 { step_slice(p[k * n..(k + 1) * n], v[k * n..(k + 1) * n], dt) }
+    }
+    row("particle_slices", size, time.now_ns() - t0, n * reps, p[3 * n - 1] as f64)
+    mem.free_array[f32](&mem.heap, p, n * 3)
+    mem.free_array[f32](&mem.heap, v, n * 3)
+}
+
+// The same spheres the twin makes: a generator both have.
+var seed: u64 = 0
+
+fn rnd() -> f32 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    return ((seed >> 40) as f32) / 16777216.0
+}
+
+fn culling(size: str, n: i64, reps: i64) {
+    let k: f32 = 0.70710677
+    // Looking down -z: four sides at 45 degrees, near 1, far 150.
+    var ps: [6]Plane = [
+        Plane { n: [k, 0.0, -k], d: 0.0 }, Plane { n: [-k, 0.0, -k], d: 0.0 },
+        Plane { n: [0.0, k, -k], d: 0.0 }, Plane { n: [0.0, -k, -k], d: 0.0 },
+        Plane { n: [0.0, 0.0, -1.0], d: -1.0 }, Plane { n: [0.0, 0.0, 1.0], d: 150.0 },
+    ]
+    seed = 0x2545F4914F6CDD1D
+    let ss = mem.alloc_array[Sphere](&mem.heap, n)
+    let bs = mem.alloc_array[Spheres](&mem.heap, n / 8)
+    loop i in 0..n {
+        let x = rnd() * 200.0 - 100.0
+        let y = rnd() * 200.0 - 100.0
+        let z = rnd() * 200.0 - 100.0
+        let r = rnd() * 4.0 + 1.0
+        ss[i] = Sphere { c: [x, y, z], r: r }
+        bs[i / 8].x[i & 7] = x
+        bs[i / 8].y[i & 7] = y
+        bs[i / 8].z[i & 7] = z
+        bs[i / 8].r[i & 7] = r
+    }
+    var seen: i64 = 0
+    var t0 = time.now_ns()
+    loop r in 0..reps { seen = cull_leaving(ss, n, &ps[0]) }
+    row("cull_one", size, time.now_ns() - t0, n * reps, seen as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { seen = cull_blocks(bs, n / 8, &ps[0]) }
+    row("cull_block8", size, time.now_ns() - t0, n * reps, seen as f64)
+    mem.free_array[Sphere](&mem.heap, ss, n)
+    mem.free_array[Spheres](&mem.heap, bs, n / 8)
+}
+
+up fn main() -> i64 {
+    particles("in", 4096, 20000)
+    particles("out", 4000000, 20)
+    culling("in", 8192, 2000)
+    culling("out", 4000000, 4)
+    return 0
+}

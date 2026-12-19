@@ -58,7 +58,8 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
         rdata.extend_from_slice(s);
         rdata.push(0);
     }
-    // Module-level `let` globals go in read-only .rdata after the strings; others in .data.
+    let constants_at = obj.constants.place(&mut rdata);
+    // Module-level `let` globals go in read-only .rdata after those; others in .data.
     // global_sections[i] = (section number, offset in that section)
     let mut global_sections: Vec<(i16, u32)> = vec![(0, 0); obj.globals.len()];
     for (gi, g) in obj.globals.iter().enumerate().filter(|(_, g)| g.read_only) {
@@ -172,6 +173,12 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
         ));
     }
 
+    let mut constant_sym_idx = Vec::with_capacity(constants_at.len());
+    for (i, &off) in constants_at.iter().enumerate() {
+        constant_sym_idx.push(symbols.len() as u32);
+        symbols.push(make_sym(&format!(".Lconst{i}"), off as u32, 2, 0, IMAGE_SYM_CLASS_STATIC, &mut strtab));
+    }
+
     let mut glob_sym_idx = Vec::with_capacity(obj.globals.len());
     for (i, &(section, off)) in global_sections.iter().enumerate() {
         let idx = symbols.len() as u32;
@@ -199,6 +206,8 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
             RelocKind::CallExtern(eid) => (ext_sym_idx[eid], IMAGE_REL_AMD64_REL32),
             RelocKind::StringAddr(sid) => (str_sym_idx[sid], IMAGE_REL_AMD64_REL32),
             RelocKind::GlobalAddr(gid) => (glob_sym_idx[gid], IMAGE_REL_AMD64_REL32),
+            // What is in the displacement already, for a byte after it, the linker adds to.
+            RelocKind::Constant(id) => (constant_sym_idx[id], IMAGE_REL_AMD64_REL32),
             RelocKind::TlsIndex => (tls_index_sym, IMAGE_REL_AMD64_REL32),
             RelocKind::TlsOffset(gid) => (glob_sym_idx[gid], IMAGE_REL_AMD64_SECREL),
         };

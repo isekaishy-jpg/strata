@@ -72,6 +72,9 @@ pub struct BuildRequest {
     pub product: Product,
     /// Run-time checks: a null pointer, an index out of bounds, an integer overflow.
     pub checks: bool,
+    /// Keep which source line each piece of code came from without the checks, to show beside an
+    /// optimized build's code. The code is the same either way; `checks` keeps them too.
+    pub lines: bool,
     /// The name of the debug information file to record in the output, if any is wanted.
     pub debug_info: Option<String>,
     /// Where library code comes from. `None` is this toolchain's own libraries.
@@ -100,6 +103,7 @@ impl BuildRequest {
             source: None,
             product,
             checks: false,
+            lines: false,
             debug_info: None,
             libraries: None,
             root: None,
@@ -136,11 +140,12 @@ impl BuildRequest {
         };
         let also: Vec<String> = self.also.iter().map(|path| identity(path)).collect();
         let text = format!(
-            "{}\n{}\n{:?}\n{}\n{:?}\n{std_dir}\n{kit_dir}\n{kits}\n{}\n{:?}\n{:?}\n{}",
+            "{}\n{}\n{:?}\n{} {}\n{:?}\n{std_dir}\n{kit_dir}\n{kits}\n{}\n{:?}\n{:?}\n{}",
             compiler_identity(),
             identity(&self.entry),
             self.product,
             self.checks,
+            self.lines,
             self.debug_info,
             identity(&self.import_root()),
             self.stack,
@@ -231,7 +236,7 @@ fn test_list(ir: &IrProgram, typed: &TypedProgram, std_dir: Option<&Path>, teste
     // failed assert explaining itself), cannot leave anything behind for the next test, so it is
     // not counted.
     let exit_process: std::collections::HashSet<usize> = ir.externs.iter().filter(|e| e.name == "ExitProcess").map(|e| e.id).collect();
-    let stops = Stops { externs: exit_process, function: ir.trace_stop };
+    let stops = Stops { externs: exit_process, functions: ir.trace_stop.iter().chain(&ir.stops).copied().collect() };
     let count = ir.functions.len();
     let indirect = count;
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); count + 1];
@@ -297,10 +302,11 @@ fn source_text(s: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The calls that end the process: `ExitProcess` (any of `externs`), and `std.trace.stop`.
+/// The calls that end the process: `ExitProcess` (any of `externs`), `std.trace.stop`, and the
+/// functions the compiler makes for a `panic`.
 struct Stops {
     externs: std::collections::HashSet<usize>,
-    function: Option<crate::types::FnId>,
+    functions: std::collections::HashSet<crate::types::FnId>,
 }
 
 /// For each block of `f`, whether every way on from its start makes one of `stops`' calls before
@@ -315,7 +321,7 @@ fn ends_the_program(f: &crate::ir::IrFn, stops: &Stops) -> Vec<bool> {
         .map(|b| {
             b.instrs.iter().any(|i| match i {
                 Instr::CallExtern { extern_id, .. } => stops.externs.contains(extern_id),
-                Instr::Call { fn_id, .. } => Some(*fn_id) == stops.function,
+                Instr::Call { fn_id, .. } => stops.functions.contains(fn_id),
                 _ => false,
             })
         })
@@ -485,7 +491,7 @@ fn front(request: &BuildRequest) -> Result<Front, Diagnostic> {
 fn build_here(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
     let Front { typed, inputs, tested, std_dir, object_externs, groups } = front(request)?;
     let mut warnings = typed.warnings.clone();
-    let mut ir = IrLowerer::lower_with_options(&typed, request.checks);
+    let mut ir = IrLowerer::lower_with_positions(&typed, request.checks, request.checks || request.lines);
     // Before optimizing, while every test is still a function of its own reached by direct calls
     // (tail calls are formed only by the optimizer's last pass).
     let tests = if matches!(request.product, Product::Tests) { test_list(&ir, &typed, std_dir.as_deref(), tested) } else { Vec::new() };
@@ -510,7 +516,7 @@ fn build_here(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
             opt::optimize_program(&mut ir, true);
             refuse_oversized_storage(&ir, &typed, &request.entry)?;
             let obj = if ir.entry_fn.is_some() {
-                codegen_program(&ir)
+                codegen_program(&ir, false)
             } else {
                 codegen_dll(&ir)
             };
@@ -539,7 +545,7 @@ fn build_here(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
         Product::Program | Product::Windowed | Product::Tests => {
             opt::optimize_program(&mut ir, false);
             refuse_oversized_storage(&ir, &typed, &request.entry)?;
-            let mut obj = codegen_program(&ir);
+            let mut obj = codegen_program(&ir, request.product == Product::Windowed);
             if request.checks {
                 fill_line_table(&mut obj, &ir);
             }

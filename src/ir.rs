@@ -43,7 +43,7 @@ pub struct StackSlot {
     /// Only messages read it.
     pub name: Option<String>,
     /// The local or parameter the slot holds, as a debugger shows it: its name and its type in
-    /// `IrProgram::debug_types`. Recorded only when positions are kept (`--debug`).
+    /// `IrProgram::debug_types`. Recorded only in a `--debug` build.
     pub local: Option<(String, usize)>,
 }
 
@@ -61,6 +61,8 @@ pub enum Instr {
     SlotAddr { dst: VReg, slot: SlotId },
     Load { dst: VReg, addr: VReg, size: MemSize, signed: bool },
     Store { addr: VReg, val: VReg, size: MemSize },
+    /// The two places are apart or the same, or, for a copy of at most 32 bytes, `dst` is before `src`:
+    /// it goes from the front.
     MemCopy { dst: VReg, src: VReg, size: usize },
     MemZero { dst: VReg, size: usize },
     AddImm { dst: VReg, src: VReg, imm: i64 },
@@ -81,6 +83,10 @@ pub enum Instr {
     FloatToInt { dst: VReg, src: VReg, size: MemSize, signed: bool },
     FloatCast { dst: VReg, src: VReg, to_f32: bool },
     Trunc { dst: VReg, src: VReg, size: MemSize, signed: bool },
+    /// `yes` where `cond` is not 0 and `no` where it is, both worked out already. A float is chosen
+    /// by a comparison of floats of its width, which is the instruction just before. Formed only
+    /// after every other pass (`crate::choices`), so none of them sees one.
+    Select { dst: VReg, cond: VReg, yes: VReg, no: VReg },
     Call { dst: Option<VReg>, fn_id: FnId, args: Vec<(VReg, IrTy)>, ret_ty: Option<IrTy> },
     CallExtern { dst: Option<VReg>, extern_id: ExternId, args: Vec<(VReg, IrTy)>, ret_ty: Option<IrTy> },
     CallIndirect { dst: Option<VReg>, callee: VReg, args: Vec<(VReg, IrTy)>, ret_ty: Option<IrTy> },
@@ -118,6 +124,15 @@ pub enum Terminator {
     /// and to `default` otherwise. Codegen lowers it to a jump table. Formed only by the final
     /// optimizer pass (`opt::form_switches`), so earlier passes never see it.
     Switch { val: VReg, lo: i64, targets: Vec<BlockId>, default: BlockId },
+}
+
+impl Instr {
+    /// Whether this is only the mark of where a statement starts. Every decision a pass makes
+    /// about code (how much there is, what is next to what, whether a block is empty) is made
+    /// without the marks, so that keeping them changes no code.
+    pub fn is_mark(&self) -> bool {
+        matches!(self, Instr::Pos { .. })
+    }
 }
 
 /// A source position as `Instr::Pos` holds it: file, line, column and, for inlined code, the file
@@ -199,6 +214,11 @@ pub struct IrFn {
     pub slots: Vec<StackSlot>,
     pub blocks: Vec<BasicBlock>,
     pub vreg_types: Vec<IrTy>,
+    /// What it gives depends on its arguments and on data nothing writes alone, and giving it is all
+    /// it does (`crate::inline`). Known once the program is optimized.
+    pub pure_fn: bool,
+    /// It is sure to return: it has no loop, and nor has what it calls.
+    pub ends: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +270,9 @@ pub struct IrProgram {
     pub debug_types: Vec<crate::debuginfo::DebugType>,
     /// `std.trace`'s `stop`, through which a `--debug` program's checks stop it.
     pub trace_stop: Option<FnId>,
+    /// The compiler's own functions that a failed check or a `panic` calls: each says why and ends the
+    /// program (`stop_fn`).
+    pub stops: Vec<FnId>,
 }
 
 impl IrProgram {
@@ -269,7 +292,7 @@ impl IrProgram {
                 }
                 out.push_str(&format!("v{r}: {t:?}"));
             }
-            out.push_str(&format!(") -> {:?} {{\n", f.ret_ty));
+            out.push_str(&format!(") -> {:?}{} {{\n", f.ret_ty, if f.pure_fn { " pure" } else { "" }));
             for bb in &f.blocks {
                 out.push_str(&format!("  bb{}:\n", bb.id));
                 for ins in &bb.instrs {
@@ -334,6 +357,8 @@ pub struct IrLowerer<'a> {
     /// `std.trace`'s `stop` and its file, in a `--debug` program: its checks stop through it,
     /// except in that file, whose code ends the process itself.
     trace_stop: Option<(FnId, String)>,
+    /// The functions `stop_id` has been asked for.
+    stops: [Option<FnId>; 2],
     strings: Vec<Vec<u8>>,
     string_map: HashMap<Vec<u8>, StringId>,
     externs: Vec<IrExtern>,
@@ -345,12 +370,13 @@ pub struct IrLowerer<'a> {
     /// Storage used by the checks `--debug` adds, made the first time one needs it.
     debug_scratch: Option<GlobalId>,
     debug_checks: bool,
-    /// Mark where each statement's code starts (`Instr::Pos`): in `--debug` builds.
+    /// Mark where each statement's code starts (`Instr::Pos`): in `--debug` builds, and where
+    /// `BuildRequest::lines` asks.
     positions: bool,
     /// Lowering for the compile-time interpreter: a failed check stops with
     /// `Intrinsic::Fault`, carrying its message, instead of calling the system to report it.
     comptime: bool,
-    /// The types of the locals recorded for a debugger, when positions are kept.
+    /// The types of the locals recorded for a debugger, in a `--debug` build.
     debug_types: crate::debuginfo::DebugTypes,
     /// The types `type_info` was asked about, and those they reach, in the order their
     /// descriptions are laid out; and the global holding the descriptions.
@@ -396,8 +422,15 @@ impl<'a> IrLowerer<'a> {
     }
 
     pub fn lower_with_options(full: &'a TypedProgram, debug_checks: bool) -> IrProgram {
+        Self::lower_with_positions(full, debug_checks, debug_checks)
+    }
+
+    /// As [`Self::lower_with_options`], marking where each statement's code starts if asked, with
+    /// or without the checks. The marks change no decision the optimizer makes, so a program
+    /// without checks is byte for byte the same with them.
+    pub fn lower_with_positions(full: &'a TypedProgram, debug_checks: bool, positions: bool) -> IrProgram {
         let prog = full.view();
-        let mut lowerer = Self::new(prog, debug_checks, debug_checks, false);
+        let mut lowerer = Self::new(prog, debug_checks, positions, false);
         if debug_checks && let Some(stop) = full.trace_stop {
             lowerer.trace_stop = Some((stop, full.functions[stop].file.clone()));
         }
@@ -406,9 +439,16 @@ impl<'a> IrLowerer<'a> {
             let ir_fn = lowerer.lower_fn(f);
             functions.push(ir_fn);
         }
+        let mut stops: Vec<(FnId, bool)> = [false, true].into_iter().filter_map(|m| lowerer.stops[m as usize].map(|id| (id, m))).collect();
+        stops.sort_unstable();
+        for &(id, with_message) in &stops {
+            assert_eq!(id, functions.len(), "a function's number is its place");
+            functions.push(lowerer.stop_fn(id, with_message));
+        }
         lowerer.finish_type_infos();
 
         IrProgram {
+            stops: lowerer.stops.into_iter().flatten().collect(),
             strings: lowerer.strings,
             externs: lowerer.externs,
             globals: lowerer.globals,
@@ -451,6 +491,7 @@ impl<'a> IrLowerer<'a> {
             type_info_ids: HashMap::new(),
             type_info_global: None,
             trace_stop: None,
+            stops: [None; 2],
         };
 
         for g in prog.globals {
@@ -561,6 +602,62 @@ impl<'a> IrLowerer<'a> {
         });
         self.debug_scratch = Some(gid);
         gid
+    }
+
+    /// The function that says why the program stops and ends it, asked for by a call of it: one is
+    /// given a text, the other a text and a message to write after it, with a line end.
+    fn stop_id(&mut self, with_message: bool) -> FnId {
+        // The first one asked for has the first number after the program's own functions.
+        let next = self.prog.functions.len() + self.stops.iter().flatten().count();
+        *self.stops[with_message as usize].get_or_insert(next)
+    }
+
+    /// What `stop_id` names. Written once: a `panic` is then two or three instructions where it is.
+    fn stop_fn(&mut self, id: FnId, with_message: bool) -> IrFn {
+        let get_handle = self.ensure_kernel32("GetStdHandle");
+        let write = self.ensure_kernel32("WriteFile");
+        let exit = self.ensure_kernel32("ExitProcess");
+        let written = self.debug_scratch_global();
+        let count = if with_message { 4 } else { 2 };
+        let mut types = vec![IrTy::I64; count];
+        let mut instrs = Vec::new();
+        let mut make = |instrs: &mut Vec<Instr>, ins: fn(VReg, i64) -> Instr, val: i64| -> VReg {
+            types.push(IrTy::I64);
+            instrs.push(ins(types.len() - 1, val));
+            types.len() - 1
+        };
+        let number: fn(VReg, i64) -> Instr = |dst, val| Instr::ConstInt { dst, val };
+        let standard_error = make(&mut instrs, number, -12);
+        let handle = make(&mut instrs, number, 0);
+        instrs.pop();
+        instrs.push(Instr::CallExtern { dst: Some(handle), extern_id: get_handle, args: vec![(standard_error, IrTy::I64)], ret_ty: Some(IrTy::I64) });
+        let mut parts = vec![(0, 1)];
+        if with_message {
+            let end = self.intern_text("\n");
+            let end = make(&mut instrs, |dst, id| Instr::StringAddr { dst, str_id: id as StringId }, end as i64);
+            parts.push((2, 3));
+            parts.push((end, make(&mut instrs, number, 1)));
+        }
+        for (text, len) in parts {
+            let count = make(&mut instrs, |dst, id| Instr::GlobalAddr { dst, global_id: id as GlobalId }, written as i64);
+            let nothing = make(&mut instrs, number, 0);
+            let args = [handle, text, len, count, nothing].map(|v| (v, IrTy::I64)).to_vec();
+            instrs.push(Instr::CallExtern { dst: None, extern_id: write, args, ret_ty: None });
+        }
+        let one = make(&mut instrs, number, 1);
+        instrs.push(Instr::CallExtern { dst: None, extern_id: exit, args: vec![(one, IrTy::I64)], ret_ty: None });
+        IrFn {
+            pure_fn: false,
+            ends: false,
+            id,
+            name: if with_message { "strata_panic" } else { "strata_stop" }.to_string(),
+            params: (0..count).map(|p| (p, IrTy::I64)).collect(),
+            ret_ty: None,
+            has_sret: false,
+            slots: Vec::new(),
+            blocks: vec![BasicBlock { id: 0, instrs, term: Terminator::Ret(None) }],
+            vreg_types: types,
+        }
     }
 
     fn ensure_kernel32(&mut self, name: &str) -> ExternId {
@@ -780,6 +877,8 @@ impl<'a> IrLowerer<'a> {
         };
 
         let ir_fn = IrFn {
+            pure_fn: false,
+            ends: false,
             id: f.id,
             name: f.name.clone(),
             params: Vec::new(),
@@ -904,6 +1003,8 @@ impl<'a> IrLowerer<'a> {
             RetPass::Bytes(_) | RetPass::Hidden { .. } => Some(IrTy::I64),
         };
         let ir_fn = IrFn {
+            pure_fn: false,
+            ends: false,
             id: f.id,
             name: f.name.clone(),
             params: Vec::new(),
@@ -1133,6 +1234,8 @@ pub fn add_export_wrappers(ir: &mut IrProgram, prog: &TypedProgram) {
             continue;
         }
         let mut w = IrFn {
+            pure_fn: false,
+            ends: false,
             id: ir.functions.len(),
             name: format!("{}__c_abi", f.name),
             params: Vec::new(),
@@ -1402,7 +1505,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
 
     /// Record that `slot` holds local or parameter `name` of type `ty`, for a debugger.
     fn declare_local(&mut self, slot: SlotId, name: &str, ty: &Ty) {
-        if self.lowerer.positions && !self.lowerer.comptime {
+        if self.lowerer.positions && self.lowerer.debug_checks && !self.lowerer.comptime {
             let types = self.lowerer.prog.types;
             let t = self.lowerer.debug_types.describe(types, ty);
             self.ir_fn.slots[slot].local = Some((name.to_string(), t));
@@ -2031,6 +2134,12 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     self.cur_bb = ok_bb;
                     return;
                 }
+                if !self.lowerer.debug_checks {
+                    self.emit_stop_call(fail_msg, None);
+                    self.set_term(Terminator::Jump(ok_bb));
+                    self.cur_bb = ok_bb;
+                    return;
+                }
                 let get_h = self.lowerer.ensure_kernel32("GetStdHandle");
                 let write_f = self.lowerer.ensure_kernel32("WriteFile");
                 let exit_p = self.lowerer.ensure_kernel32("ExitProcess");
@@ -2606,9 +2715,14 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             }
             return;
         }
+        if !self.lowerer.debug_checks {
+            self.emit_stop_call(text, msg);
+            self.set_term(Terminator::Ret(None));
+            return;
+        }
+        // In a `--debug` program it is all here, so that the stack it writes begins where it stopped.
         let get_h = self.lowerer.ensure_kernel32("GetStdHandle");
         let write_f = self.lowerer.ensure_kernel32("WriteFile");
-        let exit_p = self.lowerer.ensure_kernel32("ExitProcess");
         let konst = |b: &mut Self, val: i64| -> VReg {
             let v = b.new_vreg(IrTy::I64);
             b.emit(Instr::ConstInt { dst: v, val });
@@ -2647,9 +2761,20 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             });
         }
         let one = konst(self, 1);
-        let _ = exit_p;
         self.emit_exit(one);
         self.set_term(Terminator::Ret(None));
+    }
+
+    /// Call the function that stops the program saying `text`, and the string at `msg` after it.
+    fn emit_stop_call(&mut self, text: &str, msg: Option<(VReg, VReg)>) {
+        let fn_id = self.lowerer.stop_id(msg.is_some());
+        let sid = self.lowerer.intern_text(text);
+        let ptr = self.new_vreg(IrTy::I64);
+        self.emit(Instr::StringAddr { dst: ptr, str_id: sid });
+        let len = self.new_vreg(IrTy::I64);
+        self.emit(Instr::ConstInt { dst: len, val: text.len() as i64 });
+        let args = [(ptr, len)].into_iter().chain(msg).flat_map(|(p, n)| [(p, IrTy::I64), (n, IrTy::I64)]).collect();
+        self.emit(Instr::Call { dst: None, fn_id, args, ret_ty: None });
     }
 
     /// End the process with the exit code in `code`: in a `--debug` program through
@@ -4841,6 +4966,33 @@ fn plan_of(types: &TypeTable, ty: &Ty) -> (Vec<StepDesc>, bool) {
     let mut raw = Vec::new();
     collect_steps(types, ty, 0, &mut raw);
     plan_from(raw, types.size_of(ty))
+}
+
+// The most comparisons `==` on a record is written out as, where it stands, rather than called.
+const COMPARED_IN_PLACE: usize = 8;
+
+/// For a type whose comparison plan is a few numbers, what `==` on it compares: the place of each
+/// and the type it is compared as (its bytes as a whole number, a float by its value). `None` for
+/// a larger type, or one that holds text, a choice or an optional, which `std.reflect` compares.
+pub(crate) fn compared_in_place(types: &TypeTable, ty: &Ty) -> Option<Vec<(usize, Ty)>> {
+    let (plan, _) = plan_of(types, ty);
+    if plan.len() > COMPARED_IN_PLACE {
+        return None;
+    }
+    plan.iter()
+        .map(|s| {
+            let as_ty = match (s.op, s.len) {
+                ("Bytes", 1) => Ty::U8,
+                ("Bytes", 2) => Ty::U16,
+                ("Bytes", 4) => Ty::U32,
+                ("Bytes", 8) => Ty::U64,
+                ("Float", 4) => Ty::F32,
+                ("Float", 8) => Ty::F64,
+                _ => return None,
+            };
+            Some((s.offset, as_ty))
+        })
+        .collect()
 }
 
 /// The plan for steps collected at their offsets: the bytes merged into runs, each split into

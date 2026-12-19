@@ -1,11 +1,17 @@
 // kit.audio device: context, enumeration, the device state machine, callbacks,
 // notifications, device loss and a quiet loopback check on the real default output.
 //
+// What comes back is measured on null devices, one hearing exactly what the other plays
+// (`set_null_source`), so the level is right to the sample and nothing else is in it.
+//
 // Hardware tests play a very quiet tone (0.02 full scale, about -34 dBFS, for under a
 // second) on the default playback device and listen to it again through WASAPI
-// loopback. They never open an input device: capture is exercised only by the null
-// backend and by enumeration. Every wait has a timeout. A test that needs hardware
-// returns early (and says so) on a machine with no audio output.
+// loopback, and check that both streams ran and delivered. Loopback hears everything the
+// machine plays, so what it heard is checked only when a person asks, on a quiet machine:
+// `STRATA_AUDIO_LOOPBACK=1 strata test tests/audio_device.str --no-cache` (BUGS.md 377).
+// They never open an input device: capture is exercised only by the null backend and by
+// enumeration. Every wait has a timeout. A test that needs hardware returns early (and says
+// so) on a machine with no audio output.
 
 use kit.audio.core as core
 use kit.audio.device as dev
@@ -14,6 +20,7 @@ use std.io
 use std.mem
 use std.math
 use std.time
+use std.env
 use std.atomic
 use std.testing
 
@@ -188,6 +195,15 @@ fn wasapi_context(timeout_ms: i64) -> dev.Context {
         ctx.backend = dev.Backend.Null
     }
     return ctx
+}
+
+/// Whether what real loopback hears is checked too, which only a person can ask for: anything
+/// else the machine is playing is in it.
+fn real_loopback_is_checked() -> bool {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let v = env.get("STRATA_AUDIO_LOOPBACK", &arena) catch |e| { return false }
+    return v != null
 }
 
 /// True when there is a default playback device with an f32 mix format we can drive.
@@ -720,8 +736,9 @@ test "wasapi playback: a rerouted default device keeps playing and says so" {
 }
 
 /// Play a quiet sine and measure it back through loopback. `volume` is the device's
-/// master volume. Returns the measured amplitude of the tone (0 if the loopback never
-/// delivered enough samples).
+/// master volume. Returns the measured amplitude of the tone; -1 if a device would not open
+/// or start, -2 if the two are not f32 at one rate, -3 if the loopback never delivered enough
+/// samples. On the null backend the loopback hears the playback device and nothing else.
 fn measure_tone(ctx: *dev.Context, volume: f32, in_volume: f32, freq: f64, amp: f64) -> f64 {
     var rec = Stats {}
     var tone = Stats {}
@@ -751,6 +768,9 @@ fn measure_tone(ctx: *dev.Context, volume: f32, in_volume: f32, freq: f64, amp: 
         mem.heap_free(rec.buf as ?*u8)
         return -2.0
     }
+    if ctx.backend == dev.Backend.Null {
+        ld.set_null_source(pd) catch |e| { assert(false) }
+    }
     tone.amp = amp
     tone.step = 6.283185307179586 * freq / (rate as f64)
     pd.set_master_volume(volume) catch |e| { assert(false) }
@@ -772,7 +792,7 @@ fn measure_tone(ctx: *dev.Context, volume: f32, in_volume: f32, freq: f64, amp: 
     let ok_len = wait_ge(&rec.len, rec.cap, 4000)
     pd.stop() catch |e| { assert(false) }
     ld.stop() catch |e| { assert(false) }
-    var result = 0.0
+    var result = -3.0
     if ok_len {
         // Skip the first fifth: the stream is still filling.
         let skip = rec.cap / 5
@@ -782,6 +802,55 @@ fn measure_tone(ctx: *dev.Context, volume: f32, in_volume: f32, freq: f64, amp: 
     ld.free()
     mem.heap_free(rec.buf as ?*u8)
     return result
+}
+
+// Play the tone at each volume and check the level it comes back at, to within `slack` of it.
+fn volumes_scale_the_tone(ctx: *dev.Context, full: f64, amp: f64, slack: f64) {
+    io.print("  loopback amplitude at volume 1.0 (x1e6): ")
+    io.println_i64((full * 1000000.0) as i64)
+    // The tone must come back at about the level it was played at.
+    assert(full > amp * (1.0 - slack * 5.0) && full < amp * (1.0 + slack * 5.0))
+
+    let half = measure_tone(ctx, 0.5, 1.0, 997.0, amp)
+    io.print("  loopback amplitude at volume 0.5 (x1e6): ")
+    io.println_i64((half * 1000000.0) as i64)
+    assert(half > full * (0.5 - slack) && half < full * (0.5 + slack))
+
+    // A volume of zero is silence: nothing at that frequency.
+    let none = measure_tone(ctx, 0.0, 1.0, 997.0, amp)
+    assert(none >= 0.0 && none < amp * slack)
+
+    // Volume on the capture side scales what the callback sees, through the staging
+    // buffer (the engine's buffer is read-only).
+    let quarter = measure_tone(ctx, 1.0, 0.25, 997.0, amp)
+    io.print("  loopback amplitude at capture volume 0.25 (x1e6): ")
+    io.println_i64((quarter * 1000000.0) as i64)
+    assert(quarter > full * (0.25 - slack / 2.0) && quarter < full * (0.25 + slack / 2.0))
+}
+
+test "null loopback hears the tone another null device plays, and the master volume scales it" {
+    var ctx = null_context()
+    let amp = 0.02
+    volumes_scale_the_tone(&ctx, measure_tone(&ctx, 1.0, 1.0, 997.0, amp), amp, 0.001)
+    // Nothing else is in it: silence is no sound at all.
+    assert(measure_tone(&ctx, 0.0, 1.0, 997.0, amp) == 0.0)
+}
+
+test "null loopback is joined once, to a playback device of its own kind" {
+    var ctx = null_context()
+    var pc = dev.DeviceConfig.init(dev.DeviceType.Playback)
+    pc.data_callback = cb_tone
+    var lc = dev.DeviceConfig.init(dev.DeviceType.Loopback)
+    lc.data_callback = cb_record
+    let p = dev.init(&ctx, &pc) catch |e| { assert(false) return }
+    let l = dev.init(&ctx, &lc) catch |e| { assert(false) return }
+    var refused = 0
+    p.set_null_source(l) catch |e| { refused += 1 }
+    l.set_null_source(p) catch |e| { assert(false) }
+    l.set_null_source(p) catch |e| { refused += 1 }
+    assert(refused == 2)
+    p.free()
+    l.free()
 }
 
 test "wasapi loopback hears a quiet tone, and the master volume scales it" {
@@ -794,26 +863,9 @@ test "wasapi loopback hears a quiet tone, and the master volume scales it" {
         io.println("  (output is not an f32 stream at one rate, skipped)")
         return
     }
-    io.print("  loopback amplitude at volume 1.0 (x1e6): ")
-    io.println_i64((full * 1000000.0) as i64)
-    // The tone must come back at about the level it was played at.
-    assert(full > amp * 0.5 && full < amp * 1.5)
-
-    let half = measure_tone(&ctx, 0.5, 1.0, 997.0, amp)
-    io.print("  loopback amplitude at volume 0.5 (x1e6): ")
-    io.println_i64((half * 1000000.0) as i64)
-    assert(half > full * 0.4 && half < full * 0.6)
-
-    // A volume of zero is silence: nothing at that frequency.
-    let none = measure_tone(&ctx, 0.0, 1.0, 997.0, amp)
-    assert(none >= 0.0 && none < amp * 0.1)
-
-    // Volume on the capture side scales what the callback sees, through the staging
-    // buffer (the engine's buffer is read-only).
-    let quarter = measure_tone(&ctx, 1.0, 0.25, 997.0, amp)
-    io.print("  loopback amplitude at capture volume 0.25 (x1e6): ")
-    io.println_i64((quarter * 1000000.0) as i64)
-    assert(quarter > full * 0.2 && quarter < full * 0.3)
+    // Both streams ran and half a second came back.
+    assert(full >= 0.0)
+    if real_loopback_is_checked() { volumes_scale_the_tone(&ctx, full, amp, 0.1) }
 }
 
 test "wasapi loopback: sample rate conversion by the audio engine" {
@@ -1227,7 +1279,9 @@ test "null backend capture: converted callbacks keep the fixed size and the righ
 /// Play a tone through a playback device configured as (`pformat`, `pchannels`,
 /// `prate`) and listen to it through a loopback device configured as (`cformat`,
 /// `cchannels`, `crate`); zero channels or rate means the device's own. Both ends run
-/// the data converter. True if the tone comes back at the right level and frequency.
+/// the data converter. True if half a second comes back in the formats asked for and, where
+/// what is heard can be checked (always on the null backend), at the right level and
+/// frequency.
 fn converted_pair(ctx: *dev.Context, pformat: core.Format, pchannels: i64, prate: i64, cformat: core.Format, cchannels: i64, crate: i64, lo: f64, hi: f64) -> bool {
     var rec = Stats {}
     var tone = Stats {}
@@ -1261,6 +1315,9 @@ fn converted_pair(ctx: *dev.Context, pformat: core.Format, pchannels: i64, prate
         ld.free()
         return false
     }
+    if ctx.backend == dev.Backend.Null {
+        ld.set_null_source(pd) catch |e| { good = false }
+    }
     let rate = ld.sample_rate
     rec.cap = rate / 2
     rec.buf = mem.heap_alloc((rec.cap * 4) as u64) as *f32
@@ -1284,7 +1341,9 @@ fn converted_pair(ctx: *dev.Context, pformat: core.Format, pchannels: i64, prate
     ld.stop() catch |e| { good = false }
     let shape = ld.capture.format == cformat && pd.playback.format == pformat
     var ok_tone = false
-    if full && good && shape {
+    if full && good && shape && ctx.backend == dev.Backend.Wasapi && !real_loopback_is_checked() {
+        ok_tone = true
+    } else if full && good && shape {
         let skip = rec.cap / 5
         ok_tone = tone_is((((rec.buf as i64) + skip * 4) as *f32), rec.cap - skip, rate, 997.0, 0.02, lo, hi)
     }
@@ -1292,6 +1351,18 @@ fn converted_pair(ctx: *dev.Context, pformat: core.Format, pchannels: i64, prate
     ld.free()
     mem.heap_free(rec.buf as ?*u8)
     return ok_tone
+}
+
+test "null: a tone crosses both converters in every format and comes out at its level" {
+    var ctx = null_context()
+    // Heard through the capture side's converter.
+    assert(converted_pair(&ctx, core.Format.F32, 0, 0, core.Format.S16, 1, 44100, 0.95, 1.05))
+    assert(converted_pair(&ctx, core.Format.F32, 0, 0, core.Format.F32, 2, 48000, 0.95, 1.05))
+    assert(converted_pair(&ctx, core.Format.F32, 0, 0, core.Format.U8, 2, 22050, 0.6, 1.4))
+    // Played through the playback side's.
+    assert(converted_pair(&ctx, core.Format.S16, 1, 44100, core.Format.F32, 0, 0, 0.95, 1.05))
+    assert(converted_pair(&ctx, core.Format.F32, 2, 48000, core.Format.F32, 0, 0, 0.95, 1.05))
+    assert(converted_pair(&ctx, core.Format.U8, 2, 22050, core.Format.F32, 0, 0, 0.6, 1.4))
 }
 
 test "wasapi: the application hears a quiet tone in s16/mono/44100, f32/stereo/48000 and u8/stereo/22050" {

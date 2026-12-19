@@ -21,42 +21,313 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
     if !keep_all_fns {
         prune_unreachable(prog);
     }
-    let read_only: HashMap<GlobalId, &IrGlobal> = prog
-        .globals
-        .iter()
-        .filter(|g| g.read_only)
-        .map(|g| (g.id, g))
-        .collect();
-    for f in &mut prog.functions {
-        use_callers_copy(f);
-        fold_and_optimize(f, &read_only);
-    }
-    if inline_small_functions(prog) {
-        // Inlining can bring an interface value's making and its use into one function, where
-        // the method it calls becomes known.
-        let read_only: HashMap<GlobalId, &IrGlobal> = prog.globals.iter().filter(|g| g.read_only).map(|g| (g.id, g)).collect();
-        for f in &mut prog.functions {
-            fold_and_optimize(f, &read_only);
-        }
-    }
+    crate::inline::walk(prog);
     if !keep_all_fns {
         prune_unreachable(prog);
     }
+    let pure_calls: Vec<Calls> = prog.functions.iter().map(Calls::of).collect();
+    for f in &mut prog.functions {
+        // A value left with one write by this is one the local pass can follow: blocks joined last
+        // of all have copies between them still.
+        remove_dead_writes(f);
+        let defs = count_defs(f);
+        crate::once::once(f, &defs, &|id| pure_calls[id] != Calls::Acts);
+        // With the copies gone, more is seen to be constant or to do nothing.
+        if fold_constants(f, &defs) {
+            cfg_simplify_and_jump_thread(f);
+        }
+        dce_fn(f);
+        crate::joined::drop_cuts(f);
+        crate::joined::join_bytes(f);
+        crate::joined::copy_loops(f);
+        dce_fn(f);
+        if crate::stepped::step_addresses(f) {
+            let defs = count_defs(f);
+            fold_constants(f, &defs);
+            dce_fn(f);
+        }
+    }
     form_tail_calls(prog);
     form_switches(prog);
+    for f in &mut prog.functions {
+        if crate::choices::form_choices(f) {
+            // A value written on both ways before is written once now, and may be forwarded. No two
+            // comparisons are made one: a choice goes by the one just before it.
+            let defs = count_defs(f);
+            forward_copies(f, &defs);
+            dce_fn(f);
+        }
+        share_addresses(f);
+        addresses_beside_uses(f);
+        constants_before_loads(f);
+        crate::layout::go_to_stops(f, &prog.stops);
+        crate::layout::lay_out(f, &prog.stops);
+    }
+}
+
+/// The values that only ever go to say where a load or a store is.
+pub(crate) fn only_addresses(f: &IrFn) -> Vec<bool> {
+    let mut address = vec![true; f.vreg_types.len()];
+    loop {
+        let mut changed = false;
+        for b in &f.blocks {
+            for ins in &b.instrs {
+                crate::codegen::emit::for_each_use(ins, |u| {
+                    let stays = match *ins {
+                        Instr::Load { .. } => true,
+                        Instr::Store { val, .. } => val != u,
+                        Instr::AddImm { dst, .. } | Instr::ShlImm { dst, .. } | Instr::MulImm { dst, .. } => address[dst],
+                        Instr::BinOp { dst, op: BinaryOp::Add, ty: IrTy::I64, .. } => address[dst],
+                        _ => false,
+                    };
+                    changed |= !stays && std::mem::replace(&mut address[u], false);
+                });
+            }
+            crate::codegen::emit::for_each_term_use(&b.term, |u| changed |= std::mem::replace(&mut address[u], false));
+        }
+        if !changed {
+            break;
+        }
+    }
+    address
+}
+
+/// In the working out of an address, add constants last: `(i + 1) * 8 + base` is `i * 8 + base + 8`,
+/// whatever wraps. The load or store takes the constant in, and `i * 8` is the same for `a[i]` and
+/// `a[i + 1]`.
+fn constants_outward(f: &mut IrFn, defs: &[usize]) {
+    let mut address = only_addresses(f);
+    let fits = |v: i64| i32::try_from(v).is_ok();
+    for b in 0..f.blocks.len() {
+        // `x + c`, by its name, while `x` is what it was.
+        let mut sums: HashMap<VReg, (VReg, i64)> = HashMap::new();
+        let mut out: Vec<Instr> = Vec::with_capacity(f.blocks[b].instrs.len());
+        for mut ins in std::mem::take(&mut f.blocks[b].instrs) {
+            let sum = |v: VReg| sums.get(&v).copied();
+            // The same with the constant left out, and what it then comes to.
+            let moved = match ins {
+                Instr::ShlImm { dst, src, shift } if address[dst] => {
+                    sum(src).and_then(|(x, c)| Some((Instr::ShlImm { dst: 0, src: x, shift }, dst, c.checked_mul(1i64.checked_shl(shift as u32)?)?)))
+                }
+                Instr::MulImm { dst, src, imm } if address[dst] => {
+                    sum(src).and_then(|(x, c)| Some((Instr::MulImm { dst: 0, src: x, imm }, dst, c.checked_mul(imm as i64)?)))
+                }
+                Instr::BinOp { dst, op: BinaryOp::Add, lhs, rhs, ty: IrTy::I64, signed } if address[dst] => {
+                    let of = |lhs, rhs| Instr::BinOp { dst: 0, op: BinaryOp::Add, lhs, rhs, ty: IrTy::I64, signed };
+                    sum(rhs).map(|(x, c)| (of(lhs, x), dst, c)).or_else(|| sum(lhs).map(|(x, c)| (of(x, rhs), dst, c)))
+                }
+                Instr::AddImm { dst, src, imm } => {
+                    if let Some((x, c)) = sum(src).filter(|s| fits(s.1 + imm)) {
+                        ins = Instr::AddImm { dst, src: x, imm: c + imm };
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some((mut rest, dst, c)) = moved.filter(|m| fits(m.2)) {
+                f.vreg_types.push(IrTy::I64);
+                address.push(true);
+                let part = f.vreg_types.len() - 1;
+                match &mut rest {
+                    Instr::ShlImm { dst, .. } | Instr::MulImm { dst, .. } | Instr::BinOp { dst, .. } => *dst = part,
+                    _ => unreachable!("made above"),
+                }
+                out.push(rest);
+                ins = Instr::AddImm { dst, src: part, imm: c };
+            }
+            if let Some(d) = instr_def_any(&ins) {
+                sums.retain(|_, s| s.0 != d);
+                sums.remove(&d);
+                if let Instr::AddImm { dst, src, imm } = ins
+                    && src != dst
+                    && defs.get(dst).copied().unwrap_or(1) == 1
+                    && fits(imm)
+                {
+                    sums.insert(dst, (src, imm));
+                }
+            }
+            out.push(ins);
+        }
+        f.blocks[b].instrs = out;
+    }
+}
+
+/// How many loads and stores of one block an address is worked out for once. For fewer, each takes in
+/// the base, the index and what it is shifted by for itself.
+const SHARED_BY: usize = 3;
+
+/// Take a sum that several loads and stores of a block go by for one value, where there are enough of
+/// them: an address with an index is longer, and on some processors takes an instruction that works
+/// on what it loads apart into two.
+fn share_addresses(f: &mut IrFn) {
+    let address = only_addresses(f);
+    let defs = count_defs(f);
+    // A sum by what it is of, a shifted index by the index and its shift; and which writing of each
+    // value that is.
+    type Part = (VReg, u8, u32);
+    for bb in &mut f.blocks {
+        let mut written: HashMap<VReg, u32> = HashMap::new();
+        let mut shifted: HashMap<VReg, Part> = HashMap::new();
+        let mut groups: HashMap<(Part, Part), Vec<usize>> = HashMap::new();
+        for (k, ins) in bb.instrs.iter().enumerate() {
+            let part = |v: VReg| shifted.get(&v).copied().unwrap_or((v, 0, written.get(&v).copied().unwrap_or(0)));
+            match *ins {
+                Instr::ShlImm { dst, src, shift: shift @ 1..=3 } if defs[dst] == 1 => {
+                    let part = (src, shift, written.get(&src).copied().unwrap_or(0));
+                    shifted.insert(dst, part);
+                }
+                Instr::BinOp { dst, op: BinaryOp::Add, lhs, rhs, ty: IrTy::I64, .. } if address[dst] && defs[dst] == 1 => {
+                    let (a, b) = (part(lhs), part(rhs));
+                    groups.entry(if a <= b { (a, b) } else { (b, a) }).or_default().push(k);
+                }
+                _ => {}
+            }
+            if let Some(d) = instr_def_any(ins)
+                && defs[d] != 1
+            {
+                *written.entry(d).or_default() += 1;
+            }
+        }
+        for at in groups.into_values().filter(|at| at.len() >= SHARED_BY) {
+            let first = instr_def_any(&bb.instrs[at[0]]).expect("a sum");
+            for k in &at[1..] {
+                let dst = instr_def_any(&bb.instrs[*k]).expect("a sum");
+                bb.instrs[*k] = Instr::Copy { dst, src: first };
+            }
+        }
+    }
+    let defs = count_defs(f);
+    forward_copies(f, &defs);
+    dce_fn(f);
+}
+
+/// Put the working out of an address just before the one load or store it is for, which then takes it
+/// in (`[base + index * 8 + 16]`). A load that was taken for another leaves addresses behind that
+/// stand before one another.
+fn addresses_beside_uses(f: &mut IrFn) {
+    let uses = crate::codegen::emit::count_uses(f);
+    let defs = count_defs(f);
+    for bb in &mut f.blocks {
+        let mut made_at: HashMap<VReg, usize> = HashMap::new();
+        let mut k = 0;
+        while k < bb.instrs.len() {
+            let addr = match bb.instrs[k] {
+                Instr::Load { addr, .. } => Some(addr),
+                Instr::Store { addr, val, .. } if addr != val => Some(addr),
+                _ => None,
+            };
+            // What makes the address, and what shifts its index: each read once, here.
+            let mut to = k;
+            let mut wanted = addr;
+            while let Some(v) = wanted.take() {
+                let Some(&at) = made_at.get(&v) else { break };
+                let (a, b) = match bb.instrs[at] {
+                    Instr::AddImm { src, .. } => (Some(src), None),
+                    Instr::BinOp { op: BinaryOp::Add, lhs, rhs, ty: IrTy::I64, .. } => (Some(lhs), Some(rhs)),
+                    Instr::ShlImm { src, shift: 1..=3, .. } if to != k => (Some(src), None),
+                    _ => break,
+                };
+                let moves = uses[v] == 1
+                    && defs[v] == 1
+                    && bb.instrs[at + 1..to].iter().all(|i| instr_def_any(i).is_none_or(|d| Some(d) != a && Some(d) != b));
+                if !moves {
+                    break;
+                }
+                if bb.instrs[at + 1..to].iter().any(|i| !i.is_mark()) {
+                    let ins = bb.instrs.remove(at);
+                    bb.instrs.insert(to - 1, ins);
+                    for p in made_at.values_mut() {
+                        if *p > at && *p < to {
+                            *p -= 1;
+                        }
+                    }
+                    made_at.insert(v, to - 1);
+                }
+                to = made_at[&v];
+                // What a constant is added to may have been summed for this alone, and the index in the
+                // sum shifted.
+                let last = matches!(bb.instrs[to], Instr::AddImm { .. });
+                let next = |v: Option<VReg>| {
+                    v.filter(|v| {
+                        made_at.get(v).is_some_and(|&p| match bb.instrs[p] {
+                            Instr::ShlImm { .. } => !last,
+                            Instr::BinOp { op: BinaryOp::Add, .. } => last,
+                            _ => false,
+                        })
+                    })
+                };
+                wanted = next(b).or_else(|| next(a));
+            }
+            if let Some(d) = instr_def_any(&bb.instrs[k]) {
+                made_at.insert(d, k);
+            }
+            k += 1;
+        }
+    }
+}
+
+/// Put a whole-number constant made between a load and what uses the two, as in `a[i] == 7`,
+/// before the load and the working out of its address. The load is then next to its use, where the
+/// emitter makes the two one instruction. The same for the bits of `(a & 7) == 0`.
+fn constants_before_loads(f: &mut IrFn) {
+    let real = |i: &Instr| !i.is_mark();
+    for bb in &mut f.blocks {
+        for k in 1..bb.instrs.len() {
+            let Instr::ConstInt { dst: c, .. } = bb.instrs[k] else { continue };
+            let apart = |i: &Instr| {
+                let mut ok = instr_def_any(i) != Some(c);
+                crate::codegen::emit::for_each_use(i, |u| ok &= u != c);
+                ok
+            };
+            let Some(load) = bb.instrs[..k].iter().rposition(real) else { continue };
+            if !matches!(bb.instrs[load], Instr::Load { .. } | Instr::BinOp { op: BinaryOp::BitAnd, ty: IrTy::I64, .. }) || !apart(&bb.instrs[load]) {
+                continue;
+            }
+            let mut to = load;
+            while let Some(at) = bb.instrs[..to].iter().rposition(real)
+                && matches!(bb.instrs[at], Instr::AddImm { .. } | Instr::ShlImm { .. } | Instr::BinOp { op: BinaryOp::Add, ty: IrTy::I64, .. })
+                && apart(&bb.instrs[at])
+            {
+                to = at;
+            }
+            let constant = bb.instrs.remove(k);
+            bb.instrs.insert(to, constant);
+        }
+    }
+}
+
+/// What a call of a function is to the one that makes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Calls {
+    /// It may do anything, or gives its answer in memory.
+    Acts,
+    /// It gives an answer and does nothing else (`IrFn::pure_fn`).
+    Answers,
+    /// And is sure to: it may be called where it would not have been.
+    AnswersSurely,
+}
+
+impl Calls {
+    pub(crate) fn of(f: &IrFn) -> Calls {
+        match (f.pure_fn && !f.has_sret, f.ends) {
+            (false, _) => Calls::Acts,
+            (true, false) => Calls::Answers,
+            (true, true) => Calls::AnswersSurely,
+        }
+    }
 }
 
 /// Fold reads of read-only data, optimize, and again while folding finds more: optimizing turns
 /// constant indexing (`T[2]`) into constant offsets, and unrolling a loop over read-only data
 /// (a type's plan, M345) makes each copy's reads constant, which a fold then takes.
-fn fold_and_optimize(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGlobal>) {
+pub(crate) fn fold_and_optimize(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGlobal>, calls: &dyn Fn(FnId) -> Calls) {
     fold_read_only_global_loads(f, read_only);
-    optimize_fn(f);
+    optimize_fn(f, calls);
     for _ in 0..4 {
         if !fold_read_only_global_loads(f, read_only) {
             break;
         }
-        optimize_fn(f);
+        optimize_fn(f, calls);
     }
 }
 
@@ -74,7 +345,7 @@ const CALLERS_COPY_MIN: usize = 65;
 /// A function that calls itself keeps its copies. A call to itself in tail position becomes a
 /// jump back to the start that reuses the frame, and it may hand over temporaries of that very
 /// frame; the opening copies are what move them out of the way (see `slots_handed_to_self`).
-fn use_callers_copy(f: &mut IrFn) {
+pub(crate) fn use_callers_copy(f: &mut IrFn) {
     if f.blocks.is_empty() {
         return;
     }
@@ -299,7 +570,7 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
     folded
 }
 
-fn optimize_fn(f: &mut IrFn) {
+fn optimize_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
     // Pass -1: Tail-Call Optimization — turn direct self-tail-recursion into a loop
     tco_fn(f);
 
@@ -312,7 +583,7 @@ fn optimize_fn(f: &mut IrFn) {
     mem2reg_fn(f);
     remove_dead_redefinitions(f);
 
-    optimize_fn_inner(f, true);
+    optimize_fn_inner(f, true, calls);
 }
 
 /// Scalar replacement of aggregates. A slot of up to 64 bytes whose address is only used to
@@ -592,22 +863,10 @@ fn sroa_fn(f: &mut IrFn) -> bool {
     true
 }
 
-fn optimize_fn_inner(f: &mut IrFn, allow_unroll: bool) {
-
-    // Count definitions per vreg so constant folding only folds single-def (SSA) vregs
-    let mut def_count = vec![0usize; f.vreg_types.len()];
-    for &(p, _) in &f.params {
-        def_count[p] += 1;
-    }
-    for bb in &f.blocks {
-        for ins in &bb.instrs {
-            if let Some(d) = instr_def_any(ins) {
-                def_count[d] += 1;
-            }
-        }
-    }
-
-    // Pass 1: Constant folding & algebraic simplification
+/// Work out what constants decide, and write an operation that does nothing, or that a simpler one
+/// does as well, as what it comes to. Gives whether a branch was decided.
+fn fold_constants(f: &mut IrFn, def_count: &[usize]) -> bool {
+    let mut decided = false;
     let mut const_ints: HashMap<VReg, i64> = HashMap::new();
     let mut const_floats: HashMap<VReg, f64> = HashMap::new();
     // Values that are one function's address: a call through one is a call of that function,
@@ -913,6 +1172,13 @@ fn optimize_fn_inner(f: &mut IrFn, allow_unroll: bool) {
                                 BinaryOp::BitOr | BinaryOp::BitXor if a == 0 => {
                                     *ins = Instr::Copy { dst: *dst, src: *rhs };
                                 }
+                                BinaryOp::Sub if a == 0 => {
+                                    *ins = Instr::UnOp { dst: *dst, op: UnaryOp::Neg, src: *rhs, ty: IrTy::I64 };
+                                }
+                                // The same both ways round: on the right it is in the instruction.
+                                BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Eq | BinaryOp::Ne => {
+                                    std::mem::swap(lhs, rhs);
+                                }
                                 _ => {}
                             }
                         } else if lhs == rhs {
@@ -1071,8 +1337,19 @@ fn optimize_fn_inner(f: &mut IrFn, allow_unroll: bool) {
         } = bb.term
             && let Some(&c) = const_ints.get(&cond) {
                 bb.term = Terminator::Jump(if c != 0 { then_bb } else { else_bb });
+                decided = true;
             }
     }
+    decided
+}
+
+fn optimize_fn_inner(f: &mut IrFn, allow_unroll: bool, calls: &dyn Fn(FnId) -> Calls) {
+
+    // Constant folding only folds values with one definition.
+    let def_count = count_defs(f);
+
+    // Pass 1: Constant folding & algebraic simplification
+    fold_constants(f, &def_count);
 
     // Pass 2: Unreachable basic block pruning
     let mut reachable = vec![false; f.blocks.len()];
@@ -1116,8 +1393,12 @@ fn optimize_fn_inner(f: &mut IrFn, allow_unroll: bool) {
     redundant_load_and_dead_store_elim(f, &def_count);
     remove_overwritten_zeroing(f, &def_count);
 
-    // Pass 2.5: Local Value Numbering (CSE) & Copy Propagation within each basic block
-    lvn_cse_and_copy_prop(f, &def_count);
+    // Pass 2.45: A constant added in the middle of an address goes to its end
+    constants_outward(f, &def_count);
+    let def_count = count_defs(f);
+
+    // Pass 2.5: What was done already on every way here, taken for what would do it again
+    crate::once::once(f, &def_count, &|id| calls(id) != Calls::Acts);
 
     // Pass 2.55: Cross-Block Single-Def Copy & Fixed-Point Constant Propagation
     global_copy_and_const_prop(f, &def_count);
@@ -1126,7 +1407,7 @@ fn optimize_fn_inner(f: &mut IrFn, allow_unroll: bool) {
     propagate_branch_conditions_fn(f);
 
     // Pass 2.6: Loop-Invariant Code Motion (hoist pure invariant computations to loop preheaders)
-    licm_fn(f);
+    licm_fn(f, calls);
 
     // Pass 3: Iterative Dead Code Elimination (pure instructions with unused dst)
     dce_fn(f);
@@ -1145,7 +1426,7 @@ fn optimize_fn_inner(f: &mut IrFn, allow_unroll: bool) {
     // Pass 5: Constant-Bound Small Loop Unrolling (<= 8 trips, single-block leaf body), then
     // loops of a known small count whose body is several blocks (M345).
     if allow_unroll && (unroll_small_loops_fn(f) || unroll_known_loops_fn(f)) {
-        optimize_fn_inner(f, false);
+        optimize_fn_inner(f, false, calls);
     }
 }
 
@@ -1198,7 +1479,7 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
     for h in 0..n {
         // The header: `cond = iv < N` and nothing else, branching into the body or out.
         let Terminator::Branch { cond, then_bb: body, else_bb: exit } = f.blocks[h].term else { continue };
-        let real: Vec<&Instr> = f.blocks[h].instrs.iter().filter(|i| !matches!(i, Instr::Pos { .. })).collect();
+        let real: Vec<&Instr> = f.blocks[h].instrs.iter().filter(|i| !i.is_mark()).collect();
         let [Instr::BinOp { dst, op: BinaryOp::Lt, lhs: iv, rhs: bound, .. }] = real.as_slice() else { continue };
         let (iv, bound) = (*iv, *bound);
         if *dst != cond || body == exit || body >= n || exit >= n || def_count[iv] != 2 {
@@ -1247,16 +1528,16 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
             _ => None,
         });
         let Some(Some(start)) = start else { continue };
-        let li = &f.blocks[latch].instrs;
+        let li: Vec<&Instr> = f.blocks[latch].instrs.iter().filter(|i| !i.is_mark()).collect();
         let steps = li.len() >= 2 && matches!(
-            (&li[li.len() - 2], &li[li.len() - 1]),
+            (li[li.len() - 2], li[li.len() - 1]),
             (Instr::AddImm { dst: t, src, imm: 1 }, Instr::Copy { dst: back, src: t2 }) if *src == iv && *back == iv && t == t2
         );
         if !steps || !matches!(f.blocks[latch].term, Terminator::Jump(t) if t == h) {
             continue;
         }
         let trips = limit - start;
-        let size: usize = blocks.iter().map(|&b| f.blocks[b].instrs.len() + 1).sum();
+        let size: usize = blocks.iter().map(|&b| code_len(&f.blocks[b].instrs) + 1).sum();
         if trips <= 0 || trips > MAX_TRIPS || size * trips as usize > MAX_UNROLLED_INSTRS {
             continue;
         }
@@ -1417,7 +1698,7 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
 /// `match` of N arms, which all jump to the block after it from N depths, cost N squared
 /// (BUG 284). Keeping a full set of dominators per block costs the square of the block count
 /// in memory and, on a long chain of branches, its cube in time.
-struct DomTree {
+pub(crate) struct DomTree {
     /// Immediate dominator of each block; `NONE` for block 0 and for unreachable blocks.
     idom: Vec<BlockId>,
     /// Entry and exit times of a walk over the tree: `a` dominates `b` exactly when `b`'s
@@ -1611,17 +1892,17 @@ impl DomTree {
         idom
     }
 
-    fn idom(&self, b: BlockId) -> Option<BlockId> {
+    pub(crate) fn idom(&self, b: BlockId) -> Option<BlockId> {
         (self.idom[b] != Self::NONE).then_some(self.idom[b])
     }
 
     /// Whether every path from block 0 to `b` passes through `a`. A block dominates itself;
     /// an unreachable block dominates nothing and is dominated by nothing.
-    fn reachable(&self, b: BlockId) -> bool {
+    pub(crate) fn reachable(&self, b: BlockId) -> bool {
         self.enter[b] != 0
     }
 
-    fn dominates(&self, a: BlockId, b: BlockId) -> bool {
+    pub(crate) fn dominates(&self, a: BlockId, b: BlockId) -> bool {
         self.enter[a] != 0 && self.enter[b] != 0 && self.enter[a] <= self.enter[b] && self.leave[b] <= self.leave[a]
     }
 }
@@ -2261,22 +2542,104 @@ fn remove_dead_redefinitions(f: &mut IrFn) {
     }
 }
 
-fn dce_fn(f: &mut IrFn) {
+/// Remove what is written to a value that every way on writes again, or leaves, before reading it.
+/// `dce_fn` takes away what nothing reads at all; a value written in several places is read
+/// somewhere, and one of its writes may still be for nothing: the `bool` of an `a && b` on the way
+/// that leaves the test of it out (`thread_known_edges`).
+fn remove_dead_writes(f: &mut IrFn) {
+    let mut defs = vec![0u32; f.vreg_types.len()];
+    for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
+        if let Some(d) = instr_def_any(ins) {
+            defs[d] += 1;
+        }
+    }
+    // Only values written in several places are followed, by a bit each.
+    let mut bit: Vec<Option<usize>> = vec![None; defs.len()];
+    let mut count = 0;
+    for (v, &n) in defs.iter().enumerate() {
+        if n > 1 {
+            bit[v] = Some(count);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let words = count.div_ceil(64);
+    let place: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    // What is read before it is written, from the start of each block on.
+    let mut live_in = vec![vec![0u64; words]; f.blocks.len()];
+    let at_end = |b: &BasicBlock, live_in: &[Vec<u64>]| -> Vec<u64> {
+        let mut live = vec![0u64; words];
+        for t in block_successors(&b.term) {
+            for (a, b) in live.iter_mut().zip(&live_in[place[&t]]) {
+                *a |= *b;
+            }
+        }
+        crate::codegen::emit::for_each_term_use(&b.term, |u| {
+            if let Some(k) = bit[u] {
+                live[k / 64] |= 1 << (k % 64);
+            }
+        });
+        live
+    };
+    // One instruction, backwards: whether what it writes is read.
+    let step = |ins: &Instr, live: &mut [u64]| -> bool {
+        let mut read = true;
+        if let Some(k) = instr_def_any(ins).and_then(|d| bit[d]) {
+            read = live[k / 64] >> (k % 64) & 1 == 1;
+            live[k / 64] &= !(1 << (k % 64));
+        }
+        if read || pure_dst(ins).is_none() {
+            crate::codegen::emit::for_each_use(ins, |u| {
+                if let Some(k) = bit[u] {
+                    live[k / 64] |= 1 << (k % 64);
+                }
+            });
+        }
+        read
+    };
+    loop {
+        let mut changed = false;
+        for i in (0..f.blocks.len()).rev() {
+            let b = &f.blocks[i];
+            let mut live = at_end(b, &live_in);
+            for ins in b.instrs.iter().rev() {
+                step(ins, &mut live);
+            }
+            if live != live_in[i] {
+                live_in[i] = live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for i in 0..f.blocks.len() {
+        let mut live = at_end(&f.blocks[i], &live_in);
+        let mut k = f.blocks[i].instrs.len();
+        while k > 0 {
+            k -= 1;
+            let ins = &f.blocks[i].instrs[k];
+            let pure = pure_dst(ins).is_some();
+            if !step(ins, &mut live) && pure {
+                f.blocks[i].instrs.remove(k);
+            }
+        }
+    }
+}
+
+pub(crate) fn dce_fn(f: &mut IrFn) {
     loop {
         let mut used: HashSet<VReg> = HashSet::new();
         for bb in &f.blocks {
             for ins in &bb.instrs {
                 collect_used_vregs(ins, &mut used);
             }
-            match bb.term {
-                Terminator::Branch { cond, .. } => {
-                    used.insert(cond);
-                }
-                Terminator::Ret(Some((r, _))) => {
-                    used.insert(r);
-                }
-                _ => {}
-            }
+            crate::codegen::emit::for_each_term_use(&bb.term, |u| {
+                used.insert(u);
+            });
         }
         let mut removed = 0usize;
         for bb in &mut f.blocks {
@@ -2304,13 +2667,13 @@ fn dce_fn(f: &mut IrFn) {
     }
 }
 
-/// Resolve a chain of empty trampoline blocks (`instrs.is_empty()` + `Terminator::Jump(next)`),
+/// Resolve a chain of empty trampoline blocks (no code, then `Terminator::Jump(next)`),
 /// stopping safely if a self-loop or empty cycle is encountered.
 fn resolve_trampoline(blocks: &[BasicBlock], mut cur: BlockId) -> BlockId {
     let limit = blocks.len();
     for _ in 0..limit {
         let bb = &blocks[cur];
-        if !bb.instrs.is_empty() {
+        if !no_code(&bb.instrs) {
             break;
         }
         match bb.term {
@@ -2349,7 +2712,7 @@ fn thread_known_branches(f: &mut IrFn) -> bool {
             continue;
         }
         let Terminator::Jump(b) = f.blocks[p].term else { continue };
-        if b == p || f.blocks[b].instrs.len() > MAX_COPIED {
+        if b == p || code_len(&f.blocks[b].instrs) > MAX_COPIED {
             continue;
         }
         let Terminator::Branch { cond, then_bb, else_bb } = f.blocks[b].term else { continue };
@@ -2381,7 +2744,7 @@ fn thread_known_branches(f: &mut IrFn) -> bool {
         }
         // `b`'s instructions with those constants: all must be pure.
         let mut pure = true;
-        for ins in &f.blocks[b].instrs {
+        for ins in f.blocks[b].instrs.iter().filter(|i| !i.is_mark()) {
             let Some(d) = pure_dst(ins) else {
                 pure = false;
                 break;
@@ -2437,7 +2800,132 @@ fn thread_known_branches(f: &mut IrFn) -> bool {
 
 /// The predecessors of each block reachable from block 0 (by edges from reachable blocks), and
 /// the dominator tree.
-fn reachable_preds_and_doms(f: &IrFn) -> (Vec<Vec<BlockId>>, DomTree) {
+/// Send each way out of a branch past a second test whose answer it settles. `a && b` sets a `bool`
+/// to `a`, goes on to `b` where `a` holds, and tests the `bool` where the ways meet again; the way
+/// on which `a` did not hold has the answer already. The block passed over may only set values that
+/// are then constants, which are set before the branch, where nothing on the other way reads them.
+fn thread_known_edges(f: &mut IrFn) -> bool {
+    const MAX_PASSED: usize = 3;
+    let place: HashMap<BlockId, usize> = (0..f.blocks.len()).map(|b| (b, b)).collect();
+    let mut changed = false;
+    let (preds, tree) = reachable_preds_and_doms(f);
+    let heads_loop: Vec<bool> = (0..f.blocks.len()).map(|b| preds[b].iter().any(|&q| tree.dominates(b, q))).collect();
+    for p in 0..f.blocks.len() {
+        // Each way on may be moved as often as there is another test behind the one it passed.
+        for _ in 0..8 {
+            let Terminator::Branch { cond, then_bb, else_bb } = f.blocks[p].term else { break };
+            if then_bb == else_bb {
+                break;
+            }
+            // What is known where the block ends: the constants, and which values are the condition.
+            let mut known: HashMap<VReg, i64> = HashMap::new();
+            let mut is_cond: HashSet<VReg> = HashSet::from([cond]);
+            let mut exact = false;
+            for ins in &f.blocks[p].instrs {
+                let Some(d) = instr_def_any(ins) else { continue };
+                if d == cond {
+                    is_cond = HashSet::from([cond]);
+                    exact = matches!(ins, Instr::BinOp { op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge, .. })
+                        || matches!(ins, Instr::UnOp { op: UnaryOp::Not, .. });
+                    known.remove(&d);
+                    continue;
+                }
+                let same = matches!(ins, Instr::Copy { src, .. } if is_cond.contains(src));
+                let value = match ins {
+                    Instr::ConstInt { val, .. } => Some(*val),
+                    Instr::Copy { src, .. } => known.get(src).copied(),
+                    _ => None,
+                };
+                if same { is_cond.insert(d) } else { is_cond.remove(&d) };
+                match value {
+                    Some(v) => known.insert(d, v),
+                    None => known.remove(&d),
+                };
+            }
+            let mut moved = false;
+            for (to, other, holds) in [(then_bb, else_bb, true), (else_bb, then_bb, false)] {
+                let b = &f.blocks[to];
+                let Terminator::Branch { cond: second, then_bb: yes, else_bb: no } = b.term else { continue };
+                if to == p || heads_loop[to] || code_len(&b.instrs) > MAX_PASSED {
+                    continue;
+                }
+                let mut here = known.clone();
+                // Any number that is not 0 holds; a comparison's is 1. Where which one it is is not
+                // known, only a block that does nothing but ask again is passed.
+                let exactly = !holds || exact;
+                if exactly {
+                    here.extend(is_cond.iter().map(|&v| (v, holds as i64)));
+                } else if !is_cond.contains(&second) || !no_code(&b.instrs) {
+                    continue;
+                }
+                let mut set: Vec<(VReg, Option<i64>)> = Vec::new();
+                let mut pure = true;
+                for ins in b.instrs.iter().filter(|i| !i.is_mark()) {
+                    let Some(d) = pure_dst(ins) else {
+                        pure = false;
+                        break;
+                    };
+                    let value = match ins {
+                        Instr::ConstInt { val, .. } => Some(*val),
+                        Instr::Copy { src, .. } => here.get(src).copied(),
+                        Instr::UnOp { op: UnaryOp::Not, src, ty: IrTy::I64, .. } => here.get(src).map(|&v| i64::from(v == 0)),
+                        _ => None,
+                    };
+                    match value {
+                        Some(v) => here.insert(d, v),
+                        None => here.remove(&d),
+                    };
+                    set.push((d, value));
+                }
+                // What the block itself writes to the condition is what it asks about.
+                let answer = if exactly { here.get(&second).map(|&v| v != 0) } else { Some(true) };
+                let (true, Some(answer)) = (pure, answer) else { continue };
+                let target = if answer { yes } else { no };
+                if target == to {
+                    continue;
+                }
+                // What it sets that is read from there on has to be set all the same.
+                let mut consts: Vec<(VReg, i64)> = Vec::new();
+                let fits = set.iter().all(|&(d, _)| {
+                    let value = here.get(&d).copied();
+                    if !crate::choices::read_from(f, &place, target, d) || consts.iter().any(|&(c, _)| c == d) {
+                        return true;
+                    }
+                    let Some(v) = value else { return false };
+                    consts.push((d, v));
+                    d != cond && !crate::choices::read_from(f, &place, other, d)
+                });
+                if !fits {
+                    continue;
+                }
+                let block = &mut f.blocks[p];
+                // Before the test, so that nothing comes between it and the branch.
+                let test = block.instrs.iter().rposition(|i| !i.is_mark()).filter(|&k| instr_def_any(&block.instrs[k]) == Some(cond));
+                let before_test = test.filter(|&k| {
+                    let mut reads = false;
+                    crate::codegen::emit::for_each_use(&block.instrs[k], |u| reads |= consts.iter().any(|&(d, _)| d == u));
+                    !reads
+                });
+                let at = before_test.unwrap_or(block.instrs.len());
+                block.instrs.splice(at..at, consts.into_iter().map(|(dst, val)| Instr::ConstInt { dst, val }));
+                block.term = if holds {
+                    Terminator::Branch { cond, then_bb: target, else_bb }
+                } else {
+                    Terminator::Branch { cond, then_bb, else_bb: target }
+                };
+                moved = true;
+                break;
+            }
+            if !moved {
+                break;
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(crate) fn reachable_preds_and_doms(f: &IrFn) -> (Vec<Vec<BlockId>>, DomTree) {
     let n = f.blocks.len();
     let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     let mut seen = vec![false; n];
@@ -2471,6 +2959,7 @@ fn cfg_simplify_and_jump_thread(f: &mut IrFn) -> bool {
         return false;
     }
     let mut any_changed = thread_known_branches(f);
+    any_changed |= thread_known_edges(f);
 
     loop {
         let mut changed = false;
@@ -2487,7 +2976,7 @@ fn cfg_simplify_and_jump_thread(f: &mut IrFn) -> bool {
                         changed = true;
                     }
                     // If the resolved target is an empty `Ret` block, inline the `Ret` directly
-                    if f.blocks[resolved].instrs.is_empty() {
+                    if no_code(&f.blocks[resolved].instrs) {
                         if let Terminator::Ret(rv) = f.blocks[resolved].term {
                             changed = true;
                             Terminator::Ret(rv)
@@ -2659,7 +3148,7 @@ fn cfg_simplify_and_jump_thread(f: &mut IrFn) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ExprKey {
+pub(crate) enum ExprKey {
     ConstInt(i64),
     StringAddr(StringId),
     GlobalAddr(usize),
@@ -2678,7 +3167,7 @@ enum ExprKey {
 
 impl ExprKey {
     /// The vregs the expression reads (a vreg read twice is listed twice).
-    fn operands(self) -> impl Iterator<Item = VReg> {
+    pub(crate) fn operands(self) -> impl Iterator<Item = VReg> {
         let (a, b) = match self {
             ExprKey::ConstInt(_)
             | ExprKey::StringAddr(_)
@@ -2699,7 +3188,7 @@ impl ExprKey {
     }
 }
 
-fn expr_key_of(ins: &Instr) -> Option<(VReg, ExprKey)> {
+pub(crate) fn expr_key_of(ins: &Instr) -> Option<(VReg, ExprKey)> {
     let ir_ty_tag = |t: IrTy| match t {
         IrTy::I64 => 0u8,
         IrTy::F32 => 1u8,
@@ -2781,99 +3270,44 @@ fn expr_key_of(ins: &Instr) -> Option<(VReg, ExprKey)> {
 
 /// Local Value Numbering (CSE) & Copy Propagation within each basic block.
 /// Respects non-SSA (multi-def) promoted vregs by invalidating affected table entries on redefinition.
-fn lvn_cse_and_copy_prop(f: &mut IrFn, def_count: &[usize]) {
+/// How many times each value is written, a parameter's arrival among them.
+pub(crate) fn count_defs(f: &IrFn) -> Vec<usize> {
+    let mut defs = vec![0usize; f.vreg_types.len()];
+    for &(p, _) in &f.params {
+        defs[p] += 1;
+    }
+    for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
+        if let Some(d) = instr_def_any(ins) {
+            defs[d] += 1;
+        }
+    }
+    defs
+}
+
+/// Within each block, read what a copy was made from in place of the copy. Nothing is taken for
+/// anything else: a choice goes by the comparison just before it, which must stay the one it names.
+pub(crate) fn forward_copies(f: &mut IrFn, def_count: &[usize]) {
     for bb in &mut f.blocks {
-        if bb.instrs.is_empty() {
-            continue;
-        }
         let mut copies: HashMap<VReg, VReg> = HashMap::new();
-        let mut exprs: HashMap<ExprKey, VReg> = HashMap::new();
-        // Who reads each vreg: the copies made from it and the expressions that use it, so a
-        // redefinition forgets just those. Scanning both tables on every redefinition costs
-        // the square of the block's length.
-        let mut copied_from: HashMap<VReg, Vec<VReg>> = HashMap::new();
-        let mut used_by: HashMap<VReg, Vec<ExprKey>> = HashMap::new();
-
         for ins in &mut bb.instrs {
-            // 1. Rewrite all operand uses through local copy table
             if !copies.is_empty() {
-                let resolve = |mut v: VReg| -> VReg {
-                    for _ in 0..16 {
-                        if let Some(&next) = copies.get(&v) {
-                            if next == v {
-                                break;
-                            }
-                            v = next;
-                        } else {
-                            break;
-                        }
-                    }
-                    v
-                };
-                remap_uses(ins, &resolve);
+                remap_uses(ins, &|v| copies.get(&v).copied().unwrap_or(v));
             }
-
-            // 2. If this instruction redefines a multi-def vreg, invalidate stale copies & CSE entries
             if let Some(d) = instr_def_any(ins)
-                && def_count.get(d).copied().unwrap_or(2) > 1 {
-                    // Only single-def vregs are recorded as a copy or an expression's value,
-                    // so `d` can only be read by entries, never be one.
-                    for dst in copied_from.remove(&d).unwrap_or_default() {
-                        if copies.get(&dst) == Some(&d) {
-                            copies.remove(&dst);
-                        }
-                    }
-                    for key in used_by.remove(&d).unwrap_or_default() {
-                        exprs.remove(&key);
-                    }
-                }
-
-            // 3. Record copies or deduplicate pure expressions (only for single-def SSA destinations)
-            if let Instr::Copy { dst, src } = *ins {
-                if dst != src && def_count.get(dst).copied().unwrap_or(2) == 1 {
-                    copies.insert(dst, src);
-                    copied_from.entry(src).or_default().push(dst);
-                }
-                continue;
+                && def_count[d] != 1
+            {
+                copies.retain(|_, from| *from != d);
             }
-            if let Some((dst, key)) = expr_key_of(ins)
-                && def_count.get(dst).copied().unwrap_or(2) == 1 {
-                    if let Some(&existing) = exprs.get(&key) {
-                        if existing != dst {
-                            *ins = Instr::Copy { dst, src: existing };
-                            copies.insert(dst, existing);
-                            copied_from.entry(existing).or_default().push(dst);
-                            continue;
-                        }
-                    } else {
-                        exprs.insert(key, dst);
-                        for v in key.operands() {
-                            used_by.entry(v).or_default().push(key);
-                        }
-                    }
-                }
+            if let Instr::Copy { dst, src } = *ins
+                && dst != src
+                && def_count[dst] == 1
+            {
+                copies.insert(dst, src);
+            }
         }
-
-        // Rewrite terminator uses through local copy table
-        if !copies.is_empty() {
-            let resolve = |mut v: VReg| -> VReg {
-                for _ in 0..16 {
-                    if let Some(&next) = copies.get(&v) {
-                        if next == v {
-                            break;
-                        }
-                        v = next;
-                    } else {
-                        break;
-                    }
-                }
-                v
-            };
-            match &mut bb.term {
-                Terminator::Branch { cond, .. } => *cond = resolve(*cond),
-                Terminator::Ret(Some((r, _))) => *r = resolve(*r),
-                _ => {}
-            }
+        match &mut bb.term {
+            Terminator::Branch { cond: v, .. } | Terminator::Ret(Some((v, _))) => *v = copies.get(v).copied().unwrap_or(*v),
+            _ => {}
         }
     }
 }
@@ -2914,6 +3348,7 @@ fn pure_dst(ins: &Instr) -> Option<VReg> {
         | Instr::IntToFloat { dst, .. }
         | Instr::FloatToInt { dst, .. }
         | Instr::FloatCast { dst, .. }
+        | Instr::Select { dst, .. }
         | Instr::Trunc { dst, .. } => Some(*dst),
         Instr::BinOp { dst, op, .. } if !matches!(op, BinaryOp::Div | BinaryOp::Mod) => Some(*dst),
         _ => None,
@@ -2961,6 +3396,7 @@ fn collect_used_vregs(ins: &Instr, used: &mut HashSet<VReg>) {
             used.insert(*lhs);
             used.insert(*rhs);
         }
+        Instr::Select { cond, yes, no, .. } => used.extend([*cond, *yes, *no]),
         Instr::Call { args, .. } | Instr::CallExtern { args, .. } => {
             for &(r, _) in args {
                 used.insert(r);
@@ -3099,12 +3535,13 @@ fn prune_unreachable(prog: &mut IrProgram) {
     }
     // `std.trace.stop`, which the line table is filled for (BUG 241); gone when nothing stops.
     prog.trace_stop = prog.trace_stop.and_then(|s| fn_remap.get(&s).copied());
+    prog.stops = prog.stops.iter().filter_map(|s| fn_remap.get(s).copied()).collect();
     prog.functions = new_fns;
     prog.externs = new_exts;
     prog.globals = new_globals;
 }
 
-fn instr_def_any(ins: &Instr) -> Option<VReg> {
+pub(crate) fn instr_def_any(ins: &Instr) -> Option<VReg> {
     match ins {
         Instr::ConstInt { dst, .. }
         | Instr::ConstFloat { dst, .. }
@@ -3125,6 +3562,7 @@ fn instr_def_any(ins: &Instr) -> Option<VReg> {
         | Instr::IntToFloat { dst, .. }
         | Instr::FloatToInt { dst, .. }
         | Instr::FloatCast { dst, .. }
+        | Instr::Select { dst, .. }
         | Instr::Trunc { dst, .. } => Some(*dst),
         Instr::Call { dst, .. }
         | Instr::CallExtern { dst, .. }
@@ -3151,6 +3589,9 @@ fn tco_fn(f: &mut IrFn) {
         if !ends_in_self_tail_call(f, bi) {
             continue;
         }
+        while f.blocks[bi].instrs.last().is_some_and(Instr::is_mark) {
+            f.blocks[bi].instrs.pop();
+        }
         let Some(Instr::Call { args, .. }) = f.blocks[bi].instrs.pop() else {
             unreachable!()
         };
@@ -3160,7 +3601,7 @@ fn tco_fn(f: &mut IrFn) {
 
 /// Whether block `bi` ends by calling the function itself and returning what the call gave.
 fn ends_in_self_tail_call(f: &IrFn, bi: usize) -> bool {
-    match (f.blocks[bi].instrs.last(), &f.blocks[bi].term) {
+    match (last_code(&f.blocks[bi].instrs), &f.blocks[bi].term) {
         (
             Some(Instr::Call {
                 dst, fn_id, args, ..
@@ -3433,6 +3874,11 @@ fn form_tail_calls(prog: &mut IrProgram) {
             let Some((ci, target, args)) = tail_call_site(f, bi, &index_of, &sigs) else {
                 continue;
             };
+            // What stops the program and writes its stack never returns: nothing would be gained,
+            // and this function would not be in the stack it writes.
+            if matches!(target, TailTarget::Direct(to) if Some(to) == prog.trace_stop) {
+                continue;
+            }
             f.blocks[bi].instrs.truncate(ci);
             if target == TailTarget::Direct(f.id) {
                 jump_to_entry_with_args(f, bi, &args, entry);
@@ -3457,7 +3903,7 @@ fn tail_call_site(
 ) -> Option<TailSite> {
     let bb = &f.blocks[bi];
     let mut ci = bb.instrs.len();
-    while ci > 0 && matches!(bb.instrs[ci - 1], Instr::Copy { .. }) {
+    while ci > 0 && (bb.instrs[ci - 1].is_mark() || matches!(bb.instrs[ci - 1], Instr::Copy { .. })) {
         ci -= 1;
     }
     let call = bb.instrs.get(ci.checked_sub(1)?)?;
@@ -3487,7 +3933,7 @@ fn tail_call_site(
     // Follow the copies after the call, then any jumps through copy-only blocks, to the return.
     let mut alias: HashSet<VReg> = dst.into_iter().collect();
     let mut follow = |instrs: &[Instr]| -> bool {
-        for ins in instrs {
+        for ins in instrs.iter().filter(|i| !i.is_mark()) {
             let Instr::Copy { dst, src } = ins else {
                 return false;
             };
@@ -3772,7 +4218,7 @@ fn mem2reg_fn(f: &mut IrFn) {
     }
 }
 
-fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
+pub(crate) fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
     match ins {
         Instr::Pos { .. }
         | Instr::ConstInt { .. }
@@ -3796,6 +4242,11 @@ fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
             *src = resolve(*src);
         }
         Instr::Load { addr, .. } => *addr = resolve(*addr),
+        Instr::Select { cond, yes, no, .. } => {
+            for v in [cond, yes, no] {
+                *v = resolve(*v);
+            }
+        }
         Instr::Store { addr, val, .. } => {
             *addr = resolve(*addr);
             *val = resolve(*val);
@@ -3830,292 +4281,21 @@ fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
 
 /// The number of instructions in `instrs` that are code: a statement's position mark
 /// (`Instr::Pos`) is not, so a `--debug` build makes the same size decisions as a release one.
-fn code_len(instrs: &[Instr]) -> usize {
-    instrs.iter().filter(|i| !matches!(i, Instr::Pos { .. })).count()
+pub(crate) fn code_len(instrs: &[Instr]) -> usize {
+    instrs.iter().filter(|i| !i.is_mark()).count()
 }
 
-fn is_inline_candidate(f: &IrFn, exit_process: Option<ExternId>, trace_stop: Option<FnId>) -> bool {
-    // Eligible if:
-    // - 1..=6 basic blocks, not main, non-recursive
-    // - Single-block: <= 24 instructions
-    // - Multi-block: <= 20 total instructions, strictly acyclic (no loops / back-edges), no calls
-    // A block that stops the program (`panic`, `unreachable`, a failed check: it ends by
-    // calling ExitProcess) is cold: its calls are allowed and its size counts only toward a
-    // larger limit, so a checked accessor (load, test, return) inlines like a plain one.
-    if f.blocks.is_empty() || f.blocks.len() > 6 || f.name == "main" {
-        return false;
-    }
-    let multi = f.blocks.len() > 1;
-    let max_instrs = if multi { 20 } else { 24 };
-    let mut total_instrs = 0usize;
-    let mut cold_instrs = 0usize;
-    let mut has_ret = false;
-    for bb in &f.blocks {
-        // A `--debug` program stops through `std.trace.stop`, which ends with ExitProcess.
-        let stops = match bb.instrs.last() {
-            Some(Instr::CallExtern { extern_id, .. }) => exit_process.is_some() && Some(*extern_id) == exit_process,
-            Some(Instr::Call { fn_id, .. }) => trace_stop.is_some() && Some(*fn_id) == trace_stop,
-            _ => false,
-        };
-        if stops && multi {
-            cold_instrs += code_len(&bb.instrs);
-            if cold_instrs > 40 {
-                return false;
-            }
-            if matches!(bb.term, Terminator::Ret(_)) {
-                has_ret = true;
-            }
-            continue;
-        }
-        total_instrs += code_len(&bb.instrs);
-        if total_instrs > max_instrs {
-            return false;
-        }
-        match bb.term {
-            Terminator::Ret(_) => has_ret = true,
-            Terminator::TailCall { .. } | Terminator::Switch { .. } => return false,
-            Terminator::Jump(t) => {
-                if t <= bb.id {
-                    return false; // disallow loops (back-edges)
-                }
-            }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if then_bb <= bb.id || else_bb <= bb.id {
-                    return false; // disallow loops (back-edges)
-                }
-            }
-            Terminator::None => {
-                if !bb.instrs.is_empty() {
-                    return false;
-                }
-            }
-        }
-        for ins in &bb.instrs {
-            match ins {
-                Instr::Call { fn_id, .. } if (*fn_id == f.id || multi) => {
-                    return false;
-                }
-                Instr::CallExtern { .. } | Instr::CallIndirect { .. } if multi => {
-                    return false;
-                }
-                _ => {}
-            }
-        }
-    }
-    has_ret
+/// The last instruction of a block that is code.
+pub(crate) fn last_code(instrs: &[Instr]) -> Option<&Instr> {
+    instrs.iter().rev().find(|i| !i.is_mark())
 }
 
-fn inline_small_functions(prog: &mut IrProgram) -> bool {
-    let exit_process = prog.externs.iter().find(|e| e.name == "ExitProcess").map(|e| e.id);
-    let candidates: HashMap<FnId, IrFn> = prog
-        .functions
-        .iter()
-        .filter(|f| is_inline_candidate(f, exit_process, prog.trace_stop))
-        .map(|f| (f.id, f.clone()))
-        .collect();
-    if candidates.is_empty() {
-        return false;
-    }
-
-    let mut any_inlined = false;
-    for caller in &mut prog.functions {
-        // The position of the caller's statement being read, for the code inlined into it. A
-        // block starts in the statement its predecessor ended in, not the one the block before
-        // it in the list did (BUG 355): a call after a run-time check's branch was given the
-        // line of an earlier statement's check. Blocks added below start where they were split.
-        let mut starts_in: Vec<Option<(u32, u32)>> = crate::ir::positions_at_block_starts(caller)
-            .into_iter()
-            .map(|p| p.map(|(file, line, _, called_from)| called_from.unwrap_or((file, line))))
-            .collect();
-        let mut here: Option<(u32, u32)> = None;
-        let mut bi = 0;
-        while bi < caller.blocks.len() {
-            if caller.blocks.len() >= 256 {
-                break;
-            }
-            if let Some(Some(at)) = starts_in.get(bi) {
-                here = Some(*at);
-            }
-            let mut did_split = false;
-
-            // Fast path: scan block for either single-block inline (in-place) or first multi-block inline
-            let mut new_instrs = Vec::with_capacity(caller.blocks[bi].instrs.len());
-            let old_instrs = std::mem::take(&mut caller.blocks[bi].instrs);
-            let mut iter = old_instrs.into_iter();
-            while let Some(ins) = iter.next() {
-                if let Instr::Pos { file, line, called_from, .. } = ins {
-                    here = Some(called_from.unwrap_or((file, line)));
-                }
-                if let Instr::Call {
-                    dst: call_dst,
-                    fn_id,
-                    ref args,
-                    ..
-                } = ins
-                    && fn_id != caller.id
-                        && let Some(callee) = candidates.get(&fn_id)
-                            && args.len() == callee.params.len() {
-                                if callee.blocks.len() == 1
-                                    && matches!(callee.blocks[0].term, Terminator::Ret(_))
-                                {
-                                    any_inlined = true;
-                                    let slot_base = caller.slots.len();
-                                    for s in &callee.slots {
-                                        let new_id = caller.slots.len();
-                                        caller.slots.push(StackSlot {
-                                            id: new_id,
-                                            size: s.size,
-                                            align: s.align,
-                                            name: s.name.clone(),
-                                            // An inlined function's locals stay visible.
-                                            local: s.local.clone(),
-                                        });
-                                    }
-                                    let mut vmap = vec![0usize; callee.vreg_types.len()];
-                                    let mut is_param = vec![false; callee.vreg_types.len()];
-                                    for ((pv, _), (av, _)) in callee.params.iter().zip(args.iter())
-                                    {
-                                        vmap[*pv] = *av;
-                                        is_param[*pv] = true;
-                                    }
-                                    for (cv, &ty) in callee.vreg_types.iter().enumerate() {
-                                        if !is_param[cv] {
-                                            let nv = caller.vreg_types.len();
-                                            caller.vreg_types.push(ty);
-                                            vmap[cv] = nv;
-                                        }
-                                    }
-                                    let map_v = |v: VReg| vmap[v];
-                                    for cins in &callee.blocks[0].instrs {
-                                        let mut cloned = cins.clone();
-                                        remap_uses(&mut cloned, &map_v);
-                                        remap_def_and_slot(&mut cloned, &map_v, slot_base);
-                                        if let Instr::Pos { called_from, .. } = &mut cloned {
-                                            *called_from = here;
-                                        }
-                                        new_instrs.push(cloned);
-                                    }
-                                    if let (Some(cd), Terminator::Ret(Some((rv, _)))) =
-                                        (call_dst, &callee.blocks[0].term)
-                                    {
-                                        new_instrs.push(Instr::Copy {
-                                            dst: cd,
-                                            src: map_v(*rv),
-                                        });
-                                    }
-                                    continue;
-                                } else {
-                                    // Multi-block inline: split caller block and remap callee CFG
-                                    did_split = true;
-                                    let suffix: Vec<Instr> = iter.collect();
-                                    caller.blocks[bi].instrs = std::mem::take(&mut new_instrs);
-                                    let orig_term = std::mem::replace(
-                                        &mut caller.blocks[bi].term,
-                                        Terminator::None,
-                                    );
-
-                                    any_inlined = true;
-                                    let slot_base = caller.slots.len();
-                                    for s in &callee.slots {
-                                        let new_id = caller.slots.len();
-                                        caller.slots.push(StackSlot {
-                                            id: new_id,
-                                            size: s.size,
-                                            align: s.align,
-                                            name: s.name.clone(),
-                                            // An inlined function's locals stay visible.
-                                            local: s.local.clone(),
-                                        });
-                                    }
-                                    let mut vmap = vec![0usize; callee.vreg_types.len()];
-                                    let mut is_param = vec![false; callee.vreg_types.len()];
-                                    for ((pv, _), (av, _)) in callee.params.iter().zip(args.iter())
-                                    {
-                                        vmap[*pv] = *av;
-                                        is_param[*pv] = true;
-                                    }
-                                    for (cv, &ty) in callee.vreg_types.iter().enumerate() {
-                                        if !is_param[cv] {
-                                            let nv = caller.vreg_types.len();
-                                            caller.vreg_types.push(ty);
-                                            vmap[cv] = nv;
-                                        }
-                                    }
-                                    let map_v = |v: VReg| vmap[v];
-
-                                    let block_base = caller.blocks.len();
-                                    let cont_bb = block_base + callee.blocks.len();
-                                    caller.blocks[bi].term = Terminator::Jump(block_base);
-
-                                    for (ci, cbb) in callee.blocks.iter().enumerate() {
-                                        let mut cloned_instrs =
-                                            Vec::with_capacity(cbb.instrs.len() + 1);
-                                        for cins in &cbb.instrs {
-                                            let mut cloned = cins.clone();
-                                            remap_uses(&mut cloned, &map_v);
-                                            remap_def_and_slot(&mut cloned, &map_v, slot_base);
-                                        if let Instr::Pos { called_from, .. } = &mut cloned {
-                                            *called_from = here;
-                                        }
-                                            cloned_instrs.push(cloned);
-                                        }
-                                        let new_term = match &cbb.term {
-                                            Terminator::None => Terminator::None,
-                                            Terminator::Jump(t) => Terminator::Jump(block_base + *t),
-                                            Terminator::Branch {
-                                                cond,
-                                                then_bb,
-                                                else_bb,
-                                            } => Terminator::Branch {
-                                                cond: map_v(*cond),
-                                                then_bb: block_base + *then_bb,
-                                                else_bb: block_base + *else_bb,
-                                            },
-                                            Terminator::Ret(opt_v) => {
-                                                if let (Some(cd), Some((rv, _))) = (call_dst, opt_v)
-                                                {
-                                                    cloned_instrs.push(Instr::Copy {
-                                                        dst: cd,
-                                                        src: map_v(*rv),
-                                                    });
-                                                }
-                                                Terminator::Jump(cont_bb)
-                                            }
-                                            Terminator::TailCall { .. } | Terminator::Switch { .. } => unreachable!(
-                                                "is_inline_candidate rejects functions ending in a tail call or a switch"
-                                            ),
-                                        };
-                                        caller.blocks.push(BasicBlock {
-                                            id: block_base + ci,
-                                            instrs: cloned_instrs,
-                                            term: new_term,
-                                        });
-                                    }
-
-                                    caller.blocks.push(BasicBlock {
-                                        id: cont_bb,
-                                        instrs: suffix,
-                                        term: orig_term,
-                                    });
-                                    // The callee's blocks and the rest of this one start at the call.
-                                    starts_in.resize(caller.blocks.len(), here);
-                                    break;
-                                }
-                            }
-                new_instrs.push(ins);
-            }
-            if !did_split {
-                caller.blocks[bi].instrs = new_instrs;
-            }
-            bi += 1;
-        }
-    }
-    any_inlined
+/// Whether a block holds no code of its own: nothing, or only where statements start.
+fn no_code(instrs: &[Instr]) -> bool {
+    instrs.iter().all(Instr::is_mark)
 }
 
-fn remap_def_and_slot(ins: &mut Instr, map_v: &impl Fn(VReg) -> VReg, slot_base: usize) {
+pub(crate) fn remap_def_and_slot(ins: &mut Instr, map_v: &impl Fn(VReg) -> VReg, slot_base: usize) {
     match ins {
         Instr::SlotAddr { dst, slot } => {
             *dst = map_v(*dst);
@@ -4139,6 +4319,7 @@ fn remap_def_and_slot(ins: &mut Instr, map_v: &impl Fn(VReg) -> VReg, slot_base:
         | Instr::IntToFloat { dst, .. }
         | Instr::FloatToInt { dst, .. }
         | Instr::FloatCast { dst, .. }
+        | Instr::Select { dst, .. }
         | Instr::Trunc { dst, .. } => {
             *dst = map_v(*dst);
         }
@@ -4160,7 +4341,7 @@ enum MemKey {
     Ptr(VReg),
 }
 
-fn mem_size_tag(size: MemSize) -> u8 {
+pub(crate) fn mem_size_tag(size: MemSize) -> u8 {
     match size {
         MemSize::B1 => 1,
         MemSize::B2 => 2,
@@ -4171,7 +4352,7 @@ fn mem_size_tag(size: MemSize) -> u8 {
     }
 }
 
-fn mem_size_bytes(size: MemSize) -> i64 {
+pub(crate) fn mem_size_bytes(size: MemSize) -> i64 {
     match size {
         MemSize::B1 => 1,
         MemSize::B2 => 2,
@@ -4391,6 +4572,10 @@ fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
                 | Instr::FloatCast { src, .. }
                 | Instr::Trunc { src, .. } => {
                     mark_if_slot(*src, &slot_loc, &mut escaped_slots);
+                }
+                Instr::Select { yes, no, .. } => {
+                    mark_if_slot(*yes, &slot_loc, &mut escaped_slots);
+                    mark_if_slot(*no, &slot_loc, &mut escaped_slots);
                 }
                 Instr::ConstInt { .. }
                 | Instr::ConstFloat { .. }
@@ -4703,8 +4888,7 @@ fn remove_overwritten_zeroing(f: &mut IrFn, def_count: &[usize]) {
             // The stores that fill a value follow its zeroing closely: 64 one-byte fields take
             // about 200 instructions. Looking further would cost the square of the block's
             // length when padding is never written, and keeping a zeroing is always safe.
-            let window = (k + 1 + 256).min(bb.instrs.len());
-            for later in &bb.instrs[k + 1..window] {
+            for later in bb.instrs[k + 1..].iter().filter(|i| !i.is_mark()).take(256) {
                 // The base must still hold the same address.
                 if instr_def_any(later) == Some(zb) {
                     break;
@@ -4808,6 +4992,7 @@ fn is_worth_hoisting(ins: &Instr) -> bool {
             | Instr::GlobalAddr { .. }
             | Instr::FnAddr { .. }
             | Instr::ExternAddr { .. }
+            | Instr::Call { .. }
     )
 }
 
@@ -4816,7 +5001,7 @@ fn is_worth_hoisting(ins: &Instr) -> bool {
 /// instructions whose operands are loop-invariant and dominate the loop header,
 /// and hoists non-trivial computations (plus their invariant operand defs) into
 /// a dedicated or existing preheader block.
-fn licm_fn(f: &mut IrFn) {
+fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
     let n = f.blocks.len();
     if n < 2 {
         return;
@@ -4898,18 +5083,18 @@ fn licm_fn(f: &mut IrFn) {
     let mut loops: Vec<(usize, HashSet<usize>)> = loops_by_header.into_iter().collect();
     loops.sort_by_key(|(h, body)| (body.len(), *h));
 
-    // Global VReg def counts and defining block (params defined in entry block 0)
+    // How many times each value is written, and in which blocks (parameters in block 0).
     let mut def_count = vec![0usize; f.vreg_types.len()];
-    let mut def_block: Vec<Option<usize>> = vec![None; f.vreg_types.len()];
+    let mut def_blocks: Vec<Vec<usize>> = vec![Vec::new(); f.vreg_types.len()];
     for &(p, _) in &f.params {
         def_count[p] += 1;
-        def_block[p] = Some(0);
+        def_blocks[p].push(0);
     }
     for (bi, bb) in f.blocks.iter().enumerate() {
         for ins in &bb.instrs {
             if let Some(d) = instr_def_any(ins) {
                 def_count[d] += 1;
-                def_block[d] = Some(bi);
+                def_blocks[d].push(bi);
             }
         }
     }
@@ -4945,11 +5130,20 @@ fn licm_fn(f: &mut IrFn) {
         let mut body_sorted: Vec<usize> = body.iter().copied().collect();
         body_sorted.sort_unstable();
 
+        // The blocks every turn passes: those over each block that goes back to the header.
+        let back: Vec<usize> = preds[header].iter().copied().filter(|p| body.contains(p)).collect();
+        let turns_through = |b: usize| back.iter().all(|&p| doms.dominates(b, p));
+
         loop {
             let mut progress = false;
             for &bi in &body_sorted {
                 for (ii, ins) in f.blocks[bi].instrs.iter().enumerate() {
-                    let Some(dst) = pure_dst(ins) else {
+                    // A call is made once before the loop only where every turn makes it.
+                    let called = match *ins {
+                        Instr::Call { dst, fn_id, .. } if calls(fn_id) == Calls::AnswersSurely && turns_through(bi) => dst,
+                        _ => None,
+                    };
+                    let Some(dst) = pure_dst(ins).or(called) else {
                         continue;
                     };
                     if def_count[dst] != 1 || invariant_vregs.contains(&dst) {
@@ -4961,8 +5155,9 @@ fn licm_fn(f: &mut IrFn) {
                         if loop_defs.contains(&u) {
                             invariant_vregs.contains(&u)
                         } else {
-                            // Operand defined outside loop: verify its def block dominates header
-                            def_block[u].map(|db| db < n && doms.dominates(db, header)).unwrap_or(false)
+                            // Written nowhere in the loop, and on every way to it: the count of a
+                            // loop round this one is, though it is written twice.
+                            def_blocks[u].iter().any(|&db| db < n && doms.dominates(db, header))
                         }
                     });
                     if all_ok {
@@ -5052,7 +5247,7 @@ fn licm_fn(f: &mut IrFn) {
         }
         for ins in &hoisted_instrs {
             if let Some(d) = instr_def_any(ins) {
-                def_block[d] = Some(preheader);
+                def_blocks[d] = vec![preheader];
             }
         }
         f.blocks[preheader].instrs.extend(hoisted_instrs);
@@ -5516,7 +5711,7 @@ impl SwitchFacts {
         let Terminator::Branch { cond, then_bb, else_bb } = bb.term else {
             return None;
         };
-        let (last, before) = bb.instrs.split_last()?;
+        let (last, before) = bb.instrs[..=bb.instrs.iter().rposition(|i| !i.is_mark())?].split_last()?;
         let Instr::BinOp { dst, op, lhs, rhs, ty: IrTy::I64, signed } = *last else {
             return None;
         };
@@ -5524,7 +5719,7 @@ impl SwitchFacts {
             return None;
         }
         if !head {
-            let only_constants = before.iter().all(|i| matches!(i, Instr::ConstInt { .. }));
+            let only_constants = before.iter().all(|i| i.is_mark() || matches!(i, Instr::ConstInt { .. }));
             let all_local = bb.instrs.iter().filter_map(instr_def_any).all(|d| {
                 matches!(self.use_site[d], UseSite::Unused) || self.use_site[d] == UseSite::One(bb.id)
             });
@@ -5615,7 +5810,8 @@ fn form_switches_fn(f: &mut IrFn, globals: &mut Vec<IrGlobal>) {
         }
         // The head's compare goes when its ending was its only reader.
         if facts.use_site[first_cond(&f.blocks[head])] == UseSite::One(head) {
-            f.blocks[head].instrs.pop();
+            let at = f.blocks[head].instrs.iter().rposition(|i| !i.is_mark()).expect("the test");
+            f.blocks[head].instrs.remove(at);
         }
         let before = f.blocks.len();
         let (instrs, term) = build_dispatch(f, &mut vt, first.x, &segs);
@@ -5912,7 +6108,7 @@ fn constant_block(bb: &BasicBlock, use_site: &[UseSite]) -> Option<ConstBlock> {
         _ => true,
     };
     let mut env: Vec<(VReg, Konst)> = Vec::new();
-    for ins in &bb.instrs {
+    for ins in bb.instrs.iter().filter(|i| !i.is_mark()) {
         let (dst, k) = match *ins {
             Instr::ConstInt { dst, val } => (dst, Konst::Int(val)),
             Instr::ConstFloat { dst, val } => (dst, Konst::Float(val.to_bits())),
@@ -6100,7 +6296,7 @@ fn value_lookup(
 }
 
 /// The blocks control can reach, in reverse postorder.
-fn reverse_postorder(f: &IrFn) -> Vec<BlockId> {
+pub(crate) fn reverse_postorder(f: &IrFn) -> Vec<BlockId> {
     let n = f.blocks.len();
     let mut seen = vec![false; n];
     let mut order = Vec::with_capacity(n);
@@ -6133,7 +6329,7 @@ fn block_successors(term: &Terminator) -> Vec<BlockId> {
 }
 
 /// Leave blocks nothing reaches any more empty, which codegen skips.
-fn empty_unreachable_blocks(f: &mut IrFn) {
+pub(crate) fn empty_unreachable_blocks(f: &mut IrFn) {
     let mut reached = vec![false; f.blocks.len()];
     for b in reverse_postorder(f) {
         reached[b] = true;
@@ -6169,6 +6365,8 @@ mod tests {
             term: Terminator::Ret(Some((2, IrTy::I64))),
         });
         IrFn {
+pure_fn: false,
+            ends: false,
             id: 0,
             name: "f".into(),
             params: vec![(0, IrTy::I64)],
