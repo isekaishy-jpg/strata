@@ -94,6 +94,7 @@ fn coverage_pass(ir: &mut IrProgram, ours: &BTreeSet<String>, points: &Mutex<Vec
         size: n.max(8),
         init_bytes: vec![0; n.max(8)],
         init_str: None,
+        init_strs: Vec::new(),
         init_fns: Vec::new(),
         init_self: Vec::new(),
         read_only: false,

@@ -48,7 +48,7 @@ fn each_test_runs_on_its_own_and_gets_its_own_result() {
         err.contains("rails memory: test \"past the end\" ... finding: the program writes 1 byte at offset 4 of a heap block, which has 4; it was made in raw (t.str:7)\n    in __strata_test_"),
         "{err}"
     );
-    assert!(err.contains("    replay: strata rails --memory --test \"past the end\" t.str\n"), "{err}");
+    assert!(err.contains("    replay: strata rails --memory --exact --test \"past the end\" t.str\n"), "{err}");
     assert!(err.contains("rails memory: test \"its own assert\" ... failed: n: 3\n") || err.contains("rails memory: test \"its own assert\" ... failed: t.str:20: assert(n == 4) failed"), "{err}");
     assert!(err.contains("rails memory: test \"a stop it expects\" ... ok\n"), "{err}");
     // A leak made many times at one place is one line.
@@ -73,7 +73,7 @@ fn json_gives_tools_the_same_report() {
     let j = out.trim();
     assert!(j.starts_with("{\"file\":\"t.str\",\"checks\":[\"memory\"],\"runs\":[{\"test\":\"sound\",\"status\":\"ok\",\"leaks\":[],\"not_checked\":[],\"instructions\":"), "{j}");
     assert!(j.contains("{\"test\":\"past the end\",\"status\":\"finding\",\"finding\":\"writes 1 byte at offset 4 of a heap block, which has 4; it was made in raw (t.str:7)\",\"stack\":[{\"function\":"), "{j}");
-    assert!(j.contains("\"replay\":\"strata rails --memory --test \\\"past the end\\\" t.str\""), "{j}");
+    assert!(j.contains("\"replay\":\"strata rails --memory --exact --test \\\"past the end\\\" t.str\""), "{j}");
     assert!(j.contains("\"leaks\":[{\"what\":\"a heap block\",\"size\":24,\"count\":3,\"made\":{\"function\":\"raw\",\"file\":\"t.str\",\"line\":7"), "{j}");
     assert_eq!(j.lines().count(), 1);
     // A program's output stays out of the JSON.

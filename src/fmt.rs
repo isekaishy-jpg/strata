@@ -1,7 +1,7 @@
 //! Canonical AST-based formatter for Strata source files (`strata fmt`).
 
 use crate::ast::*;
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, Span};
 use crate::lexer::{Comment, Lexer};
 use crate::parser::Parser;
 
@@ -12,7 +12,7 @@ pub fn format_source(src: &str, file_name: &str) -> Result<String, Diagnostic> {
 
 fn format_source_here(src: &str, file_name: &str) -> Result<String, Diagnostic> {
     let (tokens, comments) = Lexer::new(src, 0, file_name).tokenize_with_comments()?;
-    let ast = Parser::new(tokens, file_name).parse_module()?;
+    let (ast, parens) = Parser::new(tokens, file_name).parse_module_with_parens()?;
     let mut line_starts = vec![0usize];
     line_starts.extend(src.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(i, _)| i + 1));
     let mut f = Formatter {
@@ -20,8 +20,10 @@ fn format_source_here(src: &str, file_name: &str) -> Result<String, Diagnostic> 
         indent: 0,
         comments,
         next_comment: 0,
+        flat: 0,
         line_starts,
         src: src.to_string(),
+        parens: parens.into_iter().collect(),
     };
     f.fmt_module(&ast);
     Ok(f.out)
@@ -34,8 +36,10 @@ pub fn format_type(ty: &TypeExpr) -> String {
         indent: 0,
         comments: Vec::new(),
         next_comment: 0,
+        flat: 0,
         line_starts: vec![0],
         src: String::new(),
+        parens: std::collections::HashSet::new(),
     };
     f.fmt_type(ty);
     f.out
@@ -98,6 +102,69 @@ struct Formatter {
     /// The source, for writing literals as they were spelled. Empty when formatting a lone
     /// type, which is then written from its value.
     src: String,
+    /// The start and end of each expression the source has in parentheses of its own.
+    parens: std::collections::HashSet<(usize, usize)>,
+    /// Above zero while a list is being tried on one line: the lists inside it are then
+    /// written on that line too, and it is the outer one that breaks if the line is too long.
+    flat: usize,
+}
+
+/// The longest line a list is left on: a call's arguments, a record's or an array's values
+/// or a function's parameters that would end past it go one to a line (BUG 346). It is the
+/// width the comments of `std` and the kits are wrapped to.
+const MAX_WIDTH: usize = 100;
+
+/// A list whose items take no more than this on one line is left on its line.
+const SHORT_LIST: usize = 32;
+
+/// How a list is written when it does not fit its line.
+#[derive(Clone, Copy)]
+struct List {
+    /// The source from the list's opening bracket to its closing one: a comment in there
+    /// keeps its place, which takes the list off its one line.
+    span: (usize, usize),
+    /// A record's values have a space inside the braces: `P { x: 1 }`.
+    pad: bool,
+    /// Short values (an array of numbers) go as many to a line as fit, not one each.
+    fill: bool,
+    /// What follows the last item with no comma of its own: a foreign function's `...`.
+    tail: Option<&'static str>,
+}
+
+/// A value short enough that an array of them is written several to a line.
+fn is_short_value(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Char(_) | ExprKind::Null | ExprKind::Ident(_) => true,
+        ExprKind::Unary { expr, .. } => is_short_value(expr),
+        ExprKind::Cast { expr, .. } => is_short_value(expr),
+        ExprKind::Field { base, .. } => is_short_value(base),
+        _ => false,
+    }
+}
+
+/// A value that is itself a list in brackets: alone in a list it stays on the opening line
+/// and breaks inside its own brackets, `v.push(Point {` ... `})`.
+fn is_bracketed(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Call { .. } => true,
+        ExprKind::AddrOf(inner) => is_bracketed(inner),
+        _ => false,
+    }
+}
+
+/// A character literal for byte `c`. A printable character is written as itself; any other
+/// byte as an escape, so that a control code never sits invisibly in the source.
+fn push_char_literal(out: &mut String, c: u8) {
+    match c {
+        b'\n' => out.push_str("'\\n'"),
+        b'\r' => out.push_str("'\\r'"),
+        b'\t' => out.push_str("'\\t'"),
+        b'\\' => out.push_str("'\\\\'"),
+        b'\'' => out.push_str("'\\''"),
+        b'\0' => out.push_str("'\\0'"),
+        other if (0x20..0x7f).contains(&other) => out.push_str(&format!("'{}'", other as char)),
+        other => out.push_str(&format!("'\\x{other:02X}'")),
+    }
 }
 
 /// How tightly an expression holds together, from 0 (loosest) to 13. An operand that is
@@ -262,9 +329,12 @@ impl Formatter {
         }
     }
 
-    /// Print `e` where only an expression of rank `at_least` or tighter can stand bare.
+    /// Print `e` where only an expression of rank `at_least` or tighter can stand bare. An
+    /// operand that is itself an operator's expression keeps the parentheses the source gave
+    /// it, needed or not: `(a as u64) | (b << 8)` and `a || (b && c)` say how they group.
     fn fmt_operand(&mut self, e: &Expr, at_least: u8) {
-        if rank(e) < at_least {
+        let written = rank(e) < POSTFIX && self.parens.contains(&(e.span.start, e.span.end));
+        if rank(e) < at_least || written {
             self.out.push('(');
             self.fmt_expr(e);
             self.out.push(')');
@@ -330,7 +400,6 @@ impl Formatter {
         }
     }
 
-    /// `fn name(params, ...) -> ret` of a foreign declaration.
     /// `var name: T` of imported data.
     fn fmt_extern_var(&mut self, name: &str, ty: &TypeExpr) {
         self.out.push_str("var ");
@@ -339,15 +408,11 @@ impl Formatter {
         self.fmt_type(ty);
     }
 
+    /// `fn name(params, ...) -> ret` of a foreign declaration.
     fn fmt_extern_signature(&mut self, name: &str, params: &[Param], variadic: bool, ret: Option<&TypeExpr>) {
         self.out.push_str(&format!("fn {name}("));
-        self.fmt_params(params);
-        if variadic {
-            if !params.is_empty() {
-                self.out.push_str(", ");
-            }
-            self.out.push_str("...");
-        }
+        let end = ret.map_or(params.last().map_or(0, |p| p.span.end), |r| r.span.start);
+        self.fmt_params(params, end, variadic.then_some("..."));
         self.out.push(')');
         if let Some(r) = ret {
             self.out.push_str(" -> ");
@@ -670,7 +735,7 @@ impl Formatter {
                     self.out.push(']');
                 }
                 self.out.push('(');
-                self.fmt_params(params);
+                self.fmt_params(params, ret.as_ref().map_or(body.span.start, |r| r.span.start), None);
                 self.out.push(')');
                 if let Some(r) = ret {
                     self.out.push_str(" -> ");
@@ -698,15 +763,144 @@ impl Formatter {
         }
     }
 
-    fn fmt_params(&mut self, params: &[Param]) {
-        for (i, p) in params.iter().enumerate() {
-            if i > 0 {
-                self.out.push_str(", ");
+    /// A function's parameters, between its parentheses; `end` is where in the source the
+    /// list is known to be over (the result type, the body), and `tail` a foreign
+    /// function's `...`.
+    fn fmt_params(&mut self, params: &[Param], end: usize, tail: Option<&'static str>) {
+        let start = params.first().map_or(end, |p| p.span.start);
+        let list = List { span: (start, end.max(start)), pad: false, fill: false, tail };
+        self.fmt_list(params.len(), list, &|i| (params[i].span.start, params[i].span.end, false), &|f, i| {
+            f.out.push_str(&params[i].name);
+            f.out.push_str(": ");
+            f.fmt_type(&params[i].ty);
+        });
+    }
+
+    /// Whether a comment not yet written sits in the source between `start` and `end`.
+    fn comment_inside(&self, start: usize, end: usize) -> bool {
+        self.comments.get(self.next_comment).is_some_and(|c| c.start >= start && c.start < end)
+    }
+
+    /// How many characters the output's last line has so far.
+    fn line_len(&self) -> usize {
+        let start = self.out.rfind('\n').map_or(0, |i| i + 1);
+        self.out[start..].chars().count()
+    }
+
+    /// Write the `n` items of a list, between brackets its caller writes: `each` writes one,
+    /// and `bounds` gives where it starts and ends in the source and whether it is itself
+    /// a list in brackets. On one line with `, ` between them when that fits in
+    /// `MAX_WIDTH`; otherwise one to a line, a level in, each with a comma and with the
+    /// comments the source has among them, and the closing bracket on a line of its own.
+    fn fmt_list(&mut self, n: usize, list: List, bounds: &dyn Fn(usize) -> (usize, usize, bool), each: &dyn Fn(&mut Self, usize)) {
+        if n == 0 {
+            if let Some(tail) = list.tail {
+                self.out.push_str(tail);
             }
-            self.out.push_str(&p.name);
-            self.out.push_str(": ");
-            self.fmt_type(&p.ty);
+            return;
         }
+        let one_line = |f: &mut Self| {
+            if list.pad {
+                f.out.push(' ');
+            }
+            for i in 0..n {
+                if i > 0 {
+                    f.out.push_str(", ");
+                }
+                each(f, i);
+            }
+            if let Some(tail) = list.tail {
+                f.out.push_str(", ");
+                f.out.push_str(tail);
+            }
+            if list.pad {
+                f.out.push(' ');
+            }
+        };
+        let commented = self.comment_inside(list.span.0, list.span.1);
+        // Inside a list being tried on one line, and for a formatter with no source to
+        // measure against (a lone type), there is one way to write it.
+        if self.flat > 0 || self.src.is_empty() {
+            return one_line(self);
+        }
+        // One bracketed value alone: it breaks inside its own brackets if it must, and a
+        // comment inside those is its to place.
+        if n == 1 && list.tail.is_none() {
+            let (start, end, bracketed) = bounds(0);
+            if bracketed && !self.comment_inside(list.span.0, start) && !self.comment_inside(end, list.span.1) {
+                return one_line(self);
+            }
+        }
+        if !commented {
+            let (mark, comment) = (self.out.len(), self.next_comment);
+            self.flat += 1;
+            one_line(self);
+            self.flat -= 1;
+            // A block among the items (a `match`, a `catch`) has lines of its own: the
+            // line the list opens on is the one that has to fit, with its closing bracket.
+            let line_start = self.out[..mark].rfind('\n').map_or(0, |i| i + 1);
+            let (first_end, closes) = match self.out[mark..].find('\n') {
+                Some(i) => (mark + i, 0),
+                None => (self.out.len(), 1),
+            };
+            if self.out[line_start..first_end].chars().count() + closes <= MAX_WIDTH {
+                return;
+            }
+            // A few short items at the end of a line that is long for another reason (a
+            // chain of `&&`, a long string before them) stay on it: a line each would make
+            // the text longer and the line hardly shorter.
+            if closes == 1 && self.out[mark..].chars().count() <= SHORT_LIST {
+                return;
+            }
+            self.out.truncate(mark);
+            self.next_comment = comment;
+        }
+        self.indent += 1;
+        self.out.push('\n');
+        if list.fill && !commented {
+            self.push_indent();
+            for i in 0..n {
+                let at = self.out.len();
+                self.flat += 1;
+                each(self, i);
+                self.flat -= 1;
+                let item = self.out.split_off(at);
+                if i > 0 {
+                    // The item, the comma before it and the one after.
+                    if self.line_len() + 2 + item.chars().count() + 1 > MAX_WIDTH {
+                        self.out.push_str(",\n");
+                        self.push_indent();
+                    } else {
+                        self.out.push_str(", ");
+                    }
+                }
+                self.out.push_str(&item);
+            }
+            self.out.push_str(",\n");
+        } else {
+            for i in 0..n {
+                let (start, end, _) = bounds(i);
+                self.comments_before(start);
+                self.push_indent();
+                each(self, i);
+                self.out.push(',');
+                // A comment on the item's line and before the next item is the item's; one
+                // past the list is the statement's.
+                let next = if i + 1 < n { bounds(i + 1).0 } else { list.span.1 };
+                if self.comment_inside(end, next) {
+                    self.comment_after(end);
+                }
+                self.out.push('\n');
+            }
+            if let Some(tail) = list.tail {
+                self.push_indent();
+                self.out.push_str(tail);
+                self.out.push('\n');
+            }
+            self.comments_before(list.span.1);
+        }
+        self.indent -= 1;
+        self.push_indent();
     }
 
     fn fmt_type(&mut self, ty: &TypeExpr) {
@@ -746,15 +940,6 @@ impl Formatter {
                     ArrayLen::Lit(n) => {
                         let len = self.array_len_as_written(ty).unwrap_or_else(|| n.to_string());
                         self.out.push_str(&format!("[{len}]"));
-                    }
-                    ArrayLen::Const { module, name } => {
-                        self.out.push('[');
-                        if let Some(m) = module {
-                            self.out.push_str(m);
-                            self.out.push('.');
-                        }
-                        self.out.push_str(name);
-                        self.out.push(']');
                     }
                     // A length is read as a condition is: a `{` after it is not its own.
                     ArrayLen::Expr(e) => {
@@ -856,6 +1041,13 @@ impl Formatter {
     }
 
     fn fmt_block(&mut self, b: &Block) {
+        // Its statements start lines of their own, whatever list the block is inside.
+        let flat = std::mem::take(&mut self.flat);
+        self.fmt_block_lines(b);
+        self.flat = flat;
+    }
+
+    fn fmt_block_lines(&mut self, b: &Block) {
         self.out.push_str("{\n");
         self.indent += 1;
         let mut prev_end = None;
@@ -1053,11 +1245,11 @@ impl Formatter {
         match p {
             Pattern::Wildcard => self.out.push('_'),
             Pattern::Null => self.out.push_str("null"),
-            Pattern::Int(v) => self.out.push_str(&v.to_string()),
-            Pattern::Range { start, end } => {
-                self.out.push_str(&start.to_string());
+            Pattern::Int(v, span) => self.fmt_pattern_value(*v, *span),
+            Pattern::Range { start, end, start_span, end_span } => {
+                self.fmt_pattern_value(*start, *start_span);
                 self.out.push_str("..=");
-                self.out.push_str(&end.to_string());
+                self.fmt_pattern_value(*end, *end_span);
             }
             Pattern::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
             Pattern::Variant { ty_path, args } => {
@@ -1082,6 +1274,49 @@ impl Formatter {
                 }
             }
         }
+    }
+
+    /// A pattern's number or character as the source spells it: `'+'` stays a character and
+    /// `0x80` stays hex. A character is written from its byte, as one in an expression is.
+    fn fmt_pattern_value(&mut self, v: i64, span: Span) {
+        let text: String = self.src.get(span.start..span.end).unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+        if text.starts_with('\'')
+            && let Ok(byte) = u8::try_from(v)
+        {
+            push_char_literal(&mut self.out, byte);
+            return;
+        }
+        let digits = text.strip_prefix('-').unwrap_or(&text);
+        let number = digits.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) && digits.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if number {
+            self.out.push_str(&text);
+        } else {
+            self.out.push_str(&v.to_string());
+        }
+    }
+
+    /// A string as the source spells it, so that `"\xCC\x81"` stays two escapes and does not
+    /// become a character that cannot be seen. A control code written raw becomes its escape.
+    /// A raw string is kept whole.
+    fn string_as_written(&self, e: &Expr) -> Option<String> {
+        let text = self.src.get(e.span.start..e.span.end)?;
+        if text.starts_with('r') && text.ends_with(['"', '#']) && text[1..].starts_with(['"', '#']) {
+            return Some(text.to_string());
+        }
+        if text.len() < 2 || !text.starts_with('"') || !text.ends_with('"') {
+            return None;
+        }
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || c == '\u{7f}' => out.push_str(&format!("\\x{:02X}", c as u32)),
+                other => out.push(other),
+            }
+        }
+        Some(out)
     }
 
     /// A number as the source spells it (`0xFF`, `0b1010`, `1_000_000`, `1.5e-9`): its span is
@@ -1129,19 +1364,11 @@ impl Formatter {
             ExprKind::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
             ExprKind::Null => self.out.push_str("null"),
             ExprKind::Ident(n) => self.out.push_str(n),
-            ExprKind::Char(c) => match *c {
-                b'\n' => self.out.push_str("'\\n'"),
-                b'\r' => self.out.push_str("'\\r'"),
-                b'\t' => self.out.push_str("'\\t'"),
-                b'\\' => self.out.push_str("'\\\\'"),
-                b'\'' => self.out.push_str("'\\''"),
-                b'\0' => self.out.push_str("'\\0'"),
-                // A printable character is written as itself; any other byte as an escape,
-                // so that a control code never sits invisibly in the source.
-                other if (0x20..0x7f).contains(&other) => self.out.push_str(&format!("'{}'", other as char)),
-                other => self.out.push_str(&format!("'\\x{other:02X}'")),
+            ExprKind::Char(c) => push_char_literal(&mut self.out, *c),
+            ExprKind::Str(s) => match self.string_as_written(e) {
+                Some(text) => self.out.push_str(&text),
+                None => push_string_literal(&mut self.out, s),
             },
-            ExprKind::Str(s) => push_string_literal(&mut self.out, s),
             ExprKind::Unary { op, expr } => {
                 let sym = match op {
                     UnaryOp::Neg => "-",
@@ -1219,12 +1446,8 @@ impl Formatter {
                     self.out.push(']');
                 }
                 self.out.push('(');
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    self.fmt_expr(a);
-                }
+                let list = List { span: (callee.span.end, e.span.end), pad: false, fill: false, tail: None };
+                self.fmt_list(args.len(), list, &|i| (args[i].span.start, args[i].span.end, is_bracketed(&args[i])), &|f, i| f.fmt_expr(&args[i]));
                 self.out.push(')');
             }
             ExprKind::Field { base, name } => {
@@ -1334,25 +1557,23 @@ impl Formatter {
                     }
                     self.out.push(']');
                 }
-                self.out.push_str(" { ");
-                for (i, (fnm, fv)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    self.out.push_str(fnm);
-                    self.out.push_str(": ");
-                    self.fmt_expr(fv);
+                if fields.is_empty() {
+                    self.out.push_str(" {  }");
+                } else {
+                    self.out.push_str(" {");
+                    let list = List { span: (e.span.start, e.span.end), pad: true, fill: false, tail: None };
+                    self.fmt_list(fields.len(), list, &|i| (fields[i].1.span.start, fields[i].1.span.end, false), &|f, i| {
+                        f.out.push_str(&fields[i].0);
+                        f.out.push_str(": ");
+                        f.fmt_expr(&fields[i].1);
+                    });
+                    self.out.push('}');
                 }
-                self.out.push_str(" }");
             }
             ExprKind::ArrayLit(elems) => {
                 self.out.push('[');
-                for (i, el) in elems.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    self.fmt_expr(el);
-                }
+                let list = List { span: (e.span.start, e.span.end), pad: false, fill: elems.iter().all(is_short_value), tail: None };
+                self.fmt_list(elems.len(), list, &|i| (elems[i].span.start, elems[i].span.end, is_bracketed(&elems[i])), &|f, i| f.fmt_expr(&elems[i]));
                 self.out.push(']');
             }
             ExprKind::ArrayRepeat { val, count } => {
@@ -1486,7 +1707,7 @@ impl Formatter {
             }
             ExprKind::FnLit { params, ret, body } => {
                 self.out.push_str("fn(");
-                self.fmt_params(params);
+                self.fmt_params(params, ret.as_ref().map_or(body.span.start, |r| r.span.start), None);
                 self.out.push(')');
                 if let Some(r) = ret {
                     self.out.push_str(" -> ");

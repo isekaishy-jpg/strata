@@ -461,6 +461,27 @@ pub fn link_coff_objects(objects: &[&[u8]]) -> Result<Vec<u8>, String> {
 
 /// [`link_coff_objects`], with a name for each input: the one an error calls it by.
 pub fn link_named_coff_objects(objects: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    link_named_coff_objects_as(objects, &ObjectLink::default())
+}
+
+/// What a program linked from object files is, beyond its code: what a direct build takes
+/// from its request.
+#[derive(Debug, Clone, Copy)]
+pub struct ObjectLink {
+    /// A windowed program, which gets no console, and not a console program.
+    pub windowed: bool,
+    /// The stack the main thread gets, and every thread started without a size of its own.
+    pub stack_reserve: u64,
+}
+
+impl Default for ObjectLink {
+    fn default() -> Self {
+        Self { windowed: false, stack_reserve: super::DEFAULT_STACK_BYTES }
+    }
+}
+
+/// [`link_named_coff_objects`], as `options` say.
+pub fn link_named_coff_objects_as(objects: &[(&str, &[u8])], options: &ObjectLink) -> Result<Vec<u8>, String> {
     let mut parsed: Vec<CoffObject> = Vec::new();
     // What each object in `parsed` is called in an error; an archive's member is `lib(member)`.
     let mut names: Vec<String> = Vec::new();
@@ -818,7 +839,9 @@ pub fn link_named_coff_objects(objects: &[(&str, &[u8])]) -> Result<Vec<u8>, Str
 
     // Patch relocations across all input COFF objects: RIP-relative REL32 in `.text`, and
     // absolute ADDR64 in `.rdata`/`.data` (pointers stored in globals, such as a `str`'s data).
-    // The image is linked at a fixed base (no DYNAMIC_BASE), so absolute addresses are final.
+    // Each absolute address is written for the preferred base and noted: Windows adds to it
+    // how far it moved the image (`.reloc`), as it does in a program built directly.
+    let mut absolute: Vec<u32> = Vec::new();
     let user_rdata_off = (user_rdata_rva - rdata_rva) as usize;
     for (obj_idx, obj) in parsed.iter().enumerate() {
         let obj_name = &names[obj_idx];
@@ -923,13 +946,14 @@ pub fn link_named_coff_objects(objects: &[(&str, &[u8])]) -> Result<Vec<u8>, Str
                         let addend = u64::from_le_bytes(field[..].try_into().unwrap());
                         let va = (IMAGE_BASE + target_rva as u64).wrapping_add(addend);
                         field.copy_from_slice(&va.to_le_bytes());
+                        absolute.push(section_rva(sec_kind, patch_off));
                     }
                 }
             }
         }
     }
 
-    // The TLS directory's addresses are final: the image is linked at a fixed base.
+    // The TLS directory's four addresses move with the image too.
     if own_tls_dir {
         let va = |rva: u32| IMAGE_BASE + rva as u64;
         let index_rva = match global_syms.get("_tls_index") {
@@ -941,6 +965,7 @@ pub fn link_named_coff_objects(objects: &[(&str, &[u8])]) -> Result<Vec<u8>, Str
         write_u64(&mut rdata, tls_dir_off + 8, va(data_rva + tls_end_off as u32)); // EndAddressOfRawData
         write_u64(&mut rdata, tls_dir_off + 16, va(index_rva)); // AddressOfIndex
         write_u64(&mut rdata, tls_dir_off + 24, va(dir_rva + 40)); // AddressOfCallBacks (empty)
+        absolute.extend((0..4).map(|k| dir_rva + 8 * k));
         write_u32(&mut rdata, tls_dir_off + 36, super::pe::tls_alignment_flag(tls_align));
     }
 
@@ -963,17 +988,24 @@ pub fn link_named_coff_objects(objects: &[(&str, &[u8])]) -> Result<Vec<u8>, Str
     let text_raw_ptr = HEADERS_SIZE;
     let rdata_raw_ptr = text_raw_ptr + text_raw_size;
     let data_raw_ptr = rdata_raw_ptr + rdata_raw_size;
-    let size_of_image = data_rva + align_up(data_vsize as usize, SECTION_ALIGN as usize) as u32;
+    // `.reloc`: where each absolute address is, a page at a time.
+    absolute.sort_unstable();
+    let reloc = super::pe::build_base_reloc_section(&absolute, data_rva);
+    let reloc_rva = data_rva + align_up(data_vsize as usize, SECTION_ALIGN as usize) as u32;
+    let reloc_vsize = reloc.len() as u32;
+    let reloc_raw_size = align_up(reloc.len(), FILE_ALIGN as usize) as u32;
+    let reloc_raw_ptr = data_raw_ptr + data_raw_size;
+    let size_of_image = reloc_rva + align_up(reloc_vsize as usize, SECTION_ALIGN as usize) as u32;
     let entry_rva = text_rva + entry_offset as u32;
 
-    let mut exe = vec![0u8; (data_raw_ptr + data_raw_size) as usize];
+    let mut exe = vec![0u8; (reloc_raw_ptr + reloc_raw_size) as usize];
     exe[0..2].copy_from_slice(b"MZ");
     write_u32(&mut exe, 0x3C, 0x80);
     exe[0x80..0x84].copy_from_slice(b"PE\0\0");
 
     let coff_off = 0x84;
     write_u16(&mut exe, coff_off, IMAGE_FILE_MACHINE_AMD64);
-    write_u16(&mut exe, coff_off + 2, 3);
+    write_u16(&mut exe, coff_off + 2, 4);
     write_u16(&mut exe, coff_off + 16, 240);
     write_u16(&mut exe, coff_off + 18, 0x0022);
 
@@ -981,7 +1013,7 @@ pub fn link_named_coff_objects(objects: &[(&str, &[u8])]) -> Result<Vec<u8>, Str
     write_u16(&mut exe, opt, 0x020B);
     exe[opt + 2] = 1;
     write_u32(&mut exe, opt + 4, text_raw_size);
-    write_u32(&mut exe, opt + 8, rdata_raw_size + data_raw_size);
+    write_u32(&mut exe, opt + 8, rdata_raw_size + data_raw_size + reloc_raw_size);
     write_u32(&mut exe, opt + 16, entry_rva);
     write_u32(&mut exe, opt + 20, text_rva);
     write_u64(&mut exe, opt + 24, IMAGE_BASE);
@@ -991,9 +1023,10 @@ pub fn link_named_coff_objects(objects: &[(&str, &[u8])]) -> Result<Vec<u8>, Str
     write_u16(&mut exe, opt + 48, 6);
     write_u32(&mut exe, opt + 56, size_of_image);
     write_u32(&mut exe, opt + 60, HEADERS_SIZE);
-    write_u16(&mut exe, opt + 68, 3); // Console
-    write_u16(&mut exe, opt + 70, 0x8100);
-    write_u64(&mut exe, opt + 72, 0x10_0000);
+    write_u16(&mut exe, opt + 68, if options.windowed { 2 } else { 3 }); // Subsystem: GUI or console
+    // NX_COMPAT, TERMINAL_SERVER_AWARE, and DYNAMIC_BASE with HIGH_ENTROPY_VA: the image moves.
+    write_u16(&mut exe, opt + 70, 0x8160);
+    write_u64(&mut exe, opt + 72, options.stack_reserve);
     write_u64(&mut exe, opt + 80, 0x1_0000);
     write_u64(&mut exe, opt + 88, 0x10_0000);
     write_u64(&mut exe, opt + 96, 0x1000);
@@ -1019,6 +1052,9 @@ pub fn link_named_coff_objects(objects: &[(&str, &[u8])]) -> Result<Vec<u8>, Str
         write_u32(&mut exe, dd + 3 * 8, pdata_rva);
         write_u32(&mut exe, dd + 3 * 8 + 4, pdata_size);
     }
+    // IMAGE_DIRECTORY_ENTRY_BASERELOC
+    write_u32(&mut exe, dd + 5 * 8, reloc_rva);
+    write_u32(&mut exe, dd + 5 * 8 + 4, reloc_vsize);
 
     let sec_off = opt + 240;
     write_sec(&mut exe, sec_off, b".text\0\0\0", text_vsize, text_rva, text_raw_size, text_raw_ptr, 0x6000_0020);
@@ -1027,7 +1063,10 @@ pub fn link_named_coff_objects(objects: &[(&str, &[u8])]) -> Result<Vec<u8>, Str
 
     exe[text_raw_ptr as usize..text_raw_ptr as usize + merged_text.len()].copy_from_slice(&merged_text);
     exe[rdata_raw_ptr as usize..rdata_raw_ptr as usize + rdata.len()].copy_from_slice(&rdata);
+    // Read-only, and given back once Windows has applied it (DISCARDABLE).
+    write_sec(&mut exe, sec_off + 120, b".reloc\0\0", reloc_vsize, reloc_rva, reloc_raw_size, reloc_raw_ptr, 0x4200_0040);
     exe[data_raw_ptr as usize..data_raw_ptr as usize + merged_data.len()].copy_from_slice(&merged_data);
+    exe[reloc_raw_ptr as usize..reloc_raw_ptr as usize + reloc.len()].copy_from_slice(&reloc);
 
     Ok(exe)
 }

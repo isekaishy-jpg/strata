@@ -1,32 +1,54 @@
-# `kit.anim` — Pure-Strata 3D Animation Kit
+# `kit.anim`: 3D animation
 
-A self-contained, renderer-independent 3D animation library written in pure Strata with zero Win32, Vulkan, GPU, or filesystem dependencies inside `kit/anim/`.
+Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/anim/bake.str`).
 
-## Module Map
+Clips, rigs, blending, skinning and inverse kinematics on the CPU, with no window, GPU or file access.
 
-| Module | Purpose |
+## Modules
+
+| Module | What it holds |
 |---|---|
-| `kit.anim.math` | Unit `Quat` (`nlerp`, `slerp`, `from_axis_angle`, `from_between_vectors`, `to_mat4`, `from_mat4`), `Trs`, checked `mat4_inverse`, cofactor `mat4_transform_normal`, explicit row/column `[16]f32` conversions. See `CONVENTIONS.md`. |
-| `kit.anim.clip` | Immutable `Clip`, validated `ClipBuilder`, `Step` / `Linear` / glTF `CubicSpline` interpolation, `Scalar`/`Translation`/`Rotation`/`Scale`/`MorphWeight` tracks, markers, stateless binary-search sampler, zero-alloc sequential `Cursor`. |
-| `kit.anim.player` | `Player` (`Once`, `Loop`, `PingPong`), negative/zero playback rates, half-open marker crossing into caller-owned event slices, bounded loop overflow (`MAX_LOOPS_PER_STEP`), silent `seek`, `snapshot`/`restore`. |
-| `kit.anim.rig` | Immutable `Rig` with topological `eval_order` (accepts shuffled joints, rejects cycles/nonfinite transforms), reusable zero-alloc `Pose` (`eval_globals`, `eval_dirty`), attachment `Socket`s, skinning matrix palettes (`Mat4` and column-major `[16]f32`). |
-| `kit.anim.skin` | Caller-memory CPU linear-blend skinning, pre-skin `MorphDelta` application, top-4 weight normalization/validation, cofactor normal transform (zero translation leakage), exact & conservative deformed `Aabb`. |
-| `kit.anim.blend` | `JointMask` (per-joint & subtree), `blend_two`, `blend_multi`, `blend_additive`, 1D & 2D barycentric blend spaces, phase sync, compiled `ControllerDef` + `ControllerState` with smooth zero-pop mid-crossfade interruption. |
-| `kit.anim.root_motion` | SE(2)+Y root-motion extraction (`RootDelta`), turning-loop composition, in-place `strip_root_from_pose`, crossfade delta blending, speed-matched rate helper. |
-| `kit.anim.ik` | Weighted `solve_aim` with angular limits, analytic `solve_two_bone` with pole vector, bounded iterative `solve_fabrik` for N-link chains, support-local `FootLockState` for ramps/moving platforms, cross-rig `RetargetMap`. |
-| `kit.anim.interchange` | Decoded glTF 2.0 rig/skin/animation adapter (shuffled joints, column-major matrices, sheared-matrix rejection, multi-target morph unpacking) and pure-Strata glTF 2.0 JSON+base64 fixture serializer. |
-| `kit.anim.bake` | Versioned little-endian `.sanim` binary serializer/deserializer with FNV-1a checksum, pre-allocation bounds/cap validation, constant folding, and bounded-error keyframe reduction. |
+| `kit.anim.math` | Unit `Quat` (`nlerp`, `slerp`, `from_axis_angle`, `from_between_vectors`, `to_mat4`, `from_mat4`), `Trs`, checked `mat4_inverse`, `mat4_transform_normal`, and conversions to row-major and column-major `[16]f32` |
+| `kit.anim.clip` | Immutable `Clip` and its checked `ClipBuilder`; `Step`, `Linear` and glTF `CubicSpline` tracks of scalars, translations, rotations, scales and morph weights; markers; sampling by binary search or with a `Cursor` for sequential play |
+| `kit.anim.player` | `Player` (`Once`, `Loop`, `PingPong`), negative and zero rates, marker crossing into the caller's event slice, `seek`, `snapshot` and `restore` |
+| `kit.anim.rig` | Immutable `Rig` (joints in any order, cycles refused), reusable `Pose` (`eval_globals`, `eval_dirty`), attachment sockets, skinning palettes |
+| `kit.anim.skin` | CPU linear-blend skinning into the caller's memory, morph deltas, weight checks, exact and conservative bounds |
+| `kit.anim.blend` | `JointMask`, `blend_two`, `blend_multi`, `blend_additive`, 1D and 2D blend spaces, and `ControllerDef` with `ControllerState`, a state machine whose crossfades can be interrupted |
+| `kit.anim.root_motion` | `RootDelta` taken from a clip (`extract_advance`), `strip_root_from_pose`, crossfade blending of deltas |
+| `kit.anim.ik` | `solve_aim`, `solve_two_bone`, `solve_fabrik`, foot locking (`update_foot_lock`) and `RetargetMap` between rigs |
+| `kit.anim.interchange` | Decoded glTF 2.0 rigs, skins and clips into the kit's own (`import_gltf_rig`, `import_gltf_clip`, `import_scene_clip`), and a glTF writer for fixtures |
+| `kit.anim.bake` | The `.sanim` file: `bake_clip`, `load_clip`, and `reduce_clip`, which thins keys within an error bound |
 
-## Ownership & Hot-Path Rules
+## Conventions
 
-- Immutable assets (`Clip`, `Rig`, `ControllerDef`) own their backing buffers via the caller's `mem.Allocator` and are released via `.free()` / `.destroy()`.
-- Per-instance mutable state (`Pose`, `Cursor`, `Player`, `ControllerState`) is allocated once at setup and performs **zero heap allocations** during steady-state `advance`, `sample_clip_to_pose`, `eval_globals`, `compute_skin_palette`, and `deform_mesh`.
-- All hot outputs (events, palettes, deformed vertices) write directly into caller-owned slices.
+| | |
+|---|---|
+| **Units** | Metres, seconds, radians |
+| **Axes** | Right-handed, Y up: `+X` right, `+Z` forward, `+X × +Y = +Z`, as glTF 2.0 and `kit.physics` |
+| **Rotation** | Right-hand rule about each axis |
+| **Quaternions** | `Quat { x, y, z, w }`, unit length, identity `(0, 0, 0, 1)`, glTF's order |
+| **Matrices** | Column vectors, `p' = M * p`; `global = parent * local`; `M = T * R * S` |
+| **`Mat4` storage** | Row-major `m[row * 4 + col]`, the translation in column 3. `mat4_to_col_f32` gives the column-major `[16]f32` of glTF, Vulkan and GLSL; `mat4_to_row_f32` the row-major one |
+| **Normals** | Transformed by the cofactor of the upper-left 3×3 (`mat4_transform_normal`), never by the 4×4 |
+| **Degenerate input** | `normalize` gives the identity for a zero or nonfinite quaternion; `slerp` and `nlerp` take the shorter way round; a singular matrix has no inverse (`null`) |
 
-## Verification
+## A frame, in order
 
-Run the full suite (11 test files in release & `--debug`, examples, CLI baker, `AnimLab.exe --headless` & `--smoke`, and release benchmarks):
+1. **Play.** `Player.advance(&clip, dt, out_events)` or `ControllerState.step(...)`, then act on the events returned.
+2. **Root motion**, when used: `extract_advance`, hand the `RootDelta` to whatever moves the character, then `strip_root_from_pose` so that the mesh stays on it.
+3. **Hierarchy.** `pose.eval_globals(&rig)`, or `pose.eval_dirty(&rig)` after changing a few joints.
+4. **Corrections**, when wanted: aim, two-bone, FABRIK, foot lock.
+5. **Output.** `pose.compute_skin_palette_col_f32(&rig, mesh_global_inv, out)` for a shader, or `skin.deform_mesh` on the CPU; `pose.socket_global` for attachments. A joint's matrix is `inverse(mesh_global) * joint_global * inverse_bind`.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File tests/run_animation.ps1
-```
+## What the caller owes
+
+- **Ownership.** `Clip`, `Rig` and `ControllerDef` own their memory, from the allocator they were made with, until freed. `Pose`, `Cursor`, `Player` and `ControllerState` are made once per instance; advancing, sampling, evaluating and skinning then allocate nothing, and write into the caller's slices.
+- **Skin weights.** Decode every joint and weight set together and pass one vertex at a time to `skin.influences`. `InfluencePolicy.Strict` refuses more than four influences; otherwise the number returned is the weight discarded, and `null` means the source was refused.
+- **Morphs.** Give `import_scene_clip` the number of morph targets of every source node. `deform_mesh` takes one weight for each whole span of deltas, target by target, and one matrix per skin joint (a mesh with only morphs may pass one identity). A refused call changes no output, and its bounds are invalid.
+- **Mirrored joints.** A negative blended determinant turns the tangent's handedness round once, in mesh space.
+- **`.sanim` files.** `load_clip` checks the magic, version, counts, exact length and an FNV-1a checksum before it allocates, then each track: its component count must be its kind's (`clip.kind_components`), its ranges inside the file, its times increasing. The checksum finds damage; it does not prove who wrote the file.
+
+## Tools and tests
+
+- `examples/anim_tool.str` bakes and inspects clips from the command line; `examples/anim_lab.str` is a window to look at them in; `examples/anim_consumer.str` is a small program using the kit.
+- `powershell -ExecutionPolicy Bypass -File tests/run_animation.ps1` runs the suites in both builds, the examples and the benchmarks.

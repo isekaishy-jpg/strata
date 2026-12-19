@@ -1,4 +1,6 @@
-# kit.audio: miniaudio port
+# `kit.audio`: playback, decoding, mixing and capture
+
+Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/audio/audio_buffer.str`).
 
 A port of miniaudio **0.11.26** (public domain / MIT-0) to Strata, Windows x86_64 only
 (WASAPI). Translated from the C source, not from memory, and checked against real
@@ -7,11 +9,6 @@ module where it happens.
 
 Reference copy: `miniaudio.h` (96,949 lines). It embeds dr_wav, dr_flac and dr_mp3
 (`ma_dr_*`), so there is no separate dependency. Line numbers below are in that file.
-
-A throwaway spike preceded the port and has been deleted. Nothing in the kit came from
-it. What it got wrong is the reason for rules 5 and 6 (a lost device hung control calls;
-streaming decoded on the audio thread) and for the oracle testing in rule 8 (its
-behaviour had never been compared with miniaudio's).
 
 ## Rules
 
@@ -30,8 +27,8 @@ behaviour had never been compared with miniaudio's).
    decodes happen on resource-manager job threads. The one allocation the device still
    makes on its audio thread is whatever COM itself allocates when it reopens a stream
    after a loss or reroute, plus a new converter if the new device's format differs.
-7. **Graph code gets a `GRAPH-REWRITE` comment.** Strata's `snode` graph feature has not
-   landed, so hand-built graph wiring (the node graph, the engine's sound/group
+7. **Graph code gets a `GRAPH-REWRITE` comment.** Strata's graph modules have not
+   been designed ([docs/graphs.md](../../docs/graphs.md)), so hand-built graph wiring (the node graph, the engine's sound/group
    attachment, the pull recursion) is written to be replaced. Each tag says what the
    language-level graph would replace.
 8. **Tests:** one file per area under `tests/audio_<area>.str`, run with
@@ -69,16 +66,19 @@ behaviour had never been compared with miniaudio's).
 | `graph`, `graph_nodes` | `ma_node_graph`, node base, built-in nodes | 73877-76806 |
 | `engine` | `ma_engine`, `ma_sound`, `ma_sound_group` | 76806-80600 |
 
-Beyond the port, three modules add the basics a game audio layer wants (kept out of the
-port itself, and out of the miniaudio line numbers because miniaudio has no equivalent):
+Six modules are not part of the port, miniaudio having no equivalent: three add the basics a
+game audio layer wants, and three serve pitched and streamed samples (`kit.synth`, `kit.music`):
 
 | Module | Contents |
 |---|---|
 | `tween` | `Easing` curves, `Tween`, and `Param`, an audio-thread value that moves to a new target over N frames; control threads retarget it through a wait-free mailbox |
 | `clock` | an exact integer tick clock driven by the audio thread (frames-per-tick, ticks per second or bpm; speed, pause), readable from any thread |
 | `mixer` | `TweenNode`, `TweenedSound`, `Track` (a group with a tweened volume), a small `Send`, and tick-based scheduling (`start_on_tick`, `stop_on_tick`). Tags: `GRAPH-REWRITE` |
+| `bandlimit` | sinc reconstruction of interleaved PCM at any position (`read`), and a four-phase true-peak measure (`Peak4`) |
+| `sample_stream` | a disk-backed random-access cache for pitched voices: a pinned attack and paged reads; the audio thread never waits for I/O |
+| `stream_pool` | a bounded set of workers that serve `sample_stream`'s pages |
 
-All are ported and tested. Test files: `audio_core` (util, convert, ring, source base,
+Test files: `audio_core` (util, convert, ring, source base,
 audio buffer), `audio_dsp`, `audio_resample`, `audio_codecs`, `audio_device`,
 `audio_graph`, `audio_resource`, `audio_engine`, `audio_extras` (tween, clock, mixer) and
 `audio_oracle` (the core modules against real miniaudio).
@@ -161,5 +161,4 @@ does the intended thing)
 
 Other backends, exclusive mode, duplex, Ogg Vorbis/Opus (miniaudio does not build them
 in), custom decoder plug-ins, WAV encoding of RF64/W64, and miniaudio features that exist
-only for other platforms. The "few basics" every game audio layer wants on top of
-miniaudio (tweened parameters, a tick clock) live in their own modules, not in the port.
+only for other platforms.

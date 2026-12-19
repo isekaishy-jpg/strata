@@ -1,21 +1,18 @@
-# Math, Networking, Files and the System in the Standard Library
+# Networking, Files and the System in the Standard Library
 
-What `std` should hold beyond what bootstrapping needed (BOOTSTRAP_STD.md): the mathematical
-functions kits keep writing for themselves, a promise that floating-point results are the same on
-every machine, networking that reaches past this computer, files read and written in parts, and
-the services of the system that every peer's standard library gives and Strata's does not
-(randomness, precise sleeping, locks for readers, one-time setup, Ctrl-C, the user's folders) with
-the text and slice helpers that go with them. This document says what Strata has today, what other
-languages do, the design, the decisions, and the milestones that would build it.
+What `std` should hold beyond what bootstrapping needed (ROADMAP.md, Waves 60 and 61): networking
+that reaches past this computer, files read and written in parts, and the services of the system
+that every peer's standard library gives and Strata's does not (randomness, precise sleeping,
+locks for readers, one-time setup, Ctrl-C, the user's folders) with the text and slice helpers
+that go with them. This document says what Strata has today, what other languages do, the
+design, the decisions, and the milestones that would build it.
+
+It is the part not yet built of `STD_MATH_NET_FILES.md` (2026-12-17), moved here word for word
+on 2026-12-19 when that document was taken away. Its other part, math, was built as Wave 59 and
+is designed again in `MATH.md`, which holds all of it now.
 
 ## What it is for
 
-- **Kits stop writing `std`'s functions.** Three kits have written `atan2` four times, two their
-  own `acos`, three their own `lerp`: a function written privately in several places is one `std`
-  lacks.
-- **The same program gives the same numbers everywhere.** A replay, a lockstep game, a
-  compile-time table and a test's expected output all depend on a float computed on one machine
-  being bit for bit the float computed on another.
 - **Programs talk to other machines.** Today `std.net` can reach only this computer.
 - **Files too large to hold, or written as a program runs.** Today `std.fs` reads and writes whole
   files.
@@ -26,54 +23,6 @@ languages do, the design, the decisions, and the milestones that would build it.
 ## What Strata has today
 
 Read from `std/`, `src/` and `rails/` on 2026-12-17.
-
-**Math.** `std.math` has `sqrt`, `floor`, `ceil`, `round`, `sin`, `cos`, `tan`, `exp`, `ln` and
-`pow_f64`, each again for `f32`; `abs`, `min`, `max` and `clamp`; `pow_i64`, `gcd`, `popcnt`, `ctz`,
-`clz`; float bits; checked arithmetic; `PI`, `TAU`, `E`, `LN2`. There is no inverse trigonometry,
-no hyperbolic function, no `log2` or `log10`, no `hypot`, no test for NaN or infinity, and `trunc`,
-`inf_f64` and `nan_f64` are private.
-
-Private copies in kits: `atan2` in `kit/anim/math.str`, `kit/synth/core.str`, `kit/vector/path.str`
-and `kit/vector/raster.str`; `acos` in `kit/anim/math.str` and `kit/vector/path.str`; `lerp` in
-`kit/procgen/noise.str`, `kit/synth/core.str` and `kit/audio/tween.str`.
-
-**Measured against the Windows C runtime (`msvcrt.dll`).** The error of each result is in *ulps*,
-units in the last place: 0.5 is the best a rounded result can be, below 1 is *faithful* (the result
-is one of the two floats either side of the exact value). 4000 random inputs a function (`sin` and
-`cos` on [-10, 10], `exp` on [-700, 700] and [-2, 2], `ln` on its results and on [0.5, 1.5], `pow`
-with a base in (0, 50] and an exponent in [-80, 80]), against exact values computed to 80 digits
-with Python's `decimal`. Time is a call's average over 10 million.
-
-| Function | `std` worst | `std` not correctly rounded | C runtime worst | `std` time | C runtime time |
-|---|---|---|---|---|---|
-| `sin` | 1.22 ulp | 16% | 0.72 ulp | 25 ns | 9 ns |
-| `cos` | 1.26 ulp | 16% | 0.67 ulp | — | — |
-| `exp` | 3.46 ulp | 59% | 0.53 ulp | 56 ns | 10 ns |
-| `ln` | 3.26 ulp | 37% | 0.58 ulp | 31 ns | 7 ns |
-| `pow_f64` | **492 ulp** | 96% more than 1 ulp off | 0.5 ulp | 119 ns | 34 ns |
-| `sin_f32` | 1.25 ulp | 23% | | | |
-| `exp_f32` | 0.86 ulp | 10% | | | |
-| `ln_f32` | 0.57 ulp | 2% | | | |
-
-`exp` sums 14 terms of a Taylor series and `ln` 9 of another, each term rounding, which is where
-their 3 ulps come from; `pow_f64` is `exp(y * ln x)`, which multiplies `ln`'s error by `y * ln x`,
-up to about 300 here. The documentation promises "~1e-15" for `exp` and `ln`, which they keep (3.5
-ulps is under 8e-16); `pow_f64` promises nothing.
-
-**The results are already the same on every machine,** by how Strata is built, though nothing
-states it or tests it:
-
-- IEEE 754 fixes the result of `+`, `-`, `*`, `/` and square root to the bit: the exact answer,
-  rounded. Every function in `std.math` is written in Strata from those operations; none calls the
-  C runtime, whose results differ from version to version.
-- The backend emits no fused multiply-add and none of the approximate instructions (`rcpss`,
-  `rsqrtss`, `rcpps`, `rsqrtps`), whose results differ between Intel's and AMD's processors; the
-  optimizer has no pass that reassociates floating-point arithmetic or vectorises a loop, and it
-  folds constants with the same IEEE operations, an `f32` in `f32` (`src/opt.rs`, lines 688 and
-  925).
-- The compile-time interpreter runs the same IR, rounding an `f32` as the machine does
-  (`src/comptime/interp.rs:475`), so a table computed when compiling holds the bits the program
-  would compute running.
 
 **Networking.** `std.net` is Winsock: `init` and `cleanup`; TCP through `tcp_listen(port)`,
 `tcp_connect_loopback(port)`, `Socket.accept`, `send`, `recv`, `local_port` and `close`; UDP through
@@ -89,7 +38,7 @@ carries them to another machine; `kit.net.https` reaches the web only through Wi
 `std.net`: `examples/http_server.str`, and `kit.net.https`'s tests.
 
 **Files.** `std.fs` reads and writes whole files (`read_file`, `write_file`, `append_file`,
-`read_lines`), with folders, walking, copying and renaming. BOOTSTRAP_STD.md held back "a file
+`read_lines`), with folders, walking, copying and renaming. The bootstrapping design held back "a file
 opened for reading in parts and seeking" until rails' exact engine, which emulates a program's
 files, was ported. It is now: the engine emulates `CreateFileW`, `ReadFile`, `WriteFile`,
 `SetFilePointerEx`, `GetFileSizeEx` and `FlushFileBuffers` (`rails/src/exact/shims.rs:432`), though
@@ -127,30 +76,6 @@ exclusive SRW lock (`rails/src/exact/threads.rs`, `shims.rs`), but none of the c
 would add.
 
 ## What other languages do
-
-**Determinism of floating-point functions.**
-
-- **Java** has both: `StrictMath` must give exactly the results of fdlibm's algorithms on every
-  machine, and `Math` may use faster code that is within 1 ulp. Since Java 17 (JEP 306) all
-  arithmetic is strict, the looser mode having stopped paying for itself.
-- **Rust**'s `f64::sin` and its kin call the platform's C library; its documentation says their
-  precision is not deterministic, differing by platform and version. The `libm` crate, a port of
-  musl's, is what Rust programs use when they need reproducible results.
-- **Go** writes its `math` package in Go, but its specification lets the compiler fuse `x*y + z`
-  into one operation where a processor has one, so a result may differ by architecture; an
-  explicit conversion, `float64(x*y)`, prevents it.
-- **C23** reserves names beginning with `cr_` (`cr_exp`, `cr_sin`) for correctly rounded functions,
-  the one level of accuracy every implementation can agree on bit for bit. The CORE-MATH project
-  writes them; glibc has taken some.
-- **Games** that run in lockstep (strategy games, fighting games with rollback) send only inputs
-  and rely on every machine simulating identically. Glenn Fiedler's survey of the problem names
-  the causes: compilers fusing and reordering, different math libraries, x87's extended precision,
-  and approximate instructions. Strata has none of them.
-
-**Accurate and fast functions.** Arm's optimized-routines, which musl uses, compute `exp`, `log`
-and `pow` from tables of 128 entries with errors of about 0.52 ulp, without fused multiply-add,
-faster than series; `pow` keeps `log`'s result in two doubles so that its error is not multiplied.
-fdlibm's `sin` and `cos` kernels are under 1 ulp.
 
 **Networking.**
 
@@ -207,94 +132,17 @@ every caller handles stays small and the detail is there for the caller that wan
 
 What they learned:
 
-1. **Determinism comes from doing the same operations in the same order,** not from accuracy. A
-   library that is 1 ulp off is reproducible if every machine runs it the same way; a correctly
-   rounded one is needed only to agree with *other* libraries.
-2. **What breaks it is the compiler and the platform's library,** not floating point.
-3. **Tables beat series** for `exp`, `log` and `pow`, in accuracy and in speed.
-4. **Resolving a name and racing its addresses is what a caller wants,** with a time limit over
+1. **Resolving a name and racing its addresses is what a caller wants,** with a time limit over
    all of it; trying them one at a time lets a broken route spend the whole limit.
-5. **Time limits are better made by waiting for a socket to be ready** than by the socket options,
+2. **Time limits are better made by waiting for a socket to be ready** than by the socket options,
    which on Windows spoil the socket.
-6. **What the system alone gives belongs in the standard library,** each runtime overriding
+3. **What the system alone gives belongs in the standard library,** each runtime overriding
    Windows' defaults once (the timer tick, a console closing without warning) so that programs
    need not each learn them.
-7. **Randomised hashing and reproducible order pull apart**: the languages that defend their maps
+4. **Randomised hashing and reproducible order pull apart**: the languages that defend their maps
    gave up a map's order being the same from run to run.
 
 ## The design
-
-### One promise: the same bits everywhere
-
-SPEC.md states it:
-
-> Every floating-point operation and every function in `std.math` gives the same bits on every
-> machine Strata runs on, in a normal build and in a `--debug` build, and when evaluated while
-> compiling.
-
-What keeps the promise, each rule checked by a test:
-
-1. **No function chooses its code by the processor.** `std.cpu` may pick a path for speed
-   elsewhere, never for a floating-point result.
-2. **No fusing.** The backend never turns `a*b + c` into a fused multiply-add. `math.fma` is a
-   function of its own and may use the instruction, IEEE 754 fixing its result exactly.
-3. **No approximate instructions, and no calls to the C runtime or the system for a
-   floating-point result.**
-4. **No reassociation or vectorisation of floating-point arithmetic by the optimizer.**
-5. **A new target keeps the same rules,** an Arm compiler fusing by default.
-
-The test: for each function, a fixed generator makes several thousand inputs, and the test hashes
-the bits of the results into one 64-bit digest, kept in the test beside the function; a handful of
-hard and special inputs are checked one by one. The same test runs in a normal build, in `--debug`,
-and on values computed while compiling (module `let`s), so a change anywhere in the chain that
-moves one bit fails it. Digests keep the test small: the expected results are not written out.
-A backend test checks that no fused or approximate instruction is emitted.
-
-The promise holds across versions of Strata unless a change is made to fix accuracy, named as such
-in the Progress Log (decision 3): a replay recorded with one version plays back with the next.
-
-### Accurate to within 1 ulp
-
-- **Every function is faithful**: under 1 ulp from the exact result. `sqrt`, `floor`, `ceil`,
-  `round`, `trunc`, `fma`, `copysign`, `fmod` and the conversions are exact. Special values follow
-  C's Annex F (`atan2(±0, -0)` is ±π, `pow(1, NaN)` is 1, as `pow_f64` already does).
-- **Not correctly rounded** (decision 2): correct rounding costs speed and code for every function
-  and is needed only to agree with another library. `cr_` versions can be added beside the others
-  if a program must match one.
-- **`exp`, `ln` and `pow_f64` rewritten** from tables as Arm's are, the tables computed when
-  compiling (M298), not pasted in; `pow` keeping `ln`'s result in two doubles. `sin` and `cos`
-  brought under 1 ulp. Each measured before and after, against the C runtime, for accuracy and
-  time, as BOOTSTRAP_STD.md measured `std`'s speed.
-- **`f32` functions computed in `f64` and rounded once**, which makes them correctly rounded but
-  for rare inputs, and cheap.
-- **Accuracy is measured by a tool,** `tools/math_ulp.py`, against Python's `decimal` at 80
-  digits: the suites hold the digests and the hard cases, not tables of exact values.
-- `fast_` versions of the functions hot loops call most (decision 4): `fast_sin`, `fast_cos`,
-  `fast_tan`, `fast_exp`, `fast_ln`, `fast_pow`, `fast_atan`, `fast_atan2` and their `f32` forms,
-  without the second double that makes the accurate ones exact to the last bit, the `f32` forms
-  worked out in `f32`, each documenting its error and range, and deterministic all the same.
-
-### The functions added
-
-For `f64`, and for `f32` with `_f32`, as `std.math` names them now:
-
-- **Inverse trigonometry**: `asin`, `acos`, `atan`, `atan2`.
-- **Hyperbolic**: `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`.
-- **Exponents and logarithms**: `exp2`, `expm1`, `log2`, `log10`, `log1p`, `cbrt`, `hypot`.
-- **Parts of a float**: `trunc` made public, `fmod` (C's, with the sign of the first argument),
-  `copysign`, `fma`, `frexp`, `ldexp`.
-- **Classes**: `is_nan`, `is_inf`, `is_finite`, `sign_bit`.
-- **`lerp(a, b, t)`**, exact at both ends: `a` when `t` is 0, `b` when `t` is 1.
-- **Constants**: `INF`, `NAN`, `EPSILON`, `MAX`, `MIN_POSITIVE`, and their `_F32` forms.
-
-For integers, generic over the widths as checked arithmetic is:
-
-- **Saturating** `sat_add`, `sat_sub`, `sat_mul`, stopping at the type's limits.
-- **Division rounding down**, `div_floor` and `mod_floor`, whose remainder takes the divisor's sign:
-  what a grid of tiles with negative coordinates needs, which `/` and `%` (rounding toward zero)
-  get wrong.
-- `isqrt`, `ilog2`, `next_pow2`, and `mul_wide` (the 128-bit product of two `u64`s, as two
-  words).
 
 ### Networking
 
@@ -442,35 +290,19 @@ Rails' copies of `fs.str` and `io.str` take the same declarations, and its exact
 ### What does not change
 
 - No construct is added to the language.
-- Every function keeps its name and what it does. The results of `exp`, `ln`, `pow_f64`, `sin` and
-  `cos` (and their `f32` forms) change in their last bits, once, when they are made accurate; the
-  promise is pinned after that, so that the change is the one before it. `sleep_ms` waits as long
-  as it is asked to, where it waited up to a tick longer.
-- The kits' private copies are theirs to replace; `kit/anim`, `kit/synth` and `kit/vector` are
-  others' work in progress. `kit/text/uuid` and `kit/crypto` can take their randomness from
-  `rand.fill_secure` once it exists.
+- Every function keeps its name and what it does. `sleep_ms` waits as long as it is asked to,
+  where it waited up to a tick longer.
+- `kit/text/uuid` and `kit/crypto` can take their randomness from `rand.fill_secure` once it
+  exists.
+- **What is not the same on every machine says so** in its documentation comment, as `MATH.md`
+  asks of all of `std`: randomness from the system, a sleep's length, a seeded map's order, the
+  user's folders.
 
 ## Decisions
 
-Taken on 2026-12-17: the first with the user, the others from the research above, as the user
-asked.
+Taken on 2026-12-17 from the research above, as the user asked. They keep the numbers they had:
+1 to 4 were math's, and are in `MATH.md`.
 
-1. **The same bits everywhere**: SPEC.md states it, the rules above keep it, and digests test it.
-2. **Faithful, not correctly rounded**: every function within 1 ulp. One implementation in Strata
-   is already the same everywhere, so correct rounding would buy only agreement with other
-   libraries, for a slow path of extra precision in every function, as CORE-MATH's have; Arm's
-   tables reach about 0.51 ulp without fused multiply-add. Decision 3 leaves the door open:
-   rounding correctly later is a change made for accuracy.
-3. **Results kept across versions,** changed only to fix accuracy, and then named in the Progress
-   Log. Frozen for ever, as Java's `StrictMath` is, would keep today's 3-ulp `exp`; free to change
-   would break a replay recorded with an earlier version.
-4. **`fast_` versions beside the accurate ones** (changed by the user on 2026-12-17; research had
-   proposed none, from what Java's two sets, `Math` and `StrictMath`, cost it). The accurate
-   function keeps the plain name and stays the default; `fast_sin`, `fast_cos`, `fast_tan`,
-   `fast_exp`, `fast_ln`, `fast_pow`, `fast_atan` and `fast_atan2`, each again for `f32`, trade
-   accuracy for speed in the hot loops of games and audio, each documenting its error and the
-   range it holds it in. They keep the promise of decision 1: written in Strata from the same
-   operations, they give the same bits everywhere too, and are in the digests.
 5. **`dial` races the addresses** (changed from trying each in turn): RFC 8305's way, as Go, curl
    and browsers do, interleaved by family, a new attempt every 250 ms while none has connected,
    the first to connect kept, all within the one limit. The connecting without blocking and the
@@ -498,43 +330,27 @@ asked.
 
 ## Milestones
 
-In ROADMAP.md, as the user grouped them (2026-12-17): Wave 59 holds M353 to M355 and its kit,
-fixed-point numbers (M356); Wave 60 holds M357 and M358 and its kit, messages over a stream
-(M359); Wave 61 holds M360 and M361 and its kit, a steady game loop (M362).
+In ROADMAP.md, as the user grouped them (2026-12-17): Wave 60 holds M357 and M358 and its kit,
+messages over a stream (M359); Wave 61 holds M360 and M361 and its kit, a steady game loop
+(M362).
 
-1. **M353: The same bits everywhere** (`std/math.str`, `src/codegen/`, `tests/`, SPEC.md): the promise
-   and its rules in SPEC.md; a digest for every function in normal, `--debug` and compile-time
-   evaluation; a backend test that no fused or approximate instruction is emitted.
-2. **M354: Accurate and fast math** (`std/math.str`, `tools/math_ulp.py`): `exp`, `ln` and `pow_f64` from
-   tables computed when compiling, `sin` and `cos` under 1 ulp, the `f32` functions through `f64`;
-   measured against the C runtime before and after; the digests changed once.
-3. **M355: The missing math** (`std/math.str`): inverse trigonometry, hyperbolic functions, the
-   exponents and logarithms, the parts and classes of a float, `lerp`, the constants, and the
-   integer functions, each faithful and in the digests.
-4. **M357: Networking** (`std/net.str`): addresses for IPv4 and IPv6, resolving, connecting and dialling
+1. **M357: Networking** (`std/net.str`): addresses for IPv4 and IPv6, resolving, connecting and dialling
    with a time limit, listening on any address, `send_all`, `recv_within`, `set_nodelay`,
    shutting down, UDP's fixes, `poll`, errors told apart, Winsock started on first use.
-5. **M358: Files and readers** (`std/fs.str`, `std/io.str`, `rails/std/`, `rails/src/exact/`): `File`
+2. **M358: Files and readers** (`std/fs.str`, `std/io.str`, `rails/std/`, `rails/src/exact/`): `File`
    with its modes, sharing and operations, `io.Reader` and `io.Lines`, `FsErr`'s new errors.
-6. **M360: The system's services** (`std/rand.str`, `std/time.str`, `std/sync.str`, `std/sys.str`,
+3. **M360: The system's services** (`std/rand.str`, `std/time.str`, `std/sync.str`, `std/sys.str`,
    `std/env.str`, `rails/std/`, `rails/src/exact/`): randomness from the system, precise sleeping,
    `RwLock` and `Once`, Ctrl-C and the console closing, the user's folders; rails' exact engine
    emulating each call they add.
-7. **M361: Text, slices and seeded maps** (`std/str.str`, `std/algo.str`, `std/map.str`, `std/set.str`,
+4. **M361: Text, slices and seeded maps** (`std/str.str`, `std/algo.str`, `std/map.str`, `std/set.str`,
    `std/reflect.str`): `join`, `repeat`, the slice helpers on `reflect.eq`, `new_seeded` and the
    keyed hash it needs.
 
 ## Sources
 
-- Java: the `StrictMath` and `Math` documentation; JEP 306, "Restore Always-Strict Floating-Point
-  Semantics".
-- Rust: the `f64` documentation on precision; the `libm` crate; `std::net::TcpStream` and
-  `std::fs::OpenOptions` (its Windows share mode).
-- Go: the specification on floating-point fusion; `net.Dialer` (`FallbackDelay`).
-- C23's reserved `cr_` names; the CORE-MATH project (core-math.gitlabpages.inria.fr).
-- Arm's optimized-routines (`math/exp.c`, `log.c`, `pow.c`), as in musl; fdlibm's `k_sin.c` and
-  `k_cos.c`.
-- Glenn Fiedler, "Floating Point Determinism" (gafferongames.com).
+- Rust: `std::net::TcpStream` and `std::fs::OpenOptions` (its Windows share mode).
+- Go: `net.Dialer` (`FallbackDelay`).
 - RFC 8305, "Happy Eyeballs Version 2".
 - Microsoft's documentation: `setsockopt` (`SO_RCVTIMEO`), `WSAPoll`, `SIO_UDP_CONNRESET`,
   `IPV6_V6ONLY`, `GetAddrInfoW`; `ProcessPrng`; `CreateWaitableTimerExW`
@@ -549,7 +365,4 @@ fixed-point numbers (M356); Wave 60 holds M357 and M358 and its kit, messages ov
   (its timeouts, and `user32.dll` and `gdi32.dll`); Daniel Stenberg, "WSAPoll is broken"; Go
   issues 32088 and 34681 (`FILE_SHARE_DELETE`); Zig's `std.Io.Reader` and "Making it harder to
   swallow `error.Canceled`" (ziggit.dev); the Rust CLI book, "Signal handling"; Aumasson,
-  Bernstein and Boßlet, "Hash-flooding DoS reloaded" (29C3, 2012); "Why does we still need
-  StrictMath?" (core-libs-dev, 2022); Arm's optimized-routines `math/exp.c`, on the error without
-  fused multiply-add.
-- Measurements in this document: Strata 1.8.0 on Windows 10, against `msvcrt.dll`, 2026-12-17.
+  Bernstein and Boßlet, "Hash-flooding DoS reloaded" (29C3, 2012).

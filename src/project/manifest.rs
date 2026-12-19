@@ -14,7 +14,7 @@ pub enum TargetKind {
     Dll,
     /// A library of modules for other code to import: no `main`, no output file.
     Kit,
-    /// A workspace of kits released as one (MEGAKITS.md): its members' modules are
+    /// A workspace of kits released as one (SPEC.md): its members' modules are
     /// `kit.<megakit>.<member>.<module>`, and it has no modules of its own.
     Megakit,
 }
@@ -51,7 +51,7 @@ pub struct Package {
     /// `stack`: the stack the program's threads get, in bytes, when it is not the default.
     /// Only a program has one; a library runs on the threads of the program that loads it.
     pub stack: Option<u64>,
-    /// Whether the manifest gave `version`; a megakit's member may not (MEGAKITS.md).
+    /// Whether the manifest gave `version`; a megakit's member may not (SPEC.md).
     pub version_given: bool,
     /// `license`: the licence the package is offered under, an SPDX expression
     /// (`"MIT OR Apache-2.0"`). The compiler keeps it as written; rails' `audit` reads it.
@@ -109,6 +109,9 @@ impl Manifest {
         // Each section and each setting already read, with its line: neither is given twice.
         let mut sections: Vec<(String, usize)> = Vec::new();
         let mut settings: Vec<(String, String, usize)> = Vec::new();
+        // A UTF-8 byte order mark, as Windows PowerShell writes before a file's text, is not
+        // part of the manifest (BUG 350), as it is not part of a source file.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let lines: Vec<&str> = text.lines().collect();
         let mut i = 0;
         while i < lines.len() {
@@ -356,7 +359,7 @@ pub fn check_kit_name(name: &str) -> Result<(), String> {
 /// whose name starts with a dot is the store's own (a kit being copied in), and is not listed
 /// as a version, so a version does not start with one.
 /// A name in `[dependencies]`: a kit's or a megakit's, or one member of a megakit,
-/// `<megakit>.<member>` (MEGAKITS.md).
+/// `<megakit>.<member>` (SPEC.md).
 pub fn check_dependency_name(name: &str) -> Result<(), String> {
     match name.split_once('.') {
         Some((mega, member)) => {
@@ -550,6 +553,14 @@ mod tests {
 
     fn error_of(text: &str) -> (usize, String) {
         Manifest::parse(text).expect_err("this manifest should be refused")
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_text_is_not_read() {
+        let m = Manifest::parse("\u{feff}[package]\nname = \"editor\"\n").unwrap();
+        assert_eq!(m.package.unwrap().name, "editor");
+        // An error after it still names its own line.
+        assert_eq!(error_of("\u{feff}[package]\nname = \"editor\"\nnonsense\n").0, 3);
     }
 
     #[test]

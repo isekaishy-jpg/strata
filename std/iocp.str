@@ -1,6 +1,7 @@
 //! Native Windows I/O Completion Ports (IOCP) async event loop.
 
 test use std.sync
+test use std.testing
 
 extern "kernel32.dll" fn CreateIoCompletionPort(
     file_handle: i64,
@@ -43,6 +44,10 @@ up type Completion = {
     bytes: u32,
     key: u64,
     overlapped: u64,
+    /// 0 for an operation that succeeded; for one that failed, the Windows error it failed
+    /// with (109, `ERROR_BROKEN_PIPE`, for a pipe whose other end closed). `wait` gives a failed
+    /// operation as a completion like any other, not as an `IocpErr`.
+    error: u32 = 0,
 }
 
 /// Create a new standalone Windows I/O Completion Port.
@@ -75,7 +80,9 @@ up fn Iocp.post(p: *Iocp, bytes: u32, key: u64, overlapped: u64) -> void ! IocpE
 }
 
 /// Block up to `timeout_ms` milliseconds waiting for the next completion packet.
-/// Use `INFINITE_MS` to wait indefinitely, or `0` for a non-blocking poll.
+/// Use `INFINITE_MS` to wait indefinitely, or `0` for a non-blocking poll. The completion of
+/// an operation that failed is given too, its `error` saying how; `IocpErr.Timeout` and
+/// `DequeueFailed` are for when nothing was taken from the queue.
 up fn Iocp.wait(p: *Iocp, timeout_ms: u32) -> Completion ! IocpErr {
     var bytes: u32 = 0
     var key: u64 = 0
@@ -83,6 +90,18 @@ up fn Iocp.wait(p: *Iocp, timeout_ms: u32) -> Completion ! IocpErr {
     let ok_flag = GetQueuedCompletionStatus(p.handle, &bytes, &key, &ov, timeout_ms)
     if ok_flag == 0 {
         let gle = GetLastError()
+        // Windows answers false both when nothing was taken from the queue and when what was
+        // taken is the completion of an operation that failed. The second has its
+        // `OVERLAPPED`: it is given, with the error, so that the caller can tell which
+        // operation ended, give back what it kept for it, and see a pipe or a socket closing.
+        if ov != 0 {
+            return ok(Completion {
+                bytes: bytes,
+                key: key,
+                overlapped: ov,
+                error: gle,
+            })
+        }
         if gle == WAIT_TIMEOUT_ERR {
             return err(IocpErr.Timeout)
         }
@@ -111,57 +130,6 @@ up fn Iocp.close(p: *Iocp) {
 // =================================================================================
 // Tests
 // =================================================================================
-
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
 
 test type WorkerCtx = {
     port: *Iocp,
@@ -235,6 +203,6 @@ test "iocp" {
     }
     assert(drained)
 
-    outln("iocp_ok")
-    assert(same_text(printed(), "iocp_ok\n"))
+    testing.outln("iocp_ok")
+    assert(testing.same_text(testing.printed(), "iocp_ok\n"))
 }

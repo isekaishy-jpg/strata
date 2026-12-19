@@ -1,10 +1,12 @@
 //! A subset of TOML 1.0: `[table]` headers, `#` comments, basic `"..."` and literal `'...'`
 //! strings, integers (decimal, hexadecimal `0x`, with underscores), booleans and arrays, which may
 //! span lines. Keys and strings without escapes are views into the text; the rest comes from the
-//! allocator given to `parse`.
+//! allocator given to `parse`. What TOML calls invalid in these is refused: a key or a table
+//! defined twice, an underscore not between two digits, a decimal integer with a leading zero.
 
 use std.mem
 use std.vec
+use std.set
 use std.str as sutil
 use std.str
 test use std.env
@@ -203,6 +205,12 @@ fn parse_key(p: *Parser) -> str ! TomlErr {
     return ok(p.src[start..p.pos])
 }
 
+fn is_hex_digit_at(p: *Parser, at: i64) -> bool {
+    if at >= p.src.len { return false }
+    let c = p.src[at]
+    return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
 fn parse_int(p: *Parser) -> i64 ! TomlErr {
     var neg = false
     if p.pos < p.src.len && (p.src[p.pos] == '-' || p.src[p.pos] == '+') {
@@ -217,6 +225,10 @@ fn parse_int(p: *Parser) -> i64 ! TomlErr {
         loop p.pos < p.src.len {
             let c = p.src[p.pos]
             if c == '_' {
+                // An underscore goes between two digits.
+                if digits == 0 || !is_hex_digit_at(p, p.pos + 1) {
+                    return err(TomlErr.InvalidNumber)
+                }
                 p.pos += 1
                 continue
             }
@@ -252,11 +264,19 @@ fn parse_int(p: *Parser) -> i64 ! TomlErr {
     loop p.pos < p.src.len {
         let c = p.src[p.pos]
         if c == '_' {
+            // An underscore goes between two digits.
+            if digits == 0 || p.pos + 1 >= p.src.len || !is_digit(p.src[p.pos + 1]) {
+                return err(TomlErr.InvalidNumber)
+            }
             p.pos += 1
             continue
         }
         if !is_digit(c) {
             break
+        }
+        // A decimal integer has no leading zero: `0` itself, but never `07`.
+        if digits == 1 && val == 0 {
+            return err(TomlErr.InvalidNumber)
         }
         let d = (c - '0') as u64
         if val > (limit - d) / 10 {
@@ -359,6 +379,12 @@ up fn parse(src: str, arena: mem.Allocator) -> TomlDoc ! TomlErr {
     defer list.free()
 
     var cur_table: str = ""
+    // A key may be defined once in its table, and a table once: the tables seen, and the keys
+    // of the one being read (a table's keys all follow its header, as it has only one).
+    var tables = set.StrSet.new(arena, 16)
+    defer tables.free()
+    var keys = set.StrSet.new(arena, 16)
+    defer keys.free()
 
     loop {
         skip_ws_and_comments_multiline(&p)
@@ -375,12 +401,19 @@ up fn parse(src: str, arena: mem.Allocator) -> TomlDoc ! TomlErr {
                 return err(TomlErr.SyntaxError)
             }
             cur_table = sutil.trim(p.src[start..p.pos])
+            if cur_table.len == 0 || !tables.insert(cur_table) {
+                return err(TomlErr.SyntaxError)
+            }
+            keys.clear()
             p.pos += 1
             let _ = try skip_rest_of_line(&p)
             continue
         }
 
         let key = try parse_key(&p)
+        if !keys.insert(key) {
+            return err(TomlErr.SyntaxError)
+        }
         skip_ws(&p)
         if p.pos >= p.src.len || p.src[p.pos] != '=' {
             return err(TomlErr.SyntaxError)
@@ -744,4 +777,35 @@ test "bug113 toml numbers past i64" {
     assert(str.contains(shown, "a = 9223372036854775808  -> error"))
     assert(str.contains(shown, "a = 0xFFFFFFFFFFFFFFFFFF  -> error"))
     assert(str.contains(shown, "a = -9223372036854775808  -> ok, a = -9223372036854775808"))
+}
+
+test "bug363 toml refuses what TOML calls invalid" {
+    var arena = mem.Arena.pages(1 << 16)
+    defer arena.destroy()
+    // Each was read: a repeated key or table (the first value won), an empty header, and
+    // integers TOML 1.0 does not allow.
+    let bad = [
+        "a = 1\na = 2\n", "\"a\" = 1\na = 2\n", "[t]\nx = 1\n[t]\ny = 2\n", "[t]\n[u]\n[t]\n",
+        "[]\na = 1\n", "a = 1__0\n", "a = 1_\n", "a = _1\n", "a = 0x_10\n", "a = 0x1_\n",
+        "a = 007\n", "a = -01\n", "a = 0_0\n",
+    ]
+    var refused: i64 = 0
+    loop i in 0..bad.len {
+        let _ = parse(bad[i], &arena) catch {
+            refused += 1
+            continue
+        }
+    }
+    assert(refused == bad.len)
+    // The same key in two tables, and the integers TOML allows, are read.
+    var doc = parse("a = 0\nb = -0\nc = 1_000\nd = 0xdead_BEEF\n[t]\na = 2\n[u]\na = 3\n", &arena) catch { assert(false)
+    return }
+    let a0 = doc.get_i64("", "a") catch { null }
+    let b0 = doc.get_i64("", "b") catch { null }
+    let c0 = doc.get_i64("", "c") catch { null }
+    let d0 = doc.get_i64("", "d") catch { null }
+    let ta = doc.get_i64("t", "a") catch { null }
+    let ua = doc.get_i64("u", "a") catch { null }
+    assert(a0 != null && a0 == 0 && b0 != null && b0 == 0 && c0 != null && c0 == 1000)
+    assert(d0 != null && d0 == 0xdeadbeef && ta != null && ta == 2 && ua != null && ua == 3)
 }

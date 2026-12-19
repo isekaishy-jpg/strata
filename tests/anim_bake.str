@@ -103,3 +103,67 @@ test "reject checksum flip and absurd count" {
     _c.free()
     assert(caught)
 }
+
+fn patch(data: []u8, off: i64, v: u64, bytes: i64) {
+    loop i in 0..bytes { data[off + i] = ((v >> ((i * 8) as u64)) & 255) as u8 }
+}
+
+// Whether `.sanim` bytes are refused as invalid track data once `v` is written at `off` and the
+// checksum made right again, as a damaged or hostile file can have it. `good` is put back after.
+fn refused(good: *vec.Vec[u8], off: i64, v: u64, bytes: i64) -> bool {
+    let data = good.ptr[0..good.len]
+    var before = [0 as u8; 8]
+    loop i in 0..bytes { before[i] = data[off + i] }
+    patch(data, off, v, bytes)
+    var h: u64 = 14695981039346656037
+    loop i in abk.HEADER_BYTES..data.len { h = (h ^ (data[i] as u64)) *% 1099511628211 }
+    patch(data, 48, h, 8)
+    var why: ?abk.BakeError = null
+    var c = abk.load_clip(&mem.heap, data) catch |e| {
+        why = e
+        ac.Clip.new(&mem.heap, 0)
+    }
+    c.free()
+    loop i in 0..bytes { data[off + i] = before[i] }
+    return why != null && why == abk.BakeError.InvalidTrackData
+}
+
+test "bug372 a track whose component count is not its kind's is refused" {
+    let alloc = &mem.heap
+    var clip = make_dense_clip(alloc)
+    defer clip.free()
+    var good = abk.bake_clip(alloc, &clip, 0)
+    defer good.free()
+    // Tracks 0, 1 and 2 are a translation (3), a rotation (4) and a scale (3); the component
+    // count is 12 bytes into each 40-byte record.
+    let right = [3 as i64, 4, 3]
+    loop t in 0..3 {
+        loop comps in 0..6 {
+            let bad = refused(&good, abk.HEADER_BYTES + t * 40 + 12, comps as u64, 4)
+            assert(bad == (comps != right[t]))
+        }
+    }
+}
+
+test "bug373 offsets and counts whose sum passes the largest i64 are refused" {
+    let alloc = &mem.heap
+    var clip = make_dense_clip(alloc)
+    defer clip.free()
+    var good = abk.bake_clip(alloc, &clip, 0)
+    defer good.free()
+    let top: u64 = 9223372036854775807
+    let huge = [top, top - 1, top - 64, top / 2, top / 4 + 1, top + 1, 0xFFFFFFFFFFFFFFFF]
+    // Track 1's first time, key count and first value; marker 0's name offset and length.
+    let track = abk.HEADER_BYTES + 40
+    let marker = abk.HEADER_BYTES + 3 * 40
+    let fields = [track + 16, track + 24, track + 32, marker + 16, marker + 24]
+    loop f in 0..fields.len {
+        loop h in 0..huge.len { assert(refused(&good, fields[f], huge[h], 8)) }
+    }
+    // One past the end is refused, and the last that fits is not: 195 times, and 650 values of
+    // which the rotation takes 260; a name of 3 bytes.
+    assert(refused(&good, track + 16, 131, 8) && refused(&good, track + 32, 391, 8))
+    assert(!refused(&good, track + 16, 130, 8) && !refused(&good, track + 32, 390, 8))
+    assert(refused(&good, marker + 16, 1, 8) && refused(&good, marker + 24, 4, 8))
+    assert(!refused(&good, marker + 24, 2, 8))
+}

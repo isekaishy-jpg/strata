@@ -157,6 +157,16 @@ fn finding(err: &str) -> Option<(String, Vec<Place>)> {
     Some((line, stack))
 }
 
+/// The blocks the compiled engine's heap said were never freed, as the program's `main`
+/// returned: a line `rails leak: <bytes>` each. It keeps no record of where a block was made
+/// (the exact engine's to say), so each is a leak made at no known place.
+fn leaks(err: &str) -> Vec<(String, usize, Place)> {
+    err.lines()
+        .filter_map(|line| line.strip_prefix("rails leak: ")?.trim().parse::<usize>().ok())
+        .map(|size| ("a heap block".to_string(), size, Place { function: "".into(), file: "".into(), line: 0, from: None }))
+        .collect()
+}
+
 /// One run as the report tells it.
 fn report_run(test: Option<(&str, usize, Option<&str>)>, ran: &Ran, replay: String) -> Run {
     let mut run = Run {
@@ -175,6 +185,11 @@ fn report_run(test: Option<(&str, usize, Option<&str>)>, ran: &Ran, replay: Stri
         run.finding = Some(what);
         run.stack = stack;
         return run;
+    }
+    run.leaks = crate::report::group_leaks(&leaks(&ran.err));
+    // The engine that says where each was made is the one to run it on again.
+    if !run.leaks.is_empty() && !run.replay.contains(" --exact") {
+        run.replay = run.replay.replacen(" --memory", " --memory --exact", 1).replacen(" --threads", " --threads --exact", 1);
     }
     // What the test said when it stopped: its last line before the stack `--debug` writes after
     // it (BUG 263), not the last frame of that stack.

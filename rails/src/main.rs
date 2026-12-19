@@ -4,7 +4,9 @@
 //!
 //! A run reports what it finds; the exit code says only whether rails could run: 0 when it ran,
 //! 1 when it could not (a compiler from another build, a program that does not compile, a check
-//! this build does not have), 2 for a command line it cannot read.
+//! this build does not have), 2 for a command line it cannot read. With `--deny-findings` a run
+//! that found anything (a finding, a leak, a test that failed) ends with 3, for a build step
+//! that is to stop on it.
 
 mod audit;
 mod command;
@@ -154,7 +156,9 @@ fn exact_check(file: &Path, request: &Request, threads: bool) -> Result<(), Stri
     let prepared = exact::prepare(file, &options)?;
     let shown = strata::locate::display(file);
     let check = if threads { "threads" } else { "memory" };
-    let mut flags = format!("--{check}");
+    // A replay runs on this engine too: `memory` alone is the compiled one, so it says
+    // `--exact`; a replay of `threads` names its order, which this engine alone takes.
+    let mut flags = if threads { format!("--{check}") } else { format!("--{check} --exact") };
     for (on, flag) in [(request.isolate, " --isolate"), (request.strict, " --strict"), (request.native_calls, " --native-calls")] {
         if on {
             flags.push_str(flag);
@@ -295,6 +299,8 @@ fn exact_check(file: &Path, request: &Request, threads: bool) -> Result<(), Stri
 fn mutate(file: &Path, request: &Request) -> Result<(), String> {
     let only = request.test.clone().flatten();
     let o = mutate::run(file, only.as_deref())?;
+    // A mutant no test noticed, and a test that fails as written, are what mutate finds.
+    report::found(o.survived.len() + o.failing.len());
     let shown = strata::locate::display(file);
     if request.json {
         let point = |p: &mutate::Point| {
@@ -385,8 +391,12 @@ fn run_file(file: &Path, request: &Request, can: &[Check]) -> Result<(), ()> {
     if can.contains(&Check::Static) {
         let shown = strata::locate::display(file);
         match stat::check(file, request.test.is_some()) {
-            Ok(o) if request.json => println!("{}", static_json(&shown, &o)),
+            Ok(o) if request.json => {
+                report::found(o.findings.len());
+                println!("{}", static_json(&shown, &o));
+            }
             Ok(o) => {
+                report::found(o.findings.len());
                 for f in &o.findings {
                     eprintln!("rails static: finding: {}:{}: the program {}", f.file, f.line, f.text);
                 }
@@ -515,7 +525,11 @@ fn run(request: Request) -> ExitCode {
     if checks.contains(&Check::Audit) {
         let file = &files[0];
         let shown = strata::locate::display(file);
-        match audit::run(file, request.against.as_deref()) {
+        let audited = audit::run(file, request.against.as_deref());
+        if let Ok(said) = &audited {
+            report::found(said.iter().filter(|s| s.finding).count());
+        }
+        match audited {
             Ok(said) if request.json => {
                 let lines: Vec<String> = said.iter().map(|s| format!("{{\"finding\":{},\"text\":{}}}", s.finding, report::json_str(&s.text))).collect();
                 println!("{{\"file\":{},\"check\":\"audit\",\"lines\":[{}],\"findings\":{}}}", report::json_str(&shown), lines.join(","), said.iter().filter(|s| s.finding).count());
@@ -557,11 +571,15 @@ fn run(request: Request) -> ExitCode {
                 }
             }
         }
+        report::found(findings);
         if request.json {
             println!("{{\"level\":\"{}\",\"steps\":[{}],\"findings\":{findings}}}", level.name(), lines.join(","));
         } else {
             eprintln!("rails {}: {findings} finding{} beyond the checks", level.name(), if findings == 1 { "" } else { "s" });
         }
+    }
+    if request.deny_findings && report::any_found() {
+        return ExitCode::from(3);
     }
     ExitCode::SUCCESS
 }

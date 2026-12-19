@@ -3246,16 +3246,17 @@ up fn main() -> i64 {
 "#;
     let formatted = format_source(src, "main.str").unwrap();
 
-    // Parentheses the meaning depends on are kept; ones it does not are dropped.
+    // Parentheses the meaning depends on are kept, and so are those written round an operand
+    // that is itself an operator's expression (BUG 347); those round a name are dropped.
     for kept in [
         "let a = (p.x + 1) * (p.y - 1) // trailing",
         "let b = a - (p.x - 1)",
         "let c = -(a + b)",
         "let d = !(a > b)",
         "let e = (a / 2) as u8",
-        "let f = a as u8 + 1",
+        "let f = (a as u8) + 1",
         "let g = -(a as i64)",
-        "let h = (a + b) * 2 +% c *% (a -% b)",
+        "let h = (a + b) * 2 +% (c *% (a -% b))",
         "let k = a - b - c",
         "let m = (&p).x + p.y",
         "if (P { x: 1, y: 2 }.x == 1) {",
@@ -3364,15 +3365,13 @@ fn formatter_preserves_every_source_file() {
 #[test]
 fn test_formatter_keeps_string_bytes() {
     // Kept in Rust: it checks the formatter on source text.
-    // A string is a sequence of bytes. Text written as UTF-8 comes back as it was written;
-    // a control code or a byte that is not valid text comes back as an escape. Either way
-    // the bytes are the same.
+    // A string is a sequence of bytes, and comes back as it was spelled: text written as
+    // UTF-8 as that text, and an escape as that escape, also where escapes together spell
+    // valid text (BUG 347). The bytes are the same.
     let src = "use std.io\n\nup fn main() -> i64 {\n    let text = \"caf\u{e9} \u{2014} \u{65e5}\u{672c}\u{8a9e}\"\n    let mixed = \"tab\\there \\x1b[0m caf\\xC3\\xA9 \\xFF\\x00 end\"\n    io.println(text)\n    io.println_i64(text.len + mixed.len)\n    return 0\n}\n";
     let formatted = format_source(src, "main.str").unwrap();
     assert!(formatted.contains("let text = \"caf\u{e9} \u{2014} \u{65e5}\u{672c}\u{8a9e}\""), "{formatted}");
-    assert!(formatted.contains("tab\\there") && formatted.contains("\\x1B[0m"), "{formatted}");
-    // The two bytes of the accented letter are valid text, so they come back as the letter.
-    assert!(formatted.contains("caf\u{e9} \\xFF\\0 end"), "{formatted}");
+    assert!(formatted.contains("\"tab\\there \\x1b[0m caf\\xC3\\xA9 \\xFF\\x00 end\""), "{formatted}");
     assert_eq!(shape_of(src, "a").0, shape_of(&formatted, "b").0);
     assert_eq!(format_source(&formatted, "main.str").unwrap(), formatted);
     let (code_a, out_a) = compile_and_run_snippet("fmt_bytes_original", src);
@@ -6773,7 +6772,7 @@ fn test_cli_version_flag() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), format!("strata {}", env!("CARGO_PKG_VERSION")));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.1");
 }
 
 #[test]
@@ -8171,7 +8170,8 @@ fn test_lsp_hover_formatting_and_fmt_check() {
             && msgs[0].contains("\"hoverProvider\":true")
     );
     assert!(msgs[1].contains("type Vec2 // struct (2 fields)"));
-    assert!(msgs[2].contains("up fn add_two(a, b)"));
+    // The whole signature, with its types (BUG 352), not `add_two(a, b) -> ...`.
+    assert!(msgs[2].contains("up fn add_two(a: i64, b: i64) -> i64"), "{}", msgs[2]);
     assert!(msgs[3].contains("\"newText\"") && msgs[3].contains("a + b"));
 
     // CLI `strata fmt --check` on unformatted -> exit 1, then `--write` + `--check` -> exit 0
@@ -8789,15 +8789,15 @@ fn test_lsp_references_and_rename() {
     ));
     // main.str calls `scale_val` twice and has a string literal "scale_val" (ignored!)
     input.extend(frame(
-        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///main.str","languageId":"strata","version":1,"text":"up fn main() -> i64 {\n    let s = \"scale_val\"\n    return scale_val(1) + scale_val(2)\n}\n"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///main.str","languageId":"strata","version":1,"text":"use lib\n\nup fn main() -> i64 {\n    let s = \"scale_val\"\n    return lib.scale_val(1) + lib.scale_val(2)\n}\n"}}}"#,
     ));
-    // 1. Find references on `scale_val` at main.str line 2, char 12 -> 3 total (1 in lib.str + 2 in main.str)
+    // 1. Find references on `scale_val` at main.str line 4, char 16 -> 3 total (1 in lib.str + 2 in main.str)
     input.extend(frame(
-        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///main.str"},"position":{"line":2,"character":12},"context":{"includeDeclaration":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///main.str"},"position":{"line":4,"character":16},"context":{"includeDeclaration":true}}}"#,
     ));
     // 2. Rename `scale_val` -> `double_val` across workspace
     input.extend(frame(
-        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///main.str"},"position":{"line":2,"character":12},"newName":"double_val"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///main.str"},"position":{"line":4,"character":16},"newName":"double_val"}}"#,
     ));
     input.extend(frame(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#));
     input.extend(frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#));
@@ -8817,7 +8817,7 @@ fn test_lsp_references_and_rename() {
     // msgs: [0]=init, [1]=refs, [2]=rename, [3]=shutdown
     assert_eq!(msgs.len(), 4, "unexpected messages: {:?}", msgs);
     assert!(msgs[0].contains("\"referencesProvider\":true") && msgs[0].contains("\"renameProvider\":true"));
-    // Exactly 3 references: 1 on line 1 of lib.str, 2 on line 2 of main.str (0 on line 0/1 comments/strings)
+    // Exactly 3 references: 1 on line 1 of lib.str, 2 on line 4 of main.str (none in comments or strings)
     assert_eq!(msgs[1].matches("\"range\":").count(), 3, "refs: {}", msgs[1]);
     assert!(msgs[1].contains("\"uri\":\"file:///lib.str\"") && msgs[1].contains("\"uri\":\"file:///main.str\""));
     assert!(
@@ -10877,7 +10877,7 @@ fn test_bug45_lsp_positions_are_utf16_columns() {
 
     for n in 0..3 {
         let hover = tools_lsp_reply(&replies, 10 + n);
-        assert!(hover.contains("fn twice(x)"), "hover on line {}: {hover}", 7 + n);
+        assert!(hover.contains("fn twice(x: i64) -> i64"), "hover on line {}: {hover}", 7 + n);
         let definition = tools_lsp_reply(&replies, 20 + n);
         // The definition's range is the name `twice` (since the fix for 93), not `fn tw`.
         assert!(definition.contains(&at(2, 3, 8)), "definition from line {}: {definition}", 7 + n);
@@ -12712,14 +12712,14 @@ fn test_a_frame_that_threatens_the_stack_is_warned_about() {
         "large_frame",
         &[(
             "main.str",
-            "use std.io\n\nup fn main() -> i64 {\n    var buf: [600000]u8 = [0; 600000]\n    buf[7] = 3\n    io.println_i64(buf[7] as i64)\n    return 0\n}\n",
+            "use std.io\n\nup fn main() -> i64 {\n    var buf: [600000]u8 = [0; 600000]\n    loop i in 0..600000 {\n        buf[i] = (i & 7) as u8\n    }\n    io.println_i64(buf[7] as i64)\n    return 0\n}\n",
         )],
     );
     let (code, _, stderr) = strata_in(&dir, Some(&repo_root()), &["build", "main.str", "-o", "main.exe"]);
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(code, 0, "{stderr}");
     // A quarter of the 2 MiB a program's threads get is 512 KiB.
-    assert!(stderr.contains("warning: `main` takes 586 KiB of stack each time it runs, a quarter or more"), "{stderr}");
+    assert!(stderr.contains("warning: `main` takes 587 KiB of stack each time it runs, a quarter or more"), "{stderr}");
     assert!(stderr.contains("most of it is `buf` (586 KiB)"), "{stderr}");
 }
 
@@ -14869,7 +14869,6 @@ fn test_every_builtin_round_trips_through_the_formatter() {
         let call = match def.args {
             Args::Type => format!("{}(i64)", def.name),
             Args::TypeAndField => format!("{}(S, a)", def.name),
-            Args::TypeAndIndex => format!("{}(S, 0)", def.name),
             Args::Values(ps) => format!("{}({})", def.name, vec!["x"; ps.len()].join(", ")),
             Args::Declared => unreachable!("only std functions are declared"),
         };
@@ -15301,7 +15300,7 @@ fn test_debug_builds_mark_each_statement_in_the_machine_code() {
          \x20   var a: i64 = 3\n\
          \x20   a = count(a, 0)\n\
          \x20   if a > 5 {\n\
-         \x20       io.println_i64(a)\n\
+         \x20       io.println(\"more\")\n\
          \x20   }\n\
          \x20   return 0\n\
          }\n",
@@ -15328,7 +15327,7 @@ fn test_debug_builds_mark_each_statement_in_the_machine_code() {
         body[..end].lines().filter_map(|l| l.trim().strip_prefix("; ")).map(str::to_string).collect()
     };
     let main = marks_in(&debug, "main");
-    // Each statement of `main`, in order, in its own file; the inlined `println_i64` keeps
+    // Each statement of `main`, in order, in its own file; the inlined `println` keeps
     // the lines of `io.str`.
     let mine: Vec<&String> = main.iter().filter(|m| m.starts_with("lines.str:")).collect();
     // The call inside the `if` (line 12) has code of its own, the load of `a`, which a
@@ -19122,7 +19121,7 @@ fn test_bug236_a_release_program_keeps_only_the_strings_its_code_uses() {
 
 #[test]
 fn test_m335_a_megakits_members_are_named_under_it_and_released_only_with_it() {
-    // MEGAKITS.md: a workspace of kits released as one. Its members' modules are
+    // SPEC.md, megakits: a workspace of kits released as one. Its members' modules are
     // `kit.<megakit>.<member>.<module>` everywhere, members use one another by that name, a
     // program of the workspace too, and a member gives no version or dependencies of its own.
     let dir = locate_test_dir("m335_megakit");
@@ -19184,7 +19183,7 @@ fn test_m335_a_megakits_members_are_named_under_it_and_released_only_with_it() {
 
 #[test]
 fn test_m336_a_megakit_is_packed_installed_and_taken_whole_or_in_part() {
-    // MEGAKITS.md: packed once, installed once, and taken whole (`demo = "1.0"`) or one member
+    // SPEC.md, megakits: packed once, installed once, and taken whole (`demo = "1.0"`) or one member
     // (`"demo.core" = "1.0"`), which brings the members it imports and only the kits they use.
     let dir = locate_test_dir("m336_megakit");
     let store = dir.join("store");
@@ -20694,4 +20693,1482 @@ up fn main() -> i64 {
     assert_eq!(fast, checked, "an optimized build and a --debug one differ");
     // sin(1e6) = -0.349993502..., 3pi/4 = 2.356194490...
     assert_eq!(fast, "1.0000000009\n0.333333333256\n1.414213562\n-0.349993502\n2.356194490\n");
+}
+
+#[test]
+fn test_bug278_a_value_copied_to_itself_does_not_stop_the_compiler() {
+    // Kept in Rust: the compiler itself never finished, so the build runs on a thread of its
+    // own with a time limit. `v1 |= 0` is left as a copy of `v1` to itself, and the check of the
+    // register assignment took `[v1, v1]` and `[v1]` for different answers each time round.
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ran = compile_and_run_snippet(
+            "bug278",
+            r#"
+use std.io
+
+fn f4() -> i64 {
+    var t: i64 = 0
+    var sb: i64 = 2
+    var v1: i64 = 1
+    v1 |= (sb -% sb)
+    loop v3 in 0..(if v1 >= 1 { 1 } else { 1 }) {
+        t = (if 1 < sb { sb } else { 1 })
+        if v3 == 1 { continue }
+        v1 +%= 1
+    }
+    return t + v1
+}
+
+up fn main() -> i64 {
+    io.println_i64(f4())
+    return 0
+}
+"#,
+        );
+        let _ = send.send(ran);
+    });
+    let (code, out) = receive
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the compiler did not finish building the program");
+    assert_eq!((code, out.as_str()), (0, "4\n"));
+}
+
+#[test]
+fn test_bug279_the_same_source_builds_the_same_program_every_time() {
+    // Kept in Rust: it compares the files the compiler writes. A loop of a known count whose
+    // body is several blocks is unrolled, each copy naming the body's own values afresh; they
+    // were named in a hash set's order, which differs each time one is made, and a value's name
+    // decides its register.
+    let dir = locate_test_dir("bug279");
+    let src = dir.join("main.str");
+    fs::write(
+        &src,
+        r#"use std.io
+
+fn tally(data: []i64, bias: i64) -> i64 {
+    var total: i64 = 0
+    loop i in 0..6 {
+        let a = data[i] * 3 + bias
+        let b = a ^ (a >> 2)
+        let c = b + i * 7
+        let d = c - (a & 5)
+        if c > 10 {
+            total += d - a
+        } else {
+            total -= b + d
+        }
+    }
+    return total
+}
+
+up fn main() -> i64 {
+    var d: [8]i64 = [5, -3, 12, 7, 0, 9, 1, 4]
+    io.println_i64(tally(d[0..8], 2))
+    return 0
+}
+"#,
+    )
+    .unwrap();
+    let build = || compile_file(&src, Some(std_dir())).unwrap_or_else(|e| panic!("{e}")).link.exe_bytes;
+    let first = build();
+    for again in 1..12 {
+        assert!(build() == first, "build {again} of the same source differs from the first");
+    }
+    let (code, out) = compile_and_run_file(&src);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!((code, out.as_str()), (0, "108\n"));
+}
+
+#[test]
+fn test_bug336_a_copy_of_a_constant_that_is_zeroed_reads_as_zero() {
+    // Kept in Rust: it runs one program as a release build and as a `--debug` one.
+    // `var t = K` copies a module-level constant into a slot, and a load from the slot was
+    // folded to the constant's bytes until something wrote memory. `t = P { a: 0, b: 0 }` is a
+    // `MemZero`, which was not counted as a write: `t.a` read 7 in a `--debug` build, and in a
+    // release build once `&t` was used later.
+    let src = r#"use std.fmt
+
+type P = { a: i32, b: i32 }
+type Q = { a: u8, b: u8, c: u8, d: u8 }
+type Kind = | A | B | C
+type Row = { k: Kind, n: u8 }
+let K = P { a: 7, b: 9 }
+let KQ = Q { a: 1, b: 2, c: 3, d: 4 }
+let ROWS: [3]Row = [Row { k: Kind.C, n: 5 }, Row { k: Kind.B, n: 6 }, Row { k: Kind.A, n: 7 }]
+
+var sink: i64 = 0
+fn keep(p: *P) { sink += p.a as i64 }
+fn keepq(p: *Q) { sink += p.a as i64 }
+var keep_slot: ?fn(*P) = null
+var keepq_slot: ?fn(*Q) = null
+
+fn one() -> i64 {
+    var t = K
+    t = P { a: 0, b: 0 }
+    return t.a as i64 * 100 + t.b as i64
+}
+
+fn two() -> i64 {
+    var t = K
+    t = P { a: 0, b: 0 }
+    let r = t.a as i64 * 100 + t.b as i64
+    let f = keep_slot
+    if f != null { f(&t) }
+    return r
+}
+
+fn three() -> i64 {
+    var q = KQ
+    q = Q { a: 0, b: 0, c: 0, d: 0 }
+    let r = q.a as i64 + q.d as i64 * 10
+    let f = keepq_slot
+    if f != null { f(&q) }
+    return r
+}
+
+fn four(i: i64) -> i64 {
+    var row = ROWS[0]
+    row = Row { k: Kind.A, n: 0 }
+    let r = (row.k as i64) * 10 + row.n as i64
+    return r + i
+}
+
+fn five() -> i64 {
+    var arr: [2]P = [K, K]
+    arr[0] = P { a: 0, b: 0 }
+    let r = arr[0].a as i64 * 100 + arr[1].a as i64
+    let f = keep_slot
+    if f != null { f(&arr[0]) }
+    return r
+}
+
+let C1 = one()
+let C4 = four(0)
+
+up fn main() -> i64 {
+    keep_slot = keep
+    keepq_slot = keepq
+    fmt.println("{} {} {} {} {} | compile time {} {}", one(), two(), three(), four(0), five(), C1, C4)
+    return 0
+}
+"#;
+    let want = "0 0 0 0 7 | compile time 0 0\n";
+    let (code, out) = compile_and_run_snippet("bug336", src);
+    assert_eq!((code, out.as_str()), (0, want), "release");
+    let dir = locate_test_dir("bug336");
+    fs::write(dir.join("main.str"), src).unwrap();
+    let (code, out, err) = strata_in(&dir, None, &["run", "main.str", "--debug"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!((code, out.as_str()), (0, want), "--debug: {err}");
+}
+
+#[test]
+fn test_bug355_a_stack_names_the_line_of_code_after_a_check() {
+    // Kept in Rust: it reads the stack a `--debug` program writes as it stops.
+    // The code that goes on with a statement after its null check is in a block of its own,
+    // with no position before it. Its line was that of the block laid out before it, the
+    // failing side of an earlier statement's check: the call on line 14 was said to be on
+    // line 12. `shallow` is inlined, where the inliner made the same mistake of the call's
+    // line; `deep` is called, where code generation made it.
+    let dir = locate_test_dir("bug355");
+    let program = |callee: &str| {
+        format!(
+            "use std.io\nuse std.mem\n\nfn shallow(x: u8) -> i64 {{\n    panic(\"stopped\")\n}}\n\n\
+             fn deep(x: u8) -> i64 {{\n    var s: i64 = 0\n    loop i in 0..3 {{ s += i }}\n    if x == 7 {{ panic(\"stopped\") }}\n    return s\n}}\n\n\
+             fn main() {{\n    let p = mem.heap_alloc(8)\n    p.* = 7\n    io.println(\"a\")\n    let v = {callee}(p.*)\n    io.println(\"b\")\n}}\n"
+        )
+    };
+    for (callee, inside) in [("shallow", 5), ("deep", 11)] {
+        fs::write(dir.join("main.str"), program(callee)).unwrap();
+        let (code, out, err) = strata_in(&dir, None, &["run", "main.str", "--debug"]);
+        assert_ne!(code, 0, "{callee}: {out}{err}");
+        let stack = err.split("the stack, innermost first:\n").nth(1).unwrap_or_else(|| panic!("{callee}: no stack in: {err}"));
+        let lines: Vec<&str> = stack.lines().take(2).map(str::trim).collect();
+        assert_eq!(lines, [format!("main.str:{inside}"), "main.str:19".to_string()], "{callee}: {err}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug342_a_failing_test_is_not_cached_as_passed_by_another_of_its_name() {
+    // Kept in Rust: it runs `strata test` twice and reads what the second run kept.
+    // Passes were kept by name: of two tests named alike, the failure removed the name and the
+    // pass after it put it back, and the next run took both as passed.
+    let dir = locate_test_dir("bug342");
+    let tmp = dir.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(
+        dir.join("dup.str"),
+        "test \"same\" {\n    assert(1 == 2)\n}\n\ntest \"same\" {\n    assert(2 == 2)\n}\n\nfn main() {}\n",
+    )
+    .unwrap();
+    let test = || -> (i32, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_strata"))
+            .args(["test", "dup.str"])
+            .current_dir(&dir)
+            .env_remove("STRATA_HOME")
+            .env("TMP", &tmp)
+            .env("TEMP", &tmp)
+            .output()
+            .unwrap();
+        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"))
+    };
+    let (code, first) = test();
+    assert_eq!(code, 1, "{first}");
+    assert!(first.contains("1 passed, 1 failed."), "{first}");
+    let (code, second) = test();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 1, "{second}");
+    assert!(second.contains("test same ... FAILED"), "{second}");
+    assert!(second.contains("test same ... ok (cached)"), "{second}");
+    assert!(second.contains("1 passed (1 cached), 1 failed."), "{second}");
+}
+
+#[test]
+fn test_bug345_a_project_debug_build_writes_its_pdb() {
+    // Kept in Rust: it checks the files `strata build` leaves in a project.
+    // The program's debug directory names `app.pdb`; only a build of one file wrote it.
+    let dir = locate_test_dir("bug345");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("strata.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nkind = \"exe\"\nentry = \"src/main.str\"\n").unwrap();
+    fs::write(dir.join("src").join("main.str"), "use std.io\n\nfn main() {\n    io.println(\"x\")\n}\n").unwrap();
+    let pdb = dir.join("build").join("debug").join("app.pdb");
+    let (code, _, err) = strata_in(&dir, None, &["build", "--debug"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(fs::metadata(&pdb).is_ok_and(|m| m.len() > 0), "no {} after: {err}", pdb.display());
+    // One that is gone is made again, though the program itself is up to date.
+    fs::remove_file(&pdb).unwrap();
+    let (code, _, err) = strata_in(&dir, None, &["build", "--debug"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(pdb.is_file(), "the .pdb was not made again: {err}");
+    let (_, _, err) = strata_in(&dir, None, &["build", "--debug"]);
+    assert!(err.contains("Up to date"), "{err}");
+    // A release build names none and writes none.
+    let (code, _, err) = strata_in(&dir, None, &["build"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!dir.join("build").join("release").join("app.pdb").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug321_a_string_constant_has_its_bytes_at_compile_time() {
+    // The lexer keeps a string's bytes one to a character, and the evaluator counted and read
+    // the characters' UTF-8: a byte of 128 or more was two. `LEN` was 6 and `SECOND` 131.
+    let src = "use std.fmt\n\nlet TEXT = \"\\xC3\\xA9\\xFF\"\nlet LEN = TEXT.len\nlet SECOND = TEXT[1]\nlet THIRD = TEXT[2]\nlet WRITTEN = \"\u{e9}\u{20ac}\"\nlet WRITTEN_LEN = WRITTEN.len\nlet LAST = WRITTEN[4]\n\nfn main() {\n    var room: [TEXT.len]u8 = [0; TEXT.len]\n    room[0] = 1\n    fmt.println(\"{} {} {} {} {} {} | {} {} {} {} {}\", LEN, SECOND, THIRD, room.len, WRITTEN_LEN, LAST, TEXT.len, TEXT[1], TEXT[2], WRITTEN.len, WRITTEN[4])\n}\n";
+    let (code, out) = compile_and_run_snippet("bug321", src);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, "3 169 255 3 5 172 | 3 169 255 5 172\n");
+}
+
+#[test]
+fn test_bug325_two_locals_of_one_name_are_two_to_the_escape_check() {
+    // What a local may point into was kept by its name for the whole function, so the `p`
+    // returned here, which only ever held a parameter, was taken to hold `&x`.
+    let src = r#"use std.fmt
+
+fn pick(a: *i64, first: bool) -> *i64 {
+    if first {
+        var x: i64 = 1
+        let p = &x
+        p.* += 1
+    } else {
+        let p = a
+        return p
+    }
+    loop it in 0..2 {
+        var y: i64 = it
+        let cur = &y
+        cur.* += 1
+    }
+    let cur = a
+    return cur
+}
+
+fn main() {
+    var n: i64 = 5
+    fmt.println("{} {}", pick(&n, true).*, pick(&n, false).*)
+}
+"#;
+    let (code, out) = compile_and_run_snippet("bug325", src);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, "5 5\n");
+    // A local that does hold a local's address is still refused, in an inner block, when an
+    // outer local of its name does not, and so is one read after its block has closed over it.
+    let inner = "fn f(a: *i64) -> *i64 {\n    let p = a\n    if a.* > 0 {\n        var x: i64 = 1\n        let p = &x\n        return p\n    }\n    return p\n}\n\nfn main() {\n    var n: i64 = 1\n    let _ = f(&n)\n}\n";
+    let msg = check_snippet_error("bug325_inner", inner);
+    assert!(msg.contains("cannot return pointer or slice referencing local variable 'x'"), "{msg}");
+    let shadow = "fn f(a: *i64) -> *i64 {\n    var x: i64 = 1\n    let p = &x\n    if a.* > 0 {\n        let p = a\n        p.* += 1\n    }\n    return p\n}\n\nfn main() {\n    var n: i64 = 1\n    let _ = f(&n)\n}\n";
+    let msg = check_snippet_error("bug325_shadow", shadow);
+    assert!(msg.contains("cannot return pointer or slice referencing local variable 'x'"), "{msg}");
+}
+
+#[test]
+fn test_bug322_a_field_of_a_tuple_inside_a_tuple() {
+    // `t.0.1` was `t.` and the float `0.1`: digits after a `.` are a field and nothing more.
+    let src = r#"use std.fmt
+
+type Pair = { at: (i64, (i64, i64)) }
+
+fn main() {
+    var t: ((i64, i64), i64) = ((1, 2), 3)
+    t.0.1 = 20
+    let deep: (i64, (i64, (i64, i64))) = (4, (5, (6, 7)))
+    let p = Pair { at: (8, (9, 10)) }
+    let half = 0.5
+    fmt.println("{} {} {} {} {} {} {}", t.0.0, t.0.1, t.1, deep.1.1.0, deep.1.1.1, p.at.1.0, half)
+}
+"#;
+    let (code, out) = compile_and_run_snippet("bug322", src);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, "1 20 3 6 7 9 0.5\n");
+}
+
+#[test]
+fn test_bug332_a_debug_build_names_a_division_by_zero() {
+    // Kept in Rust: it reads what a program that stops writes to its error stream.
+    // `/`, `%`, `/=` and `%=` by a zero known only at run time ended a `--debug` program with
+    // the processor's fault and nothing written. A unary `-` that overflows named no line.
+    let dir = locate_test_dir("bug332");
+    fs::create_dir_all(&dir).unwrap();
+    let program = |body: &str| {
+        format!("use std.fmt\nuse std.env\nuse std.mem\n\nfn work(n: i64) -> i64 {{\n    var x: i64 = 7 + n\n{body}\n    return x\n}}\n\nfn main() {{\n    var arena = mem.Arena.pages(4096)\n    let n = (env.args(&arena).len as i64) - 1\n    fmt.println(\"{{}}\", work(n))\n}}\n")
+    };
+    let cases = [
+        ("    x = x / n", "division by zero in", "(main.str:7: `/` on i64)"),
+        ("    x = x % n", "division by zero in", "(main.str:7: `%` on i64)"),
+        ("    x /= n", "division by zero in", "(main.str:7: `/=` on i64)"),
+        ("    x %= n", "division by zero in", "(main.str:7: `%=` on i64)"),
+        ("    let small = (x - 7) as u8\n    x = (9 % small) as i64", "division by zero in", "(main.str:8: `%` on u8)"),
+        ("    x = -9223372036854775807 - 1 + n\n    x = -x", "integer overflow in", "(main.str:8: unary `-` on i64)"),
+    ];
+    for (body, what, at) in cases {
+        fs::write(dir.join("main.str"), program(body)).unwrap();
+        let (code, out, err) = strata_in(&dir, None, &["run", "main.str", "--debug"]);
+        assert_eq!(code, 1, "{body}: {out}{err}");
+        assert!(err.contains(what) && err.contains(at), "{body}: {err}");
+        assert!(err.contains("the stack, innermost first:"), "{body}: {err}");
+    }
+    // A divisor that is not zero divides as before, and a float divided by zero is a float.
+    fs::write(
+        dir.join("main.str"),
+        "use std.fmt\n\nfn main() {\n    var a: i64 = 17\n    var z: f64 = 0.0\n    a /= 5\n    a %= 2\n    fmt.println(\"{} {} {}\", a, 17 / (a + 4), 1.0 / z)\n}\n",
+    )
+    .unwrap();
+    let (code, out, err) = strata_in(&dir, None, &["run", "main.str", "--debug"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.replace("\r\n", "\n"), "1 3 inf\n");
+}
+
+#[test]
+fn test_bug347_the_formatter_keeps_how_a_value_is_spelled() {
+    // A pattern's character or hex number came out as a decimal number, a string's `\x`
+    // escapes that spell UTF-8 as the characters, and the parentheses that say how `|`, `<<`,
+    // `&&` and `||` group were dropped.
+    let src = "fn kind(c: u8, bytes: []u8, a: bool, b: bool, d: bool) -> i64 {\n    let w = (bytes[7] as u64) | ((bytes[8] as u64) << 8)\n    let q = a || (b && d)\n    let s = \"Se\\xCC\\x81a\"\n    let r = r\"\\\\.\\pipe\\x\"\n    return match c {\n        '+' => 1\n        0x80..=0xBF => 2\n        '\\n' | '\\t' => 3\n        200 => 4\n        _ => 0\n    }\n}\n";
+    let formatted = format_source(src, "main.str").unwrap();
+    assert_eq!(formatted, src);
+    // What is not an operand's own grouping is still tidied: parentheses round a whole value
+    // or a name go, a raw tab in a string becomes its escape, and a pattern is spaced one way.
+    let loose = "fn f(c: i64, w: i64) -> i64 {\n    let odd = ( w )\n    let whole = (w + 1)\n    let s = \"a\tb\"\n    return match c {\n        0x10 ..= 0x1F => (whole)\n        - 1 => odd\n        _ => 0\n    }\n}\n";
+    let tidy = "fn f(c: i64, w: i64) -> i64 {\n    let odd = w\n    let whole = w + 1\n    let s = \"a\\tb\"\n    return match c {\n        0x10..=0x1F => whole\n        -1 => odd\n        _ => 0\n    }\n}\n";
+    let formatted = format_source(loose, "main.str").unwrap();
+    assert_eq!(formatted, tidy);
+    assert_eq!(format_source(&formatted, "main.str").unwrap(), formatted);
+}
+
+#[test]
+fn test_bug341_the_test_run_does_not_wait_for_what_a_test_started() {
+    // Kept in Rust: it times `strata test`.
+    // A process a test starts has the test program's output open, and the run read that output
+    // to its end: eleven seconds here, and past the time limit for as long as the process lived.
+    let dir = locate_test_dir("bug341");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("main.str"),
+        "use std.proc\n\ntest \"leaves a process behind\" {\n    let c = proc.spawn(\"ping -n 12 127.0.0.1\") catch { return }\n    assert(c.pid != 0)\n}\n\ntest \"second\" {\n    assert(2 == 2)\n}\n\nfn main() {}\n",
+    )
+    .unwrap();
+    let from = std::time::Instant::now();
+    let (code, out, err) = strata_in(&dir, None, &["test", "main.str", "--no-cache"]);
+    let took = from.elapsed();
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("2 test(s) passed."), "{out}");
+    assert!(took.as_secs() < 8, "the run took {took:?}");
+    // Past its limit a test is stopped with what it started, at the limit.
+    fs::write(
+        dir.join("main.str"),
+        "use std.proc\n\ntest \"never ends\" {\n    let c = proc.spawn(\"ping -n 15 127.0.0.1\") catch { return }\n    var n: i64 = c.pid as i64\n    loop n != 0 {\n        n = n | 1\n    }\n}\n\nfn main() {}\n",
+    )
+    .unwrap();
+    let from = std::time::Instant::now();
+    let (code, out, err) = strata_in(&dir, None, &["test", "main.str", "--no-cache", "--timeout", "2"]);
+    let took = from.elapsed();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("it did not finish within 2 s"), "{out}");
+    assert!(took.as_secs() < 9, "the run took {took:?}");
+}
+
+#[test]
+fn test_bug351_rename_changes_the_name_under_the_cursor_and_no_other() {
+    // Kept in Rust: it talks to the language server as an editor does.
+    // Rename and references went by spelling: every `i` in every open document was one name.
+    use std::io::Cursor;
+
+    fn frame(json: &str) -> Vec<u8> {
+        format!("Content-Length: {}\r\n\r\n{}", json.len(), json).into_bytes()
+    }
+    // Lines:  0 type, 2 fn first, 3 loop i, 4 use of i, 5 total += p.total, 9 fn second, 10 loop i, 11 use.
+    let text = "type P = { total: i64 }\n\nfn first(p: P) -> i64 {\n    var total: i64 = 0\n    loop i in 0..3 {\n        total += i\n    }\n    return total + p.total\n}\n\nfn second() -> i64 {\n    var n: i64 = 0\n    loop i in 0..4 {\n        n += i\n    }\n    return n\n}\n";
+    let open = format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///two.str","languageId":"strata","version":1,"text":"{}"}}}}}}"#,
+        text.replace('\n', "\\n")
+    );
+    let ask = |id: usize, method: &str, line: usize, character: usize, extra: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/{method}","params":{{"textDocument":{{"uri":"file:///two.str"}},"position":{{"line":{line},"character":{character}}}{extra}}}}}"#
+        )
+    };
+    let mut input = Vec::new();
+    input.extend(frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#));
+    input.extend(frame(&open));
+    // The first function's `i`, at its declaration.
+    input.extend(frame(&ask(2, "rename", 4, 9, r#","newName":"k""#)));
+    input.extend(frame(&ask(3, "references", 5, 17, "")));
+    // The local `total`, and then the field of that spelling.
+    input.extend(frame(&ask(4, "rename", 3, 9, r#","newName":"sum""#)));
+    input.extend(frame(&ask(5, "rename", 7, 22, r#","newName":"sum""#)));
+    input.extend(frame(&ask(6, "references", 7, 22, "")));
+    // The function `second`, and a name that cannot be one.
+    input.extend(frame(&ask(7, "rename", 10, 4, r#","newName":"other""#)));
+    input.extend(frame(&ask(8, "rename", 10, 4, r#","newName":"loop""#)));
+    input.extend(frame(r#"{"jsonrpc":"2.0","id":9,"method":"shutdown","params":null}"#));
+    input.extend(frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#));
+    let mut reader = Cursor::new(input);
+    let mut out_bytes = Vec::new();
+    strata::lsp::serve_lsp(&mut reader, &mut out_bytes).expect("serve_lsp");
+    let mut out_reader = Cursor::new(out_bytes);
+    let mut msgs = Vec::new();
+    while let Some(m) = strata::lsp::read_lsp_message(&mut out_reader).expect("read_lsp") {
+        if !m.contains("publishDiagnostics") {
+            msgs.push(m);
+        }
+    }
+    assert_eq!(msgs.len(), 9, "{msgs:?}");
+    let lines = |m: &str| -> Vec<usize> {
+        m.split("\"start\":{\"line\":").skip(1).map(|rest| rest.split(',').next().unwrap().parse().unwrap()).collect()
+    };
+    // The first `i`: its declaration and its one use, and nothing of the second function's.
+    assert_eq!(lines(&msgs[1]), [4, 5], "{}", msgs[1]);
+    assert_eq!(msgs[1].matches("\"newText\":\"k\"").count(), 2);
+    assert_eq!(lines(&msgs[2]), [4, 5], "{}", msgs[2]);
+    // The local `total` is three places; the field is not among them.
+    assert_eq!(lines(&msgs[3]), [3, 5, 7], "{}", msgs[3]);
+    assert!(msgs[3].contains("\"character\":11},\"end\":{\"line\":7,\"character\":16}"), "{}", msgs[3]);
+    // A field is not renamed, and the editor is told why; its references are the two members.
+    assert!(msgs[4].contains("\"error\"") && msgs[4].contains("is a field, a method"), "{}", msgs[4]);
+    assert_eq!(lines(&msgs[5]), [0, 7], "{}", msgs[5]);
+    assert_eq!(lines(&msgs[6]), [10], "{}", msgs[6]);
+    assert!(msgs[7].contains("\"error\"") && msgs[7].contains("cannot be a name"), "{}", msgs[7]);
+}
+
+#[test]
+fn test_bug328_bug331_a_choice_has_one_function_for_its_names_and_one_to_parse_them() {
+    // `Kind.parse`, `k.name()` and a failed assert's variant names were written out in full at
+    // every use. Each is now one function a choice; `parse` goes by length, then by the bytes
+    // that tell the names apart.
+    let src = r#"use std.fmt
+use std.iter
+
+type Key =
+    | A
+    | Ab
+    | Abc
+    | Abd
+    | Xbc
+    | Left
+    | Lift
+    | Loft
+    | LeftShift
+    | LeftCtrl_
+    | RightCtrl
+    | F1
+    | F2
+    | F10
+    | F11
+    | F12
+
+fn show(s: str) {
+    let k = Key.parse(s)
+    if k != null {
+        fmt.print("{}={} ", s, k.name())
+    } else {
+        fmt.print("{}=- ", s)
+    }
+}
+
+fn main() {
+    loop k in Key.variants() {
+        let again = Key.parse(k.name())
+        assert(again != null && again == k)
+    }
+    show("A")
+    show("Ab")
+    show("Abc")
+    show("Abe")
+    show("abc")
+    show("")
+    show("Lyft")
+    show("Loft")
+    show("LeftShift")
+    show("LeftShifx")
+    show("LeftCtrl_")
+    show("F1")
+    show("F13")
+    show("F12")
+    show("F120")
+    fmt.println("")
+    let p = &Key.F10
+    fmt.println("{} {}", p.name(), Key.Xbc.name())
+}
+"#;
+    let (code, out) = compile_and_run_snippet("bug328", src);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "A=A Ab=Ab Abc=Abc Abe=- abc=- =- Lyft=- Loft=Loft LeftShift=LeftShift LeftShifx=- LeftCtrl_=LeftCtrl_ F1=F1 F13=- F12=F12 F120=- \nF10 Xbc\n"
+    );
+    // A failed assert still shows both sides by name.
+    let dir = locate_test_dir("bug331");
+    fs::create_dir_all(&dir).unwrap();
+    let variants: String = (0..200).map(|i| format!("    | Key{i}\n")).collect();
+    let asserts: String = (0..300).map(|i| format!("    assert(pick({}) == Key.Key{})\n", i % 200, i % 200)).collect();
+    let arms: String = (0..199).map(|i| format!("        {i} => Key.Key{i}\n")).collect();
+    let program = format!(
+        "use std.fmt\n\ntype Key =\n{variants}\nfn pick(n: i64) -> Key {{\n    return match n {{\n{arms}        _ => Key.Key199\n    }}\n}}\n\nfn main() {{\n{asserts}    let last = Key.parse(\"Key199\")\n    fmt.println(\"{{}}\", last != null)\n    assert(pick(3) == Key.Key4)\n}}\n"
+    );
+    fs::write(dir.join("main.str"), program).unwrap();
+    let from = std::time::Instant::now();
+    let (code, _, err) = strata_in(&dir, None, &["build", "main.str", "-o", "main.exe"]);
+    let took = from.elapsed();
+    assert_eq!(code, 0, "{err}");
+    // 24 seconds and 5.6 MB when each assert carried the choice's names twice.
+    assert!(took.as_secs() < 12, "the build took {took:?}");
+    let size = fs::metadata(dir.join("main.exe")).unwrap().len();
+    assert!(size < 1_000_000, "the program is {size} bytes");
+    let run = Command::new(dir.join("main.exe")).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = String::from_utf8_lossy(&run.stderr).replace("\r\n", "\n");
+    assert!(String::from_utf8_lossy(&run.stdout).starts_with("true"));
+    assert!(text.contains("pick(3):") && text.contains("Key3") && text.contains("Key.Key4:") && text.contains("Key4"), "{text}");
+}
+
+#[test]
+fn test_large_generated_programs_compile_in_step_with_their_size() {
+    // Kept in Rust: it times the compiler. Each shape took time that grew with the square or
+    // the cube of its size, or doubled with each level (BUGS 284, 326, 327, 329): tens of
+    // seconds to minutes at these sizes, and under a second each now.
+    let dir = locate_test_dir("bug284");
+    fs::create_dir_all(&dir).unwrap();
+    let n = 3000;
+    let arms: String = (0..n).map(|i| format!("        {i} => {}\n", i * 7 % 13)).collect();
+    let tested = format!(
+        "use std.fmt\n\nfn f(x: i64, y: i64) -> i64 {{\n    let v = match x {{\n{arms}        _ => -1\n    }}\n    if v == 3 {{\n        return y\n    }}\n    return v\n}}\n\nfn main() {{\n    fmt.println(\"{{}} {{}} {{}}\", f(5, 9), f(6, 9), f(-4, 9))\n}}\n"
+    );
+    let fields: String = (0..n).map(|i| format!("    f{i}: i64 = {i},\n")).collect();
+    let reads: String = (0..n).map(|i| format!("    s += r.f{i}\n")).collect();
+    let record = format!("use std.fmt\n\ntype R = {{\n{fields}}}\n\nfn main() {{\n    var r = R {{}}\n    var s: i64 = 0\n{reads}    fmt.println(\"{{}}\", s)\n}}\n");
+    let generic: String = (0..n).map(|i| format!("fn g{i}[T](x: T) -> T {{\n    let y = x\n    return y\n}}\n\n")).collect();
+    let generics = format!("use std.fmt\n\n{generic}fn main() {{\n    fmt.println(\"{{}}\", g0[i64](1) + g{}[i64](2))\n}}\n", n - 1);
+    let mut nested = "b".to_string();
+    for _ in 0..20 {
+        nested = format!("wrap(B {{ n: if {nested} == b {{ 1 }} else {{ 0 }} }})");
+    }
+    let equal = format!("use std.fmt\n\ntype B = {{ n: i64 }}\n\nfn wrap(x: B) -> B {{\n    return x\n}}\n\nfn main() {{\n    let b = B {{ n: 1 }}\n    fmt.println(\"{{}}\", {nested} == b)\n}}\n");
+    let cases = [
+        ("tested", tested, "9 9 -1\n".to_string()),
+        ("record", record, format!("{}\n", n * (n - 1) / 2)),
+        ("generics", generics, "3\n".to_string()),
+        ("equal", equal, "true\n".to_string()),
+    ];
+    for (name, source, want) in cases {
+        fs::write(dir.join("main.str"), source).unwrap();
+        let from = std::time::Instant::now();
+        let (code, out, err) = strata_in(&dir, None, &["run", "main.str"]);
+        let took = from.elapsed();
+        assert_eq!(code, 0, "{name}: {err}");
+        assert_eq!(out.replace("\r\n", "\n"), want, "{name}");
+        assert!(took.as_secs() < 15, "{name} took {took:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug334_bug335_bug337_filled_arrays_loop_elements_and_short_divides() {
+    // Kept in Rust: it runs one program as a release build and as a `--debug` one.
+    // An array filled with a value is written by doubling copies (335); a loop's variable
+    // takes only the parts of the element its body reads (334); and a divide of two numbers
+    // below 2^32 is the 32-bit one, chosen when the program runs (337). The divisions' sums
+    // are those of the same numbers divided in Python: wide and narrow, of either sign, and by
+    // -1.
+    let src = r#"use std.fmt
+use std.mem
+
+type Rec = { id: i64, a: [14]i64, tag: u8 }
+type Small = { x: i32, y: i32, z: i32 }
+type Nest = { head: i64, pos: Small, pad: [10]i64, tail: i64 }
+
+fn sum_ids(recs: []Rec) -> i64 {
+    var s: i64 = 0
+    loop r in recs { s += r.id }
+    return s
+}
+
+fn sum_whole(recs: []Rec) -> i64 {
+    var s: i64 = 0
+    loop r in recs {
+        let copy = r
+        s += copy.a[13] + (copy.tag as i64)
+    }
+    return s
+}
+
+fn sum_nested(ns: []Nest) -> i64 {
+    var s: i64 = 0
+    loop i, n in ns {
+        s += (n.pos.y as i64) + n.tail * i
+        if n.pad[3] != 0 { s += 1000000 }
+    }
+    return s
+}
+
+fn write_part(ns: []Nest) -> i64 {
+    var s: i64 = 0
+    loop n in ns {
+        var m = n.head
+        m += 1
+        s += m
+    }
+    return s
+}
+
+fn divs(a: []u64, b: []u64) -> u64 {
+    var s: u64 = 0
+    loop i in 0..a.len { s = s +% a[i] / b[i] +% a[i] % b[i] }
+    return s
+}
+
+fn sdivs(a: []i64, b: []i64) -> i64 {
+    var s: i64 = 0
+    loop i in 0..a.len { s = s +% a[i] / b[i] +% a[i] % b[i] }
+    return s
+}
+
+fn main() {
+    var bytes: [65536]u8 = [0xFF; 65536]
+    var words: [1000]i64 = [-7; 1000]
+    var smalls: [37]Small = [Small { x: 1, y: -2, z: 3 }; 37]
+    var one: [1]u16 = [9; 1]
+    var three: [3]u32 = [0xDEADBEEF; 3]
+    var total: i64 = 0
+    loop i in 0..65536 { total += bytes[i] as i64 }
+    var wsum: i64 = 0
+    loop i in 0..1000 { wsum += words[i] }
+    var ssum: i64 = 0
+    loop i in 0..37 { ssum += (smalls[i].x + smalls[i].y * 10 + smalls[i].z * 100) as i64 }
+    fmt.println("fill: {} {} {} {} {:x} {:x}", total, wsum, ssum, one[0], three[0], three[2])
+
+    let n: i64 = 1000
+    let recs = mem.heap_alloc((n * sizeof(Rec)) as u64) as *Rec
+    let nests = mem.heap_alloc((n * sizeof(Nest)) as u64) as *Nest
+    loop i in 0..n {
+        recs[i] = Rec { id: i, a: [i; 14], tag: (i % 200) as u8 }
+        nests[i] = Nest { head: i, pos: Small { x: 1, y: (i % 50) as i32, z: 3 }, pad: [0; 10], tail: 2 }
+    }
+    fmt.println("loops: {} {} {} {}", sum_ids(recs[0..n]), sum_whole(recs[0..n]), sum_nested(nests[0..n]), write_part(nests[0..n]))
+    let m: i64 = 100000
+    let ua = mem.heap_alloc((m * 8) as u64) as *u64
+    let ub = mem.heap_alloc((m * 8) as u64) as *u64
+    let sa = mem.heap_alloc((m * 8) as u64) as *i64
+    let sb = mem.heap_alloc((m * 8) as u64) as *i64
+    var seed: u64 = 88172645463325252
+    loop i in 0..m {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        let wide = i % 4 == 0
+        ua[i] = if wide { seed } else { seed >> 40 }
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        ub[i] = (if i % 7 == 0 { seed >> 3 } else { seed >> 45 }) | 1
+        sa[i] = (ua[i] as i64) >> (if i % 3 == 0 { 1 } else { 0 })
+        if i % 5 == 0 { sa[i] = 0 - sa[i] }
+        sb[i] = (ub[i] >> 1) as i64 + 1
+        if i % 11 == 0 { sb[i] = 0 - sb[i] }
+        if i % 97 == 0 { sb[i] = -1 }
+    }
+    fmt.println("div: {:x} {}", divs(ua[0..m], ub[0..m]), sdivs(sa[0..m], sb[0..m]))
+}
+"#;
+    let want = "fill: 16711680 -7000 10397 9 deadbeef deadbeef\nloops: 499500 599000 1023500 500500\ndiv: baa8fc0ddfbce1e4 -230092382557896455\n";
+    let (code, out) = compile_and_run_snippet("bug335", src);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, want);
+    let dir = locate_test_dir("bug335_debug");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("main.str"), src).unwrap();
+    let (code, out, err) = strata_in(&dir, None, &["run", "main.str", "--debug"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.replace("\r\n", "\n"), want);
+}
+
+
+#[test]
+fn test_bug330_a_variable_never_read_is_reported_in_every_file_of_the_program() {
+    // Kept in Rust: it reads the warnings a build of two files writes.
+    // Only the file the build started from was looked at; `part.str` said nothing.
+    let dir = locate_test_dir("bug330");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("part.str"), "use std.vec\n\nup fn twice(n: i64) -> i64 {\n    let spare = n + 1\n    var other: i64 = 3\n    return n * 2\n}\n").unwrap();
+    fs::write(dir.join("main.str"), "use std.fmt\nuse part\n\nfn main() {\n    let unread = 5\n    fmt.println(\"{}\", part.twice(4))\n}\n").unwrap();
+    let (code, out, _) = strata_in(&dir, None, &["run", "main.str"]);
+    assert_eq!(code, 0);
+    assert_eq!(out.replace("\r\n", "\n"), "8\n");
+    let (code, out, err) = strata_in(&dir, None, &["check", "main.str"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{err}");
+    let err = format!("{out}{err}");
+    for want in ["main.str:5:5: warning: unused variable 'unread'", "part.str:4:5: warning: unused variable 'spare'", "part.str:5:5: warning: unused variable 'other'"] {
+        assert!(err.contains(want), "{want} is not in:\n{err}");
+    }
+    // The library's own files are not the program's: nothing of theirs is reported.
+    assert_eq!(err.matches("warning:").count(), 3, "{err}");
+}
+
+#[test]
+fn test_bug349_a_kit_is_checked_once_and_not_again_while_nothing_changes() {
+    // Kept in Rust: it runs `strata check` and `strata build` in a project.
+    // Each module of a kit was checked as a program of its own, loading what it imports again,
+    // and a build checked the whole kit again though nothing had changed.
+    let dir = locate_test_dir("bug349");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("strata.toml"), "[package]\nname = \"shapes\"\nversion = \"0.1.0\"\nkind = \"kit\"\n").unwrap();
+    fs::write(dir.join("src").join("base.str"), "up type P = { x: i64, y: i64 }\n\nup fn sum(p: P) -> i64 {\n    return p.x + p.y\n}\n").unwrap();
+    fs::write(dir.join("src").join("mid.str"), "use base\n\nup fn doubled(p: base.P) -> i64 {\n    let unread = 1\n    return base.sum(p) * 2\n}\n").unwrap();
+    fs::write(dir.join("src").join("top.str"), "use base\nuse mid\n\nup fn all(p: base.P) -> i64 {\n    return base.sum(p) + mid.doubled(p)\n}\n").unwrap();
+    let (code, out, err) = strata_in(&dir, None, &["check"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("kit shapes (3 modules)") || err.contains("kit shapes (3 modules)"), "{out}{err}");
+    // A module that two others import is checked once, and what it says is said once.
+    assert_eq!(err.matches("unused variable 'unread'").count(), 1, "{err}");
+    let (code, _, err) = strata_in(&dir, None, &["build"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("kit shapes: 3 modules checked in"), "{err}");
+    let (code, _, err) = strata_in(&dir, None, &["build"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("Up to date") && err.contains("kit shapes: 3 modules checked before"), "{err}");
+    // A change to any module is checked, and a mistake in one that nothing imports is found.
+    fs::write(dir.join("src").join("top.str"), "use base\nuse mid\n\nup fn all(p: base.P) -> i64 {\n    return base.sum(p) + mid.tripled(p)\n}\n").unwrap();
+    let (code, _, err) = strata_in(&dir, None, &["build"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("tripled"), "{err}");
+}
+
+#[test]
+fn test_bug323_bug324_an_error_names_what_was_written_and_points_under_it() {
+    // Kept in Rust: it reads what `strata check` writes for a file that does not compile.
+    // A token was named as the compiler knows it (`Return`, `Float(0.1)`, `FatArrow`), an
+    // operator likewise (`Add`); a column counted bytes, and the carets stood that many
+    // spaces in, whatever tabs or letters beyond ASCII came before.
+    let dir = locate_test_dir("bug323");
+    fs::create_dir_all(&dir).unwrap();
+    let shown = |source: &str| -> String {
+        fs::write(dir.join("main.str"), source).unwrap();
+        let (code, out, err) = strata_in(&dir, None, &["check", "main.str"]);
+        assert_ne!(code, 0, "{source}");
+        format!("{out}{err}").replace("\r\n", "\n")
+    };
+    let cases = [
+        ("fn main() {\n    let x = (1 + return\n}\n", "found `return`"),
+        ("fn main() {\n    var a: [3\n}\n", "expected ']', found the end of the line"),
+        ("fn main() {\n    let x = => 2\n}\n", "found `=>`"),
+        ("fn main() {\n    let x: = 2\n}\n", "expected type, found `=`"),
+        ("fn f(a: i64, b: f64) -> i64 {\n    return a + b\n}\n\nfn main() {}\n", "operator '+' type mismatch: i64 vs f64"),
+        ("fn main() {\n    let caf\u{e9} = 1\n}\n", "unexpected character '\u{e9}'"),
+    ];
+    for (source, want) in cases {
+        let text = shown(source);
+        assert!(text.contains(want), "{want} is not in:\n{text}");
+        assert!(!text.contains("Ident(") && !text.contains("Newline") && !text.contains("FatArrow"), "{text}");
+    }
+    // After a tab and three two-byte letters: the column is counted in characters, and the
+    // carets stand under the name, behind the line's own tab.
+    let text = shown("fn main() {\n\tlet x: i64 = \"\u{e9}\u{e9}\u{e9}\" + nothing\n}\n");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(text.contains("main.str:2:23: error: undefined symbol 'nothing'"), "{text}");
+    assert!(text.contains("\n   | \t                     ^^^^^^^"), "{text}");
+}
+
+#[test]
+fn test_bug339_two_builds_that_differ_have_two_debug_identities() {
+    // Kept in Rust: it reads the debug directory of the programs `strata build --debug` writes.
+    // The GUID a program and its `.pdb` share came from the `.pdb`'s name and the code's
+    // length: a changed constant or a renamed local kept it.
+    let dir = locate_test_dir("bug339");
+    fs::create_dir_all(&dir).unwrap();
+    let guid_of = |source: &str| -> Vec<u8> {
+        fs::write(dir.join("main.str"), source).unwrap();
+        let (code, _, err) = strata_in(&dir, None, &["build", "main.str", "--debug", "-o", "main.exe"]);
+        assert_eq!(code, 0, "{err}");
+        let bytes = fs::read(dir.join("main.exe")).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"RSDS").expect("a --debug program names its .pdb");
+        bytes[at + 4..at + 20].to_vec()
+    };
+    let program = |number: i64, local: &str| format!("use std.io\n\nfn main() {{\n    let {local}: i64 = {number}\n    io.println_i64({local})\n}}\n");
+    let first = guid_of(&program(41, "count"));
+    assert_eq!(first, guid_of(&program(41, "count")), "the same program built twice");
+    assert_ne!(first, guid_of(&program(42, "count")), "another constant");
+    assert_ne!(first, guid_of(&program(41, "total")), "another local's name");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug344_a_cached_pass_goes_by_the_files_and_variables_the_test_read() {
+    // Kept in Rust: it runs `strata test` several times over files it changes between runs.
+    // A pass was kept while the program and what `testing.fixture` read were unchanged: a test
+    // that read a file with `std.fs`, or an environment variable, was not run again when
+    // those changed.
+    let dir = locate_test_dir("bug344");
+    fs::create_dir_all(&dir).unwrap();
+    let tmp = dir.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(dir.join("data.txt"), "one").unwrap();
+    fs::write(
+        dir.join("main.str"),
+        "use std.fs\nuse std.env\nuse std.mem\n\ntest \"reads a file\" {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let text = fs.read_file(\"data.txt\", &arena) catch { \"\" }\n    assert(text.len > 0)\n}\n\ntest \"reads a variable\" {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let v = env.get(\"BUG344_SETTING\", &arena) catch { null }\n    assert(v == null || v.len < 100)\n}\n\ntest \"writes a file, reads it and takes it away\" {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let _ = fs.write_file(\"scratch.txt\", \"x\") catch { 0 }\n    let text = fs.read_file(\"scratch.txt\", &arena) catch { \"\" }\n    assert(text.len == 1 && fs.delete_file(\"scratch.txt\"))\n}\n\ntest \"reads nothing\" {\n    assert(1 == 1)\n}\n\nfn main() {}\n",
+    )
+    .unwrap();
+    let run = |setting: Option<&str>| -> String {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_strata"));
+        cmd.args(["test", "main.str"]).current_dir(&dir).env("STRATA_HOME", repo_root()).env("TMP", &tmp).env("TEMP", &tmp).env_remove("BUG344_SETTING");
+        if let Some(value) = setting {
+            cmd.env("BUG344_SETTING", value);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    let cached = |text: &str, name: &str| text.contains(&format!("test {name} ... ok (cached)"));
+    let names = ["reads a file", "reads a variable", "writes a file, reads it and takes it away", "reads nothing"];
+    let first = run(None);
+    assert!(names.iter().all(|n| !cached(&first, n)) && first.contains("4 test(s) passed."), "{first}");
+    // Nothing changed: every pass holds, the one over a file that came and went too.
+    let second = run(None);
+    assert!(names.iter().all(|n| cached(&second, n)), "{second}");
+    // The file is other than it was: the test that read it runs, the others do not.
+    fs::write(dir.join("data.txt"), "two").unwrap();
+    let third = run(None);
+    assert!(!cached(&third, "reads a file") && cached(&third, "reads a variable") && cached(&third, "reads nothing"), "{third}");
+    // And so with the variable, set and then set to something else.
+    let fourth = run(Some("a"));
+    assert!(cached(&fourth, "reads a file") && !cached(&fourth, "reads a variable"), "{fourth}");
+    let fifth = run(Some("a"));
+    assert!(cached(&fifth, "reads a variable"), "{fifth}");
+    let sixth = run(Some("b"));
+    assert!(!cached(&sixth, "reads a variable") && cached(&sixth, "reads nothing"), "{sixth}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug348_fmt_and_lint_take_a_folder() {
+    // Kept in Rust: it runs `strata fmt` and `strata lint` on a folder of files.
+    // Each took one file: formatting or checking a project was a loop in the shell.
+    let dir = locate_test_dir("bug348");
+    fs::create_dir_all(dir.join("src").join("deep")).unwrap();
+    fs::create_dir_all(dir.join("build")).unwrap();
+    fs::write(dir.join("src").join("a.str"), "fn main() {\n    let x=1\n}\n").unwrap();
+    fs::write(dir.join("src").join("deep").join("b.str"), "fn f() -> i64 {\n    return 1\n}\n").unwrap();
+    fs::write(dir.join("build").join("made.str"), "fn   untidy(){}\n").unwrap();
+    // With nothing given, the folder the command is run in; build output is not looked at.
+    let (code, _, err) = strata_in(&dir, None, &["fmt", "--check"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("Needs formatting: src") && err.contains("a.str") && err.contains("1 of 2 files need formatting"), "{err}");
+    assert!(!err.contains("b.str") && !err.contains("made.str"), "{err}");
+    // A folder is checked or written, not printed.
+    let (code, _, err) = strata_in(&dir, None, &["fmt", "src"]);
+    assert_eq!(code, 2, "{err}");
+    let (code, _, err) = strata_in(&dir, None, &["fmt", "src", "--write"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("Formatted") && err.contains("a.str") && !err.contains("b.str"), "{err}");
+    assert_eq!(fs::read_to_string(dir.join("src").join("a.str")).unwrap(), "fn main() {\n    let x = 1\n}\n");
+    assert_eq!(fs::read_to_string(dir.join("build").join("made.str")).unwrap(), "fn   untidy(){}\n");
+    let (code, _, err) = strata_in(&dir, None, &["fmt", "src", "--check"]);
+    assert_eq!(code, 0, "{err}");
+    // A file that does not parse is reported, and the rest still looked at.
+    fs::write(dir.join("src").join("c.str"), "fn broken( {\n").unwrap();
+    fs::write(dir.join("src").join("deep").join("b.str"), "fn f()->i64 {\n    return 1\n}\n").unwrap();
+    let (code, _, err) = strata_in(&dir, None, &["fmt", "src", "--check"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("c.str:1:12: error:") && err.contains("Needs formatting:") && err.contains("b.str"), "{err}");
+    fs::remove_file(dir.join("src").join("c.str")).unwrap();
+    let (code, _, err) = strata_in(&dir, None, &["lint", "src"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn test_bug354_a_match_refuses_an_integer_value_written_twice() {
+    // BUG 354: a variant or a bool in two arms was refused, the same integer was not, and
+    // the second arm could never run.
+    let dir = std::env::temp_dir().join(format!("strata_bug354_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let check = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("fn pick(n: i64) -> i64 {{\n    match n {{\n{body}        _ => {{ return 0 }}\n    }}\n}}\n\nfn main() -> i64 {{\n    return pick(3)\n}}\n")).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_strata")).arg("check").arg(&path).env("STRATA_HOME", repo_root()).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (ok, err) = check("twice.str", "        1 => { return 10 }\n        2 => { return 20 }\n        1 => { return 30 }\n");
+    assert!(!ok && err.contains("duplicate match arm for value 1: an arm above matches it"), "{err}");
+    let (ok, err) = check("in_range.str", "        0..=9 => { return 10 }\n        4 => { return 20 }\n");
+    assert!(!ok && err.contains("duplicate match arm for value 4"), "{err}");
+    let (ok, err) = check("range_in_range.str", "        0..=9 => { return 10 }\n        2..=5 => { return 20 }\n");
+    assert!(!ok && err.contains("duplicate match arm for values 2 to 5"), "{err}");
+    let (ok, err) = check("in_or.str", "        1 | 2 | 1 => { return 10 }\n");
+    assert!(!ok && err.contains("duplicate match arm for value 1"), "{err}");
+    // Ranges that overlap in part, and a value under a guard, are as they were.
+    let (ok, err) = check("fine.str", "        0..=9 => { return 10 }\n        5..=20 => { return 20 }\n        30 if n > 0 => { return 1 }\n        30 => { return 2 }\n");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok, "{err}");
+}
+
+#[test]
+fn test_bug333_a_module_level_let_or_var_holds_a_function() {
+    // BUG 333: `let TABLE: [2]fn(i64) -> i64 = [one, two]`, a record constant with a function
+    // field and `var hook: fn(i64) -> i64 = one` were each refused as holding "an address
+    // into compile-time memory". The word is now one the linker fills in, as an interface
+    // table's are, and compile time calls through it too.
+    let (code, stdout) = compile_and_run_snippet(
+        "bug333_fn_constants",
+        r#"use std.io
+
+type Ops = {
+    f: fn(i64) -> i64,
+    n: i64,
+    g: ?fn(i64) -> i64,
+}
+
+fn one(x: i64) -> i64 {
+    return x + 1
+}
+
+fn two(x: i64) -> i64 {
+    return x * 2
+}
+
+let TABLE: [2]fn(i64) -> i64 = [one, two]
+let OPS = Ops { f: two, n: 3, g: null }
+let BOTH = [Ops { f: one, n: 1, g: two }, Ops { f: two, n: 2, g: null }]
+let SECOND = TABLE[1]
+var hook: fn(i64) -> i64 = one
+var maybe: ?fn(i64) -> i64 = null
+
+fn pick(i: i64) -> i64 {
+    return TABLE[i](10)
+}
+
+// Compile time calls through the table too.
+let AT_COMPILE = TABLE[0](5) + OPS.f(OPS.n)
+
+fn main() -> i64 {
+    io.println_i64(pick(0))
+    io.println_i64(pick(1))
+    io.println_i64(OPS.f(OPS.n))
+    io.println_i64(SECOND(7))
+    io.println_i64(hook(1))
+    hook = two
+    io.println_i64(hook(21))
+    if maybe == null { io.println("none") }
+    maybe = one
+    if maybe != null { io.println("some") }
+    var sum: i64 = 0
+    loop i in 0..2 {
+        sum += BOTH[i].f(BOTH[i].n)
+        let g = BOTH[i].g
+        if g != null { sum += 100 }
+    }
+    io.println_i64(sum)
+    io.println_i64(AT_COMPILE)
+    return 0
+}
+"#,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "11\n20\n6\n14\n2\n42\nnone\nsome\n106\n12\n");
+    // A `threadlocal var` cannot start as one, and a `?fn` is not called unchecked.
+    let dir = std::env::temp_dir().join(format!("strata_bug333_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let check = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_strata")).arg("check").arg(&path).env("STRATA_HOME", repo_root()).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (ok, err) = check("tl.str", "fn one(x: i64) -> i64 {\n    return x + 1\n}\n\nthreadlocal var hook: fn(i64) -> i64 = one\n\nfn main() -> i64 {\n    return hook(1)\n}\n");
+    assert!(!ok && err.contains("is a `threadlocal var`, which cannot start as a function"), "{err}");
+    let (ok, err) = check("opt.str", "fn one(x: i64) -> i64 {\n    return x + 1\n}\n\nvar hook: ?fn(i64) -> i64 = one\n\nfn main() -> i64 {\n    return hook(1)\n}\n");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!ok && err.contains("this may hold no function"), "{err}");
+}
+
+#[test]
+fn test_bug340_a_program_linked_from_objects_moves_and_takes_gui_and_stack() {
+    // BUG 340: `strata link` wrote absolute addresses as final, made no `.reloc` and left
+    // DYNAMIC_BASE off, so the same source moved when built directly and not when linked from
+    // its object; and the result was always a console program with a 1 MiB stack.
+    let dir = write_project("bug340", &[("a.str", r#"use std.io
+
+fn one(x: i64) -> i64 {
+    return x + 1
+}
+
+fn two(x: i64) -> i64 {
+    return x * 2
+}
+
+let FIRST: str = "alpha"
+let TABLE: [2]fn(i64) -> i64 = [one, two]
+var greeting: str = "hello"
+threadlocal var mine: i64 = 7
+
+fn main() -> i64 {
+    io.println(FIRST)
+    io.println(greeting)
+    io.println_i64(TABLE[0](1) + TABLE[1](4))
+    mine += 10
+    io.println_i64(mine)
+    let at = (&greeting) as u64
+    // Where the image is: it moves from run to run.
+    io.println_i64(((at >> 16) & 0xFFFF) as i64)
+    return 0
+}
+"#)]);
+    let home = repo_root();
+    let (code, _, stderr) = strata_in(&dir, Some(&home), &["build", "a.str", "--obj", "-o", "a.obj"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (code, _, stderr) = strata_in(&dir, Some(&home), &["link", "a.obj", "-o", "a.exe"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (_, report, _) = strata_in(&dir, Some(&home), &["inspect", "a.exe"]);
+    assert!(report.contains("0x8160") && report.contains("DYNAMIC_BASE") && report.contains("Windows Console (3)"), "{report}");
+    assert!(report.contains(".reloc") && !report.contains(" 0 base relocation entries"), "{report}");
+    // Every address stored in data is right where Windows put the image: a string's, a
+    // function's in a table, the thread-local template's.
+    let run = Command::new(dir.join("a.exe")).output().expect("run");
+    let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+    assert_eq!(run.status.code(), Some(0), "{out}");
+    assert!(out.starts_with("alpha\nhello\n10\n17\n"), "{out}");
+    // 0x4001 is the preferred base, 0x1_4000_0000, and `.data` in its first megabyte.
+    let moved: i64 = out.lines().nth(4).and_then(|l| l.trim().parse().ok()).unwrap_or(0x4001);
+    assert_ne!(moved, 0x4001, "the image was loaded at its preferred base: {out}");
+    // `--gui` and `--stack`, and the default stack a direct build of one file gives.
+    let stack_of = |exe: &str| {
+        let bytes = fs::read(dir.join(exe)).unwrap();
+        let pe = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
+        u64::from_le_bytes(bytes[pe + 24 + 72..pe + 24 + 80].try_into().unwrap())
+    };
+    assert_eq!(stack_of("a.exe"), 2 << 20);
+    let (code, _, stderr) = strata_in(&dir, Some(&home), &["link", "a.obj", "-o", "g.exe", "--gui", "--stack", "8MiB"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (_, report, _) = strata_in(&dir, Some(&home), &["inspect", "g.exe"]);
+    assert!(report.contains("Windows GUI (2)"), "{report}");
+    assert_eq!(stack_of("g.exe"), 8 << 20);
+    // A manifest in the folder changes nothing: object files belong to no project, and the
+    // command line says what the program is, as it does for `strata build file.str`.
+    fs::write(dir.join("strata.toml"), "[package]\nname = \"moved\"\nversion = \"0.1.0\"\nkind = \"gui\"\nentry = \"a.str\"\nstack = \"4MiB\"\n").unwrap();
+    let (code, _, stderr) = strata_in(&dir, Some(&home), &["link", "a.obj", "-o", "p.exe"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (_, report, _) = strata_in(&dir, Some(&home), &["inspect", "p.exe"]);
+    let stack = stack_of("p.exe");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(report.contains("Windows Console (3)"), "{report}");
+    assert_eq!(stack, 2 << 20);
+}
+
+#[test]
+fn test_bug346_the_formatter_breaks_a_list_that_does_not_fit_its_line() {
+    // BUG 346: every call, record, array and parameter list went on one line whatever its
+    // length, and a comment inside one moved to before the next statement. A list that
+    // would end past 100 columns (the width the comments of `std` are wrapped to) now goes
+    // one item to a line (an array of short values as many to a line as fit), a comment among
+    // the items keeps its place, and what the formatter writes it leaves alone.
+    let src = r#"use std.io
+
+type P = {
+    x: i64,
+    y: i64,
+}
+
+extern "kernel32.dll" fn CreateProcessW(app: ?*u16, cmd: *u16, pattrs: ?*u8, tattrs: ?*u8, inherit: i32, flags: u32, env: ?*u8, dir: ?*u16, startup: *u8, info: *u8) -> i32
+extern "msvcrt.dll" fn printf(fmt: *u8, a_rather_long_parameter_name: i64, another_rather_long_parameter_name: i64, yet_another_long_one: i64, ...) -> i32
+
+fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fn add_many(first_number_to_add: i64, second_number_to_add: i64, third_number_to_add: i64, fourth_number_to_add: i64, fifth: i64) -> i64 {
+    let front = first_number_to_add + second_number_to_add + third_number_to_add
+    return front + fourth_number_to_add + fifth
+}
+
+let TABLE: [40]i64 = [1000000, 2000000, 3000000, 4000000, 5000000, 6000000, 7000000, 8000000, 9000000, 10000000, 11000000, 12000000, 13000000, 14000000, 15000000, 16000000, 17000000, 18000000, 19000000, 20000000, 21000000, 22000000, 23000000, 24000000, 25000000, 26000000, 27000000, 28000000, 29000000, 30000000, 31000000, 32000000, 33000000, 34000000, 35000000, 36000000, 37000000, 38000000, 39000000, 40000000]
+
+fn main() -> i64 {
+    let p = P { x: 1, y: 2 }
+    let s = add(
+        p.x,
+        // the second
+        p.y, // after it
+    )
+    let ps = [P { x: 100000000, y: 200000000 }, P { x: 300000000, y: 400000000 }, P { x: 500000000, y: 600000000 }, P { x: 700000000, y: 800000000 }]
+    let total = add_many(add(p.x, p.y), add(ps[0].x, ps[1].y), add(ps[2].x, ps[3].y), add(TABLE[0], TABLE[39]), add(s, s))
+    io.println_i64(add_many(P { x: 100000000, y: 200000000 }.x, P { x: 100000000, y: 200000000 }.y, 3, 4, add(add(add(1, 2), 3), 4)))
+    io.println_i64(total)
+    return 0
+}
+"#;
+    let want = r#"use std.io
+
+type P = {
+    x: i64,
+    y: i64,
+}
+
+extern "kernel32.dll" fn CreateProcessW(
+    app: ?*u16,
+    cmd: *u16,
+    pattrs: ?*u8,
+    tattrs: ?*u8,
+    inherit: i32,
+    flags: u32,
+    env: ?*u8,
+    dir: ?*u16,
+    startup: *u8,
+    info: *u8,
+) -> i32
+extern "msvcrt.dll" fn printf(
+    fmt: *u8,
+    a_rather_long_parameter_name: i64,
+    another_rather_long_parameter_name: i64,
+    yet_another_long_one: i64,
+    ...
+) -> i32
+
+fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fn add_many(
+    first_number_to_add: i64,
+    second_number_to_add: i64,
+    third_number_to_add: i64,
+    fourth_number_to_add: i64,
+    fifth: i64,
+) -> i64 {
+    let front = first_number_to_add + second_number_to_add + third_number_to_add
+    return front + fourth_number_to_add + fifth
+}
+
+let TABLE: [40]i64 = [
+    1000000, 2000000, 3000000, 4000000, 5000000, 6000000, 7000000, 8000000, 9000000, 10000000,
+    11000000, 12000000, 13000000, 14000000, 15000000, 16000000, 17000000, 18000000, 19000000,
+    20000000, 21000000, 22000000, 23000000, 24000000, 25000000, 26000000, 27000000, 28000000,
+    29000000, 30000000, 31000000, 32000000, 33000000, 34000000, 35000000, 36000000, 37000000,
+    38000000, 39000000, 40000000,
+]
+
+fn main() -> i64 {
+    let p = P { x: 1, y: 2 }
+    let s = add(
+        p.x,
+        // the second
+        p.y, // after it
+    )
+    let ps = [
+        P { x: 100000000, y: 200000000 },
+        P { x: 300000000, y: 400000000 },
+        P { x: 500000000, y: 600000000 },
+        P { x: 700000000, y: 800000000 },
+    ]
+    let total = add_many(
+        add(p.x, p.y),
+        add(ps[0].x, ps[1].y),
+        add(ps[2].x, ps[3].y),
+        add(TABLE[0], TABLE[39]),
+        add(s, s),
+    )
+    io.println_i64(add_many(
+        P { x: 100000000, y: 200000000 }.x,
+        P { x: 100000000, y: 200000000 }.y,
+        3,
+        4,
+        add(add(add(1, 2), 3), 4),
+    ))
+    io.println_i64(total)
+    return 0
+}
+"#;
+    let once = strata::fmt::format_source(src, "h.str").expect("format");
+    assert_eq!(once, want);
+    assert_eq!(strata::fmt::format_source(&once, "h.str").expect("format again"), once);
+    assert!(once.lines().all(|l| l.chars().count() <= 100), "a line is past 100 columns");
+    // It is the same program.
+    let (code, stdout) = compile_and_run_snippet("bug346_formatted", &once);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "300000017\n1841000009\n");
+    // A few short items after something long stay where they are, and a comment after the
+    // statement stays the statement's.
+    let tail = "fn f(a: i64) -> i64 {\n    return a\n}\n\nfn main() -> i64 {\n    let long = 1000000000 + 2000000000 + 3000000000 + 4000000000 + 5000000000 + 6000000000 + 7000000000 + 8000000000 + 9000000000 + f(1)\n    return long // done\n}\n";
+    assert_eq!(strata::fmt::format_source(tail, "t.str").expect("format"), tail);
+}
+
+#[test]
+fn test_bug352_353_the_language_server_answers_from_the_checked_program() {
+    // Driven as an editor drives `strata lsp`, a message at a time. BUG 352: hover,
+    // definition and completion went by the open file's syntax alone, so a local had no
+    // hover, `v.push` and `io.println_i64` no definition, and `v.` was completed with the
+    // fields of an unrelated record. BUG 353: every open document was checked again after
+    // every edit, whatever the edit touched.
+    use std::io::Write as _;
+    let dir = locate_test_dir("bug352_lsp_semantic");
+    let uri = |name: &str| format!("file:///{}", dir.join(name).display().to_string().replace('\\', "/"));
+    // `lib.str` is not open: it is read where the build would read it.
+    fs::write(dir.join("lib.str"), "up type Point = {\n    x: i64,\n    y: i64,\n}\n\nup fn Point.sum(p: *Point) -> i64 {\n    return p.x + p.y\n}\n\nup fn first(n: i64) -> i64 {\n    return n + 1\n}\n").unwrap();
+    let main = "use std.io\nuse std.mem\nuse std.vec\nuse lib\n\ntype Unrelated = {\n    red: i64,\n}\n\nfn second(n: i64, scale: f64) -> i64 {\n    return n * 2\n}\n\nfn main() -> i64 {\n    var v = vec.Vec.new[i64](&mem.heap)\n    defer v.free()\n    v.push(second(3, 1.5))\n    let p = lib.Point { x: 1, y: 2 }\n    let total = p.sum() + lib.first(v.len)\n    io.println_i64(total + p.x)\n    return 0\n}\n";
+    let other = "up fn main() -> i64 {\n    return 0\n}\n";
+    fs::write(dir.join("main.str"), main).unwrap();
+    fs::write(dir.join("other.str"), other).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_strata"))
+        .arg("lsp")
+        .current_dir(&dir)
+        .env("STRATA_HOME", repo_root())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start strata lsp");
+    let stdin = std::cell::RefCell::new(Some(child.stdin.take().unwrap()));
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        let mut frames = std::io::BufReader::new(stdout);
+        while let Ok(Some(m)) = strata::lsp::read_lsp_message(&mut frames) {
+            if tx.send(m).is_err() {
+                break;
+            }
+        }
+    });
+    let say = |body: &str| {
+        let mut held = stdin.borrow_mut();
+        let to = held.as_mut().expect("the input is open");
+        to.write_all(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).and_then(|()| to.flush()).unwrap();
+    };
+    let mut all: Vec<String> = Vec::new();
+    let wait = |all: &mut Vec<String>, what: &str| -> String {
+        loop {
+            let m = rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or_else(|_| panic!("no message with {what}: {all:?}"));
+            all.push(m.clone());
+            if m.contains(what) {
+                return m;
+            }
+        }
+    };
+    let shown = |name: &str| format!("{name}\",\"diagnostics\"");
+    say(TOOLS_LSP_INIT);
+    say(&tools_lsp_open(&uri("main.str"), main));
+    let first = wait(&mut all, &shown("main.str"));
+    assert!(first.contains("\"diagnostics\":[]"), "{first}");
+    let line_of = |text: &str, needle: &str| text[..text.find(needle).unwrap()].matches('\n').count();
+    let col_of = |text: &str, needle: &str| {
+        let at = text.find(needle).unwrap();
+        at - text[..at].rfind('\n').map_or(0, |i| i + 1)
+    };
+    let next_id = std::cell::Cell::new(1usize);
+    let ask = |all: &mut Vec<String>, method: &str, text: &str, needle: &str, plus: usize| -> String {
+        next_id.set(next_id.get() + 1);
+        let id = next_id.get();
+        say(&tools_lsp_at(id, method, &uri("main.str"), line_of(text, needle), col_of(text, needle) + plus, ""));
+        wait(all, &format!("\"id\":{id},"))
+    };
+    // Hover: a function's whole signature, a local's type, a method and a field by what
+    // their receiver is.
+    let hover = ask(&mut all, "hover", main, "second(3", 0);
+    assert!(hover.contains("fn second(n: i64, scale: f64) -> i64"), "{hover}");
+    let hover = ask(&mut all, "hover", main, "v.push", 0);
+    assert!(hover.contains("v: Vec[i64]"), "{hover}");
+    let hover = ask(&mut all, "hover", main, "var v", 4);
+    assert!(hover.contains("v: Vec[i64]"), "{hover}");
+    let hover = ask(&mut all, "hover", main, "v.push", 2);
+    assert!(hover.contains("up fn Vec.push[T](v: *Vec[T], item: T)"), "{hover}");
+    let hover = ask(&mut all, "hover", main, "p.x)", 2);
+    assert!(hover.contains("x: i64"), "{hover}");
+    // Definition: in a library's file, in a file that is not open, and of a local.
+    let def = ask(&mut all, "definition", main, "io.println_i64", 3);
+    assert!(def.contains("/std/io.str\"") && def.contains("\"range\""), "{def}");
+    let def = ask(&mut all, "definition", main, "v.push", 2);
+    assert!(def.contains("/std/vec.str\""), "{def}");
+    let def = ask(&mut all, "definition", main, "p.sum", 2);
+    assert!(def.contains("/lib.str\"") && def.contains("\"start\":{\"line\":5,\"character\":12}"), "{def}");
+    let def = ask(&mut all, "definition", main, "total + p.x", 0);
+    assert!(def.contains("/main.str\"") && def.contains(&format!("\"start\":{{\"line\":{},\"character\":8}}", line_of(main, "let total"))), "{def}");
+    // Completion in a line being typed, which does not check: from the last check that did.
+    let typing = main.replace("    return 0\n}\n", "    v.\n    p.\n    lib.\n    return 0\n}\n");
+    say(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":2}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+        uri("main.str"),
+        strata::ide::escape_json(&typing)
+    ));
+    let items = ask(&mut all, "completion", &typing, "    v.\n", 6);
+    assert!(items.contains("\"label\":\"push\"") && items.contains("\"label\":\"len\"") && items.contains("\"detail\":\"i64\""), "{items}");
+    assert!(!items.contains("\"label\":\"red\"") && !items.contains("\"label\":\"second\""), "{items}");
+    let items = ask(&mut all, "completion", &typing, "    p.\n", 6);
+    assert!(items.contains("\"label\":\"x\"") && items.contains("\"label\":\"sum\"") && !items.contains("\"label\":\"red\""), "{items}");
+    let items = ask(&mut all, "completion", &typing, "    lib.\n", 8);
+    assert!(items.contains("\"label\":\"first\"") && items.contains("\"label\":\"Point\"") && !items.contains("\"label\":\"second\""), "{items}");
+    // BUG 353: a second document that imports nothing of the first is checked once, when it
+    // is opened, and not again when the first is edited.
+    say(&tools_lsp_open(&uri("other.str"), other));
+    wait(&mut all, &shown("other.str"));
+    let before = all.len();
+    say(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":3}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+        uri("main.str"),
+        strata::ide::escape_json(&format!("{main}// edited\n"))
+    ));
+    wait(&mut all, &shown("main.str"));
+    // Time for the checker to go on to the other document, were it going to.
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    say(TOOLS_LSP_SHUTDOWN);
+    say(TOOLS_LSP_EXIT);
+    stdin.borrow_mut().take();
+    while let Ok(m) = rx.recv_timeout(std::time::Duration::from_secs(60)) {
+        all.push(m);
+    }
+    let _ = child.wait();
+    let _ = reader.join();
+    let again = all[before..].iter().filter(|m| m.contains(&shown("other.str"))).count();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(again, 0, "a document nothing of whose program changed was checked again: {:?}", &all[before..]);
+}
+
+#[test]
+fn test_bug370_a_module_level_let_or_var_holds_strings_in_arrays_and_records() {
+    // BUG 370: `let NAMES: [3]str = ["alpha", "beta", "gamma"]` and a record constant with a
+    // `str` field were refused as holding "an address into compile-time memory". Each such
+    // string is now kept by its text, and its pointer is a word the linker fills in.
+    let src = r#"use std.io
+use std.str
+
+type Entry = {
+    name: str,
+    id: i64,
+    note: ?str,
+}
+
+fn upper_first(s: str) -> str {
+    return s[0..1]
+}
+
+let NAMES: [3]str = ["alpha", "beta", "gamma"]
+let HELP = Entry { name: "help", id: 1, note: null }
+let TABLE = [Entry { name: "one", id: 1, note: "first" }, Entry { name: "two", id: 2, note: null }]
+let SECOND = NAMES[1]
+let INITIAL = upper_first(NAMES[2])
+let COUNT = NAMES[0].len + TABLE[1].name.len
+var current: [2]str = ["x", "yz"]
+threadlocal var mine: Entry = Entry { name: "thread", id: 9, note: null }
+
+fn main() -> i64 {
+    loop i in 0..3 {
+        io.println(NAMES[i])
+    }
+    io.println(HELP.name)
+    loop i in 0..2 {
+        io.println(TABLE[i].name)
+        let note = TABLE[i].note
+        if note != null { io.println(note) }
+    }
+    io.println(SECOND)
+    io.println(INITIAL)
+    io.println_i64(COUNT)
+    current[0] = "changed"
+    io.println(current[0])
+    io.println(current[1])
+    io.println(mine.name)
+    if str.eq(NAMES[0], "alpha") { io.println("same") }
+    return 0
+}
+"#;
+    let want = "alpha\nbeta\ngamma\nhelp\none\nfirst\ntwo\nbeta\ng\n8\nchanged\nyz\nthread\nsame\n";
+    let (code, stdout) = compile_and_run_snippet("bug370_string_constants", src);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, want);
+    // The same through an object file and `strata link`, where the pointers are relocations.
+    let dir = write_project("bug370", &[("a.str", src)]);
+    let home = repo_root();
+    let (code, _, stderr) = strata_in(&dir, Some(&home), &["build", "a.str", "--obj", "-o", "a.obj"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (code, _, stderr) = strata_in(&dir, Some(&home), &["link", "a.obj", "-o", "a.exe"]);
+    assert_eq!(code, 0, "{stderr}");
+    let run = Command::new(dir.join("a.exe")).output().expect("run");
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"), want);
+}
+
+#[test]
+fn test_bug353_a_check_an_edit_overtakes_is_made_again() {
+    // The language server passes over a document none of whose program's files changed since
+    // its last check. A check that a newer edit overtook shows nothing; it was remembered as
+    // made all the same, so a document opened while another was being checked left the first
+    // with no diagnostics at all. Driven as an editor drives it: the second document opens
+    // while the first is being checked (the check starts 150 ms after the edits pause).
+    use std::io::Write as _;
+    let dir = locate_test_dir("bug353_lsp_overtaken");
+    let uri = |name: &str| format!("file:///{}", dir.join(name).display().to_string().replace('\\', "/"));
+    let first = "use std.io\nuse std.mem\nuse std.vec\n\nfn main() -> i64 {\n    var v = vec.Vec.new[i64](&mem.heap)\n    defer v.free()\n    v.push(1)\n    io.println_i64(v.len)\n    let s: i64 = \"text\"\n    return s\n}\n";
+    let second = "up fn main() -> i64 {\n    return 0\n}\n";
+    fs::write(dir.join("first.str"), first).unwrap();
+    fs::write(dir.join("second.str"), second).unwrap();
+    for wait_ms in [170u64, 200, 240] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_strata"))
+            .arg("lsp")
+            .current_dir(&dir)
+            .env("STRATA_HOME", repo_root())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start strata lsp");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut say = |body: &str| stdin.write_all(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).and_then(|()| stdin.flush()).unwrap();
+        say(TOOLS_LSP_INIT);
+        say(&tools_lsp_open(&uri("first.str"), first));
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        say(&tools_lsp_open(&uri("second.str"), second));
+        // Closing the input ends the session once the last check is shown.
+        drop(say);
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        let mut frames = std::io::Cursor::new(output.stdout);
+        let mut shown = Vec::new();
+        while let Some(m) = strata::lsp::read_lsp_message(&mut frames).unwrap() {
+            if m.contains("publishDiagnostics") {
+                shown.push(m);
+            }
+        }
+        let of_first: Vec<&String> = shown.iter().filter(|m| m.contains("first.str\",\"diagnostics\"")).collect();
+        assert!(of_first.last().is_some_and(|m| m.contains("type mismatch in binding 's'")), "after {wait_ms} ms: the first document's error was never shown: {shown:?}");
+        assert!(shown.iter().any(|m| m.contains("second.str\",\"diagnostics\":[]")), "after {wait_ms} ms: {shown:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

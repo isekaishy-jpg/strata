@@ -103,6 +103,8 @@ pub struct Request {
     pub max_memory: Option<u64>,
     /// `--against <version>`: the installed version of a kit whose interface `audit` compares it with.
     pub against: Option<String>,
+    /// `--deny-findings`: end with exit code 3 when anything was found.
+    pub deny_findings: bool,
     /// What follows `--`: the program's own command line.
     pub args: Vec<String>,
 }
@@ -138,6 +140,7 @@ pub fn read(args: &[String]) -> Result<Line, String> {
             "--version" | "-V" | "version" => return Ok(Line::Version),
             "--json" => request.json = true,
             "--exact" => request.exact = true,
+            "--deny-findings" => request.deny_findings = true,
             "--native-calls" => request.native_calls = true,
             "--isolate" => request.isolate = true,
             "--strict" => request.strict = true,
@@ -230,8 +233,10 @@ pub fn choices() -> String {
          --seed <n>      the one thread order to run, as a replay gives it (0: in turn)\n  \
          --max-memory <GB>  the most memory rails takes for one run (half the machine's when not given)\n  \
          --exhaustive    every thread order, for small tests\n  \
-         --against <version>  the installed version of a kit that audit compares its interface with\n\n\
-         rails reports what it finds; the exit code says only whether it could run.\n",
+         --against <version>  the installed version of a kit that audit compares its interface with\n  \
+         --deny-findings  end with exit code 3 when anything was found: a finding, a leak, a failed test\n\n\
+         rails reports what it finds; the exit code says only whether it could run, unless\n\
+         --deny-findings asks for 3 when something was found.\n",
     );
     text
 }

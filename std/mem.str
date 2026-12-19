@@ -95,17 +95,16 @@ up fn move_bytes(dst: *u8, src: *u8, len: i64) {
     }
 }
 
-/// Memory that could not be had, for code that asks ahead and copes (`try_reserve`).
 /// Binary data: bytes that are not text. `str` is `[]u8`, and a plain byte slice is text: it is
 /// written as quoted text. A `Bytes` is written as numbers (`[1, 255, 0]`), and is told apart by
 /// what walks descriptions. It converts to and from `[]u8` with `as`, for nothing; equality and
 /// hashing compare both by their contents.
 up type Bytes = distinct []u8
 
+/// Memory that could not be had, for code that asks ahead and copes (`try_reserve`).
 up type AllocError =
     | OutOfMemory
 
-/// Copy `len` bytes from `src` to `dst`, first to last: they may overlap only with `dst` first.
 // The byte `offset` past `p`. Made a `*u64` from this pointer (not from an integer), a word may
 // be read at any address, as x86-64 reads it; `--debug` checks only integers made pointers.
 fn at(p: *u8, offset: i64) -> *u8 {
@@ -117,6 +116,7 @@ fn at(p: *u8, offset: i64) -> *u8 {
 type Block64 = [8]u64
 type Block16 = [2]u64
 
+/// Copy `len` bytes from `src` to `dst`, first to last: they may overlap only with `dst` first.
 up fn copy_bytes(dst: *u8, src: *u8, len: i64) {
     // Sixty-four bytes a step, then sixteen, eight and one (BUG 209: a byte a step was seven
     // times slower than the system's copy; M350: eight bytes a step, 2.6 times slower than
@@ -199,6 +199,21 @@ up fn alloc_array[T](a: Allocator, n: i64) -> *T {
         return out_of_memory("out of memory: a collection could not grow") as *T
     }
     return p as *T
+}
+
+/// The smallest power of two that is at least `n` and at least `least`, itself a power of
+/// two: the room a collection starts with. Stops the program when `n` is more than 2^62, which
+/// no doubling reaches: a size like that is a mistake (a length read from a file, a negative
+/// number made unsigned), and is reported, not waited on (A1).
+up fn room_pow2(n: i64, least: i64) -> i64 {
+    if n > 0x4000_0000_0000_0000 {
+        panic("a collection was asked for room for more than 2^62 items")
+    }
+    var cap = least
+    loop cap < n {
+        cap <<= 1
+    }
+    return cap
 }
 
 /// Give back `n` items of `T` that `alloc_array` gave from `a`.
@@ -474,7 +489,7 @@ up fn PageAllocator.free(self: *PageAllocator, ptr: *u8, size: u64, align: u64) 
     win32.VirtualFree(ptr, 0, win32.MEM_RELEASE)
 }
 
-// The page allocator `arena_new` arenas grow from.
+// The page allocator `Arena.pages` arenas grow from.
 var PAGES: PageAllocator = PageAllocator {}
 
 // Each block of an arena starts with the address and size of the block before it.
@@ -769,25 +784,108 @@ up fn CoTaskAllocator.free(self: *CoTaskAllocator, ptr: *u8, size: u64, align: u
     CoTaskMemFree(ptr)
 }
 
-extern "kernel32.dll" fn MultiByteToWideChar(code_page: u32, flags: u32, src: ?*u8, src_len: i32, dst: ?*u16, dst_len: i32) -> i32
-extern "kernel32.dll" fn WideCharToMultiByte(
-    code_page: u32,
-    flags: u32,
-    src: ?*u16,
-    src_len: i32,
-    dst: ?*u8,
-    dst_len: i32,
-    default_char: ?*u8,
-    used_default: ?*i32,
-) -> i32
+// Whether `strata test` is running this program's tests and reading marks from what it
+// prints: 0 not asked yet, 1 no, 2 yes.
+var test_run: i64 = 0
 
-let CP_UTF8: u32 = 65001
+/// Tell `strata test`, when it is running this program's tests, that the test now running
+/// depends on `what`: a file it reads (`kind` `'F'`, its path) or an environment variable
+/// (`'V'`, its name). The test's pass is then kept only while that is as it was. `std.fs` and
+/// `std.env` call this as they read; in a program that is not being tested it does nothing.
+up fn note_test_input(kind: u8, what: str) {
+    if test_run == 0 {
+        var flag: [8]u8 = [0; 8]
+        let name = "STRATA_TEST_RUNNER\0"
+        test_run = if win32.GetEnvironmentVariableA(name.ptr, &flag[0], 8) == 0 { 1 } else { 2 }
+    }
+    if test_run != 2 || what.len == 0 || what.len > 4000 {
+        return
+    }
+    loop i in 0..what.len {
+        if what[i] == '\n' { return }
+    }
+    // One write, so that nothing another thread prints comes inside the mark.
+    let line = alloc_temp(what.len + 3)
+    line[0] = 2
+    line[1] = kind
+    copy_bytes(at(line, 2), what.ptr, what.len)
+    line[what.len + 2] = '\n'
+    var written: u32 = 0
+    let _ = win32.WriteFile(win32.GetStdHandle(win32.STD_OUTPUT_HANDLE), line, (what.len + 3) as u32, &written, null)
+    free_temp(line)
+}
+
+// The UTF-16 code units `s` takes, written at `dst` when `write` is set: -1 if `s` is not
+// UTF-8. Windows' own conversion puts U+FFFD for a byte that begins no character, so two
+// names that differ only there would be one file (BUG 286); every such text is refused here.
+// One thing past UTF-8 is read: half a surrogate pair on its own, as the three bytes
+// `utf8_from_wide` writes for one, but not two that make a pair, which is one character of
+// four bytes and written no other way.
+fn wide_units(s: str, dst: *u16, write: bool) -> i64 {
+    var i: i64 = 0
+    var n: i64 = 0
+    var after_high = false
+    loop i < s.len {
+        let b = s[i] as u32
+        var cp: u32 = b
+        var len: i64 = 1
+        if b >= 0x80 {
+            if b >= 0xC2 && b <= 0xDF {
+                len = 2
+                cp = b & 0x1F
+            } else if b >= 0xE0 && b <= 0xEF {
+                len = 3
+                cp = b & 0x0F
+            } else if b >= 0xF0 && b <= 0xF4 {
+                len = 4
+                cp = b & 0x07
+            } else {
+                return -1
+            }
+            if i + len > s.len {
+                return -1
+            }
+            loop k in 1..len {
+                let c = s[i + k] as u32
+                if (c & 0xC0) != 0x80 {
+                    return -1
+                }
+                cp = (cp << 6) | (c & 0x3F)
+            }
+            // The shortest form only, and nothing past U+10FFFF.
+            if (len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) {
+                return -1
+            }
+        }
+        let low = cp >= 0xDC00 && cp <= 0xDFFF
+        if low && after_high {
+            return -1
+        }
+        after_high = cp >= 0xD800 && cp <= 0xDBFF
+        if cp >= 0x10000 {
+            if write {
+                dst[n] = (0xD800 + ((cp - 0x10000) >> 10)) as u16
+                dst[n + 1] = (0xDC00 + ((cp - 0x10000) & 0x3FF)) as u16
+            }
+            n += 2
+        } else {
+            if write {
+                dst[n] = cp as u16
+            }
+            n += 1
+        }
+        i += len
+    }
+    return n
+}
 
 /// `s`, UTF-8 text such as a path, as NUL-terminated UTF-16 for the Windows `W` calls, in
 /// this thread's temporary memory: give it back with `free_temp`. Strata text is UTF-8, and the `A` calls
 /// would read it in the system's code page instead. Null if `s` holds a NUL byte (Windows
-/// would stop there and name something else), if it is too long for one call, or if the
-/// memory cannot be had.
+/// would stop there and name something else), if it is not UTF-8 (the name would be another
+/// one), if it is too long for one call, or if the memory cannot be had. Half a surrogate pair
+/// on its own, which a file's name may hold, is read from the three bytes `utf8_from_wide`
+/// writes for it, so that a name Windows gave names its file again.
 up fn wide_temp(s: str) -> ?*u16 {
     loop i in 0..s.len {
         if s[i] == 0 {
@@ -797,23 +895,21 @@ up fn wide_temp(s: str) -> ?*u16 {
     if s.len > 0x3fffffff {
         return null
     }
-    var units: i32 = 0
-    if s.len > 0 {
-        units = MultiByteToWideChar(CP_UTF8, 0, s.ptr, s.len as i32, null, 0)
-        if units <= 0 {
-            return null
-        }
+    var none: [1]u16 = [0]
+    let units = wide_units(s, &none[0], false)
+    if units < 0 {
+        return null
     }
-    let buf = alloc_temp(((units as i64) + 1) * 2) as *u16
-    if units > 0 {
-        let _ = MultiByteToWideChar(CP_UTF8, 0, s.ptr, s.len as i32, buf, units)
-    }
-    buf[units as i64] = 0
+    let buf = alloc_temp((units + 1) * 2) as *u16
+    let _ = wide_units(s, buf, true)
+    buf[units] = 0
     return buf
 }
 
 /// `units` UTF-16 code units at `w`, or all of them up to a NUL when `units` is negative,
-/// as UTF-8 text from `alloc`, with a NUL after its end. Empty if Windows cannot convert it.
+/// as UTF-8 text from `alloc`, with a NUL after its end. Half a surrogate pair on its own,
+/// which is no character but which a file's name may hold, is written as the three bytes its
+/// number would take: `wide_temp` reads them back, and the text is then not UTF-8.
 up fn utf8_from_wide(w: ?*u16, units: i64, alloc: Allocator) -> str {
     if w == null {
         return ""
@@ -825,75 +921,60 @@ up fn utf8_from_wide(w: ?*u16, units: i64, alloc: Allocator) -> str {
             n += 1
         }
     }
-    var bytes: i32 = 0
-    if n > 0 {
-        bytes = WideCharToMultiByte(CP_UTF8, 0, w, n as i32, null, 0, null, null)
-        if bytes <= 0 {
-            return ""
+    // The bytes needed, then the bytes.
+    var bytes: i64 = 0
+    var i: i64 = 0
+    loop i < n {
+        let u = w[i] as u32
+        if u < 0x80 {
+            bytes += 1
+        } else if u < 0x800 {
+            bytes += 2
+        } else if u >= 0xD800 && u <= 0xDBFF && i + 1 < n && w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF {
+            bytes += 4
+            i += 1
+        } else {
+            bytes += 3
         }
+        i += 1
     }
-    let buf = alloc_bytes(alloc, (bytes as i64) + 1)
-    if bytes > 0 {
-        let _ = WideCharToMultiByte(CP_UTF8, 0, w, n as i32, buf, bytes, null, null)
+    let buf = alloc_bytes(alloc, bytes + 1)
+    var at: i64 = 0
+    i = 0
+    loop i < n {
+        var cp = w[i] as u32
+        if cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + ((w[i + 1] as u32) - 0xDC00)
+            i += 1
+        }
+        if cp < 0x80 {
+            buf[at] = cp as u8
+            at += 1
+        } else if cp < 0x800 {
+            buf[at] = (0xC0 | (cp >> 6)) as u8
+            buf[at + 1] = (0x80 | (cp & 0x3F)) as u8
+            at += 2
+        } else if cp < 0x10000 {
+            buf[at] = (0xE0 | (cp >> 12)) as u8
+            buf[at + 1] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+            buf[at + 2] = (0x80 | (cp & 0x3F)) as u8
+            at += 3
+        } else {
+            buf[at] = (0xF0 | (cp >> 18)) as u8
+            buf[at + 1] = (0x80 | ((cp >> 12) & 0x3F)) as u8
+            buf[at + 2] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+            buf[at + 3] = (0x80 | (cp & 0x3F)) as u8
+            at += 4
+        }
+        i += 1
     }
-    buf[bytes as i64] = 0
-    return buf[0..(bytes as i64)]
+    buf[bytes] = 0
+    return buf[0..bytes]
 }
 
 // =================================================================================
 // Tests
 // =================================================================================
-
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
 
 test fn alloc_fill_sum(a: Allocator, count: i64) -> i64 {
     let raw = a.alloc((count * 8) as u64, 8)
@@ -940,8 +1021,8 @@ test "mem allocator interface and vec methods" {
     let last = v.pop()
     assert(last != null && last == 57 && v.len == 19)
 
-    outln("alloc_vec_ok")
-    assert(same_text(printed(), "alloc_vec_ok\n"))
+    testing.outln("alloc_vec_ok")
+    assert(testing.same_text(testing.printed(), "alloc_vec_ok\n"))
 }
 
 test "bug209 copy bytes copies every length and offset" {
@@ -969,8 +1050,8 @@ test "bug209 copy bytes copies every length and offset" {
     copy_bytes(&a[0], &a[3], 200)
     loop i in 0..200 { if a[i] != (i + 3) as u8 { assert(false)
     return } }
-    outln("ok")
-    assert(same_text(printed(), "ok\n"))
+    testing.outln("ok")
+    assert(testing.same_text(testing.printed(), "ok\n"))
 }
 
 test fn null_or_not(p: ?*u8) -> str {
@@ -982,61 +1063,93 @@ test "bug72 arena alloc refuses negative and huge sizes" {
     let p1 = alloc_bytes(&a, 64)
     p1[60] = 111
 
-    out("alloc -8: ")
-    outln(null_or_not(try_alloc_bytes(&a, -8)))
-    out("alloc -1: ")
-    outln(null_or_not(try_alloc_bytes(&a, -1)))
-    out("alloc i64 min: ")
-    outln(null_or_not(try_alloc_bytes(&a, -9223372036854775807 - 1)))
-    out("alloc i64 max: ")
-    outln(null_or_not(try_alloc_bytes(&a, 0x7fffffffffffffff)))
-    out("alloc i64 max - 6: ")
-    outln(null_or_not(try_alloc_bytes(&a, 0x7fffffffffffffff - 6)))
-    out("Arena.alloc 0xfffffffffffffff0: ")
-    outln(null_or_not(a.alloc(0xfffffffffffffff0, 8)))
+    testing.out("alloc -8: ")
+    testing.outln(null_or_not(try_alloc_bytes(&a, -8)))
+    testing.out("alloc -1: ")
+    testing.outln(null_or_not(try_alloc_bytes(&a, -1)))
+    testing.out("alloc i64 min: ")
+    testing.outln(null_or_not(try_alloc_bytes(&a, -9223372036854775807 - 1)))
+    testing.out("alloc i64 max: ")
+    testing.outln(null_or_not(try_alloc_bytes(&a, 0x7fffffffffffffff)))
+    testing.out("alloc i64 max - 6: ")
+    testing.outln(null_or_not(try_alloc_bytes(&a, 0x7fffffffffffffff - 6)))
+    testing.out("Arena.alloc 0xfffffffffffffff0: ")
+    testing.outln(null_or_not(a.alloc(0xfffffffffffffff0, 8)))
     // The arena grows: what does not fit goes in a new block, and what
     // was allocated before stays where it was.
-    out("alloc 4096: ")
-    outln(null_or_not(try_alloc_bytes(&a, 4096)))
+    testing.out("alloc 4096: ")
+    testing.outln(null_or_not(try_alloc_bytes(&a, 4096)))
     let p2 = alloc_bytes(&a, 64)
     p2[12] = 222
-    out("first[60] ")
-    out_i64(p1[60] as i64)
-    out(", second[12] ")
-    outln_i64(p2[12] as i64)
-    out("refused after growing: ")
-    outln(null_or_not(try_alloc_bytes(&a, -8)))
+    testing.out("first[60] ")
+    testing.out_i64(p1[60] as i64)
+    testing.out(", second[12] ")
+    testing.outln_i64(p2[12] as i64)
+    testing.out("refused after growing: ")
+    testing.outln(null_or_not(try_alloc_bytes(&a, -8)))
     a.destroy()
-    assert(same_text(printed(), "alloc -8: null\nalloc -1: null\nalloc i64 min: null\nalloc i64 max: null\nalloc i64 max - 6: null\nArena.alloc 0xfffffffffffffff0: null\nalloc 4096: memory\nfirst[60] 111, second[12] 222\nrefused after growing: null\n"))
+    assert(testing.same_text(testing.printed(), "alloc -8: null\nalloc -1: null\nalloc i64 min: null\nalloc i64 max: null\nalloc i64 max - 6: null\nArena.alloc 0xfffffffffffffff0: null\nalloc 4096: memory\nfirst[60] 111, second[12] 222\nrefused after growing: null\n"))
 }
 
 test "bug100 an arena over no memory" {
     var a = Arena.pages(0)
-    out("base is null: ")
-    outln(if a.base == null { "yes" } else { "no" })
+    testing.out("base is null: ")
+    testing.outln(if a.base == null { "yes" } else { "no" })
     let p1 = alloc_bytes(&a, 16)
     let p2 = alloc_bytes(&a, 16)
-    out("real memory: ")
-    outln(if (p1 as u64) >= 65536 && (p2 as u64) >= 65536 { "yes" } else { "no" })
+    testing.out("real memory: ")
+    testing.outln(if (p1 as u64) >= 65536 && (p2 as u64) >= 65536 { "yes" } else { "no" })
     p1[15] = 1
     p2[0] = 2
-    out("separate: ")
-    outln(if p1 != p2 && p1[15] == 1 && p2[0] == 2 { "yes" } else { "no" })
+    testing.out("separate: ")
+    testing.outln(if p1 != p2 && p1[15] == 1 && p2[0] == 2 { "yes" } else { "no" })
     a.destroy()
-    let shown = printed()
-    assert(same_text(shown, "base is null: yes\nreal memory: yes\nseparate: yes\n"))
+    let shown = testing.printed()
+    assert(testing.same_text(shown, "base is null: yes\nreal memory: yes\nseparate: yes\n"))
 }
 
 test "bug101 an arena gives memory for zero bytes" {
     var a = Arena.pages(4096)
     a.destroy()
     let p = try_alloc_bytes(&a, 0)
-    outln(if p != null && (p as u64) >= 65536 { "alloc 0 after destroy: memory" } else { "alloc 0 after destroy: BAD" })
+    testing.outln(if p != null && (p as u64) >= 65536 { "alloc 0 after destroy: memory" } else { "alloc 0 after destroy: BAD" })
     var b = Arena.pages(0)
     let q = try_alloc_bytes(&b, 0)
-    outln(if q != null && (q as u64) >= 65536 { "alloc 0 in empty arena: memory" } else { "alloc 0 in empty arena: BAD" })
+    testing.outln(if q != null && (q as u64) >= 65536 { "alloc 0 in empty arena: memory" } else { "alloc 0 in empty arena: BAD" })
     a.destroy()
     b.destroy()
-    let shown = printed()
-    assert(same_text(shown, "alloc 0 after destroy: memory\nalloc 0 in empty arena: memory\n"))
+    let shown = testing.printed()
+    assert(testing.same_text(shown, "alloc 0 after destroy: memory\nalloc 0 in empty arena: memory\n"))
+}
+
+test "bug286 text that is not UTF-8 names nothing, and half a surrogate pair comes back" {
+    // A byte that begins no character, a character cut short, one written too long, and a
+    // surrogate pair written as two halves.
+    assert(wide_temp("bad\xFF.txt") == null)
+    assert(wide_temp("a\xE2\x82") == null)
+    assert(wide_temp("\xC0\xAF") == null)
+    assert(wide_temp("\xE0\x80\xAF") == null)
+    assert(wide_temp("\xF4\x90\x80\x80") == null)
+    assert(wide_temp("\xED\xA0\xBD\xED\xB8\x80") == null)
+    assert(wide_temp("a\x00b") == null)
+    // One, two, three and four bytes.
+    let w = wide_temp("a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80")
+    assert(w != null)
+    assert(w[0] == 'a' && w[1] == 0xE9 && w[2] == 0x20AC && w[3] == 0xD83D && w[4] == 0xDE00 && w[5] == 0)
+    var arena = Arena.pages(4096)
+    defer arena.destroy()
+    let back = utf8_from_wide(w, -1, &arena)
+    free_temp(w as *u8)
+    assert(back.len == 10 && back[1] == 0xC3 && back[9] == 0x80)
+    // A name with half a pair, as NTFS allows, is the same name read back.
+    var lone: [4]u16 = ['a', 0xD83D, 'b', 0]
+    let text = utf8_from_wide(&lone[0], -1, &arena)
+    assert(text.len == 5 && text[1] == 0xED && text[2] == 0xA0 && text[3] == 0xBD && text[4] == 'b')
+    let again = wide_temp(text)
+    assert(again != null)
+    assert(again[0] == 'a' && again[1] == 0xD83D && again[2] == 'b' && again[3] == 0)
+    free_temp(again as *u8)
+    let empty = wide_temp("")
+    assert(empty != null && empty[0] == 0)
+    free_temp(empty as *u8)
 }

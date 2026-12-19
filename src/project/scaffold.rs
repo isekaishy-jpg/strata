@@ -39,7 +39,7 @@ pub fn scaffold_project(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(manifest_path)
 }
 
-/// Scaffold a megakit (MEGAKITS.md): its manifest, with `kind = "megakit"` and one member, `core`,
+/// Scaffold a megakit (SPEC.md): its manifest, with `kind = "megakit"` and one member, `core`,
 /// a kit with a starter module and a test, imported as `kit.<name>.core.core`. Returns the
 /// megakit's manifest's path.
 pub fn scaffold_megakit(dir: &Path, name: &str) -> Result<PathBuf, String> {

@@ -9,6 +9,9 @@ pub struct Parser {
     /// The text the tokens came from, when the parser is given it: an `assert` keeps its
     /// condition as written.
     source: Option<String>,
+    /// The start and end of each expression written in parentheses of its own, `(a | b)`:
+    /// the tree keeps no node for them, and the formatter writes them back from this.
+    parens: Vec<(usize, usize)>,
 }
 
 impl Parser {
@@ -18,6 +21,7 @@ impl Parser {
             pos: 0,
             file_name: file_name.into(),
             source: None,
+            parens: Vec::new(),
         }
     }
 
@@ -81,7 +85,7 @@ impl Parser {
             Err(Diagnostic::new(
                 self.span(),
                 &self.file_name,
-                format!("expected {msg}, found {:?}", self.kind()),
+                format!("expected {msg}, found {}", self.kind().spelled()),
             ))
         }
     }
@@ -102,12 +106,22 @@ impl Parser {
             Err(Diagnostic::new(
                 tok.span,
                 &self.file_name,
-                format!("expected {msg}, found {:?}", tok.kind),
+                format!("expected {msg}, found {}", tok.kind.spelled()),
             ))
         }
     }
 
     pub fn parse_module(mut self) -> Result<ModuleAst, Diagnostic> {
+        self.parse_module_here()
+    }
+
+    /// The module, and the start and end of each expression written in parentheses of its own.
+    pub fn parse_module_with_parens(mut self) -> Result<(ModuleAst, Vec<(usize, usize)>), Diagnostic> {
+        let module = self.parse_module_here()?;
+        Ok((module, std::mem::take(&mut self.parens)))
+    }
+
+    fn parse_module_here(&mut self) -> Result<ModuleAst, Diagnostic> {
         let mut items = Vec::new();
         let mut snodes: Vec<SnodeDecl> = Vec::new();
         let mut extern_blocks: Vec<ExternBlockDecl> = Vec::new();
@@ -383,7 +397,7 @@ impl Parser {
                 return Err(Diagnostic::new(
                     self.span(),
                     &self.file_name,
-                    format!("expected top-level item (use, extern, type, fn, snode, let, var, test, assert), found {:?}", other),
+                    format!("expected top-level item (use, extern, type, fn, snode, let, var, test, assert), found {}", other.spelled()),
                 ));
             }
         };
@@ -423,7 +437,7 @@ impl Parser {
                 return Err(Diagnostic::new(
                     self.span(),
                     &self.file_name,
-                    format!("expected DLL name string after 'extern', found {:?}", other),
+                    format!("expected DLL name string after 'extern', found {}", other.spelled()),
                 ));
             }
         };
@@ -727,7 +741,7 @@ impl Parser {
                 }
                 let (value, value_span) = if self.eat(&TokenKind::Eq) {
                     let start = self.span();
-                    let v = self.parse_pattern_int()?;
+                    let v = self.parse_pattern_int_value()?;
                     (Some(v), Some(start.merge(self.tokens[self.pos.saturating_sub(1)].span)))
                 } else {
                     (None, None)
@@ -1047,7 +1061,7 @@ impl Parser {
             other => Err(Diagnostic::new(
                 start,
                 &self.file_name,
-                format!("expected type, found {:?}", other),
+                format!("expected type, found {}", other.spelled()),
             )),
         }
     }
@@ -1518,7 +1532,15 @@ impl Parser {
         Ok(Pattern::Or(pats))
     }
 
-    fn parse_pattern_int(&mut self) -> Result<i64, Diagnostic> {
+    /// A number or a character in a pattern, and where it is written.
+    fn parse_pattern_int(&mut self) -> Result<(i64, Span), Diagnostic> {
+        let from = self.span();
+        let value = self.parse_pattern_int_value()?;
+        let end = self.tokens[self.pos.saturating_sub(1)].span.end;
+        Ok((value, Span { end: end.max(from.end), ..from }))
+    }
+
+    fn parse_pattern_int_value(&mut self) -> Result<i64, Diagnostic> {
         match self.kind().clone() {
             TokenKind::Int(n) => {
                 self.advance();
@@ -1541,14 +1563,14 @@ impl Parser {
                     other => Err(Diagnostic::new(
                         self.span(),
                         &self.file_name,
-                        format!("expected integer after '-' in pattern, found {:?}", other),
+                        format!("expected integer after '-' in pattern, found {}", other.spelled()),
                     )),
                 }
             }
             other => Err(Diagnostic::new(
                 self.span(),
                 &self.file_name,
-                format!("expected integer or char in range pattern, found {:?}", other),
+                format!("expected integer or char in range pattern, found {}", other.spelled()),
             )),
         }
     }
@@ -1560,12 +1582,12 @@ impl Parser {
                 Ok(Pattern::Wildcard)
             }
             TokenKind::Int(_) | TokenKind::UInt(_) | TokenKind::Char(_) | TokenKind::Minus => {
-                let start = self.parse_pattern_int()?;
+                let (start, start_span) = self.parse_pattern_int()?;
                 if self.eat(&TokenKind::DotDotEq) {
-                    let end = self.parse_pattern_int()?;
-                    Ok(Pattern::Range { start, end })
+                    let (end, end_span) = self.parse_pattern_int()?;
+                    Ok(Pattern::Range { start, end, start_span, end_span })
                 } else {
-                    Ok(Pattern::Int(start))
+                    Ok(Pattern::Int(start, start_span))
                 }
             }
             TokenKind::True => {
@@ -1604,7 +1626,7 @@ impl Parser {
             other => Err(Diagnostic::new(
                 self.span(),
                 &self.file_name,
-                format!("expected match pattern, found {:?}", other),
+                format!("expected match pattern, found {}", other.spelled()),
             )),
         }
     }
@@ -2086,11 +2108,6 @@ impl Parser {
                 self.expect(&TokenKind::Comma, "','")?;
                 field = Some(self.expect_ident("field name")?.0);
             }
-            Args::TypeAndIndex => {
-                ty = Some(self.parse_type()?);
-                self.expect(&TokenKind::Comma, "','")?;
-                args.push(self.parse_expr(true)?);
-            }
             Args::Values(_) | Args::Declared => {
                 if !matches!(self.kind(), TokenKind::RParen) {
                     args.push(self.parse_expr(true)?);
@@ -2327,6 +2344,7 @@ impl Parser {
                     })
                 } else {
                     self.expect(&TokenKind::RParen, "')'")?;
+                    self.parens.push((first.span.start, first.span.end));
                     Ok(first)
                 }
             }
@@ -2372,7 +2390,7 @@ impl Parser {
             other => Err(Diagnostic::new(
                 tok.span,
                 &self.file_name,
-                format!("expected expression, found {:?}", other),
+                format!("expected expression, found {}", other.spelled()),
             )),
         }
     }

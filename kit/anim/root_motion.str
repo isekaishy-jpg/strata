@@ -35,10 +35,11 @@ up fn rot_y(yaw: f64, v: la.Vec3) -> la.Vec3 {
 
 /// Wraps angle in radians into `(-PI, PI]`.
 up fn wrap_pi(a_in: f64) -> f64 {
-    var a = a_in
+    if a_in > -am.PI && a_in <= am.PI { return a_in }
     let two_pi = 2.0 * am.PI
-    loop a > am.PI { a -= two_pi }
-    loop a <= -am.PI { a += two_pi }
+    let a = math.fmod(a_in, two_pi)
+    if a > am.PI { return a - two_pi }
+    if a <= -am.PI { return a + two_pi }
     return a
 }
 
@@ -49,7 +50,7 @@ up fn extract_yaw(q: am.Quat) -> f64 {
     if len <= 1e-12 { return 0.0 }
     let ty = q.y / len
     let tw = q.w / len
-    return wrap_pi(2.0 * am.atan2_approx(ty, tw))
+    return wrap_pi(2.0 * math.atan2(ty, tw))
 }
 
 /// Exact SE(2)+Y sequential composition: applies `a`, then `b` rotated by `a.delta_yaw`.
@@ -81,37 +82,80 @@ up fn apply_root_delta_world(
     out_yaw.* = world_yaw + d.delta_yaw
 }
 
-/// Samples the root joint's local TRS from `clip` at `t` (falling back to `rest` for unkeyed channels).
-fn sample_root_trs(clip: *ac.Clip, target: u32, rest: am.Trs, t: f64) -> am.Trs {
-    var out = rest
-    var buf = [0.0; 4]
+// ClipBuilder enforces a unique channel per target and kind.
+type Channels = {
+    translation: i64 = -1,
+    rotation: i64 = -1,
+}
+
+fn channels(clip: *ac.Clip, cfg: RootConfig) -> Channels {
+    var result = Channels {}
     loop i in 0..clip.tracks.len {
-        let tr = clip.tracks.ptr[i]
-        if tr.target != target { continue }
-        ac.eval_track(clip, i, t, null, &buf)
-        if tr.kind == ac.ChannelKind.Translation {
-            out.t = la.vec3(buf[0], buf[1], buf[2])
-        } else if tr.kind == ac.ChannelKind.Rotation {
-            out.r = am.quat(buf[0], buf[1], buf[2], buf[3]).normalize()
-        } else if tr.kind == ac.ChannelKind.Scale {
-            out.s = la.vec3(buf[0], buf[1], buf[2])
-        }
+        let tr = &clip.tracks.ptr[i]
+        if tr.target != cfg.root_target { continue }
+        if tr.kind == ac.ChannelKind.Translation { result.translation = i }
+        if tr.kind == ac.ChannelKind.Rotation { result.rotation = i }
+        if (result.translation >= 0 || !(cfg.extract_xz || cfg.extract_y)) &&
+            (result.rotation >= 0 || !cfg.extract_yaw) { break }
     }
-    return out
+    return result
+}
+
+fn sample_yaw(clip: *ac.Clip, i: i64, t: f64) -> f64 {
+    var buf = [0.0; 4]
+    ac.eval_track(clip, i, t, null, &buf)
+    return extract_yaw(am.quat(buf[0], buf[1], buf[2], buf[3]))
+}
+
+// Follow key boundaries so a long step preserves turns above half a
+// revolution. Each adjacent pair takes the short arc. Reverse playback
+// negates the same forward interval, including half-turn ties.
+fn yaw_interval(clip: *ac.Clip, i: i64, t0: f64, t1: f64, yaw0: f64, yaw1: f64) -> f64 {
+    let forward = t1 >= t0
+    let start = if forward { t0 } else { t1 }
+    let end = if forward { t1 } else { t0 }
+    var prior = if forward { yaw0 } else { yaw1 }
+    var total = 0.0
+    let tr = &clip.tracks.ptr[i]
+    var lo: i64 = 0
+    var hi = tr.key_count
+    loop lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if clip.times.ptr[tr.time_start + mid] <= start { lo = mid + 1 } else { hi = mid }
+    }
+    loop k in lo..tr.key_count {
+        let time = clip.times.ptr[tr.time_start + k]
+        if time >= end { break }
+        let next = sample_yaw(clip, i, time)
+        total += wrap_pi(next - prior)
+        prior = next
+    }
+    let last = if forward { yaw1 } else { yaw0 }
+    total += wrap_pi(last - prior)
+    return if forward { total } else { -total }
 }
 
 /// Extracts the local-frame root delta between two clip times `t0` and `t1` within the same cycle.
-/// Subdivides intervals where yaw changes significantly so turning motion integrates accurately.
 up fn extract_segment(clip: *ac.Clip, cfg: RootConfig, rest: am.Trs, t0: f64, t1: f64) -> RootDelta {
     if math.abs_f64(t1 - t0) <= 1e-12 { return RootDelta.zero() }
-    let a = sample_root_trs(clip, cfg.root_target, rest, t0)
-    let b = sample_root_trs(clip, cfg.root_target, rest, t1)
-
-    let yaw0 = if cfg.extract_yaw { extract_yaw(a.r) } else { 0.0 }
-    let yaw1 = if cfg.extract_yaw { extract_yaw(b.r) } else { 0.0 }
-    let dyaw = if cfg.extract_yaw { wrap_pi(yaw1 - yaw0) } else { 0.0 }
-
-    let raw_dp = b.t.sub(a.t)
+    let ch = channels(clip, cfg)
+    var yaw0 = 0.0
+    var dyaw = 0.0
+    if cfg.extract_yaw {
+        if ch.rotation >= 0 {
+            yaw0 = sample_yaw(clip, ch.rotation, t0)
+            let yaw1 = sample_yaw(clip, ch.rotation, t1)
+            dyaw = yaw_interval(clip, ch.rotation, t0, t1, yaw0, yaw1)
+        } else { yaw0 = extract_yaw(rest.r) }
+    }
+    if ch.translation < 0 || !(cfg.extract_xz || cfg.extract_y) {
+        return RootDelta { delta_yaw: dyaw }
+    }
+    var a = [0.0; 4]
+    var b = [0.0; 4]
+    ac.eval_track(clip, ch.translation, t0, null, &a)
+    ac.eval_track(clip, ch.translation, t1, null, &b)
+    let raw_dp = la.vec3(b[0] - a[0], b[1] - a[1], b[2] - a[2])
     let masked_dp = la.vec3(
         if cfg.extract_xz { raw_dp.x } else { 0.0 },
         if cfg.extract_y { raw_dp.y } else { 0.0 },
@@ -137,45 +181,25 @@ up fn extract_advance(
     let dur = clip.duration
     if dur <= 1e-12 { return RootDelta.zero() }
 
-    if wrap == ap.WrapMode.Once || loops_crossed == 0 {
+    // A ping-pong traversal retraces its own path. Intermediate
+    // forward/reverse pairs cancel, leaving just the endpoint transform.
+    if wrap != ap.WrapMode.Loop || loops_crossed <= 0 {
         return extract_segment(clip, cfg, rest, prev_time, cur_time)
     }
-
-    if wrap == ap.WrapMode.Loop {
-        let max_compose: i64 = 64
-        let steps = if loops_crossed > max_compose { max_compose } else { loops_crossed }
-        if forward {
-            var total = extract_segment(clip, cfg, rest, prev_time, dur)
-            let full_cycle = extract_segment(clip, cfg, rest, 0.0, dur)
-            loop _ in 1..steps {
-                total = RootDelta.compose(total, full_cycle)
-            }
-            let tail = extract_segment(clip, cfg, rest, 0.0, cur_time)
-            return RootDelta.compose(total, tail)
-        } else {
-            var total = extract_segment(clip, cfg, rest, prev_time, 0.0)
-            let full_cycle = extract_segment(clip, cfg, rest, dur, 0.0)
-            loop _ in 1..steps {
-                total = RootDelta.compose(total, full_cycle)
-            }
-            let tail = extract_segment(clip, cfg, rest, dur, cur_time)
-            return RootDelta.compose(total, tail)
+    let start = if forward { 0.0 } else { dur }
+    let end = if forward { dur } else { 0.0 }
+    var total = extract_segment(clip, cfg, rest, prev_time, end)
+    // Repeated squaring preserves every cycle with logarithmic work.
+    var count = loops_crossed - 1
+    if count > 0 {
+        var cycle = extract_segment(clip, cfg, rest, start, end)
+        loop count > 0 {
+            if (count & 1) != 0 { total = RootDelta.compose(total, cycle) }
+            count = count / 2
+            if count > 0 { cycle = RootDelta.compose(cycle, cycle) }
         }
     }
-
-    // PingPong: alternate direction at each bounce
-    var total = RootDelta.zero()
-    var dir_fwd = forward
-    var t = prev_time
-    let bounces = if loops_crossed > 64 { 64 as i64 } else { loops_crossed }
-    loop _ in 0..bounces {
-        let edge = if dir_fwd { dur } else { 0.0 }
-        total = RootDelta.compose(total, extract_segment(clip, cfg, rest, t, edge))
-        t = edge
-        dir_fwd = !dir_fwd
-    }
-    total = RootDelta.compose(total, extract_segment(clip, cfg, rest, t, cur_time))
-    return total
+    return RootDelta.compose(total, extract_segment(clip, cfg, rest, start, cur_time))
 }
 
 /// Strips extracted root channels from `pose.local[root_eval_idx]` back to `rig` rest values

@@ -3,6 +3,7 @@
 
 use std.mem
 test use std.str
+test use std.testing
 
 up let HKCR: u64 = 0xffffffff80000000
 up let HKCU: u64 = 0xffffffff80000001
@@ -14,16 +15,19 @@ let REG_SZ: u32 = 1
 let REG_EXPAND_SZ: u32 = 2
 let REG_DWORD: u32 = 4
 
-extern "advapi32.dll" fn RegOpenKeyExA(
+// Names are UTF-8, as all Strata text is, and go to the `W` calls as UTF-16; a value's text
+// comes back as UTF-16 and is given as UTF-8. The `A` calls would read and write both in the
+// system's code page.
+extern "advapi32.dll" fn RegOpenKeyExW(
     hkey: u64,
-    sub_key: ?*u8,
+    sub_key: ?*u16,
     options: u32,
     sam: u32,
     result: ?*u64,
 ) -> i32
-extern "advapi32.dll" fn RegQueryValueExA(
+extern "advapi32.dll" fn RegQueryValueExW(
     hkey: u64,
-    value_name: ?*u8,
+    value_name: ?*u16,
     reserved: ?*u8,
     val_type: ?*u32,
     data: ?*u8,
@@ -36,28 +40,22 @@ up type RegErr =
     | TypeMismatch
     | QueryFailed
 
-// What `RegQueryValueExA` answers for a value that is not there.
+// What `RegQueryValueExW` answers for a value that is not there.
 let ERROR_FILE_NOT_FOUND: i32 = 2
 
 up type RegKey = {
     handle: u64,
 }
 
-fn to_cstr(s: str) -> *u8 {
-    let buf = mem.alloc_pages((s.len + 1) as u64)
-    if s.len > 0 {
-        mem.copy_bytes(buf, s.ptr, s.len)
-    }
-    buf[s.len] = 0
-    return buf
-}
-
 /// Open a Windows Registry subkey for read-only access.
 up fn open_read(root: u64, subkey: str) -> RegKey ! RegErr {
-    let csub = to_cstr(subkey)
-    defer mem.free_pages(csub)
+    let csub = mem.wide_temp(subkey)
+    if csub == null {
+        return err(RegErr.OpenFailed)
+    }
+    defer mem.free_temp(csub as ?*u8)
     var h: u64 = 0
-    let status = RegOpenKeyExA(root, csub, 0, KEY_READ, &h)
+    let status = RegOpenKeyExW(root, csub, 0, KEY_READ, &h)
     if status != 0 {
         return err(RegErr.OpenFailed)
     }
@@ -74,12 +72,16 @@ up fn RegKey.close(key: RegKey) {
 /// Read a `REG_SZ` or `REG_EXPAND_SZ` string value into `arena` (NUL-terminated, trailing NUL
 /// stripped from len); null when the key has no value of that name.
 up fn RegKey.read_str(key: RegKey, name: str, arena: mem.Allocator) -> ?str ! RegErr {
-    let cname = to_cstr(name)
-    defer mem.free_pages(cname)
+    let cname = mem.wide_temp(name)
+    if cname == null {
+        return err(RegErr.QueryFailed)
+    }
+    defer mem.free_temp(cname as ?*u8)
 
+    // The size of the value, in bytes of UTF-16, and then the value.
     var vtype: u32 = 0
     var needed: u32 = 0
-    let st1 = RegQueryValueExA(key.handle, cname, null, &vtype, null, &needed)
+    let st1 = RegQueryValueExW(key.handle, cname, null, &vtype, null, &needed)
     if st1 == ERROR_FILE_NOT_FOUND {
         return ok(null)
     }
@@ -90,31 +92,33 @@ up fn RegKey.read_str(key: RegKey, name: str, arena: mem.Allocator) -> ?str ! Re
         return err(RegErr.TypeMismatch)
     }
 
-    let cap = (needed as i64) + 1
-    let buf = mem.alloc_bytes(arena, cap)
+    let wide = mem.alloc_temp((needed as i64) + 2) as *u16
+    defer mem.free_temp(wide as ?*u8)
     var sz: u32 = needed
-    let st2 = RegQueryValueExA(key.handle, cname, null, &vtype, buf, &sz)
+    let st2 = RegQueryValueExW(key.handle, cname, null, &vtype, wide as *u8, &sz)
     if st2 != 0 {
         return err(RegErr.QueryFailed)
     }
-
-    var len = sz as i64
-    loop len > 0 && buf[len - 1] == 0 {
-        len -= 1
+    // A value is kept with its NUL, or with none: the text ends before any.
+    var units = (sz as i64) / 2
+    loop units > 0 && wide[units - 1] == 0 {
+        units -= 1
     }
-    buf[len] = 0
-    return ok(buf[0..len])
+    return ok(mem.utf8_from_wide(wide, units, arena))
 }
 
 /// Read a 32-bit `REG_DWORD` value; null when the key has no value of that name.
 up fn RegKey.read_u32(key: RegKey, name: str) -> ?u32 ! RegErr {
-    let cname = to_cstr(name)
-    defer mem.free_pages(cname)
+    let cname = mem.wide_temp(name)
+    if cname == null {
+        return err(RegErr.QueryFailed)
+    }
+    defer mem.free_temp(cname as ?*u8)
 
     var vtype: u32 = 0
     var val: u32 = 0
     var sz: u32 = 4
-    let st = RegQueryValueExA(key.handle, cname, null, &vtype, (&val) as *u8, &sz)
+    let st = RegQueryValueExW(key.handle, cname, null, &vtype, (&val) as *u8, &sz)
     if st == 234 || (st == 0 && vtype != REG_DWORD) {
         return err(RegErr.TypeMismatch)
     }
@@ -145,57 +149,6 @@ up fn get_u32(root: u64, subkey: str, name: str) -> ?u32 ! RegErr {
 // Tests
 // =================================================================================
 
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
-
 test "reg" {
     var arena = mem.Arena.pages(8192)
     defer arena.destroy()
@@ -225,6 +178,6 @@ test "reg" {
     }
     assert(errs == 2)
 
-    outln("reg_ok")
-    assert(same_text(printed(), "reg_ok\n"))
+    testing.outln("reg_ok")
+    assert(testing.same_text(testing.printed(), "reg_ok\n"))
 }

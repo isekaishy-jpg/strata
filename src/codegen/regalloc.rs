@@ -183,11 +183,13 @@ fn immediate_operand(ins: &Instr) -> Option<VReg> {
 struct SparseSet {
     dense: Vec<VReg>,
     pos: Vec<u32>,
+    /// The same set a bit to a value, for taking the whole of it into a row of conflicts.
+    bits: Vec<u64>,
 }
 
 impl SparseSet {
     fn new(n: usize) -> Self {
-        SparseSet { dense: Vec::new(), pos: vec![u32::MAX; n] }
+        SparseSet { dense: Vec::new(), pos: vec![u32::MAX; n], bits: vec![0; n.div_ceil(64)] }
     }
     fn has(&self, v: VReg) -> bool {
         self.pos[v] != u32::MAX
@@ -196,6 +198,7 @@ impl SparseSet {
         if self.pos[v] == u32::MAX {
             self.pos[v] = self.dense.len() as u32;
             self.dense.push(v);
+            self.bits[v / 64] |= 1 << (v % 64);
         }
     }
     fn remove(&mut self, v: VReg) {
@@ -206,11 +209,13 @@ impl SparseSet {
             self.pos[last] = p;
             self.dense.pop();
             self.pos[v] = u32::MAX;
+            self.bits[v / 64] &= !(1 << (v % 64));
         }
     }
     fn clear(&mut self) {
         for &v in &self.dense {
             self.pos[v] = u32::MAX;
+            self.bits[v / 64] = 0;
         }
         self.dense.clear();
     }
@@ -287,12 +292,146 @@ fn successors(f: &IrFn) -> Vec<Vec<usize>> {
 
 // ------------------------------------------------------------------ assignment
 
+/// For each value, the values it may not share a place with.
+///
+/// A table of bits, a row for each value, while that is small enough to hold: a function that
+/// keeps thousands of values live at once has a conflict for nearly every pair of them, and as
+/// lists those were hundreds of megabytes, sorted list by list (BUG 338). A function with more
+/// values than the table is allowed keeps lists.
+pub(super) struct Conflicts {
+    /// Words to a row of `bits`; 0 when `lists` is used.
+    words: usize,
+    bits: Vec<u64>,
+    lists: Vec<Vec<u32>>,
+}
+
+impl Conflicts {
+    /// The most memory the table of bits may take: 22,000 values or so.
+    const TABLE_BYTES: usize = 64 << 20;
+
+    fn new(n: usize) -> Conflicts {
+        let words = n.div_ceil(64);
+        if n * words * 8 <= Self::TABLE_BYTES {
+            Conflicts { words, bits: vec![0; n * words], lists: Vec::new() }
+        } else {
+            Conflicts { words: 0, bits: Vec::new(), lists: vec![Vec::new(); n] }
+        }
+    }
+
+    fn add(&mut self, a: VReg, b: VReg) {
+        if a == b {
+            return;
+        }
+        if self.words != 0 {
+            self.bits[a * self.words + b / 64] |= 1 << (b % 64);
+            self.bits[b * self.words + a / 64] |= 1 << (a % 64);
+        } else {
+            self.lists[a].push(b as u32);
+            self.lists[b].push(a as u32);
+        }
+    }
+
+    /// `d`, just written, conflicts with every value of `live` but itself and `except` (the
+    /// value it is a copy of). In the table that is one row taken whole, the other half of
+    /// each pair left to `finish`: a bit set in each of thousands of rows for every value
+    /// written was most of the time of a function with thousands of values live at once.
+    fn add_live(&mut self, d: VReg, live: &SparseSet, except: Option<VReg>) {
+        if self.words == 0 {
+            for &v in &live.dense {
+                if Some(v) != except {
+                    self.add(d, v);
+                }
+            }
+            return;
+        }
+        let row = &mut self.bits[d * self.words..(d + 1) * self.words];
+        // A pair already there with `except` or with `d` itself stays as it is.
+        let keep = |row: &[u64], v: VReg| row[v / 64] >> (v % 64) & 1;
+        let had_self = keep(row, d);
+        let had_except = except.map(|v| keep(row, v));
+        for (to, from) in row.iter_mut().zip(&live.bits) {
+            *to |= *from;
+        }
+        let mut put = |v: VReg, bit: u64| row[v / 64] = row[v / 64] & !(1 << (v % 64)) | bit << (v % 64);
+        put(d, had_self);
+        if let (Some(v), Some(bit)) = (except, had_except) {
+            put(v, bit);
+        }
+    }
+
+    /// Every conflict is in. The table is made the same both ways round: sixty-four rows at a
+    /// time, their bits gathered a column at a time into one word and that word put in the
+    /// column's row, so that each row is written once for every sixty-four it conflicts with.
+    /// Lists are put in order, each value once.
+    fn finish(&mut self) {
+        if self.words != 0 {
+            let n = self.bits.len() / self.words;
+            let mut gathered = vec![0u64; n];
+            for block in 0..self.words {
+                let mut any = false;
+                for k in 0..64 {
+                    let r = block * 64 + k;
+                    if r >= n {
+                        break;
+                    }
+                    for (i, &word) in self.bits[r * self.words..(r + 1) * self.words].iter().enumerate() {
+                        let mut left = word;
+                        while left != 0 {
+                            gathered[i * 64 + left.trailing_zeros() as usize] |= 1 << k;
+                            left &= left - 1;
+                            any = true;
+                        }
+                    }
+                }
+                if any {
+                    for (c, word) in gathered.iter_mut().enumerate() {
+                        if *word != 0 {
+                            self.bits[c * self.words + block] |= *word;
+                            *word = 0;
+                        }
+                    }
+                }
+            }
+        }
+        for list in &mut self.lists {
+            list.sort_unstable();
+            list.dedup();
+        }
+    }
+
+    /// Each value `v` conflicts with, in rising order.
+    pub(super) fn for_each(&self, v: VReg, mut f: impl FnMut(VReg)) {
+        if self.words != 0 {
+            for (i, &word) in self.bits[v * self.words..(v + 1) * self.words].iter().enumerate() {
+                let mut left = word;
+                while left != 0 {
+                    f(i * 64 + left.trailing_zeros() as usize);
+                    left &= left - 1;
+                }
+            }
+        } else {
+            self.lists[v].iter().for_each(|&u| f(u as usize));
+        }
+    }
+
+    #[cfg(test)]
+    fn count(&self, v: VReg) -> usize {
+        let mut n = 0;
+        self.for_each(v, |_| n += 1);
+        n
+    }
+}
+
 /// Which register each value is kept in, if any, and which preserved registers the
 /// function therefore has to save.
 pub(super) struct Assignment {
     /// For each value, the values it may not share a place with; the emitter uses it to share
     /// stack homes.
-    pub(super) conflicts: Vec<Vec<VReg>>,
+    pub(super) conflicts: Conflicts,
+    /// The values that are kept on the stack in a home of their own, shared with nothing, and
+    /// have no conflicts recorded: those that stay live across thousands of writes, past the
+    /// few of them most used (BUG 338).
+    pub(super) alone: Vec<bool>,
     pub(super) regs: Vec<Option<Reg>>,
     pub(super) saved_regs: Vec<Reg>,
     pub(super) xmms: Vec<Option<Xmm>>,
@@ -329,7 +468,8 @@ pub(super) fn assign_registers(f: &IrFn, never: &[bool]) -> Assignment {
     let n = f.vreg_types.len();
     let nb = f.blocks.len();
     let mut out = Assignment {
-        conflicts: vec![Vec::new(); n],
+        conflicts: Conflicts::new(0),
+        alone: vec![false; n],
         regs: vec![None; n],
         saved_regs: Vec::new(),
         xmms: vec![None; n],
@@ -483,24 +623,18 @@ pub(super) fn assign_registers(f: &IrFn, never: &[bool]) -> Assignment {
         }
         for (k, ins) in bb.instrs.iter().enumerate() {
             for_each_use(ins, |u| {
-                if constant[u] {
-                    note(u, i, &mut seen_in, &mut def_at, &mut last_at, &mut seen);
-                    last_at[u] = k;
-                }
+                note(u, i, &mut seen_in, &mut def_at, &mut last_at, &mut seen);
+                last_at[u] = k;
             });
-            if let Some(d) = instr_def(ins)
-                && constant[d]
-            {
+            if let Some(d) = instr_def(ins) {
                 note(d, i, &mut seen_in, &mut def_at, &mut last_at, &mut seen);
                 def_at[d] = k;
                 last_at[d] = last_at[d].max(k);
             }
         }
         for_each_term_use(&bb.term, |u| {
-            if constant[u] {
-                note(u, i, &mut seen_in, &mut def_at, &mut last_at, &mut seen);
-                last_at[u] = bb.instrs.len();
-            }
+            note(u, i, &mut seen_in, &mut def_at, &mut last_at, &mut seen);
+            last_at[u] = bb.instrs.len();
         });
         let live_after = |v: VReg| global_of[v].is_some_and(|g| live_out[i].has(g));
         for &c in &seen {
@@ -511,18 +645,36 @@ pub(super) fn assign_registers(f: &IrFn, never: &[bool]) -> Assignment {
         // Live through the block without being mentioned in it.
         for g in live_out[i].members() {
             let c = globals[g];
-            if constant[c] && seen_in[c] != i && live_in[i].has(g) {
+            if seen_in[c] != i && live_in[i].has(g) {
                 reach[c] += count;
             }
         }
     }
     const CONSTANT_REACH: usize = 512;
-    let never: Vec<bool> =
+    let mut never: Vec<bool> =
         (0..n).map(|v| never[v] || (constant[v] && reach[v] > CONSTANT_REACH)).collect();
+    // Any other value that stays live across thousands of writes conflicts with each of them,
+    // and a function that keeps thousands of values at once (a table built in one long
+    // function, a `main` that sets up hundreds of things before using them) has thousands of
+    // such values: the conflicts were the values written times the values kept, hundreds of
+    // megabytes of them (BUG 338). The few most used keep their chance of a register. The rest
+    // would not have had one: each is kept on the stack in a home of its own and, like an
+    // address, out of `live`, so that what is written while it lives conflicts only with the
+    // values that can matter to it.
+    const LONG_REACH: usize = 2048;
+    const LONG_KEPT: usize = 64;
+    let mut long: Vec<VReg> = (0..n).filter(|&v| !never[v] && reach[v] > LONG_REACH).collect();
+    if long.len() > LONG_KEPT {
+        long.sort_by(|&a, &b| weight[b].partial_cmp(&weight[a]).unwrap().then(a.cmp(&b)));
+        for &v in &long[LONG_KEPT..] {
+            out.alone[v] = true;
+            never[v] = true;
+        }
+    }
     let never = &never[..];
 
     // Conflicts, and the volatile registers each value has to stay out of.
-    let mut conflicts: Vec<Vec<VReg>> = vec![Vec::new(); n];
+    let mut conflicts = Conflicts::new(n);
     let mut barred = vec![0 as VolatileSet; n];
     // The register a value would ideally be kept in: the one a parameter arrives in, or
     // the one an argument must be in for the call that is the last thing to use it.
@@ -532,11 +684,8 @@ pub(super) fn assign_registers(f: &IrFn, never: &[bool]) -> Assignment {
             wanted[p] = Some(ARGUMENT_REGS[idx]);
         }
     }
-    fn conflict(conflicts: &mut [Vec<VReg>], a: VReg, b: VReg) {
-        if a != b {
-            conflicts[a].push(b);
-            conflicts[b].push(a);
-        }
+    fn conflict(conflicts: &mut Conflicts, a: VReg, b: VReg) {
+        conflicts.add(a, b);
     }
     // Parameters are all written on entry, one after another from the incoming registers.
     // A value marked `never` gets no register and no stack home (it is an address worked out
@@ -579,11 +728,7 @@ pub(super) fn assign_registers(f: &IrFn, never: &[bool]) -> Assignment {
             let result = instr_def(ins);
             if let Some(d) = result {
                 let copied = if let Instr::Copy { src, .. } = ins { Some(*src) } else { None };
-                for v in live.members() {
-                    if Some(v) != copied {
-                        conflict(&mut conflicts, d, v);
-                    }
-                }
+                conflicts.add_live(d, &live, copied);
                 live.remove(d);
             }
             if is_call(ins) {
@@ -624,10 +769,7 @@ pub(super) fn assign_registers(f: &IrFn, never: &[bool]) -> Assignment {
                 }
         }
     }
-    for list in &mut conflicts {
-        list.sort_unstable();
-        list.dedup();
-    }
+    conflicts.finish();
 
     // A small constant that is only ever written into the instructions that use it has no
     // need of a register.
@@ -683,11 +825,11 @@ pub(super) fn assign_registers(f: &IrFn, never: &[bool]) -> Assignment {
         let (preserved, volatile) =
             if float { (ALLOC_XMMS.len(), VOLATILE_XMMS.len()) } else { (ALLOC_REGS.len(), VOLATILE_REGS.len()) };
         let mut taken = 0u32;
-        for &u in &conflicts[v] {
+        conflicts.for_each(v, |u| {
             if choice[u] != NONE && is_float(u) == float {
                 taken |= 1 << choice[u];
             }
-        }
+        });
         for r in 0..volatile {
             if barred[v] >> r & 1 == 1 {
                 taken |= 1 << (preserved + r);
@@ -889,6 +1031,12 @@ pub(super) fn check_assignment(f: &IrFn, locs: &[Loc]) -> Result<(), String> {
 /// Which of a place's values it still holds correctly. `Any`: nothing has been written
 /// there on any path yet. Otherwise at most two values: the one just written, and the
 /// source of a copy that shares the place.
+///
+/// A set is always written one way: its values in rising order, none twice, the unused
+/// entries zero. `check_assignment` repeats until no block's state changes and compares
+/// states with `==`, so one set written two ways would look like a change every time round
+/// (BUG 278: a value copied to itself was held as `[v, v]` on one path and `[v]` on another,
+/// and the check never ended).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
     Any,
@@ -896,6 +1044,25 @@ enum Held {
 }
 
 impl Held {
+    /// Nothing: the place was overwritten.
+    fn none() -> Held {
+        Held::These([0; 2], 0)
+    }
+
+    /// `v` alone.
+    fn one(v: VReg) -> Held {
+        Held::These([v, 0], 1)
+    }
+
+    /// `v` and `same`, which is `v` alone when they are one value.
+    fn two(v: VReg, same: VReg) -> Held {
+        match v.cmp(&same) {
+            std::cmp::Ordering::Equal => Held::one(v),
+            std::cmp::Ordering::Less => Held::These([v, same], 2),
+            std::cmp::Ordering::Greater => Held::These([same, v], 2),
+        }
+    }
+
     fn has(self, v: VReg) -> bool {
         match self {
             Held::Any => true,
@@ -903,7 +1070,8 @@ impl Held {
         }
     }
 
-    /// What both paths hold.
+    /// What both paths hold. The values kept stay in the order they were in, so the result
+    /// is written the one way too.
     fn meet(self, other: Held) -> Held {
         match (self, other) {
             (Held::Any, x) | (x, Held::Any) => x,
@@ -938,7 +1106,7 @@ impl Checker<'_> {
 
     fn clobber(&self, state: &mut [Held], place: usize) {
         if let Some(t) = self.track[place] {
-            state[t] = Held::These([0; 2], 0);
+            state[t] = Held::none();
         }
     }
 
@@ -946,8 +1114,8 @@ impl Checker<'_> {
     fn write(&self, state: &mut [Held], v: VReg, same_value: Option<VReg>) {
         if let Some(t) = self.slot(v) {
             state[t] = match same_value {
-                Some(s) => Held::These([v, s], 2),
-                None => Held::These([v, 0], 1),
+                Some(s) => Held::two(v, s),
+                None => Held::one(v),
             };
         }
     }
@@ -1072,7 +1240,7 @@ mod tests {
     fn a_constant_kept_over_a_short_reach_may_have_a_register() {
         let a = assign(&constant_across(20));
         assert!(a.regs[0].is_some());
-        assert!(a.conflicts[0].len() >= 20);
+        assert!(a.conflicts.count(0) >= 20);
     }
 
     #[test]
@@ -1080,7 +1248,7 @@ mod tests {
         // BUG 269: it would conflict with every value written in between.
         let a = assign(&constant_across(2000));
         assert!(a.regs[0].is_none());
-        assert!(a.conflicts[0].is_empty());
+        assert!(a.conflicts.count(0) == 0);
     }
 
     // ---- the check
@@ -1161,6 +1329,81 @@ mod tests {
         let locs = [Loc::Reg(Reg::Rbx), Loc::Reg(Reg::Rsi), Loc::Reg(Reg::Rbx)];
         let err = check_assignment(&f, &locs).unwrap_err();
         assert!(err.contains("block 1") && err.contains("reads v0"), "{err}");
+    }
+
+    fn compare(dst: VReg, op: BinaryOp, lhs: VReg, rhs: VReg) -> Instr {
+        Instr::BinOp { dst, op, lhs, rhs, ty: IrTy::I64, signed: true }
+    }
+
+    /// The check, on a thread of its own: `None` if it has not ended in ten seconds.
+    fn check_within_time(f: IrFn, locs: Vec<Loc>) -> Option<Result<(), String>> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(check_assignment(&f, &locs));
+        });
+        receive.recv_timeout(std::time::Duration::from_secs(10)).ok()
+    }
+
+    /// `x |= 0` before a counted loop that adds to `x` on one of two ways round, as the
+    /// optimizer leaves it: v0 is `x`, copied to itself; v11 is `x + 1`, made in `x`'s register
+    /// and copied back. The loop is entered from block 6, numbered after its latch (block 2),
+    /// and the latch is reached from block 7, which leaves `x` alone, and block 8, which writes it.
+    fn loop_with(first: Vec<Instr>, back: Vec<Instr>) -> (IrFn, Vec<Loc>) {
+        let f = function(
+            12,
+            vec![
+                block(0, first, Terminator::Branch { cond: 2, then_bb: 4, else_bb: 5 }),
+                block(1, vec![compare(5, BinaryOp::Lt, 3, 4)], Terminator::Branch { cond: 5, then_bb: 7, else_bb: 3 }),
+                block(2, vec![Instr::AddImm { dst: 6, src: 3, imm: 1 }, Instr::Copy { dst: 3, src: 6 }], Terminator::Jump(1)),
+                block(3, vec![constant(7, 0)], ret(7)),
+                block(4, vec![constant(8, 1)], Terminator::Jump(6)),
+                block(5, vec![constant(8, 1)], Terminator::Jump(6)),
+                block(6, vec![constant(3, 0), Instr::Copy { dst: 4, src: 8 }], Terminator::Jump(1)),
+                block(
+                    7,
+                    vec![constant(9, 1), compare(10, BinaryOp::Eq, 3, 9)],
+                    Terminator::Branch { cond: 10, then_bb: 2, else_bb: 8 },
+                ),
+                block(8, back, Terminator::Jump(2)),
+            ],
+        );
+        // `x` and `x + 1` share a register; every other value has a home of its own.
+        let mut locs: Vec<Loc> = (0..12i32).map(|v| Loc::Stack(-8 * (v + 1))).collect();
+        locs[0] = Loc::Reg(Reg::Rbx);
+        locs[11] = Loc::Reg(Reg::Rbx);
+        (f, locs)
+    }
+
+    #[test]
+    fn the_check_ends_when_a_value_is_copied_to_itself() {
+        // BUG 278: `[v0, v0]` from the self-copy met `[v0]` from the loop, the same set written
+        // two ways, and each time round the check took one for a change from the other.
+        let (f, locs) = loop_with(
+            vec![constant(1, 1), constant(0, 1), Instr::Copy { dst: 0, src: 0 }, compare(2, BinaryOp::Ge, 0, 1)],
+            vec![Instr::AddImm { dst: 11, src: 0, imm: 1 }, Instr::Copy { dst: 0, src: 11 }],
+        );
+        assert_eq!(check_within_time(f, locs), Some(Ok(())), "the check did not end");
+    }
+
+    #[test]
+    fn the_check_ends_when_two_values_are_copied_each_way() {
+        // The same set from copies made in opposite directions: `v0 = v11` on the way in,
+        // `v11 = v0` on the way round, both in one register.
+        let (f, locs) = loop_with(
+            vec![constant(1, 1), constant(11, 1), Instr::Copy { dst: 0, src: 11 }, compare(2, BinaryOp::Ge, 0, 1)],
+            vec![Instr::Copy { dst: 11, src: 0 }],
+        );
+        assert_eq!(check_within_time(f, locs), Some(Ok(())), "the check did not end");
+    }
+
+    #[test]
+    fn one_set_of_held_values_is_written_one_way() {
+        assert!(Held::two(3, 3) == Held::one(3));
+        assert!(Held::two(3, 7) == Held::two(7, 3));
+        // Meeting keeps what both hold, whichever is asked first.
+        assert!(Held::two(3, 7).meet(Held::one(3)) == Held::one(3).meet(Held::two(3, 7)));
+        assert!(Held::two(3, 7).meet(Held::two(7, 3)) == Held::two(3, 7));
+        assert!(Held::one(3).meet(Held::one(7)) == Held::none());
     }
 
     #[test]

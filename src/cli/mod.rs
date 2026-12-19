@@ -151,8 +151,8 @@ pub(crate) static COMMANDS: &[Command] = &[
     },
     Command {
         name: "fmt",
-        args: "<file.str>",
-        takes: (1, 1),
+        args: "[file.str | folder]",
+        takes: (0, 1),
         opts: &[
             Opt {
                 name: "--write",
@@ -162,16 +162,16 @@ pub(crate) static COMMANDS: &[Command] = &[
             flag("--check"),
         ],
         passes_args: false,
-        about: "Format a source file canonically",
+        about: "Format a source file canonically, or with --check or --write every file under a folder (this one, with none given)",
         run: tools::fmt,
     },
     Command {
         name: "lint",
-        args: "<file.str>",
-        takes: (1, 1),
+        args: "[file.str | folder]",
+        takes: (0, 1),
         opts: &[],
         passes_args: false,
-        about: "Check a file and print optional style hints",
+        about: "Check a file, or every file under a folder, and print optional style hints",
         run: tools::lint,
     },
     Command {
@@ -250,7 +250,7 @@ pub(crate) static COMMANDS: &[Command] = &[
         name: "link",
         args: "<a.obj> <b.obj>...",
         takes: (1, MANY),
-        opts: &[valued("-o", "out.exe")],
+        opts: &[valued("-o", "out.exe"), flag("--gui"), valued("--stack", "size")],
         passes_args: false,
         about: "Link AMD64 COFF object files into a Windows program",
         run: tools::link,
@@ -536,7 +536,9 @@ mod tests {
         assert!(misuse_of("build a.str --bogus").contains("no option '--bogus'"));
         assert!(misuse_of("check a.str --debug").contains("no option '--debug'"));
         assert!(misuse_of("build a.str -o").contains("needs a value"));
-        assert!(misuse_of("fmt").contains("needs <file.str>"));
+        // `fmt` and `lint` take a file, a folder or nothing (BUG 348); `symbols` needs its file.
+        assert!(read_as("fmt").is_ok());
+        assert!(misuse_of("symbols").contains("needs <file.str>"));
         assert!(misuse_of("check a.str b.str").contains("'b.str'"));
     }
 

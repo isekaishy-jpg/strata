@@ -19,6 +19,7 @@ pub mod lint;
 pub mod locate;
 pub mod lsp;
 pub mod module;
+pub mod names;
 pub mod opt;
 pub mod parser;
 pub mod project;
@@ -45,12 +46,6 @@ pub struct BuildOutput {
     pub ir: IrProgram,
     pub obj: CompiledObject,
     pub link: LinkReport,
-}
-
-/// The standard library folder of this toolchain. It depends on neither the file being compiled
-/// nor the current directory; see [`locate`].
-pub fn find_std_dir(_entry_file: &Path) -> Option<PathBuf> {
-    locate::Libraries::find().map(|libs| libs.std)
 }
 
 // The functions below are fixed settings of one build request; see [`driver`]. A `std_dir` given

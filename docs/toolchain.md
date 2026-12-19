@@ -1,6 +1,6 @@
 # Working with the Strata toolchain
 
-[Strata](../README.md) · [Language reference](../REFERENCE.md)
+[Strata](../README.md) · [Language reference](../REFERENCE.md) · [How the tooling is built](tooling.md)
 
 Follow the [build instructions](../README.md#get-started) first. Run these examples from the repository root unless indicated otherwise. Use `strata --help` for the complete command list.
 
@@ -51,6 +51,26 @@ strata doc std/vec.str -o vec_api.md
 ~~~
 
 `strata fmt FILE --write` formats in place. Configure your editor to start `strata lsp` for the language server. To scaffold a library in a directory of your choice, run `strata new mykit --kit`. Use `strata kit install mykit` to add it to the local store and `strata kit list` to check the installation.
+
+## Release several kits as one
+
+Kits that use one another can share one version and one install as a *megakit*. `strata new plane --megakit` makes one with a member called `core`, and [examples/megakit](../examples/megakit/) is a finished one with three kits and a program.
+
+~~~powershell
+strata kit pack examples/megakit -o out/plane
+strata kit install out/plane
+strata kit list
+~~~
+
+A program takes all of it, or one member with whatever that member imports.
+
+```toml
+[dependencies]
+plane = "1.0"             # every member
+"plane.point" = "1.0"     # or only this one
+```
+
+Members import each other by the name everyone uses, `kit.plane.point.point`, and that import is the whole declaration: `pack` works out from the imports what each member needs. A member's manifest gives its name and `kind = "kit"` only, since the version and the outside kits are the megakit's. [SPEC.md](../SPEC.md#projects-workspaces-and-kits) has the rules.
 
 ## Tests beside the code
 

@@ -12,11 +12,15 @@ up type Level =
     | Warn
     | Error
 
+/// A logger writes each entry at or above `min_level` as one line to `out`: standard output
+/// from `Logger.new`, and any `io.Writer` (standard error, a file's writer, a buffer) from
+/// `Logger.to`.
 up type Logger = {
     min_level: Level,
     start_ticks: i64,
     use_color: bool = false,
     show_time: bool = true,
+    out: io.Writer,
 }
 
 fn level_rank(lvl: Level) -> i64 {
@@ -46,13 +50,22 @@ fn level_ansi(lvl: Level) -> str {
     }
 }
 
-up fn Logger.new(min_level: Level, use_color: bool) -> Logger {
+/// A logger that writes to `out`, which must outlive it: `Logger.to(&io.stderr, ...)`, or a
+/// `StringBuilder` or a writer of the program's own. Each entry is one call of `write_str`,
+/// its line end with it, so entries written by several threads are not split.
+up fn Logger.to(out: io.Writer, min_level: Level, use_color: bool) -> Logger {
     return Logger {
         min_level: min_level,
         start_ticks: time.now_ticks(),
         use_color: use_color,
         show_time: true,
+        out: out,
     }
+}
+
+/// A logger that writes to standard output.
+up fn Logger.new(min_level: Level, use_color: bool) -> Logger {
+    return Logger.to(&io.stdout, min_level, use_color)
 }
 
 up fn Logger.should_log(l: *Logger, lvl: Level) -> bool {
@@ -91,7 +104,8 @@ up fn Logger.log(l: *Logger, lvl: Level, tag: str, msg: str) {
     var sb = fmt.StringBuilder.new(&mem.heap)
     defer sb.free()
     l.format_entry(lvl, tag, msg, &sb)
-    io.println(sb.as_str())
+    sb.push_byte('\n')
+    let _ = l.out.write_str(sb.as_str())
 }
 
 up fn Logger.debug(l: *Logger, tag: str, msg: str) {
@@ -114,57 +128,6 @@ up fn Logger.error(l: *Logger, tag: str, msg: str) {
 // Tests
 // =================================================================================
 
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
-
 test "log structured leveled logger" {
     var logger = Logger.new(Level.Info, false)
     logger.show_time = false
@@ -175,15 +138,26 @@ test "log structured leveled logger" {
     var sb = fmt.StringBuilder.new(&testing.alloc)
     defer sb.free()
     logger.format_entry(Level.Info, "net", "listening", &sb)
-    out(sb.as_str())
-    out("\n")
+    testing.out(sb.as_str())
+    testing.out("\n")
     sb.clear()
     logger.format_entry(Level.Warn, "fs", "slow disk", &sb)
-    out(sb.as_str())
-    out("\n")
+    testing.out(sb.as_str())
+    testing.out("\n")
     sb.clear()
     logger.format_entry(Level.Error, "auth", "denied", &sb)
-    out(sb.as_str())
-    out("\n")
-    assert(same_text(printed(), "[INFO] net: listening\n[WARN] fs: slow disk\n[ERROR] auth: denied\n"))
+    testing.out(sb.as_str())
+    testing.out("\n")
+    assert(testing.same_text(testing.printed(), "[INFO] net: listening\n[WARN] fs: slow disk\n[ERROR] auth: denied\n"))
+}
+
+test "bug304 a logger writes to any writer" {
+    var held = fmt.StringBuilder.new(&testing.alloc)
+    defer held.free()
+    var logger = Logger.to(&held, Level.Warn, false)
+    logger.show_time = false
+    logger.info("net", "not written")
+    logger.warn("fs", "slow disk")
+    logger.error("auth", "denied")
+    assert(testing.same_text(held.as_str(), "[WARN] fs: slow disk\n[ERROR] auth: denied\n"))
 }

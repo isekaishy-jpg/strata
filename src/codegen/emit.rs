@@ -435,6 +435,7 @@ impl OverflowReport {
             size: 8,
             init_bytes: vec![0; 8],
             init_str: None,
+            init_strs: Vec::new(),
             init_fns: Vec::new(),
             init_self: Vec::new(),
             read_only: false,
@@ -898,7 +899,7 @@ fn emit_function(
         .iter()
         .map(|r| matches!(r, Some(Remat::Frame(..))))
         .collect();
-    let regalloc::Assignment { conflicts, regs: reg_map, saved_regs, xmms: xmm_map, saved_xmms } =
+    let regalloc::Assignment { conflicts, alone, regs: reg_map, saved_regs, xmms: xmm_map, saved_xmms } =
         regalloc::assign_registers(f, &skip);
 
     // Callee-saved GPRs occupy [rbp - 8 .. rbp - 8 * saved_regs.len()]
@@ -959,19 +960,27 @@ fn emit_function(
     let mut colours = 0usize;
     let mut taken: Vec<bool> = Vec::new();
     for v in 0..n_v {
-        if !needs_home(v) {
+        if !needs_home(v) || alone[v] {
             continue;
         }
         taken.clear();
         taken.resize(colours + 1, false);
-        for &u in &conflicts[v] {
+        conflicts.for_each(v, |u| {
             if let Some(c) = colour[u] {
                 taken[c] = true;
             }
-        }
+        });
         let c = taken.iter().position(|&t| !t).unwrap();
         colour[v] = Some(c);
         colours = colours.max(c + 1);
+    }
+    // A value with no conflicts recorded shares its home with nothing: a colour of its own,
+    // after every colour that is shared.
+    for v in 0..n_v {
+        if needs_home(v) && alone[v] {
+            colour[v] = Some(colours);
+            colours += 1;
+        }
     }
     let mut home_disp = Vec::with_capacity(colours);
     for _ in 0..colours {
@@ -1704,6 +1713,12 @@ fn emit_body(
         .iter()
         .rposition(|b| !(b.instrs.is_empty() && matches!(b.term, Terminator::None)));
 
+    // The statement each block starts in, where its own instructions do not say
+    // (`positions_at_block_starts`, BUG 355).
+    let starts_in = positions_at_block_starts(f);
+    // The position the code being written belongs to, as the marks so far say it.
+    let mut written_at: Option<PosAt> = None;
+
     // Emit basic blocks
     let mut bb_offsets = vec![0usize; f.blocks.len()];
     let mut jmp_patches: Vec<(usize, BlockId)> = Vec::new();
@@ -1721,6 +1736,19 @@ fn emit_body(
 
         let fused_cmp = fused_compare(bb, &vreg_use_count);
 
+        // The block's code belongs to the statement it starts in, when that is not the one the
+        // marks already say (see `starts_in`).
+        if let Some((file, line, col, called_from)) = starts_in[idx]
+            && written_at != starts_in[idx]
+        {
+            let at = asm.pos();
+            if asm.line_marks.last().is_some_and(|m| m.0 == at) {
+                asm.line_marks.pop();
+            }
+            asm.line_marks.push((at, file, line, col, called_from));
+            written_at = starts_in[idx];
+        }
+
         let emit_len = if fused_cmp.is_some() {
             bb.instrs.len() - 1
         } else {
@@ -1737,6 +1765,7 @@ fn emit_body(
                     asm.line_marks.pop();
                 }
                 asm.line_marks.push((at, file, line, col, called_from));
+                written_at = Some((file, line, col, called_from));
                 continue;
             }
             emit_instr(
@@ -2465,6 +2494,23 @@ fn emit_instr(
                     BinaryOp::Div | BinaryOp::Mod => {
                         read_vreg(asm, Reg::Rax, l);
                         let other = in_reg(asm, r, Reg::R11);
+                        // Two numbers below 2^32, as most that are divided are, take the
+                        // 32-bit divide, which on processors before Ice Lake is a third of the
+                        // 64-bit one's time; one test, when the program runs, tells (BUG 337).
+                        // It leaves RDX zero, as that divide wants it, and both results come
+                        // out with their high halves zero. Signed numbers that pass the test
+                        // are neither negative, so the unsigned divide is theirs too.
+                        let short_or = |asm: &mut Asm, wide: &dyn Fn(&mut Asm)| {
+                            asm.mov_rr(Reg::Rdx, Reg::Rax);
+                            asm.or_rr(Reg::Rdx, other);
+                            asm.shr_imm8(Reg::Rdx, 32);
+                            let long = asm.jcc_rel32(Cond::Ne);
+                            asm.div_r32(other);
+                            let done = asm.jmp_rel32();
+                            asm.patch_rel32(long, asm.pos());
+                            wide(asm);
+                            asm.patch_rel32(done, asm.pos());
+                        };
                         if *signed {
                             // `idiv` faults when the quotient does not fit, which is the lowest
                             // value divided by -1. That case has an answer: the remainder is 0,
@@ -2490,14 +2536,18 @@ fn emit_instr(
                                     by_minus_one(asm);
                                     let done = asm.jmp_rel32();
                                     asm.patch_rel32(divide, asm.pos());
-                                    asm.cqo();
-                                    asm.idiv_r(other);
+                                    short_or(asm, &|asm| {
+                                        asm.cqo();
+                                        asm.idiv_r(other);
+                                    });
                                     asm.patch_rel32(done, asm.pos());
                                 }
                             }
                         } else {
-                            asm.xor_rr(Reg::Rdx, Reg::Rdx);
-                            asm.div_r(other);
+                            short_or(asm, &|asm| {
+                                asm.xor_rr(Reg::Rdx, Reg::Rdx);
+                                asm.div_r(other);
+                            });
                         }
                         write_vreg(asm, d, if *op == BinaryOp::Mod { Reg::Rdx } else { Reg::Rax });
                     }

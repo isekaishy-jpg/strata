@@ -89,7 +89,8 @@ impl Evaluator<'_> {
             }),
             K::Index { base, index } => self.index(base, index, &e.ty),
             K::SliceLen(base) => self.with_value(base, |v| match v {
-                Value::Str(s) => Ok(Value::Int(s.len() as i64)),
+                // A string's bytes are kept one to a character, as the lexer read them.
+                Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
                 _ => not_constant("the length of a slice"),
             }),
             K::StructLit { fields, .. } => {
@@ -302,9 +303,6 @@ impl Evaluator<'_> {
                     })
                 })
             }
-            (Value::Str(a), Value::Str(b)) if matches!(op, BinaryOp::Eq | BinaryOp::Ne) => {
-                Ok(Value::Int(((a == b) == (op == BinaryOp::Eq)) as i64))
-            }
             _ => not_constant("an operation compile time does not work out"),
         }
     }
@@ -347,9 +345,9 @@ impl Evaluator<'_> {
                 Value::read_from(elem_ty, self.types, &b[i as usize * size..])
                     .ok_or_else(|| EvalError::NotConstant("an element that holds an address".into()))
             }
-            (_, Value::Str(s)) => match s.as_bytes().get(i as usize) {
-                Some(&c) if i >= 0 => Ok(Value::Int(c as i64)),
-                _ => Err(EvalError::Fault(format!("index {i} is out of bounds for a string of {} bytes", s.len()))),
+            (_, Value::Str(s)) => match usize::try_from(i).ok().and_then(|i| s.chars().nth(i)) {
+                Some(c) => Ok(Value::Int(c as u8 as i64)),
+                None => Err(EvalError::Fault(format!("index {i} is out of bounds for a string of {} bytes", s.chars().count()))),
             },
             _ => not_constant("indexing a slice"),
         })

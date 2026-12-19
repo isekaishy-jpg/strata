@@ -5,7 +5,7 @@ pub mod pe;
 
 pub use coff::emit_coff_obj;
 pub use coff_link::{
-    CoffArchive, CoffArchiveMember, CoffObject, create_coff_archive, link_coff_objects, link_named_coff_objects,
+    CoffArchive, CoffArchiveMember, CoffObject, create_coff_archive, link_coff_objects, link_named_coff_objects, link_named_coff_objects_as, ObjectLink,
 };
 pub use pe::{LinkOptions, LinkReport, Subsystem, link_pe64, link_pe64_with_options};
 

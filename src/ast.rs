@@ -299,7 +299,6 @@ pub enum TypeExprKind {
 #[derive(Debug, Clone)]
 pub enum ArrayLen {
     Lit(usize),
-    Const { module: Option<String>, name: String },
     Expr(Box<Expr>),
 }
 
@@ -427,10 +426,15 @@ pub struct MatchArm {
 #[derive(Debug, Clone)]
 pub enum Pattern {
     Wildcard,
-    Int(i64),
+    /// A number or a character, and where it is written, for the formatter to keep its
+    /// spelling (`'+'`, `0x80`).
+    Int(i64, Span),
     Range {
         start: i64,
         end: i64,
+        /// Where each bound is written.
+        start_span: Span,
+        end_span: Span,
     },
     Bool(bool),
     /// `null`, in a `match` on a `?T`.

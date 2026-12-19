@@ -1,6 +1,8 @@
 # Graphs and nodes
 
-Status: tentative design direction, 2026-12-11. Not an agreed design and not on the roadmap: it waits until the language has stabilised (the work through ROADMAP Wave 45), and its details are open. It records where graph modules and async are expected to go, and why.
+[Strata](../README.md) · [Roadmap](../ROADMAP.md)
+
+**Not built.** This is a direction, not an agreed design, and it is not on the roadmap. It was written on 2026-12-11 and last checked against Strata `v1.8.1`. It records where graph modules and asynchronous work are expected to go, and why.
 
 ## Graph modules
 
@@ -15,7 +17,7 @@ A **graph module** is a file marked as one: instead of being read in order, it s
 | state and handlers for events | a state machine, or an event-driven system |
 | work that waits on input or I/O | concurrent work, run by a scheduler (below) |
 
-The audio kit already builds such a graph by hand: `kit/audio/graph.str` has nodes, connections between their buses, and `snode pull` walking upstream. A graph module makes that structure something the language knows.
+The audio kit already builds such a graph by hand: [`kit/audio/graph.str`](../kit/audio/graph.str) has nodes, connections between their buses, and `snode pull` walking upstream. A graph module makes that structure something the language knows.
 
 ## Wires
 
@@ -27,13 +29,13 @@ A scheduler in `std` runs nodes that have input waiting, on a pool of about one 
 
 This gives what `async`/`await` is used for, without a second kind of function and without the compiler turning functions into hidden state machines: the state machines are written as nodes, and their connections as wires. What it gives up is straight-line code that waits in the middle of a function ("read, then look up, then reply" becomes a node with three states, or three nodes in a chain); sequence helpers in `std` (below) recover most of that.
 
-Everything it rests on is on the roadmap or done: queues (`Spsc`, the bounded MPMC queue, M267), atomics (M264), thread-locals (M263), completion ports (`std.iocp`, M160), and the escape check (M278) with structured scopes.
+What it rests on exists: queues (`std.spsc`, `std.chan`, `kit.ds.mpmc`), atomics (`std.atomic`), thread-locals, completion ports (`std.iocp`) and the escape check. `kit.jobs.runtime` already has some of its parts, written as a library: workers, dependencies between tasks, and scopes whose work ends before they do.
 
 ## Why this direction
 
 | Model | Who | Verdict for Strata |
 |---|---|---|
-| Threads and blocking calls | today's `std.sync` | Simple and visible, and stays for ordinary programs; does not scale to many thousands of waits, since each waiting thread holds a stack. |
+| Threads and blocking calls | today's `std.sync` and `kit.jobs` | Simple and visible, and stays for ordinary programs; does not scale to many thousands of waits, since each waiting thread holds a stack. |
 | Fibers, green threads | Go, Lua, Windows fibers | Rejected. Windows added fibers in 1996 for SQL Server; by 2005 Microsoft advised against SQL Server's fiber mode, and its successor (user-mode scheduling, 2009) was deprecated in 2018. Fiber-safe thread-local storage slowed every access, and a fiber moving between threads would see the wrong thread-locals (M263). |
 | Stackless `async`/`await` | Rust, C#, C++20, JavaScript | Rejected as keywords. Functions become two kinds (async can only be called from async), against one way per concept; frames are allocated on the heap unless the compiler can avoid it (C++20), or future types grow very large when nested (Rust). |
 | I/O as a capability passed in | Zig 0.16 (`Io`, `io.async`) | A candidate complement: code that does I/O says so in its signature, as code that allocates takes an `Allocator`, and the caller chooses blocking, a thread pool or the graph's scheduler. Critics note the colour moves into the parameter rather than disappearing. |

@@ -1,38 +1,54 @@
-# `kit.nav` — Pure-Strata 3D Navigation Stack
+# `kit.nav`: 3D navigation
 
-A reusable, multi-layer 3D navigation stack written in pure Strata with zero Win32, GPU, Vulkan, or global state dependencies inside `kit/nav/`.
+Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/nav/bake.str`).
 
-## Module Map
+Navigation meshes over many levels, path planning, following and crowds, with no window, GPU, file access or global state. Metres, seconds, Y up, XZ horizontal.
 
-| Module | Milestone | Purpose |
+## Modules
+
+| Module | What it holds |
+|---|---|
+| `kit.nav.types` | `NavStatus`, the Pedestrian and Cart profiles, `BuildConfig`, `PolyRef` and `LinkRef`, tile coordinates, `QueryFilter`, and `OracleGraph`, an exact solver for tests |
+| `kit.nav.raster` | `InputScene` (boxes, turned boxes, ramps, indexed meshes, area volumes) into walkable spans: headroom, slope, step and drop, then erosion by the agent's radius |
+| `kit.nav.mesh` | `build_navmesh`: convex polygons, the portals between them and across tiles, `NavLink`s, and `validate_mesh` |
+| `kit.nav.query` | `find_nearest`, `sample_height`, `distance_to_wall`, `raycast_surface`, `move_along_surface`, `random_reachable_point` |
+| `kit.nav.plan` | Weighted A* that can stop and go on (`plan_begin`, `plan_step`, `plan_path`) and `smooth_corridor` |
+| `kit.nav.dynamic` | `NavWorld`: geometry in keyed groups, blockers, cost volumes, link switches, tile rebuilds, `validate_corridor` |
+| `kit.nav.links` | Doors, lifts, bridges, jumps and drops as links; `PlatformState`, which the host keeps; `ReservationTable`; `decide_wait_or_reroute` |
+| `kit.nav.follow` | `CorridorFollower`, and `to_pogo_input` for a `kit.physics.pogo.Controller` |
+| `kit.nav.crowd` | `CrowdSolver`: local avoidance whose result does not depend on the order of the agents |
+| `kit.nav.field` | `FlowField`, many agents to shared goals, and `HierarchyGraph` for long searches |
+| `kit.nav.bake` | The `.snav` file and the `.navgeo` text of boxes (`parse_navgeo`) |
+| `kit.nav.freight_scene` | One scene giving nav geometry, colliders and links, for tests and examples |
+
+## From geometry to a path
+
+1. Put the level's geometry in an `InputScene` and `build_navmesh` it for a profile, or bake it ahead with `examples/nav_tool.str` and read it with `bake.load_navmesh`.
+2. For a level that changes, hold it in a `NavWorld`. Prefer `set_link_enabled` for a door or a bridge: it costs nothing next to rebuilding a tile.
+3. In each fixed tick, in this order: publish the poses of lifts and doors in `PlatformState`; if `mesh.version` moved, `validate_corridor` each path and plan again only those it refuses; `ReservationTable.tick`; `CorridorFollower.step`, asking `can_enter_link` before boarding; `CrowdSolver.step` when agents share space; then turn each velocity into input for what moves the actor. Nothing here moves an actor itself.
+
+## What to rely on
+
+- **Handles carry a generation.** A `PolyRef` or `LinkRef` into a tile since rebuilt or unloaded gives `StaleData`, never another polygon.
+- **Reading is shared.** Many agents may query one `NavMesh` at once, each planner with its own `PlannerScratch`.
+- **No allocation** in `find_nearest`, `raycast_surface`, `move_along_surface`, `plan_path` (once its scratch is prepared), `smooth_corridor`, `set_link_enabled` and, once warm, `CrowdSolver.step`.
+- **Groups.** The scene given to `NavWorld.build` is group 0. `set_group(key, &scene)` adds or replaces one and `remove_group(key)` drops it; only tiles near a triangle that came or went are marked dirty (an area volume marks its whole group's). `commit_dirty` gives the mesh a full build would, tile for tile.
+- **A commit is all or nothing.** When `commit_dirty` fails, the old mesh and its handles stay valid and the changes stay queued for the next one.
+- **A damaged `.snav` is refused**, by its length, its counts and a checksum over the header and the data.
+
+| `NavStatus` | Means | Then |
 |---|---|---|
-| `kit.nav.types` | 01 | `NavStatus`, `ProfileId` (Pedestrian/Cart), `BuildConfig`, generational `PolyRef`/`LinkRef`, floor-division tile/cell coordinates, deterministic PRNG/FNV-1a, `QueryFilter`, independent `OracleGraph` exact Dijkstra solver. |
-| `kit.nav.raster` | 02–03 | `InputScene` (boxes, yaw-rotated boxes, ramps, indexed triangles, area volumes), conservative 2D-clipped triangle rasterization, multi-layer column spans, headroom/slope/step/drop filters, conservative distance-transform erosion across tile borders, region tagging. |
-| `kit.nav.mesh` | 04 | Maximal convex polygon extraction (collapsing flat expanses while preserving holes & vertical layers), shared-edge portals, cross-tile seam stitching (including partial edges & T-junctions), `NavLink`s, structural `validate_mesh`. |
-| `kit.nav.query` | 05 | Zero-alloc `find_nearest` (elevation-aware, never snaps across floors), `sample_height`, `distance_to_wall`, `raycast_surface`, `move_along_surface`, seeded `random_reachable_point`. |
-| `kit.nav.plan` | 06 | Caller-scratch zero-alloc resumable weighted A* (`plan_begin`/`plan_step`/`plan_path`, admissible heuristic with cheap long links, partial paths) and robust 2D funnel string-pulling (`smooth_corridor`) with link splitting & raycast validation fallback. |
-| `kit.nav.dynamic` | 07 | `NavWorld` owning base geometry + dynamic AABB/yaw-rotated blockers + cost volumes + cheap O(1) link toggles, atomic tile+border rebuild with rollback on failure, tile unload/reload, corridor generation validation. |
-| `kit.nav.links` | 08 | Typed traversal links (`Shutter`, `Lift`, `ExtendingBridge`, `GapJump`, `OneWayDrop`), host `PlatformState` contract, deterministic FIFO `ReservationTable` (in-transit safety refusal on cancel, timeouts), explicit `decide_wait_or_reroute`. |
-| `kit.nav.follow` | 09 | Reusable `CorridorFollower` (lookahead, corner slowdown, braking, arrival, stuck/replan) + `to_pogo_input` bridge for `kit.physics.pogo.Controller`. |
-| `kit.nav.freight_scene` | 09/13 | Unified Freight Exchange acceptance scene generating nav geometry, `kit.physics.world.Body` colliders, and traversal links from one source. |
-| `kit.nav.crowd` | 10 | 3D spatial hash (disjoint vertical levels perform 0 cross-level neighbor checks) + deterministic RVO local avoidance with stable `agent.id` tie-breaking, overlap recovery, static wall push, and deadlock detection. |
-| `kit.nav.field` | 11 | Multi-goal reverse Dijkstra `FlowField` (strict progress, version invalidation) and per-tile connected-component `HierarchyGraph`. |
-| `kit.nav.bake` | 12 | Explicit little-endian versioned `.snav` binary format (header+payload FNV-1a checksum, zero leaks on any truncation/mutation) and `.navgeo` text geometry parser. |
+| `InvalidInput` | a value that is not finite, a bad setting or index | refuse the request |
+| `Outside` | the point is off the mesh, or too far above or below it | search farther, or move the point |
+| `Unreachable` | there is no path | report it, or wait for a link |
+| `Partial` | the goal cannot be reached; the path goes as near as it can | walk it, or choose another goal |
+| `BudgetExhausted` | the node or step budget ran out | go on next frame with `plan_step` |
+| `StaleData` | the tile changed | find the polygon again and plan again |
+| `BusyLink` | the link is full, or an agent is on it | queue, finish crossing, or `decide_wait_or_reroute` |
+| `InsufficientOutput` | the output slice is too small | give a larger one |
+| `LimitExceeded` | a limit on tiles, spans or polygons was met | the mesh before stays; look at the scene |
 
-## Incremental geometry (`NavWorld` groups)
+## Tools and tests
 
-`NavWorld` holds keyed geometry groups; the scene passed to `NavWorld.build` is group 0. `set_group(key, &scene)` adds or replaces a group, and `remove_group(key)` drops it. Replacing a group marks dirty only the tiles near triangles that were added or removed (area-volume changes dirty the whole group). `commit_dirty` rebuilds each dirty tile from just the triangles that reach it and creates tiles that did not exist before. The result equals a full `build_navmesh` of the same geometry, tile for tile, because a tile field depends only on the set of triangles reaching it.
-
-**Commits are transactional.** A failed `commit_dirty` publishes nothing: the previous mesh and its handle generations stay valid. The dirty tiles stay queued, so group, blocker and cost-volume changes stay pending, never lost. The next `commit_dirty` retries them whether or not the same geometry is submitted again, and further changes can pile up meanwhile.
-
-`build_navmesh` buckets triangles per tile before rasterizing, so a full build no longer scans every triangle for every tile.
-
-## Verification & Tools
-
-```powershell
-powershell -ExecutionPolicy Bypass -File tests/run_navigation.ps1
-```
-
-- **Live Navigation Lab**: `examples/out/nav/NavLab.exe` (keys: `V` Plan/3D, `F` Floor cutaway, `O` Dynamic blocker, `D` Shutter, `M/T/C` Mesh/Portals/Paths, `Space` Pause, `Right` Step, `R` Reset, `Esc` Quit).
-- **Offline CLI**: `examples/out/nav/nav_tool.exe <bake|inspect|validate|query|dump|benchmark>`.
-- **External Consumer**: `examples/nav_consumer.str`.
+- `examples/nav_tool.str` bakes, inspects, checks and queries meshes from the command line; `examples/nav_lab.str` is a window onto one; `examples/nav_consumer.str` is a small program using the kit.
+- `powershell -ExecutionPolicy Bypass -File tests/run_navigation.ps1` runs the suites in both builds, the examples and the benchmarks.

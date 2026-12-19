@@ -1,6 +1,6 @@
 # `plane`: a megakit
 
-Three kits released as one (see `MEGAKITS.md`), and a program beside them:
+Three kits released as one (a megakit: see [SPEC.md](../../SPEC.md#projects-workspaces-and-kits)), and a program beside them:
 
 | Member | Modules | Uses |
 | --- | --- | --- |

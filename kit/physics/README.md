@@ -1,6 +1,8 @@
-# Physics and pogo movement
+# `kit.physics`: kinematic bodies, meshes and pogo movement
 
-Pure Strata, Y up, meters and seconds. The caller owns a slice of bodies. Both modules run without a window, GPU or per-tick heap allocations.
+Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/physics/broadphase.str`).
+
+Pure Strata, Y up, meters and seconds. The caller owns a slice of bodies. Every module runs without a window or GPU, and without heap allocations while ticking.
 
 ```strata
 use kit.math.linalg as v
@@ -51,6 +53,7 @@ up fn main() -> i64 {
 
 - `kit.physics.world`: `Body` (box, yaw-rotated box, plane), `Capsule`, `cast` (swept capsule against translating and Y-rotating bodies with conservative approach bound + bisection fallback), `slide` (impact-time `point_velocity`, 2-plane crease projection, steep-slope anti-climb), `down`, `raycast`, `overlap`, and `advance`.
 - `kit.physics.broadphase`: `Space` 3D BVH broadphase indexing static boxes (including yaw-rotated static boxes via exact `Body.world_aabb`), moving/rotating bodies, and infinite planes with `cast`, `down`, `raycast`, `overlap`, and `slide` at zero steady-state allocations per tick. Single-owner (holds internal scratch).
+- `kit.physics.pogo`: `Controller`, the spring-suspended character mover above: `spawn`, `tick`, `tick_scene`, `tick_scene_ids`, `launch`, and `Tuning`.
 - `kit.physics.mesh`: `TriMesh` static indexed triangle mesh collision (BVH-accelerated + linear oracles) with segment-triangle closest points, double-sided capsule sweeps, Moller-Trumbore `raycast`, degenerate rejection, and seam-tolerant downward support rays. After `build()`, `TriMesh` is read-only and safe to query from many threads concurrently (depth bounded to <= 56).
 
 ## Verification
@@ -61,5 +64,6 @@ Run from the Strata root (`STRATA_HOME` set to repo root):
 .\target\release\strata.exe test tests\physics_kit_ext.str --both --no-cache
 .\target\release\strata.exe test tests\physics_p2_regressions.str --both --no-cache
 .\target\release\strata.exe test tests\physics_p2_grounded.str --both --no-cache
+.\target\release\strata.exe test tests\physics_p3_box3d.str --both --no-cache
 .\target\release\strata.exe run examples\physics_bench.str
 ```

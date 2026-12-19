@@ -825,6 +825,14 @@ impl Asm {
         self.modrm(3, 6, divisor.low3());
     }
 
+    /// `div r32`: EAX = EDX:EAX / the divisor's low half, EDX what is left; both are then
+    /// zero in their high halves.
+    pub fn div_r32(&mut self, divisor: Reg) {
+        self.rex_opt(false, false, false, divisor.is_ext());
+        self.emit(0xF7);
+        self.modrm(3, 6, divisor.low3());
+    }
+
     pub fn and_rr(&mut self, dst: Reg, src: Reg) {
         self.rex(true, src.is_ext(), false, dst.is_ext());
         self.emit(0x21);

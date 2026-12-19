@@ -34,6 +34,61 @@ const MEMORY_LIMIT: usize = 256 << 20;
 const FN_TAG: u64 = 0xFFFF_0000_0000_0000;
 const EXTERN_TAG: u64 = 0xFFFE_0000_0000_0000;
 const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
+/// The tag of a string a constant holds inside an array or a record: its number among
+/// `SEALED`, where its text is kept once the memory it was made in is gone.
+const STR_TAG: u64 = 0xFFFD_0000_0000_0000;
+
+/// The texts of the strings constants hold inside arrays and records (BUG 370), each once.
+static SEALED: std::sync::Mutex<(Vec<std::sync::Arc<[u8]>>, Option<HashMap<std::sync::Arc<[u8]>, usize>>)> = std::sync::Mutex::new((Vec::new(), None));
+
+fn seal(text: &[u8]) -> u64 {
+    let mut held = SEALED.lock().unwrap_or_else(|e| e.into_inner());
+    let (texts, numbers) = &mut *held;
+    let numbers = numbers.get_or_insert_with(HashMap::new);
+    if let Some(&n) = numbers.get(text) {
+        return STR_TAG | n as u64;
+    }
+    let kept: std::sync::Arc<[u8]> = text.into();
+    texts.push(kept.clone());
+    numbers.insert(kept, texts.len() - 1);
+    STR_TAG | (texts.len() - 1) as u64
+}
+
+/// The text of the string a word of a compile-time value names, if it names one.
+pub fn str_of(word: u64) -> Option<Vec<u8>> {
+    if word & TAG_MASK != STR_TAG {
+        return None;
+    }
+    let held = SEALED.lock().unwrap_or_else(|e| e.into_inner());
+    held.0.get((word & !TAG_MASK) as usize).map(|t| t.to_vec())
+}
+
+/// The strings the value of `ty` at `bytes[at..]` holds, added to `out` as the place of each
+/// one's pointer and its text: the words of a global the linker fills in
+/// (`IrGlobal::init_strs`).
+pub fn str_words(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTable, out: &mut Vec<(usize, Vec<u8>)>) {
+    let word = |o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    match ty.base() {
+        Ty::Slice(elem) if **elem == Ty::U8 => out.extend(str_of(word(at)).map(|text| (at, text))),
+        Ty::Optional(inner) if !matches!(inner.base(), Ty::Ptr(_) | Ty::Fn { .. }) => {
+            if bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 {
+                str_words(inner, bytes, at, types, out);
+            }
+        }
+        Ty::Array { elem, len } => {
+            let size = types.size_of(elem);
+            for i in 0..*len {
+                str_words(elem, bytes, at + i * size, types, out);
+            }
+        }
+        Ty::Struct(id) => {
+            for f in &types.structs[*id].fields {
+                str_words(&f.ty, bytes, at + f.offset, types, out);
+            }
+        }
+        _ => {}
+    }
+}
 
 struct Region {
     bytes: Vec<u8>,
@@ -147,7 +202,9 @@ impl<'a> Machine<'a> {
                 let bytes = self.read_bytes(ptr, len as usize).map_err(|e| self.stop(e))?;
                 return Ok(Value::Str(bytes.iter().map(|&b| b as char).collect()));
             }
-            let bytes = self.read_bytes(addr, types.size_of(ty)).map_err(|e| self.stop(e))?;
+            let mut bytes = self.read_bytes(addr, types.size_of(ty)).map_err(|e| self.stop(e))?;
+            // A string inside it is kept by its text: its memory here is about to go.
+            self.seal_strings(ty, &mut bytes, 0);
             if value_holds_address(ty, &bytes, 0, types) {
                 return Err(fault("a value that holds an address into compile-time memory"));
             }
@@ -162,6 +219,43 @@ impl<'a> Machine<'a> {
         }
         let (bits, signed) = arith::int_shape(ty).unwrap_or((64, true));
         Ok(Value::Int(arith::hold(v as i64, bits, signed)))
+    }
+
+    /// Replace each `str` the value of `ty` at `bytes[at..]` holds by a mark for its text
+    /// (`seal`), read from where its pointer points while that memory is still here.
+    fn seal_strings(&self, ty: &Ty, bytes: &mut [u8], at: usize) {
+        let types = self.view.types;
+        let word = |bytes: &[u8], o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+        match ty.base() {
+            Ty::Slice(elem) if **elem == Ty::U8 => {
+                let (ptr, len) = (word(bytes, at), word(bytes, at + 8));
+                let marked = matches!(ptr & TAG_MASK, FN_TAG | EXTERN_TAG | STR_TAG);
+                if ptr >> 32 != 0
+                    && !marked
+                    && let Ok(text) = self.read_bytes(ptr, len as usize)
+                    && let Some(to) = bytes.get_mut(at..at + 8)
+                {
+                    to.copy_from_slice(&seal(&text).to_le_bytes());
+                }
+            }
+            Ty::Optional(inner) if !matches!(inner.base(), Ty::Ptr(_) | Ty::Fn { .. }) => {
+                if bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 {
+                    self.seal_strings(inner, bytes, at);
+                }
+            }
+            Ty::Array { elem, len } => {
+                let size = types.size_of(elem);
+                for i in 0..*len {
+                    self.seal_strings(elem, bytes, at + i * size);
+                }
+            }
+            Ty::Struct(id) => {
+                for f in &types.structs[*id].fields {
+                    self.seal_strings(&f.ty, bytes, at + f.offset);
+                }
+            }
+            _ => {}
+        }
     }
 
     // ------------------------------------------------------------------ memory
@@ -284,6 +378,10 @@ impl<'a> Machine<'a> {
         if let Some(sid) = g.init_str {
             let p = self.string_addr(sid)?;
             self.regions[(a >> 32) as usize].bytes[..8].copy_from_slice(&p.to_le_bytes());
+        }
+        for &(at, sid) in &g.init_strs {
+            let p = self.string_addr(sid)?;
+            self.regions[(a >> 32) as usize].bytes[at..at + 8].copy_from_slice(&p.to_le_bytes());
         }
         // So is each function's address, such as a method in an interface's table.
         for &(at, fid) in &g.init_fns {
@@ -646,18 +744,59 @@ fn holds_address(ty: &Ty, types: &crate::types::TypeTable) -> bool {
     }
 }
 
+/// The function a word of a compile-time value names, if it is a function's address.
+pub fn fn_of(word: u64) -> Option<FnId> {
+    (word & TAG_MASK == FN_TAG).then_some((word & !TAG_MASK) as FnId)
+}
+
+/// The functions whose addresses the value of `ty` at `bytes[at..]` holds, added to `out` as
+/// each one's place in the value: the words of a global the linker fills in
+/// (`IrGlobal::init_fns`). What `value_holds_address` lets through, this finds.
+pub fn fn_words(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTable, out: &mut Vec<(usize, FnId)>) {
+    let word = |o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    match ty.base() {
+        Ty::Fn { .. } => out.extend(fn_of(word(at)).map(|f| (at, f))),
+        Ty::Optional(inner) => match inner.base() {
+            Ty::Fn { .. } => out.extend(fn_of(word(at)).map(|f| (at, f))),
+            Ty::Ptr(_) => {}
+            _ => {
+                if bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 {
+                    fn_words(inner, bytes, at, types, out);
+                }
+            }
+        },
+        Ty::Array { elem, len } => {
+            let size = types.size_of(elem);
+            for i in 0..*len {
+                fn_words(elem, bytes, at + i * size, types, out);
+            }
+        }
+        Ty::Struct(id) => {
+            for f in &types.structs[*id].fields {
+                fn_words(&f.ty, bytes, at + f.offset, types, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether the value of `ty` at `bytes[at..]` holds an address into compile-time memory, which a
 /// constant cannot keep. Every such address is at least `1 << 32` (region 0 is never handed
 /// out), so a null pointer, or the aligned pointer of an empty slice or `Vec`, is not one. A
-/// function or interface value always is; so is any union payload that could be.
+/// An interface value always is; so is any union payload that could be. A function's address
+/// is not one: it is the function's number under a mark, which the linker makes its address
+/// (`fn_words`).
 fn value_holds_address(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTable) -> bool {
     let word = |o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
     match ty.base() {
+        // A string kept by its text is no address (`seal`).
+        Ty::Slice(elem) if **elem == Ty::U8 => word(at) >> 32 != 0 && word(at) & TAG_MASK != STR_TAG,
         Ty::Ptr(_) | Ty::Slice(_) => word(at) >> 32 != 0,
-        Ty::Fn { .. } | Ty::Interface(_) => true,
+        Ty::Fn { .. } => fn_of(word(at)).is_none(),
+        Ty::Interface(_) => true,
         Ty::Optional(inner) => match inner.base() {
             Ty::Ptr(_) => word(at) >> 32 != 0,
-            Ty::Fn { .. } => word(at) != 0,
+            Ty::Fn { .. } => word(at) != 0 && fn_of(word(at)).is_none(),
             // A `?T` that holds nothing holds no address, whatever `T` could hold.
             _ => {
                 let has = bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(1);

@@ -25,7 +25,7 @@ pub struct Workspace {
     /// Every member, in the order listed. If the root manifest also has a `[package]`, that
     /// package is the first member, unless it is a megakit's, which has no modules of its own.
     pub members: Vec<Member>,
-    /// The megakit's name, when the root manifest is one (MEGAKITS.md): its kit members are
+    /// The megakit's name, when the root manifest is one (SPEC.md): its kit members are
     /// `<megakit>.<member>`.
     pub megakit: Option<String>,
     /// A megakit's `[dependencies]`: the outside kits of every member.
@@ -65,7 +65,7 @@ impl Workspace {
                 return Err(format!("{}: a workspace member needs a [package]", locate::display(&manifest_path)));
             };
             // A megakit's kit is released only as part of it: the megakit's version is its, and
-            // its outside kits are the megakit's (MEGAKITS.md).
+            // its outside kits are the megakit's (SPEC.md).
             if let Some(mega) = &megakit {
                 if package.kind == TargetKind::Megakit {
                     return Err(format!("{}: a megakit's member is a kit or a program, not another megakit", locate::display(&manifest_path)));

@@ -4,6 +4,7 @@
 
 use std.mem
 test use std.str as sutil
+test use std.testing
 
 type WinSystemTime = packed {
     year: u16,
@@ -138,12 +139,32 @@ up fn from_unix_secs(secs: i64) -> DateTime {
     }
 }
 
+/// Convert a UTC `DateTime` to a Unix timestamp in milliseconds, its `millis` with it.
+up fn DateTime.to_unix_millis(dt: DateTime) -> i64 {
+    return dt.to_unix_secs() * 1000 + dt.millis
+}
+
+/// Convert a Unix timestamp in milliseconds (signed) to a UTC `DateTime`.
+up fn from_unix_millis(ms: i64) -> DateTime {
+    var secs = ms / 1000
+    var left = ms % 1000
+    if left < 0 {
+        left += 1000
+        secs -= 1
+    }
+    var dt = from_unix_secs(secs)
+    dt.millis = left
+    return dt
+}
+
 fn write_2d(buf: *u8, v: i64) {
     buf[0] = '0' + ((v / 10) % 10) as u8
     buf[1] = '0' + (v % 10) as u8
 }
 
-/// Format `dt` as an ISO-8601 / RFC 3339 UTC timestamp `"YYYY-MM-DDTHH:MM:SSZ"` in `arena`.
+/// Format `dt` as an ISO-8601 / RFC 3339 UTC timestamp `"YYYY-MM-DDTHH:MM:SSZ"` in `arena`,
+/// with its milliseconds when it has any, `"YYYY-MM-DDTHH:MM:SS.mmmZ"`, so that a time written
+/// and read back by `parse_iso8601` is the same time.
 /// A year outside 0..=9999 does not fit four digits and is written in the ISO-8601
 /// expanded form, a sign and at least four digits: `"+10000-01-01T00:00:00Z"`,
 /// `"-0001-12-31T23:59:59Z"`.
@@ -164,7 +185,8 @@ up fn DateTime.format_iso8601(dt: DateTime, arena: mem.Allocator) -> str {
         }
         ylen = (if digits < 4 { 4 } else { digits }) + 1
     }
-    let buf = mem.alloc_bytes(arena, ylen + 17)
+    let fraction: i64 = if dt.millis != 0 { 4 } else { 0 }
+    let buf = mem.alloc_bytes(arena, ylen + 17 + fraction)
     var first: i64 = 0
     if expanded {
         buf[0] = if dt.year < 0 { '-' } else { '+' }
@@ -187,9 +209,14 @@ up fn DateTime.format_iso8601(dt: DateTime, arena: mem.Allocator) -> str {
     write_2d(&rest[10], dt.minute)
     rest[12] = ':'
     write_2d(&rest[13], dt.second)
-    rest[15] = 'Z'
-    rest[16] = 0
-    return buf[0..(ylen + 16)]
+    if fraction != 0 {
+        rest[15] = '.'
+        rest[16] = '0' + ((dt.millis / 100) % 10) as u8
+        write_2d(&rest[17], dt.millis % 100)
+    }
+    rest[15 + fraction] = 'Z'
+    rest[16 + fraction] = 0
+    return buf[0..(ylen + 16 + fraction)]
 }
 
 fn parse_digits(s: str, off: i64, count: i64) -> i64 ! DateErr {
@@ -206,23 +233,33 @@ fn parse_digits(s: str, off: i64, count: i64) -> i64 ! DateErr {
     return ok(acc)
 }
 
-/// Parse an ISO-8601 UTC timestamp `"YYYY-MM-DDTHH:MM:SSZ"` with full calendar validation.
-/// The expanded year form that `format_iso8601` writes for years outside 0..=9999 (a sign
-/// and four or more digits, as in `"+10000-01-01T00:00:00Z"`) is read as well.
+/// Parse an ISO-8601 / RFC 3339 UTC timestamp `"YYYY-MM-DDTHH:MM:SSZ"` with full calendar
+/// validation. A fraction of a second may follow the seconds (`"...:SS.250Z"`): its first three
+/// digits are the milliseconds, and any after them are dropped. The expanded year form that
+/// `format_iso8601` writes for years outside 0..=9999 (a sign and four or more digits, as in
+/// `"+10000-01-01T00:00:00Z"`) is read as well.
 up fn parse_iso8601(s: str) -> DateTime ! DateErr {
     // `o` is where the year field ends: 4, or more for a signed expanded year. At most
     // 18 digits are taken, which is all that fits an i64 without overflow.
     var o: i64 = 4
     var year_at: i64 = 0
     var neg = false
-    if s.len > 20 && s.len <= 35 && (s[0] == '+' || s[0] == '-') {
-        o = s.len - 16
+    if s.len > 0 && (s[0] == '+' || s[0] == '-') {
         year_at = 1
         neg = s[0] == '-'
-    } else if s.len != 20 {
+        o = 1
+        loop o < s.len && s[o] >= '0' && s[o] <= '9' {
+            o += 1
+        }
+        if o - 1 < 4 || o - 1 > 18 {
+            return err(DateErr.InvalidFormat)
+        }
+    }
+    // `-MM-DDTHH:MM:SS` and then at least the `Z`.
+    if s.len < o + 16 {
         return err(DateErr.InvalidFormat)
     }
-    if s[o] != '-' || s[o + 3] != '-' || (s[o + 6] != 'T' && s[o + 6] != 't' && s[o + 6] != ' ') || s[o + 9] != ':' || s[o + 12] != ':' || (s[o + 15] != 'Z' && s[o + 15] != 'z') {
+    if s[o] != '-' || s[o + 3] != '-' || (s[o + 6] != 'T' && s[o + 6] != 't' && s[o + 6] != ' ') || s[o + 9] != ':' || s[o + 12] != ':' {
         return err(DateErr.InvalidFormat)
     }
     let y_mag = try parse_digits(s, year_at, o - year_at)
@@ -232,6 +269,29 @@ up fn parse_iso8601(s: str) -> DateTime ! DateErr {
     let hh = try parse_digits(s, o + 7, 2)
     let mm = try parse_digits(s, o + 10, 2)
     let ss = try parse_digits(s, o + 13, 2)
+    var at = o + 15
+    var millis: i64 = 0
+    if s[at] == '.' {
+        at += 1
+        var digits: i64 = 0
+        loop at < s.len && s[at] >= '0' && s[at] <= '9' {
+            if digits < 3 {
+                millis = millis * 10 + ((s[at] - '0') as i64)
+            }
+            digits += 1
+            at += 1
+        }
+        if digits == 0 {
+            return err(DateErr.InvalidFormat)
+        }
+        loop digits < 3 {
+            millis *= 10
+            digits += 1
+        }
+    }
+    if at != s.len - 1 || (s[at] != 'Z' && s[at] != 'z') {
+        return err(DateErr.InvalidFormat)
+    }
 
     if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) || hh > 23 || mm > 59 || ss > 59 {
         return err(DateErr.OutOfRange)
@@ -243,64 +303,13 @@ up fn parse_iso8601(s: str) -> DateTime ! DateErr {
         hour: hh,
         minute: mm,
         second: ss,
-        millis: 0,
+        millis: millis,
     })
 }
 
 // =================================================================================
 // Tests
 // =================================================================================
-
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
 
 test "date" {
     var arena = mem.Arena.pages(8192)
@@ -352,8 +361,8 @@ test "date" {
     }
     assert(errs == 2)
 
-    outln("date_ok")
-    assert(same_text(printed(), "date_ok\n"))
+    testing.outln("date_ok")
+    assert(testing.same_text(testing.printed(), "date_ok\n"))
 }
 
 test fn refused(s: str) -> bool {
@@ -376,27 +385,27 @@ test "bug81 format iso8601 years outside four digits" {
             millis: 0,
         }
         let s = dt.format_iso8601(&a)
-        out(s)
-        out(" ")
-        out_i64(s.len)
+        testing.out(s)
+        testing.out(" ")
+        testing.out_i64(s.len)
         // What is written can be read back.
         let back = parse_iso8601(s) catch {
-            outln(" does not parse")
+            testing.outln(" does not parse")
             assert(false)
             return
         }
-        outln(if back.year == years[i] && back.month == 2 && back.second == 6 { " reads back" } else { " reads back WRONG" })
+        testing.outln(if back.year == years[i] && back.month == 2 && back.second == 6 { " reads back" } else { " reads back WRONG" })
     }
 
     // The first second of year 10000 and the last of year -1, by way of Unix time.
     let t: i64 = 253402300800
     let s = (from_unix_secs(t)).format_iso8601(&a)
-    out(s)
+    testing.out(s)
     let back = parse_iso8601(s) catch { assert(false)
     return }
-    out(" ")
-    outln_i64(back.to_unix_secs() - t)
-    outln((from_unix_secs(-62167219201)).format_iso8601(&a))
+    testing.out(" ")
+    testing.outln_i64(back.to_unix_secs() - t)
+    testing.outln((from_unix_secs(-62167219201)).format_iso8601(&a))
 
     // An expanded year needs its sign and at least four digits.
     let bad: [5]str = [
@@ -407,7 +416,46 @@ test "bug81 format iso8601 years outside four digits" {
         "+1234567890123456789-01-01T00:00:00Z",
     ]
     loop i in 0..5 {
-        outln(if refused(bad[i]) { "refused" } else { "accepted" })
+        testing.outln(if refused(bad[i]) { "refused" } else { "accepted" })
     }
-    assert(same_text(printed(), "0000-02-03T04:05:06Z 20 reads back\n0001-02-03T04:05:06Z 20 reads back\n0999-02-03T04:05:06Z 20 reads back\n1970-02-03T04:05:06Z 20 reads back\n9999-02-03T04:05:06Z 20 reads back\n+10000-02-03T04:05:06Z 22 reads back\n+123456-02-03T04:05:06Z 23 reads back\n-0001-02-03T04:05:06Z 21 reads back\n-0999-02-03T04:05:06Z 21 reads back\n-12345-02-03T04:05:06Z 22 reads back\n+292277026596-02-03T04:05:06Z 29 reads back\n-292277022657-02-03T04:05:06Z 29 reads back\n+10000-01-01T00:00:00Z 0\n-0001-12-31T23:59:59Z\nrefused\nrefused\nrefused\nrefused\nrefused\n"))
+    assert(testing.same_text(testing.printed(), "0000-02-03T04:05:06Z 20 reads back\n0001-02-03T04:05:06Z 20 reads back\n0999-02-03T04:05:06Z 20 reads back\n1970-02-03T04:05:06Z 20 reads back\n9999-02-03T04:05:06Z 20 reads back\n+10000-02-03T04:05:06Z 22 reads back\n+123456-02-03T04:05:06Z 23 reads back\n-0001-02-03T04:05:06Z 21 reads back\n-0999-02-03T04:05:06Z 21 reads back\n-12345-02-03T04:05:06Z 22 reads back\n+292277026596-02-03T04:05:06Z 29 reads back\n-292277022657-02-03T04:05:06Z 29 reads back\n+10000-01-01T00:00:00Z 0\n-0001-12-31T23:59:59Z\nrefused\nrefused\nrefused\nrefused\nrefused\n"))
+}
+
+test "bug305 a time keeps its milliseconds when written and read back" {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    let read = parse_iso8601("2026-01-01T00:00:00.250Z") catch { assert(false)
+    return }
+    assert(read.millis == 250 && read.second == 0 && read.year == 2026)
+    assert(testing.same_text(read.format_iso8601(&arena), "2026-01-01T00:00:00.250Z"))
+    // One digit, and more than three: tenths, and what is past a millisecond dropped.
+    let tenth = parse_iso8601("2026-03-04T05:06:07.5Z") catch { assert(false)
+    return }
+    assert(tenth.millis == 500)
+    let fine = parse_iso8601("2026-03-04T05:06:07.123456789z") catch { assert(false)
+    return }
+    assert(fine.millis == 123)
+    let small = parse_iso8601("2026-03-04 05:06:07.007Z") catch { assert(false)
+    return }
+    assert(small.millis == 7 && testing.same_text(small.format_iso8601(&arena), "2026-03-04T05:06:07.007Z"))
+    // A whole second is written as it always was.
+    let whole = parse_iso8601("2026-03-04T05:06:07Z") catch { assert(false)
+    return }
+    assert(whole.millis == 0 && testing.same_text(whole.format_iso8601(&arena), "2026-03-04T05:06:07Z"))
+    // A point with no digit, something after the `Z`, and no `Z` are refused.
+    var refused: i64 = 0
+    let bad: [5]str = ["2026-03-04T05:06:07.Z", "2026-03-04T05:06:07.5", "2026-03-04T05:06:07.5Zx", "2026-03-04T05:06:07", "2026-03-04T05:06:0Z"]
+    loop text in bad[0..5] {
+        let _ = parse_iso8601(text) catch |why| {
+            if why == DateErr.InvalidFormat { refused += 1 }
+            DateTime { year: 0, month: 1, day: 1, hour: 0, minute: 0, second: 0, millis: 0 }
+        }
+    }
+    assert(refused == 5)
+    // Milliseconds since 1970, either way, and before it.
+    assert(read.to_unix_millis() == read.to_unix_secs() * 1000 + 250)
+    let back = from_unix_millis(read.to_unix_millis())
+    assert(back.millis == 250 && back.year == 2026 && back.month == 1 && back.day == 1)
+    let before = from_unix_millis(-1)
+    assert(before.year == 1969 && before.second == 59 && before.millis == 999 && before.to_unix_millis() == -1)
 }

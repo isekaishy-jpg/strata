@@ -87,6 +87,9 @@ pub struct BuildRequest {
     pub stack: Option<u64>,
     /// A pass over the IR before code generation ([`ExtraPass`]), for a tool built on the compiler.
     pub extra_pass: Option<ExtraPass>,
+    /// More source files to load and check with the entry file, each read once whatever
+    /// imports it: a kit's modules, which have no one file they all start from.
+    pub also: Vec<PathBuf>,
 }
 
 impl BuildRequest {
@@ -102,6 +105,7 @@ impl BuildRequest {
             root: None,
             stack: None,
             extra_pass: None,
+            also: Vec::new(),
         }
     }
 
@@ -130,8 +134,9 @@ impl BuildRequest {
             }
             None => (String::new(), String::new(), String::new()),
         };
+        let also: Vec<String> = self.also.iter().map(|path| identity(path)).collect();
         let text = format!(
-            "{}\n{}\n{:?}\n{}\n{:?}\n{std_dir}\n{kit_dir}\n{kits}\n{}\n{:?}\n{:?}",
+            "{}\n{}\n{:?}\n{}\n{:?}\n{std_dir}\n{kit_dir}\n{kits}\n{}\n{:?}\n{:?}\n{}",
             compiler_identity(),
             identity(&self.entry),
             self.product,
@@ -139,7 +144,8 @@ impl BuildRequest {
             self.debug_info,
             identity(&self.import_root()),
             self.stack,
-            self.extra_pass.as_ref().map(|p| &p.name)
+            self.extra_pass.as_ref().map(|p| &p.name),
+            also.join(";")
         );
         content_hash(text.as_bytes())
     }
@@ -439,7 +445,7 @@ struct Front {
 fn front(request: &BuildRequest) -> Result<Front, Diagnostic> {
     let libraries = request.libraries.clone().or_else(Libraries::find);
     let std_dir = libraries.as_ref().and_then(|libs| crate::locate::identity(&libs.std).ok());
-    let mut loader = ModuleLoader::with_libraries(&request.entry, libraries).with_root(request.import_root());
+    let mut loader = ModuleLoader::with_libraries(&request.entry, libraries).with_root(request.import_root()).with_more(request.also.clone());
     if matches!(request.product, Product::Tests) {
         loader = loader.with_test_runner();
     }
@@ -665,7 +671,7 @@ fn check_frames(
 }
 
 /// The functions of each `snode`, by the names the compiler gives them. The worst-case stack
-/// check counts a group as a cycle (`GRAPHS.md`): its members may call one another in any order.
+/// check counts a group as a cycle: its members may call one another in any order.
 fn snode_groups(modules: &ProgramModules) -> Vec<Vec<String>> {
     let mut groups = Vec::new();
     for (mod_id, module) in modules.modules.iter().enumerate() {

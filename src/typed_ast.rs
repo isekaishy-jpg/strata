@@ -67,6 +67,12 @@ pub struct TypedGlobal {
     pub init_float: Option<f64>,
     pub init_str: Option<String>,
     pub init_bytes: Option<Vec<u8>>,
+    /// The words of its first value that are functions' addresses, each as its offset and
+    /// its function: `let TABLE = [one, two]`. The value's own bytes are zero there.
+    pub init_fns: Vec<(usize, FnId)>,
+    /// The strings its first value holds in an array or a record: the offset of each one's
+    /// pointer, and its text. `let NAMES = ["alpha", "beta"]`.
+    pub init_strs: Vec<(usize, String)>,
 }
 
 #[derive(Debug, Clone)]

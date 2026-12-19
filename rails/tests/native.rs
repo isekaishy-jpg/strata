@@ -31,7 +31,10 @@ fn the_real_program_stops_where_memory_or_locks_are_misused() {
     let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
     assert_eq!(out.status.code(), Some(0), "{err}");
     assert!(err.contains("rails native: test \"sound\" ... ok"), "{err}");
-    assert!(err.contains("rails native: test \"past the end\" ... finding: the program writes byte 16 of a heap block of 16 bytes, past its end\n    in n.str:43"), "{err}");
+    // Line 44 is `q.* = 7`, the write. It was given as 43, the statement before (BUG 355): the
+    // instruction that faults is the statement's first, and its line was looked up one byte back,
+    // as a call's return address is.
+    assert!(err.contains("rails native: test \"past the end\" ... finding: the program writes byte 16 of a heap block of 16 bytes, past its end\n    in n.str:44"), "{err}");
     assert!(err.contains("rails native: test \"after free\" ... finding: the program writes byte 3 of a heap block of 32 bytes after it was freed\n    in n.str:51"), "{err}");
     assert!(err.contains("rails native: test \"twice\" ... finding: the program frees a heap block of 8 bytes a second time"), "{err}");
     assert!(err.contains("rails native: test \"arena past the end\" ... finding: the program writes byte 36 of a heap block of 32 bytes, past its end"), "{err}");

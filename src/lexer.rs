@@ -129,6 +129,9 @@ pub struct Lexer<'a> {
     col: usize,
     file_id: usize,
     file_name: String,
+    /// The number being read follows a `.`: it is a tuple's field, whole digits and no more,
+    /// so that `t.0.1` is field 1 of field 0 and not `t.` and the float `0.1`.
+    field_index: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -143,6 +146,7 @@ impl<'a> Lexer<'a> {
             col: 1,
             file_id,
             file_name: file_name.into(),
+            field_index: false,
         }
     }
 
@@ -257,6 +261,7 @@ impl<'a> Lexer<'a> {
                     tokens.push(self.lex_char()?);
                 }
                 b'0'..=b'9' => {
+                    self.field_index = matches!(tokens.last().map(|t: &Token| &t.kind), Some(TokenKind::Dot));
                     tokens.push(self.lex_number()?);
                 }
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
@@ -659,7 +664,7 @@ impl<'a> Lexer<'a> {
                 self.advance();
             } else if b == b'_' {
                 self.advance();
-            } else if b == b'.' && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            } else if b == b'.' && !self.field_index && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false) {
                 if is_float {
                     break;
                 }
@@ -671,7 +676,7 @@ impl<'a> Lexer<'a> {
             }
         }
         // Optional scientific exponent: `e`/`E` followed by optional `+`/`-` and 1+ digits
-        if matches!(self.peek(), Some(b'e' | b'E')) {
+        if !self.field_index && matches!(self.peek(), Some(b'e' | b'E')) {
             is_float = true;
             buf.push('e');
             self.advance();
@@ -891,10 +896,16 @@ impl<'a> Lexer<'a> {
             (b'{', _) => TokenKind::LBrace,
             (b'}', _) => TokenKind::RBrace,
             _ => {
+                // The whole character, which beyond ASCII is more than the one byte read.
+                let rest = std::str::from_utf8(&self.src[start..]).ok().and_then(|text| text.chars().next());
+                let shown = rest.unwrap_or(b as char);
+                while self.pos < start + shown.len_utf8() && self.pos < self.src.len() {
+                    self.advance();
+                }
                 return Err(Diagnostic::new(
                     Span::new(self.file_id, start, self.pos, line, col),
                     &self.file_name,
-                    format!("unexpected character '{}'", b as char),
+                    format!("unexpected character '{shown}'"),
                 ));
             }
         };
@@ -902,6 +913,85 @@ impl<'a> Lexer<'a> {
             kind,
             span: Span::new(self.file_id, start, self.pos, line, col),
         })
+    }
+}
+
+impl TokenKind {
+    /// The token as a message names it: as it is written (`return`, `=>`, the name itself),
+    /// or what it is where it has no spelling of its own (the end of the line).
+    pub fn spelled(&self) -> String {
+        use TokenKind as K;
+        if let Some(word) = Lexer::reserved_word(self) {
+            return format!("`{word}`");
+        }
+        let sign = match self {
+            K::Ident(name) => return format!("`{name}`"),
+            K::Int(v) => return format!("`{v}`"),
+            K::UInt(v) => return format!("`{v}`"),
+            K::Float(v) => return format!("`{v}`"),
+            K::Str(_) => return "a string".to_string(),
+            K::Char(_) => return "a character".to_string(),
+            K::Label(name) => return format!("the label `'{name}`"),
+            K::Newline => return "the end of the line".to_string(),
+            K::Eof => return "the end of the file".to_string(),
+            K::Plus => "+",
+            K::Minus => "-",
+            K::Star => "*",
+            K::Slash => "/",
+            K::Percent => "%",
+            K::Amp => "&",
+            K::Pipe => "|",
+            K::Caret => "^",
+            K::Tilde => "~",
+            K::Shl => "<<",
+            K::Shr => ">>",
+            K::EqEq => "==",
+            K::BangEq => "!=",
+            K::Lt => "<",
+            K::LtEq => "<=",
+            K::Gt => ">",
+            K::GtEq => ">=",
+            K::AmpAmp => "&&",
+            K::PipePipe => "||",
+            K::Bang => "!",
+            K::Question => "?",
+            K::Eq => "=",
+            K::PlusEq => "+=",
+            K::MinusEq => "-=",
+            K::StarEq => "*=",
+            K::SlashEq => "/=",
+            K::PercentEq => "%=",
+            K::PlusPercent => "+%",
+            K::MinusPercent => "-%",
+            K::StarPercent => "*%",
+            K::PlusPercentEq => "+%=",
+            K::MinusPercentEq => "-%=",
+            K::StarPercentEq => "*%=",
+            K::AmpEq => "&=",
+            K::PipeEq => "|=",
+            K::CaretEq => "^=",
+            K::ShlEq => "<<=",
+            K::ShrEq => ">>=",
+            K::Arrow => "->",
+            K::FatArrow => "=>",
+            K::DotDotDot => "...",
+            K::DotDotEq => "..=",
+            K::DotDot => "..",
+            K::DotStar => ".*",
+            K::Dot => ".",
+            K::Comma => ",",
+            K::Colon => ":",
+            K::Semi => ";",
+            K::LParen => "(",
+            K::RParen => ")",
+            K::LBracket => "[",
+            K::RBracket => "]",
+            K::LBrace => "{",
+            K::RBrace => "}",
+            // Every word is a reserved word, taken above.
+            _ => return format!("{self:?}"),
+        };
+        format!("`{sign}`")
     }
 }
 

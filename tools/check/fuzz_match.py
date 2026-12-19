@@ -55,11 +55,21 @@ def gen_fn(rng, k):
             return ('int', v, v)
         a, b = sorted((val(), val()))
         return ('range', a, b)
-    arms = []
+    arms, taken = [], []  # 	aken: what arms without a guard match so far
     for _ in range(rng.randint(1, 48)):
         subs = [pat() for _ in range(1 if rng.random() < 0.75 else rng.randint(2, 4))]
         guard = rng.randint(-2, 6) if rng.random() < 0.12 else None
-        arms.append((subs, guard, rng.randint(1, 999)))
+        if guard is None:
+            # A value or range that one above without a guard matches whole can never run, and the
+            # compiler refuses it (BUG 354). One that only overlaps, or has a guard, stays.
+            live = []
+            for s in subs:
+                if not any(a <= s[1] and s[2] <= b for a, b in taken):
+                    taken.append((s[1], s[2]))
+                    live.append(s)
+            subs = live
+        if subs:
+            arms.append((subs, guard, rng.randint(1, 999)))
     has_default = rng.random() < 0.8
     default = rng.randint(1000, 1999)
     after = rng.randint(2000, 2999)

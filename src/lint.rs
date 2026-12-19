@@ -9,7 +9,6 @@ use crate::ast::{ItemKind, TypeDefBody};
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::module::{ModuleId, ModuleLoader};
-use crate::parser::Parser;
 use crate::sema::Sema;
 
 pub const CODE: &str = "redundant_snode";
@@ -47,6 +46,83 @@ pub(crate) struct GroupUses {
     early: HashMap<String, Vec<(Range<usize>, usize)>>,
     needed: Vec<Cell<bool>>,
     found: RefCell<Vec<Found>>,
+    /// Each expression of the module as it was checked: where it is and its type.
+    typed: RefCell<Vec<(Span, crate::types::Ty)>>,
+}
+
+/// What a check without an error learned of a document, kept by the language server to
+/// answer hover, definition and completion from the checked program (BUG 352).
+pub(crate) struct Facts {
+    /// The text that was checked.
+    pub src: String,
+    /// Where each line of it starts.
+    pub lines: Vec<usize>,
+    /// Each expression: its start, its end, and which of `kinds` it is. In the order of
+    /// their starts, the longer of two that start together first.
+    pub exprs: Vec<(usize, usize, usize)>,
+    pub kinds: Vec<Kind>,
+    /// The program's files, the libraries' included: where a method, a field or another
+    /// module's item is declared.
+    pub files: Vec<PathBuf>,
+    /// What the program was loaded from, as a build records it: each file read with the hash
+    /// of its contents, and each place an import was looked for and not found. Loading it
+    /// again gives the same program while these hold.
+    pub inputs: crate::module::Inputs,
+}
+
+/// A type an expression has.
+pub(crate) struct Kind {
+    /// As an error writes it: `*Vec[i64]`.
+    pub text: String,
+    /// The record, choice or interface it is, or points at, without its type arguments:
+    /// `Vec`. Its methods are declared `fn Vec.name`.
+    pub record: Option<String>,
+    /// A record's fields, each with its type.
+    pub fields: Vec<(String, String)>,
+}
+
+impl Facts {
+    /// The line an offset of the checked text is on.
+    pub fn line_of(&self, at: usize) -> usize {
+        self.lines.partition_point(|&s| s <= at).saturating_sub(1)
+    }
+
+    fn new(src: &str, mut typed: Vec<(Span, crate::types::Ty)>, types: &crate::types::TypeTable, files: Vec<PathBuf>, inputs: crate::module::Inputs) -> Self {
+        use crate::types::Ty;
+        // An expression checked more than once (a generic function's, an argument tried
+        // twice) is what its last check made it.
+        typed.reverse();
+        let mut seen = HashSet::new();
+        typed.retain(|(span, _)| span.end > span.start && span.end <= src.len() && seen.insert((span.start, span.end)));
+        typed.sort_by_key(|(span, _)| (span.start, std::cmp::Reverse(span.end)));
+        let mut kinds: Vec<Kind> = Vec::new();
+        let mut known: HashMap<String, usize> = HashMap::new();
+        let mut exprs = Vec::with_capacity(typed.len());
+        for (span, ty) in &typed {
+            let text = types.display_ty(ty);
+            let index = *known.entry(text.clone()).or_insert_with(|| {
+                let mut inner = ty;
+                while let Ty::Ptr(to) = inner {
+                    inner = to;
+                }
+                let bare = |name: &str| name.split('[').next().unwrap_or(name).to_string();
+                let (record, fields) = match inner {
+                    Ty::Struct(id) => {
+                        let def = &types.structs[*id];
+                        (Some(bare(&def.name)), def.fields.iter().map(|f| (f.name.clone(), types.display_ty(&f.ty))).collect())
+                    }
+                    Ty::Union(id) => (Some(bare(&types.unions[*id].name)), Vec::new()),
+                    Ty::Slice(elem) => (None, vec![("ptr".to_string(), format!("*{}", types.display_ty(elem))), ("len".to_string(), "i64".to_string())]),
+                    _ => (None, Vec::new()),
+                };
+                kinds.push(Kind { text, record, fields });
+                kinds.len() - 1
+            });
+            exprs.push((span.start, span.end, index));
+        }
+        let lines = std::iter::once(0).chain(src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1)).collect();
+        Facts { src: src.to_string(), lines, exprs, kinds, files, inputs }
+    }
 }
 
 impl GroupUses {
@@ -59,6 +135,13 @@ impl GroupUses {
                     }
                 }
             }
+    }
+
+    /// Note the type of an expression of `module`, kept only for the module being linted.
+    pub(crate) fn typed(&self, module: ModuleId, span: Span, ty: &crate::types::Ty) {
+        if module == self.module {
+            self.typed.borrow_mut().push((span, ty.clone()));
+        }
     }
 
     /// Note a hint found in `module`, kept only for the module being linted.
@@ -90,6 +173,7 @@ pub(crate) fn lint_buffer(
 pub(crate) struct Checked {
     pub hints: Vec<Hint>,
     pub warnings: Vec<Diagnostic>,
+    pub facts: Facts,
 }
 
 /// Check the file at `path`, whose text is `src`, with its imports and `buffers` (an editor's
@@ -101,8 +185,8 @@ pub(crate) fn check_buffer(
     buffers: HashMap<PathBuf, &str>,
 ) -> Result<Checked, Diagnostic> {
     let file = path.display().to_string();
+    // The tokens are for the hints below; the loader parses the text, once.
     let tokens = Lexer::new(src, 0, &file).tokenize()?;
-    let ast = Parser::new(tokens.clone(), &file).parse_module()?;
     let path = crate::locate::identity(path).unwrap_or_else(|_| path.to_owned());
     let libraries = crate::project::libraries_for(&path).map_err(|message| Diagnostic::new(crate::diag::Span::default(), file.clone(), message))?;
     let loader = ModuleLoader::with_libraries(&path, libraries);
@@ -114,7 +198,6 @@ pub(crate) fn check_buffer(
     // module needs loaded for it (`std.reflect` for a `type_info`).
     let mut buffers = buffers;
     buffers.insert(path.clone(), src);
-    drop(ast);
     let program = loader.with_buffers(buffers).load_entry(&path, None)?;
     let ast = &program.modules[program.entry_id].ast;
     let mut uses = GroupUses {
@@ -122,7 +205,10 @@ pub(crate) fn check_buffer(
         early: HashMap::new(),
         needed: vec![Cell::new(false); ast.snodes.len()],
         found: RefCell::new(Vec::new()),
+        typed: RefCell::new(Vec::new()),
     };
+    let files: Vec<PathBuf> = program.modules.iter().map(|m| m.path.clone()).collect();
+    let inputs = program.inputs.clone();
     let mut hints = Vec::new();
     let interface_methods: HashSet<&str> = program
         .modules
@@ -179,7 +265,8 @@ pub(crate) fn check_buffer(
             edits: wrapper_deletions(src, &delimiters).into_iter().map(|r| (r, String::new())).collect(),
         });
     }
-    let warnings = Sema::analyze_lints(program, &uses)?;
+    let (warnings, types) = Sema::analyze_lints(program, &uses)?;
+    let facts = Facts::new(src, std::mem::take(&mut *uses.typed.borrow_mut()), &types, files, inputs);
     let mut hints: Vec<Hint> = hints
         .into_iter()
         .zip(uses.needed)
@@ -229,7 +316,7 @@ pub(crate) fn check_buffer(
         }
     }
     hints.sort_by_key(|h| h.span.start);
-    Ok(Checked { hints, warnings })
+    Ok(Checked { hints, warnings, facts })
 }
 
 fn tokens_in(tokens: &[Token], span: Span) -> &[Token] {

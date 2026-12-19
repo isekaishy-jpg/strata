@@ -207,8 +207,9 @@ fn finish[T](v: *Vec[T]) {
 up fn Vec.extend[T](v: *Vec[T], items: []T) {
     v.reserve(items.len)
     begin[T](v)
-    loop i in 0..items.len {
-        v.ptr[v.len + i] = items[i]
+    // One block: the items are bytes like any other, and the room just made is not theirs.
+    if items.len > 0 {
+        mem.copy_bytes((&v.ptr[v.len]) as *u8, items.ptr as *u8, items.len * sizeof(T))
     }
     v.len += items.len
     finish[T](v)
@@ -219,10 +220,9 @@ up fn Vec.insert[T](v: *Vec[T], at: i64, item: T) {
     assert(at >= 0 && at <= v.len)
     v.reserve(1)
     begin[T](v)
-    var i = v.len
-    loop i > at {
-        v.ptr[i] = v.ptr[i - 1]
-        i -= 1
+    // The items after the place move on together, as one block.
+    if at < v.len {
+        mem.move_bytes((&v.ptr[at + 1]) as *u8, (&v.ptr[at]) as *u8, (v.len - at) * sizeof(T))
     }
     v.ptr[at] = item
     v.len += 1
@@ -234,8 +234,8 @@ up fn Vec.remove[T](v: *Vec[T], at: i64) -> T {
     assert(at >= 0 && at < v.len)
     begin[T](v)
     let item = v.ptr[at]
-    loop i in at..v.len - 1 {
-        v.ptr[i] = v.ptr[i + 1]
+    if at + 1 < v.len {
+        mem.move_bytes((&v.ptr[at]) as *u8, (&v.ptr[at + 1]) as *u8, (v.len - at - 1) * sizeof(T))
     }
     v.len -= 1
     finish[T](v)
@@ -304,6 +304,34 @@ up fn Vec.last[T](v: *Vec[T]) -> ?T {
     return v.ptr[v.len - 1]
 }
 
+/// An empty Vec with room for `n` items already made, from `alloc`, which must outlive it.
+up fn Vec.with_capacity[T](alloc: mem.Allocator, n: i64) -> Vec[T] {
+    var v = Vec.new[T](alloc)
+    if n > 0 {
+        v.reserve(n)
+    }
+    return v
+}
+
+/// The item at `at`, or null when there is none there: the read by index that every build
+/// checks against the length, where `v.ptr[at]` is a bare pointer that none does.
+up fn Vec.get[T](v: *Vec[T], at: i64) -> ?T {
+    if at < 0 || at >= v.len {
+        return null
+    }
+    return v.ptr[at]
+}
+
+/// Whether the Vec holds nothing.
+up fn Vec.is_empty[T](v: *Vec[T]) -> bool {
+    return v.len == 0
+}
+
+/// How many items the Vec has room for before it must grow.
+up fn Vec.capacity[T](v: *Vec[T]) -> i64 {
+    return v.cap
+}
+
 // =================================================================================
 // Tests
 // =================================================================================
@@ -355,4 +383,51 @@ test "a vec's items are added, taken out and kept in place" {
     assert(v.len == 2 && l != null && l == 1)
     v.truncate(0)
     assert(v.last() == null)
+}
+
+test type Wide = { a: i64, b: u8, c: [3]i32 }
+
+test "bug295 extend adds items of any size as one block" {
+    var v = Vec.new[i64](&testing.alloc)
+    defer v.free()
+    var some: [5]i64 = [10, -20, 30, -40, 50]
+    v.push(1)
+    v.extend(some[0..5])
+    v.extend(some[1..1])
+    v.extend(some[3..5])
+    assert(v.len == 8 && v.ptr[0] == 1 && v.ptr[1] == 10 && v.ptr[5] == 50 && v.ptr[6] == -40 && v.ptr[7] == 50)
+    var w = Vec.new[Wide](&testing.alloc)
+    defer w.free()
+    var two: [2]Wide = [Wide { a: 7, b: 8, c: [1, 2, 3] }, Wide { a: -9, b: 255, c: [4, 5, 6] }]
+    loop i in 0..40 { w.extend(two[0..2]) }
+    assert(w.len == 80)
+    loop i in 0..80 {
+        let want = &two[i % 2]
+        assert(w.ptr[i].a == want.a && w.ptr[i].b == want.b && w.ptr[i].c[2] == want.c[2])
+    }
+}
+
+test "bug288 a vec is made with room, read by index, and asked whether it is empty" {
+    var v = Vec.with_capacity[i64](&testing.alloc, 100)
+    defer v.free()
+    assert(v.is_empty() && v.capacity() >= 100 && v.len == 0)
+    assert(v.get(0) == null)
+    let room = v.capacity()
+    loop i in 0..100 { v.push(i * 3) }
+    assert(v.capacity() == room && !v.is_empty())
+    let mid = v.get(50)
+    let last = v.get(99)
+    assert(mid != null && mid == 150 && last != null && last == 297)
+    assert(v.get(100) == null && v.get(-1) == null)
+    // Insert and remove move what follows as one block, in either direction.
+    v.insert(0, -1)
+    v.insert(50, -2)
+    v.insert(v.len, -3)
+    assert(v.len == 103 && v.ptr[0] == -1 && v.ptr[1] == 0 && v.ptr[50] == -2 && v.ptr[49] == 144 && v.ptr[51] == 147 && v.ptr[102] == -3)
+    assert(v.remove(50) == -2 && v.remove(0) == -1 && v.remove(v.len - 1) == -3)
+    assert(v.len == 100)
+    loop i in 0..100 { assert(v.ptr[i] == i * 3) }
+    var none = Vec.with_capacity[i64](&testing.alloc, 0)
+    assert(none.capacity() == 0 && none.is_empty())
+    none.free()
 }

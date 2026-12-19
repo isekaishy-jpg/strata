@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 use super::build::{compile, file_request};
@@ -38,46 +37,126 @@ pub(super) fn new(inv: &Invocation) -> Outcome {
     Ok(())
 }
 
-pub(super) fn fmt(inv: &Invocation) -> Outcome {
-    let input = inv.file();
-    let src = read_text(&input)?;
-    let formatted = crate::fmt::format_source(&src, &input.display().to_string()).map_err(Failure::failed)?;
-    if inv.flag("--check") {
-        if src.replace("\r\n", "\n") == formatted {
-            return Ok(());
-        }
-        return Err(Failure::failed(format!("Needs formatting: {}", input.display())));
+/// What a command that takes a file or a folder was given: the file, or every `.str` file
+/// under the folder (the folder the command was run in, when it was given nothing), sorted,
+/// build output and hidden folders left out. With whether it was a folder.
+fn sources(inv: &Invocation) -> Result<(Vec<PathBuf>, bool), Failure> {
+    let given = inv.args.first().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    if !given.is_dir() {
+        return Ok((vec![given], false));
     }
-    if inv.flag("--write") {
-        write_file(&input, formatted.as_bytes())?;
-        inv.report.status("Formatted", input.display());
-    } else {
-        print!("{formatted}");
+    let mut found = Vec::new();
+    let mut folders = vec![given.clone()];
+    while let Some(folder) = folders.pop() {
+        let entries = fs::read_dir(&folder).map_err(|e| Failure::failed(format!("{}: {e}", folder.display())))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !name.starts_with('.') && name != "build" && name != "target" {
+                    folders.push(path);
+                }
+            } else if name.ends_with(".str") {
+                // As it would be written after the folder's name, with no `.\` before it.
+                found.push(path.strip_prefix(".").map(Path::to_path_buf).unwrap_or(path));
+            }
+        }
+    }
+    found.sort();
+    if found.is_empty() {
+        return Err(Failure::failed(format!("no .str files under {}", given.display())));
+    }
+    Ok((found, true))
+}
+
+pub(super) fn fmt(inv: &Invocation) -> Outcome {
+    let (inputs, folder) = sources(inv)?;
+    if folder && !inv.flag("--check") && !inv.flag("--write") {
+        return Err(Failure::misuse("a folder is formatted in place or checked: give --write or --check"));
+    }
+    // Every file is looked at, and the command fails if any needs formatting or cannot be read.
+    let mut wanting = 0;
+    let mut broken = 0;
+    for input in &inputs {
+        let formatted = read_text(input).and_then(|src| {
+            let formatted = crate::fmt::format_source(&src, &input.display().to_string()).map_err(Failure::failed)?;
+            Ok((src, formatted))
+        });
+        let (src, formatted) = match formatted {
+            Ok(both) => both,
+            Err(failure) if folder => {
+                if let Failure::Failed(message) = &failure {
+                    eprintln!("{message}");
+                }
+                broken += 1;
+                continue;
+            }
+            Err(failure) => return Err(failure),
+        };
+        let same = src.replace("\r\n", "\n") == formatted;
+        if inv.flag("--check") {
+            if !same {
+                wanting += 1;
+                eprintln!("Needs formatting: {}", input.display());
+            }
+        } else if inv.flag("--write") {
+            // A folder's files that are already as they would be written are left alone.
+            if !same || !folder {
+                write_file(input, formatted.as_bytes())?;
+                inv.report.status("Formatted", input.display());
+            }
+        } else {
+            print!("{formatted}");
+        }
+    }
+    if broken > 0 {
+        return Err(Failure::Reported);
+    }
+    if wanting > 0 {
+        if folder {
+            eprintln!("{wanting} of {} files need formatting", inputs.len());
+        }
+        return Err(Failure::Reported);
     }
     Ok(())
 }
 
 pub(super) fn lint(inv: &Invocation) -> Outcome {
-    let input = inv.file();
-    let src = fs::read_to_string(&input).map_err(|e| Failure::failed(format!("{}: {e}", input.display())))?;
-    let hints = crate::lint::lint_source(&input, &src).map_err(Failure::failed)?;
-    for hint in hints {
-        let about = match hint.code {
-            crate::lint::CODE => format!("snode '{}'", hint.name),
-            crate::lint::CAST_CODE => format!("cast to {}", hint.name),
-            _ => hint.name.clone(),
+    let (inputs, folder) = sources(inv)?;
+    let mut broken = 0;
+    for input in &inputs {
+        let hints = fs::read_to_string(input)
+            .map_err(|e| Failure::failed(format!("{}: {e}", input.display())))
+            .and_then(|src| crate::lint::lint_source(input, &src).map_err(Failure::failed));
+        let hints = match hints {
+            Ok(hints) => hints,
+            Err(failure) if folder => {
+                if let Failure::Failed(message) = &failure {
+                    eprintln!("{message}");
+                }
+                broken += 1;
+                continue;
+            }
+            Err(failure) => return Err(failure),
         };
-        println!(
-            "{}:{}:{}: hint[{}]: {}: {}",
-            input.display(),
-            hint.span.line,
-            hint.span.col,
-            hint.code,
-            about,
-            hint.message
-        );
+        for hint in hints {
+            let about = match hint.code {
+                crate::lint::CODE => format!("snode '{}'", hint.name),
+                crate::lint::CAST_CODE => format!("cast to {}", hint.name),
+                _ => hint.name.clone(),
+            };
+            println!(
+                "{}:{}:{}: hint[{}]: {}: {}",
+                input.display(),
+                hint.span.line,
+                hint.span.col,
+                hint.code,
+                about,
+                hint.message
+            );
+        }
     }
-    Ok(())
+    if broken > 0 { Err(Failure::Reported) } else { Ok(()) }
 }
 
 pub(super) fn doc(inv: &Invocation) -> Outcome {
@@ -141,7 +220,6 @@ pub(super) fn bench(inv: &Invocation) -> Outcome {
             .parse::<usize>()
             .map_err(|_| Failure::misuse(format!("--runs needs a whole number, not '{text}'")))?,
     };
-    let runs = runs.max(1);
     // The file is built as `build` and `run` build it, so it sees the kits of its project.
     let started = Instant::now();
     let result = compile(&file_request(inv, &input, Product::Program)?)?;
@@ -149,48 +227,9 @@ pub(super) fn bench(inv: &Invocation) -> Outcome {
     let Output::Linked { obj, link } = &result.output else {
         return Ok(());
     };
-    let mut samples = timed_runs(&input, &link.exe_bytes, runs).map_err(Failure::failed)?;
-    samples.sort_by(f64::total_cmp);
-    let report = crate::bench::BenchReport {
-        compile_ms,
-        text_bytes: obj.text.len(),
-        exe_bytes: link.exe_bytes.len(),
-        fn_count: obj.fn_symbols.len(),
-        runs,
-        min_ms: samples[0],
-        median_ms: samples[samples.len() / 2],
-        max_ms: samples[samples.len() - 1],
-    };
+    let report = crate::bench::measure(&input, compile_ms, obj.text.len(), obj.fn_symbols.len(), &link.exe_bytes, runs).map_err(Failure::failed)?;
     print!("{}", crate::bench::format_report(&input.display().to_string(), &report));
     Ok(())
-}
-
-/// Run a built program once to warm up, then `runs` times, and return how long each of those
-/// took in milliseconds. A run that does not end with status 0 ends the benchmark.
-fn timed_runs(input: &Path, exe: &[u8], runs: usize) -> Result<Vec<f64>, String> {
-    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("bench");
-    let exe_path = std::env::temp_dir().join(format!("strata_bench_{stem}_{}.exe", std::process::id()));
-    fs::write(&exe_path, exe).map_err(|e| format!("failed to write {}: {e}", exe_path.display()))?;
-    let mut samples = Vec::with_capacity(runs);
-    let mut outcome = Ok(());
-    for run in 0..=runs {
-        let started = Instant::now();
-        let output = Command::new(&exe_path).output();
-        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        match output {
-            Err(e) => outcome = Err(format!("failed to execute benchmark: {e}")),
-            Ok(output) if !output.status.success() => {
-                outcome = Err(format!("benchmark exited with non-zero status: {:?}", output.status.code()));
-            }
-            Ok(_) if run > 0 => samples.push(elapsed),
-            Ok(_) => {}
-        }
-        if outcome.is_err() {
-            break;
-        }
-    }
-    let _ = fs::remove_file(&exe_path);
-    outcome.map(|()| samples)
 }
 
 pub(super) fn lsp(inv: &Invocation) -> Outcome {
@@ -280,7 +319,13 @@ pub(super) fn link(inv: &Invocation) -> Outcome {
     }
     // Each input goes by the name it was given, so an error can say which file it means.
     let slices: Vec<(&str, &[u8])> = inv.args.iter().map(String::as_str).zip(buffers.iter().map(|b| b.as_slice())).collect();
-    let exe = crate::linker::link_named_coff_objects(&slices).map_err(Failure::failed)?;
+    // Object files belong to no project: what the program is comes from the command line, as
+    // it does for `strata build file.str`, and never from a manifest that happens to be near.
+    let mut options = crate::linker::ObjectLink { windowed: inv.flag("--gui"), ..Default::default() };
+    if let Some(text) = inv.value("--stack") {
+        options.stack_reserve = crate::linker::parse_stack_size(text).map_err(|m| Failure::misuse(format!("--stack: {m}")))?;
+    }
+    let exe = crate::linker::link_named_coff_objects_as(&slices, &options).map_err(Failure::failed)?;
     write_file(&out_path, &exe)?;
     inv.report.status(
         "Linked",

@@ -1,6 +1,8 @@
-# kit.procgen
+# `kit.procgen`: noise, sampling and heightmaps
 
-Pure-Strata deterministic procedural generation kit (zero OS dependencies, explicit allocators, zero allocations in noise/shaping hot paths).
+Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/procgen/heightmap.str`).
+
+Deterministic, with no OS dependency and explicit allocators; noise and shaping allocate nothing.
 
 ## Modules
 
@@ -25,4 +27,3 @@ the surviving set without moving existing points. Keep seed and spacing
 fixed across neighbouring queries. Radius is bounded to four cells.
 `poisson_disk_2d` retains its sequential generator and output order.
 See `tests/procgen_cells.str` for parallel replay and border tests.
-

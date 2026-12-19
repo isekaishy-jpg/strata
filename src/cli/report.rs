@@ -31,7 +31,7 @@ impl Report {
     pub(crate) fn warning(&self, warning: &Diagnostic) {
         let file = locate::display(Path::new(&warning.file_name));
         if warning.span.line > 0 {
-            eprintln!("{file}:{}:{}: warning: {}", warning.span.line, warning.span.col, warning.message);
+            eprintln!("{file}:{}:{}: warning: {}", warning.span.line, warning.column(), warning.message);
         } else {
             eprintln!("{file}: warning: {}", warning.message);
         }

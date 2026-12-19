@@ -43,11 +43,9 @@ up fn StringBuilder.push_str(sb: *StringBuilder, s: str) {
     let inside = from >= base && from < base + sb.buf.cap
     sb.buf.reserve(s.len)
     let src = if inside { (sb.buf.ptr as i64 + (from - base)) as *u8 } else { s.ptr }
-    // Room is there now: the bytes go straight in, not through a checked push each.
-    let dst = &sb.buf.ptr[sb.buf.len]
-    loop i in 0..s.len {
-        dst[i] = src[i]
-    }
+    // Room is there now: the bytes go in as one block (BUG 300). They never overlap where
+    // they go, which is past the end of what the builder holds.
+    mem.copy_bytes(&sb.buf.ptr[sb.buf.len], src, s.len)
     sb.buf.len += s.len
 }
 
@@ -174,47 +172,11 @@ up fn StringBuilder.write_str(sb: *StringBuilder, s: str) -> i64 {
     return s.len
 }
 
-/// Push `x` with `decimals` digits after the point (cut off, not rounded). NaN is written
-/// as `nan` and the infinities as `inf` and `-inf`, without decimals.
+/// Push `x` with `decimals` digits after the point, the last rounded to the nearest, as
+/// `{:.N}` and `io.write_f64` write it: one way of writing a float to a number of decimals.
+/// NaN is written as `nan` and the infinities as `inf` and `-inf`, without decimals.
 up fn StringBuilder.push_f64(sb: *StringBuilder, x: f64, decimals: i64) {
-    if x != x {
-        sb.push_str("nan")
-        return
-    }
-    var v = x
-    if v < 0.0 {
-        sb.push_byte('-')
-        v = -v
-    }
-    if v - v != 0.0 {
-        sb.push_str("inf")
-        return
-    }
-    if v >= 9223372036854775808.0 {
-        // Too large for the i64 conversion below, and a whole number in any case, so its
-        // decimals are zeros whether cut off or rounded.
-        io.write_f64(sb, v, decimals)
-        return
-    }
-    let int_part = v as i64
-    sb.push_i64(int_part)
-    if decimals <= 0 {
-        return
-    }
-    sb.push_byte('.')
-    var frac = v - (int_part as f64)
-    loop i in 0..decimals {
-        frac = frac * 10.0
-        var d = frac as i64
-        if d < 0 {
-            d = 0
-        }
-        if d > 9 {
-            d = 9
-        }
-        sb.push_byte(48 + (d as u8))
-        frac = frac - (d as f64)
-    }
+    io.write_f64(sb, x, decimals)
 }
 
 // ---------------------------------------------------------------------------
@@ -236,25 +198,11 @@ up fn no_args() -> []reflect.Any {
 // Values written through their descriptions (from `std.reflect`)
 // =================================================================================
 
-// Text built up before it is written.
-type Small = { bytes: [64]u8, len: i64 }
-
-fn Small.write_str(self: *Small, s: str) -> i64 {
-    loop i in 0..s.len {
-        if self.len < 64 {
-            self.bytes[self.len] = s[i]
-            self.len += 1
-        }
-    }
-    return s.len
-}
-
 // A float as the shortest text that reads back as it, by its own width: an `f32` as one.
-fn write_shortest(w: io.Writer, a: reflect.Any) -> str {
+fn write_shortest(w: io.Writer, a: reflect.Any) {
     var buf: [330]u8 = [0; 330]
     let n = if a.info.size == 4 { num.format_f32((a.ptr as *f32).*, buf[0..330]) } else { num.format_f64((a.ptr as *f64).*, buf[0..330]) }
     let _ = w.write_str(buf[0..n])
-    return ""
 }
 
 // A float as Strata writes one: a whole one keeps its `.0`, so it does not read as an integer.
@@ -526,11 +474,13 @@ fn parse_spec(f: str) -> Spec {
     return s
 }
 
-fn write_radix(w: io.Writer, v: i64, kind: u8) {
+// `v` in base 16, 2 or 8. A signed value below zero is written as `-` and its size; an unsigned
+// one is all digits, its top bit a digit like the rest (`unsigned`: `v` holds a `u64`'s bits).
+fn write_radix(w: io.Writer, v: i64, kind: u8, unsigned: bool) {
     let base: u64 = if kind == 'b' { 2 } else if kind == 'o' { 8 } else { 16 }
     let digits = if kind == 'X' { "0123456789ABCDEF" } else { "0123456789abcdef" }
     var n: u64 = v as u64
-    if v < 0 {
+    if v < 0 && !unsigned {
         let _ = w.write_str("-")
         n = (0 -% v) as u64
     }
@@ -556,13 +506,13 @@ fn write_value(w: io.Writer, a: reflect.Any, s: Spec) {
     let k = a.info.kind
     if s.kind != 0 && (k == reflect.Kind.Int || k == reflect.Kind.Uint) {
         let v = a.int()
-        if v != null { write_radix(w, v, s.kind) }
+        if v != null { write_radix(w, v, s.kind, k == reflect.Kind.Uint) }
         return
     }
     if k == reflect.Kind.Float {
         let v = a.float()
         if v != null {
-            if s.precision >= 0 { io.write_f64(w, v, s.precision) } else { let _ = write_shortest(w, a) }
+            if s.precision >= 0 { io.write_f64(w, v, s.precision) } else { write_shortest(w, a) }
         }
         return
     }
@@ -648,7 +598,10 @@ fn write_one(w: io.Writer, a: reflect.Any, s: Spec) {
 
 /// Write `f` to `w`, each place for a value (`{}`, or `{:...}` with a format for it) replaced
 /// by the next of `args`, and `{{` and `}}` by `{` and `}`. The compiler checks `f` against the
-/// values when a format call is written; this does the writing.
+/// values when a format call is written; this does the writing. Given a format the compiler
+/// would have refused, a `{` that is never closed or a place with no value left for it, it
+/// stops the program: that is a bug in the caller, and text that is not a format is written
+/// with `io.print` or `w.write_str`.
 up fn write_args(w: io.Writer, f: str, args: []reflect.Any) {
     var i: i64 = 0
     var lit: i64 = 0
@@ -668,12 +621,16 @@ up fn write_args(w: io.Writer, f: str, args: []reflect.Any) {
         let _ = w.write_str(f[lit..i])
         var close = i + 1
         loop close < f.len && f[close] != '}' { close += 1 }
+        if close >= f.len {
+            panic("fmt: a `{` in the format is never closed")
+        }
         let inner = f[(i + 1)..close]
         let spec = if inner.len > 0 && inner[0] == ':' { parse_spec(inner[1..inner.len]) } else { parse_spec("") }
-        if next < args.len {
-            write_one(w, args[next], spec)
-            next += 1
+        if next >= args.len {
+            panic("fmt: the format has a place with no value left for it")
         }
+        write_one(w, args[next], spec)
+        next += 1
         i = close + 1
         lit = i
     }
@@ -763,57 +720,6 @@ up fn format(alloc: mem.Allocator, f: str) -> str {
 // Tests
 // =================================================================================
 
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
-
 test type Empty = {}
 
 test type Shape =
@@ -828,7 +734,7 @@ test "bug193 values are written as strata writes them" {
     var sb = fmt.StringBuilder.new(&testing.alloc)
     defer sb.free()
     fmt.write(&sb, "{} {} {}", g, 2.0, (1, 2))
-    assert(same_text(sb.as_str(), "Grid { pair: (9, true), one: (4,), maybe: Shape.Circle(2.0), e: Empty {}, x: 1.5e-9, y: -3.0 } 2 (1, 2)"))
+    assert(testing.same_text(sb.as_str(), "Grid { pair: (9, true), one: (4,), maybe: Shape.Circle(2.0), e: Empty {}, x: 1.5e-9, y: -3.0 } 2 (1, 2)"))
 }
 
 test var inputs: [9]f64 = [
@@ -846,7 +752,7 @@ test var inputs: [9]f64 = [
 test fn show(x: f64, decimals: i64) {
     var sb = fmt.StringBuilder.new(&testing.alloc)
     sb.push_f64(x, decimals)
-    outln(sb.as_str())
+    testing.outln(sb.as_str())
     sb.free()
 }
 
@@ -865,14 +771,14 @@ test "bug71 fmt f64 huge infinite and nan" {
     show(inputs[6], 0)
     show(-inputs[7], 0)
     show(inputs[8], 0)
-    // Ordinary values are printed as before: cut off, not rounded.
+    // Ordinary values are rounded to the nearest, as `{:.N}` writes them (BUG 302).
     show(3.14159, 3)
     show(-0.5, 2)
     show(0.0, 2)
     show(123456789.125, 3)
     show(4503599627370497.0, 1)
     show(2.0, 0)
-    assert(same_text(printed(), "10000000000000000000.00\n-300000000000000000000.0\ninf\n-inf\nnan\n9223372036854775808\n9223372036854774784\n18446744073709551616.0\n10000000000000000000000\n99999999999999991611392\n-10000000000000000159028911097599180468360808563945281389781327557747838772170381060813469985856815104\n179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368\n3.141\n-0.50\n0.00\n123456789.125\n4503599627370497.0\n2\n"))
+    assert(testing.same_text(testing.printed(), "10000000000000000000.00\n-300000000000000000000.0\ninf\n-inf\nnan\n9223372036854775808\n9223372036854774784\n18446744073709551616.0\n10000000000000000000000\n99999999999999991611392\n-10000000000000000159028911097599180468360808563945281389781327557747838772170381060813469985856815104\n179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368\n3.142\n-0.50\n0.00\n123456789.125\n4503599627370497.0\n2\n"))
 }
 
 test "bug102 a string builder appends itself" {
@@ -883,10 +789,10 @@ test "bug102 a string builder appends itself" {
     defer other.free()
     other.push_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
     sb.push_str(sb.as_str())
-    out("got      ")
-    outln(sb.as_str())
-    outln("expected 0123456789abcde0123456789abcde")
-    let shown = printed()
+    testing.out("got      ")
+    testing.outln(sb.as_str())
+    testing.outln("expected 0123456789abcde0123456789abcde")
+    let shown = testing.printed()
     assert(str.starts_with(shown, "got      0123456789abcde0123456789abcde\n"))
 }
 
@@ -903,8 +809,8 @@ test "fmt string builder" {
     sb.push_str(" ok=")
     sb.push_bool(true)
 
-    outln(sb.as_str())
-    assert(same_text(printed(), "n=-42 hex=0xCAFE pi=3.1415 ok=true\n"))
+    testing.outln(sb.as_str())
+    assert(testing.same_text(testing.printed(), "n=-42 hex=0xCAFE pi=3.1416 ok=true\n"))
 }
 
 test "str parse and fmt padded" {
@@ -965,8 +871,8 @@ test "str parse and fmt padded" {
     sb.push_repeat('*', 4)
     assert(str.eq(sb.as_str(), "****"))
 
-    outln("str_fmt_ok")
-    assert(same_text(printed(), "str_fmt_ok\n"))
+    testing.outln("str_fmt_ok")
+    assert(testing.same_text(testing.printed(), "str_fmt_ok\n"))
 }
 
 test type Packet = {
@@ -999,8 +905,8 @@ test "reflect and writer interface" {
     assert(write_bounded(&sb, "!") == 1)
     assert(write_bounded(&bb, "ok") == 2)
 
-    outln("reflect_iface_ok")
-    assert(same_text(printed(), "reflect_iface_ok\n"))
+    testing.outln("reflect_iface_ok")
+    assert(testing.same_text(testing.printed(), "reflect_iface_ok\n"))
 }
 
 test var vals: [2]i64 = [-9223372036854775807, 1]
@@ -1009,11 +915,11 @@ test "bug105 reflection reads the smallest i64" {
     var sb = fmt.StringBuilder.new(&testing.alloc)
     defer sb.free()
     io.write_i64(&sb, vals[0] - vals[1])
-    out("got ")
-    out(sb.as_str())
-    outln(" expected -9223372036854775808")
-    let shown = printed()
-    assert(same_text(shown, "got -9223372036854775808 expected -9223372036854775808\n"))
+    testing.out("got ")
+    testing.out(sb.as_str())
+    testing.outln(" expected -9223372036854775808")
+    let shown = testing.printed()
+    assert(testing.same_text(shown, "got -9223372036854775808 expected -9223372036854775808\n"))
 }
 
 test "bug271 text inside a value is written with its control bytes and invalid UTF-8 escaped" {
@@ -1038,4 +944,53 @@ test "binary data is written as numbers, text as text" {
     let pair = (s as mem.Bytes, s)
     write_any(&sb, reflect.of(&pair))
     assert(str.eq(sb.as_str(), "([1, 255, 72], \"\\x01\\xFFH\")"))
+}
+
+test var wide: [3]u64 = [0x8000000000000000, 0xFFFFFFFFFFFFFFFF, 255]
+
+test "bug280 an unsigned integer with its top bit set is written in base 16, 2 and 8 as digits" {
+    var sb = StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    // It was read as an `i64` and written as `-` and that number's size: `-1` for the largest.
+    fmt.write(&sb, "{:x} {:X} {:o} {:x}", wide[0], wide[1], wide[0], wide[2])
+    assert(str.eq(sb.as_str(), "8000000000000000 FFFFFFFFFFFFFFFF 1000000000000000000000 ff"))
+    sb.clear()
+    fmt.write(&sb, "{:b}", wide[1])
+    assert(str.eq(sb.as_str(), "1111111111111111111111111111111111111111111111111111111111111111"))
+    sb.clear()
+    // With a width, the zeros go before the digits: there is no sign for them to follow.
+    fmt.write(&sb, "{:020x}|{:>18X}", wide[0], wide[1])
+    assert(str.eq(sb.as_str(), "00008000000000000000|  FFFFFFFFFFFFFFFF"))
+    sb.clear()
+    // A signed value below zero keeps its sign, and a narrower unsigned one was always digits.
+    let below: i64 = -255
+    let least: i8 = -1
+    let top: u32 = 0xFFFFFFFF
+    fmt.write(&sb, "{:x} {:x} {:x}", below, least, top)
+    assert(str.eq(sb.as_str(), "-ff -1 ffffffff"))
+}
+
+test "bug298 a format ending in an unclosed brace stops the program" expects panic("a `{` in the format is never closed") {
+    // It once made a piece of text of length -1 and handed it to the writer. The compiler
+    // refuses such a format where it checks one; reaching here with one is the caller's bug.
+    var sb = StringBuilder.new(&mem.heap)
+    let seven: i64 = 7
+    let args: [1]reflect.Any = [reflect.of(&seven)]
+    write_args(&sb, "a {} b {", args[0..1])
+}
+
+test "bug298 a place with no value left for it stops the program" expects panic("a place with no value left for it") {
+    var sb = StringBuilder.new(&mem.heap)
+    let seven: i64 = 7
+    let args: [1]reflect.Any = [reflect.of(&seven)]
+    write_args(&sb, "{} and {}", args[0..1])
+}
+
+test "bug298 a sound format is written, with its doubled braces" {
+    var sb = StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    let seven: i64 = 7
+    let args: [1]reflect.Any = [reflect.of(&seven)]
+    write_args(&sb, "a {} b {{}}", args[0..1])
+    assert(str.eq(sb.as_str(), "a 7 b {}"))
 }

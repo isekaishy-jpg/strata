@@ -124,18 +124,23 @@ struct ProcessRun {
 
 /// The marks `std/testrun.str` writes: `\x02T+n\n` as test `n` starts, `\x02T=n\n` as it passes,
 /// `\x02T.\n` at the end, and `\x02R<p>,<p>...\n` with the points of the code the test reached when
-/// the program records them; and `\x02F<path>\n`, written by `testing.fixture` for each fixture read.
+/// the program records them; `\x02F<path>\n`, written for each file a test reads (by `std.fs`,
+/// `std.mmap` and `testing.fixture`); and `\x02V<name>\n` for each environment variable it reads.
 enum Mark {
     Start(usize),
     Pass(usize),
     End,
     Fixture(String),
+    Variable(String),
     Reached(Vec<u64>),
 }
 
 fn mark(line: &[u8]) -> Option<Mark> {
     if let Some(path) = line.strip_prefix(&[2, b'F']) {
         return Some(Mark::Fixture(String::from_utf8_lossy(path).into_owned()));
+    }
+    if let Some(name) = line.strip_prefix(&[2, b'V']) {
+        return Some(Mark::Variable(String::from_utf8_lossy(name).into_owned()));
     }
     if let Some(list) = line.strip_prefix(&[2, b'R']) {
         let text = std::str::from_utf8(list).ok()?;
@@ -154,6 +159,70 @@ fn mark(line: &[u8]) -> Option<Mark> {
         _ => None,
     }
 }
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(attributes: *mut std::ffi::c_void, name: *const u16) -> *mut std::ffi::c_void;
+    fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
+    fn TerminateJobObject(job: *mut std::ffi::c_void, exit_code: u32) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+/// The test program and every process it starts, held in one Windows job, so that what a test
+/// started ends when the program does or is stopped (BUG 341): a process left running holds the
+/// program's output open, and the run would wait for it.
+struct Job(*mut std::ffi::c_void);
+
+impl Job {
+    /// A job holding `child`, or none where Windows gives none. A process the program starts
+    /// in the moment before it is put in the job is not held.
+    fn holding(child: &std::process::Child) -> Option<Job> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: no attributes and no name are asked for; the handle is checked.
+            let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            let job = Job(job);
+            // SAFETY: both handles are open: the job's just made, the child's owned by `child`.
+            if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle().cast()) } == 0 {
+                return None;
+            }
+            Some(job)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            None
+        }
+    }
+
+    /// Stop every process in the job.
+    fn end(&self) {
+        #[cfg(windows)]
+        // SAFETY: the job's handle is open until this value is dropped.
+        unsafe {
+            TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: the handle was made by `holding` and is closed nowhere else.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// How long the program's output is read for after the program itself has gone, when a process
+/// no job holds still has it open.
+const LEFT_OPEN: Duration = Duration::from_secs(2);
 
 /// Start the program once with `indices` to run, and follow it until it ends or a test passes
 /// the time limit, giving `deliver` each test's result as it ends.
@@ -175,6 +244,9 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
     // The command holds this side's copies of the pipe's writing end: dropped, the pipe closes
     // when the program ends, and the reading below sees its end.
     drop(command);
+    let job = Job::holding(&child);
+    // When the program was seen to have ended, its output perhaps still open.
+    let mut gone: Option<Instant> = None;
     // The numbers go in from a thread of their own: the program reads them as it goes, and a
     // full pipe must not stop the reading of what it prints.
     let mut input = child.stdin.take().expect("stdin was piped");
@@ -213,6 +285,32 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
         None => before.extend_from_slice(bytes),
     };
     loop {
+        // The program's end and the time limit are looked at whether or not anything is being
+        // written: a process the program started may write for as long as it likes.
+        match gone {
+            None => {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    // What it started ends with it, and the output with them.
+                    if let Some(job) = &job {
+                        job.end();
+                    }
+                    gone = Some(Instant::now());
+                }
+            }
+            Some(since) if since.elapsed() >= LEFT_OPEN => break,
+            Some(_) => {}
+        }
+        if gone.is_none()
+            && let Some((_, _, started)) = &current
+            && started.elapsed() >= limit
+        {
+            let _ = child.kill();
+            if let Some(job) = &job {
+                job.end();
+            }
+            timed_out = true;
+            break;
+        }
         let wait = match &current {
             Some((_, _, started)) => limit.saturating_sub(started.elapsed()).min(Duration::from_millis(250)),
             None => Duration::from_millis(250),
@@ -221,16 +319,12 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
             Ok(chunk) => pending.extend_from_slice(&chunk),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 (watch.on_quiet)();
-                if let Some((index, _, started)) = &current {
-                    if started.elapsed() >= limit {
-                        let _ = child.kill();
-                        timed_out = true;
-                        break;
-                    }
-                    if !told_slow && started.elapsed() >= SLOW {
-                        told_slow = true;
-                        (watch.on_slow)(*index);
-                    }
+                if let Some((index, _, started)) = &current
+                    && !told_slow
+                    && started.elapsed() >= SLOW
+                {
+                    told_slow = true;
+                    (watch.on_slow)(*index);
                 }
                 continue;
             }
@@ -251,7 +345,7 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
             let Some(len) = pending[at..].iter().position(|&b| b == b'\n') else {
                 // A fixture's path and a list of points may be long, and arrive in pieces: they
                 // are waited for whole. Any other mark is short.
-                let long = matches!(pending.get(at + 1), Some(b'F' | b'R'));
+                let long = matches!(pending.get(at + 1), Some(b'F' | b'R' | b'V'));
                 if !long && pending.len() - at > 32 {
                     // Too long for a mark: it was the program's own byte.
                     output_to(&mut current, &pending[at..at + 1], &mut before);
@@ -274,6 +368,14 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                         fixtures.push(path);
                     }
                 }
+                // Kept with the files, under a name no file has. The runner's own variables,
+                // which it sets anew for each run, are not what a test depends on.
+                Some(Mark::Variable(name)) => {
+                    let kept = format!("{}{name}", super::testcache::VARIABLE);
+                    if !name.starts_with("STRATA_") && !fixtures.contains(&kept) {
+                        fixtures.push(kept);
+                    }
+                }
                 Some(Mark::Pass(index)) => {
                     if let Some((_, out, started)) = current.take() {
                         let time = started.elapsed();
@@ -292,7 +394,19 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
     }
     let _ = feeder.join();
     let status = child.wait().map_err(|e| format!("failed to wait for the test program: {e}"))?;
-    let _ = pump.join();
+    // The reading ends when the output does. Should a process no job holds still have it open,
+    // the reader is left to end with it: the run does not wait.
+    let until = Instant::now() + LEFT_OPEN;
+    loop {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = pump.join();
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+        }
+    }
     output_to(&mut current, &pending, &mut before);
     let status = if timed_out {
         format!("it did not finish within {} s", limit.as_secs())

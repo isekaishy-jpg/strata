@@ -1,7 +1,11 @@
 //! Pure-Strata lock-free single-producer, single-consumer ring queue (`Spsc[T]`).
-//! Generic power-of-2 bounded single-producer / single-consumer queue
-//! using hardware x86_64 `lock xadd` barriers and cache-line padding
-//! between consumer `head` and producer `tail` cursors.
+//! Generic power-of-2 bounded single-producer / single-consumer queue. Each side owns one
+//! cursor: it reads its own plainly, reads the other side's with an acquiring load and
+//! publishes its own with a releasing store, so no instruction is locked. The consumer's
+//! `head`, the producer's `tail` and the fields both only read are each on a cache line of
+//! their own, so that neither side's writes take the other's line away. Each side also keeps
+//! the other's cursor as it last saw it, and reads it again only when by that the queue looks
+//! full (to the producer) or empty (to the consumer).
 
 use std.mem
 use std.atomic
@@ -12,45 +16,37 @@ up type Spsc[T] = {
     buf: *T,
     cap: i64,
     mask: i64,
-    // Where `buf` came from: used only by `spsc_new` and `spsc_free`.
+    // Where `buf` came from: used only by `Spsc.new` and `Spsc.free`.
     alloc: mem.Allocator,
+    // The four above are 40 bytes: these fill their cache line of 64.
+    _pad_shared: [3]i64,
+    // The consumer's line: its cursor, and the producer's as the consumer last saw it.
     head: i64,
-    _pad0: i64,
-    _pad1: i64,
-    _pad2: i64,
-    _pad3: i64,
-    _pad4: i64,
-    _pad5: i64,
-    _pad6: i64,
+    tail_seen: i64,
+    _pad_head: [6]i64,
+    // The producer's line: its cursor, and the consumer's as the producer last saw it.
     tail: i64,
+    head_seen: i64,
+    _pad_tail: [6]i64,
 }
 
-fn next_pow2(n: i64) -> i64 {
-    var p: i64 = 2
-    loop p < n {
-        p = p * 2
-    }
-    return p
-}
 
 /// A queue of at least `min_cap` slots (rounded up to a power of two), from `alloc`, which
 /// must outlive it.
 up fn Spsc.new[T](alloc: mem.Allocator, min_cap: i64) -> Spsc[T] {
-    let cap = next_pow2(min_cap)
+    let cap = mem.room_pow2(min_cap, 2)
     return Spsc[T] {
         buf: mem.alloc_array[T](alloc, cap),
         cap: cap,
         mask: cap - 1,
         alloc: alloc,
+        _pad_shared: [0; 3],
         head: 0,
-        _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
-        _pad3: 0,
-        _pad4: 0,
-        _pad5: 0,
-        _pad6: 0,
+        tail_seen: 0,
+        _pad_head: [0; 6],
         tail: 0,
+        head_seen: 0,
+        _pad_tail: [0; 6],
     }
 }
 
@@ -67,9 +63,10 @@ up fn Spsc.capacity[T](q: *Spsc[T]) -> i64 {
     return q.cap
 }
 
+/// How many items are held, as either side or a third thread sees it at this moment.
 up fn Spsc.len[T](q: *Spsc[T]) -> i64 {
-    let t = atomic.fetch_add(&q.tail, 0, atomic.Order.SeqCst)
-    let h = atomic.fetch_add(&q.head, 0, atomic.Order.SeqCst)
+    let t = atomic.load(&q.tail, atomic.Order.Acquire)
+    let h = atomic.load(&q.head, atomic.Order.Acquire)
     return t - h
 }
 
@@ -81,82 +78,43 @@ up fn Spsc.is_full[T](q: *Spsc[T]) -> bool {
     return q.len() >= q.cap
 }
 
+/// Add `val` at the back: false when the queue is full. Called by the one producing thread.
 up fn Spsc.push[T](q: *Spsc[T], val: T) -> bool {
-    let t = atomic.fetch_add(&q.tail, 0, atomic.Order.SeqCst)
-    let h = atomic.fetch_add(&q.head, 0, atomic.Order.SeqCst)
-    if t - h >= q.cap {
-        return false
+    // `tail` is this side's own: nobody else writes it.
+    let t = atomic.load(&q.tail, atomic.Order.Relaxed)
+    if t - q.head_seen >= q.cap {
+        // Full by what was last seen: the consumer may have taken some since.
+        q.head_seen = atomic.load(&q.head, atomic.Order.Acquire)
+        if t - q.head_seen >= q.cap {
+            return false
+        }
     }
     q.buf[t & q.mask] = val
-    let _ = atomic.fetch_add(&q.tail, 1, atomic.Order.SeqCst)
+    // The item is in its slot before the consumer can see the new `tail`.
+    atomic.store(&q.tail, t + 1, atomic.Order.Release)
     return true
 }
 
+/// Take the item at the front: null when there is none. Called by the one consuming thread.
 up fn Spsc.pop[T](q: *Spsc[T]) -> ?T {
-    let h = atomic.fetch_add(&q.head, 0, atomic.Order.SeqCst)
-    let t = atomic.fetch_add(&q.tail, 0, atomic.Order.SeqCst)
-    if h == t {
-        return null
+    // `head` is this side's own.
+    let h = atomic.load(&q.head, atomic.Order.Relaxed)
+    if h == q.tail_seen {
+        // Empty by what was last seen: the producer may have added some since.
+        q.tail_seen = atomic.load(&q.tail, atomic.Order.Acquire)
+        if h == q.tail_seen {
+            return null
+        }
     }
     let val = q.buf[h & q.mask]
-    let _ = atomic.fetch_add(&q.head, 1, atomic.Order.SeqCst)
+    // The slot is read before the producer can see it as free.
+    atomic.store(&q.head, h + 1, atomic.Order.Release)
     return val
 }
 
 // =================================================================================
 // Tests
 // =================================================================================
-
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
 
 test type Packet = {
     seq: i64,
@@ -228,6 +186,6 @@ test "spsc" {
     // sum_{i=0}^{19999} i = 19999 * 20000 / 2 = 199990000
     assert(sum_seq == 199990000 && ring.is_empty())
 
-    outln("spsc_ok")
-    assert(same_text(printed(), "spsc_ok\n"))
+    testing.outln("spsc_ok")
+    assert(testing.same_text(testing.printed(), "spsc_ok\n"))
 }

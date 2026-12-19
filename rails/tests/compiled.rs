@@ -122,3 +122,70 @@ fn many_atomics_each_order_what_they_publish() {
     let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
     assert!(err.contains("rails threads: 2 tests: 2 clean"), "{err}");
 }
+
+#[test]
+fn threads_keeps_the_memory_checks_of_a_file_that_does_not_load_sync() {
+    // BUG 358: `threads` is `memory` with threads, and runs in its place. The pass looked for a
+    // function of rails' `sync` and, in a program that does not load `std.sync`, left before any
+    // function had its checks: a read after a free was "clean". `TESTS` loads `mem` and `vec` only.
+    assert!(!TESTS.contains("std.sync"));
+    let dir = std::env::temp_dir().join(format!("strata_rails_compiled_nosync_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("c.str"), TESTS).unwrap();
+    let out = Command::new(RAILS).args(["--threads", "--test", "c.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(0));
+    let report = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    let want = [
+        "rails threads: test \"a sound vector\" ... ok",
+        "rails threads: test \"a write past the end\" ... finding: the program writes byte 8 of a heap block of 8 bytes, past its end",
+        "rails threads: test \"a read after the free\" ... finding: the program reads byte 0 of a heap block of 8 bytes after it was freed",
+        "rails threads: test \"a read of a byte never written\" ... finding: the program reads byte 3 of a heap block of 8 bytes before it was written",
+        "rails threads: test \"a write before the start\" ... finding: the program writes byte -1 of a heap block of 8 bytes, before its start",
+    ];
+    for w in want {
+        assert!(report.contains(w), "missing: {w}\n--- got:\n{report}");
+    }
+}
+
+#[test]
+fn the_compiled_engine_says_what_was_never_freed_and_deny_findings_ends_with_3() {
+    // BUG 356: `memory` left leaks to the exact engine, so a program that made a block and
+    // ended was reported clean. BUG 357: nothing made the exit code say that something was
+    // found.
+    let dir = std::env::temp_dir().join(format!("strata_rails_compiled_leak_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("leak.str"), "use std.mem\nuse std.io\n\nfn main() {\n    let p = mem.heap_alloc(100)\n    p.* = 1\n    let q = mem.heap_alloc(24)\n    q.* = 2\n    mem.heap_free(q)\n    io.println(\"done\")\n}\n").unwrap();
+    fs::write(
+        dir.join("t.str"),
+        "use std.mem\nuse std.vec\n\ntest \"leaks a vec\" {\n    var v = vec.Vec.new[i64](&mem.heap)\n    v.push(1)\n    assert(v.len == 1)\n}\n\ntest \"frees it\" {\n    var v = vec.Vec.new[i64](&mem.heap)\n    defer v.free()\n    v.push(1)\n}\n\nfn main() {}\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(RAILS).args(args).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"))
+    };
+    let (code, report) = run(&["--memory", "leak.str"]);
+    assert_eq!(code, Some(0), "{report}");
+    // Counted, at no cost to a run; the replay, on the exact engine, says where it was made.
+    assert!(report.contains("rails memory: finding: a heap block of 100 bytes was never freed; the replay says where it was made"), "{report}");
+    assert!(report.contains("replay: strata rails --memory --exact leak.str"), "{report}");
+    assert!(!report.contains("24 bytes"), "{report}");
+    // The same from the exact engine, whose replay names it.
+    let (_, exact) = run(&["--memory", "--exact", "leak.str"]);
+    assert!(exact.contains("a heap block of 100 bytes was never freed") && exact.contains("replay: strata rails --memory --exact leak.str"), "{exact}");
+    let (code, report) = run(&["--memory", "--test", "t.str"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report.contains("test \"leaks a vec\" ... passed, with findings") && report.contains("was never freed; the replay says where it was made"), "{report}");
+    assert!(report.contains("replay: strata rails --memory --exact --test \"leaks a vec\" t.str"), "{report}");
+    assert!(report.contains("test \"frees it\" ... ok"), "{report}");
+    // With `--deny-findings`, 3 where something was found and 0 where nothing was.
+    assert_eq!(run(&["--memory", "leak.str", "--deny-findings"]).0, Some(3));
+    assert_eq!(run(&["--memory", "--test", "t.str", "--deny-findings"]).0, Some(3));
+    fs::write(dir.join("clean.str"), "use std.io\n\nfn main() {\n    io.println(\"clean\")\n}\n").unwrap();
+    let (code, report) = run(&["--memory", "clean.str", "--deny-findings"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(0), "{report}");
+}

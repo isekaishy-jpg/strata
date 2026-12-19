@@ -45,3 +45,45 @@ fn findings_and_hints_are_seen_without_running_the_program() {
     let (_, out, _) = rails(&["--static", "--test", "--json"]);
     assert!(out.starts_with("{\"file\":\"s.str\",\"checks\":[\"static\"],\"findings\":[{\"file\":\"s.str\",\"line\":13,"), "{out}");
 }
+
+#[test]
+fn a_value_made_in_an_arena_owes_no_free_of_its_own() {
+    // BUG 359: `env.args(&arena)`, a Vec[str], was "never frees it or hands it on", though the
+    // arena's `destroy` gives its memory back. One made from the heap, and an arena never
+    // destroyed, are still found.
+    let source = "use std.mem\nuse std.env\nuse std.vec\n\nfn in_arena() -> i64 {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    var a = env.args(&arena)\n    return a.len\n}\n\nfn from_heap() -> i64 {\n    var v = vec.Vec.new[str](&mem.heap)\n    v.push(\"x\")\n    return v.len\n}\n\nfn arena_kept() -> i64 {\n    var lost = mem.Arena.pages(4096)\n    return lost.cap\n}\n\nfn tidy() -> i64 {\n    var v = vec.Vec.new[str](&mem.heap)\n    defer v.free()\n    return v.len\n}\n\nfn main() {\n    let _ = in_arena() + from_heap() + arena_kept() + tidy()\n}\n";
+    let dir = std::env::temp_dir().join(format!("strata_rails_static_arena_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.str"), source).unwrap();
+    let out = Command::new(RAILS).args(["--static", "a.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    let lines: Vec<&str> = err.lines().filter(|l| l.contains("finding")).collect();
+    assert_eq!(
+        lines,
+        [
+            "rails static: finding: a.str:13: the program makes `v`, a Vec[str], and never frees it or hands it on",
+            "rails static: finding: a.str:19: the program makes `lost`, a Arena, and never frees it or hands it on",
+            "rails static: 2 findings, 0 hints",
+        ],
+        "{err}"
+    );
+}
+
+#[test]
+fn a_generic_collection_is_must_free_though_the_program_frees_none() {
+    // BUG 360: a type was must-free when the program held a `free` of it, and a generic
+    // type's `free` is in the program only for the type arguments it is called with. The
+    // program that freed no `Vec[i64]` was told nothing of the one it made.
+    let source = "use std.mem\nuse std.vec\n\nfn leaky() -> i64 {\n    var v = vec.Vec.new[i64](&mem.heap)\n    v.push(1)\n    return v.len\n}\n\nfn main() {\n    let n = leaky()\n}\n";
+    let dir = std::env::temp_dir().join(format!("strata_rails_static_generic_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("g.str"), source).unwrap();
+    let out = Command::new(RAILS).args(["--static", "g.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    assert!(err.contains("rails static: finding: g.str:5: the program makes `v`, a Vec[i64], and never frees it or hands it on"), "{err}");
+    assert!(err.contains("rails static: 1 finding, 0 hints"), "{err}");
+}

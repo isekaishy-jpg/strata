@@ -1,4 +1,6 @@
-# Procedural textures
+# `kit.texture`: procedural textures
+
+Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/texture/bake.str`).
 
 `kit.texture` creates tileable surface data without a graphics device. The CPU tools depend on `kit.procgen`, `kit.math`, `kit.jobs` and `kit.openpbr`. Run `strata test tests/texture_bake.str --both --no-cache` from the Strata checkout.
 
@@ -79,4 +81,3 @@ after checking the optional result. A reader implements
 Offsets are relative to the original STP1 file. Keep the inspected table
 immutable and do not overlap the output with it. The source key and
 compression survive unchanged. Discard all output on a false result.
-

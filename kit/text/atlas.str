@@ -50,6 +50,10 @@ type Entry = {
 type Page = {
     data: ?*u8 = null, generation: i64 = 0, revision: i64 = 0, used: i64 = 0,
     acknowledged: i64 = 0,
+    // The last two write intervals let alternating consumers advance even
+    // when continuous additions prevent a common acknowledgement.
+    previous: Rect = Rect {}, current: Rect = Rect {},
+    previous_start: i64 = 0, current_start: i64 = 0,
     pinned: bool = false, dirty: Rect = Rect {}, entries: ?*Entry = null,
     x: i32 = 0, y: i32 = 0, shelf: i32 = 0,
 }
@@ -158,7 +162,16 @@ up fn Atlas.begin_frame(self: *Atlas) -> bool {
 }
 
 up fn Atlas.end_frame(self: *Atlas) {
-    loop i in 0..self.count as i64 { pages_of(self)[i].pinned = false }
+    loop i in 0..self.count as i64 {
+        let p = &pages_of(self)[i]
+        p.pinned = false
+        if p.current.right != 0 {
+            p.previous = p.current
+            p.previous_start = p.current_start
+            p.current = Rect {}
+            p.current_start = p.revision
+        }
+    }
     self.in_frame = false
 }
 
@@ -206,14 +219,30 @@ up fn Atlas.snapshot(self: *Atlas, page: i32) -> ?Upload {
         data: page_data(p), stride: self.width, bounds: Rect { right: self.width, bottom: self.height } }
 }
 
+fn region_upload(a: *Atlas, page: i32, p: *Page, r: Rect) -> Upload {
+    let at = r.top as i64 * a.width as i64 + r.left as i64
+    return Upload { page: page, generation: p.generation, revision: p.revision,
+        data: &page_data(p)[at], stride: a.width, bounds: r }
+}
+
+fn include(r: *Rect, added: Rect) {
+    if added.right == 0 { return }
+    if r.right == 0 {
+        r.* = added
+        return
+    }
+    if added.left < r.left { r.left = added.left }
+    if added.top < r.top { r.top = added.top }
+    if added.right > r.right { r.right = added.right }
+    if added.bottom > r.bottom { r.bottom = added.bottom }
+}
+
 up fn Atlas.pending(self: *Atlas, page: i32, out: ?*Upload) -> bool {
     if out == null || page < 0 || page >= self.count { return false }
     let p = &pages_of(self)[page]
     let r = p.dirty
     if r.right <= r.left { return false }
-    let at = r.top as i64 * self.width as i64 + r.left as i64
-    out.* = Upload { page: page, generation: p.generation, revision: p.revision,
-        data: &page_data(p)[at], stride: self.width, bounds: r }
+    out.* = region_upload(self, page, p, r)
     return true
 }
 
@@ -224,8 +253,11 @@ up fn Atlas.changes(self: *Atlas, page: i32, generation: i64, revision: i64) -> 
     let p = &pages_of(self)[page]
     if p.generation == generation {
         if revision == p.revision { return null }
-        var dirty = Upload {}
-        if revision >= p.acknowledged && revision < p.revision && self.pending(page, &dirty) { return dirty }
+        if revision >= p.acknowledged && revision < p.revision {
+            var r = p.current
+            if revision < p.previous_start { r = p.dirty } else if revision < p.current_start { include(&r, p.previous) }
+            return region_upload(self, page, p, r)
+        }
     }
     return self.snapshot(page)
 }
@@ -237,14 +269,24 @@ up fn Atlas.ack(self: *Atlas, upload: Upload) -> bool {
     if page.generation != upload.generation || page.revision != upload.revision || page.dirty.right == 0 { return false }
     page.acknowledged = upload.revision
     page.dirty = Rect {}
+    page.previous = Rect {}
+    page.current = Rect {}
+    page.previous_start = page.revision
+    page.current_start = page.revision
     return true
+}
+
+fn mark(p: *Page, x: i32, y: i32, w: i32, h: i32) {
+    let bounds = Rect { left: x, top: y, right: x + w, bottom: y + h }
+    include(&p.dirty, bounds)
+    include(&p.current, bounds)
+    p.revision += 1
 }
 
 /// Recreate lost textures from existing page bytes without rasterizing again.
 up fn Atlas.invalidate_uploads(self: *Atlas) {
     loop i in 0..self.count as i64 {
-        pages_of(self)[i].dirty = Rect { right: self.width, bottom: self.height }
-        pages_of(self)[i].revision += 1
+        mark(&pages_of(self)[i], 0, 0, self.width, self.height)
     }
 }
 
@@ -280,16 +322,6 @@ fn find(a: *Atlas, owner: i64, dc: ?*u8, index: i32, out: *Region) -> bool {
     out.* = e.region
     touch_region(a, e.region)
     return true
-}
-
-fn mark(p: *Page, x: i32, y: i32, w: i32, h: i32) {
-    if p.dirty.right == 0 { p.dirty = Rect { left: x, top: y, right: x + w, bottom: y + h } } else {
-        if x < p.dirty.left { p.dirty.left = x }
-        if y < p.dirty.top { p.dirty.top = y }
-        if x + w > p.dirty.right { p.dirty.right = x + w }
-        if y + h > p.dirty.bottom { p.dirty.bottom = y + h }
-    }
-    p.revision += 1
 }
 
 fn store_mask(a: *Atlas, owner: i64, dc: ?*u8, index: i32, m: ?*glyph.Mask, out: *Region) -> bool {

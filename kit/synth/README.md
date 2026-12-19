@@ -1,64 +1,77 @@
-# `kit.synth` — Pure-Strata Modular Synthesis, Instruments & Procedural SFX
+# `kit.synth`: synthesizers, samplers, instruments and effects
 
-Start with [Strata Audio Studio](../../examples/audio_studio/README.md) for the native Windows editor, factory library, portable projects and render checks.
+Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/synth/archive.str`).
 
-See [Portable instruments and Instrument Studio](INSTRUMENTS.md) to design layered sounds, bind them to a score and audition the same performance in Strata3D.
+Sound made and shaped in Strata, with nothing allocated while it renders. It does not use `kit.music`, which plays scores through it.
 
-Zero external dependencies, zero `kit.music` or MIDI dependency, zero heap allocations in audio render callbacks.
-
-See the [production and audition guide](STUDIO.md) for the 80-preset bank,
-modulation, wavetable editing, mixer inserts, stem printing and listening tests.
-
-### Offline instruments in `kit.synth.club`
-
-`club.Session.init(frames, bpm, tape_steps)` allocates stereo buses at 48 kHz.
-Call `defer session.free()` once. Positions and musical lengths use sixteenths.
-Pitches use MIDI note numbers. Hat decay and bow attack use seconds.
-Choose `Lead.Wire`, `Lead.Smoke` or `Lead.Arc` independently of
-`Accent.Relay`, `Accent.Damped` or `Accent.Piston`. Set `muted_pluck` for a softer bell.
-Print a growl into the tape bus before calling `cut`, and record the hook before
-`halo` reads it. See [the short render test](../../tests/synth_club.str).
+| Guide | |
+|---|---|
+| [Portable instruments](../../docs/instruments.md) | the instrument manifest, its directives, and binding one to a score |
+| [Performer instruments](../../docs/performer.md) | the performer sources, phrases and recorded instruments |
+| [Instruments and production](../../docs/studio.md) | the numbered bank, patch design, stems and mixing |
+| [Audio Studio](../../examples/audio_studio/README.md) | the editor, its library and its projects |
 
 ## Modules
-- `kit.synth.core` — Math, 12-TET/Just/Pythagorean `Tuning`, SplitMix64 white/pink/brownian `NoiseGen`, PolyBLEP & Phase Distortion `Osc`, 8-mip band-limited `WaveFrame` (with DFT single-cycle import), DAHDSR `Env`, `Lfo`, ZDF `Svf`, 4-pole `LadderFilter`, `DcBlocker`, `Smoother`, lock-free SPSC `CmdRing`.
-- `kit.synth.source` — `Renderer` interface & `SynthSource` (`kit.audio.source.DataSource` bridge with exact 64-bit cursor, `read(null, n)` parity, finite/infinite streams), `AudioStats` analyzer & PCM16 WAV exporter.
-- `kit.synth.fx` — 3-band `StereoEq`, ping-pong/stereo `StereoDelay`, `StereoChorus`, 4-stage `StereoPhaser`, 4-line Hadamard FDN `StereoReverb`, sidechain `Compressor`, `SafetyLimiter`, and reusable `FxRack`.
-- `kit.synth.sampler` — Immutable `SampleData` (WAV loader), multi-region `SampleBank` (velocity layers, round-robin, forward/ping-pong loops, equal slice maps), `PagedStream`, and bounded 128-grain `GranularEngine` with rolling live capture & freeze.
-- `kit.synth.engines` — `PolySynth` (1–64 pre-allocated voices, 80 named presets including layered basses, scanning dual oscillators and percussion, poly/mono/legato, portamento, sustain, choke groups, de-click voice stealing, text patch serialization).
-- `kit.synth.motion` and `kit.synth.stack` — layered bass models, modulation routes, scanning wavetable banks, unison and four-operator FM routing.
-- `kit.synth.percussion` — tunable electronic drums, cymbals and transitions.
-- `kit.synth.studio` — latency-aware multiband drive, compression, dynamic EQ, transient shaping and stereo control.
-- `kit.synth.graph` — Off-callback modular signal graph compiler (topological sort, zero-delay cycle rejection, positive-delay feedback loops, click-free crossfaded `Plan` hot-swap).
-- `kit.synth.sfx` — Material-aware procedural impacts (`Metal`, `Pipe`, `Wood`, `Stone`, `Glass`, `Gravel`), steam hiss, 16-voice `SfxBank`, and continuous `HarbourAmbience`.
 
-## Strata3D Engine Handoff Snippet
+| Voices and patches | |
+|---|---|
+| `core` | Tuning, noise, `Osc`, band-limited `WaveFrame`, `Env`, `Lfo`, `Svf`, `LadderFilter`, `Smoother`, and the `CmdRing` between threads |
+| `engines` | `PolySynth`, up to 64 voices: `note_on`, `set_sustain`, `render_frames` |
+| `patch`, `patch_io`, `factory`, `modes`, `values` | `Patch` and its text form (`checked` refuses what `Patch.from_text` lets by), the numbered presets 0 to 79, the names of modes, and the number readers they share |
+| `voice`, `motion`, `stack`, `fm`, `timbre`, `bank` | One note's state and sound, modulation routes, the two-bank wavetable oscillator, four-operator FM, and stages any voice may use |
+| `performer`, `phonetics`, `induction`, `sub_voice`, `saw_drive` | The performer's oscillators and voice, and single-voice basses |
+| `drums`, `percussion` | Struck sounds |
+
+| Samples | |
+|---|---|
+| `sampler`, `sample_data`, `sample_map` | `SampleData` (resident, streamed or paged), `SampleBank` regions, round robin and loops |
+| `granular` | `GranularEngine`, at most 128 grains, with live capture |
+| `mapping` | Pitch and zone checks of recorded takes |
+
+| Instruments | |
+|---|---|
+| `instrument`, `instrument_model`, `catalog` | A manifest compiled (`load`, `compile_text`) into a program that owns its files; `Library` finds them by id (`scan`, `add`, `find`) |
+| `parameters`, `control`, `design` | What can be automated, stable parameter ids, and edits to a manifest |
+| `assets`, `archive` | Files kept by digest, and an instrument copied with only what it uses |
+
+| Processing and output | |
+|---|---|
+| `fx` | Equalizer, delay, chorus, phaser, reverb, compressor, limiter and `FxRack` |
+| `studio` | Multiband drive, compression, dynamic equalizer and transients, reporting their latency |
+| `graph` | A patch of modules compiled to a plan; a new plan fades in over the old |
+| `source` | `SynthSource`, a synthesizer as a `kit.audio` data source; `AudioStats` |
+| `club`, `deep` | Offline tracks in sixteenths at 48 kHz |
+| `sfx`, `terminal_sfx` | Impacts by material, ambience, and machinery |
+
+## Play one through `kit.audio`
 
 ```strata
 use kit.audio.engine as eng
 use kit.audio.source_base as sb
+use kit.synth.core as sc
 use kit.synth.engines as seng
 use kit.synth.source as ssrc
 
-// 1. Setup (off audio thread; keep synth, src, and base pinned while snd lives)
+// Off the audio thread. synth, src and base stay where they are while snd lives.
 var synth = seng.PolySynth.init(alloc, 48000, 32)
 var src = ssrc.SynthSource.init(&synth) catch { return }
 var base = sb.new(alloc, &src) catch { return }
 let snd = eng.sound_init_from_data_source(engine, &base, eng.SOUND_FLAG_NO_SPATIALIZATION, null) catch { return }
 snd.start() catch {}
 
-// 2. Gameplay thread: lock-free control pushes (never call render_frames directly)
+// From another thread, only through the ring: never call render_frames while it plays.
 let _ = synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.NoteOn, a: 69, x: 0.85, y: 0.0 })
 
-// 3. Focus loss / pause:
-snd.stop() catch {} // or push AllNotesOff + ramp volume
-
-// 4. Shutdown (strict reverse order: stop/uninit sound BEFORE freeing base & synth!)
+// Last made, first freed.
 snd.uninit() catch {}
 base.free()
 synth.free()
 ```
 
-### Mapping Physics Events (e.g. `kit.physics.pogo`) to `kit.synth.sfx`
-- Map collision surface tag to `sfx.SurfaceKind` (`Metal`, `Pipe`, `Wood`, `Stone`, `Glass`, `Gravel`).
-- Normalize landing/contact impulse `imp = clamp(impulse_ns / 12.0, 0.08, 1.0)` and stereo pan from listener-relative X direction.
-- Call `sfx_bank.play_impact(surface, imp, object_size, pan)` (zero allocations).
+## Offline, with `club`
+
+`club.Session.init(frames, bpm, tape_steps)` allocates stereo buses at 48 kHz; `defer session.free()` once. Positions and lengths are sixteenths, pitches MIDI notes, hat decay and bow attack seconds. `Lead.Wire`, `Lead.Smoke` and `Lead.Arc` are chosen apart from `Accent.Relay`, `Accent.Damped` and `Accent.Piston`. Print a growl into the tape bus before `cut`, and the hook before `halo` reads it. `tests/synth_club.str` is a short render.
+
+## Tests
+
+`powershell -File tests/run_synth_music.ps1` runs the synthesizer and score suites; `tests/run_studio.ps1` the instrument, mixing and studio ones.

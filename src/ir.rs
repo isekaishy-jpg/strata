@@ -120,6 +120,68 @@ pub enum Terminator {
     Switch { val: VReg, lo: i64, targets: Vec<BlockId>, default: BlockId },
 }
 
+/// A source position as `Instr::Pos` holds it: file, line, column and, for inlined code, the file
+/// and line of the call it was inlined at.
+pub type PosAt = (u32, u32, u32, Option<(u32, u32)>);
+
+/// For each block of `f`, by its place in `f.blocks`, the statement its first instructions
+/// belong to: the one a predecessor ended in (BUG 355). A block that goes on with a statement
+/// after a run-time check's branch holds no `Pos` before that code, and what was last written in
+/// the order the blocks happen to stand in is another statement's. Of several predecessors the
+/// first in that order whose position is known is taken. `None` for the first block, and for
+/// every block of a function that keeps no positions.
+pub fn positions_at_block_starts(f: &IrFn) -> Vec<Option<PosAt>> {
+    let last_in = |bb: &BasicBlock| -> Option<PosAt> {
+        bb.instrs.iter().rev().find_map(|i| match *i {
+            Instr::Pos { file, line, col, called_from } => Some((file, line, col, called_from)),
+            _ => None,
+        })
+    };
+    let mut starts: Vec<Option<PosAt>> = vec![None; f.blocks.len()];
+    let own: Vec<Option<PosAt>> = f.blocks.iter().map(last_in).collect();
+    if own.iter().all(|p| p.is_none()) {
+        return starts;
+    }
+    let place: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
+    for (i, b) in f.blocks.iter().enumerate() {
+        let mut to = |t: &BlockId| {
+            if let Some(&j) = place.get(t) {
+                preds[j].push(i);
+            }
+        };
+        match &b.term {
+            Terminator::Jump(t) => to(t),
+            Terminator::Branch { then_bb, else_bb, .. } => {
+                to(then_bb);
+                to(else_bb);
+            }
+            Terminator::Switch { targets, default, .. } => {
+                targets.iter().for_each(&mut to);
+                to(default);
+            }
+            Terminator::None | Terminator::Ret(_) | Terminator::TailCall { .. } => {}
+        }
+    }
+    // A position reaches a block through a chain of blocks with none of their own; each pass
+    // carries it one block further against the order, so a few passes settle it.
+    loop {
+        let mut changed = false;
+        for i in 1..f.blocks.len() {
+            if starts[i].is_some() {
+                continue;
+            }
+            if let Some(at) = preds[i].iter().find_map(|&p| own[p].or(starts[p])) {
+                starts[i] = Some(at);
+                changed = true;
+            }
+        }
+        if !changed {
+            return starts;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BasicBlock {
     pub id: BlockId,
@@ -153,6 +215,10 @@ pub struct IrGlobal {
     pub size: usize,
     pub init_bytes: Vec<u8>,
     pub init_str: Option<StringId>,
+    /// Strings elsewhere in the initializer, each the pointer of a `str` held in an array
+    /// or a record: the offset of the pointer and the string, filled in when linking. The
+    /// length beside it is in `init_bytes`.
+    pub init_strs: Vec<(usize, StringId)>,
     /// Words of the initializer that hold a function's address, filled in when linking: the
     /// offset of each and the function. An interface's method table is one.
     pub init_fns: Vec<(usize, FnId)>,
@@ -271,6 +337,9 @@ pub struct IrLowerer<'a> {
     strings: Vec<Vec<u8>>,
     string_map: HashMap<Vec<u8>, StringId>,
     externs: Vec<IrExtern>,
+    /// The `kernel32.dll` functions the run-time checks call, by name: each is looked for
+    /// among the externs once, not at every check.
+    kernel32: HashMap<String, ExternId>,
     globals: Vec<IrGlobal>,
     vtable_globals: HashMap<(InterfaceId, Vec<FnId>), GlobalId>,
     /// Storage used by the checks `--debug` adds, made the first time one needs it.
@@ -370,6 +439,7 @@ impl<'a> IrLowerer<'a> {
             strings: Vec::new(),
             string_map: HashMap::new(),
             externs,
+            kernel32: HashMap::new(),
             globals: Vec::new(),
             vtable_globals: HashMap::new(),
             debug_scratch: None,
@@ -412,13 +482,15 @@ impl<'a> IrLowerer<'a> {
                     init_bytes[8..16].copy_from_slice(&len_bytes);
                 }
             }
+            let init_strs = g.init_strs.iter().map(|(at, text)| (*at, lowerer.intern_string(text))).collect();
             lowerer.globals.push(IrGlobal {
                 id: g.id,
                 name: g.name.clone(),
                 size: sz,
                 init_bytes,
                 init_str,
-                init_fns: Vec::new(),
+                init_strs,
+                init_fns: g.init_fns.clone(),
                 init_self: Vec::new(),
                 read_only: !g.mutable,
                 align: prog.types.align_of(&g.ty).max(8),
@@ -456,6 +528,7 @@ impl<'a> IrLowerer<'a> {
             size: sz,
             init_bytes: vec![0u8; sz],
             init_str: None,
+            init_strs: Vec::new(),
             // The method addresses, written by the linker into read-only data.
             init_fns: method_fn_ids.iter().enumerate().map(|(i, &f)| (i * 8, f)).collect(),
             init_self: Vec::new(),
@@ -479,6 +552,7 @@ impl<'a> IrLowerer<'a> {
             size: 8,
             init_bytes: vec![0u8; 8],
             init_str: None,
+            init_strs: Vec::new(),
             init_fns: Vec::new(),
             init_self: Vec::new(),
             read_only: false,
@@ -490,19 +564,18 @@ impl<'a> IrLowerer<'a> {
     }
 
     fn ensure_kernel32(&mut self, name: &str) -> ExternId {
-        if let Some(e) = self
-            .externs
-            .iter()
-            .find(|e| e.dll.eq_ignore_ascii_case("kernel32.dll") && e.name == name)
-        {
-            return e.id;
+        if let Some(&id) = self.kernel32.get(name) {
+            return id;
         }
-        let id = self.externs.len();
-        self.externs.push(IrExtern {
-            id,
-            dll: "kernel32.dll".to_string(),
-            name: name.to_string(),
-        });
+        let id = match self.externs.iter().find(|e| e.dll.eq_ignore_ascii_case("kernel32.dll") && e.name == name) {
+            Some(e) => e.id,
+            None => {
+                let id = self.externs.len();
+                self.externs.push(IrExtern { id, dll: "kernel32.dll".to_string(), name: name.to_string() });
+                id
+            }
+        };
+        self.kernel32.insert(name.to_string(), id);
         id
     }
 
@@ -530,6 +603,7 @@ impl<'a> IrLowerer<'a> {
                     size: 8,
                     init_bytes: vec![0; 8],
                     init_str: None,
+                    init_strs: Vec::new(),
                     init_fns: Vec::new(),
                     init_self: Vec::new(),
                     read_only: true,
@@ -1477,9 +1551,6 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.var_scopes.pop();
     }
 
-    /// Lower a `match` expression up to its values: the scrutinee, then for each arm its
-    /// test, the payload it binds, its guard and `on_value` for its value, after which it
-    /// goes to `merge_bb`. Leaves `cur_bb` at the block reached when no arm matches.
     /// The arms of a `match`, statement or expression, after its scrutinee: each arm's
     /// pattern test, bindings and guard, then its body through `on_body`, which jumps to
     /// `merge_bb` unless it leaves. Ends in the block reached when no arm matches.
@@ -1781,8 +1852,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                             AssignOp::Assign => unreachable!(),
                         };
                         let res = self.new_vreg(ir_ty);
-                        if self.lowerer.debug_checks && bop == BinaryOp::Div {
-                            self.emit_overflow_check(bop, cur, rhs, res, &target.ty, *line, "/=");
+                        if self.lowerer.debug_checks && matches!(bop, BinaryOp::Div | BinaryOp::Mod) {
+                            let written = if bop == BinaryOp::Div { "/=" } else { "%=" };
+                            self.emit_zero_divisor_check(rhs, &target.ty, *line, written);
+                            self.emit_overflow_check(bop, cur, rhs, res, &target.ty, *line, written);
                         }
                         if self.lowerer.debug_checks && matches!(bop, BinaryOp::Shl | BinaryOp::Shr) {
                             let written = if bop == BinaryOp::Shl { "<<=" } else { ">>=" };
@@ -2225,7 +2298,20 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 let dst_addr = self.new_vreg(IrTy::I64);
                 self.emit(Instr::SlotAddr { dst: dst_addr, slot: var_slot });
                 if elem_ty.is_aggregate() {
-                    self.emit(Instr::MemCopy { dst: dst_addr, src: elem_addr, size: elem_sz });
+                    // The loop's variable is a copy of the element, but only the parts of it
+                    // the body reads need copying: one field read of a 128-byte record is 8
+                    // bytes a turn, not 128 (BUG 334).
+                    match self.parts_read(body, var, elem_sz) {
+                        Some(parts) => {
+                            for (off, len) in parts {
+                                let (to, from) = (self.new_vreg(IrTy::I64), self.new_vreg(IrTy::I64));
+                                self.emit(Instr::AddImm { dst: to, src: dst_addr, imm: off as i64 });
+                                self.emit(Instr::AddImm { dst: from, src: elem_addr, imm: off as i64 });
+                                self.emit(Instr::MemCopy { dst: to, src: from, size: len });
+                            }
+                        }
+                        None => self.emit(Instr::MemCopy { dst: dst_addr, src: elem_addr, size: elem_sz }),
+                    }
                 } else {
                     let ev = self.new_vreg(IrLowerer::ir_ty_of(elem_ty));
                     self.emit(Instr::Load {
@@ -2487,11 +2573,6 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         }
     }
 
-    /// Print `msg` to standard error and end the program with exit code 1. This is how a
-    /// check added by `--debug` stops. Its one piece of working storage is a module-level
-    /// word, not a slot in the function's frame: taking the address of a slot would stop
-    /// the function's last call from becoming a jump, and a debug build would then run out
-    /// of stack where a release build does not.
     /// Stop with `msg`, as a failed check does: for the compile-time interpreter a `Fault`
     /// carrying the message.
     fn emit_comptime_fault(&mut self, msg: &str) {
@@ -2510,7 +2591,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
 
     /// Write `text` to the standard error, then the string at `msg` (a pointer and a length)
     /// and a line end if there is one, and end the process with exit code 1. When compiling, a
-    /// `Fault` carrying `text`, or the message.
+    /// `Fault` carrying `text`, or the message. This is how a check added by `--debug` stops.
+    /// Its one piece of working storage is a module-level word, not a slot in the function's
+    /// frame: taking the address of a slot would stop the function's last call from becoming
+    /// a jump, and a debug build would then run out of stack where a release build does not.
     fn emit_stop(&mut self, text: &str, msg: Option<(VReg, VReg)>) {
         if self.lowerer.comptime {
             match msg {
@@ -2701,6 +2785,76 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.trap_if(overflowed, &msg);
     }
 
+    /// The byte ranges of the local `name`, a record or array of `size` bytes, that `body`
+    /// reads or writes through its fields, in order and not touching; `None` when the whole
+    /// value is used somewhere (passed, copied, its address taken), or when the parts come to
+    /// most of it. A local of the same name declared inside `body` is counted with it, which
+    /// can only add to the ranges.
+    fn parts_read(&self, body: &TypedBlock, name: &str, size: usize) -> Option<Vec<(usize, usize)>> {
+        use std::collections::HashSet;
+        let types = &self.lowerer.prog.types;
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut inner: HashSet<*const TypedExpr> = HashSet::new();
+        let mut whole = false;
+        crate::escape::walk_block(body, &mut |e| match &e.kind {
+            TypedExprKind::Local(n) if n == name => {
+                if !inner.contains(&(e as *const TypedExpr)) {
+                    whole = true;
+                }
+            }
+            TypedExprKind::Field { is_ptr_auto_deref: false, .. } if !inner.contains(&(e as *const TypedExpr)) => {
+                // The outermost field of a chain `name.a.b` is met first: its range is the
+                // one read, and the fields and the local inside it are part of it.
+                let mut at = e;
+                let mut off = 0usize;
+                let mut within: Vec<*const TypedExpr> = Vec::new();
+                while let TypedExprKind::Field { base, offset, is_ptr_auto_deref: false } = &at.kind {
+                    off += *offset;
+                    at = base.as_ref();
+                    within.push(at as *const TypedExpr);
+                }
+                if matches!(&at.kind, TypedExprKind::Local(n) if n == name) {
+                    ranges.push((off, types.size_of(&e.ty)));
+                    inner.extend(within);
+                }
+            }
+            _ => {}
+        });
+        if whole || ranges.iter().any(|(off, len)| off + len > size) {
+            return None;
+        }
+        ranges.sort_unstable();
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for (off, len) in ranges {
+            match parts.last_mut() {
+                Some((start, held)) if off <= *start + *held => *held = (*held).max(off + len - *start),
+                _ => parts.push((off, len)),
+            }
+        }
+        let total: usize = parts.iter().map(|(_, len)| len).sum();
+        (parts.len() <= 4 && total * 2 <= size).then_some(parts)
+    }
+
+    /// In a `--debug` build, stop the program if the divisor `r` of an integer `/` or `%` is
+    /// zero: the processor's own fault would end it with nothing written.
+    fn emit_zero_divisor_check(&mut self, r: VReg, ty: &Ty, line: usize, written: &str) {
+        if !ty.is_int() {
+            return;
+        }
+        let zero = self.new_vreg(IrTy::I64);
+        self.emit(Instr::ConstInt { dst: zero, val: 0 });
+        let is_zero = self.new_vreg(IrTy::I64);
+        self.emit(Instr::BinOp { dst: is_zero, op: BinaryOp::Eq, lhs: r, rhs: zero, ty: IrTy::I64, signed: true });
+        let file = self.source_path.rsplit(['/', '\\']).next().unwrap_or("");
+        let at = if file.is_empty() { format!("line {line}") } else { format!("{file}:{line}") };
+        let msg = format!(
+            "division by zero in {} ({at}: `{written}` on {})\n",
+            self.ir_fn.name,
+            self.lowerer.prog.types.display_ty(ty),
+        );
+        self.trap_if(is_zero, &msg);
+    }
+
     /// A std.bits shift or rotation of `x` by `n` (see `std/bits.str`).
     fn lower_bits(&mut self, op: BitsOp, x: &TypedExpr, n: &TypedExpr) -> VReg {
         let xv = self.lower_scalar(x);
@@ -2864,8 +3018,14 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         let overflowed = self.new_vreg(IrTy::I64);
         self.emit(Instr::BinOp { dst: overflowed, op: BinaryOp::Eq, lhs: src, rhs: lowest, ty: IrTy::I64, signed: true });
         let file = self.source_path.rsplit(['/', '\\']).next().unwrap_or("");
+        // The line of the statement the `-` is in.
+        let at = match (file.is_empty(), self.last_pos) {
+            (false, Some((_, line, _))) => format!("{file}:{line}"),
+            (true, Some((_, line, _))) => format!("line {line}"),
+            (_, None) => file.to_string(),
+        };
         let msg = format!(
-            "integer overflow in {} ({file}: unary `-` on {}); write `0 -% x` if it is meant to wrap\n",
+            "integer overflow in {} ({at}: unary `-` on {}); write `0 -% x` if it is meant to wrap\n",
             self.ir_fn.name,
             self.lowerer.prog.types.display_ty(ty),
         );
@@ -3515,182 +3675,24 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                         dst: dst_addr,
                         size: sz,
                     });
-                } else {
+                } else if *len > 0 {
+                    // The first element is written, and the rest are copies of what is written
+                    // so far, each copy as large as all before it: 65,536 bytes are 16 block
+                    // copies, where a loop loaded and stored each element by itself (BUG 335).
                     let esz = self.lowerer.prog.types.size_of(&val.ty);
-                    let base_slot = self.new_slot(8, 8);
-                    let base_slot_addr = self.new_vreg(IrTy::I64);
-                    self.emit(Instr::SlotAddr {
-                        dst: base_slot_addr,
-                        slot: base_slot,
-                    });
-                    self.emit(Instr::Store {
-                        addr: base_slot_addr,
-                        val: dst_addr,
-                        size: MemSize::B8,
-                    });
-
-                    let i_slot = self.new_slot(8, 8);
-                    let is_agg = val.ty.is_aggregate();
-                    let v_slot = self.new_slot(8, 8);
-                    let msz = if is_agg { MemSize::B8 } else { IrLowerer::mem_size_of(&val.ty) };
-
-                    let start_idx = if is_agg {
+                    if val.ty.is_aggregate() {
                         self.lower_expr_into(val, dst_addr);
-                        1i64
                     } else {
                         let v = self.lower_scalar(val);
-                        let vsa = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::SlotAddr {
-                            dst: vsa,
-                            slot: v_slot,
-                        });
-                        self.emit(Instr::Store {
-                            addr: vsa,
-                            val: v,
-                            size: msz,
-                        });
-                        0i64
-                    };
-
-                    if (start_idx as usize) < *len {
-                        let init_i = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::ConstInt {
-                            dst: init_i,
-                            val: start_idx,
-                        });
-                        let isa0 = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::SlotAddr {
-                            dst: isa0,
-                            slot: i_slot,
-                        });
-                        self.emit(Instr::Store {
-                            addr: isa0,
-                            val: init_i,
-                            size: MemSize::B8,
-                        });
-
-                        let cond_bb = self.new_block();
-                        let body_bb = self.new_block();
-                        let exit_bb = self.new_block();
-                        self.set_term(Terminator::Jump(cond_bb));
-                        self.cur_bb = cond_bb;
-
-                        let isa1 = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::SlotAddr {
-                            dst: isa1,
-                            slot: i_slot,
-                        });
-                        let iv = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::Load {
-                            dst: iv,
-                            addr: isa1,
-                            size: MemSize::B8,
-                            signed: true,
-                        });
-                        let lim = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::ConstInt {
-                            dst: lim,
-                            val: *len as i64,
-                        });
-                        let cmp = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::BinOp {
-                            dst: cmp,
-                            op: BinaryOp::Lt,
-                            lhs: iv,
-                            rhs: lim,
-                            ty: IrTy::I64,
-                            signed: true,
-                        });
-                        self.set_term(Terminator::Branch {
-                            cond: cmp,
-                            then_bb: body_bb,
-                            else_bb: exit_bb,
-                        });
-
-                        self.cur_bb = body_bb;
-                        let bsa = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::SlotAddr {
-                            dst: bsa,
-                            slot: base_slot,
-                        });
-                        let base = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::Load {
-                            dst: base,
-                            addr: bsa,
-                            size: MemSize::B8,
-                            signed: false,
-                        });
-                        let isa2 = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::SlotAddr {
-                            dst: isa2,
-                            slot: i_slot,
-                        });
-                        let iv2 = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::Load {
-                            dst: iv2,
-                            addr: isa2,
-                            size: MemSize::B8,
-                            signed: true,
-                        });
-                        let off = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::MulImm {
-                            dst: off,
-                            src: iv2,
-                            imm: esz as i32,
-                        });
-                        let eaddr = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::BinOp {
-                            dst: eaddr,
-                            op: BinaryOp::Add,
-                            lhs: base,
-                            rhs: off,
-                            ty: IrTy::I64,
-                            signed: false,
-                        });
-                        if is_agg {
-                            self.emit(Instr::MemCopy {
-                                dst: eaddr,
-                                src: base,
-                                size: esz,
-                            });
-                        } else {
-                            let vsa2 = self.new_vreg(IrTy::I64);
-                            self.emit(Instr::SlotAddr {
-                                dst: vsa2,
-                                slot: v_slot,
-                            });
-                            let v_ty = IrLowerer::ir_ty_of(&val.ty);
-                            let v_loaded = self.new_vreg(v_ty);
-                            self.emit(Instr::Load {
-                                dst: v_loaded,
-                                addr: vsa2,
-                                size: msz,
-                                signed: val.ty.is_signed(),
-                            });
-                            self.emit(Instr::Store {
-                                addr: eaddr,
-                                val: v_loaded,
-                                size: msz,
-                            });
-                        }
-                        let next_i = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::AddImm {
-                            dst: next_i,
-                            src: iv2,
-                            imm: 1,
-                        });
-                        let isa3 = self.new_vreg(IrTy::I64);
-                        self.emit(Instr::SlotAddr {
-                            dst: isa3,
-                            slot: i_slot,
-                        });
-                        self.emit(Instr::Store {
-                            addr: isa3,
-                            val: next_i,
-                            size: MemSize::B8,
-                        });
-                        self.set_term(Terminator::Jump(cond_bb));
-                        self.cur_bb = exit_bb;
+                        self.emit(Instr::Store { addr: dst_addr, val: v, size: IrLowerer::mem_size_of(&val.ty) });
+                    }
+                    let mut done = 1usize;
+                    while done < *len {
+                        let more = done.min(*len - done);
+                        let at = self.new_vreg(IrTy::I64);
+                        self.emit(Instr::AddImm { dst: at, src: dst_addr, imm: (done * esz) as i64 });
+                        self.emit(Instr::MemCopy { dst: at, src: dst_addr, size: more * esz });
+                        done += more;
                     }
                 }
             }
@@ -4227,8 +4229,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 let r = self.lower_scalar(right);
                 let op_ty = IrLowerer::ir_ty_of(&left.ty);
                 let d = self.new_vreg(ir_ty);
-                if self.lowerer.debug_checks && *op == BinaryOp::Div {
-                    self.emit_overflow_check(*op, l, r, d, &expr.ty, *line, "/");
+                if self.lowerer.debug_checks && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                    let written = if *op == BinaryOp::Div { "/" } else { "%" };
+                    self.emit_zero_divisor_check(r, &expr.ty, *line, written);
+                    self.emit_overflow_check(*op, l, r, d, &expr.ty, *line, written);
                 }
                 if self.lowerer.debug_checks && matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
                     let written = if *op == BinaryOp::Shl { "<<" } else { ">>" };
@@ -4831,8 +4835,8 @@ struct StepDesc {
 const PLAN_SPLIT: usize = 64;
 const PLAN_INLINE: usize = 16;
 
-/// How a value of `ty` is compared and hashed (BOOTSTRAP_STD.md, "A comparison plan in each
-/// description"), and whether that is one run over all its bytes.
+/// How a value of `ty` is compared and hashed, the plan its type description carries (REFERENCE.md
+/// §5), and whether that is one run over all its bytes.
 fn plan_of(types: &TypeTable, ty: &Ty) -> (Vec<StepDesc>, bool) {
     let mut raw = Vec::new();
     collect_steps(types, ty, 0, &mut raw);

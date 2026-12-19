@@ -18,6 +18,8 @@ use std.sync
 use std.utf8
 use std.vec
 test use std.str as s
+test use std.time
+test use std.testing
 
 // The command line goes to Windows as UTF-16, as paths do in std.fs: Strata text is UTF-8.
 // STARTUPINFOW has the same 104-byte layout as STARTUPINFOA.
@@ -43,6 +45,18 @@ extern "kernel32.dll" fn CreatePipe(
     size: u32,
 ) -> i32
 extern "kernel32.dll" fn SetHandleInformation(handle: ?*u8, mask: u32, flags: u32) -> i32
+extern "kernel32.dll" fn GetHandleInformation(handle: ?*u8, flags: ?*u32) -> i32
+extern "kernel32.dll" fn InitializeProcThreadAttributeList(list: ?*u8, count: u32, flags: u32, size: ?*u64) -> i32
+extern "kernel32.dll" fn UpdateProcThreadAttribute(
+    list: ?*u8,
+    flags: u32,
+    attribute: u64,
+    value: ?*u8,
+    size: u64,
+    previous: ?*u8,
+    returned: ?*u64,
+) -> i32
+extern "kernel32.dll" fn DeleteProcThreadAttributeList(list: ?*u8)
 extern "kernel32.dll" fn GetStdHandle(n_std_handle: i32) -> ?*u8
 extern "kernel32.dll" fn ReadFile(
     handle: ?*u8,
@@ -75,6 +89,8 @@ let HANDLE_FLAG_INHERIT: u32 = 1
 let STARTF_USESTDHANDLES: u64 = 0x100
 let CREATE_SUSPENDED: u32 = 0x4
 let CREATE_UNICODE_ENVIRONMENT: u32 = 0x400
+let EXTENDED_STARTUPINFO_PRESENT: u32 = 0x80000
+let PROC_THREAD_ATTRIBUTE_HANDLE_LIST: u64 = 0x20002
 // The exit code of a child that was killed.
 let KILLED: u32 = 1
 
@@ -479,9 +495,10 @@ fn launch(line: *u16, dir: ?*u16, env: ?*u16, how: [3]Stdio) -> Child ! ProcErr 
         close_mine(&child)
         return err(ProcErr.PipeFailed)
     }
-    // STARTUPINFOW (104 bytes): cb = 104, dwFlags at offset 60 (the high half of si[7]),
-    // hStdInput at si[10], hStdOutput at si[11], hStdError at si[12].
-    var si: [13]u64 = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // STARTUPINFOEXW (112 bytes), a STARTUPINFOW (104 bytes) and then the list of attributes at
+    // si[13]: cb at si[0], dwFlags at offset 60 (the high half of si[7]), hStdInput at si[10],
+    // hStdOutput at si[11], hStdError at si[12].
+    var si: [14]u64 = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     si[7] = STARTF_USESTDHANDLES << 32
     si[10] = e.theirs[0] as u64
     si[11] = e.theirs[1] as u64
@@ -491,7 +508,44 @@ fn launch(line: *u16, dir: ?*u16, env: ?*u16, how: [3]Stdio) -> Child ! ProcErr 
     if env != null {
         flags = flags | CREATE_UNICODE_ENVIRONMENT
     }
-    let started = CreateProcessW(null, line, null, null, 1, flags, env, dir, (&si[0]) as *u8, (&pi) as *u8)
+    // The child is given its three streams and no other handle (BUG 316). Left to itself Windows
+    // passes on every inheritable handle of the process, and among them the pipe ends another
+    // thread has made for a child it is starting, which then stay open for as long as this child
+    // lives. Windows takes each handle once, and only one that may be inherited.
+    var pass: [3]?*u8 = [null, null, null]
+    var passed: i64 = 0
+    loop i in 0..3 {
+        let h = e.theirs[i]
+        var info: u32 = 0
+        if h == null || GetHandleInformation(h, &info) == 0 || (info & HANDLE_FLAG_INHERIT) == 0 {
+            continue
+        }
+        var listed = false
+        loop k in 0..passed {
+            if pass[k] == h { listed = true }
+        }
+        if !listed {
+            pass[passed] = h
+            passed += 1
+        }
+    }
+    var attrs: [32]u64 = [0; 32]
+    var attrs_size: u64 = 256
+    var started: i32 = 0
+    if passed > 0 && InitializeProcThreadAttributeList((&attrs[0]) as *u8, 1, 0, &attrs_size) != 0 {
+        if UpdateProcThreadAttribute((&attrs[0]) as *u8, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, (&pass[0]) as *u8, (passed * 8) as u64, null, null) != 0 {
+            si[0] = 112
+            si[13] = (&attrs[0]) as u64
+            started = CreateProcessW(null, line, null, null, 1, flags | EXTENDED_STARTUPINFO_PRESENT, env, dir, (&si[0]) as *u8, (&pi) as *u8)
+            si[0] = 104
+        }
+        DeleteProcThreadAttributeList((&attrs[0]) as *u8)
+    }
+    if started == 0 {
+        // No stream of the child's can be named in a list, or Windows would not take the list:
+        // started with every inheritable handle, as a program with no list is.
+        started = CreateProcessW(null, line, null, null, 1, flags, env, dir, (&si[0]) as *u8, (&pi) as *u8)
+    }
     // The child has its own copies of its ends now.
     close_ends(&e)
     if started == 0 {
@@ -757,16 +811,20 @@ fn feed(f: *Feed) -> u32 {
     return 0
 }
 
-// A child killed when it runs past its limit.
+// A child killed, with what it started, when they run past the limit. The limit is on what
+// `capture` waits for, which is `over`: the child's output and errors read to their ends and
+// its input written. The child ending is not that (BUG 315): a process it started may hold the
+// pipes for as long as it likes.
 type Watch = {
     child: *Child,
     ms: i64,
+    over: sync.Event = sync.Event {},
     killed: bool = false,
 }
 
 fn watch(w: *Watch) -> u32 {
     let limit = if w.ms >= 0xFFFFFFFE { 0xFFFFFFFE } else { w.ms }
-    if WaitForSingleObject(w.child.h_process, limit as u32) == WAIT_TIMEOUT {
+    if !w.over.wait_ms(limit as u32) {
         w.child.kill() catch { return 1 }
         w.killed = true
     }
@@ -801,6 +859,7 @@ up fn Command.capture(c: *Command, input: str, limit_ms: i64, arena: mem.Allocat
     te.join()
     tf.join()
     if limit_ms > 0 {
+        w.over.set()
         tw.join()
     }
     let code = try child.wait()
@@ -837,61 +896,10 @@ up fn capture(cmd: str, arena: mem.Allocator) -> Output ! ProcErr {
 // Tests
 // =================================================================================
 
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
-
 test "proc spawn and exit code" {
     let rc = run("cmd.exe /c exit 7") catch -1
-    outln_i64(rc)
-    assert(same_text(printed(), "7\n"))
+    testing.outln_i64(rc)
+    assert(testing.same_text(testing.printed(), "7\n"))
 }
 
 // The error `r` ended with, or null when it succeeded.
@@ -905,7 +913,7 @@ test fn run_cap(arena: *mem.Arena) -> void ! ProcErr {
     assert(out.exit_code == 0)
     let trimmed = s.trim(out.stdout)
     assert(s.eq(trimmed, "hello_from_pipe"))
-    outln(trimmed)
+    testing.outln(trimmed)
     return ok()
 }
 
@@ -913,7 +921,7 @@ test "proc capture stdout pipe" {
     var arena = mem.Arena.pages(8192)
     defer arena.destroy()
     assert(error_of(run_cap(&arena)) == null)
-    assert(same_text(printed(), "hello_from_pipe\n"))
+    assert(testing.same_text(testing.printed(), "hello_from_pipe\n"))
 }
 
 test "a command line keeps every argument whole" {
@@ -998,4 +1006,51 @@ test "a command that cannot be given to Windows is refused" {
         0
     }
     assert(refused)
+}
+
+test "bug316 a child is given its streams and no other handle" {
+    // An inheritable pipe end, as a thread starting a child of its own holds one for a moment.
+    var sa: [3]u64 = [24, 0, 1]
+    var r: ?*u8 = null
+    var w: ?*u8 = null
+    assert(CreatePipe(&r, &w, (&sa[0]) as *u8, 0) != 0)
+    opened(2)
+    let _ = SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0)
+    // A child that lives three seconds, were it left to.
+    var a: [3]str = ["cmd.exe", "/c", "ping -n 4 127.0.0.1 >nul"]
+    var c = Command { args: a[0..3], stdin: Stdio.Discard, stdout: Stdio.Discard, stderr: Stdio.Discard }
+    var child = c.spawn() catch { return }
+    // With this side's end closed the pipe is at its end, unless the child holds the end too.
+    let _ = shut(w)
+    let from = time.now_ns()
+    var byte: [1]u8 = [0]
+    var got: u32 = 0
+    let _ = ReadFile(r, &byte[0], 1, &got, null)
+    let waited_ms = (time.now_ns() - from) / 1000000
+    let _ = shut(r)
+    child.kill() catch { assert(false) }
+    let _ = child.wait() catch { -1 }
+    assert(got == 0)
+    assert(waited_ms < 1000)
+}
+
+test "bug315 the limit holds for a process the child leaves running" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    // cmd ends at once; the ping it started holds the output for seven seconds more.
+    var a: [3]str = ["cmd.exe", "/c", "echo started& start /b ping -n 8 127.0.0.1 >nul"]
+    var c = Command { args: a[0..3] }
+    let from = time.now_ns()
+    let o = capture_of(&c, "", 1000, &arena)
+    let ms = (time.now_ns() - from) / 1000000
+    assert(o.timed_out)
+    assert(s.eq(s.trim(o.stdout), "started"))
+    assert(ms >= 900 && ms < 4000)
+    // One that is over before its limit is not killed, and is not waited on.
+    var quick: [3]str = ["cmd.exe", "/c", "echo hi"]
+    c.args = quick[0..3]
+    let from2 = time.now_ns()
+    let q = capture_of(&c, "", 5000, &arena)
+    assert(!q.timed_out && q.exit_code == 0 && s.eq(s.trim(q.stdout), "hi"))
+    assert((time.now_ns() - from2) / 1000000 < 3000)
 }

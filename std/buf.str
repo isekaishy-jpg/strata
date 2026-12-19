@@ -1,5 +1,5 @@
 //! Growable contiguous streaming byte buffer (`ByteBuf`) for network & IPC framing.
-//! Automatically compacts consumed prefix space before growing, keeping `buf_peek()`
+//! Automatically compacts consumed prefix space before growing, keeping `peek()`
 //! a zero-copy contiguous `[]u8` slice ready for protocol parsers.
 
 use std.mem
@@ -14,6 +14,9 @@ up type ByteBuf = {
     tail: i64,
     cap: i64,
     alloc: mem.Allocator,
+    // How many of the held bytes `read_line` has looked through and found no line end in:
+    // the next look starts after them (BUG 296).
+    scanned: i64 = 0,
 }
 
 /// A new `ByteBuf` with at least `initial_cap` bytes (minimum 64), from `alloc`, which must
@@ -32,6 +35,7 @@ up fn ByteBuf.free(b: *ByteBuf) {
         b.head = 0
         b.tail = 0
         b.cap = 0
+        b.scanned = 0
     }
 }
 
@@ -39,6 +43,7 @@ up fn ByteBuf.free(b: *ByteBuf) {
 up fn ByteBuf.clear(b: *ByteBuf) {
     b.head = 0
     b.tail = 0
+    b.scanned = 0
 }
 
 up fn ByteBuf.len(b: *ByteBuf) -> i64 {
@@ -99,8 +104,16 @@ up fn ByteBuf.write(b: *ByteBuf, data: []u8) {
     if data.len <= 0 {
         return
     }
+    // `data` may be a view of this buffer (`b.write(b.peek())`). Making room moves the held
+    // bytes, and may give their block back, so such a view is found again from where it lay
+    // among them.
+    let base = b.ptr as u64
+    let at = data.ptr as u64
+    let inside = b.cap > 0 && at >= base && at < base + (b.cap as u64)
+    let from_head = (at -% base) as i64 - b.head
     buf_reserve(b, data.len)
-    mem.copy_bytes(&b.ptr[b.tail], data.ptr, data.len)
+    let src = if inside { &b.ptr[b.head + from_head] } else { data.ptr }
+    mem.copy_bytes(&b.ptr[b.tail], src, data.len)
     b.tail += data.len
 }
 
@@ -118,7 +131,7 @@ up fn ByteBuf.write_byte(b: *ByteBuf, byte: u8) {
     b.tail += 1
 }
 
-/// Discard `n` bytes from the front of `b` (clamped to `buf_len(b)`).
+/// Discard `n` bytes from the front of `b` (clamped to `b.len()`).
 up fn ByteBuf.consume(b: *ByteBuf, n: i64) {
     if n <= 0 {
         return
@@ -130,6 +143,7 @@ up fn ByteBuf.consume(b: *ByteBuf, n: i64) {
     } else {
         b.head += n
     }
+    b.scanned = if n >= b.scanned { 0 } else { b.scanned - n }
 }
 
 /// Read up to `dst.len` bytes from the front of `b` into `dst`, consuming them.
@@ -149,7 +163,9 @@ up fn ByteBuf.read(b: *ByteBuf, dst: []u8) -> i64 {
 /// into `arena`, consume it from `b`, and return it; null when no whole line is buffered yet.
 up fn ByteBuf.read_line(b: *ByteBuf, arena: mem.Allocator) -> ?str {
     let view = b.peek()
-    var i: i64 = 0
+    // What an earlier call looked through holds no line end: a line that arrives in pieces is
+    // looked through once, not once for every piece.
+    var i: i64 = b.scanned
     loop i < view.len {
         if view[i] == '\n' {
             var line_len = i
@@ -166,63 +182,13 @@ up fn ByteBuf.read_line(b: *ByteBuf, arena: mem.Allocator) -> ?str {
         }
         i += 1
     }
+    b.scanned = view.len
     return null
 }
 
 // =================================================================================
 // Tests
 // =================================================================================
-
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
 
 test "buf" {
     var arena = mem.Arena.pages(8192)
@@ -267,6 +233,60 @@ test "buf" {
     assert(b.len() == 200 - 40)
     assert(b.cap >= 160)
 
-    outln("buf_ok")
-    assert(same_text(printed(), "buf_ok\n"))
+    testing.outln("buf_ok")
+    assert(testing.same_text(testing.printed(), "buf_ok\n"))
+}
+
+test "bug285 a byte buffer appends a view of itself" {
+    // Growing: 60 bytes held in a block of 64, which is given back.
+    var b = ByteBuf.new(&testing.alloc, 64)
+    defer b.free()
+    loop i in 0..60 { b.write_byte((i + 1) as u8) }
+    b.write(b.peek())
+    assert(b.len() == 120)
+    let all = b.peek()
+    loop i in 0..120 { assert(all[i] == ((i % 60) + 1) as u8) }
+
+    // Moving down in place: 40 bytes held at the end of a block of 64, of which 30 are added.
+    var c = ByteBuf.new(&testing.alloc, 64)
+    defer c.free()
+    loop i in 0..60 { c.write_byte((i + 1) as u8) }
+    c.consume(20)
+    let held = c.peek()
+    assert(c.write_str(held.ptr[10..40]) == 30)
+    assert(c.len() == 70)
+    let got = c.peek()
+    loop i in 0..40 { assert(got[i] == (i + 21) as u8) }
+    loop i in 0..30 { assert(got[40 + i] == (i + 31) as u8) }
+}
+
+test "bug296 a line that arrives in pieces is looked through once" {
+    var arena = mem.Arena.pages(1 << 16)
+    defer arena.destroy()
+    var b = ByteBuf.new(&testing.alloc, 64)
+    defer b.free()
+    // No line end yet, however often it is asked for: what was looked through is remembered.
+    loop i in 0..50 {
+        b.write_str("abcdefghij")
+        assert(b.read_line(&arena) == null)
+        assert(b.scanned == b.len())
+    }
+    // Taking some off the front moves what is remembered with it.
+    b.consume(100)
+    assert(b.scanned == 400 && b.len() == 400)
+    b.write_str("end\r\nnext")
+    let line = b.read_line(&arena)
+    assert(line != null && line.len == 403 && sutil.eq(line[400..403], "end"))
+    assert(b.scanned == 0 && sutil.eq(b.peek_str(), "next"))
+    assert(b.read_line(&arena) == null && b.scanned == 4)
+    b.write_str("\none\ntwo\n")
+    let a1 = b.read_line(&arena)
+    let a2 = b.read_line(&arena)
+    let a3 = b.read_line(&arena)
+    assert(a1 != null && sutil.eq(a1, "next") && a2 != null && sutil.eq(a2, "one") && a3 != null && sutil.eq(a3, "two"))
+    assert(b.read_line(&arena) == null && b.is_empty())
+    b.write_str("left")
+    assert(b.read_line(&arena) == null && b.scanned == 4)
+    b.clear()
+    assert(b.scanned == 0)
 }

@@ -19,73 +19,59 @@ pub struct BenchReport {
     pub max_ms: f64,
 }
 
-pub fn run_benchmark(
-    entry_file: &Path,
-    std_dir: Option<PathBuf>,
-    runs: usize,
-) -> Result<BenchReport, String> {
-    let runs = runs.max(1);
+/// Build `entry_file` as a program and measure it: `strata bench`'s report for a file that
+/// belongs to no project.
+pub fn run_benchmark(entry_file: &Path, std_dir: Option<PathBuf>, runs: usize) -> Result<BenchReport, String> {
     let t0 = Instant::now();
     let out = compile_file(entry_file, std_dir).map_err(|e| e.to_string())?;
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    measure(entry_file, compile_ms, out.obj.text.len(), out.obj.fn_symbols.len(), &out.link.exe_bytes, runs)
+}
 
-    let stem = entry_file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("bench");
-    let exe_path = std::env::temp_dir().join(format!(
-        "strata_bench_{}_{}.exe",
-        stem,
-        std::process::id()
-    ));
-    fs::write(&exe_path, &out.link.exe_bytes)
-        .map_err(|e| format!("failed to write {}: {e}", exe_path.display()))?;
-
-    // 1 warmup run (also verifies exit code == 0)
-    let warm = Command::new(&exe_path)
-        .output()
-        .map_err(|e| format!("failed to execute benchmark: {e}"))?;
-    if !warm.status.success() {
-        let _ = fs::remove_file(&exe_path);
-        return Err(format!(
-            "benchmark exited with non-zero status: {:?}",
-            warm.status.code()
-        ));
-    }
-
-    let mut samples_ms = Vec::with_capacity(runs);
-    for _ in 0..runs {
-        let s = Instant::now();
-        let res = Command::new(&exe_path)
-            .output()
-            .map_err(|e| format!("failed to execute benchmark: {e}"))?;
-        let elapsed = s.elapsed().as_secs_f64() * 1000.0;
-        if !res.status.success() {
-            let _ = fs::remove_file(&exe_path);
-            return Err(format!(
-                "benchmark exited with non-zero status: {:?}",
-                res.status.code()
-            ));
-        }
-        samples_ms.push(elapsed);
-    }
-    let _ = fs::remove_file(&exe_path);
-
-    samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let min_ms = samples_ms[0];
-    let max_ms = samples_ms[samples_ms.len() - 1];
-    let median_ms = samples_ms[samples_ms.len() / 2];
-
+/// The report for a program already built: `exe` run once to warm up and then `runs` times
+/// (at least once). A run that does not end with status 0 ends the benchmark.
+pub fn measure(input: &Path, compile_ms: f64, text_bytes: usize, fn_count: usize, exe: &[u8], runs: usize) -> Result<BenchReport, String> {
+    let runs = runs.max(1);
+    let mut samples = timed_runs(input, exe, runs)?;
+    samples.sort_by(f64::total_cmp);
     Ok(BenchReport {
         compile_ms,
-        text_bytes: out.obj.text.len(),
-        exe_bytes: out.link.exe_bytes.len(),
-        fn_count: out.obj.fn_symbols.len(),
+        text_bytes,
+        exe_bytes: exe.len(),
+        fn_count,
         runs,
-        min_ms,
-        median_ms,
-        max_ms,
+        min_ms: samples[0],
+        median_ms: samples[samples.len() / 2],
+        max_ms: samples[samples.len() - 1],
     })
+}
+
+/// Run a built program once to warm up, then `runs` times, and return how long each of those
+/// took in milliseconds.
+fn timed_runs(input: &Path, exe: &[u8], runs: usize) -> Result<Vec<f64>, String> {
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("bench");
+    let exe_path = std::env::temp_dir().join(format!("strata_bench_{stem}_{}.exe", std::process::id()));
+    fs::write(&exe_path, exe).map_err(|e| format!("failed to write {}: {e}", exe_path.display()))?;
+    let mut samples = Vec::with_capacity(runs);
+    let mut outcome = Ok(());
+    for run in 0..=runs {
+        let started = Instant::now();
+        let output = Command::new(&exe_path).output();
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        match output {
+            Err(e) => outcome = Err(format!("failed to execute benchmark: {e}")),
+            Ok(output) if !output.status.success() => {
+                outcome = Err(format!("benchmark exited with non-zero status: {:?}", output.status.code()));
+            }
+            Ok(_) if run > 0 => samples.push(elapsed),
+            Ok(_) => {}
+        }
+        if outcome.is_err() {
+            break;
+        }
+    }
+    let _ = fs::remove_file(&exe_path);
+    outcome.map(|()| samples)
 }
 
 pub fn format_report(name: &str, r: &BenchReport) -> String {

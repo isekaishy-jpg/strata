@@ -214,8 +214,6 @@ pub enum Args {
     Type,
     /// A struct type and one of its fields' names: `offsetof(S, len)`.
     TypeAndField,
-    /// A struct type and a field's number: `field_name(S, 0)`.
-    TypeAndIndex,
     /// Values of these types.
     Values(&'static [Param]),
     /// What the `std` function declares.
@@ -492,7 +490,17 @@ pub fn global_named(name: &str) -> Option<&'static Def> {
 
 /// The built-in that is `module`'s function `name`, for one a `std` module declares.
 pub fn in_module(module: &str, name: &str) -> Option<&'static Def> {
+    if !provides_for(module) {
+        return None;
+    }
     TABLE.iter().find(|d| d.module == Some(module) && d.name == name)
+}
+
+/// Whether any built-in belongs to the `std` module named `module`. Every call of a function
+/// asks, and for nearly every module the answer is no: one lookup, not a pass over the table.
+pub fn provides_for(module: &str) -> bool {
+    static MODULES: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    MODULES.get_or_init(|| TABLE.iter().filter_map(|d| d.module).collect()).contains(module)
 }
 
 /// The entry for a built-in.

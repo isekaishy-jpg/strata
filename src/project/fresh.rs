@@ -54,7 +54,8 @@ pub fn is_fresh(output: &Path, key: u64) -> bool {
                 key_matches
             }
             "output" => {
-                output_matches = hash_of(output).is_some() && hash_of(output) == parse_hash(rest);
+                // Read and hashed once.
+                output_matches = hash_of(output).is_some_and(|now| Some(now) == parse_hash(rest));
                 output_matches
             }
             "file" => match rest.split_once(' ') {

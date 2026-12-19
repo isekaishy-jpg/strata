@@ -55,6 +55,10 @@ pub struct LoadedModule {
     /// In a file's own test build, the module of its tests (REFERENCE.md §11) names the module of
     /// the rest of the file, whose items it sees, private ones too.
     pub tests_of: Option<ModuleId>,
+    /// Whether the module is the program's own code and not a library's: the entry file, a
+    /// file checked beside it, or a file in the program's folder that is no library's module.
+    /// A variable never read is reported in these (BUG 330).
+    pub own: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +116,9 @@ pub struct ModuleLoader<'a> {
     /// The test entry's tests, set aside while the rest of its file loads: its module's id, the
     /// test items, and whether the file has an `assert`.
     set_aside: Option<(ModuleId, ModuleAst, bool)>,
+    /// Files to load with the entry file, and those of them loaded.
+    more: Vec<PathBuf>,
+    beside: Vec<PathBuf>,
     /// The test entry's file: its tests are set aside when it loads.
     test_entry: Option<PathBuf>,
 }
@@ -169,6 +176,8 @@ impl<'a> ModuleLoader<'a> {
             reflect: None,
             set_aside: None,
             test_entry: None,
+            more: Vec::new(),
+            beside: Vec::new(),
         }
     }
 
@@ -177,6 +186,13 @@ impl<'a> ModuleLoader<'a> {
     /// so that an import means the same whichever of its files a build starts from.
     pub fn with_root(mut self, root: PathBuf) -> Self {
         self.root_dir = root;
+        self
+    }
+
+    /// Load these files with the entry file, each read once whatever imports it: the modules
+    /// of a kit, checked together (BUG 349).
+    pub fn with_more(mut self, more: Vec<PathBuf>) -> Self {
+        self.more = more;
         self
     }
 
@@ -203,9 +219,31 @@ impl<'a> ModuleLoader<'a> {
             self.load_tests(path, file_id)?
         } else {
             let id = self.load_file(path, "main", Span::default(), "", ast)?;
+            for file in std::mem::take(&mut self.more) {
+                let canon = locate::identity(&file).map_err(|e| {
+                    Diagnostic::new(Span::default(), file.display().to_string(), format!("failed to open source file: {e}"))
+                })?;
+                let name = canon.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "main".to_string());
+                self.load_file(&canon, &name, Span::default(), "", None)?;
+                self.beside.push(canon);
+            }
             self.load_reflect()?;
             id
         };
+        // The program's own modules: the entry, the files loaded beside it, and those in the
+        // program's folder that no library names.
+        let root = locate::identity(&self.root_dir).unwrap_or_else(|_| self.root_dir.clone());
+        let own: Vec<ModuleId> = self
+            .loaded
+            .values()
+            .filter(|m| m.id == entry_id || self.beside.contains(&m.path) || (m.path.starts_with(&root) && self.library_name(&m.path).is_none()))
+            .map(|m| m.id)
+            .collect();
+        for id in own {
+            if let Some(m) = self.loaded.get_mut(&id) {
+                m.own = true;
+            }
+        }
 
         // Re-index modules in topological order so dependencies always have smaller IDs
         let mut old_to_new = HashMap::new();
@@ -323,7 +361,7 @@ impl<'a> ModuleLoader<'a> {
             "std" => Some(libs.map(|l| (l.std.as_path(), 1))),
             // A kit of the workspace or the store is a folder of its own; a shipped kit is a
             // folder inside the toolchain's.
-            // A megakit's member is a kit named `<megakit>.<member>` (MEGAKITS.md), its modules
+            // A megakit's member is a kit named `<megakit>.<member>` (SPEC.md), its modules
             // `kit.<megakit>.<member>.<module>`.
             "kit" => Some(libs.map(|l| {
                 let member = (segments.len() >= 4).then(|| format!("{}.{}", segments[1], segments[2]));
@@ -498,6 +536,7 @@ impl<'a> ModuleLoader<'a> {
                 replaced_symbol_imports: resolved.replaced_symbol_imports,
                 relifts: resolved.relifts,
                 tests_of: None,
+                own: false,
             },
         );
 
@@ -554,6 +593,7 @@ impl<'a> ModuleLoader<'a> {
                 replaced_symbol_imports: resolved.replaced_symbol_imports,
                 relifts: resolved.relifts,
                 tests_of: Some(file_module),
+                own: true,
             },
         );
         Ok(id)

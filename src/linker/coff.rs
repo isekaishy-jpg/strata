@@ -214,16 +214,18 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
     let mut data_relocs: Vec<[u8; 10]> = Vec::new();
     let mut tls_relocs: Vec<[u8; 10]> = Vec::new();
     for (gi, g) in obj.globals.iter().enumerate() {
-        let Some(sid) = g.init_str else { continue };
-        let (section, off) = global_sections[gi];
-        let mut entry = [0u8; 10];
-        entry[0..4].copy_from_slice(&off.to_le_bytes());
-        entry[4..8].copy_from_slice(&str_sym_idx[sid].to_le_bytes());
-        entry[8..10].copy_from_slice(&IMAGE_REL_AMD64_ADDR64.to_le_bytes());
-        match section {
-            2 => rdata_relocs.push(entry),
-            6 => tls_relocs.push(entry),
-            _ => data_relocs.push(entry),
+        // The one at its start, and those held further in (an array's, a record's).
+        for (at, sid) in g.init_str.map(|sid| (0, sid)).into_iter().chain(g.init_strs.iter().copied()) {
+            let (section, off) = global_sections[gi];
+            let mut entry = [0u8; 10];
+            entry[0..4].copy_from_slice(&(off + at as u32).to_le_bytes());
+            entry[4..8].copy_from_slice(&str_sym_idx[sid].to_le_bytes());
+            entry[8..10].copy_from_slice(&IMAGE_REL_AMD64_ADDR64.to_le_bytes());
+            match section {
+                2 => rdata_relocs.push(entry),
+                6 => tls_relocs.push(entry),
+                _ => data_relocs.push(entry),
+            }
         }
     }
     // ADDR64 relocations for words holding a function's address, such as an interface's

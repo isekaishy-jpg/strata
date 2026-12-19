@@ -4,6 +4,7 @@
 
 use std.mem
 test use std.str as sutil
+test use std.testing
 
 up type U128 = {
     lo: u64,
@@ -140,11 +141,58 @@ up fn U128.mul(a: U128, b: U128) -> U128 {
     return U128 { lo: base.lo, hi: base.hi +% cross }
 }
 
+// The 128-bit value `hi:lo` divided by `d`, where `hi < d` so that the quotient is one word:
+// the quotient and what is left over. Two steps of 32 bits against `d` moved up until its top
+// bit is set, each step's guess put right at most twice (Knuth's algorithm D for two digits).
+fn div_wide(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    let b: u64 = 0x1_0000_0000
+    let low: u64 = 0xFFFF_FFFF
+    var s: u64 = 0
+    var v = d
+    loop (v >> 63) == 0 {
+        v = v << 1
+        s += 1
+    }
+    let vn1 = v >> 32
+    let vn0 = v & low
+    let un32 = if s == 0 { hi } else { (hi << s) | (lo >> (64 - s)) }
+    let un10 = lo << s
+    let un1 = un10 >> 32
+    let un0 = un10 & low
+    var q1 = un32 / vn1
+    var rhat = un32 - q1 * vn1
+    loop q1 >= b || q1 * vn0 > ((rhat << 32) | un1) {
+        q1 -= 1
+        rhat += vn1
+        if rhat >= b { break }
+    }
+    let un21 = (un32 << 32) +% un1 -% q1 *% v
+    var q0 = un21 / vn1
+    rhat = un21 - q0 * vn1
+    loop q0 >= b || q0 * vn0 > ((rhat << 32) | un0) {
+        q0 -= 1
+        rhat += vn1
+        if rhat >= b { break }
+    }
+    let rem = ((un21 << 32) +% un0 -% q0 *% v) >> s
+    return ((q1 << 32) | q0, rem)
+}
+
 /// 128-bit unsigned division and remainder: returns `(quotient, remainder)`.
 /// Returns `(0, 0)` if `d == 0`.
 up fn U128.divmod(n: U128, d: U128) -> (U128, U128) {
     if d.is_zero() {
         return (U128.zero(), U128.zero())
+    }
+    if d.hi == 0 {
+        // By one word, which is most divisions and every digit `to_dec` writes: the high
+        // word divided first, and what is left of it with the low word after.
+        if n.hi == 0 {
+            return (U128.from_u64(n.lo / d.lo), U128.from_u64(n.lo % d.lo))
+        }
+        let q_hi = n.hi / d.lo
+        let (q_lo, rem) = div_wide(n.hi % d.lo, n.lo, d.lo)
+        return (U128 { lo: q_lo, hi: q_hi }, U128.from_u64(rem))
     }
     let c = n.cmp(d)
     if c < 0 {
@@ -153,25 +201,27 @@ up fn U128.divmod(n: U128, d: U128) -> (U128, U128) {
     if c == 0 {
         return (U128.from_u64(1), U128.zero())
     }
-
-    var q = U128.zero()
-    var r = U128.zero()
-    var bit: i64 = 127
-    loop bit >= 0 {
-        r = r.shl(1)
-        let nb = n.shr(bit as u64).lo & 1
-        r.lo = r.lo | nb
-        if r.cmp(d) >= 0 {
-            r = r.sub(d)
-            if bit >= 64 {
-                q.hi = q.hi | (1 << (bit - 64))
-            } else {
-                q.lo = q.lo | (1 << bit)
-            }
-        }
-        bit -= 1
+    // By two words: the quotient is one word. It is guessed from the divisor's top 64 bits and
+    // the dividend halved, which is right or one too large, and then put right.
+    var s: u64 = 0
+    loop ((d.hi << s) >> 63) == 0 {
+        s += 1
     }
-    return (q, r)
+    let top = d.shl(s).hi
+    let half = n.shr(1)
+    let (guess, _) = div_wide(half.hi, half.lo, top)
+    // The guess moved back by the divisor's shift, less the halving: in 128 bits, which the
+    // shift left needs.
+    var q = U128.from_u64(guess).shl(s).shr(63).lo
+    if q != 0 {
+        q -= 1
+    }
+    var r = n.sub(d.mul(U128.from_u64(q)))
+    if r.cmp(d) >= 0 {
+        q += 1
+        r = r.sub(d)
+    }
+    return (U128.from_u64(q), r)
 }
 
 fn hex_digit(v: u64) -> u8 {
@@ -220,13 +270,21 @@ up fn U128.to_dec(v: U128, arena: mem.Allocator) -> str {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ]
-    let ten = U128.from_u64(10)
+    // Nineteen digits at a time, each batch one division of the whole and then divisions of
+    // a word.
+    let batch = U128.from_u64(10000000000000000000)
     var n: i64 = 0
     var cur = v
     loop !cur.is_zero() {
-        let (q, r) = cur.divmod(ten)
-        tmp[n] = '0' + (r.lo as u8)
-        n += 1
+        let (q, r) = cur.divmod(batch)
+        var part = r.lo
+        var written: i64 = 0
+        loop part != 0 || (written < 19 && !q.is_zero()) {
+            tmp[n] = '0' + ((part % 10) as u8)
+            part /= 10
+            n += 1
+            written += 1
+        }
         cur = q
     }
     let out = mem.alloc_bytes(arena, n + 1)
@@ -382,57 +440,6 @@ up fn I128.to_hex(v: I128, arena: mem.Allocator) -> str {
 // Tests
 // =================================================================================
 
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
-
 test "u128" {
     var arena = mem.Arena.pages(8192)
     defer arena.destroy()
@@ -476,8 +483,8 @@ test "u128" {
     let back = sh.shr(100)
     assert(back.eq(one))
 
-    outln("u128_ok")
-    assert(same_text(printed(), "u128_ok\n"))
+    testing.outln("u128_ok")
+    assert(testing.same_text(testing.printed(), "u128_ok\n"))
 }
 
 test "i128 goes by the sign" {
@@ -496,4 +503,46 @@ test "i128 goes by the sign" {
     assert(t.len == 21 && t[0] == '-' && t[1] == '1' && t[20] == '6')
     let z = I128.zero().to_dec(&arena)
     assert(z.len == 1 && z[0] == '0')
+}
+
+test "bug310 a division gives back its dividend, by one word or two" {
+    // Values of every width from one generator; each quotient and remainder is checked by
+    // multiplying back: n = q * d + r with r below d.
+    var seed: u64 = 0x9E3779B97F4A7C15
+    var checked: i64 = 0
+    loop i in 0..4000 {
+        var words: [4]u64 = [0; 4]
+        loop k in 0..4 {
+            seed = seed *% 6364136223846793005 +% 1442695040888963407
+            let bits = ((seed >> 58) % 65) as u64
+            seed = seed *% 6364136223846793005 +% 1442695040888963407
+            words[k] = if bits == 0 { 0 } else { (seed >> 1) >> (64 - bits) << 1 | 1 }
+            if bits == 64 { words[k] = seed }
+        }
+        let n = U128 { hi: words[0], lo: words[1] }
+        var d = U128 { hi: if i % 2 == 0 { words[2] } else { 0 }, lo: words[3] }
+        if d.is_zero() { d.lo = 3 }
+        let (q, r) = n.divmod(d)
+        assert(r.cmp(d) < 0)
+        let back = q.mul(d).add(r)
+        assert(back.hi == n.hi && back.lo == n.lo)
+        checked += 1
+    }
+    assert(checked == 4000)
+    // The edges: the largest value by itself, by one, and by a divisor one above a word.
+    let max = U128 { hi: 0xFFFF_FFFF_FFFF_FFFF, lo: 0xFFFF_FFFF_FFFF_FFFF }
+    let (q1, r1) = max.divmod(max)
+    assert(q1.lo == 1 && q1.hi == 0 && r1.is_zero())
+    let (q2, r2) = max.divmod(U128.from_u64(1))
+    assert(q2.hi == max.hi && q2.lo == max.lo && r2.is_zero())
+    let (q3, r3) = max.divmod(U128 { hi: 1, lo: 0 })
+    assert(q3.hi == 0 && q3.lo == 0xFFFF_FFFF_FFFF_FFFF && r3.hi == 0 && r3.lo == 0xFFFF_FFFF_FFFF_FFFF)
+    let (q4, r4) = U128.from_u64(7).divmod(U128.zero())
+    assert(q4.is_zero() && r4.is_zero())
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    assert(sutil.eq(max.to_dec(&arena), "340282366920938463463374607431768211455"))
+    assert(sutil.eq((U128 { hi: 5, lo: 7766279631452241920 }).to_dec(&arena), "100000000000000000000"))
+    assert(sutil.eq(U128.from_u64(10000000000000000000).to_dec(&arena), "10000000000000000000"))
+    assert(sutil.eq(U128.from_u64(7).to_dec(&arena), "7"))
 }

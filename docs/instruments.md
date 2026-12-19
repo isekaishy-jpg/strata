@@ -1,24 +1,28 @@
-# Portable instruments and Instrument Studio
+# Portable instruments
+
+[Strata](../README.md) · [kit.synth](../kit/synth/README.md)
+
+The format of an instrument, how a score uses one, and the tools that edit them. Written for Strata `v1.8.1`.
 
 A playable sound lives in a directory. Copy the whole directory to move its voices, processing, controls and assets. The score binds to the ID inside the manifest, so renaming a directory or changing the display name preserves the binding.
 
-See [Playing and authoring performer instruments](PERFORMER.md) for bass and vocal sources, sample maps, articulations, vocoding and keyed mix processing.
+See [Playing and authoring performer instruments](performer.md) for bass and vocal sources, sample maps, articulations, vocoding and keyed mix processing.
 
 ## Native editor
 
-Build [Audio Studio](../../examples/audio_studio/README.md) with `./examples/audio_studio/build.ps1 -Check`. Use Instrument to audition the factory preview scores, change macros and save variations. Each instrument has a stable `id`. Label a macro with `macro=Rust,0.2,Edge` or a layer with `layer=Core,core.spatch,Mid body`. Keep the first field stable when relabeling. New full patch files use `SPATCH=3`. An explicit `base` selects an inherited preset. The patch name is display text. Legacy permissive loaders keep their older behavior.
+Build [Audio Studio](../examples/audio_studio/README.md) with `./examples/audio_studio/build.ps1 -Check`. Use Instrument to audition the factory preview scores, change macros and save variations. Each instrument has a stable `id`. Label a macro with `macro=Rust,0.2,Edge` or a layer with `layer=Core,core.spatch,Mid body`. Keep the first field stable when relabeling. New full patch files use `SPATCH=3`. An explicit `base` selects an inherited preset. The patch name is display text. Legacy permissive loaders keep their older behavior.
 
 | Capability | Example asset |
 | --- | --- |
-| Stack, sub, FM operators and velocity modulation | [Ratchet](factory/bass/ratchet/instrument.sinst) |
-| Multiple streamed roots, overlapping velocity zones, release samples | [Atrium Piano](factory/keys/atrium/instrument.sinst) |
-| Round robin, key zones and choke groups | [Room Kit](factory/drums/room/instrument.sinst) |
-| Coupled bow model, independent layer processing and articulation | [Rosin Ensemble](factory/strings/rosin/instrument.sinst) |
-| Grain density, jitter, position, scatter and a synchronized curve | [Vapour Choir](factory/pads/vapour/instrument.sinst) |
+| Stack, sub, FM operators and velocity modulation | [Ratchet](../kit/synth/factory/bass/ratchet/instrument.sinst) |
+| Multiple streamed roots, overlapping velocity zones, release samples | [Atrium Piano](../kit/synth/factory/keys/atrium/instrument.sinst) |
+| Round robin, key zones and choke groups | [Room Kit](../kit/synth/factory/drums/room/instrument.sinst) |
+| Coupled bow model, independent layer processing and articulation | [Rosin Ensemble](../kit/synth/factory/strings/rosin/instrument.sinst) |
+| Grain density, jitter, position, scatter and a synchronized curve | [Vapour Choir](../kit/synth/factory/pads/vapour/instrument.sinst) |
 
 ## Expressive voices
 
-See [Cinder](../../examples/audio_studio/instruments/cinder/instrument.sinst) for a complete example. Start with one layer, check pitch and velocity, then add movement and processing. Control IDs survive changes to display labels. The [implementation notes](../../docs/audio/IMPLEMENTATION.md) cover the score, device and game paths.
+See [Cinder](../examples/audio_studio/instruments/cinder/instrument.sinst) for a complete example. Start with one layer, check pitch and velocity, then add movement and processing. Control IDs survive changes to display labels.
 
 | Manifest entry | Fields in order |
 | --- | --- |
@@ -64,7 +68,7 @@ The optional Python host builds the Strata renderer, binds to loopback, and open
 
 ## Author a sound
 
-For a new variation, duplicate [Undertow II](factory/bass/undertow-ii/instrument.sinst) and assign a unique ID. For a new voice, write a local `.spatch` or use a graph. A complete small instrument using existing voices looks like this.
+For a new variation, duplicate [Undertow II](../kit/synth/factory/bass/undertow-ii/instrument.sinst) and assign a unique ID. For a new voice, write a local `.spatch` or use a graph. A complete small instrument using existing voices looks like this.
 
 ```ini
 SINSTRUMENT=1
@@ -110,9 +114,9 @@ Save UTF-8 without a BOM as `instrument.sinst`. Put one directive per line, with
 | `operator=1,0.006,0.23,0.6,0.1` | Operator number, attack, release, velocity sensitivity and keyboard scaling. |
 | `layer_fx=highpass,113,0.74,1` | Insert on this layer. Use `insert` for the whole instrument. Optional fifth and sixth fields control bypass and linking. |
 
-Layer offsets include `pitch` in cents, `cutoff` in Hz, `resonance` in Q, plus `drive`, `scan`, `spread`, `warp`, `level` and `pan`. Independent A/B scan, warp and pitch, balance, ring, phase modulation, FM levels, feedback, damping, excitation and grain controls extend the registry to 31 destinations. Check [parameters.str](parameters.str) for bounds and engine support. Multiple routes add together. Level is relative to the saved gain. A level offset of zero preserves that gain. Engine support checks catch incompatible destinations. An inaudible depth, a disconnected graph node or masking by another layer can still make a permitted route ineffective.
+Layer offsets include `pitch` in cents, `cutoff` in Hz, `resonance` in Q, plus `drive`, `scan`, `spread`, `warp`, `level` and `pan`. Independent A/B scan, warp and pitch, balance, ring, phase modulation, FM levels, feedback, damping, excitation and grain controls extend the registry to 31 destinations. Check [parameters.str](../kit/synth/parameters.str) for bounds and engine support. Multiple routes add together. Level is relative to the saved gain. A level offset of zero preserves that gain. Engine support checks catch incompatible destinations. An inaudible depth, a disconnected graph node or masking by another layer can still make a permitted route ineffective.
 
-For a playable graph see [Relay Flux](factory/keys/relay-flux/instrument.sinst). Each `node=kind,in0,in1,in2,v0,v1,v2` uses zero-based node references and −1 for absent inputs. Node kinds include param, constant, sine, saw, pulse, noise, add, mul, pm, fold, lowpass, ladder, morph, clip, pan and out. The first value of a param node selects 0 frequency, 1 amplitude envelope, 2 velocity, 3 cutoff, 4 gate, 5 filter envelope, 6 MIDI key, 7 strike, 8 resonance, 9 LFO or 10 accent. A voice applies its amplitude envelope at the output. Graphs are bounded to 64 nodes without per-note delay lines. Plan preparation allocates separate state for every potential voice.
+For a playable graph see [Relay Flux](../kit/synth/factory/keys/relay-flux/instrument.sinst). Each `node=kind,in0,in1,in2,v0,v1,v2` uses zero-based node references and −1 for absent inputs. Node kinds include param, constant, sine, saw, pulse, noise, add, mul, pm, fold, lowpass, ladder, morph, clip, pan and out. The first value of a param node selects 0 frequency, 1 amplitude envelope, 2 velocity, 3 cutoff, 4 gate, 5 filter envelope, 6 MIDI key, 7 strike, 8 resonance, 9 LFO or 10 accent. A voice applies its amplitude envelope at the output. Graphs are bounded to 64 nodes without per-note delay lines. Plan preparation allocates separate state for every potential voice.
 
 ## Keep the inserts with the instrument
 
@@ -168,19 +172,19 @@ up fn main() -> i64 {
 ```
 
 - `Library.add(directory, "instrument.sinst", &issue)` loads just one program. `scan` recursively finds manifests and rolls back that scan on failure. Load project directories into the same library with unique IDs. `Score.from_text` borrows strings from its input until the score is prepared.
-- [Undertow’s audition score](factory/bass/undertow-ii/audition.sscore) uses `BIND track "id"` and `CONTROL track layer target tick value smooth`. A layer of −1 sets an absolute macro, −2 adds a rack offset, and 0…3 adds a voice offset. Points per lane must advance in frame order. The first and last values hold outside their interval. Use smooth 0 for linear or 1 for smoothstep. Use [arrangement.Clip.place](../music/arrangement.str) to place, repeat, transpose, stretch and scale notes with their controls.
+- [Undertow’s audition score](../kit/synth/factory/bass/undertow-ii/audition.sscore) uses `BIND track "id"` and `CONTROL track layer target tick value smooth`. A layer of −1 sets an absolute macro, −2 adds a rack offset, and 0…3 adds a voice offset. Points per lane must advance in frame order. The first and last values hold outside their interval. Use smooth 0 for linear or 1 for smoothstep. Use [arrangement.Clip.place](../kit/music/arrangement.str) to place, repeat, transpose, stretch and scale notes with their controls.
 - Named tracks use gain after voice generation. Legacy numeric tracks still scale velocity unless `audio_gain` is set. A zero gain track contributes no events. Playable layers share 64 voices. A three-layer chord can consume three voices per note. Repeated samples rotate within each layer. Drum layers share a kit scope inside their track. Separate legacy hat tracks can use the same positive `kit_scope`.
-- [timeline.prepare](../music/timeline.str) resolves bindings and routes, orders releases before starts at a shared frame, and prepares racks and graph state. `plan.rewind(true)` clears voices, sample rotations, live overrides and delays. `plan.set_macro(track, index, value)` runs on the render thread. Values below zero release control to the score. Live transitions use a 6 ms time constant.
-- For a buffer use `player.render_score_bank`. For stems or a full mix set `Mixer.bank` and use `mix.render_score_checked`. For game playback call `music.sequence_bank(&piece, rate, looping, bank)` or `director.score_bank(&system, &piece, looping, bank)`. The game thread sends `director.score_macro(&system, track, index, value)` to the current score stream. Use the checked APIs for user-authored material. Legacy convenience wrappers assume valid scores.
-- The ID list 0–79 remains in [factory.str](factory.str). Out-of-range numeric lookups return a silent placeholder. Score preparation rejects missing slots without an override. The compatibility facade [engines.str](engines.str) manages polyphony. [voice.str](voice.str) renders voices, [patch.str](patch.str) defines settings, and [patch_io.checked](patch_io.str) validates authored patch files. Legacy `Patch.from_text` remains permissive. The manifest loader validates assets and routes in [instrument.str](instrument.str).
+- [timeline.prepare](../kit/music/timeline.str) resolves bindings and routes, orders releases before starts at a shared frame, and prepares racks and graph state. `plan.rewind(true)` clears voices, sample rotations, live overrides and delays. `plan.set_macro(track, index, value)` runs on the render thread. Values below zero release control to the score. Live transitions use a 6 ms time constant.
+- For a buffer use `player.render_score_bank`. For stems or a full mix set `Mixer.bank` and use `mix.render_score_checked`. Use the checked APIs for user-authored material. Legacy convenience wrappers assume valid scores.
+- The ID list 0–79 remains in [factory.str](../kit/synth/factory.str). Out-of-range numeric lookups return a silent placeholder. Score preparation rejects missing slots without an override. The compatibility facade [engines.str](../kit/synth/engines.str) manages polyphony. [voice.str](../kit/synth/voice.str) renders voices, [patch.str](../kit/synth/patch.str) defines settings, and [patch_io.checked](../kit/synth/patch_io.str) validates authored patch files. Legacy `Patch.from_text` remains permissive. The manifest loader validates assets and routes in [instrument.str](../kit/synth/instrument.str).
 
 ## Verification
 
-From the Strata checkout, run the core and engine checks. The second command also requires Playwright for Python and installed Edge. It uses a temporary project and closes its browser and local server. It passes the edited, reloaded Undertow folder directly to the Strata3D tests.
+From the Strata checkout, run the kit's checks. The second command also requires Playwright for Python and installed Edge. It uses a temporary project and closes its browser and local server. Either also checks a game's checkout when given one: `-Strata3D` for the first, `--game` for the second.
 
 ```powershell
-./tests/run_studio.ps1 -Strata3D ../Strata3D
-python examples/test_instrument_studio.py --game ../Strata3D
+./tests/run_studio.ps1
+python examples/test_instrument_studio.py
 ```
 
-[The benchmark](../../examples/instrument_bench.str) reports wall time, p99 and missed 256-frame blocks at 48 kHz. Use a representative target system and its game workload before deciding the device buffer size. [The asset generator](../../examples/instrument_assets.str) overwrites the included original factory waveforms when explicitly run from the Strata root. Normal builds and auditions use the checked-in PCM directly.
+[The benchmark](../examples/instrument_bench.str) reports wall time, p99 and missed 256-frame blocks at 48 kHz. Use a representative target system and its game workload before deciding the device buffer size. [The asset generator](../examples/instrument_assets.str) overwrites the included original factory waveforms when explicitly run from the Strata root. Normal builds and auditions use the checked-in PCM directly.

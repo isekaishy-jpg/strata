@@ -6,7 +6,7 @@ use std.windows.Win32.Globalization as glob
 use std.mem
 
 /// Composition text, and the caret's byte offset in it if Windows gave one.
-up type Text = { value: str = "", cursor: ?i64 = null }
+up type Text = { value: str = "", cursor: ?i64 = null, target_start: u32 = 0, target_end: u32 = 0 }
 
 up fn convert(wide: ?*u16, units: i32, cursor: i32, alloc: mem.Allocator, out: *Text) -> bool {
     if units < 0 { return false }
@@ -29,9 +29,43 @@ up fn convert(wide: ?*u16, units: i32, cursor: i32, alloc: mem.Allocator, out: *
             wide[prefix - 1] >= 0xD800 && wide[prefix - 1] <= 0xDBFF { prefix -= 1 }
         offset = if prefix > 0 { glob.WideCharToMultiByte(65001, 0, wide, prefix, null, 0, null, null) as i64 } else { 0 as i64 }
     }
+    out.target_start = 0
+    out.target_end = 0
     out.value = value
     out.cursor = offset
     return true
+}
+
+fn boundary(wide: *u16, units: i32, pos: i32) -> i32 {
+    if pos == 0 { return 0 }
+    if pos < units && wide[pos] >= 0xdc00 && wide[pos] <= 0xdfff &&
+        wide[pos - 1] >= 0xd800 && wide[pos - 1] <= 0xdbff { return -1 }
+    return glob.WideCharToMultiByte(65001, 0, wide, pos, null, 0, null, null)
+}
+
+/// Convert a contiguous IMM target clause into UTF-8 offsets. Ignore
+/// incomplete or ambiguous attributes without losing the preedit text.
+up fn target(wide: *u16, units: i32, attributes: []u8, out: *Text) {
+    out.target_start = 0
+    out.target_end = 0
+    if units <= 0 || attributes.len != units as i64 && attributes.len != 2 * units as i64 { return }
+    let stride = attributes.len / units as i64
+    var first: i32 = -1
+    var last: i32 = -1
+    loop i in 0..units as i64 {
+        let attr = attributes[i * stride] & 15
+        if stride == 2 && (attributes[i * stride + 1] & 15) != attr { return }
+        if attr as u32 == imm.ATTR_TARGET_CONVERTED || attr as u32 == imm.ATTR_TARGET_NOTCONVERTED {
+            if first < 0 { first = i as i32 } else if last != i as i32 { return }
+            last = i as i32 + 1
+        }
+    }
+    if first < 0 { return }
+    let a = boundary(wide, units, first)
+    let b = boundary(wide, units, last)
+    if a < 0 || b <= a || b as i64 > out.value.len { return }
+    out.target_start = a as u32
+    out.target_end = b as u32
 }
 
 up fn read(ctx: *u8, field: imm.IME_COMPOSITION_STRING, alloc: mem.Allocator, out: *Text) -> bool {
@@ -44,7 +78,14 @@ up fn read(ctx: *u8, field: imm.IME_COMPOSITION_STRING, alloc: mem.Allocator, ou
     defer mem.free_temp(buf)
     let got = imm.ImmGetCompositionStringW(ctx, field, buf, bytes as u32)
     if got < 0 || got > bytes || (got & 1) != 0 { return false }
-    return convert(buf as *u16, got / 2, cursor, alloc, out)
+    if !convert(buf as *u16, got / 2, cursor, alloc, out) { return false }
+    if field == imm.GCS_COMPSTR && got > 0 {
+        let attrs = mem.alloc_temp(got as i64)
+        defer mem.free_temp(attrs)
+        let n = imm.ImmGetCompositionStringW(ctx, imm.GCS_COMPATTR, attrs, got as u32)
+        if n > 0 && n <= got { target(buf as *u16, got / 2, attrs[0..(n as i64)], out) }
+    }
+    return true
 }
 
 up fn place(hwnd: *u8, rect: fnd.RECT) {

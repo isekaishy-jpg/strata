@@ -259,7 +259,9 @@ fn build_project(inv: &Invocation, project: &Project, announce: bool) -> Result<
             for warning in &checked.warnings {
                 inv.report.warning(warning);
             }
-            if announce {
+            if announce && checked.up_to_date {
+                inv.report.status("Up to date", format!("kit {name}: {} checked before", modules(checked.modules)));
+            } else if announce {
                 inv.report.status("Finished", format!("kit {name}: {} checked in {took:.2}s", modules(checked.modules)));
             }
             Ok(None)
@@ -654,9 +656,10 @@ fn run_test_file(
     let use_passes = options.cache && !options.update;
     let mut passes = if use_passes { Passes::read(program, options.mutant) } else { Passes::read_none() };
     let mode = if build.named { format!(" [{}]", build.label()) } else { String::new() };
+    let nth = testcache::same_name_before(tests);
     let mut to_run = Vec::with_capacity(chosen.len());
     for &i in &chosen {
-        if !use_passes || !passes.holds(&tests[i].name, &from) {
+        if !use_passes || !passes.holds(&tests[i].name, nth[i], &from) {
             to_run.push(i);
             continue;
         }
@@ -694,9 +697,9 @@ fn run_test_file(
         let failure = failure.map(|why| if kept.is_dir() { format!("{why}\nits folder is kept: {}", kept.display()) } else { why });
         if failure.is_none() {
             run.passed += 1;
-            passes.passed(name, &r.fixtures, &from);
+            passes.passed(name, nth[r.index], &r.fixtures, &from);
         } else {
-            passes.failed(name);
+            passes.failed(name, nth[r.index]);
         }
         if options.json {
             let why = failure.as_deref().map_or("null".to_string(), |w| format!("\"{}\"", crate::ide::escape_json(w)));

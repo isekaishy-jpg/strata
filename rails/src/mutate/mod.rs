@@ -389,6 +389,7 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
         size: n.max(8),
         init_bytes: vec![0; n.max(8)],
         init_str: None,
+        init_strs: Vec::new(),
         init_fns: Vec::new(),
         init_self: Vec::new(),
         read_only: false,

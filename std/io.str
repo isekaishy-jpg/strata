@@ -45,43 +45,40 @@ up fn eprintln(s: str) {
     write_line(win32.STD_ERROR_HANDLE, s)
 }
 
-up fn print_i64(n: i64) {
-    var buf: [32]u8 = [
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0
-    ]
+// `n` in decimal, written to end at byte 32 of `buf`: where it starts.
+fn decimal_before_32(n: i64, buf: *u8) -> i64 {
     // Work on the magnitude as a u64: `-n` overflows for the minimum i64.
     var v: u64 = n as u64
-    var neg = false
-    if n == 0 {
-        print("0")
-        return
-    }
     if n < 0 {
-        neg = true
         v = 0 -% v
     }
-    var idx: i64 = 31
-    loop v > 0 {
-        let d = (v % 10) as u8
-        buf[idx] = 48 + d
+    var idx: i64 = 32
+    loop {
         idx -= 1
+        buf[idx] = 48 + ((v % 10) as u8)
         v /= 10
+        if v == 0 { break }
     }
-    if neg {
-        buf[idx] = 45 // '-'
+    if n < 0 {
         idx -= 1
+        buf[idx] = '-'
     }
-    let start = idx + 1
-    let slice = buf[start..32]
-    write_raw(win32.STD_OUTPUT_HANDLE, slice.ptr, slice.len)
+    return idx
 }
 
+up fn print_i64(n: i64) {
+    var buf: [33]u8 = [0; 33]
+    let start = decimal_before_32(n, &buf[0])
+    write_raw(win32.STD_OUTPUT_HANDLE, &buf[start], 32 - start)
+}
+
+/// Write `n` and a line end to standard output, in one write, as `println` writes a line: threads
+/// printing at once do not split each other's lines.
 up fn println_i64(n: i64) {
-    print_i64(n)
-    print("\n")
+    var buf: [33]u8 = [0; 33]
+    let start = decimal_before_32(n, &buf[0])
+    buf[32] = '\n'
+    write_raw(win32.STD_OUTPUT_HANDLE, &buf[start], 33 - start)
 }
 
 /// A text sink: anything with `write_str`, such as `std.fmt.StringBuilder`,
@@ -205,6 +202,9 @@ up fn read_all(arena: mem.Allocator) -> str {
         len += got
     }
     buf[len] = 0
+    if len + 1 < cap {
+        let _ = arena.resize(buf, cap as u64, (len + 1) as u64, 8)
+    }
     return buf[0..len]
 }
 
@@ -259,6 +259,11 @@ up fn read_line(arena: mem.Allocator) -> ?str {
         len -= 1
     }
     buf[len] = 0
+    // The line is known now: the room made ready for it and not used is given back (BUG 299),
+    // which an arena does for its last block.
+    if len + 1 < cap {
+        let _ = arena.resize(buf, cap as u64, (len + 1) as u64, 8)
+    }
     return buf[0..len]
 }
 
@@ -347,120 +352,259 @@ up fn write_u64(w: Writer, n: u64) {
 
 type F64Bits = union { word: u64, value: f64 }
 
-// The decimal digits of a finite `v` of 2^63 or more, which no i64 holds. Every such double
-// is a whole number, mantissa * 2^shift, worked out exactly in limbs of nine decimal digits,
-// least significant first (the largest double has 309 digits).
-fn write_huge_integer(w: Writer, v: f64) {
-    let b = F64Bits { value: v }
-    let mantissa = (b.word & 0x000FFFFFFFFFFFFF) | 0x0010000000000000
-    var shift = (((b.word >> 52) & 0x7FF) as i64) - 1075
-    var limbs: [36]u64 = [0; 36]
-    limbs[0] = mantissa % 1000000000
-    limbs[1] = mantissa / 1000000000
-    var used: i64 = 2
-    loop shift > 0 {
-        // 29 bits at a time: a limb below 10^9 shifted by 29 plus a carry fits a u64.
-        let step = if shift > 29 { 29 } else { shift }
-        var carry: u64 = 0
-        loop i in 0..used {
-            let t = (limbs[i] << step) + carry
-            limbs[i] = t % 1000000000
-            carry = t / 1000000000
-        }
-        if carry != 0 {
-            limbs[used] = carry
-            used += 1
-        }
-        shift -= step
-    }
-    write_u64(w, limbs[used - 1])
-    var digits: [9]u8 = [0; 9]
-    var k = used - 2
-    loop k >= 0 {
-        var x = limbs[k]
-        var i: i64 = 8
-        loop i >= 0 {
-            digits[i] = ('0' as u64 + x % 10) as u8
-            x /= 10
-            i -= 1
-        }
-        let _ = w.write_str(digits[0..9])
-        k -= 1
-    }
-}
-
 fn write_zeros(w: Writer, n: i64) {
-    loop i in 0..n {
-        let _ = w.write_str("0")
+    let zeros = "00000000000000000000000000000000"
+    var left = n
+    loop left > 0 {
+        let take = if left < zeros.len { left } else { zeros.len }
+        let _ = w.write_str(zeros[0..take])
+        left -= take
     }
 }
 
-/// Format `x` with `decimals` digits after the point, rounded to the nearest. The rounding is
-/// of `x` scaled in floating point, so a value just below a decimal tie in binary, as 2.675 is,
-/// may round up. NaN is written as `nan` and the infinities as `inf` and `-inf`.
+// `a * b` in full: its high and its low 64 bits.
+fn mul_wide(a: u64, b: u64) -> (u64, u64) {
+    let low: u64 = 0xFFFF_FFFF
+    let a0 = a & low
+    let a1 = a >> 32
+    let b0 = b & low
+    let b1 = b >> 32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32) + (p01 & low) + (p10 & low)
+    return (p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32), (p00 & low) | ((mid & low) << 32))
+}
+
+// `mantissa / 2^bits` with `d` decimals, rounded to the nearest and a tie to the even digit,
+// as one number without its point: `(mantissa * 10^d) / 2^bits`. Null when 64-bit arithmetic
+// does not hold the working, which `write_exact` then does in full. `bits` is 1 or more.
+fn scaled_small(mantissa: u64, bits: i64, d: i64) -> ?u64 {
+    if mantissa == 0 {
+        return 0
+    }
+    if d > 19 {
+        return null
+    }
+    // Below 2^-75 with 19 decimals or fewer: every digit is zero, and nothing rounds up.
+    if bits > 127 {
+        return 0
+    }
+    var scale: u64 = 1
+    loop i in 0..d { scale *= 10 }
+    let (hi, lo) = mul_wide(mantissa, scale)
+    var q: u64 = 0
+    var half = false
+    var below = false
+    if bits < 64 {
+        let s = bits as u64
+        if (hi >> s) != 0 {
+            return null
+        }
+        q = (lo >> s) | ((hi << 1) << (63 - s))
+        half = ((lo >> (s - 1)) & 1) == 1
+        below = (lo & (((1 as u64) << (s - 1)) - 1)) != 0
+    } else {
+        let s = (bits - 64) as u64
+        q = hi >> s
+        if s == 0 {
+            half = (lo >> 63) == 1
+            below = (lo << 1) != 0
+        } else {
+            half = ((hi >> (s - 1)) & 1) == 1
+            below = lo != 0 || (hi & (((1 as u64) << (s - 1)) - 1)) != 0
+        }
+    }
+    if q >= 0x7FFF_FFFF_FFFF_FFFF {
+        return null
+    }
+    if half && (below || (q & 1) == 1) {
+        q += 1
+    }
+    return q
+}
+
+// A whole number of up to 3,840 bits in limbs of 32, least significant first: the largest
+// `f64` has 1,024 bits, and the smallest written with all its 1,074 decimals 3,621.
+type Exact = { limbs: [120]u64, len: i64 }
+
+fn exact_mul(b: *Exact, m: u64) {
+    var carry: u64 = 0
+    loop i in 0..b.len {
+        let v = b.limbs[i] * m + carry
+        b.limbs[i] = v & 0xFFFF_FFFF
+        carry = v >> 32
+    }
+    if carry != 0 {
+        b.limbs[b.len] = carry
+        b.len += 1
+    }
+}
+
+// Divide by `d`, giving what is left over.
+fn exact_div(b: *Exact, d: u64) -> u64 {
+    var rem: u64 = 0
+    var i = b.len - 1
+    loop i >= 0 {
+        let v = (rem << 32) | b.limbs[i]
+        b.limbs[i] = v / d
+        rem = v % d
+        i -= 1
+    }
+    loop b.len > 1 && b.limbs[b.len - 1] == 0 {
+        b.len -= 1
+    }
+    return rem
+}
+
+fn exact_bit(b: *Exact, n: i64) -> bool {
+    return n >= 0 && n / 32 < b.len && ((b.limbs[n / 32] >> ((n % 32) as u64)) & 1) == 1
+}
+
+// `mantissa * 2^exp2` with `d` decimals, exactly: every digit is the value's own, and the
+// last is rounded to the nearest, a tie to the even digit.
+fn write_exact(w: Writer, mantissa: u64, exp2: i64, d: i64) {
+    var b = Exact { limbs: [0; 120], len: 2 }
+    b.limbs[0] = mantissa & 0xFFFF_FFFF
+    b.limbs[1] = mantissa >> 32
+    // A value of `bits` binary places has no more decimal places than that: the rest are zeros.
+    let bits = if exp2 < 0 { -exp2 } else { 0 }
+    let shown = if d < bits { d } else { bits }
+    if exp2 >= 0 {
+        var left = exp2
+        loop left > 0 {
+            let step = if left > 31 { 31 } else { left }
+            exact_mul(&b, (1 as u64) << (step as u64))
+            left -= step
+        }
+    } else {
+        var left = shown
+        loop left >= 9 {
+            exact_mul(&b, 1000000000)
+            left -= 9
+        }
+        loop left > 0 {
+            exact_mul(&b, 10)
+            left -= 1
+        }
+        // Drop the binary places, rounding on what is dropped.
+        let half = exact_bit(&b, bits - 1)
+        var below = false
+        var k: i64 = 0
+        loop k < bits - 1 && !below {
+            if k % 32 == 0 && k + 32 <= bits - 1 {
+                below = k / 32 < b.len && b.limbs[k / 32] != 0
+                k += 32
+            } else {
+                below = exact_bit(&b, k)
+                k += 1
+            }
+        }
+        let whole = bits / 32
+        let part = (bits % 32) as u64
+        var n: i64 = 0
+        loop whole + n < b.len {
+            let lo = b.limbs[whole + n] >> part
+            let hi = if whole + n + 1 < b.len { (b.limbs[whole + n + 1] << (32 - part)) & 0xFFFF_FFFF } else { 0 }
+            b.limbs[n] = if part == 0 { lo } else { lo | hi }
+            n += 1
+        }
+        loop i in n..b.len { b.limbs[i] = 0 }
+        b.len = if n > 0 { n } else { 1 }
+        if half && (below || (b.limbs[0] & 1) == 1) {
+            var i: i64 = 0
+            loop {
+                if i == b.len {
+                    b.limbs[i] = 1
+                    b.len += 1
+                    break
+                }
+                b.limbs[i] = (b.limbs[i] + 1) & 0xFFFF_FFFF
+                if b.limbs[i] != 0 { break }
+                i += 1
+            }
+        }
+    }
+    // The digits, the last first: at most 309 before the point and 1,074 after it.
+    var digits: [1408]u8 = [0; 1408]
+    var at: i64 = 1408
+    loop {
+        var chunk = exact_div(&b, 1000000000)
+        let last = b.len == 1 && b.limbs[0] == 0
+        var count: i64 = 0
+        loop count < 9 && (!last || chunk != 0 || count == 0) {
+            at -= 1
+            digits[at] = ('0' as u64 + chunk % 10) as u8
+            chunk /= 10
+            count += 1
+        }
+        if last { break }
+    }
+    loop 1408 - at < shown + 1 {
+        at -= 1
+        digits[at] = '0'
+    }
+    let _ = w.write_str(digits[at..(1408 - shown)])
+    if d > 0 {
+        let _ = w.write_str(".")
+        let _ = w.write_str(digits[(1408 - shown)..1408])
+        write_zeros(w, d - shown)
+    }
+}
+
+/// Format `x` with `decimals` digits after the point. The digits are those of `x`'s own value,
+/// the last rounded to the nearest, and a tie to the even digit: 2.675, which as an `f64` lies
+/// just below the tie, is `2.67` with two decimals, and 0.125 is `0.12`. A negative value keeps
+/// its sign when every digit written is zero (`-0.00`). NaN is written as `nan` and the
+/// infinities as `inf` and `-inf`.
 up fn write_f64(w: Writer, x: f64, decimals: i64) {
     if x != x {
         let _ = w.write_str("nan")
         return
     }
-    var v = x
-    if v < 0.0 {
-        let _ = w.write_str("-")
-        v = -v
-    }
-    if v - v != 0.0 {
-        let _ = w.write_str("inf")
+    let word = (F64Bits { value: x }).word
+    let negative = (word >> 63) == 1
+    let exp = ((word >> 52) & 0x7FF) as i64
+    let frac = word & 0x000F_FFFF_FFFF_FFFF
+    if exp == 0x7FF {
+        let _ = w.write_str(if negative { "-inf" } else { "inf" })
         return
     }
     let d = if decimals < 0 { 0 } else { decimals }
-    var scale: u64 = 1
-    var fits = d <= 18
-    if fits {
-        loop i in 0..d { scale *= 10 }
-        fits = v * (scale as f64) < 9223372036854775807.0
-    }
-    if fits {
-        // Round once, on the scaled value: exact for every result an i64 holds.
-        let r = (v * (scale as f64) + 0.5) as u64
-        write_u64(w, r / scale)
-        if d > 0 {
-            let _ = w.write_str(".")
-            let frac = r % scale
-            var shown: u64 = 10
-            var width: i64 = 1
-            loop width < d && frac >= shown {
-                shown *= 10
-                width += 1
+    // The value is `mantissa * 2^exp2`.
+    let mantissa = if exp == 0 { frac } else { frac | 0x0010_0000_0000_0000 }
+    let exp2 = if exp == 0 { -1074 } else { exp - 1075 }
+    if exp2 < 0 {
+        let small = scaled_small(mantissa, -exp2, d)
+        if small != null {
+            // One write: a sign, at most 19 digits, a point and at most 19 more.
+            var text: [48]u8 = [0; 48]
+            var at: i64 = 48
+            var v: u64 = small
+            var count: i64 = 0
+            loop count < d || v != 0 || count == d {
+                if count == d && d > 0 {
+                    at -= 1
+                    text[at] = '.'
+                }
+                at -= 1
+                text[at] = ('0' as u64 + v % 10) as u8
+                v /= 10
+                count += 1
             }
-            write_zeros(w, d - width)
-            write_u64(w, frac)
-        }
-        return
-    }
-    // More decimals than an i64 can carry: the whole part exactly, then the digits as they
-    // come.
-    var whole = v
-    if v >= 9223372036854775808.0 {
-        write_huge_integer(w, v)
-        whole = v
-    } else {
-        write_u64(w, v as u64)
-        whole = (v as u64) as f64
-    }
-    if d > 0 {
-        let _ = w.write_str(".")
-        var frac = v - whole
-        var digit: [1]u8 = [0]
-        loop i in 0..d {
-            frac = frac * 10.0
-            var n = frac as i64
-            if n < 0 { n = 0 }
-            if n > 9 { n = 9 }
-            digit[0] = ('0' as i64 + n) as u8
-            let _ = w.write_str(digit[0..1])
-            frac = frac - (n as f64)
+            if negative {
+                at -= 1
+                text[at] = '-'
+            }
+            let _ = w.write_str(text[at..48])
+            return
         }
     }
+    if negative {
+        let _ = w.write_str("-")
+    }
+    write_exact(w, mantissa, exp2, d)
 }
 
 /// Format `x` as the shortest text that reads back as it: `0.1`, `0.30000000000000004`, `1.5`,
@@ -503,4 +647,70 @@ test "buffered output is passed on when full or flushed, and not before" {
     assert(t.writes == 4 && t.len == 22)
     let want = "abcdefgh!0123456789-42"
     loop i in 0..want.len { assert(t.text[i] == want[i]) }
+}
+
+test type Long = { text: [1600]u8, len: i64 }
+
+test fn Long.write_str(self: *Long, s: str) -> i64 {
+    loop i in 0..s.len { self.text[self.len + i] = s[i] }
+    self.len += s.len
+    return s.len
+}
+
+// `x` written with `d` decimals, into `into`.
+test fn fixed(into: *Long, x: f64, d: i64) -> str {
+    into.len = 0
+    write_f64(into, x, d)
+    return (&into.text[0])[0..into.len]
+}
+
+test fn same(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+test "bug281 a float is written with its own digits, the last rounded to the nearest" {
+    var t = Long { text: [0; 1600], len: 0 }
+    // Ties go to the even digit, and a value just off a tie in binary goes its own way.
+    assert(same(fixed(&t, 0.125, 2), "0.12"))
+    assert(same(fixed(&t, 0.375, 2), "0.38"))
+    assert(same(fixed(&t, 2.675, 2), "2.67"))
+    assert(same(fixed(&t, 0.995, 2), "0.99"))
+    assert(same(fixed(&t, 1.005, 2), "1.00"))
+    assert(same(fixed(&t, 0.045, 2), "0.04"))
+    assert(same(fixed(&t, 123456789.125, 2), "123456789.12"))
+    assert(same(fixed(&t, 0.5, 0), "0"))
+    assert(same(fixed(&t, 1.5, 0), "2"))
+    assert(same(fixed(&t, 2.5, 0), "2"))
+    assert(same(fixed(&t, 255.5, 0), "256"))
+    assert(same(fixed(&t, 3.14159, 3), "3.142"))
+    assert(same(fixed(&t, 0.0, 0), "0"))
+    assert(same(fixed(&t, 0.0, 3), "0.000"))
+    assert(same(fixed(&t, 7.0, -1), "7"))
+    // Past what 53 bits scaled in floating point hold.
+    assert(same(fixed(&t, 637.0361492941418, 15), "637.036149294141751"))
+    assert(same(fixed(&t, 0.1, 20), "0.10000000000000000555"))
+    assert(same(fixed(&t, 0.5, 19), "0.5000000000000000000"))
+    assert(same(fixed(&t, 1.0, 19), "1.0000000000000000000"))
+    assert(same(fixed(&t, 1e22, 2), "10000000000000000000000.00"))
+    assert(same(fixed(&t, 1e-30, 2), "0.00"))
+    assert(same(fixed(&t, 9007199254740993.0, 1), "9007199254740992.0"))
+    // The sign is the value's, whatever is left of it.
+    assert(same(fixed(&t, -0.0, 2), "-0.00"))
+    assert(same(fixed(&t, -0.001, 2), "-0.00"))
+    assert(same(fixed(&t, -2.675, 2), "-2.67"))
+    assert(same(fixed(&t, -1e22, 0), "-10000000000000000000000"))
+    // The largest value, and the smallest with every decimal it has and then more.
+    let largest = fixed(&t, 1.7976931348623157e308, 0)
+    assert(largest.len == 309 && same(largest[0..20], "17976931348623157081") && same(largest[299..309], "4124858368"))
+    let smallest = fixed(&t, 5e-324, 1074)
+    assert(smallest.len == 1076 && same(smallest[0..5], "0.000") && same(smallest[325..343], "494065645841246544"))
+    assert(same(smallest[1065..1076], "33447265625"))
+    let padded = fixed(&t, 5e-324, 1100)
+    assert(padded.len == 1102 && same(padded[1065..1076], "33447265625") && same(padded[1076..1102], "00000000000000000000000000"))
+    let inf = 1e308 * 10.0
+    assert(same(fixed(&t, inf, 2), "inf") && same(fixed(&t, -inf, 2), "-inf") && same(fixed(&t, inf - inf, 2), "nan"))
 }

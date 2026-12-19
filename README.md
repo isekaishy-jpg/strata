@@ -89,6 +89,7 @@ Browse [all examples](examples/), the [standard library](std/) or the [kits](kit
 | Build, test or inspect a program | [Toolchain guide](docs/toolchain.md) · [Rails](REFERENCE.md#12-rails-strata-rails) |
 | Call Windows APIs | [Windows and Vulkan bindings](docs/windows.md) |
 | Build a desktop app | [Windows and controls](docs/desktop.md) · [Fonts, text layout and editing](docs/text.md) |
-| Explore the compiler | [Compiler source](src/) · [Compiler examples in Strata](docs/compiler-examples.md) · [Tooling design](TOOLING.md) |
+| Use a kit | [What each kit holds](REFERENCE.md#8-first-party-kits-kit) · [Instruments](docs/instruments.md) · [Performer sources](docs/performer.md) · [Production](docs/studio.md) |
+| Explore the compiler | [Compiler source](src/) · [Compiler examples in Strata](docs/compiler-examples.md) · [How the tooling is built](docs/tooling.md) · [Graphs, not built](docs/graphs.md) |
 
 To work on the compiler, run `cargo test --release` from the repository root. See the [roadmap](ROADMAP.md) and [bug log](BUGS.md) for ongoing work and known issues.

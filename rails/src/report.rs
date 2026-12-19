@@ -65,6 +65,16 @@ pub fn group_leaks(leaks: &[(String, usize, Place)]) -> Vec<Leak> {
 impl Leak {
     pub fn describe(&self) -> String {
         let bytes = if self.size == 1 { "byte" } else { "bytes" };
+        // The compiled engine counts what was never freed and keeps no record of where each
+        // block was made: the replay, on the exact engine, says that.
+        if self.made.file.is_empty() && self.made.function.is_empty() {
+            return if self.count == 1 {
+                format!("{} of {} {bytes} was never freed; the replay says where it was made", self.what, self.size)
+            } else {
+                let what = self.what.strip_prefix("a ").map(|w| w.replacen("block", "blocks", 1)).unwrap_or_else(|| self.what.clone());
+                format!("{} {what} of {} {bytes} each were never freed; the replay says where each was made", self.count, self.size)
+            };
+        }
         if self.count == 1 {
             format!("{} of {} {bytes} was never freed; it was made in {}", self.what, self.size, self.made)
         } else {
@@ -81,8 +91,28 @@ impl Run {
     }
 }
 
+/// How many things this run of rails has found: findings, leaks and tests that failed. The
+/// exit code goes by it when `--deny-findings` asks (BUG 357).
+static FOUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Count `n` more things found.
+pub fn found(n: usize) {
+    FOUND.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether anything has been found.
+pub fn any_found() -> bool {
+    FOUND.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// What `runs` found: each run with a finding or a leak, and each test that failed.
+fn count_found(runs: &[Run]) {
+    found(runs.iter().filter(|r| r.has_findings() || matches!(r.status, Status::Failed(_))).count());
+}
+
 /// The report as a person reads it, on standard error.
 pub fn print(check: &str, runs: &[Run]) {
+    count_found(runs);
     let say = |line: String| eprintln!("rails {check}: {line}");
     for r in runs {
         let head = match &r.test {
@@ -164,6 +194,7 @@ fn json_place(p: &Place) -> String {
 
 /// The report for tools: one JSON object, the file, the checks and each run.
 pub fn json(file: &str, checks: &[&str], runs: &[Run]) -> String {
+    count_found(runs);
     let mut items = Vec::new();
     for r in runs {
         let (status, extra) = match &r.status {

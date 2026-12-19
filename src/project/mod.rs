@@ -106,6 +106,8 @@ pub struct Checked {
     /// How many source files were checked as starting points.
     pub modules: usize,
     pub warnings: Vec<Diagnostic>,
+    /// Whether nothing was checked now: a build found the kit as it was when last checked.
+    pub up_to_date: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +124,7 @@ pub struct Project {
     /// The kits of the workspace this project is a member of: each one's name and the folder
     /// its modules are in. Empty outside a workspace.
     pub workspace_kits: Vec<(String, PathBuf)>,
-    /// The megakit this project is a member of (MEGAKITS.md), if it is one's.
+    /// The megakit this project is a member of (SPEC.md), if it is one's.
     pub megakit: Option<String>,
 }
 
@@ -389,12 +391,34 @@ impl Project {
         on_compile: &mut dyn FnMut(),
     ) -> Result<Built, ProjectError> {
         let (Some(product), Some(output), Some(entry)) = (self.product(), self.output(mode), self.entry()) else {
+            // A kit builds to no file. That it was checked is recorded as a program's build is,
+            // so that a build with nothing changed does not check it again (BUG 349).
+            let libraries = self.libraries(base)?;
+            let (request, modules) = self.check_request(libraries)?;
+            let key = request.key();
+            // Kept outside the project: a kit's build leaves no file in it.
+            let home = locate::identity(&self.root).unwrap_or_else(|_| self.root.clone());
+            let named = crate::module::content_hash(format!("{}\n{}", home.display(), mode.name()).as_bytes());
+            let marker = std::env::temp_dir().join("strata-check-cache").join(format!("{}-{named:016x}.checked", self.package.name));
+            if fresh::is_fresh(&marker, key) {
+                return Ok(Built::Checked(Checked { modules, warnings: Vec::new(), up_to_date: true }));
+            }
             on_compile();
-            return self.check(base).map(Built::Checked);
+            let (checked, inputs) = self.run_check(&request, modules)?;
+            let record = b"checked\n";
+            let folder = marker.parent().expect("the marker is inside the cache folder");
+            // Where the record cannot be written the kit is checked every time, and is no error.
+            if fs::create_dir_all(folder).is_ok() && fs::write(&marker, record).is_ok() {
+                let _ = fresh::write(&marker, key, record, &inputs);
+            }
+            return Ok(Built::Checked(checked));
         };
         let request = self.request(&entry, product, mode, base)?;
         let key = request.key();
-        if fresh::is_fresh(&output, key) {
+        // The debug information a `--debug` build names goes beside the output (BUG 345); an
+        // output whose `.pdb` is gone is built again, since nothing else would make it.
+        let pdb_path = request.debug_info.as_ref().map(|name| output.with_file_name(name));
+        if fresh::is_fresh(&output, key) && pdb_path.as_ref().is_none_or(|pdb| pdb.is_file()) {
             return Ok(Built::UpToDate { output });
         }
         on_compile();
@@ -403,6 +427,11 @@ impl Project {
         let folder = output.parent().expect("an output is inside the build folder");
         fs::create_dir_all(folder).map_err(|e| format!("failed to create {}: {e}", locate::display(folder)))?;
         fs::write(&output, bytes).map_err(|e| format!("failed to write {}: {e}", locate::display(&output)))?;
+        if let (Some(pdb_path), driver::Output::Linked { link, .. }) = (&pdb_path, &result.output)
+            && let Some(pdb) = &link.pdb_bytes
+        {
+            fs::write(pdb_path, pdb).map_err(|e| format!("failed to write {}: {e}", locate::display(pdb_path)))?;
+        }
         fresh::write(&output, key, bytes, &result.inputs)
             .map_err(|e| format!("failed to write {}: {e}", locate::display(&fresh::record_path(&output))))?;
         Ok(Built::Rebuilt {
@@ -441,6 +470,12 @@ impl Project {
     }
 
     fn check_with(&self, libraries: Option<Libraries>) -> Result<Checked, ProjectError> {
+        let (request, modules) = self.check_request(libraries)?;
+        Ok(self.run_check(&request, modules)?.0)
+    }
+
+    /// The request that checks the project, and how many files it starts from.
+    fn check_request(&self, libraries: Option<Libraries>) -> Result<(BuildRequest, usize), ProjectError> {
         let starts = match self.entry() {
             Some(entry) => vec![entry],
             None => {
@@ -452,28 +487,32 @@ impl Project {
             }
         };
         let needs_main = self.package.kind.needs_main();
+        // A kit's modules are loaded and checked together, each read and checked once however
+        // many of the others import it: one check for each module, each loading what it
+        // imports again, was the kit's modules squared (BUG 349).
+        let request = BuildRequest {
+            libraries,
+            root: self.import_root(),
+            also: starts[1..].to_vec(),
+            ..BuildRequest::new(&starts[0], Product::Check { needs_main })
+        };
+        Ok((request, starts.len()))
+    }
+
+    /// Check with `request`: what was found, and what was read to find it.
+    fn run_check(&self, request: &BuildRequest, modules: usize) -> Result<(Checked, crate::module::Inputs), ProjectError> {
+        let result = driver::build(request)?;
         let mut warnings: Vec<Diagnostic> = Vec::new();
-        for start in &starts {
-            let request = BuildRequest {
-                libraries: libraries.clone(),
-                root: self.import_root(),
-                ..BuildRequest::new(start, Product::Check { needs_main })
-            };
-            for warning in driver::build(&request)?.warnings {
-                // A module used by several others is loaded for each; say each thing once.
-                let seen = warnings.iter().any(|w| {
-                    (w.file_name.as_str(), w.span.line, w.span.col, w.message.as_str())
-                        == (warning.file_name.as_str(), warning.span.line, warning.span.col, warning.message.as_str())
-                });
-                if !seen {
-                    warnings.push(warning);
-                }
+        for warning in result.warnings {
+            let seen = warnings.iter().any(|w| {
+                (w.file_name.as_str(), w.span.line, w.span.col, w.message.as_str())
+                    == (warning.file_name.as_str(), warning.span.line, warning.span.col, warning.message.as_str())
+            });
+            if !seen {
+                warnings.push(warning);
             }
         }
-        Ok(Checked {
-            modules: starts.len(),
-            warnings,
-        })
+        Ok((Checked { modules, warnings, up_to_date: false }, result.inputs))
     }
 
     /// The source files that hold tests: those under `src`, and the program's entry file

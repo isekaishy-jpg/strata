@@ -61,18 +61,34 @@ pub struct LinkReport {
 }
 
 /// The GUID a program's debug directory and its `.pdb` share: made from the `.pdb`'s name and
-/// the code's size, so building the same program again gives the same one.
-fn pdb_guid(pdb_path: &str, text_len: usize) -> [u8; 16] {
+/// everything the program and its debug information are made from (the code, the constants
+/// and text, and each function's name, lines and locals), so building the same program again
+/// gives the same one, and a program that differs at all gives another. Made from the name and
+/// the code's length alone, a changed constant or a renamed local kept the GUID, and a
+/// debugger took the `.pdb` of one build for the other's (BUG 339).
+fn pdb_guid(pdb_path: &str, obj: &CompiledObject) -> [u8; 16] {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    for &b in pdb_path.as_bytes() {
-        h1 ^= b as u64;
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 ^= (b as u64).rotate_left(3);
-        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut take = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 ^= (b as u64).rotate_left(3);
+            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // Where one part ends, so that two parts never read as one longer part.
+        h1 ^= bytes.len() as u64;
+        h2 ^= (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    };
+    take(pdb_path.as_bytes());
+    take(&obj.text);
+    for text in &obj.strings {
+        take(text);
     }
-    h1 ^= text_len as u64;
-    h2 ^= (text_len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for global in &obj.globals {
+        take(&global.init_bytes);
+    }
+    take(format!("{:?}", obj.fn_symbols).as_bytes());
     let mut g = [0u8; 16];
     g[..8].copy_from_slice(&h1.to_le_bytes());
     g[8..].copy_from_slice(&h2.to_le_bytes());
@@ -282,6 +298,9 @@ pub fn link_pe64_with_options(obj: &CompiledObject, opts: &LinkOptions) -> LinkR
         if let Some(sid) = g.init_str {
             named[sid] = true;
         }
+        for &(_, sid) in &g.init_strs {
+            named[sid] = true;
+        }
     }
     let mut string_rvas: Vec<u32> = Vec::with_capacity(obj.strings.len());
     for (sid, s) in obj.strings.iter().enumerate() {
@@ -346,7 +365,7 @@ pub fn link_pe64_with_options(obj: &CompiledObject, opts: &LinkOptions) -> LinkR
         let rsds_rva = rdata_rva + rsds_off_in_rdata;
         let rsds_start = rdata.len();
         rdata.extend_from_slice(b"RSDS");
-        rdata.extend_from_slice(&pdb_guid(pdb_path, obj.text.len()));
+        rdata.extend_from_slice(&pdb_guid(pdb_path, obj));
         rdata.extend_from_slice(&1u32.to_le_bytes()); // Age = 1
         rdata.extend_from_slice(pdb_path.as_bytes());
         rdata.push(0); // NUL terminator
@@ -409,7 +428,7 @@ pub fn link_pe64_with_options(obj: &CompiledObject, opts: &LinkOptions) -> LinkR
     // byte that is not zero, and the loader fills the rest of the section with zeros. A
     // large zeroed buffer then costs nothing in the file.
     let starts_zero =
-        |g: &crate::ir::IrGlobal| g.init_str.is_none() && g.init_fns.is_empty() && g.init_self.is_empty() && g.init_bytes.iter().all(|&b| b == 0);
+        |g: &crate::ir::IrGlobal| g.init_str.is_none() && g.init_strs.is_empty() && g.init_fns.is_empty() && g.init_self.is_empty() && g.init_bytes.iter().all(|&b| b == 0);
     // The thread-local template comes first, then `_tls_index`.
     let mut tls_start_rva = 0u32;
     let mut tls_index_rva = 0u32;
@@ -663,7 +682,7 @@ pub fn link_pe64_with_options(obj: &CompiledObject, opts: &LinkOptions) -> LinkR
         let module_name = path.strip_suffix(".pdb").map_or(path.clone(), |stem| format!("{stem}.exe"));
         crate::linker::pdb::write_pdb(&crate::linker::pdb::PdbInput {
             obj,
-            guid: pdb_guid(path, obj.text.len()),
+            guid: pdb_guid(path, obj),
             age: 1,
             section_headers: &exe[sec_off..sec_off + 4 * 40],
             module_name: &module_name,
@@ -703,6 +722,12 @@ fn global_image_bytes(
             dir64_reloc_rvas.push(rva);
         }
     }
+    // A string held further in, in an array or a record.
+    for &(at, sid) in &g.init_strs {
+        let str_va = IMAGE_BASE + string_rvas[sid] as u64;
+        bytes[at..at + 8].copy_from_slice(&str_va.to_le_bytes());
+        dir64_reloc_rvas.push(rva + at as u32);
+    }
     // A function's address, such as a method in an interface's table, likewise.
     for &(_, at, code_off) in fn_words.iter().filter(|w| w.0 == g.id) {
         let fn_va = IMAGE_BASE + text_rva as u64 + code_off as u64;
@@ -726,7 +751,7 @@ pub(crate) fn tls_alignment_flag(align: usize) -> u32 {
     (log2 + 1) << 20
 }
 
-fn build_base_reloc_section(dir64_rvas: &[u32], fallback_page_rva: u32) -> Vec<u8> {
+pub(crate) fn build_base_reloc_section(dir64_rvas: &[u32], fallback_page_rva: u32) -> Vec<u8> {
     let mut out = Vec::new();
     if dir64_rvas.is_empty() {
         // Minimal valid 12-byte no-op relocation block (IMAGE_REL_BASED_ABSOLUTE = 0)

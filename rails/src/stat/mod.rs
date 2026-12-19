@@ -97,6 +97,30 @@ impl Ctx<'_> {
     }
 }
 
+/// The generic types that the files of a program give a release method: `fn Vec.free[T](v:
+/// *Vec[T])`, one that takes its receiver alone and gives nothing back. By name, as an
+/// instance's name starts with it (`Vec[i64]`).
+fn generic_release_types(files: &[String]) -> HashSet<String> {
+    use strata::ast::ItemKind;
+    let mut found = HashSet::new();
+    for file in files {
+        let Ok(src) = std::fs::read_to_string(file) else { continue };
+        let Ok(tokens) = strata::lexer::Lexer::new(&src, 0, file).tokenize() else { continue };
+        let Ok(module) = strata::parser::Parser::new(tokens, file).parse_module() else { continue };
+        for item in &module.items {
+            if let ItemKind::FnDef { name, type_params, params, ret: None, .. } = &item.kind
+                && !type_params.is_empty()
+                && params.len() == 1
+                && let Some((ty, method)) = name.rsplit_once('.')
+                && matches!(method, "free" | "destroy" | "uninit")
+            {
+                found.insert(ty.to_string());
+            }
+        }
+    }
+    found
+}
+
 /// Run `static` on `file`: its program checked, its own files looked at.
 pub fn check(file: &Path, tests: bool) -> Result<Outcome, String> {
     let product = if tests { Product::Tests } else { Product::Program };
@@ -145,6 +169,18 @@ pub fn check(file: &Path, tests: bool) -> Result<Outcome, String> {
     }
     for (sid, fid) in closes {
         ctx.release.entry(sid).or_insert_with(|| HashSet::from([fid]));
+    }
+    // A generic type's methods are in the program only for the type arguments they were
+    // called with: the program that frees no `Vec[i64]` holds no `Vec[i64].free`, and was told
+    // nothing of the ones it made (BUG 360). The rule comes from the declaration: a generic
+    // type some loaded file gives a release method is must-free in every instance.
+    let generic = generic_release_types(&program.module_files);
+    for (sid, st) in program.types.structs.iter().enumerate() {
+        if let Some((base, _)) = st.name.split_once('[')
+            && generic.contains(base)
+        {
+            ctx.release.entry(sid).or_default();
+        }
     }
     // Records holding a mutex by value, to a fixed point.
     for (sid, s) in program.types.structs.iter().enumerate() {
@@ -362,6 +398,28 @@ fn leaves(s: &TypedStmt) -> bool {
     bs.into_iter().any(|b| b.stmts.iter().any(leaves))
 }
 
+/// Whether the call that makes a value is given an arena to make it in: `env.args(&arena)`,
+/// `fs.list_dir(dir, &a)`. What is made there is given back when the arena is, by whoever
+/// holds the arena, and owes no free of its own (BUG 359); an arena that is itself never
+/// destroyed is found as any other value is.
+fn made_in_an_arena(ctx: &Ctx, init: &TypedExpr) -> bool {
+    let call = match &init.kind {
+        TypedExprKind::Try(inner) | TypedExprKind::Catch { expr: inner, .. } => inner.as_ref(),
+        _ => init,
+    };
+    let TypedExprKind::Call { args, .. } = &call.kind else { return false };
+    args.iter().any(|arg| {
+        let mut at = arg;
+        loop {
+            match &at.kind {
+                TypedExprKind::MakeInterface { data_ptr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } | TypedExprKind::OptWrap(inner) => at = inner.as_ref(),
+                _ => break,
+            }
+        }
+        matches!(&at.ty, Ty::Ptr(inner) if matches!(inner.as_ref(), Ty::Struct(sid) if matches!(ctx.p.types.structs[*sid].name.as_str(), "Arena" | "FixedArena")))
+    })
+}
+
 /// Locals of must-free types made in `f` and dropped: never freed, or left by a `return` before
 /// a free that is not deferred.
 fn dropped_values(ctx: &mut Ctx, f: &TypedFn, file: &str) {
@@ -383,6 +441,9 @@ fn dropped_values(ctx: &mut Ctx, f: &TypedFn, file: &str) {
             if let TypedExprKind::Call { fn_id, .. } = &init.kind
                 && ctx.release.get(sid).is_some_and(|r| r.contains(fn_id))
             {
+                continue;
+            }
+            if made_in_an_arena(ctx, init) {
                 continue;
             }
             let (mut deferred, mut freed, mut escaped) = (false, false, false);

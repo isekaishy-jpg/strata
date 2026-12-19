@@ -30,6 +30,7 @@ up type AdvanceResult = {
     events_dropped: i64 = 0,
     loops_crossed: i64 = 0,
     finished: bool = false,
+    rejected: bool = false, // invalid state or unrepresentable advance, no writes
 }
 
 up type PlayerSnapshot = {
@@ -150,10 +151,14 @@ fn emit_reverse(c: *clip.Clip, hi: f64, lo: f64, include_hi: bool, loop_idx: i64
 /// into caller-owned `out_events` with zero heap allocations.
 up fn Player.advance(p: *Player, c: *clip.Clip, dt_sec: f64, out_events: []FiredEvent) -> AdvanceResult {
     var res = AdvanceResult {}
-    if !p.playing || !am.is_finite(dt_sec) || dt_sec <= 0.0 || !am.is_finite(p.rate) || p.rate == 0.0 {
-        return res
-    }
     let dur = c.duration
+    let rejected = AdvanceResult { rejected: true }
+    if !am.is_finite(dt_sec) || dt_sec < 0.0 || !am.is_finite(p.rate) ||
+        !am.is_finite(dur) || !(p.time >= 0.0 && p.time <= dur) ||
+        math.abs_f64(p.direction) != 1.0 || p.loop_count < 0 {
+        return rejected
+    }
+    if !p.playing || dt_sec == 0.0 || p.rate == 0.0 { return res }
     if dur <= 1e-12 {
         if !p.started {
             p.started = true
@@ -167,6 +172,15 @@ up fn Player.advance(p: *Player, c: *clip.Clip, dt_sec: f64, out_events: []Fired
     }
 
     var rem = math.abs_f64(dt_sec * p.rate)
+    // Reject unrepresentable advances before mutating playback or writing events.
+    if !am.is_finite(rem) || rem <= 1e-12 { return rejected }
+    if p.wrap != WrapMode.Once {
+        let spans = rem / dur
+        if spans >= 4503599627370496.0 { return rejected }
+        let bound = spans as i64 + 3
+        let limit: i64 = 9223372036854775807
+        if p.loop_count > limit - bound || c.markers.len > limit / bound { return rejected }
+    }
     var eff_dir = if p.rate < 0.0 { -p.direction } else { p.direction }
     var first_sub = !p.started
     p.started = true
@@ -187,7 +201,13 @@ up fn Player.advance(p: *Player, c: *clip.Clip, dt_sec: f64, out_events: []Fired
             rem -= skip_cycles as f64 * period
             p.loop_count += skip_cycles * 2
             res.loops_crossed += skip_cycles * 2
-            res.events_dropped += skip_cycles * 2 * c.markers.len
+            // Endpoints fire once per round trip, interior markers twice.
+            var per_cycle = c.markers.len
+            loop i in 0..c.markers.len {
+                let t = c.markers.ptr[i].time
+                if t > 1e-12 && t < dur - 1e-12 { per_cycle += 1 }
+            }
+            res.events_dropped += skip_cycles * per_cycle
         }
     }
 
@@ -215,7 +235,9 @@ up fn Player.advance(p: *Player, c: *clip.Clip, dt_sec: f64, out_events: []Fired
                     p.time = 0.0
                     p.loop_count += 1
                     res.loops_crossed += 1
-                    if rem > 1e-12 { first_sub = true } // allow t==0 marker on new loop
+                    if rem <= 1e-12 {
+                        emit_forward(c, 0.0, 0.0, true, p.loop_count, out_events, &res)
+                    } else { first_sub = true }
                 } else {
                     p.time = dur
                     eff_dir = -1.0
@@ -245,7 +267,9 @@ up fn Player.advance(p: *Player, c: *clip.Clip, dt_sec: f64, out_events: []Fired
                     p.time = dur
                     p.loop_count += 1
                     res.loops_crossed += 1
-                    if rem > 1e-12 { first_sub = true }
+                    if rem <= 1e-12 {
+                        emit_reverse(c, dur, dur, true, p.loop_count, out_events, &res)
+                    } else { first_sub = true }
                 } else {
                     p.time = 0.0
                     eff_dir = 1.0

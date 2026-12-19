@@ -1,12 +1,14 @@
-# `kit.jobs`: a three-class job runtime, data-parallel algorithms, a standalone pool, and per-thread scratch
+# `kit.jobs`: job runtime, parallel algorithms, thread pool and scratch memory
+
+Reference for Strata `v1.8.1`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/jobs/parallel.str`).
 
 | Module | What it is for |
 |---|---|
-| `kit.jobs.runtime` | **The runtime.** Three execution classes (High, Mid, Low) with their own workers and queues: owned tasks, dependencies, groups, cancellation, owner-thread delivery, bounded admission, shutdown, metrics, trace, and borrowed scoped work. |
-| `kit.jobs.parallel` | Typed `map`, `reduce`, `scan`, `filter` on a runtime class, reproducible across worker counts. |
-| `kit.jobs.pool` | The original standalone `Pool` (no runtime needed) and the thread-local `Scratch` arenas both use. |
+| `kit.jobs.runtime` | The runtime: three execution classes (High, Mid, Low), each with its own workers and queue; owned tasks, dependencies, groups, cancellation, owner-thread delivery, bounded admission, shutdown, metrics, trace, and borrowed scoped work. |
+| `kit.jobs.parallel` | Typed `map`, `reduce`, `reduce_ranges`, `scan` and `filter` on a runtime class, reproducible across worker counts. |
+| `kit.jobs.pool` | A standalone `Pool` that needs no runtime, and the per-thread `Scratch` arenas both use. |
 
-Pure Strata on `std.sync`, `std.atomic` and `std.chan`. Design: [DESIGN.md](DESIGN.md). Status and evidence: [PROGRESS.md](PROGRESS.md). A one-page tour: `examples/jobs_basic.str`. A full pipeline: `examples/jobs_image_baker.str`.
+A short tour is `examples/jobs_basic.str`; a whole pipeline is `examples/jobs_image_baker.str`.
 
 ## Quick start
 
@@ -34,26 +36,69 @@ rt.try_spawn(rtm.Class.Low, rtm.Desc { run: load, deliver: on_loaded, deliver_ct
 loop { _ = rt.wait_owner_work(16); _ = rt.pump(32, 2000000) ... }
 ```
 
-## Classes, budget and urgency
+## Classes, urgency and OS priority
 
-- **One aggregate worker budget** (`Config.budget`, default: cores − 1), split one per class and then extras to Mid, High, Mid, …
-  - Budget 2 is High + Mid, with Low disabled. Budget 1 is High only.
-  - Classes can be aliased (`alias_low_to_mid`) or share one worker (`shared_single_worker`), only when asked.
-  - Per-class `workers`, `max_tasks` (record quota) and `os_priority` can be set; `effective()` reports what was applied.
-- **Separate everything.** Each class has its own workers, queue and record quota; there is no cross-class stealing. A full Low class cannot block High admission.
-- **Urgency within a class.** Urgent, Normal and Background bands are claimed in weighted rounds (default 8/4/1). Background is never more than 12 claims away while it has work. `reprioritize` moves a task before it is claimed.
+These are three independent settings:
+- **Class** (High, Mid, Low): which worker set may run the task. Each class has its own ready queue, condition variable and workers. There is no cross-class stealing.
+- **Urgency** (Urgent, Normal, Background): the order among ready tasks inside one class.
+- **OS priority:** an optional per-class worker setting. The default is normal, and any setting that cannot be applied is reported.
 
-## Owned tasks and their lifecycle
+Separate worker sets protect worker *availability*. CPU time, caches and memory bandwidth are still shared.
 
-- **States.** A task is admitted, then waits, is ready, runs, is cleaned, is published, and settles.
-  - The capture `cleanup` runs exactly once, before publication. It also runs when a task is cancelled before it starts, or when its prerequisites failed under AllSuccess.
+### Worker budget
+
+- `Config.budget` (-1 means logical CPUs - 1) or explicit per-class counts. The calling thread is not counted.
+- With an automatic split and budget ≥ 3: one worker per class, then extras in a repeating Mid, High, Mid pattern.
+  - 3: H1 M1 L1
+  - 4: H1 M2 L1
+  - 5: H2 M2 L1
+  - 6: H2 M3 L1
+- Budget 2: High 1, Mid 1, Low disabled. The host may alias Low onto Mid explicitly.
+- Budget 1: High only, unless `shared_single_worker` is set. That explicit degraded policy routes all three classes to one shared worker and gives up isolation.
+- Budget 0: no workers. Synchronous borrowed work runs serially on the caller. Every asynchronous submission is refused with `UnsupportedLane`; an accepted handle with no thread able to complete it is never returned.
+- Startup is staged: either every worker starts, or all started workers are stopped and joined, all storage is freed, and `create` returns `StartupFailed`.
+
+## Scheduling, metrics and trace
+
+- **Claim policy.** Each class keeps one FIFO band per urgency, with credits `weights` (default 8/4/1) per round. A claim takes the first band, in the order Urgent, Normal, Background, that has both work and credit. When no non-empty band has credit, all credits reset. Empty bands bank nothing.
+  - So while Background has work, at most `weights[0] + weights[1]` (12) other claims precede it.
+  - A class's band order is exactly reproducible from the trace (`tests/jobs_sched.str` checks it against a model).
+- **Reprioritization.** `reprioritize(task, urgency)` moves a READY task to the back of its new band, or re-bands a WAITING task. It refuses once the task has been claimed.
+- **Metrics.** `class_metrics()` reports per class:
+  - submissions, admissions and rejections by reason
+  - outcomes, and claims by band
+  - ready→claim wait and claim→publish run time (total and maximum)
+  - peak queue depth and peak records
+
+  `lock_metrics()` counts scheduler-lock acquisitions, contended acquisitions and wait time.
+- **Trace.** With `trace_capacity > 0`, a fixed ring records Admit, Ready, Claim, Publish, Settle, Reject, Cancel, Deliver, Stale and Reprioritize events: time, class, band, record, generation and thread. The oldest entries are overwritten and counted as dropped. Events are written under the lock, so the ring is totally ordered.
+
+`counts()` gives the runtime's totals; `trace_read` and `trace_dropped` read the ring.
+
+## Owned tasks
+
+```
+admitted ─▶ waiting (pending > 0) ─▶ ready ─▶ claimed/running ─▶ cleaned ─▶ published ─▶ settled
+            └──── cancelled before claim, or prerequisite failed (all-success) ─▶ cleanup only ─▶ published ─▶ settled
+```
+
+- **Cleaned:** the capture cleanup has run, outside the lock, on a worker (or on the owner for owner-only captures).
+- **Published:** the outcome is immutable and readable through `status` and `take`. Publication happens before dependents are activated.
+- **Settled:** publication is done, dependents have been notified, group accounting is done, and owner delivery (if any) has completed. Drain counts settled tasks. For tasks that are not owner-bound, settlement follows publication immediately on the worker. For owner-bound tasks it happens in `pump`.
+- **Freed:** the record returns to its class's free list only once it is settled, every handle is released, and no successor still references it.
+
+Each race is decided at exactly one point, under the scheduler lock:
+- **Cancel vs claim:** whichever takes the lock first.
+- **Cancel vs completion:** the body's returned status wins once the body has started. A cancel request then only sets the flag the body may poll.
+- **Last prerequisite vs registration:** registration counts already-settled prerequisites before the successor becomes runnable.
+
 - **Outcomes.** A body returns 0 (Succeeded), `CANCELLED` (Cancelled) or any other code (Failed). A result is a value word plus an optional payload. `take` moves it out once; an untaken payload is dropped once, when the task is released or the runtime destroyed.
 - **Handles** are `{runtime, index, generation}`. Stale, foreign and already-taken uses get explicit errors, never another task's data.
-- **Admission is bounded.** Rejections are `Full`, `TooLarge`, `Closed`, `UnsupportedLane`, `InvalidDependency`, `BudgetExceeded` and `InvalidGroup`, always with the caller keeping ownership.
-  - `submit_or_run` adds an explicit inline fallback, only for caller-safe work refused `Full`. It never inlines group members or owner-bound tasks.
 - **Bulk submission:** `try_spawn` never blocks. A producer that may outrun the workers keeps a window of handles, and on `Full` waits for its oldest task rather than retrying (see `submit_windowed` in `tests/jobs_bench.str`).
 - **Idle wake-up:** `Config.spin_us` (default 50 µs) lets one idle worker per class, and `wait`, poll briefly before sleeping. That cuts a dispatch round trip from about 67 µs to 2 µs on Windows. Set it to 0 to never spin.
 - **Cancellation is cooperative.** `cancel` suppresses a task that has not started; a running body polls `Exec.cancelled()`.
+
+Every record, edge, group and owner slot is allocated once, by `create`, so admission never allocates and addresses never move. One scheduler lock guards all bookkeeping; bodies, cleanups, payload drops and owner callbacks always run with it released.
 
 ## Graphs and groups
 
@@ -65,20 +110,106 @@ loop { _ = rt.wait_owner_work(16); _ = rt.pump(32, 2000000) ... }
 - **Cycles cannot form.** Only sealed groups can be depended on, and nothing joins a sealed group.
 - **Admission is all-or-nothing.** Edges come from a fixed pool (`max_edges`) and are reserved together with the record. Long chains free iteratively.
 
-## Owner delivery and shutdown
+An edge may only come from an already-admitted task or a **sealed** group. A sealed group cannot gain members, so a task can never depend, directly or through a group, on a group it belongs to. Group-based cycles are therefore impossible by construction, rather than detected. Task-to-task edges always point from older to newer records, so they cannot form cycles.
 
-- **Owner-bound tasks.** With `deliver` (and optionally `owner_cleanup`), a task reserves an owner slot at admission (`max_owner_backlog`). It publishes on a worker, then is served in FIFO order by `pump`, only on the owner thread.
-  - One pump never serves more than was queued when it began.
-  - A `rev_cell` / `revision` pair suppresses stale results; their payloads are still dropped exactly once.
-- **Nothing pumps implicitly.** `wait` returns at publication. `wait_owner_work` blocks an owner loop until something arrives.
-- **Shutdown phases:**
-  1. `close`
-  2. drain, serving owner delivery
-  3. `attach_producer` / `detach_producer` for external threads
-  4. join the workers
-  5. free
+## Owner delivery
 
-  `drain` and `shutdown` take deadlines. On timeout they return a `DrainReport` with unresolved task handles and keep everything alive. `shutdown(CancelPending)` suppresses work not yet started. `destroy` does it all without a deadline.
+The owner is the thread that called `Runtime.create`. An owner-bound task follows these steps:
+1. **Publish on a worker.** The outcome becomes immutable, `wait` returns, dependents and group accounting are released, and the record is pushed onto the owner ring.
+2. **`pump` on the owner** (FIFO):
+   - The revision check: if `rev_cell.*` differs from the task's `revision`, the result is **stale** and its callback is skipped.
+   - Otherwise `deliver(deliver_ctx, &Delivery)` runs, with no lock held. It may `Delivery.take` the payload once.
+   - Then the owner-side capture cleanup runs, if `owner_cleanup` is set.
+   - Only then is the task **settled**. A stale or untaken payload follows the normal path: it is dropped once, when the record is freed.
+3. **Bounds and refusals.**
+   - One pump serves at most `max_items` entries, and never more than were queued when it began. A callback that submits more owner-bound work therefore cannot extend the current pump.
+   - The time budget is checked between entries; the first entry is always served.
+   - `pump` off the owner thread is `WrongThread`. A pump inside a callback is `Reentrant`, and so are drain, shutdown and destroy.
+4. **Nothing pumps implicitly.** `wait` does not need the owner. `drain`, `shutdown` and `destroy` pump only when the owner itself calls them, because they wait for settlement.
+
+The capture cleanup of an owner-bound task with `owner_cleanup` runs on the owner even when the task was cancelled or its prerequisites failed. Owner-bound tasks are never run inline by `submit_or_run`.
+
+CPU readiness is not host completion. Upload, presentation and GPU-buffer retirement stay with the host, and the host acknowledges them, not the runtime. A timeout never stands in for a fence.
+
+## Shutdown
+
+Phases, each under the caller's deadline:
+1. `close`: further admissions are rejected `Closed`, and the caller keeps ownership.
+2. `CancelPending` mode only: every task that has not started is suppressed (cleanup only). Running bodies see `cancelled()`.
+3. Drain: wait until every admitted task has settled, serving owner delivery when called on the owner.
+4. Wait until attached producers have detached.
+5. Join the workers.
+
+On the deadline, `shutdown` returns a `DrainReport` and keeps everything alive (workers, records, handles), so it can be called again. The report has counts by state, the number of attached producers, and up to 16 unresolved task handles. `drain` is the same barrier without closing, and can be repeated. `destroy` shuts down without a deadline, then drops untaken payloads and frees storage.
+
+All three are refused on a worker of the runtime and inside an owner callback. `destroy` off the owner thread is refused, without closing, while owner-bound work is outstanding.
+
+**Producer lifetime protocol.** A thread other than the owner that will call into the runtime first calls `attach_producer` (false once closed), and calls `detach_producer` as its last use of the runtime pointer. Shutdown completes, and `destroy` frees, only after every producer has detached. This is the only safe way for an external thread to race `destroy`. Without it, the caller must join its producers before destroying.
+
+## Rejections
+
+`try_spawn` never runs user code. It returns a handle, or a `Rejected` reason with the caller still owning the context and payload:
+- `Full`: this class's records, edges or owner slots are currently taken.
+- `TooLarge`: the request exceeds a configured ceiling, so retrying cannot help.
+- `Closed`
+- `UnsupportedLane`
+- `InvalidDependency`: stale, foreign or duplicate prerequisites, or an open group.
+- `BudgetExceeded`: retained bytes.
+- `InvalidGroup`: `Desc.group` is stale, sealed or cancelled.
+- Owner-bound tasks: `Full` when every owner slot is reserved; `TooLarge` when `max_owner_backlog` is 0.
+
+A dependent (`after` / `when_all`) reserves its record and one edge per prerequisite in a single step under the lock, so a rejection leaves nothing registered. More prerequisites than the whole edge pool is `TooLarge`; fewer free edges than needed right now is `Full`.
+
+`submit_or_run` runs a ready, caller-eligible job inline only when the class is `Full`, through the same cleanup path. A group member is never run inline, because the group must count its completion.
+
+## What each operation may do
+
+"Lock" means the scheduler lock, held briefly for bookkeeping and never across user code. "User code" means bodies, capture cleanups, payload drops and owner callbacks.
+
+| Operation | Allocates | Blocks | Runs user code on the calling thread |
+|---|---|---|---|
+| `Runtime.create` | all fixed storage: records, edges, groups, owner ring, trace, drop queue; and the threads | until every worker reaches its loop | no |
+| `try_spawn`, `after`, `when_all` | no | lock only; never waits for capacity (`Full` instead) | no |
+| `submit_or_run` | no | lock only | **yes**, only when it returns `RanInline` (body, then cleanup) |
+| `status`, `take`, `cancel`, `reprioritize`, `counts`, `class_metrics`, `lock_metrics`, `trace_read` | no | lock only | no |
+| `release` | no | lock only | **may**: drops an untaken payload when it frees the record |
+| `wait`, `group_wait` | no | **until publication** or settlement; refused on its own workers | no |
+| `group_open` / `seal` / `cancel` / `release` | no | lock only | no |
+| `pump` (owner only) | no | lock only, plus the user code it runs | **yes**: delivery callbacks, owner cleanups, payload drops |
+| `wait_owner_work` | no | up to its timeout | no |
+| `drain`, `shutdown` | no | **up to the deadline**; `shutdown` also joins the workers once complete | **yes on the owner**: serves owner delivery while waiting |
+| `destroy` | frees everything | until everything settles, without a deadline | **yes**: owner delivery, and drops of untaken payloads |
+| `parallel_for`, `parallel_ranges`, `join_with_owner` | **one** scope record per call (none per item) | until every unit finishes | **yes**: units run on the caller (`CallerSafe`, or the class's own worker) and on workers |
+| `parallel.map` | one scope record | until done | yes, as above |
+| `parallel.reduce` / `scan` / `filter` | one partials array (`filter`: also one flag byte per element), from the runtime's allocator | until done | yes, as above |
+| `attach_producer`, `detach_producer`, `close` | no | lock only | no |
+
+Where user code runs:
+- **Bodies and ordinary capture cleanups:** on a worker of the task's class.
+- **Owner callbacks and `owner_cleanup` captures:** on the owner, in `pump`.
+- **Payload drops:** on whichever thread frees the record. That is the worker at settlement (no handle and nothing reading it), the thread calling `release`, the owner in `pump`, or `destroy`.
+
+## Cleanup by outcome
+
+"ctx" is the capture handed in `Desc.ctx`, "cleanup" its `Desc.cleanup`, and "payload" a result set with `Exec.set_payload`.
+
+| Outcome | Body ran | `cleanup` | Payload | What the caller sees |
+|---|---|---|---|---|
+| **Rejected** (any `Reject`) | no | **not called**: the caller still owns ctx | none | an `err(Reject)`, and no handle |
+| **Ran inline** (`submit_or_run` → `RanInline`) | yes, on the caller | once, on the caller | moved to the caller in the returned `Outcome` | no handle |
+| **Succeeded** (body returned 0) | yes | once, before publication: on a worker, or on the owner in `pump` with `owner_cleanup` | the runtime holds it until `take` (handle) or `Delivery.take` (callback); otherwise dropped once when the record is freed | `Succeeded`, with value and payload |
+| **Failed** (any other code) | yes | once, as above | as above, if one was set | `Failed` and the code |
+| **Cancelled by the body** (returned `CANCELLED`) | yes | once | as above | `Cancelled` |
+| **Suppressed before start** (`cancel`, `group_cancel`, `shutdown(CancelPending)`) | **no** | once, on a worker, or on the owner with `owner_cleanup` | none | `Cancelled` |
+| **Prerequisite failed** (AllSuccess) | **no** | once, as above | none | `PrereqFailed` |
+| **Stale at delivery** (revision moved on) | yes | once (an owner cleanup still runs) | dropped once when the record is freed, unless a handle holder takes it | the callback is skipped |
+| **Deadline expired** (`drain` / `shutdown` timeout) | (unchanged) | (unchanged) | (unchanged) | a `DrainReport` with `complete = false`; everything stays alive and valid; call again |
+| **`destroy`** | everything has settled first | every admitted ctx cleaned exactly once | untaken payloads dropped once | — |
+
+The seeded trials (`tests/jobs_soak.str`) check the first eight rows on every run:
+- exactly one cleanup per admitted ctx, and none per refused one
+- no body run twice
+- payloads = drops + takes
 
 ## Borrowed scoped work
 
@@ -87,6 +218,7 @@ loop { _ = rt.wait_owner_work(16); _ = rt.pump(32, 2000000) ... }
 - Each unit runs in a fresh scratch scope.
 - Nested scopes of the same class make progress with every worker busy.
 - `WorkerOnly` scopes refuse rather than hang: `UnsupportedLane`, `WrongContext` across classes, or `Full`.
+- A grain or a partition may be any positive size: one larger than the work is one range.
 
 ## Algorithms (`kit.jobs.parallel`)
 
@@ -94,13 +226,6 @@ loop { _ = rt.wait_owner_work(16); _ = rt.pump(32, 2000000) ... }
 - **`reduce_ranges[A]`** takes a fold written over a whole range (`fold(&acc, lo, hi, ctx)`). It uses the same partitions as `reduce`, with no call per element. Prefer it for bulk numeric folds: 10 M f64 take 5 ms against 21 ms for `reduce` and 14.5 ms serial.
 - **Typed throughout.** Each algorithm passes a generic kernel instantiated for its element types to a runtime scope as a function value; no casts are involved.
 - **Reproducible results.** Reduce, scan and filter use fixed partitions (default 4,096 elements) that never depend on the worker count, and combine partials in index order. Results are bit-identical across runs, budgets and classes. Associative operations equal the serial fold; floats may differ from it in the last bits unless `partition >= n`.
-
-## Metrics and trace
-
-- `counts()` gives runtime totals.
-- `class_metrics()` gives per-class submissions, rejections by reason, outcomes, claims by band, queue-wait and run times, and peaks.
-- `lock_metrics()` gives scheduler-lock acquisitions, contended acquisitions and wait time.
-- `Config.trace_capacity > 0` records a bounded, totally ordered event ring (`trace_read`, `trace_dropped`).
 
 ## The standalone `Pool` (`kit.jobs.pool`)
 
@@ -128,9 +253,7 @@ jobs.parallel_for(pool, n, body, (&ctx) as *u8)             // body(i, ctx) for 
 - **Bounded.** A thread's blocks return to the heap when its outermost scope ends, and a worker's when it exits.
 - **Every runtime body runs inside a fresh scope.**
 
-*`worker_slot(pool)` / `slot_count` are retired. Every non-worker thread got the same slot, and nested work ran on its parent's slot, so slot-indexed scratch could be corrupted by design. Use `Scratch`.*
-
-## Migrating from `Pool` to the runtime
+## From `Pool` to the runtime
 
 | Pool | Runtime |
 |---|---|
@@ -139,9 +262,8 @@ jobs.parallel_for(pool, n, body, (&ctx) as *u8)             // body(i, ctx) for 
 | `pool.submit(job, ctx)` + `WaitGroup` | `try_spawn` + `wait`, or a group (`group_open` … `group_wait`) |
 | blocking `submit` when full | `try_spawn` returns `Full`; retry later, or `submit_or_run` for caller-safe work |
 | `pool.wait(&group)` inside a job | express the dependency with `after` (no worker waits), or use a scope |
-| `TerrainWorld.pool` | `TerrainWorld.par_for` / `par_ctx` (see Strata3D `engine/src/jobs_terrain.str`) |
 
-## Tests and runner
+## Tests
 
 `powershell -File tests/run_jobs.ps1 -Mode Quick|Full|Bench|Soak` runs the suites in both builds, uncached, with:
 - the examples
@@ -153,7 +275,7 @@ It ends with a pass/fail matrix. The suites are:
 
 | Suite | Covers |
 |---|---|
-| `tests/jobs_pool.str` | the standalone pool, scratch, Codex regressions |
+| `tests/jobs_pool.str` | the standalone pool and scratch |
 | `tests/jobs_runtime.str` | budget split, profiles, startup unwind, handles, admission, cancellation, isolation |
 | `tests/jobs_scope.str` | scoped ranges, nesting, joins, eligibility, scratch safety |
 | `tests/jobs_graph.str` | dependencies, groups, registration races, graph pressure, cycles, cancellation |
@@ -161,9 +283,9 @@ It ends with a pass/fail matrix. The suites are:
 | `tests/jobs_sched.str` | claim order, eventual service, reprioritization, protected capacity, metrics, trace |
 | `tests/jobs_parallel.str` | the algorithms against serial references, and reproducibility |
 
-## Limitations
+## Limits
 
-- **One scheduler lock.** It was measured at about 0.1% of acquisitions contended in the million-job run. Per-class locks wait for evidence that they are needed.
+- **One scheduler lock.** `lock_metrics()` says how contended it is.
 - **No preemption.** Urgency orders claims; it never interrupts a running body.
 - **A panic in a body stops the process.** The toolchain has no recovery, so the runtime claims none.
 - **Allocation failure in `create` stops the process.** Only worker-spawn failure is recoverable (and tested).

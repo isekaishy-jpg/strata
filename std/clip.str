@@ -1,9 +1,13 @@
-//! Native Windows clipboard text utility (`CF_TEXT`) backed by `user32.dll` and `kernel32.dll`.
+//! Native Windows clipboard text utility backed by `user32.dll` and `kernel32.dll`. Text goes
+//! on and comes off the clipboard as UTF-16 (`CF_UNICODETEXT`) and is UTF-8 on this side, as
+//! all Strata text is: `CF_TEXT` is the system's code page, in which a character beyond ASCII
+//! reached other programs as two or three wrong ones.
 
 use std.mem
 test use std.str
+test use std.testing
 
-let CF_TEXT: u32 = 1
+let CF_UNICODETEXT: u32 = 13
 let GMEM_MOVEABLE: u32 = 2
 
 extern "kernel32.dll" fn GlobalAlloc(flags: u32, size: u64) -> ?*u8
@@ -26,9 +30,9 @@ up type ClipErr =
     | NoText
     | LockFailed
 
-/// Return true if plain text (`CF_TEXT`) is currently available on the clipboard.
+/// Return true if plain text is currently available on the clipboard.
 up fn has_text() -> bool {
-    return IsClipboardFormatAvailable(CF_TEXT) != 0
+    return IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
 }
 
 /// Clear all contents of the Windows clipboard.
@@ -43,9 +47,19 @@ up fn clear() -> void ! ClipErr {
     return ok()
 }
 
-/// Copy `s` onto the Windows clipboard as `CF_TEXT`.
+/// Copy `s` onto the Windows clipboard as text, giving its length. Text that is not UTF-8,
+/// or that holds a NUL, cannot be put there: `ClipErr.SetFailed`.
 up fn set_text(s: str) -> i64 ! ClipErr {
-    let h = GlobalAlloc(GMEM_MOVEABLE, (s.len + 1) as u64)
+    let wide = mem.wide_temp(s)
+    if wide == null {
+        return err(ClipErr.SetFailed)
+    }
+    defer mem.free_temp(wide as ?*u8)
+    var units: i64 = 0
+    loop wide[units] != 0 {
+        units += 1
+    }
+    let h = GlobalAlloc(GMEM_MOVEABLE, ((units + 1) * 2) as u64)
     if h == null {
         return err(ClipErr.AllocFailed)
     }
@@ -54,10 +68,8 @@ up fn set_text(s: str) -> i64 ! ClipErr {
         GlobalFree(h)
         return err(ClipErr.LockFailed)
     }
-    if s.len > 0 {
-        mem.copy_bytes(dst, s.ptr, s.len)
-    }
-    dst[s.len] = 0
+    // The text and its NUL.
+    mem.copy_bytes(dst, wide as *u8, (units + 1) * 2)
     GlobalUnlock(h)
 
     if OpenClipboard(null) == 0 {
@@ -70,7 +82,7 @@ up fn set_text(s: str) -> i64 ! ClipErr {
         GlobalFree(h)
         return err(ClipErr.EmptyFailed)
     }
-    if SetClipboardData(CF_TEXT, h) == null {
+    if SetClipboardData(CF_UNICODETEXT, h) == null {
         GlobalFree(h)
         return err(ClipErr.SetFailed)
     }
@@ -78,14 +90,14 @@ up fn set_text(s: str) -> i64 ! ClipErr {
     return ok(s.len)
 }
 
-/// Read `CF_TEXT` from the Windows clipboard into an Arena-allocated NUL-terminated string.
+/// Read the clipboard's text into an Arena-allocated NUL-terminated string, as UTF-8.
 up fn get_text(arena: mem.Allocator) -> str ! ClipErr {
     if OpenClipboard(null) == 0 {
         return err(ClipErr.OpenFailed)
     }
     defer CloseClipboard()
 
-    let h = GetClipboardData(CF_TEXT)
+    let h = GetClipboardData(CF_UNICODETEXT)
     if h == null {
         return err(ClipErr.NoText)
     }
@@ -94,73 +106,12 @@ up fn get_text(arena: mem.Allocator) -> str ! ClipErr {
         return err(ClipErr.LockFailed)
     }
     defer GlobalUnlock(h)
-
-    var len: i64 = 0
-    loop src[len] != 0 {
-        len += 1
-    }
-    let out = mem.alloc_bytes(arena, len + 1)
-    if len > 0 {
-        mem.copy_bytes(out, src, len)
-    }
-    out[len] = 0
-    return ok(out[0..len])
+    return ok(mem.utf8_from_wide(src as *u16, -1, arena))
 }
 
 // =================================================================================
 // Tests
 // =================================================================================
-
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
 
 test "clip" {
     var arena = mem.Arena.pages(65536)
@@ -174,7 +125,8 @@ test "clip" {
         had_prev = true
     }
 
-    let payload = "Hello from Strata std.clip!"
+    // With letters beyond ASCII: the clipboard holds UTF-16, and gives back what it was given.
+    let payload = "Hello from Strata std.clip! caf\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC"
     let n = set_text(payload) catch { assert(false)
     return }
     assert(n == payload.len)
@@ -191,6 +143,6 @@ test "clip" {
         let _ = clear() catch { 0 }
     }
 
-    outln("clip_ok")
-    assert(same_text(printed(), "clip_ok\n"))
+    testing.outln("clip_ok")
+    assert(testing.same_text(testing.printed(), "clip_ok\n"))
 }

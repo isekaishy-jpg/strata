@@ -62,7 +62,7 @@ The bundle directory must be new. Use `--bank folder` for an explicit library. T
 
 | Responsibility | Source |
 | --- | --- |
-| Voice and layer definitions | `kit/synth/INSTRUMENTS.md`, `instrument.str`, `parameters.str`, `voice.str` |
+| Voice and layer definitions | `docs/instruments.md`, `instrument.str`, `parameters.str`, `voice.str` |
 | Disk pages and rate conversion | `kit/audio/sample_stream.str`, `bandlimit.str`, `kit/synth/sampler.str` |
 | Processing and recording | `kit/dsp/chain.str`, `recording.str`, `material.str` |
 | Production and events | `kit/music/project.str`, `transport.str`, `bounce.str`, `kit/sfx/event.str` |

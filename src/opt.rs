@@ -207,7 +207,14 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
                     }
                     continue;
                 }
-                Instr::Store { .. } | Instr::Call { .. } | Instr::CallExtern { .. } | Instr::CallIndirect { .. } | Instr::Intrinsic { .. } => {
+                // Zeroing writes memory as a store does (BUG 336): `t = P { a: 0, b: 0 }` over a
+                // copy of a constant is a `MemZero`, and a load after it reads the zeroes.
+                Instr::Store { .. }
+                | Instr::MemZero { .. }
+                | Instr::Call { .. }
+                | Instr::CallExtern { .. }
+                | Instr::CallIndirect { .. }
+                | Instr::Intrinsic { .. } => {
                     copied.clear();
                     continue;
                 }
@@ -233,6 +240,9 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
             }
             if g.init_str.is_some() && off < 8 {
                 continue; // pointer filled in by the linker
+            }
+            if g.init_strs.iter().any(|&(at, _)| (at as i64) < off + width && off < at as i64 + 8) {
+                continue; // a string's pointer further in, likewise
             }
             if let Some(&(_, fn_id)) = g.init_fns.iter().find(|&&(at, _)| at as i64 == off) {
                 if size == MemSize::B8 {
@@ -1327,11 +1337,16 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
             }
         }
         let carried = &live_in[index[&body]];
-        let local: HashSet<VReg> = defined
+        // In rising order: each copy of the body gives them fresh names in this order, and a
+        // value's name decides which register it gets when two would do. Taken in a hash set's
+        // order, which differs from one run of the compiler to the next, the same source built
+        // twice gave two different programs (BUG 279).
+        let mut local: Vec<VReg> = defined
             .iter()
             .copied()
             .filter(|v| *v != iv && !used_outside.contains(v) && !carried.contains(v))
             .collect();
+        local.sort_unstable();
         // The copies, in order: each one's latch goes on to the next, the last's to the exit.
         let first_new = f.blocks.len();
         let per = blocks.len();
@@ -1394,11 +1409,14 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
 
 /// The dominator tree of the blocks reachable from block 0.
 ///
-/// Built by the Cooper-Harvey-Kennedy method: blocks are visited in reverse postorder and
-/// each one's immediate dominator is the meeting point, in the tree so far, of its
-/// predecessors. That takes time close to the size of the graph. Keeping a full set of
-/// dominators per block instead costs the square of the block count in memory and, on a
-/// long chain of branches, its cube in time.
+/// Built by the Semi-NCA method (Georgiadis): each block's semidominator from a walk of the
+/// blocks in the order a depth-first search first met them, last first, and its immediate
+/// dominator from that by a walk up the tree so far. That takes time close to the size of the
+/// graph whatever its shape. Meeting each block's predecessors in the tree (Cooper, Harvey and
+/// Kennedy), which this replaced, walks from every predecessor up to the meeting point: a
+/// `match` of N arms, which all jump to the block after it from N depths, cost N squared
+/// (BUG 284). Keeping a full set of dominators per block costs the square of the block count
+/// in memory and, on a long chain of branches, its cube in time.
 struct DomTree {
     /// Immediate dominator of each block; `NONE` for block 0 and for unreachable blocks.
     idom: Vec<BlockId>,
@@ -1419,7 +1437,123 @@ impl DomTree {
                 succs[p].push(b);
             }
         }
-        // Postorder from block 0, without recursion: a function can be one long chain.
+        let mut idom = Self::immediate(n, preds, &succs);
+        idom[0] = Self::NONE;
+
+        let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for b in 1..n {
+            if idom[b] != Self::NONE {
+                children[idom[b]].push(b);
+            }
+        }
+        let mut enter = vec![0usize; n];
+        let mut leave = vec![0usize; n];
+        let mut clock = 1;
+        let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
+        enter[0] = clock;
+        while let Some(&mut (b, ref mut next)) = stack.last_mut() {
+            if let Some(&c) = children[b].get(*next) {
+                *next += 1;
+                clock += 1;
+                enter[c] = clock;
+                stack.push((c, 0));
+            } else {
+                clock += 1;
+                leave[b] = clock;
+                stack.pop();
+            }
+        }
+        DomTree { idom, enter, leave }
+    }
+
+    /// The immediate dominator of each block reachable from block 0; `NONE` for the rest,
+    /// and block 0 for itself.
+    fn immediate(n: usize, preds: &[Vec<BlockId>], succs: &[Vec<BlockId>]) -> Vec<BlockId> {
+        const NONE: usize = usize::MAX;
+        // Blocks numbered as a depth-first search first meets them, without recursion: a
+        // function can be one long chain. From here on a block is its number.
+        let mut number = vec![NONE; n];
+        let mut block: Vec<BlockId> = Vec::with_capacity(n);
+        let mut parent: Vec<usize> = Vec::with_capacity(n);
+        let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
+        number[0] = 0;
+        block.push(0);
+        parent.push(NONE);
+        while let Some(&mut (b, ref mut next)) = stack.last_mut() {
+            if let Some(&s) = succs[b].get(*next) {
+                *next += 1;
+                if number[s] == NONE {
+                    number[s] = block.len();
+                    block.push(s);
+                    parent.push(number[b]);
+                    stack.push((s, 0));
+                }
+            } else {
+                stack.pop();
+            }
+        }
+        let count = block.len();
+        // `semi[w]`: the lowest-numbered block from which a path reaches `w` through blocks
+        // numbered above `w` only. `label[v]`: the block with the lowest `semi` on the way from
+        // `v` up to the root of its tree in the forest of blocks already seen, which `ancestor`
+        // holds with its paths shortened as they are walked.
+        let mut semi: Vec<usize> = (0..count).collect();
+        let mut label: Vec<usize> = (0..count).collect();
+        let mut ancestor = vec![NONE; count];
+        let mut idom = vec![NONE; count];
+        let mut path: Vec<usize> = Vec::new();
+        for w in (1..count).rev() {
+            for &p in &preds[block[w]] {
+                let v = number[p];
+                if v == NONE {
+                    continue;
+                }
+                let lowest = if ancestor[v] == NONE {
+                    v
+                } else {
+                    path.clear();
+                    let mut x = v;
+                    while ancestor[ancestor[x]] != NONE {
+                        path.push(x);
+                        x = ancestor[x];
+                    }
+                    for &y in path.iter().rev() {
+                        let above = ancestor[y];
+                        if semi[label[above]] < semi[label[y]] {
+                            label[y] = label[above];
+                        }
+                        ancestor[y] = ancestor[above];
+                    }
+                    label[v]
+                };
+                if semi[lowest] < semi[w] {
+                    semi[w] = semi[lowest];
+                }
+            }
+            ancestor[w] = parent[w];
+            idom[w] = parent[w];
+        }
+        // In rising order every block above `w` in the tree has its dominator already.
+        for w in 1..count {
+            let mut d = idom[w];
+            while d > semi[w] {
+                d = idom[d];
+            }
+            idom[w] = d;
+        }
+        let mut out = vec![NONE; n];
+        out[0] = 0;
+        for w in 1..count {
+            out[block[w]] = block[idom[w]];
+        }
+        out
+    }
+
+    /// The same by meeting each block's predecessors in the tree so far, until nothing
+    /// changes: the method `immediate` replaced, kept to check it against.
+    #[cfg(test)]
+    fn immediate_by_meeting(n: usize, preds: &[Vec<BlockId>], succs: &[Vec<BlockId>]) -> Vec<BlockId> {
+        // Postorder from block 0.
         let mut order_no = vec![Self::NONE; n];
         let mut postorder: Vec<BlockId> = Vec::with_capacity(n);
         let mut seen = vec![false; n];
@@ -1474,32 +1608,7 @@ impl DomTree {
                 }
             }
         }
-        idom[0] = Self::NONE;
-
-        let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); n];
-        for b in 1..n {
-            if idom[b] != Self::NONE {
-                children[idom[b]].push(b);
-            }
-        }
-        let mut enter = vec![0usize; n];
-        let mut leave = vec![0usize; n];
-        let mut clock = 1;
-        let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
-        enter[0] = clock;
-        while let Some(&mut (b, ref mut next)) = stack.last_mut() {
-            if let Some(&c) = children[b].get(*next) {
-                *next += 1;
-                clock += 1;
-                enter[c] = clock;
-                stack.push((c, 0));
-            } else {
-                clock += 1;
-                leave[b] = clock;
-                stack.pop();
-            }
-        }
-        DomTree { idom, enter, leave }
+        idom
     }
 
     fn idom(&self, b: BlockId) -> Option<BlockId> {
@@ -2179,6 +2288,17 @@ fn dce_fn(f: &mut IrFn) {
             removed += before - bb.instrs.len();
         }
         if removed == 0 {
+            // A call stays for what it does; a result nothing reads is not kept: the code
+            // generator would move it out of RAX into a register or a slot for nothing.
+            for bb in &mut f.blocks {
+                for ins in &mut bb.instrs {
+                    if let Instr::Call { dst, .. } | Instr::CallExtern { dst, .. } | Instr::CallIndirect { dst, .. } = ins
+                        && dst.is_some_and(|d| !used.contains(&d))
+                    {
+                        *dst = None;
+                    }
+                }
+            }
             break;
         }
     }
@@ -2206,15 +2326,28 @@ fn resolve_trampoline(blocks: &[BasicBlock], mut cur: BlockId) -> BlockId {
 /// jumps to the side taken (BUGS 192). An iterator's `next` sets its optional's flag to a
 /// constant on each way out, and the loop tests it straight after: threaded, the loop is the
 /// one written by hand. The copies keep every value `b` would have made,
-/// so this is right whatever else reads them; dead-code elimination removes the rest. One sweep
-/// a call, so a loop that constants decide for ever cannot grow a block without end. A loop's
+/// so this is right whatever else reads them; dead-code elimination removes the rest. Each
+/// block's jump is moved once a call, so a loop that constants decide for ever cannot grow a
+/// block without end. A loop's
 /// header is left alone: entering a loop whose first test constants decide would turn it into
 /// one tested at the bottom, which the unrolling of small loops does not recognise.
 fn thread_known_branches(f: &mut IrFn) -> bool {
     const MAX_COPIED: usize = 4;
     let mut changed = false;
+    // A round finds, under one dominator tree, every jump that can go past the test it reaches,
+    // and makes those that share the first one's test. A function that sets a constant on many
+    // paths to one test (a `match` of constants whose result is tested) is then done in one
+    // round; a tree built again after every jump made it the cube of its arms (BUG 327). A
+    // block's jump is moved once a call, as one sweep moved it, so a loop that constants decide
+    // for ever cannot grow a block without end.
+    let mut moved = vec![false; f.blocks.len()];
+    loop {
     let mut doms: Option<(Vec<Vec<BlockId>>, DomTree)> = None;
+    let mut found: Vec<(BlockId, BlockId, BlockId)> = Vec::new();
     for p in 0..f.blocks.len() {
+        if moved[p] {
+            continue;
+        }
         let Terminator::Jump(b) = f.blocks[p].term else { continue };
         if b == p || f.blocks[b].instrs.len() > MAX_COPIED {
             continue;
@@ -2284,15 +2417,23 @@ fn thread_known_branches(f: &mut IrFn) -> bool {
         if target == b {
             continue;
         }
+        found.push((p, b, target));
+    }
+    let Some(&(_, test, _)) = found.first() else { break };
+    // The jumps to one test go together. Taking jumps away from a block that heads no loop
+    // leaves it heading none: the paths that avoid it only grow in number. A jump to another
+    // test waits for the next round's tree, since a new edge may close a loop round that one.
+    for &(p, b, target) in found.iter().filter(|(_, b, _)| *b == test) {
         let copies = f.blocks[b].instrs.clone();
         f.blocks[p].instrs.extend(copies);
         f.blocks[p].term = Terminator::Jump(target);
-        changed = true;
-        // The new edge may close a loop: work out the headers again before the next.
-        doms = None;
+        moved[p] = true;
+    }
+    changed = true;
     }
     changed
 }
+
 
 /// The predecessors of each block reachable from block 0 (by edges from reachable blocks), and
 /// the dominator tree.
@@ -2997,35 +3138,40 @@ fn instr_def_any(ins: &Instr) -> Option<VReg> {
 /// jump to the entry block, so later loop passes see a loop. `form_tail_calls` handles the
 /// remaining shapes after optimization.
 fn tco_fn(f: &mut IrFn) {
-    if f.blocks.is_empty() || frame_address_escapes(f) {
+    // Few functions call themselves last, so that is looked for first: whether the frame's
+    // address escapes takes reading the whole function several times over, and asked of every
+    // function it was a seventh of the optimizer's time on a large program.
+    if !(0..f.blocks.len()).any(|bi| ends_in_self_tail_call(f, bi)) || frame_address_escapes(f) {
         return;
     }
 
-    let self_id = f.id;
-    let n_params = f.params.len();
     let entry = f.blocks[0].id;
 
     for bi in 0..f.blocks.len() {
-        let is_self_tail = match (f.blocks[bi].instrs.last(), &f.blocks[bi].term) {
-            (
-                Some(Instr::Call {
-                    dst, fn_id, args, ..
-                }),
-                Terminator::Ret(ret_opt),
-            ) if *fn_id == self_id && args.len() == n_params => match (dst, ret_opt) {
-                (None, None) => true,
-                (Some(d), Some((r, _))) => d == r,
-                _ => false,
-            },
-            _ => false,
-        };
-        if !is_self_tail {
+        if !ends_in_self_tail_call(f, bi) {
             continue;
         }
         let Some(Instr::Call { args, .. }) = f.blocks[bi].instrs.pop() else {
             unreachable!()
         };
         jump_to_entry_with_args(f, bi, &args, entry);
+    }
+}
+
+/// Whether block `bi` ends by calling the function itself and returning what the call gave.
+fn ends_in_self_tail_call(f: &IrFn, bi: usize) -> bool {
+    match (f.blocks[bi].instrs.last(), &f.blocks[bi].term) {
+        (
+            Some(Instr::Call {
+                dst, fn_id, args, ..
+            }),
+            Terminator::Ret(ret_opt),
+        ) if *fn_id == f.id && args.len() == f.params.len() => match (dst, ret_opt) {
+            (None, None) => true,
+            (Some(d), Some((r, _))) => d == r,
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -3775,12 +3921,22 @@ fn inline_small_functions(prog: &mut IrProgram) -> bool {
 
     let mut any_inlined = false;
     for caller in &mut prog.functions {
-        // The position of the caller's statement being read, for the code inlined into it.
+        // The position of the caller's statement being read, for the code inlined into it. A
+        // block starts in the statement its predecessor ended in, not the one the block before
+        // it in the list did (BUG 355): a call after a run-time check's branch was given the
+        // line of an earlier statement's check. Blocks added below start where they were split.
+        let mut starts_in: Vec<Option<(u32, u32)>> = crate::ir::positions_at_block_starts(caller)
+            .into_iter()
+            .map(|p| p.map(|(file, line, _, called_from)| called_from.unwrap_or((file, line))))
+            .collect();
         let mut here: Option<(u32, u32)> = None;
         let mut bi = 0;
         while bi < caller.blocks.len() {
             if caller.blocks.len() >= 256 {
                 break;
+            }
+            if let Some(Some(at)) = starts_in.get(bi) {
+                here = Some(*at);
             }
             let mut did_split = false;
 
@@ -3943,6 +4099,8 @@ fn inline_small_functions(prog: &mut IrProgram) -> bool {
                                         instrs: suffix,
                                         term: orig_term,
                                     });
+                                    // The callee's blocks and the rest of this one start at the call.
+                                    starts_in.resize(caller.blocks.len(), here);
                                     break;
                                 }
                             }
@@ -4095,7 +4253,7 @@ fn remove_writes_to_unread_slots(f: &mut IrFn) -> bool {
                 Instr::Store { addr, .. } => {
                     used.remove(&addr);
                 }
-                Instr::MemCopy { dst, .. } => {
+                Instr::MemCopy { dst, .. } | Instr::MemZero { dst, .. } => {
                     used.remove(&dst);
                 }
                 Instr::AddImm { dst, src, .. } if slot_of.contains_key(&dst) => {
@@ -4126,7 +4284,7 @@ fn remove_writes_to_unread_slots(f: &mut IrFn) -> bool {
         let before = bb.instrs.len();
         bb.instrs.retain(|ins| match *ins {
             Instr::Store { addr, .. } => !unread(addr),
-            Instr::MemCopy { dst, .. } => !unread(dst),
+            Instr::MemCopy { dst, .. } | Instr::MemZero { dst, .. } => !unread(dst),
             _ => true,
         });
         removed |= bb.instrs.len() != before;
@@ -5916,6 +6074,7 @@ fn value_lookup(
             size: bytes.len(),
             init_bytes: bytes,
             init_str: None,
+            init_strs: Vec::new(),
             init_fns: Vec::new(),
             init_self: Vec::new(),
             read_only: true,
@@ -6041,5 +6200,88 @@ mod tests {
         assert_eq!(globals[0].init_bytes, [50, 51, 52, 53]);
         assert_eq!(globals[1].init_bytes, [60, 61, 62, 63]);
         assert!(globals.iter().all(|g| g.read_only));
+    }
+
+    #[test]
+    fn dominators_are_the_same_by_either_method() {
+        // Graphs of every shape a small generator makes: chains, a fan of arms meeting in one
+        // block (a `match`), loops, blocks nothing reaches. The Semi-NCA tree is the tree that
+        // meeting predecessors gives.
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |below: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for round in 0..3000 {
+            let n = 1 + next(if round % 10 == 0 { 120 } else { 14 });
+            let mut succs: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+            match round % 4 {
+                // Anything to anything.
+                0 => {
+                    for b in 0..n {
+                        for _ in 0..next(4) {
+                            succs[b].push(next(n));
+                        }
+                    }
+                }
+                // A chain of tests, each with an arm to the last block.
+                1 => {
+                    for b in 0..n.saturating_sub(1) {
+                        succs[b].push(b + 1);
+                        if next(2) == 0 {
+                            succs[b].push(n - 1);
+                        }
+                    }
+                }
+                // Forward edges with a few back.
+                _ => {
+                    for b in 0..n {
+                        for _ in 0..1 + next(2) {
+                            let to = b + 1 + next(3);
+                            if to < n {
+                                succs[b].push(to);
+                            }
+                        }
+                        if next(5) == 0 {
+                            succs[b].push(next(b + 1));
+                        }
+                    }
+                }
+            }
+            // The predecessors that block 0 reaches, as the passes give them.
+            let mut seen = vec![false; n];
+            let mut stack = vec![0];
+            seen[0] = true;
+            while let Some(b) = stack.pop() {
+                for &t in &succs[b] {
+                    if !seen[t] {
+                        seen[t] = true;
+                        stack.push(t);
+                    }
+                }
+            }
+            let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+            let mut reached: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+            for b in 0..n {
+                if seen[b] {
+                    for &t in &succs[b] {
+                        preds[t].push(b);
+                        reached[b].push(t);
+                    }
+                }
+            }
+            let quick = DomTree::immediate(n, &preds, &reached);
+            let slow = DomTree::immediate_by_meeting(n, &preds, &reached);
+            assert_eq!(quick, slow, "round {round}: {succs:?}");
+            let tree = DomTree::build(n, &preds);
+            for b in 1..n {
+                assert_eq!(tree.reachable(b), seen[b]);
+                if seen[b] {
+                    assert!(tree.dominates(0, b) && tree.dominates(quick[b], b));
+                }
+            }
+        }
     }
 }

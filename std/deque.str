@@ -26,11 +26,14 @@ up fn Deque.new[T](alloc: mem.Allocator) -> Deque[T] {
 /// An empty `Deque[T]` allocating from `alloc`, with at least `min_cap` slots (rounded up to a
 /// power of two).
 up fn Deque.with_capacity[T](alloc: mem.Allocator, min_cap: i64) -> Deque[T] {
-    var cap: i64 = 8
-    loop cap < min_cap {
-        cap <<= 1
-    }
+    let cap = mem.room_pow2(min_cap, 8)
     return Deque[T] { ptr: mem.alloc_array[T](alloc, cap), head: 0, len: 0, cap: cap, alloc: alloc }
+}
+
+// `d` changed, which ends the walks over it: counted in `--debug` builds, under
+// `if debug_build()`, so other builds pay nothing.
+fn changed[T](d: *Deque[T]) {
+    d.changes +%= 1
 }
 
 /// Give all memory owned by `d` back to its allocator.
@@ -41,6 +44,7 @@ up fn Deque.free[T](d: *Deque[T]) {
         d.head = 0
         d.len = 0
         d.cap = 0
+        if debug_build() { changed[T](d) }
     }
 }
 
@@ -48,6 +52,7 @@ up fn Deque.free[T](d: *Deque[T]) {
 up fn Deque.clear[T](d: *Deque[T]) {
     d.head = 0
     d.len = 0
+    if debug_build() { changed[T](d) }
 }
 
 up fn Deque.len[T](d: *Deque[T]) -> i64 {
@@ -73,9 +78,6 @@ fn deque_grow[T](d: *Deque[T]) {
     d.ptr = new_ptr
     d.head = 0
     d.cap = new_cap
-    if debug_build() {
-        d.changes +%= 1
-    }
 }
 
 /// Push `val` onto the back of `d` (amortized O(1)).
@@ -86,6 +88,7 @@ up fn Deque.push_back[T](d: *Deque[T], val: T) {
     let idx = (d.head + d.len) & (d.cap - 1)
     d.ptr[idx] = val
     d.len += 1
+    if debug_build() { changed[T](d) }
 }
 
 /// Push `val` onto the front of `d` (amortized O(1)).
@@ -96,6 +99,7 @@ up fn Deque.push_front[T](d: *Deque[T], val: T) {
     d.head = (d.head - 1) & (d.cap - 1)
     d.ptr[d.head] = val
     d.len += 1
+    if debug_build() { changed[T](d) }
 }
 
 /// Take the front element off, or null when there is none.
@@ -106,6 +110,7 @@ up fn Deque.pop_front[T](d: *Deque[T]) -> ?T {
     let val = d.ptr[d.head]
     d.head = (d.head + 1) & (d.cap - 1)
     d.len -= 1
+    if debug_build() { changed[T](d) }
     return val
 }
 
@@ -117,6 +122,7 @@ up fn Deque.pop_back[T](d: *Deque[T]) -> ?T {
     let idx = (d.head + d.len - 1) & (d.cap - 1)
     let val = d.ptr[idx]
     d.len -= 1
+    if debug_build() { changed[T](d) }
     return val
 }
 
@@ -174,57 +180,6 @@ up fn Deque.iter[T](d: *Deque[T]) -> DequeIter[T] {
 // =================================================================================
 // Tests
 // =================================================================================
-
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
 
 test type Pair = {
     k: i64,
@@ -288,6 +243,35 @@ test "deque" {
     assert(p0 != null && p1 != null)
     assert(p0.k == 1 && p0.v == 10 && p1.k == 2 && p1.v == 20)
 
-    outln("deque_ok")
-    assert(same_text(printed(), "deque_ok\n"))
+    testing.outln("deque_ok")
+    assert(testing.same_text(testing.printed(), "deque_ok\n"))
+}
+
+test "bug287 a deque changed while it is walked stops a --debug build, its length the same or not" expects panic("a Deque changed while it was being walked") {
+    var d = Deque.new[i64](&testing.alloc)
+    defer d.free()
+    loop i in 0..6 { d.push_back(i) }
+    var it = d.iter()
+    let first = it.next()
+    let second = it.next()
+    assert(first != null && first == 0 && second != null && second == 1)
+    // One off the front and one on the back: as many as before.
+    let _ = d.pop_front()
+    d.push_back(9)
+    if !debug_build() {
+        // A release build counts nothing and checks nothing: the walk goes on, one item
+        // further along than it was. It then stops as the `--debug` build does, so that the
+        // test says the same in both.
+        assert(d.changes == 0)
+        let third = it.next()
+        assert(third != null && third == 3)
+        panic("a Deque changed while it was being walked")
+    }
+    assert(d.changes > 0)
+    let _ = it.next()
+}
+
+test "bug294 a deque asked for room past any doubling is refused" expects panic("a collection was asked for room for more than 2^62 items") {
+    var d = Deque.with_capacity[i64](&testing.alloc, 0x7000_0000_0000_0000)
+    d.free()
 }

@@ -7,8 +7,9 @@
 //! it, with its stack; rails reads the stop into the same report as the exact engine's.
 //!
 //! It is less exact than the exact engine: a pointer that strays into another live block is not
-//! noticed, the stack and globals are not checked, nor atomics, and leaks are left to the exact
-//! engine.
+//! noticed, the stack and globals are not checked, nor atomics. Leaks are counted when the
+//! program's `main` returns, each block still live by its size; where each was made is the
+//! exact engine's to say, and the replay of such a run asks for it.
 //!
 //! With `threads` (M339) the pass also turns on rails' race checks (`rails_race`): each access of
 //! the heap and of the program's writable data is checked against the last write and read of its
@@ -47,6 +48,9 @@ pub fn pass_threads(ir: &mut IrProgram) {
 
 fn pass_with(ir: &mut IrProgram, threads: bool) {
     let find = |suffix: &str| ir.functions.iter().find(|f| f.name.ends_with(suffix)).map(|f| (f.id, f.name.clone()));
+    // Where the program's `main` returns, rails' heap says what was never freed (BUG 356).
+    let leaks = find("_rails_leaks").map(|(id, _)| id);
+    let entry = ir.entry_fn;
     let (Some((read, name)), Some((write, _)), Some((copy, _)), Some((zero, _)), Some((foreign, _))) =
         (find("_rails_check_read"), find("_rails_check_write"), find("_rails_check_copy"), find("_rails_check_zero"), find("_rails_check_foreign"))
     else {
@@ -56,19 +60,19 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
     if let Some(b) = flag.init_bytes.first_mut() {
         *b = 1;
     }
-    // Races: the checks, and `sync`'s module, whose own code is not checked for them.
-    let race = if threads {
-        let (Some((check, _)), Some((release, _)), Some((acquire, _)), Some((_, taken))) =
-            (find("_rails_check_race"), find("_rails_race_release"), find("_rails_race_acquire"), find("_rails_taken"))
-        else {
-            return;
-        };
-        if let Some(b) = ir.globals.iter_mut().find(|g| g.name.ends_with("_rails_race")).and_then(|g| g.init_bytes.first_mut()) {
-            *b = 1;
+    // Races: the checks, and `sync`'s module, whose own code is not checked for them. A program
+    // that does not load `std.sync` has no such module, and is checked all the same (BUG 358):
+    // the pass once left here, before any function had been given even its memory checks.
+    let race = match (threads, find("_rails_check_race"), find("_rails_race_release"), find("_rails_race_acquire")) {
+        (true, Some((check, _)), Some((release, _)), Some((acquire, _))) => {
+            let sync = find("_rails_taken").map(|(_, taken)| taken.trim_end_matches("rails_taken").to_string());
+            if let Some(b) = ir.globals.iter_mut().find(|g| g.name.ends_with("_rails_race")).and_then(|g| g.init_bytes.first_mut()) {
+                *b = 1;
+            }
+            Some((check, release, acquire, sync))
         }
-        Some((check, release, acquire, taken.trim_end_matches("rails_taken").to_string()))
-    } else {
-        None
+        // Without rails' race checks the memory checks still go in.
+        _ => None,
     };
     // Rails' own heap and checks are not checked: they are what checks. `std.mem`'s copies and
     // zeroing are checked where they are called, as one copy or zeroing, as AddressSanitizer checks
@@ -107,7 +111,7 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
         if f.name.starts_with(&module) && (f.name.contains("rails_") || copy_fns.contains(&f.id) || zero_fns.contains(&f.id)) {
             continue;
         }
-        let races = race.as_ref().filter(|(.., sync)| !f.name.starts_with(sync.as_str()));
+        let races = race.as_ref().filter(|(.., sync)| !sync.as_ref().is_some_and(|s| f.name.starts_with(s.as_str())));
         for b in &mut f.blocks {
             let mut out = Vec::with_capacity(b.instrs.len() * 2);
             for ins in std::mem::take(&mut b.instrs) {
@@ -203,6 +207,15 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
                 out.extend(after);
             }
             b.instrs = out;
+        }
+    }
+    if let (Some(leaks), Some(entry)) = (leaks, entry)
+        && let Some(f) = ir.functions.iter_mut().find(|f| f.id == entry)
+    {
+        for b in &mut f.blocks {
+            if matches!(b.term, strata::ir::Terminator::Ret(_)) {
+                b.instrs.push(Instr::Call { dst: None, fn_id: leaks, args: Vec::new(), ret_ty: None });
+            }
         }
     }
 }

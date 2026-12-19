@@ -33,10 +33,6 @@ pub fn diagnostic_to_json(diag: &Diagnostic) -> String {
     )
 }
 
-pub fn ok_diagnostics_json() -> String {
-    "{\"ok\":true,\"diagnostics\":[]}".to_string()
-}
-
 pub fn extract_symbols_json(src: &str, file_name: &str) -> Result<String, Diagnostic> {
     // Parsing recurses once per level of nesting; it gets the stack a build gets.
     crate::stack::with_room(|| extract_symbols_json_here(src, file_name))

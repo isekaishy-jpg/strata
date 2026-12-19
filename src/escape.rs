@@ -115,8 +115,8 @@ pub fn check(program: &TypedProgram) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-/// Every expression in a block, inner ones included.
-fn walk_block(b: &TypedBlock, f: &mut dyn FnMut(&TypedExpr)) {
+/// Every expression in a block, inner ones included: each before the expressions inside it.
+pub(crate) fn walk_block(b: &TypedBlock, f: &mut dyn FnMut(&TypedExpr)) {
     for s in &b.stmts {
         walk_stmt(s, f);
     }
@@ -253,9 +253,18 @@ struct FnAnalysis<'a> {
     summaries: &'a [Summary],
     by_id: &'a HashMap<FnId, usize>,
     impls: &'a HashMap<(InterfaceId, usize), BTreeSet<FnId>>,
-    /// Local names, parameters first, and what each may point into, by byte range of the
-    /// local (a record's fields are kept apart; `(0, WHOLE)` is the whole value).
+    /// The names in scope, a list for each open block, innermost last: two locals of one name
+    /// in different blocks are two locals.
+    scopes: Vec<Vec<(String, usize)>>,
+    /// The local each declaration made, in the order a pass over the body meets them, so
+    /// that every pass gives a declaration the same local.
+    decls: Vec<usize>,
+    next_decl: usize,
+    /// The local last declared under each name, for a name read where no block in scope
+    /// declares it, and the locals made for names nothing declared.
     names: HashMap<String, usize>,
+    /// Locals, parameters first, and what each may point into, by byte range of the
+    /// local (a record's fields are kept apart; `(0, WHOLE)` is the whole value).
     local_names: Vec<String>,
     origins: Vec<Vec<(usize, usize, Set)>>,
     changed: bool,
@@ -282,6 +291,9 @@ impl<'a> FnAnalysis<'a> {
             summaries,
             by_id,
             impls,
+            scopes: vec![Vec::new()],
+            decls: Vec::new(),
+            next_decl: 0,
             names: HashMap::new(),
             local_names: Vec::new(),
             origins: Vec::new(),
@@ -292,16 +304,14 @@ impl<'a> FnAnalysis<'a> {
             at: None,
         };
         for (i, (name, _)) in f.params.iter().enumerate() {
-            let n = fa.local(name);
+            let n = fa.new_local(name);
+            fa.scopes[0].push((name.clone(), n));
             fa.add(n, &Set::from([Origin::Param(i)]));
         }
         fa
     }
 
-    fn local(&mut self, name: &str) -> usize {
-        if let Some(&n) = self.names.get(name) {
-            return n;
-        }
+    fn new_local(&mut self, name: &str) -> usize {
         let n = self.origins.len();
         self.names.insert(name.to_string(), n);
         self.local_names.push(name.to_string());
@@ -309,10 +319,44 @@ impl<'a> FnAnalysis<'a> {
         n
     }
 
+    /// The local a declaration of `name` makes, in the innermost open block.
+    fn declare(&mut self, name: &str) -> usize {
+        let k = self.next_decl;
+        self.next_decl += 1;
+        let n = match self.decls.get(k) {
+            Some(&n) => {
+                self.names.insert(name.to_string(), n);
+                n
+            }
+            None => {
+                let n = self.new_local(name);
+                self.decls.push(n);
+                n
+            }
+        };
+        self.scopes.last_mut().expect("the function's own scope is never closed").push((name.to_string(), n));
+        n
+    }
+
+    /// The local `name` names here.
+    fn local(&mut self, name: &str) -> usize {
+        for scope in self.scopes.iter().rev() {
+            if let Some((_, n)) = scope.iter().rev().find(|(held, _)| held == name) {
+                return *n;
+            }
+        }
+        match self.names.get(name) {
+            Some(&n) => n,
+            None => self.new_local(name),
+        }
+    }
+
     /// Work out every local's origins (flow-insensitive: until nothing changes).
     fn run(&mut self) {
         loop {
             self.changed = false;
+            self.next_decl = 0;
+            self.scopes.truncate(1);
             self.visit_block(&self.f.body);
             if !self.changed {
                 break;
@@ -377,6 +421,13 @@ impl<'a> FnAnalysis<'a> {
     }
 
     fn visit_block(&mut self, b: &TypedBlock) {
+        self.scopes.push(Vec::new());
+        self.visit_stmts(b);
+        self.scopes.pop();
+    }
+
+    /// The statements of a block whose scope the caller opened.
+    fn visit_stmts(&mut self, b: &TypedBlock) {
         for (i, s) in b.stmts.iter().enumerate() {
             if let Some(p) = b.positions.get(i) {
                 self.at = Some(*p);
@@ -389,25 +440,29 @@ impl<'a> FnAnalysis<'a> {
         match s {
             TypedStmt::Let { name, init, .. } => {
                 // A record written out keeps its fields apart.
+                // The value is read before the name is in scope: `let p = p` reads an outer `p`.
                 if let TypedExprKind::StructLit { fields, .. } = &init.kind {
-                    let n = self.local(name);
+                    let mut parts = Vec::new();
                     for (off, x) in fields {
                         let v = self.eval(x);
                         if holds_pointer(&x.ty, &self.program.types) {
-                            let len = self.program.types.size_of(&x.ty);
-                            self.add_range(n, *off, len, &v);
+                            parts.push((*off, self.program.types.size_of(&x.ty), v));
                         }
+                    }
+                    let n = self.declare(name);
+                    for (off, len, v) in parts {
+                        self.add_range(n, off, len, &v);
                     }
                 } else {
                     let v = self.eval(init);
-                    let n = self.local(name);
+                    let n = self.declare(name);
                     self.add(n, &v);
                 }
             }
             TypedStmt::LetTuple { bindings, init } => {
                 let v = self.eval(init);
                 for (name, _, _) in bindings {
-                    let n = self.local(name);
+                    let n = self.declare(name);
                     self.add(n, &v);
                 }
             }
@@ -426,33 +481,42 @@ impl<'a> FnAnalysis<'a> {
                 }
             }
             TypedStmt::Loop { kind, body, .. } => {
+                // The loop's own names are in scope for its body alone.
+                self.scopes.push(Vec::new());
                 match kind {
                     TypedLoopKind::While(c) => {
                         self.eval(c);
                     }
-                    TypedLoopKind::Range { start, end, .. } => {
+                    TypedLoopKind::Range { var, start, end } => {
                         self.eval(start);
                         self.eval(end);
+                        self.declare(var);
                     }
-                    TypedLoopKind::Each { var, iterable, elem_ty, .. } => {
+                    TypedLoopKind::Each { index_var, var, iterable, elem_ty } => {
                         // Each element is read from the slice's memory.
                         let it = self.eval(iterable);
                         let elems = self.deep(&it, elem_ty);
-                        let n = self.local(var);
+                        if let Some(index) = index_var {
+                            self.declare(index);
+                        }
+                        let n = self.declare(var);
                         self.add(n, &elems);
                     }
                     TypedLoopKind::Infinite => {}
                 }
                 self.visit_block(body);
+                self.scopes.pop();
             }
             TypedStmt::Match { scrutinee, arms } => {
                 let v = self.eval(scrutinee);
                 for a in arms {
+                    self.scopes.push(Vec::new());
                     self.bind_pattern(&a.pattern, &v);
                     if let Some(g) = &a.guard {
                         self.eval(g);
                     }
                     self.visit_block(&a.body);
+                    self.scopes.pop();
                 }
             }
             TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => self.visit_stmt(s),
@@ -476,12 +540,12 @@ impl<'a> FnAnalysis<'a> {
     fn bind_pattern(&mut self, p: &TypedPattern, v: &Set) {
         match p {
             TypedPattern::Value(name, _) => {
-                let n = self.local(name);
+                let n = self.declare(name);
                 self.add(n, v);
             }
             TypedPattern::Variant { .. } => {
                 for name in p.bound_names() {
-                    let n = self.local(&name);
+                    let n = self.declare(&name);
                     self.add(n, v);
                 }
             }
@@ -795,11 +859,13 @@ impl<'a> FnAnalysis<'a> {
             K::ArrayRepeat { val, .. } => self.eval(val),
             K::Catch { expr, err_binding, handler } => {
                 let mut out = self.eval(expr);
+                self.scopes.push(Vec::new());
                 if let Some((name, _)) = err_binding {
-                    let n = self.local(name);
+                    let n = self.declare(name);
                     self.add(n, &out.clone());
                 }
                 out.extend(self.block_value(handler));
+                self.scopes.pop();
                 out
             }
             K::IfExpr { cond, then_expr, else_expr } => {
@@ -812,11 +878,13 @@ impl<'a> FnAnalysis<'a> {
                 let v = self.eval(scrutinee);
                 let mut out = Set::new();
                 for a in arms {
+                    self.scopes.push(Vec::new());
                     self.bind_pattern(&a.pattern, &v);
                     if let Some(g) = &a.guard {
                         self.eval(g);
                     }
                     out.extend(self.eval(&a.body));
+                    self.scopes.pop();
                 }
                 out
             }
@@ -825,9 +893,13 @@ impl<'a> FnAnalysis<'a> {
                 self.eval(n);
                 Set::new()
             }
+            // The value reads the names the statements before it declared.
             K::Block { body, value } => {
-                self.visit_block(body);
-                self.eval(value)
+                self.scopes.push(Vec::new());
+                self.visit_stmts(body);
+                let v = self.eval(value);
+                self.scopes.pop();
+                v
             }
         }
     }
@@ -837,6 +909,7 @@ impl<'a> FnAnalysis<'a> {
     fn block_value(&mut self, b: &TypedBlock) -> Set {
         let saved = self.at;
         let mut out = Set::new();
+        self.scopes.push(Vec::new());
         for (i, s) in b.stmts.iter().enumerate() {
             if let Some(p) = b.positions.get(i) {
                 self.at = Some(*p);
@@ -849,6 +922,7 @@ impl<'a> FnAnalysis<'a> {
             }
             self.visit_stmt(s);
         }
+        self.scopes.pop();
         self.at = saved;
         out
     }

@@ -1,258 +1,87 @@
-//! Hash sets: `StrSet`, of text, which owns copies of its keys (open addressing with FNV-1a and
-//! tombstone deletion; insert, contains, remove, clear, enumeration, union, intersection and
-//! subset checks), and `HashSet[K]`, of any `K` `==` can compare, held by value, on `HashMap`.
+//! Hash sets: `StrSet`, of text, which owns copies of its keys, and `HashSet[K]`, of any `K`
+//! `==` can compare, held by value. Each is the map of its kind from its keys to nothing
+//! (`StrMap`, `HashMap`): one table to keep right, with insert, contains, remove, clear,
+//! enumeration, union, intersection, difference and subset checks on the set.
 
 use std.map
 use std.mem
-use std.reflect
-use std.str as sutil
 use std.vec
 test use std.fmt
 test use std.testing
 
-// Entry state: 0 = empty, 1 = occupied, 2 = tombstone
-type SetEntry = {
-    state: u8,
-    key: str,
-}
-
-/// A set of text. It takes its allocator once, in `set_new`, and makes every allocation
+/// A set of text. It takes its allocator once, in `StrSet.new`, and makes every allocation
 /// through it: its table, and a copy of each key it holds, so a key need not outlive the set.
-/// Making one allocates nothing; the first insertion does.
+/// Making one allocates nothing; the first insertion does. A `StrMap` from the keys to
+/// nothing: a key taken out leaves no mark behind it, and `--debug` builds stop the program
+/// when two threads use one set at once, as they do for the map.
 up type StrSet = {
-    // The slots. A set with no table (`cap` 0) points at the address the slot's alignment
-    // gives, which is never null and never read.
-    entries: *SetEntry,
-    len: i64,
-    used: i64,
-    cap: i64,
-    alloc: mem.Allocator,
-    // The size of the table the first insertion makes.
-    first: i64,
-    // `--debug` builds only: the changes that ended views.
-    changes: u32 = 0,
-}
-
-// Text hashed as `HashMap` hashes it: eight bytes a step, mixed so that every bit reaches the
-// low ones the table goes by (M350: a byte a step).
-fn str_hash(s: str) -> u64 {
-    var k = s
-    return reflect.hash[str](&k)
+    map: map.StrMap[u8],
 }
 
 /// A new, empty `StrSet` allocating from `alloc` (which must outlive it), with room for at
 /// least `initial_cap` slots (rounded up to a power of two) once it is first used.
 up fn StrSet.new(alloc: mem.Allocator, initial_cap: i64) -> StrSet {
-    var cap: i64 = 16
-    loop cap < initial_cap {
-        cap <<= 1
-    }
-    return StrSet { entries: alignof(SetEntry) as *SetEntry, len: 0, used: 0, cap: 0, alloc: alloc, first: cap }
-}
-
-// Give back the copies of the keys the set holds.
-fn free_keys(s: *StrSet) {
-    loop i in 0..s.cap {
-        let e = &s.entries[i]
-        if e.state == 1 && e.key.len > 0 {
-            s.alloc.free(e.key.ptr, e.key.len as u64, 1)
-        }
-    }
+    return StrSet { map: map.StrMap.new[u8](alloc, initial_cap) }
 }
 
 /// Give the table and the copies of the keys back to the allocator. The set is empty after,
 /// and may be used again.
 up fn StrSet.free(s: *StrSet) {
-    if s.cap > 0 {
-        free_keys(s)
-        s.alloc.free(s.entries as *u8, (s.cap * sizeof(SetEntry)) as u64, alignof(SetEntry) as u64)
-        s.entries = alignof(SetEntry) as *SetEntry
-        s.cap = 0
-    }
-    s.len = 0
-    s.used = 0
-    if debug_build() {
-        s.changes +%= 1
-    }
+    s.map.free()
 }
 
-/// Remove all elements from `s`, keeping its table.
+/// Take every key out, giving back its copy, and keep the table.
 up fn StrSet.clear(s: *StrSet) {
-    free_keys(s)
-    loop i in 0..s.cap {
-        s.entries[i].state = 0
-    }
-    s.len = 0
-    s.used = 0
-    if debug_build() {
-        s.changes +%= 1
-    }
+    s.map.clear()
 }
 
 up fn StrSet.len(s: *StrSet) -> i64 {
-    return s.len
+    return s.map.len()
 }
 
 up fn StrSet.is_empty(s: *StrSet) -> bool {
-    return s.len == 0
+    return s.map.is_empty()
 }
 
-// A copy of `key` in the set's own memory.
-fn own_key(s: *StrSet, key: str) -> str {
-    if key.len == 0 {
-        return ""
-    }
-    let p = s.alloc.alloc(key.len as u64, 1)
-    if p == null {
-        panic("out of memory: a StrSet could not copy a key")
-    }
-    mem.move_bytes(p, key.ptr, key.len)
-    return p[0..key.len]
-}
-
-// Put `key`, already the set's own, in a table that does not hold it. Returns 1 when it took a
-// fresh slot, 2 when it took a tombstone.
-fn place(entries: *SetEntry, cap: i64, key: str) -> i64 {
-    let mask = cap - 1
-    var idx = (str_hash(key) as i64) & mask
-    loop {
-        let e = &entries[idx]
-        if e.state != 1 {
-            let fresh = e.state == 0
-            e.state = 1
-            e.key = key
-            return if fresh { 1 } else { 2 }
-        }
-        idx = (idx + 1) & mask
-    }
-    return 0
-}
-
-fn set_rehash(s: *StrSet, new_cap: i64) {
-    let size = sizeof(SetEntry)
-    assert(new_cap <= 0x7FFFFFFFFFFFFFFF / size)
-    let raw = s.alloc.alloc((new_cap * size) as u64, alignof(SetEntry) as u64)
-    if raw == null {
-        panic("out of memory: a StrSet could not grow")
-    }
-    let table = raw as *SetEntry
-    // Memory from an allocator is not zeroed (A2): every slot is marked empty here.
-    loop i in 0..new_cap {
-        table[i].state = 0
-    }
-    var count: i64 = 0
-    loop i in 0..s.cap {
-        let e = &s.entries[i]
-        if e.state == 1 {
-            place(table, new_cap, e.key)
-            count += 1
-        }
-    }
-    if s.cap > 0 {
-        s.alloc.free(s.entries as *u8, (s.cap * size) as u64, alignof(SetEntry) as u64)
-    }
-    s.entries = table
-    s.cap = new_cap
-    s.len = count
-    s.used = count
-    if debug_build() {
-        s.changes +%= 1
-    }
-}
-
-// The slot holding `key`, or -1.
-fn find(s: *StrSet, key: str) -> i64 {
-    if s.len == 0 {
-        return -1
-    }
-    let mask = s.cap - 1
-    var idx = (str_hash(key) as i64) & mask
-    loop {
-        let e = &s.entries[idx]
-        if e.state == 0 {
-            return -1
-        }
-        if e.state == 1 && sutil.eq(e.key, key) {
-            return idx
-        }
-        idx = (idx + 1) & mask
-    }
-    return -1
-}
-
-/// Insert `key` (a copy of it) into `s`. Returns `true` if newly inserted, `false` if already
-/// present.
+/// Add `key`, of which the set keeps a copy: true if it is new, false if the set held it
+/// already.
 up fn StrSet.insert(s: *StrSet, key: str) -> bool {
-    if find(s, key) >= 0 {
-        return false
-    }
-    if s.cap == 0 {
-        set_rehash(s, s.first)
-    } else if (s.used + 1) * 10 >= s.cap * 7 {
-        let next_cap = if s.len * 2 < s.cap { s.cap } else { s.cap * 2 }
-        set_rehash(s, next_cap)
-    }
-    if place(s.entries, s.cap, own_key(s, key)) == 1 {
-        s.used += 1
-    }
-    s.len += 1
-    if debug_build() {
-        s.changes +%= 1
-    }
-    return true
+    return s.map.insert(key, 0) == null
 }
 
-/// Return `true` if `key` is present in `s`.
 up fn StrSet.contains(s: *StrSet, key: str) -> bool {
-    return find(s, key) >= 0
+    return s.map.contains(key)
 }
 
-/// Remove `key` from `s`, giving back its copy. Returns `true` if `key` was present.
+/// Take `key` out, giving back its copy: true if the set held it.
 up fn StrSet.remove(s: *StrSet, key: str) -> bool {
-    let idx = find(s, key)
-    if idx < 0 {
-        return false
-    }
-    let e = &s.entries[idx]
-    if e.key.len > 0 {
-        s.alloc.free(e.key.ptr, e.key.len as u64, 1)
-    }
-    e.state = 2
-    s.len -= 1
-    if debug_build() {
-        s.changes +%= 1
-    }
-    return true
+    return s.map.remove(key) != null
 }
 
 /// All live keys in `s`, in a new `Vec[str]` allocating from `alloc`. The keys are views of
 /// the set's own copies: they end when the set changes or is freed.
 up fn StrSet.to_vec(s: *StrSet, alloc: mem.Allocator) -> vec.Vec[str] {
     var out = vec.Vec.new[str](alloc)
-    loop i in 0..s.cap {
-        if s.entries[i].state == 1 {
-            out.push(s.entries[i].key)
-        }
+    loop key in s.map.keys() {
+        out.push(key)
     }
     return out
 }
 
 /// Insert every key from `src` into `dst`.
 up fn StrSet.union_with(dst: *StrSet, src: *StrSet) {
-    loop i in 0..src.cap {
-        if src.entries[i].state == 1 {
-            dst.insert(src.entries[i].key)
-        }
+    loop key in src.map.keys() {
+        let _ = dst.insert(key)
     }
 }
 
 /// Return `true` if every key in `sub` is also present in `sup`.
 up fn StrSet.is_subset(sub: *StrSet, sup: *StrSet) -> bool {
-    if sub.len > sup.len {
+    if sub.len() > sup.len() {
         return false
     }
-    loop i in 0..sub.cap {
-        if sub.entries[i].state == 1 && !sup.contains(sub.entries[i].key) {
+    loop key in sub.map.keys() {
+        if !sup.contains(key) {
             return false
         }
     }
@@ -261,56 +90,39 @@ up fn StrSet.is_subset(sub: *StrSet, sup: *StrSet) -> bool {
 
 /// Keep only the keys `other` holds too, giving back the copies of the rest.
 up fn StrSet.intersect_with(s: *StrSet, other: *StrSet) {
-    loop i in 0..s.cap {
-        let e = &s.entries[i]
-        if e.state == 1 && !other.contains(e.key) {
-            if e.key.len > 0 {
-                s.alloc.free(e.key.ptr, e.key.len as u64, 1)
-            }
-            e.state = 2
-            s.len -= 1
+    // The keys to go are noted first: taking one out ends the walk that found it. Each is a
+    // view of the set's own copy, which its removal reads before giving it back.
+    var gone = vec.Vec.new[str](s.map.alloc)
+    defer gone.free()
+    loop key in s.map.keys() {
+        if !other.contains(key) {
+            gone.push(key)
         }
     }
-    if debug_build() {
-        s.changes +%= 1
+    loop key in gone.slice() {
+        let _ = s.map.remove(key)
     }
 }
 
 /// Take out every key `other` holds.
 up fn StrSet.difference_with(s: *StrSet, other: *StrSet) {
-    loop i in 0..other.cap {
-        let e = &other.entries[i]
-        if e.state == 1 {
-            let _ = s.remove(e.key)
-        }
+    loop key in other.map.keys() {
+        let _ = s.remove(key)
     }
 }
 
 /// A walk over a set's keys (its own copies), in no particular order: a view of the set,
 /// which ends when the set changes, as `--debug` builds check on every step.
 up type StrSetIter = {
-    set: *StrSet,
-    at: i64,
-    changes: u32,
+    keys: map.StrMapKeys[u8],
 }
 
 up fn StrSetIter.next(self: *StrSetIter) -> ?str {
-    if debug_build() && self.changes != self.set.changes {
-        panic("a StrSet changed while it was being walked")
-    }
-    loop self.at < self.set.cap {
-        let i = self.at
-        self.at += 1
-        let e = &self.set.entries[i]
-        if e.state == 1 {
-            return e.key
-        }
-    }
-    return null
+    return self.keys.next()
 }
 
 up fn StrSet.iter(s: *StrSet) -> StrSetIter {
-    return StrSetIter { set: s, at: 0, changes: s.changes }
+    return StrSetIter { keys: s.map.keys() }
 }
 
 
@@ -370,57 +182,6 @@ up fn HashSet.iter[K](s: *HashSet[K]) -> map.HashMapKeys[K, u8] {
 // =================================================================================
 // Tests
 // =================================================================================
-
-// What the tests print, kept to be compared with what they should print.
-test var printed_bytes: [1048576]u8 = [0; 1048576]
-
-test var printed_len: i64 = 0
-
-test fn out(s: str) {
-    assert(printed_len + s.len <= 1048576)
-    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
-    printed_len += s.len
-}
-
-test fn outln(s: str) {
-    out(s)
-    out("\n")
-}
-
-test fn out_i64(n: i64) {
-    var digits: [20]u8 = [0; 20]
-    var k: i64 = 20
-    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
-    loop {
-        k -= 1
-        digits[k] = ('0' as u64 + v % 10) as u8
-        v = v / 10
-        if v == 0 { break }
-    }
-    if n < 0 { out("-") }
-    out(digits[k..20])
-}
-
-test fn outln_i64(n: i64) {
-    out_i64(n)
-    out("\n")
-}
-
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
-// What was printed since the last call.
-test fn printed() -> str {
-    let s = (&printed_bytes[0])[0..printed_len]
-    printed_len = 0
-    return s
-}
 
 test "set" {
     var a = StrSet.new(&testing.alloc, 16)
@@ -498,8 +259,8 @@ test "set" {
     big.clear()
     assert(big.is_empty() && !big.contains("item_0"))
 
-    outln("set_ok")
-    assert(same_text(printed(), "set_ok\n"))
+    testing.outln("set_ok")
+    assert(testing.same_text(testing.printed(), "set_ok\n"))
 }
 
 test type Pair = (i64, str)

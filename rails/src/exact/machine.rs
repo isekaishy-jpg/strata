@@ -293,6 +293,9 @@ impl<'a> Machine<'a> {
             if let Some(s) = g.init_str {
                 let _ = m.mem.store(addr, 8, m.strings[s], 0xFF);
             }
+            for &(at, s) in &g.init_strs {
+                let _ = m.mem.store(addr + at as u64, 8, m.strings[s], 0xFF);
+            }
             for &(at, f) in &g.init_fns {
                 let _ = m.mem.store(addr + at as u64, 8, FN_TAG | f as u64, 0xFF);
             }
