@@ -70,7 +70,7 @@ pub fn str_words(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTab
     let word = |o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
     match ty.base() {
         Ty::Slice(elem) if **elem == Ty::U8 => out.extend(str_of(word(at)).map(|text| (at, text))),
-        Ty::Optional(inner) if !matches!(inner.base(), Ty::Ptr(_) | Ty::Fn { .. }) => {
+        Ty::Optional(inner) if !matches!(inner.base(), Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. }) => {
             if bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 {
                 str_words(inner, bytes, at, types, out);
             }
@@ -239,7 +239,7 @@ impl<'a> Machine<'a> {
                     to.copy_from_slice(&seal(&text).to_le_bytes());
                 }
             }
-            Ty::Optional(inner) if !matches!(inner.base(), Ty::Ptr(_) | Ty::Fn { .. }) => {
+            Ty::Optional(inner) if !matches!(inner.base(), Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. }) => {
                 if bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 {
                     self.seal_strings(inner, bytes, at);
                 }
@@ -737,7 +737,7 @@ fn is_comparison(op: BinaryOp) -> bool {
 /// True if a value of type `ty` holds an address anywhere in it.
 fn holds_address(ty: &Ty, types: &crate::types::TypeTable) -> bool {
     match ty.base() {
-        Ty::Ptr(_) | Ty::Slice(_) | Ty::Fn { .. } | Ty::Interface(_) => true,
+        Ty::Ptr(_) | Ty::Row(_) | Ty::Slice(_) | Ty::Fn { .. } | Ty::Interface(_) => true,
         Ty::Optional(inner) => holds_address(inner, types),
         Ty::Array { elem, .. } => holds_address(elem, types),
         Ty::Struct(id) => types.structs[*id].fields.iter().any(|f| holds_address(&f.ty, types)),
@@ -761,7 +761,7 @@ pub fn fn_words(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTabl
         Ty::Fn { .. } => out.extend(fn_of(word(at)).map(|f| (at, f))),
         Ty::Optional(inner) => match inner.base() {
             Ty::Fn { .. } => out.extend(fn_of(word(at)).map(|f| (at, f))),
-            Ty::Ptr(_) => {}
+            Ty::Ptr(_) | Ty::Row(_) => {}
             _ => {
                 if bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 {
                     fn_words(inner, bytes, at, types, out);
@@ -794,11 +794,11 @@ fn value_holds_address(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::T
     match ty.base() {
         // A string kept by its text is no address (`seal`).
         Ty::Slice(elem) if **elem == Ty::U8 => word(at) >> 32 != 0 && word(at) & TAG_MASK != STR_TAG,
-        Ty::Ptr(_) | Ty::Slice(_) => word(at) >> 32 != 0,
+        Ty::Ptr(_) | Ty::Row(_) | Ty::Slice(_) => word(at) >> 32 != 0,
         Ty::Fn { .. } => fn_of(word(at)).is_none(),
         Ty::Interface(_) => true,
         Ty::Optional(inner) => match inner.base() {
-            Ty::Ptr(_) => word(at) >> 32 != 0,
+            Ty::Ptr(_) | Ty::Row(_) => word(at) >> 32 != 0,
             Ty::Fn { .. } => word(at) != 0 && fn_of(word(at)).is_none(),
             // A `?T` that holds nothing holds no address, whatever `T` could hold.
             _ => {

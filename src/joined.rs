@@ -301,7 +301,7 @@ pub(crate) fn join_bytes(f: &mut IrFn) {
 }
 
 /// Whether memory may be written by `ins`.
-fn writes_memory(ins: &Instr) -> bool {
+pub(crate) fn writes_memory(ins: &Instr) -> bool {
     matches!(
         ins,
         Instr::Store { .. }

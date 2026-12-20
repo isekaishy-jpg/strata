@@ -31,9 +31,9 @@ fn rails(name: &str, source: &str, extra: &[&str]) -> (i32, String, String) {
 }
 
 const HEAP: &str = "extern \"kernel32.dll\" fn GetProcessHeap() -> ?*u8\n\
-                    extern \"kernel32.dll\" fn HeapAlloc(heap: ?*u8, flags: u32, bytes: u64) -> ?*u8\n\
-                    extern \"kernel32.dll\" fn HeapFree(heap: ?*u8, flags: u32, ptr: ?*u8) -> i32\n\n\
-                    fn raw(n: u64) -> *u8 {\n    let p = HeapAlloc(GetProcessHeap(), 0, n)\n    if p == null { panic(\"no memory\") }\n    return p\n}\n\n";
+                    extern \"kernel32.dll\" fn HeapAlloc(heap: ?*u8, flags: u32, bytes: u64) -> ?^u8\n\
+                    extern \"kernel32.dll\" fn HeapFree(heap: ?*u8, flags: u32, ptr: ?^u8) -> i32\n\n\
+                    fn raw(n: u64) -> ^u8 {\n    let p = HeapAlloc(GetProcessHeap(), 0, n)\n    if p == null { panic(\"no memory\") }\n    return p\n}\n\n";
 
 /// A program of `HEAP`'s helpers and `body` as `main`'s.
 fn with_heap(uses: &str, body: &str) -> String {
@@ -87,7 +87,7 @@ fn heap_misuse_is_found_with_where_the_block_was_made_and_freed() {
             "    let p = raw(8)\n    let _ = HeapFree(GetProcessHeap(), 0, p)\n    let _ = HeapFree(GetProcessHeap(), 0, p)",
             "finding: the program frees a heap block of 8 bytes a second time; it was made in raw (p.str:6) and first freed in main (p.str:13)\n    in main (p.str:14)",
         ),
-        ("not_start", "    let p = raw(8)\n    let _ = HeapFree(GetProcessHeap(), 0, &p[4])", "finding: the program frees an address 4 bytes into a heap block, not the start of a block HeapAlloc made"),
+        ("not_start", "    let p = raw(8)\n    let _ = HeapFree(GetProcessHeap(), 0, ^p[4])", "finding: the program frees an address 4 bytes into a heap block, not the start of a block HeapAlloc made"),
     ];
     for (name, body, want) in cases {
         let (code, _, err) = rails(name, &with_heap("", body), &[]);

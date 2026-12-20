@@ -82,7 +82,7 @@ Save the following module as `stack.str`. Its test-only import and helper stay o
 use std.mem
 test use std.testing
 
-up type Stack = { items: *i64, len: i64, cap: i64, alloc: mem.Allocator }
+up type Stack = { items: ^i64, len: i64, cap: i64, alloc: mem.Allocator }
 
 up fn Stack.new(alloc: mem.Allocator, cap: i64) -> Stack {
     return Stack { items: mem.alloc_array[i64](alloc, cap), len: 0, cap: cap, alloc: alloc }

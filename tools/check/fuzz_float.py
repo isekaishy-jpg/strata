@@ -1,6 +1,6 @@
 """Differential fuzzer for f32/f64 arithmetic, compared bit for bit with Python: NaN, the infinities
 and both zeros among the numbers, choices short enough to be made with no branch, and the functions of
-`std.math` the processor has instructions for."""
+`std.math` the processor has instructions for, and arithmetic on arrays."""
 import math
 import random
 import struct
@@ -77,7 +77,7 @@ class Gen:
                 return f'(p{i} as {t})', lambda env, i=i: rnd(float(env[i]), t)
             c = r.choice(CONSTS)
             return f'({c} as {t})', lambda env, c=c: rnd(float(c), t)
-        op = r.choice(['+', '-', '*', '/', '+', '*', 'cast', 'if', 'pick', 'neg', 'of one', 'of one', 'sign', 'fused'])
+        op = r.choice(['+', '-', '*', '/', '+', '*', 'cast', 'if', 'pick', 'neg', 'of one', 'of one', 'sign', 'fused', 'arrays'])
         if op == 'neg':
             a, fa = self.expr(t, d - 1)
             return f'(-{a})', lambda env: -fa(env)
@@ -97,6 +97,17 @@ class Gen:
                 x, y = fa(env), fb(env)
                 return math.copysign(x, y)
             return f'math.copysign{end}({a}, {b})', signed
+        if op == 'arrays':
+            # One element of arithmetic on arrays, a number perhaps standing for one of them.
+            n = r.choice([2, 3, 4, 8])
+            at, how = r.randrange(n), r.choice('+-*')
+            f = {'+': lambda x, y: x + y, '-': lambda x, y: x - y, '*': lambda x, y: x * y}[how]
+            (a, fa), (b, fb), (c, fc) = self.expr(t, d - 1), self.expr(t, d - 1), self.expr(t, 0)
+            one = r.random() < 0.3
+            first = '[' + ', '.join(a if i == at else c for i in range(n)) + ']'
+            second = b if one else '[' + ', '.join(b if i == at else c for i in range(n)) + ']'
+            pick = '.' + r.choice(['xyzw', 'rgba'])[at] if n <= 4 else f'[{at}]'
+            return f'({first} {how} {second}){pick}', lambda env: rnd(f(fa(env), fb(env)), t)
         if op == 'fused':
             (a, fa), (b, fb), (c, fc) = (self.expr('f64', d - 1) for _ in range(3))
             return f'(math.fma({a}, {b}, {c}) as {t})', lambda env: rnd(fused(fa(env), fb(env), fc(env)), t)

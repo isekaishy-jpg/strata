@@ -79,7 +79,7 @@ pub fn int_shape(ty: &Ty) -> Option<(u32, bool)> {
         Ty::U8 | Ty::Bool => (8, false),
         Ty::U16 => (16, false),
         Ty::U32 => (32, false),
-        Ty::U64 | Ty::Ptr(_) | Ty::Fn { .. } => (64, false),
+        Ty::U64 | Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. } => (64, false),
         _ => return None,
     })
 }

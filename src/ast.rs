@@ -271,6 +271,8 @@ pub enum TypeExprKind {
         args: Vec<TypeExpr>,
     },
     Ptr(Box<TypeExpr>),
+    /// `^T`: a pointer into a row of `T`s.
+    Row(Box<TypeExpr>),
     /// `?T`: a `T`, or nothing (`null`).
     Optional(Box<TypeExpr>),
     Slice(Box<TypeExpr>),
@@ -512,6 +514,8 @@ pub enum ExprKind {
     },
     Deref(Box<Expr>),
     AddrOf(Box<Expr>),
+    /// `^a[i]`: the row that starts at an item.
+    RowAt(Box<Expr>),
     Cast {
         expr: Box<Expr>,
         ty: TypeExpr,

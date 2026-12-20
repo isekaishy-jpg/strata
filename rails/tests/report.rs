@@ -30,8 +30,8 @@ fn rails(name: &str, source: &str, args: &[&str]) -> (i32, String, String) {
 
 const TESTS: &str = "use std.mem\n\n\
     extern \"kernel32.dll\" fn GetProcessHeap() -> ?*u8\n\
-    extern \"kernel32.dll\" fn HeapAlloc(heap: ?*u8, flags: u32, bytes: u64) -> ?*u8\n\n\
-    fn raw(n: u64) -> *u8 {\n    let p = HeapAlloc(GetProcessHeap(), 8, n)\n    if p == null { panic(\"no memory\") }\n    return p\n}\n\n\
+    extern \"kernel32.dll\" fn HeapAlloc(heap: ?*u8, flags: u32, bytes: u64) -> ?^u8\n\n\
+    fn raw(n: u64) -> ^u8 {\n    let p = HeapAlloc(GetProcessHeap(), 8, n)\n    if p == null { panic(\"no memory\") }\n    return p\n}\n\n\
     test \"sound\" {\n    assert(1 + 1 == 2)\n}\n\n\
     test \"past the end\" {\n    let p = raw(4)\n    p[4] = 1\n}\n\n\
     test \"its own assert\" {\n    var n: i64 = 3\n    assert(n == 4)\n}\n\n\

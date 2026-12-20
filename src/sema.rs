@@ -232,7 +232,7 @@ fn expr_as_type_arg(e: &Expr) -> Option<TypeExpr> {
 fn holds_generic_value(ty: &Ty) -> bool {
     match ty {
         Ty::Value(..) => true,
-        Ty::Ptr(t) | Ty::Slice(t) | Ty::Array { elem: t, .. } => holds_generic_value(t),
+        Ty::Ptr(t) | Ty::Row(t) | Ty::Slice(t) | Ty::Array { elem: t, .. } => holds_generic_value(t),
         Ty::ErrorUnion { ok, err } => holds_generic_value(ok) || holds_generic_value(err),
         Ty::Fn { params, ret, .. } => params.iter().any(holds_generic_value) || holds_generic_value(ret),
         _ => false,
@@ -303,6 +303,8 @@ pub struct Sema<'a> {
     /// Wrappers made to hand a function to code expecting another calling convention, by
     /// (function, convention).
     conv_wrappers: HashMap<(FnId, CallConv), FnId>,
+    /// The instances of generic functions whose bodies did not check, and why.
+    refused_fns: HashMap<FnId, Diagnostic>,
     /// Those handed to foreign code as they are.
     handed_out: HashSet<FnId>,
     warnings: Vec<Diagnostic>,
@@ -336,6 +338,9 @@ pub struct Sema<'a> {
     /// Immutable integer globals usable as compile-time array lengths `[CAP]T`
     /// The value of every module-level `let` worked out so far, for compile-time evaluation.
     constants: HashMap<GlobalId, crate::comptime::Value>,
+    /// The constants that are numbers with no type written: each takes its type where it is used, as
+    /// the number itself would (`takes_its_type`).
+    untyped: HashSet<GlobalId>,
     /// Functions whose bodies are checked, which compile-time code may run.
     bodies_done: HashSet<FnId>,
     /// Optional default expressions for struct fields: (StructId, field_name) -> TypedExpr
@@ -449,6 +454,7 @@ impl<'lint> Sema<'lint> {
             functions: Vec::new(),
             fn_sigs: Vec::new(),
             conv_wrappers: HashMap::new(),
+            refused_fns: HashMap::new(),
             handed_out: HashSet::new(),
             warnings: Vec::new(),
             mod_envs,
@@ -463,6 +469,7 @@ impl<'lint> Sema<'lint> {
             struct_mono_args: HashMap::new(),
             union_mono_args: HashMap::new(),
             constants: HashMap::new(),
+            untyped: HashSet::new(),
             bodies_done: HashSet::new(),
             struct_defaults: HashMap::new(),
             has_bit_fields: false,
@@ -543,11 +550,18 @@ impl<'lint> Sema<'lint> {
                 f.lower_bit_fields();
             }
         }
-        // Only the checker sees distinct types: from here on each is its base, except in what
-        // `type_info` describes, which keeps them.
-        if !sema.types.distincts.is_empty() {
-            sema.types.declared_fields = sema.types.structs.iter().map(|s| s.fields.iter().map(|f| f.ty.clone()).collect()).collect();
-            sema.types.declared_payloads = sema.types.unions.iter().map(|u| u.variants.iter().map(|v| v.payload_tys.clone()).collect()).collect();
+        // Only the checker sees distinct types and rows: from here on each distinct type is its base
+        // and each `^T` a `*T`, except in what `type_info` describes, which keeps them.
+        {
+            let kept = |tys: &mut dyn Iterator<Item = &Ty>| {
+                let tys: Vec<&Ty> = tys.collect();
+                tys.iter().any(|t| t.has_checked_only()).then(|| tys.into_iter().cloned().collect::<Vec<Ty>>())
+            };
+            sema.types.declared_fields = sema.types.structs.iter().enumerate().filter_map(|(i, s)| Some((i, kept(&mut s.fields.iter().map(|f| &f.ty))?))).collect();
+            sema.types.declared_payloads = (sema.types.unions.iter().enumerate())
+                .flat_map(|(i, u)| u.variants.iter().enumerate().map(move |(k, v)| ((i, k), v)))
+                .filter_map(|(at, v)| Some((at, kept(&mut v.payload_tys.iter())?)))
+                .collect();
             for f in &mut sema.functions {
                 f.erase_distinct();
             }
@@ -1167,6 +1181,7 @@ impl<'lint> Sema<'lint> {
                         &Ty::Void,
                         &HashMap::new(),
                     )?;
+                    let number = ty.is_none() && !mutable && self.takes_its_type(mod_id, &init, &[]);
                     let gty = expected.unwrap_or_else(|| typed_init.ty.clone());
                     if typed_init.ty != gty {
                         return Err(self.err(mod_id, item.span, "global initializer has the wrong type"));
@@ -1177,6 +1192,9 @@ impl<'lint> Sema<'lint> {
                     // its value is moved into the global, not copied.
                     if !mutable {
                         self.constants.insert(id, value.clone());
+                        if number {
+                            self.untyped.insert(id);
+                        }
                     }
                     let (mut init_int, mut init_float, mut init_str, mut init_bytes) = (None, None, None, None);
                     // A function's address in the value is the function's number under a
@@ -1384,7 +1402,7 @@ impl<'lint> Sema<'lint> {
                         ));
                     }
                 }
-                Ty::Ptr(e) | Ty::Optional(e) | Ty::Slice(e) | Ty::Array { elem: e, .. } => todo.push(*e),
+                Ty::Ptr(e) | Ty::Row(e) | Ty::Optional(e) | Ty::Slice(e) | Ty::Array { elem: e, .. } => todo.push(*e),
                 Ty::Struct(sid) if seen.insert(sid) => {
                     todo.extend(self.types.structs[sid].fields.iter().map(|f| f.ty.clone()));
                 }
@@ -2123,9 +2141,10 @@ impl<'lint> Sema<'lint> {
             TypedExprKind::SliceExpr { base, .. } if matches!(base.ty, Ty::Array { .. }) => {
                 Self::lvalue_root_local(base)
             }
-            TypedExprKind::Cast { expr, .. } if matches!(te.ty, Ty::Ptr(_)) => {
+            TypedExprKind::Cast { expr, .. } if te.ty.is_ptr() => {
                 Self::local_escape_name(expr)
             }
+            TypedExprKind::SlicePtr(row) => Self::local_escape_name(row),
             TypedExprKind::Ok(Some(inner)) | TypedExprKind::Err(inner) => Self::local_escape_name(inner),
             TypedExprKind::IfExpr {
                 then_expr,
@@ -3110,6 +3129,9 @@ impl<'lint> Sema<'lint> {
             TypeExprKind::Ptr(inner) => Ok(Ty::Ptr(Box::new(
                 self.resolve_type_inner(mod_id, inner, type_subst, true)?,
             ))),
+            TypeExprKind::Row(inner) => Ok(Ty::Row(Box::new(
+                self.resolve_type_inner(mod_id, inner, type_subst, true)?,
+            ))),
             TypeExprKind::Optional(inner) => {
                 // A `?T` holds its `T` in place, as a record field does, so `T` must be laid
                 // out already unless something here points to it (BUG 207: `?Later` before
@@ -3413,7 +3435,12 @@ impl<'lint> Sema<'lint> {
         }
         let key = (tmpl_mod, tmpl_name.to_string(), concrete_args.clone());
         if let Some(&existing) = self.mono_fns.get(&key) {
-            return Ok(existing);
+            // One that was refused is refused wherever it is asked for: the first time may have been
+            // one of several readings of an argument, whose error nobody saw.
+            return match self.refused_fns.get(&existing) {
+                Some(why) => Err(why.clone()),
+                None => Ok(existing),
+            };
         }
         // Each new set of type arguments is checked inside the body that asked for it. A
         // function that calls itself with ever larger arguments (`f[*T]` from `f[T]`) would
@@ -3489,10 +3516,12 @@ impl<'lint> Sema<'lint> {
                 sema.check_block(tmpl_mod, &tmpl.body, &mut scopes, &ret_ty, &subst, false)
             });
             self.mono_depth -= 1;
-            self.functions[fn_id].body = body_res?;
+            let body = body_res.and_then(|body| self.require_return(tmpl_mod, &tmpl.body, &ret_ty).map(|()| body));
+            self.functions[fn_id].body = body.inspect_err(|why| {
+                self.refused_fns.insert(fn_id, why.clone());
+            })?;
             self.erase_distinct_in(fn_id);
             self.bodies_done.insert(fn_id);
-            self.require_return(tmpl_mod, &tmpl.body, &ret_ty)?;
             Ok(fn_id)
         })();
 
@@ -3953,6 +3982,35 @@ impl<'lint> Sema<'lint> {
         ))
     }
 
+    /// Refuse `p.*.x` and `p.*[i]` where `p.x` and `p[i]` are the same: each thing is written one way.
+    /// `base` is what the dot or the brackets `then` follow, checked as `tb`.
+    fn star_needed(&self, mod_id: ModuleId, span: Span, base: &Expr, tb: &TypedExpr, then: &str) -> Result<(), Diagnostic> {
+        let (ExprKind::Deref(p), TypedExprKind::Deref(_)) = (&base.kind, &tb.kind) else { return Ok(()) };
+        let goes_through = match tb.ty.base() {
+            Ty::Array { .. } | Ty::Slice(_) => true,
+            Ty::Struct(_) => then.starts_with('.'),
+            _ => false,
+        };
+        if !goes_through {
+            return Ok(());
+        }
+        let (what, p) = (if then.starts_with('.') { "a dot goes" } else { "brackets go" }, written(p).unwrap_or_default());
+        Err(self.err(mod_id, span, format!("{what} through a pointer without the `.*`: write `{p}{then}`")))
+    }
+
+    /// The error for brackets on `tb`, a pointer to one thing with nothing in it to count.
+    fn no_items(&self, mod_id: ModuleId, span: Span, base: &Expr, tb: &TypedExpr) -> Diagnostic {
+        let what = written(base).map_or("this".to_string(), |w| format!("`{w}`"));
+        let message = match tb.ty.base() {
+            Ty::Ptr(to) => {
+                let to = self.types.display_ty(to);
+                format!("{what} points to one {to}, so there is nothing to count along; a pointer into a row of them is a `^{to}`")
+            }
+            _ => format!("cannot index into type {}", self.types.display_ty(&tb.ty)),
+        };
+        self.err(mod_id, span, message)
+    }
+
     /// Whether an assignment can store into `te`: a variable, a dereference, or a field or
     /// element of one. Anything else is a temporary value with no storage to change.
     fn is_place(te: &TypedExpr) -> bool {
@@ -4078,6 +4136,13 @@ impl<'lint> Sema<'lint> {
                         self.check_expr(mod_id, value, None, scopes, ret_ty, type_subst)?;
                     return Ok(TypedStmt::Expr(typed_val));
                 }
+                if let ExprKind::Field { base, name } = &target.kind
+                    && name.len() > 1
+                    && name.bytes().all(|b| LETTERS.iter().any(|set| set.contains(&b)))
+                    && let Some(done) = self.assign_letters(mod_id, stmt.span, target, base, name, *op, value, scopes, ret_ty, type_subst)?
+                {
+                    return Ok(done);
+                }
                 // The target is the variable, `?T` as declared, not a value it is known to hold.
                 let whole_var = matches!(target.kind, ExprKind::Ident(_));
                 let outer_no_narrowing = std::mem::replace(&mut self.no_narrowing, whole_var);
@@ -4129,14 +4194,23 @@ impl<'lint> Sema<'lint> {
                 }
                 let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
                 let bare_literal = matches!(value.kind, ExprKind::Int(_) | ExprKind::UInt(_));
-                let typed_val = self.check_expr(
+                // `v *= 2.0`: a number beside an array is of its elements' type.
+                let on_arrays = *op != AssignOp::Assign && matches!(typed_target.ty.base(), Ty::Array { .. });
+                let number = on_arrays && self.takes_its_type(mod_id, value, scopes);
+                let typed_val = self.check_side(
                     mod_id,
                     value,
-                    if is_shift && !bare_literal { None } else { Some(&typed_target.ty) },
+                    if is_shift && !bare_literal { None } else if number { Some(element_of(&typed_target.ty)) } else { Some(&typed_target.ty) },
                     scopes,
                     ret_ty,
                     type_subst,
                 )?;
+                if on_arrays {
+                    let wraps = matches!(op, AssignOp::AddWrapAssign | AssignOp::SubWrapAssign | AssignOp::MulWrapAssign);
+                    let bop = compound_binary_op(*op).expect("not a plain `=`");
+                    self.arithmetic_on_arrays(mod_id, stmt.span, value.span, (bop, wraps), &typed_target, &typed_val)?;
+                    return Ok(TypedStmt::Assign { target: typed_target, op: *op, value: typed_val, line: stmt.span.line });
+                }
                 if is_shift && typed_target.ty.is_int() && typed_val.ty.is_int() {
                     self.check_shift_amount(mod_id, &typed_target.ty, &typed_val, value.span)?;
                 } else if typed_target.ty != typed_val.ty {
@@ -4908,6 +4982,7 @@ impl<'lint> Sema<'lint> {
             Some(Ty::Optional(inner))
                 if (matches!(**inner, Ty::Fn { .. }) && !matches!(expr.kind, ExprKind::Null))
                     || matches!(expr.kind, ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_))
+                    || (inner.is_numeric() && self.takes_its_type(mod_id, expr, scopes))
                     || matches!(expr.kind, ExprKind::Unary { op: UnaryOp::Neg, .. } | ExprKind::Binary { .. }) =>
             {
                 Some(&**inner)
@@ -4915,16 +4990,20 @@ impl<'lint> Sema<'lint> {
             _ => expected,
         };
         // A literal where a distinct type is expected is read as its base, then is that type:
-        // `let m: Meters = 1.5`, `id + 1`. Anything else of the base type is not one.
+        // `let m: Meters = 1.5`, `id + 1`, `let v: Vec3 = [x, y, z]`. Anything else of the base type
+        // is not one.
         let literal = |e: &Expr| {
             matches!(
                 e.kind,
                 ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Char(_) | ExprKind::Bool(_)
             )
         };
-        let literal_like = literal(expr) || matches!(&expr.kind, ExprKind::Unary { op: UnaryOp::Neg, expr: inner } if literal(inner));
+        let literal_like = || literal(expr)
+            || matches!(&expr.kind, ExprKind::Unary { op: UnaryOp::Neg, expr: inner } if literal(inner))
+            || matches!(expr.kind, ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. })
+            || self.takes_its_type(mod_id, expr, scopes);
         let te = match hint {
-            Some(d @ Ty::Distinct(..)) if literal_like => {
+            Some(d @ Ty::Distinct(..)) if literal_like() => {
                 let mut te = self.check_expr_inner(mod_id, expr, Some(d.base()), scopes, ret_ty, type_subst)?;
                 if te.ty == *d.base() {
                     te.ty = d.clone();
@@ -4955,6 +5034,250 @@ impl<'lint> Sema<'lint> {
                 });
             }
         Ok(te)
+    }
+
+    /// One side of an operator. Where an array is wanted, a number will do as well: an `if` or a `match`
+    /// that gives one is read again as that, the first reading having refused it.
+    fn check_side(
+        &mut self,
+        mod_id: ModuleId,
+        e: &Expr,
+        want: Option<&Ty>,
+        scopes: &mut Vec<HashMap<String, LocalVar>>,
+        ret_ty: &Ty,
+        type_subst: &HashMap<String, Ty>,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let read = self.check_expr(mod_id, e, want, scopes, ret_ty, type_subst);
+        match want {
+            Some(array) if read.is_err() && matches!(array.base(), Ty::Array { .. }) => {
+                self.check_expr(mod_id, e, Some(element_of(array)), scopes, ret_ty, type_subst).or(read)
+            }
+            _ => read,
+        }
+    }
+
+    /// The type of `left op right` where one of them is a fixed array, or why there is none: both of one
+    /// length and number type, or one of them a number of the other's elements' type.
+    fn arithmetic_on_arrays(
+        &self,
+        mod_id: ModuleId,
+        span: Span,
+        right_span: Span,
+        (op, wrapping): (BinaryOp, bool),
+        left: &TypedExpr,
+        right: &TypedExpr,
+    ) -> Result<Ty, Diagnostic> {
+        let sym = if wrapping { format!("{}%", binary_op_symbol(op)) } else { binary_op_symbol(op).to_string() };
+        let show = |ty: &Ty| self.types.display_ty(ty);
+        let is_array = |ty: &Ty| matches!(ty.base(), Ty::Array { .. });
+        let array = if is_array(&left.ty) { &left.ty } else { &right.ty };
+        let elem = element_of(array);
+        if let Some(whole) = [&left.ty, &right.ty].into_iter().find(|t| is_array(t) && matches!(element_of(t).base(), Ty::Array { .. })) {
+            let product = if op == BinaryOp::Mul { "; the product of a matrix and a matrix or a vector is `math.mul(a, b)`" } else { "" };
+            return Err(self.err(mod_id, span, format!("operator '{sym}' is for arrays of numbers, and {} is an array of arrays{product}", show(whole))));
+        }
+        if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
+            return Err(self.err(mod_id, span, format!("operator '{sym}' does not compare arrays ({}); compare their elements", show(array))));
+        }
+        // A shift amount counts positions: any integer type will do.
+        let is_shift = matches!(op, BinaryOp::Shl | BinaryOp::Shr);
+        let fits = match (is_array(&left.ty), is_array(&right.ty)) {
+            (true, true) if is_shift => matches!((left.ty.base(), right.ty.base()), (Ty::Array { len: n, .. }, Ty::Array { len: m, .. }) if n == m) && element_of(&right.ty).is_int(),
+            (true, true) => left.ty == right.ty,
+            (true, false) if is_shift => right.ty.is_int(),
+            (true, false) => right.ty == *elem,
+            _ => left.ty == *elem || (is_shift && left.ty.is_int()),
+        };
+        if !fits {
+            return Err(self.err(mod_id, span, format!("operator '{sym}' type mismatch: {} vs {}", show(&left.ty), show(&right.ty))));
+        }
+        // `1 << v` is of the number's type, and everything else of the array's.
+        let shifted = if is_array(&left.ty) { elem } else { &left.ty };
+        let (allowed, wants) = operator_accepts(op, if is_shift { shifted } else { elem });
+        if !allowed || (wrapping && !elem.is_int()) {
+            let wants = if wrapping { "integer" } else { wants };
+            return Err(self.err(mod_id, span, format!("operator '{sym}' requires {wants} operands, found {}", show(array))));
+        }
+        if is_shift {
+            self.check_shift_amount(mod_id, shifted, right, right_span)?;
+        }
+        if elem.is_int() && matches!(op, BinaryOp::Div | BinaryOp::Mod) && self.const_int_in_type(right) == Some(0) {
+            let what = if op == BinaryOp::Div { "division" } else { "remainder" };
+            return Err(self.err(mod_id, right_span, format!("{what} by zero: the divisor is always 0")));
+        }
+        Ok(match (is_shift && !is_array(&left.ty), array.base()) {
+            (true, Ty::Array { len, .. }) => Ty::Array { elem: Box::new(left.ty.clone()), len: *len },
+            _ => array.clone(),
+        })
+    }
+
+    /// The places in an array of `len` numbers that `name` picks by letter, in order: `x`, `y`, `z` and
+    /// `w`, or `r`, `g`, `b` and `a`.
+    fn lettered(&self, mod_id: ModuleId, span: Span, whole: &Ty, elem: &Ty, len: usize, name: &str) -> Result<Vec<usize>, Diagnostic> {
+        let shown = self.types.display_ty(whole);
+        let set = LETTERS.iter().find(|set| set.contains(&name.as_bytes()[0]));
+        let Some(set) = set.filter(|_| name.bytes().all(|b| LETTERS.iter().any(|set| set.contains(&b)))) else {
+            return Err(self.err(mod_id, span, format!("cannot access field '{name}' on type {shown}")));
+        };
+        if !elem.base().is_numeric() || !(2..=4).contains(&len) {
+            return Err(self.err(mod_id, span, format!("letters name the elements of an array of two, three or four numbers, and `{name}` was asked of {shown}; write an index")));
+        }
+        let mut places = Vec::with_capacity(name.len());
+        for b in name.bytes() {
+            let letter = b as char;
+            let Some(i) = set.iter().position(|l| *l == b) else {
+                return Err(self.err(mod_id, span, format!("`{name}` mixes the letters of a place, `x y z w`, and of a colour, `r g b a`")));
+            };
+            if i >= len {
+                return Err(self.err(mod_id, span, format!("`{letter}` is past the end of {shown}, which has {len} elements")));
+            }
+            places.push(i);
+        }
+        Ok(places)
+    }
+
+    /// `v.xy = e`, or `v.xy *= e`: `None` where `base` is no array. The value is worked out first, all of
+    /// it, so that `v.yx = v.xy` changes the two round.
+    #[allow(clippy::too_many_arguments)]
+    fn assign_letters(
+        &mut self,
+        mod_id: ModuleId,
+        span: Span,
+        target: &Expr,
+        base: &Expr,
+        name: &str,
+        op: AssignOp,
+        value: &Expr,
+        scopes: &mut Vec<HashMap<String, LocalVar>>,
+        ret_ty: &Ty,
+        type_subst: &HashMap<String, Ty>,
+    ) -> Result<Option<TypedStmt>, Diagnostic> {
+        // A module's variable may have such a name.
+        if let ExprKind::Ident(m) = &base.kind
+            && Self::lookup_var(scopes, m).is_none()
+            && self.mod_envs[mod_id].imports.contains_key(m)
+        {
+            return Ok(None);
+        }
+        let tb = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
+        self.star_needed(mod_id, target.span, base, &tb, &format!(".{name}"))?;
+        let tb = inside(tb);
+        let Ty::Array { elem, len } = tb.ty.base().clone() else { return Ok(None) };
+        let places = self.lettered(mod_id, target.span, &tb.ty, &elem, len, name)?;
+        if let Some(i) = (1..places.len()).find(|&i| places[..i].contains(&places[i])) {
+            let twice = name.as_bytes()[i] as char;
+            return Err(self.err(mod_id, target.span, format!("cannot assign to `{name}`: `{twice}` is in it twice, and one element cannot take two values")));
+        }
+        if let Some(root) = self.immutable_assignment_root(&tb, scopes) {
+            return Err(self.err(mod_id, target.span, format!("cannot assign to part of immutable binding '{root}'; declare it with 'var'")));
+        }
+        if !Self::is_place(&tb) {
+            return Err(self.err(mod_id, target.span, "cannot assign to this expression; the target must be a variable, a dereference, or a field or element of one"));
+        }
+        let ty = Ty::Array { elem: elem.clone(), len: places.len() };
+        let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
+        let want = match op {
+            AssignOp::Assign => Some(ty.clone()),
+            _ if self.takes_its_type(mod_id, value, scopes) => Some((*elem).clone()),
+            _ if is_shift => None,
+            _ => Some(ty.clone()),
+        };
+        let given = match op {
+            AssignOp::Assign => self.check_expr(mod_id, value, want.as_ref(), scopes, ret_ty, type_subst)?,
+            _ => self.check_side(mod_id, value, want.as_ref(), scopes, ret_ty, type_subst)?,
+        };
+        let mut stmts = Vec::new();
+        // Where the array is, found once.
+        let whole = if has_no_effect(base) {
+            tb
+        } else {
+            let at = self.equality_temp();
+            let ptr = Ty::Ptr(Box::new(tb.ty.clone()));
+            let ty = tb.ty.clone();
+            stmts.push(TypedStmt::Let { name: at.clone(), ty: ptr.clone(), init: TypedExpr { ty: ptr.clone(), kind: TypedExprKind::AddrOf(Box::new(tb)) } });
+            TypedExpr { ty, kind: TypedExprKind::Deref(Box::new(TypedExpr { ty: ptr, kind: TypedExprKind::Local(at) })) }
+        };
+        let new = match compound_binary_op(op) {
+            None if given.ty == ty => given,
+            None => {
+                let (want, found) = (self.types.display_ty(&ty), self.types.display_ty(&given.ty));
+                return Err(self.err(mod_id, span, format!("assignment type mismatch: expected {want}, found {found}")));
+            }
+            Some(bop) => {
+                // The elements as they are before the value is worked out, as for any `x op= y`.
+                let (old, with) = (self.equality_temp(), self.equality_temp());
+                let local = TypedExpr { ty: given.ty.clone(), kind: TypedExprKind::Local(with.clone()) };
+                let picked = TypedExpr { ty: ty.clone(), kind: TypedExprKind::ArrayLit(places.iter().map(|&i| element_at(whole.clone(), &elem, i)).collect()) };
+                let now = if given.only_reads() {
+                    picked
+                } else {
+                    stmts.push(TypedStmt::Let { name: old.clone(), ty: ty.clone(), init: picked });
+                    TypedExpr { ty: ty.clone(), kind: TypedExprKind::Local(old) }
+                };
+                let wraps = matches!(op, AssignOp::AddWrapAssign | AssignOp::SubWrapAssign | AssignOp::MulWrapAssign);
+                self.arithmetic_on_arrays(mod_id, span, value.span, (bop, wraps), &now, &given)?;
+                stmts.push(TypedStmt::Let { name: with, ty: given.ty.clone(), init: given });
+                TypedExpr { ty: ty.clone(), kind: TypedExprKind::Binary { op: bop, wrapping: wraps, line: span.line, left: Box::new(now), right: Box::new(local) } }
+            }
+        };
+        let made = self.equality_temp();
+        stmts.push(TypedStmt::Let { name: made.clone(), ty: ty.clone(), init: new });
+        let made = TypedExpr { ty, kind: TypedExprKind::Local(made) };
+        for (k, &i) in places.iter().enumerate() {
+            stmts.push(TypedStmt::Assign { target: element_at(whole.clone(), &elem, i), op: AssignOp::Assign, value: element_at(made.clone(), &elem, k), line: span.line });
+        }
+        Ok(Some(TypedStmt::Block(TypedBlock::made(stmts))))
+    }
+
+    /// Whether `e` is a number with no type of its own: one written out, a constant that is one, or
+    /// arithmetic on those. It is of whatever number type is wanted of it, and an `i64` or an `f64`
+    /// where none is.
+    fn takes_its_type(&self, mod_id: ModuleId, e: &Expr, scopes: &[HashMap<String, LocalVar>]) -> bool {
+        let constant = |sym: Option<&Symbol>| matches!(sym, Some(Symbol::Global(g, _)) if self.untyped.contains(g));
+        let mut e = e;
+        loop {
+            match &e.kind {
+                ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_) => return true,
+                ExprKind::Ident(name) => return Self::lookup_var(scopes, name).is_none() && constant(self.mod_envs[mod_id].symbols.get(name)),
+                ExprKind::Field { base, name } => {
+                    let ExprKind::Ident(module) = &base.kind else { return false };
+                    let other = self.mod_envs[mod_id].imports.get(module);
+                    return Self::lookup_var(scopes, module).is_none() && other.is_some_and(|&m| constant(self.mod_envs[m].up_exports.get(name)));
+                }
+                ExprKind::Unary { op: UnaryOp::Neg | UnaryOp::BitNot, expr } => e = expr,
+                ExprKind::Binary { op, left, right, .. } => {
+                    let gives_bool = matches!(
+                        op,
+                        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::And | BinaryOp::Or
+                    );
+                    if gives_bool || !self.takes_its_type(mod_id, right, scopes) {
+                        return false;
+                    }
+                    e = left;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// The global `gid`, written `name`: a constant that takes its type is the number itself where
+    /// another type than its usual one is wanted.
+    fn global_value(&self, mod_id: ModuleId, span: Span, name: &str, gid: GlobalId, ty: Ty, expected: Option<&Ty>) -> Result<TypedExpr, Diagnostic> {
+        use crate::comptime::Value;
+        if let Some(want) = expected.filter(|w| **w != ty && self.untyped.contains(&gid)) {
+            match self.constants.get(&gid) {
+                Some(&Value::Int(v)) if let Some((min, max)) = Self::int_limits(want).filter(|_| want.is_int()) => {
+                    if (v as i128) < min || v as i128 > max {
+                        let shown = self.types.display_ty(want);
+                        return Err(self.err(mod_id, span, format!("`{name}` is {v}, which does not fit in `{shown}`, which holds {min} to {max}")));
+                    }
+                    return Ok(TypedExpr { ty: want.clone(), kind: TypedExprKind::Int(v) });
+                }
+                Some(&Value::Float(v)) if *want == Ty::F32 => return Ok(TypedExpr { ty: Ty::F32, kind: TypedExprKind::Float(v) }),
+                _ => {}
+            }
+        }
+        Ok(TypedExpr { ty, kind: TypedExprKind::Global(gid) })
     }
 
     /// `te` as a value of the `?T` (or `??T`) `want`, wrapped once per level it lacks; as it
@@ -5027,7 +5350,7 @@ impl<'lint> Sema<'lint> {
                 let ty = match expected {
                     // The empty value of the `?T` expected.
                     Some(t @ Ty::Optional(_)) => t.clone(),
-                    Some(t @ (Ty::Ptr(_) | Ty::Fn { .. })) => {
+                    Some(t @ (Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. })) => {
                         let what = self.types.display_ty(t);
                         return Err(self.err(
                             mod_id,
@@ -5075,10 +5398,7 @@ impl<'lint> Sema<'lint> {
                     }
                 };
                 match sym {
-                    Symbol::Global(gid, ty) => Ok(TypedExpr {
-                        ty,
-                        kind: TypedExprKind::Global(gid),
-                    }),
+                    Symbol::Global(gid, ty) => self.global_value(mod_id, expr.span, name, gid, ty, expected),
                     Symbol::Fn(fid) => Ok(self.fn_value(fid, expected)),
                     Symbol::Extern(eid) => Ok(self.extern_value(eid)),
                     sym @ Symbol::GenericFn { .. } => self.named_fn_value(mod_id, sym, name, None, expected, type_subst, expr.span),
@@ -5106,7 +5426,7 @@ impl<'lint> Sema<'lint> {
                 let ti = self.check_expr(mod_id, inner, want, scopes, ret_ty, type_subst)?;
                 match op {
                     UnaryOp::Neg => {
-                        if !ti.ty.is_numeric() {
+                        if !element_of(&ti.ty).is_numeric() {
                             return Err(self.err(mod_id, expr.span, "unary '-' requires numeric operand"));
                         }
                         Ok(TypedExpr {
@@ -5130,7 +5450,7 @@ impl<'lint> Sema<'lint> {
                         })
                     }
                     UnaryOp::BitNot => {
-                        if !ti.ty.is_int() {
+                        if !element_of(&ti.ty).is_int() {
                             return Err(self.err(mod_id, expr.span, "unary '~' requires integer operand"));
                         }
                         Ok(TypedExpr {
@@ -5172,7 +5492,7 @@ impl<'lint> Sema<'lint> {
                                 format!("`{name}` was checked already: it holds a value here, so it is never null"),
                             ));
                         }
-                        if matches!(t.ty, Ty::Ptr(_) | Ty::Fn { .. }) {
+                        if matches!(t.ty, Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. }) {
                             let what = self.types.display_ty(&t.ty);
                             return Err(self.err(
                                 mod_id,
@@ -5196,7 +5516,11 @@ impl<'lint> Sema<'lint> {
                     expected
                 };
 
-                // If left is an untyped int literal and right is not, check right first so coercion works both ways!
+                // A number with no type of its own takes the other side's, whichever side it is on: the
+                // other is checked first.
+                let free = |e: &Expr, scopes: &[HashMap<String, LocalVar>]| self.takes_its_type(mod_id, e, scopes);
+                // The right side is asked first: in a long chain it is the short one.
+                let left_free = !free(right, scopes) && free(left, scopes);
                 let is_literal = |e: &Expr| matches!(e.kind, ExprKind::Int(_) | ExprKind::UInt(_));
                 // A shift amount keeps its own type, so `x << (match k { .. })` is not held to
                 // `x`'s type, and never decides the shifted value's: a literal being shifted
@@ -5204,12 +5528,12 @@ impl<'lint> Sema<'lint> {
                 // Only a bare literal amount takes the shifted value's type.
                 let amount_free = matches!(op, BinaryOp::Shl | BinaryOp::Shr) && !is_literal(right);
                 let (tl, tr) = if amount_free {
-                    let tl = self.check_expr(mod_id, left, exp_side, scopes, ret_ty, type_subst)?;
+                    let tl = self.check_side(mod_id, left, exp_side, scopes, ret_ty, type_subst)?;
                     let tr = self.check_expr(mod_id, right, None, scopes, ret_ty, type_subst)?;
                     (tl, tr)
-                } else if is_literal(left) && !is_literal(right) {
-                    let tr = self.check_expr(mod_id, right, exp_side, scopes, ret_ty, type_subst)?;
-                    let tl = self.check_expr(mod_id, left, Some(&tr.ty), scopes, ret_ty, type_subst)?;
+                } else if left_free {
+                    let tr = self.check_side(mod_id, right, exp_side, scopes, ret_ty, type_subst)?;
+                    let tl = self.check_expr(mod_id, left, Some(element_of(&tr.ty)), scopes, ret_ty, type_subst)?;
                     (tl, tr)
                 } else if is_logic {
                     // The right side runs only when the left is true (`&&`) or false (`||`),
@@ -5223,7 +5547,7 @@ impl<'lint> Sema<'lint> {
                     // A pointer compares with a `?*T` (or a function with a `?fn`) as two
                     // `?*T`s: `w.hwnd == h` where `h` may be null is just false.
                     let tl = self.check_expr(mod_id, left, exp_side, scopes, ret_ty, type_subst)?;
-                    if matches!(tl.ty, Ty::Ptr(_) | Ty::Fn { .. }) {
+                    if matches!(tl.ty, Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. }) {
                         let want = Ty::Optional(Box::new(tl.ty.clone()));
                         let tr = self.check_expr(mod_id, right, Some(&want), scopes, ret_ty, type_subst)?;
                         match tr.kind {
@@ -5236,8 +5560,10 @@ impl<'lint> Sema<'lint> {
                         (tl, tr)
                     }
                 } else {
-                    let tl = self.check_expr(mod_id, left, exp_side, scopes, ret_ty, type_subst)?;
-                    let tr = self.check_expr(mod_id, right, Some(&tl.ty), scopes, ret_ty, type_subst)?;
+                    let tl = self.check_side(mod_id, left, exp_side, scopes, ret_ty, type_subst)?;
+                    // A number beside an array is of its elements' type.
+                    let want = if self.takes_its_type(mod_id, right, scopes) { element_of(&tl.ty) } else { &tl.ty };
+                    let tr = self.check_side(mod_id, right, Some(want), scopes, ret_ty, type_subst)?;
                     (tl, tr)
                 };
 
@@ -5255,6 +5581,13 @@ impl<'lint> Sema<'lint> {
                             right: Box::new(tr),
                         },
                     });
+                }
+
+                let arrays = matches!(tl.ty.base(), Ty::Array { .. }) || matches!(tr.ty.base(), Ty::Array { .. });
+                if arrays && !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                    let ty = self.arithmetic_on_arrays(mod_id, expr.span, right.span, (*op, *wrapping), &tl, &tr)?;
+                    let kind = TypedExprKind::Binary { op: *op, wrapping: *wrapping, line: expr.span.line, left: Box::new(tl), right: Box::new(tr) };
+                    return Ok(TypedExpr { ty, kind });
                 }
 
                 // A shift amount counts positions: any integer type will do.
@@ -5459,9 +5792,48 @@ impl<'lint> Sema<'lint> {
                     kind: TypedExprKind::AddrOf(Box::new(ti)),
                 })
             }
+            ExprKind::RowAt(inner) => {
+                let ExprKind::Index { base, index } = &inner.kind else {
+                    let what = written(inner).map_or("this".to_string(), |w| format!("`{w}`"));
+                    let one = written(inner).map_or("`&`".to_string(), |w| format!("`&{w}`"));
+                    return Err(self.err(mod_id, expr.span, format!("{what} is not an item of a row, which `^` needs, as in `^a[i]`; {one} is a pointer to it alone")));
+                };
+                let tb = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
+                let tb = self.unchecked_use(mod_id, inner.span, tb)?;
+                let tb = inside(tb);
+                let ti = self.check_expr(mod_id, index, Some(&Ty::I64), scopes, ret_ty, type_subst)?;
+                if !ti.ty.is_int() {
+                    return Err(self.err(mod_id, index.span, "index must be an integer"));
+                }
+                let (elem, held) = match tb.ty.base() {
+                    Ty::Row(e) => (e.clone(), false),
+                    Ty::Slice(e) | Ty::Array { elem: e, .. } => (e.clone(), true),
+                    _ => return Err(self.no_items(mod_id, inner.span, base, &tb)),
+                };
+                // The end of the row is a place in it too, with no item there.
+                if let Ty::Array { len, .. } = tb.ty.base()
+                    && let Some(i) = self.const_int_in_type(&ti)
+                    && (i < 0 || i > *len as i128)
+                {
+                    return Err(self.err(mod_id, index.span, format!("{i} is past the end of an array of {len} elements")));
+                }
+                let kind = if held {
+                    let rest = TypedExprKind::SliceExpr { base: Box::new(tb), start: Some(Box::new(ti)), end: None };
+                    TypedExprKind::SlicePtr(Box::new(TypedExpr { ty: Ty::Slice(elem.clone()), kind: rest }))
+                } else {
+                    let item = TypedExprKind::Index { base: Box::new(tb), index: Box::new(ti) };
+                    TypedExprKind::AddrOf(Box::new(TypedExpr { ty: (*elem).clone(), kind: item }))
+                };
+                Ok(TypedExpr { ty: Ty::Row(elem), kind })
+            }
             ExprKind::Deref(inner) => {
                 let ti = self.check_expr(mod_id, inner, None, scopes, ret_ty, type_subst)?;
                 let ti = self.unchecked_use(mod_id, expr.span, ti)?;
+                if let Ty::Row(_) = ti.ty.base() {
+                    let row = self.types.display_ty(&ti.ty);
+                    let first = written(inner).map_or("its first item is at `[0]`".to_string(), |w| format!("its first item is `{w}[0]`"));
+                    return Err(self.err(mod_id, expr.span, format!("a {row} is a row: {first}")));
+                }
                 let Ty::Ptr(elem) = ti.ty.clone() else {
                     return Err(self.err(
                         mod_id,
@@ -5532,7 +5904,7 @@ impl<'lint> Sema<'lint> {
                         ),
                     ));
                 }
-                let is_addr = |t: &Ty| matches!(t, Ty::Ptr(_) | Ty::Fn { .. });
+                let is_addr = |t: &Ty| matches!(t, Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. });
                 // A `?*T` or `?fn` converts like an address, except to one that is never null,
                 // which only a check can make.
                 let is_opt_addr = |t: &Ty| t.is_optional_pointer();
@@ -5544,6 +5916,7 @@ impl<'lint> Sema<'lint> {
                     && (same_base
                         || *from == target_ty
                         || (from.is_numeric() && target_ty.is_numeric())
+                        || numbers_alike(from, &target_ty)
                         || (*from == Ty::Bool && target_ty.is_int())
                         || (from.is_int() && target_ty == Ty::Bool)
                         || (any_addr(from) && (any_addr(&target_ty) || target_ty.is_int()))
@@ -5644,10 +6017,7 @@ impl<'lint> Sema<'lint> {
                             let sym = self.lookup_up_export(mod_id, target_mod, name, expr.span)?;
                             match sym {
                                 Symbol::Global(gid, gty) => {
-                                    return Ok(TypedExpr {
-                                        ty: gty,
-                                        kind: TypedExprKind::Global(gid),
-                                    });
+                                    return self.global_value(mod_id, expr.span, &format!("{bname}.{name}"), gid, gty, expected);
                                 }
                                 Symbol::Fn(fid) => {
                                     return Ok(self.fn_value(fid, expected));
@@ -5713,10 +6083,14 @@ impl<'lint> Sema<'lint> {
                 // Case 3: Regular field access on struct, *struct (auto-deref), slice (.ptr/.len), or array (.len)
                 let tb = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
                 let tb = self.unchecked_use(mod_id, expr.span, tb)?;
-                match &tb.ty {
+                self.star_needed(mod_id, expr.span, base, &tb, &format!(".{name}"))?;
+                let tb = inside(tb);
+                // A distinct array or slice has what its base has.
+                let has = if matches!(tb.ty.base(), Ty::Array { .. } | Ty::Slice(_)) { tb.ty.base().clone() } else { tb.ty.clone() };
+                match &has {
                     Ty::Slice(elem) => match name.as_str() {
                         "ptr" => Ok(TypedExpr {
-                            ty: Ty::Ptr(elem.clone()),
+                            ty: Ty::Row(elem.clone()),
                             kind: TypedExprKind::SlicePtr(Box::new(tb)),
                         }),
                         "len" => Ok(TypedExpr {
@@ -5733,6 +6107,28 @@ impl<'lint> Sema<'lint> {
                         ty: Ty::I64,
                         kind: TypedExprKind::Int(*len as i64),
                     }),
+                    Ty::Array { elem, len } => {
+                        let places = self.lettered(mod_id, expr.span, &tb.ty, elem, *len, name)?;
+                        if let [one] = places[..] {
+                            return Ok(element_at(tb, elem, one));
+                        }
+                        // Each element is read from the one array, worked out once.
+                        let (before, from) = if has_no_effect(base) {
+                            (None, tb)
+                        } else {
+                            let kept = self.equality_temp();
+                            let from = TypedExpr { ty: tb.ty.clone(), kind: TypedExprKind::Local(kept.clone()) };
+                            (Some(TypedStmt::Let { name: kept, ty: tb.ty.clone(), init: tb }), from)
+                        };
+                        let picked = TypedExpr {
+                            ty: Ty::Array { elem: elem.clone(), len: places.len() },
+                            kind: TypedExprKind::ArrayLit(places.iter().map(|&i| element_at(from.clone(), elem, i)).collect()),
+                        };
+                        Ok(match before {
+                            None => picked,
+                            Some(before) => TypedExpr { ty: picked.ty.clone(), kind: TypedExprKind::Block { body: TypedBlock::made(vec![before]), value: Box::new(picked) } },
+                        })
+                    }
                     // The field alone is copied out of the record's definition: copying the
                     // whole definition for each read made a record's fields, each read once,
                     // cost their square (BUG 284).
@@ -5766,6 +6162,11 @@ impl<'lint> Sema<'lint> {
                             ))
                         }
                     }
+                    Ty::Row(_) => {
+                        let row = self.types.display_ty(&tb.ty);
+                        let first = written(base).map_or("its first item is at `[0]`".to_string(), |w| format!("its first item is `{w}[0]`"));
+                        Err(self.err(mod_id, expr.span, format!("a {row} is a row, which has no '{name}'; {first}")))
+                    }
                     Ty::Optional(_) => Err(self.maybe_null(mod_id, expr.span, &tb)),
                     _ => Err(self.err(
                         mod_id,
@@ -5787,12 +6188,16 @@ impl<'lint> Sema<'lint> {
                 }
                 let tb = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
                 let tb = self.unchecked_use(mod_id, expr.span, tb)?;
+                self.star_needed(mod_id, expr.span, base, &tb, "[..]")?;
+                let tb = inside(tb);
                 let ti = self.check_expr(mod_id, index, Some(&Ty::I64), scopes, ret_ty, type_subst)?;
                 if !ti.ty.is_int() {
                     return Err(self.err(mod_id, index.span, "index must be an integer"));
                 }
-                let elem_ty = match &tb.ty {
-                    Ty::Ptr(e) | Ty::Slice(e) | Ty::Array { elem: e, .. } => (**e).clone(),
+                // A distinct array is indexed as its base is.
+                let elem_ty = match tb.ty.base() {
+                    Ty::Row(e) | Ty::Slice(e) | Ty::Array { elem: e, .. } => (**e).clone(),
+                    Ty::Ptr(_) => return Err(self.no_items(mod_id, expr.span, base, &tb)),
                     Ty::Optional(_) => return Err(self.maybe_null(mod_id, expr.span, &tb)),
                     _ => {
                         return Err(self.err(
@@ -5807,7 +6212,7 @@ impl<'lint> Sema<'lint> {
                 };
                 // A number written as the index of a fixed-size array is checked now: outside
                 // the array, the access could only read or write something else.
-                if let Ty::Array { len, .. } = &tb.ty
+                if let Ty::Array { len, .. } = tb.ty.base()
                     && let Some(i) = self.const_int_in_type(&ti)
                     && (i < 0 || i >= *len as i128)
                 {
@@ -5828,8 +6233,11 @@ impl<'lint> Sema<'lint> {
             ExprKind::SliceExpr { base, start, end } => {
                 let tb = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
                 let tb = self.unchecked_use(mod_id, expr.span, tb)?;
-                let elem_ty = match &tb.ty {
-                    Ty::Slice(e) | Ty::Array { elem: e, .. } | Ty::Ptr(e) => (**e).clone(),
+                self.star_needed(mod_id, expr.span, base, &tb, "[..]")?;
+                let tb = inside(tb);
+                let elem_ty = match tb.ty.base() {
+                    Ty::Slice(e) | Ty::Array { elem: e, .. } | Ty::Row(e) => (**e).clone(),
+                    Ty::Ptr(_) => return Err(self.no_items(mod_id, expr.span, base, &tb)),
                     _ => {
                         return Err(self.err(
                             mod_id,
@@ -5871,11 +6279,11 @@ impl<'lint> Sema<'lint> {
                         ));
                     }
                 }
-                if matches!(tb.ty, Ty::Ptr(_)) && te.is_none() {
+                if matches!(tb.ty.base(), Ty::Row(_)) && te.is_none() {
                     return Err(self.err(
                         mod_id,
                         expr.span,
-                        "slicing a raw pointer requires an explicit end bound (e.g. ptr[0..n])",
+                        "a row does not know where it ends, so a slice of it says: `p[0..n]`; `^p[i]` is the row from `i` on",
                     ));
                 }
                 Ok(TypedExpr {
@@ -6563,7 +6971,7 @@ impl<'lint> Sema<'lint> {
         {
             // Typing the callee only marks its variable used, which the indexed call does too.
             if let Ok(base) = self.check_expr(mod_id, callee, None, scopes, ret_ty, type_subst)
-                && matches!(base.ty, Ty::Array { .. } | Ty::Slice(_) | Ty::Ptr(_))
+                && matches!(base.ty, Ty::Array { .. } | Ty::Slice(_) | Ty::Ptr(_) | Ty::Row(_))
             {
                 let indexed = Expr { kind: ExprKind::Index { base: Box::new(callee.clone()), index: Box::new(index) }, span };
                 let call = Expr { kind: ExprKind::Call { callee: Box::new(indexed), type_args: Vec::new(), args: args.to_vec() }, span };
@@ -7010,7 +7418,7 @@ impl<'lint> Sema<'lint> {
         span: Span,
     ) -> Result<Symbol, Diagnostic> {
         let base_ty = match recv_ty {
-            Ty::Ptr(inner) => inner.as_ref(),
+            Ty::Ptr(inner) | Ty::Row(inner) => inner.as_ref(),
             other => other,
         };
         let origin_mod = self.type_origin.get(base_ty).copied();
@@ -7050,15 +7458,17 @@ impl<'lint> Sema<'lint> {
                 && let Some(sym) = self.mod_envs[om].up_exports.get(name) {
                     return Ok(sym.clone());
                 }
-        Err(self.err(
-            mod_id,
-            span,
-            format!(
-                "no method or UFCS function '{}' found for type {}",
-                name,
-                self.types.display_ty(recv_ty)
-            ),
-        ))
+        // A name for a type made of others, which is no type of its own, has no methods to find.
+        let alias = |(other, sym): (&String, &Symbol)| {
+            matches!(sym, Symbol::Type(t) if t == base_ty) && self.mod_envs[mod_id].symbols.contains_key(&format!("{other}.{name}"))
+        };
+        let named = self.mod_envs[mod_id].symbols.map.iter().filter(|s| alias((s.0, &s.1.0))).map(|s| s.0.clone()).min();
+        let shown = self.types.display_ty(recv_ty);
+        let hint = named.map_or(String::new(), |n| {
+            let of = self.types.display_ty(base_ty);
+            format!("; `{n}` is only another name for `{of}`: for a type of its own, with methods, write `type {n} = distinct {of}`")
+        });
+        Err(self.err(mod_id, span, format!("no method or UFCS function '{name}' found for type {shown}{hint}")))
     }
 
     /// `bits.shl(x, n)` and the rest: `x` any integer, `n` any integer. A shift by an amount
@@ -7605,6 +8015,141 @@ impl<'lint> Sema<'lint> {
         type_subst: &HashMap<String, Ty>,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
+        if self.of_std_math(&sym) {
+            let each = self.call_on_each(mod_id, &sym, &concrete_targs, args, ufcs_recv.as_ref(), scopes, ret_ty, type_subst, span);
+            let result = match each {
+                Ok(None) => self.finish_call(mod_id, sym, concrete_targs, args, ufcs_recv, scopes, ret_ty, type_subst, span),
+                Ok(Some(call)) => Ok(call),
+                Err(e) => Err(e),
+            };
+            self.prechecked.retain(|(at, _)| !args.iter().any(|a| a as *const Expr as usize == *at));
+            return result;
+        }
+        self.finish_call(mod_id, sym, concrete_targs, args, ufcs_recv, scopes, ret_ty, type_subst, span)
+    }
+
+    /// Whether `sym` is a function `std.math` offers.
+    fn of_std_math(&self, sym: &Symbol) -> bool {
+        let is_math = |m: ModuleId| self.mod_envs.get(m).is_some_and(|env| env.name == "std.math");
+        match sym {
+            Symbol::GenericFn { mod_id, name } => is_math(*mod_id) && self.mod_envs[*mod_id].up_exports.contains_key(name),
+            // A plain function's name is `m<module>_<name>`.
+            Symbol::Fn(id) => self.functions[*id].name.strip_prefix('m').and_then(|rest| rest.split_once('_')).is_some_and(|(digits, name)| {
+                digits.parse::<ModuleId>().is_ok_and(|m| is_math(m) && self.mod_envs[m].up_exports.contains_key(name))
+            }),
+            _ => false,
+        }
+    }
+
+    /// A call of a function of `std.math` with an array of numbers where it takes a number: the function
+    /// of each element, a number standing for an array of it. It is for one whose arguments are all of
+    /// one number type and whose result is that type or a `bool`. `None` where no argument is an array,
+    /// or the function is not one of those: it is then a call like any other.
+    #[allow(clippy::too_many_arguments)]
+    fn call_on_each(
+        &mut self,
+        mod_id: ModuleId,
+        sym: &Symbol,
+        targs: &[Ty],
+        args: &[Expr],
+        recv: Option<&TypedExpr>,
+        scopes: &mut Vec<HashMap<String, LocalVar>>,
+        ret_ty: &Ty,
+        type_subst: &HashMap<String, Ty>,
+        span: Span,
+    ) -> Result<Option<TypedExpr>, Diagnostic> {
+        let is_array = |t: &TypedExpr| matches!(t.ty.base(), Ty::Array { .. });
+        // Each argument as it is by itself: not one that takes its type from the others.
+        let mut typed: Vec<Option<TypedExpr>> = recv.map(|r| Some(r.clone())).into_iter().collect();
+        let first = typed.len();
+        for arg in args {
+            let free = self.takes_its_type(mod_id, arg, scopes) || matches!(arg.kind, ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. });
+            typed.push(if free { None } else { self.check_expr(mod_id, arg, None, scopes, ret_ty, type_subst).ok() });
+        }
+        let written = args.iter().position(|a| matches!(a.kind, ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. }));
+        let plain = match sym {
+            Symbol::Fn(id) => Some(*id),
+            _ => None,
+        };
+        if typed.iter().flatten().all(|t| !is_array(t)) && written.is_none() {
+            // What was checked is not checked again, where it is what will be wanted.
+            for (i, arg) in args.iter().enumerate() {
+                let wanted = plain.and_then(|id| self.fn_sigs[id].0.get(first + i).cloned());
+                if let Some(t) = typed[first + i].take_if(|t| plain.is_none() || Some(&t.ty) == wanted.as_ref()) {
+                    self.prechecked.push((arg as *const Expr as usize, t));
+                }
+            }
+            return Ok(None);
+        }
+        // The array the others are held to: one that has a type, or else the first that is written out.
+        let whole = match typed.iter().flatten().find(|t| is_array(t)) {
+            Some(t) => t.ty.clone(),
+            None => {
+                let i = written.expect("there is an array");
+                let hint = plain.and_then(|id| self.fn_sigs[id].0.get(first + i).cloned()).map(|t| Ty::Array { elem: Box::new(t), len: 1 });
+                self.check_expr(mod_id, &args[i], hint.as_ref(), scopes, ret_ty, type_subst)?.ty
+            }
+        };
+        let elem = element_of(&whole).clone();
+        if !elem.base().is_numeric() {
+            return Ok(None);
+        }
+        let fn_id = match sym {
+            Symbol::Fn(id) => *id,
+            Symbol::GenericFn { mod_id: m, name } => {
+                let params = self.fn_templates[&(*m, name.clone())].type_params.len();
+                if params != 1 {
+                    return Ok(None);
+                }
+                let of = targs.first().cloned().unwrap_or_else(|| elem.clone());
+                self.instantiate_generic_fn(*m, name, vec![of], mod_id, span)?
+            }
+            _ => return Ok(None),
+        };
+        let (params, ret) = self.fn_sigs[fn_id].clone();
+        let alike = params.first().is_some_and(|p| p.is_numeric() && params.iter().all(|q| q == p) && (ret == *p || ret == Ty::Bool));
+        if !alike || params.len() != typed.len() {
+            return Ok(None);
+        }
+        let number = &params[0];
+        let mut given = Vec::with_capacity(typed.len());
+        for (i, t) in typed.into_iter().enumerate() {
+            let t = match t {
+                Some(t) => t,
+                None => {
+                    let arg = &args[i - first];
+                    let hint = if self.takes_its_type(mod_id, arg, scopes) { number } else { &whole };
+                    self.check_expr(mod_id, arg, Some(hint), scopes, ret_ty, type_subst)?
+                }
+            };
+            if t.ty != *number && (t.ty != whole || elem != *number) {
+                let at = if i < first { span } else { args[i - first].span };
+                let array = Ty::Array { elem: Box::new(number.clone()), len: if let Ty::Array { len, .. } = whole.base() { *len } else { 0 } };
+                let (wanted, array, found) = (self.types.display_ty(number), self.types.display_ty(&array), self.types.display_ty(&t.ty));
+                return Err(self.err(mod_id, at, format!("argument {} type mismatch: expected {wanted} or {array}, found {found}", i + 1)));
+            }
+            given.push(t);
+        }
+        let ty = match whole.base() {
+            Ty::Array { len, .. } if ret == Ty::Bool => Ty::Array { elem: Box::new(Ty::Bool), len: *len },
+            _ => whole,
+        };
+        Ok(Some(TypedExpr { ty, kind: TypedExprKind::Call { fn_id, args: given } }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_call(
+        &mut self,
+        mod_id: ModuleId,
+        sym: Symbol,
+        concrete_targs: Vec<Ty>,
+        args: &[Expr],
+        ufcs_recv: Option<TypedExpr>,
+        scopes: &mut Vec<HashMap<String, LocalVar>>,
+        ret_ty: &Ty,
+        type_subst: &HashMap<String, Ty>,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
         // A function a `std` module declares and the compiler provides, such as std.bits's
         // shifts and rotations: a rotation becomes one instruction, which no function body
         // could promise.
@@ -7910,16 +8455,13 @@ impl<'lint> Sema<'lint> {
         crate::comptime::Evaluator { types: &self.types, constants: &self.constants, calls: None }.try_int(e)
     }
 
-    /// Replace the distinct types in a function whose body is checked by their bases, before
-    /// the compile-time interpreter or lowering can see it. Nothing to do in a program that
-    /// defines none.
+    /// Replace the types only the checker knows, distinct ones and rows, in a function whose body is
+    /// checked, before the compile-time interpreter or lowering can see it.
     fn erase_distinct_in(&mut self, fn_id: FnId) {
         if self.has_bit_fields {
             self.functions[fn_id].lower_bit_fields();
         }
-        if !self.types.distincts.is_empty() {
-            self.functions[fn_id].erase_distinct();
-        }
+        self.functions[fn_id].erase_distinct();
     }
 
     /// The value of `e`, which `what` (such as "`TABLE`") requires to be known when
@@ -7933,7 +8475,8 @@ impl<'lint> Sema<'lint> {
     ) -> Result<crate::comptime::Value, Diagnostic> {
         use crate::comptime::EvalError;
         let erased;
-        let e = if self.types.distincts.is_empty() && !self.has_bit_fields {
+        let written_out = matches!(e.kind, TypedExprKind::Int(_) | TypedExprKind::Float(_) | TypedExprKind::Bool(_) | TypedExprKind::Str(_));
+        let e = if written_out && !self.has_bit_fields && !e.ty.has_checked_only() {
             e
         } else {
             let mut c = e.clone();
@@ -8071,19 +8614,40 @@ impl<'lint> Sema<'lint> {
         }
 
         let mut checked = Vec::with_capacity(args.len());
+        // A number with no type of its own says what a parameter is only where nothing else does.
+        let mut free = Vec::new();
+        // Why an argument has no type by itself, when it is wrong and not only in want of one.
+        let mut wrong = None;
         for arg in args {
-            let ta = self.check_expr(caller_mod, arg, None, scopes, ret_ty, type_subst).ok();
+            let ta = match self.check_expr(caller_mod, arg, None, scopes, ret_ty, type_subst) {
+                Ok(ta) => Some(ta),
+                Err(why) => {
+                    if !matches!(arg.kind, ExprKind::Null) {
+                        wrong.get_or_insert(why);
+                    }
+                    None
+                }
+            };
             if let Some(ta) = &ta {
-                self.unify_type_expr(&tmpl.params[param_idx].ty, &ta.ty, &tparam_set, &mut inferred);
+                if self.takes_its_type(caller_mod, arg, scopes) {
+                    free.push((param_idx, ta.ty.clone()));
+                } else {
+                    self.unify_type_expr(&tmpl.params[param_idx].ty, &ta.ty, &tparam_set, &mut inferred);
+                }
             }
             checked.push(ta);
             param_idx += 1;
+        }
+        for (i, ty) in free {
+            self.unify_type_expr(&tmpl.params[i].ty, &ty, &tparam_set, &mut inferred);
         }
 
         let mut out = Vec::with_capacity(tmpl.type_params.len());
         for tp in &tmpl.type_params {
             if let Some(t) = inferred.get(&tp.name) {
                 out.push(t.clone());
+            } else if let Some(why) = wrong {
+                return Err(why);
             } else {
                 return Err(self.err(
                     caller_mod,
@@ -8125,8 +8689,10 @@ impl<'lint> Sema<'lint> {
                     }
                 }
             }
-            TypeExprKind::Ptr(p_inner) => {
-                if let Ty::Ptr(c_inner) = concrete {
+            // A row given for a pointer to one thing says what `T` is all the same; that it is the
+            // other kind is said when the argument is checked.
+            TypeExprKind::Ptr(p_inner) | TypeExprKind::Row(p_inner) => {
+                if let Ty::Ptr(c_inner) | Ty::Row(c_inner) = concrete {
                     self.unify_type_expr(p_inner, c_inner, tparams, inferred);
                 }
             }
@@ -8708,11 +9274,29 @@ fn has_no_effect(e: &Expr) -> bool {
         | ExprKind::Char(_)
         | ExprKind::Ident(_) => true,
         ExprKind::Binary { left, right, .. } => has_no_effect(left) && has_no_effect(right),
-        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::AddrOf(expr) => has_no_effect(expr),
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::AddrOf(expr) | ExprKind::RowAt(expr) => has_no_effect(expr),
         ExprKind::Field { base, .. } | ExprKind::Instantiate { base, .. } => has_no_effect(base),
         ExprKind::Index { base, index } => has_no_effect(base) && has_no_effect(index),
         ExprKind::TupleLit(items) | ExprKind::ArrayLit(items) => items.iter().all(has_no_effect),
         _ => false,
+    }
+}
+
+/// `e` as it is written, for a message: a name and the fields after it.
+fn written(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Ident(name) => Some(name.clone()),
+        ExprKind::Field { base, name } => written(base).map(|b| format!("{b}.{name}")),
+        ExprKind::Deref(base) => written(base).map(|b| format!("{b}.*")),
+        _ => None,
+    }
+}
+
+/// What a dot or brackets on `te` act on: through a pointer to an array or a slice, that.
+fn inside(te: TypedExpr) -> TypedExpr {
+    match te.ty.base() {
+        Ty::Ptr(to) if matches!(to.base(), Ty::Array { .. } | Ty::Slice(_)) => TypedExpr { ty: (**to).clone(), kind: TypedExprKind::Deref(Box::new(te)) },
+        _ => te,
     }
 }
 
@@ -8777,11 +9361,23 @@ fn did_you_mean<'a>(target: &str, candidates: impl Iterator<Item = &'a str>) -> 
 
 /// Why a function value in one calling convention is not taken where another is expected.
 fn conv_note(expected: &Ty, found: &Ty) -> &'static str {
+    // The pointer in a `*T`, a `^T`, or a `?` of one.
+    fn pointer(t: &Ty) -> Option<&Ty> {
+        match t.base() {
+            Ty::Optional(inner) => pointer(inner),
+            t => t.is_ptr().then_some(t),
+        }
+    }
     match (expected, found) {
         (Ty::Fn { conv: e, .. }, Ty::Fn { conv: f, .. }) if e != f => {
             "; a function value keeps its calling convention: name the function itself here (the compiler then makes a wrapper), or define it with 'extern fn'"
         }
-        _ => "",
+        (e, f) => match (pointer(e), pointer(f)) {
+            (Some(Ty::Row(_)), Some(Ty::Ptr(to))) if matches!(to.base(), Ty::Array { .. }) => "; a `*` is to one thing: `^p[0]` is the row of an array's items",
+            (Some(Ty::Row(_)), Some(Ty::Ptr(_))) => "; a `*` is to one thing, and a `^` is into a row of them: `^a[i]` is the row that starts at an item",
+            (Some(Ty::Ptr(_)), Some(Ty::Row(_))) => "; a `^` is into a row, and a `*` is to one thing: `&p[i]` is one item of it",
+            _ => "",
+        },
     }
 }
 
@@ -8859,6 +9455,7 @@ fn expr_names_written(e: &Expr, a: &mut HashSet<String>, d: &mut HashSet<String>
         }
         ExprKind::Unary { expr: x, .. }
         | ExprKind::Deref(x)
+        | ExprKind::RowAt(x)
         | ExprKind::Cast { expr: x, .. }
         | ExprKind::Try(x)
         | ExprKind::Err(x)
@@ -8988,6 +9585,28 @@ fn null_check(absent: bool, value: TypedExpr) -> TypedExpr {
     if absent { TypedExpr { ty: Ty::Bool, kind: TypedExprKind::Unary { op: UnaryOp::Not, expr: Box::new(has) } } } else { has }
 }
 
+/// The letters that name the elements of a short array of numbers: of a place, and of a colour.
+pub(crate) const LETTERS: [&[u8; 4]; 2] = [b"xyzw", b"rgba"];
+
+/// The type of an array's elements, or a type that is no array itself.
+fn element_of(ty: &Ty) -> &Ty {
+    if let Ty::Array { elem, .. } = ty.base() { elem } else { ty }
+}
+
+/// Element `i` of the array `from`.
+fn element_at(from: TypedExpr, elem: &Ty, i: usize) -> TypedExpr {
+    let index = TypedExpr { ty: Ty::I64, kind: TypedExprKind::Int(i as i64) };
+    TypedExpr { ty: elem.clone(), kind: TypedExprKind::Index { base: Box::new(from), index: Box::new(index) } }
+}
+
+/// Two fixed arrays of numbers of one length: a cast from the one to the other casts each number.
+fn numbers_alike(from: &Ty, to: &Ty) -> bool {
+    match (from, to) {
+        (Ty::Array { elem: a, len: n }, Ty::Array { elem: b, len: m }) => n == m && a.base().is_numeric() && b.base().is_numeric(),
+        _ => false,
+    }
+}
+
 /// Whether an operand is written as a literal, which a failure need not repeat.
 fn is_literal(e: &Expr) -> bool {
     match &e.kind {
@@ -9095,7 +9714,7 @@ fn show_value(types: &TypeTable, h: &HashMap<&'static str, FnId>, names: &HashMa
             call("word", vec![name, variant])
         }
         // A pointer's address says little: only that it is null.
-        Ty::Optional(inner) if matches!(*inner, Ty::Ptr(_) | Ty::Fn { .. }) => {
+        Ty::Optional(inner) if matches!(*inner, Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. }) => {
             let has = TypedExpr { ty: Ty::Bool, kind: TypedExprKind::OptHas(Box::new(value)) };
             TypedStmt::If { cond: has, then_block: TypedBlock::made(Vec::new()), else_block: Some(TypedBlock::made(vec![call("none", vec![name])])) }
         }

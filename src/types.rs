@@ -23,7 +23,11 @@ pub enum Ty {
     U64,
     F32,
     F64,
+    /// `*T`: a pointer to one `T`.
     Ptr(Box<Ty>),
+    /// `^T`: a pointer to a `T` in a row of them, which brackets count along. Only the checker tells it
+    /// from a `*T`: it is made one (`Ty::erased`) before anything is lowered.
+    Row(Box<Ty>),
     /// `?T`: a `T` or nothing. `?*T` and `?fn` are the pointer, with null for nothing; any
     /// other is the value and then a byte that is 1 when there is one (`TypeTable::size_of`).
     Optional(Box<Ty>),
@@ -55,11 +59,11 @@ impl Ty {
         }
     }
 
-    /// The type with every distinct type in it replaced by its base.
+    /// The type with every distinct type in it replaced by its base, and every `^T` by a `*T`.
     pub fn erased(&self) -> Ty {
         match self {
             Ty::Distinct(_, base) => base.erased(),
-            Ty::Ptr(t) => Ty::Ptr(Box::new(t.erased())),
+            Ty::Ptr(t) | Ty::Row(t) => Ty::Ptr(Box::new(t.erased())),
             Ty::Optional(t) => Ty::Optional(Box::new(t.erased())),
             Ty::Slice(t) => Ty::Slice(Box::new(t.erased())),
             Ty::Array { elem, len } => Ty::Array { elem: Box::new(elem.erased()), len: *len },
@@ -75,14 +79,14 @@ impl Ty {
         }
     }
 
-    /// Whether a distinct type appears anywhere in the type.
-    pub fn has_distinct(&self) -> bool {
+    /// Whether a type only the checker knows, a distinct one or a `^T`, appears anywhere in the type.
+    pub fn has_checked_only(&self) -> bool {
         match self {
-            Ty::Distinct(..) => true,
-            Ty::Ptr(t) | Ty::Optional(t) | Ty::Slice(t) | Ty::Value(_, t) => t.has_distinct(),
-            Ty::Array { elem, .. } => elem.has_distinct(),
-            Ty::ErrorUnion { ok, err } => ok.has_distinct() || err.has_distinct(),
-            Ty::Fn { params, ret, .. } => ret.has_distinct() || params.iter().any(Ty::has_distinct),
+            Ty::Distinct(..) | Ty::Row(_) => true,
+            Ty::Ptr(t) | Ty::Optional(t) | Ty::Slice(t) | Ty::Value(_, t) => t.has_checked_only(),
+            Ty::Array { elem, .. } => elem.has_checked_only(),
+            Ty::ErrorUnion { ok, err } => ok.has_checked_only() || err.has_checked_only(),
+            Ty::Fn { params, ret, .. } => ret.has_checked_only() || params.iter().any(Ty::has_checked_only),
             _ => false,
         }
     }
@@ -111,12 +115,12 @@ impl Ty {
     }
 
     pub fn is_ptr(&self) -> bool {
-        matches!(self.base(), Ty::Ptr(_))
+        matches!(self.base(), Ty::Ptr(_) | Ty::Row(_))
     }
 
     /// A `?T` held as the pointer it may be, with null for nothing: `?*T` and `?fn`.
     pub fn is_optional_pointer(&self) -> bool {
-        matches!(self.base(), Ty::Optional(inner) if matches!(inner.base(), Ty::Ptr(_) | Ty::Fn { .. }))
+        matches!(self.base(), Ty::Optional(inner) if matches!(inner.base(), Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. }))
     }
 
     pub fn is_scalar(&self) -> bool {
@@ -134,6 +138,7 @@ impl Ty {
                 | Ty::F32
                 | Ty::F64
                 | Ty::Ptr(_)
+                | Ty::Row(_)
                 | Ty::Fn { .. }
         ) || self.is_optional_pointer()
     }
@@ -221,11 +226,11 @@ pub struct TypeTable {
     pub struct_modules: Vec<String>,
     /// The name of each distinct type, by its number.
     pub distincts: Vec<String>,
-    /// Each record's field types and each choice's payload types as declared, distinct types
-    /// kept, for `type_info`'s descriptions; empty when the program has no distinct type. Filled
-    /// before the checker erases distinct types from everything else.
-    pub declared_fields: Vec<Vec<Ty>>,
-    pub declared_payloads: Vec<Vec<Vec<Ty>>>,
+    /// The field types of each record, and the payload types of each choice's variants, as declared,
+    /// distinct types and rows kept, for `type_info`'s descriptions: only of those that have any.
+    /// Filled before the checker erases them from everything else.
+    pub declared_fields: std::collections::HashMap<StructId, Vec<Ty>>,
+    pub declared_payloads: std::collections::HashMap<(UnionId, usize), Vec<Ty>>,
 }
 
 /// The size of the tag that says which of `count` variants a tagged union holds: the
@@ -257,7 +262,7 @@ impl TypeTable {
             Ty::Bool | Ty::I8 | Ty::U8 => 1,
             Ty::I16 | Ty::U16 => 2,
             Ty::I32 | Ty::U32 | Ty::F32 => 4,
-            Ty::I64 | Ty::U64 | Ty::F64 | Ty::Ptr(_) | Ty::Fn { .. } => 8,
+            Ty::I64 | Ty::U64 | Ty::F64 | Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. } => 8,
             // The value, then a byte that says whether there is one.
             Ty::Optional(_) if ty.is_optional_pointer() => 8,
             Ty::Optional(inner) => align_up(self.size_of(inner) + 1, self.align_of(inner)),
@@ -312,6 +317,7 @@ impl TypeTable {
             | Ty::U64
             | Ty::F64
             | Ty::Ptr(_)
+            | Ty::Row(_)
             | Ty::Fn { .. }
             | Ty::Slice(_)
             | Ty::Interface(_) => 8,
@@ -446,6 +452,7 @@ impl TypeTable {
             Ty::F32 => "f32".to_string(),
             Ty::F64 => "f64".to_string(),
             Ty::Ptr(inner) => format!("*{}", self.display_ty(inner)),
+            Ty::Row(inner) => format!("^{}", self.display_ty(inner)),
             Ty::Optional(inner) => format!("?{}", self.display_ty(inner)),
             Ty::Distinct(id, _) => self.distincts.get(*id).cloned().unwrap_or_else(|| "distinct".to_string()),
             Ty::Value(v, ty) if **ty == Ty::Bool => (*v != 0).to_string(),

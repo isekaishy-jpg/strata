@@ -237,7 +237,7 @@ fn walk_expr(e: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
 /// Whether a value of `ty` can hold an address.
 fn holds_pointer(ty: &Ty, types: &TypeTable) -> bool {
     match ty.base() {
-        Ty::Ptr(_) | Ty::Slice(_) | Ty::Interface(_) => true,
+        Ty::Ptr(_) | Ty::Row(_) | Ty::Slice(_) | Ty::Interface(_) => true,
         Ty::Optional(inner) => holds_pointer(inner, types),
         Ty::Array { elem, .. } => holds_pointer(elem, types),
         Ty::Struct(id) => types.structs[*id].fields.iter().any(|f| holds_pointer(&f.ty, types)),

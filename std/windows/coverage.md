@@ -11,7 +11,8 @@ Counts are namespace declarations. Architecture-specific alternatives appear in 
 | union | 1487 | 13 |
 | const | 124599 | 0 |
 
-The constant count includes 6193 NUL-terminated text arrays. Pass `&NAME[0]` to an API expecting a string pointer.
+The constant count includes 6193 NUL-terminated text arrays. Pass `^NAME[0]` to an API expecting a string pointer.
+A pointer the metadata marks as one to an array is `?^T`, a row; any other is `?*T`, whether or not Windows reads more than one.
 Constants sharing a name with a type have the suffix `_VALUE`.
 Flags and enums are distinct integer types with typed constants (638 flags, 4239 enums); 366 enums only ever passed to Windows by value, counting on from 0 or 1, are choices.
 

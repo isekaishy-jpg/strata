@@ -52,7 +52,7 @@ up type DataConverterConfig = {
     calculate_lfe_from_spatial_channels: bool = false,
     /// `channels_in * channels_out` weights, `[in * channels_out + out]`; only read in
     /// `CustomWeights` mode.
-    channel_weights: ?*f32 = null,
+    channel_weights: ?^f32 = null,
     /// Keep a resampler even if the rates match, so `set_rate` can be used later.
     allow_dynamic_sample_rate: bool = false,
     resampling_algorithm: resample.ResampleAlgorithm = resample.ResampleAlgorithm.Linear,
@@ -100,13 +100,13 @@ up type DataConverter = {
     has_resampler: bool,
     is_passthrough: bool,
     /// Three scratch buffers of `STACK_BUFFER_SIZE` bytes each.
-    scratch: ?*u8,
+    scratch: ?^u8,
     /// Where the converter's memory comes from.
     alloc: mem.Allocator,
 }
 
 // `scratch` of a `DataConverter` whose `scratch` is set: using one without is a bug.
-fn scratch_of(owner: *DataConverter) -> *u8 {
+fn scratch_of(owner: *DataConverter) -> ^u8 {
     let p = owner.scratch
     if p == null {
         panic("a DataConverter used without its scratch")
@@ -126,7 +126,7 @@ up fn DataConverter.resampler_of(owner: *DataConverter) -> *resample.Resampler {
 up fn DataConverter.free(self: *DataConverter) {
     if self.has_resampler {
         self.resampler_of().free()
-        mem.free_array[resample.Resampler](self.alloc, self.resampler_of(), 1)
+        mem.destroy[resample.Resampler](self.alloc, self.resampler_of())
         self.resampler = null
         self.has_resampler = false
     }
@@ -135,15 +135,15 @@ up fn DataConverter.free(self: *DataConverter) {
     self.scratch = null
 }
 
-fn DataConverter.tmp_in(self: *DataConverter) -> *u8 {
+fn DataConverter.tmp_in(self: *DataConverter) -> ^u8 {
     return scratch_of(self)
 }
 
-fn DataConverter.tmp_mid(self: *DataConverter) -> *u8 {
+fn DataConverter.tmp_mid(self: *DataConverter) -> ^u8 {
     return util.offset_frames(scratch_of(self), STACK_BUFFER_SIZE, core.Format.U8, 1)
 }
 
-fn DataConverter.tmp_out(self: *DataConverter) -> *u8 {
+fn DataConverter.tmp_out(self: *DataConverter) -> ^u8 {
     return util.offset_frames(scratch_of(self), STACK_BUFFER_SIZE * 2, core.Format.U8, 1)
 }
 
@@ -193,7 +193,7 @@ up fn DataConverter.init(alloc: mem.Allocator, cfg: *DataConverterConfig) -> Dat
             conv.free()
             return err(e)
         }
-        conv.resampler = mem.alloc_array[resample.Resampler](alloc, 1)
+        conv.resampler = mem.create[resample.Resampler](alloc)
         conv.resampler_of().* = rs
         conv.has_resampler = true
     }
@@ -240,7 +240,7 @@ fn bpf(format: core.Format, ch: i64) -> i64 {
     return core.bytes_per_frame(format, ch)
 }
 
-fn zero_bytes(p: *u8, n: i64) {
+fn zero_bytes(p: ^u8, n: i64) {
     loop i in 0..n { p[i] = 0 }
 }
 
@@ -249,7 +249,7 @@ fn min_i(a: i64, b: i64) -> i64 {
     return b
 }
 
-fn DataConverter.process_passthrough(self: *DataConverter, frames_in: ?*u8, frame_count_in: i64, frames_out: ?*u8, frame_count_out: i64) -> i64 {
+fn DataConverter.process_passthrough(self: *DataConverter, frames_in: ?^u8, frame_count_in: i64, frames_out: ?^u8, frame_count_out: i64) -> i64 {
     let n = min_i(frame_count_in, frame_count_out)
     if frames_out != null {
         let bytes = n * bpf(self.format_out, self.channels_out)
@@ -262,7 +262,7 @@ fn DataConverter.process_passthrough(self: *DataConverter, frames_in: ?*u8, fram
     return n
 }
 
-fn DataConverter.process_format_only(self: *DataConverter, frames_in: ?*u8, frame_count_in: i64, frames_out: ?*u8, frame_count_out: i64) -> i64 {
+fn DataConverter.process_format_only(self: *DataConverter, frames_in: ?^u8, frame_count_in: i64, frames_out: ?^u8, frame_count_out: i64) -> i64 {
     let n = min_i(frame_count_in, frame_count_out)
     if frames_out != null {
         if frames_in != null {
@@ -276,7 +276,7 @@ fn DataConverter.process_format_only(self: *DataConverter, frames_in: ?*u8, fram
 
 /// Resampling with a format conversion before and/or after it. Returns
 /// (frames consumed, frames produced).
-fn DataConverter.process_resample_with_format_conversion(self: *DataConverter, frames_in: ?*u8, frame_count_in: i64, frames_out: ?*u8, frame_count_out: i64) -> (i64, i64) ! core.AudioErr {
+fn DataConverter.process_resample_with_format_conversion(self: *DataConverter, frames_in: ?^u8, frame_count_in: i64, frames_out: ?^u8, frame_count_out: i64) -> (i64, i64) ! core.AudioErr {
     let rfmt = self.resampler_of().format
     let rch = self.resampler_of().channels
     var done_in: i64 = 0
@@ -285,8 +285,8 @@ fn DataConverter.process_resample_with_format_conversion(self: *DataConverter, f
     let tmp_out = self.tmp_out()
     loop done_out < frame_count_out {
         let out_cap = STACK_BUFFER_SIZE / bpf(rfmt, rch)
-        var fin: ?*u8 = null
-        var fout: ?*u8 = null
+        var fin: ?^u8 = null
+        var fout: ?^u8 = null
         if frames_in != null { fin = util.offset_frames(frames_in, done_in, self.format_in, self.channels_in) }
         if frames_out != null { fout = util.offset_frames(frames_out, done_out, self.format_out, self.channels_out) }
         var count_in: i64 = 0
@@ -334,7 +334,7 @@ fn DataConverter.process_resample_with_format_conversion(self: *DataConverter, f
     return ok((done_in, done_out))
 }
 
-fn DataConverter.process_resample_only(self: *DataConverter, frames_in: ?*u8, frame_count_in: i64, frames_out: ?*u8, frame_count_out: i64) -> (i64, i64) ! core.AudioErr {
+fn DataConverter.process_resample_only(self: *DataConverter, frames_in: ?^u8, frame_count_in: i64, frames_out: ?^u8, frame_count_out: i64) -> (i64, i64) ! core.AudioErr {
     if !self.has_pre_format_conversion && !self.has_post_format_conversion {
         // Only resampling is required.
         var count_in = frame_count_in
@@ -345,7 +345,7 @@ fn DataConverter.process_resample_only(self: *DataConverter, frames_in: ?*u8, fr
     return self.process_resample_with_format_conversion(frames_in, frame_count_in, frames_out, frame_count_out)
 }
 
-fn DataConverter.process_channels_only(self: *DataConverter, frames_in: ?*u8, frame_count_in: i64, frames_out: ?*u8, frame_count_out: i64) -> i64 ! core.AudioErr {
+fn DataConverter.process_channels_only(self: *DataConverter, frames_in: ?^u8, frame_count_in: i64, frames_out: ?^u8, frame_count_out: i64) -> i64 ! core.AudioErr {
     let n = min_i(frame_count_in, frame_count_out)
     let cfmt = self.channel_converter.format
     if !self.has_pre_format_conversion && !self.has_post_format_conversion {
@@ -358,8 +358,8 @@ fn DataConverter.process_channels_only(self: *DataConverter, frames_in: ?*u8, fr
     var done: i64 = 0
     loop done < n {
         let out_cap = STACK_BUFFER_SIZE / bpf(cfmt, self.channel_converter.channels_out)
-        var fin: ?*u8 = null
-        var fout: ?*u8 = null
+        var fin: ?^u8 = null
+        var fout: ?^u8 = null
         if frames_in != null { fin = util.offset_frames(frames_in, done, self.format_in, self.channels_in) }
         if frames_out != null { fout = util.offset_frames(frames_out, done, self.format_out, self.channels_out) }
         var count: i64 = n - done
@@ -396,7 +396,7 @@ fn DataConverter.process_channels_only(self: *DataConverter, frames_in: ?*u8, fr
 
 /// Resample, then convert channels (used when widening, so the resampler sees fewer
 /// channels).
-fn DataConverter.process_resample_first(self: *DataConverter, frames_in: ?*u8, frame_count_in: i64, frames_out: ?*u8, frame_count_out: i64) -> (i64, i64) ! core.AudioErr {
+fn DataConverter.process_resample_first(self: *DataConverter, frames_in: ?^u8, frame_count_in: i64, frames_out: ?^u8, frame_count_out: i64) -> (i64, i64) ! core.AudioErr {
     let rfmt = self.resampler_of().format
     let rch = self.resampler_of().channels
     let cfmt = self.channel_converter.format
@@ -410,8 +410,8 @@ fn DataConverter.process_resample_first(self: *DataConverter, frames_in: ?*u8, f
     var done_in: i64 = 0
     var done_out: i64 = 0
     loop done_out < frame_count_out {
-        var run_in: ?*u8 = null
-        var run_out: ?*u8 = null
+        var run_in: ?^u8 = null
+        var run_out: ?^u8 = null
         if frames_in != null { run_in = util.offset_frames(frames_in, done_in, self.format_in, self.channels_in) }
         if frames_out != null { run_out = util.offset_frames(frames_out, done_out, self.format_out, self.channels_out) }
 
@@ -432,7 +432,7 @@ fn DataConverter.process_resample_first(self: *DataConverter, frames_in: ?*u8, f
         let required = self.resampler_of().get_required_input_frame_count(count_out)
         if count_in > required { count_in = required }
 
-        var rin: ?*u8 = run_in
+        var rin: ?^u8 = run_in
         if self.has_pre_format_conversion {
             if frames_in != null {
                 convert.convert_frames(tmp_in, rfmt, run_in, self.format_in, count_in, self.channels_in, self.dither_mode)
@@ -445,7 +445,7 @@ fn DataConverter.process_resample_first(self: *DataConverter, frames_in: ?*u8, f
 
         // The resampled data is in the mid buffer: through the channel converter.
         if run_out != null {
-            var cout_buf: *u8 = run_out
+            var cout_buf: ^u8 = run_out
             if self.has_post_format_conversion { cout_buf = tmp_out }
             try self.channel_converter.process_pcm_frames(cout_buf, tmp_mid, count_out)
             if self.has_post_format_conversion {
@@ -461,7 +461,7 @@ fn DataConverter.process_resample_first(self: *DataConverter, frames_in: ?*u8, f
 }
 
 /// Convert channels, then resample (used when narrowing or keeping the count).
-fn DataConverter.process_channels_first(self: *DataConverter, frames_in: ?*u8, frame_count_in: i64, frames_out: ?*u8, frame_count_out: i64) -> (i64, i64) ! core.AudioErr {
+fn DataConverter.process_channels_first(self: *DataConverter, frames_in: ?^u8, frame_count_in: i64, frames_out: ?^u8, frame_count_out: i64) -> (i64, i64) ! core.AudioErr {
     let rfmt = self.resampler_of().format
     let rch = self.resampler_of().channels
     let cfmt = self.channel_converter.format
@@ -476,8 +476,8 @@ fn DataConverter.process_channels_first(self: *DataConverter, frames_in: ?*u8, f
     var done_in: i64 = 0
     var done_out: i64 = 0
     loop done_out < frame_count_out {
-        var run_in: ?*u8 = null
-        var run_out: ?*u8 = null
+        var run_in: ?^u8 = null
+        var run_out: ?^u8 = null
         if frames_in != null { run_in = util.offset_frames(frames_in, done_in, self.format_in, self.channels_in) }
         if frames_out != null { run_out = util.offset_frames(frames_out, done_out, self.format_out, self.channels_out) }
 
@@ -497,7 +497,7 @@ fn DataConverter.process_channels_first(self: *DataConverter, frames_in: ?*u8, f
         if count_in > required { count_in = required }
 
         // Pre-format conversion.
-        var cbuf_in: ?*u8 = run_in
+        var cbuf_in: ?^u8 = run_in
         if self.has_pre_format_conversion {
             if run_in != null {
                 convert.convert_frames(tmp_in, cfmt, run_in, self.format_in, count_in, self.channels_in, self.dither_mode)
@@ -511,7 +511,7 @@ fn DataConverter.process_channels_first(self: *DataConverter, frames_in: ?*u8, f
         try self.channel_converter.process_pcm_frames(tmp_mid, cbuf_in, count_in)
 
         // Resampling.
-        var rbuf_out: ?*u8 = run_out
+        var rbuf_out: ?^u8 = run_out
         if self.has_post_format_conversion { rbuf_out = tmp_out }
         try self.resampler_of().process_pcm_frames(tmp_mid, &count_in, rbuf_out, &count_out)
 
@@ -532,7 +532,7 @@ fn DataConverter.process_channels_first(self: *DataConverter, frames_in: ?*u8, f
 /// Convert (`ma_data_converter_process_pcm_frames`). On entry `in_frames` is the number
 /// of frames at `frames_in` and `out_frames` the number wanted; on return they are the
 /// frames consumed and produced. Without a resampler these are always equal.
-up fn DataConverter.process_pcm_frames(self: *DataConverter, frames_in: ?*u8, in_frames: ?*i64, frames_out: ?*u8, out_frames: ?*i64) -> void ! core.AudioErr {
+up fn DataConverter.process_pcm_frames(self: *DataConverter, frames_in: ?^u8, in_frames: ?*i64, frames_out: ?^u8, out_frames: ?*i64) -> void ! core.AudioErr {
     var cin: i64 = 0
     var cout: i64 = 0
     if in_frames != null { cin = in_frames.* }
@@ -639,7 +639,7 @@ up fn DataConverter.reset(self: *DataConverter) {
 /// written to `out`; with a null `out`, the number it would write. Zero if the config
 /// is rejected or `frame_count_in` is zero.
 /// The converter it makes for the purpose is in memory from `alloc` while it runs.
-up fn convert_frames_ex(alloc: mem.Allocator, out: ?*u8, frame_count_out: i64, inp: *u8, frame_count_in: i64, cfg: *DataConverterConfig) -> i64 {
+up fn convert_frames_ex(alloc: mem.Allocator, out: ?^u8, frame_count_out: i64, inp: ^u8, frame_count_in: i64, cfg: *DataConverterConfig) -> i64 {
     if frame_count_in == 0 { return 0 }
     var conv = DataConverter.init(alloc, cfg) catch |e| { return 0 }
     var n_out = frame_count_out
@@ -655,7 +655,7 @@ up fn convert_frames_ex(alloc: mem.Allocator, out: ?*u8, frame_count_out: i64, i
 
 /// Convert a whole buffer (`ma_convert_frames`), with the default resampler filter order
 /// of 4. Returns the frames written.
-up fn convert_frames(alloc: mem.Allocator, out: ?*u8, frame_count_out: i64, format_out: core.Format, channels_out: i64, sample_rate_out: i64, inp: *u8, frame_count_in: i64, format_in: core.Format, channels_in: i64, sample_rate_in: i64) -> i64 {
+up fn convert_frames(alloc: mem.Allocator, out: ?^u8, frame_count_out: i64, format_out: core.Format, channels_out: i64, sample_rate_out: i64, inp: ^u8, frame_count_in: i64, format_in: core.Format, channels_in: i64, sample_rate_in: i64) -> i64 {
     var cfg = DataConverterConfig.init(format_in, format_out, channels_in, channels_out, sample_rate_in, sample_rate_out)
     cfg.resampling_lpf_order = resample.DEFAULT_RESAMPLER_LPF_ORDER
     return convert_frames_ex(alloc, out, frame_count_out, inp, frame_count_in, &cfg)
@@ -679,11 +679,11 @@ up type ConvertedSource = {
     /// Output frames handed out so far (`readPointerInPCMFrames`).
     read_cursor: i64,
     /// `STACK_BUFFER_SIZE` bytes of source-format input, from the converter's allocator.
-    buf: ?*u8,
+    buf: ?^u8,
 }
 
 // `buf` of a `ConvertedSource` whose `buf` is set: using one without is a bug.
-fn buf_of(owner: *ConvertedSource) -> *u8 {
+fn buf_of(owner: *ConvertedSource) -> ^u8 {
     let p = owner.buf
     if p == null {
         panic("a ConvertedSource used without its buf")
@@ -710,7 +710,7 @@ up fn ConvertedSource.free(self: *ConvertedSource) {
 
 /// Read `frames` converted frames into `out` (null skips forward). Fewer than asked
 /// means the end was reached; `AtEnd` only if nothing at all was produced.
-up fn ConvertedSource.read(self: *ConvertedSource, out: ?*u8, frames: i64) -> i64 ! core.AudioErr {
+up fn ConvertedSource.read(self: *ConvertedSource, out: ?^u8, frames: i64) -> i64 ! core.AudioErr {
     if frames <= 0 { return err(core.AudioErr.InvalidArgs) }
     var total: i64 = 0
     var failure: core.AudioErr = core.AudioErr.Error
@@ -718,7 +718,7 @@ up fn ConvertedSource.read(self: *ConvertedSource, out: ?*u8, frames: i64) -> i6
     let conv = &self.conv
     if conv.is_passthrough {
         // Fast path.
-        total = self.src.read(out, frames) catch |e| {
+        total = self.src.read(out as ?^u8, frames) catch |e| {
             if e == core.AudioErr.AtEnd { return err(e) }
             return err(e)
         }
@@ -741,7 +741,7 @@ up fn ConvertedSource.read(self: *ConvertedSource, out: ?*u8, frames: i64) -> i6
             var got_in: i64 = 0
             if required > 0 {
                 // Even at the end we go on: cached input may still make output frames.
-                got_in = self.src.read(self.buf, want_in) catch |e| {
+                got_in = self.src.read(self.buf as ?^u8, want_in) catch |e| {
                     if e != core.AudioErr.AtEnd {
                         failure = e
                         failed = true

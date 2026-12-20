@@ -18,17 +18,18 @@ up fn main() -> i64 {
 }
 ```
 
-The signatures follow the Win64 ABI. `BOOL` is a 32-bit integer. `W` text APIs take UTF-16 pointers, and callers supply the documented buffer lengths or terminators. Strata represents both mutable and const pointers as `?*T`, since C may hand over or accept null, so a result is checked before it is used; the object a COM method is called on stays `*T`. Raw handles follow each API's ownership and failure conventions. For example, compare a `CreateFileW` result cast to `i64` against `-1` and close a successful handle with `CloseHandle`. The 8-byte `OVERLAPPED.Anonymous` field holds the two file-offset words or a pointer value.
+The signatures follow the Win64 ABI. `BOOL` is a 32-bit integer. `W` text APIs take UTF-16 pointers, and callers supply the documented buffer lengths or terminators. Strata represents both mutable and const pointers as `?*T`, or as `?^T` where the pointer is to an array, since C may hand over or accept null, so a result is checked before it is used; the object a COM method is called on stays `*T`. Raw handles follow each API's ownership and failure conventions. For example, compare a `CreateFileW` result cast to `i64` against `-1` and close a successful handle with `CloseHandle`. The 8-byte `OVERLAPPED.Anonymous` field holds the two file-offset words or a pointer value.
 
-The generated source is included in the repo. To regenerate, use Python 3.11+ and Microsoft's [windows-sys 0.61.2](https://docs.rs/crate/windows-sys/0.61.2). The [generator](../tools/gen_windows.py) lists the selected APIs by namespace.
+The generated source is included in the repo. To regenerate, use Python 3.11+ and Microsoft's [windows-sys 0.61.2](https://docs.rs/crate/windows-sys/0.61.2). The [generator](../tools/gen_windows.py) lists the selected APIs by namespace. Which pointers are to an array it reads from the metadata of the same release, in the [windows-bindgen 0.65.0](https://docs.rs/crate/windows-bindgen/0.65.0) source ([tools/winmd.py](../tools/winmd.py)): a parameter or field marked as an array, and a buffer whose size in bytes another parameter gives. One it does not mark is `?*T`; give it a row as `&p[0]`.
 
 ```powershell
 cargo info windows-sys@0.61.2
+cargo info windows-bindgen@0.65.0
 python tools/gen_windows.py
 python tools/gen_windows.py --check
 ```
 
-You can also supply an extracted crate with `--crate PATH`. Building or running Strata programs uses the checked-in declarations directly.
+You can also supply an extracted crate with `--crate PATH`, and the metadata's with `--metadata PATH`. Building or running Strata programs uses the checked-in declarations directly.
 
 ## Win64 namespace inventory
 
@@ -49,7 +50,7 @@ The batch includes `f32` APIs, mutually recursive types, by-value aggregate exte
 
 Direct calls such as `gdi.PtInRect(&bounds, point)` accept the named record. For function-pointer callbacks, Win64 passes 1-, 2-, 4-, and 8-byte by-value records in integer slots. The generated callback type exposes the corresponding unsigned integer and its source comment identifies the Windows record. For variadic arguments, use the C default promotions explicitly, including `f32` to `f64` and 8- or 16-bit integers to `i32`.
 
-C unions expose overlapping members. GUIDs and property keys are typed global values. ANSI and UTF-16 string constants are NUL-terminated arrays with static storage. Pass `&controls.WC_BUTTONW[0]`, for example, where Win32 expects a `PCWSTR`. Constants that share a name with a type carry the suffix `_VALUE`.
+C unions expose overlapping members. GUIDs and property keys are typed global values. ANSI and UTF-16 string constants are NUL-terminated arrays with static storage. Pass `^controls.WC_BUTTONW[0]`, for example, where Win32 expects a `PCWSTR`. Constants that share a name with a type carry the suffix `_VALUE`.
 
 Flags and enums have types of their own. A flags type such as `HEAP_FLAGS` is a distinct integer whose constants carry it: they combine with `|`, and a `PAGE_PROTECTION_FLAGS` is refused where a `HEAP_FLAGS` is expected. An enum is a distinct integer too, since a later Windows may hand back a value the binding does not list. The exception is an enum only ever passed to Windows by value, whose values count on from 0 or 1: it is a choice with its integer type written, such as `COMPUTER_NAME_FORMAT`, so `ComputerNameNetBIOS.name()` and `COMPUTER_NAME_FORMAT.variants()` work. Convert with `as` where an API takes a plain integer, as `DuplicateHandle` takes an access mask. The flag types are those the `windows` crate of the same release (0.62.2) gives `|`; the generator reads it beside windows-sys.
 

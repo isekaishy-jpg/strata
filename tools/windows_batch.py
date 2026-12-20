@@ -28,6 +28,9 @@ class Unsupported(ValueError):
 # one of these takes on its alignment through the field.
 SDK_ALIGN = {"M128A": 16}
 
+NUMBERS = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"}
+STRINGS = {"PSTR", "PWSTR", "PCSTR", "PCWSTR", "BSTR"}
+
 def text_buffer(encoding, literal):
     # Rust string syntax in s! and w!; encode the Unicode value, then append
     # the same terminator as the upstream macro, including after embedded NULs.
@@ -178,7 +181,10 @@ def flag_types(windows_crate):
     return flags
 
 class Batch:
-    def __init__(self, crate, curated, namespaces, windows_crate=None):
+    def __init__(self, crate, curated, namespaces, windows_crate=None, arrays=({}, {})):
+        # The parameters and the fields whose pointer is to an array (tools/winmd.py).
+        self.array_params, self.array_fields = arrays
+        self.callback = None
         self.items = list(declarations(crate))
         self.types = {(d.ns, d.name): d for d in self.items
                       if d.active and d.kind in ("struct", "union", "type")}
@@ -310,8 +316,8 @@ class Batch:
             return self.typ(ns, "u64" if raw == "usize" else "i64", deps)
         if raw in ("i128", "u128", "!"):
             raise Unsupported("unsupported scalar: " + raw)
-        # C pointers may be null: each one is `?*T`. The Windows metadata that
-        # marks pointers a function requires is not in windows-sys.
+        # C pointers may be null: each one is `?*T`, or `?^T` where the metadata says it is to an
+        # array (`row`). What it says of the pointers a function requires is not used.
         if raw.startswith(("*mut ", "*const ")):
             inner = raw.split(" ", 1)[1].strip()
             if inner in ("core::ffi::c_void", "::core::ffi::c_void"):
@@ -332,7 +338,7 @@ class Batch:
             return Ty(f"[{length}]{value.text}", "record", zero, length * value.size, value.align)
         if cb := CALLBACK.fullmatch(raw):
             # "system", "C" and "cdecl" are one convention on x64: the platform C one.
-            args, ret = self.signature(ns, cb[2], cb[3], deps, callback=True)
+            args, ret = self.signature(ns, cb[2], cb[3], deps, callback=True, owner=self.callback)
             # windows-sys writes a callback that may be absent as `Option<fn>`.
             if raw.startswith("Option<"):
                 return Ty(f"?extern fn({', '.join(args)}) -> {ret or 'void'}", "callback", "null")
@@ -348,9 +354,18 @@ class Batch:
             zero = prefix + ident(key[1]) + " {}"
         return Ty(prefix + ident(key[1]), target.kind, zero, target.size, target.align)
 
-    def signature(self, ns, params, result, deps, callback=False):
+    @staticmethod
+    def is_row(ty, marked):
+        # An array, or numbers with their size in bytes given; of a record that is the size of one.
+        return ty.text.startswith("?*") and (marked or marked is False and ty.text[2:] in NUMBERS)
+
+    @staticmethod
+    def row(ty):
+        return Ty(ty.text.replace("?*", "?^", 1), ty.kind, ty.zero, ty.size, ty.align)
+
+    def signature(self, ns, params, result, deps, callback=False, owner=None):
         args = []
-        for param in params.split(", ") if params else ():
+        for i, param in enumerate(params.split(", ") if params else ()):
             if param == "...":
                 args.append("...")
                 continue
@@ -358,6 +373,8 @@ class Batch:
             if not match:
                 raise Unsupported("unsupported parameter syntax: " + param)
             ty = self.typ(ns, match[2], deps)
+            if self.is_row(ty, self.array_params.get((ns, owner, i))):
+                ty = self.row(ty)
             # A callback type is an `extern fn`, which passes records as the platform does:
             # each keeps its real type.
             args.append(ty.text if callback else f"{ident(match[1])}: {ty.text}")
@@ -456,7 +473,10 @@ class Batch:
                              sorted(variants, key=lambda variant: variant[1]))
             return Ty(f": {base} =\n{body}", "choice_" + base, "", size, size)
         if d.kind == "type":
-            return self.typ(d.ns, d.line.split(" = ", 1)[1][:-1], deps)
+            self.callback = d.name
+            ty = self.typ(d.ns, d.line.split(" = ", 1)[1][:-1], deps)
+            self.callback = None
+            return self.row(ty) if d.ns == ("core",) and d.name in STRINGS else ty
         tuple_field = re.fullmatch(r"pub struct \w+\(pub (\w+)\);", d.line)
         if tuple_field and any(a in d.attrs for a in ("#[repr(C)]", "#[repr(transparent)]")):
             member = self.typ(d.ns, tuple_field[1], deps)
@@ -480,6 +500,8 @@ class Batch:
             if not match:
                 raise Unsupported("unsupported record field: " + d.name)
             ty = self.typ(d.ns, match[2], deps, (d.ns, d.name))
+            if self.is_row(ty, self.array_fields.get((d.ns, d.name, match[1]))):
+                ty = self.row(ty)
             if d.name.endswith("_Vtbl") and ty.kind == "callback" and ty.text.startswith("extern fn("):
                 # An interface's methods: called the C++ member-function way, on an object
                 # that is always there.
@@ -522,7 +544,7 @@ class Batch:
         export = link_name or name
         if not re.fullmatch(r"[A-Za-z_]\w*", export) or ident(export) != export:
             raise Unsupported("export name cannot be declared in Strata: " + export)
-        args, ret = self.signature(d.ns, params, result, deps)
+        args, ret = self.signature(d.ns, params, result, deps, owner=name)
         suffix = f" -> {ret}" if ret else ""
         declaration = f'up extern "{dll}" fn {export}({", ".join(args)}){suffix}'
         if link_name:
@@ -637,7 +659,8 @@ class Batch:
         exclusions = Counter(row[2] for row in self.skips)
         for kind in ("function", "type", "struct", "union", "const"):
             lines.append(f"| {kind} | {self.counts[kind]} | {exclusions[kind]} |")
-        lines.extend(["", f"The constant count includes {self.counts['text_buffer']} NUL-terminated text arrays. Pass `&NAME[0]` to an API expecting a string pointer.",
+        lines.extend(["", f"The constant count includes {self.counts['text_buffer']} NUL-terminated text arrays. Pass `^NAME[0]` to an API expecting a string pointer.",
+                      "A pointer the metadata marks as one to an array is `?^T`, a row; any other is `?*T`, whether or not Windows reads more than one.",
                       "Constants sharing a name with a type have the suffix `_VALUE`.",
                       f"Flags and enums are distinct integer types with typed constants ({self.counts['flags']} flags, {self.counts['distinct']} enums); {self.counts['choice']} enums only ever passed to Windows by value, counting on from 0 or 1, are choices.",
                       "", "Direct extern calls and callback types use typed by-value records. Callback types are `extern fn` and interface methods `extern com fn`: they follow the Windows x64 convention, which Strata applies to records passed and returned by value. A Strata function named where one is expected is wrapped as needed.",
@@ -645,8 +668,8 @@ class Batch:
                       "", "See [unsupported.tsv](unsupported.tsv) for every exclusion.", ""])
         yield "coverage.md", "\n".join(lines)
 
-def write_batch(crate, dest, check, curated, namespaces, windows_crate=None):
-    batch = Batch(crate, curated, namespaces, windows_crate)
+def write_batch(crate, dest, check, curated, namespaces, windows_crate=None, arrays=({}, {})):
+    batch = Batch(crate, curated, namespaces, windows_crate, arrays)
     batch.run()
     expected = set()
     stale = []

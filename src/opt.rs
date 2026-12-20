@@ -64,6 +64,7 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
             crate::layout::join_blocks(f);
         }
         share_addresses(f);
+        reads_beside_changes(f, &|id| pure_calls[id] != Calls::Acts);
         addresses_beside_uses(f);
         constants_before_loads(f);
         crate::joined::pair_products(f);
@@ -209,6 +210,41 @@ fn share_addresses(f: &mut IrFn) {
     let defs = count_defs(f);
     forward_copies(f, &defs);
     dce_fn(f);
+}
+
+/// `x += e` reads `x` before it works out `e`. Where nothing in `e` turned out to write memory, put the
+/// read just before the sum: it is the same `x`, no register is held through `e`, and the emitter makes
+/// the read and the sum one instruction.
+fn reads_beside_changes(f: &mut IrFn, only_answers: &dyn Fn(FnId) -> bool) {
+    let uses = crate::codegen::emit::count_uses(f);
+    let defs = count_defs(f);
+    for bb in &mut f.blocks {
+        let mut k = 0;
+        while k < bb.instrs.len() {
+            k += 1;
+            let Instr::BinOp { dst: sum, lhs, rhs, .. } = bb.instrs[k - 1] else { continue };
+            let to = k - 1;
+            let Some(&Instr::Store { addr, val, .. }) = bb.instrs[k..].iter().find(|i| !i.is_mark()) else { continue };
+            let read = |v: VReg| {
+                let at = bb.instrs[..to].iter().rposition(|i| instr_def_any(i) == Some(v))?;
+                let one = uses[v] == 1 && defs[v] == 1 && matches!(bb.instrs[at], Instr::Load { addr: from, .. } if from == addr);
+                one.then_some(at)
+            };
+            let Some(at) = (val == sum).then(|| read(lhs).or_else(|| read(rhs))).flatten() else { continue };
+            let stays = |i: &Instr| {
+                let writes = match i {
+                    Instr::Call { fn_id, .. } => !only_answers(*fn_id),
+                    i => crate::joined::writes_memory(i),
+                };
+                !writes && instr_def_any(i) != Some(addr)
+            };
+            let between = &bb.instrs[at + 1..to];
+            if between.iter().any(|i| !i.is_mark()) && between.iter().all(stays) {
+                let ins = bb.instrs.remove(at);
+                bb.instrs.insert(to - 1, ins);
+            }
+        }
+    }
 }
 
 /// Put the working out of an address just before the one load or store it is for, which then takes it

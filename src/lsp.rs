@@ -2396,6 +2396,7 @@ fn collect_inlay_hints_expr(
         }
         ExprKind::Unary { expr: e, .. }
         | ExprKind::AddrOf(e)
+        | ExprKind::RowAt(e)
         | ExprKind::Deref(e)
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::Try(e)

@@ -10,7 +10,7 @@ in `STD_NET_FILES.md`. Strata is an alpha with no users beyond its authors, so t
 what it needs to; kits and programs are surveyed and mended after it is built.
 
 It is in three parts, then the decisions taken, what is still to design, the order of the work,
-and what was checked and what was not. It is in ROADMAP.md as Waves 62 to 69, M363 to M395
+and what was checked and what was not. It is in ROADMAP.md as Waves 62 to 69, M363 to M396
 (2026-12-19), built before Waves 60 and 61.
 
 ## What it is for, in order
@@ -869,7 +869,7 @@ change here costs it:
 
 ### Documents
 
-- `docs/math.md`, written last (M394): what Strata's math is as built, naming the version it
+- `docs/math.md`, written last (M395): what Strata's math is as built, naming the version it
   was implemented in. The names, the conversions, the NaN rule, the order of evaluation, each
   function's accuracy, and the processors a program runs on, by year.
 - `REFERENCE.md`: a link to it, in place of its own lines on math.
@@ -1043,7 +1043,7 @@ Taken with the user on 2026-12-18 and 19.
 66. **The least and the greatest element of an array, and its place, are in `std`.**
 67. **The reference is one document, written last:** `docs/math.md`, saying what Strata's math
     is as built and naming the version of Strata it was implemented in, with `REFERENCE.md`
-    linking to it. This document is deleted by the milestone that writes it (M394), as the
+    linking to it. This document is deleted by the milestone that writes it (M395), as the
     roadmap has a design retired.
 68. **The math is built before networking and files** (Waves 62 to 69 before 60 and 61), and
     each wave has a kit that leans on its work, the last of them culling against a frustum, the
@@ -1081,9 +1081,9 @@ Agreed on 2026-12-19, and in ROADMAP.md as eight waves:
 | 64 | M372 to M374 | 5 and 6 |
 | 65 | M375 to M378 | 7, 8 and 9 |
 | 66 | M379 to M382 | 10 and 11 |
-| 67 | M383 to M386 | 12 |
-| 68 | M387 to M390 | 13 |
-| 69 | M391 to M395 | 14 and 15, and the reference |
+| 67 | M383 to M387 | 12, and pointers that say one or a row (SPEC.md) |
+| 68 | M388 to M391 | 13 |
+| 69 | M392 to M396 | 14 and 15, and the reference |
 
 Each step is what the ones after it stand on, so that nothing is built twice. Steps 2 to 10 change
 no result: `std.math`'s digests stay as they are through all of them and are the proof of each.

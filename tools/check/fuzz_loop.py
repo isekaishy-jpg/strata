@@ -332,7 +332,7 @@ fn g(x: i64) -> i64 {{
     return v
 }}
 
-fn work(p: *P, q: *Q, a: *{p.word}, b: *u8, n: i64, w: i64, k: i64, out: *i64) -> i64 {{
+fn work(p: ^P, q: ^Q, a: ^{p.word}, b: ^u8, n: i64, w: i64, k: i64, out: *i64) -> i64 {{
     var s: i64 = 1
     var t: i64 = 5
     let m: i64 = 2
@@ -340,7 +340,7 @@ fn work(p: *P, q: *Q, a: *{p.word}, b: *u8, n: i64, w: i64, k: i64, out: *i64) -
     out.* = t + m - 2
     return s
 }}
-var f: fn(*P, *Q, *{p.word}, *u8, i64, i64, i64, *i64) -> i64 = work
+var f: fn(^P, ^Q, ^{p.word}, ^u8, i64, i64, i64, *i64) -> i64 = work
 
 var ps: [{ITEMS}]P = [P {{ {", ".join(f"{f}: 0" for f in p.fields)} }}; {ITEMS}]
 var qs: [{ITEMS}]Q = [Q {{ {", ".join(f"{f}: 0" for f in p.other)} }}; {ITEMS}]
@@ -356,7 +356,7 @@ fn main() {{
         bs[i] = (i *% 37 +% 1) as u8
     }}
     var t: i64 = 0
-    io.println_i64(f(&ps[0], &qs[0], &xs[0], &bs[0], N[0], N[1], N[2], &t))
+    io.println_i64(f(^ps[0], ^qs[0], ^xs[0], ^bs[0], N[0], N[1], N[2], &t))
     io.println_i64(t)
     var h: [4]i64 = [0; 4]
     loop i in 0..{ITEMS} {{

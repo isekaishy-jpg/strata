@@ -8,6 +8,8 @@ from pathlib import Path
 
 VERSION = "0.61.2"
 WINDOWS_VERSION = "0.62.2"
+# The same release's metadata, which says which pointers are to an array (tools/winmd.py).
+METADATA_VERSION = "0.65.0"
 OUTPUT = Path(__file__).resolve().parents[1] / "std/windows.str"
 
 # Each entry names functions from one upstream Win32 namespace. Types are
@@ -57,6 +59,8 @@ CONSTANTS = """
 """.split()
 
 PRIMITIVES = {"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"}
+NUMBERS = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"}
+STRINGS = {"PSTR", "PWSTR", "PCSTR", "PCWSTR", "BSTR"}
 X64 = {"usize": "u64", "isize": "i64", "c_void": "u8"}
 LINK = re.compile(r'^windows_link::link!\("([^"]+)" "system" fn (\w+)\(([^()]*)\)(?: -> ([^;]+?))?\);$', re.M)
 ALIAS = re.compile(r"^pub type (\w+) = (.+);$", re.M)
@@ -66,7 +70,16 @@ CONST = re.compile(r"^pub const (\w+): (.+?) = (.+);$", re.M)
 def short(value):
     return re.sub(r"(?:\w+::)+\s*", "", value.strip())
 
-def generate(crate):
+def row(pointer):
+    """`?*T` as `?^T`: a pointer into a row, which is what C's pointer to an array is."""
+    return pointer.replace("?*", "?^", 1)
+
+def is_row(pointer, marked):
+    """Whether a pointer the metadata marks (True: to an array; False: to something with its size in
+    bytes given) is into a row: not one with the size of a record beside it."""
+    return pointer.startswith("?*") and (marked or marked is False and pointer[2:] in NUMBERS)
+
+def generate(crate, arrays):
     manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf8"))["package"]
     if (manifest["name"], manifest["version"]) != ("windows-sys", VERSION):
         raise ValueError(f"expected windows-sys {VERSION}")
@@ -107,6 +120,8 @@ def generate(crate):
                 decl, default = f"up type {typ} = ?fn({', '.join(args)}) -> {result}", "null"
             else:
                 target, default = project(rhs)
+                if typ in STRINGS:
+                    target = row(target)
                 decl = f"up type {typ} = {target}"
         elif typ in records:
             fields = []
@@ -129,9 +144,12 @@ def generate(crate):
         for name in names.split():
             dll, params, ret = links[name]
             args = []
-            for arg in params.split(", ") if params else []:
+            for i, arg in enumerate(params.split(", ") if params else []):
                 label, raw = arg.split(" : ", 1)
-                args.append(f"{label}: {project(raw)[0]}")
+                typ = project(raw)[0]
+                if is_row(typ, arrays.get((("Win32", *module.split("/")), name, i))):
+                    typ = row(typ)
+                args.append(f"{label}: {typ}")
             result = f" -> {project(ret)[0]}" if ret else ""
             function_lines.append(f'up extern "{dll}" fn {name}({", ".join(args)}){result}')
         function_lines.append("")
@@ -158,7 +176,21 @@ def main():
     parser.add_argument("--check", action="store_true", help="verify the checked-in output")
     parser.add_argument("--batch", action="store_true", help="project the full Win64 namespace inventory")
     parser.add_argument("--windows", type=Path, help="extracted windows crate source directory (flag types)")
+    parser.add_argument("--metadata", type=Path, help="extracted windows-bindgen source directory (array pointers)")
     args = parser.parse_args()
+    sys.dont_write_bytecode = True
+    metadata = args.metadata
+    if metadata is None:
+        cache = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/src"
+        metadata = next(iter(sorted(cache.glob(f"*/windows-bindgen-{METADATA_VERSION}"))), None)
+        if metadata is None:
+            parser.error(f"run 'cargo info windows-bindgen@{METADATA_VERSION}' or pass --metadata PATH")
+    from winmd import array_pointers
+    params, fields = {}, {}
+    for name in ("Windows.Win32.winmd", "Windows.Wdk.winmd"):
+        p, f = array_pointers(metadata / "default" / name)
+        params |= p
+        fields |= f
     crate = args.crate
     if crate is None:
         cache = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/src"
@@ -166,9 +198,8 @@ def main():
         if crate is None:
             parser.error(f"run 'cargo info windows-sys@{VERSION}' or pass --crate PATH")
     if args.batch:
-        sys.dont_write_bytecode = True
         from windows_batch import write_batch
-        curated = set(re.findall(r"^up type (\w+)", generate(crate), re.M))
+        curated = set(re.findall(r"^up type (\w+)", generate(crate, params), re.M))
         namespaces = {("core",)}
         namespaces.update(("Win32", *name.split("/")) for name in
                           [*FUNCTIONS, "Security", "System/IO", "System/Ole"])
@@ -177,9 +208,9 @@ def main():
         windows = args.windows or next(iter(sorted(cache.glob(f"*/windows-{WINDOWS_VERSION}"))), None)
         if windows is None:
             parser.error(f"run 'cargo info windows@{WINDOWS_VERSION}' or pass --windows PATH")
-        write_batch(crate, OUTPUT.with_suffix(""), args.check, curated, namespaces, windows)
+        write_batch(crate, OUTPUT.with_suffix(""), args.check, curated, namespaces, windows, (params, fields))
         return
-    generated = generate(crate)
+    generated = generate(crate, params)
     if args.check:
         if not OUTPUT.exists() or OUTPUT.read_text(encoding="utf8") != generated:
             parser.exit(1, "std/windows.str needs regeneration\n")

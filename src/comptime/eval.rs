@@ -70,7 +70,7 @@ impl Evaluator<'_> {
             K::Float(f) => Ok(Value::Float(arith::round(*f, e.ty == Ty::F32))),
             K::Bool(b) => Ok(Value::Int(*b as i64)),
             K::Char(c) => Ok(Value::Int(*c as i64)),
-            K::Null if e.ty.is_optional_pointer() || matches!(e.ty, Ty::Ptr(_)) => Ok(Value::Int(0)),
+            K::Null if e.ty.is_optional_pointer() || matches!(e.ty, Ty::Ptr(_) | Ty::Row(_)) => Ok(Value::Int(0)),
             // A `?T` that is not a pointer is a record of the value and its flag: the
             // interpreter builds it.
             K::Null | K::OptWrap(_) | K::OptHas(_) | K::OptValue(_) => not_constant("an optional value"),
@@ -316,17 +316,38 @@ impl Evaluator<'_> {
                 t[..size].copy_from_slice(&b[..size]);
                 Ok(Value::Int(self.hold(i64::from_le_bytes(t), to)))
             }
+            // An array of numbers: each as the number would be.
+            Value::Bytes(b) if let (Ty::Array { elem: from, .. }, Ty::Array { elem: to, .. }) = (from.base(), to.base())
+                && from != to =>
+            {
+                let mut out = Vec::new();
+                for n in b.chunks(self.types.size_of(from)) {
+                    let n = Value::read_from(from, self.types, n).ok_or_else(|| EvalError::NotConstant("an element that holds an address".into()))?;
+                    let mut one = vec![0u8; self.types.size_of(to)];
+                    if !self.cast_number(n, from, to).write_to(to, self.types, &mut one) {
+                        return not_constant("an element that is no number");
+                    }
+                    out.extend(one);
+                }
+                Ok(Value::Bytes(out))
+            }
+            other => Ok(self.cast_number(other, from, to)),
+        }
+    }
+
+    fn cast_number(&self, v: Value, from: &Ty, to: &Ty) -> Value {
+        match v {
             Value::Int(x) if to.is_float() => {
                 let (bits, signed) = arith::int_shape(from).unwrap_or((64, true));
-                Ok(Value::Float(arith::int_to_float(x, bits, signed, *to == Ty::F32)))
+                Value::Float(arith::int_to_float(x, bits, signed, *to == Ty::F32))
             }
             Value::Float(f) if to.is_int() => {
                 let (bits, signed) = arith::int_shape(to).unwrap_or((64, true));
-                Ok(Value::Int(arith::float_to_int(f, bits, signed)))
+                Value::Int(arith::float_to_int(f, bits, signed))
             }
-            Value::Float(f) if to.is_float() => Ok(Value::Float(arith::round(f, *to == Ty::F32))),
-            Value::Int(x) => Ok(Value::Int(self.hold(x, to))),
-            other => Ok(other),
+            Value::Float(f) if to.is_float() => Value::Float(arith::round(f, *to == Ty::F32)),
+            Value::Int(x) => Value::Int(self.hold(x, to)),
+            other => other,
         }
     }
 

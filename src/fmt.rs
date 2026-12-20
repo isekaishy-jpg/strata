@@ -147,7 +147,7 @@ fn is_short_value(e: &Expr) -> bool {
 fn is_bracketed(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Call { .. } => true,
-        ExprKind::AddrOf(inner) => is_bracketed(inner),
+        ExprKind::AddrOf(inner) | ExprKind::RowAt(inner) => is_bracketed(inner),
         _ => false,
     }
 }
@@ -193,7 +193,7 @@ fn rank(e: &Expr) -> u8 {
             BinaryOp::Rotl64 | BinaryOp::Rotr64 | BinaryOp::Rotl32 | BinaryOp::Rotr32 => unreachable!("rotations have no syntax"),
         },
         ExprKind::Cast { .. } => CAST,
-        ExprKind::Unary { .. } | ExprKind::AddrOf(_) | ExprKind::Try(_) => PREFIX,
+        ExprKind::Unary { .. } | ExprKind::AddrOf(_) | ExprKind::RowAt(_) | ExprKind::Try(_) => PREFIX,
         _ => POSTFIX,
     }
 }
@@ -212,7 +212,7 @@ fn exposes_struct_lit(e: &Expr) -> bool {
         ExprKind::Catch { expr, handler, .. } => {
             exposes_struct_lit(expr) || catch_fallback(handler).is_some_and(exposes_struct_lit)
         }
-        ExprKind::AddrOf(inner) | ExprKind::Deref(inner) | ExprKind::Try(inner) => exposes_struct_lit(inner),
+        ExprKind::AddrOf(inner) | ExprKind::RowAt(inner) | ExprKind::Deref(inner) | ExprKind::Try(inner) => exposes_struct_lit(inner),
         ExprKind::Field { base, .. } | ExprKind::Index { base, .. } | ExprKind::SliceExpr { base, .. } => {
             exposes_struct_lit(base)
         }
@@ -254,7 +254,7 @@ fn reads_as_type(e: &Expr) -> bool {
 fn ends_in_return_type(ty: &TypeExpr) -> bool {
     match &ty.kind {
         TypeExprKind::Fn { ret, .. } => ret.is_some(),
-        TypeExprKind::Ptr(inner) | TypeExprKind::Optional(inner) | TypeExprKind::Slice(inner) => ends_in_return_type(inner),
+        TypeExprKind::Ptr(inner) | TypeExprKind::Row(inner) | TypeExprKind::Optional(inner) | TypeExprKind::Slice(inner) => ends_in_return_type(inner),
         TypeExprKind::Array { elem, .. } => ends_in_return_type(elem),
         _ => false,
     }
@@ -927,6 +927,10 @@ impl Formatter {
                 self.out.push('*');
                 self.fmt_type_atom(inner);
             }
+            TypeExprKind::Row(inner) => {
+                self.out.push('^');
+                self.fmt_type_atom(inner);
+            }
             TypeExprKind::Optional(inner) => {
                 self.out.push('?');
                 self.fmt_type_atom(inner);
@@ -1503,6 +1507,10 @@ impl Formatter {
                 } else {
                     self.fmt_operand(inner, PREFIX);
                 }
+            }
+            ExprKind::RowAt(inner) => {
+                self.out.push('^');
+                self.fmt_operand(inner, PREFIX);
             }
             ExprKind::Cast { expr, ty } => {
                 self.fmt_operand(expr, CAST);

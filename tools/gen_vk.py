@@ -198,10 +198,17 @@ class Emitter:
         base, depth, dims, bits = decl(e)
         if base not in BUILTIN and not (depth and base in self.active):
             self.emit_type(base)
-        if param and dims:  # C array parameters decay once.
+        decayed = param and bool(dims)
+        if decayed:  # C array parameters decay once.
             depth += 1
             dims = dims[1:]
-        t = "?*" * depth + BUILTIN.get(base, base)
+        # `len` says, for each pointer from the outermost in, what counts the items it points to:
+        # a parameter, "null-terminated", or "1" for one. A C array given as a parameter is one too.
+        counts = (e.get("len") or "").split(",") if e.get("len") else []
+        rows = [i < len(counts) and counts[i] != "1" for i in range(depth)]
+        if decayed:
+            rows = [True] + rows[:-1]
+        t = "".join("?^" if row else "?*" for row in rows) + BUILTIN.get(base, base)
         if base == "void" and depth == 0:
             return "void", ""
         if depth or t.startswith("?"):

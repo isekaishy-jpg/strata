@@ -1,6 +1,6 @@
-# Strata v1.8.3 — Language, Library & Tooling Reference
+# Strata v1.8.4 — Language, Library & Tooling Reference
 
-Factual inventory of what is available in Strata `v1.8.3` (native Windows x86_64 codegen and PE32+ linker). For exact semantics, edge cases, or full API signatures, inspect the compiler source (`src/`), `std/`/`kit/`, or run `strata doc`.
+Factual inventory of what is available in Strata `v1.8.4` (native Windows x86_64 codegen and PE32+ linker). For exact semantics, edge cases, or full API signatures, inspect the compiler source (`src/`), `std/`/`kit/`, or run `strata doc`.
 
 ---
 
@@ -9,6 +9,7 @@ Factual inventory of what is available in Strata `v1.8.3` (native Windows x86_64
 - **Comments**: `// line`, `/* nested block */`, `/// item doc`, `//! module doc`
 - **Integers**: decimal (`42`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), `u64` range literals
 - **Floats**: `3.14`, `1e-8`, `2.5e3`
+- **A number's type** is the one wanted of it, on either side of an operator (`2.0 * x`, `n + 1`); `i64` or `f64` where none is. So is that of a module-level `let` with no type written (`let RATE = 0.5`, `math.PI`)
 - **Strings**: `"..."` (UTF-8 `str` = `[]u8`), escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\0`, `\xHH`; raw strings `r"..."`, `r#"..."#`
 - **Byte character**: `'a'` (`u8`), escapes `\n`, `\r`, `\t`, `\\`, `\'`, `\0`, `\xHH`
 - **Booleans & null**: `true`, `false`, `null`
@@ -26,9 +27,10 @@ Factual inventory of what is available in Strata `v1.8.3` (native Windows x86_64
 ### Compound & Pointer Types
 | Syntax | Description |
 | --- | --- |
-| `*T` | Non-null pointer to `T` (8 bytes) |
-| `?T` | Optional `T` or `null` (`?*T` and `?fn(...)` are 8-byte null-pointer niches; other `?T` are value + 1-byte tag) |
-| `[]T` | Slice `{ ptr: *T, len: i64 }` (16 bytes); fields `.ptr`, `.len` |
+| `*T` | Non-null pointer to one `T` (8 bytes); `p.name`, `p.x`, `p[i]`, `p.len` act on the `T`, `p.*` is all of it |
+| `^T` | Non-null pointer into a row of `T`s (8 bytes), made by `^a[i]`; `p[i]` is an item, `p[a..b]` a slice, `^p[n]` the row `n` further along |
+| `?T` | Optional `T` or `null` (`?*T`, `?^T` and `?fn(...)` are 8-byte null-pointer niches; other `?T` are value + 1-byte tag) |
+| `[]T` | Slice `{ ptr: ^T, len: i64 }` (16 bytes); fields `.ptr`, `.len` |
 | `[N]T` | Fixed-size array; `N` is a compile-time constant expression; field `.len` |
 | `(A, B, ...)` | Tuple; accessed by `.0`, `.1`, ... or destructured with `let (a, b) = ...` |
 | `T ! E` | Error union (`ok(v)` / `err(e)`, or `ok()` for `void ! E`) |
@@ -44,7 +46,7 @@ Factual inventory of what is available in Strata `v1.8.3` (native Windows x86_64
     - Compiler-provided on plain choices: `Kind.count`, `Kind.from(n) -> ?Kind`, `Kind.parse(s) -> ?Kind`, `Kind.variants() -> std.iter.Variants[Kind]` (requires `use std.iter`), `k.name() -> str`, and `k as u8` (cast to integer)
 - **Interface**: `type Reader = interface { fn read(self, buf: []u8) -> i64 }` (16-byte fat pointer `{ data, vtable }`; structural conformance via methods)
 - **Alias**: `type Byte = u8`
-- **Distinct**: `type Meters = distinct f64` (same representation and operators as base; distinct for type checking)
+- **Distinct**: `type Meters = distinct f64` (same representation, operators and literals as base; distinct for type checking); `type Vec3 = distinct [3]f32` is an array with methods of its own
 
 ### Generics
 - Type parameters with optional interface bounds: `type Box[T] = ...`, `fn f[T: Writer](x: T)`
@@ -82,9 +84,10 @@ Factual inventory of what is available in Strata `v1.8.3` (native Windows x86_64
 - **Wrapping arithmetic**: `+%`, `-%`, `*%`
 - **Bitwise**: `&`, `|`, `^`, `~`, `<<`, `>>`
 - **Comparison**: `==`, `!=`, `<`, `<=`, `>`, `>=`. `==` and `!=` also compare records, tuples, arrays and choices, by contents: one of at most eight numbers where it stands, any other through `std.reflect`'s `eq`, by the same plan (an overlay or interface inside is refused when compiling); `str` is compared with `str.eq`
+- **On fixed arrays of numbers**: the arithmetic, wrapping and bitwise operators, also with `=`, element by element on two of one type, or on one and a number (`p + v * dt`); `==` compares whole arrays. `v.x`, `v.zyx`, `v.rgb` pick elements of an array of 2 to 4 numbers by letter (`x y z w` or `r g b a`), and can be assigned to (`v.xy = [1.0, 2.0]`). `std.math`'s functions of one number type take an array an element at a time (`math.sin(v)`, `math.max_f64(v, 0.0)`; `math.is_nan(v)` gives a `[N]bool`)
 - **Logical**: `&&`, `||`, `!`
 - **Assignment**: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `+%=`, `-%=`, `*%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
-- **Memory & casting**: `&x` (address-of), `p.*` (dereference), `x as T` (cast), `a[i]` (index), `a[lo..hi]` / `a[lo..]` / `a[..hi]` / `a[..]` (slice)
+- **Memory & casting**: `&x` (a pointer to one thing), `^a[i]` (a pointer into a row, from item `i`; `i` may be the length), `p.*` (all of what a `*T` points to; not before a dot or brackets, which go through by themselves), `&p[i]` (one item of a row), `&x as ^u8` (one thing as a row of bytes), `x as T` (cast; `v as [3]f64` casts each number of an array), `a[i]` (index), `a[lo..hi]` / `a[lo..]` / `a[..hi]` / `a[..]` (slice)
 
 ### Control Flow & Statements
 - **Bindings**: `let x = ...`, `var x: T = ...`, `let (a, b) = ...`
@@ -136,7 +139,7 @@ Factual inventory of what is available in Strata `v1.8.3` (native Windows x86_64
   - `iocp.Completion.error`: the Windows error of a completion that failed. `proc`: a child is handed only the handles meant for it.
 - **Equality and hashing**: `reflect.eq(&a, &b)` and `reflect.hash(&a)` on any type `==` compares, by its plan; equal values hash alike. A NaN equals nothing, itself included (as IEEE 754 has it, and Go): a record holding one is not `==` to itself, and a key holding one is never found again in a `HashMap`, where each insert of it adds an entry. `std.map`'s `HashMap[K, V]` (`new`, `insert`, `get`, `get_ptr`, `contains`, `remove`, `len`, `clear`, `free`, `keys`, `values`, `entries`) and `std.set`'s `HashSet[K]` hold such keys by value, a `str` key as a view; `StrMap` and `StrSet` own copies of text keys.
 - **`std.reflect` descriptors**:
-  - `Kind`: `Void`, `Bool`, `Int`, `Uint`, `Float`, `Pointer`, `Optional`, `Slice`, `Array`, `Record`, `Tuple`, `Overlay`, `Choice`, `ErrorUnion`, `Interface`, `Function`
+  - `Kind`: `Void`, `Bool`, `Int`, `Uint`, `Float`, `Pointer`, `Row` (a `^T`), `Optional`, `Slice`, `Array`, `Record`, `Tuple`, `Overlay`, `Choice`, `ErrorUnion`, `Interface`, `Function`
   - `TypeInfo`: `kind`, `name`, `base: ?*TypeInfo`, `size`, `align`, `fields: []Field`, `variants: []Variant`, `elem: ?*TypeInfo`, `len`, `tag_size`, `tag_signed`, `flag_at`, `plan: []Step`, `plain`
   - `Field`: `name`, `offset`, `info`, `bit_offset`, `bit_width`; `Variant`: `name`, `tag`, `fields`, `plan`
   - A distinct type is described as itself (`type_info(Meters).name` is `Meters`), as its base is in everything else, with `base` its base's description; `base` is null for any other type.
@@ -182,7 +185,7 @@ Factual inventory of what is available in Strata `v1.8.3` (native Windows x86_64
 
 | Category | Modules |
 | --- | --- |
-| **Memory & Allocation** | `std.mem` (`Allocator` interface, `HeapAllocator`/`mem.heap`, `PageAllocator`, `Arena`, `LocalAllocator`, `CoTaskAllocator`), `std.mmap`, `std.stack` (custom stack execution) |
+| **Memory & Allocation** | `std.mem` (`Allocator` interface, `create`/`destroy` for one thing (`*T`), `alloc_array`/`free_array` for a row (`^T`), `HeapAllocator`/`mem.heap`, `PageAllocator`, `Arena`, `LocalAllocator`, `CoTaskAllocator`), `std.mmap`, `std.stack` (custom stack execution) |
 | **Collections** | `std.vec` (`Vec[T]`), `std.map` (`StrMap[V]`, `HashMap[K, V]`), `std.set` (`StrSet`, `HashSet[K]`), `std.deque` (`Deque[T]`), `std.heap` (`Heap[T]`), `std.ring` (`RingBuf[T]`), `std.pool` (generational `Pool[T]`), `std.bitset` (`BitSet`), `std.buf` (`ByteBuf`) |
 | **Algorithms & Iteration** | `std.iter` (`Iterator[T]`, `Variants[T]`), `std.algo`, `std.sort`, `std.hash` (FNV-1a, CRC32, xxHash64, MurmurHash3), `std.rand` (SplitMix64, XorShift64*, shuffle) |
 | **Strings, Formatting & Parsing** | `std.str`, `std.utf8`, `std.fmt` (`StringBuilder`, checked formatting), `std.cli`, `std.path`, `std.log` |
@@ -211,7 +214,7 @@ A linked kit has a reference of its own: what it holds, and what it expects of i
 | `kit.fs` | safe saving and watching folders | `save`, `watch` (a folder's changes as they happen: `open`, `Watcher.wait`, `stop`, `close`) |
 | [`kit.input`](kit/input/README.md) | actions, bindings, gamepads | `gamepad`, `labels`, `router`, `window_adapter`, `xinput` |
 | [`kit.jobs`](kit/jobs/README.md) | job runtime, parallel algorithms, thread pool | `parallel`, `pool`, `runtime` |
-| `kit.math` | large and fixed-point numbers, geometry, statistics | `bigint`, `complex`, `dual` (a number carried with its slope in each of `N` variables, through arithmetic and `std.math`'s functions: `slope(f, x)`, `gradient(f, at)`, and `root(f, lo, hi)` by Newton's steps), `fixed` (Q32.32 fixed point: exact sums, `mul`/`div`/`sqrt` rounded to the nearest step, `sin`/`cos`/`tan`/`atan2` in integers by CORDIC, `to_text`/`parse`), `geom`, `growth` (`classify`, `at_most`: how measured cost grows with size), `linalg` (`Vec2`/`Vec3`/`Vec4`/`Mat4`), `modular` (exact arithmetic to a `u64` modulus: `Modulus.of(m)` with `add`, `sub`, `mul`, `pow`, `inverse`; `is_prime(n)` for any `u64`; `bezout(a, b)`, the greatest common divisor with what makes it), `stats`, `ulp` (how far apart two floats are counted in floats: `within(a, b, 1)`, and a function's worst and average error over a range) |
+| `kit.math` | large and fixed-point numbers, geometry, statistics | `bigint`, `complex`, `dual` (a number carried with its slope in each of `N` variables, through arithmetic and `std.math`'s functions: `slope(f, x)`, `gradient(f, at)`, and `root(f, lo, hi)` by Newton's steps), `fixed` (Q32.32 fixed point: exact sums, `mul`/`div`/`sqrt` rounded to the nearest step, `sin`/`cos`/`tan`/`atan2` in integers by CORDIC, `to_text`/`parse`), `geom`, `growth` (`classify`, `at_most`: how measured cost grows with size), `linalg` (`Vec2`/`Vec3`/`Vec4`/`Mat4`), `modular` (exact arithmetic to a `u64` modulus: `Modulus.of(m)` with `add`, `sub`, `mul`, `pow`, `inverse`; `is_prime(n)` for any `u64`; `bezout(a, b)`, the greatest common divisor with what makes it), `spline` (curves in any number of dimensions: `quadratic`, `cubic`, `hermite`, `through`, and a `Spline` through a list of points, each with `at`, `tangent`, `length` and `place`, which gives steady speed), `stats`, `ulp` (how far apart two floats are counted in floats: `within(a, b, 1)`, and a function's worst and average error over a range) |
 | `kit.media` | image and sound files | `bmp`, `hdr`, `image`, `jpeg`, `mip`, `png`, `qoi`, `wav` |
 | [`kit.music`](kit/music/README.md) | scores, sequencing, mixing, adaptive music | `adaptive`, `arrangement`, `bass_bus`, `bounce`, `conductor`, `cuts`, `edit`, `focus`, `freeze`, `gen`, `harmony`, `input`, `media`, `midi`, `mix`, `ostinato`, `performance`, `phrase`, `player`, `production`, `project`, `resample`, `score`, `sequencer`, `session`, `timeline`, `transport` |
 | [`kit.nav`](kit/nav/README.md) | navigation meshes, planning, crowds | `bake`, `crowd`, `dynamic`, `field`, `follow`, `freight_scene`, `links`, `mesh`, `plan`, `query`, `raster`, `types` |

@@ -390,12 +390,13 @@ pub enum TypedExprKind {
 
 // ---------------------------------------------------------------- distinct types erased
 //
-// A distinct type (`type Meters = distinct f64`) matters only to the checker. Before anything is
-// lowered, every one is replaced by its base, so lowering, the optimizer and the compile-time
+// A distinct type (`type Meters = distinct f64`), and whether a pointer is to one thing or into a row
+// (`*T`, `^T`), matter only to the checker. Before anything is lowered, every distinct type is replaced
+// by its base and every `^T` by a `*T`, so lowering, the optimizer and the compile-time
 // interpreter see only the types they always have.
 
 fn erase_ty(ty: &mut Ty) {
-    if ty.has_distinct() {
+    if ty.has_checked_only() {
         *ty = ty.erased();
     }
 }
@@ -871,7 +872,7 @@ impl TypedExpr {
         match &self.kind {
             K::Local(_) | K::Global(_) | K::Deref(_) => true,
             K::Field { base, is_ptr_auto_deref, .. } | K::BitField { base, is_ptr_auto_deref, .. } => *is_ptr_auto_deref || base.is_place(),
-            K::Index { base, .. } => matches!(base.ty.base(), Ty::Ptr(_) | Ty::Slice(_)) || base.is_place(),
+            K::Index { base, .. } => matches!(base.ty.base(), Ty::Ptr(_) | Ty::Row(_) | Ty::Slice(_)) || base.is_place(),
             K::OptValue(e) => e.is_place(),
             _ => false,
         }

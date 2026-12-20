@@ -105,8 +105,20 @@ impl Facts {
                 while let Ty::Ptr(to) = inner {
                     inner = to;
                 }
+                let one = matches!(ty, Ty::Ptr(to) if std::ptr::eq(inner, &**to));
                 let bare = |name: &str| name.split('[').next().unwrap_or(name).to_string();
+                // An array's length, and the letters that name its elements (`sema`'s `LETTERS`).
+                let of_array = |array: &Ty| match array {
+                    Ty::Array { elem, len } => {
+                        let letters = if elem.base().is_numeric() && (2..=4).contains(len) { *len } else { 0 };
+                        let named = crate::sema::LETTERS.iter().flat_map(|set| &set[..letters]).map(|l| ((*l as char).to_string(), types.display_ty(elem)));
+                        std::iter::once(("len".to_string(), "i64".to_string())).chain(named).collect()
+                    }
+                    _ => Vec::new(),
+                };
                 let (record, fields) = match inner {
+                    Ty::Distinct(id, base) => (Some(bare(&types.distincts[*id])), of_array(base.base())),
+                    Ty::Array { .. } if one || std::ptr::eq(inner, ty) => (None, of_array(inner)),
                     Ty::Struct(id) => {
                         let def = &types.structs[*id];
                         (Some(bare(&def.name)), def.fields.iter().map(|f| (f.name.clone(), types.display_ty(&f.ty))).collect())

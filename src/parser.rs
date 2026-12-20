@@ -907,6 +907,12 @@ impl Parser {
                     span,
                 })
             }
+            TokenKind::Caret => {
+                self.advance();
+                let inner = self.parse_type_atom()?;
+                let span = start.merge(inner.span);
+                Ok(TypeExpr { kind: TypeExprKind::Row(Box::new(inner)), span })
+            }
             TokenKind::Question => {
                 self.advance();
                 let inner = self.parse_type_atom()?;
@@ -1793,6 +1799,12 @@ impl Parser {
                     kind: ExprKind::AddrOf(Box::new(expr)),
                     span,
                 })
+            }
+            TokenKind::Caret => {
+                self.advance();
+                let expr = self.parse_unary(allow_struct_lit)?;
+                let span = start.merge(expr.span);
+                Ok(Expr { kind: ExprKind::RowAt(Box::new(expr)), span })
             }
             TokenKind::Try => {
                 self.advance();

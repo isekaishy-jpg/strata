@@ -1,5 +1,5 @@
 """Differential fuzzer for integer arithmetic: random typed expressions, checked and saturating
-arithmetic, products and divisions of 128 bits and carries among them, against Python."""
+arithmetic, products and divisions of 128 bits, carries and arithmetic on arrays among them, against Python."""
 import argparse
 import os
 import sys
@@ -55,7 +55,7 @@ class Gen:
                 # a typed local constant, so the literal's type is fixed
                 return f'({text} as {t})', lambda env, v=v: wrap(v, t)
             return f'({text} as {t})', lambda env, v=v: wrap(v, t)
-        kind = r.choice(['bin', 'bin', 'bin', 'shift', 'div', 'neg', 'not', 'cast', 'if', 'match', 'checked', 'carry', 'wide'])
+        kind = r.choice(['bin', 'bin', 'bin', 'shift', 'div', 'neg', 'not', 'cast', 'if', 'match', 'checked', 'carry', 'wide', 'arrays'])
         if kind == 'bin':
             op = r.choice(['+%', '-%', '*%', '&', '|', '^'])
             a, fa = self.expr(t, depth - 1)
@@ -63,6 +63,17 @@ class Gen:
             f = {'+%': lambda x, y: x + y, '-%': lambda x, y: x - y, '*%': lambda x, y: x * y,
                  '&': lambda x, y: x & y, '|': lambda x, y: x | y, '^': lambda x, y: x ^ y}[op]
             return f'({a} {op} {b})', lambda env: wrap(f(fa(env), fb(env)), t)
+        if kind == 'arrays':
+            # One element of arithmetic on arrays, of few items or of many.
+            n = r.choice([2, 3, 4, 8, 12, 20])
+            at, op = r.randrange(n), r.choice(['+%', '-%', '*%', '&', '|', '^'])
+            f = {'+%': lambda x, y: x + y, '-%': lambda x, y: x - y, '*%': lambda x, y: x * y,
+                 '&': lambda x, y: x & y, '|': lambda x, y: x | y, '^': lambda x, y: x ^ y}[op]
+            (a, fa), (b, fb), (c, fc) = self.expr(t, depth - 1), self.expr(t, depth - 1), self.expr(t, 0)
+            first = '[' + ', '.join(a if i == at else c for i in range(n)) + ']'
+            second = b if r.random() < 0.3 else '[' + ', '.join(b if i == at else c for i in range(n)) + ']'
+            to = r.choice(list(TYPES))
+            return f'((({first} {op} {second}) as [{n}]{to})[{at}] as {t})', lambda env: wrap(wrap(wrap(f(fa(env), fb(env)), t), to), t)
         if kind == 'checked':
             # Whether the exact answer fits, and what is given where it does not.
             op = r.choice(['add', 'sub', 'mul'])

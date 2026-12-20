@@ -1,6 +1,6 @@
 """Differential fuzzer for statements: locals, an array, a record, loops with break/continue,
 ifs (with `&&`, `||`, `!` and stored `bool`s, and with arms short enough to become a choice with no
-branch) and calls, run by a Python interpreter as the oracle."""
+branch), calls, and `x op= e` where `e` changes `x`, run by a Python interpreter as the oracle."""
 import argparse
 import os
 import sys
@@ -112,9 +112,39 @@ class Prog:
                 f(env)
         return lines, run
 
+    def compound(self, pad):
+        """`x op= e`, half the time with an `e` that changes `x` too: the `x` from before it counts."""
+        r = self.rng
+        op, f = r.choice([('+%', lambda a, b: a + b), ('-%', lambda a, b: a - b), ('*%', lambda a, b: a * b),
+                          ('&', lambda a, b: a & b), ('|', lambda a, b: a | b), ('^', lambda a, b: a ^ b)])
+        where = r.choice(['var', 'var', 'arr', 'rec'])
+        if where == 'var':
+            v = r.choice(list(self.vars))
+            t, text, place = self.vars[v], v, lambda env: (env, v)
+        elif where == 'arr':
+            ix, fx = self.expr('i64', 1)
+            t, text, place = self.arr_t, f'arr[({ix}) & 7]', lambda env: (env['arr'], fx(env) & 7)
+        else:
+            n = r.choice(['a', 'b'])
+            t, text, place = self.fa if n == 'a' else self.fb, f'rec.{n}', lambda env: (env['rec'], n)
+        e, fe = self.expr(t, 2)
+        stirs = r.random() < 0.5
+
+        def run(env):
+            held, at = place(env)
+            before = held[at]
+            x = fe(env)
+            if stirs:
+                held[at] = wrap(held[at] + x, t)
+                x = wrap(held[at] ^ x, t)
+            held[at] = wrap(f(before, x), t)
+        return [f'{pad}{text} {op}= ' + (f'stir(&{text}, {e})' if stirs else e)], run
+
     def stmt(self, depth, ind):
         r = self.rng
         pad = '    ' * ind
+        if r.random() < 0.08:
+            return self.compound(pad)
         k = r.random()
         if k < 0.06:
             q = r.choice(self.bools)
@@ -245,6 +275,11 @@ var P: [{len(params)}]i64 = [{", ".join(map(str, params))}]
 
 fn h(x: i64) -> i64 {{
     return x *% 3 +% 1
+}}
+
+fn stir[T](p: *T, by: T) -> T {{
+    p.* = p.* +% by
+    return p.* ^ by
 }}
 
 fn main() {{

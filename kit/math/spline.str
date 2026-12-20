@@ -1,0 +1,330 @@
+//! Curves through points, or drawn toward them, in any number of dimensions: for a camera's path, a
+//! road, and a tween that is not a straight line.
+//!
+//! A point is a `[N]f64`. A `Curve[N]` is one smooth piece from a point to another; it is made as a
+//! Bezier curve of degree two or three (`quadratic`, `cubic`), from its ends and how it leaves and
+//! arrives (`hermite`), or so as to go on through the points before and after (`through`,
+//! Catmull-Rom). A `Spline[N]` is such pieces one after another, through every point of a list.
+//!
+//! ```
+//! let c = spline.quadratic([0.0, 0.0], [1.0, 2.0], [2.0, 0.0])
+//! c.at(0.5)                                  // [1.0, 1.0]
+//! c.tangent(0.5)                             // [2.0, 0.0]
+//! c.length()                                 // 2.957885715089195
+//! c.at(c.place(1.0))                         // the point 1.0 along it
+//!
+//! var road = spline.Spline.through(&mem.heap, points, false)
+//! defer road.free()
+//! road.at(road.place(metres))                // at a steady speed, whatever the points' spacing
+//! ```
+//!
+//! A place along a curve is a number from 0, its start, to 1, its end; along a spline the whole part
+//! says after which point. Equal steps of it are not equal distances: `place` gives the one a distance
+//! from the start. A place outside is taken for the nearer end, except on a closed spline, which goes
+//! round. A curve's ends are its points to the last bit.
+
+use std.math
+use std.mem
+test use std.testing
+
+/// A smooth piece of curve from `from` to `to`: a Bezier curve of degree three, `leave` and `arrive`
+/// the two points it is drawn toward.
+up type Curve[N: i64] = {
+    from: [N]f64,
+    leave: [N]f64,
+    arrive: [N]f64,
+    to: [N]f64,
+}
+
+/// The Bezier curve from `from` to `to` drawn toward `toward`.
+up fn quadratic[N: i64](from: [N]f64, toward: [N]f64, to: [N]f64) -> Curve[N] {
+    return Curve[N] { from: from, leave: from + (toward - from) * 2.0 / 3.0, arrive: to + (toward - to) * 2.0 / 3.0, to: to }
+}
+
+/// The Bezier curve from `from` to `to` that leaves toward `leave` and arrives from `arrive`.
+up fn cubic[N: i64](from: [N]f64, leave: [N]f64, arrive: [N]f64, to: [N]f64) -> Curve[N] {
+    return Curve[N] { from: from, leave: leave, arrive: arrive, to: to }
+}
+
+/// The curve from `from`, where its tangent is `leaving`, to `to`, where it is `arriving`.
+up fn hermite[N: i64](from: [N]f64, leaving: [N]f64, to: [N]f64, arriving: [N]f64) -> Curve[N] {
+    return Curve[N] { from: from, leave: from + leaving / 3.0, arrive: to - arriving / 3.0, to: to }
+}
+
+/// The curve from `from` to `to` with `before` the point before them and `after` the one after: pieces
+/// made so from a list of points join smoothly, each point passed along the line between its neighbours
+/// (Catmull and Rom).
+up fn through[N: i64](before: [N]f64, from: [N]f64, to: [N]f64, after: [N]f64) -> Curve[N] {
+    return hermite(from, (to - before) / 2.0, to, (after - from) / 2.0)
+}
+
+fn norm[N: i64](v: [N]f64) -> f64 {
+    var plain = 0.0
+    loop i in 0..N { plain += v[i] * v[i] }
+    if plain > 1e-280 && plain < 1e300 { return math.sqrt(plain) }
+    // A square is too large or too small for a float: the largest is taken out first.
+    var most = 0.0
+    loop i in 0..N { most = math.max_f64(most, math.abs_f64(v[i])) }
+    if most == 0.0 || !math.is_finite(most) { return most }
+    let u = v / most
+    var sum = 0.0
+    loop i in 0..N { sum += u[i] * u[i] }
+    return most * math.sqrt(sum)
+}
+
+fn inside(t: f64) -> f64 { return math.clamp_f64(t, 0.0, 1.0) }
+
+/// The point at place `t`.
+up fn Curve.at[N: i64](self: *Curve[N], t: f64) -> [N]f64 {
+    let t = inside(t)
+    let s = 1.0 - t
+    return self.from * (s * s * s) + self.leave * (3.0 * s * s * t) + self.arrive * (3.0 * s * t * t) + self.to * (t * t * t)
+}
+
+/// The tangent at place `t`: which way the curve goes there, and how far for each 1 of `t`.
+up fn Curve.tangent[N: i64](self: *Curve[N], t: f64) -> [N]f64 {
+    let t = inside(t)
+    let s = 1.0 - t
+    return (self.leave - self.from) * (3.0 * s * s) + (self.arrive - self.leave) * (6.0 * s * t) + (self.to - self.arrive) * (3.0 * t * t)
+}
+
+// Where the speed is asked in a stretch, from its middle in halves of it, and what each answer counts
+// for (Gauss and Legendre, ten places).
+let PLACES: [5]f64 = [0.9739065285171717, 0.8650633666889845, 0.6794095682990244, 0.4333953941292472, 0.14887433898163122]
+let COUNTS: [5]f64 = [0.06667134430868814, 0.1494513491505806, 0.21908636251598204, 0.26926671930999635, 0.29552422471475287]
+
+fn Curve.estimate[N: i64](self: *Curve[N], a: f64, b: f64) -> f64 {
+    let (middle, half) = ((a + b) / 2.0, (b - a) / 2.0)
+    var sum = 0.0
+    loop i in 0..5 {
+        sum += COUNTS[i] * (norm(self.tangent(middle - half * PLACES[i])) + norm(self.tangent(middle + half * PLACES[i])))
+    }
+    return sum * half
+}
+
+// The length from `a` to `b`, guessed `whole`: in halves until both together say the same. `enough` is
+// what may be missed.
+fn Curve.stretch[N: i64](self: *Curve[N], a: f64, b: f64, whole: f64, enough: f64, deep: i64) -> f64 {
+    let middle = (a + b) / 2.0
+    let (first, last) = (self.estimate(a, middle), self.estimate(middle, b))
+    if deep == 0 || !(math.abs_f64(first + last - whole) > enough) { return first + last }
+    return self.stretch(a, middle, first, enough / 2.0, deep - 1) + self.stretch(middle, b, last, enough / 2.0, deep - 1)
+}
+
+fn Curve.between[N: i64](self: *Curve[N], a: f64, b: f64) -> f64 {
+    let around = norm(self.leave - self.from) + norm(self.arrive - self.leave) + norm(self.to - self.arrive)
+    return self.stretch(a, b, self.estimate(a, b), around * 1e-12, 24)
+}
+
+/// How far it is along the curve from its start to place `t`, to about eleven digits of the whole.
+up fn Curve.distance[N: i64](self: *Curve[N], t: f64) -> f64 {
+    let t = inside(t)
+    return if t == 0.0 { 0.0 } else { self.between(0.0, t) }
+}
+
+/// How long the curve is.
+up fn Curve.length[N: i64](self: *Curve[N]) -> f64 {
+    return self.distance(1.0)
+}
+
+// The place `distance` along a curve known to be `whole` long.
+fn Curve.placed[N: i64](self: *Curve[N], distance: f64, whole: f64) -> f64 {
+    if !(distance > 0.0) { return 0.0 }
+    if distance >= whole { return 1.0 }
+    // Newton's steps, kept between a place too near and one too far. Only the piece between one place
+    // and the next is measured.
+    var (near, far) = (0.0, 1.0)
+    var t = distance / whole
+    var off = self.between(0.0, t) - distance
+    loop _ in 0..60 {
+        if off > 0.0 { far = t } else { near = t }
+        if math.abs_f64(off) <= whole * 1e-12 { break }
+        let speed = norm(self.tangent(t))
+        let next = t - off / speed
+        let kept = if next > near && next < far { next } else { (near + far) / 2.0 }
+        if kept == t { break }
+        off += self.between(t, kept)
+        t = kept
+    }
+    return t
+}
+
+/// The place `distance` along the curve from its start: 0 for none or less, 1 for its length or more.
+up fn Curve.place[N: i64](self: *Curve[N], distance: f64) -> f64 {
+    return if distance > 0.0 { self.placed(distance, self.length()) } else { 0.0 }
+}
+
+/// Curves one after another, each starting where the last ended.
+up type Spline[N: i64] = {
+    curves: []Curve[N],
+    // How far it is to the end of each.
+    ends: []f64,
+    closed: bool,
+    alloc: mem.Allocator,
+}
+
+fn strung[N: i64](alloc: mem.Allocator, curves: []Curve[N], closed: bool) -> Spline[N] {
+    let ends = mem.alloc_array[f64](alloc, curves.len)
+    var far = 0.0
+    loop i in 0..curves.len {
+        far += curves[i].length()
+        ends[i] = far
+    }
+    return Spline[N] { curves: curves, ends: ends[0..curves.len], closed: closed, alloc: alloc }
+}
+
+/// The spline through every point of `points`, two or more, in order (Catmull and Rom); and back to the
+/// first, when `closed`. At an open end it leaves as if it had come from as far before as it goes on.
+up fn Spline.through[N: i64](alloc: mem.Allocator, points: [][N]f64, closed: bool) -> Spline[N] {
+    assert(points.len >= 2)
+    let n = points.len
+    let count = if closed { n } else { n - 1 }
+    let curves = mem.alloc_array[Curve[N]](alloc, count)
+    loop i in 0..count {
+        let (from, to) = (points[i], points[(i + 1) % n])
+        let before = if i > 0 || closed { points[(i + n - 1) % n] } else { from * 2.0 - to }
+        let after = if i + 2 < n || closed { points[(i + 2) % n] } else { to * 2.0 - from }
+        curves[i] = through(before, from, to, after)
+    }
+    return strung(alloc, curves[0..count], closed)
+}
+
+/// The spline through every point of `points`, its tangent at each the one in `tangents`.
+up fn Spline.hermite[N: i64](alloc: mem.Allocator, points: [][N]f64, tangents: [][N]f64) -> Spline[N] {
+    assert(points.len >= 2 && tangents.len == points.len)
+    let count = points.len - 1
+    let curves = mem.alloc_array[Curve[N]](alloc, count)
+    loop i in 0..count { curves[i] = hermite(points[i], tangents[i], points[i + 1], tangents[i + 1]) }
+    return strung(alloc, curves[0..count], false)
+}
+
+/// Give its memory back.
+up fn Spline.free[N: i64](self: *Spline[N]) {
+    mem.free_array[Curve[N]](self.alloc, self.curves.ptr, self.curves.len)
+    mem.free_array[f64](self.alloc, self.ends.ptr, self.ends.len)
+}
+
+// The curve a place is on, and where on it.
+fn Spline.on[N: i64](self: *Spline[N], place: f64) -> (i64, f64) {
+    let count = self.curves.len as f64
+    let at = if self.closed { place - count * math.floor(place / count) } else { math.clamp_f64(place, 0.0, count) }
+    // The last place is the end of the last curve, and what is not a number is the start.
+    let i = math.clamp_i64(math.floor(at) as i64, 0, self.curves.len - 1)
+    return (i, at - i as f64)
+}
+
+/// The point at `place`: 2.5 is halfway from the third point to the fourth.
+up fn Spline.at[N: i64](self: *Spline[N], place: f64) -> [N]f64 {
+    let (i, t) = self.on(place)
+    return self.curves[i].at(t)
+}
+
+/// The tangent at `place`.
+up fn Spline.tangent[N: i64](self: *Spline[N], place: f64) -> [N]f64 {
+    let (i, t) = self.on(place)
+    return self.curves[i].tangent(t)
+}
+
+/// How long it is, all the way round when closed.
+up fn Spline.length[N: i64](self: *Spline[N]) -> f64 {
+    return self.ends[self.ends.len - 1]
+}
+
+/// The place `distance` along it from its start, going round when it is closed.
+up fn Spline.place[N: i64](self: *Spline[N], distance: f64) -> f64 {
+    let whole = self.length()
+    let far = if self.closed && whole > 0.0 { distance - whole * math.floor(distance / whole) } else { math.clamp_f64(distance, 0.0, whole) }
+    // The first curve that ends there or beyond.
+    var (lo, hi) = (0 as i64, self.curves.len - 1)
+    loop lo < hi {
+        let middle = (lo + hi) / 2
+        if self.ends[middle] < far { lo = middle + 1 } else { hi = middle }
+    }
+    let before = if lo == 0 { 0.0 } else { self.ends[lo - 1] }
+    return lo as f64 + self.curves[lo].placed(far - before, self.ends[lo] - before)
+}
+
+test fn near[N: i64](a: [N]f64, b: [N]f64, by: f64) -> bool { return norm(a - b) <= by }
+
+test "a curve is at its ends at its ends, and passes where its arithmetic says" {
+    let q = quadratic([0.0, 0.0], [1.0, 2.0], [2.0, 0.0])
+    assert(q.at(0.0) == [0.0, 0.0] && q.at(1.0) == [2.0, 0.0] && near(q.at(0.5), [1.0, 1.0], 1e-15))
+    assert(near(q.tangent(0.5), [2.0, 0.0], 1e-14) && near(q.tangent(0.0), [2.0, 4.0], 1e-14))
+    let c = cubic([0.1, 0.2, 0.3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.7, 0.8, 0.9])
+    assert(c.at(0.0) == [0.1, 0.2, 0.3] && c.at(1.0) == [0.7, 0.8, 0.9] && c.at(-3.0) == c.from && c.at(9.0) == c.to)
+    assert(near(c.at(0.5), [0.475, 0.5, 0.15], 1e-15))
+    let h = hermite([1.0, 1.0], [3.0, 0.0], [4.0, 5.0], [0.0, -6.0])
+    assert(near(h.tangent(0.0), [3.0, 0.0], 1e-14) && near(h.tangent(1.0), [0.0, -6.0], 1e-14))
+}
+
+test "a tangent is how the point moves" {
+    let c = cubic([0.0, 1.0, 2.0, 3.0], [4.0, -1.0, 0.5, 2.0], [1.0, 1.0, 8.0, -3.0], [2.0, 2.0, 2.0, 2.0])
+    loop i in 1..10 {
+        let (t, d) = (i as f64 / 10.0, 1e-5)
+        assert(near(c.tangent(t), (c.at(t + d) - c.at(t - d)) / (2.0 * d), 1e-8))
+    }
+}
+
+test "how long a curve is" {
+    // A straight line; a parabola, whose length has a formula; and a quarter of a circle, nearly.
+    let line = cubic([1.0, 2.0], [2.0, 3.0], [3.0, 4.0], [4.0, 5.0])
+    assert(math.abs_f64(line.length() - 3.0 * math.sqrt(2.0)) < 1e-14)
+    let q = quadratic([0.0, 0.0], [1.0, 2.0], [2.0, 0.0])
+    let exact = math.sqrt(5.0) + math.ln(2.0 + math.sqrt(5.0)) / 2.0
+    assert(math.abs_f64(q.length() - exact) < 1e-12)
+    let k = 0.5522847498307936
+    let quarter = cubic([1.0, 0.0], [1.0, k], [k, 1.0], [0.0, 1.0])
+    assert(math.abs_f64(quarter.length() - math.PI / 2.0) < 3e-4)
+    // One that stops and turns back, where the speed has a corner.
+    let back = cubic([0.0], [3.0], [-2.0], [1.0])
+    var walked = 0.0
+    loop i in 0..100000 { walked += norm(back.at((i + 1) as f64 / 100000.0) - back.at(i as f64 / 100000.0)) }
+    assert(math.abs_f64(back.length() - walked) < 1e-8)
+    let nowhere = cubic([2.0, 2.0], [2.0, 2.0], [2.0, 2.0], [2.0, 2.0])
+    assert(nowhere.length() == 0.0 && nowhere.place(1.0) == 1.0 && nowhere.place(0.0) == 0.0)
+}
+
+test "the place a distance along" {
+    let c = cubic([0.0, 0.0], [10.0, 0.0], [0.0, 1.0], [1.0, 1.0])
+    let whole = c.length()
+    loop i in 0..21 {
+        let far = whole * i as f64 / 20.0
+        assert(math.abs_f64(c.distance(c.place(far)) - far) < whole * 1e-10)
+    }
+    assert(c.place(-1.0) == 0.0 && c.place(whole * 2.0) == 1.0 && c.place(math.NAN) == 0.0)
+}
+
+test "a spline goes through its points, and smoothly" {
+    let points: [5][3]f64 = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [4.0, 2.0, 1.0], [5.0, -1.0, 1.0], [7.0, 0.0, 0.0]]
+    var open = Spline.through(&testing.alloc, points[0..5], false)
+    defer open.free()
+    loop i in 0..5 { assert(open.at(i as f64) == points[i]) }
+    loop i in 1..4 {
+        assert(near(open.tangent(i as f64 - 1e-9), open.tangent(i as f64), 1e-6))
+        assert(near(open.tangent(i as f64), (points[i + 1] - points[i - 1]) / 2.0, 1e-13))
+    }
+    assert(open.at(-1.0) == points[0] && open.at(100.0) == points[4])
+    var ring = Spline.through(&testing.alloc, points[0..5], true)
+    defer ring.free()
+    assert(ring.at(5.0) == points[0] && ring.at(-1.0) == points[4] && near(ring.at(7.25), ring.at(2.25), 1e-12))
+    assert(near(ring.tangent(4.999999999), ring.tangent(0.0), 1e-6) && ring.length() > open.length())
+}
+
+test "a spline walked at a steady speed" {
+    let points: [4][2]f64 = [[0.0, 0.0], [1.0, 0.0], [1.0, 10.0], [30.0, 10.0]]
+    var road = Spline.through(&testing.alloc, points[0..4], false)
+    defer road.free()
+    let (whole, steps) = (road.length(), 200)
+    var last = road.at(road.place(0.0))
+    loop i in 1..steps + 1 {
+        let at = road.at(road.place(whole * i as f64 / steps as f64))
+        let went = norm(at - last)
+        // A straight line is the shorter, where the road bends.
+        assert(went <= whole / steps as f64 + 1e-9 && went > whole / steps as f64 * 0.6)
+        last = at
+    }
+    assert(near(last, points[3], 1e-9) && road.place(whole * 3.0) == 3.0)
+    var ease = Spline.hermite(&testing.alloc, points[0..3], points[0..3])
+    defer ease.free()
+    assert(ease.at(1.0) == points[1] && near(ease.tangent(1.0), points[1], 1e-14))
+}

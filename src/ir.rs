@@ -1515,6 +1515,117 @@ pub fn add_export_wrappers(ir: &mut IrProgram, prog: &TypedProgram) {
     }
 }
 
+/// How many elements an operation on whole arrays is written out for, one after another; for more it
+/// is a loop.
+const WRITTEN_OUT: usize = 16;
+
+/// How many elements are all worked out before any is written.
+const ALL_FIRST: usize = 8;
+
+/// What an element of arithmetic on arrays is made of (`FnBuilder::operands`).
+enum Operand<'e> {
+    /// The same for every element.
+    Number(VReg),
+    /// An array's, whose elements are of type `of`.
+    Array { at: VReg, of: &'e Ty },
+    Binary { op: (BinaryOp, bool, usize), of: &'e Ty, to: &'e Ty, sides: Box<(Operand<'e>, Operand<'e>)> },
+    Unary { op: UnaryOp, of: &'e Ty, x: Box<Operand<'e>> },
+    Cast { from: &'e Ty, to: &'e Ty, x: Box<Operand<'e>> },
+    /// A function of `std.math`, of numbers.
+    Call { fn_id: FnId, args: Vec<Operand<'e>> },
+}
+
+/// Whether `e` is an array worked out an element at a time: an operator on arrays, a cast of one, or a
+/// function of numbers called with one.
+fn element_by_element(e: &TypedExpr, functions: &[TypedFn]) -> bool {
+    use TypedExprKind as K;
+    matches!(e.ty, Ty::Array { .. })
+        && match &e.kind {
+            K::Binary { .. } | K::Unary { .. } | K::Cast { .. } => true,
+            K::Call { fn_id, .. } => !functions[*fn_id].ret.is_aggregate(),
+            _ => false,
+        }
+}
+
+/// The operator of `x op= y`, and whether it is meant to wrap.
+fn compound_operator(op: AssignOp) -> (BinaryOp, bool) {
+    match op {
+        AssignOp::AddAssign => (BinaryOp::Add, false),
+        AssignOp::SubAssign => (BinaryOp::Sub, false),
+        AssignOp::MulAssign => (BinaryOp::Mul, false),
+        AssignOp::AddWrapAssign => (BinaryOp::Add, true),
+        AssignOp::SubWrapAssign => (BinaryOp::Sub, true),
+        AssignOp::MulWrapAssign => (BinaryOp::Mul, true),
+        AssignOp::DivAssign => (BinaryOp::Div, false),
+        AssignOp::ModAssign => (BinaryOp::Mod, false),
+        AssignOp::BitAndAssign => (BinaryOp::BitAnd, false),
+        AssignOp::BitOrAssign => (BinaryOp::BitOr, false),
+        AssignOp::BitXorAssign => (BinaryOp::BitXor, false),
+        AssignOp::ShlAssign => (BinaryOp::Shl, false),
+        AssignOp::ShrAssign => (BinaryOp::Shr, false),
+        AssignOp::Assign => unreachable!("it has no operator"),
+    }
+}
+
+/// The type of the numbers of an array, or of a number.
+fn number_of(ty: &Ty) -> &Ty {
+    if let Ty::Array { elem, .. } = ty { elem } else { ty }
+}
+
+/// Whether `e` names memory, which may come to hold something else.
+fn is_storage(e: &TypedExpr) -> bool {
+    use TypedExprKind as K;
+    matches!(e.kind, K::Local(_) | K::Global(_) | K::Field { .. } | K::Index { .. } | K::Deref(_))
+}
+
+/// Whether working `e` out writes nothing.
+fn only_reads(e: &TypedExpr, functions: &[TypedFn]) -> bool {
+    use TypedExprKind as K;
+    let reads = |e: &TypedExpr| only_reads(e, functions);
+    match &e.kind {
+        K::Int(_) | K::Float(_) | K::Bool(_) | K::Char(_) | K::Str(_) | K::Null | K::Local(_) | K::Global(_) | K::FnRef(_) => true,
+        K::Unary { expr: x, .. } | K::Cast { expr: x, .. } | K::Field { base: x, .. } | K::Deref(x) | K::AddrOf(x) | K::SlicePtr(x) | K::SliceLen(x) => reads(x),
+        K::Binary { left, right, .. } => reads(left) && reads(right),
+        K::Index { base, index } => reads(base) && reads(index),
+        K::ArrayLit(items) => items.iter().all(reads),
+        K::ArrayRepeat { val, .. } => reads(val),
+        // A function of `std.math` writes nothing.
+        K::Call { args, .. } if element_by_element(e, functions) => args.iter().all(reads),
+        _ => false,
+    }
+}
+
+/// Whether two expressions name the same memory for certain.
+fn same_place(a: &TypedExpr, b: &TypedExpr) -> bool {
+    use TypedExprKind as K;
+    match (&a.kind, &b.kind) {
+        (K::Local(a), K::Local(b)) => a == b,
+        (K::Global(a), K::Global(b)) => a == b,
+        (K::Int(a), K::Int(b)) => a == b,
+        (K::Deref(a), K::Deref(b)) | (K::SlicePtr(a), K::SlicePtr(b)) => same_place(a, b),
+        (K::Field { base: a, offset: i, is_ptr_auto_deref: p }, K::Field { base: b, offset: j, is_ptr_auto_deref: q }) => i == j && p == q && same_place(a, b),
+        (K::Index { base: a, index: i }, K::Index { base: b, index: j }) => same_place(a, b) && same_place(i, j),
+        _ => false,
+    }
+}
+
+/// Whether each element of `value`, arithmetic on arrays, can be written to `target` before the next is
+/// worked out: every array it reads is there itself, element for element, or somewhere else.
+fn elements_stay_put(value: &TypedExpr, target: &TypedExpr, functions: &[TypedFn]) -> bool {
+    use TypedExprKind as K;
+    let stay = |e: &TypedExpr| elements_stay_put(e, target, functions);
+    let Ty::Array { len, .. } = &value.ty else { return true };
+    match &value.kind {
+        _ if *len <= ALL_FIRST => true,
+        K::Binary { left, right, .. } => stay(left) && stay(right),
+        K::Unary { expr, .. } | K::Cast { expr, .. } => stay(expr),
+        K::Call { args, .. } if element_by_element(value, functions) => args.iter().all(stay),
+        _ if is_storage(value) => same_place(value, target) || !reads_storage(value, &assign_root(target)),
+        // Made in memory of its own before any element is written.
+        _ => true,
+    }
+}
+
 /// What an assignment target's storage is rooted in.
 enum AssignRoot<'t> {
     Local(&'t str),
@@ -1544,7 +1655,7 @@ fn assign_root(target: &TypedExpr) -> AssignRoot<'_> {
 /// False when building it could read the target after part of it has been overwritten:
 /// `s = S { a: s.b, b: s.a }`, `arr = [arr[1], arr[0]]`, or `s = f(&s)` where the callee
 /// writes its result while still reading through the pointer.
-fn value_builds_safely_in(value: &TypedExpr, target: &TypedExpr) -> bool {
+fn value_builds_safely_in(value: &TypedExpr, target: &TypedExpr, functions: &[TypedFn]) -> bool {
     match &value.kind {
         // One `MemCopy` from another place.
         TypedExprKind::Local(_)
@@ -1556,6 +1667,7 @@ fn value_builds_safely_in(value: &TypedExpr, target: &TypedExpr) -> bool {
         TypedExprKind::Str(_)
         | TypedExprKind::SliceExpr { .. }
         | TypedExprKind::MakeInterface { .. } => true,
+        _ if element_by_element(value, functions) => elements_stay_put(value, target, functions),
         _ => !reads_storage(value, &assign_root(target)),
     }
 }
@@ -2089,11 +2201,31 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             }
             TypedStmt::Assign { target, op, value, line } => {
                 let addr = self.lower_lvalue(target);
-                if target.ty.is_aggregate() {
+                if let (Ty::Array { elem, len }, true) = (&target.ty, *op != AssignOp::Assign) {
+                    // `v += w`: what `w` is first, then each element read and written again, of `v` as
+                    // it was before `w` was worked out.
+                    let (bop, wrapping) = compound_operator(*op);
+                    let before = if only_reads(value, self.lowerer.prog.functions) { addr } else { self.copied(addr, &target.ty) };
+                    let w = self.operands(value, false);
+                    let v = Operand::Array { at: before, of: elem };
+                    let x = Operand::Binary { op: (bop, wrapping, *line), of: elem, to: elem, sides: Box::new((v, w)) };
+                    let mut into = addr;
+                    let apart = !elements_stay_put(value, target, self.lowerer.prog.functions);
+                    let size = self.lowerer.prog.types.size_of(&target.ty);
+                    if apart {
+                        let slot = self.new_slot(size, self.lowerer.prog.types.align_of(&target.ty));
+                        into = self.new_vreg(IrTy::I64);
+                        self.emit(Instr::SlotAddr { dst: into, slot });
+                    }
+                    self.each_element(*len, elem, into, &mut |b, at| b.one_element(&x, at));
+                    if apart {
+                        self.emit(Instr::MemCopy { dst: addr, src: into, size });
+                    }
+                } else if target.ty.is_aggregate() {
                     // `lower_expr_into` writes the value piece by piece, so it needs a
                     // destination the value cannot read. A `let`/`var` slot is always one;
                     // an assignment target is one only when the check below says so.
-                    if value_builds_safely_in(value, target) {
+                    if value_builds_safely_in(value, target, self.lowerer.prog.functions) {
                         self.lower_expr_into(value, addr);
                     } else {
                         let sz = self.lowerer.prog.types.size_of(&target.ty);
@@ -2109,31 +2241,22 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                         });
                     }
                 } else {
+                    // `x += e` adds to the `x` from before `e` (SPEC.md, "The order an expression is
+                    // worked out in"). Where `e` only reads nothing can tell, and `x` is read last, next
+                    // to the sum.
+                    let read = |b: &mut Self| {
+                        let dst = b.new_vreg(IrLowerer::ir_ty_of(&target.ty));
+                        b.emit(Instr::Load { dst, addr, size: IrLowerer::mem_size_of(&target.ty), signed: target.ty.is_signed() });
+                        dst
+                    };
+                    let before = (*op != AssignOp::Assign && !value.only_reads()).then(|| read(self));
                     let rhs = self.lower_scalar(value);
                     let final_val = if *op == AssignOp::Assign {
                         rhs
                     } else {
                         let ir_ty = IrLowerer::ir_ty_of(&target.ty);
-                        let cur = self.new_vreg(ir_ty);
-                        self.emit(Instr::Load {
-                            dst: cur,
-                            addr,
-                            size: IrLowerer::mem_size_of(&target.ty),
-                            signed: target.ty.is_signed(),
-                        });
-                        let bop = match op {
-                            AssignOp::AddAssign | AssignOp::AddWrapAssign => BinaryOp::Add,
-                            AssignOp::SubAssign | AssignOp::SubWrapAssign => BinaryOp::Sub,
-                            AssignOp::MulAssign | AssignOp::MulWrapAssign => BinaryOp::Mul,
-                            AssignOp::DivAssign => BinaryOp::Div,
-                            AssignOp::ModAssign => BinaryOp::Mod,
-                            AssignOp::BitAndAssign => BinaryOp::BitAnd,
-                            AssignOp::BitOrAssign => BinaryOp::BitOr,
-                            AssignOp::BitXorAssign => BinaryOp::BitXor,
-                            AssignOp::ShlAssign => BinaryOp::Shl,
-                            AssignOp::ShrAssign => BinaryOp::Shr,
-                            AssignOp::Assign => unreachable!(),
-                        };
+                        let cur = before.unwrap_or_else(|| read(self));
+                        let (bop, _) = compound_operator(*op);
                         let res = self.new_vreg(ir_ty);
                         if self.lowerer.debug_checks && matches!(bop, BinaryOp::Div | BinaryOp::Mod) {
                             let written = if bop == BinaryOp::Div { "/=" } else { "%=" };
@@ -3971,6 +4094,15 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     }
                 }
             }
+            // Arithmetic on arrays of numbers, and one cast to another kind: element by element, with no
+            // array in between.
+            TypedExprKind::Binary { .. } | TypedExprKind::Unary { .. } | TypedExprKind::Cast { .. } | TypedExprKind::Call { .. }
+                if element_by_element(expr, self.lowerer.prog.functions) =>
+            {
+                let Ty::Array { elem, len } = &expr.ty else { unreachable!("asked above") };
+                let x = self.operands(expr, false);
+                self.each_element(*len, elem, dst_addr, &mut |b, at| b.one_element(&x, at));
+            }
             TypedExprKind::ArrayRepeat { val, len } => {
                 let is_zero = matches!(
                     &val.kind,
@@ -4442,21 +4574,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             }
             TypedExprKind::Unary { op, expr: inner } => {
                 let s = self.lower_scalar(inner);
-                if self.lowerer.debug_checks && *op == UnaryOp::Neg {
-                    self.emit_negation_check(s, &expr.ty);
-                }
-                let d = self.new_vreg(ir_ty);
-                self.emit(Instr::UnOp {
-                    dst: d,
-                    op: *op,
-                    src: s,
-                    ty: ir_ty,
-                });
-                if matches!(op, UnaryOp::Neg | UnaryOp::BitNot) {
-                    self.wrap_to_width(d, &expr.ty)
-                } else {
-                    d
-                }
+                self.unary_number(*op, s, &expr.ty)
             }
             TypedExprKind::Binary { op, wrapping, line, left, right } => {
                 // Short-circuit `&&` and `||`
@@ -4537,45 +4655,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
 
                 let l = self.lower_scalar(left);
                 let r = self.lower_scalar(right);
-                let op_ty = IrLowerer::ir_ty_of(&left.ty);
-                let d = self.new_vreg(ir_ty);
-                if self.lowerer.debug_checks && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
-                    let written = if *op == BinaryOp::Div { "/" } else { "%" };
-                    self.emit_zero_divisor_check(r, &expr.ty, *line, written);
-                    self.emit_overflow_check(*op, l, r, d, &expr.ty, *line, written);
-                }
-                if self.lowerer.debug_checks && matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
-                    let written = if *op == BinaryOp::Shl { "<<" } else { ">>" };
-                    self.emit_shift_check(r, &left.ty, *line, written);
-                }
-                self.emit(Instr::BinOp {
-                    dst: d,
-                    op: *op,
-                    lhs: l,
-                    rhs: r,
-                    ty: op_ty,
-                    signed: left.ty.is_signed(),
-                });
-                if self.lowerer.debug_checks && !*wrapping && *op != BinaryOp::Div {
-                    let written = match op {
-                        BinaryOp::Add => "+",
-                        BinaryOp::Sub => "-",
-                        _ => "*",
-                    };
-                    self.emit_overflow_check(*op, l, r, d, &expr.ty, *line, written);
-                }
-                // These can leave bits above the type's width. Bitwise and/or/xor, `%`,
-                // `>>` and unsigned `/` of in-range operands stay in range.
-                let may_overflow = match op {
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl => true,
-                    BinaryOp::Div => expr.ty.is_signed(),
-                    _ => false,
-                };
-                if may_overflow {
-                    self.wrap_to_width(d, &expr.ty)
-                } else {
-                    d
-                }
+                self.binary_number((*op, *wrapping, *line), l, r, &left.ty, &expr.ty)
             }
             TypedExprKind::Cast {
                 expr: inner,
@@ -4593,57 +4673,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     return d;
                 }
                 let s = self.lower_scalar(inner);
-                if inner.ty.is_int() && target_ty.is_float() {
-                    let d = self.new_vreg(IrLowerer::ir_ty_of(target_ty));
-                    // Narrower unsigned types are held zero-extended, so reading them as
-                    // signed is already right. Only `u64` can have its top bit set.
-                    self.emit(Instr::IntToFloat {
-                        dst: d,
-                        src: s,
-                        signed: inner.ty != Ty::U64,
-                    });
-                    d
-                } else if inner.ty.is_float() && target_ty.is_int() {
-                    let d = self.new_vreg(IrTy::I64);
-                    self.emit(Instr::FloatToInt {
-                        dst: d,
-                        src: s,
-                        size: IrLowerer::mem_size_of(target_ty),
-                        signed: target_ty.is_signed(),
-                    });
-                    d
-                } else if inner.ty == Ty::F64 && *target_ty == Ty::F32 {
-                    let d = self.new_vreg(IrTy::F32);
-                    self.emit(Instr::FloatCast {
-                        dst: d,
-                        src: s,
-                        to_f32: true,
-                    });
-                    d
-                } else if inner.ty == Ty::F32 && *target_ty == Ty::F64 {
-                    let d = self.new_vreg(IrTy::F64);
-                    self.emit(Instr::FloatCast {
-                        dst: d,
-                        src: s,
-                        to_f32: false,
-                    });
-                    d
-                } else if target_ty.is_int() {
-                    // From an integer, a `bool` or an address: cut to the target's width.
-                    let d = self.new_vreg(IrTy::I64);
-                    self.emit(Instr::Trunc {
-                        dst: d,
-                        src: s,
-                        size: IrLowerer::mem_size_of(target_ty),
-                        signed: target_ty.is_signed(),
-                    });
-                    d
-                } else {
-                    if inner.ty.is_int() {
-                        self.emit_alignment_check(s, target_ty);
-                    }
-                    s
-                }
+                self.cast_number(s, &inner.ty, target_ty)
             }
             TypedExprKind::Call { fn_id, args } if self.lowerer.prog.functions[*fn_id].conv.is_foreign() => {
                 let conv = self.lowerer.prog.functions[*fn_id].conv;
@@ -4925,6 +4955,254 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         let dst = self.new_vreg(IrTy::I64);
         self.emit(Instr::AddImm { dst, src: addr, imm });
         dst
+    }
+
+    /// `l op r`, two numbers of type `of`, as a `to`: with what a `--debug` build asks of it. A shift's
+    /// amount may be of another type.
+    fn binary_number(&mut self, (op, wrapping, line): (BinaryOp, bool, usize), l: VReg, r: VReg, of: &Ty, to: &Ty) -> VReg {
+        let op_ty = IrLowerer::ir_ty_of(of);
+        let d = self.new_vreg(IrLowerer::ir_ty_of(to));
+        if self.lowerer.debug_checks && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+            let written = if op == BinaryOp::Div { "/" } else { "%" };
+            self.emit_zero_divisor_check(r, to, line, written);
+            self.emit_overflow_check(op, l, r, d, to, line, written);
+        }
+        if self.lowerer.debug_checks && matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+            let written = if op == BinaryOp::Shl { "<<" } else { ">>" };
+            self.emit_shift_check(r, of, line, written);
+        }
+        self.emit(Instr::BinOp {
+            dst: d,
+            op,
+            lhs: l,
+            rhs: r,
+            ty: op_ty,
+            signed: of.is_signed(),
+        });
+        if self.lowerer.debug_checks && !wrapping && op != BinaryOp::Div {
+            let written = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                _ => "*",
+            };
+            self.emit_overflow_check(op, l, r, d, to, line, written);
+        }
+        // These can leave bits above the type's width. Bitwise and/or/xor, `%`,
+        // `>>` and unsigned `/` of in-range operands stay in range.
+        let may_overflow = match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl => true,
+            BinaryOp::Div => to.is_signed(),
+            _ => false,
+        };
+        if may_overflow {
+            self.wrap_to_width(d, to)
+        } else {
+            d
+        }
+    }
+
+    fn unary_number(&mut self, op: UnaryOp, s: VReg, of: &Ty) -> VReg {
+        if self.lowerer.debug_checks && op == UnaryOp::Neg {
+            self.emit_negation_check(s, of);
+        }
+        let ty = IrLowerer::ir_ty_of(of);
+        let d = self.new_vreg(ty);
+        self.emit(Instr::UnOp { dst: d, op, src: s, ty });
+        if matches!(op, UnaryOp::Neg | UnaryOp::BitNot) { self.wrap_to_width(d, of) } else { d }
+    }
+
+    /// What arithmetic on arrays is worked out from, each thing in it that is not arithmetic worked out
+    /// once, left to right: an array as where it is, a number as itself. `acts`: something worked out
+    /// after this may write to memory, so that an array is copied as it is now.
+    fn operands<'e>(&mut self, e: &'e TypedExpr, acts: bool) -> Operand<'e> {
+        let Ty::Array { elem, .. } = &e.ty else { return Operand::Number(self.lower_scalar(e)) };
+        match &e.kind {
+            TypedExprKind::Binary { op, wrapping, line, left, right } => {
+                let l = self.operands(left, acts || !only_reads(right, self.lowerer.prog.functions));
+                let r = self.operands(right, acts);
+                Operand::Binary { op: (*op, *wrapping, *line), of: number_of(&left.ty), to: elem, sides: Box::new((l, r)) }
+            }
+            TypedExprKind::Unary { op, expr } => Operand::Unary { op: *op, of: elem, x: Box::new(self.operands(expr, acts)) },
+            TypedExprKind::Cast { expr, .. } if expr.ty != e.ty => {
+                Operand::Cast { from: number_of(&expr.ty), to: elem, x: Box::new(self.operands(expr, acts)) }
+            }
+            // A function of `std.math` on each element.
+            TypedExprKind::Call { fn_id, args } if element_by_element(e, self.lowerer.prog.functions) => {
+                let acts_after = |i: usize| acts || args[i + 1..].iter().any(|a| !only_reads(a, self.lowerer.prog.functions));
+                let acts: Vec<bool> = (0..args.len()).map(acts_after).collect();
+                let args = args.iter().zip(acts).map(|(a, acts)| self.operands(a, acts)).collect();
+                Operand::Call { fn_id: *fn_id, args }
+            }
+            _ => {
+                let mut at = self.lower_lvalue(e);
+                if acts && is_storage(e) {
+                    at = self.copied(at, &e.ty);
+                }
+                Operand::Array { at, of: elem }
+            }
+        }
+    }
+
+    /// The address of a copy of the `ty` at `at`.
+    fn copied(&mut self, at: VReg, ty: &Ty) -> VReg {
+        let (size, align) = (self.lowerer.prog.types.size_of(ty), self.lowerer.prog.types.align_of(ty));
+        let slot = self.new_slot(size, align);
+        let copy = self.new_vreg(IrTy::I64);
+        self.emit(Instr::SlotAddr { dst: copy, slot });
+        self.emit(Instr::MemCopy { dst: copy, src: at, size });
+        copy
+    }
+
+    /// One element of what `operands` took apart, `at` giving where an array's is.
+    fn one_element(&mut self, x: &Operand, at: &dyn Fn(&mut Self, VReg, usize) -> VReg) -> VReg {
+        match x {
+            Operand::Number(v) => *v,
+            Operand::Array { at: base, of } => {
+                let addr = at(self, *base, self.lowerer.prog.types.size_of(of));
+                let dst = self.new_vreg(IrLowerer::ir_ty_of(of));
+                self.emit(Instr::Load { dst, addr, size: mem_size_of(of), signed: of.is_signed() });
+                dst
+            }
+            Operand::Binary { op, of, to, sides } => {
+                let l = self.one_element(&sides.0, at);
+                let r = self.one_element(&sides.1, at);
+                self.binary_number(*op, l, r, of, to)
+            }
+            Operand::Call { fn_id, args } => {
+                let f = &self.lowerer.prog.functions[*fn_id];
+                let args = args.iter().zip(&f.params).map(|(a, (_, ty))| (self.one_element(a, at), IrLowerer::ir_ty_of(ty))).collect();
+                let ret_ty = IrLowerer::ir_ty_of(&f.ret);
+                let dst = self.new_vreg(ret_ty);
+                self.emit(Instr::Call { dst: Some(dst), fn_id: *fn_id, args, ret_ty: Some(ret_ty) });
+                dst
+            }
+            Operand::Unary { op, of, x } => {
+                let s = self.one_element(x, at);
+                self.unary_number(*op, s, of)
+            }
+            Operand::Cast { from, to, x } => {
+                let s = self.one_element(x, at);
+                self.cast_number(s, from, to)
+            }
+        }
+    }
+
+    /// `s`, of type `from`, as a `to`: a number, an address, or a `bool`.
+    fn cast_number(&mut self, s: VReg, from: &Ty, to: &Ty) -> VReg {
+        if from.is_int() && to.is_float() {
+            let d = self.new_vreg(IrLowerer::ir_ty_of(to));
+            // Narrower unsigned types are held zero-extended, so reading them as
+            // signed is already right. Only `u64` can have its top bit set.
+            self.emit(Instr::IntToFloat {
+                dst: d,
+                src: s,
+                signed: *from != Ty::U64,
+            });
+            d
+        } else if from.is_float() && to.is_int() {
+            let d = self.new_vreg(IrTy::I64);
+            self.emit(Instr::FloatToInt {
+                dst: d,
+                src: s,
+                size: IrLowerer::mem_size_of(to),
+                signed: to.is_signed(),
+            });
+            d
+        } else if *from == Ty::F64 && *to == Ty::F32 {
+            let d = self.new_vreg(IrTy::F32);
+            self.emit(Instr::FloatCast {
+                dst: d,
+                src: s,
+                to_f32: true,
+            });
+            d
+        } else if *from == Ty::F32 && *to == Ty::F64 {
+            let d = self.new_vreg(IrTy::F64);
+            self.emit(Instr::FloatCast {
+                dst: d,
+                src: s,
+                to_f32: false,
+            });
+            d
+        } else if to.is_int() {
+            // From an integer, a `bool` or an address: cut to the target's width.
+            let d = self.new_vreg(IrTy::I64);
+            self.emit(Instr::Trunc {
+                dst: d,
+                src: s,
+                size: IrLowerer::mem_size_of(to),
+                signed: to.is_signed(),
+            });
+            d
+        } else {
+            if from.is_int() {
+                self.emit_alignment_check(s, to);
+            }
+            s
+        }
+    }
+
+    /// Work out an array's elements one at a time and write each at its place from `dst`: `element` gives
+    /// one, asked with where an array's is (from its start and the size of its elements). A short array
+    /// is written out, a long one is a loop. Of one of `ALL_FIRST` or fewer, every element is worked out
+    /// before any is written, whatever `dst` shares memory with; of a longer one each is written at once
+    /// (`elements_stay_put`).
+    fn each_element(&mut self, len: usize, to: &Ty, dst: VReg, element: &mut dyn FnMut(&mut Self, &dyn Fn(&mut Self, VReg, usize) -> VReg) -> VReg) {
+        let size = self.lowerer.prog.types.size_of(to);
+        if len <= WRITTEN_OUT {
+            let mut made = Vec::with_capacity(len);
+            for i in 0..len {
+                let at = |b: &mut Self, base: VReg, size: usize| {
+                    let dst = b.new_vreg(IrTy::I64);
+                    b.emit(Instr::AddImm { dst, src: base, imm: (i * size) as i64 });
+                    dst
+                };
+                made.push((i, element(self, &at)));
+                if len > ALL_FIRST || i + 1 == len {
+                    for (i, val) in made.drain(..) {
+                        let addr = self.new_vreg(IrTy::I64);
+                        self.emit(Instr::AddImm { dst: addr, src: dst, imm: (i * size) as i64 });
+                        self.emit(Instr::Store { addr, val, size: mem_size_of(to) });
+                    }
+                }
+            }
+            return;
+        }
+        let slot = self.new_slot(8, 8);
+        let place = |b: &mut Self| {
+            let at = b.new_vreg(IrTy::I64);
+            b.emit(Instr::SlotAddr { dst: at, slot });
+            at
+        };
+        let zero = self.new_vreg(IrTy::I64);
+        self.emit(Instr::ConstInt { dst: zero, val: 0 });
+        let addr = place(self);
+        self.emit(Instr::Store { addr, val: zero, size: MemSize::B8 });
+        let (head, turn, after) = (self.new_block(), self.new_block(), self.new_block());
+        self.set_term(Terminator::Jump(head));
+        self.cur_bb = head;
+        let (i, end, more) = (self.new_vreg(IrTy::I64), self.new_vreg(IrTy::I64), self.new_vreg(IrTy::I64));
+        let addr = place(self);
+        self.emit(Instr::Load { dst: i, addr, size: MemSize::B8, signed: true });
+        self.emit(Instr::ConstInt { dst: end, val: len as i64 });
+        self.emit(Instr::BinOp { dst: more, op: BinaryOp::Lt, lhs: i, rhs: end, ty: IrTy::I64, signed: true });
+        self.set_term(Terminator::Branch { cond: more, then_bb: turn, else_bb: after });
+        self.cur_bb = turn;
+        let at = |b: &mut Self, base: VReg, size: usize| {
+            let (by, dst) = (b.new_vreg(IrTy::I64), b.new_vreg(IrTy::I64));
+            b.emit(Instr::MulImm { dst: by, src: i, imm: size as i32 });
+            b.emit(Instr::BinOp { dst, op: BinaryOp::Add, lhs: base, rhs: by, ty: IrTy::I64, signed: false });
+            dst
+        };
+        let val = element(self, &at);
+        let to_addr = at(self, dst, size);
+        self.emit(Instr::Store { addr: to_addr, val, size: mem_size_of(to) });
+        let next = self.new_vreg(IrTy::I64);
+        self.emit(Instr::AddImm { dst: next, src: i, imm: 1 });
+        let addr = place(self);
+        self.emit(Instr::Store { addr, val: next, size: MemSize::B8 });
+        self.set_term(Terminator::Jump(head));
+        self.cur_bb = after;
     }
 
     /// Write `value`, of any type, to `addr`.
@@ -5268,7 +5546,7 @@ fn collect_steps(types: &TypeTable, ty: &Ty, offset: usize, out: &mut Vec<StepDe
         }
         Ty::Union(_) | Ty::ErrorUnion { .. } => out.push(step("Choice", Some(ty.clone()))),
         Ty::Interface(_) => out.push(step("Refused", None)),
-        Ty::Bool | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Ptr(_) | Ty::Fn { .. } => {
+        Ty::Bool | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. } => {
             out.push(step("Bytes", None))
         }
     }
@@ -5323,8 +5601,12 @@ fn describe_shape(types: &TypeTable, ty: &Ty) -> TypeDesc {
             d.base = Some((**base).clone());
             d
         }
-        Ty::Ptr(e) | Ty::Slice(e) => {
-            let mut d = TypeDesc::new(if matches!(ty, Ty::Ptr(_)) { "Pointer" } else { "Slice" });
+        Ty::Ptr(e) | Ty::Row(e) | Ty::Slice(e) => {
+            let mut d = TypeDesc::new(match ty {
+                Ty::Ptr(_) => "Pointer",
+                Ty::Row(_) => "Row",
+                _ => "Slice",
+            });
             d.elem = Some((**e).clone());
             d
         }
@@ -5347,7 +5629,7 @@ fn describe_shape(types: &TypeTable, ty: &Ty) -> TypeDesc {
             let kind = if s.overlay { "Overlay" } else if s.name.starts_with('(') { "Tuple" } else { "Record" };
             let mut d = TypeDesc::new(kind);
             // Each field's type as declared: a distinct one kept.
-            let declared = types.declared_fields.get(*id);
+            let declared = types.declared_fields.get(id);
             d.fields = s
                 .fields
                 .iter()
@@ -5365,13 +5647,12 @@ fn describe_shape(types: &TypeTable, ty: &Ty) -> TypeDesc {
             let u = &types.unions[*id];
             let mut d = TypeDesc::new("Choice");
             d.tag_size = types.tag_size(ty) as i64;
-            let declared = types.declared_payloads.get(*id);
             d.variants = u
                 .variants
                 .iter()
                 .enumerate()
                 .map(|(k, v)| {
-                    let tys = declared.and_then(|vs| vs.get(k)).unwrap_or(&v.payload_tys);
+                    let tys = types.declared_payloads.get(&(*id, k)).unwrap_or(&v.payload_tys);
                     VariantDesc {
                         name: v.name.clone(),
                         tag: v.tag,

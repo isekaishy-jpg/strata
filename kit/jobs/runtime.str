@@ -208,9 +208,9 @@ let ST_SETTLED: u8 = 5
 /// Where a body writes its result. Owned by the running thread until publication.
 up type Out = {
     value: u64 = 0,
-    payload: ?*u8 = null,
+    payload: ?^u8 = null,
     payload_bytes: i64 = 0,
-    payload_drop: ?fn(*u8, i64) = null,
+    payload_drop: ?fn(^u8, i64) = null,
 }
 
 /// Per-class figures since creation (all under the scheduler lock, so mutually consistent).
@@ -340,7 +340,7 @@ type Grp = {
     next: i32 = -1,           // free list
 }
 
-type DropItem = { p: ?*u8 = null, n: i64 = 0, f: ?fn(*u8, i64) = null }
+type DropItem = { p: ?^u8 = null, n: i64 = 0, f: ?fn(^u8, i64) = null }
 
 type Queue = {
     cv: sync.Cond = sync.Cond {},
@@ -367,9 +367,9 @@ up type Outcome = {
     status: Status = Status.Pending,
     code: i64 = 0,
     value: u64 = 0,
-    payload: ?*u8 = null,
+    payload: ?^u8 = null,
     payload_bytes: i64 = 0,
-    payload_drop: ?fn(*u8, i64) = null,
+    payload_drop: ?fn(^u8, i64) = null,
 }
 
 /// A handle to a group: plain data, valid only with the runtime that issued it.
@@ -467,7 +467,7 @@ up fn Exec.set_value(x: *Exec, v: u64) {
 
 /// Hands a payload to the result. Whoever takes the result owns it; if nobody does, `drop`
 /// runs once when the task is released (or the runtime is destroyed).
-up fn Exec.set_payload(x: *Exec, p: *u8, bytes: i64, drop: fn(*u8, i64)) {
+up fn Exec.set_payload(x: *Exec, p: ^u8, bytes: i64, drop: fn(^u8, i64)) {
     x.out.payload = p
     x.out.payload_bytes = bytes
     x.out.payload_drop = drop
@@ -486,7 +486,7 @@ up type Runtime = {
     queues: [3]Queue = [Queue {}; 3],
     eff: Effective = Effective {},
     cfg: Config,
-    recs: *Rec,
+    recs: ^Rec,
     rec_total: i64 = 0,
     class_base: [3]i64 = [0; 3],
     free_head: [3]i32 = [-1; 3],
@@ -508,19 +508,19 @@ up type Runtime = {
     cancelled: i64 = 0,
     scope_helpers: i64 = 0,
     scope_helpers_reclaimed: i64 = 0,
-    edges: *Edge,
+    edges: ^Edge,
     edge_cap: i64 = 0,
     edge_free: i32 = -1,
     edges_used: i64 = 0,
-    groups: *Grp,
+    groups: ^Grp,
     group_cap: i64 = 0,
     group_free: i32 = -1,
     groups_live: i64 = 0,
-    drops: *DropItem,              // payloads to drop once the lock is released
+    drops: ^DropItem,              // payloads to drop once the lock is released
     drop_len: i64 = 0,
-    free_stack: *i32,              // worklist for freeing chains without recursion
+    free_stack: ^i32,              // worklist for freeing chains without recursion
     // owner delivery
-    owner_ring: *i32,
+    owner_ring: ^i32,
     owner_cap: i64 = 0,
     owner_head: i64 = 0,
     owner_len: i64 = 0,            // published, waiting for `pump`
@@ -535,7 +535,7 @@ up type Runtime = {
     // metrics and trace
     cm: [3]ClassMetrics = [ClassMetrics {}; 3],
     lockm: LockMetrics = LockMetrics {},
-    trace: *TraceEvent,
+    trace: ^TraceEvent,
     trace_cap: i64 = 0,
     trace_head: i64 = 0,
     trace_len: i64 = 0,
@@ -897,7 +897,7 @@ fn flush_drops(rt: *Runtime) {
         rt.mu.unlock()
         let p = d.p
         let f = d.f
-        if p != null && f != null { f(p, d.n) }
+        if p != null && f != null { f(^p[0], d.n) }
     }
 }
 
@@ -985,7 +985,7 @@ fn worker_main(arg: *u8) -> u32 {
     let st = arg as *Start
     let rt = st.rt
     let qi = st.queue
-    mem.free_array[Start](rt.alloc, st, 1)
+    mem.destroy[Start](rt.alloc, st)
     WORKER_RT = rt
     WORKER_QUEUE = qi
     let q = &rt.queues[qi]
@@ -1036,7 +1036,7 @@ fn release_storage(rt: *Runtime) {
     if rt.group_cap > 0 { mem.free_array[Grp](alloc, rt.groups, rt.group_cap) }
     if rt.owner_cap > 0 { mem.free_array[i32](alloc, rt.owner_ring, rt.owner_cap) }
     mem.free_array[TraceEvent](alloc, rt.trace, if rt.trace_cap > 0 { rt.trace_cap } else { 1 as i64 })
-    mem.free_array[Runtime](alloc, rt, 1)
+    mem.destroy[Runtime](alloc, rt)
 }
 
 fn stop_and_join(rt: *Runtime) {
@@ -1048,11 +1048,11 @@ fn stop_and_join(rt: *Runtime) {
     rt.thread_count = 0
 }
 
-fn reserve_array[T](alloc: mem.Allocator, n: i64) -> *T ! StartError {
+fn reserve_array[T](alloc: mem.Allocator, n: i64) -> ^T ! StartError {
     if n <= 0 || n > 0x7FFFFFFFFFFFFFFF / sizeof(T) { return err(StartError.InvalidConfig) }
     let p = alloc.alloc((n * sizeof(T)) as u64, alignof(T) as u64)
     if p == null { return err(StartError.StartupFailed) }
-    return ok(p as *T)
+    return ok(p as ^T)
 }
 
 // Transfer ownership only after all tables exist. No workers can observe a partial runtime.
@@ -1064,7 +1064,7 @@ fn storage(alloc: mem.Allocator, cfg: Config, e: Effective) -> *Runtime ! StartE
     let no = if cfg.max_owner_backlog > 0 { cfg.max_owner_backlog } else { 1 as i64 }
     let nt = if cfg.trace_capacity > 0 { cfg.trace_capacity } else { 1 as i64 }
     let rt = try reserve_array[Runtime](alloc, 1)
-    errdefer mem.free_array[Runtime](alloc, rt, 1)
+    errdefer mem.destroy[Runtime](alloc, &rt[0])
     let recs = try reserve_array[Rec](alloc, total)
     errdefer mem.free_array[Rec](alloc, recs, total)
     let edges = try reserve_array[Edge](alloc, ne)
@@ -1078,7 +1078,7 @@ fn storage(alloc: mem.Allocator, cfg: Config, e: Effective) -> *Runtime ! StartE
     let ring = try reserve_array[i32](alloc, no)
     errdefer mem.free_array[i32](alloc, ring, no)
     let trace = try reserve_array[TraceEvent](alloc, nt)
-    rt.* = Runtime {
+    rt[0] = Runtime {
         alloc: alloc,
         id: atomic.fetch_add[u64](&NEXT_RUNTIME_ID, 1, atomic.Order.AcqRel),
         owner_thread: sync.thread_id(),
@@ -1093,7 +1093,7 @@ fn storage(alloc: mem.Allocator, cfg: Config, e: Effective) -> *Runtime ! StartE
         owner_ring: ring, owner_cap: no,
         trace: trace, trace_cap: cfg.trace_capacity,
     }
-    return ok(rt)
+    return ok(&rt[0])
 }
 
 /// Starts a runtime owned by the calling thread (its owner thread). Either every worker starts,
@@ -1133,10 +1133,10 @@ up fn Runtime.create(alloc: mem.Allocator, cfg: Config) -> *Runtime ! StartError
                 release_storage(rt)
                 return err(StartError.StartupFailed)
             }
-            st.* = Start { rt: rt, queue: qi }
+            st[0] = Start { rt: rt, queue: qi }
             let t = sync.spawn(worker_main, st as *u8)
             if t.handle == null {
-                mem.free_array[Start](alloc, st, 1)
+                mem.destroy[Start](alloc, &st[0])
                 stop_and_join(rt)
                 release_storage(rt)
                 return err(StartError.StartupFailed)
@@ -1468,7 +1468,7 @@ up fn Runtime.destroy(rt: *Runtime) -> bool {
         if r.state != ST_FREE {
             let p = r.out.payload
             let f = r.out.payload_drop
-            if p != null && f != null && !r.taken { f(p, r.out.payload_bytes) }
+            if p != null && f != null && !r.taken { f(^p[0], r.out.payload_bytes) }
         }
     }
     release_storage(rt)
@@ -2065,7 +2065,7 @@ type ScopeState = {
 
 fn scope_release(s: *ScopeState) {
     if atomic.fetch_sub[i64](&s.refs, 1, atomic.Order.AcqRel) == 1 {
-        mem.free_array[ScopeState](s.alloc, s, 1)
+        mem.destroy[ScopeState](s.alloc, s)
     }
 }
 
@@ -2202,7 +2202,7 @@ fn run_scope(rt: *Runtime, class: Class, s: *ScopeState, opts: ScopeOpts) -> Sco
 }
 
 fn new_scope(rt: *Runtime, kind: u8, ctx: *u8, n: i64) -> *ScopeState {
-    let s = mem.alloc_array[ScopeState](rt.alloc, 1)
+    let s = mem.create[ScopeState](rt.alloc)
     s.* = ScopeState { alloc: rt.alloc, kind: kind, ctx: ctx, n: n }
     return s
 }
@@ -2289,17 +2289,17 @@ up fn Runtime.join_with_owner(rt: *Runtime, class: Class, worker: fn(*u8), worke
 // Startup is the sole allocator during this test. Workers may free their own Start.
 test type Limited = { left: i64 }
 
-test fn Limited.alloc(a: *Limited, size: u64, align: u64) -> ?*u8 {
+test fn Limited.alloc(a: *Limited, size: u64, align: u64) -> ?^u8 {
     if a.left == 0 { return null }
     a.left -= 1
     return testing.alloc.alloc(size, align)
 }
 
-test fn Limited.resize(a: *Limited, p: *u8, old: u64, size: u64, align: u64) -> bool {
+test fn Limited.resize(a: *Limited, p: ^u8, old: u64, size: u64, align: u64) -> bool {
     return false
 }
 
-test fn Limited.free(a: *Limited, p: *u8, size: u64, align: u64) {
+test fn Limited.free(a: *Limited, p: ^u8, size: u64, align: u64) {
     testing.alloc.free(p, size, align)
 }
 

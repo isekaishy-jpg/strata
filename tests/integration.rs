@@ -87,7 +87,7 @@ up fn main() -> i64 {
 
     let utf8 = "映"
     var wide: [2]u16 = [0, 0]
-    assert(w.MultiByteToWideChar(w.CP_UTF8, 0, utf8.ptr, utf8.len as i32, &wide[0], 2) == 1)
+    assert(w.MultiByteToWideChar(w.CP_UTF8, 0, utf8.ptr, utf8.len as i32, ^wide[0], 2) == 1)
     assert(wide[0] == 0x6620)
 
     let event = w.CreateEventW(null, 1, 0, null)
@@ -138,8 +138,8 @@ up fn main() -> i64 {
     let key = properties.DEVPKEY_NAME
     assert(key.fmtid.data1 == 0xb725f130 && key.fmtid.data4[7] == 0xac && key.pid == 10)
     assert((base.INVALID_HANDLE_VALUE as i64) == -1)
-    assert(text.lstrlenW(&controls.WC_BUTTONW[0]) == 6)
-    assert(text.lstrlenA(&controls.WC_BUTTONA[0]) == 6)
+    assert(text.lstrlenW(^controls.WC_BUTTONW[0]) == 6)
+    assert(text.lstrlenA(^controls.WC_BUTTONA[0]) == 6)
     return 0
 }
 "#,
@@ -161,7 +161,7 @@ up fn main() -> i64 {
     var size: u32 = 0
     printers.GetDefaultPrinterW(null, &size)
     var bytes: [8]u8 = [0; 8]
-    assert(identity.RtlGenRandom(&bytes[0], 8))
+    assert(identity.RtlGenRandom(^bytes[0], 8))
     return 0
 }
 "#).unwrap();
@@ -1801,7 +1801,7 @@ up fn main() -> i64 {
     n +%= 200
     p(n as i64)
     var word: u32 = 0x11223344
-    let bytes = &word as *u8
+    let bytes = &word as ^u8
     bytes[0] = 0xFF
     p(word as i64)
     word += 1
@@ -2827,6 +2827,136 @@ up fn main() -> i64 {
             "fn narrow(v: u8) -> u8 {{\n    return v\n}}\n\nup fn main() -> i64 {{\n    {line}\n    return 0\n}}\n"
         );
         let message = check_snippet_error(&format!("literal_rejected_{i}"), &src);
+        assert!(message.contains(wanted), "`{line}` gave: {message}");
+    }
+}
+
+#[test]
+fn test_a_number_with_no_type_of_its_own_is_refused_where_it_does_not_fit() {
+    // Kept in Rust: each must not build. What does is in `tests/untyped.str`.
+    let top = "let N = 300\nlet S: f64 = 0.5\nlet P = 2.5\ntype V = [3]f32\nfn V.first(v: V) -> f32 { return v[0] }\n";
+    for (i, (line, wanted)) in [
+        ("let x: u8 = N", "`N` is 300, which does not fit in `u8`, which holds 0 to 255"),
+        ("let x: f32 = 1.0\n    let y = x * S", "operator '*' type mismatch: f32 vs f64"),
+        ("let x: i32 = 1\n    let y = P * x", "operator '*' type mismatch: f64 vs i32"),
+        ("let n = 3\n    let x: i32 = 1 + n", "type mismatch"),
+        ("let v: V = [1.0, 2.0, 3.0]\n    let x = v.first()", "`V` is only another name for `[3]f32`: for a type of its own, with methods, write `type V = distinct [3]f32`"),
+        ("let v: [3]f32 = [1.0, 2.0, 3.0]\n    let x = v as [2]f64", "cannot cast [3]f32 to [2]f64"),
+        ("let v: [2]bool = [true, false]\n    let x = v as [2]i32", "cannot cast [2]bool to [2]i32"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let message = check_snippet_error(&format!("untyped_rejected_{i}"), &format!("{top}\nup fn main() -> i64 {{\n    {line}\n    return 0\n}}\n"));
+        assert!(message.contains(wanted), "`{line}` gave: {message}");
+    }
+}
+
+#[test]
+fn test_arithmetic_on_arrays_is_refused_where_it_means_nothing() {
+    // Kept in Rust: each must not build. What does is in `tests/arrays_of_numbers.str`.
+    let top = "use std.math\ntype V = distinct [3]f32\nfn mine(x: f64) -> f64 { return x + math.PI }\nlet M: [2][2]f32 = [[1.0, 2.0], [3.0, 4.0]]\n";
+    for (i, (line, wanted)) in [
+        ("let x = M * M", "operator '*' is for arrays of numbers, and [2][2]f32 is an array of arrays; the product of a matrix and a matrix or a vector is `math.mul(a, b)`"),
+        ("let x = M + M", "operator '+' is for arrays of numbers, and [2][2]f32 is an array of arrays"),
+        ("let x = [1.0, 2.0] + [1.0, 2.0, 3.0]", "operator '+' type mismatch: [2]f64 vs [3]f64"),
+        ("let x = [1, 2] * [1.0, 2.0]", "operator '*' type mismatch: [2]i64 vs [2]f64"),
+        ("let n: i32 = 3\n    let x = [1, 2] * n", "operator '*' type mismatch: [2]i64 vs i32"),
+        ("let x = [1.0, 2.0] < [3.0, 4.0]", "operator '<' does not compare arrays ([2]f64); compare their elements"),
+        ("let x = [1.0, 2.0] % 2.0", "operator '%' requires integer operands, found [2]f64"),
+        ("let x = [1.0, 2.0] +% 2.0", "operator '+%' requires integer operands, found [2]f64"),
+        ("let x = [true, false] & [true, true]", "operator '&' requires integer operands, found [2]bool"),
+        ("let x = [1, 2] / 0", "division by zero: the divisor is always 0"),
+        ("let x = [1, 2] << 64", "shift amount 64 is out of range for `i64`"),
+        ("let v: V = [1.0, 2.0, 3.0]\n    let a: [3]f32 = [1.0, 2.0, 3.0]\n    let x = v + a", "operator '+' type mismatch: V vs [3]f32"),
+        ("let v = [1.0, 2.0]\n    let x = v.z", "`z` is past the end of [2]f64, which has 2 elements"),
+        ("let v = [1.0, 2.0]\n    let x = v.xg", "`xg` mixes the letters of a place, `x y z w`, and of a colour, `r g b a`"),
+        ("let v = [1.0, 2.0, 3.0, 4.0, 5.0]\n    let x = v.xy", "letters name the elements of an array of two, three or four numbers"),
+        ("let x = M.x", "letters name the elements of an array of two, three or four numbers"),
+        ("let v = [1.0, 2.0]\n    let x = v.width", "cannot access field 'width' on type [2]f64"),
+        ("var v = [1.0, 2.0]\n    v.xx = [1.0, 2.0]", "cannot assign to `xx`: `x` is in it twice"),
+        ("let v = [1.0, 2.0]\n    v.yx = [1.0, 2.0]", "cannot assign to part of immutable binding 'v'"),
+        ("var v = [1.0, 2.0]\n    v.yx = [1.0, 2.0, 3.0]", "assignment type mismatch: expected [2]f64, found [3]f64"),
+        ("let v: [2]f32 = [1.0, 2.0]\n    let x = math.sin(v)", "argument 1 type mismatch: expected f64 or [2]f64, found [2]f32"),
+        ("let x = math.min_f64([1.0, 2.0], [1.0, 2.0, 3.0])", "argument 2 type mismatch: expected f64 or [2]f64, found [3]f64"),
+        ("let x = math.ldexp([1.0, 2.0], 3)", "argument 1 type mismatch: expected f64, found [2]f64"),
+        ("let x = math.frexp([1.0, 2.0])", "argument 1 type mismatch: expected f64, found [2]f64"),
+        ("let x = mine([1.0, 2.0])", "argument 1 type mismatch: expected f64, found [2]f64"),
+        ("let x = math.sin(M)", "argument 1 type mismatch: expected f64, found [2][2]f32"),
+        ("var v = [1.0, 2.0]\n    v *= [1.0, 2.0, 3.0]", "operator '*' type mismatch: [2]f64 vs [3]f64"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let message = check_snippet_error(&format!("arrays_rejected_{i}"), &format!("{top}\nup fn main() -> i64 {{\n    {line}\n    return 0\n}}\n"));
+        assert!(message.contains(wanted), "`{line}` gave: {message}");
+    }
+}
+
+#[test]
+fn test_a_pointer_to_one_thing_and_a_row_are_not_mixed_up() {
+    // Kept in Rust: each must not build. What does is in `tests/pointers.str`.
+    let top = "type V3 = distinct [3]f32\ntype R = { n: i64, v: [3]f32 }\nfn row(p: ^f32) -> f32 { return p[0] }\nfn one(p: *f32) -> f32 { return p.* }\nfn rows(p: ^[3]f32) -> f32 { return p[1][0] }\nfn first[T](p: ^T) -> T { return p[0] }";
+    let cases = [
+        // A `*` does not step: there is nothing in a number or a record to count.
+        ("var x: f32 = 1.0\n    let p = &x\n    let y = p[1]", "`p` points to one f32, so there is nothing to count along; a pointer into a row of them is a `^f32`"),
+        ("var r = R { n: 1, v: [0.0; 3] }\n    let p = &r\n    let y = p[1].n", "`p` points to one R, so there is nothing to count along"),
+        ("var x: f32 = 1.0\n    let p = &x\n    let s = p[0..1]", "`p` points to one f32"),
+        ("var x: f32 = 1.0\n    let p = &x\n    let q = ^p[1]", "`p` points to one f32"),
+        // One is not given for the other.
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let y = row(&a[0])", "expected ^f32, found *f32; a `*` is to one thing, and a `^` is into a row of them: `^a[i]` is the row that starts at an item"),
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let y = one(^a[0])", "expected *f32, found ^f32; a `^` is into a row, and a `*` is to one thing: `&p[i]` is one item of it"),
+        // One array where a row of them is wanted would be read past its end.
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let y = rows(&a)", "expected ^[3]f32, found *[3]f32; a `*` is to one thing"),
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let y = first(&a[0])", "expected ^f32, found *f32"),
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p: ?*f32 = a[0..].ptr", "expected ?*f32, found ^f32"),
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let y = ^a[0] == &a[0]", "type mismatch"),
+        // A row is made of what is in one.
+        ("var x: f32 = 1.0\n    let p = ^x", "`x` is not an item of a row, which `^` needs, as in `^a[i]`; `&x` is a pointer to it alone"),
+        ("var r = R { n: 1, v: [0.0; 3] }\n    let p = ^r.n", "`r.n` is not an item of a row"),
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = ^a[4]", "4 is past the end of an array of 3 elements"),
+        // It has no whole, no fields and no length.
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = ^a[0]\n    let y = p.*", "a ^f32 is a row: its first item is `p[0]`"),
+        ("var a: [2]R = [R { n: 1, v: [0.0; 3] }; 2]\n    let p = ^a[0]\n    let y = p.n", "a ^R is a row, which has no 'n'; its first item is `p[0]`"),
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = ^a[0]\n    let y = p.len", "a ^f32 is a row, which has no 'len'"),
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = ^a[0]\n    let y = p[1..]", "a row does not know where it ends"),
+        // Each thing is written one way.
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = &a\n    let y = p.*[1]", "brackets go through a pointer without the `.*`: write `p[..]`"),
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = &a\n    let y = p.*.x", "a dot goes through a pointer without the `.*`: write `p.x`"),
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = &a\n    p.*.xy = [1.0, 2.0]", "write `p.xy`"),
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = &a\n    let y = p.*.len", "write `p.len`"),
+        ("var r = R { n: 1, v: [0.0; 3] }\n    let p = &r\n    let y = p.*.n", "write `p.n`"),
+        // An index written out is checked through the pointer as it is on the array.
+        ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = &a\n    let y = p[3]", "index 3 is out of bounds for an array of 3 elements"),
+    ];
+    for (i, (line, wanted)) in cases.iter().enumerate() {
+        let message = check_snippet_error(&format!("pointers_rejected_{i}"), &format!("{top}\nup fn main() -> i64 {{\n    {line}\n    return 0\n}}\n"));
+        assert!(message.contains(wanted), "case {i} `{line}`: wanted `{wanted}`, got: {message}");
+    }
+}
+
+#[test]
+fn test_rows_are_formatted_as_they_are_written() {
+    let source = "fn f(p: ^u8, q: ?^?*[4]u8) -> ^[3]f32 {\n    let a = ^s.items[i + 1]\n    let b = ^p[0] as ^u16\n    let c = x ^ y\n    return ^a[0]\n}\n";
+    let once = strata::fmt::format_source(source, "rows.str").expect("it parses");
+    assert_eq!(once, source);
+}
+
+#[test]
+fn test_a_generic_function_that_does_not_check_is_refused_every_time() {
+    // BUG 385. Kept in Rust: each must not build. The first reading of an argument failed unseen, and the
+    // second found the function there, with nothing in it.
+    let top = "fn bad[T](x: T) -> T { return nope(x) }\nfn empty[T](x: T) -> T { if x == x { return x } }\nfn first[T](x: T, y: T) -> T { return x }\nfn one[T](x: T) -> T { return x }\n";
+    for (i, (line, wanted)) in [
+        ("let x = first(bad(3), bad(4))", "undefined symbol 'nope'"),
+        ("let x = one(bad(3))", "undefined symbol 'nope'"),
+        ("let x = first(empty(3), empty(4))", "return"),
+        ("let x = one(one(bad(2.5)))", "undefined symbol 'nope'"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let message = check_snippet_error(&format!("bug385_{i}"), &format!("{top}\nup fn main() -> i64 {{\n    {line}\n    return 0\n}}\n"));
         assert!(message.contains(wanted), "`{line}` gave: {message}");
     }
 }
@@ -4969,7 +5099,7 @@ up fn main() -> i64 {
         seq: 9876543210,
         flags: 0x55,
     }
-    let raw = (&p) as *u8
+    let raw = (&p) as ^u8
     io.println_i64(sizeof(Packet))
     io.println_i64(alignof(Packet))
     io.println_i64(offsetof(Packet, port))
@@ -6799,7 +6929,7 @@ fn test_cli_version_flag() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), format!("strata {}", env!("CARGO_PKG_VERSION")));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.3");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.4");
 }
 
 #[test]
@@ -7149,18 +7279,18 @@ fn test_variadic_extern_calls() {
     let src = r#"use std.io
 use std.str
 
-extern "user32.dll" fn wsprintfA(out: *u8, fmt: *u8, ...) -> i32
+extern "user32.dll" fn wsprintfA(out: ^u8, fmt: ^u8, ...) -> i32
 
 up fn main() -> i64 {
     var buf: [128]u8 = [0; 128]
     // 3 args (all in registers: RCX, RDX, R8, R9)
-    let n1 = wsprintfA(&buf[0], "val=%d".ptr, 42 as i32)
+    let n1 = wsprintfA(^buf[0], "val=%d".ptr, 42 as i32)
     assert(n1 == 6)
     assert(str.eq(buf[0..6], "val=42"))
 
     // 6 args (spills onto Win64 stack slots [rsp+32], [rsp+40])
     let n2 = wsprintfA(
-        &buf[0],
+        ^buf[0],
         "%s:%d+%d=%d".ptr,
         "sum".ptr,
         10 as i32,
@@ -7182,7 +7312,7 @@ up fn main() -> i64 {
     let f1 = strata::fmt::format_source(src, "varargs.str").expect("fmt1");
     let f2 = strata::fmt::format_source(&f1, "varargs.str").expect("fmt2");
     assert_eq!(f1, f2);
-    assert!(f1.contains("wsprintfA(out: *u8, fmt: *u8, ...) -> i32"));
+    assert!(f1.contains("wsprintfA(out: ^u8, fmt: ^u8, ...) -> i32"));
 }
 
 #[test]
@@ -10217,7 +10347,7 @@ fn bug34_nested_source(kind: &str, levels: usize) -> String {
         "neg" => format!("    let x: i64 = 7\n    let y = {}x\n    return y\n", "-".repeat(levels)),
         "deref" => {
             return format!(
-                "type N = {{ f: *N, v: i64 }}\nup fn main() -> i64 {{\n    // `f` is set to `n` itself before any read; until then it only has to be a pointer.\n    var n = N {{ f: alignof(N) as *N, v: 3 }}\n    n.f = &n\n    return n{}.v\n}}\n",
+                "type N = {{ f: **N, v: i64 }}\nup fn main() -> i64 {{\n    // `f` is set to lead back to `n` before any read; until then it only has to be a pointer.\n    var n = N {{ f: alignof(N) as **N, v: 3 }}\n    var p = &n\n    n.f = &p\n    return n{}.v\n}}\n",
                 ".f.*".repeat(levels)
             );
         }
@@ -14915,7 +15045,7 @@ fn test_running_out_of_stack_is_reported() {
     assert!(err.contains("error: the program ran out of stack on its main thread (stack overflow)"), "{err}");
     let (code, _, err) = build_and_run(
         "overflow_thread",
-        &format!("use std.sync\n{deep}fn worker(p: *u8) -> u32 {{\n    return sum(T[0..T.len], 0) as u32\n}}\nup fn main() -> i64 {{\n    (sync.spawn(worker, \"\".ptr)).join()\n    return 0\n}}\n"),
+        &format!("use std.sync\n{deep}fn worker(p: *u8) -> u32 {{\n    return sum(T[0..T.len], 0) as u32\n}}\nup fn main() -> i64 {{\n    (sync.spawn(worker, \"\".ptr as *u8)).join()\n    return 0\n}}\n"),
         false,
     );
     assert_eq!(code, STATUS_STACK_OVERFLOW, "{err}");
@@ -14924,7 +15054,7 @@ fn test_running_out_of_stack_is_reported() {
     // A thread given room for it finishes the same work.
     let (code, out, err) = build_and_run(
         "overflow_room",
-        &format!("use std.io\nuse std.sync\n{deep}var RESULT: i64 = 0\nfn worker(p: *u8) -> u32 {{\n    RESULT = sum(T[0..T.len], 0)\n    return 0\n}}\nup fn main() -> i64 {{\n    (sync.spawn_with_stack(worker, \"\".ptr, 256 * 1024 * 1024)).join()\n    io.println_i64(RESULT)\n    return 0\n}}\n"),
+        &format!("use std.io\nuse std.sync\n{deep}var RESULT: i64 = 0\nfn worker(p: *u8) -> u32 {{\n    RESULT = sum(T[0..T.len], 0)\n    return 0\n}}\nup fn main() -> i64 {{\n    (sync.spawn_with_stack(worker, \"\".ptr as *u8, 256 * 1024 * 1024)).join()\n    io.println_i64(RESULT)\n    return 0\n}}\n"),
         false,
     );
     assert_eq!((code, out.as_str()), (0, "2000000\n"), "{err}");
@@ -16816,12 +16946,12 @@ fn test_constants_keep_null_and_empty_pointers() {
     // (BUGS.md 187).
     let (code, out) = compile_and_run_snippet(
         "constant_empty_pointers",
-        "use std.vec\nuse std.mem\ntype Ring = { slots: *i64, used: i64 }\nfn empty_ring() -> Ring { return Ring { slots: alignof(i64) as *i64, used: 0 } }\nvar S: []i64 = mem.view[i64](null, 0)\nvar R: Ring = empty_ring()\nup fn main() -> i64 {\n    var v = vec.Vec.new[i64](&mem.heap)\n    v.push(4)\n    v.push(5)\n    if R.slots as u64 != alignof(i64) as u64 { return 1 }\n    R = Ring { slots: v.ptr, used: v.len }\n    return R.slots[0] - 2 + v.ptr[1] + S.len + R.used - 2\n}\n",
+        "use std.vec\nuse std.mem\ntype Ring = { slots: ^i64, used: i64 }\nfn empty_ring() -> Ring { return Ring { slots: alignof(i64) as ^i64, used: 0 } }\nvar S: []i64 = mem.view[i64](null, 0)\nvar R: Ring = empty_ring()\nup fn main() -> i64 {\n    var v = vec.Vec.new[i64](&mem.heap)\n    v.push(4)\n    v.push(5)\n    if R.slots as u64 != alignof(i64) as u64 { return 1 }\n    R = Ring { slots: v.ptr, used: v.len }\n    return R.slots[0] - 2 + v.ptr[1] + S.len + R.used - 2\n}\n",
     );
     assert_eq!(code, 7, "{out}");
     let msg = check_snippet_error(
         "constant_optional_address",
-        "fn first() -> ?*u8 { return \"abc\".ptr }\nlet P: ?*u8 = first()\nup fn main() -> i64 { return 0 }\n",
+        "fn first() -> ?^u8 { return \"abc\".ptr }\nlet P: ?^u8 = first()\nup fn main() -> i64 { return 0 }\n",
     );
     assert!(msg.contains("an address into compile-time memory"), "{msg}");
 }
@@ -16833,7 +16963,7 @@ fn test_empty_views_free_and_grow_safely() {
     // allocation): freeing it does nothing, and growing it allocates.
     let (code, out) = compile_and_run_snippet(
         "empty_views",
-        "use std.mem\nup fn main() -> i64 {\n    let none: ?*i64 = null\n    let empty = mem.view(none, 0)\n    if empty.len != 0 { return 1 }\n    mem.heap_free(empty.ptr as *u8)\n    let grown = mem.heap_realloc(empty.ptr as *u8, 64) as *i64\n    grown[7] = 7\n    let v = grown[7]\n    mem.heap_free(grown as *u8)\n    return v\n}\n",
+        "use std.mem\nup fn main() -> i64 {\n    let none: ?^i64 = null\n    let empty = mem.view(none, 0)\n    if empty.len != 0 { return 1 }\n    mem.heap_free(empty.ptr as ^u8)\n    let grown = mem.heap_realloc(empty.ptr as ^u8, 64) as ^i64\n    grown[7] = 7\n    let v = grown[7]\n    mem.heap_free(grown as ^u8)\n    return v\n}\n",
     );
     assert_eq!(code, 7, "{out}");
 }
@@ -16856,9 +16986,9 @@ fn test_escape_check_follows_values() {
         ("array_view", "fn f() -> []i64 {\n    var x: [3]i64 = [1, 2, 3]\n    let s = x[0..2]\n    return s\n}\nup fn main() -> i64 { return f().len }\n", local),
         ("to_global", "var G: ?*i64 = null\nfn f() {\n    var x: i64 = 1\n    G = &x\n}\nup fn main() -> i64 {\n    f()\n    return 0\n}\n", "cannot store a pointer to local variable 'x' in a global"),
         ("to_caller", "fn f(out: *(*i64)) {\n    var x: i64 = 1\n    out.* = &x\n}\nup fn main() -> i64 {\n    var y: i64 = 0\n    var q = &y\n    f(&q)\n    return q.*\n}\n", "where the caller can reach it through a parameter"),
-        ("local_arena", "use std.mem\nfn f() -> *u8 {\n    var x = mem.Arena.pages(64)\n    return mem.alloc_bytes(&x, 8)\n}\nup fn main() -> i64 { return f()[0] as i64 }\n", "memory owned by local 'x'"),
+        ("local_arena", "use std.mem\nfn f() -> ^u8 {\n    var x = mem.Arena.pages(64)\n    return mem.alloc_bytes(&x, 8)\n}\nup fn main() -> i64 { return f()[0] as i64 }\n", "memory owned by local 'x'"),
         // An arena takes its blocks inside later calls: the local comes to own them there.
-        ("local_arena_filled", "use std.mem\nfn f() -> ?*u8 {\n    var x = mem.Arena.pages(64)\n    return x.alloc(8, 8)\n}\nup fn main() -> i64 { return 0 }\n", "memory owned by local 'x'"),
+        ("local_arena_filled", "use std.mem\nfn f() -> ?^u8 {\n    var x = mem.Arena.pages(64)\n    return x.alloc(8, 8)\n}\nup fn main() -> i64 { return 0 }\n", "memory owned by local 'x'"),
         ("collection_view", "use std.vec\nuse std.mem\nfn f() -> []i64 {\n    var x = vec.Vec.new[i64](&mem.heap)\n    x.push(1)\n    return x.slice()\n}\nup fn main() -> i64 { return f().len }\n", "memory owned by local 'x'"),
     ] {
         let msg = check_snippet_error(name, src);
@@ -16991,7 +17121,7 @@ fn test_allocators_meet_the_contract() {
     let src = r#"use std.io
 use std.mem
 
-fn aligned(p: ?*u8, align: u64) -> bool {
+fn aligned(p: ?^u8, align: u64) -> bool {
     return p != null && (p as u64) % align == 0
 }
 
@@ -18330,7 +18460,7 @@ up fn main() -> i64 {
         let (code, out, err) = build_and_run("choices_as_lists", src, debug);
         assert_eq!(
             (code, out.as_str()),
-            (0, "3 16 6\n0:A=1 1:B=7 2:Bee=8 \nB Bee null null null record B mine\n"),
+            (0, "3 17 6\n0:A=1 1:B=7 2:Bee=8 \nB Bee null null null record B mine\n"),
             "debug {debug}: {err}"
         );
     }
@@ -18729,7 +18859,7 @@ type C = { x: [208]u8 }
 type D = { x: [223]u8 }
 type E = { x: [1017]u8 }
 
-fn check(p: *u8, n: i64, want: u8) -> bool {
+fn check(p: ^u8, n: i64, want: u8) -> bool {
     loop i in 0..n { if p[i] != want { return false } }
     return true
 }
@@ -18737,29 +18867,29 @@ fn check(p: *u8, n: i64, want: u8) -> bool {
 up fn main() -> i64 {
     var a: [3]A = [A { x: [1; 129] }, A { x: [2; 129] }, A { x: [3; 129] }]
     a[1] = a[0]
-    if !check(&a[0].x[0], 129, 1) || !check(&a[1].x[0], 129, 1) || !check(&a[2].x[0], 129, 3) { return 1 }
+    if !check(^a[0].x[0], 129, 1) || !check(^a[1].x[0], 129, 1) || !check(^a[2].x[0], 129, 3) { return 1 }
     a[1] = A { x: [0; 129] }
-    if !check(&a[0].x[0], 129, 1) || !check(&a[1].x[0], 129, 0) || !check(&a[2].x[0], 129, 3) { return 2 }
+    if !check(^a[0].x[0], 129, 1) || !check(^a[1].x[0], 129, 0) || !check(^a[2].x[0], 129, 3) { return 2 }
     var b: [3]B = [B { x: [1; 151] }, B { x: [2; 151] }, B { x: [3; 151] }]
     b[1] = b[2]
-    if !check(&b[0].x[0], 151, 1) || !check(&b[1].x[0], 151, 3) || !check(&b[2].x[0], 151, 3) { return 3 }
+    if !check(^b[0].x[0], 151, 1) || !check(^b[1].x[0], 151, 3) || !check(^b[2].x[0], 151, 3) { return 3 }
     b[1] = B { x: [0; 151] }
-    if !check(&b[0].x[0], 151, 1) || !check(&b[1].x[0], 151, 0) || !check(&b[2].x[0], 151, 3) { return 4 }
+    if !check(^b[0].x[0], 151, 1) || !check(^b[1].x[0], 151, 0) || !check(^b[2].x[0], 151, 3) { return 4 }
     var c: [3]C = [C { x: [1; 208] }, C { x: [2; 208] }, C { x: [3; 208] }]
     c[1] = c[0]
-    if !check(&c[1].x[0], 208, 1) || !check(&c[2].x[0], 208, 3) { return 5 }
+    if !check(^c[1].x[0], 208, 1) || !check(^c[2].x[0], 208, 3) { return 5 }
     c[1] = C { x: [0; 208] }
-    if !check(&c[0].x[0], 208, 1) || !check(&c[1].x[0], 208, 0) || !check(&c[2].x[0], 208, 3) { return 6 }
+    if !check(^c[0].x[0], 208, 1) || !check(^c[1].x[0], 208, 0) || !check(^c[2].x[0], 208, 3) { return 6 }
     var d: [3]D = [D { x: [1; 223] }, D { x: [2; 223] }, D { x: [3; 223] }]
     d[1] = d[2]
-    if !check(&d[0].x[0], 223, 1) || !check(&d[1].x[0], 223, 3) { return 7 }
+    if !check(^d[0].x[0], 223, 1) || !check(^d[1].x[0], 223, 3) { return 7 }
     d[1] = D { x: [0; 223] }
-    if !check(&d[0].x[0], 223, 1) || !check(&d[1].x[0], 223, 0) || !check(&d[2].x[0], 223, 3) { return 8 }
+    if !check(^d[0].x[0], 223, 1) || !check(^d[1].x[0], 223, 0) || !check(^d[2].x[0], 223, 3) { return 8 }
     var e: [3]E = [E { x: [1; 1017] }, E { x: [2; 1017] }, E { x: [3; 1017] }]
     e[1] = e[0]
-    if !check(&e[1].x[0], 1017, 1) || !check(&e[2].x[0], 1017, 3) { return 9 }
+    if !check(^e[1].x[0], 1017, 1) || !check(^e[2].x[0], 1017, 3) { return 9 }
     e[1] = E { x: [0; 1017] }
-    if !check(&e[0].x[0], 1017, 1) || !check(&e[1].x[0], 1017, 0) || !check(&e[2].x[0], 1017, 3) { return 10 }
+    if !check(^e[0].x[0], 1017, 1) || !check(^e[1].x[0], 1017, 0) || !check(^e[2].x[0], 1017, 3) { return 10 }
     io.println("ok")
     return 0
 }
@@ -18781,7 +18911,7 @@ fn test_bug211_a_record_literal_stores_none_of_its_zero_defaults() {
     let src = r#"use std.mem
 type R = { a: i64 = 0, b: i64 = 0, c: ?*u8 = null, d: bool = false, e: f64 = 0.0, f: i64 = 5, alloc: mem.Allocator }
 up fn main() -> i64 {
-    let p = mem.alloc_array[R](&mem.heap, 1)
+    let p = mem.create[R](&mem.heap)
     p.* = R { b: 0, alloc: &mem.heap }
     return p.f
 }
@@ -19184,7 +19314,7 @@ fn test_m308_debug_builds_check_the_heap_casts_and_tags_and_show_the_stack() {
     let dir = locate_test_dir("m308_checks");
     let src = "use std.env\nuse std.mem\nuse std.str\n\n\
         type K = | A | B | C\n\n\
-        fn release(p: *u8, n: i64) {\n    mem.free_array[u8](&mem.heap, p, n)\n}\n\n\
+        fn release(p: ^u8, n: i64) {\n    mem.free_array[u8](&mem.heap, p, n)\n}\n\n\
         fn name(k: *K) -> i64 {\n    match k.* {\n        K.A => { return 1 }\n        K.B => { return 2 }\n        K.C => { return 3 }\n    }\n}\n\n\
         up fn main() -> i64 {\n    var args = env.args(&mem.heap)\n    let what = args.slice()[1]\n\
             let p = mem.alloc_bytes(&mem.heap, 16)\n\
@@ -19925,9 +20055,9 @@ fn test_m316_a_run_can_be_a_mutant_and_tests_report_what_they_reach() {
     let src = "test use std.testrun\n\n\
         test var points: [8]u8 = [0; 8]\n\
         test var many: [100000]u8 = [0; 100000]\n\n\
-        test fn record(p: i64) {\n    testrun.reached = &points[0]\n    testrun.reached_count = 8\n    points[p] = 1\n}\n\n\
+        test fn record(p: i64) {\n    testrun.reached = ^points[0]\n    testrun.reached_count = 8\n    points[p] = 1\n}\n\n\
         test \"reaches two and five\" {\n    record(2)\n    record(5)\n}\n\n\
-        test \"reaches a third of many\" {\n    testrun.reached = &many[0]\n    testrun.reached_count = 100000\n    \
+        test \"reaches a third of many\" {\n    testrun.reached = ^many[0]\n    testrun.reached_count = 100000\n    \
         loop i in 0..100000 {\n        if i % 3 == 0 { many[i] = 1 }\n    }\n}\n\n\
         test \"is the mutant asked for\" {\n    assert(testrun.mutant == 3)\n}\n";
     fs::write(dir.join("room.str"), src).unwrap();
@@ -20629,7 +20759,7 @@ fn test_m350_buffered_output_and_fast_std() {
             loop i in 0..5 {\n        io.write_i64(&out, i * 1000)\n        let _ = out.write_str(\",\")\n    }\n\
             if sb.len() != 16 { return 1 }\n    out.flush()\n    if !str.eq(sb.as_str(), \"0,1000,2000,3000,4000,\") { return 2 }\n\
             let a = mem.heap_alloc(203)\n    let b = mem.heap_alloc(203)\n    loop i in 0..203 { a[i] = (i * 31 % 127) as u8 }\n\
-            mem.copy_bytes(&b[3], &a[3], 199)\n    if !str.eq(a[3..202], b[3..202]) { return 3 }\n\
+            mem.copy_bytes(^b[3], ^a[3], 199)\n    if !str.eq(a[3..202], b[3..202]) { return 3 }\n\
             b[150] ^= 1\n    if str.eq(a[3..202], b[3..202]) || !utf8.is_valid(a[0..203]) { return 4 }\n\
             a[200] = 0xC3\n    if utf8.is_valid(a[0..202]) { return 5 }\n\
             var m = map.StrMap.new[i64](&mem.heap, 4)\n    defer m.free()\n    let _ = m.insert(\"one long key past eight bytes\", 1)\n    let _ = m.insert(\"two\", 2)\n\
@@ -21110,7 +21240,7 @@ fn test_bug355_a_stack_names_the_line_of_code_after_a_check() {
         format!(
             "use std.io\nuse std.mem\n\nfn shallow(x: u8) -> i64 {{\n    panic(\"stopped\")\n}}\n\n\
              fn deep(x: u8) -> i64 {{\n    var s: i64 = 0\n    loop i in 0..3 {{ s += i }}\n    if x == 7 {{ panic(\"stopped\") }}\n    return s\n}}\n\n\
-             fn main() {{\n    let p = mem.heap_alloc(8)\n    p.* = 7\n    io.println(\"a\")\n    let v = {callee}(p.*)\n    io.println(\"b\")\n}}\n"
+             fn main() {{\n    let p = mem.heap_alloc(8)\n    p[0] = 7\n    io.println(\"a\")\n    let v = {callee}(p[0])\n    io.println(\"b\")\n}}\n"
         )
     };
     for (callee, inside) in [("shallow", 5), ("deep", 11)] {
@@ -21615,18 +21745,18 @@ fn main() {
     fmt.println("fill: {} {} {} {} {:x} {:x}", total, wsum, ssum, one[0], three[0], three[2])
 
     let n: i64 = 1000
-    let recs = mem.heap_alloc((n * sizeof(Rec)) as u64) as *Rec
-    let nests = mem.heap_alloc((n * sizeof(Nest)) as u64) as *Nest
+    let recs = mem.heap_alloc((n * sizeof(Rec)) as u64) as ^Rec
+    let nests = mem.heap_alloc((n * sizeof(Nest)) as u64) as ^Nest
     loop i in 0..n {
         recs[i] = Rec { id: i, a: [i; 14], tag: (i % 200) as u8 }
         nests[i] = Nest { head: i, pos: Small { x: 1, y: (i % 50) as i32, z: 3 }, pad: [0; 10], tail: 2 }
     }
     fmt.println("loops: {} {} {} {}", sum_ids(recs[0..n]), sum_whole(recs[0..n]), sum_nested(nests[0..n]), write_part(nests[0..n]))
     let m: i64 = 100000
-    let ua = mem.heap_alloc((m * 8) as u64) as *u64
-    let ub = mem.heap_alloc((m * 8) as u64) as *u64
-    let sa = mem.heap_alloc((m * 8) as u64) as *i64
-    let sb = mem.heap_alloc((m * 8) as u64) as *i64
+    let ua = mem.heap_alloc((m * 8) as u64) as ^u64
+    let ub = mem.heap_alloc((m * 8) as u64) as ^u64
+    let sa = mem.heap_alloc((m * 8) as u64) as ^i64
+    let sb = mem.heap_alloc((m * 8) as u64) as ^i64
     var seed: u64 = 88172645463325252
     loop i in 0..m {
         seed = seed *% 6364136223846793005 +% 1442695040888963407
@@ -22180,7 +22310,7 @@ fn test_bug352_353_the_language_server_answers_from_the_checked_program() {
     let uri = |name: &str| format!("file:///{}", dir.join(name).display().to_string().replace('\\', "/"));
     // `lib.str` is not open: it is read where the build would read it.
     fs::write(dir.join("lib.str"), "up type Point = {\n    x: i64,\n    y: i64,\n}\n\nup fn Point.sum(p: *Point) -> i64 {\n    return p.x + p.y\n}\n\nup fn first(n: i64) -> i64 {\n    return n + 1\n}\n").unwrap();
-    let main = "use std.io\nuse std.mem\nuse std.vec\nuse lib\n\ntype Unrelated = {\n    red: i64,\n}\n\nfn second(n: i64, scale: f64) -> i64 {\n    return n * 2\n}\n\nfn main() -> i64 {\n    var v = vec.Vec.new[i64](&mem.heap)\n    defer v.free()\n    v.push(second(3, 1.5))\n    let p = lib.Point { x: 1, y: 2 }\n    let total = p.sum() + lib.first(v.len)\n    io.println_i64(total + p.x)\n    return 0\n}\n";
+    let main = "use std.io\nuse std.mem\nuse std.vec\nuse lib\n\ntype Unrelated = {\n    red: i64,\n}\n\nfn second(n: i64, scale: f64) -> i64 {\n    return n * 2\n}\n\nfn main() -> i64 {\n    var v = vec.Vec.new[i64](&mem.heap)\n    defer v.free()\n    v.push(second(3, 1.5))\n    let p = lib.Point { x: 1, y: 2 }\n    let total = p.sum() + lib.first(v.len)\n    io.println_i64(total + p.x)\n    let at = [1.0, 2.0, 3.0]\n    let near = &at\n    if near.y > 5.0 { return 1 }\n    return 0\n}\n";
     let other = "up fn main() -> i64 {\n    return 0\n}\n";
     fs::write(dir.join("main.str"), main).unwrap();
     fs::write(dir.join("other.str"), other).unwrap();
@@ -22257,7 +22387,7 @@ fn test_bug352_353_the_language_server_answers_from_the_checked_program() {
     let def = ask(&mut all, "definition", main, "total + p.x", 0);
     assert!(def.contains("/main.str\"") && def.contains(&format!("\"start\":{{\"line\":{},\"character\":8}}", line_of(main, "let total"))), "{def}");
     // Completion in a line being typed, which does not check: from the last check that did.
-    let typing = main.replace("    return 0\n}\n", "    v.\n    p.\n    lib.\n    return 0\n}\n");
+    let typing = main.replace("    return 0\n}\n", "    v.\n    p.\n    lib.\n    at.\n    near.\n    return 0\n}\n");
     say(&format!(
         r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":2}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
         uri("main.str"),
@@ -22270,6 +22400,12 @@ fn test_bug352_353_the_language_server_answers_from_the_checked_program() {
     assert!(items.contains("\"label\":\"x\"") && items.contains("\"label\":\"sum\"") && !items.contains("\"label\":\"red\""), "{items}");
     let items = ask(&mut all, "completion", &typing, "    lib.\n", 8);
     assert!(items.contains("\"label\":\"first\"") && items.contains("\"label\":\"Point\"") && !items.contains("\"label\":\"second\""), "{items}");
+    // The letters of an array of three numbers, and no fourth.
+    let items = ask(&mut all, "completion", &typing, "    at.\n", 7);
+    assert!(["len", "x", "z", "r", "b"].iter().all(|l| items.contains(&format!("\"label\":\"{l}\""))) && !items.contains("\"label\":\"w\""), "{items}");
+    // The same through a pointer to it.
+    let items = ask(&mut all, "completion", &typing, "    near.\n", 9);
+    assert!(["len", "x", "z", "r", "b"].iter().all(|l| items.contains(&format!("\"label\":\"{l}\""))) && !items.contains("\"label\":\"w\""), "{items}");
     // BUG 353: a second document that imports nothing of the first is checked once, when it
     // is opened, and not again when the first is edited.
     say(&tools_lsp_open(&uri("other.str"), other));
