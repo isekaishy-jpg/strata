@@ -1883,21 +1883,35 @@ impl JumpIns {
 /// The bytes a processor fetches and keeps decoded together.
 const FETCHED: usize = 32;
 
+/// And those it reads from memory together.
+const LINE: usize = 64;
+
 /// How many bytes to put before a loop from `lo` to `hi`. Its jumps, each with the comparison it goes
 /// by, are `own`, and those that end the turns of loops round it `round`.
 ///
 /// What a processor has decoded is kept 32 bytes at a time, and decoded anew every turn where it is
 /// not: on Intel's from 2015 to 2021 the 32 that a jump ends at the end of, or crosses it, are not
 /// kept; and a loop in fewer of them is the sooner fetched on any. So the fewest jumps across, its own
-/// before the others', then the fewest 32s, then one that begins with half of one before it at least
-/// (what is fetched first of a turn is the rest of its first 32), then the fewest bytes put. A loop is
-/// entered by a jump to its bottom, so they are not run.
+/// before the others', then the fewest 32s, then for two of them the two of one line of 64, then one
+/// that begins with half of one before it at least (what is fetched first of a turn is the rest of its
+/// first 32), then the fewest bytes put. A loop is entered by a jump to its bottom, so they are not run.
+///
+/// (The line: a loop of 32 bytes that compares and swaps takes 33.4 ms in one and 41.0 across two, at
+/// every one of eleven addresses tried.)
+///
+/// **When you change this, or make the code of a loop longer or shorter**, look at where loops come to
+/// be, not at their instructions alone: `strata disasm` gives the addresses, and `tools/measure.py
+/// kernels layouts` times each at four places (`placed`). Only loops of up to two 32s are kept in one
+/// line; functions begin at any multiple of 16, so that longer ones and what is no loop go where what
+/// is before them puts them.
 fn pad_before(lo: usize, hi: usize, own: &[(usize, usize)], round: &[(usize, usize)]) -> usize {
     let cost = |pad: &usize| {
         let across = |jumps: &[(usize, usize)]| jumps.iter().filter(|&&(s, e)| (s + pad) / FETCHED != (e + pad) / FETCHED).count();
-        (across(own), across(round), (hi + pad).div_ceil(FETCHED) - (lo + pad) / FETCHED, (lo + pad) % FETCHED > FETCHED / 2, *pad)
+        let fetched = (hi + pad).div_ceil(FETCHED) - (lo + pad) / FETCHED;
+        let two_lines = fetched == 2 && (lo + pad) / LINE != (hi + pad - 1) / LINE;
+        (across(own), across(round), fetched, two_lines, (lo + pad) % FETCHED > FETCHED / 2, *pad)
     };
-    (0..FETCHED).min_by_key(cost).expect("there is a 0")
+    (0..LINE).min_by_key(cost).expect("there is a 0")
 }
 
 /// Tidy, in place, the jumps of the function emitted from `start`, moving the code after
@@ -2459,9 +2473,10 @@ fn emit_body(
             }
             let begins = asm.pos();
             // Its register is read by nothing between: what it held was last wanted by these two, which
-            // read before either is written.
+            // read before either is written. (Of a high half that nothing reads it may be the register
+            // too: then the two are worked out apart.)
             asm.low_half = match crate::joined::low_half(&bb.instrs, k).map(|v| locs[v]) {
-                Some(Loc::Reg(r)) => Some(r),
+                Some(Loc::Reg(r)) if !instr_def(ins).is_some_and(|d| matches!(locs[d], Loc::Reg(h) if h == r)) => Some(r),
                 _ => None,
             };
             asm.answered = crate::flags::answered(&bb.instrs, k);
@@ -2765,10 +2780,17 @@ fn emit_math(asm: &mut Asm, op: MathOp, [a, b, c]: [Loc; 3], dst: Loc, ty: IrTy)
                 Loc::Stack(disp) => Mem::frame(disp).into(),
                 b => in_reg(asm, b, Reg::R11).into(),
             };
-            let t = if let Loc::Reg(r) = dst { r } else { Reg::Rdx };
-            let low = asm.low_half.take().unwrap_or(t);
-            asm.mulx(t, low, by);
-            finish(asm, dst, Reg::Rdx);
+            let low = asm.low_half.take();
+            // A high half kept in the frame goes there by way of RDX, or where the low one is to be
+            // in that, of RAX, which nothing is kept in then.
+            let t = match dst {
+                Loc::Reg(r) => r,
+                _ if low == Some(Reg::Rdx) => Reg::Rax,
+                _ => Reg::Rdx,
+            };
+            assert!(low != Some(t), "internal compiler error: both halves of a product in {t:?}");
+            asm.mulx(t, low.unwrap_or(t), by);
+            finish(asm, dst, t);
         }
         MathOp::MulHighSigned => {
             read_vreg(asm, Reg::Rax, a);
@@ -4274,6 +4296,24 @@ mod tidy_jumps_tests {
         for flags in 0..=255u8 {
             assert_eq!(run(&old, flags), run(&asm.code, flags));
         }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    #[test]
+    fn a_short_loop_is_in_one_line_wherever_it_would_have_been() {
+        // Thirty-two bytes, a comparison with its jump in the middle and one at the end.
+        for at in 0..128 {
+            let pad = super::pad_before(at, at + 32, &[(at + 9, at + 14), (at + 27, at + 32)], &[]);
+            let (lo, hi) = (at + pad, at + pad + 31);
+            assert_eq!(lo / super::LINE, hi / super::LINE, "at {at} with {pad} before it");
+            for (s, e) in [(lo + 9, lo + 14), (lo + 27, lo + 32)] {
+                assert_eq!(s / super::FETCHED, e / super::FETCHED, "at {at} with {pad} before it, a jump");
+            }
+        }
+        // One that is well placed is left there.
+        assert_eq!(super::pad_before(69, 101, &[(78, 83), (96, 101)], &[]), 0);
     }
 }
 

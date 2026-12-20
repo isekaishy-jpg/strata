@@ -786,6 +786,14 @@ impl<'a> IrLowerer<'a> {
         let handle = make(&mut instrs, number, 0);
         instrs.pop();
         instrs.push(Instr::CallExtern { dst: Some(handle), extern_id: get_handle, args: vec![(standard_error, IrTy::I64)], ret_ty: Some(IrTy::I64) });
+        // Its text is UTF-8, and a console reads bytes in a code page that every program on it shares:
+        // set for this and put back (`std.console` has the better way, which is longer).
+        let (page_of, set_page) = (self.ensure_kernel32("GetConsoleOutputCP"), self.ensure_kernel32("SetConsoleOutputCP"));
+        let page = make(&mut instrs, number, 0);
+        instrs.pop();
+        instrs.push(Instr::CallExtern { dst: Some(page), extern_id: page_of, args: Vec::new(), ret_ty: Some(IrTy::I64) });
+        let utf8 = make(&mut instrs, number, 65001);
+        instrs.push(Instr::CallExtern { dst: None, extern_id: set_page, args: vec![(utf8, IrTy::I64)], ret_ty: None });
         let mut parts = vec![(0, 1)];
         if with_message {
             let end = self.intern_text("\n");
@@ -799,6 +807,7 @@ impl<'a> IrLowerer<'a> {
             let args = [handle, text, len, count, nothing].map(|v| (v, IrTy::I64)).to_vec();
             instrs.push(Instr::CallExtern { dst: None, extern_id: write, args, ret_ty: None });
         }
+        instrs.push(Instr::CallExtern { dst: None, extern_id: set_page, args: vec![(page, IrTy::I64)], ret_ty: None });
         let one = make(&mut instrs, number, 1);
         instrs.push(Instr::CallExtern { dst: None, extern_id: exit, args: vec![(one, IrTy::I64)], ret_ty: None });
         IrFn {
@@ -2464,6 +2473,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     dst: msg_len,
                     val: fail_msg.len() as i64,
                 });
+                let page = (!fail_msg.is_ascii()).then(|| self.emit_utf8_console());
                 let w_slot = self.new_slot(4, 4);
                 let w_addr = self.new_vreg(IrTy::I64);
                 self.emit(Instr::SlotAddr {
@@ -2484,6 +2494,9 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     ],
                     ret_ty: None,
                 });
+                if let Some(page) = page {
+                    self.emit_console_page(page);
+                }
                 let one = self.new_vreg(IrTy::I64);
                 self.emit(Instr::ConstInt { dst: one, val: 1 });
                 let _ = exit_p;
@@ -3052,6 +3065,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             parts.push(m);
             parts.push(text_part(self, "\n"));
         }
+        let page = (msg.is_some() || !text.is_ascii()).then(|| self.emit_utf8_console());
         for (ptr, len) in parts {
             let w_addr = self.new_vreg(IrTy::I64);
             self.emit(Instr::GlobalAddr { dst: w_addr, global_id: written });
@@ -3063,9 +3077,29 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 ret_ty: None,
             });
         }
+        if let Some(page) = page {
+            self.emit_console_page(page);
+        }
         let one = konst(self, 1);
         self.emit_exit(one);
         self.set_term(Terminator::Ret(None));
+    }
+
+    /// Have the console read bytes as UTF-8, and give the code page it read them in, to be put back
+    /// (`stop_fn`).
+    fn emit_utf8_console(&mut self) -> VReg {
+        let page_of = self.lowerer.ensure_kernel32("GetConsoleOutputCP");
+        let page = self.new_vreg(IrTy::I64);
+        self.emit(Instr::CallExtern { dst: Some(page), extern_id: page_of, args: Vec::new(), ret_ty: Some(IrTy::I64) });
+        let utf8 = self.new_vreg(IrTy::I64);
+        self.emit(Instr::ConstInt { dst: utf8, val: 65001 });
+        self.emit_console_page(utf8);
+        page
+    }
+
+    fn emit_console_page(&mut self, page: VReg) {
+        let set_page = self.lowerer.ensure_kernel32("SetConsoleOutputCP");
+        self.emit(Instr::CallExtern { dst: None, extern_id: set_page, args: vec![(page, IrTy::I64)], ret_ty: None });
     }
 
     /// Call the function that stops the program saying `text`, and the string at `msg` after it.

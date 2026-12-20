@@ -307,6 +307,11 @@ pub struct Sema<'a> {
     refused_fns: HashMap<FnId, Diagnostic>,
     /// Those handed to foreign code as they are.
     handed_out: HashSet<FnId>,
+    /// Every function that is a value somewhere, and how the values are called that go to foreign code
+    /// from a variable, where which function it is cannot be told: each of the first called so is
+    /// handed out (`as_called`).
+    fn_values: HashSet<FnId>,
+    sent_out: HashSet<Vec<Option<bool>>>,
     warnings: Vec<Diagnostic>,
 
     mod_envs: Vec<ModuleEnv>,
@@ -456,6 +461,8 @@ impl<'lint> Sema<'lint> {
             conv_wrappers: HashMap::new(),
             refused_fns: HashMap::new(),
             handed_out: HashSet::new(),
+            fn_values: HashSet::new(),
+            sent_out: HashSet::new(),
             warnings: Vec::new(),
             mod_envs,
             type_templates: HashMap::new(),
@@ -595,6 +602,8 @@ impl<'lint> Sema<'lint> {
                 }
             }
         }
+        let sent = |id: &&FnId| sema.sent_out.contains(&as_called(&sema.fn_sigs[**id].0, &sema.fn_sigs[**id].1));
+        sema.handed_out.extend(sema.fn_values.iter().filter(sent));
         let program = TypedProgram {
             types: sema.types,
             externs: sema.externs,
@@ -1387,7 +1396,7 @@ impl<'lint> Sema<'lint> {
     /// written (`type Kind: u32 = ...`), since foreign code knows nothing of the size Strata
     /// would choose: in a foreign signature, or in a record one reaches by value or through a
     /// pointer.
-    fn refuse_unsized_choice(&self, mod_id: ModuleId, tys: &[Ty], span: Span) -> Result<(), Diagnostic> {
+    fn refuse_unsized_choice(&mut self, mod_id: ModuleId, tys: &[Ty], span: Span) -> Result<(), Diagnostic> {
         let mut seen: HashSet<StructId> = HashSet::new();
         let mut todo: Vec<Ty> = tys.to_vec();
         while let Some(t) = todo.pop() {
@@ -1411,6 +1420,9 @@ impl<'lint> Sema<'lint> {
                 Ty::Fn { params, ret, conv, .. } if conv != crate::ast::CallConv::Strata => {
                     todo.extend(params);
                     todo.push(*ret);
+                }
+                Ty::Fn { params, ret, .. } => {
+                    self.sent_out.insert(as_called(&params, &ret));
                 }
                 _ => {}
             }
@@ -1546,6 +1558,7 @@ impl<'lint> Sema<'lint> {
     fn fn_value(&mut self, fid: FnId, expected: Option<&Ty>) -> TypedExpr {
         let (params, ret) = self.fn_sigs[fid].clone();
         let conv = self.functions[fid].conv;
+        self.fn_values.insert(fid);
         if let Some(Ty::Fn { params: ep, ret: er, conv: ec, variadic: false }) = expected
             && *ec != conv
             && *ep == params
@@ -2079,6 +2092,10 @@ impl<'lint> Sema<'lint> {
             }
             Ty::Distinct(id, _) => {
                 let full = self.types.distincts[*id].as_str();
+                Some(full.split('[').next().unwrap_or(full))
+            }
+            Ty::Interface(id) => {
+                let full = self.types.interfaces[*id].name.as_str();
                 Some(full.split('[').next().unwrap_or(full))
             }
             _ => None,
@@ -2730,14 +2747,8 @@ impl<'lint> Sema<'lint> {
                     ));
                 }
                 let id = self.types.distincts.len();
-                let shown = match mono_key {
-                    Some((_, _, args)) if !args.is_empty() => format!(
-                        "{name}[{}]",
-                        args.iter().map(|a| self.types.display_ty(a)).collect::<Vec<_>>().join(", ")
-                    ),
-                    _ => name.to_string(),
-                };
-                self.types.distincts.push(shown);
+                // An instance's name has its type arguments in it.
+                self.types.distincts.push(name.to_string());
                 let ty = Ty::Distinct(id, Box::new(base));
                 self.type_origin.insert(ty.clone(), mod_id);
                 Ok(ty)
@@ -5187,8 +5198,9 @@ impl<'lint> Sema<'lint> {
             _ => self.check_side(mod_id, value, want.as_ref(), scopes, ret_ty, type_subst)?,
         };
         let mut stmts = Vec::new();
-        // Where the array is, found once.
-        let whole = if has_no_effect(base) {
+        // Where the array is, found once and before the value, which may change what finds it
+        // (`a[i].xy = f(&i)`). A variable is where it is.
+        let whole = if matches!(tb.kind, TypedExprKind::Local(_) | TypedExprKind::Global(_)) || (has_no_effect(base) && given.only_reads()) {
             tb
         } else {
             let at = self.equality_temp();
@@ -5984,6 +5996,10 @@ impl<'lint> Sema<'lint> {
                 // A function made a plain pointer is on its way out of the program, as a rule.
                 if let TypedExprKind::FnRef(id) = ti.kind {
                     self.handed_out.insert(id);
+                } else if !matches!(target_ty, Ty::Fn { .. })
+                    && let Ty::Fn { params, ret, conv: CallConv::Strata, .. } = if let Ty::Optional(f) = from { f.base() } else { from }
+                {
+                    self.sent_out.insert(as_called(params, ret));
                 }
                 Ok(TypedExpr {
                     ty: target_full.clone(),
@@ -7193,7 +7209,8 @@ impl<'lint> Sema<'lint> {
                         },
                     });
                 }
-                // 3b. Dynamic dispatch on `interface` fat pointer (`w.write(buf)`)
+                // 3b. Dynamic dispatch on `interface` fat pointer (`w.write(buf)`), and where it has no
+                // such method a function, as for any other value.
                 let iface_match = match &trecv.ty {
                     Ty::Interface(iid) => Some((*iid, false)),
                     Ty::Ptr(inner) => match inner.as_ref() {
@@ -7202,23 +7219,11 @@ impl<'lint> Sema<'lint> {
                     },
                     _ => None,
                 };
-                if let Some((iid, is_ptr_recv)) = iface_match {
-                    let idef = self.types.interfaces[iid].clone();
-                    let Some((method_idx, msig)) = idef
-                        .methods
-                        .iter()
-                        .enumerate()
-                        .find(|(_, m)| m.name == *name)
-                    else {
-                        return Err(self.err(
-                            mod_id,
-                            callee.span,
-                            format!(
-                                "interface '{}' has no method '{}'",
-                                idef.name, name
-                            ),
-                        ));
-                    };
+                let own = iface_match.and_then(|(iid, through)| {
+                    let (i, m) = self.types.interfaces[iid].methods.iter().enumerate().find(|(_, m)| m.name == *name)?;
+                    Some((iid, through, i, m.clone()))
+                });
+                if let Some((iid, is_ptr_recv, method_idx, msig)) = own {
                     let typed_args = self.check_call_args(
                         mod_id,
                         &msig.params,
@@ -7240,7 +7245,13 @@ impl<'lint> Sema<'lint> {
                         },
                     });
                 }
-                let sym = self.resolve_ufcs_target(mod_id, &trecv.ty, name, callee.span)?;
+                let sym = match (self.resolve_ufcs_target(mod_id, &trecv.ty, name, callee.span), iface_match) {
+                    (Err(_), Some((iid, _))) => {
+                        let of = &self.types.interfaces[iid].name;
+                        return Err(self.err(mod_id, callee.span, format!("interface '{of}' has no method '{name}', and no function of that name is in scope")));
+                    }
+                    (found, _) => found?,
+                };
                 self.finish_symbol_call(
                     mod_id,
                     sym,
@@ -8404,9 +8415,10 @@ impl<'lint> Sema<'lint> {
                     mod_id,
                     span,
                     format!(
-                        "UFCS receiver type mismatch: expected {}, found {}",
+                        "UFCS receiver type mismatch: expected {}, found {}{}",
                         self.types.display_ty(expected_first),
-                        self.types.display_ty(&recv.ty)
+                        self.types.display_ty(&recv.ty),
+                        conv_note(expected_first, &recv.ty)
                     ),
                 ));
             }
@@ -9298,6 +9310,12 @@ fn inside(te: TypedExpr) -> TypedExpr {
         Ty::Ptr(to) if matches!(to.base(), Ty::Array { .. } | Ty::Slice(_)) => TypedExpr { ty: (**to).clone(), kind: TypedExprKind::Deref(Box::new(te)) },
         _ => te,
     }
+}
+
+/// How a function of these parameters and this result is called, as far as a cast between function types
+/// cannot change it: what each is, an `f32`, an `f64` or neither.
+fn as_called(params: &[Ty], ret: &Ty) -> Vec<Option<bool>> {
+    params.iter().chain([ret]).map(|t| t.base().is_float().then(|| *t.base() == Ty::F32)).collect()
 }
 
 /// The way to write a loop over the array `e` instead: through a slice of it, which a name

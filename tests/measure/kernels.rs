@@ -40,6 +40,41 @@ struct V3 { x: f32, y: f32, z: f32 }
     lo as i64
 }
 fn next(x: &mut u64) { *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17; }
+// A word at a time (TEXT.md): eight bytes read as one number, at any address.
+#[inline(always)] unsafe fn word(p: *const u8) -> u64 { (p as *const u64).read_unaligned() }
+#[inline(never)] fn find_word(p: &[u8], want: u8) -> i64 {
+    let n = p.len(); let pat = (want as u64).wrapping_mul(0x0101010101010101); let mut i = 0;
+    while i + 8 <= n {
+        let x = unsafe { word(p.as_ptr().add(i)) } ^ pat;
+        let z = x.wrapping_sub(0x0101010101010101) & !x & 0x8080808080808080;
+        if z != 0 { return (i + (z.trailing_zeros() / 8) as usize) as i64; }
+        i += 8;
+    }
+    while i < n { if p[i] == want { return i as i64; } i += 1; }
+    -1
+}
+#[inline(never)] fn count_word(p: &[u8], want: u8) -> i64 {
+    let n = p.len(); let pat = (want as u64).wrapping_mul(0x0101010101010101); let (mut c, mut i) = (0i64, 0);
+    while i + 8 <= n {
+        let y = unsafe { word(p.as_ptr().add(i)) } ^ pat;
+        let t = ((y & 0x7F7F7F7F7F7F7F7F).wrapping_add(0x7F7F7F7F7F7F7F7F)) | y;
+        c += (!t & 0x8080808080808080).count_ones() as i64;
+        i += 8;
+    }
+    while i < n { if p[i] == want { c += 1; } i += 1; }
+    c
+}
+#[inline(never)] fn same_word(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len(); let mut i = 0;
+    while i + 8 <= n { if unsafe { word(a.as_ptr().add(i)) != word(b.as_ptr().add(i)) } { return false; } i += 8; }
+    unsafe { word(a.as_ptr().add(n - 8)) == word(b.as_ptr().add(n - 8)) }
+}
+#[inline(never)] fn hash_word(p: &[u8]) -> u64 {
+    let mut h = 0x9E3779B97F4A7C15u64; let mut i = 0;
+    while i + 8 <= p.len() { h = (h ^ unsafe { word(p.as_ptr().add(i)) }).rotate_left(23).wrapping_mul(0x517CC1B727220A95); i += 8; }
+    h
+}
+
 fn row(name: &str, t: Instant, unit: f64, result: f64) { println!("{name}|{:.4}|{:.6}", t.elapsed().as_nanos() as f64 / unit, result); }
 
 fn main() {
@@ -80,4 +115,9 @@ fn main() {
     let t = Instant::now(); let mut eq = 0; for _ in 0..4000 { eq += same_records(black_box(&vs)); } row("record_equal", t, 4000.0 * 4096.0, eq as f64);
     let t = Instant::now(); let mut eq = 0; for _ in 0..4000 { eq += same_fields(black_box(&vs)); } row("fields_equal", t, 4000.0 * 4096.0, eq as f64);
     let t = Instant::now(); let mut at = 0; for _ in 0..4_000_000 { next(&mut x); at += find(&a, 1024, (x % 7168) as i64); } row("find_1024", t, 4e6, at as f64);
+    let t = Instant::now(); let mut cnt = 0; for _ in 0..20 { cnt += count_word(black_box(&buf), 77); } row("count_word", t, MS, cnt as f64);
+    let t = Instant::now(); let mut hs = 0u64; for _ in 0..20 { hs = hs.wrapping_add(hash_word(black_box(&buf))); } row("hash_word", t, MS, (hs >> 11) as f64);
+    let mut ta = vec![97u8; 4104]; let mut tb = vec![97u8; 4104]; ta[4096] = 59; tb[4096] = 59;
+    let t = Instant::now(); let mut at = 0; for _ in 0..100_000 { at += find_word(black_box(&ta[1..4097]), 59); } row("find_word", t, MS, at as f64);
+    let t = Instant::now(); let mut alike = 0; for _ in 0..300_000 { if same_word(black_box(&ta[1..4094]), black_box(&tb[1..4094])) { alike += 1; } } row("same_word", t, MS, alike as f64);
 }

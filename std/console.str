@@ -1,0 +1,197 @@
+//! What goes to a standard stream and comes from it, where the stream is a console. A console does not
+//! take UTF-8 as it is: it reads bytes in a code page of its own, the system's unless something set
+//! another, which is shared with whatever else uses it. So text goes to one, and comes from one, as
+//! UTF-16. A file, a pipe or anything else has the bytes themselves. Nothing here allocates.
+//! `std.io` is what a program writes and reads by.
+
+use std.win32
+
+extern "kernel32.dll" fn GetConsoleMode(h: ?*u8, mode: *u32) -> i32
+extern "kernel32.dll" fn WriteConsoleW(h: ?*u8, text: ^u16, units: u32, wrote: *u32, reserved: ?*u8) -> i32
+extern "kernel32.dll" fn ReadConsoleW(h: ?*u8, text: ^u16, units: u32, got: *u32, control: ?*u8) -> i32
+
+/// The mode of the console `h` is, or null where it is none.
+up fn mode_of(h: ?*u8) -> ?u32 {
+    var mode: u32 = 0
+    if GetConsoleMode(h, &mode) == 0 {
+        return null
+    }
+    return mode
+}
+
+// The bytes as they are, all of them, or as many as are taken.
+fn put(h: ?*u8, s: str) {
+    var done: i64 = 0
+    loop done < s.len {
+        let left = s.len - done
+        var wrote: u32 = 0
+        let n = if left > 0x40000000 { 0x40000000 } else { left }
+        if win32.WriteFile(h, ^s.ptr[done], n as u32, &wrote, null) == 0 || wrote == 0 {
+            return
+        }
+        done += wrote as i64
+    }
+}
+
+fn is_ascii(s: str) -> bool {
+    var i: i64 = 0
+    loop i + 8 <= s.len {
+        if ((^s.ptr[i] as ^u64)[0] & 0x8080_8080_8080_8080) != 0 {
+            return false
+        }
+        i += 8
+    }
+    loop i < s.len {
+        if s[i] >= 0x80 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// A character whose first bytes were the last of what was written: `need` more of them are to come, the
+// next from `lo` to `hi`. Text may be written a piece at a time, cut anywhere.
+type Begun = {
+    at: u64 = 0,
+    point: u32 = 0,
+    need: u32 = 0,
+    lo: u32 = 0,
+    hi: u32 = 0,
+}
+
+threadlocal var begun: Begun = Begun {  }
+
+let REPLACEMENT: u32 = 0xFFFD
+
+fn send(h: ?*u8, units: ^u16, n: i64) {
+    var done: i64 = 0
+    loop done < n {
+        var wrote: u32 = 0
+        if WriteConsoleW(h, ^units[done], (n - done) as u32, &wrote, null) == 0 || wrote == 0 {
+            return
+        }
+        done += wrote as i64
+    }
+}
+
+// UTF-8 as it comes, a byte at a time. What is not UTF-8 is written as the replacement character, one
+// for each run of bytes that began a character and did not end it (Unicode 16, 3.9, the practice it
+// recommends).
+fn write_text(h: ?*u8, s: str) {
+    var units: [1024]u16 = [0; 1024]
+    var n: i64 = 0
+    var c = begun
+    if c.at != h as u64 {
+        c.need = 0
+    }
+    var i: i64 = 0
+    loop i < s.len {
+        let b = s[i] as u32
+        var point = REPLACEMENT
+        if c.need > 0 && (b < c.lo || b > c.hi) {
+            // It ends what was begun, and is looked at again by itself.
+            c.need = 0
+        } else {
+            i += 1
+            if c.need > 0 {
+                c.point = c.point << 6 | b & 0x3F
+                c.need -= 1
+                c.lo = 0x80
+                c.hi = 0xBF
+                if c.need > 0 {
+                    continue
+                }
+                point = c.point
+            } else if b < 0x80 {
+                point = b
+            } else if b >= 0xC2 && b <= 0xF4 {
+                c.need = if b < 0xE0 { 1 } else if b < 0xF0 { 2 } else { 3 }
+                c.point = b & (0x3F >> c.need)
+                // The shortest form only, no half of a surrogate pair, and nothing past U+10FFFF.
+                c.lo = if b == 0xE0 { 0xA0 } else if b == 0xF0 { 0x90 } else { 0x80 }
+                c.hi = if b == 0xED { 0x9F } else if b == 0xF4 { 0x8F } else { 0xBF }
+                continue
+            }
+        }
+        if point >= 0x10000 {
+            units[n] = (0xD7C0 + (point >> 10)) as u16
+            point = 0xDC00 | point & 0x3FF
+            n += 1
+        }
+        units[n] = point as u16
+        n += 1
+        // Room for the two of a pair, which are never parted.
+        if n > 1022 {
+            send(h, ^units[0], n)
+            n = 0
+        }
+    }
+    c.at = h as u64
+    begun = c
+    send(h, ^units[0], n)
+}
+
+/// Write `s` to `h`, the handle of a standard stream: as text where it is a console, and byte for byte
+/// where it is not. ASCII is the same bytes to every console, so nothing is asked about it.
+up fn write(h: ?*u8, s: str) {
+    if s.len <= 0 {
+        return
+    }
+    if (is_ascii(s) && begun.need == 0) || mode_of(h) == null {
+        put(h, s)
+    } else {
+        write_text(h, s)
+    }
+}
+
+// The first half of a surrogate pair whose other half was not read yet.
+var first_half: u32 = 0
+
+/// Up to `buf.len` bytes, at least 4, of what is typed at the console `h`, whose mode is `mode`, as
+/// UTF-8: how many, and 0 at its end, which is Ctrl+Z at the start of a line.
+up fn read(h: ?*u8, mode: u32, buf: []u8) -> i64 {
+    assert(buf.len >= 4)
+    var units: [1024]u16 = [0; 1024]
+    loop {
+        // A unit takes three bytes at most, and half a pair kept from before one more with its other half.
+        let room = (buf.len - 1) / 3
+        var got: u32 = 0
+        if ReadConsoleW(h, ^units[0], if room > 1024 { 1024 } else { room as u32 }, &got, null) == 0 || got == 0 {
+            return 0
+        }
+        // As reading bytes has it: where Windows sees to the keys that mean something to it.
+        if units[0] == 0x1A && (mode & 1) != 0 {
+            return 0
+        }
+        var n: i64 = 0
+        loop i in 0..got as i64 {
+            var point = units[i] as u32
+            if point >= 0xD800 && point <= 0xDBFF {
+                // A half before it, with no other half, is dropped.
+                first_half = point
+                continue
+            }
+            if point >= 0xDC00 && point <= 0xDFFF {
+                point = if first_half != 0 { 0x10000 + ((first_half - 0xD800) << 10) + (point - 0xDC00) } else { REPLACEMENT }
+            }
+            first_half = 0
+            if point < 0x80 {
+                buf[n] = point as u8
+                n += 1
+                continue
+            }
+            let more = if point < 0x800 { 1 } else if point < 0x10000 { 2 } else { 3 }
+            let first: u32 = if more == 1 { 0xC0 } else if more == 2 { 0xE0 } else { 0xF0 }
+            buf[n] = (first | point >> (6 * more) as u32) as u8
+            loop k in 1..more + 1 {
+                buf[n + k] = (0x80 | (point >> (6 * (more - k)) as u32) & 0x3F) as u8
+            }
+            n += more + 1
+        }
+        // Half a pair alone is not the end: its other half is there to be read.
+        if n > 0 {
+            return n
+        }
+    }
+}

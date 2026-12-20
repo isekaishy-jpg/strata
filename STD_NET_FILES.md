@@ -323,7 +323,9 @@ Taken on 2026-12-17 from the research above, as the user asked. They keep the nu
 11. **A second Ctrl-C ends a program at once,** the first having been taken as handled: the
     convention of tools that stop cleanly, so that a program stuck cleaning up can still be
     stopped.
-12. **Maps unseeded by default; seeded maps on request,** with SipHash-2-4 under a random key,
+12. *(Given way, 2026-12-20, to MAPS.md, "Agreed", 8: every plain map is keyed and the quick
+    hash is had by asking, since a map's order no longer comes from its hash. What follows is as
+    it was decided.)* **Maps unseeded by default; seeded maps on request,** with SipHash-2-4 under a random key,
     since seeding a weak hash is not enough. The default stays unseeded because a map walked in
     the same order on every run is what a compiler's output and a replay rely on; Rust and Go,
     serving the web first, chose the other way.

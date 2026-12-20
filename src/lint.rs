@@ -124,7 +124,7 @@ impl Facts {
                         (Some(bare(&def.name)), def.fields.iter().map(|f| (f.name.clone(), types.display_ty(&f.ty))).collect())
                     }
                     Ty::Union(id) => (Some(bare(&types.unions[*id].name)), Vec::new()),
-                    Ty::Slice(elem) => (None, vec![("ptr".to_string(), format!("*{}", types.display_ty(elem))), ("len".to_string(), "i64".to_string())]),
+                    Ty::Slice(elem) => (None, vec![("ptr".to_string(), format!("^{}", types.display_ty(elem))), ("len".to_string(), "i64".to_string())]),
                     _ => (None, Vec::new()),
                 };
                 kinds.push(Kind { text, record, fields });

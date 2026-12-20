@@ -419,6 +419,7 @@ impl Machine<'_> {
             "GetConsoleMode" | "SetConsoleMode" | "SetConsoleTextAttribute" | "SetConsoleCursorPosition" | "GetConsoleScreenBufferInfo" => {
                 self.fail(err::INVALID_HANDLE, 0)
             }
+            "GetConsoleOutputCP" | "SetConsoleOutputCP" => self.fail(err::INVALID_HANDLE, 0),
             "SetConsoleTitleW" => Some(1),
             "WriteConsoleW" => {
                 let (h, buf, n, wrote) = (arg(0), arg(1), arg(2) as u32 as usize, arg(3));

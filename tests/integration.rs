@@ -2114,6 +2114,18 @@ up fn main() -> i64 {
     assert_eq!(stdout, "123\n175\n64\n79\n");
 }
 
+/// The lines of a disassembly that are of these functions of a program's own.
+fn own_code<'a>(text: &'a str, functions: &[&str]) -> Vec<&'a str> {
+    let mut within = false;
+    let lines = text.lines().filter(|l| {
+        if l.starts_with("0x") {
+            within = functions.iter().any(|f| l.ends_with(&format!("_{f}>:")) || l.ends_with(&format!("<{f}>:")));
+        }
+        within && l.starts_with(' ')
+    });
+    lines.collect()
+}
+
 #[test]
 fn test_integer_results_are_computed_in_place() {
     // Kept in Rust: it reads the machine code or the executable the compiler writes.
@@ -2268,12 +2280,12 @@ up fn main() -> i64 {{
     assert_eq!(String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"), expected);
 
     let text = strata::codegen::disassemble_object(&out.obj, out.link.text_rva);
-    let has = |op: &str| {
-        text.lines().any(|l| {
-            l.contains(&format!(" {op} r")) && !l.contains(&format!("{op} rax")) && !l.contains(&format!("{op} rsp"))
-        })
-    };
-    for op in ["add", "sub", "imul", "xor", "and", "or", "shl", "sar"] {
+    // The program's own functions, and not what it imports.
+    let own = own_code(&text, &["mix", "narrow", "compare"]);
+    let has = |op: &str| own.iter().any(|l| l.contains(&format!(" {op} r")) && !l.contains(&format!("{op} rax")) && !l.contains(&format!("{op} rsp")));
+    // A shift by an amount in a register is `shlx` or `sarx`, which take it from any; `x = y - x` is
+    // done where `x` is, as its opposite with `y` added.
+    for op in ["add", "neg", "imul", "xor", "and", "or", "shlx", "sarx"] {
         assert!(has(op), "no `{op}` works directly in a value's own register");
     }
     for op in ["movzx", "movsx", "movsxd"] {
@@ -2896,7 +2908,7 @@ fn test_arithmetic_on_arrays_is_refused_where_it_means_nothing() {
 #[test]
 fn test_a_pointer_to_one_thing_and_a_row_are_not_mixed_up() {
     // Kept in Rust: each must not build. What does is in `tests/pointers.str`.
-    let top = "type V3 = distinct [3]f32\ntype R = { n: i64, v: [3]f32 }\nfn row(p: ^f32) -> f32 { return p[0] }\nfn one(p: *f32) -> f32 { return p.* }\nfn rows(p: ^[3]f32) -> f32 { return p[1][0] }\nfn first[T](p: ^T) -> T { return p[0] }";
+    let top = "type V3 = distinct [3]f32\ntype R = { n: i64, v: [3]f32 }\ntype Totals = interface { fn total(self) -> i64 }\nfn R.total(self: *R) -> i64 { return self.n }\nfn row(p: ^f32) -> f32 { return p[0] }\nfn one(p: *f32) -> f32 { return p.* }\nfn rows(p: ^[3]f32) -> f32 { return p[1][0] }\nfn first[T](p: ^T) -> T { return p[0] }";
     let cases = [
         // A `*` does not step: there is nothing in a number or a record to count.
         ("var x: f32 = 1.0\n    let p = &x\n    let y = p[1]", "`p` points to one f32, so there is nothing to count along; a pointer into a row of them is a `^f32`"),
@@ -2920,6 +2932,9 @@ fn test_a_pointer_to_one_thing_and_a_row_are_not_mixed_up() {
         ("var a: [2]R = [R { n: 1, v: [0.0; 3] }; 2]\n    let p = ^a[0]\n    let y = p.n", "a ^R is a row, which has no 'n'; its first item is `p[0]`"),
         ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = ^a[0]\n    let y = p.len", "a ^f32 is a row, which has no 'len'"),
         ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = ^a[0]\n    let y = p[1..]", "a row does not know where it ends"),
+        ("var a: [2]R = [R { n: 1, v: [0.0; 3] }; 2]\n    let p = ^a[0]\n    let y = p.total()", "expected *R, found ^R; a `^` is into a row, and a `*` is to one thing: `&p[i]` is one item of it"),
+        // An interface has its methods, and any function in scope that takes one.
+        ("var r = R { n: 1, v: [0.0; 3] }\n    let w: Totals = &r\n    let y = w.totall()", "interface 'Totals' has no method 'totall', and no function of that name is in scope"),
         // Each thing is written one way.
         ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = &a\n    let y = p.*[1]", "brackets go through a pointer without the `.*`: write `p[..]`"),
         ("var a: [3]f32 = [1.0, 2.0, 3.0]\n    let p = &a\n    let y = p.*.x", "a dot goes through a pointer without the `.*`: write `p.x`"),
@@ -6162,11 +6177,12 @@ up fn main() -> i64 {
     // Verify Sieve .text size remains compact with coalesced register allocation
     let sieve = compile_file(&repo_root().join("examples/bench_sieve.str"), Some(std_dir()))
         .expect("compile sieve");
-    assert!(
-        sieve.obj.text.len() <= 2302,
-        "expected coalesced sieve .text <= 2302 bytes, got {}",
-        sieve.obj.text.len()
-    );
+    // Of its own code, which is what the allocator's work shows in; what it prints with is `std`'s.
+    let text = strata::codegen::disassemble_object(&sieve.obj, sieve.link.text_rva);
+    let own = own_code(&text, &["count_primes"]).iter().filter(|l| !l.contains(" nop")).count();
+    assert!(own <= 57, "expected the sieve's own code in 57 instructions, got {own}");
+    // All of it: what a program that prints a few numbers carries.
+    assert!(sieve.obj.text.len() <= 2898, "expected the sieve in 2898 bytes, got {}", sieve.obj.text.len());
 }
 
 #[test]
@@ -14376,6 +14392,138 @@ fn build_and_run(name: &str, src: &str, debug: bool) -> (i32, String, String) {
         String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
         String::from_utf8_lossy(&run.stderr).replace("\r\n", "\n"),
     )
+}
+
+/// Build `src`, run it in a console of its own that has no window, and give what it wrote in `shown.txt`.
+fn run_on_a_console(name: &str, src: &str) -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let dir = std::env::temp_dir().join(format!("strata_{name}_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let (file, exe) = (dir.join("main.str"), dir.join("main.exe"));
+    fs::write(&file, src).unwrap();
+    let build = Command::new(env!("CARGO_BIN_EXE_strata")).args(["build", file.to_str().unwrap(), "-o", exe.to_str().unwrap()]).output().unwrap();
+    assert!(build.status.success(), "{name}: {}", String::from_utf8_lossy(&build.stderr));
+    let run = Command::new(&exe).current_dir(&dir).creation_flags(CREATE_NO_WINDOW).output().unwrap();
+    let shown = fs::read_to_string(dir.join("shown.txt"));
+    let _ = fs::remove_dir_all(&dir);
+    shown.unwrap_or_else(|e| panic!("{name}: {e}: {:?} {}", run.status, String::from_utf8_lossy(&run.stderr)))
+}
+
+/// What the programs below share: the console itself as their standard streams, and what it shows.
+const CONSOLE: &str = r#"use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.mem
+
+extern "kernel32.dll" fn CreateFileW(name: ?^u16, access: u32, share: u32, security: ?*u8, disposition: u32, flags: u32, template: ?*u8) -> ?*u8
+extern "kernel32.dll" fn SetStdHandle(which: i32, h: ?*u8) -> i32
+extern "kernel32.dll" fn GetConsoleOutputCP() -> u32
+extern "kernel32.dll" fn SetConsoleOutputCP(page: u32) -> i32
+extern "kernel32.dll" fn Sleep(ms: u32)
+extern "kernel32.dll" fn WinExec(line: ^u8, show: u32) -> u32
+extern "kernel32.dll" fn ReadConsoleOutputCharacterW(h: ?*u8, out: ^u16, n: u32, at: u32, got: *u32) -> i32
+extern "kernel32.dll" fn WriteConsoleInputW(h: ?*u8, records: ^Key, n: u32, wrote: *u32) -> i32
+
+type Key = { kind: u16, down: i32, times: u16, key: u16, scan: u16, unit: u16, state: u32 }
+
+fn opened(name: str) -> ?*u8 {
+    return CreateFileW(mem.wide_temp(name), 0xC0000000, 3, null, 3, 0, null)
+}
+
+// The first `n` places of the console as it is, what is not ASCII by its number.
+fn show(out: *fmt.StringBuilder, h: ?*u8, n: i64) {
+    var cells: [2000]u16 = [0; 2000]
+    var got: u32 = 0
+    ReadConsoleOutputCharacterW(h, ^cells[0], n as u32, 0, &got)
+    loop c in cells[0..n] {
+        if c >= 32 && c < 127 { out.push_byte(c as u8) } else { fmt.write(out, "<{:x}>", c) }
+    }
+}
+"#;
+
+#[test]
+fn test_a_console_shows_and_gives_text_and_not_its_code_page() {
+    // Kept in Rust: it takes a console (BUG 391). 437 is what most consoles read bytes in.
+    let src = format!(
+        r#"{CONSOLE}
+up fn main() -> i64 {{
+    let h = opened("CONOUT$")
+    SetStdHandle(-11, h)
+    SetConsoleOutputCP(437)
+    let keys = opened("CONIN$")
+    SetStdHandle(-10, keys)
+    io.print("\xC3\xA9\xE2\x82\xAC!")
+    // Cut inside a character, and bytes that are none.
+    io.print("\xE2")
+    io.print("\x82\xAC")
+    io.print("\xFFz\xE2\x82")
+    io.print("a")
+    fmt.print(" {{}}", "\xC3\xA9")
+    var out = fmt.StringBuilder.new(&mem.heap)
+    show(&out, h, 10)
+    fmt.write(&out, " {{}}", GetConsoleOutputCP())
+    let typed: [11]u16 = [0xE9, 0x20AC, 0xD83D, 0xDE00, 'z', 13, 'q', 0xE9, 13, 0x1A, 13]
+    var records: [11]Key = [Key {{ kind: 1, down: 1, times: 1, key: 0, scan: 0, unit: 0, state: 0 }}; 11]
+    loop i in 0..11 {{ records[i].unit = typed[i] }}
+    var wrote: u32 = 0
+    WriteConsoleInputW(keys, ^records[0], 11, &wrote)
+    let line = io.read_line(&mem.heap)
+    if line != null {{ loop c in line {{ fmt.write(&out, " {{:x}}", c) }} }}
+    // A byte at a time, though a character is two of them; then Ctrl+Z.
+    var one: [1]u8 = [0]
+    loop _ in 0..5 {{
+        let n = io.read(one[..])
+        fmt.write(&out, " {{}}:{{:x}}", n, one[0])
+    }}
+    fmt.write(&out, " {{}}", io.read(one[..]))
+    return fs.write_file("shown.txt", out.as_str()) catch {{ 1 }}
+}}
+"#
+    );
+    let shown = run_on_a_console("console_text", &src);
+    assert_eq!(shown, "<e9><20ac>!<20ac><fffd>z<fffd>a <e9> 437 c3 a9 e2 82 ac f0 9f 98 80 7a 1:71 1:c3 1:a9 1:d 1:a 0");
+}
+
+#[test]
+fn test_what_stops_a_program_is_text_on_a_console_too() {
+    // The program runs itself, on the console it has, to stop in each way; what it leaves is read
+    // after it, and the console's code page is what it was.
+    let src = format!(
+        r#"{CONSOLE}
+fn one(n: i64) {{ assert(n == 1, "\xC3\xA9") }}
+
+up fn main() -> i64 {{
+    let h = opened("CONOUT$")
+    SetStdHandle(-11, h)
+    SetStdHandle(-12, h)
+    let args = env.args(&mem.heap)
+    if args.len > 1 {{
+        if args.ptr[1][0] == 'p' {{ panic("\xE2\x82\xAC") }}
+        one(args.len)
+    }}
+    SetConsoleOutputCP(437)
+    WinExec("main.exe p".ptr, 0)
+    Sleep(1000)
+    WinExec("main.exe a".ptr, 0)
+    Sleep(1000)
+    var out = fmt.StringBuilder.new(&mem.heap)
+    show(&out, h, 2000)
+    fmt.write(&out, " {{}}", GetConsoleOutputCP())
+    return fs.write_file("shown.txt", out.as_str()) catch {{ 1 }}
+}}
+"#
+    );
+    let shown = run_on_a_console("console_stop", &src);
+    assert!(shown.contains("panic at main.str") && shown.contains(": <20ac> "), "{shown}");
+    assert!(shown.contains("assert(n == 1) failed") && shown.contains("  <e9> ") && shown.ends_with(" 437"), "{shown}");
+}
+
+#[test]
+fn test_a_generic_distinct_type_is_named_once() {
+    let message = check_snippet_error("seq_name", "type Seq[T] = distinct []T\nup fn main() -> i64 {\n    var x: [1]i64 = [1]\n    let a = x[..] as Seq[i64]\n    return if a == a { 1 } else { 0 }\n}\n");
+    assert!(message.contains("values of type Seq[i64]") && !message.contains("[i64][i64]"), "{message}");
 }
 
 #[test]

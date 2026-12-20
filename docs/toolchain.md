@@ -134,7 +134,7 @@ python tools/check/check.py ctime old/strata.exe target/release/strata.exe
 
 The comparison commands assume that you have saved a baseline in `runs/old` and kept the older compiler in `old/strata.exe`.
 
-`tools/measure.py` says how fast what the compiler makes runs, how large it is and how long it takes to make: kernels beside `rustc`'s, particles and culling beside wide instructions written by hand, every function of `std.math` beside the C runtime's, the code size of a fixed set of programs, and a million lines built. Each value is set beside the last recorded on the same machine. A change to the optimizer, the code generator or `std.math` is run through it before and after, and `--record "what changed"` keeps the results in `tests/measure/results.jsonl`.
+`tools/measure.py` says how fast what the compiler makes runs, how large it is and how long it takes to make: kernels beside `rustc`'s, particles and culling beside wide instructions written by hand, every function of `std.math` beside the C runtime's, the code size of a fixed set of programs, and a million lines built. Each value is set beside the last recorded on the same machine. The kernels and layouts are timed with their functions at four places in a line of 64 bytes, since a loop may be slower for nothing but where it is: `placed` is how much the worst place costs, and `same code` marks a time that changed where the instructions did not. A change to the optimizer, the code generator or `std.math` is run through it before and after, and `--record "what changed"` keeps the results in `tests/measure/results.jsonl`.
 
 ```powershell
 python -I tools/measure.py kernels layouts

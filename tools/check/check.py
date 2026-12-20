@@ -2,8 +2,8 @@
 cover the Rust suites and every Strata `test` block:
 
     python tools/check/check.py fuzz <strata.exe>
-        the five differential fuzzers (integer arithmetic, statements, `match` lowering,
-        floating point, loops over memory), each checked against Python, in parallel
+        the six differential fuzzers (integer arithmetic, statements, `match` lowering,
+        floating point, loops over memory, many values at once), each checked against Python, in parallel
     python tools/check/check.py examples <strata.exe> --save DIR [--against EARLIER_DIR]
         every example built and run, compared with an earlier run
     python tools/check/check.py ctime <base_strata.exe> <strata.exe>
@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FUZZERS = ['fuzz_int', 'fuzz_stmt', 'fuzz_match', 'fuzz_float', 'fuzz_loop']
+FUZZERS = ['fuzz_int', 'fuzz_stmt', 'fuzz_match', 'fuzz_float', 'fuzz_loop', 'fuzz_many']
 
 
 def fuzz(strata, out):

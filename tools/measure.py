@@ -6,7 +6,8 @@
 
 What is measured (`tests/measure/`):
 
-  kernels   Nine loops and a few small shapes beside `rustc -C opt-level=3`, both for a plain
+  kernels   Nine loops, a few small shapes and four loops that work a word at a time (TEXT.md),
+            beside `rustc -C opt-level=3`, both for a plain
             x86-64 (`rust`) and for x86-64-v3 (`rust v3`). Milliseconds, nanoseconds for the shapes.
   layouts   A step of particles in four layouts and spheres culled against a frustum, beside the
             processor's wide instructions written by hand. Nanoseconds a particle or a sphere.
@@ -19,6 +20,12 @@ machine (`tests/measure/results.jsonl`); a change of 3% or more is marked. To co
 compilers on the same sources, build the first one's copy aside and name it with `--strata`:
 programs and `std` change between recordings too.
 
+A loop may run faster or slower for nothing but where in the program it came to be, which any change
+before it moves (PERFORMANCE.md, entry 64). So `kernels` and `layouts` are timed at four places in a
+line of 64 bytes, and the time given is the best of them; `placed` is how much longer the worst took,
+marked from 5%. Each row's instructions are kept as well, by a number made from them without their
+addresses: a time that changed where they did not is marked `same code`.
+
 Nothing here passes or fails by how long something took, and `cargo test` runs none of it.
 """
 
@@ -26,10 +33,12 @@ import argparse
 import ctypes
 import ctypes.wintypes
 import datetime
+import hashlib
 import json
 import os
 import platform
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -41,6 +50,7 @@ HERE = os.path.join(ROOT, "tests", "measure")
 OUT = os.path.join(ROOT, "target", "measure")
 RESULTS = os.path.join(HERE, "results.jsonl")
 MARK = 0.03
+PLACED = 0.05
 
 # The programs whose size is kept: `std` alone, then each kit that makes a large one.
 PROGRAMS = ["hello", "hashmap", "vec_and_sort", "self_full_compiler", "http_server", "physics_bench", "text_layout_bench", "openpbr_bench", "ui_showcase", "instrument_bench"]
@@ -79,6 +89,9 @@ class Strata:
     def check(self, source):
         return run([self.exe, "check", source], self.env)
 
+    def disasm(self, source):
+        return run([self.exe, "disasm", source], self.env)[0]
+
 
 def rows(exe, runs):
     """The program's `name|time|result` lines, each time the best of `runs`."""
@@ -100,12 +113,94 @@ def rust(source, name, flags):
     return exe
 
 
+def placed_at(strata, source, at, path):
+    """The program `source` written to `path`, with every function of it beginning `at` bytes into a line
+    of 64: before each goes one that does nothing of use, as long as that takes. (One before them all
+    would not do: the next loop the compiler places takes up what it moved.)"""
+    starts = list(re.finditer(r"^(?:up )?fn (\w+)", source, re.M))
+    names = [m[1] for m in starts]
+    longer = [0] * len(starts)
+    for _ in range(20):
+        text, end = [], 0
+        for k, m in enumerate(starts):
+            # Each store takes four bytes; so many are not written into the caller.
+            stores = "".join(f"    p[{i}] = a\n" for i in range(32 + 4 * longer[k]))
+            text += [source[end:m.start()], f"fn before_{names[k]}(a: u8, p: ^u8) {{\n{stores}}}\n\n"]
+            end = m.start()
+        body = source.index("\n", starts[names.index("main")].start()) + 1
+        calls = "".join(f"    before_{n}({i}, ^before[0])\n" for n in names for i in (1, 2))
+        text += [source[end:body], "    var before: [128]u8 = [0; 128]\n", calls, source[body:]]
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("".join(text))
+        begins = {n: int(p, 16) for p, n in re.findall(r"^0x(\w+) <(?:m\d+_)?(\w+)>:", strata.disasm(path), re.M)}
+        # One written into its callers has no place. What moves one moves those after it as well.
+        off, moved = False, 0
+        for k, n in enumerate(names):
+            if n in begins and (by := (at - begins[n] - moved) // 16 % 4):
+                was, longer[k] = longer[k], (longer[k] + by) % 4
+                moved += 16 * (longer[k] - was)
+                off = True
+        if not off:
+            return
+    print(f"  (not every function of {os.path.basename(path)} could be put {at} bytes into a line)")
+
+
+def functions_of(listing):
+    """Each function's instructions in a disassembly, as `(address, text)`, without those that do
+    nothing: how many of them there are is where the function is, not what it does."""
+    out, here = {}, None
+    for line in listing.splitlines():
+        if m := re.match(r"0x\w+ <(?:m\d+_)?(\w+)>:", line):
+            here = out.setdefault(m[1], [])
+        elif here is not None and (m := re.match(r"\s+(\w{8}): (?:[0-9A-F]{2} )+\s*(.+)", line)):
+            text = m[2].split(";")[0].strip()
+            if not text.startswith("nop"):
+                here.append((int(m[1], 16), text))
+    return out
+
+
+def fingerprints(source, listing):
+    """For each row a program writes (by what its name begins with), a number made from the instructions of the functions it times, or
+    from `main`'s where those are written into it."""
+    functions = functions_of(listing)
+    texts = {}
+    for name, body in functions.items():
+        at = {a: k for k, (a, _) in enumerate(body)}
+        near = lambda m: f"@{at[int(m[0], 16)]}" if int(m[0], 16) in at else "@"
+        # Where a constant or another function is depends on what else there is.
+        texts[name] = "\n".join(re.sub(r"\[rip [+-] \d+\]", "[rip]", re.sub(r"0x\w{8}\b", near, t)) for _, t in body)
+    found, start = {}, 0
+    for m in re.finditer(r'\brow\("(\w+)"', source):
+        # From the row before it, or where the function it is in begins.
+        start = max(start, source.rfind("\nfn ", 0, m.start()), source.rfind("\nup fn ", 0, m.start()))
+        called = sorted({n for n in re.findall(r"(?<!fn )\b(\w+)\(", source[start:m.start()]) if n in texts and n != "row"})
+        start = m.end()
+        found[m[1]] = hashlib.sha256("\n\n".join(texts[n] for n in called or ["main"]).encode()).hexdigest()[:12]
+    return found
+
+
 def twins(strata, runs, name, references):
-    """A Strata program of `tests/measure` beside its twins: {row: {"strata": t, reference: t}}."""
-    exe = os.path.join(OUT, name + "_strata.exe")
-    strata.build(os.path.join(HERE, name + ".str"), exe)
-    ours, results = rows(exe, runs)
-    table = {k: {"strata": v} for k, v in ours.items()}
+    """A Strata program of `tests/measure` beside its twins: {row: {"strata": t, reference: t}}, with how
+    much longer it takes at the worst of four places and what its instructions are."""
+    source = open(os.path.join(HERE, name + ".str"), encoding="utf-8").read()
+    exes, code = [], {}
+    for at in range(0, 64, 16):
+        path = os.path.join(OUT, f"{name}_strata_{at}")
+        placed_at(strata, source, at, path + ".str")
+        strata.build(path + ".str", path + ".exe")
+        exes.append(path + ".exe")
+        code = code or fingerprints(source, strata.disasm(path + ".str"))
+    # In turn, so that what else the machine does falls on all alike.
+    places, results = [{} for _ in exes], {}
+    for _ in range(runs):
+        for best, exe in zip(places, exes):
+            ours, results = rows(exe, 1)
+            for k, v in ours.items():
+                best[k] = min(best.get(k, float("inf")), v)
+    table = {}
+    for k in places[0]:
+        times = [best[k] for best in places]
+        table[k] = {"strata": min(times), "placed": round(max(times) / min(times) - 1, 4), "code": code.get(k, code.get(k.rsplit("_", 1)[0]))}
     for label, flags in references:
         theirs, their_results = rows(rust(os.path.join(HERE, name + ".rs"), f"{name}_{label.replace(' ', '_')}", flags), runs)
         for k, v in theirs.items():
@@ -168,12 +263,12 @@ def math_program():
     src += ["", "let N: i64 = 2000000", "var u: [4096]f64 = [0.0; 4096]", "var s: [4096]f64 = [0.0; 4096]", "var uf: [4096]f32 = [0.0; 4096]", "var sink: f64 = 0.0", ""]
 
     def loop(name, ty, body, two=False):
-        src.extend([f"fn {name}(xs: *{ty}) -> {ty} {{", f"    var t: {ty} = 0.0", "    loop i in 0..N {", "        let x = xs[i & 4095]"]
+        src.extend([f"fn {name}(xs: ^{ty}) -> {ty} {{", f"    var t: {ty} = 0.0", "    loop i in 0..N {", "        let x = xs[i & 4095]"]
                    + (["        let y = xs[(i + 1777) & 4095]"] if two else []) + [f"        t += {body}", "    }", "    return t", "}", ""])
 
     for ty in ("f64", "f32"):
         loop(f"base_{ty}", ty, "x")
-        src.extend([f"fn best_{ty}(f: fn(*{ty}) -> {ty}, xs: *{ty}) -> i64 {{", "    var best: i64 = 0x7FFFFFFFFFFFFFFF", "    loop k in 0..3 {", "        let t0 = time.now_ns()",
+        src.extend([f"fn best_{ty}(f: fn(^{ty}) -> {ty}, xs: ^{ty}) -> i64 {{", "    var best: i64 = 0x7FFFFFFFFFFFFFFF", "    loop k in 0..3 {", "        let t0 = time.now_ns()",
                     "        sink += f(xs) as f64", "        let d = time.now_ns() - t0", "        if d < best { best = d }", "    }", "    return best", "}", ""])
     calls = []
 
@@ -194,10 +289,10 @@ def math_program():
         both(name, "f32", expr, f"{c}(x, y)", "uf", True)
     src += ["up fn main() -> i64 {", "    var seed: u64 = 0x9E3779B97F4A7C15", "    loop i in 0..4096 {", "        seed = seed *% 6364136223846793005 +% 1442695040888963407",
             "        let r = ((seed >> 11) as f64) / 9007199254740992.0", "        u[i] = 0.05 + r * 19.9", "        s[i] = r * 1.98 - 0.99", "        uf[i] = (0.05 + r * 19.9) as f32", "    }",
-            "    let b_f64 = best_f64(base_f64, &u[0])", "    let b_f32 = best_f32(base_f32, &uf[0])"]
+            "    let b_f64 = best_f64(base_f64, ^u[0])", "    let b_f32 = best_f32(base_f32, ^uf[0])"]
     for name, ty, args in calls:
         for side in ("s", "c"):
-            src.append(f'    fmt.println("{side}_{name}|{{:.3}}|0", ((best_{ty}({side}_{name}, &{args}[0]) - b_{ty}) as f64) / (N as f64))')
+            src.append(f'    fmt.println("{side}_{name}|{{:.3}}|0", ((best_{ty}({side}_{name}, ^{args}[0]) - b_{ty}) as f64) / (N as f64))')
     return "\n".join(src + ["    return 0", "}", ""])
 
 
@@ -302,19 +397,25 @@ def number(v):
 
 
 def show(group, table, last):
-    references = [k for k in next(iter(table.values())) if k != "strata"]
+    references = [k for k in next(iter(table.values())) if k not in ("strata", "placed", "code")]
+    placed = any("placed" in r for r in table.values())
     print(f"\n{group}" + (f"   (last: {last['label']}, {last['date']})" if last else ""))
-    print(f"  {'':<24}{'strata':>12}{'last':>12}{'change':>10}" + "".join(f"{r:>12}{'times':>7}" for r in references))
+    print(f"  {'':<24}{'strata':>12}{'last':>12}{'change':>10}" + (f"{'placed':>9}" if placed else "") + "".join(f"{r:>12}{'times':>7}" for r in references))
     for name, r in table.items():
-        before = last["table"].get(name, {}).get("strata") if last else None
+        was = last["table"].get(name, {}) if last else {}
+        before, alike = was.get("strata"), was.get("code") and was.get("code") == r.get("code")
         line = f"  {name:<24}{number(r['strata']):>12}"
         if before:
             change = r["strata"] / before - 1
             line += f"{number(before):>12}{change * 100:>+8.1f}%{'*' if abs(change) >= MARK else ' '}"
         else:
             line += f"{'':>12}{'':>10}"
+        if placed:
+            line += f"{r['placed'] * 100:>+7.1f}%{'*' if r['placed'] >= PLACED else ' '}"
         for ref in references:
             line += f"{number(r[ref]):>12}{r['strata'] / r[ref]:>7.2f}" if r.get(ref, 0) > 0 else f"{'-':>12}{'':>7}"
+        if before and abs(r["strata"] / before - 1) >= MARK and alike:
+            line += "  same code"
         print(line)
 
 

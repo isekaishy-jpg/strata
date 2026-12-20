@@ -7,6 +7,12 @@
 //!    module-level data (tree shaking)
 //! 6. Tail calls: self tail calls become loops; other calls in tail position become `jmp`
 //! 7. Constant-offset reads of module-level `let` globals become constants
+//!
+//! **When you change this or the emitter**, what comes after the code you made shorter or longer moves,
+//! and a loop can run a fifth slower for where it now is, its own instructions being the same
+//! (PERFORMANCE.md, entry 64). Run `python -I tools/measure.py kernels layouts` before and after: a time
+//! marked `same code` only moved, and `placed` says how much a place can cost. `pad_before` in
+//! `codegen/emit.rs` is what places loops.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 

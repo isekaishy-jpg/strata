@@ -255,21 +255,9 @@ type Win32FindDataW = packed {
     reserved1: u32,
 }
 
-extern "kernel32.dll" fn WideCharToMultiByte(
-    code_page: u32,
-    flags: u32,
-    wide: ?^u16,
-    wide_len: i32,
-    out: ?^u8,
-    out_len: i32,
-    default_char: ?^u8,
-    used_default: ?*i32,
-) -> i32
-let CP_UTF8: u32 = 65001
-
-// A file name is at most 255 UTF-16 units, each at most 3 bytes of UTF-8 (a surrogate pair
-// is 2 units and 4 bytes).
-let NAME_BYTES: i64 = 768
+// Windows gives a name of at most 259 UTF-16 units, each at most 3 bytes of UTF-8 (a surrogate
+// pair is 2 units and 4 bytes).
+let NAME_BYTES: i64 = 784
 let DIR_BLOCK_BYTES: i64 = FIND_DATA_BYTES + NAME_BYTES
 
 /// The entries of a directory, `.` and `..` left out, from `fs.read_dir`. Close it with
@@ -304,8 +292,9 @@ up fn DirIter.next(self: *DirIter) -> ?DirEntry {
             continue
         }
         let buf = ^raw_fd[FIND_DATA_BYTES]
-        let n = WideCharToMultiByte(CP_UTF8, 0, name_ptr, -1, buf, NAME_BYTES as i32, null, null)
-        let len = if n > 0 { (n - 1) as i64 } else { 0 }
+        // The one way a name goes, so that it names its file again (`mem.wide_temp`).
+        let fits = mem.utf8_into(name_ptr, -1, buf[0..NAME_BYTES])
+        let len = if fits != null { fits } else { 0 }
         let sz = (((fd.size_high as u64) << 32) | (fd.size_low as u64)) as i64
         return DirEntry {
             name: buf[0..len],
@@ -1111,6 +1100,22 @@ test "bug96 utf8 names reach windows as written" {
     let shown = testing.printed()
     assert(str.contains(shown, "a file named café.txt exists:   yes"))
     assert(str.contains(shown, "list_dir entry: 日本.txt   fs.exists on that name: true"))
+}
+
+test "bug390 a name with half a surrogate pair names its file again" {
+    var arena = mem.Arena.pages(1 << 16)
+    defer arena.destroy()
+    let dir = "bug390"
+    mkdir(dir)
+    let name = "half\xED\xA0\x80 \xF0\x9F\x98\x80.txt"
+    let path = joined(dir, name, &arena)
+    assert((write_file(path, "here") catch -1) == 4)
+    let all = list_dir(dir, &arena) catch { assert(false)
+    return }
+    assert(all.len == 1 && str.eq(all.ptr[0].name, name))
+    let back = read_file(joined(dir, all.ptr[0].name, &arena), &arena) catch "unread"
+    assert(str.eq(back, "here"))
+    assert(delete_file(path) && rmdir(dir))
 }
 
 test "bug97 a path holding a nul names no file" {

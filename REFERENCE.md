@@ -65,7 +65,7 @@ Factual inventory of what is available in Strata `v1.8.4` (native Windows x86_64
 - **Globals**: `let NAME: T = expr`, `var NAME: T = expr`, `threadlocal var NAME: T = expr`. A global's first value may hold functions (`let TABLE: [2]fn(i64) -> i64 = [one, two]`, a record with a `fn` or `?fn` field) and strings inside arrays and records (`let NAMES: [3]str = ["alpha", "beta", "gamma"]`); a global that holds a function is called by its name (`hook(1)`, `lib.hook(1)`). A `threadlocal var` cannot start as a function, and a choice with a function or a string in a payload cannot be a global's first value
 - **Functions & Methods**:
   - `fn name(a: T) -> R { ... }`
-  - Type-associated methods: `fn Type.method(self: *Type, ...) -> R` (callable via `x.method(...)` or `Type.method(&x, ...)`; UFCS also resolves `x.f(...)` to module function `f(x, ...)`)
+  - Type-associated methods: `fn Type.method(self: *Type, ...) -> R` (callable via `x.method(...)` or `Type.method(&x, ...)`; UFCS also resolves `x.f(...)` to module function `f(x, ...)`, and so for an interface value whose interface has no method `f`)
   - Foreign calling conventions: `extern fn`, `extern win64 fn`, `extern com fn`
 - **Mutual recursion grouping**: `snode group { fn a() ... fn b() ... }`
 - **FFI declarations**:
@@ -191,7 +191,7 @@ Factual inventory of what is available in Strata `v1.8.4` (native Windows x86_64
 | **Strings, Formatting & Parsing** | `std.str`, `std.utf8`, `std.fmt` (`StringBuilder`, checked formatting), `std.cli`, `std.path`, `std.log` |
 | **Binary & Numerics** | `std.num` (numbers as text and back), `std.bin` (LE/BE reader/writer), `std.bitstream`, `std.bits`, `std.math`, `std.u128`, `std.simd`, `std.reflect` (`TypeInfo`, `Any`) |
 | **Concurrency** | `std.sync` (threads, SRWLock mutex), `std.atomic`, `std.chan` (bounded MPMC `Chan[T]`), `std.spsc` (lock-free SPSC ring) |
-| **OS, I/O & Networking (Win32)** | `std.io`, `std.fs`, `std.net` (TCP/UDP), `std.iocp` (IOCP event loop), `std.pipe` (Named Pipes), `std.proc` (child processes), `std.env`, `std.dynlib`, `std.time`, `std.date`, `std.term`, `std.clip`, `std.reg`, `std.sys`, `std.cpu` |
+| **OS, I/O & Networking (Win32)** | `std.io` (a console is given text, whatever its code page; a file or a pipe the bytes themselves), `std.fs`, `std.net` (TCP/UDP), `std.iocp` (IOCP event loop), `std.pipe` (Named Pipes), `std.proc` (child processes), `std.env`, `std.dynlib`, `std.time`, `std.date`, `std.term`, `std.clip`, `std.reg`, `std.sys`, `std.cpu` |
 | **Testing & Tracing** | `std.testing`, `std.assertion` and `std.testrun` (what `assert` and the test runner use), `std.trace` |
 | **Raw Windows Bindings** | `std.win32` (core kernel32/user32), `std.windows` (`std.windows.Win32.*`, generated from `windows-sys 0.61.2`) |
 
