@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::ast::{AssignOp, BinaryOp, CallConv, UnaryOp};
+use crate::builtins::Instead;
 use crate::typed_ast::*;
 use crate::types::*;
 
@@ -76,6 +77,11 @@ pub enum Instr {
     ShrImm { dst: VReg, src: VReg, shift: u8, signed: bool },
     BinOp { dst: VReg, op: BinaryOp, lhs: VReg, rhs: VReg, ty: IrTy, signed: bool },
     UnOp { dst: VReg, op: UnaryOp, src: VReg, ty: IrTy },
+    /// One of the processor's own operations, in place of the body of a function of `std` that means
+    /// the same (`MathOp`), its operands the first `op.takes()` of `args`. `ty` is what it works on.
+    /// Formed by the optimizer; before it only a square root and a fused multiply-add are, whose
+    /// bodies are too slow for the interpreters.
+    Math { dst: VReg, op: MathOp, args: [VReg; 3], ty: IrTy },
     /// `signed: false` reads all 64 bits of `src` as an unsigned number.
     IntToFloat { dst: VReg, src: VReg, signed: bool },
     /// Truncates toward zero into the integer type of the given size and signedness. A
@@ -89,7 +95,15 @@ pub enum Instr {
     Select { dst: VReg, cond: VReg, yes: VReg, no: VReg },
     Call { dst: Option<VReg>, fn_id: FnId, args: Vec<(VReg, IrTy)>, ret_ty: Option<IrTy> },
     CallExtern { dst: Option<VReg>, extern_id: ExternId, args: Vec<(VReg, IrTy)>, ret_ty: Option<IrTy> },
-    CallIndirect { dst: Option<VReg>, callee: VReg, args: Vec<(VReg, IrTy)>, ret_ty: Option<IrTy> },
+    /// `gives`: how a record comes back, where the first argument is where to write one
+    /// (`IrFn::gives`).
+    CallIndirect { dst: Option<VReg>, callee: VReg, args: Vec<(VReg, IrTy)>, ret_ty: Option<IrTy>, gives: Option<Gives> },
+    /// One of the numbers a call gave back, which came in register number `from` of those of its kind
+    /// (`crate::given`), all bits past its `size` 0. It is right after the call, with the others.
+    Taken { dst: VReg, from: u8, size: MemSize },
+    /// Put what the function gives back in the registers it is to be in. It is the last of its block,
+    /// before a `Ret(None)`.
+    Give { vals: Vec<(VReg, IrTy)> },
     /// An operation the compiler provides as a built-in (`crate::builtins::Intrinsic`). It
     /// reads and writes memory through its address arguments, so the optimizer never moves,
     /// folds or removes it. `dst` is its value, for one that gives one.
@@ -197,6 +211,94 @@ pub fn positions_at_block_starts(f: &IrFn) -> Vec<Option<PosAt>> {
     }
 }
 
+/// An operation the processor has that the language has not: what a function of `std` written in
+/// Strata means, done at once. `crate::comptime::arith::math` says what each gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MathOp {
+    Sqrt,
+    Abs,
+    /// The first with the sign of the second.
+    CopySign,
+    Floor,
+    Ceil,
+    Trunc,
+    /// To the nearest whole number, a tie to the even one.
+    Even,
+    /// `a * b + c`, rounded once. Of NaN operands the first one's comes out.
+    Fma,
+    /// A float's bits as a whole number, and back.
+    Bits,
+    FromBits,
+    Popcnt,
+    Ctz,
+    Clz,
+    /// The high 64 bits of the 128 of `a * b`, with no sign or with one.
+    MulHigh,
+    MulHighSigned,
+    /// `a:b / c`, 128 bits by 64, where `a < c` so that the quotient is one word.
+    DivWide,
+    /// The eight bytes in the opposite order.
+    Swap,
+    /// Whether `a + b`, `a - b` or `a * b` does not fit an `i64`, and whether `a * b` does not fit a
+    /// `u64`: 1 or 0.
+    AddOver,
+    SubOver,
+    MulOver,
+    MulOverUnsigned,
+    /// `a + b`, and the low half of `a * b`, as instructions that leave in the flags whether it fits;
+    /// `a + (b < c)` and `a - (b < c)`, `b` and `c` without sign. Formed by `crate::flags` alone.
+    Sum,
+    Low,
+    Carry,
+    Borrow,
+}
+
+impl MathOp {
+    /// How many operands it has.
+    pub fn takes(self) -> usize {
+        match self {
+            MathOp::Fma | MathOp::DivWide | MathOp::Carry | MathOp::Borrow => 3,
+            MathOp::CopySign | MathOp::MulHigh | MathOp::MulHighSigned | MathOp::Sum | MathOp::Low => 2,
+            MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned => 2,
+            _ => 1,
+        }
+    }
+
+    /// Whether its answer is yes or no, which the flags have.
+    pub fn asks(self) -> bool {
+        matches!(self, MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned)
+    }
+
+    /// What its answer is, for operands of type `ty`.
+    pub fn gives(self, ty: IrTy) -> IrTy {
+        if self == MathOp::Bits { IrTy::I64 } else { ty }
+    }
+}
+
+/// A number of a record that comes back in registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    pub off: u8,
+    pub size: MemSize,
+    /// The place is also that of a smaller number, as the value and the error of a `T ! E` are in one.
+    pub shared: bool,
+}
+
+/// A record that comes back in registers: its numbers, and the memory it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gives {
+    pub(crate) parts: [Part; 4],
+    pub(crate) count: u8,
+    pub(crate) size: u8,
+    pub(crate) align: u8,
+}
+
+impl Gives {
+    pub(crate) fn parts(&self) -> &[Part] {
+        &self.parts[..self.count as usize]
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BasicBlock {
     pub id: BlockId,
@@ -210,7 +312,12 @@ pub struct IrFn {
     pub name: String,
     pub params: Vec<(VReg, IrTy)>,
     pub ret_ty: Option<IrTy>,
+    /// It writes a record through its first parameter, where to which its caller says.
     pub has_sret: bool,
+    /// Foreign code calls it, which expects of it what Windows' rules say a function keeps.
+    pub outside: bool,
+    /// How that record comes back once `crate::given` has been over the program.
+    pub gives: Option<Gives>,
     pub slots: Vec<StackSlot>,
     pub blocks: Vec<BasicBlock>,
     pub vreg_types: Vec<IrTy>,
@@ -219,6 +326,53 @@ pub struct IrFn {
     pub pure_fn: bool,
     /// It is sure to return: it has no loop, and nor has what it calls.
     pub ends: bool,
+    /// The instructions the optimizer puts in place of its body (`crate::builtins::instead_of`).
+    pub instead: Option<crate::builtins::Instead>,
+}
+
+impl IrFn {
+    /// Put the processor's instructions in place of the body, for a function that has any.
+    pub(crate) fn put_instead(&mut self) {
+        let Some(instead) = self.instead else { return };
+        let arg = |i: usize| self.params.get(i).map_or(self.params[0].0, |p| p.0);
+        let args = [arg(0), arg(1), arg(2)];
+        let ret = self.ret_ty.expect("it gives a number");
+        let mut instrs = Vec::new();
+        let mut blocks = Vec::new();
+        let types = &mut self.vreg_types;
+        let mut put = |make: &dyn Fn(VReg) -> Instr, ty: IrTy| -> VReg {
+            types.push(ty);
+            instrs.push(make(types.len() - 1));
+            types.len() - 1
+        };
+        let answer = match instead {
+            Instead::DivWide => put(&|dst| Instr::Math { dst, op: MathOp::DivWide, args, ty: IrTy::I64 }, IrTy::I64),
+            Instead::One(op, ty) => put(&|dst| Instr::Math { dst, op, args, ty }, op.gives(ty)),
+            // A half less its last bit: with a half itself, the number just under a half would go to 1.
+            Instead::Round(ty) => {
+                let val = if ty == IrTy::F32 { f32::from_bits(0x3EFF_FFFF) as f64 } else { f64::from_bits(0x3FDF_FFFF_FFFF_FFFF) };
+                let most = put(&|dst| Instr::ConstFloat { dst, val }, ty);
+                let signed = put(&|dst| Instr::Math { dst, op: MathOp::CopySign, args: [most, args[0], args[0]], ty }, ty);
+                let sum = put(&|dst| Instr::BinOp { dst, op: BinaryOp::Add, lhs: args[0], rhs: signed, ty, signed: true }, ty);
+                put(&|dst| Instr::Math { dst, op: MathOp::Trunc, args: [sum; 3], ty }, ty)
+            }
+        };
+        let answers = |v: VReg| Terminator::Ret(Some((v, ret)));
+        if instead == Instead::DivWide {
+            // The processor stops a division whose quotient does not fit.
+            types.extend([IrTy::I64; 2]);
+            let (fits, most) = (types.len() - 2, types.len() - 1);
+            let asks = Instr::BinOp { dst: fits, op: BinaryOp::Lt, lhs: args[0], rhs: args[2], ty: IrTy::I64, signed: false };
+            blocks.push(BasicBlock { id: 0, instrs: vec![asks], term: Terminator::Branch { cond: fits, then_bb: 1, else_bb: 2 } });
+            blocks.push(BasicBlock { id: 1, instrs, term: answers(answer) });
+            blocks.push(BasicBlock { id: 2, instrs: vec![Instr::ConstInt { dst: most, val: -1 }], term: answers(most) });
+        } else {
+            blocks.push(BasicBlock { id: 0, instrs, term: answers(answer) });
+        }
+        self.slots.clear();
+        self.blocks = blocks;
+        self.instead = None;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -436,7 +590,8 @@ impl<'a> IrLowerer<'a> {
         }
         let mut functions = Vec::new();
         for f in prog.functions {
-            let ir_fn = lowerer.lower_fn(f);
+            let mut ir_fn = lowerer.lower_fn(f);
+            ir_fn.outside = f.conv.is_foreign() || full.handed_out.contains(&f.id);
             functions.push(ir_fn);
         }
         let mut stops: Vec<(FnId, bool)> = [false, true].into_iter().filter_map(|m| lowerer.stops[m as usize].map(|id| (id, m))).collect();
@@ -649,11 +804,14 @@ impl<'a> IrLowerer<'a> {
         IrFn {
             pure_fn: false,
             ends: false,
+            instead: None,
             id,
             name: if with_message { "strata_panic" } else { "strata_stop" }.to_string(),
             params: (0..count).map(|p| (p, IrTy::I64)).collect(),
             ret_ty: None,
             has_sret: false,
+            gives: None,
+            outside: false,
             slots: Vec::new(),
             blocks: vec![BasicBlock { id: 0, instrs, term: Terminator::Ret(None) }],
             vreg_types: types,
@@ -855,14 +1013,7 @@ impl<'a> IrLowerer<'a> {
     }
 
     fn mem_size_of(ty: &Ty) -> MemSize {
-        match ty {
-            Ty::Bool | Ty::I8 | Ty::U8 => MemSize::B1,
-            Ty::I16 | Ty::U16 => MemSize::B2,
-            Ty::I32 | Ty::U32 => MemSize::B4,
-            Ty::F32 => MemSize::F32,
-            Ty::F64 => MemSize::F64,
-            _ => MemSize::B8,
-        }
+        mem_size_of(ty)
     }
 
     pub fn lower_fn(&mut self, f: &TypedFn) -> IrFn {
@@ -878,12 +1029,14 @@ impl<'a> IrLowerer<'a> {
 
         let ir_fn = IrFn {
             pure_fn: false,
-            ends: false,
+            ends: false, instead: f.instead,
             id: f.id,
             name: f.name.clone(),
             params: Vec::new(),
             ret_ty,
             has_sret,
+            gives: crate::given::gives(self.prog.types, &f.ret),
+            outside: false,
             slots: Vec::new(),
             blocks: vec![BasicBlock {
                 id: 0,
@@ -987,6 +1140,10 @@ impl<'a> IrLowerer<'a> {
             }
         }
 
+        // The interpreters run a body, which is what it means; but for these two it is too long.
+        if matches!(f.instead, Some(Instead::One(MathOp::Sqrt | MathOp::Fma, _))) {
+            b.ir_fn.put_instead();
+        }
         b.ir_fn
     }
 
@@ -1001,16 +1158,20 @@ impl<'a> IrLowerer<'a> {
             RetPass::Scalar => Some(Self::ir_ty_of(&f.ret)),
             // The record's bytes, or the hidden pointer handed back, in RAX.
             RetPass::Bytes(_) | RetPass::Hidden { .. } => Some(IrTy::I64),
+            RetPass::Numbers => unreachable!("Strata's own rule"),
         };
         let ir_fn = IrFn {
             pure_fn: false,
             ends: false,
+            instead: None,
             id: f.id,
             name: f.name.clone(),
             params: Vec::new(),
             ret_ty,
             // The hidden pointer is handled here, not by the Strata rules for one.
             has_sret: false,
+            gives: None,
+            outside: false,
             slots: Vec::new(),
             blocks: vec![BasicBlock { id: 0, instrs: Vec::new(), term: Terminator::None }],
             vreg_types: Vec::new(),
@@ -1122,6 +1283,18 @@ pub(crate) enum ArgPass {
     Pair,
 }
 
+/// How a number of this type is kept in memory.
+pub(crate) fn mem_size_of(ty: &Ty) -> MemSize {
+    match ty {
+        Ty::Bool | Ty::I8 | Ty::U8 => MemSize::B1,
+        Ty::I16 | Ty::U16 => MemSize::B2,
+        Ty::I32 | Ty::U32 => MemSize::B4,
+        Ty::F32 => MemSize::F32,
+        Ty::F64 => MemSize::F64,
+        _ => MemSize::B8,
+    }
+}
+
 /// How a result comes back from a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetPass {
@@ -1133,6 +1306,8 @@ pub(crate) enum RetPass {
     /// Through a pointer the caller passes: the first argument, or the second (right after
     /// `this`) for a C++ or COM method. A foreign callee hands the pointer back in RAX.
     Hidden { after_this: bool },
+    /// A record of a few numbers, each in a register (the Strata convention only).
+    Numbers,
 }
 
 /// The register width of a record Windows x64 passes in a register: exactly 1, 2, 4 or 8
@@ -1174,6 +1349,7 @@ pub(crate) fn ret_pass(types: &TypeTable, ty: &Ty, conv: CallConv) -> RetPass {
         return RetPass::Scalar;
     }
     match conv {
+        CallConv::Strata if crate::given::gives(types, ty).is_some() => RetPass::Numbers,
         CallConv::Strata => RetPass::Hidden { after_this: false },
         CallConv::C | CallConv::Win64 => match register_sized(types.size_of(ty)) {
             Some(size) => RetPass::Bytes(size),
@@ -1231,16 +1407,20 @@ pub fn add_export_wrappers(ir: &mut IrProgram, prog: &TypedProgram) {
         if !f.ret.is_aggregate()
             && f.params.iter().all(|(_, ty)| in_register(ty).is_none() && !passed_in_two_registers(&prog.types, ty))
         {
+            ir.functions[fid].outside = true;
             continue;
         }
         let mut w = IrFn {
             pure_fn: false,
             ends: false,
+            instead: None,
             id: ir.functions.len(),
             name: format!("{}__c_abi", f.name),
             params: Vec::new(),
             ret_ty: None,
             has_sret: false,
+            gives: None,
+            outside: true,
             slots: Vec::new(),
             blocks: Vec::new(),
             vreg_types: Vec::new(),
@@ -3440,6 +3620,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     callee: cv,
                     args: ir_args,
                     ret_ty: None,
+                    gives: None,
                 });
             }
             TypedExprKind::InterfaceCall {
@@ -3458,6 +3639,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     callee: fn_ptr,
                     args: ir_args,
                     ret_ty: None,
+                    gives: None,
                 });
             }
             TypedExprKind::Intrinsic { op, args } => {
@@ -3651,11 +3833,12 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             }
             RetPass::Bytes(_) => (Some(self.new_vreg(IrTy::I64)), Some(IrTy::I64)),
             RetPass::Void | RetPass::Hidden { .. } => (None, None),
+            RetPass::Numbers => unreachable!("Strata's own rule"),
         };
         match target {
             CallTarget::Direct(fn_id) => self.emit(Instr::Call { dst, fn_id, args: ir_args, ret_ty }),
             CallTarget::Extern(extern_id) => self.emit(Instr::CallExtern { dst, extern_id, args: ir_args, ret_ty }),
-            CallTarget::Indirect(callee) => self.emit(Instr::CallIndirect { dst, callee, args: ir_args, ret_ty }),
+            CallTarget::Indirect(callee) => self.emit(Instr::CallIndirect { dst, callee, args: ir_args, ret_ty, gives: None }),
         }
         match rp {
             RetPass::Bytes(size) => {
@@ -3665,7 +3848,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 None
             }
             RetPass::Scalar => dst,
-            RetPass::Void | RetPass::Hidden { .. } => None,
+            RetPass::Void | RetPass::Hidden { .. } | RetPass::Numbers => None,
         }
     }
 
@@ -3987,6 +4170,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     callee: cv,
                     args: ir_args,
                     ret_ty: None,
+                    gives: crate::given::gives(self.lowerer.prog.types, &expr.ty),
                 });
             }
             TypedExprKind::MakeInterface {
@@ -4035,6 +4219,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     callee: fn_ptr,
                     args: ir_args,
                     ret_ty: None,
+                    gives: crate::given::gives(self.lowerer.prog.types, &expr.ty),
                 });
             }
             TypedExprKind::Ok(inner) => {
@@ -4501,6 +4686,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     callee: cv,
                     args: ir_args,
                     ret_ty: Some(ir_ty),
+                    gives: None,
                 });
                 self.normalize_abi_return(d, &expr.ty)
             }
@@ -4521,6 +4707,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     callee: fn_ptr,
                     args: ir_args,
                     ret_ty: Some(ir_ty),
+                    gives: None,
                 });
                 self.normalize_abi_return(d, &expr.ty)
             }

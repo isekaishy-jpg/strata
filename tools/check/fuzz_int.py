@@ -1,4 +1,5 @@
-"""Differential fuzzer for integer arithmetic: random typed expressions, checked against Python."""
+"""Differential fuzzer for integer arithmetic: random typed expressions, checked and saturating
+arithmetic, products and divisions of 128 bits and carries among them, against Python."""
 import argparse
 import os
 import sys
@@ -54,7 +55,7 @@ class Gen:
                 # a typed local constant, so the literal's type is fixed
                 return f'({text} as {t})', lambda env, v=v: wrap(v, t)
             return f'({text} as {t})', lambda env, v=v: wrap(v, t)
-        kind = r.choice(['bin', 'bin', 'bin', 'shift', 'div', 'neg', 'not', 'cast', 'if', 'match'])
+        kind = r.choice(['bin', 'bin', 'bin', 'shift', 'div', 'neg', 'not', 'cast', 'if', 'match', 'checked', 'carry', 'wide'])
         if kind == 'bin':
             op = r.choice(['+%', '-%', '*%', '&', '|', '^'])
             a, fa = self.expr(t, depth - 1)
@@ -62,6 +63,45 @@ class Gen:
             f = {'+%': lambda x, y: x + y, '-%': lambda x, y: x - y, '*%': lambda x, y: x * y,
                  '&': lambda x, y: x & y, '|': lambda x, y: x | y, '^': lambda x, y: x ^ y}[op]
             return f'({a} {op} {b})', lambda env: wrap(f(fa(env), fb(env)), t)
+        if kind == 'checked':
+            # Whether the exact answer fits, and what is given where it does not.
+            op = r.choice(['add', 'sub', 'mul'])
+            f = {'add': lambda x, y: x + y, 'sub': lambda x, y: x - y, 'mul': lambda x, y: x * y}[op]
+            (a, fa), (b, fb), (c, fc) = (self.expr(t, depth - 1), self.expr(t, depth - 1), self.expr(t, depth - 2))
+            lo = -(1 << (bits - 1)) if signed else 0
+            hi = (1 << (bits - 1)) - 1 if signed else (1 << bits) - 1
+            if r.random() < 0.4:
+                return f'math.sat_{op}[{t}]({a}, {b})', lambda env: min(hi, max(lo, f(fa(env), fb(env))))
+
+            def checked(env):
+                v = f(fa(env), fb(env))
+                return v if lo <= v <= hi else fc(env)
+            return f'or_else[{t}](math.checked_{op}[{t}]({a}, {b}), {c})', checked
+        if kind == 'carry':
+            (a, fa), (b, fb), (c, fc) = self.expr(t, depth - 1), self.expr('u64', depth - 1), self.expr('u64', depth - 2)
+            op, sign = r.choice([('+%', 1), ('-%', -1)])
+            one, zero = r.choice([(1, 0), (1, 0), (0, 1)])
+            cmp, f = r.choice([('<', lambda p, q: p < q), ('>', lambda p, q: p > q), ('<=', lambda p, q: p <= q), ('>=', lambda p, q: p >= q)])
+            return (f'({a} {op} (if {b} {cmp} {c} {{ {one} as {t} }} else {{ {zero} as {t} }}))',
+                    lambda env: wrap(fa(env) + sign * (one if f(fb(env), fc(env)) else zero), t))
+        if kind == 'wide':
+            (a, fa), (b, fb), (c, fc) = (self.expr('u64', depth - 1) for _ in range(3))
+            how = r.choice(['high', 'signed', 'both', 'div', 'rem', 'swap'])
+            if how == 'high':
+                return f'(bits.mul_high({a}, {b}) as {t})', lambda env: wrap(fa(env) * fb(env) >> 64, t)
+            if how == 'signed':
+                return (f'(bits.mul_high_signed({a} as i64, {b} as i64) as {t})',
+                        lambda env: wrap(wrap(fa(env), 'i64') * wrap(fb(env), 'i64') >> 64, t))
+            if how == 'both':
+                return f'(both({a}, {b}) as {t})', lambda env: wrap((fa(env) * fb(env) >> 64) ^ (fa(env) * fb(env)), t)
+            if how == 'swap':
+                return f'(bits.swap_bytes({a}) as {t})', lambda env: wrap(int.from_bytes(fa(env).to_bytes(8, 'little'), 'big'), t)
+
+            def divided(env):
+                d = fc(env) | 1
+                n = ((fa(env) % d) << 64) | fb(env)
+                return wrap(n // d if how == 'div' else n % d, t)
+            return f'({how}_wide({a}, {b}, {c}) as {t})', divided
         if kind == 'shift':
             op = r.choice(['<<', '>>'])
             a, fa = self.expr(t, depth - 1)
@@ -153,7 +193,26 @@ def program(rng, k):
         mains.append(f'    loop i in 0..{len(rows)} {{ io.println_i64(f{f}({args}) as i64) }}')
         for row in rows:
             expect.append(as_i64(fn([wrap(v, t) for v, t in zip(row, ptypes)])))
-    src = 'use std.io\n\n' + '\n'.join(globals_) + '\n\n' + '\n\n'.join(fns) + '\n\nfn main() {\n' + '\n'.join(mains) + '\n}\n'
+    helpers = '''fn or_else[T](v: ?T, other: T) -> T {
+    if v == null { return other }
+    return v
+}
+fn both(a: u64, b: u64) -> u64 {
+    let (high, low) = math.mul_wide(a, b)
+    return high ^ low
+}
+fn div_wide(a: u64, b: u64, c: u64) -> u64 {
+    let d = c | 1
+    let (q, _) = math.div_wide(a % d, b, d)
+    return q
+}
+fn rem_wide(a: u64, b: u64, c: u64) -> u64 {
+    let d = c | 1
+    let (_, r) = math.div_wide(a % d, b, d)
+    return r
+}
+'''
+    src = 'use std.bits\nuse std.io\nuse std.math\n\n' + helpers + '\n'.join(globals_) + '\n\n' + '\n\n'.join(fns) + '\n\nfn main() {\n' + '\n'.join(mains) + '\n}\n'
     return src, expect
 
 

@@ -7,6 +7,7 @@
 //! `u64` keeps its top bit in the sign bit.
 
 use crate::ast::BinaryOp;
+use crate::ir::{IrTy, MathOp};
 use crate::types::Ty;
 
 /// A 64-bit operation as the machine does it: `+`, `-` and `*` wrap, a division or remainder
@@ -188,6 +189,58 @@ pub fn int_to_float(v: i64, bits: u32, signed: bool, is_f32: bool) -> f64 {
     // Rounded once: through an `f64` a large number may be rounded to halfway and then the wrong way.
     let v = exact(v, bits, signed);
     if is_f32 { v as f32 as f64 } else { v as f64 }
+}
+
+/// What `op` gives of operands of type `ty`, floats as the bits of an `f64` (an `f32` as the `f64`
+/// it is): the one place that says so, beside the instructions themselves. `None` for the bits of an
+/// `f32` that is a NaN, which an `f64` does not hold.
+pub fn math(op: MathOp, args: [u64; 3], ty: IrTy) -> Option<u64> {
+    let single = ty == IrTy::F32;
+    let [a, b, c] = args.map(f64::from_bits);
+    let float = |v: f64| Some(round(v, single).to_bits());
+    match op {
+        MathOp::Sqrt if single => float((a as f32).sqrt() as f64),
+        MathOp::Sqrt => float(a.sqrt()),
+        MathOp::Abs => Some(a.abs().to_bits()),
+        MathOp::CopySign => Some(a.copysign(b).to_bits()),
+        // Added to itself a NaN is quiet, as it comes out of any instruction that works on it.
+        MathOp::Floor | MathOp::Ceil | MathOp::Trunc | MathOp::Even | MathOp::Fma if a.is_nan() => float(a + a),
+        MathOp::Floor => float(a.floor()),
+        MathOp::Ceil => float(a.ceil()),
+        MathOp::Trunc => float(a.trunc()),
+        MathOp::Even => float(a.round_ties_even()),
+        MathOp::Fma if b.is_nan() => float(b + b),
+        MathOp::Fma if c.is_nan() => float(c + c),
+        // Nothing lost in the product, or no number at all.
+        MathOp::Fma if !(a.is_finite() && b.is_finite()) => float(a * b + c),
+        MathOp::Fma if single => float((a as f32).mul_add(b as f32, c as f32) as f64),
+        MathOp::Fma => float(a.mul_add(b, c)),
+        MathOp::Bits if single && a.is_nan() => None,
+        MathOp::Bits if single => Some((a as f32).to_bits() as u64),
+        MathOp::Bits => Some(args[0]),
+        MathOp::FromBits if single => {
+            let v = f32::from_bits(args[0] as u32);
+            (!v.is_nan()).then(|| (v as f64).to_bits())
+        }
+        MathOp::FromBits => Some(args[0]),
+        MathOp::Popcnt => Some(args[0].count_ones() as u64),
+        MathOp::Ctz => Some(args[0].trailing_zeros() as u64),
+        MathOp::Clz => Some(args[0].leading_zeros() as u64),
+        MathOp::MulHigh => Some(((args[0] as u128 * args[1] as u128) >> 64) as u64),
+        MathOp::MulHighSigned => Some(((args[0] as i64 as i128 * args[1] as i64 as i128) >> 64) as u64),
+        // Only asked where the quotient is one word.
+        MathOp::DivWide if args[0] >= args[2] => None,
+        MathOp::DivWide => Some((((args[0] as u128) << 64 | args[1] as u128) / args[2] as u128) as u64),
+        MathOp::Swap => Some(args[0].swap_bytes()),
+        MathOp::AddOver => Some((args[0] as i64).checked_add(args[1] as i64).is_none() as u64),
+        MathOp::SubOver => Some((args[0] as i64).checked_sub(args[1] as i64).is_none() as u64),
+        MathOp::MulOver => Some((args[0] as i64).checked_mul(args[1] as i64).is_none() as u64),
+        MathOp::MulOverUnsigned => Some(args[0].checked_mul(args[1]).is_none() as u64),
+        MathOp::Sum => Some(args[0].wrapping_add(args[1])),
+        MathOp::Low => Some(args[0].wrapping_mul(args[1])),
+        MathOp::Carry => Some(args[0].wrapping_add((args[1] < args[2]) as u64)),
+        MathOp::Borrow => Some(args[0].wrapping_sub((args[1] < args[2]) as u64)),
+    }
 }
 
 #[cfg(test)]

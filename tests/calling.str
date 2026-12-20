@@ -1,0 +1,467 @@
+//! Strata's own calling rules, and Windows' where foreign code comes in: a small record comes back in
+//! registers, and a function of the program may write over float registers that Windows has a call keep.
+
+use std.math
+use std.mem
+use std.testing
+
+extern "kernel32.dll" fn VirtualAlloc(at: ?*u8, size: u64, kind: u32, protect: u32) -> ?*u8
+extern "kernel32.dll" fn VirtualFree(at: ?*u8, size: u64, kind: u32) -> i32
+
+// ---- what foreign code has kept for it ----
+
+// A function of the Windows convention, written here a byte at a time: it fills xmm6 to xmm15, calls
+// what it is given, and says which of them then hold something else, a bit for each.
+type Code = {
+    at: *u8,
+    len: i64,
+}
+
+fn Code.put(self: *Code, bytes: []u8) {
+    loop b in bytes {
+        self.at[self.len] = b
+        self.len += 1
+    }
+}
+
+fn Code.number(self: *Code, v: u64, bytes: i64) {
+    loop i in 0..bytes {
+        self.at[self.len] = (v >> i * 8) as u8
+        self.len += 1
+    }
+}
+
+fn pattern(n: i64) -> u64 {
+    return 0x3FF0_0000_0000_0000 + n as u64 * 0x0001_0203_0405_0607
+}
+
+// `movups [rsp + 32 + 16 * (n - 6)], xmm<n>`, or the other way.
+fn Code.kept(self: *Code, n: i64, back: bool) {
+    if n >= 8 {
+        self.put("\x44")
+    }
+    self.put("\x0F")
+    self.number((if back { 0x10 } else { 0x11 }) as u64, 1)
+    self.number((0x84 | (n & 7) << 3) as u64, 1)
+    self.put("\x24")
+    self.number((32 + (n - 6) * 16) as u64, 4)
+}
+
+// `movq xmm<n>, rax`, or the other way.
+fn Code.moved(self: *Code, n: i64, out: bool) {
+    self.put("\x66")
+    self.number((if n >= 8 { 0x4C } else { 0x48 }) as u64, 1)
+    self.put("\x0F")
+    self.number((if out { 0x7E } else { 0x6E }) as u64, 1)
+    self.number((0xC0 | (n & 7) << 3) as u64, 1)
+}
+
+fn watcher(at: *u8) {
+    var c = Code { at: at, len: 0 }
+    c.put("\x53\x56\x48\x81\xEC\xC8\x00\x00\x00") // push rbx; push rsi; sub rsp, 200
+    c.put("\x48\x89\xCB\x31\xF6") // mov rbx, rcx; xor esi, esi
+    loop n in 6..16 {
+        c.kept(n, false)
+    }
+    loop n in 6..16 {
+        c.put("\x48\xB8") // mov rax, pattern
+        c.number(pattern(n), 8)
+        c.moved(n, false)
+    }
+    c.put("\xFF\xD3") // call rbx
+    loop n in 6..16 {
+        c.moved(n, true)
+        c.put("\x48\xB9") // mov rcx, pattern
+        c.number(pattern(n), 8)
+        c.put("\x48\x39\xC8\x0F\x95\xC0\x0F\xB6\xC0") // cmp rax, rcx; setne al; movzx eax, al
+        c.put("\xC1\xE0") // shl eax, n; or esi, eax
+        c.number(n as u64, 1)
+        c.put("\x09\xC6")
+    }
+    loop n in 6..16 {
+        c.kept(n, true)
+    }
+    c.put("\x48\x89\xF0\x48\x81\xC4\xC8\x00\x00\x00\x5E\x5B\xC3") // mov rax, rsi; add rsp, 200; pop rsi; pop rbx; ret
+}
+
+var seed = 1.5
+
+var total = 0.0
+
+// Enough numbers at once to want every float register, in a function and in one it calls.
+fn busy(a: f64, b: f64) -> f64 {
+    var v: [16]f64 = [0.0; 16]
+    loop i in 0..16 {
+        v[i] = a * i as f64 + b
+    }
+    let (c, d, e, f) = (a + b, a * b, a - b, a * 3.0)
+    let (g, h, i, j) = (c * d, d + e, e * f, f - c)
+    let (k, l, m, n) = (g + h, h * i, i - j, j * g)
+    let (o, p, q, r) = (k * a, l + b, m * c, n - d)
+    return o * p + q * r + k * l - m * n + g * j + e * f + c * h + v[3] + math.sin(a) * math.exp(b * 0.01)
+}
+
+fn plain() -> i32 {
+    total += busy(seed, 2.5) + math.pow_f64(seed, 1.25)
+    return 1
+}
+
+extern fn foreign() -> i32 {
+    let (x, y) = (math.sin(seed), math.cos(seed))
+    total += busy(x, y) * x + y
+    return plain()
+}
+
+type Wide = {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+fn wide() -> Wide {
+    total += busy(seed, 0.5)
+    return Wide { a: 1, b: 2, c: 3 }
+}
+
+fn last() -> i32 {
+    // The last thing it does is another function's to do.
+    seed += 0.25
+    return plain()
+}
+
+test "a function foreign code calls keeps the registers Windows says it keeps" {
+    let page = VirtualAlloc(null, 4096, 0x3000, 0x40)
+    assert(page != null)
+    defer VirtualFree(page, 0, 0x8000)
+    watcher(page)
+    let watch = page as extern fn(extern fn() -> i32) -> i64
+    assert(watch(plain) == 0)
+    assert(watch(foreign) == 0)
+    assert(watch(last) == 0)
+    assert(math.is_finite(total) && total != 0.0)
+}
+
+type Holder = {
+    f: extern fn() -> i32,
+}
+
+fn cast() -> i32 {
+    total += busy(seed, 3.5) + math.pow_f64(seed, 0.75)
+    return 1
+}
+
+test "and one whose name was made a pointer" {
+    let page = VirtualAlloc(null, 4096, 0x3000, 0x40)
+    assert(page != null)
+    defer VirtualFree(page, 0, 0x8000)
+    watcher(page)
+    let watch = page as extern fn(*u8) -> i64
+    assert(watch(cast as *u8) == 0)
+}
+
+test "and one handed over in a record, and one called from the program besides" {
+    let page = VirtualAlloc(null, 4096, 0x3000, 0x40)
+    assert(page != null)
+    defer VirtualFree(page, 0, 0x8000)
+    watcher(page)
+    let watch = page as extern fn(extern fn() -> i32) -> i64
+    let h = Holder { f: last }
+    assert(watch(h.f) == 0)
+    let (a, b, c) = (seed * 2.0, seed * 3.0, seed * 5.0)
+    assert(plain() == 1 && a * 1.5 == b && b - a + a * 1.5 == c - seed)
+}
+
+// ---- records that come back in registers ----
+
+type Pt = {
+    x: f32,
+    y: f32,
+}
+
+type Quad = {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+type Mixed = {
+    n: i32,
+    v: f64,
+    flag: bool,
+}
+
+type Small = {
+    a: u8,
+    b: i16,
+}
+
+type One = {
+    v: f64,
+}
+
+type Deep = {
+    p: Pt,
+    q: [2]f32,
+}
+
+type Kind =
+    | None
+    | Text(i64)
+    | Real(f64)
+
+type Fail =
+    | NotThere
+    | Broken
+
+fn pair(x: i64) -> (i64, i64) {
+    return (x + 1, x * 2)
+}
+
+fn swapped(a: i64, b: i64) -> (i64, i64) {
+    return (b, a)
+}
+
+fn floats(x: f64) -> (f64, f64) {
+    return (x + 1.0, x * 2.0)
+}
+
+fn crossed(a: f64, b: f64) -> (f64, f64) {
+    return (b, a)
+}
+
+fn pt(x: f32) -> Pt {
+    return Pt { x: x, y: -x }
+}
+
+fn quad(x: f32) -> Quad {
+    return Quad { x: x, y: x + 1.0, z: x + 2.0, w: x + 3.0 }
+}
+
+fn mixed(n: i64) -> Mixed {
+    return Mixed { n: n as i32, v: n as f64 * 0.5, flag: n > 3 }
+}
+
+fn small(n: i64) -> Small {
+    return Small { a: n as u8, b: -n as i16 }
+}
+
+fn one(x: f64) -> One {
+    return One { v: x * 0.5 }
+}
+
+fn deep(x: f32) -> Deep {
+    return Deep { p: pt(x), q: [x * 2.0, x * 4.0] }
+}
+
+fn maybe(n: i64) -> ?i64 {
+    if n == 3 {
+        return null
+    }
+    return n * n
+}
+
+fn maybe_float(n: i64) -> ?f32 {
+    if n == 3 {
+        return null
+    }
+    return n as f32
+}
+
+fn word(n: i64) -> str {
+    return if n == 0 { "none" } else { "some" }
+}
+
+fn tried(n: i64) -> i64 ! Fail {
+    if n == 3 {
+        return err(Fail.Broken)
+    }
+    return ok(n + 0x1_0000_0000)
+}
+
+fn tried_float(n: i64) -> f64 ! i32 {
+    if n == 3 {
+        return err(-7)
+    }
+    return ok(n as f64)
+}
+
+fn tried_bool(n: i64) -> bool ! i32 {
+    if n == 3 {
+        return err(-7)
+    }
+    return ok(n == 4)
+}
+
+fn nothing(n: i64) -> void ! i64 {
+    if n == 3 {
+        return err(99)
+    }
+    return ok()
+}
+
+fn kind(n: i64) -> Kind {
+    if n == 0 {
+        return Kind.None
+    }
+    return if n == 1 { Kind.Text(77) } else { Kind.Real(1.5) }
+}
+
+fn on(n: i64) -> i64 ! Fail {
+    return ok(try tried(n) + 1)
+}
+
+// Whatever the compiler would work out or write in by itself is called through these.
+var f_pair = pair
+
+var f_swapped = swapped
+
+var f_floats = floats
+
+var f_crossed = crossed
+
+var f_pt = pt
+
+var f_quad = quad
+
+var f_mixed = mixed
+
+var f_small = small
+
+var f_one = one
+
+var f_deep = deep
+
+var f_maybe = maybe
+
+var f_maybe_float = maybe_float
+
+var f_word = word
+
+var f_tried = tried
+
+var f_tried_float = tried_float
+
+var f_tried_bool = tried_bool
+
+var f_nothing = nothing
+
+var f_kind = kind
+
+var f_on = on
+
+test "each number of a record comes back as it was" {
+    let (a, b) = f_pair(20)
+    assert(a == 21 && b == 40)
+    let (c, d) = f_swapped(a, b)
+    assert(c == 40 && d == 21)
+    let (e, f) = f_floats(2.5)
+    let (g, h) = f_crossed(e, f)
+    assert(e == 3.5 && f == 5.0 && g == f && h == e)
+    let p = f_pt(1.5)
+    assert(p.x == 1.5 && p.y == -1.5)
+    let q = f_quad(1.0)
+    assert(q.x == 1.0 && q.y == 2.0 && q.z == 3.0 && q.w == 4.0)
+    let m = f_mixed(-5)
+    assert(m.n == -5 && m.v == -2.5 && !m.flag && f_mixed(4).flag)
+    let s = f_small(300)
+    assert(s.a == 44 && s.b == -300)
+    assert(f_one(3.0).v == 1.5)
+    let w = f_deep(2.0)
+    assert(w.p.x == 2.0 && w.p.y == -2.0 && w.q[0] == 4.0 && w.q[1] == 8.0)
+    assert(testing.same_text(f_word(0), "none") && f_word(1).len == 4)
+}
+
+test "a value that may be missing, and one that may have failed" {
+    var sum: i64 = 0
+    var missing: i64 = 0
+    loop n in 0..6 {
+        let v = f_maybe(n)
+        if v != null {
+            sum += v
+        } else {
+            missing += 1
+        }
+        let x = f_maybe_float(n)
+        if x != null {
+            sum += x as i64
+        } else {
+            missing += 1
+        }
+        sum += f_tried(n) catch |e| if e == Fail.Broken { 1000 } else { 0 }
+        sum += (f_tried_float(n) catch |e| e as f64) as i64
+        sum += if f_tried_bool(n) catch |e| e == -7 { 1 } else { 0 }
+        f_nothing(n) catch |e| {
+            sum += e
+        }
+    }
+    // 0 + 1 + 4 + 16 + 25, the floats 12, 5 * 2^32 + 12 and a thousand, 12 - 7, two, 99.
+    assert(missing == 2 && sum == 46 + 12 + 5 * 0x1_0000_0000 + 12 + 1000 + 5 + 2 + 99)
+    assert((f_on(3) catch |e| if e == Fail.Broken { -1 } else { -2 }) == -1)
+    assert((f_on(1) catch 0) == 0x1_0000_0002)
+}
+
+test "a choice, whichever it is" {
+    var got: f64 = 0.0
+    loop n in 0..3 {
+        match f_kind(n) {
+            None => got += 0.25
+            Text(v) => got += v as f64
+            Real(v) => got += v
+        }
+    }
+    assert(got == 78.75)
+}
+
+// A record given on as it came: a jump to the function that makes it, which `codegen/calling.str` holds
+// the compiler to.
+snode turns {
+    fn down(n: i64, acc: i64) -> (i64, i64) {
+        if n == 0 {
+            return (acc, 7)
+        }
+        return if n % 3 == 0 { down(n - 1, acc + 1) } else { up_again(n - 1, acc) }
+    }
+
+    fn up_again(n: i64, acc: i64) -> (i64, i64) {
+        if n <= 0 {
+            return (acc, 8)
+        }
+        return down(n - 1, acc + 2)
+    }
+}
+
+test "a record given on as it came" {
+    let (a, b) = down(5_000, 0)
+    assert(a > 0 && (b == 7 || b == 8))
+}
+
+type Source = interface {
+    fn next() -> ?i64
+}
+
+type Count = {
+    at: i64,
+}
+
+fn Count.next(self: *Count) -> ?i64 {
+    self.at += 1
+    return if self.at > 4 { null } else { self.at }
+}
+
+test "a method that gives one" {
+    var c = Count { at: 0 }
+    var d = Count { at: 2 }
+    let all: [2]Source = [&c, &d]
+    var sum: i64 = 0
+    loop s in all[0..2] {
+        loop {
+            let v = s.next()
+            if v == null {
+                break
+            }
+            sum += v
+        }
+    }
+    assert(sum == 10 + 7)
+}

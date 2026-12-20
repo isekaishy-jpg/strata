@@ -1,4 +1,5 @@
-//! Shifts and rotations defined for every amount.
+//! Shifts and rotations defined for every amount, the high half of a product, the quotient of a
+//! number of two words, and a number's bytes turned round.
 //!
 //! `x << n` and `x >> n` take an amount from 0 to one less than the width of `x`: outside
 //! that is a mistake, which the compiler refuses when it can see it and a `--debug` build
@@ -7,7 +8,8 @@
 //!
 //! The compiler provides all four: a call becomes one `rol` or `ror` for a 32- or 64-bit
 //! rotation, and a few instructions for a shift. The bodies below are what each one means,
-//! and a test holds the compiler to them. The amount may be any integer type.
+//! and a test holds the compiler to them. The amount may be any integer type. So it is with the
+//! others, each an instruction of the processor's.
 
 /// `x` shifted left by `n` bits. Bits shifted past the top are gone, so `n` of the width or
 /// more gives 0: `bits.shl(1 as u64, 64) - 1` is all 64 bits set. A negative `n` is a
@@ -49,4 +51,127 @@ up fn rotr[T, N](x: T, n: N) -> T {
     let mask = (((1 as u64) << (width - 1)) << 1) -% 1
     let v = (x as u64) & mask
     return (((v >> k) | (v << ((width - k) & (width - 1)))) & mask) as T
+}
+
+/// The high 64 bits of the 128 of `a * b`: `a *% b` is the low 64, and `math.mul_wide` gives both.
+up fn mul_high(a: u64, b: u64) -> u64 {
+    // From the products of the halves, 32 bits each.
+    let low: u64 = 0xFFFF_FFFF
+    let ll = (a & low) * (b & low)
+    let lh = (a & low) * (b >> 32)
+    let hl = (a >> 32) * (b & low)
+    let hh = (a >> 32) * (b >> 32)
+    let mid = (ll >> 32) + (lh & low) + (hl & low)
+    return hh + (lh >> 32) + (hl >> 32) + (mid >> 32)
+}
+
+/// The high 64 bits of the 128 of `a * b`, with its sign. The product fits an `i64` where they are
+/// the sign of `a *% b` and nothing more.
+up fn mul_high_signed(a: i64, b: i64) -> i64 {
+    // A negative number read with no sign is 2^64 too many.
+    var hi = mul_high(a as u64, b as u64)
+    if a < 0 { hi = hi -% b as u64 }
+    if b < 0 { hi = hi -% a as u64 }
+    return hi as i64
+}
+
+// The quotient of the 128-bit value `hi:lo` by `d`; all ones where it is more than one word, which
+// is where `hi >= d`. Two steps of 32 bits against `d` moved up until its top bit is set, each step's
+// guess put right at most twice (Knuth's algorithm D for two digits).
+fn div_wide_by_halves(hi: u64, lo: u64, d: u64) -> u64 {
+    if hi >= d { return 0xFFFF_FFFF_FFFF_FFFF }
+    let b: u64 = 0x1_0000_0000
+    let low: u64 = 0xFFFF_FFFF
+    var s: u64 = 0
+    var v = d
+    loop (v >> 63) == 0 {
+        v = v << 1
+        s += 1
+    }
+    let vn1 = v >> 32
+    let vn0 = v & low
+    let un32 = if s == 0 { hi } else { (hi << s) | (lo >> (64 - s)) }
+    let un10 = lo << s
+    let un1 = un10 >> 32
+    let un0 = un10 & low
+    var q1 = un32 / vn1
+    var rhat = un32 - q1 * vn1
+    loop q1 >= b || q1 * vn0 > ((rhat << 32) | un1) {
+        q1 -= 1
+        rhat += vn1
+        if rhat >= b { break }
+    }
+    let un21 = (un32 << 32) +% un1 -% q1 *% v
+    var q0 = un21 / vn1
+    rhat = un21 - q0 * vn1
+    loop q0 >= b || q0 * vn0 > ((rhat << 32) | un0) {
+        q0 -= 1
+        rhat += vn1
+        if rhat >= b { break }
+    }
+    return (q1 << 32) | q0
+}
+
+/// The quotient of the 128-bit value `hi:lo` by `d`, where `hi` is less than `d`, so that it is one
+/// word; all ones where it is not. `math.div_wide` gives the remainder too.
+up fn div_wide_quotient(hi: u64, lo: u64, d: u64) -> u64 {
+    return div_wide_by_halves(hi, lo, d)
+}
+
+/// `x` with its eight bytes in the opposite order: what is written with the most significant first,
+/// read with the least first, and the other way. Of a shorter number they come out at the top:
+/// `bits.swap_bytes(v as u64) >> 32` for a `u32`.
+up fn swap_bytes(x: u64) -> u64 {
+    var v = ((x & 0x00FF_00FF_00FF_00FF) << 8) | ((x >> 8) & 0x00FF_00FF_00FF_00FF)
+    v = ((v & 0x0000_FFFF_0000_FFFF) << 16) | ((v >> 16) & 0x0000_FFFF_0000_FFFF)
+    return (v << 32) | (v >> 32)
+}
+
+// Numbers at the edges of 32 and of 64 bits, with a sign and without.
+test let EDGES: [12]u64 = [
+    0, 1, 2, 0xFFFF_FFFF, 0x1_0000_0000, 0x1_0000_0001, 0x7FFF_FFFF_FFFF_FFFF,
+    0x8000_0000_0000_0000, 0x8000_0000_0000_0001, 0xFFFF_FFFF_FFFF_FFFF, 0x0102_0304_0506_0708, 0x9E37_79B9_7F4A_7C15,
+]
+
+test fn every_pair(of: *[12]u64) -> [145]u64 {
+    var all: [145]u64 = [0; 145]
+    loop i in 0..12 {
+        loop j in 0..12 {
+            let (a, b) = (of.*[i], of.*[j])
+            all[i * 12 + j] = mul_high(a, b) *% 31 +% mul_high_signed(a as i64, b as i64) as u64
+        }
+        all[144] = all[144] *% 31 +% swap_bytes(of.*[i])
+    }
+    return all
+}
+
+// Worked out when compiling, where the bodies are what is run.
+test let BODIES: [145]u64 = every_pair(&EDGES)
+// Out of the compiler's sight, so that the instructions are what is run.
+test var edges: [12]u64 = EDGES
+
+test "an instruction in a function's place gives what its body does" {
+    let all = every_pair(&edges)
+    loop i in 0..145 { assert(all[i] == BODIES[i]) }
+}
+
+test "the high half of a product, and bytes turned round" {
+    assert(mul_high(edges[9], edges[9]) == 0xFFFF_FFFF_FFFF_FFFE && mul_high(edges[4], edges[4]) == 1)
+    assert(mul_high_signed(-1, -1) == 0 && mul_high_signed(-1, 1) == -1)
+    assert(mul_high_signed(edges[7] as i64, edges[7] as i64) == 0x4000_0000_0000_0000)
+    assert(swap_bytes(edges[10]) == 0x0807_0605_0403_0201 && swap_bytes(0x1234) >> 48 == 0x3412)
+}
+
+test "a wide division's instruction gives what its body does" {
+    var state: u64 = 0xD1B54A32D192ED03
+    loop i in 0..20000 {
+        state = state *% 0x5851_F42D_4C95_7F2D +% 0x1405_7B7E_F767_814F
+        let a = state ^ (state >> 29)
+        // Divisors of every length, and dividends near the largest that fits.
+        let d = (a >> (i % 64) as u64) | 1
+        let hi = if (i & 3) == 0 { d - 1 } else { rotl(a, 17) % d }
+        assert(div_wide_quotient(hi, rotl(a, 41), d) == div_wide_by_halves(hi, rotl(a, 41), d))
+    }
+    // A quotient of more than a word: all ones, and the program goes on.
+    assert(div_wide_quotient(edges[6], 5, 1) == edges[9] && div_wide_quotient(7, 7, 0) == edges[9])
 }

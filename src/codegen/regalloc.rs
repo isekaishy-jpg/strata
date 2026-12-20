@@ -12,7 +12,8 @@ use crate::codegen::emit::{
     INLINE_BLOCK_BYTES, Loc, Made, for_each_term_use, for_each_use, instr_def,
 };
 use crate::codegen::x86_64::{Reg, Xmm};
-use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrTy, MemSize, TailTarget, Terminator, VReg};
+use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrTy, MathOp, MemSize, TailTarget, Terminator, VReg};
+use crate::types::FnId;
 use std::collections::HashMap;
 
 // ------------------------------------------------------------------ registers
@@ -51,17 +52,16 @@ const fn every(general_ones: &[Reg], float_ones: &[Xmm]) -> RegSet {
 pub(super) const VOLATILE_REGS: [Reg; 7] = [Reg::R10, Reg::R9, Reg::R8, Reg::R11, Reg::Rdx, Reg::Rcx, Reg::Rax];
 pub(super) const VOLATILE_XMMS: [Xmm; 6] = [Xmm::Xmm4, Xmm::Xmm5, Xmm::Xmm3, Xmm::Xmm2, Xmm::Xmm1, Xmm::Xmm0];
 
+/// Float registers that Windows has a call keep and Strata does not: a function of the program uses
+/// them as it likes, and they are kept only in a call of foreign code. One that foreign code calls
+/// (`IrFn::outside`) puts back those it or what it calls writes.
+pub(super) const LENT_XMMS: [Xmm; 6] = [Xmm::Xmm6, Xmm::Xmm7, Xmm::Xmm8, Xmm::Xmm9, Xmm::Xmm10, Xmm::Xmm11];
+
 /// General registers a call preserves. A function saves the ones it uses.
 pub(super) const PRESERVED_REGS: [Reg; 7] = [Reg::Rbx, Reg::Rsi, Reg::Rdi, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
 
-/// Float registers a call preserves (XMM6 and up, under the Windows x64 convention).
-pub(super) const PRESERVED_XMMS: [Xmm; 10] = [
-    Xmm::Xmm6,
-    Xmm::Xmm7,
-    Xmm::Xmm8,
-    Xmm::Xmm9,
-    Xmm::Xmm10,
-    Xmm::Xmm11,
+/// Float registers every call preserves.
+pub(super) const PRESERVED_XMMS: [Xmm; 4] = [
     Xmm::Xmm12,
     Xmm::Xmm13,
     Xmm::Xmm14,
@@ -72,8 +72,46 @@ pub(super) const PRESERVED_XMMS: [Xmm; 10] = [
 pub(super) const ARGUMENT_REGS: [Reg; 4] = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
 pub(super) const ARGUMENT_XMMS: [Xmm; 4] = [Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3];
 
-/// What a call leaves in an unknown state.
+/// What a call of a function of the program leaves in an unknown state, by the function: the registers
+/// its code writes and does not put back. Nothing for one not written yet, one that comes to call
+/// itself say, of which every call loses `LOST_IN_ANY`.
+#[derive(Default)]
+pub(super) struct Lost(Vec<Option<RegSet>>);
+
+impl Lost {
+    pub(super) fn new(functions: usize) -> Self {
+        Lost(vec![None; functions])
+    }
+
+    /// Function `id` is written, and writes these itself.
+    pub(super) fn written(&mut self, id: FnId, registers: RegSet) {
+        self.0[id] = Some(registers & LOST_IN_ANY);
+    }
+
+    pub(super) fn of(&self, id: FnId) -> RegSet {
+        self.0.get(id).copied().flatten().unwrap_or(LOST_IN_ANY)
+    }
+
+    /// What is lost in the call `ins` is, the registers its arguments are put in among them, or nothing
+    /// for another instruction.
+    pub(super) fn by(&self, ins: &Instr) -> RegSet {
+        match ins {
+            Instr::Call { fn_id, args, .. } => {
+                let passed = args.iter().take(4).enumerate().map(|(i, a)| if a.1 == IrTy::I64 { general(ARGUMENT_REGS[i]) } else { float(ARGUMENT_XMMS[i]) });
+                passed.fold(self.of(*fn_id), |set, r| set | r)
+            }
+            Instr::CallExtern { .. } => LOST_IN_A_CALL,
+            Instr::CallIndirect { .. } => LOST_IN_ANY,
+            _ => 0,
+        }
+    }
+}
+
+/// What a call of foreign code leaves in an unknown state, as Windows lets it.
 pub(super) const LOST_IN_A_CALL: RegSet = every(&VOLATILE_REGS, &VOLATILE_XMMS);
+
+/// What a call of the program's own may: all else is put back by the function that writes it.
+pub(super) const LOST_IN_ANY: RegSet = LOST_IN_A_CALL | every(&[], &LENT_XMMS);
 
 /// Where a float is put that an instruction needs in a register and that has none.
 pub(super) const SCRATCH: Xmm = Xmm::Xmm5;
@@ -137,7 +175,10 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
         | Instr::ShlImm { .. }
         | Instr::ShrImm { .. }
         | Instr::FloatCast { .. }
-        | Instr::Trunc { .. } => works(0),
+        | Instr::Trunc { .. }
+        // Where the numbers come and go is kept apart, as what a call loses is.
+        | Instr::Taken { .. }
+        | Instr::Give { .. } => works(0),
         Instr::Load { addr, .. } => works(unless_address(addr, R11)),
         Instr::Store { addr, val, size } => works(
             unless_address(addr, R11)
@@ -160,6 +201,25 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
         Instr::MulImm { src, .. } => works(unless_kept(src, RAX)),
         // A division by a constant multiplies into RDX:RAX.
         Instr::DivImm { .. } => ends_in(RAX | RDX | R11, RAX | RDX | R11),
+        Instr::Math { op, args, .. } => match op {
+            MathOp::Popcnt | MathOp::Ctz | MathOp::Clz | MathOp::FromBits => works(unless_kept(args[0], RAX)),
+            // One factor waits in RDX, or both are in RDX:RAX, which is where a division has its dividend.
+            MathOp::MulHigh => ends_in(RDX | unless_kept(args[1], R11), RDX),
+            MathOp::MulHighSigned => ends_in(RAX | RDX | unless_kept(args[1], R11), RAX | RDX),
+            MathOp::DivWide => ends_in(RAX | RDX | unless_kept(args[2], R11), RAX | RDX),
+            MathOp::Swap | MathOp::Sum => works(unless_kept(args[1], R11)),
+            // Worked out in RAX where it is not just before.
+            MathOp::AddOver | MathOp::MulOver => works(RAX | unless_kept(args[1], R11)),
+            MathOp::SubOver => works(unless_kept(args[0], RAX) | unless_kept(args[1], R11)),
+            MathOp::Low | MathOp::MulOverUnsigned => ends_in(RAX | RDX | unless_kept(args[1], R11), RAX | RDX),
+            MathOp::Carry | MathOp::Borrow => works(unless_kept(args[1], RAX) | unless_kept(args[2], R11 | RAX)),
+            // The sign is taken apart from the rest.
+            MathOp::CopySign => works(X),
+            // One of the three has to be in the result's register, and a constant in one at all.
+            MathOp::Fma => works(if args.iter().any(|&a| constant(a)) { X } else { 0 }),
+            MathOp::Bits => works(if constant(args[0]) { X } else { 0 }),
+            _ => works(0),
+        },
         Instr::UnOp { op, src, ty: IrTy::I64, .. } => match op {
             UnaryOp::Neg | UnaryOp::BitNot => works(0),
             _ => works(unless_kept(src, RAX)),
@@ -229,16 +289,25 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
     }
 }
 
+/// The register each number a function gives back goes in.
+fn given_in(vals: &[(VReg, IrTy)]) -> impl Iterator<Item = RegSet> {
+    crate::given::registers(vals.iter().map(|v| v.1)).map(|r| match r {
+        Ok(r) => general(r),
+        Err(x) => float(x),
+    })
+}
+
 /// Every register the code of `ins` may write, but its result's own.
-pub(super) fn may_write(ins: &Instr, made: &[Made], framed: bool) -> RegSet {
-    works_in(ins, made, framed).within | if is_call(ins) { LOST_IN_A_CALL } else { 0 }
+pub(super) fn may_write(ins: &Instr, made: &[Made], framed: bool, lost: &Lost) -> RegSet {
+    let given = if let Instr::Give { vals } = ins { vals.iter().zip(given_in(vals)).fold(0, |set, (_, r)| set | r) } else { 0 };
+    works_in(ins, made, framed).within | given | lost.by(ins)
 }
 
 /// The registers of a set, for a message.
 pub(super) fn named(set: RegSet) -> String {
     let general = VOLATILE_REGS.into_iter().chain(PRESERVED_REGS).chain([Reg::Rsp, Reg::Rbp]);
     let general = general.filter(|&r| set & self::general(r) != 0).map(|r| format!("{r:?}"));
-    let float = VOLATILE_XMMS.into_iter().chain(PRESERVED_XMMS).filter(|&x| set & self::float(x) != 0).map(|x| format!("{x:?}"));
+    let float = VOLATILE_XMMS.into_iter().chain(LENT_XMMS).chain(PRESERVED_XMMS).filter(|&x| set & self::float(x) != 0).map(|x| format!("{x:?}"));
     general.chain(float).collect::<Vec<_>>().join(", ")
 }
 
@@ -619,7 +688,7 @@ const OFFERED_REGS: [RegSet; 14] = {
 const OFFERED_XMMS: [RegSet; 16] = {
     let (mut out, mut i) = ([0; 16], 0);
     while i < 16 {
-        out[i] = float(if i < 6 { VOLATILE_XMMS[i] } else { PRESERVED_XMMS[i - 6] });
+        out[i] = float(if i < 6 { VOLATILE_XMMS[i] } else if i < 12 { LENT_XMMS[i - 6] } else { PRESERVED_XMMS[i - 12] });
         i += 1;
     }
     out
@@ -635,7 +704,7 @@ const OFFERED_XMMS: [RegSet; 16] = {
 /// order of how much they are used, counting a use inside a loop as ten outside it, and
 /// each is given a register that none of its conflicts holds. A value that finds none is
 /// left to the emitter, which keeps it on the stack or recomputes it.
-pub(super) fn assign_registers(f: &IrFn, made: &[Made]) -> Assignment {
+pub(super) fn assign_registers(f: &IrFn, made: &[Made], lost: &Lost) -> Assignment {
     let n = f.vreg_types.len();
     let nb = f.blocks.len();
     let mut out = Assignment {
@@ -913,6 +982,8 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made]) -> Assignment {
                 barred[v] |= working;
             }
         }
+        // What a call gave back in registers, and all of it moved at once.
+        let mut taken: Vec<VReg> = Vec::new();
         for ins in bb.instrs.iter().rev() {
             // `live` holds what is needed after this instruction.
             let result = instr_def(ins);
@@ -921,9 +992,24 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made]) -> Assignment {
                 conflicts.add_live(d, &live, copied);
                 live.remove(d);
             }
+            if !matches!(ins, Instr::Taken { .. }) {
+                taken.clear();
+            }
+            if let Instr::Taken { dst, from, .. } = *ins {
+                taken.iter().for_each(|&v| conflict(&mut conflicts, dst, v));
+                taken.push(dst);
+                let from = from as usize;
+                arrives[dst].get_or_insert(if is_float(dst) { float(crate::given::FLOATS[from]) } else { general(crate::given::WHOLE[from]) });
+            }
+            if let Instr::Give { vals } = ins {
+                for (&(v, _), r) in vals.iter().zip(given_in(vals)) {
+                    leaves[v].get_or_insert(r);
+                }
+            }
             if is_call(ins) {
+                let lost = lost.by(ins);
                 for v in live.members() {
-                    barred[v] |= LOST_IN_A_CALL;
+                    barred[v] |= lost;
                 }
                 if let Some(d) = result {
                     arrives[d].get_or_insert(answer(f.vreg_types[d]));
@@ -987,6 +1073,9 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made]) -> Assignment {
                 | Instr::UnOp { dst, src, .. }
                 | Instr::Select { dst, no: src, .. } => Some((dst, src)),
                 Instr::BinOp { dst, lhs, .. } => Some((dst, lhs)),
+                // Written over one of its operands, the sum most often.
+                Instr::Math { dst, op: MathOp::Fma, args, .. } => Some((dst, args[2])),
+                Instr::Math { dst, op: MathOp::Swap, args, .. } => Some((dst, args[0])),
                 _ => None,
             };
             if let Some((a, b)) = pair {
@@ -1020,17 +1109,21 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made]) -> Assignment {
     }
     // The choice for each value: a set of one register, or none.
     let mut choice = vec![0 as RegSet; n];
+    // What this function may leave written over. One that foreign code calls puts back what the calls
+    // in it lose besides.
+    let free_to_lose = if f.outside { LOST_IN_A_CALL } else { LOST_IN_ANY };
+    let lost_within = f.blocks.iter().flat_map(|b| &b.instrs).fold(0, |set, i| set | lost.by(i)) & !free_to_lose;
     let mut saved: RegSet;
     'again: loop {
         choice.fill(0);
-        saved = 0;
+        saved = lost_within;
         let held_back = if in_frame[0] { FRAME_REGS } else { 0 } | if in_frame[1] { FRAME_XMMS } else { 0 };
         for &v in &order {
             let is_float = is_float(v);
             let mut taken = barred[v] | held_back | if in_frame[0] { barred_framed[v] } else { 0 };
             conflicts.for_each(v, |u| taken |= choice[u]);
             let free = |r: &RegSet| taken & r == 0;
-            let (volatile, preserved) = if is_float { (&OFFERED_XMMS[..6], &OFFERED_XMMS[6..]) } else { (&OFFERED_REGS[..7], &OFFERED_REGS[7..]) };
+            let (volatile, preserved) = if is_float { if f.outside { (&OFFERED_XMMS[..6], &OFFERED_XMMS[6..]) } else { (&OFFERED_XMMS[..12], &OFFERED_XMMS[12..]) } } else { (&OFFERED_REGS[..7], &OFFERED_REGS[7..]) };
             let pick = arrives[v]
                 .filter(free)
                 .or_else(|| leaves[v].filter(free))
@@ -1044,7 +1137,7 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made]) -> Assignment {
             match pick {
                 Some(r) => {
                     choice[v] = r;
-                    saved |= r & !LOST_IN_A_CALL;
+                    saved |= r & !free_to_lose;
                 }
                 // A constant is made again where it is used; anything else goes to the frame.
                 None if constant[v] => {}
@@ -1063,12 +1156,12 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made]) -> Assignment {
             if r < 16 {
                 out.regs[v] = Some(VOLATILE_REGS.into_iter().chain(PRESERVED_REGS).find(|&x| x as usize == r).expect("a register offered"));
             } else {
-                out.xmms[v] = Some(VOLATILE_XMMS.into_iter().chain(PRESERVED_XMMS).find(|&x| x as usize + 16 == r).expect("a register offered"));
+                out.xmms[v] = Some(VOLATILE_XMMS.into_iter().chain(LENT_XMMS).chain(PRESERVED_XMMS).find(|&x| x as usize + 16 == r).expect("a register offered"));
             }
         }
     }
     out.saved_regs = PRESERVED_REGS.into_iter().filter(|&r| saved & general(r) != 0).collect();
-    out.saved_xmms = PRESERVED_XMMS.into_iter().filter(|&x| saved & float(x) != 0).collect();
+    out.saved_xmms = LENT_XMMS.into_iter().chain(PRESERVED_XMMS).filter(|&x| saved & float(x) != 0).collect();
     out.held_back = if in_frame[0] { FRAME_REGS } else { 0 } | if in_frame[1] { FRAME_XMMS } else { 0 };
     out.conflicts = conflicts;
     out
@@ -1132,7 +1225,7 @@ impl Places {
 /// value in that state is an error.
 ///
 /// A value that some path reads without ever writing is not reported: nothing overwrote it.
-pub(super) fn check_assignment(f: &IrFn, locs: &[Loc], made: &[Made], framed: bool) -> Result<(), String> {
+pub(super) fn check_assignment(f: &IrFn, locs: &[Loc], made: &[Made], framed: bool, lost: &Lost) -> Result<(), String> {
     let n = f.vreg_types.len();
     if f.blocks.is_empty() || n == 0 {
         return Ok(());
@@ -1150,7 +1243,7 @@ pub(super) fn check_assignment(f: &IrFn, locs: &[Loc], made: &[Made], framed: bo
         }
     }
     let loaded_from = loaded_from(f, made);
-    let ck = Checker { places: &places, track: &track, made, framed, loaded_from: &loaded_from };
+    let ck = Checker { places: &places, track: &track, made, framed, loaded_from: &loaded_from, lost };
     let succs = successors(f);
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
     for (i, targets) in succs.iter().enumerate() {
@@ -1275,6 +1368,7 @@ struct Checker<'a> {
     made: &'a [Made],
     framed: bool,
     loaded_from: &'a [Option<VReg>],
+    lost: &'a Lost,
 }
 
 impl Checker<'_> {
@@ -1326,7 +1420,7 @@ impl Checker<'_> {
                     }
             });
             if is_call(ins) {
-                for place in Places::of_set(LOST_IN_A_CALL) {
+                for place in Places::of_set(self.lost.by(ins)) {
                     self.clobber(state, place);
                 }
             }
@@ -1364,12 +1458,14 @@ mod tests {
     fn function(values: usize, blocks: Vec<BasicBlock>) -> IrFn {
         IrFn {
 pure_fn: false,
-            ends: false,
+            ends: false, instead: None,
             id: 0,
             name: "t".to_string(),
             params: Vec::new(),
             ret_ty: Some(IrTy::I64),
             has_sret: false,
+            gives: None,
+            outside: false,
             slots: Vec::new(),
             blocks,
             vreg_types: vec![IrTy::I64; values],
@@ -1414,12 +1510,12 @@ pure_fn: false,
     }
 
     fn assign(f: &IrFn) -> Assignment {
-        assign_registers(f, &crate::codegen::emit::made(f))
+        assign_registers(f, &crate::codegen::emit::made(f), &Lost::default())
     }
 
     fn check(f: &IrFn, locs: &[Loc]) -> Result<(), String> {
         let framed = locs.iter().zip(&f.vreg_types).any(|(l, ty)| matches!(l, Loc::Stack(_)) && !ty.is_float());
-        check_assignment(f, locs, &crate::codegen::emit::made(f), framed)
+        check_assignment(f, locs, &crate::codegen::emit::made(f), framed, &Lost::default())
     }
 
     // ---- constants

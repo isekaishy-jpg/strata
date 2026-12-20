@@ -2,7 +2,7 @@ use crate::ast::{BinaryOp, SimdBinOp, UnaryOp};
 use crate::choices::ways_on;
 use crate::builtins::{AtomicRmw, Intrinsic, MemOrder};
 use crate::codegen::constants::{Constant, ConstantId, Constants};
-use crate::codegen::regalloc::{ARGUMENT_REGS, ARGUMENT_XMMS, RegSet, SCRATCH, SECOND};
+use crate::codegen::regalloc::{ARGUMENT_REGS, ARGUMENT_XMMS, Lost, RegSet, SCRATCH, SECOND};
 use crate::codegen::{processor, regalloc, vex};
 use crate::codegen::x86_64::{Asm, Cond, Flags, Mem, OpRm, OrNan, Reg, Xmm};
 use crate::ir::*;
@@ -196,6 +196,13 @@ fn made_from(f: &IrFn, remat: &[Option<Remat>]) -> Vec<Made> {
     // A condition written in two places, one of them for nothing, keeps its place.
     for bb in &f.blocks {
         for (k, ins) in bb.instrs.iter().enumerate() {
+            if let Instr::Math { dst, op, .. } = *ins
+                && op.asks()
+                && defs[dst] == 1
+                && let Some(passed) = passed_on(bb, k, uses[dst], &f.vreg_types, &out)
+            {
+                out[dst] = passed;
+            }
             if let Instr::BinOp { dst, op, lhs, rhs, ty, signed } = *ins
                 && cmp_op_to_cond(op, signed).is_some()
                 && defs[dst] == 1
@@ -231,7 +238,12 @@ fn codeless(ins: &Instr, made: &[Made]) -> bool {
 /// How the comparison at `k` passes its answer on, read `uses` times, if everything that reads it
 /// is right after it.
 fn passed_on(bb: &BasicBlock, k: usize, uses: usize, types: &[IrTy], made: &[Made]) -> Option<Made> {
-    let Instr::BinOp { dst: cond, op, lhs, rhs, .. } = bb.instrs[k] else { return None };
+    let (cond, op, lhs, rhs) = match bb.instrs[k] {
+        Instr::BinOp { dst, op, lhs, rhs, .. } => (dst, op, lhs, rhs),
+        // Of whole numbers alone.
+        Instr::Math { dst, op, args, .. } if op.asks() => (dst, BinaryOp::Ne, args[0], args[1]),
+        _ => return None,
+    };
     let (mut whole, mut floats) = (0, Vec::new());
     let mut rest = bb.instrs[k + 1..].iter().filter(|i| !i.is_mark()).peekable();
     while let Some(&&Instr::Select { dst, cond: by, yes, no }) = rest.peek()
@@ -516,7 +528,9 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
         frame_size: 0,
     });
 
-    for f in &ir.functions {
+    // Each after those it calls, where it can be: what a call loses is then known.
+    let mut lost = Lost::new(ir.functions.len());
+    for f in callees_first(ir).into_iter().map(|id| &ir.functions[id]) {
         while !asm.pos().is_multiple_of(16) {
             asm.code.push(0x90);
         }
@@ -525,7 +539,7 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
         let (nr, nc) = (relocs.len(), internal_calls.len());
         asm.begin_function();
         let mut locals = Vec::new();
-        let unwind = emit_function(&mut asm, f, &externs, &thread_locals, &mut relocs, &mut internal_calls, &mut locals);
+        let unwind = emit_function(&mut asm, f, &externs, &thread_locals, &mut relocs, &mut internal_calls, &mut locals, &mut lost);
         let frame_size = unwind.stack_alloc.map_or(0, |(_, n)| n);
         for (offset, id) in asm.take_constant_uses() {
             relocs.push(Reloc { offset, kind: RelocKind::Constant(id) });
@@ -813,16 +827,18 @@ pub(crate) fn instr_def(ins: &Instr) -> Option<VReg> {
         | Instr::ShrImm { dst, .. }
         | Instr::BinOp { dst, .. }
         | Instr::UnOp { dst, .. }
+        | Instr::Math { dst, .. }
         | Instr::IntToFloat { dst, .. }
         | Instr::FloatToInt { dst, .. }
         | Instr::FloatCast { dst, .. }
         | Instr::Select { dst, .. }
-        | Instr::Trunc { dst, .. } => Some(*dst),
+        | Instr::Trunc { dst, .. }
+        | Instr::Taken { dst, .. } => Some(*dst),
         Instr::Call { dst, .. }
         | Instr::CallExtern { dst, .. }
         | Instr::CallIndirect { dst, .. }
         | Instr::Intrinsic { dst, .. } => *dst,
-        Instr::Store { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } => None,
+        Instr::Store { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } | Instr::Give { .. } => None,
     }
 }
 
@@ -836,7 +852,9 @@ pub fn for_each_use(ins: &Instr, mut f: impl FnMut(VReg)) {
         | Instr::GlobalAddr { .. }
         | Instr::FnAddr { .. }
         | Instr::ExternAddr { .. }
-        | Instr::SlotAddr { .. } => {}
+        | Instr::SlotAddr { .. }
+        | Instr::Taken { .. } => {}
+        Instr::Give { vals } => vals.iter().for_each(|v| f(v.0)),
         Instr::Load { addr, .. } => f(*addr),
         Instr::Store { addr, val, .. } => {
             f(*addr);
@@ -862,6 +880,7 @@ pub fn for_each_use(ins: &Instr, mut f: impl FnMut(VReg)) {
             f(*lhs);
             f(*rhs);
         }
+        Instr::Math { op, args, .. } => args[..op.takes()].iter().for_each(|&a| f(a)),
         Instr::Select { cond, yes, no, .. } => {
             f(*cond);
             f(*yes);
@@ -1297,6 +1316,61 @@ fn result_xmm(loc: Loc) -> Xmm {
     if let Loc::Xmm(x) = loc { x } else { SCRATCH }
 }
 
+/// Every function, each after those it calls but for those that come to call it back.
+fn callees_first(ir: &IrProgram) -> Vec<FnId> {
+    let calls = |f: &IrFn| -> Vec<FnId> {
+        let mut to = Vec::new();
+        for b in &f.blocks {
+            to.extend(b.instrs.iter().filter_map(|i| if let Instr::Call { fn_id, .. } = i { Some(*fn_id) } else { None }));
+            if let Terminator::TailCall { target: TailTarget::Direct(id), .. } = b.term {
+                to.push(id);
+            }
+        }
+        to
+    };
+    let mut order = Vec::with_capacity(ir.functions.len());
+    let mut seen = vec![false; ir.functions.len()];
+    for start in 0..ir.functions.len() {
+        if std::mem::replace(&mut seen[start], true) {
+            continue;
+        }
+        let mut way = vec![(start, calls(&ir.functions[start]).into_iter())];
+        while let Some((f, left)) = way.last_mut() {
+            match left.next() {
+                Some(to) if !std::mem::replace(&mut seen[to], true) => way.push((to, calls(&ir.functions[to]).into_iter())),
+                Some(_) => {}
+                None => {
+                    order.push(*f);
+                    way.pop();
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Say what a call of `f` loses, now that its code is written: what that wrote, what the calls in it
+/// lost, and what an instruction is said to work in whose bytes are written by hand.
+fn say_lost(asm: &mut Asm, f: &IrFn, made: &[Made], lost: &mut Lost) {
+    asm.take_wrote();
+    let mut all = asm.all_wrote;
+    for b in &f.blocks {
+        for ins in &b.instrs {
+            all |= match ins {
+                Instr::Intrinsic { .. } => regalloc::may_write(ins, made, true, lost),
+                _ => lost.by(ins),
+            };
+        }
+        match b.term {
+            Terminator::TailCall { target: TailTarget::Direct(id), .. } => all |= lost.of(id),
+            Terminator::TailCall { target: TailTarget::Extern(_), .. } => all |= regalloc::LOST_IN_A_CALL,
+            Terminator::TailCall { .. } => all |= regalloc::LOST_IN_ANY,
+            _ => {}
+        }
+    }
+    lost.written(f.id, if f.outside { all & regalloc::LOST_IN_A_CALL } else { all });
+}
+
 fn emit_function(
     asm: &mut Asm,
     f: &IrFn,
@@ -1305,6 +1379,7 @@ fn emit_function(
     relocs: &mut Vec<Reloc>,
     internal_calls: &mut Vec<(usize, FnId)>,
     locals: &mut Vec<LocalSym>,
+    lost: &mut Lost,
 ) -> FnUnwindInfo {
     // A slot address is free to recompute, so it never competes for a register. A constant
     // may take one if there is room, which keeps loop bounds in registers; otherwise it is
@@ -1314,7 +1389,7 @@ fn emit_function(
     // from a register, and there are few registers.
     let made = made_from(f, &remat);
     let regalloc::Assignment { conflicts, alone, regs: reg_map, saved_regs, xmms: xmm_map, saved_xmms, held_back } =
-        regalloc::assign_registers(f, &made);
+        regalloc::assign_registers(f, &made, lost);
     // A conversion from a whole number keeps the upper bits of some register: one nothing writes,
     // so that it waits for nothing.
     asm.never_written = (!saved_xmms.contains(&Xmm::Xmm15)).then_some(Xmm::Xmm15);
@@ -1429,7 +1504,7 @@ fn emit_function(
     }
 
     // Refuse to emit code from an assignment that would let one value overwrite another.
-    if let Err(problem) = regalloc::check_assignment(f, &vreg_locs, &made, held_back & regalloc::FRAME_REGS != 0) {
+    if let Err(problem) = regalloc::check_assignment(f, &vreg_locs, &made, held_back & regalloc::FRAME_REGS != 0, lost) {
         panic!("internal compiler error: register assignment check failed in `{}`: {problem}", f.name);
     }
 
@@ -1500,7 +1575,7 @@ fn emit_function(
         // A local is found from RBP, which a function with no frame of its own does not set.
         locals.clear();
         settle_parameters(asm, f, &vreg_locs);
-        return emit_body(asm, f, externs, thread_locals, relocs, internal_calls, &slot_disps, vreg_locs, &made, held_back, None);
+        return emit_body(asm, f, externs, thread_locals, relocs, internal_calls, &slot_disps, vreg_locs, &made, held_back, None, lost);
     }
 
     // Prologue: push rbp; mov rbp, rsp; push saved_regs...; sub rsp, sub_rsp_bytes; then the
@@ -1584,7 +1659,7 @@ fn emit_function(
         }
     }
     let frame = Frame { from_rsp, saved_xmms, xmm_save_disps, saved_regs, alloc: sub_rsp_bytes };
-    emit_body(asm, f, externs, thread_locals, relocs, internal_calls, &slot_disps, vreg_locs, &made, held_back, Some(&frame));
+    emit_body(asm, f, externs, thread_locals, relocs, internal_calls, &slot_disps, vreg_locs, &made, held_back, Some(&frame), lost);
     unwind_info
 }
 
@@ -2130,7 +2205,7 @@ struct Folded {
     skip: std::collections::HashSet<(usize, usize)>,
 }
 
-fn fold_addresses(f: &IrFn, uses: &[usize], locs: &[Loc], made: &[Made], framed: bool) -> Folded {
+fn fold_addresses(f: &IrFn, uses: &[usize], locs: &[Loc], made: &[Made], framed: bool, lost: &Lost) -> Folded {
     let mut out = Folded { mems: Default::default(), skip: Default::default() };
     let reg = |v: VReg| if let Loc::Reg(r) = locs[v] { Some(r) } else { None };
     // An instruction that emits nothing: a constant or slot address made at each use.
@@ -2209,7 +2284,7 @@ fn fold_addresses(f: &IrFn, uses: &[usize], locs: &[Loc], made: &[Made], framed:
             let works = match bb.instrs[k] {
                 Instr::Load { dst, .. } if matches!(locs[dst], Loc::Loaded) => {
                     let then = bb.instrs[k + 1..].iter().find(|i| !codeless(i));
-                    then.map_or_else(|| regalloc::end_works_in(&bb.term, made), |i| regalloc::may_write(i, made, framed))
+                    then.map_or_else(|| regalloc::end_works_in(&bb.term, made), |i| regalloc::may_write(i, made, framed, lost))
                 }
                 _ => 0,
             };
@@ -2270,7 +2345,7 @@ fn registers_of(m: Mem) -> RegSet {
 /// Hold what was just written to what is said of it: a register changed that is not in `may` would
 /// be a value lost, with nothing to show for it but a wrong answer.
 fn hold_to(asm: &mut Asm, may: RegSet, f: &IrFn, what: &dyn std::fmt::Debug) {
-    let more = std::mem::take(&mut asm.wrote) & !may;
+    let more = asm.take_wrote() & !may;
     if more != 0 {
         panic!(
             "internal compiler error: in `{}`, the code for {what:?} writes {}, which it is not said to work in",
@@ -2293,12 +2368,13 @@ fn emit_body(
     made: &[Made],
     held_back: RegSet,
     frame: Option<&Frame>,
+    lost: &mut Lost,
 ) -> FnUnwindInfo {
     let slot_disps = slot_disps.to_vec();
     let vreg_use_count = count_uses(f);
     let placement = regalloc::Placement::one_place_per_value(vreg_locs);
     let framed = held_back & regalloc::FRAME_REGS != 0;
-    let folded = fold_addresses(f, &vreg_use_count, placement.at(0, 0), made, framed);
+    let folded = fold_addresses(f, &vreg_use_count, placement.at(0, 0), made, framed, lost);
     let (order, innermost) = written_order(f);
     let mut began = vec![0usize; innermost.len()];
     // The last block that produces code; a return there falls into the epilogue.
@@ -2345,10 +2421,12 @@ fn emit_body(
         }
 
         asm.flags = None;
+        // The low half of a product, written with its high one.
+        let mut written: Option<usize> = None;
         // Where the last instruction written begins.
         let mut compared = asm.pos();
         for (k, ins) in bb.instrs.iter().enumerate() {
-            if folded.skip.contains(&(idx, k)) {
+            if folded.skip.contains(&(idx, k)) || written == Some(k) {
                 continue;
             }
             // A statement starts here. Of several with no code between them, the last wins.
@@ -2362,8 +2440,35 @@ fn emit_body(
                 continue;
             }
             let locs = placement.at(bb.id, k);
-            asm.wrote = 0;
+            asm.take_wrote();
+            if let Instr::Give { .. } = ins {
+                let last = bb.instrs[k + 1..].iter().all(Instr::is_mark) && matches!(bb.term, Terminator::Ret(None));
+                assert!(last, "internal compiler error: `{}` does more after its answer is in place", f.name);
+            }
+            if let Instr::Taken { .. } = ins {
+                // With the first, all of them: one may go where another came.
+                if k > 0 && matches!(bb.instrs[k - 1], Instr::Taken { .. }) {
+                    continue;
+                }
+                let call = bb.instrs[..k].iter().rfind(|i| !i.is_mark());
+                assert!(matches!(call, Some(Instr::Call { .. } | Instr::CallIndirect { .. })), "internal compiler error: in `{}`, what a call gave is not taken right after it", f.name);
+                let taken = (k..).zip(&bb.instrs[k..]).map_while(|(at, i)| if let Instr::Taken { dst, from, .. } = *i { Some((placement.at(bb.id, at)[dst], dst, from as usize)) } else { None });
+                let from = |v: VReg, n: usize| if f.vreg_types[v].is_float() { Loc::Xmm(crate::given::FLOATS[n]) } else { Loc::Reg(crate::given::WHOLE[n]) };
+                settle(asm, taken.map(|(to, v, n)| (to, from(v, n))).collect());
+                continue;
+            }
             let begins = asm.pos();
+            // Its register is read by nothing between: what it held was last wanted by these two, which
+            // read before either is written.
+            asm.low_half = match crate::joined::low_half(&bb.instrs, k).map(|v| locs[v]) {
+                Some(Loc::Reg(r)) => Some(r),
+                _ => None,
+            };
+            asm.answered = crate::flags::answered(&bb.instrs, k);
+            let low = asm.low_half.map_or(0, regalloc::general);
+            if low != 0 {
+                written = Some(k + 1);
+            }
             emit_instr(
                 asm,
                 folded.mems.get(&(idx, k)).copied(),
@@ -2382,12 +2487,12 @@ fn emit_body(
                 Some(Loc::Xmm(x)) => regalloc::float(x),
                 _ => 0,
             };
-            hold_to(asm, held_back | result | regalloc::may_write(ins, made, framed), f, ins);
+            hold_to(asm, held_back | result | low | regalloc::may_write(ins, made, framed, lost), f, ins);
             if asm.pos() != begins {
                 compared = begins;
             }
         }
-        asm.wrote = 0;
+        asm.take_wrote();
         let next_bb_id = order.get(nth + 1).map(|&i| f.blocks[i].id);
         match &bb.term {
             // The program has stopped. What the call would return to is still in this function, for what
@@ -2542,6 +2647,7 @@ fn emit_body(
         teardown(asm, frame);
         asm.ret();
     }
+    say_lost(asm, f, made, lost);
     FnUnwindInfo::default()
 }
 
@@ -2633,6 +2739,197 @@ fn emit_frame_teardown(
     }
     if !frame.from_rsp {
         asm.pop(Reg::Rbp);
+    }
+}
+
+/// An operation of the processor's own (`MathOp`), from where its operands are to where its answer is.
+fn emit_math(asm: &mut Asm, op: MathOp, [a, b, c]: [Loc; 3], dst: Loc, ty: IrTy) {
+    let single = ty == IrTy::F32;
+    let sign = |asm: &mut Asm| asm.constants.id(if single { Constant::f32x4(1 << 31) } else { Constant::f64x2(1 << 63) });
+    let rest = |asm: &mut Asm| asm.constants.id(if single { Constant::f32x4(!(1 << 31)) } else { Constant::f64x2(!(1 << 63)) });
+    match op {
+        // Each is one instruction, and those of 0 give 64 as they are.
+        MathOp::Popcnt | MathOp::Ctz | MathOp::Clz => {
+            let from = in_reg(asm, a, Reg::Rax);
+            let t = result_reg(dst);
+            match op {
+                MathOp::Popcnt => asm.popcnt_rr(t, from),
+                MathOp::Ctz => asm.tzcnt_rr(t, from),
+                _ => asm.lzcnt_rr(t, from),
+            }
+            finish(asm, dst, Reg::Rax);
+        }
+        MathOp::MulHigh => {
+            read_vreg(asm, Reg::Rdx, a);
+            let by: vex::Operand = match b {
+                Loc::Stack(disp) => Mem::frame(disp).into(),
+                b => in_reg(asm, b, Reg::R11).into(),
+            };
+            let t = if let Loc::Reg(r) = dst { r } else { Reg::Rdx };
+            let low = asm.low_half.take().unwrap_or(t);
+            asm.mulx(t, low, by);
+            finish(asm, dst, Reg::Rdx);
+        }
+        MathOp::MulHighSigned => {
+            read_vreg(asm, Reg::Rax, a);
+            let b = in_reg(asm, b, Reg::R11);
+            asm.imul_wide_r(b);
+            match (asm.low_half.take(), dst) {
+                (Some(Reg::Rdx), Loc::Reg(Reg::Rax)) => asm.xchg_rr(Reg::Rax, Reg::Rdx),
+                (Some(Reg::Rdx), dst) => {
+                    write_vreg(asm, dst, Reg::Rdx);
+                    asm.mov_rr(Reg::Rdx, Reg::Rax);
+                }
+                (low, dst) => {
+                    if let Some(low) = low.filter(|&l| l != Reg::Rax) {
+                        asm.mov_rr(low, Reg::Rax);
+                    }
+                    write_vreg(asm, dst, Reg::Rdx);
+                }
+            }
+        }
+        MathOp::DivWide => {
+            let by = in_reg(asm, c, Reg::R11);
+            read_vreg(asm, Reg::Rdx, a);
+            read_vreg(asm, Reg::Rax, b);
+            asm.div_r(by);
+            write_vreg(asm, dst, Reg::Rax);
+        }
+        MathOp::Sum => {
+            let t = result_reg(dst);
+            let (a, b) = if matches!(b, Loc::Reg(r) if r == t) { (b, a) } else { (a, b) };
+            read_vreg(asm, t, a);
+            let b = in_reg(asm, b, Reg::R11);
+            asm.op_rr(OpRm::Add, t, b);
+            finish(asm, dst, Reg::Rax);
+        }
+        MathOp::Low => {
+            read_vreg(asm, Reg::Rax, a);
+            let b = in_reg(asm, b, Reg::R11);
+            asm.mul_r(b);
+            write_vreg(asm, dst, Reg::Rax);
+        }
+        MathOp::Carry | MathOp::Borrow => {
+            compare(asm, b, c);
+            let t = result_reg(dst);
+            read_vreg(asm, t, a);
+            asm.carry_into(t, op == MathOp::Borrow);
+            finish(asm, dst, Reg::Rax);
+        }
+        MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned => unreachable!("a question is answered by the flags"),
+        MathOp::Swap => {
+            let t = result_reg(dst);
+            read_vreg(asm, t, a);
+            asm.bswap_r(t);
+            finish(asm, dst, Reg::Rax);
+        }
+        MathOp::Bits => {
+            let t = result_reg(dst);
+            match a {
+                Loc::Stack(disp) if single => asm.load32_u(t, Mem::frame(disp)),
+                Loc::Stack(disp) => asm.load64(t, Mem::frame(disp)),
+                a => {
+                    let x = in_xmm(asm, a, SCRATCH);
+                    asm.vout(if single { &vex::VMOVD_OUT } else { &vex::VMOVQ_OUT }, t, x);
+                }
+            }
+            finish(asm, dst, Reg::Rax);
+        }
+        MathOp::FromBits => {
+            let t = result_xmm(dst);
+            match a {
+                Loc::Stack(disp) => asm.v2(if single { &vex::VMOVSS } else { &vex::VMOVSD }, t, Mem::frame(disp)),
+                a => {
+                    let r = in_reg(asm, a, Reg::Rax);
+                    asm.v2(if single { &vex::VMOVD_IN } else { &vex::VMOVQ_IN }, t, r);
+                }
+            }
+            write_xmm(asm, dst, t);
+        }
+        MathOp::Sqrt => {
+            let t = result_xmm(dst);
+            let x = in_xmm(asm, a, t);
+            asm.v3(if single { &vex::VSQRTSS } else { &vex::VSQRTSD }, t, x, x);
+            write_xmm(asm, dst, t);
+        }
+        MathOp::Abs => {
+            let t = result_xmm(dst);
+            let x = in_xmm(asm, a, t);
+            let rest = rest(asm);
+            asm.v3(&vex::VANDPS, t, x, Mem::constant(rest));
+            write_xmm(asm, dst, t);
+        }
+        MathOp::Floor | MathOp::Ceil | MathOp::Trunc | MathOp::Even => {
+            let how = match op {
+                MathOp::Floor => vex::round::DOWN,
+                MathOp::Ceil => vex::round::UP,
+                MathOp::Trunc => vex::round::ZERO,
+                _ => vex::round::EVEN,
+            };
+            let t = result_xmm(dst);
+            let x = in_xmm(asm, a, t);
+            asm.vex(if single { &vex::VROUNDSS } else { &vex::VROUNDSD }, false, t as u8, x as u8, x.into(), Some(how));
+            write_xmm(asm, dst, t);
+        }
+        MathOp::CopySign => {
+            // The sign first, in a register of its own: the result's may be the one it comes from.
+            let from = in_xmm(asm, b, SCRATCH);
+            let (sign, rest) = (sign(asm), rest(asm));
+            asm.v3(&vex::VANDPS, SCRATCH, from, Mem::constant(sign));
+            // Of a constant the rest is one as well.
+            if let Loc::Float(k) = a {
+                let t = result_xmm(dst);
+                let k = match k {
+                    FloatConst::F32(k) => Constant::f32x4(k & !(1 << 31)),
+                    FloatConst::F64(k) => Constant::f64x2(k & !(1 << 63)),
+                };
+                let k = asm.constants.id(k);
+                asm.v3(&vex::VORPS, t, SCRATCH, Mem::constant(k));
+                return write_xmm(asm, dst, t);
+            }
+            // With the result in the frame the second scratch register is free.
+            let t = if let Loc::Xmm(x) = dst { x } else { SECOND };
+            let x = in_xmm(asm, a, t);
+            asm.v3(&vex::VANDPS, t, x, Mem::constant(rest));
+            asm.v3(&vex::VORPS, t, t, SCRATCH);
+            write_xmm(asm, dst, t);
+        }
+        MathOp::Fma => {
+            let (v132, v213, v231) =
+                if single { (&vex::VFMADD132SS, &vex::VFMADD213SS, &vex::VFMADD231SS) } else { (&vex::VFMADD132SD, &vex::VFMADD213SD, &vex::VFMADD231SD) };
+            // Of `a` and `b` a constant goes second, where it may be read from memory. Which comes
+            // first says only whose NaN comes out, and a constant that is one stays where it is.
+            let number = |l: Loc| matches!(l, Loc::Float(k) if !k.is_nan());
+            let (a, b) = if number(a) { (b, a) } else { (a, b) };
+            let t = result_xmm(dst);
+            let is = |l: Loc| matches!(l, Loc::Xmm(x) if x == t);
+            // The instruction writes over one of the three, which one being told by its number, and takes
+            // the last from memory. Each is written so that of two NaNs `a`'s comes out before `b`'s,
+            // and theirs before `c`'s.
+            if matches!(c, Loc::Float(_)) && !is(a) {
+                // b = a * b + c
+                read_xmm(asm, t, b);
+                let a = in_xmm(asm, a, if t == SCRATCH { SECOND } else { SCRATCH });
+                let c = float_operand(asm, c);
+                asm.v3(v213, t, a, c);
+            } else if is(a) && !is(c) {
+                // a = a * b + c
+                let c = in_xmm(asm, c, SCRATCH);
+                let b = float_operand(asm, b);
+                asm.v3(v132, t, c, b);
+            } else if is(b) && !is(c) {
+                let a = in_xmm(asm, a, SCRATCH);
+                let c = float_operand(asm, c);
+                asm.v3(v213, t, a, c);
+            } else {
+                // c = a * b + c
+                read_xmm(asm, t, c);
+                let a = in_xmm(asm, a, if t == SCRATCH { SECOND } else { SCRATCH });
+                let b = float_operand(asm, b);
+                asm.v3(v231, t, a, b);
+            }
+            write_xmm(asm, dst, t);
+        }
     }
 }
 
@@ -3001,6 +3298,34 @@ fn emit_instr(
             }
             finish(asm, vreg_locs[*dst], Reg::Rax);
         }
+        Instr::Math { dst, op, args, .. } if op.asks() => {
+            let [a, b, _] = args.map(|v| vreg_locs[v]);
+            if !std::mem::take(&mut asm.answered) {
+                match op {
+                    MathOp::SubOver => {
+                        let a = in_reg(asm, a, Reg::Rax);
+                        let b = in_reg(asm, b, Reg::R11);
+                        asm.cmp_rr(a, b);
+                    }
+                    MathOp::MulOverUnsigned => {
+                        read_vreg(asm, Reg::Rax, a);
+                        let b = in_reg(asm, b, Reg::R11);
+                        asm.mul_r(b);
+                    }
+                    _ => {
+                        read_vreg(asm, Reg::Rax, a);
+                        let b = in_reg(asm, b, Reg::R11);
+                        asm.op_rr(if *op == MathOp::AddOver { OpRm::Add } else { OpRm::Imul }, Reg::Rax, b);
+                    }
+                }
+            }
+            let flags = Flags { cc: Cond::O, nan: OrNan::Settled };
+            match made[*dst] {
+                Made::Flags => asm.flags = Some(flags),
+                _ => write_bool(asm, flags, vreg_locs[*dst]),
+            }
+        }
+        Instr::Math { dst, op, args, ty } => emit_math(asm, *op, args.map(|v| vreg_locs[v]), vreg_locs[*dst], *ty),
         Instr::UnOp { dst, op, src, ty } => match (ty, op) {
             (IrTy::I64, UnaryOp::Neg) => {
                 let target_r = result_reg(vreg_locs[*dst]);
@@ -3019,29 +3344,12 @@ fn emit_instr(
                 asm.test_rr(from, from);
                 write_bool(asm, Flags { cc: Cond::E, nan: OrNan::Settled }, vreg_locs[*dst]);
             }
-            // Each is one instruction, and those of 0 give 64 as they are.
-            (IrTy::I64, UnaryOp::Popcnt | UnaryOp::Ctz | UnaryOp::Clz) => {
-                let from = in_reg(asm, vreg_locs[*src], Reg::Rax);
-                let target_r = result_reg(vreg_locs[*dst]);
-                match op {
-                    UnaryOp::Popcnt => asm.popcnt_rr(target_r, from),
-                    UnaryOp::Ctz => asm.tzcnt_rr(target_r, from),
-                    _ => asm.lzcnt_rr(target_r, from),
-                }
-                finish(asm, vreg_locs[*dst], Reg::Rax);
-            }
             (IrTy::F32 | IrTy::F64, UnaryOp::Neg) => {
                 // The sign turned over, and nothing else: a NaN's too.
                 let sign = asm.constants.id(if *ty == IrTy::F32 { Constant::f32x4(1 << 31) } else { Constant::f64x2(1 << 63) });
                 let dst_x = result_xmm(vreg_locs[*dst]);
                 let src_x = in_xmm(asm, vreg_locs[*src], dst_x);
                 asm.v3(&vex::VXORPS, dst_x, src_x, Mem::constant(sign));
-                write_xmm(asm, vreg_locs[*dst], dst_x);
-            }
-            (IrTy::F32 | IrTy::F64, UnaryOp::Sqrt) => {
-                let dst_x = result_xmm(vreg_locs[*dst]);
-                let src_x = in_xmm(asm, vreg_locs[*src], dst_x);
-                asm.v3(if *ty == IrTy::F32 { &vex::VSQRTSS } else { &vex::VSQRTSD }, dst_x, src_x, src_x);
                 write_xmm(asm, vreg_locs[*dst], dst_x);
             }
             _ => unreachable!(),
@@ -3501,6 +3809,12 @@ fn emit_instr(
             }
             finish(asm, vreg_locs[*dst], Reg::Rax);
         }
+        // Every number at once: one may go where another came.
+        Instr::Taken { .. } => {}
+        Instr::Give { vals } => {
+            let to = crate::given::registers(vals.iter().map(|v| v.1)).map(|r| r.map_or_else(Loc::Xmm, Loc::Reg));
+            settle(asm, to.zip(vals).map(|(to, v)| (to, vreg_locs[v.0])).collect());
+        }
         Instr::Call {
             dst,
             fn_id,
@@ -3537,6 +3851,7 @@ fn emit_instr(
             callee,
             args,
             ret_ty,
+            ..
         } => {
             let to = callee_reg(asm, vreg_locs[*callee]);
             load_call_args(asm, args, vreg_locs, true);

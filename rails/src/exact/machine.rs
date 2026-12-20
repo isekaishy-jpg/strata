@@ -803,17 +803,23 @@ impl<'a> Machine<'a> {
                     (IrTy::I64, UnaryOp::Neg) => (v as i64).wrapping_neg() as u64,
                     (IrTy::I64, UnaryOp::Not) => (v == 0) as u64,
                     (IrTy::I64, UnaryOp::BitNot) => !v,
-                    (IrTy::I64, UnaryOp::Popcnt) => v.count_ones() as u64,
-                    (IrTy::I64, UnaryOp::Ctz) => v.trailing_zeros() as u64,
-                    (IrTy::I64, UnaryOp::Clz) => v.leading_zeros() as u64,
                     (IrTy::F64, UnaryOp::Neg) => (-f64_of(v)).to_bits(),
-                    (IrTy::F64, UnaryOp::Sqrt) => f64_of(v).sqrt().to_bits(),
                     (IrTy::F32, UnaryOp::Neg) => (-f32_of(v)).to_bits() as u64,
-                    (IrTy::F32, UnaryOp::Sqrt | UnaryOp::SqrtF32) => f32_of(v).sqrt().to_bits() as u64,
-                    (IrTy::F64, UnaryOp::SqrtF32) => (f64_of(v) as f32).sqrt().to_bits() as u64,
                     _ => return Err(Stop::Finding(format!("rails cannot run `{op:?}` on {ty:?}: a fault in rails"))),
                 };
                 self.put(*dst, r);
+            }
+            // A square root or a fused multiply-add, whose bodies are long; of every other function the
+            // processor has an instruction for, the body is run.
+            Instr::Math { dst, op, args, ty } => {
+                let single = *ty == IrTy::F32;
+                let mut of = [0; 3];
+                for (o, &a) in of.iter_mut().zip(&args[..op.takes()]) {
+                    let v = self.used(a)?;
+                    *o = if single { (f32_of(v) as f64).to_bits() } else { v };
+                }
+                let r = strata::comptime::arith::math(*op, of, *ty).ok_or_else(|| Stop::Finding(format!("rails cannot run `{op:?}` on {ty:?}: a fault in rails")))?;
+                self.put(*dst, if single { (f64_of(r) as f32).to_bits() as u64 } else { r });
             }
             Instr::IntToFloat { dst, src, signed } => {
                 let v = self.used(*src)?;
@@ -846,7 +852,7 @@ impl<'a> Machine<'a> {
                 self.put(*dst, if *to_f32 { (f64_of(v) as f32).to_bits() as u64 } else { (f32_of(v) as f64).to_bits() });
             }
             // Formed by the optimizer, after which rails never looks.
-            Instr::Select { .. } => unreachable!("the program is run as lowered"),
+            Instr::Select { .. } | Instr::Taken { .. } | Instr::Give { .. } => unreachable!("the program is run as lowered"),
             Instr::Trunc { dst, src, size, signed } => {
                 let (v, m) = self.get(*src);
                 let (v, m) = extend(v, m, mem_len(*size), *signed);
@@ -867,7 +873,7 @@ impl<'a> Machine<'a> {
                     self.put(*d, v);
                 }
             }
-            Instr::CallIndirect { dst, callee, args, ret_ty } => {
+            Instr::CallIndirect { dst, callee, args, ret_ty, .. } => {
                 let floats = args.iter().any(|(_, t)| t.is_float()) || ret_ty.is_some_and(|t| t.is_float());
                 let f = self.used(*callee)?;
                 let args = args.iter().map(|(r, _)| self.get(*r)).collect();

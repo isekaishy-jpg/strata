@@ -3,7 +3,7 @@
 //! - `copy_loops`: a loop that does nothing but copy items from one place to another, or clear them,
 //!   does 32 bytes a turn while there are that many left, and what is left as it was written.
 //! - `join_bytes`: bytes loaded one after another and put together into a number are one load, and the
-//!   bytes of a number stored one after another, or constants, one store.
+//!   bytes of a number stored one after another, or constants, one store; whichever end they begin at.
 //!
 //! Neither changes what a program sees: the same bytes are read and written, and where the two
 //! places of a copy overlap so that an item copied is read again, the loop goes as it was written.
@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::choices::ways_on;
 use crate::codegen::emit::{count_uses, for_each_use};
-use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrTy, MemSize, Terminator, VReg};
+use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrTy, MathOp, MemSize, Terminator, VReg};
 use crate::opt::{count_defs, instr_def_any, mem_size_bytes};
 
 /// The bytes a turn of the wide loop takes.
@@ -294,7 +294,7 @@ pub(crate) fn join_bytes(f: &mut IrFn) {
     }
     let mut types = std::mem::take(&mut f.vreg_types);
     for b in &mut f.blocks {
-        join_loads(&mut b.instrs, &defs, &uses, &made);
+        join_loads(&mut b.instrs, &defs, &uses, &made, &mut types);
         join_stores(&mut b.instrs, &defs, &made, &mut types);
     }
     f.vreg_types = types;
@@ -323,16 +323,20 @@ fn whole(bytes: usize) -> Option<MemSize> {
     })
 }
 
-/// `p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24`, joined by `|`, `+` or `^`, as one load.
-fn join_loads(instrs: &mut Vec<Instr>, defs: &[usize], uses: &[usize], made: &HashMap<VReg, (VReg, i64)>) {
+/// `p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24`, joined by `|`, `+` or `^`, as one load; with the
+/// highest byte first, as one and its bytes turned round.
+fn join_loads(instrs: &mut Vec<Instr>, defs: &[usize], uses: &[usize], made: &HashMap<VReg, (VReg, i64)>, types: &mut Vec<IrTy>) {
     if instrs.iter().filter(|i| matches!(i, Instr::Load { size: MemSize::B1 | MemSize::B2 | MemSize::B4, signed: false, .. })).count() < 2 {
         return;
     }
     let at: HashMap<VReg, usize> = instrs.iter().enumerate().filter_map(|(k, i)| instr_def_any(i).map(|d| (d, k))).filter(|(d, _)| defs[*d] == 1).collect();
     let joins = |i: &Instr| matches!(i, Instr::BinOp { op: BinaryOp::BitOr | BinaryOp::Add | BinaryOp::BitXor, ty: IrTy::I64, .. });
     let mut gone: HashSet<usize> = HashSet::new();
+    // What goes before the instruction at a place.
+    let mut before: HashMap<usize, Instr> = HashMap::new();
     for k in (0..instrs.len()).rev() {
-        let Some(top) = instr_def_any(&instrs[k]).filter(|d| defs[*d] == 1) else { continue };
+        // (What was made here already is not in `defs`.)
+        let Some(top) = instr_def_any(&instrs[k]).filter(|d| defs.get(*d) == Some(&1)) else { continue };
         if !joins(&instrs[k]) || gone.contains(&k) {
             continue;
         }
@@ -390,24 +394,85 @@ fn join_loads(instrs: &mut Vec<Instr>, defs: &[usize], uses: &[usize], made: &Ha
             }
             bytes += n;
         }
+        // Or each a byte before it in memory.
+        let turned = bytes == 0 && parts.iter().enumerate().all(|(i, &(p, up))| place(p) == (root, first - i as i64, 1) && up as usize == i * 8);
+        if turned {
+            bytes = parts.len() as i64;
+        }
         let Some(size) = whole(bytes as usize) else { continue };
         let (lo, hi) = (parts.iter().map(|p| p.0).min().expect("parts"), parts.iter().map(|p| p.0).max().expect("parts"));
         if instrs[lo..hi].iter().any(writes_memory) {
             continue;
         }
         // Where the last was, when every address it goes by has been made.
-        let Instr::Load { addr, .. } = instrs[parts[0].0] else { unreachable!("a part is a load") };
-        instrs[k] = Instr::Copy { dst: top, src: top };
-        instrs[hi] = Instr::Load { dst: top, addr, size, signed: false };
-        gone.insert(k);
+        let lowest = if turned { parts[parts.len() - 1].0 } else { parts[0].0 };
+        let Instr::Load { addr, .. } = instrs[lowest] else { unreachable!("a part is a load") };
+        if turned {
+            // All eight are turned round, and fewer are then at the top.
+            let mut fresh = || {
+                types.push(IrTy::I64);
+                types.len() - 1
+            };
+            let (read, round) = (fresh(), if bytes == 8 { top } else { fresh() });
+            let swap = Instr::Math { dst: round, op: MathOp::Swap, args: [read; 3], ty: IrTy::I64 };
+            instrs[hi] = Instr::Load { dst: read, addr, size, signed: false };
+            if bytes == 8 {
+                instrs[k] = swap;
+            } else {
+                before.insert(k, swap);
+                instrs[k] = Instr::ShrImm { dst: top, src: round, shift: 64 - 8 * bytes as u8, signed: false };
+            }
+        } else {
+            instrs[hi] = Instr::Load { dst: top, addr, size, signed: false };
+            gone.insert(k);
+        }
         gone.extend(on_the_way);
         gone.extend(parts.iter().map(|p| p.0).filter(|p| *p != hi));
     }
-    let mut k = 0;
-    instrs.retain(|_| {
-        k += 1;
-        !gone.contains(&(k - 1))
-    });
+    if gone.is_empty() {
+        return;
+    }
+    let old = std::mem::take(instrs);
+    for (k, ins) in old.into_iter().enumerate().filter(|(k, _)| !gone.contains(k)) {
+        instrs.extend(before.remove(&k));
+        instrs.push(ins);
+    }
+}
+
+/// Put the high half of a product and its low half next to each other, where a block works out both:
+/// one instruction gives the two (`low_half`).
+pub(crate) fn pair_products(f: &mut IrFn) {
+    let defs = count_defs(f);
+    for b in &mut f.blocks {
+        let mut k = 0;
+        while k < b.instrs.len() {
+            if let Instr::Math { dst: high, op: MathOp::MulHigh | MathOp::MulHighSigned, args: [x, y, _], .. } = b.instrs[k]
+                && [high, x, y].iter().all(|&v| defs[v] == 1)
+                && let Some(at) = b.instrs.iter().position(|i| is_product(i, x, y) && instr_def_any(i).is_some_and(|d| defs[d] == 1))
+            {
+                // The later of the two comes up to the other, both being made of the same.
+                if at > k {
+                    let low = b.instrs.remove(at);
+                    b.instrs.insert(k + 1, low);
+                    k += 1;
+                } else {
+                    let high = b.instrs.remove(k);
+                    b.instrs.insert(at, high);
+                }
+            }
+            k += 1;
+        }
+    }
+}
+
+fn is_product(i: &Instr, x: VReg, y: VReg) -> bool {
+    matches!(*i, Instr::BinOp { op: BinaryOp::Mul, lhs, rhs, ty: IrTy::I64, .. } if (lhs, rhs) == (x, y) || (lhs, rhs) == (y, x))
+}
+
+/// The low half of the product whose high half is worked out at `k`, where it is what comes next.
+pub(crate) fn low_half(instrs: &[Instr], k: usize) -> Option<VReg> {
+    let Instr::Math { op: MathOp::MulHigh | MathOp::MulHighSigned, args: [x, y, _], .. } = instrs[k] else { return None };
+    instrs.get(k + 1).filter(|i| is_product(i, x, y)).and_then(instr_def_any)
 }
 
 /// Take out what cuts a number to a width it has already, and what cuts one just to be stored in as
@@ -450,13 +515,15 @@ pub(crate) fn drop_cuts(f: &mut IrFn) {
         width[d] = match *ins {
             Instr::ConstInt { val, .. } => 64 - val.leading_zeros(),
             Instr::Copy { src, .. } => of(src),
-            Instr::Load { size, signed: false, .. } => mem_size_bytes(size) as u32 * 8,
+            Instr::Load { size, signed: false, .. } | Instr::Taken { size, .. } => mem_size_bytes(size) as u32 * 8,
             Instr::Trunc { src, size, signed: false, .. } => of(src).min(mem_size_bytes(size) as u32 * 8),
             Instr::ShlImm { src, shift, .. } => (of(src) + shift as u32).min(64),
             Instr::ShrImm { src, shift, signed, .. } if !signed || of(src) < 64 => of(src).saturating_sub(shift as u32),
             Instr::DivImm { src, signed, rem: false, .. } if !signed => of(src),
             Instr::UnOp { op: UnaryOp::Not, .. } => 1,
-            Instr::UnOp { op: UnaryOp::Popcnt | UnaryOp::Ctz | UnaryOp::Clz, .. } => 7,
+            Instr::Math { op: MathOp::Popcnt | MathOp::Ctz | MathOp::Clz, .. } => 7,
+            Instr::Math { op: MathOp::Bits, ty: IrTy::F32, .. } => 32,
+            Instr::Math { op, .. } if op.asks() => 1,
             Instr::Select { yes, no, .. } => of(yes).max(of(no)),
             Instr::BinOp { op, .. } if crate::choices::is_comparison(op) => 1,
             Instr::BinOp { op, lhs, rhs, ty: IrTy::I64, .. } => match op {
@@ -482,24 +549,27 @@ enum Put {
     Constant(i64),
 }
 
-/// `p[0] = v; p[1] = v >> 8; ...` as one store, and constants next to one another as one.
+/// `p[0] = v; p[1] = v >> 8; ...` as one store, or with the highest byte first as one of the bytes
+/// turned round, and constants next to one another as one.
 fn join_stores(instrs: &mut Vec<Instr>, defs: &[usize], made: &HashMap<VReg, (VReg, i64)>, types: &mut Vec<IrTy>) {
     if instrs.iter().filter(|i| matches!(i, Instr::Store { size: MemSize::B1 | MemSize::B2 | MemSize::B4, .. })).count() < 2 {
         return;
     }
+    // What was made here, or for the loads before, is not in `defs`, and is joined no further.
+    let once = |v: VReg| defs.get(v) == Some(&1);
     let mut constants: HashMap<VReg, i64> = HashMap::new();
     // A value that is another from some bit up, as far as so many bits of it.
     let mut part: HashMap<VReg, (VReg, u32, u32)> = HashMap::new();
     for ins in instrs.iter() {
-        let Some(d) = instr_def_any(ins).filter(|d| defs[*d] == 1) else { continue };
+        let Some(d) = instr_def_any(ins).filter(|d| once(*d)) else { continue };
         match *ins {
             Instr::ConstInt { val, .. } => {
                 constants.insert(d, val);
             }
-            Instr::ShrImm { src, shift, .. } if defs[src] == 1 => {
+            Instr::ShrImm { src, shift, .. } if once(src) => {
                 part.insert(d, (src, shift as u32, 64 - shift as u32));
             }
-            Instr::Trunc { src, size, .. } if defs[src] == 1 => {
+            Instr::Trunc { src, size, .. } if once(src) => {
                 part.insert(d, (src, 0, mem_size_bytes(size) as u32 * 8));
             }
             _ => {}
@@ -523,10 +593,8 @@ fn join_stores(instrs: &mut Vec<Instr>, defs: &[usize], made: &HashMap<VReg, (VR
         let store = |i: &Instr| -> Option<(VReg, i64, i64, Put)> {
             let Instr::Store { addr, val, size: size @ (MemSize::B1 | MemSize::B2 | MemSize::B4) } = *i else { return None };
             let (root, off) = from_root(made, addr);
-            // A constant made here for a store already joined is not in `defs`, and is joined no further.
-            let once = defs.get(val) == Some(&1);
             let n = mem_size_bytes(size);
-            (once && types[val] == IrTy::I64).then(|| (root, off, n, put_of(val, n as u32 * 8)))
+            (once(val) && types[val] == IrTy::I64).then(|| (root, off, n, put_of(val, n as u32 * 8)))
         };
         let Some((root, first, n, put)) = store(&instrs[k]) else {
             k += 1;
@@ -536,10 +604,16 @@ fn join_stores(instrs: &mut Vec<Instr>, defs: &[usize], made: &HashMap<VReg, (VR
         let mut run = vec![(k, n, put)];
         let mut bytes = n;
         let mut ways = Vec::new();
+        // The highest byte first: each is eight bits further down than the one before.
+        let mut down = false;
         for (j, ins) in instrs.iter().enumerate().skip(k + 1) {
             if let Some((r, off, n, p)) = store(ins) {
+                if let (1, 1, Put::Of(v, from), Put::Of(w, up)) = (n, bytes, put, p) {
+                    down = v == w && from == up + 8;
+                }
                 let follows = match (put, p) {
                     (Put::Constant(_), Put::Constant(_)) => true,
+                    (Put::Of(v, from), Put::Of(w, up)) if down => v == w && n == 1 && from as i64 == up as i64 + bytes * 8,
                     (Put::Of(v, from), Put::Of(w, up)) => v == w && up as i64 == from as i64 + bytes * 8,
                     _ => false,
                 };
@@ -548,7 +622,7 @@ fn join_stores(instrs: &mut Vec<Instr>, defs: &[usize], made: &HashMap<VReg, (VR
                 }
                 run.push((j, n, p));
                 bytes += n;
-                if whole(bytes as usize).is_some() {
+                if whole(bytes as usize).is_some() && (!down || matches!(p, Put::Of(_, 0))) {
                     ways.push((run.len(), bytes));
                 }
             } else if writes_memory(ins) || matches!(ins, Instr::Load { .. }) {
@@ -558,6 +632,7 @@ fn join_stores(instrs: &mut Vec<Instr>, defs: &[usize], made: &HashMap<VReg, (VR
         // The longest that can be written by one store.
         let joined = ways.into_iter().rev().find_map(|(count, bytes)| {
             let value = match put {
+                Put::Of(v, _) if down => Ok(v),
                 Put::Of(v, 0) => Ok(v),
                 Put::Of(..) => return None,
                 Put::Constant(_) => {
@@ -592,6 +667,24 @@ fn join_stores(instrs: &mut Vec<Instr>, defs: &[usize], made: &HashMap<VReg, (VR
             put_there.push(Instr::ConstInt { dst, val });
             dst
         });
+        let val = if down {
+            let bytes = mem_size_bytes(size) as u8;
+            let mut fresh = || {
+                types.push(IrTy::I64);
+                types.len() - 1
+            };
+            let round = fresh();
+            put_there.push(Instr::Math { dst: round, op: MathOp::Swap, args: [val; 3], ty: IrTy::I64 });
+            if bytes == 8 {
+                round
+            } else {
+                let top = fresh();
+                put_there.push(Instr::ShrImm { dst: top, src: round, shift: 64 - 8 * bytes, signed: false });
+                top
+            }
+        } else {
+            val
+        };
         put_there.push(Instr::Store { addr, val, size });
         let mut out = Vec::with_capacity(instrs.len());
         for (j, ins) in std::mem::take(instrs).into_iter().enumerate() {

@@ -97,7 +97,7 @@ impl Maker {
         let compares = [BinaryOp::Eq, BinaryOp::Ne, BinaryOp::Lt, BinaryOp::Le, BinaryOp::Gt, BinaryOp::Ge];
         let sizes = [MemSize::B1, MemSize::B2, MemSize::B4, MemSize::B8, MemSize::B8];
         let signed = self.r.yes();
-        let made = match self.r.below(40) {
+        let made = match self.r.below(45) {
             0 => {
                 let dst = self.result(self.types.last().copied().unwrap_or(IrTy::I64));
                 self.constant(dst)
@@ -158,10 +158,10 @@ impl Maker {
                 dst: self.result(IrTy::I64),
             },
             26 => {
-                let op = self.r.of(&[UnaryOp::Neg, UnaryOp::BitNot, UnaryOp::Not, UnaryOp::Popcnt, UnaryOp::Ctz, UnaryOp::Clz]);
+                let op = self.r.of(&[UnaryOp::Neg, UnaryOp::BitNot, UnaryOp::Not]);
                 Instr::UnOp { op, src: self.int(out), ty: IrTy::I64, dst: self.result(IrTy::I64) }
             }
-            27 => Instr::UnOp { op: self.r.of(&[UnaryOp::Neg, UnaryOp::Sqrt]), src: self.read(&[float], out), ty: float, dst: self.result(float) },
+            27 => Instr::UnOp { op: UnaryOp::Neg, src: self.read(&[float], out), ty: float, dst: self.result(float) },
             28 => Instr::IntToFloat { src: self.int(out), signed, dst: self.result(float) },
             29 => Instr::FloatToInt { src: self.read(&[float], out), size: self.r.of(&sizes), signed, dst: self.result(IrTy::I64) },
             30 => {
@@ -169,15 +169,53 @@ impl Maker {
                 let (from, to) = if to_f32 { (IrTy::F64, IrTy::F32) } else { (IrTy::F32, IrTy::F64) };
                 Instr::FloatCast { src: self.read(&[from], out), to_f32, dst: self.result(to) }
             }
+            40..=44 => {
+                let whole = self.r.of(&[MathOp::MulHighSigned, MathOp::DivWide, MathOp::Swap, MathOp::AddOver, MathOp::SubOver, MathOp::MulOver, MathOp::MulOverUnsigned, MathOp::Sum, MathOp::Low, MathOp::Carry, MathOp::Borrow]);
+                let of = |ty: IrTy| (ty, if ty == IrTy::I64 { [MathOp::Popcnt, MathOp::Clz, MathOp::MulHigh, whole] } else { [MathOp::Fma; 4] });
+                let (ty, ops) = match self.r.below(8) {
+                    0 => of(IrTy::I64),
+                    1 => (float, [MathOp::Bits, MathOp::FromBits, MathOp::Bits, MathOp::FromBits]),
+                    2 | 3 => (float, [MathOp::Sqrt, MathOp::Abs, MathOp::Floor, MathOp::Even]),
+                    4 => (float, [MathOp::CopySign; 4]),
+                    _ => of(float),
+                };
+                let op = self.r.of(&ops);
+                let takes = if op == MathOp::FromBits { IrTy::I64 } else { ty };
+                let mut args = [self.read(&[takes], out); 3];
+                for a in args.iter_mut().take(op.takes()).skip(1) {
+                    *a = self.read(&[takes], out);
+                }
+                if matches!(op, MathOp::MulHigh | MathOp::MulHighSigned) && self.r.yes() {
+                    // With the low half right after it.
+                    let high = self.new_value(ty);
+                    self.written.push(high);
+                    out.push(Instr::Math { dst: high, op, args, ty });
+                    return out.push(Instr::BinOp { dst: self.result(ty), op: BinaryOp::Mul, lhs: args[1], rhs: args[0], ty, signed });
+                }
+                Instr::Math { dst: self.result(op.gives(ty)), op, args, ty }
+            }
             31 => Instr::Trunc { src: self.int(out), size: self.r.of(&sizes), signed, dst: self.result(IrTy::I64) },
             32 => {
                 let args = self.arguments(out);
                 let callee = self.int(out);
+                if self.r.below(3) == 0 {
+                    // A record that comes back in registers, and all of it taken at once.
+                    out.push(Instr::CallIndirect { dst: None, callee, args, ret_ty: None, gives: None });
+                    let (mut whole, mut floats) = (0, 0);
+                    for n in 0..1 + self.r.below(4) {
+                        let ty = if n < 2 { self.r.of(&[IrTy::I64, IrTy::I64, IrTy::F64, IrTy::F32]) } else { IrTy::F64 };
+                        let n = if ty == IrTy::I64 { &mut whole } else { &mut floats };
+                        *n += 1;
+                        let from = *n - 1;
+                        out.push(Instr::Taken { dst: self.new_value(ty), from, size: MemSize::B8 });
+                    }
+                    return;
+                }
                 let (dst, ret_ty) = self.answer();
                 match self.r.below(3) {
                     0 => Instr::Call { dst, fn_id: 0, args, ret_ty },
                     1 => Instr::CallExtern { dst, extern_id: 0, args, ret_ty },
-                    _ => Instr::CallIndirect { dst, callee, args, ret_ty },
+                    _ => Instr::CallIndirect { dst, callee, args, ret_ty, gives: None },
                 }
             }
             // A choice by the comparison just before it, the two compared being the two chosen from now
@@ -307,6 +345,13 @@ fn made_up(seed: u64) -> IrFn {
                 let v = m.read(&[IrTy::I64, IrTy::F64, IrTy::F32], &mut instrs);
                 Terminator::Ret(Some((v, m.types[v])))
             }
+            2 if m.r.yes() => {
+                let all = [IrTy::I64, IrTy::F64, IrTy::F32];
+                let vals: Vec<VReg> = (0..1 + m.r.below(4)).map(|n| m.read(if n < 2 { &all } else { &all[1..] }, &mut instrs)).collect();
+                let vals = vals.into_iter().map(|v| (v, m.types[v])).collect();
+                instrs.push(Instr::Give { vals });
+                Terminator::Ret(None)
+            }
             2 => Terminator::Jump(to(&mut m)),
             3 => Terminator::Switch { val: m.int(&mut instrs), lo: 3, targets: (0..5).map(|_| to(&mut m)).collect(), default: to(&mut m) },
             4 => {
@@ -330,7 +375,7 @@ fn made_up(seed: u64) -> IrFn {
         };
         blocks.push(BasicBlock { id, instrs, term });
     }
-    IrFn { pure_fn: false, ends: false, id: 0, name: format!("made_up_{seed}"), params, ret_ty: None, has_sret: false, slots, blocks, vreg_types: m.types }
+    IrFn { pure_fn: false, ends: false, instead: None, id: 0, name: format!("made_up_{seed}"), params, ret_ty: None, has_sret: false, gives: None, outside: false, slots, blocks, vreg_types: m.types }
 }
 
 #[test]

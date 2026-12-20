@@ -479,6 +479,7 @@ fn decode_one(
                     let (_, _, next, _) = decode_modrm(code, rex_x, pos, false, rex_b, rex_w, false, false);
                     return (format!("nop {}", next - start), next, None);
                 }
+                0xC8..=0xCF => return (format!("bswap {}", reg_name((op2 - 0xC8) as usize + if rex_b { 8 } else { 0 }, rex_w)), pos, None),
                 0x90..=0x9F => {
                     let cc = CC_NAMES[(op2 - 0x90) as usize];
                     let (_, rm_str, next, _) = decode_modrm(code, rex_x, pos, false, rex_b, false, true, false);

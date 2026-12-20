@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::codegen::emit::{count_uses, for_each_term_use, for_each_use, instr_def};
-use crate::ir::{BlockId, Instr, IrFn, IrTy, Terminator, VReg};
+use crate::ir::{BlockId, Instr, IrFn, IrTy, MathOp, Terminator, VReg};
 use crate::opt::{remap_def_and_slot, remap_uses};
 
 /// The most instructions an arm may have.
@@ -74,6 +74,7 @@ fn truths(f: &IrFn) -> HashSet<VReg> {
         let Some(d) = instr_def(ins) else { continue };
         match *ins {
             Instr::BinOp { op, .. } if is_comparison(op) => {}
+            Instr::Math { op, .. } if op.asks() => {}
             Instr::UnOp { op: UnaryOp::Not, .. } | Instr::ConstInt { val: 0 | 1, .. } => {}
             Instr::Copy { src, .. } => copied.push((d, src)),
             _ => {
@@ -151,7 +152,8 @@ fn harmless(ins: &Instr) -> bool {
         | Instr::Select { .. }
         | Instr::Trunc { .. } => true,
         Instr::IntToFloat { signed, .. } => *signed,
-        Instr::UnOp { op, .. } => *op != UnaryOp::Sqrt,
+        Instr::UnOp { .. } => true,
+        Instr::Math { op, .. } => !matches!(op, MathOp::Sqrt | MathOp::DivWide),
         Instr::BinOp { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Mod),
         _ => false,
     }

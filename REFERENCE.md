@@ -1,6 +1,6 @@
-# Strata v1.8.2 — Language, Library & Tooling Reference
+# Strata v1.8.3 — Language, Library & Tooling Reference
 
-Factual inventory of what is available in Strata `v1.8.2` (native Windows x86_64 codegen and PE32+ linker). For exact semantics, edge cases, or full API signatures, inspect the compiler source (`src/`), `std/`/`kit/`, or run `strata doc`.
+Factual inventory of what is available in Strata `v1.8.3` (native Windows x86_64 codegen and PE32+ linker). For exact semantics, edge cases, or full API signatures, inspect the compiler source (`src/`), `std/`/`kit/`, or run `strata doc`.
 
 ---
 
@@ -161,8 +161,6 @@ Factual inventory of what is available in Strata `v1.8.2` (native Windows x86_64
 | `assert(cond)`, `assert(cond, "fmt {}", args...)` | `void` | Runtime check in functions (a failure shows the condition, the values it compared and the message); compile-time check at module level |
 | `panic(msg)` | `void` | Abort with message, file, and line |
 | `unreachable()` | `void` | Abort with file and line if reached |
-| `sqrt_f64(x)` / `sqrt_f32(x)` | `-> f64` / `-> f32` | Hardware `vsqrtsd` / `vsqrtss` |
-| `popcnt_u64(x)` / `ctz_u64(x)` / `clz_u64(x)` | `-> i64` | Bit count / trailing zeros / leading zeros |
 | `simd_f64x2_{add,sub,mul,div}(dst, a, b)` | `void` | 128-bit SSE2 packed `f64` |
 | `simd_i32x4_{add,sub}(dst, a, b)` | `void` | 128-bit SSE2 packed `i32` |
 | `simd_f64x4_{add,sub,mul,div}(dst, a, b)` | `void` | 256-bit AVX packed `f64` |
@@ -171,7 +169,7 @@ Factual inventory of what is available in Strata `v1.8.2` (native Windows x86_64
 
 ### Compiler-Backed `std` Built-ins
 - **`std.fmt`**: `fmt.print`, `fmt.println`, `fmt.write(writer, ...)`, `fmt.format(alloc, ...)` — compile-time checked format strings: `{}` and `{:[[fill]align][0][width][.precision][x|X|b|o]}` (`<`, `>`, `^`; `{{` / `}}` escapes)
-- **`std.bits`**: `bits.shl`, `bits.shr`, `bits.rotl`, `bits.rotr`
+- **`std.bits`**: `bits.shl`, `bits.shr`, `bits.rotl`, `bits.rotr`; `bits.mul_high`, `bits.mul_high_signed` (the high half of a 128-bit product) and `bits.swap_bytes`, each one instruction. `math.mul_wide` gives a product's two halves and `math.div_wide` the quotient and remainder of 128 bits by 64
 - **`std.atomic`**: `load`, `store`, `exchange`, `compare_exchange`, `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, `fetch_xor`, `fence`, `spin_hint`
 - **`std.cpu`**: `cpuid_into`, `xcr0`, `cycles` (`rdtsc`), `prefetch` (`prefetcht0`)
 
@@ -213,7 +211,7 @@ A linked kit has a reference of its own: what it holds, and what it expects of i
 | `kit.fs` | safe saving and watching folders | `save`, `watch` (a folder's changes as they happen: `open`, `Watcher.wait`, `stop`, `close`) |
 | [`kit.input`](kit/input/README.md) | actions, bindings, gamepads | `gamepad`, `labels`, `router`, `window_adapter`, `xinput` |
 | [`kit.jobs`](kit/jobs/README.md) | job runtime, parallel algorithms, thread pool | `parallel`, `pool`, `runtime` |
-| `kit.math` | large and fixed-point numbers, geometry, statistics | `bigint`, `complex`, `dual` (a number carried with its slope in each of `N` variables, through arithmetic and `std.math`'s functions: `slope(f, x)`, `gradient(f, at)`, and `root(f, lo, hi)` by Newton's steps), `fixed` (Q32.32 fixed point: exact sums, `mul`/`div`/`sqrt` rounded to the nearest step, `sin`/`cos`/`tan`/`atan2` in integers by CORDIC, `to_text`/`parse`), `geom`, `growth` (`classify`, `at_most`: how measured cost grows with size), `linalg` (`Vec2`/`Vec3`/`Vec4`/`Mat4`), `stats`, `ulp` (how far apart two floats are counted in floats: `within(a, b, 1)`, and a function's worst and average error over a range) |
+| `kit.math` | large and fixed-point numbers, geometry, statistics | `bigint`, `complex`, `dual` (a number carried with its slope in each of `N` variables, through arithmetic and `std.math`'s functions: `slope(f, x)`, `gradient(f, at)`, and `root(f, lo, hi)` by Newton's steps), `fixed` (Q32.32 fixed point: exact sums, `mul`/`div`/`sqrt` rounded to the nearest step, `sin`/`cos`/`tan`/`atan2` in integers by CORDIC, `to_text`/`parse`), `geom`, `growth` (`classify`, `at_most`: how measured cost grows with size), `linalg` (`Vec2`/`Vec3`/`Vec4`/`Mat4`), `modular` (exact arithmetic to a `u64` modulus: `Modulus.of(m)` with `add`, `sub`, `mul`, `pow`, `inverse`; `is_prime(n)` for any `u64`; `bezout(a, b)`, the greatest common divisor with what makes it), `stats`, `ulp` (how far apart two floats are counted in floats: `within(a, b, 1)`, and a function's worst and average error over a range) |
 | `kit.media` | image and sound files | `bmp`, `hdr`, `image`, `jpeg`, `mip`, `png`, `qoi`, `wav` |
 | [`kit.music`](kit/music/README.md) | scores, sequencing, mixing, adaptive music | `adaptive`, `arrangement`, `bass_bus`, `bounce`, `conductor`, `cuts`, `edit`, `focus`, `freeze`, `gen`, `harmony`, `input`, `media`, `midi`, `mix`, `ostinato`, `performance`, `phrase`, `player`, `production`, `project`, `resample`, `score`, `sequencer`, `session`, `timeline`, `transport` |
 | [`kit.nav`](kit/nav/README.md) | navigation meshes, planning, crowds | `bake`, `crowd`, `dynamic`, `field`, `follow`, `freight_scene`, `links`, `mesh`, `plan`, `query`, `raster`, `types` |

@@ -517,7 +517,7 @@ pub enum ExprKind {
         ty: TypeExpr,
     },
     /// A built-in (`crate::builtins`): `sizeof(T)`, `offsetof(S, f)`, `field_name(S, i)`,
-    /// `popcnt_u64(x)`. `ty` is the type of one that takes a type, `field` the field name
+    /// `debug_build()`. `ty` is the type of one that takes a type, `field` the field name
     /// `offsetof` takes, and `args` the values.
     Builtin {
         op: crate::builtins::Builtin,
@@ -573,12 +573,6 @@ pub enum UnaryOp {
     Neg,
     Not,
     BitNot,
-    Sqrt,
-    /// `sqrt_f32`. Type checking lowers it to `Sqrt` on an `f32`.
-    SqrtF32,
-    Popcnt,
-    Ctz,
-    Clz,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

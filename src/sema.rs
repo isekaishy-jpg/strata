@@ -303,6 +303,8 @@ pub struct Sema<'a> {
     /// Wrappers made to hand a function to code expecting another calling convention, by
     /// (function, convention).
     conv_wrappers: HashMap<(FnId, CallConv), FnId>,
+    /// Those handed to foreign code as they are.
+    handed_out: HashSet<FnId>,
     warnings: Vec<Diagnostic>,
 
     mod_envs: Vec<ModuleEnv>,
@@ -447,6 +449,7 @@ impl<'lint> Sema<'lint> {
             functions: Vec::new(),
             fn_sigs: Vec::new(),
             conv_wrappers: HashMap::new(),
+            handed_out: HashSet::new(),
             warnings: Vec::new(),
             mod_envs,
             type_templates: HashMap::new(),
@@ -585,6 +588,7 @@ impl<'lint> Sema<'lint> {
             functions: sema.functions,
             entry_fn,
             dll_exports,
+            handed_out: sema.handed_out,
             warnings: sema.warnings,
             files,
             module_files: sema.mod_envs.iter().map(|m| m.file_name.clone()).collect(),
@@ -1302,6 +1306,7 @@ impl<'lint> Sema<'lint> {
                             ret: Ty::Void,
                             body: TypedBlock::made(Vec::new()),
                             conv: CallConv::Strata,
+                            instead: None,
                         });
                         let mut scopes = vec![HashMap::new()];
                         let typed_body = self.check_block(
@@ -1531,6 +1536,7 @@ impl<'lint> Sema<'lint> {
             // Where both conventions place every argument and the result alike (all scalars,
             // say), the function itself is what the other side expects.
             let target = if crate::ir::same_machine_signature(&self.types, &params, &ret, conv, *ec) {
+                self.handed_out.insert(fid);
                 fid
             } else {
                 self.conv_wrapper(fid, *ec)
@@ -1574,6 +1580,7 @@ impl<'lint> Sema<'lint> {
             ret,
             body: TypedBlock::made(vec![stmt]),
             conv,
+            instead: None,
         });
         self.erase_distinct_in(id);
         self.conv_wrappers.insert((target, conv), id);
@@ -1683,6 +1690,7 @@ impl<'lint> Sema<'lint> {
             ret: ret_ty,
             body: TypedBlock::made(Vec::new()),
             conv: CallConv::Strata,
+            instead: crate::builtins::instead_of(&self.mod_envs[mod_id].name, name),
         });
         self.register_symbol(mod_id, name.to_string(), Symbol::Fn(fn_id), vis);
         Ok(fn_id)
@@ -1755,6 +1763,7 @@ impl<'lint> Sema<'lint> {
             ret,
             body: TypedBlock::made(stmts),
             conv: CallConv::Strata,
+            instead: None,
         });
         fn_id
     }
@@ -2524,6 +2533,7 @@ impl<'lint> Sema<'lint> {
             ret: ret.clone(),
             body: TypedBlock::made(Vec::new()),
             conv: CallConv::Strata,
+            instead: None,
         });
         let mut scopes = vec![HashMap::from([(TEXT.to_string(), LocalVar::new(Ty::str_ty(), false))])];
         let checked = self.with_fresh_fn_context(|sema| sema.check_block(mod_id, &body, &mut scopes, &ret, type_subst, false));
@@ -2563,6 +2573,7 @@ impl<'lint> Sema<'lint> {
             ret: Ty::str_ty(),
             body: TypedBlock::made(vec![TypedStmt::Return(Some(named))]),
             conv: CallConv::Strata,
+            instead: None,
         });
         self.bodies_done.insert(fn_id);
         self.choice_name_fns.insert(uid, fn_id);
@@ -3466,6 +3477,7 @@ impl<'lint> Sema<'lint> {
                 ret: ret_ty.clone(),
                 body: TypedBlock::made(Vec::new()),
                 conv: CallConv::Strata,
+                instead: None,
             });
 
             let mut scopes = vec![HashMap::new()];
@@ -5129,10 +5141,6 @@ impl<'lint> Sema<'lint> {
                             },
                         })
                     }
-                    // Written as built-in calls, `sqrt_f64(x)`, which `check_builtin` types.
-                    UnaryOp::Sqrt | UnaryOp::SqrtF32 | UnaryOp::Popcnt | UnaryOp::Ctz | UnaryOp::Clz => {
-                        unreachable!("the parser makes these built-in calls")
-                    }
                 }
             }
             ExprKind::Binary { op, wrapping, left, right } => {
@@ -5599,6 +5607,10 @@ impl<'lint> Sema<'lint> {
                             right: Box::new(zero),
                         },
                     });
+                }
+                // A function made a plain pointer is on its way out of the program, as a rule.
+                if let TypedExprKind::FnRef(id) = ti.kind {
+                    self.handed_out.insert(id);
                 }
                 Ok(TypedExpr {
                     ty: target_full.clone(),
@@ -6430,6 +6442,7 @@ impl<'lint> Sema<'lint> {
                     ret: fn_ret.clone(),
                     body: TypedBlock::made(Vec::new()),
                     conv: CallConv::Strata,
+                    instead: None,
                 });
 
                 let mut fn_scopes = vec![HashMap::new()];
@@ -7182,11 +7195,6 @@ impl<'lint> Sema<'lint> {
             Ret::F64 => Ty::F64,
         };
         let kind = match op {
-            // `sqrt_f32` is `Sqrt` on an `f32`.
-            Builtin::Unary(u) => TypedExprKind::Unary {
-                op: if u == UnaryOp::SqrtF32 { UnaryOp::Sqrt } else { u },
-                expr: Box::new(typed.pop().expect("one value")),
-            },
             Builtin::Intrinsic(i) => TypedExprKind::Intrinsic { op: i, args: typed },
             other => unreachable!("{other:?} is not called as a value"),
         };

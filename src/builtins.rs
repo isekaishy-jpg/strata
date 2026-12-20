@@ -1,13 +1,14 @@
 //! The compiler's built-ins, in one table.
 //!
-//! A built-in is written as a call: `sizeof(T)`, `popcnt_u64(x)`, `bits.rotl(x, 3)`, `atomic.load(p, atomic.Order.Acquire)`. Each
+//! A built-in is written as a call: `sizeof(T)`, `bits.rotl(x, 3)`, `atomic.load(p, atomic.Order.Acquire)`. Each
 //! entry in [`TABLE`] gives its name, where it is seen, what goes between its parentheses,
 //! its signature when it takes values, and what it is. The parser, the type checker, the
 //! formatter, the IR lowering and editor completion all read this table, so a new built-in
 //! is an entry here; one that needs a new machine instruction is also an [`Intrinsic`],
 //! emitted in `codegen/emit.rs`.
 
-use crate::ast::{SimdBinOp, UnaryOp};
+use crate::ast::SimdBinOp;
+use crate::ir::{IrTy, MathOp};
 use crate::typed_ast::BitsOp;
 
 /// What a built-in is.
@@ -32,8 +33,6 @@ pub enum Builtin {
     TypeInfo,
     /// `assert(cond)`: a statement, at the start of one or at module level.
     Assert,
-    /// One unary operation: `sqrt_f64`, `popcnt_u64`, and so on.
-    Unary(UnaryOp),
     /// An operation carried by `Instr::Intrinsic`.
     Intrinsic(Intrinsic),
     /// A `std.bits` function the compiler provides.
@@ -441,11 +440,6 @@ pub static TABLE: &[Def] = &[
     global("assert", Builtin::Assert, Args::Values(&[Param::Bool]), Ret::Void, "stop if the condition is false"),
     global("panic", Builtin::Panic, Args::Values(&[Param::Str]), Ret::Void, "stop the program with a message, the file and the line"),
     global("unreachable", Builtin::Unreachable, Args::Values(&[]), Ret::Void, "mark a path that never runs; stop with the file and the line if it does"),
-    global("sqrt_f64", Builtin::Unary(UnaryOp::Sqrt), Args::Values(&[Param::F64]), Ret::F64, "square root (vsqrtsd)"),
-    global("sqrt_f32", Builtin::Unary(UnaryOp::SqrtF32), Args::Values(&[Param::F32]), Ret::F32, "square root (vsqrtss)"),
-    global("popcnt_u64", Builtin::Unary(UnaryOp::Popcnt), Args::Values(&[Param::AnyInt]), Ret::I64, "the number of bits set"),
-    global("ctz_u64", Builtin::Unary(UnaryOp::Ctz), Args::Values(&[Param::AnyInt]), Ret::I64, "the number of trailing zero bits"),
-    global("clz_u64", Builtin::Unary(UnaryOp::Clz), Args::Values(&[Param::AnyInt]), Ret::I64, "the number of leading zero bits"),
     simd("simd_f64x2_add", SimdBinOp::AddF64x2, "dst = lhs + rhs, two f64s (SSE2)"),
     simd("simd_f64x2_sub", SimdBinOp::SubF64x2, "dst = lhs - rhs, two f64s (SSE2)"),
     simd("simd_f64x2_mul", SimdBinOp::MulF64x2, "dst = lhs * rhs, two f64s (SSE2)"),
@@ -503,6 +497,69 @@ pub fn provides_for(module: &str) -> bool {
     MODULES.get_or_init(|| TABLE.iter().filter_map(|d| d.module).collect()).contains(module)
 }
 
+/// What the optimizer puts in place of a function's body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Instead {
+    /// One operation on numbers of one type.
+    One(MathOp, IrTy),
+    /// To the nearest whole number, a tie away from zero: what is just under a half added, with the
+    /// number's sign, and the fraction dropped.
+    Round(IrTy),
+    /// A division of 128 bits by 64, and all ones where the quotient does not fit.
+    DivWide,
+}
+
+/// For a function of `std` that the processor has instructions for, which. Its body, written in
+/// Strata, is what it means: the instructions give the same for every input, and tests beside it
+/// hold them to it. The body is what runs when compiling, in rails' exact engine and on a processor
+/// the compiler has no instructions for; `sqrt` and `fma` alone are done at once there too, the
+/// bodies being long.
+pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
+    if module == "std.bits" {
+        let op = match name {
+            "mul_high" => MathOp::MulHigh,
+            "mul_high_signed" => MathOp::MulHighSigned,
+            "swap_bytes" => MathOp::Swap,
+            "div_wide_quotient" => return Some(Instead::DivWide),
+            _ => return None,
+        };
+        return Some(Instead::One(op, IrTy::I64));
+    }
+    if module != "std.math" {
+        return None;
+    }
+    let both: [(&str, &str, MathOp); 8] = [
+        ("sqrt", "sqrt_f32", MathOp::Sqrt),
+        ("abs_f64", "abs_f32", MathOp::Abs),
+        ("copysign", "copysign_f32", MathOp::CopySign),
+        ("floor", "floor_f32", MathOp::Floor),
+        ("ceil", "ceil_f32", MathOp::Ceil),
+        ("trunc", "trunc_f32", MathOp::Trunc),
+        ("round_even", "round_even_f32", MathOp::Even),
+        ("fma", "fma_f32", MathOp::Fma),
+    ];
+    for (f64_name, f32_name, op) in both {
+        if name == f64_name {
+            return Some(Instead::One(op, IrTy::F64));
+        }
+        if name == f32_name {
+            return Some(Instead::One(op, IrTy::F32));
+        }
+    }
+    Some(match name {
+        "round" => Instead::Round(IrTy::F64),
+        "round_f32" => Instead::Round(IrTy::F32),
+        "popcnt" => Instead::One(MathOp::Popcnt, IrTy::I64),
+        "ctz" => Instead::One(MathOp::Ctz, IrTy::I64),
+        "clz" => Instead::One(MathOp::Clz, IrTy::I64),
+        "add_passes" => Instead::One(MathOp::AddOver, IrTy::I64),
+        "sub_passes" => Instead::One(MathOp::SubOver, IrTy::I64),
+        "mul_passes" => Instead::One(MathOp::MulOver, IrTy::I64),
+        "mul_passes_u64" => Instead::One(MathOp::MulOverUnsigned, IrTy::I64),
+        _ => return None,
+    })
+}
+
 /// The entry for a built-in.
 pub fn def_of(op: Builtin) -> &'static Def {
     TABLE.iter().find(|d| d.op == op).expect("every built-in has an entry")
@@ -519,15 +576,20 @@ pub fn parser_reserves(name: &str) -> bool {
     global_named(name).is_some()
 }
 
-/// Built-ins taken out by M345, with the read of a type's description that does what each did:
-/// `type_info` is the one way to ask about a type, beside `sizeof`, `alignof` and `offsetof`.
+/// Built-ins taken out, and what does what each did. Those of a type's description (M345):
+/// `type_info` is the one way to ask about a type, beside `sizeof`, `alignof` and `offsetof`. Those of
+/// numbers (M379): the function of `std.math` is the one name.
 pub fn retired(name: &str) -> Option<&'static str> {
     Some(match name {
-        "type_name" => "`type_info(T).name`",
-        "field_count" => "`type_info(T).fields.len`",
-        "field_name" => "`type_info(T).fields[i].name`",
-        "field_offset" => "`type_info(T).fields[i].offset`",
-        "field_size" => "`type_info(T).fields[i].info.size`",
+        "type_name" => "a type's description says it, as `type_info(T).name`",
+        "sqrt_f64" => "it is `math.sqrt(x)`, of `std.math`",
+        "popcnt_u64" => "it is `math.popcnt(x)`, of `std.math`",
+        "ctz_u64" => "it is `math.ctz(x)`, of `std.math`",
+        "clz_u64" => "it is `math.clz(x)`, of `std.math`",
+        "field_count" => "a type's description says it, as `type_info(T).fields.len`",
+        "field_name" => "a type's description says it, as `type_info(T).fields[i].name`",
+        "field_offset" => "a type's description says it, as `type_info(T).fields[i].offset`",
+        "field_size" => "a type's description says it, as `type_info(T).fields[i].info.size`",
         _ => return None,
     })
 }

@@ -71,6 +71,9 @@ impl Xmm {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cond {
+    /// A sum or a product did not fit, and the opposite.
+    O = 0,
+    No = 1,
     E = 0x4,  // ==
     Ne = 0x5, // !=
     L = 0xC,  // signed <
@@ -88,6 +91,8 @@ pub enum Cond {
 impl Cond {
     pub fn invert(self) -> Cond {
         match self {
+            Cond::O => Cond::No,
+            Cond::No => Cond::O,
             Cond::E => Cond::Ne,
             Cond::Ne => Cond::E,
             Cond::L => Cond::Ge,
@@ -208,6 +213,8 @@ pub struct Asm {
     /// every method that writes one says so, and the emitter holds each instruction of the program
     /// to what `regalloc::works_in` says of it.
     pub wrote: u32,
+    /// And every one since the function began.
+    pub all_wrote: u32,
     /// A float register nothing writes in this function, if there is one.
     pub never_written: Option<Xmm>,
     /// What the last comparison left in the flags, for what is written next to go by.
@@ -219,6 +226,10 @@ pub struct Asm {
     pub loaded: Option<Mem>,
     /// It is a byte.
     pub loaded_byte: bool,
+    /// Where the low half of the product goes whose high half is next.
+    pub low_half: Option<Reg>,
+    /// What the next instruction asks is in the flags already.
+    pub answered: bool,
 }
 
 /// Where a statement's code starts: code position, file, line, column, and for inlined code the
@@ -239,6 +250,7 @@ impl Asm {
 
     /// Start recording the jumps of another function.
     pub fn begin_function(&mut self) {
+        (self.wrote, self.all_wrote) = (0, 0);
         self.jumps.clear();
         self.jump_at.clear();
         self.switch_tables.clear();
@@ -256,6 +268,12 @@ impl Asm {
     /// Where each constant read since the last call has its displacement, for relocations.
     pub fn take_constant_uses(&mut self) -> Vec<(usize, ConstantId)> {
         std::mem::take(&mut self.constant_uses)
+    }
+
+    /// The registers written since this was last asked.
+    pub fn take_wrote(&mut self) -> u32 {
+        self.all_wrote |= self.wrote;
+        std::mem::take(&mut self.wrote)
     }
 
     fn writes(&mut self, r: Reg) {
@@ -933,6 +951,23 @@ impl Asm {
         self.modrm(3, 5, src.low3());
     }
 
+    /// `adc r, 0`, or `sbb r, 0`: the carry added to it, or taken away.
+    pub fn carry_into(&mut self, r: Reg, away: bool) {
+        self.writes(r);
+        self.rex(true, false, false, r.is_ext());
+        self.emit(0x83);
+        self.modrm(3, if away { 3 } else { 2 }, r.low3());
+        self.emit(0);
+    }
+
+    /// `bswap r`: its eight bytes the other way round.
+    pub fn bswap_r(&mut self, r: Reg) {
+        self.writes(r);
+        self.rex(true, false, false, r.is_ext());
+        self.emit(0x0F);
+        self.emit(0xC8 + r.low3());
+    }
+
     pub fn div_r(&mut self, divisor: Reg) {
         self.writes(Reg::Rax);
         self.writes(Reg::Rdx);
@@ -1199,6 +1234,7 @@ impl Asm {
     }
 
     pub fn movzx_rax_al(&mut self) {
+        self.writes(Reg::Rax);
         self.rex(true, false, false, false);
         self.emit(0x0F);
         self.emit(0xB6);
@@ -1206,6 +1242,7 @@ impl Asm {
     }
 
     pub fn movsx_rax_al(&mut self) {
+        self.writes(Reg::Rax);
         self.rex(true, false, false, false);
         self.emit(0x0F);
         self.emit(0xBE);
@@ -1213,6 +1250,7 @@ impl Asm {
     }
 
     pub fn movzx_rax_ax(&mut self) {
+        self.writes(Reg::Rax);
         self.rex(true, false, false, false);
         self.emit(0x0F);
         self.emit(0xB7);
@@ -1220,6 +1258,7 @@ impl Asm {
     }
 
     pub fn movsx_rax_ax(&mut self) {
+        self.writes(Reg::Rax);
         self.rex(true, false, false, false);
         self.emit(0x0F);
         self.emit(0xBF);
@@ -1227,12 +1266,14 @@ impl Asm {
     }
 
     pub fn mov_eax_eax(&mut self) {
+        self.writes(Reg::Rax);
         // Zero-extends eax into rax
         self.emit(0x89);
         self.modrm(3, 0, 0);
     }
 
     pub fn movsxd_rax_eax(&mut self) {
+        self.writes(Reg::Rax);
         self.rex(true, false, false, false);
         self.emit(0x63);
         self.modrm(3, 0, 0);

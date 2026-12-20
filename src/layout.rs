@@ -1,9 +1,12 @@
 //! What comes after what in a function.
 //!
 //! - `end_at_stops`: nothing comes after a call that does not return.
+//! - `join_blocks`: two blocks that are always run together are one.
 //! - `go_to_stops`: a function that calls nothing else needs no frame for that.
 //! - `lay_out`: the blocks in the order they are written in: each after those that come to it, a loop's
 //!   together, and what stops the program after everything else.
+
+use std::collections::HashMap;
 
 use crate::choices::ways_on;
 use crate::inline::Stops;
@@ -39,6 +42,32 @@ pub(crate) fn end_at_stops(prog: &mut IrProgram, stops: &Stops) {
         }
         if !changed {
             return;
+        }
+    }
+}
+
+/// Make one block of two where the one always goes to the other and nothing else does: what is left of
+/// an `if` whose choice is made with no branch.
+pub(crate) fn join_blocks(f: &mut IrFn) {
+    let place: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut into = vec![0; f.blocks.len()];
+    into[0] = 1;
+    for b in &f.blocks {
+        for t in ways_on(&b.term) {
+            into[place[&t]] += 1;
+        }
+    }
+    for at in 0..f.blocks.len() {
+        while let Terminator::Jump(to) = f.blocks[at].term
+            && let to = place[&to]
+            && to != at
+            && into[to] == 1
+        {
+            let next = &mut f.blocks[to];
+            let (instrs, term) = (std::mem::take(&mut next.instrs), std::mem::replace(&mut next.term, Terminator::None));
+            into[to] = 0;
+            f.blocks[at].instrs.extend(instrs);
+            f.blocks[at].term = term;
         }
     }
 }

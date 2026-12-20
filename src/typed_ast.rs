@@ -11,6 +11,8 @@ pub struct TypedProgram {
     pub entry_fn: Option<FnId>,
     /// Functions marked `up` in the entry module (exported when building a Windows `.dll`)
     pub dll_exports: Vec<(String, FnId)>,
+    /// Functions handed to foreign code as they are.
+    pub handed_out: std::collections::HashSet<FnId>,
     /// Non-fatal compiler warnings (e.g. unused local bindings)
     pub warnings: Vec<Diagnostic>,
     /// The file each module was read from, by module number, which is the `file_id` of the
@@ -87,6 +89,8 @@ pub struct TypedFn {
     /// Its calling convention: Strata's, or a foreign one for `extern fn` definitions and the
     /// wrappers the compiler makes to hand a function to foreign code.
     pub conv: crate::ast::CallConv,
+    /// For a function of `std` the processor has instructions for, which.
+    pub instead: Option<crate::builtins::Instead>,
 }
 
 /// What a std.bits call does. See `std/bits.str` for each one's meaning.

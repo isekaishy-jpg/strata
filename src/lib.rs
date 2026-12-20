@@ -10,6 +10,8 @@ pub mod diag;
 pub mod docgen;
 pub mod driver;
 pub mod escape;
+mod flags;
+mod given;
 pub mod fmt;
 pub mod ide;
 mod inline;

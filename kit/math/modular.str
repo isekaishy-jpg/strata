@@ -1,0 +1,458 @@
+//! Arithmetic to a modulus, exact for every modulus a `u64` holds: sums, products, powers and
+//! inverses; whether a number is prime, for certain; and the greatest common divisor with the two
+//! numbers that make it. For hashing, for a game's seeded tables, and for checking other arithmetic.
+//!
+//! ```
+//! let p = modular.Modulus.of(1_000_000_007)
+//! p.mul(123_456_789, 987_654_321)        // 259106859
+//! p.pow(2, 1_000_000_006)                // 1
+//! p.inverse(3)                           // 333333336
+//! modular.is_prime(18446744073709551557) // true, the last one below 2^64
+//! let g = modular.bezout(240, 46)        // g.divisor 2 = 240 * g.x + 46 * g.y: -9 and 47
+//! ```
+//!
+//! What is given to a `Modulus` may be any `u64`, and what comes back is below the modulus. A
+//! `Modulus` holds its own reciprocal, worked out once, so that a product takes a few
+//! multiplications and no division: keep one for as long as the modulus is the same.
+
+use std.math
+test use kit.math.bigint
+test use std.mem
+test use std.testing
+
+/// A modulus, and what makes dividing by it quick. Made by `Modulus.of`.
+up type Modulus = {
+    /// The modulus itself.
+    m: u64,
+    // It moved up until its top bit is set, by how much, and 2^128 over that, less 1 and less 2^64.
+    top: u64,
+    shift: u64,
+    over: u64,
+}
+
+/// Arithmetic to the modulus `m`, which is 1 or more.
+up fn Modulus.of(m: u64) -> Modulus {
+    assert(m != 0)
+    let shift = math.clz(m) as u64
+    let top = m << shift
+    let (over, _) = math.div_wide(~top, 0xFFFF_FFFF_FFFF_FFFF, top)
+    return Modulus { m: m, top: top, shift: shift, over: over }
+}
+
+// What is left of the 128-bit value `hi:lo`, `hi` below the modulus (Möller and Granlund, "Improved
+// division by invariant integers", algorithm 4).
+fn Modulus.left(self: *Modulus, hi: u64, lo: u64) -> u64 {
+    let u1 = hi << self.shift | (lo >> 1) >> (63 - self.shift)
+    let u0 = lo << self.shift
+    let (above, below) = math.mul_wide(self.over, u1)
+    let sum = below +% u0
+    let q = above +% u1 +% (if sum < below { 1 } else { 0 }) +% 1
+    var r = u0 -% q *% self.top
+    if r > sum {
+        r = r +% self.top
+    }
+    if r >= self.top {
+        r -= self.top
+    }
+    return r >> self.shift
+}
+
+/// `x` to the modulus: what is left when it is divided by it.
+up fn Modulus.reduce(self: *Modulus, x: u64) -> u64 {
+    return if x < self.m { x } else { self.left(0, x) }
+}
+
+/// `a + b` to the modulus.
+up fn Modulus.add(self: *Modulus, a: u64, b: u64) -> u64 {
+    let (x, y) = (self.reduce(a), self.reduce(b))
+    // How far `x` is from the modulus, which `y` reaches or does not: the sum itself may not fit.
+    let left = self.m - x
+    return if y >= left { y - left } else { x + y }
+}
+
+/// `a - b` to the modulus.
+up fn Modulus.sub(self: *Modulus, a: u64, b: u64) -> u64 {
+    let (x, y) = (self.reduce(a), self.reduce(b))
+    return if x >= y { x - y } else { self.m - (y - x) }
+}
+
+/// `a * b` to the modulus.
+up fn Modulus.mul(self: *Modulus, a: u64, b: u64) -> u64 {
+    let (hi, lo) = math.mul_wide(self.reduce(a), self.reduce(b))
+    return self.left(hi, lo)
+}
+
+/// `a` to the power `n`, to the modulus. The power 0 of anything is 1, or 0 where the modulus is 1.
+up fn Modulus.pow(self: *Modulus, a: u64, n: u64) -> u64 {
+    var power = self.reduce(a)
+    var all = self.reduce(1)
+    var left = n
+    loop left != 0 {
+        if (left & 1) == 1 {
+            all = self.mul(all, power)
+        }
+        left = left >> 1
+        if left != 0 {
+            power = self.mul(power, power)
+        }
+    }
+    return all
+}
+
+/// The number that gives 1 when multiplied by `a`, to the modulus: what dividing by `a` is. There is
+/// none, `null`, where `a` and the modulus have a divisor in common.
+up fn Modulus.inverse(self: *Modulus, a: u64) -> ?u64 {
+    // Euclid's steps, with how many of `a` each remainder is, its sign turning at every step. The
+    // count never passes the modulus.
+    var (r0, r1) = (self.m, self.reduce(a))
+    var (t0, t1) = (0 as u64, 1 as u64)
+    var negative = false
+    loop r1 != 0 {
+        let q = r0 / r1
+        let (r2, t2) = (r0 - q * r1, t0 + q *% t1)
+        r0 = r1
+        r1 = r2
+        t0 = t1
+        t1 = t2
+        negative = !negative
+    }
+    if r0 != 1 {
+        return null
+    }
+    return if self.m == 1 { 0 } else if negative { t0 } else { self.m - t0 }
+}
+
+// Whether `n`, odd, passes for a prime to the base `a`: `n - 1` is `odd * 2^twos`.
+fn passes(p: *Modulus, a: u64, odd: u64, twos: i64) -> bool {
+    let base = p.reduce(a)
+    if base == 0 {
+        return true
+    }
+    var x = p.pow(base, odd)
+    if x == 1 || x == p.m - 1 {
+        return true
+    }
+    loop i in 1..twos {
+        x = p.mul(x, x)
+        if x == p.m - 1 {
+            return true
+        }
+    }
+    return false
+}
+
+// With these as bases no composite number of 32 bits passes, nor, with the seven, one of 64: the
+// first by Jaeschke (1993), the second found by Sinclair and checked against the full list of what
+// passes to the base 2 below 2^64.
+let BASES_32: [3]u64 = [2, 7, 61]
+
+let BASES_64: [7]u64 = [2, 325, 9375, 28178, 450775, 9780504, 1795265022]
+
+let SMALL: [12]u64 = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
+
+/// Whether `n` is prime. It is certain, for every `n`: the test is Miller and Rabin's, with bases
+/// that no composite number of 64 bits passes.
+up fn is_prime(n: u64) -> bool {
+    if n < 2 {
+        return false
+    }
+    loop p in SMALL[0..12] {
+        if n % p == 0 {
+            return n == p
+        }
+    }
+    // With no divisor up to 37 there is none at all below 41 * 41.
+    if n < 1681 {
+        return true
+    }
+    let p = Modulus.of(n)
+    let twos = math.ctz(n - 1)
+    let odd = (n - 1) >> twos as u64
+    let bases = if n <= 0xFFFF_FFFF { BASES_32[0..3] } else { BASES_64[0..7] }
+    loop a in bases {
+        if !passes(&p, a, odd, twos) {
+            return false
+        }
+    }
+    return true
+}
+
+fn magnitude(v: i64) -> u64 {
+    return if v < 0 { 0 -% v as u64 } else { v as u64 }
+}
+
+/// The greatest common divisor of two numbers, and how many of each make it.
+up type Bezout = {
+    /// What divides both, the largest such; 0 for two zeroes.
+    divisor: u64,
+    /// `divisor` is `a * x + b * y`.
+    x: i64,
+    y: i64,
+}
+
+/// The greatest common divisor of `a` and `b` with the `x` and `y` for which `a * x + b * y` is it.
+/// Of the many there are, these are small: no larger than the other number over the divisor, or 1.
+up fn bezout(a: i64, b: i64) -> Bezout {
+    // On the numbers without their signs, the two counts having opposite ones that turn at each step.
+    var (r0, r1) = (magnitude(a), magnitude(b))
+    var (x0, x1) = (1 as u64, 0 as u64)
+    var (y0, y1) = (0 as u64, 1 as u64)
+    var turned = false
+    loop r1 != 0 {
+        let q = r0 / r1
+        let (r2, x2, y2) = (r0 - q * r1, x0 +% q *% x1, y0 +% q *% y1)
+        r0 = r1
+        r1 = r2
+        x0 = x1
+        x1 = x2
+        y0 = y1
+        y1 = y2
+        turned = !turned
+    }
+    let x = if turned != (a < 0) { 0 -% x0 } else { x0 }
+    let y = if turned == (b < 0) { 0 -% y0 } else { y0 }
+    return Bezout { divisor: r0, x: x as i64, y: y as i64 }
+}
+
+// Worked out by Python: a modulus, two numbers and a power; then the sum, the difference, the product,
+// the first to the power, and its inverse or 0 for none.
+test let CASES: [31][9]u64 = [
+    [
+        0xdda1494c73cf256c, 0xdb5b5fab8f4d3e27, 0xc7fde805ec99108d, 0x73ab48767734d7c1,
+        0xc5b7fe6508172948, 0x135d77a5a2b42d9a, 0x5ec9b465e5ee0993, 0xa0404eebdeb23c67,
+        0xc5e1abca7c3f4def,
+    ],
+    [
+        0xdae445508201e2bd, 0x309d6b79965eda32, 0xcdcc69292f45e678, 0x79cb9e86830c71c2,
+        0x23858f5243a2dded, 0x3db547a0e91ad677, 0x3065ead2712896ab, 0x13e014f78c19f800,
+        0x80f1938f3c45be1c,
+    ],
+    [
+        0x4e9633f6a13ffe79, 0x2fa91425cb008853, 0x18187, 0x4dabb4817253edc6, 0x2fa91425cb0209da,
+        0x2fa91425caff06cc, 0x28b6f90a38f1d1ee, 0x4713d5a8653944cb, 0x3230361e63d238f5,
+    ],
+    [
+        0x1244caf9c, 0xcf44dd3f89e7d15f, 0xb1852f27e3eff9c0, 0xab8ab67a26b7f62, 0x51ba6197,
+        0x37257723, 0xaec0ce98, 0x11d8f1b71, 0x0,
+    ],
+    [
+        0x986e86cb, 0x656abd72fb710734, 0x73f778aaf6fa5db8, 0xbd299753a7677796, 0x385463a,
+        0x42714515, 0x7b5c0805, 0xa43c007, 0x28e1bb96,
+    ],
+    [
+        0xa69d95847e, 0x9f8558a628518867, 0x3d71, 0x8743feb6d4ea65d0, 0x215aa32926, 0x215aa2ae44,
+        0x78097aee7d, 0x5a035f5247, 0xa0f606de25,
+    ],
+    [0x90, 0x9208a650f3ebdd3, 0xe12b2b8f30b17d0b, 0x998092253deffa38, 0x4e, 0x68, 0x71, 0x1, 0x5b],
+    [
+        0x18e643907b37e14, 0x5387f61376c468ae, 0x97491e2370c6a5b8, 0x320094ead7a94ded,
+        0x1625acc645f2eae, 0xb811bd58d76e66, 0x222d5e47d18e3c, 0x1704cf95f1a4d34, 0x0,
+    ],
+    [
+        0xbbd0334684e55160, 0x4b4d8474a3ea284d, 0x7ff12, 0xa9964aef012d0ea6, 0x4b4d8474a3f2275f,
+        0x4b4d8474a3e2293b, 0x2dbf0a7b1b620c4a, 0x5d188fdff2ed3dd9, 0x0,
+    ],
+    [
+        0xf513923715c1d2de, 0x4735af1ca7a11490, 0xff6665896822a6b2, 0xfee5a5b28d1fe1da,
+        0x5188826efa01e864, 0x3ce2dbca554040bc, 0x6a8ac70c48cf53fc, 0xba42326dfdf39020, 0x0,
+    ],
+    [
+        0x6b8c2eedee82ec3f, 0xb53302fc154cd2aa, 0x50b601fc4105cca7, 0x3acb6266c20ba2c2,
+        0x2ed0a71c794cc6d3, 0x647d00ffd4470603, 0x4ba5591a9551cd47, 0x1f6609136ee71ee, 0x0,
+    ],
+    [
+        0x1834c687a, 0x11fa2ac0079dd25a, 0x902a1, 0x1ba1192ec42b7170, 0x13f7be96f, 0x13f69e42d,
+        0xf6306e44, 0x10756df4a, 0x0,
+    ],
+    [
+        0xe6809a10, 0xd8b9b45c1b98fbe4, 0x62f28d1a4a789cb3, 0xf542441d111b8aaa, 0x664674e7,
+        0x7cbbed11, 0xa237223c, 0xa0be90e0, 0x0,
+    ],
+    [
+        0xd80452ef05, 0x23b682af5570ee, 0x35b00a5436a80bdf, 0xe90794dfed52a241, 0x436bd55165,
+        0x1bf2f3de3e, 0x3f6da3635b, 0x25946e3acd, 0x0,
+    ],
+    [0x8d, 0x601e5b4578511608, 0xfaf8c, 0x65bd9acbb57a6a1d, 0x19, 0x7f, 0x48, 0x49, 0xd],
+    [
+        0x12565486b77730e, 0xa123f50190f5380e, 0xc74c7ccf32d03fdd, 0x45100358acc6d8f2,
+        0x9236fcf34258bf, 0xceebd0a402400d, 0x3e3dca436defa4, 0x5d0271d9c486d6, 0x0,
+    ],
+    [
+        0x964f1513563e9bed, 0x552454f14fab6f3e, 0xf6cdb2f803e0d681, 0xc20ef16468f918d8,
+        0x1f53ddc2a70f0de5, 0x8af4cc1ff847d097, 0x1705e68d1824200d, 0x51e27d30645cb78,
+        0xc6f4ccc7baa8cd2,
+    ],
+    [
+        0x9e34b3f1ec3fbf4d, 0x3f1347de2274ea18, 0xb4ff0, 0x2cdf2af19de2bc1, 0x3f1347de22803a08,
+        0x3f1347de22699a28, 0x83f72122936d6caf, 0x99846294ddad2ea0, 0x0,
+    ],
+    [
+        0x7b8326160f552c94, 0x7ca07386cc099a1e, 0xae9ca08b2d7c5048, 0x303a07b28f2df760,
+        0x3436c7e5dadb913e, 0x4986f911ade2766a, 0x35e63a8de5134154, 0x14c2a6a75870a26c, 0x0,
+    ],
+    [
+        0x1728a6fcf, 0xfc3b66fa30d0b194, 0xc4ff64debb5d6b48, 0x6b52b08d21870f0b, 0x16cde75a1,
+        0x233ff781, 0x152f0626, 0x1143c07a1, 0xc9ee6195,
+    ],
+    [
+        0xa4ca83b2, 0x1dd377bf623d8eb7, 0x65151, 0xfd7410696bb6a3de, 0x6c33e9b4, 0x6c274712,
+        0x51563e8f, 0x69faab, 0x6c711971,
+    ],
+    [
+        0x80367e5d6c, 0xdd44fd3645114889, 0xf9903b72f88ece64, 0x97bdd982cdac6046, 0x15e0eb6a25,
+        0x51c5668165, 0x36b76e9594, 0x5eccd87265, 0x183453b245,
+    ],
+    [0xcd, 0xe286852cff769e37, 0x35f11af2050684bf, 0x64ef2ebe2ff36007, 0x40, 0x16, 0x53, 0xac, 0x3e],
+    [
+        0x1b570e3feef16e9, 0xa44f576a9a1de24e, 0x93b3a, 0xac793f519af685d, 0x4501eb007e8628,
+        0x4501eb006c0fb4, 0x4a768e3386d06e, 0x1933a59f62fdbcb, 0x10ffe37ff06ec53,
+    ],
+    [0x1, 0xffffffffffffffff, 0xfffffffffffffffe, 0xffffffffffffffff, 0x0, 0x0, 0x0, 0x0, 0x0],
+    [0x2, 0xffffffffffffffff, 0xfffffffffffffffe, 0xffffffffffffffff, 0x1, 0x1, 0x0, 0x1, 0x1],
+    [0x3, 0xffffffffffffffff, 0xfffffffffffffffe, 0xffffffffffffffff, 0x2, 0x1, 0x0, 0x0, 0x0],
+    [
+        0xffffffffffffffff, 0xffffffffffffffff, 0xfffffffffffffffe, 0xffffffffffffffff,
+        0xfffffffffffffffe, 0x1, 0x0, 0x0, 0x0,
+    ],
+    [
+        0x8000000000000000, 0xffffffffffffffff, 0xfffffffffffffffe, 0xffffffffffffffff,
+        0x7ffffffffffffffd, 0x1, 0x2, 0x7fffffffffffffff, 0x7fffffffffffffff,
+    ],
+    [
+        0x8000000000000001, 0xffffffffffffffff, 0xfffffffffffffffe, 0xffffffffffffffff,
+        0x7ffffffffffffffa, 0x1, 0xc, 0x16a529c5e2648771, 0x0,
+    ],
+    [
+        0xffffffffffffffc5, 0xffffffffffffffff, 0xfffffffffffffffe, 0xffffffffffffffff, 0x73, 0x1,
+        0xcea, 0x44d4c86a1c084f2c, 0x1611a7b9611a7b91,
+    ],
+]
+
+test "sums, products, powers and inverses are Python's" {
+    loop c in CASES[0..CASES.len] {
+        let p = Modulus.of(c[0])
+        assert(p.add(c[1], c[2]) == c[4])
+        assert(p.sub(c[1], c[2]) == c[5])
+        assert(p.mul(c[1], c[2]) == c[6])
+        assert(p.pow(c[1], c[3]) == c[7])
+        let i = p.inverse(c[1])
+        if i == null {
+            assert(c[8] == 0 && c[0] != 1)
+        } else {
+            assert(i == c[8] && p.mul(i, c[1]) == p.reduce(1))
+        }
+    }
+}
+
+test fn any(state: *u64) -> u64 {
+    state.* = state.* *% 0x5851_F42D_4C95_7F2D +% 0x1405_7B7E_F767_814F
+    let x = state.*
+    return (x ^ (x >> 31)) *% 0x9E37_79B9_7F4A_7C15
+}
+
+test "a product is what large numbers say it is" {
+    var arena = mem.Arena.pages(1 << 16)
+    defer arena.destroy()
+    var state: u64 = 7
+    loop i in 0..400 {
+        // Moduli of every length.
+        let m = (any(&state) >> (i % 64) as u64) | 1 << (63 - i % 64) as u64
+        let (a, b) = (any(&state) % m, any(&state) % m)
+        let r = Modulus.of(m).mul(a, b)
+        let (q, _) = math.div_wide(math.mul_wide(a, b).0, a *% b, m)
+        var (x, y) = (bigint.BigInt.from_u64(&arena, a), bigint.BigInt.from_u64(&arena, b))
+        var (u, v, w) = (bigint.BigInt.from_u64(&arena, q), bigint.BigInt.from_u64(&arena, m), bigint.BigInt.from_u64(&arena, r))
+        var product = x.mul(&y)
+        var whole = u.mul(&v)
+        var back = whole.add(&w)
+        assert(r < m && back.eq(&product))
+        arena.reset()
+    }
+}
+
+test "the primes below 200000 are the ones a sieve leaves" {
+    let n: i64 = 200_000
+    let no = mem.alloc_array[bool](&testing.alloc, n)
+    defer mem.free_array[bool](&testing.alloc, no, n)
+    loop i in 0..n {
+        no[i] = i < 2
+    }
+    var i: i64 = 2
+    loop i * i < n {
+        if !no[i] {
+            var k = i * i
+            loop k < n {
+                no[k] = true
+                k += i
+            }
+        }
+        i += 1
+    }
+    var count = 0
+    loop k in 0..n {
+        assert(is_prime(k as u64) == !no[k])
+        if !no[k] {
+            count += 1
+        }
+    }
+    assert(count == 17984)
+}
+
+test "numbers that pass for primes to some bases, and large ones" {
+    // Composite: to the bases 2, 3, 5 and 7; to 2 and 3 and all up to 23; to all up to 37; squares and
+    // products of large primes; Carmichael's.
+    let not: [10]u64 = [
+        3215031751, 3825123056546413051, 341550071728321, 4759123141, 18446744030759878681,
+        18446743979220271189, 18446744073709551556, 561, 1729, 9746347772161,
+    ]
+    loop n in not[0..10] {
+        assert(!is_prime(n))
+    }
+    let prime: [8]u64 = [
+        4294967291,
+        4294967311,
+        18446744073709551557,
+        18446744073709551533,
+        2305843009213693951,
+        1681 + 12,
+        1000000007,
+        9223372036854775783,
+    ]
+    loop n in prime[0..8] {
+        assert(is_prime(n))
+    }
+    assert(is_prime(1681) == false && is_prime(2047) == false)
+}
+
+test "a divisor and what makes it" {
+    let edges: [12]i64 = [
+        0,
+        1,
+        -1,
+        2,
+        6,
+        -15,
+        240,
+        46,
+        0x7FFF_FFFF_FFFF_FFFF,
+        -0x7FFF_FFFF_FFFF_FFFF - 1,
+        1 << 40,
+        -(3 << 37),
+    ]
+    loop a in edges[0..12] {
+        loop b in edges[0..12] {
+            let g = bezout(a, b)
+            // The sum itself is the divisor, whatever the products of it wrap to.
+            assert(a as u64 *% g.x as u64 +% b as u64 *% g.y as u64 == g.divisor)
+            if g.divisor == 0 {
+                assert(a == 0 && b == 0)
+                continue
+            }
+            assert(magnitude(a) % g.divisor == 0 && magnitude(b) % g.divisor == 0)
+            let (x, y) = (magnitude(g.x), magnitude(g.y))
+            assert((x <= 1 || x <= magnitude(b) / g.divisor) && (y <= 1 || y <= magnitude(a) / g.divisor))
+        }
+    }
+    let g = bezout(240, 46)
+    assert(g.divisor == 2 && g.x == -9 && g.y == 47)
+}

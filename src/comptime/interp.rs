@@ -172,6 +172,7 @@ impl<'a> Machine<'a> {
             ret: e.ty.clone(),
             body: TypedBlock::made(vec![TypedStmt::Return(Some(e.clone()))]),
             conv: CallConv::Strata,
+            instead: None,
         };
         let f = Rc::new(self.lowerer.lower_fn(&wrapper));
         let result = self.run_wrapper(&f, &e.ty);
@@ -628,11 +629,11 @@ impl<'a> Machine<'a> {
                     UnaryOp::Neg => (v as i64).wrapping_neg() as u64,
                     UnaryOp::Not => (v == 0) as u64,
                     UnaryOp::BitNot => !v,
-                    UnaryOp::Sqrt | UnaryOp::SqrtF32 => arith::round(f64::from_bits(v).sqrt(), *ty == IrTy::F32).to_bits(),
-                    UnaryOp::Popcnt => v.count_ones() as u64,
-                    UnaryOp::Ctz => v.trailing_zeros() as u64,
-                    UnaryOp::Clz => v.leading_zeros() as u64,
                 };
+            }
+            Instr::Math { dst, op, args, ty } => {
+                let r = arith::math(*op, args.map(|a| regs[a]), *ty);
+                regs[*dst] = check!(r.ok_or_else(|| EvalError::NotConstant("the bits of an `f32` that is a NaN".into())));
             }
             Instr::IntToFloat { dst, src, signed } => {
                 regs[*dst] = arith::int_to_float(regs[*src] as i64, 64, *signed, is_f32(*dst)).to_bits();
@@ -644,6 +645,8 @@ impl<'a> Machine<'a> {
             Instr::Trunc { dst, src, size, signed } => {
                 regs[*dst] = arith::hold(regs[*src] as i64, mem_len(*size) as u32 * 8, *signed) as u64;
             }
+            // Formed by the optimizer, after which no program is run here.
+            Instr::Taken { .. } | Instr::Give { .. } => unreachable!("the program is run as lowered"),
             Instr::Select { dst, cond, yes, no } => regs[*dst] = regs[if regs[*cond] != 0 { *yes } else { *no }],
             Instr::Call { dst, fn_id, args, .. } => {
                 let callee = check!(self.function(*fn_id));

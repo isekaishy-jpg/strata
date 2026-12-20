@@ -2192,7 +2192,7 @@ impl Parser {
                     return Err(Diagnostic::new(
                         tok.span,
                         &self.file_name,
-                        format!("`{name}` is gone: a type's description says it, as {instead}"),
+                        format!("`{name}` is gone: {instead}"),
                     ));
                 }
                 if matches!(self.kind(), TokenKind::LParen)

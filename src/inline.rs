@@ -69,6 +69,10 @@ pub(crate) fn walk(prog: &mut IrProgram) {
     let stops = Stops { exit_process, trace_stop: prog.trace_stop };
     let debug = prog.trace_stop.is_some();
     crate::layout::end_at_stops(prog, &stops);
+    // A function the processor has instructions for is those, wherever it is called and as a value.
+    for f in &mut prog.functions {
+        f.put_instead();
+    }
     let graph = Graph::of(prog);
     let read_only: HashMap<GlobalId, &IrGlobal> = prog.globals.iter().filter(|g| g.read_only).map(|g| (g.id, g)).collect();
     let mut functions: Vec<Option<IrFn>> = std::mem::take(&mut prog.functions).into_iter().map(Some).collect();

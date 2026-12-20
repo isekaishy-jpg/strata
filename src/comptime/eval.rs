@@ -241,8 +241,6 @@ impl Evaluator<'_> {
             }
             (UnaryOp::BitNot, Value::Int(x)) => Ok(Value::Int(self.hold(!x, ty))),
             (UnaryOp::Not, Value::Int(x)) => Ok(Value::Int((x == 0) as i64)),
-            (UnaryOp::Sqrt, Value::Float(f)) => Ok(Value::Float(arith::round(f.sqrt(), *ty == Ty::F32))),
-            (UnaryOp::Popcnt, Value::Int(x)) => Ok(Value::Int(x.count_ones() as i64)),
             _ => not_constant("an operation compile time does not work out"),
         }
     }

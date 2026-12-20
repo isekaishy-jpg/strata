@@ -5162,10 +5162,10 @@ fn test_sqrt_f32_rejects_f64_operand() {
     let src = dir.join("main.str");
     fs::write(
         &src,
-        r#"
+        r#"use std.math
 up fn main() -> i64 {
     let wide: f64 = 2.0
-    return sqrt_f32(wide) as i64
+    return math.sqrt_f32(wide) as i64
 }
 "#,
     )
@@ -5173,7 +5173,7 @@ up fn main() -> i64 {
     let err = check_file(&src, Some(std_dir())).unwrap_err();
     let _ = fs::remove_dir_all(&dir);
     assert!(
-        err.message.contains("`sqrt_f32` takes f32, found f64"),
+        err.message.contains("expected f32, found f64"),
         "unexpected error: {err}"
     );
 }
@@ -5514,7 +5514,7 @@ fn dyn_bits(x: u64) -> (i64, i64, i64) {
     if x == 9999999 {
         return (0, 0, 0)
     }
-    return (popcnt_u64(x), ctz_u64(x), clz_u64(x))
+    return (math.popcnt(x), math.ctz(x), math.clz(x))
 }
 
 up fn main() -> i64 {
@@ -6799,7 +6799,7 @@ fn test_cli_version_flag() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), format!("strata {}", env!("CARGO_PKG_VERSION")));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.2");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.3");
 }
 
 #[test]
@@ -12202,9 +12202,9 @@ fn test_bug87_unknown_escape_points_at_the_backslash() {
 #[test]
 fn test_bug88_fmt_keeps_parentheses_around_a_builtin_name() {
     // Kept in Rust: it checks the formatter on source text.
-    let src = "fn popcnt_u64(x: i64) -> i64 {\n    return x + 100\n}\n\nup fn main() -> i64 {\n    let n = (popcnt_u64)(1)\n    return n\n}\n";
+    let src = "fn debug_build(x: i64) -> i64 {\n    return x + 100\n}\n\nup fn main() -> i64 {\n    let n = (debug_build)(1)\n    return n\n}\n";
     let out = tools_formatted(src);
-    assert!(out.contains("(popcnt_u64)(1)"), "{out}");
+    assert!(out.contains("(debug_build)(1)"), "{out}");
     let (code, _) = compile_and_run_snippet("bug88", &out);
     assert_eq!(code, 101);
     let assert_src = "fn assert(a: i64, b: i64) -> i64 {\n    return a + b\n}\n\nup fn main() -> i64 {\n    (assert)(1, 2)\n    return 0\n}\n";
@@ -14981,7 +14981,7 @@ fn test_completion_offers_the_builtins_that_exist() {
     fn frame(json: &str) -> Vec<u8> {
         format!("Content-Length: {}\r\n\r\n{}", json.len(), json).into_bytes()
     }
-    let text = "up fn main() -> i64 {\\n    let a = popc\\n    let b = simd_f64x2_a\\n    let c = sqr\\n    return 0\\n}\\n";
+    let text = "up fn main() -> i64 {\\n    let a = debu\\n    let b = simd_f64x2_a\\n    let c = sizeo\\n    return 0\\n}\\n";
     let mut input = Vec::new();
     input.extend(frame(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#,
@@ -14989,7 +14989,7 @@ fn test_completion_offers_the_builtins_that_exist() {
     input.extend(frame(&format!(
         r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///b.str","languageId":"strata","version":1,"text":"{text}"}}}}}}"#
     )));
-    for (id, line, ch) in [(2, 1, 16), (3, 2, 24), (4, 3, 15)] {
+    for (id, line, ch) in [(2, 1, 16), (3, 2, 24), (4, 3, 17)] {
         input.extend(frame(&format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/completion","params":{{"textDocument":{{"uri":"file:///b.str"}},"position":{{"line":{line},"character":{ch}}}}}}}"#
         )));
@@ -15004,13 +15004,14 @@ fn test_completion_offers_the_builtins_that_exist() {
         msgs.push(m);
     }
     let reply = |id: i32| msgs.iter().find(|m| m.contains(&format!("\"id\":{id},"))).cloned().unwrap_or_default();
-    let popc = reply(2);
-    assert!(popc.contains("\"label\":\"popcnt_u64\""), "{popc}");
-    assert!(!popc.contains("\"label\":\"popcnt\""), "offers a name that does not exist: {popc}");
-    assert!(popc.contains("the number of bits set"), "no description: {popc}");
+    let debu = reply(2);
+    let def = strata::builtins::globals().find(|d| d.name == "debug_build").unwrap();
+    assert!(debu.contains("\"label\":\"debug_build\""), "{debu}");
+    assert!(!debu.contains("\"label\":\"debug\""), "offers a name that does not exist: {debu}");
+    assert!(debu.contains(&def.doc[..12]), "no description: {debu}");
     assert!(reply(3).contains("\"label\":\"simd_f64x2_add\""), "{}", reply(3));
-    let sqr = reply(4);
-    assert!(sqr.contains("\"label\":\"sqrt_f64\"") && sqr.contains("\"label\":\"sqrt_f32\""), "{sqr}");
+    let sizes = reply(4);
+    assert!(sizes.contains("\"label\":\"sizeof\""), "{sizes}");
 }
 
 #[test]
@@ -15062,8 +15063,6 @@ up fn main() -> i64 {
     let before = atomic.fetch_add(&n, 2, atomic.Order.SeqCst)
     let seen = atomic.compare_exchange(&n, 42, 7, atomic.Order.SeqCst)
     assert(before == 40 && seen == 42 && n == 7)
-    assert(popcnt_u64(255) == 8 && ctz_u64(8) == 3 && clz_u64(1 as u64) == 63)
-    assert(sqrt_f64(16.0) == 4.0 && sqrt_f32(9.0) == 3.0)
     assert(bits.rotl(1 as u64, 65) == 2)
     var a: [2]f64 = [1.5, 2.0]
     var b: [2]f64 = [0.5, 3.0]
@@ -15086,10 +15085,12 @@ fn test_builtin_arguments_are_checked_against_the_table() {
     let dir = std::env::temp_dir().join(format!("strata_m253_err_{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let cases = [
-        ("let v = sqrt_f64()", "`sqrt_f64` takes 1 value, found 0"),
+        ("let v = debug_build(1)", "`debug_build` takes 0 values, found 1"),
         ("var n: i32 = 0\n    simd_f64x2_add(n, n, n)", "`simd_f64x2_add` takes a pointer, found i32"),
-        ("let v = popcnt_u64(1.5)", "`popcnt_u64` takes an integer, found f64"),
-        ("let v = sqrt_f64(1, 2)", "`sqrt_f64` takes 1 value, found 2"),
+        ("simd_f64x2_add()", "`simd_f64x2_add` takes 3 values, found 0"),
+        // What these did is a function of `std.math`, and nothing else.
+        ("let v = sqrt_f64(1.0)", "math.sqrt(x)"),
+        ("let v = popcnt_u64(1)", "math.popcnt(x)"),
     ];
     for (i, (body, want)) in cases.iter().enumerate() {
         let src = dir.join(format!("c{i}.str"));

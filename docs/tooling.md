@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [Toolchain guide](toolchain.md) · [Language reference](../REFERENCE.md)
 
-Reference for Strata `v1.8.2`: the parts around the compiler that find libraries, read projects, decide what to build and run tests. [Working with the toolchain](toolchain.md) says how to use them, and [SPEC.md](../SPEC.md) gives the rules for projects, workspaces and kits. For anything finer, each file under [src/](../src/) opens with what it is for.
+Reference for Strata `v1.8.3`: the parts around the compiler that find libraries, read projects, decide what to build and run tests. [Working with the toolchain](toolchain.md) says how to use them, and [SPEC.md](../SPEC.md) gives the rules for projects, workspaces and kits. For anything finer, each file under [src/](../src/) opens with what it is for.
 
 ## Layers
 

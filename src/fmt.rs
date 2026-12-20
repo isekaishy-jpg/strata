@@ -1374,10 +1374,6 @@ impl Formatter {
                     UnaryOp::Neg => "-",
                     UnaryOp::Not => "!",
                     UnaryOp::BitNot => "~",
-                    // Written as built-ins, `sqrt_f64(x)`, which the parser makes `Builtin`.
-                    UnaryOp::Sqrt | UnaryOp::SqrtF32 | UnaryOp::Popcnt | UnaryOp::Ctz | UnaryOp::Clz => {
-                        unreachable!("the parser makes these built-in calls")
-                    }
                 };
                 self.out.push_str(sym);
                 self.fmt_operand(expr, PREFIX);
@@ -1427,7 +1423,7 @@ impl Formatter {
                     && (matches!(&callee.kind, ExprKind::Index { index, .. } if reads_as_type(index))
                         || matches!(&callee.kind, ExprKind::Instantiate { .. }));
                 // A name the parser reads as a built-in when a `(` follows it (`assert`,
-                // `popcnt_u64`, ...) is a call of the user's own function only in
+                // `sizeof`, ...) is a call of the user's own function only in
                 // parentheses, so those stay.
                 let reserved_callee = matches!(&callee.kind, ExprKind::Ident(name) if crate::builtins::parser_reserves(name));
                 if generic_call || reserved_callee {

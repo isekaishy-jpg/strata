@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::choices::{is_comparison, opposite};
-use crate::ir::{BlockId, Instr, IrFn, IrTy, MemSize, SlotId, VReg};
+use crate::ir::{BlockId, Instr, IrFn, IrTy, MathOp, MemSize, SlotId, VReg};
 use crate::opt::{DomTree, ExprKey, expr_key_of, instr_def_any, mem_size_tag, reachable_preds_and_doms, remap_uses};
 use crate::types::FnId;
 
@@ -564,6 +564,7 @@ fn cheap(ins: &Instr) -> bool {
         | Instr::Trunc { .. } => true,
         Instr::BinOp { op, .. } => is_comparison(*op) || *op == BinaryOp::BitAnd,
         Instr::UnOp { op, .. } => *op == UnaryOp::Not,
+        Instr::Math { op, .. } => matches!(op, MathOp::Bits | MathOp::FromBits),
         _ => false,
     }
 }

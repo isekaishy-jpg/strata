@@ -1,8 +1,10 @@
 """Differential fuzzer for f32/f64 arithmetic, compared bit for bit with Python: NaN, the infinities
-and both zeros among the numbers, and choices short enough to be made with no branch."""
+and both zeros among the numbers, choices short enough to be made with no branch, and the functions of
+`std.math` the processor has instructions for."""
 import math
 import random
 import struct
+from fractions import Fraction
 import argparse
 import os
 import sys
@@ -35,6 +37,28 @@ COMPARE = {'<': lambda p, q: p < q, '<=': lambda p, q: p <= q, '>': lambda p, q:
            '>=': lambda p, q: p >= q, '==': lambda p, q: p == q, '!=': lambda p, q: p != q}
 
 
+def whole(x, how):
+    """`x` to a whole number: an infinity, a NaN and a zero are themselves, and a sign stays."""
+    if x != x or math.isinf(x) or x == 0.0:
+        return x
+    y = {'floor': math.floor, 'ceil': math.ceil, 'trunc': math.trunc, 'round_even': round,
+         'round': lambda v: math.copysign(math.floor(Fraction(abs(v)) + Fraction(1, 2)), v)}[how](x)
+    return math.copysign(float(abs(y)), x) if y == 0 or how == 'round' else float(y)
+
+
+def fused(a, b, c):
+    """a * b + c with one rounding, of `f64`s."""
+    if not all(map(math.isfinite, (a, b, c))) or a == 0.0 or b == 0.0:
+        return c if math.isinf(c) and math.isfinite(a) and math.isfinite(b) else a * b + c
+    exact = Fraction(a) * Fraction(b) + Fraction(c)
+    if exact == 0:
+        return a * b + c if a * b != 0.0 else c
+    try:
+        return math.copysign(float(abs(exact)), exact)
+    except OverflowError:
+        return math.copysign(math.inf, exact)
+
+
 class Gen:
     def __init__(self, rng, ptypes):
         self.rng, self.ptypes = rng, ptypes
@@ -53,10 +77,29 @@ class Gen:
                 return f'(p{i} as {t})', lambda env, i=i: rnd(float(env[i]), t)
             c = r.choice(CONSTS)
             return f'({c} as {t})', lambda env, c=c: rnd(float(c), t)
-        op = r.choice(['+', '-', '*', '/', '+', '*', 'cast', 'if', 'pick', 'neg'])
+        op = r.choice(['+', '-', '*', '/', '+', '*', 'cast', 'if', 'pick', 'neg', 'of one', 'of one', 'sign', 'fused'])
         if op == 'neg':
             a, fa = self.expr(t, d - 1)
             return f'(-{a})', lambda env: -fa(env)
+        end = '_f32' if t == 'f32' else ''
+        if op == 'of one':
+            a, fa = self.expr(t, d - 1)
+            how = r.choice(['floor', 'ceil', 'trunc', 'round', 'round_even', 'abs', 'sqrt'])
+            if how == 'abs':
+                return f'math.abs_{t}({a})', lambda env: abs(fa(env))
+            if how == 'sqrt':
+                return f'math.sqrt{end}(math.abs_{t}({a}))', lambda env: rnd(math.sqrt(abs(fa(env))), t)
+            return f'math.{how}{end}({a})', lambda env: whole(fa(env), how)
+        if op == 'sign':
+            (a, fa), (b, fb) = self.expr(t, d - 1), self.expr(t, d - 1)
+
+            def signed(env):
+                x, y = fa(env), fb(env)
+                return math.copysign(x, y)
+            return f'math.copysign{end}({a}, {b})', signed
+        if op == 'fused':
+            (a, fa), (b, fb), (c, fc) = (self.expr('f64', d - 1) for _ in range(3))
+            return f'(math.fma({a}, {b}, {c}) as {t})', lambda env: rnd(fused(fa(env), fb(env), fc(env)), t)
         if op == 'pick':
             # Of two numbers, each compared and each perhaps the answer: the lesser and the greater
             # among them.
@@ -190,7 +233,7 @@ fn from32(b: i64) -> f32 {
     var v = b as u32
     return (&v as *f32).*
 }'''
-    src = 'use std.io\n\n' + '\n'.join(globals_) + '\n\n' + helpers + '\n\n' + '\n\n'.join(fns) + '\n\nfn main() {\n' + '\n'.join(mains) + '\n}\n'
+    src = 'use std.io\nuse std.math\n\n' + '\n'.join(globals_) + '\n\n' + helpers + '\n\n' + '\n\n'.join(fns) + '\n\nfn main() {\n' + '\n'.join(mains) + '\n}\n'
     return src, expect
 
 

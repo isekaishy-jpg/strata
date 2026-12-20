@@ -1,4 +1,5 @@
 //! Floating-point and integer math and bit counting, the floating-point results the same bits on every machine, in every build and when compiling (SPEC.md, "Floating point").
+use std.bits as words
 use std.reflect
 
 test use std.str
@@ -10,16 +11,65 @@ up let TAU: f64 = 6.283185307179586
 up let E: f64 = 2.718281828459045
 up let LN2: f64 = 0.6931471805599453
 
+// The processor has an instruction for some of the functions here (`sqrt`, `abs`, `copysign`, the
+// rounding ones, `fma` and the counts of bits), and the compiler puts it in place of the body
+// (`instead_of`, `src/builtins.rs`). The body is what the function means, and what runs when
+// compiling; tests below hold the instruction to it.
+
+// A float's bits: declared here, before the functions that read floats apart.
+type AbsBits = union { word: u64, value: f64 }
+
+// The square root a bit at a time, the nearest `f64` to the exact one: what `sqrt` means.
+fn sqrt_by_bits(x: f64) -> f64 {
+    // A zero keeps its sign, and a NaN comes back as from any arithmetic.
+    if x != x || x == 0.0 { return x + x }
+    if x < 0.0 { return (x - x) / (x - x) }
+    if x - x != 0.0 { return x }
+    let b = AbsBits { value: x }
+    var e = (b.word >> 52) as i64
+    var m = b.word & 0x000F_FFFF_FFFF_FFFF
+    if e == 0 {
+        e = 1
+        loop m < 1 << 52 {
+            m = m << 1
+            e -= 1
+        }
+    } else {
+        m = m | 1 << 52
+    }
+    // x = m / 2^52 * 2^e, with an even e.
+    e -= 1023
+    if (e & 1) != 0 { m = m << 1 }
+    e = e >> 1
+    // The bits of the root from the top, and one more to round by.
+    var rest = m << 1
+    var root: u64 = 0
+    var twice: u64 = 0
+    var bit: u64 = 1 << 53
+    loop bit != 0 {
+        let t = twice + bit
+        if t <= rest {
+            twice = t + bit
+            rest -= t
+            root += bit
+        }
+        rest = rest << 1
+        bit = bit >> 1
+    }
+    // A root is never halfway between two floats.
+    if rest != 0 { root += root & 1 }
+    return (AbsBits { word: (root >> 1) + ((e + 1022) as u64 << 52) }).value
+}
+
+/// The square root, the nearest `f64` to the exact one. `-0.0` gives `-0.0`, and a negative number
+/// a NaN.
 up fn sqrt(x: f64) -> f64 {
-    return sqrt_f64(x)
+    return sqrt_by_bits(x)
 }
 
 up fn abs_i64(x: i64) -> i64 {
     return if x < 0 { -x } else { x }
 }
-
-// A float's bits, for `abs_f64`: declared here, before the functions that read floats apart.
-type AbsBits = union { word: u64, value: f64 }
 
 up fn abs_f64(x: f64) -> f64 {
     // The sign is one bit, and the magnitude is the value without it: no comparison, which on
@@ -87,16 +137,31 @@ up fn gcd(a: i64, b: i64) -> i64 {
     return x as i64
 }
 
+/// How many bits of `x` are set.
 up fn popcnt(x: u64) -> i64 {
-    return popcnt_u64(x)
+    // The bits added in pairs, the pairs in fours, the fours in bytes, and the bytes by a product.
+    let twos = x - ((x >> 1) & 0x5555_5555_5555_5555)
+    let fours = (twos & 0x3333_3333_3333_3333) + ((twos >> 2) & 0x3333_3333_3333_3333)
+    let bytes = (fours + (fours >> 4)) & 0x0F0F_0F0F_0F0F_0F0F
+    return ((bytes *% 0x0101_0101_0101_0101) >> 56) as i64
 }
 
+/// How many zero bits `x` ends with: 64 for 0.
 up fn ctz(x: u64) -> i64 {
-    return ctz_u64(x)
+    // The bits below the lowest one that is set.
+    return popcnt(~x & (x -% 1))
 }
 
+/// How many zero bits `x` begins with: 64 for 0.
 up fn clz(x: u64) -> i64 {
-    return clz_u64(x)
+    // Every bit below the highest one that is set, set too.
+    var v = x | x >> 1
+    v = v | v >> 2
+    v = v | v >> 4
+    v = v | v >> 8
+    v = v | v >> 16
+    v = v | v >> 32
+    return 64 - popcnt(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -130,7 +195,8 @@ fn nan_f64() -> f64 {
 /// Round toward zero: -0.5 gives -0.0. Values of 2^52 and up, infinities and NaN have no
 /// fraction and are returned as they are (they need not fit an i64).
 up fn trunc(x: f64) -> f64 {
-    if !(x > -4503599627370496.0 && x < 4503599627370496.0) { return x }
+    // (Added to 0 a NaN comes back as from any arithmetic, and the others as they are.)
+    if !(x > -4503599627370496.0 && x < 4503599627370496.0) { return x + 0.0 }
     let t = (x as i64) as f64
     // A negative value that rounds to zero rounds to -0.0, and -0.0 stays -0.0.
     if t == 0.0 {
@@ -156,6 +222,17 @@ up fn round(x: f64) -> f64 {
     let rest = x - t
     if rest >= 0.5 { return t + 1.0 }
     if rest <= -0.5 { return t - 1.0 }
+    return t
+}
+
+/// To the nearest whole number, halfway cases to the even one of the two: 0.5 gives 0.0, 1.5 and
+/// 2.5 give 2.0. What is rounded again and again leans neither way so.
+up fn round_even(x: f64) -> f64 {
+    let t = trunc(x)
+    let rest = abs_f64(x - t)
+    if rest > 0.5 || (rest == 0.5 && t * 0.5 != trunc(t * 0.5)) {
+        return if x > 0.0 { t + 1.0 } else { t - 1.0 }
+    }
     return t
 }
 
@@ -887,8 +964,10 @@ up fn f32_to_bits(x: f32) -> u32 {
     return b.word
 }
 
+/// The square root, the nearest `f32` to the exact one, as `sqrt`.
 up fn sqrt_f32(x: f32) -> f32 {
-    return sqrt_f32(x)
+    // The `f64` root has more than twice an `f32`'s bits, so rounding it again gives the same.
+    return sqrt(x as f64) as f32
 }
 
 up fn abs_f32(x: f32) -> f32 {
@@ -913,7 +992,7 @@ up fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
 /// Round toward zero: -0.5 gives -0.0. Values of 2^23 and up, infinities and NaN have no
 /// fraction.
 up fn trunc_f32(x: f32) -> f32 {
-    if !(x > -8388608.0 && x < 8388608.0) { return x }
+    if !(x > -8388608.0 && x < 8388608.0) { return x + 0.0 }
     let t = (x as i64) as f32
     // A negative value that rounds to zero rounds to -0.0, and -0.0 stays -0.0 (BUG 277).
     if t == 0.0 {
@@ -938,6 +1017,16 @@ up fn round_f32(x: f32) -> f32 {
     let rest = x - t
     if rest >= 0.5 { return t + 1.0 }
     if rest <= -0.5 { return t - 1.0 }
+    return t
+}
+
+/// To the nearest whole number, halfway cases to the even one, as `round_even`.
+up fn round_even_f32(x: f32) -> f32 {
+    let t = trunc_f32(x)
+    let rest = abs_f32(x - t)
+    if rest > 0.5 || (rest == 0.5 && t * 0.5 != trunc_f32(t * 0.5)) {
+        return if x > 0.0 { t + 1.0 } else { t - 1.0 }
+    }
     return t
 }
 
@@ -1154,22 +1243,6 @@ fn bit_len(x: u64) -> i64 {
     return 64 - clz(x)
 }
 
-/// a * b as 128 bits, high word first.
-fn mul_128(a: u64, b: u64) -> (u64, u64) {
-    let al = a & 0xFFFFFFFF
-    let ah = a >> 32
-    let bl = b & 0xFFFFFFFF
-    let bh = b >> 32
-    let ll = al * bl
-    let lh = al * bh
-    let hl = ah * bl
-    let hh = ah * bh
-    let mid = (ll >> 32) + (lh & 0xFFFFFFFF) + (hl & 0xFFFFFFFF)
-    let lo = (ll & 0xFFFFFFFF) | (mid << 32)
-    let hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32)
-    return (hi, lo)
-}
-
 /// (hi, lo) shifted left by s, 0 <= s < 128.
 fn shl_128(hi: u64, lo: u64, s: i64) -> (u64, u64) {
     if s == 0 { return (hi, lo) }
@@ -1233,19 +1306,25 @@ fn pack(sign: u64, m_in: u64, e_in: i64) -> f64 {
     return f64_from_bits((sign << 63) | ((biased as u64) << 52) | (m & 0x000FFFFFFFFFFFFF))
 }
 
-/// a * b + c, worked out exactly and rounded once to the nearest, ties to even: IEEE 754's
-/// fusedMultiplyAdd, and so the result a processor's FMA instruction gives, on every processor.
-up fn fma(a: f64, b: f64, c: f64) -> f64 {
-    // With an infinite or NaN operand, or a zero factor or addend, the plain expression rounds at
-    // most once and follows the same rules.
-    if a - a != 0.0 || b - b != 0.0 || c - c != 0.0 || a == 0.0 || b == 0.0 || c == 0.0 {
+// a * b + c, worked out exactly and rounded once to the nearest, ties to even: IEEE 754's
+// fusedMultiplyAdd, which is what `fma` means. Of operands that are NaNs the first one's comes out.
+fn fma_by_bits(a: f64, b: f64, c: f64) -> f64 {
+    // 0 times infinity is a NaN of its own, which a NaN in `c` goes before.
+    if c != c && a == a && b == b { return c + c }
+    // With an infinite or NaN factor, or a zero one, the plain expression rounds at most once and
+    // follows the same rules.
+    if a - a != 0.0 || b - b != 0.0 || a == 0.0 || b == 0.0 {
         return a * b + c
     }
+    // Any product is below an infinity, one too large for a float as well.
+    if c - c != 0.0 { return c }
+    // The product alone, and not 0 added to it: one too small for a float is a zero with its sign.
+    if c == 0.0 { return a * b }
     let (sa, ma, ea) = unpack(a)
     let (sb, mb, eb) = unpack(b)
     let (sc, mc, ec) = unpack(c)
     // The product, exactly, its top bit moved to bit 125 of 128; the addend the same way.
-    let (ph0, pl0) = mul_128(ma, mb)
+    let (ph0, pl0) = (words.mul_high(ma, mb), ma *% mb)
     let plen = if ph0 != 0 { 64 + bit_len(ph0) } else { bit_len(pl0) }
     let (ph, pl) = shl_128(ph0, pl0, 126 - plen)
     let pe = ea + eb - (126 - plen)
@@ -1296,10 +1375,18 @@ up fn fma(a: f64, b: f64, c: f64) -> f64 {
     return pack(sign, m, e + drop)
 }
 
-/// a * b + c for f32, rounded once: the product is exact in f64, and the sum is rounded to f64
-/// by rounding to odd (an inexact sum keeps its last bit set), from which rounding to f32 is the
-/// same as rounding the exact sum.
-up fn fma_f32(a: f32, b: f32, c: f32) -> f32 {
+/// a * b + c, worked out exactly and rounded once to the nearest, ties to even: IEEE 754's
+/// fusedMultiplyAdd, one instruction on the processors a program runs on. Of operands that are
+/// NaNs the first one's comes out.
+up fn fma(a: f64, b: f64, c: f64) -> f64 {
+    return fma_by_bits(a, b, c)
+}
+
+// a * b + c for f32, rounded once: the product is exact in f64, and the sum is rounded to f64
+// by rounding to odd (an inexact sum keeps its last bit set), from which rounding to f32 is the
+// same as rounding the exact sum.
+fn fma_f32_by_f64(a: f32, b: f32, c: f32) -> f32 {
+    if c != c && a == a && b == b { return c + c }
     let p = (a as f64) * (b as f64)
     let (s, lost) = two_sum(p, c as f64)
     if lost == 0.0 || s - s != 0.0 { return s as f32 }
@@ -1309,6 +1396,11 @@ up fn fma_f32(a: f32, b: f32, c: f32) -> f32 {
         if (lost > 0.0) == (s > 0.0) { w += 1 } else { w -= 1 }
     }
     return f64_from_bits(w) as f32
+}
+
+/// `fma` for `f32`.
+up fn fma_f32(a: f32, b: f32, c: f32) -> f32 {
+    return fma_f32_by_f64(a, b, c)
 }
 
 // ---------------------------------------------------------------------------------
@@ -2079,12 +2171,30 @@ fn int_shape[T]() -> (bool, u64) {
 
 // Whether `r`, worked out exactly in an i64 (or u64 when unsigned), fits a type of `bits`.
 fn fits_signed(r: i64, bits: u64) -> bool {
-    let half = (1 as i64) << (bits - 1)
-    return r >= -half && r < half
+    let above = 64 - bits
+    return (r << above) >> above == r
 }
 
 fn fits_unsigned(r: u64, bits: u64) -> bool {
-    return r < ((1 as u64) << bits)
+    return r >> bits == 0
+}
+
+// Whether a sum, a difference or a product passes 64 bits, with a sign and without: the processor's
+// arithmetic says so as it works them out.
+fn add_passes(x: i64, y: i64) -> bool {
+    let r = x +% y
+    return ((x ^ r) & (y ^ r)) < 0
+}
+fn sub_passes(x: i64, y: i64) -> bool {
+    let r = x -% y
+    return ((x ^ y) & (x ^ r)) < 0
+}
+fn mul_passes(x: i64, y: i64) -> bool {
+    // It fits where the high half says no more than the sign of the low one.
+    return words.mul_high_signed(x, y) != (x *% y) >> 63
+}
+fn mul_passes_u64(x: u64, y: u64) -> bool {
+    return words.mul_high(x, y) != 0
 }
 
 /// `a + b`, or null when the exact sum does not fit `T`, any integer type.
@@ -2095,7 +2205,7 @@ up fn checked_add[T](a: T, b: T) -> ?T {
         let y = b as i64
         let r = x +% y
         if bits == 64 {
-            if ((x ^ r) & (y ^ r)) < 0 { return null }
+            if add_passes(x, y) { return null }
         } else if !fits_signed(r, bits) {
             return null
         }
@@ -2120,7 +2230,7 @@ up fn checked_sub[T](a: T, b: T) -> ?T {
         let y = b as i64
         let r = x -% y
         if bits == 64 {
-            if ((x ^ y) & (x ^ r)) < 0 { return null }
+            if sub_passes(x, y) { return null }
         } else if !fits_signed(r, bits) {
             return null
         }
@@ -2130,26 +2240,6 @@ up fn checked_sub[T](a: T, b: T) -> ?T {
     let y = b as u64
     if y > x { return null }
     return (x - y) as T
-}
-
-// Whether `x * y` passes 64 bits, without dividing (BUG 311). With both halves above 2^32 it
-// does; otherwise one is below 2^32, and the product is two 32-by-64-bit products put together.
-fn mul_passes_u64(x: u64, y: u64) -> bool {
-    let low: u64 = 0xFFFF_FFFF
-    if ((x | y) >> 32) == 0 {
-        return false
-    }
-    if (x >> 32) != 0 && (y >> 32) != 0 {
-        return true
-    }
-    let small = if (x >> 32) == 0 { x } else { y }
-    let big = if (x >> 32) == 0 { y } else { x }
-    // small * big = small * big_low + (small * big_high) * 2^32
-    let high = small * (big >> 32)
-    if (high >> 32) != 0 {
-        return true
-    }
-    return (high << 32) > 0xFFFF_FFFF_FFFF_FFFF - small * (big & low)
 }
 
 /// `a * b`, or null when the exact product does not fit `T`, any integer type.
@@ -2164,14 +2254,9 @@ up fn checked_mul[T](a: T, b: T) -> ?T {
             if !fits_signed(r, bits) { return null }
             return r as T
         }
-        // By magnitude: the product fits when the magnitudes' does, in 63 bits, or in 2^63
-        // exactly when it is negative.
-        let mx: u64 = if x < 0 { 0 -% (x as u64) } else { x as u64 }
-        let my: u64 = if y < 0 { 0 -% (y as u64) } else { y as u64 }
-        if mul_passes_u64(mx, my) { return null }
-        let most: u64 = if (x < 0) != (y < 0) { 0x8000_0000_0000_0000 } else { 0x7FFF_FFFF_FFFF_FFFF }
-        if mx *% my > most { return null }
-        return (x *% y) as T
+        let r = x *% y
+        if mul_passes(x, y) { return null }
+        return r as T
     }
     let x = a as u64
     let y = b as u64
@@ -2180,8 +2265,9 @@ up fn checked_mul[T](a: T, b: T) -> ?T {
         if !fits_unsigned(r, bits) { return null }
         return r as T
     }
+    let r = x *% y
     if mul_passes_u64(x, y) { return null }
-    return (x *% y) as T
+    return r as T
 }
 
 /// `-a`, or null when it does not fit `T`: the smallest value of a signed type, or any unsigned
@@ -2303,7 +2389,15 @@ up fn next_pow2[T](a: T) -> ?T {
 
 /// The full 128-bit product of two u64s, as its high and low words.
 up fn mul_wide(a: u64, b: u64) -> (u64, u64) {
-    return mul_128(a, b)
+    return (words.mul_high(a, b), a *% b)
+}
+
+/// The 128-bit value `hi:lo` divided by `d`: the quotient and the remainder. `hi` must be less than
+/// `d`, so that the quotient is one word (dividing `hi` by `d` first, what is left of it is); where it
+/// is not, the quotient is all ones and the remainder nothing to go by.
+up fn div_wide(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    let q = words.div_wide_quotient(hi, lo, d)
+    return (q, lo -% q *% d)
 }
 
 // =================================================================================
@@ -3389,4 +3483,160 @@ test "bug311 a checked product at the edges of 64 bits" {
     assert(gives_u(checked_mul[u64](3, 0x5555_5555_5555_5555), top) && checked_mul[u64](3, 0x5555_5555_5555_5556) == null)
     assert(sat_mul[i64](max, 2) == max && sat_mul[i64](min, 2) == min)
     assert(abs_f64(-2.5) == 2.5 && abs_f64(2.5) == 2.5 && 1.0 / abs_f64(-0.0) > 0.0)
+}
+
+// Numbers at every edge the functions below have, and some with nothing about them.
+test let EDGES: [40]u64 = [
+    0x0000000000000000, 0x8000000000000000, 0x0000000000000001, 0x8000000000000001, // zeros, the least
+    0x000FFFFFFFFFFFFF, 0x0010000000000000, 0x800FFFFFFFFFFFFF, 0x7FEFFFFFFFFFFFFF, // around the least normal, the most
+    0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000001, 0xFFF8000000000002, // infinities, quiet NaNs
+    0x7FF0000000000003, 0xFFF4000000000004, 0x3FE0000000000000, 0xBFE0000000000000, // NaNs that signal, halves
+    0x3FDFFFFFFFFFFFFF, 0xBFDFFFFFFFFFFFFF, 0x3FE0000000000001, 0x3FF0000000000000, // beside a half, one
+    0x3FF8000000000000, 0xBFF8000000000000, 0x4004000000000000, 0xC004000000000000, // 1.5, 2.5
+    0x3FEFFFFFFFFFFFFF, 0xBFEFFFFFFFFFFFFF, 0x4330000000000000, 0x432FFFFFFFFFFFFF, // beside 1, around 2^52
+    0xC330000000000001, 0x4320000000000001, 0xC32FFFFFFFFFFFFD, 0x4340000000000000,
+    0x3FF6A09E667F3BCD, 0x400921FB54442D18, 0xC00921FB54442D18, 0x40FE240C9FBE76C9,
+    0x41CDCD6500000000, 0xC1CDCD6500000001, 0x3F50624DD2F1A9FC, 0x7FE1234567890ABC,
+]
+test let EDGES_32: [32]u32 = [
+    0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x007FFFFF, 0x00800000, 0x7F7FFFFF, 0xFF7FFFFF,
+    0x7F800000, 0xFF800000, 0x7FC00001, 0xFFC00002, 0x3F000000, 0xBF000000, 0x3EFFFFFF, 0xBEFFFFFF,
+    0x3F000001, 0x3F800000, 0x3FC00000, 0xBFC00000, 0x40200000, 0xC0200000, 0x3F7FFFFF, 0xBF7FFFFF,
+    0x4B000000, 0x4AFFFFFF, 0xCB000001, 0x4A800001, 0xCAFFFFFD, 0x4B800000, 0x40490FDB, 0xC7F1206D,
+]
+
+test fn rounded_bits(bits: u64) -> u64 {
+    let x = f64_from_bits(bits)
+    var h: u64 = 0
+    h = fold(h, f64_to_bits(floor(x)))
+    h = fold(h, f64_to_bits(ceil(x)))
+    h = fold(h, f64_to_bits(trunc(x)))
+    h = fold(h, f64_to_bits(round(x)))
+    h = fold(h, f64_to_bits(round_even(x)))
+    h = fold(h, f64_to_bits(abs_f64(x)))
+    h = fold(h, f64_to_bits(copysign(x, 1.0)))
+    h = fold(h, f64_to_bits(copysign(3.5, x)))
+    h = fold(h, popcnt(bits) as u64)
+    h = fold(h, ctz(bits) as u64)
+    return fold(h, clz(bits) as u64)
+}
+
+test fn rounded_bits_32(bits: u32) -> u64 {
+    let x = f32_from_bits(bits)
+    var h: u64 = 0
+    h = fold(h, f32_to_bits(floor_f32(x)) as u64)
+    h = fold(h, f32_to_bits(ceil_f32(x)) as u64)
+    h = fold(h, f32_to_bits(trunc_f32(x)) as u64)
+    h = fold(h, f32_to_bits(round_f32(x)) as u64)
+    h = fold(h, f32_to_bits(round_even_f32(x)) as u64)
+    h = fold(h, f32_to_bits(abs_f32(x)) as u64)
+    h = fold(h, f32_to_bits(copysign_f32(x, -2.0)) as u64)
+    h = fold(h, f32_to_bits(copysign_f32(3.5, x)) as u64)
+    return fold(h, f32_to_bits(sqrt_f32(x)) as u64)
+}
+
+// What the bodies give: worked out when compiling, where they are what is run.
+test fn bodies() -> [40]u64 {
+    var all: [40]u64 = [0; 40]
+    loop i in 0..40 { all[i] = rounded_bits(EDGES[i]) }
+    return all
+}
+test fn bodies_32() -> [32]u64 {
+    var all: [32]u64 = [0; 32]
+    loop i in 0..32 { all[i] = rounded_bits_32(EDGES_32[i]) }
+    return all
+}
+test let BODIES: [40]u64 = bodies()
+test let BODIES_32: [32]u64 = bodies_32()
+
+// Out of the compiler's sight, so that the instructions are what is run.
+test var edges: [40]u64 = EDGES
+test var edges_32: [32]u32 = EDGES_32
+
+// Any bits at all: every kind of float, NaNs and the least ones more often than numbers of everyday
+// size.
+test fn any_bits(state: *u64) -> u64 {
+    var x = state.*
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state.* = x
+    // An exponent near the middle every other time, where sums and products meet.
+    return if (x & 1) == 0 { x } else { (x & 0x803FFFFFFFFFFFFF) | 0x3FC0000000000000 }
+}
+
+test "an instruction in a function's place gives what its body does" {
+    loop i in 0..40 { assert(rounded_bits(edges[i]) == BODIES[i]) }
+    loop i in 0..32 { assert(rounded_bits_32(edges_32[i]) == BODIES_32[i]) }
+}
+
+test "a square root's instruction gives what its body does" {
+    loop bits in edges[..] {
+        let x = f64_from_bits(bits)
+        assert(f64_to_bits(sqrt(x)) == f64_to_bits(sqrt_by_bits(x)))
+    }
+    var state: u64 = 0x9E3779B97F4A7C15
+    loop i in 0..20000 {
+        let x = abs_f64(f64_from_bits(any_bits(&state)))
+        assert(f64_to_bits(sqrt(x)) == f64_to_bits(sqrt_by_bits(x)))
+    }
+}
+
+test "a fused multiply-add's instruction gives what its body does" {
+    // Every three of the edges, the NaNs of any of them among them.
+    loop i in 0..40 {
+        loop j in 0..40 {
+            loop k in 0..40 {
+                let (a, b, c) = (f64_from_bits(edges[i]), f64_from_bits(edges[j]), f64_from_bits(edges[k]))
+                assert(f64_to_bits(fma(a, b, c)) == f64_to_bits(fma_by_bits(a, b, c)))
+            }
+        }
+    }
+    loop i in 0..32 {
+        loop j in 0..32 {
+            loop k in 0..32 {
+                let (a, b, c) = (f32_from_bits(edges_32[i]), f32_from_bits(edges_32[j]), f32_from_bits(edges_32[k]))
+                assert(f32_to_bits(fma_f32(a, b, c)) == f32_to_bits(fma_f32_by_f64(a, b, c)))
+            }
+        }
+    }
+    var state: u64 = 0x2545F4914F6CDD1D
+    loop i in 0..20000 {
+        let a = f64_from_bits(any_bits(&state))
+        let b = f64_from_bits(any_bits(&state))
+        // Every other time nearly the product's opposite, so that little is left.
+        let c = if (i & 1) == 0 { f64_from_bits(any_bits(&state)) } else { -(a * b) }
+        assert(f64_to_bits(fma(a, b, c)) == f64_to_bits(fma_by_bits(a, b, c)))
+        let (x, y, z) = (a as f32, b as f32, c as f32)
+        assert(f32_to_bits(fma_f32(x, y, z)) == f32_to_bits(fma_f32_by_f64(x, y, z)))
+    }
+}
+
+test "round_even takes a tie to the even one" {
+    let from = [0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 2.4, 2.6, 4503599627370495.5, 0.49999999999999994]
+    let to = [0.0, 2.0, 2.0, -0.0, -2.0, -2.0, 2.0, 3.0, 4503599627370496.0, 0.0]
+    loop i in 0..10 {
+        assert(f64_to_bits(round_even(from[i])) == f64_to_bits(to[i]))
+        if i < 8 { assert(f32_to_bits(round_even_f32(from[i] as f32)) == f32_to_bits(to[i] as f32)) }
+    }
+    assert(is_nan(round_even(NAN)) && round_even(INF) == INF)
+}
+
+test "a wide division's two answers make the number again" {
+    var state: u64 = 0xD1B54A32D192ED03
+    loop i in 0..20000 {
+        // Divisors of every length, and dividends near the largest that fits.
+        let d = (any_bits(&state) >> (i % 64) as u64) | 1
+        let hi = if (i & 3) == 0 { d - 1 } else { any_bits(&state) % d }
+        let lo = any_bits(&state)
+        let (q, r) = div_wide(hi, lo, d)
+        assert(r < d)
+        let (back, low) = mul_wide(q, d)
+        let sum = low +% r
+        assert(sum == lo && back + (if sum < low { 1 } else { 0 }) == hi)
+    }
+    // A quotient of more than a word: all ones, and the program goes on.
+    let (most, _) = div_wide(edges[6], 5, 1)
+    let (none, _) = div_wide(7, 7, 0)
+    assert(most == 0xFFFFFFFFFFFFFFFF && none == 0xFFFFFFFFFFFFFFFF)
 }

@@ -25,8 +25,13 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
     if !keep_all_fns {
         prune_unreachable(prog);
     }
+    let given = crate::given::give_in_registers(prog);
     let pure_calls: Vec<Calls> = prog.functions.iter().map(Calls::of).collect();
     for f in &mut prog.functions {
+        // Nothing holds the address of a record that comes back in registers.
+        if given[f.id] {
+            optimize_fn(f, &|id| pure_calls[id]);
+        }
         // A value left with one write by this is one the local pass can follow: blocks joined last
         // of all have copies between them still.
         remove_dead_writes(f);
@@ -56,10 +61,15 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
             let defs = count_defs(f);
             forward_copies(f, &defs);
             dce_fn(f);
+            crate::layout::join_blocks(f);
         }
         share_addresses(f);
         addresses_beside_uses(f);
         constants_before_loads(f);
+        crate::joined::pair_products(f);
+        crate::flags::use_flags(f);
+        // The comparisons an addition's carry has taken in.
+        dce_fn(f);
         crate::layout::go_to_stops(f, &prog.stops);
         crate::layout::lay_out(f, &prog.stops);
     }
@@ -309,7 +319,7 @@ pub(crate) enum Calls {
 
 impl Calls {
     pub(crate) fn of(f: &IrFn) -> Calls {
-        match (f.pure_fn && !f.has_sret, f.ends) {
+        match (f.pure_fn && !f.has_sret && f.gives.is_none(), f.ends) {
             (false, _) => Calls::Acts,
             (true, false) => Calls::Answers,
             (true, true) => Calls::AnswersSurely,
@@ -885,7 +895,7 @@ fn fold_constants(f: &mut IrFn, def_count: &[usize]) -> bool {
                     *ins = Instr::FnAddr { dst: d, fn_id };
                     fn_addrs.insert(d, fn_id);
                 }
-                Instr::CallIndirect { dst, callee, args, ret_ty } if fn_addrs.contains_key(callee) => {
+                Instr::CallIndirect { dst, callee, args, ret_ty, .. } if fn_addrs.contains_key(callee) => {
                     let fn_id = fn_addrs[callee];
                     *ins = Instr::Call { dst: *dst, fn_id, args: std::mem::take(args), ret_ty: *ret_ty };
                 }
@@ -943,6 +953,22 @@ fn fold_constants(f: &mut IrFn, def_count: &[usize]) -> bool {
                 {
                     *ins = Instr::Copy { dst: *dst, src: *src };
                 }
+                Instr::Math { dst, op, args, ty } => {
+                    let known = |v: VReg| match ty {
+                        _ if *op == MathOp::FromBits => const_ints.get(&v).map(|&i| i as u64),
+                        IrTy::I64 => const_ints.get(&v).map(|&i| i as u64),
+                        _ => const_floats.get(&v).map(|f: &f64| f.to_bits()),
+                    };
+                    let (dst, answer) = (*dst, math_of_constants(*op, args, *ty, &known));
+                    if let Some(made) = answer.and_then(|bits| constant_of(dst, bits, op.gives(*ty))) {
+                        match made {
+                            Instr::ConstInt { val, .. } => const_ints.insert(dst, val).is_some(),
+                            Instr::ConstFloat { val, .. } => const_floats.insert(dst, val).is_some(),
+                            _ => unreachable!("a constant"),
+                        };
+                        *ins = made;
+                    }
+                }
                 Instr::UnOp { dst, op, src, ty } => match ty {
                     IrTy::I64 => {
                         if let Some(&v) = const_ints.get(src) {
@@ -950,10 +976,6 @@ fn fold_constants(f: &mut IrFn, def_count: &[usize]) -> bool {
                                 UnaryOp::Neg => v.wrapping_neg(),
                                 UnaryOp::BitNot => !v,
                                 UnaryOp::Not => if v == 0 { 1 } else { 0 },
-                                UnaryOp::Popcnt => (v as u64).count_ones() as i64,
-                                UnaryOp::Ctz => (v as u64).trailing_zeros() as i64,
-                                UnaryOp::Clz => (v as u64).leading_zeros() as i64,
-                                UnaryOp::Sqrt | UnaryOp::SqrtF32 => continue,
                             };
                             let d = *dst;
                             *ins = Instr::ConstInt { dst: d, val: res };
@@ -964,18 +986,10 @@ fn fold_constants(f: &mut IrFn, def_count: &[usize]) -> bool {
                         if let Some(&v) = const_floats.get(src) {
                             let d = *dst;
                             let is_f32 = *ty == IrTy::F32;
-                            match op {
-                                UnaryOp::Neg => {
-                                    let r = if is_f32 { (-(v as f32)) as f64 } else { -v };
-                                    *ins = Instr::ConstFloat { dst: d, val: r };
-                                    const_floats.insert(d, r);
-                                }
-                                UnaryOp::Sqrt if v >= 0.0 => {
-                                    let r = if is_f32 { (v as f32).sqrt() as f64 } else { v.sqrt() };
-                                    *ins = Instr::ConstFloat { dst: d, val: r };
-                                    const_floats.insert(d, r);
-                                }
-                                _ => {}
+                            if *op == UnaryOp::Neg {
+                                let r = if is_f32 { (-(v as f32)) as f64 } else { -v };
+                                *ins = Instr::ConstFloat { dst: d, val: r };
+                                const_floats.insert(d, r);
                             }
                         }
                     }
@@ -2061,11 +2075,10 @@ fn propagate_branch_conditions_fn(f: &mut IrFn) -> bool {
                     (*dst, r)
                 }),
                 Instr::UnOp { dst, op, src, ty: IrTy::I64 } => {
-                    known.get(src).copied().and_then(|v| match op {
-                        UnaryOp::Neg => Some((*dst, v.wrapping_neg())),
-                        UnaryOp::Not => Some((*dst, if v == 0 { 1 } else { 0 })),
-                        UnaryOp::BitNot => Some((*dst, !v)),
-                        _ => None,
+                    known.get(src).copied().map(|v| match op {
+                        UnaryOp::Neg => (*dst, v.wrapping_neg()),
+                        UnaryOp::Not => (*dst, if v == 0 { 1 } else { 0 }),
+                        UnaryOp::BitNot => (*dst, !v),
                     })
                 }
                 Instr::BinOp { dst, op, lhs, rhs, ty: IrTy::I64, signed } => {
@@ -2644,7 +2657,8 @@ pub(crate) fn dce_fn(f: &mut IrFn) {
         let mut removed = 0usize;
         for bb in &mut f.blocks {
             let before = bb.instrs.len();
-            bb.instrs.retain(|ins| match pure_dst(ins) {
+            let gone = |ins: &Instr| if let Instr::Taken { dst, .. } = ins { Some(*dst) } else { pure_dst(ins) };
+            bb.instrs.retain(|ins| match gone(ins) {
                 Some(d) => used.contains(&d),
                 None => true,
             });
@@ -3160,6 +3174,8 @@ pub(crate) enum ExprKey {
     ShlImm(VReg, u8),
     ShrImm(VReg, u8, bool),
     UnOp(u8, VReg, u8),
+    /// Of one or two operands, the second the first again where there is one.
+    Math(MathOp, VReg, VReg, u8),
     BinOp(u8, VReg, VReg, u8, bool),
     FloatToInt(VReg, MemSize, bool),
     Trunc(VReg, u8, bool),
@@ -3182,7 +3198,7 @@ impl ExprKey {
             | ExprKey::UnOp(_, a, _)
             | ExprKey::FloatToInt(a, _, _)
             | ExprKey::Trunc(a, _, _) => (Some(a), None),
-            ExprKey::BinOp(_, a, b, _, _) => (Some(a), Some(b)),
+            ExprKey::BinOp(_, a, b, _, _) | ExprKey::Math(_, a, b, _) => (Some(a), Some(b)),
         };
         a.into_iter().chain(b)
     }
@@ -3215,6 +3231,9 @@ pub(crate) fn expr_key_of(ins: &Instr) -> Option<(VReg, ExprKey)> {
         } => Some((*dst, ExprKey::ShrImm(*src, *shift, *signed))),
         Instr::UnOp { dst, op, src, ty } => {
             Some((*dst, ExprKey::UnOp(*op as u8, *src, ir_ty_tag(*ty))))
+        }
+        Instr::Math { dst, op, args, ty } if op.takes() < 3 => {
+            Some((*dst, ExprKey::Math(*op, args[0], args[op.takes() - 1], ir_ty_tag(*ty))))
         }
         Instr::BinOp {
             dst,
@@ -3323,6 +3342,25 @@ fn fold_div_imm(v: i64, divisor: i64, signed: bool, rem: bool) -> Option<i64> {
     fold_int_binop(if rem { BinaryOp::Mod } else { BinaryOp::Div }, v, divisor, signed)
 }
 
+/// What `op` gives where every operand is `known`.
+fn math_of_constants(op: MathOp, args: &[VReg; 3], ty: IrTy, known: &dyn Fn(VReg) -> Option<u64>) -> Option<u64> {
+    let mut bits = [0; 3];
+    for (b, &a) in bits.iter_mut().zip(&args[..op.takes()]) {
+        *b = known(a)?;
+    }
+    crate::comptime::arith::math(op, bits, ty)
+}
+
+/// The constant with these bits (an `f32` as the `f64` it is), but for a NaN: which one an operation
+/// gives is the processor's to say.
+pub(crate) fn constant_of(dst: VReg, bits: u64, ty: IrTy) -> Option<Instr> {
+    if ty == IrTy::I64 {
+        return Some(Instr::ConstInt { dst, val: bits as i64 });
+    }
+    let val = f64::from_bits(bits);
+    (!val.is_nan()).then_some(Instr::ConstFloat { dst, val })
+}
+
 /// A 64-bit operation on two constants, from the arithmetic core compile-time evaluation
 /// uses too, so the two agree.
 fn fold_int_binop(op: BinaryOp, a: i64, b: i64, signed: bool) -> Option<i64> {
@@ -3350,6 +3388,8 @@ fn pure_dst(ins: &Instr) -> Option<VReg> {
         | Instr::FloatCast { dst, .. }
         | Instr::Select { dst, .. }
         | Instr::Trunc { dst, .. } => Some(*dst),
+        // It stops the program where its quotient does not fit, which is asked first.
+        Instr::Math { dst, op, .. } if *op != MathOp::DivWide => Some(*dst),
         Instr::BinOp { dst, op, .. } if !matches!(op, BinaryOp::Div | BinaryOp::Mod) => Some(*dst),
         _ => None,
     }
@@ -3364,7 +3404,9 @@ fn collect_used_vregs(ins: &Instr, used: &mut HashSet<VReg>) {
         | Instr::GlobalAddr { .. }
         | Instr::FnAddr { .. }
         | Instr::ExternAddr { .. }
-        | Instr::SlotAddr { .. } => {}
+        | Instr::SlotAddr { .. }
+        | Instr::Taken { .. } => {}
+        Instr::Give { vals } => used.extend(vals.iter().map(|v| v.0)),
         Instr::Load { addr, .. } => {
             used.insert(*addr);
         }
@@ -3392,6 +3434,7 @@ fn collect_used_vregs(ins: &Instr, used: &mut HashSet<VReg>) {
         | Instr::Trunc { src, .. } => {
             used.insert(*src);
         }
+        Instr::Math { op, args, .. } => used.extend(&args[..op.takes()]),
         Instr::BinOp { lhs, rhs, .. } => {
             used.insert(*lhs);
             used.insert(*rhs);
@@ -3559,16 +3602,18 @@ pub(crate) fn instr_def_any(ins: &Instr) -> Option<VReg> {
         | Instr::ShrImm { dst, .. }
         | Instr::BinOp { dst, .. }
         | Instr::UnOp { dst, .. }
+        | Instr::Math { dst, .. }
         | Instr::IntToFloat { dst, .. }
         | Instr::FloatToInt { dst, .. }
         | Instr::FloatCast { dst, .. }
         | Instr::Select { dst, .. }
-        | Instr::Trunc { dst, .. } => Some(*dst),
+        | Instr::Trunc { dst, .. }
+        | Instr::Taken { dst, .. } => Some(*dst),
         Instr::Call { dst, .. }
         | Instr::CallExtern { dst, .. }
         | Instr::CallIndirect { dst, .. }
         | Instr::Intrinsic { dst, .. } => *dst,
-        Instr::Store { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } => None,
+        Instr::Store { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } | Instr::Give { .. } => None,
     }
 }
 
@@ -3856,10 +3901,10 @@ fn frame_address_escapes(f: &IrFn) -> bool {
 /// it returns the same kind of value as the caller, no address of the caller's frame can
 /// still be in use, and its stack arguments fit in the caller's own incoming argument area.
 fn form_tail_calls(prog: &mut IrProgram) {
-    let sigs: HashMap<FnId, (Option<IrTy>, bool)> = prog
+    let sigs: HashMap<FnId, (Option<IrTy>, bool, Option<Gives>)> = prog
         .functions
         .iter()
-        .map(|f| (f.id, (f.ret_ty, f.has_sret)))
+        .map(|f| (f.id, (f.ret_ty, f.has_sret, f.gives)))
         .collect();
 
     for f in &mut prog.functions {
@@ -3879,6 +3924,10 @@ fn form_tail_calls(prog: &mut IrProgram) {
             if matches!(target, TailTarget::Direct(to) if Some(to) == prog.trace_stop) {
                 continue;
             }
+            // What foreign code calls puts back registers that a function of the program need not.
+            if f.outside && target != TailTarget::Direct(f.id) && !matches!(target, TailTarget::Extern(_)) {
+                continue;
+            }
             f.blocks[bi].instrs.truncate(ci);
             if target == TailTarget::Direct(f.id) {
                 jump_to_entry_with_args(f, bi, &args, entry);
@@ -3887,6 +3936,18 @@ fn form_tail_calls(prog: &mut IrProgram) {
             }
         }
     }
+}
+
+/// For each block of a function that gives a record through its first parameter: the call in it that
+/// writes the record there, if it is the last thing the function does.
+pub(crate) fn calls_given_on(f: &IrFn) -> Vec<Option<usize>> {
+    let index_of: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let given_on = |b: usize| {
+        let at = f.blocks[b].instrs.iter().rposition(|i| !i.is_mark() && !matches!(i, Instr::Copy { .. }))?;
+        let (Instr::Call { args, .. } | Instr::CallIndirect { args, .. }) = &f.blocks[b].instrs[at] else { return None };
+        (args.first()?.0 == f.params[0].0 && returns_from(f, b, at, &index_of, None)?.is_none()).then_some(at)
+    };
+    (0..f.blocks.len()).map(given_on).collect()
 }
 
 /// A call that can become a tail call: its index in the block, its target and its arguments.
@@ -3899,15 +3960,33 @@ fn tail_call_site(
     f: &IrFn,
     bi: usize,
     index_of: &HashMap<BlockId, usize>,
-    sigs: &HashMap<FnId, (Option<IrTy>, bool)>,
+    sigs: &HashMap<FnId, (Option<IrTy>, bool, Option<Gives>)>,
 ) -> Option<TailSite> {
     let bb = &f.blocks[bi];
-    let mut ci = bb.instrs.len();
-    while ci > 0 && (bb.instrs[ci - 1].is_mark() || matches!(bb.instrs[ci - 1], Instr::Copy { .. })) {
-        ci -= 1;
+    let last = |mut ci: usize, skips: &dyn Fn(&Instr) -> bool| {
+        while ci > 0 && (bb.instrs[ci - 1].is_mark() || skips(&bb.instrs[ci - 1])) {
+            ci -= 1;
+        }
+        ci.checked_sub(1)
+    };
+    let mut ci = last(bb.instrs.len(), &|i| matches!(i, Instr::Copy { .. }))?;
+    // A record that came back in registers and is given back in them: the same ones, if it is the same
+    // numbers in the same order.
+    let given = matches!(bb.instrs[ci], Instr::Give { .. });
+    if let Instr::Give { vals } = &bb.instrs[ci] {
+        let end = ci;
+        ci = last(end, &|i| matches!(i, Instr::Taken { .. }))?;
+        let taken: Vec<VReg> = bb.instrs[ci..end].iter().filter_map(|i| if let Instr::Taken { dst, .. } = i { Some(*dst) } else { None }).collect();
+        let gives = match bb.instrs[ci] {
+            Instr::Call { fn_id, .. } => sigs.get(&fn_id).and_then(|s| s.2),
+            Instr::CallIndirect { gives, .. } => gives,
+            _ => None,
+        };
+        if gives.is_none() || gives != f.gives || !vals.iter().map(|v| v.0).eq(taken) {
+            return None;
+        }
     }
-    let call = bb.instrs.get(ci.checked_sub(1)?)?;
-    let ci = ci - 1;
+    let call = &bb.instrs[ci];
     let (target, args, dst, call_ret) = match call {
         Instr::Call {
             dst,
@@ -3926,10 +4005,37 @@ fn tail_call_site(
             callee,
             args,
             ret_ty,
+            ..
         } => (TailTarget::Indirect(*callee), args, *dst, *ret_ty),
         _ => return None,
     };
 
+    let ret = match given {
+        true => None,
+        false => returns_from(f, bi, ci, index_of, dst)?,
+    };
+    let returns_result = match (f.ret_ty, ret) {
+        (Some(ty), Some(_)) => call_ret == Some(ty),
+        (None, None) if f.has_sret => match target {
+            // The callee must write its result straight into this function's result memory.
+            TailTarget::Direct(fid) => {
+                sigs.get(&fid).is_some_and(|&(_, sret, _)| sret)
+                    && args.first().map(|a| a.0) == f.params.first().map(|p| p.0)
+            }
+            _ => false,
+        },
+        (None, None) => true,
+        _ => false,
+    };
+    // Arguments past the fourth are written into this function's incoming argument area.
+    let fits = args.len() <= f.params.len().max(4);
+    (returns_result && fits).then(|| (ci, target, args.clone()))
+}
+
+/// What the function returns, if after instruction `at` of block `b` nothing is left to do but copy
+/// values and go there: the value, which is `dst` or a copy of it.
+fn returns_from(f: &IrFn, b: usize, at: usize, index_of: &HashMap<BlockId, usize>, dst: Option<VReg>) -> Option<Option<(VReg, IrTy)>> {
+    let bb = &f.blocks[b];
     // Follow the copies after the call, then any jumps through copy-only blocks, to the return.
     let mut alias: HashSet<VReg> = dst.into_iter().collect();
     let mut follow = |instrs: &[Instr]| -> bool {
@@ -3945,7 +4051,7 @@ fn tail_call_site(
         }
         true
     };
-    follow(&bb.instrs[ci + 1..]);
+    follow(&bb.instrs[at + 1..]);
     let mut term = &bb.term;
     let mut hops = 0;
     while let Terminator::Jump(t) = term {
@@ -3956,26 +4062,11 @@ fn tail_call_site(
         }
         term = &next.term;
     }
-    let Terminator::Ret(ret) = term else {
-        return None;
-    };
-
-    let returns_result = match (f.ret_ty, ret) {
-        (Some(ty), Some((r, _))) => call_ret == Some(ty) && alias.contains(r),
-        (None, None) if f.has_sret => match target {
-            // The callee must write its result straight into this function's result memory.
-            TailTarget::Direct(fid) => {
-                sigs.get(&fid).is_some_and(|&(_, sret)| sret)
-                    && args.first().map(|a| a.0) == f.params.first().map(|p| p.0)
-            }
-            _ => false,
-        },
-        (None, None) => true,
-        _ => false,
-    };
-    // Arguments past the fourth are written into this function's incoming argument area.
-    let fits = args.len() <= f.params.len().max(4);
-    (returns_result && fits).then(|| (ci, target, args.clone()))
+    match term {
+        Terminator::Ret(Some((r, _))) if !alias.contains(r) => None,
+        Terminator::Ret(ret) => Some(*ret),
+        _ => None,
+    }
 }
 
 /// Mem2Reg: promotes scalar `StackSlot`s whose address is never taken to `VReg`s. Every
@@ -4256,6 +4347,13 @@ pub(crate) fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
             *src = resolve(*src);
         }
         Instr::MemZero { dst, .. } => *dst = resolve(*dst),
+        Instr::Math { args, .. } => *args = args.map(resolve),
+        Instr::Taken { .. } => {}
+        Instr::Give { vals } => {
+            for (v, _) in vals {
+                *v = resolve(*v);
+            }
+        }
         Instr::BinOp { lhs, rhs, .. } => {
             *lhs = resolve(*lhs);
             *rhs = resolve(*rhs);
@@ -4316,11 +4414,13 @@ pub(crate) fn remap_def_and_slot(ins: &mut Instr, map_v: &impl Fn(VReg) -> VReg,
         | Instr::ShrImm { dst, .. }
         | Instr::BinOp { dst, .. }
         | Instr::UnOp { dst, .. }
+        | Instr::Math { dst, .. }
         | Instr::IntToFloat { dst, .. }
         | Instr::FloatToInt { dst, .. }
         | Instr::FloatCast { dst, .. }
         | Instr::Select { dst, .. }
-        | Instr::Trunc { dst, .. } => {
+        | Instr::Trunc { dst, .. }
+        | Instr::Taken { dst, .. } => {
             *dst = map_v(*dst);
         }
         Instr::Call { dst, .. }
@@ -4331,7 +4431,7 @@ pub(crate) fn remap_def_and_slot(ins: &mut Instr, map_v: &impl Fn(VReg) -> VReg,
                 *d = map_v(*d);
             }
         }
-        Instr::Store { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } => {}
+        Instr::Store { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } | Instr::Give { .. } => {}
     }
 }
 
@@ -4558,6 +4658,7 @@ fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
                         mark_if_slot(a, &slot_loc, &mut escaped_slots);
                     }
                 }
+                Instr::Math { args, .. } => args.iter().for_each(|&a| mark_if_slot(a, &slot_loc, &mut escaped_slots)),
                 Instr::BinOp { lhs, rhs, .. } => {
                     mark_if_slot(*lhs, &slot_loc, &mut escaped_slots);
                     mark_if_slot(*rhs, &slot_loc, &mut escaped_slots);
@@ -4583,7 +4684,9 @@ fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
                 | Instr::GlobalAddr { .. }
                 | Instr::FnAddr { .. }
                 | Instr::ExternAddr { .. }
-                | Instr::SlotAddr { .. } => {}
+                | Instr::SlotAddr { .. }
+                | Instr::Taken { .. } => {}
+                Instr::Give { vals } => vals.iter().for_each(|v| mark_if_slot(v.0, &slot_loc, &mut escaped_slots)),
             }
         }
         match bb.term {
@@ -4644,6 +4747,25 @@ fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
                             }
                             continue;
                         }
+
+                    // A union read as the other kind of number than was put in it: the same bits.
+                    let (other, op, float) = match size {
+                        MemSize::B8 => (MemSize::F64, MathOp::Bits, IrTy::F64),
+                        MemSize::B4 if !signed => (MemSize::F32, MathOp::Bits, IrTy::F32),
+                        MemSize::F64 => (MemSize::B8, MathOp::FromBits, IrTy::F64),
+                        MemSize::F32 => (MemSize::B4, MathOp::FromBits, IrTy::F32),
+                        _ => (size, MathOp::Bits, IrTy::I64),
+                    };
+                    if float != IrTy::I64
+                        && let Some((val, _)) = known_store.get(&(key, mem_size_tag(other), ()))
+                        && f.vreg_types[dst] == op.gives(float)
+                    {
+                        *ins = Instr::Math { dst, op, args: [val; 3], ty: float };
+                        if def_count[dst] == 1 {
+                            known_load.insert((key, sz_tag, signed), dst, &escaped_slots);
+                        }
+                        continue;
+                    }
 
                     // Redundant-load elimination
                     if let Some(prev_dst) = known_load.get(&(key, sz_tag, signed))
@@ -4947,6 +5069,7 @@ fn remove_overwritten_zeroing(f: &mut IrFn, def_count: &[usize]) {
                     | Instr::ShlImm { .. }
                     | Instr::ShrImm { .. }
                     | Instr::UnOp { .. }
+                    | Instr::Math { .. }
                     | Instr::BinOp { .. }
                     | Instr::IntToFloat { .. }
                     | Instr::FloatToInt { .. }
@@ -4976,7 +5099,7 @@ fn is_worth_hoisting(ins: &Instr) -> bool {
     matches!(
         ins,
         Instr::BinOp { op, .. } if !matches!(op, BinaryOp::Div | BinaryOp::Mod)
-    ) || matches!(
+    ) || matches!(ins, Instr::Math { op, .. } if *op != MathOp::DivWide) || matches!(
         ins,
         Instr::UnOp { .. }
             | Instr::AddImm { .. }
@@ -5512,6 +5635,14 @@ fn global_copy_and_const_prop(f: &mut IrFn, def_count: &[usize]) {
                                 progress = true;
                             }
                     }
+                    Instr::Math { op, args, ty: IrTy::I64, .. } => {
+                        let known = |v: VReg| const_ints.get(&v).map(|&i| i as u64);
+                        if let Some(bits) = math_of_constants(op, &args, IrTy::I64, &known) {
+                            *ins = Instr::ConstInt { dst: d, val: bits as i64 };
+                            const_ints.insert(d, bits as i64);
+                            progress = true;
+                        }
+                    }
                     Instr::UnOp {
                         op,
                         src,
@@ -5523,10 +5654,6 @@ fn global_copy_and_const_prop(f: &mut IrFn, def_count: &[usize]) {
                                 UnaryOp::Neg => Some(v.wrapping_neg()),
                                 UnaryOp::BitNot => Some(!v),
                                 UnaryOp::Not => Some(if v == 0 { 1 } else { 0 }),
-                                UnaryOp::Popcnt => Some((v as u64).count_ones() as i64),
-                                UnaryOp::Ctz => Some((v as u64).trailing_zeros() as i64),
-                                UnaryOp::Clz => Some((v as u64).leading_zeros() as i64),
-                                UnaryOp::Sqrt | UnaryOp::SqrtF32 => None,
                             };
                             if let Some(r) = folded {
                                 *ins = Instr::ConstInt { dst: d, val: r };
@@ -6366,12 +6493,14 @@ mod tests {
         });
         IrFn {
 pure_fn: false,
-            ends: false,
+            ends: false, instead: None,
             id: 0,
             name: "f".into(),
             params: vec![(0, IrTy::I64)],
             ret_ty: Some(IrTy::I64),
             has_sret: false,
+            gives: None,
+            outside: false,
             slots: Vec::new(),
             blocks,
             vreg_types: vec![IrTy::I64; 3],

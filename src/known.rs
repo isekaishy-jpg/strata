@@ -134,6 +134,7 @@ impl Run<'_> {
         let single = |v: VReg| f.vreg_types[v] == IrTy::F32;
         match *ins {
             Instr::Pos { .. } => {}
+            Instr::Taken { .. } | Instr::Give { .. } => unreachable!("formed after every function is walked"),
             Instr::ConstInt { dst, val } => regs[dst] = val as u64,
             Instr::ConstFloat { dst, val } => regs[dst] = arith::round(val, single(dst)).to_bits(),
             Instr::Copy { dst, src } => regs[dst] = regs[src],
@@ -199,12 +200,9 @@ impl Run<'_> {
                     UnaryOp::Neg => (v as i64).wrapping_neg() as u64,
                     UnaryOp::Not => (v == 0) as u64,
                     UnaryOp::BitNot => !v,
-                    UnaryOp::Sqrt | UnaryOp::SqrtF32 => arith::round(f64::from_bits(v).sqrt(), ty == IrTy::F32).to_bits(),
-                    UnaryOp::Popcnt => v.count_ones() as u64,
-                    UnaryOp::Ctz => v.trailing_zeros() as u64,
-                    UnaryOp::Clz => v.leading_zeros() as u64,
                 };
             }
+            Instr::Math { dst, op, args, ty } => regs[dst] = arith::math(op, args.map(|a| regs[a]), ty)?,
             Instr::IntToFloat { dst, src, signed } => regs[dst] = arith::int_to_float(regs[src] as i64, 64, signed, single(dst)).to_bits(),
             Instr::FloatToInt { dst, src, size, signed } => {
                 regs[dst] = arith::float_to_int(f64::from_bits(regs[src]), mem_size_bytes(size) as u32 * 8, signed) as u64;
