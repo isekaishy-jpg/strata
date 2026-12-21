@@ -1,12 +1,8 @@
 # Maps in Strata
 
-A survey and a proposal, written on 2026-12-20, for `std`'s hash maps and sets: the table they
-are built on, what a program sees of it, and what it asks of the rest of `std`. It follows
-TEXT.md, which settled what may be a key (its decisions 16 and 17) and left the table open.
-
-It was first written before it had been talked through with the user, as though one shape had
-been chosen. It had not. What the user has since decided is under "Agreed"; the rest is under
-"Proposed" and is not agreed.
+A design, worked out with the user on 2026-12-20, for `std`'s maps and sets: which kinds there
+are, the table each is built on, what a program sees of it, and what it asks of the rest of
+`std`. It follows TEXT.md, which settled what may be a key (its decisions 16 and 17).
 
 Strata is an alpha with no users beyond its authors, so this design breaks what it needs to.
 Nothing here is built. The measurements were taken with hand-written Strata on the compiler as it
@@ -68,123 +64,55 @@ What is slow in them (TEXT.md, "What was checked"): `HashMap[u64, V].get` is 51 
 call, with three multiplies where one would do; a small table takes two to four times what Rust's
 does with the same hash; `StrMap` puts a key in at a third of the speed of `HashMap[str, V]`.
 
-## What a user would expect to find
+## The design
 
-What Strata will be used for is not known. What someone arriving from another language expects
-to be there is (the user, 2026-12-20), and it is the better measure of what `std` should have.
-From memory unless marked, and by behaviour, which is what a user sees:
+### The kinds of map
 
-| | A hash map and set | Kept in the order put | Kept sorted by key | Others in the standard library |
-| --- | --- | --- | --- | --- |
-| C++ | `unordered_map`, `unordered_set` | no | `map`, `set`; `flat_map` (C++23) | multimaps |
-| Rust | `HashMap`, `HashSet` | no (the `indexmap` crate) | `BTreeMap`, `BTreeSet` | |
-| Go | `map`, built in; no set | no | no | `sync.Map` |
-| Zig | `HashMap`, `AutoHashMap`, `StringHashMap` | `ArrayHashMap` and its kin | no | `StaticStringMap` (built when compiling), `EnumMap`, `BufMap` |
-| Odin | `map`, built in; no set | no | `rbtree`, `avl` (read) | `lru`, `handle_map` (read) |
-| Java | `HashMap`, `HashSet` | `LinkedHashMap`, `LinkedHashSet` | `TreeMap`, `TreeSet` | `ConcurrentHashMap`, `EnumMap`, `WeakHashMap`, `IdentityHashMap` |
-| C# | `Dictionary`, `HashSet` | `OrderedDictionary<K, V>` (.NET 9, read) | `SortedDictionary`, `SortedSet`, `SortedList` | `ConcurrentDictionary`, `FrozenDictionary` |
-| Swift | `Dictionary`, `Set` | no (Apple's collections package) | no | |
-| Nim | `Table`, `HashSet` | `OrderedTable`, `OrderedSet` | no | `CountTable` |
-| Python | `dict`, `set` | **`dict` is** | no | `defaultdict`, `Counter`, `frozenset` |
-| JavaScript | `Map`, `Set` | **`Map` and `Set` are** | no | `WeakMap` |
-| Kotlin | `mutableMapOf`, `mutableSetOf` | **the default is** | `sortedMapOf` | Java's |
+What a program will be used for is not known; what someone arriving from another language expects
+to find is ("What was checked"), and so is which shape of table suits which work. `std` has one
+map for each kind of work, and each says in its comment what it is for.
 
-What follows from it:
+| | Its shape | Best at | For |
+| --- | --- | --- | --- |
+| `HashMap[K, V]` | entries in a row, in the order put, with buckets beside them | being walked; room; no weak side in a table of ordinary size | the map to reach for |
+| `LinearMap[K, V]` | slots holding key and value, searched by linear probing | finding a key that is there, in a table too large for the caches | a join, a grouping, a cache |
+| `SwissMap[K, V]` | groups of eight slots under a word of control bytes | telling that a key is absent; putting | a table of names being filled; "have I seen this" |
+| `BTreeMap[K, V]` | a B-tree | its keys in order, and a range of them | when the order of the keys is the point |
+| `StrMap[V]` | `HashMap[str, V]` owning copies of its keys | | a key that would not outlive its place |
+| `HashSet[K]`, `StrSet`, `BTreeSet[K]` | their map, to nothing | | |
 
-- **Everyone expects a hash map and a hash set.** Go and Odin alone have no set.
-- **Nobody is offered a choice of table.** No standard library has a user choose slots or groups.
-  Rust, Go and Zig each changed theirs underneath and no program changed. A user sees what a map
-  promises (its order, what a view of it survives, what a call costs), and how it is laid out is
-  the library's own business. So slots against groups is not a question of what is available. It
-  is a question of how the one hash map is built, and can be answered again later with nothing
-  broken.
-- **Order is where languages split, and it is seen.** In five of the twelve a map keeps the
-  order put, by default (Python, JavaScript, Kotlin) or by a named type (Java, C#, Zig, Nim). In
-  the rest it does not, and Go goes out of its way to make the order differ from run to run.
-  Someone from the first group expects the order; someone from the second expects nothing and is
-  not hurt by getting one.
-- **A map kept sorted by key** is in five (C++, Rust, Java, C#, Kotlin) and in Odin's containers.
-  Strata has `kit/ds/btree`, from `i64` to `i64` only.
-- **Text keys get a name of their own** in Zig (`StringHashMap`), as `StrMap` is here.
-- **A table fixed when compiling** is in Zig and C#; here it is `match` on text.
-- **A map shared between threads** is in Java, C# and Go.
-- **The calls expected on any of them,** and whether `std.map` has them today:
+`HashMap` is the plain one, and the sets and `StrMap` are built on it alone: three tables each
+with a set, an owning map and an owning set would be twelve types. The three hash maps have the
+same functions wherever the shape allows, so that one is changed for another by its name.
 
-  | Expected | Where from | `std.map` today |
-  | --- | --- | --- |
-  | get, put, take out, contains, how many, clear | all | yes |
-  | walk the keys, the values, both | all | yes, by walkers |
-  | change a value in place | Rust `get_mut`, Zig `getPtr`, C++ `operator[]` | `HashMap` yes, `StrMap` no |
-  | find it or put it, in one search | Rust `entry`, Zig `getOrPut`, C++ `try_emplace`, Python `setdefault`, Java `computeIfAbsent` | no |
-  | make room ahead | Rust, Zig, C++ `reserve`, C# `EnsureCapacity` | no (a first size only) |
-  | keep only those that pass a test | Rust `retain`, C++20 `erase_if`, Go `maps.DeleteFunc`, Java `removeIf` | no |
-  | a copy; all of another put in; two compared | Rust, Go `maps.Clone`, `maps.Copy`, `maps.Equal`, and most | no |
-  | made from a list of pairs | most | no |
-  | sets joined, met, taken away, one within another | all that have sets | yes |
+Which shape wins at what, as measured ("What was checked"):
 
-## Where the design stood
-
-Talked through with the user earlier on 2026-12-20, and recorded in TEXT.md ("Still to decide"
-and "What was checked"):
-
-- **Two shapes fit two kinds of work,** and the line between them is the work, not the size.
-  Where keys are mostly found (a database's grouping and joining, a cache): slots holding key and
-  value together, which is what `std` has, and what ClickHouse and DuckDB use. Where keys are put
-  in and often absent (a table of names, a set being built): groups of eight under a word of
-  control bytes, which is Go's map and near Rust's and Zig's.
-- **`std`'s shape is kept, its overheads taken out,** which is a gain whatever else is chosen and
-  changes nothing a program sees. The grouped shape is the addition.
-- **`StrMap` and `StrSet` own their keys** as the one `HashMap` with the keys copied into blocks,
-  not as a second table.
-- **Maps are unseeded by default and seeded on request** (`new_seeded`, SipHash-2-4 under a
-  random key): STD_NET_FILES.md, decision 12, of 2026-12-17, which predates this work and has
-  given way to it ("Agreed", 8).
-- **A slice is not a key** (TEXT.md, 16), and a `distinct` type made from one is (17).
-- **Left for this document:** which shape is the default, what each is called, and the choice
-  measured on a real program.
-
-## What the survey added
-
-The survey for this document was meant to answer what was left. It also turned up a third shape,
-and this document was first written as though that shape replaced the other two. That was not
-agreed and went past where the design stood. Put back in its place, the survey says three things:
-
-- **The two kinds of work are as they were found.** Measured again, at more sizes and with text
-  keys in each shape: slots are still the fastest where a key is found in a table too large for
-  the caches (44 ns against 58 and 67 for a million `u64` keys; 135 against 195 and 170 for text),
-  and groups still tell an absent key soonest (6.4 ns against 10 and 11.5 at a thousand keys, 12
-  against 31 and 44 at a million).
-- **There is a third kind of work, and a shape for it:** a map that is walked, or whose order
-  matters, or whose contents are wanted as a row. Entries kept in a row with a table of buckets
-  beside them are walked 9 to 12 times faster than slots and 3 times faster than groups, keep the
-  order their keys were put in, and take the least room. At finding and at absent keys they lie
-  between the other two.
-- **The real program asked for was looked at.** Strata3D2's indexes ("What came before") map a
-  name to a place in a row, which is the third shape's work. How large they grow and how often
-  they miss was not read, so this is a pointer and not a finding.
-
-| The work | Best shape, as measured | Next |
+| The work | Best | Next |
 | --- | --- | --- |
-| Keys mostly found, in a table too large for the caches | slots | entries in a row for numbers, groups for text |
-| Keys put in and often absent | groups | entries in a row |
-| Walked; the order matters; the contents wanted as a row; room | entries in a row | groups |
+| Keys mostly found, in a table too large for the caches | `LinearMap` | `HashMap` for numbers, `SwissMap` for text |
+| Keys put in and often absent | `SwissMap` | `HashMap` |
+| Walked; the order matters; the contents wanted as a row; room | `HashMap` | `SwissMap` |
 | A table that fits the caches, keys found | level between all three | |
 
-Which of the three `std` has was put to the user, who answered: all three ("Agreed", 1).
+The rest of this section is `HashMap`, the sets and `StrMap`, but where it says otherwise. The
+other two tables, shortly:
 
-## The third shape, as it would be
+- **`LinearMap`** is what `std` has today with its overheads out. It is the shape databases use
+  for grouping and joining, which is keys mostly found in a large table: ClickHouse's table is
+  of this kind, and DuckDB's keeps a byte or two of the hash in the slot beside a pointer
+  ("Sources"). A slot holds a flag, the key
+  and the value, and the key's hash where hashing is costly, as for text. A key's first slot
+  comes from the top bits of its hash, and the next is tried while one is taken. A key taken
+  out has the ones after it moved back, so nothing is left behind. At most 70 in 100 full.
+- **`SwissMap`** is Go's map since 1.24 and near Rust's and Zig's. Slots are in groups of eight,
+  each group under one word of eight control bytes: 0 for an empty slot, or a set top bit and
+  seven bits of the key's hash. A group is searched as one number, eight bytes at once, and a
+  search ends at a group with an empty slot. A key taken out leaves its slot empty when its
+  group has another empty one, and a marker when it has not, since a search that went past the
+  group must still go past it; the table is built again, at the same size or twice it, when keys
+  and markers together fill it. At most seven in eight full.
 
-Written out in full because it is the new one. The parts on keys, on a map that owns its keys, on
-sets, on the hash and on threads hold whichever shapes are chosen. The parts on order, on
-contents as a slice and on places belong to this shape alone.
-
-### One table
-
-`std` has three hash tables ("Agreed", 1), and this one is the plain `HashMap` that the sets
-and `StrMap` are built on ("Agreed", 5): `HashMap[K, V]` the table, `StrMap[V]` that table with its keys copied into memory
-of its own, a set a map whose value is `void`, which takes no room.
-
-### Its shape
+### `HashMap`: its shape
 
 The keys and values are kept one after another, in the order they were put, as a run of records.
 Beside them is a table of buckets, eight bytes each, that finds a record by its key:
@@ -209,19 +137,40 @@ of C++'s `ankerl::unordered_dense`; C#'s `Dictionary` is near it.
 
 ### What a program sees
 
-- **The order is the order put.** Walking a map gives its entries in the order their keys were
-  first put. The same calls give the same order on every run and every machine. Nothing about the
+- **The order is the program's own.** Entries are in the order their keys were first put, until
+  a call that rearranges them, and only two do: `remove` moves the last entry into the gap, so
+  A, B, C, D with B taken out is A, D, C; and `sort` puts them in the order asked. Putting a key
+  that is there, `remove_in_order` and `retain` keep the order of what is left. Whatever the
+  calls, the same calls give the same order on every run and every machine. Nothing about the
   hash shows.
 - **Its contents are a slice.** `m.entries()` is a `[]Entry[K, V]`, a view like `Vec.slice()`:
-  walked with `loop`, indexed, its values changed in place, sorted, passed to any function over a
-  slice. It ends when the map next grows or loses a key, as a `Vec`'s does. The six walker types
-  go.
+  walked with `loop`, indexed, its values changed in place, passed to any function over a slice.
+  The six walker types go.
+- **Through that slice the values may be changed, and nothing else.** A key changed through it,
+  or the entries put in another order through it (`sort.quicksort(m.entries(), cmp)`), leaves
+  the buckets pointing at the wrong entries. Strata has no slice that can be read and not
+  written, so the type cannot forbid it; `m.sort` is the way to reorder. The map can tell,
+  though, and at no cost: a bucket holds 32 bits of its key's hash, so when a search finds those
+  bits right and the key wrong, which honest keys do once in four thousand million, the map
+  hashes the entry it found, and if that does not match the bucket it stops the program saying
+  that its entries were changed behind it. This is in every build, not `--debug` alone.
 - **Every key has a place,** its index in that slice, which `index_of` gives. A map that is only
   put to is also a numbering of its keys in the order they came, which is what an interner is.
 - **Taking a key out moves the last entry into its place.** That is `remove`, and costs the same
-  whatever the size. `remove_in_order` keeps the order and costs the entries after it. `Vec` has
-  the same pair (`swap_remove`, `remove`); the names differ because on a map the fast one must be
-  the one guessed.
+  whatever the size. `remove_in_order` keeps the order and costs the entries after it.
+
+### Views, and what ends them
+
+One rule, said once, for everything a `HashMap` hands out:
+
+| Handed out | Ended by | Not ended by |
+| --- | --- | --- |
+| The slice from `entries()`; a pointer from `get_ptr` or `get_or_insert` | any call that may move, reorder or drop entries: `insert` or `get_or_insert` of a key not yet there, `extend`, `reserve`, `try_reserve`, `remove`, `remove_in_order`, `retain`, `sort`, `clear`, `free` | `get`, `get_ptr`, `contains`, `index_of`, `insert` of a key that is there, changing a value |
+| A key's place, from `index_of` | `remove` (for the key taken out, and for the last entry, which moves), `remove_in_order` and `retain` (for every entry after one taken out), `sort`, `clear`, `free` | growing: a place outlives `insert`, `extend` and `reserve`, which a pointer does not |
+| In a `StrMap` or `StrSet`, the text of a key (`entries()[i].key`, `items()[i]`) | taking any key out (`remove`, `remove_in_order`, `retain`), `clear`, `free`: the keys left may be copied to new blocks | putting keys in: a key's bytes are never moved by it |
+
+`LinearMap` and `SwissMap` hand out only pointers, and any call that puts a key in or takes one
+out ends them. None of this is checked: a view is a slice or a pointer like any other.
 
 ### The functions
 
@@ -266,11 +215,18 @@ m.sort(cmp: fn(Entry[K, V], Entry[K, V]) -> i64)      // as std.sort takes it; t
 - **A copy, a join, a map from a list** are all `extend`. A copy of a `HashMap` is
   `with_capacity` and `extend(m.entries())`; a map from a list of pairs is `extend(pairs)`.
   `Vec` has no `clone` either.
-- **Whether two maps hold the same** is not `==`, which refuses a map today for the allocator in
-  it, as it refuses a `Vec`. It is a function beside the slice helpers of M361, not designed
-  here.
+- **`get_or_insert(key, value)` works out `value` whether or not the key is there,** as any call
+  works out what it is given. For a value that is cheap to make, a count's zero or an empty
+  `Vec`, that is the whole of it. For one that is costly, `get_ptr` first and `insert` if it gave
+  nothing: two searches, and nothing made for no reason. Zig's `getOrPut`, which gives the place
+  unfilled for the caller to fill, was not taken: it hands out memory with nothing in it.
+- **Whether two maps hold the same** is `a.eq(&b)`: the same keys, each with an equal value,
+  whatever order they were put in. It is not `==`, which refuses a map today for the allocator
+  in it, as it refuses a `Vec`. The name is the one M361 gives the same question of two slices,
+  `algo.eq`.
 - **`StrMap[V]`** has `HashMap`'s functions with `str` for `K`, and copies a key only when it is
-  new.
+  new. Its `reserve` and `try_reserve` take the bytes of the keys to come as well as their
+  number ("A map that owns its keys").
 - **`HashSet[K]` and `StrSet`:** `insert(key) -> bool` (whether it was new), `contains`,
   `remove(key) -> bool`, `items() -> []K` in the order put, `index_of`, `remove_in_order`,
   `sort(cmp: fn(K, K) -> i64)`, `extend(items: []K)`, `retain`, the room functions, and
@@ -279,7 +235,9 @@ m.sort(cmp: fn(Entry[K, V], Entry[K, V]) -> i64)      // as std.sort takes it; t
 - **`BTreeMap[K, V]`:** `new(alloc, cmp: fn(K, K) -> i64)`; the one-key functions above;
   `first()` and `last()`, each a `?Entry[K, V]`; `entries()`, a walker in the order of the keys;
   `range(from, to)`, a walker over the keys from `from` up to and not including `to`, as `a..b`
-  is; `retain`, `len`, `is_empty`, `clear`, `free`. `BTreeSet[K]` likewise.
+  is; `retain`, `len`, `is_empty`, `clear`, `free`. `BTreeSet[K]` likewise. Two keys are the same
+  key when `cmp` gives 0 for them, whatever `==` says: under `str.compare_ignore_case`, `"Abc"`
+  and `"abc"` are one key, and the one put first is the one kept.
 - **Out of memory** stops the program (A1), in all but `try_reserve`: a program that would rather
   be told reserves first, as with a `Vec`, and then nothing after can fail.
 
@@ -289,8 +247,20 @@ What may be a key is what `==` compares (TEXT.md, 16 and 17): numbers, `bool`, p
 address, `str` and any `distinct` type made from a slice by their contents, and arrays, records,
 tuples, choices and optionals of those. A slice is not a key.
 
-A map holds its keys by value. A key that is a view (a `str`, a `distinct` slice) must outlive its
-place in the map; the map's comment says so. `StrMap` is for when it would not.
+A map holds its keys by value. A key that is a view (a `str`, a `distinct` slice) must **stay
+alive and stay unchanged** for as long as it is in the map: bytes changed under a key leave it
+where its old hash put it, and it is not found again. The map's comment says so. `StrMap` is for
+when a key would not stay. This is the programmer's to mind (TEXT.md, decision 18), and
+`--debug` builds help: every map keeps each key's hash there, and compares it with the key when
+the map grows, sorts, loses a key or is freed, stopping the program on one that has changed. A
+`BTreeMap` checks there that its keys are still in order. A key freed under a map is use after
+free, which the heap of `--debug` builds and `rails` catch as they catch any other.
+
+A key must be equal to itself. A `f64` that is not a number (NaN) is not, by `==`'s own rule, so
+such a key is put in again each time and never found: tried, and two puts of one NaN made two
+keys and `get` gave nothing. The rule that what `==` compares may be a key is kept whole, floats
+with it, and `--debug` builds stop the program when a key is put that is not equal to itself.
+The two zeros, which are equal, are found one by the other today.
 
 ### A map that owns its keys
 
@@ -300,10 +270,19 @@ costs no allocation of its own. `StrSet` is `StrMap[void]`.
 
 A key taken out leaves its bytes behind in the block. When more than half of the bytes held are
 left behind, the map copies the keys still in it into new blocks and gives the old ones back,
-which walking the entries makes one loop. `clear` and `free` give every block back.
+which walking the entries makes one loop. `clear` and `free` give every block back. So the text
+of a key lasts until a key is next taken out, and no longer ("Views, and what ends them").
+
+A key too long for what is left of a block starts a new block, and a key longer than a block has
+one of its own, of its own size.
+
+`reserve` and `try_reserve` on a `StrMap` or `StrSet` take two counts, the keys to come and the
+bytes of them: `m.try_reserve(more, key_bytes)`. With one count the map could not promise that
+nothing after would allocate, which is what reserving is for.
 
 `kit/ds/intern`'s interner is a `StrSet` by another name: `intern(s)` is an insert followed by
-`index_of`, `text(name)` is `items()[name]`. It becomes that, or goes, when the kits are gone over.
+`index_of`, `text(name)` is `items()[name]`. It becomes that, or goes, when the kits are brought
+into line ("What must change").
 
 ### Sets
 
@@ -314,45 +293,27 @@ functions that are a set's (`union_with`, `intersect_with`, `difference_with`, `
 ### The hash
 
 A table takes a hash's **top** bits. What `std.reflect` gives after its last multiply is good
-there, so the finish that made the low bits good goes: a key of one number is hashed with one
-multiply. That much holds whatever is chosen below.
+there, so the finish that made the low bits good goes: a key of one number is hashed, by the
+quick hash, with one multiply.
 
-**Keys an attacker chooses.** STD_NET_FILES.md decided this on 2026-12-17 (its decision 12): maps
-unseeded by default, and `new_seeded` on request, hashing with SipHash-2-4 under a random key. It
-was written before this work, and the user's word on 2026-12-20 is that a design here takes its
-place if it is better. Two things have changed under it:
+**Every plain map is keyed.** `HashMap`, `StrMap` and the sets hash under a key taken at random
+when the program starts, with SipHash-1-3, so that keys sent from outside cannot be made to
+collide and nobody has to remember to ask. The order of a `HashMap` does not come from its hash,
+so the key changes nothing a program sees: the same calls give the same order on every run.
 
-- **Its reason is gone for the plain map.** The default was left unseeded so that a map is walked
-  in the same order on every run. In `HashMap`, `StrMap` and the sets the order no longer comes
-  from the hash, so seeding them costs nothing a program can see. It still would in `LinearMap`
-  and `SwissMap`.
-- **So the cost of seeding is speed alone,** and it was measured ("What was checked"): `std`'s
-  SipHash-2-4 takes 43 ns for a number and 57 ns for 20 bytes of text, where today's hash takes 5
-  and 10. A map of a thousand text keys built on it finds a key in 73 ns against 26. A SipHash
-  written for short keys would be nearer Rust's, which was measured at about 13 ns over a fast
-  hash for a number, but it is a cost on every map in every program.
+**The quick hash is had by asking.** `HashMap.new_fast` hashes quickly, and that map turns keyed
+by itself: it counts how far a new key is put from its first bucket, and past a bound that an
+honest set of keys does not reach it builds its buckets again with the keyed hash. Nothing a
+program sees changes. An attacker who keeps every search just under the bound slows the map by
+that bound and no more. It costs a second way to hash inside the map, one comparison where a key
+is put, and a bound to be got right. Not built and not measured.
 
-Three ways it could go:
-
-1. **As decided before: seeded when asked for.** Fast by default. A program whose keys come from
-   outside has to know to ask, and one that forgets is open to the attack with nothing to say so.
-2. **Seeded always,** as Rust, Go, Python and C# have it. Nothing to remember. Every map pays.
-3. **The fast hash, and a change to the keyed one when a search grows long.** A `HashMap` counts
-   how far a new key is put from its first bucket. Past a bound that an honest set of keys does
-   not reach, it builds its buckets again with the keyed hash. Nothing a program sees changes,
-   since the order is not the hash's: which is why this is open to a map of entries in a row and
-   not to one whose order comes from the hash. An attacker who keeps every search just under the
-   bound slows a map by that bound and no more. It costs a second way to hash inside the map,
-   one comparison where a key is put, and a bound to be got right. Not built and not measured.
-
-**The user's answer, 2026-12-20: the second, with the third to be had by asking** ("Agreed", 8).
-So no map is ever open: the plain one is keyed, and the one asked for is quick and turns keyed
-by itself. What the plain one costs was then measured with a SipHash-1-3 written out for short
-keys, which is what Rust uses, in place of `std`'s SipHash-2-4:
+So no map is ever open. What the keyed hash costs, measured with a SipHash-1-3 written out for
+short keys, which is what Rust uses:
 
 | A thousand keys, entries in a row | Put | Found | Absent |
 | --- | --- | --- | --- |
-| Text of 20 bytes, today's hash | 33 to 38 | 26 | 22 |
+| Text of 20 bytes, the quick hash | 33 to 38 | 26 | 22 |
 | Text of 20 bytes, SipHash-1-3 | 37 to 44 | 30 | 24 |
 | `u64`, one multiply | 21 to 23 | 12 | 11 |
 | `u64`, SipHash-1-3 | 28 | 23 | 19 |
@@ -360,12 +321,16 @@ keys, which is what Rust uses, in place of `std`'s SipHash-2-4:
 - **For text it is nearly free,** a seventh on finding a key: hashing 20 bytes takes 12 ns keyed
   against 10 unkeyed. Text is what keys from outside nearly always are.
 - **For a number it doubles** the time in a table that fits the caches (8 ns against 1 for the
-  hash alone). A map of numbers that is run hot is what the third way is asked for.
+  hash alone). A map of numbers that is run hot is what `new_fast` is for.
 - The key is one for the whole program, taken from the system once (`rand.secure_u64()`, M360).
-  When compiling there is no such source and a fixed key is used; nothing seen differs, the
-  order not being the hash's.
-- `LinearMap` and `SwissMap` keep the fast hash, since their order is the hash's and a key would
+  When compiling there is no such source and a fixed key is used; nothing seen differs.
+- `LinearMap` and `SwissMap` keep the quick hash, since their order is the hash's and a key would
   change it from run to run. Their comments say they are not for keys from outside.
+
+This takes the place of STD_NET_FILES.md's decision 12 of 2026-12-17, maps unseeded unless
+`new_seeded` is asked for. Its reason was that an unseeded map is walked in the same order on
+every run, which no longer turns on the hash; and under it a program whose keys come from outside
+had to know to ask, and one that forgot was open with nothing to say so.
 
 ### Growing, room and limits
 
@@ -398,79 +363,44 @@ slice of entries is a view like any other and is not checked.
 - **Not the fastest at two things:** finding a key that is there in a table too large for the
   caches, where slots are, and telling that a key is absent, where groups are.
 
-### What `std.reflect`'s redesign must keep true
+### A map sorted by key
 
-Added to TEXT.md's three:
+`kit/ds/btree` is a B-tree from `i64` to `i64` only, with no way to take a key out and no walk
+over a range of keys; nothing uses it. Moved in properly it is:
 
-4. For a key that is one number, `==` is one comparison and the hash one multiply, both written
-   in line where the map uses them, with no call and no key handed over by its address.
-5. A hash's top bits are the good ones.
-6. Nothing outside `std.reflect` and `std.map` depends on which hash it is.
+- **`BTreeMap[K, V]` and `BTreeSet[K]`,** any key and value.
+- **The order given as a function,** `cmp: fn(K, K) -> i64`, when the map is made. That is how
+  `std` already takes an order (18 functions, `std.sort` among them; `std.heap` alone takes
+  `less: fn(T, T) -> bool`, and should be brought into line). Text gives `str.compare`. Whether an
+  order can be had from a type with nothing written, as `==` is, belongs to `std.reflect`'s
+  redesign and is not asked for here.
+- **Taking a key out; the first and the last; a walk from one key to another.**
 
-## What must change
+How the habit carries over. In Rust a `BTreeMap` is reached for on three grounds, and here they
+come apart:
 
-None of it is begun. This is what entries in a row as the plain `HashMap` changes ("Agreed",
-5); `LinearMap`, `SwissMap` and `BTreeMap` are added beside it. Taking the overheads out of today's `HashMap` (one multiply, the place from
-the hash's top bits, the search written in line) is wanted under every answer.
+- *The same order every run.* Here the hash map of entries in a row gives that, at a hash map's
+  speed. A B-tree is not needed for it.
+- *The keys in sorted order, or a range of them, or the least and greatest.* This is what a
+  B-tree is for, here as there.
+- *A key that can be ordered but not hashed.* Here anything `==` compares can be hashed, so this
+  ground falls away.
 
-- **`std/map.str`,** written again: one table, `HashMap`; `StrMap` over it with the blocks for
-  its keys; `Entry[K, V]`; the functions above. The six walker types, `HashSlot`, `Entry[V]` and
-  the second table go. About 750 lines become fewer.
-- **`std/set.str`:** the sets over `void`; `items()` in place of `iter()` and `to_vec`.
-- **`std/reflect.str`:** requirements 4 to 6, with its redesign, and a keyed hash beside the
-  quick one.
-- **`std/hash.str`:** SipHash-1-3 for short keys. **`std/rand.str`:** the system's randomness
-  (M360), for the program's key.
-- **Callers.** `new(alloc, 16)` becomes `new(alloc)`, 82 places; the other 12 ask for 4, 8 or
-  32 and do the same or call `with_capacity`. No caller was found that walks a map or takes a key
-  out of one, so nothing else should move.
-- **`kit/ds/intern`,** with the kits' signatures.
-- **PERFORMANCE.md, 9** (an allocation a key) is answered by the blocks; **REFERENCE.md** and
-  **SPEC.md** where they list `std.map` and `std.set`.
+What it costs, timed on 2026-12-20 with `kit/ds/btree` as it is, nanoseconds an operation, beside
+two of the hash tables run in the same minutes:
 
-## Agreed
+| | Put | Found | Absent | Walk |
+| --- | --- | --- | --- | --- |
+| B-tree, a thousand keys | 93 to 96 | 49 to 59 | 43 to 44 | 4.4 |
+| Slots; entries in a row | 28; 26 | 12; 12 | 13; 12 | 6.1; 0.6 |
+| B-tree, a million | 311 to 393 | 251 to 293 | 269 to 359 | 15 to 17 |
+| Slots; entries in a row | 85 to 91; 62 to 67 | 48 to 51; 67 to 78 | 48; 36 to 42 | 9; 1.0 to 1.4 |
 
-Decided by the user on 2026-12-20.
+Four to five times a hash map to find a key. It is for when the order is the point.
 
-1. **`std` offers all three hash tables:** slots holding key and value; groups under a word of
-   control bytes; entries in a row with buckets beside them. Each is best at one kind of work
-   ("What the survey added"), what a program will be used for is not known, and a thing that is
-   not there is never thought of. None is turned down.
-2. **A map kept sorted by key is moved into `std` properly,** if it is what people reach for
-   often. `kit/ds/btree` is the start of it. What "properly" asks, and how the habit of Rust's
-   `BTreeMap` carries over, is under "The other kinds".
-3. **Beyond those, the kinds that fit Strata and that most users would expect.** By the table of
-   twelve languages that is a hash map and a hash set (all), a map that keeps the order put (7),
-   and a map sorted by key (6), which 1 and 2 already give. A map shared between threads is in
-   three and a table fixed when compiling in two; neither is "most".
-4. **A linked list threaded through a slab:** a slab of slots that keep their index, and through
-   them a list, by index, of the ones that are ready. The user's, wanted, and shown by
-   `solworker`. Under "The other kinds".
+### What each says of itself
 
-5. **Entries in a row is the plain `HashMap`.** `HashSet`, `StrMap` and `StrSet` are built on it.
-   The other two are maps only, under names that say their work, and get no sets or owning forms
-   of their own until one is asked for: three tables each with a set, an owning map and an owning
-   set would be twelve types.
-6. **The three have the same functions** wherever the shape allows, so that one is changed for
-   another by changing its name. What only one can give (its contents as a slice, a key's place)
-   is that one's alone.
-7. **Each one's comment says what it is good at, what it is for, and what it promises.** This is
-   the rule Strata has already, that what a thing guarantees is said in its comment, and here it
-   is also how a reader chooses between three. Drafts are under "What each says of itself".
-
-8. **Every plain map is keyed, and the quick one is had by asking.** `HashMap`, `StrMap` and the
-   sets hash under a key taken at random when the program starts, so keys sent from outside
-   cannot be made to collide, and nobody has to remember to ask. `new_fast` gives the quick hash
-   for a program that wants the speed, and that map turns keyed by itself if its searches grow
-   long. The order of neither is touched. This takes the place of STD_NET_FILES.md's decision
-   12 (unseeded unless asked), which was made before the order stopped being the hash's.
-
-## What each says of itself
-
-Drafts of the comments, to be made exact when the code is written. The two names other than
-`HashMap` are working names, chosen as the user asked names to be, by what a reader from another
-language would know: `LinearMap` for slots searched by linear probing, `SwissMap` for groups
-under control bytes, which Go, Rust and Abseil know by that name.
+Drafts of the comments, to be made exact when the code is written.
 
 ```strata
 /// A map from `K` to `V`. The one to reach for.
@@ -482,14 +412,20 @@ under control bytes, which Go, Rust and Abseil know by that name.
 /// telling that a key is absent (`SwissMap`).
 ///
 /// Promises:
-/// - Its entries are in the order their keys were first put. The same calls give the same order
-///   on every run and every machine. Putting a key that is there keeps its place.
-/// - `remove` moves the last entry into the place of the one taken out. `remove_in_order` keeps
-///   the order and costs the entries after it.
-/// - `entries()` and `get_ptr` are views. They end when a key is added or taken out. Changing a
-///   value does not end them.
-/// - A key is held by value. A key that is itself a view (a `str`) must outlive its place in the
-///   map; `StrMap` is for when it would not.
+/// - Its entries are in the order their keys were first put, until `remove` or `sort`. The same
+///   calls give the same order on every run and every machine. Putting a key that is there
+///   keeps its place.
+/// - `remove` moves the last entry into the place of the one taken out. `remove_in_order` and
+///   `retain` keep the order and cost the entries after.
+/// - `entries()`, `get_ptr` and `get_or_insert` give views. They end at any call that adds a
+///   key, takes one out, sorts, reserves, clears or frees. Changing a value does not end them.
+///   A place from `index_of` outlives growing, and ends when a key is taken out or at a sort.
+/// - Through `entries()` a value may be changed. A key may not, nor the order: use `sort`. The
+///   map stops the program when a search meets entries changed behind it.
+/// - A key is held by value. A key that is itself a view (a `str`) must stay alive and stay
+///   unchanged while it is in the map; `StrMap` is for when it would not.
+/// - A key must be equal to itself: a NaN is never found again. `--debug` builds stop on one,
+///   and on a key found changed when the map grows, sorts, loses a key or is freed.
 /// - It allocates nothing until its first key, and then only from the allocator it was made
 ///   with. Out of memory stops the program, but in `try_reserve`.
 /// - It is used from one thread at a time. `--debug` builds stop the program otherwise.
@@ -546,6 +482,7 @@ up type SwissMap[K, V] = { ... }
 ///
 /// Promises:
 /// - A walk gives the keys in the order `cmp` gives, least first.
+/// - Two keys are one key when `cmp` gives 0 for them, whatever `==` says of them.
 /// - `cmp` is asked of two keys and must say the same of them every time, and agree with itself
 ///   (if a is before b and b before c, a is before c). It is not checked.
 /// - Finding, putting and taking out cost in step with the number of digits in the count of
@@ -556,44 +493,107 @@ up type BTreeMap[K, V] = { ... }
 
 Not yet known, and so not yet in a comment: what a view of a `BTreeMap` survives.
 
-## The other kinds
+### What `std.reflect`'s redesign must keep true
 
-### A map sorted by key
+Added to TEXT.md's three, and met by REFLECT.md ("What it keeps true for TEXT.md and MAPS.md"):
 
-`kit/ds/btree` is a B-tree from `i64` to `i64` only, with no way to take a key out and no walk
-over a range of keys; nothing uses it. Moved in properly it is:
+4. For a key that is one number, `==` is one comparison and the hash one multiply, both written
+   in line where the map uses them, with no call and no key handed over by its address.
+5. A hash's top bits are the good ones.
+6. Nothing outside the module that hashes (`std.hash`, by REFLECT.md) and `std.map` depends on
+   which hash it is.
 
-- **`BTreeMap[K, V]` and `BTreeSet[K]`,** any key and value.
-- **The order given as a function,** `cmp: fn(K, K) -> i64`, when the map is made. That is how
-  `std` already takes an order (18 functions, `std.sort` among them; `std.heap` alone takes
-  `less: fn(T, T) -> bool`, and should be brought into line). Text gives `str.compare`. Whether an
-  order can be had from a type with nothing written, as `==` is, belongs to `std.reflect`'s
-  redesign and is not asked for here.
-- **Taking a key out; the first and the last; a walk from one key to another.**
+## What must change
 
-How the habit carries over. In Rust a `BTreeMap` is reached for on three grounds, and here they
-come apart:
+None of it is begun.
 
-- *The same order every run.* Here the hash map of entries in a row gives that, at a hash map's
-  speed. A B-tree is not needed for it.
-- *The keys in sorted order, or a range of them, or the least and greatest.* This is what a
-  B-tree is for, here as there.
-- *A key that can be ordered but not hashed.* Here anything `==` compares can be hashed, so this
-  ground falls away.
+- **`std/map.str`,** written again. `HashMap` as entries in a row, with `Entry[K, V]` and the
+  functions above; `StrMap` over it with the blocks for its keys; `LinearMap` and `SwissMap`
+  beside it with the same functions. The six walker types of today, `HashSlot`, `Entry[V]` and
+  `StrMap`'s own table go. Taking the overheads out of today's table (one multiply, the place
+  from the hash's top bits, the search written in line) is `LinearMap`.
+- **`std/set.str`:** the sets over `void`; `items()` in place of `iter()` and `to_vec`.
+- **A sorted map,** `BTreeMap` in `std.map` and `BTreeSet` in `std.set`, where a reader looks
+  for a map and a set, moved from `kit/ds/btree` and made to
+  take any key and value, a `cmp`, taking a key out, and a walk over a range.
+- **`std/reflect.str`:** requirements 4 to 6, with its redesign, and a keyed hash beside the
+  quick one.
+- **`std/hash.str`:** SipHash-1-3 for short keys. **`std/rand.str`:** the system's randomness
+  (M360), for the program's key.
+- **The checks of `--debug` builds:** each key's hash kept and compared when a map grows, sorts,
+  loses a key or is freed; a key put that is not equal to itself; a `BTreeMap`'s keys in order.
+- **Callers.** `new(alloc, 16)` becomes `new(alloc)`, 82 places; the other 12 ask for 4, 8 or
+  32 and do the same or call `with_capacity`. No caller was found that walks a map or takes a key
+  out of one, so nothing else should move.
+- **The kits, brought into line** as work and not as a question: `new(alloc, 16)` becomes
+  `new(alloc)`, a walk becomes `entries()`, `kit/ds/intern` becomes a `StrSet` or goes,
+  `kit/ds/btree` moves into `std`, and `kit/ds/lru`, a table of its own today, is built on
+  `HashMap` where that serves it.
+- **PERFORMANCE.md, 9** (an allocation a key) is answered by the blocks; **REFERENCE.md** and
+  **SPEC.md** where they list `std.map` and `std.set`; **ROADMAP.md**, M361, whose `new_seeded`
+  gives way to decision 8.
 
-What it costs, timed on 2026-12-20 with `kit/ds/btree` as it is, nanoseconds an operation, beside
-two of the hash tables run in the same minutes:
+## Decisions
 
-| | Put | Found | Absent | Walk |
-| --- | --- | --- | --- | --- |
-| B-tree, a thousand keys | 93 to 96 | 49 to 59 | 43 to 44 | 4.4 |
-| Slots; entries in a row | 28; 26 | 12; 12 | 13; 12 | 6.1; 0.6 |
-| B-tree, a million | 311 to 393 | 251 to 293 | 269 to 359 | 15 to 17 |
-| Slots; entries in a row | 85 to 91; 62 to 67 | 48 to 51; 67 to 78 | 48; 36 to 42 | 9; 1.0 to 1.4 |
+Decided by the user on 2026-12-20, but where one says otherwise.
 
-Four to five times a hash map to find a key. It is for when the order is the point.
+1. **`std` offers all three hash tables:** slots holding key and value; groups under a word of
+   control bytes; entries in a row with buckets beside them. Each is best at one kind of work
+   ("The kinds of map"), what a program will be used for is not known, and a thing that is
+   not there is never thought of. None is turned down.
+2. **A map kept sorted by key is moved into `std` properly,** if it is what people reach for
+   often. `kit/ds/btree` is the start of it. What "properly" asks, and how the habit of Rust's
+   `BTreeMap` carries over, is under "A map sorted by key".
+3. **Beyond those, the kinds that fit Strata and that most users would expect.** By the table of
+   twelve languages that is a hash map and a hash set (all), a map that keeps the order put (7),
+   and a map sorted by key (6), which 1 and 2 already give. A map shared between threads is in
+   three and a table fixed when compiling in two; neither is "most".
+4. **A linked list threaded through a slab:** a slab of slots that keep their index, and through
+   them a list, by index, of the ones that are ready. The user's, wanted, and shown by
+   `solworker`. It is not a map and is not designed here ("Beside maps").
+5. **Entries in a row is the plain `HashMap`.** `HashSet`, `StrMap` and `StrSet` are built on it.
+   The other two are maps only, under names that say their work, and get no sets or owning forms
+   of their own until one is asked for: three tables each with a set, an owning map and an owning
+   set would be twelve types.
+6. **The three have the same functions** wherever the shape allows, so that one is changed for
+   another by changing its name. What only one can give (its contents as a slice, a key's place)
+   is that one's alone.
+7. **Each one's comment says what it is good at, what it is for, and what it promises.** This is
+   the rule Strata has already, that what a thing guarantees is said in its comment, and here it
+   is also how a reader chooses between three. Drafts are under "What each says of itself".
+8. **Every plain map is keyed, and the quick one is had by asking.** `HashMap`, `StrMap` and the
+   sets hash under a key taken at random when the program starts, so keys sent from outside
+   cannot be made to collide, and nobody has to remember to ask. `new_fast` gives the quick hash
+   for a program that wants the speed, and that map turns keyed by itself if its searches grow
+   long. The order of neither is touched. This takes the place of STD_NET_FILES.md's decision
+   12 (unseeded unless asked), which was made before the order stopped being the hash's.
+9. **`remove` is the quick one on every map.** On a `HashMap` it moves the last entry into the
+   gap, and `remove_in_order` keeps the order and costs the entries after it. Left to Claude by
+   the user. Chosen because taking a key out of a map costs the same at any size in every
+   language a user comes from, and because the three maps are changed one for another by name,
+   which a `remove` that costs in step with the size on one of them would break. `Vec` has it
+   the other way (`remove` keeps the order, `swap_remove` is quick), and there the guess runs the
+   other way too. The sets follow their map.
+10. **The names:** `LinearMap`, `SwissMap` and `new_fast`. Left to Claude by the user. `LinearMap`
+    for slots searched by linear probing; `SwissMap` for the shape Go, Rust and Abseil know by
+    that name; `new_fast` beside `new` and `with_capacity`. `BTreeMap` and `BTreeSet` as Rust has
+    them.
+11. **Settled by what `std` does already,** the user having asked to be brought only what is a
+    real choice. Listed so that each can be turned over:
+    - **Names and forms are `Vec`'s** where `Vec` has the thing: `new(alloc)`, `with_capacity`,
+      `reserve`, `try_reserve`, `capacity`, `extend`, `retain`, `clear`, `free`. The rest are as
+      other languages have them: `insert`, `get`, `remove`, `contains`.
+    - **One way to walk:** `entries()`. No `keys()`, no `values()`.
+    - **No `clone`:** a copy is `extend`, as with a `Vec`.
+    - **Out of memory stops the program** but in `try_reserve` (A1).
+    - **No syntax for maps** is added.
+    - Two shapes were tried and are not put forward: entries in a row with groups beside them (no
+      better than buckets but in room, and slower in a large table), and the keys in one row with
+      the values in another, as Zig's `ArrayHashMap` has them (slower to find a key).
 
-### A linked list through a slab
+## Beside maps: a linked list through a slab
+
+Wanted by the user (decision 4), not a map, and not designed here. What is known of it:
 
 What the user means by it is in `solworker`, a job scheduler in Rust beside this repository
 (`src/execution/group/members.rs`, read in full on 2026-12-20). A group's members are kept so:
@@ -642,52 +642,96 @@ the slab is in pages that never move, as `solworker`'s, or is `Pool`; whether th
 fields of the user's record or of a node wrapped round it; whether making room apart from using
 it is part of it. It wants its own look, with the other containers and not with maps.
 
-## Settled without asking
-
-The user asked to be brought only what is a real choice. These follow what `std` does already or
-what was decided before, and are listed so that they can be turned over:
-
-- **Names and forms are `Vec`'s** where `Vec` has the thing: `new(alloc)`, `with_capacity`,
-  `reserve`, `try_reserve`, `capacity`, `extend`, `retain`, `clear`, `free`. The rest are as
-  other languages have them: `insert`, `get`, `remove`, `contains`.
-- **One way to walk:** `entries()`. No `keys()`, no `values()`.
-- **No `clone`:** a copy is `extend`, as with a `Vec`.
-- **Out of memory stops the program** but in `try_reserve` (A1).
-- **No syntax for maps** is added.
-- Two shapes were tried and are not put forward: entries in a row with groups beside them (no
-  better than buckets but in room, and slower in a large table), and the keys in one row with
-  the values in another, as Zig's `ArrayHashMap` has them (slower to find a key).
-
-## Proposed
-
-Not agreed, and each is something a program sees:
-
-1. **`remove` on a `HashMap` moves the last entry into the gap,** and `remove_in_order` is the
-   one that keeps the order and costs more. The other way round, a plain `remove` that keeps the
-   order, would make the name everyone types cost in step with the size of the map.
-2. **The two working names,** `LinearMap` and `SwissMap`.
-3. **The working name `new_fast`** for the map with the quick hash.
-
 ## Still to decide
 
-- The three things under "Proposed", with the user: `remove`, and two working names.
-- Whether the search of `SwissMap`'s groups waits for vectors (M390, M393) or is written a word
-  at a time first, as it was for the measurements.
-- A function that says whether two maps hold the same, with M361's slice helpers.
-- The linked list through a slab, `std.pool` and `kit/ds/slotmap`: a look of their own.
-- What Strata3D2's indexes would want of a map, which was only begun: their sizes, how often a
-  name is absent, and whether a map that gives a place would serve them or whether they want the
-  row to stay their own and the map to be only the index.
-- A keyed hash over a type's plan, for keys of any type, and SipHash-1-3 written for short
-  keys: with `std.reflect`'s redesign. M360 and M361 are not begun, so nothing built stands in
-  the way; M361's `new_seeded` gives way to "Agreed", 8.
-- The bound past which a quick map turns keyed, when it is built.
-- The kits: `kit/ds/intern`, `kit/ds/lru`, and a table of slots if one is wanted.
+Nothing of maps. What stood here is sorted below by what kind of thing it is.
+
+## Left for later
+
+Not open questions: none is needed for the design to stand, and none is closed off by it.
+
+- **The linked list through a slab,** with `std.pool` and `kit/ds/slotmap`: a design of its
+  own (the section above). The user wants it; it is not begun.
+- **What Strata3D2's indexes would want of a map,** a look that was only begun: their sizes,
+  how often a name is absent, and whether a map that gives a place would serve them or whether
+  they want the row to stay their own and the map to be only the index.
+
+## Settled by the rule, and to measure when it is built
+
+Choices of how, by REFLECT.md's rule, none asked of the user.
+
+- **The search of `SwissMap`'s groups is written a word at a time first,** as it was for the
+  measurements, and its insides change when vectors land (M390, M393) with no signature
+  changing. TEXT.md has the same for its searches.
+- **A keyed hash over a type's plan, for keys of any type,** is REFLECT.md's: `hash.of[T]` in
+  `std.hash`, its keyed form beside it, and SipHash-1-3 written for short keys. M360 and M361
+  are not begun, so nothing built stands in the way; M361's `new_seeded` gives way to
+  decision 8.
+- **The bound past which a quick map turns keyed** is a figure, set by measuring when it is
+  built.
 - **To measure when it is built:** the real `HashMap` through `std.reflect` against the
-  hand-written figures here; a map of fewer than nine keys searched with no buckets at all, as
-  Zig does; four buckets compared at once (Ankerl, below) when M390 and M393 land.
+  hand-written figures here; from how many keys buckets beat a search of the entries alone (Zig
+  keeps none under nine); `SwissMap` with text keys taken out and put back; keys that are large
+  nested values and `distinct` slices of them; four buckets compared at once (Ankerl, below)
+  when M390 and M393 land.
 
 ## What was checked
+
+### What a user arriving from another language would expect
+
+What Strata will be used for is not known. What someone arriving from another language expects
+to be there is (the user, 2026-12-20), and it is the better measure of what `std` should have.
+From memory unless marked, and by behaviour, which is what a user sees:
+
+| | A hash map and set | Kept in the order put | Kept sorted by key | Others in the standard library |
+| --- | --- | --- | --- | --- |
+| C++ | `unordered_map`, `unordered_set` | no | `map`, `set`; `flat_map` (C++23) | multimaps |
+| Rust | `HashMap`, `HashSet` | no (the `indexmap` crate) | `BTreeMap`, `BTreeSet` | |
+| Go | `map`, built in; no set | no | no | `sync.Map` |
+| Zig | `HashMap`, `AutoHashMap`, `StringHashMap` | `ArrayHashMap` and its kin | no | `StaticStringMap` (built when compiling), `EnumMap`, `BufMap` |
+| Odin | `map`, built in; no set | no | `rbtree`, `avl` (read) | `lru`, `handle_map` (read) |
+| Java | `HashMap`, `HashSet` | `LinkedHashMap`, `LinkedHashSet` | `TreeMap`, `TreeSet` | `ConcurrentHashMap`, `EnumMap`, `WeakHashMap`, `IdentityHashMap` |
+| C# | `Dictionary`, `HashSet` | `OrderedDictionary<K, V>` (.NET 9, read) | `SortedDictionary`, `SortedSet`, `SortedList` | `ConcurrentDictionary`, `FrozenDictionary` |
+| Swift | `Dictionary`, `Set` | no (Apple's collections package) | no | |
+| Nim | `Table`, `HashSet` | `OrderedTable`, `OrderedSet` | no | `CountTable` |
+| Python | `dict`, `set` | **`dict` is** | no | `defaultdict`, `Counter`, `frozenset` |
+| JavaScript | `Map`, `Set` | **`Map` and `Set` are** | no | `WeakMap` |
+| Kotlin | `mutableMapOf`, `mutableSetOf` | **the default is** | `sortedMapOf` | Java's |
+
+What follows from it:
+
+- **Everyone expects a hash map and a hash set.** Go and Odin alone have no set.
+- **Nobody is offered a choice of table.** No standard library has a user choose slots or groups.
+  Rust, Go and Zig each changed theirs underneath and no program changed. A user sees what a map
+  promises (its order, what a view of it survives, what a call costs), and how it is laid out is
+  the library's own business. So slots against groups is not a question of what is available. It
+  is a question of how the one hash map is built, and can be answered again later with nothing
+  broken.
+- **Order is where languages split, and it is seen.** In five of the twelve a map keeps the
+  order put, by default (Python, JavaScript, Kotlin) or by a named type (Java, C#, Zig, Nim). In
+  the rest it does not, and Go goes out of its way to make the order differ from run to run.
+  Someone from the first group expects the order; someone from the second expects nothing and is
+  not hurt by getting one.
+- **A map kept sorted by key** is in five (C++, Rust, Java, C#, Kotlin) and in Odin's containers.
+  Strata has `kit/ds/btree`, from `i64` to `i64` only.
+- **Text keys get a name of their own** in Zig (`StringHashMap`), as `StrMap` is here.
+- **A table fixed when compiling** is in Zig and C#; here it is `match` on text.
+- **A map shared between threads** is in Java, C# and Go.
+- **The calls expected on any of them,** and whether `std.map` has them today:
+
+  | Expected | Where from | `std.map` today |
+  | --- | --- | --- |
+  | get, put, take out, contains, how many, clear | all | yes |
+  | walk the keys, the values, both | all | yes, by walkers |
+  | change a value in place | Rust `get_mut`, Zig `getPtr`, C++ `operator[]` | `HashMap` yes, `StrMap` no |
+  | find it or put it, in one search | Rust `entry`, Zig `getOrPut`, C++ `try_emplace`, Python `setdefault`, Java `computeIfAbsent` | no |
+  | make room ahead | Rust, Zig, C++ `reserve`, C# `EnsureCapacity` | no (a first size only) |
+  | keep only those that pass a test | Rust `retain`, C++20 `erase_if`, Go `maps.DeleteFunc`, Java `removeIf` | no |
+  | a copy; all of another put in; two compared | Rust, Go `maps.Clone`, `maps.Copy`, `maps.Equal`, and most | no |
+  | made from a list of pairs | most | no |
+  | sets joined, met, taken away, one within another | all that have sets | yes |
+
+### What was measured and tried
 
 **Five shapes for `u64` keys and `i64` values,** written by hand in Strata and timed on
 2026-12-20, each giving the same sums as the others. Nanoseconds an operation: keys put in, found
@@ -804,6 +848,9 @@ thousand 28, 23, 19 against 21 to 23, 12, 11; a million 69, 103, 52 against 52, 
 a thousand: 37 to 44, 30, 24, and owning its keys 42 to 43, 30, 24; a million 93, 211, 101, and
 owning 154, 316, 103.
 
+**Floats as keys,** tried on today's `HashMap[f64, i64]`: a value put under `0.0` is found under
+`-0.0`, the two being equal; a NaN put twice makes two keys, and `get` of it gives nothing.
+
 **Five things the design leans on,** tried on the compiler of 2026-12-20:
 
 - `loop e in m.entries()` over today's `HashMap`, whose `entries()` is a walker with `next`, and
@@ -821,6 +868,31 @@ owning 154, 316, 103.
 **Not checked:** the real `HashMap` through `std.reflect`; maps under nine keys with no buckets;
 groups with text keys taken out; a seeded map of any shape; anything on another machine. Every figure is one or two runs,
 and the machine was in use for some.
+
+## How it was reached
+
+Kept short, for whoever wonders why it is as it is:
+
+- TEXT.md's survey, earlier the same day, found that two shapes of table fit two kinds of work.
+  The survey for this document turned up a third, entries in a row, and the document was first
+  written as though that one replaced the other two, before it had been talked through. The
+  user's answer was all three, and that the measure of what `std` should have is what a user
+  expects to find, since what Strata will be used for is not known.
+- STD_NET_FILES.md's decision on seeding predated this work and gave way to decision 8.
+- Astra read TEXT.md and this document on 2026-12-20 and found faults in both. Each was tried
+  or read before it was taken up. For maps these held and are mended in the design:
+
+  - The slice from `entries()` lets a key or the order be changed and the buckets left wrong:
+    "What a program sees", with a check that costs nothing.
+  - A key that is a view must stay unchanged as well as alive: "Keys", with a check in `--debug`
+    builds. The wider question the review raised, what may be done through a view, was answered
+    for the language in TEXT.md, decision 18: nothing is added, and this check is its part here.
+  - The comments disagreed on when a view ends ("grows" in one place, "a key is added" in
+    another): "Views, and what ends them", one table.
+  - `StrMap.try_reserve` with one count could not keep its promise: two counts.
+  - "The order put" was untrue after a `remove`: said exactly, with A, D, C.
+  - A NaN as a key, a key longer than a block, a costly value given to `get_or_insert`, and what
+    makes two keys one in a `BTreeMap`: each now says what happens.
 
 ## Sources
 
@@ -844,6 +916,12 @@ and the machine was in use for some.
   where walking is not the work); Rust's `RandomState` (SipHash-1-3 under a random key for each
   map); Go's issue 66841 (its maps seeded, with no promise against flooding); Go's map order
   made unpredictable so that no program leans on it.
+- Read as summaries of searches, for TEXT.md's first survey of maps and carried here: ClickHouse
+  on its hash tables (<https://clickhouse.com/blog/hash-tables-in-clickhouse-and-zero-cost-abstractions.md>:
+  linear probing with key and value in one cell, ahead of a grouped table at grouping) and
+  DuckDB on its table for aggregation (<https://duckdb.org/2022/03/07/aggregate-hashtable>). And
+  that games keep hash maps out of what runs every frame and go by index, as `kit/ds/slotmap`
+  does.
 - From memory and not read for this: Python's compact `dict` and its order since 3.7; C#'s
   `Dictionary` as buckets over an array of entries; Rust's `indexmap`; and the table of what each language's
   standard library has, but for the entries marked read.

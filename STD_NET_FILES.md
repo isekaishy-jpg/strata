@@ -11,6 +11,11 @@ It is the part not yet built of `STD_MATH_NET_FILES.md` (2026-12-17), moved here
 on 2026-12-19 when that document was taken away. Its other part, math, was built as Wave 59 and
 is designed again in `MATH.md`, which holds all of it now.
 
+**Brought into line on 2026-12-21** with three designs made after it: TEXT.md (text and bytes are
+two types), MAPS.md (the maps) and REFLECT.md (what a type's description is for). Where one of
+them changes what is said here, the place says so. None of the milestones below is begun, so
+nothing built stands in the way.
+
 ## What it is for
 
 - **Programs talk to other machines.** Today `std.net` can reach only this computer.
@@ -163,10 +168,11 @@ In `std.net`, beside what is there, which stays as it is:
   too, an IPv4 peer's address given as IPv4, not in IPv6's mapped form; `any_v4` stays IPv4 only
   (decision 6).
 - **A connection**: `send_all`; `recv` as now, an empty result when the other end has closed;
-  `recv_within(buf, limit_ms) -> ?str ! NetErr`, null when time ran out, made by waiting for the
+  `recv_within(buf, limit_ms) -> ?[]u8 ! NetErr` (bytes, as what a socket carries is: TEXT.md),
+  null when time ran out, made by waiting for the
   socket to be ready so that the socket stays usable (decision 7); `set_nodelay` (games and
   anything interactive turn off Nagle's delay); `shutdown_send`; `local_addr`, `peer_addr`;
-  `write_str`, so a socket is a `Writer`, and `read_some`, so it is a `Reader`.
+  `write_some`, so a socket is a `Writer`, and `read_some`, so it is a `Reader`.
 - **UDP**: `bind(addr)`; `send_to` and `recv_from` with an `Addr`; `recv_within`;
   `set_broadcast`; `SIO_UDP_CONNRESET` turned off when a socket is bound, so that one refused
   datagram does not fail the next receive.
@@ -190,10 +196,10 @@ In `std.fs`:
   or output that must not overwrite).
 - **Shared**: a file is opened shared for reading, writing and deleting, as Rust opens it, so a
   log being written can be read, renamed or deleted by another program (decision 9).
-- **`File`**: `read(buf) -> i64 ! FsErr` (0 at the end), `write(data) -> void ! FsErr` (all of it
-  or an error), `seek(offset, from: Seek) -> i64 ! FsErr` from the start, the current position or
+- **`File`**: `read(buf: []u8) -> i64 ! FsErr` (0 at the end), `write(data: []u8) -> void !
+  FsErr` (all of it or an error), `seek(offset, from: Seek) -> i64 ! FsErr` from the start, the current position or
   the end, `position`, `size`, `set_size`, `sync`, `close`.
-- **A `File` is a `Writer` and a `Reader`**: `write_str` returns how much it wrote, and a failure
+- **A `File` is a `Writer` and a `Reader`**: `write_some` returns how much it wrote, and a failure
   is kept in the `File` for the program to look at once it has flushed, as Go's `bufio` keeps the
   first error; `read_some` fails with `io.IoErr.Failed`, its `FsErr` kept in the `File`.
 - **`FsErr` gains `NotFound`, `AlreadyExists` and `Denied`,** told apart where `OpenFailed` is
@@ -201,6 +207,11 @@ In `std.fs`:
 
 In `std.io`:
 
+- **`Writer`'s one method is `write_some(self, b: []u8) -> i64`** (TEXT.md), which writes what it
+  can and says how much, named as `read_some` is and for the same reason: `File.write`, which
+  writes all or fails, keeps its name. `write_str` is the text form, written once on the
+  interface's name. What takes less than it was given must be asked again: `io.Buffered.flush`
+  throws the count away today (BUGS.md, 393).
 - **`Reader`**, an interface beside `Writer`: `fn read_some(self, buf: []u8) -> i64 ! IoErr`,
   reading what is there up to the buffer's length, 0 at the end; `IoErr` is `Failed`, the cause
   kept in the reader (decision 8). A `File`, a `Socket` and standard input are readers. The method
@@ -272,20 +283,24 @@ Rails' copies of `fs.str` and `io.str` take the same declarations, and its exact
 **Text and slices**:
 
 - `str.join(parts, sep, alloc) -> str` and `str.repeat(s, n, alloc) -> str`.
-- In `std.algo`, for a slice of any type, comparing elements with `reflect.eq[T]` so that a record
-  compares as `==` compares it: `contains(items, x) -> bool`, `index_of(items, x) -> ?i64`,
+- In `std.algo`, for a slice of any type, comparing elements with `==`, which works on a value
+  of a generic type and is written out by the compiler (REFLECT.md): `contains(items, x) -> bool`, `index_of(items, x) -> ?i64`,
   `eq(a, b) -> bool`, `fill(items, x)`, `dedup(items) -> i64` (adjacent equal elements removed in
   place, the new length returned, as Go's `Compact`), `rotate_left(items, k)`.
 
 **Maps whose keys come from outside** (decision 12):
 
-- Maps keep hashing without a seed by default, so a map is walked in the same order on every run
-  and every machine, which the promise of the same results relies on.
-- `HashMap`, `HashSet`, `StrMap` and `StrSet` gain `new_seeded(alloc, initial_cap)`, hashing with
-  SipHash-2-4 (already `hash.siphash24`) under a key from `rand.secure_u64()`, for a server whose
-  keys come from the network: an attacker cannot make them collide, and the order changes from run
-  to run, said where the constructor is documented. Generic keys need a keyed hash over a type's
-  plan, beside `reflect.hash[T]`.
+This part has given way to MAPS.md (its decision 8), which was made once a map's order no longer
+came from its hash. What was decided here is under decision 12 below, as it was. What stands now:
+
+- Every plain map (`HashMap`, `StrMap`, the sets) hashes under a key taken at random when the
+  program starts, with SipHash-1-3, and is walked in the same order on every run all the same.
+  `HashMap.new_fast` gives the quick hash, and turns keyed by itself if its searches grow long.
+  There is no `new_seeded`.
+- What that asks of this document's own work is unchanged: `rand.secure_u64()` (M360) is where
+  the program's key comes from.
+- The hash of a value of any type, and its keyed form, are `hash.of` in `std.hash`, written by
+  the compiler (REFLECT.md), not a walk of a type's plan beside `reflect.hash[T]`.
 
 ### What does not change
 
@@ -295,8 +310,8 @@ Rails' copies of `fs.str` and `io.str` take the same declarations, and its exact
 - `kit/text/uuid` and `kit/crypto` can take their randomness from `rand.fill_secure` once it
   exists.
 - **What is not the same on every machine says so** in its documentation comment, as `MATH.md`
-  asks of all of `std`: randomness from the system, a sleep's length, a seeded map's order, the
-  user's folders.
+  asks of all of `std`: randomness from the system, a sleep's length, the user's folders. A
+  map's order is no longer among them (MAPS.md).
 
 ## Decisions
 
@@ -314,7 +329,8 @@ Taken on 2026-12-17 from the research above, as the user asked. They keep the nu
 8. **`io.Reader` returns an error union with one error** (changed from a count, negative on a
    failure): `read_some(buf) -> i64 ! IoErr`, the cause kept in the reader, as Zig's reader has
    it. Strata makes an error union hard to ignore (Wave 35); a negative count is easy to. `Writer`
-   stays as it is.
+   stayed as it was by this decision; TEXT.md has since made its one method `write_some`, over
+   bytes.
 9. **Files opened shared** for reading, writing and deleting, as Rust opens them and as
    Microsoft's engineers advised Go to; `std.fs`'s whole-file functions keep their own modes.
 10. **Each service in the module of its kind**, as Go's and Rust's are spread: randomness in
@@ -346,8 +362,8 @@ messages over a stream (M359); Wave 61 holds M360 and M361 and its kit, a steady
    `RwLock` and `Once`, Ctrl-C and the console closing, the user's folders; rails' exact engine
    emulating each call they add.
 4. **M361: Text, slices and seeded maps** (`std/str.str`, `std/algo.str`, `std/map.str`, `std/set.str`,
-   `std/reflect.str`): `join`, `repeat`, the slice helpers on `reflect.eq`, `new_seeded` and the
-   keyed hash it needs.
+   `std/reflect.str`): `join`, `repeat`, and the slice helpers, on `==`. Its seeded maps and
+   their keyed hash are MAPS.md's and REFLECT.md's now, and are built with those.
 
 ## Sources
 

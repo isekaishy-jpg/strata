@@ -4,12 +4,13 @@ A design, written with the user on 2026-12-20, for what text is in the language:
 `==` means on it, and how it meets bytes. It began as a look at pattern matching, which turned out
 to need text settled first.
 
-It is the core only. Three pieces of work follow it and are not designed here:
+It began as the core only. Three pieces of work followed it, and each is designed since:
 
-- **The library side** of text (`std`'s signatures, ordering, building, encodings), to be surveyed
-  next.
-- **`std.reflect`'s redesign,** which carries out what this document says comparison means.
-- **Pattern matching,** designed after, on top of this.
+- **The library side** of text (`std`'s signatures, ordering, building, encodings), in this
+  document under "The library side".
+- **`std.reflect`'s redesign,** which carries out what this document says comparison means. It
+  is designed since, in REFLECT.md.
+- **Pattern matching,** designed after, on top of this. It is designed since, in PATTERNS.md.
 
 Strata is an alpha with no users beyond its authors, so this design breaks what it needs to.
 Nothing here is built. The measurements were taken with hand-written Strata on the compiler as it
@@ -90,7 +91,7 @@ Text is one case of something wider, which the language has the means for alread
 **A slice is a view. A type made from a slice with `distinct` is a run taken as one value.**
 
 ```strata
-type Seq[T] = distinct []T        // once, in std; its name is not settled
+type Seq[T] = distinct []T        // once, in std.mem
 
 type Kids = distinct []Ty         // names `Ty` behind a slice, which may come later
 type Ty =
@@ -124,6 +125,12 @@ nothing written. With nothing to say which, it is a `str`.
 
 A literal may hold any bytes, through `\xHH`. `'a'` stays a `u8`.
 
+**A literal's bytes are not to be written.** They are kept with the program's constants, where a
+write stops the program, in every build, and the compiler running code itself refuses one
+("writes to a constant"). A literal still takes the type it is given, `[]u8` among them: a
+function that fills the bytes it is given, handed `"hello"`, stops there and says why
+(decision 18).
+
 **A literal is followed by a zero byte that its length does not count.** Its row, `"name".ptr` or
 `^"name"[0]`, is therefore C's text as it stands, and no literal needs `\0` written at its end.
 This is so of a whole literal only. A piece of one is followed by the literal's next byte, and a
@@ -138,11 +145,19 @@ That holds whether the text stands alone or sits inside a record, a tuple, an ar
 at run time and when compiling; and wherever its bytes are stored. Equal texts hash alike.
 
 - `==` and `!=` are the way to compare text. There is no other.
+- A `str` is read and not written: assigning to a byte of one, or taking a byte's address, is
+  refused (decision 18). Its bytes, to write, are had with `^`.
 - Nothing is folded, ordered or normalised: upper and lower case differ, and two spellings of one
   accented letter differ.
 - A `str` and a `[]u8` are not compared with each other. One is converted first.
 - A slice is not compared, and neither is a record, a tuple or an array that holds one
   (decision 16).
+- A `distinct` type made from a slice is compared only where its items are. One whose items hold
+  an interface, or a slice, is refused as they are (so the compiler has it today).
+- A run that holds itself is not a value. Comparing one does not end: it goes round until the
+  stack is gone and the program stops, saying so (tried). Nothing looks for it beforehand, as
+  nothing does in Rust, and a pointer is the way to name a thing that names itself back, since a
+  pointer is compared by its address.
 - Against a literal the compiler knows the length, and writes the length's test and one or two
   compares of whole words where the `==` stands. Two texts of lengths known only at run time are
   compared by one loop over words.
@@ -236,7 +251,7 @@ compile-time `assert`, and a false one failed as it should.
 
 ### What pattern matching may rely on
 
-For the design that follows, and not designed here:
+For the design that follows, and not designed here (it is PATTERNS.md):
 
 - A `str` is compared by `==`, so wherever that design lets a constant stand as a pattern, a text
   literal can.
@@ -261,6 +276,21 @@ files, and this follows it.
   and `!=` on it, written out where a literal is one side; a piece of it keeping its type; `^`
   before a range of it; a loop over it; errors that
   name each type as it is written. The checker tests for `str` by hand in 28 places today.
+- **The compiler when it runs a program's code itself.** A literal there has no zero after it:
+  reading the byte past one is refused as "outside any value" (tried), where the program as
+  built has the zero. Decision 15 promises the zero, and the design promises the same when
+  compiling as when running, so the interpreter's literals get one (`src/comptime/interp.rs`).
+- **For decision 18.** The checker refuses an assignment to a byte of a `str` and the address
+  of one. `--debug` builds keep a copy of a `let`, or a parameter, whose address, row or slice is
+  taken, and compare it when its scope ends. A write to a constant when the program runs says
+  that it was one, as the compiler says it already when it runs the code itself: Windows gives
+  the fault as a write, and where. REFERENCE.md says that `let` holds for the name and not for
+  what is reached from it. The map's own check is in MAPS.md.
+- **Every writer gains `write_some`,** the interface's one method, beside the `write_str` it has:
+  `ByteBuf`, `fmt.StringBuilder`, `io.Buffered`, a `File`, a `Socket`. `ByteBuf.write`, which
+  gives nothing back, and the `File.write` that STD_NET_FILES.md plans, which writes all or
+  fails, are untouched: the interface's method was first to be called `write`, which neither
+  could have been.
 - **The optimizer and the emitter,** for the loops this design leans on. Four changes, found in
   the code Strata makes for them and looked up in how other compilers do the same ("What was
   checked", below). Each is held to what is known to be safe:
@@ -288,7 +318,10 @@ files, and this follows it.
 - **`std`.** `str.eq` goes, and its callers write `==`. `mem.Bytes` goes. The two loops that
   compare bytes become one. Signatures that carry bytes as `str`, such as a file's contents and
   the one method of `io.Writer`, are for the library's design.
-- **Kits and programs.** Each place bytes become text gains an `as str`, and each place text is
+- **Kits and programs,** brought into line as `std` is, with nothing of their own to decide: each
+  function that takes or gives text or bytes takes the type the rules above give it, as `std`'s
+  254 were gone over, and the compiler names each place that no longer builds. Each place bytes
+  become text gains an `as str`, and each place text is
   handed to a function of bytes a `^`. How many there are is not known: of 1,133 arguments whose
   type is declared and whose function is unambiguous, 5 pass text where bytes are wanted and none
   the other way, but as many again have types the scripts could not see. Only a compiler that
@@ -391,11 +424,51 @@ confirmed by the user the same day.
     Python have; a comparison of the writer's own that `==` would call, which is overloading; and
     leaving it to numbering each run once, which works and is how compilers go fastest, and
     stays open to whoever wants it.
+18. **What is done through a view is the programmer's to mind, and Strata checks what it can.**
+    Strata says of a binding whether it may change and says nothing of a pointer, a row or a
+    slice. That stays. Nothing is added to the language: no view that is only read, no mark on
+    a parameter. The user's ruling, 2026-12-20, after Astra's review asked what may be done
+    through a view and a survey of how other languages answer. What there is in its place:
+    - **A constant written** (a literal, a global `let`) stops the program, in every build, and
+      says that a constant was written. Run by the compiler, it is refused. Both are so today
+      but for the message.
+    - **A `let` changed through a view of it,** or a parameter: `--debug` builds stop the
+      program when its scope ends and name it. Other builds do not look, as they do not look
+      for a sum that overflows.
+    - **A key changed while a map holds it:** `--debug` builds keep each key's hash and compare
+      it when the map grows, sorts, loses a key or is freed (MAPS.md). It is caught then, not
+      when it is done.
+    - **A `str` is not written through.** Assigning to a byte of one, and taking the address of
+      one, are refused when compiling, which is the only time such a write can be told from any
+      other. No function does either today.
+    - **`^`, `.ptr` and `as` are the ways across,** unchecked by their meaning: who writes them
+      has taken it on.
+    - **A view that outlives what it views** is use after free, which the heap of `--debug`
+      builds and `rails` answer already. A key freed under a map is that and no more.
 
-## Still to decide
+    Not caught outside `--debug` builds: a local `let` changed through a view, a key changed
+    under a map, a key freed under one.
 
-**For the library's design.** A first survey was made on 2026-12-20, and two things were taken
-then, and a third when `std`'s signatures were gone over:
+    Turned down, each as a thing added to the language that the faults did not earn: none of
+    them was found by a program going wrong.
+    - A view that is only read, marked on every reader as C and Zig have it: 6,250 to 8,800
+      parameters here. Russ Cox built it for Go and advised against it; Nim's author and C3
+      give the same case.
+    - The same with the mark on what is written (`var` on a view), one rule that covers every
+      case: 2,200 to 4,800 parameters, and every writing method refused on a `let`.
+    - A mark on the parameter alone, as C3 and Ada have.
+    - A check the compiler works out from each function's body: blind through an interface,
+      and a writer is one.
+    - A literal that is only ever a `str`: takes back that a literal is given its type, for a
+      fault that already stops the program.
+    - A literal filling an array of bytes of its length (`var b: [5]u8 = "hello"`), for bytes
+      that may be written: looked at and dropped with the rest, once the checks above were
+      chosen in place of any change to what a literal is.
+
+## The library side
+
+Surveyed on 2026-12-20, after the core, and decided. Two things were taken first, and a third
+when `std`'s signatures were gone over:
 
 - **Bytes are underneath.** A file's contents and what a writer takes are bytes, and text is
   handed to them through `^`. A literal needs nothing written, taking the type it is given: of 312
@@ -410,13 +483,17 @@ then, and a third when `std`'s signatures were gone over:
 
   ```strata
   type Writer = interface {
-      fn write(self, b: []u8) -> i64
+      fn write_some(self, b: []u8) -> i64
   }
 
   fn Writer.write_str(w: Writer, s: str) -> i64 {
-      return w.write(^s[..])
+      return w.write_some(^s[..])
   }
   ```
+
+  The method is `write_some`, as a `Reader`'s is `read_some` (STD_NET_FILES.md, decision 8): it
+  writes what it can and says how much, and `File.write`, which writes all or fails, and
+  `ByteBuf.write` keep their names and what they give back.
 
   That declaration, and a call of it by its path, work today. `w.write_str(s)` does not reach
   it, for two reasons found in the checker on 2026-12-20, neither with a reason written down:
@@ -446,6 +523,9 @@ then, and a third when `std`'s signatures were gone over:
     and as `MATH.md` gives `math.compare` for numbers: `sort.quicksort(names, str.compare)`. Of
     two texts where one begins the other, the shorter is first. It is zero exactly where `==`
     holds. It is about bytes, so it has one body on bytes and `str.compare` as text's entrance.
+    `std.heap` is the one place that cannot take it, asking for `less: fn(T, T) -> bool` where
+    18 other functions of `std` and the kits ask for `cmp: fn(T, T) -> i64`; it changes to
+    `cmp` (the table below).
   - `str.compare_ignore_case`, for names that people or Windows hold the same whatever their
     case. It is about text and has no form for bytes. It folds the letters of ASCII alone, and
     says so in its comment, as what works a certain way does in Strata; it is zero exactly where
@@ -518,7 +598,7 @@ then, and a third when `std`'s signatures were gone over:
   | `fs.write_file(path, data: str)`, `append_file` | `data: []u8` |
   | `fs.read_file(path, arena) -> str` | `-> []u8`, with `fs.read_text` beside it, one line over it |
   | `io.read_all() -> str`, `read_exact() -> ?str` | bytes; `read_line` stays text |
-  | `io.Writer`'s `write_str(self, s: str)` | `write(self, b: []u8)`, and one `write_str` on the interface's name |
+  | `io.Writer`'s `write_str(self, s: str)` | `write_some(self, b: []u8)`, and one `write_str` on the interface's name |
   | `Socket.send(data: str)`, `Socket.recv(...) -> str`, `Child.write_input(t: str)` | bytes |
   | `proc.Output`'s `stdout` and `stderr`, `str` | `[]u8` |
   | `testing.fixture(path) -> str` | `-> []u8` |
@@ -527,33 +607,27 @@ then, and a third when `std`'s signatures were gone over:
   | a row and its length as two parameters (`crc32_raw(ptr: ^u8, len: i64)`, `Socket.recv(buf: ^u8, max_len)`) | a slice |
   | `crc32_raw`, `crc32_bytes`, `crc32`, and so for `fnv1a_64`, `xxhash64`, `murmur3_128`; `siphash24` and `siphash24_str` | one function each, on `[]u8`: 13 become 5 |
   | `bin.Reader.from_str`, `MmapView.as_str`, `UdpSocket.send_str_to`, `Pipe.write_str`, `str.eq`, `testing.same_text` | gone: `^`, `as str` or `==` at the call says it |
+  | `heap.Heap.new(alloc, less: fn(T, T) -> bool)` | `cmp: fn(T, T) -> i64`, as `std.sort` and 17 others take, so that `str.compare` and `math.compare` are handed to it as they are. Not of text, and set down here with the ordering it follows. Three callers: `kit/ds/astar`, `kit/ds/dijkstra`, a test |
 
   Kept as they are: `io.print` and its kin, which are about text (496 calls); and the functions
   that read some bytes as text and say so in their names (`Reader.read_str`, `ByteBuf.peek_str`,
-  `Pipe.read_str`). `fs.read_text` was ruled on by the user. The rest of this list was proposed
-  and taken with "add what is needed", and should be read over before it is built.
+  `Pipe.read_str`). `fs.read_text` was ruled on by the user, and the heap's `cmp` on 2026-12-21. The rest of this
+  list was proposed and taken with "add what is needed", and should be read over before it is
+  built.
 
-Still open there:
+  The heap was timed both ways before it was changed, a million items pushed and popped, ns an
+  item: numbers 167 to 171 with `less` and 154 with `cmp`; records of two numbers 219 to 236
+  and 216 to 229. The three-way form costs nothing.
 
-- **Maps,** surveyed on 2026-12-20 and larger than text: their design is MAPS.md, written the
-  same day, which answers what is left open below. What this document settles for them, and what
-  it left:
+Nothing of the library is open. **Maps** are designed in MAPS.md, which took the place of what
+was first set down here; what text settles for them stands: a `str` is a key by its contents, a
+slice is not a key (decision 16), and `StrMap` and `StrSet` are the plain map owning copies of
+its keys. The kits follow, as work and not as a question ("What must change").
 
-  - `HashMap[str, V]` is the plain map from text, a `str` being compared by `==`. `StrMap` and
-    `StrSet` stay for what they are for, owning their keys, as that one map with the keys copied
-    into blocks of its own; today they are a second table with no hash kept, one allocation a
-    key (PERFORMANCE.md, 9), and are most of the maps in use (141 of 142 outside `std`).
-  - A slice is not a key (decision 16). Bytes that are a key are a `str`.
-  - Which table: not decided, and for the design of maps. Measured below, two shapes fit two
-    kinds of work. Slots that hold key and value together, which is what `std` has, are best
-    where keys are mostly found, the work of a database's grouping and joining: ClickHouse's
-    table is of this kind, by linear probing, and DuckDB's keeps a byte or two of the hash in
-    the slot beside a pointer (<https://clickhouse.com/blog/hash-tables-in-clickhouse-and-zero-cost-abstractions.md>,
-    <https://duckdb.org/2022/03/07/aggregate-hashtable>; read as summaries). Groups under a word
-    of control bytes are best where keys are put in and looked for when absent, which is a table
-    of names. Games keep hash maps out of what runs every frame and go by index, as
-    `kit/ds/slotmap` does. Taking the overheads out of `std`'s is a gain either way.
-- The kits' signatures, which have not been gone over as `std`'s were.
+## Still to decide
+
+Nothing. What follows waits on other work, was handed on and decided since, or is to be
+measured. None of it is a question.
 
 **Waiting on the math work (ROADMAP.md, M390 and M393):**
 
@@ -572,27 +646,48 @@ Still open there:
   worth having for long scans (a search, checking UTF-8, counting lines) and adds nothing for
   short text, which is most of what is compared.
 
-**For the design of choices:**
+**Handed on to the design of choices, and decided there:**
 
 - Whether a choice may give its variants the text they are spelled as outside the program, so that
-  `Kind.parse` fits real keys.
+  `Kind.parse` fits real keys. Decided in REFLECT.md (decision 11): a text given to each variant where it is declared.
 
-**For the design of patterns, and shared with `std.reflect`'s:**
+**Handed on to the design of patterns and of `std.reflect`, and decided there:**
 
 - (Decided since, as decision 16: a slice is not compared, nor what holds one. `std.reflect`'s
   plan then has no step for a slice.)
-- Whether a text literal is a pattern, which reopens the ruling of 2026-12-15.
+- Whether a text literal is a pattern, which reopens the ruling of 2026-12-15. (Decided since:
+  it is. PATTERNS.md, decision 7.)
+- A `match` on text builds a table when compiling. Such tables are worked out today for every
+  program that imports their module, used or not (PERFORMANCE.md, 62), and more of them make
+  that worse: working out a constant only when it is used wants doing with or before patterns.
+  The table's cost in time to build and in the size of the program is to be measured with its
+  speed. (Decided since: a fixed value is worked out only if it is used. REFLECT.md, decision 9.)
 
 **To measure before any of it is built:**
 
 - How many places cross between text and bytes, counted by a compiler.
 
+## Put right after a review
+
+Astra read this document and MAPS.md on 2026-12-20. Each point was tried or read before it was
+taken up. For text, these held:
+
+- A literal given the type `[]u8` can be written into, and the program dies: decision 18.
+- The interface's `write` and `ByteBuf.write` do not agree, nor the `File.write` planned in
+  STD_NET_FILES.md, which was found there on 2026-12-21 after being reported as not found: the
+  interface's method is `write_some`.
+- The compiler running code itself has no zero after a literal: "What must change".
+- What `==` does with a run that holds itself, and with items it cannot compare: "Equality".
+- `io.Buffered.flush` loses what its writer did not take: a fault in `std` as it stands, logged
+  as BUGS.md 393.
+
+
 ## The order of the work
 
 1. This document.
 2. A survey of the library side, as this was surveyed, and its design.
-3. `std.reflect`'s redesign, given the three requirements.
-4. Pattern matching.
+3. `std.reflect`'s redesign, given the three requirements: REFLECT.md.
+4. Pattern matching: PATTERNS.md.
 
 Building follows the pointer work, which is in the same files.
 
@@ -876,6 +971,58 @@ one only behind a pointer, a function type or a slice (ROADMAP.md, M147, which d
 slice); an `snode` takes functions alone and is not wanted here. A generic `distinct` type is
 named twice over in a message (BUGS.md, 392).
 
+**What may be done through a view,** for decision 18. Tried on the compiler of 2026-12-20:
+
+- A parameter cannot be assigned: `n = 5`, `s = t`, and `p.x = 5` on a record given by value
+  are each refused.
+- `TABLE[0] = 5` on a `let` is refused, and each way round it is allowed: `bump(&a)`; a slice or
+  a row of it written; `let v = Vec.new(...)` then `v.push(1)`. A local is changed. A global,
+  and a literal, stop the program with an access violation.
+- A record of 16 numbers given by value and written through a slice of it inside the function:
+  the function saw 99 and the caller kept 1, whether the caller held a `var`, a `let` or a
+  global `let`. A view of a parameter does not reach back.
+- Run by the compiler, a write into a literal and a write to a global `let` through a slice are
+  each refused: "writes to a constant".
+- `fn shout(s: str) { s[0] = 72 }` on bytes that may be written: allowed, and they change. The
+  address of a byte of a `str`, then a write through it: allowed.
+- A `distinct` slice handed to a sort over `[]T` is refused today; a field of an item written
+  through it, and the address of an item, are allowed.
+
+Counted the same day over `std`, the kits, the examples and the tests (about 11,000 functions)
+and over Strata3D2 (about 1,900). "Written here" is an assignment through the parameter in the
+function's own body; "or handed on" adds those passed to a function of a name that somewhere
+writes its own, which is too many.
+
+| A parameter typed | All | Written here | Or handed on |
+| --- | --- | --- | --- |
+| `*T` | 7,804 | 1,904 (24%) | 3,983 (51%) |
+| `[]T` | 848 | 122 (14%) | 251 (29%) |
+| `^T` | 988 | 189 (19%) | 353 (35%) |
+| `str` | 1,386 | 0 | 189 (13%) |
+| All | 11,026 | 2,215 (20%) | 4,776 (43%) |
+| Strata3D2, all | 2,819 | 636 (22%) | 1,458 (51%) |
+
+- No function writes through a `str` parameter in its own body: none of 1,386 here, none of 244
+  in Strata3D2.
+- Of 25,110 `let` bindings in function bodies here, at most 137 have a method called on them
+  that writes its own value, 228 have their address taken and 130 their row; of 6,268 in
+  Strata3D2, 69 and 56. Most hold a pointer to something else, which is no fault. So the check
+  of `--debug` builds looks at about one `let` in a hundred.
+- Of 6,916 literals given to a parameter of text or bytes, 5,553 go where it is spelled `str`,
+  15 where every function of that name spells it `[]u8`, and 1,337 where functions of one name
+  differ.
+- A search for a literal handed to a function that writes into it found none: 72 calls matched
+  by name, and the 25 read were format texts and the like, only read.
+- 114 functions of 10,689 give back a slice or a text of the type they took: 99 text from text,
+  and the 15 slices are new output, not pieces. 24 interface methods and 242 parameters or
+  fields that are functions are where a worked-out check could not see.
+
+How others answer, in five ways. Nothing said of a view, and text that cannot be changed: Go,
+Odin. A mark on the type: C, C++, Zig, D. A mark on the parameter: C3 (`[in]`, `[out]` in a
+function's contract, having dropped `const` from its types), Ada, Nim's `var`. Worked out by the
+compiler: Nim's strict functions, which took seven years to reach a build. A rule for who may
+hold what at once: Rust, the only one that stops an owner writing under a view.
+
 **Wrong, and mended above:**
 
 - That Rust tries each arm of a `match` on text in turn, taken from a library's notes. Built with
@@ -901,6 +1048,24 @@ named twice over in a message (BUGS.md, 392).
   scratch folder and are not in the repository.
 
 ## Sources
+
+For decision 18:
+
+- Read in full: Russ Cox, "Evaluation of read-only slices", May 2013
+  (<https://docs.google.com/document/d/1-NzIYu0qnnsshMBpMPmuO21qd8unlimHgKjRD9qwp2A>): for, a
+  signature says what a call may change and `Write` takes a literal; against, a function giving
+  back a piece of its input must be written three times, a function value with the mark and one
+  without no longer match, and a view that is only read is not a thing that cannot change. His
+  answer was no.
+- Read in full: Andreas Rumpf, "Write tracking for Nim, part 2", August 2020
+  (<https://nim-lang.org/araq/writetracking_2.html>).
+- Read, the page cut short at its end: C3's "Contracts"
+  (<https://c3-lang.org/language-common/contracts/>). As summaries of searches: C3's "Changes
+  from C" (<https://c3-lang.org/faq/changesfromc>) and Odin's forum on its parameters.
+- From memory: C, C++, Zig, D, Ada, Rust; and that a literal is the read-only text type in Go,
+  Rust, Zig, D, C# and the rest, C alone letting one be written, which C++ took out in 2011.
+
+For the rest:
 
 Searched on 2026-12-20; see "Not checked" for how far each was read.
 
