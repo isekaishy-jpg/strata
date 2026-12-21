@@ -28,6 +28,8 @@ const FEEDING: usize = 6;
 /// Make choices of `f`'s branches where they should be: whether any was made.
 pub(crate) fn form_choices(f: &mut IrFn) -> bool {
     if !f.blocks.iter().any(|b| matches!(b.term, Terminator::Branch { .. })) {
+        // What an earlier pass chose is looked at again all the same.
+        and_or(f);
         return false;
     }
     let place: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
@@ -51,7 +53,54 @@ pub(crate) fn form_choices(f: &mut IrFn) -> bool {
         }
         any = true;
     }
+    and_or(f);
     any
+}
+
+/// A choice between two answers that are 1 or 0, where one way gives what settled it, is what `&&` and
+/// `||` make: `c ? x : c` (or `c ? x : 0`) is `c & x`, and `c ? c : x` (or `c ? 1 : x`) is `c | x`. No
+/// comparison is then made a value only to be tested again (TEXT.md).
+fn and_or(f: &mut IrFn) {
+    let truths = truths(f);
+    for b in &mut f.blocks {
+        // What each value holds where it was last written in this block, if a constant, and what it is
+        // a copy of.
+        let mut constant: HashMap<VReg, i64> = HashMap::new();
+        let mut copy_of: HashMap<VReg, VReg> = HashMap::new();
+        for ins in &mut b.instrs {
+            if let Instr::Select { dst, cond, yes, no } = *ins
+                && f.vreg_types[dst] == IrTy::I64
+                && truths.contains(&cond)
+            {
+                let is = |v: VReg| copy_of.get(&v).copied().unwrap_or(v);
+                let (yes, no) = (if is(yes) == is(cond) { cond } else { yes }, if is(no) == is(cond) { cond } else { no });
+                let found = match (constant.get(&yes), constant.get(&no)) {
+                    _ if no == cond && truths.contains(&yes) => Some((BinaryOp::BitAnd, yes)),
+                    _ if yes == cond && truths.contains(&no) => Some((BinaryOp::BitOr, no)),
+                    (_, Some(0)) if truths.contains(&yes) => Some((BinaryOp::BitAnd, yes)),
+                    (Some(1), _) if truths.contains(&no) => Some((BinaryOp::BitOr, no)),
+                    _ => None,
+                };
+                if let Some((op, other)) = found {
+                    *ins = Instr::BinOp { dst, op, lhs: cond, rhs: other, ty: IrTy::I64, signed: false };
+                }
+            }
+            if let Some(d) = instr_def(ins) {
+                constant.remove(&d);
+                copy_of.retain(|&k, &mut v| k != d && v != d);
+            }
+            match *ins {
+                Instr::ConstInt { dst, val } => {
+                    constant.insert(dst, val);
+                }
+                Instr::Copy { dst, src } => {
+                    let to = copy_of.get(&src).copied().unwrap_or(src);
+                    copy_of.insert(dst, to);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// What is known of a function's values before any choice is made.
@@ -76,7 +125,8 @@ fn truths(f: &IrFn) -> HashSet<VReg> {
             Instr::BinOp { op, .. } if is_comparison(op) => {}
             Instr::Math { op, .. } if op.asks() => {}
             Instr::UnOp { op: UnaryOp::Not, .. } | Instr::ConstInt { val: 0 | 1, .. } => {}
-            Instr::Copy { src, .. } => copied.push((d, src)),
+            // A truth cut to a byte is the same truth.
+            Instr::Copy { src, .. } | Instr::Trunc { src, size: crate::ir::MemSize::B1, signed: false, .. } => copied.push((d, src)),
             _ => {
                 not.insert(d);
             }

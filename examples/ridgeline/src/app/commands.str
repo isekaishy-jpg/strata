@@ -1,0 +1,335 @@
+//! Shared actions for keyboard shortcuts and pointer controls.
+use std.mem
+use std.path
+use kit.window.clipboard
+use kit.window.run
+use app.projects
+use model.tabs.Filter
+use model.tabs.View
+use model.workspace.Workspace
+use storage.files
+use ui.ids
+use views.preferences
+
+fn activate(w: *Workspace, target: ids.Target) {
+    let model = &w.current.model
+    match target {
+        ids.Target.Tab(n) => w.activate(n)
+        ids.Target.CloseTab(n) => w.close_tab(n)
+        ids.Target.Entry(n) => {
+            let item = w.tree.rows.get(n)
+            if item == null {
+                return
+            }
+            if item.folder {
+                w.tree.toggle(n)
+            } else if !item.empty {
+                w.open(item.full)
+            }
+        }
+        ids.Target.Section(n) => {
+            if n >= model.groups.len {
+                return
+            }
+            let group = &model.groups.slice()[n]
+            if w.current.mode == View.Document {
+                w.current.jump = group.start
+            } else {
+                w.current.scope = n
+                group.folded = false
+                w.current.scroll = 0
+            }
+        }
+        ids.Target.Row(n) => {
+            if n >= model.rows.len {
+                return
+            }
+            let row = &model.rows.slice()[n]
+            row.expanded = !row.expanded
+        }
+        ids.Target.Source(n) => {
+            if n >= model.rows.len {
+                return
+            }
+            w.mode_to(View.Document)
+            w.current.jump = n
+        }
+        ids.Target.Symbol(n) => {
+            let symbol = w.current.lex.names.get(n)
+            if symbol != null {
+                w.goto_code(symbol.line)
+            }
+        }
+        ids.Target.Link(n) => {
+            let row = model.rows.get(n)
+            if row == null || row.link.len == 0 {
+                return
+            }
+            var tmp = mem.Arena.new(&mem.heap)
+            defer tmp.destroy()
+            w.open(path.join(path.dirname(w.current.road), row.link, &tmp))
+        }
+        ids.Target.Fold(n) => {
+            if n >= model.groups.len {
+                return
+            }
+            let group = &model.groups.slice()[n]
+            group.folded = !group.folded
+        }
+        ids.Target.Copy(n) => {
+            let row = model.rows.get(n)
+            if row == null {
+                return
+            }
+            if clipboard.write(w.hwnd, row.raw) {
+                w.note("Copied Markdown line")
+            } else {
+                w.note("Clipboard unavailable")
+            }
+        }
+    }
+}
+
+up fn action(w: *Workspace, id: i64, a: *run.App) {
+    let target = ids.target(id)
+    if target != null {
+        activate(w, target)
+        return
+    }
+    let view = View.from(id)
+    let filter = Filter.from(id)
+    if id >= ids.PREFS && id < 600 {
+        preferences.setting(w, id)
+    } else if id == ids.CLOSE {
+        a.request_close(w.id)
+    } else if id == ids.MINIMIZE {
+        a.minimize(w.id)
+    } else if id == ids.MAXIMIZE {
+        if a.is_maximized(w.id) {
+            a.restore(w.id)
+        } else {
+            a.maximize(w.id)
+        }
+    } else if id == ids.THEME {
+        if w.current.mode == View.Code {
+            w.code_dark = !w.code_dark
+            loop tab in w.tabs.slice() {
+                tab.lex.revision = -1
+            }
+        } else {
+            w.reader_dark = !w.reader_dark
+        }
+        w.apply_theme()
+    } else if id == ids.OPEN || id == ids.WELCOME_FILE {
+        var tmp = mem.Arena.new(&mem.heap)
+        defer tmp.destroy()
+        let file = w.dialogs.file(w.hwnd, path.join(w.tree.root, "open", &tmp), false, false, &tmp)
+        if file.len > 0 {
+            w.open(file)
+        }
+    } else if id == ids.SAVE || id == ids.SAVE_AS {
+        w.save(id == ids.SAVE_AS)
+    } else if id == ids.NEW || id == ids.TAB_NEW {
+        w.new_buffer(false)
+    } else if id == ids.CHOOSE || id == ids.TREE_CHOOSE || id == ids.WELCOME_FOLDER {
+        projects.choose_folder(w)
+    } else if id >= ids.FILTER_FILES && id < ids.FILTER_FILES + 3 {
+        w.file_filter = id - ids.FILTER_FILES
+        w.tree.scroll = 0
+    } else if id == ids.PARENT {
+        projects.folder(w, path.dirname(w.tree.root), true, true)
+    } else if id == ids.RESCAN {
+        if w.tree.load(w.tree.root) {
+            w.note("Files refreshed")
+        } else {
+            w.note("Folder unavailable")
+        }
+    } else if id == ids.FILES || id == ids.OUTLINE {
+        w.browse = id == ids.FILES || w.index < 0
+    } else if id == ids.LEFT_TABS {
+        w.tab_first -= 1
+    } else if id == ids.RIGHT_TABS {
+        w.tab_first += 1
+    } else if id == ids.REFRESH || id == ids.OUTLINE_REFRESH {
+        if w.current.mode != View.Code {
+            if !w.sync_road(w.current.road, true) {
+                w.note("File unavailable")
+            }
+        } else if w.current.file.len > 0 {
+            if w.allow_replace() {
+                var tmp = mem.Arena.new(&mem.heap)
+                defer tmp.destroy()
+                let stamp = files.modified(w.current.file)
+                let data = files.read(w.current.file, &tmp)
+                if data == null || stamp != files.modified(w.current.file) || !w.reload_source(data) {
+                    w.note("File unavailable")
+                } else {
+                    w.current.code_stamp = stamp
+                }
+            }
+        }
+    } else if id == ids.FIND || id == ids.PREV {
+        w.find(id == ids.PREV)
+    } else if id == ids.CLEAR {
+        w.clear_search()
+        if w.current.mode == View.Code {
+            w.current.view.focus()
+        }
+    } else if view != null {
+        w.switch_kind(view)
+    } else if (id == ids.NEXT || id == ids.TREE_NEXT) && w.current.model.first >= 0 {
+        w.mode_to(View.Milestones)
+        w.current.filter = Filter.Open
+        w.current.scope = -1
+        w.current.scroll = 0
+        let row = &w.current.model.rows.slice()[w.current.model.first]
+        w.current.model.groups.slice()[row.group].folded = false
+        row.expanded = true
+    } else if id == ids.LOG {
+        w.current.jump = w.current.model.log
+        w.current.side_scroll = w.current.side_max
+    } else if filter != null {
+        w.current.filter = filter
+        w.current.scroll = 0
+        w.current.side_scroll = 0
+    } else if id == ids.RESET || id == ids.SHOW_ALL {
+        w.current.scope = -1
+        w.current.scroll = 0
+        if id == ids.SHOW_ALL {
+            w.clear_search()
+            w.current.filter = Filter.All
+        }
+    }
+}
+
+test use model.workspace
+test use testing.test_support
+
+test "commands from the tree, outline and toolbar share one active tab" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let road = path.join(dir, "guide.md", &w.settings)
+    let code = path.join(dir, "demo.str", &w.settings)
+    assert(files.commit(road, "## Week\n- [ ] Build (demo.str)\n- [x] Read", -1))
+    assert(files.commit(code, "fn example() {}", -1))
+    assert(w.tree.load(dir))
+    action(&w, ids.ENTRY, app)
+    assert(w.index == 0 && w.current.model.total == 2)
+    action(&w, ids.OUTLINE, app)
+    action(&w, ids.FOLD + 1, app)
+    assert(!w.browse && w.current.model.groups.slice()[1].folded)
+    action(&w, ids.SECTION + 1, app)
+    assert(w.current.scope == 1 && !w.current.model.groups.slice()[1].folded)
+    action(&w, Filter.Done as i64, app)
+    assert(w.current.filter == Filter.Done)
+    action(&w, ids.SHOW_ALL, app)
+    assert(w.current.scope == -1 && w.current.filter == Filter.All)
+    action(&w, ids.ROW + 1, app)
+    assert(w.current.model.rows.slice()[1].expanded)
+    action(&w, ids.SOURCE + 1, app)
+    assert(w.current.mode == View.Document && w.current.jump == 1)
+    action(&w, ids.NEXT, app)
+    assert(w.current.mode == View.Milestones && w.current.filter == Filter.Open)
+    action(&w, ids.LINK + 1, app)
+    assert(w.index == 1 && w.current.mode == View.Code)
+    action(&w, ids.SYMBOL, app)
+    action(&w, ids.THEME, app)
+    assert(!w.code_dark)
+    action(&w, View.Document as i64, app)
+    assert(w.index == 0 && w.current.mode == View.Document)
+    action(&w, ids.TAB_OPEN + 1, app)
+    assert(w.index == 1)
+    action(&w, ids.TAB_CLOSE + 1, app)
+    action(&w, ids.FILES, app)
+    action(&w, ids.FILTER_FILES + 2, app)
+    assert(w.browse && w.file_filter == 2 && w.tabs.len == 1 && w.index == 0)
+}
+
+test "stale hit targets are harmless after every tab closes" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    let ranges = [
+        ids.TAB_OPEN, ids.TAB_CLOSE, ids.ENTRY, ids.SECTION, ids.ROW, ids.SOURCE, ids.SYMBOL,
+        ids.LINK, ids.FOLD, ids.COPY,
+    ]
+    loop base in ranges[0..ranges.len] {
+        action(&w, base + 20, app)
+    }
+    assert(w.tabs.len == 0 && w.index == -1 && w.current == w.blank)
+}
+
+test use std.fs
+test use std.str as s
+
+test fn open_demo(hwnd: ?*u8, start: str, save: bool, code: bool, a: mem.Allocator) -> str {
+    return path.join(path.dirname(start), if save { "saved.str" } else { "demo.str" }, a)
+}
+
+test fn choose_child(hwnd: ?*u8, start: str, a: mem.Allocator) -> str {
+    return path.join(start, "child", a)
+}
+
+test "open and save commands route through folder choices, manual reload and tab controls" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let child = path.join(dir, "child", &w.settings)
+    let name = path.join(dir, "demo.str", &w.settings)
+    let doc = path.join(dir, "read.md", &w.settings)
+    assert(fs.mkdir(child))
+    assert(files.commit(name, "abc", -1) && files.commit(doc, "# Progress Log\ntext", -1))
+    projects.folder(&w, dir, false, true)
+    w.dialogs.file = open_demo
+    w.dialogs.folder = choose_child
+    action(&w, ids.LOG, app)
+    assert(w.current.jump == 0)
+    action(&w, ids.THEME, app)
+    assert(w.reader_dark)
+    action(&w, ids.ENTRY + 1, app)
+    assert(w.tree.rows.slice()[1].expanded)
+    action(&w, ids.SECTION + 1, app)
+    assert(w.current.jump == 0)
+    action(&w, ids.REFRESH, app)
+    assert(!w.current.pause)
+    fs.delete_file(doc)
+    action(&w, ids.REFRESH, app)
+    assert(w.current.pause && s.eq(w.message, "File unavailable"))
+    action(&w, ids.OPEN, app)
+    assert(w.index == 1 && s.eq(w.current.file, name))
+    assert(files.commit(name, "second", files.modified(name)))
+    action(&w, ids.REFRESH, app)
+    assert(s.eq(w.current.baseline, "second"))
+    w.current.query = "sec"
+    action(&w, ids.FIND, app)
+    assert(w.current.hit == 0)
+    action(&w, ids.CLEAR, app)
+    assert(w.current.query.len == 0 && w.current.view.focused)
+    action(&w, ids.SAVE_AS, app)
+    assert(s.eq(path.basename(w.current.file), "saved.str"))
+    fs.delete_file(w.current.file)
+    action(&w, ids.OUTLINE_REFRESH, app)
+    assert(s.eq(w.message, "File unavailable"))
+    action(&w, ids.RIGHT_TABS, app)
+    assert(w.tab_first == 1)
+    action(&w, ids.LEFT_TABS, app)
+    assert(w.tab_first == 0)
+    action(&w, ids.CHOOSE, app)
+    assert(s.eq(w.tree.root, child))
+    action(&w, ids.PARENT, app)
+    assert(s.eq(w.tree.root, dir))
+}

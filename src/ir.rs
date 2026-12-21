@@ -239,6 +239,8 @@ pub enum MathOp {
     DivWide,
     /// The eight bytes in the opposite order.
     Swap,
+    /// `~a & b`, one instruction (`andn`). Formed by the optimizer alone (`opt::and_not`).
+    AndNot,
     /// Whether `a + b`, `a - b` or `a * b` does not fit an `i64`, and whether `a * b` does not fit a
     /// `u64`: 1 or 0.
     AddOver,
@@ -258,7 +260,7 @@ impl MathOp {
     pub fn takes(self) -> usize {
         match self {
             MathOp::Fma | MathOp::DivWide | MathOp::Carry | MathOp::Borrow => 3,
-            MathOp::CopySign | MathOp::MulHigh | MathOp::MulHighSigned | MathOp::Sum | MathOp::Low => 2,
+            MathOp::CopySign | MathOp::MulHigh | MathOp::MulHighSigned | MathOp::Sum | MathOp::Low | MathOp::AndNot => 2,
             MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned => 2,
             _ => 1,
         }

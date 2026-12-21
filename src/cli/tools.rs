@@ -93,7 +93,9 @@ pub(super) fn fmt(inv: &Invocation) -> Outcome {
             }
             Err(failure) => return Err(failure),
         };
-        let same = src.replace("\r\n", "\n") == formatted;
+        // Line ends are not compared: the formatter writes `\n`, and keeps a raw string's bytes as
+        // they are, `\r\n` among them (bug 397).
+        let same = src.replace("\r\n", "\n") == formatted.replace("\r\n", "\n");
         if inv.flag("--check") {
             if !same {
                 wanting += 1;

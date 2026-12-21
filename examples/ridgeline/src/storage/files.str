@@ -1,0 +1,168 @@
+//! File dialogs, UTF-8 checks and staged writes for local files.
+use std.fs
+use std.mem
+use std.path
+use std.str as s
+use std.utf8
+use std.windows.Win32.Storage.FileSystem as win
+use std.windows.Win32.UI.Controls.Dialogs as dlg
+use std.windows.Win32.UI.WindowsAndMessaging as wm
+
+up fn dialog(h: ?*u8, msg: str, flags: u32) -> i32 {
+    let body = mem.wide_temp(msg)
+    let title = mem.wide_temp("Ridgeline")
+    defer mem.free_temp(body as ?^u8)
+    defer mem.free_temp(title as ?^u8)
+    return wm.MessageBoxW(h, body, title, flags)
+}
+
+up fn choose(h: ?*u8, current: str, save: bool, code: bool, a: mem.Allocator) -> str {
+    var name: [32768]u16 = [0; 32768]
+    var filter: [192]u16 = [0; 192]
+    let opts = if save { "Strata source|*.str|All files|*.*||" } else { "Markdown and Strata|*.md;*.markdown;*.mdown;*.mdx;*.txt;*.str|Strata source|*.str|Markdown|*.md;*.markdown;*.mdown;*.mdx;*.txt|All files|*.*||" }
+    loop i in 0..opts.len {
+        if opts[i] != '|' {
+            filter[i] = opts[i] as u16
+        }
+    }
+    let dir = mem.wide_temp(path.dirname(current))
+    defer mem.free_temp(dir as ?^u8)
+    let ext = mem.wide_temp("str")
+    defer mem.free_temp(ext as ?^u8)
+    var req = dlg.OPENFILENAMEW {
+        lStructSize: sizeof(dlg.OPENFILENAMEW) as u32,
+        hwndOwner: h,
+        lpstrFilter: ^filter[0],
+        nFilterIndex: if code && !save { 2 as u32 } else { 1 as u32 },
+        lpstrFile: ^name[0],
+        nMaxFile: 32768,
+        Flags: 0x8180C,
+        lpstrInitialDir: dir,
+    }
+    if save {
+        req.Flags = 0x8080E
+        req.lpstrDefExt = ext
+        if dlg.GetSaveFileNameW(&req) == 0 {
+            return ""
+        }
+    } else if dlg.GetOpenFileNameW(&req) == 0 {
+        return ""
+    }
+    return mem.utf8_from_wide(^name[0], -1, a)
+}
+
+up fn modified(file: str) -> i64 {
+    return fs.modified(file) catch {
+        return -1
+    }
+}
+
+up let MAX_BYTES: i64 = 8388608
+
+// The caller owns the arena, including bytes rejected by validation.
+up fn read(file: str, a: mem.Allocator) -> ?str {
+    let n = fs.file_size(file) catch {
+        return null
+    }
+    if n > MAX_BYTES {
+        return null
+    }
+    let data = fs.read_file(file, a) catch {
+        return null
+    }
+    if !utf8.is_valid(data) || s.contains(data, "\0") || data.len != n {
+        return null
+    }
+    return data
+}
+
+up fn unmark(data: str) -> str {
+    return if s.starts_with(data, "﻿") { data[3..data.len] } else { data }
+}
+
+// Stage and verify beside the destination before replacing it in one rename.
+up fn commit(file: str, data: str, expected: i64) -> bool {
+    var tmp = mem.Arena.new(&mem.heap)
+    defer tmp.destroy()
+    let dir = mem.wide_temp(path.dirname(file))
+    let prefix = mem.wide_temp("rdg")
+    let dest = mem.wide_temp(file)
+    defer mem.free_temp(dir as ?^u8)
+    defer mem.free_temp(prefix as ?^u8)
+    defer mem.free_temp(dest as ?^u8)
+    var name: [32768]u16 = [0; 32768]
+    if win.GetTempFileNameW(dir, prefix, 0, ^name[0]) == 0 {
+        return false
+    }
+    let temp = mem.utf8_from_wide(^name[0], -1, &tmp)
+    var moved = false
+    defer {
+        if !moved {
+            fs.delete_file(temp)
+        }
+    }
+    let n = fs.write_file(temp, data) catch {
+        return false
+    }
+    let check = fs.read_file(temp, &tmp) catch {
+        return false
+    }
+    if n != data.len || !s.eq(check, data) || modified(file) != expected {
+        return false
+    }
+    var flags = win.MOVEFILE_WRITE_THROUGH
+    if expected != -1 {
+        flags = flags | win.MOVEFILE_REPLACE_EXISTING
+    }
+    moved = win.MoveFileExW(^name[0], dest, flags) != 0
+    return moved
+}
+
+up fn fits_source(bytes: i64, bom: bool) -> bool {
+    return bytes >= 0 && bytes <= (if bom { MAX_BYTES - 3 } else { MAX_BYTES })
+}
+
+test "an eight MiB saved source remains readable with or without its byte order mark" {
+    assert(fits_source(8388608, false) && fits_source(8388605, true))
+    assert(!fits_source(8388606, true) && !fits_source(8388609, false))
+}
+
+test use testing.test_support
+
+test "staged save refuses stale versions and cleans staging files" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let dir = test_support.directory(&arena)
+    defer test_support.remove(dir, &arena)
+    let name = path.join(dir, "draft Ω.str", &arena)
+    assert(commit(name, "one", -1))
+    let stamp = modified(name)
+    assert(stamp != -1)
+    assert(!commit(name, "stale", -1))
+    assert(!commit(name, "stale", stamp + 1))
+    let before = read(name, &arena)
+    assert(before != null && s.eq(before, "one"))
+    assert(commit(name, "two", stamp))
+    let after = read(name, &arena)
+    assert(after != null && s.eq(after, "two"))
+    let entries = fs.list_dir(dir, &arena) catch {
+        panic("cannot list staging directory")
+    }
+    assert(entries.len == 1)
+}
+
+test "reader distinguishes empty text, absent files, binary and malformed UTF-8" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let scratch = test_support.directory(&arena)
+    defer test_support.remove(scratch, &arena)
+    let name = path.join(scratch, "input.md", &arena)
+    assert(read(name, &arena) == null)
+    assert(commit(name, "", -1))
+    let empty = read(name, &arena)
+    assert(empty != null && empty.len == 0)
+    assert(commit(name, "a\0b", modified(name)))
+    assert(read(name, &arena) == null)
+    assert(commit(name, "\xff", modified(name)))
+    assert(read(name, &arena) == null)
+}

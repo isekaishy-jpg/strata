@@ -1,0 +1,360 @@
+//! A tolerant scanner for unfinished Strata source. All offsets are UTF-8 bytes.
+use std.mem
+use std.str as s
+use std.vec
+use kit.text.font
+use ui.palette
+
+up type Symbol = {
+    name: str,
+    line: i64,
+    kind: str,
+}
+
+up type Syntax = {
+    paint: vec.Vec[font.PaintSpan] = vec.Vec.new[font.PaintSpan](&mem.heap),
+    names: vec.Vec[Symbol] = vec.Vec.new[Symbol](&mem.heap),
+    starts: vec.Vec[i64] = vec.Vec.new[i64](&mem.heap),
+    revision: i64 = -1,
+}
+
+up fn Syntax.free(self: *Syntax) {
+    self.paint.free()
+    self.names.free()
+    self.starts.free()
+}
+
+up fn Syntax.line(self: *Syntax, byte: i64) -> i64 {
+    var lo: i64 = 0
+    var hi = self.starts.len
+    loop lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if self.starts.slice()[mid] <= byte {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+fn listed(word: str, choices: str) -> bool {
+    loop v in s.split(choices, " ") {
+        if s.eq(word, v) {
+            return true
+        }
+    }
+    return false
+}
+
+fn string_end(text: str, quote: i64, hashes: i64) -> i64 {
+    var i = quote + 1
+    loop i < text.len {
+        let c = text[i]
+        i += 1
+        if hashes < 0 && c == '\\' && i < text.len {
+            i += 1
+            continue
+        }
+        if c == text[quote] {
+            if hashes < 0 {
+                return i
+            }
+            var n: i64 = 0
+            loop n < hashes && i < text.len && text[i] == '#' {
+                n += 1
+                i += 1
+            }
+            if n == hashes {
+                return i
+            }
+        }
+        if hashes < 0 && c == 10 {
+            break
+        }
+    }
+    return i
+}
+
+fn digits(text: str, start: i64) -> i64 {
+    var i = start
+    loop i < text.len && (s.is_digit(text[i]) || text[i] == '_') {
+        i += 1
+    }
+    return i
+}
+
+// A sign belongs to a decimal exponent only when followed by a digit.
+// In particular the 'e' in 0x1e-8 is a hex digit.
+fn number_end(text: str, start: i64) -> i64 {
+    var i = digits(text, start)
+    if i + 1 < text.len && text[i] == '.' && s.is_digit(text[i + 1]) {
+        i = digits(text, i + 1)
+    }
+    if i < text.len && (text[i] == 'e' || text[i] == 'E') {
+        var exponent = i + 1
+        if exponent < text.len && (text[exponent] == '+' || text[exponent] == '-') {
+            exponent += 1
+        }
+        if exponent < text.len && s.is_digit(text[exponent]) {
+            i = digits(text, exponent)
+        }
+    }
+    // Include base-prefixed digits and numeric suffixes.
+    loop i < text.len && s.is_ident(text[i]) {
+        i += 1
+    }
+    return i
+}
+
+type Context =
+    | Plain
+    | TypeName
+    | Layout
+    | External
+
+up fn Syntax.scan(self: *Syntax, text: str, ink: palette.Ink, rev: i64) {
+    self.paint.clear()
+    self.names.clear()
+    self.starts.clear()
+    self.starts.push(0)
+    var context = Context.Plain
+    var i: i64 = 0
+    loop i < text.len {
+        let from = i
+        let c = text[i]
+        let next: u8 = if i + 1 < text.len { text[i + 1] } else { 0 }
+        var color: u32 = 0
+        i += 1
+        var quote = i
+        if c == 'r' {
+            loop quote < text.len && text[quote] == '#' {
+                quote += 1
+            }
+        }
+        let previous = context
+        let comment = c == '/' && (next == '/' || next == '*')
+        if !comment && c > 32 {
+            context = Context.Plain
+            if previous == Context.TypeName && c == '=' {
+                context = Context.Layout
+            } else if previous == Context.External && c == '"' {
+                context = Context.External
+            }
+        }
+        if c == '/' && next == '/' {
+            loop i < text.len && text[i] != 10 {
+                i += 1
+            }
+            color = ink.comment
+        } else if c == '/' && next == '*' {
+            var depth: i64 = 1
+            i += 1
+            loop i < text.len && depth > 0 {
+                if i + 1 < text.len && text[i] == '*' && text[i + 1] == '/' {
+                    depth -= 1
+                    i += 2
+                } else if i + 1 < text.len && text[i] == '/' && text[i + 1] == '*' {
+                    depth += 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            color = ink.comment
+        } else if c == 'r' && quote < text.len && text[quote] == '"' {
+            i = string_end(text, quote, quote - from - 1)
+            color = ink.literal
+        } else if c == 39 && s.is_ident_start(next) && (i + 1 >= text.len || text[i + 1] != 39) {
+            loop i < text.len && s.is_ident(text[i]) {
+                i += 1
+            }
+            color = ink.function
+        } else if c == '"' || c == 39 {
+            i = string_end(text, from, -1)
+            color = ink.literal
+        } else if s.is_digit(c) {
+            i = number_end(text, from)
+            color = ink.number
+        } else if s.is_ident_start(c) {
+            loop i < text.len && s.is_ident(text[i]) {
+                i += 1
+            }
+            let word = text[from..i]
+            var k = i
+            loop k < text.len && (text[k] == 32 || text[k] == 9) {
+                k += 1
+            }
+            if s.eq(word, "type") {
+                context = Context.TypeName
+            } else if s.eq(word, "extern") {
+                context = Context.External
+            } else if previous == Context.TypeName {
+                context = Context.TypeName
+            }
+            if previous == Context.Layout && listed(word, "packed align") {
+                color = ink.keyword
+                if s.eq(word, "packed") {
+                    context = Context.Layout
+                }
+            } else if previous == Context.External && listed(word, "win64 com") {
+                color = ink.keyword
+            } else if listed(
+                word,
+                "up use extern fn type let var threadlocal if else loop in match defer errdefer return break continue try catch ok err as test interface distinct comptime snode union alignof sizeof offsetof unreachable panic assert",
+            ) {
+                color = ink.keyword
+                if k < text.len && ((listed(word, "fn type") && s.is_ident_start(text[k])) || (s.eq(word, "test") && text[k] == '"')) {
+                    var end = k
+                    if text[k] == '"' {
+                        end = string_end(text, k, -1)
+                    } else {
+                        loop end < text.len && (s.is_ident(text[end]) || text[end] == '.') {
+                            end += 1
+                        }
+                    }
+                    self.names.push(Symbol {
+                        name: text[k..end],
+                        kind: word,
+                        line: self.starts.len - 1,
+                    })
+                }
+            } else if listed(word, "true false null") {
+                color = ink.number
+            } else if listed(word, "i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 str bool void never") || (c >= 'A' && c <= 'Z') {
+                color = ink.typ
+            } else if k < text.len && (text[k] == '(' || text[k] == '[') {
+                color = ink.function
+            }
+        }
+        loop j in from..i {
+            if text[j] == 10 {
+                self.starts.push(j + 1)
+            }
+        }
+        if color != 0 {
+            self.paint.push(font.PaintSpan { start: from, end: i, rgb: color })
+        }
+    }
+    self.revision = rev
+}
+
+// Measure one level per configured tab stop or hard tab. A blank line joins its neighbors.
+fn Syntax.indent(self: *Syntax, text: str, line: i64, step: i32) -> i32 {
+    if line < 0 || line >= self.starts.len {
+        return 0
+    }
+    var i = self.starts.slice()[line]
+    var column: i32 = 0
+    loop i < text.len && column < 1024 {
+        if text[i] == 32 {
+            column += 1
+        } else if text[i] == 9 {
+            column += step - column % step
+        } else if text[i] == 10 || text[i] == 13 {
+            return -1
+        } else {
+            break
+        }
+        i += 1
+    }
+    if i == text.len {
+        return -1
+    }
+    return column / step
+}
+
+up fn Syntax.level(self: *Syntax, text: str, line: i64, step: i32) -> i32 {
+    if step <= 0 {
+        return 0
+    }
+    let own = self.indent(text, line, step)
+    if own >= 0 {
+        return own
+    }
+    var before: i32 = -1
+    var after: i32 = -1
+    loop d in 1..65 {
+        if before < 0 {
+            before = self.indent(text, line - d, step)
+        }
+        if after < 0 {
+            after = self.indent(text, line + d, step)
+        }
+        if before >= 0 && after >= 0 {
+            return if before < after { before } else { after }
+        }
+    }
+    return 0
+}
+
+test "raw strings, comments, functions, literals and UTF-8" {
+    var h = Syntax {  }
+    defer h.free()
+    let src = "/* fn hidden() */\nup fn Demo.tested(a: i64) -> str {\n  return r#\"🌲 // hi\"#\n}\n"
+    h.scan(src, palette.Ink { comment: 1, keyword: 2, literal: 3, typ: 4, function: 5 }, 0)
+    assert(h.names.len == 1 && s.eq(h.names.slice()[0].name, "Demo.tested"))
+    assert(h.line(src.len) == 4 && h.names.slice()[0].line == 1)
+    assert(h.paint.slice()[h.paint.len - 1].rgb == 3)
+}
+
+test "test-only imports do not appear as test cases" {
+    var h = Syntax {  }
+    defer h.free()
+    h.scan("test use std.testing\ntest \"one\" {}\n", palette.Ink {  }, 0)
+    assert(h.names.len == 1 && h.names.slice()[0].line == 1)
+}
+
+test "nested guides bridge blank lines only inside a block" {
+    let text = "fn test() {\n    loop {\n        a()\n\n\t\tb()\n\n    }\n}\n"
+    var lex = Syntax {  }
+    defer lex.free()
+    lex.scan(text, palette.Ink {  }, 0)
+    assert(lex.level(text, 2, 2) == 4 && lex.level(text, 2, 8) == 1)
+    assert(lex.level(text, 0, 4) == 0)
+    assert(lex.level(text, 1, 4) == 1)
+    assert(lex.level(text, 3, 4) == 2)
+    assert(lex.level(text, 5, 4) == 1)
+    assert(lex.level(text, 7, 4) == 0)
+}
+
+test "layout and ABI keywords depend on declaration context" {
+    var h = Syntax {  }
+    defer h.free()
+    let src = "type Pair = /* gap */ packed { a: u8 }\ntype V = align(16) { lo: u64 }\ntype A = extern win64 fn(i64) -> i64\ntype B = extern com fn(*u8) -> i64"
+    h.scan(src, palette.Ink { keyword: 1, function: 2 }, 1)
+    var hits: i64 = 0
+    loop span in h.paint.slice() {
+        if listed(src[span.start..span.end], "packed align win64 com") {
+            assert(span.rgb == 1)
+            hits += 1
+        }
+    }
+    assert(hits == 4)
+    h.scan("let packed = align(win64, com)", palette.Ink { keyword: 1, function: 2 }, 2)
+    assert(h.paint.len == 2 && h.paint.slice()[1].rgb == 2)
+}
+
+test "signed exponents stay whole while subtraction stays separate" {
+    var h = Syntax {  }
+    defer h.free()
+    let src = "1e-8 2.5e+3 1-8 0x1e-8 4E-2 1e+"
+    h.scan(src, palette.Ink { number: 1 }, 0)
+    let expected = ["1e-8", "2.5e+3", "1", "8", "0x1e", "8", "4E-2", "1e"]
+    assert(h.paint.len == expected.len)
+    loop i in 0..h.paint.len {
+        let span = h.paint.slice()[i]
+        assert(s.eq(src[span.start..span.end], expected[i]))
+    }
+}
+
+test "unfinished strings recover at the newline and nested comments hide false declarations" {
+    var h = Syntax {  }
+    defer h.free()
+    let text = "/* outer /* fn hidden() */ more */\nlet a = \"hello\\\"there\"\nlet b = \"unclosed\nfn visible() {}\n'looping\nextern \"demo.dll\" win64 fn call()\n    "
+    h.scan(text, palette.Ink { keyword: 1, literal: 2, comment: 3, function: 4 }, 2)
+    assert(h.names.len == 2 && s.eq(h.names.slice()[0].name, "visible"))
+    assert(h.names.slice()[0].line == 3 && s.eq(h.names.slice()[1].name, "call"))
+    assert(h.level(text, 6, 4) == 0 && h.level(text, 1, 0) == 0)
+    assert(string_end("\"incomplete", 0, -1) == 11)
+}

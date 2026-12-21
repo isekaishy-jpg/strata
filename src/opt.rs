@@ -74,6 +74,7 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
         addresses_beside_uses(f);
         constants_before_loads(f);
         crate::joined::pair_products(f);
+        and_not(f);
         crate::flags::use_flags(f);
         // The comparisons an addition's carry has taken in.
         dce_fn(f);
@@ -248,6 +249,34 @@ fn reads_beside_changes(f: &mut IrFn, only_answers: &dyn Fn(FnId) -> bool) {
             if between.iter().any(|i| !i.is_mark()) && between.iter().all(stays) {
                 let ins = bb.instrs.remove(at);
                 bb.instrs.insert(to - 1, ins);
+            }
+        }
+    }
+}
+
+/// `~a & b` as the one instruction that works it out (TEXT.md), where `~a` is wanted for nothing else:
+/// what turned it over is then read by nothing, and goes.
+fn and_not(f: &mut IrFn) {
+    let (defs, uses) = (count_defs(f), crate::codegen::emit::count_uses(f));
+    for bb in &mut f.blocks {
+        // What each value turned over in this block is.
+        let mut turned: HashMap<VReg, VReg> = HashMap::new();
+        for ins in bb.instrs.iter_mut() {
+            match *ins {
+                Instr::UnOp { dst, op: UnaryOp::BitNot, src, ty: IrTy::I64 } if defs[dst] == 1 && uses[dst] == 1 && defs[src] == 1 => {
+                    turned.insert(dst, src);
+                }
+                Instr::BinOp { dst, op: BinaryOp::BitAnd, lhs, rhs, ty: IrTy::I64, .. } => {
+                    let found = match (turned.get(&lhs), turned.get(&rhs)) {
+                        (Some(&a), _) => Some((a, rhs)),
+                        (_, Some(&a)) => Some((a, lhs)),
+                        _ => None,
+                    };
+                    if let Some((a, b)) = found {
+                        *ins = Instr::Math { dst, op: MathOp::AndNot, args: [a, b, a], ty: IrTy::I64 };
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -5138,7 +5167,9 @@ fn remove_overwritten_zeroing(f: &mut IrFn, def_count: &[usize]) {
 }
 
 fn is_worth_hoisting(ins: &Instr) -> bool {
-    matches!(
+    // A constant too wide for an instruction to hold takes one of its own, ten bytes (TEXT.md); where
+    // no register is left for it, the emitter makes it where it is used, as it would have.
+    matches!(ins, Instr::ConstInt { val, .. } if i32::try_from(*val).is_err()) || matches!(
         ins,
         Instr::BinOp { op, .. } if !matches!(op, BinaryOp::Div | BinaryOp::Mod)
     ) || matches!(ins, Instr::Math { op, .. } if *op != MathOp::DivWide) || matches!(

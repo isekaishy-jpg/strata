@@ -1,0 +1,347 @@
+//! One paint pass. All frame-local allocations expire on the next paint.
+use std.mem
+use kit.text.font
+use kit.ui.workbench as ui
+use kit.window.run
+use model.tabs.View
+use model.workspace.Workspace
+use ui.geometry.logical
+use ui.ids
+use ui.widgets
+use views.editor
+use views.preferences
+use views.reader
+use views.sidebar
+use views.toolbar
+
+up fn paint(w: *Workspace, target: run.PaintCanvas) {
+    let p = &w.p
+    let scaled = p.scale != target.scale
+    if scaled {
+        loop i in 0..w.tabs.len {
+            w.tabs.slice()[i].model.width = 0
+        }
+    }
+    if !p.begin(target) {
+        return
+    }
+    if scaled {
+        p.title.load(p.surface.dc, font.Spec { size: 32.0, weight: 700 }, p.scale)
+        p.strong.load(p.surface.dc, font.Spec { size: 14.0, weight: 600 }, p.scale)
+        p.code.load(p.surface.dc, font.Spec { family: "Consolas", size: 16.0 }, p.scale)
+    }
+    if scaled || w.loaded_size != w.options.size {
+        loop i in 0..w.tabs.len {
+            let tab = w.tabs.slice()[i]
+            if tab.mode == View.Code {
+                tab.position_pending = true
+                tab.view.invalidate()
+            }
+        }
+        if w.editor_font.load(
+            p.surface.dc,
+            font.Spec { family: "Consolas", size: w.options.size as f64 },
+            p.scale,
+        ) {
+            w.loaded_size = w.options.size
+            var measurement = font.Line.new(&mem.heap)
+            defer measurement.free()
+            if measurement.shape(
+                p.surface.dc,
+                &w.editor_font,
+                "0000000000000000000000000000000000000000",
+                font.Direction.LeftToRight,
+            ) {
+                w.measure = logical(measurement.width, p.scale)
+            }
+        }
+    }
+    w.tmp.reset()
+    w.buttons.clear()
+    w.width = logical(target.width, p.scale)
+    w.height = logical(target.height, p.scale)
+    let wide = w.width >= 1040
+    w.side = if wide { 255 as i32 } else { 202 as i32 }
+    w.left = w.side + (if wide { 29 as i32 } else { 15 as i32 })
+    w.right = w.width - (if wide { 30 as i32 } else { 19 as i32 })
+    p.fill(ui.rect(0, 0, w.width + 1, w.height + 1), w.ink.t.background)
+    toolbar.header(w, target.maximized)
+    sidebar.filebar(w)
+    if w.index < 0 {
+        w.top = 150
+        w.field = ui.Rect {  }
+        widgets.label(
+            w,
+            w.left + 14,
+            154,
+            w.right - w.left - 28,
+            52,
+            if w.tree.root.len > 0 { "No open tabs" } else { "Open a project" },
+            ui.Font.Title,
+            w.ink.t.text,
+        )
+        widgets.label(
+            w,
+            w.left + 14,
+            212,
+            w.right - w.left - 28,
+            36,
+            if w.tree.root.len > 0 { "Pick a file in the sidebar or press Ctrl+N to start a new Strata file." } else { "Choose a folder or select a file in the sidebar." },
+            ui.Font.Body,
+            w.ink.t.muted,
+        )
+        widgets.btn(w, ids.WELCOME_FOLDER, ui.rect(w.left + 14, 266, 134, 38), "Open folder", true)
+        widgets.btn(w, ids.WELCOME_FILE, ui.rect(w.left + 161, 266, 97, 38), "Open file", false)
+    } else {
+        toolbar.controls(w)
+        if w.current.mode == View.Code {
+            editor.draw(w)
+        } else {
+            let pending = w.current.position_pending
+            let prior_scroll = w.current.scroll
+            let prior_count = w.buttons.len
+            reader.document(w)
+            if pending && prior_scroll != w.current.scroll {
+                w.buttons.truncate(prior_count)
+                p.fill(
+                    ui.rect(w.left, w.top, w.width - w.left, w.height - w.top),
+                    w.ink.t.background,
+                )
+                reader.document(w)
+            }
+        }
+    }
+    if w.browse || w.index < 0 {
+        sidebar.files_panel(w)
+    } else {
+        sidebar.rail(w)
+    }
+    if w.menu {
+        preferences.settings_panel(w)
+    } else {
+        sidebar.hover_hint(w)
+    }
+    if w.message.len > 0 {
+        let b = ui.rect(w.width / 2 - 130, w.height - 57, 260, 36)
+        p.rounded(b, 10, 0x184738)
+        p.label(b, w.message, ui.Font.Strong, 0xffffff, true)
+    }
+    p.present(target)
+}
+
+test use std.fs
+test use std.path
+test use kit.pixelbuffer.presenter
+test use model.tabs.Filter
+test use model.workspace
+test use storage.files
+test use testing.test_support
+test use ui.palette
+
+test fn visible(w: *Workspace, id: i64) -> bool {
+    loop button in w.buttons.slice() {
+        let candidate = button.id
+        if candidate != null && candidate == id && button.bounds.w > 0 && button.bounds.h > 0 {
+            return true
+        }
+    }
+    return false
+}
+
+test fn frame(w: *Workspace, width: i32, height: i32, scale: f64) {
+    var surface = presenter.GdiSurface {  }
+    defer surface.free()
+    assert(surface.resize(width, height))
+    paint(
+        w,
+        run.PaintCanvas {
+            dc: surface.dc,
+            width: width,
+            height: height,
+            scale: scale,
+            maximized: false,
+        },
+    )
+    assert(w.width == logical(width, scale) && w.height == logical(height, scale))
+    assert(w.left > w.side && w.right > w.left)
+}
+
+test "native frames render welcome, task filters, document, code and modal controls at two scales" {
+    var w = workspace.create()
+    defer w.cleanup()
+    w.css = fs.read_file("theme.css", &w.settings) catch {
+        panic("missing theme")
+    }
+    w.art = fs.read_file("ridge.bgra", &w.settings) catch {
+        panic("missing artwork")
+    }
+    w.ink = palette.load(w.css, false)
+    frame(&w, 800, 470, 1.0)
+    assert(visible(&w, ids.WELCOME_FOLDER) && visible(&w, ids.WELCOME_FILE))
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let name = path.join(dir, "ROADMAP.md", &w.settings)
+    assert(files.commit(
+        name,
+        "# Guide\n## Next\n- [ ] **Build** project\n- [x] Review\n\n~~~str\nlet n = 4\n~~~\nA *paragraph*.",
+        -1,
+    ))
+    assert(w.tree.load(dir))
+    w.open_file(name, true)
+    assert(w.current.mode == View.Milestones)
+    w.current.filter = Filter.All
+    frame(&w, 1310, 876, 1.0)
+    assert(visible(&w, Filter.Done as i64) && visible(&w, ids.ENTRY))
+    w.browse = false
+    w.current.model.rows.slice()[2].expanded = true
+    frame(&w, 1310, 876, 1.0)
+    assert(visible(&w, ids.ROW + 2))
+    w.mode_to(View.Document)
+    frame(&w, 1200, 705, 1.5)
+    assert(!visible(&w, Filter.Done as i64))
+    w.new_buffer(true)
+    w.options.ruler = 80
+    frame(&w, 1310, 876, 1.0)
+    assert(w.loaded_size == w.options.size && w.current.lex.names.len > 0)
+    assert(visible(&w, ids.SAVE))
+    preferences.show_settings(&w, true)
+    frame(&w, 800, 470, 1.0)
+    assert(visible(&w, ids.GUIDES) && !visible(&w, ids.SAVE))
+    w.workspace_page = true
+    frame(&w, 1310, 876, 1.0)
+    assert(visible(&w, ids.LIVE) && !visible(&w, ids.GUIDES))
+}
+
+test use std.fmt
+test use std.buf
+test use std.str as s
+
+test "overflow tabs reveal the active file and the filtered tree keeps folder hit targets" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let a = &w.settings
+    let dir = test_support.directory(a)
+    defer test_support.remove(dir, a)
+    let first = path.join(dir, "left", a)
+    let second = path.join(dir, "right", a)
+    assert(fs.mkdir(first) && fs.mkdir(second))
+    let left = path.join(first, "demo.str", a)
+    let right = path.join(second, "demo.str", a)
+    assert(files.commit(left, "fn left() {}", -1))
+    assert(files.commit(right, "fn right() {}", -1))
+    assert(files.commit(path.join(dir, "README.md", a), "# Docs", -1))
+    assert(fs.mkdir(path.join(dir, "empty", a)))
+    loop i in 0..10 {
+        assert(files.commit(path.join(dir, fmt.format(a, "sample{}.str", i), a), "let n = 2", -1))
+    }
+    assert(w.tree.load(dir))
+    w.tree.toggle(1)
+    w.tree.toggle(3)
+    w.open_file(left, true)
+    w.open_file(right, true)
+    w.input.hovered = ids.TAB_CLOSE
+    frame(&w, 800, 470, 1.0)
+    assert(w.tree.limit > 0 && visible(&w, ids.ENTRY + 1) && !visible(&w, ids.ENTRY + 2))
+    assert(visible(&w, ids.TAB_OPEN) && visible(&w, ids.TAB_OPEN + 1))
+    w.file_filter = 2
+    w.tree.scroll = 0
+    frame(&w, 800, 470, 1.0)
+    assert(!visible(&w, ids.ENTRY) && visible(&w, ids.ENTRY + 4))
+    w.file_filter = 1
+    loop i in 0..6 {
+        w.new_buffer(false)
+    }
+    frame(&w, 800, 470, 1.0)
+    assert(visible(&w, ids.LEFT_TABS) && visible(&w, ids.RIGHT_TABS))
+    assert(w.tab_first > 0 && visible(&w, ids.TAB_OPEN + w.index))
+    assert(visible(&w, ids.ENTRY) && !visible(&w, ids.ENTRY + 4))
+    w.activate(0)
+    w.now = 1.0
+    w.hover_since = 0.0
+    let hints = [
+        ids.ENTRY, ids.TAB_OPEN, ids.TREE_CHOOSE, ids.TAB_NEW, ids.PREFS, ids.THEME, ids.PARENT,
+        ids.RESCAN,
+    ]
+    loop id in hints[0..hints.len] {
+        w.input.hovered = id
+        frame(&w, 800, 470, 1.0)
+        assert(w.tab_first == 0 && visible(&w, id))
+    }
+    assert(w.index == 0 && s.eq(w.current.file, left))
+}
+
+test "large source draws guides, scroll thumb and active outline while preferences preserve the document" {
+    var w = workspace.create()
+    defer w.cleanup()
+    w.new_buffer(false)
+    let t = w.current
+    var source = buf.ByteBuf.new(&w.settings, 4096)
+    loop i in 0..45 {
+        source.write_str(fmt.format(
+            &w.settings,
+            "fn sample{}() {{\n    loop {{\n        work()\n        more()\n        end()\n    }}\n}}\n",
+            i,
+        ))
+    }
+    assert(t.view.editor.insert(source.peek_str()))
+    w.update_code()
+    w.browse = false
+    frame(&w, 1050, 680, 1.0)
+    assert(t.lex.names.len == 45 && t.side_max > 0)
+    let last = t.lex.names.slice()[44].line
+    w.goto_code(last + 3)
+    frame(&w, 1050, 680, 1.0)
+    assert(t.side_scroll > 0 && t.source_top > 0)
+    assert(t.lex.line(t.view.editor.value.caret) == last + 3)
+    let caret = t.view.editor.value.caret
+    w.options.guides = false
+    w.options.numbers = false
+    w.note("Preview")
+    frame(&w, 1200, 760, 1.25)
+    assert(t.view.editor.value.caret == caret && t.dirty)
+    preferences.show_settings(&w, true)
+    w.input.keyboard_focus = true
+    w.input.focused = ids.GUIDES
+    w.input.hovered = ids.GUIDES
+    frame(&w, 1200, 760, 1.25)
+    assert(visible(&w, ids.GUIDES) && w.input.focuses(ids.GUIDES))
+    assert(s.eq(t.view.editor.value.contents(), source.peek_str()))
+}
+
+test "milestone details expose source links, folded and empty results recover and document jumps work" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let file = path.join(dir, "ROADMAP.md", &w.settings)
+    var md = buf.ByteBuf.new(&w.settings, 1024)
+    md.write_str(
+        "## Wave 1 (Early)\n- [ ] **M1: Build (demo.str)** — details\n## Wave 2: Next\n- [x] Clean\n## Progress Log\n- plain\n---\nUse \x60code\x60 with **bold**\n",
+    )
+    loop i in 0..42 {
+        md.write_str("More text\n")
+    }
+    assert(files.commit(file, md.peek_str(), -1))
+    w.open_file(file, true)
+    let t = w.current
+    t.filter = Filter.All
+    t.model.rows.slice()[1].expanded = true
+    frame(&w, 1310, 876, 1.0)
+    assert(visible(&w, ids.SOURCE + 1) && visible(&w, ids.LINK + 1))
+    t.model.groups.slice()[1].folded = true
+    frame(&w, 1310, 876, 1.0)
+    assert(!visible(&w, ids.ROW + 1) && visible(&w, ids.ROW + 3))
+    assert(t.search.editor.load("nothing"))
+    t.query = "nothing"
+    t.finding = true
+    frame(&w, 1000, 590, 1.0)
+    assert(visible(&w, ids.SHOW_ALL) && visible(&w, ids.CLEAR))
+    w.mode_to(View.Document)
+    t.jump = t.model.log
+    frame(&w, 1000, 590, 1.0)
+    assert(visible(&w, ids.LOG) && t.jump == -1 && t.scroll > 0)
+    t.mark = 12
+    t.position_pending = true
+    frame(&w, 1000, 590, 1.0)
+    assert(!t.position_pending && t.mark == 12 && t.max_scroll > 0)
+}

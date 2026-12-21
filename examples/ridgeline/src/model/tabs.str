@@ -1,0 +1,162 @@
+//! Each heap-allocated tab owns its editor, document, and borrowed-text lifetimes.
+use std.fmt
+use std.mem
+use std.path
+use std.str as s
+use kit.ui.textarea
+use kit.ui.textfield
+use model.roadmap
+use model.syntax
+use storage.session
+use ui.geometry.clamp
+
+// The discriminants are part of the on-disk session format and the control IDs.
+up type View: i64 =
+    | Milestones = 1
+    | Document = 2
+    | Code = 3
+
+up type Filter: i64 =
+    | All = 20
+    | Open = 21
+    | Done = 22
+
+up type Tab = {
+    source_top: i64 = 0,
+    mark: i64 = -1,
+    inset: i32 = 0,
+    position_pending: bool = false,
+    tick: i64 = 0,
+    serial: i64 = 0,
+    road: str = "",
+    file: str = "",
+    model: roadmap.Model = roadmap.empty(&mem.heap),
+    storage: mem.Arena = mem.Arena.new(&mem.heap),
+    query_store: mem.Arena = mem.Arena.new(&mem.heap),
+    original: mem.Arena = mem.Arena.new(&mem.heap),
+    baseline: str = "",
+    bom: bool = false,
+    crlf: bool = false,
+    dirty: bool = false,
+    stamp: i64 = -1,
+    code_stamp: i64 = -1,
+    pause: bool = false,
+    conflict: bool = false,
+    view: textarea.TextArea = textarea.TextArea.new(&mem.heap),
+    lex: syntax.Syntax = syntax.Syntax {  },
+    search: textfield.TextField = textfield.TextField.new(&mem.heap),
+    finding: bool = false,
+    query: str = "",
+    hit: i64 = -1,
+    outlined: i64 = -1,
+    mode: View = View.Milestones,
+    filter: Filter = Filter.Open,
+    scope: i64 = -1,
+    jump: i64 = -1,
+    scroll: i32 = 0,
+    side_scroll: i32 = 0,
+    doc_scroll: i32 = 0,
+    task_scroll: i32 = 0,
+    max_scroll: i32 = 0,
+    side_max: i32 = 0,
+}
+
+// Live reload and session restore must agree when tasks were completed
+// elsewhere. Drop an empty Open scope before showing the remaining work.
+up fn Tab.reconcile_filter(t: *Tab) {
+    if t.filter != Filter.Open {
+        return
+    }
+    let group = t.model.groups.get(t.scope)
+    if group == null || group.total == group.done {
+        t.scope = -1
+    }
+    if t.model.done == t.model.total {
+        t.filter = Filter.All
+    }
+}
+
+up fn row_key(r: *roadmap.Row) -> i64 {
+    return session.key(if r.id.len > 0 { r.id } else { r.raw })
+}
+
+up fn Tab.locate(t: *Tab, index: i64, key: i64) -> i64 {
+    let m = &t.model
+    if key < 0 || index < 0 {
+        return -1
+    }
+    if index < m.rows.len && row_key(&m.rows.slice()[index]) == key {
+        return index
+    }
+    var best: i64 = -1
+    var distance: i64 = 100000000
+    loop i in 0..m.rows.len {
+        let d = if i > index { i - index } else { index - i }
+        if d < distance && row_key(&m.rows.slice()[i]) == key {
+            best = i
+            distance = d
+        }
+    }
+    return best
+}
+
+up fn make_tab() -> *Tab {
+    let t = mem.create[Tab](&mem.heap)
+    t.* = Tab {  }
+    return t
+}
+
+up fn release_tab(t: *Tab) {
+    t.view.free()
+    t.search.free()
+    t.lex.free()
+    t.storage.destroy()
+    t.original.destroy()
+    t.query_store.destroy()
+    mem.destroy[Tab](&mem.heap, t)
+}
+
+up fn Tab.filename(t: *Tab) -> str {
+    return if t.mode == View.Code { t.file } else { t.road }
+}
+
+up fn Tab.title(t: *Tab, a: mem.Allocator) -> str {
+    if t.filename().len == 0 {
+        return fmt.format(a, "Untitled {}.str", t.serial)
+    }
+    return path.basename(t.filename())
+}
+
+up fn Tab.code_position(t: *Tab, a: mem.Allocator) -> str {
+    let value = &t.view.editor.value
+    let source = value.contents()
+    let top = if t.source_top <= source.len { t.source_top } else { source.len }
+    return fmt.format(
+        a,
+        "{}\t{}\t{}\t{}",
+        session.position(&t.lex, value.caret, a),
+        session.position(&t.lex, value.anchor, a),
+        session.position(&t.lex, top, a),
+        t.inset,
+    )
+}
+
+up fn Tab.restore_code(t: *Tab, parts: *s.Split) {
+    let value = &t.view.editor.value
+    let source = value.contents()
+    value.caret = session.offset(&t.lex, source, parts)
+    value.anchor = session.offset(&t.lex, source, parts)
+    t.source_top = session.offset(&t.lex, source, parts)
+    t.inset = clamp(session.pixels(parts), 100)
+    t.position_pending = true
+}
+
+test "a saved document follows its paragraph when earlier lines change" {
+    let t = make_tab()
+    defer release_tab(t)
+    t.model = roadmap.parse("# Intro\nFirst\nSecond\nHere\nFinal", &t.storage)
+    let key = row_key(&t.model.rows.slice()[3])
+    assert(t.locate(1, key) == 3)
+    assert(t.locate(999, key) == 3)
+    assert(t.locate(0, session.key("not found")) == -1)
+}

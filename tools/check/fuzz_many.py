@@ -115,7 +115,9 @@ def function(r, number):
                 steps.append(lambda env, a=a, b=b, p=p: env.__setitem__(p, env[b] if env[a] & 1 else (env[a] - env[b]) & ALL))
         elif r.random() < floats:
             t = r.choice(['f64', 'f64', 'f32'])
-            end, keep = ('_f32', 'calm32') if t == 'f32' else ('', 'calm')
+            # One name for f32 and f64 (MATH.md, decision 8): an f32's argument says it is one.
+            end, keep = ('', 'calm32') if t == 'f32' else ('', 'calm')
+            as_t = (lambda e: f'({e} as f32)') if t == 'f32' else (lambda e: e)
             a, b, c = pick(t), pick(t), pick(t)
             how = r.choice(['+', '-', '*', '/', 'fma', 'sqrt', 'abs', 'floor', 'ceil', 'trunc', 'round', 'round_even', 'copysign', 'choose', 'cast', 'of whole'])
             if how in '+-*/':
@@ -129,11 +131,11 @@ def function(r, number):
                 at = lambda env, v: env[v] if v in env else float(v)
                 let(t, f'{keep}(math.fma({a}, {b}, {c}))', lambda env, a=a, b=b, c=c: calm(fused(env[a], env[b], at(env, c)), 'f64'))
             elif how == 'sqrt':
-                let(t, f'math.sqrt{end}(math.abs_{t}({a}))', lambda env, a=a, t=t: rnd(math.sqrt(abs(env[a])), t))
+                let(t, f'math.sqrt(math.abs({as_t(a)}))', lambda env, a=a, t=t: rnd(math.sqrt(abs(env[a])), t))
             elif how == 'abs':
-                let(t, f'math.abs_{t}({a})', lambda env, a=a: abs(env[a]))
+                let(t, f'math.abs({as_t(a)})', lambda env, a=a: abs(env[a]))
             elif how == 'copysign':
-                let(t, f'math.copysign{end}({a}, {b})', lambda env, a=a, b=b: math.copysign(env[a], env[b]))
+                let(t, f'math.copysign({as_t(a)}, {b})', lambda env, a=a, b=b: math.copysign(env[a], env[b]))
             elif how == 'choose':
                 cmp = r.choice(list(COMPARE))
                 let(t, f'if {a} {cmp} {b} {{ {b} }} else {{ {c} }}', lambda env, a=a, b=b, c=c, cmp=cmp: env[b] if COMPARE[cmp](env[a], env[b]) else env[c])
@@ -145,7 +147,7 @@ def function(r, number):
                 a = pick('u64')
                 let(t, f'{keep}(({a} >> 40) as {t})', lambda env, a=a, t=t: calm(rnd(float(env[a] >> 40), t), t))
             else:
-                let(t, f'{keep}(math.{how}{end}({a}))', lambda env, a=a, t=t, how=how: calm(whole(env[a], how), t))
+                let(t, f'{keep}(math.{how}({as_t(a)}))', lambda env, a=a, t=t, how=how: calm(whole(env[a], how), t))
         else:
             a, b, c = pick('u64'), pick('u64'), pick('u64')
             how = r.choice(['+%', '-%', '*%', '^', '&', '|', '>>', '<<', 'wide', 'wide', 'wide signed', 'high', 'div', 'rem', 'swap', 'count', 'rotate', 'carry', 'choose', 'passes', 'big', '/'])
@@ -180,7 +182,7 @@ def function(r, number):
             elif how == 'count':
                 of_bits = {'popcnt': lambda v: bin(v).count('1'), 'clz': lambda v: 64 - v.bit_length(), 'ctz': lambda v: (v & -v).bit_length() - 1 if v else 64}
                 which = r.choice(list(of_bits))
-                let('u64', f'math.{which}({a}) as u64', lambda env, a=a, f=of_bits[which]: f(env[a]))
+                let('u64', f'bits.{which}({a}) as u64', lambda env, a=a, f=of_bits[which]: f(env[a]))
             elif how == 'rotate':
                 k = r.randrange(64)
                 let('u64', f'bits.rotl({a}, {k})', lambda env, a=a, k=k: (env[a] << k | env[a] >> (64 - k)) & ALL)

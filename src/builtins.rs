@@ -520,6 +520,9 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
             "mul_high" => MathOp::MulHigh,
             "mul_high_signed" => MathOp::MulHighSigned,
             "swap_bytes" => MathOp::Swap,
+            "popcnt_64" => MathOp::Popcnt,
+            "ctz_64" => MathOp::Ctz,
+            "clz_64" => MathOp::Clz,
             "div_wide_quotient" => return Some(Instead::DivWide),
             _ => return None,
         };
@@ -529,14 +532,14 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
         return None;
     }
     let both: [(&str, &str, MathOp); 8] = [
-        ("sqrt", "sqrt_f32", MathOp::Sqrt),
-        ("abs_f64", "abs_f32", MathOp::Abs),
-        ("copysign", "copysign_f32", MathOp::CopySign),
-        ("floor", "floor_f32", MathOp::Floor),
-        ("ceil", "ceil_f32", MathOp::Ceil),
-        ("trunc", "trunc_f32", MathOp::Trunc),
-        ("round_even", "round_even_f32", MathOp::Even),
-        ("fma", "fma_f32", MathOp::Fma),
+        ("sqrt_64", "sqrt_32", MathOp::Sqrt),
+        ("abs_64", "abs_32", MathOp::Abs),
+        ("copysign_64", "copysign_32", MathOp::CopySign),
+        ("floor_64", "floor_32", MathOp::Floor),
+        ("ceil_64", "ceil_32", MathOp::Ceil),
+        ("trunc_64", "trunc_32", MathOp::Trunc),
+        ("round_even_64", "round_even_32", MathOp::Even),
+        ("fma_64", "fma_32", MathOp::Fma),
     ];
     for (f64_name, f32_name, op) in both {
         if name == f64_name {
@@ -547,11 +550,8 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
         }
     }
     Some(match name {
-        "round" => Instead::Round(IrTy::F64),
-        "round_f32" => Instead::Round(IrTy::F32),
-        "popcnt" => Instead::One(MathOp::Popcnt, IrTy::I64),
-        "ctz" => Instead::One(MathOp::Ctz, IrTy::I64),
-        "clz" => Instead::One(MathOp::Clz, IrTy::I64),
+        "round_64" => Instead::Round(IrTy::F64),
+        "round_32" => Instead::Round(IrTy::F32),
         "add_passes" => Instead::One(MathOp::AddOver, IrTy::I64),
         "sub_passes" => Instead::One(MathOp::SubOver, IrTy::I64),
         "mul_passes" => Instead::One(MathOp::MulOver, IrTy::I64),
@@ -583,9 +583,9 @@ pub fn retired(name: &str) -> Option<&'static str> {
     Some(match name {
         "type_name" => "a type's description says it, as `type_info(T).name`",
         "sqrt_f64" => "it is `math.sqrt(x)`, of `std.math`",
-        "popcnt_u64" => "it is `math.popcnt(x)`, of `std.math`",
-        "ctz_u64" => "it is `math.ctz(x)`, of `std.math`",
-        "clz_u64" => "it is `math.clz(x)`, of `std.math`",
+        "popcnt_u64" => "it is `bits.popcnt(x)`, of `std.bits`",
+        "ctz_u64" => "it is `bits.ctz(x)`, of `std.bits`",
+        "clz_u64" => "it is `bits.clz(x)`, of `std.bits`",
         "field_count" => "a type's description says it, as `type_info(T).fields.len`",
         "field_name" => "a type's description says it, as `type_info(T).fields[i].name`",
         "field_offset" => "a type's description says it, as `type_info(T).fields[i].offset`",

@@ -1,6 +1,6 @@
 # `kit.audio`: playback, decoding, mixing and capture
 
-Reference for Strata `v1.8.4`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/audio/audio_buffer.str`).
+Reference for Strata `v1.8.5`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/audio/audio_buffer.str`).
 
 A port of miniaudio **0.11.26** (public domain / MIT-0) to Strata, Windows x86_64 only
 (WASAPI). Translated from the C source, not from memory, and checked against real

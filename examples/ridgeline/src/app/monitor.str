@@ -1,0 +1,129 @@
+//! Compare disk state with open tabs. Dirty buffers must survive external changes.
+use std.mem
+use model.workspace.Workspace
+use storage.files
+
+up fn refresh(w: *Workspace) -> bool {
+    var changed = false
+    if w.tree.changed() {
+        if !w.menu {
+            w.input.pressed = null
+        }
+        w.tree.load(w.tree.root)
+        changed = true
+    }
+    loop i in 0..w.tabs.len {
+        let tab = w.tabs.slice()[i]
+        if i != w.index && tab.dirty && !tab.conflict && tab.file.len > 0 && files.modified(tab.file) != tab.code_stamp {
+            tab.conflict = true
+            changed = true
+        }
+    }
+    if w.options.live && w.current.road.len > 0 && (w.current.pause || files.modified(w.current.road) != w.current.stamp) {
+        w.sync_road(w.current.road, false)
+        changed = true
+    }
+    if w.current.file.len > 0 && files.modified(w.current.file) != w.current.code_stamp {
+        let first_notice = !w.current.conflict
+        w.current.conflict = true
+        if w.options.live && !w.current.dirty {
+            var temp = mem.Arena.new(&mem.heap)
+            defer temp.destroy()
+            let stamp = files.modified(w.current.file)
+            let data = files.read(w.current.file, &temp)
+            if data != null && stamp == files.modified(w.current.file) && w.reload_source(data) {
+                w.current.code_stamp = stamp
+                w.note("Source refreshed")
+            }
+        }
+        if first_notice || !w.current.conflict {
+            changed = true
+        }
+    }
+    return changed
+}
+
+test use std.path
+test use std.str as s
+test use model.tabs.Filter
+test use model.tabs.View
+test use model.workspace
+test use testing.test_support
+
+test "live Markdown retries after an invalid snapshot and updates completion" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let scratch = test_support.directory(&w.settings)
+    defer test_support.remove(scratch, &w.settings)
+    let name = path.join(scratch, "ROADMAP.md", &w.settings)
+    assert(files.commit(name, "# Today\n- [ ] task", -1))
+    w.open_file(name, true)
+    assert(w.current.filter == Filter.Open && w.current.model.total == 1)
+    assert(files.commit(name, "partial\0", files.modified(name)))
+    w.current.stamp = -1
+    assert(refresh(&w) && w.current.pause && w.current.model.total == 1)
+    assert(files.commit(name, "# Today\n- [x] task", files.modified(name)))
+    assert(refresh(&w) && !w.current.pause)
+    assert(w.current.filter == Filter.All && w.current.model.done == 1)
+    assert(files.commit(name, "plain", files.modified(name)))
+    w.current.stamp = -1
+    w.options.live = false
+    assert(!refresh(&w) && w.current.model.total == 1)
+    w.options.live = true
+    assert(refresh(&w) && w.current.mode == View.Document)
+}
+
+test "live reload updates clean source and protects dirty active and background tabs" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let scratch = test_support.directory(&w.settings)
+    defer test_support.remove(scratch, &w.settings)
+    let name = path.join(scratch, "demo.str", &w.settings)
+    assert(files.commit(name, "first", -1))
+    w.open_file(name, true)
+    let t = w.current
+    assert(files.commit(name, "second", files.modified(name)))
+    t.code_stamp = -1
+    assert(refresh(&w) && !t.conflict && s.eq(t.baseline, "second"))
+    assert(t.view.editor.insert("local"))
+    w.update_code()
+    assert(files.commit(name, "third", files.modified(name)))
+    t.code_stamp = -1
+    assert(refresh(&w) && t.conflict && t.dirty)
+    assert(s.contains(t.view.editor.value.contents(), "local"))
+    t.conflict = false
+    w.new_buffer(false)
+    assert(refresh(&w) && t.conflict && t.dirty)
+    assert(!refresh(&w))
+}
+
+test use std.fs
+
+test "expanded subtree changes clear stale pointer capture and survive disappearance and recovery" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let root = path.join(dir, "root", &w.settings)
+    let child = path.join(root, "src", &w.settings)
+    assert(fs.mkdir(root) && fs.mkdir(child) && w.tree.load(root))
+    w.tree.toggle(0)
+    assert(w.tree.rows.slice()[1].empty)
+    let source = path.join(child, "a.str", &w.settings)
+    assert(files.commit(source, "let a = 1", -1))
+    w.input.pressed = 15
+    w.tree.rows.slice()[0].stamp = -1
+    assert(refresh(&w) && w.input.pressed == null)
+    assert(s.eq(w.tree.rows.slice()[1].name, "a.str"))
+    assert(!w.tree.changed())
+    fs.remove_dir_all(root, &w.settings) catch {
+        panic("remove fixture")
+    }
+    assert(refresh(&w) && w.tree.offline && w.tree.rows.len == 2)
+    w.tree.toggle(0)
+    assert(w.tree.rows.slice()[0].expanded)
+    assert(fs.mkdir(root) && refresh(&w))
+    assert(!w.tree.offline && w.tree.rows.len == 0)
+    w.tree.toggle(-1)
+    assert(w.tree.rows.len == 0)
+}

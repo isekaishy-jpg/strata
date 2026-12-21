@@ -1,0 +1,632 @@
+//! Route native events to the modal panel, search field, editor or workspace.
+use std.fmt
+use std.mem
+use std.str as s
+use kit.ui.workbench as ui
+use kit.window.run
+use app.commands
+use app.projects
+use model.tabs.View
+use model.workspace.Workspace
+use ui.geometry.clamp
+use ui.geometry.logical
+use ui.ids
+use views.preferences
+use views.sidebar
+
+fn seek_to(w: *Workspace, y: i32) {
+    let h = w.height - w.top - (if w.current.mode == View.Code { 33 as i32 } else { 10 as i32 })
+    if h <= 0 {
+        return
+    }
+    let dy = clamp(y - w.top, h)
+    if w.current.mode == View.Code {
+        let n = w.current.lex.starts.len
+        if n > 0 {
+            w.goto_code(dy as i64 * (n - 1) / h as i64)
+        }
+    } else {
+        w.current.scroll = (dy as i64 * w.current.max_scroll as i64 / h as i64) as i32
+    }
+}
+
+fn shortcut(w: *Workspace, a: *run.App, key: run.Key, mods: run.Mods, repeat: bool) -> bool {
+    let ctrl = (mods & run.MOD_CTRL) != 0
+    let shift = (mods & run.MOD_SHIFT) != 0
+    if ctrl && key == run.COMMA {
+        if !repeat {
+            preferences.show_settings(w, true)
+        }
+        return true
+    }
+    if ctrl && key == run.TAB {
+        let n = w.tabs.len
+        if n > 1 {
+            w.activate((w.index + n + (if shift { -1 } else { 1 })) % n)
+        }
+        return true
+    }
+    if ctrl && key == run.W {
+        if !repeat {
+            w.close_tab(w.index)
+        }
+        return true
+    }
+    if ctrl && key == run.B {
+        w.browse = !w.browse || w.index < 0
+        return true
+    }
+    if key == run.F5 {
+        commands.action(w, ids.RESCAN, a)
+        return true
+    }
+    if ctrl && shift && key == run.O {
+        if !repeat {
+            projects.choose_folder(w)
+        }
+        return true
+    }
+    if ctrl && key == run.O {
+        if !repeat {
+            commands.action(w, ids.OPEN, a)
+        }
+        return true
+    }
+    if w.index < 0 && !(ctrl && key == run.N) {
+        return false
+    }
+    if ctrl && key == run.F {
+        w.current.finding = true
+        w.current.view.blur()
+        w.current.search.editor.select_all()
+        return true
+    }
+    if ctrl && key == run.S && w.current.mode == View.Code {
+        if !repeat {
+            w.save(shift)
+        }
+        return true
+    }
+    if ctrl && key == run.N {
+        if !repeat {
+            commands.action(w, ids.NEW, a)
+        }
+        return true
+    }
+    if ctrl && key == run.R {
+        if !repeat {
+            commands.action(w, ids.REFRESH, a)
+        }
+        return true
+    }
+    if key == run.ESCAPE {
+        w.clear_search()
+        if w.current.mode == View.Code {
+            w.current.view.focus()
+        }
+        return true
+    }
+    if key == run.F3 || (w.current.finding && (key == run.ENTER || key == run.PAD_ENTER)) {
+        w.find(shift)
+        return true
+    }
+    if w.current.finding {
+        return false
+    }
+    if w.current.mode == View.Code {
+        if key == run.TAB && !ctrl && !w.current.view.editor.composing {
+            w.current.hit = -1
+            w.current.view.editor.insert(w.options.spaces())
+            w.update_code()
+            return true
+        }
+        if (key == run.ENTER || key == run.PAD_ENTER) && !w.current.view.editor.composing {
+            w.update_code()
+            let e = &w.current.view.editor
+            let offset = e.value.start()
+            let text = e.value.contents()
+            let start = w.current.lex.starts.slice()[w.current.lex.line(offset)]
+            var end = start
+            loop end < offset && (text[end] == 32 || text[end] == 9) {
+                end += 1
+            }
+            var a = mem.Arena.new(&mem.heap)
+            defer a.destroy()
+            let line = fmt.format(
+                &a,
+                "{}{}{}",
+                if w.current.crlf { "\r\n" } else { "\n" },
+                if w.options.auto_indent { text[start..end] } else { "" },
+                if w.options.auto_indent && offset > 0 && text[offset - 1] == '{' { w.options.spaces() } else { "" },
+            )
+            w.current.hit = -1
+            e.insert(line)
+            w.update_code()
+            return true
+        }
+        return false
+    }
+    if key == run.HOME {
+        w.current.scroll = 0
+        return true
+    }
+    if key == run.END {
+        w.current.scroll = w.current.max_scroll
+        return true
+    }
+    if key == run.ARROW_DOWN || key == run.ARROW_UP || key == run.PAGE_DOWN || key == run.PAGE_UP {
+        let step = if key == run.ARROW_DOWN || key == run.ARROW_UP { 50 as i32 } else { w.height - w.top - 42 }
+        w.current.scroll = clamp(
+            w.current.scroll + (if key == run.ARROW_UP || key == run.PAGE_UP { -step } else { step }),
+            w.current.max_scroll,
+        )
+        return true
+    }
+    return false
+}
+
+up fn header_area(w: *Workspace, a: *run.App) {
+    let k = a.scale_factor(w.id)
+    let width = logical(a.window_size(w.id).w as i32, k)
+    let x = if width < 1110 { 139 as i32 } else { (width - 375) / 2 }
+    let end = x + (if width < 1110 { 240 as i32 } else { 321 as i32 })
+    let right = if width >= 1290 { 512 as i32 } else { 415 as i32 }
+    a.set_titlebar_drag_area_with_gap(
+        w.id,
+        ui.px(48, k) as i64,
+        0,
+        ui.px(right, k) as i64,
+        ui.px(x, k) as i64,
+        0,
+        ui.px(end, k) as i64,
+        ui.px(48, k) as i64,
+    )
+}
+
+up fn handle(w: *Workspace, a: *run.App, ev: run.Event) -> bool {
+    let k = a.scale_factor(w.id)
+    if w.menu {
+        match ev.kind {
+            run.EventKind.CloseRequested => {
+                preferences.show_settings(w, false)
+                if w.allow_close() {
+                    projects.checkpoint(w)
+                    a.close_window(w.id)
+                    return false
+                }
+                return true
+            }
+            run.EventKind.Resized(x, y) => {
+                header_area(w, a)
+                return true
+            }
+            run.EventKind.ScaleFactorChanged(sc) => {
+                header_area(w, a)
+                return true
+            }
+            run.EventKind.KeyDown(key, scan, repeat) => if key == run.ESCAPE || (key == run.COMMA && (ev.mods & run.MOD_CTRL) != 0 && !repeat) {
+                preferences.show_settings(w, false)
+                return true
+            }
+            run.EventKind.MouseDown(b, x, y) => {
+                let lx = logical(x as i32, k)
+                let ly = logical(y as i32, k)
+                let box = w.menu_rect
+                if ly >= 48 && (lx < box.x || lx >= box.x + box.w || ly < box.y || ly >= box.y + box.h) {
+                    preferences.show_settings(w, false)
+                    return true
+                }
+            }
+            _ => {
+            }
+        }
+        let change = w.input.handle(w.buttons.slice(), ev, k)
+        let command = change.activated
+        if command != null {
+            commands.action(w, command, a)
+            return true
+        }
+        return change.redraw
+    }
+    match ev.kind {
+        run.EventKind.CloseRequested => {
+            if w.allow_close() {
+                projects.checkpoint(w)
+                a.close_window(w.id)
+                return false
+            }
+            return true
+        }
+        run.EventKind.Focused(on) => {
+            if !on {
+                w.current.view.blur()
+                w.current.search.dragging = false
+            } else if w.current.mode == View.Code && !w.current.finding {
+                w.current.view.focused = true
+            }
+            return true
+        }
+        run.EventKind.Resized(x, y) => {
+            header_area(w, a)
+            return true
+        }
+        run.EventKind.ScaleFactorChanged(sc) => {
+            header_area(w, a)
+            return true
+        }
+        run.EventKind.KeyDown(key, scan, repeat) => if shortcut(w, a, key, ev.mods, repeat) {
+            return true
+        }
+        run.EventKind.MouseDown(b, x, y) => {
+            let lx = logical(x as i32, k)
+            let ly = logical(y as i32, k)
+            if w.browse && lx >= w.side - 10 && lx < w.side && ly >= 178 && w.tree.limit > 0 {
+                w.dragging_files = true
+                sidebar.drag_tree(w, ly)
+                return true
+            }
+            if w.index >= 0 && lx > w.width - 17 && ly >= w.top {
+                w.seek = true
+                seek_to(w, ly)
+                return true
+            }
+            let f = w.field
+            if lx >= f.x && lx < f.x + f.w - (if w.current.query.len > 0 { 30 as i32 } else { 0 as i32 }) && ly >= f.y && ly < f.y + f.h {
+                w.current.finding = true
+                w.current.view.blur()
+            } else {
+                w.current.finding = false
+                if w.current.mode == View.Code && !w.current.view.focused {
+                    w.current.view.focused = true
+                }
+            }
+        }
+        run.EventKind.MouseMoved(x, y) => {
+            w.mx = logical(x as i32, k)
+            w.my = logical(y as i32, k)
+            w.hover_since = w.now
+            if w.dragging_files {
+                sidebar.drag_tree(w, w.my)
+                return true
+            }
+            if w.seek {
+                seek_to(w, w.my)
+                return true
+            }
+        }
+        run.EventKind.MouseUp(b, x, y) => if w.seek || w.dragging_files {
+            w.dragging_files = false
+            w.seek = false
+            return true
+        }
+        run.EventKind.MouseCaptureLost => {
+            w.seek = false
+            w.dragging_files = false
+        }
+        run.EventKind.Wheel(dx, dy) => {
+            let n = (dy * 108.0) as i32
+            if w.my >= 48 && w.my < 88 && w.mx >= w.side {
+                w.tab_first += if n < 0 { 1 } else { -1 }
+                return true
+            }
+            if w.mx < w.side && w.browse {
+                w.tree.scroll = clamp(w.tree.scroll - n, w.tree.limit)
+                return true
+            }
+            if w.mx < w.side {
+                w.current.side_scroll = clamp(w.current.side_scroll - n, w.current.side_max)
+                return true
+            }
+            if w.current.mode != View.Code {
+                w.current.scroll = clamp(w.current.scroll - n, w.current.max_scroll)
+                return true
+            }
+            w.current.finding = false
+            if !w.current.view.focused {
+                w.current.view.focus()
+            }
+        }
+        _ => {
+        }
+    }
+    if w.current.finding {
+        let response = w.current.search.handle(&w.p, w.field, ev, w.hwnd)
+        if response.changed {
+            w.current.query_store.reset()
+            w.current.query = s.to_lower(w.current.search.editor.value.text, &w.current.query_store)
+            w.current.hit = -1
+            if w.current.mode == View.Milestones {
+                w.current.scroll = 0
+                w.current.side_scroll = 0
+            } else {
+                w.find(false)
+            }
+        }
+        if response.handled {
+            return true
+        }
+    }
+    if w.current.mode == View.Code && !w.current.finding {
+        let response = w.current.view.handle(ev, w.hwnd)
+        if response.changed {
+            w.update_code()
+            w.current.hit = -1
+        }
+        if response.handled {
+            return true
+        }
+    }
+    if w.current.finding || w.current.mode == View.Code {
+        match ev.kind {
+            run.EventKind.KeyDown(key, scan, repeat) => return false
+            run.EventKind.KeyUp(key, scan) => return false
+            _ => {
+            }
+        }
+    }
+    let change = w.input.handle(w.buttons.slice(), ev, k)
+    let chosen = change.activated
+    if chosen != null {
+        commands.action(w, chosen, a)
+        return true
+    }
+    return change.redraw
+}
+
+test use model.workspace
+
+test "keyboard shortcuts cycle tabs, protect against key repeat and restore editor focus" {
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    var w = workspace.create()
+    defer w.cleanup()
+    assert(shortcut(&w, app, run.N, run.MOD_CTRL, false))
+    assert(shortcut(&w, app, run.N, run.MOD_CTRL, true))
+    assert(w.tabs.len == 1)
+    w.new_buffer(false)
+    w.new_buffer(false)
+    assert(shortcut(&w, app, run.TAB, run.MOD_CTRL, false) && w.index == 0)
+    assert(shortcut(&w, app, run.TAB, run.MOD_CTRL | run.MOD_SHIFT, false) && w.index == 2)
+    assert(shortcut(&w, app, run.F, run.MOD_CTRL, false) && w.current.finding)
+    assert(shortcut(&w, app, run.ESCAPE, 0, false) && !w.current.finding && w.current.view.focused)
+    assert(shortcut(&w, app, run.W, run.MOD_CTRL, false) && w.tabs.len == 2)
+    assert(shortcut(&w, app, run.COMMA, run.MOD_CTRL, false) && w.menu)
+}
+
+test "editor inserts configured spaces, auto-indent and the original newline convention" {
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    var w = workspace.create()
+    defer w.cleanup()
+    w.new_buffer(false)
+    w.options.indent = 2
+    w.current.crlf = true
+    let e = &w.current.view.editor
+    assert(shortcut(&w, app, run.TAB, 0, false))
+    assert(e.insert("loop {"))
+    assert(shortcut(&w, app, run.ENTER, 0, false))
+    assert(s.eq(e.value.contents(), "  loop {\r\n    ") && w.current.dirty)
+    w.options.auto_indent = false
+    assert(shortcut(&w, app, run.ENTER, 0, false))
+    assert(s.ends_with(e.value.contents(), "    \r\n"))
+}
+
+test fn send(w: *Workspace, app: *run.App, kind: run.EventKind) -> bool {
+    return handle(w, app, run.Event { window: w.id, mods: 0, kind: kind })
+}
+
+test "pointer wheels scroll the correct pane and capture loss ends a drag" {
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    var w = workspace.create()
+    defer w.cleanup()
+    w.width = 1000
+    w.height = 700
+    w.top = 100
+    w.side = 200
+    w.tree.limit = 500
+    w.current.max_scroll = 700
+    send(&w, app, run.EventKind.MouseMoved(70, 300))
+    assert(send(&w, app, run.EventKind.Wheel(0.0, -1.0)))
+    assert(w.tree.scroll == 108 && w.current.scroll == 0)
+    send(&w, app, run.EventKind.MouseMoved(400, 300))
+    assert(send(&w, app, run.EventKind.Wheel(0.0, -1.0)))
+    assert(w.current.scroll == 108)
+    assert(send(&w, app, run.EventKind.MouseDown(run.MouseButton.Left, 198, 330)))
+    assert(w.dragging_files)
+    send(&w, app, run.EventKind.MouseCaptureLost)
+    assert(!w.dragging_files)
+    preferences.show_settings(&w, true)
+    assert(send(&w, app, run.EventKind.KeyDown(run.ESCAPE, 0, false)) && !w.menu)
+}
+
+test use std.path
+test use storage.files
+test use testing.test_support
+test use ui.widgets
+test use kit.pixelbuffer.presenter
+test use views.render
+
+test "native input sends search text only to the active field and routes editor navigation" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    w.new_buffer(false)
+    assert(w.current.view.editor.insert("one\ntwo\nOne"))
+    var target = presenter.GdiSurface {  }
+    defer target.free()
+    assert(target.resize(1000, 700))
+    let canvas = run.PaintCanvas {
+        dc: target.dc,
+        width: 1000,
+        height: 700,
+        scale: 1.0,
+        maximized: false,
+    }
+    render.paint(&w, canvas)
+    let t = w.current
+    assert(send(&w, app, run.EventKind.Focused(false)) && !t.view.focused)
+    assert(send(&w, app, run.EventKind.Focused(true)) && t.view.focused)
+    send(
+        &w,
+        app,
+        run.EventKind.MouseDown(run.MouseButton.Left, w.field.x as i64 + 8, w.field.y as i64 + 5),
+    )
+    send(
+        &w,
+        app,
+        run.EventKind.MouseUp(run.MouseButton.Left, w.field.x as i64 + 8, w.field.y as i64 + 5),
+    )
+    assert(t.finding && !t.view.focused)
+    send(&w, app, run.EventKind.KeyDown(run.O, 0, false))
+    send(&w, app, run.EventKind.Char('O'))
+    send(&w, app, run.EventKind.KeyUp(run.O, 0))
+    send(&w, app, run.EventKind.Char('n'))
+    assert(s.eq(t.query, "on") && t.hit == 0)
+    assert(send(&w, app, run.EventKind.KeyDown(run.ENTER, 0, false)) && t.hit == 8)
+    assert(send(&w, app, run.EventKind.KeyDown(run.F3, 0, false)) && t.hit == 0)
+    send(&w, app, run.EventKind.MouseMoved(500, 400))
+    send(&w, app, run.EventKind.Wheel(0.0, -1.0))
+    assert(!t.finding && t.view.focused)
+    send(&w, app, run.EventKind.KeyDown(run.A, 0, false))
+    send(&w, app, run.EventKind.Char('z'))
+    assert(t.dirty && t.hit == -1 && s.contains(t.view.editor.value.contents(), "z"))
+    render.paint(&w, canvas)
+    assert(send(&w, app, run.EventKind.MouseDown(run.MouseButton.Left, 995, 180)) && w.seek)
+    assert(send(&w, app, run.EventKind.MouseMoved(995, 695)))
+    assert(send(&w, app, run.EventKind.MouseUp(run.MouseButton.Left, 995, 695)) && !w.seek)
+    assert(t.lex.line(t.view.editor.value.caret) == 2)
+    t.view.blur()
+    send(&w, app, run.EventKind.MouseDown(run.MouseButton.Left, 370, 190))
+    assert(t.view.focused)
+}
+
+test "reader keys, wheel and scrollbar clamp independently of sidebar and tab strip" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    assert(!shortcut(&w, app, run.HOME, 0, false))
+    let file = path.join(dir, "tasks.md", &w.settings)
+    assert(files.commit(file, "- [ ] task", -1))
+    w.open_file(file, true)
+    w.width = 1000
+    w.height = 600
+    w.side = 200
+    w.top = 100
+    let t = w.current
+    t.max_scroll = 1000
+    t.side_max = 200
+    assert(shortcut(&w, app, run.END, 0, false) && t.scroll == 1000)
+    assert(shortcut(&w, app, run.ARROW_UP, 0, false) && t.scroll == 950)
+    assert(shortcut(&w, app, run.PAGE_UP, 0, false) && t.scroll == 492)
+    assert(shortcut(&w, app, run.PAGE_DOWN, 0, false) && t.scroll == 950)
+    assert(shortcut(&w, app, run.HOME, 0, false) && t.scroll == 0)
+    assert(!shortcut(&w, app, run.A, 0, false))
+    assert(shortcut(&w, app, run.B, run.MOD_CTRL, false) && !w.browse)
+    send(&w, app, run.EventKind.MouseMoved(40, 300))
+    send(&w, app, run.EventKind.Wheel(0.0, -1.0))
+    assert(t.side_scroll == 108 && t.scroll == 0)
+    send(&w, app, run.EventKind.MouseMoved(500, 60))
+    send(&w, app, run.EventKind.Wheel(0.0, -1.0))
+    assert(w.tab_first == 1 && t.scroll == 0)
+    seek_to(&w, 345)
+    assert(t.scroll == 500)
+    w.top = w.height
+    seek_to(&w, 345)
+    assert(t.scroll == 500)
+    w.top = 100
+    assert(shortcut(&w, app, run.F, run.MOD_CTRL, false))
+    send(&w, app, run.EventKind.Char('T'))
+    assert(t.scroll == 0 && t.side_scroll == 0 && s.eq(t.query, "t"))
+    assert(shortcut(&w, app, run.ESCAPE, 0, false))
+    assert(shortcut(&w, app, run.R, run.MOD_CTRL, false))
+    assert(send(&w, app, run.EventKind.Resized(800, 500)))
+    assert(send(&w, app, run.EventKind.ScaleFactorChanged(1.5)))
+}
+
+test "settings consume pointer actions and close without leaking clicks to the workspace" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    widgets.add(&w, ids.PREFS, ui.rect(20, 5, 40, 32))
+    send(&w, app, run.EventKind.MouseDown(run.MouseButton.Left, 30, 12))
+    send(&w, app, run.EventKind.MouseUp(run.MouseButton.Left, 30, 12))
+    assert(w.menu)
+    w.menu_rect = ui.rect(100, 100, 320, 400)
+    widgets.add(&w, ids.WORK_PAGE, ui.rect(110, 110, 60, 40))
+    assert(send(&w, app, run.EventKind.Resized(840, 540)))
+    assert(send(&w, app, run.EventKind.ScaleFactorChanged(1.0)))
+    send(&w, app, run.EventKind.MouseMoved(120, 120))
+    send(&w, app, run.EventKind.MouseDown(run.MouseButton.Left, 120, 120))
+    send(&w, app, run.EventKind.MouseUp(run.MouseButton.Left, 120, 120))
+    assert(w.workspace_page && w.menu)
+    assert(send(&w, app, run.EventKind.MouseDown(run.MouseButton.Left, 72, 120)))
+    assert(!w.menu && w.tabs.len == 0)
+    preferences.show_settings(&w, true)
+    assert(!send(&w, app, run.EventKind.CloseRequested) && !w.menu)
+}
+
+test fn dismiss_file(hwnd: ?*u8, start: str, save: bool, code: bool, a: mem.Allocator) -> str {
+    return ""
+}
+
+test fn dismiss_folder(hwnd: ?*u8, start: str, a: mem.Allocator) -> str {
+    return ""
+}
+
+test fn dismiss_prompt(hwnd: ?*u8, text: str, flags: u32) -> i32 {
+    return 2
+}
+
+test "cancelled file and folder shortcuts keep edits and cancelled close returns to the editor" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    assert(w.tree.load(dir))
+    w.dialogs.file = dismiss_file
+    w.dialogs.folder = dismiss_folder
+    w.dialogs.message = dismiss_prompt
+    w.new_buffer(false)
+    assert(w.current.view.editor.insert("draft"))
+    w.update_code()
+    assert(shortcut(&w, app, run.O, run.MOD_CTRL, false))
+    assert(shortcut(&w, app, run.O, run.MOD_CTRL | run.MOD_SHIFT, false))
+    assert(shortcut(&w, app, run.S, run.MOD_CTRL, false))
+    assert(shortcut(&w, app, run.F5, 0, false) && s.eq(w.message, "Files refreshed"))
+    assert(send(&w, app, run.EventKind.CloseRequested))
+    preferences.show_settings(&w, true)
+    assert(send(&w, app, run.EventKind.CloseRequested))
+    assert(!w.menu && w.current.dirty && w.current.view.focused)
+    assert(s.eq(w.current.view.editor.value.contents(), "draft"))
+    w.browse = true
+    w.tree.limit = 300
+    w.height = 620
+    w.side = 200
+    send(&w, app, run.EventKind.MouseDown(run.MouseButton.Left, 199, 180))
+    send(&w, app, run.EventKind.MouseMoved(199, 615))
+    assert(w.tree.scroll == 300)
+    send(&w, app, run.EventKind.MouseUp(run.MouseButton.Left, 199, 615))
+    assert(!w.dragging_files)
+}

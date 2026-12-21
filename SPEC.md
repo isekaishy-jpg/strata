@@ -223,7 +223,7 @@ A fixed array of numbers is a vector: `[3]f32` a place, `[4]u8` a colour. There 
 
 Everything in the expression that is not arithmetic on arrays is worked out once, first, left to right; then the elements. No array is made in between. What is assigned to may be among what is read: `v.yx = v.xy` and `v /= v[0]` do what they say.
 
-**A function of `std.math` takes an array as it takes a number**, an element at a time, where its arguments are all of one number type and its result is that type or a `bool`: `math.sin(v)`, `math.max_f64(v, 0.0)`, `math.is_nan(v)`, which gives a `[N]bool`. A number stands for an array of it here too. One that gives two results or takes another type beside is called for one element at a time, and so is a program's own function: that a call goes over an array is said by a loop.
+**A function of `std.math` takes an array as it takes a number**, an element at a time, where its arguments are all of one number type, or a `bool`, and its result is that type or a `bool`: `math.sin(v)`, `math.max(v, 0.0)`, `math.lt(a, b)`, which gives a `[N]bool`, and `math.select(c, a, b)`, whose `bool` takes a `[N]bool`. A number stands for an array of it here too, and a `bool` for an array of it. One given an array it does not take so is refused at the call. `math.mul(a, b)` is the product of two matrices, or of a matrix and a vector, by what `b` is. One that gives two results or takes another type beside is called for one element at a time, and so is a program's own function: that a call goes over an array is said by a loop.
 
 **Letters name the elements** of an array of two, three or four numbers: `x`, `y`, `z`, `w`, or for a colour `r`, `g`, `b`, `a`, the two not mixed. One letter is the element (`v.x` is `v[0]`); several are a new array in that order (`v.zyx`, `v.xy`, `v.xxx`). One of several letters is assigned to where none is twice in it: `v.xy = [1.0, 2.0]`, `v.rgb *= 0.5`. A letter past the array's end is refused.
 
@@ -247,11 +247,11 @@ It is the same in an optimized build, in a `--debug` one and when worked out whi
 
 ## Floating point
 
-`f64` and `f32` are IEEE 754's binary64 and binary32. `+`, `-`, `*`, `/`, `math.sqrt` and `math.sqrt_f32`, and the conversions written with `as` to a float, give the exact result rounded to the nearest (ties to even), as IEEE 754 requires; an `f32` is rounded to single precision at every step.
+`f64` and `f32` are IEEE 754's binary64 and binary32. `+`, `-`, `*`, `/`, `math.sqrt`, and the conversions written with `as` to a float, give the exact result rounded to the nearest (ties to even), as IEEE 754 requires; an `f32` is rounded to single precision at every step.
 
 **A float made a whole number with `as`** goes toward zero and stops at the type's limits: `-2.9 as i32` is -2, `300.7 as u8` is 255, `-1.5 as u64` is 0, `1e30 as i64` is the largest `i64`. A NaN gives 0. Every build gives the same, and so does working it out while compiling.
 
-**Every floating-point operation and every function in `std.math` gives the same bits on every machine Strata runs on, in an optimized build and in a `--debug` one, and when worked out while compiling.** A NaN is included: of two NaN operands, the first operand's comes out, whichever way round they are written. So a replay, a game kept in lockstep across machines, a table computed when compiling and a test's expected output hold everywhere. What keeps it:
+**Every floating-point operation and every function in `std.math` gives the same bits on every machine Strata runs on, in an optimized build and in a `--debug` one, and when worked out while compiling.** A NaN is included: of two NaN operands, the first operand's comes out, whichever way round they are written. Where a float's bits become data (`math.f64_to_bits` and `f32_to_bits`, `std.bin`'s writing, `std.reflect`'s hash), every NaN is the one NaN, `0x7FF8000000000000` (`0x7FC00000` for an `f32`); only a copy of its bytes keeps its own. So a replay, a game kept in lockstep across machines, a table computed when compiling and a test's expected output hold everywhere. What keeps it:
 
 - No function chooses its code by the processor for a floating-point result.
 - The compiler never fuses `a * b + c` into one operation, never reorders or regroups floating-point arithmetic, and never vectorises it.
@@ -259,7 +259,7 @@ It is the same in an optimized build, in a `--debug` one and when worked out whi
 - The compile-time interpreter carries out the same operations in the same order.
 - A new target keeps the same rules.
 
-`std.math`'s tests hold, for each function, a digest of its results on a fixed sequence of inputs, worked out when compiling and when running, in both kinds of build, and compared with a value written in the test; a backend test checks that no fused, approximate or x87 instruction is emitted. A function's results may change from one version of Strata to the next, to make it more accurate or faster. What holds in every version is that it stays true to itself: the same bits on every machine and in every kind of build, and within the accuracy its documentation gives. Each such change is named in the roadmap's Progress Log, so a program that keeps results from one version to compare with another (a recorded replay, a saved simulation) knows which functions moved. How close each function is to the exact result is given in its documentation.
+`std.math`'s tests hold, for each function, a digest of its results on a fixed sequence of inputs, worked out when compiling and when running, in both kinds of build, and compared with a value written in the test; a backend test checks that no approximate or x87 instruction is emitted, and no fused one where no `math.fma` is called. A function's results may change from one version of Strata to the next, to make it more accurate or faster. What holds in every version is that it stays true to itself: the same bits on every machine and in every kind of build, and within the accuracy its documentation gives. Each such change is named in the roadmap's Progress Log, so a program that keeps results from one version to compare with another (a recorded replay, a saved simulation) knows which functions moved. How close each function is to the exact result is given in its documentation.
 
 ## The stack
 

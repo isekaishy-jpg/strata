@@ -8026,7 +8026,16 @@ impl<'lint> Sema<'lint> {
         type_subst: &HashMap<String, Ty>,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
-        if self.of_std_math(&sym) {
+        // `math.mul` of a matrix and a vector is `mul_vector`: one name for the two products.
+        let sym = match &sym {
+            Symbol::GenericFn { mod_id: m, name } if name == "mul" && args.len() == 2 && self.of_std_math(&sym) => {
+                let second = self.check_expr(mod_id, &args[1], None, scopes, ret_ty, type_subst)?;
+                let vector = matches!(second.ty.base(), Ty::Array { elem, .. } if elem.base().is_numeric());
+                if vector { Symbol::GenericFn { mod_id: *m, name: "mul_vector".to_string() } } else { sym }
+            }
+            _ => sym,
+        };
+        if self.of_std_math(&sym) || matches!(&sym, Symbol::GenericFn { name, .. } if name == "mul_vector") {
             let each = self.call_on_each(mod_id, &sym, &concrete_targs, args, ufcs_recv.as_ref(), scopes, ret_ty, type_subst, span);
             let result = match each {
                 Ok(None) => self.finish_call(mod_id, sym, concrete_targs, args, ufcs_recv, scopes, ret_ty, type_subst, span),
@@ -8093,7 +8102,9 @@ impl<'lint> Sema<'lint> {
             return Ok(None);
         }
         // The array the others are held to: one that has a type, or else the first that is written out.
-        let whole = match typed.iter().flatten().find(|t| is_array(t)) {
+        // An array of `bool`, for a parameter that is one (`math.select`'s condition), is held to it.
+        let of_bools = |t: &TypedExpr| matches!(t.ty.base(), Ty::Array { elem, .. } if **elem == Ty::Bool);
+        let whole = match typed.iter().flatten().find(|t| is_array(t) && !of_bools(t)).or(typed.iter().flatten().find(|t| is_array(t))) {
             Some(t) => t.ty.clone(),
             None => {
                 let i = written.expect("there is an array");
@@ -8101,8 +8112,31 @@ impl<'lint> Sema<'lint> {
                 self.check_expr(mod_id, &args[i], hint.as_ref(), scopes, ret_ty, type_subst)?.ty
             }
         };
+        // Only conditions are arrays (`math.select(c, 1.0, x)`): the numbers are spread over as many.
+        let whole = match whole.base() {
+            Ty::Array { elem, len } if **elem == Ty::Bool => match typed.iter().flatten().find(|t| t.ty.base().is_numeric()) {
+                Some(t) => Ty::Array { elem: Box::new(t.ty.clone()), len: *len },
+                None => whole.clone(),
+            },
+            _ => whole,
+        };
         let elem = element_of(&whole).clone();
+        // Where the first array is among the arguments, for a refusal to point at.
+        let at_array = typed.iter().position(|t| t.as_ref().is_some_and(is_array)).or(written.map(|w| w + first)).unwrap_or(first);
+        let span_of = |i: usize| if i < first { span } else { args[i - first].span };
+        // A generic function of `std.math` whose parameters are all numbers (no array among them, as
+        // `dot`'s or `mul`'s are): given an array it cannot take, it is refused at the call.
+        let generic = match sym {
+            Symbol::GenericFn { mod_id: m, name } => self.fn_templates[&(*m, name.clone())].params.iter().all(|p| matches!(p.ty.kind, TypeExprKind::Named { .. })),
+            _ => false,
+        };
         if !elem.base().is_numeric() {
+            if generic {
+                // One of `std.math`'s functions of a number, given an array of arrays: refused here,
+                // and not inside the function, which would be given it whole.
+                let found = self.types.display_ty(&whole);
+                return Err(self.err(mod_id, span_of(at_array), format!("argument {} type mismatch: expected a number or an array of numbers, found {found}", at_array + 1)));
+            }
             return Ok(None);
         }
         let fn_id = match sym {
@@ -8118,21 +8152,44 @@ impl<'lint> Sema<'lint> {
             _ => return Ok(None),
         };
         let (params, ret) = self.fn_sigs[fn_id].clone();
-        let alike = params.first().is_some_and(|p| p.is_numeric() && params.iter().all(|q| q == p) && (ret == *p || ret == Ty::Bool));
+        // Its parameters are of one number type, or `bool`; its result that number or a `bool`.
+        let number = params.iter().find(|p| p.is_numeric()).cloned();
+        let alike = number.as_ref().is_some_and(|p| params.iter().all(|q| q == p || *q == Ty::Bool) && (ret == *p || ret == Ty::Bool));
         if !alike || params.len() != typed.len() {
+            if generic {
+                // A function that takes an array no element at a time (`ldexp`, `frexp`): the number
+                // its instance for the element takes is what is wanted where the array is.
+                if let Some(wanted) = params.get(at_array) {
+                    let (wanted, found) = (self.types.display_ty(wanted), self.types.display_ty(&whole));
+                    return Err(self.err(mod_id, span_of(at_array), format!("argument {} type mismatch: expected {wanted}, found {found}", at_array + 1)));
+                }
+            }
             return Ok(None);
         }
-        let number = &params[0];
+        let number = &number.expect("a number among them");
+        let len = if let Ty::Array { len, .. } = whole.base() { *len } else { 0 };
+        let bools = Ty::Array { elem: Box::new(Ty::Bool), len };
         let mut given = Vec::with_capacity(typed.len());
         for (i, t) in typed.into_iter().enumerate() {
+            let flag = params[i] == Ty::Bool;
             let t = match t {
                 Some(t) => t,
                 None => {
                     let arg = &args[i - first];
-                    let hint = if self.takes_its_type(mod_id, arg, scopes) { number } else { &whole };
+                    let hint = if flag { &bools } else if self.takes_its_type(mod_id, arg, scopes) { number } else { &whole };
                     self.check_expr(mod_id, arg, Some(hint), scopes, ret_ty, type_subst)?
                 }
             };
+            if flag {
+                // A condition: one `bool` for every element, or one for each.
+                if t.ty != Ty::Bool && t.ty != bools {
+                    let at = if i < first { span } else { args[i - first].span };
+                    let (array, found) = (self.types.display_ty(&bools), self.types.display_ty(&t.ty));
+                    return Err(self.err(mod_id, at, format!("argument {} type mismatch: expected bool or {array}, found {found}", i + 1)));
+                }
+                given.push(t);
+                continue;
+            }
             if t.ty != *number && (t.ty != whole || elem != *number) {
                 let at = if i < first { span } else { args[i - first].span };
                 let array = Ty::Array { elem: Box::new(number.clone()), len: if let Ty::Array { len, .. } = whole.base() { *len } else { 0 } };

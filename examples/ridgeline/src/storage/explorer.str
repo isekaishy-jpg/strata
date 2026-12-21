@@ -1,0 +1,232 @@
+//! Lazily enumerate the visible directories. Tree snapshots own their strings.
+use std.fmt
+use std.fs
+use std.mem
+use std.path
+use std.sort
+use std.str as s
+use std.vec
+use storage.files
+
+up type Item = {
+    name: str,
+    full: str,
+    key: str,
+    rank: i64,
+    depth: i32,
+    folder: bool = false,
+    expanded: bool = false,
+    stamp: i64 = -1,
+    empty: bool = false,
+}
+
+up type Tree = {
+    root: str = "",
+    stamp: i64 = -1,
+    pool: mem.Arena = mem.Arena.new(&mem.heap),
+    rows: vec.Vec[Item] = vec.Vec.new[Item](&mem.heap),
+    scroll: i32 = 0,
+    limit: i32 = 0,
+    offline: bool = false,
+}
+
+up fn Tree.free(t: *Tree) {
+    t.rows.free()
+    t.pool.destroy()
+}
+
+up fn document(name: str) -> bool {
+    let ext = path.extension(name)
+    return s.eq_ignore_case(ext, "md") || s.eq_ignore_case(ext, "markdown") || s.eq_ignore_case(ext, "mdown") || s.eq_ignore_case(ext, "txt") || s.eq_ignore_case(ext, "mdx")
+}
+
+fn compare(a: Item, b: Item) -> i64 {
+    if a.rank != b.rank {
+        return a.rank - b.rank
+    }
+    let n = if a.key.len < b.key.len { a.key.len } else { b.key.len }
+    loop i in 0..n {
+        if a.key[i] != b.key[i] {
+            return a.key[i] as i64 - b.key[i] as i64
+        }
+    }
+    return a.key.len - b.key.len
+}
+
+fn was_open(old: *vec.Vec[Item], file: str) -> bool {
+    loop i in 0..old.len {
+        let item = &old.slice()[i]
+        if item.expanded && s.eq_ignore_case(item.full, file) {
+            return true
+        }
+    }
+    return false
+}
+
+fn scan(tree: *Tree, dir: str, level: i32, prior: *vec.Vec[Item]) -> bool {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let entries = fs.list_dir(dir, &a) catch {
+        return false
+    }
+    var shown = vec.Vec.new[Item](&a)
+    loop e in entries.slice() {
+        if e.is_link || s.eq(e.name, ".") || s.eq(e.name, "..") {
+            continue
+        }
+        let code = s.eq_ignore_case(path.extension(e.name), "str")
+        if !e.is_dir && !code && !document(e.name) {
+            continue
+        }
+        let key = s.to_lower(e.name, &tree.pool)
+        if e.is_dir && (s.eq(key, ".git") || s.eq(key, "node_modules") || s.eq(key, ".svn") || s.eq(key, ".hg")) {
+            continue
+        }
+        let rank = if e.is_dir { 3 } else if code { 4 } else if s.eq(key, "roadmap.md") { 0 } else if s.eq(key, "readme.md") { 1 } else { 2 }
+        let full = path.join(dir, e.name, &tree.pool)
+        let open = e.is_dir && level < 64 && was_open(prior, full)
+        shown.push(Item {
+            full: full,
+            name: path.basename(full),
+            key: key,
+            rank: rank,
+            depth: level,
+            folder: e.is_dir,
+            expanded: open,
+        })
+    }
+    sort.quicksort(shown.slice(), compare)
+    loop i in 0..shown.len {
+        let item = shown.slice()[i]
+        let before = tree.rows.len
+        tree.rows.push(item)
+        if item.expanded {
+            tree.rows.slice()[before].stamp = files.modified(item.full)
+            let listed = scan(tree, item.full, level + 1, prior)
+            if !listed || tree.rows.len == before + 1 {
+                tree.rows.push(Item {
+                    name: if listed { "No matching files" } else { "Unavailable" },
+                    key: "",
+                    full: "",
+                    depth: level + 1,
+                    rank: 5,
+                    empty: true,
+                })
+            }
+        }
+    }
+    return true
+}
+
+up fn Tree.load_expanded(t: *Tree, folder: str, expanded: ?*vec.Vec[Item]) -> bool {
+    var temp = mem.Arena.new(&mem.heap)
+    defer temp.destroy()
+    let absolute = fs.full_path(folder, &temp) catch {
+        return false
+    }
+    var n = absolute.len
+    loop n > 3 && absolute[n - 1] == '\\' {
+        n -= 1
+    }
+    let dir = absolute[0..n]
+    let same = s.eq_ignore_case(t.root, dir)
+    let stamp = files.modified(dir)
+    if stamp == -1 || !fs.is_dir(dir) {
+        if same {
+            t.offline = true
+        }
+        return false
+    }
+    var prior = t.rows
+    var past = t.pool
+    let previous = t.root
+    t.pool = mem.Arena.new(&mem.heap)
+    t.root = fmt.format(&t.pool, "{}", dir)
+    t.rows = vec.Vec.new[Item](&mem.heap)
+    var none = vec.Vec.new[Item](&mem.heap)
+    if !scan(t, t.root, 0, if expanded != null { expanded } else if same { &prior } else { &none }) {
+        t.free()
+        t.pool = past
+        t.root = previous
+        t.rows = prior
+        if same {
+            t.offline = true
+        }
+        return false
+    }
+    t.stamp = stamp
+    t.offline = false
+    if !same {
+        t.scroll = 0
+    }
+    prior.free()
+    past.destroy()
+    return true
+}
+
+up fn Tree.load(t: *Tree, folder: str) -> bool {
+    return t.load_expanded(folder, null)
+}
+
+up fn Tree.toggle(t: *Tree, index: i64) {
+    if index < 0 || index >= t.rows.len || !t.rows.slice()[index].folder {
+        return
+    }
+    let was = t.rows.slice()[index].expanded
+    t.rows.slice()[index].expanded = !was
+    if !t.load(t.root) {
+        t.rows.slice()[index].expanded = was
+    }
+}
+
+up fn Tree.changed(t: *Tree) -> bool {
+    if t.root.len == 0 {
+        return false
+    }
+    if t.offline || files.modified(t.root) != t.stamp {
+        return true
+    }
+    loop i in 0..t.rows.len {
+        let r = &t.rows.slice()[i]
+        if r.expanded && files.modified(r.full) != r.stamp {
+            return true
+        }
+    }
+    return false
+}
+
+test "supported documents" {
+    assert(document("README.MD") && document("guide.markdown") && document("a.txt"))
+    assert(!document("other.png"))
+}
+
+test use testing.test_support
+
+test "tree orders documents, filters metadata and retains expanded directories across scans" {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let root = test_support.directory(&a)
+    defer test_support.remove(root, &a)
+    fs.mkdir(path.join(root, ".git", &a))
+    fs.mkdir(path.join(root, "node_modules", &a))
+    let sub = path.join(root, "src", &a)
+    fs.mkdir(sub)
+    let names = ["demo.str", "cover.png", "README.md", "other.MDX", "ROADMAP.md"]
+    loop name in names[0..names.len] {
+        assert(files.commit(path.join(root, name, &a), "x", -1))
+    }
+    var tree = Tree {  }
+    defer tree.free()
+    assert(tree.load(root) && tree.rows.len == 5)
+    loop i in 0..5 {
+        assert(tree.rows.slice()[i].rank == i)
+    }
+    tree.toggle(3)
+    assert(tree.rows.len == 6 && tree.rows.slice()[4].empty)
+    assert(files.commit(path.join(sub, "nested.str", &a), "", -1))
+    assert(tree.load(tree.root))
+    assert(s.eq(tree.rows.slice()[4].name, "nested.str") && tree.rows.slice()[4].depth == 1)
+    tree.toggle(3)
+    assert(tree.rows.len == 5 && !tree.rows.slice()[3].expanded)
+    assert(!tree.load(path.join(root, "missing", &a)) && tree.rows.len == 5)
+}

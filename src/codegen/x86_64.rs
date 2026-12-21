@@ -230,6 +230,9 @@ pub struct Asm {
     pub low_half: Option<Reg>,
     /// What the next instruction asks is in the flags already.
     pub answered: bool,
+    /// A register an `and`, `or` or `xor` has just written, and where the code was then: the flags say
+    /// of it what `test` would, so a `test` of it there is not written. Cleared where a block begins.
+    pub said: Option<(Reg, usize)>,
 }
 
 /// Where a statement's code starts: code position, file, line, column, and for inlined code the
@@ -991,6 +994,7 @@ impl Asm {
         self.rex(true, src.is_ext(), false, dst.is_ext());
         self.emit(0x21);
         self.modrm(3, src.low3(), dst.low3());
+        self.said_of(dst);
     }
 
     pub fn or_rr(&mut self, dst: Reg, src: Reg) {
@@ -998,6 +1002,7 @@ impl Asm {
         self.rex(true, src.is_ext(), false, dst.is_ext());
         self.emit(0x09);
         self.modrm(3, src.low3(), dst.low3());
+        self.said_of(dst);
     }
 
     pub fn xor_rr(&mut self, dst: Reg, src: Reg) {
@@ -1005,6 +1010,13 @@ impl Asm {
         self.rex(true, src.is_ext(), false, dst.is_ext());
         self.emit(0x31);
         self.modrm(3, src.low3(), dst.low3());
+        self.said_of(dst);
+    }
+
+    /// `dst` was written by an `and`, `or` or `xor` of all of it, which leave the flags as `test dst,
+    /// dst` would: its zero, sign and parity, no carry and no overflow.
+    fn said_of(&mut self, dst: Reg) {
+        self.said = Some((dst, self.pos()));
     }
 
     pub fn neg_r(&mut self, dst: Reg) {
@@ -1081,6 +1093,9 @@ impl Asm {
         }
         self.emit(op as u8);
         self.emit_mem(dst.low3(), m);
+        if matches!(op, OpRm::And | OpRm::Or | OpRm::Xor) {
+            self.said_of(dst);
+        }
     }
 
     /// `cmp qword ptr [mem], r64`
@@ -1124,6 +1139,9 @@ impl Asm {
     }
 
     pub fn test_rr(&mut self, a: Reg, b: Reg) {
+        if a == b && self.said == Some((a, self.pos())) {
+            return;
+        }
         self.rex(true, b.is_ext(), false, a.is_ext());
         self.emit(0x85);
         self.modrm(3, b.low3(), a.low3());
@@ -1202,6 +1220,10 @@ impl Asm {
             self.emit(imm as u8);
         } else {
             self.emit_i32(imm);
+        }
+        // Of the low half alone where the other is cleared, whose top bit is then 0 as the whole's is.
+        if matches!(op, OpRm::And | OpRm::Or | OpRm::Xor) {
+            self.said_of(dst);
         }
     }
 

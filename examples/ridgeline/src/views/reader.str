@@ -1,0 +1,375 @@
+//! Markdown paragraphs and interactive milestone layout.
+use std.fmt
+use std.mem
+use std.str as s
+use std.vec
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+use kit.text.font
+use kit.text.paragraph
+use kit.ui.workbench as ui
+use model.roadmap
+use model.tabs.View
+use model.workspace.Workspace
+use ui.geometry.clamp
+use ui.geometry.logical
+use ui.ids
+use ui.widgets
+
+// Use native styled paragraphs for visible Markdown. Offscreen blocks use
+// fast text measurements until they enter the viewport.
+fn rich(w: *Workspace, r: *roadmap.Row, x: i32, y: i32, width: i32) -> i32 {
+    let p = &w.p
+    let k = p.scale
+    var layout = paragraph.Layout.new(&mem.heap)
+    defer layout.free()
+    var faces = vec.Vec.new[font.FaceSpan](&w.tmp)
+    var spans = vec.Vec.new[font.PaintSpan](&w.tmp)
+    let text = r.text
+    let raw = r.raw
+    var offset: i64 = 0
+    var i: i64 = 0
+    var bold = false
+    var code = false
+    var start: i64 = 0
+    loop i < raw.len && offset < text.len {
+        if raw[i] == 96 || (!code && i + 1 < raw.len && raw[i] == '*' && raw[i + 1] == '*') {
+            if offset > start && (code || bold) {
+                faces.push(font.FaceSpan {
+                    start: start,
+                    end: offset,
+                    face: if code { &p.code } else { &p.strong },
+                })
+                spans.push(font.PaintSpan {
+                    start: start,
+                    end: offset,
+                    rgb: if code { w.ink.t.accent } else { w.ink.t.text },
+                })
+            }
+            if raw[i] == 96 {
+                code = !code
+                i += 1
+            } else {
+                bold = !bold
+                i += 2
+            }
+            start = offset
+        } else {
+            if raw[i] == text[offset] {
+                offset += 1
+            }
+            i += 1
+        }
+    }
+    if offset > start && (code || bold) {
+        faces.push(font.FaceSpan {
+            start: start,
+            end: offset,
+            face: if code { &p.code } else { &p.strong },
+        })
+        spans.push(font.PaintSpan {
+            start: start,
+            end: offset,
+            rgb: if code { w.ink.t.accent } else { w.ink.t.text },
+        })
+    }
+    if !layout.shape_faces(
+        p.surface.dc,
+        &p.body,
+        text,
+        ui.px(width, k),
+        ui.px(3, k),
+        font.Direction.LeftToRight,
+        faces.slice(),
+    ) {
+        return 0
+    }
+    let b = fnd.RECT {
+        left: ui.px(x, k),
+        right: ui.px(x + width, k),
+        top: ui.px(w.top, k),
+        bottom: ui.px(w.height - 10, k),
+    }
+    if !layout.draw_spans(ui.px(x, k), ui.px(y, k), w.ink.t.text, b, 0, 0, spans.slice()) {
+        return 0
+    }
+    return logical(layout.height, k)
+}
+
+up fn document(w: *Workspace) {
+    let m = &w.current.model
+    let p = &w.p
+    let t = w.ink.t
+    let a = &w.tmp
+    let width = w.right - w.left
+    let doc = w.current.mode == View.Document
+    let x = w.left
+    let limit = w.height - 10
+    let saved = widgets.clip(w, ui.rect(x, w.top, width, limit - w.top))
+    var pos: i32 = 12
+    var group: i64 = -1
+    let restore_row = if w.current.position_pending { w.current.mark } else { -1 }
+    let displacement = w.current.inset
+    w.current.position_pending = false
+    w.current.mark = -1
+    if !doc {
+        loop j in 0..m.groups.len {
+            m.groups.slice()[j].count = 0
+        }
+        loop j in 0..m.rows.len {
+            let r = &m.rows.slice()[j]
+            if w.matches(r) {
+                m.groups.slice()[r.group].count += 1
+            }
+        }
+    }
+    if m.width != width {
+        loop j in 0..m.rows.len {
+            m.rows.slice()[j].height = 0
+        }
+        m.width = width
+    }
+    loop i in 0..m.rows.len {
+        let r = &m.rows.slice()[i]
+        let g = &m.groups.slice()[r.group]
+        if !doc && (!w.matches(r) || (w.current.scope >= 0 && w.current.scope != r.group)) {
+            continue
+        }
+        if restore_row == i {
+            w.current.scroll = pos - 12 + displacement
+        }
+        if w.current.jump == i {
+            w.current.scroll = pos - 12
+            w.current.jump = -1
+        }
+        if pos - 12 <= w.current.scroll {
+            w.current.mark = i
+            w.current.inset = w.current.scroll - (pos - 12)
+        }
+        if doc {
+            r.top = pos
+            let heading = r.kind >= '1' && r.kind <= '6'
+            let task = r.kind == 'd' || r.kind == 'o'
+            let indent = if task || r.kind == 'b' { 30 as i32 } else { 8 as i32 }
+            let face = if r.kind == 'c' { p.code.handle } else if r.kind == '1' { p.title.handle } else if heading { p.strong.handle } else { p.body.handle }
+            if r.height == 0 {
+                r.height = if r.text.len == 0 { 9 as i32 } else { widgets.wrap(
+                    p,
+                    0,
+                    0,
+                    width - indent - 14,
+                    r.text,
+                    face,
+                    0,
+                    true,
+                ) + (if heading { 30 as i32 } else { 14 as i32 }) }
+            }
+            let y = w.top + pos - w.current.scroll
+            if y + r.height > w.top && y < limit && r.text.len > 0 {
+                let box = ui.rect(x, y, width, r.height)
+                if r.kind == 'c' || i == w.current.hit || (w.current.query.len > 0 && s.contains(r.lower, w.current.query)) {
+                    p.fill(
+                        box,
+                        if r.kind == 'c' && i != w.current.hit && (w.current.query.len == 0 || !s.contains(r.lower, w.current.query)) { t.hover } else { t.selected },
+                    )
+                }
+                if task {
+                    widgets.mark(w, x + 4, y + 6, r.kind == 'd', t.background)
+                }
+                if r.kind == 'b' {
+                    p.rounded(ui.rect(x + 10, y + 13, 6, 6), 3, t.accent)
+                }
+                if r.kind == 0 && s.eq(r.text, "---") {
+                    p.fill(ui.rect(x, y + 8, width, 1), t.line)
+                } else {
+                    let color = if r.kind == 'c' || heading { t.accent } else { t.text }
+                    let rich = if heading || r.kind == 'c' || r.text.len > 10000 { 0 as i32 } else { rich(
+                        w,
+                        r,
+                        x + indent,
+                        y + 5,
+                        width - indent - 14,
+                    ) }
+                    if rich > 0 {
+                        r.height = rich + 14
+                    } else {
+                        widgets.wrap(
+                            p,
+                            x + indent,
+                            y + (if heading { 15 as i32 } else { 5 as i32 }),
+                            width - indent - 14,
+                            r.text,
+                            face,
+                            color,
+                            false,
+                        )
+                    }
+                    if heading {
+                        p.fill(ui.rect(x, y + r.height - 4, width, 1), t.line)
+                    }
+                    if y >= w.top {
+                        widgets.add(w, ids.COPY + i, box)
+                    }
+                }
+            }
+            pos += r.height
+            continue
+        }
+        if group != r.group {
+            if group >= 0 {
+                pos += 18
+            }
+            group = r.group
+            let y = w.top + pos - w.current.scroll
+            let sub = if g.sub.len > 0 && !g.folded { widgets.wrap(
+                p,
+                0,
+                0,
+                width - 8,
+                g.sub,
+                p.small.handle,
+                0,
+                true,
+            ) + 9 } else { 0 as i32 }
+            if y + sub + 42 > w.top && y < limit {
+                widgets.label(
+                    w,
+                    x,
+                    y,
+                    width - 203,
+                    32,
+                    fmt.format(a, "{}   {}", g.label, if g.folded { "›" } else { "⌄" }),
+                    ui.Font.Strong,
+                    t.text,
+                )
+                if g.total < 10 {
+                    loop tick in 0..g.total {
+                        p.rounded(
+                            ui.rect(w.right - 111 - (g.total - tick) as i32 * 15, y + 14, 12, 5),
+                            2,
+                            if tick < g.done { 0x259676 as u32 } else { t.line },
+                        )
+                    }
+                }
+                widgets.label(
+                    w,
+                    w.right - 99,
+                    y,
+                    98,
+                    32,
+                    fmt.format(a, "{} of {} done", g.done, g.total),
+                    ui.Font.Small,
+                    t.muted,
+                )
+                if sub > 0 {
+                    widgets.wrap(p, x, y + 34, width - 8, g.sub, p.small.handle, t.muted, false)
+                }
+                if y >= w.top {
+                    widgets.add(w, ids.FOLD + group, ui.rect(x, y, width, 34))
+                }
+            }
+            pos += 42 + sub
+        }
+        if g.folded {
+            continue
+        }
+        let tx = if r.id.len > 0 { 105 as i32 } else { 48 as i32 }
+        let detail = if r.detail.len > 0 { r.detail } else { r.text }
+        var extra: i32 = 0
+        if r.expanded {
+            extra = widgets.wrap(p, 0, 0, width - 73, detail, p.body.handle, 0, true) + 54
+        }
+        let y = w.top + pos - w.current.scroll
+        let height = 58 + extra
+        if y + height > w.top && y < limit {
+            let b = ui.rect(x, y, width, height)
+            let bg = if w.input.hovers(ids.ROW + i) { t.hover } else { t.panel }
+            p.rounded(b, 10, t.line)
+            p.rounded(ui.rect(x + 1, y + 1, width - 2, height - 2), 9, bg)
+            widgets.mark(w, x + 17, y + 21, r.kind == 'd', bg)
+            if r.id.len > 0 {
+                let id = ui.rect(x + 45, y + 17, 51, 24)
+                p.rounded(id, 5, t.hover)
+                p.label(id, r.id, ui.Font.Code, t.muted, true)
+            }
+            widgets.label(
+                w,
+                x + tx,
+                y,
+                width - tx - 42,
+                58,
+                r.label,
+                ui.Font.Strong,
+                if r.kind == 'd' { t.muted } else { t.text },
+            )
+            widgets.label(
+                w,
+                w.right - 29,
+                y,
+                26,
+                58,
+                if r.expanded { "⌃" } else { "⌄" },
+                ui.Font.Strong,
+                t.muted,
+            )
+            let offset = if y < w.top { w.top - y } else { 0 as i32 }
+            if offset < 58 {
+                widgets.add(w, ids.ROW + i, ui.rect(x, y + offset, width, 58 - offset))
+            }
+            if r.expanded {
+                widgets.wrap(p, x + 46, y + 54, width - 73, detail, p.body.handle, t.muted, false)
+                let link_y = y + height - 43
+                if link_y >= w.top {
+                    widgets.btn(
+                        w,
+                        ids.SOURCE + i,
+                        ui.rect(x + 35, link_y, 157, 32),
+                        "In document  ↗",
+                        false,
+                    )
+                    if r.link.len > 0 {
+                        widgets.btn(
+                            w,
+                            ids.LINK + i,
+                            ui.rect(x + 205, link_y, clamp(width - 230, 310), 32),
+                            fmt.format(a, "Open  {}", r.link),
+                            false,
+                        )
+                    }
+                }
+            }
+        }
+        pos += height + 5
+    }
+    if !doc && group < 0 {
+        widgets.label(
+            w,
+            x + 8,
+            w.top + 30,
+            width - 16,
+            35,
+            "No matching milestones",
+            ui.Font.Strong,
+            t.text,
+        )
+        widgets.btn(
+            w,
+            ids.SHOW_ALL,
+            ui.rect(x + 8, w.top + 80, 178, 36),
+            "Show all milestones",
+            true,
+        )
+    }
+    gdi.RestoreDC(p.surface.dc, saved)
+    let view = limit - w.top
+    w.current.max_scroll = clamp(pos + 20 - view, 100000000)
+    if w.current.max_scroll > 0 {
+        let size = clamp(
+            (view as i64 * view as i64 / (view + w.current.max_scroll) as i64) as i32,
+            view - 20,
+        ) + 16
+        let track = clamp(w.current.scroll, w.current.max_scroll)
+        let y = w.top + ((view - size) as i64 * track as i64 / w.current.max_scroll as i64) as i32
+        p.rounded(ui.rect(w.width - 11, y, 5, size), 3, t.muted)
+    }
+}

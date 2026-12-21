@@ -81,22 +81,23 @@ class Gen:
         if op == 'neg':
             a, fa = self.expr(t, d - 1)
             return f'(-{a})', lambda env: -fa(env)
-        end = '_f32' if t == 'f32' else ''
+        # One name for f32 and f64 (MATH.md, decision 8): an f32's argument says it is one.
+        of = (lambda e: f'({e} as f32)') if t == 'f32' else (lambda e: e)
         if op == 'of one':
             a, fa = self.expr(t, d - 1)
             how = r.choice(['floor', 'ceil', 'trunc', 'round', 'round_even', 'abs', 'sqrt'])
             if how == 'abs':
-                return f'math.abs_{t}({a})', lambda env: abs(fa(env))
+                return f'math.abs({of(a)})', lambda env: abs(fa(env))
             if how == 'sqrt':
-                return f'math.sqrt{end}(math.abs_{t}({a}))', lambda env: rnd(math.sqrt(abs(fa(env))), t)
-            return f'math.{how}{end}({a})', lambda env: whole(fa(env), how)
+                return f'math.sqrt(math.abs({of(a)}))', lambda env: rnd(math.sqrt(abs(fa(env))), t)
+            return f'math.{how}({of(a)})', lambda env: whole(fa(env), how)
         if op == 'sign':
             (a, fa), (b, fb) = self.expr(t, d - 1), self.expr(t, d - 1)
 
             def signed(env):
                 x, y = fa(env), fb(env)
                 return math.copysign(x, y)
-            return f'math.copysign{end}({a}, {b})', signed
+            return f'math.copysign({of(a)}, {b})', signed
         if op == 'arrays':
             # One element of arithmetic on arrays, a number perhaps standing for one of them.
             n = r.choice([2, 3, 4, 8])

@@ -1,0 +1,381 @@
+//! Settings panel, option changes and their immediate effects on open tabs.
+use std.fmt
+use std.windows.Win32.Graphics.Gdi as gdi
+use kit.ui.chrome
+use kit.ui.workbench as ui
+use model.tabs.View
+use model.workspace.Workspace
+use storage.settings
+use ui.geometry.clamp
+use ui.ids
+use ui.widgets
+
+up fn show_settings(w: *Workspace, show: bool) {
+    w.menu = show
+    w.input = ui.State {  }
+    w.buttons.clear()
+    w.dragging_files = false
+    w.seek = false
+    w.current.search.dragging = false
+    if show {
+        w.message = ""
+        w.current.view.blur()
+        w.current.search.editor.cancel_composition()
+    } else {
+        w.current.view.focused = w.current.mode == View.Code && !w.current.finding
+    }
+}
+
+up fn setting(w: *Workspace, id: i64) {
+    let o = &w.options
+    let prior = w.code_dark
+    let prior_numbers = o.numbers
+    if id == ids.PREFS || id == ids.DISMISS || id == ids.FINISH {
+        show_settings(w, !w.menu)
+        return
+    } else if id == ids.EDIT_PAGE || id == ids.WORK_PAGE {
+        w.workspace_page = id == ids.WORK_PAGE
+        return
+    } else if id == ids.DEFAULTS {
+        w.options = settings.Options {  }
+        w.code_dark = true
+        w.reader_dark = false
+    } else if id == ids.SMALLER {
+        if o.size > 12 {
+            o.size -= 1
+        }
+    } else if id == ids.LARGER {
+        if o.size < 24 {
+            o.size += 1
+        }
+    } else if id >= ids.INDENTS && id < ids.INDENTS + 3 {
+        let steps: [3]i32 = [2, 4, 8]
+        o.indent = steps[id - ids.INDENTS]
+    } else if id >= ids.RULERS && id < ids.RULERS + 4 {
+        let stops: [4]i32 = [0, 80, 100, 120]
+        o.ruler = stops[id - ids.RULERS]
+    } else if id == ids.NUMBERS {
+        o.numbers = !o.numbers
+    } else if id == ids.GUIDES {
+        o.guides = !o.guides
+    } else if id == ids.HIGHLIGHT {
+        o.highlight = !o.highlight
+    } else if id == ids.AUTO_INDENT {
+        o.auto_indent = !o.auto_indent
+    } else if id == ids.READ_DARK {
+        w.reader_dark = !w.reader_dark
+    } else if id == ids.EDIT_DARK {
+        w.code_dark = !w.code_dark
+    } else if id == ids.BANNER {
+        o.banner = !o.banner
+    } else if id == ids.DOCUMENT_FIRST {
+        o.document = !o.document
+    } else if id == ids.LIVE {
+        o.live = !o.live
+    } else if id == ids.SEARCHES {
+        o.searches = !o.searches
+    } else {
+        return
+    }
+    if prior_numbers != o.numbers {
+        loop i in 0..w.tabs.len {
+            let tab = w.tabs.slice()[i]
+            if tab.mode == View.Code {
+                tab.position_pending = true
+            }
+        }
+    }
+    if w.code_dark != prior {
+        loop tab in w.tabs.slice() {
+            tab.lex.revision = -1
+        }
+    }
+    w.apply_theme()
+    w.last = -1.0
+    if !o.save(w.options_path) {
+        w.note("Could not save settings")
+    }
+}
+
+fn item_text(w: *Workspace, y: i32, name: str, detail: str) {
+    let b = w.menu_rect
+    let t = w.ink.t
+    let h = w.item_height
+    let lines = h >= 54 && detail.len > 0
+    let x = b.x + 26
+    widgets.label(w, x, y, b.w - 148, if lines { h - 19 } else { h }, name, ui.Font.Strong, t.text)
+    if lines {
+        widgets.label(w, x, y + h / 2, b.w - 101, 24, detail, ui.Font.Small, t.muted)
+    }
+    w.p.fill(ui.rect(x, y + h - 1, b.w - 52, 1), t.line)
+}
+
+fn toggle_option(w: *Workspace, id: i64, y: i32, name: str, detail: str, on: bool) {
+    let b = w.menu_rect
+    let t = w.ink.t
+    let h = w.item_height
+    let row = ui.rect(b.x + 14, y + 1, b.w - 28, h - 3)
+    widgets.add(w, id, row)
+    if w.input.hovers(id) {
+        w.p.rounded(row, 7, t.hover)
+    }
+    item_text(w, y, name, detail)
+    let x = b.x + b.w - 67
+    let top = y + (h - 22) / 2
+    w.p.rounded(ui.rect(x, top, 41, 22), 11, if on { t.accent } else { t.muted })
+    w.p.rounded(
+        ui.rect(x + (if on { 22 as i32 } else { 3 as i32 }), top + 3, 16, 16),
+        8,
+        if on { t.accent_text } else { t.panel },
+    )
+}
+
+fn choice(w: *Workspace, id: i64, b: ui.Rect, text: str, on: bool) {
+    widgets.add(w, id, b)
+    let t = w.ink.t
+    if on || w.input.hovers(id) {
+        w.p.rounded(b, 6, if on { t.selected } else { t.hover })
+    }
+    w.p.label(b, text, ui.Font.Strong, if on { t.accent } else { t.muted }, true)
+}
+
+// Draw a single modal layer. Its controls replace the underlying document hit targets.
+up fn settings_panel(w: *Workspace) {
+    let p = &w.p
+    let t = w.ink.t
+    let o = &w.options
+    let width: i32 = 468
+    let height = clamp(w.height - 64, 656)
+    let x = w.width - width - 14
+    let y: i32 = 56
+    let right = x + width - 26
+    w.menu_rect = ui.rect(x, y, width, height)
+    let pixels = &p.surface.pixels
+    gdi.GdiFlush()
+    loop j in ui.px(48, p.scale) as i64..pixels.height as i64 {
+        let row = pixels.row(j as i32)
+        loop i in 0..row.len {
+            let c = row[i]
+            row[i] = ((c & 0xfefefe) >> 1) + 0x060d12
+        }
+    }
+    w.buttons.clear()
+    widgets.add(w, ids.PREFS, ui.rect(w.width - 415, 8, 35, 32))
+    var bar = chrome.titlebar(w.width, 0)
+    w.buttons.push(bar.button(chrome.Command.Minimize, ids.MINIMIZE))
+    w.buttons.push(bar.button(chrome.Command.Maximize, ids.MAXIMIZE))
+    w.buttons.push(bar.button(chrome.Command.Close, ids.CLOSE))
+    p.rounded(ui.rect(x - 1, y - 1, width + 2, height + 2), 15, t.line)
+    p.rounded(w.menu_rect, 14, t.panel)
+    let roomy = height >= 554
+    let title_h = if roomy { 74 as i32 } else { 52 as i32 }
+    widgets.label(w, x + 24, y, 300, title_h, "Settings", ui.Font.Title, t.text)
+    widgets.label(w, right - 75, y, 44, title_h, "Esc", ui.Font.Small, t.muted)
+    widgets.btn(w, ids.DISMISS, ui.rect(right - 28, y + (title_h - 32) / 2, 32, 32), "×", false)
+    let tabs = y + title_h
+    p.rounded(ui.rect(x + 23, tabs, width - 46, 36), 8, t.background)
+    choice(w, ids.EDIT_PAGE, ui.rect(x + 26, tabs + 3, 207, 30), "Editor", !w.workspace_page)
+    choice(w, ids.WORK_PAGE, ui.rect(x + 235, tabs + 3, 207, 30), "Workspace", w.workspace_page)
+    var top = tabs + 41
+    let footer = if roomy { 76 as i32 } else { 53 as i32 }
+    let count = if w.workspace_page { 6 as i32 } else { 7 as i32 }
+    let h = (y + height - footer - top) / count
+    w.item_height = h
+    if !w.workspace_page {
+        item_text(w, top, "Font size", "")
+        let middle = top + (h - 30) / 2
+        p.rounded(ui.rect(right - 125, middle - 2, 125, 34), 7, t.background)
+        widgets.btn(w, ids.SMALLER, ui.rect(right - 123, middle, 32, 30), "−", false)
+        p.label(
+            ui.rect(right - 91, middle, 57, 30),
+            fmt.format(&w.tmp, "{} px", o.size),
+            ui.Font.Small,
+            t.text,
+            true,
+        )
+        widgets.btn(w, ids.LARGER, ui.rect(right - 34, middle, 32, 30), "+", false)
+        top += h
+        item_text(w, top, "Tab width", "")
+        let indents: [3]i32 = [2, 4, 8]
+        loop i in 0..3 {
+            choice(
+                w,
+                ids.INDENTS + i,
+                ui.rect(right - 126 + i as i32 * 42, top + (h - 30) / 2, 42, 30),
+                fmt.format(&w.tmp, "{}", indents[i]),
+                o.indent == indents[i],
+            )
+        }
+        top += h
+        item_text(w, top, "Column ruler", "")
+        let stops: [4]i32 = [0, 80, 100, 120]
+        loop i in 0..4 {
+            choice(
+                w,
+                ids.RULERS + i,
+                ui.rect(right - 184 + i as i32 * 46, top + (h - 30) / 2, 46, 30),
+                if i == 0 { "Off" } else { fmt.format(&w.tmp, "{}", stops[i]) },
+                o.ruler == stops[i],
+            )
+        }
+        top += h
+        toggle_option(
+            w,
+            ids.NUMBERS,
+            top,
+            "Line numbers",
+            "Show the line number gutter.",
+            o.numbers,
+        )
+        toggle_option(
+            w,
+            ids.GUIDES,
+            top + h,
+            "Indentation guides",
+            "Connect nested blocks with vertical lines.",
+            o.guides,
+        )
+        toggle_option(
+            w,
+            ids.HIGHLIGHT,
+            top + 2 * h,
+            "Highlight current line",
+            "Shade the line containing the cursor.",
+            o.highlight,
+        )
+        toggle_option(
+            w,
+            ids.AUTO_INDENT,
+            top + 3 * h,
+            "Auto-indent",
+            "Keep indentation when starting a new line.",
+            o.auto_indent,
+        )
+    } else {
+        toggle_option(
+            w,
+            ids.EDIT_DARK,
+            top,
+            "Dark editor",
+            "Use a dark code theme for this project.",
+            w.code_dark,
+        )
+        toggle_option(
+            w,
+            ids.READ_DARK,
+            top + h,
+            "Dark reader",
+            "Use a dark Markdown theme for this project.",
+            w.reader_dark,
+        )
+        toggle_option(
+            w,
+            ids.BANNER,
+            top + 2 * h,
+            "Roadmap banner",
+            "Show the landscape and milestone summary.",
+            o.banner,
+        )
+        toggle_option(
+            w,
+            ids.DOCUMENT_FIRST,
+            top + 3 * h,
+            "Open in Document view",
+            "Read new roadmaps from the beginning.",
+            o.document,
+        )
+        toggle_option(
+            w,
+            ids.LIVE,
+            top + 4 * h,
+            "Live reload",
+            "Refresh unmodified files when they change.",
+            o.live,
+        )
+        toggle_option(
+            w,
+            ids.SEARCHES,
+            top + 5 * h,
+            "Remember searches",
+            "Include search terms in local tab sessions.",
+            o.searches,
+        )
+    }
+    let fy = y + height - (footer + 34) / 2
+    widgets.btn(w, ids.DEFAULTS, ui.rect(x + 16, fy, 140, 34), "Reset defaults", false)
+    widgets.btn(w, ids.FINISH, ui.rect(right - 87, fy, 87, 34), "Done", true)
+    if w.input.keyboard_focus {
+        let focused = w.input.focused
+        if focused != null {
+            loop i in 0..w.buttons.len {
+                let c = &w.buttons.slice()[i]
+                let cid = c.id
+                if cid != null && w.input.focuses(cid) {
+                    p.fill(
+                        ui.rect(c.bounds.x + 3, c.bounds.y + c.bounds.h - 2, c.bounds.w - 6, 2),
+                        t.accent,
+                    )
+                }
+            }
+        }
+    }
+}
+
+test use std.path
+test use model.workspace
+test use testing.test_support
+
+test "settings apply to every editor, persist immediately and reset without replacing tabs" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let scratch = test_support.directory(&w.settings)
+    defer test_support.remove(scratch, &w.settings)
+    w.options_path = path.join(scratch, "settings.txt", &w.settings)
+    w.new_buffer(true)
+    w.new_buffer(false)
+    setting(&w, ids.PREFS)
+    assert(w.menu && !w.current.view.focused)
+    setting(&w, ids.LARGER)
+    setting(&w, ids.NUMBERS)
+    setting(&w, ids.INDENTS + 2)
+    setting(&w, ids.RULERS + 2)
+    setting(&w, ids.GUIDES)
+    setting(&w, ids.HIGHLIGHT)
+    setting(&w, ids.AUTO_INDENT)
+    setting(&w, ids.WORK_PAGE)
+    setting(&w, ids.LIVE)
+    setting(&w, ids.SEARCHES)
+    setting(&w, ids.BANNER)
+    setting(&w, ids.DOCUMENT_FIRST)
+    setting(&w, ids.READ_DARK)
+    setting(&w, ids.EDIT_DARK)
+    let disk = settings.load(w.options_path)
+    assert(w.workspace_page && w.reader_dark && !w.code_dark)
+    assert(disk == w.options && !disk.numbers && !disk.guides && !disk.highlight && !disk.auto_indent)
+    assert(disk.size == 17 && disk.indent == 8 && disk.ruler == 100)
+    assert(!disk.live && !disk.searches && !disk.banner && disk.document)
+    loop t in w.tabs.slice() {
+        assert(t.position_pending && t.lex.revision == -1)
+    }
+    setting(&w, ids.DEFAULTS)
+    setting(&w, ids.FINISH)
+    assert(settings.load(w.options_path) == settings.Options {  })
+    assert(!w.menu && w.current.view.focused && w.tabs.len == 2)
+}
+
+test use std.str as s
+
+test "font limits hold and a missing preferences path surfaces a save failure" {
+    var w = workspace.create()
+    defer w.cleanup()
+    w.options.size = 13
+    setting(&w, ids.SMALLER)
+    setting(&w, ids.SMALLER)
+    assert(w.options.size == 12 && s.eq(w.message, "Could not save settings"))
+    w.options.size = 24
+    setting(&w, ids.LARGER)
+    assert(w.options.size == 24)
+    let previous = w.options
+    setting(&w, -1)
+    assert(w.options == previous)
+}

@@ -208,6 +208,8 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
             MathOp::MulHighSigned => ends_in(RAX | RDX | unless_kept(args[1], R11), RAX | RDX),
             MathOp::DivWide => ends_in(RAX | RDX | unless_kept(args[2], R11), RAX | RDX),
             MathOp::Swap | MathOp::Sum => works(unless_kept(args[1], R11)),
+            // Each read before the result is written.
+            MathOp::AndNot => works(unless_kept(args[0], RAX) | unless_kept(args[1], R11)),
             // Worked out in RAX where it is not just before.
             MathOp::AddOver | MathOp::MulOver => works(RAX | unless_kept(args[1], R11)),
             MathOp::SubOver => works(unless_kept(args[0], RAX) | unless_kept(args[1], R11)),

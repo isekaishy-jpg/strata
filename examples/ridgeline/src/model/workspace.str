@@ -1,0 +1,994 @@
+//! Tab lifecycle, navigation, search and edits. The active tab is borrowed from tabs or blank.
+use std.fmt
+use std.fs
+use std.mem
+use std.path
+use std.str as s
+use std.vec
+use kit.text.font
+use kit.ui.workbench as ui
+use kit.window.run
+use model.roadmap
+use model.tabs.Filter
+use model.tabs.Tab
+use model.tabs.View
+use model.tabs.make_tab
+use model.tabs.release_tab
+use model.tabs.row_key
+use storage.explorer
+use storage.files
+use storage.picker
+use storage.settings
+use ui.geometry.clamp
+use ui.palette
+
+let SAMPLE = r#"//! A small Strata program. Edit here or open a .str file.
+use std.fmt
+
+type Milestone = {
+    name: str,
+    done: bool = false,
+}
+
+fn status(item: Milestone) -> str {
+    if item.done { return "Complete" }
+    return "Open"
+}
+
+up fn main() -> i64 {
+    let task = Milestone { name: "Build Ridgeline", done: true }
+    fmt.println("{} · {}", task.name, status(task))
+    return 0
+}
+
+test "open by default" {
+    let item = Milestone { name: "Review" }
+    assert(!item.done)
+}
+"#
+
+// Keep blocking native dialogs at the workspace boundary. A non-interactive
+// host can provide its own responses without replacing the file operations.
+up type Dialogs = {
+    message: fn(?*u8, str, u32) -> i32 = files.dialog,
+    file: fn(?*u8, str, bool, bool, mem.Allocator) -> str = files.choose,
+    folder: fn(?*u8, str, mem.Allocator) -> str = picker.choose,
+}
+
+up type Workspace = {
+    dialogs: Dialogs = Dialogs {  },
+    title_dirty: bool = true,
+    options: settings.Options = settings.Options {  },
+    options_path: str = "",
+    menu: bool = false,
+    workspace_page: bool = false,
+    menu_rect: ui.Rect = ui.Rect {  },
+    item_height: i32 = 0,
+    editor_font: font.Face = font.Face.new(&mem.heap),
+    loaded_size: i32 = 0,
+    measure: i32 = 360,
+    current: *Tab,
+    blank: *Tab,
+    tabs: vec.Vec[*Tab] = vec.Vec.new[*Tab](&mem.heap),
+    tree: explorer.Tree = explorer.Tree {  },
+    browse: bool = true,
+    index: i64 = -1,
+    tab_first: i64 = 0,
+    visible: i64 = 1,
+    reveal_tab: bool = true,
+    active_tick: i64 = 0,
+    serial: i64 = 0,
+    settings: mem.Arena = mem.Arena.new(&mem.heap),
+    sessions: str = "",
+    reader_dark: bool = false,
+    code_dark: bool = true,
+    pref: str = "",
+    hover_since: f64 = 0.0,
+    dragging_files: bool = false,
+    file_filter: i64 = 0,
+    id: run.WindowId = 0,
+    hwnd: ?*u8 = null,
+    root: str = "",
+    initial: str = "",
+    art: str = "",
+    css: str = "",
+    tmp: mem.Arena = mem.Arena.new(&mem.heap),
+    last: f64 = -1.0,
+    ink: palette.Ink = palette.Ink {  },
+    dark: bool = false,
+    p: ui.Painter = ui.Painter.new(&mem.heap),
+    input: ui.State = ui.State {  },
+    buttons: vec.Vec[ui.Control] = vec.Vec.new[ui.Control](&mem.heap),
+    width: i32 = 0,
+    height: i32 = 0,
+    side: i32 = 0,
+    top: i32 = 0,
+    left: i32 = 0,
+    right: i32 = 0,
+    mx: i32 = 0,
+    my: i32 = 0,
+    seek: bool = false,
+    field: ui.Rect = ui.Rect {  },
+    message: str = "",
+    expires: f64 = 0.0,
+    now: f64 = 0.0,
+}
+
+fn copy(a: mem.Allocator, text: str) -> str {
+    return fmt.format(a, "{}", text)
+}
+
+up fn Workspace.note(w: *Workspace, text: str) {
+    w.message = text
+    w.expires = w.now + 2.6
+}
+
+up fn Workspace.clear_search(w: *Workspace) {
+    w.current.search.free()
+    w.current.query_store.reset()
+    w.current.query = ""
+    w.current.finding = false
+    w.current.hit = -1
+}
+
+up fn Workspace.mode_to(w: *Workspace, mode: View) {
+    if w.current.mode == View.Milestones {
+        w.current.task_scroll = w.current.scroll
+    }
+    if w.current.mode == View.Document {
+        w.current.doc_scroll = w.current.scroll
+    }
+    w.clear_search()
+    w.current.position_pending = false
+    w.current.mark = -1
+    w.current.mode = mode
+    w.current.side_scroll = 0
+    w.current.jump = -1
+    w.current.scroll = if mode == View.Document { w.current.doc_scroll } else { w.current.task_scroll }
+    // The old view's scroll limit cannot constrain the new view before its first layout.
+    w.current.max_scroll = w.current.scroll
+    if mode == View.Code {
+        w.current.view.focused = true
+        w.current.outlined = -1
+    } else {
+        w.current.view.blur()
+    }
+}
+
+up fn Workspace.sync_road(w: *Workspace, file: str, force: bool) -> bool {
+    let stamp = files.modified(file)
+    let changed = !s.eq(file, w.current.road)
+    if !force && !changed && stamp == w.current.stamp && !w.current.pause {
+        return true
+    }
+    var next = mem.Arena.new(&mem.heap)
+    let data = files.read(file, &next)
+    if data == null || stamp != files.modified(file) {
+        next.destroy()
+        if !changed {
+            w.current.pause = true
+        }
+        return false
+    }
+    let md = files.unmark(data)
+    // Build on a separate arena to keep the last complete snapshot on failures.
+    let old = w.current.model
+    w.current.stamp = stamp
+    w.current.pause = false
+    var previous = w.current.storage
+    defer previous.destroy()
+    w.current.storage = mem.Arena.new(&mem.heap)
+    w.current.road = copy(&w.current.storage, file)
+    w.current.model = roadmap.parse(copy(&w.current.storage, md), &w.current.storage)
+    next.destroy()
+    if !changed {
+        if !w.menu {
+            w.input.pressed = null
+        }
+        w.current.hit = -1
+        w.current.jump = -1
+        let mark = w.current.mark
+        if mark >= 0 && mark < old.rows.len {
+            w.current.mark = w.current.locate(mark, row_key(&old.rows.slice()[mark]))
+            w.current.position_pending = w.current.mark >= 0
+        }
+        loop j in 0..old.groups.len {
+            if j < w.current.model.groups.len && old.groups.slice()[j].folded && s.eq(
+                old.groups.slice()[j].label,
+                w.current.model.groups.slice()[j].label,
+            ) {
+                w.current.model.groups.slice()[j].folded = true
+            }
+        }
+        loop i in 0..old.rows.len {
+            let r = &old.rows.slice()[i]
+            if !r.expanded {
+                continue
+            }
+            // Resolve duplicates the same way as session restore. Prefer the
+            // previous position, then the nearest matching milestone or row.
+            let index = w.current.locate(i, row_key(r))
+            if index >= 0 {
+                w.current.model.rows.slice()[index].expanded = true
+            }
+        }
+        if w.current.scope >= w.current.model.groups.len || (w.current.scope >= 0 && !s.eq(
+            old.groups.slice()[w.current.scope].label,
+            w.current.model.groups.slice()[w.current.scope].label,
+        )) {
+            w.current.scope = -1
+        }
+        w.current.reconcile_filter()
+        if w.current.mode == View.Milestones && w.current.model.total == 0 {
+            w.mode_to(View.Document)
+        }
+        w.note("Roadmap refreshed")
+    } else {
+        w.current.filter = if w.current.model.total > w.current.model.done { Filter.Open } else { Filter.All }
+        w.current.scope = -1
+        w.mode_to(
+            if w.current.model.total > 0 && !w.options.document { View.Milestones } else { View.Document },
+        )
+        w.current.scroll = 0
+        w.current.task_scroll = 0
+        w.current.doc_scroll = 0
+    }
+    return true
+}
+
+fn Workspace.baseline_to(w: *Workspace, text: str, file: str) {
+    // Both inputs may still borrow the previous snapshot.
+    var previous = w.current.original
+    defer previous.destroy()
+    w.current.original = mem.Arena.new(&mem.heap)
+    w.current.baseline = copy(&w.current.original, text)
+    w.current.file = copy(&w.current.original, file)
+    w.current.dirty = false
+    w.current.conflict = false
+    w.current.code_stamp = if w.current.file.len > 0 { files.modified(w.current.file) } else { -1 }
+}
+
+fn Workspace.load_source(w: *Workspace, file: str, raw: str) -> bool {
+    let text = files.unmark(raw)
+    if !w.current.view.editor.load(text) {
+        return false
+    }
+    w.current.position_pending = false
+    w.current.hit = -1
+    w.current.source_top = 0
+    w.current.inset = 0
+    w.current.view.invalidate()
+    w.current.view.scroll = 0
+    w.current.lex.revision = -1
+    w.current.outlined = -1
+    w.current.bom = raw.len != text.len
+    w.current.crlf = s.contains(text, "\r\n")
+    w.baseline_to(text, file)
+    return true
+}
+
+up fn create() -> Workspace {
+    let blank = make_tab()
+    return Workspace { current: blank, blank: blank }
+}
+
+up fn Workspace.cleanup(w: *Workspace) {
+    loop tab in w.tabs.slice() {
+        release_tab(tab)
+    }
+    w.tabs.free()
+    release_tab(w.blank)
+    w.tree.free()
+    w.editor_font.free()
+    w.buttons.free()
+    w.p.free()
+    w.tmp.destroy()
+    w.settings.destroy()
+}
+
+up fn Workspace.lookup(w: *Workspace, file: str) -> i64 {
+    if file.len > 0 {
+        loop i in 0..w.tabs.len {
+            if s.eq_ignore_case(w.tabs.slice()[i].filename(), file) {
+                return i
+            }
+        }
+    }
+    return -1
+}
+
+up type SaveError =
+    | Extension
+    | AlreadyOpen
+    | Conflict
+    | TooLarge
+    | Write
+
+// Check the bytes as well as the timestamp. An external editor can preserve
+// file times or change just the UTF-8 byte order mark.
+up fn Workspace.save_to(w: *Workspace, dest: str) -> void ! SaveError {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    if !s.eq_ignore_case(path.extension(dest), "str") {
+        return err(SaveError.Extension)
+    }
+    let other = w.lookup(dest)
+    if other >= 0 && other != w.index {
+        return err(SaveError.AlreadyOpen)
+    }
+    let expected = files.modified(dest)
+    let t = w.current
+    if s.eq_ignore_case(dest, t.file) {
+        let disk = files.read(dest, &a)
+        if disk == null || !s.eq(files.unmark(disk), t.baseline) || (disk.len != t.baseline.len) != t.bom {
+            t.conflict = true
+            return err(SaveError.Conflict)
+        }
+    }
+    let text = t.view.editor.value.contents()
+    if !files.fits_source(text.len, t.bom) {
+        return err(SaveError.TooLarge)
+    }
+    let data = if t.bom { fmt.format(&a, "﻿{}", text) } else { text }
+    if !files.commit(dest, data, expected) {
+        return err(SaveError.Write)
+    }
+    w.baseline_to(text, dest)
+    w.tree.load(w.tree.root)
+    w.title_dirty = true
+    w.note("Saved")
+    return ok()
+}
+
+up fn Workspace.save(w: *Workspace, ask: bool) -> bool {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    var dest = w.current.file
+    if ask || dest.len == 0 {
+        dest = w.dialogs.file(
+            w.hwnd,
+            if dest.len == 0 { path.join(w.tree.root, "Untitled.str", &a) } else { dest },
+            true,
+            true,
+            &a,
+        )
+        if dest.len == 0 {
+            return false
+        }
+    }
+    w.save_to(dest) catch |reason| {
+        let message = match reason {
+            SaveError.Extension => "Choose a filename ending in .str."
+            SaveError.AlreadyOpen => "That file is already open in another tab. Choose a different name."
+            SaveError.Conflict => "The original file changed or is unavailable. Use Save as to keep both versions."
+            SaveError.TooLarge => "This buffer exceeds the 8 MiB file limit."
+            SaveError.Write => "Could not save. Check the folder permissions or choose Save as."
+        }
+        w.dialogs.message(w.hwnd, message, 48)
+        return false
+    }
+    return true
+}
+
+up fn Workspace.allow_replace(w: *Workspace) -> bool {
+    if !w.current.dirty {
+        return true
+    }
+    let choice = w.dialogs.message(
+        w.hwnd,
+        fmt.format(
+            &w.tmp,
+            "Save changes to {}?\n\nYes saves the file. No discards your edits. Cancel keeps editing.",
+            if w.current.file.len > 0 { w.current.file } else { w.current.title(&w.tmp) },
+        ),
+        35,
+    )
+    if choice == 6 {
+        return w.save(false)
+    }
+    return choice == 7
+}
+
+up fn Workspace.update_code(w: *Workspace) {
+    let e = &w.current.view.editor
+    if e.revision == w.current.lex.revision {
+        return
+    }
+    let text = e.value.contents()
+    w.current.lex.scan(text, w.ink, e.revision)
+    w.current.dirty = !s.eq(text, w.current.baseline)
+}
+
+up fn Workspace.apply_theme(w: *Workspace) {
+    let dark = if w.current.mode == View.Code { w.code_dark } else { w.reader_dark }
+    if dark != w.dark {
+        w.dark = dark
+        w.ink = palette.load(w.css, dark)
+    }
+}
+
+up fn Workspace.activate(w: *Workspace, index: i64) {
+    if index >= w.tabs.len || index < -1 {
+        return
+    }
+    if w.current.view.focused {
+        w.current.view.blur()
+    }
+    w.current.search.dragging = false
+    w.current.finding = false
+    w.index = index
+    w.current = if index < 0 { w.blank } else { w.tabs.slice()[index] }
+    w.apply_theme()
+    w.active_tick += 1
+    w.current.tick = w.active_tick
+    w.current.view.focused = w.current.mode == View.Code
+    w.last = -1.0
+    w.current.outlined = -1
+    w.reveal_tab = true
+    w.input = ui.State {  }
+    w.message = ""
+    if w.current.mode == View.Code {
+        w.update_code()
+    }
+    w.title_dirty = true
+}
+
+up fn Workspace.close_tab(w: *Workspace, index: i64) {
+    let t = w.tabs.get(index)
+    if t == null {
+        return
+    }
+    if t.dirty {
+        w.activate(index)
+        if !w.allow_replace() {
+            return
+        }
+    }
+    let was = index == w.index
+    let removed = w.tabs.remove(index)
+    if was {
+        let next = if index < w.tabs.len { index } else { w.tabs.len - 1 }
+        w.activate(next)
+    } else if index < w.index {
+        w.index -= 1
+    }
+    release_tab(removed)
+    w.reveal_tab = true
+    if w.index < 0 {
+        w.browse = true
+    }
+}
+
+up fn Workspace.allow_close(w: *Workspace) -> bool {
+    let original = w.index
+    loop i in 0..w.tabs.len {
+        if w.tabs.slice()[i].dirty {
+            w.activate(i)
+            if !w.allow_replace() {
+                return false
+            }
+        }
+    }
+    if w.index != original {
+        w.activate(original)
+    }
+    return true
+}
+
+up fn Workspace.new_buffer(w: *Workspace, sample: bool) {
+    let fresh = make_tab()
+    w.serial += 1
+    fresh.serial = w.serial
+    let prev = w.current
+    w.current = fresh
+    w.load_source("", if sample { SAMPLE } else { "" })
+    w.mode_to(View.Code)
+    w.current = prev
+    w.tabs.push(fresh)
+    w.activate(w.tabs.len - 1)
+}
+
+up fn Workspace.open_file(w: *Workspace, file: str, quiet: bool) {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let full = fs.full_path(file, &a) catch {
+        w.note("Path unavailable")
+        return
+    }
+    let existing = w.lookup(full)
+    if existing >= 0 {
+        w.activate(existing)
+        return
+    }
+    let fresh = make_tab()
+    let prev = w.current
+    w.current = fresh
+    var success = false
+    if s.eq_ignore_case(path.extension(full), "str") {
+        let stamp = files.modified(full)
+        let data = files.read(full, &a)
+        if data != null && stamp == files.modified(full) && w.load_source(full, data) {
+            w.current.code_stamp = stamp
+            w.mode_to(View.Code)
+            success = true
+        }
+    } else {
+        success = w.sync_road(full, true)
+    }
+    w.current = prev
+    if !success {
+        release_tab(fresh)
+        if quiet {
+            return
+        }
+        w.dialogs.message(
+            w.hwnd,
+            "Could not open this file. Choose UTF-8 Markdown or Strata source up to 8 MiB.",
+            48,
+        )
+        return
+    }
+    w.tabs.push(fresh)
+    w.activate(w.tabs.len - 1)
+}
+
+up fn Workspace.open(w: *Workspace, file: str) {
+    w.open_file(file, false)
+}
+
+up fn Workspace.switch_kind(w: *Workspace, kind: View) {
+    let code = kind == View.Code
+    if w.index >= 0 && (w.current.mode == View.Code) == code && (kind != View.Milestones || w.current.model.total > 0) {
+        if kind != w.current.mode {
+            w.mode_to(kind)
+        }
+        return
+    }
+    var pick: i64 = -1
+    loop j in 0..w.tabs.len {
+        let t = w.tabs.slice()[j]
+        if (t.mode == View.Code) != code {
+            continue
+        }
+        if kind == View.Milestones && t.model.total == 0 {
+            continue
+        }
+        if pick < 0 || t.tick > w.tabs.slice()[pick].tick {
+            pick = j
+        }
+    }
+    if pick >= 0 {
+        w.activate(pick)
+        if w.current.mode != kind {
+            w.mode_to(kind)
+        }
+    } else if code {
+        w.new_buffer(true)
+    } else {
+        w.browse = true
+        w.note("Select a Markdown file")
+    }
+}
+
+up fn Workspace.reload_source(w: *Workspace, data: str) -> bool {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let position = w.current.code_position(&a)
+    if !w.load_source(w.current.file, data) {
+        return false
+    }
+    w.update_code()
+    var parts = s.split(position, "\t")
+    w.current.restore_code(&parts)
+    return true
+}
+
+up fn Workspace.goto_code(w: *Workspace, line: i64) {
+    if w.current.view.go_to_line(line, false) {
+        w.current.view.focus()
+        w.current.finding = false
+    }
+}
+
+fn code_match(text: str, query: str, previous: i64, back: bool) -> ?i64 {
+    if query.len == 0 || query.len > text.len {
+        return null
+    }
+    let valid = previous >= 0 && previous <= text.len - query.len && s.eq(
+        text[previous..previous + query.len],
+        query,
+    )
+    if back {
+        if valid {
+            // Keep the tail of the current match in range so earlier starts
+            // can overlap it, just as they do in the forward direction.
+            let end = previous + query.len - 1
+            let found = s.last_index_of(text[0..end], query)
+            if found != null {
+                return found
+            }
+        }
+        return s.last_index_of(text, query)
+    }
+    if valid {
+        let next = previous + 1
+        let found = s.index_of(text[next..text.len], query)
+        if found != null {
+            return next + found
+        }
+    }
+    return s.index_of(text, query)
+}
+
+up fn Workspace.find(w: *Workspace, back: bool) {
+    if w.current.query.len == 0 {
+        return
+    }
+    if w.current.mode == View.Code {
+        w.update_code()
+        var a = mem.Arena.new(&mem.heap)
+        defer a.destroy()
+        let text = s.to_lower(w.current.view.editor.value.contents(), &a)
+        let pos = code_match(text, w.current.query, w.current.hit, back)
+        if pos != null {
+            w.current.hit = pos
+            w.current.view.go_to_line(w.current.lex.line(pos), false)
+            w.current.view.editor.value.anchor = pos
+            w.current.view.editor.value.caret = pos + w.current.query.len
+            return
+        }
+    } else if w.current.mode == View.Document {
+        let n = w.current.model.rows.len
+        loop j in 0..n {
+            let i = if back { (n + (if w.current.hit < 0 { 0 } else { w.current.hit }) - j - 1) % n } else { (w.current.hit + j + 1) % n }
+            if s.contains(w.current.model.rows.slice()[i].lower, w.current.query) {
+                w.current.hit = i
+                w.current.jump = i
+                return
+            }
+        }
+    } else {
+        return
+    }
+    w.note("No match")
+}
+
+up fn Workspace.matches(w: *Workspace, r: *roadmap.Row) -> bool {
+    if r.kind != 'o' && r.kind != 'd' {
+        return false
+    }
+    if (w.current.filter == Filter.Open && r.kind != 'o') || (w.current.filter == Filter.Done && r.kind != 'd') {
+        return false
+    }
+    if w.current.query.len == 0 || s.contains(r.lower, w.current.query) {
+        return true
+    }
+    let g = &w.current.model.groups.slice()[r.group]
+    return r.group > 0 && s.contains(w.current.model.rows.slice()[g.start].lower, w.current.query)
+}
+
+test "tab switching preserves independent edits, selection, history and search" {
+    var w = create()
+    defer w.cleanup()
+    w.new_buffer(false)
+    assert(w.current.view.editor.insert("let count = 3"))
+    w.update_code()
+    w.current.query = "count"
+    w.current.view.editor.value.anchor = 4
+    w.current.view.editor.value.caret = 9
+    w.new_buffer(false)
+    assert(w.tabs.len == 2 && w.index == 1)
+    assert(w.current.view.editor.insert("other"))
+    w.update_code()
+    w.activate(0)
+    assert(w.current.dirty && s.eq(w.current.query, "count"))
+    assert(s.eq(w.current.view.editor.value.selection(), "count"))
+    assert(w.current.view.editor.undo())
+    w.update_code()
+    assert(!w.current.dirty)
+    w.close_tab(0)
+    assert(w.tabs.len == 1 && w.index == 0)
+    assert(s.eq(w.current.view.editor.value.contents(), "other"))
+    assert(w.current.view.editor.undo())
+    w.update_code()
+    w.close_tab(0)
+    assert(w.index == -1 && w.tabs.len == 0)
+}
+
+test "look up full paths independently of duplicate base names" {
+    var w = create()
+    defer w.cleanup()
+    w.new_buffer(false)
+    w.baseline_to("", "D:/demo/main.str")
+    w.new_buffer(false)
+    w.baseline_to("", "D:/demo/tests/main.str")
+    assert(w.lookup("d:/DEMO/main.str") == 0)
+    assert(w.lookup("D:/demo/tests/main.str") == 1)
+    assert(w.lookup("D:/other/main.str") == -1)
+    w.close_tab(0)
+    assert(w.index == 0 && w.current == w.tabs.slice()[0])
+}
+
+test "a file refresh restores selection and independently scrolled viewport across newline changes" {
+    var w = create()
+    defer w.cleanup()
+    w.new_buffer(false)
+    assert(w.load_source("C:\\demo\\file.str", "foo\nlet δ = true\nlast"))
+    w.update_code()
+    let t = w.current
+    t.view.editor.value.anchor = 8
+    t.view.editor.value.caret = 10
+    t.source_top = 18
+    t.inset = 7
+    assert(w.reload_source("foo\r\nlet δ = true\r\nlast"))
+    assert(s.eq(t.view.editor.value.selection(), "δ"))
+    assert(t.position_pending && t.source_top == 20 && t.inset == 7)
+    assert(!t.dirty)
+    assert(w.reload_source("foo"))
+    assert(t.view.editor.value.caret == 3 && t.source_top == 3)
+}
+
+test "find after reload ignores stale offsets and wraps in either direction" {
+    let prev = code_match("red blue red", "red", 9999, true)
+    assert(prev != null && prev == 9)
+    let first = code_match("red blue red", "red", 9, false)
+    assert(first != null && first == 0)
+    let last = code_match("red blue red", "red", 0, true)
+    assert(last != null && last == 9)
+    assert(code_match("ab", "abc", 0, true) == null)
+}
+
+test "a changed document invalidates its search hit and preserves the viewport on reload" {
+    var w = create()
+    defer w.cleanup()
+    w.new_buffer(false)
+    assert(w.load_source("C:\\demo\\file.str", "abc\ndef\nghi"))
+    w.update_code()
+    w.current.hit = 8
+    w.current.source_top = 4
+    assert(w.reload_source("abc\nx"))
+    assert(w.current.hit == -1 && w.current.source_top == 4)
+}
+
+test "searching a checklist before its first heading filters individual tasks" {
+    var w = create()
+    let t = w.blank
+    defer w.cleanup()
+    t.model = roadmap.parse("- [ ] alpha\n- [ ] beta\n## Alpha release\n- [ ] gamma", &t.storage)
+    t.query = "alpha"
+    assert(w.matches(&t.model.rows.slice()[0]))
+    assert(!w.matches(&t.model.rows.slice()[1]))
+    assert(w.matches(&t.model.rows.slice()[3]))
+}
+
+test "changing reader mode does not clamp the other view to its scroll limit" {
+    var w = create()
+    let t = w.blank
+    defer w.cleanup()
+    t.doc_scroll = 4000
+    t.max_scroll = 50
+    t.scroll = 42
+    w.mode_to(View.Document)
+    assert(t.scroll == 4000 && t.max_scroll >= t.scroll)
+    w.mode_to(View.Milestones)
+    assert(t.scroll == 42)
+}
+
+test use testing.test_support
+
+test fn expect_save_error(w: *Workspace, name: str, expected: SaveError) {
+    w.save_to(name) catch |reason| {
+        assert(reason == expected)
+        return
+    }
+    panic("expected save to be rejected")
+}
+
+test "Save As preserves BOM and CRLF and refuses a sibling tab or wrong extension" {
+    var w = create()
+    defer w.cleanup()
+    let root = test_support.directory(&w.settings)
+    defer test_support.remove(root, &w.settings)
+    assert(w.tree.load(root))
+    let original = path.join(root, "original.str", &w.settings)
+    let other = path.join(root, "other.STR", &w.settings)
+    let bytes = "﻿let n = 1\r\n"
+    assert(files.commit(original, bytes, -1))
+    w.open_file(original, true)
+    assert(w.index == 0 && w.current.bom && w.current.crlf)
+    w.save_to(other) catch {
+        panic("Save As failed")
+    }
+    let data = files.read(other, &w.settings)
+    assert(data != null && s.eq(data, bytes))
+    assert(s.eq(w.current.file, other) && !w.current.dirty)
+    w.open_file(original, true)
+    expect_save_error(&w, other, SaveError.AlreadyOpen)
+    expect_save_error(&w, "oops.md", SaveError.Extension)
+}
+
+test "a BOM-only external change blocks save and leaves the editor intact" {
+    var w = create()
+    defer w.cleanup()
+    let scratch = test_support.directory(&w.settings)
+    defer test_support.remove(scratch, &w.settings)
+    let name = path.join(scratch, "same.str", &w.settings)
+    assert(files.commit(name, "source", -1))
+    w.open_file(name, true)
+    assert(w.index == 0 && w.current.view.editor.insert("mine"))
+    w.update_code()
+    assert(files.commit(name, "﻿source", files.modified(name)))
+    expect_save_error(&w, name, SaveError.Conflict)
+    assert(w.current.dirty && w.current.conflict)
+    assert(s.contains(w.current.view.editor.value.contents(), "mine"))
+    let data = files.read(name, &w.settings)
+    assert(data != null && s.eq(data, "﻿source"))
+}
+
+test "forward and reverse search visit the same overlapping matches" {
+    let forward = code_match("banana", "ana", 1, false)
+    let back = code_match("banana", "ana", 3, true)
+    assert(forward != null && forward == 3)
+    assert(back != null && back == 1)
+    assert(code_match("sample", "", 0, false) == null)
+}
+
+test "case insensitive search selects UTF-8 bytes, wraps and handles no match" {
+    var w = create()
+    defer w.cleanup()
+    w.new_buffer(false)
+    assert(w.current.view.editor.insert("δ Foo\nbar fOO"))
+    w.find(false)
+    w.current.query = "foo"
+    w.find(false)
+    assert(w.current.hit == 3 && s.eq(w.current.view.editor.value.selection(), "Foo"))
+    w.find(false)
+    assert(w.current.hit == 11 && s.eq(w.current.view.editor.value.selection(), "fOO"))
+    w.find(true)
+    assert(w.current.hit == 3)
+    w.current.query = "missing"
+    w.find(false)
+    assert(s.eq(w.message, "No match"))
+}
+
+test "live snapshot transfers folds and expanded rows and drops completed or removed scopes" {
+    var w = create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let md = path.join(dir, "test.md", &w.settings)
+    assert(files.commit(md, "## Phase\n- [ ] **M1: Build**\n## Later\n- [ ] other", -1))
+    w.open_file(md, true)
+    let t = w.current
+    assert(w.sync_road(md, false))
+    t.scope = 1
+    t.model.groups.slice()[2].folded = true
+    t.model.rows.slice()[1].expanded = true
+    t.mark = 1
+    assert(files.commit(
+        md,
+        "## Phase\nNotes\n- [x] **M1: Build**\n## Later\n- [ ] other",
+        files.modified(md),
+    ))
+    assert(w.sync_road(md, true))
+    assert(t.scope == -1 && t.mark == 2 && t.position_pending)
+    assert(t.model.groups.slice()[2].folded && t.model.rows.slice()[2].expanded)
+    t.scope = 2
+    assert(files.commit(md, "New\n- [ ] other", files.modified(md)))
+    assert(w.sync_road(md, true) && t.scope == -1 && t.mark == -1)
+}
+
+test "reader search navigates in both directions and chooses the latest eligible tab" {
+    var w = create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let tasks = path.join(dir, "tasks.md", &w.settings)
+    let plain = path.join(dir, "plain.md", &w.settings)
+    assert(files.commit(tasks, "- [ ] One\n- [x] Two", -1))
+    assert(files.commit(plain, "Tea\nCake\nTea", -1))
+    w.switch_kind(View.Milestones)
+    assert(w.tabs.len == 0 && w.browse)
+    w.open_file(tasks, true)
+    w.current.query = "one"
+    w.find(false)
+    assert(w.current.hit == -1)
+    w.switch_kind(View.Document)
+    assert(w.current.mode == View.Document)
+    w.open_file(plain, true)
+    let t = w.current
+    t.query = "tea"
+    w.find(true)
+    assert(t.jump == 2 && t.hit == 2)
+    w.find(false)
+    assert(t.jump == 0)
+    w.switch_kind(View.Code)
+    assert(w.current.mode == View.Code && w.tabs.len == 3)
+    w.switch_kind(View.Milestones)
+    assert(w.index == 0 && w.current.mode == View.Milestones)
+}
+
+test fn refuse(hwnd: ?*u8, text: str, flags: u32) -> i32 {
+    assert(text.len > 0)
+    return 2
+}
+
+test fn confirm(hwnd: ?*u8, text: str, flags: u32) -> i32 {
+    return 6
+}
+
+test fn discard(hwnd: ?*u8, text: str, flags: u32) -> i32 {
+    return 7
+}
+
+test fn cancel_file(hwnd: ?*u8, file: str, save: bool, code: bool, a: mem.Allocator) -> str {
+    return ""
+}
+
+test "cancel and discard preserve the disk and a cancelled Save As keeps an untitled tab" {
+    var w = create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    assert(w.tree.load(dir))
+    w.dialogs.message = refuse
+    w.dialogs.file = cancel_file
+    w.open(path.join(dir, "missing.md", &w.settings))
+    assert(w.index == -1)
+    w.new_buffer(false)
+    assert(w.current.view.editor.insert("unsaved"))
+    w.update_code()
+    w.new_buffer(false)
+    w.close_tab(0)
+    assert(w.tabs.len == 2 && w.current.dirty)
+    w.dialogs.message = confirm
+    assert(!w.allow_close() && w.current.dirty)
+    w.activate(1)
+    w.dialogs.message = discard
+    assert(w.allow_close() && w.index == 1)
+    w.close_tab(0)
+    assert(w.tabs.len == 1 && !w.current.dirty)
+    let entries = fs.list_dir(dir, &w.settings) catch {
+        panic("disk check")
+    }
+    assert(entries.len == 0)
+}
+
+test "confirming a save commits the edit but a conflicting save cannot close the tab" {
+    var w = create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let name = path.join(dir, "demo.str", &w.settings)
+    assert(w.tree.load(dir) && files.commit(name, "", -1))
+    w.open_file(name, true)
+    w.dialogs.message = confirm
+    assert(w.current.view.editor.insert("abc"))
+    w.update_code()
+    assert(w.allow_replace() && !w.current.dirty)
+    let disk = files.read(name, &w.settings)
+    assert(disk != null && s.eq(disk, "abc"))
+    assert(w.current.view.editor.insert("def"))
+    w.update_code()
+    assert(files.commit(name, "external", files.modified(name)))
+    w.close_tab(0)
+    assert(w.current.conflict && w.current.dirty && w.tabs.len == 1)
+    let latest = files.read(name, &w.settings)
+    assert(latest != null && s.eq(latest, "external"))
+    expect_save_error(&w, path.join(dir, "absent\\demo.str", &w.settings), SaveError.Write)
+}
+
+test "a refresh keeps the second of two identical tasks expanded" {
+    var w = create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let name = path.join(dir, "tasks.md", &w.settings)
+    let source = "## First\n- [ ] Review\n## Second\n- [ ] Review"
+    assert(files.commit(name, source, -1))
+    w.open_file(name, true)
+    let t = w.current
+    t.model.rows.slice()[3].expanded = true
+    assert(w.sync_road(name, true))
+    assert(!t.model.rows.slice()[1].expanded && t.model.rows.slice()[3].expanded)
+}

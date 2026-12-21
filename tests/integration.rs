@@ -1498,6 +1498,7 @@ fn test_disassembler_decodes_float_and_vector_code() {
 use std.io
 use std.simd
 use std.math
+use std.bits as words
 
 var bits: u64 = 0xF0F0
 var start: f32 = 0.37
@@ -1529,7 +1530,7 @@ fn crowd(a: f64) -> f64 {
 var crowded: fn(f64) -> f64 = crowd
 
 up fn main() -> i64 {
-    io.println_i64(math.popcnt(bits) + math.ctz(bits) + math.clz(bits))
+    io.println_i64(words.popcnt(bits) + words.ctz(bits) + words.clz(bits))
     let v1 = simd.F64x2 { x: 2.5, y: 4.0 }
     let v2 = simd.F64x2 { x: 1.5, y: 3.0 }
     let m2 = ((v1.add(v2)).sub(v2)).mul(v1.div(v2))
@@ -1539,8 +1540,8 @@ up fn main() -> i64 {
     let a = simd.F64x4 { x: 10.0, y: 20.0, z: 30.0, w: 40.0 }
     let b = simd.F64x4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }
     let q = (((a.add(b)).sub(b)).mul(b)).div(b)
-    // Single-precision arithmetic of its own: `math.sin_f32` works in f64 since M354.
-    let g: f32 = math.sin_f32(start) * 2.5 + math.sqrt_f32(start) - start * 0.5
+    // Single-precision arithmetic of its own: `math.sin` works in f64 since M354.
+    let g: f32 = math.sin(start) * 2.5 + math.sqrt(start) - start * 0.5
     let f: f32 = (if g > start { g } else { start }) + ((g * 8.0) as i64) as f32
     if f > start { io.println("over") }
     let d: f64 = (f as f64) / math.sqrt(m2.y + 9.0)
@@ -2889,12 +2890,12 @@ fn test_arithmetic_on_arrays_is_refused_where_it_means_nothing() {
         ("var v = [1.0, 2.0]\n    v.xx = [1.0, 2.0]", "cannot assign to `xx`: `x` is in it twice"),
         ("let v = [1.0, 2.0]\n    v.yx = [1.0, 2.0]", "cannot assign to part of immutable binding 'v'"),
         ("var v = [1.0, 2.0]\n    v.yx = [1.0, 2.0, 3.0]", "assignment type mismatch: expected [2]f64, found [3]f64"),
-        ("let v: [2]f32 = [1.0, 2.0]\n    let x = math.sin(v)", "argument 1 type mismatch: expected f64 or [2]f64, found [2]f32"),
-        ("let x = math.min_f64([1.0, 2.0], [1.0, 2.0, 3.0])", "argument 2 type mismatch: expected f64 or [2]f64, found [3]f64"),
+        ("let v: [2]f32 = [1.0, 2.0]\n    let w: [2]f64 = [1.0, 2.0]\n    let x = math.min(v, w)", "argument 2 type mismatch: expected f32 or [2]f32, found [2]f64"),
+        ("let x = math.min([1.0, 2.0], [1.0, 2.0, 3.0])", "argument 2 type mismatch: expected f64 or [2]f64, found [3]f64"),
         ("let x = math.ldexp([1.0, 2.0], 3)", "argument 1 type mismatch: expected f64, found [2]f64"),
         ("let x = math.frexp([1.0, 2.0])", "argument 1 type mismatch: expected f64, found [2]f64"),
         ("let x = mine([1.0, 2.0])", "argument 1 type mismatch: expected f64, found [2]f64"),
-        ("let x = math.sin(M)", "argument 1 type mismatch: expected f64, found [2][2]f32"),
+        ("let x = math.sin(M)", "argument 1 type mismatch: expected a number or an array of numbers, found [2][2]f32"),
         ("var v = [1.0, 2.0]\n    v *= [1.0, 2.0, 3.0]", "operator '*' type mismatch: [2]f64 vs [3]f64"),
     ]
     .iter()
@@ -5300,7 +5301,7 @@ up fn main() -> i64 {
 }
 
 #[test]
-fn test_sqrt_f32_rejects_f64_operand() {
+fn test_sqrt_of_f64_is_f64_where_an_f32_is_wanted() {
     // Kept in Rust: what the compiler says about a program it refuses.
     let dir = std::env::temp_dir().join(format!("strata_sqrt_f32_{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -5310,7 +5311,8 @@ fn test_sqrt_f32_rejects_f64_operand() {
         r#"use std.math
 up fn main() -> i64 {
     let wide: f64 = 2.0
-    return math.sqrt_f32(wide) as i64
+    let narrow: f32 = math.sqrt(wide)
+    return narrow as i64
 }
 "#,
     )
@@ -5654,12 +5656,13 @@ fn test_hardware_bit_scan_intrinsics_runtime_and_const_fold() {
         r#"
 use std.io
 use std.math
+use std.bits
 
 fn dyn_bits(x: u64) -> (i64, i64, i64) {
     if x == 9999999 {
         return (0, 0, 0)
     }
-    return (math.popcnt(x), math.ctz(x), math.clz(x))
+    return (bits.popcnt(x), bits.ctz(x), bits.clz(x))
 }
 
 up fn main() -> i64 {
@@ -5673,10 +5676,11 @@ up fn main() -> i64 {
     let (p2, t2, l2) = dyn_bits(0x00000000000000F0)
     assert(p2 == 4 && t2 == 4 && l2 == 56)
 
-    // Constant-folded via std.math
-    assert(math.popcnt(0xFFFFFFFFFFFFFFFF) == 64)
-    assert(math.ctz(1024) == 10)
-    assert(math.clz(1) == 63)
+    // Constant-folded via std.bits
+    let all: u64 = 0xFFFFFFFFFFFFFFFF
+    assert(bits.popcnt(all) == 64)
+    assert(bits.ctz(1024) == 10)
+    assert(bits.clz(1) == 63)
 
     io.print_i64(p2)
     io.print(",")
@@ -6945,7 +6949,7 @@ fn test_cli_version_flag() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), format!("strata {}", env!("CARGO_PKG_VERSION")));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.4");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.8.5");
 }
 
 #[test]
@@ -10937,6 +10941,32 @@ fn test_bug42_fmt_check_passes_on_crlf_block_comment() {
     // A CRLF file that does need formatting is still reported.
     fs::write(dir.join("messy.str"), "/* a\r\n   b */\r\nup fn main() -> i64 { return 0 }\r\n").unwrap();
     let (code, _, _) = strata_in(&dir, None, &["fmt", "--check", "messy.str"]);
+    assert_eq!(code, 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug397_fmt_check_passes_on_crlf_raw_string() {
+    // A raw string's bytes are the program's, `\r\n` among them: `fmt --write` keeps them and
+    // writes `\n` everywhere else, and `fmt --check` passes on what it wrote.
+    let crlf = "let TEXT = r#\"first\r\nsecond\"#\r\n\r\nup fn main() -> i64 { return TEXT.len }\r\n";
+    let dir = std::env::temp_dir().join(format!("strata_bug397_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("probe.str"), crlf).unwrap();
+    let (code, _, stderr) = strata_in(&dir, None, &["fmt", "--write", "probe.str"]);
+    assert_eq!(code, 0, "{stderr}");
+    let written = fs::read_to_string(dir.join("probe.str")).unwrap();
+    assert!(written.contains("r#\"first\r\nsecond\"#\n"), "{written:?}");
+    let (code, _, stderr) = strata_in(&dir, None, &["fmt", "--check", "probe.str"]);
+    assert_eq!(code, 0, "{stderr}");
+    // Saved with `\r\n` throughout it passes as well, its line ends being all that differs.
+    fs::write(dir.join("probe.str"), written.replace("\r\n", "\n").replace('\n', "\r\n")).unwrap();
+    let (code, _, stderr) = strata_in(&dir, None, &["fmt", "--check", "probe.str"]);
+    assert_eq!(code, 0, "{stderr}");
+    // And the file as it was first saved, its function on one line, still needs formatting.
+    fs::write(dir.join("probe.str"), crlf).unwrap();
+    let (code, _, _) = strata_in(&dir, None, &["fmt", "--check", "probe.str"]);
     assert_eq!(code, 1);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -15368,7 +15398,7 @@ fn test_builtin_arguments_are_checked_against_the_table() {
         ("simd_f64x2_add()", "`simd_f64x2_add` takes 3 values, found 0"),
         // What these did is a function of `std.math`, and nothing else.
         ("let v = sqrt_f64(1.0)", "math.sqrt(x)"),
-        ("let v = popcnt_u64(1)", "math.popcnt(x)"),
+        ("let v = popcnt_u64(1)", "bits.popcnt(x)"),
     ];
     for (i, (body, want)) in cases.iter().enumerate() {
         let src = dir.join(format!("c{i}.str"));
@@ -16750,9 +16780,9 @@ up fn main() -> i64 {
 fn test_the_compiler_works_out_which_functions_are_pure() {
     // Kept in Rust: it reads what the optimizer found of each function.
     // Each is called through a `var`, so that none is written into `main` and lost.
-    let one = "sqrt exp ln sin cos tan trunc floor ceil round abs_f64 atan asin acos sinh cosh tanh asinh acosh atanh exp2 expm1 log2 log10 log1p cbrt \
-        fast_sin fast_cos fast_tan fast_exp fast_ln fast_atan";
-    let two = "pow_f64 atan2 hypot fmod min_f64 max_f64 copysign fast_pow fast_atan2";
+    let one = "sqrt exp ln sin cos tan trunc floor ceil round abs atan asin acos sinh cosh tanh asinh acosh atanh exp2 expm1 log2 log10 log1p cbrt \
+        fast_sin fast_cos fast_tan fast_atan";
+    let two = "pow atan2 hypot fmod min max copysign";
     let (mut src, mut calls) = (String::from("use std.io\nuse std.math\n"), String::new());
     for (names, params, args) in [(one, "f64", "1.0"), (two, "f64, f64", "1.0, 2.0"), ("fma", "f64, f64, f64", "1.0, 2.0, 3.0")] {
         for name in names.split_whitespace() {
@@ -16780,7 +16810,9 @@ fn test_the_compiler_works_out_which_functions_are_pure() {
     let _ = fs::remove_dir_all(&dir);
     let dump = out.ir.dump();
     let pure = |name: &str| {
-        let f = out.ir.functions.iter().find(|f| f.name.split_once('_').is_some_and(|(_, n)| n == name)).unwrap_or_else(|| panic!("no {name}"));
+        // A generic function's instance is named for it, with `_mono` and a number after.
+        let named = |n: &str| n == name || n.strip_prefix(name).is_some_and(|rest| rest.starts_with("_mono"));
+        let f = out.ir.functions.iter().find(|f| f.name.split_once('_').is_some_and(|(_, n)| named(n))).unwrap_or_else(|| panic!("no {name}"));
         // `strata ir` says so too.
         assert_eq!(dump.lines().any(|l| l.starts_with(&format!("fn {}(", f.name)) && l.ends_with(" pure {")), f.pure_fn, "{name}");
         f.pure_fn
@@ -20991,6 +21023,12 @@ fn mix(h: u64, word: u64) -> u64 {
     return (h ^ word) *% 0x9E3779B97F4A7C15
 }
 
+// A NaN's own bits, which `math.f64_to_bits` gives as the one NaN: a copy of its bytes.
+type Raw = union { word: u64, value: f64 }
+fn raw(x: f64) -> u64 {
+    return (Raw { value: x }).word
+}
+
 fn digest() -> u64 {
     var h: u64 = 0
     var x: f64 = -9.5
@@ -20998,10 +21036,10 @@ fn digest() -> u64 {
         let y = x * 1.7
         let r = math.sin(x) + math.cos(y) * math.exp(x * 0.1) - math.ln(y * y + 1.0) / math.sqrt(x * x + 2.0)
         let f = x as f32
-        let r32 = math.sin_f32(f) * math.exp_f32(f * 0.1) + math.sqrt_f32(f * f) - math.pow_f32(1.5, f * 0.5)
+        let r32 = math.sin(f) * math.exp(f * 0.1) + math.sqrt(f * f) - math.pow(1.5, f * 0.5)
         h = mix(h, math.f64_to_bits(r))
         h = mix(h, math.f32_to_bits(r32) as u64)
-        h = mix(h, math.f64_to_bits(math.pow_f64(2.5, x) + math.floor(x) * math.round(y) - math.tan(x * 0.1)))
+        h = mix(h, math.f64_to_bits(math.pow(2.5, x) + math.floor(x) * math.round(y) - math.tan(x * 0.1)))
         x += 0.0475
     }
     return h
@@ -21016,10 +21054,10 @@ up fn main() -> i64 {
     let s2 = b + a
     let p1 = a * b
     let p2 = b * a
-    io.println_i64(math.f64_to_bits(s1) as i64)
-    io.println_i64(math.f64_to_bits(s2) as i64)
-    io.println_i64(math.f64_to_bits(p1) as i64)
-    io.println_i64(math.f64_to_bits(p2) as i64)
+    io.println_i64(raw(s1) as i64)
+    io.println_i64(raw(s2) as i64)
+    io.println_i64(raw(p1) as i64)
+    io.println_i64(raw(p2) as i64)
     io.println_i64(digest() as i64)
     io.println_i64(AT_COMPILE as i64)
     return 0
@@ -21042,27 +21080,75 @@ up fn main() -> i64 {
     assert_eq!(&lines[..4], &[first.as_str(), second.as_str(), first.as_str(), second.as_str()]);
     assert_eq!(lines[4], lines[5], "the digest differs between running and compiling");
 
-    // The backend emits no fused multiply-add, no approximate reciprocal or square root, and no
-    // x87 instruction: each would give other bits on some processor.
+    // The backend emits no approximate reciprocal or square root and no x87 instruction: each
+    // would give other bits on some processor. A fused multiply-add is exact, and `std.math` calls
+    // it by name (MATH.md, decision 36), so it is allowed here; that an operator is never fused is
+    // held below, by a program that calls no `fma`.
     let out = compile_file(&dir.join("main.str"), Some(std_dir())).expect("compile");
-    let _ = fs::remove_dir_all(&dir);
     let text = strata::codegen::disassemble_object(&out.obj, out.link.text_rva);
     for marker in [" db 0x", "sse2 0x", " alu ", "grp3", "grp5", " shift ", " vex ", "<eof>"] {
         assert!(!text.contains(marker), "disassembly contains {marker:?}, so it may hide an instruction");
     }
     assert!(text.contains("vmulsd xmm") && text.contains("vsqrtss xmm"), "no float code was disassembled");
-    for line in text.lines() {
-        // `  00401000: C5 FB 59 C1    vmulsd xmm0, xmm0, xmm1`: the first word after the bytes.
+    // `  00401000: C5 FB 59 C1    vmulsd xmm0, xmm0, xmm1`: the first word after the bytes.
+    fn mnemonic(line: &str) -> &str {
         let is_byte = |t: &&str| t.len() == 2 && t.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
-        let mnemonic = line.split_whitespace().skip(1).find(|t| !is_byte(t)).unwrap_or("");
-        let forbidden = mnemonic.starts_with("vfm")
-            || mnemonic.starts_with("vfnm")
-            || mnemonic.starts_with("rcp")
+        line.split_whitespace().skip(1).find(|t| !is_byte(t)).unwrap_or("")
+    }
+    let fused = |m: &str| m.starts_with("vfm") || m.starts_with("vfnm");
+    assert!(text.lines().any(|l| fused(mnemonic(l))), "std.math's `fma` calls left no fused instruction");
+    for line in text.lines() {
+        let mnemonic = mnemonic(line);
+        let forbidden = mnemonic.starts_with("rcp")
             || mnemonic.starts_with("rsqrt")
             || mnemonic.starts_with("vrcp")
             || mnemonic.starts_with("vrsqrt")
             || ["fld", "fst", "fstp", "fsin", "fcos", "fptan", "fsqrt", "fmul", "fadd", "fyl2x", "f2xm1"].contains(&mnemonic);
         assert!(!forbidden, "the backend emitted {line}");
+    }
+
+    // Products added to and taken from, in both widths and every order, with no `fma` called:
+    // the backend fuses none of them.
+    let operators = r#"use std.io
+
+var a: f64 = 1.1
+var b: f64 = 2.3
+var c: f64 = -0.7
+var d: f64 = 5.5
+var p: f32 = 1.5
+var q: f32 = -2.25
+var r: f32 = 0.125
+
+fn mixed(x: f64, y: f64, z: f64, w: f64) -> f64 {
+    let s = x * y + z
+    let t = z - x * y
+    let u = x * y - z
+    let v = x * y + z * w
+    let k = -(x * y) - w
+    return s * t + u * v - k * s
+}
+
+fn mixed32(x: f32, y: f32, z: f32) -> f32 {
+    return (x * y + z) * (z - x * y) + x * y * z - y
+}
+
+up fn main() -> i64 {
+    var total = 0.0
+    loop i in 0..10 {
+        total = total * c + mixed(a, b, c, d) + (mixed32(p, q, r) as f64)
+        a = a * 0.5 + 0.25
+    }
+    io.println_i64(total as i64)
+    return 0
+}
+"#;
+    fs::write(dir.join("operators.str"), operators).unwrap();
+    let out = compile_file(&dir.join("operators.str"), Some(std_dir())).expect("compile");
+    let _ = fs::remove_dir_all(&dir);
+    let text = strata::codegen::disassemble_object(&out.obj, out.link.text_rva);
+    assert!(text.contains("vmulsd xmm") && text.contains("vmulss xmm"), "no float code was disassembled");
+    for line in text.lines() {
+        assert!(!fused(mnemonic(line)), "the backend fused an operator: {line}");
     }
 }
 
@@ -21083,16 +21169,16 @@ fn show(x: f64) {
 }
 
 let COS_HUGE: f64 = math.cos(1.0e300)
-let SIN_F32: f32 = math.sin_f32(30000.5)
+let SIN_F32: f32 = math.sin(30000.5 as f32)
 
 up fn main() -> i64 {
     show(math.cos(huge))
     show(COS_HUGE)
-    io.println_i64(math.f32_to_bits(math.sin_f32(angle)) as i64)
+    io.println_i64(math.f32_to_bits(math.sin(angle)) as i64)
     io.println_i64(math.f32_to_bits(SIN_F32) as i64)
-    io.println_i64(math.f32_to_bits(math.exp_f32(10.25)) as i64)
-    show(math.pow_f64(base, 3.0))
-    show(math.pow_f64(base, 0.5))
+    io.println_i64(math.f32_to_bits(math.exp(10.25 as f32)) as i64)
+    show(math.pow(base, 3.0))
+    show(math.pow(base, 0.5))
     show(math.exp(-745.0))
     return 0
 }

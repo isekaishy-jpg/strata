@@ -1,0 +1,102 @@
+//! Native Windows folder selection. COM references are released before leaving the apartment.
+use std.mem
+use storage.files
+
+// Windows IFileOpenDialog, FOS_PICKFOLDERS and filesystem paths only.
+type Guid = {
+    a: u32,
+    b: u16,
+    c: u16,
+    d: [8]u8,
+}
+
+extern "ole32.dll" fn CoInitializeEx(r: i64, flags: u32) -> i32
+extern "ole32.dll" fn CoUninitialize()
+extern "ole32.dll" fn CoTaskMemFree(p: ?^u16)
+extern "ole32.dll" fn CoCreateInstance(cls: *Guid, outer: i64, context: u32, iid: *Guid, out: *?*u8) -> i32
+extern "shell32.dll" fn SHCreateItemFromParsingName(file: ?^u16, ctx: i64, iid: *Guid, out: *?*u8) -> i32
+
+fn slot(obj: *u8, n: i64) -> *u8 {
+    let table = (obj as **u8).*
+    return ((table as i64 + n * sizeof(*u8)) as **u8).*
+}
+
+fn release(obj: ?*u8) {
+    if obj == null {
+        return
+    }
+    let drop = slot(obj, 2) as extern com fn(*u8) -> u32
+    drop(obj)
+}
+
+up fn choose(h: ?*u8, dir: str, a: mem.Allocator) -> str {
+    if CoInitializeEx(0, 2) < 0 {
+        files.dialog(h, "Windows could not start the folder picker.", 16)
+        return ""
+    }
+    defer CoUninitialize()
+    var cls = Guid {
+        a: 0xdc1c5a9c,
+        b: 0xe88a,
+        c: 0x4dde,
+        d: [0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7],
+    }
+    var iid = Guid {
+        a: 0xd57c7288,
+        b: 0xd4ad,
+        c: 0x4768,
+        d: [0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60],
+    }
+    var item = Guid {
+        a: 0x43826d1e,
+        b: 0xe718,
+        c: 0x42ee,
+        d: [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe],
+    }
+    var out_picker: ?*u8 = null
+    if CoCreateInstance(&cls, 0, 1, &iid, &out_picker) < 0 {
+        files.dialog(h, "Could not open the folder picker.", 16)
+        return ""
+    }
+    let picker = out_picker
+    if picker == null {
+        return ""
+    }
+    defer release(picker)
+    let options = slot(picker, 9) as extern com fn(*u8, u32) -> i32
+    if options(picker, 0x0868) < 0 {
+        return ""
+    }
+    let folder = mem.wide_temp(dir)
+    defer mem.free_temp(folder as ?^u8)
+    var out_start: ?*u8 = null
+    if dir.len > 0 && SHCreateItemFromParsingName(folder, 0, &item, &out_start) >= 0 {
+        let start = out_start
+        if start != null {
+            let set = slot(picker, 12) as extern com fn(*u8, *u8) -> i32
+            set(picker, start)
+            release(start)
+        }
+    }
+    let show = slot(picker, 3) as extern com fn(*u8, ?*u8) -> i32
+    if show(picker, h) < 0 {
+        return ""
+    }
+    let result = slot(picker, 20) as extern com fn(*u8, *?*u8) -> i32
+    var out_selected: ?*u8 = null
+    if result(picker, &out_selected) < 0 {
+        return ""
+    }
+    let selected = out_selected
+    if selected == null {
+        return ""
+    }
+    defer release(selected)
+    let get = slot(selected, 5) as extern com fn(*u8, u32, *?^u16) -> i32
+    var raw: ?^u16 = null
+    if get(selected, 0x80058000, &raw) < 0 || raw == null {
+        return ""
+    }
+    defer CoTaskMemFree(raw)
+    return mem.utf8_from_wide(raw, -1, a)
+}

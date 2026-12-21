@@ -3,16 +3,21 @@
     python -I tools/measure.py                        # everything
     python -I tools/measure.py kernels layouts        # some of it
     python -I tools/measure.py --record "M372 after"  # and keep the results
+    python -I tools/measure.py --table                # write docs/benchmarks.md from what is kept
 
 What is measured (`tests/measure/`):
 
   kernels   Nine loops, a few small shapes and four loops that work a word at a time (TEXT.md),
-            beside `rustc -C opt-level=3`, both for a plain
-            x86-64 (`rust`) and for x86-64-v3 (`rust v3`). Milliseconds, nanoseconds for the shapes.
+            beside the same work in Rust (`rustc -C opt-level=3`, for a plain x86-64 and for
+            x86-64-v3: `rust v3`), C (`clang -O3`), Zig (`-O ReleaseFast`, a plain x86-64) and
+            CPython, whose rows do a part of the work, scaled (`kernels.py`). Milliseconds,
+            nanoseconds for the shapes. A compiler that is not found leaves its column out.
   layouts   A step of particles in four layouts and spheres culled against a frustum, beside the
             processor's wide instructions written by hand. Nanoseconds a particle or a sphere.
   math      Every function of `std.math` beside the C runtime's (`ucrtbase.dll`). Nanoseconds a call.
   size      The bytes of code in a fixed set of programs, and the milliseconds each takes to build.
+  programs  Whole programs (`examples/*_bench.str` and others): milliseconds each takes to run, from
+            the repository's folder, and the bytes of its code. Built from `--home`'s sources.
   build     A whole program of a million lines: seconds to check and to build, and peak memory.
 
 Each value is the best of several runs, and is set beside the last one recorded on the same
@@ -94,10 +99,11 @@ class Strata:
 
 
 def rows(exe, runs):
-    """The program's `name|time|result` lines, each time the best of `runs`."""
+    """The program's `name|time|result` lines, each time the best of `runs`. `exe` is a path, or the
+    command as a list."""
     best, results = {}, {}
     for _ in range(runs):
-        for line in run([exe])[0].splitlines():
+        for line in run(exe if isinstance(exe, list) else [exe])[0].splitlines():
             if line.count("|") != 2:
                 continue
             name, t, result = line.split("|")
@@ -106,10 +112,34 @@ def rows(exe, runs):
     return best, results
 
 
-def rust(source, name, flags):
+def found(name, *places):
+    """A program on the path, or at one of `places`: None where it is not."""
+    return shutil.which(name) or next((p for p in places if os.path.exists(p)), None)
+
+
+# How each twin is built, by its file's ending: the compiler, and the command given the source and
+# the program to make. CPython's twin is run, not built.
+LANGUAGES = {
+    "rs": (lambda: found("rustc"), lambda cc, src, exe, flags: [cc, "-C", "opt-level=3", "-C", "codegen-units=1", *flags, src, "-o", exe]),
+    "c": (lambda: found("clang", r"C:\Program Files\LLVM\bin\clang.exe"), lambda cc, src, exe, flags: [cc, "-O3", *flags, src, "-o", exe]),
+    "zig": (lambda: found("zig", r"C:\zig\zig.exe"),
+            lambda cc, src, exe, flags: [cc, "build-exe", src, "-O", "ReleaseFast", "-target", "x86_64-windows", "-mcpu=x86_64", *flags, f"-femit-bin={exe}"]),
+    "py": (lambda: sys.executable, None),
+}
+
+
+def twin(source, name, flags):
+    """The command that runs a twin, built first where it is older than its source; None where its
+    compiler is not found."""
+    cc, command = LANGUAGES[source.rsplit(".", 1)[1]]
+    cc = cc()
+    if cc is None:
+        return None
+    if command is None:
+        return [cc, "-I", source]
     exe = os.path.join(OUT, name + ".exe")
     if not os.path.exists(exe) or os.path.getmtime(exe) < os.path.getmtime(source):
-        run(["rustc", "-C", "opt-level=3", "-C", "codegen-units=1", *flags, source, "-o", exe])
+        run(command(cc, source, exe, flags), cwd=OUT)
     return exe
 
 
@@ -201,8 +231,13 @@ def twins(strata, runs, name, references):
     for k in places[0]:
         times = [best[k] for best in places]
         table[k] = {"strata": min(times), "placed": round(max(times) / min(times) - 1, 4), "code": code.get(k, code.get(k.rsplit("_", 1)[0]))}
-    for label, flags in references:
-        theirs, their_results = rows(rust(os.path.join(HERE, name + ".rs"), f"{name}_{label.replace(' ', '_')}", flags), runs)
+    for label, ending, flags in references:
+        command = twin(os.path.join(HERE, f"{name}.{ending}"), f"{name}_{label.replace(' ', '_')}", flags)
+        if command is None:
+            print(f"  ({label}: no compiler found, left out)")
+            continue
+        # CPython's rows take seconds each: once is enough.
+        theirs, their_results = rows(command, 1 if ending == "py" else runs)
         for k, v in theirs.items():
             if k not in table:
                 sys.exit(f"{name}: the twin has a row `{k}` that Strata's does not")
@@ -213,17 +248,17 @@ def twins(strata, runs, name, references):
 
 
 def measure_kernels(strata, runs):
-    return twins(strata, runs, "kernels", [("rust", []), ("rust v3", ["-C", "target-cpu=x86-64-v3"])])
+    return twins(strata, runs, "kernels", [("rust", "rs", []), ("rust v3", "rs", ["-C", "target-cpu=x86-64-v3"]), ("c", "c", []), ("zig", "zig", []), ("python", "py", [])])
 
 
 def measure_layouts(strata, runs):
-    return twins(strata, runs, "layouts", [("by hand", ["-C", "no-vectorize-loops", "-C", "no-vectorize-slp"])])
+    return twins(strata, runs, "layouts", [("by hand", "rs", ["-C", "no-vectorize-loops", "-C", "no-vectorize-slp"])])
 
 
 # std.math: what to call it, the expression over x (and y), C's function, and where the
 # arguments lie: `u` 0.05 to 19.95, `s` -0.99 to 0.99.
 ONE_F64 = [
-    ("sqrt", "math.sqrt(x)", "sqrt", "u"), ("abs", "math.abs_f64(x - 5.0)", "fabs", "u"), ("floor", "math.floor(x)", "floor", "u"),
+    ("sqrt", "math.sqrt(x)", "sqrt", "u"), ("abs", "math.abs(x - 5.0)", "fabs", "u"), ("floor", "math.floor(x)", "floor", "u"),
     ("ceil", "math.ceil(x)", "ceil", "u"), ("round", "math.round(x)", "round", "u"), ("trunc", "math.trunc(x)", "trunc", "u"),
     ("sin", "math.sin(x)", "sin", "u"), ("cos", "math.cos(x)", "cos", "u"), ("tan", "math.tan(x)", "tan", "u"),
     ("exp", "math.exp(x)", "exp", "u"), ("exp2", "math.exp2(x)", "exp2", "u"), ("expm1", "math.expm1(x)", "expm1", "u"),
@@ -231,21 +266,19 @@ ONE_F64 = [
     ("log1p", "math.log1p(x)", "log1p", "u"), ("atan", "math.atan(x)", "atan", "u"), ("asin", "math.asin(x)", "asin", "s"),
     ("acos", "math.acos(x)", "acos", "s"), ("sinh", "math.sinh(x)", "sinh", "s"), ("cosh", "math.cosh(x)", "cosh", "s"),
     ("tanh", "math.tanh(x)", "tanh", "s"), ("cbrt", "math.cbrt(x)", "cbrt", "u"),
-    ("fast_sin", "math.fast_sin(x)", "sin", "u"), ("fast_cos", "math.fast_cos(x)", "cos", "u"), ("fast_exp", "math.fast_exp(x)", "exp", "u"),
-    ("fast_ln", "math.fast_ln(x)", "log", "u"), ("fast_atan", "math.fast_atan(x)", "atan", "u"),
+    ("fast_sin", "math.fast_sin(x)", "sin", "u"), ("fast_cos", "math.fast_cos(x)", "cos", "u"),
+    ("fast_atan", "math.fast_atan(x)", "atan", "u"),
 ]
 TWO_F64 = [
-    ("pow", "math.pow_f64(x, y)", "pow"), ("atan2", "math.atan2(x, y)", "atan2"), ("hypot", "math.hypot(x, y)", "hypot"), ("fmod", "math.fmod(x, y)", "fmod"),
-    ("min", "math.min_f64(x, y)", "fmin"), ("max", "math.max_f64(x, y)", "fmax"), ("fast_pow", "math.fast_pow(x, y)", "pow"), ("fast_atan2", "math.fast_atan2(x, y)", "atan2"),
+    ("pow", "math.pow(x, y)", "pow"), ("atan2", "math.atan2(x, y)", "atan2"), ("hypot", "math.hypot(x, y)", "hypot"), ("fmod", "math.fmod(x, y)", "fmod"),
+    ("min", "math.min(x, y)", "fmin"), ("max", "math.max(x, y)", "fmax"),
 ]
 ONE_F32 = [
-    ("sqrt_f32", "math.sqrt_f32(x)", "sqrtf"), ("floor_f32", "math.floor_f32(x)", "floorf"), ("sin_f32", "math.sin_f32(x)", "sinf"), ("cos_f32", "math.cos_f32(x)", "cosf"),
-    ("exp_f32", "math.exp_f32(x)", "expf"), ("ln_f32", "math.ln_f32(x)", "logf"), ("tanh_f32", "math.tanh_f32(x)", "tanhf"), ("atan_f32", "math.atan_f32(x)", "atanf"),
-    ("fast_sin_f32", "math.fast_sin_f32(x)", "sinf"), ("fast_cos_f32", "math.fast_cos_f32(x)", "cosf"), ("fast_exp_f32", "math.fast_exp_f32(x)", "expf"), ("fast_ln_f32", "math.fast_ln_f32(x)", "logf"),
+    ("sqrt_f32", "math.sqrt(x)", "sqrtf"), ("floor_f32", "math.floor(x)", "floorf"), ("sin_f32", "math.sin(x)", "sinf"), ("cos_f32", "math.cos(x)", "cosf"),
+    ("exp_f32", "math.exp(x)", "expf"), ("ln_f32", "math.ln(x)", "logf"), ("tanh_f32", "math.tanh(x)", "tanhf"), ("atan_f32", "math.atan(x)", "atanf"),
 ]
 TWO_F32 = [
-    ("pow_f32", "math.pow_f32(x, y)", "powf"), ("atan2_f32", "math.atan2_f32(x, y)", "atan2f"),
-    ("fast_pow_f32", "math.fast_pow_f32(x, y)", "powf"), ("fast_atan2_f32", "math.fast_atan2_f32(x, y)", "atan2f"),
+    ("pow_f32", "math.pow(x, y)", "powf"), ("atan2_f32", "math.atan2(x, y)", "atan2f"),
 ]
 
 
@@ -322,9 +355,30 @@ def measure_size(strata, runs):
     table = {}
     for name in PROGRAMS:
         exe = os.path.join(OUT, "size.exe")
-        took = min(strata.build(os.path.join(ROOT, "examples", name + ".str"), exe)[1] for _ in range(runs))
+        took = min(strata.build(os.path.join(strata.env["STRATA_HOME"], "examples", name + ".str"), exe)[1] for _ in range(runs))
         table[name + " code"] = {"strata": code_bytes(exe)}
         table[name + " build ms"] = {"strata": round(took * 1000, 1)}
+    return table
+
+
+# Whole programs that take long enough to time, and print what they did rather than wait for input.
+BENCHES = ["synth_benchmark", "openpbr_bench", "instrument_bench", "kit_bench", "camera_bench", "text_layout_bench", "anim_bench", "physics_bench", "nav_bench", "self_full_compiler"]
+
+
+def measure_programs(strata, runs):
+    exes = {}
+    for name in BENCHES:
+        exes[name] = os.path.join(OUT, f"program_{name}.exe")
+        strata.build(os.path.join(strata.env["STRATA_HOME"], "examples", name + ".str"), exes[name])
+    # In turn, so that what else the machine does falls on all alike.
+    best = {}
+    for _ in range(runs):
+        for name, exe in exes.items():
+            best[name] = min(best.get(name, float("inf")), run([exe], cwd=ROOT)[1])
+    table = {}
+    for name in BENCHES:
+        table[name + " ms"] = {"strata": round(best[name] * 1000, 1)}
+        table[name + " code"] = {"strata": code_bytes(exes[name])}
     return table
 
 
@@ -372,7 +426,8 @@ def measure_build(strata, runs):
     }
 
 
-GROUPS = {"kernels": (measure_kernels, 5), "layouts": (measure_layouts, 5), "math": (measure_math, 3), "size": (measure_size, 3), "build": (measure_build, 2)}
+GROUPS = {"kernels": (measure_kernels, 5), "layouts": (measure_layouts, 5), "math": (measure_math, 3), "size": (measure_size, 3), "programs": (measure_programs, 5),
+          "build": (measure_build, 2)}
 
 
 def machine():
@@ -397,7 +452,7 @@ def number(v):
 
 
 def show(group, table, last):
-    references = [k for k in next(iter(table.values())) if k not in ("strata", "placed", "code")]
+    references = list(dict.fromkeys(k for r in table.values() for k in r if k not in ("strata", "placed", "code")))
     placed = any("placed" in r for r in table.values())
     print(f"\n{group}" + (f"   (last: {last['label']}, {last['date']})" if last else ""))
     print(f"  {'':<24}{'strata':>12}{'last':>12}{'change':>10}" + (f"{'placed':>9}" if placed else "") + "".join(f"{r:>12}{'times':>7}" for r in references))
@@ -419,6 +474,50 @@ def show(group, table, last):
         print(line)
 
 
+TABLE = os.path.join(ROOT, "docs", "benchmarks.md")
+UNITS = {"kernels": "Milliseconds; nanoseconds a call or an item for `call_*`, `*_equal` and `find_1024`.",
+         "layouts": "Nanoseconds a particle or a sphere.",
+         "math": "Nanoseconds a call. `ucrtbase` is the C runtime's function of the same name. ~0: written in place as instructions, too small to measure.",
+         "size": "Bytes of code (`.text`), and milliseconds to build.",
+         "programs": "Milliseconds to run, best of five, and bytes of code (`.text`).",
+         "build": "A program of a million lines: seconds to check and to build, peak memory, bytes of code."}
+
+
+def write_table(where):
+    """docs/benchmarks.md: for each group, a column for each version of Strata (its last recording on
+    this machine) and the other languages' columns from the newest."""
+    kept = [json.loads(line) for line in open(RESULTS, encoding="utf-8")] if os.path.exists(RESULTS) else []
+    kept = [r for r in kept if r["machine"] == where]
+    out = ["# Benchmarks", "",
+           "Strata beside itself, one version to a column, and beside other languages doing the same work. Written by",
+           "`python -I tools/measure.py --table` from `tests/measure/results.jsonl`: record a version with",
+           "`python -I tools/measure.py --record \"<version>\"`, then write this again. Each value is the best of",
+           "several runs; how each is measured is said at the top of `tools/measure.py`.", "",
+           f"Machine: {where}.", ""]
+    for group in GROUPS:
+        versions = {}
+        for r in kept:
+            if r["group"] == group:
+                versions[r["strata"].split()[-1]] = r
+        if not versions:
+            continue
+        newest = list(versions.values())[-1]
+        references = list(dict.fromkeys(k for v in newest["table"].values() for k in v if k not in ("strata", "placed", "code")))
+        names = list(dict.fromkeys(n for r in versions.values() for n in r["table"]))
+        out += [f"## {group}", "", UNITS[group], "",
+                "| | " + " | ".join(versions) + "".join(f" | {ref}" for ref in references) + " |",
+                "|---|" + "---:|" * (len(versions) + len(references))]
+        for name in names:
+            cells = [number(r["table"][name]["strata"]) if name in r["table"] else "" for r in versions.values()]
+            cells = ["~0" if c and abs(float(c.replace(",", ""))) < 0.1 else c for c in cells]
+            cells += [number(newest["table"].get(name, {}).get(ref, 0)) if newest["table"].get(name, {}).get(ref) else "" for ref in references]
+            out.append(f"| {name} | " + " | ".join(cells) + " |")
+        out.append("")
+    with open(TABLE, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(out))
+    print(f"wrote {os.path.relpath(TABLE, ROOT)}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("groups", nargs="*", metavar="group", help=" ".join(GROUPS))
@@ -426,7 +525,11 @@ def main():
     ap.add_argument("--home", default=ROOT, help="where its std and kit are")
     ap.add_argument("--runs", type=int, help="how many runs each value is the best of")
     ap.add_argument("--record", metavar="LABEL", help="keep the results, under this name")
+    ap.add_argument("--table", action="store_true", help="write docs/benchmarks.md from the results kept, and measure nothing")
     a = ap.parse_args()
+    if a.table:
+        write_table(machine())
+        return
     for g in a.groups:
         if g not in GROUPS:
             ap.error(f"no group `{g}`: {', '.join(GROUPS)}")

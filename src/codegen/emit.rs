@@ -245,7 +245,9 @@ fn passed_on(bb: &BasicBlock, k: usize, uses: usize, types: &[IrTy], made: &[Mad
         _ => return None,
     };
     let (mut whole, mut floats) = (0, Vec::new());
-    let mut rest = bb.instrs[k + 1..].iter().filter(|i| !i.is_mark()).peekable();
+    // A whole-number constant between is written so as to leave the flags as they are.
+    let between = |i: &&Instr| i.is_mark() || matches!(i, Instr::ConstInt { dst, .. } if *dst != cond && types[*dst] == IrTy::I64);
+    let mut rest = bb.instrs[k + 1..].iter().filter(|i| !between(i)).peekable();
     while let Some(&&Instr::Select { dst, cond: by, yes, no }) = rest.peek()
         && by == cond
         // One of the two being the answer itself would need it as a number.
@@ -2435,6 +2437,7 @@ fn emit_body(
         }
 
         asm.flags = None;
+        asm.said = None;
         // The low half of a product, written with its high one.
         let mut written: Option<usize> = None;
         // Where the last instruction written begins.
@@ -2839,6 +2842,16 @@ fn emit_math(asm: &mut Asm, op: MathOp, [a, b, c]: [Loc; 3], dst: Loc, ty: IrTy)
             finish(asm, dst, Reg::Rax);
         }
         MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned => unreachable!("a question is answered by the flags"),
+        MathOp::AndNot => {
+            let t = result_reg(dst);
+            let a = in_reg(asm, a, Reg::Rax);
+            let b: vex::Operand = match b {
+                Loc::Stack(disp) => Mem::frame(disp).into(),
+                b => in_reg(asm, b, Reg::R11).into(),
+            };
+            asm.andn(t, a, b);
+            finish(asm, dst, Reg::Rax);
+        }
         MathOp::Swap => {
             let t = result_reg(dst);
             read_vreg(asm, t, a);
@@ -2976,6 +2989,14 @@ fn emit_instr(
     match ins {
         // Recorded by the caller as a line mark; it has no code.
         Instr::Pos { .. } => {}
+        // Between a comparison and what reads its flags, a 0 is written with no `xor`.
+        Instr::ConstInt { dst, val: 0 } if asm.flags.is_some() => match vreg_locs[*dst] {
+            Loc::Reg(r) => asm.mov_zero_keep_flags(r),
+            loc => {
+                asm.mov_zero_keep_flags(Reg::Rax);
+                write_vreg(asm, loc, Reg::Rax);
+            }
+        },
         Instr::ConstInt { dst, val } => match vreg_locs[*dst] {
             Loc::Reg(r) => asm.mov_ri64(r, *val),
             loc => {

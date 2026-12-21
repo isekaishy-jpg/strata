@@ -232,6 +232,7 @@ pub fn math(op: MathOp, args: [u64; 3], ty: IrTy) -> Option<u64> {
         MathOp::DivWide if args[0] >= args[2] => None,
         MathOp::DivWide => Some((((args[0] as u128) << 64 | args[1] as u128) / args[2] as u128) as u64),
         MathOp::Swap => Some(args[0].swap_bytes()),
+        MathOp::AndNot => Some(!args[0] & args[1]),
         MathOp::AddOver => Some((args[0] as i64).checked_add(args[1] as i64).is_none() as u64),
         MathOp::SubOver => Some((args[0] as i64).checked_sub(args[1] as i64).is_none() as u64),
         MathOp::MulOver => Some((args[0] as i64).checked_mul(args[1] as i64).is_none() as u64),

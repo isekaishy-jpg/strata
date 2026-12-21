@@ -170,7 +170,7 @@ impl Maker {
                 Instr::FloatCast { src: self.read(&[from], out), to_f32, dst: self.result(to) }
             }
             40..=44 => {
-                let whole = self.r.of(&[MathOp::MulHighSigned, MathOp::DivWide, MathOp::Swap, MathOp::AddOver, MathOp::SubOver, MathOp::MulOver, MathOp::MulOverUnsigned, MathOp::Sum, MathOp::Low, MathOp::Carry, MathOp::Borrow]);
+                let whole = self.r.of(&[MathOp::MulHighSigned, MathOp::DivWide, MathOp::Swap, MathOp::AndNot, MathOp::AddOver, MathOp::SubOver, MathOp::MulOver, MathOp::MulOverUnsigned, MathOp::Sum, MathOp::Low, MathOp::Carry, MathOp::Borrow]);
                 let of = |ty: IrTy| (ty, if ty == IrTy::I64 { [MathOp::Popcnt, MathOp::Clz, MathOp::MulHigh, whole] } else { [MathOp::Fma; 4] });
                 let (ty, ops) = match self.r.below(8) {
                     0 => of(IrTy::I64),

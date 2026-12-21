@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [kit.synth](../kit/synth/README.md)
 
-The sources behind the performer instruments: what each plays like and how to write one. See [portable instruments](instruments.md) for the format around them. Written for Strata `v1.8.4`.
+The sources behind the performer instruments: what each plays like and how to write one. See [portable instruments](instruments.md) for the format around them. Written for Strata `v1.8.5`.
 
 The source in [performer.str](../kit/synth/performer.str) runs inside a normal instrument layer and also drives [music phrases](../kit/music/phrase.str). It shares the layer's pitch, note gate, filter, envelope, modulation and sends. The source supplies its own excitation, so ordinary subtractive oscillator controls such as oscillator mix do not configure these sounds. Existing manifests opt in by adding a single `perform` line to an `init.subtractive` layer.
 

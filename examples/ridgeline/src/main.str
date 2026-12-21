@@ -1,0 +1,332 @@
+//! Native window lifetime and Strata event loop.
+use std.env
+use std.fmt
+use std.fs
+use std.mem
+use std.path
+use std.str as s
+use std.windows.Win32.UI.HiDpi as dpi
+use std.windows.Win32.UI.WindowsAndMessaging as wm
+use kit.ui.workbench as ui
+use kit.window.run
+use app.input
+use app.monitor
+use app.projects
+use model.tabs.View
+use model.workspace
+use model.workspace.Workspace
+use storage.files
+use ui.geometry.clamp
+use ui.palette
+use views.render
+
+type Desktop = {
+    state: *Workspace,
+    local: ?str = null,
+    home: ?str = null,
+    visible: bool = true,
+}
+
+fn update_title(w: *Workspace, a: *run.App) {
+    if !w.title_dirty {
+        return
+    }
+    let title = if w.index < 0 { "Ridgeline" } else { fmt.format(
+        &w.tmp,
+        "{}   ·   Ridgeline",
+        w.current.title(&w.tmp),
+    ) }
+    a.set_title(w.id, title)
+    w.title_dirty = false
+}
+
+fn Desktop.event(d: *Desktop, cx: *run.Context, ev: run.Event) {
+    let w = d.state
+    let a = cx.app
+    if ev.window != w.id || !a.window_alive(w.id) {
+        return
+    }
+    if input.handle(w, a, ev) && a.window_alive(w.id) {
+        update_title(w, a)
+        let active = !w.menu && (w.current.finding || w.current.mode == View.Code)
+        a.set_ime_enabled(w.id, active)
+        if active && w.p.scale > 0.0 {
+            let r = if w.current.finding { w.current.search.caret_rect(&w.p, w.field) } else { w.current.view.caret_rect() }
+            if r.bottom > r.top {
+                a.set_ime_caret(w.id, r.left, r.top, r.right - r.left, r.bottom - r.top)
+            }
+        }
+        a.request_redraw(w.id)
+    }
+}
+
+fn Desktop.frame(d: *Desktop, cx: *run.Context) {
+    let w = d.state
+    if w.now - w.hover_since < 0.58 && cx.time - w.hover_since >= 0.58 {
+        cx.app.request_redraw(w.id)
+    }
+    w.now = cx.time
+    if w.message.len > 0 && w.now >= w.expires {
+        w.message = ""
+        cx.app.request_redraw(w.id)
+    }
+    if w.current.scroll > w.current.max_scroll || w.current.side_scroll > w.current.side_max {
+        w.current.scroll = clamp(w.current.scroll, w.current.max_scroll)
+        w.current.side_scroll = clamp(w.current.side_scroll, w.current.side_max)
+        cx.app.request_redraw(w.id)
+    }
+    if w.now - w.last >= 0.8 {
+        w.last = w.now
+        if monitor.refresh(w) {
+            cx.app.request_redraw(w.id)
+        }
+    }
+}
+
+fn Desktop.ready(d: *Desktop, cx: *run.Context) {
+    let w = d.state
+    cx.close_on_request = false
+    let a = cx.app
+    let k = dpi.GetDpiForSystem() as f64 / 96.0
+    let sw = wm.GetSystemMetrics(wm.SM_CXSCREEN)
+    let sh = wm.GetSystemMetrics(wm.SM_CYSCREEN)
+    let wide = clamp(ui.px(1310, k), sw - 55) as i64
+    let tall = clamp(ui.px(876, k), sh - 96) as i64
+    w.id = a.create_window(run.WindowConfig {
+        title: "Ridgeline",
+        custom_chrome: true,
+        visible: d.visible,
+        width: wide,
+        height: tall,
+        min_width: ui.px(800, k) as i64,
+        min_height: ui.px(470, k) as i64,
+        x: (sw as i64 - wide) / 2,
+        y: (sh as i64 - tall) / 3,
+    }) catch {
+        cx.quit()
+        return
+    }
+    // A missing or corrupt icon must not prevent window creation.
+    let icon = path.join(w.root, "ridge.ico", &w.tmp)
+    if fs.exists(icon) {
+        a.set_icon(w.id, run.WindowIcon.IcoFile(icon))
+    }
+    w.hwnd = a.native_handle(w.id)
+    input.header_area(w, a)
+    w.ink = palette.load(w.css, false)
+    projects.load_start(w, d.local, d.home)
+    update_title(w, a)
+    a.set_paint_handler(w.id, render.paint, w)
+}
+
+// Portable builds keep assets beside the executable. Strata's project
+// builds run two levels down in build/debug or build/release.
+fn asset_root(exe: str, a: mem.Allocator) -> str {
+    let dir = path.dirname(exe)
+    if fs.exists(path.join(dir, "theme.css", a)) {
+        return dir
+    }
+    let profile = path.basename(dir)
+    let build = path.dirname(dir)
+    if s.eq_ignore_case(path.basename(build), "build") && (s.eq_ignore_case(profile, "release") || s.eq_ignore_case(profile, "debug")) {
+        let root = path.dirname(build)
+        if fs.exists(path.join(root, "strata.toml", a)) {
+            return root
+        }
+    }
+    return dir
+}
+
+fn load_assets(w: *Workspace, exe: str, a: mem.Allocator) {
+    w.root = asset_root(exe, a)
+    let override = files.read(path.join(w.root, "theme.css", a), a)
+    w.css = palette.DEFAULT_CSS
+    if override != null {
+        let text = s.trim(files.unmark(override))
+        if text.len > 0 {
+            w.css = text
+        }
+    }
+    w.art = fs.read_file(path.join(w.root, "ridge.bgra", a), a) catch ""
+}
+
+up fn main() -> i64 {
+    var assets = mem.Arena.new(&mem.heap)
+    defer assets.destroy()
+    let app = run.App.new(&mem.heap) catch {
+        return 1
+    }
+    var w = workspace.create()
+    defer w.cleanup()
+    defer app.free()
+    let exe = env.exe_path(&assets) catch {
+        return 1
+    }
+    load_assets(&w, exe, &assets)
+    let args = env.args(&assets)
+    if args.len > 1 {
+        w.initial = fs.full_path(args.slice()[1], &assets) catch ""
+    }
+    var desktop = Desktop {
+        state: &w,
+        local: env.get("LOCALAPPDATA", &assets) catch null,
+        home: env.get("USERPROFILE", &assets) catch null,
+    }
+    run.run(app, &desktop, run.ControlFlow.WaitMs(240))
+    return if w.id == 0 { 1 } else { 0 }
+}
+
+test "frame timer throttles disk checks, expires messages and bounds restored scroll" {
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    var w = workspace.create()
+    defer w.cleanup()
+    var desktop = Desktop { state: &w }
+    var cx = run.Context {
+        app: app,
+        flow: run.ControlFlow.WaitMs(240),
+        exit: false,
+        close_on_request: false,
+        exit_when_no_windows: false,
+        frame: 0,
+        dt: 0.0,
+        time: 0.0,
+    }
+    w.note("Temporary")
+    w.current.scroll = 200
+    w.current.max_scroll = 130
+    w.current.side_scroll = 90
+    w.current.side_max = 20
+    desktop.frame(&cx)
+    assert(w.current.scroll == 130 && w.current.side_scroll == 20)
+    cx.time = 0.6
+    desktop.frame(&cx)
+    assert(w.last == 0.0 && w.message.len > 0)
+    cx.time = 3.0
+    desktop.frame(&cx)
+    assert(w.last == 3.0 && w.message.len == 0)
+}
+
+test use testing.test_support
+
+test "hidden desktop opens an isolated source file, updates title, routes input and checkpoints on close" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let root = test_support.directory(&w.settings)
+    defer test_support.remove(root, &w.settings)
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    w.root = fs.full_path(".", &w.settings) catch {
+        panic("asset root")
+    }
+    w.css = fs.read_file("theme.css", &w.settings) catch {
+        panic("missing theme")
+    }
+    w.initial = path.join(root, "start.str", &w.settings)
+    assert(files.commit(w.initial, "let title = 1", -1))
+    var desktop = Desktop { state: &w, local: root, visible: false }
+    var cx = run.Context {
+        app: app,
+        flow: run.ControlFlow.WaitMs(240),
+        exit: false,
+        close_on_request: true,
+        exit_when_no_windows: false,
+        frame: 0,
+        dt: 0.0,
+        time: 0.0,
+    }
+    desktop.ready(&cx)
+    assert(!cx.exit && !cx.close_on_request && app.window_alive(w.id))
+    assert(!w.title_dirty && s.eq(w.current.filename(), w.initial))
+    desktop.event(
+        &cx,
+        run.Event {
+            window: w.id + 1,
+            mods: run.MOD_CTRL,
+            kind: run.EventKind.KeyDown(run.N, 0, false),
+        },
+    )
+    assert(w.tabs.len == 1)
+    desktop.event(
+        &cx,
+        run.Event { window: w.id, mods: run.MOD_CTRL, kind: run.EventKind.KeyDown(run.N, 0, false) },
+    )
+    assert(w.tabs.len == 2 && w.index == 1 && !w.title_dirty)
+    desktop.event(
+        &cx,
+        run.Event { window: w.id, mods: run.MOD_CTRL, kind: run.EventKind.KeyDown(run.F, 0, false) },
+    )
+    assert(w.current.finding)
+    desktop.event(&cx, run.Event { window: w.id, mods: 0, kind: run.EventKind.CloseRequested })
+    assert(!app.window_alive(w.id))
+    let saved = fs.list_dir(w.sessions, &w.settings) catch {
+        panic("session directory")
+    }
+    assert(saved.len == 1)
+}
+
+test "assets resolve for Strata project builds and prefer a portable theme beside the executable" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let root = test_support.directory(&arena)
+    defer test_support.remove(root, &arena)
+    let build = path.join(root, "build", &arena)
+    let debug = path.join(build, "debug", &arena)
+    let release = path.join(build, "release", &arena)
+    assert(fs.mkdir(build) && fs.mkdir(debug) && fs.mkdir(release))
+    let exe = path.join(release, "Ridgeline.exe", &arena)
+    assert(files.commit(path.join(root, "theme.css", &arena), "project", -1))
+    assert(s.eq(asset_root(exe, &arena), release))
+    assert(files.commit(path.join(root, "strata.toml", &arena), "[package]", -1))
+    assert(s.eq(asset_root(exe, &arena), root))
+    assert(s.eq(asset_root(path.join(debug, "Ridgeline.exe", &arena), &arena), root))
+    assert(files.commit(path.join(release, "theme.css", &arena), "portable", -1))
+    assert(s.eq(asset_root(exe, &arena), release))
+    assert(s.eq(asset_root(path.join(root, "Ridgeline.exe", &arena), &arena), root))
+}
+
+test "standalone startup uses the built-in colors and accepts an optional theme override" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let a = &w.settings
+    let root = test_support.directory(a)
+    defer test_support.remove(root, a)
+    let exe = path.join(root, "Ridgeline.exe", a)
+    load_assets(&w, exe, a)
+    assert(w.art.len == 0 && s.eq(w.css, palette.DEFAULT_CSS))
+    let light = palette.load(w.css, false)
+    let dark = palette.load(w.css, true)
+    assert(light.canvas != dark.canvas && light.keyword != dark.keyword)
+    let app = run.App.new(&mem.heap) catch {
+        panic("app setup")
+    }
+    defer app.free()
+    var desktop = Desktop { state: &w, visible: false }
+    var cx = run.Context {
+        app: app,
+        flow: run.ControlFlow.WaitMs(240),
+        exit: false,
+        close_on_request: true,
+        exit_when_no_windows: false,
+        frame: 0,
+        dt: 0.0,
+        time: 0.0,
+    }
+    desktop.ready(&cx)
+    assert(app.window_alive(w.id) && !cx.exit)
+    app.close_window(w.id)
+    let css = path.join(root, "theme.css", a)
+    assert(files.commit(css, "\n  ", -1))
+    load_assets(&w, exe, a)
+    assert(s.eq(w.css, palette.DEFAULT_CSS))
+    let custom = ".editor { background: #123456; }"
+    assert(files.commit(css, custom, files.modified(css)))
+    load_assets(&w, exe, a)
+    assert(s.eq(w.css, custom))
+    let ink = palette.load(w.css, false)
+    assert(ink.canvas == 0x123456)
+}

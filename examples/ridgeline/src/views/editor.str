@@ -1,0 +1,190 @@
+//! Source viewport, line numbers, indentation guides and syntax spans.
+use std.fmt
+use std.path
+use std.utf8
+use std.windows.Win32.Foundation as fnd
+use std.windows.Win32.Graphics.Gdi as gdi
+use kit.text.font
+use kit.text.paragraph
+use kit.ui.workbench as ui
+use model.workspace.Workspace
+use ui.geometry.clamp
+use ui.geometry.logical
+use ui.widgets
+
+up fn draw(w: *Workspace) {
+    w.update_code()
+    let p = &w.p
+    let v = &w.current.view
+    let t = w.ink.t
+    let k = p.scale
+    let ink = w.ink
+    let x = w.side
+    let y = w.top
+    let width = w.width - x
+    let bottom = w.height - 33
+    let lex = &w.current.lex
+    let gutter = if !w.options.numbers { 0 as i32 } else if lex.starts.len >= 100000 { 77 as i32 } else if lex.starts.len >= 10000 { 67 as i32 } else { 56 as i32 }
+    let origin = x + gutter + 18
+    let caret = v.editor.value.caret
+    let ln = w.current.lex.line(caret)
+    let text = v.editor.value.contents()
+    let col = utf8.codepoint_count(text[w.current.lex.starts.slice()[ln]..caret]) catch {
+        return
+    }
+    p.fill(ui.rect(x, y - 1, width, 1), t.line)
+    p.fill(ui.rect(x, y, width, bottom - y), ink.canvas)
+    p.fill(ui.rect(x, y, gutter, bottom - y), ink.gutter)
+    p.fill(ui.rect(x + gutter, y, 1, bottom - y), ink.ruler)
+    p.fill(ui.rect(x, bottom, width, 1), t.line)
+    p.fill(ui.rect(x, bottom + 1, width, 33), t.sidebar)
+    let name = if w.current.file.len > 0 { path.basename(path.dirname(w.current.file)) } else { "Strata" }
+    let path_text = fmt.format(&w.tmp, "{}   ›   {}", name, w.current.title(&w.tmp))
+    widgets.label(w, x + 18, bottom, width - 434, 33, path_text, ui.Font.Small, t.muted)
+    let lines = fmt.format(&w.tmp, "{} lines", lex.starts.len)
+    let status = fmt.format(&w.tmp, "Ln {}, Col {}", ln + 1, col + 1)
+    widgets.label(w, w.width - 396, bottom, 115, 33, status, ui.Font.Small, ink.current_number)
+    widgets.label(w, w.width - 274, bottom, 88, 33, lines, ui.Font.Small, t.muted)
+    widgets.label(
+        w,
+        w.width - 183,
+        bottom,
+        81,
+        33,
+        fmt.format(&w.tmp, "Spaces {}", w.options.indent),
+        ui.Font.Small,
+        t.muted,
+    )
+    widgets.label(w, w.width - 108, bottom, 53, 33, "UTF-8", ui.Font.Small, t.muted)
+    widgets.label(
+        w,
+        w.width - 53,
+        bottom,
+        50,
+        33,
+        if w.current.crlf { "CRLF" } else { "LF" },
+        ui.Font.Small,
+        t.muted,
+    )
+    let clip = fnd.RECT {
+        left: ui.px(origin, k),
+        right: ui.px(w.width - 20, k),
+        top: ui.px(y + 9, k),
+        bottom: ui.px(bottom - 5, k),
+    }
+
+    if !v.prepare(p.surface.dc, &w.editor_font, clip, ui.px(5, k), font.Direction.LeftToRight) {
+        return
+    }
+    if w.current.position_pending {
+        w.current.position_pending = false
+        let byte = w.current.source_top
+        if !v.layout.contains(byte) {
+            v.layout.move_source(
+                v.face,
+                v.editor.display().source(),
+                byte,
+                v.clip.bottom - v.clip.top,
+                &v.editor.index,
+            )
+        }
+        let pt = v.layout.point(paragraph.Caret { byte: byte })
+        if pt != null {
+            v.scroll = pt.y + ui.px(w.current.inset, k)
+            v.clamp_scroll()
+        }
+    }
+    let first = v.layout.row_at_y(v.scroll)
+    if first != null {
+        let head = &v.layout.rows_of()[first]
+        w.current.source_top = head.start
+        w.current.inset = logical(v.scroll - head.y, k)
+        let measure = w.measure
+        let ruler = origin + measure * w.options.ruler / 40
+        if w.options.ruler > 0 && ruler < w.width - 30 {
+            p.fill(ui.rect(ruler, y, 1, bottom - y), ink.ruler)
+        }
+        let step = w.options.indent
+        let level = if w.options.guides { lex.level(text, ln, step) } else { 0 as i32 }
+        var low = ln
+        var high = ln
+        if level > 0 && ln >= head.logical_line && ln - head.logical_line <= 300 {
+            loop low > head.logical_line && lex.level(text, low - 1, step) >= level {
+                low -= 1
+            }
+            loop high + 1 < lex.starts.len && high - ln < 300 && lex.level(text, high + 1, step) >= level {
+                high += 1
+            }
+        }
+        let saved = widgets.clip(w, ui.rect(x, y, width, bottom - y))
+        loop i in first..v.layout.count {
+            let r = &v.layout.rows_of()[i]
+            let py = v.clip.top - v.scroll + r.y
+            if py >= v.clip.bottom {
+                break
+            }
+            let ry = logical(py, k)
+            let h = logical(r.line.height, k)
+            let next_y = logical(py + r.line.height + ui.px(5, k), k)
+            let line = r.logical_line
+            if w.options.highlight && line == ln {
+                p.fill(ui.rect(x, ry - 2, width, next_y - ry), ink.active_line)
+                p.fill(ui.rect(x, ry - 2, 3, next_y - ry), t.accent)
+            }
+            if line >= lex.starts.len || r.start != lex.starts.slice()[line] {
+                continue
+            }
+            let num = fmt.format(&w.tmp, "{}", line + 1)
+            let size = p.text_width(num, ui.Font.Small)
+            if w.options.numbers && ry >= y {
+                widgets.label(
+                    w,
+                    x + gutter - 13 - size,
+                    ry,
+                    size + 3,
+                    h,
+                    num,
+                    ui.Font.Small,
+                    if ln == line { ink.current_number } else { ink.line_number },
+                )
+            }
+            if !w.options.guides || v.editor.has_preview {
+                continue
+            }
+            let depth = lex.level(text, line, step)
+            var at = r.start
+            var column: i64 = 0
+            loop j in 0..depth as i64 {
+                loop at < r.end && at < text.len && column < j * (step as i64) && (text[at] == 32 || text[at] == 9) {
+                    column += if text[at] == 9 { step as i64 - column % (step as i64) } else { 1 }
+                    at += 1
+                }
+                let offset = r.line.caret_x(at - r.start)
+                let left = if column == j * (step as i64) && offset != null { logical(clip.left + offset, k) } else { origin + j as i32 * measure * step / 40 }
+                if left >= w.width - 20 {
+                    break
+                }
+                let active = line >= low && line <= high && j + 1 == level as i64
+                p.fill(
+                    ui.rect(left, ry - 2, 1, next_y - ry),
+                    if active { ink.active_guide } else { ink.guide },
+                )
+            }
+        }
+        gdi.RestoreDC(p.surface.dc, saved)
+    }
+
+    if v.editor.has_preview {
+        v.draw(t.text)
+    } else {
+        v.draw_spans(t.text, w.current.lex.paint.slice())
+    }
+    if w.current.lex.starts.len > 25 {
+        let h = bottom - y
+        let start = v.layout.row_at_y(v.scroll)
+        let line = if start == null { 0 } else { v.layout.rows_of()[start].logical_line }
+        let size = clamp((h as i64 * (h / 23) as i64 / w.current.lex.starts.len) as i32, h - 26) + 18
+        let py = clamp((h as i64 * line / w.current.lex.starts.len) as i32, h - size)
+        p.rounded(ui.rect(w.width - 11, y + py, 6, size), 3, ink.line_number)
+    }
+}

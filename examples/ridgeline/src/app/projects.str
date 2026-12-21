@@ -1,0 +1,588 @@
+//! Folder switching and version 4 session persistence. Save positions, never unsaved source.
+use std.buf
+use std.fmt
+use std.fs
+use std.mem
+use std.path
+use std.str as s
+use std.vec
+use model.tabs.Filter
+use model.tabs.Tab
+use model.tabs.View
+use model.tabs.release_tab
+use model.tabs.row_key
+use model.workspace.Workspace
+use storage.explorer
+use storage.files
+use storage.session
+use storage.settings
+
+fn flag(value: bool) -> i64 {
+    return if value { 1 } else { 0 }
+}
+
+// Tab records contain paths and view state only. Never replay an old buffer over a file.
+fn record(t: *Tab, out: *buf.ByteBuf, a: mem.Allocator, searches: bool) {
+    if t.filename().len == 0 {
+        return
+    }
+    out.write_str(fmt.format(
+        a,
+        "T\t{}\t{}\t{}\t{}\t",
+        t.filename(),
+        t.tick,
+        t.side_scroll,
+        t.mode as i64,
+    ))
+    if t.mode == View.Code {
+        out.write_str(t.code_position(a))
+        out.write_str("\n")
+    } else {
+        let doc = if t.mode == View.Document { t.scroll } else { t.doc_scroll }
+        let tasks = if t.mode == View.Milestones { t.scroll } else { t.task_scroll }
+        let m = &t.model
+        let scope = if t.scope >= 0 && t.scope < m.groups.len { session.key(m.groups.slice()[t.scope].label) } else { -1 }
+        let marker = if t.mark >= 0 && t.mark < m.rows.len { row_key(&m.rows.slice()[t.mark]) } else { -1 }
+        out.write_str(fmt.format(
+            a,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            doc,
+            tasks,
+            t.filter as i64,
+            scope,
+            t.mark,
+            marker,
+            t.inset,
+        ))
+        loop i in 0..m.groups.len {
+            if m.groups.slice()[i].folded {
+                out.write_str(fmt.format(
+                    a,
+                    "F\t{}\t{}\n",
+                    i,
+                    session.key(m.groups.slice()[i].label),
+                ))
+            }
+        }
+        loop i in 0..m.rows.len {
+            if m.rows.slice()[i].expanded {
+                out.write_str(fmt.format(a, "X\t{}\t{}\n", i, row_key(&m.rows.slice()[i])))
+            }
+        }
+    }
+    let query = t.search.editor.value.text
+    if searches && query.len > 0 && query.len <= 4096 && !s.contains(query, "\t") && !s.contains(query, "\n") && !s.contains(query, "\r") {
+        out.write_str(fmt.format(a, "Q\t{}\t{}\n", t.hit, query))
+    }
+}
+
+up fn checkpoint(w: *Workspace) {
+    if w.tree.root.len == 0 || w.sessions.len == 0 {
+        return
+    }
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let file = session.location(w.sessions, w.tree.root, &a)
+    var out = buf.ByteBuf.new(&a, 4096)
+    out.write_str(fmt.format(&a, "Ridgeline4\t{}\n", w.tree.root))
+    out.write_str(fmt.format(
+        &a,
+        "W\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        w.current.filename(),
+        w.file_filter,
+        flag(w.browse),
+        w.tree.scroll,
+        flag(w.reader_dark),
+        flag(w.code_dark),
+    ))
+    loop i in 0..w.tree.rows.len {
+        let item = &w.tree.rows.slice()[i]
+        if item.expanded {
+            out.write_str(fmt.format(&a, "D\t{}\n", item.full))
+        }
+    }
+    loop t in w.tabs.slice() {
+        record(t, &out, &a, w.options.searches)
+    }
+    let state = out.peek_str()
+    if state.len > files.MAX_BYTES || !files.commit(file, state, files.modified(file)) {
+        w.dialogs.message(
+            w.hwnd,
+            "Could not save this folder's tab positions in Local AppData.",
+            48,
+        )
+    }
+}
+
+fn resume(t: *Tab, parts: *s.Split) {
+    let tick = session.number(parts)
+    if tick > 0 && tick < 1000000000 {
+        t.tick = tick
+    }
+    t.side_scroll = session.pixels(parts)
+    t.side_max = t.side_scroll
+    let mode = View.from(session.number(parts))
+    if mode == null {
+        return
+    }
+    if t.mode == View.Code {
+        if mode != View.Code {
+            return
+        }
+        t.restore_code(parts)
+        return
+    }
+    let m = &t.model
+    t.mode = if mode == View.Milestones && m.total > 0 { View.Milestones } else { View.Document }
+    t.doc_scroll = session.pixels(parts)
+    t.task_scroll = session.pixels(parts)
+    t.scroll = if t.mode == View.Document { t.doc_scroll } else { t.task_scroll }
+    t.max_scroll = t.scroll
+    let filter = Filter.from(session.number(parts))
+    if filter != null {
+        t.filter = filter
+    }
+    let scope = session.number(parts)
+    if scope >= 0 {
+        loop i in 0..m.groups.len {
+            if session.key(m.groups.slice()[i].label) == scope {
+                t.scope = i
+                break
+            }
+        }
+    }
+    t.reconcile_filter()
+    let index = session.number(parts)
+    let key = session.number(parts)
+    t.mark = t.locate(index, key)
+    t.inset = session.pixels(parts)
+    t.position_pending = t.mark >= 0
+}
+
+fn detail(t: *Tab, kind: str, parts: *s.Split) {
+    let index = session.number(parts)
+    if s.eq(kind, "Q") {
+        let q = session.field(parts)
+        if q.len > 0 && q.len <= 4096 && t.search.editor.load(q) {
+            t.query = s.to_lower(q, &t.query_store)
+            if t.mode == View.Code && index >= 0 {
+                var temp = mem.Arena.new(&mem.heap)
+                defer temp.destroy()
+                let text = s.to_lower(t.view.editor.value.contents(), &temp)
+                if index <= text.len - t.query.len && s.eq(
+                    text[index..index + t.query.len],
+                    t.query,
+                ) {
+                    t.hit = index
+                }
+            } else if index >= 0 && index < t.model.rows.len {
+                t.hit = index
+            }
+        }
+        return
+    }
+    if index < 0 || t.mode == View.Code {
+        return
+    }
+    let key = session.number(parts)
+    if s.eq(kind, "F") && index < t.model.groups.len && session.key(
+        t.model.groups.slice()[index].label,
+    ) == key {
+        t.model.groups.slice()[index].folded = true
+    } else if s.eq(kind, "X") {
+        let row = t.locate(index, key)
+        if row >= 0 {
+            t.model.rows.slice()[row].expanded = true
+        }
+    }
+}
+
+fn restore(w: *Workspace) -> bool {
+    if w.sessions.len == 0 {
+        return false
+    }
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let file = session.location(w.sessions, w.tree.root, &a)
+    let data = files.read(file, &a)
+    if data == null {
+        return false
+    }
+    var lines = s.lines(data)
+    let header = lines.next()
+    if header == null || !s.eq_ignore_case(header, fmt.format(&a, "Ridgeline4\t{}", w.tree.root)) {
+        return false
+    }
+    let meta = lines.next()
+    if meta == null {
+        return false
+    }
+    var fields = s.split(meta, "\t")
+    if !s.eq(session.field(&fields), "W") {
+        return false
+    }
+    let active = session.field(&fields)
+    let filter = session.number(&fields)
+    if filter >= 0 && filter <= 2 {
+        w.file_filter = filter
+    }
+    w.browse = session.number(&fields) != 0
+    w.tree.scroll = session.pixels(&fields)
+    w.reader_dark = session.number(&fields) == 1
+    w.code_dark = session.number(&fields) != 0
+    w.apply_theme()
+    var expanded = vec.Vec.new[explorer.Item](&a)
+    var valid = false
+    var skipped: i64 = 0
+    loop line in lines {
+        var parts = s.split(line, "\t")
+        let kind = session.field(&parts)
+        if s.eq(kind, "D") {
+            expanded.push(explorer.Item {
+                full: session.field(&parts),
+                name: "",
+                key: "",
+                depth: 0,
+                rank: 3,
+                folder: true,
+                expanded: true,
+            })
+        } else if s.eq(kind, "T") {
+            let name = session.field(&parts)
+            let count = w.tabs.len
+            if explorer.document(name) || s.eq_ignore_case(path.extension(name), "str") {
+                w.open_file(name, true)
+            }
+            valid = w.tabs.len > count
+            if valid {
+                resume(w.current, &parts)
+                if w.current.tick > w.active_tick {
+                    w.active_tick = w.current.tick
+                }
+            } else {
+                skipped += 1
+            }
+        } else if valid && (w.options.searches || !s.eq(kind, "Q")) {
+            detail(w.current, kind, &parts)
+        }
+    }
+    if expanded.len > 0 {
+        w.tree.load_expanded(w.tree.root, &expanded)
+    }
+    let index = w.lookup(active)
+    if index >= 0 {
+        w.activate(index)
+    }
+    if skipped > 0 {
+        w.note("Skipped unavailable files")
+    }
+    return w.tabs.len > 0 || skipped == 0
+}
+
+up fn folder(w: *Workspace, dir: str, remember: bool, auto_open: bool) {
+    var next = explorer.Tree {  }
+    if !next.load(dir) {
+        next.free()
+        w.note("Folder unavailable")
+        return
+    }
+    if s.eq_ignore_case(next.root, w.tree.root) {
+        if remember && w.pref.len > 0 {
+            files.commit(w.pref, w.tree.root, files.modified(w.pref))
+        }
+        next.free()
+        w.tree.load(w.tree.root)
+        w.browse = true
+        return
+    }
+    if !w.allow_close() {
+        next.free()
+        return
+    }
+    checkpoint(w)
+    w.activate(-1)
+    loop t in w.tabs.slice() {
+        release_tab(t)
+    }
+    w.tabs.clear()
+    w.tab_first = 0
+    w.tree.free()
+    w.tree = next
+    w.browse = true
+    w.file_filter = 0
+    w.reader_dark = false
+    w.code_dark = true
+    w.apply_theme()
+    if remember && w.pref.len > 0 {
+        if !files.commit(w.pref, w.tree.root, files.modified(w.pref)) {
+            w.note("Could not remember folder")
+        }
+    }
+    if restore(w) {
+        return
+    }
+    if auto_open && w.tree.rows.len > 0 {
+        let first = &w.tree.rows.slice()[0]
+        if !first.folder && first.rank <= 2 {
+            w.open(first.full)
+        }
+    }
+}
+
+up fn choose_folder(w: *Workspace) {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let dir = w.dialogs.folder(w.hwnd, w.tree.root, &a)
+    if dir.len > 0 {
+        folder(w, dir, true, true)
+    }
+}
+
+up fn load_start(w: *Workspace, local: ?str, home: ?str) {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    if local != null {
+        let dir = path.join(local, "Ridgeline", &a)
+        fs.mkdir(dir)
+        w.sessions = path.join(dir, "sessions", &w.settings)
+        fs.mkdir(w.sessions)
+        w.options_path = path.join(dir, "settings.txt", &w.settings)
+        w.options = settings.load(w.options_path)
+        w.pref = path.join(dir, "last-folder.txt", &w.settings)
+    }
+    if w.initial.len > 0 {
+        if fs.is_dir(w.initial) {
+            folder(w, w.initial, false, true)
+        } else {
+            folder(w, path.dirname(w.initial), false, false)
+            w.open(w.initial)
+        }
+        return
+    }
+    if w.pref.len > 0 && fs.exists(w.pref) {
+        let saved = files.read(w.pref, &a)
+        if saved != null && fs.is_dir(saved) {
+            folder(w, saved, false, true)
+            return
+        }
+    }
+    if home != null {
+        folder(w, path.join(home, "Documents\\GitHub\\strata", &a), false, true)
+    }
+}
+
+test use model.workspace
+test use testing.test_support
+
+test fn put(file: str, text: str) {
+    let count = fs.write_file(file, text) catch -1
+    assert(count == text.len)
+}
+
+test "two projects with matching filenames restore ordered tabs, tree, selection and reading state" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let a = &w.settings
+    let scratch = test_support.directory(&w.settings)
+    defer test_support.remove(scratch, &w.settings)
+    w.sessions = scratch
+    let one = path.join(w.sessions, "Project A", a)
+    let two = path.join(w.sessions, "Project B", a)
+    let sub = path.join(one, "src", a)
+    fs.mkdir(one)
+    fs.mkdir(two)
+    fs.mkdir(sub)
+    let road = path.join(one, "ROADMAP.md", a)
+    let code = path.join(sub, "demo.str", a)
+    put(road, "# Week\n- [x] one\n- [ ] two")
+    put(code, "let value = 1\n")
+    put(path.join(two, "ROADMAP.md", a), "- [ ] other")
+    folder(&w, one, false, true)
+    assert(w.tabs.len == 1 && w.current.model.total == 2)
+    w.tree.toggle(1)
+    w.current.filter = Filter.Done
+    w.current.scroll = 19
+    w.current.mark = 1
+    w.current.model.rows.slice()[1].expanded = true
+    w.current.model.groups.slice()[1].folded = true
+    w.open(code)
+    w.current.view.editor.value.anchor = 4
+    w.current.view.editor.value.caret = 9
+    w.current.side_scroll = 23
+    w.current.hit = 4
+    w.options.searches = true
+    assert(w.current.search.editor.load("Value"))
+    w.open(code)
+    assert(w.tabs.len == 2)
+    w.code_dark = false
+    folder(&w, two, false, true)
+    assert(w.tabs.len == 1 && w.current.model.total == 1 && w.code_dark)
+    w.close_tab(0)
+    folder(&w, one, false, true)
+    assert(w.tabs.len == 2 && w.index == 1 && !w.code_dark)
+    assert(w.tree.rows.len == 3 && w.tree.rows.slice()[1].expanded)
+    assert(s.eq(w.current.view.editor.value.selection(), "value"))
+    assert(w.current.side_scroll == 23 && w.current.hit == 4 && s.eq(w.current.query, "value"))
+    w.activate(0)
+    let t = w.current
+    assert(t.mode == View.Milestones && t.filter == Filter.Done)
+    assert(t.scroll == 19 && t.mark == 1 && t.position_pending)
+    assert(t.model.rows.slice()[1].expanded && t.model.groups.slice()[1].folded)
+    folder(&w, two, false, true)
+    assert(w.index == -1 && w.tabs.len == 0)
+}
+
+test "missing and duplicate tabs cannot apply their search to a surviving file" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let scratch = test_support.directory(&w.settings)
+    defer test_support.remove(scratch, &w.settings)
+    w.sessions = scratch
+    let root = path.join(w.sessions, "nested", &w.settings)
+    fs.mkdir(root)
+    let file = path.join(root, "a.str", &w.settings)
+    let lost = path.join(root, "gone.str", &w.settings)
+    put(file, "abc")
+    let state = session.location(w.sessions, root, &w.settings)
+    put(
+        state,
+        fmt.format(
+            &w.settings,
+            "Ridgeline4\t{}\nW\t{}\t0\t1\t0\t0\t1\nT\t{}\t1\t0\t3\nT\t{}\nQ\t0\tabc\nT\t{}\nQ\t0\tabc\n",
+            root,
+            file,
+            file,
+            lost,
+            file,
+        ),
+    )
+    w.options.searches = true
+    folder(&w, root, false, true)
+    assert(w.tabs.len == 1 && s.eq(w.current.file, file))
+    assert(w.current.query.len == 0 && w.current.hit == -1)
+    assert(s.eq(w.message, "Skipped unavailable files"))
+}
+
+test "disabled search persistence omits query text and scratch tabs" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let scratch = test_support.directory(&w.settings)
+    defer test_support.remove(scratch, &w.settings)
+    w.sessions = scratch
+    let file = path.join(w.sessions, "read.md", &w.settings)
+    put(file, "Document")
+    folder(&w, w.sessions, false, true)
+    assert(w.current.search.editor.load("private query"))
+    w.options.searches = false
+    w.new_buffer(false)
+    checkpoint(&w)
+    let state = session.location(w.sessions, w.tree.root, &w.settings)
+    let data = fs.read_file(state, &w.settings) catch ""
+    assert(s.contains(data, "read.md"))
+    assert(!s.contains(data, "private query") && !s.contains(data, "Untitled"))
+}
+
+test "startup honors command line, remembered folder and default project in that order" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let fallback = path.join(dir, "Documents\\GitHub\\strata", &w.settings)
+    let chosen = path.join(dir, "other", &w.settings)
+    fs.mkdir_all(fallback) catch {
+        panic("fallback fixture")
+    }
+    assert(fs.mkdir(chosen))
+    put(path.join(fallback, "README.md", &w.settings), "Default")
+    put(path.join(chosen, "ROADMAP.md", &w.settings), "Other")
+    load_start(&w, dir, dir)
+    assert(s.eq(w.tree.root, fallback) && w.index == 0)
+    folder(&w, chosen, true, true)
+    folder(&w, chosen, true, true)
+    assert(w.tabs.len == 1)
+    w.initial = fallback
+    load_start(&w, dir, dir)
+    assert(s.eq(w.tree.root, fallback))
+    w.initial = ""
+    load_start(&w, dir, dir)
+    assert(s.eq(w.tree.root, chosen))
+    folder(&w, path.join(dir, "missing", &w.settings), true, true)
+    assert(s.eq(w.tree.root, chosen) && s.eq(w.message, "Folder unavailable"))
+}
+
+test "bad headers, incomplete metadata and malformed tab records leave safe defaults" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    assert(w.tree.load(dir) && !restore(&w))
+    w.sessions = dir
+    let file = session.location(dir, w.tree.root, &w.settings)
+    let header = fmt.format(&w.settings, "Ridgeline4\t{}", w.tree.root)
+    put(file, "wrong\tfolder")
+    assert(!restore(&w))
+    put(file, header)
+    assert(!restore(&w))
+    put(file, fmt.format(&w.settings, "{}\ninvalid\tmetadata", header))
+    assert(!restore(&w))
+    w.new_buffer(false)
+    var invalid = s.split("20\t3\t77", "\t")
+    resume(w.current, &invalid)
+    var wrong_kind = s.split("25\t3\t2\t12\t99", "\t")
+    resume(w.current, &wrong_kind)
+    assert(w.current.mode == View.Code && !w.current.position_pending)
+    var detail_record = s.split("2\t999", "\t")
+    detail(w.current, "X", &detail_record)
+    assert(w.current.mark == -1)
+}
+
+test fn cancel_switch(hwnd: ?*u8, text: str, flags: u32) -> i32 {
+    return 2
+}
+
+test "failed checkpoint and cancelled project switch keep the active project alive" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    let second = path.join(dir, "another", &w.settings)
+    assert(fs.mkdir(second))
+    w.dialogs.message = cancel_switch
+    w.pref = path.join(dir, "missing\\settings.txt", &w.settings)
+    folder(&w, dir, true, false)
+    assert(s.eq(w.message, "Could not remember folder"))
+    w.sessions = path.join(dir, "absent", &w.settings)
+    checkpoint(&w)
+    w.new_buffer(false)
+    assert(w.current.view.editor.insert("preserve"))
+    w.update_code()
+    folder(&w, second, false, false)
+    assert(s.eq(w.tree.root, dir) && w.current.dirty && w.index == 0)
+}
+
+test "a completed section no longer hides the rest of the roadmap after reopening" {
+    var w = workspace.create()
+    defer w.cleanup()
+    let dir = test_support.directory(&w.settings)
+    defer test_support.remove(dir, &w.settings)
+    w.sessions = dir
+    let first = path.join(dir, "one", &w.settings)
+    let other = path.join(dir, "two", &w.settings)
+    assert(fs.mkdir(first) && fs.mkdir(other))
+    let road = path.join(first, "road.md", &w.settings)
+    put(road, "## Plan\n- [ ] First\n## Later\n- [ ] Second")
+    folder(&w, first, false, true)
+    w.current.scope = 1
+    w.current.tick = 50
+    assert(w.current.search.editor.load("First"))
+    w.current.hit = 1
+    folder(&w, other, false, false)
+    put(road, "## Plan\n- [x] First\n## Later\n- [ ] Second")
+    folder(&w, first, false, true)
+    assert(w.current.hit == 1 && w.active_tick > 50)
+    assert(w.current.scope == -1 && w.current.filter == Filter.Open)
+    folder(&w, other, false, false)
+    put(road, "## Plan\n- [x] First\n## Later\n- [x] Second")
+    folder(&w, first, false, true)
+    assert(w.current.filter == Filter.All)
+}
