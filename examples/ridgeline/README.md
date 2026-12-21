@@ -1,6 +1,6 @@
-# Ridgeline 6.0.1
+# Ridgeline 6.1.0
 
-Ridgeline is a native x64 Windows roadmap reader and Strata source editor. Start **Ridgeline.exe** from the extracted folder. It also works by itself with built-in light and dark colors, a plain banner and the system icon. The portable package includes the illustrated banner, custom icon and editable stylesheet. No browser, server, package manager or compiler is needed to run it.
+Ridgeline is a native Windows x64 roadmap reader, benchmark viewer and Strata source editor. Run `strata run examples/ridgeline` from the Strata repository root. With the portable package, start **Ridgeline.exe** from the extracted folder. It also works by itself with built-in light and dark colors, a plain banner and the system icon. The portable package includes the illustrated banner, custom icon and editable stylesheet. No browser, server, package manager or compiler is needed to run it.
 
 [Source layout](DEVELOPMENT.md#source-layout) · [Apache License 2.0](LICENSE) · [Bug log](BUGS.md)
 
@@ -44,7 +44,17 @@ By default the active file follows changes on disk. Returning to a background ta
 
 **Document** reads the original sequence, with an outline and a Progress log shortcut when that heading exists. Click a paragraph to copy its Markdown source line. Use Ctrl+F to search. Enter or F3 advances to the next matching line. Shift+Enter or Shift+F3 goes back.
 
-The native reader focuses on headings, task lists, bullets, strong text, inline code and fenced blocks. Tables, links, images and HTML remain text. The task index uses one task per list line and ignores fenced examples. It counts both lowercase and uppercase checked boxes, including nested and ordered tasks. The Markdown document is read-only. Ridgeline follows the file by path and checks its modification time about once a second. While a file is unavailable the last readable snapshot stays on screen.
+The native reader focuses on headings, task lists, bullets, strong text, inline code and fenced blocks. In Document view, tables, links, images and HTML remain text. The task index uses one task per list line and ignores fenced examples. It counts both lowercase and uppercase checked boxes, including nested and ordered tasks. The Markdown document is read-only. Ridgeline follows the file by path and checks its modification time about once a second. While a file is unavailable the last readable snapshot stays on screen.
+
+## Benchmarks
+
+Open `docs/benchmarks.md` from the Strata checkout. **Bench** opens automatically when the file contains a generated table. Choose a group above the table or in **Outline**. Ctrl+F filters its row names and Esc clears the filter. **Document** shows the underlying Markdown in the same tab.
+
+Use the arrows around **Baseline** and **Result** to compare two Strata versions or a reference implementation. The default pair is the last two Strata columns where available. Moving onto the other selected column swaps the two. Each row shows `100 × (result − baseline) / baseline`. Green means lower and orange means higher. Bars share a scale within the filtered group. Each group explains its own units.
+
+A dash marks an absent measurement or an unavailable comparison. A value of `~0` is below measurement precision. Ridgeline skips percentage calculations for approximate or missing values and zero baselines. A group with a single column shows the recorded values alone.
+
+To refresh the report from saved measurements for the current machine, run `python -I tools/measure.py --table` in the Strata repository root. This rewrites the Markdown. Ridgeline watches the active file and remembers the group, column names, scroll position and optional search per project. Use Ctrl+R to reload manually.
 
 ## Strata source
 
@@ -79,14 +89,13 @@ See [the developer guide](DEVELOPMENT.md) for the module map, ownership rules an
 Run the checks from this folder so tests can read the packaged theme and artwork. Close the app before replacing its executable.
 
 ```powershell
-$sc = "$HOME\Documents\GitHub\strata\target\release\strata.exe"
-& $sc check
-& $sc fmt src --check
-& $sc lint src
-& $sc test --both --no-cache
-& $sc rails moderate --memory --deny-findings
-& $sc rails --audit
-& $sc build src/main.str --gui -o Ridgeline.exe
+strata check
+strata fmt src --check
+strata lint src
+strata test --both --no-cache
+strata rails --memory --native --deny-findings --test
+strata rails --audit
+strata build
 ```
 
 ### Build and package

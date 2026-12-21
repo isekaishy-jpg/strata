@@ -9,10 +9,10 @@ Start at [src/main.str](src/main.str) for startup, the native window and the fra
 | Folder | Responsibility | Starting points |
 | --- | --- | --- |
 | [app](src/app) | Route user actions, switch projects and react to changes on disk | [Input](src/app/input.str), [commands](src/app/commands.str), [projects](src/app/projects.str), [monitor](src/app/monitor.str) |
-| [model](src/model) | Manage tabs, editor state, Markdown parsing and source highlighting | [Workspace](src/model/workspace.str), [tabs](src/model/tabs.str), [roadmap](src/model/roadmap.str), [syntax](src/model/syntax.str) |
+| [model](src/model) | Manage tabs, editor state, Markdown parsing and source highlighting | [Workspace](src/model/workspace.str), [tabs](src/model/tabs.str), [roadmap](src/model/roadmap.str), [benchmark parser](src/model/bench.str), [syntax](src/model/syntax.str) |
 | [storage](src/storage) | Read and write files, browse folders and encode saved state | [Files](src/storage/files.str), [explorer](src/storage/explorer.str), [picker](src/storage/picker.str), [session](src/storage/session.str), [settings](src/storage/settings.str) |
 | [ui](src/ui) | Define shared controls, colors, sizes and hit targets | [Widgets](src/ui/widgets.str), [palette](src/ui/palette.str), [geometry](src/ui/geometry.str), [IDs](src/ui/ids.str) |
-| [views](src/views) | Lay out and draw each part of the window | [Render](src/views/render.str), [reader](src/views/reader.str), [editor](src/views/editor.str), [sidebar](src/views/sidebar.str), [toolbar](src/views/toolbar.str), [preferences](src/views/preferences.str) |
+| [views](src/views) | Lay out and draw each part of the window | [Render](src/views/render.str), [reader](src/views/reader.str), [benchmark comparison](src/views/benchmarks.str), [editor](src/views/editor.str), [sidebar](src/views/sidebar.str), [toolbar](src/views/toolbar.str), [preferences](src/views/preferences.str) |
 | [testing](src/testing) | Provide helpers shared by the tests beside each implementation | [Temporary directories](src/testing/test_support.str) |
 
 Import a module using its path below `src`, for example `use model.tabs.View`. Use `test use testing.test_support` for test fixtures. Keep Strata source files on LF line endings, as configured in `.gitattributes`. The text editor still preserves the newline convention of files you open.
@@ -41,6 +41,12 @@ Try **Open folder**, then expand a directory and select a source file.
 [projects.str](src/app/projects.str) still writes the `Ridgeline4` session format. The explicit numeric values of `View` and `Filter` are part of the format. The project header guards against a mismatched folder. Keep the saved caret, anchor and viewport independent. [session.str](src/storage/session.str) handles UTF-8 byte columns and changes to line endings. A saved session with zero tabs is a valid user choice.
 
 [monitor.str](src/app/monitor.str) polls for changed files. The reader retains its last good snapshot on a failed read. An external edit to a dirty source file raises a conflict. In [workspace.str](src/model/workspace.str), `save_to` returns `void ! SaveError` so a caller can handle a conflict without a dialog. [files.str](src/storage/files.str) stages the write beside the destination, verifies the bytes and rechecks the timestamp before renaming. There is still a short race between that check and the Windows rename.
+
+## From a report to a comparison
+
+The Strata repository generates `docs/benchmarks.md` with `tools/measure.py --table`. The file contains second-level group headings, unit notes and pipe tables with an empty top-left cell. The [parser](src/model/bench.str) borrows text from the tab's Markdown snapshot and stores parsed numeric values in the same arena. A missing value or `~0` stays distinct from zero. The [renderer](src/views/benchmarks.str) compares one pair per row, so the units never cross rows.
+
+`View.Bench` has session value 19. The optional `B` record stores keys derived from the group and column names. This keeps a selected reference stable as versions are added. The two non-code scroll slots hold the document position and its alternate view. When a table disappears the tab falls back to Document. The [monitor tests](src/app/monitor.str) exercise regeneration and unreadable files. [Project tests](src/app/projects.str) reopen the same folder after a column moves.
 
 ## Asset lookup
 

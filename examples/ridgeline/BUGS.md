@@ -2,6 +2,10 @@
 
 Keep application issues and their regression tests here. The Strata repository’s BUGS.md is for independently reproduced compiler and toolchain issues.
 
+## Fixed in 6.1.0
+
+- [x] **RL-7 · Internal identifiers appeared in the outline.** The source and document headings now read “STRATA SOURCE” and “OUTLINE”. The [sidebar](src/views/sidebar.str) also uses “1 open tab” for a single file. Check the headings by switching between Files and Outline on a source tab and a Markdown tab.
+
 ## Fixed in 6.0.1
 
 - [x] **RL-3 · Reverse search skipped overlapping matches.** Searching for `ana` in `banana` found both hits going forward but Shift+F3 stayed at the second one. The [search regression](src/model/workspace.str) checks both directions.

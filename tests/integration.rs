@@ -22895,14 +22895,14 @@ fn test_codegen_files_write_what_their_comments_say() {
 
 #[test]
 fn test_codegen_comments_that_are_not_so_are_told() {
-    let source = "use std.io\n\n// asm: !ret, imul=2\nfn f(a: i64) -> i64 {\n    // asm: add, !imul*, xor*\n    return a * 3\n}\n\n// asm: ret\nfn gone(a: i64) -> i64 { return a }\n\nvar g: fn(i64) -> i64 = f\n\nup fn main() -> i64 {\n    io.println_i64(g(2) + gone(1))\n    return 0\n}\n";
+    let source = "use std.io\n\n// asm: !ret, imul=2\nfn f(a: i64) -> i64 {\n    // asm: add, !imul*, xor*\n    return a * 7\n}\n\n// asm: ret\nfn gone(a: i64) -> i64 { return a }\n\nvar g: fn(i64) -> i64 = f\n\nup fn main() -> i64 {\n    io.println_i64(g(2) + gone(1))\n    return 0\n}\n";
     let told = codegen_complaints("told.str", source);
     let has = |what: &str| assert!(told.iter().any(|t| t.contains(what)), "`{what}` is not in:\n{}", told.join("\n"));
     has("told.str: `f`: 0 `ret` wanted, 1 written");
     has("told.str: `f`: 2 `imul` wanted, 1 written");
-    has("told.str:6: `return a * 3`: at least one `add` wanted, 0 written");
-    has("told.str:6: `return a * 3`: 0 `imul*` wanted, 1 written");
-    has("told.str:6: `return a * 3`: at least one `xor*` wanted, 0 written");
+    has("told.str:6: `return a * 7`: at least one `add` wanted, 0 written");
+    has("told.str:6: `return a * 7`: 0 `imul*` wanted, 1 written");
+    has("told.str:6: `return a * 7`: at least one `xor*` wanted, 0 written");
     has("told.str: `gone`: no such function in the program");
     assert_eq!(told.len(), 6, "{}", told.join("\n"));
 

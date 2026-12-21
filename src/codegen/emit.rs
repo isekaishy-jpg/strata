@@ -2929,6 +2929,53 @@ fn emit_math(asm: &mut Asm, op: MathOp, [a, b, c]: [Loc; 3], dst: Loc, ty: IrTy)
             asm.v3(&vex::VORPS, t, t, SCRATCH);
             write_xmm(asm, dst, t);
         }
+        MathOp::Min | MathOp::Max => {
+            // Each way round: `minsd` gives its second where the first is not the lesser, as for a
+            // NaN or two zeros, so the two differ only there. Their bits joined are the NaN, or
+            // -0.0 where either zero is; for `max` the sign is had from both and the rest from either.
+            let each = match (op == MathOp::Min, single) {
+                (true, false) => &vex::VMINSD,
+                (true, true) => &vex::VMINSS,
+                (false, false) => &vex::VMAXSD,
+                (false, true) => &vex::VMAXSS,
+            };
+            read_xmm(asm, SECOND, a);
+            let b_reg = in_xmm(asm, b, SCRATCH);
+            asm.v3(each, SCRATCH, b_reg, SECOND);
+            // `b` again, from where it is kept: no operand is in either scratch register.
+            let b_again: vex::Operand = match b {
+                Loc::Xmm(x) => x.into(),
+                b => float_operand(asm, b),
+            };
+            asm.v3(each, SECOND, SECOND, b_again);
+            let t = result_xmm(dst);
+            if op == MathOp::Min {
+                asm.v3(&vex::VORPS, t, SECOND, SCRATCH);
+            } else if t != SCRATCH {
+                // The sign of both, then the rest of either.
+                let rest = rest(asm);
+                asm.v3(&vex::VANDPS, t, SECOND, SCRATCH);
+                asm.v3(&vex::VORPS, SECOND, SECOND, SCRATCH);
+                asm.v3(&vex::VANDPS, SECOND, SECOND, Mem::constant(rest));
+                asm.v3(&vex::VORPS, t, t, SECOND);
+            } else {
+                // With the result in the frame there is no third register: the first's sign is made
+                // the sign of both, and the second is had again from `a` and `b`, which are kept.
+                let rest = rest(asm);
+                asm.v3(&vex::VANDPS, SCRATCH, SECOND, SCRATCH);
+                asm.v3(&vex::VORPS, SCRATCH, SCRATCH, Mem::constant(rest));
+                asm.v3(&vex::VANDPS, SECOND, SECOND, SCRATCH);
+                let b_reg = in_xmm(asm, b, SCRATCH);
+                let a_again: vex::Operand = match a {
+                    Loc::Xmm(x) => x.into(),
+                    a => float_operand(asm, a),
+                };
+                asm.v3(each, SCRATCH, b_reg, a_again);
+                asm.v3(&vex::VANDPS, SCRATCH, SCRATCH, Mem::constant(rest));
+                asm.v3(&vex::VORPS, SCRATCH, SECOND, SCRATCH);
+            }
+            write_xmm(asm, dst, t);
+        }
         MathOp::Fma => {
             let (v132, v213, v231) =
                 if single { (&vex::VFMADD132SS, &vex::VFMADD213SS, &vex::VFMADD231SS) } else { (&vex::VFMADD132SD, &vex::VFMADD213SD, &vex::VFMADD231SD) };
@@ -3304,7 +3351,12 @@ fn emit_instr(
         Instr::MulImm { dst, src, imm } => {
             let src_r = in_reg(asm, vreg_locs[*src], Reg::Rax);
             let target_r = result_reg(vreg_locs[*dst]);
-            asm.imul_rri(target_r, src_r, *imm);
+            match *imm {
+                // `x + x * 2`, `* 4` or `* 8`: one cycle where `imul` takes three, on the path a
+                // loop's next turn waits for (`x * 3 + 1`, PERFORMANCE.md 49).
+                3 | 5 | 9 => asm.lea(target_r, Mem::indexed(src_r, src_r, (*imm - 1).trailing_zeros() as u8, 0)),
+                imm => asm.imul_rri(target_r, src_r, imm),
+            }
             finish(asm, vreg_locs[*dst], Reg::Rax);
         }
         Instr::DivImm { dst, src, divisor, signed, rem } => {

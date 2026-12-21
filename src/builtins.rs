@@ -531,10 +531,12 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
     if module != "std.math" {
         return None;
     }
-    let both: [(&str, &str, MathOp); 8] = [
+    let both: [(&str, &str, MathOp); 10] = [
         ("sqrt_64", "sqrt_32", MathOp::Sqrt),
         ("abs_64", "abs_32", MathOp::Abs),
         ("copysign_64", "copysign_32", MathOp::CopySign),
+        ("min_64", "min_32", MathOp::Min),
+        ("max_64", "max_32", MathOp::Max),
         ("floor_64", "floor_32", MathOp::Floor),
         ("ceil_64", "ceil_32", MathOp::Ceil),
         ("trunc_64", "trunc_32", MathOp::Trunc),

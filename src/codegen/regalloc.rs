@@ -217,6 +217,8 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
             MathOp::Carry | MathOp::Borrow => works(unless_kept(args[1], RAX) | unless_kept(args[2], R11 | RAX)),
             // The sign is taken apart from the rest.
             MathOp::CopySign => works(X),
+            // Each way round, in the two scratch registers.
+            MathOp::Min | MathOp::Max => works(X | float(SECOND)),
             // One of the three has to be in the result's register, and a constant in one at all.
             MathOp::Fma => works(if args.iter().any(|&a| constant(a)) { X } else { 0 }),
             MathOp::Bits => works(if constant(args[0]) { X } else { 0 }),

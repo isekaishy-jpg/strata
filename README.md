@@ -74,6 +74,7 @@ Run these from the repository root after building the compiler.
 
 | Example | What to look for | Command |
 | --- | --- | --- |
+| [Ridgeline](examples/ridgeline/) | A native Markdown reader, [benchmark viewer](docs/benchmarks.md) and Strata editor with project tabs | `strata run examples/ridgeline` |
 | [Color Mixer](examples/color_mixer/) | A native window with RGB sliders and clipboard support | `strata run examples/color_mixer` |
 | [PE inspector](examples/pe_inspect.str) | A program that reads its own executable | `strata run examples/pe_inspect.str` |
 | [Parallel jobs](examples/jobs_basic.str) | Parallel loops, task dependencies and deterministic reduction | `strata run examples/jobs_basic.str` |

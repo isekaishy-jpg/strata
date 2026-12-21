@@ -176,7 +176,7 @@ impl Maker {
                     0 => of(IrTy::I64),
                     1 => (float, [MathOp::Bits, MathOp::FromBits, MathOp::Bits, MathOp::FromBits]),
                     2 | 3 => (float, [MathOp::Sqrt, MathOp::Abs, MathOp::Floor, MathOp::Even]),
-                    4 => (float, [MathOp::CopySign; 4]),
+                    4 => (float, [MathOp::CopySign, MathOp::Min, MathOp::Max, MathOp::Min]),
                     _ => of(float),
                 };
                 let op = self.r.of(&ops);

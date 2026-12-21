@@ -203,6 +203,20 @@ pub fn math(op: MathOp, args: [u64; 3], ty: IrTy) -> Option<u64> {
         MathOp::Sqrt => float(a.sqrt()),
         MathOp::Abs => Some(a.abs().to_bits()),
         MathOp::CopySign => Some(a.copysign(b).to_bits()),
+        MathOp::Min | MathOp::Max => {
+            // `minsd` and `maxsd`: the second where the first is not the lesser or the greater, as
+            // for a NaN or two zeros. An `f32` widened keeps its order, and its NaN its quiet bit.
+            let lesser = |x: f64, y: f64| if x < y { x } else { y };
+            let greater = |x: f64, y: f64| if x > y { x } else { y };
+            let (s, t) = if op == MathOp::Min { (lesser(a, b), lesser(b, a)) } else { (greater(a, b), greater(b, a)) };
+            if single && (s.is_nan() || t.is_nan()) {
+                // The bits of an `f32` NaN joined, which an `f64` does not hold.
+                return None;
+            }
+            let (s, t) = (s.to_bits(), t.to_bits());
+            let sign = 1u64 << 63;
+            Some(if op == MathOp::Min { s | t } else { (s & t) | ((s | t) & !sign) })
+        }
         // Added to itself a NaN is quiet, as it comes out of any instruction that works on it.
         MathOp::Floor | MathOp::Ceil | MathOp::Trunc | MathOp::Even | MathOp::Fma if a.is_nan() => float(a + a),
         MathOp::Floor => float(a.floor()),

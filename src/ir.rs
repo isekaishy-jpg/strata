@@ -239,6 +239,12 @@ pub enum MathOp {
     DivWide,
     /// The eight bytes in the opposite order.
     Swap,
+    /// IEEE 754-2019's `minimum` and `maximum`: a NaN either side gives a NaN, and `-0.0` is below
+    /// `0.0`. Of a NaN's bits, those the instructions give: `min` joins the two `minsd` give each way
+    /// round, `max` takes the sign from both of `maxsd`'s and the rest from either (`std.math`'s
+    /// bodies say the same in Strata).
+    Min,
+    Max,
     /// `~a & b`, one instruction (`andn`). Formed by the optimizer alone (`opt::and_not`).
     AndNot,
     /// Whether `a + b`, `a - b` or `a * b` does not fit an `i64`, and whether `a * b` does not fit a
@@ -260,7 +266,7 @@ impl MathOp {
     pub fn takes(self) -> usize {
         match self {
             MathOp::Fma | MathOp::DivWide | MathOp::Carry | MathOp::Borrow => 3,
-            MathOp::CopySign | MathOp::MulHigh | MathOp::MulHighSigned | MathOp::Sum | MathOp::Low | MathOp::AndNot => 2,
+            MathOp::CopySign | MathOp::Min | MathOp::Max | MathOp::MulHigh | MathOp::MulHighSigned | MathOp::Sum | MathOp::Low | MathOp::AndNot => 2,
             MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned => 2,
             _ => 1,
         }

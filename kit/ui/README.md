@@ -10,7 +10,7 @@ Two sets of modules live here. Desktop programs draw with GDI on `kit.window`; [
 |---|---|
 | `kit.ui.controls`, `chrome` | Rectangles, hit tests, scaling and the drawing of plain controls |
 | `kit.ui.textfield`, `textarea`, `textinput` | Single-line and wrapped editors, and what they share: commands, committed text, inline composition |
-| `kit.ui.workbench` | The preferences window of `examples/ui_workbench` |
+| `kit.ui.workbench` | Desktop painting, controls and themes in [Ridgeline](../../examples/ridgeline/src/views/render.str) and the [control tests](../../tests/ui.str) |
 
 | For games | |
 |---|---|

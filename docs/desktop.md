@@ -2,13 +2,21 @@
 
 [Strata](../README.md) · [Language reference](../REFERENCE.md)
 
-The [window example](../examples/window_app/) shows the event loop, [Color Mixer](../examples/color_mixer/) uses Win32 controls, and the [preferences workbench](../examples/ui_workbench/) draws its own UI. Run any of them from the repository root.
+The [window example](../examples/window_app/) shows the event loop, [Color Mixer](../examples/color_mixer/) uses Win32 controls, and [Ridgeline](../examples/ridgeline/) draws its own window, Markdown reader and Strata editor. Run any of them from the repository root.
 
 ~~~powershell
 strata run examples/window_app
 strata run examples/color_mixer
-strata run examples/ui_workbench
+strata run examples/ridgeline
 ~~~
+
+## Explore Ridgeline
+
+To open the benchmark report directly, run `strata run examples/ridgeline -- docs/benchmarks.md` from the repository root.
+
+Open the Strata checkout with Ctrl+Shift+O. Select `ROADMAP.md` to filter milestones, a `.str` file to edit source, or [docs/benchmarks.md](benchmarks.md) to compare measurements. **Bench** follows the selected group and lets you change the baseline and result independently. Ctrl+F filters row names. Switch to **Document** for the generated Markdown.
+
+Run `python -I tools/measure.py --table` from the repository root to regenerate the report from measurements recorded on this machine. It replaces the file. The active tab follows changes when live reload is enabled. Ctrl+R refreshes it manually. See the [viewer guide](../examples/ridgeline/README.md#benchmarks) for units and missing data.
 
 ## Event loop and input
 
@@ -53,11 +61,11 @@ The Windows presenter scales the image to fill the client area on exposure and d
 
 For a UI that lays itself out at the current client size, register `a.set_paint_handler(id, draw, data)`. This low-level window hook supplies a borrowed native window DC. The software kit's `GdiSurface` provides a reusable offscreen bitmap with both a CPU pixel view and a GDI drawing DC for text. Resize it to the dimensions in `run.PaintCanvas`, draw the full scene, then call `surface.present(canvas)`. Keep callbacks limited to drawing, and keep their data alive until the handler is cleared or the window closes.
 
-Run `strata build` in `examples/custom_titlebar` to build the [custom title-bar example](../examples/custom_titlebar/src/main.str). It draws its own buttons and displays the live client size.
+In Ridgeline, follow [the drag area](../examples/ridgeline/src/app/input.str), [caption drawing](../examples/ridgeline/src/views/toolbar.str) and [window commands](../examples/ridgeline/src/app/commands.str). The [window tests](../tests/window_app.str) exercise native hit testing, client dimensions, resizing and lost capture.
 
 ## Workbench controls
 
-Build the [preferences workbench](../examples/ui_workbench/src/main.str) with `strata build` in `examples/ui_workbench`. Use the Appearance page to switch themes and the Editor page to change the preview. Preferences live for the duration of the session.
+Press Ctrl+, in Ridgeline to open [Settings](../examples/ridgeline/src/views/preferences.str). Change the editor font size, line numbers or indentation guides and switch themes under Workspace. The [developer guide](../examples/ridgeline/DEVELOPMENT.md) traces input through the model to a native paint pass.
 
 Import `kit.ui.workbench as ui`. Keep one `ui.State` and one `ui.Painter` per window. Describe the visible controls as a slice of `ui.Control` values in tab order. Give each control a stable positive ID and bounds in logical pixels. The last control in the slice is on top when controls overlap. Use `ui.rect`, `take_top`, and `take_left` to divide the space.
 
@@ -67,8 +75,8 @@ In the synchronous window paint handler, call `painter.begin(canvas)`, draw the 
 
 For custom window chrome, import `kit.ui.chrome`. Call `chrome.titlebar(width, tabs_width)` with logical dimensions. Its layout supplies the app mark, identity, tabs, and caption-button bounds. Use `bar.set_drag_area` on creation, resize, and scale changes so tabs and caption buttons receive ordinary pointer input. Add the controls returned by `bar.button` to the same input list as the tabs, draw them with `chrome.draw_command`, and handle their actions through the window kit. The app supplies its mark, labels, and navigation. Use `painter.theme_choice` to draw a selectable preview of a palette.
 
-For a compact desktop caption with a centered command field, use `chrome.workspace_bar(width)` or supply dimensions in logical pixels with `chrome.workspace_bar_sized(width, chrome.WorkspaceBarSize { height: 40, button_width: 46, field_width: 360, field_height: 28 })`. Use its `field` as a control's bounds, draw the caption with `bar.draw_workspace`, and position the content below `bar.bounds.h`. The field contracts as space runs out. The blank space on either side supports native dragging and double-click maximize. In the preferences workbench, click the field or press Ctrl+K, type part of a setting, and choose it with the arrow keys and Enter. Escape dismisses it.
+For a compact desktop caption with a centered command field, use `chrome.workspace_bar(width)` or supply dimensions in logical pixels with `chrome.workspace_bar_sized(width, chrome.WorkspaceBarSize { height: 40, button_width: 46, field_width: 360, field_height: 28 })`. Use its `field` as a control's bounds, draw the caption with `bar.draw_workspace`, and position the content below `bar.bounds.h`. The field contracts as space runs out. The blank space on either side supports native dragging and double-click maximize. The [command field test](../tests/ui.str) routes text and IME composition to the field before handling arrow keys, Tab, Enter or Escape. The same suite covers fractional-scale caption buttons and editable text with mixed face and paint spans.
 
-Run the named control tests with `strata test tests/ui.str`. The repository's Cargo suite invokes the same file.
+Run `strata test tests/ui.str --both`, `strata test tests/textarea.str --both` and `strata test tests/window_app.str --both` at the repository root. Run `strata test --both` inside `examples/ridgeline` for the application tests.
 
 See [Fonts, text layout and editing](text.md) for shaping, wrapping, selection and editable fields.
