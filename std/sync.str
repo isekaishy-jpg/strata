@@ -1,6 +1,6 @@
-//! Native Windows OS threads, and what they share: a `Mutex`, a condition variable (`Cond`), an
-//! `Event` and a `Semaphore`, all on kernel32.dll's slim reader/writer locks and condition
-//! variables. Each starts as its zero value (`Mutex {}`), holds no handle and needs no freeing; none
+//! Native Windows OS threads, and what they share: a `Mutex`, an `RwLock`, a condition variable
+//! (`Cond`), an `Event`, a `Semaphore` and a `Once`, all on kernel32.dll's slim reader/writer locks,
+//! condition variables and one-time initialization. Each starts as its zero value (`Mutex {}`), holds no handle and needs no freeing; none
 //! may be moved once a thread uses it.
 
 test use std.atomic
@@ -21,6 +21,11 @@ extern "kernel32.dll" fn InitializeSRWLock(srw: ?*u8)
 extern "kernel32.dll" fn AcquireSRWLockExclusive(srw: ?*u8)
 extern "kernel32.dll" fn ReleaseSRWLockExclusive(srw: ?*u8)
 extern "kernel32.dll" fn TryAcquireSRWLockExclusive(srw: ?*u8) -> u8
+extern "kernel32.dll" fn AcquireSRWLockShared(srw: ?*u8)
+extern "kernel32.dll" fn ReleaseSRWLockShared(srw: ?*u8)
+extern "kernel32.dll" fn TryAcquireSRWLockShared(srw: ?*u8) -> u8
+extern "kernel32.dll" fn InitOnceBeginInitialize(once: ?*u8, flags: u32, pending: ?*i32, context: ?*u8) -> i32
+extern "kernel32.dll" fn InitOnceComplete(once: ?*u8, flags: u32, context: ?*u8) -> i32
 extern "kernel32.dll" fn SleepConditionVariableSRW(cv: ?*u8, srw: ?*u8, ms: u32, flags: u32) -> i32
 extern "kernel32.dll" fn WakeConditionVariable(cv: ?*u8)
 extern "kernel32.dll" fn WakeAllConditionVariable(cv: ?*u8)
@@ -111,6 +116,79 @@ up fn Mutex.unlock(m: *Mutex) {
 /// holds it already gets false: it is not taken twice.
 up fn Mutex.try_lock(m: *Mutex) -> bool {
     return TryAcquireSRWLockExclusive((&m.srw) as *u8) != 0
+}
+
+/// A lock many threads may hold to read, or one to write. As with a `Mutex`, a thread that holds it does
+/// not take it again, not even twice to read: with a writer waiting in between, both would wait for
+/// ever.
+up type RwLock = {
+    srw: ?*u8 = null,
+}
+
+up fn RwLock.lock_read(l: *RwLock) {
+    AcquireSRWLockShared((&l.srw) as *u8)
+}
+
+/// Hold it to read if no thread is writing, without waiting: true if it is now held.
+up fn RwLock.try_lock_read(l: *RwLock) -> bool {
+    return TryAcquireSRWLockShared((&l.srw) as *u8) != 0
+}
+
+up fn RwLock.unlock_read(l: *RwLock) {
+    ReleaseSRWLockShared((&l.srw) as *u8)
+}
+
+/// Hold it to write, waiting until no other thread holds it at all.
+up fn RwLock.lock(l: *RwLock) {
+    AcquireSRWLockExclusive((&l.srw) as *u8)
+}
+
+/// Hold it to write if no thread holds it, without waiting: true if it is now held.
+up fn RwLock.try_lock(l: *RwLock) -> bool {
+    return TryAcquireSRWLockExclusive((&l.srw) as *u8) != 0
+}
+
+up fn RwLock.unlock(l: *RwLock) {
+    ReleaseSRWLockExclusive((&l.srw) as *u8)
+}
+
+let ONCE_CHECK: u32 = 1
+let ONCE_FAILED: u32 = 4
+
+/// Something set up once, by whichever thread is first to want it:
+///
+///     if table_once.begin() {
+///         fill(&table)
+///         table_once.finish()
+///     }
+///     // The table is ready here, on every thread.
+up type Once = {
+    state: ?*u8 = null,
+}
+
+/// True for the one thread that is to do the setting up, which then calls `finish` or `fail`. Others wait
+/// for it, and get false once it has finished; if it failed, one of them gets true. That thread must
+/// not call `begin` again before then: it would wait for itself.
+up fn Once.begin(o: *Once) -> bool {
+    var pending: i32 = 0
+    let _ = InitOnceBeginInitialize((&o.state) as *u8, 0, &pending, null)
+    return pending != 0
+}
+
+/// It is set up: whatever this thread has written, the others see.
+up fn Once.finish(o: *Once) {
+    let _ = InitOnceComplete((&o.state) as *u8, 0, null)
+}
+
+/// It could not be set up: the next `begin`, or one that is waiting, is to try again.
+up fn Once.fail(o: *Once) {
+    let _ = InitOnceComplete((&o.state) as *u8, ONCE_FAILED, null)
+}
+
+/// Whether it is set up, without waiting.
+up fn Once.is_done(o: *Once) -> bool {
+    var pending: i32 = 0
+    return InitOnceBeginInitialize((&o.state) as *u8, ONCE_CHECK, &pending, null) != 0 && pending == 0
 }
 
 /// A condition variable: threads wait on it, each with a `Mutex` held, until another wakes them.
@@ -315,7 +393,7 @@ test "sync threads mutex and x86 atomics" {
     testing.outln_i64(old1)
     testing.outln_i64(old2)
     testing.outln_i64(cas_val)
-    assert(testing.same_text(testing.printed(), "40000\n40000\n10\n99\n99\n"))
+    assert(testing.printed() == "40000\n40000\n10\n99\n99\n")
 }
 
 // What the waiting tests share with their threads.
@@ -427,4 +505,115 @@ test "an event set twice before anyone waits lets one waiter go" {
     m.set()
     m.set()
     assert(m.wait_ms(10) && m.wait_ms(10) && m.is_set())
+}
+
+test type Book = {
+    lock: RwLock = RwLock {},
+    a: i64 = 0,
+    b: i64 = 0,
+    reading: i64 = 0,
+    most: i64 = 0,
+    torn: i64 = 0,
+    both: Event = Event {},
+}
+
+test fn reads_book(k: *Book) -> u32 {
+    loop i in 0..300 {
+        k.lock.lock_read()
+        if k.a != k.b { let _ = atomic.fetch_add(&k.torn, 1, atomic.Order.Relaxed) }
+        k.lock.unlock_read()
+    }
+    return 0
+}
+
+test fn writes_book(k: *Book) -> u32 {
+    loop i in 0..300 {
+        k.lock.lock()
+        k.a += 1
+        k.b += 1
+        k.lock.unlock()
+    }
+    return 0
+}
+
+// Two of these are let out only by both holding the lock at once.
+test fn reads_together(k: *Book) -> u32 {
+    k.lock.lock_read()
+    if atomic.fetch_add(&k.reading, 1, atomic.Order.AcqRel) == 1 { k.both.set() }
+    k.both.wait()
+    k.lock.unlock_read()
+    return 0
+}
+
+test fn tries_book(k: *Book) -> u32 {
+    let read = k.lock.try_lock_read()
+    if read { k.lock.unlock_read() }
+    let write = k.lock.try_lock()
+    if write { k.lock.unlock() }
+    return (if read { 1 } else { 0 }) + (if write { 2 } else { 0 })
+}
+
+test extern "kernel32.dll" fn GetExitCodeThread(thread: ?*u8, code: *u32) -> i32
+
+test fn tried(k: *Book) -> u32 {
+    let t = spawn(tries_book, k)
+    let _ = WaitForSingleObject(t.handle, INFINITE)
+    var code: u32 = 99
+    let _ = GetExitCodeThread(t.handle, &code)
+    t.join()
+    return code
+}
+
+test "a lock held by many to read or one to write" {
+    var k = Book {}
+    var ts: [4]Thread = [spawn(reads_book, &k), spawn(writes_book, &k), spawn(reads_book, &k), spawn(writes_book, &k)]
+    loop t in ts[..] { t.join() }
+    assert(k.a == 600 && k.b == 600 && k.torn == 0)
+
+    var x = spawn(reads_together, &k)
+    var y = spawn(reads_together, &k)
+    x.join()
+    y.join()
+
+    assert(tried(&k) == 3)
+    k.lock.lock_read()
+    assert(tried(&k) == 1)
+    k.lock.unlock_read()
+    assert(k.lock.try_lock() && tried(&k) == 0)
+    k.lock.unlock()
+    assert(k.lock.try_lock_read() && tried(&k) == 1)
+    k.lock.unlock_read()
+}
+
+test type Setup = {
+    once: Once = Once {},
+    tries: i64 = 0,
+    table: [64]i64 = [0; 64],
+    wrong: i64 = 0,
+}
+
+test fn wants_table(s: *Setup) -> u32 {
+    if s.once.begin() {
+        // The first two tries fail.
+        let n = atomic.fetch_add(&s.tries, 1, atomic.Order.Relaxed)
+        if n < 2 {
+            s.once.fail()
+            return wants_table(s)
+        }
+        loop i in 0..64 { s.table[i] = i + 1 }
+        s.once.finish()
+    }
+    if !s.once.is_done() { let _ = atomic.fetch_add(&s.wrong, 1, atomic.Order.Relaxed) }
+    loop i in 0..64 {
+        if s.table[i] != i + 1 { let _ = atomic.fetch_add(&s.wrong, 1, atomic.Order.Relaxed) }
+    }
+    return 0
+}
+
+test "set up once, by one thread, the others waiting" {
+    var s = Setup {}
+    assert(!s.once.is_done())
+    var ts: [4]Thread = [spawn(wants_table, &s), spawn(wants_table, &s), spawn(wants_table, &s), spawn(wants_table, &s)]
+    loop t in ts[..] { t.join() }
+    assert(s.tries == 3 && s.wrong == 0 && s.once.is_done() && !s.once.begin())
 }

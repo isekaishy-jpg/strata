@@ -1,0 +1,327 @@
+//! What is wrong with a model, or odd about it: holes and turned faces, and texture coordinates that
+//! are missing, shared, stretched or uneven. Measures only; what is too much is for the caller to say.
+use std.math
+use std.mem
+use kit.model.mesh
+test use std.testing
+
+up type Survey = {
+    triangles: i64 = 0,
+    /// Triangles with no area.
+    slivers: i64 = 0,
+    /// Edges, by where their ends are: all of them, those with one face, and those with more than two.
+    edges: i64 = 0,
+    open: i64 = 0,
+    crowded: i64 = 0,
+    /// Edges whose two faces look opposite ways.
+    turned: i64 = 0,
+    /// Edges where the two faces have different normals, and different texture coordinates.
+    hard: i64 = 0,
+    seams: i64 = 0,
+    /// Shares of the surface, 0 to 1: with normals that point into it, with no room in the texture,
+    /// and with the texture mirrored.
+    inward: f64 = 0.0,
+    unmapped: f64 = 0.0,
+    mirrored: f64 = 0.0,
+    /// Share of the surface that reaches out of the unit square, and whether any part has the
+    /// texture more than twice over, side by side.
+    outside: f64 = 0.0,
+    tiled: bool = false,
+    /// Share of the unit square that is used, and share of that used more than once. What is
+    /// outside counts where the texture repeats.
+    used: f64 = 0.0,
+    shared: f64 = 0.0,
+    /// How many times longer the texture is drawn one way than the other: the middle of the
+    /// surface, and what all but a twentieth is under.
+    stretch: f64 = 1.0,
+    stretched: f64 = 1.0,
+    /// How many times finer the texture is at the finest twentieth than at the coarsest.
+    uneven: f64 = 1.0,
+}
+
+/// Texels to a side when finding which parts share the texture, and how many may be looked at in
+/// all. A wall whose every brick has the whole texture would need far more, so it gets fewer texels.
+let GRID: i64 = 1024
+let WORK: f64 = 200000000.0
+/// Parts of a texel that corners are put on.
+let FINE: i64 = 256
+
+fn apart(a: f32, b: f32, by: f64) -> bool {
+    return math.abs(a as f64 - b as f64) > by
+}
+
+/// Mark every texel whose middle is in the triangle. A middle on an edge two triangles share is in
+/// just one of them, so neighbours never seem to overlap.
+fn cover(p: *[3][2]i64, grid: ^u8, side: i64) {
+    var a = p[0]
+    var b = p[1]
+    var c = p[2]
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    if area == 0 { return }
+    if area < 0 {
+        let t = b
+        b = c
+        c = t
+    }
+    let ends: [3][2][2]i64 = [[a, b], [b, c], [c, a]]
+    var dx: [3]i64 = [0; 3]
+    var dy: [3]i64 = [0; 3]
+    var bias: [3]i64 = [0; 3]
+    loop k in 0..3 {
+        dx[k] = ends[k][1][0] - ends[k][0][0]
+        dy[k] = ends[k][1][1] - ends[k][0][1]
+        bias[k] = if dy[k] < 0 || (dy[k] == 0 && dx[k] > 0) { 0 } else { -1 }
+    }
+    let half = FINE / 2
+    let x0 = math.div_floor(math.min(a[0], math.min(b[0], c[0])) - half, FINE)
+    let x1 = math.div_floor(math.max(a[0], math.max(b[0], c[0])) - half, FINE) + 1
+    let y0 = math.div_floor(math.min(a[1], math.min(b[1], c[1])) - half, FINE)
+    let y1 = math.div_floor(math.max(a[1], math.max(b[1], c[1])) - half, FINE) + 1
+    loop y in y0..y1 + 1 {
+        let row = ^grid[math.mod_floor(y, side) * side]
+        let py = y * FINE + half
+        var e: [3]i64 = [0; 3]
+        loop k in 0..3 { e[k] = dx[k] * (py - ends[k][0][1]) - dy[k] * (x0 * FINE + half - ends[k][0][0]) + bias[k] }
+        loop x in x0..x1 + 1 {
+            if e[0] >= 0 && e[1] >= 0 && e[2] >= 0 {
+                let at = ^row[math.mod_floor(x, side)]
+                if at[0] < 2 { at[0] = at[0] + 1 }
+            }
+            loop k in 0..3 { e[k] -= dy[k] * FINE }
+        }
+    }
+}
+
+/// Where in a histogram of weights all but `share` of the weight is behind.
+fn percentile(bins: []f64, share: f64) -> i64 {
+    var total = 0.0
+    loop i in 0..bins.len { total += bins[i] }
+    var sum = 0.0
+    loop i in 0..bins.len {
+        sum += bins[i]
+        if sum >= total * share { return i }
+    }
+    return bins.len - 1
+}
+
+fn topology(v: []mesh.Vertex, s: *Survey) {
+    let n = v.len
+    let ids = mem.alloc_bytes(&mem.heap, n * 4) as ^u32
+    defer mem.heap.free(ids as ^u8, (n * 4) as u64, 8)
+    let first = mem.alloc_bytes(&mem.heap, n * 4) as ^u32
+    defer mem.heap.free(first as ^u8, (n * 4) as u64, 8)
+    _ = mesh.number(v.ptr as ^u32, n, 8, 3, ids, first)
+    // Each side of each triangle, its lower end first.
+    let pairs = mem.alloc_bytes(&mem.heap, n * 8) as ^u32
+    defer mem.heap.free(pairs as ^u8, (n * 8) as u64, 8)
+    loop i in 0..n {
+        let j = i / 3 * 3 + (i + 1) % 3
+        pairs[i * 2] = math.min(ids[i], ids[j])
+        pairs[i * 2 + 1] = math.max(ids[i], ids[j])
+    }
+    let sides = mem.alloc_bytes(&mem.heap, n * 4) as ^u32
+    defer mem.heap.free(sides as ^u8, (n * 4) as u64, 8)
+    let count = mesh.number(pairs, n, 2, 2, sides, first)
+    // How many faces go along each edge, and how many against it.
+    let along = mem.alloc_bytes(&mem.heap, count * 8) as ^u32
+    defer mem.heap.free(along as ^u8, (count * 8) as u64, 8)
+    mem.zero_bytes(along as ^u8, count * 8)
+    let marks = mem.alloc_bytes(&mem.heap, count)
+    defer mem.heap.free(marks, count as u64, 8)
+    mem.zero_bytes(marks, count)
+    loop i in 0..n {
+        let j = i / 3 * 3 + (i + 1) % 3
+        // A triangle with two corners in one place has only one side worth the name.
+        if ids[i] == ids[j] { continue }
+        let e = sides[i] as i64
+        let up_ = ids[i] < ids[j]
+        along[e * 2 + (if up_ { 0 } else { 1 })] += 1
+        let a = first[e] as i64
+        if a == i { continue }
+        let b = a / 3 * 3 + (a + 1) % 3
+        // The two faces have the ends the other way about, unless one is turned.
+        let same = (ids[a] < ids[b]) == up_
+        let pair: [2][2]i64 = [[i, if same { a } else { b }], [j, if same { b } else { a }]]
+        loop k in 0..2 {
+            let p = &v[pair[k][0]]
+            let q = &v[pair[k][1]]
+            if (p.nx * q.nx + p.ny * q.ny + p.nz * q.nz) as f64 < 0.9998 { marks[e] = marks[e] | 1 }
+            if apart(p.u, q.u, 0.00001) || apart(p.v, q.v, 0.00001) { marks[e] = marks[e] | 2 }
+        }
+    }
+    loop e in 0..count {
+        let a = along[e * 2] as i64
+        let b = along[e * 2 + 1] as i64
+        if a + b == 0 { continue }
+        s.edges += 1
+        if a + b == 1 { s.open += 1 }
+        if a + b > 2 { s.crowded += 1 }
+        if a + b == 2 && a != 1 { s.turned += 1 }
+        if (marks[e] & 1) != 0 { s.hard += 1 }
+        if (marks[e] & 2) != 0 { s.seams += 1 }
+    }
+}
+
+/// Texels to a side that keep `cover` within its work.
+fn side_for(v: []mesh.Vertex) -> i64 {
+    var squares = 0.0
+    loop f in 0..v.len / 3 {
+        let a = &v[f * 3]
+        let b = &v[f * 3 + 1]
+        let c = &v[f * 3 + 2]
+        let w = math.max(a.u, math.max(b.u, c.u)) as f64 - math.min(a.u, math.min(b.u, c.u)) as f64
+        let h = math.max(a.v, math.max(b.v, c.v)) as f64 - math.min(a.v, math.min(b.v, c.v)) as f64
+        if w <= 2.0 && h <= 2.0 { squares += w * h }
+    }
+    var side = GRID
+    loop side > 16 && squares * (side * side) as f64 > WORK { side /= 2 }
+    return side
+}
+
+/// Measure a model given as three corners for every triangle, as `Mesh.split` leaves its vertices.
+up fn survey(v: []mesh.Vertex) -> Survey {
+    var s = Survey { triangles: v.len / 3 }
+    if s.triangles == 0 { return s }
+    topology(v[0..s.triangles * 3], &s)
+    let grid = mem.alloc_bytes(&mem.heap, GRID * GRID)
+    defer mem.heap.free(grid, (GRID * GRID) as u64, 8)
+    mem.zero_bytes(grid, GRID * GRID)
+    let side = side_for(v)
+    // By logarithm, to the nearest sixteenth of a doubling for stretch, and eighth for density. A bin
+    // has its value in the middle, as whole doublings are common and must not fall between two.
+    var pulls: [256]f64 = [0.0; 256]
+    var fineness: [512]f64 = [0.0; 512]
+    var total = 0.0
+    loop f in 0..s.triangles {
+        let a = &v[f * 3]
+        let b = &v[f * 3 + 1]
+        let c = &v[f * 3 + 2]
+        let p: [3]f64 = [(b.x as f64 - a.x as f64), (b.y as f64 - a.y as f64), (b.z as f64 - a.z as f64)]
+        let q: [3]f64 = [(c.x as f64 - a.x as f64), (c.y as f64 - a.y as f64), (c.z as f64 - a.z as f64)]
+        let n: [3]f64 = [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+        let area = math.sqrt(math.dot(n, n)) * 0.5
+        let longest = math.max(math.dot(p, p), math.max(math.dot(q, q), math.dot(q - p, q - p)))
+        if !(area > longest * 0.0000001) {
+            s.slivers += 1
+            continue
+        }
+        total += area
+        let normal: [3]f64 = [(a.nx + b.nx + c.nx) as f64, (a.ny + b.ny + c.ny) as f64, (a.nz + b.nz + c.nz) as f64]
+        if math.dot(n, normal) < 0.0 { s.inward += area }
+        let u: [3]f64 = [a.u as f64, b.u as f64, c.u as f64]
+        let w: [3]f64 = [a.v as f64, b.v as f64, c.v as f64]
+        let du1 = u[1] - u[0]
+        let dv1 = w[1] - w[0]
+        let du2 = u[2] - u[0]
+        let dv2 = w[2] - w[0]
+        let d = du1 * dv2 - du2 * dv1
+        let span = math.max(math.abs(du1) + math.abs(dv1), math.abs(du2) + math.abs(dv2))
+        if !(math.abs(d) > span * span * 0.000001) || !(math.abs(d) > 0.000000000001) {
+            s.unmapped += area
+            continue
+        }
+        // v goes down the picture, so a face seen as it should be turns the other way there.
+        if d > 0.0 { s.mirrored += area }
+        let along = (p * dv2 - q * dv1) * (1.0 / d)
+        let down = (q * du1 - p * du2) * (1.0 / d)
+        let aa = math.dot(along, along)
+        let bb = math.dot(along, down)
+        let cc = math.dot(down, down)
+        let root = math.sqrt((aa - cc) * (aa - cc) + 4.0 * bb * bb)
+        // The product of the two is the area ratio, which keeps the smaller one exact.
+        let large = math.sqrt((aa + cc + root) * 0.5)
+        let ratio = area * 2.0 / math.abs(d)
+        pulls[math.clamp(math.floor(math.log2(large * large / ratio) * 16.0 + 0.5) as i64, 0, 255)] += area
+        fineness[math.clamp(math.floor(256.5 - math.log2(ratio) * 4.0) as i64, 0, 511)] += area
+        let low: [2]f64 = [math.min(u[0], math.min(u[1], u[2])), math.min(w[0], math.min(w[1], w[2]))]
+        let high: [2]f64 = [math.max(u[0], math.max(u[1], u[2])), math.max(w[0], math.max(w[1], w[2]))]
+        if low[0] < -0.0001 || low[1] < -0.0001 || high[0] > 1.0001 || high[1] > 1.0001 { s.outside += area }
+        if high[0] - low[0] > 2.0 || high[1] - low[1] > 2.0 {
+            s.tiled = true
+            continue
+        }
+        var at: [3][2]i64 = [[0; 2]; 3]
+        let left = math.floor(low[0])
+        let top = math.floor(low[1])
+        let to = (side * FINE) as f64
+        loop k in 0..3 { at[k] = [math.floor((u[k] - left) * to + 0.5) as i64, math.floor((w[k] - top) * to + 0.5) as i64] }
+        cover(&at, grid, side)
+    }
+    var used: i64 = 0
+    var shared: i64 = 0
+    loop i in 0..side * side {
+        if grid[i] > 0 { used += 1 }
+        if grid[i] > 1 { shared += 1 }
+    }
+    s.used = used as f64 / (side * side) as f64
+    if used > 0 { s.shared = shared as f64 / used as f64 }
+    if total > 0.0 {
+        let mapped = total - s.unmapped
+        s.inward /= total
+        s.unmapped /= total
+        s.mirrored /= total
+        s.outside /= total
+        if mapped > 0.0 {
+            s.stretch = math.pow(2.0, (percentile(pulls[..], 0.5) as f64) / 16.0)
+            s.stretched = math.pow(2.0, (percentile(pulls[..], 0.95) as f64) / 16.0)
+            // Density goes with the root of the area ratio.
+            s.uneven = math.pow(2.0, (percentile(fineness[..], 0.95) - percentile(fineness[..], 0.05)) as f64 / 8.0)
+        }
+    }
+    return s
+}
+
+/// A flat sheet of 2 by `n` triangles, its texture `across` by `down` from (`u`, `v`).
+test fn sheet(out: ^mesh.Vertex, n: i64, z: f64, u: f64, v: f64, across: f64, down: f64) {
+    loop i in 0..n {
+        loop k in 0..6 {
+            let x = ([0, 1, 1, 0, 1, 0] as [6]i64)[k] as f64
+            let y = i as f64 + ([0, 0, 1, 0, 1, 1] as [6]i64)[k] as f64
+            out[i * 6 + k] = mesh.Vertex { x: x as f32, y: (y / n as f64) as f32, z: z as f32, nz: 1.0, u: (u + x * across) as f32, v: (v + (1.0 - y / n as f64) * down) as f32 }
+        }
+    }
+}
+
+test "sheets with one thing wrong each" {
+    let v = mem.alloc_bytes(&testing.alloc, 64 * 32) as ^mesh.Vertex
+    defer testing.alloc.free(v as ^u8, 64 * 32, 8)
+    sheet(v, 4, 0.0, 0.1, 0.1, 0.5, 0.5)
+    var s = survey(v[0..24])
+    assert(s.triangles == 8 && s.slivers == 0 && s.edges == 17 && s.open == 10 && s.crowded == 0 && s.turned == 0 && s.hard == 0 && s.seams == 0)
+    assert(s.inward == 0.0 && s.mirrored == 0.0 && s.outside == 0.0 && s.unmapped == 0.0 && !s.tiled)
+    assert(s.shared == 0.0 && math.abs(s.used - 0.25) < 0.002 && s.stretched == 1.0 && s.uneven == 1.0)
+    // A second sheet, half over the first in the texture, and four times as fine.
+    sheet(^v[24], 4, 1.0, 0.35, 0.1, 0.5, 0.5)
+    s = survey(v[0..48])
+    assert(math.abs(s.shared - 1.0 / 3.0) < 0.003 && math.abs(s.used - 0.375) < 0.002)
+    sheet(^v[24], 4, 1.0, 0.7, 0.7, 0.125, 0.125)
+    s = survey(v[0..48])
+    assert(s.shared == 0.0 && s.uneven == 4.0)
+    // Mirrored, stretched to four times, and out of the square.
+    sheet(v, 4, 0.0, 0.9, 0.1, -0.2, 0.8)
+    s = survey(v[0..24])
+    assert(s.mirrored == 1.0 && s.stretch == 4.0 && s.outside == 0.0)
+    sheet(v, 4, 0.0, 0.75, 0.0, 0.5, 0.5)
+    s = survey(v[0..24])
+    assert(s.outside > 0.99 && s.shared == 0.0 && math.abs(s.used - 0.25) < 0.002)
+    sheet(v, 1, 0.0, 0.0, 0.0, 5.0, 5.0)
+    s = survey(v[0..6])
+    assert(s.tiled)
+    // Many faces that each have the same half of the texture, which must not take all day.
+    let many: i64 = 20000
+    let wall = mem.alloc_bytes(&testing.alloc, many * 6 * 32) as ^mesh.Vertex
+    defer testing.alloc.free(wall as ^u8, (many * 6 * 32) as u64, 8)
+    loop i in 0..many { sheet(^wall[i * 6], 1, i as f64, 0.0, 0.0, 0.5, 1.0) }
+    s = survey(wall[0..many * 6])
+    assert(s.used == 0.5 && s.shared == 1.0)
+    // One face turned over, one with no texture, and one with no area.
+    sheet(v, 4, 0.0, 0.1, 0.1, 0.5, 0.5)
+    let held = v[1]
+    v[1] = v[2]
+    v[2] = held
+    v[9].u = v[10].u
+    v[9].v = v[10].v
+    v[23] = v[22]
+    s = survey(v[0..24])
+    assert(s.turned == 1 && s.slivers == 1 && s.inward > 0.1 && s.unmapped > 0.1)
+}

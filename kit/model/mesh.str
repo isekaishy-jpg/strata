@@ -1,0 +1,297 @@
+//! Triangles with normals and texture coordinates, as the model readers (`obj`, `gltf`) give them.
+//! Right-handed, Y up, front faces counter-clockwise, and texture coordinates from the top left.
+use std.math
+use std.mem
+use std.vec
+
+up type Vertex = {
+    x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0,
+    nx: f32 = 0.0, ny: f32 = 0.0, nz: f32 = 0.0,
+    u: f32 = 0.0, v: f32 = 0.0,
+}
+
+/// A run of indices that share a material. `surface` is its number in the file, where it has one.
+up type Part = { name: str = "", material: str = "", first: i64 = 0, count: i64 = 0, surface: i64 = -1 }
+
+up type Mesh = {
+    vertices: vec.Vec[Vertex],
+    indices: vec.Vec[u32],
+    parts: vec.Vec[Part],
+    /// Whether the file had normals for every vertex, and texture coordinates for any.
+    normals: bool = false,
+    uvs: bool = false,
+}
+
+up fn Mesh.new(alloc: mem.Allocator) -> Mesh {
+    return Mesh { vertices: vec.Vec.new[Vertex](alloc), indices: vec.Vec.new[u32](alloc), parts: vec.Vec.new[Part](alloc) }
+}
+
+/// The names of the parts belong to the allocator the mesh was read with, and stay.
+up fn Mesh.free(m: *Mesh) {
+    m.vertices.free()
+    m.indices.free()
+    m.parts.free()
+}
+
+up type Bounds = { low: [3]f64, high: [3]f64 }
+
+/// The box around every vertex. All zero for an empty mesh.
+up fn Mesh.bounds(m: *Mesh) -> Bounds {
+    var b = Bounds { low: [0.0; 3], high: [0.0; 3] }
+    loop i in 0..m.vertices.len {
+        let p = &m.vertices.ptr[i]
+        let at: [3]f64 = [p.x as f64, p.y as f64, p.z as f64]
+        loop k in 0..3 {
+            if i == 0 || at[k] < b.low[k] { b.low[k] = at[k] }
+            if i == 0 || at[k] > b.high[k] { b.high[k] = at[k] }
+        }
+    }
+    return b
+}
+
+fn mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) *% 0x9E3779B97F4A7C15
+    return x ^ (x >> 29)
+}
+
+/// Number things by their first `words` 32-bit words, equal ones alike. `items` is `count` things of
+/// `stride` words. Gives how many differ, the number of each in `ids`, and in `first` one of each
+/// number. Both have room for `count`.
+up fn number(items: ^u32, count: i64, stride: i64, words: i64, ids: ^u32, first: ^u32) -> i64 {
+    var size: i64 = 16
+    loop size < count * 2 { size *= 2 }
+    let table = mem.alloc_bytes(&mem.heap, size * 4) as ^u32
+    defer mem.heap.free(table as ^u8, (size * 4) as u64, 8)
+    mem.zero_bytes(table as ^u8, size * 4)
+    var next: i64 = 0
+    loop i in 0..count {
+        let p = ^items[i * stride]
+        var h: u64 = 0
+        // Minus zero is zero, in the sum and in the comparison.
+        loop k in 0..words { h = mix(h, if p[k] == 0x80000000 { 0 } else { p[k] as u64 }) }
+        var at = (h & (size - 1) as u64) as i64
+        loop {
+            let held = table[at] as i64
+            if held == 0 {
+                table[at] = (next + 1) as u32
+                first[next] = i as u32
+                ids[i] = next as u32
+                next += 1
+                break
+            }
+            let q = ^items[first[held - 1] as i64 * stride]
+            var same = true
+            loop k in 0..words { if p[k] != q[k] && ((p[k] | q[k]) & 0x7fffffff) != 0 { same = false } }
+            if same {
+                ids[i] = (held - 1) as u32
+                break
+            }
+            at = (at + 1) & (size - 1)
+        }
+    }
+    return next
+}
+
+/// Merge vertices that are the same in every way.
+up fn Mesh.weld(m: *Mesh) {
+    let n = m.vertices.len
+    if n == 0 { return }
+    let ids = mem.alloc_bytes(&mem.heap, n * 4) as ^u32
+    defer mem.heap.free(ids as ^u8, (n * 4) as u64, 8)
+    let first = mem.alloc_bytes(&mem.heap, n * 4) as ^u32
+    defer mem.heap.free(first as ^u8, (n * 4) as u64, 8)
+    let kept = number(m.vertices.ptr as ^u32, n, 8, 8, ids, first)
+    // One of each is found in order, so none is written over before it is read.
+    loop i in 0..kept { m.vertices.ptr[i] = m.vertices.ptr[first[i] as i64] }
+    m.vertices.truncate(kept)
+    loop i in 0..m.indices.len { m.indices.ptr[i] = ids[m.indices.ptr[i] as i64] }
+}
+
+/// Give every corner of every triangle a vertex of its own.
+up fn Mesh.split(m: *Mesh) {
+    let n = m.indices.len
+    var out = vec.Vec.with_capacity[Vertex](m.vertices.alloc, n)
+    loop i in 0..n { out.push(m.vertices.ptr[m.indices.ptr[i] as i64]) }
+    m.vertices.free()
+    m.vertices = out
+    loop i in 0..n { m.indices.ptr[i] = i as u32 }
+}
+
+fn bare(v: *Vertex) -> bool {
+    return v.nx == 0.0 && v.ny == 0.0 && v.nz == 0.0
+}
+
+/// Where a vertex has no normal, make one from the faces around it that lean less than `degrees`
+/// from its own. 0 gives flat faces, and 180 smooths everything. Edges split where they are sharp.
+up fn Mesh.smooth(m: *Mesh, degrees: f64) {
+    var needed = false
+    loop i in 0..m.indices.len { if bare(&m.vertices.ptr[m.indices.ptr[i] as i64]) { needed = true break } }
+    if !needed { return }
+    m.split()
+    let n = m.indices.len
+    let faces = n / 3
+    let ids = mem.alloc_bytes(&mem.heap, n * 4) as ^u32
+    defer mem.heap.free(ids as ^u8, (n * 4) as u64, 8)
+    let first = mem.alloc_bytes(&mem.heap, n * 4) as ^u32
+    defer mem.heap.free(first as ^u8, (n * 4) as u64, 8)
+    let points = number(m.vertices.ptr as ^u32, n, 8, 3, ids, first)
+    // Each face's direction, and each corner's angle: a face counts at a corner by that angle.
+    let ways = mem.alloc_bytes(&mem.heap, faces * 24 + 8) as ^f64
+    defer mem.heap.free(ways as ^u8, (faces * 24 + 8) as u64, 8)
+    let angles = mem.alloc_bytes(&mem.heap, n * 8) as ^f64
+    defer mem.heap.free(angles as ^u8, (n * 8) as u64, 8)
+    loop f in 0..faces {
+        var p: [3][3]f64 = [[0.0; 3]; 3]
+        loop k in 0..3 {
+            let v = &m.vertices.ptr[f * 3 + k]
+            p[k] = [v.x as f64, v.y as f64, v.z as f64]
+        }
+        var a: [3]f64 = [0.0; 3]
+        var b: [3]f64 = [0.0; 3]
+        loop k in 0..3 { a[k] = p[1][k] - p[0][k]; b[k] = p[2][k] - p[0][k] }
+        let c: [3]f64 = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        let size = math.sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2])
+        loop k in 0..3 {
+            ways[f * 3 + k] = if size > 0.0 { c[k] / size } else { 0.0 }
+            // The angle at corner k, from its two edges.
+            var dot = 0.0
+            var one = 0.0
+            var two = 0.0
+            loop j in 0..3 {
+                let u = p[(k + 1) % 3][j] - p[k][j]
+                let w = p[(k + 2) % 3][j] - p[k][j]
+                dot += u * w
+                one += u * u
+                two += w * w
+            }
+            angles[f * 3 + k] = if size > 0.0 { math.acos(math.clamp(dot / math.sqrt(one * two), -1.0, 1.0)) } else { 0.0 }
+        }
+    }
+    // The corners at each point, one point after another.
+    let starts = mem.alloc_bytes(&mem.heap, (points + 1) * 8) as ^i64
+    defer mem.heap.free(starts as ^u8, ((points + 1) * 8) as u64, 8)
+    mem.zero_bytes(starts as ^u8, (points + 1) * 8)
+    let order = mem.alloc_bytes(&mem.heap, n * 4) as ^u32
+    defer mem.heap.free(order as ^u8, (n * 4) as u64, 8)
+    loop i in 0..n { starts[ids[i] as i64 + 1] += 1 }
+    loop i in 0..points { starts[i + 1] += starts[i] }
+    loop i in 0..n {
+        let id = ids[i] as i64
+        order[starts[id]] = i as u32
+        starts[id] += 1
+    }
+    var i = points
+    loop i > 0 { starts[i] = starts[i - 1]; i -= 1 }
+    starts[0] = 0
+    // A little slack, so that faces of one plane agree whatever the rounding.
+    let limit = math.cos(math.clamp(degrees, 0.0, 180.0) * math.PI / 180.0) - 0.000001
+    loop c in 0..n {
+        let v = &m.vertices.ptr[c]
+        if !bare(v) { continue }
+        let own = ^ways[c / 3 * 3]
+        var sum: [3]f64 = [0.0; 3]
+        let id = ids[c] as i64
+        // Past this many faces at one point, only the face itself counts, or the work has no bound.
+        let crowded = starts[id + 1] - starts[id] > 4096
+        if !crowded {
+            loop j in starts[id]..starts[id + 1] {
+                let o = order[j] as i64
+                let way = ^ways[o / 3 * 3]
+                if own[0] * way[0] + own[1] * way[1] + own[2] * way[2] < limit { continue }
+                loop k in 0..3 { sum[k] += way[k] * angles[o] }
+            }
+        }
+        var size = math.sqrt(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2])
+        if size < 0.000000001 {
+            sum = [own[0], own[1], own[2]]
+            size = 1.0
+        }
+        v.nx = (sum[0] / size) as f32
+        v.ny = (sum[1] / size) as f32
+        v.nz = (sum[2] / size) as f32
+        // A triangle with no area has no direction. Up is as good as any, and is a unit vector.
+        if bare(v) { v.ny = 1.0 }
+    }
+    m.weld()
+}
+
+/// Replace the texture coordinates with a projection along each triangle's nearest axis, `scale`
+/// tiles to a unit of length. For models that come with none.
+up fn Mesh.project(m: *Mesh, scale: f64) {
+    m.split()
+    loop f in 0..m.indices.len / 3 {
+        let a = &m.vertices.ptr[f * 3]
+        let b = &m.vertices.ptr[f * 3 + 1]
+        let c = &m.vertices.ptr[f * 3 + 2]
+        let x = ((b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y)) as f64
+        let y = ((b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z)) as f64
+        let z = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) as f64
+        loop k in 0..3 {
+            let v = &m.vertices.ptr[f * 3 + k]
+            // Seen from outside, right is right and up is up on every side.
+            var s = 0.0
+            var t = 0.0
+            if math.abs(y) >= math.abs(x) && math.abs(y) >= math.abs(z) {
+                s = v.x as f64
+                t = if y >= 0.0 { v.z as f64 } else { -v.z as f64 }
+            } else if math.abs(x) >= math.abs(z) {
+                s = if x >= 0.0 { -v.z as f64 } else { v.z as f64 }
+                t = -v.y as f64
+            } else {
+                s = if z >= 0.0 { v.x as f64 } else { -v.x as f64 }
+                t = -v.y as f64
+            }
+            v.u = (s * scale) as f32
+            v.v = (t * scale) as f32
+        }
+    }
+    m.uvs = true
+    m.weld()
+}
+
+test fn cube(alloc: mem.Allocator) -> Mesh {
+    var m = Mesh.new(alloc)
+    loop i in 0..8 { m.vertices.push(Vertex { x: (i & 1) as f32, y: (i >> 1 & 1) as f32, z: (i >> 2) as f32 }) }
+    let quads: [24]i64 = [4, 5, 7, 6, 1, 0, 2, 3, 5, 1, 3, 7, 0, 4, 6, 2, 6, 7, 3, 2, 0, 1, 5, 4]
+    loop q in 0..6 {
+        let corners: [6]i64 = [0, 1, 2, 0, 2, 3]
+        loop k in 0..6 { m.indices.push(quads[q * 4 + corners[k]] as u32) }
+    }
+    m.parts.push(Part { count: 36 })
+    return m
+}
+
+test "a cube has six flat sides, or eight round corners, and unit normals that face out" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    loop pass in 0..3 {
+        let angle: [3]f64 = [0.0, 80.0, 100.0]
+        var m = cube(&arena)
+        m.smooth(angle[pass])
+        assert(m.indices.len == 36 && m.vertices.len == (if pass < 2 { 24 } else { 8 }))
+        loop i in 0..m.vertices.len {
+            let v = &m.vertices.ptr[i]
+            let size = (v.nx * v.nx + v.ny * v.ny + v.nz * v.nz) as f64
+            assert(math.abs(size - 1.0) < 0.00001)
+            assert(v.nx as f64 * (v.x as f64 - 0.5) + v.ny as f64 * (v.y as f64 - 0.5) + v.nz as f64 * (v.z as f64 - 0.5) > 0.0)
+            if pass == 2 { assert(math.abs(math.abs(v.nx as f64) - 0.57735) < 0.0001) }
+        }
+        let b = m.bounds()
+        assert(b.low[0] == 0.0 && b.high[2] == 1.0)
+    }
+}
+
+test "projection lays every side of a cube out as one upright tile" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var m = cube(&arena)
+    m.smooth(0.0)
+    m.project(1.0)
+    loop f in 0..12 {
+        var p: [3]*Vertex = [&m.vertices.ptr[0]; 3]
+        loop k in 0..3 { p[k] = &m.vertices.ptr[m.indices.ptr[f * 3 + k] as i64] }
+        // Not mirrored: with v down, a front face turns clockwise in the picture.
+        let area = (p[1].u - p[0].u) * (p[2].v - p[0].v) - (p[2].u - p[0].u) * (p[1].v - p[0].v)
+        assert(area < -0.99 && area > -1.01)
+    }
+}

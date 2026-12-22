@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [Toolchain guide](toolchain.md) · [Language reference](../REFERENCE.md)
 
-Reference for Strata `v1.8.5`: the parts around the compiler that find libraries, read projects, decide what to build and run tests. [Working with the toolchain](toolchain.md) says how to use them, and [SPEC.md](../SPEC.md) gives the rules for projects, workspaces and kits. For anything finer, each file under [src/](../src/) opens with what it is for.
+Reference for Strata `v1.9.7`: the parts around the compiler that find libraries, read projects, decide what to build and run tests. [Working with the toolchain](toolchain.md) says how to use them, and [SPEC.md](../SPEC.md) gives the rules for projects, workspaces and kits. For anything finer, each file under [src/](../src/) opens with what it is for.
 
 ## Layers
 
@@ -40,6 +40,7 @@ Each calls only downward.
 | What an output was made from | `<output>.built`, beside it |
 | That a kit was checked | `strata-check-cache` in the temporary folder |
 | Test programs and passes | `strata-test-cache` in the temporary folder, for fourteen days after their last use |
+| Constants that took long to work out | `strata-kept-values` in the temporary folder, for as long (SPEC.md, "Constants") |
 
 ## Why it is so
 

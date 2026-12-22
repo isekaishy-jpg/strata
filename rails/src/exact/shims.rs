@@ -39,6 +39,7 @@ pub enum Handle {
     Thread(usize),
     Event,
     Semaphore,
+    Timer,
 }
 
 /// Calls to the real Windows, for what only the machine knows: rails' own memory, never the
@@ -137,6 +138,12 @@ impl Machine<'_> {
         match dll {
             "kernel32.dll" => {}
             "ole32.dll" => return self.cotask(name, args),
+            "shell32.dll" if name == "SHGetKnownFolderPath" => return self.known_folder(args),
+            "bcryptprimitives.dll" if name == "ProcessPrng" => {
+                let bytes = self.host.random(args[1].0 as usize);
+                self.write_all(args[0].0, &bytes)?;
+                return Ok(Some(Some(1)));
+            }
             _ => return Ok(None),
         }
         if let Some(r) = self.thread_shim(name, args, dst)? {
@@ -373,6 +380,13 @@ impl Machine<'_> {
                     Some(1)
                 }
             }
+            "GetCurrentProcess" => Some(u64::MAX),
+            "GetProcessHandleCount" => {
+                self.put_u32(arg(1), self.handles.len() as u64)?;
+                Some(1)
+            }
+            // Nobody presses Ctrl-C here.
+            "SetConsoleCtrlHandler" => Some(1),
             "GetSystemInfo" => {
                 let cpus = if self.host.isolate { 4 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) as u64 };
                 let mut info = [0u8; 48];
@@ -432,12 +446,12 @@ impl Machine<'_> {
             // ------------------------------------------------------------ files
             "CreateFileW" | "CreateFileA" => {
                 let path = if name.ends_with('W') { self.wide(arg(0))? } else { self.narrow(arg(0))? };
-                let (access, disposition) = (arg(1) as u32, arg(4) as u32);
-                let write = access & (0x4000_0000 | 0x1000_0000 | 0x2 | 0x4) != 0;
+                let (access, share, disposition, flags) = (arg(1) as u32, arg(2) as u32, arg(4) as u32, arg(5) as u32);
                 match self.host.attributes(&path) {
                     // A folder opens only with FILE_FLAG_BACKUP_SEMANTICS, for what rails does not make.
-                    Ok((true, _)) => return Ok(None),
-                    _ => match self.host.open(&path, write, disposition) {
+                    Ok((true, _)) if flags & 0x0200_0000 != 0 => return Ok(None),
+                    Ok((true, _)) => self.fail(err::ACCESS_DENIED, INVALID),
+                    _ => match self.host.open(&path, access, share, disposition) {
                         Ok(f) => Some(self.new_handle(Handle::File(f))),
                         Err(e) => self.fail(e, INVALID),
                     },
@@ -506,6 +520,16 @@ impl Machine<'_> {
                     Err(e) => self.fail(e, 0),
                 }
             }
+            "SetEndOfFile" => {
+                let done = match self.handles.get_mut(&arg(0)) {
+                    Some(Handle::File(f)) => self.host.end_here(f),
+                    _ => Err(err::INVALID_HANDLE),
+                };
+                match done {
+                    Ok(()) => Some(1),
+                    Err(e) => self.fail(e, 0),
+                }
+            }
             "FlushFileBuffers" => Some(1),
             "GetFileTime" => {
                 let t = self.host.filetime(self.steps);
@@ -521,6 +545,7 @@ impl Machine<'_> {
                 } else if self.handles.remove(&h).is_some() {
                     self.events.remove(&h);
                     self.semaphores.remove(&h);
+                    self.timers.remove(&h);
                     Some(1)
                 } else {
                     return Err(Stop::Finding(format!("closes handle {h:#x}, which is not open: never opened, or closed already")));
@@ -607,6 +632,25 @@ impl Machine<'_> {
             _ => return Ok(None),
         };
         Ok(Some(r))
+    }
+
+    /// `SHGetKnownFolderPath`: one of the user's folders, in memory from CoTaskMemAlloc.
+    fn known_folder(&mut self, args: &[(u64, u8)]) -> Result<Option<Option<u64>>, Stop> {
+        let (id, flags, user, out) = (args[0].0, args[1].0 as u32, args[2].0, args[3].0);
+        if flags != 0 || user != 0 {
+            return Ok(None);
+        }
+        let id: [u8; 16] = self.mem.read_written(id, 16)?.try_into().expect("16 bytes were read");
+        let Some(path) = self.host.known_folder(id) else {
+            self.put_u64(out, 0)?;
+            // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            return Ok(Some(Some(0x8007_0002)));
+        };
+        let units = path.encode_utf16().count() as u64 + 1;
+        let at = self.alloc(Source::CoTask, 2 * units, false)?;
+        self.give_wide(at, units, &path)?;
+        self.put_u64(out, at)?;
+        Ok(Some(Some(0)))
     }
 
     /// The CoTaskMem allocator (`ole32.dll`).

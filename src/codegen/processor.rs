@@ -1,5 +1,5 @@
-//! The processors a program runs on, and the check that says so (`MATH.md`, "The processors a
-//! program runs on"). The compiler assumes one set of instructions, x86-64-v3. The first thing a
+//! The processors a program runs on, and the check that says so (`docs/math.md`, "The
+//! processors a program runs on"). The compiler assumes one set of instructions, x86-64-v3. The first thing a
 //! program does is ask the processor whether it has the set, in instructions every 64-bit
 //! processor has: on one that does not, the program names what is missing and ends, and never
 //! reaches an instruction the processor does not know. The check picks no code.

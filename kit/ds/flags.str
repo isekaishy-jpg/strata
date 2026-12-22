@@ -1,0 +1,278 @@
+//! A set of a choice's variants, held as bits: options, permissions, states that go together.
+//!
+//! ```strata
+//! type Access = | Read = "read" | Write = "write" | Run = "run"
+//!
+//! var may = Flags.of([Access.Read, Access.Write][..])
+//! may.take(Access.Write)
+//! if may.has(Access.Read) { ... }
+//! loop v in may.each() { ... }              // as `loop v in Access` goes
+//! ```
+//!
+//! The variants must carry nothing. There is a bit for each, in the order they are declared, whatever
+//! values they were given: one `u64` holds up to 64, and a choice of more has as many as it needs.
+//! `==` compares two sets. That all of `b` is in `a` is `a.meet(b) == b`; what `a` has and `b` has
+//! not is `a.meet(b.turned())`.
+
+use std.bits
+use std.mem
+use std.str
+
+/// A set of variants of `T`.
+up type Flags[T] = { words: [(T.count + 63) / 64]u64 }
+
+// Each variant's value, and its place among the variants, by value.
+type Placed = { value: i64, place: i64 }
+
+fn placed[T]() -> [T.count]Placed {
+    var out: [T.count]Placed = [Placed { value: 0, place: 0 }; T.count]
+    loop i, v in T {
+        var at = i
+        loop at > 0 && out[at - 1].value > v as i64 {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = Placed { value: v as i64, place: i }
+    }
+    return out
+}
+
+// Whether each variant's value is its place, as it is where none was given one.
+fn in_order[T]() -> bool {
+    loop i, v in T {
+        if v as i64 != i { return false }
+    }
+    return true
+}
+
+fn first[T]() -> T {
+    loop v in T { return v }
+    unreachable()
+}
+
+fn variants[T]() -> [T.count]T {
+    var out: [T.count]T = [first[T](); T.count]
+    loop i, v in T { out[i] = v }
+    return out
+}
+
+// The variants' values from the least to the greatest, if they are near enough for a table over
+// them, and otherwise 0.
+fn spread[T]() -> i64 {
+    let all = $placed[T]()[..]
+    let n = all[all.len - 1].value - all[0].value + 1
+    return if n <= 1024 { n } else { 0 }
+}
+
+// By a value's distance from the least, its place.
+fn near[T]() -> [$spread[T]()]u16 {
+    var out: [$spread[T]()]u16 = [0; $spread[T]()]
+    let all = $placed[T]()[..]
+    if out.len > 0 {
+        loop p in all { out[p.value - all[0].value] = p.place as u16 }
+    }
+    return out
+}
+
+// The place of the variant whose value is `v`. It is asked by the value, a number, so that for a
+// variant written in the program it is worked out when compiling.
+fn place_of[T](v: i64) -> i64 {
+    if $in_order[T]() { return v }
+    let all = $placed[T]()[..]
+    if $spread[T]() > 0 { return $near[T]()[v - all[0].value] as i64 }
+    var lo: i64 = 0
+    var n = all.len
+    loop n > 1 {
+        let half = n / 2
+        if all[lo + half].value <= v { lo += half }
+        n -= half
+    }
+    return all[lo].place
+}
+
+// The word a place is in: the only one, in a set of up to 64.
+fn word_of[T](at: i64) -> i64 { return if T.count <= 64 { 0 } else { at >> 6 } }
+
+/// The set with nothing in it.
+up fn Flags.none[T]() -> Flags[T] { return Flags[T] { words: [0; (T.count + 63) / 64] } }
+
+fn full[T]() -> Flags[T] {
+    var f = Flags.none[T]()
+    loop i in 0..T.count { f.words[i >> 6] |= (1 as u64) << (i & 63) }
+    return f
+}
+
+/// The set with every variant in it.
+up fn Flags.every[T]() -> Flags[T] { return $full[T]() }
+
+/// Put `v` in, if it is not.
+up fn Flags.put[T](f: *Flags[T], v: T) {
+    let at = place_of[T](v as i64)
+    f.words[word_of[T](at)] |= (1 as u64) << (at & 63)
+}
+
+/// The set of the variants in `vs`.
+up fn Flags.of[T](vs: []T) -> Flags[T] {
+    var f = Flags.none[T]()
+    loop v in vs { f.put(v) }
+    return f
+}
+
+/// Take `v` out, if it is in.
+up fn Flags.take[T](f: *Flags[T], v: T) {
+    let at = place_of[T](v as i64)
+    f.words[word_of[T](at)] &= ~((1 as u64) << (at & 63))
+}
+
+/// Whether `v` is in it.
+up fn Flags.has[T](f: *Flags[T], v: T) -> bool {
+    let at = place_of[T](v as i64)
+    return ((f.words[word_of[T](at)] >> (at & 63)) & 1) != 0
+}
+
+/// How many are in it.
+up fn Flags.len[T](f: *Flags[T]) -> i64 {
+    var n: i64 = 0
+    loop w in f.words[..] { n += bits.popcnt(w) }
+    return n
+}
+
+/// What is in either.
+up fn Flags.join[T](a: *Flags[T], b: Flags[T]) -> Flags[T] { return Flags[T] { words: a.words | b.words } }
+
+/// What is in both.
+up fn Flags.meet[T](a: *Flags[T], b: Flags[T]) -> Flags[T] { return Flags[T] { words: a.words & b.words } }
+
+/// Every variant that is not in it.
+up fn Flags.turned[T](f: *Flags[T]) -> Flags[T] { return Flags[T] { words: f.words ^ $full[T]().words } }
+
+/// Those in a set, one after another: see `each`.
+up type Each[T] = { left: Flags[T], word: i64 }
+
+/// Those in it, in the order they are declared: `loop v in f.each()`.
+up fn Flags.each[T](f: *Flags[T]) -> Each[T] { return Each[T] { left: f.*, word: 0 } }
+
+up fn Each.next[T](e: *Each[T]) -> ?T {
+    loop {
+        let at = if T.count <= 64 { 0 } else { e.word }
+        let w = e.left.words[at]
+        if w != 0 {
+            e.left.words[at] = w & (w - 1)
+            return $variants[T]()[at * 64 + bits.ctz(w)]
+        }
+        if at + 1 >= e.left.words.len { return null }
+        e.word = at + 1
+    }
+}
+
+// A text that is empty, holds a `|` or has a space at an end could not be read back: refused when
+// compiling, where `format` or `parse` is used.
+fn readable[T]() -> bool {
+    loop v in T {
+        let t = v.text()
+        assert(t.len > 0 && str.index_of(t, "|") == null && str.trim(t).len == t.len)
+    }
+    return true
+}
+
+/// The set as text, from `alloc`: the text of each variant in it, in the order they are declared,
+/// with ` | ` between two (`read | write`). The empty set is the empty text.
+up fn Flags.format[T](f: *Flags[T], alloc: mem.Allocator) -> str {
+    _ = $readable[T]()
+    var texts: [T.count]str = [""; T.count]
+    var n: i64 = 0
+    loop v in f.each() {
+        texts[n] = v.text()
+        n += 1
+    }
+    return str.join(texts[0..n], " | ", alloc)
+}
+
+/// The set `s` says, as `format` writes one; the spaces around each `|` may be left out, and one may be
+/// said twice. Null if part of it is no variant's text.
+up fn Flags.parse[T](s: str) -> ?Flags[T] {
+    _ = $readable[T]()
+    var f = Flags.none[T]()
+    var rest = str.trim(s)
+    if rest.len == 0 { return f }
+    loop {
+        let bar = str.index_of(rest, "|")
+        let v = T.parse(str.trim(if bar != null { rest[0..bar] as str } else { rest }))
+        if v == null { return null }
+        f.put(v)
+        if bar == null { return f }
+        rest = rest[bar + 1..] as str
+    }
+}
+
+test type Access = | Read = "read" | Write = "write" | Run = "run"
+test type Kind: u32 = | Late = 900 | One = 1 | Neg = 40 | Two = 2
+
+test "put in, taken out, joined, met and turned over" {
+    var may = Flags.of([Access.Read, Access.Write][..])
+    assert(may.has(Access.Read) && may.has(Access.Write) && !may.has(Access.Run) && may.len() == 2)
+    may.take(Access.Write)
+    may.take(Access.Run)
+    may.put(Access.Read)
+    assert(may.len() == 1 && may == Flags.of([Access.Read][..]))
+    let run = Flags.of([Access.Run][..])
+    assert(may.join(run).len() == 2 && may.meet(run) == Flags.none[Access]())
+    assert(may.turned() == Flags.of([Access.Write, Access.Run][..]) && may.turned().turned() == may)
+    let every = Flags.every[Access]()
+    assert(every.len() == 3 && every.turned() == Flags.none[Access]() && every.meet(run) == run)
+    assert(sizeof(Flags[Access]) == 8)
+}
+
+test "variants given values of their own, walked as they are declared" {
+    var f = Flags.none[Kind]()
+    loop v in Kind {
+        assert(!f.has(v))
+        f.put(v)
+        assert(f.has(v))
+    }
+    assert(f == Flags.every[Kind]())
+    f.take(Kind.Neg)
+    var seen: [3]Kind = [Kind.Two; 3]
+    loop i, v in f.each() { seen[i] = v }
+    assert(seen[0] == Kind.Late && seen[1] == Kind.One && seen[2] == Kind.Two)
+}
+
+test "written and read as the variants' texts" {
+    var arena = mem.Arena.pages(1 << 16)
+    defer arena.destroy()
+    let rw = Flags.of([Access.Write, Access.Read][..])
+    assert(rw.format(&arena) == "read | write" && Flags.none[Access]().format(&arena) == "")
+    assert(Flags.every[Kind]().format(&arena) == "Late | One | Neg | Two")
+    loop s in ["read | write", "write|read", "  read|write | read "][..] {
+        let f = Flags.parse[Access](s)
+        assert(f != null && f == rw)
+    }
+    let none = Flags.parse[Access](" ")
+    assert(none != null && none.len() == 0)
+    loop s in ["read | fly", "read |", "|", "read write", "Read"][..] { assert(Flags.parse[Access](s) == null) }
+}
+
+test type Many =
+    | V0 | V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8 | V9
+    | V10 | V11 | V12 | V13 | V14 | V15 | V16 | V17 | V18 | V19
+    | V20 | V21 | V22 | V23 | V24 | V25 | V26 | V27 | V28 | V29
+    | V30 | V31 | V32 | V33 | V34 | V35 | V36 | V37 | V38 | V39
+    | V40 | V41 | V42 | V43 | V44 | V45 | V46 | V47 | V48 | V49
+    | V50 | V51 | V52 | V53 | V54 | V55 | V56 | V57 | V58 | V59
+    | V60 | V61 | V62 | V63 | V64 | V65 | V66 | V67 | V68 | V69
+    | V70 | V71 | V72 | V73 | V74 | V75 | V76 | V77 | V78 | V79
+    | V80 | V81 | V82 | V83 | V84 | V85 | V86 | V87 | V88 | V89
+    | V90 | V91 | V92 | V93 | V94 | V95 | V96 | V97 | V98 | V99
+    | V100 | V101 | V102 | V103 | V104 | V105 | V106 | V107 | V108 | V109
+    | V110 | V111 | V112 | V113 | V114 | V115 | V116 | V117 | V118 | V119
+    | V120 | V121 | V122 | V123 | V124 | V125 | V126 | V127 | V128 | V129
+
+test "a choice of more than 64" {
+    assert(sizeof(Flags[Many]) == 24)
+    var f = Flags.of([Many.V0, Many.V63, Many.V64, Many.V129][..])
+    assert(f.len() == 4 && f.has(Many.V63) && f.has(Many.V64) && !f.has(Many.V65))
+    var sum: i64 = 0
+    loop v in f.each() { sum = sum * 1000 + v as i64 }
+    assert(sum == 63064129)
+    assert(f.turned().len() == 126 && Flags.every[Many]().len() == 130 && f.join(f.turned()) == Flags.every[Many]())
+}

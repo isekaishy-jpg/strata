@@ -140,7 +140,7 @@ fn next(x: *u64) void {
     x.* ^= x.* >> 7;
     x.* ^= x.* << 17;
 }
-// A word at a time (TEXT.md): eight bytes read as one number, at any address.
+// A word at a time: eight bytes read as one number, at any address.
 inline fn word(p: []const u8, i: usize) u64 {
     return std.mem.readInt(u64, p[i..][0..8], .little);
 }

@@ -3,7 +3,7 @@
 //! for the locals of a `--debug` build.
 
 use crate::types::{Ty, TypeTable};
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 /// A type as a debugger sees it. Types refer to each other by their place in the table, and a
 /// type always comes after the types it is made of.
@@ -36,7 +36,7 @@ pub struct DebugTypes {
     seen: HashMap<DebugType, usize>,
     by_ty: HashMap<Ty, usize>,
     /// Records whose fields are being described.
-    open: std::collections::HashSet<Ty>,
+    open: crate::quick::HashSet<Ty>,
     /// How many records bear each name, to tell apart those of different modules.
     name_counts: Option<HashMap<String, usize>>,
 }
@@ -46,7 +46,7 @@ impl DebugTypes {
     /// that another module's record shares is qualified by its module (`other.Node`).
     fn record_name(&mut self, types: &TypeTable, id: usize) -> String {
         let counts = self.name_counts.get_or_insert_with(|| {
-            let mut c = HashMap::new();
+            let mut c = HashMap::default();
             for s in &types.structs {
                 *c.entry(s.name.clone()).or_insert(0) += 1;
             }

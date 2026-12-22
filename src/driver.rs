@@ -219,7 +219,7 @@ fn test_list(ir: &IrProgram, typed: &TypedProgram, std_dir: Option<&Path>, teste
         Path::new(file).starts_with(std_dir)
     };
     // The program's own mutable globals, named `m{module}_{name}`.
-    let shared: std::collections::HashSet<usize> = ir
+    let shared: crate::quick::HashSet<usize> = ir
         .globals
         .iter()
         .filter(|g| !g.read_only)
@@ -235,7 +235,7 @@ fn test_list(ir: &IrProgram, typed: &TypedProgram, std_dir: Option<&Path>, teste
     // What runs only on the way to `ExitProcess`, or to `std.trace.stop` that ends with it (a
     // failed assert explaining itself), cannot leave anything behind for the next test, so it is
     // not counted.
-    let exit_process: std::collections::HashSet<usize> = ir.externs.iter().filter(|e| e.name == "ExitProcess").map(|e| e.id).collect();
+    let exit_process: crate::quick::HashSet<usize> = ir.externs.iter().filter(|e| e.name == "ExitProcess").map(|e| e.id).collect();
     let stops = Stops { externs: exit_process, functions: ir.trace_stop.iter().chain(&ir.stops).copied().collect() };
     let count = ir.functions.len();
     let indirect = count;
@@ -305,8 +305,8 @@ fn source_text(s: &str) -> String {
 /// The calls that end the process: `ExitProcess` (any of `externs`), `std.trace.stop`, and the
 /// functions the compiler makes for a `panic`.
 struct Stops {
-    externs: std::collections::HashSet<usize>,
-    functions: std::collections::HashSet<crate::types::FnId>,
+    externs: crate::quick::HashSet<usize>,
+    functions: crate::quick::HashSet<crate::types::FnId>,
 }
 
 /// For each block of `f`, whether every way on from its start makes one of `stops`' calls before
@@ -314,7 +314,7 @@ struct Stops {
 /// is not counted.
 fn ends_the_program(f: &crate::ir::IrFn, stops: &Stops) -> Vec<bool> {
     use crate::ir::{Instr, Terminator};
-    let place: std::collections::HashMap<usize, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let place: crate::quick::HashMap<usize, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let mut ends: Vec<bool> = f
         .blocks
         .iter()
@@ -426,6 +426,7 @@ impl BuildResult {
 
 /// Carry out a build.
 pub fn build(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
+    let _processor = crate::share::one_build();
     // Whoever calls, the compiler gets the stack its recursion needs (see `stack`).
     crate::stack::with_room(|| build_here(request))
 }
@@ -434,7 +435,7 @@ pub fn build(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
 /// for a tool built on the compiler that works from the checked program rather than from its IR.
 /// Loaded and checked exactly as [`build`] does it.
 pub fn check_program(request: &BuildRequest) -> Result<TypedProgram, Diagnostic> {
-    crate::stack::with_room(|| front(request).map(|f| f.typed))
+    crate::stack::with_room(|| front(request, false).map(|f| f.typed))
 }
 
 /// What [`build`] has once the program is loaded and checked.
@@ -448,7 +449,9 @@ struct Front {
     groups: Vec<Vec<String>>,
 }
 
-fn front(request: &BuildRequest) -> Result<Front, Diagnostic> {
+/// `used_only` leaves the fixed values to be worked out as the program's code asks for them; a check
+/// and a test build have them all in any case.
+fn front(request: &BuildRequest, used_only: bool) -> Result<Front, Diagnostic> {
     let libraries = request.libraries.clone().or_else(Libraries::find);
     let std_dir = libraries.as_ref().and_then(|libs| crate::locate::identity(&libs.std).ok());
     let mut loader = ModuleLoader::with_libraries(&request.entry, libraries).with_root(request.import_root()).with_more(request.also.clone());
@@ -463,7 +466,7 @@ fn front(request: &BuildRequest) -> Result<Front, Diagnostic> {
         // The text stands in for the file: the loader takes a buffer for a path in place of
         // reading it, as it does for an editor's unsaved file.
         Some(text) => {
-            let buffers = std::collections::HashMap::from([(request.entry.clone(), text.as_str())]);
+            let buffers = crate::quick::HashMap::from_iter([(request.entry.clone(), text.as_str())]);
             loader.with_buffers(buffers).load_entry(&request.entry, None)?
         }
         None => loader.load_program(&request.entry)?,
@@ -479,6 +482,7 @@ fn front(request: &BuildRequest) -> Result<Front, Diagnostic> {
     let groups = snode_groups(&modules);
 
     modules.debug_build = request.checks;
+    modules.used_only = used_only && !matches!(request.product, Product::Tests | Product::Check { .. });
     let typed = match &request.product {
         Product::Tests => Sema::analyze_tests(modules)?,
         Product::Program | Product::Windowed => Sema::analyze_with_options(modules, true)?,
@@ -489,9 +493,11 @@ fn front(request: &BuildRequest) -> Result<Front, Diagnostic> {
 }
 
 fn build_here(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
-    let Front { typed, inputs, tested, std_dir, object_externs, groups } = front(request)?;
+    let Front { typed, inputs, tested, std_dir, object_externs, groups } = front(request, true)?;
     let mut warnings = typed.warnings.clone();
     let mut ir = IrLowerer::lower_with_positions(&typed, request.checks, request.checks || request.lines);
+    // Another linker decides what an object file's program reaches.
+    crate::comptime::fixed::work_out(&typed, &mut ir, matches!(request.product, Product::Object))?;
     // Before optimizing, while every test is still a function of its own reached by direct calls
     // (tail calls are formed only by the optimizer's last pass).
     let tests = if matches!(request.product, Product::Tests) { test_list(&ir, &typed, std_dir.as_deref(), tested) } else { Vec::new() };

@@ -1,0 +1,273 @@
+//! Wavefront OBJ geometry: positions, texture coordinates, normals, and faces of any number of
+//! corners, concave ones too. Groups and materials become parts. Curves, lines and points are passed over.
+use std.math
+use std.mem
+use std.vec
+use kit.model.lines
+use kit.model.mesh
+
+up type ObjErr =
+    | BadNumber
+    | BadIndex
+    | TooLarge
+    | NoFaces
+
+/// The angle under which faces are smoothed together in a file that has no normals.
+up let CREASE: f64 = 45.0
+
+let LIMIT: i64 = 100000000
+
+type Corner = { p: i64, t: i64, n: i64 }
+
+/// An index as the file has it, from 1, or from the end if negative, made one from 0. -1 if wrong.
+fn resolve(n: i64, count: i64) -> i64 {
+    let i = if n > 0 { n - 1 } else { count + n }
+    return if n == 0 || i < 0 || i >= count { -1 } else { i }
+}
+
+/// How the pictures of a material lie on the faces that have it, as MTL files say: each coordinate
+/// times the scale, plus the offset, measured from the bottom left.
+up type Place = { material: str, offset: [2]f64, scale: [2]f64 }
+
+type Reader = {
+    offset: [2]f64 = [0.0; 2],
+    scale: [2]f64 = [1.0; 2],
+    points: vec.Vec[f64],
+    coords: vec.Vec[f64],
+    normals: vec.Vec[f64],
+    face: vec.Vec[Corner],
+    ring: vec.Vec[i64],
+    mesh: mesh.Mesh,
+    bare: bool = false,
+}
+
+fn Reader.corner(r: *Reader, c: Corner) {
+    let p = ^r.points.ptr[c.p * 3]
+    var v = mesh.Vertex { x: p[0] as f32, y: p[1] as f32, z: p[2] as f32 }
+    if c.t >= 0 {
+        // OBJ measures v from the bottom.
+        v.u = (r.coords.ptr[c.t * 2] * r.scale[0] + r.offset[0]) as f32
+        v.v = (1.0 - (r.coords.ptr[c.t * 2 + 1] * r.scale[1] + r.offset[1])) as f32
+        r.mesh.uvs = true
+    }
+    if c.n >= 0 {
+        let n = ^r.normals.ptr[c.n * 3]
+        let size = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        if size > 0.0 {
+            v.nx = (n[0] / size) as f32
+            v.ny = (n[1] / size) as f32
+            v.nz = (n[2] / size) as f32
+        }
+    }
+    if v.nx == 0.0 && v.ny == 0.0 && v.nz == 0.0 { r.bare = true }
+    r.mesh.indices.push(r.mesh.vertices.len as u32)
+    r.mesh.vertices.push(v)
+}
+
+fn Reader.triangle(r: *Reader, a: i64, b: i64, c: i64) {
+    r.corner(r.face.ptr[a])
+    r.corner(r.face.ptr[b])
+    r.corner(r.face.ptr[c])
+}
+
+/// Twice the area of a triangle of the face's corners, seen along the axis the face is widest from.
+fn Reader.turn(r: *Reader, axis: i64, sign: f64, a: i64, b: i64, c: i64) -> f64 {
+    let p = ^r.points.ptr[r.face.ptr[a].p * 3]
+    let q = ^r.points.ptr[r.face.ptr[b].p * 3]
+    let s = ^r.points.ptr[r.face.ptr[c].p * 3]
+    let u = (axis + 1) % 3
+    let v = (axis + 2) % 3
+    return sign * ((q[u] - p[u]) * (s[v] - p[v]) - (s[u] - p[u]) * (q[v] - p[v]))
+}
+
+/// Cut a polygon into triangles by taking off, over and over, a corner with nothing inside it.
+fn Reader.polygon(r: *Reader) {
+    let n = r.face.len
+    if n == 3 {
+        r.triangle(0, 1, 2)
+        return
+    }
+    var way: [3]f64 = [0.0; 3]
+    loop i in 0..n {
+        let p = ^r.points.ptr[r.face.ptr[i].p * 3]
+        let q = ^r.points.ptr[r.face.ptr[(i + 1) % n].p * 3]
+        loop k in 0..3 { way[k] += (p[(k + 1) % 3] - q[(k + 1) % 3]) * (p[(k + 2) % 3] + q[(k + 2) % 3]) }
+    }
+    var axis: i64 = 0
+    loop k in 1..3 { if math.abs(way[k]) > math.abs(way[axis]) { axis = k } }
+    let sign = if way[axis] < 0.0 { -1.0 } else { 1.0 }
+    r.ring.clear()
+    loop i in 0..n { r.ring.push(i) }
+    // Starting at the second corner cuts a plain quad from the first, as most tools do.
+    // Huge faces are cut as a fan: finding ears takes the square of their corners.
+    var at: i64 = if n > 2048 { -1 } else { 1 }
+    var misses: i64 = 0
+    loop r.ring.len > 3 && at >= 0 && misses < r.ring.len {
+        let m = r.ring.len
+        at = at % m
+        let a = r.ring.ptr[(at + m - 1) % m]
+        let b = r.ring.ptr[at]
+        let c = r.ring.ptr[(at + 1) % m]
+        var ear = r.turn(axis, sign, a, b, c) > 0.0
+        if ear {
+            loop j in 0..m {
+                let o = r.ring.ptr[j]
+                if o == a || o == b || o == c { continue }
+                let po = r.face.ptr[o].p
+                if po == r.face.ptr[a].p || po == r.face.ptr[b].p || po == r.face.ptr[c].p { continue }
+                if r.turn(axis, sign, a, b, o) >= 0.0 && r.turn(axis, sign, b, c, o) >= 0.0 && r.turn(axis, sign, c, a, o) >= 0.0 { ear = false break }
+            }
+        }
+        if ear {
+            r.triangle(a, b, c)
+            _ = r.ring.remove(at)
+            misses = 0
+        } else {
+            at += 1
+            misses += 1
+        }
+    }
+    // What is left is a triangle, or a shape with no ear to find: folded, or without area.
+    loop i in 1..r.ring.len - 1 { r.triangle(r.ring.ptr[0], r.ring.ptr[i], r.ring.ptr[i + 1]) }
+}
+
+/// Read a file. Everything in the mesh is from `alloc`. Files without normals get smooth ones, but
+/// for edges sharper than `CREASE`. The coordinates of the faces of each material in `places` are
+/// moved to where its pictures go.
+up fn decode_placed(b: []u8, places: []Place, alloc: mem.Allocator) -> mesh.Mesh ! ObjErr {
+    var r = Reader {
+        points: vec.Vec.new[f64](&mem.heap), coords: vec.Vec.new[f64](&mem.heap), normals: vec.Vec.new[f64](&mem.heap),
+        face: vec.Vec.new[Corner](&mem.heap), ring: vec.Vec.new[i64](&mem.heap), mesh: mesh.Mesh.new(alloc),
+    }
+    defer r.points.free()
+    defer r.coords.free()
+    defer r.normals.free()
+    defer r.face.free()
+    defer r.ring.free()
+    errdefer r.mesh.free()
+    var c = lines.Cursor.new(b)
+    var part = mesh.Part {}
+    loop c.i < b.len {
+        c.space()
+        let i = c.i
+        if lines.word(b, i, "v") || lines.word(b, i, "vn") {
+            c.i += if b[i + 1] == 'n' { 2 } else { 1 }
+            let into = if b[i + 1] == 'n' { &r.normals } else { &r.points }
+            loop _ in 0..3 {
+                let x = c.number()
+                if x == null { return err(ObjErr.BadNumber) }
+                into.push(x)
+            }
+        } else if lines.word(b, i, "vt") {
+            c.i += 2
+            let u = c.number()
+            if u == null { return err(ObjErr.BadNumber) }
+            r.coords.push(u)
+            var v = 0.0
+            if !c.ended() {
+                let w = c.number()
+                if w == null { return err(ObjErr.BadNumber) }
+                v = w
+            }
+            r.coords.push(v)
+        } else if lines.word(b, i, "f") {
+            c.i += 1
+            r.face.clear()
+            loop !c.ended() {
+                var corner = Corner { p: -1, t: -1, n: -1 }
+                let p = c.integer()
+                if p == null { return err(ObjErr.BadIndex) }
+                corner.p = resolve(p, r.points.len / 3)
+                if corner.p < 0 { return err(ObjErr.BadIndex) }
+                if c.i < b.len && b[c.i] == '/' {
+                    c.i += 1
+                    if c.i < b.len && b[c.i] != '/' {
+                        let t = c.integer()
+                        if t == null { return err(ObjErr.BadIndex) }
+                        corner.t = resolve(t, r.coords.len / 2)
+                        if corner.t < 0 { return err(ObjErr.BadIndex) }
+                    }
+                    if c.i < b.len && b[c.i] == '/' {
+                        c.i += 1
+                        let n = c.integer()
+                        if n == null { return err(ObjErr.BadIndex) }
+                        corner.n = resolve(n, r.normals.len / 3)
+                        if corner.n < 0 { return err(ObjErr.BadIndex) }
+                    }
+                }
+                if c.i < b.len && b[c.i] > ' ' && b[c.i] != '#' && b[c.i] != '\\' { return err(ObjErr.BadIndex) }
+                r.face.push(corner)
+            }
+            if r.face.len >= 3 { r.polygon() }
+            if r.mesh.indices.len > LIMIT { return err(ObjErr.TooLarge) }
+        } else if lines.word(b, i, "o") || lines.word(b, i, "g") || lines.word(b, i, "usemtl") {
+            part.count = r.mesh.indices.len - part.first
+            if part.count > 0 { r.mesh.parts.push(part) }
+            part.first = r.mesh.indices.len
+            let material = b[i] == 'u'
+            c.i += if material { 6 } else { 1 }
+            let name = lines.keep(c.rest(), alloc)
+            if material {
+                part.material = name
+                r.offset = [0.0, 0.0]
+                r.scale = [1.0, 1.0]
+                loop k in 0..places.len { if places[k].material == name { r.offset = places[k].offset r.scale = places[k].scale break } }
+            } else { part.name = name }
+        }
+        c.next()
+    }
+    if r.mesh.indices.len == 0 { return err(ObjErr.NoFaces) }
+    part.count = r.mesh.indices.len - part.first
+    if part.count > 0 { r.mesh.parts.push(part) }
+    r.mesh.normals = !r.bare
+    if r.bare { r.mesh.smooth(CREASE) } else { r.mesh.weld() }
+    return ok(r.mesh)
+}
+
+/// Read a file whose materials put their pictures nowhere else.
+up fn decode(b: []u8, alloc: mem.Allocator) -> mesh.Mesh ! ObjErr {
+    let none: ?^Place = null
+    return decode_placed(b, mem.view(none, 0), alloc)
+}
+
+test fn area(m: *mesh.Mesh) -> f64 {
+    var sum = 0.0
+    loop f in 0..m.indices.len / 3 {
+        let a = m.vertices.ptr[m.indices.ptr[f * 3] as i64]
+        let b = m.vertices.ptr[m.indices.ptr[f * 3 + 1] as i64]
+        let c = m.vertices.ptr[m.indices.ptr[f * 3 + 2] as i64]
+        sum += ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)) as f64 / 2.0
+    }
+    return sum
+}
+
+test "faces of every spelling, a concave one, and wrong files" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    // An L of area 3, told backwards, over two lines, with numbers of several forms.
+    let good = "# made by hand\r\nmtllib x.mtl\nv 0 0 0\nv 2. 0 0\r\nv 2 1e0 0\nv +1 10E-1 0\nv 1 2 0\nv -.0 2 0 1 1 1\nvt 0.25 0.25\no Corner piece \r\nusemtl Old brass\nf -6/1 2/1 3/1 \\\n 4/1 5/1 6/-1 # done\nl 1 2\ng Two\nf 1 2 3"
+    var m = decode(^good[..], &arena) catch { panic("decode") }
+    assert(m.parts.len == 2 && m.parts.ptr[0].name == "Corner piece" && m.parts.ptr[0].material == "Old brass")
+    assert(m.parts.ptr[0].count == 12 && m.parts.ptr[1].first == 12 && m.parts.ptr[1].count == 3 && m.parts.ptr[1].name == "Two")
+    assert(math.abs(area(&m) - 4.0) < 0.000001 && m.uvs && !m.normals)
+    loop i in 0..m.vertices.len { assert(m.vertices.ptr[i].nz == 1.0) }
+    assert(m.vertices.ptr[0].u == 0.25 && m.vertices.ptr[0].v == 0.75)
+    let bad: [6]str = ["v 0 0\nf 1 1 1", "v 0 0 0\nf 1 2 3", "v 0 0 0\nf 0 1 1", "v 0 0 nan\n", "v 0 0 0\n", "v 1 1 1\nf 1 1 1x"]
+    loop i in 0..bad.len {
+        _ = decode(^bad[i][..], &arena) catch { continue }
+        panic("a wrong file was taken")
+    }
+}
+
+test "pictures that are scaled and moved, by material" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let file = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0.5 0.25\nf 1/1 2/1 3/1\nusemtl A\nf 1/1 2/1 3/1\nusemtl B\nf 1/1 2/1 3/1\n"
+    let m = decode_placed(^file[..], [Place { material: "A", offset: [0.5, 0.25], scale: [2.0, 3.0] }][..], &arena) catch { panic("decode") }
+    let u: [3]f32 = [0.5, 1.5, 0.5]
+    let v: [3]f32 = [0.75, 0.0, 0.75]
+    loop i in 0..3 {
+        let x = m.vertices.ptr[m.indices.ptr[i * 3] as i64]
+        assert(x.u == u[i] && x.v == v[i])
+    }
+}

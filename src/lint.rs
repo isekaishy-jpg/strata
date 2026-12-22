@@ -1,7 +1,7 @@
 //! `strata lint`'s hints: an `snode` wrapper declaration order does not need, a cast to the type a
 //! value already has, and a `catch` that only returns the error, which is `try`.
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use crate::quick::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -92,11 +92,11 @@ impl Facts {
         // An expression checked more than once (a generic function's, an argument tried
         // twice) is what its last check made it.
         typed.reverse();
-        let mut seen = HashSet::new();
-        typed.retain(|(span, _)| span.end > span.start && span.end <= src.len() && seen.insert((span.start, span.end)));
-        typed.sort_by_key(|(span, _)| (span.start, std::cmp::Reverse(span.end)));
+        let mut seen = HashSet::default();
+        typed.retain(|(span, _)| span.end() > span.start() && span.end() <= src.len() && seen.insert((span.start(), span.end())));
+        typed.sort_by_key(|(span, _)| (span.start(), std::cmp::Reverse(span.end())));
         let mut kinds: Vec<Kind> = Vec::new();
-        let mut known: HashMap<String, usize> = HashMap::new();
+        let mut known: HashMap<String, usize> = HashMap::default();
         let mut exprs = Vec::with_capacity(typed.len());
         for (span, ty) in &typed {
             let text = types.display_ty(ty);
@@ -107,8 +107,10 @@ impl Facts {
                 }
                 let one = matches!(ty, Ty::Ptr(to) if std::ptr::eq(inner, &**to));
                 let bare = |name: &str| name.split('[').next().unwrap_or(name).to_string();
-                // An array's length, and the letters that name its elements (`sema`'s `LETTERS`).
-                let of_array = |array: &Ty| match array {
+                // An array's length, and the letters that name its elements (`sema`'s `LETTERS`); a
+                // slice's row and length.
+                let of_items = |items: &Ty| match items {
+                    Ty::Slice(elem) => vec![("ptr".to_string(), format!("^{}", types.display_ty(elem))), ("len".to_string(), "i64".to_string())],
                     Ty::Array { elem, len } => {
                         let letters = if elem.base().is_numeric() && (2..=4).contains(len) { *len } else { 0 };
                         let named = crate::sema::LETTERS.iter().flat_map(|set| &set[..letters]).map(|l| ((*l as char).to_string(), types.display_ty(elem)));
@@ -117,20 +119,22 @@ impl Facts {
                     _ => Vec::new(),
                 };
                 let (record, fields) = match inner {
-                    Ty::Distinct(id, base) => (Some(bare(&types.distincts[*id])), of_array(base.base())),
-                    Ty::Array { .. } if one || std::ptr::eq(inner, ty) => (None, of_array(inner)),
+                    // `str` is no module's to declare.
+                    Ty::Distinct(crate::types::STR, base) => (None, of_items(base.base())),
+                    Ty::Distinct(id, base) => (Some(bare(&types.distincts[*id])), of_items(base.base())),
+                    Ty::Array { .. } if one || std::ptr::eq(inner, ty) => (None, of_items(inner)),
                     Ty::Struct(id) => {
                         let def = &types.structs[*id];
                         (Some(bare(&def.name)), def.fields.iter().map(|f| (f.name.clone(), types.display_ty(&f.ty))).collect())
                     }
                     Ty::Union(id) => (Some(bare(&types.unions[*id].name)), Vec::new()),
-                    Ty::Slice(elem) => (None, vec![("ptr".to_string(), format!("^{}", types.display_ty(elem))), ("len".to_string(), "i64".to_string())]),
+                    Ty::Slice(_) => (None, of_items(inner)),
                     _ => (None, Vec::new()),
                 };
                 kinds.push(Kind { text, record, fields });
                 kinds.len() - 1
             });
-            exprs.push((span.start, span.end, index));
+            exprs.push((span.start(), span.end(), index));
         }
         let lines = std::iter::once(0).chain(src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1)).collect();
         Facts { src: src.to_string(), lines, exprs, kinds, files, inputs }
@@ -142,7 +146,7 @@ impl GroupUses {
         if module == self.module
             && let Some(entries) = self.early.get(name) {
                 for (early, group) in entries {
-                    if early.contains(&span.start) {
+                    if early.contains(&span.start()) {
                         self.needed[*group].set(true);
                     }
                 }
@@ -170,7 +174,7 @@ pub fn lint_source(path: &Path, src: &str) -> Result<Vec<Hint>, Diagnostic> {
 }
 
 fn lint_source_here(path: &Path, src: &str) -> Result<Vec<Hint>, Diagnostic> {
-    lint_buffer(path, src, HashMap::new())
+    lint_buffer(path, src, HashMap::default())
 }
 
 pub(crate) fn lint_buffer(
@@ -214,7 +218,7 @@ pub(crate) fn check_buffer(
     let ast = &program.modules[program.entry_id].ast;
     let mut uses = GroupUses {
         module: program.entry_id,
-        early: HashMap::new(),
+        early: HashMap::default(),
         needed: vec![Cell::new(false); ast.snodes.len()],
         found: RefCell::new(Vec::new()),
         typed: RefCell::new(Vec::new()),
@@ -237,7 +241,7 @@ pub(crate) fn check_buffer(
         .map(|method| method.name.as_str())
         .collect();
     for (index, group) in ast.snodes.iter().enumerate() {
-        let mut later = HashSet::new();
+        let mut later = HashSet::default();
         for item in ast.items[group.members.clone()].iter().rev() {
             let ItemKind::FnDef {
                 name, type_params, ..
@@ -248,7 +252,7 @@ pub(crate) fn check_buffer(
             uses.early
                 .entry(name.clone())
                 .or_default()
-                .push((group.span.start..item.span.start, index));
+                .push((group.span.start()..item.span.start(), index));
             // Templates can be instantiated by another module with types we have never seen.
             // Retain the wrapper if a future instantiation could resolve a later member,
             // including an implicit interface method.
@@ -286,33 +290,33 @@ pub(crate) fn check_buffer(
         .collect();
     // An expression may be checked more than once (an argument tried against overloads of an
     // inference, say): one hint each.
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for found in uses.found.into_inner() {
         match found {
             Found::Cast { span, operand_end, ty } => {
                 // Only a cast written as one: the checker makes casts of its own.
-                let written = src.get(operand_end..span.end).is_some_and(|t| t.trim_start().starts_with("as"));
-                if written && seen.insert((CAST_CODE, span.start)) {
+                let written = src.get(operand_end..span.end()).is_some_and(|t| t.trim_start().starts_with("as"));
+                if written && seen.insert((CAST_CODE, span.start())) {
                     hints.push(Hint {
                         code: CAST_CODE,
                         name: ty,
                         message: CAST_MESSAGE,
                         fix: "Remove the cast",
                         span,
-                        edits: vec![(operand_end..span.end, String::new())],
+                        edits: vec![(operand_end..span.end(), String::new())],
                     });
                 }
             }
             Found::Catch { span, operand } => {
-                let handler = src.get(operand.end..span.end).unwrap_or("");
-                if handler.trim_start().starts_with("catch") && seen.insert((TRY_CODE, span.start)) {
+                let handler = src.get(operand.end()..span.end()).unwrap_or("");
+                if handler.trim_start().starts_with("catch") && seen.insert((TRY_CODE, span.start())) {
                     // A comment in the handler would go with it: the hint stands, with no fix.
                     let edits = if handler.contains("//") || handler.contains("/*") {
                         Vec::new()
                     } else {
                         vec![
-                            (operand.start..operand.start, "try ".to_string()),
-                            (operand.end..span.end, String::new()),
+                            (operand.start()..operand.start(), "try ".to_string()),
+                            (operand.end()..span.end(), String::new()),
                         ]
                     };
                     hints.push(Hint {
@@ -327,13 +331,13 @@ pub(crate) fn check_buffer(
             }
         }
     }
-    hints.sort_by_key(|h| h.span.start);
+    hints.sort_by_key(|h| h.span.start());
     Ok(Checked { hints, warnings, facts })
 }
 
 fn tokens_in(tokens: &[Token], span: Span) -> &[Token] {
-    let start = tokens.partition_point(|t| t.span.start < span.start);
-    let end = tokens.partition_point(|t| t.span.start < span.end);
+    let start = tokens.partition_point(|t| t.span.start() < span.start());
+    let end = tokens.partition_point(|t| t.span.start() < span.end());
     &tokens[start..end]
 }
 
@@ -343,11 +347,11 @@ fn wrapper_deletions(src: &str, delimiters: &[Span]) -> Vec<Range<usize>> {
     let mut edits: Vec<Range<usize>> = Vec::new();
     for token in delimiters {
         if let Some(last) = edits.last_mut()
-            && src[last.end..token.start].trim().is_empty() {
-                last.end = token.end;
+            && src[last.end..token.start()].trim().is_empty() {
+                last.end = token.end();
                 continue;
             }
-        edits.push(token.start..token.end);
+        edits.push(token.start()..token.end());
     }
     for edit in &mut edits {
         let start = src[..edit.start].rfind('\n').map_or(0, |i| i + 1);

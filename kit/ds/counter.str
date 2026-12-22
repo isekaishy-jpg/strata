@@ -1,0 +1,190 @@
+//! How many times each value was seen: `Counter[K]`, for word counts, histograms, votes and profiles,
+//! over any key a map takes.
+//!
+//! ```
+//! var words = counter.Counter.new[str](&mem.heap)
+//! defer words.free()
+//! loop w in str.split(text, " ") { words.add(w, 1) }
+//! var few = words.most(10, &mem.heap)
+//! defer few.free()
+//! loop e in few.slice() { ... e.key, e.value, words.share(e.key) ... }
+//! ```
+//!
+//! A count is above 0: a value counted down to 0 is no longer there. `entries()` gives the values in the
+//! order they were first seen. A key is held by value, as in a `HashMap`: a `str` must stay as it is
+//! while it is counted.
+
+use std.map
+use std.mem
+use std.vec
+use kit.ds.select
+test use std.testing
+
+/// The counts of values of `K`.
+up type Counter[K] = { map: map.HashMap[K, i64], total: i64 }
+
+/// A counter of nothing yet, which will allocate from `alloc`, which must outlive it.
+up fn Counter.new[K](alloc: mem.Allocator) -> Counter[K] {
+    return Counter[K] { map: map.HashMap.new[K, i64](alloc), total: 0 }
+}
+
+/// Give the memory back to the allocator. The counter is empty after, and may be used again.
+up fn Counter.free[K](c: *Counter[K]) {
+    c.map.free()
+    c.total = 0
+}
+
+/// Forget every count and keep the memory.
+up fn Counter.clear[K](c: *Counter[K]) {
+    c.map.clear()
+    c.total = 0
+}
+
+/// How many different values were counted.
+up fn Counter.len[K](c: *Counter[K]) -> i64 { return c.map.len() }
+
+/// All the counts together.
+up fn Counter.total[K](c: *Counter[K]) -> i64 { return c.total }
+
+/// How many times `key` was counted; 0 where it was not.
+up fn Counter.count[K](c: *Counter[K], key: K) -> i64 {
+    let n = c.map.get(key)
+    return if n == null { 0 } else { n }
+}
+
+/// `key`'s part of the total, from 0 to 1; 0 where nothing was counted.
+up fn Counter.share[K](c: *Counter[K], key: K) -> f64 {
+    return if c.total == 0 { 0.0 } else { c.count(key) as f64 / c.total as f64 }
+}
+
+/// Count `key` `n` times more. An `n` below 0 stops the program: `take` counts down.
+up fn Counter.add[K](c: *Counter[K], key: K, n: i64) {
+    assert(n >= 0)
+    if n == 0 { return }
+    c.map.get_or_insert(key, 0).* += n
+    c.total += n
+}
+
+/// Count `key` down by `n`, or by all there is where that is less: by how many it went. At 0 the value
+/// is no longer there, at the cost of the values first seen after it.
+up fn Counter.take[K](c: *Counter[K], key: K, n: i64) -> i64 {
+    assert(n >= 0)
+    let held = c.map.get_ptr(key)
+    if held == null { return 0 }
+    let gone = if n < held.* { n } else { held.* }
+    held.* -= gone
+    if held.* == 0 { let _ = c.map.remove_in_order(key) }
+    c.total -= gone
+    return gone
+}
+
+/// Add every count of `other`.
+up fn Counter.join[K](c: *Counter[K], other: *Counter[K]) {
+    let row = other.map.entries()
+    loop i in 0..row.len { c.add(row[i].key, row[i].value) }
+}
+
+/// The values and their counts, a slice in the order they were first seen: a view, to read and not to
+/// change, which ends when a value is first counted or no longer there.
+up fn Counter.entries[K](c: *Counter[K]) -> []map.Entry[K, i64] { return c.map.entries() }
+
+// A value's count and its place in the order seen.
+type Seen = { count: i64, at: i64 }
+
+fn more_seen(a: Seen, b: Seen) -> i64 { return if a.count != b.count { b.count - a.count } else { a.at - b.at } }
+
+/// The `n` values counted most, the most first, and of two counted alike the one first seen: all of
+/// them where there are no more than `n`. They are found without sorting the rest. The caller frees
+/// the result.
+up fn Counter.most[K](c: *Counter[K], n: i64, alloc: mem.Allocator) -> vec.Vec[map.Entry[K, i64]] {
+    let row = c.map.entries()
+    let wanted = if n < 0 { 0 } else if n < row.len { n } else { row.len }
+    var out = vec.Vec.with_capacity[map.Entry[K, i64]](alloc, wanted)
+    if wanted == 0 { return out }
+    // Twice as many as are wanted are held, and cut back to the best of them when there are no more
+    // places; after that, what is not above the last of those is passed over.
+    var seen = vec.Vec.with_capacity[Seen](alloc, wanted * 2)
+    defer seen.free()
+    var least: i64 = 0
+    loop i in 0..row.len {
+        if row[i].value > least {
+            seen.push(Seen { count: row[i].value, at: i })
+            if seen.len == wanted * 2 {
+                least = select.smallest(seen.slice(), wanted, more_seen)[wanted - 1].count
+                seen.truncate(wanted)
+            }
+        }
+    }
+    let first = select.smallest(seen.slice(), wanted, more_seen)
+    loop i in 0..first.len { out.push(row[first[i].at]) }
+    return out
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test "words are counted, and the most common given first" {
+    var c = Counter.new[str](&testing.alloc)
+    defer c.free()
+    let words = ["the", "cat", "and", "the", "dog", "and", "the", "owl"]
+    loop w in words[..] { c.add(w, 1) }
+    assert(c.len() == 5 && c.total() == 8 && c.count("the") == 3 && c.count("fox") == 0)
+    assert(c.share("and") == 0.25 && c.share("fox") == 0.0)
+    var few = c.most(3, &testing.alloc)
+    defer few.free()
+    // "cat", "dog" and "owl" are alike: the one first seen is given.
+    let f = few.slice()
+    assert(f.len == 3 && f[0].key == "the" && f[0].value == 3 && f[1].key == "and" && f[2].key == "cat")
+    var all = c.most(99, &testing.alloc)
+    defer all.free()
+    assert(all.len == 5 && all.slice()[4].key == "owl")
+    var none = c.most(0, &testing.alloc)
+    defer none.free()
+    assert(none.len == 0)
+}
+
+test "counts are taken away and joined" {
+    var a = Counter.new[i64](&testing.alloc)
+    defer a.free()
+    var b = Counter.new[i64](&testing.alloc)
+    defer b.free()
+    a.add(5, 3)
+    a.add(7, 2)
+    a.add(9, 0)
+    a.add(8, 1)
+    assert(a.len() == 3 && a.take(7, 5) == 2 && a.take(7, 1) == 0 && a.take(5, 1) == 1)
+    assert(a.total() == 3 && a.count(5) == 2 && a.count(7) == 0)
+    let row = a.entries()
+    assert(row.len == 2 && row[0].key == 5 && row[1].key == 8)
+    b.add(8, 4)
+    b.add(1, 1)
+    b.join(&a)
+    assert(b.total() == 8 && b.count(8) == 5 && b.count(5) == 2 && b.len() == 3)
+    b.join(&b)
+    assert(b.total() == 16 && b.count(8) == 10)
+    b.clear()
+    assert(b.total() == 0 && b.len() == 0 && b.share(8) == 0.0)
+}
+
+test "the most common of many are those a full count gives" {
+    var c = Counter.new[i64](&testing.alloc)
+    defer c.free()
+    // Value i is seen i times in all, over 40 rounds in another order each.
+    loop round in 0..40 { loop i in 0..500 {
+        let v = (i * 7 + round * 13) % 500
+        c.add(v, if round == 0 { v % 40 } else if v / 40 >= round { 40 } else { 0 })
+    } }
+    var top = c.most(20, &testing.alloc)
+    defer top.free()
+    // Exactly `i` of all come before the one given at place `i`: more often counted, or as often and
+    // seen sooner.
+    let row = c.entries()
+    loop i in 0..20 {
+        let e = top.slice()[i]
+        let at = c.map.index_of(e.key)
+        var before: i64 = 0
+        loop k, r in row { if at != null && (r.value > e.value || (r.value == e.value && k < at)) { before += 1 } }
+        assert(at != null && row[at].value == e.value && before == i)
+    }
+}

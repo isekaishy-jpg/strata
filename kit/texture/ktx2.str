@@ -1,0 +1,326 @@
+//! KTX2 files (Khronos), as glTF and engines carry textures: plain, packed or BC pixels, as they are
+//! or packed with Zstandard or zlib, and both kinds of Basis Universal.
+use std.mem
+use kit.compress.zlib
+use kit.compress.zstd
+use kit.media.raster
+use kit.texture.basis.etc1s
+use kit.texture.basis.uastc
+use kit.texture.pixels
+
+up type Ktx2Err =
+    | BadHeader
+    | Truncated
+    | Corrupt
+    /// ASTC, ETC2, volumes, video and the like.
+    | Unsupported
+    | NoMemory
+
+fn number(b: []u8, at: i64, n: i64) -> i64 {
+    var v: i64 = 0
+    loop k in 0..n { v = v | (b[at + k] as i64 << (k * 8)) }
+    return v
+}
+
+/// A VkFormat, as DDS names the same pixels or as they are.
+fn layout(n: i64) -> ?pixels.Layout {
+    let same: [41][2]i64 = [
+        [4, 85], [9, 61], [10, 63], [15, 61], [16, 49], [17, 51], [22, 49], [37, 28], [38, 31], [43, 29], [44, 87], [50, 91],
+        [64, 24], [70, 56], [71, 58], [76, 54], [77, 35], [78, 37], [83, 34], [91, 11], [92, 13], [97, 10], [100, 41], [103, 16],
+        [106, 6], [109, 2], [133, 71], [134, 72], [135, 74], [136, 75], [137, 77], [138, 78], [139, 80], [140, 81],
+        [141, 83], [142, 84], [143, 95], [144, 96], [145, 98], [146, 99], [8, 86],
+    ]
+    if n == 23 || n == 29 { return pixels.samples(3, raster.Depth.U8, false) }
+    if n == 24 { return pixels.samples(3, raster.Depth.U8, true) }
+    if n == 30 || n == 36 { return pixels.fields(3, 3, 0xff0000, 0xff00, 0xff, 0) }
+    if n == 84 { return pixels.samples(3, raster.Depth.U16, false) }
+    if n == 85 { return pixels.samples(3, raster.Depth.U16, true) }
+    if n == 90 { return pixels.samples(3, raster.Depth.F16, false) }
+    // The same 16 or 32 bits with the fields in another order.
+    if n == 2 { return pixels.fields(2, 4, 0xf000, 0xf00, 0xf0, 0xf) }
+    if n == 3 { return pixels.fields(2, 4, 0xf0, 0xf00, 0xf000, 0xf) }
+    if n == 5 { return pixels.fields(2, 3, 0x1f, 0x7e0, 0xf800, 0) }
+    if n == 6 { return pixels.fields(2, 4, 0xf800, 0x7c0, 0x3e, 1) }
+    if n == 7 { return pixels.fields(2, 4, 0x3e, 0x7c0, 0xf800, 1) }
+    if n == 131 || n == 132 { return pixels.Layout { block: 1, solid: true } }
+    if n == 58 { return pixels.fields(4, 4, 0x3ff00000, 0xffc00, 0x3ff, 0xc0000000) }
+    loop i in 0..same.len { if same[i][0] == n { return pixels.modern(same[i][1]) } }
+    return null
+}
+
+/// What the file says of itself under `key`, up to the zero that ends it.
+fn said(b: []u8, key: str) -> ?str {
+    var at = number(b, 56, 4)
+    let end = at + number(b, 60, 4)
+    if end > b.len { return null }
+    loop at + 4 <= end {
+        let n = number(b, at, 4)
+        at += 4
+        if n > end - at { return null }
+        if n > key.len && b[at..at + key.len] as str == key && b[at + key.len] == 0 {
+            var last = at + n
+            loop i in at + key.len + 1..at + n { if b[i] == 0 { last = i break } }
+            return b[at + key.len + 1..last] as str
+        }
+        at += (n + 3) / 4 * 4
+    }
+    return null
+}
+
+fn swap(p: ^u8, q: ^u8, n: i64) { loop i in 0..n { let v = p[i] p[i] = q[i] q[i] = v } }
+
+/// Turn a picture that starts at its right or its bottom.
+fn turn(r: *raster.Raster, right: bool, bottom: bool) {
+    let row = r.stride()
+    let each = r.channels * r.depth.bytes()
+    if bottom { loop y in 0..r.height / 2 { swap(^r.data[y * row], ^r.data[(r.height - 1 - y) * row], row) } }
+    if right { loop y in 0..r.height { loop x in 0..r.width / 2 { swap(^r.data[y * row + x * each], ^r.data[y * row + (r.width - 1 - x) * each], each) } } }
+}
+
+/// Put channels where the file says they belong: four of "rgba01".
+fn place(r: raster.Raster, order: str, alloc: mem.Allocator) -> ?raster.Raster {
+    if order.len != 4 { return r }
+    var from: [4]i64 = [0; 4]
+    var plain = true
+    loop c in 0..4 {
+        let k = order[c]
+        from[c] = if k == 'r' { 0 } else if k == 'g' { 1 } else if k == 'b' { 2 } else if k == 'a' { 3 } else if k == '0' { 4 } else if k == '1' { 5 } else { -1 }
+        if from[c] < 0 { return r }
+        // A channel there is not is black, and alpha is solid.
+        if from[c] < 4 && from[c] >= r.channels { from[c] = if from[c] == 3 { 5 } else { 4 } }
+        if c < r.channels && from[c] != c { plain = false }
+    }
+    // Grey that is told to be grey stays one channel.
+    if plain || (r.channels == 1 && from[0] == 0 && from[3] == 5) { return r }
+    let channels: i64 = if from[3] == 5 { 3 } else { 4 }
+    let each = r.depth.bytes()
+    let n = r.width * r.height * channels * each
+    let memory = mem.try_alloc_bytes(alloc, n)
+    if memory == null { return null }
+    let out: ^u8 = memory
+    loop i in 0..r.width * r.height {
+        loop c in 0..channels {
+            let q = ^out[(i * channels + c) * each]
+            if from[c] < 4 { mem.copy_bytes(q, ^r.data[(i * r.channels + from[c]) * each], each) } else { raster.store(q, r.depth, if from[c] == 5 { 1.0 } else { 0.0 }) }
+        }
+    }
+    return raster.Raster { width: r.width, height: r.height, channels, depth: r.depth, data: out[0..n] }
+}
+
+fn marked(b: []u8) -> bool {
+    let mark: [12]u8 = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 13, 10, 26, 10]
+    if b.len < 104 { return false }
+    loop i in 0..12 { if b[i] != mark[i] { return false } }
+    return true
+}
+
+/// The bytes of the first level, unpacked if they were packed. `least` are needed.
+fn level(b: []u8, least: i64, alloc: mem.Allocator) -> []u8 ! Ktx2Err {
+    let packing = number(b, 44, 4)
+    let from = number(b, 80, 8)
+    let size = number(b, 88, 8)
+    let full = number(b, 96, 8)
+    if from < 0 || size < 0 || full < 0 || from > b.len || size > b.len - from { return err(Ktx2Err.Truncated) }
+    var data = b[from..from + size]
+    if packing == 2 || packing == 3 {
+        // Layers and sides come together, and more than 2 GB of them is no texture map.
+        if full > 0x7fffffff || full < least { return err(Ktx2Err.Corrupt) }
+        if packing == 2 {
+            data = zstd.decode(data, full, alloc) catch |e| { return err(if e == zstd.ZstdErr.NoMemory { Ktx2Err.NoMemory } else { Ktx2Err.Corrupt }) }
+        } else {
+            let v = zlib.decompress_exact(data, full, alloc) catch { return err(Ktx2Err.Corrupt) }
+            data = v.ptr[0..v.len]
+        }
+        if data.len != full { return err(Ktx2Err.Corrupt) }
+    }
+    if data.len < least { return err(Ktx2Err.Truncated) }
+    return ok(data)
+}
+
+/// Keep what channels a picture of `have` has: grey, grey and alpha, red and green, or without an alpha
+/// that is not there. The rows are made shorter where they are.
+fn keep(p: ^u8, have: i64, n: i64, from: [4]i64, channels: i64) {
+    loop i in 0..n { loop c in 0..channels { p[i * channels + c] = p[i * have + from[c]] } }
+}
+
+/// Both kinds of Basis Universal. The data format descriptor tells what their channels stand for.
+fn basis(b: []u8, w: i64, h: i64, alloc: mem.Allocator) -> raster.Raster ! Ktx2Err {
+    let packing = number(b, 44, 4)
+    let about = number(b, 48, 4)
+    if about + 44 > b.len { return err(Ktx2Err.BadHeader) }
+    let model = b[about + 12] as i64
+    var scratch = mem.Arena.new(&mem.heap)
+    defer scratch.destroy()
+    let memory = mem.try_alloc_bytes(alloc, w * h * 4)
+    if memory == null { return err(Ktx2Err.NoMemory) }
+    let out: ^u8 = memory
+    // The channels of the first sample, and of the second if there is one.
+    let kind = b[about + 31] as i64 & 15
+    var channels: i64 = 4
+    var from: [4]i64 = [0, 1, 2, 3]
+    if model == 166 {
+        if packing != 0 && packing != 2 && packing != 3 { return err(Ktx2Err.Unsupported) }
+        let across = (w + 3) / 4
+        let data = try level(b, across * ((h + 3) / 4) * 16, &scratch)
+        var px: [64]u8 = [0; 64]
+        loop by in 0..(h + 3) / 4 {
+            loop bx in 0..across {
+                if !uastc.decode(^data.ptr[(by * across + bx) * 16], ^px[0]) { return err(Ktx2Err.Corrupt) }
+                let wide = if w - bx * 4 < 4 { w - bx * 4 } else { 4 }
+                loop y in 0..(if h - by * 4 < 4 { h - by * 4 } else { 4 }) { mem.copy_bytes(^out[((by * 4 + y) * w + bx * 4) * 4], ^px[y * 16], wide * 4) }
+            }
+        }
+        if kind == 0 { channels = 3 } else if kind == 4 { channels = 1 } else if kind == 5 { channels = 2 from = [0, 3, 0, 0] } else if kind == 6 { channels = 2 }
+    } else if model == 163 && packing == 1 {
+        let data = try level(b, 0, &scratch)
+        // The books of all pictures, after where the parts of each picture are.
+        let shared = number(b, 64, 8)
+        let size = number(b, 72, 8)
+        if shared < 0 || size < 40 || shared > b.len || size > b.len - shared { return err(Ktx2Err.Truncated) }
+        let g = b[shared..shared + size]
+        let layers = if number(b, 32, 4) == 0 { 1 } else { number(b, 32, 4) }
+        let levels = if number(b, 40, 4) == 0 { 1 } else { number(b, 40, 4) }
+        if layers > 65536 || levels > 16 || number(b, 36, 4) > 6 { return err(Ktx2Err.BadHeader) }
+        var at = 20 + layers * levels * number(b, 36, 4) * 20
+        var parts: [3][]u8 = [g[0..0]; 3]
+        loop i in 0..3 {
+            let n = number(g, 4 + i * 4, 4)
+            if at > size || n > size - at { return err(Ktx2Err.Truncated) }
+            parts[i] = g[at..at + n]
+            at += n
+        }
+        let made = etc1s.read(number(g, 0, 2), number(g, 2, 2), parts[0], parts[1], parts[2], &scratch)
+        if made == null { return err(Ktx2Err.Corrupt) }
+        var books = made
+        let first = number(g, 24, 4)
+        let count = number(g, 28, 4)
+        let second = number(g, 32, 4)
+        let more = number(g, 36, 4)
+        if first > data.len || count > data.len - first || second > data.len || more > data.len - second { return err(Ktx2Err.Truncated) }
+        if !etc1s.picture(&books, data[first..first + count], w, h, out, 4, 0, 3, &scratch) { return err(Ktx2Err.Corrupt) }
+        if more > 0 && !etc1s.picture(&books, data[second..second + more], w, h, out, 4, 3, 1, &scratch) { return err(Ktx2Err.Corrupt) }
+        if kind == 3 { channels = if more > 0 { 2 } else { 1 } from = [0, 3, 0, 0] } else if more == 0 { channels = 3 }
+    } else { return err(Ktx2Err.Unsupported) }
+    if channels == 4 {
+        var solid = true
+        loop i in 0..w * h { if out[i * 4 + 3] != 255 { solid = false break } }
+        if solid { channels = 3 }
+    }
+    if channels < 4 { keep(out, 4, w * h, from, channels) }
+    return ok(raster.Raster { width: w, height: h, channels, depth: raster.Depth.U8, data: out[0..w * h * channels] })
+}
+
+/// The largest level of the first picture, turned the usual way up. Samples come as `pixels.read` gives
+/// them, and Basis pictures in 8 bits.
+up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! Ktx2Err {
+    if !marked(b) { return err(Ktx2Err.BadHeader) }
+    let format = number(b, 12, 4)
+    let w = number(b, 20, 4)
+    let h = if number(b, 24, 4) == 0 { 1 } else { number(b, 24, 4) }
+    if w < 1 || w > 16384 || h > 16384 { return err(Ktx2Err.BadHeader) }
+    if number(b, 28, 4) > 0 { return err(Ktx2Err.Unsupported) }
+    var r = raster.Raster { width: w, height: h, channels: 0, depth: raster.Depth.U8, data: b[0..0] }
+    if format == 0 {
+        r = try basis(b, w, h, alloc)
+    } else {
+        let found = layout(format)
+        if found == null || number(b, 44, 4) > 3 || number(b, 44, 4) == 1 { return err(Ktx2Err.Unsupported) }
+        var l = found
+        var scratch = mem.Arena.new(&mem.heap)
+        defer scratch.destroy()
+        r = pixels.read(l, try level(b, pixels.extent(&l, w, h), &scratch), 0, w, h, alloc) catch |e| { return err(if e == pixels.PixelErr.NoMemory { Ktx2Err.NoMemory } else { Ktx2Err.Truncated }) }
+    }
+    let way = said(b, "KTXorientation")
+    if way != null && way.len >= 2 { turn(&r, way[0] == 'l', way[1] == 'u') }
+    let order = said(b, "KTXswizzle")
+    if order != null {
+        let placed = place(r, order, alloc)
+        if placed == null { return err(Ktx2Err.NoMemory) }
+        r = placed
+    }
+    return ok(r)
+}
+
+test "a picture upside down, with its channels moved, and no change is a fault" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    // Three by two, two channels: grey and alpha, from the bottom up.
+    let b = mem.alloc_bytes(&arena, 200)
+    mem.zero_bytes(b, 200)
+    let mark: [12]u8 = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 13, 10, 26, 10]
+    mem.copy_bytes(b, ^mark[0], 12)
+    b[12] = 16
+    b[16] = 1
+    b[20] = 3
+    b[24] = 2
+    b[36] = 1
+    b[40] = 1
+    b[56] = 104
+    b[60] = 44
+    b[80] = 160
+    b[88] = 12
+    b[96] = 12
+    b[104] = 18
+    let way = "KTXorientation\0ru\0"
+    mem.copy_bytes(^b[108], way.ptr, 18)
+    b[128] = 16
+    let order = "KTXswizzle\0rrrg\0"
+    mem.copy_bytes(^b[132], order.ptr, 16)
+    loop i in 0..12 { b[160 + i] = (i * 10) as u8 }
+    let r = decode(b[0..172], &arena) catch { panic("decode") }
+    assert(r.width == 3 && r.height == 2 && r.channels == 4)
+    assert(r.data[0] == 60 && r.data[2] == 60 && r.data[3] == 70 && r.data[4] == 80 && r.data[12] == 0 && r.data[15] == 10)
+    let copy_ = mem.alloc_bytes(&arena, 172)
+    var scratch = mem.Arena.new(&mem.heap)
+    defer scratch.destroy()
+    loop i in 0..172 {
+        loop bit in 0..8 {
+            mem.copy_bytes(copy_, b, 172)
+            copy_[i] = b[i] ^ (1 as u8 << (bit as u8))
+            _ = decode(copy_[0..172], &scratch) catch { continue }
+        }
+        scratch.reset()
+    }
+    loop n in 0..171 { _ = decode(b[0..n], &scratch) catch { continue } panic("a cut file was taken") }
+}
+
+/// Seven by five pixels with transparency, by Khronos's encoder.
+test let ETC1S: [436]u8 = [
+    171, 75, 84, 88, 32, 50, 48, 187, 13, 10, 26, 10, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 5, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 104, 0, 0, 0, 60, 0, 0, 0, 164, 0, 0, 0, 96, 0, 0,
+    0, 8, 1, 0, 0, 0, 0, 0, 0, 167, 0, 0, 0, 0, 0, 0, 0, 175, 1, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 0, 2, 0, 56, 0, 163, 1, 2, 0, 3, 3, 0, 0, 8, 8, 0, 0, 0,
+    0, 0, 0, 0, 0, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 64, 0, 63, 15, 0, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 44, 0, 0, 0, 75, 84, 88, 119, 114, 105, 116, 101, 114, 0, 107, 116, 120, 32, 99,
+    114, 101, 97, 116, 101, 32, 118, 52, 46, 52, 46, 50, 32, 47, 32, 108, 105, 98, 107, 116, 120, 32, 118,
+    52, 46, 52, 46, 50, 0, 42, 0, 0, 0, 75, 84, 88, 119, 114, 105, 116, 101, 114, 83, 99, 80, 97, 114, 97,
+    109, 115, 0, 45, 45, 99, 108, 101, 118, 101, 108, 32, 50, 32, 45, 45, 113, 108, 101, 118, 101, 108, 32,
+    50, 53, 53, 0, 0, 0, 0, 0, 0, 0, 6, 0, 7, 0, 53, 0, 0, 0, 29, 0, 0, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 13, 64, 20, 0, 1, 0, 0, 0, 136, 184, 34, 128, 56, 0,
+    2, 0, 0, 64, 176, 212, 200, 57, 15, 32, 106, 192, 0, 0, 0, 32, 104, 234, 9, 22, 10, 8, 64, 20, 0, 0, 0,
+    0, 64, 136, 26, 48, 151, 133, 59, 215, 6, 63, 0, 76, 85, 85, 81, 81, 85, 69, 69, 37, 37, 37, 37, 45, 45,
+    45, 45, 37, 39, 39, 39, 167, 167, 167, 39, 21, 23, 23, 23, 7, 0, 193, 68, 0, 0, 0, 0, 0, 0, 146, 234,
+    191, 66, 1, 48, 1, 64, 0, 0, 0, 0, 2, 185, 160, 0, 15, 18, 4, 0, 0, 0, 225, 71, 49, 0, 152, 0, 0, 0, 0,
+    0, 0, 64, 0, 1, 27, 40, 1, 182, 156,
+]
+
+test "an ETC1S picture, as Khronos's own decoder has it, and no change is a fault" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let r = decode(ETC1S[..], &arena) catch { panic("decode") }
+    assert(r.width == 7 && r.height == 5 && r.channels == 4)
+    var h: u32 = 0x811c9dc5
+    loop i in 0..140 { h = (h ^ r.data[i] as u32) *% 0x01000193 }
+    assert(h == 2459068176)
+    let copy_ = mem.alloc_bytes(&mem.heap, ETC1S.len)
+    loop i in 12..ETC1S.len {
+        loop bit in 0..8 {
+            // Larger pictures are only slower.
+            if i < 28 && i > 19 && bit > 3 { continue }
+            mem.copy_bytes(copy_, ^ETC1S[0], ETC1S.len)
+            copy_[i] = copy_[i] ^ (1 as u8 << (bit as u8))
+            _ = decode(copy_[0..ETC1S.len], &arena) catch { continue }
+        }
+        arena.reset()
+    }
+}

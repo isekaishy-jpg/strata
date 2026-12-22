@@ -78,9 +78,6 @@ FUNCTIONS = [
     ("log1p_f32", 32, 1, [(-0.5, 0.5)]),
     ("cbrt_f32", 32, 1, [("bits", -149, 127)]),
     ("hypot_f32", 32, 2, [((-10.0, 10.0), (-10.0, 10.0))]),
-    ("fast_sin", 64, 1, [(-10.0, 10.0), (-1.0e5, 1.0e5)]),
-    ("fast_cos", 64, 1, [(-10.0, 10.0), (-1.0e5, 1.0e5)]),
-    ("fast_tan", 64, 1, [(-10.0, 10.0), (-1.0e5, 1.0e5)]),
     ("fast_atan", 64, 1, [(-2.0, 2.0), ("bits", -60, 1023)]),
     ("fma_f32", 32, 3, [((-10.0, 10.0), (-10.0, 10.0), (-10.0, 10.0)), (("bits", -60, 60), ("bits", -60, 60), ("bits", -120, 120))]),
 ]
@@ -92,7 +89,7 @@ CRT_ARGS = {"pow": 2, "atan2": 2, "_hypot": 2}
 
 
 def callee(name):
-    """The function a row measures: one name for `f32` and `f64` alike (MATH.md, decision 8), the
+    """The function a row measures: one name for `f32` and `f64` alike, the
     row's label saying which."""
     return {"pow_f64": "pow", "pow_f32": "pow"}.get(name, name[:-4] if name.endswith("_f32") else name)
 

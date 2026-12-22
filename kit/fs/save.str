@@ -9,9 +9,9 @@
 //!   first. The lock file stays, empty: removing it could let two programs hold two files.
 
 use std.mem
+use std.utf8
 test use std.fs
 test use std.path as paths
-test use std.str
 test use std.testing
 
 extern "kernel32.dll" fn CreateFileW(name: ?^u16, access: u32, share: u32, security: ?*u8, disposition: u32, flags: u32, template: ?*u8) -> ?*u8
@@ -67,28 +67,20 @@ fn valid(h: ?*u8) -> bool {
     return h != null && h as u64 != 0xFFFF_FFFF_FFFF_FFFF
 }
 
-// Suffixes are internal ASCII constants. One UTF-16 unit per input byte
-// bounds the allocation, including when the source contains surrogate pairs.
+// Suffixes are internal ASCII constants. The path is asked for with its suffix, which may make it one
+// longer than Windows takes as it is written.
 fn named(path: str, suffix: str) -> ?^u16 {
     if path.len == 0 || path.len > 131068 { return null }
-    let plain = mem.wide_temp(path)
-    defer mem.free_temp(plain as ?^u8)
-    if plain == null { return null }
-    var len: i64 = 0
-    loop plain[len] != 0 { len += 1 }
-    if len + suffix.len >= 32767 { return null }
-    let n = path.len + suffix.len + 1
-    let buf = mem.heap.alloc((2 * n) as u64, 2)
-    if buf == null { return null }
-    let wide = buf as ^u16
-    loop i in 0..len { wide[i] = plain[i] }
-    loop i in 0..suffix.len { wide[len + i] = suffix[i] as u16 }
-    wide[len + suffix.len] = 0
-    return wide
+    let n = path.len + suffix.len
+    let whole = mem.alloc_temp(n)
+    defer mem.free_temp(whole)
+    mem.copy_bytes(whole, path.ptr, path.len)
+    mem.copy_bytes(^whole[path.len], suffix.ptr, suffix.len)
+    return utf8.wide_path(whole[0..n] as str)
 }
 
-fn release(name: ?^u16, path: str, suffix: str) {
-    if name != null { mem.heap.free(name as ^u8, (2 * (path.len + suffix.len + 1)) as u64, 2) }
+fn release(name: ?^u16) {
+    mem.free_temp(name as ?^u8)
 }
 
 fn write_all(h: ?*u8, data: []u8) -> bool {
@@ -131,12 +123,12 @@ fn reserve(temp: ^u16, recovery: bool) -> *u8 ! SaveErr {
 
 fn publish(path: str, data: []u8, keep_backup: bool, fresh: bool, recovery: bool) -> void ! SaveErr {
     let target = named(path, "")
-    defer release(target, path, "")
+    defer release(target)
     let suffix = if recovery { ".recover-0000" } else { ".saving" }
     let temp = named(path, suffix)
-    defer release(temp, path, suffix)
+    defer release(temp)
     let backup: ?^u16 = if keep_backup { named(path, ".bak") } else { null }
-    defer release(backup, path, ".bak")
+    defer release(backup)
     if target == null || temp == null || (keep_backup && backup == null) {
         return err(SaveErr.NoMemory)
     }
@@ -187,7 +179,7 @@ up fn save(path: str, data: []u8, keep_backup: bool) -> void ! SaveErr {
 /// An interrupted recovery never reuses or overwrites prior scratch files.
 up fn recover(path: str, data: []u8, fresh: bool, keep_backup: bool) -> void ! SaveErr {
     let stage = named(path, ".saving")
-    defer release(stage, path, ".saving")
+    defer release(stage)
     if stage == null { return err(SaveErr.NoMemory) }
     let attrs = GetFileAttributesW(stage)
     if attrs == INVALID_ATTRIBUTES || (attrs & 0x410) != 0 { return err(SaveErr.ReplaceFailed) }
@@ -199,16 +191,16 @@ up fn leftover(path: str) -> bool {
     let name = named(path, ".saving")
     if name == null { return false }
     let found = GetFileAttributesW(name) != INVALID_ATTRIBUTES
-    release(name, path, ".saving")
+    release(name)
     return found
 }
 
 // Never request replacement, even if another recovery takes a name first.
 fn archive_file(path: str, source: str, suffix: str) -> i64 ! SaveErr {
     let stage = named(path, source)
-    defer release(stage, path, source)
+    defer release(stage)
     let dest = named(path, suffix)
-    defer release(dest, path, suffix)
+    defer release(dest)
     if stage == null || dest == null { return err(SaveErr.NoMemory) }
     let attrs = GetFileAttributesW(stage)
     // Reject directories and reparse points.
@@ -243,7 +235,7 @@ up fn clean(path: str) -> bool {
     let name = named(path, ".saving")
     if name == null { return false }
     let removed = DeleteFileW(name) != 0
-    release(name, path, ".saving")
+    release(name)
     return removed
 }
 
@@ -252,7 +244,7 @@ fn lock_with(path: str, flags: u32) -> Lock ! SaveErr {
     if name == null { return err(SaveErr.NoMemory) }
     // Shared, so each program can open it and the lock alone decides who holds it.
     let h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 3, null, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, null)
-    release(name, path, ".lock")
+    release(name)
     if !valid(h) { return err(SaveErr.LockFailed) }
     // The OVERLAPPED gives the range's start, 0; the handle is not one for overlapped I/O, so
     // the call returns once it holds the lock, or at once when told to fail.
@@ -293,13 +285,13 @@ test fn in_dir(a: *mem.Arena, name: str) -> str {
 }
 
 test fn read(a: *mem.Arena, path: str) -> str {
-    return fs.read_file(path, a) catch { return "(none)" }
+    return fs.read_text(path, a) catch { return "(none)" }
 }
 
 test fn attributes(path: str, suffix: str) -> u32 {
     let name = named(path, suffix)
     let a = GetFileAttributesW(name)
-    release(name, path, suffix)
+    release(name)
     return a
 }
 
@@ -308,7 +300,7 @@ test "a name with half a surrogate pair is saved as fs has it, and what is no na
     defer arena.destroy()
     let p = in_dir(&arena, "half\xED\xA0\x80.txt")
     save(p, "kept", false) catch { assert(false) }
-    assert(str.eq(read(&arena, p), "kept") && !leftover(p))
+    assert(read(&arena, p) == "kept" && !leftover(p))
     var refused = 0
     save(in_dir(&arena, "bad\xFF.txt"), "x", false) catch { refused += 1 }
     save(in_dir(&arena, "a\x00b"), "x", false) catch { refused += 1 }
@@ -323,9 +315,9 @@ test "a new file is saved, and an old one replaced, with nothing left beside it"
     var refused = false
     create(p, "clobber") catch |e| { refused = e == SaveErr.Busy }
     assert(refused && !leftover(p))
-    assert(str.eq(read(&arena, p), "first"))
+    assert(read(&arena, p) == "first")
     save(p, "second, longer than the first", false) catch { assert(false) }
-    assert(str.eq(read(&arena, p), "second, longer than the first"))
+    assert(read(&arena, p) == "second, longer than the first")
     assert(!leftover(p))
     assert(attributes(p, ".bak") == INVALID_ATTRIBUTES)
 }
@@ -336,9 +328,9 @@ test "the version replaced is kept when asked" {
     let p = in_dir(&arena, "project.txt")
     save(p, "version one", false) catch { assert(false) }
     save(p, "version two", true) catch { assert(false) }
-    assert(str.eq(read(&arena, p), "version two"))
+    assert(read(&arena, p) == "version two")
     let bak = in_dir(&arena, "project.txt.bak")
-    assert(str.eq(read(&arena, bak), "version one"))
+    assert(read(&arena, bak) == "version one")
     // A file saved for the first time has no version to keep.
     let fresh = in_dir(&arena, "fresh.txt")
     save(fresh, "new", true) catch { assert(false) }
@@ -352,10 +344,10 @@ test "the file keeps its attributes when replaced" {
     save(p, "a", false) catch { assert(false) }
     let name = named(p, "")
     assert(SetFileAttributesW(name, 0x2) != 0)
-    release(name, p, "")
+    release(name)
     save(p, "b", false) catch { assert(false) }
     assert((attributes(p, "") & 0x2) != 0)
-    assert(str.eq(read(&arena, p), "b"))
+    assert(read(&arena, p) == "b")
 }
 
 test "a leftover blocks publication until recovery" {
@@ -367,31 +359,31 @@ test "a leftover blocks publication until recovery" {
     let partial = in_dir(&arena, "save.dat.saving")
     let _ = fs.write_file(partial, "the next sa") catch { -1 }
     assert(leftover(p))
-    assert(str.eq(read(&arena, p), "the last good save"))
+    assert(read(&arena, p) == "the last good save")
     assert(clean(p))
     assert(!leftover(p) && !clean(p))
     // Only explicit recovery may discard an abandoned candidate.
     let _ = fs.write_file(partial, "stale") catch { -1 }
     var busy = false
     save(p, "overwrite", false) catch |e| { busy = e == SaveErr.Busy }
-    assert(busy && str.eq(read(&arena, partial), "stale") && str.eq(read(&arena, p), "the last good save"))
+    assert(busy && read(&arena, partial) == "stale" && read(&arena, p) == "the last good save")
     let prior = in_dir(&arena, "save.dat.recover-0001")
     let _ = fs.write_file(prior, "prior scratch") catch { -1 }
     var refused = false
     recover(p, "unexpected", true, false) catch |e| { refused = e == SaveErr.Busy }
-    assert(refused && str.eq(read(&arena, p), "the last good save") && str.eq(read(&arena, partial), "stale"))
+    assert(refused && read(&arena, p) == "the last good save" && read(&arena, partial) == "stale")
     recover(p, "reviewed", false, true) catch { assert(false) }
-    assert(str.eq(read(&arena, p), "reviewed") && str.eq(read(&arena, in_dir(&arena, "save.dat.bak")), "the last good save"))
-    assert(str.eq(read(&arena, prior), "prior scratch") && attributes(p, ".recover-0002") == INVALID_ATTRIBUTES)
-    assert(leftover(p) && str.eq(read(&arena, partial), "stale"))
+    assert(read(&arena, p) == "reviewed" && read(&arena, in_dir(&arena, "save.dat.bak")) == "the last good save")
+    assert(read(&arena, prior) == "prior scratch" && attributes(p, ".recover-0002") == INVALID_ATTRIBUTES)
+    assert(leftover(p) && read(&arena, partial) == "stale")
     let first = in_dir(&arena, "save.dat.interrupted-0001")
     let _ = fs.write_file(first, "prior") catch { -1 }
     let index = archive(p) catch { -1 }
-    assert(index == 2 && !leftover(p) && str.eq(read(&arena, first), "prior"))
-    assert(str.eq(read(&arena, in_dir(&arena, "save.dat.interrupted-0002")), "stale"))
-    assert(str.eq(read(&arena, p), "reviewed"))
+    assert(index == 2 && !leftover(p) && read(&arena, first) == "prior")
+    assert(read(&arena, in_dir(&arena, "save.dat.interrupted-0002")) == "stale")
+    assert(read(&arena, p) == "reviewed")
     save(p, "the next save", false) catch { assert(false) }
-    assert(str.eq(read(&arena, p), "the next save"))
+    assert(read(&arena, p) == "the next save")
     assert(!leftover(p))
 }
 
@@ -403,7 +395,7 @@ test "a file another program holds open is not replaced, and nothing is left bes
     let name = named(p, "")
     // Opened as a program that shares it with no one would.
     let h = CreateFileW(name, GENERIC_READ, 0, null, 3, FILE_ATTRIBUTE_NORMAL, null)
-    release(name, p, "")
+    release(name)
     assert(valid(h))
     var refused = false
     save(p, "lost", false) catch |e| { refused = e == SaveErr.Busy }
@@ -412,9 +404,9 @@ test "a file another program holds open is not replaced, and nothing is left bes
     var blocked = false
     recover(p, "candidate", false, false) catch |e| { blocked = e == SaveErr.Busy }
     CloseHandle(h)
-    assert(refused && blocked && str.eq(read(&arena, stage), "candidate"))
+    assert(refused && blocked && read(&arena, stage) == "candidate")
     assert(clean(p))
-    assert(str.eq(read(&arena, p), "kept"))
+    assert(read(&arena, p) == "kept")
     assert(!leftover(p))
 }
 
@@ -428,7 +420,7 @@ test "one holder of a lock at a time" {
     }
     let name = named(p, ".lock")
     let deleted = DeleteFileW(name)
-    release(name, p, ".lock")
+    release(name)
     assert(deleted == 0)
     var busy = false
     var b = try_lock(p) catch |e| {

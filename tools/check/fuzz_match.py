@@ -55,19 +55,26 @@ def gen_fn(rng, k):
             return ('int', v, v)
         a, b = sorted((val(), val()))
         return ('range', a, b)
-    arms, taken = [], []  # 	aken: what arms without a guard match so far
+    arms, taken = [], []  # `taken`: the spans arms without a guard match so far, none touching another
+    def covered(a, b):
+        return any(x <= a and b <= y for x, y in taken)
+    def take(a, b):
+        joined = [(x, y) for x, y in taken if x <= b + 1 and a <= y + 1]
+        for span in joined:
+            taken.remove(span)
+        taken.append((min([a] + [x for x, _ in joined]), max([b] + [y for _, y in joined])))
     for _ in range(rng.randint(1, 48)):
         subs = [pat() for _ in range(1 if rng.random() < 0.75 else rng.randint(2, 4))]
         guard = rng.randint(-2, 6) if rng.random() < 0.12 else None
-        if guard is None:
-            # A value or range that one above without a guard matches whole can never run, and the
-            # compiler refuses it (BUG 354). One that only overlaps, or has a guard, stays.
-            live = []
-            for s in subs:
-                if not any(a <= s[1] and s[2] <= b for a, b in taken):
-                    taken.append((s[1], s[2]))
-                    live.append(s)
-            subs = live
+        # A value or a span that the arms above without a guard match whole, one alone or some
+        # together, can never run, and the compiler refuses it, with a guard or without.
+        live = []
+        for s in subs:
+            if not covered(s[1], s[2]):
+                if guard is None:
+                    take(s[1], s[2])
+                live.append(s)
+        subs = live
         if subs:
             arms.append((subs, guard, rng.randint(1, 999)))
     has_default = rng.random() < 0.8
@@ -126,6 +133,10 @@ def gen(rng):
         globals_.append(f"var G{k}: [{n}]i64 = [{', '.join(map(str, gs))}]")
         mains.append(f"    loop i in 0..{n} {{ io.println_i64(f{k}(X{k}[i] as {t}, G{k}[i])) }}")
         expect += [oracle(v, g) for v, g in zip(vals, gs)]
+        # The first four again, worked out when compiling.
+        for v, g in list(zip(vals, gs))[:4]:
+            mains.append(f'    io.println_i64($f{k}(({i64(v)}) as {t}, {g}))')
+            expect.append(oracle(v, g))
     src = "use std.io\n\n" + "\n".join(globals_) + "\n\n" + "\n\n".join(fns) + "\n\nfn main() {\n" + "\n".join(mains) + "\n}\n"
     return src, expect
 

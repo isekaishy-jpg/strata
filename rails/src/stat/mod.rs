@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use strata::driver::Product;
-use strata::typed_ast::{TypedBlock, TypedExpr, TypedExprKind, TypedFn, TypedLoopKind, TypedProgram, TypedStmt};
+use strata::typed_ast::{TypedBlock, TypedExpr, TypedExprKind, TypedFn, TypedLoopKind, TypedPattern, TypedProgram, TypedStmt};
 use strata::types::{FnId, StructId, Ty};
 
 /// One thing `static` says: where and what.
@@ -239,7 +239,7 @@ fn children(e: &TypedExpr) -> Vec<&TypedExpr> {
         ArrayLit(v) => v.iter().collect(),
         ArrayRepeat { val, .. } => vec![val],
         IfExpr { cond, then_expr, else_expr } => vec![cond, then_expr, else_expr],
-        MatchExpr { scrutinee, arms } => std::iter::once(scrutinee.as_ref()).chain(arms.iter().map(|a| &a.body)).collect(),
+        MatchExpr { scrutinee, arms } => std::iter::once(scrutinee.as_ref()).chain(arms.iter().flat_map(|a| pattern_exprs(&a.pattern).into_iter().chain([&a.body]))).collect(),
         Bits { x, n, .. } => vec![x, n],
         Catch { expr, .. } => vec![expr],
         Block { value, .. } => vec![value],
@@ -256,15 +256,23 @@ fn expr_blocks(e: &TypedExpr) -> Vec<&TypedBlock> {
     }
 }
 
+/// What a pattern compares with, and works out to bind.
+fn pattern_exprs(p: &TypedPattern) -> Vec<&TypedExpr> {
+    let mut out = Vec::new();
+    p.exprs(&mut |e| out.push(e));
+    out
+}
+
 /// The expressions and blocks of statement `s`.
 fn stmt_parts(s: &TypedStmt) -> (Vec<&TypedExpr>, Vec<&TypedBlock>) {
     match s {
-        TypedStmt::Let { init, .. } | TypedStmt::LetTuple { init, .. } => (vec![init], vec![]),
+        TypedStmt::Let { init, .. } => (vec![init], vec![]),
+        TypedStmt::LetPattern { pattern, init, .. } => (std::iter::once(init).chain(pattern_exprs(pattern)).collect(), vec![]),
         TypedStmt::Assign { target, value, .. } => (vec![target, value], vec![]),
         TypedStmt::Expr(e) => (vec![e], vec![]),
         TypedStmt::If { cond, then_block, else_block } => (vec![cond], std::iter::once(then_block).chain(else_block.iter()).collect()),
         TypedStmt::Loop { kind, body, .. } => {
-            let e = match kind {
+            let e = match &**kind {
                 TypedLoopKind::Infinite => vec![],
                 TypedLoopKind::While(c) => vec![c],
                 TypedLoopKind::Range { start, end, .. } => vec![start, end],
@@ -272,7 +280,9 @@ fn stmt_parts(s: &TypedStmt) -> (Vec<&TypedExpr>, Vec<&TypedBlock>) {
             };
             (e, vec![body])
         }
-        TypedStmt::Match { scrutinee, arms } => (vec![scrutinee], arms.iter().map(|a| &a.body).collect()),
+        TypedStmt::Match { scrutinee, arms } => {
+            (std::iter::once(scrutinee).chain(arms.iter().flat_map(|a| pattern_exprs(&a.pattern))).collect(), arms.iter().map(|a| &a.body).collect())
+        }
         TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => stmt_parts(s),
         TypedStmt::Return(Some(e)) => (vec![e], vec![]),
         TypedStmt::Block(b) => (vec![], vec![b]),
@@ -300,7 +310,7 @@ fn any_stmt(s: &TypedStmt, f: &mut dyn FnMut(&TypedExpr) -> bool) -> bool {
 }
 
 fn line_of(b: &TypedBlock, i: usize) -> usize {
-    b.positions.get(i).map_or(0, |s| s.line)
+    b.positions.get(i).map_or(0, |s| s.line())
 }
 
 // ---------------------------------------------------------------- must-free values
@@ -429,7 +439,7 @@ fn dropped_values(ctx: &mut Ctx, f: &TypedFn, file: &str) {
             for nb in stmt_parts(s).1 {
                 blocks.push(nb);
             }
-            let TypedStmt::Let { name, ty: Ty::Struct(sid), init } = s else { continue };
+            let TypedStmt::Let { name, ty: Ty::Struct(sid), init, .. } = s else { continue };
             // `_` and `_name` are let go on purpose.
             if name.starts_with('_') {
                 continue;
@@ -542,9 +552,9 @@ fn walk_expr(ctx: &mut Ctx, e: &TypedExpr, file: &str, line: usize, scopes: &mut
 fn walk_block(ctx: &mut Ctx, b: &TypedBlock, file: &str, outer_line: usize, scopes: &mut Vec<HashSet<String>>, sf: &mut Surface) {
     scopes.push(HashSet::new());
     for (i, s) in b.stmts.iter().enumerate() {
-        let line = b.positions.get(i).map_or(outer_line, |p| p.line);
+        let line = b.positions.get(i).map_or(outer_line, |p| p.line());
         match s {
-            TypedStmt::Let { name, ty, init } => {
+            TypedStmt::Let { name, ty, init, .. } => {
                 if !name.starts_with('_') && !name.starts_with("__") && scopes[..scopes.len() - 1].iter().any(|sc| sc.contains(name)) {
                     ctx.hints.push(Said { file: file.to_string(), line, text: format!("`{name}` hides a variable of the same name outside this block") });
                 }
@@ -556,7 +566,7 @@ fn walk_block(ctx: &mut Ctx, b: &TypedBlock, file: &str, outer_line: usize, scop
             TypedStmt::Assign { value, .. } if ctx.holds_lock(&value.ty) && is_place(value) => {
                 ctx.findings.push(Said { file: file.to_string(), line, text: format!("copies a {} by value, and the lock it holds with it: take its address instead", ctx.p.types.display_ty(&value.ty)) });
             }
-            TypedStmt::Loop { kind: TypedLoopKind::Range { var, .. } | TypedLoopKind::Each { var, .. }, .. } => {
+            TypedStmt::Loop { kind, .. } if let TypedLoopKind::Range { var, .. } | TypedLoopKind::Each { var, .. } = &**kind => {
                 scopes.push(HashSet::from([var.clone()]));
                 let (es, bs) = stmt_parts(s);
                 for e in es {

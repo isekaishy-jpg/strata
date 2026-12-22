@@ -1,0 +1,116 @@
+// What the compiler writes for arithmetic on small arrays of floats (M393):
+// each operation one instruction on a register's lanes, an array read and written by its own bytes.
+// How to read the comments: `whole_numbers.str`.
+
+use std.bits
+use std.io
+use std.math
+
+type P3 = { p: [3]f32, v: [3]f32 }
+
+// Twelve bytes are written as eight and four: nothing beside the array is touched. They are read so
+// too, but for `p`, which `v` follows, read here as well: its twelve are read as sixteen.
+// asm: vmulps=1, vaddps=1, vmovups=1, vinsertps=1, vextractps=1, !vmulss*, !vaddss*
+fn step(q: *P3, dt: f32) {
+    q.p += q.v * dt
+}
+var f_step = step
+
+// asm: vmulps=1, vinsertps=1, vextractps=1, !vmovups*
+fn doubled(v: *[3]f32) {
+    v.* *= 2.0
+}
+var f_doubled = doubled
+
+// Eight `f32` and four `f64` fill a register: one load of each array, read once however often it
+// is named, and the upper halves cleared before the return.
+// asm: vsubps=1, vmulps=1, vaddps=1, vbroadcastss=1, vmovups=3, vzeroupper=1, !vmulss*
+fn blend(a: *[8]f32, b: *[8]f32, t: f32) {
+    a.* = a.* + (b.* - a.*) * t
+}
+var f_blend = blend
+
+// asm: vmulpd=1, vaddpd=1, !vmulsd*
+fn mix(a: *[4]f64, b: *[4]f64) {
+    a.* = a.* * b.* + b.*
+}
+var f_mix = mix
+
+// `std.math`'s instructions on lanes: `min` each way round and joined, as one number's is.
+// asm: vminps=2, vorps=1, vsqrtps=1, vroundps=1, !vminss*, !vsqrtss*
+fn least(o: *[3][8]f32, a: *[8]f32, b: *[8]f32) {
+    o[0] = math.min(a.*, b.*)
+    o[1] = math.sqrt(a.*)
+    o[2] = math.floor(b.*)
+}
+var f_least = least
+
+// A name of several letters is one shuffle.
+// asm: vpermilps=1, !vmovss*
+fn turned(v: *[4]f32, w: *[4]f32) {
+    w.* = v.wzyx
+}
+var f_turned = turned
+
+// A choice by a comparison keeps the comparison in a register for it: no branch, no `bool`.
+// asm: vcmpps=1, vblendvps=1, !j*, !set*
+fn chosen(o: *[8]f32, a: *[8]f32, b: *[8]f32, x: *[8]f32) {
+    o.* = math.select(math.lt(a.*, b.*), x.*, b.*)
+}
+var f_chosen = chosen
+
+// Comparisons that go to a mask are one instruction and their bits another, no `bool` made; eight
+// `f64` are two registers.
+// asm: vcmpps=1, vmovmskps=1, !set*, !call*, !mov byte*, !vucomiss*
+fn over(a: *[8]f32, k: f32) -> u64 {
+    return bits.mask(math.ge(a.*, k))
+}
+var f_over = over
+
+// asm: vcmppd=2, vmovmskpd=2, !set*, !call*, !vucomisd*
+fn apart(a: *[8]f64, b: *[8]f64) -> u64 {
+    return bits.mask(math.lt(a.*, b.*))
+}
+var f_apart = apart
+
+// `a` is worked out once, though what it was read from may be written before it is used again.
+// asm: vdivpd=1, vsubpd=1, !vdivsd*, !vsubsd*, !vmaxsd*, !vminsd*
+fn slab(lo: *[4]f64, near: *[4]f64, far: *[4]f64, origin: f64, dir: f64) {
+    let a = (lo.* - origin) / dir
+    near.* = math.max(near.*, a)
+    far.* = math.min(far.*, a)
+}
+var f_slab = slab
+
+fn twice(w: [4]f32) -> [8]f32 {
+    return [w[0], w[1], w[2], w[3], w[0], w[1], w[2], w[3]]
+}
+
+up fn main() -> i64 {
+    var q = P3 { p: [0.0, 1.0, 2.0], v: [0.5, 0.25, 0.125] }
+    f_step(&q, 2.0)
+    f_doubled(&q.v)
+    var a: [8]f32 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    var b: [8]f32 = [8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
+    f_blend(&a, &b, 0.5)
+    var c: [4]f64 = [1.0, 2.0, 3.0, 4.0]
+    var d: [4]f64 = [2.0, 2.0, 2.0, 2.0]
+    f_mix(&c, &d)
+    var near: [4]f64 = [0.0; 4]
+    var far: [4]f64 = [9.0; 4]
+    f_slab(&c, &near, &far, 1.0, 2.0)
+    io.println_i64((near[3] + far[3]) as i64)
+    var o: [3][8]f32 = [[0.0; 8]; 3]
+    f_least(&o, &a, &b)
+    var v: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+    var w: [4]f32 = [0.0; 4]
+    f_turned(&v, &w)
+    var x: [8]f32 = [0.0; 8]
+    var y = twice(w)
+    f_chosen(&x, &a, &b, &y)
+    var e: [8]f64 = [1.0; 8]
+    var g: [8]f64 = [2.0; 8]
+    io.println_i64((f_over(&a, 2.0) + f_apart(&e, &g)) as i64)
+    io.println_i64((q.p[2] + a[0] + (c[3] as f32) + o[0][7] + w[0] + x[0]) as i64)
+    return 0
+}

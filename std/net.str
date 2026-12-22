@@ -1,31 +1,43 @@
-//! Native Windows TCP & UDP networking built directly on ws2_32.dll.
+//! Networking over TCP and UDP, IPv4 and IPv6: addresses, looking a name up, connecting within a
+//! time limit, listening, and waiting on many sockets at once.
+//!
+//!     let c = try net.dial("example.com", 80, 5000)
+//!     defer c.close()
+//!     try c.send_all("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+//!
+//! A limit is in milliseconds, and one below 0 is 0: what is there already, or nothing. Whatever is
+//! used first starts Winsock. Nothing here is encrypted: `kit.net.https` is.
 
-test use std.mem
-test use std.str as sutil
+use std.atomic
+use std.io
+use std.mem
+use std.str
+use std.time
+use std.utf8
+use std.winsock as ws
+test use std.fmt
+test use std.sync
 test use std.testing
 
-extern "ws2_32.dll" fn WSAStartup(version: u16, wsa_data: ?*u8) -> i32
-extern "ws2_32.dll" fn WSACleanup() -> i32
-extern "ws2_32.dll" fn socket(af: i32, sock_type: i32, proto: i32) -> u64
-extern "ws2_32.dll" fn bind(s: u64, addr: ?*u8, namelen: i32) -> i32
-extern "ws2_32.dll" fn listen(s: u64, backlog: i32) -> i32
-extern "ws2_32.dll" fn accept(s: u64, addr: ?*u8, addrlen: ?*i32) -> u64
-extern "ws2_32.dll" fn connect(s: u64, addr: ?*u8, namelen: i32) -> i32
-extern "ws2_32.dll" fn send(s: u64, buf: ?^u8, len: i32, flags: i32) -> i32
-extern "ws2_32.dll" fn recv(s: u64, buf: ?^u8, len: i32, flags: i32) -> i32
-extern "ws2_32.dll" fn sendto(s: u64, buf: ?^u8, len: i32, flags: i32, to: ?*u8, tolen: i32) -> i32
-extern "ws2_32.dll" fn recvfrom(s: u64, buf: ?^u8, len: i32, flags: i32, from: ?*u8, fromlen: ?*i32) -> i32
-extern "ws2_32.dll" fn closesocket(s: u64) -> i32
-extern "ws2_32.dll" fn getsockname(s: u64, addr: ?*u8, namelen: ?*i32) -> i32
-extern "ws2_32.dll" fn htons(hostshort: u16) -> u16
-extern "ws2_32.dll" fn ntohs(netshort: u16) -> u16
+let IPV4: i32 = 2
+let IPV6: i32 = 23
+let STREAM: i32 = 1
+let DATAGRAM: i32 = 2
+let TCP: i32 = 6
+let UDP: i32 = 17
+let NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
-let AF_INET: i32 = 2
-let SOCK_STREAM: i32 = 1
-let SOCK_DGRAM: i32 = 2
-let IPPROTO_TCP: i32 = 6
-let IPPROTO_UDP: i32 = 17
-let INVALID_SOCKET: u64 = 0xFFFFFFFFFFFFFFFF
+let SOL_SOCKET: i32 = 0xFFFF
+let SO_BROADCAST: i32 = 0x20
+let SO_ERROR: i32 = 0x1007
+let TCP_NODELAY: i32 = 1
+let IPPROTO_IPV6: i32 = 41
+let IPV6_V6ONLY: i32 = 27
+let SD_SEND: i32 = 1
+let FIONBIO: i32 = -2147195266
+let SIO_UDP_CONNRESET: u32 = 0x9800_000C
+
+let WSAEWOULDBLOCK: i32 = 10035
 
 up type NetErr =
     | StartupFailed
@@ -35,201 +47,943 @@ up type NetErr =
     | AcceptFailed
     | ConnectFailed
     | SendFailed
+    /// A datagram longer than the buffer it was received into is this as well.
     | RecvFailed
+    /// There is no such host, or it has no address.
+    | NotFound
+    /// Something is there, and does not listen on that port.
+    | Refused
+    /// The limit passed, or the other end stopped answering.
+    | TimedOut
+    /// The connection was broken off, by the other end or on the way.
+    | Reset
+    /// No way there: no network, no route to it, or no name server that answers.
+    | Unreachable
+    /// Something else listens on that address and port.
+    | AddrInUse
 
-up type Socket = {
-    fd: u64,
+type Known = { code: i32, is: NetErr }
+
+// A list, not a `match`: this runs once something has failed, and the `match`'s table, spanning the
+// numbers, would be 4 KB in every program with a socket (PERFORMANCE.md 92).
+let KNOWN: [13]Known = [
+    Known { code: 10048, is: NetErr.AddrInUse },
+    Known { code: 10050, is: NetErr.Unreachable },
+    Known { code: 10051, is: NetErr.Unreachable },
+    Known { code: 10052, is: NetErr.Reset },
+    Known { code: 10053, is: NetErr.Reset },
+    Known { code: 10054, is: NetErr.Reset },
+    Known { code: 10060, is: NetErr.TimedOut },
+    Known { code: 10061, is: NetErr.Refused },
+    Known { code: 10065, is: NetErr.Unreachable },
+    Known { code: 11001, is: NetErr.NotFound },
+    Known { code: 11002, is: NetErr.Unreachable },
+    Known { code: 11003, is: NetErr.Unreachable },
+    Known { code: 11004, is: NetErr.NotFound },
+]
+
+// What Winsock's error `code` is, or `other` where it is none of those told apart.
+fn known(code: i32, other: NetErr) -> NetErr {
+    loop k in KNOWN[..] {
+        if k.code == code { return k.is }
+    }
+    return other
 }
 
-up type SockAddrIn = {
-    family: u16,
-    port_be: u16,
-    addr_be: u32,
-    zero: u64,
+fn failed(other: NetErr) -> NetErr {
+    return known(ws.WSAGetLastError(), other)
 }
 
+// ---------------------------------------------------------------------------------
+// Starting
+// ---------------------------------------------------------------------------------
+
+/// Start Winsock. Not needed: it is started by the first call that wants it. Each `init` that
+/// succeeds is matched by a `cleanup`.
 up fn init() -> void ! NetErr {
-    var wsa_buf: [64]u64 = [
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ]
-    let rc = WSAStartup(0x0202, (&wsa_buf[0]) as *u8)
-    if rc != 0 {
-        return err(NetErr.StartupFailed)
+    var about: [64]u64 = [0; 64]
+    if ws.WSAStartup(0x0202, &about[0] as *u8) != 0 { return err(NetErr.StartupFailed) }
+    return ok()
+}
+
+/// Give back what `init` took. Sockets go on working where something else started Winsock too.
+up fn cleanup() {
+    ws.WSACleanup()
+}
+
+var started: i64 = 0
+
+// Winsock counts how often it is started, so two threads here at once do no harm, and a program's
+// own `cleanup` does not stop what this started.
+fn start() -> void ! NetErr {
+    if atomic.load(&started, atomic.Order.Acquire) == 0 {
+        try init()
+        atomic.store(&started, 1, atomic.Order.Release)
     }
     return ok()
 }
 
-up fn cleanup() {
-    WSACleanup()
+// ---------------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------------
+
+/// An IPv4 or IPv6 address and a port. Two are equal where `==` says so.
+up type Addr = {
+    /// The address, its first byte first: four bytes and twelve zeros, or sixteen.
+    ip: [16]u8,
+    port: u16,
+    v6: bool = false,
+    /// Which of this computer's networks an IPv6 address of one network only (`fe80::`) is on;
+    /// 0 for any other.
+    scope: u32 = 0,
 }
 
-up fn loopback_addr(port: u16) -> SockAddrIn {
-    // 127.0.0.1 in little-endian u32 (= network byte order 7F 00 00 01)
-    return SockAddrIn {
-        family: AF_INET as u16,
-        port_be: htons(port),
-        addr_be: 0x0100007F,
-        zero: 0,
+/// The IPv4 address `a.b.c.d` and `port`.
+up fn ipv4_addr(a: u8, b: u8, c: u8, d: u8, port: u16) -> Addr {
+    var ip: [16]u8 = [0; 16]
+    ip[0] = a
+    ip[1] = b
+    ip[2] = c
+    ip[3] = d
+    return Addr { ip: ip, port: port }
+}
+
+/// Every IPv4 address this computer has: to listen on, so that other computers can connect.
+up fn any_v4(port: u16) -> Addr {
+    return Addr { ip: [0; 16], port: port }
+}
+
+/// Every address this computer has, IPv6 and IPv4 both.
+up fn any_v6(port: u16) -> Addr {
+    return Addr { ip: [0; 16], port: port, v6: true }
+}
+
+/// 127.0.0.1, which only this computer reaches.
+up fn loopback_v4(port: u16) -> Addr {
+    return ipv4_addr(127, 0, 0, 1, port)
+}
+
+/// `::1`, which only this computer reaches.
+up fn loopback_v6(port: u16) -> Addr {
+    var a = any_v6(port)
+    a.ip[15] = 1
+    return a
+}
+
+// A number of `s` from `at`: at most `digits` digits of `base`, up to `most`, and where it ends.
+fn number(s: str, at: i64, base: u32, digits: i64, most: u32) -> ?(u32, i64) {
+    var v: u32 = 0
+    var i = at
+    loop i < s.len && i - at < digits {
+        let c = s[i] | 32
+        let d = if s[i] >= '0' && s[i] <= '9' { (s[i] - '0') as u32 } else if base == 16 && c >= 'a' && c <= 'f' { (c - 'a') as u32 + 10 } else { 99 }
+        if d >= base { break }
+        v = v * base + d
+        i += 1
+    }
+    return if i == at || v > most { null } else { (v, i) }
+}
+
+// Four numbers of 0 to 255 with a dot between, put in `out`; where they end. No number has a zero
+// before it, which some programs read as octal.
+fn four(s: str, at: i64, out: ^u8) -> ?i64 {
+    var i = at
+    loop k in 0..4 {
+        if k > 0 {
+            if i >= s.len || s[i] != '.' { return null }
+            i += 1
+        }
+        let n = number(s, i, 10, 3, 255)
+        if n == null { return null }
+        let (v, end) = n
+        if s[i] == '0' && end > i + 1 { return null }
+        out[k] = v as u8
+        i = end
+    }
+    return i
+}
+
+// An IPv6 address, the whole of `s`, put in `out`.
+fn eight(s: str, out: *[16]u8) -> bool {
+    var i: i64 = 0
+    var n: i64 = 0
+    // Where `::` stands, for as many zeros as are missing.
+    var gap: i64 = -1
+    if str.starts_with(s, "::") {
+        gap = 0
+        i = 2
+    }
+    loop i < s.len {
+        if n == 16 { return false }
+        let v = number(s, i, 16, 4, 0xFFFF)
+        if v == null { return false }
+        let (word, end) = v
+        if end < s.len && s[end] == '.' {
+            // The last four bytes written as IPv4 are.
+            if n > 12 { return false }
+            let after = four(s, i, ^out[n])
+            if after == null || after != s.len { return false }
+            n += 4
+            break
+        }
+        out[n] = (word >> 8) as u8
+        out[n + 1] = (word & 255) as u8
+        n += 2
+        i = end
+        if i == s.len { break }
+        if s[i] != ':' { return false }
+        i += 1
+        if i == s.len { return false }
+        if s[i] == ':' {
+            if gap >= 0 { return false }
+            gap = n
+            i += 1
+        }
+    }
+    if gap < 0 { return n == 16 }
+    if n == 16 { return false }
+    let tail = n - gap
+    loop k in 0..tail {
+        out[15 - k] = out[n - 1 - k]
+        out[n - 1 - k] = 0
+    }
+    return true
+}
+
+// The `::ffff:` an IPv4 address stands behind where only an IPv6 one fits.
+fn is_mapped(ip: *[16]u8) -> bool {
+    loop i in 0..10 { if ip[i] != 0 { return false } }
+    return ip[10] == 255 && ip[11] == 255
+}
+
+fn unmapped(a: Addr) -> Addr {
+    var from = a
+    if !a.v6 || !is_mapped(&from.ip) { return a }
+    return ipv4_addr(a.ip[12], a.ip[13], a.ip[14], a.ip[15], a.port)
+}
+
+/// `10.0.0.1:80`, `[::1]:80` or `[fe80::1%5]:80` as an address, or null for anything else: a name is
+/// looked up with `resolve`.
+up fn parse_addr(s: str) -> ?Addr {
+    var a = any_v4(0)
+    var i: i64 = 0
+    if s.len > 0 && s[0] == '[' {
+        let close = str.find_byte(s, ']')
+        if close == null { return null }
+        var end = close
+        let percent = str.find_byte(s[0..close], '%')
+        if percent != null {
+            let n = number(s, percent + 1, 10, 9, 0xFFFF_FFFF)
+            if n == null { return null }
+            let (scope, after) = n
+            if after != close { return null }
+            a.scope = scope
+            end = percent
+        }
+        if !eight(s[1..end], &a.ip) { return null }
+        a.v6 = true
+        i = close + 1
+    } else {
+        let after = four(s, 0, ^a.ip[0])
+        if after == null { return null }
+        i = after
+    }
+    if i >= s.len || s[i] != ':' { return null }
+    let n = number(s, i + 1, 10, 5, 65535)
+    if n == null { return null }
+    let (port, end) = n
+    if end != s.len { return null }
+    a.port = port as u16
+    return a
+}
+
+fn put(line: *[64]u8, at: i64, s: str) -> i64 {
+    loop i, c in s { line[at + i] = c }
+    return at + s.len
+}
+
+fn put_number(line: *[64]u8, at: i64, v: u32, base: u32) -> i64 {
+    var digits: i64 = 1
+    var rest = v / base
+    loop rest > 0 {
+        digits += 1
+        rest /= base
+    }
+    rest = v
+    loop i in 0..digits {
+        let d = (rest % base) as u8
+        line[at + digits - 1 - i] = if d < 10 { '0' + d } else { 'a' + d - 10 }
+        rest /= base
+    }
+    return at + digits
+}
+
+/// Write `a` as `parse_addr` reads it: an IPv6 address in the one form RFC 5952 gives each, small
+/// letters, no zeros before a number and the longest run of zeros left out.
+up fn Addr.write_to(a: Addr, w: io.Writer) {
+    var line: [64]u8 = [0; 64]
+    var n: i64 = 0
+    if !a.v6 {
+        loop i in 0..4 {
+            if i > 0 { n = put(&line, n, ".") }
+            n = put_number(&line, n, a.ip[i] as u32, 10)
+        }
+    } else {
+        var words: [8]u32 = [0; 8]
+        loop i in 0..8 { words[i] = a.ip[2 * i] as u32 << 8 | a.ip[2 * i + 1] as u32 }
+        var from = a
+        let mapped = is_mapped(&from.ip)
+        // The longest run of two zeros or more, the first of those as long.
+        var best: i64 = 0
+        var most: i64 = 1
+        var i: i64 = 0
+        loop i < 8 {
+            var end = i
+            loop end < 8 && words[end] == 0 { end += 1 }
+            if end - i > most {
+                best = i
+                most = end - i
+            }
+            i = end + 1
+        }
+        n = put(&line, n, "[")
+        i = 0
+        loop i < 8 {
+            if most > 1 && i == best {
+                n = put(&line, n, "::")
+                i += most
+                continue
+            }
+            if mapped && i == 6 {
+                loop k in 12..16 {
+                    if k > 12 { n = put(&line, n, ".") }
+                    n = put_number(&line, n, a.ip[k] as u32, 10)
+                }
+                break
+            }
+            n = put_number(&line, n, words[i], 16)
+            i += 1
+            if i < 8 && !(most > 1 && i == best) { n = put(&line, n, ":") }
+        }
+        if a.scope != 0 {
+            n = put(&line, n, "%")
+            n = put_number(&line, n, a.scope, 10)
+        }
+        n = put(&line, n, "]")
+    }
+    n = put(&line, n, ":")
+    n = put_number(&line, n, a.port as u32, 10)
+    let _ = w.write_some(line[0..n])
+}
+
+// An address as Winsock has it, big enough for both kinds: an IPv4 one is the first 16 bytes, its
+// address in `four`; an IPv6 one all 28, its address in `ip` and `four` what it calls a flow.
+type Raw = {
+    family: u16 = 0,
+    port: [2]u8 = [0; 2],
+    four: [4]u8 = [0; 4],
+    ip: [16]u8 = [0; 16],
+    scope: u32 = 0,
+}
+
+// `a` for a socket that is IPv6 or is not.
+fn to_raw(a: Addr, v6: bool) -> Raw {
+    var r = Raw { family: if v6 { IPV6 as u16 } else { IPV4 as u16 }, port: [(a.port >> 8) as u8, (a.port & 255) as u8] }
+    if a.v6 {
+        r.ip = a.ip
+        r.scope = a.scope
+        return r
+    }
+    loop i in 0..4 {
+        if v6 { r.ip[12 + i] = a.ip[i] } else { r.four[i] = a.ip[i] }
+    }
+    if v6 {
+        r.ip[10] = 255
+        r.ip[11] = 255
+    }
+    return r
+}
+
+fn raw_len(v6: bool) -> i32 {
+    return if v6 { 28 } else { 16 }
+}
+
+fn from_raw(r: *Raw) -> Addr {
+    let port = r.port[0] as u16 << 8 | r.port[1] as u16
+    if r.family == IPV6 as u16 { return unmapped(Addr { ip: r.ip, port: port, v6: true, scope: r.scope }) }
+    return ipv4_addr(r.four[0], r.four[1], r.four[2], r.four[3], port)
+}
+
+// What `getsockname` says, or `getpeername`.
+fn name_of(fd: u64, peer: bool) -> Addr {
+    var r = Raw {}
+    var len: i32 = 28
+    let _ = if peer { ws.getpeername(fd, &r as *u8, &len) } else { ws.getsockname(fd, &r as *u8, &len) }
+    return from_raw(&r)
+}
+
+// ---------------------------------------------------------------------------------
+// Looking a name up
+// ---------------------------------------------------------------------------------
+
+type Info = {
+    flags: i32 = 0,
+    family: i32 = 0,
+    kind: i32 = 0,
+    protocol: i32 = 0,
+    len: u64 = 0,
+    name: ?^u16 = null,
+    addr: ?*Raw = null,
+    next: ?*Info = null,
+}
+
+// The system's own list of what `host` is, to be freed.
+fn look_up(host: str) -> *Info ! NetErr {
+    try start()
+    let wide = utf8.wide_temp(host)
+    if wide == null || host.len == 0 {
+        mem.free_temp(wide as ?^u8)
+        return err(NetErr.NotFound)
+    }
+    defer mem.free_temp(wide as ?^u8)
+    var want = Info { kind: STREAM, protocol: TCP }
+    var list: ?*u8 = null
+    let code = ws.GetAddrInfoW(wide, null, &want as *u8, &list)
+    let first = list
+    if code != 0 || first == null { return err(known(code, NetErr.NotFound)) }
+    return ok(first as *Info)
+}
+
+// The next address of the list and what follows it, those that are neither kind passed over.
+fn next_of(at: ?*Info, port: u16) -> ?(Addr, ?*Info) {
+    var i = at
+    loop i != null {
+        let raw = i.addr
+        if raw != null && (i.family == IPV4 || i.family == IPV6) {
+            var a = from_raw(raw)
+            a.port = port
+            return (a, i.next)
+        }
+        i = i.next
+    }
+    return null
+}
+
+/// The addresses of `host`, a name or an address written out, each with `port`: in the order
+/// Windows would have them tried, in memory from `arena`. It waits for name servers as long as
+/// Windows does, which can be some seconds.
+up fn resolve(host: str, port: u16, arena: mem.Allocator) -> []Addr ! NetErr {
+    let list = try look_up(host)
+    defer ws.FreeAddrInfoW(list as *u8)
+    var n: i64 = 0
+    var at: ?*Info = list
+    loop {
+        let found = next_of(at, port)
+        if found == null { break }
+        n += 1
+        at = found.1
+    }
+    if n == 0 { return err(NetErr.NotFound) }
+    let out = mem.alloc_array[Addr](arena, n)
+    at = list
+    loop i in 0..n {
+        let found = next_of(at, port)
+        if found == null { break }
+        out[i] = found.0
+        at = found.1
+    }
+    return ok(out[0..n])
+}
+
+// ---------------------------------------------------------------------------------
+// Waiting
+// ---------------------------------------------------------------------------------
+
+// A limit is kept by waiting for the socket to be ready, and not by `SO_RCVTIMEO` or `SO_SNDTIMEO`: after
+// one of those runs out, Microsoft says, the connection is to be closed.
+//
+// `now_ns`'s time `limit_ms` from now: 100 years for a longer limit.
+fn deadline(limit_ms: i64) -> i64 {
+    let ms = if limit_ms < 0 { 0 } else if limit_ms > 3_153_600_000_000 { 3_153_600_000_000 } else { limit_ms }
+    return time.now_ns() + ms * 1_000_000
+}
+
+// Sockets as `select` takes them.
+type Set = {
+    count: u32 = 0,
+    sockets: [64]u64 = [0; 64],
+}
+
+fn Set.add(s: *Set, fd: u64) {
+    s.sockets[s.count as i64] = fd
+    s.count += 1
+}
+
+fn Set.has(s: *Set, fd: u64) -> bool {
+    loop i in 0..s.count as i64 { if s.sockets[i] == fd { return true } }
+    return false
+}
+
+// Wait for one of the sockets until `until` at the most, leaving in each set those that are ready.
+fn wait_for(read: ?*Set, write: ?*Set, broken: ?*Set, until: i64) -> bool ! NetErr {
+    let left = until - time.now_ns()
+    // Rounded up, so that a wait does not end a moment early and is done over.
+    let us = if left <= 0 { 0 } else { (left + 999) / 1000 }
+    // An hour at a time: the limit has 32 bits of seconds.
+    let part = if us > 3_600_000_000 { 3_600_000_000 } else { us }
+    var limit: [2]i32 = [(part / 1_000_000) as i32, (part % 1_000_000) as i32]
+    let n = ws.select(0, read as ?*u8, write as ?*u8, broken as ?*u8, &limit[0] as *u8)
+    if n < 0 { return err(failed(NetErr.SocketFailed)) }
+    return ok(n > 0)
+}
+
+// Whether `fd` has something to read, or an end, before `until`.
+fn readable(fd: u64, until: i64) -> bool ! NetErr {
+    loop {
+        var set = Set {}
+        set.add(fd)
+        if try wait_for(&set, null, null, until) { return ok(true) }
+        if time.now_ns() >= until { return ok(false) }
     }
 }
 
-up fn tcp_listen(port: u16) -> Socket ! NetErr {
-    let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-    if fd == INVALID_SOCKET {
-        return err(NetErr.SocketFailed)
-    }
-    var addr = loopback_addr(port)
-    if bind(fd, (&addr) as *u8, sizeof(SockAddrIn) as i32) != 0 {
-        closesocket(fd)
-        return err(NetErr.BindFailed)
-    }
-    if listen(fd, 8) != 0 {
-        closesocket(fd)
-        return err(NetErr.ListenFailed)
+// ---------------------------------------------------------------------------------
+// TCP
+// ---------------------------------------------------------------------------------
+
+/// A TCP connection, or what listens for them. It is a number, and may be copied; `close` it once.
+/// By its address, `&socket`, it is an `io.Writer` and an `io.Reader`.
+up type Socket = {
+    fd: u64,
+    /// Why `write_some` or `read_some` failed, the first time one did.
+    failure: ?NetErr = null,
+}
+
+// The most one call is given: Winsock counts in 32 bits.
+let MOST: i64 = 1 << 30
+
+fn part(n: i64) -> i32 {
+    return (if n > MOST { MOST } else { n }) as i32
+}
+
+fn set_option(fd: u64, level: i32, name: i32, on: bool) -> void ! NetErr {
+    var v: i32 = if on { 1 } else { 0 }
+    if ws.setsockopt(fd, level, name, &v as *u8, 4) != 0 { return err(failed(NetErr.SocketFailed)) }
+    return ok()
+}
+
+fn set_blocking(fd: u64, on: bool) -> bool {
+    var v: u32 = if on { 0 } else { 1 }
+    return ws.ioctlsocket(fd, FIONBIO, &v) == 0
+}
+
+// A socket bound to `a`. One on every IPv6 address takes IPv4 as well.
+fn bound(a: Addr, kind: i32, protocol: i32) -> u64 ! NetErr {
+    try start()
+    let fd = ws.socket(if a.v6 { IPV6 } else { IPV4 }, kind, protocol)
+    if fd == NONE { return err(failed(NetErr.SocketFailed)) }
+    errdefer ws.closesocket(fd)
+    if a.v6 && a.ip == any_v6(0).ip { try set_option(fd, IPPROTO_IPV6, IPV6_V6ONLY, false) }
+    var raw = to_raw(a, a.v6)
+    if ws.bind(fd, &raw as *u8, raw_len(a.v6)) != 0 { return err(failed(NetErr.BindFailed)) }
+    return ok(fd)
+}
+
+/// Listen for connections to `addr`, port 0 taking one that is free (`local_addr` says which).
+/// `any_v4` and `any_v6` are reached from other computers, as far as a firewall lets them, and
+/// `any_v6` over IPv4 as well. `backlog` is how many connections may wait to be accepted.
+up fn listen(addr: Addr, backlog: i64) -> Socket ! NetErr {
+    let fd = try bound(addr, STREAM, TCP)
+    if ws.listen(fd, part(backlog)) != 0 {
+        let why = failed(NetErr.ListenFailed)
+        ws.closesocket(fd)
+        return err(why)
     }
     return ok(Socket { fd: fd })
+}
+
+/// `listen` on 127.0.0.1, for this computer only.
+up fn tcp_listen(port: u16) -> Socket ! NetErr {
+    return listen(loopback_v4(port), 8)
+}
+
+/// Wait for the next connection. `peer_addr` says where it is from.
+up fn Socket.accept(listener: Socket) -> Socket ! NetErr {
+    let fd = ws.accept(listener.fd, null, null)
+    if fd == NONE { return err(failed(NetErr.AcceptFailed)) }
+    return ok(Socket { fd: fd })
+}
+
+// Begin connecting without waiting: the socket, not blocking.
+fn begin(a: Addr) -> u64 ! NetErr {
+    let fd = ws.socket(if a.v6 { IPV6 } else { IPV4 }, STREAM, TCP)
+    if fd == NONE { return err(failed(NetErr.SocketFailed)) }
+    if !set_blocking(fd, false) {
+        ws.closesocket(fd)
+        return err(NetErr.SocketFailed)
+    }
+    var raw = to_raw(a, a.v6)
+    if ws.connect(fd, &raw as *u8, raw_len(a.v6)) != 0 {
+        let code = ws.WSAGetLastError()
+        if code != WSAEWOULDBLOCK {
+            ws.closesocket(fd)
+            return err(known(code, NetErr.ConnectFailed))
+        }
+    }
+    return ok(fd)
+}
+
+// Of two addresses' failures, the one that says more: that there is no way to one of them, as to
+// every IPv6 address from a computer without it, says less than what the other answered.
+fn telling(a: ?NetErr, b: NetErr) -> NetErr {
+    return if a == null || a == NetErr.Unreachable { b } else { a }
+}
+
+// How long an address has before the next is tried beside it (RFC 8305).
+let HEAD_START: i64 = 250_000_000
+
+// Connect to the first of `addrs` that answers, at most 64 of them, each begun when the one before
+// has failed or has had its head start.
+fn race(addrs: []Addr, until: i64) -> Socket ! NetErr {
+    var tried: Set = Set {}
+    defer { loop i in 0..tried.count as i64 { if tried.sockets[i] != NONE { ws.closesocket(tried.sockets[i]) } } }
+    var next: i64 = 0
+    var turn = time.now_ns()
+    var going: i64 = 0
+    var why: ?NetErr = null
+    loop {
+        var now = time.now_ns()
+        loop next < addrs.len && (going == 0 || now >= turn) {
+            let a = addrs[next]
+            next += 1
+            let fd = begin(a) catch |e| {
+                why = telling(why, e)
+                continue
+            }
+            tried.add(fd)
+            going += 1
+            now = time.now_ns()
+            turn = now + HEAD_START
+        }
+        if going == 0 { return err(if why == null { NetErr.ConnectFailed } else { why }) }
+        if now >= until { return err(NetErr.TimedOut) }
+        var good = Set {}
+        var bad = Set {}
+        loop i in 0..tried.count as i64 {
+            if tried.sockets[i] != NONE {
+                good.add(tried.sockets[i])
+                bad.add(tried.sockets[i])
+            }
+        }
+        let _ = try wait_for(null, &good, &bad, if next < addrs.len && turn < until { turn } else { until })
+        loop i in 0..tried.count as i64 {
+            let fd = tried.sockets[i]
+            if fd == NONE || !good.has(fd) && !bad.has(fd) { continue }
+            var code: i32 = 0
+            var len: i32 = 4
+            if ws.getsockopt(fd, SOL_SOCKET, SO_ERROR, &code as *u8, &len) != 0 { code = ws.WSAGetLastError() }
+            if good.has(fd) && code == 0 && set_blocking(fd, true) {
+                tried.sockets[i] = NONE
+                return ok(Socket { fd: fd })
+            }
+            ws.closesocket(fd)
+            tried.sockets[i] = NONE
+            going -= 1
+            why = telling(why, known(code, NetErr.ConnectFailed))
+            // The next need not wait for its turn.
+            turn = 0
+        }
+    }
+}
+
+/// Connect to `addr` within `limit_ms`, `TimedOut` past it.
+up fn connect(addr: Addr, limit_ms: i64) -> Socket ! NetErr {
+    let until = deadline(limit_ms)
+    try start()
+    var one = [addr]
+    return race(one[..], until)
+}
+
+// The addresses with the two kinds taking turns, the first's first, each kind in its own order.
+fn interleave(addrs: []Addr, out: *[64]Addr) -> i64 {
+    var n: i64 = 0
+    var at: [2]i64 = [0, 0]
+    var v6 = addrs.len > 0 && addrs[0].v6
+    loop turns in 0..2 * addrs.len {
+        let k: i64 = if v6 { 1 } else { 0 }
+        loop at[k] < addrs.len && addrs[at[k]].v6 != v6 { at[k] += 1 }
+        if at[k] < addrs.len && n < 64 {
+            out[n] = addrs[at[k]]
+            n += 1
+            at[k] += 1
+        }
+        v6 = !v6
+    }
+    return n
+}
+
+/// Connect to `port` of `host`, a name or an address written out, within `limit_ms`. A host with
+/// several addresses, IPv6 and IPv4, is tried at each in turn, a quarter of a second between, and
+/// the first to answer is kept (RFC 8305), so that an address that does not work costs little. The
+/// time a name server takes counts, but Windows does not stop looking a name up when the limit has
+/// passed: then `TimedOut` comes once it has.
+up fn dial(host: str, port: u16, limit_ms: i64) -> Socket ! NetErr {
+    let until = deadline(limit_ms)
+    let list = try look_up(host)
+    var found: [64]Addr = [any_v4(0); 64]
+    var n: i64 = 0
+    var at: ?*Info = list
+    loop n < 64 {
+        let one = next_of(at, port)
+        if one == null { break }
+        found[n] = one.0
+        n += 1
+        at = one.1
+    }
+    ws.FreeAddrInfoW(list as *u8)
+    if n == 0 { return err(NetErr.NotFound) }
+    var order: [64]Addr = [any_v4(0); 64]
+    let count = interleave(found[0..n], &order)
+    return race(order[0..count], until)
+}
+
+/// Connect to 127.0.0.1.
+up fn tcp_connect_loopback(port: u16) -> Socket ! NetErr {
+    return connect(loopback_v4(port), 60_000)
+}
+
+/// The address and port at this end.
+up fn Socket.local_addr(s: Socket) -> Addr {
+    return name_of(s.fd, false)
+}
+
+/// The address and port at the other end, one that came over IPv4 given as IPv4.
+up fn Socket.peer_addr(s: Socket) -> Addr {
+    return name_of(s.fd, true)
 }
 
 up fn Socket.local_port(s: Socket) -> u16 {
-    var addr = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
-    var len: i32 = sizeof(SockAddrIn) as i32
-    getsockname(s.fd, (&addr) as *u8, &len)
-    return ntohs(addr.port_be)
+    return s.local_addr().port
 }
 
-up fn Socket.accept(listener: Socket) -> Socket ! NetErr {
-    let fd = accept(listener.fd, null, null)
-    if fd == INVALID_SOCKET {
-        return err(NetErr.AcceptFailed)
-    }
-    return ok(Socket { fd: fd })
-}
-
-up fn tcp_connect_loopback(port: u16) -> Socket ! NetErr {
-    let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-    if fd == INVALID_SOCKET {
-        return err(NetErr.SocketFailed)
-    }
-    var addr = loopback_addr(port)
-    if connect(fd, (&addr) as *u8, sizeof(SockAddrIn) as i32) != 0 {
-        closesocket(fd)
-        return err(NetErr.ConnectFailed)
-    }
-    return ok(Socket { fd: fd })
-}
-
-up fn Socket.send(s: Socket, data: str) -> i64 ! NetErr {
-    let n = send(s.fd, data.ptr, data.len as i32, 0)
-    if n < 0 {
-        return err(NetErr.SendFailed)
-    }
+/// Send some of `data`, and say how much was taken. `send_all` sends the whole of it.
+up fn Socket.send(s: Socket, data: []u8) -> i64 ! NetErr {
+    let n = ws.send(s.fd, data.ptr, part(data.len), 0)
+    if n < 0 { return err(failed(NetErr.SendFailed)) }
     return ok(n as i64)
 }
 
-up fn Socket.recv(s: Socket, buf: ^u8, max_len: i64) -> str ! NetErr {
-    let n = recv(s.fd, buf, max_len as i32, 0)
-    if n < 0 {
-        return err(NetErr.RecvFailed)
-    }
-    return ok(buf[0..(n as i64)])
+/// Send the whole of `data`, waiting while the other end is slow to take it.
+up fn Socket.send_all(s: Socket, data: []u8) -> void ! NetErr {
+    var at: i64 = 0
+    loop at < data.len { at += try s.send(data[at..data.len]) }
+    return ok()
+}
+
+/// Receive into `buf`: the part of it that was filled, empty when the other end has closed.
+up fn Socket.recv(s: Socket, buf: []u8) -> []u8 ! NetErr {
+    let n = ws.recv(s.fd, buf.ptr, part(buf.len), 0)
+    if n < 0 { return err(failed(NetErr.RecvFailed)) }
+    return ok(buf[0..n as i64])
+}
+
+/// `recv`, or null when nothing has come within `limit_ms`. The connection is as good after that as
+/// before.
+up fn Socket.recv_within(s: Socket, buf: []u8, limit_ms: i64) -> ?[]u8 ! NetErr {
+    if !try readable(s.fd, deadline(limit_ms)) { return ok(null) }
+    return ok(try s.recv(buf))
+}
+
+/// Send small pieces at once and do not wait to gather them (Nagle's algorithm), for a game or
+/// anything else that answers a person.
+up fn Socket.set_nodelay(s: Socket, on: bool) -> void ! NetErr {
+    return set_option(s.fd, TCP, TCP_NODELAY, on)
+}
+
+/// Say that nothing more will be sent: the other end's `recv` gives an empty result once it has
+/// the rest, and this end can go on receiving.
+up fn Socket.shutdown_send(s: Socket) -> void ! NetErr {
+    if ws.shutdown(s.fd, SD_SEND) != 0 { return err(failed(NetErr.SendFailed)) }
+    return ok()
 }
 
 up fn Socket.close(s: Socket) {
-    closesocket(s.fd)
+    ws.closesocket(s.fd)
 }
 
-// ---------------------------------------------------------------------------
-// Connectionless IPv4 UDP Networking (`UdpSocket`)
-// ---------------------------------------------------------------------------
+/// `send` as an `io.Writer` has it: 0 when it fails, `failure` saying why.
+up fn Socket.write_some(s: *Socket, b: []u8) -> i64 {
+    let conn = s.*
+    return conn.send(b) catch |e| {
+        if s.failure == null { s.failure = e }
+        return 0
+    }
+}
 
+/// `recv` as an `io.Reader` has it: 0 when the other end has closed, and `failure` saying why it
+/// failed.
+up fn Socket.read_some(s: *Socket, buf: []u8) -> i64 ! io.IoErr {
+    let conn = s.*
+    let got = conn.recv(buf) catch |e| {
+        if s.failure == null { s.failure = e }
+        return err(io.IoErr.Failed)
+    }
+    return ok(got.len)
+}
+
+// ---------------------------------------------------------------------------------
+// UDP
+// ---------------------------------------------------------------------------------
+
+/// A UDP socket: whole datagrams, which may be lost, doubled or come out of order.
 up type UdpSocket = {
     fd: u64,
+    /// Whether it was bound to an IPv6 address.
+    v6: bool = false,
 }
 
 up type UdpRecv = {
     data: []u8,
-    from: SockAddrIn,
+    from: Addr,
     from_port: u16,
 }
 
-/// Construct an IPv4 `SockAddrIn` from four octets `a.b.c.d` and host-order `port`.
-up fn ipv4_addr(a: u8, b: u8, c: u8, d: u8, port: u16) -> SockAddrIn {
-    let ip_be = (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
-    return SockAddrIn {
-        family: AF_INET as u16,
-        port_be: htons(port),
-        addr_be: ip_be,
-        zero: 0,
-    }
-}
-
-/// Bind an IPv4 UDP socket on loopback (`127.0.0.1:port`). Pass `0` for an ephemeral OS port.
-up fn udp_bind(port: u16) -> UdpSocket ! NetErr {
-    let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-    if fd == INVALID_SOCKET {
+/// A UDP socket on `addr`, port 0 taking one that is free. One on `any_v6` sends and receives over
+/// IPv4 as well.
+up fn bind(addr: Addr) -> UdpSocket ! NetErr {
+    let fd = try bound(addr, DATAGRAM, UDP)
+    // Windows would otherwise fail the next receive when nothing listened where something was sent.
+    var off: u32 = 0
+    var got: u32 = 0
+    if ws.WSAIoctl(fd, SIO_UDP_CONNRESET, &off as *u8, 4, null, 0, &got, null, null) != 0 {
+        ws.closesocket(fd)
         return err(NetErr.SocketFailed)
     }
-    var addr = loopback_addr(port)
-    if bind(fd, (&addr) as *u8, sizeof(SockAddrIn) as i32) != 0 {
-        closesocket(fd)
-        return err(NetErr.BindFailed)
-    }
-    return ok(UdpSocket { fd: fd })
+    return ok(UdpSocket { fd: fd, v6: addr.v6 })
 }
 
-/// Return the bound local port of a UDP socket.
+/// `bind` to 127.0.0.1, for this computer only.
+up fn udp_bind(port: u16) -> UdpSocket ! NetErr {
+    return bind(loopback_v4(port))
+}
+
+/// The address and port it is bound to.
+up fn UdpSocket.local_addr(s: UdpSocket) -> Addr {
+    return name_of(s.fd, false)
+}
+
 up fn UdpSocket.local_port(s: UdpSocket) -> u16 {
-    var addr = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
-    var len: i32 = sizeof(SockAddrIn) as i32
-    getsockname(s.fd, (&addr) as *u8, &len)
-    return ntohs(addr.port_be)
+    return s.local_addr().port
 }
 
-/// Send a raw byte-slice datagram to `dst`. Returns bytes sent.
-up fn UdpSocket.send_to(s: UdpSocket, data: []u8, dst: SockAddrIn) -> i64 ! NetErr {
-    var target = dst
-    let n = sendto(s.fd, data.ptr, data.len as i32, 0, (&target) as *u8, sizeof(SockAddrIn) as i32)
-    if n < 0 {
-        return err(NetErr.SendFailed)
-    }
+/// Let it send to a broadcast address, which every computer on the network receives.
+up fn UdpSocket.set_broadcast(s: UdpSocket, on: bool) -> void ! NetErr {
+    return set_option(s.fd, SOL_SOCKET, SO_BROADCAST, on)
+}
+
+/// Send `data` to `to` as one datagram, and say how many bytes were sent.
+up fn UdpSocket.send_to(s: UdpSocket, data: []u8, to: Addr) -> i64 ! NetErr {
+    // One cut short would be another datagram.
+    if data.len > 65535 { return err(NetErr.SendFailed) }
+    var raw = to_raw(to, s.v6)
+    let n = ws.sendto(s.fd, data.ptr, data.len as i32, 0, &raw as *u8, raw_len(s.v6))
+    if n < 0 { return err(failed(NetErr.SendFailed)) }
     return ok(n as i64)
 }
 
-/// Send a `str` datagram to `dst`. Returns bytes sent.
-up fn UdpSocket.send_str_to(s: UdpSocket, data: str, dst: SockAddrIn) -> i64 ! NetErr {
-    return s.send_to(data.ptr[0..data.len], dst)
+/// Receive a datagram into `buf`: the part of it that was filled, and who sent it.
+up fn UdpSocket.recv_from(s: UdpSocket, buf: []u8) -> UdpRecv ! NetErr {
+    var raw = Raw {}
+    var len: i32 = 28
+    let n = ws.recvfrom(s.fd, buf.ptr, part(buf.len), 0, &raw as *u8, &len)
+    if n < 0 { return err(failed(NetErr.RecvFailed)) }
+    let from = from_raw(&raw)
+    return ok(UdpRecv { data: buf[0..n as i64], from: from, from_port: from.port })
 }
 
-/// Receive a datagram into `buf[0..max_len]`, returning the received slice and sender address/port.
-up fn UdpSocket.recv_from(s: UdpSocket, buf: ^u8, max_len: i64) -> UdpRecv ! NetErr {
-    var from = SockAddrIn { family: 0, port_be: 0, addr_be: 0, zero: 0 }
-    var from_len: i32 = sizeof(SockAddrIn) as i32
-    let n = recvfrom(s.fd, buf, max_len as i32, 0, (&from) as *u8, &from_len)
-    if n < 0 {
-        return err(NetErr.RecvFailed)
-    }
-    return ok(UdpRecv {
-        data: buf[0..(n as i64)],
-        from: from,
-        from_port: ntohs(from.port_be),
-    })
+/// `recv_from`, or null when nothing has come within `limit_ms`.
+up fn UdpSocket.recv_within(s: UdpSocket, buf: []u8, limit_ms: i64) -> ?UdpRecv ! NetErr {
+    if !try readable(s.fd, deadline(limit_ms)) { return ok(null) }
+    return ok(try s.recv_from(buf))
 }
 
-/// Close a UDP socket.
 up fn UdpSocket.close(s: UdpSocket) {
-    closesocket(s.fd)
+    ws.closesocket(s.fd)
+}
+
+// ---------------------------------------------------------------------------------
+// Many at once
+// ---------------------------------------------------------------------------------
+
+// Bits of a watch, Winsock's own.
+let CAN_READ: u16 = 0x300
+let CAN_WRITE: u16 = 0x10
+let ENDED: u16 = 7
+
+/// A socket for `poll` to watch, and what it found. Made by `Socket.watch` or `UdpSocket.watch`.
+up type Watch = {
+    fd: u64,
+    wants: u16,
+    found: u16 = 0,
+    unused: u32 = 0,
+}
+
+fn watch_of(fd: u64, read: bool, write: bool) -> Watch {
+    return Watch { fd: fd, wants: (if read { CAN_READ } else { 0 }) | (if write { CAN_WRITE } else { 0 }) }
+}
+
+/// This socket, to be watched for something to read (or a connection to accept) and for room to
+/// write. That it has ended is always told.
+up fn Socket.watch(s: Socket, read: bool, write: bool) -> Watch {
+    return watch_of(s.fd, read, write)
+}
+
+up fn UdpSocket.watch(s: UdpSocket, read: bool, write: bool) -> Watch {
+    return watch_of(s.fd, read, write)
+}
+
+/// Whether a receive, or an accept, would not wait: something is there, or the end is.
+up fn Watch.readable(w: Watch) -> bool {
+    return (w.found & (CAN_READ | ENDED)) != 0
+}
+
+/// Whether a send would not wait.
+up fn Watch.writable(w: Watch) -> bool {
+    return (w.found & CAN_WRITE) != 0
+}
+
+/// Whether the connection was closed or broken off. There may still be something to read.
+up fn Watch.ended(w: Watch) -> bool {
+    return (w.found & ENDED) != 0
+}
+
+/// Wait until one of `watches` has something to say, or `limit_ms` has passed: how many have, 0 when
+/// the time ran out. With nothing to watch it waits the whole time.
+up fn poll(watches: []Watch, limit_ms: i64) -> i64 ! NetErr {
+    let until = deadline(limit_ms)
+    loop i in 0..watches.len { watches[i].found = 0 }
+    loop {
+        let left = (until - time.now_ns() + 999_999) / 1_000_000
+        let ms = if left < 0 { 0 } else if left > 3_600_000 { 3_600_000 } else { left }
+        if watches.len == 0 {
+            time.sleep_ms(ms as u32)
+        } else {
+            let n = ws.WSAPoll(watches.ptr as ?*u8, watches.len as u32, ms as i32)
+            if n < 0 { return err(failed(NetErr.SocketFailed)) }
+            if n > 0 { return ok(n as i64) }
+        }
+        if time.now_ns() >= until { return ok(0) }
+    }
 }
 
 // =================================================================================
 // Tests
 // =================================================================================
+
+// Whether `x` is there and is `y`.
+test fn is[T](x: ?T, y: T) -> bool {
+    return x != null && x == y
+}
 
 // The error `r` ended with, or null when it succeeded.
 test fn error_of[T](r: void ! T) -> ?T {
@@ -237,97 +991,344 @@ test fn error_of[T](r: void ! T) -> ?T {
     return null
 }
 
-test fn run_tcp() -> void ! NetErr {
-    try init()
-    defer cleanup()
+test fn text_of(a: Addr, arena: *mem.Arena) -> str {
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+    a.write_to(&sb)
+    return fmt.format(arena, "{}", sb.as_str())
+}
 
+test "addresses read, and written as each is written once" {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let same = [
+        "0.0.0.0:0", "10.0.0.1:80", "255.255.255.255:65535", "[::]:1", "[::1]:80", "[1::]:80", "[2001:db8::1]:443",
+        "[fe80::1%5]:80", "[1:2:3:4:5:6:7:8]:9", "[1:0:0:4::8]:9", "[1:0:3:4:5:6:7:8]:9", "[::ffff:10.0.0.1]:7", "[::2:3:4:5:6:7:8]:1", "[1:2:3:4:5:6:7::]:1",
+    ]
+    loop s in same[..] {
+        let got = parse_addr(s)
+        assert(got != null)
+        if s == "[1:0:0:4::8]:9" { assert(text_of(got, &a) == "[1:0:0:4::8]:9") }
+        if s == "[::2:3:4:5:6:7:8]:1" { assert(text_of(got, &a) == "[0:2:3:4:5:6:7:8]:1") } else if s == "[1:2:3:4:5:6:7::]:1" { assert(text_of(got, &a) == "[1:2:3:4:5:6:7:0]:1") } else { assert(text_of(got, &a) == s) }
+    }
+    // Of two runs of zeros as long, the first is left out; capitals and zeros before a number are read.
+    let odd = parse_addr("[2001:0DB8:0:0:1:0:0:1]:80")
+    assert(odd != null && text_of(odd, &a) == "[2001:db8::1:0:0:1]:80")
+    let four = parse_addr("[64:ff9b::192.0.2.33]:80")
+    assert(four != null && text_of(four, &a) == "[64:ff9b::c000:221]:80")
+    let not = [
+        "", ":80", "10.0.0.1", "10.0.0.1:", "10.0.0:80", "10.0.0.1.2:80", "10.0.0.256:80", "10.0.0.01:80", "10.0.0.1:65536", "10.0.0.1:80 ", " 10.0.0.1:80", "10.0.0.1:-1",
+        "::1:80", "[::1]", "[::1:80", "[]:80", "[:]:80", "[:::]:80", "[1::2::3]:80", "[1:2:3:4:5:6:7]:80", "[1:2:3:4:5:6:7:8:9]:80", "[1:2:3:4:5:6:7:8::]:80", "[1:]:80", "[:1]:80",
+        "[12345::]:80", "[g::]:80", "[::1%]:80", "[::1%x]:80", "[::1.2.3]:80", "[1:2:3:4:5:6:7:1.2.3.4]:80", "[::1.2.3.4:5]:80", "localhost:80",
+    ]
+    loop s in not[..] { assert(parse_addr(s) == null) }
+    assert(is(parse_addr("127.0.0.1:80"), loopback_v4(80)) && is(parse_addr("[::1]:80"), loopback_v6(80)) && !is(parse_addr("0.0.0.0:0"), any_v6(0)))
+}
+
+test fn run_tcp() -> void ! NetErr {
     let listener = try tcp_listen(0)
     defer listener.close()
-
-    let port = listener.local_port()
-    let client = try tcp_connect_loopback(port)
+    let client = try tcp_connect_loopback(listener.local_port())
     defer client.close()
-
     let server_conn = try listener.accept()
     defer server_conn.close()
 
-    try client.send("ping from Strata")
-
-    var arena = mem.Arena.pages(4096)
-    defer arena.destroy()
-    let buf1 = mem.alloc_bytes(&arena, 256)
-    let got1 = try server_conn.recv(buf1, 256)
-    testing.outln(got1)
-
+    try client.send_all("ping from Strata")
+    var buf: [256]u8 = [0; 256]
+    let got1 = try server_conn.recv(buf[..])
+    testing.outln(got1 as str)
     try server_conn.send("pong from WinSock2")
-    let buf2 = mem.alloc_bytes(&arena, 256)
-    let got2 = try client.recv(buf2, 256)
-    testing.outln(got2)
+    let got2 = try client.recv(buf[..])
+    testing.outln(got2 as str)
     return ok()
 }
 
-test "net tcp loopback roundtrip" {
+test "net tcp loopback roundtrip, with nothing started first" {
     assert(error_of(run_tcp()) == null)
-    assert(testing.same_text(testing.printed(), "ping from Strata\npong from WinSock2\n"))
+    assert(testing.printed() == "ping from Strata\npong from WinSock2\n")
+    // Nor stopped by a program's own start and end of it.
+    init() catch { assert(false) }
+    cleanup()
+    assert(error_of(run_tcp()) == null)
 }
 
-test "net udp loopback" {
-    let _ = init() catch { assert(false)
-    return }
-    defer cleanup()
+test fn run_both(at: Addr, from: Addr) -> void ! NetErr {
+    let listener = try listen(at, 4)
+    defer listener.close()
+    let port = listener.local_addr().port
+    var to = from
+    to.port = port
+    let client = try connect(to, 5000)
+    defer client.close()
+    let conn = try listener.accept()
+    defer conn.close()
+    try client.set_nodelay(true)
+    // Each end's name for itself is the other's for it, an IPv4 one never in IPv6's form.
+    assert(client.peer_addr() == to && conn.local_addr() == to && conn.peer_addr() == client.local_addr() && conn.peer_addr().v6 == from.v6)
+    return ok()
+}
 
-    let server = udp_bind(0) catch { assert(false)
+test "listening on every address takes IPv6 and IPv4" {
+    assert(error_of(run_both(any_v6(0), loopback_v6(0))) == null)
+    assert(error_of(run_both(any_v6(0), loopback_v4(0))) == null)
+    assert(error_of(run_both(any_v4(0), loopback_v4(0))) == null)
+    assert(error_of(run_both(loopback_v6(0), loopback_v6(0))) == null)
+}
+
+test fn run_limits() -> void ! NetErr {
+    let listener = try tcp_listen(0)
+    defer listener.close()
+    let client = try tcp_connect_loopback(listener.local_port())
+    defer client.close()
+    let conn = try listener.accept()
+    defer conn.close()
+    var buf: [16]u8 = [0; 16]
+    let t = time.now_ns()
+    assert(try client.recv_within(buf[..], 60) == null)
+    assert(time.now_ns() - t >= 60_000_000)
+    assert(try client.recv_within(buf[..], 0) == null && try client.recv_within(buf[..], -5) == null)
+    // The connection is as good as before.
+    try conn.send_all("later")
+    let got = try client.recv_within(buf[..], 5000)
+    assert(got != null && got as str == "later")
+    // The end is an empty result and not the time running out, and what was sent before it is read.
+    try client.send_all("last")
+    try client.shutdown_send()
+    let last = try conn.recv_within(buf[..], 5000)
+    assert(last != null && last as str == "last")
+    let end = try conn.recv_within(buf[..], 5000)
+    assert(end != null && end.len == 0)
+    // The other way still goes.
+    try conn.send_all("after")
+    let after = try client.recv(buf[..])
+    assert(after as str == "after")
+    return ok()
+}
+
+test "a receive with a limit leaves the connection usable" {
+    assert(error_of(run_limits()) == null)
+}
+
+test fn why_not(r: Socket ! NetErr) -> ?NetErr {
+    let s = r catch |e| { return e }
+    s.close()
+    return null
+}
+
+test "failures are told apart" {
+    // A port that was free a moment ago.
+    let listener = tcp_listen(0) catch { assert(false)
     return }
+    let port = listener.local_port()
+    assert(is(why_not(tcp_listen(port)), NetErr.AddrInUse))
+    listener.close()
+    let t = time.now_ns()
+    assert(is(why_not(connect(loopback_v4(port), 100)), NetErr.TimedOut))
+    assert(time.now_ns() - t < 1_500_000_000)
+    assert(is(why_not(connect(loopback_v4(port), 20_000)), NetErr.Refused))
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    var none = 0
+    let names = ["", "a\0b", "no such host", "nothing.invalid"]
+    loop s in names[..] {
+        let _ = resolve(s, 80, &a) catch |e| {
+            // Without a network there is no name server to say that there is no such host.
+            if e == NetErr.NotFound || s == "nothing.invalid" && e == NetErr.Unreachable { none += 1 }
+            continue
+        }
+    }
+    assert(none == 4)
+}
+
+test "a name looked up, and an address written out" {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let here = resolve("localhost", 80, &a) catch { assert(false)
+    return }
+    loop x in here { assert(x == loopback_v4(80) || x == loopback_v6(80)) }
+    let four = resolve("10.1.2.3", 7, &a) catch { assert(false)
+    return }
+    assert(four.len == 1 && four[0] == ipv4_addr(10, 1, 2, 3, 7))
+    let six = resolve("fe80::1%5", 7, &a) catch { assert(false)
+    return }
+    assert(six.len == 1 && is(parse_addr("[fe80::1%5]:7"), six[0]))
+}
+
+test "a host's addresses take turns by kind, and one that does not work costs little" {
+    var order: [64]Addr = [any_v4(0); 64]
+    let mixed = [loopback_v6(1), loopback_v6(2), loopback_v6(3), loopback_v4(4), loopback_v4(5)]
+    let n = interleave(mixed[..], &order)
+    let want: [5]u16 = [1, 4, 2, 5, 3]
+    assert(n == 5)
+    loop i in 0..5 { assert(order[i].port == want[i]) }
+    assert(interleave(mixed[3..5], &order) == 2 && order[0].port == 4 && interleave(mixed[0..0], &order) == 0)
+
+    // Nothing listens at the first two; Windows takes two seconds to say so.
+    let listener = tcp_listen(0) catch { assert(false)
+    return }
+    defer listener.close()
+    let gone = tcp_listen(0) catch { assert(false)
+    return }
+    let dead = gone.local_port()
+    gone.close()
+    let three = [loopback_v6(dead), loopback_v4(dead), loopback_v4(listener.local_port())]
+    let t = time.now_ns()
+    let s = race(three[..], deadline(10_000)) catch { assert(false)
+    return }
+    defer s.close()
+    assert(s.peer_addr().port == listener.local_port())
+    assert(time.now_ns() - t >= 490_000_000 && time.now_ns() - t < 1_900_000_000)
+    assert(is(why_not(race(three[0..2], deadline(20_000))), NetErr.Refused) && is(why_not(race(three[0..2], deadline(300))), NetErr.TimedOut))
+    // The listener is on IPv4 alone, and `localhost` may be IPv6 first.
+    let d = dial("localhost", listener.local_port(), 10_000) catch { assert(false)
+    return }
+    d.close()
+}
+
+test "a socket is a writer and a reader, and keeps why it failed" {
+    let listener = tcp_listen(0) catch { assert(false)
+    return }
+    defer listener.close()
+    var client = tcp_connect_loopback(listener.local_port()) catch { assert(false)
+    return }
+    var conn = listener.accept() catch { assert(false)
+    return }
+    let w: io.Writer = &client
+    assert(w.write_str("through an interface") == 20)
+    let r: io.Reader = &conn
+    var buf: [64]u8 = [0; 64]
+    let n = r.read_some(buf[..]) catch { -1 }
+    assert(n == 20 && buf[0..20] as str == "through an interface")
+    client.close()
+    assert(w.write_str("x") == 0 && client.failure != null && conn.failure == null)
+    let end = r.read_some(buf[..]) catch { -1 }
+    assert(end == 0 && conn.failure == null)
+    conn.close()
+    let after = r.read_some(buf[..]) catch { -1 }
+    assert(after == -1 && is(conn.failure, NetErr.RecvFailed))
+}
+
+test fn run_udp(at: Addr, from: Addr) -> void ! NetErr {
+    let server = try bind(at)
     defer server.close()
-    let client = udp_bind(0) catch { assert(false)
+    let client = try bind(from)
+    defer client.close()
+    var to = if from.v6 { loopback_v6(server.local_port()) } else { loopback_v4(server.local_port()) }
+    var buf: [128]u8 = [0; 128]
+    assert(try client.recv_within(buf[..], 20) == null)
+    assert(try client.send_to("ping_udp_107", to) == 12)
+    let r1 = try server.recv_from(buf[..])
+    assert(r1.data as str == "ping_udp_107" && r1.from == client.local_addr() && r1.from_port == client.local_port())
+    assert(try server.send_to("", r1.from) == 0 && try server.send_to("pong_udp_ok", r1.from) == 11)
+    // A datagram may be empty, and is not the time running out.
+    let r2 = try client.recv_within(buf[..], 5000)
+    assert(r2 != null && r2.data.len == 0 && r2.from == to)
+    let r3 = try client.recv_within(buf[..], 5000)
+    assert(r3 != null && r3.data as str == "pong_udp_ok")
+    // Longer than the buffer: refused, and the next one is whole.
+    try client.send_to("0123456789", to)
+    try client.send_to("next", to)
+    var small: [4]u8 = [0; 4]
+    var refused = false
+    let _ = server.recv_from(small[..]) catch |e| {
+        refused = e == NetErr.RecvFailed
+        UdpRecv { data: "", from: to, from_port: 0 }
+    }
+    let r4 = try server.recv_from(small[..])
+    assert(refused && r4.data as str == "next")
+    return ok()
+}
+
+test "net udp loopback, over either kind and both" {
+    assert(error_of(run_udp(loopback_v4(0), loopback_v4(0))) == null)
+    assert(error_of(run_udp(any_v6(0), loopback_v4(0))) == null)
+    assert(error_of(run_udp(any_v6(0), loopback_v6(0))) == null)
+}
+
+test fn run_refused() -> void ! NetErr {
+    let gone = try udp_bind(0)
+    let dead = loopback_v4(gone.local_port())
+    gone.close()
+    let a = try udp_bind(0)
+    defer a.close()
+    let b = try udp_bind(0)
+    defer b.close()
+    try a.set_broadcast(true)
+    try a.set_broadcast(false)
+    // Nothing listens there, and Windows is told so; what comes after is received all the same.
+    loop i in 0..5 { try a.send_to("lost", dead) }
+    var buf: [16]u8 = [0; 16]
+    assert(try a.recv_within(buf[..], 50) == null)
+    try b.send_to("found", a.local_addr())
+    let got = try a.recv_within(buf[..], 5000)
+    assert(got != null && got.data as str == "found")
+    return ok()
+}
+
+test "a datagram that was refused does not fail the next receive" {
+    assert(error_of(run_refused()) == null)
+}
+
+test fn run_poll() -> void ! NetErr {
+    let listener = try tcp_listen(0)
+    defer listener.close()
+    let udp = try udp_bind(0)
+    defer udp.close()
+    var two = [listener.watch(true, false), udp.watch(true, false)]
+    assert(try poll(two[..], 0) == 0 && !two[0].readable() && !two[1].readable())
+    let t = time.now_ns()
+    assert(try poll(two[..], 40) == 0 && try poll(two[0..0], 40) == 0 && time.now_ns() - t >= 80_000_000)
+    let client = try tcp_connect_loopback(listener.local_port())
+    assert(try poll(two[..], 5000) == 1 && two[0].readable() && !two[1].readable())
+    let conn = try listener.accept()
+    defer conn.close()
+    try udp.send_to("x", udp.local_addr())
+    var three = [listener.watch(true, false), udp.watch(true, true), conn.watch(true, true)]
+    // Whichever comes first ends the wait: what was sent may not have arrived.
+    loop !three[1].readable() { assert(try poll(three[..], 5000) == 2 && !three[0].readable() && three[1].writable() && three[2].writable() && !three[2].readable()) }
+    client.close()
+    var one = [conn.watch(true, false)]
+    assert(try poll(one[..], 5000) == 1 && one[0].readable() && one[0].ended())
+    return ok()
+}
+
+test "many sockets watched at once" {
+    assert(error_of(run_poll()) == null)
+}
+
+test type Sender = { to: Socket, sent: bool = false }
+
+test fn send_much(s: *Sender) -> u32 {
+    let big = mem.heap_alloc(8 << 20)
+    loop i in 0..8 << 20 { big[i] = (i *% 31 >> 3) as u8 }
+    s.to.send_all(big[0..8 << 20]) catch { return 1 }
+    s.to.shutdown_send() catch { return 2 }
+    s.sent = true
+    mem.heap_free(big)
+    return 0
+}
+
+test "the whole of much more than one call takes" {
+    let listener = tcp_listen(0) catch { assert(false)
+    return }
+    defer listener.close()
+    let client = tcp_connect_loopback(listener.local_port()) catch { assert(false)
     return }
     defer client.close()
-
-    let srv_port = server.local_port()
-    let cli_port = client.local_port()
-    assert(srv_port > 0 && cli_port > 0 && srv_port != cli_port)
-
-    // Client -> Server datagram
-    let srv_addr = ipv4_addr(127, 0, 0, 1, srv_port)
-    let sent1 = client.send_str_to("ping_udp_107", srv_addr) catch { assert(false)
+    let conn = listener.accept() catch { assert(false)
     return }
-    assert(sent1 == 12)
-
-    var sbuf: [128]u8 = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ]
-    let r1 = server.recv_from(^sbuf[0], 128) catch { assert(false)
-    return }
-    assert(r1.from_port == cli_port)
-    assert(sutil.eq(r1.data.ptr[0..r1.data.len], "ping_udp_107"))
-
-    // Server -> Client reply using `r1.from` directly
-    let sent2 = server.send_str_to("pong_udp_ok", r1.from) catch { assert(false)
-    return }
-    assert(sent2 == 11)
-
-    var cbuf: [128]u8 = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ]
-    let r2 = client.recv_from(^cbuf[0], 128) catch { assert(false)
-    return }
-    assert(r2.from_port == srv_port)
-    assert(sutil.eq(r2.data.ptr[0..r2.data.len], "pong_udp_ok"))
-
-    testing.outln("udp_ok")
-    assert(testing.same_text(testing.printed(), "udp_ok\n"))
+    defer conn.close()
+    var job = Sender { to: client }
+    var t = sync.spawn(send_much, &job)
+    var buf: [40000]u8 = [0; 40000]
+    var at: i64 = 0
+    loop {
+        let got = conn.recv(buf[..]) catch { assert(false)
+        return }
+        if got.len == 0 { break }
+        loop i, c in got { assert(c == ((at + i) *% 31 >> 3) as u8) }
+        at += got.len
+    }
+    t.join()
+    assert(job.sent && at == 8 << 20)
 }

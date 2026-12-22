@@ -11,7 +11,7 @@
 //! Two rules keep a version meaning one thing: an installed version is never replaced, and an
 //! install that would leave anything in the store without something it needs is refused whole.
 
-use std::collections::{BTreeSet, VecDeque};
+use crate::quick::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 

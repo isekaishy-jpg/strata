@@ -7,7 +7,7 @@
 
 What is measured (`tests/measure/`):
 
-  kernels   Nine loops, a few small shapes and four loops that work a word at a time (TEXT.md),
+  kernels   Nine loops, a few small shapes and four loops that work a word at a time,
             beside the same work in Rust (`rustc -C opt-level=3`, for a plain x86-64 and for
             x86-64-v3: `rust v3`), C (`clang -O3`), Zig (`-O ReleaseFast`, a plain x86-64) and
             CPython, whose rows do a part of the work, scaled (`kernels.py`). Milliseconds,
@@ -266,7 +266,6 @@ ONE_F64 = [
     ("log1p", "math.log1p(x)", "log1p", "u"), ("atan", "math.atan(x)", "atan", "u"), ("asin", "math.asin(x)", "asin", "s"),
     ("acos", "math.acos(x)", "acos", "s"), ("sinh", "math.sinh(x)", "sinh", "s"), ("cosh", "math.cosh(x)", "cosh", "s"),
     ("tanh", "math.tanh(x)", "tanh", "s"), ("cbrt", "math.cbrt(x)", "cbrt", "u"),
-    ("fast_sin", "math.fast_sin(x)", "sin", "u"), ("fast_cos", "math.fast_cos(x)", "cos", "u"),
     ("fast_atan", "math.fast_atan(x)", "atan", "u"),
 ]
 TWO_F64 = [
@@ -484,8 +483,10 @@ UNITS = {"kernels": "Milliseconds; nanoseconds a call or an item for `call_*`, `
 
 
 def write_table(where):
-    """docs/benchmarks.md: for each group, a column for each version of Strata (its last recording on
-    this machine) and the other languages' columns from the newest."""
+    """docs/benchmarks.md: for each group, a column for each version of Strata and the other languages'
+    columns from the newest. A version's is its last recording on this machine under its own name
+    ("1.8.5", "1.8.5, mended"): one under another ("M393 after") is of work on the version to come,
+    and stands for it only where there is no other."""
     kept = [json.loads(line) for line in open(RESULTS, encoding="utf-8")] if os.path.exists(RESULTS) else []
     kept = [r for r in kept if r["machine"] == where]
     out = ["# Benchmarks", "",
@@ -498,7 +499,11 @@ def write_table(where):
         versions = {}
         for r in kept:
             if r["group"] == group:
-                versions[r["strata"].split()[-1]] = r
+                version = r["strata"].split()[-1]
+                named = r["label"].split(",")[0].split()[0] == version
+                if named or version not in versions or not versions[version][0]:
+                    versions[version] = (named, r)
+        versions = {v: r for v, (_, r) in versions.items()}
         if not versions:
             continue
         newest = list(versions.values())[-1]

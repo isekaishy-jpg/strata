@@ -1,6 +1,8 @@
-//! High-resolution Windows performance counter timer.
+//! A clock that only goes forward, in nanoseconds, a stopwatch, and sleeping to a deadline.
 
+use std.atomic
 use std.win32
+test use std.sync
 test use std.testing
 
 up fn now_ticks() -> i64 {
@@ -91,8 +93,89 @@ up fn Stopwatch.lap_ns(sw: *Stopwatch) -> i64 {
     return ns
 }
 
+extern "kernel32.dll" fn FlsAlloc(ended: fn(?*u8)) -> u32
+extern "kernel32.dll" fn FlsFree(slot: u32) -> i32
+extern "kernel32.dll" fn FlsGetValue(slot: u32) -> ?*u8
+extern "kernel32.dll" fn FlsSetValue(slot: u32, value: ?*u8) -> i32
+extern "kernel32.dll" fn CreateWaitableTimerExW(attrs: ?*u8, name: ?^u16, flags: u32, access: u32) -> ?*u8
+extern "kernel32.dll" fn SetWaitableTimer(timer: ?*u8, due: ?*i64, period: i32, done: ?*u8, arg: ?*u8, wake: i32) -> i32
+extern "kernel32.dll" fn WaitForSingleObject(handle: ?*u8, ms: u32) -> u32
+extern "kernel32.dll" fn CloseHandle(handle: ?*u8) -> i32
+
+let HIGH_RESOLUTION: u32 = 2
+let TIMER_ACCESS: u32 = 0x1F_0003
+let FOREVER: u32 = 0xFFFF_FFFF
+
+// Where each thread keeps its timer, and what the slot is before there is one. Windows calls
+// `close_timer` with it when the thread ends.
+let NO_SLOT: i64 = -1
+var timer_slot: i64 = NO_SLOT
+
+fn close_timer(timer: ?*u8) {
+    if timer != null { let _ = CloseHandle(timer) }
+}
+
+// This thread's timer, made on its first sleep. `timeBeginPeriod` would make `Sleep` as fine, but for
+// every program on the computer, at a cost in power. It is null where Windows has none so fine (before
+// version 1803).
+fn timer() -> ?*u8 {
+    var slot = atomic.load(&timer_slot, atomic.Order.Acquire)
+    if slot == NO_SLOT {
+        let made = FlsAlloc(close_timer)
+        if made == FOREVER { return null }
+        slot = made as i64
+        let first = atomic.compare_exchange(&timer_slot, NO_SLOT, slot, atomic.Order.AcqRel)
+        if first != NO_SLOT {
+            let _ = FlsFree(made)
+            slot = first
+        }
+    }
+    let have = FlsGetValue(slot as u32)
+    if have != null { return have }
+    let t = CreateWaitableTimerExW(null, null, HIGH_RESOLUTION, TIMER_ACCESS)
+    if t != null { let _ = FlsSetValue(slot as u32, t) }
+    return t
+}
+
+/// Sleep until `now_ns()` is `deadline_ns` or later; not at all if it is already. A loop that sleeps
+/// to its next frame's time does not drift by what its own work took. It wakes some
+/// tenths of a millisecond late on a quiet machine, and later on a busy one.
+up fn sleep_until(deadline_ns: i64) {
+    loop {
+        let now = now_ns()
+        if now >= deadline_ns { return }
+        let left = deadline_ns - now
+        let t = timer()
+        // In steps of 100 ns, rounded up; below 0 is from now.
+        var due: i64 = -(left / 100 + 1)
+        if t != null && SetWaitableTimer(t, &due, 0, null, null, 0) != 0 {
+            let _ = WaitForSingleObject(t, FOREVER)
+        } else {
+            let ms = left / 1000000 + 1
+            win32.Sleep(if ms > 0x7FFF_FFFF { 0x7FFF_FFFF } else { ms as u32 })
+        }
+    }
+}
+
+/// Sleep for `ns` nanoseconds or a little more, as `sleep_until` does. 0 or less lets another thread
+/// that is ready go first, and does not sleep.
+up fn sleep_ns(ns: i64) {
+    if ns <= 0 {
+        win32.Sleep(0)
+        return
+    }
+    let now = now_ns()
+    let most: i64 = 0x7FFF_FFFF_FFFF_FFFF
+    sleep_until(if ns > most - now { most } else { now + ns })
+}
+
+/// `sleep_ns` in milliseconds. The largest `u32` is for ever.
 up fn sleep_ms(ms: u32) {
-    win32.Sleep(ms)
+    if ms == FOREVER {
+        win32.Sleep(ms)
+        return
+    }
+    sleep_ns(ms as i64 * 1000000)
 }
 
 // =================================================================================
@@ -129,7 +212,7 @@ test "time qpc stopwatch" {
     assert(sw.elapsed_ns() >= 0)
 
     testing.outln("time_ok")
-    assert(testing.same_text(testing.printed(), "time_ok\n"))
+    assert(testing.printed() == "time_ok\n")
 }
 
 test "bug74 elapsed us and ms do not overflow" {
@@ -151,5 +234,65 @@ test "bug74 elapsed us and ms do not overflow" {
     let t0 = now_ticks()
     let t1 = now_ticks()
     testing.outln(if elapsed_us(t0, t1) >= 0 && elapsed_ms(t0, t1) >= 0 { "now ok" } else { "now wrong" })
-    assert(testing.same_text(testing.printed(), "950400000000\n34300800000000\n-950400000000\n315360000000\n-315360000000\n950400000000000\n2000000\n2000\n0\npart ok\nnow ok\n"))
+    assert(testing.printed() == "950400000000\n34300800000000\n-950400000000\n315360000000\n-315360000000\n950400000000000\n2000000\n2000\n0\npart ok\nnow ok\n")
+}
+
+test "sleeping to a deadline, never less and not a tick more" {
+    var best: i64 = 1 << 60
+    loop i in 0..20 {
+        let start = now_ns()
+        sleep_ns(1000000)
+        let took = now_ns() - start
+        assert(took >= 1000000)
+        if took < best { best = took }
+    }
+    // Windows' own tick, which `Sleep` waits for, is 15.6 ms unless some program has shortened it.
+    assert(best < 8000000)
+
+    // Work between two frames does not put the next one off.
+    let begun = now_ns()
+    loop i in 1..6 {
+        sleep_ms(1)
+        sleep_until(begun + i * 5000000)
+        assert(now_ns() - begun >= i * 5000000)
+    }
+
+    // Past, now, or no time at all.
+    let before = now_ns()
+    sleep_until(before - 1000000000)
+    sleep_until(0)
+    sleep_ns(0)
+    sleep_ns(-5)
+    sleep_ms(0)
+}
+
+test extern "kernel32.dll" fn GetProcessHandleCount(process: ?*u8, count: *u32) -> i32
+test extern "kernel32.dll" fn GetCurrentProcess() -> ?*u8
+
+test fn handles() -> i64 {
+    var n: u32 = 0
+    let _ = GetProcessHandleCount(GetCurrentProcess(), &n)
+    return n as i64
+}
+
+test fn naps(n: *i64) -> u32 {
+    loop i in 0..3 {
+        let start = now_ns()
+        sleep_ns(n.*)
+        if now_ns() - start < n.* { return 1 }
+    }
+    return 0
+}
+
+test "each thread sleeps by its own timer, closed when it ends" {
+    sleep_ns(1000)
+    let before = handles()
+    loop k in 0..20 {
+        var ns: [8]i64 = [200000; 8]
+        var ts: [8]sync.Thread = [sync.Thread { handle: null }; 8]
+        loop i in 0..8 { ts[i] = sync.spawn(naps, &ns[i]) }
+        loop i in 0..8 { ts[i].join() }
+    }
+    // 160 threads slept.
+    assert(handles() < before + 40)
 }

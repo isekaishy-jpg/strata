@@ -3,7 +3,7 @@
 //! call. `math.sin(0.5)` in a loop is a number in the program. The arithmetic is the compile-time
 //! interpreter's (`crate::comptime::arith`), which gives the bits the processor does.
 
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::comptime::arith;
@@ -133,8 +133,11 @@ impl Run<'_> {
         }
         let single = |v: VReg| f.vreg_types[v] == IrTy::F32;
         match *ins {
-            Instr::Pos { .. } => {}
+            Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } => {}
             Instr::Taken { .. } | Instr::Give { .. } => unreachable!("formed after every function is walked"),
+            Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
+                unreachable!("made after every other pass")
+            }
             Instr::ConstInt { dst, val } => regs[dst] = val as u64,
             Instr::ConstFloat { dst, val } => regs[dst] = arith::round(val, single(dst)).to_bits(),
             Instr::Copy { dst, src } => regs[dst] = regs[src],
@@ -171,7 +174,7 @@ impl Run<'_> {
                 };
                 self.own_bytes(regs[addr], n)?.copy_from_slice(&word.to_le_bytes()[..n]);
             }
-            Instr::MemCopy { dst, src, size } => {
+            Instr::MemCopy { dst, src, size, .. } => {
                 let from = self.bytes(regs[src], size)?.to_vec();
                 self.own_bytes(regs[dst], size)?.copy_from_slice(&from);
             }

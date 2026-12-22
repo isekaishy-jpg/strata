@@ -51,6 +51,13 @@ const QUIET: Opt = Opt {
     value: None,
 };
 
+/// Accepted by every command: the most memory the compiler itself takes (`crate::memory`).
+const MAX_MEMORY: Opt = Opt {
+    name: "--max-memory",
+    short: None,
+    value: Some("GB"),
+};
+
 pub(crate) struct Command {
     name: &'static str,
     /// The arguments that are not options, as the help text shows them.
@@ -324,7 +331,7 @@ fn find_opt(command: &'static Command, arg: &str) -> Option<&'static Opt> {
     command
         .opts
         .iter()
-        .chain(std::iter::once(&QUIET))
+        .chain([&QUIET, &MAX_MEMORY])
         .find(|o| o.name == arg || o.short == Some(arg))
 }
 
@@ -408,7 +415,7 @@ fn help() -> String {
     }
     text.push_str("  strata rails [level] [--check...] [file.str] [options]\n      Run rails' checks: strata-rails.exe, installed beside the compiler\n");
     text.push_str("  strata version [--build]\n      Print the compiler's version, or with --build the build it is\n");
-    text.push_str("Every command also accepts --quiet (-q), which hides status lines.\n");
+    text.push_str("Every command also accepts --quiet (-q), which hides status lines, and --max-memory <GB>, the most memory\nthe compiler takes (half the machine's when not given).\n");
     text
 }
 
@@ -469,7 +476,11 @@ pub fn run(args: Vec<String>) -> ExitCode {
         eprintln!("strata has no command '{name}'; see 'strata help'");
         return ExitCode::from(2);
     };
-    let outcome = read(command, &args[1..]).and_then(|invocation| (command.run)(&invocation));
+    let outcome = read(command, &args[1..]).and_then(|invocation| {
+        let most = invocation.value(MAX_MEMORY.name).map(crate::memory::gigabytes).transpose().map_err(Failure::misuse)?;
+        crate::memory::limit_to(most);
+        (command.run)(&invocation)
+    });
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Reported) => ExitCode::from(1),

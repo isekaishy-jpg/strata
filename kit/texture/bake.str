@@ -4,6 +4,7 @@ use std.mem
 use std.math as m
 use std.bin
 use std.fs
+use std.hash
 use std.fmt
 use kit.jobs.pool as jobs
 use kit.jobs.runtime as rt
@@ -15,7 +16,7 @@ up fn Maps.channel(s:*Maps,i:i64) -> []u8 {
     return s.data[(i*s.plane)..((i+1)*s.plane)]
 }
 
-up fn encode(p:*r.Recipe,a:mem.Allocator) -> str {
+up fn encode(p:*r.Recipe,a:mem.Allocator) -> []u8 {
     var w=bin.Writer.new(&mem.heap,76)
     defer w.free()
     w.write_u32_le(0x32584d53)
@@ -29,9 +30,9 @@ up fn encode(p:*r.Recipe,a:mem.Allocator) -> str {
     mem.copy_bytes(dst,bytes.ptr,76)
     return dst[0..76]
 }
-up fn decode(data:str) -> ?r.Recipe {
+up fn decode(data:[]u8) -> ?r.Recipe {
     if data.len!=76 { return null }
-    var b=bin.Reader.from_str(data)
+    var b=bin.Reader.new(data)
     let magic=b.read_u32_le() catch { return null }
     if magic!=0x32584d53 { return null }
     var p=r.Recipe {}
@@ -216,12 +217,6 @@ up fn sheet(tiles:[]Maps,cols:i64,pad:i64,a:mem.Allocator) -> ?Maps {
     return result
 }
 
-up fn digest(bytes:str) -> u64 {
-    var h:u64=0xcbf29ce484222325
-    loop i in 0..bytes.len { h=(h^bytes[i] as u64)*%1099511628211 }
-    return h
-}
-
 // The caller owns the returned bytes through its allocator. A truncated
 // or stale cache entry is treated as a miss, never as authoritative data.
 up fn cached(p:*r.Recipe,w:i64,h:i64,dir:str,a:mem.Allocator,pool:?*jobs.Pool) -> ?Maps {
@@ -231,10 +226,10 @@ up fn cached(p:*r.Recipe,w:i64,h:i64,dir:str,a:mem.Allocator,pool:?*jobs.Pool) -
     var scratch=mem.Arena.pages(8192)
     defer scratch.destroy()
     var key=bin.Writer.new(&scratch,84)
-    key.write_str(encode(p,&scratch))
+    key.write_bytes(encode(p,&scratch))
     key.write_u32_le(w as u32); key.write_u32_le(h as u32)
     let k=key.bytes()
-    let id=digest(k.ptr[0..k.len])
+    let id=hash.fnv1a_64(k.ptr[0..k.len])
     var path=fmt.StringBuilder.new(&scratch)
     path.push_str(dir); path.push_str("/"); path.push_hex(id); path.push_str(".smt")
     let file=path.as_str()
@@ -242,10 +237,10 @@ up fn cached(p:*r.Recipe,w:i64,h:i64,dir:str,a:mem.Allocator,pool:?*jobs.Pool) -
     let n=fs.file_size(file) catch { 0 }
     if n==expected {
         let b=fs.read_file(file,&scratch) catch { "" }
-        var rd=bin.Reader.from_str(b)
+        var rd=bin.Reader.new(b)
         let stored=rd.read_u64_le() catch { 0 as u64 }
-        let hash=rd.read_u64_le() catch { 0 as u64 }
-        if b.len==expected && stored==id && hash==digest(b[16..expected]) {
+        let sum=rd.read_u64_le() catch { 0 as u64 }
+        if b.len==expected && stored==id && sum==hash.fnv1a_64(b[16..expected]) {
             let data=mem.alloc_array[u8](a,4*size)
             mem.copy_bytes(data,^b.ptr[16],4*size)
             return Maps { w:w,h:h,plane:size,data:data[0..(4*size)],hit:true }
@@ -257,8 +252,8 @@ up fn cached(p:*r.Recipe,w:i64,h:i64,dir:str,a:mem.Allocator,pool:?*jobs.Pool) -
     var packed=bin.Writer.new(&scratch,expected)
     packed.write_u64_le(id)
     let payload=result.data.ptr[0..result.data.len]
-    packed.write_u64_le(digest(payload))
-    packed.write_str(payload)
+    packed.write_u64_le(hash.fnv1a_64(payload))
+    packed.write_bytes(payload)
     let bytes=packed.bytes()
     let _=fs.write_file(file,bytes.ptr[0..bytes.len]) catch { 0 }
     return result

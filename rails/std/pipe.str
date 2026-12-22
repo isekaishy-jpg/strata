@@ -8,11 +8,12 @@
 // declaration here is `std.pipe`'s.
 
 use std.trace
+use std.io
 use std.mem
+use std.utf8
 use std.win32
 test use std.env
 test use std.fmt
-test use std.str
 test use std.sync
 test use std.testing
 
@@ -83,6 +84,8 @@ fn rails_close(h: ?*u8) -> i32 {
 
 up type Pipe = {
     handle: ?*u8,
+    /// Why `write_some` or `read_some` failed, the first time one did.
+    failure: ?PipeErr = null,
 }
 
 fn is_invalid_handle(h: ?*u8) -> bool {
@@ -92,7 +95,7 @@ fn is_invalid_handle(h: ?*u8) -> bool {
 
 /// Create a duplex byte-stream Windows Named Pipe server (e.g. `r"\\.\pipe\strata_ipc"`).
 up fn create_server(name: str, buf_size: u32) -> Pipe ! PipeErr {
-    let cname = mem.wide_temp(name)
+    let cname = utf8.wide_temp(name)
     if cname == null {
         return err(PipeErr.CreateFailed)
     }
@@ -124,7 +127,7 @@ up fn Pipe.accept(p: Pipe) -> void ! PipeErr {
 
 /// Connect as a duplex client to an existing Windows Named Pipe.
 up fn connect(name: str) -> Pipe ! PipeErr {
-    let cname = mem.wide_temp(name)
+    let cname = utf8.wide_temp(name)
     if cname == null {
         return err(PipeErr.OpenFailed)
     }
@@ -154,17 +157,12 @@ up fn Pipe.write_bytes(p: Pipe, data: []u8) -> i64 ! PipeErr {
     return ok(written as i64)
 }
 
-/// Write a string to the pipe. Returns number of bytes written.
-up fn Pipe.write_str(p: Pipe, s: str) -> i64 ! PipeErr {
-    return p.write_bytes(s.ptr[0..s.len])
-}
-
-/// Read up to `cap` bytes from the pipe into `buf`. Returns bytes read: 0 at the end of the
+/// Read from the pipe into `buf`, as much as is there and fits. Returns bytes read: 0 at the end of the
 /// stream, once the other side has closed its end and what it wrote has been read, as every
 /// reader in `std` gives.
-up fn Pipe.read_bytes(p: Pipe, buf: ^u8, cap: i64) -> i64 ! PipeErr {
+up fn Pipe.read_bytes(p: Pipe, buf: []u8) -> i64 ! PipeErr {
     var got: u32 = 0
-    let ok_flag = win32.ReadFile(p.handle, buf, cap as u32, &got, null)
+    let ok_flag = win32.ReadFile(p.handle, buf.ptr, buf.len as u32, &got, null)
     if ok_flag == 0 {
         // ERROR_BROKEN_PIPE: the other end is closed, which is the end and no failure.
         if GetLastError() == 109 {
@@ -175,12 +173,31 @@ up fn Pipe.read_bytes(p: Pipe, buf: ^u8, cap: i64) -> i64 ! PipeErr {
     return ok(got as i64)
 }
 
+/// `write_bytes` as an `io.Writer` has it: 0 when it fails, `failure` saying why.
+up fn Pipe.write_some(p: *Pipe, b: []u8) -> i64 {
+    let pipe = p.*
+    return pipe.write_bytes(b) catch |e| {
+        if p.failure == null { p.failure = e }
+        return 0
+    }
+}
+
+/// `read_bytes` as an `io.Reader` has it, `failure` saying why it failed.
+up fn Pipe.read_some(p: *Pipe, buf: []u8) -> i64 ! io.IoErr {
+    let pipe = p.*
+    let n = pipe.read_bytes(buf) catch |e| {
+        if p.failure == null { p.failure = e }
+        return err(io.IoErr.Failed)
+    }
+    return ok(n)
+}
+
 /// Read up to `cap` bytes from the pipe into an Arena-allocated NUL-terminated string.
 up fn Pipe.read_str(p: Pipe, cap: i64, arena: mem.Allocator) -> str ! PipeErr {
     let buf = mem.alloc_bytes(arena, cap + 1)
-    let n = try p.read_bytes(buf, cap)
+    let n = try p.read_bytes(buf[0..cap])
     buf[n] = 0
-    return ok(buf[0..n])
+    return ok(buf[0..n] as str)
 }
 
 /// Flush pending output buffers on the pipe.
@@ -214,9 +231,9 @@ test fn client_worker(arg: *ClientArg) -> u32 {
     let c = connect(arg.pipe_name) catch { return 1 }
     defer c.close()
 
-    let _ = c.write_str("ping from client") catch { return 2 }
+    let _ = c.write_bytes("ping from client") catch { return 2 }
     let reply = c.read_str(128, &arena) catch { return 3 }
-    if str.eq(reply, "pong from server") {
+    if reply == "pong from server" {
         arg.ok_flag = 1
     }
     return 0
@@ -244,9 +261,9 @@ test "pipe" {
     return }
     let req = srv.read_str(128, &arena) catch { assert(false)
     return }
-    assert(str.eq(req, "ping from client"))
+    assert(req == "ping from client")
 
-    let _ = srv.write_str("pong from server") catch { assert(false)
+    let _ = srv.write_bytes("pong from server") catch { assert(false)
     return }
     srv.flush()
 
@@ -255,12 +272,12 @@ test "pipe" {
 
     assert(carg.ok_flag == 1)
     testing.outln("pipe_ok")
-    assert(testing.same_text(testing.printed(), "pipe_ok\n"))
+    assert(testing.printed() == "pipe_ok\n")
 }
 
 test fn closing_client(arg: *ClientArg) -> u32 {
     let c = connect(arg.pipe_name) catch { return 1 }
-    let _ = c.write_str("hello") catch { return 2 }
+    let _ = c.write_bytes("hello") catch { return 2 }
     c.close()
     arg.ok_flag = 1
     return 0
@@ -286,11 +303,11 @@ test "bug318 a pipe whose writer has closed reads as its end" {
     // What was written is still read, and then the end, as often as it is asked for.
     let got = srv.read_str(128, &arena) catch { assert(false)
     return }
-    assert(str.eq(got, "hello"))
+    assert(got == "hello")
     var buf: [8]u8 = [0; 8]
-    let end = srv.read_bytes(^buf[0], 8) catch { -1 }
+    let end = srv.read_bytes(buf[..]) catch { -1 }
     assert(end == 0)
-    let again = srv.read_bytes(^buf[0], 8) catch { -1 }
+    let again = srv.read_bytes(buf[..]) catch { -1 }
     assert(again == 0)
 }
 
@@ -313,7 +330,7 @@ test "bug317 a pipe's name is the text it was given, in any language" {
     assert(carg.ok_flag == 1)
     let got = srv.read_str(128, &arena) catch { assert(false)
     return }
-    assert(str.eq(got, "hello"))
+    assert(got == "hello")
     // A name that is not UTF-8 names no pipe.
     var refused = false
     let _ = create_server("\\\\.\\pipe\\bad\xFF", 4096) catch |why| {

@@ -1,7 +1,7 @@
 //! Built-in Intel-syntax x86_64 disassembler for Strata `.text` sections.
 //! Decodes machine code emitted by `x86_64.rs` with function labels and symbol/IAT annotations.
 
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 use crate::codegen::{CompiledObject, RelocKind};
 
@@ -29,13 +29,13 @@ pub fn disassemble_object(obj: &CompiledObject, text_rva: u32) -> String {
     let mut out = String::new();
 
     // Map text offset -> function name
-    let mut fn_by_off: HashMap<usize, &str> = HashMap::new();
+    let mut fn_by_off: HashMap<usize, &str> = HashMap::default();
     for sym in &obj.fn_symbols {
         fn_by_off.insert(sym.offset, sym.name.as_str());
     }
 
     // Map relocation disp offset -> annotation string
-    let mut reloc_note: HashMap<usize, String> = HashMap::new();
+    let mut reloc_note: HashMap<usize, String> = HashMap::default();
     for r in &obj.relocs {
         let note = match r.kind {
             RelocKind::CallExtern(eid) => {
@@ -132,7 +132,7 @@ pub fn disassemble_object(obj: &CompiledObject, text_rva: u32) -> String {
 /// The text of the one instruction `code` holds.
 #[cfg(test)]
 pub fn instruction_text(code: &[u8]) -> String {
-    let (text, next, _) = decode_one(code, 0, 0, &HashMap::new(), &HashMap::new());
+    let (text, next, _) = decode_one(code, 0, 0, &HashMap::default(), &HashMap::default());
     assert_eq!(next, code.len(), "`{text}` is not the whole of {code:02X?}");
     text
 }
@@ -678,7 +678,7 @@ mod tests {
 
     /// Decode `code` from the start, one instruction per line.
     fn decode_all(code: &[u8]) -> Vec<String> {
-        let (fns, notes) = (HashMap::new(), HashMap::new());
+        let (fns, notes) = (HashMap::default(), HashMap::default());
         let mut out = Vec::new();
         let mut pos = 0;
         while pos < code.len() {
@@ -697,7 +697,7 @@ mod tests {
         code.extend_from_slice(&[0x48, 0x8D, 0x0D, 0xF0, 0xFF, 0xFF, 0xFF]);
         code.extend_from_slice(&[0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00]);
         let fns: HashMap<usize, &str> = [(7usize, "cb")].into_iter().collect();
-        let notes = HashMap::new();
+        let notes = HashMap::default();
         let (text, next, note) = decode_one(&code, 16, 0x1000, &fns, &notes);
         assert_eq!((text.as_str(), next, note.as_deref()), ("lea rcx, [rip + -16]", 23, Some("<cb>")));
         let (_, _, note) = decode_one(&code, 23, 0x1000, &fns, &notes);

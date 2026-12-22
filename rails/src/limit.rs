@@ -4,25 +4,8 @@
 //! machine. Rails watches its own use and ends a run that passes its limit, reported as not
 //! checked to the end (`Machine::go`); and it asks Windows to refuse it memory a quarter past
 //! that, should anything grow between two looks.
-
-/// The limit when `--max-memory` does not give one: half the machine's memory.
-pub fn default_limit() -> u64 {
-    physical_memory().map_or(4 << 30, |total| total / 2)
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct MemoryStatus {
-    length: u32,
-    load: u32,
-    total_physical: u64,
-    available_physical: u64,
-    total_page_file: u64,
-    available_page_file: u64,
-    total_virtual: u64,
-    available_virtual: u64,
-    available_extended_virtual: u64,
-}
+//!
+//! The limit is `--max-memory`'s, or half the machine's memory (`strata::memory`).
 
 #[repr(C)]
 #[derive(Default)]
@@ -71,19 +54,11 @@ const EXTENDED_LIMIT_INFORMATION: i32 = 9;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GlobalMemoryStatusEx(status: *mut u8) -> i32;
     fn K32GetProcessMemoryInfo(process: isize, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
     fn GetCurrentProcess() -> isize;
     fn CreateJobObjectW(attributes: *const u8, name: *const u16) -> isize;
     fn SetInformationJobObject(job: isize, class: i32, info: *const u8, length: u32) -> i32;
     fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
-}
-
-/// The machine's physical memory, in bytes.
-fn physical_memory() -> Option<u64> {
-    let mut s = MemoryStatus { length: std::mem::size_of::<MemoryStatus>() as u32, ..Default::default() };
-    // SAFETY: `s` is a MEMORYSTATUSEX with its length set, as the call asks.
-    (unsafe { GlobalMemoryStatusEx((&mut s as *mut MemoryStatus).cast()) } != 0).then_some(s.total_physical)
 }
 
 /// The memory rails has committed, in bytes.
@@ -115,8 +90,7 @@ pub fn cap(bytes: u64) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_machine_and_rails_use_are_read() {
-        assert!(super::default_limit() >= 1 << 28);
+    fn rails_use_is_read() {
         assert!(super::used() > 0);
         assert_eq!(std::mem::size_of::<super::ExtendedLimits>(), 144);
     }

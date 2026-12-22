@@ -131,7 +131,11 @@ impl Rewriter<'_> {
 
     fn stmt(&mut self, s: &mut TypedStmt) {
         match s {
-            TypedStmt::Let { init, .. } | TypedStmt::LetTuple { init, .. } => self.value(init),
+            TypedStmt::Let { init, .. } => self.value(init),
+            TypedStmt::LetPattern { pattern, init, .. } => {
+                self.matched(init, pattern.points_in());
+                pattern.held_mut(&mut |e| self.value(e));
+            }
             TypedStmt::Assign { target, value, .. } => {
                 self.place(target);
                 self.value(value);
@@ -145,7 +149,7 @@ impl Rewriter<'_> {
                 }
             }
             TypedStmt::Loop { kind, body, .. } => {
-                match kind {
+                match &mut **kind {
                     TypedLoopKind::Infinite => {}
                     TypedLoopKind::While(c) => self.value(c),
                     TypedLoopKind::Range { start, end, .. } => {
@@ -158,8 +162,9 @@ impl Rewriter<'_> {
                 self.block(body);
             }
             TypedStmt::Match { scrutinee, arms } => {
-                self.value(scrutinee);
+                self.matched(scrutinee, arms.iter().any(|a| a.pattern.points_in()));
                 for arm in arms {
+                    arm.pattern.held_mut(&mut |e| self.value(e));
                     if let Some(g) = &mut arm.guard {
                         self.value(g);
                     }
@@ -178,6 +183,11 @@ impl Rewriter<'_> {
             TypedStmt::Panic { msg: Some(m), .. } => self.value(m),
             TypedStmt::Return(None) | TypedStmt::Panic { msg: None, .. } | TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
         }
+    }
+
+    /// What a pattern is matched against, which is a place where the pattern points into it.
+    fn matched(&mut self, e: &mut TypedExpr, points_in: bool) {
+        if points_in { self.place(e) } else { self.value(e) }
     }
 
     /// An expression whose value is used.
@@ -212,7 +222,7 @@ impl Rewriter<'_> {
                 *e = TypedExpr {
                     ty,
                     kind: K::Block {
-                        body: TypedBlock::made(vec![TypedStmt::Let { name, ty: read.ty.clone(), init: read }, TypedStmt::Expr(check)]),
+                        body: TypedBlock::made(vec![TypedStmt::Let { name, ty: read.ty.clone(), init: read, fixed: false }, TypedStmt::Expr(check)]),
                         value: Box::new(local),
                     },
                 };
@@ -317,8 +327,9 @@ impl Rewriter<'_> {
                 self.value(else_expr);
             }
             K::MatchExpr { scrutinee, arms } => {
-                self.value(scrutinee);
+                self.matched(scrutinee, arms.iter().any(|a| a.pattern.points_in()));
                 for arm in arms {
+                    arm.pattern.held_mut(&mut |e| self.value(e));
                     if let Some(g) = &mut arm.guard {
                         self.value(g);
                     }

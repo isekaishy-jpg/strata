@@ -14,14 +14,17 @@
 
 use super::arith;
 use super::eval::EvalError;
+use super::fixed::{Init, Worked};
+use super::kept::{self, Kept};
 use super::value::Value;
 use crate::ast::{BinaryOp, CallConv, UnaryOp};
 use crate::builtins::Intrinsic;
 use crate::ir::{BlockId, Instr, IrFn, IrLowerer, IrTy, MemSize, ProgramView, Terminator, VReg};
-use crate::typed_ast::{TypedBlock, TypedExpr, TypedFn, TypedStmt};
+use crate::typed_ast::{TypedBlock, TypedExpr, TypedExprKind, TypedFn, TypedStmt};
 use crate::types::{FnId, GlobalId, Ty};
-use std::collections::HashMap;
+use crate::quick::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Instructions one constant may run.
 const STEP_LIMIT: u64 = 100_000_000;
@@ -41,10 +44,10 @@ const STR_TAG: u64 = 0xFFFD_0000_0000_0000;
 /// The texts of the strings constants hold inside arrays and records (BUG 370), each once.
 static SEALED: std::sync::Mutex<(Vec<std::sync::Arc<[u8]>>, Option<HashMap<std::sync::Arc<[u8]>, usize>>)> = std::sync::Mutex::new((Vec::new(), None));
 
-fn seal(text: &[u8]) -> u64 {
+pub(super) fn seal(text: &[u8]) -> u64 {
     let mut held = SEALED.lock().unwrap_or_else(|e| e.into_inner());
     let (texts, numbers) = &mut *held;
-    let numbers = numbers.get_or_insert_with(HashMap::new);
+    let numbers = numbers.get_or_insert_with(HashMap::default);
     if let Some(&n) = numbers.get(text) {
         return STR_TAG | n as u64;
     }
@@ -69,7 +72,7 @@ pub fn str_of(word: u64) -> Option<Vec<u8>> {
 pub fn str_words(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTable, out: &mut Vec<(usize, Vec<u8>)>) {
     let word = |o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
     match ty.base() {
-        Ty::Slice(elem) if **elem == Ty::U8 => out.extend(str_of(word(at)).map(|text| (at, text))),
+        Ty::Slice(elem) if *elem.base() == Ty::U8 => out.extend(str_of(word(at)).map(|text| (at, text))),
         Ty::Optional(inner) if !matches!(inner.base(), Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. }) => {
             if bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 {
                 str_words(inner, bytes, at, types, out);
@@ -116,9 +119,19 @@ pub struct Machine<'a> {
     used: usize,
     strings: HashMap<usize, u64>,
     globals: HashMap<GlobalId, u64>,
+    /// The fixed values worked out so far, and those being worked out now, outermost first.
+    worked: &'a Worked,
+    working: Vec<GlobalId>,
+    /// The results of earlier builds; and one found there, which ends the run that was to make it.
+    kept: &'a Kept,
+    found: Option<Value>,
+    /// The memory in use when the value being worked out was begun.
+    used_before: usize,
     /// How many types the descriptions held when last copied in.
     described: usize,
     steps: u64,
+    /// The step at which to look for a kept result, or to give up.
+    stop_at: u64,
     frames: Vec<Frame>,
     /// Register files of finished calls, kept to be used again.
     spare_regs: Vec<Vec<u64>>,
@@ -133,33 +146,100 @@ struct Stop {
 type Run<T> = Result<T, Stop>;
 
 impl<'a> Machine<'a> {
-    pub fn new(view: ProgramView<'a>, ready: &'a dyn Fn(FnId) -> bool) -> Self {
+    pub fn new(view: ProgramView<'a>, ready: &'a dyn Fn(FnId) -> bool, worked: &'a Worked, kept: &'a Kept) -> Self {
         Machine {
             view,
             lowerer: IrLowerer::new(view, true, true, true),
             ready,
-            fns: HashMap::new(),
-            block_maps: HashMap::new(),
+            fns: HashMap::default(),
+            block_maps: HashMap::default(),
             // Region 0 is never handed out, so the null address is outside every value.
             regions: vec![Region { bytes: Vec::new(), writable: false }],
             free: Vec::new(),
             used: 0,
-            strings: HashMap::new(),
-            globals: HashMap::new(),
+            strings: HashMap::default(),
+            globals: HashMap::default(),
+            worked,
+            working: Vec::new(),
+            kept,
+            found: None,
+            used_before: 0,
             described: 0,
             steps: 0,
+            stop_at: STEP_LIMIT,
             frames: Vec::new(),
             spare_regs: Vec::new(),
         }
+    }
+
+    /// The value of the module-level `let` or `var` `gid`, worked out now if it is not yet: with
+    /// steps and memory of its own, whatever the value that asks for it has used.
+    pub fn fixed(&mut self, gid: GlobalId) -> Result<Arc<Value>, EvalError> {
+        if let Some(v) = self.worked.borrow().get(&gid) {
+            return Ok(v.clone());
+        }
+        let globals = self.view.globals;
+        let Some(pending) = &globals[gid].pending else { return Err(EvalError::NotConstantGlobal(gid)) };
+        if self.working.contains(&gid) {
+            return Err(EvalError::Fault(format!("{} is needed to work itself out", pending.what)));
+        }
+        self.working.push(gid);
+        let frames = std::mem::take(&mut self.frames);
+        let steps = std::mem::take(&mut self.steps);
+        let used_before = std::mem::replace(&mut self.used_before, self.used);
+        // A mutable one is no other value's to read, but is made in the same way.
+        let place = pending.place.as_ref();
+        let look = place.is_some() && !self.kept.compare;
+        let stop_at = std::mem::replace(&mut self.stop_at, if look { kept::LOOK_AFTER } else { STEP_LIMIT });
+        let mut result = self.eval(&pending.expr);
+        let types = self.view.types;
+        if let Some(value) = self.found.take() {
+            result = Ok(value);
+        } else if self.steps >= kept::KEEP_AFTER
+            && let (Ok(value), Some(place)) = (&result, place)
+        {
+            if !self.kept.compare {
+                self.kept.keep(place, value, &pending.expr.ty, types);
+            } else if let Err(why) = self.kept.compare(place, value, &pending.expr.ty, types) {
+                result = Err(EvalError::Fault(why));
+            }
+        }
+        self.stop_at = stop_at;
+        self.used_before = used_before;
+        self.steps = steps;
+        self.frames = frames;
+        self.working.pop();
+        match result {
+            Ok(value) => {
+                let value = Arc::new(value);
+                self.worked.borrow_mut().insert(gid, value.clone());
+                Ok(value)
+            }
+            Err(e @ EvalError::Of(..)) => Err(e),
+            Err(e) => Err(EvalError::Of(gid, Box::new(e))),
+        }
+    }
+
+    /// The run has come to `stop_at`: it goes on, unless an earlier build's result makes the rest of
+    /// it needless, or it has gone on too long.
+    #[cold]
+    fn past_stop(&mut self) -> Run<()> {
+        if self.stop_at < STEP_LIMIT {
+            self.stop_at = STEP_LIMIT;
+            let pending = self.working.last().and_then(|&gid| self.view.globals[gid].pending.as_ref());
+            self.found = pending.and_then(|p| self.kept.find(p.place.as_ref()?, &p.expr.ty, self.view.types));
+            if self.found.is_none() {
+                return Ok(());
+            }
+        }
+        Err(self.stop(EvalError::Fault(format!("runs more than {STEP_LIMIT} steps"))))
     }
 
     /// The value of `e`, of a type a constant may hold, by running it.
     pub fn eval(&mut self, e: &TypedExpr) -> Result<Value, EvalError> {
         // The wrapper `e` runs in has no locals of its own: one read from outside `e` has no
         // value here (BUGS 184).
-        let (mut used, mut declared) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-        locals_in_expr(e, &mut used, &mut declared);
-        if let Some(name) = used.difference(&declared).next() {
+        if let Some(name) = outside_local(e) {
             return Err(EvalError::NotConstant(format!("the local variable `{name}`")));
         }
         // `fn() { return e }`, numbered past every real function so nothing calls it.
@@ -176,8 +256,10 @@ impl<'a> Machine<'a> {
         };
         let f = Rc::new(self.lowerer.lower_fn(&wrapper));
         let result = self.run_wrapper(&f, &e.ty);
+        // It is run once, and its place in memory may be the next one's.
+        self.block_maps.remove(&Rc::as_ptr(&f));
         result.map_err(|stop| {
-            if stop.chain.is_empty() {
+            if stop.chain.is_empty() || matches!(stop.error, EvalError::Of(..)) {
                 stop.error
             } else {
                 EvalError::InCall { chain: stop.chain, reason: Box::new(stop.error) }
@@ -198,7 +280,7 @@ impl<'a> Machine<'a> {
         let fault = |m: &str| Stop { chain: Vec::new(), error: EvalError::NotConstant(m.to_string()) };
         if let Some(addr) = sret {
             // A string is copied out; any other address would point into memory that is gone.
-            if *ty == Ty::str_ty() {
+            if ty.is_byte_run() {
                 let (ptr, len) = (self.read_u64(addr).map_err(|e| self.stop(e))?, self.read_u64(addr + 8).map_err(|e| self.stop(e))?);
                 let bytes = self.read_bytes(ptr, len as usize).map_err(|e| self.stop(e))?;
                 return Ok(Value::Str(bytes.iter().map(|&b| b as char).collect()));
@@ -228,7 +310,7 @@ impl<'a> Machine<'a> {
         let types = self.view.types;
         let word = |bytes: &[u8], o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
         match ty.base() {
-            Ty::Slice(elem) if **elem == Ty::U8 => {
+            Ty::Slice(elem) if *elem.base() == Ty::U8 => {
                 let (ptr, len) = (word(bytes, at), word(bytes, at + 8));
                 let marked = matches!(ptr & TAG_MASK, FN_TAG | EXTERN_TAG | STR_TAG);
                 if ptr >> 32 != 0
@@ -263,7 +345,7 @@ impl<'a> Machine<'a> {
 
     fn alloc(&mut self, size: usize, writable: bool) -> Result<u64, EvalError> {
         self.used += size;
-        if self.used > MEMORY_LIMIT {
+        if self.used - self.used_before.min(self.used) > MEMORY_LIMIT {
             return Err(EvalError::Fault(format!("uses more than {} MiB of memory", MEMORY_LIMIT >> 20)));
         }
         // A freed region's buffer is used again, zeroed, so a call's locals cost no allocation.
@@ -347,13 +429,14 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// The address of string constant `sid`, placed the first time it is used.
+    /// The address of string constant `sid`, placed the first time it is used, with the zero after it
+    /// that a built program's has.
     fn string_addr(&mut self, sid: usize) -> Result<u64, EvalError> {
         if let Some(&a) = self.strings.get(&sid) {
             return Ok(a);
         }
         let bytes = self.lowerer.strings()[sid].clone();
-        let a = self.alloc(bytes.len().max(1), false)?;
+        let a = self.alloc(bytes.len() + 1, false)?;
         self.regions[(a >> 32) as usize].bytes[..bytes.len()].copy_from_slice(&bytes);
         self.strings.insert(sid, a);
         Ok(a)
@@ -371,6 +454,11 @@ impl<'a> Machine<'a> {
         let user = self.view.globals.get(gid);
         if user.is_some_and(|g| g.mutable) {
             return Err(EvalError::NotConstantGlobal(gid));
+        }
+        if let Some(g) = user.filter(|g| g.pending.is_some()) {
+            let value = self.fixed(gid)?;
+            let types = self.view.types;
+            self.lowerer.give(g, &Init::of(&value, &g.ty, types, self.view.functions.len()));
         }
         let g = self.lowerer.globals()[gid].clone();
         let a = self.alloc(g.size, user.is_none())?;
@@ -444,7 +532,15 @@ impl<'a> Machine<'a> {
                 readable(&tf.name)
             )));
         }
-        let f = Rc::new(self.lowerer.lower_fn(tf));
+        let f = Rc::new(match tf.instead {
+            Some(crate::builtins::Instead::WhenCompiling(n)) => {
+                let number = TypedExpr { ty: tf.ret.clone(), kind: TypedExprKind::Int(n) };
+                let gives = if tf.ret == Ty::Void { None } else { Some(number) };
+                let body = TypedBlock::made(vec![TypedStmt::Return(gives)]);
+                self.lowerer.lower_fn(&TypedFn { body, ..tf.clone() })
+            }
+            _ => self.lowerer.lower_fn(tf),
+        });
         self.fns.insert(id, f.clone());
         Ok(f)
     }
@@ -514,15 +610,15 @@ impl<'a> Machine<'a> {
             let bb = &f.blocks[bi];
             for ins in &bb.instrs {
                 self.steps += 1;
-                if self.steps > STEP_LIMIT {
-                    return Err(self.stop(EvalError::Fault(format!("runs more than {STEP_LIMIT} steps"))));
+                if self.steps > self.stop_at {
+                    self.past_stop()?;
                 }
                 self.step(f, ins, regs, slots)?;
             }
             // A block's ending is a step too: a loop with an empty body is only jumps (BUGS 183).
             self.steps += 1;
-            if self.steps > STEP_LIMIT {
-                return Err(self.stop(EvalError::Fault(format!("runs more than {STEP_LIMIT} steps"))));
+            if self.steps > self.stop_at {
+                self.past_stop()?;
             }
             let next = match &bb.term {
                 Terminator::Jump(t) => *t,
@@ -554,6 +650,10 @@ impl<'a> Machine<'a> {
             };
         }
         match ins {
+            Instr::Lanes { .. } | Instr::Below { .. } => {}
+            Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
+                unreachable!("lanes are made by the optimizer, after which nothing is interpreted")
+            }
             Instr::Pos { line, .. } => {
                 if f.id < self.view.functions.len()
                     && let Some(fr) = self.frames.last_mut()
@@ -571,7 +671,7 @@ impl<'a> Machine<'a> {
             Instr::SlotAddr { dst, slot } => regs[*dst] = slots[*slot],
             Instr::Load { dst, addr, size, signed } => regs[*dst] = check!(self.load(regs[*addr], *size, *signed)),
             Instr::Store { addr, val, size } => check!(self.store(regs[*addr], regs[*val], *size)),
-            Instr::MemCopy { dst, src, size } => {
+            Instr::MemCopy { dst, src, size, .. } => {
                 if *size > 0 {
                     let (sn, soff) = check!(self.locate(regs[*src], *size, false));
                     let (n, off) = check!(self.locate(regs[*dst], *size, true));
@@ -793,7 +893,7 @@ fn value_holds_address(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::T
     let word = |o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
     match ty.base() {
         // A string kept by its text is no address (`seal`).
-        Ty::Slice(elem) if **elem == Ty::U8 => word(at) >> 32 != 0 && word(at) & TAG_MASK != STR_TAG,
+        Ty::Slice(elem) if *elem.base() == Ty::U8 => word(at) >> 32 != 0 && word(at) & TAG_MASK != STR_TAG,
         Ty::Ptr(_) | Ty::Row(_) | Ty::Slice(_) => word(at) >> 32 != 0,
         Ty::Fn { .. } => fn_of(word(at)).is_none(),
         Ty::Interface(_) => true,
@@ -816,9 +916,16 @@ fn value_holds_address(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::T
     }
 }
 
+/// A local variable `e` reads that is declared outside it, if there is one.
+pub fn outside_local(e: &TypedExpr) -> Option<String> {
+    let (mut used, mut declared) = (crate::quick::HashSet::default(), crate::quick::HashSet::default());
+    locals_in_expr(e, &mut used, &mut declared);
+    used.difference(&declared).min().cloned()
+}
+
 /// Collect the locals `e` reads into `used`, and the names it declares (with `let`, loop
 /// variables, match and `catch` bindings) into `declared`.
-fn locals_in_expr(e: &TypedExpr, used: &mut std::collections::HashSet<String>, declared: &mut std::collections::HashSet<String>) {
+fn locals_in_expr(e: &TypedExpr, used: &mut crate::quick::HashSet<String>, declared: &mut crate::quick::HashSet<String>) {
     use crate::typed_ast::TypedExprKind as K;
     let mut go = |x: &TypedExpr| locals_in_expr(x, used, declared);
     match &e.kind {
@@ -857,7 +964,7 @@ fn locals_in_expr(e: &TypedExpr, used: &mut std::collections::HashSet<String>, d
         K::Ok(inner) => inner.iter().for_each(|x| go(x)),
         K::Catch { expr, err_binding, handler } => {
             go(expr);
-            if let Some((n, _)) = err_binding {
+            if let Some((n, _)) = err_binding.as_deref() {
                 declared.insert(n.clone());
             }
             locals_in_block(handler, used, declared);
@@ -870,7 +977,7 @@ fn locals_in_expr(e: &TypedExpr, used: &mut std::collections::HashSet<String>, d
         K::MatchExpr { scrutinee, arms } => {
             locals_in_expr(scrutinee, used, declared);
             for arm in arms {
-                declared.extend(arm.pattern.bound_names());
+                locals_in_pattern(&arm.pattern, used, declared);
                 if let Some(g) = &arm.guard {
                     locals_in_expr(g, used, declared);
                 }
@@ -888,7 +995,18 @@ fn locals_in_expr(e: &TypedExpr, used: &mut std::collections::HashSet<String>, d
     }
 }
 
-fn locals_in_block(b: &TypedBlock, used: &mut std::collections::HashSet<String>, declared: &mut std::collections::HashSet<String>) {
+fn locals_in_pattern(p: &crate::typed_ast::TypedPattern, used: &mut crate::quick::HashSet<String>, declared: &mut crate::quick::HashSet<String>) {
+    use crate::typed_ast::TypedPattern;
+    declared.extend(p.bindings().iter().map(|b| b.name.clone()));
+    p.each(&mut |p| {
+        if let TypedPattern::Held(h) = p {
+            declared.insert(h.name.clone());
+        }
+    });
+    p.exprs(&mut |e| locals_in_expr(e, used, declared));
+}
+
+fn locals_in_block(b: &TypedBlock, used: &mut crate::quick::HashSet<String>, declared: &mut crate::quick::HashSet<String>) {
     use crate::typed_ast::TypedLoopKind;
     for st in &b.stmts {
         match st {
@@ -896,8 +1014,8 @@ fn locals_in_block(b: &TypedBlock, used: &mut std::collections::HashSet<String>,
                 declared.insert(name.clone());
                 locals_in_expr(init, used, declared);
             }
-            TypedStmt::LetTuple { bindings, init } => {
-                declared.extend(bindings.iter().map(|(n, _, _)| n.clone()));
+            TypedStmt::LetPattern { pattern, init, .. } => {
+                locals_in_pattern(pattern, used, declared);
                 locals_in_expr(init, used, declared);
             }
             TypedStmt::Assign { target, value, .. } => {
@@ -916,7 +1034,7 @@ fn locals_in_block(b: &TypedBlock, used: &mut std::collections::HashSet<String>,
                 }
             }
             TypedStmt::Loop { kind, body, .. } => {
-                match kind {
+                match &**kind {
                     TypedLoopKind::Infinite => {}
                     TypedLoopKind::While(c) => locals_in_expr(c, used, declared),
                     TypedLoopKind::Range { var, start, end } => {
@@ -935,7 +1053,7 @@ fn locals_in_block(b: &TypedBlock, used: &mut std::collections::HashSet<String>,
             TypedStmt::Match { scrutinee, arms } => {
                 locals_in_expr(scrutinee, used, declared);
                 for arm in arms {
-                    declared.extend(arm.pattern.bound_names());
+                    locals_in_pattern(&arm.pattern, used, declared);
                     if let Some(g) = &arm.guard {
                         locals_in_expr(g, used, declared);
                     }

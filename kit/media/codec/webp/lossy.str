@@ -1,0 +1,527 @@
+//! Lossy WebP: one key frame of VP8 (RFC 6386), as planes of light and of two halved colors.
+use std.mem
+use kit.media.codec.webp.tables
+
+up type LossyErr =
+    | Corrupt
+    | Unsupported
+    | NoMemory
+
+/// Yes or no answers, each with its chance of no in 256.
+type Bool = { p: ^u8, end: i64, at: i64 = 0, range: i64 = 254, held: u64 = 0, count: i64 = -8, ended: bool = false }
+
+fn Bool.new(b: []u8) -> Bool {
+    return Bool { p: b.ptr, end: b.len }
+}
+
+fn Bool.fill(r: *Bool) {
+    loop r.count < 0 || (r.count < 40 && r.at < r.end) {
+        var next: u64 = 0
+        if r.at < r.end { next = r.p[r.at] as u64 } else if r.at > r.end { r.ended = true }
+        r.at += 1
+        r.held = (r.held << 8) | next
+        r.count += 8
+    }
+}
+
+fn Bool.get(r: *Bool, chance: i64) -> bool {
+    if r.count < 0 { r.fill() }
+    let split = (r.range * chance) >> 8
+    let at = r.count as u64
+    if (r.held >> at) as i64 > split {
+        r.held -= (split + 1) as u64 << at
+        r.range -= split + 1
+        loop r.range < 127 { r.range = r.range * 2 + 1 r.count -= 1 }
+        return true
+    }
+    r.range = split
+    loop r.range < 127 { r.range = r.range * 2 + 1 r.count -= 1 }
+    return false
+}
+
+fn Bool.flag(r: *Bool) -> bool { return r.get(128) }
+
+fn Bool.bits(r: *Bool, n: i64) -> i64 {
+    var v: i64 = 0
+    loop _ in 0..n { v = v * 2 + (if r.get(128) { 1 } else { 0 }) }
+    return v
+}
+
+/// A number with its sign after it.
+fn Bool.signed(r: *Bool, n: i64) -> i64 {
+    let v = r.bits(n)
+    return if r.flag() { -v } else { v }
+}
+
+/// A change that may not be there.
+fn Bool.change(r: *Bool, n: i64) -> i64 { return if r.flag() { r.signed(n) } else { 0 } }
+
+let ZIGZAG: [16]i64 = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+let BANDS: [17]i64 = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+let THIRD: [3]i64 = [173, 148, 140]
+let FOURTH: [4]i64 = [176, 155, 140, 135]
+let FIFTH: [5]i64 = [180, 157, 141, 134, 130]
+let SIXTH: [11]i64 = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+fn Bool.large(r: *Bool, p: ^u8) -> i64 {
+    if !r.get(p[3] as i64) {
+        if !r.get(p[4] as i64) { return 2 }
+        return if r.get(p[5] as i64) { 4 } else { 3 }
+    }
+    if !r.get(p[6] as i64) {
+        if !r.get(p[7] as i64) { return if r.get(159) { 6 } else { 5 } }
+        let high: i64 = if r.get(165) { 9 } else { 7 }
+        return if r.get(145) { high + 1 } else { high }
+    }
+    var v: i64 = 0
+    if !r.get(p[8] as i64) {
+        if !r.get(p[9] as i64) {
+            loop i in 0..3 { v = v * 2 + (if r.get(THIRD[i]) { 1 } else { 0 }) }
+            return v + 11
+        }
+        loop i in 0..4 { v = v * 2 + (if r.get(FOURTH[i]) { 1 } else { 0 }) }
+        return v + 19
+    }
+    if !r.get(p[10] as i64) {
+        loop i in 0..5 { v = v * 2 + (if r.get(FIFTH[i]) { 1 } else { 0 }) }
+        return v + 35
+    }
+    loop i in 0..11 { v = v * 2 + (if r.get(SIXTH[i]) { 1 } else { 0 }) }
+    return v + 67
+}
+
+/// Numbers are held in 16 bits, and what does not fit goes round.
+fn short(v: i64) -> i64 { return ((v + 32768) & 65535) - 32768 }
+
+/// The coefficients of one block of 16. Gives the place after the last that was told.
+fn Bool.block(r: *Bool, chances: ^u8, near: i64, dc: i64, ac: i64, first: i64, out: ^i64) -> i64 {
+    var n = first
+    var p = ^chances[(BANDS[n] * 3 + near) * 11]
+    loop n < 16 {
+        if !r.get(p[0] as i64) { return n }
+        loop !r.get(p[1] as i64) {
+            n += 1
+            if n == 16 { return 16 }
+            p = ^chances[BANDS[n] * 33]
+        }
+        var v: i64 = 1
+        var next: i64 = 1
+        if r.get(p[2] as i64) { v = r.large(p) next = 2 }
+        if r.flag() { v = -v }
+        out[ZIGZAG[n]] = short(v * (if n > 0 { ac } else { dc }))
+        n += 1
+        p = ^chances[(BANDS[n] * 3 + next) * 11]
+    }
+    return 16
+}
+
+fn clip(x: i64) -> i64 { return if x < 0 { 0 } else if x > 255 { 255 } else { x } }
+
+fn wide(a: i64) -> i64 { return ((a * 20091) >> 16) + a }
+fn slim(a: i64) -> i64 { return (a * 35468) >> 16 }
+
+/// Add what the coefficients of a block stand for to the pixels that were foretold.
+fn restore(c: ^i64, p: ^u8, stride: i64) {
+    var t: [16]i64 = [0; 16]
+    loop i in 0..4 {
+        let a = c[i] + c[8 + i]
+        let b = c[i] - c[8 + i]
+        let e = slim(c[4 + i]) - wide(c[12 + i])
+        let d = wide(c[4 + i]) + slim(c[12 + i])
+        t[i * 4] = a + d
+        t[i * 4 + 1] = b + e
+        t[i * 4 + 2] = b - e
+        t[i * 4 + 3] = a - d
+    }
+    loop i in 0..4 {
+        let a = t[i] + 4 + t[8 + i]
+        let b = t[i] + 4 - t[8 + i]
+        let e = slim(t[4 + i]) - wide(t[12 + i])
+        let d = wide(t[4 + i]) + slim(t[12 + i])
+        let q = ^p[i * stride]
+        q[0] = clip(q[0] as i64 + ((a + d) >> 3)) as u8
+        q[1] = clip(q[1] as i64 + ((b + e) >> 3)) as u8
+        q[2] = clip(q[2] as i64 + ((b - e) >> 3)) as u8
+        q[3] = clip(q[3] as i64 + ((a - d) >> 3)) as u8
+    }
+}
+
+/// The first coefficients of 16 blocks, from a block of their own.
+fn spread(c: ^i64, out: ^i64) {
+    var t: [16]i64 = [0; 16]
+    loop i in 0..4 {
+        let a = c[i] + c[12 + i]
+        let b = c[4 + i] + c[8 + i]
+        let d = c[4 + i] - c[8 + i]
+        let e = c[i] - c[12 + i]
+        t[i] = a + b
+        t[8 + i] = a - b
+        t[4 + i] = e + d
+        t[12 + i] = e - d
+    }
+    loop i in 0..4 {
+        let k = i * 4
+        let dc = t[k] + 3
+        let a = dc + t[k + 3]
+        let b = t[k + 1] + t[k + 2]
+        let d = t[k + 1] - t[k + 2]
+        let e = dc - t[k + 3]
+        out[k * 16] = short((a + b) >> 3)
+        out[(k + 1) * 16] = short((e + d) >> 3)
+        out[(k + 2) * 16] = short((a - b) >> 3)
+        out[(k + 3) * 16] = short((e - d) >> 3)
+    }
+}
+
+/// Fill a square from the row above and the column to the left. 0 is their mean, 1 a slope, 2 down and 3 across.
+fn foretell(p: ^u8, stride: i64, n: i64, mode: i64, has_left: bool, has_top: bool) {
+    let top = ^p[-stride]
+    if mode == 0 {
+        var sum: i64 = 0
+        if has_top { loop i in 0..n { sum += top[i] as i64 } }
+        if has_left { loop i in 0..n { sum += p[i * stride - 1] as i64 } }
+        let both = has_top && has_left
+        let v = if both { (sum + n) / (n * 2) } else if has_top || has_left { (sum + n / 2) / n } else { 128 }
+        loop y in 0..n { loop x in 0..n { p[y * stride + x] = v as u8 } }
+        return
+    }
+    let corner = top[-1] as i64
+    loop y in 0..n {
+        let row = ^p[y * stride]
+        let left = row[-1]
+        if mode == 1 {
+            loop x in 0..n { row[x] = clip(left as i64 + top[x] as i64 - corner) as u8 }
+        } else if mode == 2 {
+            loop x in 0..n { row[x] = top[x] }
+        } else {
+            loop x in 0..n { row[x] = left }
+        }
+    }
+}
+
+fn two(e: ^i64, i: i64) -> u8 { return ((e[i] + e[i + 1] + 1) >> 1) as u8 }
+/// The middle of three, blurred with those beside it.
+fn three(e: ^i64, i: i64) -> u8 { return ((e[i - 1] + e[i] * 2 + e[i + 1] + 2) >> 2) as u8 }
+
+/// Fill a small block. `e` is its edge: the left column from below, the corner at 4, and 8 pixels above.
+fn small(p: ^u8, stride: i64, mode: i64, e: ^i64) {
+    if mode == 0 {
+        var sum: i64 = 4
+        loop i in 0..4 { sum += e[i] + e[5 + i] }
+        loop y in 0..4 { loop x in 0..4 { p[y * stride + x] = (sum >> 3) as u8 } }
+        return
+    }
+    loop y in 0..4 {
+        loop x in 0..4 {
+            var v: u8 = 0
+            if mode == 1 {
+                v = clip(e[3 - y] + e[5 + x] - e[4]) as u8
+            } else if mode == 2 {
+                v = three(e, 5 + x)
+            } else if mode == 3 {
+                v = if y == 3 { ((e[1] + e[0] * 3 + 2) >> 2) as u8 } else { three(e, 3 - y) }
+            } else if mode == 4 {
+                v = three(e, 4 + x - y)
+            } else if mode == 5 {
+                // Down and a little to the right.
+                let k = x * 2 - y
+                v = if k < -1 { three(e, 5 + k) } else if k == -1 { three(e, 4) } else if (k & 1) == 0 { two(e, 4 + k / 2) } else { three(e, 4 + (k + 1) / 2) }
+            } else if mode == 6 {
+                v = if x + y == 6 { ((e[11] + e[12] * 3 + 2) >> 2) as u8 } else { three(e, 6 + x + y) }
+            } else if mode == 7 {
+                // Down and a little to the left. The last two do not follow the rule.
+                let k = x + y / 2
+                v = if x == 3 && y == 2 { three(e, 10) } else if x == 3 && y == 3 { three(e, 11) } else if (y & 1) == 0 { two(e, 5 + k) } else { three(e, 6 + k) }
+            } else if mode == 8 {
+                let k = y * 2 - x
+                v = if k < -1 { three(e, 3 - k) } else if k == -1 { three(e, 4) } else if (k & 1) == 0 { two(e, 3 - k / 2) } else { three(e, 4 - (k + 1) / 2) }
+            } else {
+                let k = x + y * 2
+                v = if k > 5 { e[0] as u8 } else if k == 5 { ((e[1] + e[0] * 3 + 2) >> 2) as u8 } else if (k & 1) == 0 { two(e, 2 - k / 2) } else { three(e, 2 - k / 2) }
+            }
+            p[y * stride + x] = v
+        }
+    }
+}
+
+fn apart(a: u8, b: u8) -> i64 { return if a > b { (a - b) as i64 } else { (b - a) as i64 } }
+fn narrow(x: i64) -> i64 { return if x < -128 { -128 } else if x > 127 { 127 } else { x } }
+fn tiny(x: i64) -> i64 { return if x < -16 { -16 } else if x > 15 { 15 } else { x } }
+
+/// Smooth over an edge, for `n` pixels along it. `s` is the step across it.
+fn soften(from: ^u8, s: i64, along: i64, n: i64, limit: i64, inner: i64, sharp: i64, kind: i64) {
+    let most = limit * 2 + 1
+    loop i in 0..n {
+        let q = ^from[i * along]
+        let p = ^q[-s * 4]
+        let p1 = p[s * 2]
+        let p0 = p[s * 3]
+        let q0 = q[0]
+        let q1 = q[s]
+        if apart(p0, q0) * 4 + apart(p1, q1) > most { continue }
+        var hard = kind == 0
+        if kind != 0 {
+            let p2 = p[s]
+            let q2 = q[s * 2]
+            if apart(p[0], p2) > inner || apart(p2, p1) > inner || apart(p1, p0) > inner || apart(q[s * 3], q2) > inner || apart(q2, q1) > inner || apart(q1, q0) > inner { continue }
+            hard = apart(p1, p0) > sharp || apart(q1, q0) > sharp
+        }
+        let step = (q0 as i64 - p0 as i64) * 3
+        if hard {
+            let a = step + narrow(p1 as i64 - q1 as i64)
+            p[s * 3] = clip(p0 as i64 + tiny((a + 3) >> 3)) as u8
+            q[0] = clip(q0 as i64 - tiny((a + 4) >> 3)) as u8
+        } else if kind == 1 {
+            let a = tiny((step + 4) >> 3)
+            let b = (a + 1) >> 1
+            p[s * 2] = clip(p1 as i64 + b) as u8
+            p[s * 3] = clip(p0 as i64 + tiny((step + 3) >> 3)) as u8
+            q[0] = clip(q0 as i64 - a) as u8
+            q[s] = clip(q1 as i64 - b) as u8
+        } else {
+            let a = narrow(step + narrow(p1 as i64 - q1 as i64))
+            let x = (a * 27 + 63) >> 7
+            let y = (a * 18 + 63) >> 7
+            let z = (a * 9 + 63) >> 7
+            p[s] = clip(p[s] as i64 + z) as u8
+            p[s * 2] = clip(p1 as i64 + y) as u8
+            p[s * 3] = clip(p0 as i64 + x) as u8
+            q[0] = clip(q0 as i64 - x) as u8
+            q[s] = clip(q1 as i64 - y) as u8
+            q[s * 2] = clip(q[s * 2] as i64 - z) as u8
+        }
+    }
+}
+
+/// Light at `y`, and colors at `u` and `v` for every two pixels each way.
+up type Planes = { width: i64, height: i64, y: ^u8, stride: i64, u: ^u8, v: ^u8, half: i64 }
+
+type Segment = { y1: [2]i64 = [0; 2], y2: [2]i64 = [0; 2], uv: [2]i64 = [0; 2] }
+
+fn step(q: i64, most: i64) -> i64 { return if q < 0 { 0 } else if q > most { most } else { q } }
+
+/// The data of a `VP8 ` chunk.
+up fn decode(b: []u8, alloc: mem.Allocator) -> Planes ! LossyErr {
+    if b.len < 10 { return err(LossyErr.Corrupt) }
+    let tag = b[0] as i64 | (b[1] as i64 << 8) | (b[2] as i64 << 16)
+    if (tag & 1) != 0 { return err(LossyErr.Unsupported) }
+    if ((tag >> 1) & 7) > 3 || ((tag >> 4) & 1) == 0 || b[3] != 0x9d || b[4] != 1 || b[5] != 0x2a { return err(LossyErr.Corrupt) }
+    let w = (b[6] as i64 | (b[7] as i64 << 8)) & 0x3fff
+    let h = (b[8] as i64 | (b[9] as i64 << 8)) & 0x3fff
+    let size = tag >> 5
+    if w == 0 || h == 0 || size > b.len - 10 { return err(LossyErr.Corrupt) }
+    var r = Bool.new(b[10..10 + size])
+    _ = r.bits(2)
+    // Parts of the picture may have steps and smoothing of their own.
+    let segmented = r.flag()
+    var mapped = false
+    var outright = false
+    var quant: [4]i64 = [0; 4]
+    var strength: [4]i64 = [0; 4]
+    var which: [3]i64 = [255; 3]
+    if segmented {
+        mapped = r.flag()
+        if r.flag() {
+            outright = r.flag()
+            loop i in 0..4 { quant[i] = r.change(7) }
+            loop i in 0..4 { strength[i] = r.change(6) }
+        }
+        if mapped { loop i in 0..3 { if r.flag() { which[i] = r.bits(8) } } }
+    }
+    let simple = r.flag()
+    let level = r.bits(6)
+    let sharpness = r.bits(3)
+    let varied = r.flag()
+    var by_frame: [4]i64 = [0; 4]
+    var by_mode: [4]i64 = [0; 4]
+    if varied && r.flag() {
+        loop i in 0..4 { by_frame[i] = r.change(6) }
+        loop i in 0..4 { by_mode[i] = r.change(6) }
+    }
+    let count: i64 = 1 << r.bits(2)
+    var at = 10 + size + (count - 1) * 3
+    if at > b.len { return err(LossyErr.Corrupt) }
+    var parts: [8]Bool = [r; 8]
+    loop i in 0..count {
+        let k = 10 + size + i * 3
+        var n = b.len - at
+        if i < count - 1 {
+            n = b[k] as i64 | (b[k + 1] as i64 << 8) | (b[k + 2] as i64 << 16)
+            if n > b.len - at { return err(LossyErr.Corrupt) }
+        }
+        parts[i] = Bool.new(b[at..at + n])
+        at += n
+    }
+    let base = r.bits(7)
+    var move: [5]i64 = [0; 5]
+    loop i in 0..5 { move[i] = r.change(4) }
+    var sets: [4]Segment = [Segment {}; 4]
+    var levels: [8]i64 = [0; 8]
+    loop i in 0..4 {
+        let q = if !segmented { base } else if outright { quant[i] } else { quant[i] + base }
+        sets[i].y1 = [tables.DC[step(q + move[0], 127)] as i64, tables.AC[step(q, 127)] as i64]
+        let ac = (tables.AC[step(q + move[2], 127)] as i64 * 101581) >> 16
+        sets[i].y2 = [tables.DC[step(q + move[1], 127)] as i64 * 2, if ac < 8 { 8 } else { ac }]
+        sets[i].uv = [tables.DC[step(q + move[3], 117)] as i64, tables.AC[step(q + move[4], 127)] as i64]
+        loop k in 0..2 {
+            var l = if !segmented { level } else if outright { strength[i] } else { strength[i] + level }
+            if varied { l += by_frame[0] + (if k == 1 { by_mode[0] } else { 0 }) }
+            levels[i * 2 + k] = step(l, 63)
+        }
+    }
+    _ = r.flag()
+    var chances = tables.COEFFICIENTS
+    loop i in 0..1056 { if r.get(tables.UPDATES[i] as i64) { chances[i] = r.bits(8) as u8 } }
+    let skips = r.flag()
+    let skip = if skips { r.bits(8) } else { 0 }
+
+    let mw = (w + 15) >> 4
+    let mh = (h + 15) >> 4
+    // Around each plane is a border that the first row and column are foretold from.
+    let stride = mw * 16 + 32
+    let half = mw * 8 + 16
+    let area = stride * (mh * 16 + 1)
+    let less = half * (mh * 8 + 1)
+    let memory = mem.try_alloc_bytes(alloc, area + less * 2)
+    if memory == null { return err(LossyErr.NoMemory) }
+    let all: ^u8 = memory
+    let out = Planes { width: w, height: h, y: ^all[stride + 16], stride, u: ^all[area + half + 8], v: ^all[area + less + half + 8], half }
+    loop k in 0..3 {
+        let s = if k == 0 { stride } else { half }
+        let p = if k == 0 { out.y } else if k == 1 { out.u } else { out.v }
+        loop i in 0..(if k == 0 { mw * 16 + 5 } else { mw * 8 + 1 }) { p[i - s - 1] = 127 }
+        loop i in 0..mh * (if k == 0 { 16 } else { 8 }) { p[i * s - 1] = 129 }
+    }
+    var scratch = mem.Arena.new(&mem.heap)
+    defer scratch.destroy()
+    // For each large block, its smoothing, and what was in the lowest small blocks for the next row.
+    let smooth = mem.alloc_bytes(&scratch, mw * mh)
+    let over = mem.alloc_bytes(&scratch, mw * 9)
+    let above = mem.alloc_bytes(&scratch, mw * 4)
+    mem.zero_bytes(over, mw * 9)
+    mem.zero_bytes(above, mw * 4)
+    var c: [400]i64 = [0; 400]
+    var modes: [16]i64 = [0; 16]
+    loop my in 0..mh {
+        var beside: [9]u8 = [0; 9]
+        var left: [4]u8 = [0; 4]
+        let t = &parts[my & (count - 1)]
+        loop mx in 0..mw {
+            let s = if !mapped { 0 } else if r.get(which[0]) { if r.get(which[2]) { 3 } else { 2 } } else if r.get(which[1]) { 1 } else { 0 }
+            let bare = skips && r.get(skip)
+            let top = ^above[mx * 4]
+            var mode: i64 = 0
+            let split = !r.get(145)
+            if !split {
+                mode = if r.get(156) { if r.get(128) { 1 } else { 3 } } else if r.get(163) { 2 } else { 0 }
+                loop i in 0..4 { top[i] = mode as u8 left[i] = mode as u8 }
+            } else {
+                loop i in 0..16 {
+                    let p = ^tables.MODES[(top[i & 3] as i64 * 10 + left[i >> 2] as i64) * 9]
+                    let m = if !r.get(p[0] as i64) { 0 } else if !r.get(p[1] as i64) { 1 } else if !r.get(p[2] as i64) { 2 } else if !r.get(p[3] as i64) {
+                        if !r.get(p[4] as i64) { 3 } else if r.get(p[5] as i64) { 5 } else { 4 }
+                    } else if !r.get(p[6] as i64) { 6 } else if !r.get(p[7] as i64) { 7 } else if r.get(p[8] as i64) { 9 } else { 8 }
+                    modes[i] = m
+                    top[i & 3] = m as u8
+                    left[i >> 2] = m as u8
+                }
+            }
+            let shade = if !r.get(142) { 0 } else if !r.get(114) { 2 } else if r.get(183) { 1 } else { 3 }
+
+            let near = ^over[mx * 9]
+            var any = false
+            if bare {
+                loop i in 0..8 { near[i] = 0 beside[i] = 0 }
+                if !split { near[8] = 0 beside[8] = 0 }
+            } else {
+                mem.zero_bytes(^c[0] as ^u8, 3200)
+                let set = &sets[s]
+                var first: i64 = 0
+                var kind: i64 = 3
+                if !split {
+                    let n = t.block(^chances[264], (near[8] + beside[8]) as i64, set.y2[0], set.y2[1], 0, ^c[384])
+                    let told: u8 = if n > 0 { 1 } else { 0 }
+                    near[8] = told
+                    beside[8] = told
+                    spread(^c[384], ^c[0])
+                    first = 1
+                    kind = 0
+                }
+                loop i in 0..24 {
+                    var x = i & 3
+                    var y = i >> 2
+                    if i >= 16 { x = 4 + ((i - 16) >> 2) * 2 + (i & 1) y = 4 + ((i - 16) >> 2) * 2 + ((i >> 1) & 1) }
+                    let n = if i < 16 { t.block(^chances[kind * 264], (near[x] + beside[y]) as i64, set.y1[0], set.y1[1], first, ^c[i * 16]) } else { t.block(^chances[528], (near[x] + beside[y]) as i64, set.uv[0], set.uv[1], 0, ^c[i * 16]) }
+                    let told: u8 = if n > (if i < 16 { first } else { 0 }) { 1 } else { 0 }
+                    near[x] = told
+                    beside[y] = told
+                    if n > 1 || c[i * 16] != 0 { any = true }
+                }
+                if t.ended { return err(LossyErr.Corrupt) }
+            }
+            smooth[my * mw + mx] = (levels[s * 2 + (if split { 1 } else { 0 })] * 2 + (if split || any { 1 } else { 0 })) as u8
+
+            let p = ^out.y[(my * stride + mx) * 16]
+            if !split {
+                foretell(p, stride, 16, mode, mx > 0, my > 0)
+                if any { loop i in 0..16 { restore(^c[i * 16], ^p[(i >> 2) * 4 * stride + (i & 3) * 4], stride) } }
+            } else {
+                // What is above and to the right of the last column is above the whole block.
+                var right: [4]i64 = [0; 4]
+                loop k in 0..4 { right[k] = p[(if mx == mw - 1 && my > 0 { 15 } else { 16 + k }) - stride] as i64 }
+                loop i in 0..16 {
+                    let q = ^p[(i >> 2) * 4 * stride + (i & 3) * 4]
+                    var e: [14]i64 = [0; 14]
+                    loop k in 0..4 { e[k] = q[(3 - k) * stride - 1] as i64 }
+                    loop k in 0..5 { e[4 + k] = q[k - stride - 1] as i64 }
+                    loop k in 0..4 { e[9 + k] = if (i & 3) == 3 { right[k] } else { q[k + 4 - stride] as i64 } }
+                    small(q, stride, modes[i], ^e[0])
+                    if any { restore(^c[i * 16], q, stride) }
+                }
+            }
+            loop k in 0..2 {
+                let plane = if k == 0 { out.u } else { out.v }
+                let q = ^plane[(my * half + mx) * 8]
+                foretell(q, half, 8, shade, mx > 0, my > 0)
+                if any { loop i in 0..4 { restore(^c[(16 + k * 4 + i) * 16], ^q[(i >> 1) * 4 * half + (i & 1) * 4], half) } }
+            }
+        }
+        if r.ended { return err(LossyErr.Corrupt) }
+    }
+    if level == 0 { return ok(out) }
+
+    // Nothing above was foretold from smoothed pixels, so this comes when all is there.
+    loop my in 0..mh {
+        loop mx in 0..mw {
+            let l = smooth[my * mw + mx] as i64 >> 1
+            if l == 0 { continue }
+            let inside = (smooth[my * mw + mx] & 1) == 1
+            var inner = l
+            if sharpness > 0 {
+                inner = inner >> (if sharpness > 4 { 2 } else { 1 })
+                if inner > 9 - sharpness { inner = 9 - sharpness }
+            }
+            if inner < 1 { inner = 1 }
+            let limit = l * 2 + inner
+            let sharp: i64 = if l >= 40 { 2 } else if l >= 15 { 1 } else { 0 }
+            loop way in 0..2 {
+                // Edges that stand first, and then those that lie.
+                let edge = if way == 0 { mx > 0 } else { my > 0 }
+                loop k in 0..(if simple { 1 } else { 3 }) {
+                    let st = if k == 0 { stride } else { half }
+                    let n: i64 = if k == 0 { 16 } else { 8 }
+                    let plane = if k == 0 { out.y } else if k == 1 { out.u } else { out.v }
+                    let p = ^plane[(my * st + mx) * n]
+                    let s = if way == 0 { 1 } else { st }
+                    let along = if way == 0 { st } else { 1 }
+                    if edge { soften(p, s, along, n, limit + 4, inner, sharp, if simple { 0 } else { 2 }) }
+                    if inside {
+                        var i: i64 = 4
+                        loop i < n { soften(^p[i * s], s, along, n, limit, inner, sharp, if simple { 0 } else { 1 }) i += 4 }
+                    }
+                }
+            }
+        }
+    }
+    return ok(out)
+}

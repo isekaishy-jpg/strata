@@ -1,0 +1,388 @@
+//! Whole messages over a stream of bytes that delivers them in pieces, as a socket does: each is sent
+//! with its length before it, in `std.bin`'s LEB128 (one byte for a message shorter than 128), and
+//! given back whole however the pieces fell. Over any `io.Writer` and `io.Reader`: a socket, a pipe
+//! or a file.
+//!
+//!     var space: [4096]u8 = [0; 4096]
+//!     var out = io.Buffered.new(&socket, space[..])
+//!     try frame.write(&out, "hello")
+//!     try frame.write(&out, "again")
+//!     out.flush()
+//!
+//!     var held: [65536]u8 = [0; 65536]
+//!     var messages = frame.Messages.new(&socket, held[..])
+//!     loop {
+//!         let m = try messages.next()
+//!         if m == null { break }
+//!         ...
+//!     }
+
+use std.bin
+use std.io
+use std.mem
+test use std.fmt
+test use std.fs
+test use std.net
+test use std.pipe
+test use std.rand
+test use std.sync
+test use std.testing
+test use std.vec
+
+up type FrameErr =
+    /// The message is longer than the buffer it would be read into. Nothing of it was read.
+    | TooLong
+    /// What stands where a length should is not one: the other end sends something else.
+    | BadLength
+    /// The stream ended inside a message.
+    | CutShort
+    /// The reader or the writer failed, and keeps why.
+    | Failed
+
+/// The most bytes a length takes.
+let LENGTH_MAX: i64 = 10
+
+fn put(out: *io.Buffered, b: []u8) -> void ! FrameErr {
+    if b.len > 0 && out.write_some(b) != b.len { return err(FrameErr.Failed) }
+    return ok()
+}
+
+/// Write `msg`, its length before it, to `out`, which holds it until it is full or `flush` is called:
+/// so several small messages go to the socket together, and a length never goes by itself. After a
+/// failure part of a message may have been sent, and nothing more should be.
+up fn write(out: *io.Buffered, msg: []u8) -> void ! FrameErr {
+    var room: [32]u8 = [0; 32]
+    var here = mem.FixedArena.new(room[..])
+    var w = bin.Writer.new(&here, LENGTH_MAX)
+    w.write_uleb128(msg.len as u64)
+    try put(out, w.bytes())
+    // What fits goes beside the length, so that a message longer than the buffer does not leave
+    // its length to be sent alone.
+    let free = out.buf.len - out.len
+    let first = if msg.len < free { msg.len } else { free }
+    try put(out, msg[0..first])
+    return put(out, msg[first..msg.len])
+}
+
+/// The messages a reader delivers. What has arrived and has not been given yet is in `buf`, between
+/// `start` and `end`.
+up type Messages = {
+    inner: io.Reader,
+    buf: []u8,
+    start: i64 = 0,
+    end: i64 = 0,
+    /// The length of the message under way, once it is known.
+    len: ?i64 = null,
+}
+
+/// The messages of `inner`, gathered in `buf`, which must outlive this. No message may be longer than
+/// `buf`, which takes 10 bytes at least.
+up fn Messages.new(inner: io.Reader, buf: []u8) -> Messages {
+    assert(buf.len >= LENGTH_MAX)
+    return Messages { inner: inner, buf: buf }
+}
+
+/// The next message if all of it has arrived, without reading more: null if not. A view of `buf`, good
+/// until the next `fill` or `next`.
+up fn Messages.held(self: *Messages) -> ?[]u8 ! FrameErr {
+    if self.len == null {
+        var r = bin.Reader.new(self.buf[self.start..self.end])
+        let n = r.read_uleb128() catch |e| {
+            if e == bin.BinErr.Eof { return ok(null) }
+            return err(FrameErr.BadLength)
+        }
+        if n > self.buf.len as u64 { return err(FrameErr.TooLong) }
+        self.start += r.pos
+        self.len = n as i64
+    }
+    let len = self.len
+    if len == null || self.end - self.start < len { return ok(null) }
+    let from = self.start
+    self.start += len
+    self.len = null
+    return ok(self.buf[from..from + len])
+}
+
+/// Read once, as much as has come and there is room for, waiting if nothing has: false at the end of
+/// the stream. For a program that `net.poll` tells when there is something: `fill`, then `held`
+/// until it gives null.
+up fn Messages.fill(self: *Messages) -> bool ! FrameErr {
+    let left = self.end - self.start
+    if self.start > 0 && left > 0 { mem.move_bytes(self.buf.ptr, ^self.buf[self.start], left) }
+    self.start = 0
+    self.end = left
+    if left == self.buf.len { return ok(true) }
+    let n = self.inner.read_some(self.buf[left..self.buf.len]) catch { return err(FrameErr.Failed) }
+    self.end += n
+    return ok(n > 0)
+}
+
+/// The next message, reading until all of it has arrived: null when the stream ended after a whole one.
+/// A view of `buf`, good until the next `fill` or `next`.
+up fn Messages.next(self: *Messages) -> ?[]u8 ! FrameErr {
+    loop {
+        let m = try self.held()
+        if m != null { return ok(m) }
+        if !try self.fill() {
+            if self.len == null && self.start == self.end { return ok(null) }
+            return err(FrameErr.CutShort)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------
+
+// A reader that gives `bytes` a few at a time, and then ends or fails.
+test type Pieces = {
+    bytes: []u8,
+    rng: rand.Rng,
+    most: i64,
+    fails: bool = false,
+    reads: i64 = 0,
+}
+
+test fn Pieces.read_some(self: *Pieces, buf: []u8) -> i64 ! io.IoErr {
+    self.reads += 1
+    if self.bytes.len == 0 && self.fails { return err(io.IoErr.Failed) }
+    var n = 1 + self.rng.next_range(0, self.most)
+    if n > self.bytes.len { n = self.bytes.len }
+    if n > buf.len { n = buf.len }
+    mem.copy_bytes(buf.ptr, self.bytes.ptr, n)
+    self.bytes = self.bytes[n..self.bytes.len]
+    return ok(n)
+}
+
+// A writer that keeps what it is given and counts the times, and takes `most` bytes in all.
+test type Kept = { out: vec.Vec[u8], writes: i64 = 0, most: i64 = 1 << 40 }
+
+test fn Kept.write_some(self: *Kept, b: []u8) -> i64 {
+    self.writes += 1
+    let n = if b.len < self.most - self.out.len { b.len } else { self.most - self.out.len }
+    loop x in b[0..n] { self.out.push(x) }
+    return n
+}
+
+test type Case = { bytes: []u8, want: FrameErr }
+
+test fn why[T](r: T ! FrameErr) -> ?FrameErr {
+    let _ = r catch |e| { return e }
+    return null
+}
+
+test fn was(x: ?FrameErr, y: FrameErr) -> bool {
+    return x != null && x == y
+}
+
+// The byte at `i` of message `k`.
+test fn byte_of(k: i64, i: i64) -> u8 {
+    return ((k * 31 + i * 7 + (i >> 8)) & 255) as u8
+}
+
+test fn is_message(m: ?[]u8, k: i64, len: i64) -> bool {
+    if m == null || m.len != len { return false }
+    loop i, x in m { if x != byte_of(k, i) { return false } }
+    return true
+}
+
+test let LENGTHS: [12]i64 = [0, 1, 5, 127, 128, 129, 0, 299, 300, 0, 2, 64]
+
+test fn write_all(out: *io.Buffered) -> void ! FrameErr {
+    var msg: [300]u8 = [0; 300]
+    loop k, len in LENGTHS[..] {
+        loop i in 0..len { msg[i] = byte_of(k, i) }
+        try write(out, msg[0..len])
+    }
+    out.flush()
+    if out.len != 0 { return err(FrameErr.Failed) }
+    return ok()
+}
+
+test "messages arrive whole however the stream is cut" {
+    var kept = Kept { out: vec.Vec.new[u8](&testing.alloc) }
+    defer kept.out.free()
+    var held: [300]u8 = [0; 300]
+    // Buffers shorter and longer than a message.
+    let sizes = [1, 2, 7, 128, 300]
+    loop size in sizes[..] {
+        kept.out.clear()
+        var out = io.Buffered.new(&kept, held[0..size])
+        assert(why(write_all(&out)) == null)
+        assert(kept.out.len == 1055 + 12 + 4)
+        loop seed in 0..200 {
+            var from = Pieces { bytes: kept.out.slice(), rng: rand.Rng.new(seed as u64), most: 1 + seed * 3 }
+            var space: [300]u8 = [0; 300]
+            var messages = Messages.new(&from, space[..])
+            loop k, len in LENGTHS[..] {
+                let m = messages.next() catch { null }
+                assert(is_message(m, k, len))
+            }
+            let end = messages.next() catch { "not the end" }
+            let again = messages.next() catch { "not the end" }
+            assert(end == null && again == null)
+        }
+    }
+}
+
+test "small messages go together, and a length with its message" {
+    var kept = Kept { out: vec.Vec.new[u8](&testing.alloc) }
+    defer kept.out.free()
+    var space: [64]u8 = [0; 64]
+    var out = io.Buffered.new(&kept, space[..])
+    loop i in 0..8 { assert(why(write(&out, "small")) == null) }
+    assert(kept.writes == 0)
+    out.flush()
+    assert(kept.writes == 1 && kept.out.len == 48)
+    // Longer than the buffer: its length and its beginning, then the rest.
+    var long: [200]u8 = ['x'; 200]
+    assert(why(write(&out, long[..])) == null)
+    out.flush()
+    assert(kept.writes == 3 && kept.out.len == 48 + 202)
+}
+
+test "what is not a message is refused" {
+    var space: [16]u8 = [0; 16]
+    let cases: [7]Case = [
+        Case { bytes: "\x11", want: FrameErr.TooLong },
+        Case { bytes: "\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01", want: FrameErr.TooLong },
+        Case { bytes: "\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02", want: FrameErr.BadLength },
+        Case { bytes: "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01", want: FrameErr.BadLength },
+        Case { bytes: "\x80", want: FrameErr.CutShort },
+        Case { bytes: "\x03ab", want: FrameErr.CutShort },
+        Case { bytes: "\x01", want: FrameErr.CutShort },
+    ]
+    loop c in cases[..] {
+        loop most in 1..12 {
+            var from = Pieces { bytes: c.bytes, rng: rand.Rng.new(most as u64), most: most }
+            var messages = Messages.new(&from, space[..])
+            assert(was(why(messages.next()), c.want))
+            // It stays refused.
+            assert(was(why(messages.next()), c.want))
+        }
+    }
+    // As long as the buffer is not too long.
+    var from = Pieces { bytes: "\x100123456789abcdef\x00", rng: rand.Rng.new(1), most: 40 }
+    var messages = Messages.new(&from, space[..])
+    let whole = messages.next() catch { null }
+    assert(whole != null && whole as str == "0123456789abcdef")
+    let empty = messages.next() catch { null }
+    assert(empty != null && empty.len == 0)
+
+    // A reader that fails and a writer that will take no more.
+    var broken = Pieces { bytes: "\x01a\x02b", rng: rand.Rng.new(1), most: 1, fails: true }
+    var some = Messages.new(&broken, space[..])
+    let a = some.next() catch { null }
+    assert(a != null && a as str == "a" && was(why(some.next()), FrameErr.Failed))
+    var kept = Kept { out: vec.Vec.new[u8](&testing.alloc), most: 5 }
+    defer kept.out.free()
+    var small: [4]u8 = [0; 4]
+    var out = io.Buffered.new(&kept, small[..])
+    assert(why(write(&out, "abc")) == null && was(why(write(&out, "0123456789")), FrameErr.Failed))
+}
+
+test "one read gives every message that came with it" {
+    var space: [32]u8 = [0; 32]
+    var from = Pieces { bytes: "\x02ab\x00\x03cde\x05fg", rng: rand.Rng.new(3), most: 1000 }
+    var messages = Messages.new(&from, space[..])
+    let none = messages.held() catch { "" }
+    assert(none == null && from.reads == 0)
+    loop from.bytes.len > 0 { assert(messages.fill() catch { false }) }
+    let reads = from.reads
+    let a = messages.held() catch { null }
+    let b = messages.held() catch { null }
+    let c = messages.held() catch { null }
+    let d = messages.held() catch { "" }
+    // Each is good still, nothing having been read since.
+    assert(a != null && a as str == "ab" && b != null && b.len == 0 && c != null && c as str == "cde" && d == null)
+    assert(from.reads == reads)
+}
+
+test fn echo(listener: *net.Socket) -> u32 {
+    let at = listener.*
+    var s = at.accept() catch { return 1 }
+    defer s.close()
+    var space: [300]u8 = [0; 300]
+    var held: [100]u8 = [0; 100]
+    var messages = Messages.new(&s, space[..])
+    var out = io.Buffered.new(&s, held[..])
+    loop {
+        let m = messages.next() catch { return 2 }
+        if m == null { return 0 }
+        write(&out, m) catch { return 3 }
+        out.flush()
+    }
+    return 4
+}
+
+test fn over_a_socket() -> bool ! net.NetErr {
+    var listener = try net.listen(net.loopback_v4(0), 4)
+    defer listener.close()
+    var t = sync.spawn(echo, &listener)
+    defer t.join()
+    var c = try net.connect(listener.local_addr(), 5000)
+    defer c.close()
+    var held: [100]u8 = [0; 100]
+    var out = io.Buffered.new(&c, held[..])
+    write_all(&out) catch { return ok(false) }
+    try c.shutdown_send()
+    var space: [300]u8 = [0; 300]
+    var messages = Messages.new(&c, space[..])
+    loop k, len in LENGTHS[..] {
+        let m = messages.next() catch { return ok(false) }
+        if !is_message(m, k, len) { return ok(false) }
+    }
+    let end = messages.next() catch { return ok(false) }
+    return ok(end == null)
+}
+
+test fn send_down(name: *str) -> u32 {
+    var p = pipe.connect(name.*) catch { return 1 }
+    var held: [100]u8 = [0; 100]
+    var out = io.Buffered.new(&p, held[..])
+    let sent = why(write_all(&out)) == null
+    p.close()
+    return if sent { 0 } else { 2 }
+}
+
+test "over a socket, a pipe and a file" {
+    assert(over_a_socket() catch { false })
+
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    var name = fmt.format(&a, "\\\\.\\pipe\\strata_frame_{}", rand.Rng.new(7).next_u64())
+    var server = pipe.create_server(name, 4096) catch { assert(false)
+    return }
+    var t = sync.spawn(send_down, &name)
+    server.accept() catch { assert(false) }
+    var space: [300]u8 = [0; 300]
+    var piped = Messages.new(&server, space[..])
+    loop k, len in LENGTHS[..] {
+        let m = piped.next() catch { null }
+        assert(is_message(m, k, len))
+    }
+    let end = piped.next() catch { "" }
+    assert(end == null && server.failure == null)
+    t.join()
+    server.close()
+
+    let dir = fs.temp_dir(&a) catch { "" }
+    let path = fmt.format(&a, "{}strata_frame_test.bin", dir)
+    var w = fs.open(path, fs.Open.Write) catch { assert(false)
+    return }
+    defer { let _ = fs.delete_file(path) }
+    var held: [100]u8 = [0; 100]
+    var out = io.Buffered.new(&w, held[..])
+    assert(why(write_all(&out)) == null)
+    w.close()
+    var r = fs.open(path, fs.Open.Read) catch { assert(false)
+    return }
+    defer r.close()
+    var filed = Messages.new(&r, space[..])
+    loop k, len in LENGTHS[..] {
+        let m = filed.next() catch { null }
+        assert(is_message(m, k, len))
+    }
+    let last = filed.next() catch { "" }
+    assert(last == null)
+}

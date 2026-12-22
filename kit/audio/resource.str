@@ -72,6 +72,8 @@
 
 use std.bits
 use std.mem
+use std.str
+use std.utf8
 use std.sync
 use std.win32
 use core
@@ -352,6 +354,8 @@ up type Manager = {
     threads: ?^sync.Thread,
     nthreads: i64,
     queue: *job.Queue,
+    /// Jobs posted and not yet done.
+    undone: i64,
 }
 
 // `threads` of a `Manager` whose `threads` is set: using one without is a bug.
@@ -516,15 +520,13 @@ fn node_result(n: *Node) -> i64 { return ld(&n.result) }
 /// A NUL-terminated copy of `path` from `alloc`; give it back with `free_path`.
 fn copy_path(alloc: mem.Allocator, path: str) -> ^u8 {
     let p = mem.alloc_bytes(alloc, path.len + 1)
-    loop i in 0..path.len { p[i] = path[i] }
+    mem.copy_bytes(p, path.ptr, path.len)
     p[path.len] = 0
     return p
 }
 
 fn free_path(alloc: mem.Allocator, p: ^u8) {
-    var n: i64 = 0
-    loop p[n] != 0 { n += 1 }
-    mem.free_array[u8](alloc, p, n + 1)
+    mem.free_array[u8](alloc, p, str.c_len(p) + 1)
 }
 
 // One zeroed `T` from `alloc`, as the setup code expects.
@@ -613,7 +615,13 @@ fn Manager.decoder_cfg(self: *Manager) -> decoder.Config {
 
 /// `ma_resource_manager_post_job`.
 up fn Manager.post_job(self: *Manager, j: *job.Job) -> void ! core.AudioErr {
-    return self.queue.post(j)
+    // Counted before it is posted, for a job thread may have done it at once.
+    let _ = job.aadd(&self.undone, 1)
+    self.queue.post(j) catch |e| {
+        let _ = job.aadd(&self.undone, -1)
+        return err(e)
+    }
+    return ok()
 }
 
 /// `ma_resource_manager_post_job_quit`: tell job threads to stop.
@@ -630,6 +638,7 @@ up fn Manager.process_next_job(self: *Manager, timeout_ms: i64) -> bool ! core.A
     var j = job.Job.quit()
     let n = try self.queue.next(&j, timeout_ms)
     if n == job.Next.Quit { return ok(false) }
+    defer { let _ = job.aadd(&self.undone, -1) }
     try j.process()
     return ok(true)
 }
@@ -644,6 +653,20 @@ up fn Manager.pump(self: *Manager) -> i64 {
         n += 1
     }
     return n
+}
+
+/// Wait up to `timeout_ms` until every job posted is done, those a job posts in its turn among them,
+/// running them here if there are no job threads: true if none is left. What a stream has asked for
+/// is then there to be read.
+up fn Manager.wait_idle(self: *Manager, timeout_ms: i64) -> bool {
+    let start = job.now_ms()
+    loop {
+        if ld(&self.undone) == 0 { return true }
+        if job.now_ms() - start >= timeout_ms { return false }
+        if self.nthreads == 0 && self.pump() > 0 { continue }
+        job.sleep_ms(1)
+    }
+    return false
 }
 
 /// Wait for `n` to be signalled, running jobs here if there are no job threads.
@@ -701,11 +724,7 @@ fn free_note(alloc: mem.Allocator, n: ?*job.Notification) {
 // Files (the VFS replacement)
 
 fn open_file(path: ^u8) -> *u8 ! core.AudioErr {
-    var len: i64 = 0
-    loop path[len] != 0 {
-        len += 1
-    }
-    let wpath = mem.wide_temp(path[0..len])
+    let wpath = utf8.wide_path(str.from_c(path))
     if wpath == null {
         return err(core.AudioErr.DoesNotExist)
     }
@@ -2457,6 +2476,7 @@ fn job_thread_main(m: *Manager) -> u32 {
         let n = m.queue.next(&j, -1) catch |e| { return 0 }
         if n == job.Next.Quit { return 0 }
         let _ = j.process() catch |e| { }
+        let _ = job.aadd(&m.undone, -1)
     }
     return 0
 }

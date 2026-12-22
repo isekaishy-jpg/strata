@@ -8,7 +8,7 @@
 //! Neither changes what a program sees: the same bytes are read and written, and where the two
 //! places of a copy overlap so that an item copied is read again, the loop goes as it was written.
 
-use std::collections::{HashMap, HashSet};
+use crate::quick::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::choices::ways_on;
@@ -146,7 +146,7 @@ fn reads(ins: &Instr, v: VReg) -> bool {
 
 /// How much `addr` grows when `index` grows by 1, worked out by `way`.
 fn per_turn(way: &[Instr], addr: VReg, index: VReg) -> Option<i64> {
-    let mut grows: HashMap<VReg, i64> = HashMap::from([(index, 1)]);
+    let mut grows: HashMap<VReg, i64> = HashMap::from_iter([(index, 1)]);
     for ins in way {
         let of = |v: VReg| grows.get(&v).copied().unwrap_or(0);
         let (dst, by) = match *ins {
@@ -177,7 +177,7 @@ fn widen(f: &mut IrFn, c: CopyLoop) -> BlockId {
     };
     let turns = (WIDE / c.width) as i64;
     let mut copy = |way: &[Instr]| -> (Vec<Instr>, VReg) {
-        let mut names: HashMap<VReg, VReg> = HashMap::new();
+        let mut names: HashMap<VReg, VReg> = HashMap::default();
         let mut out = Vec::new();
         let mut last = c.index;
         for ins in way {
@@ -230,7 +230,7 @@ fn widen(f: &mut IrFn, c: CopyLoop) -> BlockId {
     match from_turn {
         Some((from_turn, from)) => {
             instrs.extend(from_turn);
-            instrs.push(Instr::MemCopy { dst: to, src: from, size: WIDE });
+            instrs.push(Instr::MemCopy { dst: to, src: from, size: WIDE, over: false });
         }
         None => instrs.push(Instr::MemZero { dst: to, size: WIDE }),
     }
@@ -283,7 +283,7 @@ fn from_root(made: &HashMap<VReg, (VReg, i64)>, v: VReg) -> (VReg, i64) {
 pub(crate) fn join_bytes(f: &mut IrFn) {
     let defs = count_defs(f);
     let uses = count_uses(f);
-    let mut made: HashMap<VReg, (VReg, i64)> = HashMap::new();
+    let mut made: HashMap<VReg, (VReg, i64)> = HashMap::default();
     for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
         if let Instr::AddImm { dst, src, imm } = *ins
             && defs[dst] == 1
@@ -331,9 +331,9 @@ fn join_loads(instrs: &mut Vec<Instr>, defs: &[usize], uses: &[usize], made: &Ha
     }
     let at: HashMap<VReg, usize> = instrs.iter().enumerate().filter_map(|(k, i)| instr_def_any(i).map(|d| (d, k))).filter(|(d, _)| defs[*d] == 1).collect();
     let joins = |i: &Instr| matches!(i, Instr::BinOp { op: BinaryOp::BitOr | BinaryOp::Add | BinaryOp::BitXor, ty: IrTy::I64, .. });
-    let mut gone: HashSet<usize> = HashSet::new();
+    let mut gone: HashSet<usize> = HashSet::default();
     // What goes before the instruction at a place.
-    let mut before: HashMap<usize, Instr> = HashMap::new();
+    let mut before: HashMap<usize, Instr> = HashMap::default();
     for k in (0..instrs.len()).rev() {
         // (What was made here already is not in `defs`.)
         let Some(top) = instr_def_any(&instrs[k]).filter(|d| defs.get(*d) == Some(&1)) else { continue };
@@ -481,7 +481,7 @@ pub(crate) fn drop_cuts(f: &mut IrFn) {
     let defs = count_defs(f);
     // How many of its low bits a value with one definition may have set; the rest are 0.
     let mut width: Vec<u32> = vec![64; f.vreg_types.len()];
-    let mut cut: HashMap<VReg, (VReg, u32)> = HashMap::new();
+    let mut cut: HashMap<VReg, (VReg, u32)> = HashMap::default();
     let mut any = false;
     for ins in f.blocks.iter_mut().flat_map(|b| &mut b.instrs) {
         match ins {
@@ -557,9 +557,9 @@ fn join_stores(instrs: &mut Vec<Instr>, defs: &[usize], made: &HashMap<VReg, (VR
     }
     // What was made here, or for the loads before, is not in `defs`, and is joined no further.
     let once = |v: VReg| defs.get(v) == Some(&1);
-    let mut constants: HashMap<VReg, i64> = HashMap::new();
+    let mut constants: HashMap<VReg, i64> = HashMap::default();
     // A value that is another from some bit up, as far as so many bits of it.
-    let mut part: HashMap<VReg, (VReg, u32, u32)> = HashMap::new();
+    let mut part: HashMap<VReg, (VReg, u32, u32)> = HashMap::default();
     for ins in instrs.iter() {
         let Some(d) = instr_def_any(ins).filter(|d| once(*d)) else { continue };
         match *ins {

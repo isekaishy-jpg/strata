@@ -1,0 +1,303 @@
+//! ETC1S, the smaller kind of Basis Universal: every 4 by 4 pixels name a color and a pattern out of two
+//! books that the whole file shares. From the public domain specification by Binomial.
+use std.mem
+
+/// Bits from the lowest up. Past the end there are zeros, and `over` counts how many were taken.
+type Bits = { b: []u8, at: i64 = 0, held: u64 = 0, count: i64 = 0, over: i64 = 0 }
+
+fn Bits.fill(r: *Bits) {
+    loop r.count <= 56 {
+        if r.at < r.b.len { r.held = r.held | ((r.b[r.at] as u64) << (r.count as u64)) } else { r.over += 8 }
+        r.at += 1
+        r.count += 8
+    }
+}
+
+fn Bits.take(r: *Bits, n: i64) -> i64 {
+    if r.count < n { r.fill() }
+    let v = (r.held & ((1 as u64 << (n as u64)) - 1)) as i64
+    r.held = r.held >> (n as u64)
+    r.count -= n
+    return v
+}
+
+fn Bits.ended(r: *Bits) -> bool { return r.over > r.count }
+
+/// A prefix code, as a table for its longest length: the symbol times 32, and the length. Where no code
+/// is, the length is 0.
+type Code = { table: ^u32, bits: i64 = 0 }
+
+fn build(lengths: ^u8, n: i64, alloc: mem.Allocator) -> ?Code {
+    var counts: [17]i64 = [0; 17]
+    var bits: i64 = 0
+    var used: i64 = 0
+    loop i in 0..n {
+        let l = lengths[i] as i64
+        if l == 0 { continue }
+        counts[l] += 1
+        used += 1
+        if l > bits { bits = l }
+    }
+    let t = mem.alloc_array[u32](alloc, 1 << bits)
+    mem.zero_bytes(t as ^u8, 4 << bits)
+    if used == 0 { return Code { table: t } }
+    var next: [18]i64 = [0; 18]
+    var code: i64 = 0
+    loop l in 1..17 {
+        next[l] = code
+        code = (code + counts[l]) << 1
+        if next[l] + counts[l] > 1 << l { return null }
+    }
+    // Only one symbol by itself may leave codes over.
+    if code != 1 << 17 && used != 1 { return null }
+    loop i in 0..n {
+        let l = lengths[i] as i64
+        if l == 0 { continue }
+        var c = next[l]
+        next[l] += 1
+        var k: i64 = 0
+        loop _ in 0..l { k = (k << 1) | (c & 1) c = c >> 1 }
+        loop k < 1 << bits { t[k] = (i * 32 + l) as u32 k += 1 << l }
+    }
+    return Code { table: t, bits }
+}
+
+/// The next symbol, or -1.
+fn Bits.symbol(r: *Bits, c: *Code) -> i64 {
+    if r.count < 16 { r.fill() }
+    let e = c.table[(r.held & ((1 as u64 << (c.bits as u64)) - 1)) as i64] as i64
+    let l = e & 31
+    if l == 0 { return -1 }
+    r.held = r.held >> (l as u64)
+    r.count -= l
+    return e >> 5
+}
+
+let ORDER: [21]i64 = [17, 18, 19, 20, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15, 16]
+
+fn Bits.code(r: *Bits, alloc: mem.Allocator) -> ?Code {
+    let n = r.take(14)
+    let lengths = mem.alloc_bytes(alloc, n + 1)
+    mem.zero_bytes(lengths, n + 1)
+    if n == 0 { return build(lengths, 0, alloc) }
+    let told = r.take(5)
+    if told < 1 || told > 21 { return null }
+    var small: [21]u8 = [0; 21]
+    loop i in 0..told { small[ORDER[i]] = r.take(3) as u8 }
+    let made = build(^small[0], 21, alloc)
+    if made == null { return null }
+    var c = made
+    var i: i64 = 0
+    loop i < n {
+        let s = r.symbol(&c)
+        if s < 0 || r.ended() { return null }
+        if s < 17 {
+            lengths[i] = s as u8
+            i += 1
+            continue
+        }
+        let times = if s == 17 { 3 + r.take(3) } else if s == 18 { 11 + r.take(7) } else if s == 19 { 3 + r.take(2) } else { 7 + r.take(7) }
+        if times > n - i { return null }
+        if s > 18 {
+            if i == 0 || lengths[i - 1] == 0 { return null }
+            loop k in 0..times { lengths[i + k] = lengths[i - 1] }
+        }
+        i += times
+    }
+    return build(lengths, n, alloc)
+}
+
+/// Numbers in pieces, each with a bit for whether more follow.
+fn Bits.pieces(r: *Bits, n: i64) -> i64 {
+    var v: i64 = 0
+    var at: i64 = 0
+    loop at < 32 {
+        let s = r.take(n + 1)
+        v = v | ((s & ((1 << n) - 1)) << at)
+        at += n
+        if s >> n == 0 { break }
+    }
+    return v
+}
+
+/// What the pictures of a file share.
+up type Books = {
+    colors: i64,
+    /// Red, green and blue of 5 bits, and how far the pattern goes from them.
+    color: ^u8,
+    patterns: i64,
+    /// Two bits a pixel, four pixels a byte.
+    pattern: ^u8,
+    codes: [4]Code,
+    history: i64,
+}
+
+/// Read the books and codes. They live in `alloc`, as does what was needed to read them.
+up fn read(colors: i64, patterns: i64, color_data: []u8, pattern_data: []u8, code_data: []u8, alloc: mem.Allocator) -> ?Books {
+    if colors < 1 || patterns < 1 { return null }
+    var r = Bits { b: color_data }
+    var steps: [4]Code = [Code { table: mem.alloc_array[u32](alloc, 1) }; 4]
+    loop i in 0..4 {
+        let c = r.code(alloc)
+        if c == null { return null }
+        steps[i] = c
+    }
+    let grey = r.take(1) == 1
+    let color = mem.alloc_bytes(alloc, colors * 4)
+    var last: [4]i64 = [16, 16, 16, 0]
+    loop i in 0..colors {
+        let s = r.symbol(&steps[3])
+        if s < 0 { return null }
+        last[3] = (last[3] + s) & 7
+        loop c in 0..(if grey { 1 } else { 3 }) {
+            let d = r.symbol(&steps[if last[c] <= 9 { 0 } else if last[c] <= 21 { 1 } else { 2 }])
+            if d < 0 { return null }
+            last[c] = (last[c] + d) & 31
+        }
+        loop c in 0..4 { color[i * 4 + c] = last[if grey && c < 3 { 0 } else { c }] as u8 }
+        if r.ended() { return null }
+    }
+    r = Bits { b: pattern_data }
+    if r.take(2) != 0 { return null }
+    let pattern = mem.alloc_bytes(alloc, patterns * 4)
+    if r.take(1) == 1 {
+        loop i in 0..patterns * 4 { pattern[i] = r.take(8) as u8 }
+    } else {
+        let made = r.code(alloc)
+        if made == null { return null }
+        var c = made
+        loop i in 0..patterns * 4 {
+            if i < 4 { pattern[i] = r.take(8) as u8 continue }
+            let s = r.symbol(&c)
+            if s < 0 || s > 255 || r.ended() { return null }
+            pattern[i] = pattern[i - 4] ^ s as u8
+        }
+    }
+    if r.ended() { return null }
+    r = Bits { b: code_data }
+    var codes = steps
+    loop i in 0..4 {
+        let made = r.code(alloc)
+        if made == null { return null }
+        codes[i] = made
+    }
+    let history = r.take(13)
+    if r.ended() { return null }
+    return Books { colors, color, patterns, pattern, codes, history }
+}
+
+let REACH: [8][2]i64 = [[2, 8], [5, 17], [9, 29], [13, 42], [18, 60], [24, 80], [33, 106], [47, 183]]
+
+fn clip(x: i64) -> u8 { return if x < 0 { 0 } else if x > 255 { 255 } else { x as u8 } }
+
+/// One picture of `w` by `h` pixels: three channels of each go to `out`, or the green one alone, from
+/// channel `first` on, with `step` bytes from one pixel to the next.
+up fn picture(k: *Books, b: []u8, w: i64, h: i64, out: ^u8, step: i64, first: i64, count: i64, alloc: mem.Allocator) -> bool {
+    var r = Bits { b }
+    let bw = (w + 3) / 4
+    let bh = (h + 3) / 4
+    let above = mem.alloc_array[i64](alloc, bw)
+    let hints = mem.alloc_array[i64](alloc, bw)
+    let history = mem.alloc_array[i64](alloc, k.history + 1)
+    loop i in 0..k.history + 1 { history[i] = 0 }
+    loop i in 0..bw { above[i] = 0 hints[i] = 0 }
+    var rover = k.history / 2
+    var hint: i64 = 0
+    var last_hint: i64 = 0
+    var hint_run: i64 = 0
+    var run: i64 = 0
+    var color: i64 = 0
+    loop by in 0..bh {
+        var corner: i64 = 0
+        loop bx in 0..bw {
+            // One symbol tells for two by two blocks where their colors come from.
+            if (bx & 1) == 0 {
+                if (by & 1) == 1 {
+                    hint = hints[bx]
+                } else {
+                    if hint_run > 0 {
+                        hint_run -= 1
+                        hint = last_hint
+                    } else {
+                        hint = r.symbol(&k.codes[0])
+                        if hint < 0 || hint > 256 { return false }
+                        if hint == 256 {
+                            hint_run = r.pieces(4) + 2
+                            hint = last_hint
+                        } else { last_hint = hint }
+                    }
+                    hints[bx] = hint >> 4
+                }
+            }
+            let from = hint & 3
+            hint = hint >> 2
+            let over = above[bx]
+            if from == 0 {
+                if bx == 0 { return false }
+            } else if from == 1 {
+                if by == 0 { return false }
+                color = over
+            } else if from == 2 {
+                if bx == 0 || by == 0 { return false }
+                color = corner
+            } else {
+                let d = r.symbol(&k.codes[1])
+                if d < 0 { return false }
+                color += d
+                if color >= k.colors { color -= k.colors }
+                if color >= k.colors { return false }
+            }
+            corner = over
+            above[bx] = color
+
+            var pattern: i64 = 0
+            var s = k.patterns
+            if run > 0 {
+                run -= 1
+            } else {
+                s = r.symbol(&k.codes[2])
+                if s < 0 || s > k.patterns + k.history { return false }
+                if s == k.patterns + k.history {
+                    let n = r.symbol(&k.codes[3])
+                    if n < 0 || n > 63 { return false }
+                    run = (if n == 63 { r.pieces(7) } else { n }) + 2
+                    s = k.patterns
+                }
+            }
+            if s >= k.patterns {
+                let i = s - k.patterns
+                if i >= k.history { return false }
+                pattern = history[i]
+                // What is used moves half of the way to the front.
+                history[i] = history[i / 2]
+                history[i / 2] = pattern
+            } else {
+                pattern = s
+                if k.history > 0 {
+                    history[rover] = s
+                    rover += 1
+                    if rover == k.history { rover = k.history / 2 }
+                }
+            }
+            if r.ended() { return false }
+
+            let c = ^k.color[color * 4]
+            let reach = REACH[c[3] as i64]
+            var shades: [4][3]u8 = [[0; 3]; 4]
+            loop i in 0..4 {
+                let d = if i == 0 { -reach[1] } else if i == 1 { -reach[0] } else { reach[i - 2] }
+                loop j in 0..3 { shades[i][j] = clip(((c[j] as i64 << 3) | (c[j] as i64 >> 2)) + d) }
+            }
+            loop y in 0..4 {
+                let line = k.pattern[pattern * 4 + y] as i64
+                if by * 4 + y >= h { break }
+                loop x in 0..4 {
+                    if bx * 4 + x >= w { break }
+                    let q = ^out[((by * 4 + y) * w + bx * 4 + x) * step + first]
+                    if count == 1 { q[0] = shades[(line >> (x * 2)) & 3][1] } else { loop j in 0..3 { q[j] = shades[(line >> (x * 2)) & 3][j] } }
+                }
+            }
+        }
+    }
+    return true
+}

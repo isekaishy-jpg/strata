@@ -1,0 +1,306 @@
+//! Bytes shown as `xxd` shows them, and read back: on each line an offset, the bytes in
+//! hexadecimal, and the same bytes as text where they are printable. For looking at a file's
+//! header, a packet, or anything else that is bytes and not text.
+//!
+//!     00000000: 5249 4646 2408 0000 5741 5645 666d 7420  RIFF$...WAVEfmt
+//!     00000010: 0000 0000 0000 0000 0000 0000 0000 0000  ................
+//!     *
+//!     00000400: 6461 7461                                data
+//!
+//! A `*` stands for the lines left out because each is the same as the one above it.
+
+use std.fmt
+use std.io
+use std.mem
+use std.str
+use std.vec
+
+up type Options = {
+    /// How many bytes a line shows, 1 to 256.
+    width: i64 = 16,
+    /// How many bytes stand together before a space; 0 puts none between them.
+    group: i64 = 2,
+    /// The offset of the first byte: where the bytes stood in the file or in memory.
+    start: u64 = 0,
+    /// Whether lines equal to the one above are left out for a `*`. The last line is always shown,
+    /// so that the length can be read from it.
+    fold: bool = true,
+}
+
+up type ReadErr =
+    /// The line of this number, the first being 1, is not an offset, a colon and bytes, nor a `*`
+    /// with a line above it and one below.
+    | NotALine(i64)
+    /// The offset on this line is not where the lines above it end.
+    | OutOfPlace(i64)
+    /// The bytes shown are more than the limit given.
+    | TooLong
+
+/// What `read` found: the bytes, and the offset the first of them stood at.
+up type Shown = {
+    start: u64,
+    bytes: vec.Vec[u8],
+}
+
+let WIDEST: i64 = 256
+let DIGITS: str = "0123456789abcdef"
+
+// The most a line takes: an offset of 16 digits, `: `, three characters a byte, two spaces, the
+// text and a line end.
+let LONGEST: i64 = 16 + 2 + WIDEST * 3 + 2 + WIDEST + 1
+
+fn check(o: *Options) {
+    if o.width < 1 || o.width > WIDEST { panic("hexdump: a width that is not 1 to 256") }
+    if o.group < 0 { panic("hexdump: a group of fewer than no bytes") }
+}
+
+// The line for `b`, which stood at `at`, written at `out`; gives its length.
+fn put_line(out: ^u8, at: u64, b: []u8, o: *Options) -> i64 {
+    // Eight digits, or as many as it takes.
+    var digits: i64 = 8
+    loop digits < 16 && at >> (digits * 4) as u64 != 0 { digits += 1 }
+    loop i in 0..digits { out[i] = DIGITS[((at >> ((digits - 1 - i) * 4) as u64) & 15) as i64] }
+    out[digits] = ':'
+    out[digits + 1] = ' '
+    var n = digits + 2
+    // A short line's text stands under that of the lines above it.
+    let spaces = if o.group == 0 { 0 } else { (o.width - 1) / o.group }
+    let text = n + o.width * 2 + spaces + 2
+    var left = o.group
+    loop i, c in b {
+        if left == 0 && o.group > 0 {
+            out[n] = ' '
+            n += 1
+            left = o.group
+        }
+        left -= 1
+        out[n] = DIGITS[(c >> 4) as i64]
+        out[n + 1] = DIGITS[(c & 15) as i64]
+        n += 2
+        out[text + i] = if c -% ' ' < 95 { c } else { '.' }
+    }
+    loop n < text {
+        out[n] = ' '
+        n += 1
+    }
+    out[text + b.len] = '\n'
+    return text + b.len + 1
+}
+
+/// Write `data` to `w` as lines, nothing if there are no bytes.
+up fn write(w: io.Writer, data: []u8, options: Options) {
+    let o = &options
+    check(o)
+    var line: [LONGEST]u8 = [0; LONGEST]
+    var i: i64 = 0
+    var folded = false
+    loop i < data.len {
+        let left = data.len - i
+        if o.fold && i > 0 && left > o.width && data[i..i + o.width] as str == data[i - o.width..i] as str {
+            if !folded { let _ = w.write_str("*\n") }
+            folded = true
+        } else {
+            folded = false
+            let n = put_line(^line[0], o.start +% i as u64, data[i..i + (if left < o.width { left } else { o.width })], o)
+            let _ = w.write_some(line[0..n])
+        }
+        i += o.width
+    }
+}
+
+/// `data` as lines, in memory from `alloc`.
+up fn to_str(data: []u8, options: Options, alloc: mem.Allocator) -> str {
+    var sb = fmt.StringBuilder.new(&mem.heap)
+    defer sb.free()
+    write(&sb, data, options)
+    let text = sb.as_str()
+    let out = mem.alloc_bytes(alloc, text.len)
+    mem.copy_bytes(out, text.ptr, text.len)
+    return out[0..text.len] as str
+}
+
+// The value of a hexadecimal digit, or 255. The letters are found by one test of both cases, and the
+// digits by one: which of the two a digit is cannot be guessed.
+fn digit(c: u8) -> u8 {
+    let n = c -% '0'
+    let l = (c | 32) -% 'a'
+    let letter: u8 = if l < 6 { l + 10 } else { 255 }
+    return if n < 10 { n } else { letter }
+}
+
+// The offset a line begins with, and where its bytes start.
+fn offset(line: str) -> ?(u64, i64) {
+    var at: u64 = 0
+    var n: i64 = 0
+    loop n < line.len && n <= 16 {
+        let d = digit(line[n])
+        if d > 15 { break }
+        at = at << 4 | d as u64
+        n += 1
+    }
+    if n == 0 || n > 16 || n >= line.len || line[n] != ':' { return null }
+    n += 1
+    if n < line.len && line[n] == ' ' { n += 1 }
+    return (at, n)
+}
+
+// The bytes on `line` from `i`, up to two spaces or its end, added to `out`; gives how many, or
+// null for what is not bytes.
+fn take_bytes(line: str, i_in: i64, out: *vec.Vec[u8]) -> ?i64 {
+    var i = i_in
+    var n: i64 = 0
+    loop i < line.len {
+        if line[i] == ' ' {
+            if i + 1 == line.len || line[i + 1] == ' ' { break }
+            i += 1
+        }
+        if i + 1 >= line.len { return null }
+        let hi = digit(line[i])
+        let lo = digit(line[i + 1])
+        if (hi | lo) > 15 { return null }
+        out.push(hi << 4 | lo)
+        n += 1
+        i += 2
+    }
+    return if n == 0 { null } else { n }
+}
+
+fn read_into(text: str, limit: i64, out: *vec.Vec[u8]) -> u64 ! ReadErr {
+    var start: u64 = 0
+    var number: i64 = 0
+    // The bytes on the line above, and the number of a `*` that no line has followed yet.
+    var above: i64 = 0
+    var star: i64 = 0
+    var lines = str.lines(text)
+    loop line in &lines {
+        number += 1
+        if line.len == 0 { continue }
+        if line == "*" {
+            if above == 0 || star != 0 { return err(ReadErr.NotALine(number)) }
+            star = number
+            continue
+        }
+        let found = offset(line)
+        if found == null { return err(ReadErr.NotALine(number)) }
+        let (at, from) = found
+        if above == 0 { start = at }
+        let gap = at -% (start +% out.len as u64)
+        if star != 0 {
+            // The lines left out, each the same as the last one shown.
+            if gap == 0 || gap % above as u64 != 0 { return err(ReadErr.OutOfPlace(number)) }
+            if gap > (limit - out.len) as u64 { return err(ReadErr.TooLong) }
+            out.reserve(gap as i64)
+            loop k in 0..gap as i64 { out.push(out.ptr[out.len - above]) }
+            star = 0
+        } else if gap != 0 {
+            return err(ReadErr.OutOfPlace(number))
+        }
+        let n = take_bytes(line, from, out)
+        if n == null { return err(ReadErr.NotALine(number)) }
+        if out.len > limit { return err(ReadErr.TooLong) }
+        above = n
+    }
+    if star != 0 { return err(ReadErr.NotALine(star)) }
+    return ok(start)
+}
+
+/// The bytes that `text` shows, as `write` or `xxd` wrote it, whatever its width and grouping. The
+/// bytes are read from the hexadecimal alone: what stands after two spaces is not looked at, so a
+/// file may be changed by changing its digits. A `*` can stand for any number of bytes, so no more
+/// than `limit` are made. Free the bytes with `bytes.free()`.
+up fn read(text: str, limit: i64, alloc: mem.Allocator) -> Shown ! ReadErr {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    let start = try read_into(text, limit, &out)
+    return ok(Shown { start: start, bytes: out })
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn reads_back(text: str, start: u64, want: []u8, a: mem.Allocator) -> bool {
+    let got = read(text, want.len, a) catch { return false }
+    return got.start == start && got.bytes.slice() as str == want as str
+}
+
+test fn fails(text: str, want: ReadErr) -> bool {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let _ = read(text, 1000, &a) catch |e| { return e == want }
+    return false
+}
+
+test "lines as xxd writes them" {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let some = "Hello world, sixteen+"
+    let ten = "00000100: 48656c6c 6f20776f 726c  Hello worl\n0000010a: 642c2073 69787465 656e  d, sixteen\n00000114: 2b                      +\n"
+    assert(to_str(^some[..], Options { width: 10, group: 4, start: 0x100 }, &a) == ten)
+    assert(to_str("Hello world\n", Options {}, &a) == "00000000: 4865 6c6c 6f20 776f 726c 640a            Hello world.\n")
+    assert(to_str("abcde", Options { width: 8, group: 3 }, &a) == "00000000: 616263 6465         abcde\n")
+    assert(to_str("abc", Options { group: 0 }, &a) == "00000000: 616263                            abc\n")
+    assert(to_str("", Options {}, &a) == "")
+    assert(reads_back(ten, 0x100, ^some[..], &a) && reads_back("", 0, "", &a))
+}
+
+test "lines that are the same are one, and the last is always there" {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let zeros: [100]u8 = [0; 100]
+    let first = "00000000: 0000 0000 0000 0000 0000 0000 0000 0000  ................\n"
+    let folded = fmt.format(&a, "{}*\n00000060: 0000 0000                                ....\n", first)
+    assert(to_str(zeros[..], Options {}, &a) == folded && reads_back(folded, 0, zeros[..], &a))
+    // The last line is whole, and the same.
+    let whole = to_str(zeros[0..48], Options {}, &a)
+    assert(whole == fmt.format(&a, "{}*\n00000020: 0000 0000 0000 0000 0000 0000 0000 0000  ................\n", first))
+    assert(reads_back(whole, 0, zeros[0..48], &a))
+    let two = to_str(zeros[0..32], Options {}, &a)
+    assert(str.count_byte(two, '\n') == 2 && !str.contains(two, "*"))
+    assert(str.count_byte(to_str(zeros[..], Options { fold: false }, &a), '\n') == 7)
+}
+
+test "what is shown is read back, at every length, width and grouping" {
+    var x: u64 = 0x9E37_79B9_7F4A_7C15
+    var data: [600]u8 = [0; 600]
+    loop round in 0..800 {
+        var a = mem.Arena.pages(1 << 20)
+        defer a.destroy()
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        // Few kinds of byte, so that lines repeat; now and then any at all.
+        let kinds = if round % 4 == 0 { 256 } else { 1 + round % 2 }
+        var w = x
+        loop i in 0..600 {
+            w = w *% 6364136223846793005 +% 1442695040888963407
+            data[i] = ((w >> 40) % kinds as u64) as u8
+        }
+        let n = (x % 600) as i64
+        let o = Options {
+            width: 1 + ((x >> 12) % (if round % 3 == 0 { 256 } else { 20 })) as i64,
+            group: ((x >> 24) % 10) as i64,
+            // Offsets of eight digits, of more, and round the end of what 64 bits hold.
+            start: if round % 5 == 0 { x } else { if round % 5 == 1 { 0xFFFF_FFFF_FFFF_FF00 } else { x >> 36 } },
+            fold: round % 7 != 0,
+        }
+        assert(reads_back(to_str(data[0..n], o, &a), if n == 0 { 0 } else { o.start }, data[0..n], &a))
+    }
+}
+
+test "what is not such lines is refused, and says where" {
+    assert(fails("hello", ReadErr.NotALine(1)) && fails("00000000: 41\n\n0000001 42", ReadErr.NotALine(3)) && fails(": 41", ReadErr.NotALine(1)))
+    assert(fails("00000000: 4", ReadErr.NotALine(1)) && fails("00000000: 41 4g", ReadErr.NotALine(1)) && fails("00000000:", ReadErr.NotALine(1)))
+    assert(fails("00000000000000000: 41", ReadErr.NotALine(1)))
+    // A line missing, one twice, and a `*` that does not come out even.
+    assert(fails("00000000: 4141  AA\n00000004: 42  B", ReadErr.OutOfPlace(2)) && fails("00000001: 41\n00000001: 41", ReadErr.OutOfPlace(2)))
+    assert(fails("00000000: 4141\n*\n00000005: 42", ReadErr.OutOfPlace(3)) && fails("00000000: 41\n*\n00000001: 41", ReadErr.OutOfPlace(3)))
+    // Nothing above it, nothing below it, and two together.
+    assert(fails("*\n00000000: 41", ReadErr.NotALine(1)) && fails("00000000: 41\n*\n", ReadErr.NotALine(2)) && fails("00000000: 41\n*\n*\n00000009: 41", ReadErr.NotALine(3)))
+    // A few characters that stand for more than there is room for.
+    assert(fails("00000000: 41\n*\n7fffffffffffffff: 41", ReadErr.TooLong) && fails("00000001: 41\n*\n00000000: 41", ReadErr.TooLong))
+    // Line ends of either kind, digits of either case, and a text that has been changed.
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    assert(reads_back("000000aB: Ab cD  whatever\r\n000000ad: 01\r\n", 0xAB, "\xAB\xCD\x01", &a))
+}

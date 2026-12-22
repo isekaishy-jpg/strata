@@ -5,7 +5,7 @@
 //! path to see that nothing is written over it, and `emit::hold_to`, which holds the code written
 //! for each instruction to the registers it is said to work in.
 
-use crate::ast::{BinaryOp, SimdBinOp, UnaryOp};
+use crate::ast::{BinaryOp, UnaryOp};
 use crate::builtins::{AtomicRmw, Intrinsic, MemOrder};
 use crate::ir::*;
 
@@ -122,10 +122,11 @@ impl Maker {
                     IrTy::F64 => MemSize::F64,
                     IrTy::F32 => MemSize::F32,
                     IrTy::I64 => self.r.of(&sizes),
+                    IrTy::Wide { .. } => unreachable!("a made-up program has no lanes"),
                 };
                 Instr::Store { addr, val, size }
             }
-            9 => Instr::MemCopy { dst: self.int(out), src: self.int(out), size: self.r.of(&[0, 1, 8, 15, 16, 24, 40, 128, 129, 400]) },
+            9 => Instr::MemCopy { dst: self.int(out), src: self.int(out), size: self.r.of(&[0, 1, 8, 15, 16, 24, 40, 63, 64, 65, 128, 129, 400]), over: self.r.of(&[false, true]) },
             10 => Instr::MemZero { dst: self.int(out), size: self.r.of(&[0, 1, 8, 15, 16, 24, 40, 128, 129, 400]) },
             11 | 12 => Instr::AddImm { src: self.int(out), imm: self.r.of(&[0, 1, -8, 100_000]), dst: self.result(IrTy::I64) },
             13 => Instr::MulImm { src: self.int(out), imm: self.r.of(&[3, -7, 1000]), dst: self.result(IrTy::I64) },
@@ -289,6 +290,7 @@ impl Maker {
                     IrTy::I64 => MemSize::B8,
                     IrTy::F32 => MemSize::F32,
                     IrTy::F64 => MemSize::F64,
+                    IrTy::Wide { .. } => unreachable!("a made-up program has no lanes"),
                 };
                 out.push(Instr::Load { dst: loaded, addr, size, signed });
                 let (lhs, rhs) = if self.r.yes() { (loaded, other) } else { (other, loaded) };
@@ -304,7 +306,7 @@ impl Maker {
                     2 => (Intrinsic::AtomicXchg { bytes, signed, order }, 2, true),
                     3 => (Intrinsic::AtomicCas { bytes, signed, order }, 3, true),
                     4 => (Intrinsic::AtomicFetch { op: self.r.of(&[AtomicRmw::Add, AtomicRmw::Sub, AtomicRmw::Or]), bytes, signed, order }, 2, true),
-                    5 => (Intrinsic::Simd(self.r.of(&[SimdBinOp::AddF64x2, SimdBinOp::MulF32x8])), 3, false),
+                    5 => (Intrinsic::AtomicFetch { op: AtomicRmw::Add, bytes, signed, order }, 2, true),
                     6 => (Intrinsic::Cpuid, 3, false),
                     _ => (self.r.of(&[Intrinsic::Xcr0, Intrinsic::Cycles]), 0, true),
                 };
@@ -384,6 +386,7 @@ fn the_allocator_passes_its_checks_on_functions_made_up_at_random() {
     for seed in 0..6000 {
         let f = made_up(seed);
         let program = IrProgram {
+            unworked: Default::default(),
             strings: Vec::new(),
             externs: vec![IrExtern { id: 0, dll: "kernel32.dll".to_string(), name: "Sleep".to_string() }],
             globals: Vec::new(),
@@ -393,6 +396,7 @@ fn the_allocator_passes_its_checks_on_functions_made_up_at_random() {
             files: Vec::new(),
             debug_types: Vec::new(),
             trace_stop: None,
+            trace_stop_from: None,
             stops: Vec::new(),
         };
         // Either check stops the compiler, naming the function: `made_up(seed)` makes it again.

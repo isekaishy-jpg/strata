@@ -39,7 +39,7 @@ pub fn format_type(ty: &TypeExpr) -> String {
         flat: 0,
         line_starts: vec![0],
         src: String::new(),
-        parens: std::collections::HashSet::new(),
+        parens: crate::quick::HashSet::default(),
     };
     f.fmt_type(ty);
     f.out
@@ -103,7 +103,7 @@ struct Formatter {
     /// type, which is then written from its value.
     src: String,
     /// The start and end of each expression the source has in parentheses of its own.
-    parens: std::collections::HashSet<(usize, usize)>,
+    parens: crate::quick::HashSet<(usize, usize)>,
     /// Above zero while a list is being tried on one line: the lists inside it are then
     /// written on that line too, and it is the outer one that breaks if the line is too long.
     flat: usize,
@@ -147,7 +147,7 @@ fn is_short_value(e: &Expr) -> bool {
 fn is_bracketed(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Call { .. } => true,
-        ExprKind::AddrOf(inner) | ExprKind::RowAt(inner) => is_bracketed(inner),
+        ExprKind::AddrOf(inner) | ExprKind::RowAt(inner) | ExprKind::Fixed(inner) => is_bracketed(inner),
         _ => false,
     }
 }
@@ -219,6 +219,18 @@ fn exposes_struct_lit(e: &Expr) -> bool {
         ExprKind::Call { callee, .. } => exposes_struct_lit(callee),
         _ => false,
     }
+}
+
+/// Whether `e` is one call of a function by its name or path, which `$` marks with no parentheses.
+fn is_named_call(e: &Expr) -> bool {
+    fn is_path(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Ident(name) => !crate::builtins::parser_reserves(name),
+            ExprKind::Field { base, .. } => is_path(base),
+            _ => false,
+        }
+    }
+    matches!(&e.kind, ExprKind::Call { callee, .. } if is_path(callee))
 }
 
 /// The handler of a `catch` when it is one expression, which is written without braces.
@@ -333,7 +345,7 @@ impl Formatter {
     /// operand that is itself an operator's expression keeps the parentheses the source gave
     /// it, needed or not: `(a as u64) | (b << 8)` and `a || (b && c)` say how they group.
     fn fmt_operand(&mut self, e: &Expr, at_least: u8) {
-        let written = rank(e) < POSTFIX && self.parens.contains(&(e.span.start, e.span.end));
+        let written = rank(e) < POSTFIX && self.parens.contains(&(e.span.start(), e.span.end()));
         if rank(e) < at_least || written {
             self.out.push('(');
             self.fmt_expr(e);
@@ -378,8 +390,8 @@ impl Formatter {
             let pending = self.comments.get(self.next_comment..).unwrap_or_default();
             let commented = pending
                 .iter()
-                .take_while(|c| c.start < arm.span.end)
-                .any(|c| c.start < only.span.start || c.start >= only.span.end);
+                .take_while(|c| c.start < arm.span.end())
+                .any(|c| c.start < only.span.start() || c.start >= only.span.end());
             if !commented && !matches!(only.kind, StmtKind::Block(_)) {
                 self.fmt_stmt(only);
                 return;
@@ -411,7 +423,7 @@ impl Formatter {
     /// `fn name(params, ...) -> ret` of a foreign declaration.
     fn fmt_extern_signature(&mut self, name: &str, params: &[Param], variadic: bool, ret: Option<&TypeExpr>) {
         self.out.push_str(&format!("fn {name}("));
-        let end = ret.map_or(params.last().map_or(0, |p| p.span.end), |r| r.span.start);
+        let end = ret.map_or(params.last().map_or(0, |p| p.span.end()), |r| r.span.start());
         self.fmt_params(params, end, variadic.then_some("..."));
         self.out.push(')');
         if let Some(r) = ret {
@@ -436,7 +448,7 @@ impl Formatter {
                 if !self.out.is_empty() {
                     self.out.push('\n');
                 }
-                self.item_comments(block.span.start);
+                self.item_comments(block.span.start());
                 self.out.push_str("extern ");
                 push_string_literal(&mut self.out, &block.dll);
                 if !block.conv.name().is_empty() {
@@ -446,7 +458,7 @@ impl Formatter {
                 self.out.push_str(" {\n");
                 self.indent += 1;
                 for member in &m.items[block.members.clone()] {
-                    self.comments_before(member.span.start);
+                    self.comments_before(member.span.start());
                     self.push_indent();
                     if member.vis == Visibility::Up {
                         self.out.push_str("up ");
@@ -458,10 +470,10 @@ impl Formatter {
                         ItemKind::ExternVar { name, ty, .. } => self.fmt_extern_var(name, ty),
                         _ => {}
                     }
-                    self.comment_after(member.span.end);
+                    self.comment_after(member.span.end());
                     self.out.push('\n');
                 }
-                self.comments_before(block.span.end);
+                self.comments_before(block.span.end());
                 self.indent -= 1;
                 self.out.push_str("}\n");
                 i = block.members.end;
@@ -472,20 +484,20 @@ impl Formatter {
                 if !self.out.is_empty() {
                     self.out.push('\n');
                 }
-                self.item_comments(group.span.start);
+                self.item_comments(group.span.start());
                 self.out.push_str(&format!("snode {} {{\n", group.name));
                 self.indent += 1;
                 for (index, member) in m.items[group.members.clone()].iter().enumerate() {
                     if index > 0 {
                         self.out.push('\n');
                     }
-                    self.comments_before(member.span.start);
+                    self.comments_before(member.span.start());
                     self.push_indent();
                     self.fmt_item(member);
-                    self.comment_after(member.span.end);
+                    self.comment_after(member.span.end());
                     self.out.push('\n');
                 }
-                self.comments_before(group.span.end);
+                self.comments_before(group.span.end());
                 self.indent -= 1;
                 self.out.push_str("}\n");
                 i = group.members.end;
@@ -494,7 +506,7 @@ impl Formatter {
             }
             let item = &m.items[i];
             let has_comments =
-                self.comments.get(self.next_comment).is_some_and(|c| c.start < item.span.start);
+                self.comments.get(self.next_comment).is_some_and(|c| c.start < item.span.start());
             let compact = !has_comments
                 && matches!((previous, &item.kind),
                     (Some(ItemKind::Use { .. }), ItemKind::Use { .. }) |
@@ -503,9 +515,9 @@ impl Formatter {
             if !self.out.is_empty() && !compact {
                 self.out.push('\n');
             }
-            self.item_comments(item.span.start);
+            self.item_comments(item.span.start());
             self.fmt_item(item);
-            self.comment_after(item.span.end);
+            self.comment_after(item.span.end());
             self.out.push('\n');
             previous = Some(&item.kind);
             i += 1;
@@ -600,13 +612,16 @@ impl Formatter {
                         self.out.push_str("interface {\n");
                         self.indent += 1;
                         for m in methods {
-                            self.comments_before(m.span.start);
+                            self.comments_before(m.span.start());
                             self.push_indent();
                             self.out.push_str("fn ");
                             self.out.push_str(&m.name);
                             self.out.push('(');
+                            if m.names_self {
+                                self.out.push_str("self");
+                            }
                             for (pi, p) in m.params.iter().enumerate() {
-                                if pi > 0 {
+                                if pi > 0 || m.names_self {
                                     self.out.push_str(", ");
                                 }
                                 self.out.push_str(&p.name);
@@ -619,10 +634,10 @@ impl Formatter {
                                 self.fmt_type(rt);
                             }
                             // Comments stay where they were, as in a struct's body.
-                            self.comment_after(m.span.end);
+                            self.comment_after(m.span.end());
                             self.out.push('\n');
                         }
-                        self.comments_before(item.span.end);
+                        self.comments_before(item.span.end());
                         self.indent -= 1;
                         self.out.push('}');
                     }
@@ -631,7 +646,7 @@ impl Formatter {
                         self.out.push_str("{\n");
                         self.indent += 1;
                         for fd in fields {
-                            self.comments_before(fd.span.start);
+                            self.comments_before(fd.span.start());
                             self.push_indent();
                             self.out.push_str(&fd.name);
                             self.out.push_str(": ");
@@ -644,10 +659,10 @@ impl Formatter {
                                 self.fmt_expr(def);
                             }
                             self.out.push(',');
-                            self.comment_after(fd.span.end);
+                            self.comment_after(fd.span.end());
                             self.out.push('\n');
                         }
-                        self.comments_before(item.span.end);
+                        self.comments_before(item.span.end());
                         self.indent -= 1;
                         self.out.push('}');
                     }
@@ -658,7 +673,7 @@ impl Formatter {
                             if idx > 0 {
                                 self.out.push('\n');
                             }
-                            self.comments_before(v.span.start);
+                            self.comments_before(v.span.start());
                             self.push_indent();
                             self.out.push_str("| ");
                             self.out.push_str(&v.name);
@@ -672,14 +687,12 @@ impl Formatter {
                                 }
                                 self.out.push(')');
                             }
-                            if let (Some(value), Some(at)) = (v.value, v.value_span) {
+                            // As it is written, so that `0x10` stays `0x10`.
+                            if let Some(given) = v.given_span.and_then(|at| self.src.get(at.start()..at.end())) {
                                 self.out.push_str(" = ");
-                                match self.src.get(at.start..at.end) {
-                                    Some(text) => self.out.push_str(text.trim()),
-                                    None => self.out.push_str(&value.to_string()),
-                                }
+                                self.out.push_str(given.trim());
                             }
-                            self.comment_after(v.span.end);
+                            self.comment_after(v.span.end());
                         }
                         self.indent -= 1;
                     }
@@ -735,7 +748,7 @@ impl Formatter {
                     self.out.push(']');
                 }
                 self.out.push('(');
-                self.fmt_params(params, ret.as_ref().map_or(body.span.start, |r| r.span.start), None);
+                self.fmt_params(params, ret.as_ref().map_or(body.span.start(), |r| r.span.start()), None);
                 self.out.push(')');
                 if let Some(r) = ret {
                     self.out.push_str(" -> ");
@@ -767,9 +780,9 @@ impl Formatter {
     /// list is known to be over (the result type, the body), and `tail` a foreign
     /// function's `...`.
     fn fmt_params(&mut self, params: &[Param], end: usize, tail: Option<&'static str>) {
-        let start = params.first().map_or(end, |p| p.span.start);
+        let start = params.first().map_or(end, |p| p.span.start());
         let list = List { span: (start, end.max(start)), pad: false, fill: false, tail };
-        self.fmt_list(params.len(), list, &|i| (params[i].span.start, params[i].span.end, false), &|f, i| {
+        self.fmt_list(params.len(), list, &|i| (params[i].span.start(), params[i].span.end(), false), &|f, i| {
             f.out.push_str(&params[i].name);
             f.out.push_str(": ");
             f.fmt_type(&params[i].ty);
@@ -1013,10 +1026,10 @@ impl Formatter {
         } else if blocks {
             self.out.push_str("{\n");
             self.indent += 1;
-            self.comments_before(e.span.start);
+            self.comments_before(e.span.start());
             self.push_indent();
             self.fmt_expr(e);
-            self.comment_after(e.span.end);
+            self.comment_after(e.span.end());
             self.out.push('\n');
             self.indent -= 1;
             self.push_indent();
@@ -1056,15 +1069,15 @@ impl Formatter {
         self.indent += 1;
         let mut prev_end = None;
         for st in &b.stmts {
-            self.stmt_gap(prev_end, st.span.start);
+            self.stmt_gap(prev_end, st.span.start());
             self.push_indent();
             self.fmt_stmt(st);
-            self.comment_after(st.span.end);
+            self.comment_after(st.span.end());
             self.out.push('\n');
-            prev_end = Some(st.span.end);
+            prev_end = Some(st.span.end());
         }
         // Comments before the closing brace.
-        self.comments_before(b.span.end.saturating_sub(1));
+        self.comments_before(b.span.end().saturating_sub(1));
         self.indent -= 1;
         self.push_indent();
         self.out.push('}');
@@ -1087,14 +1100,10 @@ impl Formatter {
                 self.out.push_str(" = ");
                 self.fmt_expr(init);
             }
-            StmtKind::LetTuple {
-                mutable,
-                names,
-                init,
-            } => {
-                self.out.push_str(if *mutable { "var (" } else { "let (" });
-                self.out.push_str(&names.join(", "));
-                self.out.push_str(") = ");
+            StmtKind::LetPattern { mutable, pattern, init } => {
+                self.out.push_str(if *mutable { "var " } else { "let " });
+                self.fmt_pattern(pattern);
+                self.out.push_str(" = ");
                 self.fmt_expr(init);
             }
             StmtKind::Assign { target, op, value } => {
@@ -1143,7 +1152,7 @@ impl Formatter {
                     self.out.push_str(": ");
                 }
                 self.out.push_str("loop ");
-                match kind {
+                match &**kind {
                     LoopKind::Infinite => {}
                     LoopKind::While(c) => {
                         self.fmt_cond(c);
@@ -1180,7 +1189,7 @@ impl Formatter {
                 self.out.push_str(" {\n");
                 self.indent += 1;
                 for arm in arms {
-                    self.comments_before(arm.span.start);
+                    self.comments_before(arm.span.start());
                     self.push_indent();
                     self.fmt_pattern(&arm.pattern);
                     if let Some(g) = &arm.guard {
@@ -1189,10 +1198,10 @@ impl Formatter {
                     }
                     self.out.push_str(" => ");
                     self.fmt_arm_body(arm);
-                    self.comment_after(arm.span.end);
+                    self.comment_after(arm.span.end());
                     self.out.push('\n');
                 }
-                self.comments_before(st.span.end.saturating_sub(1));
+                self.comments_before(st.span.end().saturating_sub(1));
                 self.indent -= 1;
                 self.push_indent();
                 self.out.push('}');
@@ -1256,18 +1265,80 @@ impl Formatter {
                 self.fmt_pattern_value(*end, *end_span);
             }
             Pattern::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
-            Pattern::Variant { ty_path, args } => {
-                self.out.push_str(&ty_path.join("."));
+            Pattern::Named { path, args, .. } => {
+                self.out.push_str(&path.join("."));
                 if !args.is_empty() {
-                    self.out.push('(');
-                    for (i, a) in args.iter().enumerate() {
-                        if i > 0 {
-                            self.out.push_str(", ");
-                        }
-                        self.fmt_pattern(a);
-                    }
-                    self.out.push(')');
+                    self.fmt_patterns('(', args, ')');
                 }
+            }
+            Pattern::Equal(name, _) => {
+                self.out.push('`');
+                self.out.push_str(name);
+                self.out.push('`');
+            }
+            Pattern::View(name, _) => {
+                self.out.push('&');
+                self.out.push_str(name);
+            }
+            Pattern::Text(text, span) => self.fmt_pattern_text(text, *span),
+            Pattern::TextAnd { text, text_span, ends, rest } => {
+                if *ends {
+                    self.fmt_rest(rest);
+                    self.out.push(' ');
+                }
+                self.fmt_pattern_text(text, *text_span);
+                if !*ends {
+                    self.out.push(' ');
+                    self.fmt_rest(rest);
+                }
+            }
+            Pattern::Ok(None, _) => self.out.push_str("ok()"),
+            Pattern::Ok(Some(p), _) => {
+                self.out.push_str("ok");
+                self.fmt_patterns('(', std::slice::from_ref(p), ')');
+            }
+            Pattern::Err(p, _) => {
+                self.out.push_str("err");
+                self.fmt_patterns('(', std::slice::from_ref(p), ')');
+            }
+            Pattern::Tuple(all, _) => self.fmt_patterns('(', all, ')'),
+            Pattern::Record { ty, fields, open } => {
+                self.fmt_type(ty);
+                self.out.push_str(" {");
+                for (i, f) in fields.iter().enumerate() {
+                    self.out.push_str(if i > 0 { ", " } else { " " });
+                    if !f.short && !matches!(&f.pattern, Pattern::Named { path, args, .. } if args.is_empty() && *path == [f.name.as_str()]) {
+                        self.out.push_str(&f.name);
+                        self.out.push_str(": ");
+                    }
+                    self.fmt_pattern(&f.pattern);
+                }
+                if *open {
+                    self.out.push_str(if fields.is_empty() { " .." } else { ", .." });
+                }
+                self.out.push_str(if fields.is_empty() && !*open { "}" } else { " }" });
+            }
+            Pattern::List { front, rest, back, .. } => {
+                self.out.push('[');
+                let mut first = true;
+                let mut comma = |s: &mut Self| {
+                    if !std::mem::take(&mut first) {
+                        s.out.push_str(", ");
+                    }
+                };
+                for p in front {
+                    comma(self);
+                    self.fmt_pattern(p);
+                }
+                if let Some(rest) = rest {
+                    comma(self);
+                    self.fmt_rest(rest);
+                }
+                for p in back {
+                    comma(self);
+                    self.fmt_pattern(p);
+                }
+                self.out.push(']');
             }
             Pattern::Or(pats) => {
                 for (i, sub) in pats.iter().enumerate() {
@@ -1280,10 +1351,36 @@ impl Formatter {
         }
     }
 
+    fn fmt_patterns(&mut self, open: char, all: &[impl std::borrow::Borrow<Pattern>], close: char) {
+        self.out.push(open);
+        for (i, p) in all.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.fmt_pattern(p.borrow());
+        }
+        self.out.push(close);
+    }
+
+    fn fmt_rest(&mut self, rest: &Rest) {
+        let (mark, name) = match &rest.kind {
+            RestKind::Skipped => ("..", ""),
+            RestKind::Slice(name) => ("..", name.as_str()),
+            RestKind::Row(name) => ("^", name.as_str()),
+        };
+        self.out.push_str(mark);
+        self.out.push_str(name);
+    }
+
+    /// A text in a pattern, as one in an expression is written.
+    fn fmt_pattern_text(&mut self, text: &str, span: Span) {
+        self.fmt_expr(&Expr { kind: ExprKind::Str(text.to_string()), span });
+    }
+
     /// A pattern's number or character as the source spells it: `'+'` stays a character and
     /// `0x80` stays hex. A character is written from its byte, as one in an expression is.
     fn fmt_pattern_value(&mut self, v: i64, span: Span) {
-        let text: String = self.src.get(span.start..span.end).unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+        let text: String = self.src.get(span.start()..span.end()).unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
         if text.starts_with('\'')
             && let Ok(byte) = u8::try_from(v)
         {
@@ -1303,7 +1400,7 @@ impl Formatter {
     /// become a character that cannot be seen. A control code written raw becomes its escape.
     /// A raw string is kept whole.
     fn string_as_written(&self, e: &Expr) -> Option<String> {
-        let text = self.src.get(e.span.start..e.span.end)?;
+        let text = self.src.get(e.span.start()..e.span.end())?;
         if text.starts_with('r') && text.ends_with(['"', '#']) && text[1..].starts_with(['"', '#']) {
             return Some(text.to_string());
         }
@@ -1327,7 +1424,7 @@ impl Formatter {
     /// its own token, so the text reads back as the same value. Strings and characters are
     /// written from their bytes instead, so that a control code never stays in the source.
     fn number_as_written(&self, e: &Expr) -> Option<String> {
-        let text = self.src.get(e.span.start..e.span.end)?;
+        let text = self.src.get(e.span.start()..e.span.end())?;
         let number = !text.is_empty()
             && text.as_bytes()[0].is_ascii_digit()
             && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'));
@@ -1337,7 +1434,7 @@ impl Formatter {
     /// An array length written as a number (`[0x100]u8`) as the source spells it. The length
     /// keeps only its value, so the text is read between the type's brackets.
     fn array_len_as_written(&self, ty: &TypeExpr) -> Option<String> {
-        let text = self.src.get(ty.span.start..ty.span.end)?;
+        let text = self.src.get(ty.span.start()..ty.span.end())?;
         let inner = text.strip_prefix('[')?.split(']').next()?.trim();
         let number = !inner.is_empty()
             && inner.as_bytes()[0].is_ascii_digit()
@@ -1432,6 +1529,13 @@ impl Formatter {
                 let reserved_callee = matches!(&callee.kind, ExprKind::Ident(name) if crate::builtins::parser_reserves(name));
                 if generic_call || reserved_callee {
                     self.fmt_parens(callee);
+                } else if let ExprKind::Field { base, name } = &callee.kind
+                    && matches!(&base.kind, ExprKind::Fixed(inner) if is_named_call(inner))
+                {
+                    // `$f().g()` could be meant either way, so it is refused as written.
+                    self.fmt_parens(base);
+                    self.out.push('.');
+                    self.out.push_str(name);
                 } else {
                     self.fmt_operand(callee, POSTFIX);
                 }
@@ -1446,8 +1550,8 @@ impl Formatter {
                     self.out.push(']');
                 }
                 self.out.push('(');
-                let list = List { span: (callee.span.end, e.span.end), pad: false, fill: false, tail: None };
-                self.fmt_list(args.len(), list, &|i| (args[i].span.start, args[i].span.end, is_bracketed(&args[i])), &|f, i| f.fmt_expr(&args[i]));
+                let list = List { span: (callee.span.end(), e.span.end()), pad: false, fill: false, tail: None };
+                self.fmt_list(args.len(), list, &|i| (args[i].span.start(), args[i].span.end(), is_bracketed(&args[i])), &|f, i| f.fmt_expr(&args[i]));
                 self.out.push(')');
             }
             ExprKind::Field { base, name } => {
@@ -1512,6 +1616,14 @@ impl Formatter {
                 self.out.push('^');
                 self.fmt_operand(inner, PREFIX);
             }
+            ExprKind::Fixed(inner) => {
+                self.out.push('$');
+                if is_named_call(inner) {
+                    self.fmt_expr(inner);
+                } else {
+                    self.fmt_parens(inner);
+                }
+            }
             ExprKind::Cast { expr, ty } => {
                 self.fmt_operand(expr, CAST);
                 self.out.push_str(" as ");
@@ -1540,44 +1652,29 @@ impl Formatter {
                 }
                 self.out.push(')');
             }
-            ExprKind::StructLit {
-                module,
-                name,
-                type_args,
-                fields,
-            } => {
-                if let Some(m) = module {
-                    self.out.push_str(m);
-                    self.out.push('.');
-                }
-                self.out.push_str(name);
-                if !type_args.is_empty() {
-                    self.out.push('[');
-                    for (i, t) in type_args.iter().enumerate() {
-                        if i > 0 {
-                            self.out.push_str(", ");
-                        }
-                        self.fmt_type(t);
-                    }
-                    self.out.push(']');
-                }
+            ExprKind::StructLit { ty, fields } => {
+                self.fmt_type(ty);
                 if fields.is_empty() {
-                    self.out.push_str(" {  }");
+                    self.out.push_str(" {}");
                 } else {
                     self.out.push_str(" {");
-                    let list = List { span: (e.span.start, e.span.end), pad: true, fill: false, tail: None };
-                    self.fmt_list(fields.len(), list, &|i| (fields[i].1.span.start, fields[i].1.span.end, false), &|f, i| {
-                        f.out.push_str(&fields[i].0);
-                        f.out.push_str(": ");
-                        f.fmt_expr(&fields[i].1);
+                    let list = List { span: (e.span.start(), e.span.end()), pad: true, fill: false, tail: None };
+                    self.fmt_list(fields.len(), list, &|i| (fields[i].1.span.start(), fields[i].1.span.end(), false), &|f, i| {
+                        let (name, value) = &fields[i];
+                        // One given a value of its own name is written once.
+                        if !matches!(&value.kind, ExprKind::Ident(v) if v == name) {
+                            f.out.push_str(name);
+                            f.out.push_str(": ");
+                        }
+                        f.fmt_expr(value);
                     });
                     self.out.push('}');
                 }
             }
             ExprKind::ArrayLit(elems) => {
                 self.out.push('[');
-                let list = List { span: (e.span.start, e.span.end), pad: false, fill: elems.iter().all(is_short_value), tail: None };
-                self.fmt_list(elems.len(), list, &|i| (elems[i].span.start, elems[i].span.end, is_bracketed(&elems[i])), &|f, i| f.fmt_expr(&elems[i]));
+                let list = List { span: (e.span.start(), e.span.end()), pad: false, fill: elems.iter().all(is_short_value), tail: None };
+                self.fmt_list(elems.len(), list, &|i| (elems[i].span.start(), elems[i].span.end(), is_bracketed(&elems[i])), &|f, i| f.fmt_expr(&elems[i]));
                 self.out.push(']');
             }
             ExprKind::ArrayRepeat { val, count } => {
@@ -1668,7 +1765,7 @@ impl Formatter {
                 self.out.push_str(" {\n");
                 self.indent += 1;
                 for arm in arms {
-                    self.comments_before(arm.span.start);
+                    self.comments_before(arm.span.start());
                     self.push_indent();
                     self.fmt_pattern(&arm.pattern);
                     if let Some(g) = &arm.guard {
@@ -1677,10 +1774,10 @@ impl Formatter {
                     }
                     self.out.push_str(" => ");
                     self.fmt_expr(&arm.value);
-                    self.comment_after(arm.span.end);
+                    self.comment_after(arm.span.end());
                     self.out.push('\n');
                 }
-                self.comments_before(e.span.end.saturating_sub(1));
+                self.comments_before(e.span.end().saturating_sub(1));
                 self.indent -= 1;
                 self.push_indent();
                 self.out.push('}');
@@ -1690,28 +1787,28 @@ impl Formatter {
                 self.indent += 1;
                 let mut prev_end = None;
                 for st in stmts {
-                    self.stmt_gap(prev_end, st.span.start);
+                    self.stmt_gap(prev_end, st.span.start());
                     self.push_indent();
                     self.fmt_stmt(st);
-                    self.comment_after(st.span.end);
+                    self.comment_after(st.span.end());
                     self.out.push('\n');
-                    prev_end = Some(st.span.end);
+                    prev_end = Some(st.span.end());
                 }
                 // The value is the last line. An `if` or `match` there reads back as the
                 // expression it is, since the block's last line is its value.
-                self.stmt_gap(prev_end, value.span.start);
+                self.stmt_gap(prev_end, value.span.start());
                 self.push_indent();
                 self.fmt_expr(value);
-                self.comment_after(value.span.end);
+                self.comment_after(value.span.end());
                 self.out.push('\n');
-                self.comments_before(e.span.end.saturating_sub(1));
+                self.comments_before(e.span.end().saturating_sub(1));
                 self.indent -= 1;
                 self.push_indent();
                 self.out.push('}');
             }
             ExprKind::FnLit { params, ret, body } => {
                 self.out.push_str("fn(");
-                self.fmt_params(params, ret.as_ref().map_or(body.span.start, |r| r.span.start), None);
+                self.fmt_params(params, ret.as_ref().map_or(body.span.start(), |r| r.span.start()), None);
                 self.out.push(')');
                 if let Some(r) = ret {
                     self.out.push_str(" -> ");

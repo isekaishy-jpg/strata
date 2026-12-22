@@ -1,0 +1,178 @@
+//! BC7_UNORM by mode 6: one pair of RGBA endpoints of seven bits and a shared low bit, and
+//! sixteen steps between them. The best single mode for smooth colour, with or without alpha.
+//! The caller says what the bytes mean: the same blocks serve sRGB and linear textures.
+use std.math as m
+use kit.jobs.pool as jobs
+
+let WEIGHT: [16]i64 = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
+
+up fn size(w: i64, h: i64) -> i64 {
+    if w < 1 || h < 1 || w > 16384 || h > 16384 { return 0 }
+    return ((w + 3) / 4) * ((h + 3) / 4) * 16
+}
+
+type End = { q: [4]i64, p: i64, value: [4]f64 }
+
+// The endpoint nearest `v`, with the low bit that serves its four channels best. An opaque block
+// takes 1, the only one that can give 255.
+fn endpoint(v: [4]f64, opaque: bool) -> End {
+    var best = End { q: [0; 4], p: 0, value: [0.0; 4] }
+    var least = 1.0e30
+    loop p in (if opaque { 1 } else { 0 })..2 {
+        var e = End { q: [0; 4], p, value: [0.0; 4] }
+        var error = 0.0
+        loop c in 0..4 {
+            e.q[c] = m.clamp(((v[c] - p as f64) * 0.5 + 0.5) as i64, 0, 127)
+            if opaque && c == 3 { e.q[c] = 127 }
+            e.value[c] = (e.q[c] * 2 + p) as f64
+            error += (e.value[c] - v[c]) * (e.value[c] - v[c])
+        }
+        if error < least { least = error; best = e }
+    }
+    return best
+}
+
+fn put(word: *[2]u64, at: *i64, value: i64, bits: i64) {
+    loop i in 0..bits {
+        let bit = ((value >> i) & 1) as u64
+        word[at.* >> 6] = word[at.* >> 6] | (bit << ((at.* & 63) as u64))
+        at.* += 1
+    }
+}
+
+fn encode_block(px: *[16][4]f64, dst: ^u8) {
+    var mean: [4]f64 = [0.0; 4]
+    var low: [4]f64 = [255.0; 4]
+    var high: [4]f64 = [0.0; 4]
+    loop i in 0..16 {
+        mean = mean + px[i]
+        low = m.min(low, px[i])
+        high = m.max(high, px[i])
+    }
+    mean = mean * 0.0625
+    let opaque = low[3] == 255.0
+    // The direction the colours spread in: the covariance's largest, found by repeated multiplying.
+    var spread: [4][4]f64 = [[0.0; 4]; 4]
+    loop i in 0..16 {
+        let d = px[i] - mean
+        loop r in 0..4 { spread[r] = spread[r] + d * d[r] }
+    }
+    var axis = high - low
+    loop _ in 0..6 {
+        let next: [4]f64 = [m.dot(spread[0], axis), m.dot(spread[1], axis), m.dot(spread[2], axis), m.dot(spread[3], axis)]
+        let largest = m.max_element(m.abs(next))
+        if largest < 1.0e-9 { break }
+        axis = next * (1.0 / largest)
+    }
+    let length = m.dot(axis, axis)
+    var from = 0.0
+    var to = 0.0
+    if length > 1.0e-9 {
+        axis = axis * (1.0 / m.sqrt(length))
+        loop i in 0..16 {
+            let t = m.dot(px[i] - mean, axis)
+            from = m.min(from, t)
+            to = m.max(to, t)
+        }
+    }
+    var a = mean + axis * from
+    var b = mean + axis * to
+    var least = 1.0e30
+    var best_a = endpoint(a, opaque)
+    var best_b = best_a
+    var best: [16]i64 = [0; 16]
+    loop round in 0..3 {
+        let ea = endpoint(a, opaque)
+        let eb = endpoint(b, opaque)
+        var steps: [16][4]f64 = [[0.0; 4]; 16]
+        loop i in 0..16 {
+            loop c in 0..4 {
+                steps[i][c] = (((64 - WEIGHT[i]) * ea.value[c] as i64 + WEIGHT[i] * eb.value[c] as i64 + 32) >> 6) as f64
+            }
+        }
+        let line = eb.value - ea.value
+        let span = m.dot(line, line)
+        var index: [16]i64 = [0; 16]
+        var error = 0.0
+        loop i in 0..16 {
+            // The steps are almost even, so the nearest is the one the projection names or a neighbour.
+            let guess = if span < 0.5 { 0 } else { m.clamp((m.dot(px[i] - ea.value, line) / span * 15.0 + 0.5) as i64, 0, 15) }
+            var nearest = 1.0e30
+            loop j in m.max(0, guess - 1)..m.min(16, guess + 2) {
+                let d = px[i] - steps[j]
+                let e = m.dot(d, d)
+                if e < nearest { nearest = e; index[i] = j }
+            }
+            error += nearest
+        }
+        if error < least { least = error; best = index; best_a = ea; best_b = eb }
+        if round == 2 || error == 0.0 { break }
+        // With the steps chosen, the endpoints that fit them best (least squares).
+        var aa = 0.0
+        var ab = 0.0
+        var bb = 0.0
+        var sa: [4]f64 = [0.0; 4]
+        var sb: [4]f64 = [0.0; 4]
+        loop i in 0..16 {
+            let w = WEIGHT[index[i]] as f64 / 64.0
+            aa += (1.0 - w) * (1.0 - w)
+            ab += (1.0 - w) * w
+            bb += w * w
+            sa = sa + px[i] * (1.0 - w)
+            sb = sb + px[i] * w
+        }
+        let det = aa * bb - ab * ab
+        if m.abs(det) < 1.0e-6 { break }
+        a = m.clamp((sa * bb - sb * ab) * (1.0 / det), [0.0 as f64; 4], [255.0 as f64; 4])
+        b = m.clamp((sb * aa - sa * ab) * (1.0 / det), [0.0 as f64; 4], [255.0 as f64; 4])
+    }
+    // The first pixel's index is stored without its top bit. The steps mirror, so turning the
+    // block end for end clears it.
+    if best[0] >= 8 {
+        let t = best_a
+        best_a = best_b
+        best_b = t
+        loop i in 0..16 { best[i] = 15 - best[i] }
+    }
+    var word: [2]u64 = [64, 0]
+    var at: i64 = 7
+    loop c in 0..4 {
+        put(&word, &at, best_a.q[c], 7)
+        put(&word, &at, best_b.q[c], 7)
+    }
+    put(&word, &at, best_a.p, 1)
+    put(&word, &at, best_b.p, 1)
+    loop i in 0..16 { put(&word, &at, best[i], if i == 0 { 3 } else { 4 }) }
+    let out = dst as ^u64
+    out[0] = word[0]
+    out[1] = word[1]
+}
+
+type Work = { src: ^u8, dst: ^u8, w: i64, h: i64 }
+
+fn row(by: i64, arg: *u8) {
+    let k = arg as *Work
+    let across = (k.w + 3) / 4
+    var px: [16][4]f64 = [[0.0; 4]; 16]
+    loop bx in 0..across {
+        loop i in 0..16 {
+            let at = 4 * (m.min(k.h - 1, by * 4 + i / 4) * k.w + m.min(k.w - 1, bx * 4 + i % 4))
+            loop c in 0..4 { px[i][c] = k.src[at + c] as f64 }
+        }
+        encode_block(&px, ^k.dst[(by * across + bx) * 16])
+    }
+}
+
+/// Encode RGBA8. `dst` is exactly `size(w, h)` bytes. A pool, if given, shares out the rows.
+up fn encode(src: []u8, w: i64, h: i64, dst: []u8, pool: ?*jobs.Pool) -> bool {
+    let n = size(w, h)
+    if n == 0 || src.len != w * h * 4 || dst.len != n { return false }
+    var work = Work { src: src.ptr, dst: dst.ptr, w, h }
+    let rows = (h + 3) / 4
+    if pool != null {
+        jobs.parallel_for(pool, rows, row, &work as *u8)
+        return true
+    }
+    loop y in 0..rows { row(y, &work as *u8) }
+    return true
+}

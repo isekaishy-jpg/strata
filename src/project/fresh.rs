@@ -6,9 +6,11 @@
 //! when all of that still holds. Files are compared by content, never by time, so copying a
 //! project or restoring a file does not cause a rebuild and an edit is never missed.
 
+use crate::quick::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::module::{Inputs, content_hash};
 
@@ -19,6 +21,38 @@ pub fn record_path(output: &Path) -> PathBuf {
     let mut name = output.file_name().unwrap_or_default().to_os_string();
     name.push(".built");
     output.with_file_name(name)
+}
+
+/// Remove from `dir` the programs, and what is kept beside them, that no run has used for
+/// `kept_for`: a file moved, renamed or deleted left its program there for good, and so did
+/// every `strata test -` (BUG 343). A program's files share the name up to its first dot, and
+/// the newest of them says when it was last used: what takes one from the
+/// folder marks it. Looked through once in `every`, which a file in the folder keeps the time of: a
+/// byte is written to it, for Windows leaves the date of an empty file as it was (BUG 410).
+pub fn prune(dir: &Path, kept_for: Duration, every: Duration) {
+    const STAMP: &str = "pruned";
+    let now = SystemTime::now();
+    let age = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok().map(|at| now.duration_since(at).unwrap_or_default());
+    let stamp = dir.join(STAMP);
+    if age(&stamp).is_some_and(|since| since < every) || fs::write(&stamp, b"\n").is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut youngest: HashMap<String, Duration> = HashMap::default();
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let Some(since) = age(&path).filter(|_| name != STAMP && path.is_file()) else { continue };
+        let program = name.split('.').next().unwrap_or_default().to_string();
+        youngest.entry(program.clone()).and_modify(|least| *least = (*least).min(since)).or_insert(since);
+        files.push((program, path));
+    }
+    for (program, path) in files {
+        if youngest[&program] > kept_for {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Write the record for an output just built.

@@ -1,7 +1,7 @@
 //! The constants a program's instructions read from memory: each once, in read-only data, found
 //! from the instruction's own address.
 
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 /// A constant's number, in the order they were first asked for.
 pub type ConstantId = usize;

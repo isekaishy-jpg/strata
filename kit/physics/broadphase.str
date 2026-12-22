@@ -1,23 +1,29 @@
 //! 3D broadphase acceleration for `kit.physics.world`: static 3D BVH + moving body list +
 //! infinite plane list, with reusable scratch buffers for zero steady-state allocations per tick.
+//! A node of the tree holds up to eight boxes, which a query tests at once.
 use kit.math.linalg as v
 use kit.physics.world as w
+use std.bits
 use std.math
 use std.mem
 use std.vec
 
+// Up to eight boxes side by side, each around a node below or one static body. `count` are used.
 type Node = {
-    lo: v.Vec3 = v.Vec3 {},
-    hi: v.Vec3 = v.Vec3 {},
-    left: i32 = -1,
-    right: i32 = -1,
-    start: i32 = 0,
-    count: i32 = 0,
+    lo_x: [8]f64,
+    lo_y: [8]f64,
+    lo_z: [8]f64,
+    hi_x: [8]f64,
+    hi_y: [8]f64,
+    hi_z: [8]f64,
+    // A node's place, or a body's index as `-1 - index`.
+    child: [8]i32,
+    count: i32,
 }
 
 /// 3D broadphase separating static boxes (BVH), moving bodies (swept bounds), and infinite planes.
 /// Preserves the caller's original slice indices in every returned `world.Hit`.
-type ShapeKey = {kind:i32,lo:v.Vec3=v.Vec3 {},hi:v.Vec3=v.Vec3 {},yaw:f64=0.0}
+type ShapeKey = {kind:i32,lo:v.Vec3=v.vec3(0.0, 0.0, 0.0),hi:v.Vec3=v.vec3(0.0, 0.0, 0.0),yaw:f64=0.0}
 fn moving(b: *w.Body) -> bool {
     return b.velocity.x != 0.0 || b.velocity.y != 0.0 || b.velocity.z != 0.0 || b.angular_velocity != 0.0
 }
@@ -73,70 +79,147 @@ fn axis_val(p: v.Vec3, axis: i64) -> f64 {
     return p.z
 }
 
-fn build_node(s: *Space, bodies: []w.Body, start: i64, count: i64) -> i32 {
-    let idx = s.nodes.len as i32
-    var lo = v.vec3(1e30, 1e30, 1e30)
-    var hi = v.vec3(-1e30, -1e30, -1e30)
-    var clo = v.vec3(1e30, 1e30, 1e30)
-    var chi = v.vec3(-1e30, -1e30, -1e30)
-    loop k in 0..count {
-        let b = &bodies[s.static_ids.ptr[start + k]]
-        var blo = v.Vec3 {}
-        var bhi = v.Vec3 {}
-        b.world_aabb(0.0, &blo, &bhi)
-        if blo.x < lo.x { lo.x = blo.x }
-        if blo.y < lo.y { lo.y = blo.y }
-        if blo.z < lo.z { lo.z = blo.z }
-        if bhi.x > hi.x { hi.x = bhi.x }
-        if bhi.y > hi.y { hi.y = bhi.y }
-        if bhi.z > hi.z { hi.z = bhi.z }
-        let c = blo.add(bhi).scale(0.5)
-        if c.x < clo.x { clo.x = c.x }
-        if c.y < clo.y { clo.y = c.y }
-        if c.z < clo.z { clo.z = c.z }
-        if c.x > chi.x { chi.x = c.x }
-        if c.y > chi.y { chi.y = c.y }
-        if c.z > chi.z { chi.z = c.z }
+// How far apart along each axis the centers of the static bodies `lo..hi` are, twice over. (A box
+// turned about its center keeps it.)
+fn spread(s: *Space, bodies: []w.Body, lo: i64, hi: i64) -> v.Vec3 {
+    var least: v.Vec3 = [1e30; 3]
+    var most: v.Vec3 = [-1e30; 3]
+    loop k in lo..hi {
+        let b = &bodies[s.static_ids.ptr[k]]
+        let c = b.lo.add(b.hi)
+        least = math.min(least, c)
+        most = math.max(most, c)
     }
-    s.nodes.push(Node { lo: lo, hi: hi, left: -1, right: -1, start: start as i32, count: count as i32 })
-    if count <= 4 { return idx }
+    return most.sub(least)
+}
 
-    let ext = chi.sub(clo)
+// Reorder the static bodies `lo..hi` so that those before `k` have centers no further along `axis`
+// than those from it on. Bodies with one center are shared between the sides, so that many of them
+// take no longer than others.
+fn select(s: *Space, bodies: []w.Body, lo0: i64, hi0: i64, k: i64, axis: i64) {
+    let ids = s.static_ids.ptr
+    var (lo, hi) = (lo0, hi0 - 1)
+    loop lo < hi {
+        let m = &bodies[ids[lo + (hi - lo) / 2]]
+        let pivot = axis_val(m.lo, axis) + axis_val(m.hi, axis)
+        var (i, j) = (lo, hi)
+        loop i <= j {
+            loop axis_val(bodies[ids[i]].lo, axis) + axis_val(bodies[ids[i]].hi, axis) < pivot { i += 1 }
+            loop axis_val(bodies[ids[j]].lo, axis) + axis_val(bodies[ids[j]].hi, axis) > pivot { j -= 1 }
+            if i <= j {
+                let id = ids[i]
+                ids[i] = ids[j]
+                ids[j] = id
+                i += 1
+                j -= 1
+            }
+        }
+        if k <= j { hi = j } else if k >= i { lo = i } else { return }
+    }
+}
+
+// Cut the static bodies `lo..hi` into the parts `p0..p1`, whose ends go in `cuts`: at the median
+// along the axis their centers are spread on most, then each side the same way.
+fn cut(s: *Space, bodies: []w.Body, lo: i64, hi: i64, p0: i64, p1: i64, cuts: *[9]i64) {
+    cuts[p1] = hi
+    if p1 - p0 == 1 { return }
+    let half = (p1 - p0) / 2
+    let mid = lo + (hi - lo) * half / (p1 - p0)
+    let ext = spread(s, bodies, lo, hi)
     var axis: i64 = 0
     if ext.y > ext.x && ext.y >= ext.z { axis = 1 } else if ext.z > ext.x && ext.z > ext.y { axis = 2 }
-    if axis_val(ext, axis) < 1e-6 { return idx }
-    let mid_val = 0.5 * (axis_val(clo, axis) + axis_val(chi, axis))
+    select(s, bodies, lo, hi, mid, axis)
+    cut(s, bodies, lo, mid, p0, p0 + half, cuts)
+    cut(s, bodies, mid, hi, p0 + half, p1, cuts)
+}
 
-    // In-place Hoare partition around midpoint
-    var l = start
-    var r = start + count - 1
-    loop l <= r {
-        let b = &bodies[s.static_ids.ptr[l]]
-        let cv = axis_val(b.lo.add(b.hi).scale(0.5), axis)
-        if cv < mid_val {
-            l += 1
+// A node over the static bodies `lo..hi`: eight or fewer are in it themselves, and more are cut into
+// parts of four or more, at most eight of them, each a node.
+fn build_node(s: *Space, bodies: []w.Body, lo: i64, hi: i64) -> i32 {
+    let at = s.nodes.len
+    let none: [8]f64 = [0.0; 8]
+    s.nodes.push(Node { lo_x: none, lo_y: none, lo_z: none, hi_x: none, hi_y: none, hi_z: none, child: [0; 8], count: 0 })
+    let own = hi - lo <= 8
+    let parts = if own { hi - lo } else { math.min((hi - lo + 7) / 8, 8) }
+    var cuts: [9]i64 = [lo; 9]
+    if !own { cut(s, bodies, lo, hi, 0, parts, &cuts) }
+    loop k in 0..parts {
+        var blo: v.Vec3 = [1e30; 3]
+        var bhi: v.Vec3 = [-1e30; 3]
+        var child: i32 = 0
+        if own {
+            let id = s.static_ids.ptr[lo + k]
+            bodies[id].world_aabb(0.0, &blo, &bhi)
+            child = (-1 - id) as i32
         } else {
-            let tmp = s.static_ids.ptr[l]
-            s.static_ids.ptr[l] = s.static_ids.ptr[r]
-            s.static_ids.ptr[r] = tmp
-            r -= 1
+            child = build_node(s, bodies, cuts[k], cuts[k + 1])
+            let below = &s.nodes.ptr[child as i64]
+            loop j in 0..below.count as i64 {
+                blo = math.min(blo, v.vec3(below.lo_x[j], below.lo_y[j], below.lo_z[j]))
+                bhi = math.max(bhi, v.vec3(below.hi_x[j], below.hi_y[j], below.hi_z[j]))
+            }
         }
+        // Its memory was reserved whole (`try_build`), so that it does not move.
+        let n = &s.nodes.ptr[at]
+        n.lo_x[k] = blo.x
+        n.lo_y[k] = blo.y
+        n.lo_z[k] = blo.z
+        n.hi_x[k] = bhi.x
+        n.hi_y[k] = bhi.y
+        n.hi_z[k] = bhi.z
+        n.child[k] = child
     }
-    var left_cnt = l - start
-    // Bound traversal depth even for exponentially spaced centers.
-    if left_cnt * 4 < count || (count - left_cnt) * 4 < count { left_cnt = count / 2 }
-    let right_cnt = count - left_cnt
-    let left_idx = build_node(s, bodies, start, left_cnt)
-    let right_idx = build_node(s, bodies, start + left_cnt, right_cnt)
-    let node = &s.nodes.ptr[idx as i64]
-    node.left = left_idx
-    node.right = right_idx
-    node.count = 0
-    return idx
+    s.nodes.ptr[at].count = parts as i32
+    return at as i32
+}
+
+// Which of a node's boxes `[qlo, qhi]` overlaps, a bit for each, as `aabb_overlap` has it.
+fn overlapped(n: *Node, qlo: v.Vec3, qhi: v.Vec3) -> u64 {
+    let x = bits.mask(math.le(n.lo_x, qhi.x)) & bits.mask(math.ge(n.hi_x, qlo.x))
+    let y = bits.mask(math.le(n.lo_y, qhi.y)) & bits.mask(math.ge(n.hi_y, qlo.y))
+    let z = bits.mask(math.le(n.lo_z, qhi.z)) & bits.mask(math.ge(n.hi_z, qlo.z))
+    return x & y & z & ((1 as u64) << (n.count as u64)) - 1
+}
+
+// One axis of `world.ray_bounds` for eight boxes: narrows how far along the ray each is entered and
+// left. A ray that does not move along the axis misses, a bit for each, those it is not between.
+fn slabs(lo: *[8]f64, hi: *[8]f64, origin: f64, dir: f64, near: *[8]f64, far: *[8]f64) -> u64 {
+    if dir == 0.0 { return bits.mask(math.gt(lo.*, origin)) | bits.mask(math.lt(hi.*, origin)) }
+    let a = (lo.* - origin) / dir
+    let b = (hi.* - origin) / dir
+    near.* = math.max(near.*, math.min(a, b))
+    far.* = math.min(far.*, math.max(a, b))
+    return 0
+}
+
+// Which of a node's boxes the ray meets, a bit for each, as `world.ray_bounds` has it.
+fn met_by_ray(n: *Node, origin: v.Vec3, dir: v.Vec3, max_dist: f64) -> u64 {
+    var near: [8]f64 = [0.0; 8]
+    var far: [8]f64 = [max_dist; 8]
+    let x = slabs(&n.lo_x, &n.hi_x, origin.x, dir.x, &near, &far)
+    let y = slabs(&n.lo_y, &n.hi_y, origin.y, dir.y, &near, &far)
+    let z = slabs(&n.lo_z, &n.hi_z, origin.z, dir.z, &near, &far)
+    return ~(x | y | z | bits.mask(math.gt(near, far))) & ((1 as u64) << (n.count as u64)) - 1
 }
 
 fn capacity[T](items: *vec.Vec[T], n: i64) -> void ! mem.AllocError {
     if n > items.cap { try items.try_reserve(n - items.len) }
+    return ok()
+}
+
+// Room for `n` nodes and no more: a node is 424 bytes, and a Vec makes room for eight at least.
+fn node_capacity(s: *Space, n: i64) -> void ! mem.AllocError {
+    let nodes = &s.nodes
+    if n <= nodes.cap { return ok() }
+    let align = alignof(Node) as u64
+    let p = nodes.alloc.alloc((n * sizeof(Node)) as u64, align)
+    if p == null { return err(mem.AllocError.OutOfMemory) }
+    if nodes.cap > 0 {
+        mem.move_bytes(p, nodes.ptr as ^u8, nodes.len * sizeof(Node))
+        nodes.alloc.free(nodes.ptr as ^u8, (nodes.cap * sizeof(Node)) as u64, align)
+    }
+    nodes.ptr = p as ^Node
+    nodes.cap = n
     return ok()
 }
 
@@ -157,9 +240,9 @@ up fn Space.try_build(s: *Space, bodies: []w.Body) -> void ! mem.AllocError {
     try capacity[i64](&s.moving_ids, movers)
     try capacity[i64](&s.candidates, bodies.len)
     if boxes > 0 {
-        // Splits start above four and leave at least two boxes per
-        // child. A binary tree with those leaves uses at most boxes nodes.
-        try capacity[Node](&s.nodes, boxes)
+        // A node of bodies alone holds four or more unless it is the only one, and one above
+        // others holds two or more: at most a quarter of the boxes and fewer again above them.
+        try node_capacity(s, boxes / 2 + 1)
         try capacity[i32](&s.stack, 128)
     }
     s.builds += 1
@@ -263,23 +346,15 @@ fn Space.query_box(s: *Space, bodies: []w.Body, qlo: v.Vec3, qhi: v.Vec3, time: 
             let ni = s.stack.ptr[s.stack.len - 1]
             s.stack.len -= 1
             let n = &s.nodes.ptr[ni as i64]
-            if !aabb_overlap(qlo, qhi, n.lo, n.hi) { continue }
-            if n.count > 0 {
-                let st = n.start as i64
-                loop k in 0..(n.count as i64) {
-                    let id = s.static_ids.ptr[st + k]
-                    let b = &bodies[id]
-                    if (b.layer & mask) == 0 { continue }
-                    var blo = v.Vec3 {}
-                    var bhi = v.Vec3 {}
-                    b.world_aabb(0.0, &blo, &bhi)
-                    if aabb_overlap(qlo, qhi, blo, bhi) {
-                        s.candidates.push(id)
-                    }
+            var met = overlapped(n, qlo, qhi)
+            loop met != 0 {
+                let child = n.child[bits.ctz(met)]
+                met = met & (met - 1)
+                if child >= 0 {
+                    s.stack.push(child)
+                } else if (bodies[(-1 - child) as i64].layer & mask) != 0 {
+                    s.candidates.push((-1 - child) as i64)
                 }
-            } else {
-                if n.left >= 0 { s.stack.push(n.left) }
-                if n.right >= 0 { s.stack.push(n.right) }
             }
         }
     }
@@ -357,8 +432,8 @@ up fn Space.raycast(s: *Space, bodies: []w.Body, origin: v.Vec3, dir_in: v.Vec3,
         let id = s.moving_ids.ptr[i]
         let b = &bodies[id]
         if (b.layer & mask) == 0 { continue }
-        var blo = v.Vec3 {}
-        var bhi = v.Vec3 {}
+        var blo = v.vec3(0.0, 0.0, 0.0)
+        var bhi = v.vec3(0.0, 0.0, 0.0)
         b.world_aabb(time, &blo, &bhi)
         if w.ray_bounds(origin, dir, blo, bhi, max_dist) { s.candidates.push(id) }
     }
@@ -369,16 +444,15 @@ up fn Space.raycast(s: *Space, bodies: []w.Body, origin: v.Vec3, dir_in: v.Vec3,
             let ni = s.stack.ptr[s.stack.len - 1]
             s.stack.len -= 1
             let n = &s.nodes.ptr[ni as i64]
-            if !w.ray_bounds(origin, dir, n.lo, n.hi, max_dist) { continue }
-            if n.count > 0 {
-                let st = n.start as i64
-                loop k in 0..(n.count as i64) {
-                    let id = s.static_ids.ptr[st + k]
-                    if (bodies[id].layer & mask) != 0 { s.candidates.push(id) }
+            var met = met_by_ray(n, origin, dir, max_dist)
+            loop met != 0 {
+                let child = n.child[bits.ctz(met)]
+                met = met & (met - 1)
+                if child >= 0 {
+                    s.stack.push(child)
+                } else if (bodies[(-1 - child) as i64].layer & mask) != 0 {
+                    s.candidates.push((-1 - child) as i64)
                 }
-            } else {
-                if n.left >= 0 { s.stack.push(n.left) }
-                if n.right >= 0 { s.stack.push(n.right) }
             }
         }
     }
@@ -429,7 +503,7 @@ up fn Space.overlap(s: *Space, bodies: []w.Body, c: w.Capsule, center: v.Vec3, t
 up fn Space.slide(s: *Space, bodies: []w.Body, c: w.Capsule, start: v.Vec3, velocity: v.Vec3, time: f64, dt: f64, mask: u32) -> w.Motion {
     var m = w.Motion { center: start, velocity: velocity }
     var left = dt
-    var planes = [v.Vec3 {}; 4]
+    var planes = [v.vec3(0.0, 0.0, 0.0); 4]
     var plane_count: i32 = 0
     loop _ in 0..16 {
         let delta = m.velocity.scale(left)

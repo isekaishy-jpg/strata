@@ -1,0 +1,815 @@
+//! The geometry of a glTF 2.0 file, as text or GLB: every mesh of the scene where its nodes put it,
+//! skinned ones in the pose the file is saved in. Buffers may be in the file, in data URIs, or beside
+//! it. Takes sparse, interleaved and quantized accessors, strips and fans. Morph targets are at rest.
+//! `materials` gives what the surfaces look like: their numbers, and their pictures as they are packed.
+use std.bin
+use std.fs
+use std.math
+use std.mem
+use std.path
+use std.str as text
+use std.vec
+use kit.data.codec
+use kit.data.json
+use kit.model.material
+use kit.model.mesh
+
+up type GltfErr =
+    | Corrupt
+    | Unsupported
+    /// The geometry is packed with Draco or meshopt.
+    | Compressed
+    | MissingBuffer
+    | TooLarge
+    | NoTriangles
+
+let LIMIT: i64 = 100000000
+
+type Matrix = [16]f64 // By columns, as the file has them.
+
+let IDENTITY: [16]f64 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+type File = {
+    root: *json.JsonVal,
+    binary: []u8,
+    folder: ?str,
+    buffers: vec.Vec[?[]u8],
+    alloc: mem.Allocator,
+}
+
+fn items(v: ?*json.JsonVal) -> []*json.JsonVal {
+    let none: ?^*json.JsonVal = null
+    if v == null { return mem.view(none, 0) }
+    match v.* {
+        json.JsonVal.Arr(list) => { return list }
+        _ => { return mem.view(none, 0) }
+    }
+}
+
+fn list(f: *File, name: str) -> []*json.JsonVal { return items(json.obj_get(f.root, name)) }
+
+fn whole(v: ?*json.JsonVal, key: str, missing: i64) -> i64 {
+    let field = json.obj_get(v, key)
+    if field == null { return missing }
+    let n = json.as_f64(field)
+    // An index written as `3.0` is still 3. Anything else that is not a count is no index.
+    if n == null || n != math.floor(n) || math.abs(n) > 9.0e15 { return -1 << 40 }
+    return n as i64
+}
+
+fn numbers(v: ?*json.JsonVal, out: []f64) -> bool {
+    let from = items(v)
+    if from.len != out.len { return false }
+    loop i in 0..out.len {
+        let n = json.as_f64(from[i])
+        if n == null { return false }
+        out[i] = n
+    }
+    return true
+}
+
+fn name(v: ?*json.JsonVal) -> str {
+    let s = json.as_str(json.obj_get(v, "name"))
+    return if s == null { "" } else { s }
+}
+
+fn hex(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c - '0') as i64 }
+    let l = c | 32
+    return if l >= 'a' && l <= 'f' { (l - 'a') as i64 + 10 } else { -1 }
+}
+
+/// A file name out of a URI, or null if it leads out of the folder.
+fn local(uri: str, alloc: mem.Allocator) -> ?str {
+    let p = mem.alloc_bytes(alloc, uri.len + 1)
+    var n: i64 = 0
+    var i: i64 = 0
+    loop i < uri.len {
+        var c = uri[i]
+        if c == '%' && i + 2 < uri.len && hex(uri[i + 1]) >= 0 && hex(uri[i + 2]) >= 0 {
+            c = (hex(uri[i + 1]) * 16 + hex(uri[i + 2])) as u8
+            i += 2
+        }
+        if c == ':' || c == 0 { return null }
+        p[n] = if c == '\\' { '/' } else { c }
+        n += 1
+        i += 1
+    }
+    let s = p[0..n] as str
+    if s.len == 0 || s[0] == '/' { return null }
+    var parts = text.split(s, "/")
+    loop {
+        let w = parts.next()
+        if w == null { break }
+        if w == ".." { return null }
+    }
+    return s
+}
+
+/// What a URI stands for: data written in it, or a file beside this one.
+fn fetch(f: *File, uri: str) -> []u8 ! GltfErr {
+    if text.starts_with(uri, "data:") {
+        let comma = text.index_of(uri, ",")
+        if comma == null || !text.ends_with(uri[0..comma], ";base64") { return err(GltfErr.Unsupported) }
+        let data = codec.base64_decode(uri[comma + 1..uri.len], f.alloc) catch { return err(GltfErr.Corrupt) }
+        return ok(data)
+    }
+    let folder = f.folder
+    let file = local(uri, f.alloc)
+    if folder == null || file == null { return err(GltfErr.MissingBuffer) }
+    let data = fs.read_file(if folder.len > 0 { path.join(folder, file, f.alloc) } else { file }, f.alloc) catch { return err(GltfErr.MissingBuffer) }
+    return ok(data)
+}
+
+fn buffer(f: *File, i: i64) -> []u8 ! GltfErr {
+    let all = f.list("buffers")
+    if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
+    let held = f.buffers.ptr[i]
+    if held != null { return ok(held) }
+    let length = whole(all[i], "byteLength", -1)
+    let uri = json.as_str(json.obj_get(all[i], "uri"))
+    var data = f.binary
+    if uri == null {
+        if i != 0 { return err(GltfErr.MissingBuffer) }
+    } else { data = try f.fetch(uri) }
+    if length < 1 || data.len < length { return err(GltfErr.Corrupt) }
+    f.buffers.ptr[i] = data[0..length]
+    return ok(data[0..length])
+}
+
+/// The bytes of a buffer view, and the step between its elements, or 0.
+fn view(f: *File, i: i64) -> ([]u8, i64) ! GltfErr {
+    let all = f.list("bufferViews")
+    if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
+    let extra = json.obj_get(all[i], "extensions")
+    if json.obj_get(extra, "EXT_meshopt_compression") != null || json.obj_get(extra, "KHR_meshopt_compression") != null { return err(GltfErr.Compressed) }
+    let b = try f.buffer(whole(all[i], "buffer", -1))
+    let from = whole(all[i], "byteOffset", 0)
+    let size = whole(all[i], "byteLength", -1)
+    if from < 0 || size < 1 || from > b.len || size > b.len - from { return err(GltfErr.Corrupt) }
+    return ok((b[from..from + size], whole(all[i], "byteStride", 0)))
+}
+
+fn width(component: i64) -> i64 {
+    if component == 5120 || component == 5121 { return 1 }
+    if component == 5122 || component == 5123 { return 2 }
+    return if component == 5125 || component == 5126 { 4 } else { 0 }
+}
+
+fn component(p: ^u8, kind: i64, normalized: bool) -> f64 {
+    let low = p[0] as i64
+    if kind == 5121 { return low as f64 / (if normalized { 255.0 } else { 1.0 }) }
+    if kind == 5120 {
+        let n = if low > 127 { low - 256 } else { low }
+        return if normalized { math.max(n as f64 / 127.0, -1.0) } else { n as f64 }
+    }
+    let short = low | (p[1] as i64 << 8)
+    if kind == 5123 { return short as f64 / (if normalized { 65535.0 } else { 1.0 }) }
+    if kind == 5122 {
+        let n = if short > 32767 { short - 65536 } else { short }
+        return if normalized { math.max(n as f64 / 32767.0, -1.0) } else { n as f64 }
+    }
+    let long = short | (p[2] as i64 << 16) | (p[3] as i64 << 24)
+    return if kind == 5126 { math.f32_from_bits(long as u32) as f64 } else { long as f64 }
+}
+
+type Numbers = { p: ^f64, count: i64 = 0, wide: i64 = 1 }
+
+fn Numbers.free(n: *Numbers) { mem.heap.free(n.p as ^u8, (n.count * n.wide * 8 + 8) as u64, 8) }
+
+/// Fill `out` from `count` elements of `wide` numbers that start at `offset` in a view.
+fn copy(b: []u8, offset: i64, step: i64, kind: i64, normalized: bool, count: i64, wide: i64, out: ^f64) -> bool {
+    let size = width(kind)
+    let stride = if step == 0 { size * wide } else { step }
+    if offset < 0 || stride < size * wide || stride > 1 << 20 || offset + (count - 1) * stride + size * wide > b.len { return false }
+    loop i in 0..count {
+        let p = ^b[offset + i * stride]
+        loop k in 0..wide {
+            let x = component(^p[k * size], kind, normalized)
+            if x - x != 0.0 { return false }
+            out[i * wide + k] = x
+        }
+    }
+    return true
+}
+
+/// All of an accessor as numbers. `wide` is how many each element must have.
+fn accessor(f: *File, i: i64, wide: i64) -> Numbers ! GltfErr {
+    let all = f.list("accessors")
+    if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
+    let a = all[i]
+    let count = whole(a, "count", -1)
+    let kind = whole(a, "componentType", 0)
+    let shape = json.as_str(json.obj_get(a, "type"))
+    if count < 1 || width(kind) == 0 || shape == null { return err(GltfErr.Corrupt) }
+    let has: i64 = if shape == "SCALAR" { 1 } else if shape == "VEC2" { 2 } else if shape == "VEC3" { 3 } else if shape == "VEC4" { 4 } else if shape == "MAT4" { 16 } else { 0 }
+    if has != wide { return err(GltfErr.Corrupt) }
+    if count > LIMIT { return err(GltfErr.TooLarge) }
+    let flag = json.as_bool(json.obj_get(a, "normalized"))
+    let normalized = flag != null && flag
+    let size = count * wide * 8 + 8
+    let memory = mem.try_alloc_bytes(&mem.heap, size)
+    if memory == null { return err(GltfErr.TooLarge) }
+    let out = Numbers { p: memory as ^f64, count, wide }
+    errdefer mem.heap.free(out.p as ^u8, size as u64, 8)
+    mem.zero_bytes(out.p as ^u8, size)
+    let from = whole(a, "bufferView", -1)
+    if from != -1 {
+        let (b, step) = try f.view(from)
+        if !copy(b, whole(a, "byteOffset", 0), step, kind, normalized, count, wide, out.p) { return err(GltfErr.Corrupt) }
+    }
+    let sparse = json.obj_get(a, "sparse")
+    if sparse != null {
+        let n = whole(sparse, "count", -1)
+        let where_ = json.obj_get(sparse, "indices")
+        let what = json.obj_get(sparse, "values")
+        if n < 1 || n > count { return err(GltfErr.Corrupt) }
+        let held = mem.alloc_bytes(&mem.heap, n * (wide + 1) * 8) as ^f64
+        defer mem.heap.free(held as ^u8, (n * (wide + 1) * 8) as u64, 8)
+        let index_kind = whole(where_, "componentType", 0)
+        if index_kind != 5121 && index_kind != 5123 && index_kind != 5125 { return err(GltfErr.Corrupt) }
+        let (ib, _) = try f.view(whole(where_, "bufferView", -1))
+        let (vb, _) = try f.view(whole(what, "bufferView", -1))
+        if !copy(ib, whole(where_, "byteOffset", 0), 0, index_kind, false, n, 1, held) { return err(GltfErr.Corrupt) }
+        if !copy(vb, whole(what, "byteOffset", 0), 0, kind, normalized, n, wide, ^held[n]) { return err(GltfErr.Corrupt) }
+        loop j in 0..n {
+            let to = held[j] as i64
+            if to >= count { return err(GltfErr.Corrupt) }
+            loop k in 0..wide { out.p[to * wide + k] = held[n + j * wide + k] }
+        }
+    }
+    return ok(out)
+}
+
+fn product(a: Matrix, b: Matrix) -> Matrix {
+    var out: Matrix = [0.0; 16]
+    loop c in 0..4 { loop r in 0..4 { loop k in 0..4 { out[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k] } } }
+    return out
+}
+
+fn placed(node: *json.JsonVal) -> Matrix ! GltfErr {
+    var m = IDENTITY
+    let given = json.obj_get(node, "matrix")
+    if given != null {
+        if !numbers(given, m[..]) { return err(GltfErr.Corrupt) }
+        return ok(m)
+    }
+    var t: [3]f64 = [0.0; 3]
+    var q: [4]f64 = [0.0, 0.0, 0.0, 1.0]
+    var s: [3]f64 = [1.0; 3]
+    let vt = json.obj_get(node, "translation")
+    let vq = json.obj_get(node, "rotation")
+    let vs = json.obj_get(node, "scale")
+    if (vt != null && !numbers(vt, t[..])) || (vq != null && !numbers(vq, q[..])) || (vs != null && !numbers(vs, s[..])) { return err(GltfErr.Corrupt) }
+    let size = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if size == 0.0 { return err(GltfErr.Corrupt) }
+    loop k in 0..4 { q[k] /= size }
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    m[0] = (1.0 - 2.0 * (y * y + z * z)) * s[0]
+    m[1] = 2.0 * (x * y + z * w) * s[0]
+    m[2] = 2.0 * (x * z - y * w) * s[0]
+    m[4] = 2.0 * (x * y - z * w) * s[1]
+    m[5] = (1.0 - 2.0 * (x * x + z * z)) * s[1]
+    m[6] = 2.0 * (y * z + x * w) * s[1]
+    m[8] = 2.0 * (x * z + y * w) * s[2]
+    m[9] = 2.0 * (y * z - x * w) * s[2]
+    m[10] = (1.0 - 2.0 * (x * x + y * y)) * s[2]
+    loop k in 0..3 { m[12 + k] = t[k] }
+    return ok(m)
+}
+
+fn point(m: *Matrix, p: ^f64) -> [3]f64 {
+    var out: [3]f64 = [0.0; 3]
+    loop r in 0..3 { out[r] = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r] }
+    return out
+}
+
+/// How normals go through a matrix: by its cofactors, which work when it squashes or mirrors too.
+/// The last number is the determinant.
+fn cofactors(m: *Matrix) -> [10]f64 {
+    var c: [10]f64 = [0.0; 10]
+    loop i in 0..3 {
+        loop r in 0..3 {
+            let a = (i + 1) % 3 * 4
+            let b = (i + 2) % 3 * 4
+            c[i * 3 + r] = m[a + (r + 1) % 3] * m[b + (r + 2) % 3] - m[a + (r + 2) % 3] * m[b + (r + 1) % 3]
+        }
+    }
+    c[9] = m[0] * c[0] + m[1] * c[1] + m[2] * c[2]
+    return c
+}
+
+/// Which texture coordinates a material uses, and how it moves them: u' = a*u + b*v + c, and v' so too.
+type Placement = { set: i64 = 0, moved: bool = false, u: [3]f64 = [1.0, 0.0, 0.0], v: [3]f64 = [0.0, 1.0, 0.0] }
+
+/// The texture references of a material, in the order that decides where all its pictures go.
+fn textures(m: *json.JsonVal) -> [6]?*json.JsonVal {
+    let pbr = json.obj_get(m, "pbrMetallicRoughness")
+    let old = json.obj_get(json.obj_get(m, "extensions"), "KHR_materials_pbrSpecularGlossiness")
+    return [json.obj_get(pbr, "baseColorTexture"), json.obj_get(pbr, "metallicRoughnessTexture"), json.obj_get(old, "diffuseTexture"), json.obj_get(old, "specularGlossinessTexture"), json.obj_get(m, "normalTexture"), json.obj_get(m, "occlusionTexture")]
+}
+
+fn placement(m: *json.JsonVal) -> Placement ! GltfErr {
+    var p = Placement {}
+    let all = textures(m)
+    loop i in 0..6 {
+        let t = all[i]
+        if t == null { continue }
+        p.set = whole(t, "texCoord", 0)
+        let move = json.obj_get(json.obj_get(t, "extensions"), "KHR_texture_transform")
+        if move != null {
+            p.set = whole(move, "texCoord", p.set)
+            var offset: [2]f64 = [0.0; 2]
+            var scale: [2]f64 = [1.0; 2]
+            let o = json.obj_get(move, "offset")
+            let s = json.obj_get(move, "scale")
+            if (o != null && !numbers(o, offset[..])) || (s != null && !numbers(s, scale[..])) { return err(GltfErr.Corrupt) }
+            let r = json.as_f64(json.obj_get(move, "rotation"))
+            let turn = if r == null { 0.0 } else { r }
+            p.u = [math.cos(turn) * scale[0], math.sin(turn) * scale[1], offset[0]]
+            p.v = [-math.sin(turn) * scale[0], math.cos(turn) * scale[1], offset[1]]
+            p.moved = true
+        }
+        break
+    }
+    if p.set < 0 || p.set > 7 { return err(GltfErr.Corrupt) }
+    return ok(p)
+}
+
+type Skin = { mats: vec.Vec[Matrix] }
+
+/// Add one primitive, where `world` puts it, or where the joints of `skin` do.
+fn primitive(f: *File, out: *mesh.Mesh, p: *json.JsonVal, world: *Matrix, skin: ?*Skin, label: str) -> bool ! GltfErr {
+    let mode = whole(p, "mode", 4)
+    if mode >= 0 && mode < 4 { return ok(false) }
+    if mode < 4 || mode > 6 { return err(GltfErr.Corrupt) }
+    let has = json.obj_get(p, "attributes")
+    let at = whole(has, "POSITION", -1)
+    if json.obj_get(json.obj_get(p, "extensions"), "KHR_draco_mesh_compression") != null {
+        // Some files also carry the plain form, for readers such as this one.
+        let all = f.list("accessors")
+        if at < 0 || at >= all.len || json.obj_get(all[at], "bufferView") == null { return err(GltfErr.Compressed) }
+    }
+    if at < 0 { return ok(false) }
+    var points = try f.accessor(at, 3)
+    defer points.free()
+    let n = points.count
+    if out.vertices.len + n > LIMIT { return err(GltfErr.TooLarge) }
+    var normals: ?Numbers = null
+    var coords: ?Numbers = null
+    var joints: ?Numbers = null
+    var weights: ?Numbers = null
+    defer if normals != null { mem.heap.free(normals.p as ^u8, (normals.count * 24 + 8) as u64, 8) }
+    defer if coords != null { mem.heap.free(coords.p as ^u8, (coords.count * 16 + 8) as u64, 8) }
+    defer if joints != null { mem.heap.free(joints.p as ^u8, (joints.count * 32 + 8) as u64, 8) }
+    defer if weights != null { mem.heap.free(weights.p as ^u8, (weights.count * 32 + 8) as u64, 8) }
+    let kn = whole(has, "NORMAL", -1)
+    let materials = f.list("materials")
+    let km = whole(p, "material", -1)
+    if km < -1 || km >= materials.len { return err(GltfErr.Corrupt) }
+    let put = if km >= 0 { try placement(materials[km]) } else { Placement {} }
+    let sets: [8]str = ["TEXCOORD_0", "TEXCOORD_1", "TEXCOORD_2", "TEXCOORD_3", "TEXCOORD_4", "TEXCOORD_5", "TEXCOORD_6", "TEXCOORD_7"]
+    var kt = whole(has, sets[put.set], -1)
+    if kt == -1 { kt = whole(has, sets[0], -1) }
+    let kj = whole(has, "JOINTS_0", -1)
+    let kw = whole(has, "WEIGHTS_0", -1)
+    if kn != -1 { normals = try f.accessor(kn, 3) }
+    if kt != -1 { coords = try f.accessor(kt, 2) }
+    if skin != null && kj != -1 && kw != -1 {
+        joints = try f.accessor(kj, 4)
+        weights = try f.accessor(kw, 4)
+    }
+    if (normals != null && normals.count != n) || (coords != null && coords.count != n) || (joints != null && joints.count != n) || (weights != null && weights.count != n) { return err(GltfErr.Corrupt) }
+    if normals == null { out.normals = false }
+    if coords != null { out.uvs = true }
+    let base = out.vertices.len
+    var m = world.*
+    var c = cofactors(&m)
+    // One turn for the whole primitive: joints of one character do not mirror one another.
+    var mirrored = c[9] < 0.0
+    out.vertices.try_reserve(n) catch { return err(GltfErr.TooLarge) }
+    loop i in 0..n {
+        if skin != null && joints != null && weights != null {
+            var total = 0.0
+            m = [0.0; 16]
+            loop k in 0..4 {
+                let w = weights.p[i * 4 + k]
+                if w == 0.0 { continue }
+                let j = joints.p[i * 4 + k] as i64
+                if j < 0 || j >= skin.mats.len { return err(GltfErr.Corrupt) }
+                total += w
+                let from = &skin.mats.ptr[j]
+                loop e in 0..16 { m[e] += from[e] * w }
+            }
+            if total > 0.0 { loop e in 0..16 { m[e] /= total } } else { m = world.* }
+            c = cofactors(&m)
+            if i == 0 { mirrored = c[9] < 0.0 }
+        }
+        let at_ = point(&m, ^points.p[i * 3])
+        var v = mesh.Vertex { x: at_[0] as f32, y: at_[1] as f32, z: at_[2] as f32 }
+        if normals != null {
+            let q = ^normals.p[i * 3]
+            var d: [3]f64 = [0.0; 3]
+            loop r in 0..3 { d[r] = c[r] * q[0] + c[3 + r] * q[1] + c[6 + r] * q[2] }
+            let size = math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * (if c[9] < 0.0 { -1.0 } else { 1.0 })
+            if size != 0.0 {
+                v.nx = (d[0] / size) as f32
+                v.ny = (d[1] / size) as f32
+                v.nz = (d[2] / size) as f32
+            } else { out.normals = false }
+        }
+        if coords != null {
+            let s = coords.p[i * 2]
+            let t = coords.p[i * 2 + 1]
+            v.u = (if put.moved { put.u[0] * s + put.u[1] * t + put.u[2] } else { s }) as f32
+            v.v = (if put.moved { put.v[0] * s + put.v[1] * t + put.v[2] } else { t }) as f32
+        }
+        out.vertices.push(v)
+    }
+    var order: ?Numbers = null
+    defer if order != null { mem.heap.free(order.p as ^u8, (order.count * 8 + 8) as u64, 8) }
+    let ki = whole(p, "indices", -1)
+    if ki != -1 {
+        let all = f.list("accessors")
+        if ki < 0 || ki >= all.len || whole(all[ki], "componentType", 0) == 5126 { return err(GltfErr.Corrupt) }
+        order = try f.accessor(ki, 1)
+    }
+    let count = if order != null { order.count } else { n }
+    if order != null { loop i in 0..count { if order.p[i] < 0.0 || order.p[i] >= n as f64 { return err(GltfErr.Corrupt) } } }
+    let first = out.indices.len
+    let triangles = if mode == 4 { count / 3 } else { count - 2 }
+    if first + triangles * 3 > LIMIT { return err(GltfErr.TooLarge) }
+    loop t in 0..triangles {
+        var k: [3]i64 = [t * 3, t * 3 + 1, t * 3 + 2]
+        // Every other triangle of a strip is told backwards. A fan's all begin with the first point.
+        if mode == 5 { k = if (t & 1) == 0 { [t, t + 1, t + 2] } else { [t + 1, t, t + 2] } }
+        if mode == 6 { k = [t + 1, t + 2, 0] }
+        if mirrored {
+            let swap = k[1]
+            k[1] = k[2]
+            k[2] = swap
+        }
+        loop e in 0..3 { out.indices.push((base + (if order != null { order.p[k[e]] as i64 } else { k[e] })) as u32) }
+    }
+    if out.indices.len > first { out.parts.push(mesh.Part { name: label, material: if km >= 0 { name(materials[km]) } else { "" }, first, count: out.indices.len - first, surface: km }) }
+    return ok(true)
+}
+
+/// Whether a reader that does not know an extension may still show the shapes right.
+fn harmless(s: str) -> bool {
+    return text.starts_with(s, "KHR_materials_") || text.starts_with(s, "KHR_texture_") || text.starts_with(s, "EXT_texture_") || s == "KHR_lights_punctual" || s == "KHR_mesh_quantization"
+}
+
+fn number_at(b: []u8, i: i64) -> i64 {
+    let n = bin.at[u32](b, i)
+    return if n == null { -1 } else { n as i64 }
+}
+
+fn open(b: []u8, folder: ?str, alloc: mem.Allocator) -> File ! GltfErr {
+    var source = b
+    var binary = b[0..0]
+    if b.len >= 12 && b[0..4] as str == "glTF" {
+        if number_at(b, 4) != 2 { return err(GltfErr.Unsupported) }
+        let size = number_at(b, 8)
+        if size > b.len { return err(GltfErr.Corrupt) }
+        var at: i64 = 12
+        var chunk: i64 = 0
+        loop at + 8 <= size {
+            let n = number_at(b, at)
+            let kind = number_at(b, at + 4)
+            if n < 0 || n > size - at - 8 { return err(GltfErr.Corrupt) }
+            let body = b[at + 8..at + 8 + n]
+            if chunk == 0 {
+                if kind != 0x4E4F534A { return err(GltfErr.Corrupt) }
+                source = body
+            } else if chunk == 1 && kind == 0x004E4942 { binary = body }
+            chunk += 1
+            at += 8 + (n + 3) / 4 * 4
+        }
+        if chunk == 0 { return err(GltfErr.Corrupt) }
+    } else if b.len > 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { source = b[3..b.len] }
+    let root = json.parse_real(source as str, alloc) catch { return err(GltfErr.Corrupt) }
+    let version = json.as_str(json.obj_get(json.obj_get(root, "asset"), "version"))
+    if version == null { return err(GltfErr.Corrupt) }
+    if !text.starts_with(version, "2.") { return err(GltfErr.Unsupported) }
+    var f = File { root, binary, folder, buffers: vec.Vec.new[?[]u8](alloc), alloc }
+    loop _ in 0..f.list("buffers").len { f.buffers.push(null) }
+    return ok(f)
+}
+
+/// Read a file, `.gltf` or `.glb`. `folder` is where it is, for the buffers beside it, or null to
+/// refuse those. The mesh is from `alloc`. So is the parsed file, whose names it uses: an arena suits.
+up fn decode(b: []u8, folder: ?str, alloc: mem.Allocator) -> mesh.Mesh ! GltfErr {
+    var f = try open(b, folder, alloc)
+    defer f.buffers.free()
+    let root = f.root
+    let needed = items(json.obj_get(root, "extensionsRequired"))
+    loop i in 0..needed.len {
+        let s = json.as_str(needed[i])
+        if s == null { return err(GltfErr.Corrupt) }
+        if s == "KHR_draco_mesh_compression" || s == "EXT_meshopt_compression" || s == "KHR_meshopt_compression" { return err(GltfErr.Compressed) }
+        if !harmless(s) { return err(GltfErr.Unsupported) }
+    }
+
+    // Where each node is. A node has one parent, so none is reached twice.
+    let nodes = f.list("nodes")
+    var places = vec.Vec.new[Matrix](&mem.heap)
+    defer places.free()
+    var reached = vec.Vec.new[bool](&mem.heap)
+    defer reached.free()
+    var child = vec.Vec.new[bool](&mem.heap)
+    defer child.free()
+    loop _ in 0..nodes.len { places.push(IDENTITY); reached.push(false); child.push(false) }
+    loop i in 0..nodes.len {
+        let kids = items(json.obj_get(nodes[i], "children"))
+        loop j in 0..kids.len {
+            let k = json.as_i64(kids[j])
+            if k == null || k < 0 || k >= nodes.len { return err(GltfErr.Corrupt) }
+            child.ptr[k] = true
+        }
+    }
+    var queue = vec.Vec.new[i64](&mem.heap)
+    defer queue.free()
+    // Joints may be outside the scene that is shown, so every tree is walked, the scene's first.
+    let scenes = f.list("scenes")
+    let scene = whole(root, "scene", 0)
+    if scenes.len > 0 {
+        if scene < 0 || scene >= scenes.len { return err(GltfErr.Corrupt) }
+        let roots = items(json.obj_get(scenes[scene], "nodes"))
+        loop j in 0..roots.len {
+            let k = json.as_i64(roots[j])
+            if k == null || k < 0 || k >= nodes.len { return err(GltfErr.Corrupt) }
+            if reached.ptr[k] { return err(GltfErr.Corrupt) }
+            places.ptr[k] = try placed(nodes[k])
+            reached.ptr[k] = true
+            queue.push(k)
+        }
+    }
+    var shown: i64 = -1
+    loop turn in 0..2 {
+        if turn == 1 {
+            if scenes.len > 0 { shown = queue.len }
+            loop i in 0..nodes.len {
+                if child.ptr[i] || reached.ptr[i] { continue }
+                places.ptr[i] = try placed(nodes[i])
+                reached.ptr[i] = true
+                queue.push(i)
+            }
+        }
+        var next: i64 = 0
+        loop next < queue.len {
+            let i = queue.ptr[next]
+            next += 1
+            if turn == 1 && next <= shown { continue }
+            let kids = items(json.obj_get(nodes[i], "children"))
+            loop j in 0..kids.len {
+                let kid = json.as_i64(kids[j])
+                if kid == null || reached.ptr[kid] { return err(GltfErr.Corrupt) }
+                places.ptr[kid] = product(places.ptr[i], try placed(nodes[kid]))
+                reached.ptr[kid] = true
+                queue.push(kid)
+            }
+        }
+    }
+    if shown < 0 { shown = queue.len }
+
+    var out = mesh.Mesh.new(alloc)
+    errdefer out.free()
+    out.normals = true
+    let meshes = f.list("meshes")
+    loop q in 0..shown {
+        let i = queue.ptr[q]
+        let which = whole(nodes[i], "mesh", -1)
+        if which == -1 { continue }
+        if which < 0 || which >= meshes.len { return err(GltfErr.Corrupt) }
+        var skin = Skin { mats: vec.Vec.new[Matrix](&mem.heap) }
+        defer skin.mats.free()
+        let ks = whole(nodes[i], "skin", -1)
+        if ks != -1 {
+            let skins = f.list("skins")
+            if ks < 0 || ks >= skins.len { return err(GltfErr.Corrupt) }
+            let joints = items(json.obj_get(skins[ks], "joints"))
+            let ki = whole(skins[ks], "inverseBindMatrices", -1)
+            var inverse: ?Numbers = null
+            defer if inverse != null { mem.heap.free(inverse.p as ^u8, (inverse.count * 128 + 8) as u64, 8) }
+            if ki != -1 { inverse = try f.accessor(ki, 16) }
+            if inverse != null && inverse.count < joints.len { return err(GltfErr.Corrupt) }
+            loop j in 0..joints.len {
+                let k = json.as_i64(joints[j])
+                if k == null || k < 0 || k >= nodes.len { return err(GltfErr.Corrupt) }
+                var m = places.ptr[k]
+                if inverse != null {
+                    var bind = IDENTITY
+                    loop e in 0..16 { bind[e] = inverse.p[j * 16 + e] }
+                    m = product(m, bind)
+                }
+                skin.mats.push(m)
+            }
+        }
+        let own = name(nodes[i])
+        let label = if own.len > 0 { own } else { name(meshes[which]) }
+        let parts = items(json.obj_get(meshes[which], "primitives"))
+        loop j in 0..parts.len { _ = try f.primitive(&out, parts[j], &places.ptr[i], if ks != -1 { &skin } else { null }, label) }
+    }
+    if out.indices.len == 0 { return err(GltfErr.NoTriangles) }
+    // The format says that shapes without normals are flat.
+    if out.normals { out.weld() } else { out.smooth(0.0) }
+    return ok(out)
+}
+
+/// Materials are the same for every format, and have their names here too.
+up type Picture = material.Picture
+up type Surface = material.Surface
+up type Look = material.Look
+
+/// The picture of a texture reference, or -1.
+fn pictured(f: *File, t: ?*json.JsonVal) -> i64 ! GltfErr {
+    if t == null { return ok(-1) }
+    let all = f.list("textures")
+    let i = whole(t, "index", -1)
+    if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
+    var from = whole(all[i], "source", -1)
+    // Some files have only a form that came later.
+    let more = json.obj_get(all[i], "extensions")
+    let others: [3]str = ["MSFT_texture_dds", "EXT_texture_webp", "KHR_texture_basisu"]
+    loop k in 0..3 { if from == -1 { from = whole(json.obj_get(more, others[k]), "source", -1) } }
+    if from < -1 || from >= f.list("images").len { return err(GltfErr.Corrupt) }
+    return ok(from)
+}
+
+fn number_of(v: ?*json.JsonVal, key: str, missing: f64) -> f64 {
+    let n = json.as_f64(json.obj_get(v, key))
+    return if n == null { missing } else { n }
+}
+
+/// Whether any number of a list, or the number itself, is not `usual`. One that is not there is usual.
+fn differs(v: ?*json.JsonVal, key: str, usual: f64) -> bool {
+    let field = json.obj_get(v, key)
+    if field == null { return false }
+    let one = json.as_f64(field)
+    if one != null { return one != usual }
+    let list = items(field)
+    loop i in 0..list.len {
+        let n = json.as_f64(list[i])
+        if n != null && n != usual { return true }
+    }
+    return false
+}
+
+/// Where a texture reference puts its picture: the set of coordinates, offset, scale and turn.
+fn place(t: *json.JsonVal) -> [6]f64 {
+    let move = json.obj_get(json.obj_get(t, "extensions"), "KHR_texture_transform")
+    var o: [2]f64 = [0.0; 2]
+    var s: [2]f64 = [1.0; 2]
+    if move != null {
+        _ = numbers(json.obj_get(move, "offset"), o[..])
+        _ = numbers(json.obj_get(move, "scale"), s[..])
+    }
+    return [whole(move, "texCoord", whole(t, "texCoord", 0)) as f64, o[0], o[1], s[0], s[1], number_of(move, "rotation", 0.0)]
+}
+
+/// What a material has that `Surface` has no place for.
+fn besides(m: *json.JsonVal) -> i64 {
+    let more = json.obj_get(m, "extensions")
+    var x: i64 = 0
+    let mode = json.as_str(json.obj_get(m, "alphaMode"))
+    let through = json.obj_get(more, "KHR_materials_transmission")
+    let thin = json.obj_get(more, "KHR_materials_diffuse_transmission")
+    if (mode != null && mode != "OPAQUE") || differs(through, "transmissionFactor", 0.0) || differs(thin, "diffuseTransmissionFactor", 0.0) { x = x | material.TRANSPARENT }
+    if differs(m, "emissiveFactor", 0.0) { x = x | material.GLOW }
+    if differs(json.obj_get(more, "KHR_materials_clearcoat"), "clearcoatFactor", 0.0) { x = x | material.COAT }
+    if differs(json.obj_get(more, "KHR_materials_sheen"), "sheenColorFactor", 0.0) { x = x | material.SHEEN }
+    if differs(json.obj_get(more, "KHR_materials_anisotropy"), "anisotropyStrength", 0.0) { x = x | material.BRUSHED }
+    if differs(json.obj_get(more, "KHR_materials_iridescence"), "iridescenceFactor", 0.0) { x = x | material.IRIDESCENT }
+    let level = json.obj_get(more, "KHR_materials_specular")
+    if differs(level, "specularFactor", 1.0) || differs(level, "specularColorFactor", 1.0) || json.obj_get(level, "specularTexture") != null || json.obj_get(level, "specularColorTexture") != null || differs(json.obj_get(more, "KHR_materials_ior"), "ior", 1.5) { x = x | material.REFLECTIVE }
+    if json.obj_get(more, "KHR_materials_unlit") != null { x = x | material.UNLIT }
+    // The mesh is laid out for the first picture, so only those that lie otherwise are wrong.
+    let all = textures(m)
+    var first: ?*json.JsonVal = null
+    loop i in 0..6 {
+        let t = all[i]
+        if t == null { continue }
+        if first == null { first = t continue }
+        let a = place(first)
+        let b = place(t)
+        loop k in 0..6 { if a[k] != b[k] { x = x | material.APART } }
+    }
+    return x
+}
+
+/// The materials of a file, by their numbers, and its pictures. As `decode`, but it needs no geometry.
+up fn materials(b: []u8, folder: ?str, alloc: mem.Allocator) -> Look ! GltfErr {
+    var f = try open(b, folder, alloc)
+    defer f.buffers.free()
+    var out = Look { surfaces: vec.Vec.new[Surface](alloc), pictures: vec.Vec.new[Picture](alloc) }
+    let images = f.list("images")
+    loop i in 0..images.len {
+        var p = Picture { name: name(images[i]) }
+        let uri = json.as_str(json.obj_get(images[i], "uri"))
+        if uri == null {
+            let (bytes, _) = try f.view(whole(images[i], "bufferView", -1))
+            if bytes.len > 0 { p.data = bytes }
+        } else if text.starts_with(uri, "data:") {
+            let bytes = f.fetch(uri) catch { b[0..0] }
+            if bytes.len > 0 { p.data = bytes }
+        } else {
+            let file = local(uri, alloc)
+            if file != null {
+                if p.name.len == 0 { p.name = path.basename(file) }
+                // Pictures are large, and there may be many, so each is read when it is wanted.
+                if folder != null {
+                    let place = if folder.len > 0 { path.join(folder, file, alloc) } else { file }
+                    if fs.exists(place) && !fs.is_dir(place) { p.file = place }
+                }
+            }
+        }
+        out.pictures.push(p)
+    }
+    let all = f.list("materials")
+    loop i in 0..all.len {
+        let t = textures(all[i])
+        var s = Surface { name: name(all[i]), response: try f.pictured(t[1]), normal: try f.pictured(t[4]), occlusion: try f.pictured(t[5]) }
+        s.extra = besides(all[i])
+        loop k in 0..6 {
+            let first = t[5 - k]
+            if first != null { let p = place(first) s.offset = [p[1], p[2]] s.scale = [p[3], p[4]] }
+        }
+        s.color = try f.pictured(t[0])
+        s.strength = number_of(t[4], "scale", 1.0)
+        s.occluded = number_of(t[5], "strength", 1.0)
+        let pbr = json.obj_get(all[i], "pbrMetallicRoughness")
+        let old = json.obj_get(json.obj_get(all[i], "extensions"), "KHR_materials_pbrSpecularGlossiness")
+        // A file may have both. The older one is used where it alone has pictures.
+        s.glossy = old != null && s.color < 0 && s.response < 0
+        let from = if s.glossy { old } else { pbr }
+        let tint = json.obj_get(from, if s.glossy { "diffuseFactor" } else { "baseColorFactor" })
+        if tint != null && !numbers(tint, s.tint[..]) { return err(GltfErr.Corrupt) }
+        if s.glossy {
+            s.color = try f.pictured(t[2])
+            s.specular = try f.pictured(t[3])
+            s.gloss = number_of(old, "glossinessFactor", 1.0)
+            let shine = json.obj_get(old, "specularFactor")
+            if shine != null && !numbers(shine, s.shine[..]) { return err(GltfErr.Corrupt) }
+        } else {
+            s.roughness = number_of(pbr, "roughnessFactor", 1.0)
+            s.metallic = number_of(pbr, "metallicFactor", 1.0)
+        }
+        out.surfaces.push(s)
+    }
+    return ok(out)
+}
+
+test "a material's numbers, its pictures, and pictures that are not there" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let file = "{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"data:image/png;base64,iVBORw==\"},{\"uri\":\"../secret.png\"},{\"uri\":\"no%20such.png\"}],\"textures\":[{\"source\":0},{\"extensions\":{\"EXT_texture_webp\":{\"source\":2}}},{\"source\":1}],\"materials\":[{\"name\":\"Clay\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"baseColorFactor\":[0.5,0.25,1,1],\"roughnessFactor\":0.3},\"normalTexture\":{\"index\":1,\"scale\":0.5},\"occlusionTexture\":{\"index\":2,\"strength\":0.75}},{\"extensions\":{\"KHR_materials_pbrSpecularGlossiness\":{\"diffuseTexture\":{\"index\":0},\"specularFactor\":[0,0.5,1],\"glossinessFactor\":0.2}}},{}]}"
+    let look = materials(^file[..], ".", &arena) catch { panic("materials") }
+    assert(look.surfaces.len == 3 && look.pictures.len == 3)
+    let a = look.surfaces.ptr[0]
+    assert(a.name == "Clay" && a.color == 0 && a.tint[1] == 0.25 && a.response == -1 && a.roughness == 0.3 && a.metallic == 1.0)
+    assert(a.normal == 2 && a.strength == 0.5 && a.occlusion == 1 && a.occluded == 0.75 && !a.glossy)
+    let g = look.surfaces.ptr[1]
+    assert(g.glossy && g.color == 0 && g.specular == -1 && g.shine[1] == 0.5 && g.gloss == 0.2)
+    let bytes = look.pictures.ptr[0].read(&arena)
+    assert(bytes != null && bytes.len == 4 && bytes[1] == 'P')
+    assert(look.pictures.ptr[1].missing() && look.pictures.ptr[2].missing() && look.pictures.ptr[2].name == "no such.png")
+}
+
+test "a triangle in a tree, mirrored, from text" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    // (0,0,0) (1,0,0) (0,1,0), scaled by -2 in x under a node moved by 1.5.
+    let good = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"translation\":[1.5,0,0],\"children\":[1]},{\"name\":\"Fin\",\"mesh\":0,\"scale\":[-2,1,1]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"buffers\":[{\"byteLength\":36,\"uri\":\"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA\"}]}"
+    var m = decode(^good[..], null, &arena) catch { panic("decode") }
+    assert(m.indices.len == 3 && m.parts.len == 1 && m.parts.ptr[0].name == "Fin" && !m.normals)
+    let b = m.bounds()
+    assert(b.low[0] == -0.5 && b.high[0] == 1.5 && b.high[1] == 1.0)
+    // Turned back to face the way it did.
+    loop i in 0..3 { assert(m.vertices.ptr[i].nz == 1.0) }
+    loop cut in 1..good.len { _ = decode(^good[0..good.len - cut][..], null, &arena) catch { continue } panic("a cut file was taken") }
+    // Every single byte changed: refused or read, but never a fault.
+    let copy_ = mem.alloc_bytes(&arena, good.len)
+    var scratch = mem.Arena.new(&mem.heap)
+    defer scratch.destroy()
+    loop i in 0..good.len {
+        mem.copy_bytes(copy_, good.ptr, good.len)
+        loop change in 0..3 {
+            copy_[i] = if change == 0 { '9' } else if change == 1 { '-' } else { ' ' }
+            _ = decode(copy_[0..good.len], null, &scratch) catch { continue }
+        }
+        scratch.reset()
+    }
+}
+
+test "what a material has besides is told, and only that" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let file = "{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"a.png\"}],\"textures\":[{\"source\":0}],\"materials\":[{\"alphaMode\":\"BLEND\",\"emissiveFactor\":[0,0,0.5],\"extensions\":{\"KHR_materials_clearcoat\":{\"clearcoatFactor\":1},\"KHR_materials_ior\":{\"ior\":1.2},\"KHR_materials_unlit\":{}}},{\"alphaMode\":\"OPAQUE\",\"emissiveFactor\":[0,0,0],\"emissiveTexture\":{\"index\":0},\"extensions\":{\"KHR_materials_clearcoat\":{},\"KHR_materials_ior\":{\"ior\":1.5},\"KHR_materials_specular\":{\"specularColorFactor\":[1,1,1]}}},{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"scale\":[2,2]}}},\"metallicRoughnessTexture\":{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"scale\":[2,2]}}}}},{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}},\"occlusionTexture\":{\"index\":0,\"texCoord\":1}}]}"
+    let look = materials(^file[..], null, &arena) catch { panic("materials") }
+    assert(look.surfaces.ptr[0].extra == (material.TRANSPARENT | material.GLOW | material.COAT | material.REFLECTIVE | material.UNLIT))
+    assert(look.surfaces.ptr[1].extra == 0 && look.surfaces.ptr[2].extra == 0 && look.surfaces.ptr[2].scale[1] == 2.0 && look.surfaces.ptr[3].scale[1] == 1.0 && look.surfaces.ptr[3].extra == material.APART)
+}

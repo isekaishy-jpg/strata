@@ -30,8 +30,8 @@ impl Report {
     /// A warning, in the same form as an error: where, then what.
     pub(crate) fn warning(&self, warning: &Diagnostic) {
         let file = locate::display(Path::new(&warning.file_name));
-        if warning.span.line > 0 {
-            eprintln!("{file}:{}:{}: warning: {}", warning.span.line, warning.column(), warning.message);
+        if warning.span.line() > 0 {
+            eprintln!("{file}:{}:{}: warning: {}", warning.span.line(), warning.column(), warning.message);
         } else {
             eprintln!("{file}: warning: {}", warning.message);
         }
@@ -45,11 +45,11 @@ pub(crate) fn diagnostics_json(error: Option<&Diagnostic>, warnings: &[&Diagnost
     let entry = |severity: &str, d: &Diagnostic| {
         format!(
             "{{\"file\":\"{}\",\"line\":{},\"col\":{},\"start\":{},\"end\":{},\"message\":\"{}\",\"severity\":\"{severity}\"}}",
-            escape_json(&d.file_name),
-            d.span.line,
-            d.span.col,
-            d.span.start,
-            d.span.end,
+            escape_json(&locate::plain(Path::new(&d.file_name)).display().to_string()),
+            d.span.line(),
+            d.span.col(),
+            d.span.start(),
+            d.span.end(),
             escape_json(&d.message)
         )
     };
@@ -73,7 +73,15 @@ pub(crate) fn grouped(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::grouped;
+    use super::{diagnostics_json, grouped};
+    use crate::diag::{Diagnostic, Span};
+
+    #[test]
+    fn a_file_is_named_as_other_tools_take_it() {
+        // BUG 402: the path as Windows' own calls take it, `\\\\?\\C:\\...`, was written out.
+        let d = Diagnostic::new(Span::new(0, 0, 1, 1, 1), r"\\?\C:\a\b.str", "x".to_string());
+        assert!(diagnostics_json(Some(&d), &[]).contains(r#""file":"C:\\a\\b.str""#));
+    }
 
     #[test]
     fn counts_are_grouped_in_threes() {

@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [kit.synth](../kit/synth/README.md)
 
-The format of an instrument, how a score uses one, and the tools that edit them. Written for Strata `v1.8.5`.
+The format of an instrument, how a score uses one, and the tools that edit them. Written for Strata `v1.9.7`.
 
 A playable sound lives in a directory. Copy the whole directory to move its voices, processing, controls and assets. The score binds to the ID inside the manifest, so renaming a directory or changing the display name preserves the binding.
 

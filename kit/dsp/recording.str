@@ -37,7 +37,7 @@ up type Edit = {
 /// UI/control-thread response probe. Cache while the band is unchanged.
 /// The measured line is the actual finite impulse FFT, never the analytic curve.
 up type Response = {
-    spec: chain.Spec = chain.Spec {  },
+    spec: chain.Spec = chain.Spec {},
     predicted: [160]f64 = [0.0; 160],
     measured: [160]f64 = [0.0; 160],
     ready: bool = false,
@@ -51,7 +51,7 @@ up fn Response.update(self: *Response, a: mem.Allocator, p: chain.Spec) -> bool 
     if p.revision != 2 || p.kind != 3 && p.kind != 20 && p.kind != 21 {
         return false
     }
-    var recipe = chain.Recipe {  }
+    var recipe = chain.Recipe {}
     if !recipe.add(p) {
         return false
     }
@@ -246,7 +246,7 @@ up fn edit(a: mem.Allocator, input: *sm.SampleData, e: Edit, r: chain.Recipe, sr
         }
     }
     if e.hum > 0.0 {
-        var filters = [d.Svf {  }; 6]
+        var filters = [d.Svf {}; 6]
         loop i in 0..n {
             loop k in 0..2 {
                 var x = pcm[2 * i + k] as f64
@@ -296,7 +296,7 @@ up fn edit(a: mem.Allocator, input: *sm.SampleData, e: Edit, r: chain.Recipe, sr
     let latency = if f != null { f.latency } else { 0 }
     var last = n
     loop i in 0..capacity + latency {
-        let x = if i < n { d.Stereo { l: pcm[2 * i] as f64 - dc[0], r: pcm[2 * i + 1] as f64 - dc[1] } } else { d.Stereo {  } }
+        let x = if i < n { d.Stereo { l: pcm[2 * i] as f64 - dc[0], r: pcm[2 * i + 1] as f64 - dc[1] } } else { d.Stereo {} }
         let y = if f == null { x } else { f.tick(x, -1.0) }
         let j = i - latency
         if j < 0 {
@@ -373,15 +373,15 @@ fn Weight.tick(self: *Weight, x: f64) -> f64 {
 
 /// Gated 400ms K-weighted integration at 48kHz. Optional four-phase sinc peak.
 up fn analyze48(a: mem.Allocator, p: ^f32, n: i64, oversample: bool) -> Stats {
-    var st = Stats {  }
+    var st = Stats {}
     if n < 1 {
         return st
     }
     var l = 0.0
     var r = 0.0
     var lr = 0.0
-    var left = Weight {  }
-    var right = Weight {  }
+    var left = Weight {}
+    var right = Weight {}
     var kernel = if oversample { sinc.Peak4.init() } else { sinc.Peak4 {} }
     let bins = (n + 4799) / 4800
     let energy = mem.alloc_array[f64](a, bins)
@@ -467,21 +467,41 @@ fn header(data: ^u8, n: i64, sr: i64, bits: i64) {
     word(data, 40, bytes)
 }
 
-/// A float stem has a known duration before rendering. Emit only the header
-/// here, then append interleaved blocks to a temporary file during the pass.
-up fn start_float(path: str, n: i64, sr: i64) -> bool {
+/// The file `stage`, whole, put in the place of `path`. A file just written, or the one it takes the
+/// place of, may be held for a moment by a program that looks at every new one, a virus scanner or an
+/// index: it is tried again for up to a quarter of a second (BUG 405).
+up fn publish(stage: str, path: str) -> void ! fs.FsErr {
+    var wait: u32 = 1
+    loop {
+        var refused: ?fs.FsErr = null
+        fs.rename_file(stage, path) catch |e| { refused = e }
+        match refused {
+            null => return ok()
+            Denied if wait < 256 => time.sleep_ms(wait)
+            e => return err(e)
+        }
+        wait *= 2
+    }
+}
+
+/// A file of 32-bit float stereo sound begun, `n` frames to be put in it with `push_float`; null if it
+/// cannot be made. It stays open, for the caller to close. Only the header is written here: how long
+/// it will be is known before its blocks are.
+up fn start_float(path: str, n: i64, sr: i64) -> ?fs.File {
     if n < 1 || n > 268435450 || sr < 8000 || sr > 384000 {
-        return false
+        return null
     }
     var buf = [0 as u8; 44]
     header(^buf[0], n, sr, 32)
-    let written = fs.write_file(path, buf[0..44] as str) catch {
-        return false
+    let file = fs.open(path, fs.Open.Write) catch { return null }
+    file.write(buf[0..44]) catch {
+        file.close()
+        return null
     }
-    return written == 44
+    return file
 }
 
-up fn push_float(path: str, p: ^f32, n: i64) -> bool {
+up fn push_float(file: fs.File, p: ^f32, n: i64) -> bool {
     if n < 1 || n > 268435450 {
         return false
     }
@@ -491,10 +511,8 @@ up fn push_float(path: str, p: ^f32, n: i64) -> bool {
         }
     }
     let raw = p as ^u8
-    let written = fs.append_file(path, raw[0..8 * n] as str) catch {
-        return false
-    }
-    return written == 8 * n
+    file.write(raw[0..8 * n]) catch { return false }
+    return true
 }
 
 /// 16/24-bit deterministic TPDF PCM, or unclipped 32-bit IEEE float for stems.
@@ -510,8 +528,12 @@ up fn write(a: mem.Allocator, path: str, p: ^f32, n: i64, sr: i64, bits: i64) ->
     var temp = mem.Arena.new(a)
     defer temp.destroy()
     let stage = fmt.format(&temp, "{}.{}.writing", path, time.now_ns())
+    // Kept open until it is whole: opened afresh for each part, it could be held by another program.
+    let file = fs.open(stage, fs.Open.Write) catch { return false }
+    var open = true
     var success = false
     defer {
+        if open { file.close() }
         if !success {
             let _ = fs.delete_file(stage)
         }
@@ -541,26 +563,12 @@ up fn write(a: mem.Allocator, path: str, p: ^f32, n: i64, sr: i64, bits: i64) ->
             }
         }
         let length = start + 2 * frames * size
-        if pos == 0 {
-            let wrote = fs.write_file(stage, data[0..length]) catch {
-                return false
-            }
-            if wrote != length {
-                return false
-            }
-        } else {
-            let wrote = fs.append_file(stage, data[0..length] as str) catch {
-                return false
-            }
-            if wrote != length {
-                return false
-            }
-        }
+        file.write(data[0..length]) catch { return false }
         pos += frames
     }
-    fs.rename_file(stage, path) catch {
-        return false
-    }
+    file.close()
+    open = false
+    publish(stage, path) catch { return false }
     success = true
     return true
 }

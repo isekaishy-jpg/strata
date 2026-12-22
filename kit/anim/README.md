@@ -1,6 +1,6 @@
 # `kit.anim`: 3D animation
 
-Reference for Strata `v1.8.5`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/anim/bake.str`).
+Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/anim/bake.str`).
 
 Clips, rigs, blending, skinning and inverse kinematics on the CPU, with no window, GPU or file access.
 

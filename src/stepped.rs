@@ -9,7 +9,7 @@
 //! on the number of turns is a number without a sign, and an address that is stepped that many times
 //! is at the end then and not before: to be there sooner it would have to go round all of memory.
 
-use std::collections::{HashMap, HashSet};
+use crate::quick::{HashMap, HashSet};
 
 use crate::ast::BinaryOp;
 use crate::codegen::emit::{for_each_term_use, for_each_use};
@@ -40,7 +40,7 @@ struct Counted {
 /// Step the addresses of each such loop of `f`: whether there was any.
 pub(crate) fn step_addresses(f: &mut IrFn) -> bool {
     let mut any = false;
-    let mut tried: HashSet<BlockId> = HashSet::new();
+    let mut tried: HashSet<BlockId> = HashSet::default();
     loop {
         let (preds, doms) = reachable_preds_and_doms(f);
         let found = (1..f.blocks.len()).filter(|h| doms.reachable(*h) && !tried.contains(h)).find_map(|h| {
@@ -86,7 +86,7 @@ fn counted(f: &IrFn, h: BlockId, inside: &[BlockId], preds: &[BlockId]) -> Optio
     let within = || inside.iter().flat_map(|&b| &f.blocks[b].instrs);
     let made: HashMap<VReg, &Instr> = within().filter_map(|i| instr_def_any(i).map(|d| (d, i))).collect();
     // The count is stepped by 1 in the last block, at once or by way of a copy.
-    let mut gone: HashSet<VReg> = HashSet::from([count]);
+    let mut gone: HashSet<VReg> = HashSet::from_iter([count]);
     let stepped = match *made.get(&count)? {
         Instr::AddImm { src, imm: 1, .. } if *src == count => true,
         Instr::Copy { src, .. } => {
@@ -100,7 +100,7 @@ fn counted(f: &IrFn, h: BlockId, inside: &[BlockId], preds: &[BlockId]) -> Optio
     }
     // Its multiples, all by one size that an address cannot multiply by.
     let mut size = None;
-    let mut multiples: HashSet<VReg> = HashSet::new();
+    let mut multiples: HashSet<VReg> = HashSet::default();
     for i in within() {
         let (dst, by) = match *i {
             Instr::MulImm { dst, src, imm } if src == count && imm > 0 => (dst, imm as i64),
@@ -184,7 +184,7 @@ fn step(f: &mut IrFn, h: BlockId, c: Counted) {
     }
     let add = |dst, lhs, rhs| Instr::BinOp { dst, op: BinaryOp::Add, lhs, rhs, ty: IrTy::I64, signed: false };
     let mut steps = Vec::new();
-    let mut instead: HashMap<VReg, VReg> = HashMap::new();
+    let mut instead: HashMap<VReg, VReg> = HashMap::default();
     let end = fresh();
     for (k, (start, addresses)) in c.starts.iter().enumerate() {
         let (made, at, next) = (fresh(), fresh(), fresh());
@@ -213,7 +213,7 @@ fn step(f: &mut IrFn, h: BlockId, c: Counted) {
     let dropped = |i: &Instr| instr_def_any(i).is_some_and(|d| c.gone.contains(&d) || instead.contains_key(&d));
     let (before, _) = reachable_preds_and_doms(f);
     let mut left = vec![c.last];
-    let mut inside: HashSet<BlockId> = HashSet::from([h]);
+    let mut inside: HashSet<BlockId> = HashSet::from_iter([h]);
     while let Some(b) = left.pop() {
         if inside.insert(b) {
             left.extend(&before[b]);

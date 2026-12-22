@@ -1,7 +1,11 @@
 //! Native Windows system information built directly on Win32 `kernel32.dll`.
-//! Provides CPU core count, OS page size, physical/virtual memory stats, uptime, and hostname.
+//! CPU core count, page size, memory in use, uptime and the computer's name; and being told of
+//! Ctrl-C, the console closing, logging off and shutting down, to stop cleanly.
 
+use std.atomic
 use std.mem
+use std.sync
+use std.utf8
 test use std.testing
 
 up type SysErr =
@@ -123,7 +127,84 @@ up fn hostname(arena: mem.Allocator) -> str ! SysErr {
     if GetComputerNameW(^wide[0], &size) == 0 {
         return err(SysErr.QueryFailed)
     }
-    return ok(mem.utf8_from_wide(^wide[0], size as i64, arena))
+    return ok(utf8.from_wide(^wide[0], size as i64, arena))
+}
+
+// ---------------------------------------------------------------------------------
+// Being told to stop
+// ---------------------------------------------------------------------------------
+
+extern "kernel32.dll" fn SetConsoleCtrlHandler(handler: fn(u32) -> i32, add: i32) -> i32
+
+/// Why the program is to stop: its user pressed Ctrl-C or Ctrl-Break, closed the console it runs in, is
+/// logging off, or is shutting the computer down.
+up type Interrupt: u32 =
+    | CtrlC = 0
+    | CtrlBreak = 1
+    | Close = 2
+    | Logoff = 5
+    | Shutdown = 6
+
+// What happened last, one more than Windows' number for it: 0 is nothing yet.
+var interrupt: i64 = 0
+var interrupt_came: sync.Event = sync.Event {}
+var interrupt_done: sync.Event = sync.Event {}
+var watching: sync.Once = sync.Once {}
+
+// Called by Windows, on a thread it makes. Whether it was dealt with: if not, the program ends.
+fn on_interrupt(kind: u32) -> i32 {
+    let k = Interrupt.from(kind)
+    if k == null { return 0 }
+    let before = atomic.exchange(&interrupt, kind as i64 + 1, atomic.Order.AcqRel)
+    if k == Interrupt.CtrlC || k == Interrupt.CtrlBreak {
+        // A second time is for a program that does not get done with stopping.
+        if before != 0 { return 0 }
+        interrupt_came.set()
+        return 1
+    }
+    interrupt_came.set()
+    // The program ends when this returns.
+    interrupt_done.wait()
+    return 1
+}
+
+/// From now on Ctrl-C, Ctrl-Break and the console closing do not end the program at once: it is told,
+/// by `interrupted` and `wait_interrupt`, and stops by itself. A second Ctrl-C ends it all the same.
+/// When the console closes, or the user logs off or shuts down, Windows ends the program after some
+/// seconds (5 for a console) or as soon as it calls `interrupt_handled`.
+///
+/// A program that has loaded `user32.dll` or `gdi32.dll`, as one with a window has and one that asks
+/// `std.env` for the user's folders, is not told of logging off and shutting down here: its window is.
+up fn watch_interrupts() -> void ! SysErr {
+    if watching.begin() {
+        if SetConsoleCtrlHandler(on_interrupt, 1) == 0 {
+            watching.fail()
+            return err(SysErr.QueryFailed)
+        }
+        watching.finish()
+    }
+    return ok()
+}
+
+/// What the program was last told, or null while nothing has happened: for a loop to look at each time
+/// round.
+up fn interrupted() -> ?Interrupt {
+    let k = atomic.load(&interrupt, atomic.Order.Acquire)
+    if k == 0 { return null }
+    return Interrupt.from((k - 1) as u32)
+}
+
+/// Wait until something happens, at most `limit_ms`: null if nothing did. Below 0 is 0.
+up fn wait_interrupt(limit_ms: i64) -> ?Interrupt {
+    let ms: u32 = if limit_ms < 0 { 0 } else if limit_ms > 0xFFFF_FFFE { 0xFFFF_FFFE } else { limit_ms as u32 }
+    if !interrupt_came.wait_ms(ms) { return null }
+    return interrupted()
+}
+
+/// The program has put away what it was doing: where Windows is waiting for that, as it is when the
+/// console closes, the program ends now.
+up fn interrupt_handled() {
+    interrupt_done.set()
 }
 
 // =================================================================================
@@ -157,5 +238,33 @@ test "sys" {
     assert(host.len > 0)
 
     testing.outln("sys_ok")
-    assert(testing.same_text(testing.printed(), "sys_ok\n"))
+    assert(testing.printed() == "sys_ok\n")
+}
+
+test fn closes(kind: *u32) -> u32 {
+    return on_interrupt(kind.*) as u32
+}
+
+test "being told to stop" {
+    watch_interrupts() catch { assert(false) }
+    watch_interrupts() catch { assert(false) }
+    assert(interrupted() == null && wait_interrupt(0) == null && wait_interrupt(-1) == null)
+    // As Windows calls it. The first is dealt with, and the second is not.
+    assert(on_interrupt(0) == 1)
+    let a = interrupted()
+    let b = wait_interrupt(1000)
+    assert(a != null && a == Interrupt.CtrlC && b != null && b == Interrupt.CtrlC)
+    assert(on_interrupt(1) == 0 && on_interrupt(0) == 0 && on_interrupt(3) == 0)
+    // The console closing waits for the program.
+    var kind: u32 = 2
+    var t = sync.spawn(closes, &kind)
+    loop _ in 0..5000 {
+        let now = interrupted()
+        if now != null && now == Interrupt.Close { break }
+        assert(!t.join_ms(1))
+    }
+    let c = interrupted()
+    assert(c != null && c == Interrupt.Close && !t.join_ms(30))
+    interrupt_handled()
+    t.join()
 }

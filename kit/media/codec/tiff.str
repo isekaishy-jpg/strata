@@ -1,0 +1,374 @@
+//! TIFF 6 pictures of 8 or 16-bit integers, or half or full floats, with one to four channels.
+//! The writer makes strips, plain or Deflate. The reader takes strips and tiles of either byte order,
+//! plain, LZW, Deflate or PackBits, with either predictor and with channels together or apart.
+use std.bin
+use std.math
+use std.mem
+use std.vec
+use kit.compress.zlib
+use kit.media.raster
+
+up type TiffErr =
+    | InvalidRaster
+    | TooLarge
+    | Corrupt
+    | Unsupported
+    | Allocation
+
+let ROWS: i64 = 64
+
+fn entry(w: *bin.Writer, tag: i64, kind: i64, count: i64, value: i64) {
+    w.write_u16_le(tag as u16)
+    w.write_u16_le(kind as u16)
+    w.write_u32_le(count as u32)
+    // A SHORT sits in the low half of the field; the file is little-endian, so writing it as a LONG puts it there.
+    w.write_u32_le(value as u32)
+}
+
+fn difference(line: ^u8, stride: i64, channels: i64, wide: bool) {
+    if !wide {
+        var i = stride - 1
+        loop i >= channels { line[i] = line[i] -% line[i - channels]; i -= 1 }
+        return
+    }
+    let p = line as ^u16
+    var i = stride / 2 - 1
+    loop i >= channels { p[i] = p[i] -% p[i - channels]; i -= 1 }
+}
+
+/// Encode a picture. `level` is 0 for plain strips, or a zlib level from 1 to 9.
+up fn encode(r: *raster.Raster, level: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! TiffErr {
+    if !r.valid() || r.channels == 2 { return err(TiffErr.InvalidRaster) }
+    if r.data.len > 4000000000 { return err(TiffErr.TooLarge) }
+    let float = r.depth == raster.Depth.F16 || r.depth == raster.Depth.F32
+    let predict = level > 0 && !float
+    let stride = r.stride()
+    let strips = (r.height + ROWS - 1) / ROWS
+    var offsets = vec.Vec.with_capacity[i64](&mem.heap, strips)
+    defer offsets.free()
+    var lengths = vec.Vec.with_capacity[i64](&mem.heap, strips)
+    defer lengths.free()
+    var w = bin.Writer.new(alloc, if level == 0 { r.data.len + 1024 } else { r.data.len / 2 + 1024 })
+    w.write_str("II")
+    w.write_u16_le(42)
+    w.write_u32_le(0)
+    let work = mem.alloc_bytes(&mem.heap, stride * ROWS)
+    defer mem.heap.free(work, (stride * ROWS) as u64, 8)
+    loop s in 0..strips {
+        let first = s * ROWS * stride
+        let size = (if s == strips - 1 { r.data.len } else { first + ROWS * stride }) - first
+        offsets.push(w.len())
+        if level == 0 {
+            w.write_bytes(r.data[first..first + size])
+        } else {
+            mem.copy_bytes(work, ^r.data[first], size)
+            if predict {
+                loop y in 0..size / stride { difference(^work[y * stride], stride, r.channels, r.depth == raster.Depth.U16) }
+            }
+            var packed_strip = zlib.compress(work[0..size], level, &mem.heap)
+            defer packed_strip.free()
+            w.write_bytes(packed_strip.slice())
+        }
+        lengths.push(w.len() - offsets.ptr[s])
+        if (w.len() & 1) == 1 { w.write_u8(0) }
+    }
+    let depths = w.len()
+    loop _ in 0..r.channels { w.write_u16_le((r.depth.bytes() * 8) as u16) }
+    let formats = w.len()
+    loop _ in 0..r.channels { w.write_u16_le(if float { 3 } else { 1 }) }
+    let resolution = w.len()
+    w.write_u32_le(72)
+    w.write_u32_le(1)
+    let where_offsets = w.len()
+    loop i in 0..strips { w.write_u32_le(offsets.ptr[i] as u32) }
+    let where_lengths = w.len()
+    loop i in 0..strips { w.write_u32_le(lengths.ptr[i] as u32) }
+    let directory = w.len()
+    let tags = 14 + (if r.channels == 4 { 1 } else { 0 }) + (if predict { 1 } else { 0 })
+    w.write_u16_le(tags as u16)
+    entry(&w, 256, 4, 1, r.width)
+    entry(&w, 257, 4, 1, r.height)
+    entry(&w, 258, 3, r.channels, if r.channels == 1 { r.depth.bytes() * 8 } else { depths })
+    entry(&w, 259, 3, 1, if level == 0 { 1 } else { 8 })
+    entry(&w, 262, 3, 1, if r.channels == 1 { 1 } else { 2 })
+    entry(&w, 273, 4, strips, if strips == 1 { offsets.ptr[0] } else { where_offsets })
+    entry(&w, 277, 3, 1, r.channels)
+    entry(&w, 278, 4, 1, ROWS)
+    entry(&w, 279, 4, strips, if strips == 1 { lengths.ptr[0] } else { where_lengths })
+    entry(&w, 282, 5, 1, resolution)
+    entry(&w, 283, 5, 1, resolution)
+    entry(&w, 284, 3, 1, 1)
+    entry(&w, 296, 3, 1, 2)
+    if predict { entry(&w, 317, 3, 1, 2) }
+    if r.channels == 4 { entry(&w, 338, 3, 1, 2) }
+    entry(&w, 339, 3, r.channels, if r.channels == 1 { if float { 3 } else { 1 } } else { formats })
+    w.write_u32_le(0)
+    let head = w.bytes()
+    loop i in 0..4 { head[4 + i] = ((directory >> (8 * i)) & 255) as u8 }
+    return ok(w.buf)
+}
+
+/// A whole number of `size` bytes, or -1 where the file has ended.
+fn whole(b: []u8, big: bool, at: i64, size: i64) -> i64 {
+    if at < 0 || at > b.len - size { return -1 }
+    var v: i64 = 0
+    loop i in 0..size { v = v | (b[at + i] as i64 << (8 * (if big { size - 1 - i } else { i }))) }
+    return v
+}
+
+type Field = { kind: i64 = 0, count: i64 = 0, at: i64 = 0 }
+
+fn Field.get(f: Field, b: []u8, big: bool, i: i64) -> i64 {
+    if i < 0 || i >= f.count { return -1 }
+    let size: i64 = if f.kind == 3 { 2 } else if f.kind == 4 { 4 } else { 1 }
+    return whole(b, big, f.at + i * size, size)
+}
+
+fn unpack_bits(b: []u8, out: ^u8, size: i64) -> bool {
+    var i: i64 = 0
+    var at: i64 = 0
+    loop at < size {
+        if i >= b.len { return false }
+        let code = b[i] as i64
+        i += 1
+        if code == 128 { continue }
+        let n = if code < 128 { code + 1 } else { 257 - code }
+        if n > size - at || i + (if code < 128 { n } else { 1 }) > b.len { return false }
+        loop j in 0..n { out[at + j] = b[if code < 128 { i + j } else { i }] }
+        i += if code < 128 { n } else { 1 }
+        at += n
+    }
+    return true
+}
+
+/// LZW as TIFF has it: high bit first, and codes grow one entry early.
+fn unpack_lzw(b: []u8, out: ^u8, size: i64) -> bool {
+    // Each entry is a run already written: where it starts in the output, and how long it is.
+    var starts: [4096]i64 = [0; 4096]
+    var lengths: [4096]i64 = [0; 4096]
+    var next: i64 = 258
+    var width: i64 = 9
+    var held: i64 = 0
+    var bits: i64 = 0
+    var i: i64 = 0
+    var at: i64 = 0
+    var last_at: i64 = 0
+    var last_len: i64 = 0
+    loop at < size {
+        loop bits < width {
+            if i >= b.len { return false }
+            held = ((held << 8) | b[i] as i64) & 0xffffffff
+            bits += 8
+            i += 1
+        }
+        let code = (held >> (bits - width)) & ((1 << width) - 1)
+        bits -= width
+        if code == 257 { return false }
+        if code == 256 {
+            next = 258
+            width = 9
+            last_len = 0
+            continue
+        }
+        let here = at
+        if code < 256 {
+            out[at] = code as u8
+            at += 1
+        } else {
+            if last_len == 0 || code > next || (code == next && next >= 4096) { return false }
+            // The entry being made now is the last run and its own first byte.
+            let from = if code == next { last_at } else { starts[code] }
+            let n = if code == next { last_len + 1 } else { lengths[code] }
+            if n > size - at { return false }
+            loop j in 0..n { out[at + j] = out[from + j] }
+            at += n
+        }
+        if last_len > 0 && next < 4096 {
+            starts[next] = last_at
+            lengths[next] = last_len + 1
+            next += 1
+        }
+        if next >= (1 << width) - 1 && width < 12 { width += 1 }
+        last_at = here
+        last_len = at - here
+    }
+    return true
+}
+
+/// Decode the first picture of a file, with the channels and depth it has.
+up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! TiffErr {
+    if b.len < 8 || b[0] != b[1] || (b[0] != 'I' && b[0] != 'M') { return err(TiffErr.Corrupt) }
+    let big = b[0] == 'M'
+    let magic = whole(b, big, 2, 2)
+    if magic == 43 { return err(TiffErr.Unsupported) }
+    if magic != 42 { return err(TiffErr.Corrupt) }
+    let directory = whole(b, big, 4, 4)
+    let count = whole(b, big, directory, 2)
+    if count < 1 || directory + 2 + count * 12 + 4 > b.len { return err(TiffErr.Corrupt) }
+    let names: [17]i64 = [256, 257, 258, 259, 262, 273, 277, 278, 279, 284, 317, 322, 323, 324, 325, 339, 266]
+    var fields: [17]Field = [Field {}; 17]
+    loop i in 0..count {
+        let at = directory + 2 + i * 12
+        let tag = whole(b, big, at, 2)
+        if tag < 0 { return err(TiffErr.Corrupt) }
+        loop k in 0..17 {
+            if names[k] != tag { continue }
+            let kind = whole(b, big, at + 2, 2)
+            let n = whole(b, big, at + 4, 4)
+            if kind != 1 && kind != 3 && kind != 4 { return err(TiffErr.Unsupported) }
+            let total = n * (if kind == 3 { 2 } else if kind == 4 { 4 } else { 1 })
+            if n < 1 || total > b.len { return err(TiffErr.Corrupt) }
+            fields[k] = Field { kind, count: n, at: if total <= 4 { at + 8 } else { whole(b, big, at + 8, 4) } }
+        }
+    }
+    // What a file may leave out has a value the format gives it.
+    var v: [17]i64 = [0; 17]
+    let missing: [17]i64 = [-1, -1, 1, 1, 1, 0, 1, 0xffffffff, 0, 1, 1, 0, 0, 0, 0, 1, 1]
+    loop k in 0..17 { v[k] = if fields[k].count == 0 { missing[k] } else { fields[k].get(b, big, 0) } }
+    let w = v[0]
+    let h = v[1]
+    let channels = v[6]
+    let bits = v[2]
+    let compression = v[3]
+    let predictor = v[10]
+    let float = v[15] == 3
+    if w < 1 || h < 1 || channels < 1 { return err(TiffErr.Corrupt) }
+    if w > 16384 || h > 16384 { return err(TiffErr.TooLarge) }
+    if channels > 4 || v[4] < 0 || v[4] > 2 || v[16] != 1 || (v[15] != 1 && v[15] != 3) { return err(TiffErr.Unsupported) }
+    loop i in 1..fields[2].count { if fields[2].get(b, big, i) != bits { return err(TiffErr.Unsupported) } }
+    if !(bits == 16 || (bits == 8 && !float) || (bits == 32 && float)) { return err(TiffErr.Unsupported) }
+    if compression != 1 && compression != 5 && compression != 8 && compression != 32946 && compression != 32773 { return err(TiffErr.Unsupported) }
+    if predictor < 1 || predictor > 3 || (predictor == 2 && float) || (predictor == 3 && !float) { return err(TiffErr.Unsupported) }
+    let size = bits / 8
+    let tiled = fields[11].count > 0
+    let bw = if tiled { v[11] } else { w }
+    let bh = if tiled { v[12] } else { math.min(h, v[7]) }
+    if bw < 1 || bh < 1 || bw > 65536 || bh > 65536 { return err(TiffErr.Corrupt) }
+    let offsets = if tiled { fields[13] } else { fields[5] }
+    let lengths = if tiled { fields[14] } else { fields[8] }
+    let apart = v[9] == 2
+    let planes = if apart { channels } else { 1 }
+    let together = if apart { 1 } else { channels }
+    let across = (w + bw - 1) / bw
+    let down = (h + bh - 1) / bh
+    if offsets.count < across * down * planes || lengths.count < across * down * planes { return err(TiffErr.Corrupt) }
+    let row = bw * together * size
+    if row * bh > 1 << 30 { return err(TiffErr.TooLarge) }
+    let depth = if bits == 8 { raster.Depth.U8 } else if bits == 32 { raster.Depth.F32 } else if float { raster.Depth.F16 } else { raster.Depth.U16 }
+    let whole_size = w * h * channels * size
+    let memory = mem.try_alloc_bytes(alloc, whole_size)
+    if memory == null { return err(TiffErr.Allocation) }
+    let out: ^u8 = memory
+    errdefer alloc.free(out, whole_size as u64, 8)
+    let scratch = mem.try_alloc_bytes(&mem.heap, row * bh + row)
+    if scratch == null { return err(TiffErr.Allocation) }
+    let work: ^u8 = scratch
+    defer mem.heap.free(work, (row * bh + row) as u64, 8)
+    let line = ^work[row * bh]
+    // Floats under their predictor are stored high byte first, whatever the file's order.
+    let swap = big && predictor != 3 && size > 1
+    loop k in 0..across * down * planes {
+        let left = (k % (across * down)) % across * bw
+        let top = (k % (across * down)) / across * bh
+        let lines = if tiled { bh } else { math.min(bh, h - top) }
+        let total = row * lines
+        let from = offsets.get(b, big, k)
+        let packed_len = lengths.get(b, big, k)
+        if from < 0 || packed_len < 0 || from > b.len - packed_len { return err(TiffErr.Corrupt) }
+        let body = b[from..from + packed_len]
+        if compression == 1 {
+            if packed_len < total { return err(TiffErr.Corrupt) }
+            mem.copy_bytes(work, body.ptr, total)
+        } else if compression == 5 {
+            if !unpack_lzw(body, work, total) { return err(TiffErr.Corrupt) }
+        } else if compression == 32773 {
+            if !unpack_bits(body, work, total) { return err(TiffErr.Corrupt) }
+        } else {
+            var plain = zlib.decompress_exact(body, total, &mem.heap) catch { return err(TiffErr.Corrupt) }
+            defer plain.free()
+            mem.copy_bytes(work, plain.ptr, total)
+        }
+        loop y in 0..math.min(lines, h - top) {
+            let p = ^work[y * row]
+            if swap {
+                loop i in 0..row / size {
+                    loop j in 0..size / 2 {
+                        let t = p[i * size + j]
+                        p[i * size + j] = p[i * size + size - 1 - j]
+                        p[i * size + size - 1 - j] = t
+                    }
+                }
+            }
+            if predictor == 2 && size == 1 {
+                loop i in together..row { p[i] = p[i] +% p[i - together] }
+            } else if predictor == 2 {
+                let q = p as ^u16
+                loop i in together..row / 2 { q[i] = q[i] +% q[i - together] }
+            } else if predictor == 3 {
+                loop i in together..row { p[i] = p[i] +% p[i - together] }
+                mem.copy_bytes(line, p, row)
+                loop i in 0..row / size { loop j in 0..size { p[i * size + j] = line[(size - 1 - j) * (row / size) + i] } }
+            }
+            let n = math.min(bw, w - left)
+            let to = ((top + y) * w + left) * channels * size
+            if !apart {
+                mem.copy_bytes(^out[to], p, n * channels * size)
+            } else {
+                let c = k / (across * down)
+                loop x in 0..n { loop j in 0..size { out[to + (x * channels + c) * size + j] = p[x * size + j] } }
+            }
+        }
+    }
+    if v[4] == 0 && !float { loop i in 0..whole_size { out[i] = 255 - out[i] } }
+    return ok(raster.Raster { width: w, height: h, channels, depth, data: out[0..whole_size] })
+}
+
+test fn number(b: []u8, at: i64, size: i64) -> i64 {
+    var v: i64 = 0
+    loop i in 0..size { v = v | (b[at + i] as i64 << (8 * i)) }
+    return v
+}
+
+test "a tiff has its directory where the header says, in ascending order" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let bytes = mem.alloc_bytes(&arena, 70 * 130 * 8)
+    loop i in 0..70 * 130 * 8 { bytes[i] = (i * 7 % 256) as u8 }
+    var r = raster.Raster { width: 70, height: 130, channels: 4, depth: raster.Depth.U16, data: bytes[0..70 * 130 * 8] }
+    loop level in 0..3 {
+        let f = encode(&r, level, &arena) catch { panic("encode") }
+        let b = f.ptr[0..f.len]
+        let at = number(b, 4, 4)
+        let count = number(b, at, 2)
+        assert(at + 2 + count * 12 + 4 == b.len)
+        var last: i64 = 0
+        loop i in 0..count {
+            let tag = number(b, at + 2 + i * 12, 2)
+            assert(tag > last)
+            last = tag
+        }
+    }
+}
+
+test "what the writer makes, the reader gives back, and a cut file is refused" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let bytes = mem.alloc_bytes(&arena, 70 * 130 * 16)
+    loop i in 0..70 * 130 * 16 { bytes[i] = ((i * 7919) >> 4 & 127) as u8 }
+    let depths: [4]raster.Depth = [raster.Depth.U8, raster.Depth.U16, raster.Depth.F16, raster.Depth.F32]
+    loop n in 1..5 {
+        if n == 2 { continue }
+        loop d in 0..4 {
+            var r = raster.Raster { width: 70, height: 130, channels: n, depth: depths[d], data: bytes[0..70 * 130 * n * depths[d].bytes()] }
+            loop level in 0..2 {
+                let f = encode(&r, level * 6, &arena) catch { panic("encode") }
+                let back = decode(f.ptr[0..f.len], &arena) catch { panic("decode") }
+                assert(back.channels == n && back.depth == r.depth && back.data as str == r.data as str)
+                loop cut in 1..40 {
+                    _ = decode(f.ptr[0..f.len - cut * 5], &arena) catch { continue }
+                    panic("a short file was taken")
+                }
+            }
+        }
+    }
+}

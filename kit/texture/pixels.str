@@ -1,0 +1,207 @@
+//! Pixels as graphics cards take them, plain, packed or in blocks, read into rasters. DDS and KTX2
+//! files differ in how they are told, and not in what they hold.
+use std.bits
+use std.math
+use std.mem
+use kit.media.raster
+use kit.texture.block.decode as blockwise
+
+up type PixelErr =
+    | Truncated
+    | BadLayout
+    | NoMemory
+
+/// How pixels are laid out: blocks, samples in order, or fields of a packed pixel.
+up type Layout = {
+    /// 1 to 7 for a BC format, else 0.
+    block: i64 = 0,
+    signed: bool = false,
+    channels: i64 = 0,
+    depth: raster.Depth = raster.Depth.U8,
+    /// Bytes a pixel takes, and the fields of one, for red, green, blue and alpha.
+    step: i64 = 0,
+    packed: bool = false,
+    masks: [4]i64 = [0; 4],
+    /// Red was put in alpha, where BC3 keeps it best.
+    swapped: bool = false,
+    /// The clear pixels BC1 can have are black ones instead.
+    solid: bool = false,
+}
+
+up fn samples(channels: i64, depth: raster.Depth, signed: bool) -> Layout {
+    return Layout { channels, depth, signed, step: channels * depth.bytes() }
+}
+
+up fn fields(step: i64, channels: i64, r: i64, g: i64, b: i64, a: i64) -> Layout {
+    return Layout { channels, step, packed: true, masks: [r, g, b, a] }
+}
+
+up fn bc(n: i64, signed: bool) -> Layout { return Layout { block: n, signed } }
+
+/// A DXGI_FORMAT number, or null for one that is not read.
+up fn modern(n: i64) -> ?Layout {
+    if n == 1 || n == 2 { return samples(4, raster.Depth.F32, false) }
+    if n == 5 || n == 6 { return samples(3, raster.Depth.F32, false) }
+    if n == 9 || n == 10 { return samples(4, raster.Depth.F16, false) }
+    if n == 11 || n == 13 { return samples(4, raster.Depth.U16, n == 13) }
+    if n == 15 || n == 16 { return samples(2, raster.Depth.F32, false) }
+    if n == 23 || n == 24 { return fields(4, 4, 0x3ff, 0xffc00, 0x3ff00000, 0xc0000000) }
+    if n == 27 || n == 28 || n == 29 || n == 31 { return samples(4, raster.Depth.U8, n == 31) }
+    if n == 33 || n == 34 { return samples(2, raster.Depth.F16, false) }
+    if n == 35 || n == 37 { return samples(2, raster.Depth.U16, n == 37) }
+    if n == 39 || n == 41 { return samples(1, raster.Depth.F32, false) }
+    if n == 48 || n == 49 || n == 51 { return samples(2, raster.Depth.U8, n == 51) }
+    if n == 53 || n == 54 { return samples(1, raster.Depth.F16, false) }
+    if n == 56 || n == 58 { return samples(1, raster.Depth.U16, n == 58) }
+    if n == 60 || n == 61 || n == 63 || n == 65 { return samples(1, raster.Depth.U8, n == 63) }
+    if n >= 70 && n <= 78 { return bc((n - 70) / 3 + 1, false) }
+    if n >= 94 && n <= 96 { return bc(6, n == 96) }
+    if n >= 79 && n <= 84 { return bc((n - 79) / 3 + 4, n == 81 || n == 84) }
+    if n == 85 { return fields(2, 3, 0xf800, 0x7e0, 0x1f, 0) }
+    if n == 86 { return fields(2, 4, 0x7c00, 0x3e0, 0x1f, 0x8000) }
+    if n == 87 || n == 90 || n == 91 { return fields(4, 4, 0xff0000, 0xff00, 0xff, 0xff000000) }
+    if n == 88 || n == 92 || n == 93 { return fields(4, 3, 0xff0000, 0xff00, 0xff, 0) }
+    if n >= 97 && n <= 99 { return bc(7, false) }
+    if n == 115 { return fields(2, 4, 0xf00, 0xf0, 0xf, 0xf000) }
+    return null
+}
+
+/// Bytes `w` by `h` pixels take.
+up fn extent(l: *Layout, w: i64, h: i64) -> i64 {
+    if l.block == 0 { return w * h * l.step }
+    return ((w + 3) / 4) * ((h + 3) / 4) * (if l.block == 1 || l.block == 4 { 8 } else { 16 })
+}
+
+fn unblock(l: *Layout, src: ^u8, w: i64, h: i64, out: ^u8) {
+    let each: i64 = if l.block == 1 || l.block == 4 { 8 } else { 16 }
+    let across = (w + 3) / 4
+    let one = l.block == 4 || l.block == 5
+    let channels: i64 = if l.block == 4 { 1 } else if l.block == 5 { 2 } else if l.block == 6 { 3 } else { 4 }
+    var px: [64]u8 = [0; 64]
+    var x: [2][16]f64 = [[0.0; 16]; 2]
+    var light: [48]u16 = [0; 48]
+    loop by in 0..(h + 3) / 4 {
+        loop bx in 0..across {
+            let b = ^src[(by * across + bx) * each]
+            match l.block {
+                1 => {
+                    blockwise.bc1(b, true, ^px[0])
+                    if l.solid { loop i in 0..16 { px[i * 4 + 3] = 255 } }
+                }
+                2 => {
+                    blockwise.bc1(^b[8], false, ^px[0])
+                    blockwise.alpha4(b, ^px[0])
+                }
+                3 => {
+                    blockwise.bc1(^b[8], false, ^px[0])
+                    blockwise.bc4(b, false, &x[0])
+                    loop i in 0..16 { px[i * 4 + 3] = (x[0][i] * 255.0 + 0.5) as u8 }
+                    if l.swapped { loop i in 0..16 { px[i * 4] = px[i * 4 + 3]; px[i * 4 + 3] = 255 } }
+                }
+                4 => blockwise.bc4(b, l.signed, &x[0])
+                5 => {
+                    blockwise.bc4(b, l.signed, &x[0])
+                    blockwise.bc4(^b[8], l.signed, &x[1])
+                }
+                6 => blockwise.bc6h(b, l.signed, ^light[0])
+                _ => blockwise.bc7(b, ^px[0])
+            }
+            loop y in 0..math.min(4, h - by * 4) {
+                loop i in 0..math.min(4, w - bx * 4) {
+                    let at = ((by * 4 + y) * w + bx * 4 + i) * channels
+                    if l.block == 6 {
+                        loop c in 0..3 { (out as ^u16)[at + c] = light[(y * 4 + i) * 3 + c] }
+                    } else if one {
+                        loop c in 0..channels {
+                            if l.signed { raster.store(^out[(at + c) * 4], raster.Depth.F32, x[c][y * 4 + i]) } else { raster.store(^out[(at + c) * 2], raster.Depth.U16, x[c][y * 4 + i]) }
+                        }
+                    } else { loop c in 0..4 { out[at + c] = px[(y * 4 + i) * 4 + c] } }
+                }
+            }
+        }
+    }
+}
+
+/// Read `w` by `h` pixels. `pitch` is the bytes from one row to the next, or 0 if there are none between.
+/// BC4 and BC5 come as 16 bits, since their steps fall between those of 8, BC6H as halves, and signed
+/// formats as floats from -1. Alpha that is solid everywhere is left out.
+up fn read(layout: Layout, b: []u8, pitch: i64, w: i64, h: i64, alloc: mem.Allocator) -> raster.Raster ! PixelErr {
+    var l = layout
+    if extent(&l, w, h) > b.len { return err(PixelErr.Truncated) }
+    let row = if pitch > 0 { pitch } else { w * l.step }
+    if l.block == 0 {
+        if row < w * l.step || row * h > b.len { return err(PixelErr.Truncated) }
+        if l.packed {
+            loop c in 0..4 { if l.masks[c] >> (l.step * 8) != 0 { return err(PixelErr.BadLayout) } }
+            loop c in 0..l.channels {
+                // A field is one run of bits.
+                let m = l.masks[c]
+                if m == 0 { continue }
+                let one = m >> bits.ctz(m)
+                if (one & (one + 1)) != 0 { return err(PixelErr.BadLayout) }
+                if one > 255 { l.depth = raster.Depth.U16 }
+            }
+        }
+    } else {
+        l.channels = if l.block == 4 { 1 } else if l.block == 5 { 2 } else if l.block == 6 { 3 } else { 4 }
+        if l.channels < 3 { l.depth = raster.Depth.U16 }
+    }
+    let kept = l.depth
+    // Halves have a sign already.
+    if l.block == 6 { l.depth = raster.Depth.F16 } else if l.signed { l.depth = raster.Depth.F32 }
+    let stride = w * l.channels * l.depth.bytes()
+    let n = stride * h
+    let memory = mem.try_alloc_bytes(alloc, n)
+    if memory == null { return err(PixelErr.NoMemory) }
+    let out: ^u8 = memory
+    let each = l.depth.bytes()
+    if l.block > 0 {
+        unblock(&l, b.ptr, w, h, out)
+    } else if l.packed {
+        var shift: [4]u64 = [0; 4]
+        var most: [4]i64 = [0; 4]
+        loop c in 0..4 { if l.masks[c] != 0 { shift[c] = bits.ctz(l.masks[c]) as u64; most[c] = l.masks[c] >> shift[c] } }
+        loop y in 0..h {
+            loop x in 0..w {
+                let p = ^b[y * row + x * l.step]
+                var v: i64 = 0
+                loop k in 0..l.step { v = v | (p[k] as i64 << (k * 8)) }
+                loop c in 0..l.channels {
+                    let q = ^out[((y * w + x) * l.channels + c) * each]
+                    raster.store(q, l.depth, if most[c] == 0 { 0.0 } else { ((v & l.masks[c]) >> shift[c]) as f64 / most[c] as f64 })
+                }
+            }
+        }
+    } else {
+        loop y in 0..h {
+            let p = ^b[y * row]
+            if !l.signed {
+                mem.copy_bytes(^out[y * stride], p, stride)
+                continue
+            }
+            loop i in 0..w * l.channels {
+                var v = p[i * kept.bytes()] as i64
+                var top: i64 = 127
+                if kept == raster.Depth.U16 { v = v | (p[i * 2 + 1] as i64 << 8); top = 32767 }
+                if v > top { v -= top * 2 + 2 }
+                raster.store(^out[y * stride + i * 4], raster.Depth.F32, math.max(v as f64 / top as f64, -1.0))
+            }
+        }
+    }
+    var r = raster.Raster { width: w, height: h, channels: l.channels, depth: l.depth, data: out[0..n] }
+    if r.channels == 4 && !l.signed {
+        let full = raster.sample(^out[3 * each], r.depth) == 1.0
+        var solid = full
+        var i: i64 = 1
+        loop solid && i < w * h {
+            loop k in 0..each { if out[(i * 4 + 3) * each + k] != out[3 * each + k] { solid = false } }
+            i += 1
+        }
+        if solid {
+            loop j in 1..w * h { loop k in 0..3 * each { out[j * 3 * each + k] = out[j * 4 * each + k] } }
+            r.channels = 3
+            r.data = out[0..n / 4 * 3]
+        }
+    }
+    return ok(r)
+}

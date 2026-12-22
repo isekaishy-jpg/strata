@@ -115,7 +115,7 @@ def function(r, number):
                 steps.append(lambda env, a=a, b=b, p=p: env.__setitem__(p, env[b] if env[a] & 1 else (env[a] - env[b]) & ALL))
         elif r.random() < floats:
             t = r.choice(['f64', 'f64', 'f32'])
-            # One name for f32 and f64 (MATH.md, decision 8): an f32's argument says it is one.
+            # One name for f32 and f64: an f32's argument says it is one.
             end, keep = ('', 'calm32') if t == 'f32' else ('', 'calm')
             as_t = (lambda e: f'({e} as f32)') if t == 'f32' else (lambda e: e)
             a, b, c = pick(t), pick(t), pick(t)
@@ -238,6 +238,14 @@ def program(r, _):
                      f'        loop k in 0..{n} {{ io.println_i64(OUT[k] as i64) }}\n    }}')
         for row in rows:
             expect += [signed(v) for v in run(row)]
+        # The first again, worked out when compiling, when a `var` holding a function has none.
+        named = text.replace(f'fn f{f}(', f'fn g{f}(')
+        for held in ('TWO', 'MIXED', 'MAYBE'):
+            named = named.replace(held + '(', held.lower() + '(')
+        fns.append(named + f'\n\nfn made{f}() -> [400]u64 {{\n    var out: [400]u64 = [0; 400]\n'
+                   f'    g{f}({", ".join(map(repr, rows[0]))}, ^out[0], ^out[0] as ^f64)\n    return out\n}}')
+        mains.append(f'    loop k in 0..{n} {{ io.println_i64($made{f}()[k] as i64) }}')
+        expect += expect[-3 * n:][:n]
     src = 'use std.bits\nuse std.io\nuse std.math\n\n' + HELPERS + '\n'.join(globals_) + '\n\n' + '\n\n'.join(fns) + '\n\nfn main() {\n' + '\n'.join(mains) + '\n}\n'
     return src, expect
 

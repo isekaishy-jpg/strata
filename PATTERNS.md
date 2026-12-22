@@ -1,9 +1,10 @@
 # Pattern Matching in Strata
 
 A design, worked out with the user between 2026-12-18 and 21, for what a pattern is, what a name
-in one means, and what the compiler makes of a `match`. It is the work TEXT.md began as and set
-aside until text was settled, and it stands on TEXT.md (what a `str` is and what `==` means) and
-on REFLECT.md (a choice's abilities, fixed values, the table a `match` on text gets). Nothing
+in one means, and what the compiler makes of a `match`. It is the work the design of text began as and set
+aside until text was settled, and it stands on that design (SPEC.md: what a `str` is and what `==` means) and
+on the design of choices and fixed values (SPEC.md, "Choices, and types described" and
+"Constants"; the table a `match` on text gets is under "Measured for text", below). Nothing
 decided in those is gone over again here.
 
 Strata is an alpha with no users beyond its authors, so this design breaks what it needs to.
@@ -16,7 +17,7 @@ decisions.
 
 ## What it is for
 
-The aims are TEXT.md's and REFLECT.md's: one way to do a thing; run time and the time to build;
+The aims are the user's: one way to do a thing; run time and the time to build;
 power at Strata's density; easy to guess; the same when compiling as when running. One more was
 the test every form here was put to, in the user's words: **"an ai that gets this wrong in code
 can be problematic, or it doesnt use it is more likely if its bad."**
@@ -32,7 +33,9 @@ Only the third does harm. So each form here is the one most would guess, and whe
 wrong the design makes it fail to compile. Nothing is allowed to mean, in silence, something
 other than what it looks like.
 
-How a choice of how is made is REFLECT.md's rule and is not repeated: such choices are surveyed
+How a choice of how is made is the user's rule of 2026-12-21: **the size of the program counts for
+less than its speed when it runs and the speed of the build; and a name or a form is the one a
+reader, or a model, arriving from another language would guess.** Such choices are surveyed
 and measured, not asked.
 
 ## What came before
@@ -164,18 +167,19 @@ fn grow(s: *Shape) {
 }
 ```
 
-What may be done through `&name` is what TEXT.md's decision 18 says of every view: it is the
+What may be done through `&name` is what REFERENCE.md ("Bindings") says of every view: it is the
 programmer's to mind, and it must not outlive what it points into. `&name` needs the thing
 matched to have a place: a variable, a field, an item, what a pointer points at. On the result
 of a call it is refused.
 
 **The copy is in the meaning, not in the program.** Where nothing can change the thing matched
 while the name is in use, the compiler makes no copy, and reads the part where it lies. This is
-required of it, as REFLECT.md's decision 5 requires. It is not so today (PERFORMANCE.md, 65).
+required of it, as all such work is: the user decided that the compiler doing it is required, not
+hoped for. It is not so today (PERFORMANCE.md, 65).
 
 ### Text
 
-A text literal is a pattern, and matches a text equal to it by TEXT.md's `==`: the same bytes.
+A text literal is a pattern, and matches a text equal to it by `==`: the same bytes.
 
 **A rest mark beside a text literal** means "and then anything", and is the same three marks a
 slice has:
@@ -268,7 +272,7 @@ what the test alone costs (2.1 ns, Rust 2.3).
   values span no more than a word.
 - **Write a function that is one `match` in at its calls** (69). The inliner counts its arms
   before the last pass has made them a table of three blocks.
-- **Whole texts as arms are a table,** the perfect hash REFLECT.md gives `parse`: about 6 ns a
+- **Whole texts as arms are a table,** the perfect hash `parse` is found by: about 6 ns a
   lookup where a tree of comparisons took 19.
 - **A text with a rest is a comparison of the literal's bytes,** a word at a time, after one
   test that the text is long enough. Arms that begin alike share the test of what they share.
@@ -400,7 +404,8 @@ Not open questions: none is needed for the design to stand, and none is closed o
 
 ## Settled by survey and by the rule
 
-Choices of how, not of what, each settled by what was tried or counted and by REFLECT.md's rule.
+Choices of how, not of what, each settled by what was tried or counted and by the rule under
+"What it is for".
 None was asked of the user, and any may be overruled without touching the decisions.
 
 - **A variant written in lower case falls under decision 10 as a constant does.** Strata lets a
@@ -555,6 +560,44 @@ Elixir, OCaml, Python and JavaScript. For the questions of 2026-12-21 they were 
 what is known of them and not read afresh, so each claim about one is to be looked up before it
 is leaned on. What is said of LLVM, Go, Clippy and Maranget under "Of the compiler's work" was
 read on 2026-12-21, from the sources below.
+
+## Measured for text: choosing by a name
+
+Taken on 2026-12-20 for the design of text, and carried here as the documents that held it
+went: best of five to seven runs on one machine that was doing other work, nanoseconds a lookup, over 106 keys from
+`kit/synth/instrument.str` (1 to 13 bytes) with one in nine a miss, each way written out by hand.
+
+| Giving a value | Keys in no order | Keys repeating |
+| --- | --- | --- |
+| Strata: `Kind.parse`, as the compiler builds it today | 19.2 | 3.8 |
+| Strata: by length, then words as numbers | 16.9 | 3.9 |
+| Strata: `StrMap`; `HashMap[str, i64]` | 26.9; 32.7 | 17.7; 22.7 |
+| Strata: a perfect hash, every read inside the text | 6.2 | 2.9 |
+| The same, its tables built by Strata when compiling | 6.3 | 2.8 |
+| Strata: a perfect hash, two masked reads | 4.5 | 3.2 |
+| C: by length then words; perfect hash; masked | 17.3; 6.7; 3.8 | 3.0; 3.0; 2.6 |
+| Rust: `match` on `&str`; by words; `HashMap` | 15.1 to 15.8; 16.6; 27.0 | 4.1; 2.9; 18.9 |
+| C#: `switch` on a string; `Dictionary` | 30.0; 22.9 | 6.9; 11.2 |
+
+| Each arm its own code | Keys in no order | Keys repeating |
+| --- | --- | --- |
+| Strata: by length, then words | 17.7 | 3.6 |
+| Strata: a perfect hash, then a `match` on the arm's number | 17.3 | 4.3 |
+| Strata: a perfect hash, then a table of functions | 16.0 | 4.2 |
+| Strata: `Kind.parse`, then a `match` on the variant | 21.7 | 5.4 |
+| Rust: `match` on `&str`; a perfect hash, then a `match` | 15.3; 13.8 | 4.2; 2.8 |
+| C: by length then words; a perfect hash, then a `switch` | 17.2; 16.3 | 2.8; 3.2 |
+
+What those say: where a `match` on text gives a value, a perfect hash found when compiling is two
+and a half to three times faster than any compiler's own `match`, and C ties it only when the hash
+is written by hand. Where each arm is code, every way lands between 14 and 18 ns, because the
+processor cannot guess a jump to one of 106 places. `Kind.parse` already builds a decision tree
+(`src/sema.rs`, `make_choice_parse`), which is most of a `match` on text. The masked reads take
+bytes past the text's end, inside its page; all 106 keys were tried ending on a page whose
+neighbour cannot be read, with no fault and no wrong answer, but a tool that checks memory would
+report them.
+
+A rotate in the hash is `bits.rotl`, one instruction, where shifts are four.
 
 ## Sources
 

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use crate::quick::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -42,6 +42,8 @@ pub struct LoadedModule {
     pub file_id: usize,
     pub name: String,
     pub path: PathBuf,
+    /// [`content_hash`] of the text it was read from, when it was read here.
+    pub contents: Option<u64>,
     pub ast: ModuleAst,
     /// Direct imports available in this module: local_alias -> ModuleId
     pub imports: HashMap<String, ModuleId>,
@@ -69,6 +71,8 @@ pub struct ProgramModules {
     pub inputs: Inputs,
     /// Whether the build is a `--debug` one: the value of `debug_build()`, in constants too.
     pub debug_build: bool,
+    /// Leave a value nothing in the program uses unworked: for a program to be built.
+    pub used_only: bool,
     /// `std.reflect`, when it is loaded: known by its place in `std`, not by its file's name.
     pub reflect: Option<ModuleId>,
 }
@@ -160,14 +164,14 @@ impl<'a> ModuleLoader<'a> {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
         Self {
-            buffers: HashMap::new(),
+            buffers: HashMap::default(),
             root_dir,
             libs,
-            path_to_id: HashMap::new(),
-            loaded: HashMap::new(),
+            path_to_id: HashMap::default(),
+            loaded: HashMap::default(),
             topo_order: Vec::new(),
             visiting: Vec::new(),
-            visited: HashSet::new(),
+            visited: HashSet::default(),
             next_id: 0,
             read: Vec::new(),
             missed: Vec::new(),
@@ -246,7 +250,7 @@ impl<'a> ModuleLoader<'a> {
         }
 
         // Re-index modules in topological order so dependencies always have smaller IDs
-        let mut old_to_new = HashMap::new();
+        let mut old_to_new = HashMap::default();
         for (new_idx, &old_id) in self.topo_order.iter().enumerate() {
             old_to_new.insert(old_id, new_idx);
         }
@@ -284,6 +288,7 @@ impl<'a> ModuleLoader<'a> {
                 missed,
             },
             debug_build: false,
+            used_only: false,
             reflect: self.reflect.map(|id| old_to_new[&id]),
         })
     }
@@ -458,6 +463,7 @@ impl<'a> ModuleLoader<'a> {
         let file_name = canon_path.display().to_string();
         // Whether the module has an `assert(...)` statement, which may need `std.assertion`.
         let mut asserts = false;
+        let mut contents = None;
         let mut ast = match input {
             Some(ast) => ast,
             None => {
@@ -471,6 +477,7 @@ impl<'a> ModuleLoader<'a> {
                 };
                 let hash = content_hash(src.as_bytes());
                 self.read.push((canon_path.to_path_buf(), hash));
+                contents = Some(hash);
                 let tokens = Lexer::new(src, id, &file_name).tokenize()?;
                 asserts = tokens.windows(2).any(|pair| {
                     matches!(&pair[0].kind, crate::lexer::TokenKind::Ident(name) if name == "assert")
@@ -530,6 +537,7 @@ impl<'a> ModuleLoader<'a> {
                 file_id: id,
                 name: mod_name.to_string(),
                 path: canon_path.to_path_buf(),
+                contents,
                 ast,
                 imports: resolved.imports,
                 imported_symbols: resolved.imported_symbols,
@@ -587,6 +595,7 @@ impl<'a> ModuleLoader<'a> {
                 file_id,
                 name: "main".to_string(),
                 path: canon_path.to_path_buf(),
+                contents: self.loaded[&file_module].contents,
                 ast,
                 imports: resolved.imports,
                 imported_symbols: resolved.imported_symbols,
@@ -601,8 +610,8 @@ impl<'a> ModuleLoader<'a> {
 
     /// Load what the module's `use` items name, and say what each makes available.
     fn resolve_uses(&mut self, canon_path: &Path, file_name: &str, ast: &ModuleAst) -> Result<Resolved, Diagnostic> {
-        let mut imports = HashMap::new();
-        let mut imported_symbols = HashMap::new();
+        let mut imports = HashMap::default();
+        let mut imported_symbols = HashMap::default();
         let mut replaced_symbol_imports = Vec::new();
         let mut relifts = Vec::new();
 

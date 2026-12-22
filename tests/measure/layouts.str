@@ -6,6 +6,8 @@
 // Each line written is `name|nanoseconds a particle or a sphere|result`. Every row is taken at two
 // sizes: `_in` fits the caches, `_out` does not.
 
+use kit.math.cull
+use std.bits
 use std.fmt
 use std.mem
 use std.math
@@ -52,6 +54,30 @@ fn step_slice(p: []f32, v: []f32, dt: f32) {
     loop i in 0..p.len { p[i] += v[i] * dt }
 }
 
+// The same three steps written on whole arrays (M384), which M393 works in a register: `_arr` rows.
+fn step3_arrays(ps: ^P3, n: i64, dt: f32) {
+    loop i in 0..n {
+        let q = &ps[i]
+        q.p += q.v * dt
+    }
+}
+
+fn step4_arrays(ps: ^P4, n: i64, dt: f32) {
+    loop i in 0..n {
+        let q = &ps[i]
+        q.p += q.v * dt
+    }
+}
+
+fn step_blocks_arrays(bs: ^Block, n: i64, dt: f32) {
+    loop i in 0..n {
+        let b = &bs[i]
+        b.px += b.vx * dt
+        b.py += b.vy * dt
+        b.pz += b.vz * dt
+    }
+}
+
 // A sphere is seen if, for each plane, n.c + d >= -r. One plane at a time, leaving at the
 // first it is behind.
 fn cull_leaving(ss: ^Sphere, n: i64, ps: ^Plane) -> i64 {
@@ -89,8 +115,75 @@ fn cull_blocks(bs: ^Spheres, n: i64, ps: ^Plane) -> i64 {
     return seen
 }
 
+// The same, each plane's eight distances one expression on arrays and their least by `math.min`.
+fn cull_blocks_arrays(bs: ^Spheres, n: i64, ps: ^Plane) -> i64 {
+    var seen: i64 = 0
+    loop i in 0..n {
+        let b = &bs[i]
+        var least: [8]f32 = [math.INF; 8]
+        loop k in 0..6 {
+            let p = &ps[k]
+            least = math.min(least, b.x * p.n[0] + b.y * p.n[1] + b.z * p.n[2] + p.d + b.r)
+        }
+        loop j in 0..8 { if least[j] >= 0.0 { seen += 1 } }
+    }
+    return seen
+}
+
+// The same, a bit for each of the eight that is not behind a plane.
+fn cull_blocks_mask(bs: ^Spheres, n: i64, ps: ^Plane) -> i64 {
+    var seen: i64 = 0
+    loop i in 0..n {
+        let b = &bs[i]
+        var inside: u64 = 0xFF
+        loop k in 0..6 {
+            let p = &ps[k]
+            inside = inside & bits.mask(math.ge(b.x * p.n[0] + b.y * p.n[1] + b.z * p.n[2] + p.d + b.r, 0.0))
+        }
+        seen += bits.popcnt(inside)
+    }
+    return seen
+}
+
 fn row(name: str, size: str, ns: i64, turns: i64, result: f64) {
     fmt.println("{}_{}|{:.4}|{:.4}", name, size, (ns as f64) / (turns as f64), result)
+}
+
+// The same spheres through `kit.math.cull` (M396), as a program calls it: as they are, eight to a
+// block, and the list of those seen; and boxes of the same places and sizes, eight to a block.
+fn culling_kit(size: str, n: i64, reps: i64, ss: ^Sphere) {
+    // The view `culling` writes its planes for: near 1, far 150, depths 0 to 1.
+    let a: f32 = 150.0 / (1.0 - 150.0)
+    let view = cull.Frustum.from_matrix([[1.0 as f32, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, a, 0.0]], cull.Depth.ZeroToOne)
+    let spheres = mem.alloc_array[cull.Sphere](&mem.heap, n)
+    let boxes = mem.alloc_array[cull.Box](&mem.heap, n)
+    let sphere_blocks = mem.alloc_array[cull.Spheres](&mem.heap, n / 8)
+    let box_blocks = mem.alloc_array[cull.Boxes](&mem.heap, n / 8)
+    let places = mem.alloc_array[u32](&mem.heap, n)
+    loop i in 0..n {
+        spheres[i] = cull.Sphere { center: ss[i].c, radius: ss[i].r }
+        boxes[i] = cull.Box { center: ss[i].c, half: [ss[i].r; 3] }
+    }
+    cull.block_spheres(sphere_blocks[0..n / 8], spheres[0..n])
+    cull.block_boxes(box_blocks[0..n / 8], boxes[0..n])
+    var seen: i64 = 0
+    var t0 = time.now_ns()
+    loop r in 0..reps { seen = view.count_spheres(spheres[0..n]) }
+    row("cull_kit_one", size, time.now_ns() - t0, n * reps, seen as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { seen = view.count_sphere_blocks(sphere_blocks[0..n / 8]) }
+    row("cull_kit_block8", size, time.now_ns() - t0, n * reps, seen as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { seen = view.list_sphere_blocks(sphere_blocks[0..n / 8], places[0..n]) }
+    row("cull_kit_list8", size, time.now_ns() - t0, n * reps, seen as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { seen = view.count_box_blocks(box_blocks[0..n / 8]) }
+    row("cull_kit_box8", size, time.now_ns() - t0, n * reps, seen as f64)
+    mem.free_array[cull.Sphere](&mem.heap, spheres, n)
+    mem.free_array[cull.Box](&mem.heap, boxes, n)
+    mem.free_array[cull.Spheres](&mem.heap, sphere_blocks, n / 8)
+    mem.free_array[cull.Boxes](&mem.heap, box_blocks, n / 8)
+    mem.free_array[u32](&mem.heap, places, n)
 }
 
 fn particles(size: str, n: i64, reps: i64) {
@@ -114,6 +207,15 @@ fn particles(size: str, n: i64, reps: i64) {
     t0 = time.now_ns()
     loop r in 0..reps { step_blocks(b, n / 8, dt) }
     row("particle_block8", size, time.now_ns() - t0, n * reps, b[n / 8 - 1].pz[7] as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { step3_arrays(a, n, dt) }
+    row("particle_3_arr", size, time.now_ns() - t0, n * reps, a[n - 1].p[2] as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { step4_arrays(c, n, dt) }
+    row("particle_4_arr", size, time.now_ns() - t0, n * reps, c[n - 1].p[2] as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { step_blocks_arrays(b, n / 8, dt) }
+    row("particle_block8_arr", size, time.now_ns() - t0, n * reps, b[n / 8 - 1].pz[7] as f64)
     mem.free_array[P3](&mem.heap, a, n)
     mem.free_array[P4](&mem.heap, c, n)
     mem.free_array[Block](&mem.heap, b, n / 8)
@@ -176,6 +278,13 @@ fn culling(size: str, n: i64, reps: i64) {
     t0 = time.now_ns()
     loop r in 0..reps { seen = cull_blocks(bs, n / 8, ^ps[0]) }
     row("cull_block8", size, time.now_ns() - t0, n * reps, seen as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { seen = cull_blocks_arrays(bs, n / 8, ^ps[0]) }
+    row("cull_block8_arr", size, time.now_ns() - t0, n * reps, seen as f64)
+    t0 = time.now_ns()
+    loop r in 0..reps { seen = cull_blocks_mask(bs, n / 8, ^ps[0]) }
+    row("cull_block8_mask", size, time.now_ns() - t0, n * reps, seen as f64)
+    culling_kit(size, n, reps, ss)
     mem.free_array[Sphere](&mem.heap, ss, n)
     mem.free_array[Spheres](&mem.heap, bs, n / 8)
 }

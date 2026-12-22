@@ -1,679 +1,2190 @@
-//! Hash maps, open addressing with backward-shift deletion: `StrMap[V]`, from text to `V`, which
-//! owns copies of its keys, and `HashMap[K, V]`, from any `K` `==` can compare to `V`, which holds
-//! its keys by value (a `str` key as a view). `HashMap` compares and hashes keys by their type's
-//! plan, through `std.reflect`'s `eq` and `hash`.
+//! Maps: `HashMap[K, V]` is the one to reach for: its entries stand in a row in the order they were
+//! put, so its contents are a slice. `StrMap[V]` is one from text that keeps copies of its keys.
+//! `LinearMap` and `SwissMap` have the same functions over other tables, each for one kind of work.
+//! `BTreeMap[K, V]` keeps its keys sorted. What each is good at, and what it promises, is said where it
+//! is declared.
+//!
+//! What may be a key is what `==` compares; for a `BTreeMap`, what can be put in an order.
 
 use std.atomic
+use std.bits
+use std.hash
 use std.mem
 use std.reflect
-use std.str as sutil
+use std.sort
 test use std.testing
 
-type Entry[V] = {
-    occupied: bool,
-    key: str,
-    val: V,
+/// A key and its value, as every map gives them.
+up type Entry[K, V] = {
+    key: K,
+    value: V,
 }
 
-/// A map from text to `V`. It takes its allocator once, in `StrMap.new`, and makes every
-/// allocation through it: its table, and a copy of each key it holds, so a key need not
-/// outlive the map. Making one allocates nothing; the first `set`
-/// does. `--debug` builds stop the program when two threads use one map at once.
-up type StrMap[V] = {
-    // The slots. A map with no table (`cap` 0) points at the address the slot's alignment
-    // gives, which is never null and never read.
-    entries: ^Entry[V],
+// ---------------------------------------------------------------------------------
+// What the tables share
+// ---------------------------------------------------------------------------------
+
+// A key as the one field of a record, whose `==` takes a key that is a `?T` too: by itself that is
+// compared only with `null`.
+type One[K] = { it: K }
+
+fn same[K](a: *K, b: *K) -> bool { return (a as *One[K]).* == (b as *One[K]).* }
+
+// Rows of memory: `n` items of `size` bytes and, in a `--debug` build, a word after them for each,
+// which holds the hash of the key put there. A key found to hash otherwise has changed meanwhile.
+fn row_bytes(n: i64, size: i64) -> i64 {
+    return if debug_build() { ((n * size + 7) & -8) + n * 8 } else { n * size }
+}
+
+fn row_align(align: i64) -> u64 { return (if align < 8 { 8 } else { align }) as u64 }
+
+fn hash_kept(row: *u8, n: i64, size: i64, i: i64) -> *u64 {
+    return (row as i64 + ((n * size + 7) & -8) + i * 8) as *u64
+}
+
+// A row, or null when the memory cannot be had or its size cannot be written.
+fn new_row(alloc: mem.Allocator, n: i64, size: i64, align: i64) -> ?^u8 {
+    if n > 0x3FFFFFFFFFFFFFFF / (size + 8) { return null }
+    return alloc.alloc(row_bytes(n, size) as u64, row_align(align))
+}
+
+fn no_memory() { panic("out of memory: a map could not grow") }
+
+fn too_many() { panic("a map was given more keys than it can hold") }
+
+fn key_changed() { panic("a key changed while it was in a map, which can no longer find it") }
+
+fn entries_changed() { panic("a map's entries were changed behind it: a key, or their order, through `entries()`") }
+
+fn not_itself() { panic("a key that is not equal to itself (a NaN) was put in a map, which could never find it") }
+
+// A map used from two threads at once stops the program. Called only in `--debug` builds, under
+// `if debug_build()`, so other builds pay nothing.
+fn enter(busy: *u32) {
+    if atomic.exchange(busy, 1 as u32, atomic.Order.Acquire) != 0 {
+        panic("a map was used from two threads at once")
+    }
+}
+
+fn leave(busy: *u32) { atomic.store(busy, 0 as u32, atomic.Order.Release) }
+
+// The top half of a hash, where its good bits are: what a table keeps of it.
+let MARK: u64 = 0xFFFFFFFF00000000
+
+// Whether a `K` costs more to hash than its hash costs to read: any key but a number, a `bool`, a
+// pointer or a choice that carries nothing.
+fn costly[K]() -> bool {
+    let t = type_info(K)
+    if t.kind == reflect.Kind.Choice {
+        loop v in t.variants { if v.fields.len > 0 { return true } }
+        return false
+    }
+    return !(t.kind == reflect.Kind.Int || t.kind == reflect.Kind.Uint || t.kind == reflect.Kind.Float || t.kind == reflect.Kind.Bool ||
+        t.kind == reflect.Kind.Pointer || t.kind == reflect.Kind.Row)
+}
+
+// ---------------------------------------------------------------------------------
+// HashMap[K, V]
+// ---------------------------------------------------------------------------------
+
+// Up to this many keys are looked for one after another, with no buckets and no hash: as many as cost
+// less so, which is few where two keys take long to compare.
+fn few[K]() -> i64 { return if $costly[K]() { 4 } else { 16 } }
+
+/// A map from `K` to `V`. The one to reach for.
+///
+/// Good at: being walked, which is walking a slice; small room; no weak side in a table of any
+/// ordinary size. For: any map with no reason to be another kind, and every map that is walked, or
+/// whose order matters, or whose keys want numbering. Not the best at: finding a key in a table too
+/// large for the caches (`LinearMap`), nor at telling that a key is absent (`SwissMap`).
+///
+/// Promises:
+/// - Its entries are in the order their keys were first put, until `remove` or `sort`. The same
+///   calls give the same order on every run and every machine. Putting a key that is there keeps
+///   its place.
+/// - `remove` moves the last entry into the place of the one taken out. `remove_in_order` and
+///   `retain` keep the order and cost the entries after.
+/// - `entries()`, `get_ptr` and `get_or_insert` give views. They end at any call that adds a key,
+///   takes one out, sorts, reserves, clears or frees. Changing a value does not end them. A place
+///   from `index_of` outlives growing, and ends when a key is taken out or at a sort.
+/// - Through `entries()` a value may be changed. A key may not, nor the order: use `sort`. The map
+///   stops the program when a search meets entries changed behind it.
+/// - A key is held by value. A key that is itself a view (a `str`) must stay alive and stay
+///   unchanged while it is in the map; `StrMap` is for when it would not.
+/// - A key must be equal to itself: a NaN is never found again. `--debug` builds stop on one, and
+///   on a key found changed when the map grows, sorts, loses a key, is cleared or is freed.
+/// - It allocates nothing until its first key, and then only from the allocator it was made with.
+///   Out of memory stops the program, but in `try_reserve`.
+/// - It is used from one thread at a time. `--debug` builds stop the program otherwise.
+/// - It holds at most 3 * 2^30 keys.
+/// - Its keys are hashed under a key chosen at random when the program starts, so keys sent from
+///   outside cannot be made to collide. Made with `new_fast` it hashes quickly instead, twice as
+///   fast for a key that is a number, and turns to the keyed hash by itself if its searches grow
+///   long. The order is the same either way, and on every run.
+///
+/// Does not promise: which hash it uses.
+up type HashMap[K, V] = {
+    // The entries, in a row. With no memory (`cap` 0) it is the address their alignment gives, which
+    // is never null and never read.
+    items: ^Entry[K, V],
     len: i64,
     cap: i64,
+    // The buckets, a power of two of them, `mask` one less; none while `mask` is 0. Each is 0, or the
+    // mark of an entry's hash above one more than its place. An entry's search starts at the bucket
+    // its hash's top bits name (`shift` is what is left of 64) and goes on to an empty one.
+    buckets: ^u64,
+    mask: i64,
+    shift: u64,
     alloc: mem.Allocator,
-    // The size of the table the first `set` makes.
-    first: i64,
+    // The key of the keyed hash, taken when there are first buckets, and whether the quick one is used in its place.
+    k0: u64,
+    k1: u64,
+    quick: bool,
+    // `--debug` builds only: whether a method is running.
+    busy: u32 = 0,
+}
+
+/// An empty map that will allocate from `alloc`, which must outlive it.
+up fn HashMap.new[K, V](alloc: mem.Allocator) -> HashMap[K, V] {
+    return HashMap[K, V] {
+        items: alignof(Entry[K, V]) as ^Entry[K, V],
+        len: 0,
+        cap: 0,
+        buckets: 8 as ^u64,
+        mask: 0,
+        shift: 0,
+        alloc: alloc,
+        k0: 0,
+        k1: 0,
+        quick: false,
+    }
+}
+
+/// An empty map that hashes its keys quickly, for a map of numbers that is asked often. It turns to
+/// the keyed hash by itself if its searches grow long, as they would under keys chosen to collide.
+up fn HashMap.new_fast[K, V](alloc: mem.Allocator) -> HashMap[K, V] {
+    var m = HashMap.new[K, V](alloc)
+    m.quick = true
+    return m
+}
+
+fn mark_of[K, V](m: *HashMap[K, V], key: *K) -> u64 {
+    return (if m.quick { hash.of(key) } else { hash.keyed(m.k0, m.k1, key) }) & MARK
+}
+
+// Its mark where there are buckets to search, and otherwise nothing.
+fn mark_if[K, V](m: *HashMap[K, V], key: *K) -> u64 { return if m.mask == 0 { 0 as u64 } else { mark_of(m, key) } }
+
+// Entry `i`'s hash as kept by a `--debug` build.
+fn kept[K, V](m: *HashMap[K, V], i: i64) -> *u64 { return hash_kept((&m.items[0]) as *u8, m.cap, sizeof(Entry[K, V]), i) }
+
+fn check_key[K, V](m: *HashMap[K, V], i: i64) {
+    if hash.of(&m.items[i].key) != kept(m, i).* { key_changed() }
+}
+
+fn check_keys[K, V](m: *HashMap[K, V]) { loop i in 0..m.len { check_key(m, i) } }
+
+fn keep_hashes[K, V](m: *HashMap[K, V], from: i64) { loop i in from..m.len { kept(m, i).* = hash.of(&m.items[i].key) } }
+
+// The bucket of the entry with `key`, whose mark is `mark`, or -1.
+fn bucket_of[K, V](m: *HashMap[K, V], key: *K, mark: u64) -> i64 {
+    var i = (mark >> m.shift) as i64
+    loop {
+        let b = m.buckets[i]
+        // Where the marks are the same this is the entry's place; else it is far past any.
+        let at = (b ^ mark) -% 1
+        if at < ~MARK {
+            let held = &m.items[at as i64].key
+            if same(held, key) { return i }
+            // Two keys alike in 32 bits, once in 2^32; or one changed behind the map.
+            if mark_of(m, held) != mark { entries_changed() }
+        } else if b == 0 {
+            return -1
+        }
+        i = (i + 1) & m.mask
+    }
+    return -1
+}
+
+// The place of the entry with `key`, or -1; `mark` is read only where there are buckets.
+fn place_of[K, V](m: *HashMap[K, V], key: *K, mark: u64) -> i64 {
+    if m.mask == 0 {
+        if $costly[K]() {
+            loop i in 0..m.len { if same(&m.items[i].key, key) { return i } }
+            return -1
+        }
+        // Every one is looked at: where to stop is what a processor guesses wrong, and costs more.
+        var at: i64 = -1
+        loop i in 0..m.len { at = if same(&m.items[i].key, key) { i } else { at } }
+        return at
+    }
+    let b = bucket_of(m, key, mark)
+    return if b < 0 { -1 } else { (m.buckets[b] & ~MARK) as i64 - 1 }
+}
+
+fn find[K, V](m: *HashMap[K, V], key: *K) -> i64 {
+    return place_of(m, key, mark_if(m, key))
+}
+
+// Put `b` in the first empty bucket from its own: how far that was.
+fn settle(buckets: ^u64, mask: i64, shift: u64, b: u64) -> i64 {
+    var i = (b >> shift) as i64
+    var far: i64 = 0
+    loop buckets[i] != 0 {
+        i = (i + 1) & mask
+        far += 1
+    }
+    buckets[i] = b
+    return far
+}
+
+// Every entry's bucket again, from its key.
+fn place_all[K, V](m: *HashMap[K, V]) {
+    if m.mask == 0 { return }
+    loop i in 0..m.mask + 1 { m.buckets[i] = 0 }
+    loop i in 0..m.len { settle(m.buckets, m.mask, m.shift, mark_of(m, &m.items[i].key) | (i + 1) as u64) }
+}
+
+// `n` buckets, a power of two: from those there are, which say where each starts, or from the keys.
+fn grow_buckets[K, V](m: *HashMap[K, V], n: i64) -> bool {
+    if n > 0x100000000 { too_many() }
+    let p = m.alloc.alloc((n * 8) as u64, 8)
+    if p == null { return false }
+    let fresh = p as ^u64
+    let old = m.buckets
+    let had = if m.mask == 0 { 0 } else { m.mask + 1 }
+    m.buckets = fresh
+    m.mask = n - 1
+    m.shift = (bits.clz(n as u64) + 1) as u64
+    if had == 0 {
+        // Taken here and not in `new`, which may have been run when compiling, for a module's `var`.
+        m.k0 = hash.program_key(0)
+        m.k1 = hash.program_key(1)
+        place_all(m)
+        return true
+    }
+    loop i in 0..n { fresh[i] = 0 }
+    loop i in 0..had { if old[i] != 0 { settle(fresh, m.mask, m.shift, old[i]) } }
+    m.alloc.free(old as ^u8, (had * 8) as u64, 8)
+    return true
+}
+
+// How many buckets `n` entries want, at most three in four taken; none where there are few.
+fn buckets_for(n: i64, few: i64) -> i64 {
+    if n <= few { return 0 }
+    return mem.room_pow2(n + (n + 2) / 3, 16)
+}
+
+fn grow_items[K, V](m: *HashMap[K, V], least: i64) -> bool {
+    if debug_build() { check_keys(m) }
+    var cap = if m.cap < 4 { 8 } else { m.cap * 2 }
+    if cap < least { cap = least }
+    let size = sizeof(Entry[K, V])
+    let align = alignof(Entry[K, V])
+    // In place where it can be; not in a `--debug` build, whose hashes follow the entries.
+    if !debug_build() && m.cap > 0 && cap < 0x3FFFFFFFFFFFFFFF / (size + 8) &&
+        m.alloc.resize(m.items as ^u8, row_bytes(m.cap, size) as u64, row_bytes(cap, size) as u64, row_align(align)) {
+        m.cap = cap
+        return true
+    }
+    let p = new_row(m.alloc, cap, size, align)
+    if p == null { return false }
+    let fresh = p as ^Entry[K, V]
+    if m.cap > 0 {
+        loop i in 0..m.len { fresh[i] = m.items[i] }
+        m.alloc.free(m.items as ^u8, row_bytes(m.cap, size) as u64, row_align(align))
+    }
+    m.items = fresh
+    m.cap = cap
+    if debug_build() { keep_hashes(m, 0) }
+    return true
+}
+
+fn make_room[K, V](m: *HashMap[K, V], more: i64) -> bool {
+    if more < 0 || more > 0xC0000000 - m.len { too_many() }
+    let n = m.len + more
+    if n > m.cap && !grow_items(m, n) { return false }
+    let want = buckets_for(n, few[K]())
+    return want <= m.mask + 1 || grow_buckets(m, want)
+}
+
+/// Room for `more` keys past those it holds. Stops the program if the memory cannot be had.
+up fn HashMap.reserve[K, V](m: *HashMap[K, V], more: i64) {
+    if debug_build() { enter(&m.busy) }
+    if !make_room(m, more) { no_memory() }
+    if debug_build() { leave(&m.busy) }
+}
+
+/// An empty map with room for `n` keys.
+up fn HashMap.with_capacity[K, V](alloc: mem.Allocator, n: i64) -> HashMap[K, V] {
+    var m = HashMap.new[K, V](alloc)
+    m.reserve(n)
+    return m
+}
+
+/// Room for `more` keys past those it holds, or `AllocError.OutOfMemory` with what it holds
+/// unchanged. After it that many puts allocate nothing.
+up fn HashMap.try_reserve[K, V](m: *HashMap[K, V], more: i64) -> void ! mem.AllocError {
+    if debug_build() { enter(&m.busy) }
+    let made = more >= 0 && more <= 0xC0000000 - m.len && make_room(m, more)
+    if debug_build() { leave(&m.busy) }
+    if !made { return err(mem.AllocError.OutOfMemory) }
+    return ok()
+}
+
+/// How many keys it can hold before it grows.
+up fn HashMap.capacity[K, V](m: *HashMap[K, V]) -> i64 {
+    let by_buckets = if m.mask == 0 { few[K]() } else { (m.mask + 1) / 4 * 3 }
+    return if m.cap < by_buckets { m.cap } else { by_buckets }
+}
+
+up fn HashMap.len[K, V](m: *HashMap[K, V]) -> i64 { return m.len }
+
+up fn HashMap.is_empty[K, V](m: *HashMap[K, V]) -> bool { return m.len == 0 }
+
+// How far from its own bucket a new key may be put before a quick map turns keyed: farther than
+// honest keys come at three in four full, however many (`tests/maps.str`).
+fn far_for(shift: u64) -> i64 { return 256 + (64 - shift as i64) * 32 }
+
+// The buckets for one entry more, and its own; kept out of line with all that is seldom done.
+fn more_buckets[K, V](m: *HashMap[K, V]) {
+    if !grow_buckets(m, if m.mask == 0 { buckets_for(m.len, few[K]()) } else { (m.mask + 1) * 2 }) { no_memory() }
+}
+
+fn turn_keyed[K, V](m: *HashMap[K, V]) {
+    m.quick = false
+    place_all(m)
+}
+
+// Put a key that is not there at the end: its place.
+fn add[K, V](m: *HashMap[K, V], key: K, mark: u64, value: V) -> i64 {
+    let at = m.len
+    if at == m.cap && !grow_items(m, at + 1) { no_memory() }
+    m.items[at] = Entry[K, V] { key: key, value: value }
+    m.len = at + 1
+    if debug_build() {
+        keep_hashes(m, at)
+        if !same(&m.items[at].key, &m.items[at].key) { not_itself() }
+    }
+    if m.mask == 0 {
+        // The first buckets are made from the keys, this one among them.
+        if at >= few[K]() { more_buckets(m) }
+        return at
+    }
+    if (at + 1) * 4 > (m.mask + 1) * 3 { more_buckets(m) }
+    let far = settle(m.buckets, m.mask, m.shift, mark | (at + 1) as u64)
+    if m.quick && far > far_for(m.shift) { turn_keyed(m) }
+    return at
+}
+
+/// Put `value` under `key`: the value it replaced, or null when the key was not there.
+up fn HashMap.insert[K, V](m: *HashMap[K, V], key: K, value: V) -> ?V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let mark = mark_if(m, &k)
+    let at = place_of(m, &k, mark)
+    if at < 0 {
+        let _ = add(m, key, mark, value)
+        if debug_build() { leave(&m.busy) }
+        return null
+    }
+    let old = m.items[at].value
+    m.items[at].value = value
+    if debug_build() { leave(&m.busy) }
+    return old
+}
+
+/// The value under `key`, `value` being put there first when there is none: to count with, or to
+/// make on first use, in one search. A view.
+up fn HashMap.get_or_insert[K, V](m: *HashMap[K, V], key: K, value: V) -> *V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let mark = mark_if(m, &k)
+    var at = place_of(m, &k, mark)
+    if at < 0 { at = add(m, key, mark, value) }
+    if debug_build() { leave(&m.busy) }
+    return &m.items[at].value
+}
+
+/// The value under `key`, or null.
+up fn HashMap.get[K, V](m: *HashMap[K, V], key: K) -> ?V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let at = find(m, &k)
+    if debug_build() { leave(&m.busy) }
+    if at < 0 { return null }
+    return m.items[at].value
+}
+
+/// The value under `key` in place, to change where it lies, or null. A view.
+up fn HashMap.get_ptr[K, V](m: *HashMap[K, V], key: K) -> ?*V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let at = find(m, &k)
+    if debug_build() { leave(&m.busy) }
+    if at < 0 { return null }
+    return &m.items[at].value
+}
+
+up fn HashMap.contains[K, V](m: *HashMap[K, V], key: K) -> bool {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let at = find(m, &k)
+    if debug_build() { leave(&m.busy) }
+    return at >= 0
+}
+
+/// The place of `key`'s entry in `entries()`, or null. A map only put to numbers its keys from 0 in
+/// the order they came.
+up fn HashMap.index_of[K, V](m: *HashMap[K, V], key: K) -> ?i64 {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let at = find(m, &k)
+    if debug_build() { leave(&m.busy) }
+    if at < 0 { return null }
+    return at
+}
+
+// Empty bucket `gap`: those after it that a search would no longer reach move back, so nothing is
+// left behind.
+fn close_bucket[K, V](m: *HashMap[K, V], bucket: i64) {
+    var gap = bucket
+    var i = bucket
+    loop {
+        i = (i + 1) & m.mask
+        let b = m.buckets[i]
+        if b == 0 { break }
+        // How far it lies from its own bucket, and how far the gap does.
+        if ((i - (b >> m.shift) as i64) & m.mask) >= ((i - gap) & m.mask) {
+            m.buckets[gap] = b
+            gap = i
+        }
+    }
+    m.buckets[gap] = 0
+}
+
+// The bucket of entry `at`, by its place.
+fn bucket_at[K, V](m: *HashMap[K, V], at: i64) -> i64 {
+    let mark = mark_of(m, &m.items[at].key)
+    var i = (mark >> m.shift) as i64
+    loop m.buckets[i] != (mark | (at + 1) as u64) {
+        if m.buckets[i] == 0 { entries_changed() }
+        i = (i + 1) & m.mask
+    }
+    return i
+}
+
+// Take entry `at` out, whose bucket is `bucket` where there are any, the last moving into its place,
+// or all after it one down.
+fn take_out[K, V](m: *HashMap[K, V], at: i64, bucket: i64, in_order: bool) {
+    let last = m.len - 1
+    if debug_build() {
+        check_key(m, at)
+        check_key(m, last)
+    }
+    if m.mask > 0 {
+        close_bucket(m, bucket)
+        if in_order && (last - at) * 8 < m.mask {
+            loop i in at + 1..last + 1 { m.buckets[bucket_at(m, i)] -= 1 }
+        } else if in_order {
+            // Most of them move: every bucket is looked at once.
+            loop i in 0..m.mask + 1 { if (m.buckets[i] & ~MARK) as i64 > at + 1 { m.buckets[i] -= 1 } }
+        } else if at != last {
+            let b = bucket_at(m, last)
+            m.buckets[b] = (m.buckets[b] & MARK) | (at + 1) as u64
+        }
+    }
+    if in_order {
+        loop i in at..last { m.items[i] = m.items[i + 1] }
+    } else if at != last {
+        m.items[at] = m.items[last]
+        if debug_build() { kept(m, at).* = kept(m, last).* }
+    }
+    m.len = last
+    if debug_build() && in_order { keep_hashes(m, at) }
+}
+
+// A key's place and its bucket; -1 for the place when it is not there, and 0 for the bucket where
+// there are none.
+fn find_both[K, V](m: *HashMap[K, V], key: *K) -> (i64, i64) {
+    if m.mask == 0 { return (place_of(m, key, 0), 0) }
+    let b = bucket_of(m, key, mark_of(m, key))
+    return (if b < 0 { -1 } else { (m.buckets[b] & ~MARK) as i64 - 1 }, b)
+}
+
+/// Take `key` out: its value, or null when it was not there. The last entry moves into its place, at
+/// the same cost whatever the size.
+up fn HashMap.remove[K, V](m: *HashMap[K, V], key: K) -> ?V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let (at, bucket) = find_both(m, &k)
+    var old: ?V = null
+    if at >= 0 {
+        old = m.items[at].value
+        take_out(m, at, bucket, false)
+    }
+    if debug_build() { leave(&m.busy) }
+    return old
+}
+
+/// Take `key` out and keep the order of the rest, at the cost of the entries after it.
+up fn HashMap.remove_in_order[K, V](m: *HashMap[K, V], key: K) -> ?V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let (at, bucket) = find_both(m, &k)
+    var old: ?V = null
+    if at >= 0 {
+        old = m.items[at].value
+        take_out(m, at, bucket, true)
+    }
+    if debug_build() { leave(&m.busy) }
+    return old
+}
+
+/// Take `key` out: whether it was there. For a map whose value is nothing, as a set's is, and which
+/// `remove` could not give back.
+up fn HashMap.discard[K, V](m: *HashMap[K, V], key: K, in_order: bool) -> bool {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let (at, bucket) = find_both(m, &k)
+    if at >= 0 { take_out(m, at, bucket, in_order) }
+    if debug_build() { leave(&m.busy) }
+    return at >= 0
+}
+
+/// The entries, a slice in the order they were put: a view. Through it a value may be changed, and
+/// neither a key nor the order.
+up fn HashMap.entries[K, V](m: *HashMap[K, V]) -> []Entry[K, V] { return m.items[0..m.len] }
+
+/// Put every one of `items` in, as `insert` does: a copy, a join, a map from a list.
+up fn HashMap.extend[K, V](m: *HashMap[K, V], items: []Entry[K, V]) {
+    if m.len == 0 { m.reserve(items.len) }
+    loop i in 0..items.len { m.get_or_insert(items[i].key, items[i].value).* = items[i].value }
+}
+
+/// The first `n` entries as they now stand are all there are, their buckets made again: for what
+/// drops or reorders entries where they lie, as `retain` and `sort` do, and the sets.
+up fn HashMap.settle_first[K, V](m: *HashMap[K, V], n: i64) {
+    m.len = n
+    place_all(m)
+    if debug_build() { keep_hashes(m, 0) }
+}
+
+/// Keep the entries `keep` says yes to, in their order.
+up fn HashMap.retain[K, V](m: *HashMap[K, V], keep: fn(Entry[K, V]) -> bool) {
+    if debug_build() { check_keys(m) }
+    var n: i64 = 0
+    loop i in 0..m.len {
+        if keep(m.items[i]) {
+            if n != i { m.items[n] = m.items[i] }
+            n += 1
+        }
+    }
+    if n != m.len { m.settle_first(n) }
+}
+
+/// Put the entries in the order `cmp` gives, as `std.sort` takes it.
+up fn HashMap.sort[K, V](m: *HashMap[K, V], cmp: fn(Entry[K, V], Entry[K, V]) -> i64) {
+    if debug_build() { check_keys(m) }
+    sort.quicksort(m.entries(), cmp)
+    m.settle_first(m.len)
+}
+
+/// Whether `a` and `b` have the same keys, each with an equal value, in whatever order.
+up fn HashMap.eq[K, V](a: *HashMap[K, V], b: *HashMap[K, V]) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len {
+        let v = b.get_ptr(a.items[i].key)
+        if v == null || !same(v, &a.items[i].value) { return false }
+    }
+    return true
+}
+
+/// Take every key out and keep the memory.
+up fn HashMap.clear[K, V](m: *HashMap[K, V]) {
+    if debug_build() { check_keys(m) }
+    m.len = 0
+    place_all(m)
+}
+
+/// Give the memory back to the allocator. The map is empty after, and may be used again.
+up fn HashMap.free[K, V](m: *HashMap[K, V]) {
+    if debug_build() { check_keys(m) }
+    if m.cap > 0 {
+        m.alloc.free(m.items as ^u8, row_bytes(m.cap, sizeof(Entry[K, V])) as u64, row_align(alignof(Entry[K, V])))
+        m.items = alignof(Entry[K, V]) as ^Entry[K, V]
+        m.cap = 0
+    }
+    if m.mask > 0 {
+        m.alloc.free(m.buckets as ^u8, ((m.mask + 1) * 8) as u64, 8)
+        m.mask = 0
+    }
+    m.len = 0
+}
+
+// ---------------------------------------------------------------------------------
+// StrMap[V]
+// ---------------------------------------------------------------------------------
+
+// The start of a block of keys: the block before it, and its size with this.
+type Block = { before: ?^u8, size: i64 }
+
+let FIRST_BLOCK: i64 = 256
+let LAST_BLOCK: i64 = 65536
+
+/// A map from text to `V` that keeps a copy of each key, for keys that would not outlive their
+/// place. A `HashMap` in all else, with its functions, its order and its promises, and these:
+///
+/// - A key is copied when it is new and only then, into blocks of the map's own, so it costs no
+///   allocation of its own.
+/// - The text of a key (`entries()[i].key`) lasts until a key is next taken out, or the map is
+///   cleared or freed: the keys left may then be copied to new blocks. Putting keys in does not
+///   move one.
+up type StrMap[V] = {
+    map: HashMap[str, V],
+    // The block being filled, how much of it is taken, and its size; null before the first key.
+    block: ?^u8,
+    used: i64,
+    size: i64,
+    // The bytes of the keys it holds, and of those taken out and still in the blocks.
+    held: i64,
+    lost: i64,
+}
+
+/// An empty map that will allocate from `alloc`, which must outlive it.
+up fn StrMap.new[V](alloc: mem.Allocator) -> StrMap[V] {
+    return StrMap[V] { map: HashMap.new[str, V](alloc), block: null, used: 0, size: 0, held: 0, lost: 0 }
+}
+
+/// An empty map that hashes its keys quickly: see `HashMap.new_fast`.
+up fn StrMap.new_fast[V](alloc: mem.Allocator) -> StrMap[V] {
+    return StrMap[V] { map: HashMap.new_fast[str, V](alloc), block: null, used: 0, size: 0, held: 0, lost: 0 }
+}
+
+// A new block with room for `n` bytes: twice the last up to `LAST_BLOCK`, or as large as `n` asks.
+fn new_block[V](m: *StrMap[V], n: i64) -> bool {
+    var size = if m.size == 0 { FIRST_BLOCK } else { m.size * 2 }
+    if size > LAST_BLOCK { size = LAST_BLOCK }
+    if n > 0x3FFFFFFFFFFFFFFF { return false }
+    if size < n + sizeof(Block) { size = n + sizeof(Block) }
+    let p = m.map.alloc.alloc(size as u64, 8)
+    if p == null { return false }
+    (p as ^Block)[0] = Block { before: m.block, size: size }
+    m.block = p
+    m.used = sizeof(Block)
+    m.size = size
+    return true
+}
+
+fn free_blocks(alloc: mem.Allocator, last: ?^u8) {
+    var b = last
+    loop b != null {
+        let head = (b as ^Block)[0]
+        alloc.free(b, head.size as u64, 8)
+        b = head.before
+    }
+}
+
+// `key`'s bytes in the map's own memory.
+fn own[V](m: *StrMap[V], key: str) -> str {
+    if key.len == 0 { return "" }
+    if m.size - m.used < key.len && !new_block(m, key.len) { no_memory() }
+    let block = m.block
+    if block == null { return "" }
+    let at = ^block[m.used]
+    loop i in 0..key.len { at[i] = key[i] }
+    m.used += key.len
+    m.held += key.len
+    return at[0..key.len] as str
+}
+
+// `n` bytes of keys were taken out. When more than half of what the blocks hold is of such keys, the
+// rest go to new blocks and the old ones are given back.
+fn left_behind[V](m: *StrMap[V], n: i64) {
+    m.held -= n
+    m.lost += n
+    if m.lost <= m.held || m.lost < FIRST_BLOCK { return }
+    let old = m.block
+    let held = m.held
+    m.block = null
+    m.used = 0
+    m.size = 0
+    m.held = 0
+    m.lost = 0
+    if held > 0 && !new_block(m, held) { no_memory() }
+    loop i in 0..m.map.len { m.map.items[i].key = own(m, m.map.items[i].key) }
+    free_blocks(m.map.alloc, old)
+}
+
+/// Room for `more` keys of `key_bytes` together, past those it holds. Stops the program if the
+/// memory cannot be had.
+up fn StrMap.reserve[V](m: *StrMap[V], more: i64, key_bytes: i64) {
+    m.map.reserve(more)
+    if m.size - m.used < key_bytes && !new_block(m, key_bytes) { no_memory() }
+}
+
+/// An empty map with room for `n` keys of `key_bytes` together.
+up fn StrMap.with_capacity[V](alloc: mem.Allocator, n: i64, key_bytes: i64) -> StrMap[V] {
+    var m = StrMap.new[V](alloc)
+    m.reserve(n, key_bytes)
+    return m
+}
+
+/// Room for `more` keys of `key_bytes` together, past those it holds, or `AllocError.OutOfMemory`
+/// with what it holds unchanged. After it, putting those allocates nothing.
+up fn StrMap.try_reserve[V](m: *StrMap[V], more: i64, key_bytes: i64) -> void ! mem.AllocError {
+    try m.map.try_reserve(more)
+    if m.size - m.used < key_bytes && !new_block(m, key_bytes) { return err(mem.AllocError.OutOfMemory) }
+    return ok()
+}
+
+/// How many keys it can hold before its table grows.
+up fn StrMap.capacity[V](m: *StrMap[V]) -> i64 { return m.map.capacity() }
+
+up fn StrMap.len[V](m: *StrMap[V]) -> i64 { return m.map.len }
+
+up fn StrMap.is_empty[V](m: *StrMap[V]) -> bool { return m.map.len == 0 }
+
+/// Put `value` under `key`, of which the map keeps a copy: the value it replaced, or null when the
+/// key was not there.
+up fn StrMap.insert[V](m: *StrMap[V], key: str, value: V) -> ?V {
+    let n = m.map.len
+    let p = m.map.get_or_insert(key, value)
+    if m.map.len != n {
+        m.map.items[n].key = own(m, key)
+        return null
+    }
+    let old = p.*
+    p.* = value
+    return old
+}
+
+/// The value under `key`, `value` being put there first when there is none. A view.
+up fn StrMap.get_or_insert[V](m: *StrMap[V], key: str, value: V) -> *V {
+    let n = m.map.len
+    let p = m.map.get_or_insert(key, value)
+    if m.map.len != n { m.map.items[n].key = own(m, key) }
+    return p
+}
+
+/// The value under `key`, or null.
+up fn StrMap.get[V](m: *StrMap[V], key: str) -> ?V { return m.map.get(key) }
+
+/// The value under `key` in place, to change where it lies, or null. A view.
+up fn StrMap.get_ptr[V](m: *StrMap[V], key: str) -> ?*V { return m.map.get_ptr(key) }
+
+up fn StrMap.contains[V](m: *StrMap[V], key: str) -> bool { return m.map.contains(key) }
+
+/// The place of `key`'s entry in `entries()`, or null.
+up fn StrMap.index_of[V](m: *StrMap[V], key: str) -> ?i64 { return m.map.index_of(key) }
+
+/// Take `key` out: its value, or null when it was not there. The last entry moves into its place.
+up fn StrMap.remove[V](m: *StrMap[V], key: str) -> ?V {
+    let n = key.len
+    let old = m.map.remove(key)
+    if old != null { left_behind(m, n) }
+    return old
+}
+
+/// Take `key` out and keep the order of the rest, at the cost of the entries after it.
+up fn StrMap.remove_in_order[V](m: *StrMap[V], key: str) -> ?V {
+    let n = key.len
+    let old = m.map.remove_in_order(key)
+    if old != null { left_behind(m, n) }
+    return old
+}
+
+/// Take `key` out: whether it was there. See `HashMap.discard`.
+up fn StrMap.discard[V](m: *StrMap[V], key: str, in_order: bool) -> bool {
+    let n = key.len
+    let had = m.map.discard(key, in_order)
+    if had { left_behind(m, n) }
+    return had
+}
+
+/// The entries, a slice in the order they were put: a view, through which a value may be changed.
+up fn StrMap.entries[V](m: *StrMap[V]) -> []Entry[str, V] { return m.map.entries() }
+
+/// Put every one of `items` in, as `insert` does.
+up fn StrMap.extend[V](m: *StrMap[V], items: []Entry[str, V]) {
+    if m.map.len == 0 { m.map.reserve(items.len) }
+    loop i in 0..items.len { m.get_or_insert(items[i].key, items[i].value).* = items[i].value }
+}
+
+/// The first `n` entries as they now stand are all there are: see `HashMap.settle_first`.
+up fn StrMap.settle_first[V](m: *StrMap[V], n: i64) {
+    m.map.settle_first(n)
+    var held: i64 = 0
+    loop i in 0..n { held += m.map.items[i].key.len }
+    left_behind(m, m.held - held)
+}
+
+/// Keep the entries `keep` says yes to, in their order.
+up fn StrMap.retain[V](m: *StrMap[V], keep: fn(Entry[str, V]) -> bool) {
+    m.map.retain(keep)
+    var held: i64 = 0
+    loop i in 0..m.map.len { held += m.map.items[i].key.len }
+    left_behind(m, m.held - held)
+}
+
+/// Put the entries in the order `cmp` gives, as `std.sort` takes it.
+up fn StrMap.sort[V](m: *StrMap[V], cmp: fn(Entry[str, V], Entry[str, V]) -> i64) { m.map.sort(cmp) }
+
+/// Whether `a` and `b` have the same keys, each with an equal value, in whatever order.
+up fn StrMap.eq[V](a: *StrMap[V], b: *StrMap[V]) -> bool { return a.map.eq(&b.map) }
+
+fn drop_blocks[V](m: *StrMap[V]) {
+    free_blocks(m.map.alloc, m.block)
+    m.block = null
+    m.used = 0
+    m.size = 0
+    m.held = 0
+    m.lost = 0
+}
+
+/// Take every key out and give their copies back; the table is kept.
+up fn StrMap.clear[V](m: *StrMap[V]) {
+    m.map.clear()
+    drop_blocks(m)
+}
+
+/// Give the memory back to the allocator. The map is empty after, and may be used again.
+up fn StrMap.free[V](m: *StrMap[V]) {
+    m.map.free()
+    drop_blocks(m)
+}
+
+// ---------------------------------------------------------------------------------
+// LinearMap[K, V]
+// ---------------------------------------------------------------------------------
+
+fn count_if(yes: bool) -> i64 { return if yes { 1 } else { 0 } }
+
+type LinearSlot[K, V] = {
+    key: K,
+    value: V,
+    // What says that the slot is taken: the key's hash, never 0, where that is costly to work out
+    // again, and otherwise a byte.
+    hash: [count_if(costly[K]())]u64,
+    taken: [count_if(!costly[K]())]bool,
+}
+
+/// A map from `K` to `V` for a large table in which keys are mostly found.
+///
+/// Good at: finding a key that is there, which reads one place however large the table. For: a join,
+/// a grouping, a cache, of more keys than the caches hold. Not good at: being walked, which reads
+/// every slot, full or empty; room, half again `HashMap`'s and nearly twice it where a value is
+/// large. In a table that fits the caches it is no faster than `HashMap`.
+///
+/// Promises:
+/// - Taking a key out leaves no marker behind: a table that has had many keys taken out is as fast
+///   as one that has not.
+/// - `get_ptr` and `get_or_insert` give views. They end when a key is added or taken out.
+/// - A walk gives the same order on every run and every machine for the same calls.
+/// - Keys, allocation and threads as `HashMap`.
+///
+/// Does not promise: what that order is, nor that the next version of Strata gives the same. Not
+/// for keys that come from outside the program: see `HashMap`.
+up type LinearMap[K, V] = {
+    // The slots, a power of two of them, at most seven in ten taken; none while `cap` is 0. A key's
+    // search starts at the slot its hash's top bits name and goes on to an empty one.
+    slots: ^LinearSlot[K, V],
+    cap: i64,
+    len: i64,
+    shift: u64,
+    alloc: mem.Allocator,
+    // `--debug` builds only: the changes that ended walks, and whether a method is running.
+    changes: u32 = 0,
+    busy: u32 = 0,
+}
+
+/// An empty map that will allocate from `alloc`, which must outlive it.
+up fn LinearMap.new[K, V](alloc: mem.Allocator) -> LinearMap[K, V] {
+    return LinearMap[K, V] { slots: alignof(LinearSlot[K, V]) as ^LinearSlot[K, V], cap: 0, len: 0, shift: 0, alloc: alloc }
+}
+
+// The one of the two that a slot has.
+fn word_of[K, V](s: *LinearSlot[K, V]) -> *u64 { return (&s.hash) as *u64 }
+
+fn byte_of[K, V](s: *LinearSlot[K, V]) -> *bool { return (&s.taken) as *bool }
+
+fn lm_taken[K, V](s: *LinearSlot[K, V]) -> bool {
+    if s.hash.len > 0 { return word_of(s).* != 0 }
+    return byte_of(s).*
+}
+
+fn lm_mark[K, V](s: *LinearSlot[K, V], h: u64) {
+    if s.hash.len > 0 { word_of(s).* = h | 1 } else { byte_of(s).* = true }
+}
+
+fn lm_empty[K, V](s: *LinearSlot[K, V]) {
+    if s.hash.len > 0 { word_of(s).* = 0 } else { byte_of(s).* = false }
+}
+
+fn lm_hash[K, V](s: *LinearSlot[K, V]) -> u64 { return if s.hash.len > 0 { word_of(s).* } else { hash.of(&s.key) } }
+
+fn lm_kept[K, V](m: *LinearMap[K, V], i: i64) -> *u64 { return hash_kept((&m.slots[0]) as *u8, m.cap, sizeof(LinearSlot[K, V]), i) }
+
+fn lm_check[K, V](m: *LinearMap[K, V], i: i64) { if hash.of(&m.slots[i].key) != lm_kept(m, i).* { key_changed() } }
+
+fn lm_check_all[K, V](m: *LinearMap[K, V]) { loop i in 0..m.cap { if lm_taken(&m.slots[i]) { lm_check(m, i) } } }
+
+// The slot with `key`, whose hash is `h`, or the empty one where it would go.
+fn lm_slot[K, V](m: *LinearMap[K, V], key: *K, h: u64) -> i64 {
+    var i = (h >> m.shift) as i64
+    loop {
+        let s = &m.slots[i]
+        if s.hash.len > 0 {
+            if word_of(s).* == 0 || (word_of(s).* == (h | 1) && same(&s.key, key)) { return i }
+        } else if !byte_of(s).* || same(&s.key, key) {
+            return i
+        }
+        i = (i + 1) & (m.cap - 1)
+    }
+    return -1
+}
+
+fn lm_find[K, V](m: *LinearMap[K, V], key: *K) -> i64 {
+    if m.cap == 0 { return -1 }
+    let i = lm_slot(m, key, hash.of(key))
+    return if lm_taken(&m.slots[i]) { i } else { -1 }
+}
+
+fn lm_grow[K, V](m: *LinearMap[K, V], cap: i64) -> bool {
+    if debug_build() { lm_check_all(m) }
+    let size = sizeof(LinearSlot[K, V])
+    let align = alignof(LinearSlot[K, V])
+    let p = new_row(m.alloc, cap, size, align)
+    if p == null { return false }
+    let old = m.slots
+    let had = m.cap
+    m.slots = p as ^LinearSlot[K, V]
+    m.cap = cap
+    m.shift = (bits.clz(cap as u64) + 1) as u64
+    loop i in 0..cap { lm_empty(&m.slots[i]) }
+    loop i in 0..had {
+        if lm_taken(&old[i]) {
+            var at = (lm_hash(&old[i]) >> m.shift) as i64
+            loop lm_taken(&m.slots[at]) { at = (at + 1) & (cap - 1) }
+            m.slots[at] = old[i]
+            if debug_build() { lm_kept(m, at).* = hash.of(&old[i].key) }
+        }
+    }
+    if had > 0 { m.alloc.free(old as ^u8, row_bytes(had, size) as u64, row_align(align)) }
+    if debug_build() { m.changes +%= 1 }
+    return true
+}
+
+fn lm_room[K, V](m: *LinearMap[K, V], more: i64) -> bool {
+    if more < 0 || more > 0x100000000000000 { too_many() }
+    let n = m.len + more
+    if n * 10 <= m.cap * 7 { return true }
+    return lm_grow(m, mem.room_pow2(n * 10 / 7 + 1, 8))
+}
+
+/// Room for `more` keys past those it holds. Stops the program if the memory cannot be had.
+up fn LinearMap.reserve[K, V](m: *LinearMap[K, V], more: i64) {
+    if debug_build() { enter(&m.busy) }
+    if !lm_room(m, more) { no_memory() }
+    if debug_build() { leave(&m.busy) }
+}
+
+/// An empty map with room for `n` keys.
+up fn LinearMap.with_capacity[K, V](alloc: mem.Allocator, n: i64) -> LinearMap[K, V] {
+    var m = LinearMap.new[K, V](alloc)
+    m.reserve(n)
+    return m
+}
+
+/// Room for `more` keys past those it holds, or `AllocError.OutOfMemory` with what it holds
+/// unchanged. After it that many puts allocate nothing.
+up fn LinearMap.try_reserve[K, V](m: *LinearMap[K, V], more: i64) -> void ! mem.AllocError {
+    if debug_build() { enter(&m.busy) }
+    let made = more >= 0 && more <= 0x100000000000000 && lm_room(m, more)
+    if debug_build() { leave(&m.busy) }
+    if !made { return err(mem.AllocError.OutOfMemory) }
+    return ok()
+}
+
+/// How many keys it can hold before it grows.
+up fn LinearMap.capacity[K, V](m: *LinearMap[K, V]) -> i64 { return m.cap * 7 / 10 }
+
+up fn LinearMap.len[K, V](m: *LinearMap[K, V]) -> i64 { return m.len }
+
+up fn LinearMap.is_empty[K, V](m: *LinearMap[K, V]) -> bool { return m.len == 0 }
+
+// The slot with `key`, put there with `value` if it was not: whether it was, in `found`.
+fn lm_put[K, V](m: *LinearMap[K, V], key: *K, value: V, found: *bool) -> *LinearSlot[K, V] {
+    if (m.len + 1) * 10 > m.cap * 7 && !lm_room(m, 1) { no_memory() }
+    let h = hash.of(key)
+    let i = lm_slot(m, key, h)
+    let s = &m.slots[i]
+    found.* = lm_taken(s)
+    if !found.* {
+        s.key = key.*
+        s.value = value
+        lm_mark(s, h)
+        m.len += 1
+        if debug_build() {
+            lm_kept(m, i).* = h
+            m.changes +%= 1
+            if !same(key, key) { not_itself() }
+        }
+    }
+    return s
+}
+
+/// Put `value` under `key`: the value it replaced, or null when the key was not there.
+up fn LinearMap.insert[K, V](m: *LinearMap[K, V], key: K, value: V) -> ?V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    var found = false
+    let s = lm_put(m, &k, value, &found)
+    let old = s.value
+    if found { s.value = value }
+    if debug_build() { leave(&m.busy) }
+    if !found { return null }
+    return old
+}
+
+/// The value under `key`, `value` being put there first when there is none. A view.
+up fn LinearMap.get_or_insert[K, V](m: *LinearMap[K, V], key: K, value: V) -> *V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    var found = false
+    let s = lm_put(m, &k, value, &found)
+    if debug_build() { leave(&m.busy) }
+    return &s.value
+}
+
+/// The value under `key` in place, to change where it lies, or null. A view.
+up fn LinearMap.get_ptr[K, V](m: *LinearMap[K, V], key: K) -> ?*V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let i = lm_find(m, &k)
+    if debug_build() { leave(&m.busy) }
+    if i < 0 { return null }
+    return &m.slots[i].value
+}
+
+/// The value under `key`, or null.
+up fn LinearMap.get[K, V](m: *LinearMap[K, V], key: K) -> ?V {
+    let p = m.get_ptr(key)
+    if p == null { return null }
+    return p.*
+}
+
+up fn LinearMap.contains[K, V](m: *LinearMap[K, V], key: K) -> bool { return m.get_ptr(key) != null }
+
+/// Take `key` out: its value, or null when it was not there.
+up fn LinearMap.remove[K, V](m: *LinearMap[K, V], key: K) -> ?V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    var gap = lm_find(m, &k)
+    if gap < 0 {
+        if debug_build() { leave(&m.busy) }
+        return null
+    }
+    if debug_build() { lm_check(m, gap) }
+    let old = m.slots[gap].value
+    // Those after it that a search would no longer reach move back.
+    let mask = m.cap - 1
+    var i = gap
+    loop {
+        i = (i + 1) & mask
+        let s = &m.slots[i]
+        if !lm_taken(s) { break }
+        if ((i - (lm_hash(s) >> m.shift) as i64) & mask) >= ((i - gap) & mask) {
+            m.slots[gap] = s.*
+            if debug_build() { lm_kept(m, gap).* = lm_kept(m, i).* }
+            gap = i
+        }
+    }
+    lm_empty(&m.slots[gap])
+    m.len -= 1
+    if debug_build() {
+        m.changes +%= 1
+        leave(&m.busy)
+    }
+    return old
+}
+
+fn walk_ended() { panic("a map changed while it was being walked") }
+
+/// A walk over a map's entries: see `entries`.
+up type LinearEntries[K, V] = { map: *LinearMap[K, V], at: i64, changes: u32 }
+
+/// The entries one after another, in no order to count on: `loop e in m.entries()`. A view, which
+/// ends when a key is added or taken out; a `--debug` build stops a walk that goes on after.
+up fn LinearMap.entries[K, V](m: *LinearMap[K, V]) -> LinearEntries[K, V] {
+    return LinearEntries[K, V] { map: m, at: 0, changes: m.changes }
+}
+
+up fn LinearEntries.next[K, V](w: *LinearEntries[K, V]) -> ?Entry[K, V] {
+    let m = w.map
+    if debug_build() && m.changes != w.changes { walk_ended() }
+    loop w.at < m.cap {
+        let s = &m.slots[w.at]
+        w.at += 1
+        if lm_taken(s) { return Entry[K, V] { key: s.key, value: s.value } }
+    }
+    return null
+}
+
+/// Put every one of `items` in, as `insert` does.
+up fn LinearMap.extend[K, V](m: *LinearMap[K, V], items: []Entry[K, V]) {
+    if m.len == 0 { m.reserve(items.len) }
+    loop i in 0..items.len { m.get_or_insert(items[i].key, items[i].value).* = items[i].value }
+}
+
+/// Keep the entries `keep` says yes to.
+up fn LinearMap.retain[K, V](m: *LinearMap[K, V], keep: fn(Entry[K, V]) -> bool) {
+    if m.len == 0 { return }
+    // From after an empty slot, so that what a removal moves back was not yet looked at, or was kept.
+    var start: i64 = 0
+    loop lm_taken(&m.slots[start]) { start += 1 }
+    var i = m.cap - 1
+    loop i > 0 {
+        let s = &m.slots[(start + i) & (m.cap - 1)]
+        if lm_taken(s) && !keep(Entry[K, V] { key: s.key, value: s.value }) { let _ = m.remove(s.key) }
+        i -= 1
+    }
+}
+
+/// Whether `a` and `b` have the same keys, each with an equal value.
+up fn LinearMap.eq[K, V](a: *LinearMap[K, V], b: *LinearMap[K, V]) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.cap {
+        let s = &a.slots[i]
+        if lm_taken(s) {
+            let v = b.get_ptr(s.key)
+            if v == null || !same(v, &s.value) { return false }
+        }
+    }
+    return true
+}
+
+/// Take every key out and keep the memory.
+up fn LinearMap.clear[K, V](m: *LinearMap[K, V]) {
+    if debug_build() {
+        lm_check_all(m)
+        m.changes +%= 1
+    }
+    loop i in 0..m.cap { lm_empty(&m.slots[i]) }
+    m.len = 0
+}
+
+/// Give the memory back to the allocator. The map is empty after, and may be used again.
+up fn LinearMap.free[K, V](m: *LinearMap[K, V]) {
+    if debug_build() {
+        lm_check_all(m)
+        m.changes +%= 1
+    }
+    if m.cap > 0 {
+        m.alloc.free(m.slots as ^u8, row_bytes(m.cap, sizeof(LinearSlot[K, V])) as u64, row_align(alignof(LinearSlot[K, V])))
+        m.slots = alignof(LinearSlot[K, V]) as ^LinearSlot[K, V]
+        m.cap = 0
+    }
+    m.len = 0
+}
+
+// ---------------------------------------------------------------------------------
+// SwissMap[K, V]
+// ---------------------------------------------------------------------------------
+
+/// A map from `K` to `V` for keys that are put in and often not there.
+///
+/// Good at: telling that a key is absent, two to three times sooner than the others in a large
+/// table; putting; room. For: a table of names being filled, the question "have I seen this". Not
+/// good at: finding a key that is there in a table too large for the caches, which reads two places;
+/// being walked.
+///
+/// Promises:
+/// - `get_ptr` and `get_or_insert` give views. They end when a key is added or taken out.
+/// - A walk gives the same order on every run and every machine for the same calls.
+/// - Keys, allocation and threads as `HashMap`.
+///
+/// Does not promise: what that order is, nor that the next version of Strata gives the same. Not
+/// for keys that come from outside the program: see `HashMap`.
+///
+/// Costs to know: a key taken out may leave a marker. Many of them slow the telling of an absent key
+/// until the map builds itself again, which it does unasked and which costs the whole table once.
+up type SwissMap[K, V] = {
+    // Eight bytes a group, one for each of its slots: 0 empty, 1 a marker where a key was taken out
+    // of a full group, or a set top bit and seven bits of the key's hash.
+    groups: ^u64,
+    // Eight slots a group, a power of two of groups; none while `count` is 0.
+    slots: ^Entry[K, V],
+    count: i64,
+    len: i64,
+    // How many empty slots may still be filled before the table is built again: at most seven in
+    // eight are keys or markers.
+    left: i64,
+    shift: u64,
+    alloc: mem.Allocator,
+    // `--debug` builds only: the changes that ended walks, and whether a method is running.
+    changes: u32 = 0,
+    busy: u32 = 0,
+}
+
+let ONES: u64 = 0x0101010101010101
+let TOPS: u64 = 0x8080808080808080
+
+/// An empty map that will allocate from `alloc`, which must outlive it.
+up fn SwissMap.new[K, V](alloc: mem.Allocator) -> SwissMap[K, V] {
+    return SwissMap[K, V] { groups: 8 as ^u64, slots: alignof(Entry[K, V]) as ^Entry[K, V], count: 0, len: 0, left: 0, shift: 0, alloc: alloc }
+}
+
+// The byte for a key whose hash is `h`: the seven bits under those that name its group.
+fn sm_tag(h: u64, shift: u64) -> u64 { return ((h >> (shift - 7)) & 0x7F) | 0x80 }
+
+// The top bit of each byte of `x` that is 0, and perhaps of some above the lowest such byte.
+fn zeros(x: u64) -> u64 { return (x -% ONES) & ~x & TOPS }
+
+// The group a hash starts at. One group alone has no bits to name it, and a shift by 64 is none.
+fn sm_home(h: u64, shift: u64) -> i64 { return (h >> 1 >> (shift - 1)) as i64 }
+
+fn sm_kept[K, V](m: *SwissMap[K, V], i: i64) -> *u64 { return hash_kept((&m.slots[0]) as *u8, m.count * 8, sizeof(Entry[K, V]), i) }
+
+fn sm_check[K, V](m: *SwissMap[K, V], i: i64) { if hash.of(&m.slots[i].key) != sm_kept(m, i).* { key_changed() } }
+
+fn sm_check_all[K, V](m: *SwissMap[K, V]) {
+    loop g in 0..m.count {
+        var full = m.groups[g] & TOPS
+        loop full != 0 {
+            sm_check(m, g * 8 + (bits.ctz(full) >> 3))
+            full &= full - 1
+        }
+    }
+}
+
+// The slot with `key`, whose hash is `h`, or -1.
+fn sm_find[K, V](m: *SwissMap[K, V], key: *K, h: u64) -> i64 {
+    if m.count == 0 { return -1 }
+    let tags = sm_tag(h, m.shift) *% ONES
+    var g = sm_home(h, m.shift)
+    var step: i64 = 0
+    loop {
+        let word = m.groups[g]
+        var hits = zeros(word ^ tags)
+        loop hits != 0 {
+            let i = g * 8 + (bits.ctz(hits) >> 3)
+            if same(&m.slots[i].key, key) { return i }
+            hits &= hits - 1
+        }
+        if zeros(word) != 0 { return -1 }
+        // One group on, then two, then three: every group is come to.
+        step += 1
+        g = (g + step) & (m.count - 1)
+    }
+    return -1
+}
+
+fn sm_set[K, V](m: *SwissMap[K, V], i: i64, byte: u64) {
+    let at = ((i & 7) * 8) as u64
+    m.groups[i >> 3] = (m.groups[i >> 3] & ~((0xFF as u64) << at)) | (byte << at)
+}
+
+// Put a key that is not there: in the first slot of its search that holds none.
+fn sm_add[K, V](m: *SwissMap[K, V], key: K, h: u64, value: V) -> i64 {
+    var g = sm_home(h, m.shift)
+    var step: i64 = 0
+    loop (~m.groups[g] & TOPS) == 0 {
+        step += 1
+        g = (g + step) & (m.count - 1)
+    }
+    let at = bits.ctz(~m.groups[g] & TOPS) >> 3
+    let i = g * 8 + at
+    if ((m.groups[g] >> (at * 8) as u64) & 0xFF) == 0 { m.left -= 1 }
+    sm_set(m, i, sm_tag(h, m.shift))
+    m.slots[i] = Entry[K, V] { key: key, value: value }
+    m.len += 1
+    if debug_build() { sm_kept(m, i).* = h }
+    return i
+}
+
+fn sm_release[K, V](m: *SwissMap[K, V]) {
+    if m.count > 0 {
+        m.alloc.free(m.groups as ^u8, (m.count * 8) as u64, 8)
+        m.alloc.free(m.slots as ^u8, row_bytes(m.count * 8, sizeof(Entry[K, V])) as u64, row_align(alignof(Entry[K, V])))
+    }
+}
+
+// The table again with `count` groups, without its markers.
+fn sm_build[K, V](m: *SwissMap[K, V], count: i64) -> bool {
+    if debug_build() { sm_check_all(m) }
+    let size = sizeof(Entry[K, V])
+    let align = alignof(Entry[K, V])
+    let g = m.alloc.alloc((count * 8) as u64, 8)
+    if g == null { return false }
+    let p = new_row(m.alloc, count * 8, size, align)
+    if p == null {
+        m.alloc.free(g, (count * 8) as u64, 8)
+        return false
+    }
+    var old = m.*
+    m.groups = g as ^u64
+    m.slots = p as ^Entry[K, V]
+    m.count = count
+    m.len = 0
+    m.left = count * 7
+    m.shift = (bits.clz(count as u64) + 1) as u64
+    loop i in 0..count { m.groups[i] = 0 }
+    loop i in 0..old.count {
+        var full = old.groups[i] & TOPS
+        loop full != 0 {
+            let s = &old.slots[i * 8 + (bits.ctz(full) >> 3)]
+            let _ = sm_add(m, s.key, hash.of(&s.key), s.value)
+            full &= full - 1
+        }
+    }
+    if debug_build() { m.changes +%= 1 }
+    sm_release(&old)
+    return true
+}
+
+fn sm_room[K, V](m: *SwissMap[K, V], more: i64) -> bool {
+    if more < 0 || more > 0x100000000000000 { too_many() }
+    if more <= m.left { return true }
+    // At the same size where markers are what filled it, and otherwise larger.
+    let n = m.len + more
+    var count = mem.room_pow2((n + 6) / 7, 1)
+    if m.len * 32 > m.count * 8 * 25 && count <= m.count { count = m.count * 2 }
+    return sm_build(m, if count < m.count { m.count } else { count })
+}
+
+/// Room for `more` keys past those it holds. Stops the program if the memory cannot be had.
+up fn SwissMap.reserve[K, V](m: *SwissMap[K, V], more: i64) {
+    if debug_build() { enter(&m.busy) }
+    if !sm_room(m, more) { no_memory() }
+    if debug_build() { leave(&m.busy) }
+}
+
+/// An empty map with room for `n` keys.
+up fn SwissMap.with_capacity[K, V](alloc: mem.Allocator, n: i64) -> SwissMap[K, V] {
+    var m = SwissMap.new[K, V](alloc)
+    m.reserve(n)
+    return m
+}
+
+/// Room for `more` keys past those it holds, or `AllocError.OutOfMemory` with what it holds
+/// unchanged. After it that many puts allocate nothing.
+up fn SwissMap.try_reserve[K, V](m: *SwissMap[K, V], more: i64) -> void ! mem.AllocError {
+    if debug_build() { enter(&m.busy) }
+    let made = more >= 0 && more <= 0x100000000000000 && sm_room(m, more)
+    if debug_build() { leave(&m.busy) }
+    if !made { return err(mem.AllocError.OutOfMemory) }
+    return ok()
+}
+
+/// How many keys it can hold before it grows.
+up fn SwissMap.capacity[K, V](m: *SwissMap[K, V]) -> i64 { return m.len + m.left }
+
+up fn SwissMap.len[K, V](m: *SwissMap[K, V]) -> i64 { return m.len }
+
+up fn SwissMap.is_empty[K, V](m: *SwissMap[K, V]) -> bool { return m.len == 0 }
+
+fn sm_put[K, V](m: *SwissMap[K, V], key: *K, h: u64, value: V) -> i64 {
+    if m.left == 0 && !sm_room(m, 1) { no_memory() }
+    if debug_build() {
+        m.changes +%= 1
+        if !same(key, key) { not_itself() }
+    }
+    return sm_add(m, key.*, h, value)
+}
+
+/// Put `value` under `key`: the value it replaced, or null when the key was not there.
+up fn SwissMap.insert[K, V](m: *SwissMap[K, V], key: K, value: V) -> ?V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let h = hash.of(&k)
+    let i = sm_find(m, &k, h)
+    if i < 0 {
+        let _ = sm_put(m, &k, h, value)
+        if debug_build() { leave(&m.busy) }
+        return null
+    }
+    let old = m.slots[i].value
+    m.slots[i].value = value
+    if debug_build() { leave(&m.busy) }
+    return old
+}
+
+/// The value under `key`, `value` being put there first when there is none. A view.
+up fn SwissMap.get_or_insert[K, V](m: *SwissMap[K, V], key: K, value: V) -> *V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let h = hash.of(&k)
+    var i = sm_find(m, &k, h)
+    if i < 0 { i = sm_put(m, &k, h, value) }
+    if debug_build() { leave(&m.busy) }
+    return &m.slots[i].value
+}
+
+/// The value under `key` in place, to change where it lies, or null. A view.
+up fn SwissMap.get_ptr[K, V](m: *SwissMap[K, V], key: K) -> ?*V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let i = sm_find(m, &k, hash.of(&k))
+    if debug_build() { leave(&m.busy) }
+    if i < 0 { return null }
+    return &m.slots[i].value
+}
+
+/// The value under `key`, or null.
+up fn SwissMap.get[K, V](m: *SwissMap[K, V], key: K) -> ?V {
+    let p = m.get_ptr(key)
+    if p == null { return null }
+    return p.*
+}
+
+up fn SwissMap.contains[K, V](m: *SwissMap[K, V], key: K) -> bool { return m.get_ptr(key) != null }
+
+fn sm_take[K, V](m: *SwissMap[K, V], i: i64) {
+    if debug_build() {
+        sm_check(m, i)
+        m.changes +%= 1
+    }
+    // No search went past a group with an empty slot, so there it leaves none behind.
+    if zeros(m.groups[i >> 3]) != 0 {
+        sm_set(m, i, 0)
+        m.left += 1
+    } else {
+        sm_set(m, i, 1)
+    }
+    m.len -= 1
+}
+
+/// Take `key` out: its value, or null when it was not there.
+up fn SwissMap.remove[K, V](m: *SwissMap[K, V], key: K) -> ?V {
+    if debug_build() { enter(&m.busy) }
+    var k = key
+    let i = sm_find(m, &k, hash.of(&k))
+    if i < 0 {
+        if debug_build() { leave(&m.busy) }
+        return null
+    }
+    let old = m.slots[i].value
+    sm_take(m, i)
+    if debug_build() { leave(&m.busy) }
+    return old
+}
+
+/// A walk over a map's entries: see `entries`.
+up type SwissEntries[K, V] = { map: *SwissMap[K, V], full: u64, group: i64, changes: u32 }
+
+/// The entries one after another, in no order to count on: `loop e in m.entries()`. A view, which
+/// ends when a key is added or taken out; a `--debug` build stops a walk that goes on after.
+up fn SwissMap.entries[K, V](m: *SwissMap[K, V]) -> SwissEntries[K, V] {
+    return SwissEntries[K, V] { map: m, full: 0, group: -1, changes: m.changes }
+}
+
+up fn SwissEntries.next[K, V](w: *SwissEntries[K, V]) -> ?Entry[K, V] {
+    let m = w.map
+    if debug_build() && m.changes != w.changes { walk_ended() }
+    loop w.full == 0 {
+        if w.group + 1 >= m.count { return null }
+        w.group += 1
+        w.full = m.groups[w.group] & TOPS
+    }
+    let at = w.group * 8 + (bits.ctz(w.full) >> 3)
+    w.full &= w.full - 1
+    return m.slots[at]
+}
+
+/// Put every one of `items` in, as `insert` does.
+up fn SwissMap.extend[K, V](m: *SwissMap[K, V], items: []Entry[K, V]) {
+    if m.len == 0 { m.reserve(items.len) }
+    loop i in 0..items.len { m.get_or_insert(items[i].key, items[i].value).* = items[i].value }
+}
+
+/// Keep the entries `keep` says yes to.
+up fn SwissMap.retain[K, V](m: *SwissMap[K, V], keep: fn(Entry[K, V]) -> bool) {
+    loop g in 0..m.count {
+        var full = m.groups[g] & TOPS
+        loop full != 0 {
+            let i = g * 8 + (bits.ctz(full) >> 3)
+            if !keep(m.slots[i]) { sm_take(m, i) }
+            full &= full - 1
+        }
+    }
+}
+
+/// Whether `a` and `b` have the same keys, each with an equal value.
+up fn SwissMap.eq[K, V](a: *SwissMap[K, V], b: *SwissMap[K, V]) -> bool {
+    if a.len != b.len { return false }
+    loop g in 0..a.count {
+        var full = a.groups[g] & TOPS
+        loop full != 0 {
+            let s = &a.slots[g * 8 + (bits.ctz(full) >> 3)]
+            let v = b.get_ptr(s.key)
+            if v == null || !same(v, &s.value) { return false }
+            full &= full - 1
+        }
+    }
+    return true
+}
+
+/// Take every key out and keep the memory.
+up fn SwissMap.clear[K, V](m: *SwissMap[K, V]) {
+    if debug_build() {
+        sm_check_all(m)
+        m.changes +%= 1
+    }
+    loop i in 0..m.count { m.groups[i] = 0 }
+    m.len = 0
+    m.left = m.count * 7
+}
+
+/// Give the memory back to the allocator. The map is empty after, and may be used again.
+up fn SwissMap.free[K, V](m: *SwissMap[K, V]) {
+    if debug_build() {
+        sm_check_all(m)
+        m.changes +%= 1
+    }
+    sm_release(m)
+    m.groups = 8 as ^u64
+    m.slots = alignof(Entry[K, V]) as ^Entry[K, V]
+    m.count = 0
+    m.len = 0
+    m.left = 0
+}
+
+// ---------------------------------------------------------------------------------
+// BTreeMap[K, V]
+// ---------------------------------------------------------------------------------
+
+// A node holds at most `MOST` keys and, but for the root, at least `LEAST`.
+let MOST: i64 = 15
+let LEAST: i64 = 7
+
+// The deepest a tree can be: every node below the root has `LEAST + 1` children or more, and there
+// are fewer than 2^32 nodes.
+let DEEPEST: i64 = 12
+
+type TreeNode[K, V] = {
+    n: i32,
+    leaf: bool,
+    keys: [MOST]K,
+    values: [MOST]V,
+    // The nodes under it, by their places in the map's row; in a node not in use, the next such.
+    under: [MOST + 1]u32,
+}
+
+/// A map from `K` to `V` kept sorted by key.
+///
+/// Good at: its keys in order, a range of them, the least and the greatest. For: when the order of
+/// the keys is the point. Not good at: finding one key, which costs several times what a hash map
+/// asks. For the same order every run and no more, `HashMap` gives it.
+///
+/// Promises:
+/// - A walk gives the keys in the order `cmp` gives, least first. `cmp` is what `std.sort` takes:
+///   below 0, 0 or above 0 as its first key is before, the same as or after its second.
+/// - Two keys are one key when `cmp` gives 0 for them, whatever `==` says of them.
+/// - `cmp` must say the same of two keys every time, and agree with itself (if a is before b and b
+///   before c, a is before c). `--debug` builds stop on a key that is not the same as itself, and on
+///   keys found out of order when the map grows, is cleared or is freed.
+/// - Finding, putting and taking out cost in step with the number of digits in the count of keys,
+///   never with the count.
+/// - `get_ptr` and `get_or_insert` give views, and `entries` and `range` walks. They end when a key
+///   is added or taken out. Changing a value does not end them.
+/// - A key is held by value. A key that is itself a view (a `str`) must stay alive and stay
+///   unchanged while it is in the map.
+/// - Allocation and threads as `HashMap`.
+up type BTreeMap[K, V] = {
+    // The nodes, in a row: `used` of the `cap` have been handed out, and those given back since are
+    // a list from `spare`, each one more than its place, 0 at the end. `root` is of the nodes too.
+    nodes: ^TreeNode[K, V],
+    used: i64,
+    cap: i64,
+    spare: u32,
+    root: i64,
+    len: i64,
+    cmp: fn(K, K) -> i64,
+    alloc: mem.Allocator,
     // `--debug` builds only: the changes that ended views, and whether a method is running.
     changes: u32 = 0,
     busy: u32 = 0,
 }
 
-// A map used from two threads at once stops the program. Called only in
-// `--debug` builds, under `if debug_build()`, so other builds pay nothing.
-fn enter[V](m: *StrMap[V]) {
-    if atomic.exchange(&m.busy, 1 as u32, atomic.Order.Acquire) != 0 {
-        panic("a StrMap was used from two threads at once")
+// The way from the root to a place: each node on it, and there the place of the first key not
+// before the one looked for, which is also the place of the node under it that comes next.
+type TreePath = { depth: i64, nodes: [DEEPEST]i64, at: [DEEPEST]i64 }
+
+fn no_path() -> TreePath { return TreePath { depth: 0, nodes: [0; DEEPEST], at: [0; DEEPEST] } }
+
+/// An empty map whose keys go in the order `cmp` gives, and which will allocate from `alloc`, which
+/// must outlive it. Making one allocates nothing. For text `cmp` is `str.compare`, for numbers
+/// `math.compare`.
+up fn BTreeMap.new[K, V](alloc: mem.Allocator, cmp: fn(K, K) -> i64) -> BTreeMap[K, V] {
+    return BTreeMap[K, V] {
+        nodes: alignof(TreeNode[K, V]) as ^TreeNode[K, V],
+        used: 0,
+        cap: 0,
+        spare: 0,
+        root: 0,
+        len: 0,
+        cmp: cmp,
+        alloc: alloc,
     }
 }
 
-fn leave[V](m: *StrMap[V]) {
-    atomic.store(&m.busy, 0 as u32, atomic.Order.Release)
-}
+up fn BTreeMap.len[K, V](m: *BTreeMap[K, V]) -> i64 { return m.len }
 
-// Text hashed as `HashMap` hashes it: eight bytes a step, mixed so that every bit reaches the
-// low ones the table goes by (M350: a byte a step).
-fn str_hash(s: str) -> u64 {
-    var k = s
-    return reflect.hash[str](&k)
-}
+up fn BTreeMap.is_empty[K, V](m: *BTreeMap[K, V]) -> bool { return m.len == 0 }
 
-/// An empty map that will allocate from `alloc`, which must outlive it, starting with room
-/// for about `initial_cap` keys.
-up fn StrMap.new[V](alloc: mem.Allocator, initial_cap: i64) -> StrMap[V] {
-    let cap = mem.room_pow2(initial_cap, 16)
-    return StrMap[V] { entries: alignof(Entry[V]) as ^Entry[V], len: 0, cap: 0, alloc: alloc, first: cap }
-}
-
-// A table of `cap` empty slots. Stops the program if the memory cannot be had (A1).
-fn new_table[V](alloc: mem.Allocator, cap: i64) -> ^Entry[V] {
-    let size = sizeof(Entry[V])
-    assert(cap <= 0x7FFFFFFFFFFFFFFF / size)
-    let raw = alloc.alloc((cap * size) as u64, alignof(Entry[V]) as u64)
-    if raw == null {
-        panic("out of memory: a StrMap could not grow")
+// The place in `node` of the first key not before `key`, and whether it is `key`.
+fn place_in[K, V](node: *TreeNode[K, V], key: K, cmp: fn(K, K) -> i64) -> (i64, bool) {
+    if !$costly[K]() {
+        // One after another: a number is soon compared, and where to go next soon guessed.
+        let n = node.n as i64
+        var i: i64 = 0
+        loop i < n {
+            let c = cmp(key, node.keys[i])
+            if c <= 0 { return (i, c == 0) }
+            i += 1
+        }
+        return (i, false)
     }
-    let table = raw as ^Entry[V]
-    // Memory from an allocator is not zeroed (A2): every slot is marked empty here.
-    loop i in 0..cap {
-        table[i].occupied = false
+    var from: i64 = 0
+    var to = node.n as i64
+    loop from < to {
+        let mid = (from + to) / 2
+        let c = cmp(key, node.keys[mid])
+        if c == 0 { return (mid, true) }
+        from = if c > 0 { mid + 1 } else { from }
+        to = if c > 0 { to } else { mid }
     }
-    return table
+    return (from, false)
 }
 
-// The slot holding `key`, or the empty slot where it would go. The table is never full.
-fn slot_of[V](entries: ^Entry[V], cap: i64, key: str) -> *Entry[V] {
-    let mask = cap - 1
-    var idx = (str_hash(key) as i64) & mask
+// Go down to `key`: true if it is there, at the end of `path`; if not, the end is the place in a
+// leaf where it would go.
+fn find_path[K, V](m: *BTreeMap[K, V], key: K, path: *TreePath) -> bool {
+    path.depth = 0
+    if m.len == 0 { return false }
+    var at = m.root
     loop {
-        let e = &entries[idx]
-        if !e.occupied || sutil.eq(e.key, key) {
-            return e
-        }
-        idx = (idx + 1) & mask
-    }
-    return &entries[0]
-}
-
-fn map_grow[V](m: *StrMap[V]) {
-    let new_cap = if m.cap == 0 { m.first } else { m.cap * 2 }
-    let table = new_table[V](m.alloc, new_cap)
-    // The keys are the map's own already: they move with their slots.
-    loop i in 0..m.cap {
-        let e = &m.entries[i]
-        if e.occupied {
-            slot_of[V](table, new_cap, e.key).* = e.*
-        }
-    }
-    if m.cap > 0 {
-        m.alloc.free(m.entries as ^u8, (m.cap * sizeof(Entry[V])) as u64, alignof(Entry[V]) as u64)
-    }
-    m.entries = table
-    m.cap = new_cap
-    if debug_build() {
-        m.changes +%= 1
+        let node = &m.nodes[at]
+        let (i, found) = place_in(node, key, m.cmp)
+        path.nodes[path.depth] = at
+        path.at[path.depth] = i
+        path.depth += 1
+        if found { return true }
+        if node.leaf { return false }
+        at = node.under[i] as i64
     }
 }
 
-// A copy of `key` in the map's own memory.
-fn own_key[V](m: *StrMap[V], key: str) -> str {
-    if key.len == 0 {
-        return ""
+/// Where the value under `key` is kept, to read or to change, or null when there is none. A view: it
+/// ends when a key is added or taken out.
+up fn BTreeMap.get_ptr[K, V](m: *BTreeMap[K, V], key: K) -> ?*V {
+    if m.len == 0 { return null }
+    var node = &m.nodes[m.root]
+    loop {
+        let (i, found) = place_in(node, key, m.cmp)
+        if found { return &node.values[i] }
+        if node.leaf { return null }
+        node = &m.nodes[node.under[i] as i64]
     }
-    let p = m.alloc.alloc(key.len as u64, 1)
-    if p == null {
-        panic("out of memory: a StrMap could not copy a key")
-    }
-    mem.move_bytes(p, key.ptr, key.len)
-    return p[0..key.len]
-}
-
-/// Set the value under `key`, adding it (and a copy of `key`) if it is not there. Gives the
-/// value it replaced, or null when the key is new. Adding a key may grow the map, which ends
-/// every view of it.
-up fn StrMap.insert[V](m: *StrMap[V], key: str, val: V) -> ?V {
-    if debug_build() { enter[V](m) }
-    if m.cap == 0 || (m.len + 1) * 10 >= m.cap * 7 {
-        map_grow[V](m)
-    }
-    let e = slot_of[V](m.entries, m.cap, key)
-    if e.occupied {
-        let old = e.val
-        e.val = val
-        if debug_build() { leave[V](m) }
-        return old
-    }
-    e.key = own_key[V](m, key)
-    e.occupied = true
-    e.val = val
-    m.len += 1
-    if debug_build() {
-        m.changes +%= 1
-        leave[V](m)
-    }
-    return null
 }
 
 /// The value under `key`, or null when there is none.
-up fn StrMap.get[V](m: *StrMap[V], key: str) -> ?V {
-    if m.cap == 0 {
-        return null
-    }
-    let mask = m.cap - 1
-    var idx = (str_hash(key) as i64) & mask
-    loop {
-        let e = &m.entries[idx]
-        if !e.occupied {
-            return null
-        }
-        if sutil.eq(e.key, key) {
-            return e.val
-        }
-        idx = (idx + 1) & mask
-    }
-    return null
+up fn BTreeMap.get[K, V](m: *BTreeMap[K, V], key: K) -> ?V {
+    let v = m.get_ptr(key)
+    if v == null { return null }
+    return v.*
 }
 
-up fn StrMap.contains[V](m: *StrMap[V], key: str) -> bool {
-    if m.cap == 0 {
-        return false
-    }
-    let mask = m.cap - 1
-    var idx = (str_hash(key) as i64) & mask
-    loop {
-        let e = &m.entries[idx]
-        if !e.occupied {
-            return false
-        }
-        if sutil.eq(e.key, key) {
-            return true
-        }
-        idx = (idx + 1) & mask
-    }
-    return false
+up fn BTreeMap.contains[K, V](m: *BTreeMap[K, V], key: K) -> bool { return m.get_ptr(key) != null }
+
+// The least entry of those under node `start`, or the greatest: its node and its place there.
+fn edge_of[K, V](m: *BTreeMap[K, V], start: i64, least: bool) -> (i64, i64) {
+    var at = start
+    loop !m.nodes[at].leaf { at = m.nodes[at].under[if least { 0 } else { m.nodes[at].n as i64 }] as i64 }
+    return (at, if least { 0 } else { m.nodes[at].n as i64 - 1 })
 }
 
-/// Give the table and the copies of the keys back to the allocator. The map is empty after,
-/// and may be used again.
-up fn StrMap.free[V](m: *StrMap[V]) {
-    if debug_build() { enter[V](m) }
-    if m.cap > 0 {
-        loop i in 0..m.cap {
-            let e = &m.entries[i]
-            if e.occupied && e.key.len > 0 {
-                m.alloc.free(e.key.ptr, e.key.len as u64, 1)
+fn entry_at[K, V](m: *BTreeMap[K, V], place: (i64, i64)) -> Entry[K, V] {
+    let (at, i) = place
+    return Entry[K, V] { key: m.nodes[at].keys[i], value: m.nodes[at].values[i] }
+}
+
+/// The entry with the least key, or null when the map is empty.
+up fn BTreeMap.first[K, V](m: *BTreeMap[K, V]) -> ?Entry[K, V] {
+    if m.len == 0 { return null }
+    return entry_at(m, edge_of(m, m.root, true))
+}
+
+/// The entry with the greatest key, or null when the map is empty.
+up fn BTreeMap.last[K, V](m: *BTreeMap[K, V]) -> ?Entry[K, V] {
+    if m.len == 0 { return null }
+    return entry_at(m, edge_of(m, m.root, false))
+}
+
+/// A walk over a map's entries, or some of them, in the order of their keys: see `entries` and
+/// `range`.
+up type TreeEntries[K, V] = { map: *BTreeMap[K, V], path: TreePath, bounded: bool, to: ?K, changes: u32 }
+
+// Down from node `start` to the least entry under it.
+fn descend[K, V](w: *TreeEntries[K, V], start: i64) {
+    var at = start
+    loop {
+        w.path.nodes[w.path.depth] = at
+        w.path.at[w.path.depth] = 0
+        w.path.depth += 1
+        if w.map.nodes[at].leaf { return }
+        at = w.map.nodes[at].under[0] as i64
+    }
+}
+
+/// The entries with keys from `from` to before `to`, one after another, least first; a null `from`
+/// is from the least, a null `to` to the greatest. It costs one search and then a step for each
+/// entry given. It ends when a key is added or taken out; a `--debug` build stops one that goes on
+/// after.
+up fn BTreeMap.range[K, V](m: *BTreeMap[K, V], from: ?K, to: ?K) -> TreeEntries[K, V] {
+    var w = TreeEntries[K, V] { map: m, path: no_path(), bounded: to != null, to: to, changes: m.changes }
+    if m.len > 0 {
+        if from != null { let _ = find_path(m, from, &w.path) } else { descend(&w, m.root) }
+    }
+    return w
+}
+
+/// The entries one after another, in the order of their keys: `loop e in m.entries()`. It ends when
+/// a key is added or taken out; a `--debug` build stops one that goes on after.
+up fn BTreeMap.entries[K, V](m: *BTreeMap[K, V]) -> TreeEntries[K, V] { return m.range(null, null) }
+
+up fn TreeEntries.next[K, V](w: *TreeEntries[K, V]) -> ?Entry[K, V] {
+    if debug_build() && w.map.changes != w.changes { walk_ended() }
+    loop w.path.depth > 0 {
+        let top = w.path.depth - 1
+        let node = &w.map.nodes[w.path.nodes[top]]
+        let i = w.path.at[top]
+        if i < node.n as i64 {
+            let e = Entry[K, V] { key: node.keys[i], value: node.values[i] }
+            if w.bounded {
+                let to = w.to
+                if to != null && (w.map.cmp)(e.key, to) >= 0 {
+                    w.path.depth = 0
+                    return null
+                }
             }
-        }
-        m.alloc.free(m.entries as ^u8, (m.cap * sizeof(Entry[V])) as u64, alignof(Entry[V]) as u64)
-        m.entries = alignof(Entry[V]) as ^Entry[V]
-        m.cap = 0
-    }
-    m.len = 0
-    if debug_build() {
-        m.changes +%= 1
-        leave[V](m)
-    }
-}
-
-/// Take `key` out of the map, giving back its copy, and give the value it had, or null when it
-/// was not there. Ends every view of the map.
-up fn StrMap.remove[V](m: *StrMap[V], key: str) -> ?V {
-    if m.cap == 0 {
-        return null
-    }
-    if debug_build() { enter[V](m) }
-    let mask = m.cap - 1
-    var i = (str_hash(key) as i64) & mask
-    loop {
-        let e = &m.entries[i]
-        if !e.occupied {
-            if debug_build() { leave[V](m) }
-            return null
-        }
-        if sutil.eq(e.key, key) {
-            break
-        }
-        i = (i + 1) & mask
-    }
-    let removed = m.entries[i].val
-    let gone = m.entries[i].key
-    if gone.len > 0 {
-        m.alloc.free(gone.ptr, gone.len as u64, 1)
-    }
-    // Shift back the entries after it that would no longer be found past the hole.
-    var j = i
-    loop {
-        j = (j + 1) & mask
-        let e = &m.entries[j]
-        if !e.occupied {
-            break
-        }
-        let home = (str_hash(e.key) as i64) & mask
-        let stays = if i <= j { i < home && home <= j } else { i < home || home <= j }
-        if !stays {
-            m.entries[i] = e.*
-            i = j
-        }
-    }
-    m.entries[i].occupied = false
-    m.len -= 1
-    if debug_build() {
-        m.changes +%= 1
-        leave[V](m)
-    }
-    return removed
-}
-
-/// How many keys the map holds.
-up fn StrMap.len[V](m: *StrMap[V]) -> i64 {
-    return m.len
-}
-
-up fn StrMap.is_empty[V](m: *StrMap[V]) -> bool {
-    return m.len == 0
-}
-
-/// Take every key out, giving back their copies, and keep the table. Ends every view of the map.
-up fn StrMap.clear[V](m: *StrMap[V]) {
-    if debug_build() { enter[V](m) }
-    loop i in 0..m.cap {
-        let e = &m.entries[i]
-        if e.occupied {
-            if e.key.len > 0 {
-                m.alloc.free(e.key.ptr, e.key.len as u64, 1)
-            }
-            e.occupied = false
-        }
-    }
-    m.len = 0
-    if debug_build() {
-        m.changes +%= 1
-        leave[V](m)
-    }
-}
-
-/// A key and its value, as `entries` gives them.
-up type StrMapEntry[V] = {
-    key: str,
-    value: V,
-}
-
-/// A walk over a map's slots, which `keys`, `values` and `entries` give. A view of the map:
-/// it ends when the map changes, which `--debug` builds check on every step.
-up type StrMapIter[V] = {
-    map: *StrMap[V],
-    at: i64,
-    changes: u32,
-}
-
-// The next occupied slot, or -1 at the end.
-fn iter_step[V](it: *StrMapIter[V]) -> i64 {
-    if debug_build() && it.changes != it.map.changes {
-        panic("a StrMap changed while it was being walked")
-    }
-    loop it.at < it.map.cap {
-        let i = it.at
-        it.at += 1
-        if it.map.entries[i].occupied {
-            return i
-        }
-    }
-    return -1
-}
-
-fn iter_of[V](m: *StrMap[V]) -> StrMapIter[V] {
-    return StrMapIter[V] { map: m, at: 0, changes: m.changes }
-}
-
-/// The map's keys (its own copies), in no particular order.
-up type StrMapKeys[V] = { it: StrMapIter[V] }
-/// The map's values, in the order of `keys`.
-up type StrMapValues[V] = { it: StrMapIter[V] }
-/// The map's keys with their values.
-up type StrMapEntries[V] = { it: StrMapIter[V] }
-
-up fn StrMapKeys.next[V](self: *StrMapKeys[V]) -> ?str {
-    let i = iter_step[V](&self.it)
-    if i < 0 {
-        return null
-    }
-    return self.it.map.entries[i].key
-}
-
-up fn StrMapValues.next[V](self: *StrMapValues[V]) -> ?V {
-    let i = iter_step[V](&self.it)
-    if i < 0 {
-        return null
-    }
-    return self.it.map.entries[i].val
-}
-
-up fn StrMapEntries.next[V](self: *StrMapEntries[V]) -> ?StrMapEntry[V] {
-    let i = iter_step[V](&self.it)
-    if i < 0 {
-        return null
-    }
-    let e = &self.it.map.entries[i]
-    return StrMapEntry[V] { key: e.key, value: e.val }
-}
-
-up fn StrMap.keys[V](m: *StrMap[V]) -> StrMapKeys[V] {
-    return StrMapKeys[V] { it: iter_of[V](m) }
-}
-
-up fn StrMap.values[V](m: *StrMap[V]) -> StrMapValues[V] {
-    return StrMapValues[V] { it: iter_of[V](m) }
-}
-
-up fn StrMap.entries[V](m: *StrMap[V]) -> StrMapEntries[V] {
-    return StrMapEntries[V] { it: iter_of[V](m) }
-}
-
-// =================================================================================
-// HashMap[K, V]
-// =================================================================================
-
-type HashSlot[K, V] = {
-    occupied: bool,
-    // The key's hash, kept so that growing and taking out need not hash again, and a probe
-    // compares keys only when their hashes agree.
-    hash: u64,
-    key: K,
-    val: V,
-}
-
-/// A map from `K` to `V`, `K` any type `==` can compare: numbers, records, tuples, arrays,
-/// choices, text and slices (by their contents), pointers (by their address). It holds keys by
-/// value: a `str` or slice key is a view, which must outlive its place in the map (`StrMap` owns
-/// copies). It takes its allocator once, in `HashMap.new`; making one allocates nothing. `--debug`
-/// builds stop the program when two threads use one map at once.
-up type HashMap[K, V] = {
-    slots: ^HashSlot[K, V],
-    len: i64,
-    cap: i64,
-    alloc: mem.Allocator,
-    first: i64,
-    changes: u32 = 0,
-    busy: u32 = 0,
-}
-
-fn hm_enter[K, V](m: *HashMap[K, V]) {
-    if atomic.exchange(&m.busy, 1 as u32, atomic.Order.Acquire) != 0 {
-        panic("a HashMap was used from two threads at once")
-    }
-}
-
-fn hm_leave[K, V](m: *HashMap[K, V]) {
-    atomic.store(&m.busy, 0 as u32, atomic.Order.Release)
-}
-
-/// An empty map that will allocate from `alloc`, which must outlive it, starting with room for
-/// about `initial_cap` keys.
-up fn HashMap.new[K, V](alloc: mem.Allocator, initial_cap: i64) -> HashMap[K, V] {
-    let cap = mem.room_pow2(initial_cap, 16)
-    return HashMap[K, V] { slots: alignof(HashSlot[K, V]) as ^HashSlot[K, V], len: 0, cap: 0, alloc: alloc, first: cap }
-}
-
-fn hm_table[K, V](alloc: mem.Allocator, cap: i64) -> ^HashSlot[K, V] {
-    let size = sizeof(HashSlot[K, V])
-    assert(cap <= 0x7FFFFFFFFFFFFFFF / size)
-    let raw = alloc.alloc((cap * size) as u64, alignof(HashSlot[K, V]) as u64)
-    if raw == null {
-        panic("out of memory: a HashMap could not grow")
-    }
-    let table = raw as ^HashSlot[K, V]
-    loop i in 0..cap {
-        table[i].occupied = false
-    }
-    return table
-}
-
-// The slot holding `key` (whose hash is `h`), or the empty one where it would go.
-fn hm_slot[K, V](slots: ^HashSlot[K, V], cap: i64, key: *K, h: u64) -> *HashSlot[K, V] {
-    let mask = cap - 1
-    var idx = (h as i64) & mask
-    loop {
-        let e = &slots[idx]
-        if !e.occupied || (e.hash == h && reflect.eq(&e.key, key)) {
+            w.path.at[top] = i + 1
+            if !node.leaf { descend(w, node.under[i + 1] as i64) }
             return e
         }
-        idx = (idx + 1) & mask
-    }
-    return &slots[0]
-}
-
-fn hm_grow[K, V](m: *HashMap[K, V]) {
-    let new_cap = if m.cap == 0 { m.first } else { m.cap * 2 }
-    let table = hm_table[K, V](m.alloc, new_cap)
-    let mask = new_cap - 1
-    loop i in 0..m.cap {
-        let e = &m.slots[i]
-        if e.occupied {
-            // Every key is different: the first empty slot from its home is its place.
-            var idx = (e.hash as i64) & mask
-            loop table[idx].occupied {
-                idx = (idx + 1) & mask
-            }
-            table[idx] = e.*
-        }
-    }
-    if m.cap > 0 {
-        m.alloc.free(m.slots as ^u8, (m.cap * sizeof(HashSlot[K, V])) as u64, alignof(HashSlot[K, V]) as u64)
-    }
-    m.slots = table
-    m.cap = new_cap
-    if debug_build() {
-        m.changes +%= 1
-    }
-}
-
-/// Set the value under `key`, adding it if it is not there. Gives the value it replaced, or null
-/// when the key is new. Adding a key may grow the map, which ends every view of it.
-up fn HashMap.insert[K, V](m: *HashMap[K, V], key: K, val: V) -> ?V {
-    if debug_build() { hm_enter[K, V](m) }
-    if m.cap == 0 || (m.len + 1) * 10 >= m.cap * 7 {
-        hm_grow[K, V](m)
-    }
-    var k = key
-    let h = reflect.hash(&k)
-    let e = hm_slot[K, V](m.slots, m.cap, &k, h)
-    if e.occupied {
-        let old = e.val
-        e.val = val
-        if debug_build() { hm_leave[K, V](m) }
-        return old
-    }
-    e.occupied = true
-    e.hash = h
-    e.key = k
-    e.val = val
-    m.len += 1
-    if debug_build() {
-        m.changes +%= 1
-        hm_leave[K, V](m)
+        w.path.depth = top
     }
     return null
 }
 
-// The slot holding `key`, or null when it is not there.
-fn hm_find[K, V](m: *HashMap[K, V], key: *K) -> ?*HashSlot[K, V] {
-    if m.cap == 0 {
-        return null
-    }
-    let e = hm_slot[K, V](m.slots, m.cap, key, reflect.hash(key))
-    if !e.occupied {
-        return null
-    }
-    return e
-}
-
-/// The value under `key`, or null when there is none.
-up fn HashMap.get[K, V](m: *HashMap[K, V], key: K) -> ?V {
-    var k = key
-    let e = hm_find[K, V](m, &k)
-    if e == null {
-        return null
-    }
-    return e.val
-}
-
-/// Where the value under `key` is kept, to change it in place, or null when there is none. A
-/// view: it ends when the map changes.
-up fn HashMap.get_ptr[K, V](m: *HashMap[K, V], key: K) -> ?*V {
-    var k = key
-    let e = hm_find[K, V](m, &k)
-    if e == null {
-        return null
-    }
-    return &e.val
-}
-
-up fn HashMap.contains[K, V](m: *HashMap[K, V], key: K) -> bool {
-    var k = key
-    return hm_find[K, V](m, &k) != null
-}
-
-/// Take `key` out of the map, and give the value it had, or null when it was not there. Ends
-/// every view of the map.
-up fn HashMap.remove[K, V](m: *HashMap[K, V], key: K) -> ?V {
-    var k = key
-    let found = hm_find[K, V](m, &k)
-    if found == null {
-        return null
-    }
-    if debug_build() { hm_enter[K, V](m) }
-    let removed = found.val
-    let mask = m.cap - 1
-    var i = ((found as i64) - (m.slots as i64)) / sizeof(HashSlot[K, V])
-    // Shift back the entries after it that would no longer be found past the hole.
-    var j = i
+// Every key against the one before it. `--debug` builds only.
+fn check_order[K, V](m: *BTreeMap[K, V]) {
+    var w = m.entries()
+    let first = w.next()
+    if first == null { return }
+    var before = first.key
     loop {
-        j = (j + 1) & mask
-        let e = &m.slots[j]
-        if !e.occupied {
+        let e = w.next()
+        if e == null { return }
+        if (m.cmp)(before, e.key) >= 0 {
+            panic("a BTreeMap's keys are out of order: one was changed while it was in the map, or its `cmp` does not agree with itself")
+        }
+        before = e.key
+    }
+}
+
+// Room for `more` nodes, in a row that may move.
+fn room_for[K, V](m: *BTreeMap[K, V], more: i64) -> bool {
+    if m.used + more <= m.cap { return true }
+    if debug_build() { check_order(m) }
+    let size = sizeof(TreeNode[K, V])
+    let align = alignof(TreeNode[K, V]) as u64
+    var cap = if m.cap == 0 { 1 } else { m.cap * 2 }
+    if cap < m.used + more { cap = m.used + more }
+    if cap > 0xFFFFFFFF || cap > 0x7FFFFFFFFFFFFFFF / size { return false }
+    if m.cap > 0 && m.alloc.resize(m.nodes as ^u8, (m.cap * size) as u64, (cap * size) as u64, align) {
+        m.cap = cap
+        return true
+    }
+    let p = m.alloc.alloc((cap * size) as u64, align)
+    if p == null { return false }
+    let fresh = p as ^TreeNode[K, V]
+    if m.cap > 0 {
+        loop i in 0..m.used { fresh[i] = m.nodes[i] }
+        m.alloc.free(m.nodes as ^u8, (m.cap * size) as u64, align)
+    }
+    m.nodes = fresh
+    m.cap = cap
+    return true
+}
+
+// How many nodes `n` keys can take: every node but the root has `LEAST` keys or more.
+fn nodes_for(n: i64) -> i64 { return if n == 0 { 0 } else { (n - 1) / LEAST + 1 } }
+
+/// Room for `more` keys past those it holds, or `AllocError.OutOfMemory` with what it holds
+/// unchanged. After it that many puts allocate nothing.
+up fn BTreeMap.try_reserve[K, V](m: *BTreeMap[K, V], more: i64) -> void ! mem.AllocError {
+    if debug_build() { enter(&m.busy) }
+    let limit = 0xFFFFFFFF * LEAST - m.len
+    let made = more >= 0 && more <= limit && (nodes_for(m.len + more) <= m.cap || room_for(m, nodes_for(m.len + more) - m.used))
+    if debug_build() {
+        m.changes +%= 1
+        leave(&m.busy)
+    }
+    if !made { return err(mem.AllocError.OutOfMemory) }
+    return ok()
+}
+
+/// Room for `more` keys past those it holds. Stops the program if the memory cannot be had.
+up fn BTreeMap.reserve[K, V](m: *BTreeMap[K, V], more: i64) { m.try_reserve(more) catch |e| { no_memory() } }
+
+/// An empty map with room for `n` keys, which go in the order `cmp` gives.
+up fn BTreeMap.with_capacity[K, V](alloc: mem.Allocator, cmp: fn(K, K) -> i64, n: i64) -> BTreeMap[K, V] {
+    var m = BTreeMap.new[K, V](alloc, cmp)
+    m.reserve(n)
+    return m
+}
+
+/// How many keys it can surely hold before it grows.
+up fn BTreeMap.capacity[K, V](m: *BTreeMap[K, V]) -> i64 {
+    return if m.cap * LEAST > m.len { m.cap * LEAST } else { m.len }
+}
+
+// A node to use, for which there is room.
+fn take_node[K, V](m: *BTreeMap[K, V], leaf: bool) -> i64 {
+    var at = m.used
+    if m.spare != 0 {
+        at = m.spare as i64 - 1
+        m.spare = m.nodes[at].under[0]
+    } else {
+        m.used += 1
+    }
+    m.nodes[at].n = 0
+    m.nodes[at].leaf = leaf
+    return at
+}
+
+fn give_node[K, V](m: *BTreeMap[K, V], at: i64) {
+    m.nodes[at].under[0] = m.spare
+    m.spare = (at + 1) as u32
+}
+
+// Open place `i` of a node with room, and the place after it of the nodes under it.
+fn open_place[K, V](node: *TreeNode[K, V], i: i64) {
+    var j = node.n as i64
+    loop j > i {
+        if !node.leaf { node.under[j + 1] = node.under[j] }
+        node.keys[j] = node.keys[j - 1]
+        node.values[j] = node.values[j - 1]
+        j -= 1
+    }
+    node.n += 1
+}
+
+// Close place `i`, and the place after it of the nodes under it.
+fn close_place[K, V](node: *TreeNode[K, V], i: i64) {
+    let last = node.n as i64 - 1
+    loop j in i..last {
+        node.keys[j] = node.keys[j + 1]
+        node.values[j] = node.values[j + 1]
+    }
+    if !node.leaf { loop j in i + 1..last + 1 { node.under[j] = node.under[j + 1] } }
+    node.n -= 1
+}
+
+// Put an entry at the end of `path`, a place in a leaf, and say where it is. A full node is split
+// about its middle entry, which goes up between the halves, and so on up.
+fn put_at[K, V](m: *BTreeMap[K, V], path: *TreePath, key: K, value: V) -> *V {
+    // Room first, for every node that will split and a new root above, so nothing is left half done.
+    var full: i64 = 0
+    loop full < path.depth && m.nodes[path.nodes[path.depth - 1 - full]].n as i64 == MOST { full += 1 }
+    var wanted = if full == path.depth { full + 1 } else { full }
+    var s = m.spare
+    loop wanted > 0 && s != 0 {
+        s = m.nodes[s as i64 - 1].under[0]
+        wanted -= 1
+    }
+    if wanted > 0 && !room_for(m, wanted) { no_memory() }
+    m.len += 1
+    if path.depth == 0 {
+        m.root = take_node(m, true)
+        path.nodes[0] = m.root
+        path.at[0] = 0
+        path.depth = 1
+    }
+    var up_key = key
+    var up_value = value
+    var up_node: u32 = 0
+    var placed_node: i64 = -1
+    var placed: i64 = 0
+    var d = path.depth
+    loop {
+        if d == 0 {
+            // The root was split: a new one over the halves.
+            let root = take_node(m, false)
+            m.nodes[root].under[0] = m.root as u32
+            m.nodes[root].n = 1
+            m.nodes[root].keys[0] = up_key
+            m.nodes[root].values[0] = up_value
+            m.nodes[root].under[1] = up_node
+            m.root = root
             break
         }
-        let home = (e.hash as i64) & mask
-        let stays = if i <= j { i < home && home <= j } else { i < home || home <= j }
-        if !stays {
-            m.slots[i] = e.*
-            i = j
+        d -= 1
+        var at = path.nodes[d]
+        var i = path.at[d]
+        let split = m.nodes[at].n as i64 == MOST
+        var mid_key = up_key
+        var mid_value = up_value
+        var right: i64 = 0
+        if split {
+            right = take_node(m, m.nodes[at].leaf)
+            let l = &m.nodes[at]
+            let r = &m.nodes[right]
+            loop j in 0..LEAST {
+                r.keys[j] = l.keys[LEAST + 1 + j]
+                r.values[j] = l.values[LEAST + 1 + j]
+            }
+            if !l.leaf { loop j in 0..LEAST + 1 { r.under[j] = l.under[LEAST + 1 + j] } }
+            mid_key = l.keys[LEAST]
+            mid_value = l.values[LEAST]
+            l.n = LEAST as i32
+            r.n = LEAST as i32
+            if i > LEAST {
+                at = right
+                i -= LEAST + 1
+            }
+        }
+        let node = &m.nodes[at]
+        open_place(node, i)
+        node.keys[i] = up_key
+        node.values[i] = up_value
+        if !node.leaf { node.under[i + 1] = up_node }
+        if placed_node < 0 {
+            placed_node = at
+            placed = i
+        }
+        if !split { break }
+        up_key = mid_key
+        up_value = mid_value
+        up_node = right as u32
+    }
+    if debug_build() { m.changes +%= 1 }
+    return &m.nodes[placed_node].values[placed]
+}
+
+fn check_new[K, V](m: *BTreeMap[K, V], key: K) { if (m.cmp)(key, key) != 0 { not_itself() } }
+
+/// Set the value under `key`, adding it if it is not there. Gives the value it replaced, or null when
+/// the key is new.
+up fn BTreeMap.insert[K, V](m: *BTreeMap[K, V], key: K, value: V) -> ?V {
+    if debug_build() {
+        enter(&m.busy)
+        check_new(m, key)
+    }
+    var path = no_path()
+    var old: ?V = null
+    if find_path(m, key, &path) {
+        let top = path.depth - 1
+        let v = &m.nodes[path.nodes[top]].values[path.at[top]]
+        old = v.*
+        v.* = value
+    } else {
+        let _ = put_at(m, &path, key, value)
+    }
+    if debug_build() { leave(&m.busy) }
+    return old
+}
+
+/// Where the value under `key` is kept, `value` put there first if there was none: `m.get_or_insert(
+/// word, 0).* += 1` counts. A view: it ends when a key is added or taken out.
+up fn BTreeMap.get_or_insert[K, V](m: *BTreeMap[K, V], key: K, value: V) -> *V {
+    if debug_build() {
+        enter(&m.busy)
+        check_new(m, key)
+    }
+    var path = no_path()
+    var v: ?*V = null
+    if find_path(m, key, &path) {
+        let top = path.depth - 1
+        v = &m.nodes[path.nodes[top]].values[path.at[top]]
+    } else {
+        v = put_at(m, &path, key, value)
+    }
+    if debug_build() { leave(&m.busy) }
+    if v == null { unreachable() }
+    return v
+}
+
+// Bring the nodes on `path`, from the end up, back to `LEAST` keys: from a neighbour with one to
+// spare, or by joining with a neighbour, which takes a key from the node above.
+fn mend_up[K, V](m: *BTreeMap[K, V], path: *TreePath) {
+    var d = path.depth - 1
+    loop d > 0 && (m.nodes[path.nodes[d]].n as i64) < LEAST {
+        let above = &m.nodes[path.nodes[d - 1]]
+        let p = path.at[d - 1]
+        let node = &m.nodes[path.nodes[d]]
+        let left = if p > 0 { above.under[p - 1] as i64 } else { -1 }
+        let right = if p < above.n as i64 { above.under[p + 1] as i64 } else { -1 }
+        if left >= 0 && m.nodes[left].n as i64 > LEAST {
+            let l = &m.nodes[left]
+            let last = l.n as i64 - 1
+            open_place(node, 0)
+            if !node.leaf {
+                node.under[1] = node.under[0]
+                node.under[0] = l.under[last + 1]
+            }
+            node.keys[0] = above.keys[p - 1]
+            node.values[0] = above.values[p - 1]
+            above.keys[p - 1] = l.keys[last]
+            above.values[p - 1] = l.values[last]
+            l.n -= 1
+            return
+        }
+        if right >= 0 && m.nodes[right].n as i64 > LEAST {
+            let r = &m.nodes[right]
+            let n = node.n as i64
+            node.keys[n] = above.keys[p]
+            node.values[n] = above.values[p]
+            if !node.leaf {
+                node.under[n + 1] = r.under[0]
+                r.under[0] = r.under[1]
+            }
+            node.n += 1
+            above.keys[p] = r.keys[0]
+            above.values[p] = r.values[0]
+            close_place(r, 0)
+            return
+        }
+        // The right one of the two goes into the left one, after the key between them.
+        let between = if left >= 0 { p - 1 } else { p }
+        let gone = if left >= 0 { path.nodes[d] } else { right }
+        let l = &m.nodes[if left >= 0 { left } else { path.nodes[d] }]
+        let r = &m.nodes[gone]
+        let n = l.n as i64
+        let more = r.n as i64
+        l.keys[n] = above.keys[between]
+        l.values[n] = above.values[between]
+        loop j in 0..more {
+            l.keys[n + 1 + j] = r.keys[j]
+            l.values[n + 1 + j] = r.values[j]
+        }
+        if !l.leaf { loop j in 0..more + 1 { l.under[n + 1 + j] = r.under[j] } }
+        l.n = (n + 1 + more) as i32
+        close_place(above, between)
+        give_node(m, gone)
+        d -= 1
+    }
+    let root = m.root
+    if m.nodes[root].n == 0 {
+        if !m.nodes[root].leaf { m.root = m.nodes[root].under[0] as i64 }
+        give_node(m, root)
+    }
+}
+
+// Take out the entry at the end of `path`.
+fn take_at[K, V](m: *BTreeMap[K, V], path: *TreePath) {
+    let top = path.depth - 1
+    let node = &m.nodes[path.nodes[top]]
+    let i = path.at[top]
+    if !node.leaf {
+        // The entry before it, the last of a leaf, takes its place, and that leaf gives one up.
+        var at = node.under[i] as i64
+        loop {
+            let last = m.nodes[at].n as i64
+            path.nodes[path.depth] = at
+            path.at[path.depth] = if m.nodes[at].leaf { last - 1 } else { last }
+            path.depth += 1
+            if m.nodes[at].leaf { break }
+            at = m.nodes[at].under[last] as i64
+        }
+        let leaf = &m.nodes[at]
+        node.keys[i] = leaf.keys[leaf.n as i64 - 1]
+        node.values[i] = leaf.values[leaf.n as i64 - 1]
+    }
+    let end = path.depth - 1
+    close_place(&m.nodes[path.nodes[end]], path.at[end])
+    m.len -= 1
+    mend_up(m, path)
+    if debug_build() { m.changes +%= 1 }
+}
+
+/// Take `key` out, and give the value it had, or null when it was not there.
+up fn BTreeMap.remove[K, V](m: *BTreeMap[K, V], key: K) -> ?V {
+    if debug_build() { enter(&m.busy) }
+    var path = no_path()
+    var old: ?V = null
+    if find_path(m, key, &path) {
+        old = m.nodes[path.nodes[path.depth - 1]].values[path.at[path.depth - 1]]
+        take_at(m, &path)
+    }
+    if debug_build() { leave(&m.busy) }
+    return old
+}
+
+/// Take `key` out, and say whether it was there: `remove` where its value is not wanted.
+up fn BTreeMap.discard[K, V](m: *BTreeMap[K, V], key: K) -> bool {
+    if debug_build() { enter(&m.busy) }
+    var path = no_path()
+    let found = find_path(m, key, &path)
+    if found { take_at(m, &path) }
+    if debug_build() { leave(&m.busy) }
+    return found
+}
+
+/// Put every one of `items` in, as `insert` does.
+up fn BTreeMap.extend[K, V](m: *BTreeMap[K, V], items: []Entry[K, V]) {
+    loop i in 0..items.len { let _ = m.insert(items[i].key, items[i].value) }
+}
+
+/// Keep the entries `keep` says yes to.
+up fn BTreeMap.retain[K, V](m: *BTreeMap[K, V], keep: fn(Entry[K, V]) -> bool) {
+    var w = m.entries()
+    loop {
+        let e = w.next()
+        if e == null { return }
+        if !keep(e) {
+            let _ = m.remove(e.key)
+            w = m.range(e.key, null)
         }
     }
-    m.slots[i].occupied = false
-    m.len -= 1
+}
+
+/// Whether `a` and `b` have the same keys, by `a`'s order, each with an equal value.
+up fn BTreeMap.eq[K, V](a: *BTreeMap[K, V], b: *BTreeMap[K, V]) -> bool {
+    if a.len != b.len { return false }
+    var x = a.entries()
+    var y = b.entries()
+    loop {
+        let e = x.next()
+        let f = y.next()
+        if e == null || f == null { return true }
+        var v = e.value
+        var u = f.value
+        if (a.cmp)(e.key, f.key) != 0 || !same(&v, &u) { return false }
+    }
+}
+
+/// Take every key out and keep the memory.
+up fn BTreeMap.clear[K, V](m: *BTreeMap[K, V]) {
     if debug_build() {
+        check_order(m)
         m.changes +%= 1
-        hm_leave[K, V](m)
     }
-    return removed
-}
-
-/// How many keys the map holds.
-up fn HashMap.len[K, V](m: *HashMap[K, V]) -> i64 {
-    return m.len
-}
-
-up fn HashMap.is_empty[K, V](m: *HashMap[K, V]) -> bool {
-    return m.len == 0
-}
-
-/// Take every key out, and keep the table. Ends every view of the map.
-up fn HashMap.clear[K, V](m: *HashMap[K, V]) {
-    if debug_build() { hm_enter[K, V](m) }
-    loop i in 0..m.cap {
-        m.slots[i].occupied = false
-    }
+    m.used = 0
+    m.spare = 0
     m.len = 0
-    if debug_build() {
-        m.changes +%= 1
-        hm_leave[K, V](m)
-    }
 }
 
-/// Give the table back to the allocator. The map is empty after, and may be used again.
-up fn HashMap.free[K, V](m: *HashMap[K, V]) {
-    if debug_build() { hm_enter[K, V](m) }
+/// Give the memory back to the allocator. The map is empty after, and may be used again.
+up fn BTreeMap.free[K, V](m: *BTreeMap[K, V]) {
+    m.clear()
     if m.cap > 0 {
-        m.alloc.free(m.slots as ^u8, (m.cap * sizeof(HashSlot[K, V])) as u64, alignof(HashSlot[K, V]) as u64)
-        m.slots = alignof(HashSlot[K, V]) as ^HashSlot[K, V]
+        m.alloc.free(m.nodes as ^u8, (m.cap * sizeof(TreeNode[K, V])) as u64, alignof(TreeNode[K, V]) as u64)
+        m.nodes = alignof(TreeNode[K, V]) as ^TreeNode[K, V]
         m.cap = 0
     }
-    m.len = 0
-    if debug_build() {
-        m.changes +%= 1
-        hm_leave[K, V](m)
-    }
-}
-
-/// A key and its value, as `entries` gives them.
-up type HashMapEntry[K, V] = {
-    key: K,
-    value: V,
-}
-
-/// A walk over a map's slots, which `keys`, `values` and `entries` give. A view of the map: it
-/// ends when the map changes, which `--debug` builds check on every step.
-up type HashMapIter[K, V] = {
-    map: *HashMap[K, V],
-    at: i64,
-    changes: u32,
-}
-
-fn hm_step[K, V](it: *HashMapIter[K, V]) -> i64 {
-    if debug_build() && it.changes != it.map.changes {
-        panic("a HashMap changed while it was being walked")
-    }
-    loop it.at < it.map.cap {
-        let i = it.at
-        it.at += 1
-        if it.map.slots[i].occupied {
-            return i
-        }
-    }
-    return -1
-}
-
-fn hm_iter[K, V](m: *HashMap[K, V]) -> HashMapIter[K, V] {
-    return HashMapIter[K, V] { map: m, at: 0, changes: m.changes }
-}
-
-/// The map's keys, in no particular order.
-up type HashMapKeys[K, V] = { it: HashMapIter[K, V] }
-/// The map's values, in the order of `keys`.
-up type HashMapValues[K, V] = { it: HashMapIter[K, V] }
-/// The map's keys with their values.
-up type HashMapEntries[K, V] = { it: HashMapIter[K, V] }
-
-up fn HashMapKeys.next[K, V](self: *HashMapKeys[K, V]) -> ?K {
-    let i = hm_step[K, V](&self.it)
-    if i < 0 {
-        return null
-    }
-    return self.it.map.slots[i].key
-}
-
-up fn HashMapValues.next[K, V](self: *HashMapValues[K, V]) -> ?V {
-    let i = hm_step[K, V](&self.it)
-    if i < 0 {
-        return null
-    }
-    return self.it.map.slots[i].val
-}
-
-up fn HashMapEntries.next[K, V](self: *HashMapEntries[K, V]) -> ?HashMapEntry[K, V] {
-    let i = hm_step[K, V](&self.it)
-    if i < 0 {
-        return null
-    }
-    let e = &self.it.map.slots[i]
-    return HashMapEntry[K, V] { key: e.key, value: e.val }
-}
-
-up fn HashMap.keys[K, V](m: *HashMap[K, V]) -> HashMapKeys[K, V] {
-    return HashMapKeys[K, V] { it: hm_iter[K, V](m) }
-}
-
-up fn HashMap.values[K, V](m: *HashMap[K, V]) -> HashMapValues[K, V] {
-    return HashMapValues[K, V] { it: hm_iter[K, V](m) }
-}
-
-up fn HashMap.entries[K, V](m: *HashMap[K, V]) -> HashMapEntries[K, V] {
-    return HashMapEntries[K, V] { it: hm_iter[K, V](m) }
 }
 
 // =================================================================================
@@ -689,7 +2200,7 @@ test type Shape =
 test type Key = { at: i64, shape: Shape }
 
 test "a HashMap of numbers keeps every key through growth and removal" {
-    var m = HashMap.new[i64, i64](&testing.alloc, 0)
+    var m = HashMap.new[i64, i64](&testing.alloc)
     defer m.free()
     loop i in 0..1000 {
         assert(m.insert(i * 7919, i) == null)
@@ -714,34 +2225,42 @@ test "a HashMap of numbers keeps every key through growth and removal" {
     if p != null { p.* += 1 }
     let now = m.get(7919)
     assert(now != null && now == 100)
-    var n: i64 = 0
-    var keys = m.keys()
-    loop {
-        let k = keys.next()
-        if k == null { break }
-        n += 1
-    }
-    assert(n == 500)
+    let entries = m.entries()
+    assert(entries.len == 500)
+    loop e in entries { assert(e.value == 100 || e.key == e.value * 7919) }
 }
 
 test "a HashMap of tuples and records goes by contents" {
-    var m = HashMap.new[Name, i64](&testing.alloc, 4)
+    var m = HashMap.new[Name, i64](&testing.alloc)
     defer m.free()
     var text: [3]u8 = ['f', 'm', 't']
     assert(m.insert((3, "fmt"), 1) == null)
     assert(m.insert((3, "io"), 2) == null)
     assert(m.insert((4, "fmt"), 3) == null)
     // The same key, with its text at another address.
-    let same: Name = (3, text[0..3])
+    let same: Name = (3, text[0..3] as str)
     let v = m.get(same)
     assert(v != null && v == 1)
     let was = m.insert(same, 10)
     assert(was != null && was == 1 && m.len() == 3)
-    var r = HashMap.new[Key, str](&testing.alloc, 0)
+    var r = HashMap.new[Key, str](&testing.alloc)
     defer r.free()
     assert(r.insert(Key { at: 1, shape: Shape.Circle(0.0) }, "zero") == null)
     assert(r.insert(Key { at: 1, shape: Shape.Named("x") }, "x") == null)
     let z = r.get(Key { at: 1, shape: Shape.Circle(-0.0) })
-    assert(z != null && sutil.eq(z, "zero"))
+    assert(z != null && z == "zero")
     assert(r.get(Key { at: 2, shape: Shape.Named("x") }) == null)
+}
+
+test fn holds(v: ?i64, n: i64) -> bool { return v != null && v == n }
+
+test "a HashMap's key may be nothing, and equal floats are one key" {
+    var m = HashMap.new[?i64, i64](&testing.alloc)
+    defer m.free()
+    assert(m.insert(null, 1) == null && m.insert(0, 2) == null && m.insert(5, 3) == null)
+    assert(holds(m.insert(null, 4), 1) && m.len() == 3)
+    assert(holds(m.get(null), 4) && holds(m.get(0), 2) && holds(m.get(5), 3) && m.get(6) == null)
+    var f = HashMap.new[f64, i64](&testing.alloc)
+    defer f.free()
+    assert(f.insert(0.0, 1) == null && holds(f.insert(-0.0, 2), 1) && f.len() == 1)
 }

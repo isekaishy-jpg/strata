@@ -20,7 +20,7 @@
 //!
 //! The same walk works out which functions are pure (`is_pure`), which is kept in `IrFn::pure_fn`.
 
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 use crate::ast::BinaryOp;
 use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrGlobal, IrProgram, IrTy, StackSlot, Terminator, VReg};
@@ -37,8 +37,12 @@ const A_CALL: usize = 12;
 const CONSTANT_ARGUMENT: usize = 2;
 /// The most where the call is the only one there is.
 const ONLY_CALL: usize = 60;
-/// The most blocks a function may have and be written in.
+/// The most blocks a function may have and be written in, but for those of tests that become a table;
+/// and with them.
 const MOST_BLOCKS: usize = 12;
+const MOST_TESTED: usize = 80;
+/// What a table costs, or a test of a bit.
+const TABLE: usize = 4;
 /// The most its code may cost that only runs to stop the program.
 const COLD: usize = 40;
 
@@ -78,8 +82,7 @@ pub(crate) fn walk(prog: &mut IrProgram) {
     let mut functions: Vec<Option<IrFn>> = std::mem::take(&mut prog.functions).into_iter().map(Some).collect();
     let mut finished: Vec<Option<Finished>> = functions.iter().map(|_| None).collect();
     let mut through: Vec<Through> = vec![None; functions.len()];
-    for &id in &graph.order {
-        let mut f = functions[id].take().expect("each function is walked once");
+    let one = |id: FnId, mut f: IrFn, functions: &[Option<IrFn>], finished: &[Option<Finished>], through: &[Through]| {
         use_callers_copy(&mut f);
         let calls = |id: FnId| functions[id].as_ref().map_or(Calls::Acts, Calls::of);
         fold_and_optimize(&mut f, &read_only, &calls);
@@ -95,8 +98,8 @@ pub(crate) fn walk(prog: &mut IrProgram) {
             body
         });
         for round in 0..if debug { 1 } else { 3 } {
-            let inside = Inside { functions: &functions, finished: &finished, graph: &graph, heads: round == 0 && !debug, own_head: own_head.take() };
-            let known = crate::known::work_out_calls(&mut f, &functions, &read_only);
+            let inside = Inside { functions, finished, graph: &graph, heads: round == 0 && !debug, own_head: own_head.take() };
+            let known = crate::known::work_out_calls(&mut f, functions, &read_only);
             if !write_in_calls(&mut f, &inside, most_growth(own)) && !known {
                 break;
             }
@@ -107,13 +110,27 @@ pub(crate) fn walk(prog: &mut IrProgram) {
             b.instrs.retain(|i| !matches!(i, Instr::Call { dst: None, fn_id, .. } if functions[*fn_id].as_ref().is_some_and(|g| Calls::of(g) == Calls::AnswersSurely)));
         }
         compact(&mut f);
-        let touched = touches(&f, &through, &read_only);
+        let touched = touches(&f, through, &read_only);
         f.pure_fn = is_pure(&f, &touched);
-        through[id] = touched;
-        f.ends = f.blocks.iter().all(|b| crate::choices::ways_on(&b.term).iter().all(|t| *t > b.id))
+        f.ends = !goes_round(&f)
             && f.blocks.iter().flat_map(|b| &b.instrs).all(|i| !matches!(i, Instr::Call { fn_id, .. } if !functions[*fn_id].as_ref().is_some_and(|g| g.ends)));
-        finished[id] = Some(Finished { cost: cost(body.as_ref().unwrap_or(&f), &stops), head: if debug { None } else { head(&f, &graph) }, body });
-        functions[id] = Some(f);
+        let done = Finished { cost: cost(body.as_ref().unwrap_or(&f), &stops), head: if debug { None } else { head(&f, &graph) }, body };
+        (id, f, touched, done)
+    };
+    for level in graph.levels() {
+        // What one function sees of another does not depend on which thread is first: those of a level
+        // are all out of `functions` while they are worked on. A ring's look at each other as each is
+        // finished, so they go one after another.
+        let (alone, rings): (Vec<Vec<FnId>>, Vec<Vec<FnId>>) = level.into_iter().partition(|ring| ring.len() == 1);
+        let alone = alone.iter().map(|ring| (ring[0], functions[ring[0]].take().expect("each function is walked once"))).collect();
+        for (id, f, touched, done) in crate::share::each(alone, |(_, f)| weight(f), |(id, f)| one(id, f, &functions, &finished, &through)) {
+            (functions[id], through[id], finished[id]) = (Some(f), touched, Some(done));
+        }
+        for id in rings.into_iter().flatten() {
+            let f = functions[id].take().expect("each function is walked once");
+            let (_, f, touched, done) = one(id, f, &functions, &finished, &through);
+            (functions[id], through[id], finished[id]) = (Some(f), touched, Some(done));
+        }
     }
     prog.functions = functions.into_iter().map(|f| f.expect("each function is put back")).collect();
 }
@@ -144,6 +161,8 @@ impl Stops {
 
 /// Who calls whom.
 struct Graph {
+    /// What each function calls, or takes the address of.
+    leads_to: Vec<Vec<FnId>>,
     /// Every function, each after those it calls but for those that call it back.
     order: Vec<FnId>,
     /// The ring of calls each function is in: two functions that call each other, however far round,
@@ -157,6 +176,29 @@ struct Graph {
 }
 
 impl Graph {
+    /// The rings of functions that lead to each other (a function alone being one), in levels: each
+    /// ring leads only to those of the levels before its own, so that the rings of a level do not
+    /// depend on each other. In a ring they keep the walk's order.
+    fn levels(&self) -> Vec<Vec<Vec<FnId>>> {
+        let ring = rings(&self.leads_to);
+        let n = ring.iter().max().map_or(0, |m| m + 1);
+        let mut members = vec![Vec::new(); n];
+        for &id in &self.order {
+            members[ring[id]].push(id);
+        }
+        // Tarjan numbers a ring after all it leads to.
+        let mut level = vec![0usize; n];
+        let mut out: Vec<Vec<Vec<FnId>>> = Vec::new();
+        for r in 0..n {
+            level[r] = members[r].iter().flat_map(|&f| &self.leads_to[f]).filter(|&&g| ring[g] != r).map(|&g| level[ring[g]] + 1).max().unwrap_or(0);
+            if out.len() <= level[r] {
+                out.resize(level[r] + 1, Vec::new());
+            }
+            out[level[r]].push(members[r].clone());
+        }
+        out
+    }
+
     fn of(prog: &IrProgram) -> Graph {
         let n = prog.functions.len();
         let mut calls = vec![0; n];
@@ -215,7 +257,8 @@ impl Graph {
                 }
             }
         }
-        Graph { order, ring, calls_itself, calls, reached_otherwise }
+        let leads_to = to.iter().map(|t| t.iter().map(|c| c.0).collect()).collect();
+        Graph { leads_to, order, ring, calls_itself, calls, reached_otherwise }
     }
 }
 
@@ -270,7 +313,7 @@ fn rings(to: &[Vec<FnId>]) -> Vec<usize> {
 /// What an instruction costs where it is written.
 fn instruction_cost(ins: &Instr) -> usize {
     match ins {
-        Instr::Pos { .. } | Instr::ConstInt { .. } | Instr::ConstFloat { .. } | Instr::Copy { .. } | Instr::SlotAddr { .. } => 0,
+        Instr::Pos { .. } | Instr::Below { .. } | Instr::ConstInt { .. } | Instr::ConstFloat { .. } | Instr::Copy { .. } | Instr::SlotAddr { .. } => 0,
         Instr::MemCopy { size, .. } | Instr::MemZero { size, .. } => 1 + size.div_ceil(16).min(8),
         Instr::Call { args, .. } | Instr::CallExtern { args, .. } | Instr::CallIndirect { args, .. } => A_CALL + args.len(),
         _ => 1,
@@ -287,11 +330,20 @@ fn weight(f: &IrFn) -> usize {
 /// the program's `main`.
 fn cost(f: &IrFn, stops: &Stops) -> Cost {
     let frame: usize = f.slots.iter().map(|s| s.size).sum();
-    if f.blocks.is_empty() || f.blocks.len() > MOST_BLOCKS || f.name == "main" || frame > FRAME {
+    if f.blocks.is_empty() || f.blocks.len() > MOST_TESTED || f.name == "main" || frame > FRAME {
         return Cost::Never;
     }
-    let (mut total, mut cold, mut returns) = (0, 0, false);
+    // A `match` is counted as what it becomes.
+    let (gone, tables) = crate::opt::blocks_of_tables(f);
+    if f.blocks.len() - gone.len() > MOST_BLOCKS || goes_round(f) {
+        return Cost::Never;
+    }
+    let (mut total, mut cold, mut returns) = (tables * TABLE, 0, false);
     for b in &f.blocks {
+        if gone.contains(&b.id) {
+            returns |= matches!(b.term, Terminator::Ret(_));
+            continue;
+        }
         let size: usize = b.instrs.iter().map(instruction_cost).sum();
         if f.blocks.len() > 1 && stops.at(b) {
             cold += size;
@@ -301,13 +353,35 @@ fn cost(f: &IrFn, stops: &Stops) -> Cost {
         total += size;
         match b.term {
             Terminator::Ret(_) => returns = true,
-            Terminator::Jump(t) if t > b.id => {}
-            Terminator::Branch { then_bb, else_bb, .. } if then_bb > b.id && else_bb > b.id => total += 1,
+            Terminator::Jump(_) => {}
+            Terminator::Branch { .. } => total += 1,
             Terminator::None if code_len(&b.instrs) == 0 => {}
             _ => return Cost::Never,
         }
     }
-    if !returns || cold > COLD { Cost::Never } else { Cost::At(total) }
+    if !returns || cold > COLD {
+        Cost::Never
+    } else if f.instead == Some(crate::builtins::Instead::WrittenIn) {
+        Cost::At(0)
+    } else {
+        Cost::At(total)
+    }
+}
+
+/// Whether `f` has a loop. A block may have a lower number than one that goes to it and be no loop's
+/// head: the arm of a `match` that several tests lead to is made before the last of them.
+fn goes_round(f: &IrFn) -> bool {
+    let ways = |b: &BasicBlock| crate::choices::ways_on(&b.term);
+    if f.blocks.iter().all(|b| ways(b).iter().all(|&t| t > b.id)) {
+        return false;
+    }
+    // With no loop, each block comes after all that go to it.
+    let mut place = vec![usize::MAX; f.blocks.len()];
+    let order = crate::opt::reverse_postorder(f);
+    for (at, &b) in order.iter().enumerate() {
+        place[b] = at;
+    }
+    order.iter().any(|&b| ways(&f.blocks[b]).iter().any(|&t| place[t] <= place[b]))
 }
 
 /// The most instructions before a function's first test and in the answer it gives at once.
@@ -614,8 +688,8 @@ fn compact(f: &mut IrFn) {
 type Through = Option<Vec<bool>>;
 
 /// Whether what `f` gives depends on its arguments and on data nothing writes, and on nothing else;
-/// and it writes nothing outside itself, cannot stop the program, and calls only such functions
-/// (`MATH.md`, decision 28). It may use memory of its own, and one that gives its answer in memory
+/// and it writes nothing outside itself, cannot stop the program, and calls only such functions.
+/// The language has no word for it: it is worked out. It may use memory of its own, and one that gives its answer in memory
 /// of its caller's (`IrFn::has_sret`) writes it there: that is giving it.
 fn is_pure(f: &IrFn, through: &Through) -> bool {
     through.as_ref().is_some_and(|t| t.iter().enumerate().all(|(i, &t)| !t || (i == 0 && f.has_sret)))

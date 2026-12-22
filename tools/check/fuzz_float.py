@@ -81,7 +81,7 @@ class Gen:
         if op == 'neg':
             a, fa = self.expr(t, d - 1)
             return f'(-{a})', lambda env: -fa(env)
-        # One name for f32 and f64 (MATH.md, decision 8): an f32's argument says it is one.
+        # One name for f32 and f64: an f32's argument says it is one.
         of = (lambda e: f'({e} as f32)') if t == 'f32' else (lambda e: e)
         if op == 'of one':
             a, fa = self.expr(t, d - 1)
@@ -226,6 +226,16 @@ def program(rng):
         for row in rows:
             v = fn(row)
             expect.append((v, rt))
+        # The first two again, worked out when compiling.
+        for row in rows[:2]:
+            fixed = []
+            for v, t in zip(row, ptypes):
+                if t in ('f32', 'f64'):
+                    fixed.append(f'from{t[1:]}({bits(v, t)})')
+                else:
+                    fixed.append(f'({struct.unpack("<q", struct.pack("<Q", v & (2**64 - 1)))[0]}) as {t}')
+            mains.append(f'    io.println_i64(${out}(f{k}({", ".join(fixed)})))')
+        expect += expect[-len(rows):][:2]
     helpers = '''fn bits64(x: f64) -> i64 {
     var v = x
     return (&v as *i64).*

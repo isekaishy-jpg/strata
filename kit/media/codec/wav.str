@@ -1,0 +1,283 @@
+//! Pure-Strata zero-dependency RIFF/WAVE 16-bit PCM audio encoder & decoder built on `std.bin`.
+
+use std.bin
+use std.mem
+
+up type WavErr =
+    | InvalidParams
+    | InvalidHeader
+    | UnsupportedFormat
+    | Truncated
+
+up type WavInfo = {
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    data_offset: i64,
+    data_bytes: i64,
+}
+
+fn put_u16(out: []u8, at: i64, v: u16) {
+    out[at] = (v & 0xFF) as u8
+    out[at + 1] = (v >> 8) as u8
+}
+
+fn put_u32(out: []u8, at: i64, v: u32) {
+    put_u16(out, at, (v & 0xFFFF) as u16)
+    put_u16(out, at + 2, (v >> 16) as u16)
+}
+
+fn put_tag(out: []u8, at: i64, tag: str) {
+    loop k, c in tag { out[at + k] = c }
+}
+
+/// Encode signed 16-bit PCM samples (`[]i16`) into a canonical 44-byte-header RIFF/WAV file.
+up fn encode_pcm16(
+    channels: u16,
+    sample_rate: u32,
+    samples: []i16,
+    arena: mem.Allocator,
+) -> []u8 ! WavErr {
+    if channels == 0 || sample_rate == 0 {
+        return err(WavErr.InvalidParams)
+    }
+    let ch = channels as i64
+    if (samples.len % ch) != 0 {
+        return err(WavErr.InvalidParams)
+    }
+
+    // Every header field must hold its value (BUG 200: a block alignment of 80,000 bytes was
+    // written as 14,464): a block is at most 65,535 bytes, and the rate and sizes 32 bits.
+    let block_align = ch * 2
+    let byte_rate = sample_rate as i64 * block_align
+    let data_bytes = samples.len * 2
+    if block_align > 0xFFFF || byte_rate > 0xFFFFFFFF || 36 + data_bytes > 0xFFFFFFFF {
+        return err(WavErr.InvalidParams)
+    }
+
+    // The file in one block from `arena`, written in place.
+    let size = 44 + data_bytes
+    let out = mem.alloc_bytes(arena, size)[0..size]
+    put_tag(out, 0, "RIFF")
+    put_u32(out, 4, (36 + data_bytes) as u32)
+    put_tag(out, 8, "WAVE")
+    // fmt subchunk (16 bytes, PCM = 1)
+    put_tag(out, 12, "fmt ")
+    put_u32(out, 16, 16)
+    put_u16(out, 20, 1)
+    put_u16(out, 22, channels)
+    put_u32(out, 24, sample_rate)
+    put_u32(out, 28, byte_rate as u32)
+    put_u16(out, 32, block_align as u16)
+    put_u16(out, 34, 16)
+    // data subchunk: the samples, little-endian
+    put_tag(out, 36, "data")
+    put_u32(out, 40, data_bytes as u32)
+    loop k, v in samples { put_u16(out, 44 + k * 2, v as u16) }
+    return ok(out)
+}
+
+/// Parse RIFF/WAVE headers, walking subchunks to locate `"fmt "` and `"data"`.
+up fn parse_header(data: []u8) -> WavInfo ! WavErr {
+    var r = bin.Reader.new(data)
+    let riff = r.read_str(4) catch { return err(WavErr.Truncated) }
+    if riff != "RIFF" {
+        return err(WavErr.InvalidHeader)
+    }
+    let _ = r.read_u32_le() catch { return err(WavErr.Truncated) }
+    let wave = r.read_str(4) catch { return err(WavErr.Truncated) }
+    if wave != "WAVE" {
+        return err(WavErr.InvalidHeader)
+    }
+
+    var have_fmt = false
+    var have_data = false
+    var channels: u16 = 0
+    var sample_rate: u32 = 0
+    var bits_per_sample: u16 = 0
+    var data_offset: i64 = 0
+    var data_bytes: i64 = 0
+
+    loop r.remaining() >= 8 {
+        let cid = r.read_str(4) catch { return err(WavErr.Truncated) }
+        let csize = (r.read_u32_le() catch { return err(WavErr.Truncated) }) as i64
+        if r.remaining() < csize {
+            return err(WavErr.Truncated)
+        }
+        let chunk_start = r.pos
+
+        if cid == "fmt " {
+            if csize < 16 {
+                return err(WavErr.InvalidHeader)
+            }
+            let fmt_tag = r.read_u16_le() catch { return err(WavErr.Truncated) }
+            if fmt_tag != 1 {
+                return err(WavErr.UnsupportedFormat)
+            }
+            channels = r.read_u16_le() catch { return err(WavErr.Truncated) }
+            sample_rate = r.read_u32_le() catch { return err(WavErr.Truncated) }
+            let _ = r.skip(6) catch { return err(WavErr.Truncated) }
+            bits_per_sample = r.read_u16_le() catch { return err(WavErr.Truncated) }
+            have_fmt = true
+        } else if cid == "data" {
+            data_offset = chunk_start
+            data_bytes = csize
+            have_data = true
+            break
+        }
+
+        // Advance to next chunk (RIFF chunks are 2-byte aligned)
+        var next_pos = chunk_start + csize
+        if (csize & 1) != 0 && next_pos < r.len {
+            next_pos += 1
+        }
+        let _ = r.seek(next_pos) catch { return err(WavErr.Truncated) }
+    }
+
+    if !have_fmt || !have_data {
+        return err(WavErr.InvalidHeader)
+    }
+    return ok(WavInfo {
+        channels: channels,
+        sample_rate: sample_rate,
+        bits_per_sample: bits_per_sample,
+        data_offset: data_offset,
+        data_bytes: data_bytes,
+    })
+}
+
+/// Decode a 16-bit PCM WAV file into `(WavInfo, []i16)` allocated in `arena`.
+up fn decode_pcm16(data: []u8, arena: mem.Allocator) -> (WavInfo, []i16) ! WavErr {
+    let info = try parse_header(data)
+    if info.bits_per_sample != 16 || (info.data_bytes & 1) != 0 {
+        return err(WavErr.UnsupportedFormat)
+    }
+    // `parse_header` found every data byte within `data`.
+    let count = info.data_bytes / 2
+    let out = mem.alloc_bytes(arena, count * sizeof(i16)) as ^i16
+    let at = info.data_offset
+    loop i in 0..count {
+        out[i] = (data[at + i * 2] as u16 | (data[at + i * 2 + 1] as u16 << 8)) as i16
+    }
+    return ok((info, out[0..count]))
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// What the tests print, kept to be compared with what they should print.
+test var printed_bytes: [1048576]u8 = [0; 1048576]
+
+test var printed_len: i64 = 0
+
+test fn out(s: str) {
+    assert(printed_len + s.len <= 1048576)
+    loop i in 0..s.len { printed_bytes[printed_len + i] = s[i] }
+    printed_len += s.len
+}
+
+test fn outln(s: str) {
+    out(s)
+    out("\n")
+}
+
+test fn out_i64(n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var k: i64 = 20
+    var v: u64 = if n < 0 { 0 -% (n as u64) } else { n as u64 }
+    loop {
+        k -= 1
+        digits[k] = ('0' as u64 + v % 10) as u8
+        v = v / 10
+        if v == 0 { break }
+    }
+    if n < 0 { out("-") }
+    out(digits[k..20] as str)
+}
+
+test fn outln_i64(n: i64) {
+    out_i64(n)
+    out("\n")
+}
+
+// What was printed since the last call.
+test fn printed() -> str {
+    let s = printed_bytes[0..printed_len]
+    printed_len = 0
+    return s as str
+}
+
+test "wav" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    let pcm: [6]i16 = [-32768, -1000, 0, 1000, 32767, -1]
+    let raw = encode_pcm16(2, 44100, pcm[0..6], &arena) catch { assert(false)
+    return }
+    // 44-byte header + 6 * 2 bytes = 56 bytes
+    assert(raw.len == 56)
+    assert(raw[0] == 'R' && raw[1] == 'I' && raw[2] == 'F' && raw[3] == 'F')
+    assert(raw[8] == 'W' && raw[9] == 'A' && raw[10] == 'V' && raw[11] == 'E')
+
+    let (info, decoded) = decode_pcm16(raw, &arena) catch { assert(false)
+    return }
+    assert(info.channels == 2 && info.sample_rate == 44100 && info.bits_per_sample == 16)
+    assert(info.data_offset == 44 && info.data_bytes == 12)
+    assert(decoded.len == 6)
+    assert(decoded[0] == -32768 && decoded[1] == -1000 && decoded[2] == 0)
+    assert(decoded[3] == 1000 && decoded[4] == 32767 && decoded[5] == -1)
+
+    // Validation error checks
+    var errs: i64 = 0
+    let _ = encode_pcm16(2, 44100, pcm[0..5], &arena) catch |e| {
+        if e == WavErr.InvalidParams { errs += 1 }
+        raw
+    }
+    raw[0] = 'X'
+    let _ = parse_header(raw) catch |e| {
+        if e == WavErr.InvalidHeader { errs += 1 }
+        info
+    }
+    assert(errs == 2)
+
+    outln("wav_ok")
+    assert(printed() == "wav_ok\n")
+}
+
+test "wav" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    let pcm: [6]i16 = [-32768, -1000, 0, 1000, 32767, -1]
+    let raw = encode_pcm16(2, 44100, pcm[0..6], &arena) catch { assert(false)
+    return }
+    // 44-byte header + 6 * 2 bytes = 56 bytes
+    assert(raw.len == 56)
+    assert(raw[0] == 'R' && raw[1] == 'I' && raw[2] == 'F' && raw[3] == 'F')
+    assert(raw[8] == 'W' && raw[9] == 'A' && raw[10] == 'V' && raw[11] == 'E')
+
+    let (info, decoded) = decode_pcm16(raw, &arena) catch { assert(false)
+    return }
+    assert(info.channels == 2 && info.sample_rate == 44100 && info.bits_per_sample == 16)
+    assert(info.data_offset == 44 && info.data_bytes == 12)
+    assert(decoded.len == 6)
+    assert(decoded[0] == -32768 && decoded[1] == -1000 && decoded[2] == 0)
+    assert(decoded[3] == 1000 && decoded[4] == 32767 && decoded[5] == -1)
+
+    // Validation error checks
+    var errs: i64 = 0
+    let _ = encode_pcm16(2, 44100, pcm[0..5], &arena) catch |e| {
+        if e == WavErr.InvalidParams { errs += 1 }
+        raw
+    }
+    raw[0] = 'X'
+    let _ = parse_header(raw) catch |e| {
+        if e == WavErr.InvalidHeader { errs += 1 }
+        info
+    }
+    assert(errs == 2)
+
+    outln("wav_ok")
+    assert(printed() == "wav_ok\n")
+}

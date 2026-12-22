@@ -1,8 +1,8 @@
-use crate::ast::{BinaryOp, SimdBinOp, UnaryOp};
+use crate::ast::{BinaryOp, UnaryOp};
 use crate::choices::ways_on;
 use crate::builtins::{AtomicRmw, Intrinsic, MemOrder};
 use crate::codegen::constants::{Constant, ConstantId, Constants};
-use crate::codegen::regalloc::{ARGUMENT_REGS, ARGUMENT_XMMS, Lost, RegSet, SCRATCH, SECOND};
+use crate::codegen::regalloc::{ARGUMENT_REGS, ARGUMENT_XMMS, Lost, READ_FIRST, RegSet, SCRATCH, SECOND};
 use crate::codegen::{processor, regalloc, vex};
 use crate::codegen::x86_64::{Asm, Cond, Flags, Mem, OpRm, OrNan, Reg, Xmm};
 use crate::ir::*;
@@ -229,7 +229,7 @@ fn made_from(f: &IrFn, remat: &[Option<Remat>]) -> Vec<Made> {
 /// Whether `ins` is sure to have no code of its own where it stands.
 fn codeless(ins: &Instr, made: &[Made]) -> bool {
     match *ins {
-        Instr::Pos { .. } => true,
+        Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } => true,
         Instr::ConstFloat { dst, .. } | Instr::SlotAddr { dst, .. } | Instr::AddImm { dst, .. } => made[dst].never_kept(),
         _ => false,
     }
@@ -458,8 +458,8 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
     let mut strings = ir.strings.clone();
     let mut globals = ir.globals.clone();
     let thread_locals: Vec<bool> = ir.globals.iter().map(|g| g.thread_local).collect();
-    // A program reports running out of stack itself; see `emit_overflow_handler`.
-    let overflow = (!is_dll).then(|| OverflowReport::new(&mut externs, &mut strings, &mut globals));
+    // A program reports running out of stack, and a constant written, itself; see `FaultReport`.
+    let faults = (!is_dll).then(|| FaultReport::new(&mut externs, &mut strings, &mut globals));
     // And that the processor cannot run it, before anything else; see `processor`.
     let refusal = (!is_dll).then(|| processor::Refusal::new(windowed, &mut externs, &mut strings));
     let mut refused_disp = None;
@@ -487,7 +487,7 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
         asm.mov_rr(Reg::Rcx, Reg::R10);
         refused_disp = Some(asm.call_rel32());
         asm.patch_rel32(runs, asm.pos());
-        handler_disp = Some(overflow.as_ref().expect("a program reports overflow").install(&mut asm, &mut relocs));
+        handler_disp = Some(faults.as_ref().expect("a program reports its faults").install(&mut asm, &mut relocs));
         let main_id = ir.entry_fn.expect("EXE requires main");
         let main_call_disp = asm.call_rel32();
         internal_calls.push((main_call_disp, main_id));
@@ -570,17 +570,17 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
         });
     }
 
-    // The stack overflow handler, after the functions so they keep their symbol order.
-    if let (Some(report), Some(disp)) = (&overflow, handler_disp) {
+    // What reports a fault, after the functions so they keep their symbol order.
+    if let (Some(report), Some(disp)) = (&faults, handler_disp) {
         while !asm.pos().is_multiple_of(16) {
             asm.code.push(0x90);
         }
         let start = asm.pos();
         asm.patch_rel32(disp, start);
         asm.begin_function();
-        let unwind = report.emit_handler(&mut asm, &mut relocs);
+        let unwind = report.emit_handler(&mut asm, &mut relocs, &mut internal_calls, ir.trace_stop_from);
         fn_symbols.push(FnSymbol {
-            name: "strata_stack_overflow".to_string(),
+            name: "strata_fault".to_string(),
             offset: start,
             size: asm.pos() - start,
             unwind,
@@ -646,16 +646,21 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
 ///
 /// The entry stub asks Windows to keep some stack back for the handler, records which thread
 /// is the main one, and installs the handler first in line for every exception. The handler
-/// looks only at stack overflow: it writes one line to standard error and lets Windows go on,
-/// so the program still ends with STATUS_STACK_OVERFLOW (0xC00000FD) and nothing is resumed.
-struct OverflowReport {
+/// looks at stack overflow, and at a write to a page of a program's own that is only read, which
+/// is where its constants are: it writes one line to standard error and lets Windows go on, so the
+/// program still ends with STATUS_STACK_OVERFLOW (0xC00000FD) or STATUS_ACCESS_VIOLATION
+/// (0xC0000005) and nothing is resumed. A `--debug` program writes its stack first, and ends with
+/// the same.
+struct FaultReport {
     set_guarantee: ExternId,
     current_thread: ExternId,
     add_handler: ExternId,
     std_handle: ExternId,
     write_file: ExternId,
+    virtual_query: ExternId,
     on_main: (StringId, usize),
     on_thread: (StringId, usize),
+    on_constant: (StringId, usize),
     main_thread: GlobalId,
 }
 
@@ -663,9 +668,10 @@ struct OverflowReport {
 /// and writing one line take, with room to spare.
 const OVERFLOW_GUARANTEE: i32 = 32 * 1024;
 const STATUS_STACK_OVERFLOW: i64 = 0xC000_00FD;
+const STATUS_ACCESS_VIOLATION: i64 = 0xC000_0005;
 const STD_ERROR_HANDLE: i64 = -12;
 
-impl OverflowReport {
+impl FaultReport {
     fn new(externs: &mut Vec<IrExtern>, strings: &mut Vec<Vec<u8>>, globals: &mut Vec<crate::ir::IrGlobal>) -> Self {
         let mut import = |name: &str| -> ExternId {
             if let Some(e) = externs.iter().find(|e| e.dll.eq_ignore_ascii_case("kernel32.dll") && e.name == name) {
@@ -680,6 +686,7 @@ impl OverflowReport {
         let add_handler = import("AddVectoredExceptionHandler");
         let std_handle = import("GetStdHandle");
         let write_file = import("WriteFile");
+        let virtual_query = import("VirtualQuery");
         let mut text = |message: &str| -> (StringId, usize) {
             strings.push(message.as_bytes().to_vec());
             (strings.len() - 1, message.len())
@@ -692,6 +699,9 @@ impl OverflowReport {
         let on_thread = text(&format!(
             "\nerror: the program ran out of stack on a thread it started (stack overflow): calls went too deep, most likely through recursion. {fix}, or start the thread with `sync.spawn_with_stack`.\n"
         ));
+        let on_constant = text(
+            "\nerror: the program wrote to a constant, which cannot change: a literal or a module-level `let`, through its address, a row or a slice of it. Write to a copy of it, in a `var`.\n",
+        );
         let main_thread = globals.len();
         globals.push(crate::ir::IrGlobal {
             id: main_thread,
@@ -706,7 +716,7 @@ impl OverflowReport {
             align: 8,
             thread_local: false,
         });
-        Self { set_guarantee, current_thread, add_handler, std_handle, write_file, on_main, on_thread, main_thread }
+        Self { set_guarantee, current_thread, add_handler, std_handle, write_file, virtual_query, on_main, on_thread, on_constant, main_thread }
     }
 
     fn call(&self, asm: &mut Asm, relocs: &mut Vec<Reloc>, id: ExternId) {
@@ -733,53 +743,115 @@ impl OverflowReport {
         handler
     }
 
-    /// The handler, `LONG handler(EXCEPTION_POINTERS*)`. Returns its unwind information.
-    fn emit_handler(&self, asm: &mut Asm, relocs: &mut Vec<Reloc>) -> FnUnwindInfo {
+    /// The handler, `LONG handler(EXCEPTION_POINTERS*)`, which ends a `--debug` program through
+    /// `stop_from`, `std.trace`'s. Returns its unwind information.
+    fn emit_handler(
+        &self,
+        asm: &mut Asm,
+        relocs: &mut Vec<Reloc>,
+        internal_calls: &mut Vec<(usize, FnId)>,
+        stop_from: Option<FnId>,
+    ) -> FnUnwindInfo {
+        // The frame: 32 bytes for callees, WriteFile's fifth argument, the count it writes, a
+        // MEMORY_BASIC_INFORMATION, the exception's record, and the text to write and its length;
+        // with the return address it keeps RSP 16-byte aligned.
+        const FIFTH: i32 = 32;
+        const WRITTEN: i32 = 40;
+        const PAGE: i32 = 48;
+        const PAGE_BYTES: i32 = 48;
+        const RECORD: i32 = PAGE + PAGE_BYTES;
+        const TEXT: i32 = RECORD + 8;
+        const LENGTH: i32 = TEXT + 8;
+        const FRAME: i32 = LENGTH + 8;
         let start = asm.pos();
-        // 32 bytes for callees, WriteFile's fifth argument at 32, the count it writes at 40,
-        // the handle at 48; with the return address the frame keeps RSP 16-byte aligned.
-        asm.sub_ri32(Reg::Rsp, 56);
+        asm.sub_ri32(Reg::Rsp, FRAME);
         let prolog = (asm.pos() - start) as u8;
-        // Any exception but running out of stack is left alone.
-        asm.load64(Reg::Rax, Mem::at(Reg::Rcx, 0)); // ExceptionRecord
-        asm.load32_u(Reg::Rax, Mem::at(Reg::Rax, 0)); // ExceptionCode
+        let message = |asm: &mut Asm, relocs: &mut Vec<Reloc>, (id, len): (StringId, usize)| {
+            let d = asm.lea_rip_rel32(Reg::Rax);
+            relocs.push(Reloc { offset: d, kind: RelocKind::StringAddr(id) });
+            asm.store_imm(Mem::at(Reg::Rsp, LENGTH), 8, len as i32);
+        };
+
+        asm.load64(Reg::R11, Mem::at(Reg::Rcx, 0)); // ExceptionRecord
+        asm.load32_u(Reg::Rax, Mem::at(Reg::R11, 0)); // ExceptionCode
         asm.mov_ri64(Reg::R10, STATUS_STACK_OVERFLOW);
         asm.cmp_rr(Reg::Rax, Reg::R10);
-        let not_overflow = asm.jcc_rel32(Cond::Ne);
-        asm.mov_ri64(Reg::Rcx, STD_ERROR_HANDLE);
-        self.call(asm, relocs, self.std_handle);
-        asm.store64(Mem::at(Reg::Rsp, 48), Reg::Rax);
+        let overflow = asm.jcc_rel32(Cond::E);
+
+        // Any other exception but a write to a constant is left alone.
+        let mut passed_by = Vec::new();
+        asm.mov_ri64(Reg::R10, STATUS_ACCESS_VIOLATION);
+        asm.cmp_rr(Reg::Rax, Reg::R10);
+        passed_by.push(asm.jcc_rel32(Cond::Ne));
+        asm.load64(Reg::Rax, Mem::at(Reg::R11, 32)); // ExceptionInformation[0]: 1 for a write
+        asm.cmp_ri32(Reg::Rax, 1);
+        passed_by.push(asm.jcc_rel32(Cond::Ne));
+        asm.store64(Mem::at(Reg::Rsp, RECORD), Reg::R11);
+        // VirtualQuery(ExceptionInformation[1], &page, sizeof(page)): the address written.
+        asm.load64(Reg::Rcx, Mem::at(Reg::R11, 40));
+        asm.lea_reg_disp(Reg::Rdx, Reg::Rsp, PAGE);
+        asm.mov_ri64(Reg::R8, PAGE_BYTES as i64);
+        self.call(asm, relocs, self.virtual_query);
+        asm.test_rr(Reg::Rax, Reg::Rax);
+        passed_by.push(asm.jcc_rel32(Cond::E));
+        // Its `Protect`, PAGE_READONLY, and its `Type`, MEM_IMAGE.
+        for (field, wanted) in [(36, 0x02), (40, 0x0100_0000)] {
+            asm.load32_u(Reg::Rax, Mem::at(Reg::Rsp, PAGE + field));
+            asm.cmp_ri32(Reg::Rax, wanted);
+            passed_by.push(asm.jcc_rel32(Cond::Ne));
+        }
+        message(asm, relocs, self.on_constant);
+        let constant = asm.jmp_rel32();
+
+        asm.patch_rel32(overflow, asm.pos());
+        if stop_from.is_some() {
+            asm.store_imm(Mem::at(Reg::Rsp, RECORD), 8, 0);
+        }
         self.call(asm, relocs, self.current_thread);
         let g = asm.lea_rip_rel32(Reg::Rcx);
         relocs.push(Reloc { offset: g, kind: RelocKind::GlobalAddr(self.main_thread) });
         asm.load32_u(Reg::Rcx, Mem::at(Reg::Rcx, 0));
         asm.cmp_rr(Reg::Rax, Reg::Rcx);
-        let message = |asm: &mut Asm, relocs: &mut Vec<Reloc>, (id, len): (StringId, usize)| {
-            let d = asm.lea_rip_rel32(Reg::Rdx);
-            relocs.push(Reloc { offset: d, kind: RelocKind::StringAddr(id) });
-            asm.mov_ri64(Reg::R8, len as i64);
-        };
         let other_thread = asm.jcc_rel32(Cond::Ne);
         message(asm, relocs, self.on_main);
         let to_write = asm.jmp_rel32();
         asm.patch_rel32(other_thread, asm.pos());
         message(asm, relocs, self.on_thread);
+
+        // WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, len, &written, null)
+        asm.patch_rel32(constant, asm.pos());
         asm.patch_rel32(to_write, asm.pos());
-        // WriteFile(handle, text, len, &written, null)
-        asm.load64(Reg::Rcx, Mem::at(Reg::Rsp, 48));
-        asm.lea_reg_disp(Reg::R9, Reg::Rsp, 40);
-        asm.store_imm(Mem::at(Reg::Rsp, 32), 8, 0);
+        asm.store64(Mem::at(Reg::Rsp, TEXT), Reg::Rax);
+        asm.mov_ri64(Reg::Rcx, STD_ERROR_HANDLE);
+        self.call(asm, relocs, self.std_handle);
+        asm.mov_rr(Reg::Rcx, Reg::Rax);
+        asm.load64(Reg::Rdx, Mem::at(Reg::Rsp, TEXT));
+        asm.load32_u(Reg::R8, Mem::at(Reg::Rsp, LENGTH));
+        asm.lea_reg_disp(Reg::R9, Reg::Rsp, WRITTEN);
+        asm.store_imm(Mem::at(Reg::Rsp, FIFTH), 8, 0);
         self.call(asm, relocs, self.write_file);
-        asm.patch_rel32(not_overflow, asm.pos());
+        if let Some(stop_from) = stop_from {
+            // For a constant written, stop_from(code, ExceptionAddress), which does not come back.
+            // There is too little stack left to do it for running out of stack.
+            asm.load64(Reg::Rdx, Mem::at(Reg::Rsp, RECORD));
+            asm.test_rr(Reg::Rdx, Reg::Rdx);
+            passed_by.push(asm.jcc_rel32(Cond::E));
+            asm.load64(Reg::Rdx, Mem::at(Reg::Rdx, 16));
+            asm.mov_ri64(Reg::Rcx, STATUS_ACCESS_VIOLATION);
+            internal_calls.push((asm.call_rel32(), stop_from));
+        }
+        for jump in passed_by {
+            asm.patch_rel32(jump, asm.pos());
+        }
         // EXCEPTION_CONTINUE_SEARCH: Windows goes on and ends the program as it would have.
         asm.xor_rr(Reg::Rax, Reg::Rax);
-        asm.add_ri32(Reg::Rsp, 56);
+        asm.add_ri32(Reg::Rsp, FRAME);
         asm.ret();
         FnUnwindInfo {
             prolog_size: prolog,
             uses_rbp: false,
             pushed_regs: Vec::new(),
-            stack_alloc: Some((prolog, 56)),
+            stack_alloc: Some((prolog, FRAME as u32)),
             saved_xmms: Vec::new(),
         }
     }
@@ -835,18 +907,45 @@ pub(crate) fn instr_def(ins: &Instr) -> Option<VReg> {
         | Instr::FloatCast { dst, .. }
         | Instr::Select { dst, .. }
         | Instr::Trunc { dst, .. }
-        | Instr::Taken { dst, .. } => Some(*dst),
+        | Instr::Taken { dst, .. }
+        | Instr::WideLoad { dst, .. }
+        | Instr::WideOp { dst, .. }
+        | Instr::WideMath { dst, .. }
+        | Instr::Shuffle { dst, .. }
+        | Instr::WideSelect { dst, .. }
+        | Instr::WideMask { dst, .. }
+        | Instr::Splat { dst, .. } => Some(*dst),
         Instr::Call { dst, .. }
         | Instr::CallExtern { dst, .. }
         | Instr::CallIndirect { dst, .. }
         | Instr::Intrinsic { dst, .. } => *dst,
-        Instr::Store { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } | Instr::Give { .. } => None,
+        Instr::Store { .. }
+        | Instr::MemCopy { .. }
+        | Instr::MemZero { .. }
+        | Instr::Pos { .. }
+        | Instr::Lanes { .. } | Instr::Below { .. }
+        | Instr::WideStore { .. }
+        | Instr::Give { .. } => None,
     }
 }
 
 /// Call `f` with each value `ins` reads: for code generation, and for a tool that reads the IR.
 pub fn for_each_use(ins: &Instr, mut f: impl FnMut(VReg)) {
     match ins {
+        // A note of which values belong together is not a use of them.
+        Instr::Lanes { .. } | Instr::Below { .. } => {}
+        Instr::WideLoad { addr, .. } => f(*addr),
+        Instr::WideStore { addr, val, .. } => {
+            f(*addr);
+            f(*val);
+        }
+        Instr::WideOp { lhs, rhs, .. } | Instr::WideMask { lhs, rhs, .. } => {
+            f(*lhs);
+            f(*rhs);
+        }
+        Instr::Splat { src, .. } | Instr::Shuffle { src, .. } => f(*src),
+        Instr::WideMath { op, args, .. } => args[..op.takes()].iter().for_each(|&a| f(a)),
+        Instr::WideSelect { args, .. } => args.iter().for_each(|&a| f(a)),
         Instr::Pos { .. }
         | Instr::ConstInt { .. }
         | Instr::ConstFloat { .. }
@@ -1211,6 +1310,94 @@ fn for_each_chunk(size: usize, mut f: impl FnMut(i32, usize)) {
     }
 }
 
+/// Copy `size` bytes, at most `READ_FIRST`, reading all of them before any is written: the last two of
+/// the pieces shorter than sixteen bytes through RAX and R11 (which `from` may be worked through, and
+/// which is therefore read into last), the others through registers of floats.
+fn copy_held(asm: &mut Asm, to: Mem, from: Mem, size: usize) {
+    enum In {
+        General(Reg),
+        Float(Xmm),
+    }
+    let mut pieces = Vec::new();
+    for_each_chunk(size, |at, chunk| pieces.push((at, chunk)));
+    let mut floats = regalloc::HOLDS.into_iter();
+    let short = pieces.iter().filter(|p| p.1 < 16).count();
+    let first_short = pieces.len() - short;
+    let held: Vec<(i32, usize, In)> = pieces
+        .iter()
+        .enumerate()
+        .map(|(k, &(at, chunk))| {
+            let place = match pieces.len() - k {
+                1 if k >= first_short && short > 1 => In::General(Reg::R11),
+                1 | 2 if k >= first_short => In::General(Reg::Rax),
+                _ => In::Float(floats.next().expect("a register for each piece")),
+            };
+            (at, chunk, place)
+        })
+        .collect();
+    for (at, chunk, place) in &held {
+        match place {
+            In::General(r) => asm.load_at(*chunk, *r, from.plus(*at)),
+            In::Float(x) => asm.v2(if *chunk == 16 { &vex::VMOVUPS } else if *chunk == 8 { &vex::VMOVSD } else { &vex::VMOVSS }, *x, from.plus(*at)),
+        }
+    }
+    for (at, chunk, place) in &held {
+        match place {
+            In::General(r) => asm.store_at(*chunk, to.plus(*at), *r),
+            In::Float(x) => asm.vstore(if *chunk == 16 { &vex::VMOVUPS_TO } else if *chunk == 8 { &vex::VMOVSD_TO } else { &vex::VMOVSS_TO }, to.plus(*at), *x),
+        }
+    }
+}
+
+/// Leave `to` in R10 and `from` in R11, and where `to` begins inside the `size` bytes at `from`, copy
+/// them from the back. What is written next is the copy from the front; the jump given is to go past it.
+fn copy_backwards(asm: &mut Asm, to: Mem, from: Mem, size: usize) -> usize {
+    asm.lea(Reg::R10, to);
+    asm.lea(Reg::R11, from);
+    // One less than how far in it begins, so that the same place is not inside.
+    asm.mov_rr(Reg::Rax, Reg::R10);
+    asm.sub_rr(Reg::Rax, Reg::R11);
+    asm.sub_ri32(Reg::Rax, 1);
+    match i32::try_from(size - 1) {
+        Ok(most) => asm.cmp_ri32(Reg::Rax, most),
+        Err(_) => {
+            asm.mov_ri64(Reg::Rcx, (size - 1) as i64);
+            asm.cmp_rr(Reg::Rax, Reg::Rcx);
+        }
+    }
+    let forward = asm.jcc_rel32(Cond::Ae);
+    // What does not fill thirty-two bytes is the end of it, and is moved first, its last piece first.
+    let (to, from) = (Mem::at(Reg::R10, 0), Mem::at(Reg::R11, 0));
+    asm.mov_ri64(Reg::Rcx, (size - size % 32) as i64);
+    asm.add_rr(Reg::R10, Reg::Rcx);
+    asm.add_rr(Reg::R11, Reg::Rcx);
+    let mut rest = Vec::new();
+    for_each_chunk(size % 32, |at, chunk| rest.push((at, chunk)));
+    for (at, chunk) in rest.into_iter().rev() {
+        if chunk == 16 {
+            asm.v2(&vex::VMOVUPS, SCRATCH, from.plus(at));
+            asm.vstore(&vex::VMOVUPS_TO, to.plus(at), SCRATCH);
+        } else {
+            asm.load_at(chunk, Reg::Rax, from.plus(at));
+            asm.store_at(chunk, to.plus(at), Reg::Rax);
+        }
+    }
+    let loop_top = asm.pos();
+    for half in [-16, -32] {
+        asm.v2(&vex::VMOVUPS, SCRATCH, from.plus(half));
+        asm.vstore(&vex::VMOVUPS_TO, to.plus(half), SCRATCH);
+    }
+    asm.sub_ri32(Reg::R10, 32);
+    asm.sub_ri32(Reg::R11, 32);
+    asm.sub_ri32(Reg::Rcx, 32);
+    let more = asm.jcc_rel32(Cond::Ne);
+    asm.patch_rel32(more, loop_top);
+    let done = asm.jmp_rel32();
+    let here = asm.pos();
+    asm.patch_rel32(forward, here);
+    done
+}
+
 /// The memory operand an address value names: its register, a frame offset for a stack slot's
 /// address, or `scratch` after loading the address there.
 fn addr_mem(asm: &mut Asm, loc: Loc, scratch: Reg) -> Mem {
@@ -1387,6 +1574,7 @@ fn emit_function(
     // may take one if there is room, which keeps loop bounds in registers; otherwise it is
     // loaded where it is used.
     let remat = find_remat(f);
+    asm.wide_upper = f.vreg_types.iter().any(|t| t.ymm());
     // A float constant never has one either: an instruction reads it from memory as fast as
     // from a register, and there are few registers.
     let made = made_from(f, &remat);
@@ -1476,9 +1664,17 @@ fn emit_function(
             colours += 1;
         }
     }
+    // A colour that holds lanes has all 32 bytes of a register.
+    let mut wide_home = vec![false; colours];
+    for (c, ty) in colour.iter().zip(&f.vreg_types) {
+        if let Some(c) = *c {
+            wide_home[c] |= ty.wide_bytes() > 0;
+        }
+    }
     let mut home_disp = Vec::with_capacity(colours);
-    for _ in 0..colours {
-        cur_off = align_up(cur_off + 8, 8);
+    for &wide in &wide_home {
+        let size = if wide { 32 } else { 8 };
+        cur_off = align_up(cur_off + size, 8);
         home_disp.push(-(cur_off as i32));
     }
 
@@ -1961,7 +2157,7 @@ fn tidy_jumps(
 
     // Jumps to jumps go to the last one's target. A cycle of jumps stops where it started
     // looking (any jump in a cycle is as good as another).
-    let jmp_at: std::collections::HashMap<usize, usize> =
+    let jmp_at: crate::quick::HashMap<usize, usize> =
         js.iter().enumerate().filter(|(_, j)| j.cc.is_none() && !j.fixed).map(|(i, j)| (j.start, i)).collect();
     let thread = |t: usize| -> usize {
         let mut at = t;
@@ -1983,7 +2179,7 @@ fn tidy_jumps(
     }
 
     // A conditional jump over an unconditional one becomes the opposite condition to its target.
-    let targeted: std::collections::HashSet<usize> =
+    let targeted: crate::quick::HashSet<usize> =
         js.iter().map(|j| j.target).chain(tables.iter().flat_map(|t| t.targets.iter().copied())).collect();
     for i in 1..js.len() {
         let (a, b) = (&js[i - 1], &js[i]);
@@ -2057,7 +2253,7 @@ fn tidy_jumps(
     let mut long = vec![false; js.len()];
     let mut loops = std::mem::take(&mut asm.loops);
     loops.sort_unstable();
-    let compared_at: std::collections::HashMap<usize, usize> = std::mem::take(&mut asm.compared_at).into_iter().collect();
+    let compared_at: crate::quick::HashMap<usize, usize> = std::mem::take(&mut asm.compared_at).into_iter().collect();
     // What is put before each loop, by where it is.
     let mut pads: Vec<(usize, usize)>;
     loop {
@@ -2217,8 +2413,8 @@ fn write_switch_tables(asm: &mut Asm) -> Vec<(usize, usize)> {
 /// and used nowhere else, take the address as `[base + index << scale + disp]`, and the
 /// instructions that made it are not emitted.
 struct Folded {
-    mems: std::collections::HashMap<(usize, usize), Mem>,
-    skip: std::collections::HashSet<(usize, usize)>,
+    mems: crate::quick::HashMap<(usize, usize), Mem>,
+    skip: crate::quick::HashSet<(usize, usize)>,
 }
 
 fn fold_addresses(f: &IrFn, uses: &[usize], locs: &[Loc], made: &[Made], framed: bool, lost: &Lost) -> Folded {
@@ -2226,7 +2422,7 @@ fn fold_addresses(f: &IrFn, uses: &[usize], locs: &[Loc], made: &[Made], framed:
     let reg = |v: VReg| if let Loc::Reg(r) = locs[v] { Some(r) } else { None };
     // An instruction that emits nothing: a constant or slot address made at each use.
     let codeless = |ins: &Instr| match *ins {
-        Instr::Pos { .. } => true,
+        Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } => true,
         Instr::ConstInt { dst, .. } | Instr::ConstFloat { dst, .. } | Instr::SlotAddr { dst, .. } | Instr::AddImm { dst, .. } => {
             matches!(locs[dst], Loc::Imm(_) | Loc::FrameAddr(_) | Loc::Float(_))
         }
@@ -2594,6 +2790,7 @@ fn emit_body(
                     match ty {
                         IrTy::I64 => read_vreg(asm, Reg::Rax, vreg_locs[*vreg]),
                         IrTy::F32 | IrTy::F64 => read_xmm(asm, Xmm::Xmm0, vreg_locs[*vreg]),
+                        IrTy::Wide { .. } => unreachable!("a function gives no lanes"),
                     }
                 }
                 if Some(idx) != last_emitted {
@@ -2619,6 +2816,9 @@ fn emit_body(
                 }
                 // The teardown only touches callee-saved registers, RSP and RBP, so the
                 // argument registers and R11 survive into the callee.
+                if asm.wide_upper {
+                    asm.vzeroupper();
+                }
                 teardown(asm, frame);
                 match target {
                     TailTarget::Direct(fn_id) => {
@@ -2662,6 +2862,10 @@ fn emit_body(
 
     // Nothing reaches the epilogue when every path ends in a tail call or a stop.
     if !epilogue_patches.is_empty() || falls_into_epilogue || last_emitted.is_none() {
+        // Nothing is needed of the lanes' upper halves past here, and a call returned to expects them clear.
+        if asm.wide_upper {
+            asm.vzeroupper();
+        }
         teardown(asm, frame);
         asm.ret();
     }
@@ -2683,7 +2887,7 @@ fn writes_nothing(b: &BasicBlock) -> bool {
 fn written_order(f: &IrFn) -> (Vec<usize>, Vec<(usize, usize)>) {
     let n = f.blocks.len();
     let mut order: Vec<usize> = (0..n).collect();
-    let index_of: std::collections::HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let index_of: crate::quick::HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let next: Vec<Vec<usize>> = f.blocks.iter().map(|b| ways_on(&b.term).iter().map(|t| index_of[t]).collect()).collect();
     let mut before: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, ways) in next.iter().enumerate() {
@@ -3015,6 +3219,271 @@ fn emit_math(asm: &mut Asm, op: MathOp, [a, b, c]: [Loc; 3], dst: Loc, ty: IrTy)
     }
 }
 
+/// The lanes of a wide value where they are kept: its register, or `scratch` loaded from its home.
+fn in_lanes(asm: &mut Asm, loc: Loc, scratch: Xmm, ymm: bool) -> Xmm {
+    match loc {
+        Loc::Xmm(x) => x,
+        Loc::Stack(disp) => {
+            asm.vex(&vex::VMOVUPS, ymm, scratch as u8, 0, Mem::frame(disp).into(), None);
+            scratch
+        }
+        _ => unreachable!("lanes are in a register or the frame"),
+    }
+}
+
+/// A wide value's lanes as an instruction's last operand: its register, or its home in the frame.
+fn lanes_operand(loc: Loc) -> vex::Operand {
+    match loc {
+        Loc::Xmm(x) => x.into(),
+        Loc::Stack(disp) => Mem::frame(disp).into(),
+        _ => unreachable!("lanes are in a register or the frame"),
+    }
+}
+
+/// Put the lanes worked out in `x` where the value is kept.
+fn write_lanes(asm: &mut Asm, loc: Loc, x: Xmm, ymm: bool) {
+    match loc {
+        Loc::Xmm(d) if d == x => {}
+        Loc::Xmm(d) => asm.vex(&vex::VMOVAPS, ymm, d as u8, 0, x.into(), None),
+        Loc::Stack(disp) => asm.vex(&vex::VMOVUPS_TO, ymm, x as u8, 0, Mem::frame(disp).into(), None),
+        _ => unreachable!("lanes are in a register or the frame"),
+    }
+}
+
+/// The first `bytes` (at most 16) at `m` in the lanes of `x`, the others whatever came: an array is
+/// read by its own bytes and no more, since what is beside it may be another's: twelve as eight and four.
+fn load_low(asm: &mut Asm, x: Xmm, m: Mem, bytes: u8) {
+    match bytes {
+        4 => asm.v2(&vex::VMOVSS, x, m),
+        8 => asm.v2(&vex::VMOVSD, x, m),
+        12 => {
+            asm.v2(&vex::VMOVSD, x, m);
+            asm.vex(&vex::VINSERTPS, false, x as u8, x as u8, m.plus(8).into(), Some(0x20));
+        }
+        16 => asm.vex(&vex::VMOVUPS, false, x as u8, 0, m.into(), None),
+        _ => unreachable!("lanes of {bytes} bytes"),
+    }
+}
+
+/// The first `bytes` (at most 16) of `x`'s lanes to `m`, and nothing beside them.
+fn store_low(asm: &mut Asm, m: Mem, x: Xmm, bytes: u8) {
+    match bytes {
+        4 => asm.vstore(&vex::VMOVSS_TO, m, x),
+        8 => asm.vstore(&vex::VMOVSD_TO, m, x),
+        12 => {
+            asm.vstore(&vex::VMOVSD_TO, m, x);
+            asm.vex(&vex::VEXTRACTPS, false, x as u8, 0, m.plus(8).into(), Some(2));
+        }
+        16 => asm.vex(&vex::VMOVUPS_TO, false, x as u8, 0, m.into(), None),
+        _ => unreachable!("lanes of {bytes} bytes"),
+    }
+}
+
+/// An instruction on lanes (`crate::wide`): each in the register of its value, or in `SCRATCH`, the
+/// upper half of a load or a store made in `SECOND` (`regalloc::works_in`).
+fn emit_wide(asm: &mut Asm, ins: &Instr, vreg_locs: &[Loc], vreg_types: &[IrTy]) {
+    let lanes_of = |v: VReg| vreg_types[v];
+    match *ins {
+        Instr::WideLoad { dst, addr, bytes } => {
+            let ymm = lanes_of(dst).ymm();
+            let m = addr_mem(asm, vreg_locs[addr], Reg::R11);
+            let t = result_xmm(vreg_locs[dst]);
+            if bytes == 32 {
+                asm.vex(&vex::VMOVUPS, true, t as u8, 0, m.into(), None);
+            } else if bytes > 16 {
+                load_low(asm, SECOND, m.plus(16), bytes - 16);
+                asm.vex(&vex::VMOVUPS, false, t as u8, 0, m.into(), None);
+                asm.vex(&vex::VINSERTF128, true, t as u8, t as u8, SECOND.into(), Some(1));
+            } else {
+                load_low(asm, t, m, bytes);
+            }
+            write_lanes(asm, vreg_locs[dst], t, ymm);
+        }
+        Instr::WideStore { addr, val, bytes } => {
+            let ymm = lanes_of(val).ymm();
+            let x = in_lanes(asm, vreg_locs[val], SCRATCH, ymm);
+            let m = addr_mem(asm, vreg_locs[addr], Reg::R11);
+            if bytes == 32 {
+                asm.vex(&vex::VMOVUPS_TO, true, x as u8, 0, m.into(), None);
+            } else if bytes > 16 {
+                asm.vex(&vex::VMOVUPS_TO, false, x as u8, 0, m.into(), None);
+                asm.vex(&vex::VEXTRACTF128, true, x as u8, 0, SECOND.into(), Some(1));
+                store_low(asm, m.plus(16), SECOND, bytes - 16);
+            } else {
+                store_low(asm, m, x, bytes);
+            }
+        }
+        Instr::WideOp { dst, op, lhs, rhs, ty } => {
+            let IrTy::Wide { single, .. } = ty else { unreachable!("lanes are of floats") };
+            let v = match (op, single) {
+                (BinaryOp::Add, true) => &vex::VADDPS,
+                (BinaryOp::Sub, true) => &vex::VSUBPS,
+                (BinaryOp::Mul, true) => &vex::VMULPS,
+                (BinaryOp::Div, true) => &vex::VDIVPS,
+                (BinaryOp::Add, false) => &vex::VADDPD,
+                (BinaryOp::Sub, false) => &vex::VSUBPD,
+                (BinaryOp::Mul, false) => &vex::VMULPD,
+                (BinaryOp::Div, false) => &vex::VDIVPD,
+                _ => unreachable!("lanes are added, taken away, multiplied and divided"),
+            };
+            let ymm = ty.ymm();
+            let t = result_xmm(vreg_locs[dst]);
+            let a = in_lanes(asm, vreg_locs[lhs], SCRATCH, ymm);
+            asm.vex(v, ymm, t as u8, a as u8, lanes_operand(vreg_locs[rhs]), None);
+            write_lanes(asm, vreg_locs[dst], t, ymm);
+        }
+        Instr::Splat { dst, src, ty } => {
+            let IrTy::Wide { single, .. } = ty else { unreachable!("lanes are of floats") };
+            let ymm = ty.ymm();
+            let t = result_xmm(vreg_locs[dst]);
+            let x = in_xmm(asm, vreg_locs[src], SECOND);
+            match (single, ymm) {
+                (true, _) => asm.vex(&vex::VBROADCASTSS, ymm, t as u8, 0, x.into(), None),
+                (false, true) => asm.vex(&vex::VBROADCASTSD, true, t as u8, 0, x.into(), None),
+                (false, false) => asm.v2(&vex::VMOVDDUP, t, x),
+            }
+            write_lanes(asm, vreg_locs[dst], t, ymm);
+        }
+        Instr::WideMath { dst, op, args, ty } => emit_wide_math(asm, dst, op, args, ty, vreg_locs),
+        Instr::WideSelect { dst, op, args: [lhs, rhs, yes, no], ty } => {
+            let IrTy::Wide { single, .. } = ty else { unreachable!("lanes are of floats") };
+            let ymm = ty.ymm();
+            // The comparison as `Select`'s is made (`in_order`, `predicate`), its mask in `SCRATCH`.
+            let (first, second) = in_order(op, lhs, rhs, vreg_locs);
+            let a = in_lanes(asm, first, SCRATCH, ymm);
+            let v = if single { &vex::VCMPPS } else { &vex::VCMPPD };
+            asm.vex(v, ymm, SCRATCH as u8, a as u8, lanes_operand(second), Some(predicate(op, false)));
+            let t = result_xmm(vreg_locs[dst]);
+            let t = if t == SCRATCH { SECOND } else { t };
+            let n = in_lanes(asm, vreg_locs[no], SECOND, ymm);
+            let blend = if single { &vex::VBLENDVPS } else { &vex::VBLENDVPD };
+            asm.vex(blend, ymm, t as u8, n as u8, lanes_operand(vreg_locs[yes]), Some((SCRATCH as u8) << 4));
+            write_lanes(asm, vreg_locs[dst], t, ymm);
+        }
+        Instr::WideMask { dst, op, lhs, rhs, ty } => {
+            let IrTy::Wide { single, .. } = ty else { unreachable!("lanes are of floats") };
+            let ymm = ty.ymm();
+            let (first, second) = in_order(op, lhs, rhs, vreg_locs);
+            let a = in_lanes(asm, first, SCRATCH, ymm);
+            asm.vex(if single { &vex::VCMPPS } else { &vex::VCMPPD }, ymm, SCRATCH as u8, a as u8, lanes_operand(second), Some(predicate(op, false)));
+            let t = result_reg(vreg_locs[dst]);
+            asm.vex(if single { &vex::VMOVMSKPS } else { &vex::VMOVMSKPD }, ymm, t as u8, 0, SCRATCH.into(), None);
+            finish(asm, vreg_locs[dst], Reg::Rax);
+        }
+        Instr::Shuffle { dst, src, picks, ty } => {
+            let IrTy::Wide { single, .. } = ty else { unreachable!("lanes are of floats") };
+            // What is picked from: a window of at most four elements, in 16 bytes or, of `f64`s
+            // past two, in 32.
+            let from = lanes_of(src);
+            let ymm = ty.ymm() || from.ymm();
+            let t = result_xmm(vreg_locs[dst]);
+            let x = lanes_operand(vreg_locs[src]);
+            if single {
+                let imm = picks.iter().enumerate().fold(0u8, |m, (i, &p)| m | (p & 3) << (2 * i));
+                asm.vex(&vex::VPERMILPS, false, t as u8, 0, x, Some(imm));
+            } else if ymm {
+                let imm = picks.iter().enumerate().fold(0u8, |m, (i, &p)| m | (p & 3) << (2 * i));
+                asm.vex(&vex::VPERMPD, true, t as u8, 0, x, Some(imm));
+            } else {
+                let imm = (picks[0] & 1) | (picks[1] & 1) << 1;
+                asm.vex(&vex::VPERMILPD, false, t as u8, 0, x, Some(imm));
+            }
+            write_lanes(asm, vreg_locs[dst], t, ty.ymm());
+        }
+        _ => unreachable!("not an instruction on lanes"),
+    }
+}
+
+/// Lanes all ones but for their signs, in `x`: what is kept of a float by `abs` and by `max`'s
+/// second step, made with no constant in memory.
+fn rest_mask(asm: &mut Asm, x: Xmm, single: bool, ymm: bool) {
+    asm.vex(&vex::VPCMPEQD, ymm, x as u8, x as u8, x.into(), None);
+    asm.vex(if single { &vex::VPSRLD } else { &vex::VPSRLQ }, ymm, 2, x as u8, x.into(), Some(1));
+}
+
+/// A wide value's lanes copied to `x`.
+fn lanes_into(asm: &mut Asm, x: Xmm, loc: Loc, ymm: bool) {
+    match loc {
+        Loc::Xmm(s) if s == x => {}
+        Loc::Xmm(s) => asm.vex(&vex::VMOVAPS, ymm, x as u8, 0, s.into(), None),
+        Loc::Stack(disp) => asm.vex(&vex::VMOVUPS, ymm, x as u8, 0, Mem::frame(disp).into(), None),
+        _ => unreachable!("lanes are in a register or the frame"),
+    }
+}
+
+/// `std.math`'s instruction `op` on each lane, the same bits as `Math` gives one: the scratch
+/// registers hold the two ways round of `min` and `max`, and their masks.
+fn emit_wide_math(asm: &mut Asm, dst: VReg, op: MathOp, args: [VReg; 3], ty: IrTy, vreg_locs: &[Loc]) {
+    let IrTy::Wide { single, .. } = ty else { unreachable!("lanes are of floats") };
+    let ymm = ty.ymm();
+    let [a, b, c] = args.map(|v| vreg_locs[v]);
+    let t = result_xmm(vreg_locs[dst]);
+    match op {
+        MathOp::Min | MathOp::Max => {
+            let each = match (op == MathOp::Min, single) {
+                (true, true) => &vex::VMINPS,
+                (true, false) => &vex::VMINPD,
+                (false, true) => &vex::VMAXPS,
+                (false, false) => &vex::VMAXPD,
+            };
+            // Each way round, as `Math` does for one (`MathOp::Min`).
+            lanes_into(asm, SECOND, a, ymm);
+            let b_reg = in_lanes(asm, b, SCRATCH, ymm);
+            asm.vex(each, ymm, SCRATCH as u8, b_reg as u8, SECOND.into(), None);
+            asm.vex(each, ymm, SECOND as u8, SECOND as u8, lanes_operand(b), None);
+            if op == MathOp::Min {
+                asm.vex(&vex::VORPS, ymm, t as u8, SECOND as u8, SCRATCH.into(), None);
+            } else if t != SCRATCH {
+                // The sign of both, then the rest of either.
+                asm.vex(&vex::VANDPS, ymm, t as u8, SECOND as u8, SCRATCH.into(), None);
+                asm.vex(&vex::VORPS, ymm, SECOND as u8, SECOND as u8, SCRATCH.into(), None);
+                rest_mask(asm, SCRATCH, single, ymm);
+                asm.vex(&vex::VANDPS, ymm, SECOND as u8, SECOND as u8, SCRATCH.into(), None);
+                asm.vex(&vex::VORPS, ymm, t as u8, t as u8, SECOND.into(), None);
+            } else {
+                // With the result in the frame, its home holds what a third register would.
+                let Loc::Stack(disp) = vreg_locs[dst] else { unreachable!("a result has a register or a home") };
+                let home = Mem::frame(disp);
+                asm.vex(&vex::VMOVUPS_TO, ymm, SCRATCH as u8, 0, home.into(), None);
+                asm.vex(&vex::VANDPS, ymm, SCRATCH as u8, SECOND as u8, SCRATCH.into(), None);
+                asm.vex(&vex::VORPS, ymm, SECOND as u8, SECOND as u8, home.into(), None);
+                asm.vex(&vex::VMOVUPS_TO, ymm, SCRATCH as u8, 0, home.into(), None);
+                rest_mask(asm, SCRATCH, single, ymm);
+                asm.vex(&vex::VANDPS, ymm, SECOND as u8, SECOND as u8, SCRATCH.into(), None);
+                asm.vex(&vex::VORPS, ymm, SECOND as u8, SECOND as u8, home.into(), None);
+                asm.vex(&vex::VMOVUPS_TO, ymm, SECOND as u8, 0, home.into(), None);
+                return;
+            }
+        }
+        MathOp::Sqrt => asm.vex(if single { &vex::VSQRTPS } else { &vex::VSQRTPD }, ymm, t as u8, 0, lanes_operand(a), None),
+        MathOp::Abs => {
+            let m = if t == SCRATCH { SECOND } else { SCRATCH };
+            rest_mask(asm, m, single, ymm);
+            asm.vex(&vex::VANDPS, ymm, t as u8, m as u8, lanes_operand(a), None);
+        }
+        MathOp::Floor | MathOp::Ceil | MathOp::Trunc | MathOp::Even => {
+            let how = match op {
+                MathOp::Floor => vex::round::DOWN,
+                MathOp::Ceil => vex::round::UP,
+                MathOp::Trunc => vex::round::ZERO,
+                _ => vex::round::EVEN,
+            };
+            asm.vex(if single { &vex::VROUNDPS } else { &vex::VROUNDPD }, ymm, t as u8, 0, lanes_operand(a), Some(how));
+        }
+        MathOp::Fma => {
+            // a * b + c with `a` written over, as `Math` does where `a` is in the result's register,
+            // so that of NaNs the same one's bits come out.
+            lanes_into(asm, SECOND, a, ymm);
+            let c_reg = in_lanes(asm, c, SCRATCH, ymm);
+            asm.vex(if single { &vex::VFMADD132PS } else { &vex::VFMADD132PD }, ymm, SECOND as u8, c_reg as u8, lanes_operand(b), None);
+            write_lanes(asm, vreg_locs[dst], SECOND, ymm);
+            return;
+        }
+        _ => unreachable!("{op:?} is not worked on lanes"),
+    }
+    write_lanes(asm, vreg_locs[dst], t, ymm);
+}
+
 fn emit_instr(
     asm: &mut Asm,
     folded_mem: Option<Mem>,
@@ -3036,6 +3505,11 @@ fn emit_instr(
     match ins {
         // Recorded by the caller as a line mark; it has no code.
         Instr::Pos { .. } => {}
+        // Taken out by `crate::wide`; it has no code.
+        Instr::Lanes { .. } | Instr::Below { .. } => {}
+        Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
+            emit_wide(asm, ins, vreg_locs, vreg_types)
+        }
         // Between a comparison and what reads its flags, a 0 is written with no `xor`.
         Instr::ConstInt { dst, val: 0 } if asm.flags.is_some() => match vreg_locs[*dst] {
             Loc::Reg(r) => asm.mov_zero_keep_flags(r),
@@ -3258,12 +3732,21 @@ fn emit_instr(
                 }
             }
         }
-        Instr::MemCopy { dst, src, size } => {
+        Instr::MemCopy { dst, src, size, over } => {
             if *size == 0 {
                 return;
             }
             let (mut to, mut from) = (addr_mem(asm, vreg_locs[*dst], Reg::R10), addr_mem(asm, vreg_locs[*src], Reg::R11));
             let mut left = *size;
+            if *over && left <= READ_FIRST {
+                copy_held(asm, to, from, left);
+                return;
+            }
+            let backwards = over.then(|| {
+                let from_the_back = copy_backwards(asm, to, from, left);
+                (to, from) = (Mem::at(Reg::R10, 0), Mem::at(Reg::R11, 0));
+                from_the_back
+            });
             if left > INLINE_BLOCK_BYTES {
                 // A loop of 32 bytes a step, counted in RCX, then what is left from where it
                 // stopped. (Eight bytes a step made a 208-byte record cost 26 trips round the loop.)
@@ -3292,6 +3775,10 @@ fn emit_instr(
                     asm.store_at(chunk, to.plus(at), Reg::Rax);
                 }
             });
+            if let Some(done) = backwards {
+                let here = asm.pos();
+                asm.patch_rel32(done, here);
+            }
         }
         Instr::MemZero { dst, size } => {
             if *size == 0 {
@@ -3457,6 +3944,7 @@ fn emit_instr(
             ty,
             signed,
         } => match ty {
+            IrTy::Wide { .. } => unreachable!("lanes are worked by `WideOp`"),
             _ if cmp_op_to_cond(*op, *signed).is_some() => match made[*dst] {
                 // The choice does it.
                 Made::Lesser | Made::Greater => {}
@@ -3916,6 +4404,9 @@ fn emit_instr(
             args,
             ret_ty,
         } => {
+            if asm.wide_upper {
+                asm.vzeroupper();
+            }
             load_call_args(asm, args, vreg_locs, false);
             let off = asm.call_rel32();
             internal_calls.push((off, *fn_id));
@@ -3927,6 +4418,9 @@ fn emit_instr(
             args,
             ret_ty,
         } => {
+            if asm.wide_upper {
+                asm.vzeroupper();
+            }
             load_call_args(asm, args, vreg_locs, true);
             let off = if externs[*extern_id].dll == "obj" {
                 // Direct REL32 call resolved across linked COFF .obj files
@@ -3949,6 +4443,9 @@ fn emit_instr(
             ..
         } => {
             let to = callee_reg(asm, vreg_locs[*callee]);
+            if asm.wide_upper {
+                asm.vzeroupper();
+            }
             load_call_args(asm, args, vreg_locs, true);
             asm.call_r(to);
             store_call_ret(asm, *dst, *ret_ty, vreg_locs);
@@ -4076,37 +4573,6 @@ fn emit_instr(
         }
         Instr::Intrinsic { op: Intrinsic::Fault, .. } => unreachable!("a fault is made only for the compile-time interpreter"),
         Instr::Intrinsic { op: Intrinsic::DebugBuild, .. } => unreachable!("`debug_build()` is lowered to a constant"),
-        Instr::Intrinsic { op: Intrinsic::Simd(op), args, .. } => {
-            read_vreg(asm, Reg::Rcx, vreg_locs[args[0]]);
-            read_vreg(asm, Reg::Rdx, vreg_locs[args[1]]);
-            read_vreg(asm, Reg::R8, vreg_locs[args[2]]);
-            let (wide, v) = match op {
-                SimdBinOp::AddF64x2 => (false, &vex::VADDPD),
-                SimdBinOp::SubF64x2 => (false, &vex::VSUBPD),
-                SimdBinOp::MulF64x2 => (false, &vex::VMULPD),
-                SimdBinOp::DivF64x2 => (false, &vex::VDIVPD),
-                SimdBinOp::AddI32x4 => (false, &vex::VPADDD),
-                SimdBinOp::SubI32x4 => (false, &vex::VPSUBD),
-                SimdBinOp::AddF64x4 => (true, &vex::VADDPD),
-                SimdBinOp::SubF64x4 => (true, &vex::VSUBPD),
-                SimdBinOp::MulF64x4 => (true, &vex::VMULPD),
-                SimdBinOp::DivF64x4 => (true, &vex::VDIVPD),
-                SimdBinOp::AddF32x8 => (true, &vex::VADDPS),
-                SimdBinOp::SubF32x8 => (true, &vex::VSUBPS),
-                SimdBinOp::MulF32x8 => (true, &vex::VMULPS),
-                SimdBinOp::DivF32x8 => (true, &vex::VDIVPS),
-                SimdBinOp::AddI32x8 => (true, &vex::VPADDD),
-                SimdBinOp::SubI32x8 => (true, &vex::VPSUBD),
-            };
-            let mem = |r: Reg| Mem::at(r, 0).into();
-            let x = SCRATCH as u8;
-            asm.vex(&vex::VMOVUPS, wide, x, 0, mem(Reg::Rdx), None);
-            asm.vex(v, wide, x, x, mem(Reg::R8), None);
-            asm.vex(&vex::VMOVUPS_TO, wide, x, 0, mem(Reg::Rcx), None);
-            if wide {
-                asm.vzeroupper();
-            }
-        }
     }
 }
 
@@ -4174,6 +4640,7 @@ fn load_register_args(asm: &mut Asm, args: &[(VReg, IrTy)], vreg_locs: &[Loc], f
                 IrTy::I64 => {}
                 IrTy::F32 => asm.vout(&vex::VMOVD_OUT, ARGUMENT_REGS[idx], ARGUMENT_XMMS[idx]),
                 IrTy::F64 => asm.vout(&vex::VMOVQ_OUT, ARGUMENT_REGS[idx], ARGUMENT_XMMS[idx]),
+                IrTy::Wide { .. } => unreachable!("lanes are not passed"),
             }
         }
     }
@@ -4229,6 +4696,7 @@ fn store_call_ret(asm: &mut Asm, dst: Option<VReg>, ret_ty: Option<IrTy>, vreg_l
         match ret_ty.unwrap_or(IrTy::I64) {
             IrTy::I64 => write_vreg(asm, vreg_locs[d], Reg::Rax),
             IrTy::F32 | IrTy::F64 => write_xmm(asm, vreg_locs[d], Xmm::Xmm0),
+            IrTy::Wide { .. } => unreachable!("a call gives no lanes"),
         }
     }
 }

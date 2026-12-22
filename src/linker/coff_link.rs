@@ -1,7 +1,7 @@
 //! Multi-object AMD64 COFF `.obj` parser and PE32+ linker.
 //! Links multiple COFF `.obj` files directly into a standalone Windows PE32+ `.exe`.
 
-use std::collections::{HashMap, HashSet};
+use crate::quick::{HashMap, HashSet};
 
 use crate::types::align_up;
 
@@ -499,8 +499,8 @@ pub fn link_named_coff_objects_as(objects: &[(&str, &[u8])], options: &ObjectLin
 
     // Demand-driven archive extraction: iteratively pull archive members defining any unresolved symbol
     if !archive_pool.is_empty() {
-        let mut defined: HashSet<String> = HashSet::new();
-        let mut referenced: HashSet<String> = HashSet::new();
+        let mut defined: HashSet<String> = HashSet::default();
+        let mut referenced: HashSet<String> = HashSet::default();
         for obj in &parsed {
             for s in obj.defined_external_symbols() {
                 defined.insert(s);
@@ -547,9 +547,9 @@ pub fn link_named_coff_objects_as(objects: &[(&str, &[u8])], options: &ObjectLin
     let mut rdata_align = 16usize;
 
     // Per-object section placement: (obj_idx, sec_num_1based) -> (SecKind, base_offset)
-    let mut sec_map: HashMap<(usize, i16), (SecKind, usize)> = HashMap::new();
+    let mut sec_map: HashMap<(usize, i16), (SecKind, usize)> = HashMap::default();
     // Global defined symbols: name -> (SecKind, offset_in_section, index of the defining object)
-    let mut global_syms: HashMap<String, (SecKind, usize, usize)> = HashMap::new();
+    let mut global_syms: HashMap<String, (SecKind, usize, usize)> = HashMap::default();
     // Names defined by two objects, with the two: (name, first object, second object)
     let mut duplicates: Vec<(String, usize, usize)> = Vec::new();
 
@@ -654,7 +654,7 @@ pub fn link_named_coff_objects_as(objects: &[(&str, &[u8])], options: &ObjectLin
     // it is the program's entry. Which definition was meant cannot be known. Every object made
     // by `--obj` also defines names nothing outside it refers to (`DllMain`, and each function
     // and global under its `m0_` name); two objects sharing such a name is no mistake.
-    let mut used: HashSet<String> = HashSet::new();
+    let mut used: HashSet<String> = HashSet::default();
     used.insert("_start".to_string());
     for obj in &parsed {
         used.extend(obj.referenced_undefined_symbols());
@@ -683,7 +683,7 @@ pub fn link_named_coff_objects_as(objects: &[(&str, &[u8])], options: &ObjectLin
 
     // Collect all DLL imports (`dll!Fn`) referenced by relocations
     let mut dll_order: Vec<String> = Vec::new();
-    let mut dll_funcs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut dll_funcs: HashMap<String, Vec<String>> = HashMap::default();
     for obj in &parsed {
         for sec in &obj.sections {
             for rel in &sec.relocs {
@@ -731,7 +731,7 @@ pub fn link_named_coff_objects_as(objects: &[(&str, &[u8])], options: &ObjectLin
     let mut rdata: Vec<u8> = Vec::new();
     let iat_rva = rdata_rva;
     let mut dll_iat_offsets = Vec::new();
-    let mut import_iat_rva: HashMap<(String, String), u32> = HashMap::new();
+    let mut import_iat_rva: HashMap<(String, String), u32> = HashMap::default();
 
     for dll_name in &dll_order {
         dll_iat_offsets.push(rdata.len());

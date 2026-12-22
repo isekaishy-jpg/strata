@@ -12,7 +12,7 @@ pub struct TypedProgram {
     /// Functions marked `up` in the entry module (exported when building a Windows `.dll`)
     pub dll_exports: Vec<(String, FnId)>,
     /// Functions handed to foreign code as they are.
-    pub handed_out: std::collections::HashSet<FnId>,
+    pub handed_out: crate::quick::HashSet<FnId>,
     /// Non-fatal compiler warnings (e.g. unused local bindings)
     pub warnings: Vec<Diagnostic>,
     /// The file each module was read from, by module number, which is the `file_id` of the
@@ -25,8 +25,16 @@ pub struct TypedProgram {
     pub tests: Vec<TestDecl>,
     /// `std.trace`'s `stop`, through which a `--debug` program stops, when it was loaded.
     pub trace_stop: Option<FnId>,
+    /// Its `stop_from`, the same for a fault.
+    pub trace_stop_from: Option<FnId>,
     /// `std.reflect`'s types, when `type_info` is used: what its descriptions are made of.
     pub reflect: Option<ReflectTypes>,
+    /// Whether the build is a `--debug` one: the value of `debug_build()` in what is still to work out.
+    pub debug_build: bool,
+    /// The fixed values worked out while checking.
+    pub worked: crate::quick::HashMap<GlobalId, std::sync::Arc<crate::comptime::Value>>,
+    /// Those kept from earlier builds.
+    pub kept: std::sync::Arc<crate::comptime::kept::Kept>,
 }
 
 /// The `std.reflect` types a `type_info` description is built from.
@@ -37,9 +45,6 @@ pub struct ReflectTypes {
     pub field: StructId,
     pub variant: StructId,
     pub kind: UnionId,
-    /// A comparison plan's step, and what it does.
-    pub step: StructId,
-    pub op: UnionId,
 }
 
 #[derive(Debug, Clone)]
@@ -65,16 +70,10 @@ pub struct TypedGlobal {
     /// `threadlocal var`: each thread has its own copy (Windows static TLS).
     pub thread_local: bool,
     pub ty: Ty,
-    pub init_int: Option<i64>,
-    pub init_float: Option<f64>,
-    pub init_str: Option<String>,
-    pub init_bytes: Option<Vec<u8>>,
-    /// The words of its first value that are functions' addresses, each as its offset and
-    /// its function: `let TABLE = [one, two]`. The value's own bytes are zero there.
-    pub init_fns: Vec<(usize, FnId)>,
-    /// The strings its first value holds in an array or a record: the offset of each one's
-    /// pointer, and its text. `let NAMES = ["alpha", "beta"]`.
-    pub init_strs: Vec<(usize, String)>,
+    /// Its first value; nothing yet while it is `pending`.
+    pub init: crate::comptime::fixed::Init,
+    /// What gives its first value, while that is not worked out (`crate::comptime::fixed`).
+    pub pending: Option<Box<crate::comptime::fixed::Pending>>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,13 +122,18 @@ pub enum TypedStmt {
         name: String,
         ty: Ty,
         init: TypedExpr,
+        /// Written `let` in the source, so that it is not to change; false for a `var` and for what
+        /// the compiler names itself.
+        fixed: bool,
     },
-    LetTuple {
-        bindings: Vec<(String, Ty, usize)>, // (name, elem_ty, byte_offset)
+    /// `let` or `var` with a pattern that cannot fail; `fixed` for a `let`.
+    LetPattern {
+        pattern: Box<TypedPattern>,
         init: TypedExpr,
+        fixed: bool,
     },
     Assign {
-        target: TypedExpr,
+        target: Box<TypedExpr>,
         op: AssignOp,
         value: TypedExpr,
         /// The source line, for messages about this operation at run time.
@@ -137,13 +141,13 @@ pub enum TypedStmt {
     },
     Expr(TypedExpr),
     If {
-        cond: TypedExpr,
+        cond: Box<TypedExpr>,
         then_block: TypedBlock,
         else_block: Option<TypedBlock>,
     },
     Loop {
         label: Option<String>,
-        kind: TypedLoopKind,
+        kind: Box<TypedLoopKind>,
         body: TypedBlock,
     },
     Match {
@@ -204,9 +208,19 @@ pub type TypedMatchArm = TypedArm<TypedBlock>;
 /// An arm of a `match` expression.
 pub type TypedMatchExprArm = TypedArm<TypedExpr>;
 
+/// A name bound by a pattern: a copy of a part, or for `&name` (`view`) a pointer to it, whose type
+/// `ty` then is.
+#[derive(Debug, Clone)]
+pub struct Binding {
+    pub name: String,
+    pub ty: Ty,
+    pub view: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum TypedPattern {
     Wildcard,
+    Bind(Binding),
     Int(i64),
     Range {
         start: i64,
@@ -217,17 +231,59 @@ pub enum TypedPattern {
     Bool(bool),
     /// `null`, matching a `?T` that holds nothing.
     Null,
-    /// A name, matching a `?T` that holds a value, bound to it: `v => ...`.
-    Value(String, Ty),
-    Variant {
-        union_id: UnionId,
-        tag: i64,
-        bindings: Vec<(String, Ty, usize)>, // (name, ty, payload_offset)
-        /// Patterns inside this one (`Wrap(Inner(v))`): for a value of the variant, its place
-        /// among them, its offset, its type and the pattern it must match.
-        nested: Vec<(usize, usize, Ty, TypedPattern)>,
-    },
+    /// A `?T` that holds a value the pattern matches.
+    Some(Box<TypedPattern>),
+    /// A pointer to what the pattern matches.
+    Through(Box<TypedPattern>),
+    /// A variant of a choice, or a result: 0 is `ok` and 1 `err`.
+    Variant { tag: i64, parts: Vec<TypedPart> },
+    /// A record or a tuple, by its fields.
+    Parts(Vec<TypedPart>),
+    List(Box<TypedList>),
+    Held(Box<Held>),
     Or(Vec<TypedPattern>),
+}
+
+/// One part of a value: its place among them, its offset, and the pattern it must match.
+#[derive(Debug, Clone)]
+pub struct TypedPart {
+    pub index: usize,
+    pub off: usize,
+    pub ty: Ty,
+    /// A bit field: its lowest bit in the unit at `off`, and its width.
+    pub bits: Option<(u8, u8)>,
+    pub pattern: TypedPattern,
+}
+
+/// Items by their places: the first of them, the last, and what is between.
+#[derive(Debug, Clone)]
+pub struct TypedList {
+    pub elem: Ty,
+    /// How many an array has; the length of a slice is read, and a row has none.
+    pub len: Option<usize>,
+    pub front: Vec<TypedPattern>,
+    pub back: Vec<TypedPattern>,
+    /// There may be more than the items written, and the name they have if one is given.
+    pub rest: Option<Option<Binding>>,
+}
+
+/// A part compared by an expression, which reads it by the name `name`.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub name: String,
+    pub ty: Ty,
+    pub test: TypedExpr,
+    /// The text it is compared with and where in it, for a literal.
+    pub text: Option<(String, TextAt)>,
+    /// What is left of the text, and its value.
+    pub rest: Option<(Binding, TypedExpr)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAt {
+    Whole,
+    Start,
+    End,
 }
 
 
@@ -357,8 +413,8 @@ pub enum TypedExprKind {
     Try(Box<TypedExpr>),
     Catch {
         expr: Box<TypedExpr>,
-        err_binding: Option<(String, Ty)>,
-        handler: TypedBlock,
+        err_binding: Option<Box<(String, Ty)>>,
+        handler: Box<TypedBlock>,
     },
     IfExpr {
         cond: Box<TypedExpr>,
@@ -427,10 +483,8 @@ impl TypedStmt {
                 erase_ty(ty);
                 init.erase_distinct();
             }
-            TypedStmt::LetTuple { bindings, init } => {
-                for (_, t, _) in bindings {
-                    erase_ty(t);
-                }
+            TypedStmt::LetPattern { pattern, init, .. } => {
+                pattern.erase_distinct();
                 init.erase_distinct();
             }
             TypedStmt::Assign { target, value, .. } => {
@@ -452,7 +506,7 @@ impl TypedStmt {
                 }
             }
             TypedStmt::Loop { kind, body, .. } => {
-                match kind {
+                match &mut **kind {
                     TypedLoopKind::Infinite => {}
                     TypedLoopKind::While(c) => c.erase_distinct(),
                     TypedLoopKind::Range { start, end, .. } => {
@@ -494,46 +548,107 @@ impl TypedStmt {
 }
 
 impl TypedPattern {
-    /// Every name the pattern binds, those inside nested patterns too.
-    pub fn bound_names(&self) -> Vec<String> {
+    /// Call `f` on this pattern and every one in it, the outer first.
+    pub fn each<'p>(&'p self, f: &mut dyn FnMut(&'p TypedPattern)) {
+        f(self);
         match self {
-            TypedPattern::Value(name, _) => vec![name.clone()],
-            TypedPattern::Variant { bindings, nested, .. } => {
-                let mut out: Vec<String> = bindings.iter().map(|(n, _, _)| n.clone()).collect();
-                for (_, _, _, p) in nested {
-                    out.extend(p.bound_names());
-                }
-                out
-            }
-            TypedPattern::Or(ps) => ps.iter().flat_map(|p| p.bound_names()).collect(),
-            _ => Vec::new(),
+            TypedPattern::Some(p) | TypedPattern::Through(p) => p.each(f),
+            TypedPattern::Variant { parts, .. } | TypedPattern::Parts(parts) => parts.iter().for_each(|x| x.pattern.each(f)),
+            TypedPattern::List(l) => l.front.iter().chain(&l.back).for_each(|p| p.each(f)),
+            TypedPattern::Or(all) => all.iter().for_each(|p| p.each(f)),
+            _ => {}
         }
     }
 
-    /// Whether the pattern matches every value of its type: `_` (a binding is checked as one).
-    pub fn is_wildcard(&self) -> bool {
-        matches!(self, TypedPattern::Wildcard)
+    fn each_mut(&mut self, f: &mut dyn FnMut(&mut TypedPattern)) {
+        f(self);
+        match self {
+            TypedPattern::Some(p) | TypedPattern::Through(p) => p.each_mut(f),
+            TypedPattern::Variant { parts, .. } | TypedPattern::Parts(parts) => parts.iter_mut().for_each(|x| x.pattern.each_mut(f)),
+            TypedPattern::List(l) => l.front.iter_mut().chain(&mut l.back).for_each(|p| p.each_mut(f)),
+            TypedPattern::Or(all) => all.iter_mut().for_each(|p| p.each_mut(f)),
+            _ => {}
+        }
+    }
+
+    /// The names the pattern binds, each once, though every alternative has it.
+    pub fn bindings(&self) -> Vec<&Binding> {
+        let mut out: Vec<&Binding> = Vec::new();
+        self.each(&mut |p| {
+            let b = match p {
+                TypedPattern::Bind(b) => Some(b),
+                TypedPattern::List(l) => l.rest.as_ref().and_then(|r| r.as_ref()),
+                TypedPattern::Held(h) => h.rest.as_ref().map(|r| &r.0),
+                _ => None,
+            };
+            if let Some(b) = b
+                && !out.iter().any(|o| o.name == b.name)
+            {
+                out.push(b);
+            }
+        });
+        out
+    }
+
+    /// Whether it points into what it matches, which must then be matched where it lies.
+    pub fn points_in(&self) -> bool {
+        match self {
+            TypedPattern::Bind(b) => b.view,
+            // What is behind a pointer or a slice has its own place.
+            TypedPattern::Through(_) => false,
+            TypedPattern::List(l) if l.len.is_none() => false,
+            TypedPattern::List(l) => matches!(l.rest, Some(Some(_))) || l.front.iter().chain(&l.back).any(|p| p.points_in()),
+            TypedPattern::Some(p) => p.points_in(),
+            TypedPattern::Variant { parts, .. } | TypedPattern::Parts(parts) => parts.iter().any(|p| p.pattern.points_in()),
+            TypedPattern::Or(all) => all.iter().any(|p| p.points_in()),
+            _ => false,
+        }
+    }
+
+    /// Call `f` on each expression the pattern works out.
+    pub fn exprs<'p>(&'p self, f: &mut dyn FnMut(&'p TypedExpr)) {
+        self.each(&mut |p| {
+            if let TypedPattern::Held(h) = p {
+                f(&h.test);
+                h.rest.iter().for_each(|r| f(&r.1));
+            }
+        });
+    }
+
+    /// Call `f` on each expression the pattern works out, and not on those inside them.
+    pub fn held_mut(&mut self, f: &mut dyn FnMut(&mut TypedExpr)) {
+        self.each_mut(&mut |p| {
+            if let TypedPattern::Held(h) = p {
+                f(&mut h.test);
+                h.rest.iter_mut().for_each(|r| f(&mut r.1));
+            }
+        });
+    }
+
+    pub fn exprs_mut(&mut self, f: &mut dyn FnMut(&mut TypedExpr)) {
+        self.held_mut(&mut |e| e.exprs_mut(f));
     }
 
     pub fn erase_distinct(&mut self) {
-        match self {
-            TypedPattern::Value(_, t) => erase_ty(t),
-            TypedPattern::Variant { bindings, nested, .. } => {
-                for (_, t, _) in bindings {
-                    erase_ty(t);
-                }
-                for (_, _, t, p) in nested {
-                    erase_ty(t);
-                    p.erase_distinct();
+        self.each_mut(&mut |p| match p {
+            TypedPattern::Bind(b) => erase_ty(&mut b.ty),
+            TypedPattern::Variant { parts, .. } | TypedPattern::Parts(parts) => parts.iter_mut().for_each(|x| erase_ty(&mut x.ty)),
+            TypedPattern::List(l) => {
+                erase_ty(&mut l.elem);
+                if let Some(Some(b)) = &mut l.rest {
+                    erase_ty(&mut b.ty);
                 }
             }
-            TypedPattern::Or(ps) => {
-                for p in ps {
-                    p.erase_distinct();
+            TypedPattern::Held(h) => {
+                erase_ty(&mut h.ty);
+                h.test.erase_distinct();
+                if let Some((b, e)) = &mut h.rest {
+                    erase_ty(&mut b.ty);
+                    e.erase_distinct();
                 }
             }
             _ => {}
-        }
+        });
     }
 }
 
@@ -600,7 +715,7 @@ impl TypedExpr {
             }
             K::Catch { expr, err_binding, handler } => {
                 expr.erase_distinct();
-                if let Some((_, t)) = err_binding {
+                if let Some((_, t)) = err_binding.as_deref_mut() {
                     erase_ty(t);
                 }
                 handler.erase_distinct();
@@ -646,7 +761,11 @@ impl TypedBlock {
 impl TypedStmt {
     pub fn exprs_mut(&mut self, f: &mut dyn FnMut(&mut TypedExpr)) {
         match self {
-            TypedStmt::Let { init, .. } | TypedStmt::LetTuple { init, .. } => init.exprs_mut(f),
+            TypedStmt::Let { init, .. } => init.exprs_mut(f),
+            TypedStmt::LetPattern { pattern, init, .. } => {
+                init.exprs_mut(f);
+                pattern.exprs_mut(f);
+            }
             TypedStmt::Assign { target, value, .. } => {
                 target.exprs_mut(f);
                 value.exprs_mut(f);
@@ -666,7 +785,7 @@ impl TypedStmt {
                 }
             }
             TypedStmt::Loop { kind, body, .. } => {
-                match kind {
+                match &mut **kind {
                     TypedLoopKind::Infinite => {}
                     TypedLoopKind::While(c) => c.exprs_mut(f),
                     TypedLoopKind::Range { start, end, .. } => {
@@ -680,6 +799,7 @@ impl TypedStmt {
             TypedStmt::Match { scrutinee, arms } => {
                 scrutinee.exprs_mut(f);
                 for arm in arms {
+                    arm.pattern.exprs_mut(f);
                     if let Some(g) = &mut arm.guard {
                         g.exprs_mut(f);
                     }
@@ -760,6 +880,7 @@ impl TypedExpr {
             K::MatchExpr { scrutinee, arms } => {
                 scrutinee.exprs_mut(f);
                 for arm in arms {
+                    arm.pattern.exprs_mut(f);
                     if let Some(g) = &mut arm.guard {
                         g.exprs_mut(f);
                     }

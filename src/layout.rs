@@ -6,7 +6,8 @@
 //! - `lay_out`: the blocks in the order they are written in: each after those that come to it, a loop's
 //!   together, and what stops the program after everything else.
 
-use std::collections::HashMap;
+use crate::few::Few;
+use crate::quick::{BTreeSet, HashMap};
 
 use crate::choices::ways_on;
 use crate::inline::Stops;
@@ -108,7 +109,7 @@ pub(crate) fn lay_out(f: &mut IrFn, all_stops: &[FnId]) {
         return;
     }
     f.blocks.sort_by_key(|b| b.id);
-    let next: Vec<Vec<BlockId>> = f.blocks.iter().map(|b| ways_on(&b.term)).collect();
+    let next: Vec<Few> = f.blocks.iter().map(|b| ways_on(&b.term)).collect();
     let (before, doms) = reachable_preds_and_doms(f);
     // The loops each block is in, from the one round all the others inward.
     let mut inside: Vec<Vec<BlockId>> = vec![Vec::new(); n];
@@ -142,19 +143,35 @@ pub(crate) fn lay_out(f: &mut IrFn, all_stops: &[FnId]) {
     let mut to_come: Vec<usize> = (0..n).map(|b| before[b].iter().filter(|&&p| !doms.dominates(b, p)).count()).collect();
     let mut order: Vec<BlockId> = Vec::with_capacity(n);
     let mut placed = vec![false; n];
-    let mut ready: Vec<BlockId> = vec![0];
+    // The blocks that may come next, those that end in a stop apart: under each loop they are in, by
+    // its head, and all of them under `ANY`. Loops lie one in another, so a head stands for the loops
+    // round it too.
+    const ANY: BlockId = usize::MAX;
+    let mut ready: HashMap<(bool, BlockId), BTreeSet<BlockId>> = HashMap::default();
+    let within = |b: BlockId| inside[b].iter().copied().chain([ANY]);
+    let is_ready = |ready: &mut HashMap<(bool, BlockId), BTreeSet<BlockId>>, b: BlockId| {
+        for head in within(b) {
+            ready.entry((ends[b], head)).or_default().insert(b);
+        }
+    };
+    is_ready(&mut ready, 0);
     loop {
         let last = order.last().copied();
         // In the innermost loop that has begun and is not done; then one that does not stop the
         // program; then where the last one goes with no question; then the first made.
-        let best = ready.iter().copied().max_by_key(|&b| {
-            let within = last.map_or(0, |l| inside[b].iter().zip(&inside[l]).take_while(|(x, y)| x == y).count());
-            let goes_on = last.is_some_and(|l| next[l][..] == [b]);
-            (!ends[b], within, goes_on, std::cmp::Reverse(b))
+        let round = last.map_or(&[][..], |l| &inside[l][..]);
+        let nearest = [false, true].into_iter().flat_map(|ends| round.iter().rev().copied().chain([ANY]).map(move |head| (ends, head)));
+        let best = nearest.filter_map(|key| ready.get(&key)).find(|of| !of.is_empty()).and_then(|of| match last.map(|l| &next[l][..]) {
+            Some(&[only]) if of.contains(&only) => Some(only),
+            _ => of.first().copied(),
         });
         // Where blocks go round with no one of them first, the first made is.
         let Some(b) = best.or_else(|| (0..n).find(|&b| !placed[b] && doms.reachable(b))) else { break };
-        ready.retain(|&r| r != b);
+        for head in within(b) {
+            if let Some(of) = ready.get_mut(&(ends[b], head)) {
+                of.remove(&b);
+            }
+        }
         placed[b] = true;
         order.push(b);
         for &t in &next[b] {
@@ -162,8 +179,8 @@ pub(crate) fn lay_out(f: &mut IrFn, all_stops: &[FnId]) {
                 continue;
             }
             to_come[t] = to_come[t].saturating_sub(1);
-            if to_come[t] == 0 && !ready.contains(&t) {
-                ready.push(t);
+            if to_come[t] == 0 {
+                is_ready(&mut ready, t);
             }
         }
     }

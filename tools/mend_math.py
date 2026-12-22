@@ -1,4 +1,4 @@
-"""Mends programs for std.math's one name for each operation (MATH.md, decisions 8, 43 and 53).
+"""Mends programs for std.math's one name for each operation (docs/math.md).
 
     python -I tools/mend_math.py FILE_OR_FOLDER...   # .str files, and Strata inside .rs and .md
 
@@ -26,6 +26,7 @@ for n in ("abs", "min", "max", "clamp"):
     RENAME[n + "_i64"] = n
 RENAME.update({"pow_f64": "pow", "pow_f32": "pow", "pow_i64": "ipow",
                "fast_exp": "exp", "fast_ln": "ln", "fast_pow": "pow", "fast_atan2": "atan2",
+               "fast_sin": "sin", "fast_cos": "cos", "fast_tan": "tan",
                "fast_sin_f32": "sin", "fast_cos_f32": "cos", "fast_tan_f32": "tan", "fast_exp_f32": "exp",
                "fast_ln_f32": "ln", "fast_pow_f32": "pow", "fast_atan_f32": "atan", "fast_atan2_f32": "atan2",
                "INF_F32": "INF", "NAN_F32": "NAN", "EPSILON_F32": "epsilon[f32]()", "MAX_F32": "max_of[f32]()",

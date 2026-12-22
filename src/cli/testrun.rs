@@ -3,7 +3,7 @@
 //! time limit, the test running then has failed and the program is started again at the next.
 //! A test that needs it (`TestInfo::isolated`) runs in a process of its own.
 
-use std::collections::VecDeque;
+use crate::quick::VecDeque;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};

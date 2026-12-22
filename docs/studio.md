@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [kit.synth](../kit/synth/README.md)
 
-Playing the synthesizers, the numbered bank, designing a patch, and printing a mix. Written for Strata `v1.8.5`.
+Playing the synthesizers, the numbered bank, designing a patch, and printing a mix. Written for Strata `v1.9.7`.
 
 Start with [Strata Audio Studio](../examples/audio_studio/README.md) for the native Windows editor, factory library, portable projects and render checks.
 

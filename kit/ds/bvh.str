@@ -1,6 +1,9 @@
-//! A 2D bounding volume hierarchy: a binary tree of axis-aligned boxes in one contiguous pool,
-//! each node split at the median along its longer axis, queried for overlaps without recursion.
+//! A 2D bounding volume hierarchy: a tree of axis-aligned boxes in one contiguous pool, up to eight
+//! to a node, split at medians along the longer axis, queried for overlaps without recursion. A
+//! node's eight boxes are tested at once, each bound an `[8]f64`.
 
+use std.bits
+use std.math
 use std.vec
 use std.mem
 test use std.testing
@@ -13,18 +16,20 @@ up type BvhBox = {
     id: i64,
 }
 
+// Up to eight boxes side by side, each around a node below or an item. `count` are used.
 type BvhNode = {
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    left: i64,
-    right: i64,
-    item_id: i64,
+    min_x: [8]f64,
+    min_y: [8]f64,
+    max_x: [8]f64,
+    max_y: [8]f64,
+    // A node's place in the pool, or an item's place among `ids` as `-1 - place`.
+    child: [8]i64,
+    count: i64,
 }
 
 up type Bvh = {
     nodes: vec.Vec[BvhNode],
+    ids: vec.Vec[i64],
     item_count: i64,
     // Boxes read while building: what its tests bound.
     build_reads: i64 = 0,
@@ -35,16 +40,6 @@ up fn BvhBox.overlaps(a: BvhBox, b: BvhBox) -> bool {
         return false
     }
     if a.max_y < b.min_y || b.max_y < a.min_y {
-        return false
-    }
-    return true
-}
-
-fn node_overlaps(n: BvhNode, q: BvhBox) -> bool {
-    if n.max_x < q.min_x || q.max_x < n.min_x {
-        return false
-    }
-    if n.max_y < q.min_y || q.max_y < n.min_y {
         return false
     }
     return true
@@ -89,74 +84,78 @@ fn select_by_axis(arr: ^BvhBox, lo0: i64, hi0: i64, k: i64, axis: i64, reads: *i
     }
 }
 
-fn build_rec(nodes: *vec.Vec[BvhNode], arr: ^BvhBox, lo: i64, hi: i64, reads: *i64) -> i64 {
-    let idx = nodes.len
-    let first = arr[lo]
-    if hi - lo == 1 {
-        nodes.push(BvhNode {
-            min_x: first.min_x,
-            min_y: first.min_y,
-            max_x: first.max_x,
-            max_y: first.max_y,
-            left: -1,
-            right: -1,
-            item_id: first.id,
-        })
-        return idx
-    }
-
-    var min_x = first.min_x
-    var min_y = first.min_y
-    var max_x = first.max_x
-    var max_y = first.max_y
+// The box around `arr[lo..hi]`.
+fn bounds(arr: ^BvhBox, lo: i64, hi: i64, reads: *i64) -> BvhBox {
+    var b = arr[lo]
     reads.* += hi - lo
     loop i in lo + 1..hi {
-        let b = arr[i]
-        if b.min_x < min_x { min_x = b.min_x }
-        if b.min_y < min_y { min_y = b.min_y }
-        if b.max_x > max_x { max_x = b.max_x }
-        if b.max_y > max_y { max_y = b.max_y }
+        let x = &arr[i]
+        if x.min_x < b.min_x { b.min_x = x.min_x }
+        if x.min_y < b.min_y { b.min_y = x.min_y }
+        if x.max_x > b.max_x { b.max_x = x.max_x }
+        if x.max_y > b.max_y { b.max_y = x.max_y }
     }
+    return b
+}
 
-    // Reserve placeholder node before recursing
-    nodes.push(BvhNode {
-        min_x: min_x,
-        min_y: min_y,
-        max_x: max_x,
-        max_y: max_y,
-        left: -1,
-        right: -1,
-        item_id: -1,
-    })
-
-    let axis = if (max_x - min_x) >= (max_y - min_y) { 0 } else { 1 }
-    let mid = lo + (hi - lo) / 2
+// Cut `arr[lo..hi]` into the parts `p0..p1`, whose ends go in `cuts`: at the median along the longer
+// axis, then each side the same way, the parts as near one size as they can be.
+fn cut(arr: ^BvhBox, lo: i64, hi: i64, p0: i64, p1: i64, cuts: *[9]i64, reads: *i64) {
+    cuts[p1] = hi
+    if p1 - p0 == 1 { return }
+    let half = (p1 - p0) / 2
+    let mid = lo + (hi - lo) * half / (p1 - p0)
+    let b = bounds(arr, lo, hi, reads)
+    let axis = if (b.max_x - b.min_x) >= (b.max_y - b.min_y) { 0 } else { 1 }
     select_by_axis(arr, lo, hi, mid, axis, reads)
-    let l_idx = build_rec(nodes, arr, lo, mid, reads)
-    let r_idx = build_rec(nodes, arr, mid, hi, reads)
-    nodes.ptr[idx].left = l_idx
-    nodes.ptr[idx].right = r_idx
-    return idx
+    cut(arr, lo, mid, p0, p0 + half, cuts, reads)
+    cut(arr, mid, hi, p0 + half, p1, cuts, reads)
+}
+
+// A node over `arr[lo..hi]`: eight or fewer are its own items, and more are cut into parts of eight
+// or more, up to eight of them, each a node.
+fn build_rec(nodes: *vec.Vec[BvhNode], arr: ^BvhBox, lo: i64, hi: i64, reads: *i64) -> i64 {
+    let at = nodes.len
+    nodes.push(BvhNode { min_x: [0.0; 8], min_y: [0.0; 8], max_x: [0.0; 8], max_y: [0.0; 8], child: [0; 8], count: 0 })
+    let own = hi - lo <= 8
+    let parts = if own { hi - lo } else { math.min((hi - lo + 7) / 8, 8) }
+    var cuts: [9]i64 = [lo; 9]
+    if !own { cut(arr, lo, hi, 0, parts, &cuts, reads) }
+    loop k in 0..parts {
+        let box = if own { arr[lo + k] } else { bounds(arr, cuts[k], cuts[k + 1], reads) }
+        let child = if own { -1 - (lo + k) } else { build_rec(nodes, arr, cuts[k], cuts[k + 1], reads) }
+        // Asked for again: the pool may have moved while the node below was made.
+        let n = &nodes.ptr[at]
+        n.min_x[k] = box.min_x
+        n.min_y[k] = box.min_y
+        n.max_x[k] = box.max_x
+        n.max_y[k] = box.max_y
+        n.child[k] = child
+        n.count = k + 1
+    }
+    return at
 }
 
 up fn Bvh.build(alloc: mem.Allocator, items: []BvhBox) -> Bvh {
     var nodes = vec.Vec.new[BvhNode](alloc)
+    var ids = vec.Vec.new[i64](alloc)
     if items.len == 0 {
-        return Bvh { nodes: nodes, item_count: 0 }
+        return Bvh { nodes: nodes, ids: ids, item_count: 0 }
     }
     // The boxes are reordered as the tree is built: a copy, so the caller's stay as they were.
     let work = mem.alloc_array[BvhBox](alloc, items.len)
     defer mem.free_array[BvhBox](alloc, work, items.len)
     mem.copy_bytes(work as ^u8, items.ptr as ^u8, items.len * sizeof(BvhBox))
-    // A tree of n leaves has 2n - 1 nodes.
-    nodes.reserve(2 * items.len - 1)
     var reads: i64 = 0
     let _ = build_rec(&nodes, work, 0, items.len, &reads)
-    return Bvh { nodes: nodes, item_count: items.len, build_reads: reads }
+    ids.reserve(items.len)
+    loop i in 0..items.len { ids.push(work[i].id) }
+    return Bvh { nodes: nodes, ids: ids, item_count: items.len, build_reads: reads }
 }
 
 up fn Bvh.free(bvh: *Bvh) {
     bvh.nodes.free()
+    bvh.ids.free()
     bvh.item_count = 0
 }
 
@@ -168,23 +167,24 @@ up fn Bvh.query(bvh: *Bvh, query: BvhBox, out_ids: *vec.Vec[i64]) {
     if bvh.nodes.len == 0 {
         return
     }
-    var stack: [64]i64 = [0; 64]
+    // At most seven wait at each level, and a tree has a level for every eightfold of its boxes.
+    var stack: [256]i64 = [0; 256]
     var sp: i64 = 1
-    stack[0] = 0
     loop sp > 0 {
         sp -= 1
-        let idx = stack[sp]
-        let n = bvh.nodes.ptr[idx]
-        if !node_overlaps(n, query) {
-            continue
-        }
-        if n.left < 0 {
-            out_ids.push(n.item_id)
-        } else {
-            if sp + 2 <= 64 {
-                stack[sp] = n.right
-                stack[sp + 1] = n.left
-                sp += 2
+        let n = &bvh.nodes.ptr[stack[sp]]
+        // A box is passed over where it lies wholly to one side, as `overlaps` has it.
+        let beside = bits.mask(math.lt(n.max_x, query.min_x)) | bits.mask(math.gt(n.min_x, query.max_x))
+        let above = bits.mask(math.lt(n.max_y, query.min_y)) | bits.mask(math.gt(n.min_y, query.max_y))
+        var met = ~(beside | above) & (((1 as u64) << (n.count as u64)) - 1)
+        loop met != 0 {
+            let child = n.child[bits.ctz(met)]
+            met = met & (met - 1)
+            if child < 0 {
+                out_ids.push(bvh.ids.ptr[-1 - child])
+            } else {
+                stack[sp] = child
+                sp += 1
             }
         }
     }
@@ -214,8 +214,8 @@ test "bvh" {
 
     var tree = Bvh.build(&testing.alloc, boxes.slice())
     defer tree.free()
-    // Binary BVH over N leaves always has exactly 2*N - 1 nodes
-    assert(tree.node_count() == 255)
+    // Eight parts of sixteen boxes, each two nodes of eight.
+    assert(tree.node_count() == 1 + 8 + 16)
 
     // Query region and verify 100% match against brute-force scan
     let q = BvhBox { min_x: 150.0, min_y: 200.0, max_x: 450.0, max_y: 500.0, id: 0 }
@@ -263,7 +263,8 @@ test "bug218 bvh builds in n log n and finds what brute force finds" {
     }
     var tree = Bvh.build(&testing.alloc, items[0..n])
     defer tree.free()
-    assert(tree.node_count() == 2 * n - 1)
+    // Every item is in one node, at most eight to each, and the nodes above them are few.
+    assert(tree.node_count() >= n / 8 && tree.node_count() <= n / 3)
     // n log n boxes read (each level of the tree reads each box a few times), where quadratic
     // building read 3.6e9 here.
     var log2n: i64 = 0

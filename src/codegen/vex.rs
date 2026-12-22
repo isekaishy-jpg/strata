@@ -1,7 +1,7 @@
 //! The newer family of instructions (VEX): every float instruction, and the wide ones. Each has a
 //! destination apart from its operands, and reads its last operand from a register or from memory
-//! at any alignment. All float code is written in this family (`MATH.md`, decision 37), which
-//! every processor Strata's programs run on has.
+//! at any alignment. All float code is written in this family, for the moves it
+//! saves, which every processor Strata's programs run on has.
 //!
 //! One table, `ALL`, says how each is encoded. The assembler writes from it and the disassembler
 //! reads by it, so an instruction cannot be written that is not read back.
@@ -197,6 +197,7 @@ table! {
     VMOVSD_TO "vmovsd" 1 3 ANY, 0x11 Store;
     VMOVSS "vmovss" 1 2 ANY, 0x10 Two;
     VMOVSS_TO "vmovss" 1 2 ANY, 0x11 Store;
+    VMOVDDUP "vmovddup" 1 3 ANY, 0x12 Two;
     VMOVQ_IN "vmovq" 1 1 W1, 0x6E MoveIn;
     VMOVD_IN "vmovd" 1 1 W0, 0x6E MoveIn;
     VMOVQ_OUT "vmovq" 1 1 W1, 0x7E MoveOut;
@@ -518,7 +519,7 @@ mod tests {
             assert!(forms.iter().any(|(text, _)| text.split(' ').next() == Some(v.name)), "{} is read as another", v.name);
         }
         let digest = listing.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3));
-        assert_eq!((forms.len(), digest), (1044, 0xA541_D172_48F7_4929), "the forms changed: run `python tools/check/vex.py`");
+        assert_eq!((forms.len(), digest), (1052, 0x1599_1701_49C2_DFF5), "the forms changed: run `python tools/check/vex.py`");
     }
 
     #[test]

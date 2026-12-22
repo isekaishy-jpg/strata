@@ -1,0 +1,451 @@
+//! A function's results kept by what they were worked out from, so that a question asked again is
+//! answered without the work: parsing, layout, path searches, the subproblems of a recursion.
+//!
+//! ```strata
+//! var kept = Memo.new[(str, str), i64](&mem.heap, 1000)     // from two texts to a number
+//! defer kept.free()
+//! let d = kept.of((a, b), distance)                         // distance((a, b)), or what it gave
+//! ```
+//!
+//! - `of(args, work)` gives `work(args)`, worked out only if it is not kept.
+//! - `found(args)` and `keep(args, result)` are its two halves, for work that needs more than its
+//!   arguments, or that stops early.
+//! - `hits` and `misses` count what was asked for and was kept, or was not: few hits, and keeping
+//!   costs more than it saves.
+//! - `each()` walks what is kept, the last used first; `len()`, `clear()` and `free()`.
+//!
+//! The arguments are one value of any type `==` compares, a tuple where there are several. At most
+//! `most` results are kept, the one least lately used going first. A text among the arguments is a
+//! view: it must stay as it is for as long as it is kept. The function must give the same for the same
+//! arguments. Where a result owns memory, `on_drop` is called with each as it goes.
+
+use std.bits
+use std.hash
+use std.mem
+use std.vec
+test use std.testing
+
+/// One result, and what it was worked out from.
+up type Kept[A, R] = {
+    args: A,
+    result: R,
+    // The top half of the arguments' hash.
+    mark: u32,
+    // The ones used just after and just before it, or -1.
+    newer: i32,
+    older: i32,
+}
+
+/// Results of type `R` kept by arguments of type `A`; see the module's description.
+up type Memo[A, R] = {
+    /// How many times a result was asked for and was kept.
+    hits: i64,
+    /// How many times one was asked for and was not.
+    misses: i64,
+    /// Called with each result as it is dropped, replaced or cleared, to give back what it owns.
+    on_drop: ?fn(*A, *R),
+    most: i64,
+    kept: vec.Vec[Kept[A, R]],
+    // A power of two of places, at most half of them taken: 0, or the result's mark above one more
+    // than its number in `kept`.
+    places: vec.Vec[u64],
+    newest: i32,
+    oldest: i32,
+}
+
+/// Nothing kept yet; at most `most` results will be (at least 1), in memory from `alloc`.
+up fn Memo.new[A, R](alloc: mem.Allocator, most: i64) -> Memo[A, R] {
+    return Memo[A, R] {
+        hits: 0,
+        misses: 0,
+        on_drop: null,
+        most: if most < 1 { 1 } else if most > 0x3FFFFFFF { 0x3FFFFFFF } else { most },
+        kept: vec.Vec.new[Kept[A, R]](alloc),
+        places: vec.Vec.new[u64](alloc),
+        newest: -1,
+        oldest: -1,
+    }
+}
+
+// Arguments as the one field of a record, whose `==` takes a `?T` too.
+type One[A] = {
+    args: A,
+}
+
+fn same[A](a: *A, b: *A) -> bool {
+    return (a as *One[A]).* == (b as *One[A]).*
+}
+
+fn mark_of[A](args: *A) -> u32 {
+    return (hash.of(args) >> 32) as u32
+}
+
+// Where the search for a mark starts, among `n` places: by its top bits.
+fn home_of(mark: u32, n: i64) -> i64 {
+    return ((mark as u64) << 32 >> (bits.clz(n as u64) + 1)) as i64
+}
+
+// The number in `kept` of the result for `args`, or -1.
+fn number_of[A, R](self: *Memo[A, R], args: *A, mark: u32) -> i64 {
+    let n = self.places.len
+    if n == 0 {
+        return -1
+    }
+    var i = home_of(mark, n)
+    loop {
+        let p = self.places.ptr[i]
+        if p == 0 {
+            return -1
+        }
+        if (p >> 32) as u32 == mark {
+            let k = (p & 0xFFFFFFFF) as i64 - 1
+            if same(&self.kept.ptr[k].args, args) {
+                return k
+            }
+        }
+        i = (i + 1) & (n - 1)
+    }
+    return -1
+}
+
+fn place[A, R](self: *Memo[A, R], mark: u32, k: i64) {
+    let n = self.places.len
+    var i = home_of(mark, n)
+    loop self.places.ptr[i] != 0 {
+        i = (i + 1) & (n - 1)
+    }
+    self.places.ptr[i] = (mark as u64) << 32 | (k + 1) as u64
+}
+
+// Take result `k` out of the places. Those after it that a search would no longer reach move back
+// into the gap, so none is ever marked as once taken.
+fn unplace[A, R](self: *Memo[A, R], k: i64) {
+    let n = self.places.len
+    let mask = n - 1
+    let own = (self.kept.ptr[k].mark as u64) << 32 | (k + 1) as u64
+    var gap = home_of(self.kept.ptr[k].mark, n)
+    loop self.places.ptr[gap] != own {
+        gap = (gap + 1) & mask
+    }
+    var i = gap
+    loop {
+        i = (i + 1) & mask
+        let p = self.places.ptr[i]
+        if p == 0 {
+            break
+        }
+        let home = home_of((p >> 32) as u32, n)
+        // How far it lies from its home, and how far the gap would be.
+        if ((i - home) & mask) >= ((i - gap) & mask) {
+            self.places.ptr[gap] = p
+            gap = i
+        }
+    }
+    self.places.ptr[gap] = 0
+}
+
+fn unlink[A, R](self: *Memo[A, R], k: i64) {
+    let newer = self.kept.ptr[k].newer
+    let older = self.kept.ptr[k].older
+    if newer < 0 {
+        self.newest = older
+    } else {
+        self.kept.ptr[newer].older = older
+    }
+    if older < 0 {
+        self.oldest = newer
+    } else {
+        self.kept.ptr[older].newer = newer
+    }
+}
+
+fn link_newest[A, R](self: *Memo[A, R], k: i64) {
+    self.kept.ptr[k].newer = -1
+    self.kept.ptr[k].older = self.newest
+    if self.newest < 0 {
+        self.oldest = k as i32
+    } else {
+        self.kept.ptr[self.newest].newer = k as i32
+    }
+    self.newest = k as i32
+}
+
+// Result `k` is the last used.
+fn used[A, R](self: *Memo[A, R], k: i64) {
+    if self.newest as i64 == k {
+        return
+    }
+    unlink(self, k)
+    link_newest(self, k)
+}
+
+fn drop_one[A, R](self: *Memo[A, R], k: i64) {
+    let f = self.on_drop
+    if f != null {
+        f(&self.kept.ptr[k].args, &self.kept.ptr[k].result)
+    }
+}
+
+fn put[A, R](self: *Memo[A, R], args: A, mark: u32, result: R) {
+    var asked = args
+    let there = number_of(self, &asked, mark)
+    if there >= 0 {
+        drop_one(self, there)
+        self.kept.ptr[there].args = args
+        self.kept.ptr[there].result = result
+        used(self, there)
+        return
+    }
+    var k = self.kept.len
+    if k < self.most {
+        self.kept.push(Kept[A, R] { args: args, result: result, mark: mark, newer: -1, older: -1 })
+        if (k + 1) * 2 > self.places.len {
+            let n = if self.places.len == 0 { 16 } else { self.places.len * 2 }
+            self.places.clear()
+            self.places.reserve(n)
+            loop _ in 0..n {
+                self.places.push(0)
+            }
+            loop i in 0..k {
+                place(self, self.kept.ptr[i].mark, i)
+            }
+        }
+    } else {
+        k = self.oldest as i64
+        drop_one(self, k)
+        unplace(self, k)
+        unlink(self, k)
+        self.kept.ptr[k] = Kept[A, R] {
+            args: args,
+            result: result,
+            mark: mark,
+            newer: -1,
+            older: -1,
+        }
+    }
+    place(self, mark, k)
+    link_newest(self, k)
+}
+
+/// What `work` gives for `args`: as it was kept, or worked out now and kept. `work` may itself ask.
+up fn Memo.of[A, R](self: *Memo[A, R], args: A, work: fn(A) -> R) -> R {
+    var asked = args
+    let mark = mark_of(&asked)
+    let k = number_of(self, &asked, mark)
+    if k >= 0 {
+        self.hits += 1
+        used(self, k)
+        return self.kept.ptr[k].result
+    }
+    self.misses += 1
+    let result = work(args)
+    put(self, args, mark, result)
+    return result
+}
+
+/// The result kept for `args`, or `null`. Counted as a hit or a miss, and as a use.
+up fn Memo.found[A, R](self: *Memo[A, R], args: A) -> ?R {
+    var asked = args
+    let k = number_of(self, &asked, mark_of(&asked))
+    if k < 0 {
+        self.misses += 1
+        return null
+    }
+    self.hits += 1
+    used(self, k)
+    return self.kept.ptr[k].result
+}
+
+/// Keep `result` for `args`, in place of one kept for them already.
+up fn Memo.keep[A, R](self: *Memo[A, R], args: A, result: R) {
+    var asked = args
+    put(self, args, mark_of(&asked), result)
+}
+
+/// How many results are kept.
+up fn Memo.len[A, R](self: *Memo[A, R]) -> i64 {
+    return self.kept.len
+}
+
+/// What is kept, as `each` gives it.
+up type Each[A, R] = {
+    memo: *Memo[A, R],
+    at: i32,
+}
+
+/// Each result kept with its arguments, the last used first. Walking uses none of them; nothing may
+/// be asked for or kept meanwhile.
+up fn Memo.each[A, R](self: *Memo[A, R]) -> Each[A, R] {
+    return Each[A, R] { memo: self, at: self.newest }
+}
+
+up fn Each.next[A, R](self: *Each[A, R]) -> ?*Kept[A, R] {
+    if self.at < 0 {
+        return null
+    }
+    let one = &self.memo.kept.ptr[self.at]
+    self.at = one.older
+    return one
+}
+
+/// Drop every result, keeping the memory for more. `hits` and `misses` go on.
+up fn Memo.clear[A, R](self: *Memo[A, R]) {
+    loop k in 0..self.kept.len {
+        drop_one(self, k)
+    }
+    self.kept.clear()
+    self.places.clear()
+    self.newest = -1
+    self.oldest = -1
+}
+
+/// Drop every result and give the memory back.
+up fn Memo.free[A, R](self: *Memo[A, R]) {
+    self.clear()
+    self.kept.free()
+    self.places.free()
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test var WORKED: i64 = 0
+
+test fn squared(n: i64) -> i64 {
+    WORKED += 1
+    return n * n
+}
+
+test fn letters_apart(pair: (str, str)) -> i64 {
+    WORKED += 1
+    var n: i64 = 0
+    loop i in 0..pair.0.len {
+        if i >= pair.1.len || pair.0[i] != pair.1[i] {
+            n += 1
+        }
+    }
+    return n
+}
+
+test "a result is worked out once, and the least lately used goes first" {
+    WORKED = 0
+    var m = Memo.new[i64, i64](&testing.alloc, 3)
+    defer m.free()
+    assert(m.of(2, squared) == 4 && m.of(3, squared) == 9 && m.of(4, squared) == 16)
+    assert(m.of(2, squared) == 4 && WORKED == 3)
+    assert(m.hits == 1 && m.misses == 3 && m.len() == 3)
+    // 3 is the one least lately used.
+    assert(m.of(5, squared) == 25 && m.len() == 3)
+    assert(m.found(3) == null && m.hits == 1 && m.misses == 5)
+    let two = m.found(2)
+    assert(two != null && two == 4 && WORKED == 4)
+    // Walked from the last used: 2, 5, 4.
+    var order: i64 = 0
+    loop one in m.each() {
+        assert(one.result == one.args * one.args)
+        order = order * 10 + one.args
+    }
+    assert(order == 254)
+    m.clear()
+    assert(m.len() == 0 && m.found(2) == null && m.of(2, squared) == 4 && WORKED == 5)
+}
+
+test "arguments go by what they hold" {
+    WORKED = 0
+    var m = Memo.new[(str, str), i64](&testing.alloc, 10)
+    defer m.free()
+    var text: [3]u8 = ['a', 'b', 'd']
+    assert(m.of(("abc", "abd"), letters_apart) == 1)
+    assert(m.of(("abc", text[..] as str), letters_apart) == 1 && WORKED == 1)
+    assert(m.of(("abd", "abc"), letters_apart) == 1 && WORKED == 2)
+    var maybe = Memo.new[?i64, ?i64](&testing.alloc, 10)
+    defer maybe.free()
+    let doubled = fn(n: ?i64) -> ?i64 {
+        return if n == null { null } else { n * 2 }
+    }
+    assert(maybe.of(null, doubled) == null && maybe.of(null, doubled) == null)
+    let ten = maybe.of(5, doubled)
+    assert(ten != null && ten == 10 && maybe.hits == 1 && maybe.misses == 2)
+}
+
+test type Block = {
+    bytes: []u8,
+}
+
+test fn give_back(n: *i64, b: *Block) {
+    WORKED += n.*
+    testing.alloc.free(b.bytes.ptr, b.bytes.len as u64, 1)
+}
+
+test fn block_of(n: i64) -> Block {
+    let p = testing.alloc.alloc(n as u64, 1)
+    if p == null {
+        panic("no memory")
+    }
+    return Block { bytes: p[0..n] }
+}
+
+test "what a result owns is given back as it goes" {
+    WORKED = 0
+    var m = Memo.new[i64, Block](&testing.alloc, 2)
+    m.on_drop = give_back
+    assert(m.of(1, block_of).bytes.len == 1 && m.of(20, block_of).bytes.len == 20)
+    let _ = m.of(300, block_of)
+    assert(WORKED == 1)
+    m.keep(20, block_of(20))
+    assert(WORKED == 21 && m.len() == 2)
+    m.free()
+    assert(WORKED == 341)
+}
+
+test "against a list searched from end to end" {
+    var seed: u64 = 7
+    loop most in 1..40 {
+        var m = Memo.new[i64, i64](&testing.alloc, most)
+        // The model: arguments and results, the last used at the end.
+        var args = vec.Vec.new[i64](&testing.alloc)
+        var results = vec.Vec.new[i64](&testing.alloc)
+        loop turn in 0..1500 {
+            seed = seed *% 6364136223846793005 +% 1442695040888963407
+            let a = ((seed >> 33) % 60) as i64 * 0x100000001
+            var at: i64 = -1
+            loop i in 0..args.len {
+                if args.ptr[i] == a {
+                    at = i
+                }
+            }
+            let got = m.found(a)
+            assert((got != null) == (at >= 0))
+            var r = turn
+            if got != null {
+                assert(got == results.ptr[at])
+                r = got
+            }
+            if at >= 0 {
+                let _ = args.remove(at)
+                let _ = results.remove(at)
+            }
+            if got == null || (seed >> 60) == 0 {
+                r = turn
+                m.keep(a, r)
+                if args.len == most {
+                    let _ = args.remove(0)
+                    let _ = results.remove(0)
+                }
+            }
+            args.push(a)
+            results.push(r)
+            assert(m.len() == args.len)
+        }
+        var i = args.len
+        loop one in m.each() {
+            i -= 1
+            assert(one.args == args.ptr[i] && one.result == results.ptr[i])
+        }
+        assert(i == 0)
+        args.free()
+        results.free()
+        m.free()
+    }
+}

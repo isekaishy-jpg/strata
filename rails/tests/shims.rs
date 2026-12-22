@@ -50,7 +50,7 @@ fn std_sync_runs_its_threads_locks_conditions_events_and_semaphores_on_rails() {
     assert_eq!(code, 0, "{err}");
     // Each test in a run of its own, through the test runner's protocol.
     assert!(err.contains("rails memory: test \"try_lock takes a free mutex and not a held one\" ... ok"), "{err}");
-    assert!(err.contains("rails memory: 6 tests: 6 clean, 0 with findings, 0 failed on their own, 0 not checked to the end"), "{err}");
+    assert!(err.contains("rails memory: 8 tests: 8 clean, 0 with findings, 0 failed on their own, 0 not checked to the end"), "{err}");
 }
 
 const TWO_LOCKS: &str = "use std.sync\n\n\
@@ -91,7 +91,7 @@ const FILES: &str = "use std.fs\nuse std.env\nuse std.io\nuse std.mem\nuse std.t
     \x20   let argv = env.args(&a)\n    loop i in 1..argv.len {\n        io.println(argv.ptr[i])\n    }\n\
     \x20   let path = env.get(\"PATH\", &a) catch { return 9 }\n    io.println(if path == null { \"no PATH\" } else { \"a PATH\" })\n\
     \x20   let _ = fs.write_file(\"note.txt\", \"kept\") catch { return 8 }\n\
-    \x20   let back = fs.read_file(\"note.txt\", &a) catch { return 7 }\n    io.println(back)\n\
+    \x20   let back = fs.read_text(\"note.txt\", &a) catch { return 7 }\n    io.println(back)\n\
     \x20   io.println_i64(time.now_ns() / 1000000000)\n    return 0\n}\n";
 
 #[test]
@@ -131,4 +131,66 @@ fn a_thread_parked_for_ever_stays_parked() {
     let (code, _, err) = rails("sleepinf", "use std.sync\nuse std.atomic\n\nextern \"kernel32.dll\" fn Sleep(ms: u32)\n\ntype Flag = { after: u32 = 0 }\n\nfn parked(p: *u8) -> u32 {\n    let f = p as *Flag\n    Sleep(0xFFFFFFFF)\n    atomic.store(&f.after, 1 as u32, atomic.Order.SeqCst)\n    return 0\n}\n\nup fn main() -> i64 {\n    var f = Flag {}\n    let _ = sync.spawn(parked, &f as *u8)\n    loop i in 0..200 {\n        Sleep(1)\n    }\n    return atomic.load(&f.after, atomic.Order.SeqCst) as i64\n}\n", &["--isolate"]);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("rails memory: the program ended with exit code 0"), "{err}");
+}
+
+/// What `strata-rails` says of a program whose `main` and one thread use a lock and a setup as given.
+fn misuse(name: &str, main: &str, other: &str, how: &str) -> (i32, String) {
+    let src = format!(
+        "use std.sync\n\ntype Both = {{\n    lock: sync.RwLock = sync.RwLock {{}},\n    once: sync.Once = sync.Once {{}},\n    go: sync.Event = sync.Event {{}},\n    n: i64 = 0,\n}}\n\n\
+         fn other(b: *Both) -> u32 {{\n{other}\n    return 0\n}}\n\nup fn main() -> i64 {{\n    var b = Both {{}}\n    let s = &b\n{main}\n    return 0\n}}\n"
+    );
+    let dir = std::env::temp_dir().join(format!("strata_rails_misuse_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("p.str"), src).unwrap();
+    let out = Command::new(RAILS)
+        .args([how, "--exact", "--deny-findings", "p.str"])
+        .current_dir(&dir)
+        .env("STRATA_HOME", home())
+        .env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn a_lock_to_read_and_a_setup_done_once_are_checked_as_they_are_used() {
+    let nothing = "    b.n += 0";
+    for (name, main, other, says) in [
+        ("twice", "    s.lock.lock_read()\n    s.lock.lock_read()", nothing, "takes a lock to read that it already holds to read"),
+        ("upgrade", "    s.lock.lock_read()\n    s.lock.lock()", nothing, "takes a lock to write that it already holds to read"),
+        ("downgrade", "    s.lock.lock()\n    s.lock.lock_read()", nothing, "takes a lock to read that it already holds to write"),
+        ("wrong", "    s.lock.lock()\n    s.lock.unlock_read()", nothing, "releases a lock it does not hold to read"),
+        ("begin", "    let _ = s.once.begin()\n    let _ = s.once.begin()", nothing, "begins a one-time setup it has begun and not finished"),
+        ("finish", "    s.once.finish()", nothing, "finishes a one-time setup it did not begin"),
+        (
+            "never",
+            "    var t = sync.spawn(other, &b)\n    s.go.wait()\n    let _ = s.once.begin()",
+            "    let _ = b.once.begin()\n    b.go.set()",
+            "waits for a setup thread 8 is to finish",
+        ),
+        (
+            "reader",
+            "    var t = sync.spawn(other, &b)\n    s.go.wait()\n    s.lock.lock()",
+            "    b.lock.lock_read()\n    b.go.set()",
+            "waits for a lock thread 8 holds to read",
+        ),
+    ] {
+        let (code, err) = misuse(name, main, other, "--memory");
+        assert!(code == 3 && err.contains(says), "{name}: {code}\n{err}");
+    }
+    // Two that write while they hold it only to read, and two that hold it to write.
+    let both = |take: &str, give: &str| {
+        let work = |b: &str| format!("    {b}.lock.{take}()\n    {b}.n += 1\n    {b}.lock.{give}()");
+        misuse(take, &format!("    var t = sync.spawn(other, &b)\n{}\n    t.join()", work("s")), &work("b"), "--threads")
+    };
+    let (code, err) = both("lock_read", "unlock_read");
+    assert!(code == 3 && err.contains("race"), "{code}\n{err}");
+    let (code, err) = both("lock", "unlock");
+    assert_eq!(code, 0, "{err}");
+    // What a setup wrote is seen by who finds it done.
+    let set = |b: &str| format!("    if {b}.once.begin() {{\n        {b}.n = 5\n        {b}.once.finish()\n    }}\n    assert({b}.n == 5)");
+    let (code, err) = misuse("setup", &format!("    var t = sync.spawn(other, &b)\n{}\n    t.join()", set("s")), &set("b"), "--threads");
+    assert_eq!(code, 0, "{err}");
 }

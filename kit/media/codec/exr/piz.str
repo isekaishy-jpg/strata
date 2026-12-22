@@ -1,0 +1,102 @@
+//! PIZ: the numbers that occur are renumbered without gaps, turned into a wavelet, and Huffman coded.
+use std.bin
+use std.math
+use std.mem
+use kit.media.codec.exr.block.Block
+use kit.media.codec.exr.huffman
+
+/// Two numbers back from their mean and difference. `narrow` when all are below 2 to the 14th.
+fn part(p: ^u16, a: i64, b: i64, narrow: bool) {
+    let l = p[a] as i64
+    let h = p[b] as i64
+    if narrow {
+        let s = (h as i16) as i64
+        let x = (l as i16) as i64 + (s & 1) + (s >> 1)
+        p[a] = (x & 65535) as u16
+        p[b] = ((x - s) & 65535) as u16
+    } else {
+        let y = (l - (h >> 1)) & 65535
+        p[b] = y as u16
+        p[a] = ((h + y - 32768) & 65535) as u16
+    }
+}
+
+/// Undo the wavelet of `w` by `h` numbers that are `dx` and `dy` apart.
+fn unwave(p: ^u16, w: i64, dx: i64, h: i64, dy: i64, narrow: bool) {
+    let n = math.min(w, h)
+    var two: i64 = 1
+    loop two <= n { two *= 2 }
+    two /= 2
+    var one = two / 2
+    loop one >= 1 {
+        var y: i64 = 0
+        loop y + two <= h {
+            var x: i64 = 0
+            let row = y * dy
+            loop x + two <= w {
+                let a = row + x * dx
+                let b = a + one * dx
+                let c = a + one * dy
+                let d = c + one * dx
+                part(p, a, c, narrow)
+                part(p, b, d, narrow)
+                part(p, a, b, narrow)
+                part(p, c, d, narrow)
+                x += two
+            }
+            if (w & one) != 0 { part(p, row + x * dx, row + x * dx + one * dy, narrow) }
+            y += two
+        }
+        if (h & one) != 0 {
+            var x: i64 = 0
+            loop x + two <= w {
+                part(p, y * dy + x * dx, y * dy + (x + one) * dx, narrow)
+                x += two
+            }
+        }
+        two = one
+        one /= 2
+    }
+}
+
+up fn expand(b: []u8, k: *Block, out: ^u8) -> bool {
+    let count = k.offset(k.count) * k.lines / 2
+    if b.len < 8 { return false }
+    let low = b[0] as i64 | (b[1] as i64 << 8)
+    let high = b[2] as i64 | (b[3] as i64 << 8)
+    let kept = if low <= high { high - low + 1 } else { 0 }
+    if high >= 8192 || low >= 8192 || 8 + kept > b.len { return false }
+    // Which numbers occur, a bit for each. Zero always counts.
+    let back = mem.alloc_bytes(&mem.heap, 65536 * 2) as ^u16
+    defer mem.heap.free(back as ^u8, 65536 * 2, 8)
+    mem.zero_bytes(back as ^u8, 65536 * 2)
+    var many: i64 = 1
+    loop i in 0..kept {
+        loop j in 0..8 {
+            let v = (low + i) * 8 + j
+            if v > 0 && ((b[4 + i] as i64 >> j) & 1) != 0 {
+                back[many] = v as u16
+                many += 1
+            }
+        }
+    }
+    let size = bin.at[u32](b, 4 + kept)
+    if size == null || size as i64 > b.len - 8 - kept { return false }
+    let work = mem.alloc_bytes(&mem.heap, count * 2 + 8) as ^u16
+    defer mem.heap.free(work as ^u8, (count * 2 + 8) as u64, 8)
+    if !huffman.decode(b[8 + kept..8 + kept + size as i64], work, count) { return false }
+    // Channel by channel here, and row by row outside. A longer number is two short ones.
+    var at: i64 = 0
+    let stride = k.offset(k.count)
+    loop c in 0..k.count {
+        let each = k.bytes(c) / 2
+        loop j in 0..each { unwave(^work[at + j], k.width, each, k.lines, k.width * each, many - 1 < 16384) }
+        let row = k.width * each
+        loop y in 0..k.lines {
+            let to = ^out[y * stride + k.offset(c)] as ^u16
+            loop x in 0..row { to[x] = back[work[at + y * row + x] as i64] }
+        }
+        at += row * k.lines
+    }
+    return true
+}

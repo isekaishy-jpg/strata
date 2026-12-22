@@ -3,10 +3,10 @@
 //! value. At the bottom of `std`, importing nothing, so any module can read a description;
 //! `std.fmt` writes values through them (`fmt.write_any`).
 //!
-//! `eq[T](a, b)` and `hash[T](a)` compare and hash any value by its type's plan, agreeing by
-//! construction: equal values hash alike. Slices and text go by their contents, pointers by
-//! their address, floats by their value (`0.0` equals `-0.0`, a NaN nothing); padding is left
-//! out. `==` and `!=` on records, tuples, arrays and choices call `eq`.
+//! A description costs a program its data and each value read through one a look or two, so it is
+//! for what must take values of any type at run time, as printing does. What a type has of its own
+//! needs none: `==`, a choice's `name()`, `text()`, `parse`, `from` and `count`, and `std.hash`'s
+//! `of` are written by the compiler for each type.
 
 /// What kind of type a `TypeInfo` describes.
 up type Kind =
@@ -39,36 +39,12 @@ up type Field = {
     bit_width: i64,
 }
 
-/// What one step of a comparison plan compares, and hashes.
-up type Op =
-    | Bytes
-    | Float
-    | Slice
-    | Array
-    | Optional
-    | Choice
-    | Refused
-
-/// One step of a type's comparison plan, on the `len` bytes at `offset`. `Bytes` takes the bytes
-/// as they are: 1, 2, 4 or 8 of them, or a longer run. `Float` takes a float by its value, so
-/// `0.0` and `-0.0` are alike. `Slice` takes a slice by its contents, `Array` an array element by
-/// element, `Optional` whether it holds a value and then the value, and `Choice` the tag and then
-/// the variant's plan, each by the description `info`. `Refused` marks what cannot be compared:
-/// an overlay or an interface.
-up type Step = {
-    op: Op,
-    offset: i64,
-    len: i64,
-    info: ?*TypeInfo,
-}
-
-/// One variant of a choice or an error union (`ok`, tag 0, and `err`, tag 1), with the plan for
-/// its values, by their offsets from the start of the choice.
+/// One variant of a choice or an error union (`ok`, tag 0, and `err`, tag 1), the offsets of its
+/// values from the start of the choice.
 up type Variant = {
     name: str,
     tag: i64,
     fields: []Field,
-    plan: []Step,
 }
 
 /// A type, described when compiling: read-only data in the program. `elem` is a pointer's,
@@ -76,12 +52,8 @@ up type Variant = {
 /// choice's or error union's tag, at the start; `flag_at` where an optional's byte saying
 /// whether there is a value sits, or -1 for `?*T` and `?fn`, which are null for nothing.
 /// A distinct type is described as its base is, under its own name, with `base` its base's
-/// description; `base` is null for any other. `str` is `[]u8`: a description cannot tell them
-/// apart; binary data that should not be read as text is a distinct type.
-///
-/// `plan` is how a value is compared and hashed, written once for the type: its fields flattened,
-/// padding left out, adjacent bytes taken together, and a step of its own for what bytes alone
-/// get wrong. A type is `plain` when its plan is one run over all its bytes.
+/// description; `base` is null for any other. `str` is one, made from `[]u8`: a value is text
+/// (`Any.text`) when its type is `str` or made from it, and a `[]u8` is a slice of numbers.
 up type TypeInfo = {
     kind: Kind,
     name: str,
@@ -90,14 +62,17 @@ up type TypeInfo = {
     align: i64,
     fields: []Field,
     variants: []Variant,
+    // Where the variants' tags have gaps: for each number from `least_tag` on, the place of the
+    // variant with that tag, counted from 1, or 0. Empty where the tags count on from the first,
+    // and where they lie too far apart for a table.
+    least_tag: i64,
+    places: []u16,
     elem: ?*TypeInfo,
     len: i64,
     tag_size: i64,
     // Whether the tag is read as a signed number (a choice with negative values).
     tag_signed: bool,
     flag_at: i64,
-    plan: []Step,
-    plain: bool,
 }
 
 /// A value of any type, seen through its description: `reflect.of(&x)`.
@@ -162,24 +137,39 @@ up fn Any.target(a: Any) -> ?Any {
     return null
 }
 
+// The tag of the choice or error union at `p`.
+fn tag_at(p: *u8, info: *TypeInfo) -> i64 {
+    let signed = info.tag_signed
+    if info.tag_size == 1 { return if signed { (p as *i8).* as i64 } else { p.* as i64 } }
+    if info.tag_size == 2 { return if signed { (p as *i16).* as i64 } else { (p as *u16).* as i64 } }
+    if info.tag_size == 4 { return if signed { (p as *i32).* as i64 } else { (p as *u32).* as i64 } }
+    return (p as *i64).*
+}
+
+// The variant with `tag`: by its place where the tags count on from the first, as they do unless
+// the declaration gives numbers with gaps; by the table of places where they have some; and by
+// looking for it where they lie too far apart to have one.
+fn variant_tagged(info: *TypeInfo, tag: i64) -> ?*Variant {
+    let all = info.variants
+    if all.len == 0 { return null }
+    let place = tag -% all[0].tag
+    if place >= 0 && place < all.len && all[place].tag == tag { return &all[place] }
+    if info.places.len > 0 {
+        let from = tag -% info.least_tag
+        if from < 0 || from >= info.places.len { return null }
+        let found = info.places[from] as i64
+        return if found == 0 { null } else { &all[found - 1] }
+    }
+    loop i in 0..all.len {
+        if all[i].tag == tag { return &all[i] }
+    }
+    return null
+}
+
 /// The variant a choice or error union holds, or `null` for anything else.
 up fn Any.variant(a: Any) -> ?*Variant {
     if a.info.kind != Kind.Choice && a.info.kind != Kind.ErrorUnion { return null }
-    var tag: i64 = 0
-    let signed = a.info.tag_signed
-    if a.info.tag_size == 1 {
-        tag = if signed { (a.ptr as *i8).* as i64 } else { a.ptr.* as i64 }
-    } else if a.info.tag_size == 2 {
-        tag = if signed { (a.ptr as *i16).* as i64 } else { (a.ptr as *u16).* as i64 }
-    } else if a.info.tag_size == 4 {
-        tag = if signed { (a.ptr as *i32).* as i64 } else { (a.ptr as *u32).* as i64 }
-    } else {
-        tag = (a.ptr as *i64).*
-    }
-    loop i in 0..a.info.variants.len {
-        if a.info.variants[i].tag == tag { return &a.info.variants[i] }
-    }
-    return null
+    return variant_tagged(a.info, tag_at(a.ptr, a.info))
 }
 
 /// An integer, `bool` or (by its code) character's value, widened to `i64`: a `u64` above the
@@ -208,11 +198,14 @@ up fn Any.bool(a: Any) -> ?bool {
     return a.ptr.* != 0
 }
 
-/// A `str` (or `[]u8`) as text, or `null` for anything else.
+/// The text of a `str`, or of a type made from one, and `null` for anything else.
 up fn Any.text(a: Any) -> ?str {
-    let elem = a.info.elem
-    if a.info.kind != Kind.Slice || elem == null || elem.kind != Kind.Uint || elem.size != 1 { return null }
-    return (a.ptr as *str).*
+    var info: ?*TypeInfo = a.info
+    loop info != null {
+        if info == type_info(str) { return (a.ptr as *str).* }
+        info = info.base
+    }
+    return null
 }
 
 /// The value of the bit field `f` of record `a`, sign-extended for a signed field.
@@ -231,349 +224,35 @@ up fn bit_field(a: Any, f: *Field) -> i64 {
 }
 
 // ---------------------------------------------------------------------------------
-// Equality and hashing, by the plans
+// What the compiler's comparisons call
 // ---------------------------------------------------------------------------------
 
-// The `len` (1, 2, 4 or 8) bytes at `p`, as a number.
-fn read_width(p: *u8, len: i64) -> u64 {
-    if len == 8 { return (p as *u64).* }
-    if len == 4 { return (p as *u32).* as u64 }
-    if len == 2 { return (p as *u16).* as u64 }
-    return p.* as u64
-}
-
-// Whether the `n` bytes at `a` and at `b` are the same, eight at a time.
+// Whether the `n` bytes at `a` and at `b` are the same: the one loop that compares bytes. Eight at
+// a time, then the last eight, which overlap those before them; the same by fours and by twos
+// where there are fewer than eight, or than four. x86-64 reads a word at any address.
 fn same_bytes(a: *u8, b: *u8, n: i64) -> bool {
-    var i: i64 = 0
-    loop i + 8 <= n {
-        if (at(a, i) as *u64).* != (at(b, i) as *u64).* { return false }
-        i += 8
-    }
-    loop i < n {
-        if at(a, i).* != at(b, i).* { return false }
-        i += 1
-    }
-    return true
-}
-
-// The tag of the choice or error union at `p`.
-fn tag_at(p: *u8, info: *TypeInfo) -> i64 {
-    let signed = info.tag_signed
-    if info.tag_size == 1 { return if signed { (p as *i8).* as i64 } else { p.* as i64 } }
-    if info.tag_size == 2 { return if signed { (p as *i16).* as i64 } else { (p as *u16).* as i64 } }
-    if info.tag_size == 4 { return if signed { (p as *i32).* as i64 } else { (p as *u32).* as i64 } }
-    return (p as *i64).*
-}
-
-fn variant_tagged(info: *TypeInfo, tag: i64) -> ?*Variant {
-    loop i in 0..info.variants.len {
-        if info.variants[i].tag == tag { return &info.variants[i] }
-    }
-    return null
-}
-
-// Whether the optional at `p` holds a value.
-fn present(p: *u8, info: *TypeInfo) -> bool {
-    return at(p, info.flag_at).* != 0
-}
-
-// Whether the slice step `s` is of plain elements (text is), and their size.
-fn plain_elems(s: *Step) -> bool {
-    let info = s.info
-    if info == null { return false }
-    let elem = info.elem
-    return elem != null && elem.plain
-}
-
-fn elem_size(s: *Step) -> i64 {
-    let info = s.info
-    if info == null { return 0 }
-    let elem = info.elem
-    return if elem == null { 0 } else { elem.size }
-}
-
-// Comparing a value and comparing its elements call each other.
-snode comparing {
-    fn eq_items(info: *TypeInfo, a: *u8, b: *u8, n: i64) -> bool {
-        if info.plain { return same_bytes(a, b, n * info.size) }
-        loop i in 0..n {
-            if !eq_plan(info.plan, at(a, i * info.size), at(b, i * info.size)) { return false }
+    if n >= 8 {
+        let last = n - 8
+        var i: i64 = 0
+        // Four words a step, their differences taken together (M350).
+        loop i + 32 <= n {
+            let p = at(a, i) as ^u64
+            let q = at(b, i) as ^u64
+            if ((p[0] ^ q[0]) | (p[1] ^ q[1]) | (p[2] ^ q[2]) | (p[3] ^ q[3])) != 0 { return false }
+            i += 32
         }
-        return true
-    }
-
-    fn eq_plan(plan: []Step, a: *u8, b: *u8) -> bool {
-        loop k in 0..plan.len {
-            let s = &plan[k]
-            let x = at(a, s.offset)
-            let y = at(b, s.offset)
-            let op = s.op
-            if op == Op.Bytes {
-                if s.len <= 8 {
-                    if read_width(x, s.len) != read_width(y, s.len) { return false }
-                } else if !same_bytes(x, y, s.len) {
-                    return false
-                }
-                continue
-            }
-            if op == Op.Float {
-                let same = if s.len == 4 { (x as *f32).* == (y as *f32).* } else { (x as *f64).* == (y as *f64).* }
-                if !same { return false }
-                continue
-            }
-            let info = s.info
-            if info == null { return false }
-            let elem = info.elem
-            if op == Op.Slice {
-                let n = (at(x, 8) as *i64).*
-                if n != (at(y, 8) as *i64).* || elem == null { return false }
-                if n > 0 && !eq_items(elem, (x as *u64).* as *u8, (y as *u64).* as *u8, n) { return false }
-            } else if op == Op.Array {
-                if elem == null || !eq_items(elem, x, y, info.len) { return false }
-            } else if op == Op.Optional {
-                let has = present(x, info)
-                if has != present(y, info) || elem == null { return false }
-                if has && !eq_items(elem, x, y, 1) { return false }
-            } else if op == Op.Choice {
-                let tag = tag_at(x, info)
-                if tag != tag_at(y, info) { return false }
-                let v = variant_tagged(info, tag)
-                if v != null && !eq_plan(v.plan, x, y) { return false }
-            } else {
-                // What cannot be compared is refused when compiling: never here.
-                return false
-            }
+        loop i < last {
+            if (at(a, i) as *u64).* != (at(b, i) as *u64).* { return false }
+            i += 8
         }
-        return true
+        return (at(a, last) as *u64).* == (at(b, last) as *u64).*
     }
+    if n >= 4 { return (a as *u32).* == (b as *u32).* && (at(a, n - 4) as *u32).* == (at(b, n - 4) as *u32).* }
+    if n >= 2 { return (a as *u16).* == (b as *u16).* && (at(a, n - 2) as *u16).* == (at(b, n - 2) as *u16).* }
+    return n == 0 || a.* == b.*
 }
 
-/// Whether `a.*` and `b.*` are equal, by `T`'s plan: what `==` on a record, tuple, array or
-/// choice calls. An overlay, an interface, or anything holding one, is refused when compiling.
-up fn eq[T](a: *T, b: *T) -> bool {
-    let t = type_info(T)
-    let x = a as *u8
-    let y = b as *u8
-    if t.plain && t.size > 64 { return same_bytes(x, y, t.size) }
-    // Walked here, where `T` is known: the optimizer folds the plan, a constant, and unrolls the
-    // loop, so each step of 8 bytes or fewer becomes one comparison.
-    let plan = t.plan
-    loop k in 0..plan.len {
-        let s = &plan[k]
-        let p = at(x, s.offset)
-        let q = at(y, s.offset)
-        // Each width written out, so that once the plan is constant one load and compare is left.
-        if s.op == Op.Bytes && s.len == 8 {
-            if (p as *u64).* != (q as *u64).* { return false }
-        } else if s.op == Op.Bytes && s.len == 4 {
-            if (p as *u32).* != (q as *u32).* { return false }
-        } else if s.op == Op.Bytes && s.len == 2 {
-            if (p as *u16).* != (q as *u16).* { return false }
-        } else if s.op == Op.Bytes && s.len == 1 {
-            if p.* != q.* { return false }
-        } else if s.op == Op.Slice && plain_elems(s) {
-            // Text, and any slice of plain elements: the lengths, then the bytes.
-            let n = (at(p, 8) as *i64).*
-            if n != (at(q, 8) as *i64).* { return false }
-            if !same_bytes((p as *u64).* as *u8, (q as *u64).* as *u8, n * elem_size(s)) { return false }
-        } else if !eq_plan(plan[k..k + 1], x, y) {
-            return false
-        }
-    }
-    return true
-}
-
-// A word mixed into a hash as FxHash mixes one: rotate, combine, multiply.
-let HASH_K: u64 = 0x517C_C1B7_2722_0A95
-
-fn mix(h: u64, v: u64) -> u64 {
-    return (((h << 5) | (h >> 59)) ^ v) *% HASH_K
-}
-
-// The `n` bytes at `p`, eight at a time, the last few in one word.
-fn hash_bytes(h: u64, p: *u8, n: i64) -> u64 {
-    var acc = h
-    var i: i64 = 0
-    loop i + 8 <= n {
-        acc = mix(acc, (at(p, i) as *u64).*)
-        i += 8
-    }
-    if i < n {
-        var last: u64 = 0
-        var shift: u64 = 0
-        loop i < n {
-            last = last | ((at(p, i).* as u64) << shift)
-            shift += 8
-            i += 1
-        }
-        acc = mix(acc, last)
-    }
-    return acc
-}
-
-// Hashing a value and hashing its elements call each other.
-snode hashing {
-    fn hash_items(h: u64, info: *TypeInfo, p: *u8, n: i64) -> u64 {
-        if info.plain { return hash_bytes(h, p, n * info.size) }
-        var acc = h
-        loop i in 0..n {
-            acc = hash_plan(acc, info.plan, at(p, i * info.size))
-        }
-        return acc
-    }
-
-    fn hash_plan(h: u64, plan: []Step, p: *u8) -> u64 {
-        var acc = h
-        loop k in 0..plan.len {
-            let s = &plan[k]
-            let x = at(p, s.offset)
-            let op = s.op
-            if op == Op.Bytes {
-                acc = if s.len <= 8 { mix(acc, read_width(x, s.len)) } else { hash_bytes(acc, x, s.len) }
-                continue
-            }
-            if op == Op.Float {
-                // Equal floats hash alike: `-0.0` as `0.0`; and every NaN as the one NaN
-                // (MATH.md, decision 7), though no NaN is equal to anything.
-                if s.len == 4 {
-                    let v = (x as *f32).*
-                    let w: u64 = if v != v { 0x7FC00000 } else { (x as *u32).* as u64 }
-                    acc = mix(acc, if v == 0.0 { 0 } else { w })
-                } else {
-                    let v = (x as *f64).*
-                    let w: u64 = if v != v { 0x7FF8000000000000 } else { (x as *u64).* }
-                    acc = mix(acc, if v == 0.0 { 0 } else { w })
-                }
-                continue
-            }
-            let info = s.info
-            if info == null { continue }
-            let elem = info.elem
-            if op == Op.Slice {
-                let n = (at(x, 8) as *i64).*
-                acc = mix(acc, n as u64)
-                if n > 0 && elem != null { acc = hash_items(acc, elem, (x as *u64).* as *u8, n) }
-            } else if op == Op.Array {
-                if elem != null { acc = hash_items(acc, elem, x, info.len) }
-            } else if op == Op.Optional {
-                let has = present(x, info)
-                acc = mix(acc, if has { 1 } else { 0 })
-                if has && elem != null { acc = hash_items(acc, elem, x, 1) }
-            } else if op == Op.Choice {
-                let tag = tag_at(x, info)
-                acc = mix(acc, tag as u64)
-                let v = variant_tagged(info, tag)
-                if v != null { acc = hash_plan(acc, v.plan, x) }
-            }
-        }
-        return acc
-    }
-}
-
-/// `a.*`'s hash, by `T`'s plan: equal values (by `eq`) hash alike. Spread over all 64 bits, so a
-/// table may take the low ones.
-up fn hash[T](a: *T) -> u64 {
-    let t = type_info(T)
-    let x = a as *u8
-    var h: u64 = 0
-    if t.plain && t.size > 64 {
-        h = hash_bytes(0, x, t.size)
-    } else {
-        // As `eq` walks it: each step of 8 bytes or fewer is one mix once unrolled.
-        let plan = t.plan
-        loop k in 0..plan.len {
-            let s = &plan[k]
-            let p = at(x, s.offset)
-            if s.op == Op.Bytes && s.len == 8 {
-                h = mix(h, (p as *u64).*)
-            } else if s.op == Op.Bytes && s.len == 4 {
-                h = mix(h, (p as *u32).* as u64)
-            } else if s.op == Op.Bytes && s.len == 2 {
-                h = mix(h, (p as *u16).* as u64)
-            } else if s.op == Op.Bytes && s.len == 1 {
-                h = mix(h, p.* as u64)
-            } else if s.op == Op.Slice && plain_elems(s) {
-                let n = (at(p, 8) as *i64).*
-                h = hash_bytes(mix(h, n as u64), (p as *u64).* as *u8, n * elem_size(s))
-            } else {
-                h = hash_plan(h, plan[k..k + 1], x)
-            }
-        }
-    }
-    // MurmurHash3's finish.
-    h = h ^ (h >> 33)
-    h = h *% 0xFF51_AFD7_ED55_8CCD
-    h = h ^ (h >> 33)
-    h = h *% 0xC4CE_B9FE_1A85_EC53
-    return h ^ (h >> 33)
-}
-
-// =================================================================================
-// Tests
-// =================================================================================
-
-test type Rec = { a: i64, b: u8, s: str, c: i32, d: i32 }
-
-test type Shape =
-    | Circle(f64)
-    | Pair(i32, str)
-    | Nothing
-
-test type Holder = { shapes: [20]Shape, maybe: ?i32, f: f32 }
-
-test "eq goes by contents and leaves padding out, and equal values hash alike" {
-    var text: [5]u8 = ['h', 'e', 'l', 'l', 'o']
-    var x = Rec { a: 1, b: 2, s: "hello", c: 3, d: 4 }
-    var y = Rec { a: 1, b: 2, s: text[0..5], c: 3, d: 4 }
-    // Bytes of padding no field holds, different in the two.
-    at((&y) as *u8, 9).* = 77
-    assert(eq(&x, &y))
-    assert(hash(&x) == hash(&y))
-    y.c = 5
-    assert(!eq(&x, &y))
-    y.c = 3
-    text[0] = 'j'
-    assert(!eq(&x, &y))
-    assert(hash(&x) != hash(&y))
-}
-
-test "floats by value, pointers by address" {
-    var a = 0.0
-    var b = -0.0
-    assert(eq(&a, &b) && hash(&a) == hash(&b))
-    let zero = a
-    var nan = zero / zero
-    assert(!eq(&nan, &nan))
-    var n: i64 = 1
-    var m: i64 = 1
-    var p = &n
-    var q = &n
-    var r = &m
-    assert(eq(&p, &q) && !eq(&p, &r))
-}
-
-test "choices by tag, then the values of the variant" {
-    var text: [2]u8 = ['h', 'i']
-    var a = Shape.Pair(7, "hi")
-    var b = Shape.Pair(7, text[0..2])
-    assert(eq(&a, &b) && hash(&a) == hash(&b))
-    var c = Shape.Pair(8, "hi")
-    var d = Shape.Circle(1.5)
-    var e = Shape.Nothing
-    var f = Shape.Nothing
-    assert(!eq(&a, &c) && !eq(&a, &d) && eq(&e, &f))
-}
-
-test "optionals, and arrays too long to write out" {
-    var g = Holder { shapes: [Shape.Nothing; 20], maybe: null, f: 1.5 }
-    var h = Holder { shapes: [Shape.Nothing; 20], maybe: null, f: 1.5 }
-    assert(type_info(Holder).plan.len == 3)
-    assert(eq(&g, &h) && hash(&g) == hash(&h))
-    h.shapes[19] = Shape.Circle(2.0)
-    assert(!eq(&g, &h))
-    h.shapes[19] = Shape.Nothing
-    h.maybe = 0
-    assert(!eq(&g, &h))
-    g.maybe = 0
-    assert(eq(&g, &h) && hash(&g) == hash(&h))
+/// Whether `a` and `b` have the same length and the same bytes: what `==` on two texts calls.
+up fn same_text(a: str, b: str) -> bool {
+    return a.len == b.len && same_bytes(a.ptr as *u8, b.ptr as *u8, a.len)
 }

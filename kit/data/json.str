@@ -1,11 +1,13 @@
 //! JSON (RFC 8259): a parser that keeps strings without escapes as views into the text, and a
-//! writer, compact or indented. Numbers are integers that fit an `i64`; anything else is refused.
+//! writer, compact or indented. `parse` takes integers that fit an `i64` and refuses any other
+//! number; `parse_real` also takes fractions and exponents, as `f64`.
 //! A parsed document lives in the allocator given to `parse`, typically an arena.
 
 use std.fmt
 use std.mem
 use std.vec
 use std.str as sutil
+use std.num
 test use std.str
 test use std.env
 test use std.testing
@@ -28,12 +30,14 @@ up type JsonVal =
     | Str(str)
     | Arr([]*JsonVal)
     | Obj([]str, []*JsonVal)
+    | Float(f64)
 
 type Parser = {
     src: str,
     pos: i64,
     arena: mem.Allocator,
     depth: i64,
+    real: bool = false,
 }
 
 fn skip_ws(p: *Parser) {
@@ -190,7 +194,7 @@ fn parse_string_slice(p: *Parser) -> str ! JsonErr {
         }
     }
     out[n] = 0
-    return ok(out[0..n])
+    return ok(out[0..n] as str)
 }
 
 /// A JSON number. This parser keeps integers only, as i64: a fraction, an exponent, a
@@ -225,6 +229,42 @@ fn parse_int(p: *Parser) -> i64 ! JsonErr {
     return ok(if neg { (0 -% acc) as i64 } else { acc as i64 })
 }
 
+/// A number of any JSON form. One written as an integer that fits an `i64` stays an integer.
+fn parse_number(p: *Parser) -> *JsonVal ! JsonErr {
+    let start = p.pos
+    var i = p.pos
+    if i < p.src.len && p.src[i] == '-' { i += 1 }
+    let whole = i
+    loop i < p.src.len && p.src[i] >= '0' && p.src[i] <= '9' { i += 1 }
+    if i == whole || (p.src[whole] == '0' && i > whole + 1) { return err(JsonErr.InvalidNumber) }
+    var integer = true
+    if i < p.src.len && p.src[i] == '.' {
+        integer = false
+        i += 1
+        let from = i
+        loop i < p.src.len && p.src[i] >= '0' && p.src[i] <= '9' { i += 1 }
+        if i == from { return err(JsonErr.InvalidNumber) }
+    }
+    if i < p.src.len && (p.src[i] == 'e' || p.src[i] == 'E') {
+        integer = false
+        i += 1
+        if i < p.src.len && (p.src[i] == '+' || p.src[i] == '-') { i += 1 }
+        let from = i
+        loop i < p.src.len && p.src[i] >= '0' && p.src[i] <= '9' { i += 1 }
+        if i == from { return err(JsonErr.InvalidNumber) }
+    }
+    if integer {
+        var fits = true
+        let n = p.parse_int() catch { fits = false 0 }
+        if fits { return ok(alloc_val(p.arena, JsonVal.Int(n))) }
+    }
+    let x = num.parse_f64(p.src[start..i]) catch { return err(JsonErr.InvalidNumber) }
+    // A number past the largest `f64` is refused, not made infinite.
+    if x - x != 0.0 { return err(JsonErr.InvalidNumber) }
+    p.pos = i
+    return ok(alloc_val(p.arena, JsonVal.Float(x)))
+}
+
 fn parse_value(p: *Parser) -> *JsonVal ! JsonErr {
     p.skip_ws()
     if p.pos >= p.src.len {
@@ -239,21 +279,22 @@ fn parse_value(p: *Parser) -> *JsonVal ! JsonErr {
     }
     // Number
     if c == '-' || (c >= '0' && c <= '9') {
+        if p.real { return p.parse_number() }
         let n = try p.parse_int()
         return ok(alloc_val(p.arena, JsonVal.Int(n)))
     }
     // true
-    if c == 't' && p.pos + 4 <= p.src.len && sutil.eq(p.src[p.pos..(p.pos + 4)], "true") {
+    if c == 't' && p.pos + 4 <= p.src.len && p.src[p.pos..(p.pos + 4)] == "true" {
         p.pos += 4
         return ok(alloc_val(p.arena, JsonVal.Bool(true)))
     }
     // false
-    if c == 'f' && p.pos + 5 <= p.src.len && sutil.eq(p.src[p.pos..(p.pos + 5)], "false") {
+    if c == 'f' && p.pos + 5 <= p.src.len && p.src[p.pos..(p.pos + 5)] == "false" {
         p.pos += 5
         return ok(alloc_val(p.arena, JsonVal.Bool(false)))
     }
     // null
-    if c == 'n' && p.pos + 4 <= p.src.len && sutil.eq(p.src[p.pos..(p.pos + 4)], "null") {
+    if c == 'n' && p.pos + 4 <= p.src.len && p.src[p.pos..(p.pos + 4)] == "null" {
         p.pos += 4
         return ok(alloc_val(p.arena, JsonVal.Null))
     }
@@ -353,8 +394,8 @@ fn parse_value(p: *Parser) -> *JsonVal ! JsonErr {
     return err(JsonErr.UnexpectedChar)
 }
 
-up fn parse(src: str, arena: mem.Allocator) -> *JsonVal ! JsonErr {
-    var p = Parser { src: src, pos: 0, arena: arena, depth: 0 }
+fn document(src: str, arena: mem.Allocator, real: bool) -> *JsonVal ! JsonErr {
+    var p = Parser { src: src, pos: 0, arena: arena, depth: 0, real: real }
     let v = try p.parse_value()
     // A document is one value; anything but white space after it is an error.
     p.skip_ws()
@@ -364,6 +405,15 @@ up fn parse(src: str, arena: mem.Allocator) -> *JsonVal ! JsonErr {
     return ok(v)
 }
 
+up fn parse(src: str, arena: mem.Allocator) -> *JsonVal ! JsonErr {
+    return document(src, arena, false)
+}
+
+/// As `parse`, and numbers with a fraction or an exponent, or too large for an `i64`, are `Float`.
+up fn parse_real(src: str, arena: mem.Allocator) -> *JsonVal ! JsonErr {
+    return document(src, arena, true)
+}
+
 up fn obj_get(v: ?*JsonVal, key: str) -> ?*JsonVal {
     if v == null {
         return null
@@ -371,7 +421,7 @@ up fn obj_get(v: ?*JsonVal, key: str) -> ?*JsonVal {
     match v.* {
         JsonVal.Obj(keys, vals) => {
             loop i in 0..keys.len {
-                if sutil.eq(keys[i], key) {
+                if keys[i] == key {
                     return vals[i]
                 }
             }
@@ -399,6 +449,18 @@ up fn as_i64(v: ?*JsonVal) -> ?i64 {
     }
     match v.* {
         JsonVal.Int(n) => { return n }
+        _ => { return null }
+    }
+}
+
+/// The number of an integer or a float value, or null when `v` is missing or not a number.
+up fn as_f64(v: ?*JsonVal) -> ?f64 {
+    if v == null {
+        return null
+    }
+    match v.* {
+        JsonVal.Int(n) => { return n as f64 }
+        JsonVal.Float(x) => { return x }
         _ => { return null }
     }
 }
@@ -577,6 +639,19 @@ up fn JsonWriter.val_i64(w: *JsonWriter, n: i64) {
     w.need_comma = true
 }
 
+/// The shortest digits that read back as `x`. JSON has no infinity and no NaN: they are `null`.
+up fn JsonWriter.val_f64(w: *JsonWriter, x: f64) {
+    if x - x != 0.0 {
+        w.val_null()
+        return
+    }
+    w.begin_item()
+    var digits: [num.FORMAT_MAX]u8 = [0; num.FORMAT_MAX]
+    // As `-0` it would read back as the integer 0.
+    w.sb.push_str(if x == 0.0 && 1.0 / x < 0.0 { "-0.0" } else { num.format_f64(x, digits[..]) })
+    w.need_comma = true
+}
+
 up fn JsonWriter.val_str(w: *JsonWriter, s: str) {
     w.begin_item()
     write_escaped_str(&w.sb, s)
@@ -593,6 +668,7 @@ up fn JsonWriter.write_val(w: *JsonWriter, v: ?*JsonVal) {
         JsonVal.Null => w.val_null()
         JsonVal.Bool(b) => w.val_bool(b)
         JsonVal.Int(n) => w.val_i64(n)
+        JsonVal.Float(x) => w.val_f64(x)
         JsonVal.Str(s) => w.val_str(s)
         JsonVal.Arr(items) => {
             w.arr_begin()
@@ -618,7 +694,7 @@ fn copy_to_arena(s: str, arena: mem.Allocator) -> str {
         mem.copy_bytes(dst, s.ptr, s.len)
     }
     dst[s.len] = 0
-    return dst[0..s.len]
+    return dst[0..s.len] as str
 }
 
 /// Serialize a `*JsonVal` tree to a compact JSON string allocated in `arena`.
@@ -640,6 +716,34 @@ up fn stringify_pretty(v: *JsonVal, indent_spaces: i64, arena: mem.Allocator) ->
 // =================================================================================
 // Tests
 // =================================================================================
+
+test "parse_real takes every number JSON has, and parse still only integers" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let text = "[1.5,-0.25,1e3,2E-2,-0.0,7,9223372036854775807,9223372036854775808]"
+    let want: [8]f64 = [1.5, -0.25, 1000.0, 0.02, 0.0, 7.0, 9223372036854775807.0, 9223372036854775808.0]
+    let v = parse_real(text, &arena) catch { panic("parse_real") }
+    match v.* {
+        JsonVal.Arr(items) => {
+            assert(items.len == 8)
+            loop i in 0..8 {
+                let x = as_f64(items[i])
+                assert(x != null && x == want[i])
+                assert((as_i64(items[i]) != null) == (i == 5 || i == 6))
+            }
+        }
+        _ => panic("not an array")
+    }
+    let again = parse_real(stringify(v, &arena), &arena) catch { panic("again") }
+    assert(stringify(again, &arena) == stringify(v, &arena))
+    let bad: [9]str = ["1.", ".5", "01", "01.5", "1e", "1e+", "-", "1e999", "+1"]
+    loop i in 0..bad.len {
+        _ = parse_real(bad[i], &arena) catch { continue }
+        panic("a wrong number was taken")
+    }
+    _ = parse("1.5", &arena) catch { return }
+    panic("parse took a fraction")
+}
 
 test "json serializer and roundtrip" {
     // 1. Compact JsonWriter with nested objects, arrays, empty containers, and all types
@@ -670,13 +774,13 @@ test "json serializer and roundtrip" {
 
     let compact = w.as_str()
     let expected = "{\"lang\":\"strata\",\"ver\":120,\"fast\":true,\"none\":null,\"nums\":[-1,0,42],\"empty_arr\":[],\"empty_obj\":{}}"
-    assert(sutil.eq(compact, expected))
+    assert(compact == expected)
 
     // 2. RFC 8259 string escaping (quotes, backslash, newline, tab, backspace, formfeed, control byte)
     var esc = JsonWriter.new(&testing.alloc)
     defer esc.free()
     esc.val_str("a\"b\\c\nd\te\x08f\x0cg\x01")
-    assert(sutil.eq(esc.as_str(), "\"a\\\"b\\\\c\\nd\\te\\bf\\fg\\u0001\""))
+    assert(esc.as_str() == "\"a\\\"b\\\\c\\nd\\te\\bf\\fg\\u0001\"")
 
     // 3. Pretty-printing + parse/stringify round-trip
     var arena = mem.Arena.pages(65536)
@@ -684,7 +788,7 @@ test "json serializer and roundtrip" {
     let parsed = parse(compact, &arena) catch { assert(false)
     return }
     let re_compact = stringify(parsed, &arena)
-    assert(sutil.eq(re_compact, expected))
+    assert(re_compact == expected)
 
     let pretty = stringify_pretty(parsed, 2, &arena)
     let reparsed = parse(pretty, &arena) catch { assert(false)
@@ -692,10 +796,10 @@ test "json serializer and roundtrip" {
     let lang = as_str(obj_get(reparsed, "lang"))
     let ver = as_i64(obj_get(reparsed, "ver"))
     let fast = as_bool(obj_get(reparsed, "fast"))
-    assert(lang != null && sutil.eq(lang, "strata"))
+    assert(lang != null && lang == "strata")
     assert(ver != null && ver == 120)
     assert(fast != null && fast)
-    assert(sutil.eq(stringify(reparsed, &arena), expected))
+    assert(stringify(reparsed, &arena) == expected)
 }
 
 test "json zero copy parser" {
@@ -725,7 +829,7 @@ test "json zero copy parser" {
         _ => {}
     }
 
-    assert(sutil.eq(lang, "Strata") && ver == 5 && ok_flag && sum == 20)
+    assert(lang == "Strata" && ver == 5 && ok_flag && sum == 20)
 }
 
 // What the tests print, kept to be compared with what they should print.
@@ -755,7 +859,7 @@ test fn out_i64(n: i64) {
         if v == 0 { break }
     }
     if n < 0 { out("-") }
-    out(digits[k..20])
+    out(digits[k..20] as str)
 }
 
 test fn outln_i64(n: i64) {
@@ -763,20 +867,11 @@ test fn outln_i64(n: i64) {
     out("\n")
 }
 
-// Whether `a` and `b` are the same text.
-test fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
 // What was printed since the last call.
 test fn printed() -> str {
     let s = printed_bytes[0..printed_len]
     printed_len = 0
-    return s
+    return s as str
 }
 
 test fn show(doc: str, arena: *mem.Arena) {
@@ -796,7 +891,7 @@ test "bug111 json strings are written escaped" {
     defer arena.destroy()
     var a = env.args(&arena)
     let which = if 2 >= 2 { "esc" } else { "esc" }
-    if sutil.eq(which, "esc") {
+    if which == "esc" {
         let doc = "{\"k\":\"a\\nb \\u00e9 \\\"q\\\"\"}"
         let root = parse(doc, &arena) catch { assert(false)
         return }
@@ -811,7 +906,7 @@ test "bug111 json strings are written escaped" {
         outln(stringify(root, &arena))
         outln("expected       : the input document again (same value)")
     }
-    if sutil.eq(which, "trail") {
+    if which == "trail" {
         show("1.5", &arena)
         show("1e5", &arena)
         show("[1] x", &arena)
@@ -820,14 +915,14 @@ test "bug111 json strings are written escaped" {
         show("01", &arena)
         outln("expected: 1.5 / 1e5 are numbers this parser has no type for, the rest are invalid JSON; none is the value printed")
     }
-    if sutil.eq(which, "big") {
+    if which == "big" {
         show("9223372036854775807", &arena)
         show("9223372036854775808", &arena)
         show("123456789012345678901234567890", &arena)
         show("-9223372036854775808", &arena)
         outln("expected: InvalidNumber for the 2nd and 3rd, -9223372036854775808 for the 4th")
     }
-    if sutil.eq(which, "deep") {
+    if which == "deep" {
         let n = if 2 >= 3 { sutil.parse_i64("") catch { 100000 } } else { 100000 }
         let buf = mem.alloc_bytes(&arena, 2 * n)
         loop i in 0..n {
@@ -837,7 +932,7 @@ test "bug111 json strings are written escaped" {
         out("parsing ")
         out_i64(n)
         outln(" nested arrays ...")
-        let root = parse(buf[0..(2 * n)], &arena) catch {
+        let root = parse(buf[0..(2 * n)] as str, &arena) catch {
             outln("error")
             return
         }
@@ -864,7 +959,7 @@ test fn occurrences_json_trail(h: str, n: str) -> i64 {
     var i: i64 = 0
     loop {
         if i + n.len > h.len { break }
-        if str.eq(h[i..i + n.len], n) {
+        if h[i..i + n.len] == n {
             count += 1
             i += n.len
         } else {
@@ -879,7 +974,7 @@ test "bug112 json refuses text after a value" {
     defer arena.destroy()
     var a = env.args(&arena)
     let which = if 2 >= 2 { "trail" } else { "esc" }
-    if sutil.eq(which, "esc") {
+    if which == "esc" {
         let doc = "{\"k\":\"a\\nb \\u00e9 \\\"q\\\"\"}"
         let root = parse(doc, &arena) catch { assert(false)
         return }
@@ -894,7 +989,7 @@ test "bug112 json refuses text after a value" {
         outln(stringify(root, &arena))
         outln("expected       : the input document again (same value)")
     }
-    if sutil.eq(which, "trail") {
+    if which == "trail" {
         show_9("1.5", &arena)
         show_9("1e5", &arena)
         show_9("[1] x", &arena)
@@ -903,14 +998,14 @@ test "bug112 json refuses text after a value" {
         show_9("01", &arena)
         outln("expected: 1.5 / 1e5 are numbers this parser has no type for, the rest are invalid JSON; none is the value printed")
     }
-    if sutil.eq(which, "big") {
+    if which == "big" {
         show_9("9223372036854775807", &arena)
         show_9("9223372036854775808", &arena)
         show_9("123456789012345678901234567890", &arena)
         show_9("-9223372036854775808", &arena)
         outln("expected: InvalidNumber for the 2nd and 3rd, -9223372036854775808 for the 4th")
     }
-    if sutil.eq(which, "deep") {
+    if which == "deep" {
         let n = if 2 >= 3 { sutil.parse_i64("") catch { 100000 } } else { 100000 }
         let buf = mem.alloc_bytes(&arena, 2 * n)
         loop i in 0..n {
@@ -920,7 +1015,7 @@ test "bug112 json refuses text after a value" {
         out("parsing ")
         out_i64(n)
         outln(" nested arrays ...")
-        let root = parse(buf[0..(2 * n)], &arena) catch {
+        let root = parse(buf[0..(2 * n)] as str, &arena) catch {
             outln("error")
             return
         }
@@ -947,7 +1042,7 @@ test "bug113 json numbers past i64" {
     defer arena.destroy()
     var a = env.args(&arena)
     let which = if 2 >= 2 { "big" } else { "esc" }
-    if sutil.eq(which, "esc") {
+    if which == "esc" {
         let doc = "{\"k\":\"a\\nb \\u00e9 \\\"q\\\"\"}"
         let root = parse(doc, &arena) catch { assert(false)
         return }
@@ -962,7 +1057,7 @@ test "bug113 json numbers past i64" {
         outln(stringify(root, &arena))
         outln("expected       : the input document again (same value)")
     }
-    if sutil.eq(which, "trail") {
+    if which == "trail" {
         show_11("1.5", &arena)
         show_11("1e5", &arena)
         show_11("[1] x", &arena)
@@ -971,14 +1066,14 @@ test "bug113 json numbers past i64" {
         show_11("01", &arena)
         outln("expected: 1.5 / 1e5 are numbers this parser has no type for, the rest are invalid JSON; none is the value printed")
     }
-    if sutil.eq(which, "big") {
+    if which == "big" {
         show_11("9223372036854775807", &arena)
         show_11("9223372036854775808", &arena)
         show_11("123456789012345678901234567890", &arena)
         show_11("-9223372036854775808", &arena)
         outln("expected: InvalidNumber for the 2nd and 3rd, -9223372036854775808 for the 4th")
     }
-    if sutil.eq(which, "deep") {
+    if which == "deep" {
         let n = if 2 >= 3 { sutil.parse_i64("") catch { 100000 } } else { 100000 }
         let buf = mem.alloc_bytes(&arena, 2 * n)
         loop i in 0..n {
@@ -988,7 +1083,7 @@ test "bug113 json numbers past i64" {
         out("parsing ")
         out_i64(n)
         outln(" nested arrays ...")
-        let root = parse(buf[0..(2 * n)], &arena) catch {
+        let root = parse(buf[0..(2 * n)] as str, &arena) catch {
             outln("error")
             return
         }
@@ -1016,7 +1111,7 @@ test "bug114 json nested too deep is an error" {
     defer arena.destroy()
     var a = env.args(&arena)
     let which = if 3 >= 2 { "deep" } else { "esc" }
-    if sutil.eq(which, "esc") {
+    if which == "esc" {
         let doc = "{\"k\":\"a\\nb \\u00e9 \\\"q\\\"\"}"
         let root = parse(doc, &arena) catch { assert(false)
         return }
@@ -1031,7 +1126,7 @@ test "bug114 json nested too deep is an error" {
         outln(stringify(root, &arena))
         outln("expected       : the input document again (same value)")
     }
-    if sutil.eq(which, "trail") {
+    if which == "trail" {
         show_12("1.5", &arena)
         show_12("1e5", &arena)
         show_12("[1] x", &arena)
@@ -1040,14 +1135,14 @@ test "bug114 json nested too deep is an error" {
         show_12("01", &arena)
         outln("expected: 1.5 / 1e5 are numbers this parser has no type for, the rest are invalid JSON; none is the value printed")
     }
-    if sutil.eq(which, "big") {
+    if which == "big" {
         show_12("9223372036854775807", &arena)
         show_12("9223372036854775808", &arena)
         show_12("123456789012345678901234567890", &arena)
         show_12("-9223372036854775808", &arena)
         outln("expected: InvalidNumber for the 2nd and 3rd, -9223372036854775808 for the 4th")
     }
-    if sutil.eq(which, "deep") {
+    if which == "deep" {
         let n = if 3 >= 3 { sutil.parse_i64("100000") catch { 100000 } } else { 100000 }
         let buf = mem.alloc_bytes(&arena, 2 * n)
         loop i in 0..n {
@@ -1057,7 +1152,7 @@ test "bug114 json nested too deep is an error" {
         out("parsing ")
         out_i64(n)
         outln(" nested arrays ...")
-        let root = parse(buf[0..(2 * n)], &arena) catch {
+        let root = parse(buf[0..(2 * n)] as str, &arena) catch {
             outln("error")
             return
         }

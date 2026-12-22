@@ -9,7 +9,7 @@
 //! contents' hashes: such a test is not run again while the program and those files are
 //! unchanged. Only passes are kept, as Go and Bazel do; `--no-cache` uses neither cache.
 
-use std::collections::HashMap;
+use crate::quick::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -69,37 +69,6 @@ fn cache_dir() -> PathBuf {
 const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 60 * 60);
 const LOOKED_AT_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-/// Remove from `dir` the programs, and what is kept beside them, that no run has used for
-/// `kept_for`: a file moved, renamed or deleted left its program there for good, and so did
-/// every `strata test -` (BUG 343). A program's files share the name up to its first dot, and
-/// the newest of them says when it was last used: `test_program` marks a program it takes from
-/// the cache. Looked through once in `every`, which a file in the folder keeps the time of.
-fn prune(dir: &Path, kept_for: std::time::Duration, every: std::time::Duration) {
-    const STAMP: &str = "pruned";
-    let now = std::time::SystemTime::now();
-    let age = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok().map(|at| now.duration_since(at).unwrap_or_default());
-    let stamp = dir.join(STAMP);
-    if age(&stamp).is_some_and(|since| since < every) || fs::write(&stamp, b"").is_err() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    let mut youngest: HashMap<String, std::time::Duration> = HashMap::new();
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        let Some(since) = age(&path).filter(|_| name != STAMP && path.is_file()) else { continue };
-        let program = name.split('.').next().unwrap_or_default().to_string();
-        youngest.entry(program.clone()).and_modify(|least| *least = (*least).min(since)).or_insert(since);
-        files.push((program, path));
-    }
-    for (program, path) in files {
-        if youngest[&program] > kept_for {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 /// A fresh path for a program kept nowhere.
 fn temporary_path(input: &Path) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -125,7 +94,7 @@ pub(super) fn test_program(input: &Path, request: &BuildRequest, cache: bool) ->
     let entry = crate::locate::identity(&request.entry).unwrap_or_else(|_| request.entry.clone());
     let slot = content_hash(format!("{}|{}|{:?}", entry.display(), request.checks, request.product).as_bytes());
     let dir = cache_dir();
-    prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
+    fresh::prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("test");
     let exe = dir.join(format!("{stem}-{slot:016x}.exe"));
     let tests_path = exe.with_extension("tests");
@@ -244,7 +213,7 @@ pub(super) struct Passes {
 /// For each of `tests`, how many before it have its name: with the name, what a test is known by
 /// in the record of passes.
 pub(super) fn same_name_before(tests: &[TestInfo]) -> Vec<usize> {
-    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let mut seen: HashMap<&str, usize> = HashMap::default();
     tests
         .iter()
         .map(|t| {
@@ -273,7 +242,7 @@ impl Passes {
     /// The passes recorded for `program`, or for its `mutant` when that is not 0; none for another
     /// program or with no record.
     pub fn read(program: &TestProgram, mutant: u64) -> Passes {
-        let mut tests = HashMap::new();
+        let mut tests = HashMap::default();
         if let Ok(text) = fs::read_to_string(program.passes_path(mutant)) {
             let mut lines = text.lines();
             if lines.next() == Some(format!("strata-passed {:016x}", program.program).as_str()) {
@@ -297,7 +266,7 @@ impl Passes {
 
     /// No passes: for a run that keeps none.
     pub fn read_none() -> Passes {
-        Passes { tests: HashMap::new() }
+        Passes { tests: HashMap::default() }
     }
 
     /// Whether the test `name`, the one with `nth` of its name before it, passed and the files
@@ -362,16 +331,23 @@ mod tests {
         }
         aged("kept-02.tests", 1);
         aged("new-03.exe", 0);
-        prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
+        fresh::prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
         let mut left: Vec<String> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["kept-02.exe", "kept-02.exe.built", "kept-02.passed", "kept-02.tests", "new-03.exe", "pruned"]);
         // Looked through a moment ago: not again, whatever has aged since.
         aged("late-04.exe", 60);
-        prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
+        fresh::prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
         assert!(dir.join("late-04.exe").exists());
-        prune(&dir, KEPT_FOR, std::time::Duration::ZERO);
+        fresh::prune(&dir, KEPT_FOR, std::time::Duration::ZERO);
         assert!(!dir.join("late-04.exe").exists());
+        // Once the last look is a day old it is done again, and its time kept again (BUG 410): the
+        // date of an empty file stays as it was when it is emptied.
+        fs::write(dir.join("pruned"), b"").unwrap();
+        fs::File::options().append(true).open(dir.join("pruned")).unwrap().set_modified(std::time::SystemTime::now() - day * 2).unwrap();
+        fresh::prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
+        let looked = fs::metadata(dir.join("pruned")).unwrap().modified().unwrap();
+        assert!(looked.elapsed().unwrap_or_default() < day);
         let _ = fs::remove_dir_all(&dir);
     }
 

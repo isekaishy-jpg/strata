@@ -190,11 +190,14 @@ pub enum OpRm {
 #[derive(Default)]
 pub struct Asm {
     pub code: Vec<u8>,
+    /// The function being written uses all 256 bits of a register (`IrTy::ymm`): their upper halves
+    /// are cleared before each call and return, for code that knows only the older instructions.
+    pub wide_upper: bool,
     /// The jumps of the function being emitted: where each one's 4-byte displacement is, and
     /// where it was patched to go. The emitter shortens the ones that reach afterwards.
     jumps: Vec<(usize, Option<usize>)>,
     /// Jump number by displacement position.
-    jump_at: std::collections::HashMap<usize, usize>,
+    jump_at: crate::quick::HashMap<usize, usize>,
     /// The jump tables of the function being emitted, written after its code once the
     /// emitter has shortened its jumps and every position is final.
     pub switch_tables: Vec<SwitchTable>,

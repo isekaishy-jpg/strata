@@ -14,9 +14,11 @@
 //! marked `same code` only moved, and `placed` says how much a place can cost. `pad_before` in
 //! `codegen/emit.rs` is what places loops.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use crate::quick::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::ast::{BinaryOp, UnaryOp};
+use crate::choices::ways_on;
+use crate::few::Few;
 use crate::ir::*;
 use crate::types::{ExternId, FnId, GlobalId};
 
@@ -33,7 +35,7 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
     }
     let given = crate::given::give_in_registers(prog);
     let pure_calls: Vec<Calls> = prog.functions.iter().map(Calls::of).collect();
-    for f in &mut prog.functions {
+    each_function(prog, |f, _| {
         // Nothing holds the address of a record that comes back in registers.
         if given[f.id] {
             optimize_fn(f, &|id| pure_calls[id]);
@@ -57,10 +59,11 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
             fold_constants(f, &defs);
             dce_fn(f);
         }
-    }
+    });
     form_tail_calls(prog);
-    form_switches(prog);
-    for f in &mut prog.functions {
+    let share = prog.trace_stop.is_none();
+    form_switches(prog, share);
+    each_function(prog, |f, stops| {
         if crate::choices::form_choices(f) {
             // A value written on both ways before is written once now, and may be forwarded. No two
             // comparisons are made one: a choice goes by the one just before it.
@@ -68,6 +71,10 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
             forward_copies(f, &defs);
             dce_fn(f);
             crate::layout::join_blocks(f);
+        }
+        // An array's elements worked in one register, where the optimizer has left a group whole.
+        if crate::wide::widen(f) {
+            dce_fn(f);
         }
         share_addresses(f);
         reads_beside_changes(f, &|id| pure_calls[id] != Calls::Acts);
@@ -78,9 +85,15 @@ pub fn optimize_program(prog: &mut IrProgram, keep_all_fns: bool) {
         crate::flags::use_flags(f);
         // The comparisons an addition's carry has taken in.
         dce_fn(f);
-        crate::layout::go_to_stops(f, &prog.stops);
-        crate::layout::lay_out(f, &prog.stops);
-    }
+        crate::layout::go_to_stops(f, stops);
+        crate::layout::lay_out(f, stops);
+    });
+}
+
+/// `work` on each function, which looks at no other: shared among the processors.
+fn each_function(prog: &mut IrProgram, work: impl Fn(&mut IrFn, &[FnId]) + Sync) {
+    let stops = &prog.stops;
+    crate::share::each(prog.functions.iter_mut().collect(), |f| f.blocks.iter().map(|b| b.instrs.len()).sum(), |f| work(f, stops));
 }
 
 /// The values that only ever go to say where a load or a store is.
@@ -118,7 +131,7 @@ fn constants_outward(f: &mut IrFn, defs: &[usize]) {
     let fits = |v: i64| i32::try_from(v).is_ok();
     for b in 0..f.blocks.len() {
         // `x + c`, by its name, while `x` is what it was.
-        let mut sums: HashMap<VReg, (VReg, i64)> = HashMap::new();
+        let mut sums: HashMap<VReg, (VReg, i64)> = HashMap::default();
         let mut out: Vec<Instr> = Vec::with_capacity(f.blocks[b].instrs.len());
         for mut ins in std::mem::take(&mut f.blocks[b].instrs) {
             let sum = |v: VReg| sums.get(&v).copied();
@@ -184,9 +197,9 @@ fn share_addresses(f: &mut IrFn) {
     // value that is.
     type Part = (VReg, u8, u32);
     for bb in &mut f.blocks {
-        let mut written: HashMap<VReg, u32> = HashMap::new();
-        let mut shifted: HashMap<VReg, Part> = HashMap::new();
-        let mut groups: HashMap<(Part, Part), Vec<usize>> = HashMap::new();
+        let mut written: HashMap<VReg, u32> = HashMap::default();
+        let mut shifted: HashMap<VReg, Part> = HashMap::default();
+        let mut groups: HashMap<(Part, Part), Vec<usize>> = HashMap::default();
         for (k, ins) in bb.instrs.iter().enumerate() {
             let part = |v: VReg| shifted.get(&v).copied().unwrap_or((v, 0, written.get(&v).copied().unwrap_or(0)));
             match *ins {
@@ -254,13 +267,13 @@ fn reads_beside_changes(f: &mut IrFn, only_answers: &dyn Fn(FnId) -> bool) {
     }
 }
 
-/// `~a & b` as the one instruction that works it out (TEXT.md), where `~a` is wanted for nothing else:
+/// `~a & b` as the one instruction that works it out (`andn`), where `~a` is wanted for nothing else:
 /// what turned it over is then read by nothing, and goes.
 fn and_not(f: &mut IrFn) {
     let (defs, uses) = (count_defs(f), crate::codegen::emit::count_uses(f));
     for bb in &mut f.blocks {
         // What each value turned over in this block is.
-        let mut turned: HashMap<VReg, VReg> = HashMap::new();
+        let mut turned: HashMap<VReg, VReg> = HashMap::default();
         for ins in bb.instrs.iter_mut() {
             match *ins {
                 Instr::UnOp { dst, op: UnaryOp::BitNot, src, ty: IrTy::I64 } if defs[dst] == 1 && uses[dst] == 1 && defs[src] == 1 => {
@@ -289,7 +302,7 @@ fn addresses_beside_uses(f: &mut IrFn) {
     let uses = crate::codegen::emit::count_uses(f);
     let defs = count_defs(f);
     for bb in &mut f.blocks {
-        let mut made_at: HashMap<VReg, usize> = HashMap::new();
+        let mut made_at: HashMap<VReg, usize> = HashMap::default();
         let mut k = 0;
         while k < bb.instrs.len() {
             let addr = match bb.instrs[k] {
@@ -402,6 +415,7 @@ impl Calls {
 /// constant indexing (`T[2]`) into constant offsets, and unrolling a loop over read-only data
 /// (a type's plan, M345) makes each copy's reads constant, which a fold then takes.
 pub(crate) fn fold_and_optimize(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGlobal>, calls: &dyn Fn(FnId) -> Calls) {
+    read_constants_in_place(f, read_only);
     fold_read_only_global_loads(f, read_only);
     optimize_fn(f, calls);
     for _ in 0..4 {
@@ -409,6 +423,121 @@ pub(crate) fn fold_and_optimize(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrG
             break;
         }
         optimize_fn(f, calls);
+    }
+}
+
+/// `let names = TABLE`: a slot filled once, whole, from read-only data and after that only read is
+/// that data. Its reads go there, and the copy goes. It is not so where its address leaves the
+/// function, or where a debugger shows it.
+fn read_constants_in_place(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGlobal>) {
+    let copies = f.blocks.iter().flat_map(|b| &b.instrs).any(|i| matches!(i, Instr::MemCopy { .. }));
+    if !copies || !f.blocks.iter().flat_map(|b| &b.instrs).any(|i| matches!(i, Instr::GlobalAddr { global_id, .. } if read_only.contains_key(global_id))) {
+        return;
+    }
+    let mut defs = count_defs(f);
+    for &(p, _) in &f.params {
+        defs[p] += 1;
+    }
+    /// What a value is an address in, and how far in where that is known.
+    #[derive(Clone, Copy)]
+    enum In {
+        Slot(SlotId, Option<i64>),
+        Data(GlobalId, i64),
+    }
+    let mut place: HashMap<VReg, In> = HashMap::default();
+    loop {
+        let before = place.len();
+        for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
+            let found = match *ins {
+                Instr::SlotAddr { slot, .. } => Some(In::Slot(slot, Some(0))),
+                Instr::GlobalAddr { global_id, .. } if read_only.contains_key(&global_id) => Some(In::Data(global_id, 0)),
+                Instr::Copy { src, .. } => place.get(&src).copied(),
+                Instr::AddImm { src, imm, .. } => place.get(&src).map(|&p| match p {
+                    In::Slot(s, at) => In::Slot(s, at.map(|a| a + imm)),
+                    In::Data(g, at) => In::Data(g, at + imm),
+                }),
+                Instr::BinOp { op: BinaryOp::Add, lhs, rhs, .. } => match (place.get(&lhs), place.get(&rhs)) {
+                    (Some(In::Slot(s, _)), None) | (None, Some(In::Slot(s, _))) => Some(In::Slot(*s, None)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(found) = found
+                && let Some(d) = instr_def_any(ins)
+                && defs[d] == 1
+            {
+                place.entry(d).or_insert(found);
+            }
+        }
+        if place.len() == before {
+            break;
+        }
+    }
+    // The slots something else is done with, and those a debugger shows.
+    let mut kept: HashSet<SlotId> = f.slots.iter().filter(|s| s.local.is_some()).map(|s| s.id).collect();
+    let mut other = |slot: SlotId| {
+        kept.insert(slot);
+    };
+    let mut used = Few::<4>::new();
+    let mut filled: Vec<(SlotId, GlobalId, i64)> = Vec::new();
+    for b in &f.blocks {
+        for ins in &b.instrs {
+            used.clear();
+            collect_used_vregs(ins, &mut used);
+            match *ins {
+                Instr::SlotAddr { dst, slot } if !place.contains_key(&dst) => other(slot),
+                Instr::Load { addr, .. } => {
+                    used.remove(&addr);
+                }
+                Instr::MemCopy { dst, src, size, .. } => {
+                    used.remove(&src);
+                    if let (Some(&In::Slot(slot, Some(0))), Some(&In::Data(gid, at))) = (place.get(&dst), place.get(&src))
+                        && f.slots[slot].size == size
+                        && !filled.iter().any(|w| w.0 == slot)
+                    {
+                        filled.push((slot, gid, at));
+                        used.remove(&dst);
+                    }
+                }
+                Instr::Copy { dst, .. } | Instr::AddImm { dst, .. } | Instr::BinOp { dst, .. } if place.contains_key(&dst) => used.clear(),
+                _ => {}
+            }
+            for u in &used {
+                if let Some(&In::Slot(slot, _)) = place.get(u) {
+                    other(slot);
+                }
+            }
+        }
+        if let Terminator::Branch { cond: u, .. } | Terminator::Ret(Some((u, _))) = b.term
+            && let Some(&In::Slot(slot, _)) = place.get(&u)
+        {
+            other(slot);
+        }
+    }
+    filled.retain(|w| !kept.contains(&w.0));
+    if filled.is_empty() {
+        return;
+    }
+    let data = |slot: SlotId| filled.iter().find(|w| w.0 == slot).map(|w| (w.1, w.2));
+    for b in &mut f.blocks {
+        b.instrs.retain(|ins| !matches!(ins, Instr::MemCopy { dst, .. } if matches!(place.get(dst), Some(&In::Slot(s, _)) if data(s).is_some())));
+        let mut k = 0;
+        while k < b.instrs.len() {
+            if let Instr::SlotAddr { dst, slot } = b.instrs[k]
+                && let Some((gid, at)) = data(slot)
+            {
+                if at == 0 {
+                    b.instrs[k] = Instr::GlobalAddr { dst, global_id: gid };
+                } else {
+                    f.vreg_types.push(IrTy::I64);
+                    let base = f.vreg_types.len() - 1;
+                    b.instrs[k] = Instr::GlobalAddr { dst: base, global_id: gid };
+                    k += 1;
+                    b.instrs.insert(k, Instr::AddImm { dst, src: base, imm: at });
+                }
+            }
+            k += 1;
+        }
     }
 }
 
@@ -453,7 +582,7 @@ pub(crate) fn use_callers_copy(f: &mut IrFn) {
     // Each opening copy of a large parameter into a slot that nothing before it touches.
     let mut moved: Vec<(usize, SlotId, VReg)> = Vec::new();
     for (k, ins) in f.blocks[0].instrs.iter().enumerate() {
-        let Instr::MemCopy { dst, src, size } = *ins else { continue };
+        let Instr::MemCopy { dst, src, size, .. } = *ins else { continue };
         if !params.contains(&src) || size < CALLERS_COPY_MIN || defs[dst] != 1 || defs[src] != 0 {
             continue;
         }
@@ -510,7 +639,7 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
     }
 
     // Single-definition vregs holding `&global + constant offset`.
-    let mut addr_of: HashMap<VReg, (GlobalId, i64)> = HashMap::new();
+    let mut addr_of: HashMap<VReg, (GlobalId, i64)> = HashMap::default();
     loop {
         let before = addr_of.len();
         for bb in &f.blocks {
@@ -546,10 +675,10 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
         // A few bytes of read-only data just copied into a slot, by the slot's address: a load
         // from there, before anything else writes memory, reads them (an enum field of a
         // constant table is read so). Within one block.
-        let mut copied: HashMap<VReg, (GlobalId, i64, usize)> = HashMap::new();
+        let mut copied: HashMap<VReg, (GlobalId, i64, usize)> = HashMap::default();
         for (ii, ins) in bb.instrs.iter_mut().enumerate() {
             match ins {
-                Instr::MemCopy { dst, src, size } => {
+                Instr::MemCopy { dst, src, size, .. } => {
                     copied.clear();
                     if *size <= 8
                         && def_count[*dst] == 1
@@ -689,7 +818,7 @@ fn sroa_fn(f: &mut IrFn) -> bool {
         }
     }
     // Each vreg that is an address inside a slot: which slot, and at what offset.
-    let mut at: HashMap<VReg, (SlotId, i64)> = HashMap::new();
+    let mut at: HashMap<VReg, (SlotId, i64)> = HashMap::default();
     loop {
         let mut changed = false;
         for bb in &f.blocks {
@@ -720,7 +849,7 @@ fn sroa_fn(f: &mut IrFn) -> bool {
     let mut access: Vec<Vec<(usize, MemSize)>> = vec![Vec::new(); ns];
     // Zeroing inside each slot: (start, length).
     let mut zeroed: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ns];
-    let mut used = HashSet::new();
+    let mut used = Few::<4>::new();
     for bb in &f.blocks {
         for ins in &bb.instrs {
             used.clear();
@@ -753,7 +882,7 @@ fn sroa_fn(f: &mut IrFn) -> bool {
                         }
                         good
                     }
-                    Instr::MemCopy { dst, src, size } => {
+                    Instr::MemCopy { dst, src, size, .. } => {
                         (dst == u) != (src == u) && o == 0 && size == f.slots[s].size
                     }
                     _ => false,
@@ -914,7 +1043,7 @@ fn sroa_fn(f: &mut IrFn) -> bool {
                         out.push(Instr::Store { addr: a, val: z, size: kind });
                     }
                 }
-                Instr::MemCopy { dst, src, size } if split_at(dst).is_some() || split_at(src).is_some() => {
+                Instr::MemCopy { dst, src, size, .. } if split_at(dst).is_some() || split_at(src).is_some() => {
                     let ds = split_at(dst).map(|(s, _)| s);
                     let ss = split_at(src).map(|(s, _)| s);
                     let list = pieces[ss.or(ds).unwrap()].clone();
@@ -948,11 +1077,11 @@ fn sroa_fn(f: &mut IrFn) -> bool {
 /// does as well, as what it comes to. Gives whether a branch was decided.
 fn fold_constants(f: &mut IrFn, def_count: &[usize]) -> bool {
     let mut decided = false;
-    let mut const_ints: HashMap<VReg, i64> = HashMap::new();
-    let mut const_floats: HashMap<VReg, f64> = HashMap::new();
+    let mut const_ints: HashMap<VReg, i64> = HashMap::default();
+    let mut const_floats: HashMap<VReg, f64> = HashMap::default();
     // Values that are one function's address: a call through one is a call of that function,
     // such as a method read from an interface's method table (`fold_read_only_global_loads`).
-    let mut fn_addrs: HashMap<VReg, FnId> = HashMap::new();
+    let mut fn_addrs: HashMap<VReg, FnId> = HashMap::default();
 
     for bb in &mut f.blocks {
         for ins in &mut bb.instrs {
@@ -1041,6 +1170,7 @@ fn fold_constants(f: &mut IrFn, def_count: &[usize]) -> bool {
                     }
                 }
                 Instr::UnOp { dst, op, src, ty } => match ty {
+                    IrTy::Wide { .. } => {}
                     IrTy::I64 => {
                         if let Some(&v) = const_ints.get(src) {
                             let res = match op {
@@ -1073,6 +1203,7 @@ fn fold_constants(f: &mut IrFn, def_count: &[usize]) -> bool {
                     ty,
                     signed,
                 } => match ty {
+                    IrTy::Wide { .. } => {}
                     IrTy::I64 => {
                         let lv = const_ints.get(lhs).copied();
                         let rv = const_ints.get(rhs).copied();
@@ -1532,7 +1663,7 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
             _ => Vec::new(),
         }
     };
-    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    let mut preds: Vec<Few> = vec![Few::new(); n];
     for (b, bb) in f.blocks.iter().enumerate() {
         for t in succs(bb) {
             if t < n && !preds[t].contains(&b) {
@@ -1551,7 +1682,7 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
             }
         }
     }
-    let mut consts: HashMap<VReg, i64> = HashMap::new();
+    let mut consts: HashMap<VReg, i64> = HashMap::default();
     for bb in &f.blocks {
         for ins in &bb.instrs {
             if let Instr::ConstInt { dst, val } = *ins
@@ -1603,7 +1734,7 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
         let ([latch], [pre]) = (latches.as_slice(), entries.as_slice()) else { continue };
         let (latch, pre) = (*latch, *pre);
         // One way in: the header into the body, and no block outside into any other.
-        if preds[body] != [h] || blocks.iter().any(|&b| b != body && preds[b].iter().any(|&p| !in_loop[p])) {
+        if preds[body][..] != [h] || blocks.iter().any(|&b| b != body && preds[b].iter().any(|&p| !in_loop[p])) {
             continue;
         }
         // The counter starts at a constant before the loop and goes up by one in the latch.
@@ -1628,7 +1759,7 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
         }
         // Values defined in the body that live within one trip: used nowhere else, and not
         // read on entry to the body before the trip defines them.
-        let mut defined: HashSet<VReg> = HashSet::new();
+        let mut defined: HashSet<VReg> = HashSet::default();
         for &b in &blocks {
             for ins in &f.blocks[b].instrs {
                 if let Some(d) = instr_def_any(ins) {
@@ -1636,8 +1767,8 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
                 }
             }
         }
-        let mut used_outside: HashSet<VReg> = HashSet::new();
-        let mut used = HashSet::new();
+        let mut used_outside: HashSet<VReg> = HashSet::default();
+        let mut used = Few::<4>::new();
         for (b, bb) in f.blocks.iter().enumerate() {
             if in_loop[b] {
                 continue;
@@ -1656,8 +1787,8 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
         }
         // Liveness over the body's blocks, for what a trip reads before it writes.
         let index: HashMap<BlockId, usize> = blocks.iter().enumerate().map(|(i, &b)| (b, i)).collect();
-        let mut gens: Vec<HashSet<VReg>> = vec![HashSet::new(); blocks.len()];
-        let mut kill: Vec<HashSet<VReg>> = vec![HashSet::new(); blocks.len()];
+        let mut gens: Vec<HashSet<VReg>> = vec![HashSet::default(); blocks.len()];
+        let mut kill: Vec<HashSet<VReg>> = vec![HashSet::default(); blocks.len()];
         for (i, &b) in blocks.iter().enumerate() {
             for ins in &f.blocks[b].instrs {
                 used.clear();
@@ -1686,7 +1817,7 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
         loop {
             let mut grew = false;
             for i in (0..blocks.len()).rev() {
-                let mut out: HashSet<VReg> = HashSet::new();
+                let mut out: HashSet<VReg> = HashSet::default();
                 for t in succs(&f.blocks[blocks[i]]) {
                     if let Some(&j) = index.get(&t) {
                         out.extend(live_in[j].iter().copied());
@@ -1720,7 +1851,7 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
         for copy in 0..trips as usize {
             let counter = f.vreg_types.len();
             f.vreg_types.push(IrTy::I64);
-            let mut rename: HashMap<VReg, VReg> = HashMap::new();
+            let mut rename: HashMap<VReg, VReg> = HashMap::default();
             rename.insert(iv, counter);
             for &v in &local {
                 let fresh = f.vreg_types.len();
@@ -1796,8 +1927,8 @@ impl DomTree {
     const NONE: BlockId = usize::MAX;
 
     /// `preds[b]` lists the reachable predecessors of `b`; an edge may be listed twice.
-    fn build(n: usize, preds: &[Vec<BlockId>]) -> DomTree {
-        let mut succs: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    fn build(n: usize, preds: &[Few]) -> DomTree {
+        let mut succs: Vec<Few> = vec![Few::new(); n];
         for (b, ps) in preds.iter().enumerate() {
             for &p in ps {
                 succs[p].push(b);
@@ -1806,7 +1937,7 @@ impl DomTree {
         let mut idom = Self::immediate(n, preds, &succs);
         idom[0] = Self::NONE;
 
-        let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        let mut children: Vec<Few> = vec![Few::new(); n];
         for b in 1..n {
             if idom[b] != Self::NONE {
                 children[idom[b]].push(b);
@@ -1834,7 +1965,7 @@ impl DomTree {
 
     /// The immediate dominator of each block reachable from block 0; `NONE` for the rest,
     /// and block 0 for itself.
-    fn immediate(n: usize, preds: &[Vec<BlockId>], succs: &[Vec<BlockId>]) -> Vec<BlockId> {
+    fn immediate(n: usize, preds: &[Few], succs: &[Few]) -> Vec<BlockId> {
         const NONE: usize = usize::MAX;
         // Blocks numbered as a depth-first search first meets them, without recursion: a
         // function can be one long chain. From here on a block is its number.
@@ -1918,7 +2049,7 @@ impl DomTree {
     /// The same by meeting each block's predecessors in the tree so far, until nothing
     /// changes: the method `immediate` replaced, kept to check it against.
     #[cfg(test)]
-    fn immediate_by_meeting(n: usize, preds: &[Vec<BlockId>], succs: &[Vec<BlockId>]) -> Vec<BlockId> {
+    fn immediate_by_meeting(n: usize, preds: &[Few], succs: &[Few]) -> Vec<BlockId> {
         // Postorder from block 0.
         let mut order_no = vec![Self::NONE; n];
         let mut postorder: Vec<BlockId> = Vec::with_capacity(n);
@@ -2008,8 +2139,8 @@ fn propagate_branch_conditions_fn(f: &mut IrFn) -> bool {
     for &(p, _) in &f.params {
         def_count[p] += 1;
     }
-    let mut def_instr: HashMap<VReg, Instr> = HashMap::new();
-    let mut base_consts: HashMap<VReg, i64> = HashMap::new();
+    let mut def_instr: HashMap<VReg, Instr> = HashMap::default();
+    let mut base_consts: HashMap<VReg, i64> = HashMap::default();
     for bb in &f.blocks {
         for ins in &bb.instrs {
             if let Some(d) = instr_def_any(ins) {
@@ -2026,7 +2157,7 @@ fn propagate_branch_conditions_fn(f: &mut IrFn) -> bool {
     }
 
     // 2. Build predecessor lists & reachability from block 0
-    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    let mut preds: Vec<Few> = vec![Few::new(); n];
     let mut reachable = vec![false; n];
     let mut q = VecDeque::new();
     reachable[0] = true;
@@ -2106,7 +2237,7 @@ fn propagate_branch_conditions_fn(f: &mut IrFn) -> bool {
     fn dfs(
         b: BlockId,
         f: &mut IrFn,
-        preds: &[Vec<BlockId>],
+        preds: &[Few],
         dom_children: &[Vec<BlockId>],
         def_count: &[usize],
         derive_facts: &DeriveFacts<'_>,
@@ -2233,7 +2364,7 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
     }
 
     // Build predecessor lists
-    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    let mut preds: Vec<Few> = vec![Few::new(); n];
     for (bid, bb) in f.blocks.iter().enumerate() {
         match bb.term {
             Terminator::Jump(t) if t < n => preds[t].push(bid),
@@ -2263,7 +2394,7 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
             }
         }
     }
-    let mut global_consts: HashMap<VReg, i64> = HashMap::new();
+    let mut global_consts: HashMap<VReg, i64> = HashMap::default();
     for bb in &f.blocks {
         for ins in &bb.instrs {
             if let Instr::ConstInt { dst, val } = *ins
@@ -2290,7 +2421,7 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
                 use_count[v] = 4;
             }
         };
-        let mut used = HashSet::new();
+        let mut used = Few::<4>::new();
         for (bid, bb) in f.blocks.iter().enumerate() {
             for ins in &bb.instrs {
                 used.clear();
@@ -2372,7 +2503,7 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
         {
             continue;
         }
-        let mut header_defs: HashSet<VReg> = HashSet::new();
+        let mut header_defs: HashSet<VReg> = HashSet::default();
         for ins in &f.blocks[header].instrs {
             if let Some(d) = instr_def_any(ins) {
                 header_defs.insert(d);
@@ -2384,7 +2515,7 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
         }
 
         // Find comparison in header: `cond = BinOp { op: Lt | Le, lhs: iv, rhs: bound_reg, ty: I64 }`
-        let mut header_consts = HashMap::new();
+        let mut header_consts = HashMap::default();
         let mut cmp_info: Option<(BinaryOp, VReg, VReg)> = None;
         for ins in &f.blocks[header].instrs {
             match *ins {
@@ -2416,7 +2547,7 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
 
         // Find constant start value of `iv` in `pre` (must be last write to `iv` in `pre`)
         let mut start_val: Option<i64> = None;
-        let mut pre_consts = HashMap::new();
+        let mut pre_consts = HashMap::default();
         for ins in &f.blocks[pre].instrs {
             match *ins {
                 Instr::ConstInt { dst, val } => {
@@ -2440,8 +2571,8 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
         };
 
         // Find constant positive step update of `iv` in `body` (must be the ONLY write to `iv` in `body`)
-        let mut body_consts = HashMap::new();
-        let mut add_results: HashMap<VReg, (VReg, i64)> = HashMap::new();
+        let mut body_consts = HashMap::default();
+        let mut add_results: HashMap<VReg, (VReg, i64)> = HashMap::default();
         let mut iv_writes = 0usize;
         let mut step_val: Option<i64> = None;
         for ins in &f.blocks[body].instrs {
@@ -2544,7 +2675,7 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
         // Unroll `body` `trips` times with fresh SSA vreg renaming per iteration
         let body_instrs = f.blocks[body].instrs.clone();
         let mut unrolled: Vec<Instr> = Vec::with_capacity((trips as usize) * body_len + 4);
-        let mut remap: HashMap<VReg, VReg> = HashMap::new();
+        let mut remap: HashMap<VReg, VReg> = HashMap::default();
 
         for _ in 0..trips {
             for orig_ins in &body_instrs {
@@ -2593,8 +2724,8 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
 /// that follow, and in a long function thousands of such fields stay live from where their
 /// records are made to where they are read.
 fn remove_dead_redefinitions(f: &mut IrFn) {
-    let mut used = HashSet::new();
-    let mut overwritten: HashSet<VReg> = HashSet::new();
+    let mut used = Few::<4>::new();
+    let mut overwritten: HashSet<VReg> = HashSet::default();
     for bb in &mut f.blocks {
         // Walking backwards: the values written further on with nothing reading them in
         // between. Nothing is written after the block's last instruction.
@@ -2655,7 +2786,7 @@ fn remove_dead_writes(f: &mut IrFn) {
     let mut live_in = vec![vec![0u64; words]; f.blocks.len()];
     let at_end = |b: &BasicBlock, live_in: &[Vec<u64>]| -> Vec<u64> {
         let mut live = vec![0u64; words];
-        for t in block_successors(&b.term) {
+        for t in ways_on(&b.term) {
             for (a, b) in live.iter_mut().zip(&live_in[place[&t]]) {
                 *a |= *b;
             }
@@ -2716,10 +2847,13 @@ fn remove_dead_writes(f: &mut IrFn) {
 
 pub(crate) fn dce_fn(f: &mut IrFn) {
     loop {
-        let mut used: HashSet<VReg> = HashSet::new();
+        let mut used: HashSet<VReg> = HashSet::default();
+        let mut reads = Few::<4>::new();
         for bb in &f.blocks {
             for ins in &bb.instrs {
-                collect_used_vregs(ins, &mut used);
+                reads.clear();
+                collect_used_vregs(ins, &mut reads);
+                used.extend(reads.iter().copied());
             }
             crate::codegen::emit::for_each_term_use(&bb.term, |u| {
                 used.insert(u);
@@ -2790,7 +2924,7 @@ fn thread_known_branches(f: &mut IrFn) -> bool {
     // for ever cannot grow a block without end.
     let mut moved = vec![false; f.blocks.len()];
     loop {
-    let mut doms: Option<(Vec<Vec<BlockId>>, DomTree)> = None;
+    let mut doms: Option<(Vec<Few>, DomTree)> = None;
     let mut found: Vec<(BlockId, BlockId, BlockId)> = Vec::new();
     for p in 0..f.blocks.len() {
         if moved[p] {
@@ -2807,7 +2941,7 @@ fn thread_known_branches(f: &mut IrFn) -> bool {
             continue;
         }
         // The constants in registers where `p` ends.
-        let mut known: HashMap<VReg, i64> = HashMap::new();
+        let mut known: HashMap<VReg, i64> = HashMap::default();
         for ins in &f.blocks[p].instrs {
             match ins {
                 Instr::ConstInt { dst, val } => {
@@ -2903,13 +3037,13 @@ fn thread_known_edges(f: &mut IrFn) -> bool {
                 break;
             }
             // What is known where the block ends: the constants, and which values are the condition.
-            let mut known: HashMap<VReg, i64> = HashMap::new();
-            let mut is_cond: HashSet<VReg> = HashSet::from([cond]);
+            let mut known: HashMap<VReg, i64> = HashMap::default();
+            let mut is_cond: HashSet<VReg> = HashSet::from_iter([cond]);
             let mut exact = false;
             for ins in &f.blocks[p].instrs {
                 let Some(d) = instr_def_any(ins) else { continue };
                 if d == cond {
-                    is_cond = HashSet::from([cond]);
+                    is_cond = HashSet::from_iter([cond]);
                     exact = matches!(ins, Instr::BinOp { op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge, .. })
                         || matches!(ins, Instr::UnOp { op: UnaryOp::Not, .. });
                     known.remove(&d);
@@ -3010,14 +3144,14 @@ fn thread_known_edges(f: &mut IrFn) -> bool {
     changed
 }
 
-pub(crate) fn reachable_preds_and_doms(f: &IrFn) -> (Vec<Vec<BlockId>>, DomTree) {
+pub(crate) fn reachable_preds_and_doms(f: &IrFn) -> (Vec<Few>, DomTree) {
     let n = f.blocks.len();
-    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    let mut preds: Vec<Few> = vec![Few::new(); n];
     let mut seen = vec![false; n];
     let mut queue = VecDeque::from([0usize]);
     seen[0] = true;
     while let Some(b) = queue.pop_front() {
-        for t in block_successors(&f.blocks[b].term) {
+        for t in ways_on(&f.blocks[b].term) {
             if t < n {
                 preds[t].push(b);
                 if !seen[t] {
@@ -3280,6 +3414,7 @@ pub(crate) fn expr_key_of(ins: &Instr) -> Option<(VReg, ExprKey)> {
         IrTy::I64 => 0u8,
         IrTy::F32 => 1u8,
         IrTy::F64 => 2u8,
+        IrTy::Wide { .. } => unreachable!("lanes are made after every pass that compares"),
     };
     match ins {
         Instr::ConstInt { dst, val } => Some((*dst, ExprKey::ConstInt(*val))),
@@ -3378,7 +3513,7 @@ pub(crate) fn count_defs(f: &IrFn) -> Vec<usize> {
 /// anything else: a choice goes by the comparison just before it, which must stay the one it names.
 pub(crate) fn forward_copies(f: &mut IrFn, def_count: &[usize]) {
     for bb in &mut f.blocks {
-        let mut copies: HashMap<VReg, VReg> = HashMap::new();
+        let mut copies: HashMap<VReg, VReg> = HashMap::default();
         for ins in &mut bb.instrs {
             if !copies.is_empty() {
                 remap_uses(ins, &|v| copies.get(&v).copied().unwrap_or(v));
@@ -3466,8 +3601,25 @@ fn pure_dst(ins: &Instr) -> Option<VReg> {
     }
 }
 
-fn collect_used_vregs(ins: &Instr, used: &mut HashSet<VReg>) {
+fn collect_used_vregs(ins: &Instr, used: &mut Few<4>) {
     match ins {
+        Instr::Lanes { .. } | Instr::Below { .. } => {}
+        Instr::WideLoad { addr, .. } => {
+            used.insert(*addr);
+        }
+        Instr::WideStore { addr, val, .. } => {
+            used.insert(*addr);
+            used.insert(*val);
+        }
+        Instr::WideOp { lhs, rhs, .. } | Instr::WideMask { lhs, rhs, .. } => {
+            used.insert(*lhs);
+            used.insert(*rhs);
+        }
+        Instr::Splat { src, .. } | Instr::Shuffle { src, .. } => {
+            used.insert(*src);
+        }
+        Instr::WideMath { op, args, .. } => used.extend(args[..op.takes()].iter().copied()),
+        Instr::WideSelect { args, .. } => used.extend(args.iter().copied()),
         Instr::Pos { .. }
         | Instr::ConstInt { .. }
         | Instr::ConstFloat { .. }
@@ -3505,7 +3657,7 @@ fn collect_used_vregs(ins: &Instr, used: &mut HashSet<VReg>) {
         | Instr::Trunc { src, .. } => {
             used.insert(*src);
         }
-        Instr::Math { op, args, .. } => used.extend(&args[..op.takes()]),
+        Instr::Math { op, args, .. } => used.extend(args[..op.takes()].iter().copied()),
         Instr::BinOp { lhs, rhs, .. } => {
             used.insert(*lhs);
             used.insert(*rhs);
@@ -3535,9 +3687,9 @@ fn collect_used_vregs(ins: &Instr, used: &mut HashSet<VReg>) {
 /// addresses of functions (an interface's method table), never the address of other data, so
 /// a global is live exactly when some kept function names it, and keeps the functions it names.
 fn prune_unreachable(prog: &mut IrProgram) {
-    let mut reachable_fns: HashSet<FnId> = HashSet::new();
-    let mut reachable_exts: HashSet<ExternId> = HashSet::new();
-    let mut reachable_globals: HashSet<GlobalId> = HashSet::new();
+    let mut reachable_fns: HashSet<FnId> = HashSet::default();
+    let mut reachable_exts: HashSet<ExternId> = HashSet::default();
+    let mut reachable_globals: HashSet<GlobalId> = HashSet::default();
     let mut worklist = VecDeque::new();
 
     if let Some(entry) = prog.entry_fn {
@@ -3551,6 +3703,10 @@ fn prune_unreachable(prog: &mut IrProgram) {
     }
 
     while let Some(fid) = worklist.pop_front() {
+        // The report of a fault, which is no function here, calls it.
+        if Some(fid) == prog.trace_stop && let Some(from) = prog.trace_stop_from && reachable_fns.insert(from) {
+            worklist.push_back(from);
+        }
         let f = &prog.functions[fid];
         for bb in &f.blocks {
             for ins in &bb.instrs {
@@ -3582,7 +3738,7 @@ fn prune_unreachable(prog: &mut IrProgram) {
     }
 
     // Re-index reachable functions
-    let mut fn_remap: HashMap<FnId, FnId> = HashMap::new();
+    let mut fn_remap: HashMap<FnId, FnId> = HashMap::default();
     let mut new_fns = Vec::new();
     for f in prog.functions.drain(..) {
         if reachable_fns.contains(&f.id) {
@@ -3595,7 +3751,7 @@ fn prune_unreachable(prog: &mut IrProgram) {
     }
 
     // Re-index reachable externs
-    let mut ext_remap: HashMap<ExternId, ExternId> = HashMap::new();
+    let mut ext_remap: HashMap<ExternId, ExternId> = HashMap::default();
     let mut new_exts = Vec::new();
     for e in prog.externs.drain(..) {
         if reachable_exts.contains(&e.id) {
@@ -3608,10 +3764,11 @@ fn prune_unreachable(prog: &mut IrProgram) {
     }
 
     // Re-index referenced module-level data
-    let mut global_remap: HashMap<GlobalId, GlobalId> = HashMap::new();
+    let mut global_remap: HashMap<GlobalId, GlobalId> = HashMap::default();
     let mut new_globals = Vec::new();
     for g in prog.globals.drain(..) {
         if reachable_globals.contains(&g.id) {
+            assert!(!prog.unworked.contains(&g.id), "`{}` is used and was not worked out", g.name);
             let new_id = new_globals.len();
             global_remap.insert(g.id, new_id);
             let mut g2 = g;
@@ -3649,14 +3806,24 @@ fn prune_unreachable(prog: &mut IrProgram) {
     }
     // `std.trace.stop`, which the line table is filled for (BUG 241); gone when nothing stops.
     prog.trace_stop = prog.trace_stop.and_then(|s| fn_remap.get(&s).copied());
+    prog.trace_stop_from = prog.trace_stop_from.and_then(|s| fn_remap.get(&s).copied());
     prog.stops = prog.stops.iter().filter_map(|s| fn_remap.get(s).copied()).collect();
     prog.functions = new_fns;
     prog.externs = new_exts;
     prog.globals = new_globals;
+    prog.unworked.clear();
 }
 
 pub(crate) fn instr_def_any(ins: &Instr) -> Option<VReg> {
     match ins {
+        Instr::WideLoad { dst, .. }
+        | Instr::WideOp { dst, .. }
+        | Instr::WideMath { dst, .. }
+        | Instr::WideSelect { dst, .. }
+        | Instr::WideMask { dst, .. }
+        | Instr::Shuffle { dst, .. }
+        | Instr::Splat { dst, .. } => Some(*dst),
+        Instr::Lanes { .. } | Instr::Below { .. } | Instr::WideStore { .. } => None,
         Instr::ConstInt { dst, .. }
         | Instr::ConstFloat { dst, .. }
         | Instr::Copy { dst, .. }
@@ -3796,7 +3963,7 @@ fn slots_handed_to_self(f: &IrFn) -> HashMap<(usize, usize), Vec<bool>> {
         let mut copied_to: Option<VReg> = None;
         for (bi, bb) in f.blocks.iter().enumerate() {
             for (k, ins) in bb.instrs.iter().enumerate() {
-                let mut used = HashSet::new();
+                let mut used = Few::<4>::new();
                 collect_used_vregs(ins, &mut used);
                 if !used.contains(&p) {
                     continue;
@@ -3824,7 +3991,7 @@ fn slots_handed_to_self(f: &IrFn) -> HashMap<(usize, usize), Vec<bool>> {
         }
     }
 
-    let mut handed = HashMap::new();
+    let mut handed = HashMap::default();
     for (bi, bb) in f.blocks.iter().enumerate() {
         for (ci, ins) in bb.instrs.iter().enumerate() {
             let Instr::Call { fn_id, args, .. } = ins else {
@@ -4149,7 +4316,7 @@ fn mem2reg_fn(f: &mut IrFn) {
     }
 
     // 1. Map every VReg defined by `SlotAddr` -> SlotId
-    let mut addr_to_slot: HashMap<VReg, SlotId> = HashMap::new();
+    let mut addr_to_slot: HashMap<VReg, SlotId> = HashMap::default();
     let mut promotable = vec![true; num_slots];
     for s in &f.slots {
         // A named local of a `--debug` build stays in its slot, where a debugger reads it.
@@ -4241,7 +4408,7 @@ fn mem2reg_fn(f: &mut IrFn) {
                 }
                 _ => {
                     // Any other use of a SlotAddr vreg means the address escapes!
-                    let mut used = HashSet::new();
+                    let mut used = Few::<4>::new();
                     collect_used_vregs(ins, &mut used);
                     for u in used {
                         if let Some(&s) = addr_to_slot.get(&u) {
@@ -4301,7 +4468,7 @@ fn mem2reg_fn(f: &mut IrFn) {
     }
 
     // 4. Rewrite Load/Store on promoted slots
-    let mut vreg_subst: HashMap<VReg, VReg> = HashMap::new();
+    let mut vreg_subst: HashMap<VReg, VReg> = HashMap::default();
     for bb in &mut f.blocks {
         let mut new_instrs = Vec::with_capacity(bb.instrs.len());
         for ins in bb.instrs.drain(..) {
@@ -4382,6 +4549,24 @@ fn mem2reg_fn(f: &mut IrFn) {
 
 pub(crate) fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
     match ins {
+        // Not a use, but the same values: they are named anew with the rest.
+        // A value no longer there (`usize::MAX`, as compacting leaves one nothing uses) stays so; the
+        // group it was of is no longer whole.
+        Instr::Below { val, .. } if *val == usize::MAX => {}
+        Instr::Below { val, .. } => *val = resolve(*val),
+        Instr::Lanes { vals } => vals.iter_mut().filter(|v| **v != usize::MAX).for_each(|v| *v = resolve(*v)),
+        Instr::WideLoad { addr, .. } => *addr = resolve(*addr),
+        Instr::WideStore { addr, val, .. } => {
+            *addr = resolve(*addr);
+            *val = resolve(*val);
+        }
+        Instr::WideOp { lhs, rhs, .. } | Instr::WideMask { lhs, rhs, .. } => {
+            *lhs = resolve(*lhs);
+            *rhs = resolve(*rhs);
+        }
+        Instr::Splat { src, .. } | Instr::Shuffle { src, .. } => *src = resolve(*src),
+        Instr::WideMath { args, .. } => args.iter_mut().for_each(|a| *a = resolve(*a)),
+        Instr::WideSelect { args, .. } => args.iter_mut().for_each(|a| *a = resolve(*a)),
         Instr::Pos { .. }
         | Instr::ConstInt { .. }
         | Instr::ConstFloat { .. }
@@ -4466,6 +4651,14 @@ fn no_code(instrs: &[Instr]) -> bool {
 
 pub(crate) fn remap_def_and_slot(ins: &mut Instr, map_v: &impl Fn(VReg) -> VReg, slot_base: usize) {
     match ins {
+        Instr::WideLoad { dst, .. }
+        | Instr::WideOp { dst, .. }
+        | Instr::WideMath { dst, .. }
+        | Instr::WideSelect { dst, .. }
+        | Instr::WideMask { dst, .. }
+        | Instr::Shuffle { dst, .. }
+        | Instr::Splat { dst, .. } => *dst = map_v(*dst),
+        Instr::Lanes { .. } | Instr::Below { .. } | Instr::WideStore { .. } => {}
         Instr::SlotAddr { dst, slot } => {
             *dst = map_v(*dst);
             *slot += slot_base;
@@ -4556,7 +4749,7 @@ fn remove_writes_to_unread_slots(f: &mut IrFn) -> bool {
         }
     }
     // Each single-definition value holding an address in a slot, and its slot.
-    let mut slot_of: HashMap<VReg, SlotId> = HashMap::new();
+    let mut slot_of: HashMap<VReg, SlotId> = HashMap::default();
     loop {
         let before = slot_of.len();
         for bb in &f.blocks {
@@ -4596,7 +4789,7 @@ fn remove_writes_to_unread_slots(f: &mut IrFn) -> bool {
             }
         }
     }
-    let mut used = HashSet::new();
+    let mut used = Few::<4>::new();
     for bb in &f.blocks {
         for ins in &bb.instrs {
             used.clear();
@@ -4658,7 +4851,7 @@ fn resolve_mem_key(v: VReg, slot_loc: &HashMap<VReg, (SlotId, i64)>) -> MemKey {
 
 fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
     // 1. Resolve single-def VRegs that point to exact (SlotId, offset)
-    let mut slot_loc: HashMap<VReg, (SlotId, i64)> = HashMap::new();
+    let mut slot_loc: HashMap<VReg, (SlotId, i64)> = HashMap::default();
     loop {
         let mut changed = false;
         for bb in &f.blocks {
@@ -4704,7 +4897,10 @@ fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
     for bb in &f.blocks {
         for ins in &bb.instrs {
             match ins {
-                Instr::Load { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } => {}
+                Instr::Load { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } => {}
+                Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
+                    unreachable!("made after every other pass")
+                }
                 Instr::Store { val, .. } => {
                     mark_if_slot(*val, &slot_loc, &mut escaped_slots);
                 }
@@ -4773,7 +4969,7 @@ fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
         let mut known_load: MemCache<bool, VReg> = MemCache::default();
         // Stores to slots that do not escape, not yet read: (slot, offset, tag) -> index.
         let mut pending_store: MemCache<(), usize> = MemCache::default();
-        let mut dead_indices: HashSet<usize> = HashSet::new();
+        let mut dead_indices: HashSet<usize> = HashSet::default();
 
         for (idx, ins) in bb.instrs.iter_mut().enumerate() {
             // A promoted pointer variable is a multi-def vreg. Once it is redefined, anything
@@ -4880,7 +5076,7 @@ fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
                         known_store.insert((key, sz_tag, ()), (val, f.vreg_types[val]), &escaped_slots);
                     }
                 }
-                Instr::MemCopy { dst, src, size } => {
+                Instr::MemCopy { dst, src, size, .. } => {
                     let sz_bytes = size as i64;
                     if let MemKey::Slot(s, off) = resolve_mem_key(src, &slot_loc) {
                         pending_store.forget_range(s, off, sz_bytes);
@@ -4962,7 +5158,7 @@ type MemCacheKey<X> = (MemKey, u8, X);
 
 impl<X, V> Default for MemCache<X, V> {
     fn default() -> Self {
-        MemCache { map: HashMap::new(), by_slot: HashMap::new(), by_ptr: HashMap::new(), volatile: Vec::new() }
+        MemCache { map: HashMap::default(), by_slot: HashMap::default(), by_ptr: HashMap::default(), volatile: Vec::new() }
     }
 }
 
@@ -5051,7 +5247,7 @@ impl<X: Copy + Eq + std::hash::Hash, V: Copy> MemCache<X, V> {
 /// kept unless it is certainly overwritten.
 fn remove_overwritten_zeroing(f: &mut IrFn, def_count: &[usize]) {
     // Each single-definition `AddImm` address as (base, offset).
-    let mut base: HashMap<VReg, (VReg, i64)> = HashMap::new();
+    let mut base: HashMap<VReg, (VReg, i64)> = HashMap::default();
     for bb in &f.blocks {
         for ins in &bb.instrs {
             if let Instr::AddImm { dst, src, imm } = *ins
@@ -5167,7 +5363,7 @@ fn remove_overwritten_zeroing(f: &mut IrFn, def_count: &[usize]) {
 }
 
 fn is_worth_hoisting(ins: &Instr) -> bool {
-    // A constant too wide for an instruction to hold takes one of its own, ten bytes (TEXT.md); where
+    // A constant too wide for an instruction to hold takes one of its own, ten bytes; where
     // no register is left for it, the emitter makes it where it is used, as it would have.
     matches!(ins, Instr::ConstInt { val, .. } if i32::try_from(*val).is_err()) || matches!(
         ins,
@@ -5205,7 +5401,7 @@ fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
 
     // 1. Reachability & predecessor lists
     let mut reachable = vec![false; n];
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Few> = vec![Few::new(); n];
     let mut q = VecDeque::new();
     reachable[0] = true;
     q.push_back(0);
@@ -5236,7 +5432,7 @@ fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
     let doms = DomTree::build(n, &preds);
 
     // 3. Collect natural loops grouped by header `h` (back-edge u -> h where h dominates u)
-    let mut loops_by_header: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let mut loops_by_header: HashMap<usize, HashSet<usize>> = HashMap::default();
     for u in 0..n {
         if !reachable[u] {
             continue;
@@ -5281,7 +5477,7 @@ fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
 
     // How many times each value is written, and in which blocks (parameters in block 0).
     let mut def_count = vec![0usize; f.vreg_types.len()];
-    let mut def_blocks: Vec<Vec<usize>> = vec![Vec::new(); f.vreg_types.len()];
+    let mut def_blocks: Vec<Few> = vec![Few::new(); f.vreg_types.len()];
     for &(p, _) in &f.params {
         def_count[p] += 1;
         def_blocks[p].push(0);
@@ -5310,7 +5506,7 @@ fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
         }
 
         // All VRegs defined anywhere inside this loop
-        let mut loop_defs: HashSet<VReg> = HashSet::new();
+        let mut loop_defs: HashSet<VReg> = HashSet::default();
         for &bi in &body {
             for ins in &f.blocks[bi].instrs {
                 if let Some(d) = instr_def_any(ins) {
@@ -5320,9 +5516,9 @@ fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
         }
 
         // Phase A: fixed-point discovery of loop-invariant pure single-def instructions
-        let mut invariant_vregs: HashSet<VReg> = HashSet::new();
+        let mut invariant_vregs: HashSet<VReg> = HashSet::default();
         let mut invariant_order: Vec<(usize, usize, VReg)> = Vec::new();
-        let mut invariant_loc: HashMap<VReg, (usize, usize)> = HashMap::new();
+        let mut invariant_loc: HashMap<VReg, (usize, usize)> = HashMap::default();
         let mut body_sorted: Vec<usize> = body.iter().copied().collect();
         body_sorted.sort_unstable();
 
@@ -5345,7 +5541,7 @@ fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
                     if def_count[dst] != 1 || invariant_vregs.contains(&dst) {
                         continue;
                     }
-                    let mut uses = HashSet::new();
+                    let mut uses = Few::<4>::new();
                     collect_used_vregs(ins, &mut uses);
                     let all_ok = uses.iter().all(|&u| {
                         if loop_defs.contains(&u) {
@@ -5370,7 +5566,7 @@ fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
         }
 
         // Phase B: select non-trivial invariant computations + their invariant dependencies
-        let mut hoist_vregs: HashSet<VReg> = HashSet::new();
+        let mut hoist_vregs: HashSet<VReg> = HashSet::default();
         let mut work = VecDeque::new();
         for &(bi, ii, dst) in &invariant_order {
             if is_worth_hoisting(&f.blocks[bi].instrs[ii]) && hoist_vregs.insert(dst) {
@@ -5379,7 +5575,7 @@ fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
         }
         while let Some(v) = work.pop_front() {
             let (bi, ii) = invariant_loc[&v];
-            let mut uses = HashSet::new();
+            let mut uses = Few::<4>::new();
             collect_used_vregs(&f.blocks[bi].instrs[ii], &mut uses);
             for u in uses {
                 if invariant_vregs.contains(&u) && hoist_vregs.insert(u) {
@@ -5393,7 +5589,7 @@ fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
 
         // Collect hoisted instructions in dependency-safe discovery order
         let mut hoisted_instrs: Vec<Instr> = Vec::new();
-        let mut to_remove: HashMap<usize, HashSet<usize>> = HashMap::new();
+        let mut to_remove: HashMap<usize, HashSet<usize>> = HashMap::default();
         for &(bi, ii, dst) in &invariant_order {
             if hoist_vregs.contains(&dst) {
                 hoisted_instrs.push(f.blocks[bi].instrs[ii].clone());
@@ -5443,7 +5639,7 @@ fn licm_fn(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) {
         }
         for ins in &hoisted_instrs {
             if let Some(d) = instr_def_any(ins) {
-                def_blocks[d] = vec![preheader];
+                def_blocks[d] = [preheader].into_iter().collect();
             }
         }
         f.blocks[preheader].instrs.extend(hoisted_instrs);
@@ -5462,7 +5658,7 @@ fn copy_may_read_stale(
 ) -> bool {
     // (block, first position to look at, whether the source has been defined again)
     let mut stack = vec![(copy.0, copy.1 + 1, false)];
-    let mut seen: HashSet<(BlockId, bool)> = HashSet::new();
+    let mut seen: HashSet<(BlockId, bool)> = HashSet::default();
     while let Some((b, from, mut redefined)) = stack.pop() {
         let end = f.blocks[b].instrs.len();
         let mut stopped = false;
@@ -5496,9 +5692,9 @@ fn copy_may_read_stale(
 /// multi-block constant expressions & constant branches to a fixed point.
 fn global_copy_and_const_prop(f: &mut IrFn, def_count: &[usize]) {
     // 1. Collect all single-def -> single-def copies across the entire function
-    let mut global_copies: HashMap<VReg, VReg> = HashMap::new();
+    let mut global_copies: HashMap<VReg, VReg> = HashMap::default();
     // Where each copy is: its block and place in it.
-    let mut copy_at: HashMap<VReg, (BlockId, usize)> = HashMap::new();
+    let mut copy_at: HashMap<VReg, (BlockId, usize)> = HashMap::default();
     for (bi, bb) in f.blocks.iter().enumerate() {
         for (ii, ins) in bb.instrs.iter().enumerate() {
             if let Instr::Copy { dst, src } = *ins
@@ -5526,14 +5722,14 @@ fn global_copy_and_const_prop(f: &mut IrFn, def_count: &[usize]) {
             }
         }
         // Where each copied value and each copy's source is defined, and where each is read.
-        let mut def_at: HashMap<VReg, (BlockId, usize)> = HashMap::new();
-        let mut uses_at: HashMap<VReg, Vec<(BlockId, usize)>> = HashMap::new();
+        let mut def_at: HashMap<VReg, (BlockId, usize)> = HashMap::default();
+        let mut uses_at: HashMap<VReg, Vec<(BlockId, usize)>> = HashMap::default();
         let wanted: HashSet<VReg> = global_copies.keys().chain(global_copies.values()).copied().collect();
         for (bi, bb) in f.blocks.iter().enumerate() {
             if !doms.reachable(bi) {
                 continue;
             }
-            let mut used = HashSet::new();
+            let mut used = Few::<4>::new();
             for (ii, ins) in bb.instrs.iter().enumerate() {
                 if let Some(d) = instr_def_any(ins)
                     && wanted.contains(&d)
@@ -5603,8 +5799,8 @@ fn global_copy_and_const_prop(f: &mut IrFn, def_count: &[usize]) {
     }
 
     // 2. Fixed-point cross-block constant folding for single-def VRegs
-    let mut const_ints: HashMap<VReg, i64> = HashMap::new();
-    let mut const_floats: HashMap<VReg, f64> = HashMap::new();
+    let mut const_ints: HashMap<VReg, i64> = HashMap::default();
+    let mut const_floats: HashMap<VReg, f64> = HashMap::default();
     for bb in &f.blocks {
         for ins in &bb.instrs {
             match *ins {
@@ -5851,6 +6047,11 @@ struct SwitchFacts {
     use_site: Vec<UseSite>,
     /// Values written once in the function, by a constant.
     single_const: HashMap<VReg, i64>,
+    /// Values written once, by a byte with zeros above it.
+    single_byte: HashSet<VReg>,
+    written_once: Vec<bool>,
+    /// What a copy was made from, both written once: tests of the two are tests of one value.
+    copied: HashMap<VReg, VReg>,
 }
 
 impl SwitchFacts {
@@ -5858,19 +6059,30 @@ impl SwitchFacts {
         let n = f.vreg_types.len();
         let mut use_site = vec![UseSite::Unused; n];
         let mut def_count = vec![0usize; n];
-        let mut const_val: HashMap<VReg, i64> = HashMap::new();
+        let mut const_val: HashMap<VReg, i64> = HashMap::default();
+        let mut single_byte = HashSet::default();
+        let mut copied = HashMap::default();
         for &(p, _) in &f.params {
             def_count[p] += 1;
         }
-        let mut used = HashSet::new();
+        let mut used = Few::<4>::new();
         for bb in &f.blocks {
             used.clear();
             for ins in &bb.instrs {
                 collect_used_vregs(ins, &mut used);
                 if let Some(d) = instr_def_any(ins) {
                     def_count[d] += 1;
-                    if let Instr::ConstInt { val, .. } = ins {
-                        const_val.insert(d, *val);
+                    match ins {
+                        Instr::ConstInt { val, .. } => {
+                            const_val.insert(d, *val);
+                        }
+                        Instr::Load { size: MemSize::B1, signed: false, .. } | Instr::Trunc { size: MemSize::B1, signed: false, .. } => {
+                            single_byte.insert(d);
+                        }
+                        Instr::Copy { dst, src } if dst != src => {
+                            copied.insert(*dst, *src);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -5901,7 +6113,9 @@ impl SwitchFacts {
             }
         }
         let single_const = const_val.into_iter().filter(|&(v, _)| def_count[v] == 1).collect();
-        SwitchFacts { use_site, single_const }
+        single_byte.retain(|&v| def_count[v] == 1);
+        copied.retain(|&d, &mut s| def_count[d] == 1 && def_count[s] == 1);
+        SwitchFacts { use_site, single_const, single_byte, written_once: def_count.iter().map(|&n| n == 1).collect(), copied }
     }
 
     /// Read block `bb`'s ending as a `ChainTest`. Any block may be the head of a chain:
@@ -5952,6 +6166,10 @@ impl SwitchFacts {
         if !head && defined_here(x) {
             return None;
         }
+        let mut x = x;
+        while let Some(&from) = self.copied.get(&x) {
+            x = from;
+        }
         Some(ChainTest { x, set: compare_set(op, c, signed)?, then_bb, else_bb })
     }
 }
@@ -5975,14 +6193,20 @@ const SWITCH_MAX_TABLE: i128 = 1 << 16;
 /// Where every block a table would jump to only writes constants and then ends the same
 /// way (a `match` whose arms are all values), the table holds the values instead: see
 /// `value_lookup`. Those tables are added to the program's read-only data.
-fn form_switches(prog: &mut IrProgram) {
+/// `share`: arms that do the same are made one. Not in a `--debug` build, where a stack trace would
+/// then name the line of another arm.
+fn form_switches(prog: &mut IrProgram, share: bool) {
     let IrProgram { functions, globals, .. } = prog;
     for f in functions {
-        form_switches_fn(f, globals);
+        form_switches_fn(f, globals, share);
     }
 }
 
-fn form_switches_fn(f: &mut IrFn, globals: &mut Vec<IrGlobal>) {
+fn form_switches_fn(f: &mut IrFn, globals: &mut Vec<IrGlobal>, share: bool) {
+    let tags = Tags::of(f);
+    for b in &mut f.blocks {
+        b.instrs.retain(|i| !matches!(i, Instr::Below { .. }));
+    }
     if f.blocks.len() < SWITCH_MIN_TESTS {
         return;
     }
@@ -5999,12 +6223,45 @@ fn form_switches_fn(f: &mut IrFn, globals: &mut Vec<IrGlobal>) {
         let Some(first) = facts.test(&f.blocks[head], true) else {
             continue;
         };
-        let Some((segs, run)) = map_chain(&tests, head, &first) else {
+        let Some((mut segs, run)) = map_chain(&tests, head, &first) else {
             continue;
         };
-        if run.len() < SWITCH_MIN_TESTS {
+        let below = tags.bound(f, &facts, first.x, head);
+        if run.len() < if below.is_some() { FEW_TESTS } else { FEW_TESTS + 1 } {
             continue;
         }
+        if share {
+            let own = |v: VReg, b: BlockId| matches!(facts.use_site.get(v), Some(UseSite::Unused)) || facts.use_site.get(v) == Some(&UseSite::One(b));
+            let same = crate::alike::same_as(f, segs.iter().map(|s| s.2), &own);
+            for s in &mut segs {
+                s.2 = same.get(&s.2).copied().unwrap_or(s.2);
+            }
+            segs.dedup_by(|next, last| {
+                let one = next.2 == last.2;
+                if one {
+                    last.1 = next.1;
+                }
+                one
+            });
+        }
+        if let Some(n) = below {
+            segs.retain_mut(|s| {
+                (s.0, s.1) = (s.0.max(0), s.1.min(n - 1));
+                s.0 <= s.1
+            });
+        }
+        let before = f.blocks.len();
+        let one_way = matches!(segs[..], [_]).then(|| (Vec::new(), Terminator::Jump(segs[0].2)));
+        let made = one_way.or_else(|| bit_test(f, &facts.use_site, first.x, &segs, below)).or_else(|| whole_table(f, &mut vt, first.x, &segs, below.filter(|_| run.len() > FEW_TESTS)?));
+        let made = match made {
+            Some(made) => made,
+            None if run.len() < SWITCH_MIN_TESTS => continue,
+            None if let Some(segs) = two_ways(f, &segs) => {
+                let read = below.and_then(|n| whole_table(f, &mut vt, first.x, &segs, n));
+                read.unwrap_or_else(|| build_dispatch(f, &mut vt, first.x, &segs))
+            }
+            None => build_dispatch(f, &mut vt, first.x, &segs),
+        };
         for &b in &run {
             absorbed[b] = true;
         }
@@ -6013,8 +6270,7 @@ fn form_switches_fn(f: &mut IrFn, globals: &mut Vec<IrGlobal>) {
             let at = f.blocks[head].instrs.iter().rposition(|i| !i.is_mark()).expect("the test");
             f.blocks[head].instrs.remove(at);
         }
-        let before = f.blocks.len();
-        let (instrs, term) = build_dispatch(f, &mut vt, first.x, &segs);
+        let (instrs, term) = made;
         added.push((head, before..f.blocks.len()));
         f.blocks[head].instrs.extend(instrs);
         f.blocks[head].term = term;
@@ -6027,8 +6283,8 @@ fn form_switches_fn(f: &mut IrFn, globals: &mut Vec<IrGlobal>) {
     empty_unreachable_blocks(f);
     // Lay each dispatch's blocks out right after its head, each before the blocks it
     // passes to (they were made the other way round), so that none of its jumps goes
-    // backwards: codegen reads a backward jump as a loop. Codegen finds blocks by id, so
-    // ids need not follow the layout from here on.
+    // backwards: codegen reads a backward jump as a loop. Then number them as they lie: what
+    // comes after finds a block by its number as often as by its place.
     let mut after: HashMap<BlockId, std::ops::Range<BlockId>> = added.into_iter().collect();
     let original = f.blocks.len() - after.values().map(|r| r.len()).sum::<usize>();
     let mut by_id: Vec<Option<BasicBlock>> = std::mem::take(&mut f.blocks).into_iter().map(Some).collect();
@@ -6036,6 +6292,19 @@ fn form_switches_fn(f: &mut IrFn, globals: &mut Vec<IrGlobal>) {
         f.blocks.push(by_id[id].take().expect("each block is laid out once"));
         if let Some(range) = after.remove(&id) {
             f.blocks.extend(range.rev().map(|b| by_id[b].take().expect("each block is laid out once")));
+        }
+    }
+    let mut place = vec![0; f.blocks.len()];
+    for (at, b) in f.blocks.iter().enumerate() {
+        place[b.id] = at;
+    }
+    for (at, b) in f.blocks.iter_mut().enumerate() {
+        b.id = at;
+        match &mut b.term {
+            Terminator::Jump(t) => *t = place[*t],
+            Terminator::Branch { then_bb, else_bb, .. } => (*then_bb, *else_bb) = (place[*then_bb], place[*else_bb]),
+            Terminator::Switch { targets, default, .. } => targets.iter_mut().chain([default]).for_each(|t| *t = place[*t]),
+            Terminator::Ret(_) | Terminator::TailCall { .. } | Terminator::None => {}
         }
     }
 }
@@ -6094,7 +6363,7 @@ fn map_chain(
         }
     }
 
-    let mut walk = Walk { tests, x: first.x, run: Vec::new(), in_run: HashSet::new() };
+    let mut walk = Walk { tests, x: first.x, run: Vec::new(), in_run: HashSet::default() };
     let mut list: Vec<(ValueSet, BlockId)> = Vec::new();
     let (mut set, mut then_bb, mut else_bb) = walk.node(head, first);
     loop {
@@ -6169,6 +6438,244 @@ fn paint(canvas: &mut BTreeMap<i64, (i64, BlockId)>, lo: i64, hi: i64, target: B
     canvas.insert(lo, (hi, target));
 }
 
+/// How many tests of one value are worth one test of a bit, where the value is known to be small; one
+/// more where it is not, or for a table read with no test before it.
+const FEW_TESTS: usize = 2;
+/// The bits one test can ask of.
+const WORD: i64 = 64;
+
+/// Which values are tags, and so below some number, from where in the function on.
+struct Tags {
+    /// The block it is said in, the value, the number, and whether that block does not write it after.
+    said: Vec<(BlockId, VReg, i64, bool)>,
+    doms: Option<DomTree>,
+}
+
+impl Tags {
+    /// What `f` says of its tags (`Instr::Below`).
+    fn of(f: &IrFn) -> Tags {
+        let mut said = Vec::new();
+        for b in &f.blocks {
+            for (at, i) in b.instrs.iter().enumerate() {
+                if let Instr::Below { val, n } = *i {
+                    said.push((b.id, val, n, !b.instrs[at..].iter().any(|i| instr_def_any(i) == Some(val))));
+                }
+            }
+        }
+        let doms = (!said.is_empty()).then(|| reachable_preds_and_doms(f).1);
+        Tags { said, doms }
+    }
+
+    /// What `x` is known to be below at the end of block `head`, and not negative.
+    fn bound(&self, f: &IrFn, facts: &SwitchFacts, x: VReg, head: BlockId) -> Option<i64> {
+        let holds = |&&(b, val, _, stays): &&(BlockId, VReg, i64, bool)| {
+            val == x && (b == head && stays || facts.written_once[x] && self.doms.as_ref().is_some_and(|d| d.dominates(b, head)))
+        };
+        debug_assert!(head < f.blocks.len());
+        self.said.iter().filter(holds).map(|s| s.2).chain(facts.single_byte.contains(&x).then_some(256)).min()
+    }
+}
+
+/// The blocks of `f` that `form_switches` leaves nothing of, and how many runs of tests they are:
+/// tests whose every end writes constants, which become a table read or a test of a bit.
+pub(crate) fn blocks_of_tables(f: &IrFn) -> (HashSet<BlockId>, usize) {
+    let (mut gone, mut runs) = (HashSet::default(), 0);
+    if f.blocks.len() < SWITCH_MIN_TESTS {
+        return (gone, runs);
+    }
+    let facts = SwitchFacts::of(f);
+    let tags = Tags::of(f);
+    let tests: Vec<Option<ChainTest>> = f.blocks.iter().map(|bb| facts.test(bb, false)).collect();
+    for head in reverse_postorder(f) {
+        if gone.contains(&head) {
+            continue;
+        }
+        let Some(first) = facts.test(&f.blocks[head], true) else { continue };
+        let Some((segs, run)) = map_chain(&tests, head, &first) else { continue };
+        if run.len() < if tags.bound(f, &facts, first.x, head).is_some() { FEW_TESTS + 1 } else { SWITCH_MIN_TESTS } {
+            continue;
+        }
+        let mut ends = segs.iter().map(|s| constant_block(&f.blocks[s.2], &facts.use_site));
+        let Some(Some(one)) = ends.next() else { continue };
+        if ends.all(|e| e.is_some_and(|e| e.ending == one.ending && e.outs.iter().map(|o| o.0).eq(one.outs.iter().map(|o| o.0)))) {
+            runs += 1;
+            gone.extend(run.into_iter().filter(|&b| b != head).chain(segs.iter().map(|s| s.2)));
+        }
+    }
+    (gone, runs)
+}
+
+/// `answer`, 0 or 1, given as the blocks tested for gave it: written `to`, or given back.
+fn answered(code: &mut Vec<Instr>, answer: VReg, to: Option<VReg>, ending: Ending) -> Terminator {
+    if let Some(dst) = to {
+        code.push(Instr::Copy { dst, src: answer });
+    }
+    match ending {
+        Ending::Jump(t) => Terminator::Jump(t),
+        Ending::Ret(r) => Terminator::Ret(r),
+        Ending::RetConst(ty) => Terminator::Ret(Some((answer, ty))),
+        Ending::GiveConst(types) => {
+            code.push(Instr::Give { vals: vec![(answer, types[0])] });
+            Terminator::Ret(None)
+        }
+        Ending::Give(vals) => {
+            code.push(Instr::Give { vals });
+            Terminator::Ret(None)
+        }
+    }
+}
+
+/// `x` tested once for all of `segs`, where they go to two places: whether its bit is set in a word
+/// that has one for each value going to the one. `below` is what `x` is known to be below.
+fn bit_test(f: &mut IrFn, use_site: &[UseSite], x: VReg, segs: &[Segment], below: Option<i64>) -> Option<(Vec<Instr>, Terminator)> {
+    let out = segs.first()?.2;
+    let within = segs.iter().map(|s| s.2).find(|&t| t != out)?;
+    if segs.iter().any(|s| s.2 != out && s.2 != within) {
+        return None;
+    }
+    let of_out = constant_block(&f.blocks[out], use_site);
+    let of_within = constant_block(&f.blocks[within], use_site);
+    // What the two places write, where it is a `bool` or a number that is 0 or 1 and nothing else.
+    let value = match (&of_out, &of_within) {
+        (Some(p), Some(q)) if p.ending == q.ending => match (&p.outs[..], &q.outs[..], &p.ret[..], &q.ret[..]) {
+            (&[(r, Konst::Int(a))], &[(s, Konst::Int(b))], [], []) if r == s => Some((Some(r), a, b, p.ending.clone())),
+            (&[], &[], &[Konst::Int(a)], &[Konst::Int(b)]) => Some((None, a, b, p.ending.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+    .filter(|&(_, a, b, _)| (a, b) == (0, 1) || (a, b) == (1, 0));
+    // A table of the constants answers at once, where nothing has to be asked first.
+    if value.is_none() && of_out.is_some() && of_within.is_some() {
+        return None;
+    }
+    // One unbroken run of values between two that go elsewhere is one comparison, counted from its
+    // first.
+    if let [_, (lo, hi, _), last] = *segs
+        && last.2 == out
+    {
+        let (from, most) = (new_i64_vreg(f), new_i64_vreg(f));
+        let (index, held) = (new_i64_vreg(f), new_i64_vreg(f));
+        let turned = value.as_ref().is_some_and(|v| v.1 == 1);
+        let mut code = vec![
+            Instr::ConstInt { dst: from, val: lo },
+            Instr::BinOp { dst: index, op: BinaryOp::Sub, lhs: x, rhs: from, ty: IrTy::I64, signed: false },
+            Instr::ConstInt { dst: most, val: hi.wrapping_sub(lo) },
+            Instr::BinOp { dst: held, op: if turned { BinaryOp::Gt } else { BinaryOp::Le }, lhs: index, rhs: most, ty: IrTy::I64, signed: false },
+        ];
+        let term = match value {
+            None => Terminator::Branch { cond: held, then_bb: within, else_bb: out },
+            Some((to, _, _, ending)) => answered(&mut code, held, to, ending),
+        };
+        return Some((code, term));
+    }
+    // The first value the word has a bit for, and whether `x` may be one it has none for.
+    let (lo, asked) = if below.is_some_and(|n| n <= WORD) {
+        (0, false)
+    } else {
+        let inner = &segs[1..];
+        let inner = if segs.last()?.2 == out { &inner[..inner.len() - 1] } else { return None };
+        let (lo, hi) = (inner.first()?.0, inner.last()?.1);
+        if hi as i128 - lo as i128 >= WORD as i128 {
+            return None;
+        }
+        (if lo >= 0 && hi < WORD { 0 } else { lo }, true)
+    };
+    let mut word = 0u64;
+    for s in segs.iter().filter(|s| s.2 == within) {
+        (s.0..=s.1).for_each(|v| word |= 1 << (v - lo));
+    }
+    let mut code = Vec::new();
+    let mut number = |f: &mut IrFn, val: i64| {
+        let c = new_i64_vreg(f);
+        code.push(Instr::ConstInt { dst: c, val });
+        c
+    };
+    let zero_is_one = value.as_ref().is_some_and(|v| v.1 == 1);
+    if zero_is_one && !asked {
+        word = !word;
+    }
+    let (from, bits, one) = (number(f, lo), number(f, word as i64), number(f, 1));
+    let index = if lo == 0 {
+        x
+    } else {
+        let d = new_i64_vreg(f);
+        code.push(Instr::BinOp { dst: d, op: BinaryOp::Sub, lhs: x, rhs: from, ty: IrTy::I64, signed: false });
+        d
+    };
+    let ask = |f: &mut IrFn, op, lhs, rhs| {
+        let dst = new_i64_vreg(f);
+        (dst, Instr::BinOp { dst, op, lhs, rhs, ty: IrTy::I64, signed: false })
+    };
+    let (moved, shift) = ask(f, BinaryOp::Shr, bits, index);
+    let (set, and) = ask(f, BinaryOp::BitAnd, moved, one);
+    if lo == 0 {
+        code.remove(0);
+    }
+    let few = asked.then(|| {
+        let many = new_i64_vreg(f);
+        let (few, less) = ask(f, BinaryOp::Lt, index, many);
+        (few, [Instr::ConstInt { dst: many, val: WORD }, less])
+    });
+    let Some((to, _, _, ending)) = value else {
+        let test = Terminator::Branch { cond: set, then_bb: within, else_bb: out };
+        let Some((few, less)) = few else {
+            code.extend([shift, and]);
+            return Some((code, test));
+        };
+        let word = code.iter().position(|i| matches!(i, Instr::ConstInt { dst, .. } if *dst == bits))?;
+        let mut then = vec![code.remove(word)];
+        let one = code.iter().position(|i| matches!(i, Instr::ConstInt { dst, .. } if *dst == one))?;
+        then.extend([code.remove(one), shift, and]);
+        code.extend(less);
+        let id = f.blocks.len();
+        f.blocks.push(BasicBlock { id, instrs: then, term: test });
+        return Some((code, Terminator::Branch { cond: few, then_bb: id, else_bb: out }));
+    };
+    code.extend([shift, and]);
+    let mut answer = set;
+    if let Some((few, less)) = few {
+        code.extend(less);
+        let (both, and) = ask(f, BinaryOp::BitAnd, answer, few);
+        code.push(and);
+        answer = both;
+        if zero_is_one {
+            let (other, xor) = ask(f, BinaryOp::BitXor, answer, one);
+            code.push(xor);
+            answer = other;
+        }
+    }
+    let term = answered(&mut code, answer, to, ending);
+    Some((code, term))
+}
+
+/// `segs`, where they go to two places and are for one table, sent to write which of the two it is: a
+/// byte for each value and one branch are less than an address for each and a jump there.
+fn two_ways(f: &mut IrFn, segs: &[Segment]) -> Option<Vec<Segment>> {
+    let (one, other) = (segs[0].2, segs.iter().map(|s| s.2).find(|&t| t != segs[0].2)?);
+    if segs.iter().any(|s| s.2 != one && s.2 != other) || choose_table(segs).is_none() {
+        return None;
+    }
+    let which = new_i64_vreg(f);
+    let goes = f.blocks.len();
+    f.blocks.push(BasicBlock { id: goes, instrs: Vec::new(), term: Terminator::Branch { cond: which, then_bb: other, else_bb: one } });
+    for val in [0, 1] {
+        f.blocks.push(BasicBlock { id: goes + 1 + val as usize, instrs: vec![Instr::ConstInt { dst: which, val }], term: Terminator::Jump(goes) });
+    }
+    Some(segs.iter().map(|&(lo, hi, t)| (lo, hi, goes + 1 + usize::from(t == other))).collect())
+}
+
+/// A table of what every value of `x` gives, all below `n`: read with nothing asked of `x` first. Not
+/// one much larger than the values that differ need.
+fn whole_table(f: &mut IrFn, vt: &mut ValueTables, x: VReg, segs: &[Segment], n: i64) -> Option<(Vec<Instr>, Terminator)> {
+    let inner = segs.last()?.0 - segs.first()?.1;
+    if n > WORD && n > 4 * inner {
+        return None;
+    }
+    let targets: Vec<BlockId> = segs.iter().flat_map(|s| std::iter::repeat_n(s.2, (s.1 - s.0 + 1) as usize)).collect();
+    value_lookup(f, vt, x, 0, &targets, None)
+}
+
 /// Code for block-ending dispatch on `x`, whose value lies in the ranges `segs` cover:
 /// instructions to add to the block, and its new ending. Blocks it needs are added to `f`.
 fn build_dispatch(f: &mut IrFn, vt: &mut ValueTables, x: VReg, segs: &[Segment]) -> (Vec<Instr>, Terminator) {
@@ -6182,10 +6689,12 @@ fn build_dispatch(f: &mut IrFn, vt: &mut ValueTables, x: VReg, segs: &[Segment])
             let count = (b as i128 - a as i128 + 1) as usize;
             targets.extend(std::iter::repeat_n(t, count));
         }
-        if let Some(lookup) = value_lookup(f, vt, x, lo, &targets, default) {
+        if let Some(lookup) = value_lookup(f, vt, x, lo, &targets, Some(default)) {
             return lookup;
         }
-        return (Vec::new(), Terminator::Switch { val: x, lo, targets, default });
+        if targets.len() <= SWITCH_MOST_SPREAD * (j - i + 1) {
+            return (Vec::new(), Terminator::Switch { val: x, lo, targets, default });
+        }
     }
     // Split off what lies below or above the densest cluster, so that it gets a table of
     // its own; with no cluster worth a table, halve.
@@ -6204,6 +6713,10 @@ fn build_dispatch(f: &mut IrFn, vt: &mut ValueTables, x: VReg, segs: &[Segment])
     ];
     (instrs, Terminator::Branch { cond: lt, then_bb: below, else_bb: above })
 }
+
+/// The most values a table of jumps has for each of its ranges. Fewer ranges over more are told apart
+/// by a test or two.
+const SWITCH_MOST_SPREAD: usize = 32;
 
 /// The run `segs[i..=j]` with the most ranges whose values fit one jump table, if it has
 /// enough ranges to be worth one.
@@ -6261,6 +6774,8 @@ fn choose_table(segs: &[Segment]) -> Option<(usize, usize, BlockId)> {
 const VALUE_TABLE_MAX_OUTPUTS: usize = 4;
 /// The most bytes the tables of one lookup may take, as much as the largest jump table.
 const VALUE_TABLE_MAX_BYTES: usize = 4 << 16;
+/// The most where every value has a place, to save asking whether one is in range.
+const WHOLE_TABLE_MAX_BYTES: usize = 512;
 
 /// What `value_lookup` needs beyond the function: where values are read, and the
 /// program's module-level data, which its tables join.
@@ -6270,14 +6785,14 @@ struct ValueTables<'a> {
 }
 
 /// A constant a block writes; a float as its `f64` bits.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Konst {
     Int(i64),
     Float(u64),
 }
 
 /// How a block that only writes constants ends.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Ending {
     Jump(BlockId),
     /// Returns nothing, or a value: one the block does not write, or one it writes that
@@ -6286,6 +6801,10 @@ enum Ending {
     /// Returns a constant the block writes that nothing else reads (`ConstBlock::ret`):
     /// blocks returning different constants from different registers end alike.
     RetConst(IrTy),
+    /// The same for a record given back in registers.
+    GiveConst(Vec<IrTy>),
+    /// Gives back values other blocks write and give back as well: they are among its `outs`.
+    Give(Vec<(VReg, IrTy)>),
 }
 
 /// What a block that only writes constants does.
@@ -6293,8 +6812,8 @@ struct ConstBlock {
     /// The values it leaves for later code, by register, in register order.
     outs: Vec<(VReg, Konst)>,
     ending: Ending,
-    /// The constant it returns, for `Ending::RetConst`.
-    ret: Option<Konst>,
+    /// The constants it returns, for `Ending::RetConst` and `Ending::GiveConst`.
+    ret: Vec<Konst>,
 }
 
 /// When `bb` does nothing but write constants (directly, or by copying ones it wrote) and
@@ -6308,8 +6827,14 @@ fn constant_block(bb: &BasicBlock, use_site: &[UseSite]) -> Option<ConstBlock> {
         _ => true,
     };
     let mut env: Vec<(VReg, Konst)> = Vec::new();
+    let mut given = None;
     for ins in bb.instrs.iter().filter(|i| !i.is_mark()) {
         let (dst, k) = match *ins {
+            // The last of its block.
+            Instr::Give { ref vals } => {
+                given = Some(vals);
+                continue;
+            }
             Instr::ConstInt { dst, val } => (dst, Konst::Int(val)),
             Instr::ConstFloat { dst, val } => (dst, Konst::Float(val.to_bits())),
             Instr::Copy { dst, src } => (dst, env.iter().find(|e| e.0 == src)?.1),
@@ -6320,11 +6845,22 @@ fn constant_block(bb: &BasicBlock, use_site: &[UseSite]) -> Option<ConstBlock> {
             None => env.push((dst, k)),
         }
     }
-    let mut ret = None;
+    let mut ret = Vec::new();
     let ending = match bb.term {
+        Terminator::Ret(None) if let Some(vals) = given => {
+            let of: Vec<Konst> = vals.iter().map(|v| env.iter().find(|e| e.0 == v.0).map(|e| e.1)).collect::<Option<_>>()?;
+            match vals.iter().filter(|v| read_outside(v.0)).count() {
+                0 => {
+                    ret = of;
+                    Ending::GiveConst(vals.iter().map(|v| v.1).collect())
+                }
+                n if n == vals.len() => Ending::Give(vals.clone()),
+                _ => return None,
+            }
+        }
         Terminator::Jump(t) => Ending::Jump(t),
         Terminator::Ret(Some((v, ty))) if !read_outside(v) && env.iter().any(|e| e.0 == v) => {
-            ret = env.iter().find(|e| e.0 == v).map(|e| e.1);
+            ret.extend(env.iter().find(|e| e.0 == v).map(|e| e.1));
             Ending::RetConst(ty)
         }
         Terminator::Ret(r) => Ending::Ret(r),
@@ -6340,6 +6876,7 @@ fn constant_block(bb: &BasicBlock, use_site: &[UseSite]) -> Option<ConstBlock> {
 fn entry_layout(ty: IrTy, vals: &[Konst]) -> Option<(MemSize, bool, usize, Vec<u8>)> {
     let mut bytes = Vec::new();
     match ty {
+        IrTy::Wide { .. } => None,
         IrTy::I64 => {
             let ints: Vec<i64> =
                 vals.iter().map(|k| if let Konst::Int(v) = *k { Some(v) } else { None }).collect::<Option<_>>()?;
@@ -6382,7 +6919,7 @@ fn entry_layout(ty: IrTy, vals: &[Konst]) -> Option<(MemSize, bool, usize, Vec<u
 /// constants to the same values and then end the same way becomes a lookup: when
 /// `x - lo`, taken as unsigned, is in range, a new block reads each value from a read-only
 /// table indexed by it and ends as the targets did; otherwise control goes to `default`
-/// as before. No jump per entry, and no indirect jump to mispredict. Returns the
+/// as before. With no `default`, `x` is known to be in range and is not asked. No jump per entry, and no indirect jump to mispredict. Returns the
 /// instructions to add to the dispatching block and its new ending.
 fn value_lookup(
     f: &mut IrFn,
@@ -6390,49 +6927,67 @@ fn value_lookup(
     x: VReg,
     lo: i64,
     targets: &[BlockId],
-    default: BlockId,
+    default: Option<BlockId>,
 ) -> Option<(Vec<Instr>, Terminator)> {
-    let mut blocks: HashMap<BlockId, ConstBlock> = HashMap::new();
+    let mut blocks: HashMap<BlockId, ConstBlock> = HashMap::default();
     for &t in targets {
-        if let std::collections::hash_map::Entry::Vacant(e) = blocks.entry(t) {
+        if let crate::quick::hash_map::Entry::Vacant(e) = blocks.entry(t) {
             e.insert(constant_block(&f.blocks[t], vt.use_site)?);
         }
     }
     let first = &blocks[&targets[0]];
-    let (ending, regs): (Ending, Vec<VReg>) = (first.ending, first.outs.iter().map(|e| e.0).collect());
+    let (ending, regs): (Ending, Vec<VReg>) = (first.ending.clone(), first.outs.iter().map(|e| e.0).collect());
     let alike = |b: &ConstBlock| b.ending == ending && b.outs.iter().map(|e| e.0).eq(regs.iter().copied());
-    let columns = regs.len() + usize::from(matches!(ending, Ending::RetConst(_)));
+    let columns = regs.len() + first.ret.len();
     if columns > VALUE_TABLE_MAX_OUTPUTS || !blocks.values().all(alike) {
         return None;
     }
-    // One table per value written, and one for the value returned: (where it goes, layout).
+    // One table per value written, and one for each value returned: (where it goes, layout). What is
+    // the same in every row needs none.
     let mut tables = Vec::with_capacity(columns);
-    for (k, &r) in regs.iter().enumerate() {
-        let vals: Vec<Konst> = targets.iter().map(|t| blocks[t].outs[k].1).collect();
-        tables.push((r, entry_layout(f.vreg_types[r], &vals)?));
-    }
-    let returned = match ending {
-        Ending::RetConst(ty) => {
-            let vals: Vec<Konst> = targets.iter().map(|t| blocks[t].ret.expect("a constant is returned")).collect();
-            Some((ty, entry_layout(ty, &vals)?))
+    let mut fixed = Vec::new();
+    let mut column = |r: VReg, ty: IrTy, vals: Vec<Konst>| {
+        if vals.iter().all(|&v| v == vals[0]) {
+            fixed.push(match vals[0] {
+                Konst::Int(val) => Instr::ConstInt { dst: r, val },
+                Konst::Float(bits) => Instr::ConstFloat { dst: r, val: f64::from_bits(bits) },
+            });
+        } else {
+            tables.push((r, entry_layout(ty, &vals)?));
         }
-        _ => None,
+        Some(())
     };
-    let bytes = tables.iter().map(|(_, t)| t.3.len()).chain(returned.iter().map(|(_, t)| t.3.len())).sum::<usize>();
-    if bytes > VALUE_TABLE_MAX_BYTES {
+    for (k, &r) in regs.iter().enumerate() {
+        column(r, f.vreg_types[r], targets.iter().map(|t| blocks[t].outs[k].1).collect())?;
+    }
+    let types = match &ending {
+        Ending::RetConst(ty) => vec![*ty],
+        Ending::GiveConst(types) => types.clone(),
+        _ => Vec::new(),
+    };
+    let mut returned = Vec::with_capacity(types.len());
+    for (k, ty) in types.into_iter().enumerate() {
+        let r = f.vreg_types.len() + k;
+        column(r, ty, targets.iter().map(|t| blocks[t].ret[k]).collect())?;
+        returned.push((r, ty));
+    }
+    let bytes = tables.iter().map(|(_, t)| t.3.len()).sum::<usize>();
+    let most = if default.is_none() { WHOLE_TABLE_MAX_BYTES } else { VALUE_TABLE_MAX_BYTES };
+    if bytes > most {
         return None;
     }
-    let term = match (ending, returned) {
-        (Ending::RetConst(_), Some((ty, layout))) => {
-            f.vreg_types.push(ty);
-            let r = f.vreg_types.len() - 1;
-            tables.push((r, layout));
-            Terminator::Ret(Some((r, ty)))
+    f.vreg_types.extend(returned.iter().map(|r| r.1));
+    let term = match ending {
+        Ending::RetConst(_) => Terminator::Ret(Some(returned[0])),
+        Ending::GiveConst(_) => Terminator::Ret(None),
+        Ending::Give(vals) => {
+            returned = vals;
+            Terminator::Ret(None)
         }
-        (Ending::Jump(t), _) => Terminator::Jump(t),
-        (Ending::Ret(r), _) => Terminator::Ret(r),
-        (Ending::RetConst(_), None) => unreachable!("a returned constant has a table"),
+        Ending::Jump(t) => Terminator::Jump(t),
+        Ending::Ret(r) => Terminator::Ret(r),
     };
+    let gives = matches!(term, Terminator::Ret(None)) && !returned.is_empty();
 
     // The index, `x - lo`, and the range check. The index has a register of its own when
     // `x` is one of the values written, so that writing it does not move later reads.
@@ -6456,8 +7011,10 @@ fn value_lookup(
     };
     let len = new_i64_vreg(f);
     let in_range = new_i64_vreg(f);
-    instrs.push(Instr::ConstInt { dst: len, val: targets.len() as i64 });
-    instrs.push(Instr::BinOp { dst: in_range, op: BinaryOp::Lt, lhs: index, rhs: len, ty: IrTy::I64, signed: false });
+    if default.is_some() {
+        instrs.push(Instr::ConstInt { dst: len, val: targets.len() as i64 });
+        instrs.push(Instr::BinOp { dst: in_range, op: BinaryOp::Lt, lhs: index, rhs: len, ty: IrTy::I64, signed: false });
+    }
 
     // The lookup: per value, its table's address plus the scaled index, then the load
     // (in this order, which codegen folds into one indexed load).
@@ -6490,6 +7047,14 @@ fn value_lookup(
         body.push(Instr::BinOp { dst: addr, op: BinaryOp::Add, lhs: base, rhs: scaled, ty: IrTy::I64, signed: false });
         body.push(Instr::Load { dst: r, addr, size, signed });
     }
+    body.extend(fixed);
+    if gives {
+        body.push(Instr::Give { vals: returned });
+    }
+    let Some(default) = default else {
+        instrs.extend(body);
+        return Some((instrs, term));
+    };
     let id = f.blocks.len();
     f.blocks.push(BasicBlock { id, instrs: body, term });
     Some((instrs, Terminator::Branch { cond: in_range, then_bb: id, else_bb: default }))
@@ -6503,7 +7068,7 @@ pub(crate) fn reverse_postorder(f: &IrFn) -> Vec<BlockId> {
     let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
     seen[0] = true;
     while let Some(&mut (b, ref mut k)) = stack.last_mut() {
-        let succs = block_successors(&f.blocks[b].term);
+        let succs = ways_on(&f.blocks[b].term);
         if let Some(&s) = succs.get(*k) {
             *k += 1;
             if !seen[s] {
@@ -6517,15 +7082,6 @@ pub(crate) fn reverse_postorder(f: &IrFn) -> Vec<BlockId> {
     }
     order.reverse();
     order
-}
-
-fn block_successors(term: &Terminator) -> Vec<BlockId> {
-    match term {
-        Terminator::Jump(t) => vec![*t],
-        Terminator::Branch { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
-        Terminator::Switch { targets, default, .. } => targets.iter().chain([default]).copied().collect(),
-        Terminator::Ret(_) | Terminator::None | Terminator::TailCall { .. } => Vec::new(),
-    }
 }
 
 /// Leave blocks nothing reaches any more empty, which codegen skips.
@@ -6580,13 +7136,63 @@ pure_fn: false,
         }
     }
 
+    /// Tests of `x` for 0, 100, 200 and so on, each going to a block that calls a function: told apart
+    /// by halves, whose blocks are laid out after the first test and before the arms.
+    #[test]
+    fn blocks_are_numbered_as_they_lie_once_dispatches_are_formed() {
+        let mut f = writes_its_own_scrutinee();
+        f.blocks.clear();
+        let (tests, end) = (6, 12);
+        for k in 0..tests {
+            let (c, eq) = (new_i64_vreg(&mut f), new_i64_vreg(&mut f));
+            let instrs = vec![
+                Instr::ConstInt { dst: c, val: 1_000_000 * k as i64 },
+                Instr::BinOp { dst: eq, op: BinaryOp::Eq, lhs: 0, rhs: c, ty: IrTy::I64, signed: true },
+            ];
+            let else_bb = if k + 1 < tests { k + 1 } else { end };
+            f.blocks.push(BasicBlock { id: k, instrs, term: Terminator::Branch { cond: eq, then_bb: tests + k, else_bb } });
+        }
+        for id in tests..=end {
+            let dst = new_i64_vreg(&mut f);
+            let instrs = vec![Instr::Call { dst: Some(dst), fn_id: id, args: Vec::new(), ret_ty: Some(IrTy::I64) }];
+            f.blocks.push(BasicBlock { id, instrs, term: Terminator::Ret(Some((dst, IrTy::I64))) });
+        }
+        form_switches_fn(&mut f, &mut Vec::new(), true);
+        assert!(f.blocks.len() > end + 1, "the halves have blocks");
+        assert!(f.blocks.iter().enumerate().all(|(at, b)| b.id == at));
+        // Each value still comes to the call it did.
+        for k in 0..=tests as i64 {
+            let (x, mut at) = (if k < tests as i64 { k * 1_000_000 } else { 5 }, 0);
+            let called = loop {
+                let b = &f.blocks[at];
+                if let Some(Instr::Call { fn_id, .. }) = b.instrs.last() {
+                    break *fn_id;
+                }
+                let mut held = HashMap::from_iter([(0, x)]);
+                for i in &b.instrs {
+                    match *i {
+                        Instr::ConstInt { dst, val } => held.insert(dst, val),
+                        Instr::BinOp { dst, op, lhs, rhs, signed, .. } => held.insert(dst, fold_int_binop(op, held[&lhs], held[&rhs], signed).unwrap()),
+                        _ => panic!("{i:?}"),
+                    };
+                }
+                at = match b.term {
+                    Terminator::Branch { cond, then_bb, else_bb } => if held[&cond] != 0 { then_bb } else { else_bb },
+                    Terminator::Jump(t) => t,
+                    ref t => panic!("{t:?}"),
+                };
+            };
+            assert_eq!(called, tests + k as usize);
+        }
+    }
+
     #[test]
     fn value_lookup_keeps_its_index_when_the_scrutinee_is_written() {
         let mut f = writes_its_own_scrutinee();
         let facts = SwitchFacts::of(&f);
         let mut globals = Vec::new();
         let mut vt = ValueTables { use_site: &facts.use_site, globals: &mut globals };
-        let (instrs, term) = value_lookup(&mut f, &mut vt, 0, 0, &[1, 2, 3, 4], 5).expect("a lookup");
+        let (instrs, term) = value_lookup(&mut f, &mut vt, 0, 0, &[1, 2, 3, 4], Some(5)).expect("a lookup");
         assert_eq!(globals.len(), 2, "one table per value written");
         let Terminator::Branch { then_bb, else_bb: 5, .. } = term else { panic!("{term:?}") };
         // The index is a copy of `x` made before any load, and no address reads `x`.
@@ -6616,7 +7222,7 @@ pure_fn: false,
         };
         for round in 0..3000 {
             let n = 1 + next(if round % 10 == 0 { 120 } else { 14 });
-            let mut succs: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+            let mut succs: Vec<Few> = vec![Few::new(); n];
             match round % 4 {
                 // Anything to anything.
                 0 => {
@@ -6662,8 +7268,8 @@ pure_fn: false,
                     }
                 }
             }
-            let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
-            let mut reached: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+            let mut preds: Vec<Few> = vec![Few::new(); n];
+            let mut reached: Vec<Few> = vec![Few::new(); n];
             for b in 0..n {
                 if seen[b] {
                     for &t in &succs[b] {

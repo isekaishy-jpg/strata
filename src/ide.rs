@@ -24,11 +24,11 @@ pub fn escape_json(s: &str) -> String {
 pub fn diagnostic_to_json(diag: &Diagnostic) -> String {
     format!(
         "{{\"ok\":false,\"diagnostics\":[{{\"file\":\"{}\",\"line\":{},\"col\":{},\"start\":{},\"end\":{},\"message\":\"{}\"}}]}}",
-        escape_json(&diag.file_name),
-        diag.span.line,
-        diag.span.col,
-        diag.span.start,
-        diag.span.end,
+        escape_json(&crate::locate::plain(std::path::Path::new(&diag.file_name)).display().to_string()),
+        diag.span.line(),
+        diag.span.col(),
+        diag.span.start(),
+        diag.span.end(),
         escape_json(&diag.message)
     )
 }
@@ -82,10 +82,10 @@ fn extract_symbols_json_here(src: &str, file_name: &str) -> Result<String, Diagn
             escape_json(&name),
             kind,
             vis,
-            item.span.line,
-            item.span.col,
-            item.span.start,
-            item.span.end
+            item.span.line(),
+            item.span.col(),
+            item.span.start(),
+            item.span.end()
         ));
     }
 

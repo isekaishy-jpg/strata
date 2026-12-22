@@ -143,6 +143,14 @@ pub struct Machine<'a> {
     quantum_end: u64,
     /// Which thread holds each slim reader/writer lock, by its address.
     pub(super) locks: HashMap<u64, usize>,
+    /// Which threads hold each to read.
+    pub(super) readers: HashMap<u64, Vec<usize>>,
+    /// Which thread is doing each one-time setup under way, by its address.
+    pub(super) setups: HashMap<u64, usize>,
+    /// When each waitable timer goes off (in `Host::millis`), by its handle.
+    pub(super) timers: HashMap<u64, u64>,
+    /// What each fiber-local slot calls when a thread ends, or 0.
+    pub(super) fls: Vec<u64>,
     /// The threads waiting on each condition variable, by its address, first first.
     pub(super) conds: HashMap<u64, Vec<usize>>,
     pub(super) events: HashMap<u64, Event>,
@@ -245,6 +253,10 @@ impl<'a> Machine<'a> {
             cur: 0,
             quantum_end: QUANTUM,
             locks: HashMap::new(),
+            readers: HashMap::new(),
+            setups: HashMap::new(),
+            timers: HashMap::new(),
+            fls: Vec::new(),
             conds: HashMap::new(),
             events: HashMap::new(),
             semaphores: HashMap::new(),
@@ -455,7 +467,26 @@ impl<'a> Machine<'a> {
         if self.frames.is_empty() {
             let code = if self.codes[f.code].returns { value.map_or(0, |(v, _)| v as i64) } else { 0 };
             if self.cur != 0 {
-                return Err(Stop::ThreadDone(code as u32 as i64));
+                let code = *self.threads[self.cur].ended.get_or_insert(code as u32 as i64);
+                // What its fiber-local slots hold is handed to what each slot was made with, each a
+                // call of its own, before the thread is over.
+                while let Some((slot, value)) = self.threads[self.cur].fls.pop() {
+                    let call = self.fls.get(slot).copied().unwrap_or(0);
+                    if call != 0 && value != 0 {
+                        let Some(code) = self.code_of(call) else {
+                            return Err(Stop::Finding(format!("ends a thread whose FlsAlloc callback, at {call:#x}, is no function of the program")));
+                        };
+                        let frame = self.new_frame(code, &[(value, 0xFF)], None);
+                        self.frames.push(frame);
+                        return Ok(());
+                    }
+                }
+                return Err(Stop::ThreadDone(code));
+            }
+            // A thread never joined is stopped where it is as the program ends, or before it begins.
+            let left = self.handles.values().filter(|h| matches!(h, Handle::Thread(_))).count();
+            if self.race.is_some() && left > 0 {
+                return Err(Stop::Finding(format!("returns from `main` without joining {left} thread{} it started", if left == 1 { "" } else { "s" })));
             }
             return Err(Stop::End(Box::new(End::Exit(code))));
         }
@@ -670,6 +701,12 @@ impl<'a> Machine<'a> {
 
     fn instr(&mut self, c: &Code, ins: &Instr) -> Run<()> {
         match ins {
+            // A note of which values belong together; lanes are made by the optimizer, after which
+            // rails never looks.
+            Instr::Lanes { .. } | Instr::Below { .. } => {}
+            Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
+                unreachable!("made by the optimizer")
+            }
             Instr::ConstInt { dst, val } => self.put(*dst, *val as u64),
             Instr::ConstFloat { dst, val } => {
                 let bits = if c.vregs[*dst] == IrTy::F32 { (*val as f32).to_bits() as u64 } else { val.to_bits() };
@@ -751,7 +788,7 @@ impl<'a> Machine<'a> {
                     self.stored_origins.remove(&a);
                 }
             }
-            Instr::MemCopy { dst, src, size } => {
+            Instr::MemCopy { dst, src, size, .. } => {
                 let (d, s) = (self.used(*dst)?, self.used(*src)?);
                 self.mem.copy(d, s, *size)?;
                 self.access(s, *size, false, false)?;
@@ -794,6 +831,7 @@ impl<'a> Machine<'a> {
                     IrTy::I64 => int_op(*op, l, r, *signed)?,
                     IrTy::F64 => float_op(*op, f64_of(l), f64_of(r), |x| x.to_bits())?,
                     IrTy::F32 => float_op(*op, f32_of(l) as f64, f32_of(r) as f64, |x| (x as f32).to_bits() as u64)?,
+                    IrTy::Wide { .. } => unreachable!("made by the optimizer"),
                 };
                 self.put(*dst, v);
             }
@@ -1084,10 +1122,6 @@ impl<'a> Machine<'a> {
             Intrinsic::Xcr0 => Some(1 | set::XCR0 as u64),
             Intrinsic::Cycles => Some(self.steps),
             Intrinsic::DebugBuild => Some(0),
-            Intrinsic::Simd(op) => {
-                self.simd(op, args)?;
-                None
-            }
             Intrinsic::Fault => return Err(Stop::Finding("ran a compile-time fault: a fault in the compiler's code".to_string())),
         };
         if let (Some(d), Some(v)) = (dst, result) {
@@ -1096,45 +1130,6 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    fn simd(&mut self, op: strata::ast::SimdBinOp, args: &[VReg]) -> Run<()> {
-        use strata::ast::SimdBinOp as S;
-        let (d, a, b) = (self.used(args[0])?, self.used(args[1])?, self.used(args[2])?);
-        // Lanes of 8 bytes as f64, 4 as f32 or i32.
-        let (lanes, width, kind) = match op {
-            S::AddF64x2 | S::SubF64x2 | S::MulF64x2 | S::DivF64x2 => (2, 8, 'd'),
-            S::AddF64x4 | S::SubF64x4 | S::MulF64x4 | S::DivF64x4 => (4, 8, 'd'),
-            S::AddF32x8 | S::SubF32x8 | S::MulF32x8 | S::DivF32x8 => (8, 4, 'f'),
-            S::AddI32x4 | S::SubI32x4 => (4, 4, 'i'),
-            S::AddI32x8 | S::SubI32x8 => (8, 4, 'i'),
-        };
-        let which = match op {
-            S::AddF64x2 | S::AddF64x4 | S::AddF32x8 | S::AddI32x4 | S::AddI32x8 => '+',
-            S::SubF64x2 | S::SubF64x4 | S::SubF32x8 | S::SubI32x4 | S::SubI32x8 => '-',
-            S::MulF64x2 | S::MulF64x4 | S::MulF32x8 => '*',
-            S::DivF64x2 | S::DivF64x4 | S::DivF32x8 => '/',
-        };
-        for i in 0..lanes {
-            let at = (i * width) as u64;
-            let x = self.mem.load_written(a + at, width)?;
-            let y = self.mem.load_written(b + at, width)?;
-            let r = match kind {
-                'd' => {
-                    let (x, y) = (f64_of(x), f64_of(y));
-                    (match which { '+' => x + y, '-' => x - y, '*' => x * y, _ => x / y }).to_bits()
-                }
-                'f' => {
-                    let (x, y) = (f32_of(x), f32_of(y));
-                    (match which { '+' => x + y, '-' => x - y, '*' => x * y, _ => x / y }).to_bits() as u64
-                }
-                _ => {
-                    let (x, y) = (x as u32, y as u32);
-                    (if which == '+' { x.wrapping_add(y) } else { x.wrapping_sub(y) }) as u64
-                }
-            };
-            self.mem.store(d + at, width, r, 0xFF)?;
-        }
-        Ok(())
-    }
 }
 
 /// What `cpuid` gives for `leaf` (`eax`, `ebx`, `ecx`, `edx`): a processor with the instructions

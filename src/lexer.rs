@@ -50,6 +50,7 @@ pub enum TokenKind {
     Pipe,
     Caret,
     Tilde,
+    Dollar,
     Shl,
     Shr,
     EqEq,
@@ -102,6 +103,8 @@ pub enum TokenKind {
     RBrace,
 
     Label(String),
+    /// A name in backticks, which in a pattern is the value the name has.
+    Quoted(String),
     Newline,
     Eof,
 }
@@ -880,6 +883,7 @@ impl<'a> Lexer<'a> {
             (b'|', _) => TokenKind::Pipe,
             (b'^', _) => TokenKind::Caret,
             (b'~', _) => TokenKind::Tilde,
+            (b'$', _) => TokenKind::Dollar,
             (b'<', _) => TokenKind::Lt,
             (b'>', _) => TokenKind::Gt,
             (b'!', _) => TokenKind::Bang,
@@ -895,6 +899,23 @@ impl<'a> Lexer<'a> {
             (b']', _) => TokenKind::RBracket,
             (b'{', _) => TokenKind::LBrace,
             (b'}', _) => TokenKind::RBrace,
+            (b'`', _) => {
+                let from = self.pos;
+                while self.src.get(self.pos).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+                    self.advance();
+                }
+                let name = String::from_utf8_lossy(&self.src[from..self.pos]).into_owned();
+                let closed = self.src.get(self.pos) == Some(&b'`');
+                if name.is_empty() || name.as_bytes()[0].is_ascii_digit() || !closed {
+                    return Err(Diagnostic::new(
+                        Span::new(self.file_id, start, self.pos.max(start + 1), line, col),
+                        &self.file_name,
+                        "backticks hold one name, whose value a pattern is to be equal to: `` `limit` ``",
+                    ));
+                }
+                self.advance();
+                TokenKind::Quoted(name)
+            }
             _ => {
                 // The whole character, which beyond ASCII is more than the one byte read.
                 let rest = std::str::from_utf8(&self.src[start..]).ok().and_then(|text| text.chars().next());
@@ -932,6 +953,7 @@ impl TokenKind {
             K::Str(_) => return "a string".to_string(),
             K::Char(_) => return "a character".to_string(),
             K::Label(name) => return format!("the label `'{name}`"),
+            K::Quoted(name) => return format!("the name `{name}` in backticks"),
             K::Newline => return "the end of the line".to_string(),
             K::Eof => return "the end of the file".to_string(),
             K::Plus => "+",
@@ -943,6 +965,7 @@ impl TokenKind {
             K::Pipe => "|",
             K::Caret => "^",
             K::Tilde => "~",
+            K::Dollar => "$",
             K::Shl => "<<",
             K::Shr => ">>",
             K::EqEq => "==",

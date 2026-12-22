@@ -1,6 +1,6 @@
 # `kit.texture`: procedural textures
 
-Reference for Strata `v1.8.5`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/texture/bake.str`).
+Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/texture/bake.str`).
 
 `kit.texture` creates tileable surface data without a graphics device. The CPU tools depend on `kit.procgen`, `kit.math`, `kit.jobs` and `kit.openpbr`. Run `strata test tests/texture_bake.str --both --no-cache` from the Strata checkout.
 
@@ -53,7 +53,7 @@ using the checked offset and length, then call `Page.verify`. `open` also
 checks every payload. Keep source buffers immutable while borrowed.
 Checksums detect corruption. They do not authenticate the file.
 
-`kit.texture.blocks` encodes BC4 masks and BC5 tangent XY in linear space.
+`kit.texture.block.blocks` encodes BC4 masks and BC5 tangent XY in linear space.
 BC5 discards Z and A. Select RGBA8 for the normal and anisotropy plane,
 and for ORM with coat. BC3 is optional for base and emission. Compressed
 payloads use replicated edge padding on nonmultiples of four.

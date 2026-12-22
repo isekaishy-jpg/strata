@@ -266,6 +266,13 @@ def program(rng):
     expect = [int(env['q0']), int(env['q1'])] + [env[v] for v in p.vars] + env['arr'] + [env['rec']['a'], env['rec']['b']]
     decl = '\n'.join(f'    var {v}: {t} = (P[{k}] as {t})' for k, (v, t) in enumerate(p.vars.items()))
     arr = ', '.join(f'(({k * 7 - 20}) as {p.arr_t})' for k in range(8))
+    body = f'''{decl}
+    var q0 = P[0] % 2 == 0
+    var q1 = false
+    var arr: [8]{p.arr_t} = [{arr}]
+    var rec = Rec {{ a: (11 as {p.fa}), b: (0 -% (3 as {p.fb})) }}
+{chr(10).join(lines)}'''
+    ends = ['if q0 { 1 } else { 0 }', 'if q1 { 1 } else { 0 }'] + [f'{v} as i64' for v in p.vars] + [f'arr[{k}] as i64' for k in range(8)] + ['rec.a as i64', 'rec.b as i64']
     prints = '    io.println_i64(if q0 { 1 } else { 0 })\n    io.println_i64(if q1 { 1 } else { 0 })\n' + '\n'.join(f'    io.println_i64({v} as i64)' for v in p.vars)
     src = f'''use std.io
 
@@ -282,20 +289,23 @@ fn stir[T](p: *T, by: T) -> T {{
     return p.* ^ by
 }}
 
+// The same worked out when compiling, when what a `var` holds is not known.
+fn made() -> [{len(ends)}]i64 {{
+    let P: [{len(params)}]i64 = [{", ".join(map(str, params))}]
+{body}
+    return [{", ".join(ends)}]
+}}
+
 fn main() {{
-{decl}
-    var q0 = P[0] % 2 == 0
-    var q1 = false
-    var arr: [8]{p.arr_t} = [{arr}]
-    var rec = Rec {{ a: (11 as {p.fa}), b: (0 -% (3 as {p.fb})) }}
-{chr(10).join(lines)}
+{body}
 {prints}
     loop k in 0..8 {{ io.println_i64(arr[k] as i64) }}
     io.println_i64(rec.a as i64)
     io.println_i64(rec.b as i64)
+    loop i in 0..{len(ends)} {{ io.println_i64($made()[i]) }}
 }}
 '''
-    return src, [wrap(x, 'i64') for x in expect]
+    return src, 2 * [wrap(x, 'i64') for x in expect]
 
 
 def main():

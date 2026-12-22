@@ -130,24 +130,20 @@ fn generate_markdown_here(
                         let held = tag.as_ref().map(|t| format!(": {}", format_type_expr(t))).unwrap_or_default();
                         out.push_str(&format!("{vis_kw}type {name}{tparams}{held} =\n"));
                         for v in variants {
-                            if v.payload.is_empty() {
-                                // A value as it is written, such as `0x10`.
-                                let value = match (v.value, v.value_span) {
-                                    (Some(n), Some(at)) => format!(" = {}", src.get(at.start..at.end).map(str::trim).map(String::from).unwrap_or(n.to_string())),
-                                    (Some(n), None) => format!(" = {n}"),
-                                    _ => String::new(),
-                                };
-                                out.push_str(&format!("    | {}{value}\n", v.name));
+                            // What it is given as it is written, such as `0x10`.
+                            let given = v.given_span.and_then(|at| src.get(at.start()..at.end())).map(|s| format!(" = {}", s.trim())).unwrap_or_default();
+                            let carried = if v.payload.is_empty() {
+                                String::new()
                             } else {
-                                let ps: Vec<String> =
-                                    v.payload.iter().map(format_type_expr).collect();
-                                out.push_str(&format!("    | {}({})\n", v.name, ps.join(", ")));
-                            }
+                                let ps: Vec<String> = v.payload.iter().map(format_type_expr).collect();
+                                format!("({})", ps.join(", "))
+                            };
+                            out.push_str(&format!("    | {}{carried}{given}\n", v.name));
                         }
                     }
                 }
                 out.push_str("```\n\n");
-                let doc = extract_item_docs(&lines, it.span.line);
+                let doc = extract_item_docs(&lines, it.span.line());
                 if !doc.is_empty() {
                     out.push_str(&doc);
                     out.push_str("\n\n");
@@ -180,7 +176,7 @@ fn generate_markdown_here(
                     .unwrap_or_default();
                 out.push_str(&format!("### `{name}`\n\n"));
                 out.push_str(&format!("```strata\n{vis_kw}{kw} {name}{ty_s}\n```\n\n"));
-                let doc = extract_item_docs(&lines, it.span.line);
+                let doc = extract_item_docs(&lines, it.span.line());
                 if !doc.is_empty() {
                     out.push_str(&doc);
                     out.push_str("\n\n");
@@ -223,7 +219,7 @@ fn generate_markdown_here(
                 if let Some(group) = it.snode {
                     out.push_str(&format!("Member of `snode {}`.\n\n", module.snodes[group].name));
                 }
-                let doc = extract_item_docs(&lines, it.span.line);
+                let doc = extract_item_docs(&lines, it.span.line());
                 if !doc.is_empty() {
                     out.push_str(&doc);
                     out.push_str("\n\n");

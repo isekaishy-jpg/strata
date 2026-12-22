@@ -24,6 +24,8 @@ pub const QUANTUM: u64 = 20_000;
 const WAIT_OBJECT_0: u64 = 0;
 const WAIT_TIMEOUT: u64 = 0x102;
 const INFINITE: u64 = 0xFFFF_FFFF;
+/// What an `INIT_ONCE` holds once it is done.
+const SET_UP: u64 = 2;
 
 /// What a waiting thread waits for.
 #[derive(Debug, Clone)]
@@ -36,6 +38,10 @@ pub enum Wait {
     Semaphore(u64),
     /// The lock at this address to be free, to take it.
     Lock(u64),
+    /// The lock at this address to be held by no writer, to hold it to read.
+    ReadLock(u64),
+    /// The one-time setup at `once` to be over, or to be this thread's to do: which, goes to `pending`.
+    Setup { once: u64, pending: u64 },
     /// To be woken on the condition variable at `cv`, then to take the lock at `srw` again.
     Cond { cv: u64, srw: u64 },
     /// Its sleep to be over: ready once its deadline has passed.
@@ -71,12 +77,16 @@ pub struct Thread {
     pub last_error: u32,
     /// Its copies of the program's `threadlocal var`s, by global.
     pub locals: HashMap<usize, u64>,
+    /// What it keeps in fiber-local slots, by slot.
+    pub fls: Vec<(usize, u64)>,
+    /// What it ended with, once its first function has returned.
+    pub ended: Option<i64>,
 }
 
 impl Thread {
     pub fn new(index: usize, frames: Vec<super::machine::Frame>) -> Thread {
         // Windows numbers threads by fours; rails' start where a small program's would.
-        Thread { id: 4 + 4 * index as u32, frames, state: State::Running, last_error: 0, locals: HashMap::new() }
+        Thread { id: 4 + 4 * index as u32, frames, state: State::Running, last_error: 0, locals: HashMap::new(), fls: Vec::new(), ended: None }
     }
 }
 
@@ -137,7 +147,7 @@ impl Machine<'_> {
                 Some(done)
             }
             Wait::Lock(srw) => {
-                if self.locks.contains_key(srw) {
+                if self.locks.contains_key(srw) || self.readers.contains_key(srw) {
                     return None;
                 }
                 let (srw, done) = (*srw, b.done);
@@ -146,6 +156,31 @@ impl Machine<'_> {
                 if let Err(Stop::Finding(m)) = self.lock_taken(t, srw) {
                     self.pending = Some(m);
                 }
+                Some(done)
+            }
+            Wait::ReadLock(srw) => {
+                if self.locks.contains_key(srw) {
+                    return None;
+                }
+                let (srw, done) = (*srw, b.done);
+                self.read_lock_taken(t, srw);
+                Some(done)
+            }
+            Wait::Setup { once, pending } => {
+                let (once, pending, done) = (*once, *pending, b.done);
+                if self.setups.contains_key(&once) {
+                    return None;
+                }
+                // Memory looked at when the wait began.
+                let over = self.mem.load(once, 8).is_ok_and(|(v, _)| v == SET_UP);
+                if over {
+                    if let Some(r) = &mut self.race {
+                        r.acquire(t, Sync::Lock(once));
+                    }
+                } else {
+                    self.setups.insert(once, t);
+                }
+                let _ = self.mem.store(pending, 4, !over as u64, 0xFF);
                 Some(done)
             }
             Wait::Cond { .. } => None,
@@ -166,10 +201,21 @@ impl Machine<'_> {
                 Wait::Thread(o) => matches!(self.threads[*o].state, State::Done(_)),
                 Wait::Event(h) => self.events.get(h).is_some_and(|e| e.set),
                 Wait::Semaphore(h) => self.semaphores.get(h).is_some_and(|(c, _)| *c > 0),
-                Wait::Lock(srw) => !self.locks.contains_key(srw),
+                Wait::Lock(srw) => !self.locks.contains_key(srw) && !self.readers.contains_key(srw),
+                Wait::ReadLock(srw) => !self.locks.contains_key(srw),
+                Wait::Setup { once, .. } => !self.setups.contains_key(once),
                 Wait::Cond { .. } => false,
                 Wait::Sleep => b.deadline.is_some_and(|d| self.host.millis(self.steps) >= d),
             },
+        }
+    }
+
+    /// Thread `t` holds the lock at `srw` to read: it sees what the last writer did. The order locks are
+    /// taken in does not count it, since readers do not keep each other out.
+    fn read_lock_taken(&mut self, t: usize, srw: u64) {
+        self.readers.entry(srw).or_default().push(t);
+        if let Some(r) = &mut self.race {
+            r.acquire(t, Sync::Lock(srw));
         }
     }
 
@@ -183,6 +229,7 @@ impl Machine<'_> {
         let at = if t == self.cur { self.at_now_pub() } else { self.program_at(&self.threads[t].frames) };
         let r = self.race.as_mut().unwrap();
         r.acquire(t, Sync::Lock(srw));
+        r.acquire(t, Sync::Readers(srw));
         let Some(c) = r.lock_taken(t, srw, &held, at) else { return Ok(()) };
         let (other_thread, other_at) = c.other;
         let (taken, held) = (self.describe_addr(c.taken), self.describe_addr(c.held));
@@ -331,9 +378,14 @@ impl Machine<'_> {
                 Wait::Thread(o) => format!("waits for thread {} to end", self.threads[*o].id),
                 Wait::Event(_) => "waits for an event no thread will set".to_string(),
                 Wait::Semaphore(_) => "waits for a semaphore no thread will release".to_string(),
-                Wait::Lock(srw) => match self.locks.get(srw) {
-                    Some(&o) => format!("waits for a lock thread {} holds", self.threads[o].id),
-                    None => "waits for a lock".to_string(),
+                Wait::Lock(srw) | Wait::ReadLock(srw) => match (self.locks.get(srw), self.readers.get(srw).and_then(|r| r.first())) {
+                    (Some(&o), _) => format!("waits for a lock thread {} holds", self.threads[o].id),
+                    (None, Some(&o)) => format!("waits for a lock thread {} holds to read", self.threads[o].id),
+                    (None, None) => "waits for a lock".to_string(),
+                },
+                Wait::Setup { once, .. } => match self.setups.get(once) {
+                    Some(&o) => format!("waits for a setup thread {} is to finish", self.threads[o].id),
+                    None => "waits for a setup".to_string(),
                 },
                 Wait::Cond { .. } => "waits on a condition variable no thread will wake".to_string(),
                 Wait::Sleep => "sleeps".to_string(),
@@ -399,6 +451,19 @@ impl Machine<'_> {
             },
             "WaitForSingleObject" => {
                 let (h, ms) = (arg(0), arg(1) & 0xFFFF_FFFF);
+                if let Some(super::shims::Handle::Timer) = self.handles.get(&h) {
+                    // A sleep until it goes off, or for the limit where that is sooner.
+                    let left = self.timers.get(&h).map(|d| d.saturating_sub(self.host.millis(self.steps)));
+                    let (wait, result) = match left {
+                        Some(left) if ms == INFINITE || left <= ms => (left, WAIT_OBJECT_0),
+                        _ => (ms, WAIT_TIMEOUT),
+                    };
+                    if wait != 0 && (wait == INFINITE || self.others_alive()) {
+                        return Err(self.block(Wait::Sleep, wait, dst, result, result));
+                    }
+                    self.host.wait(wait);
+                    return Ok(Some(Some(result)));
+                }
                 let wait = match self.handles.get(&h) {
                     Some(super::shims::Handle::Thread(t)) => Wait::Thread(*t),
                     Some(super::shims::Handle::Event) => Wait::Event(h),
@@ -428,6 +493,46 @@ impl Machine<'_> {
                 }
                 self.host.wait(ms);
                 None
+            }
+            "FlsAlloc" => {
+                self.fls.push(arg(0));
+                Some(self.fls.len() as u64 - 1)
+            }
+            // The number is not given out again.
+            "FlsFree" => match self.fls.get_mut(arg(0) as u32 as usize) {
+                Some(call) => {
+                    *call = 0;
+                    Some(1)
+                }
+                None => Some(0),
+            },
+            "FlsGetValue" => {
+                let slot = arg(0) as u32 as usize;
+                Some(self.threads[self.cur].fls.iter().find(|f| f.0 == slot).map_or(0, |f| f.1))
+            }
+            "FlsSetValue" => {
+                let (slot, value) = (arg(0) as u32 as usize, arg(1));
+                if slot >= self.fls.len() {
+                    return Ok(Some(Some(0)));
+                }
+                let mine = &mut self.threads[self.cur].fls;
+                mine.retain(|f| f.0 != slot);
+                mine.push((slot, value));
+                Some(1)
+            }
+            "CreateWaitableTimerExW" => Some(self.new_handle(super::shims::Handle::Timer)),
+            "SetWaitableTimer" => {
+                let (h, due_at, period, call) = (arg(0), arg(1), arg(2) as u32, arg(3));
+                let due = self.mem.load(due_at, 8)?.0 as i64;
+                if period != 0 || call != 0 || due > 0 {
+                    return Ok(None);
+                }
+                let Some(super::shims::Handle::Timer) = self.handles.get(&h) else {
+                    return Err(Stop::Finding(format!("sets handle {h:#x} with SetWaitableTimer, which is not a timer")));
+                };
+                let at = self.host.millis(self.steps) + due.unsigned_abs().div_ceil(10_000);
+                self.timers.insert(h, at);
+                Some(1)
             }
             "CreateEventW" | "CreateEventA" => {
                 let h = self.new_handle(super::shims::Handle::Event);
@@ -487,7 +592,7 @@ impl Machine<'_> {
             },
             "InitializeSRWLock" => {
                 let srw = arg(0);
-                if let Some(&owner) = self.locks.get(&srw) {
+                if let Some(&owner) = self.locks.get(&srw).or_else(|| self.readers.get(&srw).and_then(|r| r.first())) {
                     return Err(Stop::Finding(format!("initializes a lock thread {} holds", self.threads[owner].id)));
                 }
                 self.mem.store(srw, 8, 0, 0xFF)?;
@@ -496,6 +601,15 @@ impl Machine<'_> {
             "AcquireSRWLockExclusive" | "TryAcquireSRWLockExclusive" => {
                 let srw = arg(0);
                 self.mem.load(srw, 8)?;
+                if let Some(held) = self.readers.get(&srw) {
+                    if name == "TryAcquireSRWLockExclusive" {
+                        return Ok(Some(Some(0)));
+                    }
+                    if held.contains(&self.cur) {
+                        return Err(Stop::Finding("takes a lock to write that it already holds to read, which it would wait for forever".to_string()));
+                    }
+                    return Err(self.block(Wait::Lock(srw), INFINITE, None, 0, 0));
+                }
                 match self.locks.get(&srw) {
                     None => {
                         self.locks.insert(srw, self.cur);
@@ -513,6 +627,90 @@ impl Machine<'_> {
                     Some(_) if name == "TryAcquireSRWLockExclusive" => Some(0),
                     Some(_) => return Err(self.block(Wait::Lock(srw), INFINITE, None, 0, 0)),
                 }
+            }
+            "AcquireSRWLockShared" | "TryAcquireSRWLockShared" => {
+                let srw = arg(0);
+                let tries = name == "TryAcquireSRWLockShared";
+                self.mem.load(srw, 8)?;
+                match self.locks.get(&srw) {
+                    Some(_) if tries => Some(0),
+                    Some(&owner) if owner == self.cur => {
+                        return Err(Stop::Finding("takes a lock to read that it already holds to write, which it would wait for forever".to_string()));
+                    }
+                    Some(_) => return Err(self.block(Wait::ReadLock(srw), INFINITE, None, 0, 0)),
+                    None if !tries && self.readers.get(&srw).is_some_and(|r| r.contains(&self.cur)) => {
+                        return Err(Stop::Finding("takes a lock to read that it already holds to read: with a thread waiting to write in between, both wait forever".to_string()));
+                    }
+                    None => {
+                        self.read_lock_taken(self.cur, srw);
+                        self.choice_point();
+                        tries.then_some(1)
+                    }
+                }
+            }
+            "ReleaseSRWLockShared" => {
+                let srw = arg(0);
+                let held = self.readers.get_mut(&srw);
+                let Some((held, at)) = held.and_then(|h| h.iter().position(|&t| t == self.cur).map(|at| (h, at))) else {
+                    return Err(Stop::Finding("releases a lock it does not hold to read".to_string()));
+                };
+                held.remove(at);
+                if held.is_empty() {
+                    self.readers.remove(&srw);
+                }
+                if let Some(r) = &mut self.race {
+                    r.release(self.cur, Sync::Readers(srw));
+                }
+                self.choice_point();
+                None
+            }
+            "InitOnceBeginInitialize" => {
+                let (once, flags, pending) = (arg(0), arg(1) as u32, arg(2));
+                // Setting up on several threads at once, and data kept with it, are not made here.
+                if flags & !1 != 0 || arg(3) != 0 {
+                    return Ok(None);
+                }
+                if self.mem.load(once, 8)?.0 == SET_UP {
+                    if let Some(r) = &mut self.race {
+                        r.acquire(self.cur, Sync::Lock(once));
+                    }
+                    self.mem.store(pending, 4, 0, 0xFF)?;
+                    return Ok(Some(Some(1)));
+                }
+                if flags & 1 != 0 {
+                    return Ok(Some(Some(0)));
+                }
+                self.mem.load(pending, 4)?;
+                match self.setups.get(&once) {
+                    Some(&t) if t == self.cur => {
+                        return Err(Stop::Finding("begins a one-time setup it has begun and not finished, which it would wait for forever".to_string()));
+                    }
+                    Some(_) => return Err(self.block(Wait::Setup { once, pending }, INFINITE, dst, 1, 1)),
+                    None => {
+                        self.setups.insert(once, self.cur);
+                        self.mem.store(pending, 4, 1, 0xFF)?;
+                        self.choice_point();
+                        Some(1)
+                    }
+                }
+            }
+            "InitOnceComplete" => {
+                let (once, flags) = (arg(0), arg(1) as u32);
+                if flags & !4 != 0 || arg(2) != 0 {
+                    return Ok(None);
+                }
+                if self.setups.get(&once) != Some(&self.cur) {
+                    return Err(Stop::Finding("finishes a one-time setup it did not begin".to_string()));
+                }
+                self.setups.remove(&once);
+                if flags & 4 == 0 {
+                    self.mem.store(once, 8, SET_UP, 0xFF)?;
+                }
+                if let Some(r) = &mut self.race {
+                    r.release(self.cur, Sync::Lock(once));
+                }
+                self.choice_point();
+                Some(1)
             }
             "ReleaseSRWLockExclusive" => {
                 let srw = arg(0);

@@ -1,0 +1,134 @@
+//! The Huffman coding of 16-bit numbers in PIZ and DWA files. The lengths of the codes come first,
+//! and the codes follow from them. One symbol, the last, repeats the number before it.
+use std.bin
+use std.mem
+
+/// Symbols there can be: every number, and the one for repeats.
+let SYMBOLS: i64 = 65537
+/// A longer code than this needs more numbers than a picture has.
+let LONGEST: i64 = 57
+/// Codes up to this long are looked up at once.
+let QUICK: i64 = 12
+
+/// Bits from the top of each byte down. Past the end they are 0, and `used` tells.
+type Bits = { data: []u8, at: i64 = 0, hold: u64 = 0, have: i64 = 0, used: i64 = 0 }
+
+fn Bits.fill(b: *Bits) {
+    loop b.have <= 56 {
+        let v = if b.at < b.data.len { b.data[b.at] as u64 } else { 0 as u64 }
+        b.hold = b.hold | (v << ((56 - b.have) as u64))
+        b.at += 1
+        b.have += 8
+    }
+}
+fn Bits.skip(b: *Bits, n: i64) {
+    b.hold = b.hold << (n as u64)
+    b.have -= n
+    b.used += n
+}
+fn Bits.take(b: *Bits, n: i64) -> i64 {
+    b.fill()
+    let v = (b.hold >> ((64 - n) as u64)) as i64
+    b.skip(n)
+    return v
+}
+
+fn word(b: []u8, at: i64) -> i64 {
+    let v = bin.at[u32](b, at)
+    return if v == null { -1 } else { v as i64 }
+}
+
+/// Decode exactly `count` numbers. False when the data is damaged.
+up fn decode(b: []u8, out: ^u16, count: i64) -> bool {
+    if b.len == 0 { return count == 0 }
+    if b.len < 20 { return false }
+    let low = word(b, 0)
+    let repeat = word(b, 4)
+    let total = word(b, 12)
+    if low < 0 || low > repeat || repeat >= SYMBOLS { return false }
+    let lengths = mem.alloc_bytes(&mem.heap, SYMBOLS)
+    defer mem.heap.free(lengths, SYMBOLS as u64, 8)
+    mem.zero_bytes(lengths, SYMBOLS)
+    var bits = Bits { data: b[20..b.len] }
+    var s = low
+    loop s <= repeat {
+        let n = bits.take(6)
+        if n < 59 {
+            if n > LONGEST { return false }
+            lengths[s] = n as u8
+            s += 1
+        } else {
+            // A run of symbols that are not used.
+            s += if n == 63 { bits.take(8) + 6 } else { n - 57 }
+            if s > repeat + 1 { return false }
+        }
+    }
+    let from = 20 + (bits.used + 7) / 8
+    if from > b.len || total > (b.len - from) * 8 { return false }
+    // The first code of each length. The longest codes are the smallest numbers.
+    var many: [64]i64 = [0; 64]
+    loop i in low..repeat + 1 { many[lengths[i] as i64] += 1 }
+    var first: [64]u64 = [0; 64]
+    var start: [64]i64 = [0; 64]
+    var code: u64 = 0
+    var n = LONGEST
+    loop n > 0 {
+        first[n] = code
+        code = (code + many[n] as u64) >> 1
+        n -= 1
+    }
+    loop i in 1..LONGEST { start[i + 1] = start[i] + many[i] }
+    // The symbols by length, and in order for each.
+    let sorted = mem.alloc_bytes(&mem.heap, SYMBOLS * 4) as ^u32
+    defer mem.heap.free(sorted as ^u8, (SYMBOLS * 4) as u64, 8)
+    var next = start
+    loop i in low..repeat + 1 {
+        let l = lengths[i] as i64
+        if l > 0 {
+            sorted[next[l]] = i as u32
+            next[l] += 1
+        }
+    }
+    // By the next bits, a symbol and its length, or 0 when the code is longer.
+    var quick: [4096]u32 = [0; 4096]
+    loop l in 1..QUICK + 1 {
+        loop i in 0..many[l] {
+            let at = (first[l] as i64 + i) << (QUICK - l)
+            let span = 1 << (QUICK - l)
+            if at + span > 4096 { return false }
+            loop j in at..at + span { quick[j] = (sorted[start[l] + i] << 8) | l as u32 }
+        }
+    }
+    bits = Bits { data: b[from..b.len] }
+    var made: i64 = 0
+    loop made < count {
+        bits.fill()
+        let found = quick[(bits.hold >> 52) as i64] as i64
+        var symbol = found >> 8
+        var l = found & 255
+        if found == 0 {
+            l = QUICK + 1
+            loop l <= LONGEST {
+                let v = bits.hold >> ((64 - l) as u64)
+                if v >= first[l] && v - first[l] < many[l] as u64 {
+                    symbol = sorted[start[l] + (v - first[l]) as i64] as i64
+                    break
+                }
+                l += 1
+            }
+            if l > LONGEST { return false }
+        }
+        bits.skip(l)
+        if symbol == repeat {
+            let again = bits.take(8)
+            if made == 0 || made + again > count { return false }
+            loop i in 0..again { out[made + i] = out[made - 1] }
+            made += again
+        } else {
+            out[made] = symbol as u16
+            made += 1
+        }
+        if bits.used > total { return false }
+    }
+    return true
+}

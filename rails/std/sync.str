@@ -34,6 +34,11 @@ extern "kernel32.dll" fn InitializeSRWLock(srw: ?*u8)
 extern "kernel32.dll" fn AcquireSRWLockExclusive(srw: ?*u8)
 extern "kernel32.dll" fn ReleaseSRWLockExclusive(srw: ?*u8)
 extern "kernel32.dll" fn TryAcquireSRWLockExclusive(srw: ?*u8) -> u8
+extern "kernel32.dll" fn AcquireSRWLockShared(srw: ?*u8)
+extern "kernel32.dll" fn ReleaseSRWLockShared(srw: ?*u8)
+extern "kernel32.dll" fn TryAcquireSRWLockShared(srw: ?*u8) -> u8
+extern "kernel32.dll" fn InitOnceBeginInitialize(once: ?*u8, flags: u32, pending: ?*i32, context: ?*u8) -> i32
+extern "kernel32.dll" fn InitOnceComplete(once: ?*u8, flags: u32, context: ?*u8) -> i32
 extern "kernel32.dll" fn SleepConditionVariableSRW(cv: ?*u8, srw: ?*u8, ms: u32, flags: u32) -> i32
 extern "kernel32.dll" fn WakeConditionVariable(cv: ?*u8)
 extern "kernel32.dll" fn WakeAllConditionVariable(cv: ?*u8)
@@ -167,19 +172,20 @@ fn rails_opened(h: ?*u8) -> ?*u8 {
 }
 
 // Rails compiled (M339): what a thread starts with, so that it knows who it is first.
+// What each thread that is told apart was started with, by its id: not from the heap, for the program
+// did not make it, and `main` may return before the thread begins (BUG 401).
 type Start = {
-    entry: fn(*u8) -> u32,
-    arg: *u8,
+    entry: u64,
+    arg: u64,
     id: u64,
 }
+var starts: [64]Start = [Start { entry: 0, arg: 0, id: 0 }; 64]
 
 extern fn rails_thread_start(p: *u8) -> u32 {
     let s = p as *Start
     mem.rails_race_started(s.id)
-    let entry = s.entry
-    let arg = s.arg
-    mem.heap_free(p as ^u8)
-    return entry(arg)
+    let entry = (s.entry as *u8) as fn(*u8) -> u32
+    return entry(s.arg as *u8)
 }
 
 // Start `entry(arg)` with `stack` bytes (0: the program's) and `flags`: through
@@ -189,9 +195,9 @@ fn rails_start(entry: fn(*u8) -> u32, arg: *u8, stack: u64, flags: u32) -> Threa
     if id >= 64 {
         return Thread { handle: rails_opened(CreateThread(null, stack, entry as *u8, arg, flags, null)) }
     }
-    let s = mem.heap_alloc(24) as *Start
-    s.entry = entry
-    s.arg = arg
+    let s = &starts[id as i64]
+    s.entry = (entry as *u8) as u64
+    s.arg = arg as u64
     s.id = id
     let h = rails_opened(CreateThread(null, stack, rails_thread_start as *u8, s as *u8, flags, null))
     mem.rails_race_spawned(h as u64, id)
@@ -299,6 +305,79 @@ up fn Mutex.try_lock(m: *Mutex) -> bool {
         HELD_COUNT += 1
     }
     return true
+}
+
+/// A lock many threads may hold to read, or one to write. As with a `Mutex`, a thread that holds it does
+/// not take it again, not even twice to read: with a writer waiting in between, both would wait for
+/// ever.
+up type RwLock = {
+    srw: ?*u8 = null,
+}
+
+up fn RwLock.lock_read(l: *RwLock) {
+    AcquireSRWLockShared((&l.srw) as *u8)
+}
+
+/// Hold it to read if no thread is writing, without waiting: true if it is now held.
+up fn RwLock.try_lock_read(l: *RwLock) -> bool {
+    return TryAcquireSRWLockShared((&l.srw) as *u8) != 0
+}
+
+up fn RwLock.unlock_read(l: *RwLock) {
+    ReleaseSRWLockShared((&l.srw) as *u8)
+}
+
+/// Hold it to write, waiting until no other thread holds it at all.
+up fn RwLock.lock(l: *RwLock) {
+    AcquireSRWLockExclusive((&l.srw) as *u8)
+}
+
+/// Hold it to write if no thread holds it, without waiting: true if it is now held.
+up fn RwLock.try_lock(l: *RwLock) -> bool {
+    return TryAcquireSRWLockExclusive((&l.srw) as *u8) != 0
+}
+
+up fn RwLock.unlock(l: *RwLock) {
+    ReleaseSRWLockExclusive((&l.srw) as *u8)
+}
+
+let ONCE_CHECK: u32 = 1
+let ONCE_FAILED: u32 = 4
+
+/// Something set up once, by whichever thread is first to want it:
+///
+///     if table_once.begin() {
+///         fill(&table)
+///         table_once.finish()
+///     }
+///     // The table is ready here, on every thread.
+up type Once = {
+    state: ?*u8 = null,
+}
+
+/// True for the one thread that is to do the setting up, which then calls `finish` or `fail`. Others wait
+/// for it, and get false once it has finished; if it failed, one of them gets true. That thread must
+/// not call `begin` again before then: it would wait for itself.
+up fn Once.begin(o: *Once) -> bool {
+    var pending: i32 = 0
+    let _ = InitOnceBeginInitialize((&o.state) as *u8, 0, &pending, null)
+    return pending != 0
+}
+
+/// It is set up: whatever this thread has written, the others see.
+up fn Once.finish(o: *Once) {
+    let _ = InitOnceComplete((&o.state) as *u8, 0, null)
+}
+
+/// It could not be set up: the next `begin`, or one that is waiting, is to try again.
+up fn Once.fail(o: *Once) {
+    let _ = InitOnceComplete((&o.state) as *u8, ONCE_FAILED, null)
+}
+
+/// Whether it is set up, without waiting.
+up fn Once.is_done(o: *Once) -> bool {
+    var pending: i32 = 0
+    return InitOnceBeginInitialize((&o.state) as *u8, ONCE_CHECK, &pending, null) != 0 && pending == 0
 }
 
 /// A condition variable: threads wait on it, each with a `Mutex` held, until another wakes them.
@@ -518,7 +597,7 @@ test "sync threads mutex and x86 atomics" {
     testing.outln_i64(old1)
     testing.outln_i64(old2)
     testing.outln_i64(cas_val)
-    assert(testing.same_text(testing.printed(), "40000\n40000\n10\n99\n99\n"))
+    assert(testing.printed() == "40000\n40000\n10\n99\n99\n")
 }
 
 // What the waiting tests share with their threads.

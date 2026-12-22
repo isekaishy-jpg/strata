@@ -276,10 +276,6 @@ class Emitter:
         self.lines.append("")
         for n, (t, value) in sorted(self.reg.constants.items()):
             self.lines.append(f"up let {n}: {t} = {value}")
-            if t == "str":
-                # Keep normal strings for comparisons and a static NUL-terminated
-                # companion for Vulkan's const char* extension-name arrays.
-                self.lines.append(f'up let {n}_Z: str = {value[:-1]}\\0"')
         major, minor_max, patch, _ = map(int, SDK.split("."))
         complete = (major << 22) | (minor_max << 12) | patch
         self.lines += ["", f"up let VK_HEADER_VERSION: u32 = {patch}",
@@ -314,7 +310,7 @@ def dispatch(reg):
         if canon == "vkGetInstanceProcAddr":
             lines.append("    return source.get")
         else:
-            lines += [f'    let proc = source.get({handle}, "{n}\\0".ptr)',
+            lines += [f'    let proc = source.get({handle}, "{n}".ptr)',
                       "    if proc == null { return null }",
                       f"    return proc as api.PFN_{n}"]
         lines += ["}", ""]

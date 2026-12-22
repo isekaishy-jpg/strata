@@ -68,7 +68,7 @@ fn Checked.check(self: *Checked, ptr: ^u8, size: u64, what: str) -> u64 {
     let state = (((ptr as u64) - 24) as *u64).*
     if state != LIVE {
         let w = assertion.out()
-        if state == FREED && str.eq(what, "freed") {
+        if state == FREED && what == "freed" {
             let _ = w.write_str("testing.alloc: a block was freed twice\n")
         } else {
             let _ = w.write_str("testing.alloc: a block was ")
@@ -134,8 +134,20 @@ up fn Checked.free(self: *Checked, ptr: ^u8, size: u64, align: u64) {
     let _ = atomic.fetch_sub(&self.bytes, size as i64, atomic.Order.SeqCst)
 }
 
-// What a run says through the environment, read once: where folders go, the test file's name,
-// and whether to write expected output.
+// What this module makes for a test, given back as the test ends (BUG 396).
+var own: ?mem.Arena = null
+
+fn kept() -> *mem.Arena {
+    if own == null { own = mem.Arena.new(&mem.heap) }
+    match own {
+        &arena => return arena
+        null => {}
+    }
+    panic("std.testing has no memory")
+}
+
+// What a run says through the environment, read once a test: where folders go, the test file's
+// name, and whether to write expected output.
 var settings_read: bool = false
 var base_dir: ?str = null
 var test_file: ?str = null
@@ -145,30 +157,41 @@ var update: bool = false
 var current: i64 = 0
 var dir_path: ?str = null
 
-// `b`'s text in a block of its own, kept for the run; `b` is freed.
+// Give it all back, and let the settings be read again.
+fn give_back() {
+    match own {
+        &arena => arena.destroy()
+        null => {}
+    }
+    own = null
+    settings_read = false
+    dir_path = null
+}
+
+// `b`'s text in a block of its own, kept while the test runs; `b` is freed.
 fn keep(b: *buf.ByteBuf) -> str {
     let text = b.peek_str()
     let n = text.len
-    let at = mem.alloc_bytes(&mem.heap, n + 1)
+    let at = mem.alloc_bytes(kept(), n + 1)
     if n > 0 {
         mem.copy_bytes(at, text.ptr, n)
     }
     b.free()
-    return at[0..n]
+    return at[0..n] as str
 }
 
 // Read the settings, if not yet read.
 fn read_settings() {
     if settings_read { return }
     settings_read = true
-    test_file = env.get("STRATA_TEST_FILE", &mem.heap) catch { null }
-    let asked = env.get("STRATA_TEST_UPDATE", &mem.heap) catch { null }
+    test_file = env.get("STRATA_TEST_FILE", kept()) catch { null }
+    let asked = env.get("STRATA_TEST_UPDATE", kept()) catch { null }
     update = asked != null
-    base_dir = env.get("STRATA_TEST_TEMP", &mem.heap) catch { null }
+    base_dir = env.get("STRATA_TEST_TEMP", kept()) catch { null }
     if base_dir == null {
         // Run on its own: a folder of this run's under the system's temporary folder.
         var b = buf.ByteBuf.new(&mem.heap, 64)
-        let tmp = fs.temp_dir(&mem.heap) catch { "." }
+        let tmp = fs.temp_dir(kept()) catch { "." }
         let _ = b.write_str(tmp)
         if tmp.len > 0 && tmp[tmp.len - 1] != '\\' {
             b.write_byte('\\')
@@ -189,7 +212,7 @@ up fn begin_test(index: i64) {
     release_held()
     alloc.blocks = 0
     alloc.bytes = 0
-    dir_path = null
+    give_back()
     printed_len = 0
 }
 
@@ -222,7 +245,7 @@ up fn out_i64(n: i64) {
         if v == 0 { break }
     }
     if n < 0 { out("-") }
-    out(digits[k..20])
+    out(digits[k..20] as str)
 }
 
 /// Gather `n` in decimal and a line end.
@@ -231,21 +254,12 @@ up fn outln_i64(n: i64) {
     out("\n")
 }
 
-/// Whether `a` and `b` are the same text.
-up fn same_text(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    loop i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    return true
-}
-
 /// What the test has gathered since the last call. A view of this module's buffer: it holds
 /// until the next `out`.
 up fn printed() -> str {
     let s = printed_bytes[0..printed_len]
     printed_len = 0
-    return s
+    return s as str
 }
 
 /// Called by the compiler after a test that returned: blocks of `testing.alloc` not given back
@@ -263,9 +277,9 @@ up fn end_test() {
     }
     let made = dir_path
     if made != null {
-        let _ = fs.remove_dir_all(made, &mem.heap) catch { }
-        dir_path = null
+        let _ = fs.remove_dir_all(made, kept()) catch { }
     }
+    give_back()
 }
 
 // Stop the test, saying `what` about `path`.
@@ -295,7 +309,7 @@ up fn temp_dir() -> str {
     let path = keep(&b)
     // Left by an earlier run that failed: started again empty.
     if fs.exists(path) {
-        let _ = fs.remove_dir_all(path, &mem.heap) catch { }
+        let _ = fs.remove_dir_all(path, kept()) catch { }
     }
     let _ = fs.mkdir_all(path) catch { fail_at("could not make the folder", path) }
     dir_path = path
@@ -324,13 +338,13 @@ up fn expect_output(name: str, got: str) {
     if update {
         let folder = path[0..(path.len - name.len - 5)]
         let _ = fs.mkdir_all(folder) catch { fail_at("could not make the folder", folder) }
-        let _ = fs.write_file(path, got) catch {
+        let _ = fs.write_file(path, ^got[..]) catch {
             fail_at("could not write", path)
             0
         }
         return
     }
-    let want = fs.read_file(path, &mem.heap) catch {
+    let want = fs.read_text(path, kept()) catch {
         let w = assertion.out()
         let _ = w.write_str("testing: there is no expected output at ")
         let _ = w.write_str(path)
@@ -345,7 +359,7 @@ up fn expect_output(name: str, got: str) {
         let w = a.next()
         let g = b.next()
         if w == null && g == null { return }
-        let same = w != null && g != null && str.eq(w, g)
+        let same = w != null && g != null && w == g
         if !same {
             let out = assertion.out()
             let _ = out.write_str("testing: the output differs from ")
@@ -364,15 +378,16 @@ up fn expect_output(name: str, got: str) {
 }
 
 /// The contents of the file at `path`, named from the project's root; a file that cannot be
-/// read fails the test. `strata test` is told the test depends on it.
-up fn fixture(path: str) -> str {
-    let runner = env.get("STRATA_TEST_RUNNER", &mem.heap) catch { null }
+/// read fails the test. `strata test` is told the test depends on it. They are there until the
+/// test ends.
+up fn fixture(path: str) -> []u8 {
+    let runner = env.get("STRATA_TEST_RUNNER", kept()) catch { null }
     if runner != null {
         io.print("\x02F")
         io.print(path)
         io.print("\n")
     }
-    return fs.read_file(path, &mem.heap) catch {
+    return fs.read_file(path, kept()) catch {
         fail_at("could not read the fixture", path)
         ""
     }

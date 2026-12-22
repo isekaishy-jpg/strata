@@ -1,0 +1,540 @@
+//! Reading Zstandard (RFC 8878). Dictionaries are refused, and checksums are checked.
+use std.bits
+use std.hash
+use std.mem
+
+up type ZstdErr =
+    | Corrupt
+    | Unsupported
+    | TooLarge
+    | NoMemory
+
+let BLOCK: i64 = 131072
+
+fn high(v: i64) -> i64 { return 63 - bits.clz(v) as i64 }
+
+fn little(b: []u8, at: i64, n: i64) -> i64 {
+    var v: i64 = 0
+    loop k in 0..n { v = v | (b[at + k] as i64 << (k * 8)) }
+    return v
+}
+
+/// Bits from the end back to the start. Before the start there are zeros, and `left` goes below none.
+type Back = { p: ^u8, len: i64, left: i64 }
+
+fn back(b: []u8) -> ?Back {
+    if b.len < 1 || b[b.len - 1] == 0 { return null }
+    // The highest bit that is set only marks the end.
+    return Back { p: b.ptr, len: b.len, left: (b.len - 1) * 8 + high(b[b.len - 1] as i64) }
+}
+
+fn Back.look(r: *Back, n: i64) -> i64 {
+    let from = r.left - n
+    let at = if from > 0 { from >> 3 } else { 0 }
+    var v: u64 = 0
+    if at + 8 <= r.len {
+        v = (^r.p[at] as ^u64)[0]
+    } else {
+        loop k in 0..r.len - at { v = v | (r.p[at + k] as u64 << ((k * 8) as u64)) }
+    }
+    if from >= 0 { return ((v >> ((from & 7) as u64)) & ((1 as u64 << (n as u64)) - 1)) as i64 }
+    if r.left <= 0 { return 0 }
+    return ((v & ((1 as u64 << (r.left as u64)) - 1)) << ((-from) as u64)) as i64
+}
+
+fn Back.take(r: *Back, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    let v = r.look(n)
+    r.left -= n
+    return v
+}
+
+/// A state gives a symbol, and the bits and start of the next state.
+type State = { base: u16 = 0, symbol: u8 = 0, count: u8 = 0 }
+type Table = { at: [512]State = [State {}; 512], bits: i64 = 0, ready: bool = false }
+
+fn Table.only(t: *Table, symbol: u8) {
+    t.at[0] = State { symbol }
+    t.bits = 0
+    t.ready = true
+}
+
+/// Lay out the states of symbols that come up as often as told. -1 is less than once.
+fn Table.build(t: *Table, often: []i64, width: i64) -> bool {
+    let size: i64 = 1 << width
+    var next: [256]i64 = [0; 256]
+    var top = size
+    loop s in 0..often.len {
+        if often[s] == -1 {
+            top -= 1
+            t.at[top].symbol = s as u8
+            next[s] = 1
+        }
+    }
+    let step = (size >> 1) + (size >> 3) + 3
+    var at: i64 = 0
+    loop s in 0..often.len {
+        if often[s] <= 0 { continue }
+        next[s] = often[s]
+        loop _ in 0..often[s] {
+            t.at[at].symbol = s as u8
+            at = (at + step) & (size - 1)
+            loop at >= top { at = (at + step) & (size - 1) }
+        }
+    }
+    if at != 0 { return false }
+    loop i in 0..size {
+        let s = t.at[i].symbol as i64
+        let n = next[s]
+        next[s] += 1
+        let count = width - high(n)
+        t.at[i].count = count as u8
+        t.at[i].base = ((n << count) - size) as u16
+    }
+    t.bits = width
+    t.ready = true
+    return true
+}
+
+/// Read how often each symbol comes up, and lay out the table. Gives the bytes it took, or -1.
+fn Table.read(t: *Table, b: []u8, symbols: i64, widest: i64) -> i64 {
+    var often: [256]i64 = [0; 256]
+    if b.len < 1 { return -1 }
+    let width = 5 + (b[0] as i64 & 15)
+    if width > widest { return -1 }
+    var bit: i64 = 4
+    var left: i64 = 1 << width
+    var s: i64 = 0
+    loop left > 0 {
+        if s >= symbols { return -1 }
+        let n = high(left + 1) + 1
+        var v: i64 = 0
+        loop k in 0..3 { if (bit >> 3) + k < b.len { v = v | (b[(bit >> 3) + k] as i64 << (k * 8)) } }
+        v = (v >> (bit & 7)) & ((1 << n) - 1)
+        // The smaller numbers take one bit less.
+        let low = v & ((1 << (n - 1)) - 1)
+        let few = (1 << n) - 2 - left
+        if low < few {
+            v = low
+            bit += n - 1
+        } else {
+            if v >= 1 << (n - 1) { v -= few }
+            bit += n
+        }
+        often[s] = v - 1
+        s += 1
+        left -= if v == 0 { 1 } else { v - 1 }
+        if left < 0 { return -1 }
+        if v == 1 {
+            loop {
+                if bit >> 3 >= b.len { return -1 }
+                let pair = b[bit >> 3] as i64 | (if (bit >> 3) + 1 < b.len { b[(bit >> 3) + 1] as i64 << 8 } else { 0 })
+                let more = (pair >> (bit & 7)) & 3
+                bit += 2
+                s += more
+                if s > symbols { return -1 }
+                if more < 3 { break }
+            }
+        }
+    }
+    let used = (bit + 7) >> 3
+    if used > b.len || !t.build(often[0..s], width) { return -1 }
+    return used
+}
+
+/// Codes for bytes, looked up by the next `bits` bits: the byte, and in the high half its length.
+type Codes = { at: [2048]u16 = [0; 2048], bits: i64 = 0 }
+
+fn Codes.read(c: *Codes, b: []u8) -> i64 {
+    var weights: [256]u8 = [0; 256]
+    if b.len < 1 { return -1 }
+    let head = b[0] as i64
+    var n: i64 = 0
+    var used: i64 = 0
+    if head >= 128 {
+        n = head - 127
+        used = 1 + (n + 1) / 2
+        if used > b.len { return -1 }
+        loop i in 0..n { weights[i] = if (i & 1) == 0 { b[1 + i / 2] >> 4 } else { b[1 + i / 2] & 15 } }
+    } else {
+        used = 1 + head
+        if used > b.len { return -1 }
+        var t = Table {}
+        let k = t.read(b[1..used], 256, 6)
+        if k < 0 { return -1 }
+        let got = back(b[1 + k..used])
+        if got == null { return -1 }
+        var r = got
+        var x = r.take(t.bits)
+        var y = r.take(t.bits)
+        if r.left < 0 { return -1 }
+        // Two chains by turns, until the bits run out.
+        loop {
+            if n > 252 { return -1 }
+            weights[n] = t.at[x].symbol
+            n += 1
+            x = t.at[x].base as i64 + r.take(t.at[x].count as i64)
+            if r.left < 0 { weights[n] = t.at[y].symbol n += 1 break }
+            weights[n] = t.at[y].symbol
+            n += 1
+            y = t.at[y].base as i64 + r.take(t.at[y].count as i64)
+            if r.left < 0 { weights[n] = t.at[x].symbol n += 1 break }
+        }
+    }
+    var sum: i64 = 0
+    var counts: [16]i64 = [0; 16]
+    loop i in 0..n {
+        let w = weights[i] as i64
+        if w > 11 { return -1 }
+        counts[w] += 1
+        if w > 0 { sum += 1 << (w - 1) }
+    }
+    if sum == 0 { return -1 }
+    // The last weight is what fills the table up, and is not told.
+    let width = high(sum) + 1
+    let rest = (1 << width) - sum
+    if width > 11 || (rest & (rest - 1)) != 0 { return -1 }
+    let last = high(rest) + 1
+    weights[n] = last as u8
+    counts[last] += 1
+    n += 1
+    var start: [16]i64 = [0; 16]
+    var at: i64 = 0
+    loop w in 1..13 { start[w] = at at += counts[w] << (w - 1) }
+    loop i in 0..n {
+        let w = weights[i] as i64
+        if w == 0 { continue }
+        let entry = (i | ((width + 1 - w) << 8)) as u16
+        loop k in 0..1 << (w - 1) { c.at[start[w] + k] = entry }
+        start[w] += 1 << (w - 1)
+    }
+    c.bits = width
+    return used
+}
+
+fn Codes.run(c: *Codes, b: []u8, out: ^u8, n: i64) -> bool {
+    let got = back(b)
+    if got == null { return false }
+    var r = got
+    var i: i64 = 0
+    // Four fit in one look.
+    let mask = (1 << c.bits) - 1
+    loop i + 4 <= n && r.left >= 56 {
+        let v = r.look(56)
+        var top: i64 = 56
+        loop k in 0..4 {
+            let e = c.at[(v >> (top - c.bits)) & mask]
+            out[i + k] = (e & 255) as u8
+            top -= (e >> 8) as i64
+        }
+        r.left -= 56 - top
+        i += 4
+    }
+    loop i < n {
+        let e = c.at[r.look(c.bits)]
+        out[i] = (e & 255) as u8
+        r.left -= (e >> 8) as i64
+        i += 1
+    }
+    return r.left == 0
+}
+
+let RUN: [36]i64 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+let RUN_BITS: [36]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+let RUN_OFTEN: [36]i64 = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+/// Matches of 3 to 34 have codes of their own, and the rest start here.
+let MATCH: [21]i64 = [35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+let MATCH_BITS: [21]i64 = [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+let MATCH_OFTEN: [53]i64 = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+let BACK_OFTEN: [29]i64 = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+
+/// What stays from one block of a frame to the next.
+type Frame = {
+    runs: Table = Table {},
+    backs: Table = Table {},
+    matches: Table = Table {},
+    codes: Codes = Codes {},
+    last: [3]i64 = [1, 4, 8],
+}
+
+type Out = { p: ^u8, len: i64 = 0, room: i64, most: i64, start: i64 = 0 }
+
+fn Out.need(o: *Out, n: i64) -> void ! ZstdErr {
+    if o.len + n <= o.room { return ok() }
+    if o.len + n > o.most { return err(ZstdErr.TooLarge) }
+    var room = o.room * 2
+    if room < o.len + n { room = o.len + n }
+    if room > o.most { room = o.most }
+    let memory = mem.try_alloc_bytes(&mem.heap, room)
+    if memory == null { return err(ZstdErr.NoMemory) }
+    mem.copy_bytes(memory, o.p, o.len)
+    mem.heap.free(o.p, o.room as u64, 8)
+    o.p = memory
+    o.room = room
+    return ok()
+}
+
+/// One of the three tables of a block, by how it is told. Gives the bytes it took, or -1.
+fn choose(t: *Table, mode: i64, b: []u8, usual: []i64, usual_bits: i64, symbols: i64, widest: i64) -> i64 {
+    if mode == 0 { return if t.build(usual, usual_bits) { 0 } else { -1 } }
+    if mode == 1 {
+        if b.len < 1 || b[0] as i64 >= symbols { return -1 }
+        t.only(b[0])
+        return 1
+    }
+    if mode == 2 { return t.read(b, symbols, widest) }
+    return if t.ready { 0 } else { -1 }
+}
+
+fn Frame.block(f: *Frame, b: []u8, literals: ^u8, o: *Out) -> void ! ZstdErr {
+    if b.len < 2 { return err(ZstdErr.Corrupt) }
+    let kind = b[0] as i64 & 3
+    let form = (b[0] as i64 >> 2) & 3
+    var at: i64 = 0
+    var count: i64 = 0
+    if kind < 2 {
+        at = if form == 1 { 2 } else if form == 3 { 3 } else { 1 }
+        if at > b.len { return err(ZstdErr.Corrupt) }
+        count = if at == 1 { b[0] as i64 >> 3 } else { little(b, 0, at) >> 4 }
+        let size = if kind == 0 { count } else { 1 }
+        if count > BLOCK || size > b.len - at { return err(ZstdErr.Corrupt) }
+        if kind == 0 { mem.copy_bytes(literals, ^b.ptr[at], count) } else { loop i in 0..count { literals[i] = b[at] } }
+        at += size
+    } else {
+        at = if form < 2 { 3 } else { form + 2 }
+        if at > b.len { return err(ZstdErr.Corrupt) }
+        let head = little(b, 0, at)
+        let n: i64 = if form < 2 { 10 } else if form == 2 { 14 } else { 18 }
+        count = (head >> 4) & ((1 << n) - 1)
+        let size = head >> (4 + n)
+        if count > BLOCK || size > b.len - at { return err(ZstdErr.Corrupt) }
+        var data = b[at..at + size]
+        at += size
+        if kind == 2 {
+            let used = f.codes.read(data)
+            if used < 0 { return err(ZstdErr.Corrupt) }
+            data = data[used..data.len]
+        } else if f.codes.bits == 0 { return err(ZstdErr.Corrupt) }
+        if form == 0 {
+            if !f.codes.run(data, literals, count) { return err(ZstdErr.Corrupt) }
+        } else {
+            if data.len < 10 { return err(ZstdErr.Corrupt) }
+            let each = (count + 3) / 4
+            var from: i64 = 6
+            loop i in 0..4 {
+                let to = if i < 3 { from + little(data, i * 2, 2) } else { data.len }
+                let n_ = if i < 3 { each } else { count - each * 3 }
+                if to > data.len || n_ < 0 || !f.codes.run(data[from..to], ^literals[each * i], n_) { return err(ZstdErr.Corrupt) }
+                from = to
+            }
+        }
+    }
+    if at >= b.len { return err(ZstdErr.Corrupt) }
+    var total = b[at] as i64
+    at += 1
+    if total >= 128 {
+        let more: i64 = if total == 255 { 2 } else { 1 }
+        if at + more > b.len { return err(ZstdErr.Corrupt) }
+        total = if total == 255 { little(b, at, 2) + 0x7f00 } else { ((total - 128) << 8) + b[at] as i64 }
+        at += more
+    }
+    let first = o.len
+    try o.need(BLOCK)
+    var used: i64 = 0
+    if total == 0 {
+        if at != b.len { return err(ZstdErr.Corrupt) }
+    } else {
+        if at >= b.len { return err(ZstdErr.Corrupt) }
+        let modes = b[at] as i64
+        at += 1
+        if (modes & 3) != 0 { return err(ZstdErr.Corrupt) }
+        var n = choose(&f.runs, modes >> 6, b[at..b.len], RUN_OFTEN[..], 6, 36, 9)
+        if n < 0 { return err(ZstdErr.Corrupt) }
+        at += n
+        n = choose(&f.backs, (modes >> 4) & 3, b[at..b.len], BACK_OFTEN[..], 5, 32, 8)
+        if n < 0 { return err(ZstdErr.Corrupt) }
+        at += n
+        n = choose(&f.matches, (modes >> 2) & 3, b[at..b.len], MATCH_OFTEN[..], 6, 53, 9)
+        if n < 0 { return err(ZstdErr.Corrupt) }
+        at += n
+        let got = back(b[at..b.len])
+        if got == null { return err(ZstdErr.Corrupt) }
+        var r = got
+        var x = r.take(f.runs.bits)
+        var y = r.take(f.backs.bits)
+        var z = r.take(f.matches.bits)
+        let out = o.p
+        loop i in 0..total {
+            let sx = f.runs.at[x]
+            let sy = f.backs.at[y]
+            let sz = f.matches.at[z]
+            var value = (1 << sy.symbol as i64) + r.take(sy.symbol as i64)
+            let m = sz.symbol as i64
+            let length = if m < 32 { m + 3 } else { MATCH[m - 32] + r.take(MATCH_BITS[m - 32]) }
+            let run = RUN[sx.symbol as i64] + r.take(RUN_BITS[sx.symbol as i64])
+            if i < total - 1 {
+                x = sx.base as i64 + r.take(sx.count as i64)
+                z = sz.base as i64 + r.take(sz.count as i64)
+                y = sy.base as i64 + r.take(sy.count as i64)
+            }
+            if r.left < 0 { return err(ZstdErr.Corrupt) }
+            // The three small numbers stand for the last places used.
+            if value > 3 {
+                value -= 3
+                f.last = [value, f.last[0], f.last[1]]
+            } else {
+                let k = value - (if run == 0 { 0 } else { 1 })
+                value = if k == 3 { f.last[0] - 1 } else { f.last[k] }
+                if value == 0 { return err(ZstdErr.Corrupt) }
+                if k == 1 { f.last = [value, f.last[0], f.last[2]] } else if k > 1 { f.last = [value, f.last[0], f.last[1]] }
+            }
+            if run > count - used || o.len - first + run + length > BLOCK { return err(ZstdErr.Corrupt) }
+            mem.copy_bytes(^out[o.len], ^literals[used], run)
+            used += run
+            o.len += run
+            if value > o.len - o.start { return err(ZstdErr.Corrupt) }
+            if value >= length { mem.copy_bytes(^out[o.len], ^out[o.len - value], length) } else { loop k in o.len..o.len + length { out[k] = out[k - value] } }
+            o.len += length
+        }
+        if r.left != 0 { return err(ZstdErr.Corrupt) }
+    }
+    if o.len - first + count - used > BLOCK { return err(ZstdErr.Corrupt) }
+    mem.copy_bytes(^o.p[o.len], ^literals[used], count - used)
+    o.len += count - used
+    return ok()
+}
+
+/// All frames of `b`, one after the other. More than `most` bytes are refused.
+up fn decode(b: []u8, most: i64, alloc: mem.Allocator) -> []u8 ! ZstdErr {
+    if b.len < 5 { return err(ZstdErr.Corrupt) }
+    let first: i64 = if most < 65536 { most + 8 } else { 65536 }
+    // Blocks are written with room to spare, so the limit is held at the end as well.
+    var o = Out { p: mem.alloc_bytes(&mem.heap, first), room: first, most: most + BLOCK }
+    defer mem.heap.free(o.p, o.room as u64, 8)
+    let literals = mem.alloc_bytes(&mem.heap, BLOCK)
+    defer mem.heap.free(literals, BLOCK as u64, 8)
+    var frame = Frame {}
+    let f = &frame
+    var at: i64 = 0
+    loop at < b.len {
+        if b.len - at < 5 { return err(ZstdErr.Corrupt) }
+        let mark = little(b, at, 4)
+        at += 4
+        if (mark & 0xfffffff0) == 0x184d2a50 {
+            // Something else's data, to be passed over.
+            if b.len - at < 4 { return err(ZstdErr.Corrupt) }
+            let n = little(b, at, 4)
+            if n > b.len - at - 4 { return err(ZstdErr.Corrupt) }
+            at += 4 + n
+            continue
+        }
+        if mark != 0xfd2fb528 { return err(ZstdErr.Corrupt) }
+        let head = b[at] as i64
+        at += 1
+        let single = (head & 32) != 0
+        let checked = (head & 4) != 0
+        if (head & 8) != 0 { return err(ZstdErr.Unsupported) }
+        let kind = head >> 6
+        let wide: i64 = if kind == 0 { if single { 1 } else { 0 } } else { 1 << kind }
+        let names: i64 = if (head & 3) == 3 { 4 } else { head & 3 }
+        if !single { at += 1 }
+        if b.len - at < names + wide { return err(ZstdErr.Corrupt) }
+        if little(b, at, names) != 0 { return err(ZstdErr.Unsupported) }
+        at += names
+        let told = little(b, at, wide) + (if wide == 2 { 256 } else { 0 })
+        at += wide
+        if told < 0 || told > most - o.len { return err(ZstdErr.TooLarge) }
+        // A block of four bytes can stand for a whole one, but no more.
+        if told > 0 && told <= (b.len - at) / 4 * BLOCK { try o.need(told + BLOCK) }
+        frame = Frame {}
+        o.start = o.len
+        loop {
+            if b.len - at < 3 { return err(ZstdErr.Corrupt) }
+            let block = little(b, at, 3)
+            at += 3
+            let n = block >> 3
+            let form = (block >> 1) & 3
+            let size = if form == 1 { 1 } else { n }
+            if form == 3 || n > BLOCK || size > b.len - at { return err(ZstdErr.Corrupt) }
+            if form == 2 {
+                try f.block(b[at..at + n], literals, &o)
+            } else {
+                try o.need(n)
+                if form == 0 { mem.copy_bytes(^o.p[o.len], ^b.ptr[at], n) } else { loop i in 0..n { o.p[o.len + i] = b[at] } }
+                o.len += n
+            }
+            at += size
+            if o.len > most { return err(ZstdErr.TooLarge) }
+            if (block & 1) == 1 { break }
+        }
+        if wide > 0 && told != o.len - o.start { return err(ZstdErr.Corrupt) }
+        if checked {
+            if b.len - at < 4 || little(b, at, 4) != (hash.xxhash64(o.p[o.start..o.len], 0) & 0xffffffff) as i64 { return err(ZstdErr.Corrupt) }
+            at += 4
+        }
+    }
+    let memory = mem.try_alloc_bytes(alloc, o.len + 1)
+    if memory == null { return err(ZstdErr.NoMemory) }
+    let out: ^u8 = memory
+    mem.copy_bytes(out, o.p, o.len)
+    return ok(out[0..o.len])
+}
+
+/// Two frames with something else's between them, by the reference encoder at levels 19 and 3.
+test let PACKED: [516]u8 = [
+    40, 181, 47, 253, 100, 88, 1, 149, 6, 0, 102, 95, 49, 16, 160, 167, 146, 14, 100, 203, 196, 255, 171,
+    107, 203, 248, 226, 120, 133, 13, 43, 0, 45, 0, 41, 0, 239, 85, 136, 141, 96, 135, 227, 91, 30, 91, 66,
+    82, 132, 158, 172, 213, 135, 72, 131, 237, 8, 47, 168, 139, 144, 232, 113, 155, 139, 56, 6, 231, 227,
+    100, 139, 20, 34, 180, 203, 133, 254, 178, 1, 118, 228, 79, 34, 86, 50, 140, 24, 132, 115, 40, 51, 36,
+    103, 83, 8, 249, 138, 92, 241, 29, 13, 194, 51, 226, 35, 100, 102, 14, 207, 146, 19, 76, 33, 212, 144,
+    104, 136, 55, 132, 54, 4, 115, 160, 7, 134, 22, 127, 8, 94, 144, 232, 158, 25, 23, 132, 248, 11, 75,
+    178, 129, 90, 247, 166, 92, 189, 34, 166, 41, 148, 116, 117, 152, 152, 139, 69, 180, 97, 12, 182, 131,
+    200, 54, 52, 145, 252, 3, 2, 2, 0, 40, 64, 96, 192, 64, 184, 84, 196, 203, 12, 82, 165, 116, 110, 22,
+    126, 145, 133, 55, 102, 203, 228, 241, 152, 63, 113, 207, 22, 236, 194, 140, 132, 155, 163, 27, 67, 81,
+    135, 108, 226, 77, 2, 0, 76, 169, 50, 167, 74, 15, 74, 10, 66, 227, 87, 251, 80, 42, 77, 24, 2, 0, 0, 0,
+    104, 105, 40, 181, 47, 253, 4, 0, 109, 8, 0, 102, 224, 50, 15, 176, 167, 210, 1, 91, 202, 36, 51, 64,
+    169, 192, 112, 165, 130, 146, 49, 0, 44, 0, 43, 0, 202, 236, 81, 44, 42, 76, 116, 78, 66, 155, 248, 165,
+    37, 190, 162, 244, 161, 99, 112, 101, 155, 137, 85, 146, 63, 142, 150, 175, 228, 206, 63, 83, 140, 166,
+    40, 214, 17, 137, 137, 233, 176, 233, 128, 64, 0, 192, 160, 128, 32, 235, 153, 18, 190, 198, 214, 80,
+    201, 139, 106, 29, 54, 39, 230, 133, 118, 81, 26, 158, 196, 94, 145, 196, 36, 217, 209, 202, 196, 101,
+    67, 168, 68, 168, 204, 181, 89, 74, 61, 82, 114, 76, 142, 149, 13, 201, 43, 35, 59, 139, 199, 157, 67,
+    153, 188, 79, 139, 111, 58, 111, 221, 26, 115, 140, 73, 215, 153, 114, 178, 95, 49, 26, 202, 191, 156,
+    234, 88, 25, 86, 89, 147, 81, 30, 70, 199, 177, 179, 5, 33, 101, 104, 74, 228, 85, 108, 166, 21, 69,
+    116, 132, 228, 220, 252, 92, 33, 95, 76, 135, 169, 106, 81, 225, 46, 54, 33, 158, 141, 106, 90, 185,
+    168, 201, 103, 60, 76, 39, 76, 26, 34, 82, 211, 200, 3, 21, 0, 24, 43, 166, 103, 29, 98, 18, 45, 224,
+    17, 41, 221, 118, 181, 23, 100, 192, 88, 98, 2, 196, 86, 100, 224, 213, 54, 146, 82, 19, 72, 98, 239,
+    247, 217, 198, 44, 154, 112, 120, 43, 175, 218, 5, 157, 172, 189, 154, 9, 82, 194, 165, 169, 85, 51,
+    218, 84, 66, 84, 77, 197, 8, 66, 5, 187, 63,
+]
+
+test "frames of the reference encoder" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let out = decode(PACKED[..], 1500, &arena) catch { panic("decode") }
+    assert(out.len == 1500)
+    var v: i64 = 7
+    loop i in 0..1500 {
+        v = (v * 1103515245 + 12345) & 0x7fffffff
+        assert(out[i] as i64 == (if i % 700 < 500 { (v >> 16) % (3 + i % 5) + 97 } else { i % 7 * 9 }))
+    }
+    _ = decode(PACKED[..], 1499, &arena) catch |e| { assert(e == ZstdErr.TooLarge) return }
+    panic("more than was asked for")
+}
+
+test "every changed bit is seen, or changes nothing" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let good = decode(PACKED[..], 1500, &arena) catch { panic("decode") }
+    var scratch = mem.Arena.new(&mem.heap)
+    defer scratch.destroy()
+    let copy_ = mem.alloc_bytes(&arena, PACKED.len)
+    loop i in 0..PACKED.len {
+        loop bit in 0..8 {
+            mem.copy_bytes(copy_, ^PACKED[0], PACKED.len)
+            copy_[i] = copy_[i] ^ (1 as u8 << (bit as u8))
+            let got = decode(copy_[0..PACKED.len], 1500, &scratch) catch { continue }
+            assert(got as str == good as str)
+        }
+        scratch.reset()
+    }
+}

@@ -56,7 +56,7 @@ NOINLINE static int64_t find(const int64_t *a, size_t n, int64_t key) {
     return (int64_t)lo;
 }
 static void next(uint64_t *x) { *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17; }
-// A word at a time (TEXT.md): eight bytes read as one number, at any address.
+// A word at a time: eight bytes read as one number, at any address.
 static inline uint64_t word(const uint8_t *p) { uint64_t w; memcpy(&w, p, 8); return w; }
 NOINLINE static int64_t find_word(const uint8_t *p, size_t n, uint8_t want) {
     uint64_t pat = (uint64_t)want * 0x0101010101010101ull;

@@ -1,35 +1,39 @@
-//! The hashes a hash table needs: FNV-1a 64-bit, CRC32, xxHash64, MurmurHash3_x64_128,
-//! and keyed SipHash-2-4 against chosen keys. Cryptographic hashes are in `kit/crypto`.
+//! A value of any type hashed: `of(&a)`, quick, for a table, and `keyed(k0, k1, &a)`, which nobody
+//! without the key can foresee; the compiler writes both for the type, as it writes `==`.
+//!
+//! And the hashes of bytes other things name: FNV-1a 64-bit, CRC32, xxHash64, MurmurHash3_x64_128,
+//! and SipHash-2-4 and 1-3 under a key, one function each on `[]u8`. Cryptographic hashes are in `kit/crypto`.
 //!
 //! FNV-1a, CRC32 and xxHash64 can also be fed in pieces (`Fnv1a64`, `Crc32`, `XxHash64`): `new`,
 //! `update` with each piece, `finish`. The pieces give the hash of them all together, however the
 //! input was cut, so a checksum can skip a field or cover data from several buffers without a copy.
 
+use std.atomic
 use std.bits
+use std.rand
 use std.u128
 test use std.testing
 
-up fn fnv1a_64_raw(ptr: ^u8, len: i64) -> u64 {
+var KEY: [2]u64 = [0; 2]
+
+/// One of the two words (`n` 0 or 1) of the key this run of the program hashes under, for `keyed`:
+/// taken from the system the first time it is asked for, and the same after. Always the same one in
+/// code run when compiling, which can ask the system for nothing.
+up fn program_key(n: i64) -> u64 {
+    let had = atomic.load(&KEY[n], atomic.Order.Acquire)
+    if had != 0 { return had }
+    let word = rand.secure_u64() | 1
+    let first = atomic.compare_exchange(&KEY[n], 0, word, atomic.Order.AcqRel)
+    return if first == 0 { word } else { first }
+}
+
+up fn fnv1a_64(data: []u8) -> u64 {
     var h: u64 = 0xcbf29ce484222325
-    let prime: u64 = 0x00000100000001b3
-    var i: i64 = 0
-    loop i < len {
-        let b = ptr[i] as u64
-        h = (h ^ b) *% prime
-        i += 1
-    }
+    loop b in data { h = (h ^ (b as u64)) *% 0x00000100000001b3 }
     return h
 }
 
-up fn fnv1a_64_bytes(data: []u8) -> u64 {
-    return fnv1a_64_raw(data.ptr, data.len)
-}
-
-up fn fnv1a_64(s: str) -> u64 {
-    return fnv1a_64_raw(s.ptr, s.len)
-}
-
-/// FNV-1a 64-bit fed in pieces: `finish` gives `fnv1a_64_bytes` of them all together.
+/// FNV-1a 64-bit fed in pieces: `finish` gives `fnv1a_64` of them all together.
 up type Fnv1a64 = {
     h: u64 = 0xcbf29ce484222325,
 }
@@ -66,29 +70,21 @@ fn crc32_table() -> [256]u32 {
         }
         t[i] = c
     }
+    assert(t[1] == 0x77073096 && t[128] == 0xEDB88320 && t[255] == 0x2D02EF8D)
     return t
 }
 
 let CRC32_TABLE: [256]u32 = crc32_table()
-assert(CRC32_TABLE[1] == 0x77073096 && CRC32_TABLE[128] == 0xEDB88320 && CRC32_TABLE[255] == 0x2D02EF8D)
 
-up fn crc32_raw(ptr: ^u8, len: i64) -> u32 {
+up fn crc32(data: []u8) -> u32 {
     var crc: u32 = 0xffffffff
-    loop i in 0..len {
-        crc = CRC32_TABLE[((crc ^ (ptr[i] as u32)) & 0xff) as i64] ^ (crc >> 8)
+    loop b in data {
+        crc = CRC32_TABLE[((crc ^ (b as u32)) & 0xff) as i64] ^ (crc >> 8)
     }
     return crc ^ 0xffffffff
 }
 
-up fn crc32_bytes(data: []u8) -> u32 {
-    return crc32_raw(data.ptr, data.len)
-}
-
-up fn crc32(s: str) -> u32 {
-    return crc32_raw(s.ptr, s.len)
-}
-
-/// CRC32 fed in pieces: `finish` gives `crc32_bytes` of them all together.
+/// CRC32 fed in pieces: `finish` gives `crc32` of them all together.
 up type Crc32 = {
     crc: u32 = 0xffffffff,
 }
@@ -182,8 +178,10 @@ fn xxh64_finish(h: u64, ptr: ^u8, start: i64, len: i64) -> u64 {
     return h64
 }
 
-/// Compute official XXH64 over raw memory `(ptr, len)` with 64-bit `seed`.
-up fn xxhash64_raw(ptr: ^u8, len: i64, seed: u64) -> u64 {
+/// The official XXH64 of `data` with 64-bit `seed`.
+up fn xxhash64(data: []u8, seed: u64) -> u64 {
+    let ptr = data.ptr
+    let len = data.len
     var h64: u64 = 0
     var pos: i64 = 0
 
@@ -210,15 +208,7 @@ up fn xxhash64_raw(ptr: ^u8, len: i64, seed: u64) -> u64 {
     return xxh64_finish(h64, ptr, pos, len)
 }
 
-up fn xxhash64_bytes(data: []u8, seed: u64) -> u64 {
-    return xxhash64_raw(data.ptr, data.len, seed)
-}
-
-up fn xxhash64(s: str, seed: u64) -> u64 {
-    return xxhash64_raw(s.ptr, s.len, seed)
-}
-
-/// XXH64 fed in pieces (its reference streaming form): `finish` gives `xxhash64_bytes` of them all
+/// XXH64 fed in pieces (its reference streaming form): `finish` gives `xxhash64` of them all
 /// together with the same seed. Bytes that do not fill a 32-byte stripe wait in it until they do.
 up type XxHash64 = {
     v1: u64,
@@ -299,9 +289,11 @@ fn fmix64(k: u64) -> u64 {
     return x
 }
 
-/// Compute official MurmurHash3_x64_128 over raw memory `(ptr, len)` with 32-bit `seed`.
+/// The official MurmurHash3_x64_128 of `data` with 32-bit `seed`.
 /// Returns `U128 { lo: h1, hi: h2 }`.
-up fn murmur3_128_raw(ptr: ^u8, len: i64, seed: u32) -> u128.U128 {
+up fn murmur3_128(data: []u8, seed: u32) -> u128.U128 {
+    let ptr = data.ptr
+    let len = data.len
     let c1: u64 = 0x87c37b91114253d5
     let c2: u64 = 0x4cf5ad432745937f
     var h1: u64 = seed as u64
@@ -368,14 +360,6 @@ up fn murmur3_128_raw(ptr: ^u8, len: i64, seed: u32) -> u128.U128 {
     h1 +%= h2
     h2 +%= h1
     return u128.U128 { lo: h1, hi: h2 }
-}
-
-up fn murmur3_128_bytes(data: []u8, seed: u32) -> u128.U128 {
-    return murmur3_128_raw(data.ptr, data.len, seed)
-}
-
-up fn murmur3_128(s: str, seed: u32) -> u128.U128 {
-    return murmur3_128_raw(s.ptr, s.len, seed)
 }
 
 // ---------------------------------------------------------------------------
@@ -448,9 +432,105 @@ up fn siphash24(k0: u64, k1: u64, msg: []u8) -> u64 {
     return s.v0 ^ s.v1 ^ s.v2 ^ s.v3
 }
 
-/// Compute keyed SipHash-2-4 over a `str` with 128-bit key `(k0, k1)`.
-up fn siphash24_str(k0: u64, k1: u64, msg: str) -> u64 {
-    return siphash24(k0, k1, msg.ptr[0..msg.len])
+// =================================================================================
+// Any value: written by the compiler for its type
+// =================================================================================
+
+// What the compiler's own code calls (`src/sema/alike.rs`), by these names: the quick hash's
+// `mix_bytes`, and SipHash's state, four words at `s`, given a word, a run of bytes, or its end.
+
+fn word_at(p: *u8, i: i64) -> u64 { return read_u64_le(&(p as ^u8)[i]) }
+fn half_at(p: *u8, i: i64) -> u64 { return read_u32_le(&(p as ^u8)[i]) }
+
+// The `n` bytes at `p`, fewer than eight, the first the lowest: by reads that overlap, and none past
+// the end.
+fn few_bytes(p: *u8, n: i64) -> u64 {
+    if n >= 4 { return half_at(p, 0) | (half_at(p, n - 4) << ((n - 4) * 8)) }
+    if n == 0 { return 0 }
+    let row = p as ^u8
+    return (row[0] as u64) | ((row[n / 2] as u64) << (n / 2 * 8)) | ((row[n - 1] as u64) << ((n - 1) * 8))
+}
+
+// A word taken into a hash as FxHash takes one: turned, combined, multiplied. Its top bits are the
+// good ones.
+let MULTIPLIER: u64 = 0x517C_C1B7_2722_0A95
+
+fn mix(h: u64, w: u64) -> u64 { return (rotl64(h, 5) ^ w) *% MULTIPLIER }
+
+// Eight bytes at a time, the last eight overlapping those before them.
+fn mix_bytes(h: u64, p: *u8, n: i64) -> u64 {
+    if n < 8 { return mix(h, few_bytes(p, n)) }
+    var acc = h
+    var i: i64 = 0
+    loop i + 8 < n {
+        acc = mix(acc, word_at(p, i))
+        i += 8
+    }
+    return mix(acc, word_at(p, n - 8))
+}
+
+fn sip_word(s: *u64, w: u64) {
+    let v = s as ^u64
+    var a = v[0]
+    var b = v[1]
+    var c = v[2]
+    var d = v[3] ^ w
+    a = a +% b
+    b = rotl64(b, 13) ^ a
+    a = rotl64(a, 32)
+    c = c +% d
+    d = rotl64(d, 16) ^ c
+    a = a +% d
+    d = rotl64(d, 21) ^ a
+    c = c +% b
+    b = rotl64(b, 17) ^ c
+    c = rotl64(c, 32)
+    v[0] = a ^ w
+    v[1] = b
+    v[2] = c
+    v[3] = d
+}
+
+fn sip_run(s: *u64, p: *u8, n: i64) {
+    var i: i64 = 0
+    loop i + 8 < n {
+        sip_word(s, word_at(p, i))
+        i += 8
+    }
+    sip_word(s, if n < 8 { few_bytes(p, n) } else { word_at(p, n - 8) })
+}
+
+fn sip_end(s: *u64) -> u64 {
+    let v = s as ^u64
+    // Nothing is told by a count here: a type's values are told apart by what was taken in.
+    sip_word(s, 0)
+    v[2] = v[2] ^ 0xff
+    sip_word(s, 0)
+    sip_word(s, 0)
+    sip_word(s, 0)
+    return v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+// SipHash's last word for the `n` bytes at `p`: those past the last whole eight, and the count.
+fn sip_last(p: *u8, n: i64) -> u64 {
+    let rest = if n < 8 { few_bytes(p, n) } else { (word_at(p, n - 8) >> 1) >> (63 - (n & 7) * 8) }
+    return rest | ((n as u64) << 56)
+}
+
+/// `a.*`'s hash, quick: values that are equal by `==` hash alike, and what `==` cannot compare is
+/// refused. The compiler writes it out for `T`, a multiply for each eight bytes. The top bits are
+/// the good ones: a table of `1 << k` places takes `h >> (64 - k)`. Anyone can find values that
+/// hash alike; for keys sent from outside, use `keyed`.
+up fn of[T](a: *T) -> u64 { return 0 }
+
+/// `a.*`'s hash under a key, which nobody who does not know the key can find a match for:
+/// SipHash-1-3, written out by the compiler for `T`. Values that are equal by `==` hash alike.
+up fn keyed[T](k0: u64, k1: u64, a: *T) -> u64 { return 0 }
+
+/// SipHash-1-3 of `msg` under the key `(k0, k1)`: what `keyed` gives a text.
+up fn siphash13(k0: u64, k1: u64, msg: []u8) -> u64 {
+    let text = msg as str
+    return keyed(k0, k1, &text)
 }
 
 // =================================================================================
@@ -465,18 +545,17 @@ test "hash xxhash64" {
 
     // 43-byte string exercises 32-byte stripe loop + 8-byte chunk + 3 tail bytes
     let fox = "The quick brown fox jumps over the lazy dog"
-    assert(xxhash64(fox, 0) == 0x0b242d361fda71bc)
-    assert(xxhash64_bytes(fox.ptr[0..fox.len], 0) == 0x0b242d361fda71bc)
+    assert(xxhash64(^fox[..], 0) == 0x0b242d361fda71bc)
 
     // 39-byte string exercises 32-byte stripe loop + 4-byte chunk + 3 tail bytes
     assert(xxhash64("Nobody inspects the spammish repetition", 0) == 0xfbcea83c8a378bf1)
 
     // Seed sensitivity
-    assert(xxhash64(fox, 1) != xxhash64(fox, 0))
+    assert(xxhash64(^fox[..], 1) != xxhash64(^fox[..], 0))
     assert(xxhash64("", 0x9e3779b185ebca87) != xxhash64("", 0))
 
     testing.outln("xxh64_ok")
-    assert(testing.same_text(testing.printed(), "xxh64_ok\n"))
+    assert(testing.printed() == "xxh64_ok\n")
 }
 
 test "hash murmur3 128" {
@@ -485,22 +564,19 @@ test "hash murmur3 128" {
 
     // Official MurmurHash3_x64_128 vectors (seed = 0, 43 bytes -> 2 blocks + 11-byte tail)
     let fox = "The quick brown fox jumps over the lazy dog"
-    let h1 = murmur3_128(fox, 0)
+    let h1 = murmur3_128(^fox[..], 0)
     assert(h1.lo == 0xe34bbc7bbc071b6c && h1.hi == 0x7a433ca9c49a9347)
 
-    let h1b = murmur3_128_bytes(fox.ptr[0..fox.len], 0)
-    assert(h1.eq(h1b))
-
     let cog = "The quick brown fox jumps over the lazy cog"
-    let h2 = murmur3_128(cog, 0)
+    let h2 = murmur3_128(^cog[..], 0)
     assert(h2.lo == 0x658ca970ff85269a && h2.hi == 0x43fee3eaa68e5c3e)
 
     // Seed sensitivity
-    let h3 = murmur3_128(fox, 42)
+    let h3 = murmur3_128(^fox[..], 42)
     assert(!h1.eq(h3))
 
     testing.outln("murmur3_ok")
-    assert(testing.same_text(testing.printed(), "murmur3_ok\n"))
+    assert(testing.printed() == "murmur3_ok\n")
 }
 
 test "crc32 table matches reference" {
@@ -522,9 +598,9 @@ test "hashes fed in pieces are the hash of the whole, however it is cut" {
     }
     loop n in 0..161 {
         let whole = data[0..n]
-        let fnv = fnv1a_64_bytes(whole)
-        let crc = crc32_bytes(whole)
-        let xxh = xxhash64_bytes(whole, 99)
+        let fnv = fnv1a_64(whole)
+        let crc = crc32(whole)
+        let xxh = xxhash64(whole, 99)
         // In two pieces, cut at every place.
         loop cut in 0..n + 1 {
             var f = Fnv1a64.new()
@@ -560,15 +636,76 @@ test "hashes fed in pieces are the hash of the whole, however it is cut" {
     let fox = "The quick brown fox jumps over the lazy dog"
     var x = XxHash64.new(0)
     assert(x.finish() == 0xef46db3751d8e999)
-    x.update(fox[0..16])
-    x.update(fox[16..fox.len])
+    x.update(^fox[0..16])
+    x.update(^fox[16..fox.len])
     assert(x.finish() == 0x0b242d361fda71bc)
     var c = Crc32.new()
-    c.update(fox[0..10])
-    assert(c.finish() == crc32(fox[0..10]))
-    c.update(fox[10..fox.len])
+    c.update(^fox[0..10])
+    assert(c.finish() == crc32(^fox[0..10]))
+    c.update(^fox[10..fox.len])
     assert(c.finish() == 0x414fa339)
     var f = Fnv1a64.new()
     f.update("a")
     assert(f.finish() == fnv1a_64("a"))
+}
+
+test type Point = { x: i32, y: i32, name: str }
+test type Tint =
+    | Plain
+    | Shade(f64)
+    | Named(str, ?i32)
+
+// SipHash-1-3 as it is defined, a byte at a time.
+test fn plain_siphash13(k0: u64, k1: u64, msg: []u8) -> u64 {
+    var s = SipState { v0: 0x736f6d6570736575 ^ k0, v1: 0x646f72616e646f6d ^ k1, v2: 0x6c7967656e657261 ^ k0, v3: 0x7465646279746573 ^ k1 }
+    loop b in 0..msg.len / 8 + 1 {
+        var w: u64 = if b == msg.len / 8 { (msg.len as u64) << 56 } else { 0 }
+        loop k in 0..8 {
+            if b * 8 + k < msg.len { w = w | ((msg[b * 8 + k] as u64) << (k * 8)) }
+        }
+        s.v3 = s.v3 ^ w
+        sip_round(&s)
+        s.v0 = s.v0 ^ w
+    }
+    s.v2 = s.v2 ^ 0xff
+    loop _ in 0..3 { sip_round(&s) }
+    return s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+}
+
+test "siphash13 is SipHash-1-3 at every length, and keyed is it of a text or a number" {
+    var bytes: [80]u8 = [0; 80]
+    loop i in 0..80 { bytes[i] = (i * 37 + 11) as u8 }
+    let k0: u64 = 0x0706050403020100
+    let k1: u64 = 0x0f0e0d0c0b0a0908
+    loop n in 0..81 {
+        let run = bytes[0..n]
+        let right = plain_siphash13(k0, k1, run)
+        assert(siphash13(k0, k1, run) == right)
+        let text = run as str
+        assert(keyed(k0, k1, &text) == right)
+    }
+    // The first of the reference's vectors for 2-4 holds the check above to the definition.
+    assert(siphash24(k0, k1, bytes[0..0]) == 0x726fdb47dd0e0e31)
+    var n: u64 = 0x0123456789abcdef
+    assert(keyed(k0, k1, &n) == plain_siphash13(k0, k1, ((&n) as ^u8)[0..8]))
+    var two: [2]u64 = [5, 6]
+    assert(keyed(k0, k1, &two) == plain_siphash13(k0, k1, ((&two) as ^u8)[0..16]))
+}
+
+test "values that are equal hash alike, and those that differ do not" {
+    var a: [3]u8 = ['a', 'b', 'c']
+    let p = Point { x: 1, y: 2, name: "abc" }
+    var q = Point { x: 1, y: 2, name: a[0..3] as str }
+    assert(p == q && of(&p) == of(&q) && keyed(1, 2, &p) == keyed(1, 2, &q))
+    a[2] = 'd'
+    assert(p != q && of(&p) != of(&q) && keyed(1, 2, &p) != keyed(1, 2, &q))
+    assert(keyed(1, 2, &p) != keyed(1, 3, &p))
+    let zero = Tint.Shade(0.0)
+    let less = Tint.Shade(-0.0)
+    assert(zero == less && of(&zero) == of(&less) && keyed(1, 2, &zero) == keyed(1, 2, &less))
+    let with = Tint.Named("x", 0)
+    let none = Tint.Named("x", null)
+    assert(with != none && of(&with) != of(&none) && keyed(1, 2, &with) != keyed(1, 2, &none))
+    let plain = Tint.Plain
+    assert(plain != zero && of(&plain) != of(&zero))
 }

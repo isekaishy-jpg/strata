@@ -61,7 +61,7 @@ fn the_processor_is_one_a_program_can_run_on() {
     // The compiler's whole set and nothing more, so `std` takes the paths it takes when built.
     let (code, out, err) = rails(
         "processor",
-        "use std.cpu\nuse std.simd\nuse std.fmt\nfn main() -> i64 {\n    let f = cpu.features()\n    let a = simd.F64x4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }\n    let b = a.add(a)\n    fmt.println(\"{} {} {} {} {} {}\", cpu.can_run(), f.avx2 && f.fma && f.f16c && f.bmi1 && f.bmi2, f.lzcnt && f.movbe && f.sse42 && f.popcnt, f.avx512f || f.aes, f.vendor[0..12], b.w)\n    return 0\n}\n",
+        "use std.cpu\nuse std.fmt\nfn main() -> i64 {\n    let f = cpu.features()\n    let a: [4]f64 = [1.0, 2.0, 3.0, 4.0]\n    let b = a + a\n    fmt.println(\"{} {} {} {} {} {}\", cpu.can_run(), f.avx2 && f.fma && f.f16c && f.bmi1 && f.bmi2, f.lzcnt && f.movbe && f.sse42 && f.popcnt, f.avx512f || f.aes, f.vendor[0..12] as str, b.w)\n    return 0\n}\n",
         &[],
     );
     assert_eq!(code, 0, "{out}{err}");
@@ -102,6 +102,17 @@ fn a_block_not_freed_is_a_leak_at_exit() {
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("rails memory: the program ended with exit code 0"), "{err}");
     assert!(err.contains("rails memory: finding: a heap block of 24 bytes was never freed; it was made in raw (p.str:6)"), "{err}");
+    assert_eq!(err.matches("never freed").count(), 1, "{err}");
+}
+
+#[test]
+fn what_std_testing_makes_for_a_test_is_no_leak_of_the_test() {
+    // BUG 396: the folder's name, the settings read and a fixture's contents were never given back.
+    let source = "test use std.testing\ntest use std.mem\n\ntest \"folder\" {\n    assert(testing.temp_dir().len > 0)\n}\n\ntest \"fixture\" {\n    assert(testing.fixture(\"p.str\").len > 0)\n}\n\ntest \"its own\" {\n    let _ = mem.heap_alloc(77)\n    assert(testing.temp_dir().len > 0)\n}\n";
+    let (code, _, err) = rails("testing", source, &["--test"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("test \"folder\" ... ok") && err.contains("test \"fixture\" ... ok"), "{err}");
+    assert!(err.contains("a heap block of 77 bytes was never freed"), "{err}");
     assert_eq!(err.matches("never freed").count(), 1, "{err}");
 }
 

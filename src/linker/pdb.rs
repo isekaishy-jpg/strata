@@ -124,7 +124,7 @@ const CV_AMD64_RSP: u16 = 335;
 /// The string table `/names`: offset 0 is the empty string.
 struct Names {
     buf: Vec<u8>,
-    at: std::collections::HashMap<String, u32>,
+    at: crate::quick::HashMap<String, u32>,
 }
 
 impl Names {

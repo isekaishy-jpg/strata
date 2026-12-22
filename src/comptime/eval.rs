@@ -5,7 +5,7 @@ use super::value::Value;
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::typed_ast::{TypedExpr, TypedExprKind, TypedPattern};
 use crate::types::{GlobalId, Ty, TypeTable};
-use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Why an expression has no value when compiling.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,16 +20,20 @@ pub enum EvalError {
     /// Running a function at compile time stopped: the calls in progress, outermost first, as
     /// "name (line n)", and why.
     InCall { chain: Vec<String>, reason: Box<EvalError> },
+    /// It needs the value of this global, which could not be worked out.
+    Of(GlobalId, Box<EvalError>),
 }
 
 /// Runs an expression in the compile-time interpreter.
 pub type Runner<'a> = &'a dyn Fn(&TypedExpr) -> Result<Value, EvalError>;
 
-/// Works out constants. `constants` holds the value of every module-level `let` worked out so
-/// far; a `var` has none, since it may change before it is read.
+/// Gives the value of a module-level `let`. A `var` has none, since it may change before it is read.
+pub type Fixed<'a> = &'a dyn Fn(GlobalId) -> Result<Arc<Value>, EvalError>;
+
+/// Works out constants.
 pub struct Evaluator<'a> {
     pub types: &'a TypeTable,
-    pub constants: &'a HashMap<GlobalId, Value>,
+    pub fixed: Fixed<'a>,
     /// Runs an expression this evaluator does not work out itself, such as a call, in the
     /// compile-time interpreter (`interp.rs`); `None` where nothing may be run.
     pub calls: Option<Runner<'a>>,
@@ -77,7 +81,7 @@ impl Evaluator<'_> {
             K::Str(s) => Ok(Value::Str(s.clone())),
             // A description is the program's read-only data: its address exists only there.
             K::TypeInfo(_) => not_constant("a type's description (`type_info`)"),
-            K::Global(gid) => self.constants.get(gid).cloned().ok_or(EvalError::NotConstantGlobal(*gid)),
+            K::Global(gid) => Ok(Value::clone(&*(self.fixed)(*gid)?)),
             K::Local(_) => not_constant("a local variable"),
             K::Unary { op, expr } => self.unary(*op, expr, &e.ty),
             K::Binary { op, wrapping, left, right, .. } => self.binary(*op, *wrapping, left, right),
@@ -149,9 +153,6 @@ impl Evaluator<'_> {
                     if !self.matches(&arm.pattern, &v, &scrutinee.ty)? {
                         continue;
                     }
-                    if matches!(arm.pattern, TypedPattern::Variant { .. }) && !arm.pattern.bound_names().is_empty() {
-                        return not_constant("a match arm that binds a payload");
-                    }
                     if let Some(g) = &arm.guard
                         && self.int(g)? == 0
                     {
@@ -207,10 +208,7 @@ impl Evaluator<'_> {
     /// each element (BUGS 179).
     fn with_value<R>(&self, e: &TypedExpr, f: impl FnOnce(&Value) -> Result<R, EvalError>) -> Result<R, EvalError> {
         if let TypedExprKind::Global(gid) = &e.kind {
-            return match self.constants.get(gid) {
-                Some(v) => f(v),
-                None => Err(EvalError::NotConstantGlobal(*gid)),
-            };
+            return f(&*(self.fixed)(*gid)?);
         }
         f(&self.eval_inner(e)?)
     }
@@ -385,21 +383,10 @@ impl Evaluator<'_> {
                     (*start..=*end).contains(x)
                 }
             }
-            (TypedPattern::Variant { nested, .. }, Value::Bytes(_)) if nested.iter().any(|n| !n.3.is_wildcard()) => {
+            (TypedPattern::Variant { parts, .. }, _) if !parts.iter().all(|p| matches!(p.pattern, TypedPattern::Wildcard)) => {
                 return not_constant("a pattern inside a variant's values");
             }
-            (TypedPattern::Variant { tag, .. }, Value::Bytes(b)) => {
-                let size = self.types.tag_size(ty);
-                let mut t = [0u8; 8];
-                t[..size].copy_from_slice(&b[..size]);
-                let mut v = i64::from_le_bytes(t);
-                // A signed tag narrower than 8 bytes spreads its sign.
-                if self.types.tag_signed(ty) && size < 8 {
-                    let shift = 64 - 8 * size as u32;
-                    v = (v << shift) >> shift;
-                }
-                v == *tag
-            }
+            (TypedPattern::Variant { tag, .. }, Value::Bytes(b)) => self.types.tag_of_bytes(ty, b) == *tag,
             (TypedPattern::Or(alts), _) => {
                 for alt in alts {
                     if self.matches(alt, v, ty)? {

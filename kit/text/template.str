@@ -1,0 +1,374 @@
+//! Text with named places in it, read once and filled many times: messages, generated files,
+//! pages, anything written from a pattern of text.
+//!
+//!     let t = try template.read("Hello {name}, you have {count} messages", template.Makes.Text, &mem.heap)
+//!     defer t.free()
+//!     try t.fill(&sb, &user)          // a record: `{name}` is its field `name`
+//!     try t.fill_map(&sb, &names)     // or a `map.StrMap`: the value under "name"
+//!
+//! - A place is a name in braces: letters, digits, `_`, `-` and `.`, with nothing around it.
+//!   `{{` and `}}` are the braces themselves.
+//! - A value is written as `std.fmt`'s `{}` writes it, text as it is. An optional is the value it
+//!   holds, and one that holds nothing is no value.
+//! - `Makes.Html` escapes each value (`&`, `<`, `>`, `"` and `'`), so that it is text in a page
+//!   and in a quoted attribute; the template's own text is written as it is. It does not make a
+//!   value safe as a script, a style or a link's address, which have rules of their own.
+//! - A place with no value stops the filling before anything is written, and says which.
+
+use std.fmt
+use std.io
+use std.map
+use std.mem
+use std.reflect
+use std.vec
+test use std.testing
+
+/// What a template makes, which says how a value is written into it: as it is, or escaped.
+up type Makes =
+    | Text
+    | Html
+
+/// What went wrong with a template.
+up type Why =
+    | NeverClosed = "a `{` is never closed; `{{` writes one"
+    | NotOpened = "a `}` closes nothing; `}}` writes one"
+    | NotAName = "what is in the braces is not a name; `{{` and `}}` write braces"
+    | Missing = "no value was given for this place"
+
+/// What went wrong, the byte of the template where, and the place's name (empty when the braces
+/// themselves are wrong).
+up type TemplateErr = {
+    why: Why,
+    at: i64,
+    name: str,
+}
+
+// Text to write, and the place after it: `name` is empty where none follows.
+type Piece = {
+    text: str,
+    name: str,
+    at: i64,
+}
+
+/// A template, read into its pieces, which are views of its text: the text must outlive it.
+/// Filling changes nothing in it, so threads may fill one at once.
+up type Template = {
+    pieces: vec.Vec[Piece],
+    makes: Makes,
+}
+
+/// Give back the template's pieces.
+up fn Template.free(self: *Template) {
+    self.pieces.free()
+}
+
+fn in_name(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+}
+
+/// Read `text`, whose places are for a value each, for what the template `makes`.
+up fn read(text: str, makes: Makes, alloc: mem.Allocator) -> Template ! TemplateErr {
+    var pieces = vec.Vec.new[Piece](alloc)
+    var from: i64 = 0
+    var i: i64 = 0
+    loop i < text.len {
+        let c = text[i]
+        if c != '{' && c != '}' {
+            i += 1
+            continue
+        }
+        if i + 1 < text.len && text[i + 1] == c {
+            // The first of the two is written, and the second passed over.
+            pieces.push(Piece { text: text[from..i + 1], name: "", at: i })
+            i += 2
+            from = i
+            continue
+        }
+        var end = i + 1
+        loop end < text.len && in_name(text[end]) {
+            end += 1
+        }
+        let name = text[i + 1..end]
+        if c == '}' || end == text.len || text[end] != '}' || name.len == 0 {
+            pieces.free()
+            let why = if c == '}' { Why.NotOpened } else if end == text.len { Why.NeverClosed } else { Why.NotAName }
+            return err(TemplateErr { why: why, at: i, name: "" })
+        }
+        pieces.push(Piece { text: text[from..i], name: name, at: i })
+        i = end + 1
+        from = i
+    }
+    if from < text.len {
+        pieces.push(Piece { text: text[from..text.len], name: "", at: from })
+    }
+    return ok(Template { pieces: pieces, makes: makes })
+}
+
+// The value `a` holds where it is an optional, and `a` where it is not.
+fn held(a: reflect.Any) -> ?reflect.Any {
+    var v = a
+    loop v.info.kind == reflect.Kind.Optional {
+        let inner = v.target()
+        if inner == null {
+            return null
+        }
+        v = inner
+    }
+    return v
+}
+
+// Where a place's value comes from. What it gives is good until it is asked again.
+type Values = interface {
+    fn value(self, name: str) -> ?reflect.Any
+}
+
+// A record's fields. A bit field has no address, so its number is kept here.
+type Fields = {
+    record: reflect.Any,
+    bits: i64,
+}
+
+fn Fields.value(self: *Fields, name: str) -> ?reflect.Any {
+    let fields = self.record.info.fields
+    loop i in 0..fields.len {
+        let f = &fields[i]
+        if f.name == name {
+            if f.bit_width == 0 {
+                return held(self.record.field(f))
+            }
+            self.bits = reflect.bit_field(self.record, f)
+            return reflect.of(&self.bits)
+        }
+    }
+    return null
+}
+
+// A map's values, each kept here while it is written.
+type Entries[V] = {
+    map: *map.StrMap[V],
+    found: ?V,
+}
+
+fn Entries.value[V](self: *Entries[V], name: str) -> ?reflect.Any {
+    self.found = self.map.get(name)
+    return held(reflect.of(&self.found))
+}
+
+// A writer that escapes what is written through it for HTML.
+type Escaping = {
+    to: io.Writer,
+}
+
+fn Escaping.write_some(self: *Escaping, b: []u8) -> i64 {
+    let s = b as str
+    var from: i64 = 0
+    loop i in 0..s.len {
+        let written = match s[i] {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#39;"
+            _ => ""
+        }
+        if written.len > 0 {
+            let _ = self.to.write_str(s[from..i])
+            let _ = self.to.write_str(written)
+            from = i + 1
+        }
+    }
+    let _ = self.to.write_str(s[from..s.len])
+    return s.len
+}
+
+// Every place has a value before a byte is written: a message half filled is not sent.
+fn fill_from(t: *Template, w: io.Writer, values: Values) -> void ! TemplateErr {
+    let pieces = t.pieces.slice()
+    loop p in pieces {
+        if p.name.len > 0 && values.value(p.name) == null {
+            return err(TemplateErr { why: Why.Missing, at: p.at, name: p.name })
+        }
+    }
+    var escaping = Escaping { to: w }
+    let to: io.Writer = if t.makes == Makes.Html { &escaping } else { w }
+    loop p in pieces {
+        let _ = w.write_str(p.text)
+        if p.name.len > 0 {
+            let v = values.value(p.name)
+            if v != null {
+                let one = [v]
+                fmt.write_args(to, "{}", one[..])
+            }
+        }
+    }
+    return ok()
+}
+
+/// Write the template to `w`, each place the field of the record `values` that has its name.
+up fn Template.fill[T](self: *Template, w: io.Writer, values: *T) -> void ! TemplateErr {
+    var fields = Fields { record: reflect.of(values), bits: 0 }
+    return fill_from(self, w, &fields)
+}
+
+/// Write the template to `w`, each place the value `values` has under its name.
+up fn Template.fill_map[V](self: *Template, w: io.Writer, values: *map.StrMap[V]) -> void ! TemplateErr {
+    var entries = Entries[V] { map: values, found: null }
+    return fill_from(self, w, &entries)
+}
+
+test type User = {
+    name: str,
+    count: i64,
+    score: f64 = 0.0,
+    note: ?str = null,
+}
+
+// Fill `text` from `values` into `w`: what went wrong, if anything did.
+test fn into[T](w: io.Writer, text: str, makes: Makes, values: *T) -> ?TemplateErr {
+    var t = read(text, makes, &testing.alloc) catch |e| {
+        return e
+    }
+    defer t.free()
+    t.fill(w, values) catch |e| {
+        return e
+    }
+    return null
+}
+
+// What `text` makes of `values`, or what is wrong with it, after what was written by then.
+test fn made[T](text: str, makes: Makes, values: *T) -> str {
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    let done = into(&sb, text, makes, values)
+    if done != null {
+        let e = done
+        fmt.write(&sb, "{} '{}' at {}", e.why, e.name, e.at)
+    }
+    testing.out(sb.as_str())
+    return testing.printed()
+}
+
+test "a template read once is filled from one record after another" {
+    let users = [User { name: "Ada", count: 3 }, User { name: "Bo", count: -1 }]
+    let wants = ["Hello Ada, you have 3 messages", "Hello Bo, you have -1 messages"]
+    var t = read("Hello {name}, you have {count} messages", Makes.Text, &testing.alloc) catch {
+        unreachable()
+    }
+    defer t.free()
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    loop i in 0..2 {
+        sb.clear()
+        t.fill(&sb, &users[i]) catch {
+            unreachable()
+        }
+        assert(sb.as_str() == wants[i])
+    }
+}
+
+test "places at the ends, side by side and given twice, and braces themselves" {
+    let u = User { name: "Ada", count: 3 }
+    assert(made("{name}{count}{name}", Makes.Text, &u) == "Ada3Ada")
+    assert(made("{{name}} is {name}, {{{count}}}", Makes.Text, &u) == "{name} is Ada, {3}")
+    assert(made("{{", Makes.Text, &u) == "{")
+    assert(made("a }}{{ b", Makes.Text, &u) == "a }{ b")
+    assert(made("no places", Makes.Text, &u) == "no places")
+    assert(made("", Makes.Text, &u) == "")
+}
+
+test type Level =
+    | Low
+    | High
+
+test type Flags = {
+    on: u32:1,
+    depth: i32:5,
+    level: Level,
+    at: [2]i64,
+    who: User,
+    wide: ?i64,
+}
+
+test "a value of any type is written as `{}` writes it" {
+    let f = Flags {
+        on: 1,
+        depth: -9,
+        level: Level.High,
+        at: [1, 2],
+        who: User { name: "Ada", count: 3 },
+        wide: 5,
+    }
+    assert(made("{on} {depth} {level} {at} {wide}", Makes.Text, &f) == "1 -9 Level.High [1, 2] 5")
+    assert(made("{who}", Makes.Text, &f) == "User { name: \"Ada\", count: 3, score: 0.0, note: null }")
+    assert(made("{who}", Makes.Html, &f) == "User { name: &quot;Ada&quot;, count: 3, score: 0.0, note: null }")
+}
+
+test "an optional is the value it holds, and is no value when it holds none" {
+    var u = User { name: "Ada", count: 3, note: "x" }
+    assert(made("[{note}]", Makes.Text, &u) == "[x]")
+    u.note = null
+    assert(made("[{note}]", Makes.Text, &u) == "Why.Missing 'note' at 1")
+}
+
+test "a place with no value is refused with its name and where, and nothing is written" {
+    let u = User { name: "Ada", count: 3 }
+    assert(made("Hello {name}, {nmae} {also}", Makes.Text, &u) == "Why.Missing 'nmae' at 14")
+    // A field's name is its whole name, and a value that is no record has no fields.
+    assert(made("{nam}", Makes.Text, &u) == "Why.Missing 'nam' at 0")
+    let n: i64 = 7
+    assert(made("{n}", Makes.Text, &n) == "Why.Missing 'n' at 0")
+}
+
+test "braces that make no place are refused where they stand" {
+    let u = User { name: "Ada", count: 3 }
+    assert(made("ab {name", Makes.Text, &u) == "Why.NeverClosed '' at 3")
+    assert(made("ab {", Makes.Text, &u) == "Why.NeverClosed '' at 3")
+    assert(made("ab } c", Makes.Text, &u) == "Why.NotOpened '' at 3")
+    assert(made("{}", Makes.Text, &u) == "Why.NotAName '' at 0")
+    assert(made("{ name }", Makes.Text, &u) == "Why.NotAName '' at 0")
+    assert(made("p { color: red }", Makes.Text, &u) == "Why.NotAName '' at 2")
+    assert(made("{na{me}", Makes.Text, &u) == "Why.NotAName '' at 0")
+    assert(made("{{name}", Makes.Text, &u) == "Why.NotOpened '' at 6")
+}
+
+test "a page's values are escaped, and its own text is not" {
+    let u = User { name: "<b>\"R&D\"</b> it's", count: 3 }
+    assert(made("<p title=\"{name}\">{count}</p>", Makes.Html, &u) == "<p title=\"&lt;b&gt;&quot;R&amp;D&quot;&lt;/b&gt; it&#39;s\">3</p>")
+    assert(made("<p>{name}</p>", Makes.Text, &u) == "<p><b>\"R&D\"</b> it's</p>")
+}
+
+test "a template is filled from a map of names" {
+    var m = map.StrMap.new[i64](&testing.alloc)
+    defer m.free()
+    let _ = m.insert("due-date", 21)
+    let _ = m.insert("a.b", -4)
+    var t = read("{due-date}/{a.b}/{due-date}", Makes.Text, &testing.alloc) catch {
+        unreachable()
+    }
+    defer t.free()
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    t.fill_map(&sb, &m) catch {
+        unreachable()
+    }
+    assert(sb.as_str() == "21/-4/21")
+    sb.clear()
+    let _ = m.remove("a.b")
+    var at: i64 = -1
+    t.fill_map(&sb, &m) catch |e| {
+        at = e.at
+    }
+    assert(at == 11 && sb.len() == 0)
+
+    var texts = map.StrMap.new[str](&testing.alloc)
+    defer texts.free()
+    let _ = texts.insert("who", "<you>")
+    var page = read("<i>{who}</i>", Makes.Html, &testing.alloc) catch {
+        unreachable()
+    }
+    defer page.free()
+    page.fill_map(&sb, &texts) catch {
+        unreachable()
+    }
+    assert(sb.as_str() == "<i>&lt;you&gt;</i>")
+}

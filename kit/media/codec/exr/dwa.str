@@ -1,0 +1,255 @@
+//! DWAA and DWAB: colour as cosines of 8 by 8 blocks, kept roughly, alpha in run lengths, and
+//! anything else deflated.
+use std.bin
+use std.math
+use std.mem
+use std.str as text
+use std.vec
+use kit.compress.zlib
+use kit.media.codec.exr.block
+use kit.media.codec.exr.block.Block
+use kit.media.codec.exr.huffman
+use kit.media.raster
+
+/// What was done with a channel.
+let OTHER: i64 = 0
+let COSINES: i64 = 1
+let RUNS: i64 = 2
+
+/// Every half, from the even steps the cosines were taken of back to light: 65536 of them.
+up fn curve(out: ^u16) {
+    // The writers have these as floats, and the last bit of the answer depends on it.
+    let gamma = 2.2 as f32
+    let base = 9.02501329156 as f32
+    loop i in 0..65536 {
+        out[i] = 0
+        if (i & 0x7c00) == 0x7c00 { continue }
+        let x = math.abs(raster.from_half(i as u16) as f64)
+        let y = if x <= 1.0 { math.pow(x, gamma as f64) } else { math.pow(base as f64, x - 1.0) }
+        out[i] = raster.to_half((if (i & 0x8000) != 0 { -y } else { y }) as f32)
+    }
+}
+
+/// Coefficients in the order they are stored, by place in the block.
+let ZIGZAG: [64]i64 = [
+    0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42,
+    3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31, 40, 44, 53,
+    10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63,
+]
+
+fn cosines(p: *[64]f64, waves: *[64]f64) {
+    var t: [64]f64 = [0.0; 64]
+    loop y in 0..8 { loop x in 0..8 {
+        var sum = 0.0
+        loop u in 0..8 { sum += p[y * 8 + u] * waves[u * 8 + x] }
+        t[y * 8 + x] = sum
+    } }
+    loop y in 0..8 { loop x in 0..8 {
+        var sum = 0.0
+        loop v in 0..8 { sum += t[v * 8 + x] * waves[v * 8 + y] }
+        p[y * 8 + x] = sum
+    } }
+}
+
+type Coded = { dc: ^u16, dcs: i64, ac: ^u16, acs: i64, dcAt: i64 = 0, acAt: i64 = 0 }
+
+/// One channel, or red, green and blue, which were kept as brightness and two differences.
+fn blocks(s: *Coded, k: *Block, set: [3]i64, n: i64, light: ^u16, out: ^u8) -> bool {
+    let across = (k.width + 7) / 8
+    let down = (k.lines + 7) / 8
+    if s.dcAt + across * down * n > s.dcs { return false }
+    var waves: [64]f64 = [0.0; 64]
+    // OpenEXR has pi to six digits here, and near a tie the last bit of a half shows it. Angles are
+    // brought to the first quarter as there, for the same error.
+    loop u in 0..8 { loop x in 0..8 {
+        let whole = (2 * x + 1) * u % 32
+        let turn = if whole > 16 { 32 - whole } else { whole }
+        let v = 0.5 * math.cos((if turn > 8 { 16 - turn } else { turn }) as f64 * 3.14159 / 16.0)
+        waves[u * 8 + x] = if u == 0 { 0.5 * math.cos(3.14159 / 4.0) } else if turn > 8 { -v } else { v }
+    } }
+    let stride = k.offset(k.count)
+    var p: [3][64]f64 = [[0.0; 64]; 3]
+    loop by in 0..down {
+        loop bx in 0..across {
+            loop c in 0..n {
+                var stored: [64]u16 = [0; 64]
+                stored[0] = s.dc[s.dcAt + c * across * down + by * across + bx]
+                var i: i64 = 1
+                var flat = true
+                loop i < 64 {
+                    if s.acAt >= s.acs { return false }
+                    let v = s.ac[s.acAt] as i64
+                    s.acAt += 1
+                    // A not-a-number has how many zeros there are, and with none the rest are.
+                    if v == 0xff00 { i = 64 } else if (v >> 8) == 0xff { i += v & 255 } else {
+                        stored[i] = v as u16
+                        flat = false
+                        i += 1
+                    }
+                }
+                if flat {
+                    let v = raster.from_half(stored[0]) as f64 * 0.3535536 * 0.3535536
+                    loop j in 0..64 { p[c][j] = v }
+                } else {
+                    loop j in 0..64 { p[c][j] = raster.from_half(stored[ZIGZAG[j]]) as f64 }
+                    cosines(&p[c], &waves)
+                }
+            }
+            if n == 3 {
+                loop j in 0..64 {
+                    let y = p[0][j]
+                    let b = p[1][j]
+                    let r = p[2][j]
+                    p[0][j] = y + 1.5747 * r
+                    p[1][j] = y - 0.1873 * b - 0.4682 * r
+                    p[2][j] = y + 1.8556 * b
+                }
+            }
+            loop c in 0..n {
+                let channel = set[c]
+                let kind = k.channels[channel].kind
+                let from = k.offset(channel)
+                loop y in 0..math.min(8, k.lines - by * 8) {
+                    let row = ^out[(by * 8 + y) * stride + from]
+                    loop x in 0..math.min(8, k.width - bx * 8) {
+                        var v = raster.to_half(p[c][y * 8 + x] as f32)
+                        if n == 3 || !k.channels[channel].linear { v = light[v as i64] }
+                        if kind == 1 { (row as ^u16)[bx * 8 + x] = v } else { (row as ^f32)[bx * 8 + x] = raster.from_half(v) }
+                    }
+                }
+            }
+        }
+    }
+    s.dcAt += across * down * n
+    return true
+}
+
+/// The name after the last point, which is what the rules go by, and what is before it.
+fn split(name: str) -> (str, str) {
+    var i = name.len
+    loop i > 0 && name[i - 1] != '.' { i -= 1 }
+    return (name[0..i], name[i..name.len])
+}
+
+/// `light` is what `curve` made.
+up fn expand(b: []u8, k: *Block, light: ^u16, out: ^u8) -> bool {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    // Version; other, packed and not; bytes of ac, dc and runs; runs undeflated, and undone; counts
+    // of ac and dc; and how ac is packed.
+    var h: [11]i64 = [0; 11]
+    loop i in 0..11 {
+        let v = bin.at[u64](b, i * 8)
+        if v == null || v > 0x7fffffff { return false }
+        h[i] = v as i64
+    }
+    if h[0] > 2 || h[10] > 1 { return false }
+    var schemes: [32]i64 = [OTHER; 32]
+    var places: [32]i64 = [-1; 32]
+    var at: i64 = 88
+    if h[0] == 2 {
+        if b.len < 90 { return false }
+        let end = 88 + (b[88] as i64 | (b[89] as i64 << 8))
+        if end < 90 || end > b.len { return false }
+        at = 90
+        loop at < end {
+            let start = at
+            loop at < end && b[at] != 0 { at += 1 }
+            if at + 3 > end { return false }
+            let name = b[start..at] as str
+            let v = b[at + 1] as i64
+            let kind = b[at + 2] as i64
+            at += 3
+            loop c in 0..k.count {
+                let (_, last) = split(k.channels[c].name)
+                if k.channels[c].kind != kind || !(if (v & 1) != 0 { text.eq_ignore_case(last, name) } else { last == name }) { continue }
+                schemes[c] = (v >> 2) & 3
+                places[c] = (v >> 4) - 1
+            }
+        }
+    } else {
+        // Files from before the rules were written down.
+        let names = ["r", "red", "g", "grn", "green", "b", "blu", "blue", "y", "by", "ry", "a"]
+        let whose: [12]i64 = [0, 0, 1, 1, 1, 2, 2, 2, -1, -1, -1, -1]
+        loop c in 0..k.count {
+            let (_, last) = split(k.channels[c].name)
+            loop i in 0..12 {
+                if !text.eq_ignore_case(last, names[i]) || (i < 11 && k.channels[c].kind == 0) { continue }
+                schemes[c] = if i == 11 { RUNS } else { COSINES }
+                places[c] = whose[i]
+            }
+        }
+    }
+    // What each kind must come to. Whole numbers have no cosines.
+    var plain: i64 = 0
+    var runs: i64 = 0
+    loop c in 0..k.count {
+        let size = k.width * k.lines * k.bytes(c)
+        if schemes[c] == OTHER { plain += size } else if schemes[c] == RUNS { runs += size } else if schemes[c] != COSINES || k.channels[c].kind == 0 { return false }
+        if places[c] > 2 { return false }
+    }
+    if h[2] + h[3] + h[4] + h[5] > b.len - at || h[1] != plain || h[7] != runs { return false }
+    if h[8] > k.width * k.lines * k.count * 2 + 65536 || h[9] > k.width * k.lines * k.count + 65536 { return false }
+    let others = ^b[at]
+    let a = ^b[at + h[2]]
+    let d = ^a[h[3]]
+    let r = ^d[h[4]]
+    var other = vec.Vec.new[u8](&arena)
+    if plain > 0 { other = zlib.decompress_exact(others[0..h[2]], plain, &arena) catch { return false } }
+    let ac = mem.alloc_bytes(&arena, h[8] * 2 + 8)
+    if h[8] > 0 {
+        if h[10] == 0 {
+            if !huffman.decode(a[0..h[3]], ac as ^u16, h[8]) { return false }
+        } else {
+            let v = zlib.decompress_exact(a[0..h[3]], h[8] * 2, &arena) catch { return false }
+            mem.copy_bytes(ac, v.ptr, h[8] * 2)
+        }
+    }
+    let dc = mem.alloc_bytes(&arena, h[9] * 2 + 8)
+    if h[9] > 0 {
+        let v = zlib.decompress_exact(d[0..h[4]], h[9] * 2, &arena) catch { return false }
+        block.unmix(v.ptr, dc, h[9] * 2)
+    }
+    let run = mem.alloc_bytes(&arena, runs + 8)
+    if runs > 0 {
+        // Run lengths at their worst are a little longer than what they stand for.
+        if h[6] > runs * 2 + 64 { return false }
+        let v = zlib.decompress_exact(r[0..h[5]], h[6], &arena) catch { return false }
+        if !block.unrun(v.ptr[0..h[6]], run, runs) { return false }
+    }
+    var s = Coded { dc: dc as ^u16, dcs: h[9], ac: ac as ^u16, acs: h[8] }
+    var done: [32]bool = [false; 32]
+    // The colours of a layer go together, before channels that stand alone.
+    loop c in 0..k.count {
+        if done[c] || schemes[c] != COSINES || places[c] < 0 { continue }
+        let (layer, _) = split(k.channels[c].name)
+        var set: [3]i64 = [-1; 3]
+        loop j in c..k.count {
+            let (l, _) = split(k.channels[j].name)
+            if l == layer && schemes[j] == COSINES && places[j] >= 0 { set[places[j]] = j }
+        }
+        if set[0] < 0 || set[1] < 0 || set[2] < 0 { continue }
+        if !blocks(&s, k, set, 3, light, out) { return false }
+        loop j in 0..3 { done[set[j]] = true }
+    }
+    let stride = k.offset(k.count)
+    var from: i64 = 0
+    var ran: i64 = 0
+    let area = k.width * k.lines
+    loop c in 0..k.count {
+        let each = k.bytes(c)
+        let to = k.offset(c)
+        if schemes[c] == COSINES {
+            if !done[c] && !blocks(&s, k, [c, -1, -1], 1, light, out) { return false }
+        } else if schemes[c] == OTHER {
+            loop y in 0..k.lines { mem.copy_bytes(^out[y * stride + to], ^other.ptr[from + y * k.width * each], k.width * each) }
+            from += area * each
+        } else {
+            // The first byte of every sample, then the second.
+            loop y in 0..k.lines { loop x in 0..k.width { loop j in 0..each { out[y * stride + to + x * each + j] = run[ran + j * area + y * k.width + x] } } }
+            ran += area * each
+        }
+    }
+    return true
+}

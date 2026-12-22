@@ -159,10 +159,7 @@ pub fn read(args: &[String]) -> Result<Line, String> {
             "--max-memory" => {
                 let Some(text) = args.get(i) else { return Err("--max-memory takes a number of gigabytes".into()) };
                 i += 1;
-                match text.trim_end_matches(['G', 'B', 'g', 'b']).parse::<u64>() {
-                    Ok(n) if n > 0 => request.max_memory = Some(n << 30),
-                    _ => return Err(format!("--max-memory takes a number of gigabytes, 1 or more, not '{text}'")),
-                }
+                request.max_memory = Some(strata::memory::gigabytes(text)?);
             }
             "--against" => {
                 let Some(text) = args.get(i) else { return Err("--against takes the version of the kit to compare with".into()) };

@@ -13,7 +13,7 @@
 //! It is Strata's own rule (`CallConv::Strata`), made once the functions are written into their callers
 //! and kept from everything outside: what foreign code calls is a wrapper that calls this way.
 
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 use crate::codegen::x86_64::{Reg, Xmm};
 use crate::ir::{Gives, Instr, IrFn, IrProgram, IrTy, MathOp, MemSize, Part, StackSlot, Terminator, VReg};
@@ -163,7 +163,7 @@ fn one_size(f: &mut IrFn, travels: Vec<(VReg, Gives)>) {
         }
     }
     // What travels, by where it is kept.
-    let mut kept: HashMap<(usize, i64), Part> = HashMap::new();
+    let mut kept: HashMap<(usize, i64), Part> = HashMap::default();
     for pair in travels {
         if let Some((slot, 0)) = at[pair.0] {
             for part in pair.1.parts() {

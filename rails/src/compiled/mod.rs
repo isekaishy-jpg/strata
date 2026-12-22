@@ -140,7 +140,7 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
                         out.push(call(write, vec![*addr, n]));
                         race_check(&mut out, types, *addr, n, true);
                     }
-                    Instr::MemCopy { dst, src, size } if *size > 0 => {
+                    Instr::MemCopy { dst, src, size, .. } if *size > 0 => {
                         let n = new_reg(types);
                         out.push(Instr::ConstInt { dst: n, val: *size as i64 });
                         out.push(call(copy, vec![*dst, *src, n]));

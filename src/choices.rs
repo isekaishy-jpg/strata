@@ -1,7 +1,7 @@
 //! A value chosen with no branch. `if a < b { m = a }` is a jump the processor has to guess, and a
 //! wrong guess costs it fifteen to twenty cycles; as a choice it costs one or two, whatever comes.
 //! Where the guess is always right the choice is as fast, so a simple `if` becomes one by this rule
-//! (Go's, `branchelim.go`; `MATH.md`, decision 55):
+//! (Go's, `branchelim.go`):
 //!
 //! - each arm is at most two instructions that can stop nothing and touch no memory, since both are
 //!   then worked out every time;
@@ -12,10 +12,11 @@
 //!
 //! It is the last thing done to a function's blocks: no other pass sees a `Select`.
 
-use std::collections::{HashMap, HashSet};
+use crate::quick::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::codegen::emit::{count_uses, for_each_term_use, for_each_use, instr_def};
+use crate::few::Few;
 use crate::ir::{BlockId, Instr, IrFn, IrTy, MathOp, Terminator, VReg};
 use crate::opt::{remap_def_and_slot, remap_uses};
 
@@ -39,7 +40,11 @@ pub(crate) fn form_choices(f: &mut IrFn) -> bool {
             into[place[&t]] += 1;
         }
     }
-    let known = Known { addresses: load_addresses(f), uses: count_uses(f), truths: truths(f) };
+    let uses = count_uses(f);
+    for b in &mut f.blocks {
+        comparison_last(b, &uses);
+    }
+    let known = Known { addresses: load_addresses(f), uses, truths: truths(f) };
     // An `if` inside another may become a choice, which the outer one can then take as part of an
     // arm. Blocks mostly stand outer first.
     let mut any = false;
@@ -57,16 +62,37 @@ pub(crate) fn form_choices(f: &mut IrFn) -> bool {
     any
 }
 
+/// Put the comparison a branch goes by last in its block, where it is the branch's alone and what
+/// follows it only reads (`math.select(math.lt(a, b), x, y)` loads `x` and `y` after comparing): a
+/// float is chosen by the comparison just before the choice (`choose`), and the arms' values were
+/// read from memory before it as they would be after it.
+fn comparison_last(b: &mut crate::ir::BasicBlock, uses: &[usize]) {
+    let Terminator::Branch { cond, .. } = b.term else { return };
+    let Some(k) = b.instrs.iter().rposition(|i| instr_def(i) == Some(cond)) else { return };
+    let Instr::BinOp { op, lhs, rhs, .. } = b.instrs[k] else { return };
+    if !is_comparison(op) || uses[cond] != 1 || b.instrs[k + 1..].iter().all(Instr::is_mark) {
+        return;
+    }
+    let quiet = b.instrs[k + 1..].iter().all(|i| {
+        matches!(i, Instr::Load { .. } | Instr::AddImm { .. } | Instr::ConstFloat { .. } | Instr::ConstInt { .. } | Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. })
+            && instr_def(i).is_none_or(|d| d != lhs && d != rhs && d != cond)
+    });
+    if quiet {
+        let test = b.instrs.remove(k);
+        b.instrs.push(test);
+    }
+}
+
 /// A choice between two answers that are 1 or 0, where one way gives what settled it, is what `&&` and
 /// `||` make: `c ? x : c` (or `c ? x : 0`) is `c & x`, and `c ? c : x` (or `c ? 1 : x`) is `c | x`. No
-/// comparison is then made a value only to be tested again (TEXT.md).
+/// comparison is then made a value only to be tested again.
 fn and_or(f: &mut IrFn) {
     let truths = truths(f);
     for b in &mut f.blocks {
         // What each value holds where it was last written in this block, if a constant, and what it is
         // a copy of.
-        let mut constant: HashMap<VReg, i64> = HashMap::new();
-        let mut copy_of: HashMap<VReg, VReg> = HashMap::new();
+        let mut constant: HashMap<VReg, i64> = HashMap::default();
+        let mut copy_of: HashMap<VReg, VReg> = HashMap::default();
         for ins in &mut b.instrs {
             if let Instr::Select { dst, cond, yes, no } = *ins
                 && f.vreg_types[dst] == IrTy::I64
@@ -116,7 +142,7 @@ struct Known {
 /// The values that are only ever 1 or 0: the answer of a comparison, and what is one of those in
 /// every place it is written.
 fn truths(f: &IrFn) -> HashSet<VReg> {
-    let mut out: HashSet<VReg> = HashSet::new();
+    let mut out: HashSet<VReg> = HashSet::default();
     let mut not: HashSet<VReg> = f.params.iter().map(|&(p, _)| p).collect();
     let mut copied: Vec<(VReg, VReg)> = Vec::new();
     for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
@@ -141,17 +167,18 @@ fn truths(f: &IrFn) -> HashSet<VReg> {
     out
 }
 
-pub(crate) fn ways_on(term: &Terminator) -> Vec<BlockId> {
+/// The blocks a block's end goes on to.
+pub(crate) fn ways_on(term: &Terminator) -> Few {
     match term {
-        Terminator::Jump(t) => vec![*t],
-        Terminator::Branch { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
+        Terminator::Jump(t) => [*t].into_iter().collect(),
+        Terminator::Branch { then_bb, else_bb, .. } => [*then_bb, *else_bb].into_iter().collect(),
         Terminator::Switch { targets, default, .. } => targets.iter().chain([default]).copied().collect(),
-        Terminator::None | Terminator::Ret(_) | Terminator::TailCall { .. } => Vec::new(),
+        Terminator::None | Terminator::Ret(_) | Terminator::TailCall { .. } => Few::new(),
     }
 }
 
 fn load_addresses(f: &IrFn) -> HashSet<VReg> {
-    let mut made_from: HashMap<VReg, Vec<VReg>> = HashMap::new();
+    let mut made_from: HashMap<VReg, Vec<VReg>> = HashMap::default();
     let mut left: Vec<VReg> = Vec::new();
     for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
         match ins {
@@ -171,7 +198,7 @@ fn load_addresses(f: &IrFn) -> HashSet<VReg> {
             });
         }
     }
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     while let Some(v) = left.pop() {
         if out.insert(v)
             && let Some(from) = made_from.get(&v)
@@ -248,7 +275,7 @@ const FAR: usize = 400;
 
 /// Whether `v` may be read before it is written, starting at block `from`.
 pub(crate) fn read_from(f: &IrFn, place: &HashMap<BlockId, usize>, from: BlockId, v: VReg) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut left = vec![from];
     'blocks: while let Some(b) = left.pop() {
         if !seen.insert(b) {
@@ -336,14 +363,14 @@ fn choose(f: &mut IrFn, place: &HashMap<BlockId, usize>, into: &mut [usize], kno
     for ins in yes.iter().chain(&no).flatten().take_while(|_| returned.is_none()) {
         let d = instr_def(ins).expect("what an arm may hold gives a value");
         if !chosen.contains(&d) && read_from(f, place, after, d) {
+            // Two, where one arm alone has anything to do: past that a jump over them all costs less.
+            if known.addresses.contains(&d) || chosen.len() == if yes.is_none() || no.is_none() { 2 } else { 1 } {
+                return false;
+            }
             chosen.push(d);
         }
     }
     if chosen.iter().any(|v| known.addresses.contains(v)) {
-        return false;
-    }
-    // Two, where one arm alone has anything to do: past that a jump over them all costs less.
-    if chosen.len() > if yes.is_none() || no.is_none() { 2 } else { 1 } {
         return false;
     }
     // The comparison that decides, where it is right here: the choice is then made by what it
@@ -353,9 +380,24 @@ fn choose(f: &mut IrFn, place: &HashMap<BlockId, usize>, into: &mut [usize], kno
     let test = block.instrs.iter().rposition(|i| !i.is_mark());
     let test = test.filter(|&k| matches!(block.instrs[k], Instr::BinOp { dst, op, .. } if dst == cond && is_comparison(op)));
     let compared = test.map(|k| if let Instr::BinOp { ty, .. } = block.instrs[k] { ty } else { IrTy::I64 });
-    if chosen.iter().any(|&v| f.vreg_types[v].is_float() && (chosen.len() > 1 || compared != Some(f.vreg_types[v]))) {
+    let of_floats = chosen.iter().any(|&v| f.vreg_types[v].is_float());
+    if of_floats && chosen.iter().any(|&v| chosen.len() > 1 || compared != Some(f.vreg_types[v])) {
         return false;
     }
+    // A float's choice has a comparison to itself, whose mask goes to nothing else: where something
+    // else reads this one (two equal comparisons made one), it is made again beside it.
+    let (cond, test) = match test {
+        Some(k) if of_floats && known.uses[cond] != 1 => {
+            let mut own = f.blocks[at].instrs[k].clone();
+            let Instr::BinOp { dst, .. } = &mut own else { unreachable!("a comparison") };
+            f.vreg_types.push(IrTy::I64);
+            *dst = f.vreg_types.len() - 1;
+            let own_cond = *dst;
+            f.blocks[at].instrs.push(own);
+            (own_cond, Some(f.blocks[at].instrs.len() - 1))
+        }
+        _ => (cond, test),
+    };
 
     let fresh = |types: &mut Vec<IrTy>, ty: IrTy| {
         types.push(ty);
@@ -428,7 +470,7 @@ fn choose(f: &mut IrFn, place: &HashMap<BlockId, usize>, into: &mut [usize], kno
     // The arms go before the test, and before what is worked out for it alone where they do not read
     // it: a load or the bits of a number stay next to the comparison, which takes them in.
     let mut split = test.unwrap_or(block.instrs.len());
-    let mut read: HashSet<VReg> = HashSet::new();
+    let mut read: HashSet<VReg> = HashSet::default();
     for ins in &before {
         for_each_use(ins, |u| {
             read.insert(u);

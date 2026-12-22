@@ -37,7 +37,7 @@ See [vulkan_probe.str](../../examples/vulkan_probe.str) for instance creation, p
 - Each lookup requests the exact C name. Check the API version, extensions and features you enabled before calling. A non-null address alone does not establish support.
 - The entry owns the loaded library. Pass it by pointer and close it once. Instance and device contexts borrow live handles. Finish work and destroy Vulkan objects in dependency order before closing the entry. Never call a cached pointer after its owner is gone.
 - This is a raw ABI. Handles use nullable pointers on Win64. Integer aliases preserve the SDK widths. Pointer fields permit null at the ABI level. The caller owns memory, checks required arguments and counts, and keeps callbacks, arrays, strings and `pNext` chains alive.
-- Record literals populate fixed `sType` tags and zero other fields. Set required values yourself. An extension name such as `vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME` is a normal Strata string. Use `vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME_Z.ptr` for its NUL-terminated C form.
+- Record literals populate fixed `sType` tags and zero other fields. Set required values yourself. An extension name such as `vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME` is a `str`, and `vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME.ptr` its C form: a literal is followed by a zero.
 - A C field whose name is a Strata keyword gains a trailing underscore.
 
 ## Reproduce the bindings

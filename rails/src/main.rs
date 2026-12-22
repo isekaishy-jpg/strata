@@ -151,7 +151,7 @@ fn exact_check(file: &Path, request: &Request, threads: bool) -> Result<(), Stri
         tests: request.test.is_some(),
         native_calls: request.native_calls,
         threads: None,
-        max_memory: request.max_memory.unwrap_or_else(limit::default_limit),
+        max_memory: request.max_memory.unwrap_or_else(strata::memory::half_the_machine),
     };
     let prepared = exact::prepare(file, &options)?;
     let shown = strata::locate::display(file);
@@ -489,7 +489,7 @@ fn run(request: Request) -> ExitCode {
         return ExitCode::from(1);
     }
     // Windows refuses rails memory a quarter past its own limit, which it watches itself.
-    let most = request.max_memory.unwrap_or_else(limit::default_limit);
+    let most = request.max_memory.unwrap_or_else(strata::memory::half_the_machine);
     limit::cap(most + most / 4);
     let mut checks = request.level.map(|l| levels::checks_of(l, &settings)).unwrap_or_default();
     checks.extend_from_slice(&request.checks);

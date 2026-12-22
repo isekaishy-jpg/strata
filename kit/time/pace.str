@@ -1,0 +1,205 @@
+//! A steady game loop: the simulation goes in steps of one fixed length whatever the frame rate, the
+//! drawing blends between the last two, and the loop sleeps until its next frame's time.
+//!
+//!     var p = pace.Pace.new(60, 144)
+//!     loop running {
+//!         loop i in 0..p.begin() {
+//!             before = now
+//!             now = update(now, p.step_seconds())
+//!         }
+//!         draw(before, now, p.blend())
+//!         p.wait()
+//!     }
+
+use std.math
+use std.time
+test use std.testing
+
+let SECOND: i64 = 1000000000
+
+/// How many frame times are kept.
+up let KEPT: i64 = 128
+
+/// The frame times kept, in nanoseconds: the slowest, the average, and how far they lie from it (the
+/// standard deviation).
+up type Times = { frames: i64, slowest: i64, average: i64, spread: i64 }
+
+up type Pace = {
+    /// Steps a second.
+    rate: i64,
+    /// Frames a second, or 0 where `wait` does not sleep: what shows the frames waits by itself, as with
+    /// vertical sync.
+    frame_rate: i64,
+    /// The most steps one frame may take. The rest of a frame longer than that is dropped, so that the
+    /// steps a slow frame asks for do not make the next one slower still.
+    max_steps: i64 = 8,
+    /// Steps dropped so far.
+    dropped: i64 = 0,
+
+    // When the last frame began, or -1 before the first.
+    last: i64 = -1,
+    // Time gathered and not stepped, in nanoseconds times `rate`, so that a second is exactly `rate`
+    // steps though a step need not be a whole number of nanoseconds.
+    held: i64 = 0,
+    // `wait` counts frames from `origin`, so that rounding does not add up either.
+    origin: i64 = 0,
+    due: i64 = 0,
+    spans: [128]i64 = [0; 128],
+    seen: i64 = 0,
+}
+
+/// A loop of `rate` steps a second, drawn `frame_rate` times a second (0: as often as it goes round).
+up fn Pace.new(rate: i64, frame_rate: i64) -> Pace {
+    assert(rate > 0 && frame_rate >= 0)
+    return Pace { rate: rate, frame_rate: frame_rate }
+}
+
+/// Begin a frame at `now_ns`, and give how many steps to take in it. The first frame takes none.
+up fn Pace.begin_at(self: *Pace, now_ns: i64) -> i64 {
+    if self.last < 0 {
+        self.last = now_ns
+        self.origin = now_ns
+        return 0
+    }
+    let span = if now_ns > self.last { now_ns - self.last } else { 0 }
+    self.last = now_ns
+    self.spans[self.seen % KEPT] = span
+    self.seen += 1
+    self.held += span % SECOND * self.rate
+    let steps = span / SECOND * self.rate + self.held / SECOND
+    self.held = self.held % SECOND
+    if steps <= self.max_steps { return steps }
+    self.dropped += steps - self.max_steps
+    return self.max_steps
+}
+
+/// Begin a frame now, and give how many steps to take in it.
+up fn Pace.begin(self: *Pace) -> i64 {
+    return self.begin_at(time.now_ns())
+}
+
+/// How far the time now is from the last step to the one after, from 0 up to 1: draw that far from the
+/// state before the last step to the state after it.
+up fn Pace.blend(self: *Pace) -> f32 {
+    // In 24 bits, which `f32` holds exactly, so that it never rounds up to 1.
+    return ((self.held << 24) / SECOND) as f32 / 16777216.0
+}
+
+/// A step's length in seconds.
+up fn Pace.step_seconds(self: *Pace) -> f32 {
+    return (1.0 / self.rate as f64) as f32
+}
+
+/// End a frame: sleep until the next one's time. After a frame that took too long it does not sleep,
+/// until the loop is back in time; one late by a whole frame or more is not made up for.
+up fn Pace.wait(self: *Pace) {
+    if self.frame_rate == 0 { return }
+    self.due += 1
+    let at = self.origin + self.due / self.frame_rate * SECOND + self.due % self.frame_rate * SECOND / self.frame_rate
+    let now = time.now_ns()
+    if now - at >= SECOND / self.frame_rate {
+        self.origin = now
+        self.due = 0
+        return
+    }
+    time.sleep_until(at)
+}
+
+/// What the last `KEPT` frames took, from the beginning of each to the beginning of the next.
+up fn Pace.times(self: *Pace) -> Times {
+    let n = if self.seen < KEPT { self.seen } else { KEPT }
+    if n == 0 { return Times { frames: 0, slowest: 0, average: 0, spread: 0 } }
+    var sum: i64 = 0
+    var slowest: i64 = 0
+    loop span in self.spans[0..n] {
+        sum += span
+        if span > slowest { slowest = span }
+    }
+    let average = sum / n
+    var squares: f64 = 0.0
+    loop span in self.spans[0..n] {
+        let off = (span - average) as f64
+        squares += off * off
+    }
+    return Times { frames: n, slowest: slowest, average: average, spread: math.sqrt(squares / n as f64) as i64 }
+}
+
+test "steps follow the clock exactly whatever the frames" {
+    let rates: [5]i64 = [1, 50, 60, 144, 1000]
+    loop rate in rates[..] {
+        var p = Pace.new(rate, 0)
+        p.max_steps = 1000000
+        var now: i64 = 12345
+        let first = now
+        var steps = p.begin_at(now)
+        assert(steps == 0)
+        var mix: i64 = 1
+        loop i in 0..20000 {
+            // From 1 ns to about 33 ms.
+            mix = (mix * 48271) % 2147483647
+            now += mix % 33333333 + 1
+            steps += p.begin_at(now)
+            let gone = now - first
+            assert(steps == gone / SECOND * rate + gone % SECOND * rate / SECOND)
+            let b = p.blend()
+            assert(b >= 0.0 && b < 1.0)
+        }
+        assert(p.dropped == 0)
+    }
+}
+
+test "a slow frame takes no more than its steps" {
+    var p = Pace.new(60, 0)
+    let _ = p.begin_at(0)
+    assert(p.begin_at(SECOND / 40) == 1)
+    let b = p.blend()
+    assert(b > 0.499 && b < 0.501)
+    // Two seconds are 120 steps, and half a step stays half a step.
+    assert(p.begin_at(SECOND / 40 + 2 * SECOND) == 8 && p.dropped == 112 && p.blend() == b)
+    // A clock that goes back gives none.
+    assert(p.begin_at(0) == 0 && p.begin_at(SECOND / 60 + 1) == 1)
+    // A year asleep does not overflow.
+    p.max_steps = 3
+    assert(p.begin_at(400 * 86400 * SECOND) == 3)
+    // A blend a hair below a step is still below 1.
+    var q = Pace.new(1, 0)
+    let _ = q.begin_at(0)
+    assert(q.begin_at(SECOND - 1) == 0 && q.blend() < 1.0 && q.blend() > 0.999)
+}
+
+test "frame times are the last ones" {
+    var p = Pace.new(60, 0)
+    assert(p.times().frames == 0)
+    var now: i64 = 0
+    let _ = p.begin_at(now)
+    now += 900
+    let _ = p.begin_at(now)
+    loop i in 0..KEPT {
+        now += if i % 2 == 0 { 10 } else { 30 }
+        let _ = p.begin_at(now)
+    }
+    let t = p.times()
+    assert(t.frames == KEPT && t.slowest == 30 && t.average == 20 && t.spread == 10)
+}
+
+test "wait keeps the frame rate" {
+    var p = Pace.new(60, 200)
+    let began = time.now_ns()
+    var steps: i64 = 0
+    loop i in 0..40 {
+        steps += p.begin()
+        // A frame now and then takes longer than its time, and those after it make up for it.
+        if i % 10 == 5 { time.sleep_ms(7) }
+        p.wait()
+    }
+    let took = time.now_ns() - began
+    assert(took >= 40 * SECOND / 200)
+    assert(p.times().frames == 39)
+    // Late by many frames: they are not made up for.
+    time.sleep_ms(60)
+    p.wait()
+    let from = time.now_ns()
+    let _ = p.begin()
+    p.wait()
+    assert(time.now_ns() - from >= 3000000)
+}

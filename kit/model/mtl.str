@@ -1,0 +1,341 @@
+//! Wavefront MTL, the materials of OBJ files, with the later lines for roughness, metal and normals.
+//! Older files have shininess instead of roughness, and that is turned into it.
+use std.fs
+use std.math
+use std.mem
+use std.path
+use std.str as text
+use std.vec
+use kit.model.lines
+use kit.model.material
+use kit.model.obj
+
+up type MtlErr =
+    | BadNumber
+    | BadName
+    | TooLarge
+    | NoFile
+
+/// More materials than any program makes, and few enough to look through.
+let LIMIT: i64 = 8192
+
+/// What a map line says: the file as it is written, and how strong a bump is.
+type Map = { file: str = "", strength: f64 = 1.0, offset: [2]f64 = [0.0; 2], scale: [2]f64 = [1.0; 2] }
+
+/// The file at the end of a map line, after its options. Names may have spaces.
+fn map(c: *lines.Cursor, alloc: mem.Allocator) -> Map {
+    var out = Map {}
+    // How many words follow each. Those with 3 are numbers, of which there may be fewer.
+    let options: [12]str = ["-blendu", "-blendv", "-cc", "-clamp", "-imfchan", "-type", "-texres", "-boost", "-bm", "-mm", "-o", "-s"]
+    let words: [12]i64 = [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 3]
+    loop {
+        c.space()
+        var found: i64 = -1
+        loop i in 0..options.len { if lines.word(c.b, c.i, options[i]) { found = i } }
+        if found < 0 && lines.word(c.b, c.i, "-t") { c.i += 2 loop _ in 0..3 { if c.number() == null { break } } continue }
+        if found < 0 { break }
+        c.i += options[found].len
+        if words[found] > 1 {
+            loop k in 0..words[found] {
+                let x = c.number()
+                if x == null { break }
+                // The third is for solid textures. A size of nothing, or beyond all sense, is a mistake.
+                if k > 1 || math.abs(x) > 1000000.0 { continue }
+                if options[found] == "-o" { out.offset[k] = x }
+                if options[found] == "-s" && x != 0.0 { out.scale[k] = x }
+            }
+        } else if options[found] == "-bm" {
+            let x = c.number()
+            if x != null { out.strength = x }
+        } else if !c.ended() {
+            loop c.i < c.b.len && c.b[c.i] > ' ' { c.i += 1 }
+        }
+    }
+    out.file = lines.keep(c.rest(), alloc)
+    return out
+}
+
+/// One material, with the files it names in place of pictures.
+type Entry = { surface: material.Surface, folder: str = "", files: [10]str = [""; 10], places: [40]f64 = [0.0; 40], shininess: f64 = -1.0, ambient: f64 = 0.0, solid: f64 = -1.0, model: i64 = -1, rough: bool = false, metal: bool = false }
+
+fn Entry.finish(e: *Entry) {
+    if e.solid >= 0.0 && e.solid < 1.0 { e.surface.extra = e.surface.extra | material.TRANSPARENT }
+    if !e.rough {
+        // The rule that Blender has, which goes from 0, the dullest, to 1000.
+        e.surface.roughness = if e.shininess < 0.0 { 1.0 } else { 1.0 - math.sqrt(math.clamp(e.shininess, 0.0, 1000.0) / 1000.0) }
+    }
+    // Before there was a line for metal, it was kept in the ambient colour of those that reflect.
+    if !e.metal { e.surface.metallic = if e.model == 3 { math.clamp(e.ambient, 0.0, 1.0) } else { 0.0 } }
+}
+
+/// Add what a file has. `folder` is where the names in it start from.
+fn entries(b: []u8, folder: str, out: *vec.Vec[Entry], alloc: mem.Allocator) -> bool ! MtlErr {
+    let first = out.len
+    var c = lines.Cursor.new(b)
+    // Blender, unless told to write the later lines, puts roughness itself where others have
+    // shininess, and metal where they have reflections. It says who it is in the first line.
+    var end: i64 = 0
+    loop end < b.len && b[end] != '\n' { end += 1 }
+    let blender = text.starts_with(b[0..end] as str, "# Blender")
+    // Keywords of maps, and which of `material.uses` each is.
+    let maps: [19]str = ["map_refl", "map_Kd", "map_kd", "map_Pr", "map_pr", "map_Pm", "map_pm", "map_Ns", "map_ns", "norm", "map_Kn", "map_Bump", "map_bump", "map_BUMP", "bump", "disp", "map_Disp", "map_disp", "map_ao"]
+    let shiny: i64 = if blender { 5 } else { 7 }
+    let kinds: [19]i64 = [if blender { 6 } else { -1 }, 0, 0, 5, 5, 6, 6, shiny, shiny, 2, 2, 9, 9, 9, 9, 8, 8, 8, 3]
+    loop c.i < b.len {
+        c.space()
+        if lines.word(b, c.i, "newmtl") {
+            c.i += 6
+            if out.len >= LIMIT { return err(MtlErr.TooLarge) }
+            out.push(Entry { folder, surface: material.Surface { name: lines.keep(c.rest(), alloc) } })
+        } else if out.len > first {
+            let e = &out.ptr[out.len - 1]
+            let at = c.i
+            if lines.word(b, at, "Kd") || lines.word(b, at, "Ka") {
+                c.i += 2
+                var x: [3]f64 = [0.0; 3]
+                // Colours may also be a spectrum, or in another space, which nothing writes.
+                if !lines.word(b, at + 3, "spectral") && !lines.word(b, at + 3, "xyz") {
+                    loop k in 0..3 {
+                        // One number is a grey.
+                        if k > 0 && c.ended() { x[k] = x[0] continue }
+                        let v = c.number()
+                        if v == null { return err(MtlErr.BadNumber) }
+                        x[k] = v
+                    }
+                    if b[at + 1] == 'd' { loop k in 0..3 { e.surface.tint[k] = x[k] } } else { e.ambient = (x[0] + x[1] + x[2]) / 3.0 }
+                }
+            } else if lines.word(b, at, "Ns") || lines.word(b, at, "Pr") || lines.word(b, at, "Pm") {
+                c.i += 2
+                let v = c.number()
+                if v == null { return err(MtlErr.BadNumber) }
+                if b[at] == 'N' { e.shininess = v } else if b[at + 1] == 'r' { e.surface.roughness = v e.rough = true } else { e.surface.metallic = v e.metal = true }
+            } else if lines.word(b, at, "d") || lines.word(b, at, "Tr") {
+                let solid = b[at] == 'd'
+                c.i += if solid { 1 } else { 2 }
+                c.space()
+                if lines.word(b, c.i, "-halo") { c.i += 5 }
+                let v = c.number()
+                // The second is the first turned over, but some programs write 1 for solid in both.
+                if v != null { if solid { e.solid = v } else if e.solid < 0.0 && v > 0.0 && v < 1.0 { e.solid = 1.0 - v } }
+            } else if (blender && lines.word(b, at, "Tf")) || lines.word(b, at, "Ke") || lines.word(b, at, "Pc") || lines.word(b, at, "Ps") || lines.word(b, at, "aniso") {
+                // Others write the light let through for solid things too.
+                let bit = if b[at] == 'T' { material.TRANSPARENT } else if b[at] == 'K' { material.GLOW } else if b[at] == 'a' { material.BRUSHED } else if b[at + 1] == 'c' { material.COAT } else { material.SHEEN }
+                c.i += if b[at] == 'a' { 5 } else { 2 }
+                loop _ in 0..3 {
+                    let v = c.number()
+                    if v == null { break }
+                    if v != 0.0 { e.surface.extra = e.surface.extra | bit }
+                }
+            } else if lines.word(b, at, "map_d") || lines.word(b, at, "map_Ke") || lines.word(b, at, "map_ke") {
+                e.surface.extra = e.surface.extra | (if b[at + 4] == 'd' { material.TRANSPARENT } else { material.GLOW })
+            } else if lines.word(b, at, "illum") {
+                c.i += 5
+                c.space()
+                let v = c.integer()
+                if v != null { e.model = v }
+            } else {
+                loop i in 0..maps.len {
+                    if !lines.word(b, at, maps[i]) { continue }
+                    c.i += maps[i].len
+                    let m = map(&c, alloc)
+                    if m.file.len > 0 && kinds[i] >= 0 {
+                        e.files[kinds[i]] = m.file
+                        let put = ^e.places[kinds[i] * 4]
+                        loop k in 0..2 { put[k] = m.offset[k] put[k + 2] = m.scale[k] }
+                        if kinds[i] == 2 || kinds[i] == 9 { e.surface.strength = m.strength }
+                    }
+                    break
+                }
+            }
+        }
+        c.next()
+    }
+    loop i in first..out.len { out.ptr[i].finish() }
+    return ok(true)
+}
+
+/// Where a file may be: as it is written, from the folder of the materials or as a whole path on a
+/// drive, and else beside them, as many files have the path of another computer. Never on a network:
+/// to ask another computer for a file is to tell it who is asking.
+fn find(file: str, folder: str, alloc: mem.Allocator) -> ?str {
+    if file.len == 0 || file.len > 4096 { return null }
+    let s = lines.keep(^file[..], alloc)
+    let drive = s.len > 2 && s[1] == ':' && (s[2] == '/' || s[2] == '\\') && text.is_alnum(s[0])
+    var whole = true
+    loop i in 0..s.len {
+        if s[i] == '\\' { s.ptr[i] = '/' }
+        if (s[i] == ':' && !(drive && i == 1)) || s[i] < ' ' { whole = false }
+    }
+    if s[0] == '/' { whole = false }
+    if whole {
+        let p = if folder.len > 0 && !drive { path.join(folder, s, alloc) } else { s }
+        if fs.exists(p) && !fs.is_dir(p) { return p }
+    }
+    let last = path.basename(s)
+    if last.len == 0 || text.contains(last, ":") { return null }
+    let p = if folder.len > 0 { path.join(folder, last, alloc) } else { last }
+    return if fs.exists(p) && !fs.is_dir(p) { p } else { null }
+}
+
+/// Number the pictures, each file once.
+fn resolve(all: *vec.Vec[Entry], alloc: mem.Allocator) -> material.Look {
+    var out = material.Look { surfaces: vec.Vec.new[material.Surface](alloc), pictures: vec.Vec.new[material.Picture](alloc) }
+    var from = vec.Vec.new[*Entry](alloc)
+    var names = vec.Vec.new[str](alloc)
+    loop i in 0..all.len {
+        let e = &all.ptr[i]
+        var at: [10]i64 = [-1; 10]
+        var first: i64 = -1
+        loop k in 0..10 {
+            if e.files[k].len == 0 { continue }
+            if first < 0 { first = k }
+            loop n in 0..4 { if e.places[k * 4 + n] != e.places[first * 4 + n] { e.surface.extra = e.surface.extra | material.APART } }
+            loop j in 0..names.len { if names.ptr[j] == e.files[k] && from.ptr[j].folder == e.folder { at[k] = j } }
+            if at[k] >= 0 { continue }
+            at[k] = names.len
+            names.push(e.files[k])
+            from.push(e)
+            let found = find(e.files[k], e.folder, alloc)
+            out.pictures.push(material.Picture { name: path.basename(e.files[k]), file: if found != null { found } else { "" } })
+        }
+        var s = e.surface
+        s.color = at[0]
+        s.normal = at[2]
+        s.occlusion = at[3]
+        s.rough = at[5]
+        s.metal = at[6]
+        s.smooth = at[7]
+        s.height = at[8]
+        s.bump = at[9]
+        if first >= 0 { loop k in 0..2 { s.offset[k] = e.places[first * 4 + k] s.scale[k] = e.places[first * 4 + 2 + k] } }
+        // Programs leave any number beside a picture, so the picture is taken as it is.
+        if s.color >= 0 { loop k in 0..3 { s.tint[k] = 1.0 } }
+        if s.rough >= 0 { s.roughness = 1.0 }
+        if s.metal >= 0 { s.metallic = 1.0 }
+        out.surfaces.push(s)
+    }
+    return out
+}
+
+/// The materials of an MTL file, with pictures looked for from `folder`.
+up fn materials(b: []u8, folder: str, alloc: mem.Allocator) -> material.Look ! MtlErr {
+    var all = vec.Vec.new[Entry](alloc)
+    _ = try entries(b, folder, &all, alloc)
+    return ok(resolve(&all, alloc))
+}
+
+/// What an OBJ file says of materials: the files they are in, and the names it uses, in order.
+type Mention = { files: vec.Vec[str], names: vec.Vec[str] }
+
+fn mentions(b: []u8, alloc: mem.Allocator) -> Mention {
+    var out = Mention { files: vec.Vec.new[str](alloc), names: vec.Vec.new[str](alloc) }
+    var c = lines.Cursor.new(b)
+    loop c.i < b.len {
+        c.space()
+        let library = lines.word(b, c.i, "mtllib")
+        if library || lines.word(b, c.i, "usemtl") {
+            c.i += 6
+            let s = c.rest() as str
+            let into = if library { &out.files } else { &out.names }
+            var known = s.len == 0 || into.len >= LIMIT
+            // Most often it is the one before, or one near it.
+            loop i in 0..into.len { if !known && into.ptr[into.len - 1 - i] == s { known = true } }
+            if !known { into.push(s) }
+        }
+        // Most lines are numbers, and there may be millions.
+        loop c.i < b.len && b[c.i] != '\n' { c.i += 1 }
+        c.i += 1
+    }
+    return out
+}
+
+/// The materials that an OBJ file comes with. `file` is its path, and `b` what is in it. Only the ones it
+/// uses are given, in the order it uses them.
+up fn within(b: []u8, file: str, alloc: mem.Allocator) -> material.Look ! MtlErr {
+    let folder = path.dirname(file)
+    let said = mentions(b, alloc)
+    var libraries = vec.Vec.new[str](alloc)
+    loop i in 0..said.files.len {
+        // One name, which may have spaces, or else several.
+        let one = find(said.files.ptr[i], folder, alloc)
+        if one != null { libraries.push(one) continue }
+        var each = text.split(said.files.ptr[i], " ")
+        loop {
+            let w = each.next()
+            if w == null { break }
+            let p = find(w, folder, alloc)
+            if p != null { libraries.push(p) }
+        }
+    }
+    if libraries.len == 0 {
+        // Files are renamed in pairs, and then the line in the first is wrong.
+        let p = path.with_ext(file, "mtl", alloc)
+        if fs.exists(p) { libraries.push(p) }
+    }
+    if libraries.len == 0 { return err(MtlErr.NoFile) }
+    var all = vec.Vec.new[Entry](alloc)
+    loop i in 0..libraries.len {
+        let data = fs.read_file(libraries.ptr[i], alloc) catch { continue }
+        _ = try entries(data, path.dirname(libraries.ptr[i]), &all, alloc)
+    }
+    var used = vec.Vec.new[Entry](alloc)
+    loop i in 0..said.names.len {
+        loop j in 0..all.len { if all.ptr[j].surface.name == said.names.ptr[i] { used.push(all.ptr[j]) break } }
+    }
+    return ok(resolve(if used.len > 0 { &used } else { &all }, alloc))
+}
+
+/// How the pictures lie on an OBJ file, for `obj.decode_placed`. Those that lie as they are need no place.
+up fn places(b: []u8, file: str, alloc: mem.Allocator) -> vec.Vec[obj.Place] {
+    var out = vec.Vec.new[obj.Place](alloc)
+    let look = within(b, file, alloc) catch { return out }
+    loop i in 0..look.surfaces.len {
+        let s = &look.surfaces.ptr[i]
+        if s.scale[0] != 1.0 || s.scale[1] != 1.0 || s.offset[0] != 0.0 || s.offset[1] != 0.0 { out.push(obj.Place { material: s.name, offset: s.offset, scale: s.scale }) }
+    }
+    return out
+}
+
+/// The materials of an OBJ or MTL file. Of those an OBJ comes with, only the ones it uses are given,
+/// in the order it uses them.
+up fn of(file: str, alloc: mem.Allocator) -> material.Look ! MtlErr {
+    let b = fs.read_file(file, alloc) catch { return err(MtlErr.NoFile) }
+    if text.eq_ignore_case(path.extension(file), "mtl") { return materials(b, path.dirname(file), alloc) }
+    return within(b, file, alloc)
+}
+
+test use std.fmt
+
+test "numbers, maps with options, and wrong files" {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let good = "# by hand\r\nKd 9 9 9\nnewmtl Old brass \r\n\tKd 0.5 0.25 1\r\nNs 250\nKa 1 1 1\nillum 3\nnewmtl b\nKd 0.5\nPr 0.3\nPm 0.75\nNs 1000\nmap_Kd -s 2 2 2 -o 0.5 -clamp on dir\\my wood 2.png\nmap_Bump -bm 0.5 wood n.png\nmap_Pr 3.png\nnewmtl c\nKd 0.1 0.2 \\\n 0.3\nillum 2\nKa 1 1 1"
+    let l = materials(^good[..], "", &a) catch { panic("materials") }
+    assert(l.surfaces.len == 3 && l.pictures.len == 3)
+    let s = &l.surfaces.ptr[0]
+    assert(s.name == "Old brass" && s.tint[1] == 0.25 && s.roughness == 0.5 && s.metallic == 1.0 && s.pictured() == 0)
+    let t = &l.surfaces.ptr[1]
+    assert(t.color == 0 && t.tint[0] == 1.0 && t.rough == 1 && t.bump == 2)
+    assert(t.metallic == 0.75 && t.roughness == 1.0 && t.strength == 0.5 && t.normal < 0)
+    assert(l.pictures.ptr[0].name == "my wood 2.png" && l.pictures.ptr[0].missing() && l.pictures.ptr[t.rough].name == "3.png")
+    let u = &l.surfaces.ptr[2]
+    assert(u.tint[2] == 0.3 && u.metallic == 0.0 && u.roughness == 1.0)
+    let own = "map_Ns r.png\nmap_refl m.png\nnewmtl a\nTf 1 1 1\nmap_Ns r.png\nmap_refl m.png\n"
+    let from_blender = materials(^fmt.format(&a, "# Blender 5.0.1 MTL File: 'None'\n{}", own)[..], "", &a) catch { panic("materials") }
+    let from_other = materials(^own[..], "", &a) catch { panic("materials") }
+    assert(from_blender.surfaces.ptr[0].rough == 0 && from_blender.surfaces.ptr[0].metal == 1 && from_blender.surfaces.ptr[0].extra == material.TRANSPARENT)
+    assert(from_other.surfaces.ptr[0].smooth == 0 && from_other.surfaces.ptr[0].metal < 0 && from_other.surfaces.ptr[0].extra == 0)
+    // What has no place here is at least told, and what only looks like it is not.
+    let much = "newmtl a\nd 0.5\nKe 0 0.1 0\nmap_Kd -s 2 3 1 -o 0.5 a.png\nPc 0.3\nnewmtl b\nd 1.0\nTr 0.0\nKe 0 0 0\nPc 0\nPs 0.0\naniso 0\nmap_Kd -s 1 1 1 -o 0 0 a.png\nnewmtl c\nTr 1\nnewmtl d\nTr 0.25\nmap_Ke g.png\nmap_Kd -s 0 1 x.png\nmap_Pr -s 4 4 x.png\n"
+    let w = materials(^much[..], "", &a) catch { panic("materials") }
+    assert(w.surfaces.ptr[0].extra == (material.TRANSPARENT | material.GLOW | material.COAT))
+    assert(w.surfaces.ptr[1].extra == 0 && w.surfaces.ptr[2].extra == 0 && w.surfaces.ptr[3].extra == (material.TRANSPARENT | material.GLOW | material.APART))
+    assert(w.surfaces.ptr[0].scale[1] == 3.0 && w.surfaces.ptr[0].offset[0] == 0.5 && w.surfaces.ptr[0].offset[1] == 0.0 && w.surfaces.ptr[3].scale[0] == 1.0)
+    let bad: [4]str = ["newmtl a\nKd x", "newmtl a\nKd 1 nan 1", "newmtl a\nNs 1e", "newmtl a\nPr -"]
+    loop i in 0..bad.len {
+        _ = materials(^bad[i][..], "", &a) catch { continue }
+        panic("a wrong file was taken")
+    }
+    let m = mentions(^"mtllib a b.mtl\nv 1 2 3\nusemtl Two words\nf 1 2 3\nusemtl x\nusemtl Two words\n"[..], &a)
+    assert(m.files.len == 1 && m.files.ptr[0] == "a b.mtl" && m.names.len == 2 && m.names.ptr[1] == "x")
+}

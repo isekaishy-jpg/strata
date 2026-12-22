@@ -14,7 +14,8 @@
 //! register all that way. It is still known to be the same (`alike`), so that a load through an
 //! address made again is the same load.
 
-use std::collections::{HashMap, HashSet};
+use crate::few::Few;
+use crate::quick::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::choices::{is_comparison, opposite};
@@ -44,7 +45,7 @@ const BETWEEN: usize = 48;
 
 struct Walk<'a> {
     defs: &'a [usize],
-    preds: &'a [Vec<BlockId>],
+    preds: &'a [Few],
     tree: &'a DomTree,
     children: Vec<Vec<BlockId>>,
     /// Where each address that is one is in a slot.
@@ -116,13 +117,13 @@ pub(crate) fn once(f: &mut IrFn, defs: &[usize], pure_call: &dyn Fn(FnId) -> boo
         pure_call,
         writes,
         version: vec![0; defs.len()],
-        slot_version: HashMap::new(),
+        slot_version: HashMap::default(),
         memory: 0,
         next: 1,
-        known: HashMap::new(),
-        alike: HashMap::new(),
-        copies: HashMap::new(),
-        answers: HashMap::new(),
+        known: HashMap::default(),
+        alike: HashMap::default(),
+        copies: HashMap::default(),
+        answers: HashMap::default(),
         changed: false,
     };
     // Down the tree, with a stack of its own: it is as deep as the function is long.
@@ -148,7 +149,7 @@ pub(crate) fn once(f: &mut IrFn, defs: &[usize], pure_call: &dyn Fn(FnId) -> boo
 
 /// Each value that is an address at a known place in a slot.
 fn slot_addresses(f: &IrFn, defs: &[usize]) -> HashMap<VReg, (SlotId, i64)> {
-    let mut at: HashMap<VReg, (SlotId, i64)> = HashMap::new();
+    let mut at: HashMap<VReg, (SlotId, i64)> = HashMap::default();
     loop {
         let before = at.len();
         for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
@@ -270,11 +271,11 @@ impl Walk<'_> {
     /// not what it was.
     fn arrive(&mut self, b: BlockId, undo: &mut Undo) {
         let Some(over) = self.tree.idom(b) else { return };
-        if self.preds[b] == [over] {
+        if self.preds[b][..] == [over] {
             return;
         }
         let mut all = Writes::default();
-        let mut seen: HashSet<BlockId> = HashSet::new();
+        let mut seen: HashSet<BlockId> = HashSet::default();
         let mut left: Vec<BlockId> = self.preds[b].iter().copied().filter(|&p| p != over).collect();
         let mut far = false;
         while let Some(p) = left.pop() {

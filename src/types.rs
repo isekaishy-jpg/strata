@@ -3,6 +3,8 @@ use std::fmt;
 pub type StructId = usize;
 /// A distinct type (`type Meters = distinct f64`): its number in `TypeTable::distincts`.
 pub type DistinctId = usize;
+/// `str`, the distinct type the language gives: one text, laid out as the `[]u8` it is made from.
+pub const STR: DistinctId = 0;
 pub type UnionId = usize;
 pub type InterfaceId = usize;
 pub type FnId = usize;
@@ -91,8 +93,26 @@ impl Ty {
         }
     }
 
+    /// `str`: one text, where `[]u8` is a row of bytes. A distinct type like any other made from a
+    /// slice, but for its literals.
     pub fn str_ty() -> Ty {
-        Ty::Slice(Box::new(Ty::U8))
+        Ty::Distinct(STR, Box::new(Ty::Slice(Box::new(Ty::U8))))
+    }
+
+    /// The items of a distinct type made from a slice: a run taken as one value, which is compared
+    /// by its contents, and a piece of which is one too. `None` for any other type, a plain slice
+    /// among them: that is a view of a row.
+    pub fn run_of(&self) -> Option<&Ty> {
+        match (self, self.base()) {
+            (Ty::Distinct(..), Ty::Slice(item)) => Some(item),
+            _ => None,
+        }
+    }
+
+    /// Whether the type is held as bytes in a row with their length: a `str`, a `[]u8`, or a
+    /// distinct type of either.
+    pub fn is_byte_run(&self) -> bool {
+        matches!(self.base(), Ty::Slice(item) if *item.base() == Ty::U8)
     }
 
     pub fn is_int(&self) -> bool {
@@ -180,9 +200,18 @@ pub struct StructDef {
 #[derive(Debug, Clone)]
 pub struct UnionVariant {
     pub name: String,
+    /// The text it was given where it is declared, a `char` for each byte.
+    pub given: Option<String>,
     pub tag: i64,
     pub payload_tys: Vec<Ty>,
     pub payload_offsets: Vec<usize>,
+}
+
+impl UnionVariant {
+    /// The text the variant is known by outside the program: what it was given, or its name.
+    pub fn text(&self) -> String {
+        self.given.clone().unwrap_or_else(|| self.name.bytes().map(char::from).collect())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -229,8 +258,8 @@ pub struct TypeTable {
     /// The field types of each record, and the payload types of each choice's variants, as declared,
     /// distinct types and rows kept, for `type_info`'s descriptions: only of those that have any.
     /// Filled before the checker erases them from everything else.
-    pub declared_fields: std::collections::HashMap<StructId, Vec<Ty>>,
-    pub declared_payloads: std::collections::HashMap<(UnionId, usize), Vec<Ty>>,
+    pub declared_fields: crate::quick::HashMap<StructId, Vec<Ty>>,
+    pub declared_payloads: crate::quick::HashMap<(UnionId, usize), Vec<Ty>>,
 }
 
 /// The size of the tag that says which of `count` variants a tagged union holds: the
@@ -288,6 +317,17 @@ impl TypeTable {
             Ty::ErrorUnion { .. } => ERROR_TAG_BYTES,
             other => unreachable!("{other:?} has no tag"),
         }
+    }
+
+    /// The tag of a value of type `ty`, a choice or a result, whose bytes begin `bytes`.
+    pub fn tag_of_bytes(&self, ty: &Ty, bytes: &[u8]) -> i64 {
+        let size = self.tag_size(ty);
+        let mut t = [0u8; 8];
+        t[..size].copy_from_slice(&bytes[..size]);
+        let v = i64::from_le_bytes(t);
+        // A signed tag narrower than 8 bytes spreads its sign.
+        let shift = if self.tag_signed(ty) { 64 - 8 * size as u32 } else { 0 };
+        (v << shift) >> shift
     }
 
     /// Where the byte saying whether a `?T` that is not a pointer holds a value sits: right
@@ -428,6 +468,7 @@ impl TypeTable {
             max_payload = max_payload.max(off - tag_bytes);
             out.push(UnionVariant {
                 name: name.clone(),
+                given: None,
                 tag: tags[idx],
                 payload_tys: tys.clone(),
                 payload_offsets: offsets,
@@ -458,7 +499,6 @@ impl TypeTable {
             Ty::Value(v, ty) if **ty == Ty::Bool => (*v != 0).to_string(),
             Ty::Value(v, ty) if **ty == Ty::U64 => (*v as u64).to_string(),
             Ty::Value(v, _) => v.to_string(),
-            Ty::Slice(inner) if **inner == Ty::U8 => "str".to_string(),
             Ty::Slice(inner) => format!("[]{}", self.display_ty(inner)),
             Ty::Array { elem, len } => format!("[{len}]{}", self.display_ty(elem)),
             Ty::Struct(id) => self.structs[*id].name.clone(),

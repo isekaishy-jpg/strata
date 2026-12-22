@@ -14,7 +14,7 @@ use crate::codegen::emit::{
 use crate::codegen::x86_64::{Reg, Xmm};
 use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrTy, MathOp, MemSize, TailTarget, Terminator, VReg};
 use crate::types::FnId;
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 // ------------------------------------------------------------------ registers
 
@@ -113,11 +113,19 @@ pub(super) const LOST_IN_A_CALL: RegSet = every(&VOLATILE_REGS, &VOLATILE_XMMS);
 /// What a call of the program's own may: all else is put back by the function that writes it.
 pub(super) const LOST_IN_ANY: RegSet = LOST_IN_A_CALL | every(&[], &LENT_XMMS);
 
+/// Every register of floats: none keeps more than its lower 16 bytes over a call. Windows preserves no
+/// more of them, and the caller clears the upper halves (`vzeroupper`).
+const ALL_XMMS: RegSet = every(&[], &VOLATILE_XMMS) | every(&[], &LENT_XMMS) | every(&[], &PRESERVED_XMMS);
+
 /// Where a float is put that an instruction needs in a register and that has none.
 pub(super) const SCRATCH: Xmm = Xmm::Xmm5;
 
 /// The same for a second, which only a function that keeps floats in its frame needs.
 pub(super) const SECOND: Xmm = Xmm::Xmm4;
+/// The most a copy that may lie over itself reads whole before it writes any, and what it holds it in
+/// beside RAX and R11.
+pub(super) const READ_FIRST: usize = 64;
+pub(super) const HOLDS: [Xmm; 5] = [SCRATCH, SECOND, Xmm::Xmm3, Xmm::Xmm2, Xmm::Xmm1];
 
 /// The registers through which a value kept in the frame is read and written. They hold values of
 /// their own only in a function that keeps none of that kind in its frame.
@@ -162,7 +170,14 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
     let works = |within: RegSet| Works { within, result: 0 };
     let ends_in = |within: RegSet, result: RegSet| Works { within, result };
     match *ins {
-        Instr::Pos { .. }
+        // Lanes are put together and taken apart in the two scratch registers of floats.
+        Instr::WideLoad { addr, .. } => works(unless_address(addr, R11) | X | float(SECOND)),
+        Instr::WideStore { addr, .. } => works(unless_address(addr, R11) | X | float(SECOND)),
+        Instr::WideOp { .. } | Instr::Shuffle { .. } | Instr::WideMask { .. } => works(X),
+        Instr::WideMath { .. } | Instr::WideSelect { .. } => works(X | float(SECOND)),
+        Instr::Splat { .. } => works(X | float(SECOND)),
+        Instr::Lanes { .. } | Instr::Below { .. }
+        | Instr::Pos { .. }
         | Instr::ConstInt { .. }
         | Instr::ConstFloat { .. }
         | Instr::StringAddr { .. }
@@ -192,7 +207,15 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
         // walks its pointers in R10 and R11 and counts in RCX.
         Instr::MemCopy { size: 0, .. } | Instr::MemZero { size: 0, .. } => works(0),
         Instr::MemCopy { size, .. } | Instr::MemZero { size, .. } if size > INLINE_BLOCK_BYTES => works(R10 | R11 | RCX | RAX | X),
-        Instr::MemCopy { dst, src, size } => works(
+        // Every piece of it is held at once, or it is asked which end to go from.
+        Instr::MemCopy { dst, size, over: true, .. } if size <= READ_FIRST => {
+            let (rows, rest) = (size / 16, (size % 16).count_ones() as usize);
+            let general = if rest > 0 { RAX } else { 0 } | if rest > 1 { R11 } else { 0 };
+            // `src` may be an address made in R11 whatever else is held.
+            works(goes_to(dst) | R11 | general | HOLDS[..rows + rest.saturating_sub(2)].iter().fold(0, |all, &x| all | float(x)))
+        }
+        Instr::MemCopy { over: true, .. } => works(R10 | R11 | RCX | RAX | X),
+        Instr::MemCopy { dst, src, size, over: false } => works(
             goes_to(dst) | unless_address(src, R11) | if size % 16 == 0 { 0 } else { RAX } | if size < 16 { 0 } else { X },
         ),
         Instr::MemZero { dst, size } => {
@@ -281,7 +304,6 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
             Intrinsic::AtomicXchg { .. } => ends_in(RCX | RAX, RAX),
             Intrinsic::AtomicCas { .. } => ends_in(RCX | RDX | RAX, RAX),
             Intrinsic::AtomicFetch { .. } => ends_in(RCX | RDX | R8 | RAX, RAX),
-            Intrinsic::Simd(_) => works(RCX | RDX | R8 | X),
             // `cpuid` writes EAX to EDX (RBX is put back) and addresses its record through R8;
             // `xgetbv` takes ECX and both it and `rdtsc` give EDX:EAX.
             Intrinsic::Cpuid => works(RCX | RDX | R8 | RAX | R11 | general(Reg::Rbx)),
@@ -724,7 +746,7 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made], lost: &Lost) -> Assignme
         return out;
     }
     let succs = successors(f);
-    let is_float = |v: VReg| f.vreg_types[v].is_float();
+    let is_float = |v: VReg| f.vreg_types[v].in_xmm();
 
     // A jump to an earlier block closes a loop around everything in between.
     let mut depth = vec![0i32; nb];
@@ -1013,7 +1035,7 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made], lost: &Lost) -> Assignme
             if is_call(ins) {
                 let lost = lost.by(ins);
                 for v in live.members() {
-                    barred[v] |= lost;
+                    barred[v] |= if f.vreg_types[v].ymm() { lost | ALL_XMMS } else { lost };
                 }
                 if let Some(d) = result {
                     arrives[d].get_or_insert(answer(f.vreg_types[d]));
@@ -1131,7 +1153,7 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made], lost: &Lost) -> Assignme
             let pick = arrives[v]
                 .filter(free)
                 .or_else(|| leaves[v].filter(free))
-                .or_else(|| partners[v].iter().filter(|&&p| f.vreg_types[p].is_float() == is_float).map(|&p| choice[p]).find(|c| *c != 0 && free(c)))
+                .or_else(|| partners[v].iter().filter(|&&p| f.vreg_types[p].in_xmm() == is_float).map(|&p| choice[p]).find(|c| *c != 0 && free(c)))
                 .or_else(|| passed_back[v].filter(free))
                 // A volatile register costs nothing to use.
                 .or_else(|| volatile.iter().copied().find(free))
@@ -1189,7 +1211,7 @@ impl Places {
     fn new(locs: &[Loc]) -> Result<Places, String> {
         let mut of = vec![None; locs.len()];
         let mut holders: Vec<Vec<VReg>> = vec![Vec::new(); REGISTER_PLACES];
-        let mut stack_homes: HashMap<i32, usize> = HashMap::new();
+        let mut stack_homes: HashMap<i32, usize> = HashMap::default();
         for (v, loc) in locs.iter().enumerate() {
             let place = match *loc {
                 Loc::Reg(r) if !VOLATILE_REGS.contains(&r) && !PRESERVED_REGS.contains(&r) => {
@@ -1247,7 +1269,7 @@ pub(super) fn check_assignment(f: &IrFn, locs: &[Loc], made: &[Made], framed: bo
         }
     }
     let loaded_from = loaded_from(f, made);
-    let ck = Checker { places: &places, track: &track, made, framed, loaded_from: &loaded_from, lost };
+    let ck = Checker { places: &places, track: &track, made, framed, loaded_from: &loaded_from, lost, types: &f.vreg_types };
     let succs = successors(f);
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
     for (i, targets) in succs.iter().enumerate() {
@@ -1339,6 +1361,14 @@ impl Held {
         }
     }
 
+    /// The values written there: none where nothing has been, though `has` is true of every value.
+    fn written(&self) -> &[VReg] {
+        match self {
+            Held::Any => &[],
+            Held::These(vs, k) => &vs[..*k as usize],
+        }
+    }
+
     fn has(self, v: VReg) -> bool {
         match self {
             Held::Any => true,
@@ -1373,6 +1403,7 @@ struct Checker<'a> {
     framed: bool,
     loaded_from: &'a [Option<VReg>],
     lost: &'a Lost,
+    types: &'a [IrTy],
 }
 
 impl Checker<'_> {
@@ -1426,6 +1457,11 @@ impl Checker<'_> {
             if is_call(ins) {
                 for place in Places::of_set(self.lost.by(ins)) {
                     self.clobber(state, place);
+                }
+                for place in Places::of_set(ALL_XMMS) {
+                    if self.track[place].is_some_and(|t| state[t].written().iter().any(|&v| self.types[v].ymm())) {
+                        self.clobber(state, place);
+                    }
                 }
             }
             if let (Some(d), Some(u), Some(e)) = (result, read_after_result(ins, self.made), errors.as_deref_mut())
@@ -1518,7 +1554,7 @@ pure_fn: false,
     }
 
     fn check(f: &IrFn, locs: &[Loc]) -> Result<(), String> {
-        let framed = locs.iter().zip(&f.vreg_types).any(|(l, ty)| matches!(l, Loc::Stack(_)) && !ty.is_float());
+        let framed = locs.iter().zip(&f.vreg_types).any(|(l, ty)| matches!(l, Loc::Stack(_)) && *ty == IrTy::I64);
         check_assignment(f, locs, &crate::codegen::emit::made(f), framed, &Lost::default())
     }
 
@@ -1756,6 +1792,41 @@ pure_fn: false,
     }
 
     #[test]
+    fn a_wide_value_needed_after_a_call_has_no_register() {
+        // v1, 32 bytes, is read before the call and stored after it: no register keeps its upper half.
+        let f_ty = |single, n| IrTy::Wide { single, n };
+        let mut f = function(3, vec![block(0, vec![constant(0, 1 << 40), Instr::WideLoad { dst: 1, addr: 0, bytes: 32 }, call(2, &[]), Instr::WideStore { addr: 0, val: 1, bytes: 32 }], ret(2))]);
+        f.vreg_types[1] = f_ty(false, 4);
+        assert_eq!(assign(&f).xmms[1], None);
+        let kept = |x| [Loc::Reg(Reg::Rbx), Loc::Xmm(x), Loc::Reg(Reg::Rsi)];
+        assert!(check(&f, &kept(Xmm::Xmm12)).unwrap_err().contains("reads v1"));
+        // 16 bytes are kept whole.
+        f.vreg_types[1] = f_ty(false, 2);
+        assert_eq!(check(&f, &kept(Xmm::Xmm12)), Ok(()));
+        assert!(assign(&f).xmms[1].is_some());
+    }
+
+    #[test]
+    fn a_call_takes_no_register_a_wide_value_is_not_yet_in() {
+        // v3 is set on one path of two after a call, in the register v4, 32 bytes, has later.
+        let f_ty = |single, n| IrTy::Wide { single, n };
+        let mut f = function(6, vec![
+            block(0, vec![constant(0, 1 << 40), call(1, &[])], Terminator::Branch { cond: 1, then_bb: 1, else_bb: 2 }),
+            block(1, vec![Instr::Load { dst: 3, addr: 0, size: MemSize::F64, signed: false }], Terminator::Jump(2)),
+            block(2, vec![
+                Instr::Store { addr: 0, val: 3, size: MemSize::F64 },
+                Instr::WideLoad { dst: 4, addr: 0, bytes: 32 },
+                Instr::WideStore { addr: 0, val: 4, bytes: 32 },
+            ], ret(0)),
+        ]);
+        f.vreg_types[3] = IrTy::F64;
+        f.vreg_types[4] = f_ty(false, 4);
+        let mut locs = [Loc::Imm(0); 6];
+        (locs[0], locs[1], locs[3], locs[4]) = (Loc::Reg(Reg::Rbx), Loc::Reg(Reg::Rsi), Loc::Xmm(Xmm::Xmm12), Loc::Xmm(Xmm::Xmm12));
+        assert_eq!(check(&f, &locs), Ok(()));
+    }
+
+    #[test]
     fn accepts_a_call_argument_kept_in_any_volatile_register() {
         // Arguments are moved into place in a safe order, so one may wait in any of them.
         let f = function(2, vec![block(0, vec![constant(0, 1), call(1, &[0])], ret(1))]);
@@ -1852,7 +1923,7 @@ pure_fn: false,
             4,
             vec![block(
                 0,
-                vec![constant(0, 1), constant(1, 2), constant(2, 3), Instr::MemCopy { dst: 0, src: 1, size: 16 }, add(3, 2, 2)],
+                vec![constant(0, 1), constant(1, 2), constant(2, 3), Instr::MemCopy { dst: 0, src: 1, size: 16, over: false }, add(3, 2, 2)],
                 ret(3),
             )],
         );

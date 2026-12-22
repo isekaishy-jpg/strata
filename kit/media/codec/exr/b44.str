@@ -1,0 +1,67 @@
+//! B44 and B44A: halves in blocks of 4 by 4, each 14 bytes, or 3 when it is all one number.
+use std.math
+use std.mem
+use kit.media.codec.exr.block.Block
+use kit.media.raster
+
+/// The bits of a half, from a number that is in order of size.
+fn plain(v: i64) -> u16 { return (if (v & 0x8000) != 0 { v & 0x7fff } else { ~v & 0xffff }) as u16 }
+
+fn unpack(b: ^u8, out: *[16]u16) {
+    let shift = b[2] as i64 >> 2
+    let bias = 32 << shift
+    var s: [16]i64 = [0; 16]
+    s[0] = (b[0] as i64 << 8) | b[1] as i64
+    // Fifteen differences of 6 bits: down the first column, and then across from each column.
+    var at: i64 = 22
+    loop i in 1..16 {
+        let place = if i < 4 { i * 4 } else { (i - 4) % 4 * 4 + (i - 4) / 4 + 1 }
+        let v = (b[at / 8] as i64 << 8) | (if at / 8 < 13 { b[at / 8 + 1] as i64 } else { 0 })
+        let d = (v >> (10 - at % 8)) & 63
+        s[place] = (s[if i < 4 { place - 4 } else { place - 1 }] + (d << shift) - bias) & 0xffff
+        at += 6
+    }
+    loop i in 0..16 { out[i] = plain(s[i]) }
+}
+
+up fn expand(b: []u8, k: *Block, out: ^u8) -> bool {
+    let stride = k.offset(k.count)
+    var at: i64 = 0
+    var s: [16]u16 = [0; 16]
+    loop c in 0..k.count {
+        let from = k.offset(c)
+        if k.channels[c].kind != 1 {
+            let row = k.width * 4
+            if at + row * k.lines > b.len { return false }
+            loop y in 0..k.lines { mem.copy_bytes(^out[y * stride + from], ^b[at + y * row], row) }
+            at += row * k.lines
+            continue
+        }
+        loop by in 0..(k.lines + 3) / 4 {
+            loop bx in 0..(k.width + 3) / 4 {
+                if at + 3 > b.len { return false }
+                if b[at + 2] >= 52 {
+                    let v = plain((b[at] as i64 << 8) | b[at + 1] as i64)
+                    loop i in 0..16 { s[i] = v }
+                    at += 3
+                } else {
+                    if at + 14 > b.len { return false }
+                    unpack(^b[at], &s)
+                    at += 14
+                }
+                if k.channels[c].linear {
+                    // These were kept as eight times their logarithm.
+                    loop i in 0..16 {
+                        let v = raster.from_half(s[i]) as f64
+                        s[i] = if (s[i] & 0x7c00) == 0x7c00 { 0 as u16 } else { raster.to_half(math.min(math.exp(v / 8.0), 65504.0) as f32) }
+                    }
+                }
+                loop y in 0..math.min(4, k.lines - by * 4) {
+                    let to = ^out[(by * 4 + y) * stride + from] as ^u16
+                    loop x in 0..math.min(4, k.width - bx * 4) { to[bx * 4 + x] = s[y * 4 + x] }
+                }
+            }
+        }
+    }
+    return at == b.len
+}

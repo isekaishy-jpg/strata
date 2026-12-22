@@ -14,7 +14,7 @@
 //! through a fresh allocation, and calls through function values, which are taken to return
 //! a fresh allocation or what their arguments point at.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::quick::{BTreeSet, HashMap};
 
 use crate::diag::{Diagnostic, Span};
 use crate::typed_ast::*;
@@ -53,7 +53,7 @@ struct Summary {
 pub fn check(program: &TypedProgram) -> Result<(), Diagnostic> {
     let by_id: HashMap<FnId, usize> = program.functions.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
     // Every implementation of each interface method, from the places interface values are made.
-    let mut impls: HashMap<(InterfaceId, usize), BTreeSet<FnId>> = HashMap::new();
+    let mut impls: HashMap<(InterfaceId, usize), BTreeSet<FnId>> = HashMap::default();
     for f in &program.functions {
         walk_block(&f.body, &mut |e| {
             if let TypedExprKind::MakeInterface { iface_id, method_fn_ids, .. } = &e.kind {
@@ -89,7 +89,7 @@ pub fn check(program: &TypedProgram) -> Result<(), Diagnostic> {
     let mut summaries = vec![Summary::default(); program.functions.len()];
     // Summaries only grow, and each is a set of a function's parameters: this ends. Origins
     // only grow too, so an escape found on the way is one in the end: it is reported at once.
-    let mut queue: std::collections::VecDeque<usize> = (0..program.functions.len()).collect();
+    let mut queue: crate::quick::VecDeque<usize> = (0..program.functions.len()).collect();
     let mut queued = vec![true; program.functions.len()];
     while let Some(i) = queue.pop_front() {
         queued[i] = false;
@@ -115,119 +115,141 @@ pub fn check(program: &TypedProgram) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+/// What a walk of a block meets.
+pub(crate) enum Seen<'t> {
+    Expr(&'t TypedExpr),
+    /// What an assignment writes to, before the expressions in it.
+    Assigned(&'t TypedExpr),
+}
+
 /// Every expression in a block, inner ones included: each before the expressions inside it.
 pub(crate) fn walk_block(b: &TypedBlock, f: &mut dyn FnMut(&TypedExpr)) {
+    visit_block(b, &mut |seen| {
+        if let Seen::Expr(e) = seen {
+            f(e)
+        }
+    });
+}
+
+pub(crate) fn visit_block(b: &TypedBlock, f: &mut dyn FnMut(Seen)) {
     for s in &b.stmts {
-        walk_stmt(s, f);
+        visit_stmt(s, f);
     }
 }
 
-fn walk_stmt(s: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
+fn visit_stmt(s: &TypedStmt, f: &mut dyn FnMut(Seen)) {
     match s {
-        TypedStmt::Let { init, .. } | TypedStmt::LetTuple { init, .. } => walk_expr(init, f),
-        TypedStmt::Assign { target, value, .. } => {
-            walk_expr(target, f);
-            walk_expr(value, f);
+        TypedStmt::Let { init, .. } => visit_expr(init, f),
+        TypedStmt::LetPattern { pattern, init, .. } => {
+            visit_expr(init, f);
+            pattern.exprs(&mut |e| visit_expr(e, f));
         }
-        TypedStmt::Expr(e) | TypedStmt::Assert { cond: e, .. } | TypedStmt::Return(Some(e)) => walk_expr(e, f),
+        TypedStmt::Assign { target, value, .. } => {
+            f(Seen::Assigned(target));
+            visit_expr(target, f);
+            visit_expr(value, f);
+        }
+        TypedStmt::Expr(e) | TypedStmt::Assert { cond: e, .. } | TypedStmt::Return(Some(e)) => visit_expr(e, f),
         TypedStmt::If { cond, then_block, else_block } => {
-            walk_expr(cond, f);
-            walk_block(then_block, f);
+            visit_expr(cond, f);
+            visit_block(then_block, f);
             if let Some(b) = else_block {
-                walk_block(b, f);
+                visit_block(b, f);
             }
         }
         TypedStmt::Loop { kind, body, .. } => {
-            match kind {
-                TypedLoopKind::While(c) => walk_expr(c, f),
+            match &**kind {
+                TypedLoopKind::While(c) => visit_expr(c, f),
                 TypedLoopKind::Range { start, end, .. } => {
-                    walk_expr(start, f);
-                    walk_expr(end, f);
+                    visit_expr(start, f);
+                    visit_expr(end, f);
                 }
-                TypedLoopKind::Each { iterable, .. } => walk_expr(iterable, f),
+                TypedLoopKind::Each { iterable, .. } => visit_expr(iterable, f),
                 TypedLoopKind::Infinite => {}
             }
-            walk_block(body, f);
+            visit_block(body, f);
         }
         TypedStmt::Match { scrutinee, arms } => {
-            walk_expr(scrutinee, f);
+            visit_expr(scrutinee, f);
             for a in arms {
+                a.pattern.exprs(&mut |e| visit_expr(e, f));
                 if let Some(g) = &a.guard {
-                    walk_expr(g, f);
+                    visit_expr(g, f);
                 }
-                walk_block(&a.body, f);
+                visit_block(&a.body, f);
             }
         }
-        TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => walk_stmt(s, f),
-        TypedStmt::Block(b) => walk_block(b, f),
-        TypedStmt::Panic { msg: Some(e), .. } => walk_expr(e, f),
+        TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => visit_stmt(s, f),
+        TypedStmt::Block(b) => visit_block(b, f),
+        TypedStmt::Panic { msg: Some(e), .. } => visit_expr(e, f),
         TypedStmt::Return(None) | TypedStmt::Break(_) | TypedStmt::Continue(_) | TypedStmt::Panic { msg: None, .. } => {}
     }
 }
 
-fn walk_expr(e: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
-    f(e);
+pub(crate) fn visit_expr(e: &TypedExpr, f: &mut dyn FnMut(Seen)) {
+    f(Seen::Expr(e));
     use TypedExprKind as K;
     match &e.kind {
         K::OptWrap(x) | K::OptHas(x) | K::OptValue(x) | K::Unary { expr: x, .. } | K::SlicePtr(x) | K::SliceLen(x)
-        | K::Deref(x) | K::AddrOf(x) | K::Cast { expr: x, .. } | K::Err(x) | K::Try(x) | K::Ok(Some(x)) => walk_expr(x, f),
+        | K::Deref(x) | K::AddrOf(x) | K::Cast { expr: x, .. } | K::Err(x) | K::Try(x) | K::Ok(Some(x)) => visit_expr(x, f),
         K::Binary { left, right, .. } => {
-            walk_expr(left, f);
-            walk_expr(right, f);
+            visit_expr(left, f);
+            visit_expr(right, f);
         }
         K::Call { args, .. } | K::CallExtern { args, .. } | K::Intrinsic { args, .. } | K::ArrayLit(args) => {
-            args.iter().for_each(|a| walk_expr(a, f))
+            args.iter().for_each(|a| visit_expr(a, f))
         }
         K::CallIndirect { callee, args } => {
-            walk_expr(callee, f);
-            args.iter().for_each(|a| walk_expr(a, f));
+            visit_expr(callee, f);
+            args.iter().for_each(|a| visit_expr(a, f));
         }
-        K::MakeInterface { data_ptr, .. } => walk_expr(data_ptr, f),
+        K::MakeInterface { data_ptr, .. } => visit_expr(data_ptr, f),
         K::InterfaceCall { receiver, args, .. } => {
-            walk_expr(receiver, f);
-            args.iter().for_each(|a| walk_expr(a, f));
+            visit_expr(receiver, f);
+            args.iter().for_each(|a| visit_expr(a, f));
         }
-        K::Field { base, .. } | K::BitField { base, .. } => walk_expr(base, f),
+        K::Field { base, .. } | K::BitField { base, .. } => visit_expr(base, f),
         K::Index { base, index } => {
-            walk_expr(base, f);
-            walk_expr(index, f);
+            visit_expr(base, f);
+            visit_expr(index, f);
         }
         K::SliceExpr { base, start, end } => {
-            walk_expr(base, f);
+            visit_expr(base, f);
             if let Some(s) = start {
-                walk_expr(s, f);
+                visit_expr(s, f);
             }
             if let Some(x) = end {
-                walk_expr(x, f);
+                visit_expr(x, f);
             }
         }
-        K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => fields.iter().for_each(|(_, x)| walk_expr(x, f)),
-        K::ArrayRepeat { val, .. } => walk_expr(val, f),
+        K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => fields.iter().for_each(|(_, x)| visit_expr(x, f)),
+        K::ArrayRepeat { val, .. } => visit_expr(val, f),
         K::Catch { expr, handler, .. } => {
-            walk_expr(expr, f);
-            walk_block(handler, f);
+            visit_expr(expr, f);
+            visit_block(handler, f);
         }
         K::IfExpr { cond, then_expr, else_expr } => {
-            walk_expr(cond, f);
-            walk_expr(then_expr, f);
-            walk_expr(else_expr, f);
+            visit_expr(cond, f);
+            visit_expr(then_expr, f);
+            visit_expr(else_expr, f);
         }
         K::MatchExpr { scrutinee, arms } => {
-            walk_expr(scrutinee, f);
+            visit_expr(scrutinee, f);
             for a in arms {
+                a.pattern.exprs(&mut |e| visit_expr(e, f));
                 if let Some(g) = &a.guard {
-                    walk_expr(g, f);
+                    visit_expr(g, f);
                 }
-                walk_expr(&a.body, f);
+                visit_expr(&a.body, f);
             }
         }
         K::Bits { x, n, .. } => {
-            walk_expr(x, f);
-            walk_expr(n, f);
+            visit_expr(x, f);
+            visit_expr(n, f);
         }
         K::Block { body, value } => {
-            walk_block(body, f);
-            walk_expr(value, f);
+            visit_block(body, f);
+            visit_expr(value, f);
         }
         K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Local(_) | K::Global(_) | K::FnRef(_)
         | K::ExternRef(_) | K::Ok(None) => {}
@@ -294,7 +316,7 @@ impl<'a> FnAnalysis<'a> {
             scopes: vec![Vec::new()],
             decls: Vec::new(),
             next_decl: 0,
-            names: HashMap::new(),
+            names: HashMap::default(),
             local_names: Vec::new(),
             origins: Vec::new(),
             changed: false,
@@ -459,12 +481,9 @@ impl<'a> FnAnalysis<'a> {
                     self.add(n, &v);
                 }
             }
-            TypedStmt::LetTuple { bindings, init } => {
-                let v = self.eval(init);
-                for (name, _, _) in bindings {
-                    let n = self.declare(name);
-                    self.add(n, &v);
-                }
+            TypedStmt::LetPattern { pattern, init, .. } => {
+                let v = self.matched(init, std::iter::once(&**pattern));
+                self.bind_pattern(pattern, &v);
             }
             TypedStmt::Assign { target, value, .. } => {
                 let v = self.eval(value);
@@ -483,7 +502,7 @@ impl<'a> FnAnalysis<'a> {
             TypedStmt::Loop { kind, body, .. } => {
                 // The loop's own names are in scope for its body alone.
                 self.scopes.push(Vec::new());
-                match kind {
+                match &**kind {
                     TypedLoopKind::While(c) => {
                         self.eval(c);
                     }
@@ -508,7 +527,7 @@ impl<'a> FnAnalysis<'a> {
                 self.scopes.pop();
             }
             TypedStmt::Match { scrutinee, arms } => {
-                let v = self.eval(scrutinee);
+                let v = self.matched(scrutinee, arms.iter().map(|a| &a.pattern));
                 for a in arms {
                     self.scopes.push(Vec::new());
                     self.bind_pattern(&a.pattern, &v);
@@ -537,20 +556,38 @@ impl<'a> FnAnalysis<'a> {
         }
     }
 
-    fn bind_pattern(&mut self, p: &TypedPattern, v: &Set) {
-        match p {
-            TypedPattern::Value(name, _) => {
-                let n = self.declare(name);
-                self.add(n, v);
+    /// What the names of `patterns`, matched against `e`, may point into.
+    fn matched<'p>(&mut self, e: &TypedExpr, patterns: impl Iterator<Item = &'p TypedPattern> + Clone) -> Set {
+        let mut v = self.eval(e);
+        // Matched through the pointer, what is bound is what it points at.
+        if patterns.clone().any(|p| matches!(p, TypedPattern::Through(_)))
+            && let Ty::Ptr(to) = &e.ty
+        {
+            v = self.eval(&TypedExpr { ty: (**to).clone(), kind: TypedExprKind::Deref(Box::new(e.clone())) });
+            if patterns.clone().any(|p| p.bindings().iter().any(|b| b.view)) {
+                v.extend(self.eval(e));
             }
-            TypedPattern::Variant { .. } => {
-                for name in p.bound_names() {
-                    let n = self.declare(&name);
-                    self.add(n, v);
+        }
+        if patterns.clone().any(|p| p.points_in()) {
+            v.extend(self.address(e));
+        }
+        v
+    }
+
+    fn bind_pattern(&mut self, p: &TypedPattern, v: &Set) {
+        p.each(&mut |p| {
+            if let TypedPattern::Held(h) = p {
+                let n = self.declare(&h.name);
+                self.add(n, v);
+                self.eval(&h.test);
+                if let Some((_, rest)) = &h.rest {
+                    self.eval(rest);
                 }
             }
-            TypedPattern::Or(ps) => ps.iter().for_each(|q| self.bind_pattern(q, v)),
-            _ => {}
+        });
+        for b in p.bindings() {
+            let n = self.declare(&b.name);
+            self.add(n, v);
         }
     }
 
@@ -587,8 +624,8 @@ impl<'a> FnAnalysis<'a> {
             ),
             _ => return,
         };
-        let span = self.at.unwrap_or(Span { file_id: 0, start: 0, end: 0, line: 0, col: 0 });
-        let file = self.program.files.get(span.file_id).cloned().unwrap_or_else(|| self.f.file.clone());
+        let span = self.at.unwrap_or_default();
+        let file = self.program.files.get(span.file_id()).cloned().unwrap_or_else(|| self.f.file.clone());
         self.error = Some(Diagnostic::new(span, file, msg));
     }
 
@@ -860,7 +897,7 @@ impl<'a> FnAnalysis<'a> {
             K::Catch { expr, err_binding, handler } => {
                 let mut out = self.eval(expr);
                 self.scopes.push(Vec::new());
-                if let Some((name, _)) = err_binding {
+                if let Some((name, _)) = err_binding.as_deref() {
                     let n = self.declare(name);
                     self.add(n, &out.clone());
                 }
@@ -875,7 +912,7 @@ impl<'a> FnAnalysis<'a> {
                 out
             }
             K::MatchExpr { scrutinee, arms } => {
-                let v = self.eval(scrutinee);
+                let v = self.matched(scrutinee, arms.iter().map(|a| &a.pattern));
                 let mut out = Set::new();
                 for a in arms {
                     self.scopes.push(Vec::new());

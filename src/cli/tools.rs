@@ -150,8 +150,8 @@ pub(super) fn lint(inv: &Invocation) -> Outcome {
             println!(
                 "{}:{}:{}: hint[{}]: {}: {}",
                 input.display(),
-                hint.span.line,
-                hint.span.col,
+                hint.span.line(),
+                hint.span.col(),
                 hint.code,
                 about,
                 hint.message

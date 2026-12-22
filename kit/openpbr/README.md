@@ -1,6 +1,6 @@
 # `kit.openpbr`: ASWF OpenPBR Surface v1.1.2
 
-Reference for Strata `v1.8.5`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/openpbr/bsdf.str`).
+Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/openpbr/bsdf.str`).
 
 A CPU implementation of the ASWF OpenPBR Surface v1.1.2 (pinned commit `51b14a8afa42441881254d22a5fe807a95f35591`), with no Vulkan, window, GPU or other runtime dependency.
 
@@ -12,7 +12,7 @@ A CPU implementation of the ASWF OpenPBR Surface v1.1.2 (pinned commit `51b14a8a
 - `kit.openpbr.texture`: CPU `Texture2D` (sRGB vs linear data), `ParamBinding`, Reoriented Normal Mapping (`rnm_blend`), exact-sum-255 `quantize_weights_unorm8`, height-aware 4-layer blend, and all 3 distinct layering operations (`blend_params`, `mix_bsdf_eval`/`sample`, physical coat).
 - `kit.openpbr.paint`: Indexed-mesh 4-layer `PaintLayer` with backface rejection, connected-surface BFS isolation, UV-seam welded continuity, per-layer locks, undo/redo, mesh revision checks, LOD reprojection, and text persistence.
 - `kit.openpbr.io`: Versioned `.opbr` document persistence, MaterialX `open_pbr_surface` XML subset reader/writer, and glTF 2.0 + KHR extensions adapter with machine-readable `LossFlags`.
-- `kit.openpbr.render`: Deterministic CPU studio renderer & 11 procedural OpenPBR presets with PNG output via `kit.media.png`.
+- `kit.openpbr.render`: Deterministic CPU studio renderer & 11 procedural OpenPBR presets with PNG output via `kit.media.codec.png`.
 - `kit.openpbr.energy` and `kit.openpbr.ggx_table`: an optional GGX multiple-scattering estimate (`energy.lookup`, `energy.multiple`) and the table it reads, made by `generate_energy.py`.
 
 ## Reusing a validated material

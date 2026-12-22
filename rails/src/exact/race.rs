@@ -70,6 +70,8 @@ struct Cell {
 pub enum Sync {
     /// A slim reader/writer lock, by its address.
     Lock(u64),
+    /// What those who held one to read did, which only one who takes it to write sees.
+    Readers(u64),
     /// An event or a semaphore, by its handle.
     Handle(u64),
     /// An atomic location, by its address.

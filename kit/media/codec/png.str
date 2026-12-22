@@ -1,0 +1,732 @@
+//! PNG encoding and bounded non-interlaced decoding over kit.compress.zlib.
+
+use std.bin
+use std.hash
+use std.mem
+use std.vec
+use kit.compress.zlib
+use kit.media.raster
+test use std.testing
+
+up type PngErr =
+    | InvalidDimensions
+    | InvalidPixelBuffer
+    | InvalidSignature
+    | CorruptChunk
+    | UnsupportedFormat
+    | CorruptStream
+    | Allocation
+
+up type PngInfo = {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+}
+
+/// The most data one `IDAT` chunk holds here: a chunk's length is at most 2^31 - 1, so a larger
+/// image's data is split across several, as the format allows.
+let IDAT_MAX: i64 = 1 << 30
+
+fn put_u32_be(out: []u8, at: i64, v: u32) {
+    out[at] = (v >> 24) as u8
+    out[at + 1] = ((v >> 16) & 0xFF) as u8
+    out[at + 2] = ((v >> 8) & 0xFF) as u8
+    out[at + 3] = (v & 0xFF) as u8
+}
+
+/// Write the chunk whose `len` bytes of data are already at `at + 8`: its length, its tag and
+/// the CRC of tag and data. Gives where the next chunk starts.
+fn finish_chunk(out: []u8, at: i64, tag: str, len: i64) -> i64 {
+    put_u32_be(out, at, len as u32)
+    loop k, c in tag { out[at + 4 + k] = c }
+    put_u32_be(out, at + 8 + len, hash.crc32(out[at + 4..at + 8 + len]))
+    return at + 12 + len
+}
+
+fn encode_raw(
+    width: i64,
+    height: i64,
+    channels: i64,
+    color_type: u8,
+    pixels: []u8,
+    arena: mem.Allocator,
+    idat_max: i64,
+) -> []u8 ! PngErr {
+    if width <= 0 || height <= 0 {
+        return err(PngErr.InvalidDimensions)
+    }
+    // PNG dimensions are at most 2^31 - 1, and the filtered image must have a size: checked
+    // before any product of them is formed, so none can wrap round and match a buffer of
+    // the wrong size.
+    if width > 0x7fffffff || height > 0x7fffffff {
+        return err(PngErr.InvalidDimensions)
+    }
+    if 1 + width * channels > 0x7fffffffffffffff / height {
+        return err(PngErr.InvalidDimensions)
+    }
+    let row_bytes = width * channels
+    let expected = row_bytes * height
+    if pixels.len != expected {
+        return err(PngErr.InvalidPixelBuffer)
+    }
+
+    // Filtered scanlines, each a filter byte (0, none) and the row, then their zlib stream:
+    // both scratch from `arena`, given back once used.
+    let scan_len = (1 + row_bytes) * height
+    let scan = mem.try_alloc_bytes(arena, scan_len)
+    if scan == null { return err(PngErr.Allocation) }
+    loop y in 0..height {
+        let dst_off = y * (1 + row_bytes)
+        scan[dst_off] = 0
+        mem.copy_bytes(^scan[dst_off + 1], ^pixels[y * row_bytes], row_bytes)
+    }
+    let zdata = zlib.try_wrap_stored(scan[0..scan_len], arena) catch {
+        arena.free(scan, scan_len as u64, 8)
+        return err(PngErr.Allocation)
+    }
+    arena.free(scan, scan_len as u64, 8)
+    defer arena.free(zdata.ptr, zdata.len as u64, 8)
+
+    // The file in one block from `arena`, written in place: the signature, IHDR, the IDAT
+    // chunks and IEND.
+    let idats = (zdata.len + idat_max - 1) / idat_max
+    let size = 8 + 25 + idats * 12 + zdata.len + 12
+    let file = mem.try_alloc_bytes(arena, size)
+    if file == null { return err(PngErr.Allocation) }
+    let out = file[0..size]
+    let signature = [0x89 as u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    loop k, b in signature[0..8] { out[k] = b }
+    put_u32_be(out, 16, width as u32)
+    put_u32_be(out, 20, height as u32)
+    out[24] = 8 // bit depth
+    out[25] = color_type
+    out[26] = 0 // compression
+    out[27] = 0 // filter
+    out[28] = 0 // interlace
+    var at = finish_chunk(out, 8, "IHDR", 13)
+    var pos: i64 = 0
+    loop pos < zdata.len {
+        let len = if zdata.len - pos > idat_max { idat_max } else { zdata.len - pos }
+        mem.copy_bytes(^out[at + 8], ^zdata[pos], len)
+        at = finish_chunk(out, at, "IDAT", len)
+        pos += len
+    }
+    at = finish_chunk(out, at, "IEND", 0)
+    return ok(out)
+}
+
+/// Encode a 24-bit RGB pixel buffer (`width * height * 3` bytes) into a valid PNG file.
+up fn encode_rgb(width: i64, height: i64, pixels: []u8, arena: mem.Allocator) -> []u8 ! PngErr {
+    return encode_raw(width, height, 3, 2, pixels, arena, IDAT_MAX)
+}
+
+/// Encode a 32-bit RGBA pixel buffer (`width * height * 4` bytes) into a valid PNG file.
+up fn encode_rgba(width: i64, height: i64, pixels: []u8, arena: mem.Allocator) -> []u8 ! PngErr {
+    return encode_raw(width, height, 4, 6, pixels, arena, IDAT_MAX)
+}
+
+/// Validate the PNG signature and parse the `IHDR` header chunk (including CRC32 check).
+up fn parse_ihdr(data: []u8) -> PngInfo ! PngErr {
+    if data.len < 33 {
+        return err(PngErr.InvalidSignature)
+    }
+    if data[0] != 0x89 || data[1] != 0x50 || data[2] != 0x4e || data[3] != 0x47 {
+        return err(PngErr.InvalidSignature)
+    }
+    if data[4] != 0x0d || data[5] != 0x0a || data[6] != 0x1a || data[7] != 0x0a {
+        return err(PngErr.InvalidSignature)
+    }
+    var r = bin.Reader.new(data)
+    let _ = r.skip(8) catch { return err(PngErr.CorruptChunk) }
+    let clen = r.read_u32_be() catch { return err(PngErr.CorruptChunk) }
+    if clen != 13 {
+        return err(PngErr.CorruptChunk)
+    }
+    let t0 = r.read_u8() catch { return err(PngErr.CorruptChunk) }
+    let t1 = r.read_u8() catch { return err(PngErr.CorruptChunk) }
+    let t2 = r.read_u8() catch { return err(PngErr.CorruptChunk) }
+    let t3 = r.read_u8() catch { return err(PngErr.CorruptChunk) }
+    if t0 != 'I' || t1 != 'H' || t2 != 'D' || t3 != 'R' {
+        return err(PngErr.CorruptChunk)
+    }
+    let w = r.read_u32_be() catch { return err(PngErr.CorruptChunk) }
+    let h = r.read_u32_be() catch { return err(PngErr.CorruptChunk) }
+    let depth = r.read_u8() catch { return err(PngErr.CorruptChunk) }
+    let ctype = r.read_u8() catch { return err(PngErr.CorruptChunk) }
+    let _ = r.skip(3) catch { return err(PngErr.CorruptChunk) }
+    let expected_crc = r.read_u32_be() catch { return err(PngErr.CorruptChunk) }
+    let actual_crc = hash.crc32(data[12..29])
+    if actual_crc != expected_crc {
+        return err(PngErr.CorruptChunk)
+    }
+    return ok(PngInfo {
+        width: w,
+        height: h,
+        bit_depth: depth,
+        color_type: ctype,
+    })
+}
+
+fn get_u32_be(b: []u8, at: i64) -> u32 {
+    return (b[at] as u32 << 24) | (b[at + 1] as u32 << 16) | (b[at + 2] as u32 << 8) | b[at + 3] as u32
+}
+
+fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    return c
+}
+
+/// The rows of a picture as the file holds them, each after its filter byte, and what their samples mean.
+type Rows = {
+    info: PngInfo,
+    raw: vec.Vec[u8],
+    spp: i64,
+    stride: i64,
+    palette: [768]u8,
+    entries: i64,
+    alpha: [256]u8,
+    has_key: bool,
+    key: [3]u16,
+}
+
+fn read_rows(data: []u8, alloc: mem.Allocator) -> Rows ! PngErr {
+    let info = try parse_ihdr(data)
+    let w = info.width as i64
+    let h = info.height as i64
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+        return err(PngErr.InvalidDimensions)
+    }
+    if w * h > 67108864 {
+        return err(PngErr.InvalidDimensions)
+    }
+    let interlace = data[28]
+    if data[26] != 0 || data[27] != 0 || interlace != 0 {
+        return err(PngErr.UnsupportedFormat)
+    }
+    let bd = info.bit_depth
+    let ct = info.color_type
+    if bd != 8 && bd != 16 {
+        return err(PngErr.UnsupportedFormat)
+    }
+    if ct == 3 && bd != 8 {
+        return err(PngErr.UnsupportedFormat)
+    }
+    let spp: i64 = if ct == 0 { 1 } else if ct == 2 { 3 } else if ct == 3 { 1 } else if ct == 4 { 2 } else if ct == 6 { 4 } else { 0 }
+    if spp == 0 { return err(PngErr.UnsupportedFormat) }
+    let bpp = spp * (if bd == 16 { 2 } else { 1 })
+    let stride = w * bpp
+
+    var first_idat: i64 = 0
+    var idat_len: i64 = 0
+    var closed = false
+    var transparency = false
+    var plte: [768]u8 = [0; 768]
+    var plte_entries: i64 = 0
+    var trns_alpha: [256]u8 = [255; 256]
+    var has_trns_key = false
+    var trns_r: u16 = 0
+    var trns_g: u16 = 0
+    var trns_b: u16 = 0
+
+    var pos: i64 = 33
+    var saw_iend = false
+    loop pos + 12 <= data.len {
+        let clen = get_u32_be(data, pos) as i64
+        if clen > 0x7fffffff || clen > data.len - pos - 12 {
+            return err(PngErr.CorruptChunk)
+        }
+        let expected_crc = get_u32_be(data, pos + 8 + clen)
+        let actual_crc = hash.crc32(data[pos + 4..pos + 8 + clen])
+        if actual_crc != expected_crc {
+            return err(PngErr.CorruptChunk)
+        }
+        let t0 = data[pos + 4]; let t1 = data[pos + 5]; let t2 = data[pos + 6]; let t3 = data[pos + 7]
+        let payload = data[pos + 8..pos + 8 + clen]
+        loop byte in data[pos + 4..pos + 8] {
+            if !(byte >= 'A' && byte <= 'Z' || byte >= 'a' && byte <= 'z') {
+                return err(PngErr.CorruptChunk)
+            }
+        }
+        if t0 == 'I' && t1 == 'D' && t2 == 'A' && t3 == 'T' {
+            if closed || ct == 3 && plte_entries == 0 { return err(PngErr.CorruptChunk) }
+            if first_idat == 0 { first_idat = pos }
+            idat_len += clen
+            pos += 12 + clen
+            continue
+        }
+        if first_idat != 0 { closed = true }
+        if t0 == 'P' && t1 == 'L' && t2 == 'T' && t3 == 'E' {
+            if closed || transparency || plte_entries > 0 || ct == 0 || ct == 4 || clen == 0 || clen % 3 != 0 || clen > 768 {
+                return err(PngErr.CorruptChunk)
+            }
+            plte_entries = clen / 3
+            mem.copy_bytes(^plte[0], ^payload[0], clen)
+        } else if t0 == 't' && t1 == 'R' && t2 == 'N' && t3 == 'S' {
+            if closed || transparency { return err(PngErr.CorruptChunk) }
+            transparency = true
+            if ct == 3 {
+                if plte_entries == 0 || clen > plte_entries { return err(PngErr.CorruptChunk) }
+                loop i in 0..clen { trns_alpha[i] = payload[i] }
+            } else if ct == 0 && clen == 2 {
+                has_trns_key = true
+                trns_r = ((payload[0] as u16) << 8) | (payload[1] as u16)
+            } else if ct == 2 && clen == 6 {
+                has_trns_key = true
+                trns_r = ((payload[0] as u16) << 8) | (payload[1] as u16)
+                trns_g = ((payload[2] as u16) << 8) | (payload[3] as u16)
+                trns_b = ((payload[4] as u16) << 8) | (payload[5] as u16)
+            } else {
+                return err(PngErr.CorruptChunk)
+            }
+            if bd == 8 && (trns_r > 255 || trns_g > 255 || trns_b > 255) {
+                return err(PngErr.CorruptChunk)
+            }
+        } else if t0 == 'I' && t1 == 'E' && t2 == 'N' && t3 == 'D' {
+            if clen != 0 || pos + 12 != data.len { return err(PngErr.CorruptChunk) }
+            saw_iend = true
+            break
+        } else if t0 <= 'Z' {
+            return err(PngErr.UnsupportedFormat)
+        }
+        pos += 12 + clen
+    }
+    if !saw_iend || idat_len == 0 {
+        return err(PngErr.CorruptChunk)
+    }
+
+    // Borrow a single payload, or join validated consecutive chunks once.
+    var joined = vec.Vec.new[u8](alloc)
+    defer joined.free()
+    var idat = data[first_idat + 8..first_idat + 8 + idat_len]
+    if get_u32_be(data, first_idat) as i64 != idat_len {
+        joined.try_reserve(idat_len) catch { return err(PngErr.Allocation) }
+        var at = first_idat
+        loop joined.len < idat_len {
+            let n = get_u32_be(data, at) as i64
+            if n > 0 {
+                mem.copy_bytes(^joined.ptr[joined.len], ^data[at + 8], n)
+                joined.len += n
+            }
+            at += 12 + n
+        }
+        idat = joined.slice()
+    }
+    var raw = zlib.decompress_exact(idat, (1 + stride) * h, alloc) catch |why| {
+        if why == zlib.ZlibErr.Allocation { return err(PngErr.Allocation) }
+        return err(PngErr.CorruptStream)
+    }
+    errdefer raw.free()
+
+    // Keep the filter byte between rows so reconstruction can use the
+    // inflated buffer directly, including rows with no prediction.
+    let recon = raw.ptr
+    loop y in 0..h {
+        let src_row = y * (1 + stride)
+        let ftype = raw.ptr[src_row]
+        let dst_row = src_row + 1
+        if ftype == 0 {
+            continue
+        } else if ftype == 1 {
+            loop x in 0..stride {
+                let a = if x >= bpp { recon[dst_row + x - bpp] as i32 } else { 0 }
+                recon[dst_row + x] = ((raw.ptr[src_row + 1 + x] as i32 + a) & 255) as u8
+            }
+        } else if ftype == 2 {
+            loop x in 0..stride {
+                let b = if y > 0 { recon[dst_row - stride - 1 + x] as i32 } else { 0 }
+                recon[dst_row + x] = ((raw.ptr[src_row + 1 + x] as i32 + b) & 255) as u8
+            }
+        } else if ftype == 3 {
+            loop x in 0..stride {
+                let a = if x >= bpp { recon[dst_row + x - bpp] as i32 } else { 0 }
+                let b = if y > 0 { recon[dst_row - stride - 1 + x] as i32 } else { 0 }
+                recon[dst_row + x] = ((raw.ptr[src_row + 1 + x] as i32 + ((a + b) >> 1)) & 255) as u8
+            }
+        } else if ftype == 4 {
+            loop x in 0..stride {
+                let a = if x >= bpp { recon[dst_row + x - bpp] as i32 } else { 0 }
+                let b = if y > 0 { recon[dst_row - stride - 1 + x] as i32 } else { 0 }
+                let c = if x >= bpp && y > 0 { recon[dst_row - stride - 1 + x - bpp] as i32 } else { 0 }
+                recon[dst_row + x] = ((raw.ptr[src_row + 1 + x] as i32 + paeth(a, b, c)) & 255) as u8
+            }
+        } else {
+            return err(PngErr.CorruptStream)
+        }
+    }
+
+    return ok(Rows { info, raw, spp, stride, palette: plte, entries: plte_entries, alpha: trns_alpha, has_key: has_trns_key, key: [trns_r, trns_g, trns_b] })
+}
+
+/// Pure-Strata RFC 2083 PNG decoder into straight-alpha 8-bit RGBA (`width * height * 4` bytes).
+/// Supports non-interlaced 8-bit and 16-bit Grayscale, RGB, Indexed (`PLTE`+`tRNS`),
+/// Grayscale+Alpha, and RGBA across all 5 PNG scanline filters and multi-`IDAT` streams.
+up fn decode_rgba(data: []u8, alloc: mem.Allocator) -> (PngInfo, []u8) ! PngErr {
+    var rows = try read_rows(data, alloc)
+    defer rows.raw.free()
+    let info = rows.info
+    let w = info.width as i64
+    let h = info.height as i64
+    let bd = info.bit_depth
+    let ct = info.color_type
+    let spp = rows.spp
+    let bpp = spp * (if bd == 16 { 2 } else { 1 })
+    let stride = rows.stride
+    let recon = rows.raw.ptr
+    let plte = &rows.palette
+    let plte_entries = rows.entries
+    let trns_alpha = &rows.alpha
+    let has_trns_key = rows.has_key
+    let trns_r = rows.key[0]
+    let trns_g = rows.key[1]
+    let trns_b = rows.key[2]
+
+    // Expand to straight-alpha RGBA8
+    let out_len = w * h * 4
+    let pixels = mem.try_alloc_bytes(alloc, out_len)
+    if pixels == null { return err(PngErr.Allocation) }
+    let out = pixels[0..out_len]
+    loop y in 0..h {
+        let rbase = y * (stride + 1) + 1
+        let obase = y * w * 4
+        if bd == 8 && ct == 6 {
+            mem.copy_bytes(^out[obase], ^recon[rbase], stride)
+            continue
+        }
+        loop x in 0..w {
+            let di = obase + x * 4
+            if bd == 8 {
+                let si = rbase + x * spp
+                if ct == 2 {
+                    let r = recon[si]; let g = recon[si + 1]; let b = recon[si + 2]
+                    let a: u8 = if has_trns_key && r as u16 == trns_r && g as u16 == trns_g && b as u16 == trns_b { 0 } else { 255 }
+                    out[di] = r; out[di + 1] = g; out[di + 2] = b; out[di + 3] = a
+                } else if ct == 0 {
+                    let v = recon[si]
+                    let a: u8 = if has_trns_key && v as u16 == trns_r { 0 } else { 255 }
+                    out[di] = v; out[di + 1] = v; out[di + 2] = v; out[di + 3] = a
+                } else if ct == 4 {
+                    let v = recon[si]
+                    out[di] = v; out[di + 1] = v; out[di + 2] = v; out[di + 3] = recon[si + 1]
+                } else {
+                    let idx = recon[si] as i64
+                    if idx >= plte_entries {
+                        alloc.free(out.ptr, out_len as u64, 8)
+                        return err(PngErr.CorruptStream)
+                    }
+                    out[di] = plte[idx * 3]; out[di + 1] = plte[idx * 3 + 1]; out[di + 2] = plte[idx * 3 + 2]
+                    out[di + 3] = trns_alpha[idx]
+                }
+            } else {
+                // 16-bit big-endian -> take MSB (standard 8-bit quantization)
+                let si = rbase + x * bpp
+                if ct == 6 {
+                    out[di] = recon[si]; out[di + 1] = recon[si + 2]; out[di + 2] = recon[si + 4]; out[di + 3] = recon[si + 6]
+                } else if ct == 2 {
+                    let r16 = ((recon[si] as u16) << 8) | recon[si + 1] as u16
+                    let g16 = ((recon[si + 2] as u16) << 8) | recon[si + 3] as u16
+                    let b16 = ((recon[si + 4] as u16) << 8) | recon[si + 5] as u16
+                    let a: u8 = if has_trns_key && r16 == trns_r && g16 == trns_g && b16 == trns_b { 0 } else { 255 }
+                    out[di] = recon[si]; out[di + 1] = recon[si + 2]; out[di + 2] = recon[si + 4]; out[di + 3] = a
+                } else if ct == 0 {
+                    let v16 = ((recon[si] as u16) << 8) | recon[si + 1] as u16
+                    let a: u8 = if has_trns_key && v16 == trns_r { 0 } else { 255 }
+                    let v = recon[si]
+                    out[di] = v; out[di + 1] = v; out[di + 2] = v; out[di + 3] = a
+                } else {
+                    let v = recon[si]
+                    out[di] = v; out[di + 1] = v; out[di + 2] = v; out[di + 3] = recon[si + 2]
+                }
+            }
+        }
+    }
+    return ok((info, out))
+}
+
+/// Decode with the channels and the depth the file has: 1 to 4 channels of U8 or U16. Indexed colour
+/// becomes RGB, or RGBA if the file gives its entries alpha. A single transparent colour is ignored.
+up fn decode(data: []u8, alloc: mem.Allocator) -> raster.Raster ! PngErr {
+    var rows = try read_rows(data, alloc)
+    defer rows.raw.free()
+    let w = rows.info.width as i64
+    let h = rows.info.height as i64
+    let indexed = rows.info.color_type == 3
+    let wide = rows.info.bit_depth == 16
+    var clear = false
+    if indexed { loop i in 0..rows.entries { if rows.alpha[i] != 255 { clear = true } } }
+    let channels: i64 = if !indexed { rows.spp } else if clear { 4 } else { 3 }
+    let line = w * channels * (if wide { 2 } else { 1 })
+    let memory = mem.try_alloc_bytes(alloc, line * h)
+    if memory == null { return err(PngErr.Allocation) }
+    let out: ^u8 = memory
+    errdefer alloc.free(out, (line * h) as u64, 8)
+    loop y in 0..h {
+        let src = ^rows.raw.ptr[y * (rows.stride + 1) + 1]
+        let dst = ^out[y * line]
+        if indexed {
+            loop x in 0..w {
+                let k = src[x] as i64
+                if k >= rows.entries { return err(PngErr.CorruptStream) }
+                loop c in 0..3 { dst[x * channels + c] = rows.palette[k * 3 + c] }
+                if clear { dst[x * 4 + 3] = rows.alpha[k] }
+            }
+        } else if wide {
+            loop i in 0..line / 2 { dst[i * 2] = src[i * 2 + 1]; dst[i * 2 + 1] = src[i * 2] }
+        } else {
+            mem.copy_bytes(dst, src, line)
+        }
+    }
+    return ok(raster.Raster { width: w, height: h, channels, depth: if wide { raster.Depth.U16 } else { raster.Depth.U8 }, data: out[0..line * h] })
+}
+
+/// Encode U8 or U16 pixels of 1 to 4 channels (two are grey and alpha), each row through the
+/// predictor that leaves the least, at a zlib `level` from 1 to 9.
+up fn encode(r: *raster.Raster, level: i64, alloc: mem.Allocator) -> []u8 ! PngErr {
+    if !r.valid() { return err(PngErr.InvalidPixelBuffer) }
+    if r.depth != raster.Depth.U8 && r.depth != raster.Depth.U16 { return err(PngErr.UnsupportedFormat) }
+    let stride = r.stride()
+    let bpp = r.channels * r.depth.bytes()
+    let total = (stride + 1) * r.height
+    let rows = mem.try_alloc_bytes(&mem.heap, total + stride * 2)
+    if rows == null { return err(PngErr.Allocation) }
+    let filtered: ^u8 = rows
+    defer mem.heap.free(filtered, (total + stride * 2) as u64, 8)
+    var above = ^filtered[total]
+    var line = ^filtered[total + stride]
+    loop i in 0..stride { above[i] = 0 }
+    loop y in 0..r.height {
+        let src = ^r.data[y * stride]
+        if r.depth == raster.Depth.U16 {
+            // PNG puts the high byte first.
+            var i: i64 = 0
+            loop i < stride { line[i] = src[i + 1]; line[i + 1] = src[i]; i += 2 }
+        } else {
+            mem.copy_bytes(line, src, stride)
+        }
+        // The usual measure: the predictor whose differences, taken as signed bytes, add up to least.
+        var cost: [4]i64 = [0; 4]
+        loop i in 0..stride {
+            let v = line[i] as i32
+            let a = if i >= bpp { line[i - bpp] as i32 } else { 0 }
+            let b = above[i] as i32
+            let c = if i >= bpp { above[i - bpp] as i32 } else { 0 }
+            let d: [4]i32 = [v, v - a, v - b, v - paeth(a, b, c)]
+            loop k in 0..4 {
+                let e = (d[k] & 255) as i64
+                cost[k] += if e < 128 { e } else { 256 - e }
+            }
+        }
+        var best: i64 = 0
+        loop k in 1..4 { if cost[k] < cost[best] { best = k } }
+        let out = ^filtered[y * (stride + 1)]
+        out[0] = (if best == 3 { 4 } else { best }) as u8
+        loop i in 0..stride {
+            let a = if i >= bpp { line[i - bpp] as i32 } else { 0 }
+            let b = above[i] as i32
+            let guess: i32 = if best == 0 { 0 as i32 } else if best == 1 { a } else if best == 2 { b } else { paeth(a, b, if i >= bpp { above[i - bpp] as i32 } else { 0 }) }
+            out[1 + i] = ((line[i] as i32 - guess) & 255) as u8
+        }
+        let t = above
+        above = line
+        line = t
+    }
+    var body = zlib.compress(filtered[0..total], level, &mem.heap)
+    defer body.free()
+    let chunks = (body.len + IDAT_MAX - 1) / IDAT_MAX
+    let size = 8 + 25 + body.len + chunks * 12 + 12
+    let memory = mem.try_alloc_bytes(alloc, size)
+    if memory == null { return err(PngErr.Allocation) }
+    let base: ^u8 = memory
+    let file = base[0..size]
+    mem.copy_bytes(base, "\x89PNG\r\n\x1a\n".ptr, 8)
+    put_u32_be(file, 16, r.width as u32)
+    put_u32_be(file, 20, r.height as u32)
+    let kinds: [4]u8 = [0, 4, 2, 6]
+    file[24] = (r.depth.bytes() * 8) as u8
+    file[25] = kinds[r.channels - 1]
+    file[26] = 0
+    file[27] = 0
+    file[28] = 0
+    var at = finish_chunk(file, 8, "IHDR", 13)
+    var done: i64 = 0
+    loop done < body.len {
+        let n = if body.len - done > IDAT_MAX { IDAT_MAX } else { body.len - done }
+        mem.copy_bytes(^file[at + 8], ^body.ptr[done], n)
+        at = finish_chunk(file, at, "IDAT", n)
+        done += n
+    }
+    at = finish_chunk(file, at, "IEND", 0)
+    return ok(file)
+}
+
+test fn rejected(data: []u8, alloc: mem.Allocator, expected: PngErr) {
+    _ = decode_rgba(data, alloc) catch |why| {
+        assert(why == expected)
+        return
+    }
+    panic("accepted bad PNG")
+}
+
+test "image data larger than one chunk holds is split across IDAT chunks" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var rgb: [300]u8 = [0; 300]
+    loop i in 0..300 { rgb[i] = (i * 7) as u8 }
+    let whole = encode_raw(10, 10, 3, 2, rgb[0..300], &arena, IDAT_MAX) catch { panic("encode") }
+    let split = encode_raw(10, 10, 3, 2, rgb[0..300], &arena, 100) catch { panic("encode") }
+    // Every chunk's CRC holds, and the IDATs' data joined is the one chunk's.
+    var at: i64 = 8
+    var idats = 0
+    var joined: [400]u8 = [0; 400]
+    var n: i64 = 0
+    loop at < split.len {
+        let len = get_u32_be(split, at) as i64
+        assert(get_u32_be(split, at + 8 + len) == hash.crc32(split[at + 4..at + 8 + len]))
+        if split[at + 4] == 'I' && split[at + 5] == 'D' {
+            assert(len <= 100)
+            mem.copy_bytes(^joined[n], ^split[at + 8], len)
+            n += len
+            idats += 1
+        }
+        at += 12 + len
+    }
+    let one = get_u32_be(whole, 33) as i64
+    assert(at == split.len && idats == 4 && n == one)
+    loop k in 0..n { assert(joined[k] == whole[41 + k]) }
+    let (_, rgba) = decode_rgba(split, &testing.alloc) catch { panic("split IDAT") }
+    defer testing.alloc.free(rgba.ptr, rgba.len as u64, 8)
+    loop i in 0..100 {
+        loop c in 0..3 { assert(rgba[4 * i + c] == rgb[3 * i + c]) }
+        assert(rgba[4 * i + 3] == 255)
+    }
+    _ = finish_chunk(split, 33 + 112, "teSt", 100)
+    rejected(split, &testing.alloc, PngErr.CorruptChunk)
+}
+
+test "all scanline predictors, palette alpha and out-of-range indices" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let rows: [15]u8 = [0,1,2, 1,3,2, 2,1,2, 3,2,2, 4,1,2]
+    let expected: [10]u8 = [1,2, 3,5, 4,7, 4,7, 5,9]
+    let compressed = zlib.wrap_stored(rows[..], &arena)
+    let empty: [40]u8 = [0; 40]
+    let data = encode_rgba(2, 5, empty[..], &arena) catch { panic("header") }
+    data[25] = 0
+    _ = finish_chunk(data, 8, "IHDR", 13)
+    mem.copy_bytes(^data[41], compressed.ptr, compressed.len)
+    let end = finish_chunk(data, 33, "IDAT", compressed.len)
+    let n = finish_chunk(data, end, "IEND", 0)
+    let (_, gray) = decode_rgba(data[0..n], &arena) catch { panic("filters") }
+    loop i in 0..10 { assert(gray[4*i] == expected[i] && gray[4*i+3] == 255) }
+
+    data[25] = 3
+    _ = finish_chunk(data, 8, "IHDR", 13)
+    var file: [160]u8 = [0; 160]
+    mem.copy_bytes(^file[0], data.ptr, 33)
+    loop i in 0..10 { file[41+i*3] = (10*i) as u8 }
+    let palette = finish_chunk(file[..], 33, "PLTE", 30)
+    file[palette+9] = 127
+    let at = finish_chunk(file[..], palette, "tRNS", 2)
+    mem.copy_bytes(^file[at], ^data[33], n-33)
+    let (_, indexed) = decode_rgba(file[0..at+n-33], &arena) catch { panic("palette") }
+    assert(indexed[0] == 10 && indexed[3] == 127 && indexed[7] == 255)
+    let short = finish_chunk(file[..], 33, "PLTE", 27)
+    mem.copy_bytes(^file[short], ^data[33], n-33)
+    rejected(file[0..short+n-33], &testing.alloc, PngErr.CorruptStream)
+}
+
+test "RGBA framing, expansion bounds, allocation failure and malformed chunks" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let rgba: [16]u8 = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128]
+    let data = encode_rgba(2, 2, rgba[..], &arena) catch { panic("encode") }
+    let (info, decoded) = decode_rgba(data, &arena) catch { panic("decode") }
+    assert(info.width == 2 && info.height == 2 && info.color_type == 6 && info.bit_depth == 8)
+    assert(get_u32_be(data, data.len - 4) == 0xae426082)
+    loop i in 0..16 { assert(decoded[i] == rgba[i]) }
+    var storage: [24]u8 = [0; 24]
+    let encode_budgets = [8, 24, 80]
+    var scratch: [80]u8 = [0; 80]
+    loop count in encode_budgets[..] {
+        var limited = mem.FixedArena.new(scratch[0..count])
+        _ = encode_rgba(2, 2, rgba[..], &limited) catch |why| {
+            assert(why == PngErr.Allocation)
+            continue
+        }
+        panic("unbounded encode")
+    }
+    let budgets = [8, 24]
+    loop count in budgets[..] {
+        var tiny = mem.FixedArena.new(storage[0..count])
+        rejected(data, &tiny, PngErr.Allocation)
+    }
+    data[19] = 1
+    rejected(data, &testing.alloc, PngErr.CorruptChunk)
+    let sizes = [1, 3]
+    loop size in sizes[..] {
+        data[19] = size as u8
+        _ = finish_chunk(data, 8, "IHDR", 13)
+        rejected(data, &testing.alloc, PngErr.CorruptStream)
+    }
+    _ = finish_chunk(data, data.len - 12, "XEND", 0)
+    rejected(data, &testing.alloc, PngErr.UnsupportedFormat)
+    var errors = 0
+    _ = encode_rgb(4294967296, 4294967296, rgba[0..0], &arena) catch |why| {
+        assert(why == PngErr.InvalidDimensions)
+        errors += 1
+        data
+    }
+    _ = encode_rgb(2, 2, rgba[..], &arena) catch |why| {
+        assert(why == PngErr.InvalidPixelBuffer)
+        errors += 1
+        data
+    }
+    assert(errors == 2)
+}
+
+test "filtered pictures of either depth come back through the decoder" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let w: i64 = 61
+    let h: i64 = 33
+    let wide = mem.alloc_bytes(&arena, w * h * 8)
+    loop i in 0..w * h * 8 { wide[i] = ((i / 8 % w) * 3 + (i / 8 / w) * 5 + (i % 8) * (if i / 8 / w % 5 == 0 { i } else { 9 })) as u8 }
+    loop n in 1..5 {
+        loop depth in 1..3 {
+            let bytes = w * h * n * depth
+            var r = raster.Raster { width: w, height: h, channels: n, depth: if depth == 1 { raster.Depth.U8 } else { raster.Depth.U16 }, data: wide[0..bytes] }
+            let file = encode(&r, 4, &arena) catch { panic("encode") }
+            let (info, back) = decode_rgba(file, &arena) catch { panic("decode") }
+            assert(info.bit_depth as i64 == depth * 8)
+            // The decoder gives eight bits, the high ones of sixteen.
+            loop i in 0..w * h {
+                let first = wide[(i * n) * depth + depth - 1]
+                let last = wide[(i * n + n - 1) * depth + depth - 1]
+                assert(back[i * 4] == first)
+                assert(back[i * 4 + 3] == (if n == 2 || n == 4 { last } else { 255 }))
+            }
+        }
+    }
+}
+
+test "decoding keeps all sixteen bits and the channels of the file" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let wide = mem.alloc_bytes(&arena, 37 * 23 * 8)
+    loop i in 0..37 * 23 * 8 { wide[i] = ((i * 7919) >> 3 & 255) as u8 }
+    loop n in 1..5 {
+        loop depth in 1..3 {
+            let bytes = 37 * 23 * n * depth
+            var r = raster.Raster { width: 37, height: 23, channels: n, depth: if depth == 1 { raster.Depth.U8 } else { raster.Depth.U16 }, data: wide[0..bytes] }
+            let file = encode(&r, 6, &arena) catch { panic("encode") }
+            let back = decode(file, &arena) catch { panic("decode") }
+            assert(back.width == 37 && back.height == 23 && back.channels == n && back.depth == r.depth)
+            assert(back.data as str == r.data as str)
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! Native Windows x86_64 PE32+ executable linker.
 //! Links Strata CompiledObject directly into a standalone `.exe` with zero external tools.
 
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 use crate::codegen::{CompiledObject, RelocKind};
 use crate::types::{ExternId, align_up};
@@ -102,8 +102,8 @@ pub fn link_pe64(obj: &CompiledObject) -> LinkReport {
 pub fn link_pe64_with_options(obj: &CompiledObject, opts: &LinkOptions) -> LinkReport {
     // 1. Group and deduplicate DLL imports
     let mut dll_order: Vec<String> = Vec::new();
-    let mut dll_funcs: HashMap<String, Vec<String>> = HashMap::new();
-    let mut extern_to_slot: HashMap<ExternId, (usize, usize)> = HashMap::new();
+    let mut dll_funcs: HashMap<String, Vec<String>> = HashMap::default();
+    let mut extern_to_slot: HashMap<ExternId, (usize, usize)> = HashMap::default();
 
     for ext in &obj.externs {
         let dll_key = ext.dll.clone();
@@ -151,7 +151,7 @@ pub fn link_pe64_with_options(obj: &CompiledObject, opts: &LinkOptions) -> LinkR
     // 3a. Reserve IAT slots
     let iat_rva = rdata_rva;
     let mut dll_iat_offsets: Vec<usize> = Vec::new();
-    let mut slot_iat_rvas: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut slot_iat_rvas: HashMap<(usize, usize), u32> = HashMap::default();
     for (dll_idx, dll_name) in dll_order.iter().enumerate() {
         dll_iat_offsets.push(rdata.len());
         let funcs = &dll_funcs[dll_name];

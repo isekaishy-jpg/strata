@@ -204,6 +204,11 @@ def program(rng, k):
         mains.append(f'    loop i in 0..{len(rows)} {{ io.println_i64(f{f}({args}) as i64) }}')
         for row in rows:
             expect.append(as_i64(fn([wrap(v, t) for v, t in zip(row, ptypes)])))
+        # The first two again, worked out when compiling.
+        for row in rows[:2]:
+            fixed = ', '.join(f'({as_i64(v)}) as {t}' for v, t in zip(row, ptypes))
+            mains.append(f'    io.println_i64($f{f}({fixed}) as i64)')
+        expect += expect[-len(rows):][:2]
     helpers = '''fn or_else[T](v: ?T, other: T) -> T {
     if v == null { return other }
     return v

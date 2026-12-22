@@ -85,5 +85,5 @@ fn std_sync_is_clean_in_every_order_tried() {
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
-    assert!(err.contains("rails threads: 6 tests: 6 clean, 0 with findings"), "{err}");
+    assert!(err.contains("rails threads: 8 tests: 8 clean, 0 with findings"), "{err}");
 }

@@ -320,6 +320,7 @@ def program(rng):
         sums['a'] = wrap(sums['a'] * 31 + env['a'][i])
         sums['b'] = wrap(sums['b'] * 31 + env['b'][i])
     expect += [sums[x] for x in 'pqab']
+    expect += expect
     nl = '\n'
     src = f'''use std.io
 
@@ -341,6 +342,30 @@ fn work(p: ^P, q: ^Q, a: ^{p.word}, b: ^u8, n: i64, w: i64, k: i64, out: *i64) -
     return s
 }}
 var f: fn(^P, ^Q, ^{p.word}, ^u8, i64, i64, i64, *i64) -> i64 = work
+
+// The same worked out when compiling.
+fn made() -> [6]i64 {{
+    var ps: [{ITEMS}]P = [P {{ {", ".join(f"{f}: 0" for f in p.fields)} }}; {ITEMS}]
+    var qs: [{ITEMS}]Q = [Q {{ {", ".join(f"{f}: 0" for f in p.other)} }}; {ITEMS}]
+    var xs: [{ITEMS}]{p.word} = [0; {ITEMS}]
+    var bs: [{ITEMS}]u8 = [0; {ITEMS}]
+    loop i in 0..{ITEMS} {{
+{nl.join(f"        ps[i].{f} = (i *% 11 +% {j * 3 - 9}) as {t}" for j, (f, t) in enumerate(p.fields.items()))}
+{nl.join(f"        qs[i].{f} = (i *% 5 -% {j}) as {t}" for j, (f, t) in enumerate(p.other.items()))}
+        xs[i] = (i *% 1000003 -% 7) as {p.word}
+        bs[i] = (i *% 37 +% 1) as u8
+    }}
+    var t: i64 = 0
+    let s = work(^ps[0], ^qs[0], ^xs[0], ^bs[0], {n}, {w}, {k}, &t)
+    var h: [4]i64 = [0; 4]
+    loop i in 0..{ITEMS} {{
+{nl.join(f"        h[0] = h[0] *% 31 +% (ps[i].{f} as i64)" for f in p.fields)}
+{nl.join(f"        h[1] = h[1] *% 31 +% (qs[i].{f} as i64)" for f in p.other)}
+        h[2] = h[2] *% 31 +% (xs[i] as i64)
+        h[3] = h[3] *% 31 +% (bs[i] as i64)
+    }}
+    return [s, t, h[0], h[1], h[2], h[3]]
+}}
 
 var ps: [{ITEMS}]P = [P {{ {", ".join(f"{f}: 0" for f in p.fields)} }}; {ITEMS}]
 var qs: [{ITEMS}]Q = [Q {{ {", ".join(f"{f}: 0" for f in p.other)} }}; {ITEMS}]
@@ -366,6 +391,7 @@ fn main() {{
         h[3] = h[3] *% 31 +% (bs[i] as i64)
     }}
     loop i in 0..4 {{ io.println_i64(h[i]) }}
+    loop i in 0..6 {{ io.println_i64($made()[i]) }}
 }}
 '''
     return src, expect

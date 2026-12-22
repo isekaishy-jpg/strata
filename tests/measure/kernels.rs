@@ -40,7 +40,7 @@ struct V3 { x: f32, y: f32, z: f32 }
     lo as i64
 }
 fn next(x: &mut u64) { *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17; }
-// A word at a time (TEXT.md): eight bytes read as one number, at any address.
+// A word at a time: eight bytes read as one number, at any address.
 #[inline(always)] unsafe fn word(p: *const u8) -> u64 { (p as *const u64).read_unaligned() }
 #[inline(never)] fn find_word(p: &[u8], want: u8) -> i64 {
     let n = p.len(); let pat = (want as u64).wrapping_mul(0x0101010101010101); let mut i = 0;

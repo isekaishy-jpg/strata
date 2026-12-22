@@ -112,7 +112,7 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
     symbols.push(make_sym(".pdata", 0, 5, 0, IMAGE_SYM_CLASS_STATIC, &mut strtab));
 
     // Function symbols
-    let mut emitted_names = std::collections::HashSet::new();
+    let mut emitted_names = crate::quick::HashSet::default();
     for f in &obj.fn_symbols {
         emitted_names.insert(f.name.clone());
         symbols.push(make_sym(

@@ -505,8 +505,8 @@ impl Project {
         let mut warnings: Vec<Diagnostic> = Vec::new();
         for warning in result.warnings {
             let seen = warnings.iter().any(|w| {
-                (w.file_name.as_str(), w.span.line, w.span.col, w.message.as_str())
-                    == (warning.file_name.as_str(), warning.span.line, warning.span.col, warning.message.as_str())
+                (w.file_name.as_str(), w.span.line(), w.span.col(), w.message.as_str())
+                    == (warning.file_name.as_str(), warning.span.line(), warning.span.col(), warning.message.as_str())
             });
             if !seen {
                 warnings.push(warning);
@@ -595,7 +595,7 @@ impl Project {
     /// imports, each member checked with only those, and the megakit written with them recorded,
     /// its kit members and, in `deps`, the outside kits it needs. Its programs stay behind.
     fn pack_megakit(&self, out: &Path, base: Option<Libraries>) -> Result<Vec<(String, String)>, ProjectError> {
-        use std::collections::BTreeSet;
+        use crate::quick::BTreeSet;
         let mega = self.package.name.clone();
         if out.exists() && fs::read_dir(out).map(|mut entries| entries.next().is_some()).unwrap_or(true) {
             return Err(format!("{} already exists and is not empty", locate::display(out)).into());

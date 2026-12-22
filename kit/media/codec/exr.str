@@ -1,0 +1,389 @@
+//! OpenEXR images: half and full float, in rows or tiles, with every compression of OpenEXR 2 and 3.
+//! Written plain or as ZIP. Not read: deep and multi-part files, subsampled channels, and files with
+//! none of the channels R, G, B, A and Y. Those give `Unsupported`, never a wrong picture.
+use std.bin
+use std.math
+use std.mem
+use std.vec
+use kit.compress.zlib
+use kit.media.codec.exr.b44
+use kit.media.codec.exr.block
+use kit.media.codec.exr.dwa
+use kit.media.codec.exr.piz
+use kit.media.raster
+test use kit.data.codec
+test use kit.media.codec.exr.samples
+
+up type ExrErr =
+    | InvalidRaster
+    | InvalidHeader
+    | Unsupported
+    | Corrupt
+    | Allocation
+
+fn attribute(w: *bin.Writer, name: str, kind: str, size: i64) {
+    w.write_str(name)
+    w.write_u8(0)
+    w.write_str(kind)
+    w.write_u8(0)
+    w.write_u32_le(size as u32)
+}
+
+// Channels are stored in the order of their names, whatever order the pixels have them in.
+fn order(channels: i64) -> [4]i64 {
+    if channels == 4 { return [3, 2, 1, 0] }
+    if channels == 3 { return [2, 1, 0, 0] }
+    return [0, 0, 0, 0]
+}
+
+/// Encode 1 (`Y`), 3 or 4 channels of F16 or F32. `compress` is ZIP in blocks of 16 rows.
+up fn encode(r: *raster.Raster, compress: bool, alloc: mem.Allocator) -> vec.Vec[u8] ! ExrErr {
+    if !r.valid() || r.channels == 2 { return err(ExrErr.InvalidRaster) }
+    if r.depth != raster.Depth.F16 && r.depth != raster.Depth.F32 { return err(ExrErr.InvalidRaster) }
+    let n = r.channels
+    let size = r.depth.bytes()
+    let names = if n == 1 { "Y" } else if n == 3 { "BGR" } else { "ABGR" }
+    let slot = order(n)
+    var w = bin.Writer.new(alloc, r.data.len / (if compress { 2 } else { 1 }) + 4096)
+    w.write_u32_le(20000630)
+    w.write_u32_le(2)
+    attribute(&w, "channels", "chlist", n * 18 + 1)
+    loop i in 0..n {
+        w.write_u8(names[i])
+        w.write_u8(0)
+        w.write_u32_le(if size == 2 { 1 } else { 2 })
+        w.write_u32_le(0)
+        w.write_u32_le(1)
+        w.write_u32_le(1)
+    }
+    w.write_u8(0)
+    attribute(&w, "compression", "compression", 1)
+    w.write_u8(if compress { 3 } else { 0 })
+    loop window in 0..2 {
+        attribute(&w, if window == 0 { "dataWindow" } else { "displayWindow" }, "box2i", 16)
+        w.write_u64_le(0)
+        w.write_u32_le((r.width - 1) as u32)
+        w.write_u32_le((r.height - 1) as u32)
+    }
+    attribute(&w, "lineOrder", "lineOrder", 1)
+    w.write_u8(0)
+    attribute(&w, "pixelAspectRatio", "float", 4)
+    w.write_f32_le(1.0)
+    attribute(&w, "screenWindowCenter", "v2f", 8)
+    w.write_u64_le(0)
+    attribute(&w, "screenWindowWidth", "float", 4)
+    w.write_f32_le(1.0)
+    w.write_u8(0)
+    let rows: i64 = if compress { 16 } else { 1 }
+    let chunks = (r.height + rows - 1) / rows
+    let table = w.len()
+    w.write_zeros(chunks * 8)
+    let stride = r.stride()
+    let work = mem.alloc_bytes(&mem.heap, stride * rows * 2)
+    defer mem.heap.free(work, (stride * rows * 2) as u64, 8)
+    loop k in 0..chunks {
+        let y0 = k * rows
+        let lines = math.min(rows, r.height - y0)
+        let total = stride * lines
+        var at: i64 = 0
+        loop y in y0..y0 + lines {
+            loop c in 0..n {
+                var from = y * stride + slot[c] * size
+                loop _ in 0..r.width {
+                    loop j in 0..size { work[at + j] = r.data[from + j] }
+                    at += size
+                    from += n * size
+                }
+            }
+        }
+        let offset = w.len()
+        loop j in 0..8 { w.bytes()[table + k * 8 + j] = ((offset >> (8 * j)) & 255) as u8 }
+        w.write_u32_le(y0 as u32)
+        if !compress {
+            w.write_u32_le(total as u32)
+            w.write_bytes(work[0..total])
+            continue
+        }
+        // Bytes of even place, then of odd, then each as its difference from the one before.
+        let mixed = ^work[total]
+        let half = (total + 1) / 2
+        loop i in 0..total { mixed[if (i & 1) == 0 { i / 2 } else { half + i / 2 }] = work[i] }
+        var i = total - 1
+        loop i > 0 { mixed[i] = ((mixed[i] as i64 - mixed[i - 1] as i64 + 384) & 255) as u8; i -= 1 }
+        var packed_rows = zlib.compress(mixed[0..total], 4, &mem.heap)
+        defer packed_rows.free()
+        let best = if packed_rows.len < total { packed_rows.slice() } else { work[0..total] }
+        w.write_u32_le(best.len as u32)
+        w.write_bytes(best)
+    }
+    return ok(w.buf)
+}
+
+type Header = {
+    width: i64 = 0, height: i64 = 0, top: i64 = 0,
+    compression: i64 = -1, count: i64 = 0, grey: bool = false, alpha: bool = false,
+    targets: [32]i64 = [-1; 32],
+    channels: [32]block.Channel = [block.Channel {}; 32],
+    // The size of a tile, or 0 for rows.
+    across: i64 = 0, down: i64 = 0,
+    start: i64 = 0,
+}
+
+fn text(r: *bin.Reader, b: []u8) -> str ! ExrErr {
+    let start = r.pos
+    loop r.pos < b.len && b[r.pos] != 0 { r.pos += 1 }
+    if r.pos >= b.len || r.pos - start > 255 { return err(ExrErr.InvalidHeader) }
+    let s = b[start..r.pos] as str
+    r.pos += 1
+    return ok(s)
+}
+
+fn signed(r: *bin.Reader) -> i64 ! ExrErr {
+    let v = r.read_u32_le() catch { return err(ExrErr.InvalidHeader) }
+    return ok((v as i32) as i64)
+}
+
+// The signed number at `at`; -1 past the end, which no field that is checked with it may hold.
+fn number(b: []u8, at: i64) -> i64 {
+    let v = bin.at[u32](b, at)
+    if v == null { return -1 }
+    return (v as i32) as i64
+}
+
+fn header(b: []u8) -> Header ! ExrErr {
+    var r = bin.Reader.new(b)
+    if try signed(&r) != 20000630 { return err(ExrErr.InvalidHeader) }
+    let version = try signed(&r)
+    if (version & 255) != 2 || (version & 0x1800) != 0 { return err(ExrErr.Unsupported) }
+    var h = Header {}
+    var x0: i64 = 0
+    loop {
+        let name = try text(&r, b)
+        if name.len == 0 { break }
+        _ = try text(&r, b)
+        let size = try signed(&r)
+        if size < 0 || size > b.len - r.pos { return err(ExrErr.InvalidHeader) }
+        let end = r.pos + size
+        if name == "channels" {
+            loop {
+                let channel = try text(&r, b)
+                if channel.len == 0 { break }
+                if h.count >= 32 { return err(ExrErr.Unsupported) }
+                let kind = try signed(&r)
+                // The first byte says whether the numbers are light.
+                let even = (try signed(&r) & 255) != 0
+                let sx = try signed(&r)
+                let sy = try signed(&r)
+                if kind < 0 || kind > 2 || sx != 1 || sy != 1 { return err(ExrErr.Unsupported) }
+                let target: i64 = if channel == "R" { 0 } else if channel == "G" { 1 } else if channel == "B" { 2 } else if channel == "A" { 3 } else if channel == "Y" { 4 } else { -1 }
+                if target == 3 { h.alpha = true }
+                if target == 4 { h.grey = true }
+                h.targets[h.count] = target
+                h.channels[h.count] = block.Channel { kind, linear: even, name: channel }
+                h.count += 1
+            }
+        }
+        if name == "compression" && size == 1 { h.compression = b[r.pos] as i64 }
+        if name == "tiles" && size == 9 && (version & 0x200) != 0 {
+            h.across = try signed(&r)
+            h.down = try signed(&r)
+            if h.across < 1 || h.down < 1 { return err(ExrErr.InvalidHeader) }
+        }
+        if name == "dataWindow" && size == 16 {
+            x0 = try signed(&r)
+            h.top = try signed(&r)
+            h.width = try signed(&r) - x0 + 1
+            h.height = try signed(&r) - h.top + 1
+        }
+        r.pos = end
+    }
+    if h.width < 1 || h.height < 1 || h.width > 16384 || h.height > 16384 || h.count == 0 { return err(ExrErr.InvalidHeader) }
+    if h.compression < 0 || h.compression > 9 { return err(ExrErr.Unsupported) }
+    if (version & 0x200) != 0 && h.across == 0 { return err(ExrErr.InvalidHeader) }
+    // One channel by itself is the picture, whatever it is called: depth, say.
+    if h.count == 1 && h.targets[0] < 0 { h.targets[0] = 4; h.grey = true }
+    var known = false
+    loop c in 0..h.count { if h.targets[c] >= 0 && h.targets[c] != 3 { known = true } }
+    if !known { return err(ExrErr.Unsupported) }
+    h.start = r.pos
+    return ok(h)
+}
+
+/// PXR24: each sample as its difference from the one before, the high bytes of a row first. Floats
+/// have lost their lowest byte.
+fn pxr24(b: []u8, k: *block.Block, out: ^u8) -> bool {
+    var size: i64 = 0
+    loop c in 0..k.count { size += k.width * k.lines * (if k.channels[c].kind == 0 { 4 } else if k.channels[c].kind == 1 { 2 } else { 3 }) }
+    var plain = zlib.decompress_exact(b, size, &mem.heap) catch { return false }
+    defer plain.free()
+    var from: i64 = 0
+    var to: i64 = 0
+    loop _ in 0..k.lines {
+        loop c in 0..k.count {
+            let kind = k.channels[c].kind
+            let kept: i64 = if kind == 0 { 4 } else if kind == 1 { 2 } else { 3 }
+            let each = k.bytes(c)
+            var v: i64 = 0
+            loop x in 0..k.width {
+                var d: i64 = 0
+                loop j in 0..kept { d = d | (plain.ptr[from + j * k.width + x] as i64 << ((each - 1 - j) * 8)) }
+                v = (v + d) & 0xffffffff
+                loop j in 0..each { out[to + j] = ((v >> (j * 8)) & 255) as u8 }
+                to += each
+            }
+            from += kept * k.width
+        }
+    }
+    return true
+}
+
+/// Rows that are compressed together, by the number of the compression.
+let ROWS: [10]i64 = [1, 1, 1, 16, 32, 16, 32, 32, 32, 256]
+
+fn expand(how: i64, b: []u8, k: *block.Block, light: ^u16, out: ^u8, total: i64) -> bool {
+    if how == 4 { return piz.expand(b, k, out) }
+    if how == 5 { return pxr24(b, k, out) }
+    if how == 6 || how == 7 { return b44.expand(b, k, out) }
+    if how >= 8 { return dwa.expand(b, k, light, out) }
+    if how == 0 { return false }
+    let mixed = ^out[total]
+    if how == 1 {
+        if !block.unrun(b, mixed, total) { return false }
+    } else {
+        var plain = zlib.decompress_exact(b, total, &mem.heap) catch { return false }
+        defer plain.free()
+        mem.copy_bytes(mixed, plain.ptr, total)
+    }
+    block.unmix(mixed, out, total)
+    return true
+}
+
+/// Decode to linear RGBA in F32. A luminance picture fills all three colours. Alpha that is not in
+/// the file is 1. Channels of other names are passed over. Of a picture in several sizes, the full one.
+up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! ExrErr {
+    let h = try header(b)
+    let tiled = h.across > 0
+    let wide = if tiled { math.min(h.across, h.width) } else { h.width }
+    let rows = math.min(if tiled { h.down } else { ROWS[h.compression] }, h.height)
+    let columns = (h.width + wide - 1) / wide
+    let chunks = (h.height + rows - 1) / rows * columns
+    // A chunk says where it is, and how long it is.
+    let head: i64 = if tiled { 20 } else { 8 }
+    if h.start + chunks * (8 + head) > b.len { return err(ExrErr.Corrupt) }
+    var part = block.Block { width: wide, lines: rows, count: h.count, channels: h.channels }
+    let most = part.offset(h.count) * rows
+    let count = h.width * h.height * 4
+    let memory = alloc.alloc((count * 4) as u64, 8)
+    if memory == null { return err(ExrErr.Allocation) }
+    let raw: ^u8 = memory
+    errdefer alloc.free(raw, (count * 4) as u64, 8)
+    let out = raw as ^f32
+    loop i in 0..count { out[i] = if (i & 3) == 3 { 1.0 } else { 0.0 } }
+    let work = mem.alloc_bytes(&mem.heap, most * 2)
+    defer mem.heap.free(work, (most * 2) as u64, 8)
+    let light = mem.alloc_bytes(&mem.heap, 131072) as ^u16
+    defer mem.heap.free(light as ^u8, 131072, 8)
+    if h.compression >= 8 { dwa.curve(light) }
+    loop i in 0..chunks {
+        let offset = bin.at[u64](b, h.start + i * 8)
+        if offset == null || offset > (b.len - head) as u64 { return err(ExrErr.Corrupt) }
+        let at = offset as i64
+        var left: i64 = 0
+        var first = number(b, at) - h.top
+        if tiled {
+            let x = number(b, at)
+            let y = number(b, at + 4)
+            if x < 0 || x >= columns || y < 0 || y >= chunks / columns || number(b, at + 8) != 0 || number(b, at + 12) != 0 { return err(ExrErr.Corrupt) }
+            left = x * wide
+            first = y * rows
+        }
+        let size = number(b, at + head - 4)
+        if first < 0 || first >= h.height || first % rows != 0 || size < 0 || size > b.len - at - head { return err(ExrErr.Corrupt) }
+        part.width = math.min(wide, h.width - left)
+        part.lines = math.min(rows, h.height - first)
+        let total = part.offset(h.count) * part.lines
+        let body = b[at + head..at + head + size]
+        // What would have grown is left as it is.
+        if size == total {
+            mem.copy_bytes(work, body.ptr, total)
+        } else if size > total || !expand(h.compression, body, &part, light, work, total) { return err(ExrErr.Corrupt) }
+        var from: i64 = 0
+        loop y in first..first + part.lines {
+            loop c in 0..h.count {
+                let target = h.targets[c]
+                let kind = h.channels[c].kind
+                let bytes = part.bytes(c)
+                if target >= 0 {
+                    loop x in 0..part.width {
+                        let p = ^work[from + x * bytes]
+                        let v = if kind == 0 { ((p as *u32).*) as f32 } else if kind == 1 { raster.from_half((p as *u16).*) } else { (p as *f32).* }
+                        let to = (y * h.width + left + x) * 4
+                        if target < 4 { out[to + target] = v } else { loop j in 0..3 { out[to + j] = v } }
+                    }
+                }
+                from += part.width * bytes
+            }
+        }
+    }
+    return ok(raster.Raster { width: h.width, height: h.height, channels: 4, depth: raster.Depth.F32, data: raw[0..count * 4] })
+}
+
+test "exr gives back halves and floats, plain and zipped" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let w: i64 = 41
+    let h: i64 = 35
+    let values = mem.alloc_bytes(&arena, w * h * 16)
+    let floats = values as ^f32
+    loop i in 0..w * h * 4 { floats[i] = ((i % 173) as f64 * 0.125 - 3.0) as f32 }
+    var full = raster.Raster { width: w, height: h, channels: 4, depth: raster.Depth.F32, data: values[0..w * h * 16] }
+    let made = full.convert(raster.Depth.F16, &arena)
+    if made == null { panic("convert") }
+    var half = made
+    loop packed_rows in 0..2 {
+        loop kind in 0..2 {
+            let source = if kind == 0 { &full } else { &half }
+            let file = encode(source, packed_rows == 1, &arena) catch { panic("encode") }
+            let back = decode(file.ptr[0..file.len], &arena) catch { panic("decode") }
+            assert(back.data as str == full.data as str)
+            loop cut in 1..60 {
+                _ = decode(file.ptr[0..file.len - cut * 7], &arena) catch { continue }
+                panic("a short file was taken")
+            }
+        }
+    }
+}
+
+test "pictures from other software, and what damage does to them" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let files = [samples.PIZ, samples.PXR24, samples.B44A, samples.DWAA]
+    // The last keeps a picture nearly.
+    let slack = [0.0, 0.0, 0.0, 0.1]
+    loop i in 0..4 {
+        let file = codec.base64_decode(files[i], &arena) catch { panic("base64") }
+        let r = decode(file, &arena) catch { panic("decode") }
+        assert(r.width == 24 && r.height == 24)
+        let p = r.data.ptr as ^f32
+        loop y in 0..24 {
+            loop x in 0..24 {
+                let want: [4]f64 = [(x / 8) as f64 * 0.5, (y / 6) as f64 * 0.25 + 0.25, ((x + y) / 12) as f64 * 2.0, 1.0]
+                loop c in 0..4 { assert(math.abs(p[(y * 24 + x) * 4 + c] as f64 - want[c]) <= slack[i]) }
+            }
+        }
+        // Short files are refused, and a changed byte is at worst another picture.
+        loop cut in 1..20 {
+            _ = decode(file[0..file.len - cut * 11], &arena) catch { continue }
+            panic("a short file was taken")
+        }
+        loop at in 0..file.len {
+            if at % 8 != 0 { continue }
+            let was = file[at]
+            file[at] = was ^ 0x55
+            var room = mem.Arena.new(&mem.heap)
+            defer room.destroy()
+            defer file[at] = was
+            _ = decode(file, &room) catch { continue }
+        }
+    }
+}

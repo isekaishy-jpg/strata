@@ -187,6 +187,8 @@ pub struct TypeParam {
 #[derive(Debug, Clone)]
 pub struct InterfaceMethod {
     pub name: String,
+    /// Whether `self` is written before the parameters. It says nothing: every method has one.
+    pub names_self: bool,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub span: Span,
@@ -244,10 +246,12 @@ pub struct VariantDef {
     pub name: String,
     pub payload: Vec<TypeExpr>,
     pub span: Span,
-    /// `A = 1`: the variant's value, for a choice whose variants carry nothing, and where it is
-    /// written (so the formatter keeps `0x10` as `0x10`).
+    /// `A = 1`: the variant's value, for a choice whose variants carry nothing.
     pub value: Option<i64>,
-    pub value_span: Option<Span>,
+    /// `A = "a"`: the text the variant is spelled by outside the program, a `char` for each byte.
+    pub text: Option<String>,
+    /// Where what follows the `=` is written: the one, the other, or both (`A = (1, "a")`).
+    pub given_span: Option<Span>,
 }
 
 #[derive(Debug, Clone)]
@@ -316,33 +320,36 @@ pub struct Stmt {
     pub span: Span,
 }
 
+// A statement and an expression take the room of their largest kind, and a program is made of them:
+// what is large and in few of them is behind a `Box`.
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     Let {
         mutable: bool,
         name: String,
-        ty: Option<TypeExpr>,
+        ty: Option<Box<TypeExpr>>,
         init: Expr,
     },
-    LetTuple {
+    /// `let (a, b) = pair`, `let Rect { w, h, .. } = frame`: any pattern that cannot fail.
+    LetPattern {
         mutable: bool,
-        names: Vec<String>,
+        pattern: Box<Pattern>,
         init: Expr,
     },
     Assign {
-        target: Expr,
+        target: Box<Expr>,
         op: AssignOp,
         value: Expr,
     },
     Expr(Expr),
     If {
-        cond: Expr,
+        cond: Box<Expr>,
         then_block: Block,
         else_branch: Option<Box<ElseBranch>>,
     },
     Loop {
         label: Option<String>,
-        kind: LoopKind,
+        kind: Box<LoopKind>,
         body: Block,
     },
     Match {
@@ -363,7 +370,7 @@ pub enum StmtKind {
         message: Vec<Expr>,
         /// The condition as written, and the source offset it starts at, so a failure can show
         /// it and the text of its parts; `None` when the parser was given no source.
-        written: Option<(String, usize)>,
+        written: Option<Box<(String, usize)>>,
     },
     /// `panic(msg)`, or `unreachable()` with no message.
     Panic {
@@ -399,7 +406,7 @@ pub enum ElseBranch {
     ElseIf(Stmt),
 }
 
-// Lives inside `Stmt`, which is as large as its largest variant anyway.
+// Always behind a `Box` in `Stmt::Loop`.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum LoopKind {
@@ -441,14 +448,103 @@ pub enum Pattern {
     Bool(bool),
     /// `null`, in a `match` on a `?T`.
     Null,
-    /// `Circle(r)`, `Shape.Empty`, `Wrap(Inner(v), _)`: a variant, and a pattern for each of
-    /// its values. A plain name among them binds that value, unless it names a variant of the
-    /// value's choice; a bare name on its own is a variant with no values, or a `?T`'s value.
-    Variant {
-        ty_path: Vec<String>, // e.g. ["Shape", "Circle"] or ["Circle"]
+    /// `Circle(r)`, `Shape.Empty`, `keys.SPACE`, `x`: a variant and a pattern for each of its
+    /// values, a constant, or a name to bind. Which of them a name is, the checker says.
+    Named {
+        path: Vec<String>, // ["Shape", "Circle"] or ["Circle"]
         args: Vec<Pattern>,
+        span: Span,
+    },
+    /// `` `limit` ``: whatever is equal to the value that name has.
+    Equal(String, Span),
+    /// `&name`: a pointer to the part where it lies.
+    View(String, Span),
+    /// A whole text.
+    Text(String, Span),
+    /// `"GET " ..path`, `..stem ".str"`: a text and what is left before or after it.
+    TextAnd {
+        text: String,
+        text_span: Span,
+        /// The rest stands before the text, which is then the end.
+        ends: bool,
+        rest: Rest,
+    },
+    /// `ok(v)`, `ok()`.
+    Ok(Option<Box<Pattern>>, Span),
+    Err(Box<Pattern>, Span),
+    Tuple(Vec<Pattern>, Span),
+    /// `P { x: a, y, .. }`.
+    Record {
+        ty: TypeExpr,
+        fields: Vec<FieldPattern>,
+        /// Written with `..`, for the fields not named.
+        open: bool,
+    },
+    /// `[a, b]`, `[first, ..rest]`, `[.., last]`.
+    List {
+        front: Vec<Pattern>,
+        rest: Option<Rest>,
+        back: Vec<Pattern>,
+        span: Span,
     },
     Or(Vec<Pattern>),
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldPattern {
+    pub name: String,
+    pub pattern: Pattern,
+    /// Written by the field's name alone, which is then the name bound.
+    pub short: bool,
+    pub span: Span,
+}
+
+/// The rest of a text or a row of items in a pattern: `..`, `..name` or `^name`.
+#[derive(Debug, Clone)]
+pub struct Rest {
+    pub kind: RestKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RestKind {
+    Skipped,
+    /// A slice of it, or a text of a text.
+    Slice(String),
+    /// A row from there on.
+    Row(String),
+}
+
+impl Pattern {
+    /// Whether some part of it is bound as `&name`.
+    pub fn has_view(&self) -> bool {
+        match self {
+            Pattern::View(..) => true,
+            Pattern::Named { args, .. } => args.iter().any(|p| p.has_view()),
+            Pattern::Ok(Some(p), _) | Pattern::Err(p, _) => p.has_view(),
+            Pattern::Tuple(all, _) | Pattern::Or(all) => all.iter().any(|p| p.has_view()),
+            Pattern::Record { fields, .. } => fields.iter().any(|f| f.pattern.has_view()),
+            // A rest with a name points into an array, and says nothing of a slice's variable.
+            Pattern::List { front, rest, back, .. } => {
+                rest.as_ref().is_some_and(|r| r.kind != RestKind::Skipped) || front.iter().chain(back).any(|p| p.has_view())
+            }
+            _ => false,
+        }
+    }
+
+    /// Where the pattern is written, for one that says.
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            Pattern::Int(_, s) | Pattern::Equal(_, s) | Pattern::View(_, s) | Pattern::Text(_, s) => Some(*s),
+            Pattern::Ok(_, s) | Pattern::Err(_, s) | Pattern::Tuple(_, s) => Some(*s),
+            Pattern::Named { span, .. } | Pattern::List { span, .. } => Some(*span),
+            Pattern::Range { start_span, end_span, .. } => Some(start_span.merge(*end_span)),
+            Pattern::TextAnd { text_span, rest, ends, .. } => Some(if *ends { rest.span.merge(*text_span) } else { text_span.merge(rest.span) }),
+            Pattern::Record { ty, .. } => Some(ty.span),
+            Pattern::Or(all) => all.first().and_then(|p| p.span()),
+            Pattern::Wildcard | Pattern::Bool(_) | Pattern::Null => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -516,23 +612,24 @@ pub enum ExprKind {
     AddrOf(Box<Expr>),
     /// `^a[i]`: the row that starts at an item.
     RowAt(Box<Expr>),
+    /// `$make()`, `$(a + b)`: worked out when compiling and fixed into the program.
+    Fixed(Box<Expr>),
     Cast {
         expr: Box<Expr>,
-        ty: TypeExpr,
+        ty: Box<TypeExpr>,
     },
     /// A built-in (`crate::builtins`): `sizeof(T)`, `offsetof(S, f)`, `field_name(S, i)`,
     /// `debug_build()`. `ty` is the type of one that takes a type, `field` the field name
     /// `offsetof` takes, and `args` the values.
     Builtin {
         op: crate::builtins::Builtin,
-        ty: Option<TypeExpr>,
+        ty: Option<Box<TypeExpr>>,
         field: Option<String>,
         args: Vec<Expr>,
     },
     StructLit {
-        module: Option<String>,
-        name: String,
-        type_args: Vec<TypeExpr>,
+        /// The record's name, a `Named` type.
+        ty: Box<TypeExpr>,
         fields: Vec<(String, Expr)>,
     },
     ArrayLit(Vec<Expr>),
@@ -548,7 +645,7 @@ pub enum ExprKind {
     Catch {
         expr: Box<Expr>,
         err_binding: Option<String>,
-        handler: Block,
+        handler: Box<Block>,
     },
     IfExpr {
         cond: Box<Expr>,
@@ -567,8 +664,8 @@ pub enum ExprKind {
     },
     FnLit {
         params: Vec<Param>,
-        ret: Option<TypeExpr>,
-        body: Block,
+        ret: Option<Box<TypeExpr>>,
+        body: Box<Block>,
     },
 }
 
@@ -577,27 +674,6 @@ pub enum UnaryOp {
     Neg,
     Not,
     BitNot,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SimdBinOp {
-    AddF64x2,
-    SubF64x2,
-    MulF64x2,
-    DivF64x2,
-    AddI32x4,
-    SubI32x4,
-    // 256-bit AVX / AVX2
-    AddF64x4,
-    SubF64x4,
-    MulF64x4,
-    DivF64x4,
-    AddF32x8,
-    SubF32x8,
-    MulF32x8,
-    DivF32x8,
-    AddI32x8,
-    SubI32x8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -627,4 +703,18 @@ pub enum BinaryOp {
     Rotr64,
     Rotl32,
     Rotr32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::typed_ast::{TypedExpr, TypedStmt};
+
+    /// What a build holds is mostly these. A kind that makes one larger belongs behind a `Box`.
+    #[test]
+    fn nodes_stay_small() {
+        let sizes = [size_of::<Span>(), size_of::<Expr>(), size_of::<Stmt>(), size_of::<TypedExpr>(), size_of::<TypedStmt>()];
+        let most = [20, 88, 152, 104, 176];
+        assert!(sizes.iter().zip(most).all(|(&size, most)| size <= most), "{sizes:?} bytes, and at the most {most:?}");
+    }
 }

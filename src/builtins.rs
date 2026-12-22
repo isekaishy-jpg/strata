@@ -7,7 +7,6 @@
 //! is an entry here; one that needs a new machine instruction is also an [`Intrinsic`],
 //! emitted in `codegen/emit.rs`.
 
-use crate::ast::SimdBinOp;
 use crate::ir::{IrTy, MathOp};
 use crate::typed_ast::BitsOp;
 
@@ -161,8 +160,6 @@ pub enum Intrinsic {
     /// `debug_build()`: true in a `--debug` build. Lowered to a constant, so a check under
     /// `if debug_build()` costs nothing in other builds.
     DebugBuild,
-    /// A packed operation on the vectors at `args[1]` and `args[2]`, written to `args[0]`.
-    Simd(SimdBinOp),
     /// A check a `--debug` build makes failed: stop with the message of `args[1]` bytes at
     /// `args[0]`. Made only when lowering for the compile-time interpreter, which reports it;
     /// never compiled to machine code.
@@ -201,7 +198,7 @@ impl Intrinsic {
             | Intrinsic::Cycles => false,
             Intrinsic::Cpuid => i == 2,
             Intrinsic::Prefetch => i == 0,
-            Intrinsic::Simd(_) | Intrinsic::Fault => true,
+            Intrinsic::Fault => true,
         }
     }
 }
@@ -230,8 +227,6 @@ pub enum Param {
     AnyInt,
     /// `*i64`.
     PtrI64,
-    /// Any pointer.
-    AnyPtr,
     /// `str`.
     Str,
 }
@@ -246,7 +241,6 @@ impl Param {
             Param::F64 => "f64",
             Param::AnyInt => "an integer",
             Param::PtrI64 => "*i64",
-            Param::AnyPtr => "a pointer",
             Param::Str => "a str",
         }
     }
@@ -290,12 +284,6 @@ const fn cpu(name: &'static str, op: CpuFn, doc: &'static str) -> Def {
 
 const fn bits(name: &'static str, op: BitsOp, doc: &'static str) -> Def {
     Def { name, module: Some("std.bits"), op: Builtin::Bits(op), args: Args::Declared, ret: Ret::Void, doc }
-}
-
-const SIMD_ARGS: Args = Args::Values(&[Param::AnyPtr, Param::AnyPtr, Param::AnyPtr]);
-
-const fn simd(name: &'static str, op: SimdBinOp, doc: &'static str) -> Def {
-    global(name, Builtin::Intrinsic(Intrinsic::Simd(op)), SIMD_ARGS, Ret::Void, doc)
 }
 
 /// The `std.fmt` calls whose format the compiler checks (`fmt.print("n = {}", n)`): each becomes
@@ -440,22 +428,6 @@ pub static TABLE: &[Def] = &[
     global("assert", Builtin::Assert, Args::Values(&[Param::Bool]), Ret::Void, "stop if the condition is false"),
     global("panic", Builtin::Panic, Args::Values(&[Param::Str]), Ret::Void, "stop the program with a message, the file and the line"),
     global("unreachable", Builtin::Unreachable, Args::Values(&[]), Ret::Void, "mark a path that never runs; stop with the file and the line if it does"),
-    simd("simd_f64x2_add", SimdBinOp::AddF64x2, "dst = lhs + rhs, two f64s (SSE2)"),
-    simd("simd_f64x2_sub", SimdBinOp::SubF64x2, "dst = lhs - rhs, two f64s (SSE2)"),
-    simd("simd_f64x2_mul", SimdBinOp::MulF64x2, "dst = lhs * rhs, two f64s (SSE2)"),
-    simd("simd_f64x2_div", SimdBinOp::DivF64x2, "dst = lhs / rhs, two f64s (SSE2)"),
-    simd("simd_i32x4_add", SimdBinOp::AddI32x4, "dst = lhs + rhs, four i32s (SSE2)"),
-    simd("simd_i32x4_sub", SimdBinOp::SubI32x4, "dst = lhs - rhs, four i32s (SSE2)"),
-    simd("simd_f64x4_add", SimdBinOp::AddF64x4, "dst = lhs + rhs, four f64s (AVX)"),
-    simd("simd_f64x4_sub", SimdBinOp::SubF64x4, "dst = lhs - rhs, four f64s (AVX)"),
-    simd("simd_f64x4_mul", SimdBinOp::MulF64x4, "dst = lhs * rhs, four f64s (AVX)"),
-    simd("simd_f64x4_div", SimdBinOp::DivF64x4, "dst = lhs / rhs, four f64s (AVX)"),
-    simd("simd_f32x8_add", SimdBinOp::AddF32x8, "dst = lhs + rhs, eight f32s (AVX)"),
-    simd("simd_f32x8_sub", SimdBinOp::SubF32x8, "dst = lhs - rhs, eight f32s (AVX)"),
-    simd("simd_f32x8_mul", SimdBinOp::MulF32x8, "dst = lhs * rhs, eight f32s (AVX)"),
-    simd("simd_f32x8_div", SimdBinOp::DivF32x8, "dst = lhs / rhs, eight f32s (AVX)"),
-    simd("simd_i32x8_add", SimdBinOp::AddI32x8, "dst = lhs + rhs, eight i32s (AVX2)"),
-    simd("simd_i32x8_sub", SimdBinOp::SubI32x8, "dst = lhs - rhs, eight i32s (AVX2)"),
     bits("shl", BitsOp::Shl, "shift left by any amount"),
     bits("shr", BitsOp::Shr, "shift right by any amount"),
     bits("rotl", BitsOp::Rotl, "rotate left"),
@@ -493,7 +465,7 @@ pub fn in_module(module: &str, name: &str) -> Option<&'static Def> {
 /// Whether any built-in belongs to the `std` module named `module`. Every call of a function
 /// asks, and for nearly every module the answer is no: one lookup, not a pass over the table.
 pub fn provides_for(module: &str) -> bool {
-    static MODULES: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    static MODULES: std::sync::OnceLock<crate::quick::HashSet<&'static str>> = std::sync::OnceLock::new();
     MODULES.get_or_init(|| TABLE.iter().filter_map(|d| d.module).collect()).contains(module)
 }
 
@@ -507,6 +479,12 @@ pub enum Instead {
     Round(IrTy),
     /// A division of 128 bits by 64, and all ones where the quotient does not fit.
     DivWide,
+    /// Its own body, written in wherever it is called and whatever it costs there by the inliner's
+    /// count: what the comparisons given to it become then is less than the call (`crate::wide`).
+    WrittenIn,
+    /// Its own body when the program runs; when compiling this number, or nothing where it gives
+    /// nothing: the body asks the system for what only a run has, or minds other threads.
+    WhenCompiling(i64),
 }
 
 /// For a function of `std` that the processor has instructions for, which. Its body, written in
@@ -524,9 +502,17 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
             "ctz_64" => MathOp::Ctz,
             "clz_64" => MathOp::Clz,
             "div_wide_quotient" => return Some(Instead::DivWide),
+            "mask" | "mask_few" => return Some(Instead::WrittenIn),
             _ => return None,
         };
         return Some(Instead::One(op, IrTy::I64));
+    }
+    // One thread runs when compiling, so no other is in a map.
+    if module == "std.map" && matches!(name, "enter" | "leave") {
+        return Some(Instead::WhenCompiling(0));
+    }
+    if module == "std.hash" && name == "program_key" {
+        return Some(Instead::WhenCompiling(0x5354_5241_5441));
     }
     if module != "std.math" {
         return None;
@@ -554,6 +540,7 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
     Some(match name {
         "round_64" => Instead::Round(IrTy::F64),
         "round_32" => Instead::Round(IrTy::F32),
+        "any" | "all" => Instead::WrittenIn,
         "add_passes" => Instead::One(MathOp::AddOver, IrTy::I64),
         "sub_passes" => Instead::One(MathOp::SubOver, IrTy::I64),
         "mul_passes" => Instead::One(MathOp::MulOver, IrTy::I64),

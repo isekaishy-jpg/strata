@@ -1,14 +1,17 @@
-//! Native Windows file I/O built on std.win32 + std.mem with defer & error unions.
+//! Files and folders: a whole file read or written at once, or a `File` open to be read and written
+//! in parts. A file's contents are bytes, and `read_text` gives them as a `str`. A path may be of any
+//! length Windows has a name for, whatever the machine is set to allow.
 
 use std.win32
+use std.io
 use std.mem
+use std.utf8
 use std.vec
 test use std.str as s
 test use std.path
 test use std.env
 test use std.fmt
 test use std.str
-test use std.str as sutil
 test use std.testing
 test use std.proc
 
@@ -17,6 +20,12 @@ up type FsErr =
     | ReadFailed
     | WriteFailed
     | OutOfMemory
+    /// There is no such file, or no such folder to have it in.
+    | NotFound
+    | AlreadyExists
+    /// Not allowed: by the file's own attributes or its permissions, by its being a folder, or by
+    /// another program that has it open and does not share it.
+    | Denied
 
 // Paths are UTF-8, as all Strata text is, and go to the `W` calls as UTF-16. The `A` calls
 // would read them in the system's code page, so a name such as `café.txt` would come out
@@ -30,6 +39,7 @@ extern "kernel32.dll" fn CreateFileW(
     flags_and_attrs: u32,
     template_file: ?*u8,
 ) -> ?*u8
+extern "kernel32.dll" fn GetLastError() -> u32
 extern "kernel32.dll" fn DeleteFileW(file_name: ?^u16) -> i32
 extern "kernel32.dll" fn GetFullPathNameW(name: ?^u16, length: u32, buffer: ?^u16, file_part: ?*u8) -> u32
 extern "kernel32.dll" fn GetFileAttributesExW(name: ?^u16, level: i32, info: *u8) -> i32
@@ -51,13 +61,44 @@ fn is_invalid_handle(h: ?*u8) -> bool {
     return (h as i64) == -1 || h == null
 }
 
+type Known = { code: u32, is: FsErr }
+
+// Windows' errors that are told apart. A list, not a `match`, whose table would span the numbers and
+// be in every program that opens a file (PERFORMANCE.md 92).
+let KNOWN: [12]Known = [
+    // A file, a folder, a drive, a computer on the network, a folder it shares.
+    Known { code: 2, is: FsErr.NotFound },
+    Known { code: 3, is: FsErr.NotFound },
+    Known { code: 15, is: FsErr.NotFound },
+    Known { code: 53, is: FsErr.NotFound },
+    Known { code: 67, is: FsErr.NotFound },
+    Known { code: 80, is: FsErr.AlreadyExists },
+    Known { code: 183, is: FsErr.AlreadyExists },
+    // Not permitted, a disk that is not to be written, open elsewhere and not shared, a part of it
+    // locked, waiting to be deleted.
+    Known { code: 5, is: FsErr.Denied },
+    Known { code: 19, is: FsErr.Denied },
+    Known { code: 32, is: FsErr.Denied },
+    Known { code: 33, is: FsErr.Denied },
+    Known { code: 303, is: FsErr.Denied },
+]
+
+// Why the call before this one failed, or `other` where it is none of those told apart.
+fn failed(other: FsErr) -> FsErr {
+    let code = GetLastError()
+    loop k in KNOWN[..] {
+        if k.code == code { return k.is }
+    }
+    return other
+}
+
 // A `str` is a pointer and a length with no NUL after it: a slice of a longer string
 // (`path.dirname(file)`, one line of a file) runs straight on into the rest. Win32 reads up
 // to the first NUL, so every path goes to it as a NUL-terminated copy of exactly the text
 // of the `str`, in UTF-16. Null for a path holding a NUL, which names no file. Free the
 // copy with `free_path` (`mem.free_temp`).
 fn path_temp(path: str) -> ?^u16 {
-    return mem.wide_temp(path)
+    return utf8.wide_path(path)
 }
 
 fn free_path(p: ?^u16) {
@@ -65,7 +106,7 @@ fn free_path(p: ?^u16) {
 }
 
 /// Write all of `data` to the open file `h`, in parts as large as one call takes.
-fn write_all(h: ?*u8, data: str) -> i64 ! FsErr {
+fn write_all(h: ?*u8, data: []u8) -> i64 ! FsErr {
     var done: i64 = 0
     loop done < data.len {
         var part = data.len - done
@@ -74,7 +115,7 @@ fn write_all(h: ?*u8, data: str) -> i64 ! FsErr {
         }
         var written: u32 = 0
         if win32.WriteFile(h, ^data.ptr[done], part as u32, &written, null) == 0 {
-            return err(FsErr.WriteFailed)
+            return err(failed(FsErr.WriteFailed))
         }
         if written == 0 {
             return err(FsErr.WriteFailed)
@@ -84,7 +125,7 @@ fn write_all(h: ?*u8, data: str) -> i64 ! FsErr {
     return ok(done)
 }
 
-up fn write_file(path: str, data: str) -> i64 ! FsErr {
+up fn write_file(path: str, data: []u8) -> i64 ! FsErr {
     let cpath = path_temp(path)
     if cpath == null {
         return err(FsErr.OpenFailed)
@@ -100,13 +141,14 @@ up fn write_file(path: str, data: str) -> i64 ! FsErr {
         null,
     )
     if is_invalid_handle(h) {
-        return err(FsErr.OpenFailed)
+        return err(failed(FsErr.OpenFailed))
     }
     defer win32.CloseHandle(h)
     return write_all(h, data)
 }
 
-up fn read_file(path: str, arena: mem.Allocator) -> str ! FsErr {
+/// The contents of the file at `path`, from `arena`, with a NUL after their end.
+up fn read_file(path: str, arena: mem.Allocator) -> []u8 ! FsErr {
     // A test that reads a file depends on it (BUG 344).
     mem.note_test_input('F', path)
     let cpath = path_temp(path)
@@ -124,7 +166,7 @@ up fn read_file(path: str, arena: mem.Allocator) -> str ! FsErr {
         null,
     )
     if is_invalid_handle(h) {
-        return err(FsErr.OpenFailed)
+        return err(failed(FsErr.OpenFailed))
     }
     defer win32.CloseHandle(h)
 
@@ -145,7 +187,7 @@ up fn read_file(path: str, arena: mem.Allocator) -> str ! FsErr {
         }
         var n: u32 = 0
         if win32.ReadFile(h, ^buf[got], part as u32, &n, null) == 0 {
-            return err(FsErr.ReadFailed)
+            return err(failed(FsErr.ReadFailed))
         }
         if n == 0 {
             break
@@ -154,6 +196,12 @@ up fn read_file(path: str, arena: mem.Allocator) -> str ! FsErr {
     }
     buf[got] = 0
     return ok(buf[0..got])
+}
+
+/// The contents of the text file at `path`, as `read_file` gives them.
+up fn read_text(path: str, arena: mem.Allocator) -> str ! FsErr {
+    let bytes = try read_file(path, arena)
+    return ok(bytes as str)
 }
 
 up fn delete_file(path: str) -> bool {
@@ -203,7 +251,7 @@ up fn file_size(path: str) -> i64 ! FsErr {
         null,
     )
     if is_invalid_handle(h) {
-        return err(FsErr.OpenFailed)
+        return err(failed(FsErr.OpenFailed))
     }
     defer win32.CloseHandle(h)
 
@@ -292,12 +340,12 @@ up fn DirIter.next(self: *DirIter) -> ?DirEntry {
             continue
         }
         let buf = ^raw_fd[FIND_DATA_BYTES]
-        // The one way a name goes, so that it names its file again (`mem.wide_temp`).
-        let fits = mem.utf8_into(name_ptr, -1, buf[0..NAME_BYTES])
+        // The one way a name goes, so that it names its file again (`utf8.wide_temp`).
+        let fits = utf8.from_wide_into(name_ptr, -1, buf[0..NAME_BYTES])
         let len = if fits != null { fits } else { 0 }
         let sz = (((fd.size_high as u64) << 32) | (fd.size_low as u64)) as i64
         return DirEntry {
-            name: buf[0..len],
+            name: buf[0..len] as str,
             is_dir: (fd.attrs & win32.FILE_ATTRIBUTE_DIRECTORY) != 0,
             size: sz,
             is_link: (fd.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
@@ -329,12 +377,13 @@ up fn read_dir(dir_path: str, alloc: mem.Allocator) -> DirIter ! FsErr {
         pat[dir_path.len] = '\\'
     }
     pat[pat_len - 1] = '*'
-    let wpat = path_temp(pat[0..pat_len])
+    let wpat = path_temp(pat[0..pat_len] as str)
     let block = alloc.alloc(DIR_BLOCK_BYTES as u64, 8)
     var h: ?*u8 = null
     if wpat != null && block != null {
         h = FindFirstFileW(wpat, block)
     }
+    let why = if wpat == null { FsErr.OpenFailed } else { failed(FsErr.OpenFailed) }
     free_path(wpat)
     mem.free_temp(pat)
     if block == null {
@@ -342,7 +391,7 @@ up fn read_dir(dir_path: str, alloc: mem.Allocator) -> DirIter ! FsErr {
     }
     if is_invalid_handle(h) {
         alloc.free(block, DIR_BLOCK_BYTES as u64, 8)
-        return err(FsErr.OpenFailed)
+        return err(why)
     }
     return ok(DirIter { handle: h, block: block, alloc: alloc, pending: true })
 }
@@ -355,7 +404,7 @@ up fn list_dir(dir_path: str, arena: mem.Allocator) -> vec.Vec[DirEntry] ! FsErr
     loop e in it {
         let copy = mem.alloc_bytes(arena, e.name.len)
         mem.copy_bytes(copy, e.name.ptr, e.name.len)
-        out.push(DirEntry { name: copy[0..e.name.len], is_dir: e.is_dir, size: e.size, is_link: e.is_link })
+        out.push(DirEntry { name: copy[0..e.name.len] as str, is_dir: e.is_dir, size: e.size, is_link: e.is_link })
     }
     return ok(out)
 }
@@ -379,7 +428,7 @@ up fn temp_dir(arena: mem.Allocator) -> str ! FsErr {
     if len == 0 || len >= cap {
         return err(FsErr.ReadFailed)
     }
-    let out = mem.utf8_from_wide(wbuf, len as i64, arena)
+    let out = utf8.from_wide(wbuf, len as i64, arena)
     if out.len == 0 {
         return err(FsErr.OutOfMemory)
     }
@@ -387,7 +436,7 @@ up fn temp_dir(arena: mem.Allocator) -> str ! FsErr {
 }
 
 /// Append `data` to `path` (creating the file if it does not exist). Returns bytes written.
-up fn append_file(path: str, data: str) -> i64 ! FsErr {
+up fn append_file(path: str, data: []u8) -> i64 ! FsErr {
     let cpath = path_temp(path)
     if cpath == null {
         return err(FsErr.OpenFailed)
@@ -404,7 +453,7 @@ up fn append_file(path: str, data: str) -> i64 ! FsErr {
         null,
     )
     if is_invalid_handle(h) {
-        return err(FsErr.OpenFailed)
+        return err(failed(FsErr.OpenFailed))
     }
     defer win32.CloseHandle(h)
 
@@ -414,9 +463,168 @@ up fn append_file(path: str, data: str) -> i64 ! FsErr {
     return write_all(h, data)
 }
 
+// ---------------------------------------------------------------------------------
+// A file open, to be read and written in parts
+// ---------------------------------------------------------------------------------
+
+extern "kernel32.dll" fn SetEndOfFile(h: ?*u8) -> i32
+extern "kernel32.dll" fn FlushFileBuffers(h: ?*u8) -> i32
+
+/// What a file is opened for.
+up type Open =
+    /// To read a file that is there.
+    | Read
+    /// To write a file from its start: made if it is not there, emptied if it is.
+    | Write
+    /// To write at the end of a file, made if it is not there: each write goes after whatever is
+    /// there by then, another program's writes too.
+    | Append
+    /// To read and write a file that is there, its contents kept.
+    | Update
+    /// To write a file that is not there yet, failing with `AlreadyExists` if it is: for a lock file,
+    /// or for what must not take another file's place.
+    | CreateNew
+
+/// Where `File.seek` counts from.
+up type Seek =
+    | Start
+    | Current
+    | End
+
+/// A file open. It is a handle, and may be copied; `close` it once. By its address, `&file`, it is an
+/// `io.Writer` and an `io.Reader`; nothing is held back, so many small writes want an
+/// `io.Buffered` over it.
+up type File = {
+    h: ?*u8,
+    /// Why `write_some` or `read_some` failed, the first time one did: to be looked at once
+    /// everything is written and flushed.
+    failure: ?FsErr = null,
+}
+
+/// Open the file at `path`. Other programs may read, write, rename and delete it meanwhile, as a log
+/// is read while it is written: through `open` as well, since `read_file` and the others that take a
+/// whole file at once give `Denied` for one that somebody is writing.
+up fn open(path: str, how: Open) -> File ! FsErr {
+    let (access, creation) = match how {
+        Open.Read => (win32.GENERIC_READ, win32.OPEN_EXISTING),
+        Open.Write => (win32.GENERIC_WRITE, win32.CREATE_ALWAYS),
+        // FILE_APPEND_DATA alone, with SYNCHRONIZE: Windows then puts each write at the end.
+        // OPEN_ALWAYS = 4
+        Open.Append => (0x0010_0004, 4),
+        Open.Update => (win32.GENERIC_READ | win32.GENERIC_WRITE, win32.OPEN_EXISTING),
+        // CREATE_NEW = 1
+        Open.CreateNew => (win32.GENERIC_WRITE, 1),
+    }
+    if how == Open.Read || how == Open.Update { mem.note_test_input('F', path) }
+    let cpath = path_temp(path)
+    if cpath == null {
+        return err(FsErr.OpenFailed)
+    }
+    defer free_path(cpath)
+    // Shared for reading, writing and deleting.
+    let h = CreateFileW(cpath, access, 7, null, creation, win32.FILE_ATTRIBUTE_NORMAL, null)
+    if is_invalid_handle(h) {
+        return err(failed(FsErr.OpenFailed))
+    }
+    return ok(File { h: h })
+}
+
+/// Read into `buf` what comes next, and say how much that was: less than `buf` holds only near the
+/// end, and 0 at it.
+up fn File.read(f: File, buf: []u8) -> i64 ! FsErr {
+    let part = if buf.len > IO_CHUNK { IO_CHUNK } else { buf.len }
+    var n: u32 = 0
+    if win32.ReadFile(f.h, buf.ptr, part as u32, &n, null) == 0 {
+        // ERROR_BROKEN_PIPE: a pipe opened by its name, whose other end has closed.
+        if GetLastError() == 109 { return ok(0) }
+        return err(failed(FsErr.ReadFailed))
+    }
+    return ok(n as i64)
+}
+
+/// Write the whole of `data` where the file is, or at its end if it was opened to `Append`.
+up fn File.write(f: File, data: []u8) -> void ! FsErr {
+    try write_all(f.h, data)
+    return ok()
+}
+
+/// Go to `offset` bytes from the start, from where the file is or from its end, and give the place
+/// from the start. It may be past the end: a write there leaves zeros between. Before the start is
+/// `ReadFailed`.
+up fn File.seek(f: File, offset: i64, from: Seek) -> i64 ! FsErr {
+    var at: i64 = 0
+    let method: u32 = match from {
+        Seek.Start => 0,
+        Seek.Current => 1,
+        Seek.End => 2,
+    }
+    if SetFilePointerEx(f.h, offset, &at, method) == 0 {
+        return err(failed(FsErr.ReadFailed))
+    }
+    return ok(at)
+}
+
+/// Where the next read or write is, from the start.
+up fn File.position(f: File) -> i64 ! FsErr {
+    return f.seek(0, Seek.Current)
+}
+
+/// How many bytes the file has.
+up fn File.size(f: File) -> i64 ! FsErr {
+    var n: i64 = 0
+    if win32.GetFileSizeEx(f.h, &n) == 0 {
+        return err(failed(FsErr.ReadFailed))
+    }
+    return ok(n)
+}
+
+/// Make the file `n` bytes long, cutting off its end or adding zeros to it. Where the file is stays
+/// where it was. Not for a file opened to `Append`.
+up fn File.set_size(f: File, n: i64) -> void ! FsErr {
+    let at = try f.position()
+    try f.seek(n, Seek.Start)
+    let done = SetEndOfFile(f.h) != 0
+    let why = failed(FsErr.WriteFailed)
+    try f.seek(at, Seek.Start)
+    if !done { return err(why) }
+    return ok()
+}
+
+/// Wait until what was written is on the disk and not only in Windows' memory.
+up fn File.sync(f: File) -> void ! FsErr {
+    if FlushFileBuffers(f.h) == 0 {
+        return err(failed(FsErr.WriteFailed))
+    }
+    return ok()
+}
+
+up fn File.close(f: File) {
+    let _ = win32.CloseHandle(f.h)
+}
+
+/// `write` as an `io.Writer` has it: 0 when it fails, `failure` saying why.
+up fn File.write_some(f: *File, b: []u8) -> i64 {
+    let part = if b.len > IO_CHUNK { IO_CHUNK } else { b.len }
+    var n: u32 = 0
+    if win32.WriteFile(f.h, b.ptr, part as u32, &n, null) == 0 && f.failure == null {
+        f.failure = failed(FsErr.WriteFailed)
+    }
+    return n as i64
+}
+
+/// `read` as an `io.Reader` has it, `failure` saying why it failed.
+up fn File.read_some(f: *File, buf: []u8) -> i64 ! io.IoErr {
+    let file = f.*
+    let n = file.read(buf) catch |e| {
+        if f.failure == null { f.failure = e }
+        return err(io.IoErr.Failed)
+    }
+    return ok(n)
+}
+
 /// Read `path` and split into zero-copy lines (handling both CRLF and LF) allocated in `arena`.
 up fn read_lines(path: str, arena: mem.Allocator) -> []str ! FsErr {
-    let content = try read_file(path, arena)
+    let content = try read_text(path, arena)
     if content.len == 0 {
         return ok((alignof(str) as ^str)[0..0])
     }
@@ -462,7 +670,7 @@ up fn copy_file(src: str, dst: str) -> void ! FsErr {
         return err(FsErr.OpenFailed)
     }
     if CopyFileW(csrc, cdst, 0) == 0 {
-        return err(FsErr.WriteFailed)
+        return err(failed(FsErr.WriteFailed))
     }
     return ok()
 }
@@ -478,7 +686,7 @@ up fn rename_file(src: str, dst: str) -> void ! FsErr {
     }
     // MOVEFILE_REPLACE_EXISTING = 1
     if MoveFileExW(csrc, cdst, 1) == 0 {
-        return err(FsErr.WriteFailed)
+        return err(failed(FsErr.WriteFailed))
     }
     return ok()
 }
@@ -494,7 +702,7 @@ fn join_rel(a: str, b: str, arena: mem.Allocator) -> str {
             mem.copy_bytes(dst, b.ptr, b.len)
         }
         dst[b.len] = 0
-        return dst[0..b.len]
+        return dst[0..b.len] as str
     }
     let need_sep = !is_path_sep(a[a.len - 1])
     let total = a.len + (if need_sep { 1 } else { 0 }) + b.len
@@ -509,7 +717,7 @@ fn join_rel(a: str, b: str, arena: mem.Allocator) -> str {
         mem.copy_bytes(^dst[pos], b.ptr, b.len)
     }
     dst[total] = 0
-    return dst[0..total]
+    return dst[0..total] as str
 }
 
 /// The end of the part of `p`, from `from` on, made of one more name and the separator
@@ -705,7 +913,7 @@ up fn remove_dir_all(path: str, arena: mem.Allocator) -> void ! FsErr {
 /// `path` as a full path, as Windows makes one: from the drive, with `.` and `..` worked out
 /// against the working folder, in memory from `arena`. The file need not exist.
 up fn full_path(path: str, arena: mem.Allocator) -> str ! FsErr {
-    let wide = mem.wide_temp(path)
+    let wide = utf8.wide_temp(path)
     if wide == null {
         return err(FsErr.OpenFailed)
     }
@@ -721,7 +929,7 @@ up fn full_path(path: str, arena: mem.Allocator) -> str ! FsErr {
     if got == 0 || got >= need {
         return err(FsErr.OpenFailed)
     }
-    return ok(mem.utf8_from_wide(buf, got as i64, arena))
+    return ok(utf8.from_wide(buf, got as i64, arena))
 }
 
 // 100-nanosecond ticks from 1601 to 1970, where Windows and Unix time begin.
@@ -730,7 +938,7 @@ let EPOCH_DIFFERENCE: i64 = 116444736000000000
 /// When the file or folder at `path` was last written, in nanoseconds since 1970 (UTC), to
 /// Windows' 100-nanosecond step: what a build's cache or a store compares to see a file changed.
 up fn modified(path: str) -> i64 ! FsErr {
-    let wide = mem.wide_temp(path)
+    let wide = utf8.wide_path(path)
     if wide == null {
         return err(FsErr.ReadFailed)
     }
@@ -783,7 +991,7 @@ test fn run_fs_test(arena: *mem.Arena) -> void ! FsErr {
     loop i < entries.len {
         let e = entries.ptr[i]
         assert(!e.is_dir)
-        assert(s.eq(e.name, "alpha.txt") || s.eq(e.name, "beta.txt"))
+        assert(e.name == "alpha.txt" || e.name == "beta.txt")
         total_bytes += e.size
         i += 1
     }
@@ -799,7 +1007,7 @@ test "fs metadata and list dir" {
     var arena = mem.Arena.pages(32768)
     defer arena.destroy()
     assert(error_of(run_fs_test(&arena)) == null)
-    assert(testing.same_text(testing.printed(), "count=2 bytes=17\n"))
+    assert(testing.printed() == "count=2 bytes=17\n")
 }
 
 test "fs temp append lines and move" {
@@ -832,9 +1040,9 @@ test "fs temp append lines and move" {
     let lines = read_lines(f1, &arena) catch { assert(false)
     return }
     assert(lines.len == 3)
-    assert(str.eq(lines[0], "line1"))
-    assert(str.eq(lines[1], "line2"))
-    assert(str.eq(lines[2], "line3"))
+    assert(lines[0] == "line1")
+    assert(lines[1] == "line2")
+    assert(lines[2] == "line3")
 
     let _ = copy_file(f1, f2) catch { assert(false)
     return }
@@ -845,10 +1053,10 @@ test "fs temp append lines and move" {
 
     let moved_lines = read_lines(f3, &arena) catch { assert(false)
     return }
-    assert(moved_lines.len == 3 && str.eq(moved_lines[2], "line3"))
+    assert(moved_lines.len == 3 && moved_lines[2] == "line3")
 
     testing.outln("fs_ext_ok")
-    assert(testing.same_text(testing.printed(), "fs_ext_ok\n"))
+    assert(testing.printed() == "fs_ext_ok\n")
 }
 
 test fn make_path(arena: *mem.Arena, base: str, suffix: str) -> str {
@@ -860,7 +1068,7 @@ test fn make_path(arena: *mem.Arena, base: str, suffix: str) -> str {
     let dst = mem.alloc_bytes(arena, s.len + 1)
     mem.copy_bytes(dst, s.ptr, s.len)
     dst[s.len] = 0
-    return dst[0..s.len]
+    return dst[0..s.len] as str
 }
 
 test "fs mkdir all walk and remove all" {
@@ -917,11 +1125,11 @@ test "fs mkdir all walk and remove all" {
             file_count += 1
             total_bytes += e.size
         }
-        if sutil.eq(e.rel_path, "a\\b\\c\\deep.txt") {
+        if e.rel_path == "a\\b\\c\\deep.txt" {
             assert(e.depth == 3 && e.size == 4 && !e.is_dir)
             found_deep = true
         }
-        if sutil.eq(e.rel_path, "a\\mid.txt") {
+        if e.rel_path == "a\\mid.txt" {
             assert(e.depth == 1 && e.size == 11 && !e.is_dir)
             found_mid = true
         }
@@ -936,7 +1144,7 @@ test "fs mkdir all walk and remove all" {
     assert(!exists(base))
 
     testing.outln("fs_walk_ok")
-    assert(testing.same_text(testing.printed(), "fs_walk_ok\n"))
+    assert(testing.printed() == "fs_walk_ok\n")
 }
 
 test "bug97 fs reads and writes in parts" {
@@ -957,7 +1165,7 @@ test "bug97 fs reads and writes in parts" {
     }
     testing.outln_i64(wrote)
     if same { testing.outln("same") }
-    assert(testing.same_text(testing.printed(), "20000001\nsame\n"))
+    assert(testing.printed() == "20000001\nsame\n")
 }
 
 // `base` and `name` joined by a backslash, in `ar`.
@@ -966,7 +1174,7 @@ test fn joined(base: str, name: str, ar: *mem.Arena) -> str {
     loop i in 0..base.len { p[i] = base[i] }
     p[base.len] = '\\'
     loop i in 0..name.len { p[base.len + 1 + i] = name[i] }
-    return p[0..base.len + name.len + 1]
+    return p[0..base.len + name.len + 1] as str
 }
 
 test fn opens(p: str) -> bool {
@@ -999,9 +1207,9 @@ test "read dir walks a directory one entry at a time" {
     defer it.close()
     loop e in it {
         count += 1
-        if testing.same_text(e.name, "a.txt") && !e.is_dir && e.size == 5 { seen_a += 1 }
-        if testing.same_text(e.name, "héllo€.txt") && !e.is_dir && e.size == 2 { seen_utf8 += 1 }
-        if testing.same_text(e.name, "sub") && e.is_dir { seen_sub += 1 }
+        if e.name == "a.txt" && !e.is_dir && e.size == 5 { seen_a += 1 }
+        if e.name == "héllo€.txt" && !e.is_dir && e.size == 2 { seen_utf8 += 1 }
+        if e.name == "sub" && e.is_dir { seen_sub += 1 }
     }
     assert(count == 3 && seen_a == 1 && seen_utf8 == 1 && seen_sub == 1)
     var none = read_dir(empty, &testing.alloc) catch {
@@ -1093,7 +1301,7 @@ test "bug96 utf8 names reach windows as written" {
             full[4 + k] = name[k]
         }
         testing.out("   fs.exists on that name: ")
-        testing.outln(if exists(full[0..(4 + name.len)]) { "true" } else { "false   (expected true)" })
+        testing.outln(if exists(full[0..(4 + name.len)] as str) { "true" } else { "false   (expected true)" })
     }
     DeleteFileW(^cjk[0])
     rmdir("rna")
@@ -1112,9 +1320,9 @@ test "bug390 a name with half a surrogate pair names its file again" {
     assert((write_file(path, "here") catch -1) == 4)
     let all = list_dir(dir, &arena) catch { assert(false)
     return }
-    assert(all.len == 1 && str.eq(all.ptr[0].name, name))
-    let back = read_file(joined(dir, all.ptr[0].name, &arena), &arena) catch "unread"
-    assert(str.eq(back, "here"))
+    assert(all.len == 1 && all.ptr[0].name == name)
+    let back = read_text(joined(dir, all.ptr[0].name, &arena), &arena) catch "unread"
+    assert(back == "here")
     assert(delete_file(path) && rmdir(dir))
 }
 
@@ -1131,7 +1339,7 @@ test "bug97 a path holding a nul names no file" {
     testing.out("write_file: ")
     testing.out_i64(n)
     testing.outln("   (expected an error, -1)")
-    let back = read_file("rn_keep.txt", &arena) catch "<gone>"
+    let back = read_text("rn_keep.txt", &arena) catch "<gone>"
     testing.out("rn_keep.txt now holds: ")
     testing.out(back)
     testing.outln("   (expected precious)")
@@ -1199,9 +1407,9 @@ test "a file's full path and when it was written" {
     loop i in 0..leaf.len { bytes[dir.len + i] = leaf[i] }
     bytes[dir.len + leaf.len] = 't'
     let name = bytes[0..dir.len + leaf.len + 1]
-    let _ = write_file(name, "x") catch { 0 }
-    defer { let _ = delete_file(name) }
-    let t = modified(name) catch { 0 }
+    let _ = write_file(name as str, "x") catch { 0 }
+    defer { let _ = delete_file(name as str) }
+    let t = modified(name as str) catch { 0 }
     // Written in this century, and not in the future by more than a day.
     assert(t > 1600000000 * 1000000000 && t < 4102444800 * 1000000000)
     var failed = false
@@ -1237,4 +1445,225 @@ test "bug313 removing a tree removes the read-only files and folders in it" {
     assert(!delete_file(locked))
     remove_dir_all(base, &arena) catch { assert(false) }
     assert(!exists(base))
+}
+
+// The error `r` ended with, or null when it succeeded.
+test fn why_not[T](r: T ! FsErr) -> ?FsErr {
+    let _ = r catch |e| { return e }
+    return null
+}
+
+test fn was(x: ?FsErr, y: FsErr) -> bool {
+    return x != null && x == y
+}
+
+test fn part_of(a: *mem.Arena, name: str) -> str {
+    let dir = temp_dir(a) catch { return "" }
+    return path.join(dir, fmt.format(a, "strata_open_{}_{}", env.pid(), name), a)
+}
+
+// What is in the file at `p`, which may be open elsewhere, as `read_file` may not.
+test fn seen(p: str, a: *mem.Arena) -> str ! FsErr {
+    let f = try open(p, Open.Read)
+    defer f.close()
+    let buf = mem.alloc_bytes(a, 100)
+    let n = try f.read(buf[0..100])
+    return ok(buf[0..n] as str)
+}
+
+test fn use_file(p: str, a: *mem.Arena) -> void ! FsErr {
+    // Made, written in parts, and read by another while it is open.
+    let w = try open(p, Open.Write)
+    defer w.close()
+    try w.write("0123456789")
+    try w.write("")
+    try w.write("abcdef")
+    assert(try w.position() == 16 && try w.size() == 16)
+    let r = try open(p, Open.Read)
+    defer r.close()
+    var buf: [10]u8 = [0; 10]
+    assert(try r.read(buf[..]) == 10 && buf[..] as str == "0123456789")
+    assert(try r.read(buf[..]) == 6 && buf[0..6] as str == "abcdef" && try r.read(buf[..]) == 0 && try r.read(buf[0..0]) == 0)
+    // What is written meanwhile is there to be read.
+    try w.write("!")
+    assert(try r.read(buf[..]) == 1 && buf[0] == '!')
+
+    // Places: from each end, past the end, and none before the start.
+    assert(try r.seek(-3, Seek.End) == 14 && try r.seek(-4, Seek.Current) == 10 && try r.seek(2, Seek.Start) == 2)
+    assert(was(why_not(r.seek(-1, Seek.Start)), FsErr.ReadFailed) && try r.position() == 2)
+    assert(try r.read(buf[0..3]) == 3 && buf[0..3] as str == "234")
+    try w.seek(20, Seek.Start)
+    try w.write("end")
+    assert(try w.size() == 23)
+    assert(try seen(p, a) == "0123456789abcdef!\0\0\0end")
+
+    // Its length, and the place it is at left alone.
+    try w.set_size(4)
+    assert(try w.position() == 23 && try r.size() == 4)
+    try w.set_size(6)
+    assert(try seen(p, a) == "0123\0\0")
+    try w.sync()
+    // Each opened for one thing does not do the other.
+    assert(was(why_not(r.write("x")), FsErr.Denied) && was(why_not(w.read(buf[..])), FsErr.Denied))
+    return ok()
+}
+
+test "a file open, read and written in parts" {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let p = part_of(&a, "parts.bin")
+    defer { let _ = delete_file(p) }
+    assert(why_not(use_file(p, &a)) == null)
+}
+
+test fn use_ways(p: str, a: *mem.Arena) -> void ! FsErr {
+    assert(was(why_not(open(p, Open.Read)), FsErr.NotFound) && was(why_not(open(p, Open.Update)), FsErr.NotFound))
+    // Made by appending, each write at the end whatever was written meanwhile and wherever it is.
+    let one = try open(p, Open.Append)
+    defer one.close()
+    let two = try open(p, Open.Append)
+    defer two.close()
+    try one.write("one ")
+    try two.write("two ")
+    try one.seek(0, Seek.Start)
+    try one.write("three")
+    assert(try seen(p, a) == "one two three")
+    assert(was(why_not(open(p, Open.CreateNew)), FsErr.AlreadyExists))
+    let u = try open(p, Open.Update)
+    defer u.close()
+    var buf: [4]u8 = [0; 4]
+    assert(try u.read(buf[0..3]) == 3 && buf[0..3] as str == "one")
+    try u.write("-")
+    assert(try seen(p, a) == "one-two three")
+    // Emptied.
+    let w = try open(p, Open.Write)
+    defer w.close()
+    assert(try u.size() == 0)
+    return ok()
+}
+
+test "each way of opening a file, and why one is not opened" {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let p = part_of(&a, "ways.txt")
+    defer { let _ = delete_file(p) }
+    assert(why_not(use_ways(p, &a)) == null)
+    assert(delete_file(p))
+    let made = open(p, Open.CreateNew) catch { assert(false)
+    return }
+    made.close()
+    let nowhere = part_of(&a, "no_such_folder\\x")
+    let folder = part_of(&a, "folder")
+    assert(mkdir(folder))
+    defer { let _ = rmdir(folder) }
+    assert(was(why_not(open(nowhere, Open.Write)), FsErr.NotFound) && was(why_not(read_file(nowhere, &a)), FsErr.NotFound) && was(why_not(write_file(nowhere, "x")), FsErr.NotFound))
+    assert(was(why_not(open(folder, Open.Read)), FsErr.Denied) && was(why_not(open("a\0b", Open.Read)), FsErr.OpenFailed))
+    assert(was(why_not(rename_file(nowhere, p)), FsErr.NotFound) && was(why_not(copy_file(nowhere, p)), FsErr.NotFound) && was(why_not(list_dir(nowhere, &a)), FsErr.NotFound))
+}
+
+test "a file being written can be renamed and deleted" {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let p = part_of(&a, "log.txt")
+    let q = part_of(&a, "log.old")
+    let log = open(p, Open.Append) catch { assert(false)
+    return }
+    log.write("first") catch { assert(false) }
+    rename_file(p, q) catch { assert(false) }
+    log.write(", second") catch { assert(false) }
+    let got = seen(q, &a) catch { "" }
+    assert(got == "first, second" && delete_file(q))
+    log.close()
+    assert(!exists(q))
+    // The functions for whole files share with no writer, so they do not take a file that is open.
+    let held = open(p, Open.Write) catch { assert(false)
+    return }
+    assert(was(why_not(write_file(p, "x")), FsErr.Denied) && was(why_not(read_file(p, &a)), FsErr.Denied))
+    held.close()
+    assert(delete_file(p))
+}
+
+test "a file is a writer and a reader, by lines too" {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let p = part_of(&a, "lines.txt")
+    defer { let _ = delete_file(p) }
+    var w = open(p, Open.Write) catch { assert(false)
+    return }
+    var space: [16]u8 = [0; 16]
+    var out = io.Buffered.new(&w, space[..])
+    loop i in 0..40 { fmt.write(&out, "line {}\r\n", i) }
+    let _ = out.write_str("\n\nlast, longer than either buffer is")
+    out.flush()
+    assert(out.len == 0 && w.failure == null)
+    w.close()
+
+    loop size in 1..20 {
+        var r = open(p, Open.Read) catch { assert(false)
+        return }
+        var held: [20]u8 = [0; 20]
+        var lines = io.Lines.new(&r, held[0..size])
+        loop i in 0..40 {
+            let line = lines.read_line(&a)
+            assert(line != null && line == fmt.format(&a, "line {}", i))
+        }
+        let blank = lines.read_line(&a)
+        let again = lines.read_line(&a)
+        let last = lines.read_line(&a)
+        assert(blank != null && blank == "" && again != null && again == "" && last != null && last == "last, longer than either buffer is")
+        assert(lines.read_line(&a) == null && lines.read_line(&a) == null && lines.failure == null && r.failure == null)
+        r.close()
+    }
+
+    // Each says that it failed, and keeps the first reason.
+    var wrong = open(p, Open.Read) catch { assert(false)
+    return }
+    let bad: io.Writer = &wrong
+    assert(bad.write_str("x") == 0 && was(wrong.failure, FsErr.Denied))
+    wrong.close()
+    var other = open(p, Open.Append) catch { assert(false)
+    return }
+    var held: [8]u8 = [0; 8]
+    var none = io.Lines.new(&other, held[..])
+    assert(none.read_line(&a) == null && none.failure != null && was(other.failure, FsErr.Denied))
+    other.close()
+}
+
+test "bug408 a path of any length names its file" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var dir = testing.temp_dir()
+    let begun = dir.len
+    // Folders of forty letters, one in another, and at each depth the same file made, read, listed,
+    // moved, copied and removed.
+    loop depth in 0..9 {
+        dir = join_rel(dir, "a_folder_whose_name_is_forty_letters_long", &arena)
+        assert(mkdir(dir))
+        assert(is_dir(dir))
+        let one = join_rel(dir, "one.txt", &arena)
+        let two = join_rel(dir, "two.txt", &arena)
+        write_file(one, "text") catch { assert(false) 0 }
+        append_file(one, " more") catch { assert(false) 0 }
+        assert((read_text(one, &arena) catch { "" }) == "text more")
+        assert((file_size(one) catch { 0 }) == 9)
+        assert((modified(one) catch { 0 }) > 0)
+        rename_file(one, two) catch { assert(false) }
+        copy_file(two, one) catch { assert(false) }
+        let f = open(two, Open.Update) catch { assert(false) return }
+        f.close()
+        let all = list_dir(dir, &arena) catch { assert(false) return }
+        assert(all.len == 2)
+        assert(delete_file(two) && !exists(two) && exists(one))
+    }
+    assert(dir.len > begun + 360)
+    // Said with `/`, with `..`, and from the folder the program is in.
+    let last = join_rel(dir, "one.txt", &arena)
+    assert(exists(str.replace(last, "\\", "/", &arena)))
+    assert(exists(join_rel(dir, "..\\a_folder_whose_name_is_forty_letters_long\\one.txt", &arena)))
+    let here = env.cwd(&arena) catch { "" }
+    let full = full_path(last, &arena) catch { "" }
+    if full.len > here.len && full[0..here.len] == here {
+        assert(exists(full[here.len + 1..full.len]))
+    }
+    remove_dir_all(testing.temp_dir(), &arena) catch { assert(false) }
 }

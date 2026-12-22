@@ -1,0 +1,135 @@
+//! Truevision TGA: 8-bit grey, RGB and RGBA, plain or run-length encoded, rows from the top.
+use std.mem
+use std.vec
+use kit.media.raster
+
+up type TgaErr =
+    | InvalidRaster
+    | Unsupported
+    | Truncated
+
+fn same(p: ^u8, a: i64, b: i64, n: i64) -> bool {
+    loop i in 0..n { if p[a + i] != p[b + i] { return false } }
+    return true
+}
+
+/// Encode 1, 3 or 4 channels of U8. With `rle`, no packet crosses a row, as the format asks.
+up fn encode(r: *raster.Raster, rle: bool, alloc: mem.Allocator) -> vec.Vec[u8] ! TgaErr {
+    if !r.valid() || r.depth != raster.Depth.U8 { return err(TgaErr.InvalidRaster) }
+    if r.channels == 2 { return err(TgaErr.Unsupported) }
+    let n = r.channels
+    var out = vec.Vec.new[u8](alloc)
+    out.reserve(18 + r.data.len + r.data.len / 128 + r.height)
+    var head: [18]u8 = [0; 18]
+    head[2] = ((if n == 1 { 3 } else { 2 }) + (if rle { 8 } else { 0 })) as u8
+    head[12] = (r.width & 255) as u8
+    head[13] = (r.width >> 8) as u8
+    head[14] = (r.height & 255) as u8
+    head[15] = (r.height >> 8) as u8
+    head[16] = (n * 8) as u8
+    head[17] = if n == 4 { 0x28 } else { 0x20 }
+    out.extend(head[..])
+    let stride = r.stride()
+    let line = mem.alloc_bytes(&mem.heap, stride)
+    defer mem.heap.free(line, stride as u64, 8)
+    loop y in 0..r.height {
+        mem.copy_bytes(line, ^r.data[y * stride], stride)
+        if n > 2 {
+            loop x in 0..r.width {
+                let t = line[x * n]
+                line[x * n] = line[x * n + 2]
+                line[x * n + 2] = t
+            }
+        }
+        if !rle {
+            out.extend(line[0..stride])
+            continue
+        }
+        var x: i64 = 0
+        loop x < r.width {
+            var run: i64 = 1
+            loop x + run < r.width && run < 128 && same(line, x * n, (x + run) * n, n) { run += 1 }
+            if run > 1 {
+                out.push((127 + run) as u8)
+                out.extend(line[x * n..(x + 1) * n])
+                x += run
+                continue
+            }
+            let start = x
+            x += 1
+            loop x < r.width && x - start < 128 {
+                if x + 1 < r.width && same(line, x * n, (x + 1) * n, n) { break }
+                x += 1
+            }
+            out.push((x - start - 1) as u8)
+            out.extend(line[start * n..x * n])
+        }
+    }
+    return ok(out)
+}
+
+/// Decode grey, RGB and RGBA pictures of 8 bits a channel, from either corner of the left side.
+up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! TgaErr {
+    if b.len < 18 { return err(TgaErr.Truncated) }
+    let kind = b[2] as i64
+    let rle = kind == 10 || kind == 11
+    let grey = kind == 3 || kind == 11
+    if b[1] != 0 || (kind != 2 && kind != 3 && !rle) { return err(TgaErr.Unsupported) }
+    let w = b[12] as i64 | (b[13] as i64 << 8)
+    let h = b[14] as i64 | (b[15] as i64 << 8)
+    let n = b[16] as i64 / 8
+    if w < 1 || h < 1 || w > 16384 || h > 16384 { return err(TgaErr.InvalidRaster) }
+    if b[16] % 8 != 0 || (b[17] & 0x10) != 0 || !(if grey { n == 1 } else { n == 3 || n == 4 }) {
+        return err(TgaErr.Unsupported)
+    }
+    let count = w * h
+    var at = 18 + b[0] as i64
+    // A run-length packet covers at most 128 pixels, so a short file cannot claim a vast picture.
+    if b.len - at < (if rle { (count + 127) / 128 * (n + 1) } else { count * n }) { return err(TgaErr.Truncated) }
+    let out = mem.try_alloc_bytes(alloc, count * n)
+    if out == null { return err(TgaErr.InvalidRaster) }
+    let dst: ^u8 = out
+    errdefer alloc.free(dst, (count * n) as u64, 8)
+    let top = (b[17] & 0x20) != 0
+    var i: i64 = 0
+    loop i < count {
+        var length = count
+        var repeat = false
+        if rle {
+            if at >= b.len { return err(TgaErr.Truncated) }
+            repeat = b[at] > 127
+            length = (b[at] & 127) as i64 + 1
+            at += 1
+        }
+        if i + length > count || at + (if repeat { n } else { length * n }) > b.len { return err(TgaErr.Truncated) }
+        loop k in 0..length {
+            let y = (i + k) / w
+            let to = ((if top { y } else { h - 1 - y }) * w + (i + k) % w) * n
+            loop c in 0..n {
+                let from = if n > 2 && c < 3 { 2 - c } else { c }
+                dst[to + c] = b[at + from]
+            }
+            if !repeat { at += n }
+        }
+        if repeat { at += n }
+        i += length
+    }
+    return ok(raster.Raster { width: w, height: h, channels: n, depth: raster.Depth.U8, data: dst[0..count * n] })
+}
+
+test "tga gives back what it was given, plain and packed" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    loop n in 1..5 {
+        if n == 2 { continue }
+        let bytes = mem.alloc_bytes(&arena, 37 * 19 * n)
+        loop i in 0..37 * 19 * n { bytes[i] = (if i % 97 < 50 { 7 } else { i * 31 % 251 }) as u8 }
+        var r = raster.Raster { width: 37, height: 19, channels: n, depth: raster.Depth.U8, data: bytes[0..37 * 19 * n] }
+        loop packed_rows in 0..2 {
+            let file = encode(&r, packed_rows == 1, &arena) catch { panic("encode") }
+            let back = decode(file.ptr[0..file.len], &arena) catch { panic("decode") }
+            assert(back.data as str == r.data as str)
+            loop cut in 0..40 { _ = decode(file.ptr[0..file.len - 1 - cut], &arena) catch { continue } }
+        }
+    }
+}

@@ -189,3 +189,27 @@ fn the_compiled_engine_says_what_was_never_freed_and_deny_findings_ends_with_3()
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(code, Some(0), "{report}");
 }
+
+#[test]
+fn a_thread_never_joined_is_what_is_found_and_not_a_block_of_rails_own() {
+    // BUG 401: `main` returned before the thread began, and the block rails starts a thread with
+    // was told as the program's leak.
+    let dir = std::env::temp_dir().join(format!("strata_rails_compiled_unjoined_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let source = |join: &str| format!("use std.sync\n\nvar count: i64 = 0\n\nfn work(p: *i64) -> u32 {{\n    p.* += 1\n    return 0\n}}\n\nup fn main() -> i64 {{\n    let t = sync.spawn(work, &count)\n    {join}\n    return 0\n}}\n");
+    fs::write(dir.join("left.str"), source("let _ = t")).unwrap();
+    fs::write(dir.join("joined.str"), source("t.join()")).unwrap();
+    for engine in [&["--threads"][..], &["--threads", "--exact"]] {
+        let run = |file: &str| {
+            let out = Command::new(RAILS).args(engine).arg(file).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+            String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n")
+        };
+        let left = run("left.str");
+        assert!(left.contains("finding: the program returns from `main` without joining 1 thread it started"), "{left}");
+        assert!(!left.contains("never freed"), "{left}");
+        let joined = run("joined.str");
+        assert!(!joined.contains("finding") && joined.contains("exit code 0"), "{joined}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

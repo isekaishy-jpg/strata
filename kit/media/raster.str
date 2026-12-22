@@ -1,0 +1,145 @@
+//! Interleaved pixels of any common sample type, and the conversions between those types.
+//! The scientific and production codecs (`exr`, `tiff`, `tga`) read and write this one shape.
+//! Rows run top to bottom. Samples are little-endian, as the processor holds them.
+use std.math
+use std.mem
+
+up type Depth: u8 =
+    | U8
+    | U16
+    | F16
+    | F32
+
+/// Bytes one sample takes.
+up fn Depth.bytes(d: Depth) -> i64 {
+    if d == Depth.U8 { return 1 }
+    return if d == Depth.F32 { 4 } else { 2 }
+}
+
+up type Raster = {
+    width: i64,
+    height: i64,
+    channels: i64,
+    depth: Depth,
+    data: []u8,
+}
+
+/// Bytes in one row.
+up fn Raster.stride(r: *Raster) -> i64 {
+    return r.width * r.channels * r.depth.bytes()
+}
+
+/// Whether the dimensions are ones the codecs take and `data` is exactly that long.
+up fn Raster.valid(r: *Raster) -> bool {
+    if r.width < 1 || r.height < 1 || r.width > 16384 || r.height > 16384 { return false }
+    if r.channels < 1 || r.channels > 4 { return false }
+    return r.data.len == r.stride() * r.height
+}
+
+/// The nearest half float, ties to even. Too large becomes infinity; a NaN stays one.
+up fn to_half(x: f32) -> u16 {
+    let word = math.f32_to_bits(x) as i64
+    let sign = (word >> 16) & 0x8000
+    let exponent = (word >> 23) & 255
+    var fraction = word & 0x7fffff
+    if exponent == 255 {
+        return (sign | 0x7c00 | (if fraction != 0 { 0x200 } else { 0 })) as u16
+    }
+    let e = exponent - 112
+    if e >= 31 { return (sign | 0x7c00) as u16 }
+    // A subnormal half keeps fewer bits: the hidden one is written out and shifted with the rest.
+    var shift: i64 = 13
+    var high = e << 10
+    if e <= 0 {
+        if e < -10 { return sign as u16 }
+        fraction = fraction | 0x800000
+        shift = 14 - e
+        high = 0
+    }
+    var value = high + (fraction >> shift)
+    let rest = fraction & ((1 << shift) - 1)
+    let middle = 1 << (shift - 1)
+    // Carrying into the exponent is right: it gives the next power of two, or infinity.
+    if rest > middle || (rest == middle && (value & 1) == 1) { value += 1 }
+    return (sign | value) as u16
+}
+
+up fn from_half(h: u16) -> f32 {
+    let word = h as i64
+    let sign = (word & 0x8000) << 16
+    let exponent = (word >> 10) & 31
+    let fraction = word & 1023
+    if exponent == 0 {
+        let small = fraction as f64 / 16777216.0
+        return (if sign != 0 { -small } else { small }) as f32
+    }
+    if exponent == 31 { return math.f32_from_bits((sign | 0x7f800000 | (fraction << 13)) as u32) }
+    return math.f32_from_bits((sign | ((exponent + 112) << 23) | (fraction << 13)) as u32)
+}
+
+/// One sample as a number: integers as 0 to 1, floats as they are.
+up fn sample(p: ^u8, d: Depth) -> f64 {
+    return match d {
+        U8 => p[0] as f64 / 255.0
+        U16 => (p[0] as i64 | (p[1] as i64 << 8)) as f64 / 65535.0
+        F16 => from_half((p[0] as i64 | (p[1] as i64 << 8)) as u16) as f64
+        F32 => math.f32_from_bits((p[0] as i64 | (p[1] as i64 << 8) | (p[2] as i64 << 16) | (p[3] as i64 << 24)) as u32) as f64
+    }
+}
+
+/// Write one sample, rounding to the nearest and holding integers to their range.
+up fn store(p: ^u8, d: Depth, x: f64) {
+    match d {
+        U8 => { p[0] = (math.clamp(x, 0.0, 1.0) * 255.0 + 0.5) as u8 }
+        U16 => {
+            let v = (math.clamp(x, 0.0, 1.0) * 65535.0 + 0.5) as i64
+            p[0] = (v & 255) as u8
+            p[1] = (v >> 8) as u8
+        }
+        F16 => {
+            let v = to_half(x as f32) as i64
+            p[0] = (v & 255) as u8
+            p[1] = (v >> 8) as u8
+        }
+        F32 => {
+            let v = math.f32_to_bits(x as f32) as i64
+            loop i in 0..4 { p[i] = ((v >> (8 * i)) & 255) as u8 }
+        }
+    }
+}
+
+/// The same picture with samples of another type, in memory from `alloc`. Null if it has none.
+up fn Raster.convert(r: *Raster, depth: Depth, alloc: mem.Allocator) -> ?Raster {
+    let count = r.width * r.height * r.channels
+    let to = depth.bytes()
+    let from = r.depth.bytes()
+    let out = mem.try_alloc_bytes(alloc, count * to)
+    if out == null { return null }
+    let dst: ^u8 = out
+    loop i in 0..count { store(^dst[i * to], depth, sample(^r.data[i * from], r.depth)) }
+    return Raster { width: r.width, height: r.height, channels: r.channels, depth, data: dst[0..count * to] }
+}
+
+test "a sample's size is that of its type" {
+    let sizes: [4]i64 = [1, 2, 2, 4]
+    loop i, d in Depth { assert(d.bytes() == sizes[i]) }
+}
+
+test "every half survives the trip through a float" {
+    loop i in 0..65536 {
+        let nan = (i & 0x7c00) == 0x7c00 && (i & 1023) != 0
+        if nan { continue }
+        assert(to_half(from_half(i as u16)) as i64 == i)
+    }
+}
+
+test "halves round to the nearest, ties to even" {
+    assert(to_half(1.0) == 0x3c00)
+    assert(to_half(-2.0) == 0xc000)
+    assert(to_half(65504.0) == 0x7bff)
+    assert(to_half(65520.0) == 0x7c00)
+    assert(to_half(1.00048828125) == 0x3c00)
+    assert(to_half(1.00146484375) == 0x3c02)
+    assert(to_half(0.000000059604644775390625) == 1)
+    assert(to_half(0.00000001) == 0)
+}

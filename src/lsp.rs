@@ -8,7 +8,7 @@
 //! checks the open documents with their imports and the editor's unsaved text once the edits
 //! pause; meanwhile requests are answered, and a check an edit has overtaken is not shown.
 
-use std::collections::HashMap;
+use crate::quick::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -39,6 +39,8 @@ pub fn serve_lsp<R: BufRead, W: Write + Send>(reader: &mut R, writer: &mut W) ->
 
 /// How long the server waits after an edit, for another, before it checks the code.
 const PAUSE: Duration = Duration::from_millis(150);
+/// How long without an edit before it gives back the memory it holds for the next check.
+const REST: Duration = Duration::from_secs(2);
 
 /// What the thread answering requests and the checker's thread share.
 struct Shared<'w, W> {
@@ -85,8 +87,8 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write + Send>(reader: &mut R, writer:
         out: Mutex::new(writer),
         edits: AtomicU64::new(0),
         stopped: AtomicBool::new(false),
-        hints: Mutex::new(HashMap::new()),
-        facts: Mutex::new(HashMap::new()),
+        hints: Mutex::new(HashMap::default()),
+        facts: Mutex::new(HashMap::default()),
     };
     let shared = &shared;
     std::thread::scope(|scope| {
@@ -107,7 +109,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write + Send>(reader: &mut R, writer:
 }
 
 fn serve_messages<R: BufRead, W: Write>(reader: &mut R, shared: &Shared<'_, W>, jobs: &mpsc::Sender<Job>, lints: bool) -> io::Result<()> {
-    let mut docs: HashMap<String, String> = HashMap::new();
+    let mut docs: HashMap<String, String> = HashMap::default();
     let mut shutdown_requested = false;
 
     while let Some(body) = read_lsp_message(reader)? {
@@ -395,11 +397,19 @@ fn current_hints<W: Write>(shared: &Shared<'_, W>, docs: &HashMap<String, String
 /// one before, then check the documents as the last left them; until the input ends.
 fn check_documents<W: Write>(queue: mpsc::Receiver<Job>, shared: &Shared<'_, W>, lints: bool) {
     // For each document, the file its last check showed an error in when that file is not open.
-    let mut elsewhere: HashMap<String, String> = HashMap::new();
+    let mut elsewhere: HashMap<String, String> = HashMap::default();
     // For each document whose last check found no error, the files of its program as they
     // then stood: with none of them changed, it is not checked again (BUG 353).
-    let mut seen: HashMap<String, crate::module::Inputs> = HashMap::new();
-    while let Ok(mut job) = queue.recv() {
+    let mut seen: HashMap<String, crate::module::Inputs> = HashMap::default();
+    // With no edit for a while, the memory of the last check goes back to Windows.
+    let next = || match queue.recv_timeout(REST) {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            crate::heap::rest();
+            queue.recv().ok()
+        }
+        job => job.ok(),
+    };
+    while let Some(mut job) = next() {
         while let Ok(newer) = queue.recv_timeout(PAUSE) {
             job = newer;
         }
@@ -442,7 +452,7 @@ fn check_job<W: Write>(
 ) {
     let path_of = |uri: &str| buffer_path(uri).map(|p| identity_or_self(&p));
     let texts: HashMap<_, _> = job.docs.iter().filter_map(|(u, s)| Some((path_of(u)?, s.as_str()))).collect();
-    let mut stamps: HashMap<std::path::PathBuf, u64> = HashMap::new();
+    let mut stamps: HashMap<std::path::PathBuf, u64> = HashMap::default();
     seen.retain(|uri, _| job.docs.contains_key(uri));
     {
         let mut facts = shared.facts.lock().unwrap_or_else(|e| e.into_inner());
@@ -590,9 +600,9 @@ fn parse_error(uri: &str, src: &str) -> Option<crate::diag::Diagnostic> {
 
 /// A diagnostic in `src` as the protocol has one: `severity` 1 an error, 2 a warning.
 fn diagnostic_entry(src: &str, diag: &crate::diag::Diagnostic, severity: u8) -> String {
-    let line0 = diag.span.line.saturating_sub(1);
-    let byte0 = diag.span.col.saturating_sub(1);
-    let byte_end = byte0 + (diag.span.end.saturating_sub(diag.span.start)).max(1);
+    let line0 = diag.span.line().saturating_sub(1);
+    let byte0 = diag.span.col().saturating_sub(1);
+    let byte_end = byte0 + (diag.span.end().saturating_sub(diag.span.start())).max(1);
     let col0 = utf16_col(src, line0, byte0);
     let end_col = utf16_col(src, line0, byte_end).max(col0 + 1);
     format!(
@@ -604,7 +614,7 @@ fn diagnostic_entry(src: &str, diag: &crate::diag::Diagnostic, severity: u8) -> 
 fn hint_entry(src: &str, hint: &crate::lint::Hint) -> String {
     format!(
         "{{\"range\":{},\"severity\":4,\"source\":\"strata\",\"code\":\"{}\",\"message\":\"{}\"}}",
-        lint_range(src, hint.span.start, hint.span.end), hint.code, escape_json(hint.message)
+        lint_range(src, hint.span.start(), hint.span.end()), hint.code, escape_json(hint.message)
     )
 }
 
@@ -651,7 +661,7 @@ fn byte_col(text: &str, utf16_col: usize) -> usize {
 /// declaration's first word (`fn`, `up`, `type`); the name is the first whole word after
 /// that equal to `name`. Falls back to the span's start.
 fn name_start(src: &str, span: crate::diag::Span, name: &str) -> (usize, usize) {
-    let decl = src.get(span.start..span.end.min(src.len())).unwrap_or("");
+    let decl = src.get(span.start()..span.end().min(src.len())).unwrap_or("");
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut from = 0;
     while let Some(rel) = decl.get(from..).and_then(|rest| rest.find(name)) {
@@ -660,7 +670,7 @@ fn name_start(src: &str, span: crate::diag::Span, name: &str) -> (usize, usize) 
         let after = at + name.len();
         let after_ok = after >= decl.len() || !is_ident(decl.as_bytes()[after]);
         if before_ok && after_ok && !name.is_empty() {
-            return byte_position(src, span.start + at);
+            return byte_position(src, span.start() + at);
         }
         from = at + name.len().max(1);
     }
@@ -677,8 +687,8 @@ fn byte_position(src: &str, at: usize) -> (usize, usize) {
 
 /// Where a span starts, as the editor counts: line and column, both from zero.
 fn span_start(src: &str, span: crate::diag::Span) -> (usize, usize) {
-    let line = span.line.saturating_sub(1);
-    (line, utf16_col(src, line, span.col.saturating_sub(1)))
+    let line = span.line().saturating_sub(1);
+    (line, utf16_col(src, line, span.col().saturating_sub(1)))
 }
 
 /// A string literal's text for display. It is held as bytes, one to a `char`.
@@ -746,8 +756,8 @@ fn lint_actions(uri: &str, src: &str, hints: &[crate::lint::Hint], request: &str
     };
     let Some((start, end)) = selection() else { return Vec::new() };
     hints.iter().filter(|hint| !hint.edits.is_empty()).filter(|hint| {
-        let a = lint_position(src, hint.span.start);
-        let b = lint_position(src, hint.span.end);
+        let a = lint_position(src, hint.span.start());
+        let b = lint_position(src, hint.span.end());
         if start == end { a <= start && start <= b } else { start < b && a < end }
     }).map(|hint| {
         let edits: Vec<_> = hint.edits.iter().map(|(range, text)| format!(
@@ -789,7 +799,7 @@ fn build_document_symbols(uri: &str, src: &str) -> String {
         };
         // The range is the whole declaration; the selection range is its name.
         let (line0, col0) = span_start(src, item.span);
-        let (end_line, end_col) = byte_position(src, item.span.end);
+        let (end_line, end_col) = byte_position(src, item.span.end());
         let range = format!(
             "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
             line0, col0, end_line, end_col.max(col0 * usize::from(end_line == line0))
@@ -820,7 +830,7 @@ fn build_document_symbols(uri: &str, src: &str) -> String {
         outline.extend(symbols.by_ref().take(group.members.start - next_item));
         let children: Vec<_> = symbols.by_ref().take(group.members.len()).collect();
         next_item = group.members.end;
-        let text = &src[group.span.start..group.span.end];
+        let text = &src[group.span.start()..group.span.end()];
         let (start_line, start_col) = span_start(src, group.span);
         let end_line = start_line + text.bytes().filter(|&b| b == b'\n').count();
         let end_col = match text.rsplit_once('\n') {
@@ -1216,7 +1226,7 @@ fn answer_at(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
     let (chain, start, end) = chain_at(src, line, character)?;
     let name = &src[start..end];
     let tokens = Lexer::new(src, 0, uri).tokenize().ok()?;
-    let index = tokens.iter().position(|t| t.span.start == start && matches!(t.kind, K::Ident(_)))?;
+    let index = tokens.iter().position(|t| t.span.start() == start && matches!(t.kind, K::Ident(_)))?;
     let names = crate::names::resolve(&tokens);
     let typed = |from: usize, to: usize| facts.and_then(|f| kind_of(f, src, from, to));
     let files: &[std::path::PathBuf] = facts.map(|f| f.files.as_slice()).unwrap_or(&[]);
@@ -1225,14 +1235,14 @@ fn answer_at(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
         Some(Name::Local(decl)) => {
             // Its type where it is used; at its declaration, the type its uses have.
             let kind = typed(start, end).or_else(|| {
-                (0..tokens.len()).filter(|&j| names[j] == Some(Name::Local(decl)) && j != decl).find_map(|j| typed(tokens[j].span.start, tokens[j].span.end))
+                (0..tokens.len()).filter(|&j| names[j] == Some(Name::Local(decl)) && j != decl).find_map(|j| typed(tokens[j].span.start(), tokens[j].span.end()))
             });
             Some(Answer { decl: Some((uri.to_string(), place_of(src, &tokens[decl], name.encode_utf16().count()))), hover: kind.map(|k| format!("{name}: {}", k.text)) })
         }
         Some(Name::Member) if chain < start => {
             let receiver = &src[chain..start - 1];
             // `io.println`: an item of the module the receiver names.
-            let receiver_token = tokens.iter().position(|t| t.span.start == chain);
+            let receiver_token = tokens.iter().position(|t| t.span.start() == chain);
             let is_local = receiver_token.is_some_and(|j| matches!(names[j], Some(Name::Local(_))));
             if !receiver.contains('.')
                 && !is_local
@@ -1365,7 +1375,7 @@ fn collect_ast_completions(
     require_up: bool,
     after_dot: bool,
     prefix: &str,
-    seen: &mut std::collections::HashSet<String>,
+    seen: &mut crate::quick::HashSet<String>,
     out: &mut Vec<String>,
 ) {
     let Ok(tokens) = Lexer::new(src, 0, uri).tokenize() else {
@@ -1459,7 +1469,7 @@ fn member_completions(
         chain -= 1;
     }
     let receiver = src.get(chain..dot).filter(|r| !r.is_empty() && !r.starts_with('.') && !r.as_bytes()[0].is_ascii_digit())?;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::quick::HashSet::default();
     let mut items = Vec::new();
     // A module's alias, unless a local of that name hides it. The text being typed may not
     // lex whole; what does is enough to find the `use`.
@@ -1525,7 +1535,7 @@ fn build_completions(
     facts: Option<&crate::lint::Facts>,
 ) -> String {
     let (prefix, after_dot) = prefix_at_position(src, line, character);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::quick::HashSet::default();
     let mut items = Vec::new();
     if after_dot && let Some(found) = member_completions(uri, src, line, character, &prefix, docs, facts) {
         return format!("[{}]", found.join(","));
@@ -1782,7 +1792,7 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
     let tokens = Lexer::new(src, 0, uri).tokenize().ok()?;
     let names = crate::names::resolve(&tokens);
     let at = offset_at_position(src, line, character);
-    let cursor = (0..tokens.len()).find(|&i| matches!(tokens[i].kind, K::Ident(_)) && tokens[i].span.start <= at && at <= tokens[i].span.end)?;
+    let cursor = (0..tokens.len()).find(|&i| matches!(tokens[i].kind, K::Ident(_)) && tokens[i].span.start() <= at && at <= tokens[i].span.end())?;
     let K::Ident(name) = &tokens[cursor].kind else { return None };
     let what = names[cursor]?;
     let spelled = |toks: &[crate::lexer::Token], i: usize| matches!(&toks[i].kind, K::Ident(n) if n == name);
@@ -2348,8 +2358,8 @@ fn collect_fn_param_names(
 fn collect_inlay_hints_expr(
     expr: &crate::ast::Expr,
     fn_params: &HashMap<String, Vec<String>>,
-    mod_aliases: &std::collections::HashSet<String>,
-    type_names: &std::collections::HashSet<String>,
+    mod_aliases: &crate::quick::HashSet<String>,
+    type_names: &crate::quick::HashSet<String>,
     out: &mut Vec<(crate::diag::Span, String)>,
 ) {
     use crate::ast::ExprKind;
@@ -2397,6 +2407,7 @@ fn collect_inlay_hints_expr(
         ExprKind::Unary { expr: e, .. }
         | ExprKind::AddrOf(e)
         | ExprKind::RowAt(e)
+        | ExprKind::Fixed(e)
         | ExprKind::Deref(e)
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::Try(e)
@@ -2454,14 +2465,14 @@ fn collect_inlay_hints_expr(
 fn collect_inlay_hints_block(
     block: &crate::ast::Block,
     fn_params: &HashMap<String, Vec<String>>,
-    mod_aliases: &std::collections::HashSet<String>,
-    type_names: &std::collections::HashSet<String>,
+    mod_aliases: &crate::quick::HashSet<String>,
+    type_names: &crate::quick::HashSet<String>,
     out: &mut Vec<(crate::diag::Span, String)>,
 ) {
     use crate::ast::StmtKind;
     for stmt in &block.stmts {
         match &stmt.kind {
-            StmtKind::Let { init, .. } | StmtKind::LetTuple { init, .. } => {
+            StmtKind::Let { init, .. } | StmtKind::LetPattern { init, .. } => {
                 collect_inlay_hints_expr(init, fn_params, mod_aliases, type_names, out);
             }
             StmtKind::Assign { target, value, .. } => {
@@ -2514,7 +2525,7 @@ fn build_inlay_hints(uri: &str, src: &str, docs: &HashMap<String, String>) -> St
     let Ok(ast) = Parser::new(tokens, uri).parse_module() else {
         return "[]".to_string();
     };
-    let mut fn_params: HashMap<String, Vec<String>> = HashMap::new();
+    let mut fn_params: HashMap<String, Vec<String>> = HashMap::default();
     collect_fn_param_names(uri, src, false, &mut fn_params);
     let mut other_uris: Vec<&String> = docs.keys().filter(|u| u.as_str() != uri).collect();
     other_uris.sort();
@@ -2524,8 +2535,8 @@ fn build_inlay_hints(uri: &str, src: &str, docs: &HashMap<String, String>) -> St
         }
     }
 
-    let mut mod_aliases = std::collections::HashSet::new();
-    let mut type_names = std::collections::HashSet::new();
+    let mut mod_aliases = crate::quick::HashSet::default();
+    let mut type_names = crate::quick::HashSet::default();
     for item in &ast.items {
         match &item.kind {
             ItemKind::Use { path, alias, .. } => {

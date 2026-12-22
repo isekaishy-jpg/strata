@@ -3,22 +3,38 @@ use std::fs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Span {
-    pub file_id: usize,
-    pub start: usize,
-    pub end: usize,
-    pub line: usize,
-    pub col: usize,
+    file_id: u32,
+    start: u32,
+    end: u32,
+    line: u32,
+    col: u32,
 }
 
 impl Span {
+    /// A file is under 4 GB: what is past that is kept as the last place there is.
     pub fn new(file_id: usize, start: usize, end: usize, line: usize, col: usize) -> Self {
-        Self {
-            file_id,
-            start,
-            end,
-            line,
-            col,
-        }
+        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        Self { file_id: n(file_id), start: n(start), end: n(end), line: n(line), col: n(col) }
+    }
+    pub fn file_id(self) -> usize {
+        self.file_id as usize
+    }
+    pub fn start(self) -> usize {
+        self.start as usize
+    }
+    pub fn end(self) -> usize {
+        self.end as usize
+    }
+    pub fn line(self) -> usize {
+        self.line as usize
+    }
+    pub fn col(self) -> usize {
+        self.col as usize
+    }
+
+    /// This, reaching at least to `end`.
+    pub fn until(self, end: usize) -> Self {
+        Self::new(self.file_id(), self.start(), end.max(self.end()), self.line(), self.col())
     }
 
     pub fn merge(self, other: Span) -> Span {
@@ -62,19 +78,19 @@ pub fn column_shown(line: &str, col: usize) -> usize {
 impl Diagnostic {
     /// The line of the file the diagnostic is about, as the file is on disk now.
     fn line_text(&self) -> Option<String> {
-        if self.span.line == 0 {
+        if self.span.line() == 0 {
             return None;
         }
         let src = fs::read_to_string(&self.file_name).ok()?;
-        src.lines().nth(self.span.line - 1).map(str::to_string)
+        src.lines().nth(self.span.line() - 1).map(str::to_string)
     }
 
     /// The column to tell a person: counted in characters where the line can be read, and in
     /// bytes, as the span has it, where it cannot.
     pub fn column(&self) -> usize {
         match self.line_text() {
-            Some(line) => column_shown(&line, self.span.col),
-            None => self.span.col,
+            Some(line) => column_shown(&line, self.span.col()),
+            None => self.span.col(),
         }
     }
 }
@@ -83,18 +99,18 @@ impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // `file_name` is the form that identifies the file; a person is shown a readable one.
         let shown = crate::locate::display(std::path::Path::new(&self.file_name));
-        if self.span.line > 0 {
+        if self.span.line() > 0 {
             let line_text = self.line_text();
-            let col = line_text.as_deref().map_or(self.span.col, |line| column_shown(line, self.span.col));
-            writeln!(f, "{}:{}:{}: error: {}", shown, self.span.line, col, self.message)?;
+            let col = line_text.as_deref().map_or(self.span.col(), |line| column_shown(line, self.span.col()));
+            writeln!(f, "{}:{}:{}: error: {}", shown, self.span.line(), col, self.message)?;
             if let Some(line_text) = line_text {
-                let gutter = self.span.line.to_string();
+                let gutter = self.span.line().to_string();
                 let pad = " ".repeat(gutter.len());
-                let mut from = self.span.col.saturating_sub(1).min(line_text.len());
+                let mut from = self.span.col().saturating_sub(1).min(line_text.len());
                 while !line_text.is_char_boundary(from) {
                     from -= 1;
                 }
-                let mut to = (from + self.span.end.saturating_sub(self.span.start)).min(line_text.len());
+                let mut to = (from + self.span.end().saturating_sub(self.span.start())).min(line_text.len());
                 while !line_text.is_char_boundary(to) {
                     to -= 1;
                 }
